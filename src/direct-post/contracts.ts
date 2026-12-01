@@ -86,6 +86,7 @@ export interface DirectPostPartMeta {
   presentation: AgentPresentation;
   caption?: string;
   fileManifest?: DirectPostFileManifest;
+  page?: true;
 }
 
 export interface DirectPostInspection {
@@ -205,6 +206,7 @@ export interface DirectPostInputBase {
   textFile?: unknown;
   attachmentFile?: unknown;
   resume?: boolean;
+  page?: boolean;
   // Internal handoff for already-read text sources. Never a public tool argument or CLI flag.
   preparedTextSource?: Pick<DirectPostSource, 'sourcePath' | 'text' | 'textHash' | 'parts'>;
   stateDir?: string;
