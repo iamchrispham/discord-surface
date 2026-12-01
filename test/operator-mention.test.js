@@ -9,6 +9,7 @@ const test = require('node:test');
 
 const { main, parseArgs } = require('../src/cli');
 const { runDirectPost } = require('../src/direct-post');
+const { createPeerService } = require('../src/peer/service');
 const { fixture, response, fetchRecorder, multipartRecorder } = require('./direct-post-fixture');
 
 const OPERATOR_ID = '123456789012345678';
@@ -93,12 +94,25 @@ test('marked and unmarked text keep Discord mention parsing closed', async t => 
   assert.equal(plain.calls.length, 2);
   assert.equal(plain.calls[0].body.content.startsWith('@everyone <@&role> <@999999999999999999> '), true);
   for (const call of plain.calls) assert.deepEqual(call.body.allowed_mentions, { parse: [] });
+  await assert.rejects(runDirectPost(postInput(f, plain.fetchImpl, 'unmarked-split', { page: true })), /identity conflicts/);
+  assert.equal(plain.calls.length, 2);
 
   fs.writeFileSync(f.textFile, `<@${OPERATOR_ID}> unmarked text`);
   const unmarked = fetchRecorder();
   await runDirectPost(postInput(f, unmarked.fetchImpl, 'unmarked-operator-text'));
   assert.equal(unmarked.calls[0].body.content, `<@${OPERATOR_ID}> unmarked text`);
   assert.deepEqual(unmarked.calls[0].body.allowed_mentions, { parse: [] });
+});
+
+test('marked post keeps its reply reference', async t => {
+  const f = fixture(t);
+  configureOperator(f);
+  fs.writeFileSync(f.textFile, 'reply page');
+  const recorder = fetchRecorder();
+  const sent = await runDirectPost(postInput(f, recorder.fetchImpl, 'reply-page', { page: true, inReplyTo: '223456789012345678' }));
+  assert.equal(sent.status, 'sent');
+  assert.equal(recorder.calls[0].body.message_reference.message_id, '223456789012345678');
+  assert.deepEqual(recorder.calls[0].body.allowed_mentions, { parse: [], users: [OPERATOR_ID] });
 });
 
 test('file page marker counts toward caption limit and survives resume', async t => {
@@ -194,6 +208,11 @@ test('page marker refuses agent, peer, watcher, and malformed configure paths', 
   await assert.rejects(runDirectPost({ ...input, agentMode: true }), /page marker/);
   await assert.rejects(runDirectPost({ ...input, peerRouting: true }), /page marker/);
   await assert.rejects(runDirectPost({ ...input, watcherNotice: {} }), /page marker/);
+  const peer = createPeerService({});
+  await assert.rejects(peer.post({ role: 'announce', text_file: f.textFile, dedupe_key: 'peer-page', page: true }),
+    /invalid announce arguments/);
+  await assert.rejects(peer.send({ peer: 'peer', text: 'peer page', dedupe_key: 'peer-page', page: true }),
+    /invalid peer send arguments/);
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'operator-configure-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
