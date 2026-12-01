@@ -260,7 +260,7 @@ function printUsage(command) {
 
 function configure(args) {
   const operatorId = required(args, 'operator-id');
-  const { isOperatorId, OperatorMentionError } = require('../dist/operator-mention');
+  const { isOperatorId, OperatorMentionError } = require('./operator-mention');
   if (!isOperatorId(operatorId)) throw new OperatorMentionError();
   const { state } = openState(args);
   try {
