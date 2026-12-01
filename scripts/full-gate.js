@@ -741,8 +741,7 @@ async function runFullGate(root, label, entry, args) {
         worker.stdout.destroy(); worker.stderr.destroy();
         clearTimeout(timer);
         removeInterruptHandlers();
-        const lateScan = lateScanDetail(observed);
-        return decline(REASONS.CLEANUP, (lateScan ? lateScan + '; ' : '') + 'owned writer completion is unknown; scratch custody retained');
+        return decline(REASONS.CLEANUP, lateScanDetail(observed) || 'owned writer completion is unknown; scratch custody retained');
       }
       if (closed.code !== 0 || hadPeers || guardianClosed.code !== 0) {
         worker.stdout.destroy(); worker.stderr.destroy();

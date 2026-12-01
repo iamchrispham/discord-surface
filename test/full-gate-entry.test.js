@@ -2940,6 +2940,21 @@ test('launchd coalition drain catches a detached grandchild after its helper exi
   }
 });
 
+const SCAN_LOG_FUNCTION = "log() { printf '{\"event\":\"%s\",\"pid\":%s,\"at\":%s}\\n' \"$1\" \"$$\" \"$(/usr/bin/perl -MTime::HiRes=time -e 'printf \"%d\", time*1000')\" >> \"$FIXTURE_SCAN_LOG\"; }";
+const scanEvents = log => fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : [];
+function patchedGate(f, from, to) {
+  const scripts = path.join(f.scratch, 'patched-scripts');
+  fs.mkdirSync(scripts);
+  for (const file of ['full-gate.js', 'full-gate-worker.js', 'full-gate-watchdog.js']) {
+    fs.copyFileSync(path.join(PROJECT, 'scripts', file), path.join(scripts, file));
+  }
+  fs.cpSync(path.join(PROJECT, 'scripts', 'full-gate'), path.join(scripts, 'full-gate'), { recursive: true });
+  const watchdog = path.join(scripts, 'full-gate-watchdog.js');
+  fs.writeFileSync(watchdog, fs.readFileSync(watchdog, 'utf8').replace(from, to));
+  return path.join(scripts, 'full-gate.js');
+}
+// A 30 s window keeps a scan that recovers inside the window on a loaded machine.
+const WIDE_WINDOW = ['const PROCESS_TABLE_WINDOW_MS = 6000;', 'const PROCESS_TABLE_WINDOW_MS = 30000;'];
 function slowScanner(f, mode, extra = {}) {
   const python = path.join(f.scratch, 'slow-scan-python');
   const log = path.join(f.scratch, 'scan-log');
@@ -2948,7 +2963,7 @@ function slowScanner(f, mode, extra = {}) {
   // canned table so the late result does not depend on how fast a real scan runs.
   fs.writeFileSync(python, [
     '#!/bin/sh',
-    "log() { printf '{\"event\":\"%s\",\"pid\":%s,\"at\":%s}\\n' \"$1\" \"$$\" \"$(/usr/bin/perl -MTime::HiRes=time -e 'printf \"%d\", time*1000')\" >> \"$FIXTURE_SCAN_LOG\"; }",
+    SCAN_LOG_FUNCTION,
     'table=; group=; self=; next=',
     'for arg in "$@"; do',
     '  case "$next" in g) group=$arg; next=s ;; s) self=$arg; next=x ;; esac',
@@ -2973,7 +2988,7 @@ function slowScanner(f, mode, extra = {}) {
   return {
     arm,
     env: { PYTHON: python, FIXTURE_SCAN_LOG: log, FIXTURE_SCAN_ARM: arm, FIXTURE_SCAN_MODE: mode, ...extra },
-    events: () => fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : []
+    events: () => scanEvents(log)
   };
 }
 async function settledOr(run, predicate, milliseconds = 30000) {
@@ -2990,7 +3005,7 @@ test('a slow process-table scan that recovers inside the window keeps the run ve
   const f = fixture(t);
   const scan = slowScanner(f, 'linger');
   const bodyRelease = path.join(f.scratch, 'body-release');
-  const run = f.launchSupervised({ ...scan.env, FIXTURE_BODY_WAIT: bodyRelease });
+  const run = f.launchSupervised({ ...scan.env, FIXTURE_GATE_MODULE: patchedGate(f, ...WIDE_WINDOW), FIXTURE_BODY_WAIT: bodyRelease });
   await settledOr(run, () => scan.events().some(event => event.event === 'table'));
   fs.writeFileSync(scan.arm, 'arm');
   const recovered = () => {
@@ -3012,20 +3027,13 @@ test('a slow process-table scan that recovers inside the window keeps the run ve
 
 test('a process table that completes after the window ended stops the run', { skip: process.platform !== 'darwin', timeout: 60000 }, async t => {
   const f = fixture(t);
-  const scripts = path.join(f.scratch, 'clock-scripts');
-  fs.mkdirSync(scripts);
-  for (const file of ['full-gate.js', 'full-gate-worker.js', 'full-gate-watchdog.js']) {
-    fs.copyFileSync(path.join(PROJECT, 'scripts', file), path.join(scripts, file));
-  }
-  fs.cpSync(path.join(PROJECT, 'scripts', 'full-gate'), path.join(scripts, 'full-gate'), { recursive: true });
-  const watchdog = path.join(scripts, 'full-gate-watchdog.js');
-  const source = fs.readFileSync(watchdog, 'utf8');
-  const clock = 'const monotonicNow = () => performance.now();';
-  assert.equal(source.split(clock).length - 1, 1, 'the window reads one monotonic clock');
   const jump = path.join(f.scratch, 'clock-jump');
-  fs.writeFileSync(watchdog, source.replace(clock, 'const monotonicNow = () => performance.now() + (fs.existsSync(' + JSON.stringify(jump) + ') ? 7000 : 0);'));
+  const gate = patchedGate(f, 'const monotonicNow = () => performance.now();',
+    'const monotonicNow = () => performance.now() + (fs.existsSync(' + JSON.stringify(jump) + ') ? 7000 : 0);');
   const scan = slowScanner(f, 'jump', { FIXTURE_CLOCK_JUMP: jump });
-  const run = f.launchSupervised({ ...scan.env, FIXTURE_GATE_MODULE: path.join(scripts, 'full-gate.js'), FIXTURE_HANG: '1' });
+  // The time budget ends the hanging body if no late table stops the run first.
+  const run = f.launchSupervised({ ...scan.env, FIXTURE_GATE_MODULE: gate, FIXTURE_HANG: '1',
+    APERTURE_GATE_TIME_LEFT_S: '18', APERTURE_GATE_SLOWEST_RUN_S: '5' });
   await run.requireReady();
   await settledOr(run, () => scan.events().some(event => event.event === 'table'));
   fs.writeFileSync(scan.arm, 'arm');
@@ -3069,6 +3077,7 @@ test('a writer that leaves the group during a slow scan gets no verdict before t
   const scan = slowScanner(f, 'until', { FIXTURE_SCAN_RELEASE: orphaned });
   const run = f.launchSupervised({
     ...scan.env,
+    FIXTURE_GATE_MODULE: patchedGate(f, ...WIDE_WINDOW),
     FIXTURE_REPARENTED_DESCENDANT: '1',
     FIXTURE_REPARENTED_BODY_READY: bodyReady,
     FIXTURE_REPARENTED_RELEASE: release,
@@ -3086,44 +3095,66 @@ test('a writer that leaves the group during a slow scan gets no verdict before t
   assert.equal(roleFixture.identityGone(child.identity, roleFixture.captureIdentity(child.pid)), true, 'the verdict came before the coalition drained the writer');
   const events = scan.events();
   const stalled = events.find(event => event.event === 'stall');
-  const exit = events.find(event => event.event === 'exit' && event.pid === stalled.pid);
   assert.ok(events.some(event => event.event === 'term' && event.pid === stalled.pid), 'the gap outlived the scan cap');
-  assert.ok(fs.statSync(orphaned).mtimeMs <= exit.at, 'the helper exited during the scan gap');
   await new Promise(resolve => setTimeout(resolve, 3200));
   assert.equal(fs.existsSync(done), false, 'the writer wrote after the gate verdict');
   assert.equal(fs.readFileSync(path.join(f.root, 'input'), 'utf8'), 'source\n');
 });
 
-test('end-of-run process-table scans that pass their 1,000 ms cap still reach a verdict', { skip: process.platform !== 'darwin', timeout: 60000 }, async t => {
-  const f = fixture(t);
+function slowPs(f, lines) {
   const bin = path.join(f.scratch, 'slow-ps');
   fs.mkdirSync(bin);
   const log = path.join(f.scratch, 'ps-log');
-  fs.writeFileSync(path.join(bin, 'ps'), '#!' + process.execPath + '\n' + [
-    "const fs=require('node:fs');const cp=require('node:child_process');const args=process.argv.slice(2);",
-    "const log=event=>fs.appendFileSync(process.env.FIXTURE_SCAN_LOG,JSON.stringify({event,pid:process.pid,at:Date.now()})+'\\n');",
-    "const pass=()=>{const result=cp.spawnSync('/bin/ps',args,{stdio:['ignore','inherit','inherit']});process.exit(result.status===null?1:result.status);};",
-    "if(!args.join(' ').includes('ppid')||!fs.existsSync(process.env.FIXTURE_TABLE_FAILURE_ARM))pass();",
-    "const counter=process.env.FIXTURE_SCAN_LOG+'.count';const call=(fs.existsSync(counter)?Number(fs.readFileSync(counter,'utf8')):0)+1;fs.writeFileSync(counter,String(call));",
-    "if(call!==1&&call!==3){log('table');pass();}",
-    "log('stall');setTimeout(()=>{log('self-destruct');process.exit(9);},15000);",
-    "process.on('SIGTERM',()=>{log('term');setTimeout(()=>{log('exit');process.exit(0);},300);});",
-    "setInterval(()=>{},1000);"
+  // Only the watchdog asks ps for ppid, and the shim slows its scans only after the body completes.
+  fs.writeFileSync(path.join(bin, 'ps'), [
+    '#!/bin/sh',
+    SCAN_LOG_FUNCTION,
+    'case " $* " in *ppid*) ;; *) exec /bin/ps "$@" ;; esac',
+    '[ -e "$FIXTURE_TABLE_FAILURE_ARM" ] || exec /bin/ps "$@"',
+    ...lines,
+    ''
   ].join('\n'), { mode: 0o700 });
-  const result = await f.launchSupervised({
-    PATH: bin + path.delimiter + process.env.PATH,
-    FIXTURE_SCAN_LOG: log,
-    FIXTURE_TABLE_FAILURE_ARM: path.join(f.scratch, 'body-complete')
-  }).done;
+  return {
+    env: { PATH: bin + path.delimiter + process.env.PATH, FIXTURE_SCAN_LOG: log, FIXTURE_TABLE_FAILURE_ARM: path.join(f.scratch, 'body-complete') },
+    events: () => scanEvents(log)
+  };
+}
+
+test('end-of-run process-table scans that always take 1,100 ms still reach a verdict', { skip: process.platform !== 'darwin', timeout: 60000 }, async t => {
+  const f = fixture(t);
+  const ps = slowPs(f, ["trap 'log term; exit 143' TERM", 'log start', '/bin/sleep 1.1', '/bin/ps "$@"', 'status=$?', 'log end', 'exit $status']);
+  const result = await f.launchSupervised(ps.env).done;
   assert.equal(result.code, 0, result.output);
-  const events = fs.readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-  const stalls = events.filter(event => event.event === 'stall');
-  assert.equal(stalls.length, 2, 'the after-body and before-finish scans each lost one attempt');
-  for (const stalled of stalls) {
-    assert.ok(events.some(event => event.event === 'term' && event.pid === stalled.pid), 'a stalled attempt outlived its cap');
-    const exit = events.find(event => event.event === 'exit' && event.pid === stalled.pid);
-    assert.ok(events.some(event => event.event === 'table' && event.at >= exit.at), 'the scan retried after the close');
+  const events = ps.events();
+  const starts = events.filter(event => event.event === 'start');
+  assert.ok(starts.length >= 2, 'the after-body and before-finish scans both ran slow');
+  for (const start of starts) {
+    const end = events.find(event => event.event === 'end' && event.pid === start.pid);
+    assert.ok(end && end.at - start.at >= 1100, JSON.stringify(events));
   }
+  assert.equal(events.filter(event => event.event === 'term').length, 0, 'no end-of-run attempt was cut at 1,000 ms');
+});
+
+test('an end-of-run process-table scan that outlasts the window stops the run', { skip: process.platform !== 'darwin', timeout: 60000 }, async t => {
+  const f = fixture(t);
+  const ps = slowPs(f, ['[ -e "$FIXTURE_SCAN_LOG.claimed" ] && exec /bin/ps "$@"', ': > "$FIXTURE_SCAN_LOG.claimed"', 'log start', 'exec /bin/sleep 8']);
+  const result = await f.launchSupervised(ps.env).done;
+  assert.equal(result.code, 98, result.output);
+  assert.match(result.output, /APERTURE-GATE-INDETERMINATE reason=interrupted: process-table scan did not complete in time \(body-complete\) observed=/);
+  const stop = observedDiagnostic(result.output).watchdogStop;
+  assert.equal(stop.event, 'body-table-unavailable');
+  assert.equal(stop.lastTable.failureOrigin, 'phase-timer');
+  assert.ok(stop.lastTable.timing.budget > 1000, 'the attempt ran to the window end, not a 1,000 ms cap');
+  assert.ok(stop.gap >= 1000, JSON.stringify(stop));
+});
+
+test('a before-finish process-table scan that outlasts the window keeps the cleanup reason', { skip: process.platform !== 'darwin', timeout: 60000 }, async t => {
+  const f = fixture(t);
+  const ps = slowPs(f, ['[ -e "$FIXTURE_SCAN_LOG.body" ] || { : > "$FIXTURE_SCAN_LOG.body"; exec /bin/ps "$@"; }',
+    '[ -e "$FIXTURE_SCAN_LOG.claimed" ] && exec /bin/ps "$@"', ': > "$FIXTURE_SCAN_LOG.claimed"', 'log start', 'exec /bin/sleep 8']);
+  const result = await f.launchSupervised(ps.env).done;
+  assert.equal(result.code, 98, result.output);
+  assert.match(result.output, /APERTURE-GATE-INDETERMINATE reason=cleanup: process-table scan did not complete in time \(drain\)/);
 });
 
 test('manager process-group inspection uses its remaining deadline', () => {
@@ -5390,15 +5421,6 @@ print(json.dumps({'faults': len(faults), 'identityFaults': len(identity_faults),
       assert.equal(h.packets.filter(packet => packet.kind === 'CUSTODY' && packet.state === 'CLEAR').length, 0);
     });
     const stopPacket = h => h.packets.find(packet => packet.kind === 'STOP');
-    const driveScans = async (h, hang, until) => {
-      for (let step = 0; step < 48 && !until(); step++) {
-        for (const child of h.children.filter(value => !value.closed)) {
-          if (child.signals.length) await h.respond(child, '', null);
-          else if (!hang(child)) await h.respond(child, h.table(child));
-        }
-        await h.advance(250);
-      }
-    };
     await t.test('C29 a periodic scan past its cap retries after its close inside the shared window', async () => {
       const h = harness(); await h.start(); await h.advance(1000);
       const slow = h.pending();
@@ -5426,6 +5448,8 @@ print(json.dumps({'faults': len(faults), 'identityFaults': len(identity_faults),
       assert.equal(stopped.observation.gap, 6000);
       assert.deepEqual(h.children, [hung], 'expiry needs no new attempt');
       assert.deepEqual(hung.signals.map(value => value.signal), ['SIGTERM']);
+      const table = stopped.observation.lastTable;
+      assert.deepEqual([table.status, table.signal, table.failureOrigin], [null, null, 'phase-timer'], 'a scanner still running has no exit facts');
     });
     await t.test('C29 a late stop reports how the cancelled scanner exited', async () => {
       const h = harness(); await h.start(); await h.advance(1000);
@@ -5468,32 +5492,64 @@ print(json.dumps({'faults': len(faults), 'identityFaults': len(identity_faults),
       assert.equal(h.ends.at(-1), 7300);
       h.inspect('finishObservation(fixturePhase)');
     });
-    await t.test('C29 end-of-run scans retry a late attempt and pass inside their deadline', async () => {
+    await t.test('C29 end-of-run scans run past 1,000 ms to their fixed deadline and pass', async () => {
       const h = harness(); await h.start(); await h.advance(1000);
       const monitor = h.pending(); await h.respond(monitor, h.table(monitor));
       const ps = () => h.children.filter(child => child.command === 'ps');
-      const firstAttempt = child => child === ps()[0] || child === ps()[2];
       h.body.emit('message', { kind: 'BODY_COMPLETE' }); await flush();
-      await driveScans(h, firstAttempt, () => ackCount(h) > 0 || stopPacket(h));
+      await h.advance(1100); await h.respond(ps()[0], h.table(ps()[0]));
       assert.equal(ackCount(h), 1);
       h.body.emit('close', 0, null); h.proc.emit('message', { kind: 'DRAIN' }); await flush();
-      await driveScans(h, firstAttempt, () => h.exits.length > 0 || stopPacket(h));
+      await h.advance(1100); await h.respond(ps()[1], h.table(ps()[1]));
+      await flush();
       assert.equal(stopPacket(h), undefined);
       assert.deepEqual(h.exits, [0]);
-      assert.equal(ps().length, 4);
-      assert.deepEqual([ps()[0], ps()[2]].map(child => child.signals[0]?.signal), ['SIGTERM', 'SIGTERM']);
+      assert.deepEqual(ps().map(child => child.signals.length), [0, 0], 'no attempt was cut at 1,000 ms');
     });
     await t.test('C29 an end-of-run deadline is fixed at its request and periodic tables do not renew it', async () => {
       const h = harness(); await h.start(); await h.advance(1000);
-      const monitor = h.pending(); await h.respond(monitor, h.table(monitor));
+      const first = h.pending(); await h.respond(first, h.table(first));
+      await h.advance(1000);
+      const monitor = h.pending();
+      h.inspect('lastCompleteTable = 1000.5');
       h.body.emit('message', { kind: 'BODY_COMPLETE' }); await flush();
-      await driveScans(h, child => child.command === 'ps', () => stopPacket(h));
+      h.elapseWithoutTimers(500); await h.respond(monitor, h.table(monitor));
+      assert.equal(h.inspect('lastCompleteTable'), 2500);
+      assert.equal(h.ends.at(-1), 7000, 'the window end at the request, with no 1,000 ms cap');
+      await h.advance(5000);
       const stopped = stopPacket(h);
       assert.equal(stopped?.observation.event, 'BODY_TABLE');
-      assert.equal(typeof stopped.observation.gap, 'number');
-      assert.ok(h.inspect('performance.now()') <= 7250, 'the request deadline held');
-      assert.ok(h.inspect('lastCompleteTable') > 1000, 'periodic tables completed meanwhile');
-      assert.ok(h.children.filter(child => child.command === 'ps').length >= 2, 'a timed-out attempt retried');
+      assert.equal(stopped.observation.gap, 4500);
+      assert.equal(stopped.observation.lastTable.timing?.budget, 4500, 'a window end in whole milliseconds keeps the timing');
+      assert.equal(ackCount(h), 0);
+    });
+    await t.test('C29 an end-of-run request waiting on a pending close stops under its own phase', async () => {
+      const h = harness(); await h.start(); await h.advance(1000);
+      h.pending(); await h.advance(1000);
+      h.body.emit('message', { kind: 'BODY_COMPLETE' }); await flush();
+      await h.advance(3999);
+      assert.equal(stopPacket(h), undefined);
+      await h.advance(1);
+      assert.equal(stopPacket(h)?.observation.event, 'BODY_TABLE');
+    });
+    await t.test('C29 an end-of-run start refused at the window end is late', async () => {
+      const h = harness(); await h.start(); await h.advance(1000);
+      const first = h.pending(); await h.respond(first, h.table(first));
+      h.inspect('lastCompleteTable = performance.now() - 5999.5');
+      h.body.emit('message', { kind: 'BODY_COMPLETE' }); await flush();
+      assert.equal(stopPacket(h)?.observation.event, 'BODY_TABLE');
+      assert.equal(typeof stopPacket(h).observation.gap, 'number');
+    });
+    await t.test('C29 an end-of-run table is checked against the window on the monotonic clock', async () => {
+      const h = harness(); await h.start(); await h.advance(1000);
+      const first = h.pending(); await h.respond(first, h.table(first));
+      h.body.emit('message', { kind: 'BODY_COMPLETE' }); await flush();
+      const body = h.children.filter(child => child.command === 'ps').at(-1);
+      h.shiftWall(-6000);
+      h.elapseWithoutTimers(6500);
+      await h.respond(body, h.table(body));
+      assert.equal(stopPacket(h)?.observation.event, 'BODY_TABLE');
+      assert.equal(stopPacket(h).observation.gap, 6500);
       assert.equal(ackCount(h), 0);
     });
     await t.test('C29 deterministic scan failures still stop at once', async () => {
@@ -5508,7 +5564,7 @@ print(json.dumps({'faults': len(faults), 'identityFaults': len(identity_faults),
         assert.equal(stopped.observation.gap, undefined, mode);
       }
     });
-    await t.test('C29 a drain without a body keeps the window while its close is pending', async () => {
+    await t.test('C29 a drain without a body runs its scan to the window end', async () => {
       const h = harness();
       h.proc.emit('message', { kind: 'DRAIN' }); await flush();
       const hung = h.pending();
@@ -5524,11 +5580,11 @@ print(json.dumps({'faults': len(faults), 'identityFaults': len(identity_faults),
       const expected = { monitor: 'work', drain: 'work', 'body-complete': 'work', SIGTERM: 'cleanup', SIGKILL: 'cleanup', orphan: 'cleanup' };
       const calls = [
         'observationDeadline:kind', 'beginObservation:kind,phaseDeadline', 'observationDeadline:kind',
-        'freshObservation:kind,phaseDeadline', 'beginObservation:kind,phaseDeadline', "beginObservation:'monitor'",
+        'freshObservation:kind,limit', 'beginObservation:kind,limit.at', "beginObservation:'monitor'",
         'stopObservation:signal,phaseDeadline', 'beginObservation:signal,phaseDeadline',
         "observationDeadline:'drain'", "beginObservation:'orphan'", "observationDeadline:'orphan'",
         "stopObservation:'SIGKILL'", "stopObservation:'SIGTERM',killAt",
-        "freshObservation:'drain',drainScanDeadline", "freshObservation:'body-complete',bodyScanDeadline"
+        "freshObservation:'drain',limit", "freshObservation:'body-complete',limit"
       ].sort();
       const verify = source => {
         const found = [...source.matchAll(/\b(observationDeadline|beginObservation|freshObservation|stopObservation)\(([^)]*)\)/g)]

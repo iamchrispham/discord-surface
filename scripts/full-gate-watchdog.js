@@ -175,10 +175,9 @@ const escapedDescendants = new Map();
 let processMonitor;
 let lastCompleteTable = null;
 let lastScanKind = 'monitor';
-let bodyScanDeadline;
-let drainScanDeadline;
 let processTableObservation = null;
 let lastTableExit;
+let endOfRunRequest = null;
 let identityObservation = null;
 const collector = createWatchdogCollector({ spawn });
 let observationGeneration = 0;
@@ -196,25 +195,32 @@ function watchProcessTable() {
   processMonitor = setInterval(monitorDescendants, PROCESS_MONITOR_INTERVAL_MS);
   processMonitor.unref();
 }
-// The collector's wall clock counts whole milliseconds, so a window under 1 ms cannot hold an attempt.
-function windowShut() {
-  return tableWindowLeft() < 1;
+// The collector refuses a start in whole wall milliseconds, so a start refused within 2 ms of the end is late.
+const REFUSED_START_MARGIN_MS = 2;
+function windowShut(margin = 0) {
+  return tableWindowLeft() <= margin;
 }
 function stopLate(kind) {
   stop(SCAN_STOP_EVENTS[kind], undefined, true);
 }
-function scanExpired(limit) {
-  return windowShut() || Date.now() >= limit;
+// An end-of-run scan's deadline is fixed at its request: the window's end on the monotonic clock,
+// or the work deadline on the wall clock. The collector's wall deadline is converted once, here, in
+// whole milliseconds because the stop record keeps an attempt's timing only when every field is an integer.
+function endOfRunDeadline() {
+  const left = tableWindowLeft();
+  return { windowEnd: monotonicNow() + left, at: Math.min(Number(deadline), Math.floor(Date.now() + left)) };
+}
+function endOfRunMissed(limit, margin = 0) {
+  return limit.windowEnd - monotonicNow() <= margin || Date.now() >= Number(deadline);
 }
 // Only a timeout retries; a failure the scanner or the parent reported stops the run.
 function scanTimedOut(phase) {
   return !phase.failed && (!phase.cancelOrigin || SCAN_TIMEOUT_ORIGINS.has(phase.cancelOrigin));
 }
-function scanMayRetry(phase, kind, limit = Infinity, event = SCAN_STOP_EVENTS[kind]) {
+// Only the periodic scan retries a timeout; an end-of-run attempt times out at its fixed deadline.
+function scanFailed(phase, kind, event = SCAN_STOP_EVENTS[kind]) {
   if (!scanTimedOut(phase)) stop(event);
-  else if (scanExpired(limit)) stopLate(kind);
-  else return true;
-  return false;
+  else if (kind !== 'monitor' || windowShut()) stopLate(kind);
 }
 function observationDeadline(kind) {
   const workEnd = Number(deadline);
@@ -230,24 +236,29 @@ function beginObservation(kind, phaseDeadline) {
   const end = observationDeadline(kind);
   const requestedEnd = phaseDeadline === undefined ? end : phaseDeadline;
   if (end === null || !Number.isFinite(requestedEnd)) return null;
-  const work = OBSERVATION_PHASE_BOUNDS[kind] === 'work';
-  if (work) lastScanKind = kind;
-  const windowEnd = work ? Date.now() + tableWindowLeft() : Infinity;
-  const phase = collector.begin(Math.min(Date.now() + PROCESS_OBSERVATION_CAP_MS, requestedEnd, windowEnd, end, Number(callerDeadline)));
+  const scan = Object.hasOwn(SCAN_STOP_EVENTS, kind);
+  if (scan) lastScanKind = kind;
+  const periodic = kind === 'monitor';
+  const windowEnd = periodic ? Math.floor(Date.now() + tableWindowLeft()) : Infinity;
+  // End-of-run scans run uncapped to the deadline fixed at their request.
+  const endOfRun = scan && !periodic;
+  const capEnd = endOfRun ? Infinity : Date.now() + PROCESS_OBSERVATION_CAP_MS;
+  const phase = collector.begin(Math.min(capEnd, requestedEnd, windowEnd, end, Number(callerDeadline)));
   if (phase) Object.assign(phase, { kind, generation: observationGeneration, custody: ++custodySequence });
   return phase;
 }
 function currentObservation(phase) {
   return collector.valid(phase) && phase.generation === observationGeneration;
 }
-async function freshObservation(kind, phaseDeadline) {
+async function freshObservation(kind, limit) {
   const request = ++boundaryRequest;
   boundaryPending = true;
+  endOfRunRequest = { kind, limit };
   await collector.whenClosed();
   if (stopping || request !== boundaryRequest) return null;
   boundaryPending = true;
   ++observationGeneration;
-  return beginObservation(kind, phaseDeadline);
+  return beginObservation(kind, limit.at);
 }
 function finishObservation(phase) {
   if (custodyWait?.phase === phase) custodyWait.finish(false);
@@ -255,6 +266,7 @@ function finishObservation(phase) {
     try { if (process.connected) process.send({ kind: MESSAGES.CUSTODY, state: CUSTODY.CLEAR, phase: phase.custody }, () => {}); } catch {}
   }
   collector.finish(phase);
+  if (endOfRunRequest?.kind === phase?.kind) endOfRunRequest = null;
   if (phase?.generation === observationGeneration) boundaryPending = false;
 }
 async function holdCustody(phase) {
@@ -399,20 +411,18 @@ async function hasLiveEscapedDescendants(rows, phase, freshEscapes) {
 }
 async function monitorDescendants() {
   if (stopping) return;
+  if (endOfRunRequest && endOfRunMissed(endOfRunRequest.limit)) return stopLate(endOfRunRequest.kind);
   if (windowShut() && !collector.live()) return stopLate(lastScanKind);
   if (!body || boundaryPending || collector.owned()) return;
   const phase = beginObservation('monitor');
-  if (!phase) return windowShut() ? stopLate('monitor') : stop(WATCHDOG_STOP_EVENTS.MONITOR_TABLE);
+  if (!phase) return windowShut(REFUSED_START_MARGIN_MS) ? stopLate('monitor') : stop(WATCHDOG_STOP_EVENTS.MONITOR_TABLE);
   try {
     const snapshot = await readProcessTable(phase);
     if (stopping || phase.generation !== observationGeneration) return;
-    if (!snapshot) {
-      scanMayRetry(phase, 'monitor');
-      return;
-    }
+    if (!snapshot) return scanFailed(phase, 'monitor');
     if (windowShut()) return stopLate('monitor');
     await rememberEscapedDescendants(snapshot.rows, phase);
-    if (!stopping && phase.generation === observationGeneration && !currentObservation(phase)) scanMayRetry(phase, 'monitor');
+    if (!stopping && phase.generation === observationGeneration && !currentObservation(phase)) scanFailed(phase, 'monitor');
   } catch (error) { stop(WATCHDOG_STOP_EVENTS.MONITOR_TABLE, error); }
   finally { finishObservation(phase); }
 }
@@ -488,7 +498,7 @@ function stop(event, error, late = false) {
   const gap = late ? Math.round(monotonicNow() - lastCompleteTable) : undefined;
   // A cancelled scanner can exit after its attempt was reported; its exit is known only now.
   const lastTable = processTableObservation && { ...processTableObservation,
-    status: processTableObservation.status ?? lastTableExit?.code, signal: processTableObservation.signal ?? lastTableExit?.signal };
+    status: processTableObservation.status ?? lastTableExit?.code ?? null, signal: processTableObservation.signal ?? lastTableExit?.signal ?? null };
   try { observation = watchdogStopObservation({ event, errorCode: error?.code, lastTable, lastIdentity: identityObservation, gap }); } catch {}
   clearInterval(processMonitor);
   process.on('SIGTERM', () => {});
@@ -532,32 +542,24 @@ async function check() {
   }
   drainCheckInFlight = true;
   let phase;
+  const limit = endOfRunDeadline();
   try {
-    drainScanDeadline ??= Math.min(Number(deadline), Date.now() + tableWindowLeft());
-    phase = await freshObservation('drain', drainScanDeadline);
+    phase = await freshObservation('drain', limit);
     if (stopping) return;
-    if (!phase) return scanExpired(drainScanDeadline) ? stopLate('drain') : stop(WATCHDOG_STOP_EVENTS.DRAIN_TABLE);
+    if (!phase) return endOfRunMissed(limit, REFUSED_START_MARGIN_MS) ? stopLate('drain') : stop(WATCHDOG_STOP_EVENTS.DRAIN_TABLE);
     const table = await readProcessTable(phase);
     if (stopping || phase.generation !== observationGeneration) return;
-    if (!table) {
-      if (scanMayRetry(phase, 'drain', drainScanDeadline)) drainRecheckRequested = true;
-      return;
-    }
-    if (windowShut()) return stopLate('drain');
+    if (!table) return scanFailed(phase, 'drain');
+    if (endOfRunMissed(limit)) return stopLate('drain');
     const freshEscapes = await rememberEscapedDescendants(table.rows, phase);
     const peers = table.rows.filter(row => row.pgid === group && ![process.pid, group, table.scannerPid].includes(row.pid) && !row.state.startsWith('Z'));
     if (peers.length) {
-      drainScanDeadline = undefined;
       drainRecheckRequested = true;
       return;
     }
     const liveEscapes = await hasLiveEscapedDescendants(table.rows, phase, freshEscapes);
     if (stopping || phase.generation !== observationGeneration) return;
-    if (!currentObservation(phase)) {
-      if (scanMayRetry(phase, 'drain', drainScanDeadline, WATCHDOG_STOP_EVENTS.DRAIN_ESCAPES)) drainRecheckRequested = true;
-      return;
-    }
-    drainScanDeadline = undefined;
+    if (!currentObservation(phase)) return scanFailed(phase, 'drain', WATCHDOG_STOP_EVENTS.DRAIN_ESCAPES);
     if (liveEscapes) {
       drainRecheckRequested = true;
       return;
@@ -578,26 +580,19 @@ async function check() {
 async function scanBody() {
   if (bodyScanned || bodyScanRequested || stopping || draining || !body) return;
   bodyScanRequested = true;
-  bodyScanDeadline = Math.min(Number(deadline), Date.now() + tableWindowLeft());
-  await attemptBodyScan();
-}
-function retryBodyScan(phase, event) {
-  if (scanMayRetry(phase, 'body-complete', bodyScanDeadline, event)) setTimeout(attemptBodyScan, PROCESS_MONITOR_INTERVAL_MS);
-}
-async function attemptBodyScan() {
+  const limit = endOfRunDeadline();
+  const phase = await freshObservation('body-complete', limit);
   if (stopping || draining) return;
-  const phase = await freshObservation('body-complete', bodyScanDeadline);
-  if (stopping || draining) return;
-  if (!phase) return scanExpired(bodyScanDeadline) ? stopLate('body-complete') : stop(WATCHDOG_STOP_EVENTS.BODY_TABLE);
+  if (!phase) return endOfRunMissed(limit, REFUSED_START_MARGIN_MS) ? stopLate('body-complete') : stop(WATCHDOG_STOP_EVENTS.BODY_TABLE);
   try {
     const snapshot = await readProcessTable(phase);
     if (stopping || phase.generation !== observationGeneration) return;
-    if (!snapshot) return retryBodyScan(phase);
-    if (windowShut()) return stopLate('body-complete');
+    if (!snapshot) return scanFailed(phase, 'body-complete');
+    if (endOfRunMissed(limit)) return stopLate('body-complete');
     await rememberEscapedDescendants(snapshot.rows, phase);
     if (stopping || draining || phase.generation !== observationGeneration) return;
     if (!process.connected) return stop(WATCHDOG_STOP_EVENTS.BODY_SCAN_UNAVAILABLE);
-    if (!currentObservation(phase)) return retryBodyScan(phase, WATCHDOG_STOP_EVENTS.BODY_SCAN_UNAVAILABLE);
+    if (!currentObservation(phase)) return scanFailed(phase, 'body-complete', WATCHDOG_STOP_EVENTS.BODY_SCAN_UNAVAILABLE);
     bodyScanned = true;
     process.send({ kind: MESSAGES.BODY_SCAN_COMPLETE }, error => { if (error) stop(WATCHDOG_STOP_EVENTS.BODY_SCAN_SEND, error); });
   } catch (error) { stop(WATCHDOG_STOP_EVENTS.BODY_SCAN_SEND, error); }
