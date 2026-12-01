@@ -91,17 +91,35 @@ test('decision rejects malformed operator id before canonical registration', { t
   });
   assert.equal(posts, 0);
   assert.equal(f.state.findDecisionPresentation(f.request), null);
+  f.state.setConfig({ operatorId: OPERATOR_ID });
+  const sent = await presentDecision({ ...f, request: { ...f.request, question: 'A corrected question?' }, token: 'fixture-token',
+    authorizeOrdinary: async () => {}, fetchImpl: async () => { posts += 1; return { ok: true, json: async () => ({ id: '123456789' }) }; } });
+  assert.equal(sent.presentationOutcome, 'sent');
+  assert.equal(posts, 1);
 });
 
-test('decision mention counts toward new registration limit', { timeout: 15000 }, async t => {
+test('decision mention counts toward the limit before registration uses the request id', { timeout: 30000 }, async t => {
   const f = fixture(t);
-  f.request.question = 'q'.repeat(1889);
-  let posts = 0;
-  await assert.rejects(presentDecision({ ...f, token: 'fixture-token', authorizeOrdinary: async () => {},
-    fetchImpl: async () => { posts += 1; return { ok: true, json: async () => ({ id: 'never-sent' }) }; } }),
-  /complete decision with operator mention exceeds one Discord message/);
-  assert.equal(posts, 0);
+  f.request.menu = [{ key: 'promote', consequence: 'publish the reviewed change' }, 'hold=keep the change open'];
+  const route = await resolveCanonicalRoute(f.canonical);
+  const probe = await runCanonicalOperation(route, CANONICAL_OPERATIONS.REGISTER,
+    { ...f.request, requestId: 'mention-limit-probe', question: 'q' }, f.canonical);
+  const probeLines = probe.payload.answers.map(key => probe.payload.consequences?.[key] === undefined
+    ? key : `${key}: ${probe.payload.consequences[key]}`);
+  const longest = 2000 - `<@${OPERATOR_ID}> `.length - `\n\n${probeLines.join('\n')}`.length;
+  const posts = [];
+  const args = { ...f, token: 'fixture-token', authorizeOrdinary: async () => {}, fetchImpl: async (_url, options) => {
+    posts.push(JSON.parse(options.body));
+    return { ok: true, json: async () => ({ id: '123456789' }) };
+  } };
+  await assert.rejects(presentDecision({ ...args, request: { ...f.request, question: 'q'.repeat(longest + 1) } }),
+    /complete decision with operator mention exceeds one Discord message/);
+  assert.equal(posts.length, 0);
   assert.equal(f.state.findDecisionPresentation(f.request), null);
+  const sent = await presentDecision({ ...args, request: { ...f.request, question: 'q'.repeat(longest) } });
+  assert.equal(sent.presentationOutcome, 'sent');
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].content.length, 2000);
 });
 
 test('already registered long decision reopens without a second post', { timeout: 15000 }, async t => {

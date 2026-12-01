@@ -5,14 +5,14 @@ import type { Readiness } from './topic';
 import { DECISION_BUTTON_LIMIT, encodeDecisionCustomId } from './discord-interaction';
 import {
   CANONICAL_OPERATIONS, CANONICAL_RUN_STATUSES, resolveCanonicalRoute, runCanonicalOperation,
-  type CanonicalRegisterInput, type CanonicalRouteOptions
+  type CanonicalMenuItem, type CanonicalRegisterInput, type CanonicalRouteOptions
 } from './decision-canonical';
 import {
   DECISION_TRANSPORT_OUTCOMES, DecisionError,
   type DecisionBinding, type DecisionBindingInput, type DecisionPresentationInput,
   type DecisionPresentationResult, type DecisionPresentation, type DecisionTransportOutcome
 } from './state/decision';
-import { operatorMention, withOperatorMention, type AllowedMentions } from './operator-mention';
+import { operatorMention, withOperatorMention, type AllowedMentions, type OperatorMention } from './operator-mention';
 
 export interface DecisionRequest extends CanonicalRegisterInput {
   channelId: string;
@@ -109,7 +109,36 @@ export function readDecisionRequest(filename: string): DecisionRequest {
   }
 }
 
-function presentationPayload(request: DecisionRequest, raw: unknown, mention: ReturnType<typeof operatorMention>, enforceMentionLimit: boolean) {
+interface DecisionAnswer {
+  key: string;
+  consequence?: string;
+}
+
+const CANONICAL_RESEARCH_ANSWER: DecisionAnswer = { key: 'research', consequence: 'you decide: panel it, then act on the verdict within existing gates' };
+
+function decisionContent(question: string, answers: readonly DecisionAnswer[]): string {
+  return `${question}\n\n${answers.map(({ key, consequence }) => consequence === undefined ? key : `${key}: ${consequence}`).join('\n')}`;
+}
+
+// Mirrors the canonical register's menu shaping so the length check can run before registration spends the request id.
+function registeredContent(request: DecisionRequest): string {
+  const answers = (request.menu as readonly (string | CanonicalMenuItem)[]).map((item): DecisionAnswer => {
+    const raw = typeof item === 'string' ? item : item.consequence ? `${item.key}=${item.consequence}` : item.key;
+    const separator = raw.indexOf('=');
+    if (separator === -1) return { key: raw.toLowerCase() };
+    return { key: raw.slice(0, separator).toLowerCase(), consequence: raw.slice(separator + 1) || undefined };
+  });
+  if (!answers.some(answer => answer.key === CANONICAL_RESEARCH_ANSWER.key)) answers.push(CANONICAL_RESEARCH_ANSWER);
+  return decisionContent(request.question, answers);
+}
+
+function assertMentionFits(mention: OperatorMention, content: string): void {
+  if (withOperatorMention(mention, content).length > 2000) {
+    throw new DecisionError('complete decision with operator mention exceeds one Discord message');
+  }
+}
+
+function presentationPayload(request: DecisionRequest, raw: unknown, mention: OperatorMention, enforceMentionLimit: boolean) {
   const payload = record(raw);
   if (payload.ok !== true || payload.operation !== CANONICAL_OPERATIONS.REGISTER ||
       payload.namespace !== request.namespace || payload.request_id !== request.requestId || payload.target !== request.target) {
@@ -124,11 +153,10 @@ function presentationPayload(request: DecisionRequest, raw: unknown, mention: Re
   if (new Set(keys).size !== keys.length) throw new DecisionError('canonical menu contains duplicate keys');
   const consequences = payload.consequences === undefined ? {} : record(payload.consequences);
   if (Object.keys(consequences).some(key => !keys.includes(key))) throw new DecisionError('canonical consequence has no answer key');
-  const lines = keys.map(key => consequences[key] === undefined ? key : `${key}: ${text(consequences[key], 'canonical consequence', 2000)}`);
-  const content = `${request.question}\n\n${lines.join('\n')}`;
-  if (enforceMentionLimit && withOperatorMention(mention, content).length > 2000) {
-    throw new DecisionError('complete decision with operator mention exceeds one Discord message');
-  }
+  const content = decisionContent(request.question, keys.map(key => ({
+    key, consequence: consequences[key] === undefined ? undefined : text(consequences[key], 'canonical consequence', 2000)
+  })));
+  if (enforceMentionLimit) assertMentionFits(mention, content);
   const components: ButtonRow[] = [];
   keys.forEach((key, index) => {
     if (index % 5 === 0) components.push({ type: 1, components: [] });
@@ -155,6 +183,7 @@ export async function presentDecision({ state, request: raw, token, canonical = 
   if (binding.readiness !== READINESS.READY) throw new DecisionError('decision binding is not ready');
   if (ordinary) await authorizeOrdinary(binding);
   const previous = state.findDecisionPresentation(request);
+  if (previous === null) assertMentionFits(mention, registeredContent(request));
   const savedRoute = previous?.canonicalRoute;
   if (savedRoute && ((canonical.executable !== undefined && path.resolve(canonical.executable) !== savedRoute.executable) ||
       (canonical.stateRoot !== undefined && path.resolve(canonical.stateRoot) !== savedRoute.stateRoot))) {
