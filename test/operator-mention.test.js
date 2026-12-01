@@ -104,6 +104,20 @@ test('marked and unmarked text keep Discord mention parsing closed', async t => 
   assert.deepEqual(unmarked.calls[0].body.allowed_mentions, { parse: [] });
 });
 
+test('page retry after an operator id change keeps its part boundaries', async t => {
+  const f = fixture(t);
+  configureOperator(f, '12345678901234567890');
+  fs.writeFileSync(f.textFile, 'x'.repeat(3000));
+  const first = fetchRecorder({ responses: [response('part-0'), response('part-1', 403)] });
+  assert.equal((await runDirectPost(postInput(f, first.fetchImpl, 'operator-change', { page: true }))).status, 'not_sent');
+  configureOperator(f, '12345678901234567');
+  const retry = fetchRecorder();
+  assert.equal((await runDirectPost(postInput(f, retry.fetchImpl, 'operator-change', { page: true }))).status, 'sent');
+  assert.equal(retry.calls.length, 1);
+  assert.equal(retry.calls[0].body.content, first.calls[1].body.content);
+  assert.equal(first.calls[0].body.content.slice('<@12345678901234567890> '.length) + retry.calls[0].body.content, 'x'.repeat(3000));
+});
+
 test('marked post keeps its reply reference', async t => {
   const f = fixture(t);
   configureOperator(f);

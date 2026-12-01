@@ -27,6 +27,8 @@ export function operatorMention(operatorId: unknown): OperatorMention {
   return { text: `<@${operatorId}>`, allowedMentions: { parse: [], users: [operatorId] } };
 }
 
+export const WIDEST_OPERATOR_MENTION = operatorMention('9'.repeat(20));
+
 export function withOperatorMention(mention: OperatorMention, text: string): string {
   return `${mention.text} ${text}`;
 }

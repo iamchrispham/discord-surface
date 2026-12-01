@@ -1,7 +1,7 @@
 import type { DirectPostBinding, DirectPostState, DirectPostSource } from './contracts';
 import type { DirectPostFileManifest, DirectPostFilePreparation } from '../direct-post-file';
 import { hash, requiredString, inReplyToValue, errorMessage } from './request-values';
-import { withOperatorMention, type OperatorMention } from '../operator-mention';
+import { WIDEST_OPERATOR_MENTION, withOperatorMention, type OperatorMention } from '../operator-mention';
 const crypto = require('node:crypto') as typeof import('node:crypto');
 const fs = require('node:fs') as typeof import('node:fs');
 const path = require('node:path') as typeof import('node:path');
@@ -38,11 +38,17 @@ export function readTextFile(textFile: unknown): DirectPostSource {
   return { sourcePath, text, textHash: hash(text), parts: discordParts(text) };
 }
 
-export function discordParts(text: string): string[] {
+function discordParts(text: string): string[] {
   const parts = splitReply(text);
   if (parts.some(part => !part.trim())) throw new BindingError('text file would produce a blank Discord message; remove excess whitespace');
   if (parts.some(part => part.length > 2000)) throw new BindingError('direct post part exceeds Discord 2000 character limit');
   return parts;
+}
+
+// Cuts against the widest valid mention so a retry after an operator id change keeps the stored part boundaries.
+export function mentionedParts(mention: OperatorMention, text: string): string[] {
+  const [first, ...rest] = discordParts(withOperatorMention(WIDEST_OPERATOR_MENTION, text));
+  return [mention.text + first.slice(WIDEST_OPERATOR_MENTION.text.length), ...rest];
 }
 
 function directPostStateDir(state: DirectPostState, requested: string | undefined): string {
@@ -89,7 +95,7 @@ export function prepareFileSource({ state, requestId, textFile, attachmentFile, 
   }
   if (attachmentFile === undefined) throw new BindingError('attachment-file is required for a file post');
   const captionSource = readTextFile(textFile);
-  if (captionSource.parts.length !== 1 || (mention !== null && discordParts(withOperatorMention(mention, captionSource.text)).length !== 1)) {
+  if (captionSource.parts.length !== 1 || (mention !== null && mentionedParts(mention, captionSource.text).length !== 1)) {
     throw new BindingError('file posts require one Discord message caption');
   }
   let inspected;

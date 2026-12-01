@@ -1,6 +1,6 @@
 import { generationValue, resolveDirectBinding, resolveDedupeKey, requestIdFor, canonicalAddress, resolveAgentAddress, verifyAgentDestination, partMeta } from './direct-post/delivery-identity';
-import { readTextFile, prepareFileSource, discordParts } from './direct-post/source';
-import { operatorMention, withOperatorMention, type AllowedMentions } from './operator-mention';
+import { readTextFile, prepareFileSource, mentionedParts } from './direct-post/source';
+import { operatorMention, type AllowedMentions } from './operator-mention';
 import { hash, requiredString, inReplyToValue, errorMessage } from './direct-post/request-values';
 import {
   AGENT_ROUTING_VERSION,
@@ -202,7 +202,7 @@ async function runDirectPost(input: DirectPostInput): Promise<DirectPostResult> 
   const effectiveReplyTarget = source.filePreparation?.inReplyTo ?? replyTarget;
   const marked = source.filePreparation ? source.filePreparation.page === true : page;
   const mention = marked ? requestedMention ?? operatorMention(operatorId) : null;
-  if (mention !== null) source = { ...source, parts: discordParts(withOperatorMention(mention, source.text)) };
+  if (mention !== null) source = { ...source, parts: mentionedParts(mention, source.text) };
   let deliveryTarget: AgentAddress | null = null;
   let agentPacket: AgentMessage | null = null;
   let agentRequestTarget: AgentAddress | null = null;
