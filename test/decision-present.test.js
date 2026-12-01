@@ -5,10 +5,13 @@ const os = require('node:os');
 const path = require('node:path');
 const { SurfaceState, READINESS } = require('../src/state');
 const { presentDecision, parseDecisionRequest, readDecisionRequest } = require('../src/decision-present');
+const { resolveDirectBinding } = require('../src/direct-post');
+const { CANONICAL_OPERATIONS, resolveCanonicalRoute, runCanonicalOperation } = require('../src/decision-canonical');
 const { decisionPresent } = require('../src/cli');
 const { decodeDecisionCustomId } = require('../src/discord-interaction');
 
 const NATIVE = '9caa5d21-2169-429d-918b-5f08651b5dbd';
+const OPERATOR_ID = '123456789012345678';
 
 function fixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'decision-present-'));
@@ -16,7 +19,7 @@ function fixture(t) {
   const state = new SurfaceState(db);
   const secretFile = path.join(dir, 'secret.env');
   fs.writeFileSync(secretFile, 'DISCORD_TOKEN=fixture-token\n', { mode: 0o600 });
-  state.setConfig({ operatorId: 'operator', guildId: 'guild', secretFile });
+  state.setConfig({ operatorId: OPERATOR_ID, guildId: 'guild', secretFile });
   const binding = state.bindOrdinary({ channelId: 'channel', guildId: 'guild', provider: 'codex', nativeId: NATIVE, workspace: dir },
     { sessionId: NATIVE, threadId: NATIVE }, '100');
   state.recordOrdinaryPreflight(binding, { file: path.join(dir, 'fixture.jsonl'), sessionId: NATIVE, threadId: NATIVE, workspace: dir });
@@ -42,7 +45,8 @@ test('producer sends canonical menu once and reopens saved presentation without 
   assert.deepEqual(first.keys, ['promote', 'hold', 'research']);
   assert.match(posts[0].content, /promote: publish the reviewed change/);
   assert.match(posts[0].content, /research: you decide/);
-  assert.deepEqual(posts[0].allowed_mentions, { parse: [] });
+  assert.deepEqual(posts[0].allowed_mentions, { parse: [], users: [OPERATOR_ID] });
+  assert.equal(posts[0].content, `<@${OPERATOR_ID}> ${first.content}`);
   assert.equal(posts[0].enforce_nonce, true);
   const buttons = posts[0].components.flatMap(row => row.components);
   assert.deepEqual(buttons.map(button => button.label), first.keys);
@@ -56,7 +60,7 @@ test('producer sends canonical menu once and reopens saved presentation without 
     assert.equal(posts.length, 1);
     assert.equal(again.canonicalRoute.stateRoot, f.canonical.stateRoot);
     assert.equal(again.canonicalRoute.telegramRoot, f.canonical.environment.TELEGRAM_ROOT);
-    assert.equal(again.content, posts[0].content);
+    assert.equal(posts[0].content, `<@${OPERATOR_ID}> ${again.content}`);
     await assert.rejects(presentDecision({ ...args, request: { ...f.request, question: 'A different question?' } }), /canonical registration incomplete/);
     assert.equal(posts.length, 1);
   } finally { reopened.close(); }
@@ -74,6 +78,84 @@ test('ambiguous send remains unknown across a repeat and authority failure sends
   assert.equal(calls, 1);
   await assert.rejects(presentDecision({ ...args, request: { ...f.request, generation: 2 } }), /no active ordinary/);
   assert.equal(calls, 1);
+});
+
+test('decision rejects malformed operator id before canonical registration', { timeout: 15000 }, async t => {
+  const f = fixture(t);
+  f.state.setConfig({ operatorId: 'not-a-discord-id' });
+  let posts = 0;
+  await assert.rejects(presentDecision({ ...f, token: 'fixture-token', authorizeOrdinary: async () => {},
+    fetchImpl: async () => { posts += 1; return { ok: true, json: async () => ({ id: 'never-sent' }) }; } }), error => {
+    assert.equal(error.name, 'OperatorMentionError');
+    return true;
+  });
+  assert.equal(posts, 0);
+  assert.equal(f.state.findDecisionPresentation(f.request), null);
+  f.state.setConfig({ operatorId: OPERATOR_ID });
+  const sent = await presentDecision({ ...f, request: { ...f.request, question: 'A corrected question?' }, token: 'fixture-token',
+    authorizeOrdinary: async () => {}, fetchImpl: async () => { posts += 1; return { ok: true, json: async () => ({ id: '123456789' }) }; } });
+  assert.equal(sent.presentationOutcome, 'sent');
+  assert.equal(posts, 1);
+});
+
+test('decision mention counts toward the limit before registration uses the request id', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  f.request.menu = [{ key: 'promote', consequence: 'publish the reviewed change' }, 'hold=keep the change open'];
+  const route = await resolveCanonicalRoute(f.canonical);
+  const probe = await runCanonicalOperation(route, CANONICAL_OPERATIONS.REGISTER,
+    { ...f.request, requestId: 'mention-limit-probe', question: 'q' }, f.canonical);
+  const probeLines = probe.payload.answers.map(key => probe.payload.consequences?.[key] === undefined
+    ? key : `${key}: ${probe.payload.consequences[key]}`);
+  const longest = 2000 - `<@${OPERATOR_ID}> `.length - `\n\n${probeLines.join('\n')}`.length;
+  const posts = [];
+  const args = { ...f, token: 'fixture-token', authorizeOrdinary: async () => {}, fetchImpl: async (_url, options) => {
+    posts.push(JSON.parse(options.body));
+    return { ok: true, json: async () => ({ id: '123456789' }) };
+  } };
+  await assert.rejects(presentDecision({ ...args, request: { ...f.request, question: 'q'.repeat(longest + 1) } }),
+    /complete decision with operator mention exceeds one Discord message/);
+  assert.equal(posts.length, 0);
+  assert.equal(f.state.findDecisionPresentation(f.request), null);
+  const sent = await presentDecision({ ...args, request: { ...f.request, question: 'q'.repeat(longest) } });
+  assert.equal(sent.presentationOutcome, 'sent');
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].content.length, 2000);
+});
+
+test('already registered long decision reopens without a second post', { timeout: 15000 }, async t => {
+  const f = fixture(t);
+  const route = await resolveCanonicalRoute(f.canonical);
+  const probe = await runCanonicalOperation(route, CANONICAL_OPERATIONS.REGISTER,
+    { ...f.request, requestId: 'long-decision-probe', question: 'q', menu: ['hold'] }, f.canonical);
+  const probePayload = probe.payload;
+  const probeLines = probePayload.answers.map(key => probePayload.consequences?.[key] === undefined
+    ? key : `${key}: ${probePayload.consequences[key]}`);
+  const question = 'q'.repeat(2000 - (`\n\n${probeLines.join('\n')}`).length);
+  const request = { ...f.request, requestId: 'long-decision', question, menu: ['hold'] };
+  const registration = await runCanonicalOperation(route, CANONICAL_OPERATIONS.REGISTER, request, f.canonical);
+  assert.equal(registration.status, 'complete');
+  const payload = registration.payload;
+  const lines = payload.answers.map(key => payload.consequences?.[key] === undefined
+    ? key : `${key}: ${payload.consequences[key]}`);
+  const content = `${question}\n\n${lines.join('\n')}`;
+  assert.equal(content.length, 2000);
+  const binding = resolveDirectBinding(f.state, { ...request, ordinary: true });
+  const saved = f.state.registerDecisionPresentation({
+    presentationId: payload.qid, namespace: request.namespace, requestId: request.requestId, qid: payload.qid,
+    questionGeneration: payload.question_generation, target: request.target, guildId: binding.guildId,
+    channelId: binding.channelId, binding: { ...binding, provider: request.provider, readiness: READINESS.READY },
+    keys: payload.answers, content,
+    canonicalRoute: { executable: route.replay.executable, stateRoot: route.replay.stateRoot, telegramRoot: route.replay.telegramRoot }
+  });
+  assert.equal(saved.created, true);
+  const posts = [];
+  const reopened = await presentDecision({ state: f.state, request, token: 'fixture-token', canonical: f.canonical,
+    authorizeOrdinary: async () => {}, fetchImpl: async (_url, options) => {
+      posts.push(JSON.parse(options.body));
+      return { ok: true, json: async () => ({ id: 'must-not-send' }) };
+    } });
+  assert.equal(reopened.content, content);
+  assert.equal(posts.length, 0);
 });
 
 test('public CLI uses ordinary invocation identity and restores signal listeners after completion', { timeout: 15000 }, async t => {
