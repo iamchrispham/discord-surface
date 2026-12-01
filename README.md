@@ -18,6 +18,16 @@ session or change native approval settings.
 | Ask for a decision | Ask a question with buttons and retain its answer. |
 | Exchange work between sessions | Send signed requests and correlated results through the CLI or peer MCP tools. |
 
+## Message notifications
+
+Milestones stay silent. Add `--page` to `post`, `claude-post`, `ordinary-post`, or
+`ordinary-claude-post` when the operator must act elsewhere. The page mentions only the
+configured operator.
+
+A choice or approval is always a decision ask. Use `decision-present` so the operator can answer
+with its buttons. If the response needs a name, identifier, or URL that buttons cannot carry, send
+a page that says where to reply.
+
 The [runtime
 reference](docs/runtime-reference.md)
 covers these commands, their required identities, and recovery after interrupted operations.

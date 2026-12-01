@@ -259,11 +259,14 @@ function printUsage(command) {
 }
 
 function configure(args) {
+  const operatorId = required(args, 'operator-id');
+  const { isOperatorId, OperatorMentionError } = require('../dist/operator-mention');
+  if (!isOperatorId(operatorId)) throw new OperatorMentionError();
   const { state } = openState(args);
   try {
     const secretFile = path.resolve(required(args, 'secret-file'));
     print(state.setConfig({
-      operatorId: required(args, 'operator-id'),
+      operatorId,
       guildId: required(args, 'guild-id'),
       secretFile,
       codexCategoryId: args['codex-category-id'],

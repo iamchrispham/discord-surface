@@ -646,7 +646,8 @@ node src/cli.js claude-post \
 The native ID must resolve to exactly one active conductor binding. Use `--channel-id` if it is
 ambiguous. The command refuses a stale generation and checks authority again before every split
 part. The same `splitReply` implementation and 10,000-character text limit apply to native
-replies and announcements. Mentions are suppressed.
+replies and announcements. Milestones stay silent by default. Add `--page` when the operator must
+act elsewhere. The page mentions only the configured operator.
 
 The CLI requires `--dedupe-key`. Existing callers may use `--request-id` as a legacy alias. If
 both are supplied they must match. Direct JavaScript callers may omit both and retain the
@@ -765,7 +766,9 @@ a prior unlink completed before its `RELEASED` receipt was committed.
 
 ## Decision presentations
 
-`decision-present` presents a question in an existing ordinary-session or conductor binding.
+`decision-present` presents a question in an existing ordinary-session or conductor binding and
+always mentions the configured operator. A choice or approval is always a decision ask. If a page
+asks for input that buttons cannot carry, such as a name, identifier, or URL, say where to reply.
 Ordinary calls verify the native caller against the binding. Conductor calls resolve the
 requested active binding and generation, without the same native caller identity check. The
 canonical question CLI assigns the question identity and answer keys. The adapter stores the

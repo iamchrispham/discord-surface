@@ -12,6 +12,7 @@ import {
   type DecisionBinding, type DecisionBindingInput, type DecisionPresentationInput,
   type DecisionPresentationResult, type DecisionPresentation, type DecisionTransportOutcome
 } from './state/decision';
+import { operatorMention, withOperatorMention, type AllowedMentions } from './operator-mention';
 
 export interface DecisionRequest extends CanonicalRegisterInput {
   channelId: string;
@@ -40,6 +41,7 @@ interface MessageOptions {
   content: string;
   components: ButtonRow[];
   nonce: string;
+  allowedMentions: AllowedMentions;
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
 }
@@ -107,7 +109,7 @@ export function readDecisionRequest(filename: string): DecisionRequest {
   }
 }
 
-function presentationPayload(request: DecisionRequest, raw: unknown) {
+function presentationPayload(request: DecisionRequest, raw: unknown, mention: ReturnType<typeof operatorMention>, enforceMentionLimit: boolean) {
   const payload = record(raw);
   if (payload.ok !== true || payload.operation !== CANONICAL_OPERATIONS.REGISTER ||
       payload.namespace !== request.namespace || payload.request_id !== request.requestId || payload.target !== request.target) {
@@ -124,7 +126,9 @@ function presentationPayload(request: DecisionRequest, raw: unknown) {
   if (Object.keys(consequences).some(key => !keys.includes(key))) throw new DecisionError('canonical consequence has no answer key');
   const lines = keys.map(key => consequences[key] === undefined ? key : `${key}: ${text(consequences[key], 'canonical consequence', 2000)}`);
   const content = `${request.question}\n\n${lines.join('\n')}`;
-  if (content.length > 2000) throw new DecisionError('complete decision exceeds one Discord message');
+  if (enforceMentionLimit && withOperatorMention(mention, content).length > 2000) {
+    throw new DecisionError('complete decision with operator mention exceeds one Discord message');
+  }
   const components: ButtonRow[] = [];
   keys.forEach((key, index) => {
     if (index % 5 === 0) components.push({ type: 1, components: [] });
@@ -143,6 +147,7 @@ export async function presentDecision({ state, request: raw, token, canonical = 
   fetchImpl?: typeof fetch;
 }): Promise<DecisionPresentation> {
   const request = parseDecisionRequest(raw);
+  const mention = operatorMention(state.requireConfig().operatorId);
   const candidate = state.getBinding(request.channelId);
   if (!candidate) throw new DecisionError('decision binding is unavailable');
   const ordinary = state.isOrdinaryBindingRecord(candidate);
@@ -164,7 +169,7 @@ export async function presentDecision({ state, request: raw, token, canonical = 
   if (registration.status !== CANONICAL_RUN_STATUSES.COMPLETE || registration.payload?.ok !== true) {
     throw new DecisionError(`canonical registration incomplete: ${registration.error?.message || registration.payload?.error || registration.status}`);
   }
-  const body = presentationPayload(request, registration.payload);
+  const body = presentationPayload(request, registration.payload, mention, previous === null);
   const saved = state.registerDecisionPresentation({
     presentationId: body.qid, namespace: request.namespace, requestId: request.requestId, qid: body.qid, questionGeneration: body.generation,
     target: request.target, guildId: binding.guildId, channelId: binding.channelId,
@@ -179,7 +184,8 @@ export async function presentDecision({ state, request: raw, token, canonical = 
   try {
     const current = resolveDirectBinding(state, { ...request, ordinary });
     if (current.readiness !== READINESS.READY) throw Object.assign(new DecisionError('decision binding is no longer ready'), { outcome: DECISION_TRANSPORT_OUTCOMES.NOT_SENT });
-    const sent = await sendDiscordMessage({ token, channelId: binding.channelId, content: body.content, components: body.components,
+    const sent = await sendDiscordMessage({ token, channelId: binding.channelId, content: withOperatorMention(mention, body.content),
+      allowedMentions: mention.allowedMentions, components: body.components,
       nonce: discordNonce(`decision-presentation:${binding.channelId}:${body.qid}:${body.generation}`, 0), signal, fetchImpl });
     messageId = text(sent.id, 'sent message id', 128);
     outcome = DECISION_TRANSPORT_OUTCOMES.SENT;
