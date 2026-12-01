@@ -1,13 +1,15 @@
 'use strict';
 
 const { spawn } = require('node:child_process');
-const { createWatchdogCollector, COLLECTOR_CHECKPOINTS, COLLECTOR_CHECKPOINT_PREFIX } = require('./full-gate/watchdog-collector');
+const { createWatchdogCollector, COLLECTOR_CHECKPOINTS, COLLECTOR_CHECKPOINT_PREFIX, COLLECTOR_FAILURE_ORIGINS } = require('./full-gate/watchdog-collector');
 const fs = require('node:fs');
-const { MESSAGES, CUSTODY, WATCHDOG_STOP_EVENTS, gateSyscallObservation, watchdogStopObservation, REASONS, NO_VERDICT, canFinish, NO_VERDICT_SECRET } = require('./full-gate');
+const { MESSAGES, CUSTODY, WATCHDOG_STOP_EVENTS, SCAN_STOP_EVENTS, gateSyscallObservation, watchdogStopObservation, REASONS, NO_VERDICT, canFinish, NO_VERDICT_SECRET } = require('./full-gate');
 const [deadline, callerDeadline, leader, entry, ...args] = process.argv.slice(2);
 const group = Number(leader);
 const PROCESS_MONITOR_INTERVAL_MS = 1000;
 const PROCESS_OBSERVATION_CAP_MS = 1000;
+const PROCESS_TABLE_WINDOW_MS = 6000;
+const SCAN_TIMEOUT_ORIGINS = new Set([COLLECTOR_FAILURE_ORIGINS.PHASE_TIMER, COLLECTOR_FAILURE_ORIGINS.RUN_EXPIRED, COLLECTOR_FAILURE_ORIGINS.CLOSE_INVALID]);
 const OBSERVATION_PHASE_BOUNDS = Object.freeze({
   monitor: 'work',
   drain: 'work',
@@ -171,7 +173,12 @@ let bodyExited = false;
 let orphan = false;
 const escapedDescendants = new Map();
 let processMonitor;
+let lastCompleteTable = null;
+let lastScanKind = 'monitor';
+let bodyScanDeadline;
+let drainScanDeadline;
 let processTableObservation = null;
+let lastTableExit;
 let identityObservation = null;
 const collector = createWatchdogCollector({ spawn });
 let observationGeneration = 0;
@@ -180,6 +187,35 @@ let boundaryPending = false;
 let terminationStage = null;
 let custodySequence = 0;
 let custodyWait;
+const monotonicNow = () => performance.now();
+function tableWindowLeft() {
+  return lastCompleteTable === null ? Infinity : lastCompleteTable + PROCESS_TABLE_WINDOW_MS - monotonicNow();
+}
+function watchProcessTable() {
+  lastCompleteTable = monotonicNow();
+  processMonitor = setInterval(monitorDescendants, PROCESS_MONITOR_INTERVAL_MS);
+  processMonitor.unref();
+}
+// The collector's wall clock counts whole milliseconds, so a window under 1 ms cannot hold an attempt.
+function windowShut() {
+  return tableWindowLeft() < 1;
+}
+function stopLate(kind) {
+  stop(SCAN_STOP_EVENTS[kind], undefined, true);
+}
+function scanExpired(limit) {
+  return windowShut() || Date.now() >= limit;
+}
+// Only a timeout retries; a failure the scanner or the parent reported stops the run.
+function scanTimedOut(phase) {
+  return !phase.failed && (!phase.cancelOrigin || SCAN_TIMEOUT_ORIGINS.has(phase.cancelOrigin));
+}
+function scanMayRetry(phase, kind, limit = Infinity, event = SCAN_STOP_EVENTS[kind]) {
+  if (!scanTimedOut(phase)) stop(event);
+  else if (scanExpired(limit)) stopLate(kind);
+  else return true;
+  return false;
+}
 function observationDeadline(kind) {
   const workEnd = Number(deadline);
   const cleanupEnd = Number(callerDeadline);
@@ -194,21 +230,24 @@ function beginObservation(kind, phaseDeadline) {
   const end = observationDeadline(kind);
   const requestedEnd = phaseDeadline === undefined ? end : phaseDeadline;
   if (end === null || !Number.isFinite(requestedEnd)) return null;
-  const phase = collector.begin(Math.min(Date.now() + PROCESS_OBSERVATION_CAP_MS, requestedEnd, end, Number(callerDeadline)));
+  const work = OBSERVATION_PHASE_BOUNDS[kind] === 'work';
+  if (work) lastScanKind = kind;
+  const windowEnd = work ? Date.now() + tableWindowLeft() : Infinity;
+  const phase = collector.begin(Math.min(Date.now() + PROCESS_OBSERVATION_CAP_MS, requestedEnd, windowEnd, end, Number(callerDeadline)));
   if (phase) Object.assign(phase, { kind, generation: observationGeneration, custody: ++custodySequence });
   return phase;
 }
 function currentObservation(phase) {
   return collector.valid(phase) && phase.generation === observationGeneration;
 }
-async function freshObservation(kind) {
+async function freshObservation(kind, phaseDeadline) {
   const request = ++boundaryRequest;
   boundaryPending = true;
   await collector.whenClosed();
   if (stopping || request !== boundaryRequest) return null;
   boundaryPending = true;
   ++observationGeneration;
-  return beginObservation(kind);
+  return beginObservation(kind, phaseDeadline);
 }
 function finishObservation(phase) {
   if (custodyWait?.phase === phase) custodyWait.finish(false);
@@ -233,9 +272,10 @@ async function holdCustody(phase) {
       resolve(phase.custodyHeld);
     };
     custodyWait = { phase, finish };
+    const lost = () => { phase.failed = true; finish(false); };
     try {
-      process.send({ kind: MESSAGES.CUSTODY, state: CUSTODY.BEGIN, phase: phase.custody }, error => { if (error) finish(false); });
-    } catch { finish(false); }
+      process.send({ kind: MESSAGES.CUSTODY, state: CUSTODY.BEGIN, phase: phase.custody }, error => { if (error) lost(); });
+    } catch { lost(); }
   });
 }
 async function readProcessIdentities(pids, phase) {
@@ -274,10 +314,11 @@ function sameProcessIdentity(expected, actual) {
   return typeof expected === 'string' && expected.length > 0 && expected === actual;
 }
 async function readProcessTable(phase) {
-  processTableObservation = null;
+  processTableObservation = lastTableExit = null;
   const nativeMonitor = process.platform === 'darwin' && phase.kind === 'monitor';
   phase.nativeMonitor = nativeMonitor;
-  if (nativeMonitor) identityObservation = null;
+  // An identity read belongs to the table before it, so a stop never reports one from an earlier attempt.
+  identityObservation = null;
   if (!await holdCustody(phase)) return null;
   const unresolvedScope = new Set([...escapedDescendants].filter(([, identity]) => identity === null).map(([pid]) => pid));
   const command = nativeMonitor ? process.env.PYTHON || 'python3' : 'ps';
@@ -286,6 +327,8 @@ async function readProcessTable(phase) {
       ...[...unresolvedScope].map(String)]
     : ['-A', '-o', 'pid=,ppid=,pgid=,stat='];
   const result = await collector.run(phase, command, args, { ...process.env, LC_ALL: 'C' });
+  lastTableExit = phase.childExit;
+  if (result.status !== 0 && !SCAN_TIMEOUT_ORIGINS.has(result.failureOrigin)) phase.failed = true;
   try {
     processTableObservation = gateSyscallObservation({ outcome: result.status === 0 ? 'subprocess-complete' : 'command-failed', pid: result.pid, status: result.status, signal: result.signal, errorCode: result.error?.code, childErrorCode: result.childErrorCode, failureOrigin: result.failureOrigin, timing: result.timing });
   } catch {}
@@ -304,6 +347,7 @@ async function readProcessTable(phase) {
   }).filter(Boolean).filter(row => row.pid !== result.pid);
   if (!rows.some(row => row.pid === process.pid)) {
     if (processTableObservation) processTableObservation.outcome = 'self-missing';
+    phase.failed = true;
     return null;
   }
   // Native enumeration can truncate during churn, so only a full ps boundary may clear custody.
@@ -336,6 +380,7 @@ async function rememberEscapedDescendants(rows, phase) {
       }
     }
   }
+  if (currentObservation(phase)) lastCompleteTable = monotonicNow();
   return freshEscapes;
 }
 async function hasLiveEscapedDescendants(rows, phase, freshEscapes) {
@@ -353,15 +398,21 @@ async function hasLiveEscapedDescendants(rows, phase, freshEscapes) {
   return false;
 }
 async function monitorDescendants() {
-  if (!body || stopping || boundaryPending || collector.owned()) return;
+  if (stopping) return;
+  if (windowShut() && !collector.live()) return stopLate(lastScanKind);
+  if (!body || boundaryPending || collector.owned()) return;
   const phase = beginObservation('monitor');
-  if (!phase) return stop(WATCHDOG_STOP_EVENTS.MONITOR_TABLE);
+  if (!phase) return windowShut() ? stopLate('monitor') : stop(WATCHDOG_STOP_EVENTS.MONITOR_TABLE);
   try {
     const snapshot = await readProcessTable(phase);
     if (stopping || phase.generation !== observationGeneration) return;
-    if (!snapshot) return stop(WATCHDOG_STOP_EVENTS.MONITOR_TABLE);
+    if (!snapshot) {
+      scanMayRetry(phase, 'monitor');
+      return;
+    }
+    if (windowShut()) return stopLate('monitor');
     await rememberEscapedDescendants(snapshot.rows, phase);
-    if (!stopping && phase.generation === observationGeneration && !currentObservation(phase)) stop(WATCHDOG_STOP_EVENTS.MONITOR_TABLE);
+    if (!stopping && phase.generation === observationGeneration && !currentObservation(phase)) scanMayRetry(phase, 'monitor');
   } catch (error) { stop(WATCHDOG_STOP_EVENTS.MONITOR_TABLE, error); }
   finally { finishObservation(phase); }
 }
@@ -424,7 +475,7 @@ async function finishStop() {
     process.exit(NO_VERDICT);
   }, 50);
 }
-function stop(event, error) {
+function stop(event, error, late = false) {
   if (stopping) return;
   stopping = true;
   clearTimeout(drainRecheckTimer);
@@ -434,7 +485,11 @@ function stop(event, error) {
   ++observationGeneration;
   boundaryPending = false;
   let observation;
-  try { observation = watchdogStopObservation({ event, errorCode: error?.code, lastTable: processTableObservation, lastIdentity: identityObservation }); } catch {}
+  const gap = late ? Math.round(monotonicNow() - lastCompleteTable) : undefined;
+  // A cancelled scanner can exit after its attempt was reported; its exit is known only now.
+  const lastTable = processTableObservation && { ...processTableObservation,
+    status: processTableObservation.status ?? lastTableExit?.code, signal: processTableObservation.signal ?? lastTableExit?.signal };
+  try { observation = watchdogStopObservation({ event, errorCode: error?.code, lastTable, lastIdentity: identityObservation, gap }); } catch {}
   clearInterval(processMonitor);
   process.on('SIGTERM', () => {});
   collector.cancel();
@@ -478,21 +533,31 @@ async function check() {
   drainCheckInFlight = true;
   let phase;
   try {
-    phase = await freshObservation('drain');
+    drainScanDeadline ??= Math.min(Number(deadline), Date.now() + tableWindowLeft());
+    phase = await freshObservation('drain', drainScanDeadline);
     if (stopping) return;
-    if (!phase) return stop(WATCHDOG_STOP_EVENTS.DRAIN_TABLE);
+    if (!phase) return scanExpired(drainScanDeadline) ? stopLate('drain') : stop(WATCHDOG_STOP_EVENTS.DRAIN_TABLE);
     const table = await readProcessTable(phase);
     if (stopping || phase.generation !== observationGeneration) return;
-    if (!table) return stop(WATCHDOG_STOP_EVENTS.DRAIN_TABLE);
+    if (!table) {
+      if (scanMayRetry(phase, 'drain', drainScanDeadline)) drainRecheckRequested = true;
+      return;
+    }
+    if (windowShut()) return stopLate('drain');
     const freshEscapes = await rememberEscapedDescendants(table.rows, phase);
     const peers = table.rows.filter(row => row.pgid === group && ![process.pid, group, table.scannerPid].includes(row.pid) && !row.state.startsWith('Z'));
     if (peers.length) {
+      drainScanDeadline = undefined;
       drainRecheckRequested = true;
       return;
     }
     const liveEscapes = await hasLiveEscapedDescendants(table.rows, phase, freshEscapes);
     if (stopping || phase.generation !== observationGeneration) return;
-    if (!currentObservation(phase)) return stop(WATCHDOG_STOP_EVENTS.DRAIN_ESCAPES);
+    if (!currentObservation(phase)) {
+      if (scanMayRetry(phase, 'drain', drainScanDeadline, WATCHDOG_STOP_EVENTS.DRAIN_ESCAPES)) drainRecheckRequested = true;
+      return;
+    }
+    drainScanDeadline = undefined;
     if (liveEscapes) {
       drainRecheckRequested = true;
       return;
@@ -513,16 +578,26 @@ async function check() {
 async function scanBody() {
   if (bodyScanned || bodyScanRequested || stopping || draining || !body) return;
   bodyScanRequested = true;
-  const phase = await freshObservation('body-complete');
+  bodyScanDeadline = Math.min(Number(deadline), Date.now() + tableWindowLeft());
+  await attemptBodyScan();
+}
+function retryBodyScan(phase, event) {
+  if (scanMayRetry(phase, 'body-complete', bodyScanDeadline, event)) setTimeout(attemptBodyScan, PROCESS_MONITOR_INTERVAL_MS);
+}
+async function attemptBodyScan() {
   if (stopping || draining) return;
-  if (!phase) return stop(WATCHDOG_STOP_EVENTS.BODY_TABLE);
+  const phase = await freshObservation('body-complete', bodyScanDeadline);
+  if (stopping || draining) return;
+  if (!phase) return scanExpired(bodyScanDeadline) ? stopLate('body-complete') : stop(WATCHDOG_STOP_EVENTS.BODY_TABLE);
   try {
     const snapshot = await readProcessTable(phase);
     if (stopping || phase.generation !== observationGeneration) return;
-    if (!snapshot) return stop(WATCHDOG_STOP_EVENTS.BODY_TABLE);
+    if (!snapshot) return retryBodyScan(phase);
+    if (windowShut()) return stopLate('body-complete');
     await rememberEscapedDescendants(snapshot.rows, phase);
     if (stopping || draining || phase.generation !== observationGeneration) return;
-    if (!currentObservation(phase) || !process.connected) return stop(WATCHDOG_STOP_EVENTS.BODY_SCAN_UNAVAILABLE);
+    if (!process.connected) return stop(WATCHDOG_STOP_EVENTS.BODY_SCAN_UNAVAILABLE);
+    if (!currentObservation(phase)) return retryBodyScan(phase, WATCHDOG_STOP_EVENTS.BODY_SCAN_UNAVAILABLE);
     bodyScanned = true;
     process.send({ kind: MESSAGES.BODY_SCAN_COMPLETE }, error => { if (error) stop(WATCHDOG_STOP_EVENTS.BODY_SCAN_SEND, error); });
   } catch (error) { stop(WATCHDOG_STOP_EVENTS.BODY_SCAN_SEND, error); }
@@ -537,12 +612,15 @@ process.on('message', message => {
     body = true;
     try { process.send({ kind: MESSAGES.START }, error => { if (error) stop(WATCHDOG_STOP_EVENTS.PARENT_STOP, error); }); }
     catch (error) { stop(WATCHDOG_STOP_EVENTS.PARENT_STOP, error); }
-    processMonitor = setInterval(monitorDescendants, PROCESS_MONITOR_INTERVAL_MS);
-    processMonitor.unref();
+    watchProcessTable();
   }
   if (message.kind === MESSAGES.BODY_COMPLETE) scanBody();
   if (message.kind === MESSAGES.BODY_EXIT && body) bodyExited = true;
-  if (message.kind === MESSAGES.DRAIN && !draining && (!body || bodyExited)) { draining = true; check(); }
+  if (message.kind === MESSAGES.DRAIN && !draining && (!body || bodyExited)) {
+    draining = true;
+    if (!body) watchProcessTable();
+    check();
+  }
   if (message.kind === MESSAGES.STOP) { orphan ||= Boolean(message.orphan); stop(WATCHDOG_STOP_EVENTS.PARENT_STOP); }
 });
 process.on('disconnect', () => { orphan = true; custodyWait?.finish(true); stop(WATCHDOG_STOP_EVENTS.PARENT_DISCONNECT); });

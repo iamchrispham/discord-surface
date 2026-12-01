@@ -31,6 +31,7 @@ function createWatchdogCollector({ spawn, now = Date.now, monotonicNow = () => p
     const phase = owner;
     if (!phase || !phase.live) return;
     phase.live = false;
+    phase.cancelOrigin = origin;
     clearTimer(phase.timer);
     phase.pending?.(failure(phase, code, origin));
     signal('SIGTERM');
@@ -67,6 +68,7 @@ function createWatchdogCollector({ spawn, now = Date.now, monotonicNow = () => p
     return new Promise(resolve => {
       Object.assign(phase.timing, { run: now() - phase.startedAt, returned: null, spawn: null, data: null, exit: null, close: null, stderr: null, error: null, checkpoint: null });
       phase.childErrorCode = undefined;
+      const childExit = phase.childExit = {};
       let settled = false;
       const settle = result => {
         if (settled) return;
@@ -114,7 +116,7 @@ function createWatchdogCollector({ spawn, now = Date.now, monotonicNow = () => p
       const stderrError = value => cancel(value.code || 'EIO', COLLECTOR_FAILURE_ORIGINS.STDERR_ERROR);
       // Callback offsets distinguish observed stages, not OS scheduling times.
       const spawned = () => { phase.timing.spawn = now() - phase.startedAt; };
-      const exited = () => { phase.timing.exit = now() - phase.startedAt; };
+      const exited = (code, signal) => { phase.timing.exit = now() - phase.startedAt; childExit.code = code; childExit.signal = signal; };
       child.stdout.on('error', stdoutError);
       child.stderr.on('error', stderrError);
       child.stdout.on('data', stdout);
@@ -143,7 +145,7 @@ function createWatchdogCollector({ spawn, now = Date.now, monotonicNow = () => p
       });
     });
   }
-  return { begin, run, valid, finish, cancel, signal, owned: () => owner !== null, whenClosed: () => owner ? owner.closure : Promise.resolve() };
+  return { begin, run, valid, finish, cancel, signal, owned: () => owner !== null, live: () => owner?.live === true, whenClosed: () => owner ? owner.closure : Promise.resolve() };
 }
 
 module.exports = { createWatchdogCollector, COLLECTOR_FAILURE_ORIGINS, COLLECTOR_TIMING_FIELDS, COLLECTOR_CHECKPOINTS, COLLECTOR_CHECKPOINT_PREFIX };
