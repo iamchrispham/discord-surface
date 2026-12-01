@@ -148,7 +148,7 @@ test('generic bind acquires qualified history before activation', { timeout: 800
       process.env.DISCORD_SURFACE_PROVISION_LOCK_HELD = '1';
       const argv = process.argv;
       try {
-        process.argv = ['node', 'cli.js', 'configure', '--state-dir', dir, '--operator-id', 'operator',
+        process.argv = ['node', 'cli.js', 'configure', '--state-dir', dir, '--operator-id', '123456789012345678',
           '--guild-id', 'guild', '--secret-file', path.join(dir, 'discord.env')];
         await main();
         process.argv = ['node', 'cli.js', 'bind', '--state-dir', dir, '--channel-id', '500', '--guild-id', 'guild',
@@ -288,7 +288,7 @@ test('provision acquires qualified history before activation', { timeout: 8000 }
       const { main } = require('../src/cli');
       const argv = process.argv;
       try {
-        process.argv = ['node', 'cli.js', 'configure', '--state-dir', dir, '--operator-id', 'operator',
+        process.argv = ['node', 'cli.js', 'configure', '--state-dir', dir, '--operator-id', '123456789012345678',
           '--guild-id', 'guild', '--secret-file', path.join(dir, 'discord.env')];
         await main();
         process.env.DISCORD_SURFACE_PROVISION_LOCK_HELD = '1';
