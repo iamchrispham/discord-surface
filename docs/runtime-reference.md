@@ -646,8 +646,9 @@ node src/cli.js claude-post \
 The native ID must resolve to exactly one active conductor binding. Use `--channel-id` if it is
 ambiguous. The command refuses a stale generation and checks authority again before every split
 part. The same `splitReply` implementation and 10,000-character text limit apply to native
-replies and announcements. Milestones stay silent by default. Add `--page` when the operator must
-act elsewhere. The page mentions only the configured operator.
+replies and announcements. Session replies, peer announcements and milestones without `--page`
+mention nobody. Add `--page` when the operator must act elsewhere. The page mentions only the
+configured operator, once, in its first part.
 
 The CLI requires `--dedupe-key`. Existing callers may use `--request-id` as a legacy alias. If
 both are supplied they must match. Direct JavaScript callers may omit both and retain the

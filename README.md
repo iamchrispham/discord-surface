@@ -22,7 +22,7 @@ session or change native approval settings.
 
 Milestones stay silent. Add `--page` to `post`, `claude-post`, `ordinary-post`, or
 `ordinary-claude-post` when the operator must act elsewhere. The page mentions only the
-configured operator.
+configured operator. A decision ask always mentions the operator and takes no flag.
 
 A choice or approval is always a decision ask. Use `decision-present` so the operator can answer
 with its buttons. If the response needs a name, identifier, or URL that buttons cannot carry, send
