@@ -88,6 +88,12 @@ test('marked and unmarked text keep Discord mention parsing closed', async t => 
   assert.deepEqual(retry.calls[0].body.allowed_mentions, { parse: [] });
   await assert.rejects(runDirectPost(postInput(f, retry.fetchImpl, 'split-page', { page: false })), /identity conflicts/);
 
+  const plain = fetchRecorder();
+  await runDirectPost(postInput(f, plain.fetchImpl, 'unmarked-split'));
+  assert.equal(plain.calls.length, 2);
+  assert.equal(plain.calls[0].body.content.startsWith('@everyone <@&role> <@999999999999999999> '), true);
+  for (const call of plain.calls) assert.deepEqual(call.body.allowed_mentions, { parse: [] });
+
   fs.writeFileSync(f.textFile, `<@${OPERATOR_ID}> unmarked text`);
   const unmarked = fetchRecorder();
   await runDirectPost(postInput(f, unmarked.fetchImpl, 'unmarked-operator-text'));
@@ -128,6 +134,37 @@ test('file page marker counts toward caption limit and survives resume', async t
   assert.deepEqual(payload.allowed_mentions, { parse: [], users: [OPERATOR_ID] });
 });
 
+test('file page marker cannot change on an admitted request', async t => {
+  const f = fixture(t);
+  configureOperator(f);
+  const captionFile = path.join(f.dir, 'caption.txt');
+  const sourceFile = path.join(f.dir, 'report.bin');
+  fs.writeFileSync(captionFile, 'file caption');
+  fs.writeFileSync(sourceFile, Buffer.from([1, 2, 3]));
+  const fileInput = (fetchImpl, page) => postInput(f, fetchImpl, 'file-marker', { textFile: captionFile, attachmentFile: sourceFile, page });
+  const rejected = await runDirectPost(fileInput(async () => response('file-rejected', 403), false));
+  assert.equal(rejected.status, 'not_sent');
+  const resend = multipartRecorder();
+  await assert.rejects(runDirectPost(fileInput(resend.fetchImpl, true)), /file request cannot override immutable page/);
+  assert.equal(resend.calls.length, 0);
+});
+
+test('file preparation refuses a part claim whose marker differs', async t => {
+  const f = fixture(t);
+  configureOperator(f);
+  const captionFile = path.join(f.dir, 'caption.txt');
+  const sourceFile = path.join(f.dir, 'report.bin');
+  fs.writeFileSync(captionFile, 'file caption');
+  fs.writeFileSync(sourceFile, Buffer.from([1, 2, 3]));
+  const claim = f.state.beginDirectPostPart.bind(f.state);
+  f.state.beginDirectPostPart = ({ page: _page, ...meta }) => claim(meta);
+  const recorder = multipartRecorder();
+  await assert.rejects(runDirectPost(postInput(f, recorder.fetchImpl, 'claim-marker', {
+    textFile: captionFile, attachmentFile: sourceFile, page: true
+  })), /preparation cannot override immutable page/);
+  assert.equal(recorder.calls.length, 0);
+});
+
 test('invalid operator id fails before direct-post custody and leaves key free', async t => {
   const f = fixture(t);
   configureOperator(f, 'not-a-discord-id');
@@ -137,6 +174,12 @@ test('invalid operator id fails before direct-post custody and leaves key free',
     return true;
   });
   assert.equal(f.state.directPostRows('invalid-page').length, 0);
+  const sourceFile = path.join(f.dir, 'report.bin');
+  fs.writeFileSync(sourceFile, Buffer.from([1, 2, 3]));
+  await assert.rejects(runDirectPost(postInput(f, fetchRecorder().fetchImpl, 'invalid-file-page', {
+    attachmentFile: sourceFile, page: true
+  })), error => error.name === 'OperatorMentionError');
+  assert.equal(f.state.directPostFilePreparation('invalid-file-page'), null);
   configureOperator(f);
   const recorder = fetchRecorder();
   const sent = await runDirectPost(postInput(f, recorder.fetchImpl, 'invalid-page', { page: true }));
