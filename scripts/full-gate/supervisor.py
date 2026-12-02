@@ -214,9 +214,54 @@ def _write_job_output(descriptor, payload, deadline=None, logical_state=None, in
     return offset
 
 
-_TERMINAL_MARKER = b"APERTURE-GATE-INDETERMINATE reason="
+_GATE_TOKEN = b"APERTURE-GATE-INDETERMINATE"
+# Same length as the token, so source offsets and delivery counts stay valid after a rewrite.
+_RELAYED_TOKEN = b"BODY-REPORTED-INDETERMINATE"
+_TERMINAL_MARKER = _GATE_TOKEN + b" reason="
 _OUTPUT_CHUNK_SIZE = 64 * 1024
 _ACTIVE_TERMINAL_OUTPUT = None
+
+
+def _rewrite_gate_token(payload, before=b""):
+    context = before[-(len(_GATE_TOKEN) - 1):]
+    window = context + payload
+    at = window.find(_GATE_TOKEN)
+    if at < 0:
+        return payload
+    rewritten = bytearray(payload)
+    while at >= 0:
+        start = max(at, len(context))
+        rewritten[start - len(context):at + len(_GATE_TOKEN) - len(context)] = _RELAYED_TOKEN[start - at:]
+        at = window.find(_GATE_TOKEN, at + len(_GATE_TOKEN))
+    return bytes(rewritten)
+
+
+def _token_prefix_length(payload):
+    size = min(len(payload), len(_GATE_TOKEN) - 1)
+    while size and not payload.endswith(_GATE_TOKEN[:size]):
+        size -= 1
+    return size
+
+
+def _has_gate_token(path):
+    carry = b""
+    try:
+        with open(path, "rb") as handle:
+            while True:
+                payload = handle.read(_OUTPUT_CHUNK_SIZE)
+                if not payload:
+                    return False
+                if _GATE_TOKEN in carry + payload:
+                    return True
+                carry = payload[-(len(_GATE_TOKEN) - 1):]
+    except OSError:
+        return True
+
+
+def _declaration_line(reason, detail):
+    text = str(detail or reason).replace("\r", "\\r").replace("\n", "\\n")
+    text = text.replace(_GATE_TOKEN.decode(), _RELAYED_TOKEN.decode())
+    return _TERMINAL_MARKER + (reason + ": " + text + "\n").encode("utf-8", errors="replace")
 
 
 def split_terminal_output(payload, result):
@@ -281,6 +326,8 @@ class TerminalOutput:
         self.output_failure = None
         self.retirement_failure = None
         self.marker_attempted = False
+        self.rewritten = False
+        self.stripped_markers = 0
         self.recovery_path = None
         self.recovery_prepared = None
         self.recovery_staged = False
@@ -379,7 +426,7 @@ class TerminalOutput:
 
     def add_capture(self, name, *, replay=True):
         handle = tempfile.NamedTemporaryFile(mode="w+b", prefix="dsg-output-", delete=False)
-        self.outputs.append({"name": name, "path": handle.name, "replay": replay, "candidate": False})
+        self.outputs.append({"name": name, "path": handle.name, "replay": replay, "candidate": False, "original": True})
         self.capture_handles.append(handle)
         return handle
 
@@ -672,6 +719,7 @@ class TerminalOutput:
                             if value == 10:
                                 if candidate is None:
                                     candidate = {"path": path, "start": marker_start, "end": offset + 1}
+                                self.stripped_markers += 1
                                 in_marker = False
                                 marker_start = None
                                 line_start = True
@@ -729,11 +777,12 @@ class TerminalOutput:
             self.fail_output(str(error))
             return None
 
-    def _relay_range(self, descriptor, source, start, end, prefix=b""):
+    def _relay_range(self, descriptor, source, start, end, prefix=b"", rewrite=True):
         state = {"attempted": False}
         written_total = 0
         first = True
         last = None
+        before = b""
         try:
             with open(source, "rb") as handle:
                 handle.seek(start)
@@ -745,7 +794,14 @@ class TerminalOutput:
                     payload = handle.read(min(chunk_limit, remaining))
                     if not payload:
                         return written_total, False, last
-                    wire = prefix + payload if first and prefix else payload
+                    held = _token_prefix_length(payload) if rewrite and len(payload) < remaining else 0
+                    if 0 < held < len(payload):
+                        handle.seek(-held, 1)
+                        payload = payload[:-held]
+                    relayed = _rewrite_gate_token(payload, before) if rewrite else payload
+                    self.rewritten = self.rewritten or relayed is not payload
+                    before = (before + payload[-len(_GATE_TOKEN):])[-len(_GATE_TOKEN):]
+                    wire = prefix + relayed if first and prefix else relayed
                     written = _write_job_output(descriptor, wire, self.deadline, state)
                     state["attempted"] = True
                     written_total += written
@@ -821,8 +877,9 @@ class TerminalOutput:
         replay_raw_markers = self.reason is None and self.output_complete and self.retirement_complete
         withheld = []
         output_line_start = self.cursor.get("output_line_start", True) if self.cursor is not None else True
+        error_line_start = True
         if self.output_complete:
-            # stderr goes first so its failure stops publication before raw marker bytes reach stdout.
+            # stderr goes first so its failure stops publication before held stdout ranges are replayed.
             for output in sorted(self.outputs, key=lambda output: output["name"] != "stderr"):
                 path = output.get("publish_path")
                 if not output["replay"] or path is None:
@@ -838,6 +895,8 @@ class TerminalOutput:
                 self.accepted_offsets[name] = written
                 if name == "stdout" and last is not None:
                     output_line_start = last == 10
+                if name == "stderr" and last is not None:
+                    error_line_start = last == 10
                 if output.get("pending_marker") and self.cursor is not None:
                     self.cursor["offset"] = output["source_start"] + written
                     if last is not None:
@@ -850,6 +909,23 @@ class TerminalOutput:
                 if not delivered:
                     self.fail_output("final " + name + " relay was incomplete")
                     break
+
+        _, declared, _, promoted = select_terminal_outcome(
+            result, self.reason, self.detail, self.output_complete, self.retirement_complete, candidate
+        )
+        held = self.verdict_range_count + self.stripped_markers + (pending is not None)
+        originals = []
+        if self.rewritten or held > (promoted is not None):
+            originals = [output["path"] for output in self.outputs if output.get("original") and output.get("size") != 0]
+        if originals and declared is None:
+            notice = (("" if error_line_start else "\n") + "full gate rewrote or withheld body output carrying its"
+                      " token; original output retained at " + ", ".join(originals) + "\n").encode("utf-8", errors="replace")
+            try:
+                noticed = _write_job_output(sys.stderr.fileno(), notice, self.deadline, {"attempted": False}) == len(notice)
+            except (OSError, ValueError):
+                noticed = False
+            if not noticed:
+                self.fail_output("rewritten output notice was incomplete")
 
         def selected_record():
             code, reason, detail, selected_candidate = select_terminal_outcome(
@@ -864,10 +940,9 @@ class TerminalOutput:
                         detail = _join_detail(detail, "incomplete gate marker retained at " + retained)
                     if withheld:
                         detail = _join_detail(detail, "withheld gate output retained at " + ", ".join(withheld))
-                marker = ("APERTURE-GATE-INDETERMINATE reason=" + reason + ": " + str(detail or reason) + "\n").encode(
-                    "utf-8", errors="replace"
-                )
-                return code, marker
+                    if originals:
+                        detail = _join_detail(detail, "original output retained at " + ", ".join(originals))
+                return code, _declaration_line(reason, detail)
             return code, selected_candidate
 
         code, marker = selected_record()
@@ -881,7 +956,7 @@ class TerminalOutput:
             prefix = b"" if output_line_start else b"\n"
             if isinstance(marker, dict):
                 written, delivered, _ = self._relay_range(
-                    sys.stdout.fileno(), marker["path"], marker["start"], marker["end"], prefix=prefix
+                    sys.stdout.fileno(), marker["path"], marker["start"], marker["end"], prefix=prefix, rewrite=False
                 )
             else:
                 wire = prefix + marker if prefix else marker
@@ -909,13 +984,28 @@ class TerminalOutput:
             self.cursor["retain_output"] = self.cursor.get("retain_output", False) or not complete or bool(withheld)
         if complete:
             for path in self.evidence_paths:
-                if path == retained or path in withheld:
+                if path == retained or path in withheld or path in originals:
                     continue
                 try:
                     os.unlink(path)
                 except OSError:
                     pass
         return code
+
+    def publish_fallback(self, error):
+        if self.marker_attempted:
+            return NO_VERDICT
+        self.marker_attempted = True
+        try:
+            if self.deadline is not None and not clock_now() < self.deadline:
+                return NO_VERDICT
+            # Where stdout stopped is unknown after a publication error, so the line starts its own.
+            line = b"\n" + _declaration_line("cleanup", self._failure_detail("gate publication failed: " + str(error)))
+            # No deadline argument: one non-blocking attempt, never a wait for the reader.
+            _write_job_output(sys.stdout.fileno(), line)
+        except Exception:
+            pass
+        return NO_VERDICT
 
 
 def no_verdict(reason, detail, *, stdout_cursor=None, stdout_deadline=None):
@@ -925,10 +1015,9 @@ def no_verdict(reason, detail, *, stdout_cursor=None, stdout_deadline=None):
             reason, detail, stdout_cursor=stdout_cursor, stdout_deadline=stdout_deadline
         )
         return NO_VERDICT
-    prefix = "\n" if stdout_cursor and not stdout_cursor["output_line_start"] else ""
-    line = prefix + "APERTURE-GATE-INDETERMINATE reason=" + reason + ": " + detail + "\n"
+    prefix = b"\n" if stdout_cursor and not stdout_cursor["output_line_start"] else b""
     try:
-        payload = line.encode("utf-8", errors="replace")
+        payload = prefix + _declaration_line(reason, detail)
         delivered = _write_job_output(sys.stdout.fileno(), payload, stdout_deadline) == len(payload)
         if stdout_cursor is not None:
             stdout_cursor["verdict_delivery_complete"] = delivered
@@ -1605,7 +1694,6 @@ def _stream_stdout(path, cursor, final=False, deadline=None, interrupted=None):
             payload = handle.read(64 * 1024)
     except FileNotFoundError:
         return offset
-    marker = b"APERTURE-GATE-INDETERMINATE reason="
     pending = cursor.get("pending_marker")
     if pending is not None:
         newline = payload.find(b"\n")
@@ -1622,8 +1710,8 @@ def _stream_stdout(path, cursor, final=False, deadline=None, interrupted=None):
         return cursor["offset"]
     if not payload:
         return offset
-    starts_marker = cursor["source_line_start"] and payload.startswith(marker)
-    at = 0 if starts_marker else payload.find(b"\n" + marker) + 1
+    starts_marker = cursor["source_line_start"] and payload.startswith(_TERMINAL_MARKER)
+    at = 0 if starts_marker else payload.find(b"\n" + _TERMINAL_MARKER) + 1
     if at == 0 and not starts_marker:
         at = -1
     if at == 0:
@@ -1645,13 +1733,18 @@ def _stream_stdout(path, cursor, final=False, deadline=None, interrupted=None):
         tail_at = payload.rfind(b"\n") + 1
         if tail_at or cursor["source_line_start"]:
             tail = payload[tail_at:]
-            if tail and marker.startswith(tail):
+            if tail and _TERMINAL_MARKER.startswith(tail):
                 payload = payload[:tail_at]
+        payload = payload[:len(payload) - _token_prefix_length(payload)]
     if not payload:
         return offset
+    before = cursor.get("relay_before", b"")
+    relayed = _rewrite_gate_token(payload, before)
+    if terminal is not None and relayed is not payload:
+        terminal.rewritten = True
     write_state = {}
     try:
-        written = _write_job_output(sys.stdout.fileno(), payload, deadline, write_state, interrupted=interrupted)
+        written = _write_job_output(sys.stdout.fileno(), relayed, deadline, write_state, interrupted=interrupted)
     except (OSError, ValueError) as error:
         if terminal is not None:
             terminal.fail_output("live stdout relay failed: " + str(error))
@@ -1660,6 +1753,8 @@ def _stream_stdout(path, cursor, final=False, deadline=None, interrupted=None):
     if written:
         cursor["source_line_start"] = cursor["output_line_start"] = payload[written - 1:written] == b"\n"
         cursor["offset"] += written
+        # A partial write can stop inside a token, and the next read needs the bytes ahead of it.
+        cursor["relay_before"] = (before + payload[max(0, written - len(_GATE_TOKEN)):written])[-len(_GATE_TOKEN):]
     if write_state.get("destination_failed"):
         if terminal is not None:
             terminal.fail_output("live stdout relay destination failed")
@@ -1705,6 +1800,17 @@ def _emit_job_stderr(path, stdout_path, result, emit, cursor, deadline):
     if not terminal.add_file("stderr", path, replay=True):
         cursor["retain_output"] = True
         return False
+    captured = {output["path"] for output in terminal.outputs if output.get("original")}
+    if path not in captured:
+        terminal.outputs[-1]["original"] = True
+    if stdout_path not in captured and (
+        terminal.rewritten or terminal.verdict_range_count or pending is not None
+        or any(_has_gate_token(output["path"]) for output in terminal.outputs if output["name"] == "stdout" and output["replay"])
+    ):
+        if not terminal.add_file("original-stdout", stdout_path, replay=False):
+            cursor["retain_output"] = True
+            return False
+        terminal.outputs[-1]["original"] = True
     return True
 
 
@@ -2229,13 +2335,15 @@ def run(argv):
         result = _run(argv)
     except OSError as error:
         terminal.request("setup", str(error))
+    except Exception as error:
+        terminal.request("cleanup", "gate supervisor failed: " + type(error).__name__ + ": " + str(error))
     finally:
         terminal.close_captures()
         _ACTIVE_TERMINAL_OUTPUT = previous
     try:
         return terminal.publish(result)
-    except Exception:
-        return NO_VERDICT
+    except Exception as error:
+        return terminal.publish_fallback(error)
 
 
 if __name__ == "__main__":
