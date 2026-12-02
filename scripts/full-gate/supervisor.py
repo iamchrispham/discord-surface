@@ -2337,6 +2337,8 @@ def run(argv):
         terminal.request("setup", str(error))
     except Exception as error:
         terminal.request("cleanup", "gate supervisor failed: " + type(error).__name__ + ": " + str(error))
+        # Descendants and scratch are unknown after an unexpected error, so captured output stays on disk.
+        terminal.fail_retirement("process and scratch retirement unknown after the supervisor error")
     finally:
         terminal.close_captures()
         _ACTIVE_TERMINAL_OUTPUT = previous

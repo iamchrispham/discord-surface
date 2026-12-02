@@ -1666,6 +1666,26 @@ def public_run_exception():
     require_one_supervisor_declaration(out, err, b"cleanup", "unexpected supervisor error")
 
 
+def public_mid_run_exception():
+    def failing_drain(scope, accepted, created, clock):
+        def drain(deadline):
+            raise RuntimeError("injected mid-run failure")
+        scope["wait_for_owned_children"] = drain
+
+        def write(fd, payload, deadline=None, logical_state=None, *, interrupted=None):
+            accepted[fd].extend(payload)
+            return len(payload)
+        return write
+
+    code, out, err, _ = public_run(b"OUT\n", b"ERR_LINE\n", 0, write=failing_drain)
+    require(code == 98, "a mid-run supervisor error passed")
+    require_one_supervisor_declaration(out, err, b"cleanup", "mid-run supervisor error")
+    named = out.split(b"output evidence retained at ", 1)[-1].rstrip(b"\n").decode().split(", ")
+    kept = [Path(path).read_bytes() for path in named if Path(path).is_file()]
+    require(b"OUT\n" in kept and b"ERR_LINE\n" in kept,
+            "a mid-run supervisor error discarded or did not name the command's output: " + repr(out))
+
+
 def public_no_token():
     for code in (0, 98):
         result, out, err, owner = public_run(b"RAW_EXIT_" + str(code).encode() + b"\n", b"ERR\n", code)
@@ -1923,6 +1943,8 @@ with tempfile.TemporaryDirectory(prefix="gate-terminal-unit-") as root:
             public_no_token()
         elif scenario == "public-run-exception":
             public_run_exception()
+        elif scenario == "public-mid-run-exception":
+            public_mid_run_exception()
         elif scenario.startswith("public-replay-"):
             public_replay_failure(scenario.removeprefix("public-replay-"))
         elif scenario.startswith("public-fallback-"):

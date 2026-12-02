@@ -22,7 +22,7 @@ for (const scenario of [
   'public-one-line-declaration', 'public-no-token',
   'public-replay-partial-write', 'public-replay-deadline', 'public-replay-short-read',
   'public-fallback-error', 'public-fallback-partial', 'public-fallback-blocked', 'public-fallback-expired',
-  'public-run-exception'
+  'public-run-exception', 'public-mid-run-exception'
 ]) {
   test('terminal output owner: ' + scenario, {
     timeout: 30000,
