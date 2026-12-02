@@ -66,12 +66,25 @@ function gateSyscallObservation(value) {
   }
   return observation;
 }
+const SCAN_STOP_EVENTS = Object.freeze({
+  monitor: WATCHDOG_STOP_EVENTS.MONITOR_TABLE,
+  'body-complete': WATCHDOG_STOP_EVENTS.BODY_TABLE,
+  drain: WATCHDOG_STOP_EVENTS.DRAIN_TABLE
+});
 function watchdogStopObservation(value) {
   if (!value || !Object.values(WATCHDOG_STOP_EVENTS).includes(value.event)) return null;
-  return {
+  const observation = {
     event: value.event, errorCode: gateErrorCode(value.errorCode), lastTable: gateSyscallObservation(value.lastTable),
     lastIdentity: gateSyscallObservation(value.lastIdentity), upstreamOrigin: 'UNKNOWN'
   };
+  // gap is ms since the last complete table, one number because the diagnostic is bounded at 1 KiB.
+  if (Object.values(SCAN_STOP_EVENTS).includes(value.event) && Number.isSafeInteger(value.gap) && value.gap >= 0) observation.gap = value.gap;
+  return observation;
+}
+function lateScanDetail(observed) {
+  const stop = observed.firstStop?.event === 'watchdog-stop' ? observed.watchdogStop : null;
+  const phase = stop?.gap === undefined ? undefined : Object.keys(SCAN_STOP_EVENTS).find(kind => SCAN_STOP_EVENTS[kind] === stop.event);
+  return phase && 'process-table scan did not complete in time (' + phase + ')';
 }
 const MESSAGES = Object.freeze({ READY: 'ready', ADMIT: 'admit', ADMISSION_EXIT: 'admission-exit', START: 'start', BODY_COMPLETE: 'body-complete', BODY_SCAN_COMPLETE: 'body-scan-complete', BODY_EXIT: 'body-exit', CLOSE: 'close', DRAIN: 'drain', STOP: 'stop', CUSTODY: 'custody', CLEANUP_COMPLETE: 'cleanup-complete' });
 const CUSTODY = Object.freeze({ BEGIN: 'begin', ACK: 'ack', CLEAR: 'clear' });
@@ -669,7 +682,7 @@ async function runFullGate(root, label, entry, args) {
     bodyStarted = true; send(guardian, { kind: MESSAGES.START });
     observed.stage = 'body';
     const result = await Promise.race([finished, workerExit.then(value => ({ workerExited: true, signal: value.signal })), guardianExit.then(value => ({ workerExited: true, signal: value.signal }))]);
-    if (stopped || result.workerExited) return decline(stopped === REASONS.TIMEOUT ? REASONS.TIMEOUT : REASONS.INTERRUPTED, stopped || result.signal || 'worker exited before reporting the body result');
+    if (stopped || result.workerExited) return decline(stopped === REASONS.TIMEOUT ? REASONS.TIMEOUT : REASONS.INTERRUPTED, lateScanDetail(observed) || stopped || result.signal || 'worker exited before reporting the body result');
     bodyResult = result.code;
     bodyLaunchError = result.error;
     finalSnapshotRequired = true;
@@ -728,7 +741,7 @@ async function runFullGate(root, label, entry, args) {
         worker.stdout.destroy(); worker.stderr.destroy();
         clearTimeout(timer);
         removeInterruptHandlers();
-        return decline(REASONS.CLEANUP, 'owned writer completion is unknown; scratch custody retained');
+        return decline(REASONS.CLEANUP, lateScanDetail(observed) || 'owned writer completion is unknown; scratch custody retained');
       }
       if (closed.code !== 0 || hadPeers || guardianClosed.code !== 0) {
         worker.stdout.destroy(); worker.stderr.destroy();
@@ -805,4 +818,4 @@ async function runFullGate(root, label, entry, args) {
   return bodyResult;
 }
 
-module.exports = { WORKER_STOP_EVENTS, workerStopObservation, WATCHDOG_STOP_EVENTS, gateSyscallObservation, watchdogStopObservation, canFinish, releaseScratch, noVerdict, REASONS, runFullGate, SCRATCH_ROOT, NO_VERDICT_SECRET, NO_VERDICT, MESSAGES, CUSTODY, revision, relay, groupPeers, nodeOptionTokens, supervisorSnapshot, SUPERVISOR };
+module.exports = { WORKER_STOP_EVENTS, workerStopObservation, WATCHDOG_STOP_EVENTS, SCAN_STOP_EVENTS, gateSyscallObservation, watchdogStopObservation, canFinish, releaseScratch, noVerdict, REASONS, runFullGate, SCRATCH_ROOT, NO_VERDICT_SECRET, NO_VERDICT, MESSAGES, CUSTODY, revision, relay, groupPeers, nodeOptionTokens, supervisorSnapshot, SUPERVISOR };
