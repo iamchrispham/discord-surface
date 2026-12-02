@@ -2955,6 +2955,7 @@ function patchedGate(f, from, to) {
 }
 // A 30 s window keeps a scan that recovers inside the window on a loaded machine.
 const WIDE_WINDOW = ['const PROCESS_TABLE_WINDOW_MS = 6000;', 'const PROCESS_TABLE_WINDOW_MS = 30000;'];
+const SLOW_SCANNER_SELF_EXIT_S = 15;
 function slowScanner(f, mode, extra = {}) {
   const python = path.join(f.scratch, 'slow-scan-python');
   const log = path.join(f.scratch, 'scan-log');
@@ -2977,7 +2978,7 @@ function slowScanner(f, mode, extra = {}) {
     "  linger) trap 'log term; /bin/sleep 0.5; log exit; exit 0' TERM ;;",
     "  *) trap 'log term; cancelled=1' TERM ;;",
     'esac',
-    'end=$(( $(date +%s) + 15 ))',
+    'end=$(( $(date +%s) + ' + SLOW_SCANNER_SELF_EXIT_S + ' ))',
     'while [ "$(date +%s)" -lt "$end" ]; do',
     '  if [ "$FIXTURE_SCAN_MODE" = until ] && [ -n "$cancelled" ] && [ -e "$FIXTURE_SCAN_RELEASE" ]; then log exit; exit 0; fi',
     '  /bin/sleep 0.05',
@@ -3065,6 +3066,8 @@ test('a cancelled process-table scan that holds the collector stops the run when
   assert.equal(stop.event, 'monitor-table-unavailable');
   assert.equal(stop.lastTable.failureOrigin, 'phase-timer');
   assert.ok(stop.gap >= 6000, JSON.stringify(stop));
+  // A stop that waits for the hung scanner to exit lands past (SLOW_SCANNER_SELF_EXIT_S - 1) s, since `date +%s` rounds.
+  assert.ok(stop.gap < (SLOW_SCANNER_SELF_EXIT_S - 3) * 1000, JSON.stringify(stop));
 });
 
 test('a writer that leaves the group during a slow scan gets no verdict before the coalition drains it', { skip: process.platform !== 'darwin', timeout: 60000 }, async t => {
@@ -4848,6 +4851,9 @@ function watchdogCollectorLifecycleTests({ test, assert, vm, EventEmitter, watch
         send(packet, callback) {
           packets.push(packet);
           if (packet.kind === 'STOP' && options.diagnosticThrows) throw new Error('fixture');
+          const custodyBegin = packet.kind === 'CUSTODY' && packet.state === 'BEGIN';
+          if (custodyBegin && options.custodySendFails === 'throw') throw Object.assign(new Error('fixture'), { code: 'EPIPE' });
+          if (custodyBegin && options.custodySendFails === 'callback') return callback?.({ code: 'EPIPE' });
           if (packet.kind === 'BODY_SCAN_COMPLETE') {
             body.sent.push(packet);
             if (options.bodySendThrows) throw Object.assign(new Error('fixture'), { code: 'EPIPE' });
@@ -5552,6 +5558,20 @@ print(json.dumps({'faults': len(faults), 'identityFaults': len(identity_faults),
       assert.equal(stopPacket(h).observation.gap, 6500);
       assert.equal(ackCount(h), 0);
     });
+    await t.test('C29 a drain table is checked against the window on the monotonic clock', async () => {
+      const h = harness(); await h.start(); await h.advance(1000);
+      const first = h.pending(); await h.respond(first, h.table(first));
+      h.body.emit('close', 0, null); h.proc.emit('message', { kind: 'DRAIN' }); await flush();
+      const drain = h.pending();
+      assert.equal(drain.command, 'ps');
+      h.shiftWall(-6000);
+      h.elapseWithoutTimers(6500);
+      await h.respond(drain, h.table(drain));
+      assert.equal(stopPacket(h)?.observation.event, 'DRAIN_TABLE');
+      assert.equal(stopPacket(h).observation.gap, 6500);
+      assert.equal(h.packets.some(packet => packet.kind === 'CLEANUP_COMPLETE'), false);
+      assert.deepEqual(h.exits, []);
+    });
     await t.test('C29 deterministic scan failures still stop at once', async () => {
       for (const mode of ['nonzero', 'missing-self', 'overflow']) {
         const h = harness(); await h.start(); await h.advance(1000);
@@ -5562,6 +5582,15 @@ print(json.dumps({'faults': len(faults), 'identityFaults': len(identity_faults),
         const stopped = stopPacket(h);
         assert.equal(stopped?.observation.event, 'MONITOR_TABLE', mode);
         assert.equal(stopped.observation.gap, undefined, mode);
+      }
+    });
+    await t.test('C29 a custody send error stops at once without a retry', async () => {
+      for (const mode of ['callback', 'throw']) {
+        const h = harness({ custodySendFails: mode }); await h.start(); await h.advance(1000);
+        const stopped = stopPacket(h);
+        assert.equal(stopped?.observation.event, 'MONITOR_TABLE', mode);
+        assert.equal(stopped.observation.gap, undefined, mode);
+        assert.equal(h.children.length, 0, mode);
       }
     });
     await t.test('C29 a drain without a body runs its scan to the window end', async () => {
