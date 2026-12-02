@@ -1143,8 +1143,10 @@ test('Darwin final stdout relay preserves evidence and the source snapshot reser
     "tree = ast.parse(Path(sys.argv[1]).read_text(encoding=\"utf-8\"))",
     "relay = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == \"_stream_stdout\")",
     "writer = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == \"_write_job_output\")",
-    "terminal_nodes = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name in {\"_join_detail\", \"split_terminal_output\", \"select_terminal_outcome\", \"_write_job_output\", \"_emit_job_stderr\", \"_record_verdict_range\", \"_stream_stdout\", \"no_verdict\", \"TerminalOutput\"}]",
-    "assert {n.name for n in terminal_nodes} == {\"_join_detail\", \"split_terminal_output\", \"select_terminal_outcome\", \"_write_job_output\", \"_emit_job_stderr\", \"_record_verdict_range\", \"_stream_stdout\", \"no_verdict\", \"TerminalOutput\"}",
+    "terminal_nodes = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name in {\"_join_detail\", \"split_terminal_output\", \"select_terminal_outcome\", \"_write_job_output\", \"_emit_job_stderr\", \"_record_verdict_range\", \"_stream_stdout\", \"no_verdict\", \"TerminalOutput\", \"_rewrite_gate_token\", \"_token_prefix_length\", \"_declaration_line\", \"_has_gate_token\"}]",
+    "assert {n.name for n in terminal_nodes} == {\"_join_detail\", \"split_terminal_output\", \"select_terminal_outcome\", \"_write_job_output\", \"_emit_job_stderr\", \"_record_verdict_range\", \"_stream_stdout\", \"no_verdict\", \"TerminalOutput\", \"_rewrite_gate_token\", \"_token_prefix_length\", \"_declaration_line\", \"_has_gate_token\"}",
+    "token_nodes = [n for n in tree.body if isinstance(n, ast.Assign) and [t.id for t in n.targets if isinstance(t, ast.Name)] in ([\"_GATE_TOKEN\"], [\"_RELAYED_TOKEN\"], [\"_TERMINAL_MARKER\"])]",
+    "assert len(token_nodes) == 3",
     "error_classes = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name in {\"SnapshotCleanupError\", \"InvalidGateBudget\", \"JobRequestCancelled\"}]",
     "assert len(error_classes) == 3 and {n.name for n in error_classes} == {\"SnapshotCleanupError\", \"InvalidGateBudget\", \"JobRequestCancelled\"}",
     "error_types = {}",
@@ -1287,11 +1289,11 @@ test('Darwin final stdout relay preserves evidence and the source snapshot reser
     "                           \"FileNotFoundError\": FileNotFoundError, \"BlockingIOError\": BlockingIOError,",
     "                           \"BrokenPipeError\": BrokenPipeError, \"OSError\": OSError,",
     "                           \"InterruptedError\": InterruptedError, \"TimeoutError\": TimeoutError,",
-    "                           \"ValueError\": ValueError, \"KeyError\": KeyError, \"TypeError\": TypeError, \"Exception\": Exception, \"bytearray\": bytearray},",
+    "                           \"ValueError\": ValueError, \"KeyError\": KeyError, \"TypeError\": TypeError, \"Exception\": Exception, \"bytearray\": bytearray, \"any\": any},",
     "           \"open\": fixture_open, \"json\": json, \"SnapshotCleanupError\": error_types[\"SnapshotCleanupError\"],",
     "           \"InvalidGateBudget\": error_types[\"InvalidGateBudget\"], \"JobRequestCancelled\": error_types[\"JobRequestCancelled\"],",
-    "           \"os\": fixture_os, \"sys\": SimpleNamespace(stdout=SimpleNamespace(fileno=lambda: 73), stderr=SimpleNamespace(fileno=lambda: 73)), \"tempfile\": tempfile, \"Path\": FixturePath, \"_TERMINAL_MARKER\": b\"APERTURE-GATE-INDETERMINATE reason=\", \"_OUTPUT_CHUNK_SIZE\": 65536, \"NO_VERDICT\": 98, \"clock_now\": fixture.monotonic, \"time\": SimpleNamespace(sleep=fixture.sleep), \"POLL_SECONDS\": poll}",
-    "    exec(compile(ast.Module(body=terminal_nodes, type_ignores=[]), \"<relay-fixture>\", \"exec\"), env)",
+    "           \"os\": fixture_os, \"sys\": SimpleNamespace(stdout=SimpleNamespace(fileno=lambda: 73), stderr=SimpleNamespace(fileno=lambda: 73)), \"tempfile\": tempfile, \"Path\": FixturePath, \"_OUTPUT_CHUNK_SIZE\": 65536, \"NO_VERDICT\": 98, \"clock_now\": fixture.monotonic, \"time\": SimpleNamespace(sleep=fixture.sleep), \"POLL_SECONDS\": poll}",
+    "    exec(compile(ast.Module(body=token_nodes+terminal_nodes, type_ignores=[]), \"<relay-fixture>\", \"exec\"), env)",
     "    terminal = env[\"TerminalOutput\"]()",
     "    env[\"_ACTIVE_TERMINAL_OUTPUT\"] = terminal",
     "    env[\"terminal\"] = terminal",
@@ -1418,7 +1420,7 @@ test('Darwin final stdout relay preserves evidence and the source snapshot reser
     "            call(\"memory\",cursor,True)",
     "            if cursor[\"offset\"]==len(data) and cursor.get(\"pending_marker\") is None:break",
     "        else:raise AssertionError(\"bounded relay did not finish\")",
-    "        assert bytes(f.accepted)==data.replace(marker,b\"\"),(len(data),bytes(f.accepted)[-100:])",
+    "        assert bytes(f.accepted)==data.replace(marker,b\"\").replace(b\"APERTURE-GATE-INDETERMINATE\",b\"BODY-REPORTED-INDETERMINATE\"),(len(data),bytes(f.accepted)[-100:])",
     "        assert bool(cursor.get(\"verdict\"))==(marker in data)",
     "        assert f.mode==before",
     "        for path in env[\"terminal\"].evidence_paths: os.unlink(path)",
@@ -1426,7 +1428,9 @@ test('Darwin final stdout relay preserves evidence and the source snapshot reser
     "    data=b\"APERTURE-GATE-INDETERMINATE reason=timeout: \"",
     "    data+=b\"x\"*(length-len(data))",
     "    f=Fixture(data=data)",
-    "    assert flush(f)==0 and bytes(f.accepted)==data and not f.verdicts",
+    "    assert flush(f)==0 and not f.verdicts",
+    "    relayed=data.replace(b\"APERTURE-GATE-INDETERMINATE\",b\"BODY-REPORTED-INDETERMINATE\")",
+    "    assert bytes(f.accepted).startswith(relayed+b\"full gate rewrote or withheld body output carrying its token; original output retained at \"),bytes(f.accepted)[-200:]",
     "f=Fixture(body_code=98,data=b\"raw\")",
     "assert flush(f)==98 and bytes(f.accepted)==b\"raw\" and not f.verdicts",
     "class OutputRetentionMismatch(AssertionError):pass",
@@ -1634,7 +1638,11 @@ test('recovery guidance covers every no-verdict action', () => {
     const content = fs.readFileSync(path.join(PROJECT, file), 'utf8');
     for (const reason of ['queue-missing', 'setup', 'capacity', 'cleanup']) assert.ok(content.includes(reason), file + ' omits ' + reason);
     assert.match(content, /same ticket/i);
-    assert.match(content, /raw body exit 98/i);
+    assert.doesNotMatch(content, /raw body exit 98/i);
+    assert.match(content, /exit\s+98\s+without\s+the\s+line\s+also\s+means\s+no\s+verdict,\s+with\s+the\s+reason\s+unknown/i);
+    assert.match(content, /never\s+a\s+pass\s+and\s+never\s+a\s+test\s+failure/i);
+    assert.match(content, /`BODY-REPORTED-INDETERMINATE`/);
+    assert.match(content, /keeps\s+the\s+original\s+and\s+names\s+the\s+file/i);
   }
 });
 
@@ -2835,8 +2843,10 @@ test('live and final stdout relay yield to supervisor cancellation', { timeout: 
 from pathlib import Path
 source=Path(sys.argv[1]).read_text()
 tree=ast.parse(source)
-functions={node.name:node for node in tree.body if isinstance(node,ast.FunctionDef) and node.name in {'_write_job_output','_stream_stdout','run_supervised'}}
-assert set(functions)=={'_write_job_output','_stream_stdout','run_supervised'}
+functions={node.name:node for node in tree.body if isinstance(node,ast.FunctionDef) and node.name in {'_write_job_output','_stream_stdout','run_supervised','_rewrite_gate_token','_token_prefix_length'}}
+assert set(functions)=={'_write_job_output','_stream_stdout','run_supervised','_rewrite_gate_token','_token_prefix_length'}
+tokens=[node for node in tree.body if isinstance(node,ast.Assign) and [t.id for t in node.targets if isinstance(t,ast.Name)] in (['_GATE_TOKEN'],['_RELAYED_TOKEN'],['_TERMINAL_MARKER'])]
+assert len(tokens)==3
 calls=[node for node in ast.walk(functions['run_supervised']) if isinstance(node,ast.Call) and isinstance(node.func,ast.Name) and node.func.id=='_stream_stdout']
 live=[node for node in calls if not any(keyword.arg=='final' and isinstance(keyword.value,ast.Constant) and keyword.value.value is True for keyword in node.keywords)]
 final=[node for node in calls if any(keyword.arg=='final' and isinstance(keyword.value,ast.Constant) and keyword.value.value is True for keyword in node.keywords)]
@@ -2859,7 +2869,7 @@ namespace=dict(os=types.SimpleNamespace(get_blocking=lambda fd:blocking[0],set_b
     time=types.SimpleNamespace(sleep=sleep),clock_now=lambda:clock[0],POLL_SECONDS=.25,
     sys=types.SimpleNamespace(stdout=types.SimpleNamespace(fileno=lambda:11)),open=lambda *args:io.BytesIO(data),
     _ACTIVE_TERMINAL_OUTPUT=terminal)
-exec(compile(ast.Module(body=[functions['_write_job_output'],functions['_stream_stdout']],type_ignores=[]),'<supervisor relay>','exec'),namespace)
+exec(compile(ast.Module(body=tokens+[functions[name] for name in ('_rewrite_gate_token','_token_prefix_length','_write_job_output','_stream_stdout')],type_ignores=[]),'<supervisor relay>','exec'),namespace)
 for final_phase in (False, True):
     cursor={'offset':0,'source_line_start':True,'output_line_start':True}
     interrupted.clear();writes.clear()
@@ -3928,7 +3938,8 @@ results=[]
 def declarations(source,names,namespace):
     nodes=[n for n in ast.parse(source).body if isinstance(n,(ast.FunctionDef,ast.ClassDef)) and n.name in names]
     assert {n.name for n in nodes}==names
-    exec(compile(ast.Module(body=nodes,type_ignores=[]),'<deadline declarations>','exec'),namespace)
+    tokens=[n for n in ast.parse(source).body if isinstance(n,ast.Assign) and [t.id for t in n.targets if isinstance(t,ast.Name)] in (['_GATE_TOKEN'],['_RELAYED_TOKEN'],['_TERMINAL_MARKER'])]
+    exec(compile(ast.Module(body=tokens+nodes,type_ignores=[]),'<deadline declarations>','exec'),namespace)
     return namespace
 class FixtureOracle(BaseException):pass
 oracle_failures=[]
@@ -4274,7 +4285,7 @@ def before_site(function,platform,make_error):
     target=dict(_ACTIVE_TERMINAL_OUTPUT=None,os=types.SimpleNamespace(get_blocking=get_blocking,set_blocking=set_blocking,write=write,getpid=lambda:4242),sys=types.SimpleNamespace(platform=platform,stdout=types.SimpleNamespace(fileno=lambda:1),stderr=stderr),time=types.SimpleNamespace(sleep=sleep),POLL_SECONDS=literal(supervisor,'POLL_SECONDS'),
         clock_now=lambda:1000,capture_snapshot=capture,json=json,
         **{name:literal(supervisor,name) for name in ('SUPERVISOR_ENVIRONMENT','LINUX_SUBREAPER','DARWIN_LAUNCHD','SUPERVISOR_RECEIPT_ENVIRONMENT','SUPERVISOR_TOKEN_ENVIRONMENT','NO_VERDICT','CLEANUP_RESERVE_SECONDS')})
-    declarations(supervisor,{function,'no_verdict','caller_budget','InvalidGateBudget','SnapshotCleanupError','_write_job_output'},target)
+    declarations(supervisor,{function,'no_verdict','caller_budget','InvalidGateBudget','SnapshotCleanupError','_write_job_output','_declaration_line'},target)
     try:code=target[function](Path('fake-root'),['true'],{'APERTURE_GATE_TIME_LEFT_S':'120'},1000,types.SimpleNamespace(path='/fake/receipt',token='fake-token'),types.SimpleNamespace(is_set=lambda:False))
     finally:oracle(len(oracle_failures)==faults_before,'before snapshot target absorbed a fixture oracle')
     assert calls==['before']
@@ -5868,7 +5879,8 @@ def require(value,detail):
 def declarations(source,names,namespace):
     nodes=[n for n in ast.parse(source).body if isinstance(n,(ast.FunctionDef,ast.ClassDef)) and n.name in names]
     require({n.name for n in nodes}==names,'owning declaration missing')
-    exec(compile(ast.Module(body=nodes,type_ignores=[]),'<actual phase owner>','exec'),namespace)
+    tokens=[n for n in ast.parse(source).body if isinstance(n,ast.Assign) and [t.id for t in n.targets if isinstance(t,ast.Name)] in (['_GATE_TOKEN'],['_RELAYED_TOKEN'],['_TERMINAL_MARKER'])]
+    exec(compile(ast.Module(body=tokens+nodes,type_ignores=[]),'<actual phase owner>','exec'),namespace)
     return namespace
 def terminal_owner(write=None,io_os=None,open_fn=None):
     writes=[]
@@ -5880,7 +5892,7 @@ def terminal_owner(write=None,io_os=None,open_fn=None):
     namespace=dict(os=io_os,sys=types.SimpleNamespace(stdout=types.SimpleNamespace(fileno=lambda:11),stderr=types.SimpleNamespace(fileno=lambda:12)),
         tempfile=tempfile,_TERMINAL_MARKER=b'APERTURE-GATE-INDETERMINATE reason=',_OUTPUT_CHUNK_SIZE=65536,NO_VERDICT=98,_write_job_output=write,writes=writes,
         clock_now=lambda:0,open=open_fn,bytearray=bytearray)
-    declarations(SUPERVISOR,{'_join_detail','split_terminal_output','select_terminal_outcome','TerminalOutput'},namespace)
+    declarations(SUPERVISOR,{'_join_detail','split_terminal_output','select_terminal_outcome','TerminalOutput','_rewrite_gate_token','_token_prefix_length','_declaration_line'},namespace)
     owner=namespace['TerminalOutput']()
     namespace['_ACTIVE_TERMINAL_OUTPUT']=owner
     return namespace,owner
@@ -6442,7 +6454,7 @@ def output_boundary(mode):
         clock_now=now,time=clock,POLL_SECONDS=.025,NO_VERDICT=98,
         Path=lambda path:types.SimpleNamespace(read_bytes=lambda:b'stderr\n' if mode=='ordinary' else b''),
         open=opened)
-    declarations(SUPERVISOR,{'_write_job_output','_emit_job_stderr','no_verdict'},ns)
+    declarations(SUPERVISOR,{'_write_job_output','_emit_job_stderr','no_verdict','_has_gate_token'},ns)
     terminal_ns['_write_job_output']=ns['_write_job_output']
     if mode=='ordinary':
         assert terminal.record_verdict_range(0,len(marker)) is True
@@ -6530,7 +6542,7 @@ def cancelled_tail(mode='partial',remove_replay=False):
         retirement={},scratch='private',output_required=False,output_staged=None,result_code=98,stderr_path='stderr',output_cursor=cursor,stdout_path='stdout',launchctl='launchctl',service='owned',
         _darwin_cleanup=cleanup,no_verdict=lambda why,detail,**kwargs:verdicts.append((why,detail)) or 98)
     attach_inert_scratch_retirement(ns)
-    declarations(SUPERVISOR,{'_write_job_output','_stream_stdout'},ns)
+    declarations(SUPERVISOR,{'_write_job_output','_stream_stdout','_rewrite_gate_token','_token_prefix_length'},ns)
     assert ns['_stream_stdout']('stdout',cursor)==0 and accepted==b''
     nodes=copy.deepcopy(handler.body[unavailable:])
     if remove_replay:

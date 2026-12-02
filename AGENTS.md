@@ -54,8 +54,13 @@ migration is not authorization to redesign delivery or change persisted formats.
   requires inspecting and cleaning the gate's owned process group or scratch
   directory. `capacity` means reschedule later with the same ticket so admission
   retains the queue arrival. `interrupted`, `stale` and `timeout` do not establish
-  a pass or a test failure. A raw body exit 98 without the marker is the command
-  result, not a no-verdict result. Never replace a held full gate with
+  a pass or a test failure. Exit 98 without the line also means no verdict, with
+  the reason unknown. It is never a pass and never a test failure, even when the
+  body itself exited 98. The supervisor rewrites that token as
+  `BODY-REPORTED-INDETERMINATE` everywhere in body output, except the one line it
+  selects as its own declaration. When it rewrites or withholds output, it keeps
+  the original and names the file: in its own declaration when it writes one,
+  otherwise in one stderr line. Never replace a held full gate with
   selected-suite proof.
 - Use disposable databases, temporary transcript roots, and simulated transport
   for automated tests. Never use live credentials, production databases, native
