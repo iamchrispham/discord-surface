@@ -98,9 +98,9 @@ test('decision rejects malformed operator id before canonical registration', { t
   assert.equal(posts, 1);
 });
 
-test('decision mention counts toward the limit before registration uses the request id', { timeout: 30000 }, async t => {
+async function assertLimitMatchesRegistration(t, menu) {
   const f = fixture(t);
-  f.request.menu = [{ key: 'promote', consequence: 'publish the reviewed change' }, 'hold=keep the change open'];
+  f.request.menu = menu;
   const route = await resolveCanonicalRoute(f.canonical);
   const probe = await runCanonicalOperation(route, CANONICAL_OPERATIONS.REGISTER,
     { ...f.request, requestId: 'mention-limit-probe', question: 'q' }, f.canonical);
@@ -120,7 +120,18 @@ test('decision mention counts toward the limit before registration uses the requ
   assert.equal(sent.presentationOutcome, 'sent');
   assert.equal(posts.length, 1);
   assert.equal(posts[0].content.length, 2000);
-});
+}
+
+test('decision mention counts toward the limit before registration uses the request id', { timeout: 30000 }, t =>
+  assertLimitMatchesRegistration(t, [{ key: 'promote', consequence: 'publish the reviewed change' }, 'hold=keep the change open']));
+
+for (const [form, menu] of [
+  ['an empty consequence', [{ key: 'promote', consequence: 'publish the reviewed change' }, 'hold=']],
+  ['a menu that already names research', [{ key: 'promote', consequence: 'publish the reviewed change' }, 'research']],
+  ['an entry object with no consequence', [{ key: 'promote', consequence: 'publish the reviewed change' }, { key: 'hold' }]]
+]) {
+  test(`decision limit counts ${form} the way registration renders it`, { timeout: 30000 }, t => assertLimitMatchesRegistration(t, menu));
+}
 
 test('already registered long decision reopens without a second post', { timeout: 15000 }, async t => {
   const f = fixture(t);
