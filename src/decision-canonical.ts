@@ -45,7 +45,7 @@ export {
   CanonicalOperationResult,
   CanonicalRouteError
 } from './decision-canonical/contracts';
-import { executeFile, processError } from './decision-canonical/process';
+import { executeFile } from './decision-canonical/process';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
@@ -346,7 +346,7 @@ function operationResult(
     stderr: execution.stderr,
     exitCode: execution.exitCode,
     signal: execution.signal,
-    error: processError(execution.error),
+    error: execution.error,
   };
 }
 

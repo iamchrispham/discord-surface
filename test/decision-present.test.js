@@ -66,6 +66,19 @@ test('producer sends canonical menu once and reopens saved presentation without 
   } finally { reopened.close(); }
 });
 
+test('refused registration names the question service error code and message', { timeout: 15000 }, async t => {
+  const f = fixture(t);
+  const args = { ...f, token: 'fixture-token', authorizeOrdinary: async () => {},
+    fetchImpl: async () => ({ ok: true, json: async () => ({ id: '123456789' }) }) };
+  await presentDecision(args);
+  const conflicting = { ...f.request, question: 'A different question?' };
+  const route = await resolveCanonicalRoute(f.canonical);
+  const refusal = (await runCanonicalOperation(route, CANONICAL_OPERATIONS.REGISTER, conflicting, f.canonical)).payload.error;
+  assert.equal(refusal.code, 'IDEMPOTENCY_CONFLICT');
+  await assert.rejects(presentDecision({ ...args, request: conflicting }),
+    { message: `canonical registration incomplete: ${refusal.code}: ${refusal.message}` });
+});
+
 test('ambiguous send remains unknown across a repeat and authority failure sends nothing', { timeout: 15000 }, async t => {
   const f = fixture(t);
   let calls = 0;
@@ -112,11 +125,14 @@ async function assertLimitMatchesRegistration(t, menu) {
     posts.push(JSON.parse(options.body));
     return { ok: true, json: async () => ({ id: '123456789' }) };
   } };
-  await assert.rejects(presentDecision({ ...args, request: { ...f.request, question: 'q'.repeat(longest + 1) } }),
+  const tooLong = { ...f.request, question: 'q'.repeat(longest + 1) };
+  await assert.rejects(presentDecision({ ...args, request: tooLong }),
     /complete decision with operator mention exceeds one Discord message/);
   assert.equal(posts.length, 0);
   assert.equal(f.state.findDecisionPresentation(f.request), null);
-  const sent = await presentDecision({ ...args, request: { ...f.request, question: 'q'.repeat(longest) } });
+  const unspent = await runCanonicalOperation(route, CANONICAL_OPERATIONS.REGISTER, tooLong, f.canonical);
+  assert.equal(unspent.payload.outcome, 'registered', 'the refused ask must not have registered its question');
+  const sent = await presentDecision({ ...args, request: { ...f.request, requestId: 'presentation-fits', question: 'q'.repeat(longest) } });
   assert.equal(sent.presentationOutcome, 'sent');
   assert.equal(posts.length, 1);
   assert.equal(posts[0].content.length, 2000);
@@ -128,7 +144,10 @@ test('decision mention counts toward the limit before registration uses the requ
 for (const [form, menu] of [
   ['an empty consequence', [{ key: 'promote', consequence: 'publish the reviewed change' }, 'hold=']],
   ['a menu that already names research', [{ key: 'promote', consequence: 'publish the reviewed change' }, 'research']],
-  ['an entry object with no consequence', [{ key: 'promote', consequence: 'publish the reviewed change' }, { key: 'hold' }]]
+  ['an entry object with no consequence', [{ key: 'promote', consequence: 'publish the reviewed change' }, { key: 'hold' }]],
+  ['research in another case', [{ key: 'promote', consequence: 'publish the reviewed change' }, 'RESEARCH']],
+  ['research in another case with its own consequence', [{ key: 'promote', consequence: 'publish the reviewed change' }, 'Research=let a panel decide']],
+  ['an entry object whose key contains =', [{ key: 'promote', consequence: 'publish the reviewed change' }, { key: 'hold=keep the change open' }]]
 ]) {
   test(`decision limit counts ${form} the way registration renders it`, { timeout: 30000 }, t => assertLimitMatchesRegistration(t, menu));
 }
