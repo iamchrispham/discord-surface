@@ -468,6 +468,17 @@ class TerminalOutput:
                 self.delivery_window = min(self.delivery_window, self.deadline)
         return self.delivery_window
 
+    def delivery_over(self):
+        window = self.delivery_deadline()
+        if window is None:
+            return False
+        if self.abandoned.is_set():
+            return True
+        try:
+            return not clock_now() < window
+        except OSError:
+            return True
+
     def _deliver(self, descriptor, payload, state):
         written = 0
         while True:
@@ -475,10 +486,9 @@ class TerminalOutput:
             window = self.delivery_deadline()
             if window is None:
                 deadline, stop = self.deadline, (None if cancelled else self.interrupted)
-            elif self.abandoned.is_set():
-                if state.get("attempted"):
-                    return written
-                deadline, stop = None, None
+            elif self.delivery_over():
+                # Cleanup can outlast the window, so publication may start after delivery has ended.
+                return written
             else:
                 deadline, stop = window, self.abandoned
             written += _write_job_output(descriptor, payload[written:], deadline, state, interrupted=stop)
@@ -1129,11 +1139,16 @@ class TerminalOutput:
                 return NO_VERDICT
             # Where stdout stopped is unknown after a publication error, so the line starts its own.
             line = b"\n" + _declaration_line("cleanup", self._failure_detail("gate publication failed: " + str(error)))
-            if len(line) > self._DECLARATION_BYTES:
+            over = self.delivery_over()
+            if over or len(line) > self._DECLARATION_BYTES:
                 try:
                     self.stage_recovery(line[1:])
                 except Exception:
                     self.recovery_staged = False  # The shortened line still goes out, without a locator.
+            if over:
+                # Delivery after cancellation has ended, so the line stays in its record and stderr names it.
+                self._name_undelivered([path for path in self.evidence_paths if path != self.recovery_path], False)
+                return NO_VERDICT
             # No deadline argument: one non-blocking attempt, never a wait for the reader.
             _write_job_output(sys.stdout.fileno(), self._fit_declaration(line))
             if self.locator_dropped:

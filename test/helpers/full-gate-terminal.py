@@ -1919,8 +1919,8 @@ class StuckReader:
 
 
 def cancelled_run(platform="linux", signals=(), drain_at=None, exit_at=None, retire_seconds=2.0, stop_ok=True,
-                  scratch_seconds=0.0, stdout=b"OUT\n", stderr=b"ERR\n", after_body=False, code=0):
-    scope, accepted, created, clock = public_scope(platform=platform)
+                  scratch_seconds=0.0, stdout=b"OUT\n", stderr=b"ERR\n", after_body=False, code=0, terminal=None):
+    scope, accepted, created, clock = public_scope(platform=platform, terminal=terminal)
     reader = StuckReader()
     handlers = {}
     deadlines = {}
@@ -2092,6 +2092,38 @@ def cancel_second_signal():
     require_gave_up(run, 4.0, "second signal after retirement")
     run = cancelled_run(signals=[(1.0, 15), (2.0, 1)], drain_at=6.0)
     require_delivered(run, 6.0, "second signal before retirement")
+
+
+def cancel_after_window():
+    # Cleanup runs to 13 s, past the window that ended at 8 s, and the reader drains at 10 s before publication.
+    for platform in ("linux", "darwin"):
+        run = cancelled_run(platform, signals=[(1.0, 15)], scratch_seconds=10.0, drain_at=10.0)
+        require_gave_up(run, 13.0, platform + " publication after the window")
+    # A second signal during cleanup, after retirement, ends delivery before publication starts.
+    run = cancelled_run(signals=[(1.0, 15), (4.0, 2)], scratch_seconds=3.0, drain_at=5.0)
+    require_gave_up(run, 6.0, "second signal during cleanup")
+
+    def failing_publish(base):
+        class FailingPublish(base):
+            def publish(self, result):
+                raise RuntimeError("injected publication failure")
+        return FailingPublish
+
+    for label, options in (
+        ("publication fallback after the window", {"signals": [(1.0, 15)], "scratch_seconds": 10.0, "drain_at": 10.0}),
+        ("publication fallback after a second signal",
+         {"signals": [(1.0, 15), (4.0, 2)], "scratch_seconds": 3.0, "drain_at": 5.0}),
+    ):
+        run = cancelled_run(terminal=failing_publish, **options)
+        require(run.code == 98 and run.stdout == b"", label + " wrote to stdout: " + repr(run.stdout[:160]))
+        stopped = run.stderr.removeprefix(b"\n")
+        require(stopped.startswith(_STOPPED) and stopped.count(b"\n") == 1 and stopped.endswith(b"\n"),
+                label + " did not name what it kept on one stderr line: " + repr(run.stderr[:200]))
+        record = stopped[len(_STOPPED):-1].decode().partition("; ")[0].removeprefix("declaration retained at ")
+        declaration = Path(record).read_bytes()
+        require(declaration.startswith(_GATE_TOKEN + b" reason=cleanup: ")
+                and b"injected publication failure" in declaration,
+                label + " retained record does not hold the fallback declaration: " + repr(declaration[:160]))
 
 
 def cancel_real_signals():
@@ -2291,6 +2323,8 @@ with tempfile.TemporaryDirectory(prefix="gate-terminal-unit-") as root:
             cancel_window(scenario.removeprefix("cancel-window-"))
         elif scenario == "cancel-second-signal":
             cancel_second_signal()
+        elif scenario == "cancel-after-window":
+            cancel_after_window()
         elif scenario == "cancel-real-signals":
             cancel_real_signals()
         elif scenario == "declaration-size":
