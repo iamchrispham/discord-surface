@@ -6,6 +6,16 @@ const PRINTABLE_ERROR_CODES = new Set<unknown>(Object.values(CANONICAL_ERROR_COD
 export function processFailureReason(
   operation: string,
   status: string,
+  execution: Pick<ProcessExecution, 'exitCode' | 'signal' | 'error' | 'stderr'>,
+): string {
+  const reason = exitReason(operation, status, execution);
+  const detail = redactedErrorLine(execution.stderr);
+  return detail ? `${reason}: ${detail}` : reason;
+}
+
+function exitReason(
+  operation: string,
+  status: string,
   { exitCode, signal, error }: Pick<ProcessExecution, 'exitCode' | 'signal' | 'error'>,
 ): string {
   // Other process errors may be Node's "Command failed: <command line>", which carries the arguments, paths and stderr.
@@ -17,15 +27,19 @@ export function processFailureReason(
 
 const ERROR_LINE = /^(?:[A-Z]\w*)?Error(?: \[[A-Z0-9_]+\])?: \S/;
 const PATH_START = /[\\/]/;
+// Bidirectional overrides and isolates reorder how the rest of the line displays.
+const UNPRINTABLE = /[\u0000-\u001f\u007f-\u009f‪-‮⁦-⁩]/g;
 const ERROR_LINE_LIMIT = 160;
 
-export function redactedErrorLine(stderr: string): string | null {
+function redactedErrorLine(stderr: string): string | null {
   const line = stderr.split(/\r?\n/).find(candidate => ERROR_LINE.test(candidate));
   if (!line) return null;
   // Spaces and quotes inside a path hide where it ends, so nothing from the first slash on is printed.
   const start = line.search(PATH_START);
-  const redacted = (start === -1 ? line : `${line.slice(0, start)}<path>`).replace(/[\u0000-\u001f\u007f-\u009f]/g, '');
-  return redacted.length > ERROR_LINE_LIMIT ? `${redacted.slice(0, ERROR_LINE_LIMIT - 3)}...` : redacted;
+  const redacted = (start === -1 ? line : `${line.slice(0, start)}<path>`).replace(UNPRINTABLE, '');
+  if (redacted.length <= ERROR_LINE_LIMIT) return redacted;
+  // A cut between the two halves of a surrogate pair would leave an unpaired half.
+  return `${redacted.slice(0, ERROR_LINE_LIMIT - 3).replace(/[\uD800-\uDBFF]$/, '')}...`;
 }
 
 export function processError(error: unknown): CanonicalProcessError | null {
