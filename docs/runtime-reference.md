@@ -459,8 +459,9 @@ The automatic path reports its result on stderr:
 
 Use `claude --with-discord --resume "$CLAUDE_SESSION_UUID"` to request Channels explicitly while
 looking up the bound endpoint by UUID. `--with-discord NAME` selects the socket
-`NAME-claude.sock` in the state directory. Pair it with the UUID bound to that socket when
-resuming, because a named launch without `--resume` always starts a fresh session.
+`NAME-claude.sock` in the state directory. When you also pass `--resume` with a UUID, use the
+UUID bound to that socket. `claude --with-discord NAME resume` resumes the session bound to
+NAME, while a named launch with no resume target starts a fresh session.
 
 On hosts without the launcher, use the Channels configuration under
 [Gateway and courier routes](#gateway-and-courier-routes) or start the Monitor inside the
