@@ -139,7 +139,12 @@ export function watchAcknowledgments({ state, send, deliver = createAcknowledgme
       const now = Date.now();
       const pending = receiptCursor === null ? initialPending(now) : incrementalPending(now);
       const batch = new Map(pending.ids.map(id => [id, pending.wakeOnly.has(id)]));
-      for (const [id, wakeOnly] of unfinished) batch.set(id, (batch.get(id) ?? true) && wakeOnly);
+      for (const [id, wakeOnly] of unfinished) {
+        const merged = (batch.get(id) ?? true) && wakeOnly;
+        // set alone keeps a key where the fresh list put it, which would put the failed message back in front.
+        batch.delete(id);
+        batch.set(id, merged);
+      }
       unfinished.clear();
       for (const [id, wakeOnly] of batch) {
         if (closed) return;

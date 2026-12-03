@@ -493,3 +493,24 @@ test('simulated: a message whose delivery always fails does not hold back later 
     state.close();
   }
 });
+
+test('simulated: a message held back by a failure is retried before one that always fails and has a retry due', async t => {
+  const { dir, state } = fixture();
+  state.bind({ channelId: 'channel-codex', guildId: 'guild-1', provider: 'codex', nativeId: CODEX_ID, workspace: dir }, { intakeCutoff: '100' });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const { watcher, reactions, write, advance } = startWatcher(t, state, { wrapDelivery: failingFor('170', Infinity) });
+  try {
+    await advance(50);
+    acknowledged(state, '170');
+    state.transaction(() => state.receipt('170', 'native-ack-reaction', { outcome: 'unknown', attempt: 1, retryAt: Date.now() }));
+    acknowledged(state, '171');
+    for (let index = 0; index < 1200; index += 1) {
+      write(index);
+      await advance(100);
+    }
+    assert.deepEqual(reactions, [['171', '👀']]);
+  } finally {
+    await watcher.stop();
+    state.close();
+  }
+});
