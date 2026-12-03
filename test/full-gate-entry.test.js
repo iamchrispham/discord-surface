@@ -1395,11 +1395,12 @@ test('Darwin final stdout relay preserves evidence and the source snapshot reser
     "        assert f.writes == 1 and f.now == now + 1 and len(f.verdicts) == 1 and not f.sleeps",
     "    assert f.emitted and f.removals == 0",
     "f = Fixture(action=\"again\", persistent=True, now=100-reserve-2)",
-    "assert flush(f) == 98 and f.writes <= 8 and not f.accepted and f.now == 100",
+    "# The stdout wait ends at the deadline, then one non-blocking stderr attempt names the undelivered declaration.",
+    "assert flush(f) == 98 and f.writes <= 8 and not f.accepted and f.now == 101",
     "assert not f.verdicts and f.emitted and f.removals == 0",
     "assert f.sleeps and f.snapshots == 1",
     "f = Fixture(action=\"partial-close\", now=100-reserve-2)",
-    "assert flush(f) == 98 and bytes(f.accepted) == f.data[:3] and f.writes == 3, (f.writes, f.accepted)",
+    "assert flush(f) == 98 and bytes(f.accepted) == f.data[:3] and f.writes == 4, (f.writes, f.accepted)",
     "assert not f.sleeps and f.now < 100 and f.snapshots == 1",
     "assert not f.verdicts and f.emitted and f.removals == 0",
     "for body_code in (0, 1):",
@@ -6522,13 +6523,15 @@ def output_boundary(mode):
     else:
         assert ns['_emit_job_stderr']('stderr','stdout',98,True,cursor,4) is True
         assert terminal.publish(98)==98
-        assert all(fd==11 for fd,size in calls),'candidate marker must use the verdict channel'
         if mode=='partial':
+            assert all(fd==11 for fd,size in calls),'candidate marker must use the verdict channel'
             assert bytes(accepted[11])==b'\n'+marker and cursor['verdict_delivery_complete'] is True
             assert clock.value==2 and len(calls)==4
         else:
+            # An undelivered marker is named by one stderr notice after its last verdict-channel attempt.
+            assert calls[-1][0]==12 and all(fd==11 for fd,size in calls[:-1]),'candidate marker must use the verdict channel'
             assert accepted[11]==b'' and cursor['verdict_delivery_complete'] is False
-            if mode in ('expired','clock'):assert len(calls)==1 and clock.sleeps==0
+            if mode in ('expired','clock'):assert len(calls)==2 and clock.sleeps==0
             else:assert clock.value==4
     assert blocking=={11:True,12:True}
 for mode in ('partial','blocked','expired','clock','ordinary','outer'):

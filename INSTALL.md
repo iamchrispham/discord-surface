@@ -35,12 +35,16 @@ processes are proven gone, it gets five seconds, counted from the later of the
 signal and that proof, to deliver its declaration. The scratch remover counts as
 one of those processes, and removing the receipt and saving the declaration's
 record also end before that proof, so slow cleanup never uses up the five
-seconds. Cancellation never shortens
+seconds. The remover, and on macOS each `launchctl` and process-listing call,
+runs in its own session, so a terminal Ctrl-C does not stop it. Cancellation never shortens
 process retirement or cleanup, which keep the caller's deadline. If the five seconds pass
-without delivery, or a second signal arrives after that proof, the run exits 98
-without the line, keeps the declaration and the command's original output, and
-names those files on one stderr line. So a cancelled run can exit 98 without
-the line. A declaration line is at most 512 bytes, and longer detail stays in
+without delivery, or a second signal arrives after that proof or during one of
+those cleanup steps, the run exits 98 without the line, keeps the declaration and
+the command's original output, and names those files on one stderr line. A
+second signal while processes are still being stopped does not end delivery. So
+a cancelled run can exit 98 without the line. When any other declaration cannot
+be delivered, one stderr line says so and names the retained files. A
+declaration line is at most 512 bytes, and longer detail stays in
 the retained declaration file that the line names, or that one stderr line
 names when its path is too long for the line.
 
