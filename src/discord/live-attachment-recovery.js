@@ -1,3 +1,5 @@
+const { scheduleImmediate } = require('../scheduled-callback');
+
 function createLiveAttachmentRecoveryHandlers({ recoveryKind, bindingIdentityMatches, AGENT_ATTACHMENT_RECOVERY_KINDS, CODEX_VALIDATION_KINDS, READINESS, THREAD_STATES }) {
   return {
   isAttachmentIntakeFailure(error) {
@@ -94,8 +96,7 @@ function createLiveAttachmentRecoveryHandlers({ recoveryKind, bindingIdentityMat
       ? this.markThreadBoundary(intakeChannelId, THREAD_STATES.GAP, detail, gapFrom, message?.id || null, binding)
       : await this.recordBoundary(binding, null, 'gap', detail, gapFrom, message?.id || null, signal);
     if ((!childDelivery && !boundary?.watermark) || (childDelivery && !boundary) || signal?.aborted || this.stopping) return boundary;
-    const recoveryTimer = setImmediate(() => {
-      this.liveAttachmentRecoveryTimers.delete(recoveryTimer);
+    const recoverGap = () => {
       const currentRoute = childDelivery ? this.state.getMessageRoute(intakeChannelId) : null;
       const routeIsCurrent = !childDelivery || Boolean(currentRoute?.enrollment?.active &&
         currentRoute.enrollment.threadId === intakeChannelId && currentRoute.enrollment.parentChannelId === binding.channelId &&
@@ -160,7 +161,12 @@ function createLiveAttachmentRecoveryHandlers({ recoveryKind, bindingIdentityMat
       }).catch(recoveryError => {
         this.logger(`live attachment recovery failed: ${recoveryError.message}`);
       });
-    });
+    };
+    // A failed read here leaves the channel's intake barrier held, so the hand-off runs the recovery again.
+    const recoveryTimer = scheduleImmediate('live attachment gap recovery', () => {
+      this.liveAttachmentRecoveryTimers.delete(recoveryTimer);
+      this.recoveryHandoff.attempt(`live attachment gap ${intakeChannelId}`, recoverGap);
+    }, this.logger);
     this.liveAttachmentRecoveryTimers.add(recoveryTimer);
     this.attachmentIntakeRetryPendingChannels.add(intakeChannelId);
     return boundary;

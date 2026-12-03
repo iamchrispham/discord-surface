@@ -17,7 +17,7 @@ const RECOVER_FLAGS = Object.freeze({
   board: ['board-attempt-id', 'board-channel-id', 'board-evidence-scope', 'board-guild-id', 'board-message-id',
     'board-no-hidden-retry', 'board-readback', 'board-readback-at', 'board-resolution', 'board-single-attempt', 'board-sole-writer'],
   topic: ['topic-channel-id', 'topic-request-id', 'resolution', 'evidence-scope', 'topic-readback', 'topic-readback-at'],
-  intake: ['intake-channel-id'],
+  intake: ['intake-channel-id', 'intake-expectation-file'],
   reply: ['message-id', 'resolution', 'part-index', 'reply-message-id'],
   directPost: ['direct-post-request-id', 'direct-post-attempt-id', 'direct-post-message-id', 'direct-post-nonce',
     'resolution', 'evidence-scope'],
@@ -86,10 +86,10 @@ const COMMAND_FLAGS = Object.freeze({
   'watcher-consume': ['provider', 'message-id', 'native-id', 'generation', 'channel-id'],
   'decision-present': ['request-file', 'canonical-cli', 'canonical-state-root'],
   'thread-enroll': ['channel-id', 'thread-id'],
-  post: ['native-id', 'generation', 'channel-id', 'text-file', 'attachment-file', 'dedupe-key', 'request-id', 'resume', 'in-reply-to'],
-  'ordinary-post': ['native-id', 'generation', 'channel-id', 'text-file', 'attachment-file', 'dedupe-key', 'request-id', 'resume', 'in-reply-to'],
-  'ordinary-claude-post': ['native-id', 'generation', 'channel-id', 'text-file', 'attachment-file', 'dedupe-key', 'request-id', 'resume', 'in-reply-to'],
-  'claude-post': ['native-id', 'generation', 'channel-id', 'text-file', 'attachment-file', 'dedupe-key', 'request-id', 'resume', 'in-reply-to'],
+  post: ['native-id', 'generation', 'channel-id', 'text-file', 'attachment-file', 'dedupe-key', 'request-id', 'resume', 'in-reply-to', 'page'],
+  'ordinary-post': ['native-id', 'generation', 'channel-id', 'text-file', 'attachment-file', 'dedupe-key', 'request-id', 'resume', 'in-reply-to', 'page'],
+  'ordinary-claude-post': ['native-id', 'generation', 'channel-id', 'text-file', 'attachment-file', 'dedupe-key', 'request-id', 'resume', 'in-reply-to', 'page'],
+  'claude-post': ['native-id', 'generation', 'channel-id', 'text-file', 'attachment-file', 'dedupe-key', 'request-id', 'resume', 'in-reply-to', 'page'],
   'post-file-cleanup': ['preparation-id'],
   'native-reply-file-cleanup': ['message-id', 'preparation-id', 'part-index'],
   liaison: ['receipt-id'],
@@ -156,7 +156,8 @@ const BOOLEAN_FLAGS = new Set([
   'board-sole-writer',
   'ordinary',
   'from-lock',
-  'reuse'
+  'reuse',
+  'page'
 ]);
 const BOOLEAN_VALUES = new Set([true, false, 'true', 'false']);
 const REQUIRED_VALUE_FLAGS = new Set(['part-index', 'courier-message-id', 'courier-attempt-id']);

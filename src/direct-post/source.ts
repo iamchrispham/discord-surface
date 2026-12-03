@@ -1,6 +1,7 @@
 import type { DirectPostBinding, DirectPostState, DirectPostSource } from './contracts';
 import type { DirectPostFileManifest, DirectPostFilePreparation } from '../direct-post-file';
 import { hash, requiredString, inReplyToValue, errorMessage } from './request-values';
+import { WIDEST_OPERATOR_MENTION, withOperatorMention, type OperatorMention } from '../operator-mention';
 const crypto = require('node:crypto') as typeof import('node:crypto');
 const fs = require('node:fs') as typeof import('node:fs');
 const path = require('node:path') as typeof import('node:path');
@@ -34,10 +35,20 @@ export function readTextFile(textFile: unknown): DirectPostSource {
   catch (error) { throw new BindingError(`text file is unreadable: ${(error as { message?: unknown }).message}`); }
   if (!text.length || !text.trim()) throw new BindingError('text file must contain non-empty text');
   if (text.length > 10000) throw new BindingError('text file must be at most 10000 characters');
+  return { sourcePath, text, textHash: hash(text), parts: discordParts(text) };
+}
+
+function discordParts(text: string): string[] {
   const parts = splitReply(text);
   if (parts.some(part => !part.trim())) throw new BindingError('text file would produce a blank Discord message; remove excess whitespace');
   if (parts.some(part => part.length > 2000)) throw new BindingError('direct post part exceeds Discord 2000 character limit');
-  return { sourcePath, text, textHash: hash(text), parts };
+  return parts;
+}
+
+// Cuts against the widest valid mention so a retry after an operator id change keeps the stored part boundaries.
+export function mentionedParts(mention: OperatorMention, text: string): string[] {
+  const [first, ...rest] = discordParts(withOperatorMention(WIDEST_OPERATOR_MENTION, text));
+  return [mention.text + first.slice(WIDEST_OPERATOR_MENTION.text.length), ...rest];
 }
 
 function directPostStateDir(state: DirectPostState, requested: string | undefined): string {
@@ -47,10 +58,12 @@ function directPostStateDir(state: DirectPostState, requested: string | undefine
 }
 
 function assertFilePreparationAuthority(existing: DirectPostFilePreparation, binding: DirectPostBinding, operatorId: string,
-  inReplyTo: unknown, resume = false): void {
+  inReplyTo: unknown, page: boolean, resume = false): void {
   if (resume && inReplyTo !== undefined) throw new BindingError('direct post resume does not accept a replacement reply reference');
   const effectiveReplyTarget = inReplyTo === undefined ? existing.inReplyTo : inReplyToValue(inReplyTo);
   if (effectiveReplyTarget !== existing.inReplyTo) throw new BindingError('direct post file request cannot override immutable inReplyTo');
+  const effectivePage = resume ? page || existing.page === true : page;
+  if (effectivePage !== (existing.page === true)) throw new BindingError('direct post file request cannot override immutable page');
   for (const [key, expected, actual] of [
     ['channelId', existing.channelId, binding.channelId],
     ['guildId', existing.guildId, binding.guildId],
@@ -65,9 +78,10 @@ function assertFilePreparationAuthority(existing: DirectPostFilePreparation, bin
   }
 }
 
-export function prepareFileSource({ state, requestId, textFile, attachmentFile, resume, stateDir, binding, operatorId, inReplyTo }:
+export function prepareFileSource({ state, requestId, textFile, attachmentFile, resume, stateDir, binding, operatorId, inReplyTo, mention }:
   { state: DirectPostState; requestId: string; textFile: unknown; attachmentFile: unknown; resume: boolean; stateDir?: string;
-    binding: DirectPostBinding; operatorId: string; inReplyTo: unknown }): DirectPostSource {
+    binding: DirectPostBinding; operatorId: string; inReplyTo: unknown; mention: OperatorMention | null }): DirectPostSource {
+  const page = mention !== null;
   if (!state.directPostFilePreparation || !state.beginDirectPostFilePreparation || !state.admitDirectPostFilePreparation) {
     throw new BindingError('direct post file custody is unavailable');
   }
@@ -75,19 +89,21 @@ export function prepareFileSource({ state, requestId, textFile, attachmentFile, 
   if (resume) {
     if (attachmentFile !== undefined || textFile !== undefined) throw new BindingError('direct post resume does not accept replacement files');
     if (!existing || existing.phase !== DIRECT_POST_FILE_PHASES.ADMITTED) throw new BindingError('direct post resume requires an admitted file preparation');
-    assertFilePreparationAuthority(existing, binding, operatorId, inReplyTo, true);
+    assertFilePreparationAuthority(existing, binding, operatorId, inReplyTo, page, true);
     return { sourcePath: existing.sourcePath, text: existing.caption, textHash: existing.captionHash,
       parts: [existing.caption], fileManifest: existing, filePreparation: existing };
   }
   if (attachmentFile === undefined) throw new BindingError('attachment-file is required for a file post');
   const captionSource = readTextFile(textFile);
-  if (captionSource.parts.length !== 1) throw new BindingError('file posts require one Discord message caption');
+  if (captionSource.parts.length !== 1 || (mention !== null && mentionedParts(mention, captionSource.text).length !== 1)) {
+    throw new BindingError('file posts require one Discord message caption');
+  }
   let inspected;
   try { inspected = inspectDirectPostFile(attachmentFile); }
   catch (error) { throw new BindingError(errorMessage(error)); }
   const captionHash = captionSource.textHash;
   if (existing && existing.phase === DIRECT_POST_FILE_PHASES.ADMITTED) {
-    assertFilePreparationAuthority(existing, binding, operatorId, inReplyTo);
+    assertFilePreparationAuthority(existing, binding, operatorId, inReplyTo, page);
     let descriptor;
     try { descriptor = hashDirectPostFile(attachmentFile); }
     catch (error) { throw new BindingError(errorMessage(error)); }
@@ -119,6 +135,7 @@ export function prepareFileSource({ state, requestId, textFile, attachmentFile, 
     generation: binding.generation,
     operatorId,
     inReplyTo: inReplyToValue(inReplyTo),
+    ...(page ? { page: true as const } : {}),
     ...(binding.conductorId ? { conductorId: binding.conductorId } : {}),
     ...(binding.repoKey ? { repoKey: binding.repoKey } : {}),
     ...ownerIdentity

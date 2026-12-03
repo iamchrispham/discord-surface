@@ -124,6 +124,12 @@ getMessageRowId(messageId) {
 
 listMessages() {
     return this.db.prepare('SELECT discord_id FROM messages ORDER BY created_at, rowid').all().map(row => this.getMessage(row.discord_id));
+  },
+
+listMessagesInStates(states, includeMessageId) {
+    const placeholders = states.map(() => '?').join(', ');
+    return this.db.prepare(`SELECT discord_id FROM messages WHERE state IN (${placeholders}) OR discord_id=? ORDER BY created_at, rowid`)
+      .all(...states, includeMessageId).map(row => this.getMessage(row.discord_id));
   }
   };
 }

@@ -5,6 +5,7 @@ import {
   MESSAGE_STATES,
   NATIVE_PROVIDERS,
   REPLY_READY_RECEIPTS,
+  StaleGenerationError,
   validateNativeId
 } from './constants';
 import type { MessageState } from './constants';
@@ -156,6 +157,6 @@ export function acknowledgedMessage(state: AcknowledgmentState, messageId: strin
   const identity = parseReceiptDetail(receipt?.detail);
   const message = state.getMessage(messageId);
   if (!message || !isRecord(identity) || message.provider !== identity.provider || message.nativeId !== identity.nativeId ||
-    message.generation !== identity.generation) throw new Error('native acknowledgment owner or generation is stale');
+    message.generation !== identity.generation) throw new StaleGenerationError('native acknowledgment owner or generation is stale');
   return message;
 }
