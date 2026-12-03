@@ -1,4 +1,5 @@
 import errno
+import importlib.util
 import json
 import os
 import hashlib
@@ -153,6 +154,7 @@ def blocked_delivery():
     scope, owner, accepted, calls = namespace()
     owner.request("timeout", "primary timeout", stdout_deadline=10)
     reader, writer = os.pipe()
+    error_reader, error_writer = os.pipe()
     try:
         os.set_blocking(writer, False)
         full = False
@@ -165,6 +167,7 @@ def blocked_delivery():
         require(full, "bounded pipe fill did not reach pressure")
         os.set_blocking(writer, True)
         scope["sys"].stdout = types.SimpleNamespace(fileno=lambda: writer)
+        scope["sys"].stderr = types.SimpleNamespace(fileno=lambda: error_writer)
         scope["clock_now"] = lambda: 10
         scope["time"] = types.SimpleNamespace(sleep=lambda seconds: require(False, "expired writer slept"))
         scope["_write_job_output"] = scope["_source_write_job_output"]
@@ -172,9 +175,15 @@ def blocked_delivery():
         require(owner.marker_attempted and owner.recovery_staged, "blocked record not independently staged")
         require(b"reason=timeout:" in Path(owner.recovery_path).read_bytes(), "wrong record retained")
         require(os.get_blocking(writer), "descriptor mode was not restored")
+        os.close(error_writer)
+        error_writer = None
+        with os.fdopen(error_reader, "rb") as errors:
+            error_reader = None
+            require_undelivered_named(errors.read(), b"timeout", "a blocked declaration")
     finally:
-        os.close(writer)
-        os.close(reader)
+        for descriptor in (writer, reader, error_writer, error_reader):
+            if descriptor is not None:
+                os.close(descriptor)
 
 
 def phase_reserve():
@@ -1799,6 +1808,9 @@ def public_publication_fallback(case):
 
         code, out, err, _ = public_run(b"OUT\n", b"ERR\n", 0, write=keep_clock, terminal=expired_relay)
         require(code == 98 and _GATE_TOKEN not in out + err, "a fallback was attempted after the delivery deadline")
+        line = err.removeprefix(b"\n")
+        require(line.startswith(_UNDELIVERED) and line.count(b"\n") == 1 and line.endswith(b"\n"),
+                "an expired fallback did not say on one stderr line that nothing was delivered: " + repr(err[:200]))
         return
 
     require(case == "blocked", "unknown fallback case")
@@ -1829,10 +1841,11 @@ def public_publication_fallback(case):
                 return scope["_source_write_job_output"](fd, payload, deadline, logical_state, interrupted=interrupted)
             return write
 
-        code, _, _, _ = public_run(b"", b"ERR\n", 0, write=blocked, terminal=failing_relay)
+        code, _, err, _ = public_run(b"", b"ERR\n", 0, write=blocked, terminal=failing_relay)
         require(code == 98 and len(attempts) == 1 and _GATE_TOKEN in attempts[0] and not sleeps,
                 "fallback did not make one non-blocking attempt: " + str((len(attempts), len(sleeps))))
         require(not os.get_blocking(writer), "fallback changed the descriptor mode")
+        require_undelivered_named(err, b"cleanup", "a blocked fallback")
     finally:
         os.close(writer)
         os.close(reader)
@@ -1892,6 +1905,16 @@ def public_darwin_tail():
 
 
 _STOPPED = b"full gate stopped delivering its declaration after cancellation; "
+_UNDELIVERED = b"full gate could not deliver its declaration; "
+
+
+def require_undelivered_named(stderr, reason, label):
+    line = stderr.removeprefix(b"\n")
+    require(line.startswith(_UNDELIVERED) and line.count(b"\n") == 1 and line.endswith(b"\n"),
+            label + " did not say on one stderr line that its declaration was not delivered: " + repr(stderr[:200]))
+    record = line[len(_UNDELIVERED):-1].decode().partition("; ")[0].removeprefix("declaration retained at ")
+    require(Path(record).read_bytes().startswith(_GATE_TOKEN + b" reason=" + reason + b": "),
+            label + " did not name the record that keeps its declaration: " + repr(line[:200]))
 
 
 class StuckReader:
@@ -2107,13 +2130,41 @@ def cancel_window(platform):
     run = cancelled_run(signals=[(1.0, 15)], stop_ok=False)
     require_returned_at(run, 20.0, "cancellation with unproven retirement")
     require(_STOPPED not in run.stderr, "unproven retirement opened a delivery window")
+    require_undelivered_named(run.stderr, b"cleanup", "cancellation with unproven retirement")
+
+
+def slow_staging(base):
+    class SlowStaging(base):
+        def stage_recovery(self, payload):
+            staged = super().stage_recovery(payload)
+            base.stage_recovery.__globals__["time"].sleep(6.0)
+            return staged
+    return SlowStaging
 
 
 def cancel_second_signal():
     run = cancelled_run(signals=[(1.0, 15), (4.0, 2)])
     require_gave_up(run, 4.0, "second signal after retirement")
+    # Process retirement is not shortened, and a second signal while it runs leaves the window as it was.
     run = cancelled_run(signals=[(1.0, 15), (2.0, 1)], drain_at=6.0)
     require_delivered(run, 6.0, "second signal before retirement")
+    # One during a cleanup step is kept and ends delivery as soon as the step proves retirement.
+    failures = []
+    for label, expected, options in (
+        ("second signal during scratch removal", 6.0,
+         dict(signals=[(1.0, 15), (4.0, 2)], scratch_seconds=3.0, drain_at=5.0)),
+        ("second signal during receipt removal", 13.0,
+         dict(signals=[(1.0, 15), (5.0, 2)], receipt_seconds=10.0, drain_at=10.0)),
+        ("second signal during record staging", 9.0,
+         dict(signals=[(1.0, 15), (5.0, 2)], drain_at=5.0, terminal=slow_staging)),
+    ):
+        try:
+            run = cancelled_run(**options)
+            require_gave_up(run, expected, label)
+            require(run.scratch_left == [], label + " kept its scratch: " + repr(run.scratch_left))
+        except AssertionError as error:
+            failures.append(str(error))
+    require(not failures, " | ".join(failures))
 
 
 def require_fallback_kept(run, expected, label):
@@ -2152,20 +2203,8 @@ def cancel_after_window():
     require_delivered(run, 13.0, "publication after a slow receipt removal")
     run = cancelled_run(signals=[(1.0, 15)], receipt_seconds=10.0)
     require_gave_up(run, 18.0, "stuck reader after a slow receipt removal")
-
-    def slow_staging(base):
-        class SlowStaging(base):
-            def stage_recovery(self, payload):
-                staged = super().stage_recovery(payload)
-                base.stage_recovery.__globals__["time"].sleep(6.0)
-                return staged
-        return SlowStaging
-
     run = cancelled_run(signals=[(1.0, 15)], drain_at=5.0, terminal=slow_staging)
     require_delivered(run, 9.0, "publication after slow record staging")
-    # Retirement is proven only when the remover is reaped, so a second signal during removal does not end delivery.
-    run = cancelled_run(signals=[(1.0, 15), (4.0, 2)], scratch_seconds=3.0, drain_at=5.0)
-    require_delivered(run, 6.0, "second signal during scratch removal")
     run = cancelled_run(signals=[(1.0, 15), (8.0, 2)], scratch_seconds=3.0)
     require_gave_up(run, 8.0, "second signal after scratch removal")
 
@@ -2205,18 +2244,18 @@ def cancel_during_fallback_staging():
                 return staged
         return SlowFallback
 
-    for label, signals in (
-        ("fallback staging longer than the window", [(1.0, 15)]),
-        ("a second signal during fallback staging", [(1.0, 15), (5.0, 2)]),
-    ):
-        # Retirement at 3 s, staging from 3 s to 9 s and a reader that drains at 5 s: the window opens at 9 s.
-        run = cancelled_run(signals=signals, drain_at=5.0, terminal=slow_fallback)
-        require_returned_at(run, 9.0, label)
-        line = run.stdout.removeprefix(b"\n")
-        require(line.startswith(_GATE_TOKEN + b" reason=cleanup: ") and line.count(b"\n") == 1 and len(run.stdout) <= 512,
-                label + " did not deliver its shortened fallback line: " + repr(run.stdout[:160]))
-        record = line[:-1].rpartition(b"...; full declaration at ")[2].decode()
-        require(failure.encode() in Path(record).read_bytes(), label + " retained record does not hold the fallback line")
+    label = "fallback staging longer than the window"
+    # Retirement at 3 s, staging from 3 s to 9 s and a reader that drains at 5 s: the window opens at 9 s.
+    run = cancelled_run(signals=[(1.0, 15)], drain_at=5.0, terminal=slow_fallback)
+    require_returned_at(run, 9.0, label)
+    line = run.stdout.removeprefix(b"\n")
+    require(line.startswith(_GATE_TOKEN + b" reason=cleanup: ") and line.count(b"\n") == 1 and len(run.stdout) <= 512,
+            label + " did not deliver its shortened fallback line: " + repr(run.stdout[:160]))
+    record = line[:-1].rpartition(b"...; full declaration at ")[2].decode()
+    require(failure.encode() in Path(record).read_bytes(), label + " retained record does not hold the fallback line")
+    # The second signal lands at 5 s while the line is staged, and is acted on when staging ends at 9 s.
+    run = cancelled_run(signals=[(1.0, 15), (5.0, 2)], drain_at=5.0, terminal=slow_fallback)
+    require_fallback_kept(run, 9.0, "a second signal during fallback staging")
 
 
 def cancel_scratch_failure():
@@ -2346,6 +2385,98 @@ def cancel_real_signals():
         require(sent and code == 98, label + " did not end in no verdict: " + str(code))
         require_one_supervisor_declaration(out, err, b"interrupted", label)
         require(host_signal.getsignal(number) == previous_handler, label + " did not restore the earlier handler")
+
+
+_TERMINAL_CTRL_C = "\n".join([
+    "import os, signal, sys, time",
+    "os.killpg(int(os.environ['FIXTURE_TERMINAL_GROUP']), signal.SIGINT)",
+    "time.sleep(0.2)",
+    "",
+])
+
+
+def stand_in(directory, name, body):
+    path = Path(directory, name)
+    path.write_text("#!" + sys.executable + " -I\n" + body)
+    path.chmod(0o700)
+    return str(path)
+
+
+def cancel_group_signal():
+    import signal as host_signal
+    # This process leads its own group, which stands in for the terminal's foreground group.
+    if os.getpgrp() != os.getpid():
+        os.setpgid(0, 0)
+    require(os.getpgrp() == os.getpid(), "the scenario does not lead its own process group")
+    os.environ["FIXTURE_TERMINAL_GROUP"] = str(os.getpgrp())
+    os.environ["FIXTURE_PYTHON"] = sys.executable
+    scope, _, _, _ = namespace()
+    scope["sys"].platform = sys.platform
+    scope["clock_now"] = time.monotonic
+    current = []
+
+    def owner():
+        current[:] = [scope["TerminalOutput"]()]
+        current[0].interrupted = threading.Event()
+        current[0].abandoned = threading.Event()
+        current[0].retired_at = time.monotonic()
+        return current[0]
+
+    previous = host_signal.signal(host_signal.SIGINT, lambda number, frame: current[0].cancel())
+    tools = tempfile.mkdtemp(prefix="group-signal-tools-")
+
+    def scratch_removal():
+        # The remover takes part of the scratch, then the terminal's Ctrl-C lands, then it removes the rest.
+        scope["sys"].executable = stand_in(tools, "python", "\n".join([
+            "import os, sys",
+            "os.unlink(os.path.join(sys.argv[-1], 'first'))",
+        ]) + "\n" + _TERMINAL_CTRL_C + "os.execv(os.environ['FIXTURE_PYTHON'], [os.environ['FIXTURE_PYTHON']] + sys.argv[1:])\n")
+        scratch = tempfile.mkdtemp(prefix="group-signal-scratch-")
+        for name in ("first", "second"):
+            Path(scratch, name).write_bytes(b"scratch\n")
+        terminal = owner()
+        try:
+            terminal.remove_scratch(scratch, time.monotonic() + 20)
+        except OSError as error:
+            raise AssertionError("a Ctrl-C to the terminal's group cut scratch removal short: " + str(error)) from error
+        require(not Path(scratch).exists(), "scratch removal left " + scratch)
+        require(terminal.cancelled(), "the Ctrl-C never reached the supervisor during scratch removal")
+        require(terminal.retired_at is not None, "a finished remover did not prove retirement")
+
+    def launchctl_call():
+        launchctl = stand_in(tools, "launchctl", _TERMINAL_CTRL_C + "print('state = running')\n")
+        terminal = owner()
+        result = scope["_launchctl"](launchctl, ["print", "gui/0/fixture"], time.monotonic() + 20)
+        require(result.returncode == 0 and "state = running" in result.stdout,
+                "a Ctrl-C to the terminal's group stopped the launchctl call: " + repr((result.returncode, result.stdout)))
+        require(terminal.cancelled(), "the Ctrl-C never reached the supervisor during the launchctl call")
+
+    def coalition_enumeration():
+        darwin_spec = importlib.util.spec_from_file_location("group_signal_darwin", source_path.with_name("darwin.py"))
+        darwin = importlib.util.module_from_spec(darwin_spec)
+        darwin_spec.loader.exec_module(darwin)
+        stand_in(tools, "ps", _TERMINAL_CTRL_C)
+        os.environ["PATH"] = tools + os.pathsep + os.environ["PATH"]
+        terminal = owner()
+        try:
+            members = darwin._coalition_members(1, darwin.clock_now() + 20)
+        except darwin.CapabilityError as error:
+            raise AssertionError("a Ctrl-C to the terminal's group stopped coalition enumeration: " + str(error)) from error
+        require(members == [] and terminal.cancelled(), "the Ctrl-C never reached the supervisor during enumeration")
+
+    # The macOS process owner needs that platform's process interfaces, so its enumeration runs only there.
+    checks = [scratch_removal, launchctl_call] + ([coalition_enumeration] if sys.platform == "darwin" else [])
+    failures = []
+    try:
+        for check in checks:
+            try:
+                check()
+            except AssertionError as error:
+                failures.append(str(error))
+    finally:
+        host_signal.signal(host_signal.SIGINT, previous)
+        shutil.rmtree(tools, ignore_errors=True)
+    require(not failures, " | ".join(failures))
 
 
 def cancel_during_declaration():
@@ -2533,6 +2664,8 @@ with tempfile.TemporaryDirectory(prefix="gate-terminal-unit-") as root:
             cancel_during_fallback_staging()
         elif scenario == "cancel-real-signals":
             cancel_real_signals()
+        elif scenario == "cancel-group-signal":
+            cancel_group_signal()
         elif scenario == "declaration-size":
             declaration_size()
         elif scenario == "cancel-during-declaration":

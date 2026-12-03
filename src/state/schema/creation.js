@@ -1,13 +1,4 @@
-const collapseWhitespace = sql => sql.replace(/\s+/g, ' ').trim();
-
-// An index is derived from its table, so a stored definition that differs is rebuilt rather than refused.
-function ensureIndexDefinition(db, name, target) {
-  const stored = db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name=?").get(name);
-  if (stored && collapseWhitespace(String(stored.sql)) === collapseWhitespace(`CREATE INDEX ${name} ON ${target}`)) return;
-  if (stored) db.exec(`DROP INDEX IF EXISTS ${name}`);
-  db.exec(`CREATE INDEX IF NOT EXISTS ${name} ON ${target}`);
-  if (stored) process.stderr.write(`discord-surface: rebuilt index ${name} because its stored definition did not match\n`);
-}
+const { ensureSchemaIndex, ensureSchemaIndexes } = require('./indexes');
 
 function createSchemaCreation({ SCHEMA_VERSION }) {
   return {
@@ -35,8 +26,6 @@ function createSchemaCreation({ SCHEMA_VERSION }) {
         active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0, 1)),
         updated_at TEXT NOT NULL
       );
-      CREATE UNIQUE INDEX IF NOT EXISTS bindings_native_id_unique ON bindings(provider, native_id) WHERE active=1;
-      CREATE UNIQUE INDEX IF NOT EXISTS bindings_conductor_unique ON bindings(provider, conductor_id) WHERE active=1 AND conductor_id IS NOT NULL;
       CREATE TABLE IF NOT EXISTS messages (
         discord_id TEXT PRIMARY KEY,
         guild_id TEXT NOT NULL,
@@ -63,7 +52,6 @@ function createSchemaCreation({ SCHEMA_VERSION }) {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
-      CREATE INDEX IF NOT EXISTS messages_state_idx ON messages(state);
       CREATE TABLE IF NOT EXISTS thread_enrollments (
         thread_id TEXT PRIMARY KEY,
         parent_channel_id TEXT NOT NULL REFERENCES bindings(channel_id),
@@ -81,7 +69,6 @@ function createSchemaCreation({ SCHEMA_VERSION }) {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
-      CREATE INDEX IF NOT EXISTS thread_enrollments_parent_idx ON thread_enrollments(parent_channel_id, active);
       CREATE TABLE IF NOT EXISTS reply_parts (
         discord_id TEXT NOT NULL REFERENCES messages(discord_id),
         part_index INTEGER NOT NULL,
@@ -111,7 +98,6 @@ function createSchemaCreation({ SCHEMA_VERSION }) {
         updated_at TEXT NOT NULL,
         PRIMARY KEY(provider, native_id)
       );
-      CREATE UNIQUE INDEX IF NOT EXISTS provision_conductor_unique ON provision_intents(provider, conductor_id) WHERE conductor_id IS NOT NULL;
       CREATE TABLE IF NOT EXISTS intake_watermarks (
         channel_id TEXT PRIMARY KEY,
         guild_id TEXT NOT NULL,
@@ -152,8 +138,6 @@ function createSchemaCreation({ SCHEMA_VERSION }) {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
-      CREATE INDEX IF NOT EXISTS topic_publications_channel_idx ON topic_publications(channel_id, updated_at);
-      CREATE INDEX IF NOT EXISTS topic_publications_unresolved_idx ON topic_publications(channel_id) WHERE status IN ('in_flight', 'unknown');
     `);
     this.ensureThreadEnrollmentSchema();
     this.ensureNativeReplyFileSchema();
@@ -185,9 +169,8 @@ function createSchemaCreation({ SCHEMA_VERSION }) {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
-      CREATE INDEX IF NOT EXISTS thread_enrollments_parent_idx ON thread_enrollments(parent_channel_id, active);
     `);
-    ensureIndexDefinition(this.db, 'messages_delivery_backfill_idx', 'messages(delivery_channel_id) WHERE delivery_channel_id IS NULL');
+    ensureSchemaIndex(this.db, 'messages_delivery_backfill_idx');
     this.db.prepare('UPDATE messages SET delivery_channel_id=channel_id WHERE delivery_channel_id IS NULL').run();
   },
 
@@ -196,34 +179,9 @@ function createSchemaCreation({ SCHEMA_VERSION }) {
     if (!columns.has('file_manifest')) this.db.exec('ALTER TABLE reply_parts ADD COLUMN file_manifest TEXT');
   },
 
+    // Every writable open ends here, so this checks every schema index, not only the receipt ones.
     ensureDirectPostIndexes() {
-    this.db.exec(`
-      CREATE INDEX IF NOT EXISTS direct_post_outcome_message_idx
-        ON receipts(json_extract(detail, '$.messageId')) WHERE kind='direct-post-outcome';
-      CREATE INDEX IF NOT EXISTS direct_post_outcome_nonce_idx
-        ON receipts(json_extract(detail, '$.nonce')) WHERE kind='direct-post-outcome';
-      CREATE INDEX IF NOT EXISTS acknowledgment_receipt_idx
-        ON receipts(kind, discord_id, id);
-      CREATE INDEX IF NOT EXISTS receipts_channel_kind_idx
-        ON receipts(json_extract(detail, '$.channelId'), kind);
-      CREATE INDEX IF NOT EXISTS ordinary_bound_identity_idx
-        ON receipts(
-          json_extract(detail, '$.channelId'),
-          json_extract(detail, '$.nativeId'),
-          json_extract(detail, '$.workspace'),
-          json_extract(detail, '$.generation')
-        ) WHERE kind='ordinary-bound';
-      CREATE INDEX IF NOT EXISTS ordinary_preflight_identity_idx
-        ON receipts(
-          json_extract(detail, '$.channelId'),
-          json_extract(detail, '$.nativeId'),
-          json_extract(detail, '$.workspace'),
-          json_extract(detail, '$.generation'),
-          json_extract(detail, '$.sessionRoot'),
-          json_extract(detail, '$.outcome')
-        ) WHERE kind='ordinary-native-preflight';
-    `);
-    ensureIndexDefinition(this.db, 'agent_message_packet_idx', "receipts(json_extract(detail, '$.packet.id')) WHERE kind='agent-message'");
+    ensureSchemaIndexes(this.db);
   }
   };
 }

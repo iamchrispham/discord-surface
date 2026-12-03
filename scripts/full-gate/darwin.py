@@ -171,9 +171,10 @@ def _coalition_members(resource_id, deadline, excluded=()):
     if not math.isfinite(remaining) or remaining <= 0:
         raise CapabilityError("coalition enumeration exceeded the caller deadline")
     try:
+        # The supervisor drains coalitions during cleanup, where a terminal Ctrl-C must not stop this listing.
         result = subprocess.run(
             ["ps", "-A", "-o", "pid="], capture_output=True, text=True,
-            check=False, timeout=remaining, env={**os.environ, "LC_ALL": "C"},
+            check=False, timeout=remaining, env={**os.environ, "LC_ALL": "C"}, start_new_session=True,
         )
     except subprocess.TimeoutExpired as error:
         raise CapabilityError("coalition enumeration exceeded the caller deadline") from error
