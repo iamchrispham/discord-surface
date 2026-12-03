@@ -72,6 +72,39 @@ test('a legacy parent reconciliation whose read fails keeps its channels queued 
   assert.deepEqual({ queuedWhileLocked, queuedAfter }, { queuedWhileLocked: ['1000'], queuedAfter: [] });
 });
 
+test('hand-off work running when the Gateway stops is not run again after it starts in the same process', async t => {
+  const { HANDOFF_INITIAL_DELAY_MS, HANDOFF_MAX_DELAY_MS } = require('../src/discord/recovery-handoff');
+  const { fixture } = require('./helpers/intake-recovery-fixture');
+  const f = fixture(t);
+  await f.gateway.start(f.secret);
+  const lines = [];
+  f.gateway.logger = line => lines.push(line);
+  let runs = 0;
+  let reject;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    f.gateway.recoveryHandoff.retry('live intake 1000', () => {
+      runs += 1;
+      return new Promise((resolve, fail) => { reject = fail; });
+    });
+    t.mock.timers.tick(HANDOFF_INITIAL_DELAY_MS);
+    assert.equal(runs, 1);
+    t.mock.timers.reset();
+    await f.gateway.stop();
+    await f.gateway.start(f.secret);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    reject(new Error('database is locked'));
+    await new Promise(resolve => setImmediate(resolve));
+    t.mock.timers.tick(HANDOFF_MAX_DELAY_MS * 2);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(runs, 1);
+    assert.ok(lines.includes('recovery hand-off for live intake 1000 failed: database is locked'), lines.join('\n'));
+  } finally {
+    t.mock.timers.reset();
+  }
+  await f.gateway.recoveryHandoff.idle();
+});
+
 // A second connection holds the write lock, so reads still work and writes fail at once.
 function writeLock(t, state) {
   const { DatabaseSync } = require('node:sqlite');
