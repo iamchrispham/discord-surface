@@ -1400,6 +1400,17 @@ class SurfaceState {
     return this.db.prepare('SELECT * FROM receipts ORDER BY id').all();
   }
 
+  listReceiptsOfKind(kind) {
+    return this.db.prepare('SELECT * FROM receipts WHERE kind=? ORDER BY id').all(kind);
+  }
+
+  agentMessageReceiptsFor(id) {
+    // UNION, not OR: SQLite serves the OR form from the kind index alone and reads every agent-message row.
+    return this.db.prepare(`SELECT * FROM receipts WHERE kind='agent-message' AND discord_id=?
+      UNION SELECT * FROM receipts WHERE kind='agent-message' AND json_extract(detail, '$.packet.id')=?
+      ORDER BY id`).all(id, id);
+  }
+
   getReadiness() {
     return readinessHandlers.getReadiness.apply(this, arguments);
   }

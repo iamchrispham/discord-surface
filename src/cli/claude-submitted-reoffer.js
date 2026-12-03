@@ -14,8 +14,8 @@ function attemptKey(messageId, detail) {
 }
 
 function attemptReceiptKeys(state) {
-  if (typeof state.listReceipts !== 'function') return new Set();
-  return new Set(state.listReceipts().flatMap(receipt => {
+  if (typeof state.listReceiptsOfKind !== 'function') return new Set();
+  return new Set(state.listReceiptsOfKind(REOFFER_RECEIPT_KINDS.ATTEMPT).flatMap(receipt => {
     if (receipt.kind !== REOFFER_RECEIPT_KINDS.ATTEMPT || !receipt.discord_id) return [];
     let detail;
     try { detail = typeof receipt.detail === 'string' ? JSON.parse(receipt.detail) : receipt.detail; }
