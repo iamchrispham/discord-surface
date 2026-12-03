@@ -1,7 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { AcknowledgmentWatchOptions, AcknowledgmentWatch } from './contracts';
-import { ACK_OUTCOMES, MESSAGE_STATES, REPLY_READY_RECEIPTS } from './constants';
+import { ACK_OUTCOMES, MESSAGE_STATES, REPLY_READY_RECEIPTS, StateCorruptError } from './constants';
 import {
   currentReplyReadyMessages,
   hasAcknowledgmentReceipt,
@@ -26,6 +26,8 @@ export function watchAcknowledgments({ state, send, deliver = createAcknowledgme
   let running: Promise<void> | null = null;
   let dirty = false;
   let receiptCursor: number | null = null;
+  let drainFailures = 0;
+  let backoffUntil = 0;
   const retryAtByMessage = new Map<string, number>();
   const notified = new Set<string>();
   function notifyAcknowledged(messageId: string): void {
@@ -96,7 +98,15 @@ export function watchAcknowledgments({ state, send, deliver = createAcknowledgme
       }
     }
     for (const messageId of ready) {
-      if (state.getMessage(messageId)?.state !== MESSAGE_STATES.REPLY_READY) continue;
+      let message;
+      try { message = state.getMessage(messageId); }
+      catch (error: unknown) {
+        // Retrying cannot repair a corrupt row. Any other error keeps the cursor so the drain retries it.
+        if (!(error instanceof StateCorruptError)) throw error;
+        logger(`native acknowledgment drain skipped message ${messageId}: ${error.message}`);
+        continue;
+      }
+      if (message?.state !== MESSAGE_STATES.REPLY_READY) continue;
       notified.delete(messageId);
       if (queued.has(messageId)) continue;
       ids.push(messageId);
@@ -129,7 +139,15 @@ export function watchAcknowledgments({ state, send, deliver = createAcknowledgme
         if (isRecord(detail) && (detail.outcome !== ACK_OUTCOMES.UNKNOWN || detail.terminal)) notified.delete(id);
         rememberRetryAt(id);
       }
-    })().catch(error => logger(`native acknowledgment drain failed: ${error.message}`));
+    })().then(() => {
+      if (drainFailures > 0 && !closed) logger(`native acknowledgment drain recovered after ${drainFailures} failed attempts`);
+      drainFailures = 0;
+      backoffUntil = 0;
+    }, error => {
+      drainFailures += 1;
+      backoffUntil = Date.now() + Math.min(rearmMs * 2 ** (drainFailures - 1), 60000);
+      logger(`native acknowledgment drain failed: ${error.message}`);
+    });
     try { await running; }
     finally {
       running = null;
@@ -143,7 +161,7 @@ export function watchAcknowledgments({ state, send, deliver = createAcknowledgme
   }
   function schedule(delay = 50) {
     if (closed) return;
-    const wait = Math.max(0, delay);
+    const wait = Math.max(0, delay, backoffUntil - Date.now());
     const dueAt = Date.now() + wait;
     if (timer !== null && timerDueAt !== null && timerDueAt <= dueAt) return;
     if (timer !== null) clearTimeout(timer);
@@ -151,7 +169,8 @@ export function watchAcknowledgments({ state, send, deliver = createAcknowledgme
     timer = setTimeout(() => {
       timer = null;
       timerDueAt = null;
-      drain();
+      if (Date.now() < backoffUntil) schedule();
+      else drain();
     }, wait);
   }
   const basename = path.basename(state.dbPath);
