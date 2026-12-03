@@ -96,10 +96,13 @@ The diagram does not show these limits:
   message text described below from other users.
 - "Owner-only" means the group and other permission bits are clear. The adapter does not check
   access control lists, so an ACL entry that grants another user read access passes the check.
-- Message text and decision question text reach child processes as command-line arguments:
-  each instruction prompt to `codex queue`, and each question to the decision question
-  service. While those processes run, other local accounts can read the arguments with `ps`.
-  On a host shared with other users, treat instructions and questions as visible to them.
+- Instruction text reaches `codex queue` as a command-line argument: each instruction prompt on
+  the default route, and each forwarding prompt on a courier route. `codex queue` accepts the
+  message only as `--message <TEXT>`, with no standard input or file option, so the adapter
+  cannot pass it another way. While that process runs, other local accounts can read the prompt
+  with `ps`. On a host shared with other users, treat instructions as visible to them. Decision
+  question text and menu labels reach the decision question service on standard input, not on
+  its command line.
 - A caller's own session identity is not a signed credential. For Codex it comes from the calling
   process's `CODEX_SESSION_ID` and `CODEX_THREAD_ID` environment. For Claude Code it comes from
   the local caller-identity integration described under the Claude binding below.
