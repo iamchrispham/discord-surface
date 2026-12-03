@@ -1623,10 +1623,13 @@ test('outer no-verdict survives a full child stderr log pipe', { timeout: 30000 
   assert.equal(count(stdout) + count(stderr), 1, diagnostics);
   assert.match(stdout, /APERTURE-GATE-INDETERMINATE reason=cleanup\b/, diagnostics);
   assert.match(stdout, /final stderr relay was incomplete/, diagnostics);
-  const record = stdout.split('\n').find(line => line.startsWith('APERTURE-GATE-INDETERMINATE'));
+  const published = stdout.split('\n').find(line => line.startsWith('APERTURE-GATE-INDETERMINATE'));
+  const record = fullDeclaration(published, stderr);
   const evidence = /; output evidence retained at (.+)$/.exec(record)?.[1].split(', ') ?? [];
   const recovery = evidence.filter(file => path.basename(file).startsWith('dsg-recovery-'));
   assert.equal(recovery.length, 1, diagnostics);
+  assert.ok(published === record || published.endsWith('; full declaration at ' + recovery[0]) ||
+    ('\n' + stderr).includes('\nfull gate declaration retained at ' + recovery[0] + '\n'), 'the shortened line names another record');
   assert.equal(fs.readFileSync(recovery[0], 'utf8'), record + '\n', 'recovery staging did not keep the published record');
   const keptBytes = Math.max(0, ...evidence.map(file => fs.statSync(file).size));
   assert.ok(keptBytes >= pressure.bytes && Buffer.byteLength(stderr) < pressure.bytes,
@@ -3030,12 +3033,35 @@ async function settledOr(run, predicate, milliseconds = 30000) {
   while (!predicate() && !outcome && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(predicate(), true, outcome?.output || 'fixture condition was not observed');
 }
-// A declaration over 512 bytes reaches stdout shortened, and its locator names the whole line.
+// A declaration over 512 bytes reaches stdout shortened, and its record holds the whole line.
+// The record is named at the end of the line, or on one stderr line when its path does not fit there.
+function fullDeclaration(line, stderr) {
+  const shortened = /^(APERTURE-GATE-.*)\.\.\.(?:; full declaration at (\/.+))?$/.exec(line);
+  const record = shortened && (shortened[2] ?? /^full gate declaration retained at (\/.+)$/m.exec(stderr)?.[1]);
+  if (!record) return line;
+  const full = fs.readFileSync(record, 'utf8');
+  assert.ok(full.indexOf('\n') === full.length - 1 && full.startsWith(shortened[1]),
+    'the shortened declaration is not the head of its one-line record at ' + record);
+  return full.slice(0, -1);
+}
 const observedDiagnostic = output => {
-  const located = output.match(/\.\.\.; full declaration at (.+)$/m);
-  const line = located ? fs.readFileSync(located[1], 'utf8') : output;
-  return JSON.parse(line.match(/ observed=(\{.*\})\s*$/m)[1]);
+  const line = output.split('\n').find(text => text.startsWith('APERTURE-GATE-INDETERMINATE'));
+  assert.ok(line, output);
+  return JSON.parse(/ observed=(\{.*\})$/.exec(fullDeclaration(line, output))[1]);
 };
+
+test('a shortened declaration is read whole through either locator', t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'declaration-locator-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const record = path.join(directory, 'record');
+  const whole = 'APERTURE-GATE-INDETERMINATE reason=interrupted: detail observed={"gap":1}';
+  fs.writeFileSync(record, whole + '\n');
+  const head = whole.slice(0, 40);
+  assert.equal(fullDeclaration(head + '...; full declaration at ' + record, ''), whole);
+  assert.equal(fullDeclaration(head + '...', 'body\nfull gate declaration retained at ' + record + '\n'), whole);
+  assert.equal(fullDeclaration(whole, 'full gate declaration retained at ' + record + '\n'), whole);
+  assert.throws(() => fullDeclaration('APERTURE-GATE-INDETERMINATE reason=setup...; full declaration at ' + record, ''));
+});
 const LATE_MONITOR_LINE = /APERTURE-GATE-INDETERMINATE reason=interrupted: process-table scan did not complete in time \(monitor\) observed=/;
 
 test('a slow process-table scan that recovers inside the window keeps the run verdict', { skip: process.platform !== 'darwin', timeout: 60000 }, async t => {
