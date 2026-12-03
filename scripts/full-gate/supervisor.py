@@ -481,10 +481,13 @@ class TerminalOutput:
         except OSError:
             return True
 
-    def _deliver(self, descriptor, payload, state):
+    def _deliver(self, descriptor, payload, state, chosen_cancelled):
         written = 0
         while True:
             cancelled = self.cancelled()
+            if cancelled and not chosen_cancelled and not written:
+                # A signal during staging comes after the choice, so publication chooses again first.
+                return 0
             window = self.delivery_deadline()
             if window is None:
                 deadline, stop = self.deadline, (None if cancelled else self.interrupted)
@@ -871,7 +874,7 @@ class TerminalOutput:
             self.fail_output(str(error))
             return None
 
-    def _relay_range(self, descriptor, source, start, end, prefix=b"", declaration=False):
+    def _relay_range(self, descriptor, source, start, end, prefix=b"", declaration=False, chosen_cancelled=False):
         state = {"attempted": False}
         written_total = 0
         first = True
@@ -897,7 +900,7 @@ class TerminalOutput:
                     before = (before + payload[-len(_GATE_TOKEN):])[-len(_GATE_TOKEN):]
                     wire = prefix + relayed if first and prefix else relayed
                     if declaration:
-                        written = self._deliver(descriptor, wire, state)
+                        written = self._deliver(descriptor, wire, state, chosen_cancelled or written_total > 0)
                     else:
                         written = _write_job_output(descriptor, wire, self.deadline, state, interrupted=self.interrupted)
                     state["attempted"] = True
@@ -1077,6 +1080,7 @@ class TerminalOutput:
         record = None
         while True:
             selected_cancelled = self.cancelled()
+            originals = retained_originals()
             code, marker = selected_record()
             if isinstance(marker, dict):
                 if not self.stage_recovery_range(marker["path"], marker["start"], marker["end"]):
@@ -1097,7 +1101,8 @@ class TerminalOutput:
             self.marker_attempted = True
             if isinstance(marker, dict):
                 written, delivered, _ = self._relay_range(
-                    sys.stdout.fileno(), marker["path"], marker["start"], marker["end"], prefix=prefix, declaration=True
+                    sys.stdout.fileno(), marker["path"], marker["start"], marker["end"], prefix=prefix, declaration=True,
+                    chosen_cancelled=selected_cancelled
                 )
             else:
                 wire = self._fit_declaration(prefix + marker if prefix else marker)
@@ -1105,14 +1110,13 @@ class TerminalOutput:
                     record = self.recovery_path
                 state = {"attempted": False}
                 try:
-                    written = self._deliver(sys.stdout.fileno(), wire, state)
+                    written = self._deliver(sys.stdout.fileno(), wire, state, selected_cancelled)
                     delivered = written == len(wire)
                 except (OSError, ValueError):
                     written = 0
                     delivered = False
             if not written and not selected_cancelled and self.cancelled():
                 # Nothing of the declaration went out before the signal, so it is chosen again as a cancelled run.
-                originals = retained_originals()
                 self.marker_attempted = False
                 continue
             self.accepted_offsets["verdict"] = written

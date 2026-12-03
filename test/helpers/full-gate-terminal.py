@@ -2186,6 +2186,31 @@ def promoted_declaration_size():
     require_one_supervisor_declaration(out, err, b"cleanup", "a promoted line cut short after staging")
 
 
+def cancel_during_staging():
+    def signal_while_staging(base):
+        class SignalWhileStaging(base):
+            def stage_recovery_range(self, source, start, end):
+                staged = super().stage_recovery_range(source, start, end)
+                if not self.cancelled():
+                    self.cancel()
+                return staged
+        return SignalWhileStaging
+
+    for label, line in (
+        ("a signal while the command's declaration is saved", _GATE_TOKEN + b" reason=capacity: child\n"),
+        ("a signal while a long command declaration is saved", _GATE_TOKEN + b" reason=capacity: " + b"z" * 2000 + b"\n"),
+    ):
+        # The command's line is chosen before the signal, which lands while the line is copied to its record.
+        run = cancelled_run(exit_at=0.0, code=98, stdout=line, stderr=b"", drain_at=3.0, terminal=signal_while_staging)
+        require_returned_at(run, 3.0, label)
+        require(run.stdout.startswith(_GATE_TOKEN + b" reason=interrupted: ") and run.stdout.count(b"\n") == 1
+                and b"reason=capacity" not in run.stdout,
+                label + " published the declaration chosen before the signal: " + repr(run.stdout[:200]))
+        named = run.stdout.rsplit(b"original output retained at ", 1)[-1][:-1].decode().split(", ")
+        require(line in [Path(path).read_bytes() for path in named if Path(path).exists()],
+                label + " did not keep and name the command's output: " + repr(named))
+
+
 def cancel_real_signals():
     import signal as host_signal
     for number in (host_signal.SIGINT, host_signal.SIGTERM, host_signal.SIGHUP):
@@ -2389,6 +2414,8 @@ with tempfile.TemporaryDirectory(prefix="gate-terminal-unit-") as root:
             cancel_scratch_failure()
         elif scenario == "promoted-declaration-size":
             promoted_declaration_size()
+        elif scenario == "cancel-during-staging":
+            cancel_during_staging()
         elif scenario == "cancel-real-signals":
             cancel_real_signals()
         elif scenario == "declaration-size":
