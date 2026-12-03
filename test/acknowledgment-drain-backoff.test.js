@@ -1,17 +1,26 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
-const { recordNativeAcknowledgment, watchAcknowledgments } = require('../src/acknowledgment');
+const { createAcknowledgmentDelivery, recordNativeAcknowledgment, watchAcknowledgments } = require('../src/acknowledgment');
 const { CODEX_ID, fixture } = require('./surface-fixtures');
 
-function startWatcher(t, state) {
+function startWatcher(t, state, { wrapDelivery = deliver => deliver } = {}) {
   const lines = [];
   const reactions = [];
+  const events = [];
   const callbacks = [];
+  const send = async (message, reaction) => {
+    reactions.push([message.id, reaction]);
+    events.push(`reaction ${message.id}`);
+  };
   const watcher = watchAcknowledgments({
     state,
-    send: async (message, reaction) => reactions.push([message.id, reaction]),
-    logger: line => lines.push(line),
+    send,
+    deliver: wrapDelivery(createAcknowledgmentDelivery({ state, send })),
+    logger: line => {
+      lines.push(line);
+      events.push(line);
+    },
     watchFactory: (_directory, callback) => {
       callbacks.push(callback);
       return { on() {}, close() {} };
@@ -26,7 +35,20 @@ function startWatcher(t, state) {
     t.mock.timers.tick(ms);
     await new Promise(resolve => setImmediate(resolve));
   };
-  return { watcher, lines, reactions, notify, write, advance };
+  return { watcher, lines, reactions, events, notify, write, advance };
+}
+
+function failingFor(messageId, attempts) {
+  return deliver => id => {
+    if (id !== messageId || attempts === 0) return deliver(id);
+    attempts -= 1;
+    return Promise.reject(new Error('database is locked'));
+  };
+}
+
+function outcomes(state, id) {
+  return state.db.prepare("SELECT detail FROM receipts WHERE discord_id=? AND kind='native-ack-reaction' ORDER BY id")
+    .all(id).map(row => JSON.parse(row.detail).outcome);
 }
 
 function replyReady(state, id) {
@@ -337,6 +359,156 @@ test('simulated: a transient read failure keeps the receipt cursor so the acknow
     assert.equal(lines.filter(line => line.startsWith('native acknowledgment drain failed')).length, 1, lines.join('\n'));
     assert.equal(lines.filter(line => line.startsWith('native acknowledgment drain recovered')).length, 1, lines.join('\n'));
     assert.deepEqual(resumed, ['140']);
+  } finally {
+    await watcher.stop();
+    state.close();
+  }
+});
+
+test('simulated: a delivery that fails for one message leaves it and the rest of its batch to the next drain', async t => {
+  const { dir, state } = fixture();
+  state.bind({ channelId: 'channel-codex', guildId: 'guild-1', provider: 'codex', nativeId: CODEX_ID, workspace: dir }, { intakeCutoff: '100' });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const { watcher, reactions, write, advance } = startWatcher(t, state, { wrapDelivery: failingFor('160', 1) });
+  try {
+    await advance(50);
+    acknowledged(state, '160');
+    acknowledged(state, '161');
+    for (let index = 0; index < 1200; index += 1) {
+      write(index);
+      await advance(100);
+    }
+    assert.deepEqual(reactions, [['161', '👀'], ['160', '👀']]);
+  } finally {
+    await watcher.stop();
+    state.close();
+  }
+});
+
+test('simulated: the recovered line waits until every message the failure held back is delivered', async t => {
+  const { dir, state } = fixture();
+  state.bind({ channelId: 'channel-codex', guildId: 'guild-1', provider: 'codex', nativeId: CODEX_ID, workspace: dir }, { intakeCutoff: '100' });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const { watcher, events, write, advance } = startWatcher(t, state, { wrapDelivery: failingFor('162', 3) });
+  try {
+    await advance(50);
+    acknowledged(state, '162');
+    acknowledged(state, '163');
+    for (let index = 0; index < 300; index += 1) {
+      write(index);
+      await advance(100);
+    }
+    const drainEvents = events.filter(event => !event.startsWith('native acknowledgment drain failed'));
+    assert.deepEqual(drainEvents, ['reaction 163', 'reaction 162', 'native acknowledgment drain recovered after 3 failed attempts']);
+  } finally {
+    await watcher.stop();
+    state.close();
+  }
+});
+
+test('simulated: a busy database is retried until the reaction is sent and only a corrupt row or a stale owner is recorded stale', async t => {
+  const { dir, state } = fixture();
+  state.bind({ channelId: 'channel-codex', guildId: 'guild-1', provider: 'codex', nativeId: CODEX_ID, workspace: dir }, { intakeCutoff: '100' });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const readMessage = state.getMessage.bind(state);
+  let locked = false;
+  state.getMessage = id => {
+    if (locked && id === '165') throw new Error('database is locked');
+    return readMessage(id);
+  };
+  const { watcher, reactions, write, advance } = startWatcher(t, state);
+  try {
+    await advance(50);
+    acknowledged(state, '166');
+    state.db.prepare("UPDATE messages SET attachments='{' WHERE discord_id=?").run('166');
+    acknowledged(state, '167');
+    state.db.prepare('UPDATE messages SET generation=2 WHERE discord_id=?').run('167');
+    acknowledged(state, '165');
+    locked = true;
+    for (let index = 0; index < 100; index += 1) {
+      write(index);
+      await advance(100);
+    }
+    assert.deepEqual(reactions, []);
+    assert.deepEqual(outcomes(state, '165'), []);
+
+    locked = false;
+    for (let index = 0; index < 700; index += 1) {
+      write(index);
+      await advance(100);
+    }
+    assert.deepEqual(reactions, [['165', '👀']]);
+    assert.deepEqual(outcomes(state, '165'), ['sent']);
+    assert.deepEqual(outcomes(state, '166'), ['stale']);
+    assert.deepEqual(outcomes(state, '167'), ['stale']);
+  } finally {
+    locked = false;
+    await watcher.stop();
+    state.close();
+  }
+});
+
+test('simulated: a receipt written during a drain with no file event is picked up by the next drain', async t => {
+  const { dir, state } = fixture();
+  state.bind({ channelId: 'channel-codex', guildId: 'guild-1', provider: 'codex', nativeId: CODEX_ID, workspace: dir }, { intakeCutoff: '100' });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const acknowledgeDuring = deliver => async id => {
+    await deliver(id);
+    if (id === '180') acknowledged(state, '181');
+  };
+  const { watcher, reactions, notify, advance } = startWatcher(t, state, { wrapDelivery: acknowledgeDuring });
+  try {
+    await advance(50);
+    acknowledged(state, '180');
+    notify();
+    for (let index = 0; index < 20; index += 1) await advance(100);
+    assert.deepEqual(reactions, [['180', '👀'], ['181', '👀']]);
+  } finally {
+    await watcher.stop();
+    state.close();
+  }
+});
+
+test('simulated: a message whose delivery always fails does not hold back later acknowledgments', async t => {
+  const { dir, state } = fixture();
+  state.bind({ channelId: 'channel-codex', guildId: 'guild-1', provider: 'codex', nativeId: CODEX_ID, workspace: dir }, { intakeCutoff: '100' });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const { watcher, reactions, write, advance } = startWatcher(t, state, { wrapDelivery: failingFor('190', Infinity) });
+  try {
+    await advance(50);
+    acknowledged(state, '190');
+    acknowledged(state, '191');
+    for (let index = 0; index < 50; index += 1) {
+      write(index);
+      await advance(100);
+    }
+    acknowledged(state, '192');
+    for (let index = 0; index < 1200; index += 1) {
+      write(index);
+      await advance(100);
+    }
+    assert.deepEqual(reactions, [['191', '👀'], ['192', '👀']]);
+  } finally {
+    await watcher.stop();
+    state.close();
+  }
+});
+
+test('simulated: a message held back by a failure is retried before one that always fails and has a retry due', async t => {
+  const { dir, state } = fixture();
+  state.bind({ channelId: 'channel-codex', guildId: 'guild-1', provider: 'codex', nativeId: CODEX_ID, workspace: dir }, { intakeCutoff: '100' });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const { watcher, reactions, write, advance } = startWatcher(t, state, { wrapDelivery: failingFor('170', Infinity) });
+  try {
+    await advance(50);
+    acknowledged(state, '170');
+    state.transaction(() => state.receipt('170', 'native-ack-reaction', { outcome: 'unknown', attempt: 1, retryAt: Date.now() }));
+    acknowledged(state, '171');
+    for (let index = 0; index < 1200; index += 1) {
+      write(index);
+      await advance(100);
+    }
+    assert.deepEqual(reactions, [['171', '👀']]);
   } finally {
     await watcher.stop();
     state.close();
