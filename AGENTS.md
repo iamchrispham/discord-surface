@@ -63,7 +63,9 @@ migration is not authorization to redesign delivery or change persisted formats.
   otherwise in one stderr line. A run cancelled with SIGINT, SIGTERM or SIGHUP
   relays no more body output. Once its processes are proven gone, it gets five
   seconds, counted from the later of the signal and that proof, to deliver its
-  declaration. Cancellation never shortens process retirement or cleanup,
+  declaration. The scratch remover counts as one of those processes, and
+  removing the receipt and saving the declaration's record also end before that
+  proof, so slow cleanup never uses up the five seconds. Cancellation never shortens process retirement or cleanup,
   which keep the caller deadline. If the five seconds pass without delivery, or a second signal
   arrives after that proof, the run exits 98 without the line, keeps the
   declaration and the original output, and names those files on one stderr

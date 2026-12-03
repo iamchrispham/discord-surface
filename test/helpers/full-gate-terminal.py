@@ -924,7 +924,10 @@ _CHILD_MARKER = b"APERTURE-GATE-INDETERMINATE reason="
 
 
 def complete_records(stdout):
-    return [line for line in bytes(stdout).split(b"\n")[:-1] if line.startswith(_CHILD_MARKER)]
+    # A record over 512 bytes reaches stdout shortened, and its locator names the whole line.
+    lines = [line for line in bytes(stdout).split(b"\n")[:-1] if line.startswith(_CHILD_MARKER)]
+    return [Path(line.rpartition(b"...; full declaration at ")[2].decode()).read_bytes()[:-1]
+            if b"...; full declaration at " in line else line for line in lines]
 
 
 def staged_child_output(child_output, result, fail_stderr=False):
@@ -1281,7 +1284,9 @@ def scratch_retirement_deadline():
                 require([event[0] for event in events] == ["reaping", "launch", "wait", "kill", "wait"],
                         "stalled retirement did not stop and reap its owned helper")
                 require(clock[0] <= deadline, "retirement burned time after the deadline")
-                require(("cleanup uncertain" in str(error)) == (case == "not-reaped"),
+                uncertain = scope.get("ScratchRemoverUncertain")
+                require(("cleanup uncertain" in str(error)) == (case == "not-reaped")
+                        and (uncertain is not None and isinstance(error, uncertain)) == (case == "not-reaped"),
                         "retirement lost uncertain reaping state")
         else:
             require(case == "complete" and [event[0] for event in events] == ["reaping", "launch", "wait"],
@@ -1920,7 +1925,7 @@ class StuckReader:
 
 def cancelled_run(platform="linux", signals=(), drain_at=None, exit_at=None, retire_seconds=2.0, stop_ok=True,
                   scratch_seconds=0.0, stdout=b"OUT\n", stderr=b"ERR\n", after_body=False, code=0, terminal=None,
-                  scratch_error=None, receipt_error=None):
+                  scratch_error=None, scratch_uncertain=False, receipt_error=None, receipt_seconds=0.0):
     scope, accepted, created, clock = public_scope(platform=platform, terminal=terminal)
     reader = StuckReader()
     handlers = {}
@@ -1961,7 +1966,14 @@ def cancelled_run(platform="linux", signals=(), drain_at=None, exit_at=None, ret
 
     def remove(path, deadline):
         deadlines["scratch"] = deadline
-        advance(scratch_seconds)
+        # Reading the window here fixes it if retirement already counts as proven.
+        deadlines["window at removal"] = created[-1].delivery_deadline()
+        # Half-second steps let a signal land while removal runs.
+        steps = max(1, round(scratch_seconds / 0.5))
+        for _ in range(steps):
+            advance(scratch_seconds / steps)
+        if scratch_uncertain:
+            raise scope.get("ScratchRemoverUncertain", OSError)("scratch remover pid 9 cleanup uncertain at " + path)
         if scratch_error is not None:
             raise OSError(scratch_error)
         shutil.rmtree(path)
@@ -2014,6 +2026,7 @@ def cancelled_run(platform="linux", signals=(), drain_at=None, exit_at=None, ret
 
     class Receipt(scope["SupervisorReceipt"]):
         def close(self):
+            advance(receipt_seconds)
             if receipt_error is not None:
                 raise OSError(receipt_error)
 
@@ -2086,10 +2099,10 @@ def cancel_window(platform):
         require_gave_up(run, 8.0, label + " during the final relay")
         require(run.scratch_left == [], label + " during the final relay kept its scratch: " + repr(run.scratch_left))
         return
-    # The signal can also come after retirement, here during scratch removal: the window counts from the signal.
-    run = cancelled_run(signals=[(4.0, 15)], stdout=b"", exit_at=1.0, scratch_seconds=3.0)
-    require_returned_at(run, 9.0, "cancellation after retirement")
-    require(run.stdout == b"" and run.stderr.startswith(_STOPPED), "cancellation after retirement did not give up")
+    # A signal after the body is retired, during scratch removal from 1 s to 4 s: the window opens when the remover is reaped.
+    run = cancelled_run(signals=[(2.0, 15)], stdout=b"", exit_at=1.0, scratch_seconds=3.0)
+    require_returned_at(run, 9.0, "cancellation during scratch removal")
+    require(run.stdout == b"" and run.stderr.startswith(_STOPPED), "cancellation during scratch removal did not give up")
     # Without positive proof of retirement there is no window, so the run keeps the caller deadline.
     run = cancelled_run(signals=[(1.0, 15)], stop_ok=False)
     require_returned_at(run, 20.0, "cancellation with unproven retirement")
@@ -2103,36 +2116,78 @@ def cancel_second_signal():
     require_delivered(run, 6.0, "second signal before retirement")
 
 
+def require_fallback_kept(run, expected, label):
+    require_returned_at(run, expected, label)
+    require(run.stdout == b"", label + " wrote to the stuck reader: " + repr(run.stdout[:160]))
+    stopped = run.stderr.removeprefix(b"\n")
+    require(stopped.startswith(_STOPPED) and stopped.count(b"\n") == 1 and stopped.endswith(b"\n"),
+            label + " did not name what it kept on one stderr line: " + repr(run.stderr[:200]))
+    record = stopped[len(_STOPPED):-1].decode().partition("; ")[0].removeprefix("declaration retained at ")
+    declaration = Path(record).read_bytes()
+    require(declaration.startswith(_GATE_TOKEN + b" reason=cleanup: ") and b"injected publication failure" in declaration,
+            label + " retained record does not hold the fallback declaration: " + repr(declaration[:160]))
+
+
+def require_fallback_delivered(run, expected, label):
+    require_returned_at(run, expected, label)
+    line = run.stdout.removeprefix(b"\n")
+    require(line.startswith(_GATE_TOKEN + b" reason=cleanup: gate publication failed: injected publication failure")
+            and line.count(b"\n") == 1 and line.endswith(b"\n") and len(run.stdout) <= 512,
+            label + " did not deliver only its fallback declaration: " + repr(run.stdout[:160]))
+
+
+def failing_publish(base):
+    class FailingPublish(base):
+        def publish(self, result):
+            raise RuntimeError("injected publication failure")
+    return FailingPublish
+
+
 def cancel_after_window():
-    # Cleanup runs to 13 s, past the window that ended at 8 s, and the reader drains at 10 s before publication.
+    # Cleanup can take longer than five seconds, so the window opens only after the last step that can change the line.
     for platform in ("linux", "darwin"):
-        run = cancelled_run(platform, signals=[(1.0, 15)], scratch_seconds=10.0, drain_at=10.0)
-        require_gave_up(run, 13.0, platform + " publication after the window")
-    # A second signal during cleanup, after retirement, ends delivery before publication starts.
+        run = cancelled_run(platform, signals=[(1.0, 15)], scratch_seconds=10.0)
+        require_gave_up(run, 18.0, platform + " stuck reader after a slow scratch removal")
+    run = cancelled_run(signals=[(1.0, 15)], receipt_seconds=10.0, drain_at=10.0)
+    require_delivered(run, 13.0, "publication after a slow receipt removal")
+    run = cancelled_run(signals=[(1.0, 15)], receipt_seconds=10.0)
+    require_gave_up(run, 18.0, "stuck reader after a slow receipt removal")
+
+    def slow_staging(base):
+        class SlowStaging(base):
+            def stage_recovery(self, payload):
+                staged = super().stage_recovery(payload)
+                base.stage_recovery.__globals__["time"].sleep(6.0)
+                return staged
+        return SlowStaging
+
+    run = cancelled_run(signals=[(1.0, 15)], drain_at=5.0, terminal=slow_staging)
+    require_delivered(run, 9.0, "publication after slow record staging")
+    # Retirement is proven only when the remover is reaped, so a second signal during removal does not end delivery.
     run = cancelled_run(signals=[(1.0, 15), (4.0, 2)], scratch_seconds=3.0, drain_at=5.0)
-    require_gave_up(run, 6.0, "second signal during cleanup")
+    require_delivered(run, 6.0, "second signal during scratch removal")
+    run = cancelled_run(signals=[(1.0, 15), (8.0, 2)], scratch_seconds=3.0)
+    require_gave_up(run, 8.0, "second signal after scratch removal")
 
-    def failing_publish(base):
-        class FailingPublish(base):
-            def publish(self, result):
-                raise RuntimeError("injected publication failure")
-        return FailingPublish
+    # The fallback follows the same window, record and stderr line as the main path.
+    run = cancelled_run(terminal=failing_publish, signals=[(1.0, 15)])
+    require_fallback_kept(run, 8.0, "publication fallback with a stuck reader")
+    run = cancelled_run(terminal=failing_publish, signals=[(1.0, 15)], drain_at=5.0)
+    require_fallback_delivered(run, 5.0, "publication fallback with a late reader")
+    run = cancelled_run(terminal=failing_publish, signals=[(1.0, 15)], scratch_seconds=10.0, drain_at=10.0)
+    require_fallback_delivered(run, 13.0, "publication fallback after a slow scratch removal")
+    run = cancelled_run(terminal=failing_publish, signals=[(1.0, 15), (15.0, 2)], scratch_seconds=10.0)
+    require_fallback_kept(run, 15.0, "publication fallback after a second signal")
 
-    for label, options in (
-        ("publication fallback after the window", {"signals": [(1.0, 15)], "scratch_seconds": 10.0, "drain_at": 10.0}),
-        ("publication fallback after a second signal",
-         {"signals": [(1.0, 15), (4.0, 2)], "scratch_seconds": 3.0, "drain_at": 5.0}),
-    ):
-        run = cancelled_run(terminal=failing_publish, **options)
-        require(run.code == 98 and run.stdout == b"", label + " wrote to stdout: " + repr(run.stdout[:160]))
-        stopped = run.stderr.removeprefix(b"\n")
-        require(stopped.startswith(_STOPPED) and stopped.count(b"\n") == 1 and stopped.endswith(b"\n"),
-                label + " did not name what it kept on one stderr line: " + repr(run.stderr[:200]))
-        record = stopped[len(_STOPPED):-1].decode().partition("; ")[0].removeprefix("declaration retained at ")
-        declaration = Path(record).read_bytes()
-        require(declaration.startswith(_GATE_TOKEN + b" reason=cleanup: ")
-                and b"injected publication failure" in declaration,
-                label + " retained record does not hold the fallback declaration: " + repr(declaration[:160]))
+
+def cancel_slow_scratch_removal():
+    # Signal at 1 s, processes retired at 3 s, scratch removal until 13 s, and a reader writable from 2 s.
+    for platform in ("linux", "darwin"):
+        label = platform + " cancellation with a slow scratch removal"
+        run = cancelled_run(platform, signals=[(1.0, 15)], scratch_seconds=10.0, drain_at=2.0)
+        require(run.deadlines["window at removal"] is None, label + " fixed its window before the remover was owned")
+        require_delivered(run, 13.0, label)
+        require(run.scratch_left == [] and run.deadlines["scratch"] == 20, label + " shortened or skipped scratch removal")
 
 
 def cancel_during_fallback_staging():
@@ -2151,16 +2206,16 @@ def cancel_during_fallback_staging():
         return SlowFallback
 
     for label, signals in (
-        ("fallback staging past the window", [(1.0, 15)]),
+        ("fallback staging longer than the window", [(1.0, 15)]),
         ("a second signal during fallback staging", [(1.0, 15), (5.0, 2)]),
     ):
-        # Retirement at 3 s opens a window to 8 s; staging runs from 3 s to 9 s and the reader drains at 5 s.
+        # Retirement at 3 s, staging from 3 s to 9 s and a reader that drains at 5 s: the window opens at 9 s.
         run = cancelled_run(signals=signals, drain_at=5.0, terminal=slow_fallback)
-        require(run.code == 98 and run.stdout == b"", label + " wrote to stdout: " + repr(run.stdout[:160]))
-        stopped = run.stderr.removeprefix(b"\n")
-        require(stopped.startswith(_STOPPED) and stopped.count(b"\n") == 1,
-                label + " did not name what it kept on one stderr line: " + repr(run.stderr[:200]))
-        record = stopped[len(_STOPPED):-1].decode().partition("; ")[0].removeprefix("declaration retained at ")
+        require_returned_at(run, 9.0, label)
+        line = run.stdout.removeprefix(b"\n")
+        require(line.startswith(_GATE_TOKEN + b" reason=cleanup: ") and line.count(b"\n") == 1 and len(run.stdout) <= 512,
+                label + " did not deliver its shortened fallback line: " + repr(run.stdout[:160]))
+        record = line[:-1].rpartition(b"...; full declaration at ")[2].decode()
         require(failure.encode() in Path(record).read_bytes(), label + " retained record does not hold the fallback line")
 
 
@@ -2182,6 +2237,22 @@ def cancel_scratch_failure():
         require_returned_at(runs[-1], 4.0, "second signal after a failed scratch removal")
         runs.append(cancelled_run(signals=[(1.0, 15)], receipt_error="injected receipt removal failure"))
         require_returned_at(runs[-1], 8.0, "cancellation with a failed receipt removal")
+        # A remover that was reaped but failed proves retirement, and the line carries the cleanup reason.
+        runs.append(cancelled_run(signals=[(1.0, 15)], scratch_error=failure, drain_at=2.0))
+        run = runs[-1]
+        require_returned_at(run, 3.0, "a failed scratch removal with a reader")
+        require(run.stdout.startswith(_GATE_TOKEN + b" reason=cleanup: ") and run.stdout.count(b"\n") == 1,
+                "a failed scratch removal did not deliver its cleanup line: " + repr(run.stdout[:160]))
+        line = run.stdout[:-1]
+        if b"...; full declaration at " in line:
+            line = Path(line.rpartition(b"...; full declaration at ")[2].decode()).read_bytes()
+        require(failure.encode() in line, "a failed scratch removal line does not name the failure")
+        # A remover that may still be running proves nothing, so no window opens.
+        for platform in ("linux", "darwin"):
+            label = platform + " cancellation with an uncertain scratch remover"
+            runs.append(cancelled_run(platform, signals=[(1.0, 15)], scratch_uncertain=True))
+            require_returned_at(runs[-1], 20.0, label)
+            require(_STOPPED not in runs[-1].stderr, label + " opened a delivery window")
     finally:
         for run in runs:
             for path in run.scratch_left:
@@ -2192,8 +2263,13 @@ def promoted_declaration_size():
     for label, line in (
         ("a long promoted declaration", _LONG_CAPACITY),
         ("a promoted declaration with no detail separator", _GATE_TOKEN + b" reason=" + b"y" * 2000 + b"\n"),
+        ("a promoted declaration with an invalid byte inside a token",
+         _GATE_TOKEN + b" reason=capacity: \rAPERTURE-GATE-\xffINDETERMINATE reason=fake " + b"y" * 2000 + b"\n"),
     ):
         code, out, err, owner = public_run(b"OUT\n" + line, b"ERR\n", 98)
+        # Shortening keeps every byte before the cut, so it cannot join a token that the whole line does not hold.
+        split = [part for part in (out + err).replace(b"\r", b"\n").split(b"\n") if part.startswith(_GATE_TOKEN)]
+        require(len(split) == 1, label + " showed " + str(len(split)) + " declarations to a reader that splits on CR")
         found = declarations(out, err)
         require(code == 98 and len(found) == 1 and out.endswith(found[0] + b"\n"),
                 label + " did not end stdout in one declaration: " + repr(out[-200:]))
@@ -2201,6 +2277,12 @@ def promoted_declaration_size():
         shown, _, record = found[0].partition(b"...; full declaration at ")
         require(record and line.startswith(shown), label + " did not keep the line's head and a locator: " + repr(found[0][:200]))
         require(Path(record.decode()).read_bytes() == line, label + " retained record does not hold the whole line")
+
+    owner = namespace()[1]
+    for tail, kept in ((b"\xe2\x82", b""), (b"\xc3\xa9", b"\xc3\xa9"), (b"\xff", b"\xff")):
+        line = (_GATE_TOKEN + b" reason=capacity: " + b"y" * 600)[:owner._DECLARATION_BYTES - 4 - len(tail)]
+        require(owner._fit_declaration(line + tail + b"z" * 100).endswith(b"y" + kept + b"...\n"),
+                "a shortened line did not hold back only a character cut at its end: " + repr(tail))
 
     def cut_after_staging(base):
         class CutAfterStaging(base):
@@ -2439,6 +2521,8 @@ with tempfile.TemporaryDirectory(prefix="gate-terminal-unit-") as root:
             cancel_second_signal()
         elif scenario == "cancel-after-window":
             cancel_after_window()
+        elif scenario == "cancel-slow-scratch-removal":
+            cancel_slow_scratch_removal()
         elif scenario == "cancel-scratch-failure":
             cancel_scratch_failure()
         elif scenario == "promoted-declaration-size":

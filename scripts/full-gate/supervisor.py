@@ -334,6 +334,7 @@ class TerminalOutput:
         self.cursor = None
         self.output_complete = True
         self.retirement_complete = True
+        self.retirement_unproven = False
         self.output_failure = None
         self.retirement_failure = None
         self.marker_attempted = False
@@ -435,6 +436,7 @@ class TerminalOutput:
         # Scratch or receipt cleanup can fail after every process is gone, and that keeps the delivery window.
         self.retirement_complete = False
         if not processes_retired:
+            self.retirement_unproven = True
             self.retired_at = None
         self.retirement_failure = _join_detail(self.retirement_failure, detail)
 
@@ -457,11 +459,36 @@ class TerminalOutput:
 
     def release_process(self):
         self.owned_processes -= 1
-        if self.owned_processes == 0 and self.retirement_complete:
+        if self.owned_processes == 0 and not self.retirement_unproven:
             try:
                 self.retired_at = clock_now()
             except OSError:
                 pass
+
+    def before_window(self, step, *args):
+        # A step that can change the line ends before retirement is proven, so it never uses up the delivery window.
+        self.own_process()
+        try:
+            return step(*args)
+        finally:
+            self.release_process()
+
+    def remove_scratch(self, scratch, deadline):
+        # The remover is a gate process, so retirement is proven only once it is reaped.
+        self.own_process()
+        try:
+            _remove_gate_scratch(scratch, deadline)
+        except ScratchRemoverUncertain:
+            raise  # It may still be running, so it is never released.
+        except OSError:
+            self.release_process()
+            raise
+        self.release_process()
+
+    def _read_head(self, path, start, size):
+        with open(path, "rb") as handle:
+            handle.seek(start)
+            return handle.read(size)
 
     def delivery_deadline(self):
         if self.delivery_window is None and self.cancelled() and None not in (self.cancelled_at, self.retired_at):
@@ -518,7 +545,16 @@ class TerminalOutput:
         self.locator_dropped = self.recovery_staged and suffix == b"...\n"
         cut = self._DECLARATION_BYTES - len(suffix)
         head = min(head, cut)
-        kept = wire[head:cut].decode("utf-8", errors="ignore").encode("utf-8")
+        kept = wire[head:cut]
+        # Only a character cut at the end is held back, so no byte inside the line is dropped.
+        start = len(kept) - 1
+        while start > 0 and len(kept) - start < 4 and kept[start] & 0xC0 == 0x80:
+            start -= 1
+        try:
+            kept[start:].decode("utf-8")
+        except ValueError as error:
+            if error.start == 0 and error.reason == "unexpected end of data":
+                kept = kept[:start]
         return wire[:head] + kept + suffix
 
     def add_capture(self, name, *, replay=True):
@@ -1083,9 +1119,9 @@ class TerminalOutput:
             originals = retained_originals()
             code, marker = selected_record()
             if isinstance(marker, dict):
-                if not self.stage_recovery_range(marker["path"], marker["start"], marker["end"]):
+                if not self.before_window(self.stage_recovery_range, marker["path"], marker["start"], marker["end"]):
                     code, marker = selected_record()
-            elif marker is not None and not self.stage_recovery(marker):
+            elif marker is not None and not self.before_window(self.stage_recovery, marker):
                 code, marker = selected_record()
             if marker is None or self.marker_attempted:
                 break
@@ -1093,9 +1129,7 @@ class TerminalOutput:
             if isinstance(marker, dict) and len(prefix) + marker["end"] - marker["start"] > self._DECLARATION_BYTES:
                 # A promoted line too long for one pipe write is shortened like the supervisor's own, whole in its record.
                 # A failed read raises before the attempt is marked, so the fallback still declares.
-                with open(marker["path"], "rb") as handle:
-                    handle.seek(marker["start"])
-                    marker = handle.read(self._DECLARATION_BYTES + 1)
+                marker = self.before_window(self._read_head, marker["path"], marker["start"], self._DECLARATION_BYTES + 1)
                 if len(prefix) + len(marker) <= self._DECLARATION_BYTES:
                     raise OSError("saved gate verdict marker was incomplete")
             self.marker_attempted = True
@@ -1158,20 +1192,18 @@ class TerminalOutput:
                 return NO_VERDICT
             # Where stdout stopped is unknown after a publication error, so the line starts its own.
             line = b"\n" + _declaration_line("cleanup", self._failure_detail("gate publication failed: " + str(error)))
-            over = self.delivery_over()
-            if over or len(line) > self._DECLARATION_BYTES:
-                try:
-                    self.stage_recovery(line[1:])
-                except Exception:
-                    self.recovery_staged = False  # The shortened line still goes out, without a locator.
-                # Syncing the record can outlast the window or meet a second signal.
-                over = self.delivery_over()
-            if over:
-                # Delivery after cancellation has ended, so the line stays in its record and stderr names it.
+            try:
+                self.before_window(self.stage_recovery, line[1:])
+            except Exception:
+                self.recovery_staged = False  # The shortened line still goes out, without a locator.
+            wire = self._fit_declaration(line)
+            if self.delivery_deadline() is None:
+                # No deadline argument: one non-blocking attempt, never a wait for the reader.
+                _write_job_output(sys.stdout.fileno(), wire)
+            elif self._deliver(sys.stdout.fileno(), wire, {"attempted": False}, True) != len(wire):
+                # The window ended first, so the line stays in its record and stderr names it.
                 self._name_undelivered([path for path in self.evidence_paths if path != self.recovery_path], False)
                 return NO_VERDICT
-            # No deadline argument: one non-blocking attempt, never a wait for the reader.
-            _write_job_output(sys.stdout.fileno(), self._fit_declaration(line))
             if self.locator_dropped:
                 self._stderr_line("full gate declaration retained at " + self.recovery_path, False)
         except Exception:
@@ -1387,6 +1419,10 @@ def stop_owned_processes(process, deadline):
     return not (process is not None and process.poll() is None) and children == []
 
 
+class ScratchRemoverUncertain(OSError):
+    pass
+
+
 def _remove_gate_scratch(scratch, deadline):
     establish_reaping_contract()
     # Reserve time to reap a timed-out remover.
@@ -1406,7 +1442,7 @@ def _remove_gate_scratch(scratch, deadline):
             process.wait(timeout=max(0, deadline - clock_now()))
         except (OSError, subprocess.TimeoutExpired) as cleanup_error:
             detail = "scratch remover pid " + str(process.pid) + " cleanup uncertain at " + scratch
-            raise OSError(detail) from cleanup_error
+            raise ScratchRemoverUncertain(detail) from cleanup_error
         raise TimeoutError("scratch removal did not complete before the caller deadline at " + scratch) from error
     if clock_now() >= deadline:
         raise TimeoutError("scratch removal did not complete before the caller deadline at " + scratch)
@@ -1600,10 +1636,10 @@ def run_supervised(root, command, environment, started, receipt, interrupted):
                 terminal.fail_retirement(detail, processes_retired=True)
                 return no_verdict("cleanup", detail)
             try:
-                _remove_gate_scratch(scratch, deadline)
+                terminal.remove_scratch(scratch, deadline)
             except OSError as error:
                 detail = "gate scratch removal failed: " + str(error)
-                terminal.fail_retirement(detail, processes_retired=True)
+                terminal.fail_retirement(detail, processes_retired=not isinstance(error, ScratchRemoverUncertain))
                 return no_verdict("cleanup", detail)
             scratch = None
         if failure is not None:
@@ -2177,9 +2213,10 @@ def run_darwin_supervised(root, command, environment, started, receipt, interrup
             terminal.fail_retirement("platform-owned scratch retirement exceeded the caller deadline", processes_retired=True)
             return False
         try:
-            _remove_gate_scratch(scratch, deadline)
+            terminal.remove_scratch(scratch, deadline)
         except OSError as error:
-            terminal.fail_retirement("platform-owned scratch removal failed: " + str(error), processes_retired=True)
+            terminal.fail_retirement("platform-owned scratch removal failed: " + str(error),
+                                     processes_retired=not isinstance(error, ScratchRemoverUncertain))
             return False
         scratch = None
         return True
@@ -2518,7 +2555,7 @@ def _run(argv):
     finally:
         if receipt is not None:
             try:
-                receipt.close()
+                terminal.before_window(receipt.close)
             except OSError as error:
                 terminal.fail_retirement("supervisor receipt removal failed: " + str(error), processes_retired=True)
 
