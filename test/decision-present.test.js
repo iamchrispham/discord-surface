@@ -118,28 +118,74 @@ for (const [shape, behaviour, reason] of [
   });
 }
 
+function failingLookup(f, lookup) {
+  // A space in the home directory leaves part of it behind if only path-shaped text is redacted.
+  const home = path.join(f.dir, 'home sentinel');
+  const executable = path.join(f.dir, 'failing-lookup.mjs');
+  fs.writeFileSync(executable, `${lookup}\n`);
+  const environment = { ...f.canonical.environment, HOME: home, LOOKUP_COUNT: path.join(f.dir, 'lookup-count') };
+  return { home, executable, canonical: { ...f.canonical, executable, environment } };
+}
+
+const killedAtRouteCheck = `import * as fs from 'node:fs';
+import * as path from 'node:path';
+fs.appendFileSync(process.env.LOOKUP_COUNT, '.');
+if (fs.readFileSync(process.env.LOOKUP_COUNT, 'utf8').length === 3) process.kill(process.pid, 'SIGKILL');
+export const resolveStateRoot = flags => flags['state-root'];
+export function canonicalPathsFor(stateRoot, env) {
+  const at = name => path.join(stateRoot, name);
+  return { root: env.TELEGRAM_ROOT, stateDir: at('state'), questionDir: at('questions'), answerDir: at('answers'),
+    answeredDir: at('answered'), claimsDir: at('claims'), claimsDoneDir: at('claims-done'),
+    acceptsFile: at('accepts'), disarmFile: at('disarm') };
+}`;
+
+const lookupArgs = (f, canonical, signal) => ({ ...f, canonical, signal, token: 'fixture-token', authorizeOrdinary: async () => {},
+  fetchImpl: async () => assert.fail('a failed lookup must not post') });
+
 for (const [shape, lookup, output, reason] of [
-  ['a failed exit', "export function resolveStateRoot() { throw new Error('lookup-stderr-sentinel'); }", 'lookup-stderr-sentinel', /\bstatus 1\b/],
+  ['a resolver that throws',
+    "export function resolveStateRoot(flags, env) { throw new Error(`no state root under ${env.HOME}/state in ${new URL(import.meta.url).pathname}`); }",
+    'at resolveStateRoot', 'canonical path resolver exited with status 1: Error: no state root under <path> in <path>'],
+  ['a resolver that throws a long error', "export function resolveStateRoot() { throw new Error('x'.repeat(500)); }",
+    'x'.repeat(151), `canonical path resolver exited with status 1: Error: ${'x'.repeat(150)}...`],
+  ['a resolver that writes no error line and exits', "process.stderr.write(`RAW-OUTPUT ${process.env.HOME}\\n`); process.exit(1);",
+    'RAW-OUTPUT', 'canonical path resolver exited with status 1'],
+  ['a signal the caller did not send', "export function resolveStateRoot() { process.kill(process.pid, 'SIGKILL'); }",
+    'cancelled', 'canonical path resolver ended by signal SIGKILL'],
+  ['a signal the caller did not send during the route check before registration', killedAtRouteCheck,
+    'cancelled', 'canonical path resolver ended by signal SIGKILL'],
   ['output that is not JSON', "export function resolveStateRoot() { process.stdout.write('STDOUT'); }\nexport const canonicalPathsFor = () => ({});",
-    'STDOUT', /\bJSON\b/]
+    'STDOUT', 'canonical path resolver returned invalid JSON']
 ]) {
-  test(`state root lookup with ${shape} reports a short reason without the command, script, home directory or output`, { timeout: 15000 }, async t => {
+  test(`state root lookup with ${shape} reports its own short reason without the command, script, home directory or output`, { timeout: 15000 }, async t => {
     const f = fixture(t);
-    const home = path.join(f.dir, 'home-sentinel');
-    const executable = path.join(f.dir, 'failing-lookup.mjs');
-    fs.writeFileSync(executable, `${lookup}\n`);
-    const canonical = { ...f.canonical, executable, environment: { ...f.canonical.environment, HOME: home } };
-    await assert.rejects(presentDecision({ ...f, canonical, token: 'fixture-token', authorizeOrdinary: async () => {},
-      fetchImpl: async () => assert.fail('a failed lookup must not post') }), error => {
-      for (const leak of [process.execPath, '--input-type=module', 'pathToFileURL', home, output]) {
+    const { home, executable, canonical } = failingLookup(f, lookup);
+    await assert.rejects(presentDecision(lookupArgs(f, canonical)), error => {
+      for (const leak of [process.execPath, '--input-type=module', 'pathToFileURL', home, 'sentinel', executable, os.homedir(), output]) {
         assert.equal(error.message.includes(leak), false, `failed lookup message carries ${leak}`);
       }
-      assert.match(error.message, reason);
-      assert.ok(error.message.length <= 80, `failed lookup message is ${error.message.length} characters`);
+      assert.equal(error.message, reason);
       return true;
     });
   });
 }
+
+test('state root lookup cancelled by the caller reports a cancel', { timeout: 15000 }, async t => {
+  const f = fixture(t);
+  const started = path.join(f.dir, 'lookup-started');
+  const { canonical } = failingLookup(f, `import * as fs from 'node:fs';
+fs.writeFileSync(process.env.LOOKUP_STARTED, '');
+setTimeout(() => process.exit(9), 60000);
+await new Promise(() => {});`);
+  canonical.environment.LOOKUP_STARTED = started;
+  const controller = new AbortController();
+  let settled = false;
+  const run = presentDecision(lookupArgs(f, canonical, controller.signal));
+  run.then(() => {}, () => {}).finally(() => { settled = true; });
+  while (!settled && !fs.existsSync(started)) await new Promise(resolve => setTimeout(resolve, 10));
+  controller.abort();
+  await assert.rejects(run, { message: 'canonical path resolver was cancelled' });
+});
 
 test('ambiguous send remains unknown across a repeat and authority failure sends nothing', { timeout: 15000 }, async t => {
   const f = fixture(t);

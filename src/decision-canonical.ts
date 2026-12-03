@@ -45,7 +45,7 @@ export {
   CanonicalOperationResult,
   CanonicalRouteError
 } from './decision-canonical/contracts';
-import { executeFile, processFailureReason } from './decision-canonical/process';
+import { executeFile, redactedErrorLine, processFailureReason } from './decision-canonical/process';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
@@ -188,14 +188,14 @@ async function resolveOwnerPaths(
     maxOutputBytes,
   );
 
-  if (
-    execution.signal ||
-    execution.error?.code === CANONICAL_ERROR_CODES.CANCELLED
-  ) {
+  // Only the caller's abort is a cancel. A signal the caller did not send is a failure, named below.
+  if (execution.error?.code === CANONICAL_ERROR_CODES.CANCELLED) {
     throw new CanonicalRouteError('canonical path resolver was cancelled');
   }
   if (execution.exitCode !== 0) {
-    throw new CanonicalRouteError(processFailureReason('canonical path resolver', 'failed', execution));
+    const reason = processFailureReason('canonical path resolver', 'failed', execution);
+    const detail = redactedErrorLine(execution.stderr, [environment.HOME, os.homedir()]);
+    throw new CanonicalRouteError(detail ? `${reason}: ${detail}` : reason);
   }
 
   return parseResolverPayload(execution.stdout).paths;
@@ -447,7 +447,7 @@ async function runCanonicalOperationImpl(
   try {
     await verifyReplay(route, environment, options.signal, maxOutputBytes);
   } catch (error) {
-    if (options.signal?.aborted || error instanceof CanonicalRouteError && error.message.includes('cancelled')) {
+    if (options.signal?.aborted) {
       return unknownResult(operation, {
         code: CANONICAL_ERROR_CODES.CANCELLED,
         message: 'canonical operation was cancelled while checking its route',
