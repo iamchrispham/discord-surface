@@ -69,7 +69,8 @@ migration is not authorization to redesign delivery or change persisted formats.
   declaration and the original output, and names those files on one stderr
   line. So a cancelled run can exit 98 without the line. A declaration line is
   at most 512 bytes, and longer detail stays in the retained declaration file
-  that the line names. Never replace a held full gate with selected-suite proof.
+  that the line names, or that one stderr line names when its path is too long
+  for the line. Never replace a held full gate with selected-suite proof.
 - Use disposable databases, temporary transcript roots, and simulated transport
   for automated tests. Never use live credentials, production databases, native
   sessions, or the shared Gateway as test fixtures.

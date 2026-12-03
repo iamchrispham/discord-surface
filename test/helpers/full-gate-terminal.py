@@ -1919,7 +1919,7 @@ class StuckReader:
 
 
 def cancelled_run(platform="linux", signals=(), drain_at=None, exit_at=None, retire_seconds=2.0, stop_ok=True,
-                  scratch_seconds=0.0, stdout=b"OUT\n", stderr=b"ERR\n", after_body=False):
+                  scratch_seconds=0.0, stdout=b"OUT\n", stderr=b"ERR\n", after_body=False, code=0):
     scope, accepted, created, clock = public_scope(platform=platform)
     reader = StuckReader()
     handlers = {}
@@ -1973,10 +1973,10 @@ def cancelled_run(platform="linux", signals=(), drain_at=None, exit_at=None, ret
             kwargs["stderr"].flush()
 
         def poll(self):
-            return None if exit_at is None or clock[0] < exit_at else 0
+            return None if exit_at is None or clock[0] < exit_at else code
 
         def wait(self):
-            return 0
+            return code
 
     class Storage:
         def __getattr__(self, name):
@@ -2120,8 +2120,47 @@ def cancel_real_signals():
         require(host_signal.getsignal(number) == previous_handler, label + " did not restore the earlier handler")
 
 
+def cancel_during_declaration():
+    capacity = _GATE_TOKEN + b" reason=capacity: child\n"
+    label = "a signal while the command's own declaration waits"
+    # The command exits 98 at once and its capacity line is chosen, then the signal arrives at 1 s before any byte went out.
+    run = cancelled_run(signals=[(1.0, 15)], drain_at=2.0, exit_at=0.0, code=98, stdout=capacity, stderr=b"")
+    require_returned_at(run, 2.0, label)
+    require(run.stdout.startswith(_GATE_TOKEN + b" reason=interrupted: ") and run.stdout.count(b"\n") == 1
+            and b"reason=capacity" not in run.stdout,
+            label + " published the declaration chosen before the signal: " + repr(run.stdout[:200]))
+    named = run.stdout.rsplit(b"original output retained at ", 1)[-1][:-1].decode().split(", ")
+    require(capacity in [Path(path).read_bytes() for path in named if Path(path).exists()],
+            label + " did not keep and name the command's output: " + repr(named))
+    run = cancelled_run(signals=[(1.0, 15)], exit_at=0.0, code=98, stdout=capacity, stderr=b"")
+    require_returned_at(run, 6.0, label + " with a stuck reader")
+    require(run.stdout == b"" and run.stderr.startswith(_STOPPED) and run.stderr.count(b"\n") == 1,
+            label + " with a stuck reader did not give up on one stderr line: " + repr(run.stderr[:200]))
+    kept, _, originals = run.stderr[len(_STOPPED):-1].decode().partition("; original output retained at ")
+    require(capacity in [Path(path).read_bytes() for path in originals.split(", ") if path],
+            label + " with a stuck reader did not name the command's output: " + repr(run.stderr[:300]))
+    record = Path(kept.removeprefix("declaration retained at ")).read_bytes()
+    require(record.startswith(_GATE_TOKEN + b" reason=interrupted: "),
+            label + " with a stuck reader retained another declaration: " + repr(record[:120]))
+
+
 def declaration_size():
-    scope, accepted, created, clock = public_scope()
+    declaration_size_with(tempfile.gettempdir())
+    # A record path too long to fit beside the reason is named on one stderr line instead.
+    deep = Path(tempfile.gettempdir())
+    while len(str(deep)) < 560:
+        deep = deep / ("d" * 60)
+    deep.mkdir(parents=True)
+    declaration_size_with(str(deep))
+
+
+def declaration_size_with(directory):
+    previous = tempfile.tempdir
+    tempfile.tempdir = directory
+    try:
+        scope, accepted, created, clock = public_scope()
+    finally:
+        tempfile.tempdir = previous
     detail = "verify failed: " + "y" * 2000
 
     class Snapshot:
@@ -2155,13 +2194,24 @@ def declaration_size():
                  subprocess=types.SimpleNamespace(Popen=launch, PIPE=subprocess.PIPE,
                                                   TimeoutExpired=subprocess.TimeoutExpired),
                  stop_owned_processes=lambda process, deadline: True)
-    code = scope["run"](["--", "not-executed"])
-    out = bytes(accepted[11])
-    require(code == 98 and declarations(out, bytes(accepted[12])) == [out[:-1]], "a long declaration was not one line")
+    previous = tempfile.tempdir
+    tempfile.tempdir = directory
+    try:
+        code = scope["run"](["--", "not-executed"])
+    finally:
+        tempfile.tempdir = previous
+    out, err = bytes(accepted[11]), bytes(accepted[12])
+    require(code == 98 and declarations(out, err) == [out[:-1]], "a long declaration was not one line")
     require(len(out) <= 512, "the declaration write was " + str(len(out)) + " bytes")
     require(out.startswith(_GATE_TOKEN + b" reason=stale: ") and b"verify failed: yyyy" in out,
             "the reason left the declaration line: " + repr(out[:160]))
-    record = out.rsplit(b"; full declaration at ", 1)[-1][:-1].decode()
+    if b"; full declaration at " in out:
+        require(err == b"", "a fitted locator was also written to stderr: " + repr(err[:160]))
+        record = out.rsplit(b"; full declaration at ", 1)[-1][:-1].decode()
+    else:
+        require(err.startswith(b"full gate declaration retained at ") and err.count(b"\n") == 1,
+                "a record path too long for the line was not named on stderr: " + repr(err[:200]))
+        record = err[len(b"full gate declaration retained at "):-1].decode()
     full = Path(record).read_bytes()
     require(full.startswith(_GATE_TOKEN + b" reason=stale: ") and detail.encode() in full,
             "the retained record does not hold the full declaration")
@@ -2245,6 +2295,8 @@ with tempfile.TemporaryDirectory(prefix="gate-terminal-unit-") as root:
             cancel_real_signals()
         elif scenario == "declaration-size":
             declaration_size()
+        elif scenario == "cancel-during-declaration":
+            cancel_during_declaration()
         elif scenario.startswith("linux-"):
             value = scenario.removeprefix("linux-")
             linux_output(98 if value == "marked" else int(value), value == "marked")

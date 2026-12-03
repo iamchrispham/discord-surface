@@ -323,6 +323,7 @@ class TerminalOutput:
         self.retired_at = None
         self.owned_processes = 0
         self.delivery_window = None
+        self.locator_dropped = False
         self.outputs = []
         self.capture_handles = []
         self.accepted_offsets = {}
@@ -481,8 +482,9 @@ class TerminalOutput:
             else:
                 deadline, stop = window, self.abandoned
             written += _write_job_output(descriptor, payload[written:], deadline, state, interrupted=stop)
-            # A signal that arrives while the reader is stuck moves the wait onto the delivery window once.
-            if written == len(payload) or cancelled or not self.cancelled():
+            # A signal before any byte went out returns so publication can choose again as a cancelled run.
+            # One after part of the line went out keeps that line and moves its wait onto the delivery window.
+            if written in (0, len(payload)) or cancelled or not self.cancelled():
                 return written
 
     def _fit_declaration(self, wire):
@@ -494,6 +496,8 @@ class TerminalOutput:
             locator = ("...; full declaration at " + self.recovery_path + "\n").encode("utf-8", errors="replace")
             if head + len(locator) <= self._DECLARATION_BYTES:
                 suffix = locator
+        # A record path too long for the line is named on stderr instead.
+        self.locator_dropped = self.recovery_staged and suffix == b"...\n"
         kept = wire[head:self._DECLARATION_BYTES - len(suffix)].decode("utf-8", errors="ignore").encode("utf-8")
         return wire[:head] + kept + suffix
 
@@ -924,16 +928,19 @@ class TerminalOutput:
             detail += "; output evidence retained at " + ", ".join(self.evidence_paths)
         return detail
 
-    def _name_undelivered(self, originals, line_start):
-        kept = "declaration retained at " + self.recovery_path if self.recovery_staged else "declaration was not retained"
-        if originals:
-            kept += "; original output retained at " + ", ".join(originals)
-        line = ("" if line_start else "\n") + "full gate stopped delivering its declaration after cancellation; " + kept + "\n"
+    def _stderr_line(self, text, line_start):
+        line = ("" if line_start else "\n") + text + "\n"
         try:
             # Delivery is over, so this is one non-blocking attempt.
             _write_job_output(sys.stderr.fileno(), line.encode("utf-8", errors="replace"))
         except (OSError, ValueError):
             pass
+
+    def _name_undelivered(self, originals, line_start):
+        kept = "declaration retained at " + self.recovery_path if self.recovery_staged else "declaration was not retained"
+        if originals:
+            kept += "; original output retained at " + ", ".join(originals)
+        self._stderr_line("full gate stopped delivering its declaration after cancellation; " + kept, line_start)
 
     def publish(self, result):
         self.prepare_recovery()
@@ -1005,14 +1012,19 @@ class TerminalOutput:
             result, self.reason, self.detail, self.output_complete, self.retirement_complete, candidate
         )
         held = self.verdict_range_count + self.stripped_markers + (pending is not None)
-        originals = []
-        if self.cancelled() or self.rewritten or held > (promoted is not None):
-            originals = [output["path"] for output in self.outputs if output.get("original") and output.get("size") != 0]
-        if self.cancelled() and not any(output.get("original") and output["name"] in ("stdout", "original-stdout")
-                                        for output in self.outputs):
-            # A signal after macOS staging leaves the unrelayed stdout only in its staged range.
-            originals += [output["path"] for output in self.outputs
+
+        def retained_originals():
+            found = []
+            if self.cancelled() or self.rewritten or held > (promoted is not None):
+                found = [output["path"] for output in self.outputs if output.get("original") and output.get("size") != 0]
+            if self.cancelled() and not any(output.get("original") and output["name"] in ("stdout", "original-stdout")
+                                            for output in self.outputs):
+                # A signal after macOS staging leaves the unrelayed stdout only in its staged range.
+                found += [output["path"] for output in self.outputs
                           if output["name"] == "stdout" and output["replay"] and output.get("size")]
+            return found
+
+        originals = retained_originals()
         if originals and declared is None:
             notice = (("" if error_line_start else "\n") + "full gate rewrote or withheld body output carrying its"
                       " token; original output retained at " + ", ".join(originals) + "\n").encode("utf-8", errors="replace")
@@ -1046,13 +1058,16 @@ class TerminalOutput:
             return code, selected_candidate
 
         record = None
-        code, marker = selected_record()
-        if isinstance(marker, dict):
-            if not self.stage_recovery_range(marker["path"], marker["start"], marker["end"]):
-                code, marker = selected_record()
-        elif marker is not None and not self.stage_recovery(marker):
+        while True:
+            selected_cancelled = self.cancelled()
             code, marker = selected_record()
-        if marker is not None and not self.marker_attempted:
+            if isinstance(marker, dict):
+                if not self.stage_recovery_range(marker["path"], marker["start"], marker["end"]):
+                    code, marker = selected_record()
+            elif marker is not None and not self.stage_recovery(marker):
+                code, marker = selected_record()
+            if marker is None or self.marker_attempted:
+                break
             self.marker_attempted = True
             prefix = b"" if output_line_start else b"\n"
             if isinstance(marker, dict):
@@ -1070,6 +1085,11 @@ class TerminalOutput:
                 except (OSError, ValueError):
                     written = 0
                     delivered = False
+            if not written and not selected_cancelled and self.cancelled():
+                # Nothing of the declaration went out before the signal, so it is chosen again as a cancelled run.
+                originals = retained_originals()
+                self.marker_attempted = False
+                continue
             self.accepted_offsets["verdict"] = written
             if self.cursor is not None:
                 self.cursor["verdict_delivery_complete"] = delivered
@@ -1079,9 +1099,12 @@ class TerminalOutput:
                 if self.cursor is not None:
                     self.cursor["retain_output"] = True
                 if self.delivery_window is not None:
-                    self._name_undelivered(originals, error_line_start)
+                    self._name_undelivered(retained_originals(), error_line_start)
                 return NO_VERDICT
-        elif self.cursor is not None and marker is None:
+            if record is not None and self.locator_dropped:
+                self._stderr_line("full gate declaration retained at " + record, error_line_start)
+            break
+        if marker is None and self.cursor is not None:
             self.cursor["verdict_delivery_complete"] = True
 
         complete = self.output_complete and self.retirement_complete
@@ -1113,6 +1136,8 @@ class TerminalOutput:
                     self.recovery_staged = False  # The shortened line still goes out, without a locator.
             # No deadline argument: one non-blocking attempt, never a wait for the reader.
             _write_job_output(sys.stdout.fileno(), self._fit_declaration(line))
+            if self.locator_dropped:
+                self._stderr_line("full gate declaration retained at " + self.recovery_path, False)
         except Exception:
             pass
         return NO_VERDICT

@@ -38,7 +38,8 @@ without delivery, or a second signal arrives after that proof, the run exits 98
 without the line, keeps the declaration and the command's original output, and
 names those files on one stderr line. So a cancelled run can exit 98 without
 the line. A declaration line is at most 512 bytes, and longer detail stays in
-the retained declaration file that the line names.
+the retained declaration file that the line names, or that one stderr line
+names when its path is too long for the line.
 
 In a new checkout, replace `RELEASE_COMMIT` with the full commit supplied by the release owner, then select it:
 

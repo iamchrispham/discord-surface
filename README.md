@@ -190,7 +190,8 @@ keep the caller's deadline. If the five seconds pass without delivery, or a seco
 that proof, the run exits 98 without the line, keeps the declaration and the command's original
 output, and names those files on one stderr line. So a cancelled run can exit 98 without the
 line. A declaration line is at most 512 bytes, and longer detail stays in the retained
-declaration file that the line names.
+declaration file that the line names, or that one stderr line names when its path is too long
+for the line.
 
 - `setup` or `queue-missing`: repair admission before retrying.
 - `capacity`: reschedule with the same ticket to keep your place in the queue.
