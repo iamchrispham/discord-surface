@@ -127,10 +127,9 @@ function failingLookup(f, lookup) {
   return { home, executable, canonical: { ...f.canonical, executable, environment } };
 }
 
-const killedAtRouteCheck = `import * as fs from 'node:fs';
+const service = body => `import * as fs from 'node:fs';
 import * as path from 'node:path';
-fs.appendFileSync(process.env.LOOKUP_COUNT, '.');
-if (fs.readFileSync(process.env.LOOKUP_COUNT, 'utf8').length === 3) process.kill(process.pid, 'SIGKILL');
+${body}
 export const resolveStateRoot = flags => flags['state-root'];
 export function canonicalPathsFor(stateRoot, env) {
   const at = name => path.join(stateRoot, name);
@@ -138,6 +137,12 @@ export function canonicalPathsFor(stateRoot, env) {
     answeredDir: at('answered'), claimsDir: at('claims'), claimsDoneDir: at('claims-done'),
     acceptsFile: at('accepts'), disarmFile: at('disarm') };
 }`;
+
+// The first two lookups resolve the route and the third is the route check before registration.
+const atRouteCheck = action => service(`fs.appendFileSync(process.env.LOOKUP_COUNT, '.');
+if (fs.readFileSync(process.env.LOOKUP_COUNT, 'utf8').length === 3) { ${action} }`);
+
+const killedAtRouteCheck = atRouteCheck("process.kill(process.pid, 'SIGKILL');");
 
 const lookupArgs = (f, canonical, signal) => ({ ...f, canonical, signal, token: 'fixture-token', authorizeOrdinary: async () => {},
   fetchImpl: async () => assert.fail('a failed lookup must not post') });
@@ -160,7 +165,14 @@ for (const [shape, lookup, output, reason] of [
   ['a signal the caller did not send during the route check before registration', killedAtRouteCheck,
     'cancelled', 'canonical path resolver ended by signal SIGKILL'],
   ['output that is not JSON', "export function resolveStateRoot() { process.stdout.write('STDOUT'); }\nexport const canonicalPathsFor = () => ({});",
-    'STDOUT', 'canonical path resolver returned invalid JSON']
+    'STDOUT', 'canonical path resolver returned invalid JSON'],
+  ['a resolver that throws with control characters', "export function resolveStateRoot() { throw new Error('bell\\u0007 escape\\u001b[31m tab\\there'); }",
+    '\u001b', 'canonical path resolver exited with status 1: Error: bell escape[31m tabhere'],
+  ['a resolver that throws a long error cut inside an emoji', "export function resolveStateRoot() { throw new Error('x'.repeat(149) + '\\u{1F600}'.repeat(20)); }",
+    '\uD83D', `canonical path resolver exited with status 1: Error: ${'x'.repeat(149)}...`],
+  ['a resolver that throws with bidirectional override and isolate characters',
+    "export function resolveStateRoot() { throw new Error('a\\u202Ab\\u202Bc\\u202Cd\\u202De\\u202Ef\\u2066g\\u2067h\\u2068i\\u2069j'); }",
+    '\u202E', 'canonical path resolver exited with status 1: Error: abcdefghij']
 ]) {
   test(`state root lookup with ${shape} reports its own short reason without the command, script, home directory or output`, { timeout: 15000 }, async t => {
     const f = fixture(t);
@@ -191,6 +203,44 @@ await new Promise(() => {});`);
   controller.abort();
   await assert.rejects(run, { message: 'canonical path resolver was cancelled' });
 });
+
+test('route check cancelled by the caller reports a cancel of the operation', { timeout: 15000 }, async t => {
+  const f = fixture(t);
+  const started = path.join(f.dir, 'route-check-started');
+  const { canonical } = failingLookup(f, atRouteCheck(`fs.writeFileSync(process.env.LOOKUP_STARTED, '');
+  setTimeout(() => process.exit(9), 60000);
+  await new Promise(() => {});`));
+  canonical.environment.LOOKUP_STARTED = started;
+  const controller = new AbortController();
+  let settled = false;
+  const run = presentDecision(lookupArgs(f, canonical, controller.signal));
+  run.then(() => {}, () => {}).finally(() => { settled = true; });
+  while (!settled && !fs.existsSync(started)) await new Promise(resolve => setTimeout(resolve, 10));
+  controller.abort();
+  await assert.rejects(run, { message: 'canonical registration incomplete: canonical operation was cancelled while checking its route' });
+});
+
+for (const [shape, operation, reason] of [
+  ['an operation that throws naming a file path',
+    "if (process.argv[2] === 'register') throw new Error(`cannot open ${process.env.HOME}/questions/q.json`);",
+    'canonical child returned no complete JSON result: Error: cannot open <path>'],
+  ['a refusal with no reason whose error line names a file path',
+    "if (process.argv[2] === 'register') { process.stderr.write(`TypeError: bad state in ${process.env.HOME}/q.json\\n`); process.stdout.write('{\"ok\":false}'); process.exitCode = 1; }",
+    'register exited with status 1: TypeError: bad state in <path>']
+]) {
+  test(`registration with ${shape} reports its own error line without the command, script, home directory or path`, { timeout: 15000 }, async t => {
+    const f = fixture(t);
+    const { home, executable, canonical } = failingLookup(f, service(operation));
+    await assert.rejects(presentDecision(lookupArgs(f, canonical)), error => {
+      for (const leak of [process.execPath, '--input-type=module', 'pathToFileURL', 'run-canonical-operation', 'Command failed',
+        home, 'sentinel', executable, os.homedir(), 'q.json']) {
+        assert.equal(error.message.includes(leak), false, `failed operation message carries ${leak}`);
+      }
+      assert.equal(error.message, `canonical registration incomplete: ${reason}`);
+      return true;
+    });
+  });
+}
 
 test('ambiguous send remains unknown across a repeat and authority failure sends nothing', { timeout: 15000 }, async t => {
   const f = fixture(t);

@@ -29,7 +29,20 @@ test failure, even when the command itself exited 98. The supervisor rewrites
 that token as `BODY-REPORTED-INDETERMINATE` everywhere in the command's output,
 except the one line it selects as its own declaration. When it rewrites or
 withholds output, it keeps the original and names the file: in its own
-declaration when it writes one, otherwise in one stderr line.
+declaration when it writes one, otherwise in one stderr line. A run cancelled
+with SIGINT, SIGTERM or SIGHUP relays no more of the command's output. Once its
+processes are proven gone, it gets five seconds, counted from the later of the
+signal and that proof, to deliver its declaration. The scratch remover counts as
+one of those processes, and removing the receipt and saving the declaration's
+record also end before that proof, so slow cleanup never uses up the five
+seconds. Cancellation never shortens
+process retirement or cleanup, which keep the caller's deadline. If the five seconds pass
+without delivery, or a second signal arrives after that proof, the run exits 98
+without the line, keeps the declaration and the command's original output, and
+names those files on one stderr line. So a cancelled run can exit 98 without
+the line. A declaration line is at most 512 bytes, and longer detail stays in
+the retained declaration file that the line names, or that one stderr line
+names when its path is too long for the line.
 
 In a new checkout, replace `RELEASE_COMMIT` with the full commit supplied by the release owner, then select it:
 
@@ -80,6 +93,8 @@ Use the provider-specific ordinary-session sections in [README.md](README.md). R
 Codex uses `ordinary-bind --state-dir <state> --channel-id <existing-channel>`. It verifies the native caller against its transcript. Active-turn Discord steering additionally requires a qualified route and native hook approval. A binding alone does not provide that capability.
 
 Claude uses `ordinary-claude-bind` with the exact current transcript and a short owner-only socket path, followed by `claude-monitor` in that session's native Monitor tool. Ordinary Claude binding also depends on the local caller-identity integration at `~/.claude/hooks/session-chat-binding.mjs`, which this package does not install. If absent, obtain the supported integration from its owner instead of fabricating caller identity. Channels are an alternative only for a session already launched with the native opt-in.
+
+For a previously bound session, see [Resume a bound Claude session](docs/runtime-reference.md#resume-a-bound-claude-session) for launcher requirements, explicit attachment, and a delivery check.
 
 After the Gateway owner authorizes this host to consume the intended guild, use the public `start --state-dir <state>` entrypoint and inspect `status --state-dir <state>`. Do not start a second consumer as a workaround. Keep all Gateway-aware CLI paths on the same installed release.
 

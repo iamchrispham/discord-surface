@@ -231,6 +231,9 @@ same session's native **Monitor** tool. A session already launched with Channels
 details](docs/runtime-reference.md#ordinary-claude-session-binding)
 include the Monitor command, acknowledgment handling, and listener recovery.
 
+See [Resume a bound Claude session](docs/runtime-reference.md#resume-a-bound-claude-session)
+for automatic Channels attachment and how to verify it after resume.
+
 ## Verify delivery
 
 Send one real instruction to the bound channel. Confirm that it reaches the intended native
@@ -297,6 +300,18 @@ rewrites that token as `BODY-REPORTED-INDETERMINATE` everywhere in the command's
 the one line it selects as its own declaration. When it rewrites or withholds output, it keeps
 the original and names the file: in its own declaration when it writes one, otherwise in one
 stderr line.
+
+A run cancelled with SIGINT, SIGTERM or SIGHUP relays no more of the command's output. Once its
+processes are proven gone, it gets five seconds, counted from the later of the signal and that
+proof, to deliver its declaration. The scratch remover counts as one of those processes, and removing
+the receipt and saving the declaration's record also end before that proof, so slow cleanup never uses
+up the five seconds. Cancellation never shortens process retirement or cleanup, which
+keep the caller's deadline. If the five seconds pass without delivery, or a second signal arrives after
+that proof, the run exits 98 without the line, keeps the declaration and the command's original
+output, and names those files on one stderr line. So a cancelled run can exit 98 without the
+line. A declaration line is at most 512 bytes, and longer detail stays in the retained
+declaration file that the line names, or that one stderr line names when its path is too long
+for the line.
 
 - `setup` or `queue-missing`: repair admission before retrying.
 - `capacity`: reschedule with the same ticket to keep your place in the queue.

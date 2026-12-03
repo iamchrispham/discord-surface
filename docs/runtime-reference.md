@@ -430,6 +430,45 @@ Run the [live checks](../INSTALL.md#essential-live-check-and-return-receipt) on 
 host. Simulated tests and package imports do not verify native approval, socket recovery, or
 instruction and reply delivery.
 
+### Resume a bound Claude session
+
+On hosts that load the separate Claude launcher, resume an existing binding by its native
+Claude UUID:
+
+```sh
+claude --resume "$CLAUDE_SESSION_UUID"
+```
+
+The launcher is a zsh function that wraps `claude`. It reads bindings from the state directory
+`$HOME/.config/discord-surface` and needs the Gateway running on that state directory, because
+it starts the channel server from the Gateway's installed release. It is maintained with
+`/discord-bind` in the shared skills repository, outside this package. The Discord Surface
+package supplies the `claude-channel` and `claude-monitor` commands.
+
+The launcher attaches the Discord Channels server when it finds an active Claude binding for
+that UUID and its local session records show no live Claude process holding the session. It
+keeps the existing UUID and uses the endpoint already recorded in the binding.
+
+The automatic path reports its result on stderr:
+
+- `claude: attached Discord for …` means the launcher prepared the Channels arguments for the
+  resume. Confirm delivery with a fresh Discord message and a visible reply from the resumed session.
+- `claude: Discord not attached, …` explains why the launcher passed through without Discord
+  Channels. Check the reason first. If the session is already open, use that session and start
+  its native Monitor only when its bound socket has no listener.
+
+Use `claude --with-discord --resume "$CLAUDE_SESSION_UUID"` to request Channels explicitly while
+looking up the bound endpoint by UUID. `--with-discord NAME` selects the socket
+`NAME-claude.sock` in the state directory. When you also pass `--resume` with a UUID, use the
+UUID bound to that socket. `claude --with-discord NAME resume` resumes the session bound to
+NAME, while a named launch with no resume target starts a fresh session.
+
+On hosts without the launcher, use the Channels configuration under
+[Gateway and courier routes](#gateway-and-courier-routes) or start the Monitor inside the
+running bound session. With the launcher loaded, prefix the resume command with
+`CLAUDE_WITH_DISCORD_DRYRUN=1` to inspect its launch arguments without starting Claude or
+writing the channel configuration.
+
 ### Explicit live board refresh
 
 `board-refresh` updates one already bound status-board message from a compact rendered text
