@@ -53,7 +53,7 @@ function sourceStringLiterals() {
 }
 
 function seedAgentMessages(state) {
-  for (const id of ['600', '601', '602', '603', '604']) addMessage(state, id);
+  for (const id of ['600', '601', '602', '603', '604', '605']) addMessage(state, id);
   const request = (id, source = REQUESTER, target = RESPONDER) => ({ id, kind: 'request', source, target, replyTo: null, text: 'hello' });
   state.receipt('600', 'agent-message', { packet: request('req-1'), routingVersion: 2 });
   state.receipt(null, 'agent-message', { packet: request('req-2') });
@@ -65,6 +65,7 @@ function seedAgentMessages(state) {
   state.receipt(null, 'agent-message', { packet: 'req-1' });
   state.receipt(null, 'agent-message', { packet: { ...request('7'), id: 7 } });
   state.receipt('604', 'agent-message', { packet: request('req-parent', REQUESTER, PARENT) });
+  state.receipt('605', 'agent-message', { packet: request('605'), routingVersion: 2 });
   state.receipt('600', 'agent-message-copy', { packet: request('req-1') });
   state.receipt(null, 'submitted', { packet: request('req-1') });
 }
@@ -78,7 +79,7 @@ function outcome(call) {
 }
 
 function spyStatements(state) {
-  const seen = { rows: 0, sql: [] };
+  const seen = { rowsReturnedToJavaScript: 0, sql: [] };
   state.db.prepare = sql => {
     const statement = DatabaseSync.prototype.prepare.call(state.db, sql);
     seen.sql.push(sql);
@@ -87,8 +88,8 @@ function spyStatements(state) {
       get(target, key) {
         const value = Reflect.get(target, key);
         if (typeof value !== 'function') return value;
-        if (key === 'all') return (...args) => { const rows = value.apply(target, args); seen.rows += rows.length; return rows; };
-        if (key === 'get') return (...args) => { const row = value.apply(target, args); if (row) seen.rows += 1; return row; };
+        if (key === 'all') return (...args) => { const rows = value.apply(target, args); seen.rowsReturnedToJavaScript += rows.length; return rows; };
+        if (key === 'get') return (...args) => { const row = value.apply(target, args); if (row) seen.rowsReturnedToJavaScript += 1; return row; };
         return value.bind(target);
       }
     });
@@ -136,10 +137,9 @@ async function receiptReadsByStep(fillerRows) {
     assert.equal(match.discordId, '600');
 
     return {
-      reofferRows: reoffer.seen.rows,
-      replyRows: reply.seen.rows,
+      rowsReturnedToJavaScript: { reoffer: reoffer.seen.rowsReturnedToJavaScript, reply: reply.seen.rowsReturnedToJavaScript },
       scans: [...fullScans(state.db, reoffer.seen.sql), ...fullScans(state.db, reply.seen.sql)],
-      replyPacketLookupIndexed: plans(state.db, reply.seen.sql).some(line => line.includes('USING INDEX agent_message_packet_idx'))
+      replyPlans: plans(state.db, reply.seen.sql)
     };
   } finally {
     state.close();
@@ -168,7 +168,7 @@ test('an agent reply resolves to the same request through the scoped read as thr
   const { state } = openStore(t);
   seedAgentMessages(state);
   const fullRead = Object.create(state, { agentMessageReceiptsFor: { value: () => state.listReceipts() } });
-  const replyTos = ['600', '601', '602', '603', '604', 'req-1', 'req-2', 'req-dup', 'res-1', 'req-parent', '7', 'missing', ''];
+  const replyTos = ['600', '601', '602', '603', '604', '605', 'req-1', 'req-2', 'req-dup', 'res-1', 'req-parent', '7', 'missing', ''];
   const sources = [RESPONDER, REQUESTER, PARENT];
   const targets = [null, REQUESTER, RESPONDER];
   const parents = [null, PARENT, RESPONDER];
@@ -192,15 +192,22 @@ test('an agent reply resolves to the same request through the scoped read as thr
       }
     }
   }
-  assert.deepEqual([...matched].sort(), ['600', 'req-1', 'req-2', 'req-dup', 'req-parent']);
+  assert.deepEqual([...matched].sort(), ['600', '605', 'req-1', 'req-2', 'req-dup', 'req-parent']);
   assert.ok(refusals.has('agent reply target is unknown or does not match the active request'));
 });
 
-test('the re-offer and agent reply reads do not grow with the receipts table', async () => {
+test('the re-offer and agent reply reads return the same receipt rows to JavaScript at 50 and 3,000 filler receipts, with no full scan', async () => {
   const small = await receiptReadsByStep(50);
   const large = await receiptReadsByStep(3000);
-  assert.deepEqual(large, small);
-  assert.deepEqual(small, { reofferRows: 2, replyRows: 1, scans: [], replyPacketLookupIndexed: true });
+  // node:sqlite exposes no count of the rows SQLite reads, so the index guarantee is the plan test below, not this count.
+  assert.deepEqual(large.rowsReturnedToJavaScript, small.rowsReturnedToJavaScript);
+  assert.deepEqual(small.rowsReturnedToJavaScript, { reoffer: 2, reply: 1 });
+  assert.deepEqual([...small.scans, ...large.scans], []);
+});
+
+test('the agent reply packet lookup is planned through agent_message_packet_idx', async () => {
+  const { replyPlans } = await receiptReadsByStep(50);
+  assert.ok(replyPlans.some(line => line.includes('USING INDEX agent_message_packet_idx')), replyPlans.join('\n'));
 });
 
 test('a writable reopen backfills delivery channels without scanning the messages table', t => {
@@ -231,4 +238,49 @@ test('a writable reopen backfills delivery channels without scanning the message
   assert.ok(statements.some(sql => /UPDATE messages SET delivery_channel_id=channel_id/.test(sql)), 'the reopen ran the backfill');
   assert.deepEqual(fullScans(reopened.db, statements), []);
   assert.equal(reopened.db.prepare("SELECT value FROM meta WHERE key='schema'").get().value, '1.8');
+});
+
+const STALE_INDEX_TARGETS = {
+  agent_message_packet_idx: "receipts(json_extract(detail, '$.packet.id'))",
+  messages_delivery_backfill_idx: 'messages(delivery_channel_id)'
+};
+
+const indexSql = (state, name) => state.db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name=?").get(name)?.sql;
+
+function reopenCapturingStderr(store) {
+  store.state.close();
+  const lines = [];
+  const write = process.stderr.write;
+  process.stderr.write = chunk => { lines.push(String(chunk)); return true; };
+  try {
+    store.state = new SurfaceState(store.db);
+  } finally {
+    process.stderr.write = write;
+  }
+  return lines;
+}
+
+test('a writable open rebuilds a scoped read index whose stored definition differs, logs it once and keeps the data', t => {
+  for (const [name, staleTarget] of Object.entries(STALE_INDEX_TARGETS)) {
+    const store = openStore(t);
+    seedAgentMessages(store.state);
+    const expected = indexSql(store.state, name);
+    const contents = () => ({
+      messages: store.state.db.prepare('SELECT * FROM messages ORDER BY discord_id').all(),
+      receipts: store.state.listReceipts()
+    });
+    const before = contents();
+
+    store.state.db.exec(`DROP INDEX ${name}; ${expected.replace(' ON ', '\n        ON ')}`);
+    assert.deepEqual(reopenCapturingStderr(store), [], `${name}: a whitespace-only difference is not rebuilt`);
+
+    store.state.db.exec(`DROP INDEX ${name}; CREATE INDEX ${name} ON ${staleTarget}`);
+    const lines = reopenCapturingStderr(store);
+    assert.equal(indexSql(store.state, name), expected, name);
+    assert.equal(lines.length, 1, name);
+    assert.match(lines[0], new RegExp(`\\b${name}\\b`));
+    assert.deepEqual(contents(), before, name);
+
+    assert.deepEqual(reopenCapturingStderr(store), [], `${name}: a rebuilt index is not rebuilt again`);
+  }
 });
