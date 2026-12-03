@@ -54,7 +54,10 @@ function createTransportRecoveryHandlers({ READINESS, THREAD_STATES, RECOVERY_PO
     };
     const makeResult = (waiter, fallback = null) => {
       if (waiter.stopped || !this.isCurrentLifecycle(lifecycleEpoch)) return { ready: false, state: 'stopped' };
-      if (scopeIsReady(waiter.scope)) return { ready: true, state: 'ready' };
+      // A pass that threw leaves a ready scope ready, so keep its error for a caller that must run the pass again.
+      if (scopeIsReady(waiter.scope)) {
+        return waiter.ownResult?.error ? { ready: true, state: 'ready', error: waiter.ownResult.error } : { ready: true, state: 'ready' };
+      }
       if (waiter.scope === null && waiter.childCount === 0 && waiter.ownResult?.ready === true && allActiveEnrollmentsReady()) return waiter.ownResult;
       const result = fallback || waiter.lastResult || waiter.ownResult || { ready: false, state: 'unavailable' };
       return result?.ready === true ? { ready: false, state: 'unavailable', error: result.error } : result;
