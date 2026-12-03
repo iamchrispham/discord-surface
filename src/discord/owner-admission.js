@@ -1,5 +1,8 @@
 const { MESSAGE_STATES, READINESS } = require('../state');
 
+const OWNER_BLOCKING_STATES = Object.freeze([MESSAGE_STATES.ACCEPTED, MESSAGE_STATES.DISPATCHING, MESSAGE_STATES.UNCERTAIN,
+  MESSAGE_STATES.SUBMITTED, MESSAGE_STATES.REPLYING]);
+
 function isDiscordId(value) {
   return typeof value === 'string' && /^\d+$/.test(value);
 }
@@ -57,13 +60,12 @@ function createOwnerAdmission({ state, compareDiscordIds }) {
 
   function ownerMessageIsTerminal(message) {
     return Boolean(message && [MESSAGE_STATES.REPLY_READY, MESSAGE_STATES.REPLIED, MESSAGE_STATES.REPLY_FAILED, MESSAGE_STATES.REPLY_UNKNOWN,
-      MESSAGE_STATES.AGENT_HANDLED_WITHOUT_POST].includes(message.state));
+      MESSAGE_STATES.AGENT_HANDLED_WITHOUT_POST, MESSAGE_STATES.REJECTED].includes(message.state));
   }
 
   function ownerCanAdvance(messageId) {
     const message = state.getMessage(messageId);
-    return !message || [MESSAGE_STATES.ACCEPTED, MESSAGE_STATES.REPLY_READY, MESSAGE_STATES.REPLIED, MESSAGE_STATES.REPLY_FAILED, MESSAGE_STATES.REPLY_UNKNOWN,
-      MESSAGE_STATES.AGENT_HANDLED_WITHOUT_POST].includes(message.state) ||
+    return !message || message.state === MESSAGE_STATES.ACCEPTED || ownerMessageIsTerminal(message) ||
       (message.state === MESSAGE_STATES.SUBMITTED && hasCurrentNativeAcknowledgment(message));
   }
 
@@ -114,14 +116,15 @@ function createOwnerAdmission({ state, compareDiscordIds }) {
   }
 
   function blockingEarlierOwnerMessage(message) {
-    const messages = state.listMessages();
+    // Only unfinished rows can block; reading every stored message here blocks the event loop for seconds on a large history.
+    const messages = state.listMessagesInStates(OWNER_BLOCKING_STATES, message.id);
     const currentIndex = messages.findIndex(candidate => candidate.id === message.id);
     if (currentIndex < 0) return null;
     return messages.find((candidate, candidateIndex) => sameNativeOwner(candidate, message) &&
       (isDiscordId(candidate.id) && isDiscordId(message.id)
         ? compareDiscordIds(candidate.id, message.id) < 0
         : candidateIndex < currentIndex) &&
-      [MESSAGE_STATES.ACCEPTED, MESSAGE_STATES.DISPATCHING, MESSAGE_STATES.UNCERTAIN, MESSAGE_STATES.SUBMITTED, MESSAGE_STATES.REPLYING].includes(candidate.state) &&
+      OWNER_BLOCKING_STATES.includes(candidate.state) &&
       !(candidate.state === MESSAGE_STATES.SUBMITTED && hasCurrentNativeAcknowledgment(candidate))) || null;
   }
 
@@ -181,7 +184,7 @@ function createOwnerAdmission({ state, compareDiscordIds }) {
 
   function releaseHandledWithoutPostId(messageId) {
     const message = state.getMessage(messageId);
-    if (!message || message.state !== MESSAGE_STATES.AGENT_HANDLED_WITHOUT_POST) return false;
+    if (!message || ![MESSAGE_STATES.AGENT_HANDLED_WITHOUT_POST, MESSAGE_STATES.REJECTED].includes(message.state)) return false;
     const queue = ownerQueues.get(nativeOwnerKey(message));
     if (!queue) return false;
     if (queue.active?.message.id === messageId) {

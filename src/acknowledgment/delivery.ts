@@ -5,7 +5,8 @@ import {
   ACK_WAITING,
   AuthorizationError,
   REACTION,
-  StaleGenerationError
+  StaleGenerationError,
+  StateCorruptError
 } from './constants';
 import type { AcknowledgmentOutcome } from './constants';
 import {
@@ -41,7 +42,12 @@ export function createAcknowledgmentDelivery({ state, send }: { state: Acknowled
     const work = (async () => {
       let message;
       try { message = acknowledgedMessage(state, id); }
-      catch { outcome(id, ACK_OUTCOMES.STALE); return; }
+      catch (error: unknown) {
+        // Any other error, a busy or locked database included, rejects so the drain retries the message.
+        if (!(error instanceof StateCorruptError || error instanceof StaleGenerationError)) throw error;
+        outcome(id, ACK_OUTCOMES.STALE);
+        return;
+      }
       try {
         const sent = await send(message, REACTION.ACKNOWLEDGED);
         const targetMessageId = property(sent, 'targetMessageId');

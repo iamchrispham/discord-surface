@@ -115,6 +115,7 @@ async function directPost(args, provider = null, ordinary = false, dependencies 
       agentReplyTo: hasAgentReplyTo ? args['agent-reply-to'] : null,
       dedupeKey,
       inReplyTo: args['in-reply-to'],
+      page: args.page === true || args.page === 'true',
       signal: controller.signal,
       fetchImpl: dependencies.fetchImpl,
       ordinary

@@ -61,6 +61,7 @@ const immutableDetailKeys: Record<DirectPostCustodyKey, true> = {
   watcherNotice: true,
   caption: true,
   fileManifest: true,
+  page: true,
   ownerPid: true,
   ownerStartTime: true,
   ownerCommand: true,

@@ -156,7 +156,7 @@ const ACTIVE_STATES = new Set([
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const { REPLY_LIMIT, splitReply } = require('./reply-text');
 
-class StateCorruptError extends Error {}
+const { StateCorruptError } = require('./state/errors');
 class BindingError extends Error {}
 const configurationHandlers = createConfigurationHandlers({ assertText, BindingError });
 class AuthorizationError extends Error {}
@@ -511,7 +511,7 @@ const bindingLifecycleHandlers = createBindingLifecycleHandlers({
   threadEnrollmentHandlers
 });
 
-const messageRecoveryHandlers = createMessageRecoveryHandlers({ boardRefreshHandlers, topicPublicationHandlers, decisionHandlers, courierRouteHandlers, MESSAGE_STATES, COURIER_OUTCOMES, COURIER_RECEIPT_KINDS, TRANSPORT_RECEIPT_OUTCOME, TRANSPORT_RECEIPT_ATTEMPT, INTERACTION_TRANSPORT, parseJson, now, BindingError });
+const messageRecoveryHandlers = createMessageRecoveryHandlers({ boardRefreshHandlers, topicPublicationHandlers, decisionHandlers, courierRouteHandlers, MESSAGE_STATES, COURIER_OUTCOMES, COURIER_RECEIPT_KINDS, TRANSPORT_RECEIPT_OUTCOME, TRANSPORT_RECEIPT_ATTEMPT, INTERACTION_TRANSPORT, INTERACTION_ORIGIN, parseJson, now, BindingError });
 const provisionIntentHandlers = createProvisionIntentHandlers({ assertProvider, assertUuid, assertConductorId, assertRepoKey, assertText, assertEndpoint, BindingError, now });
 
 class SurfaceState {
@@ -1360,6 +1360,8 @@ class SurfaceState {
     return directPostHandlers.excludeDirectPost(this, event);
   }
   recoveryCandidates(before = null) { return messageRecoveryHandlers.recoveryCandidates.apply(this, arguments); }
+  reconcileAcceptedNotExecuted(input) { return messageRecoveryHandlers.reconcileAcceptedNotExecuted.apply(this, arguments); }
+
   reconcileUncertain(messageId, resolution) { return messageRecoveryHandlers.reconcileUncertain.apply(this, arguments); }
 
   beginProvisionIntent(intent) {
@@ -1386,12 +1388,27 @@ class SurfaceState {
     return messageReadHandlers.getMessageRowId.apply(this, arguments);
   }
 
+  listMessagesInStates(states, includeMessageId) {
+    return messageReadHandlers.listMessagesInStates.apply(this, arguments);
+  }
+
   listMessages() {
     return messageReadHandlers.listMessages.apply(this, arguments);
   }
 
   listReceipts() {
     return this.db.prepare('SELECT * FROM receipts ORDER BY id').all();
+  }
+
+  listReceiptsOfKind(kind) {
+    return this.db.prepare('SELECT * FROM receipts WHERE kind=? ORDER BY id').all(kind);
+  }
+
+  agentMessageReceiptsFor(id) {
+    // UNION, not OR: SQLite serves the OR form from the kind index alone and reads every agent-message row.
+    return this.db.prepare(`SELECT * FROM receipts WHERE kind='agent-message' AND discord_id=?
+      UNION SELECT * FROM receipts WHERE kind='agent-message' AND json_extract(detail, '$.packet.id')=?
+      ORDER BY id`).all(id, id);
   }
 
   getReadiness() {
