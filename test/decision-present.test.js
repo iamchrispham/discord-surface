@@ -172,7 +172,7 @@ for (const [shape, lookup, output, reason] of [
     '\uD83D', `canonical path resolver exited with status 1: Error: ${'x'.repeat(149)}...`],
   ['a resolver that throws with bidirectional override and isolate characters',
     "export function resolveStateRoot() { throw new Error('a\\u202Ab\\u202Bc\\u202Cd\\u202De\\u202Ef\\u2066g\\u2067h\\u2068i\\u2069j'); }",
-    '‮', 'canonical path resolver exited with status 1: Error: abcdefghij']
+    '\u202E', 'canonical path resolver exited with status 1: Error: abcdefghij']
 ]) {
   test(`state root lookup with ${shape} reports its own short reason without the command, script, home directory or output`, { timeout: 15000 }, async t => {
     const f = fixture(t);

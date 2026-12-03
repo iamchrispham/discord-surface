@@ -28,7 +28,7 @@ function exitReason(
 const ERROR_LINE = /^(?:[A-Z]\w*)?Error(?: \[[A-Z0-9_]+\])?: \S/;
 const PATH_START = /[\\/]/;
 // Bidirectional overrides and isolates reorder how the rest of the line displays.
-const UNPRINTABLE = /[\u0000-\u001f\u007f-\u009f‪-‮⁦-⁩]/g;
+const UNPRINTABLE = /[\u0000-\u001f\u007f-\u009f\u202A-\u202E\u2066-\u2069]/g;
 const ERROR_LINE_LIMIT = 160;
 
 function redactedErrorLine(stderr: string): string | null {
