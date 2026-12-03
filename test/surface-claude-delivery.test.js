@@ -173,10 +173,14 @@ test('simulated: Claude Monitor child emits one event and CLI reply records exac
     // The second probe comes from the wait loop, so the successor has qualified the live incumbent.
     await waitForCondition(() => successorStderr.split('identity probe').length > 2 || successor.exitCode !== null, 10000);
     assert.equal(successor.exitCode, null, successorStderr);
-    const incumbentSocket = fs.statSync(socket).ino;
+    // Inode numbers can be reused once the first socket is unlinked, so ctime is part of the identity.
+    const socketIdentity = () => {
+      try { const stat = fs.statSync(socket); return `${stat.ino}:${stat.ctimeMs}`; } catch { return null; }
+    };
+    const incumbentSocket = socketIdentity();
     child.kill('SIGTERM');
     await waitForProcessGone(child.pid);
-    await waitForCondition(() => successor.exitCode !== null || (fs.existsSync(socket) && fs.statSync(socket).ino !== incumbentSocket), 10000);
+    await waitForCondition(() => successor.exitCode !== null || ![null, incumbentSocket].includes(socketIdentity()), 10000);
     assert.equal(successor.exitCode, null, successorStderr);
   } finally {
     if (child.exitCode === null) child.kill('SIGTERM');
