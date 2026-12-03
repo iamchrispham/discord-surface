@@ -235,6 +235,24 @@ test('registers, settles, and reads through the selected route despite changed a
     assert.equal(fs.existsSync(path.join(changedProducerRoot, 'questions')), false);
     assert.equal(fs.existsSync(path.join(changedStateRoot, 'ack-claims')), false);
 
+    const conflict = await runCanonicalOperation(
+      route,
+      CANONICAL_OPERATIONS.REGISTER,
+      {
+        namespace: 'discord-p2',
+        requestId: 'child-boundary-1',
+        target,
+        head: '3b5dc6f816f7',
+        question: 'A different question?',
+        menu: ['promote', 'hold'],
+        noResearch: true,
+      },
+      { environment: changedEnvironment },
+    );
+    assert.equal(conflict.status, CANONICAL_RUN_STATUSES.COMPLETE);
+    assert.equal(conflict.payload?.error?.code, 'IDEMPOTENCY_CONFLICT');
+    assert.match(conflict.error?.message ?? '', /^Command failed: /);
+
     const settle = await runCanonicalOperation(
       route,
       CANONICAL_OPERATIONS.SETTLE,

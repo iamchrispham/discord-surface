@@ -175,8 +175,13 @@ in [INSTALL.md](INSTALL.md#build-and-inspect-the-package). The test entry builds
 and runs the explicitly registered files serially. New suites must be added to `scripts.test` in
 `package.json`.
 
-Exit 98 with `APERTURE-GATE-INDETERMINATE` means no verdict. A raw body exit 98
-without the marker is the command result.
+Exit 98 with one `APERTURE-GATE-INDETERMINATE` line means no verdict, and the line's reason
+says what to do. Exit 98 without the line also means no verdict, with the reason unknown. It is
+never a pass and never a test failure, even when the command itself exited 98. The supervisor
+rewrites that token as `BODY-REPORTED-INDETERMINATE` everywhere in the command's output, except
+the one line it selects as its own declaration. When it rewrites or withholds output, it keeps
+the original and names the file: in its own declaration when it writes one, otherwise in one
+stderr line.
 
 - `setup` or `queue-missing`: repair admission before retrying.
 - `capacity`: reschedule with the same ticket to keep your place in the queue.

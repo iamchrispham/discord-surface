@@ -5,7 +5,7 @@ import type { Readiness } from './topic';
 import { DECISION_BUTTON_LIMIT, encodeDecisionCustomId } from './discord-interaction';
 import {
   CANONICAL_OPERATIONS, CANONICAL_RUN_STATUSES, resolveCanonicalRoute, runCanonicalOperation,
-  type CanonicalMenuItem, type CanonicalRegisterInput, type CanonicalRouteOptions
+  type CanonicalMenuItem, type CanonicalOperationResult, type CanonicalRegisterInput, type CanonicalRouteOptions
 } from './decision-canonical';
 import {
   DECISION_TRANSPORT_OUTCOMES, DecisionError,
@@ -165,6 +165,12 @@ function presentationPayload(request: DecisionRequest, raw: unknown, mention: Op
   return { qid, generation, keys, content, components };
 }
 
+function refusalReason(registration: CanonicalOperationResult): string {
+  const refusal = registration.payload?.error as { code?: unknown; message?: unknown } | null | undefined;
+  if (typeof refusal?.code === 'string' && typeof refusal.message === 'string') return `${refusal.code}: ${refusal.message}`;
+  return registration.error?.message || registration.status;
+}
+
 export async function presentDecision({ state, request: raw, token, canonical = {}, signal, authorizeOrdinary, fetchImpl }: {
   state: ProducerState;
   request: unknown;
@@ -196,7 +202,7 @@ export async function presentDecision({ state, request: raw, token, canonical = 
   const route = await resolveCanonicalRoute({ ...selected, signal });
   const registration = await runCanonicalOperation(route, CANONICAL_OPERATIONS.REGISTER, request, { ...selected, signal });
   if (registration.status !== CANONICAL_RUN_STATUSES.COMPLETE || registration.payload?.ok !== true) {
-    throw new DecisionError(`canonical registration incomplete: ${registration.error?.message || registration.payload?.error || registration.status}`);
+    throw new DecisionError(`canonical registration incomplete: ${refusalReason(registration)}`);
   }
   const body = presentationPayload(request, registration.payload, mention, previous === null);
   const saved = state.registerDecisionPresentation({

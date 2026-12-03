@@ -1,4 +1,5 @@
 import errno
+import json
 import os
 import hashlib
 import shutil
@@ -19,6 +20,25 @@ source = source_path.read_text()
 def require(value, message):
     if not value:
         raise AssertionError(message)
+
+
+_GATE_TOKEN = b"APERTURE-GATE-INDETERMINATE"
+_RELAYED_TOKEN = b"BODY-REPORTED-INDETERMINATE"
+_NOTICE = b"full gate rewrote or withheld body output carrying its token; original output retained at "
+
+
+def relayed(data):
+    return data.replace(_GATE_TOKEN, _RELAYED_TOKEN)
+
+
+def split_notice(stderr):
+    stderr = bytes(stderr)
+    at = stderr.find(_NOTICE)
+    if at < 0:
+        return stderr, []
+    require(stderr.endswith(b"\n") and stderr.count(_NOTICE) == 1, "retained-output notice was not one line")
+    named = stderr[at + len(_NOTICE):-1].decode().split(", ")
+    return stderr[:at], named
 
 
 def namespace():
@@ -53,10 +73,12 @@ def bounded_namespace():
     digests = {11: hashlib.sha256(), 12: hashlib.sha256()}
     markers = {11: 0, 12: 0}
     tails = {11: b"", 12: b""}
+    last_writes = {}
 
     def write(fd, payload, deadline=None, logical_state=None, *, interrupted=None):
         if interrupted is not None and interrupted.is_set():
             return 0
+        last_writes[fd] = bytes(payload)
         observed = tails[fd] + bytes(payload)
         markers[fd] += observed.count(b"APERTURE-GATE-INDETERMINATE reason=")
         tails[fd] = observed[-len(b"APERTURE-GATE-INDETERMINATE reason=") + 1:]
@@ -66,6 +88,7 @@ def bounded_namespace():
 
     scope["_write_job_output"] = write
     scope["_bounded_marker_counts"] = markers
+    scope["_bounded_last_writes"] = last_writes
     return scope, owner, sizes, digests
 
 
@@ -349,14 +372,22 @@ def linux_output(raw, marked=False, multiple_markers=False, marker_payload_overr
         Path.cwd(), ["not-executed"], {"APERTURE_GATE_TIME_LEFT_S": "20"}, 0, receipt, threading.Event()
     )
     owner.close_captures()
+    original = Path(stdout_capture.name).read_bytes()
     require(owner.publish(result) == raw, "coordinator changed raw result")
-    require(bytes(accepted[12]) == b"ERR_ONCE\n", "ordinary stderr replayed more than once")
+    stderr, named = split_notice(accepted[12])
+    require(stderr == b"ERR_ONCE\n", "ordinary stderr replayed more than once")
+    promoted_only = raw == 98 and original.count(_GATE_TOKEN) == 1
+    require(bool(named) == (_GATE_TOKEN in original and not promoted_only),
+            "retained-output notice did not follow whether body text was altered")
+    if named:
+        require(stdout_capture.name in named and Path(stdout_capture.name).read_bytes() == original,
+                "altered stdout was not retained byte for byte and named")
     if expected_output is not None:
         expected = expected_no_verdict if raw == 98 and expected_no_verdict is not None else expected_output
     elif multiple_markers and raw == 98:
         expected = b"OUT\nBETWEEN\nTAIL\n" + marker
     elif multiple_markers:
-        expected = b"OUT\nBETWEEN\nTAIL\n" + marker + marker
+        expected = b"OUT\nBETWEEN\nTAIL\n" + relayed(marker + marker)
     else:
         expected = b"OUT\nTAIL\n" + marker if marked else b"OUT\n"
     actual = bytes(accepted[11])
@@ -373,7 +404,7 @@ def linux_multiple_markers():
         owner = linux_output(
             17,
             marker_payload_override=payload,
-            expected_output=b"OUT\n" + payload,
+            expected_output=b"OUT\n" + relayed(payload),
             expected_no_verdict=b"OUT\n" + marker,
         )
         staged = [row for row in owner.outputs if "range_count" in row]
@@ -382,7 +413,7 @@ def linux_multiple_markers():
     owner = linux_output(
         98,
         marker_payload_override=marker * 32,
-        expected_output=b"OUT\n" + marker * 32,
+        expected_output=b"OUT\n" + relayed(marker * 32),
         expected_no_verdict=b"OUT\n" + marker,
     )
     require(sum(row["name"] == "candidate" for row in owner.outputs) == 1,
@@ -396,13 +427,13 @@ def linux_multiple_markers():
     linux_output(
         17,
         marker_payload_override=chunk_prefix + marker + b"TAIL\n",
-        expected_output=b"OUT\n" + chunk_prefix + b"TAIL\n" + marker,
+        expected_output=b"OUT\n" + chunk_prefix + b"TAIL\n" + relayed(marker),
     )
     long_marker = b"APERTURE-GATE-INDETERMINATE reason=" + b"x" * (2 * 65536) + b"\n"
     linux_output(
         17,
         marker_payload_override=long_marker + b"TAIL\n",
-        expected_output=b"OUT\nTAIL\n" + long_marker,
+        expected_output=b"OUT\nTAIL\n" + relayed(long_marker),
     )
 
     def replay_history(split_marker):
@@ -438,7 +469,7 @@ def linux_multiple_markers():
 
     complete_history, complete_cursor = replay_history(False)
     late_history, late_cursor = replay_history(True)
-    expected_history = b"PREFIX\nTAIL\n" + marker
+    expected_history = b"PREFIX\nTAIL\n" + relayed(marker)
     require(complete_history == expected_history and late_history == expected_history,
             "diverging prefixes duplicated or skipped accepted output")
     require((complete_cursor["offset"], complete_cursor["source_line_start"],
@@ -447,7 +478,7 @@ def linux_multiple_markers():
                 late_cursor["output_line_start"], late_cursor["verdict"]),
             "late newline did not converge on the same accepted cursor")
     linux_output(17, marked=True, late_newline=True,
-                 expected_output=b"OUT\nTAIL\n" + marker)
+                 expected_output=b"OUT\nTAIL\n" + relayed(marker))
     darwin_output("late-newline")
 
     scope, owner, accepted, calls = namespace()
@@ -847,8 +878,8 @@ def linux_incomplete_marker():
                 "normal output could not be staged")
         capture.close()
         Path(capture.name).unlink()
-        require(owner.publish(result) == result and bytes(accepted[11]) == data,
-                "normal result did not preserve raw ordinary output")
+        require(owner.publish(result) == result and bytes(accepted[11]) == relayed(data),
+                "normal result did not relay the incomplete marker rewritten")
         require(cursor["offset"] == len(data), "normal relay lost its accepted offset")
         owner.close_captures()
 
@@ -1135,11 +1166,17 @@ def large_required_files():
                 str(stderr_path), str(stdout_path), result, True, cursor, None
             ), "large required output did not stage")
             require(owner.publish(result) == result, "raw result changed during large output publication")
-            require(sizes[11] == len(marker), "candidate delivery size changed")
-            require(sizes[12] == len(stderr_payload), "stderr delivery size changed")
-            require(digests[11].digest() == hashlib.sha256(marker).digest(), "candidate bytes changed")
-            require(digests[12].digest() == hashlib.sha256(stderr_payload).digest(), "stderr bytes changed")
-            require(not owner.evidence_paths or all(not Path(path).exists() for path in owner.evidence_paths),
+            stdout = marker if result == 98 else relayed(marker)
+            notice = b"" if result == 98 else scope["_bounded_last_writes"][12]
+            _, named = split_notice(notice)
+            require(sizes[11] == len(stdout), "candidate delivery size changed")
+            require(sizes[12] == len(stderr_payload) + len(notice), "stderr delivery size changed")
+            require(digests[11].digest() == hashlib.sha256(stdout).digest(), "candidate bytes changed")
+            require(digests[12].digest() == hashlib.sha256(stderr_payload + notice).digest(), "stderr bytes changed")
+            originals = [] if result == 98 else [marker, stderr_payload]
+            require(sorted(Path(path).read_bytes() for path in named) == sorted(originals),
+                    "rewritten large output originals were not retained byte for byte")
+            require(all(not Path(path).exists() for path in owner.evidence_paths if path not in named),
                     "large output evidence was not retired")
         finally:
             stdout_path.unlink(missing_ok=True)
@@ -1382,15 +1419,20 @@ def darwin_output(mode):
     require(owner.publish(result) == 98, "Darwin refusal passed")
     if large:
         ordinary_stdout = large_stdout.replace(large_marker, b"", 1)
-        outer_marker = ("APERTURE-GATE-INDETERMINATE reason=" + str(owner.reason) + ": "
-                        + str(owner.detail or owner.reason) + "\n").encode()
+        outer_marker = scope["_bounded_last_writes"][11]
+        named = outer_marker.split(b"; original output retained at ", 1)[-1][:-1].decode().split(", ")
+        require(outer_marker.startswith(("APERTURE-GATE-INDETERMINATE reason=" + str(owner.reason) + ": "
+                                         + str(owner.detail or owner.reason) + "; ").encode()),
+                "large Darwin outer marker changed")
         expected_stdout = ordinary_stdout + outer_marker
         require(sizes[11] == len(expected_stdout), "large Darwin stdout size changed")
         require(sizes[12] == len(large_stderr), "large Darwin stderr size changed")
         require(digests[11].digest() == hashlib.sha256(expected_stdout).digest(), "large Darwin stdout changed")
         require(digests[12].digest() == hashlib.sha256(large_stderr).digest(), "large Darwin stderr changed")
         require(scope["_bounded_marker_counts"][11] == 1, "large Darwin output did not publish one outer marker")
-        require(all(not Path(path).exists() for path in owner.evidence_paths),
+        require(sorted(Path(path).read_bytes() for path in named) == sorted([large_stdout, large_stderr]),
+                "large Darwin withheld child marker did not retain the original output")
+        require(all(not Path(path).exists() for path in owner.evidence_paths if path not in named),
                 "large Darwin evidence was not retired")
         return
     require(bytes(accepted[12]) == b"ERR_ONCE\n", "exception/bootstrap stderr was lost or duplicated")
@@ -1401,6 +1443,442 @@ def darwin_output(mode):
     if late_newline:
         require(bytes(accepted[11]).count(b"TAIL\n") == 1,
                 "Darwin late newline duplicated the accepted suffix")
+
+
+_CAPACITY = b"APERTURE-GATE-INDETERMINATE reason=capacity: child\n"
+_LONG_CAPACITY = b"APERTURE-GATE-INDETERMINATE reason=capacity: " + b"x" * 70000 + b"\n"
+
+
+def public_scope(platform="linux", terminal=None, after_snapshot=None):
+    scope, _, accepted, _ = namespace()
+    scope["sys"].platform = platform
+    scope["_ACTIVE_TERMINAL_OUTPUT"] = None
+    base = scope["TerminalOutput"] if terminal is None else terminal(scope["TerminalOutput"])
+    created = []
+
+    def create():
+        created.append(base())
+        return created[-1]
+
+    clock = [0.0]
+
+    class Receipt:
+        path, token = "private-receipt", "private-token"
+
+        def close(self):
+            pass
+
+    def snapshot(root, environment, phase, *args, **kwargs):
+        if phase == "after" and after_snapshot is not None:
+            after_snapshot()
+        return {"snapshot": "same", "budget": 20, "slowest": 1}
+
+    class Environment:
+        environ = {"APERTURE_GATE_TIME_LEFT_S": "20"}
+
+        def __getattr__(self, name):
+            return getattr(os, name)
+
+    scope["_source_capture_snapshot"] = scope["capture_snapshot"]
+    scope.update(
+        os=Environment(),
+        TerminalOutput=create, clock_now=lambda: clock[0], SupervisorReceipt=Receipt,
+        time=types.SimpleNamespace(sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds)),
+        establish_reaping_contract=lambda: None, enable_subreaper=lambda: None,
+        signal=types.SimpleNamespace(SIGINT=2, SIGTERM=15, SIGHUP=1, signal=lambda number, handler: None),
+        _remove_gate_scratch=retire_fixture_allocation, wait_for_owned_children=lambda deadline: True,
+        capture_snapshot=snapshot,
+    )
+    return scope, accepted, created, clock
+
+
+def public_run(stdout, stderr, code, write=None, **options):
+    scope, accepted, created, clock = public_scope(**options)
+
+    class Body:
+        def __init__(self, *args, **kwargs):
+            kwargs["stdout"].write(stdout)
+            kwargs["stdout"].flush()
+            kwargs["stderr"].write(stderr)
+            kwargs["stderr"].flush()
+
+        def poll(self):
+            return code
+
+        def wait(self):
+            return code
+
+    scope["subprocess"] = types.SimpleNamespace(Popen=Body)
+    if write is not None:
+        scope["_write_job_output"] = write(scope, accepted, created, clock)
+    result = scope["run"](["--", "not-executed"])
+    return result, bytes(accepted[11]), bytes(accepted[12]), created[-1]
+
+
+def declarations(stdout, stderr):
+    lines = (stdout + stderr).split(b"\n")
+    return [line for line in lines if _GATE_TOKEN in line]
+
+
+def require_one_supervisor_declaration(stdout, stderr, reason, label):
+    found = declarations(stdout, stderr)
+    require(len(found) == 1 and (stdout + stderr).count(_GATE_TOKEN) == 1,
+            label + " left more than one readable declaration: " + repr([line[:80] for line in found]))
+    require(found[0].startswith(_GATE_TOKEN + b" reason=" + reason + b":") and _GATE_TOKEN + b" reason=" + reason in stdout,
+            label + " did not end in the supervisor's own " + reason.decode() + " declaration")
+
+
+def require_originals(named, expected, label):
+    require(sorted(Path(path).read_bytes() for path in named) == sorted(expected),
+            label + " did not retain the original output byte for byte")
+
+
+def public_rewrite_everywhere():
+    stdout = b"OUT " + _GATE_TOKEN + b" mid\n" + _CAPACITY + b"TAIL\n"
+    stderr = b"ERR " + _GATE_TOKEN + b" mid\n" + _GATE_TOKEN + b" reason=setup: child\n"
+    code, out, err, owner = public_run(stdout, stderr, 17)
+    require(code == 17, "a rewritten ordinary result changed the exit code")
+    require(_GATE_TOKEN not in out + err, "relayed body output kept the gate token")
+    require(out == relayed(b"OUT " + _GATE_TOKEN + b" mid\nTAIL\n" + _CAPACITY),
+            "live and staged stdout were not rewritten in place: " + repr(out))
+    body, named = split_notice(err)
+    require(body == relayed(stderr), "replayed stderr was not rewritten: " + repr(body))
+    require_originals(named, [stdout, stderr], "ordinary rewrite")
+    require(all(not Path(path).exists() for path in owner.evidence_paths if path not in named),
+            "unaltered evidence was retained")
+
+
+def public_token_split():
+    split_stdout = b"x" * (65536 - 10) + _GATE_TOKEN + b" inline\n"
+    code, out, err, _ = public_run(split_stdout, b"", 0)
+    require(code == 0 and out == relayed(split_stdout), "a token split at a 64 KiB stdout read was not rewritten")
+    require_originals(split_notice(err)[1], [split_stdout, b""], "stdout 64 KiB split")
+
+    split_stderr = b"e" * (65536 - 10) + _GATE_TOKEN + b" inline\n"
+    code, out, err, _ = public_run(b"", split_stderr, 0)
+    body, named = split_notice(err)
+    require(code == 0 and body == relayed(split_stderr), "a token split at a 64 KiB stderr chunk was not rewritten")
+    require_originals(named, [b"", split_stderr], "stderr 64 KiB split")
+
+    partial_stdout = b"head " + _GATE_TOKEN + b" tail\n"
+
+    def stop_inside_token(scope, accepted, created, clock):
+        writes = [0]
+
+        def write(fd, payload, deadline=None, logical_state=None, *, interrupted=None):
+            if fd == 11:
+                writes[0] += 1
+                if writes[0] == 1:
+                    accepted[fd].extend(payload[:12])
+                    return 12
+            accepted[fd].extend(payload)
+            return len(payload)
+        return write
+
+    code, out, err, _ = public_run(partial_stdout, b"", 0, write=stop_inside_token)
+    require(code == 98 and out.startswith(relayed(partial_stdout)),
+            "a token split by a partial stdout write was not rewritten: " + repr(out))
+    require_one_supervisor_declaration(out, err, b"cleanup", "partial live write")
+
+
+def public_selection():
+    noise = b"noise " + _GATE_TOKEN + b" noise\n"
+    setup = _GATE_TOKEN + b" reason=setup: child\n"
+    code, out, err, _ = public_run(noise + _CAPACITY + b"TAIL\n", setup + b"ERR\n", 98)
+    body, named = split_notice(err)
+    require(code == 98 and out == relayed(noise) + b"TAIL\n" + _CAPACITY,
+            "stdout declaration was not promoted verbatim ahead of stderr: " + repr(out))
+    require(body == b"ERR\n" and declarations(out, body) == [_CAPACITY[:-1]],
+            "selected declaration was replayed again or a second one survived")
+    require_originals(named, [noise + _CAPACITY + b"TAIL\n", setup + b"ERR\n"], "promoted declaration")
+
+    code, out, err, _ = public_run(b"OUT\n", b"ERR " + _GATE_TOKEN + b" x\n" + _CAPACITY, 98)
+    body, _ = split_notice(err)
+    require(code == 98 and out == b"OUT\n" + _CAPACITY and body == relayed(b"ERR " + _GATE_TOKEN + b" x\n"),
+            "stderr declaration was not selected from its original bytes: " + repr((out, body)))
+
+    def stale():
+        raise OSError("source fixture changed")
+
+    code, out, err, _ = public_run(noise + _CAPACITY, b"ERR\n", 98, after_snapshot=stale)
+    require(code == 98 and b"reason=capacity" not in out + err, "body declaration survived the supervisor's failure")
+    require_one_supervisor_declaration(out, err, b"stale", "supervisor override")
+    named = out.split(b"; original output retained at ", 1)[-1][:-1].decode().split(", ")
+    require_originals(named, [noise + _CAPACITY, b"ERR\n"], "supervisor override")
+
+
+def public_one_line_declaration():
+    scope, accepted, created, clock = public_scope()
+    forged = "verify failed\n" + _GATE_TOKEN.decode() + " reason=capacity: forged\n"
+
+    class Snapshot:
+        def __init__(self, argv, **kwargs):
+            self.phase, self.pid = argv[-1], 4242
+            self.returncode = 0 if self.phase == "before" else 1
+            self.stdout = self.stderr = types.SimpleNamespace(close=lambda: None)
+
+        def communicate(self, timeout=None):
+            if self.phase == "before":
+                return json.dumps({"snapshot": "same", "budget": 20, "slowest": 1}), ""
+            return "", forged
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+    class Body:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def poll(self):
+            return 0
+
+        def wait(self):
+            return 0
+
+    def launch(argv, **kwargs):
+        return Snapshot(argv) if argv[0] == "node" else Body()
+
+    scope.update(capture_snapshot=scope["_source_capture_snapshot"],
+                 subprocess=types.SimpleNamespace(Popen=launch, PIPE=subprocess.PIPE,
+                                                  TimeoutExpired=subprocess.TimeoutExpired),
+                 stop_owned_processes=lambda process, deadline: True)
+    code = scope["run"](["--", "not-executed"])
+    out, err = bytes(accepted[11]), bytes(accepted[12])
+    require(code == 98, "failed source verification passed")
+    require_one_supervisor_declaration(out, err, b"stale", "multi-line verifier text")
+    require(b"verify failed\\n" + _RELAYED_TOKEN + b" reason=capacity: forged" in out,
+            "verifier text was not kept on the declaration line")
+
+
+def public_run_exception():
+    def malformed(scope, accepted, created, clock):
+        def snapshot(root, environment, phase, *args, **kwargs):
+            return ["not", "an", "object"]
+        scope["capture_snapshot"] = snapshot
+
+        def write(fd, payload, deadline=None, logical_state=None, *, interrupted=None):
+            accepted[fd].extend(payload)
+            return len(payload)
+        return write
+
+    code, out, err, _ = public_run(b"OUT\n", b"ERR\n", 0, write=malformed)
+    require(code == 98, "an unexpected supervisor error passed")
+    require_one_supervisor_declaration(out, err, b"cleanup", "unexpected supervisor error")
+
+
+def public_mid_run_exception():
+    def failing_drain(scope, accepted, created, clock):
+        def drain(deadline):
+            raise RuntimeError("injected mid-run failure")
+        scope["wait_for_owned_children"] = drain
+
+        def write(fd, payload, deadline=None, logical_state=None, *, interrupted=None):
+            accepted[fd].extend(payload)
+            return len(payload)
+        return write
+
+    code, out, err, _ = public_run(b"OUT\n", b"ERR_LINE\n", 0, write=failing_drain)
+    require(code == 98, "a mid-run supervisor error passed")
+    require_one_supervisor_declaration(out, err, b"cleanup", "mid-run supervisor error")
+    named = out.split(b"output evidence retained at ", 1)[-1].rstrip(b"\n").decode().split(", ")
+    kept = [Path(path).read_bytes() for path in named if Path(path).is_file()]
+    require(b"OUT\n" in kept and b"ERR_LINE\n" in kept,
+            "a mid-run supervisor error discarded or did not name the command's output: " + repr(out))
+
+
+def public_no_token():
+    for code in (0, 98):
+        result, out, err, owner = public_run(b"RAW_EXIT_" + str(code).encode() + b"\n", b"ERR\n", code)
+        require(result == code and out == b"RAW_EXIT_" + str(code).encode() + b"\n" and err == b"ERR\n",
+                "body output without the token changed on the wire")
+        require(all(not Path(path).exists() for path in owner.evidence_paths),
+                "a run whose body printed no token retained output")
+
+
+def public_replay_failure(case):
+    def partial_stdout(scope, accepted, created, clock):
+        writes = [0]
+
+        def write(fd, payload, deadline=None, logical_state=None, *, interrupted=None):
+            if fd == 11:
+                writes[0] += 1
+                if writes[0] == 2:
+                    accepted[fd].extend(payload[:100])
+                    return 100
+            accepted[fd].extend(payload)
+            return len(payload)
+        return write
+
+    def deadline_between_chunks(scope, accepted, created, clock):
+        def write(fd, payload, deadline=None, logical_state=None, *, interrupted=None):
+            accepted[fd].extend(payload)
+            if fd == 12:
+                clock[0] = 100
+            return len(payload)
+        return write
+
+    def short_source_read(base):
+        class ShortRead(base):
+            def _scan_record(self, output, result):
+                found = super()._scan_record(output, result)
+                if output["name"] == "stderr" and output["replay"]:
+                    os.truncate(output["path"], 65536)
+                return found
+        return ShortRead
+
+    label, stdout, stderr, options = {
+        "partial-write": ("partial stdout write", b"OUT\n" + _LONG_CAPACITY, b"ERR\n", {"write": partial_stdout}),
+        "deadline": ("deadline between chunks", b"OUT\n", b"ERR\n" + _LONG_CAPACITY, {"write": deadline_between_chunks}),
+        "short-read": ("short source read", b"OUT\n", b"ERR\n" + _LONG_CAPACITY, {"terminal": short_source_read}),
+    }[case]
+    code, out, err, owner = public_run(stdout, stderr, 17, **options)
+    require(code == 98, label + " kept the body result")
+    require_one_supervisor_declaration(out, err, b"cleanup", label)
+    require(all(Path(path).exists() for path in owner.evidence_paths), label + " discarded evidence")
+
+
+def public_publication_fallback(case):
+    def failing_relay(base):
+        class FailingRelay(base):
+            def _relay_range(self, *args, **kwargs):
+                raise RuntimeError("injected relay failure")
+        return FailingRelay
+
+    if case == "error":
+        code, out, err, _ = public_run(b"OUT\n", b"ERR\n", 0, terminal=failing_relay)
+        require(code == 98, "failed publication passed")
+        require_one_supervisor_declaration(out, err, b"cleanup", "publication failure")
+        require(b"gate publication failed: injected relay failure" in out, "fallback lost the publication error")
+        return
+
+    def stale():
+        raise OSError("source fixture changed")
+
+    def partial_declaration(scope, accepted, created, clock):
+        def write(fd, payload, deadline=None, logical_state=None, *, interrupted=None):
+            if b"reason=stale" in payload:
+                accepted[fd].extend(payload[:40])
+                raise RuntimeError("injected declaration failure")
+            accepted[fd].extend(payload)
+            return len(payload)
+        return write
+
+    if case == "partial":
+        code, out, err, _ = public_run(b"OUT\n", b"", 0, write=partial_declaration, after_snapshot=stale)
+        require(code == 98 and (out + err).count(_GATE_TOKEN) == 1 and b"publication failed" not in out,
+                "a fallback followed a partly written declaration")
+        return
+
+    if case == "expired":
+        clocks = []
+
+        def expired_relay(base):
+            class ExpiredRelay(base):
+                def _relay_range(self, *args, **kwargs):
+                    clocks[0][0] = 1000
+                    raise RuntimeError("injected relay failure")
+            return ExpiredRelay
+
+        def keep_clock(scope, accepted, created, clock):
+            clocks.append(clock)
+
+            def write(fd, payload, deadline=None, logical_state=None, *, interrupted=None):
+                accepted[fd].extend(payload)
+                return len(payload)
+            return write
+
+        code, out, err, _ = public_run(b"OUT\n", b"ERR\n", 0, write=keep_clock, terminal=expired_relay)
+        require(code == 98 and _GATE_TOKEN not in out + err, "a fallback was attempted after the delivery deadline")
+        return
+
+    require(case == "blocked", "unknown fallback case")
+    reader, writer = os.pipe()
+    try:
+        os.set_blocking(writer, False)
+        while True:
+            try:
+                os.write(writer, b"x" * 65536)
+            except BlockingIOError:
+                break
+        attempts = []
+        sleeps = []
+
+        def blocked(scope, accepted, created, clock):
+            scope["sys"].stdout = types.SimpleNamespace(fileno=lambda: writer)
+
+            def sleep(seconds):
+                sleeps.append(seconds)
+                clock[0] += seconds
+            scope["time"] = types.SimpleNamespace(sleep=sleep)
+
+            def write(fd, payload, deadline=None, logical_state=None, *, interrupted=None):
+                if fd != writer:
+                    accepted[fd].extend(payload)
+                    return len(payload)
+                attempts.append(bytes(payload))
+                return scope["_source_write_job_output"](fd, payload, deadline, logical_state, interrupted=interrupted)
+            return write
+
+        code, _, _, _ = public_run(b"", b"ERR\n", 0, write=blocked, terminal=failing_relay)
+        require(code == 98 and len(attempts) == 1 and _GATE_TOKEN in attempts[0] and not sleeps,
+                "fallback did not make one non-blocking attempt: " + str((len(attempts), len(sleeps))))
+        require(not os.get_blocking(writer), "fallback changed the descriptor mode")
+    finally:
+        os.close(writer)
+        os.close(reader)
+
+
+def public_darwin_tail():
+    late = b"late " + _GATE_TOKEN + b" tail\n"
+
+    def staged_late(base):
+        class StagedLate(base):
+            def add_file_range(self, name, source, start=0, end=None, **kwargs):
+                if name == "stdout" and kwargs.get("replay"):
+                    with open(source, "ab") as handle:
+                        handle.write(late)
+                return super().add_file_range(name, source, start, end, **kwargs)
+        return StagedLate
+
+    scope, accepted, created, clock = public_scope(platform="darwin", terminal=staged_late)
+    allocations = []
+
+    class Storage:
+        def __getattr__(self, name):
+            return getattr(tempfile, name)
+
+        def mkdtemp(self, **kwargs):
+            allocations.append(tempfile.mkdtemp(prefix="darwin-unit-"))
+            return allocations[-1]
+
+    def bootstrap(*args):
+        Path(allocations[-1], "stderr.log").write_bytes(b"ERR\n")
+        Path(allocations[-1], "stdout.log").write_bytes(b"BOOT_OUT\n")
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    def phase_failure(*args, **kwargs):
+        raise OSError("controlled phase failure")
+
+    def cleaned(*args, **kwargs):
+        if kwargs.get("terminal_state") is not None:
+            kwargs["terminal_state"].update(sealed=True, quiescent=True, code=98, reason="setup")
+        return True
+
+    scope.update(
+        tempfile=Storage(), _launchctl=bootstrap, _wait_job_phase=phase_failure, _darwin_cleanup=cleaned,
+        _service_state=lambda *args: {"present": False},
+        shutil=types.SimpleNamespace(which=lambda name: "fake-launchctl", rmtree=shutil.rmtree),
+        load_darwin_owner=lambda: types.SimpleNamespace(
+            CLOCK_CONTRACT="fixture-clock", joined_identity=lambda pid: {"pid": pid, "coalition_id": "private"}),
+    )
+    code = scope["run"](["--", "not-executed"])
+    out, err = bytes(accepted[11]), bytes(accepted[12])
+    require(code == 98 and out.startswith(b"BOOT_OUT\n" + relayed(late)),
+            "macOS stdout tail was not rewritten: " + repr(out))
+    require_one_supervisor_declaration(out, err, b"setup", "macOS tail")
+    named = out.split(b"; original output retained at ", 1)[-1].rstrip(b"\n").decode().split(", ")
+    require(b"BOOT_OUT\n" + late in [Path(path).read_bytes() for path in named],
+            "macOS stdout rewritten in its tail was not retained in full")
 
 
 with tempfile.TemporaryDirectory(prefix="gate-terminal-unit-") as root:
@@ -1451,6 +1929,26 @@ with tempfile.TemporaryDirectory(prefix="gate-terminal-unit-") as root:
             blocked_stderr_stdout_recoverable()
         elif scenario == "linux-post-exit-cancel":
             linux_post_exit_cancel()
+        elif scenario == "public-rewrite-everywhere":
+            public_rewrite_everywhere()
+        elif scenario == "public-darwin-tail":
+            public_darwin_tail()
+        elif scenario == "public-token-split":
+            public_token_split()
+        elif scenario == "public-selection":
+            public_selection()
+        elif scenario == "public-one-line-declaration":
+            public_one_line_declaration()
+        elif scenario == "public-no-token":
+            public_no_token()
+        elif scenario == "public-run-exception":
+            public_run_exception()
+        elif scenario == "public-mid-run-exception":
+            public_mid_run_exception()
+        elif scenario.startswith("public-replay-"):
+            public_replay_failure(scenario.removeprefix("public-replay-"))
+        elif scenario.startswith("public-fallback-"):
+            public_publication_fallback(scenario.removeprefix("public-fallback-"))
         elif scenario.startswith("finalizer-"):
             public_finalizers(scenario.removeprefix("finalizer-"))
         elif scenario.startswith("linux-"):
