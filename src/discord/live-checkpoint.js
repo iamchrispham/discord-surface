@@ -116,13 +116,20 @@ function createLiveCheckpointHandlers({
           this.liveCheckpointRetryChannels = null;
           if (this.stopping || this.recoveryPromise || this.liveCheckpointPromise) return;
           const retryCounts = new Map();
-          for (const channelId of channels) {
-            if (!this.state.getMessageRoute(channelId)?.binding.active) continue;
-            if (this.isPreAdoptionRetryableThread(channelId)) continue;
-            const count = this.liveIntakeCounts.get(channelId) || 0;
-            if (count < this.liveCheckpointThreshold) continue;
-            retryCounts.set(channelId, count);
-            this.liveIntakeCounts.set(channelId, 0);
+          try {
+            for (const channelId of channels) {
+              if (!this.state.getMessageRoute(channelId)?.binding.active) continue;
+              if (this.isPreAdoptionRetryableThread(channelId)) continue;
+              const count = this.liveIntakeCounts.get(channelId) || 0;
+              if (count < this.liveCheckpointThreshold) continue;
+              retryCounts.set(channelId, count);
+              this.liveIntakeCounts.set(channelId, 0);
+            }
+          } catch (error) {
+            // A failed read keeps these channels on the retry instead of dropping them.
+            this.scheduleLiveCheckpointRetry(new Map([...channels].map(channelId =>
+              [channelId, retryCounts.get(channelId) ?? this.liveIntakeCounts.get(channelId) ?? 0])));
+            throw error;
           }
           if (retryCounts.size) this.beginLiveCheckpoint(retryCounts, { allowPendingRecovery: false });
         }, retryDelay, this.logger);
