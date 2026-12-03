@@ -1,0 +1,121 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+const { DatabaseSync } = require('node:sqlite');
+const { REPORT_INTERVAL_MS, scheduleMicrotask } = require('../src/scheduled-callback');
+
+const OWNER = path.resolve(__dirname, '..', 'src', 'scheduled-callback.js');
+
+function lockedDatabase(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scheduled-callback-'));
+  const file = path.join(dir, 'locked.sqlite');
+  const holder = new DatabaseSync(file);
+  holder.exec('CREATE TABLE t (x)');
+  const reader = new DatabaseSync(file);
+  reader.exec('PRAGMA busy_timeout = 0');
+  holder.exec('BEGIN EXCLUSIVE');
+  t.after(() => {
+    holder.exec('ROLLBACK');
+    holder.close();
+    reader.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  return () => reader.prepare('SELECT x FROM t').all();
+}
+
+const flush = () => new Promise(resolve => setImmediate(resolve));
+
+test('a database error in every kind of scheduled callback is logged once and the process keeps running', { timeout: 60_000 }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scheduled-callback-child-'));
+  const script = `
+    const { DatabaseSync } = require('node:sqlite');
+    const owner = require(${JSON.stringify(OWNER)});
+    const selfDestruct = setTimeout(() => { console.log(JSON.stringify({ selfDestruct: true })); process.exit(70); }, 30000);
+    const file = ${JSON.stringify(path.join(dir, 'locked.sqlite'))};
+    const holder = new DatabaseSync(file);
+    holder.exec('CREATE TABLE t (x)');
+    const reader = new DatabaseSync(file);
+    reader.exec('PRAGMA busy_timeout = 0');
+    holder.exec('BEGIN EXCLUSIVE');
+    const lines = [];
+    const logger = line => lines.push(line);
+    const calls = { timeout: 0, interval: 0, immediate: 0, microtask: 0, async: 0 };
+    const read = kind => { calls[kind] += 1; return reader.prepare('SELECT x FROM t').all(); };
+    owner.scheduleTimeout('timeout', () => read('timeout'), 0, logger);
+    owner.scheduleImmediate('immediate', () => read('immediate'), logger);
+    owner.scheduleMicrotask('microtask', () => read('microtask'), logger);
+    owner.scheduleTimeout('async', async () => read('async'), 0, logger);
+    const interval = owner.scheduleInterval('interval', () => {
+      if (calls.interval === 3 && calls.timeout && calls.immediate && calls.microtask && calls.async) {
+        clearInterval(interval);
+        clearTimeout(selfDestruct);
+        holder.exec('ROLLBACK');
+        setImmediate(() => console.log(JSON.stringify({ calls, lines })));
+        return;
+      }
+      read('interval');
+    }, 1, logger);
+  `;
+  try {
+    const result = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 45_000 });
+    assert.equal(result.status, 0, `child exited ${result.status} ${result.signal || ''}: ${result.stderr}`);
+    const report = JSON.parse(result.stdout.trim().split('\n').pop());
+    assert.deepEqual(report.calls, { timeout: 1, interval: 3, immediate: 1, microtask: 1, async: 1 });
+    assert.deepEqual(report.lines.map(line => line.split(' ')[0]).sort(),
+      ['async', 'immediate', 'interval', 'microtask', 'timeout'], 'each label logs once however often it fails');
+    for (const line of report.lines) assert.match(line, /callback failed: database is locked$/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a label that keeps failing logs again after the window with the suppressed count', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 0 });
+  const read = lockedDatabase(t);
+  const lines = [];
+  const logger = line => lines.push(line);
+  for (let index = 0; index < 3; index += 1) scheduleMicrotask('probe', read, logger);
+  await flush();
+  assert.equal(lines.length, 1);
+  t.mock.timers.tick(REPORT_INTERVAL_MS - 1);
+  scheduleMicrotask('probe', read, logger);
+  await flush();
+  assert.equal(lines.length, 1, 'a failure inside the window stays suppressed');
+  t.mock.timers.tick(1);
+  scheduleMicrotask('probe', read, logger);
+  await flush();
+  assert.equal(lines.length, 2);
+  assert.match(lines[1], /database is locked \(3 more since the last report\)$/);
+});
+
+test('the pending handoff poll keeps polling after a database read fails', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { DiscordGateway } = require('../src/discord.js');
+  const read = lockedDatabase(t);
+  const lines = [];
+  let reads = 0;
+  const gateway = {
+    stopping: false,
+    started: true,
+    pendingHandoffRecoveryPollTimer: null,
+    logger: line => lines.push(line),
+    state: { listPendingOrdinaryHandoffChannels() { reads += 1; return read(); } },
+    scheduleDeferredHandoffRecovery() {},
+    schedulePendingHandoffRecoveryPoll: DiscordGateway.prototype.schedulePendingHandoffRecoveryPoll
+  };
+  gateway.schedulePendingHandoffRecoveryPoll();
+  t.mock.timers.tick(100);
+  t.mock.timers.tick(100);
+  assert.equal(reads, 2, 'a failed read must not end the poll');
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /^pending handoff recovery poll callback failed: database is locked$/);
+  gateway.stopping = true;
+  t.mock.timers.tick(100);
+  t.mock.timers.tick(100);
+  assert.equal(reads, 2, 'a stopping gateway does not re-arm the poll');
+});
