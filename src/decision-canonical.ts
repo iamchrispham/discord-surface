@@ -194,7 +194,7 @@ async function resolveOwnerPaths(
   }
   if (execution.exitCode !== 0) {
     const reason = processFailureReason('canonical path resolver', 'failed', execution);
-    const detail = redactedErrorLine(execution.stderr, [environment.HOME, os.homedir()]);
+    const detail = redactedErrorLine(execution.stderr);
     throw new CanonicalRouteError(detail ? `${reason}: ${detail}` : reason);
   }
 

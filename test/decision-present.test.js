@@ -119,7 +119,7 @@ for (const [shape, behaviour, reason] of [
 }
 
 function failingLookup(f, lookup) {
-  // A space in the home directory leaves part of it behind if only path-shaped text is redacted.
+  // A space in the home directory leaves part of it behind if a path is taken to end at whitespace.
   const home = path.join(f.dir, 'home sentinel');
   const executable = path.join(f.dir, 'failing-lookup.mjs');
   fs.writeFileSync(executable, `${lookup}\n`);
@@ -145,10 +145,12 @@ const lookupArgs = (f, canonical, signal) => ({ ...f, canonical, signal, token: 
 for (const [shape, lookup, output, reason] of [
   ['a resolver that throws',
     "export function resolveStateRoot(flags, env) { throw new Error(`no state root under ${env.HOME}/state in ${new URL(import.meta.url).pathname}`); }",
-    'at resolveStateRoot', 'canonical path resolver exited with status 1: Error: no state root under <path> in <path>'],
-  ['a resolver that throws with a quoted path containing a space',
-    "import { fileURLToPath } from 'node:url';\nexport function resolveStateRoot() { throw new Error(`ENOENT: open '${fileURLToPath(new URL('state dir/state.json', import.meta.url))}'`); }",
-    'dir/state.json', "canonical path resolver exited with status 1: Error: ENOENT: open '<path>'"],
+    'at resolveStateRoot', 'canonical path resolver exited with status 1: Error: no state root under <path>'],
+  ['a resolver that throws with a quoted path holding a space and another quote',
+    "import { fileURLToPath } from 'node:url';\nexport function resolveStateRoot() { throw new Error(`ENOENT: open \"${fileURLToPath(new URL(\"it's state dir/state.json\", import.meta.url))}\"`); }",
+    'dir/state.json', 'canonical path resolver exited with status 1: Error: ENOENT: open "<path>'],
+  ['a resolver that throws with a backslash path', "export function resolveStateRoot() { throw new Error('cannot open C:\\\\Users\\\\Customer Acme\\\\state.json'); }",
+    'Customer Acme', 'canonical path resolver exited with status 1: Error: cannot open C:<path>'],
   ['a resolver that throws a long error', "export function resolveStateRoot() { throw new Error('x'.repeat(500)); }",
     'x'.repeat(151), `canonical path resolver exited with status 1: Error: ${'x'.repeat(150)}...`],
   ['a resolver that writes no error line and exits', "process.stderr.write(`RAW-OUTPUT ${process.env.HOME}\\n`); process.exit(1);",
