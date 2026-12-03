@@ -13,8 +13,9 @@ function errorMessage(error) {
   try { return String(error?.message ?? error); } catch { return 'unreadable error'; }
 }
 
+// node:sqlite gives every error the same code, so its SQLite result code is what tells a lock from a missing table.
 function errorKind(error) {
-  try { return String(error?.code ?? error?.name ?? ''); } catch { return ''; }
+  try { return `${error?.code ?? error?.name ?? ''}:${error?.errcode ?? ''}`; } catch { return ''; }
 }
 
 // shortcut: a suppressed count prints only with the next failure after the window; add a flush timer if counts must never be lost.

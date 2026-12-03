@@ -222,6 +222,9 @@ function createOwnerAdmission({ state, compareDiscordIds }) {
     return released;
   }
 
+  // One failed read must not leave the later entries unsettled or end the shutdown.
+  const cancelQueuedOnStop = guardListener('queued owner work abort', cancelQueuedEntry);
+
   function cancelQueuedEntry(entry) {
     if (entry.started || entry.cancelled) return;
     entry.cancelled = true;
@@ -395,7 +398,7 @@ function createOwnerAdmission({ state, compareDiscordIds }) {
 
   function abortNativeWork() {
     for (const entry of nativeWork.values()) entry.controller?.abort();
-    for (const entry of queuedNativeWork.values()) cancelQueuedEntry(entry);
+    for (const entry of queuedNativeWork.values()) cancelQueuedOnStop(entry);
     ownerQueues.clear();
   }
 

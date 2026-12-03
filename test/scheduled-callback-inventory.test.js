@@ -105,6 +105,8 @@ const GUARD = 'guardListener';
 
 // Listeners registered outside the owner's guard, keyed `event:listener`, each unable to reach a synchronous database call.
 // A new listener is built with guardListener from src/scheduled-callback.js, or adds an entry here saying why it cannot.
+// Seen: the REGISTRARS methods, addAbortListener and `.on<event> =`. Not seen (issue 394): a callback passed to
+// http.createServer, socket.setTimeout or emitter.on.call.
 const UNGUARDED_LISTENERS = {
   'src/acknowledgment/delivery.ts': [['abort:finish'], 'backoff sleep only resolves'],
   'src/acknowledgment/watch.ts': [['error:inline'], 'logs and re-arms the watch'],
@@ -165,6 +167,7 @@ function declaredByGuard(identifier) {
 function registrarName(callee) {
   if (ts.isPropertyAccessExpression(callee)) return callee.name.text;
   if (ts.isElementAccessExpression(callee) && ts.isStringLiteralLike(callee.argumentExpression)) return callee.argumentExpression.text;
+  if (ts.isIdentifier(callee)) return callee.text;
   return null;
 }
 
@@ -177,7 +180,9 @@ function unguardedListeners(file) {
     if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isPropertyAccessExpression(node.left)) {
       if (isGuardCall(node.right)) guardedProperties.add(node.left.getText());
       if (/^on[a-z]+$/.test(node.left.name.text)) registrations.push({ node, event: `=${node.left.name.text}`, listener: node.right });
-    } else if (ts.isCallExpression(node) && REGISTRARS.has(registrarName(node.expression))) {
+    } else if (ts.isCallExpression(node) && registrarName(node.expression) === 'addAbortListener') {
+      registrations.push({ node, event: 'abort', listener: node.arguments[1] });
+    } else if (ts.isCallExpression(node) && !ts.isIdentifier(node.expression) && REGISTRARS.has(registrarName(node.expression))) {
       const [event, listener] = node.arguments;
       registrations.push({ node, event: event && ts.isStringLiteralLike(event) ? event.text : event?.getText(), listener });
     }
@@ -209,7 +214,7 @@ test('every event listener registered in src is built by the owner guard or has 
     `listeners outside ${GUARD} changed. Build the listener with ${GUARD} from ${OWNER}, or add a ledger entry naming why it cannot reach the database.\n${sites.join('\n')}`);
 });
 
-test('the listener inventory tells a guarded listener from a bare one in any spelling', () => {
+test('the listener inventory tells a guarded listener from a bare one for each spelling it covers', () => {
   const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'listener-inventory-'));
   try {
     const probe = path.join(dir, 'probe.js');
@@ -224,11 +229,69 @@ test('the listener inventory tells a guarded listener from a bare one in any spe
       "client.on('b', this.bound);",
       "client.on('c', this.other);",
       'signal.onabort = () => {};',
-      "process.prependListener('SIGINT', () => {});"
+      "process.prependListener('SIGINT', () => {});",
+      "require('node:events').addAbortListener(signal, () => state.getMessage('1'));",
+      "events.addAbortListener(signal, guardListener('a', () => {}));",
+      'addAbortListener(signal, onAbort);',
+      'on(emitter, onAbort);'
     ].join('\n'));
     const found = unguardedListeners(probe).map(({ site, key }) => `${site.split(':').pop()} ${key}`);
-    assert.deepEqual(found, ['3 abort:guarded', '4 x:guarded', '6 z:inline', '9 c:this.other', '10 =onabort:inline', '11 SIGINT:inline']);
+    assert.deepEqual(found, ['3 abort:guarded', '4 x:guarded', '6 z:inline', '9 c:this.other', '10 =onabort:inline', '11 SIGINT:inline',
+      '12 abort:inline', '14 abort:onAbort']);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+const GUARDED_CALLS = new Set([GUARD, 'scheduleTimeout', 'scheduleInterval', 'scheduleImmediate', 'scheduleMicrotask']);
+const HANDOFF = 'hands stranded work to src/discord/recovery-handoff.js';
+
+// A caught failure no longer restarts the process, so the recovery a restart ran no longer comes on its own.
+// Each guarded callback, by label, either hands the durable work it can strand to the recovery hand-off or says why it strands none.
+const GUARDED_SITES = {
+  'Discord interaction': 'reads no database before its async work, which catches its own errors',
+  'Discord message': `${HANDOFF}: the channel is caught up from history`,
+  'Discord recovery deadline': 'only the deadline callback can throw, and the reply settle it calls hands off',
+  'Discord resume': 'reads no database before its async recovery, which catches its own errors',
+  'Discord shard disconnect': 'the reconnect that follows recovers every binding',
+  'Discord shard ready': 'reads no database before its async recovery, which catches its own errors',
+  'Discord shard reconnecting': 'the reconnect that follows recovers every binding',
+  'courier pickup deadline': 'catches its own database call',
+  'deferred handoff recovery': 'reads no database before its caught async work, and the pending handoff poll requeues',
+  'intake boundary retry': `${HANDOFF}: the retry is scheduled again`,
+  'legacy parent reconciliation': `${HANDOFF}: the queued channels stay queued until the read succeeds`,
+  'live attachment gap recovery': `${HANDOFF}: the gap recovery runs again`,
+  'live checkpoint retry': 'its catch schedules the retry again',
+  'monitor dedupe cleanup': 'prunes an in-memory map, and the next interval retries',
+  'pending handoff recovery poll': 'schedules the next poll before it reads',
+  'queued owner work abort': 'settles the entry, and the message stays a candidate for the next reconciliation',
+  'recovery hand-off': 'logs each failed task and queues it again',
+  'reply delivery abort': `${HANDOFF}: the reply is settled the way a restart settles it`,
+  'reply reconciliation retry': `${HANDOFF}: the batch stays queued until its reads succeed`,
+  'transport recovery deadline': 'settles unavailable in finally, the same result as any expired deadline'
+};
+
+function guardedLabels(file) {
+  const kind = file.endsWith('.ts') ? ts.ScriptKind.TS : ts.ScriptKind.JS;
+  const source = ts.createSourceFile(file, fs.readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true, kind);
+  const labels = [];
+  const visit = node => {
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && GUARDED_CALLS.has(node.expression.text)) {
+      const [label] = node.arguments;
+      labels.push(label && ts.isStringLiteralLike(label) ? label.text : `<label at ${path.relative(ROOT, file)}:${source.getLineAndCharacterOfPosition(node.getStart()).line + 1}>`);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return labels;
+}
+
+test('every guarded callback in src hands off the work it can strand or says why it strands none', () => {
+  const labels = new Set();
+  for (const file of sourceFiles(SRC)) {
+    if (path.relative(ROOT, file) === OWNER) continue;
+    for (const label of guardedLabels(file)) labels.add(label);
+  }
+  assert.deepEqual([...labels].sort(), Object.keys(GUARDED_SITES).sort(),
+    'guarded callbacks changed. Give each a literal label and a GUARDED_SITES entry: the hand-off it uses, or why its failure strands no durable work.');
 });

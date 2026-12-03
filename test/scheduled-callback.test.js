@@ -140,6 +140,24 @@ test('a different kind of failure under the same label is not hidden by the wind
   assert.match(lines[1], /^probe callback failed: Cannot read properties of null/);
 });
 
+test('a different SQLite failure under the same label is not hidden by a lock error', t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 0 });
+  const read = lockedDatabase(t);
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const lines = [];
+  const logger = line => lines.push(line);
+  const locked = guardListener('probe', read, logger);
+  const missing = guardListener('probe', () => db.prepare('SELECT x FROM missing').all(), logger);
+  locked();
+  missing();
+  locked();
+  missing();
+  assert.equal(lines.length, 2);
+  assert.match(lines[0], /^probe callback failed: database is locked$/);
+  assert.match(lines[1], /^probe callback failed: no such table: missing$/);
+});
+
 test('a label that keeps failing logs again after the window with the suppressed count', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: 0 });
   const read = lockedDatabase(t);

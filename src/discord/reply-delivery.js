@@ -1,4 +1,4 @@
-function createReplyDelivery({ state, sendReply, prepareReply, ACK_WAITING, MESSAGE_STATES, classifyReplyError }) {
+function createReplyDelivery({ state, sendReply, prepareReply, ACK_WAITING, MESSAGE_STATES, classifyReplyError, onUnrecordedReply }) {
   async function deliverReply(message, result, signal) {
     if (result.message?.state !== 'reply_ready') return result;
     if (prepareReply) {
@@ -17,6 +17,15 @@ function createReplyDelivery({ state, sendReply, prepareReply, ACK_WAITING, MESS
       return { ...result, message: state.getMessage(result.message.id), error };
     }
     if (ready.sent) return { ...result, message: ready.message };
+    try {
+      return await sendParts(message, result, ready, signal);
+    } catch (error) {
+      // A write that records the outcome failed, so the row stays replying and holds the owner's later messages.
+      onUnrecordedReply?.(ready.message.id);
+      throw error;
+    }
+  }
+  async function sendParts(message, result, ready, signal) {
     const parts = ready.message.replyParts?.length ? ready.message.replyParts : [{ index: 0, content: ready.message.replyText, nonce: ready.message.replyNonce, state: 'sending' }];
     for (const part of parts) {
       if (part.state === 'sent') continue;

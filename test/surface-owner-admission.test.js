@@ -269,3 +269,35 @@ test('a queued owner entry whose abort read fails still resolves stopped and kee
   assert.deepEqual(settled, { status: 'stopped', message: null }, 'the queued caller must see a result, not hang');
   assert.match(written.join(''), /queued owner work abort callback failed: database is locked/);
 });
+
+test('shutdown settles every queued owner entry when the database read fails', async t => {
+  const { createOwnerAdmission } = require('../src/discord/owner-admission');
+  const message = id => ({ id, provider: 'codex', nativeId: CODEX_ID, channelId: 'channel-1', state: MESSAGE_STATES.ACCEPTED, createdAt: `2026-12-03T00:00:0${id}Z` });
+  const messages = new Map(['1', '2', '3'].map(id => [id, message(id)]));
+  let locked = false;
+  const state = {
+    getMessage(id) {
+      if (locked) throw Object.assign(new Error('database is locked'), { code: 'ERR_SQLITE_ERROR', errcode: 5 });
+      return messages.get(id) || null;
+    },
+    getMessageRowId: id => Number(id),
+    listMessagesInStates: () => [],
+    getMessageRoute: () => ({ ready: true }),
+    getBinding: () => null,
+    hasNativeAcknowledgment: () => false
+  };
+  const admission = createOwnerAdmission({ state, compareDiscordIds: (left, right) => Number(left) - Number(right) });
+  admission.enqueueOwnerWork(messages.get('1'), null, () => new Promise(() => {}));
+  const results = {};
+  for (const id of ['2', '3']) {
+    admission.enqueueOwnerWork(messages.get(id), null, () => assert.fail('a cancelled entry must not start'))
+      .then(result => { results[id] = result.status; });
+  }
+  t.mock.method(process.stderr, 'write', () => true);
+  locked = true;
+  let thrown = null;
+  try { admission.abortNativeWork(); } catch (error) { thrown = error.message; }
+  locked = false;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual({ thrown, results }, { thrown: null, results: { 2: 'stopped', 3: 'stopped' } });
+});
