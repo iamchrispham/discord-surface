@@ -39,6 +39,7 @@ function stringValue(value, label) {
 
 function fixtureSource() {
   return [
+    "import { execFileSync } from 'node:child_process';",
     "import * as fs from 'node:fs';",
     "import * as os from 'node:os';",
     "import * as path from 'node:path';",
@@ -73,6 +74,11 @@ function fixtureSource() {
     'if (directInvocation) {',
     '  const pidFile = process.env.FIXTURE_PID_FILE;',
     '  if (pidFile) publishFixtureFile(pidFile, String(process.pid));',
+    '  const argvFile = process.env.FIXTURE_ARGV_FILE;',
+    '  if (argvFile) {',
+    "    const commandLine = execFileSync('ps', ['-ww', '-o', 'command=', '-p', String(process.pid)], { encoding: 'utf8' });",
+    '    publishFixtureFile(argvFile, JSON.stringify({ commandLine, parsed: process.argv.slice(2) }));',
+    '  }',
     "  if (process.env.CANONICAL_FIXTURE_MODE === 'cancel') {",
     '    setTimeout(() => {',
     "      process.stdout.write(JSON.stringify({ ok: false, error: { code: 'FIXTURE_DEADLINE' } }));",
@@ -231,7 +237,9 @@ test('registers, settles, and reads through the selected route despite changed a
       'question_generation',
     );
     assert.ok(fs.existsSync(route.paths.questionDir));
-    assert.ok(fs.readdirSync(route.paths.questionDir).length > 0);
+    const stored = JSON.parse(fs.readFileSync(path.join(route.paths.questionDir, `${qid}.json`), 'utf8'));
+    assert.equal(stored.text, 'Promote this exact head?');
+    assert.deepEqual(stored.answers, ['promote', 'hold']);
     assert.equal(fs.existsSync(path.join(changedProducerRoot, 'questions')), false);
     assert.equal(fs.existsSync(path.join(changedStateRoot, 'ack-claims')), false);
 
@@ -302,6 +310,64 @@ test('registers, settles, and reads through the selected route despite changed a
     removeDirectory(changedProducerRoot);
     removeDirectory(changedStateRoot);
   }
+});
+
+test('keeps question and menu text off the canonical child command line', async () => {
+  const fixture = temporaryFixture('argv-fixture');
+  const stateRoot = temporaryDirectory('argv-fixture-state');
+  const producerRoot = temporaryDirectory('argv-fixture-producer');
+  const argvFile = path.join(fixture.directory, 'argv.json');
+  const environment = {
+    ...rootsRemovedFromEnvironment(),
+    TELEGRAM_ROOT: producerRoot,
+    FIXTURE_ARGV_FILE: argvFile,
+  };
+  const question = 'Private question 7f3c: ship the unreleased pricing page?';
+  const menu = ['private-label-9d2e', 'hold'];
+  try {
+    const route = await resolveCanonicalRoute({
+      executable: fixture.executable,
+      stateRoot,
+      environment,
+    });
+    const result = await runCanonicalOperation(
+      route,
+      CANONICAL_OPERATIONS.REGISTER,
+      {
+        namespace: 'discord-p2',
+        requestId: 'argv-exposure',
+        target: 'run:p2-canonical-child',
+        head: '-',
+        question,
+        menu,
+      },
+      { environment },
+    );
+
+    assert.equal(result.status, CANONICAL_RUN_STATUSES.COMPLETE);
+    assert.equal(result.payload?.operation, CANONICAL_OPERATIONS.REGISTER);
+    const seen = JSON.parse(fs.readFileSync(argvFile, 'utf8'));
+    assert.ok(seen.commandLine.includes(path.basename(fixture.executable)), 'the process table read must name the child');
+    assert.equal(seen.commandLine.includes('7f3c'), false, 'question text must not be a command-line argument');
+    assert.equal(seen.commandLine.includes('9d2e'), false, 'menu text must not be a command-line argument');
+    assert.equal(seen.parsed[0], CANONICAL_OPERATIONS.REGISTER);
+    assert.equal(seen.parsed[seen.parsed.indexOf('--question') + 1], question);
+    assert.equal(seen.parsed[seen.parsed.indexOf('--menu') + 1], JSON.stringify(menu));
+    assert.deepEqual(seen.parsed.slice(-2), ['--state-root', route.replay.stateRoot]);
+  } finally {
+    removeDirectory(fixture.directory);
+    removeDirectory(stateRoot);
+    removeDirectory(producerRoot);
+  }
+});
+
+test('reports the exit status of a child that exits without reading its input', async () => {
+  const { executeFile } = require(path.resolve(__dirname, '../dist/decision-canonical/process.js'));
+  // Larger than a pipe buffer, so the write is still pending when the child closes its end.
+  const execution = await executeFile('/bin/sh', ['-c', 'exit 3'], process.env, undefined, 4096, 'x'.repeat(1024 * 1024));
+
+  assert.equal(execution.exitCode, 3);
+  assert.equal(execution.signal, null);
 });
 
 test('reports cancellation as unknown and does not claim a write', async () => {
