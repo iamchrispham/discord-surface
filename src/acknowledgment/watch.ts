@@ -38,8 +38,12 @@ export function watchAcknowledgments({ state, send, deliver = createAcknowledgme
       .catch(error => logger(`native acknowledgment resume failed: ${String(property(error, 'message'))}`))
       .finally(() => {
         if (closed || !state.db) return;
-        const detail = latestAcknowledgmentOutcome(state, messageId);
-        if (isRecord(detail) && (detail.outcome !== ACK_OUTCOMES.UNKNOWN || detail.terminal)) notified.delete(messageId);
+        try {
+          const detail = latestAcknowledgmentOutcome(state, messageId);
+          if (isRecord(detail) && (detail.outcome !== ACK_OUTCOMES.UNKNOWN || detail.terminal)) notified.delete(messageId);
+        } catch (error: unknown) {
+          logger(`native acknowledgment resume failed: ${String(property(error, 'message'))}`);
+        }
       });
   }
 
@@ -128,6 +132,7 @@ export function watchAcknowledgments({ state, send, deliver = createAcknowledgme
   async function drain(): Promise<void> {
     if (closed) return;
     if (running) { dirty = true; return running; }
+    let failed = false;
     running = (async () => {
       const now = Date.now();
       const pending = receiptCursor === null ? initialPending(now) : incrementalPending(now);
@@ -139,20 +144,21 @@ export function watchAcknowledgments({ state, send, deliver = createAcknowledgme
         if (isRecord(detail) && (detail.outcome !== ACK_OUTCOMES.UNKNOWN || detail.terminal)) notified.delete(id);
         rememberRetryAt(id);
       }
+      if (receiptCursor !== null && latestReceiptId(state) > receiptCursor) dirty = true;
     })().then(() => {
       if (drainFailures > 0 && !closed) logger(`native acknowledgment drain recovered after ${drainFailures} failed attempts`);
       drainFailures = 0;
       backoffUntil = 0;
     }, error => {
+      failed = true;
       drainFailures += 1;
       backoffUntil = Date.now() + Math.min(rearmMs * 2 ** (drainFailures - 1), 60000);
-      logger(`native acknowledgment drain failed: ${error.message}`);
+      logger(`native acknowledgment drain failed: ${String(property(error, 'message'))}`);
     });
     try { await running; }
     finally {
       running = null;
-      if (receiptCursor !== null && latestReceiptId(state) > receiptCursor) dirty = true;
-      if (dirty) { dirty = false; schedule(); }
+      if (dirty || failed) { dirty = false; schedule(); }
       else {
         const retryAt = nextRetryAt();
         if (retryAt !== null) schedule(Math.max(0, retryAt - Date.now()));

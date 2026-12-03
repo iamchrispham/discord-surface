@@ -187,3 +187,29 @@ test('checkpoint facade preserves receiver, arguments and outcomes', async () =>
     else delete require.cache[gatewayPath];
   }
 });
+
+test('a database failure while a checkpoint settles is logged instead of left as an unhandled rejection', async t => {
+  const { createLiveCheckpointHandlers } = require(ownerPath);
+  const unhandled = [];
+  const onUnhandled = error => unhandled.push(error);
+  process.on('unhandledRejection', onUnhandled);
+  t.after(() => process.off('unhandledRejection', onUnhandled));
+  const lines = [];
+  const gateway = {
+    ...createLiveCheckpointHandlers({ LIVE_CHECKPOINT_RETRY_INITIAL_DELAY_MS: 1, LIVE_CHECKPOINT_RETRY_MAX_DELAY_MS: 1 }),
+    stopping: false,
+    recoveryPromise: null,
+    liveCheckpointPromise: null,
+    lifecycleEpoch: 1,
+    liveCheckpointThreshold: 1,
+    liveIntakeCounts: new Map([['channel-1', 5]]),
+    logger: line => lines.push(line),
+    checkpointHealthyIntake: async () => new Set(),
+    state: { getMessageRoute() { throw new Error('database is locked'); } }
+  };
+  gateway.beginLiveCheckpoint(new Map());
+  for (let turn = 0; turn < 3; turn += 1) await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(unhandled, []);
+  assert.deepEqual(lines, ['Discord live intake checkpoint failed: database is locked']);
+  assert.equal(gateway.liveCheckpointPromise, null);
+});
