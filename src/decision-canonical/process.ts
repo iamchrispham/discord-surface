@@ -1,5 +1,19 @@
 import { execFile } from 'node:child_process';
-import type { CanonicalProcessError, ProcessExecution } from './contracts';
+import { CANONICAL_ERROR_CODES, type CanonicalProcessError, type ProcessExecution } from './contracts';
+
+const PRINTABLE_ERROR_CODES = new Set<unknown>(Object.values(CANONICAL_ERROR_CODES));
+
+export function processFailureReason(
+  operation: string,
+  status: string,
+  { exitCode, signal, error }: Pick<ProcessExecution, 'exitCode' | 'signal' | 'error'>,
+): string {
+  // Other process errors may be Node's "Command failed: <command line>", which carries the arguments, paths and stderr.
+  if (error && PRINTABLE_ERROR_CODES.has(error.code)) return error.message;
+  if (signal) return `${operation} ended by signal ${signal}`;
+  if (exitCode !== null) return `${operation} exited with status ${exitCode}`;
+  return error?.code ? `${operation} ${status}: ${error.code}` : `${operation} ${status}`;
+}
 
 export function processError(error: unknown): CanonicalProcessError | null {
   if (!error) {

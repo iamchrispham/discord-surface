@@ -118,6 +118,29 @@ for (const [shape, behaviour, reason] of [
   });
 }
 
+for (const [shape, lookup, output, reason] of [
+  ['a failed exit', "export function resolveStateRoot() { throw new Error('lookup-stderr-sentinel'); }", 'lookup-stderr-sentinel', /\bstatus 1\b/],
+  ['output that is not JSON', "export function resolveStateRoot() { process.stdout.write('STDOUT'); }\nexport const canonicalPathsFor = () => ({});",
+    'STDOUT', /\bJSON\b/]
+]) {
+  test(`state root lookup with ${shape} reports a short reason without the command, script, home directory or output`, { timeout: 15000 }, async t => {
+    const f = fixture(t);
+    const home = path.join(f.dir, 'home-sentinel');
+    const executable = path.join(f.dir, 'failing-lookup.mjs');
+    fs.writeFileSync(executable, `${lookup}\n`);
+    const canonical = { ...f.canonical, executable, environment: { ...f.canonical.environment, HOME: home } };
+    await assert.rejects(presentDecision({ ...f, canonical, token: 'fixture-token', authorizeOrdinary: async () => {},
+      fetchImpl: async () => assert.fail('a failed lookup must not post') }), error => {
+      for (const leak of [process.execPath, '--input-type=module', 'pathToFileURL', home, output]) {
+        assert.equal(error.message.includes(leak), false, `failed lookup message carries ${leak}`);
+      }
+      assert.match(error.message, reason);
+      assert.ok(error.message.length <= 80, `failed lookup message is ${error.message.length} characters`);
+      return true;
+    });
+  });
+}
+
 test('ambiguous send remains unknown across a repeat and authority failure sends nothing', { timeout: 15000 }, async t => {
   const f = fixture(t);
   let calls = 0;
