@@ -157,6 +157,12 @@ export interface ClaudeChannelOptionsBase {
   beforeTransportClose?: (() => void | Promise<void>) | null;
   onTransportClose?: (() => void) | null;
   logger?: (message: string) => void;
+  startupScheduler?: ClaudeStartupScheduler;
+}
+
+export interface ClaudeStartupScheduler {
+  schedule: (callback: () => void, delayMs: number) => unknown;
+  cancel: (handle: unknown) => void;
 }
 
 export type ClaudeMcpInput<TProvidedMcp> =
