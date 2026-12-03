@@ -52,6 +52,7 @@ flowchart TB
   sessions ~~~ mcp
   codex -.->|"2: transcript read by the Gateway, same reply check"| gateway
   cli -->|"2: reply must match the message ID, session UUID and generation"| store
+  listener -->|"2: claude-channel reply tool, same reply check"| store
   store -->|"2: saved reply"| gateway
   gateway -->|"2: reply, rechecked against the current binding"| discord
   cli -->|"2, 3a, 4a: post, question or signed request for an active binding's session UUID and generation"| discord
@@ -81,7 +82,7 @@ The main local commands take these values:
 | `ordinary-post`, `ordinary-claude-post` | Channel ID, session UUID and generation | The caller's own session identity must match that binding. |
 | `decision-present` | A request file naming the channel, session UUID and generation | On an ordinary binding, the caller's own session identity must match. |
 | `agent-address` | Channel ID, session UUID and generation | Returns that binding's address, signed with a key from the bot token. On an ordinary binding, the caller's own session identity must match. |
-| `agent-send` | Session UUID, generation, and for a request the signed address of the recipient | The address signature must verify. A result follows the recorded request. On an ordinary binding, the caller's own session identity must match. |
+| `agent-send` | Channel ID, session UUID, generation, and for a request the signed address of the recipient | The address signature must verify. A result follows the recorded request. On an ordinary binding, the caller's own session identity must match. |
 | `mcp` tools | No identity in the call | The caller's own session identity must map to exactly one active binding. |
 
 The diagram does not show these limits:
@@ -89,8 +90,16 @@ The diagram does not show these limits:
 - Local callers are not authenticated beyond the OS user. A session UUID and generation are
   not secrets. `native-reply` and `claude-reply` on any binding, and `post`, `claude-post`,
   `decision-present`, `agent-address` and `agent-send` on a conductor binding, accept any caller
-  that can open the state directory and name a matching session UUID and generation. The owner-only state directory and secret file keep other OS
-  users out. They do not separate processes that run as the same user.
+  that can open the state directory and name a matching session UUID and generation. The
+  owner-only modes on the state directory and secret file stop other OS users from opening
+  them. They do not separate processes that run as the same user, and they do not hide the
+  message text described below from other users.
+- "Owner-only" means the group and other permission bits are clear. The adapter does not check
+  access control lists, so an ACL entry that grants another user read access passes the check.
+- Message text and decision question text reach child processes as command-line arguments:
+  each instruction prompt to `codex queue`, and each question to the decision question
+  service. While those processes run, other local accounts can read the arguments with `ps`.
+  On a host shared with other users, treat instructions and questions as visible to them.
 - A caller's own session identity is not a signed credential. For Codex it comes from the calling
   process's `CODEX_SESSION_ID` and `CODEX_THREAD_ID` environment. For Claude Code it comes from
   the local caller-identity integration described under the Claude binding below.
@@ -104,9 +113,10 @@ The diagram does not show these limits:
 - `codex queue` reaches the session with Codex's own access. The adapter adds no credential to
   that call.
 - The diagram shows the default Codex route. When `start` selects a courier route, the Gateway
-  queues Codex instructions for that route's channel to the registered courier session instead,
-  and that session's native hook runs the courier guard before forwarding them. See [Gateway and courier
-  routes](docs/runtime-reference.md#gateway-and-courier-routes).
+  queues Codex instructions for that route's channel to the registered courier session instead.
+  The package does not install the courier session's native hook. The operator must configure
+  that hook to run the courier guard. Without it, forwarding has no guard. See [Gateway and
+  courier routes](docs/runtime-reference.md#gateway-and-courier-routes).
 - The decision question service is an external command. The adapter trusts the question
   identity, answer keys and settled answer that it returns.
 - The adapter creates the state directory with mode 0700 and resets it to 0700 when it opens the
@@ -147,7 +157,7 @@ Developer Portal. The client requests `Guilds`, `GuildMessages`, and `MessageCon
 Configuration needs the guild ID, the operator's user ID and the path to the secret file. Provider
 category IDs are optional. `provision` and `handoff` use them, or take `--category-id` instead.
 Keep the state directory private and the bot's `DISCORD_TOKEN` in an owner-only dotenv file. Every
-command that reads the token refuses the file if its group or others have any access. The
+command that reads the token refuses the file if any group or other permission bit is set. The
 [configuration example](INSTALL.md#configure-on-a-compatible-host) shows the exact command.
 
 Examples below use a built source checkout. For an installed package, replace `src/cli.js` with
@@ -206,7 +216,8 @@ node src/cli.js ordinary-claude-bind \
 This requires the local caller-identity integration at
 `~/.claude/hooks/session-chat-binding.mjs`, which the package does not install. The transcript
 must belong to the caller. Choose a short absolute socket path in a directory you own. The
-listener refuses a directory that its group or others can access, and sets the socket to 0600.
+listener refuses a directory you do not own or that has any group or other permission bit set,
+and sets the socket to 0600.
 The command verifies that identity and cannot select a different session.
 
 After binding, use the returned native ID and endpoint to start `claude-monitor` through that
