@@ -54,7 +54,15 @@ export function machineTagMatches(state: TownHallJournalStateStore): boolean {
   return stored !== null && stored === currentTag(state);
 }
 
-// Runs inside the caller's transaction; the first broadcast a store creates records the tag.
+// A store records its machine when it is opened, and a tag already present is never replaced.
+export function recordMachineTag(state: TownHallJournalStateStore): void {
+  if (storedTag(state) !== null) return;
+  const current = currentTag(state);
+  if (current === null) return;
+  state.db.prepare('INSERT OR IGNORE INTO meta(key, value) VALUES(?, ?)').run(TAG_KEY, current);
+}
+
+// Runs inside the caller's transaction; records the tag only when the open could not.
 export function adoptMachineTag(deps: TownHallJournalDependencies, state: TownHallJournalStateStore): void {
   const current = currentTag(state);
   if (current === null) throw new deps.BindingError(UNREADABLE_MESSAGE);

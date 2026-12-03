@@ -148,7 +148,6 @@ test('sender refuses a recipient that only the other store binds', t => {
 
   expectRefusal(() => sender.state.createTownHallBroadcast(input), 'town-hall recipient is not bound on this machine');
   assert.deepEqual(journalRows(sender.state), []);
-  assert.equal(storedTag(sender.state), null);
 
   const created = other.state.createTownHallBroadcast(input);
   assert.equal(created.created, true);
@@ -164,7 +163,6 @@ test('sender refuses a source that only the other store binds', t => {
 
   expectRefusal(() => sender.state.createTownHallBroadcast(input), 'town-hall source is not bound on this machine');
   assert.deepEqual(journalRows(sender.state), []);
-  assert.equal(storedTag(sender.state), null);
 });
 
 test('sender refuses a recipient binding that is not ready or no longer active', t => {
@@ -256,7 +254,7 @@ test('receiver with no local journal writes nothing and submits nothing', t => {
   const destination = bindTarget(receiver);
   assert.deepEqual(destination, senderDestination);
   const { broadcast } = sender.state.createTownHallBroadcast(broadcastInput(source, senderDestination));
-  receiver.state.db.prepare('INSERT INTO meta(key, value) VALUES(?, ?)').run(TAG_KEY, storedTag(sender.state));
+  assert.equal(storedTag(receiver.state), storedTag(sender.state));
 
   const event = childEvent('1001', destination, childFor(broadcast.plan, broadcast.journalKey));
   assertRefusedChild(receiver.state, event, TOWN_HALL_CHILD_REFUSALS.JOURNAL_MISSING, []);
@@ -320,15 +318,42 @@ test('machine tag refuses creation and intake when the stubbed id reader changes
   assert.equal(store.state.acceptDiscordMessage(childEvent('1003', destination, child), { agentToken: TOKEN }).accepted, true);
 });
 
-test('a store with no machine tag refuses town-hall intake', t => {
+test('a store opened without a readable machine id refuses town-hall intake', t => {
   const sender = openStore(t, 'sender');
-  const receiver = openStore(t, 'receiver');
+  const receiver = openStore(t, 'receiver', null);
   const source = bindSource(sender);
   bindTarget(sender);
   bindSource(receiver);
   const destination = bindTarget(receiver);
   const { broadcast } = sender.state.createTownHallBroadcast(broadcastInput(source, destination));
   assert.equal(storedTag(receiver.state), null);
+  receiver.machineId = 'machine-a';
   assertRefusedChild(receiver.state, childEvent('1001', destination, childFor(broadcast.plan, broadcast.journalKey)),
     TOWN_HALL_CHILD_REFUSALS.MACHINE_MISMATCH, []);
+});
+
+test('a store records its machine at open, and a copy on another machine refuses', t => {
+  const store = openStore(t, 'original', 'machine-a');
+  const expectedTag = crypto.createHash('sha256').update(JSON.stringify([TAG_DOMAIN, 'machine-a'])).digest('hex');
+  assert.equal(storedTag(store.state), expectedTag);
+  const source = bindSource(store);
+  const destination = bindTarget(store);
+  const input = broadcastInput(source, destination);
+  const { broadcast } = store.state.createTownHallBroadcast(input);
+  const child = childFor(broadcast.plan, broadcast.journalKey);
+  store.state.close();
+
+  const copyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'town-hall-scope-copy-'));
+  t.after(() => fs.rmSync(copyDir, { recursive: true, force: true }));
+  const copyPath = path.join(copyDir, 'surface.sqlite');
+  fs.copyFileSync(path.join(store.dir, 'surface.sqlite'), copyPath);
+  const copy = new SurfaceState(copyPath, { machineIdReader: () => 'machine-b' });
+  t.after(() => { try { copy.close(); } catch {} });
+  assert.equal(storedTag(copy), expectedTag);
+  expectRefusal(() => copy.createTownHallBroadcast({ ...input, broadcastId: 'b2' }), 'town-hall store belongs to another machine');
+  const journalBefore = journalRows(copy);
+  assertRefusedChild(copy, childEvent('1001', destination, child), TOWN_HALL_CHILD_REFUSALS.MACHINE_MISMATCH, journalBefore);
+
+  store.state = new SurfaceState(path.join(store.dir, 'surface.sqlite'), { machineIdReader: () => 'machine-a' });
+  assert.equal(store.state.acceptDiscordMessage(childEvent('1002', destination, child), { agentToken: TOKEN }).accepted, true);
 });

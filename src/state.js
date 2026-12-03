@@ -88,6 +88,7 @@ const {
 const {
   createTownHallJournalHandlers,
   readOsMachineId,
+  recordMachineTag,
   TOWN_HALL_JOURNAL_RECEIPTS,
   TOWN_HALL_JOURNAL_STATES
 } = require('./state/town-hall-journal');
@@ -539,6 +540,10 @@ class SurfaceState {
     }
     this.dbPath = dbPath;
     this.readMachineId = typeof options.machineIdReader === 'function' ? options.machineIdReader : readOsMachineId;
+    if (!readOnly && !options.requireCurrentSchema) {
+      // A busy store or an unreadable id leaves the tag absent: town-hall intake refuses until the first broadcast records it.
+      try { recordMachineTag(this); } catch {}
+    }
     this.failNextIntakeFlag = Boolean(options.failNextIntake);
     this.interactionVocabulary = Object.freeze({
       acceptedMessageState: MESSAGE_STATES.ACCEPTED,

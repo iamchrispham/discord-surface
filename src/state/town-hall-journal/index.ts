@@ -1,7 +1,7 @@
 import type { TownHallBroadcastInput } from '../../peer/town-hall-plan';
 import type { TownHallChildPacket } from '../../town-hall-child';
 import { authorizeTownHallChild as authorizeChild } from './authorization';
-import { readOsMachineId } from './machine-tag';
+import { readOsMachineId, recordMachineTag } from './machine-tag';
 import {
   createTownHallBroadcast as createBroadcast,
   getTownHallBroadcast as getBroadcast,
@@ -37,7 +37,8 @@ export {
   TOWN_HALL_CHILD_REFUSALS,
   TOWN_HALL_JOURNAL_RECEIPTS,
   TOWN_HALL_JOURNAL_STATES,
-  readOsMachineId
+  readOsMachineId,
+  recordMachineTag
 };
 
 export * from './types';
