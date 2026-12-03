@@ -45,7 +45,7 @@ export {
   CanonicalOperationResult,
   CanonicalRouteError
 } from './decision-canonical/contracts';
-import { executeFile } from './decision-canonical/process';
+import { executeFile, processFailureReason } from './decision-canonical/process';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
@@ -138,10 +138,8 @@ function parseResolverPayload(stdout: string): ResolverPayload {
   let parsed: unknown;
   try {
     parsed = JSON.parse(stdout.trim());
-  } catch (error) {
-    throw new CanonicalRouteError(
-      `canonical path resolver returned invalid JSON: ${error instanceof Error ? error.message : String(error)}`,
-    );
+  } catch {
+    throw new CanonicalRouteError('canonical path resolver returned invalid JSON');
   }
 
   if (!parsed || typeof parsed !== 'object') {
@@ -181,9 +179,7 @@ async function resolveOwnerPaths(
     throw new CanonicalRouteError('canonical path resolver was cancelled');
   }
   if (execution.exitCode !== 0) {
-    throw new CanonicalRouteError(
-      `canonical path resolver failed: ${execution.error?.message ?? (execution.stderr.trim() || 'unknown error')}`,
-    );
+    throw new CanonicalRouteError(processFailureReason('canonical path resolver', 'failed', execution));
   }
 
   return parseResolverPayload(execution.stdout).paths;
