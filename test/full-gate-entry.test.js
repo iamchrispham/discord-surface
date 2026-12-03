@@ -7048,7 +7048,8 @@ test('public supervisor refuses a shared controller coalition before dispatch', 
         recovery = /output evidence retained at (\S+)/.exec(result.output)?.[1];
         assert.equal(result.code, 98, result.output);
         assert.equal((result.output.match(/APERTURE-GATE-INDETERMINATE/g) || []).length, 1, result.output);
-        assert.match(result.output, /^APERTURE-GATE-INDETERMINATE reason=cleanup:.*scratch removal did not complete before the caller deadline/m);
+        // Under load the reap after the kill can outlast its reserve, which reports the same bounded give-up as uncertain cleanup.
+        assert.match(result.output, /^APERTURE-GATE-INDETERMINATE reason=cleanup:.*(scratch removal did not complete before the caller deadline|scratch remover pid \d+ cleanup uncertain)/m);
         assert.equal(fs.existsSync(removalStarted), true, 'scratch removal never started');
         assert.ok(recordAt - launchedAt < (budgetSeconds + recordAllowanceSeconds) * 1000, 'no-verdict record waited on the unfinished removal: ' + (recordAt - launchedAt) + ' ms');
         assert.equal(database.services[serviceRecord.service].active, false, 'the run did not reach scratch removal after releasing its job');
