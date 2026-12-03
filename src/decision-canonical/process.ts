@@ -15,6 +15,19 @@ export function processFailureReason(
   return error?.code ? `${operation} ${status}: ${error.code}` : `${operation} ${status}`;
 }
 
+const ERROR_LINE = /^(?:[A-Z]\w*)?Error(?: \[[A-Z0-9_]+\])?: \S/;
+const PATH_START = /[\\/]/;
+const ERROR_LINE_LIMIT = 160;
+
+export function redactedErrorLine(stderr: string): string | null {
+  const line = stderr.split(/\r?\n/).find(candidate => ERROR_LINE.test(candidate));
+  if (!line) return null;
+  // Spaces and quotes inside a path hide where it ends, so nothing from the first slash on is printed.
+  const start = line.search(PATH_START);
+  const redacted = (start === -1 ? line : `${line.slice(0, start)}<path>`).replace(/[\u0000-\u001f\u007f-\u009f]/g, '');
+  return redacted.length > ERROR_LINE_LIMIT ? `${redacted.slice(0, ERROR_LINE_LIMIT - 3)}...` : redacted;
+}
+
 export function processError(error: unknown): CanonicalProcessError | null {
   if (!error) {
     return null;

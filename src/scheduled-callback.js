@@ -1,0 +1,59 @@
+'use strict';
+
+// A throw that escapes a timer or microtask exits the process, so every scheduled
+// callback that can reach the database runs behind this guard.
+const REPORT_INTERVAL_MS = 60_000;
+const reports = new WeakMap();
+
+function defaultLogger(line) {
+  process.stderr.write(`discord-surface: ${line}\n`);
+}
+
+function errorMessage(error) {
+  try { return String(error?.message ?? error); } catch { return 'unreadable error'; }
+}
+
+// shortcut: a suppressed count prints only with the next failure after the window; add a flush timer if counts must never be lost.
+function report(label, error, logger) {
+  let labels = reports.get(logger);
+  if (!labels) reports.set(logger, labels = new Map());
+  const now = Date.now();
+  const last = labels.get(label);
+  if (last && now - last.at < REPORT_INTERVAL_MS) {
+    last.suppressed += 1;
+    return;
+  }
+  labels.set(label, { at: now, suppressed: 0 });
+  const suppressed = last?.suppressed ? ` (${last.suppressed} more since the last report)` : '';
+  try { logger(`${label} callback failed: ${errorMessage(error)}${suppressed}`); } catch {}
+}
+
+function guard(label, callback, logger) {
+  const log = typeof logger === 'function' ? logger : defaultLogger;
+  return (...args) => {
+    try {
+      const result = callback(...args);
+      if (typeof result?.then === 'function') result.then(undefined, error => report(label, error, log));
+    } catch (error) {
+      report(label, error, log);
+    }
+  };
+}
+
+function scheduleTimeout(label, callback, delay, logger) {
+  return setTimeout(guard(label, callback, logger), delay);
+}
+
+function scheduleInterval(label, callback, delay, logger) {
+  return setInterval(guard(label, callback, logger), delay);
+}
+
+function scheduleImmediate(label, callback, logger) {
+  return setImmediate(guard(label, callback, logger));
+}
+
+function scheduleMicrotask(label, callback, logger) {
+  queueMicrotask(guard(label, callback, logger));
+}
+
+module.exports = { REPORT_INTERVAL_MS, scheduleImmediate, scheduleInterval, scheduleMicrotask, scheduleTimeout };

@@ -255,3 +255,49 @@ test('a database failure after a checkpoint pass resets its counts keeps the def
   assert.deepEqual(passes, [{ 'channel-2': 4 }, { 'channel-1': 5, 'channel-2': 4 }]);
   assert.deepEqual(Object.fromEntries(gateway.liveIntakeCounts), { 'channel-1': 0, 'channel-2': 0 });
 });
+
+test('a database failure when the checkpoint retry timer fires keeps the retry and the process running', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { createLiveCheckpointHandlers } = require(ownerPath);
+  const lines = [];
+  const passes = [];
+  let locked = true;
+  const gateway = {
+    ...createLiveCheckpointHandlers({ LIVE_CHECKPOINT_RETRY_INITIAL_DELAY_MS: 1000, LIVE_CHECKPOINT_RETRY_MAX_DELAY_MS: 30000 }),
+    stopping: false,
+    recoveryPromise: null,
+    liveCheckpointPromise: null,
+    liveCheckpointRetryTimer: null,
+    lifecycleEpoch: 1,
+    liveCheckpointThreshold: 3,
+    liveIntakeCounts: new Map(),
+    logger: line => lines.push(line),
+    isCurrentLifecycle: () => true,
+    isPreAdoptionRetryableThread: () => false,
+    checkpointHealthyIntake: async (_signal, _epoch, counts) => {
+      passes.push(Object.fromEntries(counts));
+      return new Set(counts.keys());
+    },
+    state: {
+      getMessageRoute() {
+        if (locked) throw Object.assign(new Error('database is locked'), { code: 'ERR_SQLITE_ERROR', errcode: 5 });
+        return { binding: { active: true } };
+      },
+      getThreadEnrollment: () => null
+    }
+  };
+  const settle = async () => { for (let turn = 0; turn < 5; turn += 1) await new Promise(resolve => setImmediate(resolve)); };
+  gateway.scheduleLiveCheckpointRetry(new Map([['channel-1', 5], ['channel-2', 4]]));
+  t.mock.timers.tick(1000);
+  await settle();
+  assert.deepEqual(lines, ['live checkpoint retry callback failed: database is locked']);
+  assert.ok(gateway.liveCheckpointRetryTimer, 'a failed read must re-arm the retry');
+  assert.deepEqual(Object.fromEntries(gateway.liveIntakeCounts), { 'channel-1': 5, 'channel-2': 4 });
+  assert.deepEqual(passes, []);
+
+  locked = false;
+  t.mock.timers.tick(2000);
+  await settle();
+  assert.deepEqual(passes, [{ 'channel-1': 5, 'channel-2': 4 }]);
+  assert.deepEqual(Object.fromEntries(gateway.liveIntakeCounts), { 'channel-1': 0, 'channel-2': 0 });
+});
