@@ -428,14 +428,17 @@ class DiscordGateway {
           return intake;
         }))
         .catch(async error => {
+          let gapRecorded = false;
           if (this.isAttachmentIntakeFailure(error)) {
             try {
               await this.recordLiveAttachmentGap(message, binding, error, controller.signal);
+              gapRecorded = true;
             } catch (recoveryError) {
               this.logger(`live attachment gap recovery failed: ${recoveryError.message}`);
             }
           }
           this.logger(`message handling failed: ${error.message}`);
+          if (!gapRecorded) this.recoveryHandoff.retry(`live intake ${message?.channelId}`, () => this.catchUpLiveIntake(message));
         })
         .finally(() => {
           this.controllers.delete(controller);
@@ -644,6 +647,7 @@ class DiscordGateway {
       [...(this.pendingLegacyParentRecoveryThreads?.get(channelId) || [])]);
     // Read before clearing, so a failed read leaves the channels queued for the hand-off.
     const messageIds = heldParentRequestIds(this.state, channelIds, affectedThreadIds);
+    const queuedThreads = new Map(channelIds.map(channelId => [channelId, this.pendingLegacyParentRecoveryThreads?.get(channelId)]));
     this.pendingLegacyParentRecoveryChannels?.clear();
     channelIds.forEach(channelId => this.pendingLegacyParentRecoveryThreads?.delete(channelId));
     if (!messageIds.length) return;
@@ -654,6 +658,14 @@ class DiscordGateway {
       messageIds
     }).catch(recoveryError => {
       this.logger(`legacy parent recovery after thread boundary failed: ${recoveryError.message}`);
+      // The pass started after the queue was cleared, so its channels go back for the hand-off to run again.
+      const pending = this.pendingLegacyParentRecoveryChannels ||= new Set();
+      const pendingThreads = this.pendingLegacyParentRecoveryThreads ||= new Map();
+      for (const [channelId, threads] of queuedThreads) {
+        pending.add(channelId);
+        if (threads) pendingThreads.set(channelId, new Set([...(pendingThreads.get(channelId) || []), ...threads]));
+      }
+      this.recoveryHandoff.retry('legacy parent reconciliation', () => this.reconcileLegacyParents());
     });
   }
 
@@ -1091,12 +1103,17 @@ class DiscordGateway {
         this.recoveryRetryScheduledChannels.delete(channelId);
         this.recoveryHandoff.attempt(`intake boundary retry ${channelId}`, () => {
           if (this.stopping || !this.isCurrentLifecycle(lifecycleEpoch) || nativeProofHeld()) return;
-          this.recoverTransport(reason, lifecycleEpoch, [channelId], retryDeadline).catch(error => {
-            this.logger(`Discord intake boundary retry failed: ${error.message}`);
-          });
+          recoverChannel(channelId, retryDeadline);
         }, () => scheduleRecoveryRetry(channelId, Date.now() + this.recoveryTimeoutMs));
       }, this.logger);
     };
+    // Transport recovery reports a pass that threw as a result, so its error goes to the hand-off to schedule the retry again.
+    const recoverChannel = (channelId, retryDeadline) => this.recoverTransport(reason, lifecycleEpoch, [channelId], retryDeadline)
+      .then(recovery => { if (recovery.error) throw recovery.error; })
+      .catch(error => {
+        this.logger(`Discord intake retry for ${channelId} failed: ${error.message}`);
+        this.recoveryHandoff.retry(`intake boundary retry ${channelId}`, () => scheduleRecoveryRetry(channelId, Date.now() + this.recoveryTimeoutMs));
+      });
     let failure = null;
     for (const binding of bindings) {
       if (signal.aborted || !this.isCurrentLifecycle(lifecycleEpoch)) return { ready: false, state: 'stopped' };
@@ -1184,9 +1201,7 @@ class DiscordGateway {
         const currentState = classifyReadiness(currentBinding, currentBoundary);
         if (currentState === READINESS.READY) continue;
         if (currentState === READINESS.PENDING && !this.stopping) {
-          this.recoverTransport(reason, lifecycleEpoch, [binding.channelId], deadline).catch(error => {
-            this.logger(`Discord intake readiness retry failed: ${error.message}`);
-          });
+          recoverChannel(binding.channelId, deadline);
         }
         failure ||= { ready: false, state: currentState || 'unavailable' };
         continue;

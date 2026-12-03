@@ -106,12 +106,7 @@ function createLiveAttachmentRecoveryHandlers({ recoveryKind, bindingIdentityMat
         return;
       }
       if (!childDelivery) {
-        let reconciled;
-        try { reconciled = this.state.reconcileIntake(binding.channelId, binding); }
-        catch (recoveryError) {
-          this.logger(`live attachment gap reconciliation failed: ${recoveryError.message}`);
-          return;
-        }
+        const reconciled = this.state.reconcileIntake(binding.channelId, binding);
         if (!reconciled) return;
         if (!reconciled.recovered_through_id) {
           let baseline;
@@ -123,18 +118,9 @@ function createLiveAttachmentRecoveryHandlers({ recoveryKind, bindingIdentityMat
           }
           if (!baseline) return;
         }
-      } else {
-        let reconciled;
-        try { reconciled = this.state.reconcileIntake(intakeChannelId, binding); }
-        catch (recoveryError) {
-          this.logger(`live attachment child gap reconciliation failed: ${recoveryError.message}`);
-          clearPending();
-          return;
-        }
-        if (!reconciled) {
-          clearPending();
-          return;
-        }
+      } else if (!this.state.reconcileIntake(intakeChannelId, binding)) {
+        clearPending();
+        return;
       }
       this.recoverTransport('live-attachment-gap', this.lifecycleEpoch, [intakeChannelId]).then(async recovery => {
         const recoveredRoute = childDelivery ? this.state.getMessageRoute(intakeChannelId) : null;
@@ -162,7 +148,7 @@ function createLiveAttachmentRecoveryHandlers({ recoveryKind, bindingIdentityMat
         this.logger(`live attachment recovery failed: ${recoveryError.message}`);
       });
     };
-    // A failed read here leaves the channel's intake barrier held, so the hand-off runs the recovery again.
+    // A failed read or reconciliation here leaves the channel's intake barrier held, so the hand-off runs the recovery again.
     const recoveryTimer = scheduleImmediate('live attachment gap recovery', () => {
       this.liveAttachmentRecoveryTimers.delete(recoveryTimer);
       this.recoveryHandoff.attempt(`live attachment gap ${intakeChannelId}`, recoverGap);
