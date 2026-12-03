@@ -4,7 +4,7 @@ import { PROVIDERS, type AgentProvider } from './agent-message';
 import type { Readiness } from './topic';
 import { DECISION_BUTTON_LIMIT, encodeDecisionCustomId } from './discord-interaction';
 import {
-  CANONICAL_OPERATIONS, CANONICAL_RUN_STATUSES, resolveCanonicalRoute, runCanonicalOperation,
+  CANONICAL_ERROR_CODES, CANONICAL_OPERATIONS, CANONICAL_RUN_STATUSES, resolveCanonicalRoute, runCanonicalOperation,
   type CanonicalMenuItem, type CanonicalOperationResult, type CanonicalRegisterInput, type CanonicalRouteOptions
 } from './decision-canonical';
 import {
@@ -165,10 +165,19 @@ function presentationPayload(request: DecisionRequest, raw: unknown, mention: Op
   return { qid, generation, keys, content, components };
 }
 
-function refusalReason(registration: CanonicalOperationResult): string {
-  const refusal = registration.payload?.error as { code?: unknown; message?: unknown } | null | undefined;
-  if (typeof refusal?.code === 'string' && typeof refusal.message === 'string') return `${refusal.code}: ${refusal.message}`;
-  return registration.error?.message || registration.status;
+const PRINTABLE_ERROR_CODES = new Set<unknown>(Object.values(CANONICAL_ERROR_CODES));
+
+function refusalReason({ operation, status, payload, exitCode, signal, error }: CanonicalOperationResult): string {
+  const refusal = payload?.error;
+  if (typeof refusal === 'string' && refusal.trim()) return refusal;
+  const { code, message } = (refusal ?? {}) as { code?: unknown; message?: unknown };
+  const named = [code, message].filter(part => typeof part === 'string' && part.trim());
+  if (named.length) return named.join(': ');
+  // Other process errors may be Node's "Command failed: <command line>", which carries the question and paths.
+  if (error && PRINTABLE_ERROR_CODES.has(error.code)) return error.message;
+  if (signal) return `${operation} ended by signal ${signal}`;
+  if (exitCode !== null) return `${operation} exited with status ${exitCode}`;
+  return error?.code ? `${operation} ${status}: ${error.code}` : `${operation} ${status}`;
 }
 
 export async function presentDecision({ state, request: raw, token, canonical = {}, signal, authorizeOrdinary, fetchImpl }: {
