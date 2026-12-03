@@ -94,6 +94,13 @@ test('DNS provenance never overrides auth or recovery control metadata', async (
   }
 });
 
+test('recovery control metadata is never rewrapped as a retryable HTTP 503', async () => {
+  for (const recoveryKind of [CODEX_VALIDATION_KINDS.DEADLINE, CODEX_VALIDATION_KINDS.STOPPED, 'stale', 'cancelled']) {
+    const control = Object.assign(new Error('Service Unavailable'), { status: 503, recoveryKind });
+    await assert.rejects(recoveryFetch(async () => { throw control; }), error => error === control);
+  }
+});
+
 for (const { id, kind, label } of [
   { id: '1000', kind: 'channel', label: 'parent channel' },
   { id: '1000', kind: 'history', label: 'parent history' },
@@ -119,6 +126,65 @@ for (const { id, kind, label } of [
     assert.equal(f.boundary(id).state, 'ready');
     assert.equal(f.cursor(id), '100');
   });
+}
+
+test('raw legacy DNS text stays held across reopen and a healthy recovery', { timeout: 5000 }, async t => {
+  const f = intakeFixture(t);
+  f.fail({ id: '1000', kind: 'channel', error: new Error('getaddrinfo ENOTFOUND discord.com') });
+  await f.recover();
+  assert.equal(f.boundary('1000').state, 'unavailable');
+  assert.equal(f.boundary('1000').detail, 'getaddrinfo ENOTFOUND discord.com');
+
+  await f.reopen();
+  f.fail(null);
+  f.calls.length = 0;
+  await f.recover();
+  assert.equal(f.calls.filter(call => call.id === '1000' && call.kind === 'channel').length, 0);
+  assert.equal(f.boundary('1000').state, 'unavailable');
+  assert.equal(f.boundary('1000').detail, 'getaddrinfo ENOTFOUND discord.com');
+  assert.equal(f.cursor('1000'), '100');
+});
+
+for (const id of ['1000', '2000']) {
+  for (const kind of ['channel', 'history']) {
+    test(`${id} DNS retry keeps a newer gap written during the ${kind} fetch`, { timeout: 5000 }, async t => {
+      const f = intakeFixture(t);
+      f.fail({ id, kind: 'channel', error: dnsError() });
+      await f.recover();
+      assert.match(f.boundary(id).detail, /^Discord DNS failure during recovery: /);
+      f.fail(null);
+      let retryMarker = null;
+      const inject = () => {
+        if (retryMarker) return;
+        retryMarker = f.boundary(id);
+        const owner = f.state.getBinding('1000');
+        if (id === '1000') f.state.markIntakeBoundary(id, 'gap', 'newer unresolved custody', '101', '110', owner);
+        else f.state.markThreadBoundary(id, 'gap', 'newer unresolved custody', '101', '110', owner);
+      };
+      if (kind === 'channel') {
+        const fetch = f.gateway.client.channels.fetch.bind(f.gateway.client.channels);
+        f.gateway.client.channels.fetch = async channelId => {
+          const value = await fetch(channelId);
+          if (channelId === id) inject();
+          return value;
+        };
+      } else {
+        const fetch = f.gateway.fetchHistory.bind(f.gateway);
+        f.gateway.fetchHistory = async (channel, options) => {
+          const value = await fetch(channel, options);
+          if (channel.id === id) inject();
+          return value;
+        };
+      }
+      await f.recover();
+      assert.ok(retryMarker, 'the DNS retry never reached the fetch');
+      assert.equal(retryMarker.state, 'pending');
+      assert.match(retryMarker.detail, / after DNS failure$/);
+      assert.equal(f.boundary(id).state, 'gap', 'the DNS retry overwrote a newer gap');
+      assert.equal(f.boundary(id).detail, 'newer unresolved custody');
+      assert.equal(f.dispatched.length, 0);
+    });
+  }
 }
 
 for (const kind of ['channel', 'history']) {
