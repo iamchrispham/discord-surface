@@ -117,6 +117,7 @@ const UNGUARDED_LISTENERS = {
   'src/claude/socket-ownership.ts': [['abort:onAbort', 'connect:inline', 'error:inline'], 'socket probe only settles'],
   'src/claude/socket-ownership/bound-identity.ts': [['abort:onAbort', 'aborted:inline', 'close:inline', 'close:onServerClose', 'end:inline',
     'error:inline', 'error:inline', 'error:onServerError', 'request:onRequest', 'response:inline'], 'socket qualification only settles'],
+  'src/claude/startup-recovery.ts': [['abort:onAbort'], 'stopping the recheck delay only clears its timer'],
   'src/cli.js': [['SIGINT:abort', 'SIGINT:abort', 'SIGTERM:abort', 'SIGTERM:abort'], 'CLI process signal handlers only abort'],
   'src/cli/binding-commands.js': [['SIGINT:stop', 'SIGTERM:stop'], 'CLI process signal handlers only abort'],
   'src/cli/board-refresh-commands.js': [['SIGINT:handleSignal', 'SIGTERM:handleSignal'], 'CLI process signal handlers only abort'],
@@ -140,7 +141,8 @@ const UNGUARDED_LISTENERS = {
   'src/discord/reply-context-fetch.js': [['abort:inline', 'abort:relayAbort'], 'only abort or resolve degraded'],
   'src/liaison-process.js': [['abort:abortHandler', 'error:inline', 'exit:inline'], 'child process plumbing only settles'],
   'src/native-transcript.ts': [['abort:onAbort', 'abort:relayAbort'], 'close the file handle and reject, or abort the scan'],
-  'src/native/claude-identity.ts': [['connect:onConnect', 'data:inline', 'end:inline', 'error:inline', 'error:inline', 'error:onError'], 'identity probe only settles'],
+  'src/native/claude-identity.ts': [['abort:onAbort', 'close:onRequestClose', 'connect:onConnect', 'data:inline', 'end:inline', 'error:inline', 'error:inline',
+    'error:onError'], 'identity probe only settles'],
   'src/native/claude-provider.ts': [['data:inline', 'end:inline', 'error:inline', 'timeout:inline'], 'HTTP request plumbing only settles'],
   'src/native/codex-provider.ts': [['error:inline'], 'spawn failure only resolves'],
   'src/native/observation.ts': [['abort:onAbort'], 'sleep only resolves'],
@@ -249,6 +251,7 @@ const HANDOFF = 'hands stranded work to src/discord/recovery-handoff.js';
 // A caught failure no longer restarts the process, so the recovery a restart ran no longer comes on its own.
 // Each guarded callback, by label, either hands the durable work it can strand to the recovery hand-off or says why it strands none.
 const GUARDED_SITES = {
+  'Claude startup recheck': 'only resolves the startup wait, and the start that awaits it reports its own errors',
   'Discord interaction': 'reads no database before its async work, which catches its own errors',
   'Discord message': `${HANDOFF}: the channel is caught up from history`,
   'Discord recovery deadline': 'only the deadline callback can throw, and the reply settle it calls hands off',

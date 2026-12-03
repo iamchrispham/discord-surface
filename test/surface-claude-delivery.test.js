@@ -10,7 +10,7 @@ const { ClaudeChannel } = require('../src/claude-channel');
 const requireInstalled = require;
 const { NotificationSchema } = requireInstalled('@modelcontextprotocol/sdk/types.js');
 const { z } = requireInstalled('zod');
-const { CLAUDE_ID, CLI_PATH, fixture, attachmentMetadata, waitForFile, waitForProcessGone, collectStdoutJson } = require('./surface-fixtures');
+const { CLAUDE_ID, CLI_PATH, fixture, attachmentMetadata, waitForFile, waitForProcessGone, waitForCondition, collectStdoutJson } = require('./surface-fixtures');
 
 test('simulated: Claude channel forwards only the bound generation and closes its socket', async () => {
   const { dir, state } = fixture();
@@ -89,6 +89,7 @@ test('simulated: Claude Monitor child emits one event and CLI reply records exac
   });
   const stdout = collectStdoutJson(child);
   let foreignReplyFile;
+  let successor;
   try {
     await waitForFile(socket);
     child.stdin.end();
@@ -162,12 +163,32 @@ test('simulated: Claude Monitor child emits one event and CLI reply records exac
     assert.equal(checked.getMessage(messageId).replyText, 'exact Claude answer ✓');
     checked.close();
 
-    const concurrent = spawnSync(process.execPath, [CLI_PATH, 'claude-monitor', '--state-dir', dir, '--db', db, '--native-id', CLAUDE_ID, '--socket', socket], { encoding: 'utf8' });
-    assert.notEqual(concurrent.status, 0);
-    assert.match(concurrent.stderr, /socket already exists/);
+    successor = spawn(process.execPath, [
+      '--require', path.join(__dirname, 'helpers/identity-probe-marker.cjs'),
+      CLI_PATH, 'claude-monitor', '--state-dir', dir, '--db', db, '--native-id', CLAUDE_ID, '--socket', socket
+    ], { cwd: path.dirname(CLI_PATH), stdio: ['pipe', 'pipe', 'pipe'] });
+    let successorStderr = '';
+    successor.stderr.setEncoding('utf8');
+    successor.stderr.on('data', chunk => { successorStderr += chunk; });
+    // The second probe comes from the wait loop, so the successor has qualified the live incumbent.
+    await waitForCondition(() => successorStderr.split('identity probe').length > 2 || successor.exitCode !== null, 10000);
+    assert.equal(successor.exitCode, null, successorStderr);
+    // Inode numbers can be reused once the first socket is unlinked, so ctime is part of the identity.
+    const socketIdentity = () => {
+      try { const stat = fs.statSync(socket); return `${stat.ino}:${stat.ctimeMs}`; } catch { return null; }
+    };
+    const incumbentSocket = socketIdentity();
+    child.kill('SIGTERM');
+    await waitForProcessGone(child.pid);
+    await waitForCondition(() => successor.exitCode !== null || ![null, incumbentSocket].includes(socketIdentity()), 10000);
+    assert.equal(successor.exitCode, null, successorStderr);
   } finally {
     if (child.exitCode === null) child.kill('SIGTERM');
     await waitForProcessGone(child.pid);
+    if (successor) {
+      if (successor.exitCode === null) successor.kill('SIGTERM');
+      await waitForProcessGone(successor.pid);
+    }
     assert.equal(fs.existsSync(socket), false);
     if (stdout.events[0]?.payloadPath) {
       assert.equal(fs.existsSync(stdout.events[0].payloadPath), true);
