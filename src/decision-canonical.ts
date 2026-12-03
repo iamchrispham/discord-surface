@@ -45,7 +45,7 @@ export {
   CanonicalOperationResult,
   CanonicalRouteError
 } from './decision-canonical/contracts';
-import { executeFile, redactedErrorLine, processFailureReason } from './decision-canonical/process';
+import { executeFile, processFailureReason } from './decision-canonical/process';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
@@ -193,9 +193,7 @@ async function resolveOwnerPaths(
     throw new CanonicalRouteError('canonical path resolver was cancelled');
   }
   if (execution.exitCode !== 0) {
-    const reason = processFailureReason('canonical path resolver', 'failed', execution);
-    const detail = redactedErrorLine(execution.stderr);
-    throw new CanonicalRouteError(detail ? `${reason}: ${detail}` : reason);
+    throw new CanonicalRouteError(processFailureReason('canonical path resolver', 'failed', execution));
   }
 
   return parseResolverPayload(execution.stdout).paths;
