@@ -17,15 +17,16 @@ function startWatcher(t, state) {
       return { on() {}, close() {} };
     }
   });
+  const notify = () => callbacks[0]('change', path.basename(state.dbPath));
   const write = id => {
     state.receipt(null, 'unrelated-test', { id });
-    callbacks[0]('change', path.basename(state.dbPath));
+    notify();
   };
   const advance = async ms => {
     t.mock.timers.tick(ms);
     await new Promise(resolve => setImmediate(resolve));
   };
-  return { watcher, lines, reactions, write, advance };
+  return { watcher, lines, reactions, notify, write, advance };
 }
 
 function replyReady(state, id) {
@@ -100,6 +101,153 @@ test('simulated: a corrupt reply-ready row is reported once and later acknowledg
     assert.match(reports[0], /attachments are invalid/);
     assert.equal(lines.filter(line => line.startsWith('native acknowledgment drain failed')).length, 0, lines.join('\n'));
   } finally {
+    await watcher.stop();
+    state.close();
+  }
+});
+
+test('simulated: a database failure during a drain, its last read included, leaves the watcher running and retrying', async t => {
+  const { dir, state } = fixture();
+  state.bind({ channelId: 'channel-codex', guildId: 'guild-1', provider: 'codex', nativeId: CODEX_ID, workspace: dir }, { intakeCutoff: '100' });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const unhandled = [];
+  const onUnhandled = error => unhandled.push(error);
+  process.on('unhandledRejection', onUnhandled);
+  t.after(() => process.off('unhandledRejection', onUnhandled));
+  const prepare = state.db.prepare.bind(state.db);
+  let failing = false;
+  state.db.prepare = sql => {
+    if (failing) throw new Error('database disk image is malformed');
+    return prepare(sql);
+  };
+  const { watcher, lines, reactions, notify, advance } = startWatcher(t, state);
+  try {
+    await advance(50);
+    acknowledged(state, '170');
+    failing = true;
+    notify();
+    await advance(50);
+    assert.deepEqual(unhandled, []);
+    assert.equal(lines.filter(line => line.startsWith('native acknowledgment drain failed')).length, 1, lines.join('\n'));
+    failing = false;
+    await advance(1000);
+    assert.deepEqual(reactions, [['170', '👀']]);
+    assert.equal(lines.filter(line => line.startsWith('native acknowledgment drain recovered')).length, 1, lines.join('\n'));
+    assert.deepEqual(unhandled, []);
+  } finally {
+    failing = false;
+    await watcher.stop();
+    state.close();
+  }
+});
+
+test('simulated: a database failure after a resume wake is logged instead of left as an unhandled rejection', async t => {
+  const { dir, state } = fixture();
+  state.bind({ channelId: 'channel-codex', guildId: 'guild-1', provider: 'codex', nativeId: CODEX_ID, workspace: dir }, { intakeCutoff: '100' });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const unhandled = [];
+  const onUnhandled = error => unhandled.push(error);
+  process.on('unhandledRejection', onUnhandled);
+  t.after(() => process.off('unhandledRejection', onUnhandled));
+  const prepare = state.db.prepare.bind(state.db);
+  let failing = false;
+  state.db.prepare = sql => {
+    if (failing) throw new Error('database disk image is malformed');
+    return prepare(sql);
+  };
+  const lines = [];
+  const callbacks = [];
+  const watcher = watchAcknowledgments({
+    state,
+    send: async () => {},
+    onAcknowledged: () => { failing = true; },
+    logger: line => lines.push(line),
+    watchFactory: (_directory, callback) => {
+      callbacks.push(callback);
+      return { on() {}, close() {} };
+    }
+  });
+  try {
+    t.mock.timers.tick(50);
+    await new Promise(resolve => setImmediate(resolve));
+    acknowledged(state, '175');
+    callbacks[0]('change', path.basename(state.dbPath));
+    t.mock.timers.tick(50);
+    for (let turn = 0; turn < 3; turn += 1) await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(unhandled, []);
+    assert.equal(lines.filter(line => line.startsWith('native acknowledgment resume failed')).length, 1, lines.join('\n'));
+  } finally {
+    failing = false;
+    await watcher.stop();
+    state.close();
+  }
+});
+
+test('simulated: reply-ready rows that fail on every read are each reported once and later acknowledgments still drain', async t => {
+  const { dir, state } = fixture();
+  state.bind({ channelId: 'channel-codex', guildId: 'guild-1', provider: 'codex', nativeId: CODEX_ID, workspace: dir }, { intakeCutoff: '100' });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const { watcher, lines, reactions, write, advance } = startWatcher(t, state);
+  try {
+    await advance(50);
+    replyReady(state, '150');
+    state.db.prepare('UPDATE messages SET content=? WHERE discord_id=?').run('discord-tether:agent:v1:150', '150');
+    state.receipt('150', 'agent-message', { packet: { kind: 'request', target: { channelId: 'channel-codex' } } });
+    state.receipt('150', 'legacy-agent-request-route', {
+      threadId: 'thread-150', parentChannelId: 'channel-codex', guildId: 'guild-1', provider: 'codex', nativeId: CODEX_ID, generation: 2
+    });
+    replyReady(state, '152');
+    state.receipt('152', 'interaction-origin', { source: 'decision-component' });
+    acknowledged(state, '151');
+    for (let index = 0; index < 600; index += 1) {
+      write(index);
+      await advance(100);
+    }
+    assert.deepEqual(reactions, [['151', '👀']]);
+    for (const [id, reason] of [['150', /legacy agent request route receipt is malformed/], ['152', /decision interaction origin is invalid/]]) {
+      const reports = lines.filter(line => line.includes(`message ${id}:`));
+      assert.equal(reports.length, 1, lines.join('\n'));
+      assert.match(reports[0], reason);
+    }
+    assert.equal(lines.filter(line => line.startsWith('native acknowledgment drain failed')).length, 0, lines.join('\n'));
+  } finally {
+    await watcher.stop();
+    state.close();
+  }
+});
+
+test('simulated: a backed-off drain arms one timer for the backoff instead of waking every 50 ms', async t => {
+  const { dir, state } = fixture();
+  state.bind({ channelId: 'channel-codex', guildId: 'guild-1', provider: 'codex', nativeId: CODEX_ID, workspace: dir }, { intakeCutoff: '100' });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const readMessage = state.getMessage.bind(state);
+  let failing = false;
+  state.getMessage = id => {
+    if (failing && id === '160') throw new Error('database is locked');
+    return readMessage(id);
+  };
+  const mockedSetTimeout = globalThis.setTimeout;
+  let armed = 0;
+  globalThis.setTimeout = (...args) => {
+    armed += 1;
+    return mockedSetTimeout(...args);
+  };
+  const { watcher, lines, write, advance } = startWatcher(t, state);
+  try {
+    await advance(50);
+    replyReady(state, '160');
+    failing = true;
+    write(0);
+    await advance(50);
+    assert.equal(lines.filter(line => line.startsWith('native acknowledgment drain failed')).length, 1, lines.join('\n'));
+    armed = 0;
+    for (let index = 1; index < 10; index += 1) {
+      write(index);
+      await advance(100);
+    }
+    assert.equal(armed, 0, `${armed} timers armed inside a 1 s backoff`);
+  } finally {
+    globalThis.setTimeout = mockedSetTimeout;
     await watcher.stop();
     state.close();
   }

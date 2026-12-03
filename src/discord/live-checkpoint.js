@@ -91,7 +91,8 @@ function createLiveCheckpointHandlers({
             if (deferredCounts.size) this.scheduleLiveCheckpointRetry(deferredCounts);
             else this.liveCheckpointRetryDelayMs = LIVE_CHECKPOINT_RETRY_INITIAL_DELAY_MS;
             if (immediateCounts.size) this.beginLiveCheckpoint(immediateCounts, { allowPendingRecovery: false });
-          });
+          })
+          .catch(error => this.logger(`Discord live intake checkpoint failed: ${error.message}`));
         this.liveCheckpointPromise = checkpoint;
       },
 
