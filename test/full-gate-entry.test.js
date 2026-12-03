@@ -1154,8 +1154,8 @@ test('Darwin final stdout relay preserves evidence and the source snapshot reser
     "assert {n.name for n in terminal_nodes} == {\"_join_detail\", \"split_terminal_output\", \"select_terminal_outcome\", \"_write_job_output\", \"_emit_job_stderr\", \"_record_verdict_range\", \"_stream_stdout\", \"no_verdict\", \"TerminalOutput\", \"_rewrite_gate_token\", \"_token_prefix_length\", \"_declaration_line\", \"_has_gate_token\"}",
     "token_nodes = [n for n in tree.body if isinstance(n, ast.Assign) and [t.id for t in n.targets if isinstance(t, ast.Name)] in ([\"_GATE_TOKEN\"], [\"_RELAYED_TOKEN\"], [\"_TERMINAL_MARKER\"])]",
     "assert len(token_nodes) == 3",
-    "error_classes = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name in {\"SnapshotCleanupError\", \"InvalidGateBudget\", \"JobRequestCancelled\"}]",
-    "assert len(error_classes) == 3 and {n.name for n in error_classes} == {\"SnapshotCleanupError\", \"InvalidGateBudget\", \"JobRequestCancelled\"}",
+    "error_classes = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name in {\"SnapshotCleanupError\", \"InvalidGateBudget\", \"JobRequestCancelled\", \"ScratchRemoverUncertain\"}]",
+    "assert len(error_classes) == 4 and {n.name for n in error_classes} == {\"SnapshotCleanupError\", \"InvalidGateBudget\", \"JobRequestCancelled\", \"ScratchRemoverUncertain\"}",
     "error_types = {}",
     "exec(compile(ast.Module(body=error_classes, type_ignores=[]), \"<relay-error-type>\", \"exec\"), error_types)",
     "darwin = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == \"run_darwin_supervised\")",
@@ -1299,6 +1299,7 @@ test('Darwin final stdout relay preserves evidence and the source snapshot reser
     "                           \"ValueError\": ValueError, \"KeyError\": KeyError, \"TypeError\": TypeError, \"Exception\": Exception, \"bytearray\": bytearray, \"any\": any},",
     "           \"open\": fixture_open, \"json\": json, \"SnapshotCleanupError\": error_types[\"SnapshotCleanupError\"],",
     "           \"InvalidGateBudget\": error_types[\"InvalidGateBudget\"], \"JobRequestCancelled\": error_types[\"JobRequestCancelled\"],",
+    "           \"ScratchRemoverUncertain\": error_types[\"ScratchRemoverUncertain\"],",
     "           \"os\": fixture_os, \"sys\": SimpleNamespace(stdout=SimpleNamespace(fileno=lambda: 73), stderr=SimpleNamespace(fileno=lambda: 73)), \"tempfile\": tempfile, \"Path\": FixturePath, \"_OUTPUT_CHUNK_SIZE\": 65536, \"NO_VERDICT\": 98, \"clock_now\": fixture.monotonic, \"time\": SimpleNamespace(sleep=fixture.sleep), \"POLL_SECONDS\": poll}",
     "    exec(compile(ast.Module(body=token_nodes+terminal_nodes, type_ignores=[]), \"<relay-fixture>\", \"exec\"), env)",
     "    terminal = env[\"TerminalOutput\"]()",
@@ -1321,6 +1322,7 @@ test('Darwin final stdout relay preserves evidence and the source snapshot reser
     "               result_code=fixture.body_code, body_code=fixture.body_code, root=\"root\", environment={}, before={\"snapshot\": \"fixed\"},",
     "               scratch=\"private\", owner=None, capture_snapshot=fixture.snapshot,",
     "               _emit_job_stderr=env[\"_emit_job_stderr\"], no_verdict=env[\"no_verdict\"], _remove_gate_scratch=lambda allocation, deadline: fixture.remove(allocation))",
+    "    env[\"terminal\"].interrupted = env[\"interrupted\"]",
     "    requested={}",
     "    def phase_write(path,token,owner,identity,sequence,phase,*args,**values):requested[phase]=values",
     "    def phase_wait(path,owner,identity,token,phases,sequence,deadline,interrupted,stdout_path,offset,phase_deadline=None):",
@@ -1410,7 +1412,7 @@ test('Darwin final stdout relay preserves evidence and the source snapshot reser
     "    assert f.verdicts[0][0] == \"setup\" and \"source-after-unavailable\" in f.verdicts[0][1]",
     "f = Fixture(action=\"interrupt\")",
     "assert flush(f) == 98 and bytes(f.accepted) == f.data[:3] and f.writes==2 and f.emitted and not f.sleeps",
-    "assert len(f.verdicts) == 1 and f.verdicts[0][0] == \"interrupted\" and \"final stdout relay incomplete\" in f.verdicts[0][1] and f.removals==0 and f.snapshots==1",
+    "assert len(f.verdicts) == 1 and f.verdicts[0][0] == \"interrupted\" and \"final stdout relay incomplete\" in f.verdicts[0][1] and f.removals==1 and f.snapshots==1",
     "f = Fixture()",
     "f.invalid_budget = True",
     "assert flush(f) == 98 and f.snapshots == 1 and f.emitted and f.removals == 1",
@@ -1622,10 +1624,13 @@ test('outer no-verdict survives a full child stderr log pipe', { timeout: 30000 
   assert.equal(count(stdout) + count(stderr), 1, diagnostics);
   assert.match(stdout, /APERTURE-GATE-INDETERMINATE reason=cleanup\b/, diagnostics);
   assert.match(stdout, /final stderr relay was incomplete/, diagnostics);
-  const record = stdout.split('\n').find(line => line.startsWith('APERTURE-GATE-INDETERMINATE'));
+  const published = stdout.split('\n').find(line => line.startsWith('APERTURE-GATE-INDETERMINATE'));
+  const record = fullDeclaration(published, stderr);
   const evidence = /; output evidence retained at (.+)$/.exec(record)?.[1].split(', ') ?? [];
   const recovery = evidence.filter(file => path.basename(file).startsWith('dsg-recovery-'));
   assert.equal(recovery.length, 1, diagnostics);
+  assert.ok(published === record || published.endsWith('; full declaration at ' + recovery[0]) ||
+    ('\n' + stderr).includes('\nfull gate declaration retained at ' + recovery[0] + '\n'), 'the shortened line names another record');
   assert.equal(fs.readFileSync(recovery[0], 'utf8'), record + '\n', 'recovery staging did not keep the published record');
   const keptBytes = Math.max(0, ...evidence.map(file => fs.statSync(file).size));
   assert.ok(keptBytes >= pressure.bytes && Buffer.byteLength(stderr) < pressure.bytes,
@@ -1659,6 +1664,10 @@ test('recovery guidance covers every no-verdict action', () => {
     assert.match(content, /never\s+a\s+pass\s+and\s+never\s+a\s+test\s+failure/i);
     assert.match(content, /`BODY-REPORTED-INDETERMINATE`/);
     assert.match(content, /keeps\s+the\s+original\s+and\s+names\s+the\s+file/i);
+    assert.match(content, /gets\s+five\s+seconds,\s+counted\s+from\s+the\s+later\s+of\s+the\s+signal\s+and\s+that\s+proof/i);
+    assert.match(content, /never\s+shortens\s+process\s+retirement\s+or\s+cleanup/i);
+    assert.match(content, /a\s+cancelled\s+run\s+can\s+exit\s+98\s+without\s+the\s+line/i);
+    assert.match(content, /at\s+most\s+512\s+bytes/i);
   }
 });
 
@@ -1853,11 +1862,11 @@ test('unreadable required supervisor stderr selects bounded uncertainty', { time
     'cursor = {"retain_output": False, "output_line_start": True}',
     'wire = []',
     'original_writer = module._write_job_output',
-    'module._write_job_output = lambda descriptor, payload, deadline=None, logical_state=None: (wire.append(bytes(payload)) or len(payload))',
+    'module._write_job_output = lambda descriptor, payload, deadline=None, logical_state=None, interrupted=None: (wire.append(bytes(payload)) or len(payload))',
     'staged = module._emit_job_stderr(sys.argv[2], sys.argv[3], 0, True, cursor, None)',
     'code = terminal.publish(0)',
     'writer = original_writer',
-    'module._write_job_output = lambda descriptor, payload, deadline=None, logical_state=None: len(payload)',
+    'module._write_job_output = lambda descriptor, payload, deadline=None, logical_state=None, interrupted=None: len(payload)',
     'precedence = module.TerminalOutput()',
     'module._ACTIVE_TERMINAL_OUTPUT = precedence',
     'precedence.request("timeout", "outer deadline")',
@@ -1868,11 +1877,11 @@ test('unreadable required supervisor stderr selects bounded uncertainty', { time
     'retirement.request("timeout", "outer deadline")',
     'retirement.fail_retirement("retirement incomplete")',
     'retirement_wire = []',
-    'module._write_job_output = lambda descriptor, payload, deadline=None, logical_state=None: (retirement_wire.append(bytes(payload)) or len(payload))',
+    'module._write_job_output = lambda descriptor, payload, deadline=None, logical_state=None, interrupted=None: (retirement_wire.append(bytes(payload)) or len(payload))',
     'retirement_code = retirement.publish(0)',
     'retirement_wire_cleanup = any(b"reason=cleanup:" in payload for payload in retirement_wire)',
     'retirement_wire_failure = any(b"retirement incomplete" in payload for payload in retirement_wire)',
-    'module._write_job_output = lambda descriptor, payload, deadline=None, logical_state=None: 0',
+    'module._write_job_output = lambda descriptor, payload, deadline=None, logical_state=None, interrupted=None: 0',
     'candidate = module.TerminalOutput()',
     'module._ACTIVE_TERMINAL_OUTPUT = candidate',
     'candidate.candidate = b"APERTURE-GATE-INDETERMINATE reason=capacity: candidate\\n"',
@@ -3025,7 +3034,35 @@ async function settledOr(run, predicate, milliseconds = 30000) {
   while (!predicate() && !outcome && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(predicate(), true, outcome?.output || 'fixture condition was not observed');
 }
-const observedDiagnostic = output => JSON.parse(output.match(/ observed=(\{.*\})\s*$/m)[1]);
+// A declaration over 512 bytes reaches stdout shortened, and its record holds the whole line.
+// The record is named at the end of the line, or on one stderr line when its path does not fit there.
+function fullDeclaration(line, stderr) {
+  const shortened = /^(APERTURE-GATE-.*)\.\.\.(?:; full declaration at (\/.+))?$/.exec(line);
+  const record = shortened && (shortened[2] ?? /^full gate declaration retained at (\/.+)$/m.exec(stderr)?.[1]);
+  if (!record) return line;
+  const full = fs.readFileSync(record, 'utf8');
+  assert.ok(full.indexOf('\n') === full.length - 1 && full.startsWith(shortened[1]),
+    'the shortened declaration is not the head of its one-line record at ' + record);
+  return full.slice(0, -1);
+}
+const observedDiagnostic = output => {
+  const line = output.split('\n').find(text => text.startsWith('APERTURE-GATE-INDETERMINATE'));
+  assert.ok(line, output);
+  return JSON.parse(/ observed=(\{.*\})$/.exec(fullDeclaration(line, output))[1]);
+};
+
+test('a shortened declaration is read whole through either locator', t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'declaration-locator-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const record = path.join(directory, 'record');
+  const whole = 'APERTURE-GATE-INDETERMINATE reason=interrupted: detail observed={"gap":1}';
+  fs.writeFileSync(record, whole + '\n');
+  const head = whole.slice(0, 40);
+  assert.equal(fullDeclaration(head + '...; full declaration at ' + record, ''), whole);
+  assert.equal(fullDeclaration(head + '...', 'body\nfull gate declaration retained at ' + record + '\n'), whole);
+  assert.equal(fullDeclaration(whole, 'full gate declaration retained at ' + record + '\n'), whole);
+  assert.throws(() => fullDeclaration('APERTURE-GATE-INDETERMINATE reason=setup...; full declaration at ' + record, ''));
+});
 const LATE_MONITOR_LINE = /APERTURE-GATE-INDETERMINATE reason=interrupted: process-table scan did not complete in time \(monitor\) observed=/;
 
 test('a slow process-table scan that recovers inside the window keeps the run verdict', { skip: process.platform !== 'darwin', timeout: 60000 }, async t => {
@@ -5901,7 +5938,7 @@ def declarations(source,names,namespace):
 def terminal_owner(write=None,io_os=None,open_fn=None):
     writes=[]
     if write is None:
-        def write(fd,payload,deadline=None,logical_state=None):
+        def write(fd,payload,deadline=None,logical_state=None,interrupted=None):
             writes.append((fd,bytes(payload)));return len(payload)
     if io_os is None:io_os=os
     if open_fn is None:open_fn=open
@@ -6442,7 +6479,7 @@ def output_boundary(mode):
     clock=Clock();calls=[];accepted={11:bytearray(),12:bytearray()};blocking={11:True,12:True}
     marker=b'APERTURE-GATE-INDETERMINATE reason=timeout: inner\n'
     cursor={'offset':0,'source_line_start':True,'output_line_start':False,'verdict':(0,len(marker))}
-    def write(fd,payload,deadline=None,logical_state=None):
+    def write(fd,payload,deadline=None,logical_state=None,interrupted=None):
         require(blocking[fd] is False,'public write used blocking descriptor')
         calls.append((fd,len(payload)));require(len(calls)<=12,'public write exceeded bounded attempts')
         if mode=='partial' and len(calls)<=2:raise BlockingIOError('temporary full')
@@ -6529,9 +6566,11 @@ def standalone_signal_compatibility():
 case('standalone two-argument API preserves external-bound contract only',standalone_signal_compatibility)
 
 class TailReplayMismatch(AssertionError):pass
-def cancelled_tail(mode='partial',remove_replay=False):
+def retired_tail(mode='partial',remove_replay=False):
+    cancelled=mode=='cancelled'
+    reason,detail=('interrupted','caller cancelled') if cancelled else ('setup','guardian phase failed')
     clock=Clock();data=b'APERTURE-';accepted=bytearray();writes=[];blocking=[True];cursor={'offset':0,'source_line_start':True,'output_line_start':True};verdicts=[]
-    def write(fd,payload,deadline=None,logical_state=None):
+    def write(fd,payload,deadline=None,logical_state=None,interrupted=None):
         require(fd==11 and blocking[0] is False,'tail relay used blocking or foreign output')
         writes.append(len(payload));require(len(writes)<=8,'tail relay exceeded fixed attempts')
         if mode=='blocked':raise BlockingIOError('consumer full')
@@ -6543,7 +6582,7 @@ def cancelled_tail(mode='partial',remove_replay=False):
     retired=[False]
     def cleanup(*args,**kwargs):
         require(args[5]=='state' and kwargs['token']=='nonce' and kwargs['sequence']==3,'tail cleanup lost exact proof binding')
-        kwargs['terminal_state'].update(phase='retired',sequence=3,sealed=True,quiescent=True,code=98,reason='interrupted')
+        kwargs['terminal_state'].update(phase='retired',sequence=3,sealed=True,quiescent=True,code=98,reason=reason)
         retired[0]=True
         if mode=='expired':clock.value=4
         return True
@@ -6553,23 +6592,27 @@ def cancelled_tail(mode='partial',remove_replay=False):
         os=types.SimpleNamespace(get_blocking=lambda fd:blocking[0],set_blocking=lambda fd,value:blocking.__setitem__(0,value),
             write=write,stat=lambda path:types.SimpleNamespace(st_size=len(data))),
         sys=types.SimpleNamespace(stdout=types.SimpleNamespace(fileno=lambda:11)),
-        open=lambda *args:io.BytesIO(data),fallback_available=False,detail='caller cancelled',reason='interrupted',
+        open=lambda *args:io.BytesIO(data),fallback_available=False,detail=detail,reason=reason,
+        interrupted=types.SimpleNamespace(is_set=lambda:cancelled),
         owner=object(),owned_service=True,identity=identity,identity_verified=True,deadline=4,sequence=3,
         retirement={},scratch='private',output_required=False,output_staged=None,result_code=98,stderr_path='stderr',output_cursor=cursor,stdout_path='stdout',launchctl='launchctl',service='owned',
         _darwin_cleanup=cleanup,no_verdict=lambda why,detail,**kwargs:verdicts.append((why,detail)) or 98)
-    attach_inert_scratch_retirement(ns)
+    scratch_retired=attach_inert_scratch_retirement(ns)
     declarations(SUPERVISOR,{'_write_job_output','_stream_stdout','_rewrite_gate_token','_token_prefix_length'},ns)
-    assert ns['_stream_stdout']('stdout',cursor)==0 and accepted==b''
+    if not cancelled:assert ns['_stream_stdout']('stdout',cursor)==0 and accepted==b''
     nodes=copy.deepcopy(handler.body[unavailable:])
     if remove_replay:
         matches=[n for n in nodes if isinstance(n,ast.If) and any(isinstance(c,ast.Call) and isinstance(c.func,ast.Name) and c.func.id=='_stream_stdout' for c in ast.walk(n))]
         require(len(matches)==1,'exception final replay no longer unique');nodes.remove(matches[0])
     setup=ast.parse('status_path="state"\nnonce="nonce"').body
     initial=ast.parse('output_required = False\noutput_staged = None').body+[copy.deepcopy(stage_outputs)]
-    assert actual_function('cancelled_tail_actual',initial+setup+nodes,ns)()==98
-    assert len(verdicts)==1 and verdicts[0][0]=='interrupted' and blocking[0] is True
-    if mode=='partial':
-        if bytes(accepted)!=data:raise TailReplayMismatch('known retired cancellation lost withheld ordinary prefix')
+    assert actual_function('retired_tail_actual',initial+setup+nodes,ns)()==98
+    assert len(verdicts)==1 and verdicts[0][0]==reason and blocking[0] is True
+    if cancelled:
+        # A cancelled run relays nothing more: staging keeps the tail, so the scratch is still retired.
+        assert writes==[] and accepted==b'' and not cursor.get('retain_output') and scratch_retired==['private']
+    elif mode=='partial':
+        if bytes(accepted)!=data:raise TailReplayMismatch('retired exception path lost withheld ordinary prefix')
         assert not cursor.get('retain_output')
     else:
         assert accepted==b'' and cursor.get('retain_output') is True
@@ -6577,9 +6620,10 @@ def cancelled_tail(mode='partial',remove_replay=False):
         if mode in ('expired','clock'):assert writes==[] and clock.sleeps==0
     assert clock.value<=4
 for mode in ('partial','blocked','expired','clock'):
-    case('retired cancellation preserves withheld tail '+mode,lambda mode=mode:cancelled_tail(mode))
+    case('retired exception path preserves withheld tail '+mode,lambda mode=mode:retired_tail(mode))
+case('retired cancellation relays no withheld tail',lambda:retired_tail('cancelled'))
 def tail_mutation():
-    try:cancelled_tail(remove_replay=True)
+    try:retired_tail(remove_replay=True)
     except TailReplayMismatch:return
     raise FixtureOracle('removing exceptional final replay escaped byte-preservation oracle')
 case('removing exceptional final replay is detected',tail_mutation)
