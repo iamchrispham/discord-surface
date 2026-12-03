@@ -1,0 +1,54 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const PROJECT = path.resolve(__dirname, '..');
+
+const EXCLUDED = new Map([
+  ['test/surface.test.js', 'requires the 19 registered surface-*.test.js suites, so listing it would run each of them twice']
+]);
+
+// Walks the file system rather than asking git, so the check also holds in an exported copy with no repository.
+function testFiles(root, directory = 'test') {
+  return fs.readdirSync(path.join(root, directory), { withFileTypes: true }).flatMap(entry => {
+    const relative = `${directory}/${entry.name}`;
+    if (entry.isDirectory()) return testFiles(root, relative);
+    return /\.test\.[^/]+$/.test(entry.name) ? [relative] : [];
+  });
+}
+
+function registrationProblems(root, excluded) {
+  const registered = new Set(JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).scripts.test.split(/\s+/));
+  const files = testFiles(root);
+  const present = new Set(files);
+  return [
+    ...files.filter(file => !registered.has(file) && !excluded.has(file)).map(file => `${file} is neither in scripts.test nor excluded`),
+    ...[...excluded.keys()].filter(file => !present.has(file)).map(file => `${file} is excluded but does not exist`),
+    ...[...excluded.keys()].filter(file => registered.has(file)).map(file => `${file} is both excluded and in scripts.test`)
+  ];
+}
+
+test('every test file is in scripts.test or excluded with a reason', () => {
+  assert.deepEqual(registrationProblems(PROJECT, EXCLUDED), []);
+  for (const [file, reason] of EXCLUDED) assert.ok(reason.trim(), `${file} needs a reason`);
+});
+
+test('a test file in neither list, or a stale exclusion, is refused', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-surface-registration-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'test', 'nested'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ scripts: { test: 'node scripts/test-gate.js test/listed.test.js test/both.test.js' } }));
+  for (const file of ['listed.test.js', 'both.test.js', 'excluded.test.js', 'helper.js', 'nested/dark.test.cjs']) {
+    fs.writeFileSync(path.join(root, 'test', file), '');
+  }
+  const excluded = new Map([['test/excluded.test.js', 'reason'], ['test/both.test.js', 'reason'], ['test/gone.test.js', 'reason']]);
+  assert.deepEqual(registrationProblems(root, excluded), [
+    'test/nested/dark.test.cjs is neither in scripts.test nor excluded',
+    'test/gone.test.js is excluded but does not exist',
+    'test/both.test.js is both excluded and in scripts.test'
+  ]);
+});
