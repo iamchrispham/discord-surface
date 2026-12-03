@@ -1164,6 +1164,8 @@ class TerminalOutput:
                     self.stage_recovery(line[1:])
                 except Exception:
                     self.recovery_staged = False  # The shortened line still goes out, without a locator.
+                # Syncing the record can outlast the window or meet a second signal.
+                over = self.delivery_over()
             if over:
                 # Delivery after cancellation has ended, so the line stays in its record and stderr names it.
                 self._name_undelivered([path for path in self.evidence_paths if path != self.recovery_path], False)

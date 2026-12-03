@@ -2135,6 +2135,35 @@ def cancel_after_window():
                 label + " retained record does not hold the fallback declaration: " + repr(declaration[:160]))
 
 
+def cancel_during_fallback_staging():
+    failure = "injected publication failure " + "x" * 600
+
+    def slow_fallback(base):
+        class SlowFallback(base):
+            def publish(self, result):
+                raise RuntimeError(failure)
+
+            def stage_recovery(self, payload):
+                staged = super().stage_recovery(payload)
+                # The supervisor's own clock moves 6 s while the long fallback line is synced to its record.
+                base.stage_recovery.__globals__["time"].sleep(6.0)
+                return staged
+        return SlowFallback
+
+    for label, signals in (
+        ("fallback staging past the window", [(1.0, 15)]),
+        ("a second signal during fallback staging", [(1.0, 15), (5.0, 2)]),
+    ):
+        # Retirement at 3 s opens a window to 8 s; staging runs from 3 s to 9 s and the reader drains at 5 s.
+        run = cancelled_run(signals=signals, drain_at=5.0, terminal=slow_fallback)
+        require(run.code == 98 and run.stdout == b"", label + " wrote to stdout: " + repr(run.stdout[:160]))
+        stopped = run.stderr.removeprefix(b"\n")
+        require(stopped.startswith(_STOPPED) and stopped.count(b"\n") == 1,
+                label + " did not name what it kept on one stderr line: " + repr(run.stderr[:200]))
+        record = stopped[len(_STOPPED):-1].decode().partition("; ")[0].removeprefix("declaration retained at ")
+        require(failure.encode() in Path(record).read_bytes(), label + " retained record does not hold the fallback line")
+
+
 def cancel_scratch_failure():
     failure = "injected scratch removal failure"
     runs = []
@@ -2416,6 +2445,8 @@ with tempfile.TemporaryDirectory(prefix="gate-terminal-unit-") as root:
             promoted_declaration_size()
         elif scenario == "cancel-during-staging":
             cancel_during_staging()
+        elif scenario == "cancel-during-fallback-staging":
+            cancel_during_fallback_staging()
         elif scenario == "cancel-real-signals":
             cancel_real_signals()
         elif scenario == "declaration-size":
