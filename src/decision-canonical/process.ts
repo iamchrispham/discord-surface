@@ -16,6 +16,7 @@ export function processFailureReason(
 }
 
 const ERROR_LINE = /^(?:[A-Z]\w*)?Error(?: \[[A-Z0-9_]+\])?: \S/;
+const QUOTED_PATH = /(['"`])(?:file:\/\/)?\/[^'"`]*\1/g;
 const PATH_TOKEN = /(?<![\w.])(?:file:\/\/)?\/[^\s'"`]*/g;
 const ERROR_LINE_LIMIT = 160;
 
@@ -25,7 +26,7 @@ export function redactedErrorLine(stderr: string, homes: readonly (string | unde
   let redacted = line;
   // A home may contain spaces, so it becomes a path token first and the path pass removes it with the rest.
   for (const home of homes) if (home) redacted = redacted.split(home).join('/~');
-  redacted = redacted.replace(PATH_TOKEN, '<path>').replace(/[\u0000-\u001f\u007f-\u009f]/g, '');
+  redacted = redacted.replace(QUOTED_PATH, '$1<path>$1').replace(PATH_TOKEN, '<path>').replace(/[\u0000-\u001f\u007f-\u009f]/g, '');
   return redacted.length > ERROR_LINE_LIMIT ? `${redacted.slice(0, ERROR_LINE_LIMIT - 3)}...` : redacted;
 }
 
