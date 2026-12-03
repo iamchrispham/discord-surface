@@ -252,8 +252,12 @@ async function runDirectPost(input: DirectPostInput): Promise<DirectPostResult> 
     if (!currentBinding()) return false;
     return callerBindingCurrent();
   };
+  // Only peer and watcher callers re-check the route after a wait. A command line retry returns stored sent or unknown
+  // custody even while its route is recovering.
+  const effectCheckRequired = Boolean(assertCallerCurrent || watcherNotice);
+  const storedResultCurrent = () => !effectCheckRequired || (currentReady() && currentDestination());
   const assertPostEffectCurrent = () => {
-    if (!assertCallerCurrent && !watcherNotice) return;
+    if (!effectCheckRequired) return;
     if (!currentReady() || !currentDestination()) throw new BindingError('binding changed after direct post');
   };
   if (legacy) {
@@ -270,7 +274,7 @@ async function runDirectPost(input: DirectPostInput): Promise<DirectPostResult> 
       if (!legacyMarker || typeof legacyMarker !== 'object' || Array.isArray(legacyMarker) ||
           !migratedPacket || typeof migratedPacket !== 'object' || Array.isArray(migratedPacket)) {
         await revalidateCaller();
-        if (!currentReady() || !currentDestination()) throw new BindingError('direct post binding is no longer current');
+        if (!storedResultCurrent()) throw new BindingError('direct post binding is no longer current');
         return legacy.result;
       }
       if (!isAgentSourcePromotion(legacy.packet, migratedPacket, binding.channelId) ||
@@ -278,7 +282,7 @@ async function runDirectPost(input: DirectPostInput): Promise<DirectPostResult> 
         throw new BindingError('direct post request identity conflicts with existing custody');
       }
       await revalidateCaller();
-      if (!currentReady() || !currentDestination()) throw new BindingError('direct post binding is no longer current');
+      if (!storedResultCurrent()) throw new BindingError('direct post binding is no longer current');
       return legacy.result;
     }
     if (!isLegacyRetryableOutcome(legacy.outcome)) {
@@ -402,7 +406,7 @@ async function runDirectPost(input: DirectPostInput): Promise<DirectPostResult> 
         // A stored duplicate or historical result performs no network effect,
         // but the authenticated caller must still be current before disclosure.
         await revalidateCaller();
-        if (!currentReady() || !currentDestination()) {
+        if (!storedResultCurrent()) {
           parts.push({ index: partIndex, status: 'stale', messageId: null });
           break;
         }
@@ -470,7 +474,7 @@ async function runDirectPost(input: DirectPostInput): Promise<DirectPostResult> 
       // A stored duplicate or historical claim performs no network effect, but
       // the authenticated caller must still be current before disclosure.
       await revalidateCaller();
-      if (!currentReady() || !currentDestination()) {
+      if (!storedResultCurrent()) {
         parts.push({ index: partIndex, status: 'stale', messageId: null });
         break;
       }
