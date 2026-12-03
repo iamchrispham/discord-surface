@@ -28,7 +28,8 @@ import type {
   ClaudeChannelReadState,
   ClaudeDefaultMcpState,
   ClaudeResolvedMcp,
-  ClaudeRuntimeMcp
+  ClaudeRuntimeMcp,
+  ClaudeStartupScheduler
 } from './claude/channel-contracts';
 export type {
   ClaudeBinding,
@@ -163,10 +164,7 @@ export class ClaudeChannel<
   declare beforeTransportClose: (() => void | Promise<void>) | null;
   declare onTransportClose: (() => void) | null;
   declare logger: (message: string) => void;
-  declare startupScheduler: {
-    setTimeout: (callback: () => void, delayMs: number) => unknown;
-    clearTimeout: (handle: unknown) => void;
-  } | undefined;
+  declare startupScheduler: ClaudeStartupScheduler | undefined;
 
   constructor(options: ClaudeChannelOptions<TProvidedMcp, TState>) {
     const { state, nativeId, socketPath, mcp, beforeTransportClose, onTransportClose, logger = () => {}, startupScheduler } = options || {} as ClaudeChannelOptions<TProvidedMcp>;

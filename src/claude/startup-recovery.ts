@@ -1,15 +1,13 @@
 import * as fs from 'node:fs';
 import * as socketOwnership from './socket-ownership';
 import { probeClaudeChannel } from '../native/claude-identity';
-import type { ClaudeBinding } from './channel-contracts';
+import type { ClaudeBinding, ClaudeStartupScheduler } from './channel-contracts';
 import type { ClaudeChannelIdentity } from '../native/contracts';
+const { scheduleTimeout } = require('../../src/scheduled-callback') as {
+  scheduleTimeout: (label: string, callback: () => void, delayMs: number) => NodeJS.Timeout;
+};
 
 export const STARTUP_RECHECK_DELAY_MS = 1000;
-
-export type StartupRecoveryScheduler = {
-  setTimeout: (callback: () => void, delayMs: number) => unknown;
-  clearTimeout: (handle: unknown) => void;
-};
 
 export type StartupRecoveryOptions = {
   socketPath: string;
@@ -17,7 +15,7 @@ export type StartupRecoveryOptions = {
   readBinding: () => ClaudeBinding | null | undefined;
   signal: AbortSignal;
   startupCancellation: Promise<never>;
-  scheduler?: StartupRecoveryScheduler;
+  scheduler?: ClaudeStartupScheduler;
 };
 
 export type IncumbentPin = {
@@ -28,9 +26,9 @@ export type IncumbentPin = {
   lockOwner: socketOwnership.OwnerMarkerSnapshot;
 };
 
-const defaultScheduler: StartupRecoveryScheduler = {
-  setTimeout: (callback, delayMs) => setTimeout(callback, delayMs),
-  clearTimeout: handle => clearTimeout(handle as NodeJS.Timeout)
+const defaultScheduler: ClaudeStartupScheduler = {
+  schedule: (callback, delayMs) => scheduleTimeout('Claude startup recheck', callback, delayMs),
+  cancel: handle => clearTimeout(handle as NodeJS.Timeout)
 };
 
 function sameSocketIdentity(left: socketOwnership.SocketPathIdentity, right: socketOwnership.SocketPathIdentity): boolean {
@@ -108,16 +106,16 @@ async function waitForDelay(options: StartupRecoveryOptions): Promise<void> {
         if (settled) return;
         settled = true;
         options.signal.removeEventListener('abort', onAbort);
-        scheduler.clearTimeout(handle);
+        scheduler.cancel(handle);
         resolve();
       };
       const onAbort = (): void => {
         if (settled) return;
         settled = true;
-        scheduler.clearTimeout(handle);
+        scheduler.cancel(handle);
         options.signal.removeEventListener('abort', onAbort);
       };
-      const handle = scheduler.setTimeout(finish, STARTUP_RECHECK_DELAY_MS);
+      const handle = scheduler.schedule(finish, STARTUP_RECHECK_DELAY_MS);
       options.signal.addEventListener('abort', onAbort, { once: true });
     }),
     options.startupCancellation

@@ -20,11 +20,11 @@ const { MESSAGE_STATES, READINESS } = require('../src/state');
 function scheduler() {
   const pending = [];
   return {
-    setTimeout(callback) {
+    schedule(callback) {
       pending.push(callback);
       return callback;
     },
-    clearTimeout(callback) {
+    cancel(callback) {
       const index = pending.indexOf(callback);
       if (index >= 0) pending.splice(index, 1);
     },
@@ -291,6 +291,29 @@ test('binding handoff cancels the waiter before a new bind', { timeout: 8000 }, 
   assert.equal(waiter.ready, false);
   assert.equal(incumbent.ready, true);
   await incumbent.stop();
+});
+
+test('binding change during lock acquisition refuses before socket preparation', { timeout: 8000 }, async t => {
+  const f = bindFixture(t);
+  const originalAcquire = socketOwnership.acquireSocketLock;
+  t.mock.method(socketOwnership, 'acquireSocketLock', candidate => {
+    const release = originalAcquire(candidate);
+    f.state.rebind({ ...f.state.getBinding('claude'), generation: undefined });
+    return release;
+  });
+  const originalPrepare = socketOwnership.prepareSocket;
+  let preparations = 0;
+  t.mock.method(socketOwnership, 'prepareSocket', async (...args) => {
+    preparations += 1;
+    return originalPrepare(...args);
+  });
+  const waiter = new ClaudeChannel({ state: f.state, nativeId: CLAUDE_ID, socketPath: f.socket, mcp: quietMcp() });
+  t.after(async () => { await waiter.stop().catch(() => {}); });
+  await assert.rejects(waiter.start(), /binding changed during startup recovery/);
+  assert.equal(preparations, 0);
+  assert.equal(waiter.ready, false);
+  assert.equal(fs.existsSync(f.socket), false);
+  originalAcquire(f.socket)();
 });
 
 test('SDK initialization completes while waiting and close cancels startup', { timeout: 8000 }, async t => {
