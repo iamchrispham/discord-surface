@@ -1,5 +1,7 @@
 'use strict';
 
+const { scheduleMicrotask } = require('../scheduled-callback');
+
 function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STATES, CODEX_VALIDATION_KINDS, recoveryKind, waitForRecoveryOperation, startReconciliationLookup, recoveryFetch, attachReconciliationWaiter, storeReconciliationSnapshot, hasReconciliationLookup, assertPublicThread, storedChannelMatches, conductorMarkerMatchesTopic, DISPATCH_OUTCOMES }) {
   return {
     async reconcilePending(before, signal, readyOnly = false, channelIds = null, messageIds = null) {
@@ -42,7 +44,7 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
         }
         if (reconciliationRetryQueued || !reconciliationRetryMessageIds.length) return;
         reconciliationRetryQueued = true;
-        queueMicrotask(() => {
+        scheduleMicrotask('reply reconciliation retry', () => {
           // Drain this batch before the awaited pass so later settlements can queue a new one.
           reconciliationRetryQueued = false;
           const retryMessageIds = reconciliationRetryMessageIds.splice(0);
@@ -96,7 +98,7 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
             return;
           }
           retry(immediateRetryMessageIds).then(recoverBlocked).catch(() => {});
-        });
+        }, this.logger);
       };
       const storedMessages = new Map();
       const storedMessageFor = message => {

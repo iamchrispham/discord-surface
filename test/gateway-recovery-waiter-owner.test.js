@@ -281,3 +281,23 @@ test('public waiter factory retains completion and stop semantics', async (t) =>
   assert.deepEqual(stillStoppedB, { ready: false, state: 'stopped' }, 'the settled result stays stopped');
   t.after(() => waiterB.stop());
 });
+
+test('a waiter whose deadline result read throws still settles unavailable and keeps the process running', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const ownerModule = require(path.resolve(__dirname, '..', 'src', 'discord', 'transport-recovery-waiter.js'));
+  const makeResult = () => { throw new Error('database is locked'); };
+  const waiter = ownerModule.createTransportRecoveryWaiter(null, Date.now(), makeResult, 0);
+  const parent = { results: [], childFinished(result) { parent.results.push(result); } };
+  waiter.parents.add(parent);
+  const lines = [];
+  const write = process.stderr.write;
+  process.stderr.write = chunk => { lines.push(String(chunk)); return true; };
+  try { t.mock.timers.tick(1); }
+  finally { process.stderr.write = write; }
+  let settled = null;
+  waiter.promise.then(result => { settled = result; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(settled, { ready: false, state: 'unavailable' }, 'the caller must see a result, not hang');
+  assert.deepEqual(parent.results, [{ ready: false, state: 'unavailable' }]);
+  assert.match(lines.join(''), /transport recovery deadline callback failed: database is locked/);
+});

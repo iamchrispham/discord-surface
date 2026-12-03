@@ -1,5 +1,7 @@
 'use strict';
 
+const { scheduleTimeout } = require('../scheduled-callback');
+
 function createLiveCheckpointHandlers({
   heldParentRequestIds,
   CODEX_VALIDATION_KINDS,
@@ -108,22 +110,29 @@ function createLiveCheckpointHandlers({
         if (this.liveCheckpointRetryTimer) return;
         const retryDelay = Math.min(this.liveCheckpointRetryDelayMs || LIVE_CHECKPOINT_RETRY_INITIAL_DELAY_MS, LIVE_CHECKPOINT_RETRY_MAX_DELAY_MS);
         this.liveCheckpointRetryDelayMs = Math.min(retryDelay * 2, LIVE_CHECKPOINT_RETRY_MAX_DELAY_MS);
-        const timer = setTimeout(() => {
+        const timer = scheduleTimeout('live checkpoint retry', () => {
           if (this.liveCheckpointRetryTimer === timer) this.liveCheckpointRetryTimer = null;
           const channels = this.liveCheckpointRetryChannels || new Set();
           this.liveCheckpointRetryChannels = null;
           if (this.stopping || this.recoveryPromise || this.liveCheckpointPromise) return;
           const retryCounts = new Map();
-          for (const channelId of channels) {
-            if (!this.state.getMessageRoute(channelId)?.binding.active) continue;
-            if (this.isPreAdoptionRetryableThread(channelId)) continue;
-            const count = this.liveIntakeCounts.get(channelId) || 0;
-            if (count < this.liveCheckpointThreshold) continue;
-            retryCounts.set(channelId, count);
-            this.liveIntakeCounts.set(channelId, 0);
+          try {
+            for (const channelId of channels) {
+              if (!this.state.getMessageRoute(channelId)?.binding.active) continue;
+              if (this.isPreAdoptionRetryableThread(channelId)) continue;
+              const count = this.liveIntakeCounts.get(channelId) || 0;
+              if (count < this.liveCheckpointThreshold) continue;
+              retryCounts.set(channelId, count);
+              this.liveIntakeCounts.set(channelId, 0);
+            }
+          } catch (error) {
+            // A failed read keeps these channels on the retry instead of dropping them.
+            this.scheduleLiveCheckpointRetry(new Map([...channels].map(channelId =>
+              [channelId, retryCounts.get(channelId) ?? this.liveIntakeCounts.get(channelId) ?? 0])));
+            throw error;
           }
           if (retryCounts.size) this.beginLiveCheckpoint(retryCounts, { allowPendingRecovery: false });
-        }, retryDelay);
+        }, retryDelay, this.logger);
         timer.unref?.();
         this.liveCheckpointRetryTimer = timer;
       },
