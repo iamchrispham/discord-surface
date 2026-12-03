@@ -5,13 +5,15 @@ import type { Readiness } from './topic';
 import { DECISION_BUTTON_LIMIT, encodeDecisionCustomId } from './discord-interaction';
 import {
   CANONICAL_OPERATIONS, CANONICAL_RUN_STATUSES, resolveCanonicalRoute, runCanonicalOperation,
-  type CanonicalRegisterInput, type CanonicalRouteOptions
+  type CanonicalMenuItem, type CanonicalOperationResult, type CanonicalRegisterInput, type CanonicalRouteOptions
 } from './decision-canonical';
+import { processFailureReason } from './decision-canonical/process';
 import {
   DECISION_TRANSPORT_OUTCOMES, DecisionError,
   type DecisionBinding, type DecisionBindingInput, type DecisionPresentationInput,
   type DecisionPresentationResult, type DecisionPresentation, type DecisionTransportOutcome
 } from './state/decision';
+import { operatorMention, withOperatorMention, type AllowedMentions, type OperatorMention } from './operator-mention';
 
 export interface DecisionRequest extends CanonicalRegisterInput {
   channelId: string;
@@ -40,6 +42,7 @@ interface MessageOptions {
   content: string;
   components: ButtonRow[];
   nonce: string;
+  allowedMentions: AllowedMentions;
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
 }
@@ -107,7 +110,36 @@ export function readDecisionRequest(filename: string): DecisionRequest {
   }
 }
 
-function presentationPayload(request: DecisionRequest, raw: unknown) {
+interface DecisionAnswer {
+  key: string;
+  consequence?: string;
+}
+
+const CANONICAL_RESEARCH_ANSWER: DecisionAnswer = { key: 'research', consequence: 'you decide: panel it, then act on the verdict within existing gates' };
+
+function decisionContent(question: string, answers: readonly DecisionAnswer[]): string {
+  return `${question}\n\n${answers.map(({ key, consequence }) => consequence === undefined ? key : `${key}: ${consequence}`).join('\n')}`;
+}
+
+// Mirrors the canonical register's menu shaping so the length check can run before registration spends the request id.
+function registeredContent(request: DecisionRequest): string {
+  const answers = (request.menu as readonly (string | CanonicalMenuItem)[]).map((item): DecisionAnswer => {
+    const raw = typeof item === 'string' ? item : item.consequence ? `${item.key}=${item.consequence}` : item.key;
+    const separator = raw.indexOf('=');
+    if (separator === -1) return { key: raw.toLowerCase() };
+    return { key: raw.slice(0, separator).toLowerCase(), consequence: raw.slice(separator + 1) || undefined };
+  });
+  if (!answers.some(answer => answer.key === CANONICAL_RESEARCH_ANSWER.key)) answers.push(CANONICAL_RESEARCH_ANSWER);
+  return decisionContent(request.question, answers);
+}
+
+function assertMentionFits(mention: OperatorMention, content: string): void {
+  if (withOperatorMention(mention, content).length > 2000) {
+    throw new DecisionError('complete decision with operator mention exceeds one Discord message');
+  }
+}
+
+function presentationPayload(request: DecisionRequest, raw: unknown, mention: OperatorMention, enforceMentionLimit: boolean) {
   const payload = record(raw);
   if (payload.ok !== true || payload.operation !== CANONICAL_OPERATIONS.REGISTER ||
       payload.namespace !== request.namespace || payload.request_id !== request.requestId || payload.target !== request.target) {
@@ -122,15 +154,25 @@ function presentationPayload(request: DecisionRequest, raw: unknown) {
   if (new Set(keys).size !== keys.length) throw new DecisionError('canonical menu contains duplicate keys');
   const consequences = payload.consequences === undefined ? {} : record(payload.consequences);
   if (Object.keys(consequences).some(key => !keys.includes(key))) throw new DecisionError('canonical consequence has no answer key');
-  const lines = keys.map(key => consequences[key] === undefined ? key : `${key}: ${text(consequences[key], 'canonical consequence', 2000)}`);
-  const content = `${request.question}\n\n${lines.join('\n')}`;
-  if (content.length > 2000) throw new DecisionError('complete decision exceeds one Discord message');
+  const content = decisionContent(request.question, keys.map(key => ({
+    key, consequence: consequences[key] === undefined ? undefined : text(consequences[key], 'canonical consequence', 2000)
+  })));
+  if (enforceMentionLimit) assertMentionFits(mention, content);
   const components: ButtonRow[] = [];
   keys.forEach((key, index) => {
     if (index % 5 === 0) components.push({ type: 1, components: [] });
     components[components.length - 1].components.push({ type: 2, style: 2, label: key, custom_id: encodeDecisionCustomId(qid, index) });
   });
   return { qid, generation, keys, content, components };
+}
+
+function refusalReason(result: CanonicalOperationResult): string {
+  const refusal = result.payload?.error;
+  if (typeof refusal === 'string' && refusal.trim()) return refusal;
+  const { code, message } = (refusal ?? {}) as { code?: unknown; message?: unknown };
+  const named = [code, message].filter(part => typeof part === 'string' && part.trim());
+  if (named.length) return named.join(': ');
+  return processFailureReason(result.operation, result.status, result);
 }
 
 export async function presentDecision({ state, request: raw, token, canonical = {}, signal, authorizeOrdinary, fetchImpl }: {
@@ -143,6 +185,7 @@ export async function presentDecision({ state, request: raw, token, canonical = 
   fetchImpl?: typeof fetch;
 }): Promise<DecisionPresentation> {
   const request = parseDecisionRequest(raw);
+  const mention = operatorMention(state.requireConfig().operatorId);
   const candidate = state.getBinding(request.channelId);
   if (!candidate) throw new DecisionError('decision binding is unavailable');
   const ordinary = state.isOrdinaryBindingRecord(candidate);
@@ -150,6 +193,7 @@ export async function presentDecision({ state, request: raw, token, canonical = 
   if (binding.readiness !== READINESS.READY) throw new DecisionError('decision binding is not ready');
   if (ordinary) await authorizeOrdinary(binding);
   const previous = state.findDecisionPresentation(request);
+  if (previous === null) assertMentionFits(mention, registeredContent(request));
   const savedRoute = previous?.canonicalRoute;
   if (savedRoute && ((canonical.executable !== undefined && path.resolve(canonical.executable) !== savedRoute.executable) ||
       (canonical.stateRoot !== undefined && path.resolve(canonical.stateRoot) !== savedRoute.stateRoot))) {
@@ -162,9 +206,9 @@ export async function presentDecision({ state, request: raw, token, canonical = 
   const route = await resolveCanonicalRoute({ ...selected, signal });
   const registration = await runCanonicalOperation(route, CANONICAL_OPERATIONS.REGISTER, request, { ...selected, signal });
   if (registration.status !== CANONICAL_RUN_STATUSES.COMPLETE || registration.payload?.ok !== true) {
-    throw new DecisionError(`canonical registration incomplete: ${registration.error?.message || registration.payload?.error || registration.status}`);
+    throw new DecisionError(`canonical registration incomplete: ${refusalReason(registration)}`);
   }
-  const body = presentationPayload(request, registration.payload);
+  const body = presentationPayload(request, registration.payload, mention, previous === null);
   const saved = state.registerDecisionPresentation({
     presentationId: body.qid, namespace: request.namespace, requestId: request.requestId, qid: body.qid, questionGeneration: body.generation,
     target: request.target, guildId: binding.guildId, channelId: binding.channelId,
@@ -179,7 +223,8 @@ export async function presentDecision({ state, request: raw, token, canonical = 
   try {
     const current = resolveDirectBinding(state, { ...request, ordinary });
     if (current.readiness !== READINESS.READY) throw Object.assign(new DecisionError('decision binding is no longer ready'), { outcome: DECISION_TRANSPORT_OUTCOMES.NOT_SENT });
-    const sent = await sendDiscordMessage({ token, channelId: binding.channelId, content: body.content, components: body.components,
+    const sent = await sendDiscordMessage({ token, channelId: binding.channelId, content: withOperatorMention(mention, body.content),
+      allowedMentions: mention.allowedMentions, components: body.components,
       nonce: discordNonce(`decision-presentation:${binding.channelId}:${body.qid}:${body.generation}`, 0), signal, fetchImpl });
     messageId = text(sent.id, 'sent message id', 128);
     outcome = DECISION_TRANSPORT_OUTCOMES.SENT;

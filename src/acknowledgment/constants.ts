@@ -3,6 +3,7 @@ export const {
   MESSAGE_STATES,
   NATIVE_ACK_RECEIPT,
   StaleGenerationError,
+  StateCorruptError,
   validateNativeId
 } = require('../../src/state') as {
   AuthorizationError: typeof Error;
@@ -22,6 +23,7 @@ export const {
   };
   NATIVE_ACK_RECEIPT: string;
   StaleGenerationError: typeof Error;
+  StateCorruptError: typeof Error;
   validateNativeId: (value: unknown) => unknown;
 };
 

@@ -1,8 +1,11 @@
+const { StateCorruptError } = require('./errors');
+
 const ROUTE_RECEIPT = 'legacy-agent-request-route';
 
 function isLegacyParentRequest(message) {
-  return message.agentMessage?.kind === 'request' &&
-    message.agentMessage.target.channelId === message.channelId;
+  if (message.agentMessage?.kind !== 'request') return false;
+  if (!message.agentMessage.target) throw new StateCorruptError('agent request packet has no target');
+  return message.agentMessage.target.channelId === message.channelId;
 }
 
 function frozenRoute(state, message) {
@@ -11,13 +14,13 @@ function frozenRoute(state, message) {
   if (!row) return null;
   let detail;
   try { detail = JSON.parse(row.detail); }
-  catch { throw new Error('legacy agent request route receipt is malformed'); }
+  catch { throw new StateCorruptError('legacy agent request route receipt is malformed'); }
   if (!isLegacyParentRequest(message) || !detail || typeof detail !== 'object' ||
       typeof detail.threadId !== 'string' || !detail.threadId || detail.threadId === message.channelId ||
       detail.parentChannelId !== message.channelId || detail.guildId !== message.guildId ||
       detail.provider !== message.provider || detail.nativeId !== message.nativeId ||
       detail.generation !== message.generation) {
-    throw new Error('legacy agent request route receipt is malformed');
+    throw new StateCorruptError('legacy agent request route receipt is malformed');
   }
   return detail.threadId;
 }

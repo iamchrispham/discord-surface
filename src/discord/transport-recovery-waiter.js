@@ -1,5 +1,7 @@
 'use strict';
 
+const { scheduleTimeout } = require('../scheduled-callback');
+
 function createTransportRecoveryWaiter(scope, deadline, makeResult, deadlineGraceMs) {
   let resolveWaiter;
   const waiter = {
@@ -19,7 +21,7 @@ function createTransportRecoveryWaiter(scope, deadline, makeResult, deadlineGrac
   const armTimer = () => {
     if (!Number.isFinite(waiter.deadline)) return;
     if (waiter.timer) clearTimeout(waiter.timer);
-    waiter.timer = setTimeout(() => waiter.settle({ ready: false, state: 'unavailable' }),
+    waiter.timer = scheduleTimeout('transport recovery deadline', () => waiter.settle({ ready: false, state: 'unavailable' }),
       Math.max(0, waiter.deadline - Date.now()) + deadlineGraceMs);
   };
   waiter.extendDeadline = nextDeadline => {
@@ -35,9 +37,12 @@ function createTransportRecoveryWaiter(scope, deadline, makeResult, deadlineGrac
     if (waiter.settled) return;
     waiter.settled = true;
     if (waiter.timer) clearTimeout(waiter.timer);
-    const result = makeResult(waiter, fallback);
-    resolveWaiter(result);
-    notifyParents(result);
+    let result = { ready: false, state: 'unavailable' };
+    try { result = makeResult(waiter, fallback); }
+    finally {
+      resolveWaiter(result);
+      notifyParents(result);
+    }
   };
   waiter.stop = () => {
     if (waiter.settled) return;

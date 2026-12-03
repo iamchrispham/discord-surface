@@ -50,7 +50,7 @@ export { samePeerAgentPacket } from './direct-post/outcome-identity';
 
 const identityKeys: readonly (keyof DirectPostPartMeta)[] = [
   'textHash', 'inReplyTo', 'channelId', 'guildId', 'provider', 'nativeId', 'generation',
-  'conductorId', 'repoKey', 'partCount', 'deliveryChannelId', 'agentPacket', 'agentRequestTarget', 'watcherNotice', 'caption', 'fileManifest'
+  'conductorId', 'repoKey', 'partCount', 'deliveryChannelId', 'agentPacket', 'agentRequestTarget', 'watcherNotice', 'caption', 'fileManifest', 'page'
 ];
 
 function validateMeta(meta: DirectPostPartMeta | null | undefined, BindingError: DirectPostErrorConstructor, assertText: DirectPostDependencies['assertText']): asserts meta is DirectPostPartMeta {

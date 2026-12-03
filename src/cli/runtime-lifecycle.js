@@ -100,6 +100,7 @@ function createRuntimeLifecycle({ openState, pathsFor, SurfaceState, resolveCour
         state,
         stateDir: paths.stateDir,
         observeOptions: { timeoutMs: Number(args['reply-timeout-ms'] || 120000) },
+        logger: message => process.stderr.write(`discord-surface: ${message}\n`),
         onReady: () => bindingWake.start(),
         courierRoute
       });
