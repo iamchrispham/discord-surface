@@ -5,6 +5,7 @@ const path = require('node:path');
 const { ClaudeChannel, CLAUDE_PICKUP_ACKNOWLEDGMENT } = require('./claude-channel');
 const { agentCompletionCommand, watcherNoticeCompletionCommand, messageRequest } = require('./native');
 const { MESSAGE_STATES, normalizeAttachments } = require('./state');
+const { scheduleInterval } = require('./scheduled-callback');
 
 const PAYLOAD_SCHEMA_VERSION = 7;
 const MONITOR_DEDUPE_CLEANUP_INTERVAL_MS = 1000;
@@ -175,7 +176,7 @@ function createMonitorMcp({ state, stateDir, dbPath = path.join(path.resolve(sta
       if (!message || !MONITOR_DEDUPE_STATES.has(message.state)) entries.delete(key);
     }
   };
-  const cleanupTimer = setInterval(pruneEntries, MONITOR_DEDUPE_CLEANUP_INTERVAL_MS);
+  const cleanupTimer = scheduleInterval('monitor dedupe cleanup', pruneEntries, MONITOR_DEDUPE_CLEANUP_INTERVAL_MS);
   cleanupTimer.unref?.();
   let closed = false;
   let transportNotified = false;

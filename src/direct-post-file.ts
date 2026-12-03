@@ -39,6 +39,7 @@ export interface DirectPostFilePreparation extends DirectPostFileManifest {
   generation: number;
   operatorId: string;
   inReplyTo: string | null;
+  page?: true;
   conductorId?: string | null;
   repoKey?: string | null;
   ownerPid: number;

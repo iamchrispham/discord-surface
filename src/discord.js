@@ -44,6 +44,7 @@ const { sendDiscordMessage, fetchDiscordChannel } = require('./discord/http-tran
 const { sendGatewayTransportReceipt } = require('./discord/transport-receipts');
 const { createSurfaceConsumer: createSurfaceConsumerImpl } = require('./discord/surface-consumer');
 const { createGatewayLifecycleHandlers } = require('./discord/lifecycle');
+const { scheduleMicrotask, scheduleTimeout } = require('./scheduled-callback');
 
 const requireInstalled = require;
 const DEFERRED_HANDOFF_RECOVERY_INITIAL_DELAY_MS = 100;
@@ -106,7 +107,7 @@ function waitForRecoveryOperation(operation, signal, deadline, onDeadline = null
       callback(value);
     };
     const onAbort = () => finish(reject, recoveryError(CODEX_VALIDATION_KINDS.STOPPED, 'Discord recovery was stopped'));
-    timer = setTimeout(() => {
+    timer = scheduleTimeout('Discord recovery deadline', () => {
       try { onDeadline?.(); } finally { finish(reject, recoveryError(CODEX_VALIDATION_KINDS.DEADLINE, 'Discord recovery deadline exceeded')); }
     }, remaining);
     signal?.addEventListener('abort', onAbort, { once: true });
@@ -383,6 +384,7 @@ class DiscordGateway {
       state,
       interactionFetch: this.interactionFetch,
       callbackTimeoutMs: this.interactionCallbackTimeoutMs,
+      logger: line => this.logger(line),
       waitForDispatch: (channelId, signal) => this.waitForInteractionDispatch({ channelId }, signal),
       processAccepted: (message, signal, options) => this.consumer.processAccepted(message, signal, options),
       project: (input, signal) => this.projectDecisionMessage(input, signal)
@@ -535,7 +537,7 @@ class DiscordGateway {
         throw new Error('decision projection authorization is no longer valid');
       }
     }
-    return message.edit({ content: answer, components: [] });
+    return message.edit({ embeds: [{ description: answer }], components: [] });
   }
 
   async sendInteractionRejection(interaction, reason, signal) {
@@ -618,7 +620,7 @@ class DiscordGateway {
   flushLegacyParentReconciliation() {
     if (this.stopping || !this.started || this.pendingLegacyParentRecoveryQueued) return;
     this.pendingLegacyParentRecoveryQueued = true;
-    queueMicrotask(() => {
+    scheduleMicrotask('legacy parent reconciliation', () => {
       this.pendingLegacyParentRecoveryQueued = false;
       if (this.stopping || !this.started) return;
       const channelIds = [...(this.pendingLegacyParentRecoveryChannels || [])];
@@ -637,7 +639,7 @@ class DiscordGateway {
       }).catch(recoveryError => {
         this.logger(`legacy parent recovery after thread boundary failed: ${recoveryError.message}`);
       });
-    });
+    }, this.logger);
   }
 
   noteThreadBoundaryTransition(previous, updated) {
@@ -830,7 +832,7 @@ class DiscordGateway {
       this.deferredHandoffRecoveryTimer = null;
     }
     this.deferredHandoffRecoveryDelayMs = Math.min(delay * 2, DEFERRED_HANDOFF_RECOVERY_MAX_DELAY_MS);
-    const timer = setTimeout(() => {
+    const timer = scheduleTimeout('deferred handoff recovery', () => {
       if (this.deferredHandoffRecoveryTimer !== timer) return;
       this.deferredHandoffRecoveryTimer = null;
       this.deferredHandoffRecoveryTimerDeadline = null;
@@ -903,7 +905,7 @@ class DiscordGateway {
           this.deferredHandoffRecoveryDelayMs = DEFERRED_HANDOFF_RECOVERY_INITIAL_DELAY_MS;
         }
       });
-    }, delay);
+    }, delay, this.logger);
     timer.unref?.();
     this.deferredHandoffRecoveryTimer = timer;
     this.deferredHandoffRecoveryTimerDeadline = timerDeadline;
@@ -911,9 +913,11 @@ class DiscordGateway {
 
   schedulePendingHandoffRecoveryPoll() {
     if (this.stopping || !this.started || this.pendingHandoffRecoveryPollTimer) return;
-    const timer = setTimeout(() => {
+    const timer = scheduleTimeout('pending handoff recovery poll', () => {
       if (this.pendingHandoffRecoveryPollTimer === timer) this.pendingHandoffRecoveryPollTimer = null;
       if (this.stopping || !this.started) return;
+      // Re-arm before the reads so a failed read does not end the poll.
+      this.schedulePendingHandoffRecoveryPoll();
       const pendingHandoffChannels = new Set(this.state.listPendingOrdinaryHandoffChannels?.() || []);
       for (const binding of this.state.listBindings?.() || []) {
         if (binding.active && binding.readiness === READINESS.PENDING && this.state.isOrdinaryBinding?.(binding)) {
@@ -923,8 +927,7 @@ class DiscordGateway {
       for (const channelId of pendingHandoffChannels) {
         this.scheduleDeferredHandoffRecovery(channelId, { pendingGeneration: true });
       }
-      this.schedulePendingHandoffRecoveryPoll();
-    }, PENDING_HANDOFF_RECOVERY_POLL_MS);
+    }, PENDING_HANDOFF_RECOVERY_POLL_MS, this.logger);
     timer.unref?.();
     this.pendingHandoffRecoveryPollTimer = timer;
   }
@@ -1048,13 +1051,13 @@ class DiscordGateway {
       };
       if (this.stopping || this.recoveryRetryScheduledChannels.has(channelId) || nativeProofHeld()) return;
       this.recoveryRetryScheduledChannels.add(channelId);
-      queueMicrotask(() => {
+      scheduleMicrotask('intake boundary retry', () => {
         this.recoveryRetryScheduledChannels.delete(channelId);
         if (this.stopping || !this.isCurrentLifecycle(lifecycleEpoch) || nativeProofHeld()) return;
         this.recoverTransport(reason, lifecycleEpoch, [channelId], retryDeadline).catch(error => {
           this.logger(`Discord intake boundary retry failed: ${error.message}`);
         });
-      });
+      }, this.logger);
     };
     let failure = null;
     for (const binding of bindings) {

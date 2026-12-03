@@ -93,6 +93,7 @@
     "src/direct-post/source.ts",
     "src/direct-post/delivery-identity.ts",
     "src/direct-post/request-values.ts",
+    "src/operator-mention.ts",
     "src/decision-canonical.ts",
     "src/decision-canonical/contracts.ts",
     "src/decision-canonical/process.ts",

@@ -1,5 +1,6 @@
 import { generationValue, resolveDirectBinding, resolveDedupeKey, requestIdFor, canonicalAddress, resolveAgentAddress, verifyAgentDestination, partMeta } from './direct-post/delivery-identity';
-import { readTextFile, prepareFileSource } from './direct-post/source';
+import { readTextFile, prepareFileSource, mentionedParts } from './direct-post/source';
+import { operatorMention, type AllowedMentions } from './operator-mention';
 import { hash, requiredString, inReplyToValue, errorMessage } from './direct-post/request-values';
 import {
   AGENT_ROUTING_VERSION,
@@ -100,6 +101,7 @@ const { sendDiscordMessage } = require('../src/discord') as {
     } | null;
     agentAttachment?: Buffer | null;
     fileAttachment?: { bytes: Buffer; filename: string } | null;
+    allowedMentions?: AllowedMentions;
   }) => Promise<DiscordMessage>;
 };
 
@@ -119,9 +121,11 @@ async function runDirectPost(input: DirectPostInput): Promise<DirectPostResult> 
     agentThreadId = null, agentMode = false,
     dedupeKey, requestId: legacyRequestId, inReplyTo, signal, fetchImpl, timeoutMs, ordinary = false,
     agentTarget = null, agentKind = KINDS.REQUEST, agentReplyTo = null,
-    agentPresentation = AGENT_PRESENTATIONS.LEGACY, attachmentFile, resume = false, stateDir, watcherNotice = null,
+    agentPresentation = AGENT_PRESENTATIONS.LEGACY, attachmentFile, resume = false, page = false, stateDir, watcherNotice = null,
     preparedTextSource, agentDestinationCurrent = null, bindingCurrent = null, custodyKey, peerRouting = false } =
     input as DirectPostInput & { agentThreadId?: string | null };
+  const isAgentMessage = agentMode || watcherNotice !== null || agentThreadId !== null || agentTarget !== null || agentKind === KINDS.RESULT;
+  if (page && (isAgentMessage || peerRouting)) throw new BindingError('the page marker is not accepted on agent, peer or watcher sends');
   const binding = watcherNotice
     ? watcherNotice.binding
     : resolveDirectBinding(state, { nativeId, generation: generationValue(generation), channelId, provider, ordinary });
@@ -137,8 +141,8 @@ async function runDirectPost(input: DirectPostInput): Promise<DirectPostResult> 
     state.authorizeWatcherNoticeSend(watcherNotice.packet);
   }
   const operatorId = state.requireConfig().operatorId;
+  const requestedMention = page ? operatorMention(operatorId) : null;
   const replyTarget = inReplyToValue(inReplyTo);
-  const isAgentMessage = agentMode || watcherNotice !== null || agentThreadId !== null || agentTarget !== null || agentKind === KINDS.RESULT;
   const fileRequested = attachmentFile !== undefined || resume;
   if (!Object.values(AGENT_PRESENTATIONS).includes(agentPresentation)) {
     throw new BindingError(`unsupported agent presentation: ${agentPresentation}`);
@@ -179,7 +183,7 @@ async function runDirectPost(input: DirectPostInput): Promise<DirectPostResult> 
   try {
     source = fileRequested
       ? prepareFileSource({ state, requestId: explicitRequestId as string, textFile, attachmentFile, resume, stateDir,
-        binding, operatorId, inReplyTo })
+        binding, operatorId, inReplyTo, mention: requestedMention })
       : preparedTextSource !== undefined
         ? {
           sourcePath: preparedTextSource.sourcePath,
@@ -196,6 +200,9 @@ async function runDirectPost(input: DirectPostInput): Promise<DirectPostResult> 
     source = { sourcePath: requestedSourcePath, text: legacy.packet.text, textHash: hash(legacy.packet.text), parts: [legacy.packet.text] };
   }
   const effectiveReplyTarget = source.filePreparation?.inReplyTo ?? replyTarget;
+  const marked = source.filePreparation ? source.filePreparation.page === true : page;
+  const mention = marked ? requestedMention ?? operatorMention(operatorId) : null;
+  if (mention !== null) source = { ...source, parts: mentionedParts(mention, source.text) };
   let deliveryTarget: AgentAddress | null = null;
   let agentPacket: AgentMessage | null = null;
   let agentRequestTarget: AgentAddress | null = null;
@@ -351,6 +358,7 @@ async function runDirectPost(input: DirectPostInput): Promise<DirectPostResult> 
       legacyMigration, agentRequestTarget,
       legacy === null && isAgentMessage ? AGENT_ROUTING_VERSION : null, peerRouting);
     if (deliveryTarget !== null) meta.deliveryChannelId = deliveryTarget.channelId;
+    if (mention !== null) meta.page = true;
     if (deliveryTarget !== null) {
       let existing;
       try { existing = state.inspectDirectPostPart(meta); }
@@ -430,6 +438,7 @@ async function runDirectPost(input: DirectPostInput): Promise<DirectPostResult> 
         fileAttachment: source.fileManifest ? { bytes: readDirectPostFileSnapshot(source.fileManifest), filename: source.fileManifest.filename } : null,
         nonce: claim.nonce,
         messageReference: effectiveReplyTarget === null ? null : { message_id: effectiveReplyTarget, channel_id: binding.channelId, fail_if_not_exists: true },
+        allowedMentions: partIndex === 0 ? mention?.allowedMentions : undefined,
         signal, fetchImpl, timeoutMs });
       const outcome = state.recordDirectPostOutcome(requestId, claim.attemptId, 'sent', { messageId: String(sent.id), status: 200 });
       parts.push({ index: partIndex, status: outcome.outcome, messageId: outcome.messageId });

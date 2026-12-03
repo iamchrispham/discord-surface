@@ -1,5 +1,6 @@
 const { COURIER_OUTCOMES, COURIER_RECOVERY_TRIGGERS } = require('../state/courier-route');
 const { MESSAGE_STATES } = require('../state');
+const { scheduleTimeout } = require('../scheduled-callback');
 
 function createCourierPickupDeadline(state, messageId, signal, timeoutMs = 120000) {
   const observer = new AbortController();
@@ -22,7 +23,7 @@ function createCourierPickupDeadline(state, messageId, signal, timeoutMs = 12000
     if (record?.outcome?.outcome !== COURIER_OUTCOMES.SUBMITTED ||
         !Number.isFinite(createdAt) || !Number.isFinite(timeoutMs) || timeoutMs <= 0) return;
     armed = true;
-    timer = setTimeout(() => {
+    timer = scheduleTimeout('courier pickup deadline', () => {
       timer = null;
       if (!signal?.aborted) {
         try {

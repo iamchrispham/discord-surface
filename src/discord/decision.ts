@@ -104,6 +104,15 @@ export interface DecisionConsumerOptions {
   project?: (input: DecisionProjectionInput, signal?: AbortSignal) => Promise<unknown>;
   resolveRoute?: typeof resolveCanonicalRoute;
   runCanonical?: typeof runCanonicalOperation;
+  now?: () => number;
+  logger?: (line: string) => void;
+}
+
+export interface DecisionClickTiming {
+  clickAt: number | null;
+  handlerAt: number;
+  admittedAt: number | null;
+  callbackAt: number | null;
 }
 
 export interface DecisionConsumerResult {
@@ -117,6 +126,7 @@ export interface DecisionConsumerResult {
   canonical?: DecisionCanonicalResult | null;
   message?: DecisionMessage | null;
   native?: unknown;
+  timing?: DecisionClickTiming;
 }
 
 interface CanonicalPayload {
@@ -226,6 +236,18 @@ function invalidResult(reason: DecisionReason = DECISION_REASONS.INVALID_DECISIO
   return { handled: true, accepted: false, reason };
 }
 
+// Offsets run from the click's own timestamp, the clock Discord's 3-second reply limit uses.
+function timingLine(interactionId: string, timing: DecisionClickTiming, callback?: InteractionCallbackResult, refusal?: string): string {
+  const origin = timing.clickAt ?? timing.handlerAt;
+  const offset = (mark: number | null) => mark === null ? '-' : `+${mark - origin}ms`;
+  const clicked = timing.clickAt === null ? 'at an unknown time (offsets from handler start)' : new Date(timing.clickAt).toISOString();
+  const outcome = callback
+    ? [callback.outcome, callback.statusCode, callback.reason && `(${callback.reason})`].filter(Boolean).join(' ')
+    : `not attempted${refusal ? ` (${refusal})` : ''}`;
+  return `decision click ${interactionId} clicked ${clicked}: handler ${offset(timing.handlerAt)}, ` +
+    `admission ${offset(timing.admittedAt)}, callback ${offset(timing.callbackAt)} ${outcome}`;
+}
+
 export function parseDecisionComponent(input: unknown, expectedApplicationId: string | null = null): ParsedComponentInteraction | null {
   return parseComponentInteraction(input, expectedApplicationId);
 }
@@ -236,6 +258,16 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
   const callbackTimeoutMs = options.callbackTimeoutMs;
   const resolveRoute = options.resolveRoute || resolveCanonicalRoute;
   const runCanonical = options.runCanonical || runCanonicalOperation;
+  const now = options.now || (() => Date.now());
+
+  function logTiming(interactionId: string, timing: DecisionClickTiming, callback?: InteractionCallbackResult, refusal?: string): void {
+    try { options.logger?.(timingLine(interactionId, timing, callback, refusal)); } catch {}
+  }
+
+  function refused(parsed: ParsedComponentInteraction, timing: DecisionClickTiming, result: DecisionConsumerResult): DecisionConsumerResult {
+    logTiming(parsed.id, timing, undefined, result.reason);
+    return { ...result, timing };
+  }
 
   async function routeFor(presentation: DecisionPresentation, signal?: AbortSignal): Promise<CanonicalRoute | null> {
     const saved = presentation.canonicalRoute;
@@ -347,13 +379,14 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
   }
 
   async function handleParsed(parsed: ParsedComponentInteraction, signal?: AbortSignal): Promise<DecisionConsumerResult> {
+    const timing: DecisionClickTiming = { clickAt: parsed.createdTimestamp ?? null, handlerAt: now(), admittedAt: null, callbackAt: null };
     const decoded = decodeDecisionCustomId(parsed.customId);
-    if (!decoded) return invalidResult(DECISION_REASONS.INVALID_DECISION_INTERACTION);
+    if (!decoded) return refused(parsed, timing, invalidResult(DECISION_REASONS.INVALID_DECISION_INTERACTION));
     const presentation = state.getDecisionPresentation(decoded.presentationId);
-    if (!presentation) return invalidResult(DECISION_REASONS.UNKNOWN_PRESENTATION);
+    if (!presentation) return refused(parsed, timing, invalidResult(DECISION_REASONS.UNKNOWN_PRESENTATION));
     const binding = bindingInput(state.getBinding(parsed.channelId));
     const selectedKey = presentation.keys[decoded.selectedIndex];
-    if (!binding || !selectedKey) return invalidResult(DECISION_REASONS.PRESENTATION_IDENTITY_MISMATCH);
+    if (!binding || !selectedKey) return refused(parsed, timing, invalidResult(DECISION_REASONS.PRESENTATION_IDENTITY_MISMATCH));
     const admission = state.admitDecisionClickAndBeginCallback({
       interactionId: parsed.id,
       presentationId: presentation.presentationId,
@@ -364,16 +397,19 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
       messageId: parsed.messageId,
       binding
     });
+    timing.admittedAt = now();
     if (!admission.accepted && !(admission.duplicate && admission.continuing && admission.click)) {
-      return { ...invalidResult(admission.reason || DECISION_REASONS.INVALID_DECISION_INTERACTION), duplicate: admission.duplicate, click: admission.click };
+      return refused(parsed, timing, { ...invalidResult(admission.reason || DECISION_REASONS.INVALID_DECISION_INTERACTION), duplicate: admission.duplicate, click: admission.click });
     }
     let callback: InteractionCallbackResult | undefined;
     if (admission.accepted) {
       callback = await sendComponentCallback(parsed, { signal, fetchImpl: interactionFetch, timeoutMs: callbackTimeoutMs });
-      state.recordDecisionCallbackOutcome(parsed.id, transportOutcome(callback.outcome));
+      timing.callbackAt = now();
     }
+    logTiming(parsed.id, timing, callback, admission.duplicate ? 'duplicate' : undefined);
+    if (callback) state.recordDecisionCallbackOutcome(parsed.id, transportOutcome(callback.outcome));
     const click = state.getDecisionClick(parsed.id) || admission.click;
-    if (!click) return invalidResult(DECISION_REASONS.UNKNOWN_INTERACTION);
+    if (!click) return { ...invalidResult(DECISION_REASONS.UNKNOWN_INTERACTION), timing };
     if (options.waitForDispatch && !await options.waitForDispatch(click.channelId, signal)) {
       return {
         handled: true,
@@ -382,11 +418,12 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
         continuing: admission.continuing,
         click,
         message: safeMessage(state, click.interactionId),
-        ...(callback ? { callback } : {})
+        ...(callback ? { callback } : {}),
+        timing
       };
     }
     const continuation = await continueClick(click, signal);
-    return { ...continuation, duplicate: admission.duplicate, continuing: admission.continuing, ...(callback ? { callback } : {}) };
+    return { ...continuation, duplicate: admission.duplicate, continuing: admission.continuing, ...(callback ? { callback } : {}), timing };
   }
 
   async function handle(input: unknown, expectedApplicationId: string | null = null, signal?: AbortSignal): Promise<DecisionConsumerResult | null> {

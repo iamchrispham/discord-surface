@@ -511,7 +511,7 @@ test('schema 1.6 rows migrate additively to 1.8 on reopen', t => {
   assert.equal(accepted.accepted, true);
   f.state.close();
   const legacy = new DatabaseSync(f.db);
-  legacy.exec("DROP INDEX IF EXISTS thread_enrollments_parent_idx; DROP TABLE thread_enrollments; ALTER TABLE messages DROP COLUMN delivery_channel_id; UPDATE meta SET value='1.6' WHERE key='schema';");
+  legacy.exec("DROP INDEX IF EXISTS thread_enrollments_parent_idx; DROP INDEX IF EXISTS messages_delivery_backfill_idx; DROP TABLE thread_enrollments; ALTER TABLE messages DROP COLUMN delivery_channel_id; UPDATE meta SET value='1.6' WHERE key='schema';");
   legacy.close();
   const reopened = f.reopen();
   assert.equal(reopened.getMessage('201').deliveryChannelId, 'parent');

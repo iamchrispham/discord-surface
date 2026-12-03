@@ -214,7 +214,7 @@ function legacyAgentTarget(agentTarget: AgentAddress | AgentAddressEnvelope | Le
 export function resolveAgentReplyRequestMatch(state: DirectPostState, replyTo: string, source: AgentAddress,
   target: AgentAddress | null = null, legacyParent: AgentAddress | null = null,
   BindingError: BindingErrorConstructor, requireLegacy = false, requireFrozenChild = false): AgentReplyRequestMatch {
-  const rows = state.listReceipts();
+  const rows = state.agentMessageReceiptsFor(replyTo);
   const candidates = rows
     .filter(row => row.kind === 'agent-message')
     .map(row => {

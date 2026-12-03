@@ -8,6 +8,8 @@ import {
 import { INTERACTION_ORIGIN, INTERACTION_SOURCES } from './constants';
 import type { InteractionBinding, InteractionInput, InteractionMessage, InteractionState } from './contracts';
 
+const { StateCorruptError } = require('../../../src/state/errors') as { StateCorruptError: ErrorConstructor };
+
 export function parseJson(value: unknown): Record<string, unknown> {
   if (typeof value !== 'string') return {};
   try {
@@ -133,14 +135,14 @@ function materializedSource(value: unknown): value is DecisionResult['canonicalS
 }
 
 function decisionOriginText(value: unknown, max: number): string {
-  if (!validDecisionText(value, max)) throw new Error('decision interaction origin is invalid');
+  if (!validDecisionText(value, max)) throw new StateCorruptError('decision interaction origin is invalid');
   return value;
 }
 
 export function decisionResultForMessage(state: InteractionState, message: InteractionMessage): DecisionResult | null {
   const origin = latestOriginRecord(state, message.id);
   if (!origin) return null;
-  if (origin.malformed) throw new Error('decision interaction origin is invalid');
+  if (origin.malformed) throw new StateCorruptError('decision interaction origin is invalid');
   const detail = origin.detail;
   if (detail.source !== INTERACTION_SOURCES.DECISION_COMPONENT) return null;
 
@@ -161,16 +163,16 @@ export function decisionResultForMessage(state: InteractionState, message: Inter
   const nativeId = decisionOriginText(detail.nativeId, 256);
   const canonicalSource = detail.canonicalSource;
   if (!materializedSource(canonicalSource) || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(questionGeneration)) {
-    throw new Error('decision interaction origin is invalid');
+    throw new StateCorruptError('decision interaction origin is invalid');
   }
   if (typeof detail.generation !== 'number' || !Number.isInteger(detail.generation) || detail.generation < 1) {
-    throw new Error('decision interaction origin is invalid');
+    throw new StateCorruptError('decision interaction origin is invalid');
   }
   const binding = detail.binding;
-  if (!validDecisionBinding(binding)) throw new Error('decision interaction origin is invalid');
+  if (!validDecisionBinding(binding)) throw new StateCorruptError('decision interaction origin is invalid');
   const nativeRecord = latestDecisionNativeRecord(state, interactionId);
   if (!nativeRecord || nativeRecord.malformed || nativeRecord.detail.journal !== DECISION_JOURNAL) {
-    throw new Error('decision interaction native custody is invalid');
+    throw new StateCorruptError('decision interaction native custody is invalid');
   }
   const native = nativeRecord.detail;
   const nativePresentationId = decisionOriginText(native.presentationId, 256);
@@ -195,7 +197,7 @@ export function decisionResultForMessage(state: InteractionState, message: Inter
     nativeReceiptNativeId !== message.nativeId || nativeChannelId !== message.channelId || nativeGuildId !== message.guildId ||
     nativeWorkspace !== message.workspace || native.generation !== message.generation ||
     (native.conductorId || null) !== (message.conductorId || null) || (native.repoKey || null) !== (message.repoKey || null)) {
-    throw new Error('decision interaction native custody does not match message identity');
+    throw new StateCorruptError('decision interaction native custody does not match message identity');
   }
   const bindingMatchesMessage = binding.active && binding.channelId === message.channelId &&
     binding.guildId === message.guildId && binding.provider === message.provider &&
@@ -208,7 +210,7 @@ export function decisionResultForMessage(state: InteractionState, message: Inter
     guildId !== message.guildId || channelId !== message.channelId || answer !== message.content ||
     provider !== message.provider || nativeId !== message.nativeId || detail.generation !== message.generation ||
     responseMessageId !== questionMessageId) {
-    throw new Error('decision interaction origin does not match message identity');
+    throw new StateCorruptError('decision interaction origin does not match message identity');
   }
   return {
     qid,
