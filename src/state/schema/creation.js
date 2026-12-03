@@ -1,3 +1,14 @@
+const collapseWhitespace = sql => sql.replace(/\s+/g, ' ').trim();
+
+// An index is derived from its table, so a stored definition that differs is rebuilt rather than refused.
+function ensureIndexDefinition(db, name, target) {
+  const stored = db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name=?").get(name);
+  if (stored && collapseWhitespace(String(stored.sql)) === collapseWhitespace(`CREATE INDEX ${name} ON ${target}`)) return;
+  if (stored) db.exec(`DROP INDEX IF EXISTS ${name}`);
+  db.exec(`CREATE INDEX IF NOT EXISTS ${name} ON ${target}`);
+  if (stored) process.stderr.write(`discord-surface: rebuilt index ${name} because its stored definition did not match\n`);
+}
+
 function createSchemaCreation({ SCHEMA_VERSION }) {
   return {
     createSchema() {
@@ -175,8 +186,8 @@ function createSchemaCreation({ SCHEMA_VERSION }) {
         updated_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS thread_enrollments_parent_idx ON thread_enrollments(parent_channel_id, active);
-      CREATE INDEX IF NOT EXISTS messages_delivery_backfill_idx ON messages(delivery_channel_id) WHERE delivery_channel_id IS NULL;
     `);
+    ensureIndexDefinition(this.db, 'messages_delivery_backfill_idx', 'messages(delivery_channel_id) WHERE delivery_channel_id IS NULL');
     this.db.prepare('UPDATE messages SET delivery_channel_id=channel_id WHERE delivery_channel_id IS NULL').run();
   },
 
@@ -193,8 +204,6 @@ function createSchemaCreation({ SCHEMA_VERSION }) {
         ON receipts(json_extract(detail, '$.nonce')) WHERE kind='direct-post-outcome';
       CREATE INDEX IF NOT EXISTS acknowledgment_receipt_idx
         ON receipts(kind, discord_id, id);
-      CREATE INDEX IF NOT EXISTS agent_message_packet_idx
-        ON receipts(json_extract(detail, '$.packet.id')) WHERE kind='agent-message';
       CREATE INDEX IF NOT EXISTS receipts_channel_kind_idx
         ON receipts(json_extract(detail, '$.channelId'), kind);
       CREATE INDEX IF NOT EXISTS ordinary_bound_identity_idx
@@ -214,6 +223,7 @@ function createSchemaCreation({ SCHEMA_VERSION }) {
           json_extract(detail, '$.outcome')
         ) WHERE kind='ordinary-native-preflight';
     `);
+    ensureIndexDefinition(this.db, 'agent_message_packet_idx', "receipts(json_extract(detail, '$.packet.id')) WHERE kind='agent-message'");
   }
   };
 }
