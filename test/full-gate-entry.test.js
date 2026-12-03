@@ -84,13 +84,30 @@ function createSupervisorReceipt(directory) {
   return { receipt, token };
 }
 
+function enclosingSupervisorIdentity(pid) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const identity = roleFixture.captureIdentity(pid);
+    if (identity.kind !== 'unknown') return identity;
+  }
+  const error = new Error('enclosing supervisor ' + pid + ' identity stayed unknown after one retry; fixture setup stopped before any allocation');
+  error.name = 'EnclosingSupervisorIdentityUnknown';
+  throw error;
+}
+
 function fixture(t, { absentSupervisor = false } = {}) {
+  const supervisorPidEnvironment = SUPERVISOR_PID_ENVIRONMENT;
+  const env = fakeSupervisionEnvironment(process.env, {}, { absentSupervisor });
+  const inheritedSupervisorPid = Number(env[supervisorPidEnvironment]);
+  const externalSupervisorPid = Number.isSafeInteger(inheritedSupervisorPid)
+      && inheritedSupervisorPid > 1 && inheritedSupervisorPid !== process.pid
+    ? inheritedSupervisorPid
+    : null;
+  const effectiveExternalSupervisorPid = externalSupervisorPid ?? process.pid;
+  const externalSupervisorIdentity = enclosingSupervisorIdentity(effectiveExternalSupervisorPid);
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'gate-entry-fixture-'));
   const root = path.join(scratch, 'repo');
   fs.mkdirSync(root);
   const supervisor = createSupervisorReceipt(scratch);
-  const supervisorPidEnvironment = SUPERVISOR_PID_ENVIRONMENT;
-  const env = fakeSupervisionEnvironment(process.env, {}, { absentSupervisor });
   env.NODE_OPTIONS = '';
   env[SUPERVISOR.ENVIRONMENT] = SUPERVISOR.LINUX_SUBREAPER;
   env[SUPERVISOR.RECEIPT] = supervisor.receipt;
@@ -242,16 +259,6 @@ function fixture(t, { absentSupervisor = false } = {}) {
   const processes = [];
   const launches = [];
   const boundedCustodies = [];
-  const inheritedSupervisorPid = Number(env[supervisorPidEnvironment]);
-  const externalSupervisorPid = Number.isSafeInteger(inheritedSupervisorPid)
-      && inheritedSupervisorPid > 1 && inheritedSupervisorPid !== process.pid
-    ? inheritedSupervisorPid
-    : null;
-  const effectiveExternalSupervisorPid = externalSupervisorPid ?? process.pid;
-  let externalSupervisorIdentity = roleFixture.captureIdentity(effectiveExternalSupervisorPid);
-  if (externalSupervisorIdentity.kind === 'unknown') {
-    externalSupervisorIdentity = roleFixture.captureIdentity(effectiveExternalSupervisorPid);
-  }
   t.after(async () => {
     const unresolved = [];
     const identities = new Map();
@@ -1615,6 +1622,15 @@ test('outer no-verdict survives a full child stderr log pipe', { timeout: 30000 
   assert.equal(count(stdout) + count(stderr), 1, diagnostics);
   assert.match(stdout, /APERTURE-GATE-INDETERMINATE reason=cleanup\b/, diagnostics);
   assert.match(stdout, /final stderr relay was incomplete/, diagnostics);
+  const record = stdout.split('\n').find(line => line.startsWith('APERTURE-GATE-INDETERMINATE'));
+  const evidence = /; output evidence retained at (.+)$/.exec(record)?.[1].split(', ') ?? [];
+  const recovery = evidence.filter(file => path.basename(file).startsWith('dsg-recovery-'));
+  assert.equal(recovery.length, 1, diagnostics);
+  assert.equal(fs.readFileSync(recovery[0], 'utf8'), record + '\n', 'recovery staging did not keep the published record');
+  const keptBytes = Math.max(0, ...evidence.map(file => fs.statSync(file).size));
+  assert.ok(keptBytes >= pressure.bytes && Buffer.byteLength(stderr) < pressure.bytes,
+    'stderr the relay could not deliver is not kept on disk: ' + diagnostics);
+  for (const file of evidence) fs.rmSync(file, { force: true });
 });
 
 test('source fingerprint and bypass decisions stay at their owners', () => {
@@ -5301,11 +5317,11 @@ print(json.dumps({'faults': len(faults), 'identityFaults': len(identity_faults),
 
 
     await t.test('C1 invalid and expired budgets launch no collector', async () => {
-      for (const deadline of [0, NaN, Infinity, 'missing']) {
+      for (const deadline of [10000, 0, NaN, Infinity, 'missing']) {
         const h = harness({ deadline });
         await h.start();
-        await h.advance(1);
-        assert.equal(h.children.length, 0);
+        await h.advance(1000);
+        assert.equal(h.children.length, deadline === 10000 ? 1 : 0, String(deadline));
         assert.equal(stopCount(h), 0);
         assert.equal(ackCount(h), 0);
       }
@@ -6837,10 +6853,16 @@ test('Darwin phase ownership keeps relay, retirement and failed verdicts ordered
 
 
 test('public supervisor refuses a shared controller coalition before dispatch', { skip: process.platform !== 'darwin', timeout: 90000 }, async t => {
-  async function runCase(bypassGuard, refuseBootout = false) {
+  async function runCase(bypassGuard, refuseBootout = false, stallRemoval = false) {
     const f = fixture(t);
     const refuseMarker = path.join(f.scratch, 'refuse-bootout');
     if (refuseBootout) fs.writeFileSync(refuseMarker, 'refuse');
+    const launchctlCalls = path.join(f.scratch, 'launchctl-calls.jsonl');
+    const removalStarted = path.join(f.scratch, 'scratch-removal-started');
+    const budgetSeconds = 30;
+    const stallSeconds = budgetSeconds + 40;
+    const recordAllowanceSeconds = 15;
+    const separateCoalition = refuseBootout || stallRemoval;
     const directory = path.join(f.scratch, 'private-owner', 'scripts', 'full-gate');
     fs.mkdirSync(directory, { recursive: true });
     const stopMarker = path.join(f.scratch, 'fixture-stop');
@@ -6862,7 +6884,7 @@ test('public supervisor refuses a shared controller coalition before dispatch', 
       'def joined_identity(pid):',
       '    role = _fixture_os.path.basename(_fixture_sys.argv[0])',
       '    if role == "darwin-runner.py" and _fixture_os.path.exists(_FIXTURE_STOP): raise SystemExit(0)',
-      refuseBootout
+      separateCoalition
         ? '    coalition = 300 if role == "supervisor.py" and int(pid) == _fixture_os.getpid() else 400'
         : '    coalition = 400 if role == "darwin-runner.py" and int(pid) == _fixture_os.getpid() else 300',
       '    identity = {"pid":int(pid),"unique_id":int(pid),"pid_version":1,"start_sec":1,"start_usec":1,"coalition_id":coalition}',
@@ -6905,6 +6927,11 @@ test('public supervisor refuses a shared controller coalition before dispatch', 
         assert.ok(source.includes(coalitionGuard), 'public supervisor coalition guard was not found');
         source = source.replace(coalitionGuard, 'if not owner.same_process(reported, identity):');
       }
+      if (file === 'supervisor.py' && stallRemoval) {
+        const removal = 'shutil.rmtree(sys.argv[1])';
+        assert.equal(source.split(removal).length, 2, 'public supervisor scratch removal was not found');
+        source = source.replace(removal, "open(" + JSON.stringify(removalStarted).replaceAll('"', "'") + ", 'w').write('started')\\nimport time\\ntime.sleep(" + stallSeconds + ")");
+      }
       if (file === 'darwin-runner.py') source = runnerPrefix + source;
       if (file === 'darwin.py') source += '\n' + ownerBoundary + '\n';
       fs.writeFileSync(path.join(directory, file), source, { mode: 0o600 });
@@ -6926,6 +6953,7 @@ test('public supervisor refuses a shared controller coalition before dispatch', 
       '        with open(draft, "w", encoding="utf-8") as handle: json.dump(value, handle)',
       '        os.replace(draft, _DATABASE)',
       'action = sys.argv[1]',
+      'with open(' + JSON.stringify(launchctlCalls) + ', "a", encoding="utf-8") as handle: handle.write(json.dumps({"action":action,"args":sys.argv[2:]}) + chr(10))',
       'if action == "print":',
       '    service = sys.argv[2]',
       '    record = read_db()["services"].get(service)',
@@ -6962,14 +6990,21 @@ test('public supervisor refuses a shared controller coalition before dispatch', 
       ''
     ].join('\n');
     fs.writeFileSync(launchctl, launchctlSource, { mode: 0o700 });
+    const launchedAt = Date.now();
     const supervised = f.launchSupervised({
       FIXTURE_SUPERVISOR_SCRIPT: path.join(directory, 'supervisor.py'),
       FIXTURE_LAUNCHD_DB: databasePath,
       FIXTURE_RUNNER_IDENTITY: runnerIdentityPath,
       FIXTURE_MARKER: bodyMarker,
       PATH: bin + path.delimiter + process.env.PATH,
-      APERTURE_GATE_TIME_LEFT_S: '30',
+      APERTURE_GATE_TIME_LEFT_S: String(budgetSeconds),
       APERTURE_GATE_SLOWEST_RUN_S: '1'
+    });
+    let recordAt;
+    let stdoutSeen = '';
+    supervised.child.stdout.on('data', chunk => {
+      stdoutSeen += chunk;
+      if (!recordAt && stdoutSeen.includes('APERTURE-GATE-INDETERMINATE')) recordAt = Date.now();
     });
     let serviceRecord;
     let runnerIdentity;
@@ -6991,7 +7026,7 @@ test('public supervisor refuses a shared controller coalition before dispatch', 
       const events = fs.existsSync(eventLog)
         ? fs.readFileSync(eventLog, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
         : [];
-      if (!refuseBootout) assert.ok(events.some(event => event.kind === 'identity' && event.role === 'supervisor.py' && event.pid === serviceRecord.pid && event.coalition === 300), 'same-coalition observation did not reach the public supervisor guard');
+      if (!separateCoalition) assert.ok(events.some(event => event.kind === 'identity' && event.role === 'supervisor.py' && event.pid === serviceRecord.pid && event.coalition === 300), 'same-coalition observation did not reach the public supervisor guard');
       assert.deepEqual(database.services[unrelatedService], unrelated, 'public cleanup changed the unrelated job');
       if (refuseBootout) {
         recovery = /output evidence retained at (\S+)/.exec(result.output)?.[1];
@@ -7000,11 +7035,24 @@ test('public supervisor refuses a shared controller coalition before dispatch', 
         assert.match(result.output, /^APERTURE-GATE-INDETERMINATE reason=cleanup:/m);
         assert.equal(fs.existsSync(bodyMarker), true, 'body did not run before cleanup');
         assert.ok(events.some(event => event.kind === 'drain' && event.role === 'supervisor.py'), 'supervisor did not reach cleanup after retirement');
-        assert.equal(database.services[serviceRecord.service].active, true, 'refused bootout released the platform job');
+        const jobCalls = fs.readFileSync(launchctlCalls, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+          .filter(call => call.args.at(-1) === serviceRecord.service);
+        const refused = jobCalls.findIndex(call => call.action === 'bootout');
+        assert.notEqual(refused, -1, 'supervisor never asked launchd to release the job');
+        assert.deepEqual(jobCalls.slice(refused + 1).filter(call => call.action !== 'print'), [], 'a release call followed the refused bootout');
         assert.equal(fs.existsSync(serviceRecord.scratch), true, 'refused bootout retired the job scratch');
         for (const evidence of [path.join(serviceRecord.scratch, 'stdout.log'), recovery]) {
           assert.ok(evidence && fs.existsSync(evidence) && result.output.includes(evidence), 'retained evidence was not named: ' + evidence);
         }
+      } else if (stallRemoval) {
+        recovery = /output evidence retained at (\S+)/.exec(result.output)?.[1];
+        assert.equal(result.code, 98, result.output);
+        assert.equal((result.output.match(/APERTURE-GATE-INDETERMINATE/g) || []).length, 1, result.output);
+        assert.match(result.output, /^APERTURE-GATE-INDETERMINATE reason=cleanup:.*scratch removal did not complete before the caller deadline/m);
+        assert.equal(fs.existsSync(removalStarted), true, 'scratch removal never started');
+        assert.ok(recordAt - launchedAt < (budgetSeconds + recordAllowanceSeconds) * 1000, 'no-verdict record waited on the unfinished removal: ' + (recordAt - launchedAt) + ' ms');
+        assert.equal(database.services[serviceRecord.service].active, false, 'the run did not reach scratch removal after releasing its job');
+        assert.equal(fs.existsSync(serviceRecord.scratch), true, 'unfinished removal released the allocation');
       } else if (!bypassGuard) {
         assert.equal(result.code, 98, result.output);
         assert.equal((result.output.match(/APERTURE-GATE-INDETERMINATE/g) || []).length, 1, result.output);
@@ -7046,6 +7094,7 @@ test('public supervisor refuses a shared controller coalition before dispatch', 
   await runCase(false);
   await runCase(true);
   await t.test('public supervisor refuses an unconfirmed normal cleanup and keeps the allocation', () => runCase(false, true));
+  await t.test('public supervisor bounds a scratch removal that does not finish and keeps the allocation', () => runCase(false, false, true));
 });
 
 test('Darwin guardian retains an after verifier when its outer controller dies', { skip: process.platform !== 'darwin', timeout: 120000 }, async t => {
