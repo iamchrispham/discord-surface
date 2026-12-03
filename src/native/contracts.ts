@@ -168,14 +168,20 @@ export interface CourierDispatchOptions {
   signal?: AbortSignal;
 }
 
+export interface CodexQueueSubmission {
+  threadId: string;
+  text: string;
+}
+
 export interface CodexRunOptions {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   signal?: AbortSignal;
+  timeoutMs?: number;
 }
 
 export type CodexRunResult =
-  | { status: typeof DISPATCH_STATUSES.SUBMITTED; stdout?: string; stderr?: string }
+  | { status: typeof DISPATCH_STATUSES.SUBMITTED }
   | { status: typeof DISPATCH_STATUSES.NOT_SUBMITTED | typeof DISPATCH_STATUSES.UNCERTAIN; error: Error };
 
 export interface ObserveCodexOptions {

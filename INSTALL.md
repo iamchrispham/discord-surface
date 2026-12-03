@@ -110,7 +110,7 @@ Verify peer adoption in the bound native session. Updating a launcher does not r
 
 At that attachment, verify the generated configuration uses the intended installed peer CLI. Confirm `peer_list`, `peer_send` and `peer_result` are exposed in the same session. Record the native session UUID from the qualified native integration's caller-identity evidence described above, and record the generation and child route from `peer_list()`. Then prove a signed request and correlated result through an existing recipient. A ready listener or working ad-hoc CLI does not prove peer adoption.
 
-Peer MCP registration does not steer an active Codex turn. The adapter's Codex intake uses `codex queue --thread`, which delivers a follow-up on a later turn. Active-turn steering needs a separately qualified route to the owning native app-server.
+Peer MCP registration does not steer an active Codex turn. The adapter's Codex intake queues a follow-up with `thread/queue/add`, the method behind `codex queue --thread`, which delivers it on a later turn. Active-turn steering needs a separately qualified route to the owning native app-server.
 
 Before a planned release cutover boots out the Gateway, inspect the active state with the same release's `status --state-dir <state>` entrypoint. Check `readiness.intakeWatermarks` and `readiness.threadEnrollments` for every state other than `ready`, including `pending`, `gap`, and `unavailable`. Record each affected channel or thread ID with its boundary detail and bounds, and distinguish retryable holds from terminal permission or identity failures. A non-ready route remains held and non-dispatchable after startup; do not clear it to make the cutover appear ready.
 

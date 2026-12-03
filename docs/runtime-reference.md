@@ -210,9 +210,16 @@ PID file exists, `stale` means the recorded process is gone, and `unknown` means
 owner identity cannot be verified. A `running` process reports `connection: unverified-live`. It
 does not claim a Discord connection.
 
-The Codex provider queues `codex queue --thread <UUID>` in the bound workspace. It observes only
-the matching session JSONL file and does not select a task by name, newest activity, directory,
-or process ID. The runtime never adds approval bypass flags.
+The Codex provider queues each message for thread `<UUID>` by starting
+`codex app-server --listen stdio://` in the bound workspace and sending `initialize` and then
+`thread/queue/add` on its standard input, the same method and persisted queue `codex queue`
+uses. Codex marks that method experimental, so `initialize` declares the experimental
+capability. A Codex refusal, including one from a version without the method, reports the
+message not submitted. Each send has a 30 second limit. A send that ends or reaches the limit
+before the request is written is not submitted, and one that does so after the request is
+written but before Codex replies is uncertain. The provider observes only the matching session
+JSONL file and does not select a task by name, newest activity, directory, or process ID. The
+runtime never adds approval bypass flags.
 
 Claude Channels require opt-in when the native Claude session launches. Start the channel server
 with the exact pre-bound UUID and short owner-only socket path, then pass that command in the

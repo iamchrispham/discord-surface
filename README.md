@@ -45,7 +45,7 @@ flowchart TB
   operator -->|"1, 3b: message or button click"| discord
   discord -->|"1, 4b: configured guild and operator, or a packet signed for this binding"| gateway
   discord -->|"3b: click by the configured operator on the presented message and key, binding unchanged"| gateway
-  gateway -->|"1, 3b, 4b: codex queue for the bound session UUID"| codex
+  gateway -->|"1, 3b, 4b: queued for the bound session UUID on a codex app-server stdin"| codex
   gateway -->|"1, 3b, 4b: owner-only socket, session UUID, generation and saved message must match"| listener
   listener -->|"payload file 0600 or channel notification"| claude
   sessions ~~~ cli
@@ -96,13 +96,12 @@ The diagram does not show these limits:
   message text described below from other users.
 - "Owner-only" means the group and other permission bits are clear. The adapter does not check
   access control lists, so an ACL entry that grants another user read access passes the check.
-- Instruction text reaches `codex queue` as a command-line argument: each instruction prompt on
-  the default route, and each forwarding prompt on a courier route. `codex queue` accepts the
-  message only as `--message <TEXT>`, with no standard input or file option, so the adapter
-  cannot pass it another way. While that process runs, other local accounts can read the prompt
-  with `ps`. On a host shared with other users, treat instructions as visible to them. Decision
-  question text and menu labels reach the decision question service on standard input, not on
-  its command line.
+- Instruction text reaches Codex on the standard input of a `codex app-server --listen stdio://`
+  process that the adapter starts for each send: each instruction prompt on the default route,
+  and each forwarding prompt on a courier route. That command line is fixed and carries no
+  message text, so other local accounts cannot read the prompt with `ps`. Decision question text
+  and menu labels also reach the decision question service on standard input, not on its command
+  line.
 - A caller's own session identity is not a signed credential. For Codex it comes from the calling
   process's `CODEX_SESSION_ID` and `CODEX_THREAD_ID` environment. For Claude Code it comes from
   the local caller-identity integration described under the Claude binding below.
@@ -113,8 +112,8 @@ The diagram does not show these limits:
   reports with the configured IDs.
 - The Claude listener does not identify the process that connects to its socket. The socket's
   0600 mode and its owner-only directory decide who can connect.
-- `codex queue` reaches the session with Codex's own access. The adapter adds no credential to
-  that call.
+- The `codex app-server` process reaches the session with Codex's own access. The adapter adds
+  no credential to that call.
 - The diagram shows the default Codex route. When `start` selects a courier route, the Gateway
   queues Codex instructions for that route's channel to the registered courier session instead.
   The package does not install the courier session's native hook. The operator must configure
@@ -199,7 +198,8 @@ The command verifies the caller against its transcript and binds an existing cha
 `--channel '#channel-name'` can select an unambiguous channel name. Do not copy another
 session's identity into the environment.
 
-Standard Codex intake uses `codex queue --thread` to offer a follow-up turn. Delivery during an
+Standard Codex intake queues a follow-up turn with `thread/queue/add`, the method behind
+`codex queue --thread`. Delivery during an
 active turn needs a separately qualified courier route and a trusted native hook. Selecting a
 route or installing its guard does not establish that delivery works. See [Gateway and courier
 routes](docs/runtime-reference.md#gateway-and-courier-routes).
