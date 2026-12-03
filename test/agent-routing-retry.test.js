@@ -279,3 +279,42 @@ test('overlapping legacy retries honor a newer attemptless preflight inside the 
   assert.equal(posts, 0);
   assert.equal(f.state.directPostRows('legacy-post').filter(row => row.kind === 'direct-post-attempt').length, 1);
 });
+
+test('public agent-send retry returns stored sent or unknown custody while the source is recovering', async t => {
+  for (const outcome of ['sent', 'unknown']) {
+    await t.test(outcome, async t => {
+      const f = fixture(t);
+      enroll(f);
+      const targetFile = path.join(f.dir, 'target.json');
+      fs.writeFileSync(targetFile, JSON.stringify(issueAgentAddress(target, token)));
+      const args = { db: f.db, 'state-dir': f.dir, provider: source.provider, 'channel-id': source.channelId,
+        'native-id': source.nativeId, generation: '1', 'agent-thread-id': '103', 'target-file': targetFile,
+        'text-file': f.textFile, 'dedupe-key': `recovering-${outcome}` };
+      let posts = 0;
+      const previousExitCode = process.exitCode;
+      t.after(() => { process.exitCode = previousExitCode; });
+      const first = await agentSend(args, { print() {}, fetchImpl: async (_url, options) => {
+        if (options.method === 'GET') return { ok: true, status: 200, json: async () => ({ id: target.channelId, guild_id: target.guildId }) };
+        posts++;
+        if (outcome === 'unknown') throw new Error('response lost after the post');
+        return { ok: true, status: 200, json: async () => ({ id: 'recovering-sent' }) };
+      } });
+      assert.equal(first.status, outcome);
+      const rows = f.state.directPostRows(`recovering-${outcome}`);
+      f.state.setBindingReadiness('101', READINESS.RECOVERING, 'fixture recovering', f.state.getBinding('101'));
+      process.exitCode = undefined;
+      const repeat = await agentSend(args, { print() {}, fetchImpl: async () => {
+        posts++;
+        throw new Error('stored custody must not send again');
+      } });
+      const repeatExitCode = process.exitCode;
+      process.exitCode = previousExitCode;
+      assert.equal(posts, 1);
+      assert.equal(repeat.status, outcome);
+      assert.deepEqual(repeat.messageIds, outcome === 'sent' ? ['recovering-sent'] : []);
+      assert.equal(repeat.duplicate, outcome === 'sent');
+      assert.equal(repeatExitCode, outcome === 'sent' ? undefined : 1);
+      assert.deepEqual(f.state.directPostRows(`recovering-${outcome}`), rows);
+    });
+  }
+});

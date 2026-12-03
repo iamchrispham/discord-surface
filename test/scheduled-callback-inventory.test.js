@@ -298,3 +298,129 @@ test('every guarded callback in src hands off the work it can strand or says why
   assert.deepEqual([...labels].sort(), Object.keys(GUARDED_SITES).sort(),
     'guarded callbacks changed. Give each a literal label and a GUARDED_SITES entry: the hand-off it uses, or why its failure strands no durable work.');
 });
+
+const HANDS_OFF = 'hands off';
+const NOT_HANDED_OFF = 'not handed off';
+
+// Every catch in the Gateway that logs a failure and carries on, keyed by file and the start of its log line. A guard
+// around the callback does not see what such a catch swallows, so each one hands the work it ends to the recovery
+// hand-off or says why that work is not stranded. Rows marked NOT_HANDED_OFF are known to wait for a later pass.
+const LOGGED_CATCHES = {
+  'src/discord.js': {
+    'message handling failed': HANDS_OFF,
+    'live attachment gap recovery failed': 'the live message catch around it then hands the channel off',
+    'interaction handling failed': `${NOT_HANDED_OFF}: accepted interaction custody waits for the next reconciliation`,
+    'Discord interaction rejection callback failed': 'the rejection reply is ephemeral and holds no custody',
+    'legacy parent recovery after thread boundary failed': HANDS_OFF,
+    'Discord disconnect readiness update failed': 'the reconnect that follows marks every binding recovering itself',
+    'Discord recovery failed': `${NOT_HANDED_OFF}: bindings stay recovering until the next reconnect`,
+    'Deferred ordinary handoff recovery failed': 'the pending handoff poll requeues its channels from the database',
+    'Claude endpoint recovery failed': 'the binding is saved unavailable first, and the next wake request or reconnect recovers it',
+    'Discord intake retry for': HANDS_OFF,
+    'Discord decision recovery failed': `${NOT_HANDED_OFF}: pending decision clicks wait for the next reconciliation`
+  },
+  'src/discord/lifecycle.js': {
+    'Discord application command registration failed': 'registers the slash command and holds no custody'
+  },
+  'src/discord/live-attachment-recovery.js': {
+    'live attachment retry failed': 'records the gap again, which schedules its own recovery',
+    'live attachment gap baseline failed': 'a cursor set before the gap is recorded, and the gap recovery sets it again',
+    'live attachment gap baseline refused': 'a coverage refusal that a retry would repeat',
+    'live attachment recovery failed': `${NOT_HANDED_OFF}: the channel stays held until a later recovery pass releases it`,
+    'live attachment retry scheduling failed': 'the channel stays queued, and the next recovery pass retries it'
+  },
+  'src/discord/live-checkpoint.js': {
+    'Discord live intake checkpoint failed': 'the counts go back to the checkpoint retry',
+    'Discord live intake checkpoint failed #2': 'the counts go back to the checkpoint retry'
+  },
+  'src/discord/pending-reconciliation.js': {
+    'Discord reply reconciliation retry failed': `${NOT_HANDED_OFF}: the batch waits for the next reconciliation`,
+    'Discord accepted custody recovery retry failed': `${NOT_HANDED_OFF}: the batch waits for the next reconciliation`
+  }
+};
+
+function isCatchCallback(node) {
+  const call = node.parent;
+  return Boolean(call) && ts.isCallExpression(call) && call.arguments[0] === node &&
+    ts.isPropertyAccessExpression(call.expression) && call.expression.name.text === 'catch';
+}
+
+function logKey(call) {
+  const [first] = call.arguments;
+  let text = '';
+  if (first && (ts.isStringLiteral(first) || ts.isNoSubstitutionTemplateLiteral(first))) text = first.text;
+  else if (first && ts.isTemplateExpression(first)) text = first.head.text;
+  return text.replace(/[:\s]+$/, '') || `<dynamic log line at ${call.getStart()}>`;
+}
+
+// One row per catch clause or `.catch(` callback that calls a logger itself, keyed by its first log line and,
+// from the second catch with the same line in a file, ` #<n>`.
+function loggedCatches(file) {
+  const kind = file.endsWith('.ts') ? ts.ScriptKind.TS : ts.ScriptKind.JS;
+  const source = ts.createSourceFile(file, fs.readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true, kind);
+  const handlers = new Map();
+  const visit = node => {
+    const callee = ts.isCallExpression(node) ? node.expression : null;
+    if (callee && ((ts.isPropertyAccessExpression(callee) && callee.name.text === 'logger') || (ts.isIdentifier(callee) && callee.text === 'logger'))) {
+      let handler = null;
+      for (let scope = node.parent; scope && !handler; scope = scope.parent) {
+        if (ts.isCatchClause(scope) || isCatchCallback(scope)) handler = scope;
+      }
+      if (handler && !handlers.has(handler)) handlers.set(handler, logKey(node));
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  const seen = new Map();
+  return [...handlers].map(([handler, line]) => {
+    seen.set(line, (seen.get(line) || 0) + 1);
+    return [handler, seen.get(line) === 1 ? line : `${line} #${seen.get(line)}`];
+  }).map(([handler, key]) => ({
+    key,
+    handsOff: handler.getText().includes('recoveryHandoff'),
+    site: `${path.relative(ROOT, file)}:${source.getLineAndCharacterOfPosition(handler.getStart()).line + 1}`
+  }));
+}
+
+test('every logging catch in the Gateway hands off the work it ends or says why that work is not stranded', () => {
+  const found = {};
+  const sites = [];
+  const unbacked = [];
+  for (const file of sourceFiles(SRC)) {
+    const relative = path.relative(ROOT, file);
+    if (relative !== 'src/discord.js' && !relative.startsWith('src/discord/')) continue;
+    for (const entry of loggedCatches(file)) {
+      (found[relative] ||= new Set()).add(entry.key);
+      sites.push(`${entry.site} ${entry.key}`);
+      if (LOGGED_CATCHES[relative]?.[entry.key] === HANDS_OFF && !entry.handsOff) unbacked.push(entry.site);
+    }
+  }
+  const keys = map => Object.fromEntries(Object.entries(map).map(([file, entries]) => [file, [...(entries instanceof Set ? entries : Object.keys(entries))].sort()]));
+  assert.deepEqual(keys(found), keys(LOGGED_CATCHES),
+    `logging catches changed. Hand the work the catch ends to src/discord/recovery-handoff.js, or add a LOGGED_CATCHES row naming why it is not stranded.\n${sites.join('\n')}`);
+  assert.deepEqual(unbacked, [], 'a catch listed as handing off does not call the recovery hand-off');
+});
+
+test('the logging catch inventory tells each catch apart and sees a hand-off only in its own body', () => {
+  const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'logged-catch-inventory-'));
+  try {
+    const probe = path.join(dir, 'probe.js');
+    fs.writeFileSync(probe, [
+      'work.catch(error => this.logger(`first failed: ${error.message}`));',
+      'work.catch(async error => {',
+      '  try { await record(); } catch (inner) { logger(`inner failed: ${inner.message}`); }',
+      "  this.logger('outer failed');",
+      '  this.recoveryHandoff.retry(key, task);',
+      '});',
+      'try { run(); } catch { this.logger(`${label}: failed`); }',
+      'try { run(); } catch { quiet(); }',
+      'work.then(() => this.logger("not a catch"));',
+      'again.catch(error => this.logger(`first failed: ${error.message}`));'
+    ].join('\n'));
+    const found = loggedCatches(probe).map(({ site, key, handsOff }) => `${site.split(':').pop()} ${key} ${handsOff}`);
+    assert.deepEqual(found, ['1 first failed false', '3 inner failed false', '2 outer failed true', `7 <dynamic log line at ${
+      fs.readFileSync(probe, 'utf8').indexOf('this.logger(`${label}')}> false`, '10 first failed #2 false']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
