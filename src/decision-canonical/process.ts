@@ -34,10 +34,11 @@ export function executeFile(
   environment: NodeJS.ProcessEnv,
   signal: AbortSignal | undefined,
   maxOutputBytes: number,
+  input?: string,
 ): Promise<ProcessExecution> {
   return new Promise((resolve) => {
     try {
-      execFile(
+      const child = execFile(
         file,
         [...args],
         {
@@ -65,6 +66,11 @@ export function executeFile(
           });
         },
       );
+      if (input !== undefined) {
+        // A child that exits before reading closes the pipe; its exit status, not EPIPE, is the outcome.
+        child.stdin?.on('error', () => {});
+        child.stdin?.end(input);
+      }
     } catch (error) {
       resolve({
         stdout: '',

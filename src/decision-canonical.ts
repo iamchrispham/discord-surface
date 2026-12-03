@@ -88,6 +88,22 @@ process.stdout.write(JSON.stringify({
 }));
 `;
 
+const OPERATION_SENTINEL = 'run-canonical-operation';
+
+// Question and menu text travel on stdin into the owner's own entrypoint: other accounts can read argv.
+const OPERATION_SCRIPT = `
+import { realpathSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+
+const [, executable] = process.argv.slice(1);
+const chunks = [];
+for await (const chunk of process.stdin) chunks.push(chunk);
+const args = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+const entry = realpathSync(executable);
+process.argv = [process.argv[0], entry, ...args];
+await import(pathToFileURL(entry).href);
+`;
+
 function copyEnvironment(overrides?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const environment: NodeJS.ProcessEnv = { ...process.env };
 
@@ -444,13 +460,16 @@ async function runCanonicalOperationImpl(
   const execution = await executeFile(
     process.execPath,
     [
+      '--input-type=module',
+      '-e',
+      OPERATION_SCRIPT,
+      OPERATION_SENTINEL,
       route.replay.executable,
-      ...operationArguments(operation, input),
-      ...route.replay.args,
     ],
     replay,
     options.signal,
     maxOutputBytes,
+    JSON.stringify([...operationArguments(operation, input), ...route.replay.args]),
   );
   return operationResult(operation, execution);
 }
