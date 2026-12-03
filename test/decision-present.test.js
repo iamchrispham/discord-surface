@@ -79,6 +79,45 @@ test('refused registration names the question service error code and message', {
     { message: `canonical registration incomplete: ${refusal.code}: ${refusal.message}` });
 });
 
+function fakeService(f, behaviour) {
+  const executable = path.join(f.dir, 'fake-service.mjs');
+  fs.writeFileSync(executable, `import * as path from 'node:path';
+export const resolveStateRoot = flags => flags['state-root'];
+export function canonicalPathsFor(stateRoot, env) {
+  const at = name => path.join(stateRoot, name);
+  return { root: env.TELEGRAM_ROOT, stateDir: at('state'), questionDir: at('questions'), answerDir: at('answers'),
+    answeredDir: at('answered'), claimsDir: at('claims'), claimsDoneDir: at('claims-done'),
+    acceptsFile: at('accepts'), disarmFile: at('disarm') };
+}
+if (process.argv[2] === 'register') {
+  process.stderr.write('service diagnostics');
+  ${behaviour}
+}
+`);
+  return { ...f.canonical, executable };
+}
+
+const reply = (stdout, exitCode) => `process.stdout.write(${JSON.stringify(stdout)}); process.exitCode = ${exitCode};`;
+
+for (const [shape, behaviour, reason] of [
+  ['a plain-string error and exit 0', reply('{"ok":false,"error":"store disarmed"}', 0), 'store disarmed'],
+  ['a plain-string error and exit 1', reply('{"ok":false,"error":"store disarmed"}', 1), 'store disarmed'],
+  ['a code and no message', reply('{"ok":false,"error":{"code":"DISARMED"}}', 1), 'DISARMED'],
+  ['a message and no code', reply('{"ok":false,"error":{"message":"store disarmed"}}', 1), 'store disarmed'],
+  ['no usable error and exit 1', reply('{"ok":false}', 1), 'register exited with status 1'],
+  ['no usable error and exit 0', reply('{"ok":false,"error":{}}', 0), 'register exited with status 0'],
+  ['a failed exit that claims success', reply('{"ok":true,"operation":"register"}', 3), 'register exited with status 3'],
+  ['a signal', "process.kill(process.pid, 'SIGTERM');", 'register ended by signal SIGTERM'],
+  ['output that is not JSON', reply('not json', 1), 'canonical child returned no complete JSON result']
+]) {
+  test(`registration refused with ${shape} reports ${reason}`, { timeout: 15000 }, async t => {
+    const f = fixture(t);
+    await assert.rejects(presentDecision({ ...f, canonical: fakeService(f, behaviour), token: 'fixture-token',
+      authorizeOrdinary: async () => {}, fetchImpl: async () => assert.fail('a refused registration must not post') }),
+    { message: `canonical registration incomplete: ${reason}` });
+  });
+}
+
 test('ambiguous send remains unknown across a repeat and authority failure sends nothing', { timeout: 15000 }, async t => {
   const f = fixture(t);
   let calls = 0;
