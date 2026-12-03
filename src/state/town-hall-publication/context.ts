@@ -85,6 +85,7 @@ export function readPartPlan(
   const plan = journal.plan;
   const rebuilt = planTownHallRoomParts({
     broadcastId: plan.broadcastId,
+    scope: plan.scope,
     townHall: plan.townHall,
     source: plan.source,
     text: plan.text,

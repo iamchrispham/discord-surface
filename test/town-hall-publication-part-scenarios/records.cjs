@@ -1,11 +1,13 @@
 'use strict';
 
+const { createLocalTownHallBroadcast } = require('../town-hall-local-bindings.cjs');
+
 function register({ test, assert, fs, os, path, SurfaceState, BindingError, StateCorruptError, discordNonce, TOWN_HALL_PUBLICATION_RECEIPTS, createTownHallPublicationHandlers, planTownHallRoomParts, INSTRUCTION_PREFIX, PUBLICATION_PREFIX, INSTRUCTION_PART_PREFIX, PUBLICATION_PART_PREFIX, CORRUPT, INVALID_KEY, MISSING_JOURNAL, INVALID_PART, PROJECT_ROOT, SOURCE_ID, CODEX_ID, SECOND_ID, OWNER, address, input, longInput, fixture, publicationKeyFor, partPublicationKey, partReceiptKind, receiptIds, rowsOf, sortedKeys, assertBindingError, assertCorrupt, publicationHandlers, overrideOwnerAlive, insertRawReceipt, dropExpressionIndexes, restoreExpressionIndexes, insertMessagesRow, partIds, journalPlan, eventDetail, seedSentPart }) {
 test('publication sets reject malformed and orphaned part receipts', () => {
   const f = fixture();
   try {
     const state = f.state;
-    const unrelated = state.createTownHallBroadcast(longInput({ broadcastId: 'unrelated-case-prefix' }));
+    const unrelated = createLocalTownHallBroadcast(state, longInput({ broadcastId: 'unrelated-case-prefix' }));
     const unrelatedKey = unrelated.broadcast.journalKey;
     insertMessagesRow(state, 'unrelated-case-message');
     insertRawReceipt(state, PUBLICATION_PART_PREFIX.toUpperCase() + unrelatedKey + ':other', {}, 'unrelated-case-message');
@@ -18,13 +20,13 @@ test('publication sets reject malformed and orphaned part receipts', () => {
     try {
 
     // malformed JSON
-    const bad = state.createTownHallBroadcast(longInput({ broadcastId: 'bad-json' }));
+    const bad = createLocalTownHallBroadcast(state, longInput({ broadcastId: 'bad-json' }));
     const badKey = bad.broadcast.journalKey;
     insertRawReceipt(state, partReceiptKind(badKey, partIds(state, badKey)[0]), '{not json');
     assertCorrupt(() => state.getTownHallPublicationSet(badKey), 'malformed json');
 
     // wrong nonce
-    const wrongNonce = state.createTownHallBroadcast(longInput({ broadcastId: 'wrong-nonce' }));
+    const wrongNonce = createLocalTownHallBroadcast(state, longInput({ broadcastId: 'wrong-nonce' }));
     const wrongNonceKey = wrongNonce.broadcast.journalKey;
     insertRawReceipt(state, partReceiptKind(wrongNonceKey, partIds(state, wrongNonceKey)[0]), eventDetail(
       wrongNonceKey, wrongNonce.broadcast.plan.fingerprint, discordNonce('other'), 'reserved',
@@ -33,7 +35,7 @@ test('publication sets reject malformed and orphaned part receipts', () => {
     assertCorrupt(() => state.getTownHallPublicationSet(wrongNonceKey), 'wrong nonce');
 
     // wrong fingerprint
-    const wrongFingerprint = state.createTownHallBroadcast(longInput({ broadcastId: 'wrong-fp' }));
+    const wrongFingerprint = createLocalTownHallBroadcast(state, longInput({ broadcastId: 'wrong-fp' }));
     const wrongFingerprintKey = wrongFingerprint.broadcast.journalKey;
     const wrongFingerprintPart = partIds(state, wrongFingerprintKey)[0];
     insertRawReceipt(state, partReceiptKind(wrongFingerprintKey, wrongFingerprintPart), eventDetail(
@@ -43,7 +45,7 @@ test('publication sets reject malformed and orphaned part receipts', () => {
     assertCorrupt(() => state.getTownHallPublicationSet(wrongFingerprintKey), 'wrong fingerprint');
 
     // wrong version
-    const wrongVersion = state.createTownHallBroadcast(longInput({ broadcastId: 'wrong-version' }));
+    const wrongVersion = createLocalTownHallBroadcast(state, longInput({ broadcastId: 'wrong-version' }));
     const wrongVersionKey = wrongVersion.broadcast.journalKey;
     const wrongVersionPart = partIds(state, wrongVersionKey)[0];
     insertRawReceipt(state, partReceiptKind(wrongVersionKey, wrongVersionPart), {
@@ -55,7 +57,7 @@ test('publication sets reject malformed and orphaned part receipts', () => {
     assertCorrupt(() => state.getTownHallPublicationSet(wrongVersionKey), 'wrong version');
 
     // unexpected part ID suffix
-    const unexpected = state.createTownHallBroadcast(longInput({ broadcastId: 'unexpected-part' }));
+    const unexpected = createLocalTownHallBroadcast(state, longInput({ broadcastId: 'unexpected-part' }));
     const unexpectedKey = unexpected.broadcast.journalKey;
     insertRawReceipt(state, partReceiptKind(unexpectedKey, 'townhall_room_' + 'f'.repeat(64)), eventDetail(
       unexpectedKey, unexpected.broadcast.plan.fingerprint, discordNonce('other'), 'reserved',
@@ -64,7 +66,7 @@ test('publication sets reject malformed and orphaned part receipts', () => {
     assertCorrupt(() => state.getTownHallPublicationSet(unexpectedKey), 'unexpected part');
 
     // non-null discord_id
-    const bound = state.createTownHallBroadcast(longInput({ broadcastId: 'bound-receipt' }));
+    const bound = createLocalTownHallBroadcast(state, longInput({ broadcastId: 'bound-receipt' }));
     const boundKey = bound.broadcast.journalKey;
     const boundPart = partIds(state, boundKey)[0];
     insertMessagesRow(state, 'discord-bound-1');
@@ -75,7 +77,7 @@ test('publication sets reject malformed and orphaned part receipts', () => {
     assertCorrupt(() => state.getTownHallPublicationSet(boundKey), 'non-null discord id');
 
     // orphan outcome with no reservation
-    const orphan = state.createTownHallBroadcast(longInput({ broadcastId: 'orphan-outcome' }));
+    const orphan = createLocalTownHallBroadcast(state, longInput({ broadcastId: 'orphan-outcome' }));
     const orphanKey = orphan.broadcast.journalKey;
     const orphanPart = partIds(state, orphanKey)[0];
     insertRawReceipt(state, partReceiptKind(orphanKey, orphanPart), eventDetail(
@@ -85,7 +87,7 @@ test('publication sets reject malformed and orphaned part receipts', () => {
     assertCorrupt(() => state.getTownHallPublicationSet(orphanKey), 'orphan outcome');
 
     // a sibling that is otherwise clean still refuses alongside the bad row
-    const mixed = state.createTownHallBroadcast(longInput({ broadcastId: 'mixed-clean' }));
+    const mixed = createLocalTownHallBroadcast(state, longInput({ broadcastId: 'mixed-clean' }));
     const mixedKey = mixed.broadcast.journalKey;
     const mixedParts = partIds(state, mixedKey);
     seedSentPart(state, mixedKey, mixedParts[0], 'clean-msg');
@@ -106,7 +108,7 @@ test('publication sets reject duplicate sent message IDs', () => {
   const f = fixture();
   try {
     const state = f.state;
-    const created = state.createTownHallBroadcast(longInput());
+    const created = createLocalTownHallBroadcast(state, longInput());
     const journalKey = created.broadcast.journalKey;
     const ids = partIds(state, journalKey);
     assert.ok(ids.length > 1);
@@ -139,7 +141,7 @@ test('publication set reads use one snapshot without nested transactions', () =>
   const f = fixture();
   try {
     const state = f.state;
-    const created = state.createTownHallBroadcast(longInput());
+    const created = createLocalTownHallBroadcast(state, longInput());
     const journalKey = created.broadcast.journalKey;
     seedSentPart(state, journalKey, partIds(state, journalKey)[0], 'snapshot-msg');
 
@@ -215,7 +217,7 @@ test('publication sets freeze records and preserve legacy projections', () => {
   const f = fixture();
   try {
     const state = f.state;
-    const created = state.createTownHallBroadcast(longInput());
+    const created = createLocalTownHallBroadcast(state, longInput());
     const journalKey = created.broadcast.journalKey;
     const set = state.getTownHallPublicationSet(journalKey);
 

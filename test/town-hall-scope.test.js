@@ -1,0 +1,334 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const { SurfaceState, BindingError, READINESS } = require('../src/state');
+const { encodeTownHallChild } = require('../src/town-hall-child');
+const { planTownHallBroadcast, townHallRecipientsDigest } = require('../dist/peer/town-hall-plan');
+const {
+  TOWN_HALL_CHILD_INTAKE_REASON,
+  TOWN_HALL_CHILD_REFUSALS
+} = require('../dist/state/town-hall-journal/index.js');
+const { enrollChild } = require('./agent-message-fixtures');
+
+const ROOT = path.resolve(__dirname, '..');
+const TOKEN = 'town-hall-scope-disposable-credential';
+const GUILD = '100';
+const ROOM = Object.freeze({ guildId: GUILD, channelId: '900' });
+const SOURCE = Object.freeze({
+  guildId: GUILD, channelId: '101', provider: 'codex', nativeId: '11111111-1111-4111-8111-111111111111', generation: 1
+});
+const TARGET = Object.freeze({
+  guildId: GUILD, channelId: '102', provider: 'claude', nativeId: '22222222-2222-4222-8222-222222222222', generation: 1
+});
+const TARGET_THREAD = '103';
+const TAG_KEY = 'town-hall-machine-tag';
+const TAG_DOMAIN = 'discord-surface/town-hall-machine/v1';
+
+function openStore(t, label, machineId = 'machine-a') {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `town-hall-scope-${label}-`));
+  const store = { dir, machineId, state: null };
+  store.state = new SurfaceState(path.join(dir, 'surface.sqlite'), { machineIdReader: () => store.machineId });
+  store.state.setConfig({ operatorId: '900', guildId: GUILD, secretFile: path.join(dir, 'secret') });
+  t.after(() => {
+    try { store.state.close(); } catch {}
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  return store;
+}
+
+// A fresh binding's intake watermark stays pending until live intake has seen the channel.
+function bindReady(store, address, liveMessageId) {
+  store.state.bind({ ...address, workspace: store.dir, endpoint: `/tmp/th-scope-${address.channelId}.sock` }, { intakeCutoff: '100' });
+  const binding = store.state.getBinding(address.channelId);
+  store.state.setBindingReadiness(address.channelId, READINESS.READY, 'fixture ready', binding);
+  store.state.upsertIntakeWatermark({ id: liveMessageId, guildId: GUILD, channelId: address.channelId }, true);
+  assert.equal(store.state.getIntakeWatermark(address.channelId).state, READINESS.READY);
+  return { ...address, generation: binding.generation };
+}
+
+function bindSource(store) {
+  return bindReady(store, SOURCE, '150');
+}
+
+function bindTarget(store) {
+  bindReady(store, TARGET, '160');
+  return enrollChild(store.state, TARGET, TARGET_THREAD, null);
+}
+
+function broadcastInput(source, recipient, overrides = {}) {
+  return {
+    broadcastId: 'b1',
+    townHall: { ...ROOM },
+    source: { ...source },
+    recipients: [{ ...recipient }],
+    text: 'Report your branch status.',
+    ...overrides
+  };
+}
+
+function childFor(plan, journalKey, overrides = {}) {
+  const recipient = plan.recipients[0];
+  return {
+    id: recipient.packetId,
+    kind: 'request',
+    source: { ...plan.source },
+    target: { ...recipient.target },
+    replyTo: null,
+    routingVersion: 2,
+    text: plan.text,
+    purpose: 'town-hall-child/v1',
+    scope: plan.scope,
+    broadcastId: plan.broadcastId,
+    journalKey,
+    planFingerprint: plan.fingerprint,
+    recipientsDigest: townHallRecipientsDigest(plan.recipients.map(entry => entry.target)),
+    room: { ...plan.townHall },
+    roomMessageId: '5000',
+    ...overrides
+  };
+}
+
+function childEvent(id, destination, child) {
+  return {
+    id,
+    guildId: destination.guildId,
+    channelId: destination.channelId,
+    authorId: '901',
+    isBot: true,
+    attachments: [],
+    content: encodeTownHallChild(child, TOKEN)
+  };
+}
+
+function journalRows(state) {
+  return state.listReceipts().filter(row => row.kind.startsWith('town-hall-'));
+}
+
+function storedTag(state) {
+  return state.db.prepare('SELECT value FROM meta WHERE key=?').all(TAG_KEY)[0]?.value ?? null;
+}
+
+function expectRefusal(run, message) {
+  assert.throws(run, error => {
+    assert.ok(error instanceof BindingError, `expected BindingError, got ${error?.constructor?.name}: ${error?.message}`);
+    assert.equal(error.message, message);
+    return true;
+  });
+}
+
+// "Writes nothing and submits nothing": no message row, no agent packet, no journal change; only the rejection receipt.
+function assertRefusedChild(state, event, refusal, journalBefore) {
+  const receiptsBefore = state.listReceipts().length;
+  const result = state.acceptDiscordMessage(event, { agentToken: TOKEN });
+  assert.deepEqual(result, { accepted: false, reason: TOWN_HALL_CHILD_INTAKE_REASON });
+  assert.equal(state.getMessage(event.id), null);
+  assert.equal(state.listMessages().some(message => message.discordId === event.id), false);
+  const added = state.listReceipts().slice(receiptsBefore);
+  assert.deepEqual(added.map(row => row.kind), ['intake-rejected']);
+  const detail = JSON.parse(added[0].detail);
+  assert.equal(detail.reason, TOWN_HALL_CHILD_INTAKE_REASON);
+  assert.equal(detail.townHallRefusal, refusal);
+  assert.equal(state.listReceiptsOfKind('agent-message').length, 0);
+  assert.deepEqual(journalRows(state).map(row => row.id), journalBefore.map(row => row.id));
+}
+
+test('sender refuses a recipient that only the other store binds', t => {
+  const sender = openStore(t, 'sender');
+  const other = openStore(t, 'other');
+  const source = bindSource(sender);
+  bindSource(other);
+  const destination = bindTarget(other);
+  const input = broadcastInput(source, destination);
+
+  expectRefusal(() => sender.state.createTownHallBroadcast(input), 'town-hall recipient is not bound on this machine');
+  assert.deepEqual(journalRows(sender.state), []);
+  assert.equal(storedTag(sender.state), null);
+
+  const created = other.state.createTownHallBroadcast(input);
+  assert.equal(created.created, true);
+  assert.equal(created.broadcast.plan.scope, 'machine');
+});
+
+test('sender refuses a source that only the other store binds', t => {
+  const sender = openStore(t, 'sender');
+  const other = openStore(t, 'other');
+  const source = bindSource(other);
+  const destination = bindTarget(sender);
+  const input = broadcastInput(source, destination);
+
+  expectRefusal(() => sender.state.createTownHallBroadcast(input), 'town-hall source is not bound on this machine');
+  assert.deepEqual(journalRows(sender.state), []);
+  assert.equal(storedTag(sender.state), null);
+});
+
+test('sender refuses a recipient binding that is not ready or no longer active', t => {
+  const sender = openStore(t, 'sender');
+  const source = bindSource(sender);
+  const destination = bindTarget(sender);
+  const binding = sender.state.getBinding(TARGET.channelId);
+  sender.state.setBindingReadiness(TARGET.channelId, READINESS.RECOVERING, 'fixture recovering', binding);
+  expectRefusal(() => sender.state.createTownHallBroadcast(broadcastInput(source, destination)),
+    'town-hall recipient is not bound on this machine');
+
+  const stale = { ...destination, generation: destination.generation + 1 };
+  expectRefusal(() => sender.state.createTownHallBroadcast(broadcastInput(source, stale)),
+    'town-hall recipient is not bound on this machine');
+  assert.deepEqual(journalRows(sender.state), []);
+});
+
+test('missing scope plans machine, and a refused send never retries as global', t => {
+  const sender = openStore(t, 'sender');
+  const other = openStore(t, 'other');
+  const source = bindSource(sender);
+  bindSource(other);
+  const destination = bindTarget(other);
+  const input = broadcastInput(source, destination);
+
+  assert.equal(planTownHallBroadcast(input).scope, 'machine');
+  expectRefusal(() => sender.state.createTownHallBroadcast(input), 'town-hall recipient is not bound on this machine');
+  expectRefusal(() => sender.state.createTownHallBroadcast({ ...input, scope: 'machine' }),
+    'town-hall recipient is not bound on this machine');
+  expectRefusal(() => sender.state.createTownHallBroadcast({ ...input, scope: 'global' }),
+    'global town-hall delivery is not available');
+  assert.throws(() => sender.state.createTownHallBroadcast({ ...input, scope: 'everywhere' }), /invalid town-hall broadcast/);
+  assert.deepEqual(journalRows(sender.state), []);
+
+  // A bound global request is refused too: global delivery has no custody on any machine yet.
+  expectRefusal(() => other.state.createTownHallBroadcast({ ...input, scope: 'global' }),
+    'global town-hall delivery is not available');
+  assert.deepEqual(journalRows(other.state), []);
+});
+
+test('production code names the global scope only in its vocabulary and signing owners', () => {
+  const owners = new Set(['src/peer/town-hall-plan.ts', 'src/town-hall-child.ts']);
+  const offenders = [];
+  const visit = directory => {
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      const full = path.join(directory, entry.name);
+      if (entry.isDirectory()) { visit(full); continue; }
+      if (!/\.(ts|js|cjs|mjs)$/.test(entry.name) || entry.name.endsWith('.d.ts')) continue;
+      const relative = path.relative(ROOT, full).split(path.sep).join('/');
+      const source = fs.readFileSync(full, 'utf8');
+      if (/TOWN_HALL_SCOPES\.GLOBAL|['"`]global['"`]/.test(source) && !owners.has(relative)) offenders.push(relative);
+    }
+  };
+  visit(path.join(ROOT, 'src'));
+  assert.deepEqual(offenders, []);
+});
+
+test('same-store child is accepted as a local agent request with town-hall custody', t => {
+  const store = openStore(t, 'local');
+  const source = bindSource(store);
+  const destination = bindTarget(store);
+  const { broadcast } = store.state.createTownHallBroadcast(broadcastInput(source, destination));
+  const child = childFor(broadcast.plan, broadcast.journalKey);
+  const event = childEvent('1001', destination, child);
+
+  const intake = store.state.acceptDiscordMessage(event, { agentToken: TOKEN });
+  assert.equal(intake.accepted, true, JSON.stringify(intake));
+  const stored = store.state.getMessage(event.id);
+  assert.deepEqual(stored.agentMessage, {
+    id: child.id, kind: 'request', source: child.source, target: child.target,
+    replyTo: null, routingVersion: 2, text: child.text
+  });
+  const [receipt] = store.state.listReceiptsOfKind('agent-message');
+  assert.deepEqual(JSON.parse(receipt.detail).townHallChild, {
+    journalKey: broadcast.journalKey, broadcastId: 'b1', scope: 'machine',
+    planFingerprint: broadcast.plan.fingerprint, roomMessageId: '5000'
+  });
+  assert.equal(store.state.acceptDiscordMessage({ ...event, id: '1002' }, { agentToken: TOKEN }).accepted, false);
+  assert.equal(store.state.acceptDiscordMessage({ ...event, id: '1003' }, { agentToken: 'wrong' }).accepted, false);
+  assert.equal(store.state.listReceiptsOfKind('agent-message').length, 1);
+});
+
+test('receiver with no local journal writes nothing and submits nothing', t => {
+  const sender = openStore(t, 'sender');
+  const receiver = openStore(t, 'receiver');
+  const source = bindSource(sender);
+  const senderDestination = bindTarget(sender);
+  bindSource(receiver);
+  const destination = bindTarget(receiver);
+  assert.deepEqual(destination, senderDestination);
+  const { broadcast } = sender.state.createTownHallBroadcast(broadcastInput(source, senderDestination));
+  receiver.state.db.prepare('INSERT INTO meta(key, value) VALUES(?, ?)').run(TAG_KEY, storedTag(sender.state));
+
+  const event = childEvent('1001', destination, childFor(broadcast.plan, broadcast.journalKey));
+  assertRefusedChild(receiver.state, event, TOWN_HALL_CHILD_REFUSALS.JOURNAL_MISSING, []);
+});
+
+test('receiver whose source is not bound locally writes nothing and submits nothing', t => {
+  const sender = openStore(t, 'sender');
+  const receiver = openStore(t, 'receiver');
+  const source = bindSource(sender);
+  bindTarget(sender);
+  bindSource(receiver);
+  const destination = bindTarget(receiver);
+  const { broadcast } = receiver.state.createTownHallBroadcast(broadcastInput(source, destination));
+  receiver.state.unbind(SOURCE.channelId);
+  const journalBefore = journalRows(receiver.state);
+
+  const event = childEvent('1001', destination, childFor(broadcast.plan, broadcast.journalKey));
+  assertRefusedChild(receiver.state, event, TOWN_HALL_CHILD_REFUSALS.SOURCE_UNBOUND, journalBefore);
+  assert.equal(sender.state.listReceiptsOfKind('agent-message').length, 0);
+});
+
+test('receiver refuses a signed child that disagrees with its journal or names global', t => {
+  const store = openStore(t, 'local');
+  const source = bindSource(store);
+  const destination = bindTarget(store);
+  const input = broadcastInput(source, destination);
+  const { broadcast } = store.state.createTownHallBroadcast(input);
+  const journalBefore = journalRows(store.state);
+
+  const otherText = planTownHallBroadcast({ ...input, text: 'A different instruction.' });
+  assertRefusedChild(store.state, childEvent('1001', destination, childFor(otherText, broadcast.journalKey)),
+    TOWN_HALL_CHILD_REFUSALS.PLAN_MISMATCH, journalBefore);
+
+  const global = planTownHallBroadcast({ ...input, scope: 'global' });
+  assertRefusedChild(store.state, childEvent('1002', destination, childFor(global, broadcast.journalKey)),
+    TOWN_HALL_CHILD_REFUSALS.SCOPE_UNSUPPORTED, journalBefore);
+});
+
+test('machine tag refuses creation and intake when the stubbed id reader changes', t => {
+  const store = openStore(t, 'tagged', 'machine-a');
+  const source = bindSource(store);
+  const destination = bindTarget(store);
+  const { broadcast } = store.state.createTownHallBroadcast(broadcastInput(source, destination));
+  const expectedTag = crypto.createHash('sha256').update(JSON.stringify([TAG_DOMAIN, 'machine-a'])).digest('hex');
+  assert.equal(storedTag(store.state), expectedTag);
+  const child = childFor(broadcast.plan, broadcast.journalKey);
+  const journalBefore = journalRows(store.state);
+
+  store.machineId = 'machine-b';
+  assertRefusedChild(store.state, childEvent('1001', destination, child), TOWN_HALL_CHILD_REFUSALS.MACHINE_MISMATCH, journalBefore);
+  expectRefusal(() => store.state.createTownHallBroadcast(broadcastInput(source, destination, { broadcastId: 'b2' })),
+    'town-hall store belongs to another machine');
+
+  store.machineId = null;
+  assertRefusedChild(store.state, childEvent('1002', destination, child), TOWN_HALL_CHILD_REFUSALS.MACHINE_MISMATCH, journalBefore);
+  expectRefusal(() => store.state.createTownHallBroadcast(broadcastInput(source, destination, { broadcastId: 'b3' })),
+    'town-hall machine identity is unavailable');
+  assert.equal(storedTag(store.state), expectedTag);
+
+  store.machineId = 'machine-a';
+  assert.equal(store.state.acceptDiscordMessage(childEvent('1003', destination, child), { agentToken: TOKEN }).accepted, true);
+});
+
+test('a store with no machine tag refuses town-hall intake', t => {
+  const sender = openStore(t, 'sender');
+  const receiver = openStore(t, 'receiver');
+  const source = bindSource(sender);
+  bindTarget(sender);
+  bindSource(receiver);
+  const destination = bindTarget(receiver);
+  const { broadcast } = sender.state.createTownHallBroadcast(broadcastInput(source, destination));
+  assert.equal(storedTag(receiver.state), null);
+  assertRefusedChild(receiver.state, childEvent('1001', destination, childFor(broadcast.plan, broadcast.journalKey)),
+    TOWN_HALL_CHILD_REFUSALS.MACHINE_MISMATCH, []);
+});

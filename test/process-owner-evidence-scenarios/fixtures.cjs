@@ -1,5 +1,7 @@
 'use strict';
 
+const { createLocalTownHallBroadcast } = require('../town-hall-local-bindings.cjs');
+
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -85,7 +87,7 @@ function townHallFixture(t, broadcastId) {
     fs.rmSync(dir, { recursive: true, force: true });
   });
   state.directPostOwnerIdentity = () => TOWN_HALL_RECORDED;
-  const created = state.createTownHallBroadcast(townHallPlan(broadcastId));
+  const created = createLocalTownHallBroadcast(state, townHallPlan(broadcastId));
   const journalKey = created.broadcast.journalKey;
   const reserved = state.reserveTownHallPublication(journalKey);
   return { state, journalKey, attemptId: reserved.publication.attemptId };

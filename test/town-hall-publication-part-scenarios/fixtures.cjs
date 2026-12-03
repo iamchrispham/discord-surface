@@ -40,6 +40,8 @@ const PROJECT_ROOT = path.resolve(__dirname, '../..');
 const SOURCE_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 
 const CODEX_ID = '11111111-1111-4111-8111-aabbccddeeff';
+// The room row needs its own native identity: recipients hold CODEX_ID in an active binding.
+const ROOM_BINDING_ID = '99999999-9999-4999-8999-999999999999';
 
 const SECOND_ID = '22222222-2222-4222-8222-222222222222';
 
@@ -165,7 +167,7 @@ function restoreExpressionIndexes(state, indexes) {
 
 function insertMessagesRow(state, discordId) {  state.db.prepare(`INSERT OR IGNORE INTO bindings(channel_id, guild_id, provider, native_id, workspace,
     readiness, generation, active, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, 1, ?)`).run(
-    '900', '100', 'codex', CODEX_ID, '/tmp/town-hall-parts-fixture', 'ready', 1, '2026-01-01T00:00:00.000Z');
+    '900', '100', 'codex', ROOM_BINDING_ID, '/tmp/town-hall-parts-fixture', 'ready', 1, '2026-01-01T00:00:00.000Z');
   state.db.prepare(`INSERT INTO messages(discord_id, guild_id, channel_id, delivery_channel_id, author_id,
     content, attachments, provider, native_id, workspace, endpoint, conductor_id, repo_key, generation,
     state, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(

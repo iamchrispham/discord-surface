@@ -1,5 +1,7 @@
 'use strict';
 
+const { createLocalTownHallBroadcast } = require('./town-hall-local-bindings.cjs');
+
 const { TOWN_HALL_PUBLICATION_EVENTS, TOWN_HALL_PUBLICATION_RECEIPTS } = require('../dist/state/town-hall-publication/index.js');
 const { SurfaceState, discordNonce } = require('../src/state');
 const { COMMON_KEYS, INSTRUCTION_PREFIX, INVALID_KEY, MARK_REFUSED, MISSING_JOURNAL, PUBLICATION_PREFIX, RECORD_REFUSED, UUID_PATTERN, assertBindingError, assertFrozenProjection, assertProjectionShape, fixture, input, overrideOwnerIdentity, publicationKeyFor, publicationRows, receiptIds, sortedKeys } = require('./town-hall-publication-scenarios-fixtures.cjs');
@@ -13,7 +15,7 @@ const { Worker } = require('node:worker_threads');
 
 test('planned publication reads without writes', t => {
   const f = fixture(t);
-  const created = f.state.createTownHallBroadcast(input());
+  const created = createLocalTownHallBroadcast(f.state, input());
   const journalKey = created.broadcast.journalKey;
   const fingerprint = created.broadcast.plan.fingerprint;
   const publicationKey = publicationKeyFor(journalKey);
@@ -46,7 +48,7 @@ test('planned publication reads without writes', t => {
 
 test('reservation freezes identity and stable nonce', t => {
   const f = fixture(t);
-  const created = f.state.createTownHallBroadcast(input());
+  const created = createLocalTownHallBroadcast(f.state, input());
   const journalKey = created.broadcast.journalKey;
   const fingerprint = created.broadcast.plan.fingerprint;
   const nonce = discordNonce(publicationKeyFor(journalKey));
@@ -97,7 +99,7 @@ test('competing connections admit one reservation', { timeout: 20000 }, async t 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'town-hall-publication-race-'));
   const dbPath = path.join(dir, 'surface.sqlite');
   const seed = new SurfaceState(dbPath);
-  const created = seed.createTownHallBroadcast(input());
+  const created = createLocalTownHallBroadcast(seed, input());
   const journalKey = created.broadcast.journalKey;
   seed.close();
   const statePath = require.resolve('../src/state');
@@ -153,7 +155,7 @@ test('competing connections admit one reservation', { timeout: 20000 }, async t 
 
 test('duplicate reserve creates no extra attempt', t => {
   const f = fixture(t);
-  const created = f.state.createTownHallBroadcast(input());
+  const created = createLocalTownHallBroadcast(f.state, input());
   const journalKey = created.broadcast.journalKey;
 
   const first = f.state.reserveTownHallPublication(journalKey);
@@ -169,7 +171,7 @@ test('duplicate reserve creates no extra attempt', t => {
 
 test('in-flight marker admits one network start', t => {
   const f = fixture(t);
-  const created = f.state.createTownHallBroadcast(input());
+  const created = createLocalTownHallBroadcast(f.state, input());
   const journalKey = created.broadcast.journalKey;
   const nonce = discordNonce(publicationKeyFor(journalKey));
 
@@ -222,7 +224,7 @@ test('in-flight marker admits one network start', t => {
 
 test('wrong attempt and owner refuse without mutation', t => {
   const f = fixture(t);
-  const created = f.state.createTownHallBroadcast(input());
+  const created = createLocalTownHallBroadcast(f.state, input());
   const journalKey = created.broadcast.journalKey;
   const reserved = f.state.reserveTownHallPublication(journalKey);
   const attemptId = reserved.publication.attemptId;

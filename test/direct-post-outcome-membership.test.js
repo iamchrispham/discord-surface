@@ -1,3 +1,4 @@
+const { createLocalTownHallBroadcast } = require('./town-hall-local-bindings.cjs');
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const path=require('node:path');
@@ -18,7 +19,7 @@ function assertStoredEventBytes(store, row, expected) {
  assert.equal(raw.detail, JSON.stringify(expected));
 }
 function invalidError(fn){assert.throws(fn,e=>e instanceof state.BindingError&&e.message==='invalid direct post outcome');}
-function openPublication(t){const f=pub.fixture(t),created=f.state.createTownHallBroadcast(pub.input());const key=created.broadcast.journalKey;const reserved=f.state.reserveTownHallPublication(key);const attempt=reserved.publication.attemptId;f.state.markTownHallPublicationInFlight(key,attempt);return {...f,key,attempt};}
+function openPublication(t){const f=pub.fixture(t),created=createLocalTownHallBroadcast(f.state, pub.input());const key=created.broadcast.journalKey;const reserved=f.state.reserveTownHallPublication(key);const attempt=reserved.publication.attemptId;f.state.markTownHallPublicationInFlight(key,attempt);return {...f,key,attempt};}
 async function transport(t,candidates,expectedOverride){
  const discord=require(path.join(wt,'src/discord.js'));const original=discord.sendDiscordMessage;
  const facade=require.resolve(path.join(wt,'src/direct-post.js')),generated=require.resolve(path.join(wt,'dist/direct-post.js'));
@@ -60,7 +61,7 @@ function membershipConsultation(site, verdict) {
     let f, act, expectedError, expectedResult;
     if (site.startsWith('publication')) {
       f = pub.fixture(context);
-      const key = f.state.createTownHallBroadcast(pub.input()).broadcast.journalKey;
+      const key = createLocalTownHallBroadcast(f.state, pub.input()).broadcast.journalKey;
       const attempt = f.state.reserveTownHallPublication(key).publication.attemptId;
       f.state.markTownHallPublicationInFlight(key, attempt);
       if (site === 'publicationDecode') {

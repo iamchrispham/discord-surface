@@ -87,6 +87,7 @@ const {
 } = require('./state/courier-route');
 const {
   createTownHallJournalHandlers,
+  readOsMachineId,
   TOWN_HALL_JOURNAL_RECEIPTS,
   TOWN_HALL_JOURNAL_STATES
 } = require('./state/town-hall-journal');
@@ -304,7 +305,7 @@ const replyLifecycleHandlers = createReplyLifecycleHandlers({ assertProvider, as
 
 const messageIntakeHandlers = createMessageIntakeHandlers({
   assertText, bindingMatchesExpected, INTAKE_BOUNDARY_DETAILS, threadEnrollmentHandlers,
-  compareDiscordIds, watcherNoticeHandlers, BindingError, MESSAGE_STATES, now
+  compareDiscordIds, watcherNoticeHandlers, townHallJournalHandlers, BindingError, MESSAGE_STATES, now
 });
 
 const messageDispatchHandlers = createMessageDispatchHandlers({ BindingError, StaleGenerationError, AuthorizationError, MESSAGE_STATES, READINESS, NATIVE_ACK_RECEIPT, parseJson, safeDetail, now, legacyAgentRequestRoute });
@@ -537,6 +538,7 @@ class SurfaceState {
       throw new StateCorruptError(`state database is not usable: ${error.message}`);
     }
     this.dbPath = dbPath;
+    this.readMachineId = typeof options.machineIdReader === 'function' ? options.machineIdReader : readOsMachineId;
     this.failNextIntakeFlag = Boolean(options.failNextIntake);
     this.interactionVocabulary = Object.freeze({
       acceptedMessageState: MESSAGE_STATES.ACCEPTED,
