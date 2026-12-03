@@ -1388,6 +1388,10 @@ class SurfaceState {
     return messageReadHandlers.getMessageRowId.apply(this, arguments);
   }
 
+  listMessagesInStates(states, includeMessageId) {
+    return messageReadHandlers.listMessagesInStates.apply(this, arguments);
+  }
+
   listMessages() {
     return messageReadHandlers.listMessages.apply(this, arguments);
   }
