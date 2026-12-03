@@ -65,11 +65,16 @@ migration is not authorization to redesign delivery or change persisted formats.
   seconds, counted from the later of the signal and that proof, to deliver its
   declaration. The scratch remover counts as one of those processes, and
   removing the receipt and saving the declaration's record also end before that
-  proof, so slow cleanup never uses up the five seconds. Cancellation never shortens process retirement or cleanup,
+  proof, so slow cleanup never uses up the five seconds. The remover, and on
+  macOS each `launchctl` and process-listing call, runs in its own session, so a
+  terminal Ctrl-C does not stop it. Cancellation never shortens process retirement or cleanup,
   which keep the caller deadline. If the five seconds pass without delivery, or a second signal
-  arrives after that proof, the run exits 98 without the line, keeps the
-  declaration and the original output, and names those files on one stderr
-  line. So a cancelled run can exit 98 without the line. A declaration line is
+  arrives after that proof or during one of those cleanup steps, the run exits
+  98 without the line, keeps the declaration and the original output, and names
+  those files on one stderr line. A second signal while processes are still
+  being stopped does not end delivery. So a cancelled run can exit 98 without
+  the line. When any other declaration cannot be delivered, one stderr line says
+  so and names the retained files. A declaration line is
   at most 512 bytes, and longer detail stays in the retained declaration file
   that the line names, or that one stderr line names when its path is too long
   for the line. Never replace a held full gate with selected-suite proof.
