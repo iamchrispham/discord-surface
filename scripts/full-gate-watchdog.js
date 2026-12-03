@@ -508,7 +508,7 @@ function stop(event, error, late = false) {
     ++observationGeneration;
     collector.cancel();
     terminationStage = 'SIGKILL';
-    collector.signal('SIGKILL');
+    collector.escalate();
     stopObservation('SIGKILL');
   }, Math.max(0, killAt - Date.now()));
   stopObservation('SIGTERM', killAt);
