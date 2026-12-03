@@ -97,11 +97,35 @@ async function droppedMessage(cleanups) {
   return { ready, intaken: Boolean(f.state.getMessage('101')), lines };
 }
 
+// As above, and the catch-up's first recovery pass also finds the database locked. The channel's saved
+// readiness is still ready, so transport recovery resolves rather than rejects.
+async function droppedMessageCatchUpFailsOnce(cleanups) {
+  const { f, events, lines, lock, unlock } = await gatewayWithEvents(cleanups);
+  await f.gateway.start(f.secret);
+  const message = f.message('101', '1000');
+  f.history.set('1000', [message]);
+  let failedPasses = 0;
+  const recoverInbound = f.gateway.recoverInbound;
+  f.gateway.recoverInbound = async function (signal, reason, ...rest) {
+    if (reason !== 'live intake catch-up' || failedPasses) return recoverInbound.call(this, signal, reason, ...rest);
+    failedPasses += 1;
+    lock();
+    try { return await recoverInbound.call(this, signal, reason, ...rest); }
+    finally { unlock(); }
+  };
+  lock();
+  events.emit('messageCreate', message);
+  unlock();
+  await f.gateway.recoveryHandoff?.idle();
+  return { failedPasses, intaken: Boolean(f.state.getMessage('101')), lines };
+}
+
 const scenarios = {
   'unrecorded-reply': cleanups => lockedReply(cleanups, { disconnect: true, posted: true }),
   'unsettled-reply': cleanups => lockedReply(cleanups, { disconnect: true, posted: false }),
   'unrecorded-reply-without-disconnect': cleanups => lockedReply(cleanups, { disconnect: false, posted: true }),
-  'dropped-message': droppedMessage
+  'dropped-message': droppedMessage,
+  'dropped-message-catch-up-fails-once': droppedMessageCatchUpFailsOnce
 };
 
 async function main() {

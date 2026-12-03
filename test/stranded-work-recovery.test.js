@@ -45,6 +45,13 @@ test('a live message the listener dropped on a locked database is recovered from
   assert.equal(result.intaken, true);
 });
 
+test('a catch-up whose recovery pass fails on a locked database runs again and takes the message in', { timeout: 60_000 }, () => {
+  const { status, stderr, result } = runScenario('dropped-message-catch-up-fails-once');
+  assert.equal(status, 0, stderr);
+  assert.equal(result.failedPasses, 1);
+  assert.equal(result.intaken, true, result.lines.join('\n'));
+});
+
 test('a legacy parent reconciliation whose read fails keeps its channels queued and runs once the lock clears', async t => {
   const { DatabaseSync } = require('node:sqlite');
   const { fixture } = require('./helpers/intake-recovery-fixture');
