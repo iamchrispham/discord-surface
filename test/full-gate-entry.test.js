@@ -3014,7 +3014,12 @@ async function settledOr(run, predicate, milliseconds = 30000) {
   while (!predicate() && !outcome && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(predicate(), true, outcome?.output || 'fixture condition was not observed');
 }
-const observedDiagnostic = output => JSON.parse(output.match(/ observed=(\{.*\})\s*$/m)[1]);
+// A declaration over 512 bytes reaches stdout shortened, and its locator names the whole line.
+const observedDiagnostic = output => {
+  const located = output.match(/\.\.\.; full declaration at (.+)$/m);
+  const line = located ? fs.readFileSync(located[1], 'utf8') : output;
+  return JSON.parse(line.match(/ observed=(\{.*\})\s*$/m)[1]);
+};
 const LATE_MONITOR_LINE = /APERTURE-GATE-INDETERMINATE reason=interrupted: process-table scan did not complete in time \(monitor\) observed=/;
 
 test('a slow process-table scan that recovers inside the window keeps the run verdict', { skip: process.platform !== 'darwin', timeout: 60000 }, async t => {

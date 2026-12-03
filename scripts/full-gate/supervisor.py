@@ -431,9 +431,11 @@ class TerminalOutput:
         self.output_complete = False
         self.output_failure = _join_detail(self.output_failure, detail)
 
-    def fail_retirement(self, detail):
+    def fail_retirement(self, detail, *, processes_retired=False):
+        # Scratch or receipt cleanup can fail after every process is gone, and that keeps the delivery window.
         self.retirement_complete = False
-        self.retired_at = None
+        if not processes_retired:
+            self.retired_at = None
         self.retirement_failure = _join_detail(self.retirement_failure, detail)
 
     def cancel(self):
@@ -500,7 +502,10 @@ class TerminalOutput:
     def _fit_declaration(self, wire):
         if len(wire) <= self._DECLARATION_BYTES:
             return wire
-        head = wire.index(b": ", wire.index(_TERMINAL_MARKER)) + 2
+        marker = wire.index(_TERMINAL_MARKER)
+        # A promoted line may have no detail separator, or a reason longer than the line.
+        colon = wire.find(b": ", marker, self._DECLARATION_BYTES)
+        head = colon + 2 if colon >= 0 else marker + len(_TERMINAL_MARKER)
         suffix = b"...\n"
         if self.recovery_staged:
             locator = ("...; full declaration at " + self.recovery_path + "\n").encode("utf-8", errors="replace")
@@ -508,7 +513,9 @@ class TerminalOutput:
                 suffix = locator
         # A record path too long for the line is named on stderr instead.
         self.locator_dropped = self.recovery_staged and suffix == b"...\n"
-        kept = wire[head:self._DECLARATION_BYTES - len(suffix)].decode("utf-8", errors="ignore").encode("utf-8")
+        cut = self._DECLARATION_BYTES - len(suffix)
+        head = min(head, cut)
+        kept = wire[head:cut].decode("utf-8", errors="ignore").encode("utf-8")
         return wire[:head] + kept + suffix
 
     def add_capture(self, name, *, replay=True):
@@ -1078,8 +1085,16 @@ class TerminalOutput:
                 code, marker = selected_record()
             if marker is None or self.marker_attempted:
                 break
-            self.marker_attempted = True
             prefix = b"" if output_line_start else b"\n"
+            if isinstance(marker, dict) and len(prefix) + marker["end"] - marker["start"] > self._DECLARATION_BYTES:
+                # A promoted line too long for one pipe write is shortened like the supervisor's own, whole in its record.
+                # A failed read raises before the attempt is marked, so the fallback still declares.
+                with open(marker["path"], "rb") as handle:
+                    handle.seek(marker["start"])
+                    marker = handle.read(self._DECLARATION_BYTES + 1)
+                if len(prefix) + len(marker) <= self._DECLARATION_BYTES:
+                    raise OSError("saved gate verdict marker was incomplete")
+            self.marker_attempted = True
             if isinstance(marker, dict):
                 written, delivered, _ = self._relay_range(
                     sys.stdout.fileno(), marker["path"], marker["start"], marker["end"], prefix=prefix, declaration=True
@@ -1576,13 +1591,13 @@ def run_supervised(root, command, environment, started, receipt, interrupted):
         if scratch is not None:
             if not clock_now() < deadline:
                 detail = "gate scratch retirement exceeded the caller deadline; allocation retained"
-                terminal.fail_retirement(detail)
+                terminal.fail_retirement(detail, processes_retired=True)
                 return no_verdict("cleanup", detail)
             try:
                 _remove_gate_scratch(scratch, deadline)
             except OSError as error:
                 detail = "gate scratch removal failed: " + str(error)
-                terminal.fail_retirement(detail)
+                terminal.fail_retirement(detail, processes_retired=True)
                 return no_verdict("cleanup", detail)
             scratch = None
         if failure is not None:
@@ -2153,12 +2168,12 @@ def run_darwin_supervised(root, command, environment, started, receipt, interrup
             terminal.fail_output("platform-owned scratch retains required output evidence")
             return False
         if not clock_now() < deadline:
-            terminal.fail_retirement("platform-owned scratch retirement exceeded the caller deadline")
+            terminal.fail_retirement("platform-owned scratch retirement exceeded the caller deadline", processes_retired=True)
             return False
         try:
             _remove_gate_scratch(scratch, deadline)
         except OSError as error:
-            terminal.fail_retirement("platform-owned scratch removal failed: " + str(error))
+            terminal.fail_retirement("platform-owned scratch removal failed: " + str(error), processes_retired=True)
             return False
         scratch = None
         return True
@@ -2499,7 +2514,7 @@ def _run(argv):
             try:
                 receipt.close()
             except OSError as error:
-                terminal.fail_retirement("supervisor receipt removal failed: " + str(error))
+                terminal.fail_retirement("supervisor receipt removal failed: " + str(error), processes_retired=True)
 
 
 def run(argv):

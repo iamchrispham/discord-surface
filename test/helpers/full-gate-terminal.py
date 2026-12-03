@@ -1919,7 +1919,8 @@ class StuckReader:
 
 
 def cancelled_run(platform="linux", signals=(), drain_at=None, exit_at=None, retire_seconds=2.0, stop_ok=True,
-                  scratch_seconds=0.0, stdout=b"OUT\n", stderr=b"ERR\n", after_body=False, code=0, terminal=None):
+                  scratch_seconds=0.0, stdout=b"OUT\n", stderr=b"ERR\n", after_body=False, code=0, terminal=None,
+                  scratch_error=None, receipt_error=None):
     scope, accepted, created, clock = public_scope(platform=platform, terminal=terminal)
     reader = StuckReader()
     handlers = {}
@@ -1961,6 +1962,8 @@ def cancelled_run(platform="linux", signals=(), drain_at=None, exit_at=None, ret
     def remove(path, deadline):
         deadlines["scratch"] = deadline
         advance(scratch_seconds)
+        if scratch_error is not None:
+            raise OSError(scratch_error)
         shutil.rmtree(path)
 
     class Body:
@@ -2009,8 +2012,14 @@ def cancelled_run(platform="linux", signals=(), drain_at=None, exit_at=None, ret
             return {"present": False}
         return {"present": True, "pid": 77, "state": "running"}
 
+    class Receipt(scope["SupervisorReceipt"]):
+        def close(self):
+            if receipt_error is not None:
+                raise OSError(receipt_error)
+
     scope["sys"].stdout = types.SimpleNamespace(fileno=lambda: reader.writer)
     scope.update(
+        SupervisorReceipt=Receipt,
         signal=types.SimpleNamespace(SIGINT=2, SIGTERM=15, SIGHUP=1, signal=install),
         time=types.SimpleNamespace(sleep=advance), _write_job_output=write,
         subprocess=types.SimpleNamespace(Popen=Body), stop_owned_processes=retire, _remove_gate_scratch=remove,
@@ -2124,6 +2133,57 @@ def cancel_after_window():
         require(declaration.startswith(_GATE_TOKEN + b" reason=cleanup: ")
                 and b"injected publication failure" in declaration,
                 label + " retained record does not hold the fallback declaration: " + repr(declaration[:160]))
+
+
+def cancel_scratch_failure():
+    failure = "injected scratch removal failure"
+    runs = []
+    try:
+        for platform in ("linux", "darwin"):
+            label = platform + " cancellation with a failed scratch removal"
+            # The processes are gone at 3 s, so the failed removal leaves the window ending at 8 s.
+            runs.append(cancelled_run(platform, signals=[(1.0, 15)], scratch_error=failure))
+            run = runs[-1]
+            require_returned_at(run, 8.0, label)
+            require(run.stdout == b"" and run.stderr.startswith(_STOPPED) and run.stderr.count(b"\n") == 1,
+                    label + " did not give up on one stderr line: " + repr(run.stderr[:200]))
+            record = run.stderr[len(_STOPPED):-1].decode().partition("; ")[0].removeprefix("declaration retained at ")
+            require(failure.encode() in Path(record).read_bytes(), label + " retained record does not name the failure")
+        runs.append(cancelled_run(signals=[(1.0, 15), (4.0, 2)], scratch_error=failure))
+        require_returned_at(runs[-1], 4.0, "second signal after a failed scratch removal")
+        runs.append(cancelled_run(signals=[(1.0, 15)], receipt_error="injected receipt removal failure"))
+        require_returned_at(runs[-1], 8.0, "cancellation with a failed receipt removal")
+    finally:
+        for run in runs:
+            for path in run.scratch_left:
+                shutil.rmtree(path, ignore_errors=True)
+
+
+def promoted_declaration_size():
+    for label, line in (
+        ("a long promoted declaration", _LONG_CAPACITY),
+        ("a promoted declaration with no detail separator", _GATE_TOKEN + b" reason=" + b"y" * 2000 + b"\n"),
+    ):
+        code, out, err, owner = public_run(b"OUT\n" + line, b"ERR\n", 98)
+        found = declarations(out, err)
+        require(code == 98 and len(found) == 1 and out.endswith(found[0] + b"\n"),
+                label + " did not end stdout in one declaration: " + repr(out[-200:]))
+        require(len(found[0]) + 1 <= 512, label + " declaration write was " + str(len(found[0]) + 1) + " bytes")
+        shown, _, record = found[0].partition(b"...; full declaration at ")
+        require(record and line.startswith(shown), label + " did not keep the line's head and a locator: " + repr(found[0][:200]))
+        require(Path(record.decode()).read_bytes() == line, label + " retained record does not hold the whole line")
+
+    def cut_after_staging(base):
+        class CutAfterStaging(base):
+            def stage_recovery_range(self, source, start, end):
+                staged = super().stage_recovery_range(source, start, end)
+                os.truncate(source, start + 100)
+                return staged
+        return CutAfterStaging
+
+    code, out, err, _ = public_run(b"OUT\n" + _LONG_CAPACITY, b"ERR\n", 98, terminal=cut_after_staging)
+    require(code == 98, "a promoted line cut short after staging kept the body result")
+    require_one_supervisor_declaration(out, err, b"cleanup", "a promoted line cut short after staging")
 
 
 def cancel_real_signals():
@@ -2325,6 +2385,10 @@ with tempfile.TemporaryDirectory(prefix="gate-terminal-unit-") as root:
             cancel_second_signal()
         elif scenario == "cancel-after-window":
             cancel_after_window()
+        elif scenario == "cancel-scratch-failure":
+            cancel_scratch_failure()
+        elif scenario == "promoted-declaration-size":
+            promoted_declaration_size()
         elif scenario == "cancel-real-signals":
             cancel_real_signals()
         elif scenario == "declaration-size":

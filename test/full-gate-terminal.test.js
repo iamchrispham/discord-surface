@@ -24,7 +24,7 @@ for (const scenario of [
   'public-fallback-error', 'public-fallback-partial', 'public-fallback-blocked', 'public-fallback-expired',
   'public-run-exception', 'public-mid-run-exception',
   'cancel-window-linux', 'cancel-window-darwin', 'cancel-second-signal', 'cancel-real-signals', 'declaration-size',
-  'cancel-during-declaration', 'cancel-after-window'
+  'cancel-during-declaration', 'cancel-after-window', 'cancel-scratch-failure', 'promoted-declaration-size'
 ]) {
   test('terminal output owner: ' + scenario, {
     timeout: 30000,
