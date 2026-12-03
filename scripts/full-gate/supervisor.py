@@ -312,7 +312,17 @@ def select_terminal_outcome(result, reason, detail, output_complete, retirement_
 
 
 class TerminalOutput:
+    # A pipe takes a write of at most this many bytes whole or not at all, on every supported host.
+    _DECLARATION_BYTES = 512
+
     def __init__(self):
+        self.interrupted = None
+        self.abandoned = None
+        self.previous_handlers = {}
+        self.cancelled_at = None
+        self.retired_at = None
+        self.owned_processes = 0
+        self.delivery_window = None
         self.outputs = []
         self.capture_handles = []
         self.accepted_offsets = {}
@@ -422,7 +432,70 @@ class TerminalOutput:
 
     def fail_retirement(self, detail):
         self.retirement_complete = False
+        self.retired_at = None
         self.retirement_failure = _join_detail(self.retirement_failure, detail)
+
+    def cancel(self):
+        if not self.interrupted.is_set():
+            try:
+                self.cancelled_at = clock_now()
+            except OSError:
+                pass
+            self.interrupted.set()
+        elif self.retired_at is not None:
+            self.abandoned.set()
+
+    def cancelled(self):
+        return self.interrupted is not None and self.interrupted.is_set()
+
+    def own_process(self):
+        self.owned_processes += 1
+        self.retired_at = None
+
+    def release_process(self):
+        self.owned_processes -= 1
+        if self.owned_processes == 0 and self.retirement_complete:
+            try:
+                self.retired_at = clock_now()
+            except OSError:
+                pass
+
+    def delivery_deadline(self):
+        if self.delivery_window is None and self.cancelled() and None not in (self.cancelled_at, self.retired_at):
+            self.delivery_window = max(self.cancelled_at, self.retired_at) + CLEANUP_RESERVE_SECONDS
+            if self.deadline is not None:
+                self.delivery_window = min(self.delivery_window, self.deadline)
+        return self.delivery_window
+
+    def _deliver(self, descriptor, payload, state):
+        written = 0
+        while True:
+            cancelled = self.cancelled()
+            window = self.delivery_deadline()
+            if window is None:
+                deadline, stop = self.deadline, (None if cancelled else self.interrupted)
+            elif self.abandoned.is_set():
+                if state.get("attempted"):
+                    return written
+                deadline, stop = None, None
+            else:
+                deadline, stop = window, self.abandoned
+            written += _write_job_output(descriptor, payload[written:], deadline, state, interrupted=stop)
+            # A signal that arrives while the reader is stuck moves the wait onto the delivery window once.
+            if written == len(payload) or cancelled or not self.cancelled():
+                return written
+
+    def _fit_declaration(self, wire):
+        if len(wire) <= self._DECLARATION_BYTES:
+            return wire
+        head = wire.index(b": ", wire.index(_TERMINAL_MARKER)) + 2
+        suffix = b"...\n"
+        if self.recovery_staged:
+            locator = ("...; full declaration at " + self.recovery_path + "\n").encode("utf-8", errors="replace")
+            if head + len(locator) <= self._DECLARATION_BYTES:
+                suffix = locator
+        kept = wire[head:self._DECLARATION_BYTES - len(suffix)].decode("utf-8", errors="ignore").encode("utf-8")
+        return wire[:head] + kept + suffix
 
     def add_capture(self, name, *, replay=True):
         handle = tempfile.NamedTemporaryFile(mode="w+b", prefix="dsg-output-", delete=False)
@@ -777,7 +850,7 @@ class TerminalOutput:
             self.fail_output(str(error))
             return None
 
-    def _relay_range(self, descriptor, source, start, end, prefix=b"", rewrite=True):
+    def _relay_range(self, descriptor, source, start, end, prefix=b"", declaration=False):
         state = {"attempted": False}
         written_total = 0
         first = True
@@ -794,15 +867,18 @@ class TerminalOutput:
                     payload = handle.read(min(chunk_limit, remaining))
                     if not payload:
                         return written_total, False, last
-                    held = _token_prefix_length(payload) if rewrite and len(payload) < remaining else 0
+                    held = _token_prefix_length(payload) if not declaration and len(payload) < remaining else 0
                     if 0 < held < len(payload):
                         handle.seek(-held, 1)
                         payload = payload[:-held]
-                    relayed = _rewrite_gate_token(payload, before) if rewrite else payload
+                    relayed = payload if declaration else _rewrite_gate_token(payload, before)
                     self.rewritten = self.rewritten or relayed is not payload
                     before = (before + payload[-len(_GATE_TOKEN):])[-len(_GATE_TOKEN):]
                     wire = prefix + relayed if first and prefix else relayed
-                    written = _write_job_output(descriptor, wire, self.deadline, state)
+                    if declaration:
+                        written = self._deliver(descriptor, wire, state)
+                    else:
+                        written = _write_job_output(descriptor, wire, self.deadline, state, interrupted=self.interrupted)
                     state["attempted"] = True
                     written_total += written
                     if written:
@@ -848,13 +924,24 @@ class TerminalOutput:
             detail += "; output evidence retained at " + ", ".join(self.evidence_paths)
         return detail
 
+    def _name_undelivered(self, originals, line_start):
+        kept = "declaration retained at " + self.recovery_path if self.recovery_staged else "declaration was not retained"
+        if originals:
+            kept += "; original output retained at " + ", ".join(originals)
+        line = ("" if line_start else "\n") + "full gate stopped delivering its declaration after cancellation; " + kept + "\n"
+        try:
+            # Delivery is over, so this is one non-blocking attempt.
+            _write_job_output(sys.stderr.fileno(), line.encode("utf-8", errors="replace"))
+        except (OSError, ValueError):
+            pass
+
     def publish(self, result):
         self.prepare_recovery()
         if self.cursor is not None and self.cursor.get("retain_output"):
             self.fail_output("required gate output remains under retained custody")
         candidate = None
         pending = None
-        if self.output_complete:
+        if self.output_complete and not self.cancelled():
             for output in self.outputs:
                 if output.get("pending_marker"):
                     pending = output
@@ -878,7 +965,7 @@ class TerminalOutput:
         withheld = []
         output_line_start = self.cursor.get("output_line_start", True) if self.cursor is not None else True
         error_line_start = True
-        if self.output_complete:
+        if self.output_complete and not self.cancelled():
             # stderr goes first so its failure stops publication before held stdout ranges are replayed.
             for output in sorted(self.outputs, key=lambda output: output["name"] != "stderr"):
                 path = output.get("publish_path")
@@ -907,27 +994,40 @@ class TerminalOutput:
                     else:
                         self.cursor["retain_output"] = True
                 if not delivered:
-                    self.fail_output("final " + name + " relay was incomplete")
+                    if not self.cancelled():
+                        self.fail_output("final " + name + " relay was incomplete")
                     break
+        if self.cancelled():
+            # The body's unrelayed output stays in its files, which the declaration names.
+            self.request("interrupted", "full gate was interrupted")
 
         _, declared, _, promoted = select_terminal_outcome(
             result, self.reason, self.detail, self.output_complete, self.retirement_complete, candidate
         )
         held = self.verdict_range_count + self.stripped_markers + (pending is not None)
         originals = []
-        if self.rewritten or held > (promoted is not None):
+        if self.cancelled() or self.rewritten or held > (promoted is not None):
             originals = [output["path"] for output in self.outputs if output.get("original") and output.get("size") != 0]
+        if self.cancelled() and not any(output.get("original") and output["name"] in ("stdout", "original-stdout")
+                                        for output in self.outputs):
+            # A signal after macOS staging leaves the unrelayed stdout only in its staged range.
+            originals += [output["path"] for output in self.outputs
+                          if output["name"] == "stdout" and output["replay"] and output.get("size")]
         if originals and declared is None:
             notice = (("" if error_line_start else "\n") + "full gate rewrote or withheld body output carrying its"
                       " token; original output retained at " + ", ".join(originals) + "\n").encode("utf-8", errors="replace")
             try:
-                noticed = _write_job_output(sys.stderr.fileno(), notice, self.deadline, {"attempted": False}) == len(notice)
+                noticed = _write_job_output(
+                    sys.stderr.fileno(), notice, self.deadline, {"attempted": False}, interrupted=self.interrupted
+                ) == len(notice)
             except (OSError, ValueError):
                 noticed = False
             if not noticed:
                 self.fail_output("rewritten output notice was incomplete")
 
         def selected_record():
+            if self.cancelled():
+                self.request("interrupted", "full gate was interrupted")
             code, reason, detail, selected_candidate = select_terminal_outcome(
                 result, self.reason, self.detail, self.output_complete, self.retirement_complete, candidate,
                 output_failure=self.output_failure, retirement_failure=self.retirement_failure
@@ -945,6 +1045,7 @@ class TerminalOutput:
                 return code, _declaration_line(reason, detail)
             return code, selected_candidate
 
+        record = None
         code, marker = selected_record()
         if isinstance(marker, dict):
             if not self.stage_recovery_range(marker["path"], marker["start"], marker["end"]):
@@ -956,13 +1057,15 @@ class TerminalOutput:
             prefix = b"" if output_line_start else b"\n"
             if isinstance(marker, dict):
                 written, delivered, _ = self._relay_range(
-                    sys.stdout.fileno(), marker["path"], marker["start"], marker["end"], prefix=prefix, rewrite=False
+                    sys.stdout.fileno(), marker["path"], marker["start"], marker["end"], prefix=prefix, declaration=True
                 )
             else:
-                wire = prefix + marker if prefix else marker
+                wire = self._fit_declaration(prefix + marker if prefix else marker)
+                if len(wire) < len(prefix) + len(marker):
+                    record = self.recovery_path
                 state = {"attempted": False}
                 try:
-                    written = _write_job_output(sys.stdout.fileno(), wire, self.deadline, state)
+                    written = self._deliver(sys.stdout.fileno(), wire, state)
                     delivered = written == len(wire)
                 except (OSError, ValueError):
                     written = 0
@@ -975,6 +1078,8 @@ class TerminalOutput:
                 self.output_failure = "final gate verdict delivery was incomplete"
                 if self.cursor is not None:
                     self.cursor["retain_output"] = True
+                if self.delivery_window is not None:
+                    self._name_undelivered(originals, error_line_start)
                 return NO_VERDICT
         elif self.cursor is not None and marker is None:
             self.cursor["verdict_delivery_complete"] = True
@@ -984,7 +1089,7 @@ class TerminalOutput:
             self.cursor["retain_output"] = self.cursor.get("retain_output", False) or not complete or bool(withheld)
         if complete:
             for path in self.evidence_paths:
-                if path == retained or path in withheld or path in originals:
+                if path in (retained, record) or path in withheld or path in originals:
                     continue
                 try:
                     os.unlink(path)
@@ -1001,8 +1106,13 @@ class TerminalOutput:
                 return NO_VERDICT
             # Where stdout stopped is unknown after a publication error, so the line starts its own.
             line = b"\n" + _declaration_line("cleanup", self._failure_detail("gate publication failed: " + str(error)))
+            if len(line) > self._DECLARATION_BYTES:
+                try:
+                    self.stage_recovery(line[1:])
+                except Exception:
+                    self.recovery_staged = False  # The shortened line still goes out, without a locator.
             # No deadline argument: one non-blocking attempt, never a wait for the reader.
-            _write_job_output(sys.stdout.fileno(), line)
+            _write_job_output(sys.stdout.fileno(), self._fit_declaration(line))
         except Exception:
             pass
         return NO_VERDICT
@@ -1246,6 +1356,9 @@ def capture_snapshot(root, environment, phase, deadline, interrupted, *, stop_de
         text=True,
         start_new_session=True,
     )
+    terminal = globals().get("_ACTIVE_TERMINAL_OUTPUT")
+    if terminal is not None:
+        terminal.own_process()
     failure = None
     result = None
     try:
@@ -1293,6 +1406,8 @@ def capture_snapshot(root, environment, phase, deadline, interrupted, *, stop_de
                     cleanup_error = error
         if cleanup_error is not None:
             raise SnapshotCleanupError("source verifier cleanup uncertain for owned pid " + str(process.pid)) from cleanup_error
+        if terminal is not None:
+            terminal.release_process()
     if failure is not None:
         raise failure
     return result
@@ -1381,6 +1496,8 @@ def run_supervised(root, command, environment, started, receipt, interrupted):
 
     def finish(code=None, *, failure=None, failure_detail=None):
         nonlocal scratch, output_staged
+        if process_started and writers_drained:
+            terminal.release_process()
         if scratch is not None and verifier_cleanup_failed:
             detail = failure_detail or "source verifier cleanup is uncertain"
             terminal.fail_retirement(detail)
@@ -1428,6 +1545,7 @@ def run_supervised(root, command, environment, started, receipt, interrupted):
             stdout=stdout_capture, stderr=stderr_capture,
         )
         process_started = True
+        terminal.own_process()
         run_deadline = deadline - CLEANUP_RESERVE_SECONDS
         while process.poll() is None:
             _stream_stdout(stdout_capture.name, stdout_cursor, deadline=run_deadline, interrupted=interrupted)
@@ -1804,7 +1922,7 @@ def _emit_job_stderr(path, stdout_path, result, emit, cursor, deadline):
     if path not in captured:
         terminal.outputs[-1]["original"] = True
     if stdout_path not in captured and (
-        terminal.rewritten or terminal.verdict_range_count or pending is not None
+        terminal.cancelled() or terminal.rewritten or terminal.verdict_range_count or pending is not None
         or any(_has_gate_token(output["path"]) for output in terminal.outputs if output["name"] == "stdout" and output["replay"])
     ):
         if not terminal.add_file("original-stdout", stdout_path, replay=False):
@@ -2051,12 +2169,14 @@ def run_darwin_supervised(root, command, environment, started, receipt, interrup
             os.fsync(handle.fileno())
         os.chmod(plist_path, 0o600)
         owned_service = True
+        terminal.own_process()
         output_required = True
         result = _launchctl(launchctl, ["bootstrap", domain, plist_path], deadline)
         if result.returncode != 0:
             detail = (result.stderr + result.stdout).strip() or "launchctl bootstrap returned " + str(result.returncode)
             if _darwin_cleanup(owner, launchctl, service, None, deadline, status_path, False, token=nonce, sequence=sequence):
                 owned_service = False
+                terminal.release_process()
                 reason, detail = "setup", "temporary launchd job did not start: " + detail
                 retire_scratch()
                 return no_verdict(reason, detail, stdout_cursor=output_cursor, stdout_deadline=deadline)
@@ -2117,7 +2237,9 @@ def run_darwin_supervised(root, command, environment, started, receipt, interrup
                 time.sleep(min(POLL_SECONDS, max(0, run_deadline - clock_now())))
             output_offset = next_offset
         else:
-            output_cursor["retain_output"] = True
+            # Staging keeps and names the unrelayed rest of a cancelled run, so its scratch can still be retired.
+            if not interrupted.is_set() or output_cursor.get("pending_marker") is not None:
+                output_cursor["retain_output"] = True
             if reason is None:
                 reason = "interrupted" if interrupted.is_set() else "timeout"
                 detail = "final stdout relay incomplete after body exit " + str(result_code)
@@ -2160,6 +2282,7 @@ def run_darwin_supervised(root, command, environment, started, receipt, interrup
             terminal.fail_retirement("guardian or platform allocation remains under active custody")
         else:
             owned_service = False
+            terminal.release_process()
         if not stage_outputs():
             if reason is None:
                 reason, detail = "cleanup", "required output staging was incomplete after body exit " + str(result_code)
@@ -2218,6 +2341,7 @@ def run_darwin_supervised(root, command, environment, started, receipt, interrup
         if owned_service and owner is not None:
             if _darwin_cleanup(owner, launchctl, service, identity, deadline, locals().get("status_path"), identity_verified, token=locals().get("nonce"), sequence=sequence, terminal_state=retirement):
                 owned_service = False
+                terminal.release_process()
             else:
                 reason = "cleanup"
                 detail += "; guardian/allocation custody retained"
@@ -2230,8 +2354,9 @@ def run_darwin_supervised(root, command, environment, started, receipt, interrup
             relay_complete = False
             try:
                 output_offset = output_cursor["offset"]
-                while clock_now() < deadline:
-                    next_offset = _stream_stdout(stdout_path, output_cursor, final=True, deadline=deadline)
+                while clock_now() < deadline and not interrupted.is_set():
+                    next_offset = _stream_stdout(stdout_path, output_cursor, final=True, deadline=deadline,
+                                                 interrupted=interrupted)
                     if next_offset is None:
                         break
                     if next_offset == os.stat(stdout_path).st_size and output_cursor.get("pending_marker") is None:
@@ -2242,7 +2367,7 @@ def run_darwin_supervised(root, command, environment, started, receipt, interrup
                     output_offset = next_offset
             except (OSError, ValueError, TypeError):
                 pass
-            if not relay_complete:
+            if not relay_complete and (not interrupted.is_set() or output_cursor.get("pending_marker") is not None):
                 output_cursor["retain_output"] = True
                 detail += "; final stdout relay incomplete; private evidence retained"
         if scratch is not None and not owned_service:
@@ -2261,18 +2386,22 @@ def _run(argv):
         started = clock_now()
     except OSError as error:
         return no_verdict("setup", str(error))
-    interrupted = threading.Event()
-    previous_handlers = {}
-    receipt = None
     terminal = _ACTIVE_TERMINAL_OUTPUT
+    if terminal is None:
+        return no_verdict("setup", "terminal output owner is unavailable")
+    interrupted = terminal.interrupted = threading.Event()
+    terminal.abandoned = threading.Event()
+    # Nothing has been started yet, so nothing is left to retire.
+    terminal.retired_at = started
+    receipt = None
 
     def receive_signal(_signum, _frame):
-        interrupted.set()
+        terminal.cancel()
 
     for name in ("SIGINT", "SIGTERM", "SIGHUP"):
         signum = getattr(signal, name, None)
         if signum is not None:
-            previous_handlers[signum] = signal.signal(signum, receive_signal)
+            terminal.previous_handlers[signum] = signal.signal(signum, receive_signal)
 
     try:
         try:
@@ -2290,8 +2419,6 @@ def _run(argv):
             return no_verdict("setup", "kernel-backed process ownership is unavailable on this host")
         try:
             budget = caller_budget(environment)
-            if terminal is None:
-                raise OSError("terminal output owner is unavailable")
             terminal.set_deadline(started + budget)
             if not terminal.prepare_recovery():
                 return no_verdict("setup", "independent recovery custody is unavailable")
@@ -2317,12 +2444,6 @@ def _run(argv):
                 receipt.close()
             except OSError as error:
                 terminal.fail_retirement("supervisor receipt removal failed: " + str(error))
-        for signum, handler in previous_handlers.items():
-            try:
-                signal.signal(signum, handler)
-            except (OSError, ValueError) as error:
-                if terminal is not None:
-                    terminal.fail_retirement("supervisor signal handler restoration failed: " + str(error))
 
 
 def run(argv):
@@ -2332,20 +2453,27 @@ def run(argv):
     _ACTIVE_TERMINAL_OUTPUT = terminal
     result = NO_VERDICT
     try:
-        result = _run(argv)
-    except OSError as error:
-        terminal.request("setup", str(error))
-    except Exception as error:
-        terminal.request("cleanup", "gate supervisor failed: " + type(error).__name__ + ": " + str(error))
-        # Descendants and scratch are unknown after an unexpected error, so captured output stays on disk.
-        terminal.fail_retirement("process and scratch retirement unknown after the supervisor error")
+        try:
+            result = _run(argv)
+        except OSError as error:
+            terminal.request("setup", str(error))
+        except Exception as error:
+            terminal.request("cleanup", "gate supervisor failed: " + type(error).__name__ + ": " + str(error))
+            # Descendants and scratch are unknown after an unexpected error, so captured output stays on disk.
+            terminal.fail_retirement("process and scratch retirement unknown after the supervisor error")
+        finally:
+            terminal.close_captures()
+            _ACTIVE_TERMINAL_OUTPUT = previous
+        try:
+            return terminal.publish(result)
+        except Exception as error:
+            return terminal.publish_fallback(error)
     finally:
-        terminal.close_captures()
-        _ACTIVE_TERMINAL_OUTPUT = previous
-    try:
-        return terminal.publish(result)
-    except Exception as error:
-        return terminal.publish_fallback(error)
+        for signum, handler in terminal.previous_handlers.items():
+            try:
+                signal.signal(signum, handler)
+            except (OSError, ValueError, TypeError):
+                pass  # Publication is over, so a failed restore cannot change the declared outcome.
 
 
 if __name__ == "__main__":

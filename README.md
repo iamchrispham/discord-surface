@@ -183,6 +183,15 @@ the one line it selects as its own declaration. When it rewrites or withholds ou
 the original and names the file: in its own declaration when it writes one, otherwise in one
 stderr line.
 
+A run cancelled with SIGINT, SIGTERM or SIGHUP relays no more of the command's output. Once its
+processes are proven gone, it gets five seconds, counted from the later of the signal and that
+proof, to deliver its declaration. Cancellation never shortens process retirement or cleanup, which
+keep the caller's deadline. If the five seconds pass without delivery, or a second signal arrives after
+that proof, the run exits 98 without the line, keeps the declaration and the command's original
+output, and names those files on one stderr line. So a cancelled run can exit 98 without the
+line. A declaration line is at most 512 bytes, and longer detail stays in the retained
+declaration file that the line names.
+
 - `setup` or `queue-missing`: repair admission before retrying.
 - `capacity`: reschedule with the same ticket to keep your place in the queue.
 - `cleanup`: inspect and clean the gate's owned process group or scratch directory

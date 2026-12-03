@@ -314,6 +314,11 @@ def public_finalizers(mode):
         require(b"recovery creation failed" in marker, "creation failure skipped usable refusal channel")
     elif mode == "clock":
         require(code == 17 and clock[0] == 13 and not marker, "clock/result changed")
+    elif mode == "handler":
+        # Handlers are restored after publication, so a failed restore cannot add or change a declaration.
+        require(code == 98 and marker.startswith(_GATE_TOKEN + b" reason=timeout: primary timeout")
+                and declarations(marker, bytes(accepted[12])) == [marker[:-1]],
+                "handler restoration changed the published declaration: " + repr(marker[:160]))
     else:
         require(code == 98 and b"reason=cleanup:" in marker, "required finalizer lost cleanup precedence")
         require(b"primary timeout" in marker and mode.encode() in marker, "finalizer diagnostic lost")
@@ -1881,6 +1886,287 @@ def public_darwin_tail():
             "macOS stdout rewritten in its tail was not retained in full")
 
 
+_STOPPED = b"full gate stopped delivering its declaration after cancellation; "
+
+
+class StuckReader:
+    def __init__(self):
+        self.reader, self.writer = os.pipe()
+        os.set_blocking(self.writer, False)
+        for size in (65536, 1):
+            while True:
+                try:
+                    os.write(self.writer, b"x" * size)
+                except BlockingIOError:
+                    break
+        os.set_blocking(self.writer, True)
+        os.set_blocking(self.reader, False)
+
+    def drain(self):
+        received = bytearray()
+        while True:
+            try:
+                payload = os.read(self.reader, 65536)
+            except BlockingIOError:
+                return bytes(received)
+            if not payload:
+                return bytes(received)
+            received.extend(payload)
+
+    def close(self):
+        os.close(self.writer)
+        os.close(self.reader)
+
+
+def cancelled_run(platform="linux", signals=(), drain_at=None, exit_at=None, retire_seconds=2.0, stop_ok=True,
+                  scratch_seconds=0.0, stdout=b"OUT\n", stderr=b"ERR\n", after_body=False):
+    scope, accepted, created, clock = public_scope(platform=platform)
+    reader = StuckReader()
+    handlers = {}
+    deadlines = {}
+    pending = sorted(signals)
+    drained = bytearray()
+    drain = [drain_at]
+    allocations = []
+
+    def install(number, handler):
+        if callable(handler):
+            handlers[number] = handler
+
+    def advance(seconds):
+        clock[0] += seconds
+        while pending and clock[0] >= pending[0][0]:
+            number = pending.pop(0)[1]
+            handlers[number](number, None)
+        if drain[0] is not None and clock[0] >= drain[0]:
+            drained.extend(reader.drain())
+            drain[0] = None
+
+    def write(fd, payload, deadline=None, logical_state=None, *, interrupted=None):
+        if fd == reader.writer:
+            return scope["_source_write_job_output"](fd, payload, deadline, logical_state, interrupted=interrupted)
+        if interrupted is not None and interrupted.is_set():
+            return 0
+        accepted[fd].extend(payload)
+        return len(payload)
+
+    def retire(*args, **kwargs):
+        deadlines["stop"] = args[1] if platform == "linux" else args[4]
+        advance(retire_seconds / 2)
+        advance(retire_seconds / 2)
+        if kwargs.get("terminal_state") is not None:
+            kwargs["terminal_state"].update(sealed=True, quiescent=True, code=98, reason="interrupted")
+        return stop_ok
+
+    def remove(path, deadline):
+        deadlines["scratch"] = deadline
+        advance(scratch_seconds)
+        shutil.rmtree(path)
+
+    class Body:
+        pid = 4242
+
+        def __init__(self, *args, **kwargs):
+            kwargs["stdout"].write(stdout)
+            kwargs["stdout"].flush()
+            kwargs["stderr"].write(stderr)
+            kwargs["stderr"].flush()
+
+        def poll(self):
+            return None if exit_at is None or clock[0] < exit_at else 0
+
+        def wait(self):
+            return 0
+
+    class Storage:
+        def __getattr__(self, name):
+            return getattr(tempfile, name)
+
+        def mkdtemp(self, **kwargs):
+            allocations.append(tempfile.mkdtemp(prefix="cancel-unit-"))
+            return allocations[-1]
+
+    def bootstrap(launchctl, arguments, deadline):
+        allocation = Path(arguments[-1]).parent
+        Path(allocation, "stdout.log").write_bytes(stdout)
+        Path(allocation, "stderr.log").write_bytes(stderr)
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    def readiness(path, owner, identity, token, phases, sequence, deadline, interrupted, *rest):
+        if after_body and phases == ("ready",):
+            return {"phase": "ready", "clock_contract": "fixture-clock", "identity": {"pid": 77}}, 0
+        if after_body and phases == ("body-quiescent",):
+            return {"phase": "body-quiescent", "body_quiescent": True, "body_code": 0}, 0
+        while not interrupted.is_set() and clock[0] < deadline:
+            advance(0.025)
+        return None, 0
+
+    services = []
+
+    def service_state(*args):
+        services.append(args)
+        if len(services) == 1:
+            return {"present": False}
+        return {"present": True, "pid": 77, "state": "running"}
+
+    scope["sys"].stdout = types.SimpleNamespace(fileno=lambda: reader.writer)
+    scope.update(
+        signal=types.SimpleNamespace(SIGINT=2, SIGTERM=15, SIGHUP=1, signal=install),
+        time=types.SimpleNamespace(sleep=advance), _write_job_output=write,
+        subprocess=types.SimpleNamespace(Popen=Body), stop_owned_processes=retire, _remove_gate_scratch=remove,
+        tempfile=Storage(), _launchctl=bootstrap, _wait_job_phase=readiness, _darwin_cleanup=retire,
+        _service_state=service_state,
+        shutil=types.SimpleNamespace(which=lambda name: "fake-launchctl", rmtree=shutil.rmtree),
+        load_darwin_owner=lambda: types.SimpleNamespace(
+            CLOCK_CONTRACT="fixture-clock", require_clock_contract=lambda contract: None,
+            same_process=lambda reported, identity: True, task_counts=lambda coalition: (1, 0),
+            joined_identity=lambda pid: {"pid": pid, "coalition_id": "guardian" if pid == 77 else "private"}),
+    )
+    try:
+        code = scope["run"](["--", "not-executed"])
+        delivered = (bytes(drained) + reader.drain()).lstrip(b"x")
+    finally:
+        reader.close()
+    return types.SimpleNamespace(code=code, clock=clock[0], stdout=delivered, stderr=bytes(accepted[12]),
+                                 deadlines=deadlines, terminal=created[-1],
+                                 scratch_left=[path for path in allocations if Path(path).exists()])
+
+
+def require_returned_at(run, expected, label):
+    require(run.code == 98, label + " did not exit 98: " + str(run.code))
+    require(abs(run.clock - expected) < 0.1,
+            label + " returned at " + str(round(run.clock, 3)) + " s, expected " + str(expected) + " s")
+
+
+def require_gave_up(run, expected, label):
+    require_returned_at(run, expected, label)
+    require(run.stdout == b"", label + " wrote to the stuck reader: " + repr(run.stdout[:160]))
+    require(run.stderr.startswith(_STOPPED) and run.stderr.count(b"\n") == 1 and run.stderr.endswith(b"\n"),
+            label + " did not name what it kept on one stderr line: " + repr(run.stderr[:200]))
+    kept, _, originals = run.stderr[len(_STOPPED):-1].decode().partition("; original output retained at ")
+    record = kept.removeprefix("declaration retained at ")
+    declaration = Path(record).read_bytes()
+    require(declaration.startswith(_GATE_TOKEN + b" reason=interrupted: ") and declaration.count(b"\n") == 1,
+            label + " retained record does not hold the declaration: " + repr(declaration[:120]))
+    named = originals.split(", ")
+    require(sorted(Path(path).read_bytes() for path in named) == [b"ERR\n", b"OUT\n"],
+            label + " named files do not hold the body's stdout and stderr: " + repr(named))
+    require(all(path in declaration.decode() for path in named), label + " retained record does not name the output")
+
+
+def require_delivered(run, expected, label):
+    require_returned_at(run, expected, label)
+    require(run.stdout.startswith(_GATE_TOKEN + b" reason=interrupted: ") and run.stdout.count(b"\n") == 1
+            and run.stdout.endswith(b"\n"), label + " did not deliver only its declaration: " + repr(run.stdout[:160]))
+    require(len(run.stdout) <= 512, label + " declaration write was " + str(len(run.stdout)) + " bytes")
+    require(run.stderr == b"", label + " replayed body stderr or gave up after delivery: " + repr(run.stderr[:160]))
+
+
+def cancel_window(platform):
+    label = platform + " cancellation"
+    # Signal at 1 s while the body runs, retirement proven at 3 s: the window ends at 8 s, not at the 20 s caller deadline.
+    run = cancelled_run(platform, signals=[(1.0, 15)])
+    require_gave_up(run, 8.0, label + " with a stuck reader")
+    require(run.deadlines["stop"] == 20, label + " shortened retirement to " + str(run.deadlines["stop"]))
+    require(run.scratch_left == [], label + " kept its scratch: " + repr(run.scratch_left))
+    require(run.deadlines.get("scratch") == 20, label + " shortened scratch removal")
+    require_delivered(cancelled_run(platform, signals=[(1.0, 15)], drain_at=6.0), 6.0, label + " with a late reader")
+    if platform != "linux":
+        # Here the signal stops the final relay after the body exited, before the guardian retires.
+        run = cancelled_run(platform, signals=[(1.0, 15)], after_body=True)
+        require_gave_up(run, 8.0, label + " during the final relay")
+        require(run.scratch_left == [], label + " during the final relay kept its scratch: " + repr(run.scratch_left))
+        return
+    # The signal can also come after retirement, here during scratch removal: the window counts from the signal.
+    run = cancelled_run(signals=[(4.0, 15)], stdout=b"", exit_at=1.0, scratch_seconds=3.0)
+    require_returned_at(run, 9.0, "cancellation after retirement")
+    require(run.stdout == b"" and run.stderr.startswith(_STOPPED), "cancellation after retirement did not give up")
+    # Without positive proof of retirement there is no window, so the run keeps the caller deadline.
+    run = cancelled_run(signals=[(1.0, 15)], stop_ok=False)
+    require_returned_at(run, 20.0, "cancellation with unproven retirement")
+    require(_STOPPED not in run.stderr, "unproven retirement opened a delivery window")
+
+
+def cancel_second_signal():
+    run = cancelled_run(signals=[(1.0, 15), (4.0, 2)])
+    require_gave_up(run, 4.0, "second signal after retirement")
+    run = cancelled_run(signals=[(1.0, 15), (2.0, 1)], drain_at=6.0)
+    require_delivered(run, 6.0, "second signal before retirement")
+
+
+def cancel_real_signals():
+    import signal as host_signal
+    for number in (host_signal.SIGINT, host_signal.SIGTERM, host_signal.SIGHUP):
+        previous_handler = host_signal.getsignal(number)
+        sent = []
+
+        def signal_during_publication(scope, accepted, created, clock):
+            scope["signal"] = host_signal
+
+            def write(fd, payload, deadline=None, logical_state=None, *, interrupted=None):
+                if interrupted is not None and interrupted.is_set():
+                    return 0
+                if fd == 12 and not sent:
+                    sent.append(number)
+                    os.kill(os.getpid(), number)
+                accepted[fd].extend(payload)
+                return len(payload)
+            return write
+
+        code, out, err, _ = public_run(b"OUT\n", b"ERR\n", 0, write=signal_during_publication)
+        label = "signal " + str(int(number)) + " during publication"
+        require(sent and code == 98, label + " did not end in no verdict: " + str(code))
+        require_one_supervisor_declaration(out, err, b"interrupted", label)
+        require(host_signal.getsignal(number) == previous_handler, label + " did not restore the earlier handler")
+
+
+def declaration_size():
+    scope, accepted, created, clock = public_scope()
+    detail = "verify failed: " + "y" * 2000
+
+    class Snapshot:
+        def __init__(self, argv, **kwargs):
+            self.phase, self.pid = argv[-1], 4242
+            self.returncode = 0 if self.phase == "before" else 1
+            self.stdout = self.stderr = types.SimpleNamespace(close=lambda: None)
+
+        def communicate(self, timeout=None):
+            if self.phase == "before":
+                return json.dumps({"snapshot": "same", "budget": 20, "slowest": 1}), ""
+            return "", detail
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+    class Body:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def poll(self):
+            return 0
+
+        def wait(self):
+            return 0
+
+    def launch(argv, **kwargs):
+        return Snapshot(argv) if argv[0] == "node" else Body()
+
+    scope.update(capture_snapshot=scope["_source_capture_snapshot"],
+                 subprocess=types.SimpleNamespace(Popen=launch, PIPE=subprocess.PIPE,
+                                                  TimeoutExpired=subprocess.TimeoutExpired),
+                 stop_owned_processes=lambda process, deadline: True)
+    code = scope["run"](["--", "not-executed"])
+    out = bytes(accepted[11])
+    require(code == 98 and declarations(out, bytes(accepted[12])) == [out[:-1]], "a long declaration was not one line")
+    require(len(out) <= 512, "the declaration write was " + str(len(out)) + " bytes")
+    require(out.startswith(_GATE_TOKEN + b" reason=stale: ") and b"verify failed: yyyy" in out,
+            "the reason left the declaration line: " + repr(out[:160]))
+    record = out.rsplit(b"; full declaration at ", 1)[-1][:-1].decode()
+    full = Path(record).read_bytes()
+    require(full.startswith(_GATE_TOKEN + b" reason=stale: ") and detail.encode() in full,
+            "the retained record does not hold the full declaration")
+
+
 with tempfile.TemporaryDirectory(prefix="gate-terminal-unit-") as root:
     previous = tempfile.tempdir
     tempfile.tempdir = root
@@ -1951,6 +2237,14 @@ with tempfile.TemporaryDirectory(prefix="gate-terminal-unit-") as root:
             public_publication_fallback(scenario.removeprefix("public-fallback-"))
         elif scenario.startswith("finalizer-"):
             public_finalizers(scenario.removeprefix("finalizer-"))
+        elif scenario.startswith("cancel-window-"):
+            cancel_window(scenario.removeprefix("cancel-window-"))
+        elif scenario == "cancel-second-signal":
+            cancel_second_signal()
+        elif scenario == "cancel-real-signals":
+            cancel_real_signals()
+        elif scenario == "declaration-size":
+            declaration_size()
         elif scenario.startswith("linux-"):
             value = scenario.removeprefix("linux-")
             linux_output(98 if value == "marked" else int(value), value == "marked")
