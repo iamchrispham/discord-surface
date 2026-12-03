@@ -15,6 +15,7 @@ const COLLECTOR_FAILURE_ORIGINS = Object.freeze({
 
 function createWatchdogCollector({ spawn, now = Date.now, monotonicNow = () => performance.now(), setTimer = setTimeout, clearTimer = clearTimeout }) {
   let owner = null;
+  let cancelSignal = 'SIGTERM';
   const failure = (phase, code, failureOrigin) => ({ status: null, signal: null, pid: phase?.child?.pid, stdout: '', error: { code }, childErrorCode: phase?.childErrorCode, failureOrigin,
     timing: phase ? { ...phase.timing, elapsed: now() - phase.startedAt, monoElapsed: Math.round(monotonicNow() - phase.monotonicStartedAt) } : null });
   const valid = phase => Boolean(phase) && owner === phase && phase.live && now() < phase.end;
@@ -34,11 +35,16 @@ function createWatchdogCollector({ spawn, now = Date.now, monotonicNow = () => p
     phase.cancelOrigin = origin;
     clearTimer(phase.timer);
     phase.pending?.(failure(phase, code, origin));
-    signal('SIGTERM');
+    signal(cancelSignal);
     // A descendant can keep the pipes open after the scanner has exited.
     phase.child?.stdout.destroy();
     phase.child?.stderr.destroy();
     release(phase);
+  }
+  // A scan that ignores SIGTERM never closes, so once the stop escalates every later cancel kills.
+  function escalate() {
+    cancelSignal = 'SIGKILL';
+    signal('SIGKILL');
   }
   function begin(end) {
     if (owner || !Number.isFinite(end) || end <= now()) return null;
@@ -145,7 +151,7 @@ function createWatchdogCollector({ spawn, now = Date.now, monotonicNow = () => p
       });
     });
   }
-  return { begin, run, valid, finish, cancel, signal, owned: () => owner !== null, live: () => owner?.live === true, whenClosed: () => owner ? owner.closure : Promise.resolve() };
+  return { begin, run, valid, finish, cancel, escalate, owned: () => owner !== null, live: () => owner?.live === true, whenClosed: () => owner ? owner.closure : Promise.resolve() };
 }
 
 module.exports = { createWatchdogCollector, COLLECTOR_FAILURE_ORIGINS, COLLECTOR_TIMING_FIELDS, COLLECTOR_CHECKPOINTS, COLLECTOR_CHECKPOINT_PREFIX };
