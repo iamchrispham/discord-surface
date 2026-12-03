@@ -95,6 +95,7 @@ export interface ParsedComponentInteraction {
   componentType: ComponentType;
   customId: string;
   presentationId: string;
+  createdTimestamp?: number;
 }
 
 export interface InteractionCallbackFetchResponse {
@@ -196,6 +197,7 @@ export function parseComponentInteraction(input: unknown, expectedApplicationId:
   const messageId = componentMessageIdOf(interaction);
   const customId = interaction.customId;
   if (!text(messageId) || !text(customId, 100)) return null;
+  const createdTimestamp = interaction.createdTimestamp;
   return {
     id: interaction.id as string,
     guildId: interaction.guildId as string,
@@ -207,7 +209,8 @@ export function parseComponentInteraction(input: unknown, expectedApplicationId:
     componentType,
     customId,
     // The custom ID is an opaque persisted presentation reference. Admission owns authority checks.
-    presentationId: customId
+    presentationId: customId,
+    ...(typeof createdTimestamp === 'number' && Number.isFinite(createdTimestamp) ? { createdTimestamp } : {})
   };
 }
 
