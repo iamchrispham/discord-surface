@@ -1,4 +1,5 @@
 const { MESSAGE_STATES, READINESS } = require('../state');
+const { guardListener } = require('../scheduled-callback');
 
 const OWNER_BLOCKING_STATES = Object.freeze([MESSAGE_STATES.ACCEPTED, MESSAGE_STATES.DISPATCHING, MESSAGE_STATES.UNCERTAIN,
   MESSAGE_STATES.SUBMITTED, MESSAGE_STATES.REPLYING]);
@@ -231,7 +232,9 @@ function createOwnerAdmission({ state, compareDiscordIds }) {
       queue.entries = queue.entries.filter(item => item !== entry);
       if (!queue.active && !queue.blockedMessageId && queue.entries.length === 0) ownerQueues.delete(entry.ownerKey);
     }
-    entry.resolve({ status: 'stopped', message: state.getMessage(entry.message.id) });
+    let message = null;
+    try { message = state.getMessage(entry.message.id); }
+    finally { entry.resolve({ status: 'stopped', message }); }
   }
 
   function startOwnerEntry(entry) {
@@ -338,7 +341,7 @@ function createOwnerAdmission({ state, compareDiscordIds }) {
     queue.entries.sort(compareOwnerEntries);
     queuedNativeWork.set(message.id, entry);
     if (signal) {
-      entry.onAbort = () => cancelQueuedEntry(entry);
+      entry.onAbort = guardListener('queued owner work abort', () => cancelQueuedEntry(entry));
       if (signal.aborted) entry.onAbort();
       else signal.addEventListener('abort', entry.onAbort, { once: true });
     }

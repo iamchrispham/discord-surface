@@ -44,7 +44,7 @@ const { sendDiscordMessage, fetchDiscordChannel } = require('./discord/http-tran
 const { sendGatewayTransportReceipt } = require('./discord/transport-receipts');
 const { createSurfaceConsumer: createSurfaceConsumerImpl } = require('./discord/surface-consumer');
 const { createGatewayLifecycleHandlers } = require('./discord/lifecycle');
-const { scheduleMicrotask, scheduleTimeout } = require('./scheduled-callback');
+const { guardListener, scheduleMicrotask, scheduleTimeout } = require('./scheduled-callback');
 
 const requireInstalled = require;
 const DEFERRED_HANDOFF_RECOVERY_INITIAL_DELAY_MS = 100;
@@ -389,7 +389,8 @@ class DiscordGateway {
       processAccepted: (message, signal, options) => this.consumer.processAccepted(message, signal, options),
       project: (input, signal) => this.projectDecisionMessage(input, signal)
     });
-    this.boundMessage = message => {
+    const log = line => this.logger(line);
+    this.boundMessage = guardListener('Discord message', message => {
       if (this.stopping) return;
       let handoffRecovery = null;
       let route = this.state.getMessageRoute(message?.channelId);
@@ -437,8 +438,8 @@ class DiscordGateway {
         });
       this.inFlight.add(work);
       work.finally(() => this.inFlight.delete(work));
-    };
-    this.boundInteraction = interaction => {
+    }, log);
+    this.boundInteraction = guardListener('Discord interaction', interaction => {
       if (this.stopping) return;
       const controller = new AbortController();
       this.controllers.add(controller);
@@ -447,16 +448,18 @@ class DiscordGateway {
         .finally(() => this.controllers.delete(controller));
       this.inFlight.add(work);
       work.finally(() => this.inFlight.delete(work));
-    };
-    this.boundResume = () => {
+    }, log);
+    this.boundResume = guardListener('Discord resume', () => {
       return this.beginReconnectRecovery('resume');
-    };
-    this.boundDisconnect = (_error, code) => this.pauseConnection(`Discord shard disconnected${code === undefined ? '' : ` (${code})`}`);
-    this.boundReconnecting = shardId => this.pauseConnection(`Discord shard reconnecting${shardId === undefined ? '' : ` (${shardId})`}`);
-    this.boundShardReady = shardId => {
+    }, log);
+    this.boundDisconnect = guardListener('Discord shard disconnect',
+      (_error, code) => this.pauseConnection(`Discord shard disconnected${code === undefined ? '' : ` (${code})`}`), log);
+    this.boundReconnecting = guardListener('Discord shard reconnecting',
+      shardId => this.pauseConnection(`Discord shard reconnecting${shardId === undefined ? '' : ` (${shardId})`}`), log);
+    this.boundShardReady = guardListener('Discord shard ready', shardId => {
       if (!this.started) return Promise.resolve({ ready: false, state: this.starting ? 'starting' : 'stopped' });
       return this.beginReconnectRecovery(`shard-ready${shardId === undefined ? '' : ` (${shardId})`}`);
-    };
+    }, log);
     this.client.on('messageCreate', this.boundMessage);
     this.client.on?.('interactionCreate', this.boundInteraction);
     this.client.on?.('shardResume', this.boundResume);

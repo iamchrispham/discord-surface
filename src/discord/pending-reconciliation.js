@@ -1,6 +1,6 @@
 'use strict';
 
-const { scheduleMicrotask } = require('../scheduled-callback');
+const { guardListener, scheduleMicrotask } = require('../scheduled-callback');
 
 function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STATES, CODEX_VALIDATION_KINDS, recoveryKind, waitForRecoveryOperation, startReconciliationLookup, recoveryFetch, attachReconciliationWaiter, storeReconciliationSnapshot, hasReconciliationLookup, assertPublicThread, storedChannelMatches, conductorMarkerMatchesTopic, DISPATCH_OUTCOMES }) {
   return {
@@ -311,7 +311,7 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
               deliveryController.abort();
               settleReplyDeadline();
             };
-            const relayAbort = () => settle();
+            const relayAbort = guardListener('reply delivery abort', settle, this.logger);
             if (signal?.aborted) settle();
             else signal?.addEventListener('abort', relayAbort, { once: true });
             return waitForRecoveryOperation(
