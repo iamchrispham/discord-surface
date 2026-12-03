@@ -29,6 +29,8 @@ export function watchAcknowledgments({ state, send, deliver = createAcknowledgme
   let drainFailures = 0;
   let backoffUntil = 0;
   const retryAtByMessage = new Map<string, number>();
+  // The cursor is already past these, so a failed drain holds them here for the next one. Value: wake only.
+  const unfinished = new Map<string, boolean>();
   const notified = new Set<string>();
   function notifyAcknowledged(messageId: string): void {
     if (!onAcknowledged || notified.has(messageId) || !hasAcknowledgmentReceipt(state, messageId)) return;
@@ -136,13 +138,25 @@ export function watchAcknowledgments({ state, send, deliver = createAcknowledgme
     running = (async () => {
       const now = Date.now();
       const pending = receiptCursor === null ? initialPending(now) : incrementalPending(now);
-      for (const id of pending.ids) {
+      const batch = new Map(pending.ids.map(id => [id, pending.wakeOnly.has(id)]));
+      for (const [id, wakeOnly] of unfinished) batch.set(id, (batch.get(id) ?? true) && wakeOnly);
+      unfinished.clear();
+      for (const [id, wakeOnly] of batch) {
         if (closed) return;
-        notifyAcknowledged(id);
-        if (!pending.wakeOnly.has(id)) await deliver(id);
-        const detail = latestAcknowledgmentOutcome(state, id);
-        if (isRecord(detail) && (detail.outcome !== ACK_OUTCOMES.UNKNOWN || detail.terminal)) notified.delete(id);
-        rememberRetryAt(id);
+        try {
+          notifyAcknowledged(id);
+          if (!wakeOnly) await deliver(id);
+          const detail = latestAcknowledgmentOutcome(state, id);
+          if (isRecord(detail) && (detail.outcome !== ACK_OUTCOMES.UNKNOWN || detail.terminal)) notified.delete(id);
+          rememberRetryAt(id);
+          batch.delete(id);
+        } catch (error: unknown) {
+          // The failed message goes last so one that always fails cannot hold the others back.
+          batch.delete(id);
+          for (const [rest, restWakeOnly] of batch) unfinished.set(rest, restWakeOnly);
+          unfinished.set(id, wakeOnly);
+          throw error;
+        }
       }
       if (receiptCursor !== null && latestReceiptId(state) > receiptCursor) dirty = true;
     })().then(() => {
