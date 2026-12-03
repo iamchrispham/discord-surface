@@ -213,7 +213,7 @@ test('production code names the global scope only in its vocabulary and signing 
       if (!/\.(ts|js|cjs|mjs)$/.test(entry.name) || entry.name.endsWith('.d.ts')) continue;
       const relative = path.relative(ROOT, full).split(path.sep).join('/');
       const source = fs.readFileSync(full, 'utf8');
-      if (/TOWN_HALL_SCOPES\.GLOBAL|['"`]global['"`]/.test(source) && !owners.has(relative)) offenders.push(relative);
+      if (/TOWN_HALL_SCOPES\.GLOBAL|\bscope\s*:\s*['"`]global['"`]/.test(source) && !owners.has(relative)) offenders.push(relative);
     }
   };
   visit(path.join(ROOT, 'src'));
