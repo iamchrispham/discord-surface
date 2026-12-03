@@ -102,6 +102,10 @@ export interface TownHallPublicationDependencies {
   probePid(pid: number): unknown;
 }
 
+export type TownHallPublicationReadDependencies = Pick<TownHallPublicationDependencies, 'StateCorruptError' | 'discordNonce'>;
+
+export type TownHallPublicationReadStore = Pick<TownHallPublicationStateStore, 'db'>;
+
 export interface TownHallPublicationConfirmationEvidence {
   readonly messageId: string;
   readonly nonce: string;

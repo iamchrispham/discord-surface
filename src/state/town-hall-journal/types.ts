@@ -21,7 +21,9 @@ export const TOWN_HALL_CHILD_REFUSALS = Object.freeze({
   JOURNAL_MISSING: 'journal-missing',
   JOURNAL_UNREADABLE: 'journal-unreadable',
   PLAN_MISMATCH: 'plan-mismatch',
-  SOURCE_UNBOUND: 'source-unbound'
+  SOURCE_UNBOUND: 'source-unbound',
+  PUBLICATION_INCOMPLETE: 'publication-incomplete',
+  ANCHOR_MISMATCH: 'anchor-mismatch'
 } as const);
 
 export type TownHallChildRefusal = (typeof TOWN_HALL_CHILD_REFUSALS)[keyof typeof TOWN_HALL_CHILD_REFUSALS];
@@ -79,6 +81,7 @@ export interface TownHallJournalErrorClass {
 export interface TownHallJournalDependencies {
   BindingError: TownHallJournalErrorClass;
   StateCorruptError: TownHallJournalErrorClass;
+  discordNonce(messageId: string, partIndex?: number): string;
 }
 
 export interface TownHallJournalHandlers {

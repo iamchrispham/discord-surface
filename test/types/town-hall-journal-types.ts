@@ -32,7 +32,8 @@ const input: TownHallBroadcastInput = {
 
 const handlers: TownHallJournalHandlers = createTownHallJournalHandlers({
   BindingError: class BindingError extends Error {},
-  StateCorruptError: class StateCorruptError extends Error {}
+  StateCorruptError: class StateCorruptError extends Error {},
+  discordNonce: (messageId: string): string => messageId
 });
 
 const state: TownHallJournalStateStore = {

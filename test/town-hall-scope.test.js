@@ -94,6 +94,18 @@ function childFor(plan, journalKey, overrides = {}) {
   };
 }
 
+// Records every room part as sent; the first part's message is the anchor children carry.
+function publishRoom(state, journalKey, anchorMessageId) {
+  const { parts } = state.getTownHallPublicationSet(journalKey);
+  parts.forEach((part, index) => {
+    const { publication } = state.reserveTownHallPublication(journalKey, part.partId);
+    state.markTownHallPublicationInFlight(journalKey, publication.attemptId, part.partId);
+    const messageId = index === 0 ? anchorMessageId : `${anchorMessageId}${index}`;
+    state.recordTownHallPublicationOutcome(journalKey, publication.attemptId, 'sent', { messageId }, part.partId);
+  });
+  assert.equal(state.getTownHallPublicationSet(journalKey).anchorMessageId, anchorMessageId);
+}
+
 function childEvent(id, destination, child) {
   return {
     id,
@@ -203,21 +215,30 @@ test('missing scope plans machine, and a refused send never retries as global', 
   assert.deepEqual(journalRows(other.state), []);
 });
 
-test('production code names the global scope only in its vocabulary and signing owners', () => {
-  const owners = new Set(['src/peer/town-hall-plan.ts', 'src/town-hall-child.ts']);
-  const offenders = [];
+function productionFilesMatching(pattern) {
+  const matches = [];
   const visit = directory => {
     for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
       const full = path.join(directory, entry.name);
       if (entry.isDirectory()) { visit(full); continue; }
       if (!/\.(ts|js|cjs|mjs)$/.test(entry.name) || entry.name.endsWith('.d.ts')) continue;
-      const relative = path.relative(ROOT, full).split(path.sep).join('/');
-      const source = fs.readFileSync(full, 'utf8');
-      if (/TOWN_HALL_SCOPES\.GLOBAL|\bscope\s*:\s*['"`]global['"`]/.test(source) && !owners.has(relative)) offenders.push(relative);
+      if (pattern.test(fs.readFileSync(full, 'utf8'))) matches.push(path.relative(ROOT, full).split(path.sep).join('/'));
     }
   };
   visit(path.join(ROOT, 'src'));
+  return matches.sort();
+}
+
+test('production code names the global scope only in its vocabulary and signing owners', () => {
+  const owners = new Set(['src/peer/town-hall-plan.ts', 'src/town-hall-child.ts']);
+  const offenders = productionFilesMatching(/TOWN_HALL_SCOPES\.GLOBAL|\bscope\s*:\s*['"`]global['"`]/)
+    .filter(file => !owners.has(file));
   assert.deepEqual(offenders, []);
+});
+
+// A text inventory: an aliased or re-exported import of the decoder escapes it.
+test('only message intake, which authorizes every child, calls the town-hall child decoder', () => {
+  assert.deepEqual(productionFilesMatching(/\bdecodeTownHallChild\b/), ['src/state/message-intake.js', 'src/town-hall-child.ts']);
 });
 
 test('same-store child is accepted as a local agent request with town-hall custody', t => {
@@ -225,6 +246,7 @@ test('same-store child is accepted as a local agent request with town-hall custo
   const source = bindSource(store);
   const destination = bindTarget(store);
   const { broadcast } = store.state.createTownHallBroadcast(broadcastInput(source, destination));
+  publishRoom(store.state, broadcast.journalKey, '5000');
   const child = childFor(broadcast.plan, broadcast.journalKey);
   const event = childEvent('1001', destination, child);
 
@@ -293,11 +315,38 @@ test('receiver refuses a signed child that disagrees with its journal or names g
     TOWN_HALL_CHILD_REFUSALS.SCOPE_UNSUPPORTED, journalBefore);
 });
 
+test('receiver refuses a child before the room publication finishes or with another anchor', t => {
+  const store = openStore(t, 'local');
+  const source = bindSource(store);
+  const destination = bindTarget(store);
+  const { broadcast } = store.state.createTownHallBroadcast(broadcastInput(source, destination));
+  const child = childFor(broadcast.plan, broadcast.journalKey, { roomMessageId: '5001' });
+  assertRefusedChild(store.state, childEvent('1001', destination, child),
+    TOWN_HALL_CHILD_REFUSALS.PUBLICATION_INCOMPLETE, journalRows(store.state));
+
+  const [part] = store.state.getTownHallPublicationSet(broadcast.journalKey).parts;
+  const { publication } = store.state.reserveTownHallPublication(broadcast.journalKey, part.partId);
+  store.state.markTownHallPublicationInFlight(broadcast.journalKey, publication.attemptId, part.partId);
+  store.state.recordTownHallPublicationOutcome(broadcast.journalKey, publication.attemptId, 'unknown', undefined, part.partId);
+  assertRefusedChild(store.state, childEvent('1002', destination, child),
+    TOWN_HALL_CHILD_REFUSALS.PUBLICATION_INCOMPLETE, journalRows(store.state));
+
+  const second = store.state.createTownHallBroadcast(broadcastInput(source, destination, { broadcastId: 'b2' })).broadcast;
+  publishRoom(store.state, second.journalKey, '5001');
+  const misanchored = childFor(second.plan, second.journalKey, { roomMessageId: '9999' });
+  assertRefusedChild(store.state, childEvent('1003', destination, misanchored),
+    TOWN_HALL_CHILD_REFUSALS.ANCHOR_MISMATCH, journalRows(store.state));
+
+  const anchored = childFor(second.plan, second.journalKey, { roomMessageId: '5001' });
+  assert.equal(store.state.acceptDiscordMessage(childEvent('1004', destination, anchored), { agentToken: TOKEN }).accepted, true);
+});
+
 test('machine tag refuses creation and intake when the stubbed id reader changes', t => {
   const store = openStore(t, 'tagged', 'machine-a');
   const source = bindSource(store);
   const destination = bindTarget(store);
   const { broadcast } = store.state.createTownHallBroadcast(broadcastInput(source, destination));
+  publishRoom(store.state, broadcast.journalKey, '5000');
   const expectedTag = crypto.createHash('sha256').update(JSON.stringify([TAG_DOMAIN, 'machine-a'])).digest('hex');
   assert.equal(storedTag(store.state), expectedTag);
   const child = childFor(broadcast.plan, broadcast.journalKey);
@@ -340,6 +389,7 @@ test('a store records its machine at open, and a copy on another machine refuses
   const destination = bindTarget(store);
   const input = broadcastInput(source, destination);
   const { broadcast } = store.state.createTownHallBroadcast(input);
+  publishRoom(store.state, broadcast.journalKey, '5000');
   const child = childFor(broadcast.plan, broadcast.journalKey);
   store.state.close();
 

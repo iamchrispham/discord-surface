@@ -292,7 +292,8 @@ const courierRouteHandlers = createCourierRouteHandlers({
 
 const townHallJournalHandlers = createTownHallJournalHandlers({
   BindingError,
-  StateCorruptError
+  StateCorruptError,
+  discordNonce
 });
 
 const townHallPublicationHandlers = createTownHallPublicationHandlers({
