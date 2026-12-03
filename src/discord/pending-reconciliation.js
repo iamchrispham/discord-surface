@@ -1,6 +1,6 @@
 'use strict';
 
-const { scheduleMicrotask } = require('../scheduled-callback');
+const { guardListener, scheduleMicrotask } = require('../scheduled-callback');
 
 function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STATES, CODEX_VALIDATION_KINDS, recoveryKind, waitForRecoveryOperation, startReconciliationLookup, recoveryFetch, attachReconciliationWaiter, storeReconciliationSnapshot, hasReconciliationLookup, assertPublicThread, storedChannelMatches, conductorMarkerMatchesTopic, DISPATCH_OUTCOMES }) {
   return {
@@ -44,10 +44,8 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
         }
         if (reconciliationRetryQueued || !reconciliationRetryMessageIds.length) return;
         reconciliationRetryQueued = true;
-        scheduleMicrotask('reply reconciliation retry', () => {
-          // Drain this batch before the awaited pass so later settlements can queue a new one.
-          reconciliationRetryQueued = false;
-          const retryMessageIds = reconciliationRetryMessageIds.splice(0);
+        const retryReconciliation = () => {
+          const retryMessageIds = [...reconciliationRetryMessageIds];
           if (this.stopping || signal?.aborted || !retryMessageIds.length) return;
           const retryThreadIds = new Set();
           const blockedOwnerKeys = new Set();
@@ -69,14 +67,16 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
               messageIds
             }).catch(error => this.logger(`Discord reply reconciliation retry failed: ${error.message}`));
           };
+          const blockedRetryMessageIds = retryThreadIds.size ? retryMessageIds.filter(messageId => {
+            const message = this.state.getMessage(messageId);
+            return message && blockedOwnerKeys.has(`${message.provider}:${message.nativeId}`);
+          }) : [];
+          // Drain this batch once its reads succeed and before the awaited pass, so later settlements can queue a new one.
+          reconciliationRetryMessageIds.splice(0, retryMessageIds.length);
           if (!retryThreadIds.size) {
             retry(retryMessageIds);
             return;
           }
-          const blockedRetryMessageIds = retryMessageIds.filter(messageId => {
-            const message = this.state.getMessage(messageId);
-            return message && blockedOwnerKeys.has(`${message.provider}:${message.nativeId}`);
-          });
           const blockedRetryMessageIdSet = new Set(blockedRetryMessageIds);
           const immediateRetryMessageIds = retryMessageIds.filter(messageId =>
             !blockedRetryMessageIdSet.has(messageId)
@@ -98,8 +98,14 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
             return;
           }
           retry(immediateRetryMessageIds).then(recoverBlocked).catch(() => {});
+        };
+        scheduleMicrotask('reply reconciliation retry', () => {
+          reconciliationRetryQueued = false;
+          this.recoveryHandoff.attempt(retryKey, retryReconciliation);
         }, this.logger);
       };
+      // One key per pass: a failed batch stays queued under it until its reads succeed.
+      const retryKey = Symbol('reply reconciliation retry');
       const storedMessages = new Map();
       const storedMessageFor = message => {
         let storedMessage = storedMessages.get(message.id);
@@ -300,18 +306,15 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
             recoveryOperationStarted = true;
             return operation();
           };
-          const settleReplyDeadline = () => {
-            const current = this.state.getMessage(message.id);
-            if (current?.state !== 'replying') return current;
-            return this.state.markReplyFailure(message.id, new Error('Discord recovery deadline exceeded while delivering reply'), true);
-          };
+          const settleReplyDeadline = () => this.recoveryHandoff.attempt(`reply ${message.id}`,
+            this.unrecordedReplySettlement(message.id, 'Discord recovery deadline exceeded while delivering reply'));
           const deliverReplyWithinRecovery = (replyMessage, replyResult) => {
             const deliveryController = new AbortController();
             const settle = () => {
               deliveryController.abort();
               settleReplyDeadline();
             };
-            const relayAbort = () => settle();
+            const relayAbort = guardListener('reply delivery abort', settle, this.logger);
             if (signal?.aborted) settle();
             else signal?.addEventListener('abort', relayAbort, { once: true });
             return waitForRecoveryOperation(
