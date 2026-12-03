@@ -1202,6 +1202,21 @@ def live_owned_children(excluded=(), deadline=None):
             return []
 
 
+def reap_exited_orphans(body_pid):
+    # Collecting the body here, or waiting on any child, takes its exit status from Popen, which then reports 0.
+    try:
+        children = direct_children()
+    except OSError:
+        return
+    for pid in children:
+        if pid == body_pid:
+            continue
+        try:
+            os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            pass
+
+
 def signal_owned_child(pid, signal_number):
     try:
         waited, _ = os.waitpid(pid, os.WNOHANG)
@@ -1548,6 +1563,7 @@ def run_supervised(root, command, environment, started, receipt, interrupted):
         terminal.own_process()
         run_deadline = deadline - CLEANUP_RESERVE_SECONDS
         while process.poll() is None:
+            reap_exited_orphans(process.pid)
             _stream_stdout(stdout_capture.name, stdout_cursor, deadline=run_deadline, interrupted=interrupted)
             if interrupted.is_set():
                 reason, detail = "interrupted", "full gate was interrupted"
