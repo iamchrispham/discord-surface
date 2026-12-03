@@ -45,7 +45,7 @@ export {
   CanonicalOperationResult,
   CanonicalRouteError
 } from './decision-canonical/contracts';
-import { executeFile, processError } from './decision-canonical/process';
+import { executeFile, processFailureReason } from './decision-canonical/process';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
@@ -86,6 +86,22 @@ process.stdout.write(JSON.stringify({
     disarmFile: paths.disarmFile,
   },
 }));
+`;
+
+const OPERATION_SENTINEL = 'run-canonical-operation';
+
+// Question and menu text travel on stdin into the owner's own entrypoint: other accounts can read argv.
+const OPERATION_SCRIPT = `
+import { realpathSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+
+const [, executable] = process.argv.slice(1);
+const chunks = [];
+for await (const chunk of process.stdin) chunks.push(chunk);
+const args = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+const entry = realpathSync(executable);
+process.argv = [process.argv[0], entry, ...args];
+await import(pathToFileURL(entry).href);
 `;
 
 function copyEnvironment(overrides?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
@@ -138,10 +154,8 @@ function parseResolverPayload(stdout: string): ResolverPayload {
   let parsed: unknown;
   try {
     parsed = JSON.parse(stdout.trim());
-  } catch (error) {
-    throw new CanonicalRouteError(
-      `canonical path resolver returned invalid JSON: ${error instanceof Error ? error.message : String(error)}`,
-    );
+  } catch {
+    throw new CanonicalRouteError('canonical path resolver returned invalid JSON');
   }
 
   if (!parsed || typeof parsed !== 'object') {
@@ -174,16 +188,12 @@ async function resolveOwnerPaths(
     maxOutputBytes,
   );
 
-  if (
-    execution.signal ||
-    execution.error?.code === CANONICAL_ERROR_CODES.CANCELLED
-  ) {
+  // Only the caller's abort is a cancel. A signal the caller did not send is a failure, named below.
+  if (execution.error?.code === CANONICAL_ERROR_CODES.CANCELLED) {
     throw new CanonicalRouteError('canonical path resolver was cancelled');
   }
   if (execution.exitCode !== 0) {
-    throw new CanonicalRouteError(
-      `canonical path resolver failed: ${execution.error?.message ?? (execution.stderr.trim() || 'unknown error')}`,
-    );
+    throw new CanonicalRouteError(processFailureReason('canonical path resolver', 'failed', execution));
   }
 
   return parseResolverPayload(execution.stdout).paths;
@@ -346,7 +356,7 @@ function operationResult(
     stderr: execution.stderr,
     exitCode: execution.exitCode,
     signal: execution.signal,
-    error: processError(execution.error),
+    error: execution.error,
   };
 }
 
@@ -435,7 +445,7 @@ async function runCanonicalOperationImpl(
   try {
     await verifyReplay(route, environment, options.signal, maxOutputBytes);
   } catch (error) {
-    if (options.signal?.aborted || error instanceof CanonicalRouteError && error.message.includes('cancelled')) {
+    if (options.signal?.aborted) {
       return unknownResult(operation, {
         code: CANONICAL_ERROR_CODES.CANCELLED,
         message: 'canonical operation was cancelled while checking its route',
@@ -448,13 +458,16 @@ async function runCanonicalOperationImpl(
   const execution = await executeFile(
     process.execPath,
     [
+      '--input-type=module',
+      '-e',
+      OPERATION_SCRIPT,
+      OPERATION_SENTINEL,
       route.replay.executable,
-      ...operationArguments(operation, input),
-      ...route.replay.args,
     ],
     replay,
     options.signal,
     maxOutputBytes,
+    JSON.stringify([...operationArguments(operation, input), ...route.replay.args]),
   );
   return operationResult(operation, execution);
 }

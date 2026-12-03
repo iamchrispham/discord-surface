@@ -12,6 +12,7 @@ const { encodeDecisionCustomId } = require('../src/discord-interaction');
 const { READINESS, SurfaceState } = require('../src/state');
 
 const NATIVE_ID = '9caa5d21-2169-429d-918b-5f08651b5dbd';
+const OPERATOR_ID = '123456789012345678';
 
 async function fixture(t, { callback = null } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-decision-gateway-'));
@@ -19,7 +20,7 @@ async function fixture(t, { callback = null } = {}) {
   const secretFile = path.join(dir, 'discord.secret');
   fs.writeFileSync(secretFile, 'DISCORD_TOKEN=fixture-token\n', { mode: 0o600 });
   const state = new SurfaceState(db);
-  state.setConfig({ operatorId: 'operator', guildId: 'guild', secretFile });
+  state.setConfig({ operatorId: OPERATOR_ID, guildId: 'guild', secretFile });
   const binding = state.bindOrdinary({
     channelId: 'channel', guildId: 'guild', provider: 'codex', nativeId: NATIVE_ID, workspace: dir
   }, { sessionId: NATIVE_ID, threadId: NATIVE_ID }, '100');
@@ -65,7 +66,10 @@ async function fixture(t, { callback = null } = {}) {
   const dispatches = [];
   const question = {
     id: presentation.messageId,
-    async edit(payload) { edits.push(payload); return { id: presentation.messageId, ...payload }; }
+    content: posts[0].content,
+    components: posts[0].components,
+    embeds: [],
+    async edit(payload) { edits.push(payload); Object.assign(this, payload); return this; }
   };
   const channel = {
     id: 'channel',
@@ -99,7 +103,7 @@ async function fixture(t, { callback = null } = {}) {
     state.close();
     fs.rmSync(dir, { recursive: true, force: true });
   });
-  return { dir, db, state, request, presentation, posts, edits, callbacks, dispatches, gateway, listeners };
+  return { dir, db, state, request, presentation, posts, question, edits, callbacks, dispatches, gateway, listeners };
 }
 
 function component(presentation, id, selectedIndex, overrides = {}) {
@@ -110,7 +114,7 @@ function component(presentation, id, selectedIndex, overrides = {}) {
     guildId: 'guild',
     channelId: 'channel',
     token: `token-${id}`,
-    user: { id: 'operator' },
+    user: { id: OPERATOR_ID },
     message: { id: presentation.messageId },
     componentType: 2,
     customId: encodeDecisionCustomId(presentation.qid, selectedIndex),
@@ -130,8 +134,11 @@ async function waitForCondition(predicate, message, timeoutMs = 3000) {
   }
 }
 
-test('Gateway settles competing component clicks once and imports the canonical winner', { timeout: 30000 }, async t => {
+test('Gateway preserves the full prompt while settling competing clicks once', { timeout: 30000 }, async t => {
   const f = await fixture(t);
+  f.question.content = f.question.content.padEnd(2000, '?');
+  const originalPrompt = f.question.content;
+  assert.equal(originalPrompt.length, 2000);
   f.gateway.started = true;
   f.gateway.transportReady = true;
   f.gateway.ready = true;
@@ -144,7 +151,10 @@ test('Gateway settles competing component clicks once and imports the canonical 
   assert.deepEqual(f.callbacks.map(item => item.body), [{ type: 6 }, { type: 6 }]);
   assert.equal(f.dispatches.length, 1);
   assert.equal(f.edits.length, 2);
-  assert.deepEqual(f.edits.map(item => item.content), ['approve', 'approve']);
+  assert.equal(f.question.content, originalPrompt);
+  assert.deepEqual(f.question.embeds, [{ description: 'approve' }]);
+  assert.deepEqual(f.question.components, []);
+  assert.deepEqual(f.edits.map(item => item.embeds), [[{ description: 'approve' }], [{ description: 'approve' }]]);
   assert.equal(decisionMessages(f.state).length, 1);
   const row = decisionMessages(f.state)[0];
   assert.equal(row.decisionResult.answer, 'approve');
@@ -178,7 +188,7 @@ test('bound component ingress keeps callback custody before readiness and gates 
   f.gateway.resolveInteractionRecovery(true);
   await waitForCondition(() => f.edits.length === 1 && f.dispatches.length === 1,
     'decision continuation did not resume after readiness barrier');
-  assert.deepEqual(f.edits.map(item => item.content), ['approve']);
+  assert.deepEqual(f.edits.map(item => item.embeds), [[{ description: 'approve' }]]);
   assert.equal(decisionMessages(f.state).length, 1);
 
   const aborted = await fixture(t);
@@ -225,7 +235,7 @@ test('decision native return is held before startup and proceeds once after a he
 
   assert.equal(f.dispatches.length, 1);
   assert.equal(f.edits.length, 1);
-  assert.deepEqual(f.edits.map(item => item.content), ['approve']);
+  assert.deepEqual(f.edits.map(item => item.embeds), [[{ description: 'approve' }]]);
   assert.equal(decisionMessages(f.state).length, 1);
   assert.equal(f.state.getDecisionClick('native-after-start').nativeReturn.outcome, 'submitted');
   assert.equal(f.state.getDecisionClick('held-before-start').nativeReturn, null);
@@ -271,7 +281,7 @@ test('losing projection refuses binding and config drift during question fetch',
     interactionId: 'projection-loser',
     presentationId: f.presentation.presentationId,
     selectedKey: 'hold',
-    actorId: 'operator',
+    actorId: OPERATOR_ID,
     guildId: 'guild',
     channelId: 'channel',
     messageId: f.presentation.messageId,
@@ -358,7 +368,7 @@ test('recovery resumes an admitted click without repeating its callback and pres
     interactionId: 'recovered-component',
     presentationId: f.presentation.presentationId,
     selectedKey: 'hold',
-    actorId: 'operator',
+    actorId: OPERATOR_ID,
     guildId: 'guild',
     channelId: 'channel',
     messageId: f.presentation.messageId,
@@ -366,7 +376,7 @@ test('recovery resumes an admitted click without repeating its callback and pres
   });
   assert.equal(admitted.accepted, true);
   const recoveredState = new SurfaceState(f.db);
-  recoveredState.setConfig({ operatorId: 'operator', guildId: 'guild', secretFile: path.join(f.dir, 'discord.secret') });
+  recoveredState.setConfig({ operatorId: OPERATOR_ID, guildId: 'guild', secretFile: path.join(f.dir, 'discord.secret') });
   const recoveredGateway = new DiscordGateway({
     state: recoveredState,
     client: f.gateway.client,
@@ -390,7 +400,7 @@ test('restart recovery classifies an interrupted callback without resending it',
     interactionId: 'restart-callback',
     presentationId: f.presentation.presentationId,
     selectedKey: 'hold',
-    actorId: 'operator',
+    actorId: OPERATOR_ID,
     guildId: 'guild',
     channelId: 'channel',
     messageId: f.presentation.messageId,
@@ -400,7 +410,7 @@ test('restart recovery classifies an interrupted callback without resending it',
   f.state.close();
 
   const recoveredState = new SurfaceState(f.db);
-  recoveredState.setConfig({ operatorId: 'operator', guildId: 'guild', secretFile: path.join(f.dir, 'discord.secret') });
+  recoveredState.setConfig({ operatorId: OPERATOR_ID, guildId: 'guild', secretFile: path.join(f.dir, 'discord.secret') });
   const restart = recoveredState.recoverAfterRestart();
   assert.equal(restart.interactionCallbacks, 0);
   assert.equal(recoveredState.getDecisionClick('restart-callback').callbackOutcome, 'unknown');
@@ -432,7 +442,7 @@ test('ordinary recovery is returned while decision recovery remains independentl
     interactionId: 'pending-decision',
     presentationId: f.presentation.presentationId,
     selectedKey: 'approve',
-    actorId: 'operator',
+    actorId: OPERATOR_ID,
     guildId: 'guild',
     channelId: 'channel',
     messageId: f.presentation.messageId,
@@ -443,7 +453,7 @@ test('ordinary recovery is returned while decision recovery remains independentl
     signal.addEventListener('abort', () => resolve([]), { once: true });
   });
   const ordinary = f.state.acceptDiscordMessage({
-    id: '9000', guildId: 'guild', channelId: 'channel', authorId: 'operator',
+    id: '9000', guildId: 'guild', channelId: 'channel', authorId: OPERATOR_ID,
     isBot: false, attachments: [], content: 'ordinary sibling'
   });
   assert.equal(ordinary.accepted, true);

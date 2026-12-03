@@ -56,6 +56,9 @@ export function assertFilePreparationClaim(state: DirectPostState, meta: DirectP
       throw new BindingError(`direct post file preparation cannot override immutable ${key}`);
     }
   }
+  if ((existing.detail.page === true) !== (meta.page === true)) {
+    throw new BindingError('direct post file preparation cannot override immutable page');
+  }
 }
 
 export function createFilePreparationHandlers(dependencies: DirectPostDependencies): Pick<DirectPostHandlers, 'findDirectPostFilePreparation' | 'beginDirectPostFilePreparation' | 'admitDirectPostFilePreparation' | 'releaseDirectPostFilePreparation'> {

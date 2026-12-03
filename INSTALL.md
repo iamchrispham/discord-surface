@@ -23,8 +23,26 @@ Exit 98 with one `APERTURE-GATE-INDETERMINATE` line means no verdict. The
 The `cleanup` reason requires the gate's owned process group or scratch directory
 to be inspected and cleaned before retry. `capacity` means reschedule later with
 the same ticket so admission retains the queue arrival. `interrupted`, `stale`
-and `timeout` do not establish a package or test pass. A raw body exit 98
-without the marker is the command result, not a no-verdict result.
+and `timeout` do not establish a package or test pass. Exit 98 without the line
+also means no verdict, with the reason unknown. It is never a pass and never a
+test failure, even when the command itself exited 98. The supervisor rewrites
+that token as `BODY-REPORTED-INDETERMINATE` everywhere in the command's output,
+except the one line it selects as its own declaration. When it rewrites or
+withholds output, it keeps the original and names the file: in its own
+declaration when it writes one, otherwise in one stderr line. A run cancelled
+with SIGINT, SIGTERM or SIGHUP relays no more of the command's output. Once its
+processes are proven gone, it gets five seconds, counted from the later of the
+signal and that proof, to deliver its declaration. The scratch remover counts as
+one of those processes, and removing the receipt and saving the declaration's
+record also end before that proof, so slow cleanup never uses up the five
+seconds. Cancellation never shortens
+process retirement or cleanup, which keep the caller's deadline. If the five seconds pass
+without delivery, or a second signal arrives after that proof, the run exits 98
+without the line, keeps the declaration and the command's original output, and
+names those files on one stderr line. So a cancelled run can exit 98 without
+the line. A declaration line is at most 512 bytes, and longer detail stays in
+the retained declaration file that the line names, or that one stderr line
+names when its path is too long for the line.
 
 In a new checkout, replace `RELEASE_COMMIT` with the full commit supplied by the release owner, then select it:
 
@@ -76,6 +94,8 @@ Codex uses `ordinary-bind --state-dir <state> --channel-id <existing-channel>`. 
 
 Claude uses `ordinary-claude-bind` with the exact current transcript and a short owner-only socket path, followed by `claude-monitor` in that session's native Monitor tool. Ordinary Claude binding also depends on the local caller-identity integration at `~/.claude/hooks/session-chat-binding.mjs`, which this package does not install. If absent, obtain the supported integration from its owner instead of fabricating caller identity. Channels are an alternative only for a session already launched with the native opt-in.
 
+For a previously bound session, see [Resume a bound Claude session](docs/runtime-reference.md#resume-a-bound-claude-session) for launcher requirements, explicit attachment, and a delivery check.
+
 After the Gateway owner authorizes this host to consume the intended guild, use the public `start --state-dir <state>` entrypoint and inspect `status --state-dir <state>`. Do not start a second consumer as a workaround. Keep all Gateway-aware CLI paths on the same installed release.
 
 The peer MCP requires native caller identity on every invocation. A generic `codex mcp add` only saves server configuration; it does not prove that an already-running session loads the tools or passes its session identity to the MCP process. Do not add a static session UUID to that configuration. Use the installed `mcp --provider codex|claude --state-dir <state>` command only through a native integration that supplies the current caller identity and reloads the tools into that same session. If either capability is unavailable, leave peer MCP unregistered on that host.
@@ -89,6 +109,21 @@ At that attachment, verify the generated configuration uses the intended install
 Peer MCP registration does not steer an active Codex turn. The adapter's Codex intake uses `codex queue --thread`, which delivers a follow-up on a later turn. Active-turn steering needs a separately qualified route to the owning native app-server.
 
 Before a planned release cutover boots out the Gateway, inspect the active state with the same release's `status --state-dir <state>` entrypoint. Check `readiness.intakeWatermarks` and `readiness.threadEnrollments` for every state other than `ready`, including `pending`, `gap`, and `unavailable`. Record each affected channel or thread ID with its boundary detail and bounds, and distinguish retryable holds from terminal permission or identity failures. A non-ready route remains held and non-dispatchable after startup; do not clear it to make the cutover appear ready.
+
+## Gateway log files
+
+The Gateway writes its diagnostics to stdout and stderr and never rotates, truncates or reopens them. A launchd job that sets `StandardOutPath` and `StandardErrorPath` sends them to plain files that grow until the host bounds them. A drain that keeps failing logs at most once a minute once its backoff reaches 60 seconds, but other lines still accumulate.
+
+launchd opens both files for appending, so truncating a file in place is safe while the Gateway runs: the next line lands at the new end of the file. Do not rename, compress or delete a live log file, which is what a default `newsyslog` rotation does. The Gateway keeps writing to the old file until it restarts, so the disk space is not freed. Do not send the Gateway `SIGHUP` either: it has no handler for it, and the signal stops the process.
+
+One way to bound a file is a size check run every hour from a separate launchd job or cron entry. Replace the path with the job's `StandardErrorPath` and repeat for `StandardOutPath`:
+
+```sh
+f=/absolute/path/to/gateway.stderr.log
+if [ "$(stat -f %z "$f")" -gt 52428800 ]; then tail -c 5242880 "$f" > "$f.1" && : > "$f"; fi
+```
+
+This keeps the last 5 MB in `gateway.stderr.log.1` once the live file passes 50 MB. Lines written between the copy and the truncation are lost.
 
 ## Essential live check and return receipt
 

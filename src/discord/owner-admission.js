@@ -1,5 +1,8 @@
 const { MESSAGE_STATES, READINESS } = require('../state');
 
+const OWNER_BLOCKING_STATES = Object.freeze([MESSAGE_STATES.ACCEPTED, MESSAGE_STATES.DISPATCHING, MESSAGE_STATES.UNCERTAIN,
+  MESSAGE_STATES.SUBMITTED, MESSAGE_STATES.REPLYING]);
+
 function isDiscordId(value) {
   return typeof value === 'string' && /^\d+$/.test(value);
 }
@@ -113,14 +116,15 @@ function createOwnerAdmission({ state, compareDiscordIds }) {
   }
 
   function blockingEarlierOwnerMessage(message) {
-    const messages = state.listMessages();
+    // Only unfinished rows can block; reading every stored message here blocks the event loop for seconds on a large history.
+    const messages = state.listMessagesInStates(OWNER_BLOCKING_STATES, message.id);
     const currentIndex = messages.findIndex(candidate => candidate.id === message.id);
     if (currentIndex < 0) return null;
     return messages.find((candidate, candidateIndex) => sameNativeOwner(candidate, message) &&
       (isDiscordId(candidate.id) && isDiscordId(message.id)
         ? compareDiscordIds(candidate.id, message.id) < 0
         : candidateIndex < currentIndex) &&
-      [MESSAGE_STATES.ACCEPTED, MESSAGE_STATES.DISPATCHING, MESSAGE_STATES.UNCERTAIN, MESSAGE_STATES.SUBMITTED, MESSAGE_STATES.REPLYING].includes(candidate.state) &&
+      OWNER_BLOCKING_STATES.includes(candidate.state) &&
       !(candidate.state === MESSAGE_STATES.SUBMITTED && hasCurrentNativeAcknowledgment(candidate))) || null;
   }
 

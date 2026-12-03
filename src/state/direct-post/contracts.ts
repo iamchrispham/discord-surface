@@ -60,6 +60,7 @@ export interface DirectPostPartMeta {
   watcherNotice?: WatcherNotice;
   caption?: string;
   fileManifest?: DirectPostFileManifest;
+  page?: true;
 }
 
 export interface DirectPostReceiptDetail {
@@ -130,6 +131,7 @@ export interface DirectPostFilePreparationSeed {
   generation: number;
   operatorId: string;
   inReplyTo: string | null;
+  page?: true;
   conductorId?: string | null;
   repoKey?: string | null;
   ownerPid: number;

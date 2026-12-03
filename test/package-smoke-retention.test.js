@@ -12,8 +12,9 @@ test('package smoke retains only requested archives and rejects parent changes',
   const source = fs.readFileSync(path.join(PROJECT, 'scripts/package-smoke.js'), 'utf8');
   const destination = '/fixture/evidence/archive.tgz';
   const requested = ['--retain-artifact', destination];
+  const documentation = ['README.md', 'INSTALL.md', 'docs/runtime-reference.md'];
   const members = [
-    'package.json', 'INSTALL.md', 'src/topic.js', 'dist/topic.js', 'dist/topic.d.ts',
+    'package.json', ...documentation, 'src/topic.js', 'dist/topic.js', 'dist/topic.d.ts',
     'src/attachments.js', 'dist/attachments.js', 'dist/attachments.d.ts',
     'src/state/thread-enrollment.js', 'dist/state/thread-enrollment.js', 'dist/state/thread-enrollment.d.ts',
     'src/discord/thread-enrollment.js', 'dist/discord/thread-enrollment.js', 'dist/discord/thread-enrollment.d.ts'
@@ -92,8 +93,12 @@ test('package smoke retains only requested archives and rejects parent changes',
     const fsFixture = {
       constants: fs.constants,
       readFileSync(file) {
+        const entry = documentation.find(name => file === `/fixture/repo/${name}`
+          || file === `/fixture/gate/package-1/install/node_modules/discord-surface/${name}`);
+        if (entry) return `fixture ${entry}`;
         assert.equal(file, '/fixture/repo/package.json');
-        return JSON.stringify({ name: 'discord-surface', version: '0.1.0', engines: { node: '>=22.13.0 <23.0.0' } });
+        return JSON.stringify({ name: 'discord-surface', version: '0.1.0', engines: { node: '>=22.13.0 <23.0.0' },
+          files: [...documentation, 'src/', 'dist/'] });
       },
       mkdtempSync(prefix) {
         assert.equal(prefix, '/fixture/gate/package-');
