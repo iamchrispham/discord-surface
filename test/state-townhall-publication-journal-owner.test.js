@@ -6,7 +6,7 @@ const ts = require('typescript');
 const root = path.resolve(__dirname, '..');
 const read = file => fs.readFileSync(path.join(root, file), 'utf8');
 const files = Object.freeze({ journal: 'src/state/town-hall-publication/journal.ts', repository: 'src/state/town-hall-publication/repository.ts' });
-const repositoryPublicExports = Object.freeze(['SqlRow', 'confirmTownHallPublication', 'getTownHallPublication', 'getTownHallPublicationSet', 'markTownHallPublicationInFlight', 'recordTownHallPublicationOutcome', 'recoverTownHallPublication', 'reserveTownHallPublication']);
+const repositoryPublicExports = Object.freeze(['SqlRow', 'confirmTownHallPublication', 'getTownHallPublication', 'getTownHallPublicationSet', 'markTownHallPublicationInFlight', 'readTownHallPublicationSetInTransaction', 'recordTownHallPublicationOutcome', 'recoverTownHallPublication', 'reserveTownHallPublication']);
 const journalPublicExports = Object.freeze(['appendEvent', 'decodePublication', 'readRowsByPrefix']);
 const journalFunctionNames = Object.freeze(['appendEvent', 'canonicalEvent', 'decodePublication', 'readRows', 'readRowsByPrefix']);
 const parse = owner => {
