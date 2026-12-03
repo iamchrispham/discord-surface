@@ -249,8 +249,14 @@ test('a database failure after a checkpoint pass resets its counts keeps the def
   assert.deepEqual(lines, ['Discord live intake checkpoint failed: database is locked']);
   assert.deepEqual(Object.fromEntries(gateway.liveIntakeCounts), { 'channel-1': 5, 'channel-2': 4 });
 
-  failingChannel = null;
   t.mock.timers.tick(1000);
+  await settle();
+  assert.deepEqual(lines, ['Discord live intake checkpoint failed: database is locked', 'live checkpoint retry callback failed: database is locked']);
+  assert.ok(gateway.liveCheckpointRetryTimer, 'a retry that fails again must re-arm');
+  assert.deepEqual(Object.fromEntries(gateway.liveIntakeCounts), { 'channel-1': 5, 'channel-2': 4 });
+
+  failingChannel = null;
+  t.mock.timers.tick(2000);
   await settle();
   assert.deepEqual(passes, [{ 'channel-2': 4 }, { 'channel-1': 5, 'channel-2': 4 }]);
   assert.deepEqual(Object.fromEntries(gateway.liveIntakeCounts), { 'channel-1': 0, 'channel-2': 0 });
