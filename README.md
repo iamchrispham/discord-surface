@@ -18,6 +18,102 @@ session or change native approval settings.
 | Ask for a decision | Ask a question with buttons and retain its answer. |
 | Exchange work between sessions | Send signed requests and correlated results through the CLI or peer MCP tools. |
 
+## How the parts connect
+
+Each arrow names the flow it carries, numbered in the table below. Where a check guards the
+crossing, the label states what must match before the receiving side trusts it.
+
+```mermaid
+flowchart TB
+  operator(["Operator"])
+  discord["Discord<br/>bot account"]
+
+  subgraph host["This host, one OS user"]
+    secret[("Secret file with DISCORD_TOKEN<br/>Gateway, CLI and mcp read it<br/>only if owner-only")]
+    store[("State directory 0700<br/>SQLite store 0600")]
+    gateway["Gateway"]
+    question["Decision question service"]
+    cli["CLI callers<br/>run by a bound session"]
+    mcp["mcp peer tools<br/>stdio server run by a bound session"]
+    subgraph sessions["Bound native sessions"]
+      codex["Codex session"]
+      listener["Claude listener<br/>claude-monitor or claude-channel"]
+      claude["Claude Code session"]
+    end
+  end
+
+  operator -->|"1, 3b: message or button click"| discord
+  discord -->|"1, 4b: configured guild and operator, or a packet signed for this binding"| gateway
+  discord -->|"3b: click by the configured operator on the presented message and key, binding unchanged"| gateway
+  gateway -->|"1, 3b, 4b: codex queue for the bound session UUID"| codex
+  gateway -->|"1, 3b, 4b: owner-only socket, session UUID, generation and saved message must match"| listener
+  listener -->|"payload file 0600 or channel notification"| claude
+  sessions ~~~ cli
+  sessions ~~~ mcp
+  codex -.->|"2: transcript read by the Gateway, same reply check"| gateway
+  cli -->|"2: reply must match the message ID, session UUID and generation"| store
+  store -->|"2: saved reply"| gateway
+  gateway -->|"2: reply, rechecked against the current binding"| discord
+  cli -->|"2, 3a, 4a: post, question or signed request for an active binding's session UUID and generation"| discord
+  cli -->|"3a: register the question"| question
+  gateway -->|"3b: settle and read the answer"| question
+  mcp -->|"4a: caller maps to one active binding, packet signed with a key from the bot token"| discord
+```
+
+| Flow | Path |
+| --- | --- |
+| 1 | An instruction from Discord is saved, then delivered to the bound session. |
+| 2 | A reply goes back through the Gateway. A post goes to Discord from the CLI process. |
+| 3a, 3b | A session asks a question with buttons, then the operator's click is settled and returned to that session. |
+| 4a, 4b | One session posts a signed request through its peer tools or `agent-send`, and the recipient's Gateway delivers it to the recipient session. |
+
+The bot token stays in the secret file and in the memory of the processes that read it. The store
+records the secret file's path, not the token. Replies to instructions go out through the
+Gateway. Posts, questions and peer packets go to Discord from the CLI or `mcp` process itself,
+using the bot token.
+
+The main local commands take these values:
+
+| Command | Caller supplies | Also checked |
+| --- | --- | --- |
+| `native-reply`, `claude-reply` | Message ID, session UUID and generation | They must match the saved message and the current binding. |
+| `post`, `claude-post` | Session UUID and generation | An active binding in the configured guild must match. |
+| `ordinary-post`, `ordinary-claude-post` | Channel ID, session UUID and generation | The caller's own session identity must match that binding. |
+| `decision-present` | A request file naming the channel, session UUID and generation | On an ordinary binding, the caller's own session identity must match. |
+| `agent-address` | Channel ID, session UUID and generation | Returns that binding's address, signed with a key from the bot token. On an ordinary binding, the caller's own session identity must match. |
+| `agent-send` | Session UUID, generation, and for a request the signed address of the recipient | The address signature must verify. A result follows the recorded request. On an ordinary binding, the caller's own session identity must match. |
+| `mcp` tools | No identity in the call | The caller's own session identity must map to exactly one active binding. |
+
+The diagram does not show these limits:
+
+- Local callers are not authenticated beyond the OS user. A session UUID and generation are
+  not secrets. `native-reply` and `claude-reply` on any binding, and `post`, `claude-post`,
+  `decision-present`, `agent-address` and `agent-send` on a conductor binding, accept any caller
+  that can open the state directory and name a matching session UUID and generation. The owner-only state directory and secret file keep other OS
+  users out. They do not separate processes that run as the same user.
+- A caller's own session identity is not a signed credential. For Codex it comes from the calling
+  process's `CODEX_SESSION_ID` and `CODEX_THREAD_ID` environment. For Claude Code it comes from
+  the local caller-identity integration described under the Claude binding below.
+- Packets are signed with a key derived from the bot token, so any process that can read the
+  token can sign a packet. The receiving Gateway also requires the packet's target to equal its
+  current binding, including the generation.
+- Discord authenticates the operator. The adapter compares the user and guild IDs that Discord
+  reports with the configured IDs.
+- The Claude listener does not identify the process that connects to its socket. The socket's
+  0600 mode and its owner-only directory decide who can connect.
+- `codex queue` reaches the session with Codex's own access. The adapter adds no credential to
+  that call.
+- The diagram shows the default Codex route. When `start` selects a courier route, the Gateway
+  queues Codex instructions for that route's channel to the registered courier session instead,
+  and that session's native hook runs the courier guard before forwarding them. See [Gateway and courier
+  routes](docs/runtime-reference.md#gateway-and-courier-routes).
+- The decision question service is an external command. The adapter trusts the question
+  identity, answer keys and settled answer that it returns.
+- The adapter creates the state directory with mode 0700 and resets it to 0700 when it opens the
+  store, but continues if that reset fails. It sets the database file to 0600 on every writable
+  open and refuses the open if it cannot.
+- `peer_list` shows every active binding in the configured guild to any caller that has a binding.
+
 ## Message notifications
 
 Milestones stay silent. Add `--page` to `post`, `claude-post`, `ordinary-post`, or
@@ -48,9 +144,11 @@ receipt reactions. Enable its [Message Content
 intent](https://docs.discord.com/developers/events/gateway#enabling-privileged-intents) in the
 Developer Portal. The client requests `Guilds`, `GuildMessages`, and `MessageContent`.
 
-Configuration needs the guild, operator, and provider-category IDs. Keep the state directory
-private and the bot's `DISCORD_TOKEN` in an owner-only dotenv file. The [configuration
-example](INSTALL.md#configure-on-a-compatible-host) shows the exact command.
+Configuration needs the guild ID, the operator's user ID and the path to the secret file. Provider
+category IDs are optional. `provision` and `handoff` use them, or take `--category-id` instead.
+Keep the state directory private and the bot's `DISCORD_TOKEN` in an owner-only dotenv file. Every
+command that reads the token refuses the file if its group or others have any access. The
+[configuration example](INSTALL.md#configure-on-a-compatible-host) shows the exact command.
 
 Examples below use a built source checkout. For an installed package, replace `src/cli.js` with
 that release's absolute installed CLI path. Use the same release and state directory for every
@@ -107,8 +205,9 @@ node src/cli.js ordinary-claude-bind \
 
 This requires the local caller-identity integration at
 `~/.claude/hooks/session-chat-binding.mjs`, which the package does not install. The transcript
-must belong to the caller. Choose a short absolute socket path in a private directory. It
-verifies that identity and cannot select a different session.
+must belong to the caller. Choose a short absolute socket path in a directory you own. The
+listener refuses a directory that its group or others can access, and sets the socket to 0600.
+The command verifies that identity and cannot select a different session.
 
 After binding, use the returned native ID and endpoint to start `claude-monitor` through that
 same session's native **Monitor** tool. A session already launched with Channels opt-in may use
@@ -142,7 +241,9 @@ recovery](docs/runtime-reference.md#delivery-and-recovery).
 
 ## Authenticated peer MCP
 
-The `mcp` command exposes `peer_list`, `peer_send`, `peer_result`, and `post` over stdio.
+The `mcp --provider codex|claude` command exposes `peer_list`, `peer_send`, `peer_result`, and
+`post` over stdio. It reads the bot token from the secret file and signs each packet itself.
+Every tool call resolves the caller's own session identity to exactly one active binding.
 Register it through a native integration that supplies the current caller identity and loads the
 tools into that same session. Saving server configuration alone does not do either.
 
