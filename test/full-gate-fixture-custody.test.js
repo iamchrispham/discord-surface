@@ -20,7 +20,7 @@ const forbiddenActions = [];
 let nextPid = 76000;
 let fakeNow = 1700000000000;
 let storageFailure = false;
-let missEnclosingLookup = false;
+let enclosingLookupMisses = 0;
 let timerCallbacks = 0;
 
 function presentIdentity(pid, state = 'gone') {
@@ -50,8 +50,8 @@ function markGone(pid) {
 
 const roles = {
   captureIdentity(pid) {
-    if (pid === safeProcess.pid && missEnclosingLookup) {
-      missEnclosingLookup = false;
+    if (pid === safeProcess.pid && enclosingLookupMisses > 0) {
+      enclosingLookupMisses -= 1;
       return { kind: 'unknown', pid };
     }
     return currentIdentity(pid);
@@ -232,7 +232,7 @@ async function exercise(fixture, config) {
   const directoriesBefore = new Set(ownedDirectories);
   storageFailure = config.storageFailure === true;
   const enclosing = config.missEnclosingLookup ? presentIdentity(safeProcess.pid, 'live') : null;
-  missEnclosingLookup = Boolean(enclosing);
+  enclosingLookupMisses = enclosing ? 1 : 0;
   timerCallbacks = 0;
   fakeNow += 100000;
   const diagnostics = [];
@@ -298,6 +298,7 @@ async function exercise(fixture, config) {
       obligationState,
       allocation,
       controllerPid: run.identity.pid,
+      controllerIdentity: run.identity,
       diagnostics
     };
     assert.deepEqual(forbiddenActions, [], 'forbidden process action observed');
@@ -312,7 +313,7 @@ async function exercise(fixture, config) {
       ownedDirectories.delete(directory);
     }
     if (enclosing) markGone(enclosing.pid);
-    missEnclosingLookup = false;
+    enclosingLookupMisses = 0;
     storageFailure = false;
   }
 }
@@ -320,16 +321,38 @@ async function exercise(fixture, config) {
 const fixture = loadFixture();
 
 test('expected retained allocation passes after drain and durable obligation', { timeout: 30000 }, async () => {
+  const reason = 'outer allocation remains under separate retirement owner';
   const result = await exercise(fixture, {
-    name: 'expected-retention-drained-stored', kind: 'expected', mode: 'supervised', expectedRetention: true,
-    reason: 'outer allocation remains under separate retirement owner'
+    name: 'expected-retention-drained-stored', kind: 'expected', mode: 'supervised', expectedRetention: true, reason
   });
   assert.equal(result.observedDecision, 'pass');
   assert.equal(result.obligationState.state, 'unresolved');
   const retained = result.obligationState.expectedRetention;
   assert.deepEqual(retained.map(entry => entry.path), [result.allocation], 'retention obligation lost its allocation path');
   assert.deepEqual(result.obligationState.externalScratch, [result.allocation]);
-  assert.deepEqual(retained[0].owners.map(owner => [owner.launchOrdinal, owner.controller.pid]), [[0, result.controllerPid]]);
+  assert.ok(retained[0].reasons.length > 0 && retained[0].reasons.every(stored => stored === reason),
+    'stored retention reason differs from the configured reason: ' + JSON.stringify(retained[0].reasons));
+  assert.equal(result.controllerIdentity.kind, 'present');
+  assert.deepEqual(retained[0].controller, result.controllerIdentity, 'stored controller identity differs from the captured identity');
+  assert.deepEqual(retained[0].owners.map(owner => [owner.launchOrdinal, owner.controller]), [[0, result.controllerIdentity]]);
+});
+
+test('a second unknown enclosing supervisor identity fails fixture setup', () => {
+  const directoriesBefore = new Set(ownedDirectories);
+  enclosingLookupMisses = 2;
+  let teardownRegistered = false;
+  try {
+    assert.throws(() => fixture({
+      signal: new AbortController().signal,
+      after() { teardownRegistered = true; },
+      diagnostic() {}
+    }), { name: 'EnclosingSupervisorIdentityUnknown' });
+    assert.equal(enclosingLookupMisses, 0, 'setup did not read the enclosing identity twice');
+    assert.equal(teardownRegistered, false, 'failed setup registered a teardown that would wait on the supervisor');
+    assert.deepEqual([...ownedDirectories].filter(directory => !directoriesBefore.has(directory)), [], 'failed setup allocated scratch');
+  } finally {
+    enclosingLookupMisses = 0;
+  }
 });
 
 test('a transient enclosing supervisor inspection failure does not block fixture cleanup', { timeout: 30000 }, async () => {

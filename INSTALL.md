@@ -105,6 +105,21 @@ Peer MCP registration does not steer an active Codex turn. The adapter's Codex i
 
 Before a planned release cutover boots out the Gateway, inspect the active state with the same release's `status --state-dir <state>` entrypoint. Check `readiness.intakeWatermarks` and `readiness.threadEnrollments` for every state other than `ready`, including `pending`, `gap`, and `unavailable`. Record each affected channel or thread ID with its boundary detail and bounds, and distinguish retryable holds from terminal permission or identity failures. A non-ready route remains held and non-dispatchable after startup; do not clear it to make the cutover appear ready.
 
+## Gateway log files
+
+The Gateway writes its diagnostics to stdout and stderr and never rotates, truncates or reopens them. A launchd job that sets `StandardOutPath` and `StandardErrorPath` sends them to plain files that grow until the host bounds them. A drain that keeps failing logs at most once a minute once its backoff reaches 60 seconds, but other lines still accumulate.
+
+launchd opens both files for appending, so truncating a file in place is safe while the Gateway runs: the next line lands at the new end of the file. Do not rename, compress or delete a live log file, which is what a default `newsyslog` rotation does. The Gateway keeps writing to the old file until it restarts, so the disk space is not freed. Do not send the Gateway `SIGHUP` either: it has no handler for it, and the signal stops the process.
+
+One way to bound a file is a size check run every hour from a separate launchd job or cron entry. Replace the path with the job's `StandardErrorPath` and repeat for `StandardOutPath`:
+
+```sh
+f=/absolute/path/to/gateway.stderr.log
+if [ "$(stat -f %z "$f")" -gt 52428800 ]; then tail -c 5242880 "$f" > "$f.1" && : > "$f"; fi
+```
+
+This keeps the last 5 MB in `gateway.stderr.log.1` once the live file passes 50 MB. Lines written between the copy and the truncation are lost.
+
 ## Essential live check and return receipt
 
 1. Send one real instruction to the bound channel. Record its Discord ID, actual native pickup and acknowledgment. A transport receipt alone does not prove pickup.
