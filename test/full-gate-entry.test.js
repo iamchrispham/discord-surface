@@ -6930,7 +6930,7 @@ test('public supervisor refuses a shared controller coalition before dispatch', 
       if (file === 'supervisor.py' && stallRemoval) {
         const removal = 'shutil.rmtree(sys.argv[1])';
         assert.equal(source.split(removal).length, 2, 'public supervisor scratch removal was not found');
-        source = source.replace(removal, "open(" + JSON.stringify(removalStarted).replaceAll('"', "'") + ", 'w').write('started')\\nimport time\\ntime.sleep(" + stallSeconds + ")");
+        source = source.replace(removal, "open(" + JSON.stringify(removalStarted).replaceAll('"', "'") + ", 'w').write(str(os.getpid()))\\nimport time\\ntime.sleep(" + stallSeconds + ")");
       }
       if (file === 'darwin-runner.py') source = runnerPrefix + source;
       if (file === 'darwin.py') source += '\n' + ownerBoundary + '\n';
@@ -7051,6 +7051,15 @@ test('public supervisor refuses a shared controller coalition before dispatch', 
         // Under load the reap after the kill can outlast its reserve, which reports the same bounded give-up as uncertain cleanup.
         assert.match(result.output, /^APERTURE-GATE-INDETERMINATE reason=cleanup:.*(scratch removal did not complete before the caller deadline|scratch remover pid \d+ cleanup uncertain)/m);
         assert.equal(fs.existsSync(removalStarted), true, 'scratch removal never started');
+        const removerPid = Number(fs.readFileSync(removalStarted, 'utf8'));
+        assert.ok(Number.isSafeInteger(removerPid) && removerPid > 1, 'stalled remover did not record its pid');
+        // The job scratch path in its argv proves the pid is still this run's remover, not a reused pid or a reaped zombie.
+        const removerRunning = () => spawnSync('ps', ['-ww', '-o', 'command=', '-p', String(removerPid)], { encoding: 'utf8' }).stdout.includes(path.basename(serviceRecord.scratch));
+        const goneBy = Date.now() + 20000;
+        while (removerRunning() && Date.now() < goneBy) await new Promise(resolve => setTimeout(resolve, 100));
+        const removerOutlived = removerRunning();
+        if (removerOutlived) process.kill(removerPid, 'SIGKILL');
+        assert.equal(removerOutlived, false, 'the supervisor left its stalled scratch remover running');
         assert.ok(recordAt - launchedAt < (budgetSeconds + recordAllowanceSeconds) * 1000, 'no-verdict record waited on the unfinished removal: ' + (recordAt - launchedAt) + ' ms');
         assert.equal(database.services[serviceRecord.service].active, false, 'the run did not reach scratch removal after releasing its job');
         assert.equal(fs.existsSync(serviceRecord.scratch), true, 'unfinished removal released the allocation');
