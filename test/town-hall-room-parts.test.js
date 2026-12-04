@@ -7,6 +7,7 @@ const path = require('node:path');
 
 const { planTownHallRoomParts, TOWN_HALL_ROOM_PARTS } = require('../dist/peer/town-hall-room-parts');
 const { planTownHallBroadcast } = require('../dist/peer/town-hall-plan');
+const { assertFrozenWrite } = require('./helpers/type-error-cause.cjs');
 
 const ROOM_DOMAIN = 'discord-surface/town-hall-room-part/v1';
 const ID_PREFIX = 'townhall_room_';
@@ -183,9 +184,6 @@ function plannedRoomParts(source) {
   assert.equal(result.version, 1);
   return { plan, result };
 }
-
-// The engine words a refused write freely, so the match is a TypeError on a real frozen target.
-const frozenWrite = target => error => error instanceof TypeError && typeof target === 'object' && target !== null && Object.isFrozen(target);
 
 function assertFrozenResult(plan, result) {
   assert.ok(Object.isFrozen(result), 'result must be frozen');
@@ -571,10 +569,10 @@ test('room parts freeze the plan array and records', () => {
   const { plan, result } = plannedRoomParts(source);
 
   assertFrozenResult(plan, result);
-  assert.throws(() => { result.parts[0].content = 'tampered'; }, frozenWrite(result.parts[0]));
-  assert.throws(() => { result.parts.push(result.parts[0]); }, frozenWrite(result.parts));
-  assert.throws(() => { plan.recipients[0].packetId = 'tampered'; }, frozenWrite(plan.recipients[0]));
-  assert.throws(() => { plan.recipients[0].target.nativeId = EXTRA_UUID; }, frozenWrite(plan.recipients[0].target));
+  assertFrozenWrite(result.parts[0], part => { part.content = 'tampered'; });
+  assertFrozenWrite(result.parts, parts => { parts.push(parts[0]); });
+  assertFrozenWrite(plan.recipients[0], recipient => { recipient.packetId = 'tampered'; });
+  assertFrozenWrite(plan.recipients[0].target, target => { target.nativeId = EXTRA_UUID; });
   assert.equal(result.parts[0].content.length <= CONTENT_LIMIT, true);
 });
 

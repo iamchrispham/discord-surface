@@ -203,5 +203,5 @@ function rolesFromAdmission(args, inspect = inspectIdentity) {
 module.exports = {
   OBSERVATION, completeIdentity, inspectIdentity, captureIdentity: inspectIdentity,
   sameProcessIdentity, identityGone,
-  signalOwned, rolesFromAdmission
+  signalOwned, rolesFromAdmission, runPython
 };

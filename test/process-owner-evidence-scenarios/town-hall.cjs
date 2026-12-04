@@ -100,7 +100,7 @@ test('town-hall preserves claimed hold and in-flight unknown under shared eviden
     const before = receiptIds(state);
     assert.throws(
       () => townHallHandlers(() => true).recoverTownHallPublication(state, journalKey),
-      StateCorruptError
+      error => error instanceof StateCorruptError && /town-hall publication journal is corrupt/.test(error.message)
     );
     assert.deepEqual(receiptIds(state), before, 'a corrupt missing-start row must not write an outcome');
     assert.equal(publicationRows(state, journalKey).some(candidate => JSON.parse(candidate.detail).event === 'outcome'), false);

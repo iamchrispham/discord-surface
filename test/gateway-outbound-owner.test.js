@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const test = require('node:test');
+const { assertRefusesNullish, assertRejectsNullish } = require('./helpers/type-error-cause.cjs');
 const GATEWAY_PATH = path.resolve(__dirname, '..', 'src', 'discord.js');
 const OWNER_PATH = path.resolve(__dirname, '..', 'src', 'discord', 'outbound-delivery.js');
 const DEPENDENCY_NAMES = ["bindingIdentityMatches", "recoveryKind", "CODEX_VALIDATION_KINDS", "classifyRecoveryFailure", "isRetryableFetchBoundary", "THREAD_STATES", "recoveryFetch", "assertPublicThread", "storedChannelMatches", "readDirectPostFileSnapshot", "classifyReplyError", "waitForAcknowledgment"];
@@ -90,10 +91,8 @@ async function exerciseForwarding(name) {
     const args = name === 'prepareReply' ? [message.id, undefined] : name === 'sendReply' ? [message, reply] : [message, 'synthetic-reaction'];
     const handler = real[name];
     assert.equal(typeof handler, 'function', `${name}: real owner handler missing`);
-    for (const receiver of [undefined, null]) {
-      if (ASYNC_METHODS.has(name)) await assert.rejects(handler.apply(receiver, args), TypeError);
-      else assert.throws(() => handler.apply(receiver, args), TypeError);
-    }
+    if (ASYNC_METHODS.has(name)) await assertRejectsNullish(receiver => handler.apply(receiver, args));
+    else assertRefusesNullish(receiver => handler.apply(receiver, args));
   } finally {
     for (const [key, prior] of Object.entries(savedGlobals)) {
       if (prior) Object.defineProperty(globalThis, key, prior);

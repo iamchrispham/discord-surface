@@ -239,7 +239,8 @@ test('simulated: provider identity fences same-UUID native replies', () => {
   state.acceptDiscordMessage({ id: '106', guildId: 'guild-1', channelId: 'channel-codex', authorId: 'operator-1', isBot: false, content: 'x' });
   state.claimDispatch('106');
   state.markSubmitted('106');
-  assert.throws(() => state.recordNativeReply({ provider: 'claude', messageId: '106', nativeId: CODEX_ID, generation: 1, text: 'wrong owner' }), StaleGenerationError);
+  assert.throws(() => state.recordNativeReply({ provider: 'claude', messageId: '106', nativeId: CODEX_ID, generation: 1, text: 'wrong owner' }),
+    error => error instanceof StaleGenerationError && /native reply is stale/.test(error.message));
   assert.equal(state.getMessage('106').state, MESSAGE_STATES.SUBMITTED);
   state.recordNativeReply({ provider: 'codex', messageId: '106', nativeId: CODEX_ID, generation: 1, text: 'right owner' });
   assert.equal(state.getMessage('106').state, MESSAGE_STATES.REPLY_READY);

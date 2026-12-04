@@ -3,6 +3,7 @@
 const { createTownHallPublicationHandlers } = require('../dist/state/town-hall-publication/index.js');
 const { OWNER_EVIDENCE, OWNER_EVIDENCE_REASON } = require('../src/state/process-owner-evidence');
 const { BindingError, StateCorruptError, SurfaceState, discordNonce } = require('../src/state');
+const { assertFrozenWrite } = require('./helpers/type-error-cause.cjs');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -141,15 +142,12 @@ function publicationHandlers(probePid) {
   });
 }
 
-// The engine words a refused write freely, so the match is a TypeError on a real frozen target.
-const frozenWrite = target => error => error instanceof TypeError && typeof target === 'object' && target !== null && Object.isFrozen(target);
-
 function assertFrozenProjection(publication) {
   assert.ok(Object.isFrozen(publication), 'projection must be frozen');
   if (publication.owner) assert.ok(Object.isFrozen(publication.owner), 'owner must be frozen');
-  assert.throws(() => { publication.status = 'mutated'; }, frozenWrite(publication));
-  assert.throws(() => { publication.attemptId = 'mutated'; }, frozenWrite(publication));
-  if (publication.owner) assert.throws(() => { publication.owner.ownerPid = 1; }, frozenWrite(publication.owner));
+  assertFrozenWrite(publication, projection => { projection.status = 'mutated'; });
+  assertFrozenWrite(publication, projection => { projection.attemptId = 'mutated'; });
+  if (publication.owner) assertFrozenWrite(publication.owner, owner => { owner.ownerPid = 1; });
 }
 
 function assertProjectionShape(publication, journalKey, fingerprint, status, nonce) {

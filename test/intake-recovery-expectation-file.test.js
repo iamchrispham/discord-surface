@@ -8,6 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { readIntakeRecoveryExpectation } = require('../src/cli/intake-recovery-expectation');
+const { CHILD_KILL_MS, CHILD_TEST_TIMEOUT_MS } = require('./child-process-limits');
 
 const owner = require.resolve('../src/cli/intake-recovery-expectation');
 const channel = '1000';
@@ -72,14 +73,16 @@ test('a platform without process.getuid, O_NOFOLLOW or O_NONBLOCK refuses before
   }
 });
 
-test('a FIFO is refused without waiting for a writer', { timeout: 20000 }, t => {
+test('a FIFO is refused without waiting for a writer', { timeout: CHILD_TEST_TIMEOUT_MS }, t => {
   const f = setup(t);
   const fifo = path.join(f.dir, 'expectation.fifo');
-  const created = spawnSync('mkfifo', ['-m', '600', fifo], { timeout: 2000 });
+  // Sized for a loaded machine: mkfifo can take seconds to start, and a killed probe fails on the timeout instead of the FIFO check.
+  const created = spawnSync('mkfifo', ['-m', '600', fifo], { timeout: 15000 });
   assert.equal(created.status, 0, String(created.stderr));
   const script = `try { require(process.argv[1]).readIntakeRecoveryExpectation(process.argv[2], '1000'); }
     catch (error) { process.stdout.write(error.message); }`;
-  const child = spawnSync(process.execPath, ['-e', script, owner, fifo], { encoding: 'utf8', timeout: 10000 });
+  // No self-exit: an open that blocks on the FIFO also blocks the child's timers, so this limit is what ends it.
+  const child = spawnSync(process.execPath, ['-e', script, owner, fifo], { encoding: 'utf8', timeout: CHILD_KILL_MS });
   assert.equal(child.signal, null, 'opening the FIFO blocked');
   assert.equal(child.status, 0, child.stderr);
   assert.equal(child.stdout, invalidFile);

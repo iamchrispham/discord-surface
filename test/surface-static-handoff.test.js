@@ -5,6 +5,7 @@ const { createSurfaceConsumer, DiscordGateway } = require('../src/discord');
 const { conductorMarker } = require('../src/cli');
 const { conductorMarkerMatches } = require('../src/topic');
 const { CODEX_ID, SUCCESSOR_ID, fixture, discordMessage, historyPermissions, providers } = require('./surface-fixtures');
+const TOPIC_UNRESOLVED = error => error instanceof UnresolvedWorkError && /topic publication custody is unresolved/.test(error.message);
 
 test('simulated: pending recovery channel fetch is bounded and stop settles without losing custody', async () => {
   const { dir, state } = fixture();
@@ -301,15 +302,15 @@ test('simulated: unresolved legacy publication fences ownership changes, not loc
     desiredTopic: conductorMarker({ provider: 'codex', nativeId: CODEX_ID, conductorId: 'topic-custody-guards', repoKey: 'repo:alpha', generation: 1, readiness: READINESS.READY })
   }, binding);
   assert.equal(custody.status, 'in_flight');
-  assert.throws(() => state.setBindingReadiness('topic-custody-guards', READINESS.READY), UnresolvedWorkError);
-  assert.throws(() => state.markIntakeBoundary('topic-custody-guards', 'ready'), UnresolvedWorkError);
+  assert.throws(() => state.setBindingReadiness('topic-custody-guards', READINESS.READY), TOPIC_UNRESOLVED);
+  assert.throws(() => state.markIntakeBoundary('topic-custody-guards', 'ready'), TOPIC_UNRESOLVED);
   assert.equal(state.getBinding('topic-custody-guards').readiness, READINESS.UNAVAILABLE);
-  assert.throws(() => state.rebind({ channelId: 'topic-custody-guards', guildId: 'guild-1', provider: 'codex', nativeId: SUCCESSOR_ID, workspace: dir }), UnresolvedWorkError);
-  assert.throws(() => state.unbind('topic-custody-guards'), UnresolvedWorkError);
+  assert.throws(() => state.rebind({ channelId: 'topic-custody-guards', guildId: 'guild-1', provider: 'codex', nativeId: SUCCESSOR_ID, workspace: dir }), TOPIC_UNRESOLVED);
+  assert.throws(() => state.unbind('topic-custody-guards'), TOPIC_UNRESOLVED);
   assert.throws(() => state.handoffConductor({
     channelId: 'topic-custody-guards', provider: 'codex', conductorId: 'topic-custody-guards', repoKey: 'repo:alpha',
     fromNativeId: CODEX_ID, fromGeneration: 1, nativeId: SUCCESSOR_ID, workspace: dir, handoffId: 'topic-custody-guards-handoff'
-  }), UnresolvedWorkError);
+  }), TOPIC_UNRESOLVED);
   state.close();
 });
 
@@ -328,7 +329,7 @@ test('simulated: legacy publication settlement cannot clear a newer intake gap',
   assert.throws(() => state.handoffConductor({
     channelId, provider: 'codex', conductorId: 'topic-restart-conductor', repoKey: 'repo:alpha',
     fromNativeId: CODEX_ID, fromGeneration: 1, nativeId: SUCCESSOR_ID, workspace: dir, handoffId: 'topic-restart-handoff'
-  }), UnresolvedWorkError);
+  }), TOPIC_UNRESOLVED);
   state.close();
 });
 
@@ -367,7 +368,7 @@ test('simulated: explicit legacy adoption fails closed on unresolved publication
     desiredTopic: 'discord-surface:v2 conductor=legacy-adoption-conductor provider=codex repo=repo%3Aalpha native=' + CODEX_ID + ' generation=1 readiness=ready'
   }, binding);
   assert.equal(custody.status, 'in_flight');
-  assert.throws(() => state.assertLegacyMigrationSafe(channelId), UnresolvedWorkError);
+  assert.throws(() => state.assertLegacyMigrationSafe(channelId), TOPIC_UNRESOLVED);
   state.recordTopicPublication(channelId, { requestId: custody.requestId, desiredReadiness: READINESS.READY, outcome: 'rejected', remoteTerminal: true }, binding);
   assert.doesNotThrow(() => state.assertLegacyMigrationSafe(channelId));
   assert.equal(state.getBinding(channelId).nativeId, CODEX_ID);

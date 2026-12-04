@@ -18,6 +18,7 @@ const {
 const { createSurfaceConsumer } = require('../src/discord');
 const { persistGuardRefusal } = require('../src/courier-guard');
 const { TOKEN, PARENT_NATIVE, SOURCE_NATIVE, COURIER_NATIVE, RECIPIENT_THREAD, WRONG_RECIPIENT_THREAD, fixture, humanMessage, interactionMessage, materializedDecisionMessage, parentPrompt, preparedInput, consumerFor } = require('./courier-route-fixture');
+const { CHILD_SELF_EXIT_MS, CHILD_KILL_MS } = require('./child-process-limits');
 test('public start forwards only an existing explicit courier route', t => {
   const f = fixture(t);
   const parsed = parseArgs(['start', '--state-dir', f.dir, '--db', f.dbPath, '--courier-route-id', f.route.routeId]);
@@ -76,7 +77,7 @@ test('public run passes explicit courier route into Gateway construction', t => 
   fs.writeFileSync(preloadPath, String.raw`
 const fs = require('node:fs');
 const discord = require(process.env.TEST_DISCORD_PATH);
-const hardStop = setTimeout(() => process.exit(70), 4000);
+const hardStop = setTimeout(() => process.exit(70), ${CHILD_SELF_EXIT_MS});
 hardStop.unref();
 discord.DiscordGateway = class CapturingGateway {
   constructor(options) {
@@ -101,7 +102,7 @@ discord.DiscordGateway = class CapturingGateway {
   ], {
     cwd: path.resolve(__dirname, '..'),
     encoding: 'utf8',
-    timeout: 5000,
+    timeout: CHILD_KILL_MS,
     env: {
       ...process.env,
       DISCORD_SURFACE_LOCK_HELD: '1',
