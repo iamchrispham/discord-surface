@@ -101,7 +101,10 @@ finally:
     os.close(descriptor)
 `;
 
-function runPython(program, args, timeout = 1000, spawn = spawnSync) {
+// Sized for a loaded machine, not an idle one: an expired probe reads as unknown and fails its caller closed.
+const PROBE_TIMEOUT_MS = 15000;
+
+function runPython(program, args, timeout = PROBE_TIMEOUT_MS, spawn = spawnSync) {
   let result;
   try {
     result = spawn('python3', ['-I', '-B', '-c', program, DARWIN_OWNER, ...args], {
