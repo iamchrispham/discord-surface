@@ -153,7 +153,8 @@ function createLiveAttachmentRecoveryHandlers({ BindingError, recoveryKind, bind
     // A failed read or reconciliation here leaves the channel's intake barrier held, so the hand-off runs the recovery again.
     const recoveryTimer = scheduleImmediate('live attachment gap recovery', () => {
       this.liveAttachmentRecoveryTimers.delete(recoveryTimer);
-      const key = `live attachment gap ${intakeChannelId}`;
+      // A gap under a later binding gets its own retry: the earlier binding's rerun clears nothing it does not own.
+      const key = `live attachment gap ${intakeChannelId} ${binding.nativeId}:${binding.generation}`;
       this.recoveryHandoff.attempt(key, recoverGap)?.catch(recoveryError => {
         this.logger(`live attachment recovery failed: ${recoveryError.message}`);
         this.recoveryHandoff.retry(key, recoverGap);

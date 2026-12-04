@@ -7,7 +7,7 @@ const { createClaudeMonitor, createMonitorMcp } = require('../../src/claude-moni
 const { DiscordGateway } = require('../../src/discord');
 const { ClaudeProvider, probeClaudeChannel, waitForReply } = require('../../src/native');
 const { MESSAGE_STATES, READINESS, SurfaceState } = require('../../src/state');
-const { CLAUDE, CLI_PATH, fixture, waitFor } = require('./fixture.cjs');
+const { CLAUDE, CLI_PATH, fixture, sleep, waitFor } = require('./fixture.cjs');
 
 test('ordinary Claude bind-time endpoint failure keeps an endpoint watermark', async t => {
   const f = fixture(t);
@@ -102,6 +102,91 @@ test('ordinary Claude pre-write endpoint loss demotes only matching binding and 
   assert.equal(f.state.getMessage('900102').state, MESSAGE_STATES.ACCEPTED);
   await gateway.stop();
   try { await monitor.stop(); } catch {}
+});
+
+async function until(condition, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition() && Date.now() < deadline) await sleep(20);
+  return condition();
+}
+
+// A message is held while the endpoint is away. The preflight finds the endpoint answering unless the test makes it
+// fail, so by default the endpoint is back by the time its recovery pass checks it.
+async function heldEndpointMessage(t, preflightFails = () => false) {
+  const f = fixture(t);
+  const channel = { id: f.binding.channelId, guildId: 'guild', permissionsFor: () => ({ has: () => true }), async send() { return { id: 'receipt' }; } };
+  const proof = { file: f.session.file, sessionId: CLAUDE, threadId: CLAUDE, workspace: f.dir, endpoint: f.socketPath, harness: 'claude-code' };
+  const history = [];
+  const dispatched = [];
+  const gateway = new DiscordGateway({
+    state: f.state,
+    client: { user: { id: 'bot' }, channels: { fetch: async () => channel }, on() {}, off() {}, async destroy() {} },
+    fetchHistory: async (_channel, options) => history.filter(message => !options.after || BigInt(message.id) > BigInt(options.after)),
+    providers: { claude: { async dispatch(message) { dispatched.push(message.id); return { status: 'submitted' }; } } },
+    recoveryOptions: {
+      ordinaryNativePreflight: async () => {
+        if (preflightFails()) throw new Error('connect ENOENT');
+        return proof;
+      }
+    }
+  });
+  t.after(() => gateway.stop());
+  const lines = [];
+  gateway.logger = line => lines.push(line);
+  gateway.historyPermission = () => ({ known: true, allowed: true });
+  assert.equal((await gateway.recoverTransport('endpoint probe')).ready, true);
+  gateway.started = true;
+  gateway.transportReady = true;
+  gateway.ready = true;
+  const content = 'held while the endpoint is away';
+  history.push({ id: '900301', channelId: f.binding.channelId, guildId: 'guild', content, author: { id: 'operator', bot: false }, channel });
+  assert.equal(f.state.acceptDiscordMessage({
+    id: '900301', guildId: 'guild', channelId: f.binding.channelId, authorId: 'operator', isBot: false, content
+  }).accepted, true);
+  return { f, gateway, dispatched, lines };
+}
+
+test('ordinary Claude endpoint still away holds the channel for its listener instead of a hand-off loop', async t => {
+  const { CLAUDE_ENDPOINT_UNAVAILABLE_PREFIX } = require('../../src/ordinary/constants');
+  let away = false;
+  const { f, gateway, dispatched } = await heldEndpointMessage(t, () => away);
+  const recoverTransport = gateway.recoverTransport;
+  const passes = [];
+  gateway.recoverTransport = async function (reason, ...rest) {
+    const result = await recoverTransport.call(this, reason, ...rest);
+    if (String(reason).startsWith('Claude endpoint unavailable')) passes.push(result);
+    return result;
+  };
+  away = true;
+  gateway.handleNativeUnavailable(f.state.getMessage('900301'), new Error('connect ENOENT'), { endpointUnavailable: true });
+  await waitFor(() => passes.length >= 2);
+  await sleep(50);
+  // The first pass fails on the endpoint and saves an endpoint watermark. The follow-up leaves that watermark to the
+  // listener, which reopens it when the endpoint attaches, so it reports no error and nothing retries while it is away.
+  assert.equal(Boolean(passes[0].error), true);
+  assert.equal(passes[1].error, undefined);
+  assert.deepEqual([...gateway.recoveryHandoff.keys()], []);
+  assert.equal(f.state.getBinding(f.binding.channelId).readiness, READINESS.UNAVAILABLE);
+  assert.equal(f.state.getIntakeWatermark(f.binding.channelId).detail.startsWith(CLAUDE_ENDPOINT_UNAVAILABLE_PREFIX), true);
+  assert.deepEqual(dispatched, []);
+});
+
+test('ordinary Claude endpoint recovery whose reconciliation fails after the endpoint returns is run again by the hand-off', async t => {
+  const { HANDOFF_INITIAL_DELAY_MS } = require('../../src/discord/recovery-handoff');
+  const { f, gateway, dispatched, lines } = await heldEndpointMessage(t);
+  const reconcilePending = gateway.reconcilePending;
+  let reconciliations = 0;
+  gateway.reconcilePending = function (...args) {
+    if (!reconciliations++) return Promise.reject(new Error('database is locked'));
+    return reconcilePending.apply(this, args);
+  };
+  gateway.handleNativeUnavailable(f.state.getMessage('900301'), new Error('connect ENOENT'), { endpointUnavailable: true });
+  await waitFor(() => lines.includes('Claude endpoint recovery failed: database is locked'));
+  assert.equal(f.state.getBinding(f.binding.channelId).readiness, READINESS.READY);
+  assert.deepEqual(dispatched, []);
+  // The hand-off's first rerun comes after its initial delay.
+  assert.equal(await until(() => dispatched.length > 0, HANDOFF_INITIAL_DELAY_MS * 5), true, lines.join('\n'));
+  assert.deepEqual(dispatched, ['900301']);
 });
 
 test('ordinary Claude Monitor leaves readiness promotion to Gateway and revokes it on stop', async t => {
