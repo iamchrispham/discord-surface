@@ -15,35 +15,53 @@ const gitBytes = (root, args) => execFileSync('git', args, { cwd: root, env: GIT
 const git = (root, args) => gitBytes(root, args).toString('utf8');
 // A binary is skipped by its name alone, so no byte inside a file, a NUL included, can take it out of the scan.
 const BINARY_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.woff', '.woff2', '.ttf', '.otf', '.zip', '.gz', '.tgz', '.tar']);
-const LOOKS_BINARY = ' (not valid UTF-8, so the file looks binary: if it is, add its extension to BINARY_EXTENSIONS in test/source-bidi-characters.test.js)';
+const NOT_UTF8 = 'is not valid UTF-8, so the scan cannot see its characters: if the file is binary, add its extension to BINARY_EXTENSIONS in test/source-bidi-characters.test.js, and if it is text, save it as UTF-8';
+
+// lstat on the file follows a symlinked folder above it, so each folder is checked on its own.
+function symlinkedFolder(root, relativePath) {
+  const folders = relativePath.split('/').slice(0, -1);
+  return folders.map((_, index) => folders.slice(0, index + 1).join('/'))
+    .find(folder => fs.lstatSync(path.join(root, folder), { throwIfNoEntry: false })?.isSymbolicLink());
+}
 
 // Reads only the files git tracks under root, so an untracked file is never read and a tracked symlink is skipped, not followed.
 function rawBidiLines(root, listFiles = args => gitBytes(root, args)) {
   const found = [];
   const unreadable = [];
+  const listed = new Set();
+  const readAs = new Map();
   let scanned = 0;
   const deleted = new Set(listFiles(['ls-files', '--deleted', '-z']).toString('latin1').split('\0'));
   for (const row of listFiles(['ls-files', '--stage', '-z']).toString('latin1').split('\0').filter(Boolean)) {
     const name = row.slice(row.indexOf('\t') + 1);
+    // git lists an unmerged path once per merge stage.
+    if (listed.has(name)) continue;
+    listed.add(name);
     const nameBytes = Buffer.from(name, 'latin1');
     const relativePath = nameBytes.toString('utf8');
     if (!isUtf8(nameBytes)) { unreadable.push(`${relativePath} has a name that is not valid UTF-8, so the scan cannot find it on disk`); continue; }
     if (row.startsWith('160000 ')) { unreadable.push(`${relativePath} is a submodule, and the scan does not read the files inside it`); continue; }
     // Safe to skip: the working tree holds no bytes of a deleted file, and any checkout that restores it scans it.
     if (deleted.has(name)) continue;
+    const linkedFolder = symlinkedFolder(root, relativePath);
+    if (linkedFolder) { unreadable.push(`${relativePath} is under ${linkedFolder}, which is a symlink on disk, so the scan does not read it`); continue; }
     const file = path.join(root, relativePath);
-    const entry = fs.lstatSync(file, { throwIfNoEntry: false });
-    if (entry?.isSymbolicLink()) continue;
+    const entry = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+    if (entry?.isSymbolicLink() && row.startsWith('120000 ')) continue;
     if (!entry?.isFile()) { unreadable.push(`${relativePath} is tracked but is not a file on disk`); continue; }
     if (BINARY_EXTENSIONS.has(path.extname(relativePath).toLowerCase())) continue;
+    // A disk that ignores case or Unicode form, or a hard link, gives two tracked names one file, so one name's bytes are not on disk.
+    const twin = readAs.get(`${entry.dev}:${entry.ino}`);
+    if (twin) { unreadable.push(`${relativePath} and ${twin} are one file on disk, so the scan cannot read both`); continue; }
+    readAs.set(`${entry.dev}:${entry.ino}`, relativePath);
     scanned += 1;
     const bytes = fs.readFileSync(file);
-    const advice = isUtf8(bytes) ? '' : LOOKS_BINARY;
+    if (!isUtf8(bytes)) { unreadable.push(`${relativePath} ${NOT_UTF8}`); continue; }
     bytes.toString('utf8').split('\n').forEach((line, index) => {
       const characters = line.match(BIDI_CONTROL);
       if (!characters) return;
       const codePoints = characters.map(character => `U+${character.codePointAt(0).toString(16).toUpperCase()}`);
-      found.push(`${relativePath}:${index + 1} ${codePoints.join(' ')}${advice}`);
+      found.push(`${relativePath}:${index + 1} ${codePoints.join(' ')}`);
     });
   }
   assert.deepEqual(unreadable, [], 'git tracks entries the scan cannot read');
@@ -52,7 +70,7 @@ function rawBidiLines(root, listFiles = args => gitBytes(root, args)) {
 }
 
 function assertNoRawBidi(root) {
-  assert.deepEqual(rawBidiLines(root), [], 'write these as \\u escapes, unless a line says its file looks binary');
+  assert.deepEqual(rawBidiLines(root), [], 'write these as \\u escapes');
 }
 
 function scratchFolder(t, files) {
@@ -164,12 +182,65 @@ test('a file git reports deleted is skipped, and a tracked path that is missing 
   });
 });
 
-test('a reported file that is not valid UTF-8 is marked as looking binary, and every one of its lines is still reported', t => {
-  const blob = Buffer.concat([Buffer.from([0xff, 0xfe, 0x0a]), Buffer.from(`x${OVERRIDE}\n\ny${ISOLATE}\n`)]);
-  const root = trackedFixture(t, { 'README.md': `see ${OVERRIDE}here\n`, 'docs/blob.bin': blob });
-  assert.match(LOOKS_BINARY, /looks binary: .* BINARY_EXTENSIONS in test\/source-bidi-characters\.test\.js/);
-  assert.throws(() => assertNoRawBidi(root), {
-    message: /^write these as \\u escapes/,
-    actual: ['README.md:1 U+202E', `docs/blob.bin:2 U+202E${LOOKS_BINARY}`, `docs/blob.bin:4 U+2066${LOOKS_BINARY}`]
+test('a tracked file that is not valid UTF-8 fails the check by name, so a UTF-16 file cannot hide a control character', t => {
+  const utf16 = Buffer.from(`const a = '${OVERRIDE}';\n`, 'utf16le');
+  const wide = trackedFixture(t, {
+    'README.md': '# Title\n',
+    'src/wide-be.ts': Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from(utf16).swap16()]),
+    'src/wide-le.ts': Buffer.concat([Buffer.from([0xff, 0xfe]), utf16])
   });
+  assert.throws(() => rawBidiLines(wide), { actual: [`src/wide-be.ts ${NOT_UTF8}`, `src/wide-le.ts ${NOT_UTF8}`] });
+  assert.match(NOT_UTF8, /binary, add its extension to BINARY_EXTENSIONS in test\/source-bidi-characters\.test\.js/);
+  const blob = Buffer.concat([Buffer.from([0xff, 0xfe, 0x0a]), Buffer.from(`x${OVERRIDE}\n\ny${ISOLATE}\n`)]);
+  const binary = trackedFixture(t, { 'README.md': `see ${OVERRIDE}here\n`, 'docs/blob.bin': blob });
+  assert.throws(() => assertNoRawBidi(binary), { actual: [`docs/blob.bin ${NOT_UTF8}`] });
+  const marked = trackedFixture(t, { 'src/bom.ts': Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(`const a = '${OVERRIDE}';\n`)]) });
+  assert.deepEqual(rawBidiLines(marked), ['src/bom.ts:1 U+202E']);
+});
+
+test('two tracked names that are one file on disk fail the check by name', t => {
+  const root = trackedFixture(t, { 'README.md': '# Title\n', 'docs/a.md': '# A\n', 'docs/café.md': '# Cafe\n' });
+  fs.writeFileSync(path.join(root, 'hidden'), `see ${OVERRIDE}here\n`);
+  const hidden = git(root, ['hash-object', '-w', 'hidden']).trim();
+  fs.rmSync(path.join(root, 'hidden'));
+  fs.linkSync(path.join(root, 'docs', 'a.md'), path.join(root, 'docs', 'b.md'));
+  for (const twin of ['README.MD', 'docs/b.md', 'docs/café.md']) {
+    git(root, ['-c', 'core.precomposeunicode=false', 'update-index', '--add', '--cacheinfo', `100644,${hidden},${twin}`]);
+  }
+  // A disk that keeps case and Unicode form apart holds no file for those twins, so git reports them deleted and the hard link is the only twin.
+  const folds = twin => fs.existsSync(path.join(root, twin));
+  assert.throws(() => rawBidiLines(root), {
+    actual: [
+      ...(folds('README.MD') ? ['README.md and README.MD are one file on disk, so the scan cannot read both'] : []),
+      'docs/b.md and docs/a.md are one file on disk, so the scan cannot read both',
+      ...(folds('docs/café.md') ? ['docs/café.md and docs/café.md are one file on disk, so the scan cannot read both'] : [])
+    ]
+  });
+});
+
+test('an unmerged path is read once, not once per merge stage', t => {
+  const root = trackedFixture(t, { 'README.md': '# Title\n', 'src/merge.ts': `const m = '${OVERRIDE}';\n` });
+  const blob = git(root, ['rev-parse', ':src/merge.ts']).trim();
+  const stages = [`0 ${'0'.repeat(40)}\tsrc/merge.ts`, ...[1, 2, 3].map(stage => `100644 ${blob} ${stage}\tsrc/merge.ts`)];
+  execFileSync('git', ['update-index', '--index-info'], { cwd: root, env: GIT_ENVIRONMENT, input: stages.join('\n') + '\n' });
+  assert.equal(git(root, ['ls-files', '--stage', 'src/merge.ts']).trim().split('\n').length, 3);
+  assert.deepEqual(rawBidiLines(root), ['src/merge.ts:1 U+202E']);
+});
+
+test('a tracked file under a folder that is a symlink on disk fails the check by name and is not read through the link', t => {
+  const outside = scratchFolder(t, { 'a.ts': `const a = '${OVERRIDE}';\n` });
+  fs.chmodSync(path.join(outside, 'a.ts'), 0o000);
+  const root = trackedFixture(t, { 'README.md': '# Title\n', 'src/nested/a.ts': '1;\n' });
+  fs.rmSync(path.join(root, 'src', 'nested'), { recursive: true });
+  fs.symlinkSync(outside, path.join(root, 'src', 'nested'));
+  assert.throws(() => rawBidiLines(root), {
+    actual: ['src/nested/a.ts is under src/nested, which is a symlink on disk, so the scan does not read it']
+  });
+});
+
+test('a tracked file replaced on disk by a symlink fails the check by name instead of being skipped', t => {
+  const root = trackedFixture(t, { 'README.md': '# Title\n', 'src/b.ts': `const b = '${OVERRIDE}';\n`, 'src/clean.ts': '1;\n' });
+  fs.rmSync(path.join(root, 'src', 'b.ts'));
+  fs.symlinkSync('clean.ts', path.join(root, 'src', 'b.ts'));
+  assert.throws(() => rawBidiLines(root), { actual: ['src/b.ts is tracked but is not a file on disk'] });
 });
