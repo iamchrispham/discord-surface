@@ -224,8 +224,9 @@ and sets the socket to 0600.
 The command verifies that identity and cannot select a different session.
 
 After binding, use the returned native ID and endpoint to start `claude-monitor` through that
-same session's native **Monitor** tool. A session already launched with Channels opt-in may use
-`claude-channel` instead. Run one listener per socket.
+same session's native **Monitor** tool. A session already launched with the [Channels
+flags](docs/runtime-reference.md#claude-channels-configuration) may use `claude-channel` instead.
+Run one listener per socket.
 
 [Claude attachment
 details](docs/runtime-reference.md#ordinary-claude-session-binding)

@@ -221,11 +221,12 @@ written but before Codex replies is uncertain. The provider observes only the ma
 JSONL file and does not select a task by name, newest activity, directory, or process ID. The
 runtime never adds approval bypass flags.
 
-Claude Channels require opt-in when the native Claude session launches. Start the channel server
-with the exact pre-bound UUID and short owner-only socket path, then pass that command in the
-MCP configuration used to launch the native session. The Claude process must be started with its
-Channels flag and the normal permission mode chosen by the operator. EOF or transport close
-stops the HTTP server, socket, MCP transport, and local state handle.
+### Claude Channels configuration
+
+Claude Channels require opt-in when the native Claude session launches. `claude-channel` is a
+channel server: it declares Claude Code's `claude/channel` capability, and Claude Code starts it
+from the MCP configuration passed at launch. Put the channel server command, with the exact
+pre-bound UUID and short owner-only socket path, in an MCP configuration file:
 
 ```json
 {
@@ -247,10 +248,53 @@ stops the HTTP server, socket, MCP transport, and local state handle.
 }
 ```
 
+The key under `mcpServers`, `discord-surface` here, is the server name the launch flags use. A
+Claude launch needs both of these flags to load the channel server:
+
+- `--mcp-config FILE` loads the configuration file above.
+- `--dangerously-load-development-channels server:discord-surface` makes Claude Code load that
+  configured server as a channel although it is not on Claude Code's approved channel allowlist,
+  after a confirmation dialog at startup.
+
+Keep the normal permission mode chosen by the operator. Claude Code 2.1.336 has both flags, and
+its `--help` lists `--mcp-config` but not the development channels flag. EOF or transport close
+stops the HTTP server, socket, MCP transport, and local state handle.
+
 The channel process forwards events only after checking its exact native UUID, binding endpoint,
 and generation. Its `reply` tool requires the inbound Discord message ID and generation. It
 persists reply custody before acknowledging the MCP tool call. A Claude session without
 launch-time channel opt-in is not attached or resumed by this adapter.
+
+To resume a bound Claude session with Channels on a host without the
+[launcher](#resume-a-bound-claude-session):
+
+1. Read the binding from `status`:
+
+   ```sh
+   node /absolute/path/to/discord-surface/src/cli.js status --state-dir "$HOME/.config/discord-surface"
+   ```
+
+   Check that `gateway.state` is `running`. In `bindings`, find the entry with
+   `"provider": "claude"`, `"active": true` and the `channelId` of the session's Discord channel.
+   Its `nativeId` is the session UUID, `CLAUDE_SESSION_UUID` below, and its `endpoint` is the
+   socket path.
+2. Write the configuration above to a file in a directory you own, such as
+   `/absolute/path/to/discord-surface-channel.json`. Use your state directory, that `nativeId`,
+   that `endpoint`, and the `node` and absolute `src/cli.js` path of the installed release the
+   Gateway runs. `ps -o args= -p GATEWAY_PID`, with `gateway.pid` from step 1, shows how the
+   Gateway was started.
+3. If the session is already open, do not resume it again. Use that session and start its
+   native Monitor only when its bound socket has no listener.
+4. From an interactive terminal, resume the session with both flags:
+
+   ```sh
+   claude --resume "$CLAUDE_SESSION_UUID" \
+     --mcp-config /absolute/path/to/discord-surface-channel.json \
+     --dangerously-load-development-channels server:discord-surface
+   ```
+
+5. Accept the development channels confirmation. Send a fresh Discord message to the bound
+   channel and confirm a visible reply from the resumed session.
 
 A running Claude session may opt into the same transport through its native `Monitor` tool
 without a session restart. Start this blocking command from `Monitor` with the exact bound UUID
@@ -398,6 +442,9 @@ node /absolute/path/to/discord-surface/src/cli.js claude-channel \
   --socket BINDING_ENDPOINT
 ```
 
+Claude Code starts this command from the MCP configuration and launch flags in
+[Claude Channels configuration](#claude-channels-configuration).
+
 It carries the same ordinary-binding lifecycle as the Monitor, against the same identity checks
 on native UUID, workspace, endpoint, and generation: on startup it reconciles an intake left
 unavailable by a Claude endpoint failure and requests a Gateway wake, and when it stops it marks
@@ -473,11 +520,11 @@ looking up the bound endpoint by UUID. `--with-discord NAME` selects the socket
 UUID bound to that socket. `claude --with-discord NAME resume` resumes the session bound to
 NAME, while a named launch with no resume target starts a fresh session.
 
-On hosts without the launcher, use the Channels configuration under
-[Gateway and courier routes](#gateway-and-courier-routes) or start the Monitor inside the
-running bound session. With the launcher loaded, prefix the resume command with
-`CLAUDE_WITH_DISCORD_DRYRUN=1` to inspect its launch arguments without starting Claude or
-writing the channel configuration.
+On hosts without the launcher, follow the resume steps under
+[Claude Channels configuration](#claude-channels-configuration), which name both launch flags, or
+start the Monitor inside the running bound session. With the launcher loaded, prefix the resume
+command with `CLAUDE_WITH_DISCORD_DRYRUN=1` to inspect its launch arguments without starting
+Claude or writing the channel configuration.
 
 ### Explicit live board refresh
 
