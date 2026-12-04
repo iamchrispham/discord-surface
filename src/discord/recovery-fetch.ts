@@ -41,8 +41,12 @@ function nonErrorFailureDetail(value: unknown): string {
 // Keeps the string message an error-like object carries, as canonical command failures do, so that message can
 // carry a retry marker: a recorded detail that could be read back as one comes from classifyRecoveryFailure.
 export function caughtError(value: unknown): Error {
-  if (value instanceof Error) return value;
-  const message = (value as { message?: unknown } | null | undefined)?.message;
+  let message: unknown;
+  // A message getter or a revoked Proxy can throw here; that value then reads as its type, never as a retry marker.
+  try {
+    if (value instanceof Error) return value;
+    message = (value as { message?: unknown } | null | undefined)?.message;
+  } catch {}
   return new Error(typeof message === 'string' ? message : `Non-Error value thrown: ${describeNonError(value)}`, { cause: value });
 }
 

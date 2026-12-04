@@ -216,13 +216,18 @@ function eventToInput(message) {
   };
 }
 
+// A caught value whose getter throws says nothing about delivery, so it reads as unknown.
 function classifyReplyError(error) {
-  if (error?.outcome) return error.outcome;
-  if (/authorization|stale|custody|generation/i.test(error?.message || '')) return 'failed';
-  if ([400, 401, 403, 404, 413].includes(error?.status) || error?.code === 50013) return 'failed';
-  if (error?.status >= 500 || error?.potentiallyDelivered || error?.wrote || error?.name === 'TypeError') return 'unknown';
-  if (['ECONNRESET', 'ETIMEDOUT', 'ECONNREFUSED', 'EPIPE', 'UND_ERR_CONNECT_TIMEOUT'].includes(error?.code)) return 'unknown';
-  return 'unknown';
+  try {
+    if (error?.outcome) return error.outcome;
+    if (/authorization|stale|custody|generation/i.test(error?.message || '')) return 'failed';
+    if ([400, 401, 403, 404, 413].includes(error?.status) || error?.code === 50013) return 'failed';
+    if (error?.status >= 500 || error?.potentiallyDelivered || error?.wrote || error?.name === 'TypeError') return 'unknown';
+    if (['ECONNRESET', 'ETIMEDOUT', 'ECONNREFUSED', 'EPIPE', 'UND_ERR_CONNECT_TIMEOUT'].includes(error?.code)) return 'unknown';
+    return 'unknown';
+  } catch {
+    return 'unknown';
+  }
 }
 
 function createSurfaceConsumer(options) {
