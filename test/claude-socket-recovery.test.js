@@ -10,8 +10,14 @@ const {
   releaseQuietly, listenOn, closeListeningServer, requestOverSocket, waitForCondition,
   isCaseInsensitiveDirectory, orphan
 } = require('./claude-socket-recovery-fixture');
+const { CHILD_SELF_EXIT_MS, CHILD_KILL_MS, CHILD_TEST_TIMEOUT_MS } = require('./child-process-limits');
 
-test('abrupt listener expiry can re-arm the same Claude binding', { timeout: 8000 }, async t => {
+// The holder outlives its own slow start plus a contender that runs to the parent's full limit.
+const HOLDER_SELF_EXIT_MS = CHILD_SELF_EXIT_MS + CHILD_KILL_MS;
+// The release handshake after the contender gets a child's own deadline too.
+const HOLDER_TEST_TIMEOUT_MS = HOLDER_SELF_EXIT_MS + CHILD_SELF_EXIT_MS;
+
+test('abrupt listener expiry can re-arm the same Claude binding', { timeout: CHILD_TEST_TIMEOUT_MS }, async t => {
   const socket = socketPath(t, { cleanup: false });
   const { dir, db, state } = fixture();
   state.bind({ channelId: 'claude', guildId: 'guild-1', provider: 'claude', nativeId: CLAUDE_ID, workspace: dir, endpoint: socket, generation: 7 }, { intakeCutoff: '100' });
@@ -178,11 +184,11 @@ test('socket ownership follows the effective UID when real and effective IDs dif
   assert.doesNotThrow(() => assertSocketDirectory(socket));
 });
 
-test('live socket locks survive contenders with different timezones', { timeout: 8000 }, async t => {
+test('live socket locks survive contenders with different timezones', { timeout: HOLDER_TEST_TIMEOUT_MS }, async t => {
   const socket = socketPath(t);
   const modulePath = path.resolve(__dirname, '../src/claude/socket-ownership');
   const holder = spawn(process.execPath, ['-e', `
-    const deadline = setTimeout(() => process.exit(2), 7000);
+    const deadline = setTimeout(() => process.exit(2), ${HOLDER_SELF_EXIT_MS});
     deadline.unref();
     const fs = require('node:fs');
     const os = require('node:os');
@@ -206,7 +212,7 @@ test('live socket locks survive contenders with different timezones', { timeout:
   t.after(() => holder.kill('SIGKILL'));
   await once(holder.stdout, 'data');
   const contender = spawnSync(process.execPath, ['-e', `
-    const deadline = setTimeout(() => process.exit(2), 4000);
+    const deadline = setTimeout(() => process.exit(2), ${CHILD_SELF_EXIT_MS});
     deadline.unref();
     const fs = require('node:fs');
     const os = require('node:os');
@@ -222,7 +228,7 @@ test('live socket locks survive contenders with different timezones', { timeout:
   `, modulePath, socket, SUITE_HOME_ROOT, SUITE_SHARED_TEMP_ROOT], {
     env: { ...process.env, TZ: 'America/Los_Angeles' },
     encoding: 'utf8',
-    timeout: 5000
+    timeout: CHILD_KILL_MS
   });
   assert.equal(contender.status, 0, contender.stderr);
   assert.match(contender.stdout, /already in progress/);
@@ -230,7 +236,7 @@ test('live socket locks survive contenders with different timezones', { timeout:
   await once(holder, 'exit');
 });
 
-test('unreadable live owner markers preserve the preparation lock', { timeout: 8000 }, t => {
+test('unreadable live owner markers preserve the preparation lock', { timeout: CHILD_TEST_TIMEOUT_MS }, t => {
   if (process.getuid?.() === 0) return t.skip('requires non-root permissions');
   const socket = socketPath(t);
   assertSocketDirectory(socket);
@@ -244,7 +250,7 @@ test('unreadable live owner markers preserve the preparation lock', { timeout: 8
   try {
     fs.chmodSync(ownerPath, 0);
     const contender = spawnSync(process.execPath, ['-e', `
-      const deadline = setTimeout(() => process.exit(2), 4000);
+      const deadline = setTimeout(() => process.exit(2), ${CHILD_SELF_EXIT_MS});
       deadline.unref();
       const fs = require('node:fs');
       const os = require('node:os');
@@ -259,7 +265,7 @@ test('unreadable live owner markers preserve the preparation lock', { timeout: 8
       catch (error) { process.stdout.write(String(error.code || error)); }
     `, path.resolve(__dirname, '../src/claude/socket-ownership'), socket, SUITE_HOME_ROOT, SUITE_SHARED_TEMP_ROOT], {
       encoding: 'utf8',
-      timeout: 5000
+      timeout: CHILD_KILL_MS
     });
     assert.equal(contender.status, 0, contender.stderr);
     assert.match(contender.stdout, /EACCES/);

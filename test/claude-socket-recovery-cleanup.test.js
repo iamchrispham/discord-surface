@@ -10,6 +10,7 @@ const {
   releaseQuietly, listenOn, closeListeningServer, requestOverSocket, waitForCondition,
   isCaseInsensitiveDirectory, orphan
 } = require('./claude-socket-recovery-fixture');
+const { CHILD_TEST_TIMEOUT_MS } = require('./child-process-limits');
 
 test('qualification preserves unrelated accepted connections', { timeout: 6000 }, async t => {
   const socket = socketPath(t, { cleanup: false });
@@ -349,7 +350,7 @@ test('stop refuses a directory replacement without stranding it', { timeout: 800
   release();
 });
 
-test('quarantine refuses a FIFO replacement without moving it', { timeout: 8000 }, async t => {
+test('quarantine refuses a FIFO replacement without moving it', { timeout: CHILD_TEST_TIMEOUT_MS }, async t => {
   const socket = socketPath(t);
   await orphan(socket);
   const expected = socketOwnership.socketPathIdentity(socket);

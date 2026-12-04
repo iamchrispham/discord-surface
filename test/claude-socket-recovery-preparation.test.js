@@ -10,6 +10,7 @@ const {
   releaseQuietly, listenOn, closeListeningServer, requestOverSocket, waitForCondition,
   isCaseInsensitiveDirectory, orphan
 } = require('./claude-socket-recovery-fixture');
+const { CHILD_TEST_TIMEOUT_MS } = require('./child-process-limits');
 
 test('preparation refuses a live socket without deleting it', async t => {
   const socket = socketPath(t);
@@ -77,7 +78,7 @@ test('preparation preserves regular files and symlinks', async t => {
   assert.equal(fs.lstatSync(link).isSymbolicLink(), true);
 });
 
-test('concurrent re-arms retain exactly one listener', { timeout: 8000 }, async t => {
+test('concurrent re-arms retain exactly one listener', { timeout: CHILD_TEST_TIMEOUT_MS }, async t => {
   const socket = socketPath(t, { cleanup: false });
   await orphan(socket);
   const { dir, state } = fixture();
@@ -97,7 +98,7 @@ test('concurrent re-arms retain exactly one listener', { timeout: 8000 }, async 
   assert.equal(fs.lstatSync(socket).isSocket(), true);
 });
 
-test('socket replaced during refusal probe is preserved', { timeout: 8000 }, async t => {
+test('socket replaced during refusal probe is preserved', { timeout: CHILD_TEST_TIMEOUT_MS }, async t => {
   const socket = socketPath(t);
   await orphan(socket);
   const { EventEmitter } = require('node:events');
@@ -115,7 +116,7 @@ test('socket replaced during refusal probe is preserved', { timeout: 8000 }, asy
   assert.equal(fs.readFileSync(socket, 'utf8'), 'replacement');
 });
 
-test('replacement socket during refusal probe is preserved', { timeout: 8000 }, async t => {
+test('replacement socket during refusal probe is preserved', { timeout: CHILD_TEST_TIMEOUT_MS }, async t => {
   const socket = socketPath(t, { cleanup: false });
   await orphan(socket);
 
@@ -167,7 +168,7 @@ test('replacement socket during refusal probe is preserved', { timeout: 8000 }, 
   });
 });
 
-test('foreign socket owner is refused before probing', { timeout: 8000 }, async t => {
+test('foreign socket owner is refused before probing', { timeout: CHILD_TEST_TIMEOUT_MS }, async t => {
   const socket = socketPath(t);
   await orphan(socket);
   const originalLstat = fs.lstatSync;
@@ -216,7 +217,7 @@ test('foreign socket owner is refused before probing', { timeout: 8000 }, async 
   assert.equal(after.isSocket(), true, 'foreign refusal must preserve the socket path');
 });
 
-test('inconclusive socket probe error preserves custody', { timeout: 8000 }, async t => {
+test('inconclusive socket probe error preserves custody', { timeout: CHILD_TEST_TIMEOUT_MS }, async t => {
   const socket = socketPath(t);
   await orphan(socket);
   const originalLstat = fs.lstatSync;
@@ -249,7 +250,7 @@ test('inconclusive socket probe error preserves custody', { timeout: 8000 }, asy
   assert.equal(fs.existsSync(socket), false, 'the conclusive refusal may remove the owned stale socket');
 });
 
-test('socket probe timeout preserves custody after late refusal', { timeout: 8000 }, async t => {
+test('socket probe timeout preserves custody after late refusal', { timeout: CHILD_TEST_TIMEOUT_MS }, async t => {
   const socket = socketPath(t);
   await orphan(socket);
   const originalLstat = fs.lstatSync;
@@ -291,7 +292,7 @@ test('socket probe timeout preserves custody after late refusal', { timeout: 800
   assert.doesNotThrow(() => release());
 });
 
-test('stop during orphan probe prevents subsequent listener startup', { timeout: 8000 }, async t => {
+test('stop during orphan probe prevents subsequent listener startup', { timeout: CHILD_TEST_TIMEOUT_MS }, async t => {
   const socket = socketPath(t);
   await orphan(socket);
   const probes = [];
