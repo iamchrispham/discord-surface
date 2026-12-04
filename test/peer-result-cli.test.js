@@ -153,8 +153,11 @@ function createNetworkTrap(f) {
       };
     }
     const processSpawn = processWrap.Process.prototype.spawn;
-    processWrap.Process.prototype.spawn = function(options) {
-      return processSpawn.call(this, addNetworkTrap(options));
+    processWrap.Process.prototype.spawn = function(...args) {
+      // From Node 24.19 and 26.4 this binding takes (file, args, cwd, envPairs, ...) positionally; earlier Node passes one options object.
+      if (typeof args[0] === 'string') args[3] = addNetworkTrap({ envPairs: args[3] }).envPairs;
+      else args[0] = addNetworkTrap(args[0]);
+      return processSpawn.apply(this, args);
     };
     const spawnSyncBinding = process.binding('spawn_sync');
     const spawnSync = spawnSyncBinding.spawn;
