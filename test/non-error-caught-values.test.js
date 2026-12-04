@@ -7,10 +7,11 @@ const path = require('node:path');
 const ts = require('typescript');
 
 const { fixture: intakeFixture } = require('./helpers/intake-recovery-fixture');
-const { fixture: threadFixture } = require('./issue-thread-fixture');
+const { fixture: threadFixture, NATIVE } = require('./issue-thread-fixture');
 const { fixture: codexFixture, ordinary } = require('./ordinary-codex-fixture');
 const { DiscordGateway } = require('../src/discord');
-const { READINESS } = require('../src/state');
+const { MESSAGE_STATES, READINESS } = require('../src/state');
+const { recordNativeAcknowledgment } = require('../src/acknowledgment');
 const { fetchDiscordChannel, sendDiscordMessage } = require('../src/discord/http-transport');
 const {
   RECOVERY_DNS_MARKER_PREFIX,
@@ -19,11 +20,15 @@ const {
   isRetryableFetchBoundary
 } = require('../src/discord/recovery-fetch');
 
+const UNREADABLE_LABEL = 'an object whose message getter throws';
+const unreadableMessage = () => ({ get message() { throw new Error('message getter refused'); } });
+
 // Fresh per test, since code under test may write properties onto the rejected value.
 const NON_ERRORS = [
   { label: 'undefined', make: () => undefined },
   { label: 'a string', make: () => 'lookup refused' },
-  { label: 'an object with no prototype', make: () => Object.create(null) }
+  { label: 'an object with no prototype', make: () => Object.create(null) },
+  { label: UNREADABLE_LABEL, make: unreadableMessage }
 ];
 
 const FALSY = [
@@ -32,6 +37,12 @@ const FALSY = [
   { label: '0', value: 0 },
   { label: 'an empty string', value: '' }
 ];
+
+function revokedProxy() {
+  const { proxy, revoke } = Proxy.revocable({}, {});
+  revoke();
+  return proxy;
+}
 
 async function until(condition, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
@@ -80,7 +91,7 @@ test('caughtError keeps an Error, keeps a string message, and never turns any ot
   assert.equal(caughtError(canonical).message, 'canonical failure');
   assert.equal(caughtError(canonical).cause, canonical);
   for (const value of [undefined, null, 0, '', `${RECOVERY_DNS_MARKER_PREFIX}getaddrinfo ENOTFOUND discord.com`,
-    Object.create(null), { message: 42 }, Symbol('caught')]) {
+    Object.create(null), { message: 42 }, Symbol('caught'), unreadableMessage(), revokedProxy()]) {
     const converted = caughtError(value);
     assert.ok(converted instanceof Error);
     assert.equal(converted.cause, value);
@@ -121,6 +132,43 @@ test('a reply send rejected with any value keeps the rejection and its outcome',
     assert.ok(error instanceof Error);
     assert.equal(error.cause, value);
   }));
+
+async function parentReplyReady(f, id) {
+  const binding = f.state.getBinding(f.parent.id);
+  f.state.acceptDiscordMessage({ ...f.message(id, f.parent), authorId: 'operator', isBot: false, attachments: [] }, { expectedBinding: binding });
+  f.state.claimDispatch(id);
+  f.state.markSubmitted(id);
+  recordNativeAcknowledgment(f.state, { provider: 'codex', messageId: id, nativeId: NATIVE, generation: binding.generation });
+  f.state.recordNativeReply({ provider: 'codex', messageId: id, nativeId: NATIVE, generation: binding.generation, text: 'answer' });
+  await f.gateway.prepareReply(id);
+  return f.state.getMessage(id);
+}
+
+test('a reply channel lookup rejected with any value marks the reply failed and returns an Error', { timeout: 15_000 }, t =>
+  eachValue(t, NON_ERRORS, async (subtest, value) => {
+    const f = threadFixture(subtest);
+    const stored = await parentReplyReady(f, '101');
+    assert.equal(stored.state, MESSAGE_STATES.REPLY_READY);
+    rejectLookup(f, f.parent.id, value);
+    const result = await f.gateway.consumer.deliverReply(stored, { status: stored.state, message: stored });
+    assert.equal(f.state.getMessage('101').state, MESSAGE_STATES.REPLY_FAILED);
+    assert.equal(result.message.state, MESSAGE_STATES.REPLY_FAILED);
+    assert.ok(result.error instanceof Error);
+    assert.equal(result.error.cause, value);
+    assert.equal(result.error.outcome, 'not_sent');
+    assert.deepEqual(f.sends, []);
+  }));
+
+test('a reply channel lookup rejected with an Error records what it recorded before', { timeout: 15_000 }, async t => {
+  const f = threadFixture(t);
+  const stored = await parentReplyReady(f, '101');
+  const lookupError = new Error('lookup refused');
+  rejectLookup(f, f.parent.id, lookupError);
+  const result = await f.gateway.consumer.deliverReply(stored, { status: stored.state, message: stored });
+  assert.equal(result.error, lookupError);
+  assert.equal(Object.hasOwn(lookupError, 'outcome'), false);
+  assert.equal(f.state.getMessage('101').state, MESSAGE_STATES.REPLY_UNKNOWN);
+});
 
 test('a parent channel lookup rejected with any value records the parent unavailable and reports the failure', { timeout: 15_000 }, t =>
   eachValue(t, [...NON_ERRORS, { label: 'an object whose message is a number', make: () => ({ message: 42 }) }], async (subtest, value) => {
@@ -172,7 +220,7 @@ test('a recovery pass that throws a falsy value reports an error', { timeout: 10
   }
 });
 
-for (const { label, value } of FALSY) {
+for (const { label, value } of [...FALSY, { label: UNREADABLE_LABEL, value: unreadableMessage() }]) {
   test(`a startup pass that throws ${label} is handed off and the held message is dispatched after the rerun`, { timeout: 30_000 }, async t => {
     const f = intakeFixture(t);
     const lines = [];
@@ -232,6 +280,9 @@ test('Discord HTTP requests rejected with any value reject with an Error that ke
   }));
 
 const SOURCE_ROOT = path.join(__dirname, '..');
+// Limits: a caught value handed to another function is not followed into it, and a `?.` read is not flagged, which is
+// safe for undefined and null but not for a getter that throws. Only these entries are read, so not src/cli.js or src/state.js.
+const WALKED_SOURCES = ['src/discord.js', 'src/discord', 'src/cli', 'src/state'];
 const DIRECT_CONVERSIONS_ALLOWED = {
   // Read only after `error instanceof Error`.
   'src/discord.js: error.message': 1,
@@ -240,7 +291,23 @@ const DIRECT_CONVERSIONS_ALLOWED = {
   'src/discord/outbound-delivery.js: error.targetMessageId': 1,
   // Read only after typeof, `in` and instanceof checks.
   'src/discord/recovery-fetch.ts: error.status': 1,
-  'src/discord/recovery-fetch.ts: error.message': 1
+  'src/discord/recovery-fetch.ts: error.message': 1,
+  // Read only after `error instanceof BindingError`.
+  'src/state/agent-routing.ts: error.message': 1,
+  // Each try below calls only Node, SQLite and this repository's own code, which throw Error objects.
+  'src/cli/binding-commands.js: error.message': 1,
+  'src/cli/claude-listeners.js: error.message': 1,
+  'src/cli/gateway-process.js: error.code': 2,
+  'src/cli/ordinary-handoff.js: error.message': 1,
+  'src/cli/recovery-commands.js: error.code': 2,
+  'src/cli/recovery-commands.js: error.requestId': 1,
+  'src/cli/runtime-custody.js: error.code': 1,
+  'src/cli/runtime-lifecycle.js: error.code': 1,
+  'src/state/message-read.js: error.message': 2,
+  'src/state/native-reply-file.ts: (error as Error).message': 2,
+  'src/state/reply-lifecycle.js: error.message': 1,
+  'src/state/schema/indexes.js: error.message': 1,
+  'src/state/topic-publication.js: error.message': 1
 };
 
 function sourceFiles(entry) {
@@ -346,8 +413,8 @@ test('the caught-value inventory flags each direct conversion of a caught value'
   ]));
 });
 
-test('every catch in the Discord transport converts a caught value through caughtError or classifyRecoveryFailure', () => {
-  const files = [path.join(SOURCE_ROOT, 'src', 'discord.js'), ...sourceFiles(path.join(SOURCE_ROOT, 'src', 'discord'))];
+test('every catch in the walked sources converts a caught value through caughtError or classifyRecoveryFailure, or is listed', () => {
+  const files = WALKED_SOURCES.flatMap(entry => sourceFiles(path.join(SOURCE_ROOT, entry)));
   const found = files.flatMap(file => directConversions(path.relative(SOURCE_ROOT, file).split(path.sep).join('/'), fs.readFileSync(file, 'utf8')));
   assert.deepEqual(countBy(found), DIRECT_CONVERSIONS_ALLOWED);
 });
