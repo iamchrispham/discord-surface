@@ -163,6 +163,7 @@ export interface ClaudeChannelOptionsBase {
 export interface ClaudeStartupScheduler {
   schedule: (callback: () => void, delayMs: number) => unknown;
   cancel: (handle: unknown) => void;
+  now?: () => number;
 }
 
 export type ClaudeMcpInput<TProvidedMcp> =

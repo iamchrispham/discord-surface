@@ -406,8 +406,10 @@ binding changed between construction and start, it refuses instead of writing. N
 revokes readiness for a binding that is no longer the one it attached to, so a successor
 generation keeps its own readiness.
 
-Run one listener at a time. Both own the same socket, and the second to start fails on the
-socket the first already holds. A conductor listener is excluded from ordinary readiness
+Run one listener at a time. Both own the same socket. A second listener that starts while the
+first still holds it waits for the first to stop. It writes a line to stderr when the wait starts
+and once a minute after that, naming the first listener's process. After 5 minutes it fails on
+the socket the first still holds. A conductor listener is excluded from ordinary readiness
 reconciliation and stop-time readiness revocation, but attaching either Claude listener still
 requests the Gateway recovery wake for the matching binding. Conductor attach and stop do not
 change readiness.

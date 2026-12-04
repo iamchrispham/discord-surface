@@ -8,6 +8,10 @@ const { scheduleTimeout } = require('../../src/scheduled-callback') as {
 };
 
 export const STARTUP_RECHECK_DELAY_MS = 1000;
+// A clean stop finishes in seconds, so 5 minutes is far past any healthy stop and still short enough
+// that a session showing no messages learns why. Past it, lock acquisition refuses the live owner.
+export const INCUMBENT_WAIT_LIMIT_MS = 5 * 60_000;
+export const INCUMBENT_WAIT_LOG_INTERVAL_MS = 60_000;
 
 export type StartupRecoveryOptions = {
   socketPath: string;
@@ -16,6 +20,7 @@ export type StartupRecoveryOptions = {
   signal: AbortSignal;
   startupCancellation: Promise<never>;
   scheduler?: ClaudeStartupScheduler;
+  logger?: (message: string) => void;
 };
 
 export type IncumbentPin = {
@@ -156,6 +161,26 @@ export async function pinIncumbent(options: StartupRecoveryOptions): Promise<Inc
 }
 
 export async function waitForIncumbentVacancy(options: StartupRecoveryOptions, pin: IncumbentPin): Promise<void> {
+  const now = (): number => options.scheduler?.now?.() ?? performance.now();
+  const log = (message: string): void => { try { options.logger?.(message); } catch {} };
+  const incumbent = `the earlier listener (pid ${pin.lockOwner.owner.pid})`;
+  const startedAt = now();
+  let minutesLogged = 0;
+  log(`Claude channel is waiting for ${incumbent} to stop`);
+  const keepWaiting = async (): Promise<boolean> => {
+    const elapsed = now() - startedAt;
+    if (elapsed >= INCUMBENT_WAIT_LIMIT_MS) {
+      log(`Claude channel stopped waiting for ${incumbent} after ${INCUMBENT_WAIT_LIMIT_MS / 60_000} minutes`);
+      return false;
+    }
+    const minutes = Math.floor(elapsed / INCUMBENT_WAIT_LOG_INTERVAL_MS);
+    if (minutes > minutesLogged) {
+      minutesLogged = minutes;
+      log(`Claude channel is still waiting for ${incumbent} to stop after ${minutes} minute${minutes === 1 ? '' : 's'}`);
+    }
+    await waitForDelay(options);
+    return true;
+  };
   for (;;) {
     assertBinding(options);
     const socketIdentity = readSocketIdentity(options.socketPath);
@@ -164,7 +189,7 @@ export async function waitForIncumbentVacancy(options: StartupRecoveryOptions, p
       if (!lockOwner) return;
       if (!samePinnedLock(pin, lockOwner)) throw new Error('Claude channel incumbent lock was replaced during startup recovery');
       if (!socketOwnership.socketLockOwnerAlive(lockOwner.owner)) return;
-      await waitForDelay(options);
+      if (!await keepWaiting()) return;
       continue;
     }
     if (!pin.socketIdentity || !sameSocketIdentity(pin.socketIdentity, socketIdentity)) {
@@ -184,6 +209,6 @@ export async function waitForIncumbentVacancy(options: StartupRecoveryOptions, p
     if (listener && pin.listenerInstanceId && listener.listenerInstanceId !== pin.listenerInstanceId) {
       throw new Error('Claude channel incumbent listener was replaced during startup recovery');
     }
-    await waitForDelay(options);
+    if (!await keepWaiting()) return;
   }
 }
