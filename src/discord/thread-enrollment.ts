@@ -2,9 +2,9 @@ const discord = () => require('discord.js') as typeof import('discord.js');
 import { CODEX_VALIDATION_KINDS } from '../native-transcript';
 import {
   classifyRecoveryFailure,
+  failedThreadLookupState,
   isPreAdoptionRetryableThread,
   isRetryableIntakeBoundary,
-  isRetryableHttp503Boundary,
   recoveryFetch,
   refusesUnqualifiedBaseline,
   retryPendingBoundaryDetail
@@ -330,18 +330,13 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
         }
         return false;
       }
-      const classified = classifyRecoveryFailure(error);
-      const detail = classified.detail;
+      const { detail } = classifyRecoveryFailure(error);
       const currentEnrollment = gateway.state.getThreadEnrollment(enrollment.threadId);
       if (!currentEnrollment?.active || currentEnrollment.state === THREAD_STATES.GAP || currentEnrollment.state === THREAD_STATES.UNAVAILABLE || currentEnrollment.state === THREAD_STATES.READY) {
         return false;
       }
       ownedEnrollment = currentEnrollment;
-      const preAdoptionRetry = !currentEnrollment.adoptedAt &&
-        isRetryableHttp503Boundary(THREAD_STATES.UNAVAILABLE, detail);
-      let nextState: ThreadState = classified.state;
-      if (preAdoptionRetry) nextState = THREAD_STATES.PENDING;
-      boundary(nextState, detail, after);
+      boundary(failedThreadLookupState(currentEnrollment, detail), detail, after);
     }
     return false;
   }

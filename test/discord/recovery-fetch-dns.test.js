@@ -209,6 +209,70 @@ for (const kind of ['channel', 'history']) {
   });
 }
 
+function acceptChildMessage(f, id = '101') {
+  const message = { ...f.message(id, '2000'), authorId: 'operator', isBot: false, attachments: [] };
+  assert.equal(f.state.acceptDiscordMessage(message, { expectedBinding: f.state.getBinding('1000') }).accepted, true);
+}
+
+test('pre-adoption child outbound lookup DNS failure records the retryable unavailable state', { timeout: 5000 }, async t => {
+  const f = intakeFixture(t, { adoptThread: false });
+  acceptChildMessage(f);
+  f.fail({ id: '2000', kind: 'channel', error: dnsError() });
+
+  await assert.rejects(f.gateway.threadDeliveryMessage({ id: '101', channelId: '2000' }), error => {
+    assert.equal(error.outcome, 'not_sent');
+    assert.match(error.message, /^Discord DNS failure during recovery: /);
+    return true;
+  });
+  assert.equal(f.boundary('2000').state, 'unavailable');
+  assert.match(f.boundary('2000').detail, /^Discord DNS failure during recovery: /);
+  assert.equal(f.state.getMessage('101').state, 'accepted');
+
+  f.fail(null);
+  f.calls.length = 0;
+  await f.recover();
+  assert.ok(
+    f.calls.some(call => call.id === '2000' && call.kind === 'channel'),
+    'recovery skipped the fresh child lookup after the outbound DNS failure'
+  );
+  assert.doesNotMatch(f.boundary('2000').detail || '', /^Discord DNS failure during recovery: /);
+  assert.equal(f.state.getMessage('101').state, 'accepted');
+});
+
+for (const { name, failure, expected } of [
+  {
+    name: 'HTTP 503 lookup failure holds both sites pending',
+    failure: { status: 503 },
+    expected: { recovery: 'pending', outbound: 'pending' }
+  },
+  {
+    name: 'DNS lookup failure records unavailable at both sites',
+    failure: { error: dnsError() },
+    expected: { recovery: 'unavailable', outbound: 'unavailable' }
+  },
+  {
+    name: 'deadline lookup failure keeps the split #113 made and issue 320 E3 preserves: recovery unavailable, outbound pending',
+    failure: { error: Object.assign(new Error('lookup deadline'), { recoveryKind: CODEX_VALIDATION_KINDS.DEADLINE }) },
+    expected: { recovery: 'unavailable', outbound: 'pending' }
+  }
+]) {
+  test(`pre-adoption child ${name}`, { timeout: 5000 }, async t => {
+    const recovery = intakeFixture(t, { adoptThread: false });
+    recovery.fail({ id: '2000', kind: 'channel', ...failure });
+    await recovery.recover();
+
+    const outbound = intakeFixture(t, { adoptThread: false });
+    acceptChildMessage(outbound);
+    outbound.fail({ id: '2000', kind: 'channel', ...failure });
+    await assert.rejects(outbound.gateway.threadDeliveryMessage({ id: '101', channelId: '2000' }));
+
+    assert.deepEqual(
+      { recovery: recovery.boundary('2000').state, outbound: outbound.boundary('2000').state },
+      expected
+    );
+  });
+}
+
 test('outbound reply lookup holds custody on DNS failure and sends after later success', async t => {
   const f = threadFixture(t);
   f.ready();
