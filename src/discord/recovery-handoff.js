@@ -4,18 +4,45 @@ const { scheduleTimeout } = require('../scheduled-callback');
 
 const HANDOFF_INITIAL_DELAY_MS = 1000;
 const HANDOFF_MAX_DELAY_MS = 60_000;
+// Retries have no limit, so a repeated failure is logged once an hour, plus at most one change of its text an hour.
+const HANDOFF_FAILURE_LOG_INTERVAL_MS = 60 * 60_000;
+
+function describeDuration(ms) {
+  if (ms >= 3_600_000) return plural(Math.floor(ms / 3_600_000), 'hour');
+  if (ms >= 60_000) return plural(Math.floor(ms / 60_000), 'minute');
+  return plural(Math.floor(ms / 1000), 'second');
+}
+
+function plural(count, unit) {
+  return `${count} ${unit}${count === 1 ? '' : 's'}`;
+}
+
+// A caught value need not be an Error: its message getter can throw, and an object with no prototype has no toString.
+function failureText(error) {
+  try {
+    return String(error?.message ?? error);
+  } catch {
+    return 'a value that cannot be printed';
+  }
+}
 
 // A guarded failure no longer restarts the process, so durable work it leaves stranded is handed here instead of
 // waiting for a restart. Queued work runs again until it succeeds, on a delay that doubles to a one minute cap
 // while failures keep coming. Each key backs off on its own, so one failing key never holds back another.
 // Stopping drops the queue: the work is durable, and the next startup's recovery owns it.
 function createRecoveryHandoff({ logger, active = () => true, initialDelayMs = HANDOFF_INITIAL_DELAY_MS,
-  maxDelayMs = HANDOFF_MAX_DELAY_MS } = {}) {
+  maxDelayMs = HANDOFF_MAX_DELAY_MS, failureLogIntervalMs = HANDOFF_FAILURE_LOG_INTERVAL_MS } = {}) {
   const pending = new Map();
   const backoff = new Map();
+  // Ends when a run succeeds or stop clears it, not at the quiet minute, which can pass while a slow failing run is in flight.
+  const failing = new Map();
   const idleWaiters = [];
   let inFlight = 0;
   let generation = 0;
+
+  function log(line) {
+    try { logger?.(line); } catch {}
+  }
 
   function settleIdle() {
     if (pending.size || inFlight) return;
@@ -27,13 +54,44 @@ function createRecoveryHandoff({ logger, active = () => true, initialDelayMs = H
     for (const { timer } of pending.values()) clearTimeout(timer);
     pending.clear();
     backoff.clear();
+    failing.clear();
     settleIdle();
   }
 
+  // Logs a key's first failure, its first change of text in an interval, and one line an interval while it lasts.
+  function noteFailure(key, error) {
+    const message = failureText(error);
+    const now = Date.now();
+    const episode = failing.get(key);
+    if (!episode) {
+      failing.set(key, { since: now, failedRuns: 1, message, loggedAt: now, changedAt: -Infinity });
+      return log(`recovery hand-off for ${String(key)} failed: ${message}`);
+    }
+    episode.failedRuns += 1;
+    const intervalDue = now - episode.loggedAt >= failureLogIntervalMs;
+    const changeDue = message !== episode.message && now - episode.changedAt >= failureLogIntervalMs;
+    if (!intervalDue && !changeDue) return;
+    if (!intervalDue) episode.changedAt = now;
+    episode.message = message;
+    episode.loggedAt = now;
+    log(`recovery hand-off for ${String(key)} still failing after ${describeDuration(now - episode.since)}, ` +
+      `${plural(episode.failedRuns, 'failed run')}: ${message}`);
+  }
+
+  function recovered(key, from) {
+    const episode = failing.get(key);
+    // A run that queued its own key again handed its work back, so the key has not recovered.
+    if (!episode || from !== generation || pending.has(key)) return;
+    failing.delete(key);
+    log(`recovery hand-off for ${String(key)} recovered after ${describeDuration(Date.now() - episode.since)}, ` +
+      `${plural(episode.failedRuns, 'failed run')}`);
+  }
+
   function failed(key, task, error, from = generation) {
-    try { logger?.(`recovery hand-off for ${String(key)} failed: ${error?.message ?? error}`); } catch {}
     // Work that was running when stop began is the next startup's to recover, even after the Gateway starts again.
-    if (from === generation) retry(key, task);
+    if (from !== generation) return log(`recovery hand-off for ${String(key)} failed: ${failureText(error)}`);
+    noteFailure(key, error);
+    retry(key, task);
   }
 
   function run(key) {
@@ -48,18 +106,28 @@ function createRecoveryHandoff({ logger, active = () => true, initialDelayMs = H
       failed(key, task, error);
       return settleIdle();
     }
+    if (typeof result?.then !== 'function') {
+      recovered(key, generation);
+      return settleIdle();
+    }
     // Async work is not awaited, so one slow task cannot hold the rest of the queue.
-    if (typeof result?.then !== 'function') return settleIdle();
     const from = generation;
     inFlight += 1;
-    Promise.resolve(result).then(undefined, error => failed(key, task, error, from)).finally(() => {
+    Promise.resolve(result).then(() => recovered(key, from), error => failed(key, task, error, from)).finally(() => {
       inFlight -= 1;
       settleIdle();
     });
   }
 
-  function retry(key, task) {
-    if (!active() || pending.has(key)) return;
+  // A third argument is the failure that sent the work here, logged under the key's line rate. Its presence, not its
+  // value, marks a failure, because a caught value can be undefined.
+  function retry(key, task, ...failure) {
+    if (!active()) {
+      if (failure.length) log(`recovery hand-off for ${String(key)} failed: ${failureText(failure[0])}`);
+      return;
+    }
+    if (failure.length) noteFailure(key, failure[0]);
+    if (pending.has(key)) return;
     const now = Date.now();
     // A key's delay starts over only after a quiet minute, so work that fails again in a later callback still backs off.
     for (const [quietKey, quiet] of backoff) {
@@ -88,7 +156,7 @@ function createRecoveryHandoff({ logger, active = () => true, initialDelayMs = H
     return new Promise(resolve => idleWaiters.push(resolve));
   }
 
-  return { attempt, clear, idle, keys: () => [...backoff.keys()], retry };
+  return { attempt, clear, idle, retry };
 }
 
-module.exports = { HANDOFF_INITIAL_DELAY_MS, HANDOFF_MAX_DELAY_MS, createRecoveryHandoff };
+module.exports = { HANDOFF_FAILURE_LOG_INTERVAL_MS, HANDOFF_INITIAL_DELAY_MS, HANDOFF_MAX_DELAY_MS, createRecoveryHandoff };
