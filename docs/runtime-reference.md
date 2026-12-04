@@ -254,10 +254,19 @@ Claude launch needs both of these flags to load the channel server:
 - `--mcp-config FILE` loads the configuration file above.
 - `--dangerously-load-development-channels server:discord-surface` makes Claude Code load that
   configured server as a channel although it is not on Claude Code's approved channel allowlist,
-  after a confirmation dialog at startup.
+  after a confirmation dialog at startup. The CLI describes the flag as for local channel
+  development only.
+
+Claude Code's channels documentation sets two limits on this flag. Channels need Anthropic
+authentication through claude.ai or a Console API key, and are not available on Amazon Bedrock,
+Google Cloud's Agent Platform or Microsoft Foundry. When an organization's `channelsEnabled`
+setting blocks channels, it blocks this flag too: the MCP server still connects and its tools
+work, but no channel message arrives, and a startup warning asks for an admin to enable the
+setting.
 
 Keep the normal permission mode chosen by the operator. Claude Code 2.1.336 has both flags, and
-its `--help` lists `--mcp-config` but not the development channels flag. EOF or transport close
+its `--help` lists `--mcp-config` but not the development channels flag, which the channels
+documentation says stays out of `--help` during the research preview. EOF or transport close
 stops the HTTP server, socket, MCP transport, and local state handle.
 
 The channel process forwards events only after checking its exact native UUID, binding endpoint,
@@ -268,33 +277,44 @@ launch-time channel opt-in is not attached or resumed by this adapter.
 To resume a bound Claude session with Channels on a host without the
 [launcher](#resume-a-bound-claude-session):
 
-1. Read the binding from `status`:
+1. Confirm the Gateway is running, using the same `node` and `src/cli.js` it runs:
 
    ```sh
-   node /absolute/path/to/discord-surface/src/cli.js status --state-dir "$HOME/.config/discord-surface"
+   /absolute/path/to/node /absolute/path/to/discord-surface/src/cli.js status \
+     --state-dir "$HOME/.config/discord-surface"
    ```
 
-   Check that `gateway.state` is `running`. In `bindings`, find the entry with
-   `"provider": "claude"`, `"active": true` and the `channelId` of the session's Discord channel.
-   Its `nativeId` is the session UUID, `CLAUDE_SESSION_UUID` below, and its `endpoint` is the
-   socket path.
-2. Write the configuration above to a file in a directory you own, such as
-   `/absolute/path/to/discord-surface-channel.json`. Use your state directory, that `nativeId`,
-   that `endpoint`, and the `node` and absolute `src/cli.js` path of the installed release the
-   Gateway runs. `ps -o args= -p GATEWAY_PID`, with `gateway.pid` from step 1, shows how the
-   Gateway was started.
-3. If the session is already open, do not resume it again. Use that session and start its
+   `gateway.state` is `running` only when the `node`, `src/cli.js` and state directory that ran
+   `status` match the Gateway's own command. `unknown` with `reason` `pid-owner-mismatch` means
+   the process `gateway.pid` is alive but was started with a different command, for example
+   another `node` after an upgrade or another checkout. `ps -o command= -p GATEWAY_PID`, with
+   that `gateway.pid`, prints the Gateway's command: its first two words are the Gateway's
+   `node` and `src/cli.js`. Run `status` again with those two paths and check for `running`.
+   `stopped` or `stale` means no Gateway runs on this state directory: start it as shown under
+   [Gateway and courier routes](#gateway-and-courier-routes).
+2. In `bindings` from that `status` output, find the entry with `"provider": "claude"`,
+   `"active": true` and the `channelId` of the session's Discord channel. Its `nativeId` is the
+   session UUID, `CLAUDE_SESSION_UUID` below, its `endpoint` is the socket path, and its
+   `workspace` is the directory the session ran in.
+3. Write the configuration above to a file in a directory you own, such as
+   `/absolute/path/to/discord-surface-channel.json`. Use the Gateway's `node` as `command`, its
+   `src/cli.js` path, your state directory, that `nativeId` and that `endpoint`.
+4. If the session is already open, do not resume it again. Use that session and start its
    native Monitor only when its bound socket has no listener.
-4. From an interactive terminal, resume the session with both flags:
+5. From an interactive terminal in the binding's `workspace` directory, resume the session with
+   both flags. Claude Code stores sessions per project directory and looks for a session ID in
+   the current one first.
 
    ```sh
+   cd BINDING_WORKSPACE
    claude --resume "$CLAUDE_SESSION_UUID" \
      --mcp-config /absolute/path/to/discord-surface-channel.json \
      --dangerously-load-development-channels server:discord-surface
    ```
 
-5. Accept the development channels confirmation. Send a fresh Discord message to the bound
-   channel and confirm a visible reply from the resumed session.
+6. Accept the development channels confirmation. Send a fresh Discord message to the bound
+   channel and confirm a visible reply from the resumed session. If none arrives, read the
+   channels notice below Claude Code's startup banner and check the limits listed above.
 
 A running Claude session may opt into the same transport through its native `Monitor` tool
 without a session restart. Start this blocking command from `Monitor` with the exact bound UUID
@@ -314,8 +334,10 @@ node /absolute/path/to/discord-surface/src/cli.js claude-monitor \
 
 The Monitor process owns its listener lifetime. It ignores stdin EOF, stops on native
 cancellation or signal, and removes only its own socket. Reply files belong to the native owner
-and are never blanket-cleaned by the adapter. A second listener on the same socket is rejected.
-Monitor startup does not promote native execution readiness. Discord intake readiness and native
+and are never blanket-cleaned by the adapter. A second listener for the same binding waits for
+it to stop, as described under [Ordinary Claude session binding](#ordinary-claude-session-binding).
+A listener that finds the socket held by a listener for another binding or generation, or by a
+live owner that does not identify itself, is refused at startup. Monitor startup does not promote native execution readiness. Discord intake readiness and native
 execution status remain separate. A stopped or abruptly lost Monitor never causes submitted work
 to be sent again.
 
