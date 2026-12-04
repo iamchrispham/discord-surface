@@ -5694,17 +5694,18 @@ print(json.dumps({'faults': len(faults), 'identityFaults': len(identity_faults),
         assert.deepEqual(found, calls, 'new observation phase or callsite needs explicit review');
         assert.equal((source.match(/\bcollector\.begin\(/g) || []).length, 1, 'all observations use the bound owner');
         const h = harness({ source });
-        assert.deepEqual(JSON.parse(JSON.stringify(h.inspect('OBSERVATION_PHASE_BOUNDS'))), expected);
+        assert.deepEqual(JSON.parse(JSON.stringify(h.inspect('OBSERVATION_PHASE_BOUNDS'))), expected, 'new observation phase needs an explicit bound class');
         assert.equal(h.inspect('beginObservation("future-phase")'), null);
         assert.equal(h.inspect('beginObservation("SIGTERM")'), null, 'cleanup authority is unavailable before stop');
       };
       verify(watchdogSource);
-      assert.throws(() => verify(watchdogSource + "\nbeginObservation('future-phase');\n"), assert.AssertionError);
-      assert.throws(() => verify(watchdogSource + "\nbeginObservation('monitor');\n"), assert.AssertionError);
-      assert.throws(() => verify(watchdogSource + '\ncollector.begin(10000);\n'), assert.AssertionError);
+      const callsiteReview = { message: /^new observation phase or callsite needs explicit review\b/ };
+      assert.throws(() => verify(watchdogSource + "\nbeginObservation('future-phase');\n"), callsiteReview);
+      assert.throws(() => verify(watchdogSource + "\nbeginObservation('monitor');\n"), callsiteReview);
+      assert.throws(() => verify(watchdogSource + '\ncollector.begin(10000);\n'), { message: /^all observations use the bound owner\b/ });
       const extraPhase = watchdogSource.replace("monitor: 'work',", "future: 'cleanup', monitor: 'work',");
       assert.notEqual(extraPhase, watchdogSource);
-      assert.throws(() => verify(extraPhase), assert.AssertionError);
+      assert.throws(() => verify(extraPhase), { message: /^new observation phase needs an explicit bound class\b/ });
     });
     await t.test('C14 collector origins identify each existing failure branch', async () => {
       const cases = [
@@ -5834,12 +5835,12 @@ print(json.dumps({'faults': len(faults), 'identityFaults': len(identity_faults),
     });
     await t.test('C14 new collector producer sites require an explicit origin review', () => {
       const verify = source => {
-        assert.equal((source.match(/\bfailure\(/g) || []).length, 5);
-        assert.equal((source.match(/\bcancel\(/g) || []).length, 8);
+        assert.equal((source.match(/\bfailure\(/g) || []).length, 5, 'new failure producer needs an origin review');
+        assert.equal((source.match(/\bcancel\(/g) || []).length, 8, 'new cancel producer needs an origin review');
       };
       verify(collectorSource);
-      assert.throws(() => verify(collectorSource + "\nfailure(phase, 'ETIMEDOUT');\n"), assert.AssertionError);
-      assert.throws(() => verify(collectorSource + "\ncancel('ETIMEDOUT');\n"), assert.AssertionError);
+      assert.throws(() => verify(collectorSource + "\nfailure(phase, 'ETIMEDOUT');\n"), { message: /^new failure producer needs an origin review\b/ });
+      assert.throws(() => verify(collectorSource + "\ncancel('ETIMEDOUT');\n"), { message: /^new cancel producer needs an origin review\b/ });
     });
     await t.test('C12 the complete evidence inventory rejects new collectors and PID signals', () => {
       const watchdog = 'scripts/full-gate-watchdog.js';
@@ -5899,15 +5900,15 @@ print(json.dumps({'faults': len(faults), 'identityFaults': len(identity_faults),
       const append = (name, text) => ({ files: inventory.files, sources: { ...inventory.sources, [name]: inventory.sources[name] + text } });
       const sibling = 'scripts/full-gate/future-evidence.js';
       const mutants = [
-        append(collector, '\nprocess.kill(pid, signal);\n'),
-        append(body, '\nprocess.kill(pid, signal);\n'),
-        append(collector, '\nspawn("ps", []);\n'),
-        append(collector, '\nrequire("../future-evidence");\n'),
-        append(watchdog, '\nescapedDescendants.set(pid, subsequentIdentity);\n'),
-        { files: [...inventory.files, sibling], sources: { ...inventory.sources, [sibling]: 'process.kill(pid, signal);\nspawn("ps", []);\n' } }
+        [append(collector, '\nprocess.kill(pid, signal);\n'), /^direct PID signal bypass in scripts\/full-gate\/watchdog-collector\.js\b/],
+        [append(body, '\nprocess.kill(pid, signal);\n'), /^direct PID signal bypass in scripts\/full-gate\/body-runner\.js\b/],
+        [append(collector, '\nspawn("ps", []);\n'), /^second subprocess owner in scripts\/full-gate\/watchdog-collector\.js\b/],
+        [append(collector, '\nrequire("../future-evidence");\n'), /^unapproved import in scripts\/full-gate\/watchdog-collector\.js\b/],
+        [append(watchdog, '\nescapedDescendants.set(pid, subsequentIdentity);\n'), /^escaped identities may come only from their discovery sample\b/],
+        [{ files: [...inventory.files, sibling], sources: { ...inventory.sources, [sibling]: 'process.kill(pid, signal);\nspawn("ps", []);\n' } }, /^new evidence module needs explicit review\b/]
       ];
       assert.equal(mutants.length, 6);
-      for (const mutant of mutants) assert.throws(() => assertEvidenceOwners(mutant), assert.AssertionError);
+      for (const [mutant, refusal] of mutants) assert.throws(() => assertEvidenceOwners(mutant), { message: refusal });
     });
   });
 }

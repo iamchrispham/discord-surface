@@ -179,8 +179,10 @@ test('readiness preserves empty configuration and output key order', () => {
         value: () => { globalReads++; return name === 'getConfig' ? {} : []; }
       });
     }
+    const getReadiness = SurfaceState.prototype.getReadiness;
+    assert.equal(typeof getReadiness, 'function');
     for (const receiver of [undefined, null]) {
-      assert.throws(() => SurfaceState.prototype.getReadiness.call(receiver), TypeError);
+      assert.throws(() => getReadiness.call(receiver), TypeError);
     }
     assert.equal(globalReads, 0);
   } finally {

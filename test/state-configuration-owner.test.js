@@ -32,7 +32,7 @@ test('configuration validates before any transaction write', () => {
     const original = state.transaction;
     state.transaction = function () { transactions++; return original.apply(this, arguments); };
     assert.throws(() => state.setConfig({ operatorId: 'operator' }), BindingError);
-    assert.throws(() => state.setConfig({ ...CONFIG, guildId: '' }), TypeError);
+    assert.throws(() => state.setConfig({ ...CONFIG, guildId: '' }), { name: 'TypeError', message: /^guildId must be a non-empty string\b/ });
     assert.equal(transactions, 0);
     assert.deepEqual(state.getConfig(), {});
     assert.equal(configuredReceipts(state), 0);
@@ -78,6 +78,7 @@ test('configuration facade preserves borrowed receiver and errors', () => {
 test('configuration factory preserves strict receivers', () => {
   const { createConfigurationHandlers } = require(path.join(process.cwd(), 'src/state/configuration'));
   const handlers = createConfigurationHandlers({ assertText() {}, BindingError });
+  for (const name of ['getConfig', 'requireConfig', 'setConfig']) assert.equal(typeof handlers[name], 'function', `${name}: handler missing`);
   assert.throws(() => handlers.getConfig.call(null), TypeError);
   const prior = Object.getOwnPropertyDescriptor(globalThis, 'getConfig');
   try {

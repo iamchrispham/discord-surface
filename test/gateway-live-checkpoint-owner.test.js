@@ -168,7 +168,7 @@ test('checkpoint facade preserves receiver, arguments and outcomes', async () =>
       value = Object.freeze({ result: name });
       await loaded.exports.DiscordGateway.prototype[name].apply(receiver, objectArgs);
       assert.equal(calls.length, 1);
-      objectArgs.forEach((argument, index) => assert.equal(calls[0].args[index], argument));
+      objectArgs.forEach((argument, index) => assert.equal(calls[0].args[index], argument, `argument ${index} must reach the owner by identity`));
     }
     for (const name of methods) {
       for (let position = 0; position < objectArgs.length; position++) {
@@ -177,7 +177,7 @@ test('checkpoint facade preserves receiver, arguments and outcomes', async () =>
         const needle = `liveCheckpointHandlers.${name}.apply(this, arguments)`;
         const mutant = originalText.replace(needle, `liveCheckpointHandlers.${name}.apply(this, [${clonedArguments}])`);
         assert.notEqual(mutant, originalText);
-        await assert.rejects(verifyArgumentIdentity(mutant, name), assert.AssertionError);
+        await assert.rejects(verifyArgumentIdentity(mutant, name), { message: new RegExp(`^argument ${position} must reach the owner by identity\\b`) });
       }
     }
   } finally {
