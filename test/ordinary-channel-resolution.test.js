@@ -41,7 +41,8 @@ test('narrows collection-like direct fetch results before channel access', async
     values: function* values() { yield channel('123', 'guild', 'ops'); }
   };
   await assert.rejects(
-    () => emitted.resolveDiscordChannel(guildWith(directCollection, []), '123', 'guild')
+    () => emitted.resolveDiscordChannel(guildWith(directCollection, []), '123', 'guild'),
+    /channel selection is unknown/
   );
 });
 

@@ -607,7 +607,8 @@ test('cancelled peer call starts no network or attempt', async t => {
   } });
   const controller = new AbortController();
   controller.abort();
-  await assert.rejects(peer.send({ peer: { channelId: '201' }, text: 'hello', dedupe_key: 'effect-cancelled' }, controller.signal));
+  await assert.rejects(peer.send({ peer: { channelId: '201' }, text: 'hello', dedupe_key: 'effect-cancelled' }, controller.signal),
+    error => error === controller.signal.reason);
   assert.equal(requests, 0);
   assert.equal(f.state.directPostRows('effect-cancelled').length, 0);
 });
@@ -736,7 +737,7 @@ test('abort while caller resolution is pending starts no network or attempt', { 
     clearTimeout(timer);
   }
   controller.abort();
-  await assert.rejects(sending);
+  await assert.rejects(sending, error => error === controller.signal.reason);
   assert.equal(fetches, 0);
   assert.equal(directPostRows(f.state, 'effect-abort-pending').attempts.length, 0);
   assert.equal(directPostRows(f.state, 'effect-abort-pending').outcomes.length, 0);

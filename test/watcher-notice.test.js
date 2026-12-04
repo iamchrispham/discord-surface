@@ -604,7 +604,7 @@ test('watcher retry refuses a stored result when the arm is revoked during the c
       const pending = send();
       f.state.setConfig({ operatorId: 'another-operator' });
       const packet = rows.find(row => row.kind === 'direct-post-attempt').detail.watcherNotice;
-      assert.throws(() => f.state.authorizeWatcherNoticeSend(packet));
+      assert.throws(() => f.state.authorizeWatcherNoticeSend(packet), /watcher notice arm installation scope is stale/);
       const refused = await pending;
       assert.equal(refused.status, 'stale');
       assert.deepEqual(refused.messageIds, []);
