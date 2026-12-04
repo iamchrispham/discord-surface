@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const { createReadinessHandlers } = require('../src/state/readiness');
 const { SurfaceState, MESSAGE_STATES } = require('../src/state');
 const { THREAD_STATES } = require('../src/state/thread-enrollment');
+const { assertRefusesNullish } = require('./helpers/type-error-cause.cjs');
 
 const READS = [
   'getConfig',
@@ -181,9 +182,7 @@ test('readiness preserves empty configuration and output key order', () => {
     }
     const getReadiness = SurfaceState.prototype.getReadiness;
     assert.equal(typeof getReadiness, 'function');
-    for (const receiver of [undefined, null]) {
-      assert.throws(() => getReadiness.call(receiver), TypeError);
-    }
+    assertRefusesNullish(receiver => getReadiness.call(receiver));
     assert.equal(globalReads, 0);
   } finally {
     for (const [name, descriptor] of prior) {

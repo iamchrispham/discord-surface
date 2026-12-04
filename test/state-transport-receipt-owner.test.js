@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const Module = require('node:module');
 const path = require('node:path');
 const test = require('node:test');
+const { assertRefusesNullish } = require('./helpers/type-error-cause.cjs');
 
 const STATE_PATH = require.resolve('../src/state.js');
 const OWNER_PATH = path.join(path.dirname(STATE_PATH), 'state', 'transport-receipts.js');
@@ -124,7 +125,7 @@ test('beginTransportReceipt', () => {
     assert.deepEqual(lookups, [['message-id', null]]);
   }
   lookups.length = 0;
-  assert.throws(() => receiver.beginTransportReceipt('message-id', null), TypeError);
+  assertRefusesNullish(options => receiver.beginTransportReceipt('message-id', options), [null]);
   assert.deepEqual(lookups, []);
 });
 

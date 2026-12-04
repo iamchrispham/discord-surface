@@ -4,7 +4,9 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { SurfaceState, BindingError } = require(path.join(process.cwd(), 'src/state'));
+const { assertRefusesNullish } = require('./helpers/type-error-cause.cjs');
 const CONFIG = Object.freeze({ operatorId: 'operator', guildId: 'guild', secretFile: '/tmp/disposable-secret' });
+const missing = key => error => error instanceof BindingError && error.message.endsWith(`not configured: missing ${key}`);
 function withState(run) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'state-configuration-owner-'));
   let state;
@@ -31,12 +33,12 @@ test('configuration validates before any transaction write', () => {
     let transactions = 0;
     const original = state.transaction;
     state.transaction = function () { transactions++; return original.apply(this, arguments); };
-    assert.throws(() => state.setConfig({ operatorId: 'operator' }), BindingError);
+    assert.throws(() => state.setConfig({ operatorId: 'operator' }), missing('guildId'));
     assert.throws(() => state.setConfig({ ...CONFIG, guildId: '' }), { name: 'TypeError', message: /^guildId must be a non-empty string\b/ });
     assert.equal(transactions, 0);
     assert.deepEqual(state.getConfig(), {});
     assert.equal(configuredReceipts(state), 0);
-    assert.throws(() => state.requireConfig(), BindingError);
+    assert.throws(() => state.requireConfig(), missing('operatorId'));
   });
 });
 test('configuration rolls back persisted values when receipt fails', () => {
@@ -79,16 +81,16 @@ test('configuration factory preserves strict receivers', () => {
   const { createConfigurationHandlers } = require(path.join(process.cwd(), 'src/state/configuration'));
   const handlers = createConfigurationHandlers({ assertText() {}, BindingError });
   for (const name of ['getConfig', 'requireConfig', 'setConfig']) assert.equal(typeof handlers[name], 'function', `${name}: handler missing`);
-  assert.throws(() => handlers.getConfig.call(null), TypeError);
+  assertRefusesNullish(receiver => handlers.getConfig.call(receiver));
   const prior = Object.getOwnPropertyDescriptor(globalThis, 'getConfig');
   try {
     Object.defineProperty(globalThis, 'getConfig', { configurable: true, value: () => ({ ...CONFIG }) });
-    assert.throws(() => handlers.requireConfig.call(undefined), TypeError);
+    assertRefusesNullish(receiver => handlers.requireConfig.call(receiver));
   } finally {
     if (prior) Object.defineProperty(globalThis, 'getConfig', prior);
     else delete globalThis.getConfig;
   }
-  assert.throws(() => handlers.setConfig.call(null, CONFIG), TypeError);
+  assertRefusesNullish(receiver => handlers.setConfig.call(receiver, CONFIG));
   const receiver = { getConfig: () => ({}) };
-  assert.throws(() => handlers.requireConfig.call(receiver), BindingError);
+  assert.throws(() => handlers.requireConfig.call(receiver), missing('operatorId'));
 });

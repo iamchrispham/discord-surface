@@ -1,8 +1,7 @@
 'use strict';
 
 const { createLocalTownHallBroadcast } = require('../town-hall-local-bindings.cjs');
-// The engine words a refused write freely, so the match is a TypeError on a real frozen target.
-const frozenWrite = target => error => error instanceof TypeError && typeof target === 'object' && target !== null && Object.isFrozen(target);
+const { assertFrozenWrite } = require('../helpers/type-error-cause.cjs');
 
 function register({ test, assert, fs, os, path, SurfaceState, BindingError, StateCorruptError, discordNonce, TOWN_HALL_PUBLICATION_RECEIPTS, createTownHallPublicationHandlers, planTownHallRoomParts, INSTRUCTION_PREFIX, PUBLICATION_PREFIX, INSTRUCTION_PART_PREFIX, PUBLICATION_PART_PREFIX, CORRUPT, INVALID_KEY, MISSING_JOURNAL, INVALID_PART, PROJECT_ROOT, SOURCE_ID, CODEX_ID, SECOND_ID, OWNER, address, input, longInput, fixture, publicationKeyFor, partPublicationKey, partReceiptKind, receiptIds, rowsOf, sortedKeys, assertBindingError, assertCorrupt, publicationHandlers, overrideOwnerAlive, insertRawReceipt, dropExpressionIndexes, restoreExpressionIndexes, insertMessagesRow, partIds, journalPlan, eventDetail, seedSentPart }) {
 test('publication sets reject malformed and orphaned part receipts', () => {
@@ -226,14 +225,14 @@ test('publication sets freeze records and preserve legacy projections', () => {
     assert.deepEqual(sortedKeys(set), ['anchorMessageId', 'complete', 'fingerprint', 'journalKey', 'parts']);
     assert.ok(Object.isFrozen(set));
     assert.ok(Object.isFrozen(set.parts));
-    assert.throws(() => { set.complete = true; }, frozenWrite(set));
-    assert.throws(() => { set.parts.push(set.parts[0]); }, frozenWrite(set.parts));
+    assertFrozenWrite(set, record => { record.complete = true; });
+    assertFrozenWrite(set.parts, parts => { parts.push(parts[0]); });
     for (const part of set.parts) {
       assert.deepEqual(sortedKeys(part), ['content', 'index', 'partId', 'publication', 'total']);
       assert.ok(Object.isFrozen(part));
       assert.ok(Object.isFrozen(part.publication));
-      assert.throws(() => { part.partId = 'mutated'; }, frozenWrite(part));
-      assert.throws(() => { part.publication.status = 'mutated'; }, frozenWrite(part.publication));
+      assertFrozenWrite(part, record => { record.partId = 'mutated'; });
+      assertFrozenWrite(part.publication, publication => { publication.status = 'mutated'; });
     }
 
     const legacy = state.getTownHallPublication(journalKey);

@@ -95,7 +95,7 @@ test('simulated: attachment-only live intake reaches the provider and malformed 
   assert.equal(malformed.reason, 'invalid-event');
   assert.equal(state.getMessage('106'), null);
   state.db.prepare('UPDATE messages SET attachments=? WHERE discord_id=?').run('null', '105');
-  assert.throws(() => state.getMessage('105'), StateCorruptError);
+  assert.throws(() => state.getMessage('105'), error => error instanceof StateCorruptError && /attachments are invalid: attachments must be an array/.test(error.message));
   state.close();
 });
 
@@ -335,14 +335,16 @@ test('simulated: rebind is blocked by in-flight work and stale reply is rejected
   state.bind({ channelId: 'channel-codex', guildId: 'guild-1', provider: 'codex', nativeId: CODEX_ID, workspace: dir }, { intakeCutoff: '100' });
   state.acceptDiscordMessage({ id: '123', guildId: 'guild-1', channelId: 'channel-codex', authorId: 'operator-1', isBot: false, content: 'x' });
   state.claimDispatch('123');
-  assert.throws(() => state.rebind({ channelId: 'channel-codex', guildId: 'guild-1', provider: 'codex', nativeId: CLAUDE_ID, workspace: dir }), UnresolvedWorkError);
+  assert.throws(() => state.rebind({ channelId: 'channel-codex', guildId: 'guild-1', provider: 'codex', nativeId: CLAUDE_ID, workspace: dir }),
+    error => error instanceof UnresolvedWorkError && /cannot rebind while work drains/.test(error.message));
   state.markSubmitted('123');
   state.recordNativeReply({ provider: 'codex', messageId: '123', nativeId: CODEX_ID, generation: 1, text: 'done' });
   state.beginReply('123');
   state.markReplySent('123', 'reply-in-flight');
   const rebound = state.rebind({ channelId: 'channel-codex', guildId: 'guild-1', provider: 'codex', nativeId: CLAUDE_ID, workspace: dir });
   assert.equal(rebound.generation, 2);
-  assert.throws(() => state.recordNativeReply({ provider: 'codex', messageId: '123', nativeId: CODEX_ID, generation: 1, text: 'stale' }), StaleGenerationError);
+  assert.throws(() => state.recordNativeReply({ provider: 'codex', messageId: '123', nativeId: CODEX_ID, generation: 1, text: 'stale' }),
+    error => error instanceof StaleGenerationError && /native reply is stale/.test(error.message));
   state.close();
 });
 
@@ -353,7 +355,7 @@ test('simulated: rebind rechecks unresolved custody inside the generation transa
   state.hasUnresolved = () => checks++ > 0;
   assert.throws(() => state.rebind({
     channelId: 'rebind-transaction-guard', guildId: 'guild-1', provider: 'codex', nativeId: CLAUDE_ID, workspace: dir
-  }), UnresolvedWorkError);
+  }), error => error instanceof UnresolvedWorkError && /cannot rebind while work drains/.test(error.message));
   assert.equal(checks, 2);
   assert.equal(state.getBinding('rebind-transaction-guard').generation, 1);
 });

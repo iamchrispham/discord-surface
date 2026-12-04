@@ -108,7 +108,8 @@ test('ordinary Claude post preserves dedupe and stale generation custody', async
     { sessionId: CLAUDE, threadId: CLAUDE, harness: 'claude-code' });
   assert.equal(rebound.generation, 2);
   await assert.rejects(() => runDirectPost({ state: f.state, token: 'fixture', nativeId: CLAUDE, generation: 1, channelId: f.binding.channelId,
-    provider: 'claude', ordinary: true, textFile, dedupeKey: 'stale-claude', fetchImpl }), error => error instanceof StaleGenerationError);
+    provider: 'claude', ordinary: true, textFile, dedupeKey: 'stale-claude', fetchImpl }),
+  error => error instanceof StaleGenerationError && /no active ordinary claude binding matches/.test(error.message));
 });
 
 test('Monitor construction failure releases allocated timers and listeners', t => {

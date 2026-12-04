@@ -22,6 +22,9 @@ let fakeNow = 1700000000000;
 let storageFailure = false;
 let enclosingLookupMisses = 0;
 let timerCallbacks = 0;
+let probeCost = 0;
+let realProbes = false;
+const deathAt = new Map();
 
 function presentIdentity(pid, state = 'gone') {
   const identity = process.platform === 'darwin'
@@ -40,6 +43,7 @@ function presentIdentity(pid, state = 'gone') {
 function currentIdentity(pid) {
   const state = identityStates.get(pid);
   if (!state) return { kind: 'unknown', pid };
+  if (deathAt.has(pid) && fakeNow >= deathAt.get(pid)) state.state = 'gone';
   return state.state === 'gone' ? { kind: 'absent', pid } : state.identity;
 }
 
@@ -49,16 +53,22 @@ function markGone(pid) {
 }
 
 const roles = {
-  captureIdentity(pid) {
+  captureIdentity(pid, invoke) {
+    if (realProbes) return realRoles.captureIdentity(pid, invoke);
     if (pid === safeProcess.pid && enclosingLookupMisses > 0) {
       enclosingLookupMisses -= 1;
       return { kind: 'unknown', pid };
     }
-    return currentIdentity(pid);
+    // Reads first and returns late: the slow half of a probe never makes its answer fresher.
+    const observed = currentIdentity(pid);
+    fakeNow += probeCost;
+    return observed;
   },
   sameProcessIdentity: realRoles.sameProcessIdentity,
   identityGone: realRoles.identityGone,
-  signalOwned(identity) {
+  runPython: realRoles.runPython,
+  signalOwned(identity, signalName, invoke) {
+    if (realProbes) return realRoles.signalOwned(identity, signalName, invoke);
     if (!realRoles.completeIdentity(identity, identity?.pid)
         || !realRoles.sameProcessIdentity(identity, currentIdentity(identity.pid))) return false;
     markGone(identity.pid);
@@ -243,7 +253,7 @@ async function exercise(fixture, config) {
       after(callback) { afterCallback = callback; },
       diagnostic(message) { diagnostics.push(String(message)); }
     };
-    const f = fixture(syntheticTest);
+    const f = fixture(syntheticTest, { teardownProbeLimitMs: config.teardownProbeLimitMs });
     ownedDirectories.add(f.scratch);
     const allocation = makeAllocation(config.mode, config.name);
     const extra = {
@@ -258,9 +268,10 @@ async function exercise(fixture, config) {
     }
     const run = config.mode === 'supervised' ? f.launchSupervised(extra) : f.launch(extra);
     const bodyPid = nextPid++;
+    const bodyLive = config.kind === 'live' || config.liveFor !== undefined;
     const bodyIdentity = config.kind === 'unknown'
       ? { kind: 'unknown', pid: bodyPid }
-      : presentIdentity(bodyPid, config.kind === 'live' ? 'live' : 'gone');
+      : presentIdentity(bodyPid, bodyLive ? 'live' : 'gone');
     writeJson(f.marker, { pid: bodyPid, identity: bodyIdentity, scratch: allocation, enclosing });
     if (config.mode === 'direct') writeJson(extra.FIXTURE_MANAGER_IDENTITY, { identity: run.identity });
     if (config.kind === 'unknown') {
@@ -269,8 +280,20 @@ async function exercise(fixture, config) {
     }
     run.child.closeAfterRecords(98);
     const result = await run.done;
+    if (config.liveFor !== undefined) deathAt.set(bodyPid, fakeNow + config.liveFor);
+    probeCost = config.probeCost || 0;
+    realProbes = Boolean(config.hungPython);
+    const savedPath = process.env.PATH;
+    if (config.hungPython) process.env.PATH = config.hungPython + path.delimiter + savedPath;
+    const teardownStarted = performance.now();
     let afterError = null;
     try { await afterCallback(); } catch (error) { afterError = String(error?.message || error); }
+    finally {
+      probeCost = 0;
+      realProbes = false;
+      process.env.PATH = savedPath;
+    }
+    const teardownMs = performance.now() - teardownStarted;
     const obligation = path.join(f.scratch, 'cleanup-obligation.json');
     const allocationExists = fs.existsSync(allocation);
     const fixtureRootExists = fs.existsSync(f.scratch);
@@ -299,7 +322,8 @@ async function exercise(fixture, config) {
       allocation,
       controllerPid: run.identity.pid,
       controllerIdentity: run.identity,
-      diagnostics
+      diagnostics,
+      teardownMs
     };
     assert.deepEqual(forbiddenActions, [], 'forbidden process action observed');
     assert.equal(outcome.oracleMatches, true, JSON.stringify(outcome));
@@ -315,6 +339,7 @@ async function exercise(fixture, config) {
     if (enclosing) markGone(enclosing.pid);
     enclosingLookupMisses = 0;
     storageFailure = false;
+    deathAt.clear();
   }
 }
 
@@ -396,4 +421,36 @@ test('obligation storage failure fails without durable claim', { timeout: 30000 
   assert.equal(result.observedDecision, 'fail');
   assert.equal(result.obligationExists, false);
   assert.match(result.afterError, /synthetic obligation write failure/);
+});
+
+test('teardown drain gives a live actor 8 s however slow each probe is', { timeout: 30000 }, async () => {
+  const reason = 'outer allocation remains under separate retirement owner';
+  for (const cost of [1, 6000, 14000]) {
+    const result = await exercise(fixture, {
+      name: 'slow-probe-' + cost, kind: 'expected', mode: 'supervised', expectedRetention: true, reason,
+      liveFor: 7999, probeCost: cost
+    });
+    assert.equal(result.observedDecision, 'pass', 'an actor gone before 8 s was not resolved with ' + cost + ' ms probes');
+  }
+  const late = await exercise(fixture, {
+    name: 'actor-past-deadline', kind: 'live', mode: 'supervised', expectedRetention: true, reason,
+    liveFor: 8500, probeCost: 1
+  });
+  assert.match(JSON.stringify(late.obligationState.reasons), /actor-drain/);
+});
+
+test('a teardown whose python3 never answers starts it once and fails closed', { timeout: 60000 }, async t => {
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'hung-python-'));
+  t.after(() => fs.rmSync(bin, { recursive: true, force: true }));
+  const starts = path.join(bin, 'starts');
+  // Answers no probe, and still ends by itself 30 s after each start.
+  fs.writeFileSync(path.join(bin, 'python3'), '#!/bin/sh\nprintf x >> ' + JSON.stringify(starts) + '\nexec sleep 30\n', { mode: 0o700 });
+  const result = await exercise(fixture, {
+    name: 'hung-python', kind: 'live', mode: 'direct', expectedRetention: true,
+    reason: 'fixture actor remains live', hungPython: bin, teardownProbeLimitMs: 1000
+  });
+  assert.equal(result.observedDecision, 'fail');
+  assert.match(JSON.stringify(result.obligationState.reasons), /actor-drain/);
+  assert.equal(fs.readFileSync(starts, 'utf8'), 'x', 'teardown started python3 again after a probe expired');
+  assert.ok(result.teardownMs < 15000, 'hung teardown took ' + Math.round(result.teardownMs) + ' ms');
 });

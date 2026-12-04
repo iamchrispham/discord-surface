@@ -13,7 +13,7 @@ test('simulated: corrupted state fails closed', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-surface-corrupt-'));
   const db = path.join(dir, 'surface.sqlite');
   fs.writeFileSync(db, 'this is not sqlite', { mode: 0o600 });
-  assert.throws(() => new SurfaceState(db), StateCorruptError);
+  assert.throws(() => new SurfaceState(db), error => error instanceof StateCorruptError && /^state database is not usable: /.test(error.message));
 });
 
 test('simulated: dispatch crash becomes uncertain and is never auto-repeated', async () => {

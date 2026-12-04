@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const test = require('node:test');
+const { assertRejectsNullish } = require('./helpers/type-error-cause.cjs');
 
 const GATEWAY_PATH = path.resolve(__dirname, '..', 'src', 'discord.js');
 const OWNER_PATH = path.resolve(__dirname, '..', 'src', 'discord', 'lifecycle.js');
@@ -117,10 +118,7 @@ async function exerciseForwarding(methodName) {
     assert.equal(typeof createGatewayLifecycleHandlers, 'function', `${methodName}: real owner factory missing`);
     const realOwner = createGatewayLifecycleHandlers(Object.fromEntries(DEPENDENCY_NAMES.map(name => [name, undefined])));
     assert.equal(typeof realOwner[methodName], 'function', `${methodName}: real owner handler missing`);
-    for (const receiver of [undefined, null]) {
-      await assert.rejects(realOwner[methodName].call(receiver), TypeError,
-        `${methodName}: strict owner coerced a ${receiver === undefined ? 'undefined' : 'null'} receiver`);
-    }
+    await assertRejectsNullish(receiver => realOwner[methodName].call(receiver));
   } finally {
     if (priorGlobal) Object.defineProperty(globalThis, globalKey, priorGlobal);
     else delete globalThis[globalKey];

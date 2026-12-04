@@ -13,6 +13,7 @@ const { SurfaceState } = require('../src/state');
 const socketOwnership = require('../src/claude/socket-ownership');
 const { acquireSocketLock, assertSocketDirectory, assertSocketPath } = socketOwnership;
 const { fixture, CLAUDE_ID } = require('./surface-fixtures');
+const { CHILD_SELF_EXIT_MS, CHILD_KILL_MS } = require('./child-process-limits');
 
 // ---------------------------------------------------------------------------
 // Suite namespace isolation. Socket-lock acquisition derives its coordination
@@ -237,7 +238,7 @@ async function orphan(socket, { db, workspace } = {}) {
   const fixturesModule = path.resolve(__dirname, './surface-fixtures');
   const stateModule = path.resolve(__dirname, '../src/state');
   const child = spawn(process.execPath, ['-e', `
-    const deadline = setTimeout(() => process.exit(2), 3000);
+    const deadline = setTimeout(() => process.exit(2), ${CHILD_SELF_EXIT_MS});
     deadline.unref();
     const fs = require('node:fs');
     const os = require('node:os');
@@ -268,11 +269,15 @@ async function orphan(socket, { db, workspace } = {}) {
       process.exit(1);
     });
   `, channelModule, fixturesModule, socket, db || '', workspace || '', stateModule, SUITE_HOME_ROOT, SUITE_SHARED_TEMP_ROOT], { stdio: ['ignore', 'pipe', 'pipe'] });
-  const deadline = setTimeout(() => child.kill('SIGKILL'), 4000);
+  const deadline = setTimeout(() => child.kill('SIGKILL'), CHILD_KILL_MS);
+  let stderr = '';
+  child.stderr.on('data', chunk => { stderr += chunk; });
+  const exited = once(child, 'exit');
   try {
-    await once(child.stdout, 'data');
+    const ready = await Promise.race([once(child.stdout, 'data').then(() => true), exited.then(() => false)]);
+    assert.equal(ready, true, 'orphan child exited before it was ready: ' + stderr);
     child.kill('SIGKILL');
-    const [code, signal] = await once(child, 'exit');
+    const [code, signal] = await exited;
     assert.equal(code, null);
     assert.equal(signal, 'SIGKILL');
     assert.equal(fs.lstatSync(socket).isSocket(), true);
