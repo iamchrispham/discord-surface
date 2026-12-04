@@ -344,7 +344,8 @@ export class ClaudeChannel<
           readBinding: () => this.state.getBinding(this.bindingIdentity.channelId),
           signal: startupController.signal,
           startupCancellation,
-          scheduler: this.startupScheduler
+          scheduler: this.startupScheduler,
+          logger: this.logger
         }, incumbent);
       }
     } catch (error) {

@@ -734,11 +734,12 @@ class DiscordGateway {
     if (!route?.binding.active) return;
     const channelIds = [...new Set([route.binding.channelId, message.channelId])];
     const recovery = await this.recoverTransport('live intake catch-up', this.lifecycleEpoch, channelIds);
-    // Transport recovery reports a failed pass as a result, so rethrow it for the hand-off to run the catch-up again.
-    if (recovery.error) throw recovery.error;
     if (recovery.state !== 'stopped' && (recovery.ready || this.ready)) {
       await this.reconcilePending(undefined, { readyOnly: true, channelIds });
     }
+    // Transport recovery reports a failed pass as a result, so rethrow it, once the routes it recovered are dispatched,
+    // for the hand-off to run the catch-up again.
+    if (recovery.error) throw recovery.error;
   }
 
   // Startup marks a reply it cannot account for as unknown, which releases the owner's later messages.
@@ -768,6 +769,7 @@ class DiscordGateway {
         if (result.ready) await this.reconcilePending();
         else await this.reconcilePending(undefined, { allowPaused: true, readyOnly: true });
         if (!this.stopping && connectionEpoch === this.connectionEpoch) this.onReady?.();
+        if (result.error) this.handOffFailedRecovery('reconnect', lifecycleEpoch);
       }
       return result;
     })().catch(error => {
@@ -941,6 +943,7 @@ class DiscordGateway {
           for (const channelId of recoverableChannels) {
             const channelIds = new Set([channelId]);
             const recovery = await this.recoverTransport('ordinary-handoff', this.lifecycleEpoch, channelIds);
+            if (recovery.error) this.handOffFailedRecovery('ordinary-handoff', this.lifecycleEpoch, channelIds);
             if (recovery.ready) await this.reconcilePending(undefined, { channelIds });
             else if (this.ready) await this.reconcilePending(undefined, { readyOnly: true, channelIds });
           }
@@ -1636,6 +1639,8 @@ class DiscordGateway {
   }
 
   recoverTransport(reason, ...args) { return transportRecovery.recoverTransport.apply(this, arguments); }
+
+  handOffFailedRecovery(reason, ...args) { return transportRecovery.handOffFailedRecovery.apply(this, arguments); }
 
   async reconcilePending(before = undefined, {
     allowPaused = false,

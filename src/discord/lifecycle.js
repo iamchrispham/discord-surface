@@ -72,6 +72,7 @@ function createGatewayLifecycleHandlers({
       if (hasEndpointUnavailableBinding) this.ready = true;
       this.transportReady = true;
       this.started = true;
+      if (recovery.error) this.handOffFailedRecovery('startup', epoch);
       this.flushLegacyParentReconciliation();
       this.resolveInteractionRecovery(true);
       this.schedulePendingHandoffRecoveryPoll();
