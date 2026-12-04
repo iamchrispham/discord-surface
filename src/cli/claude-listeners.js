@@ -9,6 +9,13 @@ function logToStderr(message) {
   process.stderr.write(`discord-surface: ${message}\n`);
 }
 
+// Armed only once start() holds the socket, since a waiter holds nothing. Stdio emits 'error' for each failed write, so not once().
+function stopWhenStderrFails(stop, handleStopFailure) {
+  const onError = () => { stop().catch(handleStopFailure).finally(() => process.exit(1)); };
+  process.stderr.on('error', onError);
+  return () => process.stderr.removeListener('error', onError);
+}
+
 function createClaudeListeners({ openState, required, requestGatewayRecovery, cliPath }) {
 // A listener may wake intake only for the binding whose socket it opened.
 function servedClaudeBinding(state, identity) {
@@ -109,10 +116,14 @@ async function claudeChannel(args) {
       throw error;
     }
   };
+  let releaseStderrWatch = () => {};
   const stop = createRetryableListenerStop({
     revoke: detach,
     stopTransport: () => channel?.stop(),
-    closeState: () => state.close()
+    closeState: () => {
+      state.close();
+      releaseStderrWatch();
+    }
   });
   // Readiness revoke and channel teardown both run inside stop, so an exit path must report
   // a stop failure rather than leaving it as an unhandled rejection.
@@ -139,6 +150,7 @@ async function claudeChannel(args) {
     });
     ordinaryStartupBinding = servedOrdinaryBinding(state, channel.bindingIdentity);
     await channel.start();
+    releaseStderrWatch = stopWhenStderrFails(stop, handleStopFailure);
     attachOrdinaryListener({ state, paths, startupBinding: ordinaryStartupBinding, identity: channel.bindingIdentity, label: 'Claude channel' });
     ordinaryListenerAttached = Boolean(ordinaryStartupBinding);
   }
@@ -153,6 +165,7 @@ async function claudeMonitor(args) {
   let monitor;
   let monitorStarted = false;
   let detachStdoutTransport = () => {};
+  let releaseStderrWatch = () => {};
   const revokeOrdinaryReadiness = () => {
     if (!monitorStarted) return;
     detachOrdinaryListener({ state, startupBinding: ordinaryStartupBinding, reason: 'Claude Monitor unavailable' });
@@ -163,7 +176,10 @@ async function claudeMonitor(args) {
       revokeOrdinaryReadiness();
     },
     stopTransport: () => monitor?.stop(),
-    closeState: () => state.close()
+    closeState: () => {
+      state.close();
+      releaseStderrWatch();
+    }
   });
   const handleStopFailure = error => {
     process.stderr.write(`discord-surface: Claude Monitor stop failed: ${error.message}\n`);
@@ -200,6 +216,7 @@ async function claudeMonitor(args) {
     ordinaryStartupBinding = servedOrdinaryBinding(state, monitor?.bindingIdentity);
     await monitor.start();
     monitorStarted = true;
+    releaseStderrWatch = stopWhenStderrFails(stop, handleStopFailure);
     attachOrdinaryListener({ state, paths, startupBinding: ordinaryStartupBinding, identity: monitor?.bindingIdentity, label: 'Claude Monitor' });
   } catch (error) {
     await stop();

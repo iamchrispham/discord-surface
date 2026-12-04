@@ -123,7 +123,7 @@ const UNGUARDED_LISTENERS = {
   'src/cli/binding-commands.js': [['SIGINT:stop', 'SIGTERM:stop'], 'CLI process signal handlers only abort'],
   'src/cli/board-refresh-commands.js': [['SIGINT:handleSignal', 'SIGTERM:handleSignal'], 'CLI process signal handlers only abort'],
   'src/cli/claude-listeners.js': [['SIGINT:exit', 'SIGINT:handleSignal', 'SIGTERM:exit', 'SIGTERM:handleSignal', 'close:exit', 'close:onStdoutTransportFailure',
-    'end:exit', 'error:onStdoutTransportFailure'], 'Claude listener process: async stop with a catch'],
+    'end:exit', 'error:onError', 'error:onStdoutTransportFailure'], 'Claude listener process: async stop with a catch'],
   'src/cli/direct-post-commands.js': [['SIGINT:handleSignal', 'SIGTERM:handleSignal'], 'CLI process signal handlers only abort'],
   'src/cli/ordinary-handoff.js': [['SIGINT:handleSignal', 'SIGTERM:handleSignal'], 'CLI process signal handlers only set a flag'],
   'src/cli/runtime-custody.js': [['data:inline', 'error:fail', 'exit:inline'], 'lock holder child plumbing only settles'],
