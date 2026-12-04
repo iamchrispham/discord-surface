@@ -20,8 +20,8 @@ export type StartupRecoveryOptions = {
 
 export type IncumbentPin = {
   binding: ClaudeBinding;
-  listenerInstanceId: string;
-  socketIdentity: socketOwnership.SocketPathIdentity;
+  listenerInstanceId?: string;
+  socketIdentity?: socketOwnership.SocketPathIdentity;
   lockPath: string;
   lockOwner: socketOwnership.OwnerMarkerSnapshot;
 };
@@ -126,16 +126,18 @@ async function waitForDelay(options: StartupRecoveryOptions): Promise<void> {
 export async function pinIncumbent(options: StartupRecoveryOptions): Promise<IncumbentPin | null> {
   assertBinding(options);
   const socketIdentity = readSocketIdentity(options.socketPath);
-  if (!socketIdentity) return null;
   const lockPath = socketOwnership.lockPathForSocket(options.socketPath);
   let lockOwner: socketOwnership.OwnerMarkerSnapshot | undefined;
   try { lockOwner = readLock(lockPath); } catch { return null; }
   if (!lockOwner || !lockOwner.owner.identity || !lockOwner.owner.generation || !socketOwnership.socketLockOwnerAlive(lockOwner.owner)) return null;
+  // A live lock whose socket is gone or not answering ready can be a listener partway through stop: wait for it to leave.
+  const pin: IncumbentPin = { binding: { ...options.binding }, socketIdentity, lockPath, lockOwner };
+  if (!socketIdentity) return pin;
   let listener: ClaudeChannelIdentity;
   try { listener = await probe(options); }
   catch (error) {
     if (options.signal.aborted) throw error;
-    if (expectedProbeFailure(error)) return null;
+    if (expectedProbeFailure(error)) return pin;
     throw error;
   }
   assertBinding(options);
@@ -143,14 +145,14 @@ export async function pinIncumbent(options: StartupRecoveryOptions): Promise<Inc
   const currentSocket = readSocketIdentity(options.socketPath);
   const currentLock = readLock(lockPath);
   if (!currentSocket && !currentLock) return null;
-  if (!currentSocket || !sameSocketIdentity(socketIdentity, currentSocket)) {
+  if (currentSocket && !sameSocketIdentity(socketIdentity, currentSocket)) {
     throw new Error('Claude channel incumbent socket was replaced during startup recovery');
   }
-  if (!currentLock || !samePinnedLock({ binding: options.binding, listenerInstanceId: listener.listenerInstanceId, socketIdentity, lockPath, lockOwner }, currentLock)) {
+  if (!currentLock || !samePinnedLock(pin, currentLock)) {
     throw new Error('Claude channel incumbent lock was replaced during startup recovery');
   }
   if (!socketOwnership.socketLockOwnerAlive(currentLock.owner)) return null;
-  return { binding: { ...options.binding }, listenerInstanceId: listener.listenerInstanceId, socketIdentity, lockPath, lockOwner };
+  return { ...pin, listenerInstanceId: listener.listenerInstanceId };
 }
 
 export async function waitForIncumbentVacancy(options: StartupRecoveryOptions, pin: IncumbentPin): Promise<void> {
@@ -165,20 +167,21 @@ export async function waitForIncumbentVacancy(options: StartupRecoveryOptions, p
       await waitForDelay(options);
       continue;
     }
-    if (!sameSocketIdentity(pin.socketIdentity, socketIdentity)) {
+    if (!pin.socketIdentity || !sameSocketIdentity(pin.socketIdentity, socketIdentity)) {
       throw new Error('Claude channel incumbent socket was replaced during startup recovery');
     }
-    if (lockOwner && !samePinnedLock(pin, lockOwner)) {
+    if (!lockOwner) return;
+    if (!samePinnedLock(pin, lockOwner)) {
       throw new Error('Claude channel incumbent lock was replaced during startup recovery');
     }
-    if (lockOwner && !socketOwnership.socketLockOwnerAlive(lockOwner.owner)) return;
+    if (!socketOwnership.socketLockOwnerAlive(lockOwner.owner)) return;
     let listener: ClaudeChannelIdentity | undefined;
     try { listener = await probe(options); }
     catch (error) {
       if (options.signal.aborted) throw error;
       if (!sameBinding(options.readBinding(), options.binding) || !expectedProbeFailure(error)) throw error;
     }
-    if (listener && listener.listenerInstanceId !== pin.listenerInstanceId) {
+    if (listener && pin.listenerInstanceId && listener.listenerInstanceId !== pin.listenerInstanceId) {
       throw new Error('Claude channel incumbent listener was replaced during startup recovery');
     }
     await waitForDelay(options);

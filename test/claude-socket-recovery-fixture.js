@@ -189,6 +189,38 @@ async function waitForCondition(predicate, message, timeout = 3000) {
   }
 }
 
+function scheduler() {
+  const pending = [];
+  return {
+    schedule(callback) {
+      pending.push(callback);
+      return callback;
+    },
+    cancel(callback) {
+      const index = pending.indexOf(callback);
+      if (index >= 0) pending.splice(index, 1);
+    },
+    get pending() { return pending.length; },
+    release() { pending.shift()?.(); }
+  };
+}
+
+function bindFixture(t) {
+  const socket = socketPath(t, { cleanup: false });
+  const { dir, db, state } = fixture();
+  state.bind({ channelId: 'claude', guildId: 'guild-1', provider: 'claude', nativeId: CLAUDE_ID, workspace: dir, endpoint: socket }, { intakeCutoff: '100' });
+  t.after(() => state.close());
+  t.after(() => {
+    removeSocketDirectory(socket);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  return { socket, dir, db, state };
+}
+
+function quietMcp() {
+  return { notification: async () => {}, close: async () => {} };
+}
+
 function isCaseInsensitiveDirectory(directory) {
   const probe = `.case-probe-${randomUUID()}`;
   const probePath = path.join(directory, probe);
@@ -254,5 +286,5 @@ module.exports = {
   installBaselineNamespaceMocks, resetSuiteCoordinationArtifacts, removeSocketDirectory,
   socketPath, acquireSocketLockWithPath, isolatedNamespaceRoot, acquireProbeLock,
   releaseQuietly, listenOn, closeListeningServer, requestOverSocket, waitForCondition,
-  isCaseInsensitiveDirectory, orphan
+  scheduler, bindFixture, quietMcp, isCaseInsensitiveDirectory, orphan
 };
