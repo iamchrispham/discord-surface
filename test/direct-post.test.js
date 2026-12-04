@@ -5,10 +5,10 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const { SurfaceState, READINESS, DIRECT_POST_OUTCOMES: stateOutcomes } = require('../src/state');
-const { main } = require('../src/cli');
+const { main, directPost } = require('../src/cli');
 const { runDirectPost } = require('../src/direct-post');
 const { AGENT_PRESENTATIONS } = require('../src/agent-presentation');
-const { fixture, response, multipartRecorder, preparationSeed, CODEX } = require('./direct-post-fixture');
+const { fixture, response, fetchRecorder, multipartRecorder, preparationSeed, CODEX } = require('./direct-post-fixture');
 
 test('ordinary file post owns an immutable snapshot and explicit resume after source removal', async t => {
   const f = fixture(t);
@@ -296,4 +296,27 @@ test('released file request keys refuse before allocating a replacement reservat
   await assert.rejects(() => runDirectPost({ state: f.state, token: 'fixture', nativeId: f.nativeId, generation: 1,
     textFile: captionFile, attachmentFile: sourceFile, dedupeKey: 'released-key', fetchImpl: multipartRecorder().fetchImpl }), /already released/);
   assert.equal(f.state.directPostFilePreparation('released-key').phase, 'released');
+});
+
+test('CLI post retry returns its stored result when the route changes during the caller-check pause', async t => {
+  const f = fixture(t);
+  fs.writeFileSync(f.textFile, 'stored before the route changed');
+  const args = { 'state-dir': f.dir, db: path.join(f.dir, 'surface.sqlite'), 'native-id': f.nativeId, generation: '1',
+    'text-file': f.textFile, 'dedupe-key': 'cli-stored-stale-route' };
+  const previousExitCode = process.exitCode;
+  t.after(() => { process.exitCode = previousExitCode; });
+  const recorder = fetchRecorder();
+  const first = await directPost(args, null, false, { print() {}, fetchImpl: recorder.fetchImpl });
+  assert.equal(first.status, 'sent');
+  const binding = f.state.getBinding('channel');
+  const rows = f.state.directPostRows('cli-stored-stale-route');
+  const pending = directPost(args, null, false, { print() {}, fetchImpl: recorder.fetchImpl });
+  f.state.db.prepare("UPDATE bindings SET generation=generation+1 WHERE channel_id='channel'").run();
+  assert.equal(f.state.directPostBindingCurrent(binding, 'operator'), false);
+  const repeat = await pending;
+  assert.equal(repeat.status, 'sent');
+  assert.equal(repeat.duplicate, true);
+  assert.deepEqual(repeat.messageIds, first.messageIds);
+  assert.equal(recorder.calls.length, 1);
+  assert.deepEqual(f.state.directPostRows('cli-stored-stale-route'), rows);
 });

@@ -318,3 +318,67 @@ test('public agent-send retry returns stored sent or unknown custody while the s
     });
   }
 });
+
+test('public agent-send returns stored legacy custody when the route changes during the caller-check pause', async t => {
+  for (const custody of ['legacy', 'migrated']) {
+    await t.test(custody, async t => {
+      const f = fixture(t);
+      const targetFile = path.join(f.dir, 'target.json');
+      fs.writeFileSync(targetFile, JSON.stringify(issueAgentAddress(target, token)));
+      const args = { db: f.db, 'state-dir': f.dir, provider: source.provider, 'channel-id': source.channelId,
+        'native-id': source.nativeId, generation: '1', 'agent-thread-id': '103', 'target-file': targetFile,
+        'text-file': f.textFile, 'dedupe-key': 'legacy-post' };
+      const previousExitCode = process.exitCode;
+      t.after(() => { process.exitCode = previousExitCode; });
+      let posts = 0;
+      legacyPost(f, custody === 'legacy' ? 'sent' : 'not_sent');
+      enroll(f);
+      if (custody === 'migrated') {
+        const migrated = await agentSend(args, { print() {}, fetchImpl: async (_url, options) => {
+          if (options.method === 'GET') return { ok: true, status: 200, json: async () => ({ id: target.channelId, guild_id: target.guildId }) };
+          posts++;
+          return { ok: true, status: 200, json: async () => ({ id: 'migrated-sent' }) };
+        } });
+        assert.equal(migrated.status, 'sent');
+      }
+      const rows = f.state.directPostRows('legacy-post');
+      const pending = agentSend(args, { print() {}, fetchImpl: async () => {
+        posts++;
+        throw new Error('stored custody must not send again');
+      } });
+      f.state.db.prepare("UPDATE bindings SET generation=generation+1 WHERE channel_id='101'").run();
+      assert.equal(f.state.directPostBindingCurrent(f.binding, '900'), false);
+      const repeat = await pending;
+      assert.equal(repeat.status, 'sent');
+      assert.deepEqual(repeat.messageIds, [custody === 'legacy' ? 'legacy-sent' : 'migrated-sent']);
+      assert.equal(posts, custody === 'legacy' ? 0 : 1);
+      assert.deepEqual(f.state.directPostRows('legacy-post'), rows);
+    });
+  }
+});
+
+test('a checked caller sees migrated legacy custody only after its caller check and a current route', async t => {
+  const f = fixture(t);
+  legacyPost(f, 'not_sent');
+  enroll(f);
+  let posts = 0;
+  const migrated = await runDirectPost(input(f, { fetchImpl: async (_url, options) => {
+    if (options.method === 'GET') return { ok: true, status: 200, json: async () => ({ id: target.channelId, guild_id: target.guildId }) };
+    posts++;
+    return { ok: true, status: 200, json: async () => ({ id: 'migrated-sent' }) };
+  } }));
+  assert.equal(migrated.status, 'sent');
+  const rows = f.state.directPostRows('legacy-post');
+  const noSend = async () => { posts++; throw new Error('stored custody must not send again'); };
+
+  const stored = await runDirectPost(input(f, { assertCallerCurrent: async () => {}, fetchImpl: noSend }));
+  assert.deepEqual(stored.messageIds, ['migrated-sent']);
+  const refusal = new Error('caller changed before migrated disclosure');
+  await assert.rejects(runDirectPost(input(f, { assertCallerCurrent: async () => { throw refusal; }, fetchImpl: noSend })),
+    error => error === refusal);
+  await assert.rejects(runDirectPost(input(f, { fetchImpl: noSend, assertCallerCurrent: async () => {
+    f.state.db.prepare("UPDATE bindings SET generation=generation+1 WHERE channel_id='101'").run();
+  } })), /direct post binding is no longer current/);
+  assert.equal(posts, 1);
+  assert.deepEqual(f.state.directPostRows('legacy-post'), rows);
+});

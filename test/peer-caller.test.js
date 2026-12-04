@@ -34,6 +34,9 @@ test('Claude peer caller rechecks the native resolver and binding on every call'
   current = other;
   await assert.rejects(resolvePeerCaller(f.state, 'claude', dependencies), /no active binding/);
   await assert.rejects(resolvePeerCaller(f.state, 'claude', { resolveClaudeCaller: async () => ({ harness: 'codex', sessionId: id }) }), /wrong harness/);
+  const claudeThread = threadId => ({ resolveClaudeCaller: async () => ({ harness: 'claude-code', sessionId: id, threadId }) });
+  assert.equal((await resolvePeerCaller(f.state, 'claude', claudeThread(id))).nativeId, id);
+  await assert.rejects(resolvePeerCaller(f.state, 'claude', claudeThread(other)), /conflicting Claude thread and session/);
 });
 
 test('Claude peer caller resolution observes shutdown cancellation', async () => {

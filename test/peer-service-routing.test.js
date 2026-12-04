@@ -455,7 +455,10 @@ for (const transition of ['handoff', 'cancel']) {
       else abort.abort();
       return { ok: true, status: 200, json: async () => ({ id: '202', guild_id: '100' }) };
     } });
-    await assert.rejects(peer.send({ ...request, peer: { conductorId: 'recipient' } }, abort.signal));
+    const refusal = transition === 'handoff'
+      ? /native caller must be revalidated: peer caller changed/
+      : error => error === abort.signal.reason;
+    await assert.rejects(peer.send({ ...request, peer: { conductorId: 'recipient' } }, abort.signal), refusal);
     assert.equal(f.state.directPostRows(request.dedupe_key).filter(row => row.kind === 'direct-post-attempt').length, 0);
   });
 }
