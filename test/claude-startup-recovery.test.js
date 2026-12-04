@@ -703,6 +703,62 @@ test('Monitor reports the incumbent wait on stderr and SIGTERM ends it with noth
   assert.equal(fs.existsSync(f.socket), false, 'the newcomer bound no socket');
 });
 
+for (const command of ['claudeMonitor', 'claudeChannel']) {
+  test(`${command} ends at its first wait line when its stderr reader is gone, leaving nothing behind`, { timeout: 10000 }, async t => {
+    const f = bindFixture(t);
+    const incumbent = new ClaudeChannel({ state: f.state, nativeId: CLAUDE_ID, socketPath: f.socket, mcp: quietMcp() });
+    await incumbent.start();
+    t.after(async () => { await incumbent.stop().catch(() => {}); });
+    let identityProbes = 0;
+    incumbent.server.prependListener('request', request => { if (request.url === '/identity') identityProbes += 1; });
+    const lockPath = socketOwnership.lockPathForSocket(f.socket);
+    const incumbentLock = socketOwnership.readSocketLockOwnerSnapshot(lockPath);
+    const childScript = `
+      const fs = require('node:fs');
+      const os = require('node:os');
+      const [listenersPath, statePath, cliPath, command, dbPath, stateDir, nativeId, socketPath, homeRoot, tempRoot] = process.argv.slice(1);
+      setTimeout(() => process.exit(124), 5000).unref();
+      process.on('uncaughtExceptionMonitor', error => fs.writeSync(1, 'uncaught ' + error.code + ' ' + error.syscall));
+      const originalUserInfo = os.userInfo;
+      os.userInfo = () => ({ ...originalUserInfo(), homedir: homeRoot });
+      const originalRealpath = fs.realpathSync;
+      fs.realpathSync = (target, ...args) => String(target) === '/tmp' ? tempRoot : originalRealpath(target, ...args);
+      const { SurfaceState } = require(statePath);
+      const state = new SurfaceState(dbPath);
+      const commands = require(listenersPath)({
+        openState: () => ({ paths: { stateDir, db: dbPath }, state }),
+        required: (args, key) => args[key],
+        requestGatewayRecovery: () => ({ requested: true }),
+        cliPath
+      });
+      commands[command]({ 'native-id': nativeId, socket: socketPath }).catch(error => {
+        fs.writeSync(1, 'rejected ' + error.message);
+        process.exit(3);
+      });
+    `;
+    const child = spawn(process.execPath, ['-e', childScript, path.resolve('src/cli/claude-listeners.js'), path.resolve('src/state.js'),
+      path.resolve('src/cli.js'), command, f.db, f.dir, CLAUDE_ID, f.socket, SUITE_HOME_ROOT, SUITE_SHARED_TEMP_ROOT], { stdio: ['pipe', 'pipe', 'pipe'] });
+    child.stderr.destroy();
+    const childExit = once(child, 'exit');
+    t.after(async () => {
+      child.stdin.destroy();
+      await childExit.catch(() => {});
+    });
+    let reported = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', chunk => { reported += chunk; });
+
+    const [code, signal] = await childExit;
+    assert.deepEqual({ code, signal, reported }, { code: 1, signal: null, reported: 'uncaught EPIPE write' });
+    assert.ok(identityProbes >= 2, `the listener must reach the wait before its first line, saw ${identityProbes} identity probes`);
+    assert.equal(incumbent.ready, true);
+    assert.ok(socketOwnership.sameSocketLockOwnerSnapshot(incumbentLock, socketOwnership.readSocketLockOwnerSnapshot(lockPath)));
+    await incumbent.stop();
+    assert.equal(socketOwnership.readSocketLockOwnerSnapshot(lockPath), undefined, 'the ended listener took no lock');
+    assert.equal(fs.existsSync(f.socket), false, 'the ended listener bound no socket');
+  });
+}
+
 test('Monitor stdout close cancels a waiter while incumbent stays ready', { timeout: 8000 }, async t => {
   const f = bindFixture(t);
   const incumbent = new ClaudeChannel({ state: f.state, nativeId: CLAUDE_ID, socketPath: f.socket, mcp: quietMcp() });
