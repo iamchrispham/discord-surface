@@ -6,6 +6,13 @@ const { spawn, spawnSync } = require('node:child_process');
 const { MESSAGE_STATES } = require('../src/state');
 const { deriveLiaisonFacts, rawReceiptFor, runLiaisonDraft, validateLiaisonSelection } = require('../src/liaison');
 const { CLI_PATH, fixture, waitForFile, waitForProcessGone, liaisonChild, liaisonReceiptFixture, waitForChild } = require('./surface-fixtures');
+const { CHILD_KILL_MS } = require('./child-process-limits');
+
+// A kill that lands ends the child by a signal. One that misses leaves the child to exit on its own deadline with a code.
+function assertKilled({ code, signal }) {
+  assert.equal(code, null, `child exited on its own with code ${code}`);
+  assert.match(signal, /^SIG(TERM|KILL)$/);
+}
 
 test('simulated: liaison draft reads one pending receipt without changing forwarding custody', async () => {
   const { dir, state } = liaisonReceiptFixture({ ready: false });
@@ -94,18 +101,18 @@ test('simulated: liaison timeout kills child process group and preserves receipt
   const { state, dir } = liaisonReceiptFixture();
   const promptPath = path.join(dir, 'timeout-prompt.txt');
   const pidPath = path.join(dir, 'timeout-pid.txt');
-  let childPid = null;
+  let childExit = null;
   const result = await runLiaisonDraft({
     state,
     receiptId: '101',
     timeoutMs: 50,
     terminationGraceMs: 20,
     buildCommand: liaisonChild(dir, 'timeout', promptPath, pidPath),
-    onSpawn: child => { childPid = child.pid; }
+    onSpawn: child => { childExit = waitForChild(child); }
   });
   assert.equal(result.draft, null);
   assert.equal(result.reason, 'timeout');
-  await waitForProcessGone(childPid);
+  assertKilled(await childExit);
   assert.ok(state.getTransportReceipt('101'));
   state.close();
 });
@@ -115,22 +122,23 @@ test('simulated: liaison cancellation kills child process and does not touch nat
   const promptPath = path.join(dir, 'cancel-prompt.txt');
   const pidPath = path.join(dir, 'cancel-pid.txt');
   const controller = new AbortController();
-  let childPid = null;
+  let childExit = null;
   const pending = runLiaisonDraft({
     state,
     receiptId: '101',
     signal: controller.signal,
-    timeoutMs: 1000,
+    // The cancel under test is sent once the child is running, so the draft's own kill must outlast a slow start.
+    timeoutMs: CHILD_KILL_MS,
     terminationGraceMs: 20,
     buildCommand: liaisonChild(dir, 'cancel', promptPath, pidPath),
-    onSpawn: child => { childPid = child.pid; }
+    onSpawn: child => { childExit = waitForChild(child); }
   });
   await waitForFile(pidPath);
   controller.abort();
   const result = await pending;
   assert.equal(result.draft, null);
   assert.equal(result.reason, 'cancelled');
-  await waitForProcessGone(childPid);
+  assertKilled(await childExit);
   assert.equal(state.getMessage('101').state, MESSAGE_STATES.ACCEPTED);
   state.close();
 });
@@ -140,13 +148,14 @@ test('simulated: public liaison SIGTERM aborts the child group before closing st
   state.close();
   const preloadPath = path.join(dir, 'liaison-spawn-preload.cjs');
   const childPidPath = path.join(dir, 'liaison-public-child.pid');
+  const childSelfExitPath = path.join(dir, 'liaison-public-child.self-exit');
   fs.writeFileSync(preloadPath, `
 const fs = require('node:fs');
 const { publishFixtureFile } = require(${JSON.stringify(path.join(__dirname, 'fixture-publication.js'))});
 const childProcess = require('node:child_process');
 const originalSpawn = childProcess.spawn;
 childProcess.spawn = (_command, _args, options) => {
-  const child = originalSpawn(process.execPath, ['-e', "process.stdin.resume(); process.on('SIGTERM', () => {}); setInterval(() => {}, 1000); setTimeout(() => process.exit(124), 7000);"], options);
+  const child = originalSpawn(process.execPath, ['-e', "process.stdin.resume(); process.on('SIGTERM', () => {}); setInterval(() => {}, 1000); setTimeout(() => { require('node:fs').writeFileSync(process.env.DISCORD_SURFACE_TEST_CHILD_SELF_EXIT, ''); process.exit(124); }, 7000);"], options);
   publishFixtureFile(process.env.DISCORD_SURFACE_TEST_CHILD_PID, String(child.pid));
   return child;
 };
@@ -155,7 +164,8 @@ childProcess.spawn = (_command, _args, options) => {
     env: {
       ...process.env,
       NODE_OPTIONS: `${process.env.NODE_OPTIONS ? `${process.env.NODE_OPTIONS} ` : ''}--require ${preloadPath}`,
-      DISCORD_SURFACE_TEST_CHILD_PID: childPidPath
+      DISCORD_SURFACE_TEST_CHILD_PID: childPidPath,
+      DISCORD_SURFACE_TEST_CHILD_SELF_EXIT: childSelfExitPath
     },
     stdio: ['ignore', 'pipe', 'pipe']
   });
@@ -165,7 +175,7 @@ childProcess.spawn = (_command, _args, options) => {
   cli.stderr.on('data', chunk => { stderr += chunk; });
   let childPid = null;
   try {
-    await waitForFile(childPidPath, 2000);
+    await waitForFile(childPidPath);
     childPid = Number(fs.readFileSync(childPidPath, 'utf8'));
     process.kill(cli.pid, 'SIGTERM');
     const exit = await waitForChild(cli);
@@ -173,7 +183,8 @@ childProcess.spawn = (_command, _args, options) => {
     const output = JSON.parse(stdout);
     assert.equal(output.status, 'unavailable');
     assert.equal(output.reason, 'cancelled');
-    await waitForProcessGone(childPid, 1000);
+    await waitForProcessGone(childPid);
+    assert.equal(fs.existsSync(childSelfExitPath), false, 'the child outlived the cancel and exited on its own deadline');
   } finally {
     if (cli.exitCode === null && cli.signalCode === null) cli.kill('SIGKILL');
     if (childPid) {

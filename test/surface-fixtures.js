@@ -4,6 +4,8 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { SurfaceState } = require('../src/state');
+// Every wait in this file defaults to a child's start budget, so a slow start under load is not read as a failure.
+const { CHILD_SELF_EXIT_MS } = require('./child-process-limits');
 
 const CODEX_ID = '9caa5d21-2169-429d-918b-5f08651b5dbd';
 
@@ -82,7 +84,7 @@ function lockArtifacts(identity, repoKey, provider, owner) {
   fs.writeFileSync(identity.checkpoint, `repository: ${repoKey}\nvendor: ${provider}\nowner-session: ${owner}\nstate: successor-ready\n`, { mode: 0o600 });
 }
 
-async function waitForFile(file, timeoutMs = 1000) {
+async function waitForFile(file, timeoutMs = CHILD_SELF_EXIT_MS) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (fs.existsSync(file)) return;
@@ -91,7 +93,7 @@ async function waitForFile(file, timeoutMs = 1000) {
   throw new Error(`timed out waiting for ${file}`);
 }
 
-async function waitForProcessGone(pid, timeoutMs = 1000) {
+async function waitForProcessGone(pid, timeoutMs = CHILD_SELF_EXIT_MS) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try { process.kill(pid, 0); } catch (error) { if (error.code === 'ESRCH') return; throw error; }
@@ -141,7 +143,7 @@ function collectStdoutJson(child) {
   child.stdout.on('error', fail);
   return {
     events,
-    waitForCount(count, timeoutMs = 2000) {
+    waitForCount(count, timeoutMs = CHILD_SELF_EXIT_MS) {
       if (failure) return Promise.reject(failure);
       if (events.length >= count) return Promise.resolve();
       return new Promise((resolve, reject) => {
@@ -157,7 +159,7 @@ function collectStdoutJson(child) {
   };
 }
 
-async function waitForCondition(predicate, timeoutMs = 1000) {
+async function waitForCondition(predicate, timeoutMs = CHILD_SELF_EXIT_MS) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (predicate()) return;

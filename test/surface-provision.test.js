@@ -9,6 +9,7 @@ const { createSurfaceConsumer, DiscordGateway } = require('../src/discord');
 const { bindingArgs, conductorMarker, ensureProvisionedChannel, migrateLegacyTopic } = require('../src/cli');
 const { conductorMarkerMatches, topicWithReadiness } = require('../src/topic');
 const { CODEX_ID, CLAUDE_ID, SUCCESSOR_ID, LOCKF, CLI_PATH, fixture, discordMessage, historyPermissions, lockfRun, waitForFile, waitForChild, providers } = require('./surface-fixtures');
+const { CHILD_SELF_EXIT_MS } = require('./child-process-limits');
 
 test('simulated: empty Discord history requires known effective read permission', async () => {
   for (const [label, allowed, known] of [['revoked', false, true], ['unknown', false, false]]) {
@@ -266,7 +267,8 @@ test('simulated: installed lockf creates, excludes, releases, and retains the lo
   assert.equal(fs.existsSync(lockPath), true);
   const inode = fs.statSync(lockPath).ino;
 
-  const holder = spawn(LOCKF, ['-t', '2', '-k', lockPath, process.execPath, '-e', `${write(heldMarker)}; setTimeout(() => {}, 500)`], { stdio: 'ignore' });
+  // The holder keeps the lock until its stdin closes, so the contender's start never races a fixed hold time.
+  const holder = spawn(LOCKF, ['-t', '2', '-k', lockPath, process.execPath, '-e', `${write(heldMarker)}; setTimeout(() => process.exit(124), ${CHILD_SELF_EXIT_MS}); process.stdin.on('end', () => process.exit(0)).resume()`], { stdio: ['pipe', 'ignore', 'ignore'] });
   let crashed = null;
   try {
     await waitForFile(heldMarker);
@@ -274,6 +276,7 @@ test('simulated: installed lockf creates, excludes, releases, and retains the lo
     assert.equal(contender.error, undefined, contender.error?.message);
     assert.equal(contender.status, 75, contender.stderr);
     assert.equal(fs.existsSync(contenderMarker), false);
+    holder.stdin.end();
     const holderResult = await waitForChild(holder);
     assert.equal(holderResult.code, 0);
     const second = lockfRun(lockPath, write(secondMarker));
@@ -289,6 +292,7 @@ test('simulated: installed lockf creates, excludes, releases, and retains the lo
     assert.equal(fs.existsSync(afterCrashMarker), true);
     assert.equal(fs.statSync(lockPath).ino, inode);
   } finally {
+    holder.stdin.end();
     if (holder.exitCode === null) holder.kill('SIGTERM');
     if (holder.exitCode === null) await waitForChild(holder).catch(() => {});
     if (crashed?.exitCode === null) crashed.kill('SIGTERM');

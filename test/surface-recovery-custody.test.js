@@ -9,6 +9,7 @@ const { createSurfaceConsumer, DiscordGateway } = require('../src/discord');
 const { gatewayProcessStatus, pathsFor, requestGatewayRecovery } = require('../src/cli');
 const { CODEX_ID, CLI_PATH, fixture, discordMessage, waitForFile, waitForProcessGone, waitForCondition, providers } = require('./surface-fixtures');
 const { waitForFixturePidRecord } = require('./fixture-publication');
+const { CHILD_SELF_EXIT_MS } = require('./child-process-limits');
 
 test('simulated: status distinguishes matching, stopped, stale, and unknown Gateway owners', async () => {
   const { dir, db, state } = fixture('gateway-status.sqlite');
@@ -42,7 +43,7 @@ require.cache[target].exports = { ...loaded, DiscordGateway: FixtureGateway };
     stdio: 'ignore'
   });
   try {
-    await waitForFixturePidRecord(paths.pid, 1000);
+    await waitForFixturePidRecord(paths.pid, CHILD_SELF_EXIT_MS);
     fs.writeFileSync(paths.pid, JSON.stringify({ pid: matching.pid, guildId: 'guild-1', stateDir: dir, db, command: 'run', startedAt: new Date().toISOString() }), { mode: 0o600 });
     const running = status();
     assert.equal(running.state, 'running');
