@@ -115,6 +115,10 @@ function createSchemaMigration({ SCHEMA_VERSION, StateCorruptError, parseJson, c
           );
           UPDATE meta SET value='1.2' WHERE key='schema';
         `);
+        // The open re-enters after this COMMIT, so a version a trigger or view on meta holds at 1.1 would repeat the step until the stack runs out.
+        if (this.db.prepare("SELECT value FROM meta WHERE key='schema'").get()?.value === '1.1') {
+          throw new StateCorruptError('state schema is still 1.1 after its migration step: a trigger or view on meta blocks the version update');
+        }
         this.db.exec('COMMIT');
       } catch (error) {
         try { this.db.exec('ROLLBACK'); } catch {}

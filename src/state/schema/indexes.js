@@ -94,7 +94,13 @@ function transactionOpen(db) {
   } catch {
     return true;
   }
-  db.exec('COMMIT');
+  // A write statement still running on the connection refuses this COMMIT. The rollback drops its writes, which a BEGIN left open would drop at close.
+  try {
+    db.exec('COMMIT');
+  } catch (error) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw error;
+  }
   return false;
 }
 
