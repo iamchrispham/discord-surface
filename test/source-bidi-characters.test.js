@@ -34,10 +34,21 @@ const codePoints = characters => characters.map(character => `U+${character.code
 const printable = name => name.replace(BIDI_CONTROL, character => `\\u${character.codePointAt(0).toString(16).toUpperCase()}`);
 
 // lstat on the file follows a symlinked folder above it, so each folder is checked on its own.
-function symlinkedFolder(root, relativePath) {
-  const folders = relativePath.split('/').slice(0, -1);
-  return folders.map((_, index) => folders.slice(0, index + 1).join('/'))
-    .find(folder => fs.lstatSync(path.join(root, folder), { throwIfNoEntry: false })?.isSymbolicLink());
+// No entry and no refusal means the path is absent under real folders the scan could search.
+function diskEntry(root, relativePath) {
+  const parts = relativePath.split('/');
+  for (let depth = 1; depth <= parts.length; depth += 1) {
+    const where = parts.slice(0, depth).join('/');
+    let entry;
+    try {
+      entry = fs.lstatSync(path.join(root, where), { throwIfNoEntry: false });
+    } catch (error) {
+      return { refusal: `is tracked, and the scan cannot look it up on disk (${error.code} at ${printable(where)})` };
+    }
+    if (!entry || depth === parts.length) return { entry };
+    if (entry.isSymbolicLink()) return { refusal: `is under ${printable(where)}, which is a symlink on disk, so the scan does not read it` };
+    if (!entry.isDirectory()) return { refusal: `is under ${printable(where)}, which is not a folder on disk` };
+  }
 }
 
 // Listing an extension that tracked text files use would take them out of the scan, and no extension cannot be listed.
@@ -113,13 +124,14 @@ function rawBidiLines(root, runGit = (args, input) => scanGit(root, args, input)
   if (failure) throw new Error(`git cat-file answered every entry and then failed: ${failure}`);
   if (offset !== reply.length) throw new Error('git cat-file sent more than the scan asked for');
   for (const [relativePath, mode] of paths) {
-    // A file git reports deleted has no bytes on disk, and its staged copy is read above.
-    if (mode === '160000' || deleted.has(relativePath)) continue;
+    // A submodule is refused by name above.
+    if (mode === '160000') continue;
     const label = printable(relativePath);
-    const linkedFolder = symlinkedFolder(root, relativePath);
-    if (linkedFolder) { unreadable.push(`${label} is under ${printable(linkedFolder)}, which is a symlink on disk, so the scan does not read it`); continue; }
+    const { entry, refusal } = diskEntry(root, relativePath);
+    if (refusal) { unreadable.push(`${label} ${refusal}`); continue; }
+    // A file git reports deleted has no bytes on disk, and its staged copy is read above.
+    if (!entry && deleted.has(relativePath)) continue;
     const file = path.join(root, relativePath);
-    const entry = fs.lstatSync(file, { throwIfNoEntry: false });
     if (entry?.isSymbolicLink() && mode === '120000') continue;
     if (!entry?.isFile()) { unreadable.push(`${label} is tracked but is not a file on disk`); continue; }
     if (!BINARY_EXTENSIONS.has(extensionOf(relativePath))) read(disk, label, extensionOf(relativePath), fs.readFileSync(file));
@@ -398,6 +410,46 @@ test('a tracked file under a folder that is a symlink on disk fails the check by
   assert.throws(() => rawBidiLines(root), {
     actual: ['src/nested/a.ts is under src/nested, which is a symlink on disk, so the scan does not read it']
   });
+});
+
+test('a tracked folder replaced on disk by a symlink fails the check by name when git reports its file deleted, whether the link points at a folder without the file or nowhere', t => {
+  for (const target of ['elsewhere', 'nowhere']) {
+    const root = trackedFixture(t, { 'README.md': '# Title\n', 'src/nested/a.ts': '1;\n' });
+    fs.mkdirSync(path.join(root, 'elsewhere'));
+    fs.rmSync(path.join(root, 'src', 'nested'), { recursive: true });
+    fs.symlinkSync(path.join('..', target), path.join(root, 'src', 'nested'));
+    assert.equal(git(root, ['ls-files', '--deleted']), 'src/nested/a.ts\n');
+    assert.throws(() => rawBidiLines(root), {
+      actual: ['src/nested/a.ts is under src/nested, which is a symlink on disk, so the scan does not read it']
+    }, target);
+  }
+});
+
+test('a tracked folder replaced on disk by a file fails the check by name when git reports its file deleted', t => {
+  const root = trackedFixture(t, { 'README.md': '# Title\n', 'src/nested/a.ts': '1;\n' });
+  fs.rmSync(path.join(root, 'src', 'nested'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'src', 'nested'), '1;\n');
+  assert.equal(git(root, ['ls-files', '--deleted']), 'src/nested/a.ts\n');
+  assert.throws(() => rawBidiLines(root), { actual: ['src/nested/a.ts is under src/nested, which is not a folder on disk'] });
+});
+
+test('a tracked file under a folder the scan cannot search fails the check by name instead of being taken as deleted', t => {
+  const root = trackedFixture(t, { 'README.md': '# Title\n', 'src/nested/a.ts': '1;\n' });
+  fs.writeFileSync(path.join(root, 'src', 'nested', 'a.ts'), `const a = '${OVERRIDE}';\n`);
+  const folder = path.join(root, 'src', 'nested');
+  fs.chmodSync(folder, 0o000);
+  try {
+    let searchable = true;
+    try { fs.readdirSync(folder); } catch { searchable = false; }
+    // A user that mode 000 does not stop, such as root, reads the file, so the check reports its line instead.
+    if (searchable) assert.deepEqual(rawBidiLines(root), ['src/nested/a.ts:1 U+202E (on disk only)']);
+    else {
+      assert.equal(git(root, ['ls-files', '--deleted']), 'src/nested/a.ts\n');
+      assert.throws(() => rawBidiLines(root), { actual: ['src/nested/a.ts is tracked, and the scan cannot look it up on disk (EACCES at src/nested/a.ts)'] });
+    }
+  } finally {
+    fs.chmodSync(folder, 0o755);
+  }
 });
 
 test('a tracked file replaced on disk by a symlink to a file that holds a character fails the check by name instead of being skipped', t => {
