@@ -57,19 +57,17 @@ test('simulated: attachment metadata survives intake, reopen, and native payload
   assert.match(event.content, /Attachment references supplied by the user/);
   assert.deepEqual(event.attachments, [attachment]);
 
-  let codexArgs;
+  let codexSubmission;
   let codexEnv;
-  const provider = new CodexProvider({ root: path.join(dir, 'sessions'), run: async (_command, args, options) => {
-    codexArgs = args;
+  const provider = new CodexProvider({ root: path.join(dir, 'sessions'), run: async (_command, submission, options) => {
+    codexSubmission = submission;
     codexEnv = options.env;
     return { status: 'not_submitted', error: new Error('fixture') };
   } });
   const outcome = await provider.dispatch(textMessage);
   assert.equal(outcome.status, 'not_submitted');
   assert.equal(codexEnv.CODEX_HOME, dir);
-  const messageIndex = codexArgs.indexOf('--message');
-  assert.ok(messageIndex >= 0);
-  assert.match(codexArgs[messageIndex + 1], /image\.png/);
+  assert.match(codexSubmission.text, /image\.png/);
   reopened.close();
 });
 

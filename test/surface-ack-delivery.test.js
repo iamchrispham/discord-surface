@@ -20,14 +20,14 @@ test('simulated: native pickup ACK is explicit, idempotent, and included in the 
   state.claimDispatch('101');
   const message = state.getMessage('101');
   const command = acknowledgmentCommand(message, state.dbPath);
-  let codexArgs;
-  const provider = new CodexProvider({ root: sessionRoot, acknowledgmentFor: item => acknowledgmentCommand(item, state.dbPath), run: async (_command, args) => {
-    codexArgs = args;
+  let codexSubmission;
+  const provider = new CodexProvider({ root: sessionRoot, acknowledgmentFor: item => acknowledgmentCommand(item, state.dbPath), run: async (_command, submission) => {
+    codexSubmission = submission;
     return { status: 'submitted' };
   } });
   const dispatched = await provider.dispatch(message);
   assert.equal(dispatched.status, 'submitted');
-  const prompt = codexArgs[codexArgs.indexOf('--message') + 1];
+  const prompt = codexSubmission.text;
   assert.match(prompt, /At pickup, acknowledge this exact message/);
   assert.match(prompt, new RegExp(command.map(part => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*')));
   assert.deepEqual(recordNativeAcknowledgment(state, {

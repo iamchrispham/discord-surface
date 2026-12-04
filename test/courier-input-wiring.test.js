@@ -28,8 +28,8 @@ test('configured Codex provider queues persisted-input program', async t => {
   const provider = new CodexProvider({
     command: 'codex',
     root: f.sessionRoot,
-    run: async (command, args, options) => {
-      runs.push({ command, args, options });
+    run: async (command, submission, options) => {
+      runs.push({ command, submission, options });
       return { status: DISPATCH_STATUSES.SUBMITTED };
     },
     courierInputFor: envelope => {
@@ -59,10 +59,8 @@ test('configured Codex provider queues persisted-input program', async t => {
   // deterministic reader program instead of the raw payload.
   assert.equal(runs.length, 1);
   assert.equal(runs[0].command, 'codex');
-  assert.deepEqual(runs[0].args.slice(0, 3), ['queue', '--thread', COURIER_NATIVE]);
-  const messageIndex = runs[0].args.indexOf('--message');
-  assert.ok(messageIndex > 0, 'queue args carry the forwarding prompt');
-  const queued = runs[0].args[messageIndex + 1];
+  assert.equal(runs[0].submission.threadId, COURIER_NATIVE);
+  const queued = runs[0].submission.text;
   assert.ok(queued.includes('```javascript'), 'queued prompt is the deterministic reader program');
   assert.ok(!queued.includes(attempt.envelope.prompt), 'queued prompt must not contain the raw persisted prompt');
   assert.ok(!queued.includes(attempt.envelope.wire), 'queued prompt must not contain the raw wire');
@@ -112,14 +110,14 @@ test('default Gateway provider uses current package input reader', async t => {
 
     // Intercept only the queue transport so the real default provider's
     // dispatchCourier path queues the deterministic program.
-    provider.run = async (command, args, options) => {
-      runs.push({ command, args, options });
+    provider.run = async (command, submission, options) => {
+      runs.push({ command, submission, options });
       return { status: DISPATCH_STATUSES.SUBMITTED };
     };
     const result = await provider.dispatchCourier(attempt.envelope);
     assert.equal(result.status, DISPATCH_STATUSES.SUBMITTED);
     assert.equal(runs.length, 1);
-    const queued = runs[0].args[runs[0].args.indexOf('--message') + 1];
+    const queued = runs[0].submission.text;
     assert.ok(queued.includes('```javascript'), 'default Gateway provider queues deterministic mode');
     assert.ok(!queued.includes(attempt.envelope.prompt), 'default Gateway provider must not queue the raw prompt');
     assert.ok(!queued.includes(attempt.envelope.wire), 'default Gateway provider must not queue the raw wire');

@@ -6,15 +6,10 @@ const path = require('node:path');
 const { EventEmitter, getEventListeners } = require('node:events');
 const { postUnixJson } = require('../src/native');
 const { SurfaceState, MESSAGE_STATES } = require('../src/state');
-const { CodexProvider, finalText, observeCodexReply, observeSubmitted, readInitialCursor, runCodex } = require('../src/native');
+const { CodexProvider, finalText, observeCodexReply, observeSubmitted, readInitialCursor } = require('../src/native');
 const { createSurfaceConsumer, DiscordGateway } = require('../src/discord');
 const { ClaudeChannel } = require('../src/claude-channel');
 const { CODEX_ID, CLAUDE_ID, fixture, discordMessage, historyPermissions, providers } = require('./surface-fixtures');
-
-test('simulated: exact native rollout rejection is definitely not submitted', async () => {
-  const result = await runCodex(process.execPath, ['-e', "console.error('no rollout found for thread id 9caa5d21-2169-429d-918b-5f08651b5dbd (code -32603)'); process.exit(1)"]);
-  assert.equal(result.status, 'not_submitted');
-});
 
 test('simulated: Unicode and split JSONL observation keeps a byte cursor and finds only the exact final marker', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-surface-jsonl-'));
