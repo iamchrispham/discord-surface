@@ -130,7 +130,7 @@ export async function pinIncumbent(options: StartupRecoveryOptions): Promise<Inc
   let lockOwner: socketOwnership.OwnerMarkerSnapshot | undefined;
   try { lockOwner = readLock(lockPath); } catch { return null; }
   if (!lockOwner || !lockOwner.owner.identity || !lockOwner.owner.generation || !socketOwnership.socketLockOwnerAlive(lockOwner.owner)) return null;
-  // A live lock whose socket is gone or not answering ready is a listener partway through stop: wait for it.
+  // A live lock whose socket is gone or not answering ready can be a listener partway through stop: wait for it to leave.
   const pin: IncumbentPin = { binding: { ...options.binding }, socketIdentity, lockPath, lockOwner };
   if (!socketIdentity) return pin;
   let listener: ClaudeChannelIdentity;
@@ -170,10 +170,11 @@ export async function waitForIncumbentVacancy(options: StartupRecoveryOptions, p
     if (!pin.socketIdentity || !sameSocketIdentity(pin.socketIdentity, socketIdentity)) {
       throw new Error('Claude channel incumbent socket was replaced during startup recovery');
     }
-    if (lockOwner && !samePinnedLock(pin, lockOwner)) {
+    if (!lockOwner) return;
+    if (!samePinnedLock(pin, lockOwner)) {
       throw new Error('Claude channel incumbent lock was replaced during startup recovery');
     }
-    if (lockOwner && !socketOwnership.socketLockOwnerAlive(lockOwner.owner)) return;
+    if (!socketOwnership.socketLockOwnerAlive(lockOwner.owner)) return;
     let listener: ClaudeChannelIdentity | undefined;
     try { listener = await probe(options); }
     catch (error) {

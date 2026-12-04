@@ -140,6 +140,32 @@ test('a socket bound under a pinned lock with no socket is refused as a replacem
   assert.equal((await requestOverSocket(f.socket, { requestPath: '/other' })).body, 'successor');
 });
 
+async function bindStaleSocket(socket) {
+  const server = net.createServer();
+  await listenOn(server, socket);
+  const aside = path.join(path.dirname(socket), 'aside.sock');
+  fs.renameSync(socket, aside);
+  await closeListeningServer(server);
+  fs.renameSync(aside, socket);
+}
+
+test('a stale socket left behind when the pinned lock is released does not hold the newcomer', { timeout: 8000 }, async t => {
+  const f = bindFixture(t);
+  await bindStaleSocket(f.socket);
+  const releaseLock = socketOwnership.acquireSocketLock(f.socket);
+  t.after(() => releaseLock());
+
+  const waiting = await startWaiter(t, f);
+  assertWaiting(waiting.starting);
+  releaseLock();
+  waiting.waitScheduler.release();
+  await waitForCondition(() => waiting.starting.settled || waiting.waitScheduler.pending > 0, 'waiter must settle or keep waiting');
+  assert.equal(waiting.starting.settled, true, 'the newcomer must stop waiting once the pinned lock is released');
+  await waiting.starting.promise;
+  assert.equal(waiting.waiter.ready, true);
+  assert.equal((await requestOverSocket(f.socket)).statusCode, 200);
+});
+
 const UNLOCKED_REPLACEMENTS = {
   'answers 503': async socket => {
     const server = http.createServer((request, response) => {
@@ -150,12 +176,7 @@ const UNLOCKED_REPLACEMENTS = {
     return { close: () => closeListeningServer(server) };
   },
   'refuses the connection': async socket => {
-    const server = net.createServer();
-    await listenOn(server, socket);
-    const aside = path.join(path.dirname(socket), 'aside.sock');
-    fs.renameSync(socket, aside);
-    await closeListeningServer(server);
-    fs.renameSync(aside, socket);
+    await bindStaleSocket(socket);
     return { close: async () => {} };
   }
 };
@@ -166,17 +187,19 @@ for (const [kind, bindReplacement] of Object.entries(UNLOCKED_REPLACEMENTS)) {
     const incumbent = new ClaudeChannel({ state: f.state, nativeId: CLAUDE_ID, socketPath: f.socket, mcp: quietMcp() });
     await incumbent.start();
     t.after(async () => { await incumbent.stop().catch(() => {}); });
-    const { waitScheduler, starting } = await startWaiter(t, f);
+    const { waiter, waitScheduler, starting } = await startWaiter(t, f);
     assertWaiting(starting);
     await incumbent.stop();
     const replacement = await bindReplacement(f.socket);
+    const replacementIdentity = socketOwnership.socketPathIdentity(f.socket);
     t.after(() => replacement.close());
     assert.equal(lockHeld(f.socket), false, 'the replacement must hold no lock, so only socket identity can tell it apart');
 
     waitScheduler.release();
     await waitForCondition(() => starting.settled || waitScheduler.pending > 0, 'waiter must refuse or keep waiting');
     assert.equal(starting.settled, true, 'waiter must refuse the replacement instead of waiting on it');
-    assert.match(starting.error.message, /incumbent socket was replaced during startup recovery/);
-    assert.equal(fs.lstatSync(f.socket).isSocket(), true);
+    assert.match(String(starting.error?.message), /incumbent socket was replaced during startup recovery/);
+    assert.equal(waiter.ready, false);
+    assert.deepEqual(socketOwnership.socketPathIdentity(f.socket), replacementIdentity, 'the replacement socket must be left in place');
   });
 }
