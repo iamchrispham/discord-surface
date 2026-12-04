@@ -377,6 +377,26 @@ test('a live message whose attachment gap cannot be recorded is caught up by the
   assert.deepEqual(catchUps, ['101']);
 });
 
+test('a live attachment gap recovery whose history read fails runs again and dispatches the message held behind it', { timeout: 30_000 }, async t => {
+  const { f, lines } = await startedFixture(t);
+  const gapped = f.message('101', '1000');
+  f.history.set('1000', [gapped]);
+  f.fail({ kind: 'history', id: '1000', status: 503 });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await f.gateway.recordLiveAttachmentGap(gapped, f.state.getBinding('1000'), attachmentFailure());
+  await flushUntil(() => lines.some(line => line.startsWith('live attachment recovery failed:')));
+  f.fail(null);
+  const held = f.message('102', '1000');
+  f.history.set('1000', [gapped, held]);
+  f.gateway.boundMessage(held);
+  await Promise.allSettled([...f.gateway.inFlight]);
+  assert.equal(f.dispatched.length, 0);
+  await runHandoff(t, f.gateway);
+  assert.equal(await flushUntil(() => f.dispatched.some(message => message.id === '102')), true, lines.join('\n'));
+  assert.equal(f.gateway.attachmentIntakeBlockedChannels.has('1000'), false);
+  assert.ok(lines.some(line => line.startsWith('live attachment recovery failed:')), lines.join('\n'));
+});
+
 test('a live attachment gap recovery whose cursor write fails runs again and releases the channel', { timeout: 30_000 }, async t => {
   const { f, lines } = await startedFixture(t);
   const message = f.message('101', '1000');

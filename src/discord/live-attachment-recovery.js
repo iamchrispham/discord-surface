@@ -133,6 +133,8 @@ function createLiveAttachmentRecoveryHandlers({ BindingError, recoveryKind, bind
           clearPending();
           return;
         }
+        // Transport recovery reports a failed pass as a result, so rethrow it for the hand-off to run the recovery again.
+        if (recovery.error) throw recovery.error;
         if (!this.state.getMessage(message.id)) {
           const retry = await this.retryPendingLiveAttachment(intakeChannelId);
           if (!retry.attempted) return;
