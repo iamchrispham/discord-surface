@@ -8,14 +8,22 @@ const { runFullGate, nodeOptionTokens } = require('./full-gate');
 
 const root = path.resolve(__dirname, '..');
 const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+// test/test-registration.test.js imports this, so registration and the runner agree on which test files run.
+const RUNNABLE_TEST_FILE = /^test\/.+\.(?:js|cjs)$/;
 
-function validSelection(suites) {
+function unrunnableTestFile(file) {
+  return RUNNABLE_TEST_FILE.test(file) ? null : `${file} cannot run: the test runner runs only .js and .cjs files under test/, so rename or move it`;
+}
+
+function selectionRefusal(suites) {
+  const unrunnable = suites.find(file => !file.startsWith('-') && unrunnableTestFile(file));
+  if (unrunnable) return unrunnableTestFile(unrunnable);
   const registered = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).scripts.test.split(/\s+/).slice(2);
   const selectionOption = /^--test(?:-name-pattern|-skip-pattern|-only|-shard)(?:=|$)/;
-  const explicitFiles = suites.every(file => /^test\/.+\.(?:js|cjs)$/.test(file));
+  const explicitFiles = suites.every(file => RUNNABLE_TEST_FILE.test(file));
   const completeList = suites.length > 0 && explicitFiles && new Set(suites).size === suites.length && JSON.stringify(suites) === JSON.stringify(registered);
   const selectionRequested = nodeOptionTokens(process.env.NODE_OPTIONS || '').some(token => selectionOption.test(token.replace(/_/g, '-')));
-  return completeList && !selectionRequested;
+  return completeList && !selectionRequested ? null : 'test gate requires the complete registered suite list without selection options';
 }
 
 function pythonTestEnvironment(environment = process.env) {
@@ -31,8 +39,9 @@ function pythonTestEnvironment(environment = process.env) {
 }
 
 async function body(suites) {
-  if (!validSelection(suites)) {
-    process.stderr.write('test gate requires the complete registered suite list without selection options\n');
+  const refusal = selectionRefusal(suites);
+  if (refusal) {
+    process.stderr.write(refusal + '\n');
     return 4;
   }
   const commands = [
@@ -56,8 +65,9 @@ async function body(suites) {
 }
 
 function main(suites = process.argv.slice(2)) {
-  if (!validSelection(suites)) {
-    process.stderr.write('test gate requires the complete registered suite list without selection options\n');
+  const refusal = selectionRefusal(suites);
+  if (refusal) {
+    process.stderr.write(refusal + '\n');
     process.exitCode = 4;
     return;
   }
@@ -68,4 +78,4 @@ function main(suites = process.argv.slice(2)) {
 
 if (require.main === module) main();
 
-module.exports = { runBody: body, pythonTestEnvironment };
+module.exports = { runBody: body, pythonTestEnvironment, selectionRefusal, unrunnableTestFile };
