@@ -184,6 +184,9 @@ function plannedRoomParts(source) {
   return { plan, result };
 }
 
+// The engine words a refused write freely, so the match is a TypeError on a real frozen target.
+const frozenWrite = target => error => error instanceof TypeError && typeof target === 'object' && target !== null && Object.isFrozen(target);
+
 function assertFrozenResult(plan, result) {
   assert.ok(Object.isFrozen(result), 'result must be frozen');
   assert.ok(Object.isFrozen(result.parts), 'parts array must be frozen');
@@ -568,10 +571,10 @@ test('room parts freeze the plan array and records', () => {
   const { plan, result } = plannedRoomParts(source);
 
   assertFrozenResult(plan, result);
-  assert.throws(() => { result.parts[0].content = 'tampered'; }, TypeError);
-  assert.throws(() => { result.parts.push(result.parts[0]); }, TypeError);
-  assert.throws(() => { plan.recipients[0].packetId = 'tampered'; }, TypeError);
-  assert.throws(() => { plan.recipients[0].target.nativeId = EXTRA_UUID; }, TypeError);
+  assert.throws(() => { result.parts[0].content = 'tampered'; }, frozenWrite(result.parts[0]));
+  assert.throws(() => { result.parts.push(result.parts[0]); }, frozenWrite(result.parts));
+  assert.throws(() => { plan.recipients[0].packetId = 'tampered'; }, frozenWrite(plan.recipients[0]));
+  assert.throws(() => { plan.recipients[0].target.nativeId = EXTRA_UUID; }, frozenWrite(plan.recipients[0].target));
   assert.equal(result.parts[0].content.length <= CONTENT_LIMIT, true);
 });
 
