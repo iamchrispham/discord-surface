@@ -12,13 +12,16 @@ const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
 const RUNNABLE_TEST_FILE = /^test\/.+\.(?:js|cjs)$/;
 
 function unrunnableTestFile(file) {
-  return RUNNABLE_TEST_FILE.test(file) ? null : `${file} cannot run: the test runner runs only .js and .cjs files under test/, so rename or move it`;
+  if (RUNNABLE_TEST_FILE.test(file)) return null;
+  const fromRoot = path.relative(root, path.resolve(root, file));
+  if (RUNNABLE_TEST_FILE.test(fromRoot)) return `${file} cannot run as written: pass it as ${fromRoot}`;
+  return `${file} cannot run: the test runner runs only .js and .cjs files under test/, so rename or move it`;
 }
 
-function selectionRefusal(suites) {
+function selectionRefusal(suites, projectRoot = root) {
   const unrunnable = suites.find(file => !file.startsWith('-') && unrunnableTestFile(file));
   if (unrunnable) return unrunnableTestFile(unrunnable);
-  const registered = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).scripts.test.split(/\s+/).slice(2);
+  const registered = JSON.parse(fs.readFileSync(path.join(projectRoot, 'package.json'), 'utf8')).scripts.test.split(/\s+/).slice(2);
   const selectionOption = /^--test(?:-name-pattern|-skip-pattern|-only|-shard)(?:=|$)/;
   const explicitFiles = suites.every(file => RUNNABLE_TEST_FILE.test(file));
   const completeList = suites.length > 0 && explicitFiles && new Set(suites).size === suites.length && JSON.stringify(suites) === JSON.stringify(registered);
