@@ -1,6 +1,12 @@
 const { readIntakeRecoveryExpectation } = require('./intake-recovery-expectation');
 
 function createRecoveryCommands({ required, openState, print, gatewayProcessStatus, requestGatewayRecovery, GATEWAY_CAPABILITIES }) {
+  // An expiry caught at read time or inside the write transaction gives scripts the same line and exit code.
+  function printGuardedOutcome(recovered, channelId, requestId) {
+    print({ status: recovered ? 'pending' : 'refused', channelId, requestId });
+    if (!recovered) process.exitCode = 1;
+  }
+
   function recoverCourier(args, dependencies = {}) {
     const messageId = required(args, 'courier-message-id');
     const attemptId = required(args, 'courier-attempt-id');
@@ -43,9 +49,17 @@ function createRecoveryCommands({ required, openState, print, gatewayProcessStat
     if (hasExpectation && mode !== 'intake') throw new Error('a guarded recovery requires --intake-channel-id');
     // Courier mode is exclusive and owns its own Gateway preflight before mutation.
     if (mode === 'courier') return recoverCourier(args);
-    const expectation = hasExpectation
-      ? readIntakeRecoveryExpectation(required(args, 'intake-expectation-file'), required(args, 'intake-channel-id'))
-      : null;
+    let expectation = null;
+    if (hasExpectation) {
+      const file = required(args, 'intake-expectation-file');
+      const channelId = required(args, 'intake-channel-id');
+      try {
+        expectation = readIntakeRecoveryExpectation(file, channelId);
+      } catch (error) {
+        if (error.code !== 'INTAKE_RECOVERY_EXPIRED') throw error;
+        return printGuardedOutcome(null, channelId, error.requestId);
+      }
+    }
     const { paths, state } = expectation ? openState(args, { requireCurrentSchema: true }) : openState(args);
     try {
       if (mode === 'board') {
@@ -90,9 +104,7 @@ function createRecoveryCommands({ required, openState, print, gatewayProcessStat
           } catch (error) {
             if (error.code !== 'INTAKE_RECOVERY_EXPIRED') throw error;
           }
-          print({ status: recovered ? 'pending' : 'refused', channelId, requestId });
-          if (!recovered) process.exitCode = 1;
-          return;
+          return printGuardedOutcome(recovered, channelId, requestId);
         }
         const thread = state.getThreadEnrollment(channelId);
         const activeThread = thread?.active ? thread : null;

@@ -124,42 +124,109 @@ test('guarded recovery leaves the index check to the next full open, so a stale 
     /unique index provision_conductor_unique cannot be built because existing rows repeat its key/);
 });
 
-test('all raw tuple fields, including nullable fields, are mandatory before opening state', t => {
+test('all raw tuple fields, including nullable fields, are mandatory before opening state, with or without a passed deadline', t => {
   const f = setup(t);
   let opens = 0;
   const hooks = { openState() { opens++; throw new Error('unexpected database open'); } };
-  for (const tuple of ['binding', 'watermark']) {
-    for (const field of Object.keys(f.proof[tuple])) {
-      const proof = structuredClone(f.proof);
-      delete proof[tuple][field];
-      f.write(proof);
-      assert.throws(() => run(f.args, hooks), /expectation/, tuple + '.' + field);
+  const link = path.join(f.dir, 'link');
+  fs.symlinkSync(f.file, link);
+  const errorOf = args => {
+    try {
+      run(args, hooks);
+    } catch (error) {
+      return error.code || error.message;
     }
-  }
-  for (const mutate of [
-    p => { p.deadlineMs = 0; }, p => { delete p.deadlineMs; }, p => { p.requestId = ''; },
-    p => { p.binding.active = true; }, p => { p.watermark.state = 'ready'; },
-    p => { p.watermark.detail = dns + ' extra'; }, p => { p.watermark.channel_id = '2000'; },
-    p => { p.binding.extra = 'unsafe'; }, p => { p.watermark.last_accepted_id = 119; }
-  ]) {
-    const proof = structuredClone(f.proof);
-    mutate(proof);
-    f.write(proof);
-    assert.throws(() => run(f.args, hooks), /intake|parent|expired/);
-  }
+    return assert.fail('an invalid expectation produced a response instead of an error');
+  };
+  const refusals = deadlineMs => {
+    const base = { ...structuredClone(f.proof), deadlineMs };
+    const errors = [];
+    for (const tuple of ['binding', 'watermark']) {
+      for (const field of Object.keys(f.proof[tuple])) {
+        const proof = structuredClone(base);
+        delete proof[tuple][field];
+        f.write(proof);
+        errors.push(errorOf(f.args));
+        assert.match(errors.at(-1), /expectation/, tuple + '.' + field);
+      }
+    }
+    for (const mutate of [
+      p => { delete p.deadlineMs; }, p => { p.requestId = ''; },
+      p => { p.binding.active = true; }, p => { p.watermark.state = 'ready'; },
+      p => { p.watermark.detail = dns + ' extra'; }, p => { p.watermark.channel_id = '2000'; },
+      p => { p.binding.extra = 'unsafe'; }, p => { p.watermark.last_accepted_id = 119; }
+    ]) {
+      const proof = structuredClone(base);
+      mutate(proof);
+      f.write(proof);
+      errors.push(errorOf(f.args));
+      assert.match(errors.at(-1), /intake|parent/);
+    }
+    f.write(base);
+    fs.chmodSync(f.file, 0o644);
+    errors.push(errorOf(f.args));
+    assert.match(errors.at(-1), /private/);
+    fs.chmodSync(f.file, 0o600);
+    errors.push(errorOf([...f.args.slice(0, -1), link]));
+    assert.equal(errors.at(-1), 'ELOOP');
+    return errors;
+  };
+  assert.deepEqual(refusals(0), refusals(f.proof.deadlineMs));
   f.write(f.proof);
   for (const selector of [['--topic-channel-id', channel], ['--message-id', '119'],
     ['--board-attempt-id', 'a'], ['--courier-attempt-id', 'a', '--courier-message-id', '119']]) {
     assert.throws(() => run([...f.args, ...selector], hooks), /unknown|cannot be combined/);
   }
   assert.throws(() => run(['recover', '--intake-expectation-file', f.file], hooks), /unknown/);
-  fs.chmodSync(f.file, 0o644);
-  assert.throws(() => run(f.args, hooks), /private/);
-  fs.chmodSync(f.file, 0o600);
-  const link = path.join(f.dir, 'link');
-  fs.symlinkSync(f.file, link);
-  assert.throws(() => run([...f.args.slice(0, -1), link], hooks), { code: 'ELOOP' });
   assert.equal(opens, 0);
+});
+
+test('a deadline already passed when the file is read is refused without opening the store', t => {
+  const f = setup(t), before = f.snapshot(), receipts = f.receipts();
+  f.write({ ...f.proof, deadlineMs: Date.now() - 1 });
+  let opens = 0;
+  const result = run(f.args, { openState() { opens++; throw new Error('unexpected database open'); } });
+  assert.deepEqual(result, { exitCode: 1, output: { status: 'refused', channelId: channel, requestId: f.proof.requestId } });
+  assert.equal(opens, 0);
+  assert.deepEqual(f.snapshot(), before);
+  assert.deepEqual(f.receipts(), receipts);
+});
+
+test('an expired deadline prints the same response and exit code whether it is caught at read time or in the transaction', async t => {
+  const f = setup(t), before = f.snapshot();
+  const cli = async () => {
+    const argv = process.argv, exitCode = process.exitCode;
+    let stdout = '';
+    const write = t.mock.method(process.stdout, 'write', chunk => { stdout += String(chunk); return true; });
+    try {
+      process.argv = [process.execPath, 'src/cli.js', ...f.args];
+      process.exitCode = undefined;
+      await main();
+      return { stdout, exitCode: process.exitCode };
+    } finally {
+      process.argv = argv;
+      process.exitCode = exitCode;
+      write.mock.restore();
+    }
+  };
+  f.write({ ...f.proof, deadlineMs: Date.now() - 1 });
+  const atRead = await cli();
+  assert.deepEqual(JSON.parse(atRead.stdout), { status: 'refused', channelId: channel, requestId: f.proof.requestId });
+  assert.equal(atRead.exitCode, 1);
+
+  f.write(f.proof);
+  let wall = f.proof.deadlineMs - 10000;
+  t.mock.method(Date, 'now', () => wall);
+  const mark = SurfaceState.prototype.markIntakeBoundary;
+  let transactions = 0;
+  t.mock.method(SurfaceState.prototype, 'markIntakeBoundary', function(...params) {
+    transactions++;
+    wall = f.proof.deadlineMs;
+    return mark.apply(this, params);
+  });
+  assert.deepEqual(await cli(), atRead);
+  assert.equal(transactions, 1);
+  assert.deepEqual(f.snapshot(), before);
 });
 
 test('stale raw binding, watermark, and an active child with the requested key refuse without a write or wake', t => {
