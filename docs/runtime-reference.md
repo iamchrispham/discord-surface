@@ -284,21 +284,42 @@ To resume a bound Claude session with Channels on a host without the
      --state-dir "$HOME/.config/discord-surface"
    ```
 
-   `gateway.state` is `running` only when the `node`, `src/cli.js` and state directory that ran
-   `status` match the Gateway's own command. `unknown` with `reason` `pid-owner-mismatch` means
-   the process `gateway.pid` is alive but was started with a different command, for example
-   another `node` after an upgrade or another checkout. `ps -o command= -p GATEWAY_PID`, with
-   that `gateway.pid`, prints the Gateway's command: its first two words are the Gateway's
-   `node` and `src/cli.js`. Run `status` again with those two paths and check for `running`.
-   `stopped` or `stale` means no Gateway runs on this state directory: start it as shown under
-   [Gateway and courier routes](#gateway-and-courier-routes).
+   `gateway.state` is `running` only when the `node`, `src/cli.js`, state directory and database
+   that ran `status` match the Gateway's own command. `stopped` or `stale` means no Gateway runs
+   on this state directory: start it as shown under
+   [Gateway and courier routes](#gateway-and-courier-routes). `unknown` with `reason`
+   `pid-owner-mismatch` means the process `gateway.pid` is alive but its command does not match.
+   Print that command with the `gateway.pid` in place of `GATEWAY_PID`. Without `-ww`, `ps` cuts
+   the line at the terminal's width:
+
+   ```sh
+   ps -ww -o command= -p GATEWAY_PID
+   ```
+
+   - If it reads `NODE CLI run --state-dir` with this state directory, it is this directory's
+     Gateway started with another `node` or checkout, for example after an upgrade. Run
+     `status` again with `NODE` and `CLI`, its first two words, adding its `--db` if it has
+     one, and check for `running`.
+   - If that `status` fails because `NODE` no longer exists, as when a Homebrew upgrade removes
+     the old versioned path, no `status` can match that Gateway and `stop` refuses it. Restart
+     it: `kill -TERM GATEWAY_PID` sends the signal `stop` would send. Once `status` run with the
+     current `node` reports `stopped` or `stale`, start the Gateway with the current `node`.
+   - Any other command means the pid now belongs to another program and no Gateway runs on
+     this state directory. Do not signal it. `stop` refuses it. Start the Gateway: `start` locks
+     `runtime.lock` in the state directory before the Gateway runs and refuses with `already
+     locked` while a Gateway still holds it, and the Gateway it starts writes its own pid file.
+
+   `unknown` has four other reasons: `pid-file-corrupt` and `pid-file-invalid` when the pid
+   file cannot be read, `process-probe-failed` when the pid cannot be signalled, as for another
+   user's process, and `process-inspection-failed` when `ps` fails.
 2. In `bindings` from that `status` output, find the entry with `"provider": "claude"`,
    `"active": true` and the `channelId` of the session's Discord channel. Its `nativeId` is the
    session UUID, `CLAUDE_SESSION_UUID` below, its `endpoint` is the socket path, and its
    `workspace` is the directory the session ran in.
 3. Write the configuration above to a file in a directory you own, such as
    `/absolute/path/to/discord-surface-channel.json`. Use the Gateway's `node` as `command`, its
-   `src/cli.js` path, your state directory, that `nativeId` and that `endpoint`.
+   `src/cli.js` path, your state directory, that `nativeId` and that `endpoint`. If step 1
+   restarted the Gateway because its `node` was gone, use the `node` you started it with.
 4. If the session is already open, do not resume it again. Use that session and start its
    native Monitor only when its bound socket has no listener.
 5. From an interactive terminal in the binding's `workspace` directory, resume the session with
@@ -481,8 +502,13 @@ It writes a line to stderr once its first check finds the first listener still t
 each minute for 5 minutes and one each hour after that. Each line gives the first listener's pid,
 and each later line how long it has waited. On macOS that time includes any time the machine spent
 asleep. On Linux it does not. If whatever reads the second listener's stderr has gone, its next
-line ends it, and a waiting listener holds no lock or socket to leave behind. If the first
-listener's stop never finishes, stop that pid and the second attaches. A
+line ends it. That line can be up to a minute away in the first 5 minutes of the wait and up to
+an hour away after that, so a waiting listener can outlive its reader by that long. It holds no
+lock or socket to leave behind. Once attached, a listener writes to stderr only to report a
+problem, such as a failed Gateway wake or a failed read of its binding. If that write fails, the
+listener runs the same stop as on a signal, so it marks ordinary binding readiness unavailable,
+removes its socket and releases its lock, then exits with status 1. If the first listener's stop
+never finishes, stop that pid and the second attaches. A
 conductor listener is excluded from ordinary readiness reconciliation and stop-time readiness
 revocation, but attaching either Claude listener still requests the Gateway recovery wake for
 the matching binding. Conductor attach and stop do not change readiness.
