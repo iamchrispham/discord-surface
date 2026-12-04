@@ -11,6 +11,8 @@ const ISOLATE = String.fromCodePoint(0x2066);
 const LOCAL_GIT_VARIABLES = new Set(execFileSync('git', ['rev-parse', '--local-env-vars'], { encoding: 'utf8' }).split('\n'));
 const GIT_ENVIRONMENT = Object.fromEntries(Object.entries(process.env).filter(([name]) => !LOCAL_GIT_VARIABLES.has(name)));
 const git = (root, args) => execFileSync('git', args, { cwd: root, encoding: 'utf8', env: GIT_ENVIRONMENT, stdio: 'pipe' });
+// A binary is skipped by its name alone, so no byte inside a file, a NUL included, can take it out of the scan.
+const BINARY_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.woff', '.woff2', '.ttf', '.otf', '.zip', '.gz', '.tgz', '.tar']);
 
 // Reads only the files git tracks under root, so an untracked file is never read and a tracked symlink is skipped, not followed.
 function rawBidiLines(root) {
@@ -19,18 +21,16 @@ function rawBidiLines(root) {
   for (const relativePath of git(root, ['ls-files', '-z']).split('\0').filter(Boolean)) {
     const file = path.join(root, relativePath);
     if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) continue;
-    const bytes = fs.readFileSync(file);
-    // git's own binary test (a NUL in the first 8000 bytes), so every file a diff shows as text is scanned.
-    if (bytes.subarray(0, 8000).includes(0)) continue;
+    if (BINARY_EXTENSIONS.has(path.extname(relativePath).toLowerCase())) continue;
     scanned += 1;
-    bytes.toString('utf8').split('\n').forEach((line, index) => {
+    fs.readFileSync(file, 'utf8').split('\n').forEach((line, index) => {
       const characters = line.match(BIDI_CONTROL);
       if (!characters) return;
       const codePoints = characters.map(character => `U+${character.codePointAt(0).toString(16).toUpperCase()}`);
       found.push(`${relativePath}:${index + 1} ${codePoints.join(' ')}`);
     });
   }
-  assert.ok(scanned > 0, `git tracks no text file under ${root}, so there is nothing to scan`);
+  assert.ok(scanned > 0, `git tracks no file outside the binary extensions under ${root}, so there is nothing to scan`);
   return found;
 }
 
@@ -70,11 +70,21 @@ test('an untracked file is not read, even when it holds a raw override character
   assert.deepEqual(rawBidiLines(root), []);
 });
 
-test('a tracked binary file is skipped, but a NUL past the first 8000 bytes does not hide a text file', t => {
+test('a tracked binary is skipped by its extension, and a NUL byte never hides any other file', t => {
   const binary = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00]), Buffer.from(`x${OVERRIDE}y`)]);
-  const lateNul = Buffer.concat([Buffer.from('a'.repeat(8000)), Buffer.from([0x00]), Buffer.from(`\nx${OVERRIDE}y\n`)]);
-  const root = trackedFixture(t, { 'docs/logo.png': binary, 'docs/late.md': lateNul });
-  assert.deepEqual(rawBidiLines(root), ['docs/late.md:2 U+202E']);
+  const nulInComment = `// header${String.fromCharCode(0)} comment\nconst b = '${OVERRIDE}';\n`;
+  const root = trackedFixture(t, {
+    'README.md': '# Title\n',
+    'docs/logo.png': binary,
+    'src/nul.js': nulInComment,
+    'src/nul.ts': nulInComment,
+    'docs/nul.md': nulInComment,
+    'config/nul.json': nulInComment,
+    'scripts/nul': nulInComment
+  });
+  assert.deepEqual(rawBidiLines(root), [
+    'config/nul.json:2 U+202E', 'docs/nul.md:2 U+202E', 'scripts/nul:2 U+202E', 'src/nul.js:2 U+202E', 'src/nul.ts:2 U+202E'
+  ]);
 });
 
 test('a symlink to a parent folder cannot make the scan loop, and no tracked symlink is read through', t => {
