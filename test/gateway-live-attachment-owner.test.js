@@ -7,6 +7,7 @@ const test = require('node:test');
 const COMPANION_PATH = path.resolve(__dirname, '..', 'src', 'discord', 'live-attachment-recovery.js');
 const GATEWAY_PATH = path.resolve(__dirname, '..', 'src', 'discord.js');
 const DEPENDENCY_NAMES = [
+  'BindingError',
   'recoveryKind',
   'bindingIdentityMatches',
   'AGENT_ATTACHMENT_RECOVERY_KINDS',

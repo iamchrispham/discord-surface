@@ -60,12 +60,16 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
           }
           const retry = messageIds => {
             if (!messageIds.length) return Promise.resolve();
-            return this.reconcilePending(before, {
+            const pass = () => this.reconcilePending(before, {
               allowPaused: true,
               readyOnly: true,
               channelIds,
               messageIds
-            }).catch(error => this.logger(`Discord reply reconciliation retry failed: ${error.message}`));
+            });
+            return pass().catch(error => {
+              this.logger(`Discord reply reconciliation retry failed: ${error.message}`);
+              this.recoveryHandoff.retry(`reply reconciliation ${messageIds.join(' ')}`, pass);
+            });
           };
           const blockedRetryMessageIds = retryThreadIds.size ? retryMessageIds.filter(messageId => {
             const message = this.state.getMessage(messageId);
@@ -81,7 +85,7 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
           const immediateRetryMessageIds = retryMessageIds.filter(messageId =>
             !blockedRetryMessageIdSet.has(messageId)
           );
-          const recoverBlocked = () => this.recoverTransport('accepted custody recovery retry', passLifecycle, [...retryThreadIds])
+          const recoverBlockedPass = () => this.recoverTransport('accepted custody recovery retry', passLifecycle, [...retryThreadIds])
             .then(recovery => {
               const routesReady = [...retryThreadIds].every(threadId =>
                 this.state.getMessageRoute(threadId)?.ready
@@ -91,8 +95,12 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
                 return;
               }
               retry(blockedRetryMessageIds);
-            })
-            .catch(error => this.logger(`Discord accepted custody recovery retry failed: ${error.message}`));
+            });
+          const recoverBlocked = () => recoverBlockedPass().catch(error => {
+            this.logger(`Discord accepted custody recovery retry failed: ${error.message}`);
+            this.recoveryHandoff.retry(`accepted custody recovery ${[...retryThreadIds].join(' ')} / ${blockedRetryMessageIds.join(' ')}`,
+              recoverBlockedPass);
+          });
           if (!immediateRetryMessageIds.length) {
             recoverBlocked();
             return;
