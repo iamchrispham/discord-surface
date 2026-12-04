@@ -219,7 +219,8 @@ test('agent completion fails closed on malformed native file custody', () => {
       journal: 'native-reply-file-v1', phase: 'not-a-native-file-phase', preparationId: 'malformed-preparation'
     });
     assert.throws(() => state.completeAgentHandledWithoutPost({ messageId, provider: owners.target.provider,
-      nativeId: owners.target.nativeId, generation: owners.target.generation }), StateCorruptError);
+      nativeId: owners.target.nativeId, generation: owners.target.generation }),
+    error => error instanceof StateCorruptError && /native reply file preparation receipt is malformed/.test(error.message));
     assert.equal(state.getMessage(messageId).state, MESSAGE_STATES.SUBMITTED);
   } finally { state.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });

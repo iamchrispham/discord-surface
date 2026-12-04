@@ -112,7 +112,8 @@ test('simulated: native reply ACK is idempotent and rejects stale ownership', ()
   assert.equal(duplicate.duplicate, true);
   const acknowledgments = () => state.listReceipts().filter(row => row.discord_id === '104' && row.kind === ACK.RECEIVED);
   assert.equal(acknowledgments().length, 1);
-  assert.throws(() => state.recordNativeReply({ provider: 'codex', messageId: '104', nativeId: CODEX_ID, generation: 2, text: 'stale generation' }), StaleGenerationError);
+  assert.throws(() => state.recordNativeReply({ provider: 'codex', messageId: '104', nativeId: CODEX_ID, generation: 2, text: 'stale generation' }),
+    error => error instanceof StaleGenerationError && /native reply is stale/.test(error.message));
   assert.equal(acknowledgments().length, 1);
   state.close();
 });

@@ -563,7 +563,7 @@ test('watcher post refuses revoked arm disclosure while retaining sent or unknow
           if (outcome === 'unknown') throw new Error('simulated post failure');
           return response(200, { id: 'revoked-first-part' });
         }
-      }), BindingError);
+      }), error => error instanceof BindingError && /binding changed after direct post/.test(error.message));
       assert.equal(posts, 1);
       const rows = f.state.directPostRows(watcherNoticeId(f.armKey, `revoked-${outcome}`));
       const attempts = rows.filter(row => row.kind === 'direct-post-attempt');

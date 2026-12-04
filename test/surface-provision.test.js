@@ -88,7 +88,8 @@ test('simulated: stable conductor identity permits distinct IDs and explicit sam
   assert.equal(successor.channelId, 'conductor-a');
   assert.equal(successor.generation, 2);
   assert.equal(successor.conductorId, 'conductor-a');
-  assert.throws(() => state.recordNativeReply({ provider: 'codex', messageId: '102', nativeId: CODEX_ID, generation: 1, text: 'late' }), StaleGenerationError);
+  assert.throws(() => state.recordNativeReply({ provider: 'codex', messageId: '102', nativeId: CODEX_ID, generation: 1, text: 'late' }),
+    error => error instanceof StaleGenerationError && /native reply is stale/.test(error.message));
   state.markIntakeBoundary('conductor-a', 'ready');
   state.acceptDiscordMessage({ id: '104', guildId: 'guild-1', channelId: 'conductor-a', authorId: 'operator-1', isBot: false, content: 'new owner' });
   state.claimDispatch('104');
@@ -197,8 +198,9 @@ test('simulated: unknown legacy migration keeps readiness fenced until explicit 
   }), /socket closed/);
   assert.equal(state.listTopicPublications(channelId)[0].status, 'unknown');
   assert.equal(state.getBinding(channelId).readiness, READINESS.UNAVAILABLE);
-  assert.throws(() => state.setBindingReadiness(channelId, READINESS.READY), UnresolvedWorkError);
-  assert.throws(() => state.markIntakeBoundary(channelId, 'ready'), UnresolvedWorkError);
+  const topicUnresolved = error => error instanceof UnresolvedWorkError && /topic publication custody is unresolved/.test(error.message);
+  assert.throws(() => state.setBindingReadiness(channelId, READINESS.READY), topicUnresolved);
+  assert.throws(() => state.markIntakeBoundary(channelId, 'ready'), topicUnresolved);
   state.close();
 });
 
