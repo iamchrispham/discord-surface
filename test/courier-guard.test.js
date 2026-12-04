@@ -10,6 +10,7 @@ const { codexPrompt } = require('../src/native');
 const { recordNativeAcknowledgment } = require('../src/acknowledgment');
 const { courierGuard } = require('../src/courier-guard');
 const { pathsFor } = require('../src/cli');
+const { INDEX_DEFINITIONS } = require('../src/state/schema/indexes');
 const CLI = path.resolve(__dirname, '../src/cli.js');
 const WRAPPER = path.resolve(__dirname, '../src/courier-guard.sh');
 const PARENT = '11111111-1111-1111-1111-111111111111';
@@ -605,4 +606,74 @@ test('a native session change lets exact old input settle custody but blocks a m
   assert.equal(f.state.getMessage('9000').state, 'accepted');
   assert.equal(f.state.getCourierAttempt('9000', f.claim.attempt.attemptId).outcome.outcome, COURIER_OUTCOMES.NOT_SUBMITTED);
   assert.equal(f.claims().length, 0);
+});
+
+// Read from the checked list, WHERE columns included, so a new unique index is covered without an edit here.
+function uniqueKeyedColumns(db) {
+  const byTable = new Map();
+  for (const { target } of INDEX_DEFINITIONS.filter(definition => definition.unique)) {
+    const table = /^\w+/.exec(target)[0];
+    const columns = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map(row => row.name));
+    const keyed = byTable.get(table) ?? new Set();
+    for (const [word] of target.slice(table.length).matchAll(/\w+/g)) if (columns.has(word)) keyed.add(word);
+    byTable.set(table, keyed);
+  }
+  return byTable;
+}
+
+function trapIndexCheckAndKeyedWrites(f) {
+  const { db } = f.state;
+  const stale = {
+    provision_conductor_unique: 'CREATE INDEX provision_conductor_unique ON provision_intents(provider)',
+    acknowledgment_receipt_idx: 'CREATE INDEX acknowledgment_receipt_idx ON receipts(kind)'
+  };
+  for (const [name, sql] of Object.entries(stale)) db.exec(`DROP INDEX ${name}; ${sql}`);
+  for (const nativeId of ['55555555-5555-4555-8555-555555555555', '66666666-6666-4666-8666-666666666666']) {
+    db.prepare(`INSERT INTO provision_intents(provider, native_id, conductor_id, guild_id, category_id, workspace, marker, state, created_at, updated_at)
+      VALUES('claude', ?, 'conductor-1', '100', '300', ?, 'marker', 'pending', 't', 't')`).run(nativeId, f.dir);
+  }
+  db.exec('CREATE TABLE keyed_column_writes(write TEXT NOT NULL)');
+  const keyed = uniqueKeyedColumns(db);
+  assert.ok(keyed.size > 0, 'the checked list has a unique index');
+  for (const [table, columns] of keyed) {
+    db.exec(`CREATE TRIGGER keyed_insert_${table} AFTER INSERT ON ${table} BEGIN INSERT INTO keyed_column_writes VALUES('insert ${table}'); END;
+      CREATE TRIGGER keyed_update_${table} AFTER UPDATE OF ${[...columns].join(', ')} ON ${table} BEGIN INSERT INTO keyed_column_writes VALUES('update ${table}'); END;`);
+  }
+  return {
+    stale,
+    storedIndexes: () => Object.fromEntries(Object.keys(stale).map(name =>
+      [name, db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name=?").get(name)?.sql])),
+    keyedWrites: () => db.prepare('SELECT write FROM keyed_column_writes ORDER BY rowid').all().map(row => row.write)
+  };
+}
+
+test('the courier guard open runs no index check and writes no column a unique index keys on, on a claim or a recorded refusal', t => {
+  const scenarios = {
+    claim: f => {
+      const r = invoke(f);
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(f.claims().length, 1);
+      return r;
+    },
+    refusal: f => {
+      const event = structuredClone(f.event);
+      delete event.transcript_path;
+      const r = invoke(f, event);
+      denied(r, /caller or route is not current/);
+      assert.equal(f.state.getCourierAttempt('9000', f.claim.attempt.attemptId).outcome.outcome, COURIER_OUTCOMES.NOT_SUBMITTED);
+      return r;
+    }
+  };
+  for (const [scenario, run] of Object.entries(scenarios)) {
+    const f = fixture(t);
+    const trap = trapIndexCheckAndKeyedWrites(f);
+    const r = run(f);
+    assert.doesNotMatch(r.stderr, /rebuilt index/, scenario);
+    assert.deepEqual(trap.storedIndexes(), trap.stale, `${scenario}: the guard left the stored indexes as they were`);
+    assert.deepEqual(trap.keyedWrites(), [], `${scenario}: the guard wrote a column a unique index keys on`);
+
+    f.state.db.prepare("UPDATE bindings SET active=active WHERE channel_id='1000'").run();
+    assert.deepEqual(trap.keyedWrites(), ['update bindings'], `${scenario}: the trap records a keyed write`);
+    assert.throws(() => new SurfaceState(f.db), /unique index provision_conductor_unique cannot be built because existing rows repeat its key/);
+  }
 });

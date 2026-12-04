@@ -201,6 +201,109 @@ test('a migration step that builds a unique index over repeated rows refuses the
   }
 });
 
+const STEP_REBUILDS = [
+  { name: 'bindings_conductor_unique', schema: '1.2' },
+  { name: 'messages_delivery_backfill_idx', schema: '1.6' }
+];
+
+function dropTrigger(dbPath, name) {
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec(`DROP TRIGGER ${name}`);
+  } finally {
+    db.close();
+  }
+}
+
+test('a migration step that rebuilds an index and then fails logs no rebuild and keeps the stored index, and logs it once the step commits', t => {
+  for (const { name, schema } of STEP_REBUILDS) {
+    const definition = INDEX_DEFINITIONS.find(candidate => candidate.name === name);
+    const store = openStore(t);
+    seed(store.state);
+    const expected = storedIndexSql(store.db, name);
+    const stale = staleDefinition(store.state, definition);
+    replaceIndex(store, name, stale);
+    store.state.db.prepare("UPDATE meta SET value=? WHERE key='schema'").run(schema);
+    store.state.db.exec("CREATE TRIGGER fail_step BEFORE UPDATE ON meta BEGIN SELECT RAISE(ABORT, 'step failed after the rebuild'); END");
+
+    const failed = reopen(store);
+    assert.match(failed.error?.message ?? '', /step failed after the rebuild/, name);
+    assert.deepEqual(failed.lines, [], `${name}: no line for a rebuild the step rolled back`);
+    assert.equal(storedIndexSql(store.db, name), stale, name);
+    assert.equal(storedSchemaVersion(store.db), schema, name);
+
+    dropTrigger(store.db, 'fail_step');
+    const migrated = reopen(store);
+    assert.equal(migrated.error, undefined, name);
+    assert.equal(migrated.lines.length, 1, name);
+    assert.match(migrated.lines[0], new RegExp(`\\b${name}\\b`));
+    assert.equal(storedIndexSql(store.db, name), expected, name);
+  }
+});
+
+// Exact bytes, since `ulimit -f` counts 512-byte blocks in some shells and 1024-byte blocks in others.
+const LIMIT_FILE_SIZE = 'import os, resource, sys\nlimit = int(sys.argv[1])\nresource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))\nos.execv(sys.argv[2], sys.argv[2:])\n';
+const OPEN_AND_REPORT = `
+const { DatabaseSync } = require('node:sqlite');
+const exec = DatabaseSync.prototype.exec;
+DatabaseSync.prototype.exec = function traced(sql) {
+  try { return exec.call(this, sql); } catch (error) { if (sql === 'ROLLBACK TO schema_index_rebuild') process.stderr.write(error.message); throw error; }
+};
+const { SurfaceState } = require(process.argv[2]);
+try { new SurfaceState(process.argv[1]).close(); } catch (error) { process.stdout.write(error.message); }
+`;
+
+test('a rebuild that fails after SQLite rolled the whole transaction back reports the original error', { timeout: 60000 }, t => {
+  const name = 'receipts_channel_kind_idx';
+  const definition = INDEX_DEFINITIONS.find(candidate => candidate.name === name);
+  const store = openStore(t);
+  const insert = store.state.db.prepare("INSERT INTO receipts(kind, detail, created_at) VALUES('fixture', ?, 't')");
+  store.state.db.exec('BEGIN');
+  for (let index = 0; index < 2000; index++) insert.run(JSON.stringify({ channelId: String(index).padStart(2000, '0') }));
+  store.state.db.exec('COMMIT');
+  const stale = staleDefinition(store.state, definition);
+  replaceIndex(store, name, stale);
+  store.state.db.exec('VACUUM');
+  store.state.close();
+  store.state = null;
+
+  // The rebuilt index outgrows the page cache, and a spill past the file-size limit is an I/O error inside CREATE INDEX, which makes SQLite roll the whole transaction back.
+  const limit = fs.statSync(store.db).size;
+  const child = spawnSync('python3', ['-I', '-c', LIMIT_FILE_SIZE, String(limit), process.execPath, '--disable-warning=ExperimentalWarning',
+    '-e', OPEN_AND_REPORT, store.db, STATE_MODULE], { encoding: 'utf8', timeout: 50000 });
+  assert.equal(child.error, undefined, child.error?.message);
+  assert.equal(child.status, 0, child.stderr);
+  assert.match(child.stderr, /no such savepoint: schema_index_rebuild/, 'SQLite had already dropped the savepoint when the rebuild rolled back');
+  assert.equal(child.stdout, 'state database is not usable: disk I/O error');
+  assert.equal(storedIndexSql(store.db, name), stale);
+});
+
+test('a rebuild whose rollback also fails reports the original error and the rollback error', t => {
+  const name = 'provision_conductor_unique';
+  const definition = INDEX_DEFINITIONS.find(candidate => candidate.name === name);
+  const store = openStore(t);
+  seed(store.state);
+  const stale = staleDefinition(store.state, definition);
+  replaceIndex(store, name, stale);
+  DUPLICATES[name](store.state.db);
+
+  const exec = DatabaseSync.prototype.exec;
+  DatabaseSync.prototype.exec = function interposed(sql) {
+    if (sql === 'ROLLBACK TO schema_index_rebuild') throw new Error('planted rollback failure');
+    return exec.call(this, sql);
+  };
+  let refused;
+  try {
+    refused = reopen(store);
+  } finally {
+    DatabaseSync.prototype.exec = exec;
+  }
+  const message = refused.error?.message ?? '';
+  assert.match(message, /UNIQUE constraint failed: provision_intents\.provider, provision_intents\.conductor_id/);
+  assert.match(message, /planted rollback failure/);
+  assert.equal(storedIndexSql(store.db, name), stale, 'closing the connection rolls the open transaction back');
+});
+
 test('a unique index refusal still names the rows when a reader arrives during the rebuild', { timeout: 30000 }, t => {
   const name = 'provision_conductor_unique';
   const definition = INDEX_DEFINITIONS.find(candidate => candidate.name === name);
@@ -325,7 +428,11 @@ test('a crash between the drop and the create of a rebuild leaves the index pres
   assert.equal(retried.lines.length, 1);
 });
 
-const indexNamesCreatedIn = text => [...text.matchAll(/CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?["`[]?(\w+)/gi)].map(([, name]) => name);
+// A comment between keywords reads as space; it is not stripped, since `--` also starts CLI flags in this source.
+// A statement assembled from string pieces, or a name built with ${}, does not appear in the source text, so no scan of it can see one.
+const GAP = String.raw`(?:\s|/\*[\s\S]*?\*/|--[^\n]*\n)+`;
+const INDEX_STATEMENT = new RegExp(String.raw`CREATE${GAP}(?:UNIQUE${GAP})?INDEX${GAP}(?:IF${GAP}NOT${GAP}EXISTS${GAP})?["\x60[]?(?:\w+["\x60\]]?\.["\x60[]?)?(\w+)`, 'gi');
+const indexNamesCreatedIn = text => [...text.matchAll(INDEX_STATEMENT)].map(([, name]) => name);
 
 test('every index the schema creates is in the checked list', t => {
   const checked = INDEX_DEFINITIONS.map(definition => definition.name).sort();
@@ -351,4 +458,16 @@ test('the source scan finds an index statement in a migration step whatever its 
       CREATE INDEX IF NOT EXISTS "quoted_idx" ON messages(state);
     \`);`;
   assert.deepEqual(indexNamesCreatedIn(migrationStep), ['lower_case_idx', 'Mixed_Case_Unique', 'quoted_idx']);
+});
+
+test('the source scan reads through a comment between keywords and reads a schema-qualified name after the dot', () => {
+  const migrationStep = `
+    this.db.exec(\`
+      CREATE /* planted */ INDEX block_comment_idx ON receipts(kind);
+      CREATE UNIQUE -- planted
+        INDEX IF NOT EXISTS line_comment_idx ON bindings(provider, workspace);
+      CREATE INDEX main.qualified_idx ON messages(state);
+      CREATE INDEX IF NOT EXISTS "main"."quoted_qualified_idx" ON messages(state);
+    \`);`;
+  assert.deepEqual(indexNamesCreatedIn(migrationStep), ['block_comment_idx', 'line_comment_idx', 'qualified_idx', 'quoted_qualified_idx']);
 });

@@ -1,4 +1,4 @@
-const { ensureSchemaIndex } = require('./indexes');
+const { ensureSchemaIndex, logRebuiltIndex } = require('./indexes');
 
 function createSchemaMigration({ SCHEMA_VERSION, StateCorruptError, parseJson, compareDiscordIds, READINESS, now }) {
   return {
@@ -59,9 +59,10 @@ function createSchemaMigration({ SCHEMA_VERSION, StateCorruptError, parseJson, c
       return;
     }
     if (version.value === '1.6') {
+      const rebuilt = [];
       this.db.exec('BEGIN IMMEDIATE');
       try {
-        this.ensureThreadEnrollmentSchema();
+        this.ensureThreadEnrollmentSchema(rebuilt);
         this.ensureNativeReplyFileSchema();
         this.db.prepare("UPDATE meta SET value=? WHERE key='schema'").run(SCHEMA_VERSION);
         this.db.exec('COMMIT');
@@ -69,6 +70,7 @@ function createSchemaMigration({ SCHEMA_VERSION, StateCorruptError, parseJson, c
         try { this.db.exec('ROLLBACK'); } catch {}
         throw error;
       }
+      rebuilt.forEach(logRebuiltIndex);
       this.ensureDirectPostIndexes();
       return;
     }
@@ -123,6 +125,7 @@ function createSchemaMigration({ SCHEMA_VERSION, StateCorruptError, parseJson, c
     const messages = this.tableColumns('messages');
     const intents = this.tableColumns('provision_intents');
     const watermarks = this.tableColumns('intake_watermarks');
+    const rebuilt = [];
     this.db.exec('BEGIN IMMEDIATE');
     try {
       if (!bindings.has('conductor_id')) this.db.exec('ALTER TABLE bindings ADD COLUMN conductor_id TEXT');
@@ -157,8 +160,8 @@ function createSchemaMigration({ SCHEMA_VERSION, StateCorruptError, parseJson, c
           this.receipt(null, 'legacy-intake-migration', { channelId: row.channel_id, recoveredThroughId: confirmed, state: nextState });
         }
       }
-      ensureSchemaIndex(this.db, 'bindings_conductor_unique');
-      ensureSchemaIndex(this.db, 'provision_conductor_unique');
+      ensureSchemaIndex(this.db, 'bindings_conductor_unique', rebuilt);
+      ensureSchemaIndex(this.db, 'provision_conductor_unique', rebuilt);
       this.db.exec(`
         CREATE TABLE IF NOT EXISTS intake_watermarks (
           channel_id TEXT PRIMARY KEY,
@@ -202,6 +205,7 @@ function createSchemaMigration({ SCHEMA_VERSION, StateCorruptError, parseJson, c
       try { this.db.exec('ROLLBACK'); } catch {}
       throw error;
     }
+    rebuilt.forEach(logRebuiltIndex);
     this.ensureThreadEnrollmentSchema();
     this.ensureNativeReplyFileSchema();
     this.ensureDirectPostIndexes();
