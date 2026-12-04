@@ -1,7 +1,7 @@
 'use strict';
 
 // Issue 119 fixture-publication rung. These two cases stay deliberately red until
-// test/fixture-publication.js exists and publishes atomically. Node 22 string
+// test/fixture-publication.js exists and publishes atomically. A string
 // writeFileSync bypasses the exported fs.openSync, so the worker-local shim below
 // exists only to open the raw fallback's publication window for observation.
 

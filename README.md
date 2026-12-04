@@ -146,7 +146,7 @@ The package is private. Use the release commit or tarball supplied for your inst
 follow [INSTALL.md](INSTALL.md). That guide covers building, installing into a dedicated prefix,
 configuring credentials, and checking the host.
 
-You need Node **22.13.0 or later in the 22.x line**, Git, npm, a Discord bot, and an existing
+You need Node **26.8.1 or later in the 26.x line**, Git, npm, a Discord bot, and an existing
 authenticated native session. The runtime uses SQLite, Unix sockets, process inspection, and
 BSD-style `lockf`. Linux and Windows runtime support require separate qualification. A passing
 build or package import does not establish native delivery on another OS.
