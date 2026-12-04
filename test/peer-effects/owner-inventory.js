@@ -523,6 +523,10 @@ function hasFactoryCall(sites) {
   return sites.some(site => site.canonical === 'createCallerAssertion');
 }
 
+function isFactoryCall(sites, node) {
+  return sites.some(site => site.node === node && site.canonical === 'createCallerAssertion');
+}
+
 // Resolve an object literal's named properties, following identifier spreads of
 // other object-literal variable declarations one level deep.
 function objectProperties(expression, variableInitializers) {
@@ -693,8 +697,7 @@ function wiringViolations(sources, reportedUnsupported = new Set()) {
         const value = properties.get('assertCallerCurrent');
         if (!suppliesValue(value)) violations.push('src/peer/service.js: send does not supply assertCallerCurrent');
         else if (referencesRequestField(value)) violations.push('src/peer/service.js: assertCallerCurrent comes from request fields');
-        else if (!(ts.isIdentifier(value) && factoryNames.has(value.text)) &&
-                 !(ts.isCallExpression(value) && calleeName(value) === 'createCallerAssertion')) {
+        else if (!(ts.isIdentifier(value) && factoryNames.has(value.text)) && !isFactoryCall(sites, value)) {
           violations.push('src/peer/service.js: assertCallerCurrent is not derived from createCallerAssertion');
         }
       }
@@ -709,8 +712,7 @@ function wiringViolations(sources, reportedUnsupported = new Set()) {
         const value = properties.get('assertCallerCurrent');
         if (!suppliesValue(value)) violations.push(`src/peer/post.js: ${site.canonical} does not receive assertCallerCurrent`);
         else if (referencesRequestField(value)) violations.push(`src/peer/post.js: ${site.canonical} assertion comes from request fields`);
-        else if (!(ts.isIdentifier(value) && factoryNames.has(value.text)) &&
-                 !(ts.isCallExpression(value) && calleeName(value) === 'createCallerAssertion')) {
+        else if (!(ts.isIdentifier(value) && factoryNames.has(value.text)) && !isFactoryCall(sites, value)) {
           violations.push(`src/peer/post.js: ${site.canonical} assertion is not derived from createCallerAssertion`);
         }
       }

@@ -30,6 +30,7 @@ const UNGUARDED = {
   'src/liaison-process.js': [3, 'process waits only resolve'],
   'src/native-transcript.ts': [2, 'scan deadline only rejects and aborts the scan, yield only resolves'],
   'src/native/claude-identity.ts': [2, 'probe deadlines only destroy the socket and reject'],
+  'src/native/codex-queue.ts': [2, 'send deadline and kill grace only signal the child and settle'],
   'src/native/observation.ts': [1, 'sleep only resolves']
 };
 
@@ -144,7 +145,8 @@ const UNGUARDED_LISTENERS = {
   'src/native/claude-identity.ts': [['abort:onAbort', 'close:onRequestClose', 'connect:onConnect', 'data:inline', 'end:inline', 'error:inline', 'error:inline',
     'error:onError'], 'identity probe only settles'],
   'src/native/claude-provider.ts': [['data:inline', 'end:inline', 'error:inline', 'timeout:inline'], 'HTTP request plumbing only settles'],
-  'src/native/codex-provider.ts': [['error:inline'], 'spawn failure only resolves'],
+  'src/native/codex-queue.ts': [['abort:onAbort', 'close:inline', 'data:inline', 'data:inline', 'end:inline', 'error:inline', 'error:inline'],
+    'app server pipe plumbing only signals the child and settles'],
   'src/native/observation.ts': [['abort:onAbort'], 'sleep only resolves'],
   'src/peer/caller.js': [['abort:onAbort'], 'only settles the request'],
   'src/peer/server.js': [['=onclose:inline', 'SIGINT:onSignal', 'SIGTERM:onSignal'], 'peer server process: abort and async close']

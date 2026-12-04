@@ -1,9 +1,10 @@
-import { execFile } from 'node:child_process';
 import * as path from 'node:path';
 import { observeCodexReply, readInitialCursor } from './observation';
-import { asNativeError, errorCode } from './errors';
+import { asNativeError } from './errors';
 import { DISPATCH_STATUSES } from './contracts';
+import { runCodex } from './codex-queue';
 import type {
+  CodexQueueSubmission,
   CodexRunOptions,
   CodexRunResult,
   NativeProvider,
@@ -22,32 +23,12 @@ import { codexPrompt, courierForwardingPrompt } from './prompts';
 
 const { validateNativeId } = require('../../src/state') as NativeStateExports;
 
-export function runCodex(command: string, args: readonly string[], options: CodexRunOptions = {}): Promise<CodexRunResult> {
-  return new Promise<CodexRunResult>(resolve => {
-    let spawned = false;
-    const child = execFile(command, args, { cwd: options.cwd, env: options.env || process.env, signal: options.signal, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
-      if (!error) return resolve({ status: DISPATCH_STATUSES.SUBMITTED, stdout, stderr });
-      const text = `${error.message} ${stderr || ''}`;
-      if (!spawned || errorCode(error) === 'ENOENT') return resolve({ status: DISPATCH_STATUSES.NOT_SUBMITTED, error: new Error(text) });
-      if (/not found|does not exist|unknown thread|no such thread|missing thread|no rollout found for thread id/i.test(text)) {
-        return resolve({ status: DISPATCH_STATUSES.NOT_SUBMITTED, error: new Error(text) });
-      }
-      resolve({ status: DISPATCH_STATUSES.UNCERTAIN, error: new Error(text) });
-    });
-    spawned = true;
-    child.once('error', error => {
-      const code = errorCode(error);
-      const typed = asNativeError(error);
-      if (code === 'ENOENT') resolve({ status: DISPATCH_STATUSES.NOT_SUBMITTED, error: typed });
-      else resolve({ status: DISPATCH_STATUSES.UNCERTAIN, error: typed });
-    });
-  });
-}
+export { runCodex };
 
 export class CodexProvider implements NativeProvider {
   private readonly command: string;
   private readonly root: string;
-  private readonly run: (command: string, args: readonly string[], options?: CodexRunOptions) => Promise<CodexRunResult>;
+  private readonly run: (command: string, submission: CodexQueueSubmission, options?: CodexRunOptions) => Promise<CodexRunResult>;
   private readonly acknowledgmentFor: ((message: NativeMessage) => readonly string[] | null | undefined) | null;
   private readonly completionFor: ((message: NativeMessage) => readonly string[] | null | undefined) | null;
   private readonly courierInputFor: ((envelope: CourierDispatchEnvelope) => readonly string[] | null | undefined) | null;
@@ -62,7 +43,7 @@ export class CodexProvider implements NativeProvider {
   }: {
     command?: string;
     root?: string;
-    run?: (command: string, args: readonly string[], options?: CodexRunOptions) => Promise<CodexRunResult>;
+    run?: (command: string, submission: CodexQueueSubmission, options?: CodexRunOptions) => Promise<CodexRunResult>;
     acknowledgmentFor?: ((message: NativeMessage) => readonly string[] | null | undefined) | null;
     completionFor?: ((message: NativeMessage) => readonly string[] | null | undefined) | null;
     courierInputFor?: ((envelope: CourierDispatchEnvelope) => readonly string[] | null | undefined) | null;
@@ -86,9 +67,8 @@ export class CodexProvider implements NativeProvider {
     }
     const cursor = readInitialCursor(message.nativeId, root);
     onCursor?.(cursor);
-    const args = ['queue', '--thread', message.nativeId, '--message', codexPrompt(message,
-      this.acknowledgmentFor?.(message), this.completionFor?.(message)), '--cd', message.workspace];
-    const result = await this.run(this.command, args, {
+    const text = codexPrompt(message, this.acknowledgmentFor?.(message), this.completionFor?.(message));
+    const result = await this.run(this.command, { threadId: message.nativeId, text }, {
       cwd: message.workspace,
       env: { ...process.env, CODEX_HOME: codexHome }
     });
@@ -118,8 +98,7 @@ export class CodexProvider implements NativeProvider {
     try { codexHome = codexHomeForSessionRoot(root); } catch (error) {
       return { status: DISPATCH_STATUSES.NOT_SUBMITTED, error: asNativeError(error) };
     }
-    const args = ['queue', '--thread', envelope.courier.nativeId, '--message', forwardingPrompt, '--cd', envelope.courier.workspace];
-    const result = await this.run(this.command, args, {
+    const result = await this.run(this.command, { threadId: envelope.courier.nativeId, text: forwardingPrompt }, {
       cwd: envelope.courier.workspace,
       env: { ...process.env, CODEX_HOME: codexHome },
       signal

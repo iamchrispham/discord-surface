@@ -25,8 +25,8 @@ test('Codex courier queue uses a fixed forwarding call and exact parent payload'
   const provider = new CodexProvider({
     command: '/isolated/codex',
     root: path.join(dir, '.codex', 'sessions'),
-    run: async (command, args, options) => {
-      calls.push({ command, args, options });
+    run: async (command, submission, options) => {
+      calls.push({ command, submission, options });
       return { status: COURIER_OUTCOMES.SUBMITTED };
     }
   });
@@ -63,7 +63,7 @@ test('Codex courier queue uses a fixed forwarding call and exact parent payload'
   const result = await provider.dispatchCourier(envelope);
   assert.equal(result.status, COURIER_OUTCOMES.SUBMITTED);
   assert.equal(calls.length, 1);
-  const queuedPrompt = calls[0].args[calls[0].args.indexOf('--message') + 1];
+  const queuedPrompt = calls[0].submission.text;
   assert.notEqual(queuedPrompt, envelope.prompt);
   assert.match(queuedPrompt, /send_message_to_thread tool exactly once/);
   const toolInputLine = queuedPrompt.split('\n').find(line => line.startsWith('Tool input: '));
@@ -78,7 +78,7 @@ test('Codex courier queue uses a fixed forwarding call and exact parent payload'
   const custody = JSON.parse(custodyLine.slice('Courier custody: '.length));
   assert.equal(custody.payloadHash, envelope.payloadHash);
   assert.deepEqual(custody.recipient, envelope.recipient);
-  assert.deepEqual(calls[0].args, ['queue', '--thread', COURIER_NATIVE, '--message', queuedPrompt, '--cd', dir]);
+  assert.deepEqual(calls[0].submission, { threadId: COURIER_NATIVE, text: queuedPrompt });
   assert.equal(calls[0].options.cwd, dir);
   assert.ok(calls[0].options.env.CODEX_HOME.endsWith('/.codex'));
 
