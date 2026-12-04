@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { spawnSync } = require('node:child_process');
 const { selectionRefusal, unrunnableTestFile } = require('../scripts/test-gate');
 
 const PROJECT = path.resolve(__dirname, '..');
@@ -79,11 +80,25 @@ test('the registration check accepts exactly the test files the runner runs, and
     const file = `test/zz.test.${extension}`;
     fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ scripts: { test: `node scripts/test-gate.js ${file}` } }));
     fs.writeFileSync(path.join(root, file), '');
-    const runnerRefusal = selectionRefusal([file]);
-    const runnerRuns = !runnerRefusal.includes(file);
-    assert.deepEqual(registrationProblems(root, new Map()), runnerRuns ? [] : [runnerRefusal], file);
-    if (runnerRuns) accepted.push(extension);
+    const runnerRefusal = selectionRefusal([file], root);
+    assert.deepEqual(registrationProblems(root, new Map()), runnerRefusal ? [runnerRefusal] : [], file);
+    if (!runnerRefusal) accepted.push(extension);
     fs.rmSync(path.join(root, file));
   }
   assert.deepEqual(accepted, ['js', 'cjs']);
+});
+
+test('a runnable test written as ./test/... or as an absolute path is told how to write it', () => {
+  const rename = 'cannot run: the test runner runs only .js and .cjs files under test/, so rename or move it';
+  for (const [input, message] of [
+    ['./test/test-registration.test.js', 'cannot run as written: pass it as test/test-registration.test.js'],
+    ['./test/ordinary-claude-scenarios/binding-owner.cjs', 'cannot run as written: pass it as test/ordinary-claude-scenarios/binding-owner.cjs'],
+    [path.join(PROJECT, 'test', 'test-registration.test.js'), 'cannot run as written: pass it as test/test-registration.test.js'],
+    ['./test/zz.test.mjs', rename],
+    [path.join(PROJECT, 'scripts', 'test-gate.js'), rename]
+  ]) {
+    const result = spawnSync(process.execPath, [path.join(PROJECT, 'scripts', 'test-gate.js'), input], { cwd: PROJECT, encoding: 'utf8' });
+    assert.equal(result.status, 4, input);
+    assert.equal(result.stderr, `${input} ${message}\n`);
+  }
 });
