@@ -454,6 +454,80 @@ test('every logging catch in the Gateway hands off the work it ends or says why 
   assert.deepEqual(unbacked, [], 'a catch listed as handing off does not call the recovery hand-off');
 });
 
+const RETRIES = 'hands a failed pass to src/discord/recovery-handoff.js';
+
+// Transport recovery reports a failed pass as a result with an error instead of rejecting. Each call, by file and reason
+// (` #<n>` from the second call with the same reason), hands such a result to the recovery hand-off or says why not.
+const TRANSPORT_RECOVERY_CALLS = {
+  'src/cli/runtime-lifecycle.js': { 'ordinary-bind': RETRIES },
+  'src/discord.js': {
+    'live intake catch-up': RETRIES,
+    reconnect: RETRIES,
+    'ordinary-handoff': RETRIES,
+    'Claude endpoint unavailable': 'issue 430 site 5 settles the Claude endpoint case',
+    'Claude endpoint unavailable follow-up': 'issue 430 site 5 settles the Claude endpoint case',
+    '<dynamic reason>': RETRIES
+  },
+  'src/discord/lifecycle.js': { startup: RETRIES },
+  'src/discord/live-attachment-recovery.js': { 'live-attachment-gap': RETRIES },
+  'src/discord/pending-reconciliation.js': { 'accepted custody recovery retry': RETRIES },
+  'src/discord/thread-enrollment.ts': { 'thread history recovery deadline retry': RETRIES, 'thread boundary retry': RETRIES },
+  'src/discord/transport-recovery.js': { '<dynamic reason>': RETRIES }
+};
+
+function enclosingFunction(node) {
+  let scope = node.parent;
+  while (scope && !ts.isFunctionLike(scope)) scope = scope.parent;
+  return scope;
+}
+
+// The function around the call throws the result's error into a hand-off, or passes the failure to the helper.
+function retriesFailedPass(fn) {
+  return Boolean(fn) && containsNode(fn, node =>
+    (ts.isThrowStatement(node) && node.expression && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'error') ||
+    (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'handOffFailedRecovery'));
+}
+
+function transportRecoveryCalls(file) {
+  const kind = file.endsWith('.ts') ? ts.ScriptKind.TS : ts.ScriptKind.JS;
+  const source = ts.createSourceFile(file, fs.readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true, kind);
+  const calls = [];
+  const seen = new Map();
+  const visit = node => {
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'recoverTransport') {
+      const [reason] = node.arguments;
+      const text = reason && ts.isStringLiteralLike(reason) ? reason.text : '<dynamic reason>';
+      seen.set(text, (seen.get(text) || 0) + 1);
+      calls.push({
+        key: seen.get(text) === 1 ? text : `${text} #${seen.get(text)}`,
+        retries: retriesFailedPass(enclosingFunction(node)),
+        site: `${path.relative(ROOT, file)}:${source.getLineAndCharacterOfPosition(node.getStart()).line + 1}`
+      });
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return calls;
+}
+
+test('every transport recovery call in src hands a failed pass to the hand-off or says why not', () => {
+  const found = {};
+  const sites = [];
+  const unbacked = [];
+  for (const file of sourceFiles(SRC)) {
+    const relative = path.relative(ROOT, file);
+    for (const call of transportRecoveryCalls(file)) {
+      (found[relative] ||= []).push(call.key);
+      sites.push(`${call.site} ${call.key}`);
+      if (TRANSPORT_RECOVERY_CALLS[relative]?.[call.key] === RETRIES && !call.retries) unbacked.push(call.site);
+    }
+  }
+  const expected = Object.fromEntries(Object.entries(TRANSPORT_RECOVERY_CALLS).map(([file, calls]) => [file, Object.keys(calls).sort()]));
+  assert.deepEqual(Object.fromEntries(Object.entries(found).map(([file, keys]) => [file, keys.sort()])), expected,
+    `transport recovery calls changed. Hand a result with an error to src/discord/recovery-handoff.js, or add a TRANSPORT_RECOVERY_CALLS row naming why its failure strands nothing.\n${sites.join('\n')}`);
+  assert.deepEqual(unbacked, [], 'a call listed as handing off neither throws the result error nor calls handOffFailedRecovery');
+});
+
 test('the logging catch inventory tells each catch apart and sees a hand-off only in its own body', () => {
   const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'logged-catch-inventory-'));
   try {

@@ -91,6 +91,8 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
                 this.state.getMessageRoute(threadId)?.ready
               );
               if (recovery?.ready !== true && !routesReady) {
+                // A failed pass resolves with its error, so throw it for the hand-off to run this pass again.
+                if (recovery?.error) throw recovery.error;
                 this.logger(`Discord accepted custody recovery retry held: ${recovery?.state || 'unavailable'}`);
                 return;
               }
