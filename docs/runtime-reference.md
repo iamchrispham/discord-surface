@@ -729,6 +729,15 @@ node src/cli.js recover --state-dir "$HOME/.config/discord-surface" \
   --intake-channel-id CHANNEL_ID
 ```
 
+For an enrolled thread, the command also requests a wake from a compatible running Gateway. For
+a parent channel, it records pending reconciliation without waking the Gateway. Its owner can
+use the exported `requestGatewayRecovery(paths, { expectedPid })` helper in `src/cli.js` after
+verifying the installed Gateway's PID and wake capability. A supported wake keeps the same
+process and does not require a restart. If that capability is absent or the Gateway is stopped,
+coordinate recovery with its owner. Do not send an unchecked signal. A requested wake is not
+delivery proof: verify intake readiness, retained custody and the actual native pickup
+afterward.
+
 For a parent held by a recorded `getaddrinfo ENOTFOUND discord.com`, add
 `--intake-expectation-file /absolute/private.json` to require an exact match before requesting
 reconciliation. The UTF-8 JSON file has four fields:
@@ -744,18 +753,13 @@ reconciliation. The UTF-8 JSON file has four fields:
 Use a regular, owner-private, single-link file of at most 32 KiB. Verify the owner of the running
 Gateway separately. The command checks the current schema, reads a single parent under the write
 transaction, preserves the gap bounds, and records the request ID in its intake receipt. A
-`pending` response confirms the committed request. A changed row is refused. An interruption
-without a response leaves the outcome unknown. Inspect current parent metadata before taking
-further action. This mode sends no wake and makes no claim about delivery or child readiness.
-
-For an enrolled thread, the command also requests a wake from a compatible running Gateway. For
-a parent channel, it records pending reconciliation without waking the Gateway. Its owner can
-use the exported `requestGatewayRecovery(paths, { expectedPid })` helper in `src/cli.js` after
-verifying the installed Gateway's PID and wake capability. A supported wake keeps the same
-process and does not require a restart. If that capability is absent or the Gateway is stopped,
-coordinate recovery with its owner. Do not send an unchecked signal. A requested wake is not
-delivery proof: verify intake readiness, retained custody and the actual native pickup
-afterward.
+`pending` response confirms the committed request. A changed row, or a `deadlineMs` that has
+passed, is refused and leaves the store unchanged: the command prints a `refused` response with
+the channel and request IDs and exits 1, whether the deadline had already passed when the file
+was read or passes during the transaction. A file that fails any other check is an error with
+no response. An interruption without a response leaves the outcome unknown. Inspect current
+parent metadata before taking further action. This mode sends no wake and makes no claim about
+delivery or child readiness.
 
 Delivery-only reconciliation never calls a native provider. Use `--resolution reply_not_sent`
 after evidence that no Discord message was created, or `--resolution reply_sent --part-index N
