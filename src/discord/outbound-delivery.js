@@ -2,7 +2,7 @@
 
 const { failedDeliveryLookupState } = require('./recovery-fetch');
 
-function createOutboundDeliveryHandlers({ bindingIdentityMatches, recoveryKind, CODEX_VALIDATION_KINDS, classifyRecoveryFailure, isRetryableFetchBoundary, recoveryFetch, assertPublicThread, storedChannelMatches, readDirectPostFileSnapshot, classifyReplyError, waitForAcknowledgment }) {
+function createOutboundDeliveryHandlers({ bindingIdentityMatches, classifyRecoveryFailure, isRetryableFetchBoundary, recoveryFetch, assertPublicThread, storedChannelMatches, readDirectPostFileSnapshot, classifyReplyError, waitForAcknowledgment }) {
   return {
     markThreadDeliveryUnavailable(message, error) {
     const stored = this.state.getMessage(message.id);
@@ -11,9 +11,7 @@ function createOutboundDeliveryHandlers({ bindingIdentityMatches, recoveryKind, 
     if (!bindingIdentityMatches(stored, binding)) return;
     const enrollment = this.state.getThreadEnrollment(stored.deliveryChannelId);
     if (!enrollment) return;
-    const detail = recoveryKind(error) === CODEX_VALIDATION_KINDS.DEADLINE
-      ? classifyRecoveryFailure(error).detail
-      : error.message;
+    const { detail } = classifyRecoveryFailure(error);
     const retryableBoundary = isRetryableFetchBoundary(enrollment.state, enrollment.detail);
     if (['gap', 'unavailable'].includes(enrollment.state) && !retryableBoundary) return;
     this.markThreadBoundary(stored.deliveryChannelId, failedDeliveryLookupState(enrollment, detail),
@@ -33,7 +31,7 @@ function createOutboundDeliveryHandlers({ bindingIdentityMatches, recoveryKind, 
     }
     catch (error) {
       const deliveryError = error instanceof Error ? error : new Error(String(error));
-      this.markThreadDeliveryUnavailable(stored, deliveryError);
+      this.markThreadDeliveryUnavailable(stored, error);
       deliveryError.outcome = 'not_sent';
       throw deliveryError;
     }

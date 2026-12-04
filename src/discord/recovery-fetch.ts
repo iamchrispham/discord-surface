@@ -28,8 +28,13 @@ interface RetryBoundaryLike {
   detail?: string | null;
 }
 
+// Prefixed so a thrown string never reads as one of the retry markers above.
+function nonErrorFailureDetail(value: unknown): string {
+  return `Recovery failed with a non-Error value: ${typeof value === 'string' ? value : typeof value}`;
+}
+
 export function classifyRecoveryFailure(error: unknown): { state: 'unavailable'; detail: string } {
-  const detail = error instanceof Error ? error.message : String(error);
+  const detail = error instanceof Error ? error.message : nonErrorFailureDetail(error);
   const recoveryKind = error && typeof error === 'object'
     ? (error as { recoveryKind?: unknown }).recoveryKind
     : undefined;
@@ -49,8 +54,8 @@ export function isRetryableFetchBoundary(state: string, detail: string | null | 
   );
 }
 
-export function isRetryableHttp503Boundary(state: string, detail: string | null | undefined): boolean {
-  return state === 'unavailable' && detail?.startsWith(RETRYABLE_FETCH_PREFIX) === true;
+export function isRetryableHttp503Boundary(state: string, detail: unknown): boolean {
+  return state === 'unavailable' && typeof detail === 'string' && detail.startsWith(RETRYABLE_FETCH_PREFIX);
 }
 
 function isLegacyDeadlineDetail(detail: string | null | undefined): boolean {
@@ -109,14 +114,14 @@ export function isInterruptedRetryBoundary(boundary: RetryBoundaryLike | null | 
 }
 
 // DNS failures stay unavailable at both lookup sites; the deadline split between them is deliberate.
-export function failedThreadLookupState(enrollment: Pick<ThreadEnrollment, 'adoptedAt'>, detail: string): ThreadState {
+export function failedThreadLookupState(enrollment: Pick<ThreadEnrollment, 'adoptedAt'>, detail: unknown): ThreadState {
   return !enrollment.adoptedAt && isRetryableHttp503Boundary(THREAD_STATES.UNAVAILABLE, detail)
     ? THREAD_STATES.PENDING
     : THREAD_STATES.UNAVAILABLE;
 }
 
-export function failedDeliveryLookupState(enrollment: Pick<ThreadEnrollment, 'adoptedAt'>, detail: string): ThreadState {
-  return !enrollment.adoptedAt && detail.startsWith(RECOVERY_DEADLINE_MARKER_PREFIX)
+export function failedDeliveryLookupState(enrollment: Pick<ThreadEnrollment, 'adoptedAt'>, detail: unknown): ThreadState {
+  return !enrollment.adoptedAt && typeof detail === 'string' && detail.startsWith(RECOVERY_DEADLINE_MARKER_PREFIX)
     ? THREAD_STATES.PENDING
     : failedThreadLookupState(enrollment, detail);
 }
