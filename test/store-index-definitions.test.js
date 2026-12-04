@@ -166,6 +166,41 @@ test('a unique index that existing rows already violate refuses the open, names 
   }
 });
 
+function storedSchemaVersion(dbPath) {
+  const db = new DatabaseSync(dbPath);
+  try {
+    return db.prepare("SELECT value FROM meta WHERE key='schema'").get().value;
+  } finally {
+    db.close();
+  }
+}
+
+const MIGRATION_STEP_UNIQUE_INDEXES = [
+  { name: 'bindings_native_id_unique', schema: '1.1' },
+  { name: 'bindings_conductor_unique', schema: '1.2' },
+  { name: 'provision_conductor_unique', schema: '1.2' }
+];
+
+test('a migration step that builds a unique index over repeated rows refuses the open, names the index and the rows, and keeps the store', t => {
+  for (const { name, schema } of MIGRATION_STEP_UNIQUE_INDEXES) {
+    const store = openStore(t);
+    seed(store.state);
+    store.state.db.exec(`DROP INDEX ${name}`);
+    const duplicate = DUPLICATES[name](store.state.db);
+    store.state.db.prepare("UPDATE meta SET value=? WHERE key='schema'").run(schema);
+    const rows = tableRows(store.db, duplicate.table);
+
+    const refused = reopen(store);
+    const message = refused.error?.message ?? '';
+    assert.ok(message.includes(`unique index ${name} cannot be built because existing rows repeat its key: ${duplicate.key} in rowids `), `${name}: ${message}`);
+    assert.deepEqual(/in rowids ([\d, ]+)$/.exec(message)[1].split(', ').map(Number).sort((a, b) => a - b), duplicate.rowids);
+    assert.deepEqual(refused.lines, []);
+    assert.equal(storedIndexSql(store.db, name), undefined, `${name}: the failed step left no index behind`);
+    assert.deepEqual(tableRows(store.db, duplicate.table), rows);
+    assert.equal(storedSchemaVersion(store.db), schema, `${name}: the step rolled back`);
+  }
+});
+
 test('a unique index refusal still names the rows when a reader arrives during the rebuild', { timeout: 30000 }, t => {
   const name = 'provision_conductor_unique';
   const definition = INDEX_DEFINITIONS.find(candidate => candidate.name === name);
@@ -290,6 +325,8 @@ test('a crash between the drop and the create of a rebuild leaves the index pres
   assert.equal(retried.lines.length, 1);
 });
 
+const indexNamesCreatedIn = text => [...text.matchAll(/CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?["`[]?(\w+)/gi)].map(([, name]) => name);
+
 test('every index the schema creates is in the checked list', t => {
   const checked = INDEX_DEFINITIONS.map(definition => definition.name).sort();
   const store = openStore(t);
@@ -300,9 +337,18 @@ test('every index the schema creates is in the checked list', t => {
   const createdInSource = new Set();
   for (const file of fs.readdirSync(SOURCE_ROOT, { recursive: true })) {
     if (!/\.(?:c?js|ts)$/.test(file)) continue;
-    const text = fs.readFileSync(path.join(SOURCE_ROOT, file), 'utf8');
-    for (const [, name] of text.matchAll(/CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?(\w+)/g)) createdInSource.add(name);
+    for (const name of indexNamesCreatedIn(fs.readFileSync(path.join(SOURCE_ROOT, file), 'utf8'))) createdInSource.add(name);
   }
   assert.ok(createdInSource.size > 0, 'the source scan finds the migration statements');
   assert.deepEqual([...createdInSource].filter(name => !checked.includes(name)), []);
+});
+
+test('the source scan finds an index statement in a migration step whatever its letter case or quoting', () => {
+  const migrationStep = `
+    this.db.exec(\`
+      create index if not exists lower_case_idx on receipts(kind);
+      Create Unique Index Mixed_Case_Unique ON bindings(provider, workspace);
+      CREATE INDEX IF NOT EXISTS "quoted_idx" ON messages(state);
+    \`);`;
+  assert.deepEqual(indexNamesCreatedIn(migrationStep), ['lower_case_idx', 'Mixed_Case_Unique', 'quoted_idx']);
 });

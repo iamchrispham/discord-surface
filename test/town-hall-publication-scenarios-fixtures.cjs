@@ -141,12 +141,15 @@ function publicationHandlers(probePid) {
   });
 }
 
+// The engine words a refused write freely, so the match is a TypeError on a real frozen target.
+const frozenWrite = target => error => error instanceof TypeError && typeof target === 'object' && target !== null && Object.isFrozen(target);
+
 function assertFrozenProjection(publication) {
   assert.ok(Object.isFrozen(publication), 'projection must be frozen');
   if (publication.owner) assert.ok(Object.isFrozen(publication.owner), 'owner must be frozen');
-  assert.throws(() => { publication.status = 'mutated'; }, TypeError);
-  assert.throws(() => { publication.attemptId = 'mutated'; }, TypeError);
-  if (publication.owner) assert.throws(() => { publication.owner.ownerPid = 1; }, TypeError);
+  assert.throws(() => { publication.status = 'mutated'; }, frozenWrite(publication));
+  assert.throws(() => { publication.attemptId = 'mutated'; }, frozenWrite(publication));
+  if (publication.owner) assert.throws(() => { publication.owner.ownerPid = 1; }, frozenWrite(publication.owner));
 }
 
 function assertProjectionShape(publication, journalKey, fingerprint, status, nonce) {
