@@ -10,7 +10,11 @@ const { fixture: intakeFixture } = require('./helpers/intake-recovery-fixture');
 const { fixture: threadFixture, NATIVE } = require('./issue-thread-fixture');
 const { fixture: codexFixture, ordinary } = require('./ordinary-codex-fixture');
 const { fixture: surfaceFixture, CODEX_ID } = require('./surface-fixtures');
+const { fixture: courierFixture, humanMessage } = require('./courier-route-fixture');
+const { beginPredecessor, retireByUncertainReconciliation } = require('./helpers/watcher-retired-recovery.cjs');
 const { DiscordGateway, classifyReplyError } = require('../src/discord');
+const { createOwnerAdmission } = require('../src/discord/owner-admission');
+const { dispatchAndObserve } = require('../src/native');
 const { MESSAGE_STATES, READINESS } = require('../src/state');
 const { ACK, createAcknowledgmentDelivery, recordNativeAcknowledgment } = require('../src/acknowledgment');
 const { fetchDiscordChannel, sendDiscordMessage } = require('../src/discord/http-transport');
@@ -315,6 +319,79 @@ test('a reconciliation lookup rejected with any value keeps custody and records 
     assert.equal(f.dispatched.length, 0);
     assert.equal(f.boundary('2000').state, 'unavailable');
   }));
+
+function acceptNativeMessage(t) {
+  const { dir, state } = surfaceFixture();
+  t.after(() => state.close());
+  state.bind({ channelId: 'channel-codex', guildId: 'guild-1', provider: 'codex', nativeId: CODEX_ID, workspace: dir }, { intakeCutoff: '100' });
+  state.acceptDiscordMessage({ id: '101', guildId: 'guild-1', channelId: 'channel-codex', authorId: 'operator-1', isBot: false, content: 'x' });
+  return state;
+}
+
+function assertRecordedFailure(state, result, value, rowState) {
+  assert.ok(result.error instanceof Error);
+  assert.equal(result.error.cause, value);
+  assert.equal(state.getMessage('101').state, rowState);
+  assert.equal(state.getMessage('101').error, result.error.message);
+}
+
+test('a native observer rejected with any value records the observation unavailable and returns an Error', { timeout: 15_000 }, t =>
+  eachValue(t, NON_ERRORS, async (subtest, value) => {
+    const state = acceptNativeMessage(subtest);
+    const result = await dispatchAndObserve(state, '101', { codex: {
+      async dispatch() { return { status: 'submitted' }; },
+      async observe() { throw value; }
+    } });
+    assertRecordedFailure(state, result, value, MESSAGE_STATES.SUBMITTED);
+  }));
+
+test('a native dispatch rejected with any value records the message uncertain and returns an Error', { timeout: 15_000 }, t =>
+  eachValue(t, NON_ERRORS, async (subtest, value) => {
+    const state = acceptNativeMessage(subtest);
+    const result = await dispatchAndObserve(state, '101', { codex: { async dispatch() { throw value; } } });
+    assert.equal(result.status, MESSAGE_STATES.UNCERTAIN);
+    assertRecordedFailure(state, result, value, MESSAGE_STATES.UNCERTAIN);
+  }));
+
+test('a native reply that cannot be recorded returns an Error for any thrown value', { timeout: 15_000 }, t =>
+  eachValue(t, NON_ERRORS, async (subtest, value) => {
+    const state = acceptNativeMessage(subtest);
+    state.recordNativeReply = () => { throw value; };
+    const result = await dispatchAndObserve(state, '101', { codex: {
+      async dispatch() { return { status: 'submitted' }; },
+      async observe() { return { text: 'answer' }; }
+    } });
+    assert.equal(result.status, 'stale-reply');
+    assert.ok(result.error instanceof Error);
+    assert.equal(result.error.cause, value);
+  }));
+
+test('an owner retry stops, rather than restarting, when the dispatch claim fails with a falsy value', { timeout: 15_000 }, async t => {
+  for (const { label, value } of FALSY) {
+    const f = courierFixture(t, { includeInitialAgent: false });
+    const message = humanMessage(f, '9030', 'ordinary human instruction');
+    retireByUncertainReconciliation(f, message, beginPredecessor(f, message).claim);
+    let claimed = false;
+    f.state.claimDispatch = () => {
+      claimed = true;
+      delete f.state.claimDispatch;
+      throw value;
+    };
+    const admission = createOwnerAdmission({ state: f.state, compareDiscordIds: (left, right) => Number(BigInt(left) - BigInt(right)) });
+    // The claim runs after the retry stops this work, so the retry reads the claim's result.
+    admission.enqueueOwnerWork(message, null, () => admission.startNativeWork(message, null, signal =>
+      new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
+        .then(() => dispatchAndObserve(f.state, message.id, { codex: { async dispatch() { assert.fail('a failed claim must not dispatch'); } } }))));
+    await new Promise(resolve => setImmediate(resolve));
+    let restarts = 0;
+    const result = await admission.retryRetiredCourierWork(message, null, {}, () => {
+      restarts += 1;
+      return { status: 'restarted' };
+    });
+    assert.deepEqual({ claimed, status: result.status, restarts }, { claimed: true, status: 'stopped', restarts: 0 }, label);
+    assert.equal(f.state.getMessage(message.id).state, MESSAGE_STATES.ACCEPTED, label);
+  }
+});
 
 test('Discord HTTP requests rejected with any value reject with an Error that keeps its outcome', t =>
   eachValue(t, NON_ERRORS, async (_subtest, value) => {
