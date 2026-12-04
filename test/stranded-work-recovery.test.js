@@ -620,3 +620,50 @@ test('a rerun that comes after the held work was already recovered dispatches no
   await runHandoff(t, f.gateway);
   assert.deepEqual(f.dispatched.map(message => message.id), ['101'], lines.join('\n'));
 });
+
+test('a rerun that recovers one route while another still gets a 503 dispatches the recovered route at once', { timeout: 30_000 }, async t => {
+  const { f, lines } = await startedFixture(t);
+  f.history.set('1000', [f.message('101', '1000')]);
+  f.state.markIntakeBoundary('1000', 'unavailable', 'Discord HTTP 503 during recovery: fetch failed', null, null, f.state.getBinding('1000'));
+  f.state.markThreadBoundary('2000', 'unavailable', 'Discord HTTP 503 during recovery: fetch failed', null, null, f.state.getBinding('1000'));
+  f.fail({ ...unavailable, id: '2000' });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  f.gateway.handOffFailedRecovery('reconnect', f.gateway.lifecycleEpoch);
+  t.mock.timers.tick(HANDOFF_INITIAL_DELAY_MS);
+  t.mock.timers.reset();
+  assert.equal(await until(() => f.dispatched.length > 0, 1_500), true, lines.join('\n'));
+  assert.equal(heldBy503(f.boundary('2000')), true);
+  f.fail(null);
+  await f.gateway.recoveryHandoff.idle();
+  assert.deepEqual(f.dispatched.map(message => message.id), ['101'], lines.join('\n'));
+});
+
+test('a catch-up whose thread read gets a 503 still dispatches what its parent channel recovered', { timeout: 30_000 }, async t => {
+  const { f, lines } = await startedFixture(t);
+  f.history.set('1000', [f.message('101', '1000')]);
+  f.fail({ ...unavailable, id: '2000' });
+  await assert.rejects(f.gateway.catchUpLiveIntake(f.message('102', '2000')), /Discord HTTP 503/);
+  assert.deepEqual(f.dispatched.map(message => message.id), ['101'], lines.join('\n'));
+});
+
+test('a startup whose pass throws before it reads a ready channel runs the whole pass again and takes the message in', { timeout: 30_000 }, async t => {
+  const { fixture } = require('./helpers/intake-recovery-fixture');
+  const f = fixture(t);
+  const lines = [];
+  f.gateway.logger = line => lines.push(line);
+  f.enableDelivery();
+  f.history.set('1000', [f.message('101', '1000')]);
+  const setBindingReadiness = f.state.setBindingReadiness;
+  let failed = false;
+  f.state.setBindingReadiness = function (channelId, readiness, ...rest) {
+    if (!failed && readiness === 'recovering') {
+      failed = true;
+      throw new Error('database is locked');
+    }
+    return setBindingReadiness.call(this, channelId, readiness, ...rest);
+  };
+  await f.gateway.start(f.secret);
+  assert.equal(failed, true);
+  assert.equal(await until(() => f.dispatched.length > 0, 10_000), true, lines.join('\n'));
+  assert.deepEqual(f.dispatched.map(message => message.id), ['101']);
+});

@@ -734,11 +734,12 @@ class DiscordGateway {
     if (!route?.binding.active) return;
     const channelIds = [...new Set([route.binding.channelId, message.channelId])];
     const recovery = await this.recoverTransport('live intake catch-up', this.lifecycleEpoch, channelIds);
-    // Transport recovery reports a failed pass as a result, so rethrow it for the hand-off to run the catch-up again.
-    if (recovery.error) throw recovery.error;
     if (recovery.state !== 'stopped' && (recovery.ready || this.ready)) {
       await this.reconcilePending(undefined, { readyOnly: true, channelIds });
     }
+    // Transport recovery reports a failed pass as a result, so rethrow it, once the routes it recovered are dispatched,
+    // for the hand-off to run the catch-up again.
+    if (recovery.error) throw recovery.error;
   }
 
   // Startup marks a reply it cannot account for as unknown, which releases the owner's later messages.

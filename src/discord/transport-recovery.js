@@ -4,20 +4,20 @@ const { isRetryableFetchBoundary } = require('./recovery-fetch');
 
 function createTransportRecoveryHandlers({ READINESS, THREAD_STATES, RECOVERY_POLICIES, recoveryKind, createTransportRecoveryWaiter, RECOVERY_WAITER_DEADLINE_GRACE_MS }) {
   return {
-  // A failed pass resolves with an error instead of rejecting, so its caller hands it here. The hand-off runs the pass
-  // again until one reports no error, then reconciles what it recovered.
-  handOffFailedRecovery(reason, lifecycleEpoch, channelIds = null) {
+  // A failed pass resolves with an error instead of rejecting, so its caller hands it here. The hand-off runs the same
+  // pass again, since one that threw can leave routes it never read marked ready, until a pass reports no error.
+  handOffFailedRecovery(reason, lifecycleEpoch, channelIds = null, recoveryPolicy = RECOVERY_POLICIES.FULL) {
     const scope = channelIds === null ? null : [...channelIds];
     const rerun = async () => {
       // While transport is down, the reconnect pass owns the work and hands off its own failure.
       if (this.stopping || !this.transportReady || !this.isCurrentLifecycle(lifecycleEpoch)) return;
-      const recovery = await this.recoverTransport(`${reason} follow-up`, lifecycleEpoch, scope, null,
-        { recoveryPolicy: RECOVERY_POLICIES.UNRESOLVED });
-      if (recovery.error) throw recovery.error;
+      const recovery = await this.recoverTransport(`${reason} follow-up`, lifecycleEpoch, scope, null, { recoveryPolicy });
       if (recovery.state === 'stopped') return;
+      // Routes this pass recovered are dispatched now, not once every other route has recovered.
       await this.reconcilePending(undefined, { allowPaused: true, readyOnly: true, channelIds: scope });
+      if (recovery.error) throw recovery.error;
     };
-    this.recoveryHandoff.retry(`${reason} follow-up ${scope ? scope.join(' ') : 'unresolved'}`, rerun);
+    this.recoveryHandoff.retry(`${reason} follow-up ${scope ? scope.join(' ') : recoveryPolicy}`, rerun);
   },
 
 
