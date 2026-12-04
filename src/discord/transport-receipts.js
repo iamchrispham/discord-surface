@@ -1,6 +1,7 @@
 const { REACTION } = require('../acknowledgment');
 const { READINESS, TRANSPORT_RECEIPT_OUTCOMES } = require('../state');
 const { cancelResponseBody, readRetryAfter, sendDiscordMessage } = require('./http-transport');
+const { caughtError } = require('./recovery-fetch');
 
 function classifyTransportReceiptError(error) {
   if (error?.outcome === 'not_sent') return 'not_sent';
@@ -143,7 +144,8 @@ function createTransportReceiptDelivery({ state, sendTransportReceipt, trackRece
         ? { reaction: payload.reaction, targetMessageId: message.id }
         : { receiptMessageId });
     } catch (error) {
-      return state.recordTransportReceiptOutcome(message.id, classifyTransportReceiptError(error), { error: String(error?.message || error).slice(0, 200) });
+      const failure = caughtError(error);
+      return state.recordTransportReceiptOutcome(message.id, classifyTransportReceiptError(error), { error: String(failure.message || failure).slice(0, 200) });
     }
   }
 

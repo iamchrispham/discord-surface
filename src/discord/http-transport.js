@@ -2,6 +2,7 @@ const path = require('node:path');
 const { RECOVERY_LIMITS } = require('../state');
 const { AGENT_ATTACHMENT_CONTENT_TYPE, AGENT_ATTACHMENT_FILENAME, AGENT_ATTACHMENT_MAX_BYTES } = require('../agent-attachment');
 const { DIRECT_POST_FILE_LIMITS } = require('../direct-post-file');
+const { caughtError } = require('./recovery-fetch');
 
 function cancelResponseBody(response) {
   try { Promise.resolve(response?.body?.cancel?.()).catch(() => {}); } catch {}
@@ -77,8 +78,9 @@ async function sendDiscordMessage({ token, channelId, content, nonce, signal, ti
       }
       response = await fetchImpl(`https://discord.com/api/v10/channels/${encodeURIComponent(channelId)}/messages`, request);
     } catch (error) {
-      if (!error.outcome) error.outcome = started ? 'unknown' : 'not_sent';
-      throw error;
+      const failure = caughtError(error);
+      if (!failure.outcome) failure.outcome = started ? 'unknown' : 'not_sent';
+      throw failure;
     }
     if (!response?.ok) {
       await cancelResponseBody(response);
@@ -89,7 +91,7 @@ async function sendDiscordMessage({ token, channelId, content, nonce, signal, ti
     }
     let body;
     try { body = await response.json(); }
-    catch (error) { await cancelResponseBody(response); error.outcome = 'unknown'; throw error; }
+    catch (error) { await cancelResponseBody(response); throw Object.assign(caughtError(error), { outcome: 'unknown' }); }
     if (!body?.id) {
       await cancelResponseBody(response);
       throw Object.assign(new Error('Discord direct post response lacks message id'), { outcome: 'unknown' });
@@ -131,8 +133,9 @@ async function fetchDiscordChannel({ token, channelId, signal, timeoutMs = RECOV
         signal: controller.signal
       });
     } catch (error) {
-      if (!error.outcome) error.outcome = 'not_sent';
-      throw error;
+      const failure = caughtError(error);
+      if (!failure.outcome) failure.outcome = 'not_sent';
+      throw failure;
     }
     if (!response?.ok) {
       await cancelResponseBody(response);
@@ -143,7 +146,7 @@ async function fetchDiscordChannel({ token, channelId, signal, timeoutMs = RECOV
     }
     let body;
     try { body = await response.json(); }
-    catch (error) { await cancelResponseBody(response); error.outcome = 'not_sent'; throw error; }
+    catch (error) { await cancelResponseBody(response); throw Object.assign(caughtError(error), { outcome: 'not_sent' }); }
     if (typeof body?.id !== 'string' || typeof body?.guild_id !== 'string') {
       throw Object.assign(new Error('Discord channel response lacks destination identity'), { outcome: 'not_sent' });
     }

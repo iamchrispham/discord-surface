@@ -1,5 +1,6 @@
 const { PROVIDERS, READINESS, RECOVERY_LIMITS, validateNativeId } = require('../state');
 const { requireInstalled } = require('../discord');
+const { caughtError } = require('./recovery-fetch');
 const { conductorMarkerMatches: matchesTopicMarker, parseLegacyConductorMarker, staticConductorMarker, topicPresentation } = require('../topic');
 
 function provisionMarker(provider, nativeId) {
@@ -140,7 +141,7 @@ async function migrateLegacyTopic({ state, channel, binding, token, request = pa
         outcome,
         publicationUnknown: outcome === 'unknown',
         observedTopic: channel.topic,
-        error: error.message,
+        error: caughtError(error).message,
         remoteTerminal: outcome !== 'unknown'
       }, binding);
     }

@@ -30,6 +30,7 @@ import {
   type DecisionTransportOutcome
 } from '../state/decision';
 import type { Readiness } from '../topic';
+import { caughtError } from './recovery-fetch';
 
 const { DISPATCH_OUTCOMES, MESSAGE_STATES } = require('../../src/state') as {
   DISPATCH_OUTCOMES: Readonly<{ NOT_SUBMITTED: string }>;
@@ -354,7 +355,7 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
     const outcome = nativeOutcomeFor(refreshed, result);
     if (outcome) {
       try { state.recordDecisionNativeReturnOutcome(click.interactionId, outcome); } catch (error) {
-        if (!/native-outcome-conflict/.test(String((error as Error)?.message || error))) throw error;
+        if (!/native-outcome-conflict/.test(caughtError(error).message)) throw error;
       }
     }
     return result;

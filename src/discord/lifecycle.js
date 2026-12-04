@@ -1,5 +1,7 @@
 'use strict';
 
+const { caughtError } = require('./recovery-fetch');
+
 function createGatewayLifecycleHandlers({
   readSecret,
   recoveryError,
@@ -32,7 +34,7 @@ function createGatewayLifecycleHandlers({
       try {
         await this.registerApplicationCommand();
       } catch (error) {
-        this.logger(`Discord application command registration failed: ${error.message}`);
+        this.logger(`Discord application command registration failed: ${caughtError(error).message}`);
       }
       for (const binding of this.state.listBindings().filter(binding => binding.active)) {
         this.state.recoverInterruptedOrdinaryHandoffIntake?.(binding.channelId, binding);

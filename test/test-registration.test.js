@@ -121,6 +121,21 @@ test('the runner accepts only the complete registered list, nested paths and nam
   }
 });
 
+test('the runner refuses an empty list when none is registered, and the complete list in another order, so its printed arguments always equal scripts.test', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-surface-registration-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'test'));
+  const refusal = 'test gate requires the complete registered suite list without selection options';
+  fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ scripts: { test: 'node scripts/test-gate.js' } }));
+  assert.equal(runnerRefusal([], root), refusal);
+  const registered = ['test/a.test.js', 'test/b.test.js', 'test/c.test.js'];
+  fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ scripts: { test: `node scripts/test-gate.js ${registered.join(' ')}` } }));
+  assert.equal(runnerRefusal(registered, root), null);
+  for (const suites of [[...registered].reverse(), [registered[1], registered[0], registered[2]]]) {
+    assert.equal(runnerRefusal(suites, root), refusal, suites.join(' '));
+  }
+});
+
 test('a runnable test written as ./test/... or as an absolute path is told how to write it', () => {
   const rename = 'cannot run: the test runner runs only .js and .cjs files under test/, so rename or move it';
   for (const [input, message] of [

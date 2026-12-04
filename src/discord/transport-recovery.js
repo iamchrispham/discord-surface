@@ -1,6 +1,6 @@
 'use strict';
 
-const { isRetryableFetchBoundary } = require('./recovery-fetch');
+const { caughtError, isRetryableFetchBoundary } = require('./recovery-fetch');
 
 function createTransportRecoveryHandlers({ READINESS, THREAD_STATES, RECOVERY_POLICIES, recoveryKind, createTransportRecoveryWaiter, RECOVERY_WAITER_DEADLINE_GRACE_MS }) {
   return {
@@ -181,7 +181,7 @@ function createTransportRecoveryHandlers({ READINESS, THREAD_STATES, RECOVERY_PO
           result = await startRecoveryPass(request.scope, passDeadline, request.reason,
             request.lifecycleEpoch, activeWaiters);
         } catch (error) {
-          result = { ready: false, state: recoveryKind(error) || 'unavailable', error };
+          result = { ready: false, state: recoveryKind(error) || 'unavailable', error: caughtError(error) };
         }
         request.waiter.completeOwn(result);
         this.recoveryActiveWaiters = new Set(activeWaiters.filter(waiter => !waiter.settled));
@@ -244,7 +244,7 @@ function createTransportRecoveryHandlers({ READINESS, THREAD_STATES, RECOVERY_PO
       lifecycleEpoch, [waiter]);
     activeRecovery.then(
       result => waiter.completeOwn(result),
-      error => waiter.completeOwn({ ready: false, state: recoveryKind(error) || 'unavailable', error })
+      error => waiter.completeOwn({ ready: false, state: recoveryKind(error) || 'unavailable', error: caughtError(error) })
     ).catch(() => {});
     return waiter.promise;
   }

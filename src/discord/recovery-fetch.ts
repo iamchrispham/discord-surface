@@ -28,9 +28,22 @@ interface RetryBoundaryLike {
   detail?: string | null;
 }
 
+function describeNonError(value: unknown): string {
+  if (typeof value === 'string') return value;
+  return value === null ? 'null' : typeof value;
+}
+
 // Prefixed so a thrown string never reads as one of the retry markers above.
 function nonErrorFailureDetail(value: unknown): string {
-  return `Recovery failed with a non-Error value: ${typeof value === 'string' ? value : typeof value}`;
+  return `Recovery failed with a non-Error value: ${describeNonError(value)}`;
+}
+
+// Keeps the string message an error-like object carries, as canonical command failures do, so that message can
+// carry a retry marker: a recorded detail that could be read back as one comes from classifyRecoveryFailure.
+export function caughtError(value: unknown): Error {
+  if (value instanceof Error) return value;
+  const message = (value as { message?: unknown } | null | undefined)?.message;
+  return new Error(typeof message === 'string' ? message : `Non-Error value thrown: ${describeNonError(value)}`, { cause: value });
 }
 
 export function classifyRecoveryFailure(error: unknown): { state: 'unavailable'; detail: string } {
@@ -46,11 +59,11 @@ export function classifyRecoveryFailure(error: unknown): { state: 'unavailable';
   };
 }
 
-export function isRetryableFetchBoundary(state: string, detail: string | null | undefined): boolean {
-  return state === 'unavailable' && (
+export function isRetryableFetchBoundary(state: string, detail: unknown): boolean {
+  return state === 'unavailable' && typeof detail === 'string' && (
     isRetryableHttp503Boundary(state, detail) ||
-    detail?.startsWith(RECOVERY_DNS_MARKER_PREFIX) === true ||
-    detail?.startsWith(RECOVERY_DEADLINE_MARKER_PREFIX) === true
+    detail.startsWith(RECOVERY_DNS_MARKER_PREFIX) ||
+    detail.startsWith(RECOVERY_DEADLINE_MARKER_PREFIX)
   );
 }
 
