@@ -15,8 +15,10 @@ const GIT_ENVIRONMENT = Object.fromEntries(Object.entries(process.env).filter(([
 // Past this git is stopped and the read throws ENOBUFS, so the scan fails rather than reading a cut reply.
 const SCAN_OUTPUT_LIMIT = 256 * 1024 * 1024;
 // Without these a replace ref would swap the bytes the scan reads, and a partial clone would fetch a missing object.
-const scanGit = (root, args, input) => execFileSync('git', ['--no-replace-objects', ...args], {
-  cwd: root, env: { ...GIT_ENVIRONMENT, GIT_NO_LAZY_FETCH: '1' }, input, maxBuffer: SCAN_OUTPUT_LIMIT, stdio: 'pipe'
+// GIT_ALLOW_PROTOCOL lists no transport, so a git older than GIT_NO_LAZY_FETCH is refused before it connects.
+const SCAN_ENVIRONMENT = { ...GIT_ENVIRONMENT, GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '' };
+const scanGit = (root, args, input, env = SCAN_ENVIRONMENT) => execFileSync('git', ['--no-replace-objects', ...args], {
+  cwd: root, env, input, maxBuffer: SCAN_OUTPUT_LIMIT, stdio: 'pipe'
 });
 // Fixtures ignore this machine's git settings, since a global attributes file, filter or autocrlf changes what `git add` stores.
 const FIXTURE_ENVIRONMENT = { ...GIT_ENVIRONMENT, GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: '1' };
@@ -84,9 +86,19 @@ function rawBidiLines(root, runGit = (args, input) => scanGit(root, args, input)
     if (mode === '160000') unreadable.push(`${label} is a submodule, and the scan does not read the files inside it`);
     else if (!BINARY_EXTENSIONS.has(extensionOf(relativePath))) requests.push({ id, label, extension: extensionOf(relativePath) });
   }
-  const reply = runGit(['cat-file', '--batch'], requests.map(({ id }) => `${id}\n`).join(''));
+  let reply;
+  let failure = '';
+  try {
+    reply = runGit(['cat-file', '--batch'], requests.map(({ id }) => `${id}\n`).join(''));
+  } catch (error) {
+    // A git older than GIT_NO_LAZY_FETCH tries the fetch, the transport refusal fails it, and git exits at that object.
+    if (typeof error.status !== 'number' || !Buffer.isBuffer(error.stdout)) throw error;
+    reply = error.stdout;
+    failure = `${error.stderr}`.trim().split('\n').pop() || `exit ${error.status}`;
+  }
   let offset = 0;
   for (const { id, label, extension } of requests) {
+    if (failure && offset === reply.length) { unreadable.push(`${label} is staged as ${id}, and git cat-file stopped there: ${failure}`); failure = ''; break; }
     const headerEnd = reply.indexOf(10, offset);
     const [replyId, type, size] = reply.toString('latin1', offset, headerEnd).split(' ');
     // A reply checked against its request is never read as another entry's bytes.
@@ -98,6 +110,7 @@ function rawBidiLines(root, runGit = (args, input) => scanGit(root, args, input)
     read(staged, label, extension, reply.subarray(offset, end));
     offset = end + 1;
   }
+  if (failure) throw new Error(`git cat-file answered every entry and then failed: ${failure}`);
   if (offset !== reply.length) throw new Error('git cat-file sent more than the scan asked for');
   for (const [relativePath, mode] of paths) {
     // A file git reports deleted has no bytes on disk, and its staged copy is read above.
@@ -329,10 +342,15 @@ test('a staged object missing from a partial clone fails the check by name, and 
   git(clone, ['read-tree', 'HEAD']);
   git(clone, ['checkout', '--', 'README.md']);
   const id = git(clone, ['rev-parse', ':src/a.ts']).trim();
-  const stored = () => git(clone, ['--no-lazy-fetch', 'cat-file', '--batch-check'], `${id}\n`);
-  assert.equal(stored(), `${id} missing\n`);
-  assert.throws(() => rawBidiLines(clone), { actual: [`src/a.ts is staged as ${id}, which is not in this repository, and the scan does not fetch it`] });
-  assert.equal(stored(), `${id} missing\n`);
+  // Listing the objects on disk never fetches, on any git.
+  const stored = () => git(clone, ['cat-file', '--batch-check=%(objectname)', '--batch-all-objects']).split('\n').includes(id);
+  const namesMissing = error => error.actual?.length === 1 && error.actual[0].startsWith(`src/a.ts is staged as ${id}, `);
+  assert.equal(stored(), false);
+  assert.throws(() => rawBidiLines(clone), namesMissing);
+  assert.equal(stored(), false);
+  const { GIT_NO_LAZY_FETCH, ...olderGit } = SCAN_ENVIRONMENT;
+  assert.throws(() => rawBidiLines(clone, (args, input) => scanGit(clone, args, input, olderGit)), namesMissing);
+  assert.equal(stored(), false);
 });
 
 test('a replace ref cannot hide a staged blob', t => {
@@ -367,6 +385,8 @@ test('a cat-file reply that does not answer its request fails instead of being r
   assert.throws(() => rawBidiLines(root, short), /fewer than the \d+ bytes of src\/a\.ts/);
   const long = answer(input => Buffer.concat([scanGit(root, ['cat-file', '--batch'], input), Buffer.from('\n')]));
   assert.throws(() => rawBidiLines(root, long), /more than the scan asked for/);
+  const failsLate = answer(input => { throw Object.assign(new Error('git failed'), { status: 1, stdout: scanGit(root, ['cat-file', '--batch'], input), stderr: Buffer.from('fatal: late\n') }); });
+  assert.throws(() => rawBidiLines(root, failsLate), /answered every entry and then failed: fatal: late/);
 });
 
 test('a tracked file under a folder that is a symlink on disk fails the check by name and is not read through the link', t => {
