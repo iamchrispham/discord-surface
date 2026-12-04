@@ -309,7 +309,10 @@ test('current peer destination keeps one source owner and the declared consumers
   assert.deepEqual(counts, {
     'peer/resolution.ts': 1,
     'peer/service.js': 2,
-    'state/message-intake.js': 2
+    'state/message-intake.js': 2,
+    'state/town-hall-journal/authorization.ts': 2,
+    'state/town-hall-journal/repository.ts': 3,
+    'state/town-hall-journal/types.ts': 2
   });
 });
 

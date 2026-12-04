@@ -87,6 +87,8 @@ const {
 } = require('./state/courier-route');
 const {
   createTownHallJournalHandlers,
+  readOsMachineId,
+  recordMachineTag,
   TOWN_HALL_JOURNAL_RECEIPTS,
   TOWN_HALL_JOURNAL_STATES
 } = require('./state/town-hall-journal');
@@ -290,7 +292,8 @@ const courierRouteHandlers = createCourierRouteHandlers({
 
 const townHallJournalHandlers = createTownHallJournalHandlers({
   BindingError,
-  StateCorruptError
+  StateCorruptError,
+  discordNonce
 });
 
 const townHallPublicationHandlers = createTownHallPublicationHandlers({
@@ -304,7 +307,7 @@ const replyLifecycleHandlers = createReplyLifecycleHandlers({ assertProvider, as
 
 const messageIntakeHandlers = createMessageIntakeHandlers({
   assertText, bindingMatchesExpected, INTAKE_BOUNDARY_DETAILS, threadEnrollmentHandlers,
-  compareDiscordIds, watcherNoticeHandlers, BindingError, MESSAGE_STATES, now
+  compareDiscordIds, watcherNoticeHandlers, townHallJournalHandlers, BindingError, MESSAGE_STATES, now
 });
 
 const messageDispatchHandlers = createMessageDispatchHandlers({ BindingError, StaleGenerationError, AuthorizationError, MESSAGE_STATES, READINESS, NATIVE_ACK_RECEIPT, parseJson, safeDetail, now, legacyAgentRequestRoute });
@@ -537,6 +540,11 @@ class SurfaceState {
       throw new StateCorruptError(`state database is not usable: ${error.message}`);
     }
     this.dbPath = dbPath;
+    this.readMachineId = typeof options.machineIdReader === 'function' ? options.machineIdReader : readOsMachineId;
+    if (!readOnly && !options.requireCurrentSchema) {
+      // A busy store or an unreadable id leaves the tag absent: town-hall intake refuses until the first broadcast records it.
+      try { recordMachineTag(this); } catch {}
+    }
     this.failNextIntakeFlag = Boolean(options.failNextIntake);
     this.interactionVocabulary = Object.freeze({
       acceptedMessageState: MESSAGE_STATES.ACCEPTED,

@@ -1,5 +1,6 @@
 const { AGENT_PRESENTATIONS } = require('../../dist/agent-presentation');
 const { AGENT_ROUTING_VERSION } = require('./agent-routing');
+const { TOWN_HALL_CHILD_CONTRACT } = require('../town-hall-child');
 
 function createMessageReadHandlers({
   parseJson,
@@ -96,7 +97,8 @@ getMessage(messageId) {
     const message = rowMessage(this.db.prepare('SELECT * FROM messages WHERE discord_id=?').get(messageId));
     if (message) {
       message.replyParts = this.listReplyParts(messageId);
-      const agent = message.content.startsWith(AGENT_PREFIX) ? this.getAgentMessage(messageId) : null;
+      const agentShaped = message.content.startsWith(AGENT_PREFIX) || message.content.startsWith(TOWN_HALL_CHILD_CONTRACT.PREFIX);
+      const agent = agentShaped ? this.getAgentMessage(messageId) : null;
       if (agent) {
         message.agentMessage = agent.packet;
         message.agentRoute = legacyAgentRequestRoute.frozenRoute(this, message);

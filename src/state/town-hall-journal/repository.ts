@@ -1,5 +1,7 @@
-import { createHash } from 'node:crypto';
-import { planTownHallBroadcast, type TownHallPlan } from '../../peer/town-hall-plan';
+import { currentPeerDestination } from '../../peer/resolution';
+import { planTownHallBroadcast, TOWN_HALL_SCOPES, type TownHallPlan } from '../../peer/town-hall-plan';
+import { deriveTownHallJournalKey } from './key';
+import { adoptMachineTag } from './machine-tag';
 import {
   TOWN_HALL_JOURNAL_RECEIPTS,
   TOWN_HALL_JOURNAL_STATES,
@@ -11,14 +13,16 @@ import {
   type TownHallJournalStateStore
 } from './types';
 
-const JOURNAL_DOMAIN = 'discord-surface/town-hall-journal/v1';
 const CORRUPT_MESSAGE = 'town-hall broadcast journal is corrupt';
 const INVALID_KEY_MESSAGE = 'invalid town-hall journal key';
 const CONFLICT_MESSAGE = 'town-hall broadcast identity conflict';
+const GLOBAL_UNAVAILABLE_MESSAGE = 'global town-hall delivery is not available';
+const SOURCE_UNBOUND_MESSAGE = 'town-hall source is not bound on this machine';
+const RECIPIENT_UNBOUND_MESSAGE = 'town-hall recipient is not bound on this machine';
 const KEY_PATTERN = /^[0-9a-f]{64}$/;
 
 const MANIFEST_DETAIL_KEYS = ['version', 'journalKey', 'plan'] as const;
-const PLAN_KEYS = ['version', 'broadcastId', 'townHall', 'source', 'text', 'recipients', 'fingerprint'] as const;
+const PLAN_KEYS = ['version', 'broadcastId', 'scope', 'townHall', 'source', 'text', 'recipients', 'fingerprint'] as const;
 const RECIPIENT_ENTRY_KEYS = ['target', 'packetId'] as const;
 const RECIPIENT_DETAIL_KEYS = ['version', 'journalKey', 'fingerprint', 'packetId', 'target'] as const;
 const ADDRESS_KEYS = ['guildId', 'channelId', 'provider', 'nativeId', 'generation'] as const;
@@ -35,10 +39,6 @@ interface ReceiptProjection {
   plan: TownHallPlan;
 }
 
-function sha256Hex(value: string): string {
-  return createHash('sha256').update(value).digest('hex');
-}
-
 function reject(deps: TownHallJournalDependencies): never {
   throw new deps.StateCorruptError(CORRUPT_MESSAGE);
 }
@@ -51,18 +51,6 @@ function hasExactKeys(value: Record<string, unknown>, keys: readonly string[]): 
   if (Object.getOwnPropertySymbols(value).length !== 0) return false;
   const names = Object.getOwnPropertyNames(value);
   return names.length === keys.length && names.every(name => keys.includes(name));
-}
-
-function journalKeyForPlan(plan: TownHallPlan): string {
-  return sha256Hex(JSON.stringify([
-    JOURNAL_DOMAIN,
-    plan.source.guildId,
-    plan.source.channelId,
-    plan.source.provider,
-    plan.source.nativeId,
-    plan.source.generation,
-    plan.broadcastId
-  ]));
 }
 
 function assertJournalKey(deps: TownHallJournalDependencies, journalKey: string): string {
@@ -125,6 +113,7 @@ function canonicalPlan(deps: TownHallJournalDependencies, key: string, detail: s
   try {
     replanned = planTownHallBroadcast({
       broadcastId: plan.broadcastId,
+      scope: plan.scope,
       townHall: plan.townHall,
       source: plan.source,
       recipients: targets,
@@ -134,8 +123,8 @@ function canonicalPlan(deps: TownHallJournalDependencies, key: string, detail: s
     return reject(deps);
   }
   if (replanned.version !== 1 || replanned.broadcastId !== plan.broadcastId || replanned.text !== plan.text) reject(deps);
-  if (replanned.fingerprint !== plan.fingerprint) reject(deps);
-  if (journalKeyForPlan(replanned) !== key) reject(deps);
+  if (replanned.scope !== plan.scope || replanned.fingerprint !== plan.fingerprint) reject(deps);
+  if (deriveTownHallJournalKey(replanned.source, replanned.broadcastId) !== key) reject(deps);
   if (replanned.townHall.guildId !== plan.townHall.guildId || replanned.townHall.channelId !== plan.townHall.channelId) reject(deps);
   const source = replanned.source;
   if (source.guildId !== plan.source.guildId || source.channelId !== plan.source.channelId ||
@@ -188,6 +177,16 @@ function freezeSnapshot(plan: TownHallPlan, journalKey: string): TownHallBroadca
   });
 }
 
+// The scope answer for a machine broadcast: every participant has a current route in this store.
+function assertLocalParticipants(deps: TownHallJournalDependencies, state: TownHallJournalStateStore, plan: TownHallPlan): void {
+  if (plan.scope !== TOWN_HALL_SCOPES.MACHINE) throw new deps.BindingError(GLOBAL_UNAVAILABLE_MESSAGE);
+  if (!currentPeerDestination(state, plan.source)) throw new deps.BindingError(SOURCE_UNBOUND_MESSAGE);
+  for (const recipient of plan.recipients) {
+    if (!currentPeerDestination(state, recipient.target)) throw new deps.BindingError(RECIPIENT_UNBOUND_MESSAGE);
+  }
+  adoptMachineTag(deps, state);
+}
+
 function projectByKey(deps: TownHallJournalDependencies, state: TownHallJournalStateStore, key: string): TownHallBroadcastSnapshot | null {
   const manifestRows = readRows(deps, state, TOWN_HALL_JOURNAL_RECEIPTS.MANIFEST_PREFIX + key);
   const recipientRows = readRows(deps, state, TOWN_HALL_JOURNAL_RECEIPTS.RECIPIENT_PREFIX + key);
@@ -207,8 +206,9 @@ export function createTownHallBroadcast(
   input: unknown
 ): TownHallBroadcastCreateResult {
   const plan = planTownHallBroadcast(input);
-  const key = journalKeyForPlan(plan);
+  const key = deriveTownHallJournalKey(plan.source, plan.broadcastId);
   return state.transaction(() => {
+    assertLocalParticipants(deps, state, plan);
     const manifestRows = readRows(deps, state, TOWN_HALL_JOURNAL_RECEIPTS.MANIFEST_PREFIX + key);
     const recipientRows = readRows(deps, state, TOWN_HALL_JOURNAL_RECEIPTS.RECIPIENT_PREFIX + key);
     if (manifestRows.length !== 0) {
@@ -240,6 +240,14 @@ export function getTownHallBroadcast(
 ): TownHallBroadcastSnapshot | null {
   const key = assertJournalKey(deps, journalKey);
   return state.transaction(() => projectByKey(deps, state, key));
+}
+
+export function readTownHallBroadcastInTransaction(
+  deps: TownHallJournalDependencies,
+  state: TownHallJournalStateStore,
+  journalKey: string
+): TownHallBroadcastSnapshot | null {
+  return projectByKey(deps, state, assertJournalKey(deps, journalKey));
 }
 
 export function listTownHallBroadcasts(

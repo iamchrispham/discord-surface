@@ -8,10 +8,12 @@ const { serializeReplyContext } = require('../reply-context');
 const { THREAD_STATES, THREAD_INTAKE_REASONS } = require('./thread-enrollment');
 const { intakeCutoffDecision } = require('./intake');
 const { WATCHER_NOTICE_RECEIPTS, WATCHER_NOTICE_JOURNAL, WATCHER_NOTICE_AUTHORITY, WATCHER_NOTICE_PUBLICATION_SOURCE } = require('./watcher-notice');
+const { TOWN_HALL_CHILD_CONTRACT, decodeTownHallChild, townHallChildAgentRequest } = require('../town-hall-child');
+const { TOWN_HALL_CHILD_INTAKE_REASON } = require('./town-hall-journal');
 
 function createMessageIntakeHandlers({
   assertText, bindingMatchesExpected, INTAKE_BOUNDARY_DETAILS,
-  compareDiscordIds, watcherNoticeHandlers, BindingError, MESSAGE_STATES, now
+  compareDiscordIds, watcherNoticeHandlers, townHallJournalHandlers, BindingError, MESSAGE_STATES, now
 }) {
   return {
     acceptDiscordMessage(event, { ready = true, coverageId = null, expectedBinding = null, agentToken = null } = {}) {
@@ -93,39 +95,53 @@ function createMessageIntakeHandlers({
       let invalidAgent = false;
       let notice = null;
       let invalidNotice = false;
+      let townHall = null;
+      let invalidTownHall = false;
+      const deliveryTarget = binding && Object.fromEntries(['guildId', 'channelId', 'provider', 'nativeId', 'generation']
+        .map(key => [key, key === 'channelId' ? event.channelId : binding[key]]));
       if (event.isBot && event.content.startsWith(AGENT_PREFIX)) {
         try {
-          const target = binding && Object.fromEntries(['guildId', 'channelId', 'provider', 'nativeId', 'generation']
-            .map(key => [key, key === 'channelId' ? event.channelId : binding[key]]));
-          agent = decodeAgentMessage(event.content, agentToken, target);
+          agent = decodeAgentMessage(event.content, agentToken, deliveryTarget);
           if (attachments.length) throw new BindingError('agent attachments are not supported');
         } catch { invalidAgent = true; }
       }
       if (isWatcherNotice) {
         try {
-          const target = binding && Object.fromEntries(['guildId', 'channelId', 'provider', 'nativeId', 'generation']
-            .map(key => [key, key === 'channelId' ? event.channelId : binding[key]]));
-          notice = decodeWatcherNotice(event.content, agentToken, target);
+          notice = decodeWatcherNotice(event.content, agentToken, deliveryTarget);
           if (!notice) throw new BindingError('watcher notice is missing');
           watcherNoticeHandlers.authorizeWatcherNoticePublication(this, notice, event);
           if (attachments.length) throw new BindingError('watcher notice attachments are not supported');
         } catch { invalidNotice = true; }
       }
-      let reason = invalidAgent || invalidNotice ? 'invalid-event' : null;
+      if (event.isBot && event.content.startsWith(TOWN_HALL_CHILD_CONTRACT.PREFIX)) {
+        try {
+          townHall = decodeTownHallChild(event.content, agentToken, deliveryTarget);
+          if (attachments.length) throw new BindingError('town-hall child attachments are not supported');
+        } catch { invalidTownHall = true; }
+      }
+      const signed = Boolean(agent || notice || townHall);
+      let reason = invalidAgent || invalidNotice || invalidTownHall ? 'invalid-event' : null;
       if (typeof event.content !== 'string' || event.content.length > 10000 || attachments === null || (event.content.length === 0 && attachments?.length === 0)) reason = 'invalid-event';
-      else if (enrollment && event.isBot && !agent && !notice) reason = 'bot-source';
-      else if (!agent && !notice && directPost) reason = 'automatic-publication';
-      else if (!agent && !notice && event.isBot) reason = 'bot-source';
-      else if (event.guildId !== config.guildId || (!agent && !notice && event.authorId !== config.operatorId)) reason = 'unauthorized-sender';
+      else if (enrollment && event.isBot && !signed) reason = 'bot-source';
+      else if (!signed && directPost) reason = 'automatic-publication';
+      else if (!signed && event.isBot) reason = 'bot-source';
+      else if (event.guildId !== config.guildId || (!signed && event.authorId !== config.operatorId)) reason = 'unauthorized-sender';
       if (!reason && (!binding || !binding.active || binding.guildId !== event.guildId)) reason = 'unknown-binding';
       if (!reason && enrollment && [THREAD_STATES.GAP, THREAD_STATES.UNAVAILABLE].includes(enrollment.state)) {
         reason = enrollment.state === THREAD_STATES.GAP ? THREAD_INTAKE_REASONS.GAP : THREAD_INTAKE_REASONS.UNAVAILABLE;
+      }
+      let townHallRefusal = null;
+      if (!reason && townHall) {
+        townHallRefusal = townHallJournalHandlers.authorizeTownHallChild(this, townHall);
+        if (townHallRefusal) reason = TOWN_HALL_CHILD_INTAKE_REASON;
+        else agent = townHallChildAgentRequest(townHall);
       }
       if (reason) {
         this.receipt(null, 'intake-rejected', {
           discordId: event.id, channelId: authorityChannelId,
           ...(enrollment ? { deliveryChannelId: event.channelId } : {}),
-          reason, ready
+          reason, ready,
+          ...(townHallRefusal ? { townHallRefusal } : {})
         });
         return this.reject(reason);
       }
@@ -250,7 +266,8 @@ function createMessageIntakeHandlers({
       }
       if (agent) this.receipt(event.id, 'agent-message', {
         packet: agent, authorId: event.authorId, routingVersion: AGENT_ROUTING_VERSION,
-        ...(agentPresentation ? { agentPresentation } : {})
+        ...(agentPresentation ? { agentPresentation } : {}),
+        ...(townHall ? { townHallChild: townHallCustody(townHall) } : {})
       });
       if (notice) {
         this.receipt(event.id, WATCHER_NOTICE_RECEIPTS.PROVENANCE, {
@@ -281,6 +298,13 @@ function createMessageIntakeHandlers({
       return { accepted: true, message: this.getMessage(event.id) };
     });
   }
+  };
+}
+
+function townHallCustody(child) {
+  return {
+    journalKey: child.journalKey, broadcastId: child.broadcastId, scope: child.scope,
+    planFingerprint: child.planFingerprint, roomMessageId: child.roomMessageId
   };
 }
 

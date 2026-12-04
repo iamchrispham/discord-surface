@@ -4,7 +4,8 @@ const crypto = require('node:crypto');
 const { planTownHallBroadcast } = require('../dist/peer/town-hall-plan');
 
 const CHILD_DOMAIN = 'discord-surface/town-hall-child/v1';
-const PLAN_DOMAIN = 'discord-surface/town-hall-plan/v1';
+const PLAN_DOMAIN = 'discord-surface/town-hall-plan/v2';
+const RECIPIENTS_DOMAIN = 'discord-surface/town-hall-recipients/v1';
 const PACKET_PREFIX = 'townhall_';
 const INVALID = 'invalid town-hall broadcast plan';
 
@@ -72,14 +73,22 @@ function expectedPacketId(broadcastId, source, target) {
   return PACKET_PREFIX + sha256hex(JSON.stringify([CHILD_DOMAIN, canonical(source), broadcastId, canonical(target)]));
 }
 
-function expectedFingerprint(broadcastId, townHall, source, text, targets) {
+function tuple(address) {
+  const value = canonical(address);
+  return [value.guildId, value.channelId, value.provider, value.nativeId, value.generation];
+}
+
+function expectedFingerprint(broadcastId, townHall, source, text, targets, scope = 'machine') {
+  const room = canonicalRoom(townHall);
+  const recipientsDigest = sha256hex(JSON.stringify([RECIPIENTS_DOMAIN, sortedCanonicalTargets(targets).map(tuple)]));
   return sha256hex(JSON.stringify([
     PLAN_DOMAIN,
     broadcastId,
-    canonicalRoom(townHall),
-    canonical(source),
+    scope,
+    [room.guildId, room.channelId],
+    tuple(source),
     text,
-    sortedCanonicalTargets(targets)
+    recipientsDigest
   ]));
 }
 
@@ -107,7 +116,8 @@ test('emitted planner export resolves and builds one recipient', () => {
   assert.equal(plan.recipients[0].packetId, expectedPacketId('b1', source.source, source.recipients[0]));
   assert.equal(plan.fingerprint, expectedFingerprint('b1', source.townHall, source.source, 'hello', source.recipients));
 
-  assert.equal(JSON.stringify(Object.keys(plan)), JSON.stringify(['version', 'broadcastId', 'townHall', 'source', 'text', 'recipients', 'fingerprint']));
+  assert.equal(plan.scope, 'machine');
+  assert.equal(JSON.stringify(Object.keys(plan)), JSON.stringify(['version', 'broadcastId', 'scope', 'townHall', 'source', 'text', 'recipients', 'fingerprint']));
   assert.equal(JSON.stringify(Object.keys(plan.townHall)), JSON.stringify(['guildId', 'channelId']));
   assert.equal(JSON.stringify(Object.keys(plan.source)), JSON.stringify(['guildId', 'channelId', 'provider', 'nativeId', 'generation']));
 
@@ -472,4 +482,32 @@ test('malformed address IDs preserve normalized rejection without coercion', () 
     }
   }
   assert.equal(coercions, 0);
+});
+
+test('a missing scope plans as machine and never widens to global', () => {
+  const missing = planTownHallBroadcast(input());
+  const machine = planTownHallBroadcast({ ...input(), scope: 'machine' });
+  const global = planTownHallBroadcast({ ...input(), scope: 'global' });
+  assert.equal(missing.scope, 'machine');
+  assert.deepEqual(missing, machine);
+  assert.equal(global.scope, 'global');
+  assert.notEqual(global.fingerprint, machine.fingerprint);
+  assert.equal(global.fingerprint, expectedFingerprint('b1', input().townHall, input().source, 'hello', input().recipients, 'global'));
+  assert.deepEqual(global.recipients.map(entry => entry.packetId), machine.recipients.map(entry => entry.packetId));
+});
+
+test('unknown or accessor scopes refuse without widening', () => {
+  for (const scope of ['', 'GLOBAL', 'Machine', 'all', 'everywhere', null, undefined, 1, true, {}, ['global']]) {
+    assertInvalid(() => planTownHallBroadcast({ ...input(), scope }));
+  }
+  let calls = 0;
+  const accessor = input();
+  Object.defineProperty(accessor, 'scope', {
+    get() { calls += 1; return 'global'; },
+    enumerable: true,
+    configurable: true
+  });
+  assertInvalid(() => planTownHallBroadcast(accessor));
+  assert.equal(calls, 0);
+  assertInvalid(() => planTownHallBroadcast({ ...input(), scope: 'machine', extra: true }));
 });

@@ -1,5 +1,6 @@
 const crypto = require('node:crypto');
 const { PERSISTENCE_REFUSAL_DETAILS } = require('../discord/history-access');
+const { TOWN_HALL_CHILD_INTAKE_REASON } = require('./town-hall-journal');
 
 function persistenceRefusal(BindingError, detail) {
   // Guard the refusal constructor: a mis-referenced constant must fail loudly with
@@ -200,7 +201,7 @@ function createIntakeHandlers({ BindingError, READINESS, assertText, bindingMatc
         AND NOT EXISTS (SELECT 1 FROM receipts origin WHERE origin.discord_id=message.discord_id AND origin.kind='interaction-origin')
         UNION ALL SELECT 1 FROM receipts WHERE kind='intake-rejected'
           AND json_extract(detail, '$.discordId')=?
-          AND json_extract(detail, '$.reason') IN ('bot-source', 'automatic-publication', 'unauthorized-sender', 'invalid-event', 'agent-message-duplicate')
+          AND json_extract(detail, '$.reason') IN ('bot-source', 'automatic-publication', 'unauthorized-sender', 'invalid-event', 'agent-message-duplicate', '${TOWN_HALL_CHILD_INTAKE_REASON}')
         UNION ALL SELECT 1 FROM receipts WHERE kind='direct-post-outcome'
           AND json_extract(detail, '$.messageId')=?
           AND json_extract(detail, '$.deliveryChannelId') IS NULL

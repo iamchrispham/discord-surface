@@ -1,5 +1,7 @@
 'use strict';
 
+const { createLocalTownHallBroadcast } = require('./town-hall-local-bindings.cjs');
+
 const { discordNonce } = require('../src/state');
 const { PUBLICATION_PREFIX, assertCorrupt, fixture, input, insertMessagesRow, publicationKeyFor } = require('./town-hall-publication-scenarios-fixtures.cjs');
 const { dropExpressionIndexes, insertRawReceipt, restoreExpressionIndexes } = require('./town-hall-publication-scenarios-history.cjs');
@@ -8,7 +10,7 @@ const test = require('node:test');
 
 test('malformed execution histories refuse without changing journal or unrelated rows', t => {
   const f = fixture(t);
-  const created = f.state.createTownHallBroadcast(input());
+  const created = createLocalTownHallBroadcast(f.state, input());
   const journalKey = created.broadcast.journalKey;
   const fingerprint = created.broadcast.plan.fingerprint;
   const plan = created.broadcast.plan;

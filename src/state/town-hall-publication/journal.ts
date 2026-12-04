@@ -4,9 +4,10 @@ import {
   DIRECT_POST_OUTCOMES,
   TOWN_HALL_PUBLICATION_EVENTS,
   type SqlRow,
-  type TownHallPublicationDependencies,
   type TownHallPublicationEvent,
   type TownHallPublicationOwner,
+  type TownHallPublicationReadDependencies,
+  type TownHallPublicationReadStore,
   type TownHallPublicationStateStore
 } from './types';
 import {
@@ -49,7 +50,7 @@ interface DecodedPublication {
   projection: PublicationProjection;
 }
 
-export function reject(deps: TownHallPublicationDependencies): never {
+export function reject(deps: TownHallPublicationReadDependencies): never {
   throw new deps.StateCorruptError(CORRUPT_MESSAGE);
 }
 
@@ -118,7 +119,7 @@ export function copyOwner(owner: TownHallPublicationOwner): TownHallPublicationO
   return { ownerPid: owner.ownerPid, ownerStartTime: owner.ownerStartTime, ownerCommand: commandOf(owner) };
 }
 
-function readRows(deps: TownHallPublicationDependencies, state: TownHallPublicationStateStore, kind: string): ReceiptRow[] {
+function readRows(deps: TownHallPublicationReadDependencies, state: TownHallPublicationReadStore, kind: string): ReceiptRow[] {
   return state.db.prepare('SELECT id, kind, detail, discord_id FROM receipts WHERE kind=? ORDER BY id').all(kind)
     .filter(row => row.kind === kind)
     .map((row: SqlRow) => {
@@ -128,7 +129,7 @@ function readRows(deps: TownHallPublicationDependencies, state: TownHallPublicat
     });
 }
 
-function parseDetail(deps: TownHallPublicationDependencies, detail: string): unknown {
+function parseDetail(deps: TownHallPublicationReadDependencies, detail: string): unknown {
   try {
     return JSON.parse(detail);
   } catch {
@@ -137,7 +138,7 @@ function parseDetail(deps: TownHallPublicationDependencies, detail: string): unk
 }
 
 function canonicalEvent(
-  deps: TownHallPublicationDependencies,
+  deps: TownHallPublicationReadDependencies,
   context: PublicationContext,
   detail: string
 ): DecodedEvent {
@@ -188,8 +189,8 @@ function toPublicationEvents(events: readonly DecodedEvent[]): PublicationEvent[
 }
 
 export function decodePublication(
-  deps: TownHallPublicationDependencies,
-  state: TownHallPublicationStateStore,
+  deps: TownHallPublicationReadDependencies,
+  state: TownHallPublicationReadStore,
   context: PublicationContext,
   preReadRows?: ReceiptRow[]
 ): DecodedPublication {
@@ -225,8 +226,8 @@ export function appendEvent(
 }
 
 export function readRowsByPrefix(
-  deps: TownHallPublicationDependencies,
-  state: TownHallPublicationStateStore,
+  deps: TownHallPublicationReadDependencies,
+  state: TownHallPublicationReadStore,
   prefix: string
 ): ReceiptRow[] {
   let pattern = '';

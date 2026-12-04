@@ -2,12 +2,21 @@ import { createHash } from 'node:crypto';
 import { sameAgentSession, validAddress, type AgentAddress, type AgentProvider } from '../agent-message';
 
 const CHILD_DOMAIN = 'discord-surface/town-hall-child/v1' as const;
-const PLAN_DOMAIN = 'discord-surface/town-hall-plan/v1' as const;
+const PLAN_DOMAIN = 'discord-surface/town-hall-plan/v2' as const;
+const RECIPIENTS_DOMAIN = 'discord-surface/town-hall-recipients/v1' as const;
 const PACKET_PREFIX = 'townhall_' as const;
 const MAX_TEXT_BYTES = 10000;
 const ADDRESS_KEYS = ['guildId', 'channelId', 'provider', 'nativeId', 'generation'] as const;
 const ROOM_KEYS = ['guildId', 'channelId'] as const;
 const ROOT_KEYS = ['broadcastId', 'townHall', 'source', 'recipients', 'text'] as const;
+const SCOPED_ROOT_KEYS = [...ROOT_KEYS, 'scope'] as const;
+
+export const TOWN_HALL_SCOPES = Object.freeze({
+  MACHINE: 'machine',
+  GLOBAL: 'global'
+} as const);
+
+export type TownHallScope = typeof TOWN_HALL_SCOPES[keyof typeof TOWN_HALL_SCOPES];
 
 export interface TownHallAddress {
   readonly guildId: string;
@@ -29,6 +38,7 @@ export interface TownHallRecipient {
 
 export interface TownHallBroadcastInput {
   readonly broadcastId: string;
+  readonly scope?: TownHallScope;
   readonly townHall: TownHallRoom;
   readonly source: TownHallAddress;
   readonly recipients: readonly TownHallAddress[];
@@ -38,6 +48,7 @@ export interface TownHallBroadcastInput {
 export interface TownHallPlan {
   readonly version: 1;
   readonly broadcastId: string;
+  readonly scope: TownHallScope;
   readonly townHall: TownHallRoom;
   readonly source: TownHallAddress;
   readonly text: string;
@@ -104,6 +115,13 @@ function copyText(value: unknown): string {
   return value;
 }
 
+function copyScope(record: Record<string, unknown>): TownHallScope {
+  if (!hasExactOwnKeys(record, SCOPED_ROOT_KEYS)) return TOWN_HALL_SCOPES.MACHINE;
+  const scope = ownDataProperty(record, 'scope');
+  if (!Object.values(TOWN_HALL_SCOPES).includes(scope as TownHallScope)) throw invalid();
+  return scope as TownHallScope;
+}
+
 function compareAddresses(left: AgentAddress, right: AgentAddress): number {
   const a = JSON.stringify([left.guildId, left.channelId, left.provider, left.nativeId, left.generation]);
   const b = JSON.stringify([right.guildId, right.channelId, right.provider, right.nativeId, right.generation]);
@@ -112,11 +130,50 @@ function compareAddresses(left: AgentAddress, right: AgentAddress): number {
   return 0;
 }
 
+function addressTuple(address: TownHallAddress): readonly unknown[] {
+  return [address.guildId, address.channelId, address.provider, address.nativeId.toLowerCase(), address.generation];
+}
+
+function canonicalAddress(address: TownHallAddress): TownHallAddress {
+  return {
+    guildId: address.guildId,
+    channelId: address.channelId,
+    provider: address.provider,
+    nativeId: address.nativeId.toLowerCase(),
+    generation: address.generation
+  };
+}
+
+export function townHallPacketId(source: TownHallAddress, broadcastId: string, target: TownHallAddress): string {
+  return PACKET_PREFIX + sha256Hex(JSON.stringify([CHILD_DOMAIN, canonicalAddress(source), broadcastId, canonicalAddress(target)]));
+}
+
+export function townHallRecipientsDigest(targets: readonly TownHallAddress[]): string {
+  return sha256Hex(JSON.stringify([RECIPIENTS_DOMAIN, targets.map(addressTuple)]));
+}
+
+// The child packet carries every input but the recipient list, so it can recompute this from its digest.
+export function townHallPlanFingerprint(
+  fields: Pick<TownHallPlan, 'broadcastId' | 'scope' | 'townHall' | 'source' | 'text'>,
+  recipientsDigest: string
+): string {
+  return sha256Hex(JSON.stringify([
+    PLAN_DOMAIN,
+    fields.broadcastId,
+    fields.scope,
+    [fields.townHall.guildId, fields.townHall.channelId],
+    addressTuple(fields.source),
+    fields.text,
+    recipientsDigest
+  ]));
+}
+
 export function planTownHallBroadcast(input: unknown): TownHallPlan {
   if (input === null || typeof input !== 'object' || Array.isArray(input)) throw invalid();
   const record = input as Record<string, unknown>;
-  if (!hasExactOwnKeys(record, ROOT_KEYS)) throw invalid();
+  if (!hasExactOwnKeys(record, ROOT_KEYS) && !hasExactOwnKeys(record, SCOPED_ROOT_KEYS)) throw invalid();
 
+  const scope = copyScope(record);
   const broadcastId = copyBroadcastId(ownDataProperty(record, 'broadcastId'));
   const townHall = copyRoom(ownDataProperty(record, 'townHall'));
   const source = copyAddress(ownDataProperty(record, 'source'));
@@ -141,20 +198,21 @@ export function planTownHallBroadcast(input: unknown): TownHallPlan {
   }
 
   targets.sort(compareAddresses);
-  const fingerprint = sha256Hex(JSON.stringify([PLAN_DOMAIN, broadcastId, townHall, source, text, targets]));
+  const fingerprint = townHallPlanFingerprint({ broadcastId, scope, townHall, source, text }, townHallRecipientsDigest(targets));
 
   Object.freeze(townHall);
   Object.freeze(source);
   for (const target of targets) Object.freeze(target);
   const frozenRecipients = targets.map(target => Object.freeze({
     target,
-    packetId: PACKET_PREFIX + sha256Hex(JSON.stringify([CHILD_DOMAIN, source, broadcastId, target]))
+    packetId: townHallPacketId(source, broadcastId, target)
   }));
   Object.freeze(frozenRecipients);
 
   const plan: TownHallPlan = {
     version: 1,
     broadcastId,
+    scope,
     townHall,
     source,
     text,

@@ -32,13 +32,20 @@ const input: TownHallBroadcastInput = {
 
 const handlers: TownHallJournalHandlers = createTownHallJournalHandlers({
   BindingError: class BindingError extends Error {},
-  StateCorruptError: class StateCorruptError extends Error {}
+  StateCorruptError: class StateCorruptError extends Error {},
+  discordNonce: (messageId: string): string => messageId
 });
 
 const state: TownHallJournalStateStore = {
-  db: { prepare: () => ({ all: () => [] }) },
+  db: { prepare: () => ({ all: () => [], run: () => undefined }) },
   transaction: <T>(operation: () => T): T => operation(),
-  receipt: (_discordId: string | null, _kind: string, _detail: Record<string, unknown>): void => {}
+  receipt: (_discordId: string | null, _kind: string, _detail: Record<string, unknown>): void => {},
+  readMachineId: (): string | null => null,
+  requireConfig: () => ({ guildId: '100' }),
+  listBindings: () => [],
+  listThreadEnrollments: () => [],
+  getIntakeWatermark: () => null,
+  getBindingReadinessReceipt: () => null
 };
 
 const created: TownHallBroadcastCreateResult = handlers.createTownHallBroadcast(state, input);

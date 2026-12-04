@@ -1,11 +1,13 @@
 'use strict';
 
+const { createLocalTownHallBroadcast } = require('../town-hall-local-bindings.cjs');
+
 function register({ test, assert, fs, os, path, SurfaceState, BindingError, StateCorruptError, discordNonce, TOWN_HALL_PUBLICATION_RECEIPTS, createTownHallPublicationHandlers, planTownHallRoomParts, INSTRUCTION_PREFIX, PUBLICATION_PREFIX, INSTRUCTION_PART_PREFIX, PUBLICATION_PART_PREFIX, CORRUPT, INVALID_KEY, MISSING_JOURNAL, INVALID_PART, PROJECT_ROOT, SOURCE_ID, CODEX_ID, SECOND_ID, OWNER, address, input, longInput, fixture, publicationKeyFor, partPublicationKey, partReceiptKind, receiptIds, rowsOf, sortedKeys, assertBindingError, assertCorrupt, publicationHandlers, overrideOwnerAlive, insertRawReceipt, dropExpressionIndexes, restoreExpressionIndexes, insertMessagesRow, partIds, journalPlan, eventDetail, seedSentPart }) {
 test('publication parts retry known-unsent with original identity', () => {
   const f = fixture();
   try {
     const state = f.state;
-    const created = state.createTownHallBroadcast(longInput());
+    const created = createLocalTownHallBroadcast(state, longInput());
     const journalKey = created.broadcast.journalKey;
     const fingerprint = created.broadcast.plan.fingerprint;
     const part = state.getTownHallPublicationSet(journalKey).parts[0];
@@ -35,7 +37,7 @@ test('publication parts never reserve unknown outcomes again', () => {
   const f = fixture();
   try {
     const state = f.state;
-    const created = state.createTownHallBroadcast(longInput());
+    const created = createLocalTownHallBroadcast(state, longInput());
     const journalKey = created.broadcast.journalKey;
     const parts = state.getTownHallPublicationSet(journalKey).parts;
     const reserved = state.reserveTownHallPublication(journalKey, parts[0].partId);
@@ -61,7 +63,7 @@ test('publication part recovery separates preflight and in-flight death', () => 
   const f = fixture();
   try {
     const state = f.state;
-    const created = state.createTownHallBroadcast(longInput());
+    const created = createLocalTownHallBroadcast(state, longInput());
     const journalKey = created.broadcast.journalKey;
     const parts = state.getTownHallPublicationSet(journalKey).parts;
 
@@ -113,7 +115,7 @@ test('publication part recovery separates preflight and in-flight death', () => 
 test('publication sets survive reopen with the same ordered obligations', () => {
   const f = fixture();
   try {
-    const created = f.state.createTownHallBroadcast(longInput());
+    const created = createLocalTownHallBroadcast(f.state, longInput());
     const journalKey = created.broadcast.journalKey;
     const before = f.state.getTownHallPublicationSet(journalKey);
     seedSentPart(f.state, journalKey, before.parts[0].partId, 'reopen-msg');

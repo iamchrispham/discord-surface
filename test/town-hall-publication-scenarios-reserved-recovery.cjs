@@ -1,5 +1,7 @@
 'use strict';
 
+const { createLocalTownHallBroadcast } = require('./town-hall-local-bindings.cjs');
+
 const { SurfaceState, discordNonce } = require('../src/state');
 const { INVALID_OUTCOME, MARK_REFUSED, PUBLICATION_PREFIX, RECORD_REFUSED, UUID_PATTERN, assertBindingError, assertBindingRefusal, fixture, input, overrideOwnerAlive, publicationHandlers, publicationKeyFor, publicationRows, receiptIds } = require('./town-hall-publication-scenarios-fixtures.cjs');
 const { reserveWithChild, waitForChildGone } = require('./town-hall-publication-scenarios-process.cjs');
@@ -8,7 +10,7 @@ const test = require('node:test');
 
 test('reserved cancellation is known unsent and retry preserves nonce', t => {
   const f = fixture(t);
-  const created = f.state.createTownHallBroadcast(input());
+  const created = createLocalTownHallBroadcast(f.state, input());
   const journalKey = created.broadcast.journalKey;
   const fingerprint = created.broadcast.plan.fingerprint;
   const nonce = discordNonce(publicationKeyFor(journalKey));
@@ -29,7 +31,7 @@ test('reserved cancellation is known unsent and retry preserves nonce', t => {
   const rows = publicationRows(f.state, journalKey);
   assert.equal(rows.filter(row => JSON.parse(row.detail).event === 'reserved').length, 2);
 
-  const second = f.state.createTownHallBroadcast(input({ broadcastId: 'b2' }));
+  const second = createLocalTownHallBroadcast(f.state, input({ broadcastId: 'b2' }));
   const secondKey = second.broadcast.journalKey;
   const secondNonce = discordNonce(publicationKeyFor(secondKey));
   const secondReserved = f.state.reserveTownHallPublication(secondKey);
@@ -49,7 +51,7 @@ test('reserved cancellation is known unsent and retry preserves nonce', t => {
 
 test('reserved absent owner releases only matching claim', async t => {
   const f = fixture(t);
-  const created = f.state.createTownHallBroadcast(input());
+  const created = createLocalTownHallBroadcast(f.state, input());
   const journalKey = created.broadcast.journalKey;
 
   const child = await reserveWithChild(f.dbPath, journalKey);
@@ -91,7 +93,7 @@ test('reserved absent owner releases only matching claim', async t => {
 
 test('publication child deadlines finish after process exit', { timeout: 60000 }, async t => {
   const f = fixture(t);
-  const created = f.state.createTownHallBroadcast(input());
+  const created = createLocalTownHallBroadcast(f.state, input());
   const journalKey = created.broadcast.journalKey;
 
   // (a) Child self-destruct deadline: the child exits on its own before the
@@ -141,7 +143,7 @@ test('publication child deadlines finish after process exit', { timeout: 60000 }
 
 test('reserved indeterminate owner remains held', t => {
   const f = fixture(t);
-  const created = f.state.createTownHallBroadcast(input());
+  const created = createLocalTownHallBroadcast(f.state, input());
   const journalKey = created.broadcast.journalKey;
   const reserved = f.state.reserveTownHallPublication(journalKey);
   const attemptId = reserved.publication.attemptId;
@@ -160,7 +162,7 @@ test('reserved indeterminate owner remains held', t => {
     assert.equal(held.attemptId, attemptId);
     assert.deepEqual(receiptIds(f.state), beforeIds);
 
-    const second = f.state.createTownHallBroadcast(input({ broadcastId: 'b2' }));
+    const second = createLocalTownHallBroadcast(f.state, input({ broadcastId: 'b2' }));
     const secondKey = second.broadcast.journalKey;
     const secondReserved = f.state.reserveTownHallPublication(secondKey);
     const beforeSecondIds = receiptIds(f.state);
@@ -182,7 +184,7 @@ test('reserved indeterminate owner remains held', t => {
 
 test('recovery recheck preserves intervening in-flight marker', t => {
   const f = fixture(t);
-  const created = f.state.createTownHallBroadcast(input());
+  const created = createLocalTownHallBroadcast(f.state, input());
   const journalKey = created.broadcast.journalKey;
   const reserved = f.state.reserveTownHallPublication(journalKey);
   const attemptId = reserved.publication.attemptId;
