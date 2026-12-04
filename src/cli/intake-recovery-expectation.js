@@ -94,7 +94,8 @@ function readIntakeRecoveryExpectation(file, channelId) {
   }
   const monotonicDeadline = started + (proof.deadlineMs - wallStarted);
   if (!(Number.isFinite(monotonicDeadline) && Date.now() < proof.deadlineMs && performance.now() < monotonicDeadline)) {
-    throw new Error('guarded intake recovery expired');
+    throw Object.assign(new Error('guarded intake recovery expired'),
+      { code: 'INTAKE_RECOVERY_EXPIRED', requestId: proof.requestId });
   }
   return { ...proof, monotonicDeadline };
 }

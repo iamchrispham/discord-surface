@@ -25,7 +25,44 @@ test('package smoke retains only requested archives and rejects parent changes',
   };
   for (const scenario of [
     { name: 'ordinary', args: [] },
-    { name: 'requested null', args: ['--retain-artifact', null], fails: true, noWork: true },
+    { name: 'requested null', args: ['--retain-artifact', null], fails: true, noWork: true,
+      error: /retained archive path must be absolute and normalized/ },
+    { name: 'unknown retention flag', args: ['--retain', destination], fails: true, noWork: true, error: /usage: package-smoke/ },
+    { name: 'extra retention argument', args: [...requested, '--extra'], fails: true, noWork: true, error: /usage: package-smoke/ },
+    { name: 'unnormalized destination', args: ['--retain-artifact', '/fixture/evidence/../evidence/archive.tgz'],
+      fails: true, noWork: true, error: /retained archive path must be absolute and normalized/ },
+    { name: 'destination inside source', args: ['--retain-artifact', '/fixture/repo/archive.tgz'],
+      fails: true, noWork: true, error: /retained archive must be outside source and gate scratch/ },
+    { name: 'destination inside gate scratch', args: ['--retain-artifact', '/fixture/gate/archive.tgz'],
+      fails: true, noWork: true, error: /retained archive must be outside source and gate scratch/ },
+    { name: 'destination is the package scratch', args: ['--retain-artifact', '/fixture/tmp/discord-surface-package-smoke-1'],
+      noScratchRoot: true, fails: true, beforeCopy: true, error: /retained archive must be outside package scratch/,
+      expectedActions: ['scratch', 'cleanup'] },
+    { name: 'parent owned by another user', args: requested, parentUid: 502n, fails: true, noWork: true,
+      error: /retained archive parent must be private and owned/ },
+    { name: 'packed archive owned by another user', args: requested, archiveUid: 502n, fails: true,
+      error: /tested archive must be an owned regular file/, expectedActions: ['scratch', 'pack', 'cleanup'] },
+    { name: 'packed filename with a directory', args: requested, packFilename: 'nested/archive.tgz', fails: true,
+      error: /retained archive filename must be a basename/, expectedActions: ['scratch', 'pack', 'cleanup'] },
+    { name: 'packed archive replaced before open', args: requested, descriptorInode: 31n, fails: true,
+      error: /^tested archive changed$/, expectedActions: ['scratch', 'pack', 'open', 'close', 'cleanup'] },
+    { name: 'packed archive name replaced during smoke', args: requested, tamper: 'smoke-archive-swap', fails: true,
+      error: /^tested archive changed during smoke$/,
+      expectedActions: ['scratch', 'pack', 'open', 'install', 'smoke', 'close', 'cleanup'] },
+    { name: 'parent mode change during smoke', args: requested, tamper: 'smoke-mode', fails: true,
+      error: /^retained parent changed$/, expectedActions: ['scratch', 'pack', 'open', 'install', 'smoke', 'close', 'cleanup'] },
+    { name: 'parent mode changed and restored around the link', args: requested, tamper: 'link-mode-revert',
+      fails: true, linked: true, error: /^retained parent changed$/ },
+    { name: 'archive mode changed and restored around the link', args: requested, tamper: 'link-archive-mode',
+      fails: true, linked: true, error: /^retained archive identity changed$/ },
+    { name: 'extra archive link at the link', args: requested, tamper: 'link-extra-link',
+      fails: true, linked: true, error: /^retained archive link changed$/ },
+    { name: 'archive metadata change between the retained checks', args: requested, tamper: 'link-ctime-race',
+      fails: true, linked: true, error: /^retained archive link changed$/ },
+    { name: 'transient archive link between the retained checks', args: requested, tamper: 'link-nlink-race',
+      fails: true, linked: true, error: /^retained archive link changed$/ },
+    { name: 'extra retained archive link during cleanup', args: requested, tamper: 'cleanup-extra-link',
+      fails: true, linked: true, error: /^retained archive link changed after cleanup$/ },
     { name: 'requested empty', args: ['--retain-artifact', ''], fails: true, noWork: true },
     { name: 'retained', args: requested, retains: true },
     { name: 'symlink ancestor', args: requested, fails: true, noWork: true,
@@ -63,7 +100,8 @@ test('package smoke retains only requested archives and rejects parent changes',
     { name: 'CLI ordinary forwarding', args: [], cli: true },
     { name: 'CLI retention forwarding', args: requested, cli: true }
   ]) {
-    const target = scenario.rootParent ? '/archive.tgz' : destination;
+    const target = scenario.rootParent || scenario.noScratchRoot ? scenario.args[1] : destination;
+    const scratch = scenario.noScratchRoot ? '/fixture/tmp/discord-surface-package-smoke-1' : '/fixture/gate/package-1';
     let fixtureSource = source;
     if (scenario.control) {
       const [from, to] = controls[scenario.control];
@@ -83,6 +121,9 @@ test('package smoke retains only requested archives and rejects parent changes',
     let parentReads = 0;
     let retainedInode = 30n;
     let retainedMissing = false;
+    let packageInode = 30n;
+    let archiveMode = 0o100644n;
+    let retainedRead = false;
     const changeRetainedLeaf = kind => {
       linkCount -= 1n;
       archiveCtime += 1n;
@@ -101,9 +142,9 @@ test('package smoke retains only requested archives and rejects parent changes',
           files: [...documentation, 'src/', 'dist/'] });
       },
       mkdtempSync(prefix) {
-        assert.equal(prefix, '/fixture/gate/package-');
+        assert.equal(prefix, scenario.noScratchRoot ? '/fixture/tmp/discord-surface-package-smoke-' : '/fixture/gate/package-');
         actions.push('scratch');
-        return '/fixture/gate/package-1';
+        return scratch;
       },
       mkdirSync(file) { assert(file.startsWith('/fixture/gate/package-1/')); },
       cpSync(from, to) {
@@ -119,8 +160,9 @@ test('package smoke retains only requested archives and rejects parent changes',
           error.code = 'ENOENT';
           throw error;
         }
-        assert(['/', '/fixture', '/fixture/evidence', '/fixture/gate/package-1/archive.tgz', target].includes(file));
-        const archive = file === '/fixture/gate/package-1/archive.tgz' || file === target;
+        assert(['/', '/fixture', '/fixture/evidence', '/fixture/tmp', '/fixture/gate/package-1/archive.tgz', target].includes(file));
+        const packed = file === '/fixture/gate/package-1/archive.tgz';
+        const archive = packed || file === target;
         const finalParent = file === path.dirname(target);
         let observedMode = parentMode;
         if (finalParent && scenario.mixedParent) {
@@ -128,21 +170,30 @@ test('package smoke retains only requested archives and rejects parent changes',
           observedMode = parentReads === 2 ? 0o40700n : 0o40755n;
         }
         const replaced = file === target && retainedInode !== 30n;
-        let mode = archive ? 0o100644n : finalParent ? observedMode : 0o40755n;
+        let mode = archive ? archiveMode : finalParent ? observedMode : 0o40755n;
         if (scenario.badEntry?.[0] === file) {
           badEntryObserved = true;
           mode = scenario.badEntry[1];
         }
-        return {
+        let uid = 501n;
+        if (finalParent && scenario.parentUid) uid = scenario.parentUid;
+        if (packed && scenario.archiveUid) uid = scenario.archiveUid;
+        let nlink = archive ? replaced ? 1n : linkCount : 1n;
+        const firstRetainedRead = file === target && linked && !retainedRead;
+        if (firstRetainedRead) retainedRead = true;
+        if (firstRetainedRead && scenario.tamper === 'link-nlink-race') nlink += 1n;
+        const observed = {
           dev: 1n,
-          ino: archive ? (scenario.collision && !linked ? 99n : file === target ? retainedInode : 30n) : finalParent ? parentInode : 10n,
+          ino: archive ? (scenario.collision && !linked ? 99n : file === target ? retainedInode : packageInode) : finalParent ? parentInode : 10n,
           mode,
-          uid: 501n, gid: 20n, size: archive ? 17n : 1n, mtimeNs: 10n,
-          ctimeNs: archive ? replaced ? 20n : archiveCtime : 10n, nlink: archive ? replaced ? 1n : linkCount : 1n,
+          uid, gid: 20n, size: archive ? 17n : 1n, mtimeNs: 10n,
+          ctimeNs: archive ? replaced ? 20n : archiveCtime : 10n, nlink,
           isFile() { return (this.mode & 0o170000n) === 0o100000n; },
           isDirectory() { return (this.mode & 0o170000n) === 0o40000n; },
           isSymbolicLink() { return (this.mode & 0o170000n) === 0o120000n; }
         };
+        if (firstRetainedRead && scenario.tamper === 'link-ctime-race') archiveCtime += 1n;
+        return observed;
       },
       openSync(file, flags) {
         assert.equal(file, '/fixture/gate/package-1/archive.tgz');
@@ -152,7 +203,7 @@ test('package smoke retains only requested archives and rejects parent changes',
       },
       fstatSync(fd) {
         assert.equal(fd, 101);
-        return { dev: 1n, ino: 30n, mode: 0o100644n, uid: 501n, gid: 20n, size: 17n, mtimeNs: 10n, ctimeNs: archiveCtime, nlink: linkCount };
+        return { dev: 1n, ino: scenario.descriptorInode || 30n, mode: archiveMode, uid: 501n, gid: 20n, size: 17n, mtimeNs: 10n, ctimeNs: archiveCtime, nlink: linkCount };
       },
       linkSync(from, to) {
         assert.equal(from, '/fixture/gate/package-1/archive.tgz');
@@ -169,21 +220,27 @@ test('package smoke retains only requested archives and rejects parent changes',
         archiveCtime += 1n;
         if (scenario.tamper === 'link-mode') parentMode = 0o40777n;
         if (scenario.tamper === 'link-inode') parentInode += 1n;
+        if (scenario.tamper === 'link-mode-revert') parentMode = 0o40777n;
+        if (scenario.tamper === 'link-archive-mode') archiveMode = 0o100600n;
+        if (scenario.tamper === 'link-extra-link') linkCount += 1n;
       },
       closeSync(fd) {
         assert.equal(fd, 101);
         actions.push('close');
         if (scenario.tamper === 'close-mode') parentMode = 0o40777n;
+        if (scenario.tamper === 'link-mode-revert') parentMode = 0o40700n;
+        if (scenario.tamper === 'link-archive-mode') archiveMode = 0o100644n;
         if (scenario.closeLeaf) changeRetainedLeaf(scenario.closeLeaf);
       },
       rmSync(file) {
-        assert.equal(file, '/fixture/gate/package-1');
+        assert.equal(file, scratch);
         actions.push('cleanup');
         if (scenario.tamper === 'cleanup-mode') parentMode = 0o40777n;
         if (scenario.tamper === 'cleanup-inode') parentInode += 1n;
         if (scenario.cleanupFailure) throw new Error('cleanup refused');
         if (linked) { linkCount -= 1n; archiveCtime += 1n; }
         if (scenario.cleanupLeaf) changeRetainedLeaf(scenario.cleanupLeaf);
+        if (scenario.tamper === 'cleanup-extra-link') linkCount += 1n;
       }
     };
     const context = {
@@ -193,7 +250,7 @@ test('package smoke retains only requested archives and rejects parent changes',
       process: {
         platform: 'darwin', versions: { node: '22.23.2' }, version: 'v22.23.2',
         execPath: '/fixture/node', argv: ['/fixture/node', '/fixture/repo/scripts/package-smoke.js', ...scenario.args],
-        env: { DISCORD_SURFACE_GATE_SCRATCH: '/fixture/gate' },
+        env: scenario.noScratchRoot ? {} : { DISCORD_SURFACE_GATE_SCRATCH: '/fixture/gate' },
         getuid() { return 501; },
         stdout: { write(value) { actions.push('output'); writes.push(value); } },
         stderr: { write() { assert.fail('unexpected fixture stderr'); } }
@@ -217,7 +274,7 @@ test('package smoke retains only requested archives and rejects parent changes',
           spawnSync(command, args) {
             if (command === 'npm' && args[0] === 'pack') {
               actions.push('pack');
-              return { status: 0, stdout: JSON.stringify([{ filename: 'archive.tgz', files: members.filter(file => !scenario.missingInstall || file !== 'INSTALL.md').map(file => ({ path: file })) }], null, 2) };
+              return { status: 0, stdout: JSON.stringify([{ filename: scenario.packFilename || 'archive.tgz', files: members.filter(file => !scenario.missingInstall || file !== 'INSTALL.md').map(file => ({ path: file })) }], null, 2) };
             }
             if (command === 'npm' && args[0] === 'install') {
               actions.push('install');
@@ -231,6 +288,8 @@ test('package smoke retains only requested archives and rejects parent changes',
             assert.equal(command, '/fixture/node');
             assert.equal(args[0], '-e');
             actions.push('smoke');
+            if (scenario.tamper === 'smoke-mode') parentMode = 0o40777n;
+            if (scenario.tamper === 'smoke-archive-swap') packageInode = 31n;
             return { status: scenario.smokeFailure ? 1 : 0, stdout: '', stderr: scenario.smokeFailure ? 'refused' : '' };
           }
         };
@@ -257,7 +316,7 @@ test('package smoke retains only requested archives and rejects parent changes',
       assert.deepEqual(copied, [], scenario.name);
       assert.equal(linked, false, scenario.name);
     } else {
-      assert.equal(copied.filter(name => name === 'INSTALL.md').length, 1, scenario.name);
+      assert.equal(copied.filter(name => name === 'INSTALL.md').length, scenario.beforeCopy ? 0 : 1, scenario.name);
       if (scenario.expectedActions) assert.deepEqual(actions, scenario.expectedActions, scenario.name);
       else assert.deepEqual(actions.filter(action => ['pack', 'install', 'smoke'].includes(action)),
         scenario.missingInstall ? ['pack'] : ['pack', 'install', 'smoke'], scenario.name);
