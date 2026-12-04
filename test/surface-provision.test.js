@@ -11,6 +11,8 @@ const { conductorMarkerMatches, topicWithReadiness } = require('../src/topic');
 const { CODEX_ID, CLAUDE_ID, SUCCESSOR_ID, LOCKF, CLI_PATH, fixture, discordMessage, historyPermissions, lockfRun, waitForFile, waitForChild, providers } = require('./surface-fixtures');
 const { CHILD_SELF_EXIT_MS } = require('./child-process-limits');
 
+const HOLDER_DEADLINE_EXIT = 124;
+
 test('simulated: empty Discord history requires known effective read permission', async () => {
   for (const [label, allowed, known] of [['revoked', false, true], ['unknown', false, false]]) {
     const { dir, state } = fixture();
@@ -268,13 +270,21 @@ test('simulated: installed lockf creates, excludes, releases, and retains the lo
   const inode = fs.statSync(lockPath).ino;
 
   // The holder keeps the lock until its stdin closes, so the contender's start never races a fixed hold time.
-  const holder = spawn(LOCKF, ['-t', '2', '-k', lockPath, process.execPath, '-e', `${write(heldMarker)}; setTimeout(() => process.exit(124), ${CHILD_SELF_EXIT_MS}); process.stdin.on('end', () => process.exit(0)).resume()`], { stdio: ['pipe', 'ignore', 'ignore'] });
+  const holder = spawn(LOCKF, ['-t', '2', '-k', lockPath, process.execPath, '-e', `${write(heldMarker)}; setTimeout(() => process.exit(${HOLDER_DEADLINE_EXIT}), ${CHILD_SELF_EXIT_MS}); process.stdin.on('end', () => process.exit(0)).resume()`], { stdio: ['pipe', 'ignore', 'ignore'] });
   let crashed = null;
   try {
     await waitForFile(heldMarker);
     const contender = lockfRun(lockPath, write(contenderMarker));
     assert.equal(contender.error, undefined, contender.error?.message);
-    assert.equal(contender.status, 75, contender.stderr);
+    if (contender.status !== 75) {
+      // Closing stdin ends a live holder with 0, so its exit says whether it still held the lock.
+      holder.stdin.end();
+      const holderEnd = await waitForChild(holder);
+      const holderState = holderEnd.code === HOLDER_DEADLINE_EXIT
+        ? `the holder had already exited on its own deadline (exit ${HOLDER_DEADLINE_EXIT})`
+        : `the holder was still running and then exited with code ${holderEnd.code}, signal ${holderEnd.signal}`;
+      assert.fail(`contender exited ${contender.status}, not 75: ${holderState}; contender stderr: ${contender.stderr}`);
+    }
     assert.equal(fs.existsSync(contenderMarker), false);
     holder.stdin.end();
     const holderResult = await waitForChild(holder);

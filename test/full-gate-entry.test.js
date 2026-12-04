@@ -260,13 +260,16 @@ function fixture(t, { absentSupervisor = false, teardownProbeLimitMs } = {}) {
   const launches = [];
   const boundedCustodies = [];
   t.after(async () => {
-    let probeExpired = false;
-    // One expired probe means python3 is not answering, so later probes read unknown at once instead of each waiting out the limit.
+    let probeExpiries = 0;
+    // A probe slow once under load gets one retry. A second expiry means python3 is not answering, so later probes read unknown at once.
+    const probeGaveUp = () => probeExpiries >= 2;
     const probe = (program, args) => {
-      if (probeExpired) return { errorCode: 'TEARDOWN_PROBE_EXPIRED' };
-      const result = roleFixture.runPython(program, args, teardownProbeLimitMs);
-      if (result.errorCode === 'ETIMEDOUT') probeExpired = true;
-      return result;
+      while (!probeGaveUp()) {
+        const result = roleFixture.runPython(program, args, teardownProbeLimitMs);
+        if (result.errorCode !== 'ETIMEDOUT') return result;
+        probeExpiries += 1;
+      }
+      return { errorCode: 'TEARDOWN_PROBE_EXPIRED' };
     };
     const captureIdentity = pid => roleFixture.captureIdentity(pid, probe);
     const signalOwned = (identity, signalName) => roleFixture.signalOwned(identity, signalName, probe);
@@ -553,7 +556,7 @@ function fixture(t, { absentSupervisor = false, teardownProbeLimitMs } = {}) {
     for (const { child } of processes) {
       if (child.exitCode === null && child.signalCode === null) unresolved.push('child-drain:' + child.pid);
     }
-    while (identities.size && Date.now() < deadline && !probeExpired) {
+    while (identities.size && Date.now() < deadline && !probeGaveUp()) {
       const live = [...identities.values()].filter(identity =>
         !roleFixture.identityGone(identity, captureIdentity(identity.pid)));
       if (!live.length) break;

@@ -8,7 +8,7 @@ const { SurfaceState, MESSAGE_STATES, READINESS } = require('../src/state');
 const { DiscordGateway } = require('../src/discord');
 const { recordNativeAcknowledgment } = require('../src/acknowledgment');
 const { conductorMarker } = require('../src/cli');
-const { CODEX_ID, SUCCESSOR_ID, CONDUCTOR_LOCK, CLI_PATH, fixture, historyPermissions, conductorLock, processStartTime, lockArtifacts, waitForFile, waitForProcessGone, waitForChild, providers } = require('./surface-fixtures');
+const { CODEX_ID, SUCCESSOR_ID, CONDUCTOR_LOCK, CLI_PATH, fixture, historyPermissions, conductorLock, processStartTime, lockArtifacts, waitForFile, waitForProcessGone, waitForChild, waitForChildReady, providers } = require('./surface-fixtures');
 
 for (const operation of ['handoff', 'rebind']) test(`simulated: from-lock pickup verifies the successor and commits through the lock gate (${operation})`, async () => {
   const { dir, db, state } = fixture('from-lock.sqlite');
@@ -365,12 +365,7 @@ runpy.run_path(sys.argv[0], run_name='__main__')
     });
     gate.stderr.setEncoding('utf8');
     gate.stderr.on('data', chunk => { gateStderr += chunk; });
-    try {
-      await waitForFile(childStarted);
-    } catch (error) {
-      error.message += `; gate stderr: ${gateStderr}`;
-      throw error;
-    }
+    await waitForChildReady(gate, () => fs.existsSync(childStarted), 'handoff gate', { stderr: () => gateStderr });
     childPid = Number(fs.readFileSync(childStarted, 'utf8'));
     assert.ok(Number.isInteger(childPid) && childPid > 0);
     gate.kill('SIGTERM');

@@ -223,6 +223,25 @@ function waitForChild(child) {
   });
 }
 
+const streamOpen = stream => stream && !stream.readableEnded && !stream.destroyed;
+
+// Fails as soon as the child exits without its sign of life, naming how it ended, so a dead child fails its own test.
+async function waitForChildReady(child, ready, name, { stderr = () => '', timeoutMs = CHILD_SELF_EXIT_MS } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (!ready()) {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      // Output written just before exit can arrive after the exit event.
+      while ((streamOpen(child.stdout) || streamOpen(child.stderr)) && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      if (ready()) return;
+      throw new Error(`${name} exited before it was ready (exit code ${child.exitCode}, signal ${child.signalCode}); stderr: ${stderr()}`);
+    }
+    if (Date.now() >= deadline) throw new Error(`timed out after ${timeoutMs} ms waiting for ${name} to be ready; stderr: ${stderr()}`);
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+}
+
 function providers({ calls, reply = '4' } = {}) {
   return {
     codex: {
@@ -237,5 +256,5 @@ function providers({ calls, reply = '4' } = {}) {
 }
 
 module.exports = {
-  CODEX_ID, CLAUDE_ID, SUCCESSOR_ID, LOCKF, CONDUCTOR_LOCK, CLI_PATH, fixture, bindBoth, discordMessage, attachmentMetadata, historyPermissions, lockfRun, conductorLock, processStartTime, lockArtifacts, waitForFile, waitForProcessGone, collectStdoutJson, waitForCondition, liaisonChild, liaisonReceiptFixture, waitForChild, providers
+  CODEX_ID, CLAUDE_ID, SUCCESSOR_ID, LOCKF, CONDUCTOR_LOCK, CLI_PATH, fixture, bindBoth, discordMessage, attachmentMetadata, historyPermissions, lockfRun, conductorLock, processStartTime, lockArtifacts, waitForFile, waitForProcessGone, collectStdoutJson, waitForCondition, liaisonChild, liaisonReceiptFixture, waitForChild, waitForChildReady, providers
 };
