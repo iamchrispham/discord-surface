@@ -340,6 +340,83 @@ function startGateway(gateway) {
   gateway.ready = true;
 }
 
+async function heldClick(t) {
+  const f = await fixture(t);
+  const lines = [];
+  f.gateway.logger = line => lines.push(line);
+  f.listeners.get('interactionCreate')(component(f.presentation, 'held-click', 0));
+  await waitForCondition(() => f.callbacks.length === 1, 'held decision callback was not attempted');
+  await Promise.all([...f.gateway.inFlight]);
+  startGateway(f.gateway);
+  return { f, lines };
+}
+
+// Ticks the mock clock a second at a time, letting each due rerun go as far as it can.
+async function tickSeconds(t, seconds) {
+  for (let second = 0; second < seconds; second += 1) {
+    t.mock.timers.tick(1000);
+    for (let turn = 0; turn < 20; turn += 1) await new Promise(resolve => setImmediate(resolve));
+  }
+}
+
+const handoffLines = lines => lines.filter(line => line.startsWith('recovery hand-off for decision recovery'));
+
+test('a pass and its decision recovery that fail on one cause count as one failed run', { timeout: 30000 }, async t => {
+  const { f, lines } = await heldClick(t);
+  const reconcilePending = f.gateway.reconcilePending;
+  let reruns = 0;
+  f.gateway.reconcilePending = function (before, options) {
+    if (options?.readyOnly && !options.messageIds) reruns += 1;
+    return reconcilePending.call(this, before, options);
+  };
+  // One locked database fails the pass and the decision recovery it starts, until the third rerun.
+  for (const method of ['recoveryCandidates', 'listDecisionPendingWork']) {
+    const original = f.state[method];
+    f.state[method] = function (...args) {
+      if (reruns < 3) throw new Error('database is locked');
+      return original.apply(this, args);
+    };
+  }
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await f.gateway.reconcilePending().catch(() => {});
+  await f.gateway.decisionRecoveryPromise;
+  await tickSeconds(t, 6);
+  assert.equal(reruns, 2);
+  await runHandoff(t, f.gateway);
+
+  assert.equal(f.dispatches.length, 1, lines.join('\n'));
+  const handoff = handoffLines(lines);
+  assert.equal(handoff[0], 'recovery hand-off for decision recovery all channels failed: database is locked');
+  assert.match(handoff.at(-1), /^recovery hand-off for decision recovery all channels recovered after \d+ seconds?, 3 failed runs$/);
+  assert.equal(handoff.length, 2);
+});
+
+test('a decision rerun that finds a newer connection tries nothing and writes no recovered line', { timeout: 30000 }, async t => {
+  const { f, lines } = await heldClick(t);
+  failOnce(f.state, 'listDecisionPendingWork');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await f.gateway.reconcilePending();
+  await f.gateway.decisionRecoveryPromise;
+  // The rerun waits for a recovery pass, and the connection changes before that pass ends.
+  let release;
+  f.gateway.recoveryPromise = new Promise(resolve => { release = resolve; });
+  await tickSeconds(t, 1);
+  f.gateway.connectionEpoch += 1;
+  f.gateway.recoveryPromise = null;
+  release();
+  await f.gateway.recoveryHandoff.idle();
+
+  assert.equal(f.dispatches.length, 0);
+  assert.equal(f.state.listDecisionPendingWork().length, 1);
+  assert.deepEqual(handoffLines(lines), ['recovery hand-off for decision recovery all channels failed: database is locked']);
+  // The newer connection's recovery owns the click, so a later failure there is a new first line.
+  failOnce(f.state, 'listDecisionPendingWork');
+  await f.gateway.reconcilePending();
+  await f.gateway.decisionRecoveryPromise;
+  assert.equal(handoffLines(lines).length, 2, lines.join('\n'));
+  f.gateway.recoveryHandoff.clear();
+});
+
 test('a click whose settle fails is resumed by the hand-off and applied once', { timeout: 30000 }, async t => {
   const f = await fixture(t);
   const lines = [];

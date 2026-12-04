@@ -2,6 +2,7 @@
 
 const { guardListener, scheduleMicrotask } = require('../scheduled-callback');
 const { caughtError } = require('./recovery-fetch');
+const { HANDOFF_NOT_RUN } = require('./recovery-handoff');
 
 function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STATES, CODEX_VALIDATION_KINDS, recoveryKind, waitForRecoveryOperation, startReconciliationLookup, recoveryFetch, attachReconciliationWaiter, storeReconciliationSnapshot, hasReconciliationLookup, assertPublicThread, storedChannelMatches, conductorMarkerMatchesTopic, DISPATCH_OUTCOMES }) {
   return {
@@ -95,7 +96,7 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
                 // A failed pass resolves with its error, so throw it for the hand-off to run this pass again.
                 if (recovery?.error) throw recovery.error;
                 this.logger(`Discord accepted custody recovery retry held: ${recovery?.state || 'unavailable'}`);
-                return;
+                return HANDOFF_NOT_RUN;
               }
               retry(blockedRetryMessageIds);
             });

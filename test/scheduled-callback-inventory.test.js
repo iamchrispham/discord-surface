@@ -312,12 +312,9 @@ const LOGGED_CATCHES = {
     'live attachment gap recovery failed': 'the live message catch around it then hands the channel off',
     'interaction handling failed': HANDS_OFF,
     'Discord interaction rejection callback failed': 'the rejection reply is ephemeral and holds no custody',
-    'legacy parent recovery after thread boundary failed': HANDS_OFF,
     'Discord disconnect readiness update failed': 'the reconnect that follows marks every binding recovering itself',
-    'Discord recovery failed': HANDS_OFF,
     'Deferred ordinary handoff recovery failed': 'the pending handoff poll requeues its channels from the database',
-    'Claude endpoint recovery failed': HANDS_OFF,
-    'Discord intake retry for': HANDS_OFF
+    'Claude endpoint recovery failed': HANDS_OFF
   },
   'src/discord/lifecycle.js': {
     'Discord application command registration failed': 'registers the slash command and holds no custody'
@@ -326,8 +323,7 @@ const LOGGED_CATCHES = {
     'live attachment retry failed': 'records the gap again, which schedules its own recovery',
     'live attachment gap baseline failed': 'a cursor set before the gap is recorded, and the gap recovery sets it again',
     'live attachment gap baseline refused': 'only a coverage refusal, which a retry would repeat, is logged here; any other failure goes to the hand-off',
-    'live attachment recovery failed': HANDS_OFF,
-    'live attachment retry scheduling failed': HANDS_OFF
+    'live attachment recovery failed': HANDS_OFF
   },
   'src/discord/live-checkpoint.js': {
     'Discord live intake checkpoint failed': 'the counts go back to the checkpoint retry',
@@ -474,6 +470,65 @@ test('every logging catch in the Gateway hands off the work it ends or says why 
   assert.deepEqual(keys(found), keys(LOGGED_CATCHES),
     `logging catches changed. Hand the work the catch ends to src/discord/recovery-handoff.js, or add a LOGGED_CATCHES row naming why it is not stranded.\n${sites.join('\n')}`);
   assert.deepEqual(unbacked, [], 'a catch listed as handing off does not call the recovery hand-off');
+});
+
+const HANDOFF_OWNER = 'src/discord/recovery-handoff.js';
+
+// A catch that queues work on the hand-off passes it the failure it caught, so the hand-off alone decides how often that
+// failure is logged and counts it. One whose rerun is the bare work, which fails with its own error for the hand-off to
+// log and count, may queue without it, and says so here, keyed by file and the start of the hand-off key or reason.
+const QUEUES_WITHOUT_FAILURE = {
+  'src/discord.js': {
+    'live intake': 'logs `message handling failed` once, and the catch-up rerun rejects with its own failure',
+    interaction: 'logs `interaction handling failed` once, and the reconciliation rerun rejects with its own failure',
+    'Claude endpoint unavailable': 'logs `Claude endpoint recovery failed` once, and the follow-up rerun throws its pass error'
+  },
+  'src/discord/live-attachment-recovery.js': {
+    key: 'logs `live attachment recovery failed` once, and the gap recovery rerun rejects with its own failure'
+  },
+  'src/discord/pending-reconciliation.js': {
+    'reply reconciliation': 'logs the failed retry once, and the reconciliation rerun rejects with its own failure',
+    'accepted custody recovery': 'logs the failed retry once, and the recovery rerun throws its pass error'
+  }
+};
+
+function handOffKey(call) {
+  const [first] = call.arguments;
+  if (first && (ts.isStringLiteral(first) || ts.isNoSubstitutionTemplateLiteral(first))) return first.text;
+  if (first && ts.isTemplateExpression(first)) return first.head.text.trim();
+  return first ? first.getText() : '<no key>';
+}
+
+function passesFailure(call) {
+  const method = call.expression.name.text;
+  return (method === 'retry' && call.arguments.length >= 3) || (method === 'handOffDecisionRecovery' && call.arguments.length >= 2);
+}
+
+test('every catch that queues work on the recovery hand-off passes it the failure, or says why its rerun reports it', () => {
+  const found = {};
+  const sites = [];
+  for (const file of sourceFiles(SRC)) {
+    const relative = path.relative(ROOT, file);
+    if (relative === HANDOFF_OWNER) continue;
+    const kind = file.endsWith('.ts') ? ts.ScriptKind.TS : ts.ScriptKind.JS;
+    const source = ts.createSourceFile(file, fs.readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true, kind);
+    const visit = node => {
+      if (isHandoffCall(node) && !passesFailure(node)) {
+        let scope = node.parent;
+        while (scope && !ts.isCatchClause(scope) && !isRejectionHandler(scope)) scope = scope.parent;
+        if (scope) {
+          (found[relative] ||= new Set()).add(handOffKey(node));
+          sites.push(`${relative}:${source.getLineAndCharacterOfPosition(node.getStart()).line + 1} ${handOffKey(node)}`);
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(source);
+  }
+  const sorted = map => Object.fromEntries(Object.entries(map).map(([file, entries]) =>
+    [file, [...(entries instanceof Set ? entries : Object.keys(entries))].sort()]));
+  assert.deepEqual(sorted(found), sorted(QUEUES_WITHOUT_FAILURE),
+    `a catch queues hand-off work without the failure it caught. Pass the failure to the hand-off and drop the catch's own line, or add a QUEUES_WITHOUT_FAILURE row naming how its rerun reports the failure.\n${sites.join('\n')}`);
 });
 
 const RETRIES = 'hands a failed pass to src/discord/recovery-handoff.js';
