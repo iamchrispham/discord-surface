@@ -154,6 +154,11 @@ function bindingIdentityMatches(expected, current) {
     current.generation === expected.generation && current.conductorId === expected.conductorId && current.repoKey === expected.repoKey;
 }
 
+function decisionScopeCovers(running, requested) {
+  if (running === null) return true;
+  return requested !== null && [...requested].every(channelId => running.has(channelId));
+}
+
 // F12: a resolved channel is only usable when its guild/channel identity agrees with
 // the stored message destination tuple. Absent stored metadata stays compatible.
 function storedChannelMatches(channel, stored) {
@@ -264,6 +269,7 @@ class DiscordGateway {
     this.recoveryController = null;
     this.recoveryPromise = null;
     this.decisionRecoveryPromise = null;
+    this.decisionRecoveryScope = null;
     this.decisionRecoveryController = null;
     this.recoveryFollowupPromise = null;
     this.recoveryFollowupScope = null;
@@ -1021,25 +1027,28 @@ class DiscordGateway {
     const demoted = this.state.setBindingReadiness(binding.channelId, READINESS.UNAVAILABLE, detail, binding);
     if (!demoted || this.stopping) return;
     const lifecycleEpoch = this.lifecycleEpoch;
-    const recoverAndReconcile = async () => {
-      let result = await this.recoverTransport('Claude endpoint unavailable', lifecycleEpoch);
-      if (!this.isCurrentLifecycle(lifecycleEpoch)) return result;
-      let current = this.state.getBinding(binding.channelId);
+    const endpointReadiness = () => {
+      const current = this.state.getBinding(binding.channelId);
       const matchesBinding = current?.active && current.provider === 'claude' && current.nativeId === binding.nativeId &&
         current.generation === binding.generation && current.workspace === binding.workspace && current.endpoint === binding.endpoint;
-      if (matchesBinding && current.readiness === READINESS.READY) return this.reconcilePending();
-      if (!matchesBinding || current.readiness !== READINESS.UNAVAILABLE) return result;
-
-      result = await this.recoverTransport('Claude endpoint unavailable follow-up', lifecycleEpoch);
-      if (!this.isCurrentLifecycle(lifecycleEpoch)) return result;
-      current = this.state.getBinding(binding.channelId);
-      const recovered = current?.active && current.provider === 'claude' && current.nativeId === binding.nativeId &&
-        current.generation === binding.generation && current.workspace === binding.workspace && current.endpoint === binding.endpoint &&
-        current.readiness === READINESS.READY;
-      return recovered ? this.reconcilePending() : result;
+      return matchesBinding ? current.readiness : null;
+    };
+    const recoverAndReconcile = async () => {
+      let result = await this.recoverTransport('Claude endpoint unavailable', lifecycleEpoch);
+      if (!this.isCurrentLifecycle(lifecycleEpoch)) return;
+      let readiness = endpointReadiness();
+      if (readiness === READINESS.UNAVAILABLE) {
+        result = await this.recoverTransport('Claude endpoint unavailable follow-up', lifecycleEpoch);
+        if (!this.isCurrentLifecycle(lifecycleEpoch)) return;
+        readiness = endpointReadiness();
+      }
+      if (readiness === READINESS.READY) await this.reconcilePending();
+      // The hand-off reruns a failed pass. An endpoint still away is not one: its listener reopens the watermark on attach.
+      if (result.error) throw result.error;
     };
     recoverAndReconcile().catch(recoveryError => {
       this.logger(`Claude endpoint recovery failed: ${recoveryError.message}`);
+      this.handOffFailedRecovery('Claude endpoint unavailable', lifecycleEpoch);
     });
   }
 
@@ -1680,19 +1689,22 @@ class DiscordGateway {
   _reconcilePending(before, signal, ...args) { return pendingReconciliation.reconcilePending.apply(this, arguments); }
 
   startDecisionRecovery(signal, channelIds = null) {
-    if (this.stopping || this.decisionRecoveryPromise || !this.decisionConsumer) return this.decisionRecoveryPromise;
+    if (this.stopping || !this.decisionConsumer) return this.decisionRecoveryPromise;
+    if (this.decisionRecoveryPromise) {
+      // A recovery running for other channels leaves these clicks pending, so they get their own run after it.
+      if (!decisionScopeCovers(this.decisionRecoveryScope, channelIds)) this.handOffDecisionRecovery(channelIds);
+      return this.decisionRecoveryPromise;
+    }
     const controller = new AbortController();
     const relayAbort = () => controller.abort();
     if (signal?.aborted) controller.abort();
     else signal?.addEventListener('abort', relayAbort, { once: true });
     this.decisionRecoveryController = controller;
+    this.decisionRecoveryScope = channelIds ? new Set(channelIds) : null;
     const work = Promise.resolve().then(() => this.decisionConsumer.recover(controller.signal, channelIds));
     const tracked = work.catch(error => {
       this.logger(`Discord decision recovery failed: ${error.message}`);
-      // Decision recovery runs inside a reconciliation, which holds it until the Gateway is ready.
-      const scope = channelIds ? [...channelIds].sort() : null;
-      this.recoveryHandoff.retry(`decision recovery ${scope ? scope.join(' ') : 'all channels'}`,
-        () => this.reconcilePending(undefined, { readyOnly: true, channelIds: scope }));
+      this.handOffDecisionRecovery(channelIds);
       return [];
     });
     this.decisionRecoveryPromise = tracked;
@@ -1704,6 +1716,13 @@ class DiscordGateway {
       if (this.decisionRecoveryController === controller) this.decisionRecoveryController = null;
     }).catch(() => {});
     return tracked;
+  }
+
+  // Decision recovery runs inside a reconciliation, which holds it until the Gateway is ready.
+  handOffDecisionRecovery(channelIds) {
+    const scope = channelIds ? [...channelIds].sort() : null;
+    this.recoveryHandoff.retry(`decision recovery ${scope ? scope.join(' ') : 'all channels'}`,
+      () => this.reconcilePending(undefined, { readyOnly: true, channelIds: scope }));
   }
 
   async stop() {

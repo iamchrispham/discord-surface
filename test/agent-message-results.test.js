@@ -189,7 +189,8 @@ test('an interrupted v1 retry recovers before v2 validation without posting', as
   const secret = path.join(dir, 'secret');
   const textFile = path.join(dir, 'gone.txt');
   const destination = path.join(dir, 'destination.json');
-  const deadOwner = require('node:child_process').spawnSync(process.execPath, ['-e', 'process.exit(0)'], { timeout: 2000 });
+  // Sized for a loaded machine: node can take seconds to start, and a killed probe fails on the timeout instead of the dead-owner setup.
+  const deadOwner = require('node:child_process').spawnSync(process.execPath, ['-e', 'process.exit(0)'], { timeout: 15000 });
   assert.equal(deadOwner.status, 0);
   assert.throws(() => process.kill(deadOwner.pid, 0), { code: 'ESRCH' });
   const state = new SurfaceState(db);

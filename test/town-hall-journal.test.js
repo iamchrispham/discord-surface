@@ -23,6 +23,8 @@ const CONFLICT = 'town-hall broadcast identity conflict';
 const CORRUPT = 'town-hall broadcast journal is corrupt';
 const INVALID_KEY = 'invalid town-hall journal key';
 const KEY_DOMAIN = 'discord-surface/town-hall-journal/v1';
+// The engine words a refused write freely, so the match is a TypeError on a real frozen target.
+const frozenWrite = target => error => error instanceof TypeError && typeof target === 'object' && target !== null && Object.isFrozen(target);
 
 const SOURCE_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const CODEX_ID = '11111111-1111-4111-8111-aabbccddeeff';
@@ -537,12 +539,12 @@ test('returned snapshots and nested values are immutable', t => {
       assert.ok(Object.isFrozen(recipient));
       assert.ok(Object.isFrozen(recipient.target));
     }
-    assert.throws(() => { snapshot.plan.text = 'mutated'; }, TypeError);
-    assert.throws(() => { snapshot.publication.status = 'published'; }, TypeError);
-    assert.throws(() => { snapshot.recipients[0].status = 'delivered'; }, TypeError);
-    assert.throws(() => { snapshot.recipients[0].target.generation = 99; }, TypeError);
-    assert.throws(() => { snapshot.recipients.push({}); }, TypeError);
-    assert.throws(() => { snapshot.plan.recipients.push({}); }, TypeError);
+    assert.throws(() => { snapshot.plan.text = 'mutated'; }, frozenWrite(snapshot.plan));
+    assert.throws(() => { snapshot.publication.status = 'published'; }, frozenWrite(snapshot.publication));
+    assert.throws(() => { snapshot.recipients[0].status = 'delivered'; }, frozenWrite(snapshot.recipients[0]));
+    assert.throws(() => { snapshot.recipients[0].target.generation = 99; }, frozenWrite(snapshot.recipients[0].target));
+    assert.throws(() => { snapshot.recipients.push({}); }, frozenWrite(snapshot.recipients));
+    assert.throws(() => { snapshot.plan.recipients.push({}); }, frozenWrite(snapshot.plan.recipients));
   }
   const stored = f.state.getTownHallBroadcast(created.broadcast.journalKey);
   assert.equal(stored.plan.text, 'hello');

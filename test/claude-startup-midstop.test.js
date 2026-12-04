@@ -121,12 +121,69 @@ test('the wait logs when it starts, each minute for 5 minutes, then each hour, n
     assert.match(lines.at(-1), new RegExp(`\\b${waited}\\b.*\\bpid ${process.pid}\\b`));
   }
 
+  const logged = lines.length;
   await waiter.stop();
   await assert.rejects(starting.promise, /stopped during incumbent wait/);
   assert.equal(waitScheduler.pending, 0, 'a stopped wait leaves no recheck timer');
-  const logged = lines.length;
   waitScheduler.advance(3 * HOUR_MS);
-  assert.equal(lines.length, logged, 'a stopped wait logs nothing more');
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(lines.length, logged, 'a stopped wait writes no line, then or later');
+});
+
+test('no line is written when the first check of the wait finds the earlier listener already gone', { timeout: 8000 }, async t => {
+  const f = bindFixture(t);
+  const incumbent = new ClaudeChannel({ state: f.state, nativeId: CLAUDE_ID, socketPath: f.socket, mcp: quietMcp() });
+  await incumbent.start();
+  t.after(async () => { await incumbent.stop().catch(() => {}); });
+  const originalProbe = claudeIdentity.probeClaudeChannel;
+  const probeFailures = [];
+  let stopped = false;
+  // The earlier listener finishes stopping while the pin's probe is in flight: the failed probe keeps the pin, so the wait starts on a vacancy.
+  t.mock.method(claudeIdentity, 'probeClaudeChannel', async (...args) => {
+    if (!stopped) {
+      stopped = true;
+      await incumbent.stop();
+    }
+    return originalProbe(...args).catch(error => { probeFailures.push(error.code); throw error; });
+  });
+  const lines = [];
+  const { waiter, waitScheduler, starting } = await startWaiter(t, f, { logger: line => lines.push(line) });
+
+  await starting.promise;
+  assert.deepEqual(probeFailures, ['ENOENT']);
+  assert.equal(waiter.ready, true);
+  assert.equal(waitScheduler.pending, 0);
+  assert.deepEqual(lines, []);
+});
+
+function waitedFor(line) {
+  return /has waited (.+) for /.exec(line)?.[1] ?? null;
+}
+
+test('a clock that jumps 8 hours forward during the wait writes one line, not a burst', { timeout: 8000 }, async t => {
+  const f = bindFixture(t);
+  await stoppingIncumbent(t, f);
+  const lines = [];
+  const waiting = await startWaiter(t, f, { logger: line => lines.push(line) });
+
+  for (const elapsedMs of [8 * HOUR_MS, 8 * HOUR_MS + 1000, 8 * HOUR_MS + 2000, 9 * HOUR_MS - 1, 9 * HOUR_MS]) {
+    await passAt(waiting, elapsedMs);
+    assertWaiting(waiting.starting);
+  }
+  assert.deepEqual(lines.map(waitedFor), [null, '8 hours', '9 hours']);
+});
+
+test('a clock that jumps 8 hours back during the wait writes nothing until it catches up', { timeout: 8000 }, async t => {
+  const f = bindFixture(t);
+  await stoppingIncumbent(t, f);
+  const lines = [];
+  const waiting = await startWaiter(t, f, { logger: line => lines.push(line) });
+
+  for (const elapsedMs of [2 * MINUTE_MS, 2 * MINUTE_MS - 8 * HOUR_MS, 2 * MINUTE_MS - 8 * HOUR_MS + 1000, 3 * MINUTE_MS - 1, 3 * MINUTE_MS]) {
+    await passAt(waiting, elapsedMs);
+    assertWaiting(waiting.starting);
+  }
+  assert.deepEqual(lines.map(waitedFor), [null, '2 minutes', '3 minutes']);
 });
 
 test('a stop held past 5 minutes still hands over when it finishes', { timeout: 8000 }, async t => {

@@ -88,9 +88,11 @@ async function exerciseForwarding(name) {
   try {
     for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
     const args = name === 'prepareReply' ? [message.id, undefined] : name === 'sendReply' ? [message, reply] : [message, 'synthetic-reaction'];
+    const handler = real[name];
+    assert.equal(typeof handler, 'function', `${name}: real owner handler missing`);
     for (const receiver of [undefined, null]) {
-      if (ASYNC_METHODS.has(name)) await assert.rejects(real[name].apply(receiver, args), TypeError);
-      else assert.throws(() => real[name].apply(receiver, args), TypeError);
+      if (ASYNC_METHODS.has(name)) await assert.rejects(handler.apply(receiver, args), TypeError);
+      else assert.throws(() => handler.apply(receiver, args), TypeError);
     }
   } finally {
     for (const [key, prior] of Object.entries(savedGlobals)) {

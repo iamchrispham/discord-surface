@@ -355,7 +355,8 @@ test('quarantine refuses a FIFO replacement without moving it', { timeout: 8000 
   const expected = socketOwnership.socketPathIdentity(socket);
   const original = `${socket}.old`;
   fs.renameSync(socket, original);
-  const created = spawnSync('mkfifo', [socket], { timeout: 2000 });
+  // Sized for a loaded machine: mkfifo can take seconds to start, and a killed probe fails on the timeout instead of the quarantine check.
+  const created = spawnSync('mkfifo', [socket], { timeout: 15000 });
   assert.equal(created.status, 0, String(created.stderr));
   const before = fs.readdirSync(path.dirname(socket)).sort();
 

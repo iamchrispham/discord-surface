@@ -316,7 +316,7 @@ const LOGGED_CATCHES = {
     'Discord disconnect readiness update failed': 'the reconnect that follows marks every binding recovering itself',
     'Discord recovery failed': HANDS_OFF,
     'Deferred ordinary handoff recovery failed': 'the pending handoff poll requeues its channels from the database',
-    'Claude endpoint recovery failed': 'the binding is saved unavailable first, and the next wake request or reconnect recovers it',
+    'Claude endpoint recovery failed': HANDS_OFF,
     'Discord intake retry for': HANDS_OFF,
     'Discord decision recovery failed': HANDS_OFF
   },
@@ -390,13 +390,36 @@ function loggerNames(source) {
   return loggers;
 }
 
-function isHandoffCall(node) {
+// Gateway methods that pass their work to the recovery hand-off.
+const HANDOFF_HELPERS = ['handOffFailedRecovery', 'handOffDecisionRecovery'];
+
+function isRecoveryHandoffCall(node) {
   if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression) ||
     !['retry', 'attempt'].includes(node.expression.name.text)) return false;
   const owner = node.expression.expression;
   return (ts.isIdentifier(owner) && owner.text === 'recoveryHandoff') ||
     (ts.isPropertyAccessExpression(owner) && owner.name.text === 'recoveryHandoff');
 }
+
+function isHandoffCall(node) {
+  return isRecoveryHandoffCall(node) || (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) &&
+    HANDOFF_HELPERS.includes(node.expression.name.text));
+}
+
+test('each hand-off helper the inventories trust passes its work to the recovery hand-off', () => {
+  const reaching = new Set();
+  for (const file of sourceFiles(SRC)) {
+    const kind = file.endsWith('.ts') ? ts.ScriptKind.TS : ts.ScriptKind.JS;
+    const source = ts.createSourceFile(file, fs.readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true, kind);
+    const visit = node => {
+      if (ts.isMethodDeclaration(node) && node.body && HANDOFF_HELPERS.includes(node.name.getText()) &&
+        containsNode(node.body, isRecoveryHandoffCall)) reaching.add(node.name.getText());
+      ts.forEachChild(node, visit);
+    };
+    visit(source);
+  }
+  assert.deepEqual([...reaching].sort(), [...HANDOFF_HELPERS].sort());
+});
 
 function logKey(call) {
   const [first] = call.arguments;
@@ -464,8 +487,8 @@ const TRANSPORT_RECOVERY_CALLS = {
     'live intake catch-up': RETRIES,
     reconnect: RETRIES,
     'ordinary-handoff': RETRIES,
-    'Claude endpoint unavailable': 'issue 430 site 5 settles the Claude endpoint case',
-    'Claude endpoint unavailable follow-up': 'issue 430 site 5 settles the Claude endpoint case',
+    'Claude endpoint unavailable': RETRIES,
+    'Claude endpoint unavailable follow-up': RETRIES,
     '<dynamic reason>': RETRIES
   },
   'src/discord/lifecycle.js': { startup: RETRIES },
@@ -481,11 +504,58 @@ function enclosingFunction(node) {
   return scope;
 }
 
-// The function around the call throws the result's error into a hand-off, or passes the failure to the helper.
+// The function throws a result's error into a hand-off, or passes the failure to the helper.
 function retriesFailedPass(fn) {
   return Boolean(fn) && containsNode(fn, node =>
     (ts.isThrowStatement(node) && node.expression && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'error') ||
     (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'handOffFailedRecovery'));
+}
+
+function isErrorOf(node, name) {
+  return ts.isPropertyAccessExpression(node) && node.name.text === 'error' && ts.isIdentifier(node.expression) && node.expression.text === name;
+}
+
+// `<name>.error` is thrown, or guards a hand-off, somewhere in the scope.
+function consumesError(scope, name) {
+  return containsNode(scope, node =>
+    (ts.isThrowStatement(node) && Boolean(node.expression) && isErrorOf(node.expression, name)) ||
+    (ts.isIfStatement(node) && containsNode(node.expression, child => isErrorOf(child, name)) && containsNode(node.thenStatement, isHandoffCall)));
+}
+
+function declaredFunction(source, name) {
+  let found = null;
+  const visit = node => {
+    if (found) return;
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === name && node.initializer &&
+      ts.isFunctionLike(node.initializer)) found = node.initializer;
+    else if (ts.isFunctionDeclaration(node) && node.name?.text === name) found = node;
+    else ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return found;
+}
+
+// Follows this call's own result, since a hand-off elsewhere in the same function says nothing about it: into a local
+// helper that hands off, into a `.then` callback that throws or hands off its error, or into a variable whose error the
+// enclosing function throws or hands off.
+function handsOffResult(call, source) {
+  let result = call;
+  while (ts.isAwaitExpression(result.parent) || ts.isParenthesizedExpression(result.parent)) result = result.parent;
+  const parent = result.parent;
+  if (ts.isCallExpression(parent) && parent.arguments.includes(result) && ts.isIdentifier(parent.expression)) {
+    return retriesFailedPass(declaredFunction(source, parent.expression.text));
+  }
+  if (ts.isPropertyAccessExpression(parent) && parent.name.text === 'then' && ts.isCallExpression(parent.parent)) {
+    const [onResult] = parent.parent.arguments;
+    const [param] = onResult && ts.isFunctionLike(onResult) ? onResult.parameters : [];
+    return Boolean(param && ts.isIdentifier(param.name) && consumesError(onResult, param.name.text));
+  }
+  let name = null;
+  if (ts.isVariableDeclaration(parent) && parent.initializer === result && ts.isIdentifier(parent.name)) name = parent.name.text;
+  if (ts.isBinaryExpression(parent) && parent.right === result && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+    ts.isIdentifier(parent.left)) name = parent.left.text;
+  const scope = enclosingFunction(call);
+  return Boolean(name && scope) && consumesError(scope, name);
 }
 
 function transportRecoveryCalls(file) {
@@ -500,7 +570,7 @@ function transportRecoveryCalls(file) {
       seen.set(text, (seen.get(text) || 0) + 1);
       calls.push({
         key: seen.get(text) === 1 ? text : `${text} #${seen.get(text)}`,
-        retries: retriesFailedPass(enclosingFunction(node)),
+        retries: handsOffResult(node, source),
         site: `${path.relative(ROOT, file)}:${source.getLineAndCharacterOfPosition(node.getStart()).line + 1}`
       });
     }
@@ -526,6 +596,33 @@ test('every transport recovery call in src hands a failed pass to the hand-off o
   assert.deepEqual(Object.fromEntries(Object.entries(found).map(([file, keys]) => [file, keys.sort()])), expected,
     `transport recovery calls changed. Hand a result with an error to src/discord/recovery-handoff.js, or add a TRANSPORT_RECOVERY_CALLS row naming why its failure strands nothing.\n${sites.join('\n')}`);
   assert.deepEqual(unbacked, [], 'a call listed as handing off neither throws the result error nor calls handOffFailedRecovery');
+});
+
+test('the transport recovery inventory judges each call by where its own result goes', () => {
+  const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'transport-recovery-inventory-'));
+  try {
+    const probe = path.join(dir, 'probe.js');
+    fs.writeFileSync(probe, [
+      'async function recover() {',
+      '  const handOffFailure = retry => retry.then(recovery => { if (recovery?.error) this.handOffFailedRecovery("x", epoch); });',
+      '  handOffFailure(this.recoverTransport("helper"));',
+      '  void this.recoverTransport("bare").catch(() => {});',
+      '  const kept = await this.recoverTransport("kept");',
+      '  if (kept.error) throw kept.error;',
+      '  let reassigned = null;',
+      '  reassigned = await this.recoverTransport("reassigned");',
+      '  if (reassigned?.error) { this.handOffFailedRecovery("y", epoch); }',
+      '  const dropped = await this.recoverTransport("dropped");',
+      '  if (dropped.ready) this.handOffFailedRecovery("z", epoch);',
+      '  this.recoverTransport("then").then(recovery => { if (recovery.error) throw recovery.error; });',
+      '  this.recoverTransport("then dropped").then(recovery => recovery.ready);',
+      '}'
+    ].join('\n'));
+    const found = transportRecoveryCalls(probe).map(({ key, retries }) => `${key} ${retries}`);
+    assert.deepEqual(found, ['helper true', 'bare false', 'kept true', 'reassigned true', 'dropped false', 'then true', 'then dropped false']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('the logging catch inventory tells each catch apart and sees a hand-off only in its own body', () => {
@@ -570,11 +667,12 @@ test('the logging catch inventory sees every logging spelling, and a hand-off on
       'work.then(done, () => { this.logger("then handed off"); this.recoveryHandoff.retry(key, task); });',
       'try { run(); } catch { Math.log(2); }',
       'const recover = () => { this.logger("not an alias"); return work(); };',
-      'try { run(); } catch { recover(); }'
+      'try { run(); } catch { recover(); }',
+      'work.catch(() => { this.logger("pass handed off"); this.handOffFailedRecovery(reason, epoch); });'
     ].join('\n'));
     const found = loggedCatches(probe).map(({ site, key, handsOff }) => `${site.split(':').pop()} ${key} ${handsOff}`);
     assert.deepEqual(found, ['1 then failed false', '2 alias failed false', '4 log failed false', '5 console failed false',
-      '6 comment failed false', '10 text failed false', '11 then handed off true']);
+      '6 comment failed false', '10 text failed false', '11 then handed off true', '15 pass handed off true']);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
