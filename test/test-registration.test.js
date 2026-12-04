@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { selectionRefusal, unrunnableTestFile } = require('../scripts/test-gate');
 
 const PROJECT = path.resolve(__dirname, '..');
 
@@ -26,7 +27,8 @@ function registrationProblems(root, excluded) {
   const files = testFiles(root);
   const present = new Set(files);
   return [
-    ...files.filter(file => !registered.has(file) && !excluded.has(file)).map(file => `${file} is neither in scripts.test nor excluded`),
+    ...files.filter(file => !excluded.has(file)).map(unrunnableTestFile).filter(Boolean),
+    ...files.filter(file => !registered.has(file) && !excluded.has(file) && !unrunnableTestFile(file)).map(file => `${file} is neither in scripts.test nor excluded`),
     ...[...excluded.keys()].filter(file => !present.has(file)).map(file => `${file} is excluded but does not exist`),
     ...[...excluded.keys()].filter(file => registered.has(file)).map(file => `${file} is both excluded and in scripts.test`)
   ];
@@ -60,8 +62,28 @@ test('an unlisted .mjs test is refused and a Node snapshot file is not a test', 
   fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ scripts: { test: 'node scripts/test-gate.js test/zz.test.js' } }));
   fs.writeFileSync(path.join(root, 'test', 'zz.test.js'), '');
   fs.writeFileSync(path.join(root, 'test', 'zz.test.mjs'), '');
-  assert.deepEqual(registrationProblems(root, new Map()), ['test/zz.test.mjs is neither in scripts.test nor excluded']);
+  assert.deepEqual(registrationProblems(root, new Map()), [
+    'test/zz.test.mjs cannot run: the test runner runs only .js and .cjs files under test/, so rename or move it'
+  ]);
   fs.rmSync(path.join(root, 'test', 'zz.test.mjs'));
   fs.writeFileSync(path.join(root, 'test', 'zz.test.js.snapshot'), '');
   assert.deepEqual(registrationProblems(root, new Map()), []);
+});
+
+test('the registration check accepts exactly the test files the runner runs, and both refuse the rest by name', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-surface-registration-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'test'));
+  const accepted = [];
+  for (const extension of ['js', 'cjs', 'mjs', 'ts', 'cts', 'mts']) {
+    const file = `test/zz.test.${extension}`;
+    fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ scripts: { test: `node scripts/test-gate.js ${file}` } }));
+    fs.writeFileSync(path.join(root, file), '');
+    const runnerRefusal = selectionRefusal([file]);
+    const runnerRuns = !runnerRefusal.includes(file);
+    assert.deepEqual(registrationProblems(root, new Map()), runnerRuns ? [] : [runnerRefusal], file);
+    if (runnerRuns) accepted.push(extension);
+    fs.rmSync(path.join(root, file));
+  }
+  assert.deepEqual(accepted, ['js', 'cjs']);
 });
