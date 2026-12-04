@@ -1,6 +1,7 @@
 'use strict';
 
 const { caughtError, isRetryableFetchBoundary } = require('./recovery-fetch');
+const { HANDOFF_NOT_RUN } = require('./recovery-handoff');
 
 function createTransportRecoveryHandlers({ READINESS, THREAD_STATES, RECOVERY_POLICIES, recoveryKind, createTransportRecoveryWaiter, RECOVERY_WAITER_DEADLINE_GRACE_MS }) {
   return {
@@ -10,9 +11,9 @@ function createTransportRecoveryHandlers({ READINESS, THREAD_STATES, RECOVERY_PO
     const scope = channelIds === null ? null : [...channelIds];
     const rerun = async () => {
       // While transport is down, the reconnect pass owns the work and hands off its own failure.
-      if (this.stopping || !this.transportReady || !this.isCurrentLifecycle(lifecycleEpoch)) return;
+      if (this.stopping || !this.transportReady || !this.isCurrentLifecycle(lifecycleEpoch)) return HANDOFF_NOT_RUN;
       const recovery = await this.recoverTransport(`${reason} follow-up`, lifecycleEpoch, scope, null, { recoveryPolicy });
-      if (recovery.state === 'stopped') return;
+      if (recovery.state === 'stopped') return HANDOFF_NOT_RUN;
       // Routes this pass recovered are dispatched now, not once every other route has recovered.
       await this.reconcilePending(undefined, { allowPaused: true, readyOnly: true, channelIds: scope });
       if (recovery.error) throw recovery.error;

@@ -300,7 +300,7 @@ test('a reconnect recovery whose reconciliation fails runs again and dispatches 
   failOnce(f.gateway, 'reconcilePending', () => true);
   t.mock.timers.enable({ apis: ['setTimeout'] });
   await f.gateway.boundResume();
-  assert.ok(lines.includes('Discord recovery failed: database is locked'), lines.join('\n'));
+  assert.ok(lines.some(line => /^recovery hand-off for reconnect recovery \d+ failed: database is locked$/.test(line)), lines.join('\n'));
   assert.equal(f.dispatched.length, 0);
   await runHandoff(t, f.gateway);
   assert.deepEqual(f.dispatched.map(message => message.id), ['101'], lines.join('\n'));
@@ -449,7 +449,7 @@ test('a held channel whose attachment retry cannot record its gap is released by
   failOnce(f.gateway, 'recordLiveAttachmentGap', () => true);
   t.mock.timers.enable({ apis: ['setTimeout'] });
   f.gateway.releaseRecoveredAttachmentIntake('1000');
-  const failed = 'live attachment retry scheduling failed: database is locked';
+  const failed = 'recovery hand-off for live attachment release 1000 failed: database is locked';
   assert.equal(await flushUntil(() => lines.includes(failed)), true, lines.join('\n'));
   assert.equal(f.gateway.attachmentIntakeBlockedChannels.has('1000'), true);
   await runHandoff(t, f.gateway);
@@ -753,7 +753,14 @@ test('an intake boundary retry whose history read fails across several reruns ta
   const { f, lines } = await startedFixture(t);
   f.history.set('1000', [f.message('101', '1000')]);
   f.fail({ ...unavailable, id: '1000' });
-  const failedRetries = () => lines.filter(line => line.startsWith('Discord intake retry for 1000 failed: Discord HTTP 503')).length;
+  const recoverTransport = f.gateway.recoverTransport;
+  let failedPasses = 0;
+  f.gateway.recoverTransport = async function (reason, ...rest) {
+    const recovery = await recoverTransport.call(this, reason, ...rest);
+    if (reason === 'boundary probe' && recovery.error) failedPasses += 1;
+    return recovery;
+  };
+  const failedRetries = () => failedPasses;
   t.mock.timers.enable({ apis: ['setTimeout'] });
   // An expired deadline on a ready channel schedules the scoped boundary retry.
   await f.gateway.recoverInbound(new AbortController().signal, 'boundary probe', f.gateway.lifecycleEpoch, ['1000'], Date.now() - 1);
@@ -767,6 +774,11 @@ test('an intake boundary retry whose history read fails across several reruns ta
   t.mock.timers.reset();
   assert.equal(await until(() => Boolean(f.state.getMessage('101')), 10_000), true, lines.join('\n'));
   assert.equal(failedRetries(), 3);
+  await f.gateway.recoveryHandoff.idle();
+  const handoffLines = lines.filter(line => line.startsWith('recovery hand-off for intake boundary retry 1000'));
+  assert.equal(handoffLines.length, 2, lines.join('\n'));
+  assert.match(handoffLines[0], / failed: Discord HTTP 503/);
+  assert.match(handoffLines[1], / recovered after \d+ seconds?, 3 failed runs$/);
 });
 
 test('two attachment gaps in one channel under different bindings both end with the channel released', { timeout: 30_000 }, async t => {
@@ -791,3 +803,101 @@ test('two attachment gaps in one channel under different bindings both end with 
   assert.equal(await flushUntil(() => !f.gateway.attachmentIntakeBlockedChannels.has('1000')), true, lines.join('\n'));
   assert.ok(f.state.getMessage('102'));
 });
+
+const locked = () => new Error('database is locked');
+
+// Each scenario fails its work while `failing.on` holds, counts each run that fails before the hand-off hears of it, and
+// returns what starts the work once.
+const PER_RETRY_SITES = {
+  'legacy parent reconciliation': (f, failing) => {
+    seedLegacyParentRequest(f.state, '8102');
+    const reconcilePending = f.gateway.reconcilePending;
+    f.gateway.reconcilePending = function (before, options) {
+      if (!options?.messageIds) return reconcilePending.call(this, before, options);
+      if (!failing.on) return Promise.resolve([]);
+      failing.runs += 1;
+      return Promise.reject(locked());
+    };
+    return () => f.gateway.queueLegacyParentReconciliation('1000', '2000');
+  },
+  'reconnect recovery': (f, failing) => {
+    f.history.set('1000', [f.message('101', '1000')]);
+    const reconcilePending = f.gateway.reconcilePending;
+    f.gateway.reconcilePending = function (...args) {
+      if (!failing.on) return reconcilePending.apply(this, args);
+      failing.runs += 1;
+      return Promise.reject(locked());
+    };
+    f.gateway.boundDisconnect(null, 1006);
+    return () => f.gateway.boundResume();
+  },
+  'intake boundary retry': (f, failing) => {
+    f.history.set('1000', [f.message('101', '1000')]);
+    f.fail({ ...unavailable, id: '1000' });
+    failing.clear = () => f.fail(null);
+    const recoverTransport = f.gateway.recoverTransport;
+    f.gateway.recoverTransport = async function (reason, ...rest) {
+      const recovery = await recoverTransport.call(this, reason, ...rest);
+      if (reason === 'boundary probe' && recovery.error) failing.runs += 1;
+      return recovery;
+    };
+    return () => f.gateway.recoverInbound(new AbortController().signal, 'boundary probe', f.gateway.lifecycleEpoch, ['1000'], Date.now() - 1);
+  },
+  'live attachment release': (f, failing) => {
+    f.gateway.attachmentIntakeBlockedChannels.add('1000');
+    f.gateway.attachmentIntakeRetryPendingChannels.add('1000');
+    f.gateway.attachmentIntakeRetryMessages.set('1000', { message: f.message('101', '1000'), binding: f.state.getBinding('1000') });
+    const handleMessage = f.gateway.consumer.handleMessage;
+    f.gateway.consumer.handleMessage = function (...args) {
+      return failing.on ? Promise.reject(attachmentFailure()) : handleMessage.apply(this, args);
+    };
+    // The retry fails, and so does recording its gap, so the release itself fails.
+    f.gateway.recordLiveAttachmentGap = () => {
+      failing.runs += 1;
+      return Promise.reject(locked());
+    };
+    return () => f.gateway.releaseRecoveredAttachmentIntake('1000');
+  }
+};
+
+// The lines a site writes on every retry when its catch logs the failure itself instead of handing it over.
+const OWN_FAILURE_LINES = ['legacy parent recovery after thread boundary failed', 'Discord recovery failed', 'Discord intake retry for',
+  'live attachment retry scheduling failed', 'live attachment retry failed'];
+
+for (const [site, setup] of Object.entries(PER_RETRY_SITES)) {
+  test(`${site} failing for an hour is logged when it starts, once an hour and once when it clears`, { timeout: 60_000 }, async t => {
+    const { HANDOFF_FAILURE_LOG_INTERVAL_MS } = require('../src/discord/recovery-handoff');
+    const { f, lines } = await startedFixture(t);
+    const failing = { on: true, runs: 0, clear: null };
+    const start = setup(f, failing);
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
+    const siteLines = [];
+    f.gateway.logger = line => {
+      lines.push(line);
+      if (line.startsWith(`recovery hand-off for ${site}`) || OWN_FAILURE_LINES.some(own => line.startsWith(own))) {
+        siteLines.push({ at: Date.now(), line, runs: failing.runs });
+      }
+    };
+    start();
+    while (Date.now() < HANDOFF_FAILURE_LOG_INTERVAL_MS + HANDOFF_MAX_DELAY_MS) {
+      t.mock.timers.tick(1000);
+      await flushUntil(() => false, 20);
+    }
+    const failedRuns = failing.runs;
+    failing.on = false;
+    failing.clear?.();
+    t.mock.timers.tick(HANDOFF_MAX_DELAY_MS);
+    assert.equal(await flushUntil(() => siteLines.some(({ line }) => line.includes(' recovered after ')), 2000), true, lines.join('\n'));
+    t.mock.timers.reset();
+
+    const shown = siteLines.map(({ at, line, runs }) => `${at} ${line} (${runs} failed so far)`).join('\n');
+    assert.equal(failedRuns > 60, true, `${failedRuns} failed runs`);
+    assert.equal(siteLines.length, 3, shown);
+    const [first, hourly, cleared] = siteLines;
+    assert.equal(first.at <= HANDOFF_INITIAL_DELAY_MS, true, shown);
+    assert.match(first.line, new RegExp(`^recovery hand-off for ${site}[^:]* failed: `), shown);
+    assert.equal(hourly.at >= HANDOFF_FAILURE_LOG_INTERVAL_MS && hourly.at <= HANDOFF_FAILURE_LOG_INTERVAL_MS + HANDOFF_MAX_DELAY_MS, true, shown);
+    assert.match(hourly.line, new RegExp(` still failing after 1 hour, ${hourly.runs} failed runs: `), shown);
+    assert.match(cleared.line, new RegExp(` recovered after 1 hour, ${failedRuns} failed runs$`), shown);
+  });
+}

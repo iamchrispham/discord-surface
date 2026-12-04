@@ -46,7 +46,7 @@ const { sendGatewayTransportReceipt } = require('./discord/transport-receipts');
 const { createSurfaceConsumer: createSurfaceConsumerImpl } = require('./discord/surface-consumer');
 const { createGatewayLifecycleHandlers } = require('./discord/lifecycle');
 const { guardListener, scheduleMicrotask, scheduleTimeout } = require('./scheduled-callback');
-const { createRecoveryHandoff } = require('./discord/recovery-handoff');
+const { HANDOFF_NOT_RUN, createRecoveryHandoff } = require('./discord/recovery-handoff');
 
 const requireInstalled = require;
 const DEFERRED_HANDOFF_RECOVERY_INITIAL_DELAY_MS = 100;
@@ -667,9 +667,9 @@ class DiscordGateway {
   }
 
   reconcileLegacyParents() {
-    if (this.stopping || !this.started) return;
+    if (this.stopping || !this.started) return HANDOFF_NOT_RUN;
     const channelIds = [...(this.pendingLegacyParentRecoveryChannels || [])];
-    if (!channelIds.length) return;
+    if (!channelIds.length) return HANDOFF_NOT_RUN;
     const affectedThreadIds = channelIds.flatMap(channelId =>
       [...(this.pendingLegacyParentRecoveryThreads?.get(channelId) || [])]);
     // Read before clearing, so a failed read leaves the channels queued for the hand-off.
@@ -678,13 +678,12 @@ class DiscordGateway {
     this.pendingLegacyParentRecoveryChannels?.clear();
     channelIds.forEach(channelId => this.pendingLegacyParentRecoveryThreads?.delete(channelId));
     if (!messageIds.length) return;
-    void this.reconcilePending(undefined, {
+    return this.reconcilePending(undefined, {
       allowPaused: true,
       readyOnly: true,
       channelIds,
       messageIds
     }).catch(recoveryError => {
-      this.logger(`legacy parent recovery after thread boundary failed: ${caughtError(recoveryError).message}`);
       // The pass started after the queue was cleared, so its channels go back for the hand-off to run again.
       const pending = this.pendingLegacyParentRecoveryChannels ||= new Set();
       const pendingThreads = this.pendingLegacyParentRecoveryThreads ||= new Map();
@@ -692,7 +691,7 @@ class DiscordGateway {
         pending.add(channelId);
         if (threads) pendingThreads.set(channelId, new Set([...(pendingThreads.get(channelId) || []), ...threads]));
       }
-      this.recoveryHandoff.retry('legacy parent reconciliation', () => this.reconcileLegacyParents());
+      this.recoveryHandoff.retry('legacy parent reconciliation', () => this.reconcileLegacyParents(), recoveryError);
     });
   }
 
@@ -750,10 +749,11 @@ class DiscordGateway {
 
   async catchUpLiveIntake(message) {
     const route = this.state.getMessageRoute(message?.channelId);
-    if (!route?.binding.active) return;
+    if (!route?.binding.active) return HANDOFF_NOT_RUN;
     const channelIds = [...new Set([route.binding.channelId, message.channelId])];
     const recovery = await this.recoverTransport('live intake catch-up', this.lifecycleEpoch, channelIds);
-    if (recovery.state !== 'stopped' && (recovery.ready || this.ready)) {
+    if (recovery.state === 'stopped') return HANDOFF_NOT_RUN;
+    if (recovery.ready || this.ready) {
       await this.reconcilePending(undefined, { readyOnly: true, channelIds });
     }
     // Transport recovery reports a failed pass as a result, so rethrow it, once the routes it recovered are dispatched,
@@ -792,11 +792,11 @@ class DiscordGateway {
       }
       return result;
     })().catch(error => {
-      this.logger(`Discord recovery failed: ${caughtError(error).message}`);
       // A later disconnect or stop moves the connection epoch, and the recovery that connection starts owns the work.
       this.recoveryHandoff.retry(`reconnect recovery ${connectionEpoch}`, () => {
-        if (connectionEpoch === this.connectionEpoch) return this.beginReconnectRecovery(reason);
-      });
+        if (connectionEpoch !== this.connectionEpoch) return HANDOFF_NOT_RUN;
+        return this.beginReconnectRecovery(reason).then(result => result.state === 'stopped' ? HANDOFF_NOT_RUN : result);
+      }, error);
       return { ready: false, state: recoveryKind(error) || 'unavailable', error: caughtError(error) };
     });
     this.reconnectPromise = task;
@@ -1129,27 +1129,30 @@ class DiscordGateway {
     const isRetryableRecoveryBoundary = boundary => boundary &&
       (isRetryableIntakeBoundary(boundary) || isInterruptedRetryBoundary(boundary) ||
         isNativeProofRetryBoundary(boundary.state, boundary.detail));
+    const nativeProofHeld = channelId => {
+      const boundary = this.state.getIntakeWatermark(channelId);
+      return isNativeProofRetryBoundary(boundary?.state, boundary?.detail);
+    };
     const scheduleRecoveryRetry = (channelId, retryDeadline) => {
-      const nativeProofHeld = () => {
-        const boundary = this.state.getIntakeWatermark(channelId);
-        return isNativeProofRetryBoundary(boundary?.state, boundary?.detail);
-      };
-      if (this.stopping || this.recoveryRetryScheduledChannels.has(channelId) || nativeProofHeld()) return;
+      if (this.stopping || this.recoveryRetryScheduledChannels.has(channelId) || nativeProofHeld(channelId)) return;
       this.recoveryRetryScheduledChannels.add(channelId);
       scheduleMicrotask('intake boundary retry', () => {
         this.recoveryRetryScheduledChannels.delete(channelId);
-        this.recoveryHandoff.attempt(`intake boundary retry ${channelId}`, () => {
-          if (this.stopping || !this.isCurrentLifecycle(lifecycleEpoch) || nativeProofHeld()) return;
-          recoverChannel(channelId, retryDeadline);
-        }, () => scheduleRecoveryRetry(channelId, Date.now() + this.recoveryTimeoutMs));
+        this.recoveryHandoff.attempt(`intake boundary retry ${channelId}`, () => retryChannel(channelId, retryDeadline),
+          () => retryChannel(channelId, Date.now() + this.recoveryTimeoutMs));
       }, this.logger);
     };
-    // Transport recovery reports a pass that threw as a result, so its error goes to the hand-off to schedule the retry again.
+    // A stop, a restart or a held native proof leaves the channel to the recovery that owns it.
+    const retryChannel = (channelId, retryDeadline) => {
+      if (this.stopping || !this.isCurrentLifecycle(lifecycleEpoch) || nativeProofHeld(channelId)) return HANDOFF_NOT_RUN;
+      return recoverChannel(channelId, retryDeadline);
+    };
+    // Transport recovery reports a pass that threw as a result, so its error goes to the hand-off to run the retry again.
     const recoverChannel = (channelId, retryDeadline) => this.recoverTransport(reason, lifecycleEpoch, [channelId], retryDeadline)
       .then(recovery => { if (recovery.error) throw recovery.error; })
       .catch(error => {
-        this.logger(`Discord intake retry for ${channelId} failed: ${caughtError(error).message}`);
-        this.recoveryHandoff.retry(`intake boundary retry ${channelId}`, () => scheduleRecoveryRetry(channelId, Date.now() + this.recoveryTimeoutMs));
+        this.recoveryHandoff.retry(`intake boundary retry ${channelId}`,
+          () => retryChannel(channelId, Date.now() + this.recoveryTimeoutMs), error);
       });
     let failure = null;
     for (const binding of bindings) {
@@ -1674,9 +1677,9 @@ class DiscordGateway {
     const connectionEpoch = this.connectionEpoch;
     while (this.recoveryPromise || this.recoveryFollowupPromise) {
       await (this.recoveryFollowupPromise || this.recoveryPromise).catch(() => {});
-      if (!this.isCurrentLifecycle(lifecycleEpoch) || connectionEpoch !== this.connectionEpoch) return [];
+      if (!this.isCurrentLifecycle(lifecycleEpoch) || connectionEpoch !== this.connectionEpoch) return HANDOFF_NOT_RUN;
     }
-    if (!this.isCurrentLifecycle(lifecycleEpoch)) return [];
+    if (!this.isCurrentLifecycle(lifecycleEpoch)) return HANDOFF_NOT_RUN;
     const cutoff = before === undefined ? new Date().toISOString() : before;
     const hasReadyBinding = this.state.listBindings().some(binding => {
       return binding.active && binding.readiness === READINESS.READY;
@@ -1735,12 +1738,16 @@ class DiscordGateway {
   }
 
   // Decision recovery runs inside a reconciliation, which holds it until the Gateway is ready. The rerun waits for that
-  // recovery, so the hand-off counts it as recovered only once the clicks settle.
+  // recovery, so the hand-off counts it as recovered only once the clicks settle, and a pass that fails with it as one run.
   handOffDecisionRecovery(channelIds, ...failure) {
     const scope = channelIds ? [...channelIds].sort() : null;
-    this.recoveryHandoff.retry(decisionRecoveryKey(scope),
-      () => this.reconcilePending(undefined, { readyOnly: true, channelIds: scope }).then(() => this.decisionRecoveryPromise),
-      ...failure);
+    this.recoveryHandoff.retry(decisionRecoveryKey(scope), async () => {
+      try {
+        return await this.reconcilePending(undefined, { readyOnly: true, channelIds: scope });
+      } finally {
+        await this.decisionRecoveryPromise;
+      }
+    }, ...failure);
   }
 
   async stop() {
