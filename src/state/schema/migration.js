@@ -1,3 +1,5 @@
+const { ensureSchemaIndex } = require('./indexes');
+
 function createSchemaMigration({ SCHEMA_VERSION, StateCorruptError, parseJson, compareDiscordIds, READINESS, now }) {
   return {
     migrateSchema() {
@@ -80,9 +82,9 @@ function createSchemaMigration({ SCHEMA_VERSION, StateCorruptError, parseJson, c
         if (!messages.has('reply_next_part')) this.db.exec('ALTER TABLE messages ADD COLUMN reply_next_part INTEGER NOT NULL DEFAULT 0');
         if (!messages.has('observer_cursor')) this.db.exec('ALTER TABLE messages ADD COLUMN observer_cursor TEXT');
         if (!messages.has('observer_marker')) this.db.exec('ALTER TABLE messages ADD COLUMN observer_marker TEXT');
+        this.db.exec('DROP INDEX IF EXISTS bindings_native_id_unique');
+        ensureSchemaIndex(this.db, 'bindings_native_id_unique');
         this.db.exec(`
-          DROP INDEX IF EXISTS bindings_native_id_unique;
-          CREATE UNIQUE INDEX IF NOT EXISTS bindings_native_id_unique ON bindings(provider, native_id) WHERE active=1;
           CREATE TABLE IF NOT EXISTS reply_parts (
             discord_id TEXT NOT NULL REFERENCES messages(discord_id),
             part_index INTEGER NOT NULL,
@@ -155,9 +157,9 @@ function createSchemaMigration({ SCHEMA_VERSION, StateCorruptError, parseJson, c
           this.receipt(null, 'legacy-intake-migration', { channelId: row.channel_id, recoveredThroughId: confirmed, state: nextState });
         }
       }
+      ensureSchemaIndex(this.db, 'bindings_conductor_unique');
+      ensureSchemaIndex(this.db, 'provision_conductor_unique');
       this.db.exec(`
-        CREATE UNIQUE INDEX IF NOT EXISTS bindings_conductor_unique ON bindings(provider, conductor_id) WHERE active=1 AND conductor_id IS NOT NULL;
-        CREATE UNIQUE INDEX IF NOT EXISTS provision_conductor_unique ON provision_intents(provider, conductor_id) WHERE conductor_id IS NOT NULL;
         CREATE TABLE IF NOT EXISTS intake_watermarks (
           channel_id TEXT PRIMARY KEY,
           guild_id TEXT NOT NULL,

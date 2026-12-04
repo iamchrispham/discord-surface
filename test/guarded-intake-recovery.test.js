@@ -96,6 +96,34 @@ test('a matching guarded parent records pending without consulting or waking any
   assert.equal(f.snapshot().watermark.state, 'pending');
 });
 
+test('guarded recovery leaves the index check to the next full open, so a stale index or one its rows cannot rebuild never blocks it', t => {
+  const f = setup(t);
+  const stale = {
+    provision_conductor_unique: 'CREATE INDEX provision_conductor_unique ON provision_intents(provider)',
+    acknowledgment_receipt_idx: 'CREATE INDEX acknowledgment_receipt_idx ON receipts(kind)'
+  };
+  for (const [name, sql] of Object.entries(stale)) f.state.db.exec(`DROP INDEX ${name}; ${sql}`);
+  for (const nativeId of ['22222222-2222-4222-8222-222222222222', '33333333-3333-4333-8333-333333333333']) {
+    f.state.db.prepare(`INSERT INTO provision_intents(provider, native_id, conductor_id, guild_id, category_id, workspace, marker, state, created_at, updated_at)
+      VALUES('claude', ?, 'conductor-1', '100', '300', ?, 'marker', 'pending', 't', 't')`).run(nativeId, f.dir);
+  }
+  const storedIndexes = () => Object.fromEntries(Object.keys(stale).map(name =>
+    [name, f.state.db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name=?").get(name)?.sql]));
+  let stderr = '';
+  const write = t.mock.method(process.stderr, 'write', chunk => { stderr += String(chunk); return true; });
+  let result;
+  try {
+    result = run(f.args);
+  } finally {
+    write.mock.restore();
+  }
+  assert.deepEqual(result, { exitCode: 0, output: { status: 'pending', channelId: channel, requestId: f.proof.requestId } });
+  assert.doesNotMatch(stderr, /rebuilt index/);
+  assert.deepEqual(storedIndexes(), stale);
+  assert.throws(() => new SurfaceState(path.join(f.dir, 'surface.sqlite')),
+    /unique index provision_conductor_unique cannot be built because existing rows repeat its key/);
+});
+
 test('all raw tuple fields, including nullable fields, are mandatory before opening state', t => {
   const f = setup(t);
   let opens = 0;
