@@ -69,10 +69,42 @@ function rollBackRebuild(db, failure) {
 
 const logRebuiltIndex = name => process.stderr.write(`discord-surface: rebuilt index ${name} because its stored definition did not match\n`);
 
+// Lines go last so a failed write cannot skip what the open still owes, and a failed write reaches the caller only when nothing else failed.
+function logRebuiltAfter(rebuilt, remaining) {
+  let failure = null;
+  try {
+    remaining();
+  } catch (error) {
+    failure = { error };
+  }
+  for (const name of rebuilt) {
+    try {
+      logRebuiltIndex(name);
+    } catch (error) {
+      failure ??= { error };
+    }
+  }
+  if (failure) throw failure.error;
+}
+
+// Any BEGIN failure counts as an open transaction, so the check fails closed. Outside one, a deferred BEGIN and its COMMIT take no lock and write nothing.
+function transactionOpen(db) {
+  try {
+    db.exec('BEGIN');
+  } catch {
+    return true;
+  }
+  db.exec('COMMIT');
+  return false;
+}
+
 // An index is derived from its table, so a stored definition that differs is rebuilt rather than refused.
-// `uncommitted` is an array a caller inside a transaction logs after its COMMIT, or null when the release is the commit; no default, since this cannot see an open transaction.
+// `uncommitted` is the array a caller inside a transaction logs after its COMMIT, or null when no transaction is open and the release is the commit.
 function ensureSchemaIndex(db, name, uncommitted) {
-  if (uncommitted === undefined) throw new TypeError(`ensureSchemaIndex ${name}: pass an array inside a transaction, or null when the release is the commit`);
+  const releaseIsCommit = uncommitted === null && !transactionOpen(db);
+  if (!releaseIsCommit && !Array.isArray(uncommitted)) {
+    throw new TypeError(`ensureSchemaIndex ${name}: pass an array inside a transaction, or null when no transaction is open`);
+  }
   const definition = INDEX_DEFINITIONS.find(candidate => candidate.name === name);
   const sql = definitionSql(definition);
   const stored = db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name=?").get(name);
@@ -98,4 +130,4 @@ function ensureSchemaIndexes(db, uncommitted) {
   for (const { name } of INDEX_DEFINITIONS) ensureSchemaIndex(db, name, uncommitted);
 }
 
-module.exports = { INDEX_DEFINITIONS, ensureSchemaIndex, ensureSchemaIndexes, logRebuiltIndex };
+module.exports = { INDEX_DEFINITIONS, ensureSchemaIndex, ensureSchemaIndexes, logRebuiltAfter };

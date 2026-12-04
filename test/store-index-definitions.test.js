@@ -310,15 +310,117 @@ test('a step whose committed rebuild cannot be logged still runs the rest of the
   }
 });
 
-test('every index rebuild entry refuses a caller that does not say whether its release is the commit', t => {
+const LATER_REFUSAL = 'bindings_native_id_unique';
+const STEP_SCHEMAS = [...new Set(STEP_REBUILDS.map(row => row.schema))];
+const loggedNames = lines => lines.map(line => /rebuilt index (\w+)/.exec(line)?.[1]);
+
+// Every rebuild the step collects, then repeated rows that make the full index check after its COMMIT refuse the open.
+function stepThenLaterRefusal(t, schema) {
+  const names = STEP_REBUILDS.filter(row => row.schema === schema).map(row => row.name);
+  const store = openStore(t);
+  seed(store.state);
+  const expected = names.map(name => storedIndexSql(store.db, name));
+  for (const name of [...names, LATER_REFUSAL]) {
+    replaceIndex(store, name, staleDefinition(store.state, INDEX_DEFINITIONS.find(candidate => candidate.name === name)));
+  }
+  DUPLICATES[LATER_REFUSAL](store.state.db);
+  store.state.db.prepare("UPDATE meta SET value=? WHERE key='schema'").run(schema);
+  return { store, names, expected };
+}
+
+test('a step logs every rebuild it committed when the index check after it refuses the open, and the open fails with that refusal', t => {
+  for (const schema of STEP_SCHEMAS) {
+    const { store, names, expected } = stepThenLaterRefusal(t, schema);
+
+    const failed = reopen(store);
+    assert.match(failed.error?.message ?? '', new RegExp(`unique index ${LATER_REFUSAL} cannot be built`), schema);
+    assert.deepEqual(loggedNames(failed.lines), names, `${schema}: one line per committed rebuild`);
+    assert.deepEqual(names.map(name => storedIndexSql(store.db, name)), expected, `${schema}: the logged rebuilds persisted`);
+    assert.notEqual(storedSchemaVersion(store.db), schema, `${schema}: the step committed`);
+  }
+});
+
+test('a line write that fails does not hide a later refusal of the open, and the step still writes its other lines', t => {
+  for (const schema of STEP_SCHEMAS) {
+    const { store, names } = stepThenLaterRefusal(t, schema);
+    const [unwritable, ...writable] = names;
+
+    const failed = reopen(store, line => line.includes(`rebuilt index ${unwritable} `));
+    assert.match(failed.error?.message ?? '', new RegExp(`unique index ${LATER_REFUSAL} cannot be built`), schema);
+    assert.deepEqual(loggedNames(failed.lines), writable, schema);
+  }
+});
+
+test('a 1.1 store runs every later step in the same open and logs what they commit, and keeps its 1.1 step when the next one fails', t => {
+  const name = 'bindings_conductor_unique';
+  const migrating = staleStepStore(t, name, '1.1');
+  const migrated = reopen(migrating.store);
+  assert.equal(migrated.error, undefined);
+  assert.deepEqual(loggedNames(migrated.lines), [name]);
+  assert.equal(storedIndexSql(migrating.store.db, name), migrating.expected);
+
+  const failing = staleStepStore(t, name, '1.1');
+  failing.store.state.db.exec("CREATE TRIGGER fail_step BEFORE UPDATE ON meta WHEN NEW.value != '1.2' BEGIN SELECT RAISE(ABORT, 'step failed after the rebuild'); END");
+  const failed = reopen(failing.store);
+  assert.match(failed.error?.message ?? '', /step failed after the rebuild/);
+  assert.deepEqual(failed.lines, [], 'no line for the rebuild the failed step rolled back');
+  assert.equal(storedIndexSql(failing.store.db, name), failing.stale);
+  assert.equal(storedSchemaVersion(failing.store.db), '1.2', 'the 1.1 step stays committed');
+});
+
+test('every index rebuild entry refuses a caller that does not say whether its release is the commit, and null inside an open transaction', t => {
   const { state } = openStore(t);
   const entries = {
-    ensureSchemaIndex: () => ensureSchemaIndex(state.db, 'messages_state_idx'),
-    ensureSchemaIndexes: () => ensureSchemaIndexes(state.db),
-    ensureThreadEnrollmentSchema: () => state.ensureThreadEnrollmentSchema(),
-    ensureDirectPostIndexes: () => state.ensureDirectPostIndexes()
+    ensureSchemaIndex: uncommitted => ensureSchemaIndex(state.db, 'messages_state_idx', uncommitted),
+    ensureSchemaIndexes: uncommitted => ensureSchemaIndexes(state.db, uncommitted),
+    ensureThreadEnrollmentSchema: uncommitted => state.ensureThreadEnrollmentSchema(uncommitted),
+    ensureDirectPostIndexes: uncommitted => state.ensureDirectPostIndexes(uncommitted)
   };
-  for (const [entry, call] of Object.entries(entries)) assert.throws(call, TypeError, entry);
+  for (const [entry, call] of Object.entries(entries)) {
+    assert.throws(() => call(), TypeError, entry);
+    assert.doesNotThrow(() => call(null), entry);
+    state.db.exec('BEGIN');
+    try {
+      assert.throws(() => call(null), TypeError, `${entry}: null inside a transaction, where every index already matches`);
+      assert.doesNotThrow(() => call([]), entry);
+    } finally {
+      state.db.exec('ROLLBACK');
+    }
+  }
+});
+
+test('the open-transaction check of a call that logs at once takes no lock and writes nothing', t => {
+  const store = openStore(t);
+  store.state.close();
+  store.state = null;
+  const db = new DatabaseSync(store.db);
+  const holder = new DatabaseSync(store.db);
+  try {
+    db.exec('PRAGMA busy_timeout = 0');
+    const before = fs.readFileSync(store.db);
+    // Another connection holds the exclusive lock until the check's COMMIT, so any lock the check takes fails at once.
+    holder.exec('BEGIN EXCLUSIVE');
+    let held = true;
+    db.exec = sql => {
+      const result = DatabaseSync.prototype.exec.call(db, sql);
+      if (held && sql === 'COMMIT') {
+        holder.exec('ROLLBACK');
+        held = false;
+      }
+      return result;
+    };
+    try {
+      ensureSchemaIndex(db, 'messages_state_idx', null);
+    } finally {
+      if (held) holder.exec('ROLLBACK');
+    }
+    assert.equal(held, false, 'the check ran under the held lock');
+    assert.deepEqual(fs.readFileSync(store.db), before);
+    assert.deepEqual(fs.readdirSync(store.dir), [path.basename(store.db)]);
+  } finally {
+    db.close();
+    holder.close();
+  }
 });
 
 // Exact bytes, since `ulimit -f` counts 512-byte blocks in some shells and 1024-byte blocks in others.

@@ -1,4 +1,4 @@
-const { ensureSchemaIndex, logRebuiltIndex } = require('./indexes');
+const { ensureSchemaIndex, logRebuiltAfter } = require('./indexes');
 
 function createSchemaMigration({ SCHEMA_VERSION, StateCorruptError, parseJson, compareDiscordIds, READINESS, now }) {
   return {
@@ -70,17 +70,13 @@ function createSchemaMigration({ SCHEMA_VERSION, StateCorruptError, parseJson, c
         try { this.db.exec('ROLLBACK'); } catch {}
         throw error;
       }
-      // Logged last, so a failed log write cannot skip the work this open still owes, and a later failure still logs the committed rebuild.
-      try {
-        this.ensureDirectPostIndexes(null);
-      } finally {
-        rebuilt.forEach(logRebuiltIndex);
-      }
+      logRebuiltAfter(rebuilt, () => this.ensureDirectPostIndexes(null));
       return;
     }
     if (version.value === '1.1') {
       const bindings = this.tableColumns('bindings');
       const messages = this.tableColumns('messages');
+      const rebuilt = [];
       this.db.exec('BEGIN IMMEDIATE');
       try {
         if (!bindings.has('category_id')) this.db.exec('ALTER TABLE bindings ADD COLUMN category_id TEXT');
@@ -89,8 +85,7 @@ function createSchemaMigration({ SCHEMA_VERSION, StateCorruptError, parseJson, c
         if (!messages.has('observer_cursor')) this.db.exec('ALTER TABLE messages ADD COLUMN observer_cursor TEXT');
         if (!messages.has('observer_marker')) this.db.exec('ALTER TABLE messages ADD COLUMN observer_marker TEXT');
         this.db.exec('DROP INDEX IF EXISTS bindings_native_id_unique');
-        // Inside the step, but dropped first, so this is a creation that writes no line.
-        ensureSchemaIndex(this.db, 'bindings_native_id_unique', null);
+        ensureSchemaIndex(this.db, 'bindings_native_id_unique', rebuilt);
         this.db.exec(`
           CREATE TABLE IF NOT EXISTS reply_parts (
             discord_id TEXT NOT NULL REFERENCES messages(discord_id),
@@ -125,6 +120,9 @@ function createSchemaMigration({ SCHEMA_VERSION, StateCorruptError, parseJson, c
         try { this.db.exec('ROLLBACK'); } catch {}
         throw error;
       }
+      // The committed step left the store at 1.2, so the rest of the open is the 1.2 migration, and this step's lines follow it.
+      logRebuiltAfter(rebuilt, () => this.migrateSchema());
+      return;
     }
     const bindings = this.tableColumns('bindings');
     const messages = this.tableColumns('messages');
@@ -210,13 +208,11 @@ function createSchemaMigration({ SCHEMA_VERSION, StateCorruptError, parseJson, c
       try { this.db.exec('ROLLBACK'); } catch {}
       throw error;
     }
-    try {
+    logRebuiltAfter(rebuilt, () => {
       this.ensureThreadEnrollmentSchema(null);
       this.ensureNativeReplyFileSchema();
       this.ensureDirectPostIndexes(null);
-    } finally {
-      rebuilt.forEach(logRebuiltIndex);
-    }
+    });
   }
   };
 }
