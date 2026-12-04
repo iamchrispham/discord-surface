@@ -1,5 +1,6 @@
 const { scheduleImmediate } = require('../scheduled-callback');
 const { caughtError } = require('./recovery-fetch');
+const { HANDOFF_NOT_RUN } = require('./recovery-handoff');
 
 function createLiveAttachmentRecoveryHandlers({ BindingError, recoveryKind, bindingIdentityMatches, AGENT_ATTACHMENT_RECOVERY_KINDS, CODEX_VALIDATION_KINDS, READINESS, THREAD_STATES }) {
   return {
@@ -36,8 +37,9 @@ function createLiveAttachmentRecoveryHandlers({ BindingError, recoveryKind, bind
         this.releaseRecoveredAttachmentIntake(channelId);
         return retry;
       } catch (error) {
-        this.logger(`live attachment retry failed: ${caughtError(error).message}`);
+        // Written once the gap is recorded: a record that fails goes to the caller's hand-off, which logs at its own rate.
         await this.recordLiveAttachmentGap(pending.message, pending.binding, error);
+        this.logger(`live attachment retry failed: ${caughtError(error).message}`);
         return { attempted: false };
       }
     })();
@@ -103,13 +105,14 @@ function createLiveAttachmentRecoveryHandlers({ BindingError, recoveryKind, bind
       const routeIsCurrent = !childDelivery || Boolean(currentRoute?.enrollment?.active &&
         currentRoute.enrollment.threadId === intakeChannelId && currentRoute.enrollment.parentChannelId === binding.channelId &&
         currentRoute.binding.channelId === binding.channelId);
+      // A gap whose binding or route changed, or whose intake another owner holds, is that owner's to recover.
       if (this.stopping || !this.isCurrentBinding(binding) || !routeIsCurrent) {
         clearPending();
-        return;
+        return HANDOFF_NOT_RUN;
       }
       if (!childDelivery) {
         const reconciled = this.state.reconcileIntake(binding.channelId, binding);
-        if (!reconciled) return;
+        if (!reconciled) return HANDOFF_NOT_RUN;
         if (!reconciled.recovered_through_id) {
           let baseline;
           try {
@@ -120,11 +123,11 @@ function createLiveAttachmentRecoveryHandlers({ BindingError, recoveryKind, bind
             this.logger(`live attachment gap baseline refused: ${caughtError(recoveryError).message}`);
             return;
           }
-          if (!baseline) return;
+          if (!baseline) return HANDOFF_NOT_RUN;
         }
       } else if (!this.state.reconcileIntake(intakeChannelId, binding)) {
         clearPending();
-        return;
+        return HANDOFF_NOT_RUN;
       }
       return this.recoverTransport('live-attachment-gap', this.lifecycleEpoch, [intakeChannelId]).then(async recovery => {
         const recoveredRoute = childDelivery ? this.state.getMessageRoute(intakeChannelId) : null;
@@ -133,13 +136,13 @@ function createLiveAttachmentRecoveryHandlers({ BindingError, recoveryKind, bind
           recoveredRoute.binding.channelId === binding.channelId);
         if (this.stopping || !this.isCurrentBinding(binding) || !recoveredRouteIsCurrent) {
           clearPending();
-          return;
+          return HANDOFF_NOT_RUN;
         }
         // Transport recovery reports a failed pass as a result, so rethrow it for the hand-off to run the recovery again.
         if (recovery.error) throw recovery.error;
         if (!this.state.getMessage(message.id)) {
           const retry = await this.retryPendingLiveAttachment(intakeChannelId);
-          if (!retry.attempted) return;
+          if (!retry.attempted) return HANDOFF_NOT_RUN;
         } else {
           this.attachmentIntakeRetryPendingChannels.delete(intakeChannelId);
           this.attachmentIntakeRetryMessages.delete(intakeChannelId);
@@ -157,7 +160,7 @@ function createLiveAttachmentRecoveryHandlers({ BindingError, recoveryKind, bind
       this.liveAttachmentRecoveryTimers.delete(recoveryTimer);
       // A gap under a later binding gets its own retry: the earlier binding's rerun clears nothing it does not own.
       const key = `live attachment gap ${intakeChannelId} ${binding.nativeId}:${binding.generation}`;
-      this.recoveryHandoff.attempt(key, recoverGap)?.catch(recoveryError => {
+      Promise.resolve(this.recoveryHandoff.attempt(key, recoverGap)).catch(recoveryError => {
         this.logger(`live attachment recovery failed: ${caughtError(recoveryError).message}`);
         this.recoveryHandoff.retry(key, recoverGap);
       });
@@ -169,27 +172,33 @@ function createLiveAttachmentRecoveryHandlers({ BindingError, recoveryKind, bind
 
   releaseRecoveredAttachmentIntake(channelId = null) {
     const candidates = channelId ? [channelId] : [...this.attachmentIntakeBlockedChannels];
+    const retries = [];
+    let held = false;
     for (const blockedChannelId of candidates) {
       const route = this.state.getMessageRoute(blockedChannelId);
       const binding = route?.binding || this.state.getBinding(blockedChannelId);
-      if (!binding?.active || !route?.ready) continue;
+      if (!binding?.active || !route?.ready) {
+        held = true;
+        continue;
+      }
       if (this.attachmentIntakeRetryPendingChannels.has(blockedChannelId)) {
         const pending = this.attachmentIntakeRetryMessages.get(blockedChannelId);
         if (pending && this.state.getMessage(pending.message.id)) {
           this.attachmentIntakeRetryPendingChannels.delete(blockedChannelId);
           this.attachmentIntakeRetryMessages.delete(blockedChannelId);
         } else {
-          void this.retryPendingLiveAttachment(blockedChannelId).catch(error => {
-            this.logger(`live attachment retry scheduling failed: ${caughtError(error).message}`);
+          retries.push(this.retryPendingLiveAttachment(blockedChannelId).catch(error => {
             this.recoveryHandoff.retry(`live attachment release ${blockedChannelId}`,
-              () => this.releaseRecoveredAttachmentIntake(blockedChannelId));
-          });
+              () => this.releaseRecoveredAttachmentIntake(blockedChannelId), error);
+          }));
           continue;
         }
       }
       this.consumer.releaseIntake(blockedChannelId);
       this.attachmentIntakeBlockedChannels.delete(blockedChannelId);
     }
+    // A hand-off rerun for one channel settles with the retry it started, and tries nothing while the route is not ready.
+    return held && !retries.length ? HANDOFF_NOT_RUN : Promise.all(retries);
   }
   };
 }

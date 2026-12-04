@@ -801,17 +801,30 @@ whose intake failed, a decision click whose settle failed, or a recovery pass th
 again by the recovery hand-off instead of waiting for a restart. Each piece of work has its own
 key. A failed run is tried again after 1 second, and the delay doubles with each further failure
 up to 60 seconds. There is no attempt limit, so work resumes by itself once its cause clears. A
-key's delay starts over after a minute with no run. Stop drops the queue, and the next startup's
-recovery owns the work. A click saved while a decision recovery for its channel is already
-running gets its own run on the hand-off once that recovery ends.
+key's delay starts over when the key is queued more than a minute after its last run started, so
+a run that fails after more than a minute also starts it over. Stop drops the queue, and the next
+startup's recovery owns the work. A click saved while a decision recovery for its channel is
+already running gets its own run on the hand-off once that recovery ends.
 
 The hand-off writes `recovery hand-off for <key> failed: <message>` on a key's first failure.
 While the key keeps failing, it writes `recovery hand-off for <key> still failing after
 <duration>, <count> failed runs: <message>` once an hour, and at once for the first change of the
 failure text in an hour. When the key next runs without failing, it writes `recovery hand-off for
 <key> recovered after <duration>, <count> failed runs`. A failure that never clears therefore
-writes one or two lines an hour, while its work is still attempted once a minute. For a pending
-decision click, each attempt runs the canonical command.
+writes one or two lines an hour, while its work is still attempted once a minute. A failed
+reconnect recovery, intake boundary retry, legacy parent reconciliation or live attachment release
+is logged only through these lines, under keys such as `reconnect recovery <n>`.
+
+The count includes the failure that queued the work when the code that caught it hands it over.
+Code that writes its own line for that failure, such as `message handling failed` or
+`interaction handling failed`, writes it once, and only the reruns that fail are counted. A rerun
+that fails together with the decision recovery it starts counts as one failed run. A rerun that
+finds a newer connection, a restart, a retired binding or another recovery owning its work tries
+nothing and writes nothing. It ends the key's count, so a later failure of the key writes a
+first-failure line again. For a pending decision click, an attempt runs the canonical command
+only when the click's channel binding is ready, the click holds no settled canonical answer, and
+its saved canonical route still resolves. Otherwise it continues from the saved answer or leaves
+the click pending.
 
 Credential rotation does not change the provider, native UUID, generation, or saved messages.
 The adapter does not rotate credentials or report which provider account is active.

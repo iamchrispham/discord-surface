@@ -2,7 +2,8 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { HANDOFF_FAILURE_LOG_INTERVAL_MS, HANDOFF_INITIAL_DELAY_MS, HANDOFF_MAX_DELAY_MS, createRecoveryHandoff } = require('../src/discord/recovery-handoff');
+const { HANDOFF_FAILURE_LOG_INTERVAL_MS, HANDOFF_INITIAL_DELAY_MS, HANDOFF_MAX_DELAY_MS, HANDOFF_NOT_RUN,
+  createRecoveryHandoff } = require('../src/discord/recovery-handoff');
 
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
@@ -139,6 +140,20 @@ test('a key starts again at the first delay after its quiet minute, and after st
   assert.deepEqual(runs, [1000, 3000, 64001, 65001]);
 });
 
+test('a key\'s delay entry is kept through its quiet minute and released after it', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
+  const handoff = createRecoveryHandoff({ logger: () => {} });
+  handoff.retry('reply 101', () => {});
+  t.mock.timers.tick(HANDOFF_INITIAL_DELAY_MS);
+  t.mock.timers.tick(HANDOFF_MAX_DELAY_MS);
+  handoff.retry('reply 102', () => {});
+  assert.deepEqual(handoff.keys(), ['reply 101', 'reply 102']);
+  t.mock.timers.tick(1);
+  handoff.retry('reply 103', () => {});
+  assert.deepEqual(handoff.keys(), ['reply 102', 'reply 103']);
+  handoff.clear();
+});
+
 // Records each line with the mock clock's time, so a test reads when a line was written as well as what it says.
 function timedLines() {
   const lines = [];
@@ -252,6 +267,73 @@ test('a failure a caller hands over is logged by the same rule, and a run that h
   assert.equal(lines.length, 2);
 });
 
+test('a run that hands its key back with a failure and then fails with it counts as one failed run', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
+  const lines = [];
+  let failedRuns = 0;
+  const handoff = createRecoveryHandoff({ logger: line => lines.push([line, failedRuns]) });
+  let failing = true;
+  // Like a decision rerun whose decision recovery hands its failure over before the rerun rejects with the same cause.
+  const rerun = async () => {
+    if (!failing) return;
+    failedRuns += 1;
+    const error = new Error('database is locked');
+    handoff.retry('decision recovery all channels', rerun, error);
+    throw error;
+  };
+  failedRuns += 1;
+  handoff.retry('decision recovery all channels', rerun, new Error('database is locked'));
+  await runUntil(t, HANDOFF_FAILURE_LOG_INTERVAL_MS + HANDOFF_MAX_DELAY_MS);
+  failing = false;
+  await runUntil(t, Date.now() + HANDOFF_MAX_DELAY_MS);
+  assert.equal(failedRuns > 60, true, `${failedRuns} failed runs`);
+  const [first, hourly, last] = lines;
+  assert.deepEqual(first, ['recovery hand-off for decision recovery all channels failed: database is locked', 1]);
+  assert.equal(hourly[0], `recovery hand-off for decision recovery all channels still failing after 1 hour, ${hourly[1]} failed runs: database is locked`);
+  assert.equal(last[0], `recovery hand-off for decision recovery all channels recovered after 1 hour, ${failedRuns} failed runs`);
+  assert.equal(lines.length, 3);
+});
+
+test('a run that tries no work writes no recovered line and ends the failure, unless it hands its key back', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
+  const { lines, logger } = timedLines();
+  const handoff = createRecoveryHandoff({ logger });
+  const failure = () => new Error('Discord HTTP 503');
+  let outcome;
+  const rerun = key => () => {
+    if (outcome === 'fail') throw failure();
+    if (outcome === 'not run') return HANDOFF_NOT_RUN;
+    if (outcome === 'not run later') return Promise.resolve(HANDOFF_NOT_RUN);
+    if (outcome === 'hand back') {
+      outcome = 'done';
+      handoff.retry(key, rerun(key));
+      return HANDOFF_NOT_RUN;
+    }
+  };
+  const key = 'intake boundary retry 1000';
+  // The second pass writes a first line again, so the first pass's rerun that tried nothing ended the failure.
+  for (const notRun of ['not run', 'not run later']) {
+    const before = lines.length;
+    outcome = 'fail';
+    handoff.retry(key, rerun(key), failure());
+    await runUntil(t, Date.now() + 10_000);
+    outcome = notRun;
+    await runUntil(t, Date.now() + HANDOFF_MAX_DELAY_MS);
+    assert.deepEqual(lines.slice(before).map(([, line]) => line), [`recovery hand-off for ${key} failed: Discord HTTP 503`]);
+  }
+  const handsBack = 'live attachment release 1000';
+  outcome = 'fail';
+  handoff.retry(handsBack, rerun(handsBack), failure());
+  await runUntil(t, Date.now() + 10_000);
+  outcome = 'hand back';
+  await runUntil(t, Date.now() + HANDOFF_MAX_DELAY_MS);
+  assert.deepEqual(lines.slice(2).map(([, line]) => line), [
+    `recovery hand-off for ${handsBack} failed: Discord HTTP 503`,
+    `recovery hand-off for ${handsBack} recovered after 31 seconds, 4 failed runs`
+  ]);
+  handoff.clear();
+});
+
 test('a caught value that is not an Error is a failure, and is logged by the same rule', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
   const { lines, logger } = timedLines();
@@ -275,13 +357,17 @@ test('a stopped hand-off drops its queue and takes no new work, so startup recov
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
   let active = true;
   const ran = [];
-  const handoff = createRecoveryHandoff({ logger: () => {}, active: () => active });
+  const lines = [];
+  const handoff = createRecoveryHandoff({ logger: line => lines.push(line), active: () => active });
   handoff.retry('before stop', () => ran.push('before stop'));
   active = false;
   handoff.clear();
   handoff.retry('after stop', () => ran.push('after stop'));
+  // A catch that hands over its failure after stop has no line of its own, so the hand-off writes it once.
+  handoff.retry('reconnect recovery 2', () => ran.push('after stop'), new Error('database is locked'));
   await handoff.idle();
   t.mock.timers.tick(HANDOFF_MAX_DELAY_MS * 2);
   await flush();
   assert.deepEqual(ran, []);
+  assert.deepEqual(lines, ['recovery hand-off for reconnect recovery 2 failed: database is locked']);
 });

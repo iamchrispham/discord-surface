@@ -165,10 +165,8 @@ test('ordinary Claude endpoint still away holds the channel for its listener ins
   // listener, which reopens it when the endpoint attaches, so it reports no error and nothing retries while it is away.
   assert.equal(Boolean(passes[0].error), true);
   assert.equal(passes[1].error, undefined);
-  let handoffIdle = false;
-  gateway.recoveryHandoff.idle().then(() => { handoffIdle = true; });
-  await sleep(0);
-  assert.equal(handoffIdle, true);
+  // A key's delay is kept for a minute after its last run, so a hand-off whose rerun has already finished still shows.
+  assert.deepEqual(gateway.recoveryHandoff.keys(), []);
   assert.equal(f.state.getBinding(f.binding.channelId).readiness, READINESS.UNAVAILABLE);
   assert.equal(f.state.getIntakeWatermark(f.binding.channelId).detail.startsWith(CLAUDE_ENDPOINT_UNAVAILABLE_PREFIX), true);
   assert.deepEqual(dispatched, []);
