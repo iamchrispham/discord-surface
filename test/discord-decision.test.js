@@ -334,6 +334,130 @@ test('a decision recovery that fails is run again by the hand-off and resumes th
   assert.equal(f.callbacks.length, 1);
 });
 
+function startGateway(gateway) {
+  gateway.started = true;
+  gateway.transportReady = true;
+  gateway.ready = true;
+}
+
+test('a click whose settle fails is resumed by the hand-off and applied once', { timeout: 30000 }, async t => {
+  const f = await fixture(t);
+  const lines = [];
+  f.gateway.logger = line => lines.push(line);
+  startGateway(f.gateway);
+  failOnce(f.state, 'importDecisionWinner');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  f.listeners.get('interactionCreate')(component(f.presentation, 'settle-failed', 0));
+  await Promise.allSettled([...f.gateway.inFlight]);
+  assert.equal(f.dispatches.length, 0);
+  await runHandoff(t, f.gateway);
+
+  assert.equal(f.dispatches.length, 1, lines.join('\n'));
+  assert.equal(f.state.getDecisionClick('settle-failed').nativeReturn.outcome, 'submitted');
+  assert.equal(f.callbacks.length, 1);
+  assert.deepEqual(f.state.listDecisionPendingWork(), []);
+});
+
+for (const operation of ['SETTLE', 'READ']) {
+  test(`a click whose canonical ${operation.toLowerCase()} run fails is resumed by the hand-off and applied once`, { timeout: 30000 }, async t => {
+    const canonical = require('../src/decision-canonical');
+    const run = canonical.runCanonicalOperation;
+    let runs = 0;
+    // The Gateway's decision consumer takes the runner when it is built, so this goes in before the fixture.
+    t.mock.method(canonical, 'runCanonicalOperation', (route, name, ...rest) => {
+      if (name !== canonical.CANONICAL_OPERATIONS[operation] || runs++ > 0) return run(route, name, ...rest);
+      return Promise.resolve({ operation: name, status: canonical.CANONICAL_RUN_STATUSES.UNKNOWN, payload: null, error: new Error('canonical run timed out') });
+    });
+    const f = await fixture(t);
+    const lines = [];
+    f.gateway.logger = line => lines.push(line);
+    startGateway(f.gateway);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    f.listeners.get('interactionCreate')(component(f.presentation, 'canonical-run-failed', 0));
+    await Promise.allSettled([...f.gateway.inFlight]);
+    assert.equal(f.dispatches.length, 0);
+    await runHandoff(t, f.gateway);
+
+    assert.equal(runs, 2);
+    assert.equal(f.dispatches.length, 1, lines.join('\n'));
+    assert.equal(f.state.getDecisionClick('canonical-run-failed').nativeReturn.outcome, 'submitted');
+    assert.deepEqual(f.state.listDecisionPendingWork(), []);
+  });
+}
+
+test('a held click whose settle fails during decision recovery is run again by the hand-off', { timeout: 30000 }, async t => {
+  const f = await fixture(t);
+  const lines = [];
+  f.gateway.logger = line => lines.push(line);
+  f.listeners.get('interactionCreate')(component(f.presentation, 'held-settle', 0));
+  await waitForCondition(() => f.callbacks.length === 1, 'held decision callback was not attempted');
+  await Promise.all([...f.gateway.inFlight]);
+  startGateway(f.gateway);
+  failOnce(f.state, 'importDecisionWinner');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await f.gateway.reconcilePending();
+  await f.gateway.decisionRecoveryPromise;
+  assert.equal(f.dispatches.length, 0);
+  await runHandoff(t, f.gateway);
+
+  assert.equal(f.dispatches.length, 1, lines.join('\n'));
+  assert.equal(f.state.getDecisionClick('held-settle').nativeReturn.outcome, 'submitted');
+});
+
+test('a click on a channel that a running decision recovery does not cover is resumed after it', { timeout: 30000 }, async t => {
+  const f = await fixture(t);
+  const lines = [];
+  f.gateway.logger = line => lines.push(line);
+  const admitted = f.state.admitDecisionClickAndBeginCallback({
+    interactionId: 'uncovered-click',
+    presentationId: f.presentation.presentationId,
+    selectedKey: 'approve',
+    actorId: OPERATOR_ID,
+    guildId: 'guild',
+    channelId: 'channel',
+    messageId: f.presentation.messageId,
+    binding: f.state.getBinding('channel')
+  });
+  assert.equal(admitted.accepted, true);
+  startGateway(f.gateway);
+  // The recovery for another channel is held open until the reconciliation for this one has asked for its own.
+  const recover = f.gateway.decisionConsumer.recover;
+  let releaseOther;
+  f.gateway.decisionConsumer.recover = (signal, channelIds) => channelIds?.has('other-channel')
+    ? new Promise(resolve => { releaseOther = () => resolve([]); })
+    : recover(signal, channelIds);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const other = f.gateway.startDecisionRecovery(new AbortController().signal, new Set(['other-channel']));
+  await f.gateway.reconcilePending(undefined, { channelIds: ['channel'] });
+  releaseOther();
+  await other;
+  assert.equal(f.dispatches.length, 0);
+  await runHandoff(t, f.gateway);
+
+  assert.equal(f.dispatches.length, 1, lines.join('\n'));
+  assert.equal(f.state.getDecisionClick('uncovered-click').nativeReturn.outcome, 'submitted');
+});
+
+test('a resumed click whose question was answered meanwhile takes that answer and is not applied twice', { timeout: 30000 }, async t => {
+  const f = await fixture(t);
+  const lines = [];
+  f.gateway.logger = line => lines.push(line);
+  startGateway(f.gateway);
+  await f.gateway.handleInteraction(component(f.presentation, 'answering-click', 1), new AbortController().signal);
+  assert.equal(f.dispatches.length, 1);
+  failOnce(f.state, 'importDecisionWinner');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  f.listeners.get('interactionCreate')(component(f.presentation, 'late-click', 0));
+  await Promise.allSettled([...f.gateway.inFlight]);
+  await runHandoff(t, f.gateway);
+
+  assert.equal(f.dispatches.length, 1, lines.join('\n'));
+  assert.equal(decisionMessages(f.state).length, 1);
+  const answers = ['answering-click', 'late-click'].map(id => f.state.getDecisionClick(id).canonical?.answer);
+  assert.deepEqual(answers, ['hold', 'hold']);
+  assert.deepEqual(f.state.listDecisionPendingWork(), []);
+});
+
 test('losing projection refuses binding and config drift during question fetch', { timeout: 30000 }, async t => {
   const f = await fixture(t);
   f.gateway.started = true;

@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
-const { HANDOFF_INITIAL_DELAY_MS } = require('../src/discord/recovery-handoff');
+const { HANDOFF_INITIAL_DELAY_MS, HANDOFF_MAX_DELAY_MS } = require('../src/discord/recovery-handoff');
 
 const helper = path.join(__dirname, 'helpers', 'stranded-work-database-error.cjs');
 
@@ -666,4 +666,101 @@ test('a startup whose pass throws before it reads a ready channel runs the whole
   assert.equal(failed, true);
   assert.equal(await until(() => f.dispatched.length > 0, 10_000), true, lines.join('\n'));
   assert.deepEqual(f.dispatched.map(message => message.id), ['101']);
+});
+
+test('a thread boundary retry whose history read gets a 503 runs again and dispatches the held message', { timeout: 30_000 }, async t => {
+  const { recoverThread } = require('../src/discord/thread-enrollment');
+  const { waitForRecoveryOperation } = require('../src/discord');
+  const { f, lines } = await startedFixture(t);
+  acceptThreadMessage(f);
+  f.state.markThreadBoundary('2000', 'unavailable', 'Discord recovery deadline: prior pass expired', null, null, f.state.getBinding('1000'));
+  // A concurrent writer wins the thread's pending write once, so the recovery stops as stale and starts the boundary retry.
+  const markThreadBoundary = f.state.markThreadBoundary;
+  let refused = false;
+  f.state.markThreadBoundary = function (threadId, state, ...rest) {
+    if (!refused && state === 'pending') {
+      refused = true;
+      return null;
+    }
+    return markThreadBoundary.call(this, threadId, state, ...rest);
+  };
+  f.fail({ ...unavailable, id: '2000' });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await recoverThread(f.gateway, f.boundary('2000'), new AbortController().signal, f.gateway.lifecycleEpoch,
+    waitForRecoveryOperation, false, Date.now() + 10_000);
+  assert.equal(refused, true);
+  assert.equal(await flushUntil(() => heldBy503(f.boundary('2000'))), true, lines.join('\n'));
+  f.fail(null);
+  await runHandoff(t, f.gateway);
+  assert.deepEqual(f.dispatched.map(message => message.id), ['102'], lines.join('\n'));
+});
+
+// Fires every queued hand-off rerun on the mock clock and waits until `count` reaches `expected`.
+async function rerunUntil(t, count, expected) {
+  t.mock.timers.tick(HANDOFF_MAX_DELAY_MS);
+  return flushUntil(() => count() === expected);
+}
+
+test('a live attachment gap whose history read fails across several reruns keeps the channel held until a read succeeds', { timeout: 30_000 }, async t => {
+  const { f, lines } = await startedFixture(t);
+  const gapped = f.message('101', '1000');
+  f.history.set('1000', [gapped]);
+  f.fail({ ...unavailable, id: '1000' });
+  const failedReruns = () => lines.filter(line => line.startsWith('recovery hand-off for live attachment gap 1000')).length;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await f.gateway.recordLiveAttachmentGap(gapped, f.state.getBinding('1000'), attachmentFailure());
+  assert.equal(await flushUntil(() => lines.some(line => line.startsWith('live attachment recovery failed:'))), true, lines.join('\n'));
+  for (let rerun = 1; rerun <= 3; rerun += 1) {
+    assert.equal(await rerunUntil(t, failedReruns, rerun), true, lines.join('\n'));
+    assert.equal(f.gateway.attachmentIntakeBlockedChannels.has('1000'), true);
+  }
+  f.fail(null);
+  t.mock.timers.tick(HANDOFF_MAX_DELAY_MS);
+  t.mock.timers.reset();
+  assert.equal(await flushUntil(() => !f.gateway.attachmentIntakeBlockedChannels.has('1000')), true, lines.join('\n'));
+  assert.ok(f.state.getMessage('101'));
+  assert.equal(failedReruns(), 3);
+});
+
+test('an intake boundary retry whose history read fails across several reruns takes the message in once a read succeeds', { timeout: 30_000 }, async t => {
+  const { f, lines } = await startedFixture(t);
+  f.history.set('1000', [f.message('101', '1000')]);
+  f.fail({ ...unavailable, id: '1000' });
+  const failedRetries = () => lines.filter(line => line.startsWith('Discord intake retry for 1000 failed: Discord HTTP 503')).length;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  // An expired deadline on a ready channel schedules the scoped boundary retry.
+  await f.gateway.recoverInbound(new AbortController().signal, 'boundary probe', f.gateway.lifecycleEpoch, ['1000'], Date.now() - 1);
+  assert.equal(await flushUntil(() => failedRetries() === 1), true, lines.join('\n'));
+  for (let rerun = 2; rerun <= 3; rerun += 1) {
+    assert.equal(await rerunUntil(t, failedRetries, rerun), true, lines.join('\n'));
+    assert.equal(Boolean(f.state.getMessage('101')), false);
+  }
+  f.fail(null);
+  t.mock.timers.tick(HANDOFF_MAX_DELAY_MS);
+  t.mock.timers.reset();
+  assert.equal(await until(() => Boolean(f.state.getMessage('101')), 10_000), true, lines.join('\n'));
+  assert.equal(failedRetries(), 3);
+});
+
+test('two attachment gaps in one channel under different bindings both end with the channel released', { timeout: 30_000 }, async t => {
+  const { f, lines } = await startedFixture(t);
+  const first = f.message('101', '1000');
+  f.history.set('1000', [first]);
+  f.fail({ ...unavailable, id: '1000' });
+  const gapFailures = () => lines.filter(line => line.startsWith('live attachment recovery failed:')).length;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await f.gateway.recordLiveAttachmentGap(first, f.state.getBinding('1000'), attachmentFailure());
+  assert.equal(await flushUntil(() => gapFailures() === 1), true, lines.join('\n'));
+  // The channel is bound again while the first gap waits for its rerun, and the next gap is recorded under the new binding.
+  const { workspace } = f.state.getBinding('1000');
+  f.state.rebind({ channelId: '1000', guildId: 'guild', provider: 'codex', nativeId: '33333333-3333-3333-3333-333333333333', workspace },
+    { intakeCutoff: '100' });
+  const second = f.message('102', '1000');
+  f.history.set('1000', [first, second]);
+  await f.gateway.recordLiveAttachmentGap(second, f.state.getBinding('1000'), attachmentFailure());
+  assert.equal(await flushUntil(() => gapFailures() === 2), true, lines.join('\n'));
+  f.fail(null);
+  await runHandoff(t, f.gateway);
+  assert.equal(await flushUntil(() => !f.gateway.attachmentIntakeBlockedChannels.has('1000')), true, lines.join('\n'));
+  assert.ok(f.state.getMessage('102'));
 });
