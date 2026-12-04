@@ -52,17 +52,26 @@ function duplicateRows(db, { target }) {
 }
 
 // RELEASE of the outermost savepoint is the commit, and a commit refused as busy stays open after ROLLBACK TO.
-function rollBackRebuild(db) {
-  db.exec('ROLLBACK TO schema_index_rebuild');
+function rollBackRebuild(db, failure) {
   try {
-    db.exec('RELEASE schema_index_rebuild');
-  } catch {
-    db.exec('ROLLBACK');
+    db.exec('ROLLBACK TO schema_index_rebuild');
+    try {
+      db.exec('RELEASE schema_index_rebuild');
+    } catch {
+      db.exec('ROLLBACK');
+    }
+  } catch (error) {
+    // The savepoint is gone only when SQLite already rolled the whole transaction back, as it does on an I/O error.
+    if (error?.message === 'no such savepoint: schema_index_rebuild') return;
+    throw new Error(`${failure.message}; rolling the index rebuild back also failed: ${error.message}`, { cause: failure });
   }
 }
 
+const logRebuiltIndex = name => process.stderr.write(`discord-surface: rebuilt index ${name} because its stored definition did not match\n`);
+
 // An index is derived from its table, so a stored definition that differs is rebuilt rather than refused.
-function ensureSchemaIndex(db, name) {
+// Inside a caller's transaction the release is not a commit, so a caller passing `uncommitted` logs those names after its COMMIT.
+function ensureSchemaIndex(db, name, uncommitted = null) {
   const definition = INDEX_DEFINITIONS.find(candidate => candidate.name === name);
   const sql = definitionSql(definition);
   const stored = db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name=?").get(name);
@@ -73,17 +82,19 @@ function ensureSchemaIndex(db, name) {
     db.exec(sql);
     db.exec('RELEASE schema_index_rebuild');
   } catch (error) {
-    rollBackRebuild(db);
+    rollBackRebuild(db, error);
     if (definition.unique && error?.errcode === SQLITE_CONSTRAINT_UNIQUE) {
       throw new Error(`unique index ${name} cannot be built because existing rows repeat its key: ${duplicateRows(db, definition)}`);
     }
     throw error;
   }
-  if (stored) process.stderr.write(`discord-surface: rebuilt index ${name} because its stored definition did not match\n`);
+  if (!stored) return;
+  if (uncommitted) uncommitted.push(name);
+  else logRebuiltIndex(name);
 }
 
 function ensureSchemaIndexes(db) {
   for (const { name } of INDEX_DEFINITIONS) ensureSchemaIndex(db, name);
 }
 
-module.exports = { INDEX_DEFINITIONS, ensureSchemaIndex, ensureSchemaIndexes };
+module.exports = { INDEX_DEFINITIONS, ensureSchemaIndex, ensureSchemaIndexes, logRebuiltIndex };
