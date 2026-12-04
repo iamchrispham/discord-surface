@@ -1,6 +1,6 @@
 'use strict';
 
-const { failedDeliveryLookupState } = require('./recovery-fetch');
+const { caughtError, failedDeliveryLookupState } = require('./recovery-fetch');
 
 function createOutboundDeliveryHandlers({ bindingIdentityMatches, classifyRecoveryFailure, isRetryableFetchBoundary, recoveryFetch, assertPublicThread, storedChannelMatches, readDirectPostFileSnapshot, classifyReplyError, waitForAcknowledgment }) {
   return {
@@ -30,7 +30,7 @@ function createOutboundDeliveryHandlers({ bindingIdentityMatches, classifyRecove
       assertPublicThread(channel, binding, stored.deliveryChannelId, this.client.user);
     }
     catch (error) {
-      const deliveryError = error instanceof Error ? error : new Error(String(error));
+      const deliveryError = caughtError(error);
       this.markThreadDeliveryUnavailable(stored, error);
       deliveryError.outcome = 'not_sent';
       throw deliveryError;
@@ -69,12 +69,10 @@ function createOutboundDeliveryHandlers({ bindingIdentityMatches, classifyRecove
     } catch (error) {
       const definitiveThreadRejection = isThreadDelivery &&
         ([403, 404].includes(Number(error?.status)) || error?.code === 50013);
-      if (definitiveThreadRejection) {
-        const deliveryError = error instanceof Error ? error : new Error(String(error));
-        this.markThreadDeliveryUnavailable(message, deliveryError);
-      }
-      if (!error.outcome) error.outcome = classifyReplyError(error);
-      throw error;
+      if (definitiveThreadRejection) this.markThreadDeliveryUnavailable(message, error);
+      const sendError = caughtError(error);
+      if (!sendError.outcome) sendError.outcome = classifyReplyError(error);
+      throw sendError;
     }
   },
     prepareReply(messageId, signal) {

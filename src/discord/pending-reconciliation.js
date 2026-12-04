@@ -1,6 +1,7 @@
 'use strict';
 
 const { guardListener, scheduleMicrotask } = require('../scheduled-callback');
+const { caughtError } = require('./recovery-fetch');
 
 function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STATES, CODEX_VALIDATION_KINDS, recoveryKind, waitForRecoveryOperation, startReconciliationLookup, recoveryFetch, attachReconciliationWaiter, storeReconciliationSnapshot, hasReconciliationLookup, assertPublicThread, storedChannelMatches, conductorMarkerMatchesTopic, DISPATCH_OUTCOMES }) {
   return {
@@ -67,7 +68,7 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
               messageIds
             });
             return pass().catch(error => {
-              this.logger(`Discord reply reconciliation retry failed: ${error.message}`);
+              this.logger(`Discord reply reconciliation retry failed: ${caughtError(error).message}`);
               this.recoveryHandoff.retry(`reply reconciliation ${messageIds.join(' ')}`, pass);
             });
           };
@@ -99,7 +100,7 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
               retry(blockedRetryMessageIds);
             });
           const recoverBlocked = () => recoverBlockedPass().catch(error => {
-            this.logger(`Discord accepted custody recovery retry failed: ${error.message}`);
+            this.logger(`Discord accepted custody recovery retry failed: ${caughtError(error).message}`);
             this.recoveryHandoff.retry(`accepted custody recovery ${[...retryThreadIds].join(' ')} / ${blockedRetryMessageIds.join(' ')}`,
               recoverBlockedPass);
           });
@@ -164,7 +165,7 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
           if (admitted && typeof admitted.catch === 'function') admitted.catch(() => {});
         } catch (error) {
           if (recoveryKind(error) === CODEX_VALIDATION_KINDS.STOPPED) break;
-          this.state.markObservationUnavailable(message.id, error);
+          this.state.markObservationUnavailable(message.id, caughtError(error));
         }
       }
       // F14 phase 2: the existing bounded channel fetch / reply reconciliation.
@@ -263,7 +264,7 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
             queueReconciliationRetry([message.id, ...deferredRetryMessageIds]);
           }
           this.markThreadDeliveryUnavailable(message, error);
-          this.state.markObservationUnavailable(message.id, error);
+          this.state.markObservationUnavailable(message.id, caughtError(error));
           continue;
         }
         if (!channel) {
@@ -371,7 +372,7 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
             }
           }
           blockedOwners.add(key);
-          this.state.markObservationUnavailable(message.id, error);
+          this.state.markObservationUnavailable(message.id, caughtError(error));
           continue;
         }
       }

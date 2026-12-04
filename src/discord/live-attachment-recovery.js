@@ -1,4 +1,5 @@
 const { scheduleImmediate } = require('../scheduled-callback');
+const { caughtError } = require('./recovery-fetch');
 
 function createLiveAttachmentRecoveryHandlers({ BindingError, recoveryKind, bindingIdentityMatches, AGENT_ATTACHMENT_RECOVERY_KINDS, CODEX_VALIDATION_KINDS, READINESS, THREAD_STATES }) {
   return {
@@ -35,7 +36,7 @@ function createLiveAttachmentRecoveryHandlers({ BindingError, recoveryKind, bind
         this.releaseRecoveredAttachmentIntake(channelId);
         return retry;
       } catch (error) {
-        this.logger(`live attachment retry failed: ${error.message}`);
+        this.logger(`live attachment retry failed: ${caughtError(error).message}`);
         await this.recordLiveAttachmentGap(pending.message, pending.binding, error);
         return { attempted: false };
       }
@@ -84,14 +85,15 @@ function createLiveAttachmentRecoveryHandlers({ BindingError, recoveryKind, bind
         this.state.setIntakeBaseline(binding.channelId, verifiedEmptyCursor,
           'live attachment gap recovery cursor', binding);
       } catch (baselineError) {
-        this.logger(`live attachment gap baseline failed: ${baselineError.message}`);
+        this.logger(`live attachment gap baseline failed: ${caughtError(baselineError).message}`);
       }
     }
     const gapFrom = childDelivery
       ? enrollment.recoveredThroughId || enrollment.lastSeenId || null
       : watermark?.recovered_through_id || watermark?.last_seen_id ||
         verifiedEmptyCursor;
-    const detail = `live attachment intake failed for ${message?.id || 'unknown message'}: ${String(error?.message || error).slice(0, 900)}`;
+    const failure = caughtError(error);
+    const detail = `live attachment intake failed for ${message?.id || 'unknown message'}: ${String(failure.message || failure).slice(0, 900)}`;
     const boundary = childDelivery
       ? this.markThreadBoundary(intakeChannelId, THREAD_STATES.GAP, detail, gapFrom, message?.id || null, binding)
       : await this.recordBoundary(binding, null, 'gap', detail, gapFrom, message?.id || null, signal);
@@ -115,7 +117,7 @@ function createLiveAttachmentRecoveryHandlers({ BindingError, recoveryKind, bind
           } catch (recoveryError) {
             // A coverage refusal would repeat on every retry. Any other failure goes back to the hand-off.
             if (!(recoveryError instanceof BindingError)) throw recoveryError;
-            this.logger(`live attachment gap baseline refused: ${recoveryError.message}`);
+            this.logger(`live attachment gap baseline refused: ${caughtError(recoveryError).message}`);
             return;
           }
           if (!baseline) return;
@@ -156,7 +158,7 @@ function createLiveAttachmentRecoveryHandlers({ BindingError, recoveryKind, bind
       // A gap under a later binding gets its own retry: the earlier binding's rerun clears nothing it does not own.
       const key = `live attachment gap ${intakeChannelId} ${binding.nativeId}:${binding.generation}`;
       this.recoveryHandoff.attempt(key, recoverGap)?.catch(recoveryError => {
-        this.logger(`live attachment recovery failed: ${recoveryError.message}`);
+        this.logger(`live attachment recovery failed: ${caughtError(recoveryError).message}`);
         this.recoveryHandoff.retry(key, recoverGap);
       });
     }, this.logger);
@@ -178,7 +180,7 @@ function createLiveAttachmentRecoveryHandlers({ BindingError, recoveryKind, bind
           this.attachmentIntakeRetryMessages.delete(blockedChannelId);
         } else {
           void this.retryPendingLiveAttachment(blockedChannelId).catch(error => {
-            this.logger(`live attachment retry scheduling failed: ${error.message}`);
+            this.logger(`live attachment retry scheduling failed: ${caughtError(error).message}`);
             this.recoveryHandoff.retry(`live attachment release ${blockedChannelId}`,
               () => this.releaseRecoveredAttachmentIntake(blockedChannelId));
           });
