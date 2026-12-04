@@ -2,6 +2,17 @@
 
 const { caughtError, failedDeliveryLookupState } = require('./recovery-fetch');
 
+// Fails before any send, so a converted value is not sent; an Error keeps the outcome the reply path gives it.
+async function fetchReplyChannel(client, channelId) {
+  try {
+    return await client.channels?.fetch?.(channelId);
+  } catch (error) {
+    const fetchError = caughtError(error);
+    if (fetchError !== error) fetchError.outcome = 'not_sent';
+    throw fetchError;
+  }
+}
+
 function createOutboundDeliveryHandlers({ bindingIdentityMatches, classifyRecoveryFailure, isRetryableFetchBoundary, recoveryFetch, assertPublicThread, storedChannelMatches, readDirectPostFileSnapshot, classifyReplyError, waitForAcknowledgment }) {
   return {
     markThreadDeliveryUnavailable(message, error) {
@@ -44,7 +55,7 @@ function createOutboundDeliveryHandlers({ bindingIdentityMatches, classifyRecove
     this.state.assertMessageCurrent(reply.id, 'reply-send');
     if (typeof reply.replyText !== 'string' || reply.replyText.length > 2000) throw new Error('Discord reply must be at most 2000 characters per message');
     if (typeof reply.replyNonce !== 'string' || reply.replyNonce.length > 25) throw new Error('Discord reply nonce must be at most 25 characters');
-    const channel = message.channel || await this.client.channels?.fetch?.(message.deliveryChannelId || message.channelId);
+    const channel = message.channel || await fetchReplyChannel(this.client, message.deliveryChannelId || message.channelId);
     if (!channel?.send) throw new Error('Discord reply channel is unavailable');
     // F12: an explicit guild/channel mismatch on the resolved destination is a
     // definitive not-sent outcome. Nothing is sent and the saved reply keeps its
