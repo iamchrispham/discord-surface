@@ -23,6 +23,19 @@ function testFiles(root, directory = 'test') {
   });
 }
 
+function withNodeOptions(value, action) {
+  const saved = process.env.NODE_OPTIONS;
+  if (value === undefined) delete process.env.NODE_OPTIONS; else process.env.NODE_OPTIONS = value;
+  try {
+    return action();
+  } finally {
+    if (saved === undefined) delete process.env.NODE_OPTIONS; else process.env.NODE_OPTIONS = saved;
+  }
+}
+
+// The runner also refuses a selection option in the caller's NODE_OPTIONS, so its file check is asked with none set.
+const runnerRefusal = (suites, root) => withNodeOptions(undefined, () => selectionRefusal(suites, root));
+
 function registrationProblems(root, excluded) {
   const registered = new Set(JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).scripts.test.split(/\s+/));
   const files = testFiles(root);
@@ -75,17 +88,37 @@ test('the registration check accepts exactly the test files the runner runs, and
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-surface-registration-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.mkdirSync(path.join(root, 'test'));
-  const accepted = [];
-  for (const extension of ['js', 'cjs', 'mjs', 'ts', 'cts', 'mts']) {
-    const file = `test/zz.test.${extension}`;
-    fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ scripts: { test: `node scripts/test-gate.js ${file}` } }));
-    fs.writeFileSync(path.join(root, file), '');
-    const runnerRefusal = selectionRefusal([file], root);
-    assert.deepEqual(registrationProblems(root, new Map()), runnerRefusal ? [runnerRefusal] : [], file);
-    if (!runnerRefusal) accepted.push(extension);
-    fs.rmSync(path.join(root, file));
+  for (const callerOptions of [undefined, '--test-name-pattern=x', '--max-old-space-size=4096']) {
+    const accepted = [];
+    withNodeOptions(callerOptions, () => {
+      for (const extension of ['js', 'cjs', 'mjs', 'ts', 'cts', 'mts']) {
+        const file = `test/zz.test.${extension}`;
+        fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ scripts: { test: `node scripts/test-gate.js ${file}` } }));
+        fs.writeFileSync(path.join(root, file), '');
+        const refusal = runnerRefusal([file], root);
+        assert.deepEqual(registrationProblems(root, new Map()), refusal ? [refusal] : [], `${file} with NODE_OPTIONS ${callerOptions}`);
+        if (!refusal) accepted.push(extension);
+        fs.rmSync(path.join(root, file));
+      }
+    });
+    assert.deepEqual(accepted, ['js', 'cjs'], `NODE_OPTIONS ${callerOptions}`);
   }
-  assert.deepEqual(accepted, ['js', 'cjs']);
+});
+
+test('the runner accepts only the complete registered list, nested paths and names without .test. included', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-surface-registration-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'test', 'nested'), { recursive: true });
+  const registered = ['test/zz.test.js', 'test/nested/deep.test.cjs', 'test/scenario.cjs'];
+  fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ scripts: { test: `node scripts/test-gate.js ${registered.join(' ')}` } }));
+  for (const file of registered) fs.writeFileSync(path.join(root, file), '');
+  assert.deepEqual(registrationProblems(root, new Map()), []);
+  for (const file of registered) assert.equal(unrunnableTestFile(file), null, file);
+  assert.equal(runnerRefusal(registered, root), null);
+  const shorterLists = [...registered.map(file => [file]), ...registered.map(file => registered.filter(other => other !== file))];
+  for (const suites of shorterLists) {
+    assert.equal(runnerRefusal(suites, root), 'test gate requires the complete registered suite list without selection options', suites.join(' '));
+  }
 });
 
 test('a runnable test written as ./test/... or as an absolute path is told how to write it', () => {
