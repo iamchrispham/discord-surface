@@ -291,9 +291,11 @@ python3 -I scripts/full-gate/supervisor.py -- npm run package-smoke
 Unset `NODE_OPTIONS` and configure the host's admission command and time allowances as described
 in [INSTALL.md](INSTALL.md#build-and-inspect-the-package). The test entry builds, typechecks,
 and runs the explicitly registered files serially. New suites must be added to `scripts.test` in
-`package.json`. A test file left out on purpose goes in the exclusion list in
-`test/test-registration.test.js` with its reason, and that test fails on any `test/**/*.test.*`
-file that is in neither list.
+`package.json`, and the runner runs only `.js` and `.cjs` files under `test/`. A test file left
+out on purpose goes in the exclusion list in `test/test-registration.test.js` with its reason.
+That test fails on any `.test.js` or `.test.cjs` file under `test/` that is in neither list, and
+on any `.test.mjs`, `.test.ts`, `.test.cts` or `.test.mts` file there that is not excluded, since
+the runner cannot run it.
 
 Exit 98 with one `APERTURE-GATE-INDETERMINATE` line means no verdict, and the line's reason
 says what to do. Exit 98 without the line also means no verdict, with the reason unknown. It is
