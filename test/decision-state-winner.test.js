@@ -17,6 +17,7 @@ const {
   UnresolvedWorkError,
   SurfaceState
 } = require('../src/state');
+const { raisedInTransaction } = require('../src/state/errors');
 const { NATIVE_ID, fixture, closeFixture, presentation, click, decisionInteraction, decisionJson, presented, materializedWinner, canonicalRoute } = require('./decision-state-fixture');
 
 test('click admission is authenticated, duplicate-safe, and continuation-preserving', () => {
@@ -83,7 +84,8 @@ test('claim-only winner remains pending until the materialized saved winner arri
     assert.equal(native.reason, 'native-return-requires-materialized-winner');
     assert.equal(state.listReceipts().filter(row => row.kind === DECISION_RECEIPT_KINDS.NATIVE_RETURN).length, 0);
     assert.equal(state.getMessage('interaction-1'), null);
-    assert.throws(() => state.unbind('channel'), error => error instanceof UnresolvedWorkError && /cannot unbind while work is unresolved/.test(error.message));
+    assert.throws(() => state.unbind('channel'), error => error instanceof UnresolvedWorkError && /cannot unbind while work is unresolved/.test(error.message) &&
+      !raisedInTransaction(error));
 
     const materialized = state.importDecisionWinner('interaction-1', materializedWinner({
       source: DECISION_WINNER_SOURCES.HISTORY,

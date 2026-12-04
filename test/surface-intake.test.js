@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const { SurfaceState, StateCorruptError, StaleGenerationError, UnresolvedWorkError, MESSAGE_STATES, READINESS } = require('../src/state');
+const { raisedInTransaction } = require('../src/state/errors');
 const { CodexProvider, claudeEvent, codexPrompt } = require('../src/native');
 const { createSurfaceConsumer } = require('../src/discord');
 const { recordNativeAcknowledgment } = require('../src/acknowledgment');
@@ -336,7 +337,7 @@ test('simulated: rebind is blocked by in-flight work and stale reply is rejected
   state.acceptDiscordMessage({ id: '123', guildId: 'guild-1', channelId: 'channel-codex', authorId: 'operator-1', isBot: false, content: 'x' });
   state.claimDispatch('123');
   assert.throws(() => state.rebind({ channelId: 'channel-codex', guildId: 'guild-1', provider: 'codex', nativeId: CLAUDE_ID, workspace: dir }),
-    error => error instanceof UnresolvedWorkError && /cannot rebind while work drains/.test(error.message));
+    error => error instanceof UnresolvedWorkError && /cannot rebind while work drains/.test(error.message) && !raisedInTransaction(error));
   state.markSubmitted('123');
   state.recordNativeReply({ provider: 'codex', messageId: '123', nativeId: CODEX_ID, generation: 1, text: 'done' });
   state.beginReply('123');
@@ -355,7 +356,7 @@ test('simulated: rebind rechecks unresolved custody inside the generation transa
   state.hasUnresolved = () => checks++ > 0;
   assert.throws(() => state.rebind({
     channelId: 'rebind-transaction-guard', guildId: 'guild-1', provider: 'codex', nativeId: CLAUDE_ID, workspace: dir
-  }), error => error instanceof UnresolvedWorkError && /cannot rebind while work drains/.test(error.message));
+  }), error => error instanceof UnresolvedWorkError && /cannot rebind while work drains/.test(error.message) && raisedInTransaction(error));
   assert.equal(checks, 2);
   assert.equal(state.getBinding('rebind-transaction-guard').generation, 1);
 });
