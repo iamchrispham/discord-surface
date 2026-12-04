@@ -139,16 +139,16 @@ function createSchemaCreation({ SCHEMA_VERSION }) {
         updated_at TEXT NOT NULL
       );
     `);
-    this.ensureThreadEnrollmentSchema();
+    this.ensureThreadEnrollmentSchema(null);
     this.ensureNativeReplyFileSchema();
-    this.ensureDirectPostIndexes();
+    this.ensureDirectPostIndexes(null);
   },
 
     tableColumns(table) {
     return new Map(this.db.prepare(`PRAGMA table_info(${table})`).all().map(row => [row.name, row]));
   },
 
-    ensureThreadEnrollmentSchema(uncommitted = null) {
+    ensureThreadEnrollmentSchema(uncommitted) {
     const messages = this.tableColumns('messages');
     if (!messages.has('delivery_channel_id')) this.db.exec('ALTER TABLE messages ADD COLUMN delivery_channel_id TEXT');
     this.db.exec(`
@@ -180,8 +180,8 @@ function createSchemaCreation({ SCHEMA_VERSION }) {
   },
 
     // Every writable open ends here, so this checks every schema index, not only the receipt ones.
-    ensureDirectPostIndexes() {
-    ensureSchemaIndexes(this.db);
+    ensureDirectPostIndexes(uncommitted) {
+    ensureSchemaIndexes(this.db, uncommitted);
   }
   };
 }
