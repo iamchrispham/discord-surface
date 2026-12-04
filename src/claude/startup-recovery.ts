@@ -168,13 +168,19 @@ function describeWait(elapsedMs: number): string {
 }
 
 export async function waitForIncumbentVacancy(options: StartupRecoveryOptions, pin: IncumbentPin): Promise<void> {
+  // Counts sleep on macOS (mach_continuous_time) but not on Linux (CLOCK_MONOTONIC); a set wall clock cannot skew it.
   const now = (): number => options.scheduler?.now?.() ?? performance.now();
+  // A later EPIPE ends the process, rightly: stderr's reader is the session this listener serves, and a waiter holds no lock or socket.
   const log = (message: string): void => { try { options.logger?.(message); } catch {} };
   const incumbent = `the earlier listener (pid ${pin.lockOwner.owner.pid})`;
   const startedAt = now();
   let nextLogAt = INCUMBENT_WAIT_LOG_INTERVAL_MS;
-  log(`Claude channel is waiting for ${incumbent} to stop before it attaches`);
+  let announced = false;
   const recheckLater = async (): Promise<void> => {
+    if (!announced) {
+      announced = true;
+      log(`Claude channel is waiting for ${incumbent} to stop before it attaches`);
+    }
     const elapsed = now() - startedAt;
     if (elapsed >= nextLogAt) {
       log(`Claude channel has waited ${describeWait(elapsed)} for ${incumbent} to stop`);

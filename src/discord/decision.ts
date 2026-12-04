@@ -290,6 +290,8 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
         selected: current.selectedKey,
         provenance: `discord:${current.interactionId}`
       }, { signal, environment: route.replay.environment });
+      // A canonical run that failed answers nothing, so the click stays pending for the hand-off to run it again.
+      if (settle.status === CANONICAL_RUN_STATUSES.UNKNOWN) throw settle.error ?? new Error('canonical settle failed');
       if (settle.status !== CANONICAL_RUN_STATUSES.COMPLETE || settle.payload?.ok !== true) return current.canonical;
       const winner = canonicalWinner(settle.payload);
       const reference = canonicalReference(settle.payload.canonical_reference, presentation.qid, presentation.questionGeneration);
@@ -310,6 +312,7 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
       qid: presentation.qid,
       generation: presentation.questionGeneration
     }, { signal, environment: route.replay.environment });
+    if (read.status === CANONICAL_RUN_STATUSES.UNKNOWN) throw read.error ?? new Error('canonical read failed');
     if (read.status !== CANONICAL_RUN_STATUSES.COMPLETE || read.payload?.ok !== true) return current.canonical;
     const winner = validatedRead(read.payload, presentation);
     if (!winner) return null;
@@ -361,13 +364,8 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
     const presentation = state.getDecisionPresentation(click.presentationId);
     if (!presentation) return invalidResult(DECISION_REASONS.UNKNOWN_PRESENTATION);
     let current = state.getDecisionClick(click.interactionId) || click;
-    let canonical: DecisionCanonicalResult | null = null;
-    try {
-      canonical = await settleAndRead(current, presentation, signal);
-      current = state.getDecisionClick(click.interactionId) || current;
-    } catch {
-      return { handled: true, accepted: true, click: current, canonical: current.canonical, message: safeMessage(state, click.interactionId) };
-    }
+    const canonical = await settleAndRead(current, presentation, signal);
+    current = state.getDecisionClick(click.interactionId) || current;
     if (!canonical && !current.canonical) return { ...invalidResult(DECISION_REASONS.CANONICAL_RESULT_CONFLICT), click: current };
     if (current.canonical?.source === DECISION_WINNER_SOURCES.CLAIM && !current.canonical.materialized) {
       return { handled: true, accepted: true, click: current, canonical: current.canonical, message: null };
@@ -434,6 +432,8 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
   async function recover(signal?: AbortSignal, channelIds: Set<string> | null = null): Promise<DecisionClick[]> {
     const pending = state.listDecisionPendingWork().filter(click => !channelIds || channelIds.has(click.channelId));
     const remaining: DecisionClick[] = [];
+    let failed = false;
+    let failure: unknown;
     for (const pendingClick of pending) {
       if (signal?.aborted) { remaining.push(pendingClick); continue; }
       if (!bindingInput(state.getBinding(pendingClick.channelId))) {
@@ -447,10 +447,16 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
         if (result.click && state.listDecisionPendingWork().some(click => click.interactionId === pendingClick.interactionId)) {
           remaining.push(result.click);
         }
-      } catch {
+      } catch (error) {
         remaining.push(pendingClick);
+        if (!signal?.aborted && !failed) {
+          failed = true;
+          failure = error;
+        }
       }
     }
+    // The saved click stays pending, so the caller's hand-off runs the recovery again once every other click had its turn.
+    if (failed) throw failure;
     return remaining;
   }
 
