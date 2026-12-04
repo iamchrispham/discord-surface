@@ -63,7 +63,8 @@ interface ThreadGateway {
   fetchHistoryInjected: boolean;
   isCurrentLifecycle(epoch: number): boolean;
   isCurrentBinding(binding: ThreadBinding): boolean;
-  recoverTransport?: (reason: string, epoch: number, channelIds: Set<string>, recoveryDeadline?: number | null) => Promise<unknown>;
+  recoverTransport?: (reason: string, epoch: number, channelIds: Set<string>, recoveryDeadline?: number | null) => Promise<{ error?: unknown }>;
+  handOffFailedRecovery(reason: string, epoch: number, channelIds: Set<string>): void;
   fetchHistory(channel: ThreadChannel, options: { limit: number; after?: string; signal: AbortSignal }): Promise<unknown>;
   historyMessages(value: unknown): HistoryMessage[];
   normalizeFetchedMessage(message: HistoryMessage, channel: ThreadChannel): unknown;
@@ -131,6 +132,12 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
   let ownedEnrollment = enrollment;
   const current = () => !signal.aborted && gateway.isCurrentLifecycle(epoch) && gateway.isCurrentBinding(binding);
   const stale = () => Object.assign(new Error('Thread enrollment changed during recovery'), { recoveryKind: 'stale' });
+  const threadIds = new Set([enrollment.threadId]);
+  // A retry pass that fails or rejects leaves the thread held, so it goes to the hand-off.
+  const handOffFailure = (retry: Promise<{ error?: unknown }>) => {
+    const handOff = () => gateway.handOffFailedRecovery('thread recovery', epoch, threadIds);
+    void retry.then(recovery => { if (recovery?.error) handOff(); }, handOff);
+  };
   const boundary = (
     state: ThreadState,
     detail: string,
@@ -311,11 +318,7 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
           if (!pending) return false;
         }
         if (retryableHold && gateway.recoverTransport) {
-          void gateway.recoverTransport(
-            'thread history recovery deadline retry',
-            epoch,
-            new Set([enrollment.threadId])
-          ).catch(() => {});
+          handOffFailure(gateway.recoverTransport('thread history recovery deadline retry', epoch, threadIds));
         }
         return false;
       }
@@ -326,7 +329,7 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
           isPreAdoptionRetryableThread(currentEnrollment)
         );
         if (retryable && gateway.recoverTransport) {
-          void gateway.recoverTransport('thread boundary retry', epoch, new Set([enrollment.threadId]), deadline).catch(() => {});
+          handOffFailure(gateway.recoverTransport('thread boundary retry', epoch, threadIds, deadline));
         }
         return false;
       }

@@ -768,6 +768,7 @@ class DiscordGateway {
         if (result.ready) await this.reconcilePending();
         else await this.reconcilePending(undefined, { allowPaused: true, readyOnly: true });
         if (!this.stopping && connectionEpoch === this.connectionEpoch) this.onReady?.();
+        if (result.error) this.handOffFailedRecovery('reconnect', lifecycleEpoch);
       }
       return result;
     })().catch(error => {
@@ -941,6 +942,7 @@ class DiscordGateway {
           for (const channelId of recoverableChannels) {
             const channelIds = new Set([channelId]);
             const recovery = await this.recoverTransport('ordinary-handoff', this.lifecycleEpoch, channelIds);
+            if (recovery.error) this.handOffFailedRecovery('ordinary-handoff', this.lifecycleEpoch, channelIds);
             if (recovery.ready) await this.reconcilePending(undefined, { channelIds });
             else if (this.ready) await this.reconcilePending(undefined, { readyOnly: true, channelIds });
           }
@@ -1636,6 +1638,8 @@ class DiscordGateway {
   }
 
   recoverTransport(reason, ...args) { return transportRecovery.recoverTransport.apply(this, arguments); }
+
+  handOffFailedRecovery(reason, ...args) { return transportRecovery.handOffFailedRecovery.apply(this, arguments); }
 
   async reconcilePending(before = undefined, {
     allowPaused = false,

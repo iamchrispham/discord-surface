@@ -33,6 +33,7 @@ function createRuntimeLifecycle({ openState, pathsFor, SurfaceState, resolveCour
             wakeRequested = true;
             continue;
           }
+          if (recovery?.error) currentGateway.handOffFailedRecovery('ordinary-bind', currentGateway.lifecycleEpoch);
           if (!isStopping?.()) {
             if (isReady?.() && isTransportReady?.()) {
               if (recovery?.ready) await currentGateway.reconcilePending();

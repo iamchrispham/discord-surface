@@ -468,3 +468,155 @@ test('a readiness retry whose pass fails on a held write lock runs again and tak
   const intaken = await until(() => Boolean(f.state.getMessage('101')), 10_000);
   assert.deepEqual({ intaken, passes: passes.count }, { intaken: true, passes: 3 }, lines.join('\n'));
 });
+
+const unavailable = { kind: 'history', status: 503 };
+const heldBy503 = boundary => boundary?.detail?.startsWith('Discord HTTP 503') === true;
+
+function acceptThreadMessage(f) {
+  const message = f.message('102', '2000');
+  f.history.set('2000', [message]);
+  assert.equal(f.state.acceptDiscordMessage({ ...message, authorId: 'operator', isBot: false }).accepted, true);
+}
+
+test('a thread recovery retry whose history read gets a 503 runs again and dispatches the held message', { timeout: 30_000 }, async t => {
+  const { recoverThread } = require('../src/discord/thread-enrollment');
+  const { waitForRecoveryOperation } = require('../src/discord');
+  const { f, lines } = await startedFixture(t);
+  acceptThreadMessage(f);
+  // A pass that reached its deadline before the thread lookup leaves the thread held for a retry pass.
+  f.state.markThreadBoundary('2000', 'unavailable', 'Discord recovery deadline: prior pass expired', null, null, f.state.getBinding('1000'));
+  f.fail({ ...unavailable, id: '2000' });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await recoverThread(f.gateway, f.boundary('2000'), new AbortController().signal, f.gateway.lifecycleEpoch,
+    waitForRecoveryOperation, false, Date.now() - 1);
+  assert.equal(await flushUntil(() => heldBy503(f.boundary('2000'))), true, lines.join('\n'));
+  f.fail(null);
+  await runHandoff(t, f.gateway);
+  assert.deepEqual(f.dispatched.map(message => message.id), ['102'], lines.join('\n'));
+});
+
+test('a reconnect recovery whose history read gets a 503 runs again and takes in the message sent during the disconnect', { timeout: 30_000 }, async t => {
+  const { f, lines } = await startedFixture(t);
+  f.gateway.boundDisconnect(null, 1006);
+  f.history.set('1000', [f.message('101', '1000')]);
+  f.fail({ ...unavailable, id: '1000' });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await f.gateway.boundResume();
+  f.fail(null);
+  assert.equal(heldBy503(f.boundary('1000')), true);
+  await runHandoff(t, f.gateway);
+  assert.deepEqual(f.dispatched.map(message => message.id), ['101'], lines.join('\n'));
+});
+
+test('a startup whose history read gets a 503 runs the read again and dispatches the message', { timeout: 30_000 }, async t => {
+  const { fixture } = require('./helpers/intake-recovery-fixture');
+  const f = fixture(t);
+  const lines = [];
+  f.gateway.logger = line => lines.push(line);
+  f.enableDelivery();
+  f.history.set('1000', [f.message('101', '1000')]);
+  f.fail({ ...unavailable, id: '1000' });
+  await f.gateway.start(f.secret);
+  f.fail(null);
+  assert.equal(heldBy503(f.boundary('1000')), true);
+  assert.equal(await until(() => f.dispatched.length > 0, 10_000), true, lines.join('\n'));
+  assert.deepEqual(f.dispatched.map(message => message.id), ['101']);
+});
+
+test('an ordinary binding wake whose history read gets a 503 runs again and dispatches the message', { timeout: 30_000 }, async t => {
+  const { createBindingWakeController } = require('../src/cli');
+  const { f, lines } = await startedFixture(t);
+  f.history.set('1000', [f.message('101', '1000')]);
+  f.state.markIntakeBoundary('1000', 'pending', 'wake probe', null, null, f.state.getBinding('1000'));
+  f.fail({ ...unavailable, id: '1000' });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const wake = createBindingWakeController({
+    getGateway: () => f.gateway,
+    isReady: () => f.gateway.ready,
+    isTransportReady: () => f.gateway.transportReady,
+    isStopping: () => f.gateway.stopping
+  });
+  wake.request();
+  await wake.wait();
+  f.fail(null);
+  assert.equal(heldBy503(f.boundary('1000')), true);
+  await runHandoff(t, f.gateway);
+  assert.deepEqual(f.dispatched.map(message => message.id), ['101'], lines.join('\n'));
+});
+
+test('a thread message held behind a custody recovery whose read gets a 503 is recovered by the hand-off and dispatched', { timeout: 30_000 }, async t => {
+  const { f, lines } = await startedFixture(t);
+  acceptThreadMessage(f);
+  // The thread lookup outlives the pass deadline, and its late answer queues the message for a custody retry.
+  let answerLookup = null;
+  const fetchChannel = f.gateway.client.channels.fetch;
+  f.gateway.client.channels.fetch = function (id) {
+    if (id === '2000' && !answerLookup) return new Promise(resolve => { answerLookup = () => resolve(f.channels.get(id)); });
+    return fetchChannel.call(this, id);
+  };
+  f.gateway.recoveryTimeoutMs = 50;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const pass = f.gateway.reconcilePending();
+  await flush();
+  t.mock.timers.tick(50);
+  await pass;
+  f.fail({ ...unavailable, id: '2000' });
+  answerLookup();
+  assert.equal(await flushUntil(() => heldBy503(f.boundary('2000'))), true, lines.join('\n'));
+  assert.equal(await flushUntil(() => f.gateway.recoveryHandoff.keys().length > 0), true, lines.join('\n'));
+  f.fail(null);
+  assert.equal(f.dispatched.length, 0);
+  await runHandoff(t, f.gateway);
+  assert.equal(await flushUntil(() => f.dispatched.length > 0), true, lines.join('\n'));
+  assert.deepEqual(f.dispatched.map(message => message.id), ['102']);
+});
+
+test('a recovery pass a disconnect stops reports no error and queues nothing, even over a route a 503 left held', { timeout: 30_000 }, async t => {
+  const { f } = await startedFixture(t);
+  f.history.set('1000', [f.message('101', '1000')]);
+  f.fail({ ...unavailable, id: '1000' });
+  assert.equal((await f.gateway.recoverTransport('probe', f.gateway.lifecycleEpoch, ['1000'])).error?.message.startsWith('Discord HTTP 503'), true);
+  f.fail(null);
+  const handedOff = [];
+  f.gateway.handOffFailedRecovery = (...args) => handedOff.push(args);
+  // The reconnect pass's channel lookup is still waiting when the connection drops again.
+  let lookupStarted = false;
+  const fetchChannel = f.gateway.client.channels.fetch;
+  f.gateway.client.channels.fetch = function (id) {
+    if (id !== '1000') return fetchChannel.call(this, id);
+    lookupStarted = true;
+    return new Promise(() => {});
+  };
+  f.gateway.boundDisconnect(null, 1006);
+  const resumed = f.gateway.boundResume();
+  assert.equal(await flushUntil(() => lookupStarted), true);
+  f.gateway.boundDisconnect(null, 1006);
+  assert.deepEqual(await resumed, { ready: false, state: 'stopped' });
+  assert.deepEqual(await f.gateway.recoverTransport('probe', f.gateway.lifecycleEpoch - 1, ['1000']), { ready: false, state: 'stopped' });
+  assert.deepEqual({ handedOff, queued: f.gateway.recoveryHandoff.keys() }, { handedOff: [], queued: [] });
+});
+
+test('a child thread held by a 503 does not hold up a catch-up of its parent channel', { timeout: 30_000 }, async t => {
+  const { f, lines } = await startedFixture(t);
+  const message = f.message('101', '1000');
+  f.history.set('1000', [message]);
+  f.state.markThreadBoundary('2000', 'unavailable', 'Discord HTTP 503 during recovery: fetch failed', null, null, f.state.getBinding('1000'));
+  f.fail({ ...unavailable, id: '2000' });
+  await f.gateway.catchUpLiveIntake(message);
+  assert.deepEqual(f.dispatched.map(dispatched => dispatched.id), ['101'], lines.join('\n'));
+});
+
+test('a rerun that comes after the held work was already recovered dispatches nothing twice', { timeout: 30_000 }, async t => {
+  const { f, lines } = await startedFixture(t);
+  f.gateway.boundDisconnect(null, 1006);
+  f.history.set('1000', [f.message('101', '1000')]);
+  f.fail({ ...unavailable, id: '1000' });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await f.gateway.boundResume();
+  f.fail(null);
+  await f.gateway.recoverTransport('probe', f.gateway.lifecycleEpoch, ['1000']);
+  await f.gateway.reconcilePending(undefined, { readyOnly: true });
+  assert.deepEqual(f.dispatched.map(message => message.id), ['101']);
+  await runHandoff(t, f.gateway);
+  assert.deepEqual(f.dispatched.map(message => message.id), ['101'], lines.join('\n'));
+});

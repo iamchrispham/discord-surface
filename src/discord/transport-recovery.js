@@ -1,7 +1,26 @@
 'use strict';
 
+const { isRetryableFetchBoundary } = require('./recovery-fetch');
+
 function createTransportRecoveryHandlers({ READINESS, THREAD_STATES, RECOVERY_POLICIES, recoveryKind, createTransportRecoveryWaiter, RECOVERY_WAITER_DEADLINE_GRACE_MS }) {
   return {
+  // A failed pass resolves with an error instead of rejecting, so its caller hands it here. The hand-off runs the pass
+  // again until one reports no error, then reconciles what it recovered.
+  handOffFailedRecovery(reason, lifecycleEpoch, channelIds = null) {
+    const scope = channelIds === null ? null : [...channelIds];
+    const rerun = async () => {
+      // While transport is down, the reconnect pass owns the work and hands off its own failure.
+      if (this.stopping || !this.transportReady || !this.isCurrentLifecycle(lifecycleEpoch)) return;
+      const recovery = await this.recoverTransport(`${reason} follow-up`, lifecycleEpoch, scope, null,
+        { recoveryPolicy: RECOVERY_POLICIES.UNRESOLVED });
+      if (recovery.error) throw recovery.error;
+      if (recovery.state === 'stopped') return;
+      await this.reconcilePending(undefined, { allowPaused: true, readyOnly: true, channelIds: scope });
+    };
+    this.recoveryHandoff.retry(`${reason} follow-up ${scope ? scope.join(' ') : 'unresolved'}`, rerun);
+  },
+
+
   async recoverTransport(reason, lifecycleEpoch = this.lifecycleEpoch, channelIds = null, recoveryDeadline = null,
     { recoveryPolicy = RECOVERY_POLICIES.FULL } = {}) {
     if (!this.isCurrentLifecycle(lifecycleEpoch)) return { ready: false, state: 'stopped' };
@@ -52,6 +71,20 @@ function createTransportRecoveryHandlers({ READINESS, THREAD_STATES, RECOVERY_PO
       const rightScope = expandScope(right);
       return [...leftScope].some(channelId => rightScope.has(channelId));
     };
+    // A failed thread read, or a channel's read that failed after another route's errorless failure, reports no error,
+    // so the error comes from the route that read left held. Child threads stay out, so they never hold up a parent.
+    const heldReadError = scope => {
+      const inScope = channelId => scope === null || scope.has(channelId);
+      const heldByRead = boundary => isRetryableFetchBoundary(READINESS.UNAVAILABLE, boundary?.detail);
+      const watermark = this.state.listBindings()
+        .filter(binding => binding.active && inScope(binding.channelId))
+        .map(binding => this.state.getIntakeWatermark(binding.channelId))
+        .find(boundary => boundary?.state !== READINESS.READY && heldByRead(boundary));
+      const enrollment = watermark ? null : this.state.listThreadEnrollments()
+        .find(item => item.active && inScope(item.threadId) && item.state !== THREAD_STATES.READY && heldByRead(item));
+      const held = watermark || enrollment;
+      return held ? new Error(held.detail) : null;
+    };
     const makeResult = (waiter, fallback = null) => {
       if (waiter.stopped || !this.isCurrentLifecycle(lifecycleEpoch)) return { ready: false, state: 'stopped' };
       // A pass that threw leaves a ready scope ready, so keep its error for a caller that must run the pass again.
@@ -60,7 +93,10 @@ function createTransportRecoveryHandlers({ READINESS, THREAD_STATES, RECOVERY_PO
       }
       if (waiter.scope === null && waiter.childCount === 0 && waiter.ownResult?.ready === true && allActiveEnrollmentsReady()) return waiter.ownResult;
       const result = fallback || waiter.lastResult || waiter.ownResult || { ready: false, state: 'unavailable' };
-      return result?.ready === true ? { ready: false, state: 'unavailable', error: result.error } : result;
+      const failed = result?.ready === true ? { ready: false, state: 'unavailable', error: result.error } : result;
+      if (failed.error) return failed;
+      const error = heldReadError(waiter.scope);
+      return error ? { ...failed, error } : failed;
     };
     const attachParents = waiter => {
       for (const parent of this.recoveryActiveWaiters) {
