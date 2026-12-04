@@ -1,4 +1,4 @@
-import { THREAD_STATES, type ThreadEnrollment } from '../state/thread-enrollment';
+import { THREAD_STATES, type ThreadEnrollment, type ThreadState } from '../state/thread-enrollment';
 
 const RETRYABLE_FETCH_PREFIX = 'Discord HTTP 503 during recovery: ';
 export const RECOVERY_DNS_MARKER_PREFIX = 'Discord DNS failure during recovery: ';
@@ -106,6 +106,13 @@ export function retryPendingBoundaryDetail(reason: string, boundary: RetryBounda
 export function isInterruptedRetryBoundary(boundary: RetryBoundaryLike | null | undefined): boolean {
   return boundary?.state === THREAD_STATES.PENDING &&
     boundary.detail?.startsWith(RECOVERY_RETRY_PENDING_PREFIX) === true;
+}
+
+// DNS and deadline failures stay unavailable on purpose; only HTTP 503 holds a never-adopted child pending.
+export function failedThreadLookupState(enrollment: Pick<ThreadEnrollment, 'adoptedAt'>, detail: string): ThreadState {
+  return !enrollment.adoptedAt && isRetryableHttp503Boundary(THREAD_STATES.UNAVAILABLE, detail)
+    ? THREAD_STATES.PENDING
+    : THREAD_STATES.UNAVAILABLE;
 }
 
 export function isPreAdoptionRetryableThread(enrollment: ThreadEnrollment | null | undefined): boolean {
