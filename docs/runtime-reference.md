@@ -765,6 +765,23 @@ after evidence that no Discord message was created, or `--resolution reply_sent 
 --reply-message-id MESSAGE_ID` after finding the message. The adapter does not infer either
 outcome from a timeout.
 
+While the Gateway runs, durable work that a failure leaves unfinished, such as a live message
+whose intake failed, a decision click whose settle failed, or a recovery pass that failed, is run
+again by the recovery hand-off instead of waiting for a restart. Each piece of work has its own
+key. A failed run is tried again after 1 second, and the delay doubles with each further failure
+up to 60 seconds. There is no attempt limit, so work resumes by itself once its cause clears. A
+key's delay starts over after a minute with no run. Stop drops the queue, and the next startup's
+recovery owns the work. A click saved while a decision recovery for its channel is already
+running gets its own run on the hand-off once that recovery ends.
+
+The hand-off writes `recovery hand-off for <key> failed: <message>` on a key's first failure.
+While the key keeps failing, it writes `recovery hand-off for <key> still failing after
+<duration>, <count> failed runs: <message>` once an hour, and at once for the first change of the
+failure text in an hour. When the key next runs without failing, it writes `recovery hand-off for
+<key> recovered after <duration>, <count> failed runs`. A failure that never clears therefore
+writes one or two lines an hour, while its work is still attempted once a minute. For a pending
+decision click, each attempt runs the canonical command.
+
 Credential rotation does not change the provider, native UUID, generation, or saved messages.
 The adapter does not rotate credentials or report which provider account is active.
 

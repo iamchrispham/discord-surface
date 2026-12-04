@@ -270,7 +270,7 @@ const GUARDED_SITES = {
   'monitor dedupe cleanup': 'prunes an in-memory map, and the next interval retries',
   'pending handoff recovery poll': 'schedules the next poll before it reads',
   'queued owner work abort': 'settles the entry, and the message stays a candidate for the next reconciliation',
-  'recovery hand-off': 'logs each failed task and queues it again',
+  'recovery hand-off': 'catches every failed task and queues it again until stop, which leaves it to the next startup\'s recovery',
   'reply delivery abort': `${HANDOFF}: the reply is settled the way a restart settles it`,
   'reply reconciliation retry': `${HANDOFF}: the batch stays queued until its reads succeed`,
   'transport recovery deadline': 'settles unavailable in finally, the same result as any expired deadline'
@@ -317,8 +317,7 @@ const LOGGED_CATCHES = {
     'Discord recovery failed': HANDS_OFF,
     'Deferred ordinary handoff recovery failed': 'the pending handoff poll requeues its channels from the database',
     'Claude endpoint recovery failed': HANDS_OFF,
-    'Discord intake retry for': HANDS_OFF,
-    'Discord decision recovery failed': HANDS_OFF
+    'Discord intake retry for': HANDS_OFF
   },
   'src/discord/lifecycle.js': {
     'Discord application command registration failed': 'registers the slash command and holds no custody'

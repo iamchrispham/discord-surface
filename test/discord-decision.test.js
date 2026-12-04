@@ -325,7 +325,7 @@ test('a decision recovery that fails is run again by the hand-off and resumes th
   t.mock.timers.enable({ apis: ['setTimeout'] });
   await f.gateway.reconcilePending();
   await f.gateway.decisionRecoveryPromise;
-  assert.ok(lines.includes('Discord decision recovery failed: database is locked'), lines.join('\n'));
+  assert.ok(lines.includes('recovery hand-off for decision recovery all channels failed: database is locked'), lines.join('\n'));
   assert.equal(f.dispatches.length, 0);
   await runHandoff(t, f.gateway);
 
@@ -436,6 +436,111 @@ test('a click on a channel that a running decision recovery does not cover is re
 
   assert.equal(f.dispatches.length, 1, lines.join('\n'));
   assert.equal(f.state.getDecisionClick('uncovered-click').nativeReturn.outcome, 'submitted');
+});
+
+const flushTimes = async times => { for (let round = 0; round < times; round += 1) await new Promise(resolve => setImmediate(resolve)); };
+
+// The first decision recovery lists the pending clicks at once, as a real one does, then stays running until released.
+function holdFirstDecisionRecovery(gateway) {
+  const recover = gateway.decisionConsumer.recover;
+  const held = { release: null };
+  gateway.decisionConsumer.recover = (signal, channelIds) => {
+    if (held.release) return recover(signal, channelIds);
+    const listed = recover(signal, channelIds);
+    return new Promise(resolve => { held.release = () => resolve(listed); });
+  };
+  return held;
+}
+
+test('a click whose settle fails while a decision recovery covering its channel runs is resumed after it and applied once', { timeout: 30000 }, async t => {
+  const f = await fixture(t);
+  const lines = [];
+  f.gateway.logger = line => lines.push(line);
+  startGateway(f.gateway);
+  const held = holdFirstDecisionRecovery(f.gateway);
+  const running = f.gateway.startDecisionRecovery(new AbortController().signal);
+  await flushTimes(5);
+  failOnce(f.state, 'importDecisionWinner');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  f.listeners.get('interactionCreate')(component(f.presentation, 'covered-click', 0));
+  await Promise.allSettled([...f.gateway.inFlight].filter(work => work !== running));
+  // The click's own rerun finds the running recovery covering its channel.
+  t.mock.timers.tick(HANDOFF_INITIAL_DELAY_MS);
+  await f.gateway.recoveryHandoff.idle();
+  held.release();
+  await running;
+  assert.equal(f.dispatches.length, 0);
+  await runHandoff(t, f.gateway);
+
+  assert.equal(f.dispatches.length, 1, lines.join('\n'));
+  assert.equal(f.state.getDecisionClick('covered-click').nativeReturn.outcome, 'submitted');
+  assert.equal(f.callbacks.length, 1);
+  assert.equal(decisionMessages(f.state).length, 1);
+  assert.deepEqual(f.state.listDecisionPendingWork(), []);
+});
+
+// Every canonical settle fails as a missing command does. The route is resolved once for real and then reused, so
+// each attempt runs no child process and the mock clock can stand for half an hour.
+function failEverySettle(t) {
+  const canonical = require('../src/decision-canonical');
+  const resolve = canonical.resolveCanonicalRoute;
+  const routes = new Map();
+  t.mock.method(canonical, 'resolveCanonicalRoute', options => {
+    const key = `${options.executable}\0${options.stateRoot}`;
+    if (!routes.has(key)) routes.set(key, resolve(options));
+    return routes.get(key);
+  });
+  const run = canonical.runCanonicalOperation;
+  const settles = [];
+  t.mock.method(canonical, 'runCanonicalOperation', (route, name, ...rest) => {
+    if (name !== canonical.CANONICAL_OPERATIONS.SETTLE) return run(route, name, ...rest);
+    settles.push(Date.now());
+    return Promise.resolve({ operation: name, status: canonical.CANONICAL_RUN_STATUSES.UNKNOWN, payload: null, error: new Error('canonical command not found') });
+  });
+  return {
+    settles,
+    async warm(f) {
+      const saved = f.state.getDecisionPresentation(f.presentation.presentationId).canonicalRoute;
+      await canonical.resolveCanonicalRoute({ executable: saved.executable, stateRoot: saved.stateRoot,
+        environment: { TELEGRAM_ROOT: saved.telegramRoot, TG_CANONICAL_STATE_ROOT: undefined } });
+    }
+  };
+}
+
+test('a click whose settle keeps failing while a covering recovery runs is retried on the hand-off\'s delay and logged once', { timeout: 60000 }, async t => {
+  const settle = failEverySettle(t);
+  const f = await fixture(t);
+  const lines = [];
+  f.gateway.logger = line => lines.push(line);
+  startGateway(f.gateway);
+  await settle.warm(f);
+  const held = holdFirstDecisionRecovery(f.gateway);
+  const running = f.gateway.startDecisionRecovery(new AbortController().signal);
+  await flushTimes(5);
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
+  f.listeners.get('interactionCreate')(component(f.presentation, 'failing-click', 0));
+  await flushTimes(100);
+  t.mock.timers.tick(HANDOFF_INITIAL_DELAY_MS);
+  await flushTimes(100);
+  held.release();
+  await running;
+  for (let second = 1; second < 30 * 60; second += 1) {
+    t.mock.timers.tick(1000);
+    await flushTimes(20);
+  }
+  t.mock.timers.reset();
+
+  // The click's first settle is at 0 s. The covering recovery ends at 1 s, and its rerun waits the hand-off's first delay.
+  const gaps = settle.settles.slice(1).map((at, index) => at - settle.settles[index]);
+  assert.deepEqual(gaps.slice(0, 6), [2000, 2000, 4000, 8000, 16000, 32000]);
+  assert.deepEqual(new Set(gaps.slice(6)), new Set([60000]));
+  assert.equal(settle.settles.length, 35);
+  assert.equal(f.state.listDecisionPendingWork().length, 1);
+  const clickLines = lines.filter(line => !line.startsWith('decision click '));
+  assert.deepEqual(clickLines, [
+    'interaction handling failed: canonical command not found',
+    'recovery hand-off for decision recovery channel failed: canonical command not found'
+  ]);
 });
 
 test('a resumed click whose question was answered meanwhile takes that answer and is not applied twice', { timeout: 30000 }, async t => {

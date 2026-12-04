@@ -159,6 +159,10 @@ function decisionScopeCovers(running, requested) {
   return requested !== null && [...requested].every(channelId => running.has(channelId));
 }
 
+function decisionRecoveryKey(channelIds) {
+  return `decision recovery ${channelIds ? [...channelIds].sort().join(' ') : 'all channels'}`;
+}
+
 // F12: a resolved channel is only usable when its guild/channel identity agrees with
 // the stored message destination tuple. Absent stored metadata stays compatible.
 function storedChannelMatches(channel, stored) {
@@ -271,6 +275,7 @@ class DiscordGateway {
     this.decisionRecoveryPromise = null;
     this.decisionRecoveryScope = null;
     this.decisionRecoveryController = null;
+    this.decisionRecoveryRequests = new Map();
     this.recoveryFollowupPromise = null;
     this.recoveryFollowupScope = null;
     this.recoveryActiveWaiters = new Set();
@@ -1693,6 +1698,8 @@ class DiscordGateway {
     if (this.decisionRecoveryPromise) {
       // A recovery running for other channels leaves these clicks pending, so they get their own run after it.
       if (!decisionScopeCovers(this.decisionRecoveryScope, channelIds)) this.handOffDecisionRecovery(channelIds);
+      // The running recovery listed its clicks when it started, so a click saved since then gets a run after it ends.
+      else this.decisionRecoveryRequests.set(decisionRecoveryKey(channelIds), channelIds);
       return this.decisionRecoveryPromise;
     }
     const controller = new AbortController();
@@ -1703,8 +1710,7 @@ class DiscordGateway {
     this.decisionRecoveryScope = channelIds ? new Set(channelIds) : null;
     const work = Promise.resolve().then(() => this.decisionConsumer.recover(controller.signal, channelIds));
     const tracked = work.catch(error => {
-      this.logger(`Discord decision recovery failed: ${error.message}`);
-      this.handOffDecisionRecovery(channelIds);
+      this.handOffDecisionRecovery(channelIds, error);
       return [];
     });
     this.decisionRecoveryPromise = tracked;
@@ -1714,15 +1720,19 @@ class DiscordGateway {
       this.inFlight.delete(tracked);
       if (this.decisionRecoveryPromise === tracked) this.decisionRecoveryPromise = null;
       if (this.decisionRecoveryController === controller) this.decisionRecoveryController = null;
+      for (const requested of this.decisionRecoveryRequests.values()) this.handOffDecisionRecovery(requested);
+      this.decisionRecoveryRequests.clear();
     }).catch(() => {});
     return tracked;
   }
 
-  // Decision recovery runs inside a reconciliation, which holds it until the Gateway is ready.
-  handOffDecisionRecovery(channelIds) {
+  // Decision recovery runs inside a reconciliation, which holds it until the Gateway is ready. The rerun waits for that
+  // recovery, so the hand-off counts it as recovered only once the clicks settle.
+  handOffDecisionRecovery(channelIds, ...failure) {
     const scope = channelIds ? [...channelIds].sort() : null;
-    this.recoveryHandoff.retry(`decision recovery ${scope ? scope.join(' ') : 'all channels'}`,
-      () => this.reconcilePending(undefined, { readyOnly: true, channelIds: scope }));
+    this.recoveryHandoff.retry(decisionRecoveryKey(scope),
+      () => this.reconcilePending(undefined, { readyOnly: true, channelIds: scope }).then(() => this.decisionRecoveryPromise),
+      ...failure);
   }
 
   async stop() {
