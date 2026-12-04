@@ -94,7 +94,7 @@ function enclosingSupervisorIdentity(pid) {
   throw error;
 }
 
-function fixture(t, { absentSupervisor = false } = {}) {
+function fixture(t, { absentSupervisor = false, teardownProbeLimitMs } = {}) {
   const supervisorPidEnvironment = SUPERVISOR_PID_ENVIRONMENT;
   const env = fakeSupervisionEnvironment(process.env, {}, { absentSupervisor });
   const inheritedSupervisorPid = Number(env[supervisorPidEnvironment]);
@@ -260,6 +260,16 @@ function fixture(t, { absentSupervisor = false } = {}) {
   const launches = [];
   const boundedCustodies = [];
   t.after(async () => {
+    let probeExpired = false;
+    // One expired probe means python3 is not answering, so later probes read unknown at once instead of each waiting out the limit.
+    const probe = (program, args) => {
+      if (probeExpired) return { errorCode: 'TEARDOWN_PROBE_EXPIRED' };
+      const result = roleFixture.runPython(program, args, teardownProbeLimitMs);
+      if (result.errorCode === 'ETIMEDOUT') probeExpired = true;
+      return result;
+    };
+    const captureIdentity = pid => roleFixture.captureIdentity(pid, probe);
+    const signalOwned = (identity, signalName) => roleFixture.signalOwned(identity, signalName, probe);
     const unresolved = [];
     const identities = new Map();
     const retainedGateScratch = new Set();
@@ -418,10 +428,10 @@ function fixture(t, { absentSupervisor = false } = {}) {
       }
     };
     const resume = identity => {
-      const current = roleFixture.captureIdentity(identity.pid);
+      const current = captureIdentity(identity.pid);
       if (roleFixture.identityGone(identity, current)) return true;
       if (!roleFixture.sameProcessIdentity(identity, current)) return false;
-      return roleFixture.signalOwned(identity, 'SIGCONT');
+      return signalOwned(identity, 'SIGCONT');
     };
     try { fs.writeFileSync(emergencyRelease, 'release'); }
     catch { unresolved.push('admission-release'); }
@@ -527,13 +537,14 @@ function fixture(t, { absentSupervisor = false } = {}) {
         unresolved.push('unknown-child:' + child.pid);
         continue;
       }
-      const current = roleFixture.captureIdentity(identity.pid);
+      const current = captureIdentity(identity.pid);
       if (roleFixture.identityGone(identity, current)) continue;
       if (!roleFixture.sameProcessIdentity(identity, current)
-          || !roleFixture.signalOwned(identity, 'SIGTERM')) {
+          || !signalOwned(identity, 'SIGTERM')) {
         unresolved.push('child-signal:' + identity.pid);
       }
     }
+    // Wall clock on purpose: the verdict is the read after these loops, which starts at or after the deadline, so a slow probe delays it and never shortens an actor's 8 s.
     const deadline = Date.now() + 8000;
     while (processes.some(({ child }) => child.exitCode === null && child.signalCode === null)
       && Date.now() < deadline) {
@@ -542,19 +553,19 @@ function fixture(t, { absentSupervisor = false } = {}) {
     for (const { child } of processes) {
       if (child.exitCode === null && child.signalCode === null) unresolved.push('child-drain:' + child.pid);
     }
-    while (identities.size && Date.now() < deadline) {
+    while (identities.size && Date.now() < deadline && !probeExpired) {
       const live = [...identities.values()].filter(identity =>
-        !roleFixture.identityGone(identity, roleFixture.captureIdentity(identity.pid)));
+        !roleFixture.identityGone(identity, captureIdentity(identity.pid)));
       if (!live.length) break;
       await new Promise(resolve => setTimeout(resolve, 100));
     }
     for (const identity of identities.values()) {
-      if (!roleFixture.identityGone(identity, roleFixture.captureIdentity(identity.pid))) {
+      if (!roleFixture.identityGone(identity, captureIdentity(identity.pid))) {
         unresolved.push('actor-drain:' + identity.pid);
       }
     }
     for (const identity of writerIdentities) {
-      if (!roleFixture.identityGone(identity, roleFixture.captureIdentity(identity.pid))) {
+      if (!roleFixture.identityGone(identity, captureIdentity(identity.pid))) {
         unresolved.push('writer-drain:' + identity.pid);
       }
     }

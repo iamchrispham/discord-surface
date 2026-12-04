@@ -10,6 +10,7 @@ const { fixture, addRecipient } = require('./fixtures/peer-fixture');
 const { SurfaceState } = require('../src/state');
 const { encodeAgentMessage, KINDS } = require('../src/agent-message');
 const { createPeerResultCommand } = require('../src/cli/peer-result');
+const { CHILD_SELF_EXIT_MS, CHILD_KILL_MS } = require('./child-process-limits');
 
 const CLI = path.resolve(__dirname, '../src/cli.js');
 const NATIVE = '11111111-1111-1111-1111-111111111111';
@@ -42,10 +43,10 @@ function runCli(f, argv, environment = {}) {
   const deadlineDir = path.join(path.dirname(f.db), 'trap-path');
   fs.mkdirSync(deadlineDir, { recursive: true });
   const deadline = path.join(deadlineDir, 'cli-deadline.cjs');
-  fs.writeFileSync(deadline, 'setTimeout(() => process.exit(124), 4000).unref();\n');
+  fs.writeFileSync(deadline, `setTimeout(() => process.exit(124), ${CHILD_SELF_EXIT_MS}).unref();\n`);
   return spawnSync(process.execPath, ['--require', deadline, CLI, ...argv], {
     env: { ...process.env, ...environment },
-    encoding: 'utf8', timeout: 6000, maxBuffer: 65536
+    encoding: 'utf8', timeout: CHILD_KILL_MS, maxBuffer: 65536
   });
 }
 
