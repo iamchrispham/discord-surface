@@ -5,6 +5,10 @@ const { createClaudeMonitor } = require('../claude-monitor');
 const { PROVIDERS, READINESS } = require('../state');
 const { CLAUDE_ENDPOINT_UNAVAILABLE_PREFIX } = require('../ordinary/constants');
 
+function logToStderr(message) {
+  process.stderr.write(`discord-surface: ${message}\n`);
+}
+
 function createClaudeListeners({ openState, required, requestGatewayRecovery, cliPath }) {
 // A listener may wake intake only for the binding whose socket it opened.
 function servedClaudeBinding(state, identity) {
@@ -130,7 +134,8 @@ async function claudeChannel(args) {
       nativeId: required(args, 'native-id'),
       socketPath: path.resolve(required(args, 'socket')),
       beforeTransportClose: detach,
-      onTransportClose: () => { stop().catch(handleStopFailure); }
+      onTransportClose: () => { stop().catch(handleStopFailure); },
+      logger: logToStderr
     });
     ordinaryStartupBinding = servedOrdinaryBinding(state, channel.bindingIdentity);
     await channel.start();
@@ -189,7 +194,8 @@ async function claudeMonitor(args) {
       stateDir: paths.stateDir,
       dbPath: paths.db,
       cliPath,
-      onTransportClose: stop
+      onTransportClose: stop,
+      logger: logToStderr
     });
     ordinaryStartupBinding = servedOrdinaryBinding(state, monitor?.bindingIdentity);
     await monitor.start();

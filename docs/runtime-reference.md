@@ -406,11 +406,14 @@ binding changed between construction and start, it refuses instead of writing. N
 revokes readiness for a binding that is no longer the one it attached to, so a successor
 generation keeps its own readiness.
 
-Run one listener at a time. Both own the same socket, and the second to start fails on the
-socket the first already holds. A conductor listener is excluded from ordinary readiness
-reconciliation and stop-time readiness revocation, but attaching either Claude listener still
-requests the Gateway recovery wake for the matching binding. Conductor attach and stop do not
-change readiness.
+Run one listener at a time. Both own the same socket. A second listener that starts while the
+first still holds it waits for the first to stop, with no time limit, and attaches once it has.
+It writes a line to stderr when the wait starts, then one each minute for 5 minutes and one each
+hour after that. Each line gives the first listener's pid, and each later line how long it has
+waited. If the first listener's stop never finishes, stop that pid and the second attaches. A
+conductor listener is excluded from ordinary readiness reconciliation and stop-time readiness
+revocation, but attaching either Claude listener still requests the Gateway recovery wake for
+the matching binding. Conductor attach and stop do not change readiness.
 
 For an explicit milestone from the same ordinary Claude session, write the text to an
 owner-controlled file and run:

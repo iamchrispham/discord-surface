@@ -191,6 +191,7 @@ async function waitForCondition(predicate, message, timeout = 3000) {
 
 function scheduler() {
   const pending = [];
+  let clock = 0;
   return {
     schedule(callback) {
       pending.push(callback);
@@ -200,6 +201,8 @@ function scheduler() {
       const index = pending.indexOf(callback);
       if (index >= 0) pending.splice(index, 1);
     },
+    now: () => clock,
+    advance(ms) { clock += ms; },
     get pending() { return pending.length; },
     release() { pending.shift()?.(); }
   };

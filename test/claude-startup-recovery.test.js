@@ -647,6 +647,62 @@ test('Monitor SIGTERM cancels public startup while incumbent stays ready', { tim
   assert.equal((await requestOverSocket(f.socket)).statusCode, 200);
 });
 
+test('Monitor reports the incumbent wait on stderr and SIGTERM ends it with nothing left behind', { timeout: 8000 }, async t => {
+  const f = bindFixture(t);
+  const incumbent = new ClaudeChannel({ state: f.state, nativeId: CLAUDE_ID, socketPath: f.socket, mcp: quietMcp() });
+  await incumbent.start();
+  const lockPath = socketOwnership.lockPathForSocket(f.socket);
+  const incumbentLock = socketOwnership.readSocketLockOwnerSnapshot(lockPath);
+  const signals = new Map();
+  const originalOnce = process.once;
+  t.mock.method(process, 'once', function (event, listener) {
+    if (event === 'SIGINT' || event === 'SIGTERM') {
+      signals.set(event, listener);
+      return this;
+    }
+    return originalOnce.call(this, event, listener);
+  });
+  const surfaceLines = [];
+  let reported;
+  const firstReport = new Promise(resolve => { reported = resolve; });
+  const originalWrite = process.stderr.write;
+  t.mock.method(process.stderr, 'write', function (chunk, ...rest) {
+    if (String(chunk).startsWith('discord-surface: ')) {
+      surfaceLines.push(String(chunk));
+      reported();
+      return true;
+    }
+    return originalWrite.call(this, chunk, ...rest);
+  });
+  const previousExitCode = process.exitCode;
+  const monitorState = new SurfaceState(f.db);
+  const commands = createClaudeListeners({
+    openState: () => ({ paths: { stateDir: f.dir, db: f.db }, state: monitorState }),
+    required: (args, key) => args[key],
+    requestGatewayRecovery: async () => {},
+    cliPath: path.resolve(__dirname, '../src/cli.js')
+  });
+  const starting = commands.claudeMonitor({ 'native-id': CLAUDE_ID, socket: f.socket, 'state-dir': f.dir, db: f.db });
+  t.after(async () => {
+    signals.get('SIGTERM')?.('SIGTERM');
+    await starting.catch(() => {});
+    try { monitorState.close(); } catch {}
+    await incumbent.stop().catch(() => {});
+    process.exitCode = previousExitCode;
+  });
+
+  await firstReport;
+  assert.match(surfaceLines[0], new RegExp(`\\bpid ${process.pid}\\b`));
+  signals.get('SIGTERM')('SIGTERM');
+  await assert.rejects(starting, /stopped during incumbent wait/);
+  assert.equal(surfaceLines.length, 1, 'a cancelled wait reports nothing more');
+  assert.equal(incumbent.ready, true);
+  assert.ok(socketOwnership.sameSocketLockOwnerSnapshot(incumbentLock, socketOwnership.readSocketLockOwnerSnapshot(lockPath)));
+  await incumbent.stop();
+  assert.equal(socketOwnership.readSocketLockOwnerSnapshot(lockPath), undefined, 'the newcomer took no lock');
+  assert.equal(fs.existsSync(f.socket), false, 'the newcomer bound no socket');
+});
+
 test('Monitor stdout close cancels a waiter while incumbent stays ready', { timeout: 8000 }, async t => {
   const f = bindFixture(t);
   const incumbent = new ClaudeChannel({ state: f.state, nativeId: CLAUDE_ID, socketPath: f.socket, mcp: quietMcp() });
