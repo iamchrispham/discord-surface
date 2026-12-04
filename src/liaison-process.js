@@ -83,13 +83,23 @@ function killGroup(child, signal) {
   try { child.kill(signal); } catch {}
 }
 
+// A timer left pending after the exit wins holds the process open until it fires.
+async function waitForExit(waiter, ms) {
+  let timer;
+  try {
+    return await Promise.race([waiter.promise, new Promise(resolve => { timer = setTimeout(resolve, ms, null); })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function terminateChild(child, waiter, terminationGraceMs = 3000) {
   if (isExited(child)) return;
   killGroup(child, 'SIGTERM');
-  const graceful = await Promise.race([waiter.promise, new Promise(resolve => setTimeout(() => resolve(null), terminationGraceMs))]);
+  const graceful = await waitForExit(waiter, terminationGraceMs);
   if (graceful) return;
   killGroup(child, 'SIGKILL');
-  await Promise.race([waiter.promise, new Promise(resolve => setTimeout(resolve, 500))]);
+  await waitForExit(waiter, 500);
 }
 
 async function runBoundedSpark({ command, args, cwd, prompt, signal, timeoutMs, terminationGraceMs, spawnProcess = spawn, onSpawn }) {
