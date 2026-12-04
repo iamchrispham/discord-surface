@@ -148,7 +148,7 @@ function createSchemaCreation({ SCHEMA_VERSION }) {
     return new Map(this.db.prepare(`PRAGMA table_info(${table})`).all().map(row => [row.name, row]));
   },
 
-    ensureThreadEnrollmentSchema() {
+    ensureThreadEnrollmentSchema(uncommitted = null) {
     const messages = this.tableColumns('messages');
     if (!messages.has('delivery_channel_id')) this.db.exec('ALTER TABLE messages ADD COLUMN delivery_channel_id TEXT');
     this.db.exec(`
@@ -170,7 +170,7 @@ function createSchemaCreation({ SCHEMA_VERSION }) {
         updated_at TEXT NOT NULL
       );
     `);
-    ensureSchemaIndex(this.db, 'messages_delivery_backfill_idx');
+    ensureSchemaIndex(this.db, 'messages_delivery_backfill_idx', uncommitted);
     this.db.prepare('UPDATE messages SET delivery_channel_id=channel_id WHERE delivery_channel_id IS NULL').run();
   },
 
