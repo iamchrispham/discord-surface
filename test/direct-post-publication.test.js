@@ -11,6 +11,7 @@ const { AGENT_ATTACHMENT_CONTENT_TYPE, AGENT_ATTACHMENT_FILENAME } = require('..
 const { AGENT_PRESENTATIONS } = require('../src/agent-presentation');
 const { createDirectPostHandlers, DIRECT_POST_OUTCOMES } = require('../src/state/direct-post');
 const { fixture, agentFixture, response, fetchRecorder, CODEX, CLAUDE } = require('./direct-post-fixture');
+const { assertFrozenWrite } = require('./helpers/type-error-cause.cjs');
 
 test('direct post inspection preserves captured dependency kinds after factory creation', () => {
   const BindingError = class extends Error {};
@@ -99,7 +100,7 @@ test('direct post facade exposes the frozen owner outcome vocabulary', () => {
   assert.strictEqual(DIRECT_POST_OUTCOMES, owner.DIRECT_POST_OUTCOMES);
   assert.deepEqual(DIRECT_POST_OUTCOMES, ['sent', 'not_sent', 'rejected', 'rate_limited', 'unknown', 'stale']);
   assert.equal(Object.isFrozen(DIRECT_POST_OUTCOMES), true);
-  assert.throws(() => DIRECT_POST_OUTCOMES.push('bogus'), TypeError);
+  assertFrozenWrite(DIRECT_POST_OUTCOMES, outcomes => outcomes.push('bogus'));
   assert.deepEqual(DIRECT_POST_OUTCOMES, owner.DIRECT_POST_OUTCOMES);
 });
 

@@ -178,7 +178,7 @@ test('ordinary post uses explicit binding custody and suppresses duplicate and u
     workspace: f.dir, ordinaryIdentity: { sessionId: CODEX, threadId: CODEX } });
   await assert.rejects(() => runDirectPost({ state: f.state, token: 'fixture', nativeId: CODEX, generation: binding.generation,
     channelId: binding.channelId, provider: PROVIDERS.CODEX, ordinary: true, textFile, dedupeKey: 'ordinary-stale', fetchImpl: sentFetch }),
-  error => error instanceof StaleGenerationError);
+  error => error instanceof StaleGenerationError && /no active ordinary codex binding matches/.test(error.message));
 });
 
 test('unsupported direct transcript store cannot validate or invoke queue', async t => {

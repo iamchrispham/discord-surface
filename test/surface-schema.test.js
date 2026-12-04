@@ -11,7 +11,7 @@ test('simulated: malformed required columns fail closed even with a known schema
   const { db, state } = fixture();
   state.db.exec('ALTER TABLE bindings RENAME COLUMN active TO malformed_active');
   state.close();
-  assert.throws(() => new SurfaceState(db), StateCorruptError);
+  assert.throws(() => new SurfaceState(db), error => error instanceof StateCorruptError && /^state database is not usable: /.test(error.message));
 });
 
 test('simulated: v1.3 migration preserves a recorded cutoff and recovers older history after held live custody', async () => {
