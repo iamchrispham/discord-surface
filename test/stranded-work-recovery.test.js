@@ -5,6 +5,8 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
+const { HANDOFF_INITIAL_DELAY_MS } = require('../src/discord/recovery-handoff');
+
 const helper = path.join(__dirname, 'helpers', 'stranded-work-database-error.cjs');
 
 function runScenario(name) {
@@ -253,6 +255,178 @@ test('an intake boundary retry whose pass fails on a held write lock runs again 
   await f.gateway.recoverInbound(new AbortController().signal, 'boundary probe', f.gateway.lifecycleEpoch, ['1000'], Date.now() - 1);
   const intaken = await until(() => Boolean(f.state.getMessage('101')), 10_000);
   assert.deepEqual({ intaken, passes: passes.count }, { intaken: true, passes: 3 }, lines.join('\n'));
+});
+
+const flush = () => new Promise(resolve => setImmediate(resolve));
+
+async function flushUntil(condition, rounds = 200) {
+  for (let round = 0; round < rounds && !condition(); round += 1) await flush();
+  return condition();
+}
+
+// Fires the hand-off's first retry on the mock clock, then gives the rerun real timers for its own work.
+async function runHandoff(t, gateway) {
+  t.mock.timers.tick(HANDOFF_INITIAL_DELAY_MS);
+  t.mock.timers.reset();
+  await gateway.recoveryHandoff.idle();
+}
+
+// Rejects the first call that `matches` picks with a locked-database error and passes every other call through.
+function failOnce(owner, method, matches) {
+  const original = owner[method];
+  const calls = { failed: 0 };
+  owner[method] = function (...args) {
+    if (!calls.failed && matches(...args)) {
+      calls.failed += 1;
+      return Promise.reject(new Error('database is locked'));
+    }
+    return original.apply(this, args);
+  };
+  return calls;
+}
+
+test('a reconnect recovery whose reconciliation fails runs again and dispatches the message the disconnect missed', { timeout: 30_000 }, async t => {
+  const { f, lines } = await startedFixture(t);
+  f.history.set('1000', [f.message('101', '1000')]);
+  f.gateway.boundDisconnect(null, 1006);
+  failOnce(f.gateway, 'reconcilePending', () => true);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await f.gateway.boundResume();
+  assert.ok(lines.includes('Discord recovery failed: database is locked'), lines.join('\n'));
+  assert.equal(f.dispatched.length, 0);
+  await runHandoff(t, f.gateway);
+  assert.deepEqual(f.dispatched.map(message => message.id), ['101'], lines.join('\n'));
+});
+
+test('a thread message held behind a custody recovery that rejects is recovered by the hand-off and dispatched', { timeout: 30_000 }, async t => {
+  const { f, lines } = await startedFixture(t);
+  const message = f.message('102', '2000');
+  f.history.set('2000', [message]);
+  assert.equal(f.state.acceptDiscordMessage({ ...message, authorId: 'operator', isBot: false }).accepted, true);
+  // The thread lookup outlives the pass deadline, and its late answer queues the message for a reconciliation retry.
+  let answerLookup = null;
+  const fetchChannel = f.gateway.client.channels.fetch;
+  f.gateway.client.channels.fetch = function (id) {
+    if (id === '2000' && !answerLookup) return new Promise(resolve => { answerLookup = () => resolve(f.channels.get(id)); });
+    return fetchChannel.call(this, id);
+  };
+  failOnce(f.gateway, 'recoverTransport', reason => reason === 'accepted custody recovery retry');
+  f.gateway.recoveryTimeoutMs = 50;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const pass = f.gateway.reconcilePending();
+  await flush();
+  t.mock.timers.tick(50);
+  await pass;
+  answerLookup();
+  const failed = 'Discord accepted custody recovery retry failed: database is locked';
+  assert.equal(await flushUntil(() => lines.includes(failed)), true, lines.join('\n'));
+  assert.equal(f.dispatched.length, 0);
+  await runHandoff(t, f.gateway);
+  assert.equal(await flushUntil(() => f.dispatched.length > 0), true, lines.join('\n'));
+  assert.deepEqual(f.dispatched.map(message => message.id), ['102']);
+});
+
+test('a live attachment gap recovery whose transport pass rejects runs again and releases the channel', { timeout: 30_000 }, async t => {
+  const { f, lines } = await startedFixture(t);
+  const message = f.message('101', '1000');
+  f.history.set('1000', [message]);
+  failOnce(f.gateway, 'recoverTransport', reason => reason === 'live-attachment-gap');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await f.gateway.recordLiveAttachmentGap(message, f.state.getBinding('1000'), attachmentFailure());
+  await flush();
+  await flush();
+  assert.ok(lines.includes('live attachment recovery failed: database is locked'), lines.join('\n'));
+  assert.equal(f.gateway.attachmentIntakeBlockedChannels.has('1000'), true);
+  await runHandoff(t, f.gateway);
+  assert.equal(f.gateway.attachmentIntakeBlockedChannels.has('1000'), false, lines.join('\n'));
+  assert.ok(f.state.getMessage('101'));
+});
+
+test('a live message whose attachment gap is recorded is left to the gap recovery and not caught up as well', { timeout: 30_000 }, async t => {
+  const { f, lines } = await startedFixture(t);
+  const message = f.message('101', '1000');
+  f.history.set('1000', [message]);
+  const catchUps = [];
+  f.gateway.catchUpLiveIntake = async caught => { catchUps.push(caught.id); };
+  const handleMessage = f.gateway.consumer.handleMessage;
+  let failures = 0;
+  f.gateway.consumer.handleMessage = function (...args) {
+    if (!failures++) return Promise.reject(attachmentFailure());
+    return handleMessage.apply(this, args);
+  };
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  f.gateway.boundMessage(message);
+  await Promise.allSettled([...f.gateway.inFlight]);
+  await runHandoff(t, f.gateway);
+  const intaken = await flushUntil(() => Boolean(f.state.getMessage('101')));
+  assert.deepEqual({ catchUps, intaken }, { catchUps: [], intaken: true }, lines.join('\n'));
+});
+
+test('a live message whose attachment gap cannot be recorded is caught up by the hand-off', { timeout: 30_000 }, async t => {
+  const { f, lines } = await startedFixture(t);
+  const message = f.message('101', '1000');
+  const catchUps = [];
+  f.gateway.catchUpLiveIntake = async caught => { catchUps.push(caught.id); };
+  f.gateway.consumer.handleMessage = () => Promise.reject(attachmentFailure());
+  failOnce(f.gateway, 'recordLiveAttachmentGap', () => true);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  f.gateway.boundMessage(message);
+  await Promise.allSettled([...f.gateway.inFlight]);
+  assert.ok(lines.includes('live attachment gap recovery failed: database is locked'), lines.join('\n'));
+  await runHandoff(t, f.gateway);
+  assert.deepEqual(catchUps, ['101']);
+});
+
+test('a live attachment gap recovery whose cursor write fails runs again and releases the channel', { timeout: 30_000 }, async t => {
+  const { f, lines } = await startedFixture(t);
+  const message = f.message('101', '1000');
+  f.history.set('1000', [message]);
+  // The watermark is read as having no covered cursor, so the recovery writes one, and the first write fails.
+  const reconcileIntake = f.state.reconcileIntake;
+  f.state.reconcileIntake = function (...args) {
+    const reconciled = reconcileIntake.apply(this, args);
+    return reconciled && { ...reconciled, recovered_through_id: null };
+  };
+  const setIntakeBaseline = f.state.setIntakeBaseline;
+  const cursorWrites = { failed: 0 };
+  f.state.setIntakeBaseline = function (...args) {
+    if (!cursorWrites.failed) {
+      cursorWrites.failed += 1;
+      throw new Error('database is locked');
+    }
+    return setIntakeBaseline.apply(this, args);
+  };
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await f.gateway.recordLiveAttachmentGap(message, f.state.getBinding('1000'), attachmentFailure());
+  assert.equal(await flushUntil(() => cursorWrites.failed === 1), true);
+  assert.equal(f.gateway.attachmentIntakeBlockedChannels.has('1000'), true);
+  await runHandoff(t, f.gateway);
+  assert.equal(await flushUntil(() => !f.gateway.attachmentIntakeBlockedChannels.has('1000')), true, lines.join('\n'));
+  assert.ok(f.state.getMessage('101'));
+});
+
+test('a held channel whose attachment retry cannot record its gap is released by the hand-off', { timeout: 30_000 }, async t => {
+  const { f, lines } = await startedFixture(t);
+  const message = f.message('101', '1000');
+  // The channel is held with this message waiting, as a recorded attachment gap leaves it.
+  f.gateway.attachmentIntakeBlockedChannels.add('1000');
+  f.gateway.attachmentIntakeRetryPendingChannels.add('1000');
+  f.gateway.attachmentIntakeRetryMessages.set('1000', { message, binding: f.state.getBinding('1000') });
+  const handleMessage = f.gateway.consumer.handleMessage;
+  let attempts = 0;
+  f.gateway.consumer.handleMessage = function (...args) {
+    if (!attempts++) return Promise.reject(attachmentFailure());
+    return handleMessage.apply(this, args);
+  };
+  failOnce(f.gateway, 'recordLiveAttachmentGap', () => true);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  f.gateway.releaseRecoveredAttachmentIntake('1000');
+  const failed = 'live attachment retry scheduling failed: database is locked';
+  assert.equal(await flushUntil(() => lines.includes(failed)), true, lines.join('\n'));
+  assert.equal(f.gateway.attachmentIntakeBlockedChannels.has('1000'), true);
+  await runHandoff(t, f.gateway);
+  assert.equal(await flushUntil(() => !f.gateway.attachmentIntakeBlockedChannels.has('1000')), true, lines.join('\n'));
+  assert.ok(f.state.getMessage('101'));
 });
 
 test('a readiness retry whose pass fails on a held write lock runs again and takes the message in', { timeout: 30_000 }, async t => {

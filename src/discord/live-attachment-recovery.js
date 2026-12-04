@@ -1,6 +1,6 @@
 const { scheduleImmediate } = require('../scheduled-callback');
 
-function createLiveAttachmentRecoveryHandlers({ recoveryKind, bindingIdentityMatches, AGENT_ATTACHMENT_RECOVERY_KINDS, CODEX_VALIDATION_KINDS, READINESS, THREAD_STATES }) {
+function createLiveAttachmentRecoveryHandlers({ BindingError, recoveryKind, bindingIdentityMatches, AGENT_ATTACHMENT_RECOVERY_KINDS, CODEX_VALIDATION_KINDS, READINESS, THREAD_STATES }) {
   return {
   isAttachmentIntakeFailure(error) {
     return [AGENT_ATTACHMENT_RECOVERY_KINDS.INTAKE, CODEX_VALIDATION_KINDS.DEADLINE].includes(recoveryKind(error));
@@ -113,6 +113,8 @@ function createLiveAttachmentRecoveryHandlers({ recoveryKind, bindingIdentityMat
           try {
             baseline = this.state.setIntakeBaseline(binding.channelId, gapFrom || '0', 'live attachment gap recovery cursor', binding);
           } catch (recoveryError) {
+            // A coverage refusal would repeat on every retry. Any other failure goes back to the hand-off.
+            if (!(recoveryError instanceof BindingError)) throw recoveryError;
             this.logger(`live attachment gap baseline refused: ${recoveryError.message}`);
             return;
           }
@@ -122,7 +124,7 @@ function createLiveAttachmentRecoveryHandlers({ recoveryKind, bindingIdentityMat
         clearPending();
         return;
       }
-      this.recoverTransport('live-attachment-gap', this.lifecycleEpoch, [intakeChannelId]).then(async recovery => {
+      return this.recoverTransport('live-attachment-gap', this.lifecycleEpoch, [intakeChannelId]).then(async recovery => {
         const recoveredRoute = childDelivery ? this.state.getMessageRoute(intakeChannelId) : null;
         const recoveredRouteIsCurrent = !childDelivery || Boolean(recoveredRoute?.enrollment?.active &&
           recoveredRoute.enrollment.threadId === intakeChannelId && recoveredRoute.enrollment.parentChannelId === binding.channelId &&
@@ -144,14 +146,16 @@ function createLiveAttachmentRecoveryHandlers({ recoveryKind, bindingIdentityMat
         } else if (this.ready) {
           await this.reconcilePending(undefined, { readyOnly: true });
         }
-      }).catch(recoveryError => {
-        this.logger(`live attachment recovery failed: ${recoveryError.message}`);
       });
     };
     // A failed read or reconciliation here leaves the channel's intake barrier held, so the hand-off runs the recovery again.
     const recoveryTimer = scheduleImmediate('live attachment gap recovery', () => {
       this.liveAttachmentRecoveryTimers.delete(recoveryTimer);
-      this.recoveryHandoff.attempt(`live attachment gap ${intakeChannelId}`, recoverGap);
+      const key = `live attachment gap ${intakeChannelId}`;
+      this.recoveryHandoff.attempt(key, recoverGap)?.catch(recoveryError => {
+        this.logger(`live attachment recovery failed: ${recoveryError.message}`);
+        this.recoveryHandoff.retry(key, recoverGap);
+      });
     }, this.logger);
     this.liveAttachmentRecoveryTimers.add(recoveryTimer);
     this.attachmentIntakeRetryPendingChannels.add(intakeChannelId);
@@ -172,6 +176,8 @@ function createLiveAttachmentRecoveryHandlers({ recoveryKind, bindingIdentityMat
         } else {
           void this.retryPendingLiveAttachment(blockedChannelId).catch(error => {
             this.logger(`live attachment retry scheduling failed: ${error.message}`);
+            this.recoveryHandoff.retry(`live attachment release ${blockedChannelId}`,
+              () => this.releaseRecoveredAttachmentIntake(blockedChannelId));
           });
           continue;
         }
