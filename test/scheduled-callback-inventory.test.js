@@ -27,7 +27,7 @@ const UNGUARDED = {
   'src/discord/channel-provisioning.js': [1, 'topic migration deadline only aborts and rejects'],
   'src/discord/http-transport.js': [2, 'request deadlines only abort and reject'],
   'src/discord/reply-context-fetch.js': [1, 'fetch budget only aborts'],
-  'src/liaison-process.js': [3, 'process waits only resolve'],
+  'src/liaison-process.js': [2, 'process waits only resolve, and each is cleared when its wait ends'],
   'src/native-transcript.ts': [2, 'scan deadline only rejects and aborts the scan, yield only resolves'],
   'src/native/claude-identity.ts': [2, 'probe deadlines only destroy the socket and reject'],
   'src/native/codex-queue.ts': [2, 'send deadline and kill grace only signal the child and settle'],
