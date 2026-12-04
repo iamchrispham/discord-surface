@@ -120,8 +120,13 @@ function waitForRecoveryOperation(operation, signal, deadline, onDeadline = null
   });
 }
 
+// A caught value whose read throws carries no recovery kind.
 function recoveryKind(error) {
-  return error?.recoveryKind || null;
+  try {
+    return error?.recoveryKind || null;
+  } catch {
+    return null;
+  }
 }
 
 function interactionRejectionMessage(reason) {

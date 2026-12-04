@@ -1,3 +1,12 @@
+// A send failure can be any caught value, and reading or printing a revoked Proxy or a throwing getter throws.
+function replyFailureText(error) {
+  try {
+    return String(error?.message || error || 'reply failed');
+  } catch {
+    return `Non-Error value thrown: ${typeof error}`;
+  }
+}
+
 function createReplyLifecycleHandlers({ assertProvider, assertText, assertUuid, StaleGenerationError, assertNativeReplyFileManifest, BindingError, REPLY_LIMIT, AuthorizationError, NATIVE_ACK_RECEIPT, MESSAGE_STATES, now, NATIVE_REPLY_FILE_PHASES, splitReply, discordNonce, safeDetail, REPLY_COMPLETED_WITHOUT_POST, rowReplyPart }) {
   return {
     recordNativeReply({ provider, messageId, nativeId, generation, text, parts: prepartitionedParts, fileManifest = null }) {
@@ -176,7 +185,7 @@ function createReplyLifecycleHandlers({ assertProvider, assertText, assertUuid, 
       if (!message) throw new BindingError('message is unknown');
       if (![MESSAGE_STATES.REPLYING, MESSAGE_STATES.REPLY_UNKNOWN].includes(message.state)) return message;
       const next = unknown ? MESSAGE_STATES.REPLY_UNKNOWN : MESSAGE_STATES.REPLY_FAILED;
-      const text = String(error?.message || error || 'reply failed').slice(0, 1000);
+      const text = replyFailureText(error).slice(0, 1000);
       if (partIndex !== null) this.db.prepare('UPDATE reply_parts SET state=?, error=?, updated_at=? WHERE discord_id=? AND part_index=?').run(unknown ? 'unknown' : 'failed', text, now(), messageId, partIndex);
       this.db.prepare('UPDATE messages SET state=?, error=?, updated_at=? WHERE discord_id=?').run(next, text, now(), messageId);
       this.receipt(messageId, unknown ? 'reply-unknown' : 'reply-failed', { partIndex, error: text.slice(0, 200) });
