@@ -1,10 +1,10 @@
 'use strict';
 
 const {
-  test, assert, fs, http, path, spawn, once, EventEmitter, ClaudeChannel, SurfaceState, fixture, CLAUDE_ID,
+  test, assert, fs, http, path, spawn, once, EventEmitter, ClaudeChannel, SurfaceState, CLAUDE_ID,
   socketOwnership,
   SUITE_HOME_ROOT, SUITE_SHARED_TEMP_ROOT,
-  socketPath, removeSocketDirectory, closeListeningServer, requestOverSocket, waitForCondition
+  closeListeningServer, requestOverSocket, waitForCondition, scheduler, bindFixture, quietMcp
 } = require('./claude-socket-recovery-fixture');
 const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
 const { Server } = require('@modelcontextprotocol/sdk/server/index.js');
@@ -16,38 +16,6 @@ const { createDefaultMcp } = require('../src/claude-channel');
 const createClaudeListeners = require('../src/cli/claude-listeners');
 const claudeIdentity = require('../dist/native/claude-identity');
 const { MESSAGE_STATES, READINESS } = require('../src/state');
-
-function scheduler() {
-  const pending = [];
-  return {
-    schedule(callback) {
-      pending.push(callback);
-      return callback;
-    },
-    cancel(callback) {
-      const index = pending.indexOf(callback);
-      if (index >= 0) pending.splice(index, 1);
-    },
-    get pending() { return pending.length; },
-    release() { pending.shift()?.(); }
-  };
-}
-
-function bindFixture(t) {
-  const socket = socketPath(t, { cleanup: false });
-  const { dir, db, state } = fixture();
-  state.bind({ channelId: 'claude', guildId: 'guild-1', provider: 'claude', nativeId: CLAUDE_ID, workspace: dir, endpoint: socket }, { intakeCutoff: '100' });
-  t.after(() => state.close());
-  t.after(() => {
-    removeSocketDirectory(socket);
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
-  return { socket, dir, db, state };
-}
-
-function quietMcp() {
-  return { notification: async () => {}, close: async () => {} };
-}
 
 test('public start attaches after a same-process incumbent releases its listener', { timeout: 8000 }, async t => {
   const f = bindFixture(t);
@@ -636,10 +604,23 @@ test('Monitor SIGTERM cancels public startup while incumbent stays ready', { tim
   });
   const previousExitCode = process.exitCode;
   const monitorState = new SurfaceState(f.db);
-  let resolveRequest;
-  const requestStarted = new Promise(resolve => { resolveRequest = resolve; });
-  incumbent.server.once('request', request => {
-    if (request.url === '/identity') resolveRequest();
+  const [answerRequest] = incumbent.server.listeners('request');
+  const heldIdentityRequests = [];
+  let holdIdentity = true;
+  incumbent.server.removeAllListeners('request');
+  incumbent.server.on('request', (request, response) => {
+    if (holdIdentity && request.url === '/identity') {
+      heldIdentityRequests.push(request);
+      return;
+    }
+    answerRequest(request, response);
+  });
+  const probeOutcomes = [];
+  const originalProbe = claudeIdentity.probeClaudeChannel;
+  t.mock.method(claudeIdentity, 'probeClaudeChannel', (...args) => {
+    const pending = originalProbe(...args);
+    pending.then(() => probeOutcomes.push('answered'), error => probeOutcomes.push(error.message));
+    return pending;
   });
   const commands = createClaudeListeners({
     openState: () => ({ paths: { stateDir: f.dir, db: f.db }, state: monitorState }),
@@ -656,10 +637,12 @@ test('Monitor SIGTERM cancels public startup while incumbent stays ready', { tim
     process.exitCode = previousExitCode;
   });
 
-  await requestStarted;
+  await waitForCondition(() => heldIdentityRequests.length === 1, 'the identity probe must reach the incumbent and stay unanswered');
   assert.equal(typeof signals.get('SIGTERM'), 'function');
   signals.get('SIGTERM')('SIGTERM');
   await assert.rejects(starting, /stopped during incumbent wait/);
+  assert.deepEqual(probeOutcomes, ['Claude channel identity probe was cancelled']);
+  holdIdentity = false;
   assert.equal(incumbent.ready, true);
   assert.equal((await requestOverSocket(f.socket)).statusCode, 200);
 });
