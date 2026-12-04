@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { HANDOFF_INITIAL_DELAY_MS, HANDOFF_MAX_DELAY_MS, createRecoveryHandoff } = require('../src/discord/recovery-handoff');
+const { HANDOFF_FAILURE_LOG_INTERVAL_MS, HANDOFF_INITIAL_DELAY_MS, HANDOFF_MAX_DELAY_MS, createRecoveryHandoff } = require('../src/discord/recovery-handoff');
 
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
@@ -46,8 +46,10 @@ test('work that keeps failing runs again on a delay that doubles to a one minute
     await flush();
     assert.equal(runs, index + 1, `a run at ${delay} ms`);
   }
-  assert.equal(lines.length, delays.length - 1);
-  assert.equal(lines[0], 'recovery hand-off for reply 101 failed: database is locked');
+  assert.deepEqual(lines, [
+    'recovery hand-off for reply 101 failed: database is locked',
+    'recovery hand-off for reply 101 recovered after 3 minutes, 7 failed runs'
+  ]);
   await handoff.idle();
   // After a quiet minute the delay starts over.
   t.mock.timers.tick(HANDOFF_MAX_DELAY_MS + 1);
@@ -115,27 +117,158 @@ test('work running when stop begins is not queued again, after stop or after a r
   assert.equal(runs, 2);
 });
 
-test('per-key state is released once a key succeeds and its quiet minute passes, and when stop drops it', async t => {
+test('a key starts again at the first delay after its quiet minute, and after stop even inside that minute', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
   const handoff = createRecoveryHandoff({ logger: () => {} });
   const runs = [];
-  handoff.retry('legacy parent reconciliation', () => runs.push(Date.now()));
+  const legacy = () => handoff.retry('legacy parent reconciliation', () => runs.push(Date.now()));
+  legacy();
   t.mock.timers.tick(HANDOFF_INITIAL_DELAY_MS);
   // Work that fails again in a later callback inside the quiet minute still backs off.
-  handoff.retry('legacy parent reconciliation', () => runs.push(Date.now()));
+  legacy();
   t.mock.timers.tick(2 * HANDOFF_INITIAL_DELAY_MS);
   assert.deepEqual(runs, [1000, 3000]);
-  assert.deepEqual(handoff.keys(), ['legacy parent reconciliation']);
   t.mock.timers.tick(HANDOFF_MAX_DELAY_MS + 1);
-  handoff.retry('reply 101', () => runs.push(Date.now()));
-  assert.deepEqual(handoff.keys(), ['reply 101']);
-  // After its quiet minute the key starts over at the first delay.
-  handoff.retry('legacy parent reconciliation', () => runs.push(Date.now()));
+  legacy();
   t.mock.timers.tick(HANDOFF_INITIAL_DELAY_MS);
-  assert.deepEqual(runs, [1000, 3000, 64001, 64001]);
-  assert.deepEqual(handoff.keys().sort(), ['legacy parent reconciliation', 'reply 101']);
+  assert.deepEqual(runs, [1000, 3000, 64001]);
+  // Inside the quiet minute the next delay would double, but stop drops the key's delay with the queue.
   handoff.clear();
-  assert.deepEqual(handoff.keys(), []);
+  legacy();
+  t.mock.timers.tick(HANDOFF_INITIAL_DELAY_MS);
+  assert.deepEqual(runs, [1000, 3000, 64001, 65001]);
+});
+
+// Records each line with the mock clock's time, so a test reads when a line was written as well as what it says.
+function timedLines() {
+  const lines = [];
+  return { lines, logger: line => lines.push([Date.now(), line]) };
+}
+
+// Ticks the mock clock one second at a time until it reaches `until`, letting each due run go first.
+async function runUntil(t, until) {
+  while (Date.now() < until) {
+    t.mock.timers.tick(1000);
+    await flush();
+  }
+}
+
+test('a failure that repeats unchanged is logged when it starts, then once an hour, and once when it clears', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
+  const { lines, logger } = timedLines();
+  const handoff = createRecoveryHandoff({ logger });
+  const hour = HANDOFF_FAILURE_LOG_INTERVAL_MS;
+  let message = 'canonical command not found';
+  let failures = 0;
+  let failing = true;
+  handoff.retry('decision recovery 1000', () => {
+    if (!failing) return;
+    failures += 1;
+    throw new Error(message);
+  });
+  await runUntil(t, 3 * hour + 2 * HANDOFF_MAX_DELAY_MS);
+  const failedRuns = failures;
+  assert.equal(failedRuns > 180, true, `${failedRuns} failed runs`);
+  assert.deepEqual(lines.map(([at]) => at), [1000, 3_603_000, 7_203_000, 10_803_000]);
+  assert.equal(lines[0][1], 'recovery hand-off for decision recovery 1000 failed: canonical command not found');
+  assert.match(lines[1][1], /^recovery hand-off for decision recovery 1000 still failing after 1 hour, \d+ failed runs: canonical command not found$/);
+  assert.match(lines[3][1], /still failing after 3 hours, \d+ failed runs: canonical command not found$/);
+  // A changed text writes a line at once, and only the first change in an hour does.
+  message = 'canonical child returned a different operation';
+  await runUntil(t, Date.now() + HANDOFF_MAX_DELAY_MS);
+  message = 'canonical settle exited with status 1';
+  await runUntil(t, Date.now() + HANDOFF_MAX_DELAY_MS);
+  failing = false;
+  await runUntil(t, Date.now() + HANDOFF_MAX_DELAY_MS);
+  assert.deepEqual(lines.slice(4).map(([, line]) => line), [
+    `recovery hand-off for decision recovery 1000 still failing after 3 hours, ${failedRuns + 1} failed runs: canonical child returned a different operation`,
+    `recovery hand-off for decision recovery 1000 recovered after 3 hours, ${failedRuns + 2} failed runs`
+  ]);
+  // The next failure starts a new episode with its own first line.
+  handoff.retry('decision recovery 1000', () => { throw new Error('canonical command not found'); });
+  await runUntil(t, Date.now() + HANDOFF_MAX_DELAY_MS);
+  assert.equal(lines.at(-1)[1], 'recovery hand-off for decision recovery 1000 failed: canonical command not found');
+  handoff.clear();
+});
+
+test('a failure whose text changes on every run still writes at most two lines an hour', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
+  const { lines, logger } = timedLines();
+  const handoff = createRecoveryHandoff({ logger });
+  let runs = 0;
+  handoff.retry('reply 101', () => {
+    runs += 1;
+    throw new Error(`connect ETIMEDOUT 162.159.135.${runs}:443`);
+  });
+  await runUntil(t, 3 * HANDOFF_FAILURE_LOG_INTERVAL_MS);
+  assert.equal(runs > 180, true, `${runs} runs`);
+  assert.equal(lines.length <= 8, true, lines.map(([at, line]) => `${at} ${line}`).join('\n'));
+  // Any three lines in a row span at least an hour.
+  for (let index = 2; index < lines.length; index += 1) {
+    assert.equal(lines[index][0] - lines[index - 2][0] >= HANDOFF_FAILURE_LOG_INTERVAL_MS, true, `lines ${index - 2} to ${index}`);
+  }
+  handoff.clear();
+});
+
+test('a failing key\'s line state outlives a slow run past its quiet minute, and stop releases it', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
+  const { lines, logger } = timedLines();
+  let active = true;
+  const handoff = createRecoveryHandoff({ logger, active: () => active });
+  // Each run takes two minutes on the mock clock before it fails.
+  const slow = () => new Promise((resolve, reject) => setTimeout(() => reject(new Error('canonical run timed out')), 2 * HANDOFF_MAX_DELAY_MS));
+  handoff.retry('decision recovery 1000', slow);
+  // A run that ends past the key's quiet minute starts its delay over, and that must not start the failure over.
+  await runUntil(t, 10 * HANDOFF_MAX_DELAY_MS);
+  assert.deepEqual(lines.map(([, line]) => line), ['recovery hand-off for decision recovery 1000 failed: canonical run timed out']);
+  // Stop releases it: once the run in flight has ended, the same failure after a restart is a new first line.
+  active = false;
+  handoff.clear();
+  await runUntil(t, Date.now() + 2 * HANDOFF_MAX_DELAY_MS);
+  active = true;
+  const before = lines.length;
+  handoff.retry('decision recovery 1000', () => { throw new Error('canonical run timed out'); });
+  await runUntil(t, Date.now() + HANDOFF_INITIAL_DELAY_MS);
+  assert.deepEqual(lines.slice(before).map(([, line]) => line), ['recovery hand-off for decision recovery 1000 failed: canonical run timed out']);
+  handoff.clear();
+});
+
+test('a failure a caller hands over is logged by the same rule, and a run that hands its key back has not recovered', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
+  const { lines, logger } = timedLines();
+  const handoff = createRecoveryHandoff({ logger });
+  let handsBack = true;
+  // Like a decision recovery whose catch hands its failure over while the rerun that started it is still running.
+  const rerun = () => {
+    if (handsBack) handoff.retry('decision recovery 1000', rerun, new Error('canonical command not found'));
+  };
+  rerun();
+  rerun();
+  await runUntil(t, 10 * HANDOFF_MAX_DELAY_MS);
+  assert.deepEqual(lines.map(([, line]) => line), ['recovery hand-off for decision recovery 1000 failed: canonical command not found']);
+  handsBack = false;
+  await runUntil(t, Date.now() + HANDOFF_MAX_DELAY_MS);
+  assert.match(lines.at(-1)[1], /^recovery hand-off for decision recovery 1000 recovered after 10 minutes, \d+ failed runs$/);
+  assert.equal(lines.length, 2);
+});
+
+test('a caught value that is not an Error is a failure, and is logged by the same rule', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
+  const { lines, logger } = timedLines();
+  const handoff = createRecoveryHandoff({ logger });
+  const unreadableMessage = { get message() { throw new Error('message getter failed'); } };
+  const caught = [undefined, undefined, Object.create(null), unreadableMessage, 0];
+  let runs = 0;
+  const rerun = () => Promise.reject(caught[Math.min(runs++, caught.length - 1)]);
+  // A caller that caught undefined still hands over a failure.
+  handoff.retry('reply 101', rerun, undefined);
+  await runUntil(t, 10 * HANDOFF_MAX_DELAY_MS);
+  assert.equal(runs > 10, true, `${runs} runs`);
+  assert.deepEqual(lines, [
+    [0, 'recovery hand-off for reply 101 failed: undefined'],
+    [7000, 'recovery hand-off for reply 101 still failing after 7 seconds, 4 failed runs: a value that cannot be printed']
+  ]);
+  handoff.clear();
 });
 
 test('a stopped hand-off drops its queue and takes no new work, so startup recovery owns it', async t => {

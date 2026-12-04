@@ -264,6 +264,14 @@ async function flushUntil(condition, rounds = 200) {
   return condition();
 }
 
+// True when the hand-off has no rerun queued or running.
+async function handoffIdle(handoff) {
+  let idle = false;
+  handoff.idle().then(() => { idle = true; });
+  await flush();
+  return idle;
+}
+
 // Fires the hand-off's first retry on the mock clock, then gives the rerun real timers for its own work.
 async function runHandoff(t, gateway) {
   t.mock.timers.tick(HANDOFF_INITIAL_DELAY_MS);
@@ -555,6 +563,12 @@ test('a thread message held behind a custody recovery whose read gets a 503 is r
     return fetchChannel.call(this, id);
   };
   f.gateway.recoveryTimeoutMs = 50;
+  const handedOff = [];
+  const retry = f.gateway.recoveryHandoff.retry;
+  f.gateway.recoveryHandoff.retry = (key, ...rest) => {
+    handedOff.push(key);
+    return retry(key, ...rest);
+  };
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const pass = f.gateway.reconcilePending();
   await flush();
@@ -563,7 +577,7 @@ test('a thread message held behind a custody recovery whose read gets a 503 is r
   f.fail({ ...unavailable, id: '2000' });
   answerLookup();
   assert.equal(await flushUntil(() => heldBy503(f.boundary('2000'))), true, lines.join('\n'));
-  assert.equal(await flushUntil(() => f.gateway.recoveryHandoff.keys().length > 0), true, lines.join('\n'));
+  assert.equal(await flushUntil(() => handedOff.length > 0), true, lines.join('\n'));
   f.fail(null);
   assert.equal(f.dispatched.length, 0);
   await runHandoff(t, f.gateway);
@@ -593,7 +607,7 @@ test('a recovery pass a disconnect stops reports no error and queues nothing, ev
   f.gateway.boundDisconnect(null, 1006);
   assert.deepEqual(await resumed, { ready: false, state: 'stopped' });
   assert.deepEqual(await f.gateway.recoverTransport('probe', f.gateway.lifecycleEpoch - 1, ['1000']), { ready: false, state: 'stopped' });
-  assert.deepEqual({ handedOff, queued: f.gateway.recoveryHandoff.keys() }, { handedOff: [], queued: [] });
+  assert.deepEqual({ handedOff, idle: await handoffIdle(f.gateway.recoveryHandoff) }, { handedOff: [], idle: true });
 });
 
 test('a child thread held by a 503 does not hold up a catch-up of its parent channel', { timeout: 30_000 }, async t => {
@@ -706,7 +720,15 @@ test('a live attachment gap whose history read fails across several reruns keeps
   const gapped = f.message('101', '1000');
   f.history.set('1000', [gapped]);
   f.fail({ ...unavailable, id: '1000' });
-  const failedReruns = () => lines.filter(line => line.startsWith('recovery hand-off for live attachment gap 1000')).length;
+  const recoverTransport = f.gateway.recoverTransport;
+  let failedPasses = 0;
+  f.gateway.recoverTransport = async function (reason, ...rest) {
+    const recovery = await recoverTransport.call(this, reason, ...rest);
+    if (reason === 'live-attachment-gap' && recovery.error) failedPasses += 1;
+    return recovery;
+  };
+  // The first failed pass is the gap's own attempt, and each one after it is a hand-off rerun.
+  const failedReruns = () => failedPasses - 1;
   t.mock.timers.enable({ apis: ['setTimeout'] });
   await f.gateway.recordLiveAttachmentGap(gapped, f.state.getBinding('1000'), attachmentFailure());
   assert.equal(await flushUntil(() => lines.some(line => line.startsWith('live attachment recovery failed:'))), true, lines.join('\n'));
@@ -720,6 +742,11 @@ test('a live attachment gap whose history read fails across several reruns keeps
   assert.equal(await flushUntil(() => !f.gateway.attachmentIntakeBlockedChannels.has('1000')), true, lines.join('\n'));
   assert.ok(f.state.getMessage('101'));
   assert.equal(failedReruns(), 3);
+  // Three failed reruns write the first failure and the recovery, not a line each.
+  const handoffLines = lines.filter(line => line.startsWith('recovery hand-off for live attachment gap 1000'));
+  assert.equal(handoffLines.length, 2, handoffLines.join('\n'));
+  assert.match(handoffLines[0], / failed: Discord HTTP 503/);
+  assert.match(handoffLines[1], / recovered after \d+ seconds?, 3 failed runs$/);
 });
 
 test('an intake boundary retry whose history read fails across several reruns takes the message in once a read succeeds', { timeout: 30_000 }, async t => {
