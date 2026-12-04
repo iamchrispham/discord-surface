@@ -158,7 +158,7 @@ const ACTIVE_STATES = new Set([
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const { REPLY_LIMIT, splitReply } = require('./reply-text');
 
-const { StateCorruptError } = require('./state/errors');
+const { StateCorruptError, markRaisedInTransaction } = require('./state/errors');
 class BindingError extends Error {}
 const configurationHandlers = createConfigurationHandlers({ assertText, BindingError });
 class AuthorizationError extends Error {}
@@ -538,7 +538,7 @@ class SurfaceState {
       if (!readOnly) fs.chmodSync(dbPath, 0o600);
     } catch (error) {
       try { this.db?.close(); } catch {}
-      throw new StateCorruptError(`state database is not usable: ${error.message}`);
+      throw new StateCorruptError(`state database is not usable: ${error.message}`, { cause: error });
     }
     this.dbPath = dbPath;
     this.readMachineId = typeof options.machineIdReader === 'function' ? options.machineIdReader : readOsMachineId;
@@ -594,6 +594,7 @@ class SurfaceState {
       return value;
     } catch (error) {
       try { this.db.exec('ROLLBACK'); } catch {}
+      markRaisedInTransaction(error);
       throw error;
     }
   }

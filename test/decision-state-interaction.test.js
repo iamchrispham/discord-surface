@@ -17,8 +17,10 @@ const {
   UnresolvedWorkError,
   SurfaceState
 } = require('../src/state');
+const { raisedInTransaction } = require('../src/state/errors');
 const { NATIVE_ID, fixture, closeFixture, presentation, click, decisionInteraction, decisionJson, presented, materializedWinner, canonicalRoute } = require('./decision-state-fixture');
-const UNBIND_UNRESOLVED = error => error instanceof UnresolvedWorkError && /cannot unbind while work is unresolved/.test(error.message);
+const UNBIND_UNRESOLVED = error => error instanceof UnresolvedWorkError && /cannot unbind while work is unresolved/.test(error.message) &&
+  !raisedInTransaction(error);
 
 test('native return advances from in-flight to submitted across reopen', () => {
   const fixtureState = fixture();
@@ -177,7 +179,7 @@ test('pre-row decision custody blocks binding mutation without adding a post-row
     assert.throws(() => state.rebind({
       ...state.getBinding('channel'),
       nativeId: '7b7b7b7b-7b7b-4b7b-8b7b-7b7b7b7b7b7b'
-    }), error => error instanceof UnresolvedWorkError && /cannot rebind while work drains/.test(error.message));
+    }), error => error instanceof UnresolvedWorkError && /cannot rebind while work drains/.test(error.message) && !raisedInTransaction(error));
 
     assert.equal(state.importDecisionWinner('interaction-1', materializedWinner()).accepted, true);
     assert.throws(() => state.unbind('channel'), UNBIND_UNRESOLVED);

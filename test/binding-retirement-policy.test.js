@@ -9,6 +9,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { runDirectPost } = require('../src/direct-post');
+const { raisedInTransaction } = require('../src/state/errors');
 const {
   CODEX_A, CODEX_B, CODEX_C, CLAUDE_A, CLAUDE_B, GUILD, createFixture, bindConductor,
   bindOrdinary, bindOrdinaryClaude, enroll, seedQueuedWork, seedAttempt, seedOutcome,
@@ -35,6 +36,8 @@ const REBIND_PATTERN = /cannot rebind while a publication is unresolved/;
 const UNBIND_PATTERN = /cannot unbind while work is unresolved/;
 const HANDOFF_PATTERN = /cannot handoff while work is unresolved/;
 const RELOCATION_PATTERN = /ordinary binding root relocation has unresolved post custody/;
+// These refusals also have a precheck before the transaction, which raises them for a held POST.
+const PRECHECK_PATTERNS = new Set([UNBIND_PATTERN, HANDOFF_PATTERN]);
 
 function heldRow(name, channelId, provider, ordinary, bind, pattern, refuse, succeed) {
   return {
@@ -103,7 +106,7 @@ for (const row of HELD_ROWS) {
     const held = await heldPost(t, f, ctx.held);
     const before = captureCustody(f.state, ctx.channelId);
     assert.equal(f.state.hasUnresolvedBindingPost(ctx.channelId), true, 'admitted publication holds the channel');
-    assert.throws(ctx.refuse, ctx.pattern);
+    assert.throws(ctx.refuse, error => ctx.pattern.test(error.message) && raisedInTransaction(error) !== PRECHECK_PATTERNS.has(ctx.pattern));
     assertCustodyUnchanged(f.state, ctx.channelId, before);
     held.release();
     assert.equal((await held.pending).status, 'sent', 'the held request completes as sent');
@@ -168,7 +171,7 @@ for (const row of SENTINEL_ROWS) {
     const ctx = row.setup(f);
     sentinel(f.state);
     const before = captureCustody(f.state, ctx.channelId);
-    assert.throws(ctx.run, ctx.pattern);
+    assert.throws(ctx.run, error => ctx.pattern.test(error.message) && raisedInTransaction(error));
     assertCustodyUnchanged(f.state, ctx.channelId, before);
   });
 }
@@ -186,7 +189,8 @@ test('admission committed after the outer precheck is still caught inside the tr
     }
     return real(channelId);
   };
-  assert.throws(() => f.state.unbind('101', { expectedBinding: binding }), /cannot unbind while work is unresolved/);
+  assert.throws(() => f.state.unbind('101', { expectedBinding: binding }),
+    error => UNBIND_PATTERN.test(error.message) && raisedInTransaction(error));
   assert.equal(calls, 2, 'the in-transaction guard re-read custody');
   assert.equal(f.state.getBinding('101').active, true, 'the raced retirement did not commit');
 });
