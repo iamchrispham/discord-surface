@@ -74,8 +74,14 @@ async function nextPass({ waitScheduler, starting }) {
   await waitForCondition(() => starting.settled || waitScheduler.pending > 0, 'waiter must settle or keep waiting');
 }
 
-const WAIT_LIMIT_MS = 5 * 60_000;
 const MINUTE_MS = 60_000;
+const HOUR_MS = 60 * MINUTE_MS;
+
+// Moves the injected clock to elapsedMs after the wait began and lets the wait recheck once.
+async function passAt(waiting, elapsedMs) {
+  waiting.waitScheduler.advance(elapsedMs - waiting.waitScheduler.now());
+  await nextPass(waiting);
+}
 
 test('a newcomer meeting a stopping listener that answers 503 waits and then attaches', { timeout: 8000 }, async t => {
   const f = bindFixture(t);
@@ -87,7 +93,7 @@ test('a newcomer meeting a stopping listener that answers 503 waits and then att
   await assertAttachesAfter(stopping, waiting, f.socket);
 });
 
-test('the wait logs when it starts and once a minute, naming the earlier listener process', { timeout: 8000 }, async t => {
+test('the wait logs when it starts, each minute for 5 minutes, then each hour, naming the earlier listener process', { timeout: 8000 }, async t => {
   const f = bindFixture(t);
   await stoppingIncumbent(t, f);
   const lines = [];
@@ -98,68 +104,64 @@ test('the wait logs when it starts and once a minute, naming the earlier listene
   assert.equal(lines.length, 1);
   assert.match(lines[0], namesIncumbent);
 
-  waitScheduler.advance(MINUTE_MS - 1);
-  await nextPass(waiting);
-  assertWaiting(starting);
-  assert.equal(lines.length, 1, 'no progress line before a full minute');
-  waitScheduler.advance(1);
-  await nextPass(waiting);
-  assert.equal(lines.length, 2);
-  assert.match(lines[1], namesIncumbent);
-  await nextPass(waiting);
-  assert.equal(lines.length, 2, 'one progress line per minute');
-  waitScheduler.advance(MINUTE_MS);
-  await nextPass(waiting);
-  assertWaiting(starting);
-  assert.equal(lines.length, 3);
-  assert.match(lines[2], namesIncumbent);
+  const expected = [
+    [MINUTE_MS - 1, null], [MINUTE_MS, '1 minute'], [MINUTE_MS + 1000, null], [2 * MINUTE_MS, '2 minutes'],
+    [3 * MINUTE_MS, '3 minutes'], [4 * MINUTE_MS, '4 minutes'], [5 * MINUTE_MS, '5 minutes'], [6 * MINUTE_MS, null],
+    [HOUR_MS - 1, null], [HOUR_MS, '1 hour'], [2 * HOUR_MS - 1, null], [2 * HOUR_MS, '2 hours']
+  ];
+  for (const [elapsedMs, waited] of expected) {
+    const before = lines.length;
+    await passAt(waiting, elapsedMs);
+    assertWaiting(starting);
+    if (!waited) {
+      assert.equal(lines.length, before, `no line at ${elapsedMs} ms`);
+      continue;
+    }
+    assert.equal(lines.length, before + 1, `one line at ${elapsedMs} ms`);
+    assert.match(lines.at(-1), new RegExp(`\\b${waited}\\b.*\\bpid ${process.pid}\\b`));
+  }
 
   await waiter.stop();
   await assert.rejects(starting.promise, /stopped during incumbent wait/);
   assert.equal(waitScheduler.pending, 0, 'a stopped wait leaves no recheck timer');
-  waitScheduler.advance(WAIT_LIMIT_MS);
-  assert.equal(lines.length, 3, 'a stopped wait logs nothing more');
+  const logged = lines.length;
+  waitScheduler.advance(3 * HOUR_MS);
+  assert.equal(lines.length, logged, 'a stopped wait logs nothing more');
 });
 
-test('a wait that reaches its limit fails startup and leaves the earlier listener in place', { timeout: 8000 }, async t => {
-  const f = bindFixture(t);
-  const { stopping, finishClose } = await stoppingIncumbent(t, f);
-  const lockPath = socketOwnership.lockPathForSocket(f.socket);
-  const incumbentLock = socketOwnership.readSocketLockOwnerSnapshot(lockPath);
-  const incumbentSocket = socketOwnership.socketPathIdentity(f.socket);
-  const lines = [];
-  const waiting = await startWaiter(t, f, { logger: line => lines.push(line) });
-  const { waiter, waitScheduler, starting } = waiting;
-  assertWaiting(starting);
-
-  waitScheduler.advance(WAIT_LIMIT_MS);
-  await nextPass(waiting);
-  assert.equal(starting.settled, true, 'the newcomer must give up at the limit');
-  await assert.rejects(starting.promise, /Claude channel socket already exists; stop its owner first/);
-  assert.equal(waiter.ready, false);
-  assert.equal(waitScheduler.pending, 0, 'a wait that gave up leaves no recheck timer');
-  assert.match(lines.at(-1), new RegExp(`\\bpid ${process.pid}\\b.*\\b5 minutes\\b`));
-  assert.ok(socketOwnership.sameSocketLockOwnerSnapshot(incumbentLock, socketOwnership.readSocketLockOwnerSnapshot(lockPath)));
-  assert.deepEqual(socketOwnership.socketPathIdentity(f.socket), incumbentSocket);
-
-  finishClose();
-  await stopping;
-  assert.equal(lockHeld(f.socket), false, 'the newcomer took no lock');
-  assert.equal(fs.existsSync(f.socket), false, 'the newcomer bound no socket');
-});
-
-test('a stop that finishes just before the limit still attaches', { timeout: 8000 }, async t => {
+test('a stop held past 5 minutes still hands over when it finishes', { timeout: 8000 }, async t => {
   const f = bindFixture(t);
   const { stopping, finishClose } = await stoppingIncumbent(t, f);
   const waiting = await startWaiter(t, f);
 
-  waiting.waitScheduler.advance(WAIT_LIMIT_MS - 1);
-  await nextPass(waiting);
-  assertWaiting(waiting.starting);
+  for (const elapsedMs of [5 * MINUTE_MS, 6 * MINUTE_MS, 2 * HOUR_MS]) {
+    await passAt(waiting, elapsedMs);
+    assertWaiting(waiting.starting);
+  }
   finishClose();
-  await stopping;
-  waiting.waitScheduler.advance(1);
   await assertAttachesAfter(stopping, waiting, f.socket);
+});
+
+test('a healthy earlier listener serving past 5 minutes is still waited on and keeps its socket', { timeout: 8000 }, async t => {
+  const f = bindFixture(t);
+  const incumbent = new ClaudeChannel({ state: f.state, nativeId: CLAUDE_ID, socketPath: f.socket, mcp: quietMcp() });
+  await incumbent.start();
+  t.after(async () => { await incumbent.stop().catch(() => {}); });
+  const lockPath = socketOwnership.lockPathForSocket(f.socket);
+  const incumbentLock = socketOwnership.readSocketLockOwnerSnapshot(lockPath);
+  const incumbentSocket = socketOwnership.socketPathIdentity(f.socket);
+  const waiting = await startWaiter(t, f);
+
+  for (const elapsedMs of [5 * MINUTE_MS, 6 * MINUTE_MS, 2 * HOUR_MS]) {
+    await passAt(waiting, elapsedMs);
+    assertWaiting(waiting.starting);
+  }
+  assert.equal(incumbent.ready, true);
+  assert.equal((await requestOverSocket(f.socket)).statusCode, 200);
+  assert.ok(socketOwnership.sameSocketLockOwnerSnapshot(incumbentLock, socketOwnership.readSocketLockOwnerSnapshot(lockPath)));
+  assert.deepEqual(socketOwnership.socketPathIdentity(f.socket), incumbentSocket);
+
+  await assertAttachesAfter(incumbent.stop(), waiting, f.socket);
 });
 
 test('a newcomer meeting a stopping listener whose socket is already gone waits for its lock', { timeout: 8000 }, async t => {
