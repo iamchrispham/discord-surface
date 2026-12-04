@@ -303,7 +303,7 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
   } catch (error) {
     if (!current()) return false;
     if (!checkpointOnly) {
-      const recoveryKind = (error as { recoveryKind?: string }).recoveryKind;
+      const recoveryKind = (error as { recoveryKind?: string })?.recoveryKind;
       const deadlineReached = recoveryKind === CODEX_VALIDATION_KINDS.DEADLINE;
       if (deadlineReached && !recoveryAttempted) {
         if (!retryableHold) {
