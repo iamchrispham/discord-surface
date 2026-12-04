@@ -13,6 +13,7 @@ const { createTransportReceiptDelivery } = require('./transport-receipts');
 const { createOwnerAdmission } = require('./owner-admission');
 const { optionalReplyContext } = require('./reply-context-fetch');
 const { createReplyDelivery } = require('./reply-delivery');
+const { caughtError } = require('./recovery-fetch');
 
 function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDiscordIds, bindingIdentityMatches, eventToInput, classifyReplyError }) {
   const { state, stateDir = path.dirname(state.dbPath), providers, sendReply, sendTransportReceipt, prepareReply, trackReceipt, observeOptions = {},
@@ -179,7 +180,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     try {
       dispatched = await provider.dispatchCourier(authorized.envelope, { signal: dispatchOptions.signal });
     } catch (error) {
-      dispatched = { status: COURIER_OUTCOMES.UNCERTAIN, error };
+      dispatched = { status: COURIER_OUTCOMES.UNCERTAIN, error: caughtError(error) };
     }
     const status = courierDispatchStatus(dispatched);
     state.authorizeCourierAttempt(message.id, claimed.attempt.attemptId, input);

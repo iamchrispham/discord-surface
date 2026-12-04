@@ -18,6 +18,7 @@ const { conductorMarkerMatches } = require('./topic');
 const { readDirectPostFileSnapshot } = require('./direct-post-file');
 const { assertPublicThread, historyPermission, recoverThread } = require('./discord/thread-enrollment');
 const {
+  caughtError,
   classifyRecoveryFailure,
   isInterruptedRetryBoundary,
   isPreAdoptionRetryableThread,
@@ -413,7 +414,7 @@ class DiscordGateway {
       if (route?.enrollment) {
         try { assertPublicThread(message.channel, binding, route.deliveryChannelId, this.client.user); }
         catch (error) {
-          this.markThreadBoundary(route.deliveryChannelId, THREAD_STATES.UNAVAILABLE, error.message, null, null, binding);
+          this.markThreadBoundary(route.deliveryChannelId, THREAD_STATES.UNAVAILABLE, classifyRecoveryFailure(error).detail, null, null, binding);
           return;
         }
       }
@@ -440,10 +441,10 @@ class DiscordGateway {
               await this.recordLiveAttachmentGap(message, binding, error, controller.signal);
               gapRecorded = true;
             } catch (recoveryError) {
-              this.logger(`live attachment gap recovery failed: ${recoveryError.message}`);
+              this.logger(`live attachment gap recovery failed: ${caughtError(recoveryError).message}`);
             }
           }
-          this.logger(`message handling failed: ${error.message}`);
+          this.logger(`message handling failed: ${caughtError(error).message}`);
           if (!gapRecorded) this.recoveryHandoff.retry(`live intake ${message?.channelId}`, () => this.catchUpLiveIntake(message));
         })
         .finally(() => {
@@ -461,7 +462,7 @@ class DiscordGateway {
       this.controllers.add(controller);
       const work = this.handleInteraction(interaction, controller.signal)
         .catch(error => {
-          this.logger(`interaction handling failed: ${error.message}`);
+          this.logger(`interaction handling failed: ${caughtError(error).message}`);
           // Accepted custody and an admitted click are both picked up by a reconciliation scoped to this interaction.
           this.recoveryHandoff.retry(`interaction ${interaction?.id}`, () => this.reconcilePending(undefined, {
             readyOnly: true,
@@ -523,7 +524,8 @@ class DiscordGateway {
           timeoutMs: this.interactionCallbackTimeoutMs
         });
       } catch (error) {
-        result = { outcome: 'unknown', reason: String(error?.message || error).slice(0, 200) };
+        const failure = caughtError(error);
+        result = { outcome: 'unknown', reason: String(failure.message || failure).slice(0, 200) };
       }
       this.state.recordInteractionCallbackOutcome(parsed.id, result.outcome, {
         ...(result.responseMessageId ? { responseMessageId: result.responseMessageId } : {}),
@@ -577,8 +579,9 @@ class DiscordGateway {
         timeoutMs: this.interactionCallbackTimeoutMs
       });
     } catch (error) {
-      this.logger(`Discord interaction rejection callback failed: ${error.message}`);
-      return { outcome: 'unknown', reason: String(error?.message || error).slice(0, 200) };
+      const failure = caughtError(error);
+      this.logger(`Discord interaction rejection callback failed: ${failure.message}`);
+      return { outcome: 'unknown', reason: String(failure.message || failure).slice(0, 200) };
     }
   }
 
@@ -671,7 +674,7 @@ class DiscordGateway {
       channelIds,
       messageIds
     }).catch(recoveryError => {
-      this.logger(`legacy parent recovery after thread boundary failed: ${recoveryError.message}`);
+      this.logger(`legacy parent recovery after thread boundary failed: ${caughtError(recoveryError).message}`);
       // The pass started after the queue was cleared, so its channels go back for the hand-off to run again.
       const pending = this.pendingLegacyParentRecoveryChannels ||= new Set();
       const pendingThreads = this.pendingLegacyParentRecoveryThreads ||= new Map();
@@ -731,7 +734,7 @@ class DiscordGateway {
     this.liveCheckpointController?.abort();
     for (const binding of this.state.listBindings().filter(item => item.active)) {
       try { this.state.setBindingReadiness(binding.channelId, READINESS.RECOVERING, detail, binding); }
-      catch (error) { this.logger(`Discord disconnect readiness update failed: ${error.message}`); }
+      catch (error) { this.logger(`Discord disconnect readiness update failed: ${caughtError(error).message}`); }
     }
   }
 
@@ -779,12 +782,12 @@ class DiscordGateway {
       }
       return result;
     })().catch(error => {
-      this.logger(`Discord recovery failed: ${error.message}`);
+      this.logger(`Discord recovery failed: ${caughtError(error).message}`);
       // A later disconnect or stop moves the connection epoch, and the recovery that connection starts owns the work.
       this.recoveryHandoff.retry(`reconnect recovery ${connectionEpoch}`, () => {
         if (connectionEpoch === this.connectionEpoch) return this.beginReconnectRecovery(reason);
       });
-      return { ready: false, state: recoveryKind(error) || 'unavailable', error };
+      return { ready: false, state: recoveryKind(error) || 'unavailable', error: caughtError(error) };
     });
     this.reconnectPromise = task;
     task.finally(() => {
@@ -961,7 +964,7 @@ class DiscordGateway {
             channelIds: reconcileOnlyChannels
           });
         }
-      }).catch(error => this.logger(`Deferred ordinary handoff recovery failed: ${error.message}`)).finally(() => {
+      }).catch(error => this.logger(`Deferred ordinary handoff recovery failed: ${caughtError(error).message}`)).finally(() => {
         if (this.stopping) return;
         if (this.deferredHandoffRecoveryChannels.size || this.pendingHandoffRecoveryChannels.size) {
           const deferredChannels = [];
@@ -1047,7 +1050,7 @@ class DiscordGateway {
       if (result.error) throw result.error;
     };
     recoverAndReconcile().catch(recoveryError => {
-      this.logger(`Claude endpoint recovery failed: ${recoveryError.message}`);
+      this.logger(`Claude endpoint recovery failed: ${caughtError(recoveryError).message}`);
       this.handOffFailedRecovery('Claude endpoint unavailable', lifecycleEpoch);
     });
   }
@@ -1135,7 +1138,7 @@ class DiscordGateway {
     const recoverChannel = (channelId, retryDeadline) => this.recoverTransport(reason, lifecycleEpoch, [channelId], retryDeadline)
       .then(recovery => { if (recovery.error) throw recovery.error; })
       .catch(error => {
-        this.logger(`Discord intake retry for ${channelId} failed: ${error.message}`);
+        this.logger(`Discord intake retry for ${channelId} failed: ${caughtError(error).message}`);
         this.recoveryHandoff.retry(`intake boundary retry ${channelId}`, () => scheduleRecoveryRetry(channelId, Date.now() + this.recoveryTimeoutMs));
       });
     let failure = null;
@@ -1386,7 +1389,7 @@ class DiscordGateway {
           failure ||= { ready: false, state: current?.state || 'unavailable', error };
           continue;
         }
-        const transientChannelLookup = isRetryableFetchBoundary(READINESS.UNAVAILABLE, error?.message);
+        const transientChannelLookup = error instanceof Error && isRetryableFetchBoundary(READINESS.UNAVAILABLE, error.message);
         const nativeProofRetry = typeof nativeProofRetryDetail === 'string' &&
           (!recoveryAttempted || transientChannelLookup);
         const classified = classifyRecoveryFailure(error);
@@ -1395,7 +1398,7 @@ class DiscordGateway {
         const recorded = await recordOwnedBoundary(binding, null, retryState, retryDetail,
           ownedBoundary?.recovered_through_id, null, signal, deadline, ownedBoundary);
         if (recorded?.watermark) ownedBoundary = recorded.watermark;
-        if (!recorded?.concurrentReady) failure ||= { ready: false, state: retryState, error };
+        if (!recorded?.concurrentReady) failure ||= { ready: false, state: retryState, error: caughtError(error) };
         continue;
       }
       if (!currentRecovery()) {
@@ -1438,16 +1441,16 @@ class DiscordGateway {
           const classified = classifyRecoveryFailure(error);
           let detail = classified.detail;
           if (kind !== CODEX_VALIDATION_KINDS.DEADLINE && preflightReason && binding.provider === 'claude') {
-            detail = `${CLAUDE_ENDPOINT_UNAVAILABLE_PREFIX} ${error.message}`;
+            detail = `${CLAUDE_ENDPOINT_UNAVAILABLE_PREFIX} ${classified.detail}`;
           } else if (kind !== CODEX_VALIDATION_KINDS.DEADLINE && preflightReason && binding.provider === 'codex') {
-            detail = `Codex transcript proof unavailable before event write: ${error.message}`;
+            detail = `Codex transcript proof unavailable before event write: ${classified.detail}`;
           }
           const nativeDeadline = binding.provider === 'codex' && kind === CODEX_VALIDATION_KINDS.DEADLINE;
           if (nativeDeadline) detail = nativeProofDeadlineDetail(NATIVE_PROOF_PHASES.PREFLIGHT, deadline);
           const heldState = nativeDeadline ? READINESS.UNAVAILABLE : classified.state;
           const recorded = await recordOwnedBoundary(binding, channel, heldState, detail, ownedBoundary?.recovered_through_id, null, signal, deadline, ownedBoundary);
           if (recorded?.watermark) ownedBoundary = recorded.watermark;
-          if (!recorded?.concurrentReady) failure ||= { ready: false, state: heldState, error };
+          if (!recorded?.concurrentReady) failure ||= { ready: false, state: heldState, error: caughtError(error) };
           continue;
         } finally {
           signal?.removeEventListener('abort', relayAbort);
@@ -1590,7 +1593,7 @@ class DiscordGateway {
         const classified = classifyRecoveryFailure(error);
         const recorded = await recordOwnedBoundary(binding, channel, classified.state, classified.detail, ownedBoundary?.recovered_through_id, attemptedId || after, signal, deadline, ownedBoundary);
         if (recorded?.watermark) ownedBoundary = recorded.watermark;
-        if (!recorded?.concurrentReady) failure ||= { ready: false, state: classified.state, error };
+        if (!recorded?.concurrentReady) failure ||= { ready: false, state: classified.state, error: caughtError(error) };
         continue;
       }
       if (!complete) {
@@ -1703,7 +1706,7 @@ class DiscordGateway {
     this.decisionRecoveryScope = channelIds ? new Set(channelIds) : null;
     const work = Promise.resolve().then(() => this.decisionConsumer.recover(controller.signal, channelIds));
     const tracked = work.catch(error => {
-      this.logger(`Discord decision recovery failed: ${error.message}`);
+      this.logger(`Discord decision recovery failed: ${caughtError(error).message}`);
       this.handOffDecisionRecovery(channelIds);
       return [];
     });

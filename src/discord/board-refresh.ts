@@ -1,5 +1,6 @@
 import * as crypto from 'node:crypto';
 import { BOARD_MESSAGE_LIMIT, readBoardText } from '../board-text';
+import { caughtError } from './recovery-fetch';
 
 export interface BoardFetchResponse {
   ok?: boolean;
@@ -99,7 +100,7 @@ async function requestJson(
         signal: controller.signal
       });
     } catch (cause) {
-      const error = cause instanceof Error ? cause as BoardTransportError : transportError(String(cause), undefined, 'unknown', started);
+      const error = cause instanceof Error ? cause as BoardTransportError : transportError(caughtError(cause).message, undefined, 'unknown', started);
       if (!error.outcome) error.outcome = 'unknown';
       error.started = started;
       throw error;
@@ -114,7 +115,7 @@ async function requestJson(
       return await response.json?.();
     } catch (cause) {
       await cancelBody(response);
-      const error = cause instanceof Error ? cause as BoardTransportError : transportError(String(cause), undefined, 'unknown', started);
+      const error = cause instanceof Error ? cause as BoardTransportError : transportError(caughtError(cause).message, undefined, 'unknown', started);
       error.outcome = 'unknown';
       error.started = started;
       throw error;
@@ -130,7 +131,7 @@ async function requestJson(
   try {
     return await Promise.race([operation, deadline]);
   } catch (cause) {
-    const error = cause instanceof Error ? cause as BoardTransportError : transportError(String(cause), undefined, started ? 'unknown' : 'not_sent', started);
+    const error = cause instanceof Error ? cause as BoardTransportError : transportError(caughtError(cause).message, undefined, started ? 'unknown' : 'not_sent', started);
     if (!error.outcome) error.outcome = started || timedOut ? 'unknown' : 'not_sent';
     error.started = started;
     throw error;

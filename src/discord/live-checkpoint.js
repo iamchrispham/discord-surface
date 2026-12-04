@@ -1,6 +1,7 @@
 'use strict';
 
 const { scheduleTimeout } = require('../scheduled-callback');
+const { caughtError } = require('./recovery-fetch');
 
 function createLiveCheckpointHandlers({
   heldParentRequestIds,
@@ -45,7 +46,7 @@ function createLiveCheckpointHandlers({
             return result;
           })
           .catch(error => {
-            if (recoveryKind(error) !== CODEX_VALIDATION_KINDS.STOPPED) this.logger(`Discord live intake checkpoint failed: ${error.message}`);
+            if (recoveryKind(error) !== CODEX_VALIDATION_KINDS.STOPPED) this.logger(`Discord live intake checkpoint failed: ${caughtError(error).message}`);
           })
           .finally(() => {
             if (this.liveCheckpointPromise === checkpoint) this.liveCheckpointPromise = null;
@@ -105,7 +106,7 @@ function createLiveCheckpointHandlers({
             else this.liveCheckpointRetryDelayMs = LIVE_CHECKPOINT_RETRY_INITIAL_DELAY_MS;
             if (immediateCounts.size) this.beginLiveCheckpoint(immediateCounts, { allowPendingRecovery: false });
           })
-          .catch(error => this.logger(`Discord live intake checkpoint failed: ${error.message}`));
+          .catch(error => this.logger(`Discord live intake checkpoint failed: ${caughtError(error).message}`));
         this.liveCheckpointPromise = checkpoint;
       },
 
