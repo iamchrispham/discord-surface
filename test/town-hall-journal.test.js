@@ -1,5 +1,7 @@
 'use strict';
 
+const { bindTownHallParticipants, createLocalTownHallBroadcast } = require('./town-hall-local-bindings.cjs');
+
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
@@ -25,6 +27,8 @@ const KEY_DOMAIN = 'discord-surface/town-hall-journal/v1';
 const SOURCE_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const CODEX_ID = '11111111-1111-4111-8111-aabbccddeeff';
 const CLAUDE_ID = '22222222-2222-4222-8222-222222222222';
+// The room row needs its own native identity: recipients hold CODEX_ID in an active binding.
+const ROOM_BINDING_ID = '99999999-9999-4999-8999-999999999999';
 
 function address(overrides = {}) {
   return {
@@ -86,7 +90,7 @@ function ownedRows(state) {
 function insertMessagesRow(state, discordId) {
   state.db.prepare(`INSERT OR IGNORE INTO bindings(channel_id, guild_id, provider, native_id, workspace,
     readiness, generation, active, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, 1, ?)`).run(
-    '900', '100', 'codex', CODEX_ID, '/tmp/townhall-journal-fixture', 'ready', 1, '2026-01-01T00:00:00.000Z');
+    '900', '100', 'codex', ROOM_BINDING_ID, '/tmp/townhall-journal-fixture', 'ready', 1, '2026-01-01T00:00:00.000Z');
   state.db.prepare(`INSERT INTO messages(discord_id, guild_id, channel_id, delivery_channel_id, author_id,
     content, attachments, provider, native_id, workspace, endpoint, conductor_id, repo_key, generation,
     state, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
@@ -144,7 +148,7 @@ test('canonical broadcast creates one complete planned journal', t => {
   const expectedPlan = planTownHallBroadcast(source);
   const journalKey = expectedJournalKey(expectedPlan);
 
-  const result = f.state.createTownHallBroadcast(source);
+  const result = createLocalTownHallBroadcast(f.state, source);
   assert.deepEqual(Object.keys(result), ['created', 'broadcast']);
   assert.equal(result.created, true);
 
@@ -203,9 +207,9 @@ test('canonical broadcast creates one complete planned journal', t => {
 
 test('repeated canonical creation writes no additional receipts', t => {
   const f = fixture(t);
-  const first = f.state.createTownHallBroadcast(input());
+  const first = createLocalTownHallBroadcast(f.state, input());
   const before = f.state.listReceipts();
-  const second = f.state.createTownHallBroadcast(input());
+  const second = createLocalTownHallBroadcast(f.state, input());
   assert.equal(second.created, false);
   assert.deepEqual(second.broadcast, first.broadcast);
   const after = f.state.listReceipts();
@@ -216,9 +220,9 @@ test('repeated canonical creation writes no additional receipts', t => {
 
 test('conflicting text refuses without replacing the original journal', t => {
   const f = fixture(t);
-  const first = f.state.createTownHallBroadcast(input({ text: 'original text' }));
+  const first = createLocalTownHallBroadcast(f.state, input({ text: 'original text' }));
   const before = f.state.listReceipts();
-  assertConflict(() => f.state.createTownHallBroadcast(input({ text: 'different text' })));
+  assertConflict(() => createLocalTownHallBroadcast(f.state, input({ text: 'different text' })));
   const after = f.state.listReceipts();
   assert.deepEqual(
     after.map(row => ({ id: row.id, kind: row.kind, detail: row.detail })),
@@ -231,12 +235,12 @@ test('conflicting text refuses without replacing the original journal', t => {
 
 test('changed room or recipient generation conflicts with frozen identity', t => {
   const f = fixture(t);
-  const first = f.state.createTownHallBroadcast(input());
+  const first = createLocalTownHallBroadcast(f.state, input());
   const before = f.state.listReceipts();
-  assertConflict(() => f.state.createTownHallBroadcast(input({
+  assertConflict(() => createLocalTownHallBroadcast(f.state, input({
     townHall: { guildId: '100', channelId: '901' }
   })));
-  assertConflict(() => f.state.createTownHallBroadcast(input({
+  assertConflict(() => createLocalTownHallBroadcast(f.state, input({
     recipients: [address({ channelId: '300', generation: 2 })]
   })));
   assert.deepEqual(f.state.listReceipts().map(row => row.id), before.map(row => row.id));
@@ -248,11 +252,11 @@ test('changed room or recipient generation conflicts with frozen identity', t =>
 
 test('distinct source identity has an independent journal', t => {
   const f = fixture(t);
-  const base = f.state.createTownHallBroadcast(input());
-  const changedGeneration = f.state.createTownHallBroadcast(input({
+  const base = createLocalTownHallBroadcast(f.state, input());
+  const changedGeneration = createLocalTownHallBroadcast(f.state, input({
     source: address({ channelId: '200', nativeId: SOURCE_ID, generation: 2 })
   }));
-  const changedBroadcast = f.state.createTownHallBroadcast(input({ broadcastId: 'b2' }));
+  const changedBroadcast = createLocalTownHallBroadcast(f.state, input({ broadcastId: 'b2' }));
 
   assert.notEqual(base.broadcast.journalKey, changedGeneration.broadcast.journalKey);
   assert.notEqual(base.broadcast.journalKey, changedBroadcast.broadcast.journalKey);
@@ -275,7 +279,7 @@ test('write failure rolls back manifest and every recipient', t => {
       return originalReceipt.apply(this, args);
     };
     assert.throws(
-      () => f.state.createTownHallBroadcast(source),
+      () => createLocalTownHallBroadcast(f.state, source),
       /injected town-hall journal write failure/
     );
   } finally {
@@ -286,7 +290,7 @@ test('write failure rolls back manifest and every recipient', t => {
   assert.deepEqual(f.state.listReceipts(), []);
   assert.equal(f.state.getTownHallBroadcast(expectedJournalKey(planTownHallBroadcast(source))), null);
 
-  const recovered = f.state.createTownHallBroadcast(source);
+  const recovered = createLocalTownHallBroadcast(f.state, source);
   assert.equal(recovered.created, true);
   assert.equal(recovered.broadcast.recipients.length, 2);
   assert.equal(ownedRows(f.state).length, 3);
@@ -296,6 +300,7 @@ test('competing connections preserve one immutable manifest', { timeout: 20000 }
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'town-hall-journal-race-'));
   const dbPath = path.join(dir, 'surface.sqlite');
   const seed = new SurfaceState(dbPath);
+  bindTownHallParticipants(seed, input({ recipients: twoRecipients() }));
   seed.close();
   const statePath = require.resolve('../src/state');
   const workers = [];
@@ -369,7 +374,7 @@ test('reopen preserves exact instruction and frozen recipient generations', t =>
       address({ channelId: '301', provider: 'claude', nativeId: CLAUDE_ID, generation: 7 })
     ]
   });
-  const created = f.state.createTownHallBroadcast(source);
+  const created = createLocalTownHallBroadcast(f.state, source);
   f.state.close();
 
   const reopened = new SurfaceState(f.dbPath);
@@ -384,7 +389,7 @@ test('reopen preserves exact instruction and frozen recipient generations', t =>
 
 test('malformed owned manifest refuses instead of appearing absent', t => {
   const f = fixture(t);
-  const created = f.state.createTownHallBroadcast(input());
+  const created = createLocalTownHallBroadcast(f.state, input());
   const journalKey = created.broadcast.journalKey;
   const manifest = f.state.listReceipts()
     .find(row => row.kind === MANIFEST_PREFIX + journalKey);
@@ -425,7 +430,7 @@ test('malformed owned manifest refuses instead of appearing absent', t => {
   assertCorrupt(() => f.state.getTownHallBroadcast(journalKey));
   assertCorrupt(() => f.state.listTownHallBroadcasts());
   const rowsBefore = f.state.listReceipts().map(row => row.id);
-  assertCorrupt(() => f.state.createTownHallBroadcast(input()));
+  assertCorrupt(() => createLocalTownHallBroadcast(f.state, input()));
   assert.deepEqual(f.state.listReceipts().map(row => row.id), rowsBefore);
   f.state.db.prepare('UPDATE receipts SET discord_id=NULL WHERE kind=?').run(manifest.kind);
   assert.equal(f.state.getTownHallBroadcast(journalKey).plan.text, 'hello');
@@ -441,7 +446,7 @@ test('malformed owned manifest refuses instead of appearing absent', t => {
 
 test('missing duplicate or orphan recipient records refuse', t => {
   const missing = fixture(t);
-  const missingCreated = missing.state.createTownHallBroadcast(input({ recipients: twoRecipients() }));
+  const missingCreated = createLocalTownHallBroadcast(missing.state, input({ recipients: twoRecipients() }));
   const missingRecipient = missing.state.listReceipts()
     .find(row => row.kind === RECIPIENT_PREFIX + missingCreated.broadcast.journalKey);
   assert.ok(missingRecipient);
@@ -450,7 +455,7 @@ test('missing duplicate or orphan recipient records refuse', t => {
   assertCorrupt(() => missing.state.listTownHallBroadcasts());
 
   const duplicate = fixture(t);
-  const duplicateCreated = duplicate.state.createTownHallBroadcast(input());
+  const duplicateCreated = createLocalTownHallBroadcast(duplicate.state, input());
   const duplicateManifest = duplicate.state.listReceipts()
     .find(row => row.kind === MANIFEST_PREFIX + duplicateCreated.broadcast.journalKey);
   assert.ok(duplicateManifest);
@@ -460,7 +465,7 @@ test('missing duplicate or orphan recipient records refuse', t => {
   assertCorrupt(() => duplicate.state.listTownHallBroadcasts());
 
   const duplicateRecipient = fixture(t);
-  const duplicateRecipientCreated = duplicateRecipient.state.createTownHallBroadcast(input());
+  const duplicateRecipientCreated = createLocalTownHallBroadcast(duplicateRecipient.state, input());
   const existingRecipient = duplicateRecipient.state.listReceipts()
     .find(row => row.kind === RECIPIENT_PREFIX + duplicateRecipientCreated.broadcast.journalKey);
   assert.ok(existingRecipient);
@@ -470,7 +475,7 @@ test('missing duplicate or orphan recipient records refuse', t => {
   assertCorrupt(() => duplicateRecipient.state.listTownHallBroadcasts());
 
   const corruptRecipient = fixture(t);
-  const corruptRecipientCreated = corruptRecipient.state.createTownHallBroadcast(input());
+  const corruptRecipientCreated = createLocalTownHallBroadcast(corruptRecipient.state, input());
   const recipient = corruptRecipient.state.listReceipts()
     .find(row => row.kind === RECIPIENT_PREFIX + corruptRecipientCreated.broadcast.journalKey);
   assert.ok(recipient);
@@ -478,7 +483,7 @@ test('missing duplicate or orphan recipient records refuse', t => {
   assertCorrupt(() => corruptRecipient.state.getTownHallBroadcast(corruptRecipientCreated.broadcast.journalKey));
   assertCorrupt(() => corruptRecipient.state.listTownHallBroadcasts());
   const recipientRowsBefore = corruptRecipient.state.listReceipts().map(row => row.id);
-  assertCorrupt(() => corruptRecipient.state.createTownHallBroadcast(input()));
+  assertCorrupt(() => createLocalTownHallBroadcast(corruptRecipient.state, input()));
   assert.deepEqual(corruptRecipient.state.listReceipts().map(row => row.id), recipientRowsBefore);
 
   const orphan = fixture(t);
@@ -497,10 +502,10 @@ test('missing duplicate or orphan recipient records refuse', t => {
 test('list keeps creation order and ignores unrelated receipts', t => {
   const f = fixture(t);
   f.state.receipt(null, 'unrelated-receipt', { note: 'not a journal' });
-  const first = f.state.createTownHallBroadcast(input());
+  const first = createLocalTownHallBroadcast(f.state, input());
   f.state.receipt(null, 'town-hall-manifest/v0:' + 'f'.repeat(64), { version: 0 });
   f.state.receipt(null, 'town-hall-recipient/v0:' + 'f'.repeat(64), { version: 0 });
-  const second = f.state.createTownHallBroadcast(input({ broadcastId: 'b2' }));
+  const second = createLocalTownHallBroadcast(f.state, input({ broadcastId: 'b2' }));
 
   const listed = f.state.listTownHallBroadcasts();
   assert.deepEqual(
@@ -514,7 +519,7 @@ test('list keeps creation order and ignores unrelated receipts', t => {
 
 test('returned snapshots and nested values are immutable', t => {
   const f = fixture(t);
-  const created = f.state.createTownHallBroadcast(input({ recipients: twoRecipients() }));
+  const created = createLocalTownHallBroadcast(f.state, input({ recipients: twoRecipients() }));
   const snapshots = [
     created.broadcast,
     f.state.getTownHallBroadcast(created.broadcast.journalKey),

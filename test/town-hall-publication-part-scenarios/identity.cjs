@@ -1,11 +1,13 @@
 'use strict';
 
+const { createLocalTownHallBroadcast } = require('../town-hall-local-bindings.cjs');
+
 function register({ test, assert, fs, os, path, SurfaceState, BindingError, StateCorruptError, discordNonce, TOWN_HALL_PUBLICATION_RECEIPTS, createTownHallPublicationHandlers, planTownHallRoomParts, INSTRUCTION_PREFIX, PUBLICATION_PREFIX, INSTRUCTION_PART_PREFIX, PUBLICATION_PART_PREFIX, CORRUPT, INVALID_KEY, MISSING_JOURNAL, INVALID_PART, PROJECT_ROOT, SOURCE_ID, CODEX_ID, SECOND_ID, OWNER, address, input, longInput, fixture, publicationKeyFor, partPublicationKey, partReceiptKind, receiptIds, rowsOf, sortedKeys, assertBindingError, assertCorrupt, publicationHandlers, overrideOwnerAlive, insertRawReceipt, dropExpressionIndexes, restoreExpressionIndexes, insertMessagesRow, partIds, journalPlan, eventDetail, seedSentPart }) {
 test('publication sets require every expected part', () => {
   const f = fixture();
   try {
     const state = f.state;
-    const created = state.createTownHallBroadcast(longInput());
+    const created = createLocalTownHallBroadcast(state, longInput());
     const journalKey = created.broadcast.journalKey;
     const set = state.getTownHallPublicationSet(journalKey);
     assert.ok(set.parts.length > 1, `expected more than one part, got ${set.parts.length}`);
@@ -24,7 +26,7 @@ test('publication sets require every expected part', () => {
     assert.equal(complete.complete, true);
     assert.equal(complete.anchorMessageId, complete.parts[0].publication.messageId);
 
-    const one = state.createTownHallBroadcast(input({ broadcastId: 'one-part', text: 'hello' }));
+    const one = createLocalTownHallBroadcast(state, input({ broadcastId: 'one-part', text: 'hello' }));
     const oneKey = one.broadcast.journalKey;
     const oneSet = state.getTownHallPublicationSet(oneKey);
     assert.equal(oneSet.parts.length, 1);
@@ -43,7 +45,7 @@ test('publication sets ignore the legacy anchor as completion proof', () => {
   const f = fixture();
   try {
     const state = f.state;
-    const created = state.createTownHallBroadcast(longInput());
+    const created = createLocalTownHallBroadcast(state, longInput());
     const journalKey = created.broadcast.journalKey;
 
     const legacy = state.reserveTownHallPublication(journalKey);
@@ -66,7 +68,7 @@ test('publication part identities bind their canonical content', () => {
   const f = fixture();
   try {
     const state = f.state;
-    const created = state.createTownHallBroadcast(longInput());
+    const created = createLocalTownHallBroadcast(state, longInput());
     const journalKey = created.broadcast.journalKey;
     const plan = created.broadcast.plan;
     const set = state.getTownHallPublicationSet(journalKey);
@@ -105,7 +107,7 @@ test('publication part identities bind their canonical content', () => {
     assert.equal(nonces.size, set.parts.length, 'each part has a distinct nonce');
     assert.equal(kinds.size, set.parts.length, 'each part has a distinct receipt kind');
 
-    const other = state.createTownHallBroadcast(longInput({ broadcastId: 'other-text', text: 'y'.repeat(3000) }));
+    const other = createLocalTownHallBroadcast(state, longInput({ broadcastId: 'other-text', text: 'y'.repeat(3000) }));
     const otherSet = state.getTownHallPublicationSet(other.broadcast.journalKey);
     assert.notEqual(other.broadcast.plan.fingerprint, plan.fingerprint);
     assert.notDeepEqual(otherSet.parts.map(part => part.partId), set.parts.map(part => part.partId));
@@ -119,9 +121,9 @@ test('publication part selectors refuse unknown and wrong-plan IDs', () => {
   const f = fixture();
   try {
     const state = f.state;
-    const created = state.createTownHallBroadcast(longInput());
+    const created = createLocalTownHallBroadcast(state, longInput());
     const journalKey = created.broadcast.journalKey;
-    const other = state.createTownHallBroadcast(longInput({ broadcastId: 'other-plan' }));
+    const other = createLocalTownHallBroadcast(state, longInput({ broadcastId: 'other-plan' }));
     const otherKey = other.broadcast.journalKey;
     const foreignPart = state.getTownHallPublicationSet(otherKey).parts[0].partId;
     const unknownPart = 'townhall_room_' + 'f'.repeat(64);
@@ -153,7 +155,7 @@ test('publication part selectors refuse nonstrings without writes', () => {
   const f = fixture();
   try {
     const state = f.state;
-    const created = state.createTownHallBroadcast(longInput());
+    const created = createLocalTownHallBroadcast(state, longInput());
     const journalKey = created.broadcast.journalKey;
     const attemptId = '00000000-0000-4000-8000-000000000000';
     const evidence = { messageId: 'm1', nonce: discordNonce(publicationKeyFor(journalKey)), guildId: '100', channelId: '900' };
@@ -203,7 +205,7 @@ test('publication part receipts cannot be moved between siblings', () => {
   const f = fixture();
   try {
     const state = f.state;
-    const created = state.createTownHallBroadcast(longInput());
+    const created = createLocalTownHallBroadcast(state, longInput());
     const journalKey = created.broadcast.journalKey;
     const plan = journalPlan(state, journalKey);
     const ids = partIds(state, journalKey);
@@ -247,7 +249,7 @@ test('publication part confirmations leave unknown siblings unchanged', () => {
   const f = fixture();
   try {
     const state = f.state;
-    const created = state.createTownHallBroadcast(longInput());
+    const created = createLocalTownHallBroadcast(state, longInput());
     const journalKey = created.broadcast.journalKey;
     const plan = created.broadcast.plan;
     const set = state.getTownHallPublicationSet(journalKey);

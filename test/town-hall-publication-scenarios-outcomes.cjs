@@ -1,5 +1,7 @@
 'use strict';
 
+const { createLocalTownHallBroadcast } = require('./town-hall-local-bindings.cjs');
+
 const { TOWN_HALL_PUBLICATION_EVENTS } = require('../dist/state/town-hall-publication/index.js');
 const { SurfaceState, discordNonce } = require('../src/state');
 const { CONFIRM_REFUSED, INVALID_OUTCOME, MARK_REFUSED, OUTCOME_CONFLICT, RECORD_REFUSED, assertBindingError, assertBindingRefusal, assertFrozenProjection, fixture, input, overrideOwnerAlive, overrideOwnerIdentity, parsedPublicationRows, publicationHandlers, publicationKeyFor, publicationRows, receiptIds, sortedKeys } = require('./town-hall-publication-scenarios-fixtures.cjs');
@@ -9,7 +11,7 @@ const test = require('node:test');
 
 test('orphan in-flight stays unknown across reopen and cannot resend', t => {
   const f = fixture(t);
-  const created = f.state.createTownHallBroadcast(input());
+  const created = createLocalTownHallBroadcast(f.state, input());
   const journalKey = created.broadcast.journalKey;
   const nonce = discordNonce(publicationKeyFor(journalKey));
   const reserved = f.state.reserveTownHallPublication(journalKey);
@@ -44,7 +46,7 @@ test('orphan in-flight stays unknown across reopen and cannot resend', t => {
   assert.equal(attemptedReserve.publication.status, 'unknown');
   assertBindingError(() => second.markTownHallPublicationInFlight(journalKey, attemptId), MARK_REFUSED, 'resend after unknown');
 
-  const other = second.createTownHallBroadcast(input({ broadcastId: 'b2' }));
+  const other = createLocalTownHallBroadcast(second, input({ broadcastId: 'b2' }));
   const otherKey = other.broadcast.journalKey;
   const otherReserved = second.reserveTownHallPublication(otherKey);
   second.markTownHallPublicationInFlight(otherKey, otherReserved.publication.attemptId);
@@ -72,7 +74,7 @@ test('orphan in-flight stays unknown across reopen and cannot resend', t => {
 
   const third = new SurfaceState(f.dbPath);
   t.after(() => { try { third.close(); } catch {} });
-  const thirdCreated = third.createTownHallBroadcast(input({ broadcastId: 'b3' }));
+  const thirdCreated = createLocalTownHallBroadcast(third, input({ broadcastId: 'b3' }));
   const thirdKey = thirdCreated.broadcast.journalKey;
   const thirdReserved = third.reserveTownHallPublication(thirdKey);
   third.markTownHallPublicationInFlight(thirdKey, thirdReserved.publication.attemptId);
@@ -105,7 +107,7 @@ test('orphan in-flight stays unknown across reopen and cannot resend', t => {
 
 test('sent outcome requires in-flight and message ID', t => {
   const f = fixture(t);
-  const created = f.state.createTownHallBroadcast(input());
+  const created = createLocalTownHallBroadcast(f.state, input());
   const journalKey = created.broadcast.journalKey;
   const reserved = f.state.reserveTownHallPublication(journalKey);
   const attemptId = reserved.publication.attemptId;
@@ -147,7 +149,7 @@ test('sent outcome requires in-flight and message ID', t => {
 
 test('repeated outcome is idempotent and conflicts refuse', t => {
   const f = fixture(t);
-  const created = f.state.createTownHallBroadcast(input());
+  const created = createLocalTownHallBroadcast(f.state, input());
   const journalKey = created.broadcast.journalKey;
   const reserved = f.state.reserveTownHallPublication(journalKey);
   const attemptId = reserved.publication.attemptId;
@@ -173,7 +175,7 @@ test('repeated outcome is idempotent and conflicts refuse', t => {
 
 test('matching late confirmation completes unknown without rewriting it', t => {
   const f = fixture(t);
-  const created = f.state.createTownHallBroadcast(input());
+  const created = createLocalTownHallBroadcast(f.state, input());
   const journalKey = created.broadcast.journalKey;
   const plan = created.broadcast.plan;
   const nonce = discordNonce(publicationKeyFor(journalKey));
@@ -227,7 +229,7 @@ test('matching late confirmation completes unknown without rewriting it', t => {
 
 test('mismatched or duplicate confirmation preserves exact custody', t => {
   const f = fixture(t);
-  const created = f.state.createTownHallBroadcast(input());
+  const created = createLocalTownHallBroadcast(f.state, input());
   const journalKey = created.broadcast.journalKey;
   const plan = created.broadcast.plan;
   const nonce = discordNonce(publicationKeyFor(journalKey));
@@ -300,7 +302,7 @@ test('mismatched or duplicate confirmation preserves exact custody', t => {
   }
   assert.deepEqual(receiptIds(f.state), afterConfirmIds);
 
-  const second = f.state.createTownHallBroadcast(input({ broadcastId: 'b2' }));
+  const second = createLocalTownHallBroadcast(f.state, input({ broadcastId: 'b2' }));
   const secondKey = second.broadcast.journalKey;
   const secondReserved = f.state.reserveTownHallPublication(secondKey);
   f.state.markTownHallPublicationInFlight(secondKey, secondReserved.publication.attemptId);
@@ -316,7 +318,7 @@ test('mismatched or duplicate confirmation preserves exact custody', t => {
     'confirmation after sent without unknown'
   );
 
-  const planned = f.state.createTownHallBroadcast(input({ broadcastId: 'b3' }));
+  const planned = createLocalTownHallBroadcast(f.state, input({ broadcastId: 'b3' }));
   assertBindingError(
     () => f.state.confirmTownHallPublication(planned.broadcast.journalKey, foreignAttemptId(), {
       messageId: 'm1',
@@ -328,7 +330,7 @@ test('mismatched or duplicate confirmation preserves exact custody', t => {
     'confirmation on planned'
   );
 
-  const claimed = f.state.createTownHallBroadcast(input({ broadcastId: 'b4' }));
+  const claimed = createLocalTownHallBroadcast(f.state, input({ broadcastId: 'b4' }));
   const claimedReserved = f.state.reserveTownHallPublication(claimed.broadcast.journalKey);
   assertBindingError(
     () => f.state.confirmTownHallPublication(claimed.broadcast.journalKey, claimedReserved.publication.attemptId, {
@@ -341,7 +343,7 @@ test('mismatched or duplicate confirmation preserves exact custody', t => {
     'confirmation on claimed'
   );
 
-  const inFlight = f.state.createTownHallBroadcast(input({ broadcastId: 'b5' }));
+  const inFlight = createLocalTownHallBroadcast(f.state, input({ broadcastId: 'b5' }));
   const inFlightReserved = f.state.reserveTownHallPublication(inFlight.broadcast.journalKey);
   f.state.markTownHallPublicationInFlight(inFlight.broadcast.journalKey, inFlightReserved.publication.attemptId);
   assertBindingError(

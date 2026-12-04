@@ -25,6 +25,8 @@ import {
   type TownHallPublicationEvent,
   type TownHallPublicationOwner,
   type TownHallPublicationPartId,
+  type TownHallPublicationReadDependencies,
+  type TownHallPublicationReadStore,
   type TownHallPublicationStateStore,
   type TownHallPublicationSet
 } from './types';
@@ -44,8 +46,9 @@ import {
   OWNER_EVIDENCE,
   OWNER_EVIDENCE_REASON
 } from '../process-owner-evidence';
-import { readContext, readPartContext, readPartPlan } from './context';
-import type { PublicationContext } from './context';
+import { partPlanFor, readContext, readPartContext, readPartPlan } from './context';
+import type { PartPlanEntry, PublicationContext } from './context';
+import type { TownHallBroadcastSnapshot } from '../town-hall-journal/types';
 
 const INVALID_KEY_MESSAGE = 'invalid town-hall journal key';
 const INVALID_PART_MESSAGE = 'invalid town-hall publication part';
@@ -341,29 +344,46 @@ export function getTownHallPublicationSet(
   // The journal read and the canonical part plan are built before the single
   // snapshot transaction; no public transition method runs inside it.
   const plan = readPartPlan(deps, state, key);
+  return state.transaction(() => publicationSetFrom(deps, state, key, plan));
+}
+
+// For a caller already inside a transaction that has read the journal itself, such as message intake.
+export function readTownHallPublicationSetInTransaction(
+  deps: TownHallPublicationReadDependencies,
+  state: TownHallPublicationReadStore,
+  journalKey: string,
+  plan: TownHallBroadcastSnapshot['plan']
+): TownHallPublicationSet {
+  return publicationSetFrom(deps, state, journalKey, partPlanFor(deps, journalKey, plan));
+}
+
+function publicationSetFrom(
+  deps: TownHallPublicationReadDependencies,
+  state: TownHallPublicationReadStore,
+  key: string,
+  plan: PartPlanEntry[]
+): TownHallPublicationSet {
   const fingerprint = plan[0].context.fingerprint;
   const byReceiptKind = new Map(plan.map(entry => [entry.context.receiptKind, entry]));
   const partPrefix = TOWN_HALL_PUBLICATION_RECEIPTS.PUBLICATION_PART_PREFIX + key + ':';
-  const parts = state.transaction(() => {
-    const rows = readRowsByPrefix(deps, state, partPrefix);
-    const grouped = new Map<string, ReceiptRow[]>();
-    for (const row of rows) {
-      if (!byReceiptKind.has(row.kind)) reject(deps);
-      const group = grouped.get(row.kind);
-      if (group) group.push(row);
-      else grouped.set(row.kind, [row]);
-    }
-    return plan.map(entry => {
-      const decoded = decodePublication(deps, state, entry.context, grouped.get(entry.context.receiptKind) ?? []);
-      const part: PlannedPublicationPart = {
-        index: entry.part.index,
-        total: entry.part.total,
-        partId: entry.part.partId as TownHallPublicationPartId,
-        content: entry.part.content,
-        publication: publicationOf(entry.context, decoded.projection)
-      };
-      return part;
-    });
+  const rows = readRowsByPrefix(deps, state, partPrefix);
+  const grouped = new Map<string, ReceiptRow[]>();
+  for (const row of rows) {
+    if (!byReceiptKind.has(row.kind)) reject(deps);
+    const group = grouped.get(row.kind);
+    if (group) group.push(row);
+    else grouped.set(row.kind, [row]);
+  }
+  const parts = plan.map(entry => {
+    const decoded = decodePublication(deps, state, entry.context, grouped.get(entry.context.receiptKind) ?? []);
+    const part: PlannedPublicationPart = {
+      index: entry.part.index,
+      total: entry.part.total,
+      partId: entry.part.partId as TownHallPublicationPartId,
+      content: entry.part.content,
+      publication: publicationOf(entry.context, decoded.projection)
+    };
+    return part;
   });
   if (duplicateMessageId(parts)) throw new deps.StateCorruptError(CORRUPT_MESSAGE);
   return freezePublicationSet(key, fingerprint, parts);

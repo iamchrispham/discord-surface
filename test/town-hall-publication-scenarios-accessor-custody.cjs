@@ -1,5 +1,7 @@
 'use strict';
 
+const { createLocalTownHallBroadcast } = require('./town-hall-local-bindings.cjs');
+
 const { BindingError } = require('../src/state');
 const { CONFIRM_REFUSED, RECORD_REFUSED, input, receiptIds } = require('./town-hall-publication-scenarios-fixtures.cjs');
 const assert = require('node:assert/strict');
@@ -52,7 +54,7 @@ function defineVariant(object, field, variant, counters) {
 }
 
 function seedInFlight(state, broadcastId) {
-  const created = state.createTownHallBroadcast(input({ broadcastId }));
+  const created = createLocalTownHallBroadcast(state, input({ broadcastId }));
   const journalKey = created.broadcast.journalKey;
   const reserved = state.reserveTownHallPublication(journalKey);
   const attemptId = reserved.publication.attemptId;
