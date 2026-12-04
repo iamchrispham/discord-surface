@@ -9,6 +9,7 @@ const { WATCHER_NOTICE_RECEIPTS } = require('../src/state/watcher-notice');
 const { CODEX_ID, CLAUDE_ID, SUCCESSOR_ID, fixture } = require('./surface-fixtures');
 
 const AGENT_TOKEN = 'successor-custody-fixture-token';
+const UNRESOLVED = /cannot handoff while work is unresolved/;
 
 function clone(value) {
   return value === null || value === undefined ? value : JSON.parse(JSON.stringify(value));
@@ -66,10 +67,10 @@ function acceptedReceipt(state, messageId) {
   return state.listReceipts().find(row => row.kind === 'accepted' && row.discord_id === messageId);
 }
 
-function assertRefusalUnchanged(f, messageId, call) {
+function assertRefusalUnchanged(f, messageId, call, refusal = UNRESOLVED) {
   const bindingBefore = clone(f.state.getBinding(f.channelId));
   const messageBefore = clone(f.state.getMessage(messageId));
-  assert.throws(call);
+  assert.throws(call, refusal);
   assert.deepEqual(f.state.getBinding(f.channelId), bindingBefore);
   assert.deepEqual(f.state.getMessage(messageId), messageBefore);
   assert.equal(transferReceipts(f.state, messageId).length, 0);
@@ -273,7 +274,7 @@ test('transfer receipt failure rolls custody back to the predecessor', t => {
   };
   t.after(() => { f.state.receipt = original; });
 
-  assert.throws(() => f.state.handoffConductor(handoffInput(f, { carryAcceptedHuman: true })));
+  assert.throws(() => f.state.handoffConductor(handoffInput(f, { carryAcceptedHuman: true })), /injected transfer receipt failure/);
   assert.ok(injected);
   assert.deepEqual(f.state.getBinding(f.channelId), bindingBefore);
   assert.deepEqual(f.state.getMessage('101'), messageBefore);
@@ -298,7 +299,7 @@ test('second-connection claim after snapshot refuses the handoff atomically', t 
   };
   t.after(() => { f.state.transaction = original; });
 
-  assert.throws(() => f.state.handoffConductor(handoffInput(f, { carryAcceptedHuman: true })));
+  assert.throws(() => f.state.handoffConductor(handoffInput(f, { carryAcceptedHuman: true })), UNRESOLVED);
   assert.ok(injected);
   assert.deepEqual(f.state.getBinding(f.channelId), bindingBefore);
   assert.equal(f.state.getMessage('101').state, MESSAGE_STATES.DISPATCHING);
@@ -324,7 +325,7 @@ test('second-connection admission after snapshot refuses the handoff atomically'
   };
   t.after(() => { f.state.transaction = original; });
 
-  assert.throws(() => f.state.handoffConductor(handoffInput(f, { carryAcceptedHuman: true })));
+  assert.throws(() => f.state.handoffConductor(handoffInput(f, { carryAcceptedHuman: true })), UNRESOLVED);
   assert.ok(injected);
   assert.deepEqual(f.state.getBinding(f.channelId), bindingBefore);
   const first = f.state.getMessage('101');
@@ -429,7 +430,7 @@ test('20: refuse a single-field candidate source tuple mismatch', t => {
     } else {
       f.state.db.prepare(`UPDATE messages SET ${mutation.column}=? WHERE discord_id=?`).run(mutation.value, '101');
     }
-    assertRefusalUnchanged(f, '101', () => f.state.handoffConductor(input));
+    assertRefusalUnchanged(f, '101', () => f.state.handoffConductor(input), label === 'channel' ? /channel is not actively bound/ : UNRESOLVED);
   }
 });
 
@@ -481,7 +482,7 @@ test('21: a still-unattempted message can transfer twice, and a broken prior cha
   });
   const bindingBefore = clone(f.state.getBinding(f.channelId));
   const messageBefore = clone(f.state.getMessage('101'));
-  assert.throws(() => f.state.handoffConductor(thirdInput));
+  assert.throws(() => f.state.handoffConductor(thirdInput), UNRESOLVED);
   assert.deepEqual(f.state.getBinding(f.channelId), bindingBefore);
   assert.deepEqual(f.state.getMessage('101'), messageBefore);
   assert.equal(transferReceipts(f.state, '101').length, 2);

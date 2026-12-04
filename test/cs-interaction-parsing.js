@@ -77,7 +77,7 @@ test('decision button identity refuses malformed or coerced indices and question
   }
   for (const [qid, index] of [['q', '1'], ['q', 25], ['q', -1], ['q', 0.5], ['q', NaN],
     ['q', Infinity], [123, 0], [{ toString: () => 'q' }, 0], ['q:other', 0]]) {
-    assert.throws(() => encodeDecisionCustomId(qid, index));
+    assert.throws(() => encodeDecisionCustomId(qid, index), /invalid decision button identity/);
   }
 });
 

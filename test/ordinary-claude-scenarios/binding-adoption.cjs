@@ -56,7 +56,7 @@ test('ordinary Claude bind compares resolved channel selectors before mutation',
   };
   const args = { 'state-dir': f.dir, channel: '#dev', 'channel-id': channel.id,
     transcript: f.session.file, socket: f.socketPath };
-  await assert.rejects(() => ordinaryClaudeBind({ ...args, 'channel-id': '223456789012345678' }, deps));
+  await assert.rejects(() => ordinaryClaudeBind({ ...args, 'channel-id': '223456789012345678' }, deps), /channel selection is unknown/);
   assert.equal(f.state.getBinding(channel.id), null);
   const bound = await ordinaryClaudeBind(args, deps);
   assert.equal(bound.binding.channelId, channel.id);

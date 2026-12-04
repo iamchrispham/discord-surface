@@ -656,28 +656,30 @@ export function validateAgentMessage(packet: unknown): void {
   }
 });
 
+const INLINE_SELF_COMPARATOR = /routeInput carries no inline provider\/nativeId self comparator/;
+
 test("issue260 courier object alias", { todo: 'issue260 alias inventory' }, () => {
   const source = parseSourceText('src/state/courier-route/route.ts', "export function routeInput(input: unknown) { const rawCourier = input.courier; const target = input.target; sameAgentSession(rawCourier, target); const identity = rawCourier; if (identity.provider === target.provider && identity.nativeId === target.nativeId) throw Error(\"self\"); }");
   assert.equal(source.parseDiagnostics.length, 0);
-  assert.throws(() => assertDelegatedSelfRefusal(source, 'routeInput'));
+  assert.throws(() => assertDelegatedSelfRefusal(source, 'routeInput'), INLINE_SELF_COMPARATOR);
 });
 
 test("issue260 parent object alias", { todo: 'issue260 alias inventory' }, () => {
   const source = parseSourceText('src/state/courier-route/route.ts', "export function routeInput(input: unknown) { const rawCourier = input.courier; const target = input.target; sameAgentSession(rawCourier, target); const parent = target; if (rawCourier.provider === parent.provider && rawCourier.nativeId === parent.nativeId) throw Error(\"self\"); }");
   assert.equal(source.parseDiagnostics.length, 0);
-  assert.throws(() => assertDelegatedSelfRefusal(source, 'routeInput'));
+  assert.throws(() => assertDelegatedSelfRefusal(source, 'routeInput'), INLINE_SELF_COMPARATOR);
 });
 
 test("issue260 both object aliases", { todo: 'issue260 alias inventory' }, () => {
   const source = parseSourceText('src/state/courier-route/route.ts', "export function routeInput(input: unknown) { const rawCourier = input.courier; const target = input.target; sameAgentSession(rawCourier, target); const identity = rawCourier; const parent = target; if (identity.provider === parent.provider && identity.nativeId === parent.nativeId) throw Error(\"self\"); }");
   assert.equal(source.parseDiagnostics.length, 0);
-  assert.throws(() => assertDelegatedSelfRefusal(source, 'routeInput'));
+  assert.throws(() => assertDelegatedSelfRefusal(source, 'routeInput'), INLINE_SELF_COMPARATOR);
 });
 
 test("issue260 direct courier comparator", () => {
   const source = parseSourceText('src/state/courier-route/route.ts', "export function routeInput(input: unknown) { const rawCourier = input.courier; const target = input.target; sameAgentSession(rawCourier, target); if (rawCourier.provider === target.provider && rawCourier.nativeId === target.nativeId) throw Error(\"self\"); }");
   assert.equal(source.parseDiagnostics.length, 0);
-  assert.throws(() => assertDelegatedSelfRefusal(source, 'routeInput'));
+  assert.throws(() => assertDelegatedSelfRefusal(source, 'routeInput'), INLINE_SELF_COMPARATOR);
 });
 
 test("issue260 ordinary object comparison", () => {
