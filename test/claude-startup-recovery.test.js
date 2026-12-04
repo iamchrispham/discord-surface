@@ -6,6 +6,7 @@ const {
   SUITE_HOME_ROOT, SUITE_SHARED_TEMP_ROOT,
   closeListeningServer, requestOverSocket, waitForCondition, scheduler, bindFixture, quietMcp
 } = require('./claude-socket-recovery-fixture');
+const { waitForChildReady } = require('./surface-fixtures');
 const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
 const { Server } = require('@modelcontextprotocol/sdk/server/index.js');
 const { InMemoryTransport } = require('@modelcontextprotocol/sdk/inMemory.js');
@@ -137,10 +138,9 @@ test('public start reclaims a dead incumbent socket without a second start call'
     if (child.exitCode === null && child.signalCode === null) child.stdin.end();
     await childExit.catch(() => {});
   });
-  await Promise.race([
-    once(child.stdout, 'data'),
-    childExit.then(([code, signal]) => { throw new Error(`holder exited before ready (${code}, ${signal}): ${childErrors.join('')}`); })
-  ]);
+  let childOutput = '';
+  child.stdout.setEncoding('utf8').on('data', chunk => { childOutput += chunk; });
+  await waitForChildReady(child, () => childOutput.includes('ready'), 'incumbent holder', { stderr: () => childErrors.join('') });
   const resumedState = new SurfaceState(f.db);
   const waitScheduler = scheduler();
   const waiter = new ClaudeChannel({ state: resumedState, nativeId: CLAUDE_ID, socketPath: f.socket, startupScheduler: waitScheduler, mcp: quietMcp() });

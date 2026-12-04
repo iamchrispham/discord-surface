@@ -10,6 +10,7 @@ const { EventEmitter } = require('node:events');
 const realChildProcess = require('node:child_process');
 const test = require('node:test');
 const realRoles = require('./successor-authority/process-identity');
+const { CHILD_TEST_TIMEOUT_MS } = require('./child-process-limits');
 
 const TEST_SOURCE = path.join(__dirname, 'full-gate-entry.test.js');
 const sourceRequire = createRequire(TEST_SOURCE);
@@ -24,6 +25,7 @@ let enclosingLookupMisses = 0;
 let timerCallbacks = 0;
 let probeCost = 0;
 let realProbes = false;
+let pythonAnswers = null;
 const deathAt = new Map();
 
 function presentIdentity(pid, state = 'gone') {
@@ -66,7 +68,7 @@ const roles = {
   },
   sameProcessIdentity: realRoles.sameProcessIdentity,
   identityGone: realRoles.identityGone,
-  runPython: realRoles.runPython,
+  runPython: (...args) => (pythonAnswers ? pythonAnswers(...args) : realRoles.runPython(...args)),
   signalOwned(identity, signalName, invoke) {
     if (realProbes) return realRoles.signalOwned(identity, signalName, invoke);
     if (!realRoles.completeIdentity(identity, identity?.pid)
@@ -282,7 +284,8 @@ async function exercise(fixture, config) {
     const result = await run.done;
     if (config.liveFor !== undefined) deathAt.set(bodyPid, fakeNow + config.liveFor);
     probeCost = config.probeCost || 0;
-    realProbes = Boolean(config.hungPython);
+    realProbes = Boolean(config.hungPython || config.pythonAnswers);
+    pythonAnswers = config.pythonAnswers || null;
     const savedPath = process.env.PATH;
     if (config.hungPython) process.env.PATH = config.hungPython + path.delimiter + savedPath;
     const teardownStarted = performance.now();
@@ -291,6 +294,7 @@ async function exercise(fixture, config) {
     finally {
       probeCost = 0;
       realProbes = false;
+      pythonAnswers = null;
       process.env.PATH = savedPath;
     }
     const teardownMs = performance.now() - teardownStarted;
@@ -439,7 +443,7 @@ test('teardown drain gives a live actor 8 s however slow each probe is', { timeo
   assert.match(JSON.stringify(late.obligationState.reasons), /actor-drain/);
 });
 
-test('a teardown whose python3 never answers starts it once and fails closed', { timeout: 60000 }, async t => {
+test('a teardown whose python3 never answers starts it twice and fails closed', { timeout: 60000 }, async t => {
   const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'hung-python-'));
   t.after(() => fs.rmSync(bin, { recursive: true, force: true }));
   const starts = path.join(bin, 'starts');
@@ -451,6 +455,21 @@ test('a teardown whose python3 never answers starts it once and fails closed', {
   });
   assert.equal(result.observedDecision, 'fail');
   assert.match(JSON.stringify(result.obligationState.reasons), /actor-drain/);
-  assert.equal(fs.readFileSync(starts, 'utf8'), 'x', 'teardown started python3 again after a probe expired');
+  assert.equal(fs.readFileSync(starts, 'utf8'), 'xx', 'teardown did not retry its first expired probe exactly once');
   assert.ok(result.teardownMs < 15000, 'hung teardown took ' + Math.round(result.teardownMs) + ' ms');
+});
+
+test('a teardown retries a probe that expires once and still resolves every actor', { timeout: CHILD_TEST_TIMEOUT_MS }, async () => {
+  const probes = [];
+  const result = await exercise(fixture, {
+    name: 'slow-once-python', kind: 'expected', mode: 'supervised', expectedRetention: true,
+    reason: 'outer allocation remains under separate retirement owner',
+    pythonAnswers: (_program, args) => {
+      probes.push(args);
+      return probes.length === 1 ? { errorCode: 'ETIMEDOUT' } : { status: 0, signal: null, stdout: '{"kind":"absent"}' };
+    }
+  });
+  assert.equal(result.observedDecision, 'pass');
+  assert.deepEqual(probes[1], probes[0], 'the expired probe was not the one retried');
+  assert.ok(probes.length > 2, 'no probe ran after the retry: ' + JSON.stringify(probes));
 });

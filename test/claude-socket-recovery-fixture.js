@@ -12,7 +12,7 @@ const { prepareSocket, prepareSocketAsync, ClaudeChannel } = require('../src/cla
 const { SurfaceState } = require('../src/state');
 const socketOwnership = require('../src/claude/socket-ownership');
 const { acquireSocketLock, assertSocketDirectory, assertSocketPath } = socketOwnership;
-const { fixture, CLAUDE_ID } = require('./surface-fixtures');
+const { fixture, CLAUDE_ID, waitForChildReady } = require('./surface-fixtures');
 const { CHILD_SELF_EXIT_MS, CHILD_KILL_MS } = require('./child-process-limits');
 
 // ---------------------------------------------------------------------------
@@ -270,12 +270,13 @@ async function orphan(socket, { db, workspace } = {}) {
     });
   `, channelModule, fixturesModule, socket, db || '', workspace || '', stateModule, SUITE_HOME_ROOT, SUITE_SHARED_TEMP_ROOT], { stdio: ['ignore', 'pipe', 'pipe'] });
   const deadline = setTimeout(() => child.kill('SIGKILL'), CHILD_KILL_MS);
+  let stdout = '';
   let stderr = '';
+  child.stdout.on('data', chunk => { stdout += chunk; });
   child.stderr.on('data', chunk => { stderr += chunk; });
   const exited = once(child, 'exit');
   try {
-    const ready = await Promise.race([once(child.stdout, 'data').then(() => true), exited.then(() => false)]);
-    assert.equal(ready, true, 'orphan child exited before it was ready: ' + stderr);
+    await waitForChildReady(child, () => stdout.includes('ready'), 'orphan child', { stderr: () => stderr, timeoutMs: CHILD_KILL_MS });
     child.kill('SIGKILL');
     const [code, signal] = await exited;
     assert.equal(code, null);

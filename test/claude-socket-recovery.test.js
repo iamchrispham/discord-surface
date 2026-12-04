@@ -11,6 +11,7 @@ const {
   isCaseInsensitiveDirectory, orphan
 } = require('./claude-socket-recovery-fixture');
 const { CHILD_SELF_EXIT_MS, CHILD_KILL_MS, CHILD_TEST_TIMEOUT_MS } = require('./child-process-limits');
+const { waitForChildReady } = require('./surface-fixtures');
 
 // The holder outlives its own slow start plus a contender that runs to the parent's full limit.
 const HOLDER_SELF_EXIT_MS = CHILD_SELF_EXIT_MS + CHILD_KILL_MS;
@@ -210,7 +211,11 @@ test('live socket locks survive contenders with different timezones', { timeout:
     stdio: ['pipe', 'pipe', 'pipe']
   });
   t.after(() => holder.kill('SIGKILL'));
-  await once(holder.stdout, 'data');
+  let holderOutput = '';
+  let holderErrors = '';
+  holder.stdout.setEncoding('utf8').on('data', chunk => { holderOutput += chunk; });
+  holder.stderr.setEncoding('utf8').on('data', chunk => { holderErrors += chunk; });
+  await waitForChildReady(holder, () => holderOutput.includes('ready'), 'lock holder', { stderr: () => holderErrors });
   const contender = spawnSync(process.execPath, ['-e', `
     const deadline = setTimeout(() => process.exit(2), ${CHILD_SELF_EXIT_MS});
     deadline.unref();
