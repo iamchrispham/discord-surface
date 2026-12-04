@@ -579,3 +579,40 @@ test('watcher post refuses revoked arm disclosure while retaining sent or unknow
     }
   }
 });
+
+test('watcher retry refuses a stored result when the arm is revoked during the caller-check pause', async () => {
+  for (const outcome of ['sent', 'unknown']) {
+    const f = fixture();
+    const textFile = path.join(f.dir, 'stored-notice.txt');
+    fs.writeFileSync(textFile, 'Watcher completion.');
+    let posts = 0;
+    const send = () => runWatcherNoticePost({ state: f.state, token, armKey: f.armKey, triggerKey: `stored-${outcome}`, textFile,
+      fetchImpl: async (url, options) => {
+        if (options.method === 'GET') return response(200, { id: child.channelId, guild_id: child.guildId });
+        posts += 1;
+        if (outcome === 'unknown') throw new Error('simulated post failure');
+        return response(200, { id: 'stored-part' });
+      } });
+    try {
+      armFixture(f.state, f.armKey);
+      assert.equal((await send()).status, outcome);
+      const rows = f.state.directPostRows(watcherNoticeId(f.armKey, `stored-${outcome}`));
+      const stored = await send();
+      assert.equal(stored.status, outcome);
+      assert.deepEqual(stored.messageIds, outcome === 'sent' ? ['stored-part'] : []);
+
+      const pending = send();
+      f.state.setConfig({ operatorId: 'another-operator' });
+      const packet = rows.find(row => row.kind === 'direct-post-attempt').detail.watcherNotice;
+      assert.throws(() => f.state.authorizeWatcherNoticeSend(packet));
+      const refused = await pending;
+      assert.equal(refused.status, 'stale');
+      assert.deepEqual(refused.messageIds, []);
+      assert.equal(posts, 1);
+      assert.deepEqual(f.state.directPostRows(watcherNoticeId(f.armKey, `stored-${outcome}`)), rows);
+    } finally {
+      f.state.close();
+      fs.rmSync(f.dir, { recursive: true, force: true });
+    }
+  }
+});

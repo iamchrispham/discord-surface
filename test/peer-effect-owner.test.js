@@ -64,6 +64,25 @@ test('public peer roles supply the caller assertion from the peer caller owner',
   assert.deepEqual(wiringViolations(sources), []);
 });
 
+test('the wiring inventory reads an inline createCallerAssertion call as the factory', () => {
+  const rewrite = (sources, file, find, replace) => {
+    assert.equal(sources[file].split(find).length, 2, `${file} has one ${JSON.stringify(find)}`);
+    return { ...sources, [file]: sources[file].replace(find, replace) };
+  };
+  const inline = factory => {
+    const sources = rewrite(realSources(), 'src/peer/service.js', '          assertCallerCurrent,\n',
+      `          assertCallerCurrent: ${factory}(state, provider, callerDependencies, initial),\n`);
+    return rewrite(sources, 'src/peer/post.js', '    assertCallerCurrent };',
+      `    assertCallerCurrent: ${factory}(state, provider, callerDependencies, binding) };`);
+  };
+  assert.deepEqual(wiringViolations(inline('createCallerAssertion')), []);
+  assert.deepEqual(wiringViolations(inline('wrapAssertion')), [
+    'src/peer/service.js: assertCallerCurrent is not derived from createCallerAssertion',
+    'src/peer/post.js: runDirectPost assertion is not derived from createCallerAssertion',
+    'src/peer/post.js: runBoardRefresh assertion is not derived from createCallerAssertion'
+  ]);
+});
+
 test('the caller assertion factory compares all five captured identity fields', async t => {
   const { TransportRejection } = require('../dist/direct-post/transport-rejection');
   for (const reason of [null, undefined, false, 0, '']) {
@@ -194,6 +213,16 @@ test('the caller assertion factory compares all five captured identity fields', 
     await assert.rejects(createCallerAssertion(state, provider, deps, captured)(),
       REFUSAL, `${scenario.name} replacement must refuse`);
   }
+
+  // The provider case above also changes channel and session; here only the provider differs.
+  const providerOnly = fixture(t);
+  providerOnly.state.db.prepare("UPDATE bindings SET provider='codex' WHERE channel_id='101'").run();
+  const codexDeps = { resolveCodexCaller: async () => ({ sessionId: ORIGINAL, threadId: ORIGINAL, turnId: 't1' }) };
+  const identity = ({ provider, guildId, channelId, nativeId, generation }) => ({ provider, guildId, channelId, nativeId, generation });
+  assert.deepEqual(identity(await resolvePeerCaller(providerOnly.state, 'codex', codexDeps)),
+    { ...identity(captured), provider: 'codex' });
+  await assert.rejects(createCallerAssertion(providerOnly.state, 'codex', codexDeps, captured)(),
+    /native caller must be revalidated: peer caller changed/, 'provider-only replacement must refuse');
 });
 
 test('rejected destination GET checks readiness after successful caller revalidation', async t => {
