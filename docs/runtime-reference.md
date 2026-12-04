@@ -408,9 +408,12 @@ generation keeps its own readiness.
 
 Run one listener at a time. Both own the same socket. A second listener that starts while the
 first still holds it waits for the first to stop, with no time limit, and attaches once it has.
-It writes a line to stderr when the wait starts, then one each minute for 5 minutes and one each
-hour after that. Each line gives the first listener's pid, and each later line how long it has
-waited. If the first listener's stop never finishes, stop that pid and the second attaches. A
+It writes a line to stderr once its first check finds the first listener still there, then one
+each minute for 5 minutes and one each hour after that. Each line gives the first listener's pid,
+and each later line how long it has waited. On macOS that time includes any time the machine spent
+asleep. On Linux it does not. If whatever reads the second listener's stderr has gone, its next
+line ends it, and a waiting listener holds no lock or socket to leave behind. If the first
+listener's stop never finishes, stop that pid and the second attaches. A
 conductor listener is excluded from ordinary readiness reconciliation and stop-time readiness
 revocation, but attaching either Claude listener still requests the Gateway recovery wake for
 the matching binding. Conductor attach and stop do not change readiness.
