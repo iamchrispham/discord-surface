@@ -70,8 +70,9 @@ function rollBackRebuild(db, failure) {
 const logRebuiltIndex = name => process.stderr.write(`discord-surface: rebuilt index ${name} because its stored definition did not match\n`);
 
 // An index is derived from its table, so a stored definition that differs is rebuilt rather than refused.
-// Inside a caller's transaction the release is not a commit, so a caller passing `uncommitted` logs those names after its COMMIT.
-function ensureSchemaIndex(db, name, uncommitted = null) {
+// `uncommitted` is an array a caller inside a transaction logs after its COMMIT, or null when the release is the commit; no default, since this cannot see an open transaction.
+function ensureSchemaIndex(db, name, uncommitted) {
+  if (uncommitted === undefined) throw new TypeError(`ensureSchemaIndex ${name}: pass an array inside a transaction, or null when the release is the commit`);
   const definition = INDEX_DEFINITIONS.find(candidate => candidate.name === name);
   const sql = definitionSql(definition);
   const stored = db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name=?").get(name);
@@ -93,8 +94,8 @@ function ensureSchemaIndex(db, name, uncommitted = null) {
   else logRebuiltIndex(name);
 }
 
-function ensureSchemaIndexes(db) {
-  for (const { name } of INDEX_DEFINITIONS) ensureSchemaIndex(db, name);
+function ensureSchemaIndexes(db, uncommitted) {
+  for (const { name } of INDEX_DEFINITIONS) ensureSchemaIndex(db, name, uncommitted);
 }
 
 module.exports = { INDEX_DEFINITIONS, ensureSchemaIndex, ensureSchemaIndexes, logRebuiltIndex };
