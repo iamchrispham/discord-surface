@@ -130,7 +130,7 @@ test('all raw tuple fields, including nullable fields, are mandatory before open
   fs.chmodSync(f.file, 0o600);
   const link = path.join(f.dir, 'link');
   fs.symlinkSync(f.file, link);
-  assert.throws(() => run([...f.args.slice(0, -1), link], hooks));
+  assert.throws(() => run([...f.args.slice(0, -1), link], hooks), { code: 'ELOOP' });
   assert.equal(opens, 0);
 });
 

@@ -17,7 +17,7 @@ function testFiles(root, directory = 'test') {
   return fs.readdirSync(path.join(root, directory), { withFileTypes: true }).flatMap(entry => {
     const relative = `${directory}/${entry.name}`;
     if (entry.isDirectory()) return testFiles(root, relative);
-    return /\.test\.[^/]+$/.test(entry.name) ? [relative] : [];
+    return /\.test\.[cm]?[jt]s$/.test(entry.name) ? [relative] : [];
   });
 }
 
@@ -51,4 +51,17 @@ test('a test file in neither list, or a stale exclusion, is refused', t => {
     'test/gone.test.js is excluded but does not exist',
     'test/both.test.js is both excluded and in scripts.test'
   ]);
+});
+
+test('an unlisted .mjs test is refused and a Node snapshot file is not a test', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-surface-registration-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'test'));
+  fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ scripts: { test: 'node scripts/test-gate.js test/zz.test.js' } }));
+  fs.writeFileSync(path.join(root, 'test', 'zz.test.js'), '');
+  fs.writeFileSync(path.join(root, 'test', 'zz.test.mjs'), '');
+  assert.deepEqual(registrationProblems(root, new Map()), ['test/zz.test.mjs is neither in scripts.test nor excluded']);
+  fs.rmSync(path.join(root, 'test', 'zz.test.mjs'));
+  fs.writeFileSync(path.join(root, 'test', 'zz.test.js.snapshot'), '');
+  assert.deepEqual(registrationProblems(root, new Map()), []);
 });

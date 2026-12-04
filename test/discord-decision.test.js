@@ -8,6 +8,7 @@ const test = require('node:test');
 
 const { presentDecision } = require('../src/decision-present');
 const { DiscordGateway } = require('../src/discord');
+const { HANDOFF_INITIAL_DELAY_MS } = require('../src/discord/recovery-handoff');
 const { encodeDecisionCustomId } = require('../src/discord-interaction');
 const { READINESS, SurfaceState } = require('../src/state');
 
@@ -269,6 +270,68 @@ test('original held click resumes through startDecisionRecovery without a second
   assert.equal(f.dispatches.length, 1);
   assert.equal(f.edits.length, 1);
   assert.equal(decisionMessages(f.state).length, 1);
+});
+
+// Fires the hand-off's first retry on the mock clock, then gives the rerun real timers for its own work.
+async function runHandoff(t, gateway) {
+  t.mock.timers.tick(HANDOFF_INITIAL_DELAY_MS);
+  t.mock.timers.reset();
+  await gateway.recoveryHandoff.idle();
+  await gateway.decisionRecoveryPromise;
+}
+
+function failOnce(owner, method) {
+  const original = owner[method];
+  let failed = false;
+  owner[method] = function (...args) {
+    if (failed) return original.apply(this, args);
+    failed = true;
+    throw new Error('database is locked');
+  };
+}
+
+test('a click whose handling fails after admission is resumed by the hand-off without a second click', { timeout: 30000 }, async t => {
+  const f = await fixture(t);
+  const lines = [];
+  f.gateway.logger = line => lines.push(line);
+  f.gateway.started = true;
+  f.gateway.transportReady = true;
+  f.gateway.ready = true;
+  failOnce(f.state, 'recordDecisionCallbackOutcome');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  f.listeners.get('interactionCreate')(component(f.presentation, 'failed-click', 0));
+  await Promise.allSettled([...f.gateway.inFlight]);
+  assert.ok(lines.includes('interaction handling failed: database is locked'), lines.join('\n'));
+  assert.equal(f.dispatches.length, 0);
+  await runHandoff(t, f.gateway);
+
+  assert.equal(f.dispatches.length, 1, lines.join('\n'));
+  assert.equal(f.state.getDecisionClick('failed-click').nativeReturn.outcome, 'submitted');
+  assert.equal(f.callbacks.length, 1);
+  assert.equal(decisionMessages(f.state).length, 1);
+});
+
+test('a decision recovery that fails is run again by the hand-off and resumes the held click', { timeout: 30000 }, async t => {
+  const f = await fixture(t);
+  const lines = [];
+  f.gateway.logger = line => lines.push(line);
+  f.listeners.get('interactionCreate')(component(f.presentation, 'held-click', 0));
+  await waitForCondition(() => f.callbacks.length === 1, 'held decision callback was not attempted');
+  await Promise.all([...f.gateway.inFlight]);
+  f.gateway.started = true;
+  f.gateway.transportReady = true;
+  f.gateway.ready = true;
+  failOnce(f.state, 'listDecisionPendingWork');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await f.gateway.reconcilePending();
+  await f.gateway.decisionRecoveryPromise;
+  assert.ok(lines.includes('Discord decision recovery failed: database is locked'), lines.join('\n'));
+  assert.equal(f.dispatches.length, 0);
+  await runHandoff(t, f.gateway);
+
+  assert.equal(f.dispatches.length, 1, lines.join('\n'));
+  assert.equal(f.state.getDecisionClick('held-click').nativeReturn.outcome, 'submitted');
+  assert.equal(f.callbacks.length, 1);
 });
 
 test('losing projection refuses binding and config drift during question fetch', { timeout: 30000 }, async t => {

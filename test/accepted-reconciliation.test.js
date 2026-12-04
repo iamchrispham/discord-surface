@@ -8,6 +8,9 @@ const { createRecoveryCommands } = require('../src/cli/recovery-commands');
 const { GATEWAY_CAPABILITIES } = require('../src/ordinary-bind/constants');
 const { CODEX_ID, SUCCESSOR_ID, CLI_PATH, fixture } = require('./surface-fixtures');
 
+const NOT_ACCEPTED = /not_executed requires accepted custody under the current binding/;
+const ATTEMPTED = /not_executed refuses attempted or ambiguous custody/;
+
 function accepted(t) {
   const setup = fixture();
   const { state, dir } = setup;
@@ -51,7 +54,8 @@ test('identical reconciliation is idempotent and conflicting evidence is refused
   const count = state.db.prepare('SELECT count(*) n FROM receipts').get().n;
   assert.equal(state.reconcileAcceptedNotExecuted(request).duplicate, true);
   assert.equal(state.db.prepare('SELECT count(*) n FROM receipts').get().n, count);
-  assert.throws(() => state.reconcileAcceptedNotExecuted({ ...request, evidenceScope: 'different evidence' }));
+  assert.throws(() => state.reconcileAcceptedNotExecuted({ ...request, evidenceScope: 'different evidence' }),
+    /not_executed conflicts with the recorded disposition/);
   assert.equal(state.db.prepare('SELECT count(*) n FROM receipts').get().n, count);
 });
 
@@ -71,19 +75,22 @@ test('unattempted status interactions retain their original acceptance evidence'
 test('an accepted row without intake provenance stays held', t => {
   const { state, request } = accepted(t);
   state.db.prepare('DELETE FROM receipts WHERE discord_id=?').run('101');
-  assert.throws(() => state.reconcileAcceptedNotExecuted(request));
+  assert.throws(() => state.reconcileAcceptedNotExecuted(request), ATTEMPTED);
   assert.equal(state.getMessage('101').state, MESSAGE_STATES.ACCEPTED);
 });
 
 test('reconciliation requires exact identity and a bounded evidence explanation', t => {
   const { state, request } = accepted(t);
-  for (const changed of [{ nativeId: SUCCESSOR_ID }, { generation: 2 }, { generation: NaN },
-    { evidenceScope: '' }, { evidenceScope: ' ' }, { evidenceScope: 'x'.repeat(2049) }, { evidenceScope: '\0' }]) {
-    assert.throws(() => state.reconcileAcceptedNotExecuted({ ...request, ...changed }));
+  const stale = /not_executed message identity is stale/;
+  const scope = /not_executed requires a nonempty evidence scope of at most 2048 characters/;
+  for (const [changed, refusal] of [[{ nativeId: SUCCESSOR_ID }, stale], [{ generation: 2 }, stale],
+    [{ generation: NaN }, /not_executed requires the original native owner and generation/],
+    [{ evidenceScope: '' }, scope], [{ evidenceScope: ' ' }, scope], [{ evidenceScope: 'x'.repeat(2049) }, scope], [{ evidenceScope: '\0' }, scope]]) {
+    assert.throws(() => state.reconcileAcceptedNotExecuted({ ...request, ...changed }), refusal);
     assert.equal(state.getMessage('101').state, MESSAGE_STATES.ACCEPTED);
   }
   state.db.prepare('UPDATE bindings SET generation=generation+1 WHERE channel_id=?').run('channel-1');
-  assert.throws(() => state.reconcileAcceptedNotExecuted(request));
+  assert.throws(() => state.reconcileAcceptedNotExecuted(request), NOT_ACCEPTED);
   assert.equal(state.getMessage('101').state, MESSAGE_STATES.ACCEPTED);
 });
 
@@ -91,7 +98,7 @@ test('every other message state refuses retirement', t => {
   const { state, request } = accepted(t);
   for (const status of Object.values(MESSAGE_STATES).filter(status => status !== MESSAGE_STATES.ACCEPTED)) {
     state.db.prepare('UPDATE messages SET state=? WHERE discord_id=?').run(status, '101');
-    assert.throws(() => state.reconcileAcceptedNotExecuted(request), status);
+    assert.throws(() => state.reconcileAcceptedNotExecuted(request), NOT_ACCEPTED, status);
     assert.equal(state.getMessage('101').state, status);
   }
 });
@@ -100,13 +107,13 @@ test('accepted rows with prior native work or an unknown receipt remain held', t
   const { state, request } = accepted(t);
   for (const kind of ['dispatching', 'submitted', 'native-ack', 'courier-forward-claim', 'future-native-receipt']) {
     state.receipt('101', kind, {});
-    assert.throws(() => state.reconcileAcceptedNotExecuted(request), kind);
+    assert.throws(() => state.reconcileAcceptedNotExecuted(request), ATTEMPTED, kind);
     assert.equal(state.getMessage('101').state, MESSAGE_STATES.ACCEPTED);
     state.db.prepare('DELETE FROM receipts WHERE discord_id=? AND kind=?').run('101', kind);
   }
   for (const column of ['observer_cursor', 'observer_marker', 'reply_text', 'reply_nonce', 'reply_message_id', 'error']) {
     state.db.prepare(`UPDATE messages SET ${column}=? WHERE discord_id=?`).run('held evidence', '101');
-    assert.throws(() => state.reconcileAcceptedNotExecuted(request), column);
+    assert.throws(() => state.reconcileAcceptedNotExecuted(request), ATTEMPTED, column);
     assert.equal(state.getMessage('101').state, MESSAGE_STATES.ACCEPTED);
     state.db.prepare(`UPDATE messages SET ${column}=NULL WHERE discord_id=?`).run('101');
   }
@@ -121,7 +128,7 @@ test('a dispatch committed by a second connection wins over reconciliation', t =
     return transaction(action);
   };
   try {
-    assert.throws(() => state.reconcileAcceptedNotExecuted(request));
+    assert.throws(() => state.reconcileAcceptedNotExecuted(request), NOT_ACCEPTED);
     assert.equal(other.getMessage('101').state, MESSAGE_STATES.DISPATCHING);
     assert.equal(other.db.prepare('SELECT count(*) n FROM receipts WHERE kind=?').get('accepted-not-executed').n, 0);
   } finally { other.close(); }
@@ -183,10 +190,12 @@ test('recovery refuses incompatible live Gateways and wakes a compatible exact p
   });
   const args = { 'message-id': '101', resolution: 'not_executed', 'native-id': CODEX_ID,
     generation: '1', 'evidence-scope': request.evidenceScope };
-  for (const refused of [null, { state: 'unknown' }, { state: 'running', pid: 42, capabilities: [] },
-    { state: 'running', pid: true, capabilities: [] }, { state: 'running', pid: 42, capabilities: 'invalid' }]) {
+  const unknown = /Gateway status is unknown; accepted custody was not changed/;
+  for (const [refused, refusal] of [[null, unknown], [{ state: 'unknown' }, unknown],
+    [{ state: 'running', pid: 42, capabilities: [] }, /running Gateway does not support accepted custody reconciliation/],
+    [{ state: 'running', pid: true, capabilities: [] }, unknown], [{ state: 'running', pid: 42, capabilities: 'invalid' }, unknown]]) {
     runtime = refused;
-    assert.throws(() => recover(args));
+    assert.throws(() => recover(args), refusal);
     assert.equal(state.getMessage('101').state, MESSAGE_STATES.ACCEPTED);
     assert.equal(wake, undefined);
   }

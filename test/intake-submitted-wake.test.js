@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { fixture } = require('./helpers/intake-recovery-fixture');
+const { HANDOFF_INITIAL_DELAY_MS } = require('../src/discord/recovery-handoff');
 
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
@@ -100,6 +101,42 @@ test('deferred reply-ready observation schedules one continuation', { timeout: 2
   assert.equal(f.state.getMessage('101').state, 'replied');
   assert.equal(f.replies.length, 1, 'exactly one reply may be committed');
   assert.equal(f.dispatched.length, 0);
+});
+
+test('a reply-ready continuation whose pass fails is run again by the hand-off and delivers once', { timeout: 5000 }, async t => {
+  const f = fixture(t);
+  const d = deferredObservation(f);
+  const lines = [];
+  f.gateway.logger = line => lines.push(line);
+  // The first pass's channel lookup fails, so only the continuation can deliver the reply.
+  let fetches = 0;
+  f.gateway.client.channels.fetch = async id => {
+    fetches += 1;
+    if (fetches === 1) throw Object.assign(new Error('fetch failed'), { status: 503 });
+    return f.channels.get(id);
+  };
+  await d.recovery;
+  const reconcile = f.gateway.reconcilePending;
+  let continuationFailed = false;
+  f.gateway.reconcilePending = (before, options = {}) => {
+    if (options.messageIds && !continuationFailed) {
+      continuationFailed = true;
+      return Promise.reject(new Error('database is locked'));
+    }
+    return reconcile(before, options);
+  };
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  assert.equal(recordSavedReply(f).message.state, 'reply_ready');
+  assert.equal(d.captured.deferReply(), true);
+  await flush();
+  assert.ok(lines.includes('Discord reply reconciliation retry failed: database is locked'), lines.join('\n'));
+  assert.equal(f.replies.length, 0);
+
+  t.mock.timers.tick(HANDOFF_INITIAL_DELAY_MS);
+  t.mock.timers.reset();
+  await f.gateway.recoveryHandoff.idle();
+  assert.equal(f.state.getMessage('101').state, 'replied', lines.join('\n'));
+  assert.deepEqual({ replies: f.replies.length, fetches }, { replies: 1, fetches: 2 });
 });
 
 test('deferred observation cannot schedule after gateway stop', { timeout: 2000 }, async t => {

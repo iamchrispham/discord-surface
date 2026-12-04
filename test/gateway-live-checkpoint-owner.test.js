@@ -38,7 +38,7 @@ test('checkpoint forwarding sites defer argument evaluation to the owner', () =>
 
   isCurrentBinding(binding) {`);
   assert.notEqual(aliased, text);
-  assert.throws(() => check(aliased));
+  assert.throws(() => check(aliased), /unsupported liveCheckpointHandlers reference/);
   for (const parameters of ['options = {}', 'options']) {
     const optional = text.replace('  isCurrentBinding(binding) {', `  extraCheckpointFacade(${parameters}) {
     return liveCheckpointHandlers?.beginLiveCheckpoint.apply(this, arguments);

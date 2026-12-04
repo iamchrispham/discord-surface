@@ -84,7 +84,7 @@ function assertRetainedCustody(h, code) {
   const activeBefore = h.f.state.activeFilePreparationCount();
   const probe = probeKill(code);
   try {
-    assert.throws(() => h.cleanup());
+    assert.throws(() => h.cleanup(), /file preparation owner is still active/);
   } finally {
     probe.restore();
     assert.deepEqual(probe.calls, [[424242, 0]]);

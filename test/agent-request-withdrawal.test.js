@@ -452,13 +452,13 @@ test('withdrawal refuses the wrong requester, packet, generation and kind', t =>
   const original = { messageId: fixture.messageId, packetId: fixture.packet.id,
     provider: fixture.source.provider, nativeId: fixture.source.nativeId,
     generation: fixture.source.generation };
-  for (const change of [
-    { nativeId: '33333333-3333-3333-3333-333333333333' },
-    { generation: fixture.source.generation + 1 },
-    { packetId: 'different-packet' },
-    { messageId: 'unknown-message' }
+  for (const [change, refusal] of [
+    [{ nativeId: '33333333-3333-3333-3333-333333333333' }, /agent request requester is no longer current/],
+    [{ generation: fixture.source.generation + 1 }, /agent request requester is no longer current/],
+    [{ packetId: 'different-packet' }, /agent request packet identity does not match/],
+    [{ messageId: 'unknown-message' }, /agent request is unknown in this state database/]
   ]) {
-    assert.throws(() => fixture.state.withdrawAgentRequest({ ...original, ...change }));
+    assert.throws(() => fixture.state.withdrawAgentRequest({ ...original, ...change }), refusal);
     assert.equal(fixture.state.getMessage(fixture.messageId).state, MESSAGE_STATES.SUBMITTED);
   }
   const result = setup(t, { kind: KINDS.RESULT });

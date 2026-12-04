@@ -302,24 +302,23 @@ test('every guarded callback in src hands off the work it can strand or says why
 });
 
 const HANDS_OFF = 'hands off';
-const NOT_HANDED_OFF = 'not handed off';
 
 // Every catch in the Gateway that logs a failure and carries on, keyed by file and the start of its log line. A guard
 // around the callback does not see what such a catch swallows, so each one hands the work it ends to the recovery
-// hand-off or says why that work is not stranded. Rows marked NOT_HANDED_OFF are known to wait for a later pass.
+// hand-off or says why that work is not stranded.
 const LOGGED_CATCHES = {
   'src/discord.js': {
     'message handling failed': HANDS_OFF,
     'live attachment gap recovery failed': 'the live message catch around it then hands the channel off',
-    'interaction handling failed': `${NOT_HANDED_OFF}: accepted interaction custody waits for the next reconciliation`,
+    'interaction handling failed': HANDS_OFF,
     'Discord interaction rejection callback failed': 'the rejection reply is ephemeral and holds no custody',
     'legacy parent recovery after thread boundary failed': HANDS_OFF,
     'Discord disconnect readiness update failed': 'the reconnect that follows marks every binding recovering itself',
-    'Discord recovery failed': `${NOT_HANDED_OFF}: bindings stay recovering until the next reconnect`,
+    'Discord recovery failed': HANDS_OFF,
     'Deferred ordinary handoff recovery failed': 'the pending handoff poll requeues its channels from the database',
     'Claude endpoint recovery failed': 'the binding is saved unavailable first, and the next wake request or reconnect recovers it',
     'Discord intake retry for': HANDS_OFF,
-    'Discord decision recovery failed': `${NOT_HANDED_OFF}: pending decision clicks wait for the next reconciliation`
+    'Discord decision recovery failed': HANDS_OFF
   },
   'src/discord/lifecycle.js': {
     'Discord application command registration failed': 'registers the slash command and holds no custody'
@@ -327,24 +326,76 @@ const LOGGED_CATCHES = {
   'src/discord/live-attachment-recovery.js': {
     'live attachment retry failed': 'records the gap again, which schedules its own recovery',
     'live attachment gap baseline failed': 'a cursor set before the gap is recorded, and the gap recovery sets it again',
-    'live attachment gap baseline refused': 'a coverage refusal that a retry would repeat',
-    'live attachment recovery failed': `${NOT_HANDED_OFF}: the channel stays held until a later recovery pass releases it`,
-    'live attachment retry scheduling failed': 'the channel stays queued, and the next recovery pass retries it'
+    'live attachment gap baseline refused': 'only a coverage refusal, which a retry would repeat, is logged here; any other failure goes to the hand-off',
+    'live attachment recovery failed': HANDS_OFF,
+    'live attachment retry scheduling failed': HANDS_OFF
   },
   'src/discord/live-checkpoint.js': {
     'Discord live intake checkpoint failed': 'the counts go back to the checkpoint retry',
     'Discord live intake checkpoint failed #2': 'the counts go back to the checkpoint retry'
   },
   'src/discord/pending-reconciliation.js': {
-    'Discord reply reconciliation retry failed': `${NOT_HANDED_OFF}: the batch waits for the next reconciliation`,
-    'Discord accepted custody recovery retry failed': `${NOT_HANDED_OFF}: the batch waits for the next reconciliation`
+    'Discord reply reconciliation retry failed': HANDS_OFF,
+    'Discord accepted custody recovery retry failed': HANDS_OFF
   }
 };
 
-function isCatchCallback(node) {
+function isRejectionHandler(node) {
   const call = node.parent;
-  return Boolean(call) && ts.isCallExpression(call) && call.arguments[0] === node &&
-    ts.isPropertyAccessExpression(call.expression) && call.expression.name.text === 'catch';
+  if (!call || !ts.isCallExpression(call) || !ts.isPropertyAccessExpression(call.expression)) return false;
+  const method = call.expression.name.text;
+  return (method === 'catch' && call.arguments[0] === node) || (method === 'then' && call.arguments[1] === node);
+}
+
+const LOGGER_NAMES = ['logger', 'log'];
+
+function isLogger(expression, loggers) {
+  if (ts.isIdentifier(expression)) return loggers.has(expression.text);
+  if (!ts.isPropertyAccessExpression(expression)) return false;
+  const owner = expression.expression.getText();
+  return owner === 'console' || (loggers.has(expression.name.text) && owner !== 'Math');
+}
+
+function isLogCall(node, loggers) {
+  return ts.isCallExpression(node) && isLogger(node.expression, loggers);
+}
+
+function containsNode(root, predicate) {
+  let found = false;
+  const visit = node => {
+    if (found) return;
+    if (predicate(node)) found = true;
+    else ts.forEachChild(node, visit);
+  };
+  visit(root);
+  return found;
+}
+
+function forwardsToLogger(fn, loggers) {
+  if (!ts.isArrowFunction(fn) && !ts.isFunctionExpression(fn)) return false;
+  const [only, ...rest] = ts.isBlock(fn.body) ? fn.body.statements : [fn.body];
+  const expression = only && ts.isExpressionStatement(only) ? only.expression : only;
+  return !rest.length && Boolean(expression) && isLogCall(expression, loggers);
+}
+
+// Logger names plus every local that is one or only forwards to one, such as `const log = line => this.logger(line)`.
+function loggerNames(source) {
+  const loggers = new Set(LOGGER_NAMES);
+  const visit = node => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer &&
+      (isLogger(node.initializer, loggers) || forwardsToLogger(node.initializer, loggers))) loggers.add(node.name.text);
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return loggers;
+}
+
+function isHandoffCall(node) {
+  if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression) ||
+    !['retry', 'attempt'].includes(node.expression.name.text)) return false;
+  const owner = node.expression.expression;
+  return (ts.isIdentifier(owner) && owner.text === 'recoveryHandoff') ||
+    (ts.isPropertyAccessExpression(owner) && owner.name.text === 'recoveryHandoff');
 }
 
 function logKey(call) {
@@ -355,18 +406,18 @@ function logKey(call) {
   return text.replace(/[:\s]+$/, '') || `<dynamic log line at ${call.getStart()}>`;
 }
 
-// One row per catch clause or `.catch(` callback that calls a logger itself, keyed by its first log line and,
-// from the second catch with the same line in a file, ` #<n>`.
+// One row per catch clause, `.catch(` callback or `.then(` rejection handler that logs itself, keyed by its first log
+// line and, from the second catch with the same line in a file, ` #<n>`. Not seen: a handler passed by name.
 function loggedCatches(file) {
   const kind = file.endsWith('.ts') ? ts.ScriptKind.TS : ts.ScriptKind.JS;
   const source = ts.createSourceFile(file, fs.readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true, kind);
+  const loggers = loggerNames(source);
   const handlers = new Map();
   const visit = node => {
-    const callee = ts.isCallExpression(node) ? node.expression : null;
-    if (callee && ((ts.isPropertyAccessExpression(callee) && callee.name.text === 'logger') || (ts.isIdentifier(callee) && callee.text === 'logger'))) {
+    if (isLogCall(node, loggers)) {
       let handler = null;
       for (let scope = node.parent; scope && !handler; scope = scope.parent) {
-        if (ts.isCatchClause(scope) || isCatchCallback(scope)) handler = scope;
+        if (ts.isCatchClause(scope) || isRejectionHandler(scope)) handler = scope;
       }
       if (handler && !handlers.has(handler)) handlers.set(handler, logKey(node));
     }
@@ -379,7 +430,7 @@ function loggedCatches(file) {
     return [handler, seen.get(line) === 1 ? line : `${line} #${seen.get(line)}`];
   }).map(([handler, key]) => ({
     key,
-    handsOff: handler.getText().includes('recoveryHandoff'),
+    handsOff: containsNode(handler, isHandoffCall),
     site: `${path.relative(ROOT, file)}:${source.getLineAndCharacterOfPosition(handler.getStart()).line + 1}`
   }));
 }
@@ -422,6 +473,34 @@ test('the logging catch inventory tells each catch apart and sees a hand-off onl
     const found = loggedCatches(probe).map(({ site, key, handsOff }) => `${site.split(':').pop()} ${key} ${handsOff}`);
     assert.deepEqual(found, ['1 first failed false', '3 inner failed false', '2 outer failed true', `7 <dynamic log line at ${
       fs.readFileSync(probe, 'utf8').indexOf('this.logger(`${label}')}> false`, '10 first failed #2 false']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the logging catch inventory sees every logging spelling, and a hand-off only where the catch calls it', () => {
+  const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'logged-catch-spellings-'));
+  try {
+    const probe = path.join(dir, 'probe.js');
+    fs.writeFileSync(probe, [
+      'work.then(undefined, error => this.logger(`then failed: ${error.message}`));',
+      'try { run(); } catch (error) { report(`alias failed: ${error.message}`); }',
+      'const report = line => this.logger(line);',
+      'try { run(); } catch { log("log failed"); }',
+      'work.catch(error => console.error("console failed", error));',
+      'work.catch(error => {',
+      '  this.logger("comment failed");',
+      '  // this.recoveryHandoff.retry(key, task);',
+      '});',
+      'work.catch(() => { this.logger("text failed"); return "this.recoveryHandoff.retry(key, task)"; });',
+      'work.then(done, () => { this.logger("then handed off"); this.recoveryHandoff.retry(key, task); });',
+      'try { run(); } catch { Math.log(2); }',
+      'const recover = () => { this.logger("not an alias"); return work(); };',
+      'try { run(); } catch { recover(); }'
+    ].join('\n'));
+    const found = loggedCatches(probe).map(({ site, key, handsOff }) => `${site.split(':').pop()} ${key} ${handsOff}`);
+    assert.deepEqual(found, ['1 then failed false', '2 alias failed false', '4 log failed false', '5 console failed false',
+      '6 comment failed false', '10 text failed false', '11 then handed off true']);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

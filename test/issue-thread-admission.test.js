@@ -67,9 +67,11 @@ test('public enrollment command keeps parent owner and pending child until Gatew
 
 test('enrollment refuses wrong parent, private thread, locked or unreadable channel', async t => {
   const f = fixture(t);
-  for (const overrides of [{ parentId: 'elsewhere' }, { type: ChannelType.PrivateThread }, { locked: true }, { permissionsFor: () => null }]) {
+  const misplaced = /Thread must be a public thread under the bound parent in the configured guild/;
+  for (const [overrides, refusal] of [[{ parentId: 'elsewhere' }, misplaced], [{ type: ChannelType.PrivateThread }, misplaced],
+    [{ locked: true }, /Thread is locked/], [{ permissionsFor: () => null }, /Thread requires view, history and thread-send permissions/]]) {
     f.channels.set(f.child.id, { ...f.child, ...overrides });
-    await assert.rejects(enrollPublicThread(f.state, f.client, f.parent.id, f.child.id));
+    await assert.rejects(enrollPublicThread(f.state, f.client, f.parent.id, f.child.id), refusal);
     assert.equal(f.state.getThreadEnrollment(f.child.id), null);
   }
 });

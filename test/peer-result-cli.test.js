@@ -14,6 +14,8 @@ const { createPeerResultCommand } = require('../src/cli/peer-result');
 const CLI = path.resolve(__dirname, '../src/cli.js');
 const NATIVE = '11111111-1111-1111-1111-111111111111';
 const OTHER = '22222222-2222-2222-2222-222222222222';
+// close() nulls db, so only a closed state throws this; a state never opened throws reading 'getConfig'.
+const CLOSED = /Cannot read properties of null \(reading 'prepare'\)/;
 
 function prepared(t, provider = 'codex') {
   const f = fixture(t);
@@ -797,11 +799,12 @@ const dependencies = { callerDependencies: { environment: { CODEX_THREAD_ID: NAT
 
 test('command closes its database after success and rejected input', async t => {
   const f = prepared(t);
-  for (const input of [args, { ...args, 'correlation-id': 'unknown' }, { ...args, provider: 'wrong' }]) {
+  for (const [input, refusal] of [[args, null], [{ ...args, 'correlation-id': 'unknown' }, /correlation is unknown for this caller/],
+    [{ ...args, provider: 'wrong' }, /peer caller provider must be codex or claude/]]) {
     const h = commandHarness(f);
     if (input === args) assert.equal((await h.command(input, dependencies)).results[0].text, f.packet.text);
-    else await assert.rejects(h.command(input, dependencies));
-    assert.throws(() => h.opened().getConfig());
+    else await assert.rejects(h.command(input, dependencies), refusal);
+    assert.throws(() => h.opened().getConfig(), CLOSED);
   }
 });
 
@@ -809,7 +812,7 @@ test('command reuses the Claude caller resolver', async t => {
   const f = prepared(t, 'claude');
   const h = commandHarness(f, { resolveCurrentClaudeCaller: async () => ({ harness: 'claude-code', sessionId: NATIVE }) });
   assert.equal((await h.command({ ...args, provider: 'claude' })).results[0].text, f.packet.text);
-  assert.throws(() => h.opened().getConfig());
+  assert.throws(() => h.opened().getConfig(), CLOSED);
 });
 
 test('command refuses a caller generation change before printing and closes state', async t => {
@@ -823,7 +826,7 @@ test('command refuses a caller generation change before printing and closes stat
     }
   } }), /caller changed/);
   assert.equal(h.printed.length, 0);
-  assert.throws(() => h.opened().getConfig());
+  assert.throws(() => h.opened().getConfig(), CLOSED);
 });
 
 test('output failure still closes the database', async t => {
@@ -831,7 +834,7 @@ test('output failure still closes the database', async t => {
   const failure = new Error('output closed');
   const h = commandHarness(f, { print() { throw failure; } });
   await assert.rejects(h.command(args, dependencies), error => error === failure);
-  assert.throws(() => h.opened().getConfig());
+  assert.throws(() => h.opened().getConfig(), CLOSED);
 });
 
 test('network trap covers shared transport boundaries and control probes', t => {

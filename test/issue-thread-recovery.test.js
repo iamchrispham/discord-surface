@@ -212,7 +212,7 @@ test('enrollment fetched under predecessor cannot claim successor authority', as
     if (id === f.child.id) f.state.rebind({ channelId: f.parent.id, guildId: 'guild', provider: 'codex', nativeId: SUCCESSOR, workspace: f.dir });
     return channel;
   };
-  await assert.rejects(enrollPublicThread(f.state, f.client, f.parent.id, f.child.id));
+  await assert.rejects(enrollPublicThread(f.state, f.client, f.parent.id, f.child.id), /Thread parent binding changed during enrollment/);
   assert.equal(f.state.getThreadEnrollment(f.child.id), null);
 });
 

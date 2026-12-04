@@ -12,7 +12,7 @@ const {
 const fs = require('node:fs');
 const { ACK_WAITING, acknowledgmentCommand, createAcknowledgmentDelivery, waitForAcknowledgment, watchAcknowledgments } = require('./acknowledgment');
 const { CODEX_VALIDATION_KINDS, agentCompletionCommand, watcherNoticeCompletionCommand, ClaudeProvider, CodexProvider, probeClaudeChannel, validateCodexSessionIdentity, validateCodexSessionIdentityAsync, waitForReply } = require('./native');
-const { DISPATCH_OUTCOMES, MESSAGE_STATES, READINESS, RECOVERY_LIMITS, UnresolvedWorkError } = require('./state');
+const { BindingError, DISPATCH_OUTCOMES, MESSAGE_STATES, READINESS, RECOVERY_LIMITS, UnresolvedWorkError } = require('./state');
 const { CLAUDE_ENDPOINT_UNAVAILABLE_PREFIX } = require('./ordinary/constants');
 const { conductorMarkerMatches } = require('./topic');
 const { readDirectPostFileSnapshot } = require('./direct-post-file');
@@ -219,7 +219,7 @@ function createSurfaceConsumer(options) {
   return createSurfaceConsumerImpl(options, { recoveryError, recoveryKind, compareDiscordIds, bindingIdentityMatches, eventToInput, classifyReplyError });
 }
 
-const liveAttachmentRecovery = createLiveAttachmentRecoveryHandlers({ recoveryKind, bindingIdentityMatches, AGENT_ATTACHMENT_RECOVERY_KINDS, CODEX_VALIDATION_KINDS, READINESS, THREAD_STATES });
+const liveAttachmentRecovery = createLiveAttachmentRecoveryHandlers({ BindingError, recoveryKind, bindingIdentityMatches, AGENT_ATTACHMENT_RECOVERY_KINDS, CODEX_VALIDATION_KINDS, READINESS, THREAD_STATES });
 const pendingReconciliation = createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STATES, CODEX_VALIDATION_KINDS, recoveryKind, waitForRecoveryOperation, startReconciliationLookup, recoveryFetch, attachReconciliationWaiter, storeReconciliationSnapshot, hasReconciliationLookup, assertPublicThread, storedChannelMatches, conductorMarkerMatchesTopic, DISPATCH_OUTCOMES });
 const transportRecovery = createTransportRecoveryHandlers({ READINESS, THREAD_STATES, RECOVERY_POLICIES, recoveryKind, createTransportRecoveryWaiter, RECOVERY_WAITER_DEADLINE_GRACE_MS });
 
@@ -454,7 +454,15 @@ class DiscordGateway {
       const controller = new AbortController();
       this.controllers.add(controller);
       const work = this.handleInteraction(interaction, controller.signal)
-        .catch(error => this.logger(`interaction handling failed: ${error.message}`))
+        .catch(error => {
+          this.logger(`interaction handling failed: ${error.message}`);
+          // Accepted custody and an admitted click are both picked up by a reconciliation scoped to this interaction.
+          this.recoveryHandoff.retry(`interaction ${interaction?.id}`, () => this.reconcilePending(undefined, {
+            readyOnly: true,
+            channelIds: [interaction?.channelId],
+            messageIds: [interaction?.id]
+          }));
+        })
         .finally(() => this.controllers.delete(controller));
       this.inFlight.add(work);
       work.finally(() => this.inFlight.delete(work));
@@ -764,6 +772,10 @@ class DiscordGateway {
       return result;
     })().catch(error => {
       this.logger(`Discord recovery failed: ${error.message}`);
+      // A later disconnect or stop moves the connection epoch, and the recovery that connection starts owns the work.
+      this.recoveryHandoff.retry(`reconnect recovery ${connectionEpoch}`, () => {
+        if (connectionEpoch === this.connectionEpoch) return this.beginReconnectRecovery(reason);
+      });
       return { ready: false, state: recoveryKind(error) || 'unavailable', error };
     });
     this.reconnectPromise = task;
@@ -1672,6 +1684,10 @@ class DiscordGateway {
     const work = Promise.resolve().then(() => this.decisionConsumer.recover(controller.signal, channelIds));
     const tracked = work.catch(error => {
       this.logger(`Discord decision recovery failed: ${error.message}`);
+      // Decision recovery runs inside a reconciliation, which holds it until the Gateway is ready.
+      const scope = channelIds ? [...channelIds].sort() : null;
+      this.recoveryHandoff.retry(`decision recovery ${scope ? scope.join(' ') : 'all channels'}`,
+        () => this.reconcilePending(undefined, { readyOnly: true, channelIds: scope }));
       return [];
     });
     this.decisionRecoveryPromise = tracked;
