@@ -1,6 +1,7 @@
 export { observeCodexReply, readInitialCursor, waitForReply } from './native/observation';
 export { readClaudeSessionIdentity, validateClaudeSessionIdentity, probeUnixSocket, probeClaudeChannel } from './native/claude-identity';
 import { DISPATCH_STATUSES } from './native/contracts';
+import { caughtError } from './discord/recovery-fetch';
 import type {
   NativeStateExports,
   NativeProviderName,
@@ -141,7 +142,8 @@ export async function observeSubmitted(
       },
       onCursor: cursor => { observedCursor = cursor; }
     });
-  } catch (error) {
+  } catch (caught) {
+    const error = caughtError(caught);
     state.markObservationUnavailable(message.id, error);
     return { status: state.getMessage(message.id)?.state || message.state, message: state.getMessage(message.id), error };
   }
@@ -153,7 +155,7 @@ export async function observeSubmitted(
       const cursor = reply.cursor || observedCursor;
       if (cursor) state.setObserverCursor(message.id, cursor, marker);
     } catch (error) {
-      return { status: 'stale-reply', message: state.getMessage(message.id), error };
+      return { status: 'stale-reply', message: state.getMessage(message.id), error: caughtError(error) };
     }
   } else if (reply?.cursor || observedCursor) {
     const cursor = reply?.cursor || observedCursor;
@@ -199,7 +201,7 @@ export async function dispatchAndObserve(
   try {
     claimed = state.claimDispatch(messageId);
   } catch (error) {
-    return reportOutcome({ status: 'rejected', message: state.getMessage(messageId), error });
+    return reportOutcome({ status: 'rejected', message: state.getMessage(messageId), error: caughtError(error) });
   }
   if (!claimed.claimed) return reportOutcome({ status: claimed.reason || claimed.message?.state || 'ignored', message: claimed.message });
   const message = claimed.message as NativeMessage;
@@ -227,7 +229,8 @@ export async function dispatchAndObserve(
     } else {
       outcome = await provider.dispatch(dispatchMessage, dispatchOptions);
     }
-  } catch (error) {
+  } catch (caught) {
+    const error = caughtError(caught);
     state.markUncertain(message.id, error);
     return reportOutcome({ status: DISPATCH_STATUSES.UNCERTAIN, message: state.getMessage(message.id), error });
   }
