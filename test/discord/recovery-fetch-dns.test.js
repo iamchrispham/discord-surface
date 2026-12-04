@@ -7,6 +7,8 @@ const { CODEX_VALIDATION_KINDS } = require('../../src/native');
 const {
   RECOVERY_DNS_MARKER_PREFIX,
   classifyRecoveryFailure,
+  failedDeliveryLookupState,
+  failedThreadLookupState,
   isRetryableFetchBoundary,
   isRetryableHttp503Boundary,
   recoveryFetch,
@@ -304,6 +306,77 @@ test('outbound reply lookup holds custody on DNS failure and sends after later s
   await f.gateway.sendReply(f.state.getMessage('101'), { id: '101', replyText: 'answer', replyNonce: 'reply-101' });
   assert.equal(f.sends.length, 1);
   assert.equal(f.state.getMessage('101').state, 'accepted');
+});
+
+const NON_ERROR_REJECTIONS = [
+  { label: 'a string carrying a DNS marker', value: `${RECOVERY_DNS_MARKER_PREFIX}getaddrinfo ENOTFOUND discord.com` },
+  { label: 'undefined', value: undefined },
+  { label: 'null', value: null },
+  { label: 'a plain object', value: { reason: 'lookup refused' } }
+];
+
+function rejectChildLookup(f, value) {
+  const fetch = f.gateway.client.channels.fetch;
+  f.gateway.client.channels.fetch = async id => {
+    if (id !== '2000') return fetch(id);
+    f.calls.push({ kind: 'channel', id });
+    throw value;
+  };
+  return () => { f.gateway.client.channels.fetch = fetch; };
+}
+
+async function assertHeldUnavailable(f) {
+  const held = f.boundary('2000');
+  assert.equal(held.state, 'unavailable');
+  assert.equal(typeof held.detail, 'string');
+  assert.equal(isRetryableFetchBoundary('unavailable', held.detail), false);
+  f.calls.length = 0;
+  await f.recover();
+  assert.equal(f.calls.filter(call => call.id === '2000').length, 0, 'recovery retried a thread held unavailable');
+  assert.deepEqual(f.boundary('2000'), held);
+}
+
+const OUTBOUND_LOOKUPS = [
+  { entry: 'reconciliation', run: f => f.gateway.reconcilePending(undefined, {}) },
+  {
+    entry: 'delivery',
+    run: f => assert.rejects(f.gateway.threadDeliveryMessage({ id: '101', channelId: '2000' }), error => error.outcome === 'not_sent')
+  }
+];
+
+for (const adoptThread of [false, true]) {
+  for (const { label, value } of NON_ERROR_REJECTIONS) {
+    for (const { entry, run } of OUTBOUND_LOOKUPS) {
+      test(`${adoptThread ? 'adopted' : 'pre-adoption'} child outbound ${entry} lookup rejected with ${label} records unavailable`, { timeout: 5000 }, async t => {
+        const f = intakeFixture(t, { adoptThread });
+        acceptChildMessage(f);
+        const restore = rejectChildLookup(f, value);
+        await run(f);
+        restore();
+        assert.ok(f.calls.some(call => call.id === '2000'), 'the outbound lookup never reached the child');
+        assert.equal(f.state.getMessage('101').state, 'accepted');
+        assert.equal(f.dispatched.length, 0);
+        await assertHeldUnavailable(f);
+      });
+    }
+
+    test(`${adoptThread ? 'adopted' : 'pre-adoption'} child recovery lookup rejected with ${label} records unavailable`, { timeout: 5000 }, async t => {
+      const f = intakeFixture(t, { adoptThread });
+      const restore = rejectChildLookup(f, value);
+      await f.recover();
+      restore();
+      await assertHeldUnavailable(f);
+    });
+  }
+}
+
+test('both lookup-state functions record unavailable for a detail with no marker, whatever its type', () => {
+  for (const adoptedAt of [null, '2026-01-01T00:00:00.000Z']) {
+    for (const detail of [undefined, null, 503, { message: 'Discord HTTP 503 during recovery: x' }, 'lookup refused']) {
+      assert.equal(failedThreadLookupState({ adoptedAt }, detail), 'unavailable');
+      assert.equal(failedDeliveryLookupState({ adoptedAt }, detail), 'unavailable');
+    }
+  }
 });
 
 function seedReplyReady(f, id) {
