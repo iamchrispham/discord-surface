@@ -637,7 +637,8 @@ function trapIndexCheckAndKeyedWrites(f) {
   assert.ok(keyed.size > 0, 'the checked list has a unique index');
   for (const [table, columns] of keyed) {
     db.exec(`CREATE TRIGGER keyed_insert_${table} AFTER INSERT ON ${table} BEGIN INSERT INTO keyed_column_writes VALUES('insert ${table}'); END;
-      CREATE TRIGGER keyed_update_${table} AFTER UPDATE OF ${[...columns].join(', ')} ON ${table} BEGIN INSERT INTO keyed_column_writes VALUES('update ${table}'); END;`);
+      CREATE TRIGGER keyed_update_${table} AFTER UPDATE OF ${[...columns].join(', ')} ON ${table} BEGIN INSERT INTO keyed_column_writes VALUES('update ${table}'); END;
+      CREATE TRIGGER keyed_delete_${table} AFTER DELETE ON ${table} BEGIN INSERT INTO keyed_column_writes VALUES('delete ${table}'); END;`);
   }
   return {
     stale,
@@ -670,7 +671,7 @@ test('the courier guard open runs no index check and writes no column a unique i
     const r = run(f);
     assert.doesNotMatch(r.stderr, /rebuilt index/, scenario);
     assert.deepEqual(trap.storedIndexes(), trap.stale, `${scenario}: the guard left the stored indexes as they were`);
-    assert.deepEqual(trap.keyedWrites(), [], `${scenario}: the guard wrote a column a unique index keys on`);
+    assert.deepEqual(trap.keyedWrites(), [], `${scenario}: the guard wrote a row or a column a unique index keys on`);
 
     f.state.db.prepare("UPDATE bindings SET active=active WHERE channel_id='1000'").run();
     assert.deepEqual(trap.keyedWrites(), ['update bindings'], `${scenario}: the trap records a keyed write`);
