@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
+const { waitForFile, waitForProcessGone } = require('./surface-fixtures');
 
 const modulePath = process.env.DECISION_CANONICAL_TEST_MODULE
   ? path.resolve(process.env.DECISION_CANONICAL_TEST_MODULE)
@@ -103,38 +104,6 @@ function temporaryFixture(label) {
   const pidFile = path.join(directory, 'child.pid');
   fs.writeFileSync(executable, fixtureSource(), { mode: 0o700 });
   return { directory, executable, pidFile };
-}
-
-async function waitForFile(file, timeoutMs = 1000) {
-  const started = Date.now();
-  while (!fs.existsSync(file)) {
-    if (Date.now() - started >= timeoutMs) {
-      throw new Error(`timed out waiting for ${file}`);
-    }
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
-}
-
-function processIsAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    if (error?.code === 'ESRCH') {
-      return false;
-    }
-    throw error;
-  }
-}
-
-async function waitForProcessExit(pid, timeoutMs = 1000) {
-  const started = Date.now();
-  while (processIsAlive(pid)) {
-    if (Date.now() - started >= timeoutMs) {
-      throw new Error(`child process ${pid} remained alive`);
-    }
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
 }
 
 function fixturePid(pidFile) {
@@ -444,7 +413,7 @@ test('cancels an in-flight child and verifies the child is gone', async () => {
     assert.equal(result.status, CANONICAL_RUN_STATUSES.UNKNOWN);
     assert.equal(result.payload, null);
     assert.equal(result.error?.code, CANONICAL_ERROR_CODES.CANCELLED);
-    await waitForProcessExit(fixturePid(fixture.pidFile));
+    await waitForProcessGone(fixturePid(fixture.pidFile));
     assert.equal(fs.existsSync(path.join(producerRoot, 'questions')), false);
   } finally {
     controller.abort();
@@ -452,7 +421,7 @@ test('cancels an in-flight child and verifies the child is gone', async () => {
       await operation.catch(() => undefined);
     }
     if (fs.existsSync(fixture.pidFile)) {
-      await waitForProcessExit(fixturePid(fixture.pidFile));
+      await waitForProcessGone(fixturePid(fixture.pidFile));
     }
     removeDirectory(fixture.directory);
     removeDirectory(stateRoot);
@@ -493,11 +462,11 @@ test('treats stdout overflow as unknown and verifies the child is gone', async (
     assert.equal(result.payload, null);
     assert.equal(result.error?.code, CANONICAL_ERROR_CODES.OUTPUT_OVERFLOW);
     assert.equal('answer' in result, false);
-    await waitForProcessExit(fixturePid(fixture.pidFile));
+    await waitForProcessGone(fixturePid(fixture.pidFile));
     assert.equal(fs.existsSync(path.join(producerRoot, 'questions')), false);
   } finally {
     if (fs.existsSync(fixture.pidFile)) {
-      await waitForProcessExit(fixturePid(fixture.pidFile));
+      await waitForProcessGone(fixturePid(fixture.pidFile));
     }
     removeDirectory(fixture.directory);
     removeDirectory(stateRoot);

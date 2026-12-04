@@ -366,7 +366,7 @@ runpy.run_path(sys.argv[0], run_name='__main__')
     gate.stderr.setEncoding('utf8');
     gate.stderr.on('data', chunk => { gateStderr += chunk; });
     try {
-      await waitForFile(childStarted, 2000);
+      await waitForFile(childStarted);
     } catch (error) {
       error.message += `; gate stderr: ${gateStderr}`;
       throw error;
@@ -380,11 +380,11 @@ runpy.run_path(sys.argv[0], run_name='__main__')
     const acquired = path.join(dir, 'writer-acquired');
     const attempted = path.join(dir, 'writer-attempted');
     contender = spawn(process.env.DISCORD_SURFACE_PYTHON || 'python3', ['-c', contenderScript, lockDir, acquired, attempted, String(contenderDelayMs)], { stdio: 'ignore' });
-    await waitForFile(attempted, 2000);
+    await waitForFile(attempted);
     assert.equal(fs.readFileSync(attempted, 'utf8'), 'blocked', 'contender must observe the inherited gate lock before child release');
     fs.writeFileSync(childRelease, 'release');
-    await waitForFile(childDone, 2000);
-    await waitForProcessGone(childPid, 2000);
+    await waitForFile(childDone);
+    await waitForProcessGone(childPid);
     const contenderExit = await waitForChild(contender);
     assert.equal(contenderExit.code, 0);
     assert.equal(fs.existsSync(acquired), true);

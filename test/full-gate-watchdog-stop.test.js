@@ -14,28 +14,30 @@ const FIXTURE_LIFETIME_S = 30;
 const STOP_ESCALATION_MS = 2000;
 
 // Scans 1 and 2 ignore SIGTERM. Scan 1 can only close by the escalation's SIGKILL, so scan 2 starts after it.
+// A stand-in ignores SIGTERM and records itself with shell builtins only, so no second process start can push the record past its kill.
 function stubbornPs(scratch) {
   const bin = path.join(scratch, 'bin');
+  const records = path.join(scratch, 'scans');
   fs.mkdirSync(bin);
-  const log = path.join(scratch, 'scan-log');
+  fs.mkdirSync(records);
   fs.writeFileSync(path.join(bin, 'ps'), [
     '#!/bin/sh',
-    'count=$(( $(cat "$FIXTURE_SCAN_COUNT" 2>/dev/null || echo 0) + 1 ))',
-    'echo "$count" > "$FIXTURE_SCAN_COUNT"',
-    '[ "$count" -le 2 ] || exec /bin/ps "$@"',
-    'printf \'%s %s\\n\' "$$" "$(/usr/bin/perl -MTime::HiRes=time -e \'printf "%d", time*1000\')" >> "$FIXTURE_SCAN_LOG"',
     "trap '' TERM",
+    'count=0',
+    '[ -f "$FIXTURE_SCAN_COUNT" ] && read -r count < "$FIXTURE_SCAN_COUNT"',
+    'count=$((count + 1))',
+    'echo "$count" > "$FIXTURE_SCAN_COUNT"',
+    'if [ "$count" -gt 2 ]; then trap - TERM; exec /bin/ps "$@"; fi',
+    ': > "$FIXTURE_SCAN_RECORDS/$count-$$"',
     'exec /bin/sleep ' + FIXTURE_LIFETIME_S,
     ''
   ].join('\n'), { mode: 0o700 });
   return {
-    env: { PATH: bin + path.delimiter + process.env.PATH, FIXTURE_SCAN_COUNT: path.join(scratch, 'scan-count'), FIXTURE_SCAN_LOG: log },
-    scans: () => fs.existsSync(log)
-      ? fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(line => {
-        const [pid, at] = line.split(' ').map(Number);
-        return { pid, at };
-      })
-      : []
+    env: { PATH: bin + path.delimiter + process.env.PATH, FIXTURE_SCAN_COUNT: path.join(scratch, 'scan-count'), FIXTURE_SCAN_RECORDS: records },
+    scans: () => fs.readdirSync(records).map(name => {
+      const [count, pid] = name.split('-').map(Number);
+      return { count, pid, at: fs.statSync(path.join(records, name)).mtimeMs };
+    }).sort((a, b) => a.count - b.count)
   };
 }
 
@@ -58,7 +60,10 @@ test('a scan after the stop escalation that ignores SIGTERM cannot hold the watc
   const exited = new Promise(resolve => watchdog.once('exit', (code, signal) => resolve({ code, signal, at: Date.now() })));
   watchdog.on('message', message => {
     if (message.kind === MESSAGES.READY) {
-      stopSent = Date.now();
+      // Read from a file timestamp, the clock the scan records use, which can be coarser than Date.now().
+      const stopMarker = path.join(scratch, 'stop-sent');
+      fs.writeFileSync(stopMarker, '');
+      stopSent = fs.statSync(stopMarker).mtimeMs;
       watchdog.send({ kind: MESSAGES.STOP });
     }
     if (message.kind === MESSAGES.CUSTODY && message.state === CUSTODY.BEGIN) {

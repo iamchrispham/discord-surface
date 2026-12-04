@@ -12,6 +12,7 @@ const { GATEWAY_CAPABILITIES, gatewayProcessStatus, main, pathsFor, threadEnroll
 const { recordNativeAcknowledgment } = require('../src/acknowledgment');
 const { startReconciliationLookup } = require('../dist/discord/reconciliation-lookups');
 const { fixture, NATIVE, SUCCESSOR } = require('./issue-thread-fixture');
+const { CHILD_SELF_EXIT_MS } = require('./child-process-limits');
 test('thread recovery keeps an untouched child pending after deadline exhaustion', async t => {
   const f = fixture(t); f.ready('100');
   const result = await recoverThread(
@@ -163,7 +164,7 @@ test('recover child CLI wake requests the thread-specific Gateway capability', a
     }
     fs.rmSync(dir, { recursive: true, force: true });
   });
-  const statusDeadline = Date.now() + 1000;
+  const statusDeadline = Date.now() + CHILD_SELF_EXIT_MS;
   while (Date.now() < statusDeadline && gatewayProcessStatus(paths).state !== 'running') {
     await new Promise(resolve => setTimeout(resolve, 10));
   }

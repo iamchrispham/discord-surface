@@ -6,6 +6,7 @@ const { spawn, spawnSync } = require('node:child_process');
 const { MESSAGE_STATES } = require('../src/state');
 const { deriveLiaisonFacts, rawReceiptFor, runLiaisonDraft, validateLiaisonSelection } = require('../src/liaison');
 const { CLI_PATH, fixture, waitForFile, waitForProcessGone, liaisonChild, liaisonReceiptFixture, waitForChild } = require('./surface-fixtures');
+const { CHILD_KILL_MS } = require('./child-process-limits');
 
 test('simulated: liaison draft reads one pending receipt without changing forwarding custody', async () => {
   const { dir, state } = liaisonReceiptFixture({ ready: false });
@@ -120,7 +121,8 @@ test('simulated: liaison cancellation kills child process and does not touch nat
     state,
     receiptId: '101',
     signal: controller.signal,
-    timeoutMs: 1000,
+    // The cancel under test is sent once the child is running, so the draft's own kill must outlast a slow start.
+    timeoutMs: CHILD_KILL_MS,
     terminationGraceMs: 20,
     buildCommand: liaisonChild(dir, 'cancel', promptPath, pidPath),
     onSpawn: child => { childPid = child.pid; }
@@ -165,7 +167,7 @@ childProcess.spawn = (_command, _args, options) => {
   cli.stderr.on('data', chunk => { stderr += chunk; });
   let childPid = null;
   try {
-    await waitForFile(childPidPath, 2000);
+    await waitForFile(childPidPath);
     childPid = Number(fs.readFileSync(childPidPath, 'utf8'));
     process.kill(cli.pid, 'SIGTERM');
     const exit = await waitForChild(cli);
@@ -173,7 +175,7 @@ childProcess.spawn = (_command, _args, options) => {
     const output = JSON.parse(stdout);
     assert.equal(output.status, 'unavailable');
     assert.equal(output.reason, 'cancelled');
-    await waitForProcessGone(childPid, 1000);
+    await waitForProcessGone(childPid);
   } finally {
     if (cli.exitCode === null && cli.signalCode === null) cli.kill('SIGKILL');
     if (childPid) {
