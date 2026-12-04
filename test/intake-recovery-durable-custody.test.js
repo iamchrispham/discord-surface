@@ -10,6 +10,9 @@ const { fixture } = require('./helpers/intake-recovery-fixture');
 const { CASES, operatorMessage } = require('./helpers/intake-recovery-scenarios');
 const { waitForCondition } = require('./surface-fixtures');
 
+// These waits poll in-process state. Two in one test still fail on their own message inside the test's limit.
+const STATE_WAIT_MS = CASES.timeout / 4;
+
 function submitted(f, id, channel = '1000') {
   assert.equal(f.state.acceptDiscordMessage(operatorMessage(f, id, channel)).accepted, true);
   assert.equal(f.state.claimDispatch(id).claimed, true);
@@ -42,10 +45,10 @@ test('F11 recovered channel must attach to an existing native observation', CASE
     assert.equal(f.state.getMessage('101').state, 'submitted');
     f.gateway.client.channels.fetch = fetch;
     release({ text: 'late reply' });
-    await waitForCondition(() => f.state.getMessage('101').state === 'reply_ready');
+    await waitForCondition(() => f.state.getMessage('101').state === 'reply_ready', STATE_WAIT_MS);
     assert.equal(f.replies.length, 0, 'a reply cannot send before its channel lookup settles');
     releaseFetch(f.channels.get('1000'));
-    await waitForCondition(() => f.state.getMessage('101').state === 'replied');
+    await waitForCondition(() => f.state.getMessage('101').state === 'replied', STATE_WAIT_MS);
   } finally {
     release({ text: 'late reply' });
     releaseFetch(f.channels.get('1000'));
@@ -138,10 +141,10 @@ test('P2 reply-ready custody gets a fresh reconciliation deadline after an earli
     return f.channels.get(id);
   };
   await f.gateway.reconcilePending(undefined, { allowPaused: true, readyOnly: true });
-  await waitForCondition(() => f.state.getMessage('102').state === 'replied');
+  await waitForCondition(() => f.state.getMessage('102').state === 'replied', STATE_WAIT_MS);
   assert.equal(f.state.getMessage('101').state, 'reply_ready');
   releaseFirstFetch(f.channels.get('1000'));
-  await waitForCondition(() => f.state.getMessage('101').state === 'replied');
+  await waitForCondition(() => f.state.getMessage('101').state === 'replied', STATE_WAIT_MS);
   assert.equal(f.replies.length, 2);
   assert.equal(f.state.getMessage('101').state, 'replied');
   assert.equal(f.state.getMessage('102').state, 'replied');

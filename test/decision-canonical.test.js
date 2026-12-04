@@ -80,13 +80,16 @@ function fixtureSource() {
     "    const commandLine = execFileSync('ps', ['-ww', '-o', 'command=', '-p', String(process.pid)], { encoding: 'utf8' });",
     '    publishFixtureFile(argvFile, JSON.stringify({ commandLine, parsed: process.argv.slice(2) }));',
     '  }',
+    "  const recordSelfExit = () => fs.writeFileSync(process.env.FIXTURE_SELF_EXIT_FILE, '');",
     "  if (process.env.CANONICAL_FIXTURE_MODE === 'cancel') {",
     '    setTimeout(() => {',
+    '      recordSelfExit();',
     "      process.stdout.write(JSON.stringify({ ok: false, error: { code: 'FIXTURE_DEADLINE' } }));",
     '      process.exitCode = 1;',
     '    }, 1500);',
     "  } else if (process.env.CANONICAL_FIXTURE_MODE === 'overflow') {",
     '    setTimeout(() => {',
+    '      recordSelfExit();',
     '      process.exitCode = 0;',
     '    }, 1500);',
     "    process.stdout.write('x'.repeat(8192));",
@@ -102,8 +105,15 @@ function temporaryFixture(label) {
   const directory = temporaryDirectory(label);
   const executable = path.join(directory, 'canonical-fixture.mjs');
   const pidFile = path.join(directory, 'child.pid');
+  const selfExitFile = path.join(directory, 'child.self-exit');
   fs.writeFileSync(executable, fixtureSource(), { mode: 0o700 });
-  return { directory, executable, pidFile };
+  return { directory, executable, pidFile, selfExitFile };
+}
+
+// The child's own deadline writes the self-exit file, so a kill that never landed fails here however long the wait.
+async function assertChildKilled(fixture) {
+  await waitForProcessGone(fixturePid(fixture.pidFile));
+  assert.equal(fs.existsSync(fixture.selfExitFile), false, 'the child outlived its kill and exited on its own deadline');
 }
 
 function fixturePid(pidFile) {
@@ -385,6 +395,7 @@ test('cancels an in-flight child and verifies the child is gone', async () => {
     TELEGRAM_ROOT: producerRoot,
     CANONICAL_FIXTURE_MODE: 'cancel',
     FIXTURE_PID_FILE: fixture.pidFile,
+    FIXTURE_SELF_EXIT_FILE: fixture.selfExitFile,
   };
   const controller = new AbortController();
   let operation;
@@ -413,7 +424,7 @@ test('cancels an in-flight child and verifies the child is gone', async () => {
     assert.equal(result.status, CANONICAL_RUN_STATUSES.UNKNOWN);
     assert.equal(result.payload, null);
     assert.equal(result.error?.code, CANONICAL_ERROR_CODES.CANCELLED);
-    await waitForProcessGone(fixturePid(fixture.pidFile));
+    await assertChildKilled(fixture);
     assert.equal(fs.existsSync(path.join(producerRoot, 'questions')), false);
   } finally {
     controller.abort();
@@ -438,6 +449,7 @@ test('treats stdout overflow as unknown and verifies the child is gone', async (
     TELEGRAM_ROOT: producerRoot,
     CANONICAL_FIXTURE_MODE: 'overflow',
     FIXTURE_PID_FILE: fixture.pidFile,
+    FIXTURE_SELF_EXIT_FILE: fixture.selfExitFile,
   };
   try {
     const route = await resolveCanonicalRoute({
@@ -462,7 +474,7 @@ test('treats stdout overflow as unknown and verifies the child is gone', async (
     assert.equal(result.payload, null);
     assert.equal(result.error?.code, CANONICAL_ERROR_CODES.OUTPUT_OVERFLOW);
     assert.equal('answer' in result, false);
-    await waitForProcessGone(fixturePid(fixture.pidFile));
+    await assertChildKilled(fixture);
     assert.equal(fs.existsSync(path.join(producerRoot, 'questions')), false);
   } finally {
     if (fs.existsSync(fixture.pidFile)) {

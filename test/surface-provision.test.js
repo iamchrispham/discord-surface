@@ -9,6 +9,7 @@ const { createSurfaceConsumer, DiscordGateway } = require('../src/discord');
 const { bindingArgs, conductorMarker, ensureProvisionedChannel, migrateLegacyTopic } = require('../src/cli');
 const { conductorMarkerMatches, topicWithReadiness } = require('../src/topic');
 const { CODEX_ID, CLAUDE_ID, SUCCESSOR_ID, LOCKF, CLI_PATH, fixture, discordMessage, historyPermissions, lockfRun, waitForFile, waitForChild, providers } = require('./surface-fixtures');
+const { CHILD_SELF_EXIT_MS } = require('./child-process-limits');
 
 test('simulated: empty Discord history requires known effective read permission', async () => {
   for (const [label, allowed, known] of [['revoked', false, true], ['unknown', false, false]]) {
@@ -267,7 +268,7 @@ test('simulated: installed lockf creates, excludes, releases, and retains the lo
   const inode = fs.statSync(lockPath).ino;
 
   // The holder keeps the lock until its stdin closes, so the contender's start never races a fixed hold time.
-  const holder = spawn(LOCKF, ['-t', '2', '-k', lockPath, process.execPath, '-e', `${write(heldMarker)}; process.stdin.on('end', () => process.exit(0)).resume()`], { stdio: ['pipe', 'ignore', 'ignore'] });
+  const holder = spawn(LOCKF, ['-t', '2', '-k', lockPath, process.execPath, '-e', `${write(heldMarker)}; setTimeout(() => process.exit(124), ${CHILD_SELF_EXIT_MS}); process.stdin.on('end', () => process.exit(0)).resume()`], { stdio: ['pipe', 'ignore', 'ignore'] });
   let crashed = null;
   try {
     await waitForFile(heldMarker);
