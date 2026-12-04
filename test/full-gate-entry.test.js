@@ -1496,8 +1496,10 @@ test('registered test subprocess blocks caller Python startup hooks', t => {
   const marker = path.join(scratch, 'startup-ran');
   fs.mkdirSync(pythonPath, { recursive: true });
   fs.copyFileSync(path.join(PROJECT, 'test/helpers/sitecustomize.py'), path.join(pythonPath, 'sitecustomize.py'));
+  // Sized for a loaded machine: python3 can take seconds to start, and a killed probe fails on the timeout instead of the setting.
+  const probeTimeout = 15000;
   const userSiteResult = spawnSync('python3', ['-c', 'import site; print(site.getusersitepackages())'], {
-    encoding: 'utf8', timeout: 1000,
+    encoding: 'utf8', timeout: probeTimeout,
     env: { ...process.env, PYTHONNOUSERSITE: '1', PYTHONPATH: '', PYTHONUSERBASE: userBase }
   });
   assert.equal(userSiteResult.status, 0, userSiteResult.stderr);
@@ -1513,7 +1515,7 @@ test('registered test subprocess blocks caller Python startup hooks', t => {
     FIXTURE_PYTHON_SITE_MARKER: marker
   });
   const result = spawnSync('python3', ['-c', 'import sys; print(sys.flags.no_user_site)'], {
-    encoding: 'utf8', timeout: 1000, env
+    encoding: 'utf8', timeout: probeTimeout, env
   });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout.trim(), '1');
@@ -3062,7 +3064,8 @@ test('a shortened declaration is read whole through either locator', t => {
   assert.equal(fullDeclaration(head + '...; full declaration at ' + record, ''), whole);
   assert.equal(fullDeclaration(head + '...', 'body\nfull gate declaration retained at ' + record + '\n'), whole);
   assert.equal(fullDeclaration(whole, 'full gate declaration retained at ' + record + '\n'), whole);
-  assert.throws(() => fullDeclaration('APERTURE-GATE-INDETERMINATE reason=setup...; full declaration at ' + record, ''));
+  assert.throws(() => fullDeclaration('APERTURE-GATE-INDETERMINATE reason=setup...; full declaration at ' + record, ''),
+    { message: /^the shortened declaration is not the head of its one-line record at / });
 });
 const LATE_MONITOR_LINE = /APERTURE-GATE-INDETERMINATE reason=interrupted: process-table scan did not complete in time \(monitor\) observed=/;
 
@@ -4809,7 +4812,8 @@ test('source-import fixtures disable bytecode at every named Python boundary', (
       const next = entry.indexOf('\ntest(', begin + 1);
       const body = entry.slice(begin, next < 0 ? undefined : next);
       assert.equal(body.split(importMarker).length - 1, 1, name);
-      assert.match(body, /spawn(?:Sync)?\('python3', \[\s*'-I', '-B', '-c', script, SUPERVISOR_SCRIPT/);
+      assert.match(body, /spawn(?:Sync)?\('python3', \[\s*'-I', '-B', '-c', script, SUPERVISOR_SCRIPT/,
+        'supervisor import must disable bytecode: ' + name);
     }
     const reapingName = 'Python owners reject non-waitable SIGCHLD before spawning';
     const reapingBegin = entry.indexOf("test('" + reapingName + "',");
@@ -4827,14 +4831,16 @@ test('source-import fixtures disable bytecode at every named Python boundary', (
     const suppression = guardianBody.indexOf("'sys.dont_write_bytecode = True'");
     assert.ok(suppression >= 0 && suppression < guardianBody.indexOf(importMarker), 'guardian fixture must suppress bytecode before Source import');
     assert.equal(identity.split(importMarker).length - 1, 2, 'unclassified identity source import');
-    assert.match(identity, /spawn\('python3', \['-I', '-B', '-c', program, DARWIN_OWNER,/);
+    assert.match(identity, /spawn\('python3', \['-I', '-B', '-c', program, DARWIN_OWNER,/, 'identity import must disable bytecode');
   };
   verify(entrySource, identitySource);
-  assert.throws(() => verify(entrySource + '\n' + importMarker + 'module)\n', identitySource));
-  assert.throws(() => verify(entrySource, identitySource + '\n' + importMarker + 'owner)\n'));
+  assert.throws(() => verify(entrySource + '\n' + importMarker + 'module)\n', identitySource),
+    { message: /^unclassified supervisor source import\b/ });
+  assert.throws(() => verify(entrySource, identitySource + '\n' + importMarker + 'owner)\n'),
+    { message: /^unclassified identity source import\b/ });
   const withoutSupervisorFlag = entrySource.replace("['-I', '-B', '-c', script", "['-I', '-c', script");
   assert.notEqual(withoutSupervisorFlag, entrySource);
-  assert.throws(() => verify(withoutSupervisorFlag, identitySource));
+  assert.throws(() => verify(withoutSupervisorFlag, identitySource), { message: /^supervisor import must disable bytecode: / });
   const sixthName = "test('unreadable required supervisor stderr selects bounded uncertainty'";
   const sixthBegin = entrySource.indexOf(sixthName);
   const sixthEnd = entrySource.indexOf('\ntest(', sixthBegin + 1);
@@ -4844,13 +4850,15 @@ test('source-import fixtures disable bytecode at every named Python boundary', (
   assert.equal(sixthBody.split(sixthInvocation).length - 1, 1, 'sixth loader invocation census changed');
   const withoutSixthFlag = entrySource.slice(0, sixthBegin) + sixthBody.replace(sixthInvocation, "['-I', '-c', script") + entrySource.slice(sixthEnd);
   assert.notEqual(withoutSixthFlag, entrySource);
-  assert.throws(() => verify(withoutSixthFlag, identitySource));
+  assert.throws(() => verify(withoutSixthFlag, identitySource),
+    { message: 'supervisor import must disable bytecode: unreadable required supervisor stderr selects bounded uncertainty' });
   const withoutIdentityFlag = identitySource.replace("['-I', '-B', '-c', program", "['-I', '-c', program");
   assert.notEqual(withoutIdentityFlag, identitySource);
-  assert.throws(() => verify(entrySource, withoutIdentityFlag));
+  assert.throws(() => verify(entrySource, withoutIdentityFlag), { message: 'identity import must disable bytecode' });
   const withoutGuardianSuppression = entrySource.replace("    'sys.dont_write_bytecode = True',\n", '');
   assert.notEqual(withoutGuardianSuppression, entrySource);
-  assert.throws(() => verify(withoutGuardianSuppression, identitySource));
+  assert.throws(() => verify(withoutGuardianSuppression, identitySource),
+    { message: 'guardian fixture must suppress bytecode before Source import' });
 });
 
 function watchdogCollectorLifecycleTests({ test, assert, vm, EventEmitter, watchdogSource, collectorSource, evidenceInventory, gate }) {

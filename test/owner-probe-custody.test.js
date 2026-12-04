@@ -8,6 +8,8 @@ const { fixture: nativeFixture, submitted } = require('./native-reply-file-fixtu
 const PREPARATION_ID = '44444444-4444-4444-8444-444444444444';
 const PARTIAL_BYTES = Buffer.from('held-owner-bytes');
 const RECORDED_OWNER = { ownerPid: 424242, ownerStartTime: 'fixture-start', ownerCommand: 'fixture-command' };
+const DIRECT_OWNER_ACTIVE = { message: 'direct post file preparation owner is still active' };
+const NATIVE_OWNER_ACTIVE = { message: 'native reply file preparation owner is still active' };
 
 function receiptCount(state) {
   return state.db.prepare('SELECT COUNT(*) AS count FROM receipts').get().count;
@@ -78,13 +80,13 @@ function probeKill(code) {
   return { calls, restore: () => { process.kill = original; } };
 }
 
-function assertRetainedCustody(h, code) {
+function assertRetainedCustody(h, code, refusal) {
   const receiptsBefore = receiptCount(h.f.state);
   const preparationReceiptsBefore = h.preparationReceipts();
   const activeBefore = h.f.state.activeFilePreparationCount();
   const probe = probeKill(code);
   try {
-    assert.throws(() => h.cleanup(), /file preparation owner is still active/);
+    assert.throws(() => h.cleanup(), refusal);
   } finally {
     probe.restore();
     assert.deepEqual(probe.calls, [[424242, 0]]);
@@ -118,31 +120,31 @@ function assertReleasedCustody(h, code) {
 }
 
 test('direct preparing cleanup retains custody when probe is denied (EPERM)', t => {
-  assertRetainedCustody(prepareDirect(t), 'EPERM');
+  assertRetainedCustody(prepareDirect(t), 'EPERM', DIRECT_OWNER_ACTIVE);
 });
 
 test('native preparing cleanup retains custody when probe is denied (EPERM)', t => {
-  assertRetainedCustody(prepareNative(t), 'EPERM');
+  assertRetainedCustody(prepareNative(t), 'EPERM', NATIVE_OWNER_ACTIVE);
 });
 
 test('direct preparing cleanup retains custody on unexpected probe error (EIO)', t => {
-  assertRetainedCustody(prepareDirect(t), 'EIO');
+  assertRetainedCustody(prepareDirect(t), 'EIO', DIRECT_OWNER_ACTIVE);
 });
 
 test('native preparing cleanup retains custody on unexpected probe error (EIO)', t => {
-  assertRetainedCustody(prepareNative(t), 'EIO');
+  assertRetainedCustody(prepareNative(t), 'EIO', NATIVE_OWNER_ACTIVE);
 });
 
 test('direct preparing cleanup retains custody when identity capture is unreadable', t => {
   const h = prepareDirect(t);
   h.f.state.directPostOwnerIdentity = () => null;
-  assertRetainedCustody(h, null);
+  assertRetainedCustody(h, null, DIRECT_OWNER_ACTIVE);
 });
 
 test('native preparing cleanup retains custody when identity capture is unreadable', t => {
   const h = prepareNative(t);
   h.f.state.directPostOwnerIdentity = () => null;
-  assertRetainedCustody(h, null);
+  assertRetainedCustody(h, null, NATIVE_OWNER_ACTIVE);
 });
 
 test('direct preparing cleanup releases custody after confirmed absence (ESRCH)', t => {
@@ -156,13 +158,13 @@ test('native preparing cleanup releases custody after confirmed absence (ESRCH)'
 test('direct preparing cleanup retains custody for a matching live owner', t => {
   const h = prepareDirect(t);
   h.f.state.directPostOwnerIdentity = () => RECORDED_OWNER;
-  assertRetainedCustody(h, null);
+  assertRetainedCustody(h, null, DIRECT_OWNER_ACTIVE);
 });
 
 test('native preparing cleanup retains custody for a matching live owner', t => {
   const h = prepareNative(t);
   h.f.state.directPostOwnerIdentity = () => RECORDED_OWNER;
-  assertRetainedCustody(h, null);
+  assertRetainedCustody(h, null, NATIVE_OWNER_ACTIVE);
   const script = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8')).scripts.test;
   const registered = script.split(/\s+/).filter(token => token === 'test/owner-probe-custody.test.js');
   assert.equal(registered.length, 1);
