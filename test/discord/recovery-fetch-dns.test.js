@@ -239,20 +239,23 @@ test('pre-adoption child outbound lookup DNS failure records the retryable unava
   assert.equal(f.state.getMessage('101').state, 'accepted');
 });
 
-for (const { name, failure, expected } of [
+for (const { name, failure, rejection, expected } of [
   {
     name: 'HTTP 503 lookup failure holds both sites pending',
     failure: { status: 503 },
+    rejection: { message: /^Discord HTTP 503 during recovery: / },
     expected: { recovery: 'pending', outbound: 'pending' }
   },
   {
     name: 'DNS lookup failure records unavailable at both sites',
     failure: { error: dnsError() },
+    rejection: { message: `${RECOVERY_DNS_MARKER_PREFIX}getaddrinfo ENOTFOUND discord.com` },
     expected: { recovery: 'unavailable', outbound: 'unavailable' }
   },
   {
     name: 'deadline lookup failure keeps the split #113 made and issue 320 E3 preserves: recovery unavailable, outbound pending',
     failure: { error: Object.assign(new Error('lookup deadline'), { recoveryKind: CODEX_VALIDATION_KINDS.DEADLINE }) },
+    rejection: { message: 'lookup deadline', recoveryKind: CODEX_VALIDATION_KINDS.DEADLINE },
     expected: { recovery: 'unavailable', outbound: 'pending' }
   }
 ]) {
@@ -264,7 +267,7 @@ for (const { name, failure, expected } of [
     const outbound = intakeFixture(t, { adoptThread: false });
     acceptChildMessage(outbound);
     outbound.fail({ id: '2000', kind: 'channel', ...failure });
-    await assert.rejects(outbound.gateway.threadDeliveryMessage({ id: '101', channelId: '2000' }));
+    await assert.rejects(outbound.gateway.threadDeliveryMessage({ id: '101', channelId: '2000' }), rejection);
 
     assert.deepEqual(
       { recovery: recovery.boundary('2000').state, outbound: outbound.boundary('2000').state },
