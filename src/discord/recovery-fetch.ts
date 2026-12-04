@@ -108,11 +108,17 @@ export function isInterruptedRetryBoundary(boundary: RetryBoundaryLike | null | 
     boundary.detail?.startsWith(RECOVERY_RETRY_PENDING_PREFIX) === true;
 }
 
-// DNS and deadline failures stay unavailable on purpose; only HTTP 503 holds a never-adopted child pending.
+// DNS failures stay unavailable at both lookup sites; the deadline split between them is deliberate.
 export function failedThreadLookupState(enrollment: Pick<ThreadEnrollment, 'adoptedAt'>, detail: string): ThreadState {
   return !enrollment.adoptedAt && isRetryableHttp503Boundary(THREAD_STATES.UNAVAILABLE, detail)
     ? THREAD_STATES.PENDING
     : THREAD_STATES.UNAVAILABLE;
+}
+
+export function failedDeliveryLookupState(enrollment: Pick<ThreadEnrollment, 'adoptedAt'>, detail: string): ThreadState {
+  return !enrollment.adoptedAt && detail.startsWith(RECOVERY_DEADLINE_MARKER_PREFIX)
+    ? THREAD_STATES.PENDING
+    : failedThreadLookupState(enrollment, detail);
 }
 
 export function isPreAdoptionRetryableThread(enrollment: ThreadEnrollment | null | undefined): boolean {

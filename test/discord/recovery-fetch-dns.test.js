@@ -239,12 +239,24 @@ test('pre-adoption child outbound lookup DNS failure records the retryable unava
   assert.equal(f.state.getMessage('101').state, 'accepted');
 });
 
-for (const { label, failure, expected } of [
-  { label: 'HTTP 503', failure: { status: 503 }, expected: 'pending' },
-  { label: 'DNS', failure: { error: dnsError() }, expected: 'unavailable' },
-  { label: 'deadline', failure: { error: Object.assign(new Error('lookup deadline'), { recoveryKind: CODEX_VALIDATION_KINDS.DEADLINE }) }, expected: 'unavailable' }
+for (const { name, failure, expected } of [
+  {
+    name: 'HTTP 503 lookup failure holds both sites pending',
+    failure: { status: 503 },
+    expected: { recovery: 'pending', outbound: 'pending' }
+  },
+  {
+    name: 'DNS lookup failure records unavailable at both sites',
+    failure: { error: dnsError() },
+    expected: { recovery: 'unavailable', outbound: 'unavailable' }
+  },
+  {
+    name: 'deadline lookup failure keeps the split #113 made and issue 320 E3 preserves: recovery unavailable, outbound pending',
+    failure: { error: Object.assign(new Error('lookup deadline'), { recoveryKind: CODEX_VALIDATION_KINDS.DEADLINE }) },
+    expected: { recovery: 'unavailable', outbound: 'pending' }
+  }
 ]) {
-  test(`pre-adoption child ${label} lookup failure records one state in recovery and outbound delivery`, { timeout: 5000 }, async t => {
+  test(`pre-adoption child ${name}`, { timeout: 5000 }, async t => {
     const recovery = intakeFixture(t, { adoptThread: false });
     recovery.fail({ id: '2000', kind: 'channel', ...failure });
     await recovery.recover();
@@ -256,7 +268,7 @@ for (const { label, failure, expected } of [
 
     assert.deepEqual(
       { recovery: recovery.boundary('2000').state, outbound: outbound.boundary('2000').state },
-      { recovery: expected, outbound: expected }
+      expected
     );
   });
 }

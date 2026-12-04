@@ -1,6 +1,6 @@
 'use strict';
 
-const { failedThreadLookupState } = require('./recovery-fetch');
+const { failedDeliveryLookupState } = require('./recovery-fetch');
 
 function createOutboundDeliveryHandlers({ bindingIdentityMatches, recoveryKind, CODEX_VALIDATION_KINDS, classifyRecoveryFailure, isRetryableFetchBoundary, recoveryFetch, assertPublicThread, storedChannelMatches, readDirectPostFileSnapshot, classifyReplyError, waitForAcknowledgment }) {
   return {
@@ -16,7 +16,7 @@ function createOutboundDeliveryHandlers({ bindingIdentityMatches, recoveryKind, 
       : error.message;
     const retryableBoundary = isRetryableFetchBoundary(enrollment.state, enrollment.detail);
     if (['gap', 'unavailable'].includes(enrollment.state) && !retryableBoundary) return;
-    this.markThreadBoundary(stored.deliveryChannelId, failedThreadLookupState(enrollment, detail),
+    this.markThreadBoundary(stored.deliveryChannelId, failedDeliveryLookupState(enrollment, detail),
       detail, null, null, binding, undefined, undefined, enrollment);
   },
     async threadDeliveryMessage(message) {
