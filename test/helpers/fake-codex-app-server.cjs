@@ -11,6 +11,9 @@ const modePath = path.join(home, 'fake-codex-mode');
 const mode = fs.existsSync(modePath) ? fs.readFileSync(modePath, 'utf8').trim() : 'ok';
 const log = entry => fs.appendFileSync(logPath, `${JSON.stringify(entry)}\n`);
 const reply = message => process.stdout.write(`${JSON.stringify(message)}\n`);
+// A held mode answers its request normally once the test writes $CODEX_HOME/fake-codex-release.
+const releasePath = path.join(home, 'fake-codex-release');
+const heldMethod = { 'hold-before-init': 'initialize', 'hold-after-request': 'thread/queue/add' }[mode];
 
 // Self-destruct so a mode that never answers cannot outlive the test.
 setTimeout(() => process.exit(3), 15000);
@@ -35,6 +38,7 @@ process.stdin.on('data', chunk => {
 process.stdin.on('end', () => process.exit(0));
 
 function handle(request) {
+  if (request.method === heldMethod && !fs.existsSync(releasePath)) return setTimeout(handle, 10, request);
   if (request.method === 'initialize') {
     if (mode === 'hang-before-init') return;
     if (mode === 'init-error') return reply({ id: request.id, error: { code: -32600, message: 'initialize refused' } });

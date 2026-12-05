@@ -268,7 +268,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
       if (ownerEntry.dispatchBlocked) settleNative();
       const work = ownerEntry.dispatchBlocked
         ? Promise.resolve({ status: COURIER_OUTCOMES.NOT_SUBMITTED, message: state.getMessage(message.id) })
-        : startNativeWork(message, signal, async taskSignal => {
+        : startNativeWork(message, signal, async (taskSignal, stopSignal) => {
         let result;
         const pickupDeadline = selected
           ? createCourierPickupDeadline(state, message.id, taskSignal, observeOptions.timeoutMs)
@@ -280,6 +280,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
           }
           result = await dispatchParent(message, ownerEntry, refreshDispatchBlock, {
             signal: pickupDeadline?.signal || taskSignal,
+            stopSignal,
             continueUntilFinal,
             ...(dispatchOverride ? { dispatch: dispatchOverride } : {}),
             onSubmitted: submitted => {
@@ -295,7 +296,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
                 error: new Error('Codex watcher notice requires a matching courier route')
               };
             } else {
-              result = await dispatchParent(message, ownerEntry, refreshDispatchBlock, { signal: taskSignal, continueUntilFinal });
+              result = await dispatchParent(message, ownerEntry, refreshDispatchBlock, { signal: taskSignal, stopSignal, continueUntilFinal });
             }
           }
           const promoted = state.getMessage(message.id);
@@ -415,7 +416,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
         refreshDispatchBlock();
         onNativeSettled();
       };
-      const work = startNativeWork(message, signal, async taskSignal => {
+      const work = startNativeWork(message, signal, async (taskSignal, stopSignal) => {
         const provider = providers[message.provider];
         const attempt = state.getCourierAttempt?.(message.id);
         const pickupDeadline = attempt && !state.hasRetiredCourierAttempt?.(message.id, attempt.attempt.receiptId)
@@ -437,7 +438,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
                 error: new Error('Codex watcher notice requires a matching courier route')
               };
             } else {
-              result = await dispatchParent(message, ownerEntry, refreshDispatchBlock, { signal: taskSignal, continueUntilFinal });
+              result = await dispatchParent(message, ownerEntry, refreshDispatchBlock, { signal: taskSignal, stopSignal, continueUntilFinal });
             }
           }
         } finally {

@@ -187,6 +187,7 @@ export async function dispatchAndObserve(
   messageId: string,
   providers: Partial<Record<NativeProviderName, NativeProvider>>,
   options: ObserveCodexOptions & {
+    stopSignal?: AbortSignal;
     dispatch?: (message: NativeMessage, provider: NativeProvider, options: DispatchOptions) => Promise<DispatchOutcome>;
     onDispatchOutcome?: (outcome: unknown) => void;
     onNativeUnavailable?: (message: NativeMessage, error: unknown, outcome: DispatchOutcome) => void;
@@ -218,6 +219,7 @@ export async function dispatchAndObserve(
     const dispatchMessage = providerMessageForBinding(state, message);
     const dispatchOptions = {
       signal: options.signal,
+      stopSignal: options.stopSignal,
       onCursor: (cursor: ObserverCursor) => state.setObserverCursor(message.id, cursor, marker)
     };
     if (options.dispatch) {

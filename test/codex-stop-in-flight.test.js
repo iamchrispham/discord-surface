@@ -7,8 +7,8 @@ const path = require('node:path');
 const { performance } = require('node:perf_hooks');
 const { DiscordGateway } = require('../src/discord');
 const { CodexProvider } = require('../src/native');
-const { MESSAGE_STATES } = require('../src/state');
-const { CODEX_ID, fixture } = require('./surface-fixtures');
+const { MESSAGE_STATES, NOT_SUBMITTED_NOTICE_RECEIPTS } = require('../src/state');
+const { CODEX_ID, SUCCESSOR_ID, fixture } = require('./surface-fixtures');
 
 const FAKE = path.join(__dirname, 'helpers', 'fake-codex-app-server.cjs');
 // An attempt's own deadline is 30 s and the fake app server exits by itself at 15 s, so a stop that waits for either fails this.
@@ -64,7 +64,29 @@ function harness(t, mode) {
     id: '200', guildId: 'guild-1', channelId: 'channel-codex', content: 'message 200',
     author: { id: 'operator-1', bot: false }, channel, react: async () => {}
   };
-  return { state, gateway, live, requests, pids };
+  const release = () => fs.writeFileSync(path.join(home, 'fake-codex-release'), '');
+  return { dir, state, client, gateway, live, requests, pids, release };
+}
+
+// The pass dispatches 200 and then waits on channel-other's fetch, so a disconnect lands while 200's attempt is in flight.
+async function passHarness(t, mode) {
+  const h = harness(t, mode);
+  h.state.bind({ channelId: 'channel-other', guildId: 'guild-1', provider: 'codex', nativeId: SUCCESSOR_ID, workspace: h.dir }, { intakeCutoff: '100' });
+  h.state.markIntakeBoundary('channel-other', 'ready');
+  h.state.acceptDiscordMessage({ id: '200', guildId: 'guild-1', channelId: 'channel-codex', authorId: 'operator-1', isBot: false, content: 'message 200' });
+  await new Promise(resolve => setTimeout(resolve, 2));
+  h.state.acceptDiscordMessage({ id: '201', guildId: 'guild-1', channelId: 'channel-other', authorId: 'operator-1', isBot: false, content: 'message 201' });
+  const fetchChannel = h.client.channels.fetch;
+  h.client.channels.fetch = id => id === 'channel-other' ? new Promise(() => {}) : fetchChannel(id);
+  const pass = h.gateway.reconcilePending(new Date(Date.now() + 1).toISOString());
+  return { ...h, pass };
+}
+
+async function disconnectAndRelease(h) {
+  h.gateway.pauseConnection('Discord shard disconnected (1006)');
+  await h.pass;
+  h.release();
+  await until(() => h.state.getMessage('200').state !== MESSAGE_STATES.DISPATCHING, 'the attempt to settle');
 }
 
 async function timedStop(t, gateway) {
@@ -104,4 +126,25 @@ test('a stop after the queue request is written ends the attempt promptly and re
   assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.UNCERTAIN);
   assert.deepEqual(h.state.listReceiptsOfKind('dispatch-uncertain').map(row => row.discord_id), ['200']);
   await until(() => !h.pids().some(running), 'the app server to exit');
+});
+
+test('a disconnect after the queue request is written leaves a reconciliation attempt to finish submitted', async t => {
+  const h = await passHarness(t, 'hold-after-request');
+  await until(() => h.requests().includes('thread/queue/add'), 'the queue request');
+
+  await disconnectAndRelease(h);
+
+  assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.SUBMITTED);
+  assert.deepEqual(h.state.listReceiptsOfKind('dispatch-uncertain'), []);
+});
+
+test('a disconnect before the queue request is written leaves a reconciliation attempt to deliver the message with no notice', async t => {
+  const h = await passHarness(t, 'hold-before-init');
+  await until(() => h.requests().includes('initialize'), 'the initialize request');
+
+  await disconnectAndRelease(h);
+
+  assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.SUBMITTED);
+  assert.ok(h.requests().includes('thread/queue/add'));
+  assert.deepEqual(h.state.listReceiptsOfKind(NOT_SUBMITTED_NOTICE_RECEIPTS.ATTEMPT), []);
 });

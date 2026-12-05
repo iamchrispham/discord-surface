@@ -129,6 +129,8 @@ export interface DispatchOutcome {
 export interface DispatchOptions {
   onCursor?: (cursor: ObserverCursor) => void;
   signal?: AbortSignal;
+  // Aborts only when the Gateway stops. A disconnect or a recovery pass ending leaves an app-server attempt to finish.
+  stopSignal?: AbortSignal;
 }
 
 export interface CourierDispatchEnvelope {
