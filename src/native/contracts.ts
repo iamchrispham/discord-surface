@@ -123,6 +123,7 @@ export interface DispatchOutcome {
   error?: Error;
   cursor?: PersistedObserverCursor | null;
   endpointUnavailable?: boolean;
+  noAnswer?: boolean;
 }
 
 export interface DispatchOptions {
@@ -182,7 +183,7 @@ export interface CodexRunOptions {
 
 export type CodexRunResult =
   | { status: typeof DISPATCH_STATUSES.SUBMITTED }
-  | { status: typeof DISPATCH_STATUSES.NOT_SUBMITTED | typeof DISPATCH_STATUSES.UNCERTAIN; error: Error };
+  | { status: typeof DISPATCH_STATUSES.NOT_SUBMITTED | typeof DISPATCH_STATUSES.UNCERTAIN; error: Error; noAnswer?: boolean };
 
 export interface ObserveCodexOptions {
   marker?: string;
@@ -280,4 +281,7 @@ export interface DispatchReport {
   status: string;
   message: NativeMessage | null | undefined;
   error?: unknown;
+  // Set only when the provider's own dispatch produced a not_submitted outcome, never for a hold or a stand-in.
+  attempted?: boolean;
+  noAnswer?: boolean;
 }

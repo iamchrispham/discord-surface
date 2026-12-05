@@ -19,7 +19,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
   const { state, stateDir = path.dirname(state.dbPath), providers, sendReply, sendTransportReceipt, prepareReply, trackReceipt, observeOptions = {},
     agentCredential = () => null, agentAttachmentFetch = globalThis.fetch,
     agentAttachmentTimeoutMs = RECOVERY_LIMITS.timeoutMs, agentBotId = () => null, readyForLiveIntake = null, courierRoute = null,
-    onUnrecordedReply = null } = options;
+    onUnrecordedReply = null, onNotSubmitted = null } = options;
   const { issueTransportReceipt, launchTransportReceipt, waitForReceipts } = createTransportReceiptDelivery({ state, sendTransportReceipt, trackReceipt });
   const { abortNativeWork, courierCustodyRequiresOwnerHold, enqueueOwnerWork, existingNativeWork, hasCurrentNativeAcknowledgment, refreshCourierCustodyBlock, refreshNativeWorkChannel, releaseAcknowledged, releaseHandledWithoutPost, startNativeWork, waitForNativeWork, retryRetiredCourierWork } = createOwnerAdmission({ state, compareDiscordIds });
   const { serializeIntake, releaseIntake } = createIntakeSerialization({ recoveryKind, recoveryError });
@@ -108,6 +108,14 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     return message.authorId === config.operatorId && (
       message.channelId === message.deliveryChannelId || selected.deliveryChannelId === message.deliveryChannelId
     );
+  }
+
+  function blockOnNotSubmitted(message, outcome, ownerEntry) {
+    if (outcome?.status !== 'not_submitted') return;
+    ownerEntry.dispatchBlocked = !hasCurrentNativeAcknowledgment(state.getMessage(message.id));
+    if (outcome.attempted) {
+      try { onNotSubmitted?.(message, outcome); } catch {}
+    }
   }
 
   function courierDispatchError(status) {
@@ -262,9 +270,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
             continueUntilFinal,
             ...(dispatchOverride ? { dispatch: dispatchOverride } : {}),
             onDispatchOutcome: outcome => {
-              if (outcome?.status === 'not_submitted') {
-                ownerEntry.dispatchBlocked = !hasCurrentNativeAcknowledgment(state.getMessage(message.id));
-              }
+              blockOnNotSubmitted(message, outcome, ownerEntry);
               refreshDispatchBlock();
               settleDispatchOutcome?.(outcome);
             },
@@ -286,9 +292,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
                 signal: taskSignal,
                 continueUntilFinal,
                 onDispatchOutcome: outcome => {
-                  if (outcome?.status === 'not_submitted') {
-                    ownerEntry.dispatchBlocked = !hasCurrentNativeAcknowledgment(state.getMessage(message.id));
-                  }
+                  blockOnNotSubmitted(message, outcome, ownerEntry);
                   refreshDispatchBlock();
                 }
               });

@@ -1,0 +1,74 @@
+'use strict';
+
+const { MESSAGE_STATES } = require('../state');
+const { HANDOFF_NOT_RUN } = require('./recovery-handoff');
+const { caughtError } = require('./recovery-fetch');
+const { classifyTransportReceiptError } = require('./transport-receipts');
+
+const NOTICE_REASON_LIMIT = 300;
+
+function reasonText(error) {
+  try {
+    return String(caughtError(error).message || 'unknown error').slice(0, NOTICE_REASON_LIMIT).replace(/[\s.]+$/, '');
+  } catch {
+    return 'an error that cannot be printed';
+  }
+}
+
+// Copy that stays true after a later delivery and names no cause beyond the error itself.
+function notSubmittedNoticeText(error, retrying) {
+  const reason = reasonText(error);
+  return retrying
+    ? `A delivery attempt for this message got no answer: ${reason}. The Gateway will try again on its own.`
+    : `A delivery attempt for this message did not go through: ${reason}. It will be tried again when the Gateway restarts or its connection recovers.`;
+}
+
+// After a real dispatch ends not submitted: one durable notice on the message, and a timed retry when the app server gave
+// no answer. The recovery hand-off owns the timer, so stop clears it and a hung attempt holds no other work.
+function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, stopping, track }) {
+  function sendNotice(message, outcome) {
+    const retrying = outcome.noAnswer === true;
+    let started;
+    try { started = state.beginNotSubmittedNotice(message.id, { retrying }); } catch { return; }
+    if (!started.started) return;
+    const content = notSubmittedNoticeText(outcome.error, retrying);
+    track((async () => {
+      try {
+        const sent = await send(message, {
+          content,
+          nonce: started.nonce,
+          reaction: null,
+          allowedMentions: { parse: [], repliedUser: false },
+          reply: { messageReference: message.id, failIfNotExists: false }
+        });
+        const noticeMessageId = sent?.id || sent?.messageId;
+        state.recordNotSubmittedNoticeOutcome(message.id, noticeMessageId ? 'sent' : 'unknown',
+          noticeMessageId ? { noticeMessageId } : { error: 'Discord did not return a notice message id' });
+      } catch (error) {
+        try { state.recordNotSubmittedNoticeOutcome(message.id, classifyTransportReceiptError(error), { error: reasonText(error).slice(0, 200) }); } catch {}
+      }
+    })());
+  }
+
+  async function retryHeld(messageId) {
+    const held = state.getMessage(messageId);
+    if (held?.state !== MESSAGE_STATES.ACCEPTED) return HANDOFF_NOT_RUN;
+    const binding = state.currentMessageBinding(held);
+    if (!binding.current || !binding.ready) return HANDOFF_NOT_RUN;
+    const outcome = await deliver(held);
+    // Another failure with no answer queues this key again from its own outcome, so only a submission counts as recovered.
+    return outcome?.status === 'submitted' ? outcome : HANDOFF_NOT_RUN;
+  }
+
+  function noteNotSubmitted(message, outcome) {
+    if (stopping() || state.getMessage(message.id)?.state !== MESSAGE_STATES.ACCEPTED) return;
+    sendNotice(message, outcome);
+    if (outcome.noAnswer === true) {
+      recoveryHandoff.retry(`not-submitted ${message.id}`, () => retryHeld(message.id), outcome.error);
+    }
+  }
+
+  return { noteNotSubmitted };
+}
+
+module.exports = { createNotSubmittedFollowUp, notSubmittedNoticeText };

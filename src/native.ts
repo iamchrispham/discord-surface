@@ -213,6 +213,7 @@ export async function dispatchAndObserve(
   }
   const marker = `[[discord-surface:${message.id}]]`;
   let outcome: unknown;
+  let attempted = false;
   try {
     const dispatchMessage = providerMessageForBinding(state, message);
     const dispatchOptions = {
@@ -227,6 +228,7 @@ export async function dispatchAndObserve(
         error: new Error('Codex watcher notice requires a matching courier route')
       };
     } else {
+      attempted = true;
       outcome = await provider.dispatch(dispatchMessage, dispatchOptions);
     }
   } catch (caught) {
@@ -242,7 +244,12 @@ export async function dispatchAndObserve(
   if (outcome.status === DISPATCH_STATUSES.NOT_SUBMITTED) {
     try { options.onNativeUnavailable?.(message, outcome.error, outcome); } catch {}
     state.markNotSubmitted(message.id, outcome.error);
-    return reportOutcome({ status: DISPATCH_STATUSES.NOT_SUBMITTED, message: state.getMessage(message.id), error: outcome.error });
+    return reportOutcome({
+      status: DISPATCH_STATUSES.NOT_SUBMITTED,
+      message: state.getMessage(message.id),
+      error: outcome.error,
+      ...(attempted ? { attempted, noAnswer: outcome.noAnswer === true } : {})
+    });
   }
   if (outcome.status === DISPATCH_STATUSES.UNCERTAIN) {
     state.markUncertain(message.id, outcome.error);

@@ -376,7 +376,7 @@ function status(args) {
     const courierDeliveries = messages
       .filter(message => state.getCourierAttempt(message.id))
       .flatMap(message => state.getCourierDeliveryStatus(message.id));
-    print({ config: state.getConfig(), gateway: gatewayProcessStatus(pathsFor(args)), readiness: state.getReadiness(), bindings: state.listBindings(), messages, receipts: state.listReceipts(), courierDeliveries });
+    print({ config: state.getConfig(), gateway: gatewayProcessStatus(pathsFor(args)), readiness: state.getReadiness(), bindings: state.listBindings(), held: state.listHeldNotSubmitted(), messages, receipts: state.listReceipts(), courierDeliveries });
   }
   finally { state.close(); }
 }
