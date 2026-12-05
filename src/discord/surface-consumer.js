@@ -19,7 +19,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
   const { state, stateDir = path.dirname(state.dbPath), providers, sendReply, sendTransportReceipt, prepareReply, trackReceipt, observeOptions = {},
     agentCredential = () => null, agentAttachmentFetch = globalThis.fetch,
     agentAttachmentTimeoutMs = RECOVERY_LIMITS.timeoutMs, agentBotId = () => null, readyForLiveIntake = null, courierRoute = null,
-    onUnrecordedReply = null } = options;
+    onUnrecordedReply = null, onNotSubmitted = null } = options;
   const { issueTransportReceipt, launchTransportReceipt, waitForReceipts } = createTransportReceiptDelivery({ state, sendTransportReceipt, trackReceipt });
   const { abortNativeWork, courierCustodyRequiresOwnerHold, enqueueOwnerWork, existingNativeWork, hasCurrentNativeAcknowledgment, refreshCourierCustodyBlock, refreshNativeWorkChannel, releaseAcknowledged, releaseHandledWithoutPost, startNativeWork, waitForNativeWork, retryRetiredCourierWork } = createOwnerAdmission({ state, compareDiscordIds });
   const { serializeIntake, releaseIntake } = createIntakeSerialization({ recoveryKind, recoveryError });
@@ -108,6 +108,28 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     return message.authorId === config.operatorId && (
       message.channelId === message.deliveryChannelId || selected.deliveryChannelId === message.deliveryChannelId
     );
+  }
+
+  function blockOnNotSubmitted(message, outcome, ownerEntry) {
+    if (outcome?.status !== 'not_submitted') return;
+    ownerEntry.dispatchBlocked = !hasCurrentNativeAcknowledgment(state.getMessage(message.id));
+    if (outcome.attempted) {
+      try { onNotSubmitted?.(message, outcome); } catch {}
+    }
+  }
+
+  // Every parent dispatch goes through here, so a not-submitted result always blocks the session's queue and reaches
+  // the follow-up, whichever path made the dispatch.
+  function dispatchParent(message, ownerEntry, refreshDispatchBlock, options, onOutcome = null) {
+    return dispatchAndObserve(state, message.id, providers, {
+      ...observeOptions,
+      ...options,
+      onDispatchOutcome: outcome => {
+        blockOnNotSubmitted(message, outcome, ownerEntry);
+        refreshDispatchBlock();
+        onOutcome?.(outcome);
+      }
+    });
   }
 
   function courierDispatchError(status) {
@@ -256,23 +278,15 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
             ownerEntry.dispatchBlocked = true;
             return { status: COURIER_OUTCOMES.NOT_SUBMITTED, message: state.getMessage(message.id) };
           }
-          result = await dispatchAndObserve(state, message.id, providers, {
-            ...observeOptions,
+          result = await dispatchParent(message, ownerEntry, refreshDispatchBlock, {
             signal: pickupDeadline?.signal || taskSignal,
             continueUntilFinal,
             ...(dispatchOverride ? { dispatch: dispatchOverride } : {}),
-            onDispatchOutcome: outcome => {
-              if (outcome?.status === 'not_submitted') {
-                ownerEntry.dispatchBlocked = !hasCurrentNativeAcknowledgment(state.getMessage(message.id));
-              }
-              refreshDispatchBlock();
-              settleDispatchOutcome?.(outcome);
-            },
             onSubmitted: submitted => {
               settleHandoff?.({ status: 'observing', message: submitted });
               pickupDeadline?.arm();
             }
-          });
+          }, outcome => settleDispatchOutcome?.(outcome));
           if (await pickupDeadline?.shouldDispatchParent()) {
             if (isCodexWatcherNotice(message)) {
               result = {
@@ -281,17 +295,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
                 error: new Error('Codex watcher notice requires a matching courier route')
               };
             } else {
-              result = await dispatchAndObserve(state, message.id, providers, {
-                ...observeOptions,
-                signal: taskSignal,
-                continueUntilFinal,
-                onDispatchOutcome: outcome => {
-                  if (outcome?.status === 'not_submitted') {
-                    ownerEntry.dispatchBlocked = !hasCurrentNativeAcknowledgment(state.getMessage(message.id));
-                  }
-                  refreshDispatchBlock();
-                }
-              });
+              result = await dispatchParent(message, ownerEntry, refreshDispatchBlock, { signal: taskSignal, continueUntilFinal });
             }
           }
           const promoted = state.getMessage(message.id);
@@ -433,11 +437,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
                 error: new Error('Codex watcher notice requires a matching courier route')
               };
             } else {
-              result = await dispatchAndObserve(state, message.id, providers, {
-                ...observeOptions,
-                signal: taskSignal,
-                continueUntilFinal
-              });
+              result = await dispatchParent(message, ownerEntry, refreshDispatchBlock, { signal: taskSignal, continueUntilFinal });
             }
           }
         } finally {

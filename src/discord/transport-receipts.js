@@ -165,4 +165,4 @@ function createTransportReceiptDelivery({ state, sendTransportReceipt, trackRece
   return { issueTransportReceipt, launchTransportReceipt, waitForReceipts };
 }
 
-module.exports = { createTransportReceiptDelivery, sendGatewayTransportReceipt };
+module.exports = { classifyTransportReceiptError, createTransportReceiptDelivery, sendGatewayTransportReceipt };

@@ -117,15 +117,17 @@ for (const mode of ['error-32601', 'error-32600', 'error-32603']) {
     const outcome = await runCodex(f.command, SUBMISSION, f.options);
     assert.equal(outcome.status, DISPATCH_STATUSES.NOT_SUBMITTED);
     assert.match(outcome.error.message, new RegExp(mode.slice(5)));
+    assert.equal(outcome.noAnswer, undefined);
     assert.equal(f.requests().at(-1).method, 'thread/queue/add');
   });
 }
 
-for (const mode of ['init-error', 'exit-before-init']) {
+for (const [mode, noAnswer] of [['init-error', undefined], ['exit-before-init', true]]) {
   test(`${mode} before the queue request is not submitted and sends nothing`, async t => {
     const f = fakeCodex(t, mode);
     const outcome = await runCodex(f.command, SUBMISSION, f.options);
     assert.equal(outcome.status, DISPATCH_STATUSES.NOT_SUBMITTED);
+    assert.equal(outcome.noAnswer, noAnswer);
     assert.equal(f.requests().some(request => request.method === 'thread/queue/add'), false);
   });
 }
@@ -134,12 +136,14 @@ test('a missing Codex command is not submitted', async t => {
   const f = fakeCodex(t);
   const outcome = await runCodex(path.join(f.dir, 'no-such-codex'), SUBMISSION, f.options);
   assert.equal(outcome.status, DISPATCH_STATUSES.NOT_SUBMITTED);
+  assert.equal(outcome.noAnswer, true);
 });
 
 test('an already aborted send is not submitted and starts no process', async t => {
   const f = fakeCodex(t);
   const outcome = await runCodex(f.command, SUBMISSION, { ...f.options, signal: AbortSignal.abort() });
   assert.equal(outcome.status, DISPATCH_STATUSES.NOT_SUBMITTED);
+  assert.equal(outcome.noAnswer, undefined);
   assert.deepEqual(f.entries(), []);
 });
 
@@ -148,6 +152,7 @@ for (const mode of ['close-after-request', 'stdout-close-after-request']) {
     const f = fakeCodex(t, mode);
     const outcome = await runCodex(f.command, SUBMISSION, f.options);
     assert.equal(outcome.status, DISPATCH_STATUSES.UNCERTAIN);
+    assert.equal(outcome.noAnswer, undefined);
     assert.equal(await waitForExit(f.launches()[0].pid), true);
   });
 }
@@ -156,6 +161,7 @@ test('a timeout before the queue request is not submitted and kills the child', 
   const f = fakeCodex(t, 'hang-before-init');
   const outcome = await runCodex(f.command, SUBMISSION, { ...f.options, timeoutMs: 300 });
   assert.equal(outcome.status, DISPATCH_STATUSES.NOT_SUBMITTED);
+  assert.equal(outcome.noAnswer, true);
   assert.equal(await waitForExit(f.launches()[0].pid), true);
 });
 

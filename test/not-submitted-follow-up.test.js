@@ -1,0 +1,682 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { performance } = require('node:perf_hooks');
+const { spawnSync } = require('node:child_process');
+const { createSurfaceConsumer, DiscordGateway } = require('../src/discord');
+const { CodexProvider } = require('../src/native');
+const { MESSAGE_STATES, NOT_SUBMITTED_NOTICE_RECEIPTS, READINESS, SurfaceState } = require('../src/state');
+const { CLAUDE_ID, CLI_PATH, CODEX_ID, fixture } = require('./surface-fixtures');
+const { createWatcherFixture } = require('./helpers/watcher-retired-recovery.cjs');
+const { fixture: courierFixture, humanMessage } = require('./courier-route-fixture');
+
+const SECOND_ID = '7c7c7c7c-7c7c-4c7c-8c7c-7c7c7c7c7c7c';
+const START = Date.parse('2026-12-04T12:00:00.000Z');
+const FAKE = path.join(__dirname, 'helpers', 'fake-codex-app-server.cjs');
+const KEY = 'not-submitted 200';
+const NO_ANSWER = 'Codex app server did not reply within 30000 ms';
+const REFUSED = 'Codex thread/queue/add failed (-32603): failed to read thread';
+const RETRY_NOTICE = `A delivery attempt for this message got no answer: ${NO_ANSWER}. The Gateway will retry it on its own, and a refused retry waits for a restart or reconnect.`;
+const REFUSED_NOTICE = `A delivery attempt for this message did not go through: ${REFUSED}. It will be tried again when the Gateway restarts or its connection recovers.`;
+
+const noAnswer = () => ({ status: 'not_submitted', error: new Error(NO_ANSWER), noAnswer: true });
+const refused = () => ({ status: 'not_submitted', error: new Error(REFUSED) });
+const submitted = () => ({ status: 'submitted' });
+
+// Real work runs on the real event loop; the mocked clock moves only when a test moves it.
+async function pause(ms = 5) {
+  const end = performance.now() + ms;
+  while (performance.now() < end) await new Promise(resolve => setImmediate(resolve));
+}
+
+async function until(predicate, label, limitMs = 10_000) {
+  const deadline = performance.now() + limitMs;
+  while (!predicate()) {
+    if (performance.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+    await pause(1);
+  }
+}
+
+async function advanceUntil(t, predicate, label, limitMs = 20_000) {
+  const deadline = performance.now() + limitMs;
+  while (!predicate()) {
+    if (performance.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+    t.mock.timers.tick(1000);
+    await pause();
+  }
+}
+
+async function advanceMinutes(t, minutes) {
+  for (let minute = 0; minute < minutes; minute += 1) {
+    t.mock.timers.tick(60_000);
+    await pause(20);
+  }
+}
+
+function appServerPids(home) {
+  const logPath = path.join(home, 'fake-codex.jsonl');
+  if (!fs.existsSync(logPath)) return [];
+  return fs.readFileSync(logPath, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line).pid).filter(Boolean);
+}
+
+function running(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code !== 'ESRCH';
+  }
+}
+
+function submittedOrder(state) {
+  return state.listReceiptsOfKind('submitted').map(row => row.discord_id);
+}
+
+function harness(t, { run = null, realCodex = false, claudeOutcome = null } = {}) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: START });
+  const { dir, db, state } = fixture();
+  const home = path.join(dir, '.codex');
+  fs.mkdirSync(path.join(home, 'sessions'), { recursive: true });
+  for (const [channelId, nativeId] of [['channel-codex', CODEX_ID], ['channel-second', SECOND_ID]]) {
+    state.bind({ channelId, guildId: 'guild-1', provider: 'codex', nativeId, workspace: dir }, { intakeCutoff: '100' });
+    state.markIntakeBoundary(channelId, 'ready');
+  }
+  if (claudeOutcome) {
+    state.bind({ channelId: 'channel-claude', guildId: 'guild-1', provider: 'claude', nativeId: CLAUDE_ID, workspace: dir, endpoint: path.join(dir, 'claude.sock') }, { intakeCutoff: '100' });
+    state.markIntakeBoundary('channel-claude', 'ready');
+  }
+  const command = path.join(dir, 'codex');
+  if (realCodex) fs.writeFileSync(command, `#!${process.execPath}\nrequire(${JSON.stringify(FAKE)});\n`, { mode: 0o755 });
+  const sends = [];
+  const channels = new Map();
+  const channelFor = id => {
+    if (!channels.has(id)) {
+      channels.set(id, {
+        id,
+        guildId: 'guild-1',
+        async send(payload) {
+          sends.push({ channelId: id, ...payload });
+          if (h.failNotice && payload.content.startsWith('A delivery attempt')) throw h.failNotice;
+          return { id: `sent-${sends.length}` };
+        }
+      });
+    }
+    return channels.get(id);
+  };
+  const client = { user: { id: 'bot-1' }, channels: { fetch: async id => channelFor(id) }, on() {}, off() {}, async destroy() {} };
+  const calls = [];
+  const provider = new CodexProvider({
+    command,
+    root: path.join(home, 'sessions'),
+    ...(run ? { run: (_command, submission) => { calls.push(submission.threadId); return run(calls.length, submission); } } : {})
+  });
+  const gateways = [];
+  const states = [state];
+  const makeGateway = (currentState = state) => {
+    const gateway = new DiscordGateway({
+      state: currentState,
+      client,
+      providers: {
+        codex: { dispatch: (message, options) => provider.dispatch(message, options), observe: async () => ({ text: 'answer' }) },
+        ...(claudeOutcome ? { claude: { dispatch: async () => { calls.push('claude'); return claudeOutcome(); }, observe: async () => ({ text: 'answer' }) } } : {})
+      }
+    });
+    gateway.ready = true;
+    gateways.push(gateway);
+    return gateway;
+  };
+  t.after(async () => {
+    // A child that closes later clears its kill timer on the next test's mocked clock, removing an unrelated timer there.
+    if (realCodex) {
+      await until(() => !appServerPids(home).some(running), 'the app servers to exit', 20_000);
+      await pause(50);
+    }
+    t.mock.timers.reset();
+    for (const gateway of gateways) await gateway.stop().catch(() => {});
+    for (const opened of states) { try { opened.close(); } catch {} }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const h = {
+    dir, db, home, state, calls, sends, makeGateway, failNotice: null,
+    live: (id, channelId = 'channel-codex') => ({
+      id, guildId: 'guild-1', channelId, content: `message ${id}`, author: { id: 'operator-1', bot: false },
+      channel: channelFor(channelId), react: async () => {}
+    }),
+    reopen: () => {
+      const reopened = new SurfaceState(db);
+      states.push(reopened);
+      return reopened;
+    },
+    notices: () => sends.filter(entry => entry.content.startsWith('A delivery attempt')),
+    noticeRows: (current, kind) => current.listReceiptsOfKind(kind).filter(row => row.discord_id === '200')
+  };
+  h.gateway = makeGateway();
+  return h;
+}
+
+async function failOnce(h, id = '200') {
+  const result = await h.gateway.consumer.handleMessage(h.live(id));
+  assert.equal(result.status, 'not_submitted');
+  await pause(20);
+  return result;
+}
+
+async function standsDown(t, h) {
+  let idle = false;
+  h.gateway.recoveryHandoff.idle().then(() => { idle = true; });
+  await advanceUntil(t, () => idle, 'the timer to stand down');
+  await advanceMinutes(t, 10);
+}
+
+test('a no-answer delivery to a real app server posts one notice and is delivered by the timer alone', async t => {
+  const h = harness(t, { realCodex: true });
+  fs.writeFileSync(path.join(h.home, 'fake-codex-mode'), 'hang-before-init');
+  const logPath = path.join(h.home, 'fake-codex.jsonl');
+  const entries = () => fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)) : [];
+  const launches = () => entries().filter(entry => entry.argv).length;
+  const queued = () => entries().filter(entry => entry.request?.method === 'thread/queue/add').length;
+  const handled = h.gateway.consumer.handleMessage(h.live('200'));
+  await until(() => launches() === 1, 'the first app server launch');
+  t.mock.timers.tick(30_000);
+  assert.equal((await handled).status, 'not_submitted');
+  await until(() => h.notices().length === 1, 'the notice');
+  assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.ACCEPTED);
+  assert.equal(h.state.getBinding('channel-codex').readiness, READINESS.READY);
+  const [notice] = h.notices();
+  assert.equal(notice.content, RETRY_NOTICE);
+  assert.deepEqual(notice.allowedMentions, { parse: [], repliedUser: false });
+  assert.deepEqual(notice.reply, { messageReference: '200', failIfNotExists: false });
+  fs.writeFileSync(path.join(h.home, 'fake-codex-mode'), 'ok');
+  t.mock.timers.tick(1000);
+  await until(() => queued() === 1, 'the timed retry queue request');
+  await until(() => h.state.getMessage('200').state !== MESSAGE_STATES.DISPATCHING, 'the retry outcome');
+  assert.notEqual(h.state.getMessage('200').state, MESSAGE_STATES.ACCEPTED);
+  assert.equal(launches(), 2);
+  assert.equal(h.notices().length, 1);
+});
+
+test('one notice per message across repeated failures and a restart', async t => {
+  const h = harness(t, { run: async () => noAnswer() });
+  await failOnce(h);
+  await until(() => h.notices().length === 1, 'the notice');
+  await advanceUntil(t, () => h.calls.length >= 4, 'timed retries');
+  await h.gateway.stop();
+  const restarted = h.makeGateway(h.reopen());
+  await restarted.reconcilePending(new Date(Date.now() + 1000).toISOString());
+  // The pass returns at its dispatch outcome; a real clock cannot fire the next one second gap before its work settles.
+  await restarted.consumer.waitForNativeWork();
+  const afterRestart = h.calls.length;
+  await advanceUntil(t, () => h.calls.length >= afterRestart + 2, 'timed retries after the restart');
+  await pause(20);
+  assert.equal(h.notices().length, 1);
+  assert.equal(h.noticeRows(h.state, NOT_SUBMITTED_NOTICE_RECEIPTS.ATTEMPT).length, 1);
+  assert.equal(h.noticeRows(h.state, NOT_SUBMITTED_NOTICE_RECEIPTS.OUTCOME).length, 1);
+  assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.ACCEPTED);
+});
+
+test('a notice that fails to send is not posted again and does not hold the retry', async t => {
+  let attempt = 0;
+  const h = harness(t, { run: async () => (++attempt < 3 ? noAnswer() : submitted()) });
+  h.failNotice = Object.assign(new Error('Discord rejected the notice'), { status: 403 });
+  await failOnce(h);
+  await until(() => h.noticeRows(h.state, NOT_SUBMITTED_NOTICE_RECEIPTS.OUTCOME).length === 1, 'the notice outcome');
+  assert.equal(JSON.parse(h.noticeRows(h.state, NOT_SUBMITTED_NOTICE_RECEIPTS.OUTCOME)[0].detail).outcome, 'rejected');
+  await advanceUntil(t, () => submittedOrder(h.state).includes('200'), 'the delivering retry');
+  assert.equal(h.calls.length, 3);
+  assert.equal(h.notices().length, 1);
+});
+
+test('a refusal gets the refusal notice and no timed retry', async t => {
+  const h = harness(t, { run: async () => refused() });
+  await failOnce(h);
+  await until(() => h.notices().length === 1, 'the notice');
+  assert.equal(h.notices()[0].content, REFUSED_NOTICE);
+  assert.equal(h.gateway.recoveryHandoff.keys().includes(KEY), false);
+  await advanceMinutes(t, 10);
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.ACCEPTED);
+});
+
+test('a retry that is refused stands the timer down, and a reconnect pass delivers the message', async t => {
+  let attempt = 0;
+  const h = harness(t, { run: async () => [noAnswer, refused][attempt++]?.() || submitted() });
+  await failOnce(h);
+  await advanceUntil(t, () => h.calls.length === 2, 'the refused retry');
+  await standsDown(t, h);
+  const binding = h.state.currentMessageBinding(h.state.getMessage('200'));
+  assert.equal(h.calls.length, 2);
+  assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.ACCEPTED);
+  assert.equal(binding.current && binding.ready, true);
+  assert.deepEqual(h.notices().map(notice => notice.content), [RETRY_NOTICE]);
+  await h.gateway.reconcilePending(new Date(Date.now() + 1000).toISOString());
+  await until(() => submittedOrder(h.state).includes('200'), 'the reconnect pass delivery');
+  assert.equal(h.calls.length, 3);
+});
+
+test('a refusal on another path ends the queued timed retry', async t => {
+  let attempt = 0;
+  const h = harness(t, { run: async () => [noAnswer, refused][attempt++]?.() || submitted() });
+  await failOnce(h);
+  assert.equal(h.gateway.recoveryHandoff.keys().includes(KEY), true);
+  await h.gateway.reconcilePending(new Date(Date.now() + 1000).toISOString());
+  await until(() => h.calls.length === 2, 'the refused reconnect attempt');
+  await h.gateway.consumer.waitForNativeWork();
+  await standsDown(t, h);
+  assert.equal(h.calls.length, 2);
+  assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.ACCEPTED);
+});
+
+test('after a refusal, a later attempt with no answer starts the timed retry again', async t => {
+  let attempt = 0;
+  const h = harness(t, { run: async () => [refused, noAnswer][attempt++]?.() || submitted() });
+  await failOnce(h);
+  assert.equal(h.gateway.recoveryHandoff.keys().includes(KEY), false);
+  await h.gateway.reconcilePending(new Date(Date.now() + 1000).toISOString());
+  await until(() => h.calls.length === 2, 'the reconnect attempt with no answer');
+  await h.gateway.consumer.waitForNativeWork();
+  await advanceUntil(t, () => submittedOrder(h.state).includes('200'), 'the timed retry');
+  assert.equal(h.calls.length, 3);
+});
+
+test('a parent dispatch resumed after a restart gets the notice and the timer, and the next message follows', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: START });
+  const f = courierFixture(t, { includeInitialAgent: false });
+  f.state.setBindingReadiness('1000', 'ready');
+  const log = [];
+  const posts = [];
+  const answered = new Set();
+  const gateways = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, request) => {
+    if (request?.method !== 'POST') return { ok: true, status: 204 };
+    posts.push(JSON.parse(request.body).content);
+    return { ok: true, status: 200, json: async () => ({ id: `posted-${posts.length}` }) };
+  };
+  t.after(async () => {
+    t.mock.timers.reset();
+    for (const gateway of gateways) await gateway.stop().catch(() => {});
+    globalThis.fetch = originalFetch;
+  });
+  const makeGateway = state => {
+    const channel = { id: '1000', guildId: '100', topic: '', async send() { return { id: 'sent' }; }, messages: { fetch: async () => new Map() } };
+    const gateway = new DiscordGateway({
+      state,
+      client: { user: { id: 'bot-1' }, channels: { fetch: async () => channel }, on() {}, off() {}, async destroy() {} },
+      courierRoute: { routeId: f.route.routeId },
+      observeOptions: { timeoutMs: 5000 },
+      providers: {
+        codex: {
+          async dispatchCourier() { log.push('courier'); return submitted(); },
+          async dispatch(message) {
+            if (message.id === '9010' && !log.includes('parent 9010 no answer')) {
+              log.push('parent 9010 no answer');
+              return noAnswer();
+            }
+            log.push(`parent ${message.id} submitted`);
+            answered.add(message.id);
+            return submitted();
+          },
+          async observe(message, _outcome, options) {
+            if (answered.has(message.id)) return { text: 'answer' };
+            return new Promise(resolve => options?.signal?.addEventListener('abort', () => resolve({ stopped: true }), { once: true }));
+          }
+        }
+      }
+    });
+    gateway.ready = true;
+    gateway.discordToken = 'fake-token';
+    gateway.client.rest = {};
+    gateways.push(gateway);
+    return gateway;
+  };
+  const first = makeGateway(f.state);
+  first.consumer.processAccepted(humanMessage(f, '9010'), null, { continueUntilFinal: true }).catch(() => {});
+  await until(() => log.length === 1, 'the courier dispatch');
+  await first.stop();
+  const reopened = new SurfaceState(f.dbPath);
+  f.replaceState(reopened);
+  const restarted = makeGateway(reopened);
+  restarted.reconcilePending(new Date(Date.now() + 1000).toISOString()).catch(() => {});
+  await advanceUntil(t, () => log.includes('parent 9010 no answer'), 'the parent dispatch after the pickup deadline');
+  await until(() => posts.length === 1, 'the notice');
+  assert.equal(restarted.recoveryHandoff.keys().includes('not-submitted 9010'), true);
+  await restarted.consumer.waitForNativeWork();
+  restarted.consumer.processAccepted(humanMessage(f, '9011', 'later instruction'), null, { continueUntilFinal: true }).catch(() => {});
+  await advanceUntil(t, () => reopened.getMessage('9011').state === MESSAGE_STATES.REPLIED, 'the later message reply', 30_000);
+  assert.deepEqual(log, ['courier', 'parent 9010 no answer', 'parent 9010 submitted', 'courier', 'parent 9011 submitted']);
+  assert.equal(reopened.getMessage('9010').state, MESSAGE_STATES.REPLIED);
+  assert.deepEqual(posts.filter(content => content.startsWith('A delivery attempt')), [RETRY_NOTICE]);
+});
+
+// A new dispatch site must go through dispatchParent in src/discord/surface-consumer.js, which attaches the hook.
+test('every dispatch site in src is one the follow-up accounts for', () => {
+  const root = path.join(__dirname, '..', 'src');
+  const sites = [];
+  const walk = dir => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const file = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(file);
+      else if (/\.(c?js|ts)$/.test(entry.name)) {
+        for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+          const call = line.match(/[\w.\]\[]*\.dispatch\(|\bdispatchAndObserve\(/);
+          if (call && !/function dispatchAndObserve\(/.test(line)) sites.push(`${path.relative(root, file)} ${call[0]}`);
+        }
+      }
+    }
+  };
+  walk(root);
+  assert.deepEqual(sites.sort(), [
+    'cli/claude-submitted-reoffer.js gateway.providers.claude.dispatch(',
+    'discord/surface-consumer.js dispatchAndObserve(',
+    'native.ts options.dispatch(',
+    'native.ts provider.dispatch('
+  ]);
+});
+
+test('a Claude delivery that is not submitted gets no notice and no timer', async t => {
+  const h = harness(t, {
+    claudeOutcome: () => ({ status: 'not_submitted', endpointUnavailable: true, error: new Error('connect ENOENT claude.sock') })
+  });
+  const result = await h.gateway.consumer.handleMessage(h.live('210', 'channel-claude'));
+  assert.equal(result.status, 'not_submitted');
+  await advanceMinutes(t, 3);
+  assert.deepEqual(h.calls, ['claude']);
+  assert.equal(h.state.getMessage('210').state, MESSAGE_STATES.ACCEPTED);
+  assert.deepEqual(h.state.listReceiptsOfKind(NOT_SUBMITTED_NOTICE_RECEIPTS.ATTEMPT), []);
+  assert.deepEqual(h.notices(), []);
+  assert.equal(h.gateway.recoveryHandoff.keys().includes('not-submitted 210'), false);
+});
+
+test('timed retries back off from one second to one minute', async t => {
+  const times = [];
+  const h = harness(t, { run: async () => { times.push(Date.now()); return noAnswer(); } });
+  await failOnce(h);
+  for (const gap of [1, 2, 4, 8, 16, 32, 60, 60]) {
+    const attempts = times.length;
+    t.mock.timers.tick(gap * 1000 - 1);
+    await pause(20);
+    assert.equal(times.length, attempts, `a retry came before the ${gap} s gap`);
+    t.mock.timers.tick(1);
+    await until(() => times.length === attempts + 1, `the retry after ${gap} s`);
+    await until(() => h.state.getMessage('200').state === MESSAGE_STATES.ACCEPTED, 'the retry outcome');
+    assert.equal(times.at(-1) - times.at(-2), gap * 1000);
+  }
+});
+
+for (const botToken of [false, true]) {
+  test(`a message delivered by the timer alone gets its reply posted${botToken ? ' with the bot token' : ''}`, async t => {
+    let attempt = 0;
+    const h = harness(t, { run: async () => (++attempt === 1 ? noAnswer() : submitted()) });
+    const posts = [];
+    const originalFetch = globalThis.fetch;
+    if (botToken) {
+      h.gateway.discordToken = 'fake-token';
+      h.gateway.client.rest = {};
+      globalThis.fetch = async (url, request) => {
+        if (request.method !== 'POST') return { ok: true, status: 204 };
+        posts.push({ channelId: String(url).split('/').at(-2), content: JSON.parse(request.body).content });
+        return { ok: true, status: 200, json: async () => ({ id: `posted-${posts.length}` }) };
+      };
+    }
+    try {
+      await failOnce(h);
+      await advanceUntil(t, () => h.state.getMessage('200').state === MESSAGE_STATES.REPLIED, 'the reply');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+    const replies = [...h.sends, ...posts].filter(sent => !sent.content.startsWith('A delivery attempt'));
+    assert.equal(h.calls.length, 2);
+    assert.deepEqual(replies.map(sent => [sent.channelId, sent.content]), [['channel-codex', 'answer']]);
+  });
+}
+
+test('a recovery pass posts the notice for a stored message through the bot token send', async t => {
+  const h = harness(t, { run: async () => refused() });
+  const posts = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, request) => {
+    if (request.method !== 'POST') return { ok: true, status: 204 };
+    posts.push({ url: String(url), body: JSON.parse(request.body) });
+    return { ok: true, status: 200, json: async () => ({ id: 'notice-1' }) };
+  };
+  try {
+    h.gateway.discordToken = 'fake-token';
+    h.gateway.client.rest = {};
+    h.state.acceptDiscordMessage({ id: '200', guildId: 'guild-1', channelId: 'channel-codex', authorId: 'operator-1', isBot: false, content: 'held' }, { ready: true });
+    await h.gateway.reconcilePending(new Date(Date.now() + 1000).toISOString());
+    await h.gateway.consumer.waitForNativeWork();
+    await until(() => h.noticeRows(h.state, NOT_SUBMITTED_NOTICE_RECEIPTS.OUTCOME).length === 1, 'the notice outcome');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  const [attempt] = h.noticeRows(h.state, NOT_SUBMITTED_NOTICE_RECEIPTS.ATTEMPT);
+  assert.deepEqual(posts, [{
+    url: 'https://discord.com/api/v10/channels/channel-codex/messages',
+    body: {
+      content: REFUSED_NOTICE, nonce: JSON.parse(attempt.detail).nonce, enforce_nonce: true,
+      allowed_mentions: { parse: [], replied_user: false }, message_reference: { message_id: '200', fail_if_not_exists: false }
+    }
+  }]);
+  assert.deepEqual(JSON.parse(h.noticeRows(h.state, NOT_SUBMITTED_NOTICE_RECEIPTS.OUTCOME)[0].detail), { noticeMessageId: 'notice-1', outcome: 'sent' });
+  assert.equal(h.sends.length, 0);
+});
+
+test('an uncertain outcome gets no notice and is never retried', async t => {
+  const h = harness(t, { run: async () => ({ status: 'uncertain', error: new Error('Codex app server closed before replying') }) });
+  const result = await h.gateway.consumer.handleMessage(h.live('200'));
+  assert.equal(result.status, 'uncertain');
+  assert.equal(h.gateway.recoveryHandoff.keys().includes(KEY), false);
+  await advanceMinutes(t, 10);
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.notices().length, 0);
+  assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.UNCERTAIN);
+});
+
+test('a recovery pass and the timer reaching the message together submit one turn', async t => {
+  let release;
+  const h = harness(t, {
+    run: async attempt => {
+      if (attempt === 1) return noAnswer();
+      if (attempt === 2) return new Promise(resolve => { release = () => resolve(submitted()); });
+      throw new Error(`attempt ${attempt} must not happen`);
+    }
+  });
+  await failOnce(h);
+  await advanceUntil(t, () => h.calls.length === 2, 'the timed attempt');
+  const pass = h.gateway.reconcilePending(new Date(Date.now() + 1000).toISOString());
+  await pause(20);
+  release();
+  await pass;
+  await advanceMinutes(t, 3);
+  assert.equal(h.calls.length, 2);
+  assert.deepEqual(submittedOrder(h.state), ['200']);
+});
+
+test('a recovery pass that delivers first leaves the timer nothing to do', async t => {
+  let attempt = 0;
+  const h = harness(t, { run: async () => (++attempt === 1 ? noAnswer() : submitted()) });
+  await failOnce(h);
+  assert.equal(h.gateway.recoveryHandoff.keys().includes(KEY), true);
+  await h.gateway.reconcilePending(new Date(Date.now() + 1000).toISOString());
+  await until(() => h.calls.length === 2, 'the recovery pass attempt');
+  await standsDown(t, h);
+  assert.equal(h.calls.length, 2);
+  assert.deepEqual(submittedOrder(h.state), ['200']);
+});
+
+// Unbind and handoff refuse while the message is held, so each act writes only the binding column the command changes that the timer reads.
+for (const [exit, act] of [
+  ['the binding is released', h => h.state.db.prepare('UPDATE bindings SET active=0 WHERE channel_id=?').run('channel-codex')],
+  ['the binding is replaced by a new generation', h => h.state.db.prepare('UPDATE bindings SET generation=generation+1 WHERE channel_id=?').run('channel-codex')],
+  ['the binding stops being ready', h => h.state.setBindingReadiness('channel-codex', READINESS.RECOVERING, 'Discord shard reconnecting (0)')],
+  ['the Gateway stops', h => h.gateway.stop()]
+]) {
+  test(`the timer stands down when ${exit}`, async t => {
+    const h = harness(t, { run: async () => noAnswer() });
+    await failOnce(h);
+    assert.equal(h.gateway.recoveryHandoff.keys().includes(KEY), true);
+    await act(h);
+    await standsDown(t, h);
+    assert.equal(h.calls.length, 1);
+  });
+}
+
+test('messages behind the blocked one are delivered in order once it goes through', async t => {
+  let first = true;
+  const h = harness(t, {
+    run: async () => {
+      if (first) { first = false; return noAnswer(); }
+      return submitted();
+    }
+  });
+  await failOnce(h);
+  h.gateway.consumer.handleMessage(h.live('201')).catch(() => {});
+  await pause(50);
+  assert.equal(h.calls.length, 1, 'the later message was dispatched ahead of the blocked one');
+  await advanceUntil(t, () => submittedOrder(h.state).length === 2, 'both deliveries');
+  assert.deepEqual(submittedOrder(h.state), ['200', '201']);
+});
+
+test('a hung retry holds up neither another session nor a reconnect recovery', async t => {
+  const hung = [];
+  const h = harness(t, {
+    run: async (attempt, submission) => {
+      if (submission.threadId === SECOND_ID) return submitted();
+      if (attempt === 1) return noAnswer();
+      return new Promise(resolve => { hung.push(resolve); });
+    }
+  });
+  await failOnce(h);
+  await advanceUntil(t, () => hung.length === 1, 'the hung timed attempt');
+  const clockAtHang = Date.now();
+  const otherStarted = performance.now();
+  h.gateway.consumer.handleMessage(h.live('300', 'channel-second')).catch(() => {});
+  await until(() => submittedOrder(h.state).includes('300'), 'the other session delivery', 2000);
+  const otherMs = performance.now() - otherStarted;
+  const passStarted = performance.now();
+  let passDone = false;
+  h.gateway.reconcilePending(new Date(Date.now() + 1000).toISOString()).catch(() => {}).finally(() => { passDone = true; });
+  const passBegan = h.gateway.recoveryPromise !== null;
+  await until(() => passDone, 'the reconnect recovery pass', 2000);
+  const passMs = performance.now() - passStarted;
+  t.diagnostic(`other session submitted in ${otherMs.toFixed(1)} ms; reconnect recovery began on call and finished in ${passMs.toFixed(1)} ms; mocked clock moved ${Date.now() - clockAtHang} ms`);
+  assert.equal(passBegan, true);
+  assert.equal(Date.now(), clockAtHang);
+  assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.DISPATCHING);
+  hung[0](noAnswer());
+});
+
+function noDispatchConsumer(t) {
+  const { dir, state } = fixture();
+  t.after(() => { state.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  state.bind({ channelId: 'channel-codex', guildId: 'guild-1', provider: 'codex', nativeId: CODEX_ID, workspace: dir }, { intakeCutoff: '100' });
+  state.markIntakeBoundary('channel-codex', 'ready');
+  const notes = [];
+  const direct = [];
+  const consumer = createSurfaceConsumer({
+    state,
+    providers: { codex: { async dispatch(message) { direct.push(message.id); return noAnswer(); }, async observe() { return { text: 'answer' }; } } },
+    sendReply: async () => ({ id: 'reply' }),
+    sendTransportReceipt: async () => ({ id: 'receipt' }),
+    onNotSubmitted: (message, outcome) => notes.push([message.id, outcome.noAnswer])
+  });
+  t.after(async () => { consumer.abortNativeWork(); await consumer.waitForNativeWork(); });
+  state.acceptDiscordMessage({ id: '400', guildId: 'guild-1', channelId: 'channel-codex', authorId: 'operator-1', isBot: false, content: 'held' }, { ready: true });
+  // A courier attempt that is neither retired nor claimed makes the owner hold the message.
+  const holdCustody = () => {
+    const { getCourierAttempt, hasRetiredCourierAttempt } = state;
+    state.getCourierAttempt = id => (id === '400' ? { attempt: { receiptId: 1, attemptId: 'held' } } : getCourierAttempt.call(state, id));
+    state.hasRetiredCourierAttempt = (id, receiptId) => (id === '400' ? false : hasRetiredCourierAttempt.call(state, id, receiptId));
+  };
+  return { consumer, notes, direct, holdCustody, stored: () => state.getMessage('400') };
+}
+
+test('a real dispatch that is not submitted reaches the follow-up', async t => {
+  const f = noDispatchConsumer(t);
+  const result = await f.consumer.processAccepted(f.stored(), null, { awaitDispatchOutcome: true });
+  assert.equal(result.status, 'not_submitted');
+  assert.deepEqual(f.direct, ['400']);
+  assert.deepEqual(f.notes, [['400', true]]);
+});
+
+test('no notice when the owner holds the message before it starts', async t => {
+  const f = noDispatchConsumer(t);
+  f.holdCustody();
+  const result = await f.consumer.processAccepted(f.stored(), null, { awaitDispatchOutcome: true });
+  assert.equal(result.status, 'not_submitted');
+  assert.deepEqual(f.direct, []);
+  assert.deepEqual(f.notes, []);
+});
+
+test('no notice when courier custody appears before the dispatch runs', async t => {
+  const f = noDispatchConsumer(t);
+  const pending = f.consumer.processAccepted(f.stored(), null, { awaitDispatchOutcome: true });
+  f.holdCustody();
+  const result = await pending;
+  assert.equal(result.status, 'not_submitted');
+  assert.deepEqual(f.direct, []);
+  assert.deepEqual(f.notes, []);
+});
+
+for (const [label, courierRoute] of [['with no courier route configured', false], ['after its courier pickup deadline', true]]) {
+  test(`no notice on a watcher notice ${label}`, { timeout: 5000 }, async t => {
+    const { f, message } = createWatcherFixture(t);
+    const notes = [];
+    const direct = [];
+    const consumer = createSurfaceConsumer({
+      state: f.state,
+      stateDir: f.dir,
+      ...(courierRoute ? { courierRoute: { routeId: f.route.routeId } } : {}),
+      observeOptions: { timeoutMs: 10 },
+      providers: {
+        codex: {
+          async dispatchCourier() { return { status: 'submitted' }; },
+          async dispatch(stored) { direct.push(stored.id); return noAnswer(); },
+          async observe() { return { stopped: true }; }
+        }
+      },
+      sendReply: async () => ({ id: 'fixture-reply' }),
+      sendTransportReceipt: async () => ({ id: 'fixture-receipt' }),
+      onNotSubmitted: (noted, outcome) => notes.push([noted.id, outcome.status])
+    });
+    try {
+      const result = await consumer.processAccepted(f.state.getMessage(message.id), null, { continueUntilFinal: false });
+      assert.equal(result.status, 'not_submitted');
+      assert.match(String(result.error?.message), /requires a matching courier route/);
+      assert.equal(f.state.getMessage(message.id).state, MESSAGE_STATES.ACCEPTED);
+      assert.deepEqual(direct, []);
+      assert.deepEqual(notes, []);
+    } finally {
+      consumer.abortNativeWork();
+      await consumer.waitForNativeWork();
+    }
+  });
+}
+
+test('a held message stays listed while a retry for it is in flight', async t => {
+  const hung = [];
+  const h = harness(t, { run: async attempt => (attempt === 1 ? noAnswer() : new Promise(resolve => { hung.push(resolve); })) });
+  await failOnce(h);
+  await advanceUntil(t, () => hung.length === 1, 'the hung retry');
+  try {
+    assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.DISPATCHING);
+    assert.deepEqual(h.state.listHeldNotSubmitted().map(row => ({ ...row })),
+      [{ messageId: '200', channelId: 'channel-codex', error: NO_ANSWER, heldSince: new Date(START).toISOString() }]);
+  } finally {
+    hung[0](noAnswer());
+  }
+});
+
+test('status lists a held message with its error and the time it was first held', async t => {
+  const h = harness(t, { run: async () => noAnswer() });
+  await failOnce(h);
+  await advanceUntil(t, () => h.calls.length >= 3, 'timed retries');
+  await pause(20);
+  const printed = spawnSync(process.execPath, [CLI_PATH, 'status', '--state-dir', h.dir, '--db', h.db], { encoding: 'utf8', timeout: 30_000 });
+  assert.equal(printed.status, 0, printed.stderr);
+  const { held } = JSON.parse(printed.stdout);
+  assert.deepEqual(held, [{ messageId: '200', channelId: 'channel-codex', error: NO_ANSWER, heldSince: new Date(START).toISOString() }]);
+});

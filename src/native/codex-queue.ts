@@ -24,8 +24,9 @@ interface RpcMessage {
   error?: RpcError;
 }
 
-function notSubmitted(error: unknown): CodexRunResult {
-  return { status: DISPATCH_STATUSES.NOT_SUBMITTED, error: asNativeError(error) };
+// `noAnswer` marks an app server that failed to start, exited or timed out before replying, as opposed to one that refused.
+function notSubmitted(error: unknown, noAnswer = false): CodexRunResult {
+  return { status: DISPATCH_STATUSES.NOT_SUBMITTED, error: asNativeError(error), ...(noAnswer ? { noAnswer } : {}) };
 }
 
 function rpcFailure(method: string, error: RpcError): Error {
@@ -63,12 +64,12 @@ export function runCodex(command: string, submission: CodexQueueSubmission, opti
       }
       resolve(result);
     };
-    const fail = (error: unknown) => settle(
-      written ? { status: DISPATCH_STATUSES.UNCERTAIN, error: asNativeError(error) } : notSubmitted(error),
+    const fail = (error: unknown, noAnswer = false) => settle(
+      written ? { status: DISPATCH_STATUSES.UNCERTAIN, error: asNativeError(error) } : notSubmitted(error, noAnswer),
       'SIGTERM'
     );
     const onAbort = () => fail(new Error('Codex queue stopped'));
-    const deadline = setTimeout(() => fail(new Error(`Codex app server did not reply within ${timeoutMs} ms`)), timeoutMs);
+    const deadline = setTimeout(() => fail(new Error(`Codex app server did not reply within ${timeoutMs} ms`), true), timeoutMs);
     options.signal?.addEventListener('abort', onAbort, { once: true });
 
     const send = (message: object) => child.stdin.write(`${JSON.stringify(message)}\n`);
@@ -93,10 +94,10 @@ export function runCodex(command: string, submission: CodexQueueSubmission, opti
       }
     };
 
-    child.once('error', error => fail(error));
+    child.once('error', error => fail(error, true));
     // After close the group id may be reused, so no signal goes out after it.
     child.once('close', () => { closed = true; clearTimeout(killTimer); });
-    child.stdin.on('error', error => fail(error));
+    child.stdin.on('error', error => fail(error, true));
     child.stderr.setEncoding('utf8');
     child.stderr.on('data', (chunk: string) => {
       const line = chunk.trim().split('\n').pop();
@@ -115,7 +116,7 @@ export function runCodex(command: string, submission: CodexQueueSubmission, opti
       }
       if (buffer.length > MAX_LINE_CHARS) fail(new Error('Codex app server sent an oversized line'));
     });
-    child.stdout.once('end', () => fail(new Error(`Codex app server closed before replying${lastStderrLine ? `: ${lastStderrLine}` : ''}`)));
+    child.stdout.once('end', () => fail(new Error(`Codex app server closed before replying${lastStderrLine ? `: ${lastStderrLine}` : ''}`), true));
     send({
       id: INITIALIZE_ID,
       method: 'initialize',

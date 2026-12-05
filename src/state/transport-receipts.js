@@ -1,6 +1,6 @@
 function createTransportReceiptHandlers({
   assertText, BindingError, MESSAGE_STATES, INTERACTION_TRANSPORT, READINESS, bindingMatchesExpected,
-  parseJson, TRANSPORT_RECEIPT_ATTEMPT, TRANSPORT_RECEIPT_OUTCOME, TRANSPORT_RECEIPT_OUTCOMES, discordNonce
+  parseJson, TRANSPORT_RECEIPT_ATTEMPT, TRANSPORT_RECEIPT_OUTCOME, TRANSPORT_RECEIPT_OUTCOMES, NOT_SUBMITTED_NOTICE_RECEIPTS, discordNonce
 }) {
   function transportReceiptNonce(messageId) {
     return discordNonce(`transport:${messageId}`, 0);
@@ -85,6 +85,41 @@ function createTransportReceiptHandlers({
       this.receipt(messageId, TRANSPORT_RECEIPT_OUTCOME, next);
       return this.getTransportReceipt(messageId);
     });
+  },
+
+  // The attempt row is written before the send, so a failed, unknown or interrupted send is never followed by a second post.
+  beginNotSubmittedNotice(messageId, detail = {}) {
+    assertText(messageId, 'messageId', 128);
+    return this.transaction(() => {
+      if (this.db.prepare('SELECT 1 FROM receipts WHERE discord_id=? AND kind=? LIMIT 1').get(messageId, NOT_SUBMITTED_NOTICE_RECEIPTS.ATTEMPT)) {
+        return { started: false, reason: 'already-attempted' };
+      }
+      const message = this.getMessage(messageId);
+      if (message?.state !== MESSAGE_STATES.ACCEPTED) return { started: false, reason: 'message-not-accepted' };
+      if (!this.currentMessageBinding(message).current) return { started: false, reason: 'stale-authority' };
+      const nonce = discordNonce(`not-submitted-notice:${messageId}`, 0);
+      this.receipt(messageId, NOT_SUBMITTED_NOTICE_RECEIPTS.ATTEMPT, { ...detail, nonce });
+      return { started: true, nonce };
+    });
+  },
+
+  recordNotSubmittedNoticeOutcome(messageId, outcome, detail = {}) {
+    assertText(messageId, 'messageId', 128);
+    if (!TRANSPORT_RECEIPT_OUTCOMES.includes(outcome)) throw new BindingError('invalid not-submitted notice outcome');
+    return this.transaction(() => {
+      if (this.db.prepare('SELECT 1 FROM receipts WHERE discord_id=? AND kind=? LIMIT 1').get(messageId, NOT_SUBMITTED_NOTICE_RECEIPTS.OUTCOME)) return false;
+      this.receipt(messageId, NOT_SUBMITTED_NOTICE_RECEIPTS.OUTCOME, { ...detail, outcome });
+      return true;
+    });
+  },
+
+  // One index probe per waiting message, so the read stays flat however many attempts a held message piles up. A held
+  // message stays listed while a later attempt for it is dispatching.
+  listHeldNotSubmitted() {
+    return this.db.prepare(`SELECT * FROM (SELECT m.discord_id AS messageId, m.channel_id AS channelId, m.error,
+        (SELECT r.created_at FROM receipts r WHERE r.kind='dispatch-not-submitted' AND r.discord_id=m.discord_id ORDER BY r.id LIMIT 1) AS heldSince
+      FROM messages m WHERE m.state IN (?, ?)) WHERE heldSince IS NOT NULL ORDER BY heldSince, messageId`)
+      .all(MESSAGE_STATES.ACCEPTED, MESSAGE_STATES.DISPATCHING);
   }
   };
 }

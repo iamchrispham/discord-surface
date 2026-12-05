@@ -47,6 +47,7 @@ const { createSurfaceConsumer: createSurfaceConsumerImpl } = require('./discord/
 const { createGatewayLifecycleHandlers } = require('./discord/lifecycle');
 const { guardListener, scheduleMicrotask, scheduleTimeout } = require('./scheduled-callback');
 const { HANDOFF_NOT_RUN, createRecoveryHandoff } = require('./discord/recovery-handoff');
+const { createNotSubmittedFollowUp } = require('./discord/not-submitted-follow-up');
 
 const requireInstalled = require;
 const DEFERRED_HANDOFF_RECOVERY_INITIAL_DELAY_MS = 100;
@@ -397,6 +398,7 @@ class DiscordGateway {
       onUnrecordedReply: messageId => this.recoveryHandoff.retry(`reply ${messageId}`,
         this.unrecordedReplySettlement(messageId, 'reply outcome could not be recorded')),
       sendTransportReceipt: (message, receipt) => this.sendTransportReceipt(message, receipt),
+      onNotSubmitted: (message, outcome) => this.notSubmittedFollowUp.noteNotSubmitted(message, outcome),
       courierRoute: courierRoute || recoveryOptions.courierRoute || null,
       observeOptions: {
         ...observeOptions,
@@ -404,6 +406,17 @@ class DiscordGateway {
           try { onNativeUnavailable?.(message, error, outcome); } catch {}
           this.handleNativeUnavailable(message, error, outcome);
         }
+      }
+    });
+    this.notSubmittedFollowUp = createNotSubmittedFollowUp({
+      state,
+      recoveryHandoff: this.recoveryHandoff,
+      send: (message, notice) => this.sendTransportReceipt(message, notice),
+      deliver: message => this.consumer.processAccepted(message, null, { continueUntilFinal: true, awaitExisting: false, awaitDispatchOutcome: true }),
+      stopping: () => this.stopping,
+      track: work => {
+        this.inFlight.add(work);
+        work.finally(() => this.inFlight.delete(work));
       }
     });
     this.decisionConsumer = createDecisionConsumer({

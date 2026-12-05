@@ -137,6 +137,7 @@ const TOPIC_PUBLICATION_STATES = Object.freeze({
 const TRANSPORT_RECEIPT_ATTEMPT = 'transport-receipt-attempt';
 const TRANSPORT_RECEIPT_OUTCOME = 'transport-receipt-outcome';
 const TRANSPORT_RECEIPT_OUTCOMES = Object.freeze(['sent', 'not_sent', 'rejected', 'rate_limited', 'unknown', 'stale']);
+const NOT_SUBMITTED_NOTICE_RECEIPTS = Object.freeze({ ATTEMPT: 'not-submitted-notice-attempt', OUTCOME: 'not-submitted-notice-outcome' });
 const NATIVE_ACK_RECEIPT = 'native-ack';
 const REPLY_COMPLETED_WITHOUT_POST = 'reply-completed-without-post';
 
@@ -314,7 +315,7 @@ const messageDispatchHandlers = createMessageDispatchHandlers({ BindingError, St
 
 const transportReceiptHandlers = createTransportReceiptHandlers({
   assertText, BindingError, MESSAGE_STATES, INTERACTION_TRANSPORT, READINESS, bindingMatchesExpected,
-  parseJson, TRANSPORT_RECEIPT_ATTEMPT, TRANSPORT_RECEIPT_OUTCOME, TRANSPORT_RECEIPT_OUTCOMES, discordNonce
+  parseJson, TRANSPORT_RECEIPT_ATTEMPT, TRANSPORT_RECEIPT_OUTCOME, TRANSPORT_RECEIPT_OUTCOMES, NOT_SUBMITTED_NOTICE_RECEIPTS, discordNonce
 });
 
 function assertText(value, name, max = 512) {
@@ -1093,6 +1094,12 @@ class SurfaceState {
 
   recordTransportReceiptOutcome(messageId, outcome, detail = {}, transport = null) { return transportReceiptHandlers.recordTransportReceiptOutcome.apply(this, arguments); }
 
+  beginNotSubmittedNotice(messageId, detail) { return transportReceiptHandlers.beginNotSubmittedNotice.apply(this, arguments); }
+
+  recordNotSubmittedNoticeOutcome(messageId, outcome, detail = {}) { return transportReceiptHandlers.recordNotSubmittedNoticeOutcome.apply(this, arguments); }
+
+  listHeldNotSubmitted() { return transportReceiptHandlers.listHeldNotSubmitted.apply(this, arguments); }
+
   currentMessageBinding(message) { return messageDispatchHandlers.currentMessageBinding.apply(this, arguments); }
 
   hasNativeAcknowledgment(message) { return messageDispatchHandlers.hasNativeAcknowledgment.apply(this, arguments); }
@@ -1482,6 +1489,7 @@ module.exports = {
   TRANSPORT_RECEIPT_ATTEMPT,
   TRANSPORT_RECEIPT_OUTCOME,
   TRANSPORT_RECEIPT_OUTCOMES,
+  NOT_SUBMITTED_NOTICE_RECEIPTS,
   INTERACTION_ORIGIN,
   INTERACTION_TRANSPORT,
   NATIVE_ACK_RECEIPT,
