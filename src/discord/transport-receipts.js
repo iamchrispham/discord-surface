@@ -3,12 +3,17 @@ const { READINESS, TRANSPORT_RECEIPT_OUTCOMES } = require('../state');
 const { cancelResponseBody, readRetryAfter, sendDiscordMessage } = require('./http-transport');
 const { caughtError } = require('./recovery-fetch');
 
+// A caught value whose getter throws says nothing about the send, so it reads as unknown.
 function classifyTransportReceiptError(error) {
-  if (error?.outcome === 'not_sent') return 'not_sent';
-  if (error?.outcome !== 'sent' && TRANSPORT_RECEIPT_OUTCOMES.includes(error?.outcome)) return error.outcome;
-  if (error?.status === 429 || error?.code === 429 || /^RateLimitError(?:\[|$)/.test(String(error?.name || '')) || /^RateLimitError(?:\[|$)/.test(String(error?.message || ''))) return 'rate_limited';
-  if ([400, 401, 403, 404].includes(error?.status) || error?.code === 50013) return 'rejected';
-  return 'unknown';
+  try {
+    if (error?.outcome === 'not_sent') return 'not_sent';
+    if (error?.outcome !== 'sent' && TRANSPORT_RECEIPT_OUTCOMES.includes(error?.outcome)) return error.outcome;
+    if (error?.status === 429 || error?.code === 429 || /^RateLimitError(?:\[|$)/.test(String(error?.name || '')) || /^RateLimitError(?:\[|$)/.test(String(error?.message || ''))) return 'rate_limited';
+    if ([400, 401, 403, 404].includes(error?.status) || error?.code === 50013) return 'rejected';
+    return 'unknown';
+  } catch {
+    return 'unknown';
+  }
 }
 
 function transportReceiptText(message, attempt) {

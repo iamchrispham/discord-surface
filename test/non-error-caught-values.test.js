@@ -12,17 +12,20 @@ const { fixture: codexFixture, ordinary } = require('./ordinary-codex-fixture');
 const { fixture: surfaceFixture, CODEX_ID } = require('./surface-fixtures');
 const { fixture: courierFixture, humanMessage } = require('./courier-route-fixture');
 const { beginPredecessor, retireByUncertainReconciliation } = require('./helpers/watcher-retired-recovery.cjs');
-const { DiscordGateway } = require('../src/discord');
+const { DiscordGateway, classifyReplyError } = require('../src/discord');
 const { createOwnerAdmission } = require('../src/discord/owner-admission');
 const { dispatchAndObserve } = require('../src/native');
 const { MESSAGE_STATES, READINESS } = require('../src/state');
-const { recordNativeAcknowledgment } = require('../src/acknowledgment');
+const { ACK, createAcknowledgmentDelivery, recordNativeAcknowledgment } = require('../src/acknowledgment');
 const { fetchDiscordChannel, sendDiscordMessage } = require('../src/discord/http-transport');
+const { createReplyDelivery } = require('../src/discord/reply-delivery');
+const { createTransportReceiptDelivery } = require('../src/discord/transport-receipts');
 const {
   RECOVERY_DNS_MARKER_PREFIX,
   caughtError,
   classifyRecoveryFailure,
-  isRetryableFetchBoundary
+  isRetryableFetchBoundary,
+  recoveryFetch
 } = require('../src/discord/recovery-fetch');
 
 const UNREADABLE_LABEL = 'an object whose message getter throws';
@@ -48,6 +51,14 @@ function revokedProxy() {
   revoke();
   return proxy;
 }
+
+// Values whose read throws; the getter is on the first property the code under test reads.
+const unreadable = key => [
+  { label: 'a revoked Proxy', make: revokedProxy },
+  { label: 'a Proxy whose get trap throws', make: () => new Proxy({}, { get() { throw new Error('get trap refused'); } }) },
+  { label: `an object whose ${key} getter throws`,
+    make: () => Object.defineProperty({}, key, { get() { throw new Error(`${key} getter refused`); } }) }
+];
 
 async function until(condition, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
@@ -176,7 +187,8 @@ test('a reply channel lookup rejected with an Error records what it recorded bef
 });
 
 test('a parent channel lookup rejected with any value records the parent unavailable and reports the failure', { timeout: 15_000 }, t =>
-  eachValue(t, [...NON_ERRORS, { label: 'an object whose message is a number', make: () => ({ message: 42 }) }], async (subtest, value) => {
+  eachValue(t, [...NON_ERRORS, { label: 'an object whose message is a number', make: () => ({ message: 42 }) },
+    ...unreadable('recoveryKind')], async (subtest, value) => {
     const f = intakeFixture(subtest);
     rejectLookup(f, '1000', value);
     const result = await f.recover();
@@ -225,9 +237,12 @@ test('a recovery pass that throws a falsy value reports an error', { timeout: 10
   }
 });
 
-for (const { label, value } of [...FALSY, { label: UNREADABLE_LABEL, value: unreadableMessage() }]) {
+for (const { label, value } of [...FALSY, { label: UNREADABLE_LABEL, value: unreadableMessage() },
+  ...unreadable('recoveryKind').map(({ label, make }) => ({ label, value: make() }))]) {
   test(`a startup pass that throws ${label} is handed off and the held message is dispatched after the rerun`, { timeout: 30_000 }, async t => {
     const f = intakeFixture(t);
+    // A pass whose failure is lost waits out this deadline and reports no error, so nothing is handed off.
+    f.gateway.recoveryTimeoutMs = 2000;
     const lines = [];
     f.gateway.logger = line => lines.push(line);
     f.enableDelivery();
@@ -244,6 +259,44 @@ for (const { label, value } of [...FALSY, { label: UNREADABLE_LABEL, value: unre
     assert.ok(handedOff.includes('startup'), lines.join('\n'));
     assert.equal(await until(() => f.dispatched.length > 0, 10_000), true, lines.join('\n'));
     assert.deepEqual(f.dispatched.map(message => message.id), ['101']);
+  });
+}
+
+function holdFirstChannelLookup(f) {
+  const fetch = f.gateway.client.channels.fetch;
+  let reached;
+  let release;
+  const held = { reached: new Promise(resolve => { reached = resolve; }), release: () => release() };
+  const gate = new Promise(resolve => { release = resolve; });
+  let first = true;
+  f.gateway.client.channels.fetch = async id => {
+    if (first) {
+      first = false;
+      reached();
+      await gate;
+    }
+    return fetch(id);
+  };
+  return held;
+}
+
+for (const { label, make } of unreadable('recoveryKind')) {
+  test(`a catch-up queued behind a running pass that throws ${label} rejects so its hand-off runs it again`, { timeout: 15_000 }, async t => {
+    const f = intakeFixture(t);
+    f.gateway.recoveryTimeoutMs = 2000;
+    const held = holdFirstChannelLookup(f);
+    const running = f.gateway.recoverTransport('running', f.gateway.lifecycleEpoch);
+    await held.reached;
+    assert.ok(f.gateway.recoveryPromise);
+    const value = make();
+    const thrown = throwOnceWhenRecovering(f.state, value);
+    const catchUp = rejection(f.gateway.catchUpLiveIntake({ channelId: '1000' }));
+    held.release();
+    const error = await catchUp;
+    assert.equal(thrown.done, true);
+    assert.ok(error instanceof Error);
+    assert.equal(error.cause, value);
+    await running;
   });
 }
 
@@ -357,9 +410,93 @@ test('Discord HTTP requests rejected with any value reject with an Error that ke
     }
   }));
 
+test('a recovery failure whose read throws is classified unavailable and never as a retry marker', t =>
+  eachValue(t, unreadable('recoveryKind'), async (_subtest, value) => {
+    const classified = classifyRecoveryFailure(value);
+    assert.equal(classified.state, 'unavailable');
+    assert.equal(typeof classified.detail, 'string');
+    assert.equal(isRetryableFetchBoundary(READINESS.UNAVAILABLE, classified.detail), false);
+  }));
+
+test('a recovery fetch rejected with a value whose read throws rejects with that value or an Error carrying it', t =>
+  eachValue(t, unreadable('status'), async (_subtest, value) => {
+    // Not through `rejection`: resolving a promise with a Proxy whose get trap throws reads its `then`.
+    let error;
+    try { await recoveryFetch(async () => { throw value; }); } catch (caught) { error = caught; }
+    assert.ok(error === value || (error instanceof Error && error.cause === value));
+    assert.equal(isRetryableFetchBoundary(READINESS.UNAVAILABLE, classifyRecoveryFailure(error).detail), false);
+  }));
+
+function acceptedMessage(t) {
+  const { dir, state } = surfaceFixture();
+  t.after(() => {
+    state.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  state.bind({ channelId: 'channel-codex', guildId: 'guild-1', provider: 'codex', nativeId: CODEX_ID, workspace: dir }, { intakeCutoff: '100' });
+  state.acceptDiscordMessage({ id: '101', guildId: 'guild-1', channelId: 'channel-codex', authorId: 'operator-1', isBot: false, content: 'x' });
+  return state;
+}
+
+function acknowledgedMessage(t) {
+  const state = acceptedMessage(t);
+  state.claimDispatch('101');
+  recordNativeAcknowledgment(state, { provider: 'codex', messageId: '101', nativeId: CODEX_ID, generation: 1 });
+  return state;
+}
+
+function assertAcknowledgmentRetryRecorded(state) {
+  const rows = state.listReceipts().filter(row => row.discord_id === '101' && row.kind === ACK.OUTCOME);
+  assert.equal(rows.length, 1);
+  const outcome = JSON.parse(rows[0].detail);
+  assert.equal(outcome.outcome, 'unknown');
+  assert.equal(outcome.attempt, 1);
+  assert.equal(typeof outcome.error, 'string');
+  assert.ok(Number.isFinite(outcome.retryAt));
+}
+
+test('a transport receipt rejected with a value whose read throws is recorded as unknown', t =>
+  eachValue(t, unreadable('outcome'), async (subtest, value) => {
+    const state = acceptedMessage(subtest);
+    const delivery = createTransportReceiptDelivery({ state, sendTransportReceipt: async () => { throw value; } });
+    await delivery.issueTransportReceipt({ id: '101', channelId: 'channel-codex' });
+    assert.equal(state.getTransportReceipt('101').outcome.outcome, 'unknown');
+  }));
+
+test('an acknowledgment send rejected with a value whose read throws records an unknown outcome to retry', t =>
+  eachValue(t, unreadable('visibility'), async (subtest, value) => {
+    const state = acknowledgedMessage(subtest);
+    await createAcknowledgmentDelivery({ state, send: async () => { throw value; } })('101');
+    assertAcknowledgmentRetryRecorded(state);
+  }));
+
+test('an acknowledgment channel lookup rejected with a value whose read throws records an unknown outcome to retry', t =>
+  eachValue(t, unreadable('status'), async (subtest, value) => {
+    const state = acknowledgedMessage(subtest);
+    const gateway = new DiscordGateway({
+      state,
+      client: { on() {}, off() {}, channels: { fetch: async () => { throw value; } }, async destroy() {} }
+    });
+    await gateway.deliverAcknowledgment('101');
+    await gateway.stop();
+    assertAcknowledgmentRetryRecorded(state);
+  }));
+
+test('a reply send rejected with a value whose read throws records the reply as unknown', { timeout: 15_000 }, t =>
+  eachValue(t, unreadable('message'), async (subtest, value) => {
+    const f = threadFixture(subtest);
+    const stored = await parentReplyReady(f, '101');
+    const deliverReply = createReplyDelivery({ state: f.state, sendReply: async () => { throw value; }, MESSAGE_STATES, classifyReplyError });
+    const result = await deliverReply(stored, { status: stored.state, message: stored });
+    assert.equal(result.message.state, MESSAGE_STATES.REPLY_UNKNOWN);
+    assert.equal(f.state.getMessage('101').state, MESSAGE_STATES.REPLY_UNKNOWN);
+    assert.equal(typeof f.state.getMessage('101').error, 'string');
+  }));
+
 const SOURCE_ROOT = path.join(__dirname, '..');
-// Limits: a caught value handed to another function is not followed into it, and a `?.` read is not flagged, which is
-// safe for undefined and null but not for a getter that throws. Only these entries are read, so not src/cli.js or src/state.js.
+// Limits: a caught value handed to another function, returned or placed in an object is not followed, and a `?.` read is
+// not flagged, which is safe for undefined and null but not for a getter that throws. Only these entries are read, so not
+// src/cli.js or src/state.js.
 const WALKED_SOURCES = ['src/discord.js', 'src/discord', 'src/cli', 'src/state'];
 const DIRECT_CONVERSIONS_ALLOWED = {
   // Read only after `error instanceof Error`.
@@ -367,9 +504,13 @@ const DIRECT_CONVERSIONS_ALLOWED = {
   // Written only when the value carries a 400 to 404 status, so it is an object.
   'src/discord/outbound-delivery.js: error.visibility': 1,
   'src/discord/outbound-delivery.js: error.targetMessageId': 1,
-  // Read only after typeof, `in` and instanceof checks.
-  'src/discord/recovery-fetch.ts: error.status': 1,
-  'src/discord/recovery-fetch.ts: error.message': 1,
+  // Kept only to be rethrown.
+  'src/cli/claude-listeners.js: revokeError = error': 1,
+  'src/cli/command-cleanup.js: cleanupFailure = error': 1,
+  'src/discord/decision.ts: failure = error': 1,
+  // Aliased only after `cause instanceof Error`.
+  "src/discord/board-refresh.ts: error = cause instanceof Error ? cause as BoardTransportError : transportError(caughtError(cause).message, undefined, 'unknown', started)": 2,
+  "src/discord/board-refresh.ts: error = cause instanceof Error ? cause as BoardTransportError : transportError(caughtError(cause).message, undefined, started ? 'unknown' : 'not_sent', started)": 1,
   // Read only after `error instanceof BindingError`.
   'src/state/agent-routing.ts: error.message': 1,
   // Each try below calls only Node, SQLite and this repository's own code, which throw Error objects.
@@ -397,7 +538,7 @@ function sourceFiles(entry) {
 function caughtName(node) {
   if (ts.isCatchClause(node)) {
     const declaration = node.variableDeclaration;
-    return declaration && ts.isIdentifier(declaration.name) ? { name: declaration.name.text, body: node.block } : null;
+    return declaration ? { binding: declaration.name, body: node.block } : null;
   }
   if (!ts.isArrowFunction(node) && !ts.isFunctionExpression(node)) return null;
   const call = node.parent;
@@ -405,7 +546,7 @@ function caughtName(node) {
   const method = call.expression.name.text;
   const rejection = (method === 'catch' && call.arguments[0] === node) || (method === 'then' && call.arguments[1] === node);
   const [parameter] = node.parameters;
-  return rejection && parameter && ts.isIdentifier(parameter.name) ? { name: parameter.name.text, body: node.body } : null;
+  return rejection && parameter ? { binding: parameter.name, body: node.body } : null;
 }
 
 function isWrapper(node) {
@@ -433,6 +574,9 @@ function directConversion(identifier) {
   if (ts.isCallExpression(user) && ts.isIdentifier(user.expression) && user.expression.text === 'String') return user;
   if (ts.isTemplateSpan(user) && user.expression === value) return user.parent;
   if (ts.isBinaryExpression(user) && user.operatorToken.kind === ts.SyntaxKind.PlusToken) return user;
+  // An alias or a destructuring copy hides every later read of the value from this walk.
+  if (ts.isVariableDeclaration(user) && user.initializer === value) return user;
+  if (ts.isBinaryExpression(user) && user.operatorToken.kind === ts.SyntaxKind.EqualsToken && user.right === value) return user;
   return null;
 }
 
@@ -445,10 +589,13 @@ function directConversions(fileName, text) {
     (ts.isCatchClause(node) && node.variableDeclaration?.name.getText(source) === name);
   const visit = node => {
     const handler = caughtName(node);
-    if (handler) {
+    // A destructured parameter reads the caught value before anything in the handler can guard it.
+    if (handler && !ts.isIdentifier(handler.binding)) found.push(`${fileName}: ${handler.binding.getText(source)}`);
+    else if (handler) {
+      const name = handler.binding.text;
       const scan = child => {
-        if (child !== handler.body && shadows(child, handler.name)) return;
-        if (ts.isIdentifier(child) && child.text === handler.name) {
+        if (child !== handler.body && shadows(child, name)) return;
+        if (ts.isIdentifier(child) && child.text === name) {
           const parent = child.parent;
           const isName = (ts.isPropertyAccessExpression(parent) && parent.name === child) ||
             (ts.isPropertyAssignment(parent) && parent.name === child);
@@ -480,14 +627,23 @@ test('the caught-value inventory flags each direct conversion of a caught value'
     "try { a(); } catch (e) { e.outcome = 'x'; }",
     'try { a(); } catch (e) { log(caughtError(e).message); log(e?.code); if (e instanceof Error) throw e; throw e; }',
     'p.catch(e => [1].map(e => e.size));',
-    'try { a(); } catch { b(); }'
+    'try { a(); } catch { b(); }',
+    'try { a(); } catch ({ message }) { log(message); }',
+    'p.catch(({ code }) => log(code));',
+    'try { a(); } catch (e) { const { message } = e; const failure = e; log(failure.message); }',
+    'let saved; try { a(); } catch (e) { saved = e; }'
   ].join('\n');
   assert.deepEqual(countBy(directConversions('probe.js', probe)), countBy([
     'probe.js: e.message',
     'probe.js: `failed: ${e}`',
     'probe.js: String(e?.message || e)',
     "probe.js: 'failed: ' + e",
-    'probe.js: e.outcome'
+    'probe.js: e.outcome',
+    'probe.js: { message }',
+    'probe.js: { code }',
+    'probe.js: { message } = e',
+    'probe.js: failure = e',
+    'probe.js: saved = e'
   ]));
 });
 

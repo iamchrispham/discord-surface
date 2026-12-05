@@ -14,9 +14,14 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object';
 }
 
+// A caught value can be a revoked Proxy or carry a getter that throws; such a read finds nothing.
 export function property(value: unknown, key: string): unknown {
   if ((typeof value !== 'object' || value === null) && typeof value !== 'function') return undefined;
-  return (value as Record<string, unknown>)[key];
+  try {
+    return (value as Record<string, unknown>)[key];
+  } catch {
+    return undefined;
+  }
 }
 
 export function parseReceiptDetail(detail: unknown): unknown {

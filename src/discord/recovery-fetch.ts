@@ -51,10 +51,13 @@ export function caughtError(value: unknown): Error {
 }
 
 export function classifyRecoveryFailure(error: unknown): { state: 'unavailable'; detail: string } {
-  const detail = error instanceof Error ? error.message : nonErrorFailureDetail(error);
-  const recoveryKind = error && typeof error === 'object'
-    ? (error as { recoveryKind?: unknown }).recoveryKind
-    : undefined;
+  let detail = nonErrorFailureDetail(error);
+  let recoveryKind: unknown;
+  // A getter or a revoked Proxy can throw here; a read that throws leaves its default above.
+  try {
+    if (error instanceof Error) detail = error.message;
+    if (error && typeof error === 'object') recoveryKind = (error as { recoveryKind?: unknown }).recoveryKind;
+  } catch {}
   return {
     state: 'unavailable',
     detail: recoveryKind === 'deadline' && !detail.startsWith(RECOVERY_DEADLINE_MARKER_PREFIX)
@@ -180,17 +183,24 @@ export async function recoveryFetch<T>(fetch: () => Promise<T>): Promise<T> {
   try {
     return await fetch();
   } catch (error) {
+    throw recoveryFetchFailure(error);
+  }
+}
+
+// A getter or a revoked Proxy can throw on these reads; such a value is wrapped, because every caller reads it next.
+function recoveryFetchFailure(error: unknown): unknown {
+  try {
     if (!hasRecoveryControlMetadata(error) && error && typeof error === 'object' && 'status' in error && error.status === 503) {
-      throw new Error(`${RETRYABLE_FETCH_PREFIX}${error instanceof Error ? error.message : 'Service Unavailable'}`, { cause: error });
+      return new Error(`${RETRYABLE_FETCH_PREFIX}${error instanceof Error ? error.message : 'Service Unavailable'}`, { cause: error });
     }
     const dnsCause = supportedDnsCause(error);
-    if (dnsCause) {
-      const detail = typeof dnsCause.message === 'string' && dnsCause.message
-        ? dnsCause.message
-        : `${dnsCause.syscall} ${dnsCause.code} ${dnsCause.hostname}`;
-      throw new Error(`${RECOVERY_DNS_MARKER_PREFIX}${detail}`, { cause: error });
-    }
-    throw error;
+    if (!dnsCause) return error;
+    const detail = typeof dnsCause.message === 'string' && dnsCause.message
+      ? dnsCause.message
+      : `${dnsCause.syscall} ${dnsCause.code} ${dnsCause.hostname}`;
+    return new Error(`${RECOVERY_DNS_MARKER_PREFIX}${detail}`, { cause: error });
+  } catch {
+    return new Error(nonErrorFailureDetail(error), { cause: error });
   }
 }
 
