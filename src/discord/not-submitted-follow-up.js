@@ -1,11 +1,14 @@
 'use strict';
 
-const { MESSAGE_STATES } = require('../state');
+const { MESSAGE_STATES, PROVIDERS } = require('../state');
 const { HANDOFF_NOT_RUN } = require('./recovery-handoff');
 const { caughtError } = require('./recovery-fetch');
 const { classifyTransportReceiptError } = require('./transport-receipts');
 
 const NOTICE_REASON_LIMIT = 300;
+// Only these providers' failures get the notice and the timer. A provider is added once both texts are true for it: a
+// Claude session that is not listening is demoted and waits for its listener, which neither text says.
+const FOLLOW_UP_PROVIDERS = Object.freeze([PROVIDERS.CODEX]);
 
 function reasonText(error) {
   try {
@@ -15,11 +18,11 @@ function reasonText(error) {
   }
 }
 
-// Copy that stays true after a later delivery and names no cause beyond the error itself.
+// Copy that stays true however the later attempts end and names no cause beyond the error itself.
 function notSubmittedNoticeText(error, retrying) {
   const reason = reasonText(error);
   return retrying
-    ? `A delivery attempt for this message got no answer: ${reason}. The Gateway will try again on its own.`
+    ? `A delivery attempt for this message got no answer: ${reason}. The Gateway will retry it on its own, and a refused retry waits for a restart or reconnect.`
     : `A delivery attempt for this message did not go through: ${reason}. It will be tried again when the Gateway restarts or its connection recovers.`;
 }
 
@@ -62,7 +65,8 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
   }
 
   function noteNotSubmitted(message, outcome) {
-    if (stopping() || state.getMessage(message.id)?.state !== MESSAGE_STATES.ACCEPTED) return;
+    const held = state.getMessage(message.id);
+    if (stopping() || held?.state !== MESSAGE_STATES.ACCEPTED || !FOLLOW_UP_PROVIDERS.includes(held.provider)) return;
     sendNotice(message, outcome);
     if (outcome.noAnswer === true) {
       recoveryHandoff.retry(`not-submitted ${message.id}`, () => retryHeld(message.id), outcome.error);
