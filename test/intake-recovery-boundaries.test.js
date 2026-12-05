@@ -13,6 +13,7 @@ const { recoverThread } = require('../src/discord/thread-enrollment');
 const { waitForRecoveryOperation } = require('../src/discord');
 const { CASES, operatorMessage } = require('./helpers/intake-recovery-scenarios');
 const { waitForCondition } = require('./surface-fixtures');
+const { expireWhenBlocked, useTestClock } = require('./helpers/recovery-test-clock');
 
 const LEGACY_TIMEOUT_DETAIL = 'ordinary-bind recovery exceeded 30000ms';
 const LEGACY_THREAD_TIMEOUT_DETAIL = 'Discord recovery deadline exceeded';
@@ -189,18 +190,23 @@ test(`${label}: reconnect deadline preserves ${empty ? 'an empty' : 'a'} ready w
 
 for (const adopted of [true, false]) {
   test(`R5: ${adopted ? 'adopted' : 'pre-adoption'} child deadline after fetch attempt is retryable`, CASES, async t => {
+    useTestClock(t);
     const f = fixture(t, { adoptThread: adopted });
     const message = operatorMessage(f, '101', '2000');
     f.history.set('2000', [f.message('101', '2000')]);
     if (adopted) assert.equal(f.state.acceptDiscordMessage(message).accepted, true);
 
     const originalFetch = f.gateway.client.channels.fetch;
-    f.gateway.client.channels.fetch = id => id === '2000'
-      ? new Promise(() => {})
-      : originalFetch.call(f.gateway.client.channels, id);
+    let enter;
+    const entered = new Promise(resolve => { enter = resolve; });
+    f.gateway.client.channels.fetch = id => {
+      if (id !== '2000') return originalFetch.call(f.gateway.client.channels, id);
+      enter();
+      return new Promise(() => {});
+    };
     try {
-      const first = await recoverThread(f.gateway, f.boundary('2000'), new AbortController().signal,
-        f.gateway.lifecycleEpoch, waitForRecoveryOperation, false, Date.now() + 50);
+      const first = await expireWhenBlocked(t, entered, recoverThread(f.gateway, f.boundary('2000'), new AbortController().signal,
+        f.gateway.lifecycleEpoch, waitForRecoveryOperation, false, Date.now() + 50), 50);
       assert.equal(first, false);
     } finally {
       f.gateway.client.channels.fetch = originalFetch;

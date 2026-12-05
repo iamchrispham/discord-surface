@@ -5,30 +5,36 @@ const { createSurfaceConsumer, DiscordGateway } = require('../src/discord');
 const { conductorMarker } = require('../src/cli');
 const { conductorMarkerMatches } = require('../src/topic');
 const { CODEX_ID, SUCCESSOR_ID, fixture, discordMessage, historyPermissions, providers } = require('./surface-fixtures');
+const { useTestClock } = require('./helpers/recovery-test-clock');
 const TOPIC_UNRESOLVED = error => error instanceof UnresolvedWorkError && /topic publication custody is unresolved/.test(error.message);
 
-test('simulated: pending recovery channel fetch is bounded and stop settles without losing custody', async () => {
+test('simulated: pending recovery channel fetch is bounded and stop settles without losing custody', { timeout: 5000 }, async t => {
+  useTestClock(t);
   const { dir, state } = fixture();
   state.bind({ channelId: 'channel-codex', guildId: 'guild-1', provider: 'codex', nativeId: CODEX_ID, workspace: dir }, { intakeCutoff: '100' });
   await createSurfaceConsumer({ state, providers: {}, sendReply: async () => ({ id: 'unused' }) })
     .intakeMessage(discordMessage({ id: '101', channelId: 'channel-codex' }), true);
   let release;
   const blocked = new Promise(resolve => { release = resolve; });
+  let enter;
+  const entered = new Promise(resolve => { enter = resolve; });
   const client = {
     on() {},
     off() {},
-    channels: { fetch: async () => blocked },
+    channels: { fetch: async () => { enter(); return blocked; } },
     async destroy() {}
   };
   const gateway = new DiscordGateway({ state, client, recoveryOptions: { timeoutMs: 1000 } });
   gateway.ready = true;
   let recoverySettled = false;
   const recovery = gateway.reconcilePending(new Date(Date.now() + 1).toISOString()).finally(() => { recoverySettled = true; });
-  await new Promise(resolve => setTimeout(resolve, 1100));
+  await entered;
+  t.mock.timers.tick(1000);
+  await new Promise(resolve => setImmediate(resolve));
   assert.equal(recoverySettled, true);
   let stopSettled = false;
   const stop = gateway.stop().finally(() => { stopSettled = true; });
-  await new Promise(resolve => setTimeout(resolve, 50));
+  await new Promise(resolve => setImmediate(resolve));
   assert.equal(stopSettled, true);
   release(null);
   await Promise.all([recovery, stop]);
@@ -229,7 +235,8 @@ test('simulated: old topic rate limits are irrelevant to static recovery', async
       assert.equal(rest.options.rejectOnRateLimit({ method: 'PATCH', route: '/channels/:id' }), true);
       throw makeError();
     } };
-    const channel = { id: channelId, topic: marker, client: { rest }, permissionsFor: () => historyPermissions() };
+    // Without messages.fetch the acknowledgment reaction fails and the reply waits out its whole retry schedule.
+    const channel = { id: channelId, topic: marker, client: { rest }, permissionsFor: () => historyPermissions(), messages: { fetch: async () => ({ react: async () => {} }) } };
     const client = { user: { id: 'bot-1' }, on() {}, off() {}, channels: { fetch: async () => channel }, async destroy() {} };
     let dispatches = 0;
     const gateway = new DiscordGateway({
@@ -256,7 +263,9 @@ test('simulated: old topic rate limits are irrelevant to static recovery', async
   }
 });
 
-test('simulated: uncooperative legacy topic clients are never called during recovery', async () => {
+test('simulated: uncooperative legacy topic clients are never called during recovery', { timeout: 5000 }, async t => {
+  // On a frozen clock the recovery settles only if it never waits out its deadline.
+  useTestClock(t);
   const { dir, state } = fixture();
   const channelId = 'topic-deadline';
   state.bind({ channelId, guildId: 'guild-1', provider: 'codex', nativeId: CODEX_ID, workspace: dir, conductorId: 'topic-deadline-conductor', repoKey: 'repo:alpha' }, { intakeCutoff: '100' });
@@ -278,9 +287,7 @@ test('simulated: uncooperative legacy topic clients are never called during reco
   };
   const client = { user: { id: 'bot-1' }, on() {}, off() {}, channels: { fetch: async () => channel }, async destroy() {} };
   const gateway = new DiscordGateway({ state, client, recoveryOptions: { timeoutMs: 1000 }, fetchHistory: async () => [] });
-  const started = Date.now();
   const result = await gateway.recoverTransport('restart');
-  assert.ok(Date.now() - started < 1400);
   assert.equal(result.ready, true);
   assert.equal(result.state, 'ready');
   assert.equal(topicCalls, 0);
