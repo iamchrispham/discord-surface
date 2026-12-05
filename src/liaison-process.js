@@ -83,7 +83,7 @@ function killGroup(child, signal) {
   try { child.kill(signal); } catch {}
 }
 
-// A timer left pending after the exit wins holds the process open until it fires.
+// Cleared, not just unreferenced: a pending timer holds the process open, and an unreferenced one still outlives the wait.
 async function waitForExit(waiter, ms) {
   let timer;
   try {

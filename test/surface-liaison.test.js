@@ -6,7 +6,7 @@ const { spawn, spawnSync } = require('node:child_process');
 const { MESSAGE_STATES } = require('../src/state');
 const { deriveLiaisonFacts, rawReceiptFor, runLiaisonDraft, validateLiaisonSelection } = require('../src/liaison');
 const { CLI_PATH, fixture, waitForFile, waitForProcessGone, liaisonChild, liaisonReceiptFixture, waitForChild } = require('./surface-fixtures');
-const { CHILD_KILL_MS } = require('./child-process-limits');
+const { CHILD_SELF_EXIT_MS, CHILD_KILL_MS, CHILD_TEST_TIMEOUT_MS } = require('./child-process-limits');
 
 // A kill that lands ends the child by a signal. One that misses leaves the child to exit on its own deadline with a code.
 function assertKilled({ code, signal }) {
@@ -143,22 +143,24 @@ test('simulated: liaison cancellation kills child process and does not touch nat
   state.close();
 });
 
-test('simulated: public liaison SIGTERM aborts the child group before closing state', async () => {
+test('simulated: public liaison SIGTERM aborts the child group before closing state', { timeout: CHILD_TEST_TIMEOUT_MS }, async () => {
   const { state, dir } = liaisonReceiptFixture();
   state.close();
   const preloadPath = path.join(dir, 'liaison-spawn-preload.cjs');
   const childPidPath = path.join(dir, 'liaison-public-child.pid');
   const childSelfExitPath = path.join(dir, 'liaison-public-child.self-exit');
+  // The child publishes its pid only once it ignores SIGTERM, so the cancel cannot end it before the SIGKILL is needed.
+  const childScript = [
+    `setTimeout(() => { require('node:fs').writeFileSync(process.env.DISCORD_SURFACE_TEST_CHILD_SELF_EXIT, ''); process.exit(124); }, ${CHILD_SELF_EXIT_MS});`,
+    "process.on('SIGTERM', () => {});",
+    `require(${JSON.stringify(path.join(__dirname, 'fixture-publication.js'))}).publishFixtureFile(process.env.DISCORD_SURFACE_TEST_CHILD_PID, String(process.pid));`,
+    'process.stdin.resume();',
+    'setInterval(() => {}, 1000);'
+  ].join(' ');
   fs.writeFileSync(preloadPath, `
-const fs = require('node:fs');
-const { publishFixtureFile } = require(${JSON.stringify(path.join(__dirname, 'fixture-publication.js'))});
 const childProcess = require('node:child_process');
 const originalSpawn = childProcess.spawn;
-childProcess.spawn = (_command, _args, options) => {
-  const child = originalSpawn(process.execPath, ['-e', "process.stdin.resume(); process.on('SIGTERM', () => {}); setInterval(() => {}, 1000); setTimeout(() => { require('node:fs').writeFileSync(process.env.DISCORD_SURFACE_TEST_CHILD_SELF_EXIT, ''); process.exit(124); }, 7000);"], options);
-  publishFixtureFile(process.env.DISCORD_SURFACE_TEST_CHILD_PID, String(child.pid));
-  return child;
-};
+childProcess.spawn = (_command, _args, options) => originalSpawn(process.execPath, ['-e', ${JSON.stringify(childScript)}], options);
 `, { mode: 0o600 });
   const cli = spawn(process.execPath, [CLI_PATH, 'liaison', 'draft', '--state-dir', dir, '--receipt-id', '101'], {
     env: {
