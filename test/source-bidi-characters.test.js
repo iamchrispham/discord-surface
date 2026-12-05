@@ -73,7 +73,7 @@ function decodeWide(bytes, encoding) {
   }
 }
 
-// Latin-script wide text has a NUL in every other byte, and other scripts give bytes from 0x80 up that almost never form valid UTF-8.
+// Latin-script wide text has a NUL in every other byte. Wide text with few NULs that is also valid UTF-8, such as some CJK, is read as UTF-8 and its characters go unseen (#530).
 function looksWide(bytes) {
   return [0, 1].some(parity => {
     let nul = 0;
@@ -82,11 +82,16 @@ function looksWide(bytes) {
   });
 }
 
-function textOf(bytes, encoding) {
-  if (encoding) return decodeWide(bytes, encoding) ?? { refusal: `is not valid ${encoding}, which its working-tree-encoding attribute names, so the scan cannot see its characters: save it as ${encoding}` };
+function textsOf(bytes, encoding) {
+  if (encoding) {
+    const wide = decodeWide(bytes, encoding);
+    if (wide === undefined) return { refusal: `is not valid ${encoding}, which its working-tree-encoding attribute names, so the scan cannot see its characters: save it as ${encoding}` };
+    // An attribute added without a checkout leaves the disk copy in UTF-8, so valid UTF-8 bytes are read that way too.
+    return isUtf8(bytes) ? [wide, bytes.toString('utf8')] : [wide];
+  }
   if (!isUtf8(bytes)) return { refusal: NOT_UTF8 };
   if (looksWide(bytes)) return { refusal: NO_BOM };
-  return bytes.toString('utf8');
+  return [bytes.toString('utf8')];
 }
 
 function joinCopies(staged, disk, twins) {
@@ -108,13 +113,17 @@ function rawBidiLines(root, runGit = (args, input) => scanGit(root, args, input)
   const labelExtensions = new Map();
   const read = (copy, label, extension, bytes, encoding, twins) => {
     const note = line => { if (twins) copy.twins.set(line, twins); return line; };
-    const text = textOf(bytes, encoding);
-    if (typeof text !== 'string') { copy.refused.push(note(`${label}\0${text.refusal}`)); labelExtensions.set(label, extension); return; }
+    const texts = textsOf(bytes, encoding);
+    if (!Array.isArray(texts)) { copy.refused.push(note(`${label}\0${texts.refusal}`)); labelExtensions.set(label, extension); return; }
     textExtensions.add(extension);
-    text.split('\n').forEach((line, index) => {
-      const characters = line.match(BIDI_CONTROL);
-      if (characters) copy.hits.push(note(`${label}:${index + 1} ${codePoints(characters)}`));
-    });
+    const hits = new Set();
+    for (const text of texts) {
+      text.split('\n').forEach((line, index) => {
+        const characters = line.match(BIDI_CONTROL);
+        if (characters) hits.add(`${label}:${index + 1} ${codePoints(characters)}`);
+      });
+    }
+    for (const hit of hits) copy.hits.push(note(hit));
   };
   const paths = new Map();
   const requests = [];
@@ -283,6 +292,17 @@ test('a file whose working-tree-encoding is UTF-16 or UTF-32 has its disk copy r
   assert.throws(() => rawBidiLines(root), {
     actual: ['le.ts', 'le32.ts'].map(name => `${name} (on disk only) is not valid ${encodings[name]}, which its working-tree-encoding attribute names, so the scan cannot see its characters: save it as ${encodings[name]}`)
   });
+});
+
+test('a disk copy still in UTF-8 after a working-tree-encoding attribute is added is also read as UTF-8', t => {
+  const root = trackedFixture(t, { 'README.md': '# Title\n', 'a.ts': 'const ab = 1;\n' });
+  // A branch switch that keeps the blob leaves the file unconverted, so the attribute names an encoding the disk copy is not in.
+  fs.writeFileSync(path.join(root, '.gitattributes'), 'a.ts working-tree-encoding=UTF-16LE\n');
+  git(root, ['add', '.gitattributes']);
+  const edited = Buffer.from(`const ab = '${OVERRIDE}';\n`);
+  assert.equal(edited.length, 18);
+  fs.writeFileSync(path.join(root, 'a.ts'), edited);
+  assert.deepEqual(rawBidiLines(root), ['a.ts:1 U+202E (on disk only)']);
 });
 
 test('a tracked name that holds a control character fails the check', t => {
