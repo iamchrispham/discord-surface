@@ -4,8 +4,10 @@ const { fixture } = require('../helpers/intake-recovery-fixture');
 const { recoverThread } = require('../../src/discord/thread-enrollment');
 const { waitForRecoveryOperation } = require('../../src/discord');
 const { settleRecovery } = require('./settle-recovery');
+const { useTestClock } = require('../helpers/recovery-test-clock');
 
 test('deadline retry waits for an unvisited ready route to finish', { timeout: 4000 }, async t => {
+  useTestClock(t);
   const f = fixture(t);
   f.state.bind({ channelId: '3000', guildId: 'guild', provider: 'codex',
     nativeId: '33333333-3333-4333-8333-333333333333', workspace: f.state.getBinding('1000').workspace }, { intakeCutoff: '100' });
@@ -17,7 +19,7 @@ test('deadline retry waits for an unvisited ready route to finish', { timeout: 4
   const originalFetchHistory = f.gateway.fetchHistory.bind(f.gateway);
   f.gateway.fetchHistory = async (channel, options) => {
     const delay = channel.id === '1000' ? 80 : channel.id === '3000' ? 400 : 0;
-    if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+    if (delay) t.mock.timers.tick(delay);
     return originalFetchHistory(channel, options);
   };
 

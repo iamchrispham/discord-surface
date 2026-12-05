@@ -13,6 +13,7 @@ const { operatorMessage } = require('./helpers/intake-recovery-scenarios');
 const { enrollPublicThread, recoverThread } = require('../src/discord/thread-enrollment');
 const { waitForRecoveryOperation } = require('../src/discord');
 const { retryPendingBoundaryDetail, RECOVERY_RETRY_PENDING_PREFIX } = require('../src/discord/recovery-fetch');
+const { expireWhenBlocked, useTestClock } = require('./helpers/recovery-test-clock');
 
 const PARENT_NATIVE = '11111111-1111-1111-1111-111111111111';
 const SECOND_NATIVE = '33333333-3333-3333-3333-333333333333';
@@ -22,20 +23,27 @@ function blockThatNeverResolves(f, gatewayProp, channelId) {
   const owner = gatewayProp === 'fetchHistory' ? f.gateway : f.gateway.client.channels;
   const name = gatewayProp === 'fetchHistory' ? 'fetchHistory' : 'fetch';
   const original = owner[name];
+  let enter;
+  const entered = new Promise(resolve => { enter = resolve; });
   owner[name] = function (first, ...rest) {
     const id = typeof first === 'string' ? first : first?.id;
-    if (id === channelId) return new Promise(() => {});
+    if (id === channelId) {
+      enter();
+      return new Promise(() => {});
+    }
     return original.call(this, first, ...rest);
   };
   let restored = false;
-  return () => {
+  const restore = () => {
     if (restored) return;
     restored = true;
     owner[name] = original;
   };
+  return { entered, restore };
 }
 
 test('F15a parent retry with no historical bound must not adopt newest history as cutoff', { timeout: 8000 }, async t => {
+  useTestClock(t);
   const f = fixture(t);
   f.state.bind({ channelId: '3000', guildId: 'guild', provider: 'codex', nativeId: SECOND_NATIVE, workspace: f.secret }, { intakeCutoff: '100' });
   f.channels.set('3000', { ...f.channels.get('1000'), id: '3000' });
@@ -46,13 +54,13 @@ test('F15a parent retry with no historical bound must not adopt newest history a
   const admitted = f.state.acceptDiscordMessage(operatorMessage(f, '101', '3000'), { ready: false });
   assert.equal(admitted.accepted, true, 'history-only A must enter custody before recovery');
 
-  const restore = blockThatNeverResolves(f, 'fetchHistory', '3000');
+  const block = blockThatNeverResolves(f, 'fetchHistory', '3000');
   let r1;
   try {
-    r1 = await f.gateway.recoverInbound(new AbortController().signal, 'restart',
-      f.gateway.lifecycleEpoch, new Set(['3000']), Date.now() + 50);
+    r1 = await expireWhenBlocked(t, block.entered, f.gateway.recoverInbound(new AbortController().signal, 'restart',
+      f.gateway.lifecycleEpoch, new Set(['3000']), Date.now() + 50), 50);
   } finally {
-    restore();
+    block.restore();
   }
 
   // First pass: the no-bound parent is held with no coverage rather than adopting.
@@ -98,18 +106,19 @@ test('F15a parent retry with no historical bound must not adopt newest history a
 });
 
 test('F15b child pre-adoption retry must not adopt via newest history as a fresh cutoff', { timeout: 8000 }, async t => {
+  useTestClock(t);
   const f = fixture(t, { adoptThread: false });
   // Named historical/unknown-coverage scenario: clear the enrollment's covered cursor
   // so this exercises the pre-cutoff legacy child shape rather than a qualified one.
   f.state.db.prepare('UPDATE thread_enrollments SET recovered_through_id=NULL WHERE thread_id=?').run('2000');
 
-  const restore = blockThatNeverResolves(f, 'channels.fetch', '2000');
+  const block = blockThatNeverResolves(f, 'channels.fetch', '2000');
   let first;
   try {
-    first = await recoverThread(f.gateway, f.boundary('2000'), new AbortController().signal,
-      f.gateway.lifecycleEpoch, waitForRecoveryOperation, false, Date.now() + 50);
+    first = await expireWhenBlocked(t, block.entered, recoverThread(f.gateway, f.boundary('2000'), new AbortController().signal,
+      f.gateway.lifecycleEpoch, waitForRecoveryOperation, false, Date.now() + 50), 50);
   } finally {
-    restore();
+    block.restore();
   }
 
   // First pass: pre-adoption child is still unenrolled/unadopted.
@@ -146,15 +155,16 @@ test('F15b child pre-adoption retry must not adopt via newest history as a fresh
 });
 
 test('C1 parent qualified cursor keeps coverage and admits history-only B', { timeout: 8000 }, async t => {
+  useTestClock(t);
   const f = fixture(t);
 
-  const restore = blockThatNeverResolves(f, 'fetchHistory', '1000');
+  const block = blockThatNeverResolves(f, 'fetchHistory', '1000');
   let r1;
   try {
-    r1 = await f.gateway.recoverInbound(new AbortController().signal, 'restart',
-      f.gateway.lifecycleEpoch, new Set(['1000']), Date.now() + 50);
+    r1 = await expireWhenBlocked(t, block.entered, f.gateway.recoverInbound(new AbortController().signal, 'restart',
+      f.gateway.lifecycleEpoch, new Set(['1000']), Date.now() + 50), 50);
   } finally {
-    restore();
+    block.restore();
   }
 
   assert.equal(r1.ready, false, JSON.stringify(r1));
@@ -179,16 +189,17 @@ test('C1 parent qualified cursor keeps coverage and admits history-only B', { ti
 });
 
 test('C2 adopted child preserves enrollment and admits history-only B', { timeout: 8000 }, async t => {
+  useTestClock(t);
   const f = fixture(t);
   const before = f.boundary('2000');
 
-  const restore = blockThatNeverResolves(f, 'channels.fetch', '2000');
+  const block = blockThatNeverResolves(f, 'channels.fetch', '2000');
   let first;
   try {
-    first = await recoverThread(f.gateway, f.boundary('2000'), new AbortController().signal,
-      f.gateway.lifecycleEpoch, waitForRecoveryOperation, false, Date.now() + 50);
+    first = await expireWhenBlocked(t, block.entered, recoverThread(f.gateway, f.boundary('2000'), new AbortController().signal,
+      f.gateway.lifecycleEpoch, waitForRecoveryOperation, false, Date.now() + 50), 50);
   } finally {
-    restore();
+    block.restore();
   }
 
   assert.equal(first, false);
@@ -229,6 +240,7 @@ function http503NoCursorParent(f) {
 }
 
 test('C3 parent HTTP503 retry with absent cursor stays held and keeps custody', { timeout: 8000 }, async t => {
+  useTestClock(t);
   const f = http503NoCursorParent(fixture(t));
   f.fail({ id: '3000', kind: 'channel', status: 503 });
   const first = await f.gateway.recoverInbound(new AbortController().signal, 'restart',
@@ -256,6 +268,7 @@ test('C3 parent HTTP503 retry with absent cursor stays held and keeps custody', 
 });
 
 test('C4 parent interrupted-retry-pending with absent cursor stays held', { timeout: 8000 }, async t => {
+  useTestClock(t);
   const f = http503NoCursorParent(fixture(t));
   // First pass leaves a retryable HTTP503 boundary with no cursor.
   f.fail({ id: '3000', kind: 'channel', status: 503 });
@@ -279,6 +292,7 @@ test('C4 parent interrupted-retry-pending with absent cursor stays held', { time
 });
 
 test('C5 parent genuinely fresh first adoption still installs its baseline', { timeout: 8000 }, async t => {
+  useTestClock(t);
   const f = fixture(t); const base = f.state.getBinding('1000');
   f.state.bind({ channelId: '4000', guildId: 'guild', provider: 'codex', nativeId: '55555555-5555-4555-8555-555555555555', workspace: base.workspace }, { intakeCutoff: '100' });
   f.channels.set('4000', { ...f.channels.get('1000'), id: '4000' });
@@ -294,6 +308,7 @@ test('C5 parent genuinely fresh first adoption still installs its baseline', { t
 });
 
 test('C6 child genuinely fresh first adoption still installs its baseline', { timeout: 8000 }, async t => {
+  useTestClock(t);
   const f = fixture(t, { adoptThread: false });
   // Genuinely fresh child: enrollment commits its own qualified cutoff with the
   // active row, then the first recovery installs the observed baseline on top.
@@ -317,13 +332,14 @@ test('C6 child genuinely fresh first adoption still installs its baseline', { ti
 });
 
 test('C7 covered-cursor parent retry still recovers history-only B on page two', { timeout: 8000 }, async t => {
+  useTestClock(t);
   const f = fixture(t);
-  const restore = blockThatNeverResolves(f, 'fetchHistory', '1000');
+  const block = blockThatNeverResolves(f, 'fetchHistory', '1000');
   try {
-    await f.gateway.recoverInbound(new AbortController().signal, 'restart',
-      f.gateway.lifecycleEpoch, new Set(['1000']), Date.now() + 50);
+    await expireWhenBlocked(t, block.entered, f.gateway.recoverInbound(new AbortController().signal, 'restart',
+      f.gateway.lifecycleEpoch, new Set(['1000']), Date.now() + 50), 50);
   } finally {
-    restore();
+    block.restore();
   }
   assert.equal(f.cursor('1000'), '100');
   // pageLimit is 1, so 103 is only reachable on page two.
@@ -338,6 +354,7 @@ test('C7 covered-cursor parent retry still recovers history-only B on page two',
 });
 
 test('C8 known-empty completed adoption still installs its baseline', { timeout: 8000 }, async t => {
+  useTestClock(t);
   const f = fixture(t); const base = f.state.getBinding('1000');
   f.state.bind({ channelId: '5000', guildId: 'guild', provider: 'codex', nativeId: '66666666-6666-4666-8666-666666666666', workspace: base.workspace }, { intakeCutoff: '100' });
   f.channels.set('5000', { ...f.channels.get('1000'), id: '5000' });
@@ -355,6 +372,7 @@ test('C8 known-empty completed adoption still installs its baseline', { timeout:
 });
 
 test('C9 child interrupted-retry-pending with absent cursor stays held', { timeout: 8000 }, async t => {
+  useTestClock(t);
   const f = fixture(t, { adoptThread: false });
   // Named historical/unknown-coverage scenario: the legacy child carries no covered
   // cursor, so the interrupted retry cannot install one.
@@ -375,16 +393,17 @@ test('C9 child interrupted-retry-pending with absent cursor stays held', { timeo
 });
 
 test('C10 child HTTP503 retry with absent cursor stays held', { timeout: 8000 }, async t => {
+  useTestClock(t);
   const f = fixture(t, { adoptThread: false });
   // Named historical/unknown-coverage scenario: no covered cursor on the child row.
   f.state.db.prepare('UPDATE thread_enrollments SET recovered_through_id=NULL WHERE thread_id=?').run('2000');
-  const restore = blockThatNeverResolves(f, 'channels.fetch', '2000');
+  const block = blockThatNeverResolves(f, 'channels.fetch', '2000');
   let first;
   try {
-    first = await recoverThread(f.gateway, f.boundary('2000'), new AbortController().signal,
-      f.gateway.lifecycleEpoch, waitForRecoveryOperation, false, Date.now() + 50);
+    first = await expireWhenBlocked(t, block.entered, recoverThread(f.gateway, f.boundary('2000'), new AbortController().signal,
+      f.gateway.lifecycleEpoch, waitForRecoveryOperation, false, Date.now() + 50), 50);
   } finally {
-    restore();
+    block.restore();
   }
   assert.equal(first, false);
   const held = f.boundary('2000');

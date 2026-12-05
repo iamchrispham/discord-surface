@@ -21,8 +21,10 @@ const {
   encodeLegacyParentResult,
   waitForCondition
 } = require('./agent-attachment-fixture');
+const { useTestClock } = require('./helpers/recovery-test-clock');
 
-test('child history attachment recovery honors cancellation while fetching fresh custody', async t => {
+test('child history attachment recovery honors cancellation while fetching fresh custody', { timeout: 10000 }, async t => {
+  useTestClock(t);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-attachment-child-history-cancel-'));
   const state = new SurfaceState(path.join(dir, 'surface.sqlite'));
   let gateway;
