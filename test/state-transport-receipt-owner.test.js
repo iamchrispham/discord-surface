@@ -9,10 +9,12 @@ const { assertRefusesNullish } = require('./helpers/type-error-cause.cjs');
 const STATE_PATH = require.resolve('../src/state.js');
 const OWNER_PATH = path.join(path.dirname(STATE_PATH), 'state', 'transport-receipts.js');
 
-const METHODS = ['getTransportReceipt', 'beginTransportReceipt', 'authorizeTransportReceipt', 'recordTransportReceiptOutcome'];
+const METHODS = ['getTransportReceipt', 'beginTransportReceipt', 'authorizeTransportReceipt', 'recordTransportReceiptOutcome',
+  'beginNotSubmittedNotice', 'recordNotSubmittedNoticeOutcome', 'listHeldNotSubmitted'];
 const DEPENDENCIES = [
   'assertText', 'BindingError', 'MESSAGE_STATES', 'INTERACTION_TRANSPORT', 'READINESS', 'bindingMatchesExpected',
-  'parseJson', 'TRANSPORT_RECEIPT_ATTEMPT', 'TRANSPORT_RECEIPT_OUTCOME', 'TRANSPORT_RECEIPT_OUTCOMES', 'discordNonce'
+  'parseJson', 'TRANSPORT_RECEIPT_ATTEMPT', 'TRANSPORT_RECEIPT_OUTCOME', 'TRANSPORT_RECEIPT_OUTCOMES', 'NOT_SUBMITTED_NOTICE_RECEIPTS',
+  'discordNonce'
 ];
 const OWNER_STATES = ['preloaded', 'absent'];
 
@@ -159,6 +161,23 @@ test('recordTransportReceiptOutcome', () => {
       receiver.recordTransportReceiptOutcome(messageId, outcome, detail);
       assertOnlyCall(calls, 'recordTransportReceiptOutcome', receiver, [messageId, outcome, detail]);
       assert.deepEqual(detail, { note: 'detail' });
+    });
+  }
+});
+
+test('not-submitted notice and held reads', () => {
+  for (const ownerState of OWNER_STATES) {
+    withSentinelOwner(ownerState, ({ calls, returns, receiver }) => {
+      const messageId = 'message-id';
+      const detail = { retrying: true };
+      assert.equal(receiver.beginNotSubmittedNotice(messageId, detail), returns.beginNotSubmittedNotice);
+      assertOnlyCall(calls, 'beginNotSubmittedNotice', receiver, [messageId, detail]);
+      calls.length = 0;
+      assert.equal(receiver.recordNotSubmittedNoticeOutcome(messageId, 'sent', detail), returns.recordNotSubmittedNoticeOutcome);
+      assertOnlyCall(calls, 'recordNotSubmittedNoticeOutcome', receiver, [messageId, 'sent', detail]);
+      calls.length = 0;
+      assert.equal(receiver.listHeldNotSubmitted(), returns.listHeldNotSubmitted);
+      assertOnlyCall(calls, 'listHeldNotSubmitted', receiver, []);
     });
   }
 });

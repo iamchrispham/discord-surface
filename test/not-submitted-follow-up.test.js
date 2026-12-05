@@ -55,6 +55,21 @@ async function advanceMinutes(t, minutes) {
   }
 }
 
+function appServerPids(home) {
+  const logPath = path.join(home, 'fake-codex.jsonl');
+  if (!fs.existsSync(logPath)) return [];
+  return fs.readFileSync(logPath, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line).pid).filter(Boolean);
+}
+
+function running(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code !== 'ESRCH';
+  }
+}
+
 function submittedOrder(state) {
   return state.listReceiptsOfKind('submitted').map(row => row.discord_id);
 }
@@ -106,6 +121,11 @@ function harness(t, { run = null, realCodex = false } = {}) {
     return gateway;
   };
   t.after(async () => {
+    // A child that closes later clears its kill timer on the next test's mocked clock, removing an unrelated timer there.
+    if (realCodex) {
+      await until(() => !appServerPids(home).some(running), 'the app servers to exit', 20_000);
+      await pause(50);
+    }
     t.mock.timers.reset();
     for (const gateway of gateways) await gateway.stop().catch(() => {});
     for (const opened of states) { try { opened.close(); } catch {} }
@@ -178,6 +198,8 @@ test('one notice per message across repeated failures and a restart', async t =>
   await h.gateway.stop();
   const restarted = h.makeGateway(h.reopen());
   await restarted.reconcilePending(new Date(Date.now() + 1000).toISOString());
+  // The pass returns at its dispatch outcome; a real clock cannot fire the next one second gap before its work settles.
+  await restarted.consumer.waitForNativeWork();
   const afterRestart = h.calls.length;
   await advanceUntil(t, () => h.calls.length >= afterRestart + 2, 'timed retries after the restart');
   await pause(20);
@@ -208,6 +230,37 @@ test('a refusal gets the refusal notice and no timed retry', async t => {
   await advanceMinutes(t, 10);
   assert.equal(h.calls.length, 1);
   assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.ACCEPTED);
+});
+
+test('a recovery pass posts the notice for a stored message through the bot token send', async t => {
+  const h = harness(t, { run: async () => refused() });
+  const posts = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, request) => {
+    if (request.method !== 'POST') return { ok: true, status: 204 };
+    posts.push({ url: String(url), body: JSON.parse(request.body) });
+    return { ok: true, status: 200, json: async () => ({ id: 'notice-1' }) };
+  };
+  try {
+    h.gateway.discordToken = 'fake-token';
+    h.gateway.client.rest = {};
+    h.state.acceptDiscordMessage({ id: '200', guildId: 'guild-1', channelId: 'channel-codex', authorId: 'operator-1', isBot: false, content: 'held' }, { ready: true });
+    await h.gateway.reconcilePending(new Date(Date.now() + 1000).toISOString());
+    await h.gateway.consumer.waitForNativeWork();
+    await until(() => h.noticeRows(h.state, NOT_SUBMITTED_NOTICE_RECEIPTS.OUTCOME).length === 1, 'the notice outcome');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  const [attempt] = h.noticeRows(h.state, NOT_SUBMITTED_NOTICE_RECEIPTS.ATTEMPT);
+  assert.deepEqual(posts, [{
+    url: 'https://discord.com/api/v10/channels/channel-codex/messages',
+    body: {
+      content: REFUSED_NOTICE, nonce: JSON.parse(attempt.detail).nonce, enforce_nonce: true,
+      allowed_mentions: { parse: [], replied_user: false }, message_reference: { message_id: '200', fail_if_not_exists: false }
+    }
+  }]);
+  assert.deepEqual(JSON.parse(h.noticeRows(h.state, NOT_SUBMITTED_NOTICE_RECEIPTS.OUTCOME)[0].detail), { noticeMessageId: 'notice-1', outcome: 'sent' });
+  assert.equal(h.sends.length, 0);
 });
 
 test('an uncertain outcome gets no notice and is never retried', async t => {
@@ -253,7 +306,7 @@ test('a recovery pass that delivers first leaves the timer nothing to do', async
   assert.deepEqual(submittedOrder(h.state), ['200']);
 });
 
-// Release and replace refuse while the message is held, so these rows are written the way unbind and handoff write them.
+// Unbind and handoff refuse while the message is held, so each act writes only the binding column the command changes that the timer reads.
 for (const [exit, act] of [
   ['the binding is released', h => h.state.db.prepare('UPDATE bindings SET active=0 WHERE channel_id=?').run('channel-codex')],
   ['the binding is replaced by a new generation', h => h.state.db.prepare('UPDATE bindings SET generation=generation+1 WHERE channel_id=?').run('channel-codex')],

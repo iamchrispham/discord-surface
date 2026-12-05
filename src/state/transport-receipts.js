@@ -113,10 +113,11 @@ function createTransportReceiptHandlers({
     });
   },
 
+  // One index probe per accepted message, so the read stays flat however many attempts a held message piles up.
   listHeldNotSubmitted() {
-    return this.db.prepare(`SELECT m.discord_id AS messageId, m.channel_id AS channelId, m.error, MIN(r.created_at) AS heldSince
-      FROM messages m JOIN receipts r ON r.discord_id=m.discord_id AND r.kind='dispatch-not-submitted'
-      WHERE m.state=? GROUP BY m.discord_id ORDER BY heldSince, m.discord_id`).all(MESSAGE_STATES.ACCEPTED);
+    return this.db.prepare(`SELECT * FROM (SELECT m.discord_id AS messageId, m.channel_id AS channelId, m.error,
+        (SELECT r.created_at FROM receipts r WHERE r.kind='dispatch-not-submitted' AND r.discord_id=m.discord_id ORDER BY r.id LIMIT 1) AS heldSince
+      FROM messages m WHERE m.state=?) WHERE heldSince IS NOT NULL ORDER BY heldSince, messageId`).all(MESSAGE_STATES.ACCEPTED);
   }
   };
 }

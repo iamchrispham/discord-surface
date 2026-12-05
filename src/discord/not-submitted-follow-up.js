@@ -56,7 +56,8 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
     const binding = state.currentMessageBinding(held);
     if (!binding.current || !binding.ready) return HANDOFF_NOT_RUN;
     const outcome = await deliver(held);
-    // Another failure with no answer queues this key again from its own outcome, so only a submission counts as recovered.
+    // Any real dispatch of the message that again gets no answer, this one or work already in flight, queues this key
+    // from its own outcome, so only a submission counts as recovered.
     return outcome?.status === 'submitted' ? outcome : HANDOFF_NOT_RUN;
   }
 

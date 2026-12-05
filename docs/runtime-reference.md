@@ -218,9 +218,11 @@ uses. Codex marks that method experimental, so `initialize` declares the experim
 capability. A Codex refusal, including one from a version without the method, reports the
 message not submitted. Each send has a 30 second limit. A send that ends or reaches the limit
 before the request is written is not submitted, and one that does so after the request is
-written but before Codex replies is uncertain. The provider observes only the matching session
-JSONL file and does not select a task by name, newest activity, directory, or process ID. The
-runtime never adds approval bypass flags.
+written but before Codex replies is uncertain. When the app server fails to start, exits or
+reaches the limit before it replies, the Gateway tries the message again by itself, as described
+under Delivery and recovery. A refusal is not tried again that way. The provider observes only
+the matching session JSONL file and does not select a task by name, newest activity, directory,
+or process ID. The runtime never adds approval bypass flags.
 
 ### Claude Channels configuration
 
@@ -706,7 +708,18 @@ reconciliation is complete. The `recover --topic-channel-id` path is legacy-only
 changes local execution readiness.
 
 If the native owner is unavailable before submission, the message stays `accepted` with a
-`dispatch-not-submitted` receipt and no execution-success reply. A process stop during dispatch
+`dispatch-not-submitted` receipt and no execution-success reply, and the binding's readiness does
+not change. The first such attempt gets one reply on the message, with mentions disabled and
+recorded in the store so that a restart never posts it twice. When the Codex app server failed to
+start, exited or reached its limit before replying, the reply reads `A delivery attempt for this
+message got no answer: <error>. The Gateway will try again on its own.`, and the recovery hand-off
+tries the message again under the key `not-submitted <message ID>` until it is delivered, is no
+longer `accepted`, or its binding is released, replaced or not ready. Otherwise the reply reads `A
+delivery attempt for this message did not go through: <error>. It will be tried again when the
+Gateway restarts or its connection recovers.`, and the message waits for the next recovery pass.
+`status` lists each such message under `held` with its error and `heldSince`, the time of its
+first not-submitted attempt. A message delivered through a courier route gets neither the reply
+nor the timed retry, because the courier's own recovery owns it. A process stop during dispatch
 changes `dispatching` to `uncertain`. It is never retried automatically. A failed or ambiguous
 Discord send retains the native reply and records `reply_failed` or `reply_unknown` for explicit
 delivery reconciliation. Replies longer than Discord's 2000-character message limit are durably
@@ -797,7 +810,8 @@ after evidence that no Discord message was created, or `--resolution reply_sent 
 outcome from a timeout.
 
 While the Gateway runs, durable work that a failure leaves unfinished, such as a live message
-whose intake failed, a decision click whose settle failed, or a recovery pass that failed, is run
+whose intake failed, a decision click whose settle failed, a recovery pass that failed, or a Codex
+message whose app server gave no answer, is run
 again by the recovery hand-off instead of waiting for a restart. Each piece of work has its own
 key. A failed run is tried again after 1 second, and the delay doubles with each further failure
 up to 60 seconds. There is no attempt limit, so work resumes by itself once its cause clears. A
