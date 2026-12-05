@@ -87,12 +87,14 @@ function runInstalledSmoke(installedRoot, env) {
 }
 
 function main(args = []) {
-  if (packageJson.engines?.node !== '>=22.13.0 <23.0.0') {
+  // Restates the package.json range on purpose: an accidental engines edit must fail here.
+  const nodeRange = '>=26.8.1 <27.0.0';
+  if (packageJson.engines?.node !== nodeRange) {
     throw new Error(`unexpected Node engine range: ${packageJson.engines?.node}`);
   }
-  const [major, minor] = process.versions.node.split('.').map(Number);
-  if (major !== 22 || minor < 13) {
-    throw new Error(`package-smoke requires Node 22.13.x or newer Node 22.x; got ${process.version}`);
+  const [major, minor, patch] = process.versions.node.split('.').map(Number);
+  if (major !== 26 || minor < 8 || (minor === 8 && patch < 1)) {
+    throw new Error(`package-smoke requires Node ${nodeRange}, the engines range in package.json; got ${process.version}. Put a Node 26.8.1 or later 26.x bin directory first on PATH and run it again.`);
   }
 
   assert(Array.isArray(args), 'package-smoke arguments must be an array');

@@ -6,6 +6,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const PROJECT = path.resolve(__dirname, '..');
+const ENGINES = JSON.parse(fs.readFileSync(path.join(PROJECT, 'package.json'), 'utf8')).engines;
+const NODE_FLOOR = /^>=(\d+\.\d+\.\d+) /.exec(ENGINES.node)[1];
 
 test('package smoke retains only requested archives and rejects parent changes', async () => {
   const vm = require('node:vm');
@@ -25,6 +27,13 @@ test('package smoke retains only requested archives and rejects parent changes',
   };
   for (const scenario of [
     { name: 'ordinary', args: [] },
+    { name: 'later release in the supported line', args: [], node: '26.12.3' },
+    { name: 'previous Node line', args: [], node: '22.23.2', fails: true, noWork: true,
+      error: /^package-smoke requires Node .+; got v22\.23\.2\. Put a Node .+ first on PATH/ },
+    { name: 'below the supported floor', args: [], node: '26.8.0', fails: true, noWork: true, error: /; got v26\.8\.0\./ },
+    { name: 'next Node line', args: [], node: '27.9.0', fails: true, noWork: true, error: /; got v27\.9\.0\./ },
+    { name: 'engines range edited without the package check', args: [], engines: { node: '>=26.0.0 <27.0.0' },
+      fails: true, noWork: true, error: /^unexpected Node engine range: >=26\.0\.0 <27\.0\.0$/ },
     { name: 'requested null', args: ['--retain-artifact', null], fails: true, noWork: true,
       error: /retained archive path must be absolute and normalized/ },
     { name: 'unknown retention flag', args: ['--retain', destination], fails: true, noWork: true, error: /usage: package-smoke/ },
@@ -140,7 +149,7 @@ test('package smoke retains only requested archives and rejects parent changes',
           || file === `/fixture/gate/package-1/install/node_modules/discord-surface/${name}`);
         if (entry) return `fixture ${entry}`;
         assert.equal(file, '/fixture/repo/package.json');
-        return JSON.stringify({ name: 'discord-surface', version: '0.1.0', engines: { node: '>=22.13.0 <23.0.0' },
+        return JSON.stringify({ name: 'discord-surface', version: '0.1.0', engines: scenario.engines || ENGINES,
           files: [...documentation, 'src/', 'dist/'] });
       },
       mkdtempSync(prefix) {
@@ -250,7 +259,7 @@ test('package smoke retains only requested archives and rejects parent changes',
       __dirname: '/fixture/repo/scripts',
       __filename: '/fixture/repo/scripts/package-smoke.js',
       process: {
-        platform: 'darwin', versions: { node: '22.23.2' }, version: 'v22.23.2',
+        platform: 'darwin', versions: { node: scenario.node || NODE_FLOOR }, version: 'v' + (scenario.node || NODE_FLOOR),
         execPath: '/fixture/node', argv: ['/fixture/node', '/fixture/repo/scripts/package-smoke.js', ...scenario.args],
         env: scenario.noScratchRoot ? {} : { DISCORD_SURFACE_GATE_SCRATCH: '/fixture/gate' },
         getuid() { return 501; },

@@ -6,7 +6,7 @@ This guide is for the agent performing installation. Preserve the host's existin
 
 Use the exact release commit or package supplied by the release owner. Record its full commit and package SHA-256. Do not substitute the latest branch while following a frozen handoff. This guide has no default release.
 
-Required: Git, npm, Node >=22.13.0 and <23, access to this private repository or its release package, and an existing authenticated native Codex or Claude session. Runtime dependencies are pinned by `package-lock.json`. No globally installed compiler is needed at runtime.
+Required: Git, npm, Node >=26.8.1 and <27, access to this private repository or its release package, and an existing authenticated native Codex or Claude session. Runtime dependencies are pinned by `package-lock.json`. No globally installed compiler is needed at runtime.
 
 Before runtime setup obtain the intended guild, operator, category and channel IDs from the release owner, plus a securely provisioned bot secret file. Never copy another host's state database, native UUID, binding generation, transcript or token into a report. Coordinate with the existing Gateway owner before connecting another host to the same guild. Local singleton locks do not coordinate across hosts.
 
@@ -113,6 +113,22 @@ At that attachment, verify the generated configuration uses the intended install
 Peer MCP registration does not steer an active Codex turn. The adapter's Codex intake queues a follow-up with `thread/queue/add`, the method behind `codex queue --thread`, which delivers it on a later turn. Active-turn steering needs a separately qualified route to the owning native app-server.
 
 Before a planned release cutover boots out the Gateway, inspect the active state with the same release's `status --state-dir <state>` entrypoint. Check `readiness.intakeWatermarks` and `readiness.threadEnrollments` for every state other than `ready`, including `pending`, `gap`, and `unavailable`. Record each affected channel or thread ID with its boundary detail and bounds, and distinguish retryable holds from terminal permission or identity failures. A non-ready route remains held and non-dispatchable after startup; do not clear it to make the cutover appear ready.
+
+## Move an existing install to Node 26
+
+An install of an earlier release runs the Gateway from a launchd job. The job's first `ProgramArguments` entry is the absolute path of a Node 22 binary, and the second is that release's `src/cli.js`. A release that requires Node 26 replaces both in one cutover. A release running on a Node line it does not name is untested, in either direction.
+
+The state database needs no conversion. A store written under Node 26.8.1 opens and migrates under Node 22.23.2, and a store written under Node 22.23.2 opens under Node 26.8.1. The move can therefore be undone with the saved job file, provided the earlier release reads the store's schema version. A release refuses a store whose schema is newer than its own.
+
+1. Install Node 26.8.1 or a later 26.x release. Record the absolute path of its `node` binary and check it with `<that path> --version`.
+2. With that Node first on `PATH`, build, check and install the new release as described above. Record its `src/cli.js` path.
+3. With the Node and release the job runs now, inspect `status --state-dir <state>` as described for a planned release cutover above.
+4. Find the job file in `~/Library/LaunchAgents/`. Its `Label` is the job name. Copy the file to a backup outside that folder. Stop the Gateway with `launchctl bootout gui/$(id -u)/<label>`, then check that `status --state-dir <state>` no longer shows `gateway.state` as `running`.
+5. In the job file, replace the first `ProgramArguments` entry with the Node 26 path and the second with the new `src/cli.js` path. If the job's `EnvironmentVariables` set `PATH`, put the Node 26 `bin` directory first. Check the file with `plutil -lint <job file>`.
+6. Start the job with `launchctl bootstrap gui/$(id -u) <job file>`. Check that `status --state-dir <state>` shows the Gateway running and its routes ready, and that the job's stderr file shows no new error.
+7. Move every other caller of the CLI to the same Node and release at the same time, including native hooks, MCP launchers and the courier guard. The guard takes its Node from fixed paths unless `DISCORD_SURFACE_NODE` names one, so set that variable in its hook when the first of those paths holds another release line. See [Gateway and courier routes](docs/runtime-reference.md#gateway-and-courier-routes).
+
+To go back, stop the Gateway as in step 4, put the backup job file back in place, start it as in step 6, and return the callers from step 7 to the earlier Node and release.
 
 ## Gateway log files
 
