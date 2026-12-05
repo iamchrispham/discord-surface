@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { performance } = require('node:perf_hooks');
 const { spawnSync } = require('node:child_process');
+const ts = require('typescript');
 const { createSurfaceConsumer, DiscordGateway } = require('../src/discord');
 const { CodexProvider } = require('../src/native');
 const { MESSAGE_STATES, NOT_SUBMITTED_NOTICE_RECEIPTS, READINESS, SurfaceState } = require('../src/state');
@@ -281,6 +282,82 @@ test('after a refusal, a later attempt with no answer starts the timed retry aga
   assert.equal(h.calls.length, 3);
 });
 
+const CALLS_BEFORE_DISPATCH = [
+  ['the message read', h => h.state, 'getMessage'],
+  ['the binding read', h => h.state, 'currentMessageBinding'],
+  ['the delivery', h => h.gateway.consumer, 'processAccepted']
+];
+
+// The next `count` calls throw, each stamped with the mocked clock so a test can show the timer made them.
+function throwNext(owner, method, count = 1) {
+  const original = owner[method];
+  const thrown = [];
+  owner[method] = function (...args) {
+    if (thrown.length >= count) return original.apply(this, args);
+    thrown.push(Date.now());
+    throw new Error(`${method} failed`);
+  };
+  return thrown;
+}
+
+async function noticeSettled(h) {
+  await until(() => h.noticeRows(h.state, NOT_SUBMITTED_NOTICE_RECEIPTS.OUTCOME).length === 1, 'the notice outcome');
+}
+
+async function reconnectAttempt(h, calls) {
+  await h.gateway.reconcilePending(new Date(Date.now() + 1000).toISOString());
+  await until(() => h.calls.length === calls, 'the reconnect attempt');
+  await h.gateway.consumer.waitForNativeWork();
+}
+
+async function timerIdle(t, h) {
+  let idle = false;
+  h.gateway.recoveryHandoff.idle().then(() => { idle = true; });
+  await advanceUntil(t, () => idle, 'the timer to go idle');
+}
+
+for (const [step, ownerOf, method] of CALLS_BEFORE_DISPATCH) {
+  test(`a refusal after a timed run throws at ${step} ends the timed retry`, async t => {
+    let attempt = 0;
+    const h = harness(t, { run: async () => [noAnswer, refused][attempt++]?.() || submitted() });
+    await failOnce(h);
+    await noticeSettled(h);
+    const thrown = throwNext(ownerOf(h), method);
+    await advanceUntil(t, () => thrown.length === 1, 'the timed run to throw');
+    assert.deepEqual(thrown, [START + 1000]);
+    await reconnectAttempt(h, 2);
+    await standsDown(t, h);
+    assert.equal(h.calls.length, 2);
+    assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.ACCEPTED);
+  });
+
+  test(`a timed run that throws at ${step} is run again with growing gaps`, async t => {
+    const times = [];
+    const h = harness(t, { run: async () => { times.push(Date.now()); return times.length === 1 ? noAnswer() : submitted(); } });
+    await failOnce(h);
+    await noticeSettled(h);
+    const thrown = throwNext(ownerOf(h), method, 2);
+    await timerIdle(t, h);
+    assert.deepEqual([...thrown, ...times].map(at => at - START), [1000, 3000, 0, 7000]);
+    assert.deepEqual(submittedOrder(h.state), ['200']);
+  });
+
+  test(`after a timed run throws at ${step} and a refusal, an attempt with no answer starts the timed retry again`, async t => {
+    let attempt = 0;
+    const h = harness(t, { run: async () => [noAnswer, refused, noAnswer][attempt++]?.() || submitted() });
+    await failOnce(h);
+    await noticeSettled(h);
+    const thrown = throwNext(ownerOf(h), method);
+    await advanceUntil(t, () => thrown.length === 1, 'the timed run to throw');
+    assert.deepEqual(thrown, [START + 1000]);
+    await reconnectAttempt(h, 2);
+    await reconnectAttempt(h, 3);
+    await timerIdle(t, h);
+    assert.equal(h.calls.length, 4);
+    assert.deepEqual(submittedOrder(h.state), ['200']);
+  });
+}
+
 test('a parent dispatch resumed after a restart gets the notice and the timer, and the next message follows', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: START });
   const f = courierFixture(t, { includeInitialAgent: false });
@@ -351,6 +428,42 @@ test('a parent dispatch resumed after a restart gets the notice and the timer, a
   assert.deepEqual(posts.filter(content => content.startsWith('A delivery attempt')), [RETRY_NOTICE]);
 });
 
+const DISPATCH_NAMES = new Set(['dispatch', 'dispatchAndObserve']);
+
+// The member a node reads: obj.dispatch, obj['dispatch'], or { dispatch } in a destructuring pattern.
+function memberRead(node) {
+  if (ts.isPropertyAccessExpression(node)) return node.name.text;
+  if (ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression)) return node.argumentExpression.text;
+  if (!ts.isBindingElement(node) || !ts.isObjectBindingPattern(node.parent)) return null;
+  const key = node.propertyName ?? node.name;
+  return ts.isIdentifier(key) || ts.isStringLiteralLike(key) ? key.text : null;
+}
+
+// The call that invokes a node, through parentheses and .call, .apply or .bind.
+function callOf(node) {
+  let callee = node;
+  while (ts.isParenthesizedExpression(callee.parent) || ts.isNonNullExpression(callee.parent)) callee = callee.parent;
+  const via = callee.parent;
+  if (ts.isPropertyAccessExpression(via) && via.expression === callee && ['call', 'apply', 'bind'].includes(via.name.text)) callee = via;
+  return ts.isCallExpression(callee.parent) && callee.parent.expression === callee ? callee.parent : null;
+}
+
+function dispatchSites(file, text) {
+  const kind = file.endsWith('.ts') ? ts.ScriptKind.TS : ts.ScriptKind.JS;
+  const sites = [];
+  const visit = node => {
+    const read = DISPATCH_NAMES.has(memberRead(node)) && !ts.isTypeOfExpression(node.parent);
+    const call = (read || (ts.isIdentifier(node) && DISPATCH_NAMES.has(node.text))) && callOf(node);
+    if (read || call) {
+      const shown = ts.isBindingElement(node) ? `{ ${node.getText()} }` : node.getText();
+      sites.push(call ? `${call.expression.getText()}(` : shown);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, kind));
+  return sites;
+}
+
 // A new dispatch site must go through dispatchParent in src/discord/surface-consumer.js, which attaches the hook.
 test('every dispatch site in src is one the follow-up accounts for', () => {
   const root = path.join(__dirname, '..', 'src');
@@ -360,10 +473,7 @@ test('every dispatch site in src is one the follow-up accounts for', () => {
       const file = path.join(dir, entry.name);
       if (entry.isDirectory()) walk(file);
       else if (/\.(c?js|ts)$/.test(entry.name)) {
-        for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
-          const call = line.match(/[\w.\]\[]*\.dispatch\(|\bdispatchAndObserve\(/);
-          if (call && !/function dispatchAndObserve\(/.test(line)) sites.push(`${path.relative(root, file)} ${call[0]}`);
-        }
+        for (const site of dispatchSites(file, fs.readFileSync(file, 'utf8'))) sites.push(`${path.relative(root, file)} ${site}`);
       }
     }
   };
@@ -371,6 +481,8 @@ test('every dispatch site in src is one the follow-up accounts for', () => {
   assert.deepEqual(sites.sort(), [
     'cli/claude-submitted-reoffer.js gateway.providers.claude.dispatch(',
     'discord/surface-consumer.js dispatchAndObserve(',
+    'discord/surface-consumer.js { dispatchAndObserve }',
+    'native.ts options.dispatch',
     'native.ts options.dispatch(',
     'native.ts provider.dispatch('
   ]);
