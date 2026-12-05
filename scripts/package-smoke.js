@@ -92,9 +92,10 @@ function main(args = []) {
   if (packageJson.engines?.node !== nodeRange) {
     throw new Error(`unexpected Node engine range: ${packageJson.engines?.node}`);
   }
-  const [major, minor, patch] = process.versions.node.split('.').map(Number);
-  if (major !== 26 || minor < 8 || (minor === 8 && patch < 1)) {
-    throw new Error(`package-smoke requires Node ${nodeRange}, the engines range in package.json; got ${process.version}. Put a Node 26.8.1 or later 26.x bin directory first on PATH and run it again.`);
+  const release = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(process.versions.node);
+  const [major, minor, patch] = release ? release.slice(1).map(Number) : [];
+  if (!release || major !== 26 || minor < 8 || (minor === 8 && patch < 1)) {
+    throw new Error(`package-smoke requires Node ${nodeRange}, the engines range in package.json; got ${process.version}. Put a Node 26.8.1 or later 26.x bin directory first on PATH and run it again. Prereleases are not supported.`);
   }
 
   assert(Array.isArray(args), 'package-smoke arguments must be an array');
