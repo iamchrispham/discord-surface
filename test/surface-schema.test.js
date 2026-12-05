@@ -3,10 +3,12 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { spawn } = require('node:child_process');
 const { DatabaseSync } = require('node:sqlite');
 const { SurfaceState, StateCorruptError, READINESS } = require('../src/state');
 const { DiscordGateway } = require('../src/discord');
-const { CODEX_ID, fixture, attachmentMetadata, historyPermissions } = require('./surface-fixtures');
+const { CODEX_ID, fixture, attachmentMetadata, historyPermissions, waitForChildReady } = require('./surface-fixtures');
+const { CHILD_SELF_EXIT_MS, CHILD_KILL_MS, CHILD_TEST_TIMEOUT_MS } = require('./child-process-limits');
 
 test('simulated: malformed required columns fail closed even with a known schema version', () => {
   const { db, state } = fixture();
@@ -216,4 +218,153 @@ test('a 1.1 store whose version another writer sets back to 1.1 once after the s
   });
   assert.equal(opened.error, undefined);
   assert.equal(setBack, true);
+});
+
+const storedVersion = db => {
+  const raw = new DatabaseSync(db, { readOnly: true });
+  try {
+    return raw.prepare("SELECT value FROM meta WHERE key='schema'").get().value;
+  } finally {
+    raw.close();
+  }
+};
+
+// The 1.1 step alone, so the store holds what that step leaves for the later steps.
+function schema12Store(t) {
+  const db = schema11Store(t);
+  const stopped = openCountingCommits(db, () => { throw new Error('stop after the 1.1 step'); });
+  assert.match(stopped.error?.message ?? '', /stop after the 1\.1 step/);
+  assert.equal(storedVersion(db), '1.2');
+  return db;
+}
+
+const OPEN_CHILD = path.join(__dirname, 'helpers', 'concurrent-open-child.cjs');
+const STATE_MODULE = path.join(__dirname, '..', 'src', 'state.js');
+const RACE_RUNS = 20;
+
+function startOpener(db, name) {
+  const child = spawn(process.execPath, [OPEN_CHILD, db, STATE_MODULE, String(CHILD_SELF_EXIT_MS)], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    timeout: CHILD_KILL_MS,
+    killSignal: 'SIGKILL'
+  });
+  const opener = { name, child, lines: [], stderr: '' };
+  let partial = '';
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', chunk => {
+    const parts = (partial + chunk).split('\n');
+    partial = parts.pop();
+    opener.lines.push(...parts);
+  });
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', chunk => { opener.stderr += chunk; });
+  opener.exited = new Promise(resolve => child.on('close', (code, signal) => resolve({ code, signal })));
+  return opener;
+}
+
+const waitForLine = (opener, line) => waitForChildReady(opener.child, () => opener.lines.includes(line), `${opener.name} (${line})`, { stderr: () => opener.stderr });
+
+// Two processes, one level deep, each ending itself on its own deadline. The gate is a write lock this test holds while both
+// opens start, so each makes every read it makes before it asks for the lock, and the gate opens once both have asked.
+async function openTogether(db) {
+  const openers = [startOpener(db, 'first opener'), startOpener(db, 'second opener')];
+  try {
+    for (const opener of openers) await waitForLine(opener, 'loaded');
+    const gate = new DatabaseSync(db);
+    try {
+      gate.exec('BEGIN IMMEDIATE');
+      for (const { child } of openers) child.stdin.write('go\n');
+      for (const opener of openers) await waitForLine(opener, 'at-lock');
+      gate.exec('ROLLBACK');
+    } finally {
+      gate.close();
+    }
+    return await Promise.all(openers.map(async opener => {
+      const { code, signal } = await opener.exited;
+      return { code, signal, outcome: JSON.parse(opener.lines.at(-1) ?? 'null'), stderr: opener.stderr };
+    }));
+  } finally {
+    for (const { child } of openers) if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+  }
+}
+
+async function assertBothOpen(t, makeStore) {
+  const created = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'surface-schema-created-')), 'created.sqlite');
+  t.after(() => fs.rmSync(path.dirname(created), { recursive: true, force: true }));
+  new SurfaceState(created).close();
+  for (let run = 1; run <= RACE_RUNS; run++) {
+    const db = makeStore(t);
+    const results = await openTogether(db);
+    assert.deepEqual(results.map(({ outcome }) => outcome), [{ opened: true }, { opened: true }], `run ${run} of ${RACE_RUNS}: ${JSON.stringify(results)}`);
+    assert.deepEqual(storeShape(db), storeShape(created), `run ${run}: the store has the shape of a new one`);
+  }
+}
+
+test('two processes that open a 1.1 store together both open it', { timeout: RACE_RUNS * CHILD_TEST_TIMEOUT_MS }, t => assertBothOpen(t, schema11Store));
+
+test('two processes that open a 1.2 store together both open it', { timeout: RACE_RUNS * CHILD_TEST_TIMEOUT_MS }, t => assertBothOpen(t, schema12Store));
+
+function relabelledStore(t, version) {
+  const { dir, db, state } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  state.db.prepare("UPDATE meta SET value=? WHERE key='schema'").run(version);
+  state.close();
+  return db;
+}
+
+const SCHEMA_READ = /PRAGMA table_info|sqlite_master|FROM meta\b/i;
+
+// The race tests miss a read made right after a COMMIT, since a waiting open sleeps between lock attempts, so this lists every read.
+test('every schema read an open makes while it migrates runs inside its write transaction', t => {
+  const stores = { '1.1': schema11Store, '1.6': t => relabelledStore(t, '1.6'), '1.7': t => relabelledStore(t, '1.7'), current: t => relabelledStore(t, '1.8') };
+  for (const [label, makeStore] of Object.entries(stores)) {
+    const db = makeStore(t);
+    const reads = [];
+    let migrating = 0;
+    const prepare = DatabaseSync.prototype.prepare;
+    const migrateSchema = SurfaceState.prototype.migrateSchema;
+    SurfaceState.prototype.migrateSchema = function counted() {
+      migrating++;
+      try {
+        return migrateSchema.call(this);
+      } finally {
+        migrating--;
+      }
+    };
+    DatabaseSync.prototype.prepare = function recorded(sql) {
+      if (migrating && SCHEMA_READ.test(sql)) reads.push({ sql: sql.replace(/\s+/g, ' ').trim(), inTransaction: this.isTransaction });
+      return prepare.call(this, sql);
+    };
+    try {
+      new SurfaceState(db).close();
+    } finally {
+      DatabaseSync.prototype.prepare = prepare;
+      SurfaceState.prototype.migrateSchema = migrateSchema;
+    }
+    assert.ok(reads.length > 0, `${label}: the open read the schema`);
+    assert.deepEqual(reads.filter(read => !read.inTransaction), [], `${label}: reads outside the write transaction`);
+  }
+});
+
+test('an open that waits for the write lock past its busy timeout fails naming the lock, and the next open migrates the store', t => {
+  const db = schema11Store(t);
+  const holder = new DatabaseSync(db);
+  let refused;
+  try {
+    holder.exec('BEGIN IMMEDIATE');
+    try {
+      new SurfaceState(db).close();
+    } catch (error) {
+      refused = error;
+    }
+    holder.exec('ROLLBACK');
+  } finally {
+    holder.close();
+  }
+  assert.ok(refused instanceof StateCorruptError, refused?.message);
+  assert.match(refused.message, /database is locked/);
+  assert.doesNotMatch(refused.message, /column/);
+  assert.equal(storedVersion(db), '1.1');
+  new SurfaceState(db).close();
+  assert.equal(storedVersion(db), '1.8');
 });

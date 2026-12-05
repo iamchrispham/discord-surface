@@ -1,84 +1,78 @@
 const { ensureSchemaIndex, logRebuiltAfter } = require('./indexes');
 
 function createSchemaMigration({ SCHEMA_VERSION, StateCorruptError, parseJson, compareDiscordIds, READINESS, now }) {
+  // Every read that decides a write happens under the write lock, so an open that waited for another open's step finds it done.
+  function underWriteLock(state, change) {
+    const rebuilt = [];
+    const next = state.transaction(() => change(rebuilt));
+    logRebuiltAfter(rebuilt, () => next?.());
+  }
+
+  // What the stored version does not promise. Every writable open of an existing store ends here.
+  function ensureCurrentShape(state, rebuilt) {
+    const bindings = state.tableColumns('bindings');
+    if (!bindings.has('session_root')) state.db.exec('ALTER TABLE bindings ADD COLUMN session_root TEXT');
+    state.db.exec(`
+      CREATE TABLE IF NOT EXISTS topic_publications (
+        request_id TEXT PRIMARY KEY,
+        channel_id TEXT NOT NULL,
+        guild_id TEXT NOT NULL,
+        provider TEXT NOT NULL CHECK(provider IN ('codex', 'claude')),
+        native_id TEXT NOT NULL,
+        conductor_id TEXT,
+        repo_key TEXT,
+        generation INTEGER NOT NULL CHECK(generation > 0),
+        desired_readiness TEXT NOT NULL CHECK(desired_readiness IN ('pending', 'ready', 'unavailable', 'recovering', 'gap')),
+        desired_topic TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('in_flight', 'unknown', 'published', 'not_published')),
+        outcome TEXT,
+        evidence_scope TEXT,
+        error TEXT,
+        operation_ended_at TEXT,
+        readback_at TEXT,
+        readback_topic TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS topic_publications_channel_idx ON topic_publications(channel_id, updated_at);
+      CREATE INDEX IF NOT EXISTS topic_publications_unresolved_idx ON topic_publications(channel_id) WHERE status IN ('in_flight', 'unknown');
+    `);
+    const topicColumns = state.tableColumns('topic_publications');
+    if (!topicColumns.has('operation_ended_at')) state.db.exec('ALTER TABLE topic_publications ADD COLUMN operation_ended_at TEXT');
+    if (!topicColumns.has('readback_at')) state.db.exec('ALTER TABLE topic_publications ADD COLUMN readback_at TEXT');
+    if (!topicColumns.has('readback_topic')) state.db.exec('ALTER TABLE topic_publications ADD COLUMN readback_topic TEXT');
+    state.ensureThreadEnrollmentSchema(rebuilt);
+    state.ensureNativeReplyFileSchema();
+    state.ensureDirectPostIndexes(rebuilt);
+  }
+
   return {
     migrateSchema() {
-    const version = this.db.prepare("SELECT value FROM meta WHERE key='schema'").get();
-    if (!version) throw new StateCorruptError('state schema metadata is missing');
-    if (version.value !== '1.1' && version.value !== '1.2' && version.value !== '1.3' && version.value !== '1.4' && version.value !== '1.5' && version.value !== '1.6' && version.value !== '1.7' && version.value !== SCHEMA_VERSION) {
-      throw new StateCorruptError(`unsupported state schema ${version.value}`);
-    }
-    if (version.value === SCHEMA_VERSION) {
-      const bindings = this.tableColumns('bindings');
-      if (!bindings.has('session_root')) this.db.exec('ALTER TABLE bindings ADD COLUMN session_root TEXT');
-      this.db.exec(`
-        CREATE TABLE IF NOT EXISTS topic_publications (
-          request_id TEXT PRIMARY KEY,
-          channel_id TEXT NOT NULL,
-          guild_id TEXT NOT NULL,
-          provider TEXT NOT NULL CHECK(provider IN ('codex', 'claude')),
-          native_id TEXT NOT NULL,
-          conductor_id TEXT,
-          repo_key TEXT,
-          generation INTEGER NOT NULL CHECK(generation > 0),
-          desired_readiness TEXT NOT NULL CHECK(desired_readiness IN ('pending', 'ready', 'unavailable', 'recovering', 'gap')),
-          desired_topic TEXT NOT NULL,
-          status TEXT NOT NULL CHECK(status IN ('in_flight', 'unknown', 'published', 'not_published')),
-          outcome TEXT,
-          evidence_scope TEXT,
-          error TEXT,
-          operation_ended_at TEXT,
-          readback_at TEXT,
-          readback_topic TEXT,
-          created_at TEXT NOT NULL,
-          updated_at TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS topic_publications_channel_idx ON topic_publications(channel_id, updated_at);
-        CREATE INDEX IF NOT EXISTS topic_publications_unresolved_idx ON topic_publications(channel_id) WHERE status IN ('in_flight', 'unknown');
-      `);
-      const topicColumns = this.tableColumns('topic_publications');
-      if (!topicColumns.has('operation_ended_at')) this.db.exec('ALTER TABLE topic_publications ADD COLUMN operation_ended_at TEXT');
-      if (!topicColumns.has('readback_at')) this.db.exec('ALTER TABLE topic_publications ADD COLUMN readback_at TEXT');
-      if (!topicColumns.has('readback_topic')) this.db.exec('ALTER TABLE topic_publications ADD COLUMN readback_topic TEXT');
-      this.ensureThreadEnrollmentSchema(null);
-      this.ensureNativeReplyFileSchema();
-      this.ensureDirectPostIndexes(null);
-      return;
-    }
-    if (version.value === '1.7') {
-      this.db.exec('BEGIN IMMEDIATE');
-      try {
+    underWriteLock(this, rebuilt => {
+      const version = this.db.prepare("SELECT value FROM meta WHERE key='schema'").get();
+      if (!version) throw new StateCorruptError('state schema metadata is missing');
+      if (version.value !== '1.1' && version.value !== '1.2' && version.value !== '1.3' && version.value !== '1.4' && version.value !== '1.5' && version.value !== '1.6' && version.value !== '1.7' && version.value !== SCHEMA_VERSION) {
+        throw new StateCorruptError(`unsupported state schema ${version.value}`);
+      }
+      if (version.value === SCHEMA_VERSION) {
+        ensureCurrentShape(this, rebuilt);
+        return;
+      }
+      const currentShape = () => underWriteLock(this, checked => ensureCurrentShape(this, checked));
+      if (version.value === '1.7') {
         this.ensureNativeReplyFileSchema();
         this.db.prepare("UPDATE meta SET value=? WHERE key='schema'").run(SCHEMA_VERSION);
-        this.db.exec('COMMIT');
-      } catch (error) {
-        try { this.db.exec('ROLLBACK'); } catch {}
-        throw error;
+        return currentShape;
       }
-      this.ensureDirectPostIndexes(null);
-      return;
-    }
-    if (version.value === '1.6') {
-      const rebuilt = [];
-      this.db.exec('BEGIN IMMEDIATE');
-      try {
+      if (version.value === '1.6') {
         this.ensureThreadEnrollmentSchema(rebuilt);
         this.ensureNativeReplyFileSchema();
         this.db.prepare("UPDATE meta SET value=? WHERE key='schema'").run(SCHEMA_VERSION);
-        this.db.exec('COMMIT');
-      } catch (error) {
-        try { this.db.exec('ROLLBACK'); } catch {}
-        throw error;
+        return currentShape;
       }
-      logRebuiltAfter(rebuilt, () => this.ensureDirectPostIndexes(null));
-      return;
-    }
-    if (version.value === '1.1') {
-      const bindings = this.tableColumns('bindings');
-      const messages = this.tableColumns('messages');
-      const rebuilt = [];
-      this.db.exec('BEGIN IMMEDIATE');
-      try {
+      if (version.value === '1.1') {
+        const bindings = this.tableColumns('bindings');
+        const messages = this.tableColumns('messages');
         if (!bindings.has('category_id')) this.db.exec('ALTER TABLE bindings ADD COLUMN category_id TEXT');
         if (!bindings.has('active')) this.db.exec('ALTER TABLE bindings ADD COLUMN active INTEGER NOT NULL DEFAULT 1');
         if (!messages.has('reply_next_part')) this.db.exec('ALTER TABLE messages ADD COLUMN reply_next_part INTEGER NOT NULL DEFAULT 0');
@@ -119,22 +113,13 @@ function createSchemaMigration({ SCHEMA_VERSION, StateCorruptError, parseJson, c
         if (this.db.prepare("SELECT value FROM meta WHERE key='schema'").get()?.value === '1.1') {
           throw new StateCorruptError('state schema is still 1.1 after its migration step: a trigger or view on meta blocks the version update');
         }
-        this.db.exec('COMMIT');
-      } catch (error) {
-        try { this.db.exec('ROLLBACK'); } catch {}
-        throw error;
+        // The committed step left the store at 1.2, so the rest of the open is the 1.2 migration, and this step's lines follow it.
+        return () => this.migrateSchema();
       }
-      // The committed step left the store at 1.2, so the rest of the open is the 1.2 migration, and this step's lines follow it.
-      logRebuiltAfter(rebuilt, () => this.migrateSchema());
-      return;
-    }
-    const bindings = this.tableColumns('bindings');
-    const messages = this.tableColumns('messages');
-    const intents = this.tableColumns('provision_intents');
-    const watermarks = this.tableColumns('intake_watermarks');
-    const rebuilt = [];
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
+      const bindings = this.tableColumns('bindings');
+      const messages = this.tableColumns('messages');
+      const intents = this.tableColumns('provision_intents');
+      const watermarks = this.tableColumns('intake_watermarks');
       if (!bindings.has('conductor_id')) this.db.exec('ALTER TABLE bindings ADD COLUMN conductor_id TEXT');
       if (!bindings.has('repo_key')) this.db.exec('ALTER TABLE bindings ADD COLUMN repo_key TEXT');
       if (!bindings.has('readiness')) this.db.exec("ALTER TABLE bindings ADD COLUMN readiness TEXT NOT NULL DEFAULT 'pending'");
@@ -207,15 +192,7 @@ function createSchemaMigration({ SCHEMA_VERSION, StateCorruptError, parseJson, c
         CREATE INDEX IF NOT EXISTS topic_publications_unresolved_idx ON topic_publications(channel_id) WHERE status IN ('in_flight', 'unknown');
         UPDATE meta SET value='${SCHEMA_VERSION}' WHERE key='schema';
       `);
-      this.db.exec('COMMIT');
-    } catch (error) {
-      try { this.db.exec('ROLLBACK'); } catch {}
-      throw error;
-    }
-    logRebuiltAfter(rebuilt, () => {
-      this.ensureThreadEnrollmentSchema(null);
-      this.ensureNativeReplyFileSchema();
-      this.ensureDirectPostIndexes(null);
+      return currentShape;
     });
   }
   };
