@@ -120,15 +120,26 @@ An install of an earlier release runs the Gateway from a launchd job. The job's 
 
 The state database needs no conversion. A store written under Node 26.8.1 opens and migrates under Node 22.23.2, and a store written under Node 22.23.2 opens under Node 26.8.1. The move can therefore be undone with the saved job file, provided the earlier release reads the store's schema version. A release refuses a store whose schema is newer than its own.
 
+`status` reports the Gateway as `running` only when `status` itself runs from the same Node binary and `src/cli.js` as the Gateway. From another Node or release, a live Gateway shows as `unknown`, so a check that it is no longer `running` passes while the old process is still alive. Each step below names which Node and release run `status`.
+
+On macOS, access to the Documents, Desktop and Downloads folders is granted to each program separately, and the Node 26 binary does not have the access the old Node binary had. The Gateway starts the Codex app server in the session's workspace, and macOS counts that file access against the job's program, the Node binary. The first delivery to a Codex session whose workspace is under one of those folders makes macOS ask whether "node" may access files in that folder, and macOS blocks the access until someone answers at the Mac. The delivery attempt fails after 30 seconds. On a Mac nobody is sitting at, the prompt stays open and every delivery to such a session times out. The message shows only the inbox reaction in Discord and the session gets no turn. In `status`, the message is back in `accepted` with the error `Codex app server did not reply within 30000 ms`, while the Gateway and its routes still look healthy and the job's stderr file shows no error. macOS lists this access in System Settings, Privacy and Security, Files and Folders. Be at the Mac for step 6 and click Allow when the prompt appears.
+
 1. Install Node 26.8.1 or a later 26.x release. Record the absolute path of its `node` binary and check it with `<that path> --version`.
 2. With that Node first on `PATH`, build, check and install the new release as described above. Record its `src/cli.js` path.
 3. With the Node and release the job runs now, inspect `status --state-dir <state>` as described for a planned release cutover above.
-4. Find the job file in `~/Library/LaunchAgents/`. Its `Label` is the job name. Copy the file to a backup outside that folder. Stop the Gateway with `launchctl bootout gui/$(id -u)/<label>`, then check that `status --state-dir <state>` no longer shows `gateway.state` as `running`.
-5. In the job file, replace the first `ProgramArguments` entry with the Node 26 path and the second with the new `src/cli.js` path. If the job's `EnvironmentVariables` set `PATH`, put the Node 26 `bin` directory first. Check the file with `plutil -lint <job file>`.
-6. Start the job with `launchctl bootstrap gui/$(id -u) <job file>`. Check that `status --state-dir <state>` shows the Gateway running and its routes ready, and that the job's stderr file shows no new error.
+4. Find the job file in `~/Library/LaunchAgents/`. Its `Label` is the job name. Copy the file to a backup outside that folder. Stop the Gateway with `launchctl bootout gui/$(id -u)/<label>`. Then check that `<old node path> <old src/cli.js path> status --state-dir <state>` no longer shows `gateway.state` as `running`. Those two paths are the first two `ProgramArguments` entries in the backup, the same Node and release as step 3.
+5. In the job file, replace the first `ProgramArguments` entry with the Node 26 path and the second with the new `src/cli.js` path. `PlistBuddy`'s `Set` replaces an entry in place:
+
+   ```sh
+   /usr/libexec/PlistBuddy -c "Set :ProgramArguments:0 '<Node 26 path>'" <job file>
+   /usr/libexec/PlistBuddy -c "Set :ProgramArguments:1 '<new src/cli.js path>'" <job file>
+   ```
+
+   Do not use `plutil -replace ProgramArguments.0`. On a list entry it inserts the new value ahead of the old one, and `plutil -lint` still passes. If the job's `EnvironmentVariables` set `PATH`, put the Node 26 `bin` directory first. Check the file with `plutil -lint <job file>`. Print the entries with `plutil -p <job file>`: only the first two may differ from the backup. Then check that `plutil -extract ProgramArguments raw -o - <job file>` prints the same entry count as the same command on the backup.
+6. Start the job with `launchctl bootstrap gui/$(id -u) <job file>`. With the Node 26 path and the new `src/cli.js`, check that `status --state-dir <state>` shows the Gateway running and its routes ready, and that the job's stderr file shows no new error. If a Codex session is bound from a workspace under Documents, Desktop or Downloads, send one message to its channel and confirm the session receives it as a turn. A message that shows only the inbox reaction is the missing folder access described above.
 7. Move every other caller of the CLI to the same Node and release at the same time, including native hooks, MCP launchers and the courier guard. The guard takes its Node from fixed paths unless `DISCORD_SURFACE_NODE` names one, so set that variable in its hook when the first of those paths holds another release line. See [Gateway and courier routes](docs/runtime-reference.md#gateway-and-courier-routes).
 
-To go back, stop the Gateway as in step 4, put the backup job file back in place, start it as in step 6, and return the callers from step 7 to the earlier Node and release.
+To go back, stop the Gateway as in step 4, but run that `status` check with the Node 26 path and the new `src/cli.js`, which the job ran until then. Put the backup job file back in place and start it as in step 6, checking `status` with the earlier Node and release. Return the callers from step 7 to the earlier Node and release.
 
 ## Gateway log files
 
