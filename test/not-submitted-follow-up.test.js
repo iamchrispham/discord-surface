@@ -430,55 +430,109 @@ test('a parent dispatch resumed after a restart gets the notice and the timer, a
 
 const DISPATCH_NAMES = new Set(['dispatch', 'dispatchAndObserve']);
 
-// The member a node reads: obj.dispatch, obj['dispatch'], or { dispatch } in a destructuring pattern.
+// The member a node reads: obj.dispatch, obj['dispatch'], { dispatch } in a destructuring pattern, or an import or export specifier.
 function memberRead(node) {
   if (ts.isPropertyAccessExpression(node)) return node.name.text;
   if (ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression)) return node.argumentExpression.text;
+  if (ts.isImportSpecifier(node) || ts.isExportSpecifier(node)) return (node.propertyName ?? node.name).text;
   if (!ts.isBindingElement(node) || !ts.isObjectBindingPattern(node.parent)) return null;
   const key = node.propertyName ?? node.name;
   return ts.isIdentifier(key) || ts.isStringLiteralLike(key) ? key.text : null;
 }
 
-// The call that invokes a node, through parentheses and .call, .apply or .bind.
+// The call that invokes a node, through parentheses, type assertions and .call, .apply or .bind.
 function callOf(node) {
   let callee = node;
-  while (ts.isParenthesizedExpression(callee.parent) || ts.isNonNullExpression(callee.parent)) callee = callee.parent;
+  while (ts.isParenthesizedExpression(callee.parent) || ts.isNonNullExpression(callee.parent) || ts.isAssertionExpression(callee.parent) || ts.isSatisfiesExpression(callee.parent)) callee = callee.parent;
   const via = callee.parent;
   if (ts.isPropertyAccessExpression(via) && via.expression === callee && ['call', 'apply', 'bind'].includes(via.name.text)) callee = via;
   return ts.isCallExpression(callee.parent) && callee.parent.expression === callee ? callee.parent : null;
 }
 
-function dispatchSites(file, text) {
-  const kind = file.endsWith('.ts') ? ts.ScriptKind.TS : ts.ScriptKind.JS;
-  const sites = [];
-  const visit = node => {
-    const read = DISPATCH_NAMES.has(memberRead(node)) && !ts.isTypeOfExpression(node.parent);
-    const call = (read || (ts.isIdentifier(node) && DISPATCH_NAMES.has(node.text))) && callOf(node);
-    if (read || call) {
-      const shown = ts.isBindingElement(node) ? `{ ${node.getText()} }` : node.getText();
-      sites.push(call ? `${call.expression.getText()}(` : shown);
-    }
-    ts.forEachChild(node, visit);
-  };
-  visit(ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, kind));
-  return sites;
+function functionDefinition(declaration) {
+  return ts.isFunctionDeclaration(declaration) || (ts.isVariableDeclaration(declaration) && declaration.initializer && ts.isFunctionLike(declaration.initializer));
 }
+
+// Whether a called name reaches an entry point: bound from one under any name, or named like one and not a local helper.
+function callsEntry(checker, name, seen = new Set()) {
+  const declarations = checker.getSymbolAtLocation(name)?.declarations ?? [];
+  if (declarations.some(declaration => DISPATCH_NAMES.has(memberRead(declaration)))) return true;
+  const alias = declarations.find(declaration => ts.isVariableDeclaration(declaration) && declaration.initializer && ts.isIdentifier(declaration.initializer));
+  if (alias && !seen.has(alias) && callsEntry(checker, alias.initializer, seen.add(alias))) return true;
+  // A function defined here as dispatch is not a provider's dispatch method, which only a read (itself a site) reaches.
+  const localHelper = name.text === 'dispatch' && declarations.length > 0 && declarations.every(functionDefinition);
+  return DISPATCH_NAMES.has(name.text) && !localHelper;
+}
+
+function dispatchSites(files) {
+  const sources = new Map([...files].map(([file, text]) => [file, ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true)]));
+  const options = { allowJs: true, noLib: true, noResolve: true, types: [] };
+  const host = ts.createCompilerHost(options);
+  host.getSourceFile = file => sources.get(file);
+  const checker = ts.createProgram([...sources.keys()], options, host).getTypeChecker();
+  const sites = [];
+  for (const [file, source] of sources) {
+    const visit = node => {
+      const read = DISPATCH_NAMES.has(memberRead(node)) && !ts.isTypeOfExpression(node.parent);
+      const call = (read || ts.isIdentifier(node)) && callOf(node);
+      if (read || (call && callsEntry(checker, node))) {
+        const shown = ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node) ? node.getText() : `{ ${node.getText()} }`;
+        sites.push(`${file} ${call ? `${call.expression.getText()}(` : shown}`);
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(source);
+  }
+  return sites.sort();
+}
+
+test('the dispatch-site check follows renamed imports and passes local helpers named dispatch', () => {
+  const sites = dispatchSites(new Map(Object.entries({
+    'renamed.ts': "import { dispatchAndObserve as runIt } from './native';\nexport const again = (state: any) => runIt(state, '1', {});\n",
+    'reexport.ts': "export { dispatchAndObserve as observe } from './native';\n",
+    'helper.js': 'function dispatch(event) { return event; }\nconst dispatchLater = event => dispatch(event);\n',
+    'helper-arrow.ts': 'const dispatch = (count: number) => count + 1;\nexport const next = dispatch(1);\n',
+    'parameter.js': 'function relay(dispatch, message) { return dispatch(message); }\n',
+    'owner.ts': "function dispatchAndObserve(state: any) { return state; }\nexport const cast = (state: any) => (dispatchAndObserve as any)(state);\n",
+    'issue-523.js': [
+      "const { dispatchAndObserve } = require('./native');",
+      '// provider.dispatch(message) is named in this comment only.',
+      'const again = dispatchAndObserve;',
+      'function send(provider, message) {',
+      '  again(message);',
+      '  dispatchAndObserve (message);',
+      '  const { dispatch } = provider;',
+      '  return dispatch.call(provider, message);',
+      '}'
+    ].join('\n')
+  })));
+  assert.deepEqual(sites, [
+    'issue-523.js again(',
+    'issue-523.js dispatch.call(',
+    'issue-523.js dispatchAndObserve(',
+    'issue-523.js { dispatch }',
+    'issue-523.js { dispatchAndObserve }',
+    'owner.ts (dispatchAndObserve as any)(',
+    'parameter.js dispatch(',
+    'reexport.ts { dispatchAndObserve as observe }',
+    'renamed.ts runIt(',
+    'renamed.ts { dispatchAndObserve as runIt }'
+  ]);
+});
 
 // A new dispatch site must go through dispatchParent in src/discord/surface-consumer.js, which attaches the hook.
 test('every dispatch site in src is one the follow-up accounts for', () => {
   const root = path.join(__dirname, '..', 'src');
-  const sites = [];
+  const files = new Map();
   const walk = dir => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       const file = path.join(dir, entry.name);
       if (entry.isDirectory()) walk(file);
-      else if (/\.(c?js|ts)$/.test(entry.name)) {
-        for (const site of dispatchSites(file, fs.readFileSync(file, 'utf8'))) sites.push(`${path.relative(root, file)} ${site}`);
-      }
+      else if (/\.(c?js|ts)$/.test(entry.name)) files.set(path.relative(root, file), fs.readFileSync(file, 'utf8'));
     }
   };
   walk(root);
-  assert.deepEqual(sites.sort(), [
+  assert.deepEqual(dispatchSites(files), [
     'cli/claude-submitted-reoffer.js gateway.providers.claude.dispatch(',
     'discord/surface-consumer.js dispatchAndObserve(',
     'discord/surface-consumer.js { dispatchAndObserve }',
