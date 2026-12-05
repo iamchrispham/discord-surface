@@ -423,6 +423,23 @@ test('the open-transaction check of a call that logs at once takes no lock and w
   }
 });
 
+test('the open-transaction check whose COMMIT is refused reports the refusal and leaves no transaction or lock behind', t => {
+  const store = openStore(t);
+  const { db } = store.state;
+  for (let index = 0; index < 3; index++) store.state.receipt(null, 'fixture', { index });
+  const other = new DatabaseSync(store.db);
+  t.after(() => other.close());
+  other.exec('PRAGMA busy_timeout = 0');
+
+  const running = db.prepare("UPDATE receipts SET kind='touched' WHERE kind='fixture' RETURNING id").iterate();
+  running.next();
+  assert.throws(() => ensureSchemaIndex(db, 'messages_state_idx', null), /cannot commit transaction - SQL statements in progress/);
+  [...running];
+
+  assert.doesNotThrow(() => { db.exec('BEGIN'); db.exec('ROLLBACK'); }, 'the connection has no transaction open');
+  assert.doesNotThrow(() => { other.exec('BEGIN IMMEDIATE'); other.exec('ROLLBACK'); }, 'another connection can take the write lock');
+});
+
 // Exact bytes, since `ulimit -f` counts 512-byte blocks in some shells and 1024-byte blocks in others.
 // The alarm survives exec, so the child ends on its own deadline even while SQLite blocks its event loop.
 const LIMIT_FILE_SIZE = 'import os, resource, signal, sys\nlimit = int(sys.argv[1])\nresource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))\nsignal.alarm(int(sys.argv[2]))\nos.execv(sys.argv[3], sys.argv[3:])\n';
