@@ -27,6 +27,7 @@ const git = (root, args, input) => gitBytes(root, args, input).toString('utf8');
 // A binary is skipped by its name alone, so no byte inside a file, a NUL included, can take it out of the scan.
 const BINARY_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.woff', '.woff2', '.ttf', '.otf', '.zip', '.gz', '.tgz', '.tar']);
 const NOT_UTF8 = 'is not valid UTF-8, so the scan cannot see its characters';
+const NO_BOM = 'looks like UTF-16 or UTF-32 text with no byte order mark, so the scan cannot see its characters';
 const RENAME_BINARY = 'if it is text, save it as UTF-8, and if it is binary, rename it to an extension no tracked text file uses and add that to BINARY_EXTENSIONS in test/source-bidi-characters.test.js';
 const listBinary = extension => `if it is binary, add ${extension} to BINARY_EXTENSIONS in test/source-bidi-characters.test.js, and if it is text, save it as UTF-8`;
 const extensionOf = name => path.extname(name).toLowerCase();
@@ -41,7 +42,7 @@ function diskEntry(root, relativePath) {
     const where = parts.slice(0, depth).join('/');
     let entry;
     try {
-      entry = fs.lstatSync(path.join(root, where), { throwIfNoEntry: false });
+      entry = fs.lstatSync(path.join(root, where), { throwIfNoEntry: false, bigint: true });
     } catch (error) {
       return { refusal: `is tracked, and the scan cannot look it up on disk (${error.code} at ${printable(where)})` };
     }
@@ -52,32 +53,67 @@ function diskEntry(root, relativePath) {
 }
 
 // Listing an extension that tracked text files use would take them out of the scan, and no extension cannot be listed.
-function notUtf8Advice(extension, textExtensions) {
-  return `${NOT_UTF8}: ${extension && !textExtensions.has(extension) ? listBinary(extension) : RENAME_BINARY}`;
+function textAdvice(extension, textExtensions) {
+  return extension && !textExtensions.has(extension) ? listBinary(extension) : RENAME_BINARY;
 }
 
-function joinCopies(staged, disk) {
-  return [...new Set([...staged, ...disk])].map(line => {
-    if (!disk.includes(line)) return [line, ' (staged copy only)'];
-    return [line, staged.includes(line) ? '' : ' (on disk only)'];
+// git treats these spellings as one encoding whatever the case or dash, and one that names no byte order takes it from a byte order mark.
+const WIDE_ENCODING = /^utf-?(16|32)(le|be|le-bom)?$/i;
+
+function decodeWide(bytes, encoding) {
+  const [, bits, order] = encoding.match(WIDE_ENCODING);
+  const little = order ? order.toLowerCase() !== 'be' : bytes[0] === 0xff && bytes[1] === 0xfe;
+  try {
+    if (bits === '16') return new TextDecoder(little ? 'utf-16le' : 'utf-16be', { fatal: true }).decode(bytes);
+    let text = '';
+    for (let at = 0; at < bytes.length; at += 4) text += String.fromCodePoint(little ? bytes.readUInt32LE(at) : bytes.readUInt32BE(at));
+    return text;
+  } catch {
+    return undefined;
+  }
+}
+
+// Latin-script wide text has a NUL in every other byte, and other scripts give bytes from 0x80 up that almost never form valid UTF-8.
+function looksWide(bytes) {
+  return [0, 1].some(parity => {
+    let nul = 0;
+    for (let at = parity; at < bytes.length; at += 2) if (bytes[at] === 0) nul += 1;
+    return nul > 0 && nul * 4 >= bytes.length;
   });
 }
 
-// Reads both copies of every tracked entry: the blob the index names, which a commit records, and the regular file on disk,
+function textOf(bytes, encoding) {
+  if (encoding) return decodeWide(bytes, encoding) ?? { refusal: `is not valid ${encoding}, which its working-tree-encoding attribute names, so the scan cannot see its characters: save it as ${encoding}` };
+  if (!isUtf8(bytes)) return { refusal: NOT_UTF8 };
+  if (looksWide(bytes)) return { refusal: NO_BOM };
+  return bytes.toString('utf8');
+}
+
+function joinCopies(staged, disk, twins) {
+  return [...new Set([...staged, ...disk])].map(line => {
+    if (!disk.includes(line)) return [line, ' (staged copy only)'];
+    if (staged.includes(line)) return [line, ''];
+    return [line, twins.has(line) ? ` (on disk only, one file on disk with ${twins.get(line)})` : ' (on disk only)'];
+  });
+}
+
+// Reads both copies of every tracked entry: the blob the index names, which a commit records, and the entry on disk,
 // which the tests and the package build read. An untracked file is never read, a tracked symlink is never followed, and the scan opens no file outside root.
 function rawBidiLines(root, runGit = (args, input) => scanGit(root, args, input)) {
   const found = [];
   const unreadable = [];
-  const staged = { hits: [], notUtf8: [] };
-  const disk = { hits: [], notUtf8: [] };
+  const staged = { hits: [], refused: [] };
+  const disk = { hits: [], refused: [], twins: new Map() };
   const textExtensions = new Set();
   const labelExtensions = new Map();
-  const read = (copy, label, extension, bytes) => {
-    if (!isUtf8(bytes)) { copy.notUtf8.push(label); labelExtensions.set(label, extension); return; }
+  const read = (copy, label, extension, bytes, encoding, twins) => {
+    const note = line => { if (twins) copy.twins.set(line, twins); return line; };
+    const text = textOf(bytes, encoding);
+    if (typeof text !== 'string') { copy.refused.push(note(`${label}\0${text.refusal}`)); labelExtensions.set(label, extension); return; }
     textExtensions.add(extension);
-    bytes.toString('utf8').split('\n').forEach((line, index) => {
+    text.split('\n').forEach((line, index) => {
       const characters = line.match(BIDI_CONTROL);
-      if (characters) copy.hits.push(`${label}:${index + 1} ${codePoints(characters)}`);
+      if (characters) copy.hits.push(note(`${label}:${index + 1} ${codePoints(characters)}`));
     });
   };
   const paths = new Map();
@@ -123,6 +159,12 @@ function rawBidiLines(root, runGit = (args, input) => scanGit(root, args, input)
   }
   if (failure) throw new Error(`git cat-file answered every entry and then failed: ${failure}`);
   if (offset !== reply.length) throw new Error('git cat-file sent more than the scan asked for');
+  // git stages a file with this attribute as UTF-8 and writes it on disk in the encoding the attribute names.
+  const attributes = runGit(['check-attr', '-z', '--stdin', 'working-tree-encoding'], [...paths.keys()].map(name => `${name}\0`).join('')).toString('utf8').split('\0');
+  const encodings = new Map();
+  for (let at = 0; at + 2 < attributes.length; at += 3) if (WIDE_ENCODING.test(attributes[at + 2])) encodings.set(attributes[at], attributes[at + 2]);
+  const onDisk = [];
+  const sharers = new Map();
   for (const [relativePath, mode] of paths) {
     // A submodule is refused by name above.
     if (mode === '160000') continue;
@@ -131,15 +173,28 @@ function rawBidiLines(root, runGit = (args, input) => scanGit(root, args, input)
     if (refusal) { unreadable.push(`${label} ${refusal}`); continue; }
     // A file git reports deleted has no bytes on disk, and its staged copy is read above.
     if (!entry && deleted.has(relativePath)) continue;
-    const file = path.join(root, relativePath);
-    if (entry?.isSymbolicLink() && mode === '120000') continue;
-    if (!entry?.isFile()) { unreadable.push(`${label} is tracked but is not a file on disk`); continue; }
-    if (!BINARY_EXTENSIONS.has(extensionOf(relativePath))) read(disk, label, extensionOf(relativePath), fs.readFileSync(file));
+    const link = entry?.isSymbolicLink() && mode === '120000';
+    if (!link && !entry?.isFile()) { unreadable.push(`${label} is tracked but is not a file on disk`); continue; }
+    if (BINARY_EXTENSIONS.has(extensionOf(relativePath))) continue;
+    const file = `${entry.dev}:${entry.ino}`;
+    if (!sharers.has(file)) sharers.set(file, []);
+    sharers.get(file).push(label);
+    onDisk.push({ relativePath, label, link, file });
   }
-  unreadable.push(...joinCopies(staged.notUtf8, disk.notUtf8).map(([label, where]) => `${label}${where} ${notUtf8Advice(labelExtensions.get(label), textExtensions)}`));
+  for (const { relativePath, label, link, file } of onDisk) {
+    const where = path.join(root, relativePath);
+    // A symlink's staged copy is its target text, so on disk the target is read without following the link.
+    const bytes = link ? fs.readlinkSync(where, { encoding: 'buffer' }) : fs.readFileSync(where);
+    read(disk, label, extensionOf(relativePath), bytes, link ? undefined : encodings.get(relativePath), sharers.get(file).filter(name => name !== label).join(', '));
+  }
+  unreadable.push(...joinCopies(staged.refused, disk.refused, disk.twins).map(([entry, where]) => {
+    const [label, refusal] = entry.split('\0');
+    const advised = refusal === NOT_UTF8 || refusal === NO_BOM;
+    return `${label}${where} ${refusal}${advised ? `: ${textAdvice(labelExtensions.get(label), textExtensions)}` : ''}`;
+  }));
   assert.deepEqual(unreadable, [], 'git tracks entries the scan cannot read');
   assert.ok(requests.length > 0, `git tracks no file outside the binary extensions under ${root}, so there is nothing to scan`);
-  return [...found, ...joinCopies(staged.hits, disk.hits).map(([line, where]) => `${line}${where}`)];
+  return [...found, ...joinCopies(staged.hits, disk.hits, disk.twins).map(([line, where]) => `${line}${where}`)];
 }
 
 function assertNoRawBidi(root) {
@@ -181,20 +236,18 @@ test('a raw override character in a root or nested tracked file fails the check'
 test('a character in the staged copy fails the check when the file on disk is clean', t => {
   const marked = `const a = '${OVERRIDE}';\n`;
   const root = trackedFixture(t, {
-    'README.md': '# Title\n', 'deleted.ts': marked, 'ident.ts': `// $Id: ${OVERRIDE} $\n`, 'skipped.ts': marked, 'smudged.ts': marked, 'staged.ts': marked, 'wide.ts': marked
+    'README.md': '# Title\n', 'deleted.ts': marked, 'ident.ts': `// $Id: ${OVERRIDE} $\n`, 'skipped.ts': marked, 'smudged.ts': marked, 'staged.ts': marked
   });
-  fs.writeFileSync(path.join(root, '.gitattributes'), 'ident.ts ident\nsmudged.ts filter=strip\nwide.ts working-tree-encoding=UTF-16LE\n');
+  fs.writeFileSync(path.join(root, '.gitattributes'), 'ident.ts ident\nsmudged.ts filter=strip\n');
   git(root, ['add', '.gitattributes']);
   git(root, ['config', 'filter.strip.smudge', "perl -pe 's/\\xe2\\x80\\xae//g'"]);
-  for (const name of ['ident.ts', 'smudged.ts', 'wide.ts']) fs.rmSync(path.join(root, name));
-  git(root, ['checkout', '--', 'ident.ts', 'smudged.ts', 'wide.ts']);
-  // A git built without iconv cannot write this file, so the checkout or this line fails instead of the test passing.
-  assert.deepEqual(fs.readFileSync(path.join(root, 'wide.ts')), Buffer.from(marked, 'utf16le'));
+  for (const name of ['ident.ts', 'smudged.ts']) fs.rmSync(path.join(root, name));
+  git(root, ['checkout', '--', 'ident.ts', 'smudged.ts']);
   git(root, ['update-index', '--skip-worktree', 'skipped.ts']);
   for (const name of ['skipped.ts', 'staged.ts']) fs.writeFileSync(path.join(root, name), 'const a = 1;\n');
   fs.rmSync(path.join(root, 'deleted.ts'));
   for (const name of ['ident.ts', 'skipped.ts', 'smudged.ts', 'staged.ts']) assert.equal(fs.readFileSync(path.join(root, name), 'utf8').includes(OVERRIDE), false);
-  assert.deepEqual(rawBidiLines(root), ['deleted.ts', 'ident.ts', 'skipped.ts', 'smudged.ts', 'staged.ts', 'wide.ts'].map(name => `${name}:1 U+202E (staged copy only)`));
+  assert.deepEqual(rawBidiLines(root), ['deleted.ts', 'ident.ts', 'skipped.ts', 'smudged.ts', 'staged.ts'].map(name => `${name}:1 U+202E (staged copy only)`));
 });
 
 test('a character on disk fails the check when the staged copy is clean', t => {
@@ -208,6 +261,28 @@ test('a character on disk fails the check when the staged copy is clean', t => {
   assert.deepEqual(fs.readFileSync(path.join(root, 'latin.js')), latin);
   fs.writeFileSync(path.join(root, 'edited.ts'), `const a = '${OVERRIDE}';\n`);
   assert.deepEqual(rawBidiLines(root), ['edited.ts:1 U+202E (on disk only)', 'latin.js:1 U+202E (on disk only)']);
+});
+
+test('a file whose working-tree-encoding is UTF-16 or UTF-32 has its disk copy read in that encoding, so an unstaged edit fails the check', t => {
+  const encodings = { 'be.ts': 'UTF-16BE', 'be32.ts': 'utf-32be', 'bom.ts': 'UTF-16', 'bom32.ts': 'UTF-32', 'le.ts': 'UTF16LE', 'le32.ts': 'UTF-32LE', 'lebom.ts': 'UTF-16LE-BOM' };
+  const names = Object.keys(encodings);
+  const marked = `const a = '${OVERRIDE}';\n`;
+  const root = trackedFixture(t, { 'README.md': '# Title\n', ...Object.fromEntries(names.map(name => [name, marked])) });
+  fs.writeFileSync(path.join(root, '.gitattributes'), names.map(name => `${name} working-tree-encoding=${encodings[name]}\n`).join(''));
+  git(root, ['add', '.gitattributes']);
+  for (const name of names) fs.rmSync(path.join(root, name));
+  git(root, ['checkout', '--', ...names]);
+  // A git built without iconv cannot write these files, so the checkout or this line fails instead of the test passing.
+  assert.deepEqual(fs.readFileSync(path.join(root, 'le.ts')), Buffer.from(marked, 'utf16le'));
+  // Staging a clean copy leaves the character, written by git in each encoding, as an edit not staged yet.
+  const clean = git(root, ['hash-object', '-w', '--stdin'], 'const a = 1;\n').trim();
+  for (const name of names) git(root, ['update-index', '--cacheinfo', `100644,${clean},${name}`]);
+  assert.deepEqual(rawBidiLines(root), names.map(name => `${name}:1 U+202E (on disk only)`));
+  fs.writeFileSync(path.join(root, 'le.ts'), Buffer.from([0x41]));
+  fs.writeFileSync(path.join(root, 'le32.ts'), Buffer.from([0x00, 0x00, 0x11, 0x00]));
+  assert.throws(() => rawBidiLines(root), {
+    actual: ['le.ts', 'le32.ts'].map(name => `${name} (on disk only) is not valid ${encodings[name]}, which its working-tree-encoding attribute names, so the scan cannot see its characters: save it as ${encodings[name]}`)
+  });
 });
 
 test('a tracked name that holds a control character fails the check', t => {
@@ -258,7 +333,17 @@ test('a symlink to a parent folder cannot make the scan loop, no tracked symlink
   assert.deepEqual(rawBidiLines(root), ['src/raw.ts:1 U+202E']);
   fs.symlinkSync(`x${OVERRIDE}y`, path.join(root, 'src', 'odd'));
   git(root, ['add', '--force', 'src/odd']);
-  assert.deepEqual(rawBidiLines(root), ['src/odd:1 U+202E (staged copy only)', 'src/raw.ts:1 U+202E']);
+  assert.deepEqual(rawBidiLines(root), ['src/odd:1 U+202E', 'src/raw.ts:1 U+202E']);
+});
+
+test('a tracked symlink re-pointed on disk has its new target text scanned', t => {
+  const root = trackedFixture(t, { 'README.md': '# Title\n' });
+  fs.symlinkSync('README.md', path.join(root, 'link.md'));
+  git(root, ['add', 'link.md']);
+  assert.deepEqual(rawBidiLines(root), []);
+  fs.rmSync(path.join(root, 'link.md'));
+  fs.symlinkSync(`x${OVERRIDE}y`, path.join(root, 'link.md'));
+  assert.deepEqual(rawBidiLines(root), ['link.md:1 U+202E (on disk only)']);
 });
 
 test('a folder where git tracks no text file fails the check instead of passing', t => {
@@ -324,6 +409,17 @@ test('a tracked file that is not valid UTF-8 fails the check by name, and the ad
   assert.deepEqual(rawBidiLines(marked), ['src/bom.ts:1 U+202E']);
 });
 
+test('a text file in UTF-16 with no byte order mark fails the check by name, in the staged copy and on disk', t => {
+  const wide = Buffer.from(`const a = '${OVERRIDE}';\n`, 'utf16le');
+  // Every byte is below 0x80, so both copies are valid UTF-8 and only the NUL bytes give the encoding away.
+  assert.equal(isUtf8(wide), true);
+  const root = trackedFixture(t, { 'README.md': '# Title\n', 'src/be.ts': Buffer.from(wide).swap16(), 'src/edited.ts': 'const a = 1;\n', 'src/le.ts': wide });
+  fs.writeFileSync(path.join(root, 'src', 'edited.ts'), wide);
+  assert.throws(() => rawBidiLines(root), {
+    actual: [`src/be.ts ${NO_BOM}: ${RENAME_BINARY}`, `src/le.ts ${NO_BOM}: ${RENAME_BINARY}`, `src/edited.ts (on disk only) ${NO_BOM}: ${RENAME_BINARY}`]
+  });
+});
+
 test('two tracked names that are one file on disk each have their staged copy read', t => {
   const root = trackedFixture(t, { 'README.md': '# Title\n', 'docs/a.md': '# A\n', 'docs/café.md': '# Cafe\n' });
   const hidden = git(root, ['hash-object', '-w', '--stdin'], `see ${OVERRIDE}here\n`).trim();
@@ -333,6 +429,24 @@ test('two tracked names that are one file on disk each have their staged copy re
   }
   // A disk that keeps case and Unicode form apart has no file for two twins and git reports them deleted; on either disk only the staged copy holds it.
   assert.deepEqual(rawBidiLines(root), ['README.MD', 'docs/b.md', 'docs/café.md'].map(twin => `${twin}:1 U+202E (staged copy only)`));
+});
+
+test('a character on disk under two tracked names for one file says the names share it', t => {
+  const marked = `see ${OVERRIDE}here\n`;
+  const stage = (root, name, text) => git(root, ['update-index', '--add', '--cacheinfo', `100644,${git(root, ['hash-object', '-w', '--stdin'], text).trim()},${name}`]);
+  const linked = trackedFixture(t, { 'README.md': '# Title\n', 'docs/a.md': marked });
+  fs.linkSync(path.join(linked, 'docs', 'a.md'), path.join(linked, 'docs', 'b.md'));
+  stage(linked, 'docs/a.md', '# A\n');
+  stage(linked, 'docs/b.md', marked);
+  assert.deepEqual(rawBidiLines(linked), ['docs/b.md:1 U+202E', 'docs/a.md:1 U+202E (on disk only, one file on disk with docs/b.md)']);
+  const cased = trackedFixture(t, { 'README.md': marked });
+  stage(cased, 'README.md', '# Title\n');
+  stage(cased, 'README.MD', marked);
+  // A disk that keeps case apart has no file for README.MD, so git reports it deleted and the edit on disk is README.md's own.
+  const ignoresCase = fs.existsSync(path.join(cased, 'README.MD'));
+  assert.deepEqual(rawBidiLines(cased), ignoresCase
+    ? ['README.MD:1 U+202E', 'README.md:1 U+202E (on disk only, one file on disk with README.MD)']
+    : ['README.MD:1 U+202E (staged copy only)', 'README.md:1 U+202E (on disk only)']);
 });
 
 test('every stage of an unmerged path is read, and its file on disk once', t => {
@@ -435,18 +549,17 @@ test('a tracked folder replaced on disk by a file fails the check by name when g
 
 test('a tracked file under a folder the scan cannot search fails the check by name instead of being taken as deleted', t => {
   const root = trackedFixture(t, { 'README.md': '# Title\n', 'src/nested/a.ts': '1;\n' });
-  fs.writeFileSync(path.join(root, 'src', 'nested', 'a.ts'), `const a = '${OVERRIDE}';\n`);
   const folder = path.join(root, 'src', 'nested');
-  fs.chmodSync(folder, 0o000);
+  // An empty folder that keeps its read bit can still be removed, so a run killed before the mode is restored leaves nothing stuck.
+  fs.rmSync(path.join(folder, 'a.ts'));
+  fs.chmodSync(folder, 0o644);
   try {
     let searchable = true;
-    try { fs.readdirSync(folder); } catch { searchable = false; }
-    // A user that mode 000 does not stop, such as root, reads the file, so the check reports its line instead.
-    if (searchable) assert.deepEqual(rawBidiLines(root), ['src/nested/a.ts:1 U+202E (on disk only)']);
-    else {
-      assert.equal(git(root, ['ls-files', '--deleted']), 'src/nested/a.ts\n');
-      assert.throws(() => rawBidiLines(root), { actual: ['src/nested/a.ts is tracked, and the scan cannot look it up on disk (EACCES at src/nested/a.ts)'] });
-    }
+    try { fs.lstatSync(path.join(folder, 'a.ts'), { throwIfNoEntry: false }); } catch { searchable = false; }
+    assert.equal(git(root, ['ls-files', '--deleted']), 'src/nested/a.ts\n');
+    // A user the mode does not stop, such as root, finds the file gone, as git does.
+    if (searchable) assert.deepEqual(rawBidiLines(root), []);
+    else assert.throws(() => rawBidiLines(root), { actual: ['src/nested/a.ts is tracked, and the scan cannot look it up on disk (EACCES at src/nested/a.ts)'] });
   } finally {
     fs.chmodSync(folder, 0o755);
   }
