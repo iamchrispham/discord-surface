@@ -118,6 +118,20 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     }
   }
 
+  // Every parent dispatch goes through here, so a not-submitted result always blocks the session's queue and reaches
+  // the follow-up, whichever path made the dispatch.
+  function dispatchParent(message, ownerEntry, refreshDispatchBlock, options, onOutcome = null) {
+    return dispatchAndObserve(state, message.id, providers, {
+      ...observeOptions,
+      ...options,
+      onDispatchOutcome: outcome => {
+        blockOnNotSubmitted(message, outcome, ownerEntry);
+        refreshDispatchBlock();
+        onOutcome?.(outcome);
+      }
+    });
+  }
+
   function courierDispatchError(status) {
     return new Error(`courier dispatch ${status}`);
   }
@@ -264,21 +278,15 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
             ownerEntry.dispatchBlocked = true;
             return { status: COURIER_OUTCOMES.NOT_SUBMITTED, message: state.getMessage(message.id) };
           }
-          result = await dispatchAndObserve(state, message.id, providers, {
-            ...observeOptions,
+          result = await dispatchParent(message, ownerEntry, refreshDispatchBlock, {
             signal: pickupDeadline?.signal || taskSignal,
             continueUntilFinal,
             ...(dispatchOverride ? { dispatch: dispatchOverride } : {}),
-            onDispatchOutcome: outcome => {
-              blockOnNotSubmitted(message, outcome, ownerEntry);
-              refreshDispatchBlock();
-              settleDispatchOutcome?.(outcome);
-            },
             onSubmitted: submitted => {
               settleHandoff?.({ status: 'observing', message: submitted });
               pickupDeadline?.arm();
             }
-          });
+          }, outcome => settleDispatchOutcome?.(outcome));
           if (await pickupDeadline?.shouldDispatchParent()) {
             if (isCodexWatcherNotice(message)) {
               result = {
@@ -287,15 +295,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
                 error: new Error('Codex watcher notice requires a matching courier route')
               };
             } else {
-              result = await dispatchAndObserve(state, message.id, providers, {
-                ...observeOptions,
-                signal: taskSignal,
-                continueUntilFinal,
-                onDispatchOutcome: outcome => {
-                  blockOnNotSubmitted(message, outcome, ownerEntry);
-                  refreshDispatchBlock();
-                }
-              });
+              result = await dispatchParent(message, ownerEntry, refreshDispatchBlock, { signal: taskSignal, continueUntilFinal });
             }
           }
           const promoted = state.getMessage(message.id);
@@ -437,11 +437,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
                 error: new Error('Codex watcher notice requires a matching courier route')
               };
             } else {
-              result = await dispatchAndObserve(state, message.id, providers, {
-                ...observeOptions,
-                signal: taskSignal,
-                continueUntilFinal
-              });
+              result = await dispatchParent(message, ownerEntry, refreshDispatchBlock, { signal: taskSignal, continueUntilFinal });
             }
           }
         } finally {

@@ -11,6 +11,7 @@ const { CodexProvider } = require('../src/native');
 const { MESSAGE_STATES, NOT_SUBMITTED_NOTICE_RECEIPTS, READINESS, SurfaceState } = require('../src/state');
 const { CLAUDE_ID, CLI_PATH, CODEX_ID, fixture } = require('./surface-fixtures');
 const { createWatcherFixture } = require('./helpers/watcher-retired-recovery.cjs');
+const { fixture: courierFixture, humanMessage } = require('./courier-route-fixture');
 
 const SECOND_ID = '7c7c7c7c-7c7c-4c7c-8c7c-7c7c7c7c7c7c';
 const START = Date.parse('2026-12-04T12:00:00.000Z');
@@ -253,6 +254,126 @@ test('a retry that is refused stands the timer down, and a reconnect pass delive
   await h.gateway.reconcilePending(new Date(Date.now() + 1000).toISOString());
   await until(() => submittedOrder(h.state).includes('200'), 'the reconnect pass delivery');
   assert.equal(h.calls.length, 3);
+});
+
+test('a refusal on another path ends the queued timed retry', async t => {
+  let attempt = 0;
+  const h = harness(t, { run: async () => [noAnswer, refused][attempt++]?.() || submitted() });
+  await failOnce(h);
+  assert.equal(h.gateway.recoveryHandoff.keys().includes(KEY), true);
+  await h.gateway.reconcilePending(new Date(Date.now() + 1000).toISOString());
+  await until(() => h.calls.length === 2, 'the refused reconnect attempt');
+  await h.gateway.consumer.waitForNativeWork();
+  await standsDown(t, h);
+  assert.equal(h.calls.length, 2);
+  assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.ACCEPTED);
+});
+
+test('after a refusal, a later attempt with no answer starts the timed retry again', async t => {
+  let attempt = 0;
+  const h = harness(t, { run: async () => [refused, noAnswer][attempt++]?.() || submitted() });
+  await failOnce(h);
+  assert.equal(h.gateway.recoveryHandoff.keys().includes(KEY), false);
+  await h.gateway.reconcilePending(new Date(Date.now() + 1000).toISOString());
+  await until(() => h.calls.length === 2, 'the reconnect attempt with no answer');
+  await h.gateway.consumer.waitForNativeWork();
+  await advanceUntil(t, () => submittedOrder(h.state).includes('200'), 'the timed retry');
+  assert.equal(h.calls.length, 3);
+});
+
+test('a parent dispatch resumed after a restart gets the notice and the timer, and the next message follows', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: START });
+  const f = courierFixture(t, { includeInitialAgent: false });
+  f.state.setBindingReadiness('1000', 'ready');
+  const log = [];
+  const posts = [];
+  const answered = new Set();
+  const gateways = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, request) => {
+    if (request?.method !== 'POST') return { ok: true, status: 204 };
+    posts.push(JSON.parse(request.body).content);
+    return { ok: true, status: 200, json: async () => ({ id: `posted-${posts.length}` }) };
+  };
+  t.after(async () => {
+    t.mock.timers.reset();
+    for (const gateway of gateways) await gateway.stop().catch(() => {});
+    globalThis.fetch = originalFetch;
+  });
+  const makeGateway = state => {
+    const channel = { id: '1000', guildId: '100', topic: '', async send() { return { id: 'sent' }; }, messages: { fetch: async () => new Map() } };
+    const gateway = new DiscordGateway({
+      state,
+      client: { user: { id: 'bot-1' }, channels: { fetch: async () => channel }, on() {}, off() {}, async destroy() {} },
+      courierRoute: { routeId: f.route.routeId },
+      observeOptions: { timeoutMs: 5000 },
+      providers: {
+        codex: {
+          async dispatchCourier() { log.push('courier'); return submitted(); },
+          async dispatch(message) {
+            if (message.id === '9010' && !log.includes('parent 9010 no answer')) {
+              log.push('parent 9010 no answer');
+              return noAnswer();
+            }
+            log.push(`parent ${message.id} submitted`);
+            answered.add(message.id);
+            return submitted();
+          },
+          async observe(message, _outcome, options) {
+            if (answered.has(message.id)) return { text: 'answer' };
+            return new Promise(resolve => options?.signal?.addEventListener('abort', () => resolve({ stopped: true }), { once: true }));
+          }
+        }
+      }
+    });
+    gateway.ready = true;
+    gateway.discordToken = 'fake-token';
+    gateway.client.rest = {};
+    gateways.push(gateway);
+    return gateway;
+  };
+  const first = makeGateway(f.state);
+  first.consumer.processAccepted(humanMessage(f, '9010'), null, { continueUntilFinal: true }).catch(() => {});
+  await until(() => log.length === 1, 'the courier dispatch');
+  await first.stop();
+  const reopened = new SurfaceState(f.dbPath);
+  f.replaceState(reopened);
+  const restarted = makeGateway(reopened);
+  restarted.reconcilePending(new Date(Date.now() + 1000).toISOString()).catch(() => {});
+  await advanceUntil(t, () => log.includes('parent 9010 no answer'), 'the parent dispatch after the pickup deadline');
+  await until(() => posts.length === 1, 'the notice');
+  assert.equal(restarted.recoveryHandoff.keys().includes('not-submitted 9010'), true);
+  await restarted.consumer.waitForNativeWork();
+  restarted.consumer.processAccepted(humanMessage(f, '9011', 'later instruction'), null, { continueUntilFinal: true }).catch(() => {});
+  await advanceUntil(t, () => reopened.getMessage('9011').state === MESSAGE_STATES.REPLIED, 'the later message reply', 30_000);
+  assert.deepEqual(log, ['courier', 'parent 9010 no answer', 'parent 9010 submitted', 'courier', 'parent 9011 submitted']);
+  assert.equal(reopened.getMessage('9010').state, MESSAGE_STATES.REPLIED);
+  assert.deepEqual(posts.filter(content => content.startsWith('A delivery attempt')), [RETRY_NOTICE]);
+});
+
+// A new dispatch site must go through dispatchParent in src/discord/surface-consumer.js, which attaches the hook.
+test('every dispatch site in src is one the follow-up accounts for', () => {
+  const root = path.join(__dirname, '..', 'src');
+  const sites = [];
+  const walk = dir => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const file = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(file);
+      else if (/\.(c?js|ts)$/.test(entry.name)) {
+        for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+          const call = line.match(/[\w.\]\[]*\.dispatch\(|\bdispatchAndObserve\(/);
+          if (call && !/function dispatchAndObserve\(/.test(line)) sites.push(`${path.relative(root, file)} ${call[0]}`);
+        }
+      }
+    }
+  };
+  walk(root);
+  assert.deepEqual(sites.sort(), [
+    'cli/claude-submitted-reoffer.js gateway.providers.claude.dispatch(',
+    'discord/surface-consumer.js dispatchAndObserve(',
+    'native.ts options.dispatch(',
+    'native.ts provider.dispatch('
+  ]);
 });
 
 test('a Claude delivery that is not submitted gets no notice and no timer', async t => {

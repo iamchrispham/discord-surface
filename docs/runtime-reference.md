@@ -220,7 +220,8 @@ message not submitted. Each send has a 30 second limit. A send that ends or reac
 before the request is written is not submitted, and one that does so after the request is
 written but before Codex replies is uncertain. When the app server fails to start, exits or
 reaches the limit before it replies, the Gateway tries the message again by itself, as described
-under Delivery and recovery. A refusal is not tried again that way. The provider observes only
+under Delivery and recovery. A refusal is not tried again that way, and it ends a timed retry
+already queued for the message. The provider observes only
 the matching session JSONL file and does not select a task by name, newest activity, directory,
 or process ID. The runtime never adds approval bypass flags.
 
@@ -719,13 +720,18 @@ limit before replying, the reply reads `A delivery attempt for this message got 
 <error>. The Gateway will retry it on its own, and a refused retry waits for a restart or
 reconnect.`, and the recovery hand-off tries the message again under the key `not-submitted
 <message ID>`. Each retry that again gets no answer queues the next one. The retries end when an
-attempt is submitted, refused or uncertain, when the message is no longer `accepted`, when its
-binding is released, replaced or not ready, or when the Gateway stops. A refused message, or one
+attempt is submitted, refused or uncertain, whether the timer or another path such as a recovery
+pass made it, when the message is no longer `accepted`, when its binding is released, replaced or
+not ready, or when the Gateway stops. A later attempt that again gets no answer starts them over.
+A refused message, or one
 whose binding is not ready, waits for the next recovery pass, and an uncertain one is never
 retried. Otherwise the reply reads `A delivery attempt for this message did not go through:
 <error>. It will be tried again when the Gateway restarts or its connection recovers.`, and the
-message waits for the next recovery pass. A message delivered through a courier route gets neither
-the reply nor the timed retry, because the courier's own recovery owns it. `status` lists under
+message waits for the next recovery pass. On a courier route, a delivery the courier makes itself
+gets neither the reply nor the timed retry, because the courier's own recovery owns it. When the
+courier does not pick the message up in time and the Gateway delivers it to the parent session
+instead, that delivery gets both, in a running Gateway and when a recovery pass resumes the
+message after a restart. `status` lists under
 `held` every message that had a not-submitted attempt and is still `accepted` or is being
 dispatched again, for any provider or route and including one whose binding has since been
 released, with its error and `heldSince`, the time of its first not-submitted attempt. A process

@@ -29,6 +29,10 @@ function notSubmittedNoticeText(error, retrying) {
 // After a real dispatch ends not submitted: one durable notice on the message, and a timed retry when the app server gave
 // no answer. The recovery hand-off owns the timer, so stop clears it and a hung attempt holds no other work.
 function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, stopping, track }) {
+  // One entry per message with a timed retry queued. A refusal on any path marks it, so the retry stands down, and a
+  // later attempt with no answer starts a fresh entry. Memory only, as the queued retry is.
+  const queuedRetries = new Map();
+
   function sendNotice(message, outcome) {
     const retrying = outcome.noAnswer === true;
     let started;
@@ -54,6 +58,9 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
   }
 
   async function retryHeld(messageId) {
+    const queued = queuedRetries.get(messageId);
+    queuedRetries.delete(messageId);
+    if (queued?.refused) return HANDOFF_NOT_RUN;
     const held = state.getMessage(messageId);
     if (held?.state !== MESSAGE_STATES.ACCEPTED) return HANDOFF_NOT_RUN;
     const binding = state.currentMessageBinding(held);
@@ -68,9 +75,13 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
     const held = state.getMessage(message.id);
     if (stopping() || held?.state !== MESSAGE_STATES.ACCEPTED || !FOLLOW_UP_PROVIDERS.includes(held.provider)) return;
     sendNotice(message, outcome);
-    if (outcome.noAnswer === true) {
-      recoveryHandoff.retry(`not-submitted ${message.id}`, () => retryHeld(message.id), outcome.error);
+    if (outcome.noAnswer !== true) {
+      const queued = queuedRetries.get(message.id);
+      if (queued) queued.refused = true;
+      return;
     }
+    queuedRetries.set(message.id, { refused: false });
+    recoveryHandoff.retry(`not-submitted ${message.id}`, () => retryHeld(message.id), outcome.error);
   }
 
   return { noteNotSubmitted };
