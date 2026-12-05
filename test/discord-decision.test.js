@@ -391,7 +391,7 @@ test('a pass and its decision recovery that fail on one cause count as one faile
   assert.equal(handoff.length, 2);
 });
 
-test('a decision rerun that finds a newer connection tries nothing and writes no recovered line', { timeout: 30000 }, async t => {
+test('a decision rerun that finds a newer connection tries nothing and writes a closing line, not a recovered one', { timeout: 30000 }, async t => {
   const { f, lines } = await heldClick(t);
   failOnce(f.state, 'listDecisionPendingWork');
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -408,12 +408,15 @@ test('a decision rerun that finds a newer connection tries nothing and writes no
 
   assert.equal(f.dispatches.length, 0);
   assert.equal(f.state.listDecisionPendingWork().length, 1);
-  assert.deepEqual(handoffLines(lines), ['recovery hand-off for decision recovery all channels failed: database is locked']);
+  const [failed, closing, ...rest] = handoffLines(lines);
+  assert.deepEqual({ failed, rest }, { failed: 'recovery hand-off for decision recovery all channels failed: database is locked', rest: [] });
+  assert.match(closing, /^recovery hand-off for decision recovery all channels ended without recovering after \d+ seconds?, 1 failed run: another recovery owns the work$/);
   // The newer connection's recovery owns the click, so a later failure there is a new first line.
   failOnce(f.state, 'listDecisionPendingWork');
   await f.gateway.reconcilePending();
   await f.gateway.decisionRecoveryPromise;
-  assert.equal(handoffLines(lines).length, 2, lines.join('\n'));
+  assert.equal(handoffLines(lines).at(-1), 'recovery hand-off for decision recovery all channels failed: database is locked', lines.join('\n'));
+  assert.equal(handoffLines(lines).length, 3, lines.join('\n'));
   f.gateway.recoveryHandoff.clear();
 });
 
