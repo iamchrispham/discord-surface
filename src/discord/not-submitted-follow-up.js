@@ -57,10 +57,7 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
     })());
   }
 
-  async function retryHeld(messageId) {
-    const queued = queuedRetries.get(messageId);
-    queuedRetries.delete(messageId);
-    if (queued?.refused) return HANDOFF_NOT_RUN;
+  async function deliverHeld(messageId) {
     const held = state.getMessage(messageId);
     if (held?.state !== MESSAGE_STATES.ACCEPTED) return HANDOFF_NOT_RUN;
     const binding = state.currentMessageBinding(held);
@@ -69,6 +66,14 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
     // Any real dispatch of the message that again gets no answer, this one or work already in flight, queues this key
     // from its own outcome, so only a submission counts as recovered.
     return outcome?.status === 'submitted' ? outcome : HANDOFF_NOT_RUN;
+  }
+
+  // A thrown run keeps its entry for the requeued run, and an entry written since is not this run's to remove.
+  async function retryHeld(messageId) {
+    const queued = queuedRetries.get(messageId);
+    const result = queued?.refused ? HANDOFF_NOT_RUN : await deliverHeld(messageId);
+    if (queuedRetries.get(messageId) === queued) queuedRetries.delete(messageId);
+    return result;
   }
 
   function noteNotSubmitted(message, outcome) {
