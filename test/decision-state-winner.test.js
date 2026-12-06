@@ -17,7 +17,7 @@ const {
   UnresolvedWorkError,
   SurfaceState
 } = require('../src/state');
-const { raisedInTransaction } = require('../src/state/errors');
+const { raisedInTransaction } = require('./helpers/transaction-stage.cjs');
 const { NATIVE_ID, fixture, closeFixture, presentation, click, decisionInteraction, decisionJson, presented, materializedWinner, canonicalRoute } = require('./decision-state-fixture');
 
 test('click admission is authenticated, duplicate-safe, and continuation-preserving', () => {

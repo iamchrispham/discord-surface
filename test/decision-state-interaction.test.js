@@ -17,7 +17,7 @@ const {
   UnresolvedWorkError,
   SurfaceState
 } = require('../src/state');
-const { raisedInTransaction } = require('../src/state/errors');
+const { raisedInTransaction } = require('./helpers/transaction-stage.cjs');
 const { NATIVE_ID, fixture, closeFixture, presentation, click, decisionInteraction, decisionJson, presented, materializedWinner, canonicalRoute } = require('./decision-state-fixture');
 const UNBIND_UNRESOLVED = error => error instanceof UnresolvedWorkError && /cannot unbind while work is unresolved/.test(error.message) &&
   !raisedInTransaction(error);
@@ -164,6 +164,10 @@ test('getMessage exposes validated decision context and rejects malformed decisi
     const malformed = { ...JSON.parse(origin.detail), canonicalSource: DECISION_WINNER_SOURCES.CLAIM };
     state.db.prepare('UPDATE receipts SET detail=? WHERE id=?').run(JSON.stringify(malformed), origin.id);
     assert.throws(() => state.getMessage('interaction-1'), /decision interaction origin is invalid/);
+    const nonTextAnswer = { ...JSON.parse(origin.detail), answer: 7 };
+    state.db.prepare('UPDATE receipts SET detail=? WHERE id=?').run(JSON.stringify(nonTextAnswer), origin.id);
+    assert.throws(() => state.getMessage('interaction-1'), /decision interaction origin is invalid/,
+      'a text field that is not text is refused before it is compared with native custody');
   } finally {
     closeFixture(fixtureState);
   }

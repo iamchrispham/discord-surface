@@ -9,7 +9,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { runDirectPost } = require('../src/direct-post');
-const { raisedInTransaction } = require('../src/state/errors');
+const { raisedInTransaction } = require('./helpers/transaction-stage.cjs');
 const {
   CODEX_A, CODEX_B, CODEX_C, CLAUDE_A, CLAUDE_B, GUILD, createFixture, bindConductor,
   bindOrdinary, bindOrdinaryClaude, enroll, seedQueuedWork, seedAttempt, seedOutcome,
@@ -453,9 +453,10 @@ test('stale expected-binding refusal and enrollment/intake proof checks are pres
   assert.throws(() => f.state.unbind('101', { expectedBinding: { ...binding, generation: binding.generation + 1 } }),
     /stale/, 'stale expected binding is refused');
   enroll(f, '101');
-  assert.throws(() => f.state.rebind(rebindRequest(f, '101', CODEX_C, 'codex'), {}), /observed intake cutoff/,
+  const refusedBeforeTransaction = error => /observed intake cutoff/.test(error.message) && !raisedInTransaction(error);
+  assert.throws(() => f.state.rebind(rebindRequest(f, '101', CODEX_C, 'codex'), {}), refusedBeforeTransaction,
     'active enrollments require an observed intake cutoff');
-  assert.throws(() => f.state.handoffConductor(handoffConductorRequest(f, binding, CODEX_C)), /observed intake cutoff/,
+  assert.throws(() => f.state.handoffConductor(handoffConductorRequest(f, binding, CODEX_C)), refusedBeforeTransaction,
     'conductor handoff preserves the enrollment proof gate');
   assert.throws(() => f.state.rebind(rebindRequest(f, '101', CODEX_C, 'codex'), {
     intakeCutoff: '500', enrollmentProof: { parentChannelId: '101', enrollments: [] }
