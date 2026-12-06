@@ -1,5 +1,8 @@
 const { ensureSchemaIndex, logRebuiltAfter } = require('./indexes');
 
+// Covers a version another writer sets back a few times, and ends one that never stops long before the call stack runs out.
+const MAX_SCHEMA_1_1_RUNS = 10;
+
 function createSchemaMigration({ SCHEMA_VERSION, StateCorruptError, parseJson, compareDiscordIds, READINESS, now }) {
   // Every read that decides a write happens under the write lock, so an open that waited for another open's step finds it done.
   function underWriteLock(state, change) {
@@ -47,7 +50,7 @@ function createSchemaMigration({ SCHEMA_VERSION, StateCorruptError, parseJson, c
   }
 
   return {
-    migrateSchema() {
+    migrateSchema(schema11Runs = 0) {
     underWriteLock(this, rebuilt => {
       const version = this.db.prepare("SELECT value FROM meta WHERE key='schema'").get();
       if (!version) throw new StateCorruptError('state schema metadata is missing');
@@ -71,10 +74,13 @@ function createSchemaMigration({ SCHEMA_VERSION, StateCorruptError, parseJson, c
         return currentShape;
       }
       if (version.value === '1.1') {
+        if (schema11Runs === MAX_SCHEMA_1_1_RUNS) {
+          throw new StateCorruptError(`state schema is still 1.1 after ${MAX_SCHEMA_1_1_RUNS} runs of its migration step: another writer keeps setting the version back`);
+        }
         const bindings = this.tableColumns('bindings');
         const messages = this.tableColumns('messages');
         if (!bindings.has('category_id')) this.db.exec('ALTER TABLE bindings ADD COLUMN category_id TEXT');
-        if (!bindings.has('active')) this.db.exec('ALTER TABLE bindings ADD COLUMN active INTEGER NOT NULL DEFAULT 1');
+        if (!bindings.has('active')) this.db.exec('ALTER TABLE bindings ADD COLUMN active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0, 1))');
         if (!messages.has('reply_next_part')) this.db.exec('ALTER TABLE messages ADD COLUMN reply_next_part INTEGER NOT NULL DEFAULT 0');
         if (!messages.has('observer_cursor')) this.db.exec('ALTER TABLE messages ADD COLUMN observer_cursor TEXT');
         if (!messages.has('observer_marker')) this.db.exec('ALTER TABLE messages ADD COLUMN observer_marker TEXT');
@@ -109,12 +115,13 @@ function createSchemaMigration({ SCHEMA_VERSION, StateCorruptError, parseJson, c
           );
           UPDATE meta SET value='1.2' WHERE key='schema';
         `);
-        // The open re-enters after this COMMIT, so a version a trigger or view on meta holds at 1.1 would repeat the step until the stack runs out.
+        // Checked before the COMMIT, so a trigger or view that keeps 1.1 leaves the store untouched.
+        // Refusing a trigger that ignores only the first update on every open is intended: only a hand-edited store has one.
         if (this.db.prepare("SELECT value FROM meta WHERE key='schema'").get()?.value === '1.1') {
           throw new StateCorruptError('state schema is still 1.1 after its migration step: a trigger or view on meta blocks the version update');
         }
         // The committed step left the store at 1.2, so the rest of the open is the 1.2 migration, and this step's lines follow it.
-        return () => this.migrateSchema();
+        return () => this.migrateSchema(schema11Runs + 1);
       }
       const bindings = this.tableColumns('bindings');
       const messages = this.tableColumns('messages');
@@ -122,7 +129,7 @@ function createSchemaMigration({ SCHEMA_VERSION, StateCorruptError, parseJson, c
       const watermarks = this.tableColumns('intake_watermarks');
       if (!bindings.has('conductor_id')) this.db.exec('ALTER TABLE bindings ADD COLUMN conductor_id TEXT');
       if (!bindings.has('repo_key')) this.db.exec('ALTER TABLE bindings ADD COLUMN repo_key TEXT');
-      if (!bindings.has('readiness')) this.db.exec("ALTER TABLE bindings ADD COLUMN readiness TEXT NOT NULL DEFAULT 'pending'");
+      if (!bindings.has('readiness')) this.db.exec("ALTER TABLE bindings ADD COLUMN readiness TEXT NOT NULL DEFAULT 'pending' CHECK(readiness IN ('pending', 'ready', 'unavailable', 'recovering', 'gap'))");
       if (!bindings.has('session_root')) this.db.exec('ALTER TABLE bindings ADD COLUMN session_root TEXT');
       if (!messages.has('conductor_id')) this.db.exec('ALTER TABLE messages ADD COLUMN conductor_id TEXT');
       if (!messages.has('repo_key')) this.db.exec('ALTER TABLE messages ADD COLUMN repo_key TEXT');

@@ -128,23 +128,44 @@ function schema11Store(t, extraSql = '') {
   return db;
 }
 
+// PRAGMA table_info omits CHECK constraints, so they are read from the table's SQL, skipping parentheses inside quotes.
+function checkConstraints(sql) {
+  return [...sql.matchAll(/\bCHECK\s*\(/gi)].map(({ index }) => {
+    let depth = 0;
+    let quote = null;
+    let end = sql.indexOf('(', index);
+    for (; end < sql.length; end++) {
+      if (quote) quote = sql[end] === quote ? null : quote;
+      else if (sql[end] === "'" || sql[end] === '"') quote = sql[end];
+      else if (sql[end] === '(') depth++;
+      else if (sql[end] === ')' && --depth === 0) break;
+    }
+    return sql.slice(index, end + 1).replace(/\s+/g, ' ');
+  }).sort();
+}
+
 function storeShape(db) {
   const raw = new DatabaseSync(db, { readOnly: true });
   try {
     const columns = table => raw.prepare(`PRAGMA table_info(${table})`).all()
       .map(({ name, type, notnull, dflt_value, pk }) => ({ name, type, notnull, dflt_value, pk }))
       .sort((a, b) => a.name.localeCompare(b.name));
-    const tables = raw.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all().map(row => row.name);
+    const tables = raw.prepare("SELECT name, sql FROM sqlite_master WHERE type='table' ORDER BY name").all();
     return {
-      tables: Object.fromEntries(tables.map(table => [table, columns(table)])),
-      indexes: raw.prepare("SELECT name, tbl_name FROM sqlite_master WHERE type='index' ORDER BY name").all()
+      tables: Object.fromEntries(tables.map(({ name, sql }) => [name, {
+        columns: columns(name),
+        checks: checkConstraints(sql),
+        foreignKeys: raw.prepare(`PRAGMA foreign_key_list(${name})`).all()
+      }])),
+      objects: raw.prepare("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE type != 'table' ORDER BY type, name").all()
+        .map(({ type, name, tbl_name, sql }) => ({ type, name, tbl_name, sql: sql?.replace(/\s+/g, ' ') ?? null }))
     };
   } finally {
     raw.close();
   }
 }
 
-test('a store with the 1.1 shape opens with every table, column and index a new store has', t => {
+test('a store with the 1.1 shape opens with every table, column, constraint, index, trigger and view a new store has', t => {
   const migrated = schema11Store(t);
   new SurfaceState(migrated).close();
   const created = path.join(path.dirname(migrated), 'created.sqlite');
@@ -180,7 +201,11 @@ const VERSION_BLOCKERS = {
   'a trigger that ignores the update': 'CREATE TRIGGER keep_version BEFORE UPDATE ON meta BEGIN SELECT RAISE(IGNORE); END;',
   'meta replaced by a view': `ALTER TABLE meta RENAME TO meta_rows;
     CREATE VIEW meta AS SELECT key, value FROM meta_rows;
-    CREATE TRIGGER keep_version INSTEAD OF UPDATE ON meta BEGIN SELECT 1; END;`
+    CREATE TRIGGER keep_version INSTEAD OF UPDATE ON meta BEGIN SELECT 1; END;`,
+  'a trigger that ignores only the first update': `CREATE TABLE seen (n INTEGER NOT NULL);
+    INSERT INTO seen(n) VALUES (0);
+    CREATE TRIGGER keep_version BEFORE UPDATE ON meta WHEN (SELECT n FROM seen) = 0
+    BEGIN UPDATE seen SET n = n + 1; SELECT RAISE(IGNORE); END;`
 };
 
 test('a 1.1 store whose version cannot move refuses the open before any commit, names the version, and keeps the store unlocked', t => {
@@ -228,6 +253,23 @@ const storedVersion = db => {
     raw.close();
   }
 };
+
+test('a 1.1 store whose version another writer sets back after every commit refuses the open naming the version, and the next open migrates it', t => {
+  const db = schema11Store(t);
+  const refused = openCountingCommits(db, () => {
+    const writer = new DatabaseSync(db);
+    try {
+      writer.exec("UPDATE meta SET value='1.1' WHERE key='schema'");
+    } finally {
+      writer.close();
+    }
+  });
+  assert.ok(refused.error instanceof StateCorruptError, refused.error?.message);
+  assert.match(refused.error.message, /state schema is still 1\.1 after 10 runs of its migration step/);
+  assert.equal(refused.commits, 10);
+  new SurfaceState(db).close();
+  assert.equal(storedVersion(db), '1.8');
+});
 
 // The 1.1 step alone, so the store holds what that step leaves for the later steps.
 function schema12Store(t) {
