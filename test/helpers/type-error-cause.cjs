@@ -4,43 +4,74 @@ const assert = require('node:assert/strict');
 
 // The engine words these TypeErrors, so each check pins the cause with a control instead of the text.
 class FirstTouch extends Error {}
-// Every proxy trap throws, so a read, `in`, `instanceof` or spread is each a first touch.
-const TOUCH_TRAP = new Proxy({}, Object.fromEntries(Object.getOwnPropertyNames(Reflect)
-  .map(trap => [trap, () => { throw new FirstTouch(); }])));
 
+// `instanceof` and a spread pass over a nullish subject, so those traps answer as one would and only note the site.
+function touchTrap(touched) {
+  const note = () => { touched.push(raisedAt(new Error())); };
+  return new Proxy({}, {
+    ...Object.fromEntries(Object.getOwnPropertyNames(Reflect).map(trap => [trap, () => { throw new FirstTouch(); }])),
+    getPrototypeOf() { note(); return null; },
+    ownKeys() { note(); return []; }
+  });
+}
+
+// Limits: the copy shares prototypes, so an inherited getter or a prototype write reaches the real object, and so can a setter's closure.
 function assertFrozenWrite(target, write) {
   assert.ok(typeof target === 'object' && target !== null && Object.isFrozen(target), 'write target must be a frozen object');
-  assert.doesNotThrow(() => write(writableTwin(target)), 'the write must succeed on a writable copy of the target');
+  const copies = new Map();
+  assert.doesNotThrow(() => write(writableTwin(target, copies)), 'the write must succeed on a writable copy of the target');
+  for (const [original, { twin, shape }] of copies) {
+    assert.ok(Object.isFrozen(original) || sameShape(shape, shapeOf(twin)), 'the write reaches an object the target does not freeze');
+  }
   assert.throws(() => write(target), TypeError);
 }
 
-// A deep writable copy that keeps accessors and prototypes, so the control write meets every
-// setter the target has and cannot reach the target through a nested object.
-function writableTwin(value, seen = new Map()) {
-  if (typeof value !== 'object' || value === null) return value;
-  if (seen.has(value)) return seen.get(value);
+// A deep writable copy that keeps accessors, so the control write meets every setter. An own getter returns a copy too.
+const TWINS = new WeakSet();
+function writableTwin(value, copies) {
+  if (typeof value !== 'object' || value === null || TWINS.has(value)) return value;
+  if (copies.has(value)) return copies.get(value).twin;
   const twin = Object.setPrototypeOf(Array.isArray(value) ? [] : {}, Object.getPrototypeOf(value));
-  seen.set(value, twin);
+  TWINS.add(twin);
+  const copy = { twin, shape: null };
+  copies.set(value, copy);
   for (const key of Reflect.ownKeys(value)) {
     if (Array.isArray(value) && key === 'length') continue;
     const descriptor = Object.getOwnPropertyDescriptor(value, key);
-    const copied = 'value' in descriptor ? { value: writableTwin(descriptor.value, seen), writable: true } : {};
+    const { get } = descriptor;
+    const copied = 'value' in descriptor
+      ? { value: writableTwin(descriptor.value, copies), writable: true }
+      : { get: get && function copiedGetter() { return writableTwin(get.call(this), copies); } };
     Object.defineProperty(twin, key, { ...descriptor, ...copied, configurable: true });
   }
   if (Array.isArray(value)) twin.length = value.length;
+  copy.shape = shapeOf(twin);
   return twin;
 }
 
-// A nullish subject must raise its TypeError where the subject is first touched. A TypeError
-// raised anywhere else (after `this?.x`, a null check, `instanceof` or a spread) fails the check.
+function shapeOf(object) {
+  return [Object.getPrototypeOf(object), ...Reflect.ownKeys(object).flatMap(key => {
+    const { value, get, set, writable, enumerable, configurable } = Object.getOwnPropertyDescriptor(object, key);
+    return [key, value, get, set, writable, enumerable, configurable];
+  })];
+}
+
+function sameShape(before, after) {
+  return before.length === after.length && before.every((item, index) => Object.is(item, after[index]));
+}
+
+// A nullish subject must raise its TypeError where the subject is touched. A TypeError raised anywhere
+// else (after `this?.x`, a null check, or a spread whose copy is then misused) fails the check.
 function assertRefusesNullish(call, nullish = [undefined, null]) {
-  const site = firstTouchSite(thrown(() => call(TOUCH_TRAP)));
-  for (const subject of nullish) assertTouchTypeError(thrown(() => call(subject)), subject, site);
+  const touched = [];
+  const sites = touchSites(thrown(() => call(touchTrap(touched))), touched);
+  for (const subject of nullish) assertTouchTypeError(thrown(() => call(subject)), subject, sites);
 }
 
 async function assertRejectsNullish(call, nullish = [undefined, null]) {
-  const site = firstTouchSite(await rejected(call(TOUCH_TRAP)));
-  for (const subject of nullish) assertTouchTypeError(await rejected(call(subject)), subject, site);
+  const touched = [];
+  const sites = touchSites(await rejected(call(touchTrap(touched))), touched);
+  for (const subject of nullish) assertTouchTypeError(await rejected(call(subject)), subject, sites);
 }
 
 function thrown(run) {
@@ -53,18 +84,19 @@ async function rejected(promise) {
   return null;
 }
 
-function firstTouchSite(outcome) {
-  assert.ok(outcome?.error instanceof FirstTouch, 'first-touch trap: the subject must be touched before anything else throws');
-  const site = raisedAt(outcome.error);
-  assert.ok(site, 'first-touch trap: the touch has no source frame');
-  return site;
+function touchSites(outcome, touched) {
+  const sites = outcome?.error instanceof FirstTouch ? [...touched, raisedAt(outcome.error)] : touched;
+  assert.ok(sites.length > 0, 'first-touch trap: the subject must be touched before anything else throws');
+  assert.ok(sites.every(Boolean), 'first-touch trap: the touch has no source frame');
+  return sites;
 }
 
-function assertTouchTypeError(outcome, subject, site) {
+function assertTouchTypeError(outcome, subject, sites) {
   const label = `${subject === null ? 'null' : 'undefined'} subject`;
   assert.ok(outcome, `${label}: the call did not refuse`);
   assert.ok(outcome.error instanceof TypeError, `${label}: expected a TypeError`);
-  assert.equal(raisedAt(outcome.error), site, `${label}: the TypeError was raised away from the subject's first touch`);
+  const site = raisedAt(outcome.error);
+  assert.ok(sites.includes(site), `${label}: the TypeError was raised at ${site}, away from the subject's touches at ${sites.join(', ')}`);
 }
 
 // The source position that raised an error: its first frame outside this file, read from V8's structured frames.

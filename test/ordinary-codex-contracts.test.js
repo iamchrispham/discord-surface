@@ -83,6 +83,8 @@ test('channel resolution accepts exact ID, mention, and one name only in the con
   assert.throws(() => resolveExistingChannel('ops', 'guild', channels), /ambiguous/);
   assert.throws(() => resolveExistingChannel('<#789>', 'guild', channels), /outside/);
   assert.throws(() => resolveExistingChannel('missing', 'guild', channels), /unknown/);
+  assert.throws(() => resolveExistingChannel('777', 'guild', [{ ...channels[1], name: '777' }]), /channel selection is unknown/,
+    'an ID selection never falls back to a channel with that name');
   assert.throws(() => resolveExistingChannel('123', 'guild', [{ ...channels[0], messageCapable: false }]), /message-capable/);
   assert.throws(() => resolveExistingChannel('dev', 'guild', [{ ...channels[1], messageCapable: false }]), /message-capable/);
 });

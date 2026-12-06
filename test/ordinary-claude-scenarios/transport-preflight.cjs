@@ -165,6 +165,32 @@ test('ordinary Claude preflight rereads Gateway after binding mutation', async t
   assert.equal(f.state.hasOrdinaryPreflight(binding), false);
 });
 
+test('ordinary Claude preflight refuses a Gateway that dropped Claude bind support without a runtime pid', async t => {
+  const f = fixture(t, { bind: false });
+  const channel = {
+    id: 'claude-channel', guildId: 'guild', name: 'dev', isTextBased: () => true,
+    permissionsFor: () => ({ has: () => true }),
+    messages: { fetch: async () => [] }
+  };
+  const wake = [GATEWAY_CAPABILITIES.ordinaryBindWake, GATEWAY_CAPABILITIES.runtimeBindLock];
+  let reads = 0;
+  await assert.rejects(() => ordinaryClaudeBind({
+    'state-dir': f.dir, channel: '#dev', transcript: f.session.file, socket: f.socketPath
+  }, {
+    resolveClaudeCaller: () => ({ sessionId: CLAUDE, harness: 'claude-code' }),
+    requireInstalled: () => ({ Client: fakeClient(channel), GatewayIntentBits: { Guilds: 1 } }),
+    readSecret: () => 'fixture-token',
+    gatewayProcessStatus: () => ({
+      state: 'running', pid: 4242,
+      capabilities: ++reads < 3 ? [...wake, GATEWAY_CAPABILITIES.ordinaryClaudeBind] : wake
+    }),
+    environment: {},
+    killProcess: () => {},
+    print: () => {}
+  }), /running Gateway changed while binding ordinary Claude session/);
+  assert.equal(f.state.hasOrdinaryPreflight(f.state.getBinding(channel.id)), false);
+});
+
 test('ordinary Claude bind pins recovery wake to the selected Gateway', async t => {
   const f = fixture(t, { bind: false });
   const channel = {

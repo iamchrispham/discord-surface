@@ -49,7 +49,7 @@ function evidence(observedAt) {
 test('board recovery refuses unqualified or invalid instants without a receipt', t => {
   const { state, target, attemptId } = seededRecovery(t);
   const before = state.listReceipts();
-  for (const observedAt of ['2026-01-01T00:00:01', '2026-01-01 00:00:01', '2026-02-30T00:00:01Z', '2026-02-30t00:00:01z', '2026-02-30T00:01Z', '2026-02-30T24:00Z', '2026-01-01T24:01Z', '2026-01-01T24:00:00.001Z', '2026-01-01T24:00:00.0000000001Z', '2026-01-01T00:00:01-00:00', '2026-01-01T00:00:01-0000', '+002026-02-30T00:00:01Z', '-000000-01-01T00:00:01Z']) {
+  for (const observedAt of ['2026-01-01T00:00:01', '2026-01-01 00:00:01', '2026-02-30T00:00:01Z', '2026-02-30t00:00:01z', '2026-02-30T00:01Z', '2026-02-30T24:00Z', '2026-01-01T24:01Z', '2026-01-01T24:00:00.001Z', '2026-01-01T24:00:00.0000000001Z', '2026-01-01T00:00:01-00:00', '2026-01-01T00:00:01-0000', '+002026-02-30T00:00:01Z', '-000000-01-01T00:00:01Z', '2026-01-01T00:00:01+24:00', '2026-01-01T00:00:01-2400', '2026-01-01T00:00:01+00:60', '2026-01-01T00:00:01-0099', '2026-13-01T00:00:01Z']) {
     assert.throws(
       () => state.reconcileBoardRefresh(target, attemptId, BOARD_OUTCOMES.APPLIED, evidence(observedAt)),
       /observedAt must be a timezone-qualified ISO timestamp/

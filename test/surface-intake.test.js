@@ -2,7 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const { SurfaceState, StateCorruptError, StaleGenerationError, UnresolvedWorkError, MESSAGE_STATES, READINESS } = require('../src/state');
-const { raisedInTransaction } = require('../src/state/errors');
+const { raisedInTransaction } = require('./helpers/transaction-stage.cjs');
 const { CodexProvider, claudeEvent, codexPrompt } = require('../src/native');
 const { createSurfaceConsumer } = require('../src/discord');
 const { recordNativeAcknowledgment } = require('../src/acknowledgment');
@@ -346,6 +346,19 @@ test('simulated: rebind is blocked by in-flight work and stale reply is rejected
   assert.equal(rebound.generation, 2);
   assert.throws(() => state.recordNativeReply({ provider: 'codex', messageId: '123', nativeId: CODEX_ID, generation: 1, text: 'stale' }),
     error => error instanceof StaleGenerationError && /native reply is stale/.test(error.message));
+  state.close();
+});
+
+test('simulated: intake reconciliation refuses an unbound channel and leaves its watermark', () => {
+  const { dir, state } = fixture();
+  const binding = state.bind({ channelId: 'channel-codex', guildId: 'guild-1', provider: 'codex', nativeId: CODEX_ID, workspace: dir }, { intakeCutoff: '100' });
+  state.unbind('channel-codex', { expectedBinding: binding });
+  const watermark = state.getIntakeWatermark('channel-codex');
+  const receipts = state.listReceipts().length;
+  assert.ok(watermark, 'unbind keeps the intake watermark');
+  assert.throws(() => state.reconcileIntake('channel-codex'), /intake boundary is unknown/);
+  assert.deepEqual(state.getIntakeWatermark('channel-codex'), watermark);
+  assert.equal(state.listReceipts().length, receipts);
   state.close();
 });
 

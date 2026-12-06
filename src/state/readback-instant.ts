@@ -9,9 +9,6 @@ export function qualifiedReadbackInstant(value: unknown, field = 'observedAt'): 
   const minutes = Number(match[10] || 0);
   const instant = Date.parse(input.replace(/([+-]\d{2})(\d{2})$/, '$1:$2'));
   const offsetMinutes = (match[8] === '-' ? -1 : 1) * (hours * 60 + minutes);
-  if (hours > 23 || minutes > 59 || !Number.isFinite(instant)) {
-    throw new Error(`${field} must be a timezone-qualified ISO timestamp`);
-  }
   const localInstant = instant + offsetMinutes * 60_000;
   const localDate = new Date(localInstant);
   const sameCalendar = (date: Date): boolean => date.getUTCFullYear() === Number(match[1]) &&
@@ -21,6 +18,7 @@ export function qualifiedReadbackInstant(value: unknown, field = 'observedAt'): 
   const endOfDay = /T24:00(?::00(?:\.0+)?)?(?:Z|[+-]\d{2}:?\d{2})$/.test(input) &&
     localDate.getUTCHours() === 0 && localDate.getUTCMinutes() === 0 && localDate.getUTCSeconds() === 0 &&
     sameCalendar(new Date(localInstant - 86_400_000));
+  // Also refuses an offset past 23:59: Date.parse returns NaN for one, and a NaN instant matches no calendar field.
   if (!sameTime && !endOfDay) throw new Error(`${field} must be a timezone-qualified ISO timestamp`);
   return new Date(instant).toISOString();
 }
