@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 import hashlib
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -1400,8 +1401,11 @@ def darwin_output(mode):
     scope["shutil"] = Cleanup()
     scope["_remove_gate_scratch"] = lambda path, deadline: scope["shutil"].rmtree(path)
     scope["_service_state"] = lambda *args: {"present": False}
+    job_plists = []
 
     def bootstrap(*args):
+        if args[1][:1] == ["bootstrap"]:
+            job_plists.append(plistlib.loads(Path(args[1][2]).read_bytes()))
         Path(allocations[-1], "stderr.log").write_bytes(large_stderr if large else b"ERR_ONCE\n")
         ordinary_stdout = b"BOOT_OUT\nAPERTURE-GATE-INDETERMINATE reason=capacity: child"
         if late_newline:
@@ -1462,6 +1466,14 @@ def darwin_output(mode):
     if late_newline:
         require(bytes(accepted[11]).count(b"TAIL\n") == 1,
                 "Darwin late newline duplicated the accepted suffix")
+    return job_plists
+
+
+def darwin_job_priority():
+    job_plists = darwin_output("bootstrap")
+    require(len(job_plists) == 1, "Darwin launch did not bootstrap exactly one job: " + repr(job_plists))
+    require(job_plists[0].get("ProcessType") == "Interactive",
+            "gate job ProcessType is " + repr(job_plists[0].get("ProcessType")) + ", not 'Interactive'")
 
 
 _CAPACITY = b"APERTURE-GATE-INDETERMINATE reason=capacity: child\n"
@@ -2673,6 +2685,8 @@ with tempfile.TemporaryDirectory(prefix="gate-terminal-unit-") as root:
         elif scenario.startswith("linux-"):
             value = scenario.removeprefix("linux-")
             linux_output(98 if value == "marked" else int(value), value == "marked")
+        elif scenario == "darwin-job-priority":
+            darwin_job_priority()
         elif scenario.startswith("darwin-"):
             darwin_output(scenario.removeprefix("darwin-"))
         else:

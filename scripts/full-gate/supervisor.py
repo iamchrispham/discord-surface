@@ -2293,6 +2293,8 @@ def run_darwin_supervised(root, command, environment, started, receipt, interrup
             "StandardOutPath": stdout_path,
             "StandardErrorPath": stderr_path,
             "EnvironmentVariables": {"PATH": environment.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")},
+            # Without it launchd runs the job at utility priority, and a saturated machine starves the watchdog's scans.
+            "ProcessType": "Interactive",
         }
         with open(plist_path, "xb") as handle:
             plistlib.dump(plist, handle)
