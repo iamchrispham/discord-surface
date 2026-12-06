@@ -3084,6 +3084,10 @@ test('a shortened declaration is read whole through either locator', t => {
 const LATE_MONITOR_LINE = /APERTURE-GATE-INDETERMINATE reason=interrupted: process-table scan did not complete in time \(monitor\) observed=/;
 // Ends a hanging body the late table did not stop. Counted from arming the scan, so a slow gate start cannot use it up.
 const LATE_TABLE_STOP_MS = 30000;
+// The run also ends at this limit from the test's start, and the test timeout adds time for the stopped run to report.
+const LATE_TABLE_RUN_LIMIT_MS = 60000;
+// Over ten times the 1.2 s a stopped run took to report on an idle machine.
+const LATE_TABLE_REPORT_MS = 15000;
 
 test('a slow process-table scan that recovers inside the window keeps the run verdict', { skip: process.platform !== 'darwin', timeout: 60000 }, async t => {
   const f = fixture(t);
@@ -3109,19 +3113,28 @@ test('a slow process-table scan that recovers inside the window keeps the run ve
     'no attempt started before the slow scanner closed');
 });
 
-test('a process table that completes after the window ended stops the run', { skip: process.platform !== 'darwin', timeout: 60000 }, async t => {
+test('a process table that completes after the window ended stops the run', { skip: process.platform !== 'darwin', timeout: LATE_TABLE_RUN_LIMIT_MS + LATE_TABLE_REPORT_MS }, async t => {
+  const runLimitAt = Date.now() + LATE_TABLE_RUN_LIMIT_MS;
   const f = fixture(t);
   const jump = path.join(f.scratch, 'clock-jump');
   const gate = patchedGate(f, 'const monotonicNow = () => performance.now();',
     'const monotonicNow = () => performance.now() + (fs.existsSync(' + JSON.stringify(jump) + ') ? 7000 : 0);');
   const scan = slowScanner(f, 'jump', { FIXTURE_CLOCK_JUMP: jump });
   const run = f.launchSupervised({ ...scan.env, FIXTURE_GATE_MODULE: gate, FIXTURE_HANG: '1' });
+  let stoppedBy = null;
+  const stopAfter = (milliseconds, limit) => setTimeout(() => {
+    stoppedBy = limit;
+    run.child.kill('SIGTERM');
+  }, milliseconds).unref();
+  const runLimit = stopAfter(runLimitAt - Date.now(), `at its ${LATE_TABLE_RUN_LIMIT_MS} ms limit`);
   await run.requireReady();
   await settledOr(run, () => scan.events().some(event => event.event === 'table'));
   fs.writeFileSync(scan.arm, 'arm');
-  const cancel = setTimeout(() => run.child.kill('SIGTERM'), LATE_TABLE_STOP_MS);
+  const cancel = stopAfter(LATE_TABLE_STOP_MS, `${LATE_TABLE_STOP_MS} ms after arming the scan`);
   const result = await run.done;
   clearTimeout(cancel);
+  clearTimeout(runLimit);
+  assert.equal(stoppedBy, null, `the test stopped the run ${stoppedBy}\n${result.output}`);
   assert.equal(result.code, 98, result.output);
   assert.match(result.output, LATE_MONITOR_LINE);
   const stop = observedDiagnostic(result.output).watchdogStop;
