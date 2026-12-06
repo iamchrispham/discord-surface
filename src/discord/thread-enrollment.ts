@@ -15,6 +15,7 @@ import {
   historyPermission,
   readAdoptionCutoff
 } from './history-access';
+import type { RecoveryPolicy } from './recovery-policy';
 import { THREAD_STATES, type ThreadBinding, type ThreadEnrollment, type ThreadRoute, type ThreadState } from '../state/thread-enrollment';
 
 export { ADOPTION_REFUSAL_DETAILS, AdoptionRefusalError, historyPermission, readAdoptionCutoff };
@@ -64,7 +65,7 @@ interface ThreadGateway {
   isCurrentLifecycle(epoch: number): boolean;
   isCurrentBinding(binding: ThreadBinding): boolean;
   recoverTransport?: (reason: string, epoch: number, channelIds: Set<string>, recoveryDeadline?: number | null) => Promise<{ error?: unknown }>;
-  handOffFailedRecovery(reason: string, epoch: number, channelIds: Set<string>, recoveryPolicy?: string, ...failure: unknown[]): void;
+  handOffFailedRecovery(reason: string, epoch: number, channelIds: Set<string>, recoveryPolicy?: RecoveryPolicy, ...failure: unknown[]): void;
   fetchHistory(channel: ThreadChannel, options: { limit: number; after?: string; signal: AbortSignal }): Promise<unknown>;
   historyMessages(value: unknown): HistoryMessage[];
   normalizeFetchedMessage(message: HistoryMessage, channel: ThreadChannel): unknown;
