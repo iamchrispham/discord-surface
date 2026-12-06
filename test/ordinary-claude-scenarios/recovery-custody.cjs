@@ -7,6 +7,7 @@ const { createClaudeMonitor, createMonitorMcp } = require('../../src/claude-moni
 const { DiscordGateway } = require('../../src/discord');
 const { ClaudeProvider, probeClaudeChannel, waitForReply } = require('../../src/native');
 const { MESSAGE_STATES, READINESS, SurfaceState } = require('../../src/state');
+const { CHILD_SELF_EXIT_MS } = require('../child-process-limits');
 const { CLAUDE, CLI_PATH, fixture, sleep, waitFor } = require('./fixture.cjs');
 
 test('ordinary Claude bind-time endpoint failure keeps an endpoint watermark', async t => {
@@ -202,7 +203,7 @@ test('ordinary Claude Monitor leaves readiness promotion to Gateway and revokes 
   const observed = new SurfaceState(f.db);
   await waitFor(async () => {
     try {
-      const identity = await probeClaudeChannel(f.socketPath, { nativeId: CLAUDE, generation: f.binding.generation, workspace: f.dir, endpoint: f.socketPath }, { timeoutMs: 100 });
+      const identity = await probeClaudeChannel(f.socketPath, { nativeId: CLAUDE, generation: f.binding.generation, workspace: f.dir, endpoint: f.socketPath }, { timeoutMs: CHILD_SELF_EXIT_MS });
       return identity.channelReady === true;
     } catch { return false; }
   });

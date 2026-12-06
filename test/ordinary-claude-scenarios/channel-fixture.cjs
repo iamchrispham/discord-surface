@@ -1,6 +1,7 @@
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
+const { CHILD_KILL_MS, CHILD_SELF_EXIT_MS } = require('../child-process-limits');
 const { CLAUDE, CLI_PATH, sleep } = require('./fixture.cjs');
 
 function spawnChannel(t, f) {
@@ -13,7 +14,7 @@ function spawnChannel(t, f) {
   child.stdout.on('data', chunk => { stdout += chunk; });
   child.stderr.setEncoding('utf8');
   child.stderr.on('data', chunk => { stderr += chunk; });
-  const deadline = setTimeout(() => child.kill('SIGKILL'), 20000);
+  const deadline = setTimeout(() => child.kill('SIGKILL'), CHILD_KILL_MS);
   deadline.unref();
   const closed = new Promise((resolve, reject) => {
     child.once('close', resolve);
@@ -35,7 +36,7 @@ function spawnChannel(t, f) {
   };
 }
 
-async function expectWithin(predicate, label, timeoutMs = 5000) {
+async function expectWithin(predicate, label, timeoutMs = CHILD_SELF_EXIT_MS) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (await predicate()) return;
@@ -105,7 +106,9 @@ class FixtureClaudeProvider {
   observe() { return { stopped: true }; }
 }
 require.cache[require.resolve(nativePath)].exports = { ...native, ClaudeProvider: FixtureClaudeProvider };
-setInterval(() => {}, 1000);
+// Only the test process holds this Gateway's kill timer, so the Gateway ends itself once that process is gone.
+const testProcess = process.ppid;
+setInterval(() => { if (process.ppid !== testProcess) process.exit(1); }, 1000);
 `.replaceAll('__ARCHIVE__', JSON.stringify(archiveRoot))
     .replaceAll('__CHANNEL__', JSON.stringify(f.binding.channelId))
     .replaceAll('__MESSAGE_ID__', JSON.stringify(messageId))
@@ -119,7 +122,7 @@ setInterval(() => {}, 1000);
   let stderr = '';
   child.stderr.setEncoding('utf8');
   child.stderr.on('data', chunk => { stderr += chunk; });
-  const deadline = setTimeout(() => child.kill('SIGKILL'), 20000);
+  const deadline = setTimeout(() => child.kill('SIGKILL'), CHILD_KILL_MS);
   deadline.unref();
   const closed = new Promise((resolve, reject) => {
     child.once('close', resolve);

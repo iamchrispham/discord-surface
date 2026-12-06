@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { CodexProvider, DISPATCH_STATUSES, codexPrompt, runCodex } = require('../src/native');
+const { CHILD_SELF_EXIT_MS, CHILD_TEST_TIMEOUT_MS } = require('./child-process-limits');
 
 const THREAD = '9caa5d21-2169-429d-918b-5f08651b5dbd';
 const RECIPIENT = '11111111-1111-1111-1111-111111111111';
@@ -157,18 +158,40 @@ for (const mode of ['close-after-request', 'stdout-close-after-request']) {
   });
 }
 
-test('a timeout before the queue request is not submitted and kills the child', async t => {
+// Mocked time reaches the deadline only once the fake logged `method`, then runs out the kill grace so no mocked timer outlives the test.
+async function timeoutAfterRequest(t, f, method) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const pending = runCodex(f.command, SUBMISSION, { ...f.options, timeoutMs: 300 });
+  await new Promise((resolve, reject) => {
+    const until = Date.now() + CHILD_SELF_EXIT_MS;
+    const poll = setInterval(() => {
+      const seen = f.requests().some(request => request.method === method);
+      if (!seen && Date.now() < until) return;
+      clearInterval(poll);
+      if (seen) resolve();
+      else reject(new Error(`the app server never received ${method}`));
+    }, 10);
+  });
+  t.mock.timers.tick(300);
+  t.mock.timers.runAll();
+  t.mock.timers.reset();
+  return pending;
+}
+
+test('a timeout before the queue request is not submitted and kills the child', { timeout: CHILD_TEST_TIMEOUT_MS }, async t => {
   const f = fakeCodex(t, 'hang-before-init');
-  const outcome = await runCodex(f.command, SUBMISSION, { ...f.options, timeoutMs: 300 });
+  const outcome = await timeoutAfterRequest(t, f, 'initialize');
   assert.equal(outcome.status, DISPATCH_STATUSES.NOT_SUBMITTED);
   assert.equal(outcome.noAnswer, true);
+  assert.match(outcome.error.message, /did not reply within 300 ms/);
   assert.equal(await waitForExit(f.launches()[0].pid), true);
 });
 
-test('a timeout after the queue request is uncertain and kills the child', async t => {
+test('a timeout after the queue request is uncertain and kills the child', { timeout: CHILD_TEST_TIMEOUT_MS }, async t => {
   const f = fakeCodex(t, 'hang-after-request');
-  const outcome = await runCodex(f.command, SUBMISSION, { ...f.options, timeoutMs: 300 });
+  const outcome = await timeoutAfterRequest(t, f, 'thread/queue/add');
   assert.equal(outcome.status, DISPATCH_STATUSES.UNCERTAIN);
+  assert.match(outcome.error.message, /did not reply within 300 ms/);
   assert.equal(await waitForExit(f.launches()[0].pid), true);
 });
 

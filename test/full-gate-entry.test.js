@@ -3082,6 +3082,8 @@ test('a shortened declaration is read whole through either locator', t => {
     { message: /^the shortened declaration is not the head of its one-line record at / });
 });
 const LATE_MONITOR_LINE = /APERTURE-GATE-INDETERMINATE reason=interrupted: process-table scan did not complete in time \(monitor\) observed=/;
+// Ends a hanging body the late table did not stop. Counted from arming the scan, so a slow gate start cannot use it up.
+const LATE_TABLE_STOP_MS = 30000;
 
 test('a slow process-table scan that recovers inside the window keeps the run verdict', { skip: process.platform !== 'darwin', timeout: 60000 }, async t => {
   const f = fixture(t);
@@ -3113,13 +3115,13 @@ test('a process table that completes after the window ended stops the run', { sk
   const gate = patchedGate(f, 'const monotonicNow = () => performance.now();',
     'const monotonicNow = () => performance.now() + (fs.existsSync(' + JSON.stringify(jump) + ') ? 7000 : 0);');
   const scan = slowScanner(f, 'jump', { FIXTURE_CLOCK_JUMP: jump });
-  // The time budget ends the hanging body if no late table stops the run first.
-  const run = f.launchSupervised({ ...scan.env, FIXTURE_GATE_MODULE: gate, FIXTURE_HANG: '1',
-    APERTURE_GATE_TIME_LEFT_S: '18', APERTURE_GATE_SLOWEST_RUN_S: '5' });
+  const run = f.launchSupervised({ ...scan.env, FIXTURE_GATE_MODULE: gate, FIXTURE_HANG: '1' });
   await run.requireReady();
   await settledOr(run, () => scan.events().some(event => event.event === 'table'));
   fs.writeFileSync(scan.arm, 'arm');
+  const cancel = setTimeout(() => run.child.kill('SIGTERM'), LATE_TABLE_STOP_MS);
   const result = await run.done;
+  clearTimeout(cancel);
   assert.equal(result.code, 98, result.output);
   assert.match(result.output, LATE_MONITOR_LINE);
   const stop = observedDiagnostic(result.output).watchdogStop;
