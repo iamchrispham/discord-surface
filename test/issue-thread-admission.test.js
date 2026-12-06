@@ -95,6 +95,8 @@ test('live enrolled thread keeps native owner and sends receipt, eyes and answer
   await Promise.all([...f.gateway.inFlight]);
   await f.gateway.consumer.waitForNativeWork();
   await f.gateway.consumer.waitForReceipts();
+  // A started gateway's watcher sends the 👀, and this gateway is never started.
+  await f.gateway.deliverAcknowledgment('100');
   const stored = f.state.getMessage('100');
   assert.equal(stored.channelId, f.parent.id);
   assert.equal(stored.deliveryChannelId, f.child.id);

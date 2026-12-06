@@ -9,7 +9,7 @@ const { MESSAGE_STATES } = require('../src/state');
 const { CodexProvider } = require('../src/native');
 const { DiscordGateway } = require('../src/discord');
 const { ACK, acknowledgmentCommand, createAcknowledgmentDelivery, isAcknowledgmentPending, recordNativeAcknowledgment, watchAcknowledgments } = require('../src/acknowledgment');
-const { CODEX_ID, SUCCESSOR_ID, fixture, waitForCondition } = require('./surface-fixtures');
+const { CODEX_ID, SUCCESSOR_ID, fixture, historyPermissions, waitForCondition } = require('./surface-fixtures');
 
 test('simulated: native pickup ACK is explicit, idempotent, and included in the Codex prompt', async () => {
   const { dir, state } = fixture();
@@ -193,6 +193,154 @@ test('simulated: ACK rate limits use Discord retry-after timing', async () => {
     assert.ok(outcome.retryAt >= before + 45000);
     assert.ok(outcome.retryAt <= Date.now() + 45000);
   } finally {
+    state.close();
+  }
+});
+
+function reactionOutcome(state, id) {
+  const row = state.listReceipts().filter(item => item.discord_id === id && item.kind === ACK.OUTCOME).at(-1);
+  return row ? JSON.parse(row.detail) : null;
+}
+
+function acknowledgedFixture(ids) {
+  const { dir, state } = fixture();
+  state.bind({ channelId: 'channel-codex', guildId: 'guild-1', provider: 'codex', nativeId: CODEX_ID, workspace: dir }, { intakeCutoff: '100' });
+  for (const id of ids) {
+    state.acceptDiscordMessage({ id, guildId: 'guild-1', channelId: 'channel-codex', authorId: 'operator-1', isBot: false, content: id });
+    state.claimDispatch(id);
+    recordNativeAcknowledgment(state, { provider: 'codex', messageId: id, nativeId: CODEX_ID, generation: 1 });
+  }
+  return state;
+}
+
+// Each retry runs at the moment its receipt allows, on a hand-driven clock that send may also move.
+async function attemptsUntilFinal(state, id, send) {
+  const realNow = Date.now;
+  const clock = { now: 0 };
+  Date.now = () => clock.now;
+  try {
+    const deliver = createAcknowledgmentDelivery({ state, send: () => send(clock) });
+    const outcomes = [];
+    while (outcomes.length < 8) {
+      await deliver(id);
+      outcomes.push(reactionOutcome(state, id));
+      if (!Number.isFinite(outcomes.at(-1).retryAt)) break;
+      clock.now = outcomes.at(-1).retryAt;
+    }
+    return outcomes;
+  } finally {
+    Date.now = realNow;
+  }
+}
+
+test('simulated: a Discord retry_after of an hour ends the ACK reaction instead of scheduling it', async () => {
+  const state = acknowledgedFixture(['112']);
+  try {
+    const deliver = createAcknowledgmentDelivery({ state, send: async () => {
+      throw Object.assign(new Error('Discord rate limit'), { status: 429, retry_after: 3600 });
+    } });
+    await deliver('112');
+    const outcome = reactionOutcome(state, '112');
+    assert.equal(outcome.outcome, 'unknown');
+    assert.equal(outcome.terminal, true);
+    assert.equal(outcome.retryAfterMs, 3_600_000);
+    assert.equal('retryAt' in outcome, false);
+    assert.match(outcome.reason, /rate limit/);
+    assert.equal(isAcknowledgmentPending(state, '112', Date.now() + 3_600_000), false);
+  } finally {
+    state.close();
+  }
+});
+
+test('simulated: ACK retries end when the next attempt would fall past 60 seconds from the first one starting', async () => {
+  const state = acknowledgedFixture(['113', '114']);
+  try {
+    const limited = await attemptsUntilFinal(state, '113', async () => {
+      throw Object.assign(new Error('Discord rate limit'), { status: 429, retryAfterMs: 25000 });
+    });
+    assert.deepEqual(limited.map(outcome => outcome.retryAt ?? null), [25000, 50000, null]);
+    assert.equal(limited.at(-1).terminal, true);
+    assert.match(limited.at(-1).reason, /rate limit/);
+    const slow = await attemptsUntilFinal(state, '114', async clock => {
+      clock.now += 30000;
+      throw Object.assign(new Error('Service Unavailable'), { status: 503 });
+    });
+    assert.deepEqual(slow.map(outcome => outcome.retryAt ?? null), [30250, null]);
+    assert.equal(slow.at(-1).terminal, true);
+    assert.doesNotMatch(slow.at(-1).reason, /rate limit/);
+  } finally {
+    state.close();
+  }
+});
+
+function replyReadyGateway(t, react) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const state = acknowledgedFixture(['121']);
+  state.markSubmitted('121');
+  state.recordNativeReply({ provider: 'codex', messageId: '121', nativeId: CODEX_ID, generation: 1, text: 'answer' });
+  const sends = [];
+  const channel = {
+    id: 'channel-codex',
+    guildId: 'guild-1',
+    permissionsFor: () => historyPermissions(),
+    messages: { fetch: async () => ({ react }) },
+    async send(payload) {
+      sends.push(payload.content);
+      return { id: `reply-${sends.length}` };
+    }
+  };
+  const gateway = new DiscordGateway({ state, client: { on() {}, off() {}, channels: { fetch: async () => channel }, async destroy() {} } });
+  return { state, gateway, sends };
+}
+
+// The timers are mocked and never advanced, so a reply held behind a reaction retry never settles.
+async function settlesWithoutTimers(promise) {
+  let settled = false;
+  promise.then(() => { settled = true; }, () => { settled = true; });
+  for (let turn = 0; turn < 50 && !settled; turn += 1) await new Promise(resolve => setImmediate(resolve));
+  return settled;
+}
+
+async function deliverReadyReply(gateway, state) {
+  const stored = state.getMessage('121');
+  const reply = gateway.consumer.deliverReply(stored, { status: stored.state, message: stored });
+  assert.equal(await settlesWithoutTimers(reply), true, 'the reply is held behind the reaction');
+  return reply;
+}
+
+test('simulated: a reply is posted at once while its ACK reaction keeps failing with a 503, and the reaction lands after it', { timeout: 5000 }, async t => {
+  let reactionsAccepted = false;
+  const { state, gateway, sends } = replyReadyGateway(t, async () => {
+    if (!reactionsAccepted) throw Object.assign(new Error('Service Unavailable'), { status: 503 });
+  });
+  try {
+    await gateway.deliverAcknowledgment('121');
+    assert.equal(reactionOutcome(state, '121').outcome, 'unknown');
+    await deliverReadyReply(gateway, state);
+    assert.equal(state.getMessage('121').state, MESSAGE_STATES.REPLIED);
+    assert.deepEqual(sends, ['answer']);
+    assert.equal(reactionOutcome(state, '121').terminal, undefined);
+    reactionsAccepted = true;
+    t.mock.timers.tick(reactionOutcome(state, '121').retryAt - Date.now());
+    await gateway.deliverAcknowledgment('121');
+    assert.equal(reactionOutcome(state, '121').outcome, 'sent');
+  } finally {
+    await gateway.stop();
+    state.close();
+  }
+});
+
+test('simulated: a reply is posted at once while its ACK reaction never settles', { timeout: 5000 }, async t => {
+  const { state, gateway, sends } = replyReadyGateway(t, () => new Promise(() => {}));
+  const reaction = gateway.deliverAcknowledgment('121');
+  try {
+    await deliverReadyReply(gateway, state);
+    assert.equal(state.getMessage('121').state, MESSAGE_STATES.REPLIED);
+    assert.deepEqual(sends, ['answer']);
+    assert.equal(reactionOutcome(state, '121'), null);
+  } finally {
+    await gateway.stop();
+    await reaction.catch(() => {});
     state.close();
   }
 });

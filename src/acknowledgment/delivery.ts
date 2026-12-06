@@ -16,11 +16,14 @@ import {
   isRecord,
   latestAcknowledgmentOutcome,
   property,
-  retryableUnknown,
   unknownAcknowledgmentAttempts
 } from './receipts';
 
-const ACK_RETRY = Object.freeze({ BASE_MS: 250, MAX_MS: 60000, MAX_ATTEMPTS: 8 } as const);
+const ACK_RETRY = Object.freeze({ BASE_MS: 250, MAX_MS: 60000, MAX_ATTEMPTS: 8, WINDOW_MS: 60000 } as const);
+const ACK_EXPIRED = Object.freeze({
+  RATE_LIMITED: 'retry window expired under a rate limit',
+  FAILING: 'retry window expired'
+} as const);
 
 export function acknowledgmentFailureStatus(error: unknown): number | null {
   const response = property(error, 'response');
@@ -66,6 +69,7 @@ export function createAcknowledgmentDelivery({ state, send }: { state: Acknowled
         outcome(id, ACK_OUTCOMES.STALE);
         return;
       }
+      const startedAt = Date.now();
       try {
         const sent = await send(message, REACTION.ACKNOWLEDGED);
         const targetMessageId = property(sent, 'targetMessageId');
@@ -97,9 +101,12 @@ export function createAcknowledgmentDelivery({ state, send }: { state: Acknowled
           return;
         }
         const attempt = unknownAcknowledgmentAttempts(state, id) + 1;
+        const previous = latestAcknowledgmentOutcome(state, id);
+        const firstAttemptAt = isRecord(previous) && Number.isFinite(previous.firstAttemptAt) ? Number(previous.firstAttemptAt) : startedAt;
         const retry = {
           ...detail,
           attempt,
+          firstAttemptAt
         };
         if (attempt >= ACK_RETRY.MAX_ATTEMPTS) {
           outcome(id, ACK_OUTCOMES.UNKNOWN, { ...retry, terminal: true });
@@ -109,11 +116,18 @@ export function createAcknowledgmentDelivery({ state, send }: { state: Acknowled
         const retryDelay = retryAfterMs === null
           ? Math.min(ACK_RETRY.BASE_MS * (2 ** (attempt - 1)), ACK_RETRY.MAX_MS)
           : retryAfterMs;
-        outcome(id, ACK_OUTCOMES.UNKNOWN, {
-          ...retry,
-          ...(retryAfterMs === null ? {} : { retryAfterMs }),
-          retryAt: Date.now() + retryDelay
-        });
+        const rateLimit = retryAfterMs === null ? {} : { retryAfterMs };
+        const retryAt = Date.now() + retryDelay;
+        if (retryAt - firstAttemptAt > ACK_RETRY.WINDOW_MS) {
+          outcome(id, ACK_OUTCOMES.UNKNOWN, {
+            ...retry,
+            ...rateLimit,
+            terminal: true,
+            reason: retryAfterMs === null ? ACK_EXPIRED.FAILING : ACK_EXPIRED.RATE_LIMITED
+          });
+          return;
+        }
+        outcome(id, ACK_OUTCOMES.UNKNOWN, { ...retry, ...rateLimit, retryAt });
       }
     })().finally(() => inFlight.delete(id));
     inFlight.set(id, work);
@@ -121,43 +135,9 @@ export function createAcknowledgmentDelivery({ state, send }: { state: Acknowled
   };
 }
 
-export function waitForAcknowledgment(
-  state: AcknowledgmentState,
-  deliver: AcknowledgmentDelivery,
-  messageId: string,
-  signal?: AbortSignal
-): typeof ACK_WAITING | null | Promise<unknown | typeof ACK_WAITING | null> {
-  if (!hasAcknowledgmentReceipt(state, messageId)) return ACK_WAITING;
-  const current = latestAcknowledgmentOutcome(state, messageId);
-  if (isRecord(current) && (current.outcome !== ACK_OUTCOMES.UNKNOWN || current.terminal)) return null;
-  return (async () => {
-    while (true) {
-      if (signal?.aborted) return { outcome: 'stopped' };
-      const current = latestAcknowledgmentOutcome(state, messageId);
-      if (isRecord(current) && (current.outcome !== ACK_OUTCOMES.UNKNOWN || current.terminal)) return null;
-      const work = deliver(messageId);
-      if (work) await work;
-      const outcome = latestAcknowledgmentOutcome(state, messageId);
-      if (isRecord(outcome) && (outcome.outcome !== ACK_OUTCOMES.UNKNOWN || outcome.terminal)) return null;
-      if (!outcome || !retryableUnknown(outcome)) return outcome;
-      const delay = Math.max(0, outcome.retryAt - Date.now());
-      if (!delay) continue;
-      await new Promise<void>(resolve => {
-        let timer: NodeJS.Timeout;
-        let settled = false;
-        const finish = () => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          signal?.removeEventListener('abort', finish);
-          resolve();
-        };
-        timer = setTimeout(finish, delay);
-        signal?.addEventListener('abort', finish, { once: true });
-        if (signal?.aborted) finish();
-      });
-    }
-  })();
+// A reply waits for the native pickup to be recorded, never for the reaction: the watcher retries that on its own.
+export function waitForAcknowledgment(state: AcknowledgmentState, messageId: string): typeof ACK_WAITING | null {
+  return hasAcknowledgmentReceipt(state, messageId) ? null : ACK_WAITING;
 }
 
 export function acknowledgmentRetryAfterMs(error: unknown): number | null {

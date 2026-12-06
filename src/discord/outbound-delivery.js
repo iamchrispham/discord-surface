@@ -88,7 +88,7 @@ function createOutboundDeliveryHandlers({ bindingIdentityMatches, classifyRecove
   },
     prepareReply(messageId, signal) {
     if (signal?.aborted || this.stopping) return;
-    return waitForAcknowledgment(this.state, this.deliverAcknowledgment, messageId, signal);
+    return waitForAcknowledgment(this.state, messageId);
   },
     async sendAcknowledgment(message, reaction) {
     if (this.stopping) throw new Error('Discord acknowledgment stopped');

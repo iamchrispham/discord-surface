@@ -130,6 +130,8 @@ test('simulated: real-client receipt uses one abortable request without SDK send
   try {
     const result = await gateway.consumer.handleMessage({ id: '103', guildId: 'guild-1', channelId: 'receipt-http', content: 'hello', author: { id: 'operator-1', bot: false }, channel });
     assert.equal(result.message.state, MESSAGE_STATES.REPLIED);
+    // A started gateway's watcher sends the 👀, and this gateway is never started.
+    await gateway.deliverAcknowledgment('103');
     await gateway.stop();
     assert.equal(fetchCalls, 1);
     assert.equal(capturedUrl, `https://discord.com/api/v10/channels/receipt-http/messages/103/reactions/${encodeURIComponent('📥')}/@me`);
