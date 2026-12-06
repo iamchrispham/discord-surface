@@ -56,7 +56,7 @@ export class CodexProvider implements NativeProvider {
     this.courierInputFor = courierInputFor;
   }
 
-  async dispatch(message: NativeMessage, { onCursor }: DispatchOptions = {}): Promise<DispatchOutcome> {
+  async dispatch(message: NativeMessage, { onCursor, stopSignal }: DispatchOptions = {}): Promise<DispatchOutcome> {
     try { validateNativeId(message.nativeId); } catch (error) {
       return { status: DISPATCH_STATUSES.NOT_SUBMITTED, error: asNativeError(error) };
     }
@@ -70,7 +70,8 @@ export class CodexProvider implements NativeProvider {
     const text = codexPrompt(message, this.acknowledgmentFor?.(message), this.completionFor?.(message));
     const result = await this.run(this.command, { threadId: message.nativeId, text }, {
       cwd: message.workspace,
-      env: { ...process.env, CODEX_HOME: codexHome }
+      env: { ...process.env, CODEX_HOME: codexHome },
+      signal: stopSignal
     });
     return { ...result, cursor };
   }

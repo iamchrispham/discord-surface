@@ -368,16 +368,17 @@ function createOwnerAdmission({ state, compareDiscordIds }) {
 
   function startNativeWork(message, signal, workFactory, onSettled = null) {
     const controller = new AbortController();
+    const stopController = new AbortController();
     const onAbort = () => controller.abort();
     if (signal?.aborted) controller.abort();
     else signal?.addEventListener('abort', onAbort, { once: true });
     const work = Promise.resolve().then(() => {
       if (controller.signal.aborted) return { status: 'stopped', message: null };
-      return workFactory(controller.signal);
+      return workFactory(controller.signal, stopController.signal);
     });
     const tracked = trackNativeWork(message, work, onSettled);
     const entry = nativeWork.get(message.id);
-    if (entry?.promise === tracked) entry.controller = controller;
+    if (entry?.promise === tracked) Object.assign(entry, { controller, stopController });
     tracked.finally(() => signal?.removeEventListener('abort', onAbort)).catch(() => {});
     return tracked;
   }
@@ -397,7 +398,10 @@ function createOwnerAdmission({ state, compareDiscordIds }) {
   }
 
   function abortNativeWork() {
-    for (const entry of nativeWork.values()) entry.controller?.abort();
+    for (const entry of nativeWork.values()) {
+      entry.controller?.abort();
+      entry.stopController?.abort();
+    }
     for (const entry of queuedNativeWork.values()) cancelQueuedOnStop(entry);
     ownerQueues.clear();
   }
