@@ -2,6 +2,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { SurfaceState } = require('../../src/state');
+const { CHILD_SELF_EXIT_MS } = require('../child-process-limits');
 
 const CLAUDE = '79e3da8e-94b4-4aff-8f88-b45b3a451dd1';
 const OTHER = '9caa5d21-2169-429d-918b-5f08651b5dbd';
@@ -11,7 +12,7 @@ function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-async function waitFor(predicate, timeoutMs = 4000) {
+async function waitFor(predicate, timeoutMs = CHILD_SELF_EXIT_MS) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (await predicate()) return;
