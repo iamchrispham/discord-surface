@@ -168,7 +168,7 @@ const ordinaryHandoffInternal = createOrdinaryHandoff({ required, openState, req
 const GENERAL_USAGE = `Usage: discord-surface <command> [options]
 
 Commands: mcp, peer-result, configure, bind, ordinary-bind, ordinary-claude-bind, rebind, unbind,
-status, recover, board-refresh, thread-enroll, provision, handoff, start, stop,
+status, compact-store, recover, board-refresh, thread-enroll, provision, handoff, start, stop,
 claude-channel, claude-monitor, native-ack, native-reply, claude-reply, agent-address,
 agent-send, agent-complete, agent-withdraw, watcher-arm, watcher-send, watcher-consume, post, ordinary-post, ordinary-claude-post, claude-post,
 post-file-cleanup,
@@ -369,6 +369,13 @@ async function ordinaryClaudeBind(args, dependencies = {}) {
   return runOrdinaryClaudeBind(args, dependencies);
 }
 
+async function compactStoreCommand(args) {
+  if (Object.hasOwn(args, 'swap') && args.swap !== true) throw new Error('--swap takes no value');
+  const paths = pathsFor(args);
+  const { compactStore } = require('./state/store-compaction');
+  print(await compactStore({ dbPath: paths.db, swap: args.swap === true, gatewayStatus: () => gatewayProcessStatus(paths) }));
+}
+
 function status(args) {
   const { state } = openState(args);
   try {
@@ -481,6 +488,7 @@ async function main() {
     case 'rebind': return bind(args, true);
     case 'unbind': return unbind(args);
     case 'status': return status(args);
+    case 'compact-store': return compactStoreCommand(args);
     case 'recover': return recover(args);
     case 'board-refresh': return boardRefresh(args);
     case 'provision': return provision(args);
@@ -546,7 +554,7 @@ async function main() {
     case 'liaison':
       if (subcommand !== 'draft') throw new Error('usage: liaison draft --receipt-id RECEIPT_ID');
       return liaisonDraft(args);
-    default: throw new Error('usage: mcp, peer-result, configure, bind, ordinary-bind, ordinary-claude-bind, rebind, unbind, status, recover, board-refresh, thread-enroll, provision, handoff, start, stop, claude-channel, claude-monitor, native-ack, native-reply, claude-reply, agent-address, agent-send, agent-complete, agent-withdraw, watcher-arm, watcher-send, watcher-consume, post, ordinary-post, ordinary-claude-post, claude-post, post-file-cleanup, native-reply-file-cleanup, decision-present, courier-guard, liaison draft');
+    default: throw new Error('usage: mcp, peer-result, configure, bind, ordinary-bind, ordinary-claude-bind, rebind, unbind, status, compact-store, recover, board-refresh, thread-enroll, provision, handoff, start, stop, claude-channel, claude-monitor, native-ack, native-reply, claude-reply, agent-address, agent-send, agent-complete, agent-withdraw, watcher-arm, watcher-send, watcher-consume, post, ordinary-post, ordinary-claude-post, claude-post, post-file-cleanup, native-reply-file-cleanup, decision-present, courier-guard, liaison draft');
   }
 }
 

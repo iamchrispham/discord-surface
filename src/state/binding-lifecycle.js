@@ -1,6 +1,7 @@
 'use strict';
 
 const path = require('node:path');
+const { READINESS_RECEIPT_KIND, isExactReadinessRepeat, newestFenceReceipt } = require('./readiness-receipts');
 
 function createBindingLifecycleHandlers({
   ADOPTION_REFUSAL_DETAILS,
@@ -26,6 +27,7 @@ function createBindingLifecycleHandlers({
   persistenceRefusal,
   qualifiedCoverageId,
   rowBinding,
+  safeDetail,
   threadEnrollmentHandlers
 }) {
   function bindingInput(binding, existing = null) {
@@ -264,9 +266,13 @@ function createBindingLifecycleHandlers({
       }
       if (readiness === READINESS.READY) this.assertLegacyMigrationSafe(channelId);
       this.db.prepare('UPDATE bindings SET readiness=?, updated_at=? WHERE channel_id=?').run(readiness, now(), channelId);
-      this.receipt(null, 'binding-readiness', { channelId, conductorId: binding.conductorId,
+      const receiptDetail = { channelId, conductorId: binding.conductorId,
         guildId: binding.guildId, provider: binding.provider, nativeId: binding.nativeId,
-        generation: binding.generation, readiness, detail: detail || undefined });
+        generation: binding.generation, readiness, detail: detail || undefined };
+      const receipt = { kind: READINESS_RECEIPT_KIND, detail: safeDetail(receiptDetail), discord_id: null };
+      if (!isExactReadinessRepeat(newestFenceReceipt(this.db, channelId), receipt)) {
+        this.receipt(null, READINESS_RECEIPT_KIND, receiptDetail);
+      }
       return this.getBinding(channelId);
     });
   }
