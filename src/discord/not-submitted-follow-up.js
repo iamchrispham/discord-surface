@@ -77,14 +77,13 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
   }
 
   function noteNotSubmitted(message, outcome) {
+    // Marked before any store read, so a read that throws cannot lose the refusal.
+    const queued = outcome.noAnswer !== true && queuedRetries.get(message.id);
+    if (queued) queued.refused = true;
     const held = state.getMessage(message.id);
     if (stopping() || held?.state !== MESSAGE_STATES.ACCEPTED || !FOLLOW_UP_PROVIDERS.includes(held.provider)) return;
     sendNotice(message, outcome);
-    if (outcome.noAnswer !== true) {
-      const queued = queuedRetries.get(message.id);
-      if (queued) queued.refused = true;
-      return;
-    }
+    if (outcome.noAnswer !== true) return;
     queuedRetries.set(message.id, { refused: false });
     recoveryHandoff.retry(`not-submitted ${message.id}`, () => retryHeld(message.id), outcome.error);
   }
