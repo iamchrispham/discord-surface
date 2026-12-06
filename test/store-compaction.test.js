@@ -1,0 +1,219 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+const { DatabaseSync } = require('node:sqlite');
+const { SurfaceState, READINESS } = require('../src/state');
+const { readinessFence } = require('../src/state/agent-completion');
+
+const CLI = path.resolve(__dirname, '..', 'src', 'cli.js');
+const AFTER_EVERY_CUTOFF = '99999999999999999999';
+const CHANNELS = ['101', '102'];
+
+function storeWith(t, write) {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'store-compaction-'));
+  t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+  const dbPath = path.join(stateDir, 'surface.sqlite');
+  const state = new SurfaceState(dbPath);
+  try {
+    state.setConfig({ guildId: '100', operatorId: '900', secretFile: path.join(stateDir, 'secret') });
+    for (const [index, channelId] of CHANNELS.entries()) {
+      state.bind({ guildId: '100', channelId, provider: 'claude', nativeId: `11111111-1111-1111-1111-11111111111${index}`,
+        workspace: stateDir, endpoint: `/tmp/store-compaction-${index}.sock`, conductorId: `conductor-${index}`,
+        repoKey: `github.com/test/r${index}` }, { intakeCutoff: '100' });
+      state.markIntakeBoundary(channelId, 'ready', 'fixture history recovered');
+    }
+    const lastId = () => state.db.prepare('SELECT MAX(id) AS id FROM receipts').get().id;
+    // Appends on every call, so the store holds the repeats compaction removes.
+    const readiness = (channelId, value, detail) => {
+      state.receipt(null, 'binding-readiness', { channelId, readiness: value, detail });
+      return lastId();
+    };
+    let candidates = 0;
+    const candidate = channelId => {
+      const id = String(9000 + candidates++);
+      state.acceptDiscordMessage({ id, guildId: '100', channelId, authorId: '900', isBot: false, content: `candidate ${id}` }, { ready: true });
+      state.receipt(id, 'agent-message', { packet: { id: `result-${id}`, kind: 'result' } });
+      return lastId();
+    };
+    const checkpoint = channelId => {
+      state.checkpointIntake(channelId, '100', state.getBinding(channelId));
+      return lastId();
+    };
+    write({ state, readiness, candidate, checkpoint });
+  } finally { state.close(); }
+  return { stateDir, dbPath };
+}
+
+function compact(stateDir, ...flags) {
+  return compactWithEnvironment(stateDir, {}, ...flags);
+}
+
+function compactWithEnvironment(stateDir, environment, ...flags) {
+  const result = spawnSync(process.execPath, [CLI, 'compact-store', '--state-dir', stateDir, ...flags],
+    { encoding: 'utf8', timeout: 120000, env: { ...process.env, NODE_OPTIONS: '', ...environment } });
+  return { status: result.status, report: result.status === 0 ? JSON.parse(result.stdout) : null, stderr: result.stderr };
+}
+
+function receiptIds(dbPath) {
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try { return db.prepare('SELECT id FROM receipts ORDER BY id').all().map(row => row.id); }
+  finally { db.close(); }
+}
+
+function storeFiles(stateDir) {
+  return fs.readdirSync(stateDir).filter(name => name !== 'secret').sort();
+}
+
+function fenceAnswersAtEveryPosition(dbPath) {
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const last = db.prepare('SELECT MAX(id) AS id FROM receipts').get().id;
+    const answers = [];
+    for (const channelId of CHANNELS) {
+      for (let candidateId = 1; candidateId <= last + 1; candidateId++) {
+        for (const discordId of [null, AFTER_EVERY_CUTOFF]) {
+          const { allowed, cutoffFollowsExplicitDemotion } = readinessFence(db, channelId, candidateId, discordId);
+          answers.push(`${channelId}@${candidateId}/${discordId}: ${allowed} ${cutoffFollowsExplicitDemotion}`);
+        }
+      }
+    }
+    return answers;
+  } finally { db.close(); }
+}
+
+test('compact-store removes exact repeats, keeps the first of each run, and replaces the store only when asked', t => {
+  const removable = [];
+  const kept = [];
+  let seed = 499;
+  const next = limit => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % limit; };
+  const { stateDir, dbPath } = storeWith(t, ({ readiness, candidate, checkpoint }) => {
+    kept.push(readiness('101', READINESS.GAP, 'history request refused'), checkpoint('101'));
+    kept.push(readiness('101', READINESS.RECOVERING, 'Gateway shard disconnected'));
+    kept.push(readiness('102', READINESS.RECOVERING, 'Gateway shard disconnected'));
+    removable.push(readiness('101', READINESS.RECOVERING, 'Gateway shard disconnected'));
+    removable.push(readiness('102', READINESS.RECOVERING, 'Gateway shard disconnected'));
+    kept.push(candidate('101'));
+    removable.push(readiness('101', READINESS.RECOVERING, 'Gateway shard disconnected'));
+    kept.push(readiness('101', READINESS.READY, 'Gateway resumed'), candidate('102'));
+    const values = [[READINESS.RECOVERING, 'Gateway shard disconnected'], [READINESS.READY, 'Gateway resumed'], [READINESS.GAP, 'history request refused']];
+    for (let step = 0; step < 200; step++) {
+      const channelId = CHANNELS[next(2)];
+      const roll = next(20);
+      if (roll === 0) checkpoint(channelId);
+      else if (roll === 1) candidate(channelId);
+      else readiness(channelId, ...values[next(values.length)]);
+    }
+  });
+  const original = receiptIds(dbPath);
+  const originalBytes = fs.statSync(dbPath).size;
+
+  const dry = compact(stateDir);
+  assert.equal(dry.status, 0, dry.stderr);
+  assert.equal(dry.report.swapped, false);
+  assert.deepEqual(receiptIds(dbPath), original);
+  assert.deepEqual(storeFiles(stateDir), ['surface.sqlite']);
+  assert.ok(dry.report.checks.fenceAnswersCompared > 0);
+
+  const swapped = compact(stateDir, '--swap');
+  assert.equal(swapped.status, 0, swapped.stderr);
+  assert.equal(swapped.report.swapped, true);
+  assert.equal(swapped.report.removedRepeats, dry.report.removedRepeats);
+  assert.equal(swapped.report.before.bytes, originalBytes);
+  const survivors = new Set(receiptIds(dbPath));
+  assert.equal(survivors.size, original.length - swapped.report.removedRepeats);
+  assert.deepEqual(removable.filter(id => survivors.has(id)), []);
+  assert.deepEqual(kept.filter(id => !survivors.has(id)), []);
+  assert.deepEqual(receiptIds(swapped.report.backup), original);
+  assert.deepEqual(storeFiles(stateDir), ['surface.sqlite', path.basename(swapped.report.backup)]);
+  const answers = fenceAnswersAtEveryPosition(swapped.report.backup);
+  assert.deepEqual(fenceAnswersAtEveryPosition(dbPath), answers);
+  for (const outcome of [': true false', ': false true', ': false false']) assert.ok(answers.some(answer => answer.endsWith(outcome)), outcome);
+
+  const sequence = file => {
+    const db = new DatabaseSync(file, { readOnly: true });
+    try { return db.prepare('SELECT name, seq FROM sqlite_sequence ORDER BY name').all(); } finally { db.close(); }
+  };
+  assert.deepEqual(sequence(dbPath), sequence(swapped.report.backup));
+  const reopened = new SurfaceState(dbPath);
+  t.after(() => reopened.close());
+  assert.equal(reopened.getBindingReadinessReceipt('101').readiness, receiptDetail(swapped.report.backup, '101').readiness);
+});
+
+function receiptDetail(dbPath, channelId) {
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    return JSON.parse(db.prepare(`SELECT detail FROM receipts WHERE kind='binding-readiness'
+      AND json_extract(detail, '$.channelId')=? ORDER BY id DESC LIMIT 1`).get(channelId).detail);
+  } finally { db.close(); }
+}
+
+function repeatedStore(t) {
+  const store = storeWith(t, ({ readiness }) => {
+    for (let call = 0; call < 3; call++) readiness('101', READINESS.RECOVERING, 'Gateway shard disconnected');
+  });
+  return { ...store, original: receiptIds(store.dbPath) };
+}
+
+test('compact-store refuses, and changes nothing, while the store may be written', async t => {
+  await t.test('another process holds the store open', t => {
+    const { stateDir, dbPath, original } = repeatedStore(t);
+    const holder = new DatabaseSync(dbPath);
+    try {
+      const refused = compact(stateDir, '--swap');
+      assert.equal(refused.status, 1);
+      assert.match(refused.stderr, new RegExp(`the store is open in process ${process.pid}\\b`));
+    } finally { holder.close(); }
+    assert.deepEqual(receiptIds(dbPath), original);
+    assert.deepEqual(storeFiles(stateDir), ['surface.sqlite']);
+  });
+
+  await t.test('a Gateway pid file names a live process', t => {
+    const { stateDir, dbPath, original } = repeatedStore(t);
+    fs.writeFileSync(path.join(stateDir, 'runtime.pid'), JSON.stringify({ pid: process.pid, stateDir, db: dbPath, command: 'run' }));
+    const refused = compact(stateDir, '--swap');
+    assert.equal(refused.status, 1);
+    assert.match(refused.stderr, /the Gateway state is unknown/);
+    assert.deepEqual(receiptIds(dbPath), original);
+    assert.deepEqual(storeFiles(stateDir), ['runtime.pid', 'surface.sqlite']);
+  });
+
+  await t.test('a live maintenance lock refuses every opener and a second compaction', t => {
+    const { stateDir, dbPath, original } = repeatedStore(t);
+    fs.writeFileSync(`${dbPath}.maintenance`, JSON.stringify({ pid: process.pid }));
+    assert.throws(() => new SurfaceState(dbPath), /store maintenance is running \(pid \d+\)/);
+    const status = spawnSync(process.execPath, [CLI, 'status', '--state-dir', stateDir], { encoding: 'utf8', timeout: 60000 });
+    assert.equal(status.status, 1);
+    assert.match(status.stderr, /store maintenance is running/);
+    const refused = compact(stateDir, '--swap');
+    assert.equal(refused.status, 1);
+    assert.match(refused.stderr, /store maintenance is already running/);
+    assert.equal(fs.existsSync(`${dbPath}.maintenance`), true);
+    assert.deepEqual(receiptIds(dbPath), original);
+  });
+
+  await t.test('the open-file check fails without naming a holder', t => {
+    const { stateDir, dbPath, original } = repeatedStore(t);
+    const bin = path.join(stateDir, 'failing-lsof');
+    fs.mkdirSync(bin);
+    fs.writeFileSync(path.join(bin, 'lsof'), '#!/bin/sh\necho "lsof: cannot read the process table" >&2\nexit 1\n', { mode: 0o700 });
+    const refused = compactWithEnvironment(stateDir, { PATH: `${bin}:${process.env.PATH}` }, '--swap');
+    assert.equal(refused.status, 1);
+    assert.match(refused.stderr, /cannot list processes holding the store: lsof exited 1: lsof: cannot read the process table/);
+    assert.deepEqual(receiptIds(dbPath), original);
+  });
+
+  await t.test('a lock left by a dead process lets openers in and makes compaction ask for its removal', t => {
+    const { stateDir, dbPath, original } = repeatedStore(t);
+    const exited = spawnSync(process.execPath, ['-e', ''], { timeout: 30000 });
+    fs.writeFileSync(`${dbPath}.maintenance`, JSON.stringify({ pid: exited.pid }));
+    new SurfaceState(dbPath).close();
+    const refused = compact(stateDir, '--swap');
+    assert.equal(refused.status, 1);
+    assert.match(refused.stderr, new RegExp(`maintenance lock left by pid ${exited.pid} remains`));
+    assert.deepEqual(receiptIds(dbPath), original);
+  });
+});

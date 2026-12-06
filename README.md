@@ -184,6 +184,30 @@ Use `stop --state-dir <directory>` for a normal shutdown. Keep one Gateway consu
 installation. Coordinate a shared deployment before starting another host against the same
 guild, since local locks do not coordinate hosts.
 
+### Shrink a large store
+
+A binding readiness receipt is written only when the binding's readiness or its detail changes,
+and every such change is kept. A store written by an earlier release can hold long runs of
+identical readiness receipts. To remove them, stop the Gateway and every other process that
+uses the store, then run:
+
+```sh
+node src/cli.js compact-store --state-dir "$HOME/.config/discord-surface"
+```
+
+The command copies the store and removes each readiness receipt that repeats the previous
+receipt for its channel exactly. The first receipt of each run stays. It writes a compacted
+copy and checks it: the SQLite integrity check, the same readiness answers for every agent
+result and every receipt position, unchanged receipt ids and id counter, and an open by this
+release. It then prints the sizes and leaves the store unchanged. Add `--swap` to replace the
+store with the checked copy. The original stays beside it as
+`surface.sqlite.before-compact-<time>`.
+
+It needs free disk for a full copy plus the compacted file. It refuses while the Gateway or any
+other process has the store open, and every other command refuses while it runs. If it is
+killed, remove `surface.sqlite.maintenance` and any `surface.sqlite.compact-*` files before
+running it again.
+
 ## Ordinary Codex session binding
 
 Run this from the **existing Codex session's own command context**:
