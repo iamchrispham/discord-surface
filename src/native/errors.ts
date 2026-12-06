@@ -1,15 +1,13 @@
 import type { NativeError } from './contracts';
+import { caughtError, caughtField } from '../discord/recovery-fetch';
 
 export function asNativeError(error: unknown): NativeError {
-  if (error instanceof Error) return error as NativeError;
-  const typed = Object.assign(new Error(String(error)), { cause: error }) as NativeError;
-  if (error && typeof error === 'object' && typeof (error as { wrote?: unknown }).wrote === 'boolean') {
-    typed.wrote = (error as { wrote: boolean }).wrote;
-  }
+  const typed = caughtError(error) as NativeError;
+  const wrote = caughtField(error, 'wrote');
+  if (typed !== error && typeof wrote === 'boolean') typed.wrote = wrote;
   return typed;
 }
 
 export function errorCode(error: unknown): string | number | undefined {
-  return error && typeof error === 'object' ? (error as { code?: string | number }).code : undefined;
+  return caughtField(error, 'code') as string | number | undefined;
 }
-

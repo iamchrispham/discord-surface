@@ -29,7 +29,8 @@ interface RetryBoundaryLike {
 }
 
 function describeNonError(value: unknown): string {
-  if (typeof value === 'string') return value;
+  if (typeof value === 'string') return value || 'an empty string';
+  if (typeof value === 'number' || typeof value === 'bigint' || typeof value === 'boolean') return `${typeof value} ${String(value)}`;
   return value === null ? 'null' : typeof value;
 }
 
@@ -38,29 +39,40 @@ function nonErrorFailureDetail(value: unknown): string {
   return `Recovery failed with a non-Error value: ${describeNonError(value)}`;
 }
 
+// A getter or Proxy trap that throws costs only its own field, never an answer another field gave.
+export function caughtField(value: unknown, key: string): unknown {
+  try {
+    return (value as Record<string, unknown> | null | undefined)?.[key];
+  } catch {
+    return undefined;
+  }
+}
+
+function isError(value: unknown): value is Error {
+  try {
+    return value instanceof Error;
+  } catch {
+    return false;
+  }
+}
+
 // Keeps the string message an error-like object carries, as canonical command failures do, so that message can
 // carry a retry marker: a recorded detail that could be read back as one comes from classifyRecoveryFailure.
 export function caughtError(value: unknown): Error {
-  let message: unknown;
-  // A message getter or a revoked Proxy can throw here; that value then reads as its type, never as a retry marker.
-  try {
-    if (value instanceof Error) return value;
-    message = (value as { message?: unknown } | null | undefined)?.message;
-  } catch {}
-  return new Error(typeof message === 'string' ? message : `Non-Error value thrown: ${describeNonError(value)}`, { cause: value });
+  const message = caughtField(value, 'message');
+  if (typeof message === 'string') return isError(value) ? value : new Error(message, { cause: value });
+  return new Error(isError(value) ? 'Error thrown without a text message' : `Non-Error value thrown: ${describeNonError(value)}`, { cause: value });
+}
+
+export function recoveryKind(error: unknown): unknown {
+  return caughtField(error, 'recoveryKind') || null;
 }
 
 export function classifyRecoveryFailure(error: unknown): { state: 'unavailable'; detail: string } {
-  let detail = nonErrorFailureDetail(error);
-  let recoveryKind: unknown;
-  // A getter or a revoked Proxy can throw here; a read that throws leaves its default above.
-  try {
-    if (error instanceof Error) detail = error.message;
-    if (error && typeof error === 'object') recoveryKind = (error as { recoveryKind?: unknown }).recoveryKind;
-  } catch {}
+  const detail = isError(error) ? caughtError(error).message : nonErrorFailureDetail(error);
   return {
     state: 'unavailable',
-    detail: recoveryKind === 'deadline' && !detail.startsWith(RECOVERY_DEADLINE_MARKER_PREFIX)
+    detail: recoveryKind(error) === 'deadline' && !detail.startsWith(RECOVERY_DEADLINE_MARKER_PREFIX)
       ? `${RECOVERY_DEADLINE_MARKER_PREFIX}${detail}`
       : detail
   };
