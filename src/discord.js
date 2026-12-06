@@ -19,6 +19,7 @@ const { readDirectPostFileSnapshot } = require('./direct-post-file');
 const { assertPublicThread, historyPermission, recoverThread } = require('./discord/thread-enrollment');
 const {
   caughtError,
+  caughtField,
   classifyRecoveryFailure,
   isInterruptedRetryBoundary,
   isPreAdoptionRetryableThread,
@@ -26,6 +27,7 @@ const {
   isRetryableIntakeBoundary,
   refusesUnqualifiedBaseline,
   recoveryFetch,
+  recoveryKind,
   retryPendingBoundaryDetail
 } = require('./discord/recovery-fetch');
 const { NATIVE_PROOF_PHASES, nativeProofDeadlineDetail, isNativeProofRetryBoundary, isNativeProofBeforeBindingBoundary } = require('./discord/native-proof-recovery');
@@ -116,15 +118,6 @@ function waitForRecoveryOperation(operation, signal, deadline, onDeadline = null
       error => finish(reject, error)
     );
   });
-}
-
-// A caught value whose read throws carries no recovery kind.
-function recoveryKind(error) {
-  try {
-    return error?.recoveryKind || null;
-  } catch {
-    return null;
-  }
 }
 
 function interactionRejectionMessage(reason) {
@@ -221,12 +214,14 @@ function eventToInput(message) {
 
 // A caught value whose getter throws says nothing about delivery, so it reads as unknown.
 function classifyReplyError(error) {
+  const read = key => caughtField(error, key);
+  const [outcome, message, status, code] = ['outcome', 'message', 'status', 'code'].map(read);
   try {
-    if (error?.outcome) return error.outcome;
-    if (/authorization|stale|custody|generation/i.test(error?.message || '')) return 'failed';
-    if ([400, 401, 403, 404, 413].includes(error?.status) || error?.code === 50013) return 'failed';
-    if (error?.status >= 500 || error?.potentiallyDelivered || error?.wrote || error?.name === 'TypeError') return 'unknown';
-    if (['ECONNRESET', 'ETIMEDOUT', 'ECONNREFUSED', 'EPIPE', 'UND_ERR_CONNECT_TIMEOUT'].includes(error?.code)) return 'unknown';
+    if (outcome) return outcome;
+    if (typeof message === 'string' && /authorization|stale|custody|generation/i.test(message)) return 'failed';
+    if ([400, 401, 403, 404, 413].includes(status) || code === 50013) return 'failed';
+    if (status >= 500 || read('potentiallyDelivered') || read('wrote') || read('name') === 'TypeError') return 'unknown';
+    if (['ECONNRESET', 'ETIMEDOUT', 'ECONNREFUSED', 'EPIPE', 'UND_ERR_CONNECT_TIMEOUT'].includes(code)) return 'unknown';
     return 'unknown';
   } catch {
     return 'unknown';
@@ -856,7 +851,7 @@ class DiscordGateway {
       if (!(error instanceof UnresolvedWorkError) || state !== 'ready') throw error;
       const blockedDetail = `${detail}; legacy topic migration custody is unresolved`;
       watermark = this.state.markIntakeBoundary(binding.channelId, READINESS.UNAVAILABLE, blockedDetail, gapFrom, gapTo, binding, null, expectedBoundary, expectedReadiness);
-      return watermark ? { watermark, topicPublished: false, publication: null, blocked: true, error } : null;
+      return watermark ? { watermark, topicPublished: false, publication: null, blocked: true, error: caughtError(error) } : null;
     }
     if (!watermark) return null;
     return { watermark, topicPublished: true, publication: null };
@@ -1414,7 +1409,7 @@ class DiscordGateway {
             retryBoundary = current.watermark;
             queueRecoveryIfPending();
           }
-          failure ||= { ready: false, state: current?.state || 'unavailable', error };
+          failure ||= { ready: false, state: current?.state || 'unavailable', error: caughtError(error) };
           continue;
         }
         const transientChannelLookup = error instanceof Error && isRetryableFetchBoundary(READINESS.UNAVAILABLE, error.message);
@@ -1462,7 +1457,7 @@ class DiscordGateway {
             const current = adoptCurrentReadiness();
             if (current?.state === READINESS.READY) continue;
             if (current?.state === READINESS.PENDING) queueRecoveryIfPending();
-            failure ||= { ready: false, state: current?.state || 'unavailable', error };
+            failure ||= { ready: false, state: current?.state || 'unavailable', error: caughtError(error) };
             continue;
           }
           const preflightReason = ['Claude endpoint unavailable', 'ordinary-bind', 'reconnect', 'startup'].includes(baseReason);
@@ -1615,7 +1610,7 @@ class DiscordGateway {
           const current = adoptCurrentReadiness();
           if (current?.state === READINESS.READY) continue;
           if (current?.state === READINESS.PENDING) queueRecoveryIfPending();
-          failure ||= { ready: false, state: current?.state || 'unavailable', error };
+          failure ||= { ready: false, state: current?.state || 'unavailable', error: caughtError(error) };
           continue;
         }
         const classified = classifyRecoveryFailure(error);
