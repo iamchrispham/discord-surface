@@ -49,8 +49,12 @@ function storeWith(t, write) {
 }
 
 function compact(stateDir, ...flags) {
+  return compactWithEnvironment(stateDir, {}, ...flags);
+}
+
+function compactWithEnvironment(stateDir, environment, ...flags) {
   const result = spawnSync(process.execPath, [CLI, 'compact-store', '--state-dir', stateDir, ...flags],
-    { encoding: 'utf8', timeout: 120000, env: { ...process.env, NODE_OPTIONS: '' } });
+    { encoding: 'utf8', timeout: 120000, env: { ...process.env, NODE_OPTIONS: '', ...environment } });
   return { status: result.status, report: result.status === 0 ? JSON.parse(result.stdout) : null, stderr: result.stderr };
 }
 
@@ -188,6 +192,17 @@ test('compact-store refuses, and changes nothing, while the store may be written
     assert.equal(refused.status, 1);
     assert.match(refused.stderr, /store maintenance is already running/);
     assert.equal(fs.existsSync(`${dbPath}.maintenance`), true);
+    assert.deepEqual(receiptIds(dbPath), original);
+  });
+
+  await t.test('the open-file check fails without naming a holder', t => {
+    const { stateDir, dbPath, original } = repeatedStore(t);
+    const bin = path.join(stateDir, 'failing-lsof');
+    fs.mkdirSync(bin);
+    fs.writeFileSync(path.join(bin, 'lsof'), '#!/bin/sh\necho "lsof: cannot read the process table" >&2\nexit 1\n', { mode: 0o700 });
+    const refused = compactWithEnvironment(stateDir, { PATH: `${bin}:${process.env.PATH}` }, '--swap');
+    assert.equal(refused.status, 1);
+    assert.match(refused.stderr, /cannot list processes holding the store: lsof exited 1: lsof: cannot read the process table/);
     assert.deepEqual(receiptIds(dbPath), original);
   });
 

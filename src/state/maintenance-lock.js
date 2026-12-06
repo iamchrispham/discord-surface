@@ -65,8 +65,11 @@ function otherStoreOpeners(dbPath) {
   const files = ['', '-journal', '-wal', '-shm'].map(suffix => `${dbPath}${suffix}`).filter(file => fs.existsSync(file));
   const listed = spawnSync('lsof', ['-t', '--', ...files], { encoding: 'utf8', timeout: 60000 });
   if (listed.error) throw new Error(`cannot list processes holding the store: ${listed.error.message}`);
-  // lsof exits 1 when a listed file has no holder, so only its pid output decides.
-  if (listed.status !== 0 && listed.status !== 1) throw new Error(`cannot list processes holding the store: lsof exited ${listed.status}`);
+  // lsof exits 1 both when a listed file has no holder and when it fails; only a failure writes to stderr.
+  const failure = listed.stderr.trim();
+  if (listed.status !== 0 && (listed.status !== 1 || failure)) {
+    throw new Error(`cannot list processes holding the store: lsof exited ${listed.status}${failure ? `: ${failure}` : ''}`);
+  }
   const pids = listed.stdout.split('\n').map(Number).filter(pid => Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid);
   return [...new Set(pids)];
 }
