@@ -7,7 +7,7 @@ function createTransportRecoveryHandlers({ READINESS, THREAD_STATES, RECOVERY_PO
   return {
   // A failed pass resolves with an error instead of rejecting, so its caller hands it here. The hand-off runs the same
   // pass again, since one that threw can leave routes it never read marked ready, until a pass reports no error.
-  handOffFailedRecovery(reason, lifecycleEpoch, channelIds = null, recoveryPolicy = RECOVERY_POLICIES.FULL) {
+  handOffFailedRecovery(reason, lifecycleEpoch, channelIds = null, recoveryPolicy = RECOVERY_POLICIES.FULL, ...failure) {
     const scope = channelIds === null ? null : [...channelIds];
     const rerun = async () => {
       // While transport is down, the reconnect pass owns the work and hands off its own failure.
@@ -18,7 +18,7 @@ function createTransportRecoveryHandlers({ READINESS, THREAD_STATES, RECOVERY_PO
       await this.reconcilePending(undefined, { allowPaused: true, readyOnly: true, channelIds: scope });
       if (recovery.error) throw recovery.error;
     };
-    this.recoveryHandoff.retry(`${reason} follow-up ${scope ? scope.join(' ') : recoveryPolicy}`, rerun);
+    this.recoveryHandoff.retry(`${reason} follow-up ${scope ? scope.join(' ') : recoveryPolicy}`, rerun, ...failure);
   },
 
 

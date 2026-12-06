@@ -396,9 +396,83 @@ function isRecoveryHandoffCall(node) {
     (ts.isPropertyAccessExpression(owner) && owner.name.text === 'recoveryHandoff');
 }
 
+const HANDOFF_METHODS = ['retry', 'attempt'];
+const bindingsBySource = new WeakMap();
+
+function isHandoffObject(expression, bindings) {
+  return (ts.isIdentifier(expression) && bindings.objects.has(expression.text)) ||
+    (ts.isPropertyAccessExpression(expression) && expression.name.text === 'recoveryHandoff');
+}
+
+function propertyHandoffMethod(expression, bindings) {
+  if (!ts.isPropertyAccessExpression(expression)) return null;
+  const name = expression.name.text;
+  if (HANDOFF_METHODS.includes(name)) return isHandoffObject(expression.expression, bindings) ? name : null;
+  return HANDOFF_HELPERS.includes(name) ? name : null;
+}
+
+// Names a file declares for the hand-off, one of its methods or helpers (`.bind` included), and its local functions. Not
+// resolved: a name bound by assignment, scopes (the last local function of a name wins), and a method or another module's
+// function that hands off unless HANDOFF_HELPERS names it.
+function handoffBindings(source) {
+  if (bindingsBySource.has(source)) return bindingsBySource.get(source);
+  const bindings = { objects: new Set(['recoveryHandoff']), methods: new Map(), helpers: new Map() };
+  bindingsBySource.set(source, bindings);
+  const visit = node => {
+    if (ts.isVariableDeclaration(node) && node.initializer) {
+      let value = node.initializer;
+      while (ts.isParenthesizedExpression(value) || ts.isAsExpression(value)) value = value.expression;
+      if (ts.isCallExpression(value) && ts.isPropertyAccessExpression(value.expression) && value.expression.name.text === 'bind') {
+        value = value.expression.expression;
+      }
+      const method = propertyHandoffMethod(value, bindings);
+      if (ts.isObjectBindingPattern(node.name) && isHandoffObject(value, bindings)) {
+        for (const element of node.name.elements) {
+          const name = (element.propertyName ?? element.name).getText();
+          if (HANDOFF_METHODS.includes(name) && ts.isIdentifier(element.name)) bindings.methods.set(element.name.text, name);
+        }
+      } else if (!ts.isIdentifier(node.name)) {
+        // A destructured name binds nothing this inventory follows.
+      } else if (isHandoffObject(value, bindings)) bindings.objects.add(node.name.text);
+      else if (method) bindings.methods.set(node.name.text, method);
+      else if (ts.isFunctionLike(value)) bindings.helpers.set(node.name.text, value);
+    } else if (ts.isFunctionDeclaration(node) && node.name && node.body) bindings.helpers.set(node.name.text, node);
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return bindings;
+}
+
+// The hand-off method a call queues on, named directly or through an alias, or null.
+function handoffMethod(node) {
+  if (!ts.isCallExpression(node)) return null;
+  const bindings = handoffBindings(node.getSourceFile());
+  if (ts.isIdentifier(node.expression)) return bindings.methods.get(node.expression.text) ?? null;
+  return propertyHandoffMethod(node.expression, bindings);
+}
+
 function isHandoffCall(node) {
-  return isRecoveryHandoffCall(node) || (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) &&
-    HANDOFF_HELPERS.includes(node.expression.name.text));
+  return Boolean(handoffMethod(node));
+}
+
+// The hand-off calls a local helper makes when a call runs it or it is passed by name as a rejection handler, through the
+// helpers it calls. A function nested in its body runs later, so a hand-off there belongs to that function's own catch.
+function helperHandoffCalls(node, seen = new Set()) {
+  let name = null;
+  if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) name = node.expression.text;
+  else if (ts.isIdentifier(node) && isRejectionHandler(node) && !seen.size) name = node.text;
+  const helper = name && !seen.has(name) ? handoffBindings(node.getSourceFile()).helpers.get(name) : null;
+  if (!helper?.body) return [];
+  seen.add(name);
+  const calls = [];
+  const visit = inner => {
+    if (inner !== helper.body && ts.isFunctionLike(inner)) return;
+    if (isHandoffCall(inner)) calls.push(inner);
+    else calls.push(...helperHandoffCalls(inner, seen));
+    ts.forEachChild(inner, visit);
+  };
+  visit(helper.body);
+  return calls;
 }
 
 test('each hand-off helper the inventories trust passes its work to the recovery hand-off', () => {
@@ -500,8 +574,29 @@ function handOffKey(call) {
 }
 
 function passesFailure(call) {
-  const method = call.expression.name.text;
-  return (method === 'retry' && call.arguments.length >= 3) || (method === 'handOffDecisionRecovery' && call.arguments.length >= 2);
+  const method = handoffMethod(call);
+  return (method === 'retry' && call.arguments.length >= 3) || (method === 'handOffDecisionRecovery' && call.arguments.length >= 2) ||
+    (method === 'handOffFailedRecovery' && call.arguments.length >= 5);
+}
+
+// Each hand-off call that queues work without the failure from a catch clause or rejection handler, made there directly,
+// through an alias, through a local helper the catch calls, or through a helper passed by name as the handler.
+function queuesWithoutFailure(file) {
+  const kind = file.endsWith('.ts') ? ts.ScriptKind.TS : ts.ScriptKind.JS;
+  const source = ts.createSourceFile(file, fs.readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true, kind);
+  const rows = [];
+  const visit = node => {
+    const calls = (isHandoffCall(node) ? [node] : helperHandoffCalls(node)).filter(call => !passesFailure(call));
+    let scope = calls.length ? node : null;
+    while (scope && !ts.isCatchClause(scope) && !isRejectionHandler(scope)) scope = scope.parent;
+    if (scope) {
+      const line = source.getLineAndCharacterOfPosition(node.getStart()).line + 1;
+      for (const call of calls) rows.push({ key: handOffKey(call), line });
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return rows;
 }
 
 test('every catch that queues work on the recovery hand-off passes it the failure, or says why its rerun reports it', () => {
@@ -510,25 +605,42 @@ test('every catch that queues work on the recovery hand-off passes it the failur
   for (const file of sourceFiles(SRC)) {
     const relative = path.relative(ROOT, file);
     if (relative === HANDOFF_OWNER) continue;
-    const kind = file.endsWith('.ts') ? ts.ScriptKind.TS : ts.ScriptKind.JS;
-    const source = ts.createSourceFile(file, fs.readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true, kind);
-    const visit = node => {
-      if (isHandoffCall(node) && !passesFailure(node)) {
-        let scope = node.parent;
-        while (scope && !ts.isCatchClause(scope) && !isRejectionHandler(scope)) scope = scope.parent;
-        if (scope) {
-          (found[relative] ||= new Set()).add(handOffKey(node));
-          sites.push(`${relative}:${source.getLineAndCharacterOfPosition(node.getStart()).line + 1} ${handOffKey(node)}`);
-        }
-      }
-      ts.forEachChild(node, visit);
-    };
-    visit(source);
+    for (const { key, line } of queuesWithoutFailure(file)) {
+      (found[relative] ||= new Set()).add(key);
+      sites.push(`${relative}:${line} ${key}`);
+    }
   }
   const sorted = map => Object.fromEntries(Object.entries(map).map(([file, entries]) =>
     [file, [...(entries instanceof Set ? entries : Object.keys(entries))].sort()]));
   assert.deepEqual(sorted(found), sorted(QUEUES_WITHOUT_FAILURE),
     `a catch queues hand-off work without the failure it caught. Pass the failure to the hand-off and drop the catch's own line, or add a QUEUES_WITHOUT_FAILURE row naming how its rerun reports the failure.\n${sites.join('\n')}`);
+});
+
+test('the hand-off queue inventory sees a catch that reaches the hand-off through a helper, an alias or a named handler', () => {
+  const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'handoff-queue-inventory-'));
+  try {
+    const probe = path.join(dir, 'probe.js');
+    fs.writeFileSync(probe, [
+      'const handOff = () => this.recoveryHandoff.retry("helper", task);',
+      'try { run(); } catch { handOff(); }',
+      'const queue = this.recoveryHandoff;',
+      'try { run(); } catch { queue.retry("object alias", task); }',
+      'const { retry: requeue } = this.recoveryHandoff;',
+      'try { run(); } catch { requeue("method alias", task); }',
+      'const later = this.recoveryHandoff.attempt.bind(this.recoveryHandoff);',
+      'work.catch(() => later("bound alias", task));',
+      'function handler() { this.handOffFailedRecovery("named handler", epoch, ids); }',
+      'work.then(done, handler);',
+      'const passes = error => this.handOffFailedRecovery("passes", epoch, ids, undefined, error);',
+      'work.catch(passes);',
+      'handOff();',
+      'work.then(handler);'
+    ].join('\n'));
+    const found = queuesWithoutFailure(probe).map(({ key, line }) => `${line} ${key}`);
+    assert.deepEqual(found, ['2 helper', '4 object alias', '6 method alias', '8 bound alias', '10 named handler']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 const RETRIES = 'hands a failed pass to src/discord/recovery-handoff.js';

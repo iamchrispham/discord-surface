@@ -842,18 +842,30 @@ failure text in an hour. When the key next runs without failing, it writes `reco
 <key> recovered after <duration>, <count> failed runs`. A failure that never clears therefore
 writes one or two lines an hour, while its work is still attempted once a minute. A failed
 reconnect recovery, intake boundary retry, legacy parent reconciliation or live attachment release
-is logged only through these lines, under keys such as `reconnect recovery <n>`.
+is logged only through these lines, under keys such as `reconnect recovery <n>`. When a live
+attachment retry fails and recording its gap fails too, the release line carries both texts, as
+`<record failure> (live attachment retry failed: <retry failure>)`.
+
+A key that has written a failure line and then ends without recovering writes one closing line,
+`recovery hand-off for <key> ended without recovering after <duration>, <count> failed runs:
+<how>`. `<how>` is `stopped` when the Gateway stops, and `another recovery owns the work` when a
+rerun finds a newer connection, a restart, a retired binding, a refused gap baseline or another
+recovery owning its work, and so tries nothing. A key that never failed writes nothing when it
+ends. Ending without recovering also ends the key's count, so a later failure of the key writes a
+first-failure line again.
 
 The count includes the failure that queued the work when the code that caught it hands it over.
 Code that writes its own line for that failure, such as `message handling failed` or
-`interaction handling failed`, writes it once, and only the reruns that fail are counted. A rerun
-that fails together with the decision recovery it starts counts as one failed run. A rerun that
-finds a newer connection, a restart, a retired binding or another recovery owning its work tries
-nothing and writes nothing. It ends the key's count, so a later failure of the key writes a
-first-failure line again. For a pending decision click, an attempt runs the canonical command
-only when the click's channel binding is ready, the click holds no settled canonical answer, and
-its saved canonical route still resolves. Otherwise it continues from the saved answer or leaves
-the click pending.
+`interaction handling failed`, writes it once, and only the reruns that fail are counted. One
+failure handed over by several callers that share the work that threw it counts once. A rerun
+whose own work hands its key back with a failure, as the decision recovery it starts does, counts
+as one failed run however the rerun then ends, and a different text from the rerun itself is
+written as a change of text. A failure that other code hands over while a rerun is running is
+counted on its own, and so is that rerun's failure.
+
+For a pending decision click, an attempt runs the canonical command only when the click's channel
+binding is ready, the click holds no settled canonical answer, and its saved canonical route still
+resolves. Otherwise it continues from the saved answer or leaves the click pending.
 
 Credential rotation does not change the provider, native UUID, generation, or saved messages.
 The adapter does not rotate credentials or report which provider account is active.

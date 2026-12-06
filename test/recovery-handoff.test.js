@@ -294,6 +294,70 @@ test('a run that hands its key back with a failure and then fails with it counts
   assert.equal(lines.length, 3);
 });
 
+test('a run whose work hands its key back with one failure and then fails with another logs its own text and counts once', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
+  const { lines, logger } = timedLines();
+  const handoff = createRecoveryHandoff({ logger });
+  const key = 'decision recovery all channels';
+  let failing = true;
+  let runs = 0;
+  // Like a decision rerun whose decision recovery hands back a locked database before the rerun's own pass gets a 503.
+  const rerun = async () => {
+    if (!failing) return;
+    runs += 1;
+    handoff.retry(key, rerun, new Error('database is locked'));
+    await Promise.resolve();
+    throw new Error('Discord HTTP 503');
+  };
+  handoff.retry(key, rerun, new Error('database is locked'));
+  await runUntil(t, 10 * HANDOFF_MAX_DELAY_MS);
+  failing = false;
+  await runUntil(t, Date.now() + HANDOFF_MAX_DELAY_MS);
+  assert.equal(runs > 10, true, `${runs} runs`);
+  assert.deepEqual(lines.map(([, line]) => line), [
+    `recovery hand-off for ${key} failed: database is locked`,
+    `recovery hand-off for ${key} still failing after 1 second, 2 failed runs: Discord HTTP 503`,
+    `recovery hand-off for ${key} recovered after 10 minutes, ${runs + 1} failed runs`
+  ]);
+});
+
+test('a failure another caller hands in while a run is in flight is counted, and so is the run\'s own failure', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
+  const { lines, logger } = timedLines();
+  const handoff = createRecoveryHandoff({ logger });
+  const key = 'decision recovery all channels';
+  const rejects = [];
+  handoff.retry(key, () => new Promise((resolve, reject) => rejects.push(reject)), new Error('database is locked'));
+  await runUntil(t, HANDOFF_INITIAL_DELAY_MS);
+  assert.equal(rejects.length, 1);
+  handoff.retry(key, () => {}, new Error('database is locked'));
+  rejects[0](new Error('Discord HTTP 503'));
+  await flush();
+  await runUntil(t, Date.now() + HANDOFF_MAX_DELAY_MS);
+  assert.deepEqual(lines.map(([, line]) => line), [
+    `recovery hand-off for ${key} failed: database is locked`,
+    `recovery hand-off for ${key} still failing after 1 second, 3 failed runs: Discord HTTP 503`,
+    `recovery hand-off for ${key} recovered after 3 seconds, 3 failed runs`
+  ]);
+});
+
+test('a key that failed writes one closing line when stop ends it, and a key that never failed writes none', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
+  const { lines, logger } = timedLines();
+  let active = true;
+  const handoff = createRecoveryHandoff({ logger, active: () => active });
+  handoff.retry('reply 101', () => { throw new Error('database is locked'); }, new Error('database is locked'));
+  await runUntil(t, 3 * HANDOFF_MAX_DELAY_MS);
+  handoff.retry('reply 102', () => {});
+  active = false;
+  handoff.clear();
+  handoff.clear();
+  assert.deepEqual(lines.map(([, line]) => line), [
+    'recovery hand-off for reply 101 failed: database is locked',
+    'recovery hand-off for reply 101 ended without recovering after 3 minutes, 8 failed runs: stopped'
+  ]);
+});
+
 test('a run that tries no work writes no recovered line and ends the failure, unless it hands its key back', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
   const { lines, logger } = timedLines();
@@ -319,7 +383,10 @@ test('a run that tries no work writes no recovered line and ends the failure, un
     await runUntil(t, Date.now() + 10_000);
     outcome = notRun;
     await runUntil(t, Date.now() + HANDOFF_MAX_DELAY_MS);
-    assert.deepEqual(lines.slice(before).map(([, line]) => line), [`recovery hand-off for ${key} failed: Discord HTTP 503`]);
+    const [first, closing, ...rest] = lines.slice(before).map(([, line]) => line);
+    assert.deepEqual({ first, rest }, { first: `recovery hand-off for ${key} failed: Discord HTTP 503`, rest: [] });
+    assert.match(closing, new RegExp(`^recovery hand-off for ${key} ended without recovering after \\d+ seconds, \\d+ failed runs?: ` +
+      'another recovery owns the work$'));
   }
   const handsBack = 'live attachment release 1000';
   outcome = 'fail';
@@ -327,7 +394,7 @@ test('a run that tries no work writes no recovered line and ends the failure, un
   await runUntil(t, Date.now() + 10_000);
   outcome = 'hand back';
   await runUntil(t, Date.now() + HANDOFF_MAX_DELAY_MS);
-  assert.deepEqual(lines.slice(2).map(([, line]) => line), [
+  assert.deepEqual(lines.slice(4).map(([, line]) => line), [
     `recovery hand-off for ${handsBack} failed: Discord HTTP 503`,
     `recovery hand-off for ${handsBack} recovered after 31 seconds, 4 failed runs`
   ]);

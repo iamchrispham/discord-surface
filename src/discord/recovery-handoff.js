@@ -1,5 +1,6 @@
 'use strict';
 
+const { AsyncLocalStorage } = require('node:async_hooks');
 const { scheduleTimeout } = require('../scheduled-callback');
 
 const HANDOFF_INITIAL_DELAY_MS = 1000;
@@ -40,6 +41,8 @@ function createRecoveryHandoff({ logger, active = () => true, initialDelayMs = H
   // Ends when a run succeeds or tries nothing, or stop clears it, not at the quiet minute, which can pass while a slow
   // failing run is in flight.
   const failing = new Map();
+  // The run executing the current work, so a failure it hands back for its own key is told apart from another caller's.
+  const runs = new AsyncLocalStorage();
   const idleWaiters = [];
   let inFlight = 0;
   let generation = 0;
@@ -53,17 +56,24 @@ function createRecoveryHandoff({ logger, active = () => true, initialDelayMs = H
     for (const resolve of idleWaiters.splice(0)) resolve();
   }
 
+  function ended(key, episode, how) {
+    log(`recovery hand-off for ${String(key)} ended without recovering after ${describeDuration(Date.now() - episode.since)}, ` +
+      `${plural(episode.failedRuns, 'failed run')}: ${how}`);
+  }
+
   function clear() {
     generation += 1;
     for (const { timer } of pending.values()) clearTimeout(timer);
     pending.clear();
     backoff.clear();
+    const episodes = [...failing];
     failing.clear();
+    for (const [key, episode] of episodes) ended(key, episode, 'stopped');
     settleIdle();
   }
 
   // Logs a key's first failure, its first change of text in an interval, and one line an interval while it lasts.
-  function noteFailure(key, error) {
+  function noteFailure(key, error, counted = true) {
     const message = failureText(error);
     const now = Date.now();
     const episode = failing.get(key);
@@ -71,7 +81,7 @@ function createRecoveryHandoff({ logger, active = () => true, initialDelayMs = H
       failing.set(key, { since: now, failedRuns: 1, message, loggedAt: now, changedAt: -Infinity });
       return log(`recovery hand-off for ${String(key)} failed: ${message}`);
     }
-    episode.failedRuns += 1;
+    if (counted) episode.failedRuns += 1;
     const intervalDue = now - episode.loggedAt >= failureLogIntervalMs;
     const changeDue = message !== episode.message && now - episode.changedAt >= failureLogIntervalMs;
     if (!intervalDue && !changeDue) return;
@@ -88,16 +98,17 @@ function createRecoveryHandoff({ logger, active = () => true, initialDelayMs = H
     if (!episode || from !== generation || pending.has(key)) return;
     failing.delete(key);
     // A run that tried nothing has not recovered either, and the recovery that owns the work logs its own failures.
-    if (result === HANDOFF_NOT_RUN) return;
+    if (result === HANDOFF_NOT_RUN) return ended(key, episode, 'another recovery owns the work');
     log(`recovery hand-off for ${String(key)} recovered after ${describeDuration(Date.now() - episode.since)}, ` +
       `${plural(episode.failedRuns, 'failed run')}`);
   }
 
-  function failed(key, task, error, from = generation) {
+  function failed(key, task, error, from, own) {
     // Work that was running when stop began is the next startup's to recover, even after the Gateway starts again.
     if (from !== generation) return log(`recovery hand-off for ${String(key)} failed: ${failureText(error)}`);
-    // A run whose work already handed its key back with a failure, as a decision recovery it starts does, failed once.
-    if (!pending.get(key)?.failed) noteFailure(key, error);
+    // A run whose own work handed its key back with a failure, as a decision recovery it starts does, failed once, so
+    // its own text counts only as a change of text.
+    if (!pending.get(key)?.failures.has(error)) noteFailure(key, error, !own.handedBack);
     retry(key, task);
   }
 
@@ -106,11 +117,12 @@ function createRecoveryHandoff({ logger, active = () => true, initialDelayMs = H
     pending.delete(key);
     if (!active()) return clear();
     backoff.get(key).lastRunAt = Date.now();
+    const own = { key, handedBack: false };
     let result;
     try {
-      result = task();
+      result = runs.run(own, task);
     } catch (error) {
-      failed(key, task, error);
+      failed(key, task, error, generation, own);
       return settleIdle();
     }
     if (typeof result?.then !== 'function') {
@@ -120,23 +132,28 @@ function createRecoveryHandoff({ logger, active = () => true, initialDelayMs = H
     // Async work is not awaited, so one slow task cannot hold the rest of the queue.
     const from = generation;
     inFlight += 1;
-    Promise.resolve(result).then(value => recovered(key, from, value), error => failed(key, task, error, from)).finally(() => {
+    Promise.resolve(result).then(value => recovered(key, from, value), error => failed(key, task, error, from, own)).finally(() => {
       inFlight -= 1;
       settleIdle();
     });
   }
 
   // A third argument is the failure that sent the work here, logged under the key's line rate. Its presence, not its
-  // value, marks a failure, because a caught value can be undefined.
+  // value, marks a failure, because a caught value can be undefined. One failure handed in by several callers that
+  // share the work that threw it is counted once.
   function retry(key, task, ...failure) {
     if (!active()) {
       if (failure.length) log(`recovery hand-off for ${String(key)} failed: ${failureText(failure[0])}`);
       return;
     }
-    if (failure.length) noteFailure(key, failure[0]);
     const queued = pending.get(key);
+    if (failure.length) {
+      const own = runs.getStore();
+      if (own?.key === key) own.handedBack = true;
+      if (!queued?.failures.has(failure[0])) noteFailure(key, failure[0]);
+    }
     if (queued) {
-      queued.failed ||= failure.length > 0;
+      if (failure.length) queued.failures.add(failure[0]);
       return;
     }
     const now = Date.now();
@@ -149,7 +166,7 @@ function createRecoveryHandoff({ logger, active = () => true, initialDelayMs = H
     backoff.set(key, state);
     const timer = scheduleTimeout('recovery hand-off', () => run(key), state.delay, logger);
     timer.unref?.();
-    pending.set(key, { task, timer, failed: failure.length > 0 });
+    pending.set(key, { task, timer, failures: new Set(failure) });
   }
 
   // Runs the work now. A throw queues `recovery` and is rethrown, so the caller's guard still reports it.

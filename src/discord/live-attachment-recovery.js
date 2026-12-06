@@ -37,8 +37,13 @@ function createLiveAttachmentRecoveryHandlers({ BindingError, recoveryKind, bind
         this.releaseRecoveredAttachmentIntake(channelId);
         return retry;
       } catch (error) {
-        // Written once the gap is recorded: a record that fails goes to the caller's hand-off, which logs at its own rate.
-        await this.recordLiveAttachmentGap(pending.message, pending.binding, error);
+        try {
+          await this.recordLiveAttachmentGap(pending.message, pending.binding, error);
+        } catch (recordError) {
+          // The caller's hand-off logs one text at its own rate, so that text carries the retry's failure too.
+          throw new Error(`${caughtError(recordError).message} (live attachment retry failed: ${caughtError(error).message})`,
+            { cause: recordError });
+        }
         this.logger(`live attachment retry failed: ${caughtError(error).message}`);
         return { attempted: false };
       }
@@ -121,7 +126,7 @@ function createLiveAttachmentRecoveryHandlers({ BindingError, recoveryKind, bind
             // A coverage refusal would repeat on every retry. Any other failure goes back to the hand-off.
             if (!(recoveryError instanceof BindingError)) throw recoveryError;
             this.logger(`live attachment gap baseline refused: ${caughtError(recoveryError).message}`);
-            return;
+            return HANDOFF_NOT_RUN;
           }
           if (!baseline) return HANDOFF_NOT_RUN;
         }

@@ -47,6 +47,7 @@ const { createSurfaceConsumer: createSurfaceConsumerImpl } = require('./discord/
 const { createGatewayLifecycleHandlers } = require('./discord/lifecycle');
 const { guardListener, scheduleMicrotask, scheduleTimeout } = require('./scheduled-callback');
 const { HANDOFF_NOT_RUN, createRecoveryHandoff } = require('./discord/recovery-handoff');
+const { RECOVERY_POLICIES } = require('./discord/recovery-policy');
 const { createNotSubmittedFollowUp } = require('./discord/not-submitted-follow-up');
 
 const requireInstalled = require;
@@ -58,10 +59,6 @@ const PENDING_HANDOFF_RECOVERY_POLL_MS = 100;
 const INTERACTION_CALLBACK_TIMEOUT_MS = 2500;
 const RECOVERY_WAITER_DEADLINE_GRACE_MS = 250;
 const CLOSING_CUSTODY_DETAIL = 'live Discord custody arrived while recovery readiness was closing';
-const RECOVERY_POLICIES = Object.freeze({
-  FULL: 'full',
-  UNRESOLVED: 'unresolved'
-});
 const INTERACTION_REJECTION_MESSAGES = Object.freeze({
   'inactive-binding': 'This channel is not connected to an active status session.',
   'binding-not-ready': 'The status session is still recovering. Try again shortly.',

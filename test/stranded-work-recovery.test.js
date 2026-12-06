@@ -449,7 +449,8 @@ test('a held channel whose attachment retry cannot record its gap is released by
   failOnce(f.gateway, 'recordLiveAttachmentGap', () => true);
   t.mock.timers.enable({ apis: ['setTimeout'] });
   f.gateway.releaseRecoveredAttachmentIntake('1000');
-  const failed = 'recovery hand-off for live attachment release 1000 failed: database is locked';
+  const failed = 'recovery hand-off for live attachment release 1000 failed: database is locked ' +
+    '(live attachment retry failed: attachment intake failed)';
   assert.equal(await flushUntil(() => lines.includes(failed)), true, lines.join('\n'));
   assert.equal(f.gateway.attachmentIntakeBlockedChannels.has('1000'), true);
   await runHandoff(t, f.gateway);
@@ -499,6 +500,23 @@ test('a thread recovery retry whose history read gets a 503 runs again and dispa
     waitForRecoveryOperation, false, Date.now() - 1);
   assert.equal(await flushUntil(() => heldBy503(f.boundary('2000'))), true, lines.join('\n'));
   f.fail(null);
+  await runHandoff(t, f.gateway);
+  assert.deepEqual(f.dispatched.map(message => message.id), ['102'], lines.join('\n'));
+});
+
+test('a thread recovery retry that rejects hands its failure text to the hand-off and runs again', { timeout: 30_000 }, async t => {
+  const { recoverThread } = require('../src/discord/thread-enrollment');
+  const { waitForRecoveryOperation } = require('../src/discord');
+  const { f, lines } = await startedFixture(t);
+  acceptThreadMessage(f);
+  f.state.markThreadBoundary('2000', 'unavailable', 'Discord recovery deadline: prior pass expired', null, null, f.state.getBinding('1000'));
+  const rejected = failOnce(f.gateway, 'recoverTransport', reason => reason === 'thread history recovery deadline retry');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await recoverThread(f.gateway, f.boundary('2000'), new AbortController().signal, f.gateway.lifecycleEpoch,
+    waitForRecoveryOperation, false, Date.now() - 1);
+  const failed = 'recovery hand-off for thread recovery follow-up 2000 failed: database is locked';
+  assert.equal(await flushUntil(() => lines.includes(failed)), true, lines.join('\n'));
+  assert.equal(rejected.failed, 1);
   await runHandoff(t, f.gateway);
   assert.deepEqual(f.dispatched.map(message => message.id), ['102'], lines.join('\n'));
 });
@@ -901,3 +919,73 @@ for (const [site, setup] of Object.entries(PER_RETRY_SITES)) {
     assert.match(cleared.line, new RegExp(` recovered after 1 hour, ${failedRuns} failed runs$`), shown);
   });
 }
+
+test('a live attachment retry whose gap cannot be recorded writes the retry\'s error once in an hour, on the hand-off line', { timeout: 60_000 }, async t => {
+  const { HANDOFF_FAILURE_LOG_INTERVAL_MS } = require('../src/discord/recovery-handoff');
+  const { f, lines } = await startedFixture(t);
+  const failing = { on: true, runs: 0, clear: null };
+  const start = PER_RETRY_SITES['live attachment release'](f, failing);
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
+  start();
+  while (Date.now() < HANDOFF_FAILURE_LOG_INTERVAL_MS - 1000) {
+    t.mock.timers.tick(1000);
+    await flushUntil(() => false, 20);
+  }
+  t.mock.timers.reset();
+  assert.equal(failing.runs > 60, true, `${failing.runs} failed runs`);
+  assert.deepEqual(lines.filter(line => line.includes('attachment intake failed')), [
+    'recovery hand-off for live attachment release 1000 failed: database is locked (live attachment retry failed: attachment intake failed)'
+  ]);
+  f.gateway.recoveryHandoff.clear();
+});
+
+test('two release calls that share one attachment retry count its failure once', { timeout: 30_000 }, async t => {
+  const { f, lines } = await startedFixture(t);
+  const failing = { on: true, runs: 0, clear: null };
+  PER_RETRY_SITES['live attachment release'](f, failing);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  f.gateway.releaseRecoveredAttachmentIntake('1000');
+  f.gateway.releaseRecoveredAttachmentIntake('1000');
+  const failed = line => line.startsWith('recovery hand-off for live attachment release 1000 failed: database is locked');
+  assert.equal(await flushUntil(() => lines.some(failed)), true, lines.join('\n'));
+  assert.equal(failing.runs, 1);
+  failing.on = false;
+  await runHandoff(t, f.gateway);
+  assert.equal(f.gateway.attachmentIntakeBlockedChannels.has('1000'), false, lines.join('\n'));
+  const handoffLines = lines.filter(line => line.startsWith('recovery hand-off for live attachment release 1000'));
+  assert.equal(handoffLines.length, 2, handoffLines.join('\n'));
+  assert.match(handoffLines[1], / recovered after \d+ seconds?, 1 failed run$/);
+});
+
+test('a live attachment gap rerun whose baseline is refused after a failed rerun writes no recovered line', { timeout: 30_000 }, async t => {
+  const { BindingError } = require('../src/state');
+  const { f, lines } = await startedFixture(t);
+  const message = f.message('101', '1000');
+  f.history.set('1000', [message]);
+  // The watermark is read as having no covered cursor, so each recovery writes one: two writes fail, then one is refused.
+  const reconcileIntake = f.state.reconcileIntake;
+  f.state.reconcileIntake = function (...args) {
+    const reconciled = reconcileIntake.apply(this, args);
+    return reconciled && { ...reconciled, recovered_through_id: null };
+  };
+  const cursorWrites = [];
+  f.state.setIntakeBaseline = function () {
+    cursorWrites.push(cursorWrites.length < 2 ? 'locked' : 'refused');
+    if (cursorWrites.length < 3) throw new Error('database is locked');
+    throw new BindingError('Parent baseline requires qualified historical coverage');
+  };
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await f.gateway.recordLiveAttachmentGap(message, f.state.getBinding('1000'), attachmentFailure());
+  assert.equal(await flushUntil(() => cursorWrites.length === 1), true, lines.join('\n'));
+  t.mock.timers.tick(HANDOFF_INITIAL_DELAY_MS);
+  assert.equal(await flushUntil(() => cursorWrites.length === 2), true, lines.join('\n'));
+  t.mock.timers.tick(2 * HANDOFF_INITIAL_DELAY_MS);
+  assert.equal(await flushUntil(() => cursorWrites.length === 3), true, lines.join('\n'));
+  await f.gateway.recoveryHandoff.idle();
+  t.mock.timers.reset();
+  assert.ok(lines.includes('live attachment gap baseline refused: Parent baseline requires qualified historical coverage'), lines.join('\n'));
+  const gapLines = lines.filter(line => line.startsWith('recovery hand-off for live attachment gap 1000'));
+  assert.equal(gapLines.length, 2, gapLines.join('\n'));
+  assert.match(gapLines[0], / failed: database is locked$/);
+  assert.match(gapLines[1], / ended without recovering after \d+ seconds?, 1 failed run: another recovery owns the work$/);
+});
