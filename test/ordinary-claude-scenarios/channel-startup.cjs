@@ -78,12 +78,12 @@ test('ordinary Claude channel startup reopens an endpoint-unavailable watermark,
   const observed = new SurfaceState(f.db);
   t.after(() => { try { observed.close(); } catch {} });
   const listener = spawnChannel(t, f);
-  await expectWithin(() => fs.existsSync(f.socketPath), 'Claude channel socket');
+  await expectWithin(() => fs.existsSync(f.socketPath), 'Claude channel socket', [listener]);
   await expectWithin(() => observed.getIntakeWatermark(f.binding.channelId)?.state === READINESS.PENDING,
-    'Claude channel startup reconciling the endpoint-unavailable watermark');
+    'Claude channel startup reconciling the endpoint-unavailable watermark', [listener]);
   assert.equal(observed.getBinding(f.binding.channelId).readiness, READINESS.PENDING);
   await expectWithin(() => listener.stderr().includes('could not wake Gateway'),
-    'Claude channel startup requesting a Gateway wake');
+    'Claude channel startup requesting a Gateway wake', [listener]);
   assert.match(listener.stderr(), /discord-surface: Claude channel startup could not wake Gateway \(gateway-not-running\)/);
 
   await listener.terminate();
@@ -107,10 +107,11 @@ test('ordinary Claude channel startup delivers held intake through successful Ga
   f.state.close();
 
   const gateway = spawnGateway(t, f, { messageId, content });
-  await expectWithin(() => fs.existsSync(path.join(f.dir, 'runtime.pid')), 'Gateway runtime pid');
+  await expectWithin(() => fs.existsSync(path.join(f.dir, 'runtime.pid')), 'Gateway runtime pid', [gateway]);
   const listener = spawnChannel(t, f);
-  await expectWithin(() => fs.existsSync(f.socketPath), 'Claude channel socket');
-  await expectWithin(() => listener.stdout().includes(messageId) && listener.stdout().includes(content), 'held message delivery through Claude channel');
+  await expectWithin(() => fs.existsSync(f.socketPath), 'Claude channel socket', [gateway, listener]);
+  await expectWithin(() => listener.stdout().includes(messageId) && listener.stdout().includes(content), 'held message delivery through Claude channel',
+    [gateway, listener]);
   assert.match(listener.stdout(), new RegExp(messageId));
   assert.match(listener.stdout(), new RegExp(content));
   const observed = new SurfaceState(f.db);
@@ -127,9 +128,9 @@ test('ordinary Claude channel startup with no held intake still wakes the Gatewa
   const observed = new SurfaceState(f.db);
   t.after(() => { try { observed.close(); } catch {} });
   const listener = spawnChannel(t, f);
-  await expectWithin(() => fs.existsSync(f.socketPath), 'Claude channel socket');
+  await expectWithin(() => fs.existsSync(f.socketPath), 'Claude channel socket', [listener]);
   await expectWithin(() => listener.stderr().includes('could not wake Gateway'),
-    'Claude channel startup requesting a Gateway wake');
+    'Claude channel startup requesting a Gateway wake', [listener]);
   assert.match(listener.stderr(), /discord-surface: Claude channel startup could not wake Gateway \(gateway-not-running\)/);
   assert.deepEqual(observed.getIntakeWatermark(f.binding.channelId), initialWatermark);
 
@@ -152,9 +153,9 @@ test('Claude channel leaves a conductor binding untouched on start and stop', as
   t.after(() => { try { observed.close(); } catch {} });
   const before = readinessReceipts(observed, conductor.channelId).length;
   const listener = spawnChannel(t, f);
-  await expectWithin(() => fs.existsSync(f.socketPath), 'Claude channel socket');
+  await expectWithin(() => fs.existsSync(f.socketPath), 'Claude channel socket', [listener]);
   await expectWithin(() => listener.stderr().includes('could not wake Gateway (gateway-not-running)'),
-    'Claude conductor channel startup requesting a Gateway wake');
+    'Claude conductor channel startup requesting a Gateway wake', [listener]);
   assert.equal(observed.getBinding(conductor.channelId).readiness, READINESS.READY);
   assert.equal(listener.stderr().includes('could not wake Gateway (gateway-not-running)'), true);
   assert.deepEqual(observed.getIntakeWatermark(conductor.channelId), initialWatermark);

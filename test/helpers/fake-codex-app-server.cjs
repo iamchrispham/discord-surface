@@ -35,7 +35,8 @@ process.stdin.on('data', chunk => {
     handle(request);
   }
 });
-process.stdin.on('end', () => process.exit(0));
+// A hung server does not notice stdin closing either, so only the client's signal can end it before the self-destruct.
+if (!mode.startsWith('hang-')) process.stdin.on('end', () => process.exit(0));
 
 function handle(request) {
   if (request.method === heldMethod && !fs.existsSync(releasePath)) return setTimeout(handle, 10, request);
