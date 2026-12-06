@@ -245,10 +245,10 @@ export async function dispatchAndObserve(
   }
   if (outcome.status === DISPATCH_STATUSES.NOT_SUBMITTED) {
     try { options.onNativeUnavailable?.(message, outcome.error, outcome); } catch {}
-    state.markNotSubmitted(message.id, outcome.error);
+    const marked = state.markNotSubmitted(message.id, outcome.error);
     return reportOutcome({
       status: DISPATCH_STATUSES.NOT_SUBMITTED,
-      message: state.getMessage(message.id),
+      message: marked,
       error: outcome.error,
       ...(attempted ? { attempted, noAnswer: outcome.noAnswer === true } : {})
     });
