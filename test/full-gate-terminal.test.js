@@ -17,7 +17,7 @@ for (const scenario of [
   'linux-permanent-relay-failure', 'linux-verifier-cleanup', 'linux-setup-verifier-cleanup',
   'linux-child-marker-stderr-failure', 'linux-raw-marker-retirement-failure', 'linux-raw-marker-reason-withheld',
   'blocked-stderr-stdout-recoverable',
-  'darwin-bootstrap', 'darwin-exception', 'darwin-large',
+  'darwin-bootstrap', 'darwin-exception', 'darwin-large', 'darwin-job-priority',
   'public-rewrite-everywhere', 'public-darwin-tail', 'public-token-split', 'public-selection',
   'public-one-line-declaration', 'public-no-token',
   'public-replay-partial-write', 'public-replay-deadline', 'public-replay-short-read',
