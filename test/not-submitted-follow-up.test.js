@@ -9,7 +9,8 @@ const { spawnSync } = require('node:child_process');
 const ts = require('typescript');
 const { createSurfaceConsumer, DiscordGateway } = require('../src/discord');
 const { CodexProvider } = require('../src/native');
-const { MESSAGE_STATES, NATIVE_ACK_RECEIPT, NOT_SUBMITTED_NOTICE_RECEIPTS, READINESS, SurfaceState } = require('../src/state');
+const { DISPATCH_FAILED_NOTICE_RECEIPTS, MESSAGE_STATES, NATIVE_ACK_RECEIPT, NOT_SUBMITTED_NOTICE_RECEIPTS, READINESS, SurfaceState } = require('../src/state');
+const { FAILED_NOTICE_TRIES } = require('../src/state/transport-receipts');
 const { CLAUDE_ID, CLI_PATH, CODEX_ID, fixture } = require('./surface-fixtures');
 const { createWatcherFixture } = require('./helpers/watcher-retired-recovery.cjs');
 const { fixture: courierFixture, humanMessage } = require('./courier-route-fixture');
@@ -30,7 +31,42 @@ const oversized = () => ({ status: 'not_submitted', error: new Error(OVERSIZED) 
 const refusal = () => ({ status: 'not_submitted', error: new Error(QUEUE_REFUSED), refused: true });
 const uncertain = () => ({ status: 'uncertain', error: new Error('Codex app server closed before replying') });
 const submitted = () => ({ status: 'submitted' });
-const failedNotices = h => h.sends.filter(entry => entry.content.startsWith('This message was not delivered'));
+const isFailureNotice = entry => entry.content.startsWith('This message was not delivered');
+const failedNotices = h => h.sends.filter(isFailureNotice);
+const failureOutcomes = (h, id = '200') => h.state.listReceiptsOfKind(DISPATCH_FAILED_NOTICE_RECEIPTS.OUTCOME)
+  .filter(row => row.discord_id === id).map(row => JSON.parse(row.detail));
+
+// Notices go out through the bot token send, which a stored row needs. `answer(try)` decides each failure notice post:
+// 'ok', 503, or 'hang' until the post is aborted.
+function restNotices(t, answer = () => 'ok') {
+  const posts = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, request) => {
+    if (request.method !== 'POST') return { ok: true, status: 204 };
+    const post = JSON.parse(request.body);
+    posts.push(post);
+    const result = isFailureNotice(post) ? answer(posts.filter(isFailureNotice).length) : 'ok';
+    if (result === 503) return { ok: false, status: 503 };
+    if (result === 'hang') {
+      return new Promise((_resolve, reject) => request.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true }));
+    }
+    return { ok: true, status: 200, json: async () => ({ id: `post-${posts.length}` }) };
+  };
+  t.after(() => { globalThis.fetch = originalFetch; });
+  return posts;
+}
+
+function withToken(gateway) {
+  gateway.discordToken = 'fake-token';
+  gateway.client.rest = {};
+  return gateway;
+}
+
+function failedHeld(h, id = '200') {
+  h.state.acceptDiscordMessage({ id, guildId: 'guild-1', channelId: 'channel-codex', authorId: 'operator-1', isBot: false, content: 'held' }, { ready: true });
+  assert.equal(h.state.claimDispatch(id).claimed, true);
+  assert.equal(h.state.markDispatchFailed(id, new Error(QUEUE_REFUSED)).state, MESSAGE_STATES.DISPATCH_FAILED);
+}
 
 // Real work runs on the real event loop; the mocked clock moves only when a test moves it.
 async function pause(ms = 5) {
@@ -81,7 +117,7 @@ function submittedOrder(state) {
   return state.listReceiptsOfKind('submitted').map(row => row.discord_id);
 }
 
-function harness(t, { run = null, realCodex = false, claudeOutcome = null } = {}) {
+function harness(t, { run = null, realCodex = false, claudeOutcome = null, rootOutsideSessions = false } = {}) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: START });
   const { dir, db, state } = fixture();
   const home = path.join(dir, '.codex');
@@ -116,7 +152,7 @@ function harness(t, { run = null, realCodex = false, claudeOutcome = null } = {}
   const calls = [];
   const provider = new CodexProvider({
     command,
-    root: path.join(home, 'sessions'),
+    root: rootOutsideSessions ? dir : path.join(home, 'sessions'),
     ...(run ? { run: (_command, submission) => { calls.push(submission.threadId); return run(calls.length, submission); } } : {})
   });
   const gateways = [];
@@ -336,6 +372,93 @@ test('a refusal while the Gateway stops leaves the message for the next start, w
   await until(() => failedNotices(h).length === 1, 'the failure notice');
   assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.DISPATCH_FAILED);
   assert.equal(h.calls.length, 2);
+});
+
+const nextPass = gateway => gateway.reconcilePending(new Date(Date.now() + 1000).toISOString());
+
+test('a failure notice whose post fails is posted again by the next recovery pass, with the same text and nonce', async t => {
+  const h = harness(t, { run: async () => refusal() });
+  const posts = restNotices(t, tried => (tried === 1 ? 503 : 'ok'));
+  withToken(h.gateway);
+  assert.equal((await h.gateway.consumer.handleMessage(h.live('200'))).status, 'not_submitted');
+  await until(() => failureOutcomes(h).length === 1, 'the first try to be recorded');
+  assert.equal(failureOutcomes(h)[0].outcome, 'unknown');
+  await nextPass(h.gateway);
+  await until(() => failureOutcomes(h).length === 2, 'the second try to be recorded');
+  const notices = posts.filter(isFailureNotice);
+  assert.deepEqual(notices.map(post => post.content), [FAILED_NOTICE, FAILED_NOTICE]);
+  assert.equal(notices[1].nonce, notices[0].nonce);
+  assert.equal(failureOutcomes(h)[1].outcome, 'sent');
+  assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.DISPATCH_FAILED);
+  assert.equal(h.calls.length, 1);
+});
+
+test('a stop during the failure notice post leaves the notice for the next start, which posts it', async t => {
+  const h = harness(t, { run: async () => refusal() });
+  const posts = restNotices(t, tried => (tried === 1 ? 'hang' : 'ok'));
+  withToken(h.gateway);
+  assert.equal((await h.gateway.consumer.handleMessage(h.live('200'))).status, 'not_submitted');
+  await until(() => posts.some(isFailureNotice), 'the notice post to start');
+  await nextPass(h.gateway);
+  assert.equal(posts.filter(isFailureNotice).length, 1);
+  await h.gateway.stop();
+  assert.deepEqual(failureOutcomes(h).map(outcome => outcome.outcome), ['unknown']);
+  const restarted = withToken(h.makeGateway(h.reopen()));
+  await nextPass(restarted);
+  await until(() => failureOutcomes(h).length === 2, 'the notice from the next start');
+  assert.equal(failureOutcomes(h)[1].outcome, 'sent');
+  const notices = posts.filter(isFailureNotice);
+  assert.equal(notices.length, 2);
+  assert.equal(notices[1].nonce, notices[0].nonce);
+  assert.equal(h.calls.length, 1);
+});
+
+test('a refusal written just before a crash gets its notice from the next start and is not dispatched again', async t => {
+  const h = harness(t, { run: async () => submitted() });
+  failedHeld(h);
+  const posts = restNotices(t);
+  const restarted = withToken(h.makeGateway(h.reopen()));
+  await nextPass(restarted);
+  await until(() => failureOutcomes(h).length === 1, 'the notice from the next start');
+  assert.deepEqual(posts.filter(isFailureNotice).map(post => post.content), [FAILED_NOTICE]);
+  assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.DISPATCH_FAILED);
+  assert.equal(h.calls.length, 0);
+});
+
+test('a failure notice recorded sent is not posted again by later passes', async t => {
+  const h = harness(t, { run: async () => refusal() });
+  const posts = restNotices(t);
+  withToken(h.gateway);
+  assert.equal((await h.gateway.consumer.handleMessage(h.live('200'))).status, 'not_submitted');
+  await until(() => failureOutcomes(h).length === 1, 'the notice');
+  await nextPass(h.gateway);
+  await nextPass(withToken(h.makeGateway(h.reopen())));
+  await pause(20);
+  assert.equal(posts.filter(isFailureNotice).length, 1);
+  assert.equal(h.calls.length, 1);
+});
+
+test('a failure notice gets a bounded number of tries, then none, and its message stays failed', t => {
+  const h = harness(t);
+  failedHeld(h);
+  for (let tried = 1; tried <= FAILED_NOTICE_TRIES; tried += 1) {
+    assert.deepEqual(h.state.listOwedFailureNotices().map(message => message.id), ['200']);
+    const started = h.state.beginNotSubmittedNotice('200', { failed: true });
+    assert.equal(started.try, tried);
+    assert.equal(h.state.recordNotSubmittedNoticeOutcome('200', 'unknown', { failed: true, try: tried }), true);
+  }
+  assert.deepEqual(h.state.listOwedFailureNotices(), []);
+  assert.equal(h.state.beginNotSubmittedNotice('200', { failed: true }).started, false);
+  assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.DISPATCH_FAILED);
+});
+
+test('a session root the Gateway rejects before it starts the app server ends the message failed with its notice', async t => {
+  const h = harness(t, { rootOutsideSessions: true });
+  assert.equal((await h.gateway.consumer.handleMessage(h.live('200'))).status, 'not_submitted');
+  await until(() => failedNotices(h).length === 1, 'the failure notice');
+  assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.DISPATCH_FAILED);
+  assert.equal(h.notices().length, 0);
+  assert.equal(fs.existsSync(path.join(h.home, 'fake-codex.jsonl')), false);
 });
 
 // The same guards a not-submitted mark has: a forward claim or a native acknowledgment means the message may have arrived.

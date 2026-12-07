@@ -1,3 +1,7 @@
+// The live try plus four recovery passes, as start and reconnect run them.
+const FAILED_NOTICE_TRIES = 5;
+const NOTICE_SENT = "json_extract(detail, '$.outcome')='sent'";
+
 function createTransportReceiptHandlers({
   assertText, BindingError, MESSAGE_STATES, INTERACTION_TRANSPORT, READINESS, bindingMatchesExpected,
   parseJson, TRANSPORT_RECEIPT_ATTEMPT, TRANSPORT_RECEIPT_OUTCOME, TRANSPORT_RECEIPT_OUTCOMES, NOT_SUBMITTED_NOTICE_RECEIPTS,
@@ -7,11 +11,12 @@ function createTransportReceiptHandlers({
     return discordNonce(`transport:${messageId}`, 0);
   }
 
-  // A failure notice is its own notice: one already sent for a retry does not stand in for it.
+  // A failure notice is its own notice: one already sent for a retry does not stand in for it. Nothing retries a failed
+  // message, so its notice gets more tries, each with the same nonce.
   function noticeKind(detail) {
     return detail?.failed === true
-      ? { receipts: DISPATCH_FAILED_NOTICE_RECEIPTS, state: MESSAGE_STATES.DISPATCH_FAILED, part: 1 }
-      : { receipts: NOT_SUBMITTED_NOTICE_RECEIPTS, state: MESSAGE_STATES.ACCEPTED, part: 0 };
+      ? { receipts: DISPATCH_FAILED_NOTICE_RECEIPTS, state: MESSAGE_STATES.DISPATCH_FAILED, part: 1, tries: FAILED_NOTICE_TRIES }
+      : { receipts: NOT_SUBMITTED_NOTICE_RECEIPTS, state: MESSAGE_STATES.ACCEPTED, part: 0, tries: 1 };
   }
 
   return {
@@ -100,27 +105,43 @@ function createTransportReceiptHandlers({
     assertText(messageId, 'messageId', 128);
     const kind = noticeKind(detail);
     return this.transaction(() => {
-      if (this.db.prepare('SELECT 1 FROM receipts WHERE discord_id=? AND kind=? LIMIT 1').get(messageId, kind.receipts.ATTEMPT)) {
-        return { started: false, reason: 'already-attempted' };
+      const tries = this.db.prepare('SELECT COUNT(*) AS count FROM receipts WHERE discord_id=? AND kind=?').get(messageId, kind.receipts.ATTEMPT).count;
+      if (tries >= kind.tries) return { started: false, reason: 'already-attempted' };
+      if (this.db.prepare(`SELECT 1 FROM receipts WHERE discord_id=? AND kind=? AND ${NOTICE_SENT} LIMIT 1`).get(messageId, kind.receipts.OUTCOME)) {
+        return { started: false, reason: 'already-sent' };
       }
       const message = this.getMessage(messageId);
       if (message?.state !== kind.state) return { started: false, reason: `message-not-${kind.state}` };
       if (!this.currentMessageBinding(message).current) return { started: false, reason: 'stale-authority' };
       const nonce = discordNonce(`not-submitted-notice:${messageId}`, kind.part);
       this.receipt(messageId, kind.receipts.ATTEMPT, { ...detail, nonce });
-      return { started: true, nonce };
+      return { started: true, nonce, try: tries + 1 };
     });
   },
 
+  // One outcome per try. A try whose outcome is already recorded, or any try after one was sent, records nothing.
   recordNotSubmittedNoticeOutcome(messageId, outcome, detail = {}) {
     assertText(messageId, 'messageId', 128);
     if (!TRANSPORT_RECEIPT_OUTCOMES.includes(outcome)) throw new BindingError('invalid not-submitted notice outcome');
     const { receipts } = noticeKind(detail);
     return this.transaction(() => {
-      if (this.db.prepare('SELECT 1 FROM receipts WHERE discord_id=? AND kind=? LIMIT 1').get(messageId, receipts.OUTCOME)) return false;
+      const recorded = this.db.prepare('SELECT COUNT(*) AS count FROM receipts WHERE discord_id=? AND kind=?').get(messageId, receipts.OUTCOME).count;
+      const tries = this.db.prepare('SELECT COUNT(*) AS count FROM receipts WHERE discord_id=? AND kind=?').get(messageId, receipts.ATTEMPT).count;
+      if (recorded >= Math.max(tries, 1) ||
+        this.db.prepare(`SELECT 1 FROM receipts WHERE discord_id=? AND kind=? AND ${NOTICE_SENT} LIMIT 1`).get(messageId, receipts.OUTCOME)) return false;
       this.receipt(messageId, receipts.OUTCOME, { ...detail, outcome });
       return true;
     });
+  },
+
+  // Refused messages whose failure notice is owed: none recorded sent and tries left. Never their dispatch.
+  listOwedFailureNotices() {
+    return this.db.prepare(`SELECT m.discord_id FROM messages m WHERE m.state=?
+        AND NOT EXISTS (SELECT 1 FROM receipts WHERE receipts.discord_id=m.discord_id AND receipts.kind=? AND ${NOTICE_SENT})
+        AND (SELECT COUNT(*) FROM receipts WHERE receipts.discord_id=m.discord_id AND receipts.kind=?) < ?
+      ORDER BY m.created_at, m.rowid`)
+      .all(MESSAGE_STATES.DISPATCH_FAILED, DISPATCH_FAILED_NOTICE_RECEIPTS.OUTCOME, DISPATCH_FAILED_NOTICE_RECEIPTS.ATTEMPT, FAILED_NOTICE_TRIES)
+      .map(row => this.getMessage(row.discord_id));
   },
 
   // One index probe per waiting message, so the read stays flat however many attempts a held message piles up. A held
@@ -134,4 +155,4 @@ function createTransportReceiptHandlers({
   };
 }
 
-module.exports = { createTransportReceiptHandlers };
+module.exports = { createTransportReceiptHandlers, FAILED_NOTICE_TRIES };

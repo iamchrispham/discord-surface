@@ -30,6 +30,7 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
         (!readyOnly || this.state.getMessageRoute(message.deliveryChannelId || message.channelId)?.ready ||
           isHeldDurable(message));
       this.startDecisionRecovery(signal, selectedChannels);
+      for (const message of this.state.listOwedFailureNotices().filter(allowed)) this.notSubmittedFollowUp?.resendFailureNotice(message);
       const candidates = this.state.recoveryCandidates(before).filter(allowed);
       const retryOrder = messageIds ? new Map(messageIds.map((messageId, index) => [messageId, index])) : null;
       const ordered = candidates.sort((a, b) => {

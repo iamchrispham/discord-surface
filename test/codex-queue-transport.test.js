@@ -145,6 +145,17 @@ test('an oversized line before the queue request is not submitted and is not a r
   assert.equal(await waitForExit(f.launches()[0].pid), true);
 });
 
+// Only an error reply to the request the Gateway is waiting on refuses: other ids, and a late reply to initialize, do not.
+for (const [mode, label] of [['foreign-error-replies', 'error replies with ids the Gateway did not send are not a refusal'],
+  ['late-init-error', 'an error reply to initialize after the queue request is written is not a refusal']]) {
+  test(`${label}, and the queued reply still decides`, async t => {
+    const f = fakeCodex(t, mode);
+    const outcome = await runCodex(f.command, SUBMISSION, f.options);
+    assert.equal(outcome.status, DISPATCH_STATUSES.SUBMITTED);
+    assert.equal(outcome.refused, undefined);
+  });
+}
+
 for (const [label, message] of [['an invalid thread id', { nativeId: 'not-a-uuid' }], ['a session root outside sessions', { sessionRoot: '/tmp' }]]) {
   test(`Codex dispatch refuses ${label} before it starts the app server`, async t => {
     const f = fakeCodex(t);

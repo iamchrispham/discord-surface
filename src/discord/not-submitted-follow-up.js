@@ -31,20 +31,24 @@ function dispatchFailedNoticeText(error) {
 }
 
 // After a real dispatch ends not submitted: one durable notice on the message, a timed retry when the app server gave
-// no answer, and one more notice if a refusal ends it. The recovery hand-off owns the timer, so stop clears it and a hung
-// attempt holds no other work.
+// no answer, and one more notice if a refusal ends it, which recovery passes post again until one is sent. The recovery
+// hand-off owns the timer, so stop clears it and a hung attempt holds no other work.
 function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, stopping, track }) {
   // One entry per message with a timed retry queued. A refusal on any path marks it, so the retry stands down, and a
   // later attempt with no answer starts a fresh entry. Memory only, as the queued retry is.
   const queuedRetries = new Map();
+  // Failure notices posting now, so a recovery pass does not post one a second time while it is in flight.
+  const failureNoticesInFlight = new Set();
 
   function sendNotice(message, outcome, failed = false) {
     const retrying = outcome.noAnswer === true;
-    const kind = failed ? { failed } : {};
+    if (failed && failureNoticesInFlight.has(message.id)) return;
     let started;
-    try { started = state.beginNotSubmittedNotice(message.id, failed ? kind : { retrying }); } catch { return; }
+    try { started = state.beginNotSubmittedNotice(message.id, failed ? { failed } : { retrying }); } catch { return; }
     if (!started.started) return;
+    const kind = failed ? { failed, try: started.try } : {};
     const content = failed ? dispatchFailedNoticeText(outcome.error) : notSubmittedNoticeText(outcome.error, retrying);
+    if (failed) failureNoticesInFlight.add(message.id);
     track((async () => {
       try {
         const sent = await send(message, {
@@ -59,8 +63,16 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
           { ...kind, ...(noticeMessageId ? { noticeMessageId } : { error: 'Discord did not return a notice message id' }) });
       } catch (error) {
         try { state.recordNotSubmittedNoticeOutcome(message.id, classifyTransportReceiptError(error), { ...kind, error: reasonText(error).slice(0, 200) }); } catch {}
+      } finally {
+        if (failed) failureNoticesInFlight.delete(message.id);
       }
     })());
+  }
+
+  // The stored reason gives the same text as the first try, so with the same nonce a post that already landed shows once.
+  function resendFailureNotice(message) {
+    if (stopping() || !FOLLOW_UP_PROVIDERS.includes(message?.provider)) return;
+    sendNotice(message, { error: new Error(message.error || 'unknown error') }, true);
   }
 
   async function deliverHeld(messageId) {
@@ -96,7 +108,7 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
     recoveryHandoff.retry(`not-submitted ${message.id}`, () => retryHeld(message.id), outcome.error);
   }
 
-  return { noteNotSubmitted };
+  return { noteNotSubmitted, resendFailureNotice };
 }
 
 module.exports = { createNotSubmittedFollowUp, notSubmittedNoticeText };
