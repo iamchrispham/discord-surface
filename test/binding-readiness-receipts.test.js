@@ -6,6 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { SurfaceState, READINESS } = require('../src/state');
 const { readinessFence } = require('../src/state/agent-completion');
+const { seededChoice } = require('./helpers/seeded-choice');
 
 const AFTER_EVERY_CUTOFF = '99999999999999999999';
 
@@ -120,12 +121,12 @@ test('skipping a repeat leaves every readiness fence answer unchanged', async t 
   });
 
   await t.test('a seeded mix of transitions, repeats, checkpoints, boundaries and migrations', t => {
-    let seed = 499;
-    const next = limit => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % limit; };
+    const next = seededChoice(499);
     const sets = [RECOVERING, ['set', READINESS.RECOVERING, 'Gateway reconnecting'], ['set', READINESS.READY, 'Gateway resumed'],
       ['set', READINESS.PENDING, 'history pending'], ['set', READINESS.GAP, 'history request refused']];
     const rare = [['checkpoint'], ['boundary', 'ready'], ['boundary', 'gap'], ['migration']];
     const events = Array.from({ length: 300 }, () => next(10) < 8 ? sets[next(sets.length)] : rare[next(rare.length)]);
+    for (const event of [...sets, ...rare]) assert.ok(events.includes(event), `the seeded run never produced ${JSON.stringify(event)}`);
     const result = replay(t, events);
     assertSameFence(result);
     assert.ok(result.skipped > 0);

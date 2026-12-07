@@ -10,6 +10,7 @@ const { SurfaceState, READINESS } = require('../src/state');
 const { readinessFence } = require('../src/state/agent-completion');
 const { processIdentity } = require('../dist/claude/socket-ownership/lock-owner.js');
 const { compactStore } = require('../src/state/store-compaction');
+const { seededChoice } = require('./helpers/seeded-choice');
 
 const CLI = path.resolve(__dirname, '..', 'src', 'cli.js');
 const AFTER_EVERY_CUTOFF = '99999999999999999999';
@@ -70,10 +71,9 @@ function storeFiles(stateDir) {
   return fs.readdirSync(stateDir).filter(name => name !== 'secret').sort();
 }
 
-function fenceAnswersAtEveryPosition(dbPath) {
+function fenceAnswersAtEveryPosition(dbPath, last) {
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {
-    const last = db.prepare('SELECT MAX(id) AS id FROM receipts').get().id;
     const answers = [];
     for (const channelId of CHANNELS) {
       for (let candidateId = 1; candidateId <= last + 1; candidateId++) {
@@ -90,8 +90,9 @@ function fenceAnswersAtEveryPosition(dbPath) {
 test('compact-store removes exact repeats, keeps the first of each run, and replaces the store only when asked', t => {
   const removable = [];
   const kept = [];
-  let seed = 499;
-  const next = limit => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % limit; };
+  const next = seededChoice(499);
+  const values = [[READINESS.RECOVERING, 'Gateway shard disconnected'], [READINESS.READY, 'Gateway resumed'], [READINESS.GAP, 'history request refused']];
+  const generated = new Set();
   const { stateDir, dbPath } = storeWith(t, ({ readiness, candidate, checkpoint }) => {
     kept.push(readiness('101', READINESS.GAP, 'history request refused'), checkpoint('101'));
     kept.push(readiness('101', READINESS.RECOVERING, 'Gateway shard disconnected'));
@@ -101,15 +102,21 @@ test('compact-store removes exact repeats, keeps the first of each run, and repl
     kept.push(candidate('101'));
     removable.push(readiness('101', READINESS.RECOVERING, 'Gateway shard disconnected'));
     kept.push(readiness('101', READINESS.READY, 'Gateway resumed'), candidate('102'));
-    const values = [[READINESS.RECOVERING, 'Gateway shard disconnected'], [READINESS.READY, 'Gateway resumed'], [READINESS.GAP, 'history request refused']];
     for (let step = 0; step < 200; step++) {
       const channelId = CHANNELS[next(2)];
       const roll = next(20);
-      if (roll === 0) checkpoint(channelId);
-      else if (roll === 1) candidate(channelId);
-      else readiness(channelId, ...values[next(values.length)]);
+      const kind = roll < 2 ? ['checkpoint', 'candidate'][roll] : values[next(values.length)];
+      generated.add(`${channelId} ${kind}`);
+      if (kind === 'checkpoint') checkpoint(channelId);
+      else if (kind === 'candidate') candidate(channelId);
+      else readiness(channelId, ...kind);
     }
   });
+  for (const channelId of CHANNELS) {
+    for (const kind of ['checkpoint', 'candidate', ...values]) {
+      assert.ok(generated.has(`${channelId} ${kind}`), `the seeded run never produced ${kind} on channel ${channelId}`);
+    }
+  }
   const original = receiptIds(dbPath);
   const originalBytes = fs.statSync(dbPath).size;
 
@@ -131,8 +138,9 @@ test('compact-store removes exact repeats, keeps the first of each run, and repl
   assert.deepEqual(kept.filter(id => !survivors.has(id)), []);
   assert.deepEqual(receiptIds(swapped.report.backup), original);
   assert.deepEqual(storeFiles(stateDir), ['surface.sqlite', path.basename(swapped.report.backup)]);
-  const answers = fenceAnswersAtEveryPosition(swapped.report.backup);
-  assert.deepEqual(fenceAnswersAtEveryPosition(dbPath), answers);
+  // Both stores are probed over the original's ids, since compaction can remove the last receipt.
+  const answers = fenceAnswersAtEveryPosition(swapped.report.backup, original.at(-1));
+  assert.deepEqual(fenceAnswersAtEveryPosition(dbPath, original.at(-1)), answers);
   for (const outcome of [': true false', ': false true', ': false false']) assert.ok(answers.some(answer => answer.endsWith(outcome)), outcome);
 
   const sequence = file => {
