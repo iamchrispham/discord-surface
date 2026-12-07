@@ -7,14 +7,30 @@ const maintenanceLockPath = dbPath => `${dbPath}.maintenance`;
 
 const lockOwner = () => require('../../dist/claude/socket-ownership/lock-owner.js');
 
+const unreadableLock = (reason, directory = false) => ({ pid: null, start: null, unreadable: reason, directory });
+
+// A plain rm fails on a directory.
+const removalCommand = holder => (holder?.directory ? ' with rm -r' : '');
+
 // Null when absent. A lock this module publishes is always complete (written, synced, then linked), so a record
 // without a pid and start never belonged to a running holder. A read error says nothing either way, so it is marked.
+// Never blocks or throws: the non-blocking open returns at once on a pipe with no writer, and release() runs in a swap's finally.
 function readLock(lockPath) {
-  let text;
-  try { text = fs.readFileSync(lockPath, 'utf8'); }
+  let descriptor;
+  try { descriptor = fs.openSync(lockPath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOFOLLOW); }
   catch (error) {
     if (error?.code === 'ENOENT') return null;
-    return { pid: null, start: null, unreadable: error?.code || error?.message };
+    return unreadableLock(error?.code || error?.message);
+  }
+  let text;
+  try {
+    const stat = fs.fstatSync(descriptor);
+    if (!stat.isFile()) return unreadableLock('not a regular file', stat.isDirectory());
+    text = fs.readFileSync(descriptor, 'utf8');
+  } catch (error) {
+    return unreadableLock(error?.code || error?.message);
+  } finally {
+    try { fs.closeSync(descriptor); } catch {}
   }
   let record = null;
   try { record = JSON.parse(text); } catch {}
@@ -33,7 +49,7 @@ function assertNoStoreMaintenance(dbPath) {
   const holder = readLock(lockPath);
   if (holder?.unreadable) {
     throw new Error(`cannot read the store maintenance lock at ${lockPath} (${holder.unreadable}), so a compaction may be running. `
-      + `The store itself is intact. If no compact-store is running, remove ${lockPath} and retry`);
+      + `The store itself is intact. If no compact-store is running, remove ${lockPath}${removalCommand(holder)} and retry`);
   }
   if (holderIsLive(holder)) throw new Error(`store maintenance is running (pid ${holder.pid}); retry after it finishes`);
 }
@@ -59,7 +75,7 @@ function acquireMaintenanceLock(dbPath) {
     const holder = readLock(lockPath);
     if (holderIsLive(holder)) throw new Error(`store maintenance is already running (pid ${holder.pid})`);
     const left = holder?.pid ? `a maintenance lock left by pid ${holder.pid}` : 'an unreadable maintenance lock';
-    throw new Error(`${left} remains at ${lockPath}; remove it and any ${dbPath}.compact-* files, then retry`);
+    throw new Error(`${left} remains at ${lockPath}; remove it${removalCommand(holder)} and any ${dbPath}.compact-* files, then retry`);
   } finally {
     fs.rmSync(staging, { force: true });
   }
