@@ -8,8 +8,9 @@ const { performance } = require('node:perf_hooks');
 const { spawnSync } = require('node:child_process');
 const ts = require('typescript');
 const { createSurfaceConsumer, DiscordGateway } = require('../src/discord');
-const { CodexProvider } = require('../src/native');
-const { DISPATCH_FAILED_NOTICE_RECEIPTS, MESSAGE_STATES, NATIVE_ACK_RECEIPT, NOT_SUBMITTED_NOTICE_RECEIPTS, READINESS, SurfaceState } = require('../src/state');
+const { CodexProvider, dispatchAndObserve } = require('../src/native');
+const { AuthorizationError, BindingError, DISPATCH_FAILED_NOTICE_RECEIPTS, MESSAGE_STATES, NATIVE_ACK_RECEIPT, NOT_SUBMITTED_NOTICE_RECEIPTS, READINESS,
+  StaleGenerationError, SurfaceState } = require('../src/state');
 const { FAILED_NOTICE_TRIES } = require('../src/state/transport-receipts');
 const { CLAUDE_ID, CLI_PATH, CODEX_ID, fixture } = require('./surface-fixtures');
 const { createWatcherFixture } = require('./helpers/watcher-retired-recovery.cjs');
@@ -899,7 +900,13 @@ test('a re-check after a failed settle read keeps the session held while its mes
 
 test('a settle that fails again on the retried message while an earlier re-check is queued still releases the session', async t => {
   let answer;
-  const h = harness(t, { run: attempt => attempt === 1 ? new Promise(resolve => { answer = () => resolve(noAnswer()); }) : submitted() });
+  let answerRetry;
+  const h = harness(t, {
+    run: async attempt => {
+      if (attempt === 1) return new Promise(resolve => { answer = () => resolve(noAnswer()); });
+      return attempt === 2 ? new Promise(resolve => { answerRetry = () => resolve(submitted()); }) : submitted();
+    }
+  });
   h.gateway.consumer.handleMessage(h.live('200')).catch(() => {});
   await until(() => h.calls.length === 1, 'the first attempt');
   h.gateway.consumer.handleMessage(h.live('201')).catch(() => {});
@@ -907,17 +914,38 @@ test('a settle that fails again on the retried message while an earlier re-check
   const thrown = failSettleReads(h.state, failed => failed.length < 3);
   answer();
   await until(() => thrown.length === 1, 'the first settle read to throw');
-  await h.gateway.reconcilePending(new Date(Date.now() + 1000).toISOString());
+  h.gateway.reconcilePending(new Date(Date.now() + 1000).toISOString(), undefined, false, null, ['200']).catch(() => {});
+  await until(() => h.calls.length === 2, 'the retried attempt');
+  // 201's own pending intake settles first: once 200 has its reply, any event for 201 would release the session.
+  await pause(50);
+  answerRetry();
   await until(() => thrown.length === 2, 'the retried message\'s settle read to throw');
   await advanceSeconds(t, 600);
   assert.deepEqual(thrown, [0, 0, 1000]);
   assert.deepEqual(submittedOrder(h.state), ['200', '201']);
 });
 
+for (const Refusal of [AuthorizationError, BindingError, StaleGenerationError]) {
+  test(`a dispatch claim refused with ${Refusal.name} ends the dispatch at once instead of being retried`, async t => {
+    const h = harness(t, { run: async () => submitted() });
+    let claims = 0;
+    h.state.claimDispatch = () => {
+      claims += 1;
+      throw new Refusal('refused');
+    };
+    let report;
+    dispatchAndObserve(h.state, '200', h.gateway.providers).then(value => { report = value; });
+    await until(() => report, 'the refused claim to report');
+    assert.equal(report.status, 'rejected');
+    await advanceSeconds(t, 120);
+    assert.equal(claims, 1);
+  });
+}
+
 test('every claim and outcome write in the dispatch goes through the store retry', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'native.ts'), 'utf8');
   const start = source.indexOf('export async function dispatchAndObserve(');
-  const end = source.indexOf('async function untilStored');
+  const end = source.indexOf('function untilStored');
   assert.ok(start >= 0 && end > start);
   const writes = source.slice(start, end).split('\n').filter(line => /state\.(claimDispatch|mark\w+)\(/.test(line));
   assert.ok(writes.length >= 4);

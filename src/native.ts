@@ -206,17 +206,18 @@ export async function dispatchAndObserve(
   };
   let claimed: DispatchClaim;
   try {
-    claimed = await untilStored(() => state.claimDispatch(messageId), options);
+    const claim = untilStored(() => state.claimDispatch(messageId), options);
+    claimed = claim instanceof Promise ? await claim : claim;
   } catch (error) {
     return reportOutcome({ status: 'rejected', message: state.getMessage(messageId), error: caughtError(error) });
   }
   if (!claimed.claimed) return reportOutcome({ status: claimed.reason || claimed.message?.state || 'ignored', message: claimed.message });
   const message = claimed.message as NativeMessage;
-  const markUncertain = async (error: unknown): Promise<DispatchReport> => reportOutcome({
-    status: DISPATCH_STATUSES.UNCERTAIN,
-    message: await untilStored(() => state.markUncertain(message.id, error), options),
-    error
-  });
+  const markUncertain = (error: unknown): DispatchReport | Promise<DispatchReport> => {
+    const report = (marked: NativeMessage | null | undefined) => reportOutcome({ status: DISPATCH_STATUSES.UNCERTAIN, message: marked, error });
+    const stored = untilStored(() => state.markUncertain(message.id, error), options);
+    return stored instanceof Promise ? stored.then(report) : report(stored);
+  };
   const provider = providers[message.provider];
   if (!provider) return markUncertain(new Error(`provider is not configured: ${message.provider}`));
   const marker = `[[discord-surface:${message.id}]]`;
@@ -250,7 +251,8 @@ export async function dispatchAndObserve(
     // Only the provider's own dispatch can refuse: a hold or a stand-in outcome leaves the message for a later attempt.
     // A stopping Gateway sends no notice, so a refusal then leaves the message for the next start to try.
     const failed = attempted && outcome.refused === true && options.stopping?.() !== true;
-    const marked = await untilStored(() => failed ? state.markDispatchFailed(message.id, error) : state.markNotSubmitted(message.id, error), options);
+    const stored = untilStored(() => failed ? state.markDispatchFailed(message.id, error) : state.markNotSubmitted(message.id, error), options);
+    const marked = stored instanceof Promise ? await stored : stored;
     return reportOutcome({
       status: DISPATCH_STATUSES.NOT_SUBMITTED,
       message: marked,
@@ -259,24 +261,41 @@ export async function dispatchAndObserve(
     });
   }
   if (outcome.status === DISPATCH_STATUSES.UNCERTAIN) return markUncertain(error);
-  const submitted = await untilStored(() => state.markSubmitted(message.id, cursor || null, marker), options);
+  const stored = untilStored(() => state.markSubmitted(message.id, cursor || null, marker), options);
+  const submitted = stored instanceof Promise ? await stored : stored;
   reportOutcome({ status: DISPATCH_STATUSES.SUBMITTED, message: submitted });
   try { options.onSubmitted?.(submitted); } catch {}
-  return observeSubmitted(state, submitted as NativeMessage, provider, options);
+  const observation = await observeSubmitted(state, submitted as NativeMessage, provider, options);
+  return observation;
 }
+
+type StoreRetryOptions = { signal?: AbortSignal; stopSignal?: AbortSignal };
 
 // Only this run knows what its claim or outcome write was for, so a store call here that fails is tried again until it
 // lands or the run stops, and the session stays held on the message meanwhile. A refusal of the message itself is final.
-async function untilStored<T>(call: () => T, options: { signal?: AbortSignal; stopSignal?: AbortSignal }): Promise<T> {
+// A call that succeeds returns at once, so a run whose store works keeps the timing it had.
+function untilStored<T>(call: () => T, options: StoreRetryOptions): T | Promise<T> {
+  try {
+    return call();
+  } catch (error) {
+    return storeAgain(call, error, options);
+  }
+}
+
+async function storeAgain<T>(call: () => T, failure: unknown, options: StoreRetryOptions): Promise<T> {
+  if (refusedByState(failure)) throw failure;
+  const stopped = AbortSignal.any([options.signal, options.stopSignal].filter(signal => signal !== undefined));
   for (let delay = HANDOFF_INITIAL_DELAY_MS; ; delay = Math.min(delay * 2, HANDOFF_MAX_DELAY_MS)) {
+    await sleep(delay, stopped);
+    if (stopped.aborted) throw failure;
     try {
       return call();
     } catch (error) {
-      const stopped = AbortSignal.any([options.signal, options.stopSignal].filter(signal => signal !== undefined));
-      if (error instanceof BindingError || error instanceof AuthorizationError || error instanceof StaleGenerationError ||
-        stopped.aborted) throw error;
-      await sleep(delay, stopped);
-      if (stopped.aborted) throw error;
+      if (refusedByState(error)) throw error;
     }
   }
+}
+
+function refusedByState(error: unknown): boolean {
+  return error instanceof BindingError || error instanceof AuthorizationError || error instanceof StaleGenerationError;
 }

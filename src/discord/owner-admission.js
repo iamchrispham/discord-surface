@@ -267,7 +267,6 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
       entry.reject(error);
       return;
     }
-    Promise.resolve(result).then(entry.resolve, entry.reject);
     // Often called from the previous run's settle, so a read that throws here releases nothing instead of escaping into it.
     try {
       const startedMessage = state.getMessage(entry.message.id);
@@ -275,6 +274,7 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
         releaseAcknowledged(entry.message.id);
       }
     } catch {}
+    Promise.resolve(result).then(entry.resolve, entry.reject);
   }
 
   function pumpOwner(ownerKey) {
