@@ -318,3 +318,65 @@ test('a swap whose lock becomes unreadable partway still reports success and lea
   assert.equal(receiptIds(dbPath).length, original.length - swapped.report.removedRepeats);
   assert.equal(fs.lstatSync(lockPath).isFIFO(), true);
 });
+
+const CHILD_PRELOAD = path.join(__dirname, 'helpers', 'compact-store-child.cjs');
+
+function compactBounded(stateDir, environment, ...flags) {
+  return compactWithEnvironment(stateDir, { NODE_OPTIONS: `--require=${JSON.stringify(CHILD_PRELOAD)}`, ...environment }, ...flags);
+}
+
+// The fake lsof runs while compaction holds the lock and before the swap, so the swap still finishes.
+function swapWithLsof(t, script) {
+  const store = repeatedStore(t);
+  const bin = path.join(store.stateDir, 'cleanup-lsof');
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, 'lsof'), `#!/bin/sh\n${script}\nexit 1\n`, { mode: 0o700 });
+  return { ...store, swapped: compactBounded(store.stateDir, { PATH: `${bin}:${process.env.PATH}` }, '--swap') };
+}
+
+function assertFinishedSwap({ swapped, dbPath, original }) {
+  assert.equal(swapped.status, 0, `compact-store exited ${swapped.status} (${swapped.signal}): ${swapped.stderr}`);
+  assert.equal(swapped.report.swapped, true);
+  assert.deepEqual(receiptIds(swapped.report.backup), original);
+  assert.equal(receiptIds(dbPath).length, original.length - swapped.report.removedRepeats);
+}
+
+test('a swap whose cleanup cannot remove a file still reports the finished swap and names the file', async t => {
+  await t.test('a leftover of the compacted copy, and the lock is still released', t => {
+    // A non-empty directory where cleanup removes the compacted copy's -wal file.
+    const run = swapWithLsof(t, 'for f in "$3".compact-*; do if [ -f "$f" ]; then mkdir -p "$f-wal/kept"; fi; done');
+    assert.equal(fs.existsSync(`${run.dbPath}.maintenance`), false, 'the lock was left behind');
+    assertFinishedSwap(run);
+    const leftover = path.join(run.stateDir, storeFiles(run.stateDir).find(name => name.endsWith('-wal')));
+    assert.ok(run.swapped.stderr.includes(`could not remove ${leftover}`), run.swapped.stderr);
+    assert.equal(fs.existsSync(`${run.dbPath}.maintenance`), false);
+  });
+
+  await t.test('the lock itself', { skip: process.platform !== 'darwin' && 'only chflags refuses one file\'s removal without root' }, t => {
+    let run;
+    try {
+      run = swapWithLsof(t, 'chflags uchg "$3.maintenance"');
+      assertFinishedSwap(run);
+      assert.ok(run.swapped.stderr.includes(`could not remove ${run.dbPath}.maintenance (EPERM)`), run.swapped.stderr);
+    } finally {
+      if (run) spawnSync('chflags', ['nouchg', `${run.dbPath}.maintenance`]);
+    }
+  });
+});
+
+test('lock taking refuses a pipe or a link at its temporary file instead of blocking on or following it', async t => {
+  for (const plant of ['pipe', 'link']) {
+    await t.test(plant, t => {
+      const { stateDir, dbPath, original } = repeatedStore(t);
+      const lockPath = `${dbPath}.maintenance`;
+      const target = path.join(stateDir, 'link-target');
+      fs.writeFileSync(target, 'untouched');
+      const refused = compactBounded(stateDir, { COMPACT_CHILD_PLANT: plant, COMPACT_CHILD_LOCK: lockPath, COMPACT_CHILD_LINK_TARGET: target }, '--swap');
+      assert.equal(refused.status, 1, `compact-store ended by ${refused.signal}: ${refused.stderr}`);
+      assert.ok(refused.stderr.includes(`${lockPath}.`) && refused.stderr.includes('already exists'), refused.stderr);
+      assert.equal(fs.readFileSync(target, 'utf8'), 'untouched');
+      assert.equal(fs.existsSync(lockPath), false);
+      assert.deepEqual(receiptIds(dbPath), original);
+    });
+  }
+});

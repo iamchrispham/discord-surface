@@ -54,8 +54,15 @@ function assertNoStoreMaintenance(dbPath) {
   if (holderIsLive(holder)) throw new Error(`store maintenance is running (pid ${holder.pid}); retry after it finishes`);
 }
 
+// Cleanup never replaces the outcome it follows, so a failed removal is reported instead of thrown.
+function removeOrReport(file) {
+  try { fs.rmSync(file, { force: true }); }
+  catch (error) { process.stderr.write(`discord-surface: could not remove ${file} (${error?.code || error?.message})\n`); }
+}
+
+// Exclusive create refuses an existing pipe or link instead of blocking on or following it.
 function writeSynced(file, text) {
-  const descriptor = fs.openSync(file, 'w', 0o600);
+  const descriptor = fs.openSync(file, 'wx', 0o600);
   try {
     fs.writeSync(descriptor, text);
     fs.fsyncSync(descriptor);
@@ -77,12 +84,12 @@ function acquireMaintenanceLock(dbPath) {
     const left = holder?.pid ? `a maintenance lock left by pid ${holder.pid}` : 'an unreadable maintenance lock';
     throw new Error(`${left} remains at ${lockPath}; remove it${removalCommand(holder)} and any ${dbPath}.compact-* files, then retry`);
   } finally {
-    fs.rmSync(staging, { force: true });
+    removeOrReport(staging);
   }
   return {
     release() {
       const holder = readLock(lockPath);
-      if (holder?.pid === process.pid && holder.start === start) fs.rmSync(lockPath, { force: true });
+      if (holder?.pid === process.pid && holder.start === start) removeOrReport(lockPath);
     }
   };
 }
@@ -100,4 +107,4 @@ function otherStoreOpeners(dbPath) {
   return [...new Set(pids)];
 }
 
-module.exports = { acquireMaintenanceLock, assertNoStoreMaintenance, maintenanceLockPath, otherStoreOpeners };
+module.exports = { acquireMaintenanceLock, assertNoStoreMaintenance, maintenanceLockPath, otherStoreOpeners, removeOrReport };

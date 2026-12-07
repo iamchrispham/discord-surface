@@ -6,7 +6,7 @@ const { DatabaseSync, backup } = require('node:sqlite');
 const { KINDS } = require('../agent-message');
 const { readinessFence } = require('./agent-completion');
 const { READINESS_RECEIPT_KIND, exactReadinessRepeats } = require('./readiness-receipts');
-const { acquireMaintenanceLock, otherStoreOpeners } = require('./maintenance-lock');
+const { acquireMaintenanceLock, otherStoreOpeners, removeOrReport } = require('./maintenance-lock');
 
 const JOURNAL_SUFFIXES = Object.freeze(['-journal', '-wal', '-shm']);
 // A discord id after every cutoff, so each candidate is also judged as if it arrived after recovery.
@@ -183,7 +183,7 @@ async function compactStore({ dbPath, swap = false, gatewayStatus }) {
     return report;
   } finally {
     for (const file of [copyPath, outputPath]) {
-      for (const suffix of ['', ...JOURNAL_SUFFIXES]) fs.rmSync(`${file}${suffix}`, { force: true });
+      for (const suffix of ['', ...JOURNAL_SUFFIXES]) removeOrReport(`${file}${suffix}`);
     }
     lock.release();
   }
