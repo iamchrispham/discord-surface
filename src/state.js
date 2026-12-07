@@ -159,7 +159,7 @@ const ACTIVE_STATES = new Set([
   MESSAGE_STATES.REPLY_FAILED,
   MESSAGE_STATES.REPLY_UNKNOWN
 ]);
-const statusHistoryHandlers = createStatusHistoryHandlers({ ACTIVE_STATES });
+const statusHistoryHandlers = createStatusHistoryHandlers({ ACTIVE_STATES, DECISION_RECEIPT_KINDS });
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const { REPLY_LIMIT, splitReply } = require('./reply-text');
 
