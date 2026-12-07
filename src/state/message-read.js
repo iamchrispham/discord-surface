@@ -128,6 +128,11 @@ listMessages() {
     return this.db.prepare('SELECT discord_id FROM messages ORDER BY created_at, rowid').all().map(row => this.getMessage(row.discord_id));
   },
 
+countMessagesByState() {
+    return Object.fromEntries(this.db.prepare('SELECT state, COUNT(*) AS count FROM messages GROUP BY state').all()
+      .map(row => [row.state, Number(row.count)]));
+  },
+
 listMessagesInStates(states, includeMessageId) {
     const placeholders = states.map(() => '?').join(', ');
     return this.db.prepare(`SELECT discord_id FROM messages WHERE state IN (${placeholders}) OR discord_id=? ORDER BY created_at, rowid`)
