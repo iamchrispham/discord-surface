@@ -210,6 +210,11 @@ Gateway or any other process has the store open, and every other command refuses
 To undo a swap, stop the Gateway and every other process that uses the store, then rename
 `surface.sqlite.before-compact-<time>` over `surface.sqlite`.
 
+If the swap ends with `the swap is done but not yet durable`, the compacted store is in place
+and the original is kept at the path it names, but the directory could not be synced. The
+command exits 1. Do not run the swap again. Start the Gateway as usual and check `status` after
+the next restart.
+
 If it is killed, other commands open the store again, and the next run refuses until you remove
 `surface.sqlite.maintenance` and any `surface.sqlite.compact-*` files. A run killed after it
 names the original `surface.sqlite.before-compact-<time>` and before it replaces the store
