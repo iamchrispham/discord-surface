@@ -7,7 +7,7 @@ import type { NativeStateExports, NativeState, PersistedObserverCursor, Observer
 
 const { MESSAGE_STATES } = require('../../src/state') as NativeStateExports;
 
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) return Promise.resolve();
   return new Promise<void>(resolve => {
     let settled = false;

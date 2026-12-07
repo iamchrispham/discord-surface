@@ -1,6 +1,7 @@
 export { observeCodexReply, readInitialCursor, waitForReply } from './native/observation';
 export { readClaudeSessionIdentity, validateClaudeSessionIdentity, probeUnixSocket, probeClaudeChannel } from './native/claude-identity';
 import { DISPATCH_STATUSES } from './native/contracts';
+import { sleep } from './native/observation';
 import { caughtError } from './discord/recovery-fetch';
 import type {
   NativeStateExports,
@@ -98,7 +99,11 @@ export {
   watcherNoticeCompletionCommand
 };
 
-const { MESSAGE_STATES, PROVIDERS } = require('../src/state') as NativeStateExports;
+const { MESSAGE_STATES, PROVIDERS, AuthorizationError, BindingError, StaleGenerationError } = require('../src/state') as NativeStateExports;
+const { HANDOFF_INITIAL_DELAY_MS, HANDOFF_MAX_DELAY_MS } = require('../src/discord/recovery-handoff') as {
+  HANDOFF_INITIAL_DELAY_MS: number;
+  HANDOFF_MAX_DELAY_MS: number;
+};
 
 export { runCodex, CodexProvider } from './native/codex-provider';
 export { postUnixJson, ClaudeProvider } from './native/claude-provider';
@@ -201,18 +206,19 @@ export async function dispatchAndObserve(
   };
   let claimed: DispatchClaim;
   try {
-    claimed = state.claimDispatch(messageId);
+    claimed = await untilStored(() => state.claimDispatch(messageId), options);
   } catch (error) {
     return reportOutcome({ status: 'rejected', message: state.getMessage(messageId), error: caughtError(error) });
   }
   if (!claimed.claimed) return reportOutcome({ status: claimed.reason || claimed.message?.state || 'ignored', message: claimed.message });
   const message = claimed.message as NativeMessage;
+  const markUncertain = async (error: unknown): Promise<DispatchReport> => reportOutcome({
+    status: DISPATCH_STATUSES.UNCERTAIN,
+    message: await untilStored(() => state.markUncertain(message.id, error), options),
+    error
+  });
   const provider = providers[message.provider];
-  if (!provider) {
-    const error = new Error(`provider is not configured: ${message.provider}`);
-    state.markUncertain(message.id, error);
-    return reportOutcome({ status: DISPATCH_STATUSES.UNCERTAIN, message: state.getMessage(message.id), error });
-  }
+  if (!provider) return markUncertain(new Error(`provider is not configured: ${message.provider}`));
   const marker = `[[discord-surface:${message.id}]]`;
   let outcome: unknown;
   let attempted = false;
@@ -235,36 +241,42 @@ export async function dispatchAndObserve(
       outcome = await provider.dispatch(dispatchMessage, dispatchOptions);
     }
   } catch (caught) {
-    const error = caughtError(caught);
-    state.markUncertain(message.id, error);
-    return reportOutcome({ status: DISPATCH_STATUSES.UNCERTAIN, message: state.getMessage(message.id), error });
+    return markUncertain(caughtError(caught));
   }
-  if (!isDispatchOutcome(outcome)) {
-    const error = new Error('native dispatcher returned an invalid outcome');
-    state.markUncertain(message.id, error);
-    return reportOutcome({ status: DISPATCH_STATUSES.UNCERTAIN, message: state.getMessage(message.id), error });
-  }
+  if (!isDispatchOutcome(outcome)) return markUncertain(new Error('native dispatcher returned an invalid outcome'));
+  const { error, cursor } = outcome;
   if (outcome.status === DISPATCH_STATUSES.NOT_SUBMITTED) {
-    try { options.onNativeUnavailable?.(message, outcome.error, outcome); } catch {}
+    try { options.onNativeUnavailable?.(message, error, outcome); } catch {}
     // Only the provider's own dispatch can refuse: a hold or a stand-in outcome leaves the message for a later attempt.
     // A stopping Gateway sends no notice, so a refusal then leaves the message for the next start to try.
-    const marked = attempted && outcome.refused === true && options.stopping?.() !== true
-      ? state.markDispatchFailed(message.id, outcome.error)
-      : state.markNotSubmitted(message.id, outcome.error);
+    const failed = attempted && outcome.refused === true && options.stopping?.() !== true;
+    const marked = await untilStored(() => failed ? state.markDispatchFailed(message.id, error) : state.markNotSubmitted(message.id, error), options);
     return reportOutcome({
       status: DISPATCH_STATUSES.NOT_SUBMITTED,
       message: marked,
-      error: outcome.error,
+      error,
       ...(attempted ? { attempted, noAnswer: outcome.noAnswer === true } : {})
     });
   }
-  if (outcome.status === DISPATCH_STATUSES.UNCERTAIN) {
-    state.markUncertain(message.id, outcome.error);
-    return reportOutcome({ status: DISPATCH_STATUSES.UNCERTAIN, message: state.getMessage(message.id), error: outcome.error });
+  if (outcome.status === DISPATCH_STATUSES.UNCERTAIN) return markUncertain(error);
+  const submitted = await untilStored(() => state.markSubmitted(message.id, cursor || null, marker), options);
+  reportOutcome({ status: DISPATCH_STATUSES.SUBMITTED, message: submitted });
+  try { options.onSubmitted?.(submitted); } catch {}
+  return observeSubmitted(state, submitted as NativeMessage, provider, options);
+}
+
+// Only this run knows what its claim or outcome write was for, so a store call here that fails is tried again until it
+// lands or the run stops, and the session stays held on the message meanwhile. A refusal of the message itself is final.
+async function untilStored<T>(call: () => T, options: { signal?: AbortSignal; stopSignal?: AbortSignal }): Promise<T> {
+  for (let delay = HANDOFF_INITIAL_DELAY_MS; ; delay = Math.min(delay * 2, HANDOFF_MAX_DELAY_MS)) {
+    try {
+      return call();
+    } catch (error) {
+      const stopped = AbortSignal.any([options.signal, options.stopSignal].filter(signal => signal !== undefined));
+      if (error instanceof BindingError || error instanceof AuthorizationError || error instanceof StaleGenerationError ||
+        stopped.aborted) throw error;
+      await sleep(delay, stopped);
+      if (stopped.aborted) throw error;
+    }
   }
-  state.markSubmitted(message.id, outcome.cursor || null, marker);
-  reportOutcome({ status: DISPATCH_STATUSES.SUBMITTED, message: state.getMessage(message.id) });
-  try { options.onSubmitted?.(state.getMessage(message.id)); } catch {}
-  const observation = await observeSubmitted(state, state.getMessage(message.id) as NativeMessage, provider, options);
-  return observation;
 }

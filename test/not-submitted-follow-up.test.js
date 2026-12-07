@@ -770,6 +770,160 @@ test('a settle read that throws after an attempt with no answer releases the ses
   assert.deepEqual(submittedOrder(h.state), ['200', '201']);
 });
 
+// The first call of `method` about message `id` made directly from `caller` throws.
+function throwOnceFrom(state, method, caller, id = '200') {
+  const original = state[method];
+  const thrown = [];
+  state[method] = function (...args) {
+    const about = typeof args[0] === 'string' ? args[0] : args[0]?.id;
+    if (thrown.length || about !== id || !new Error().stack.split('\n')[2].includes(`at ${caller} (`)) return original.apply(this, args);
+    thrown.push(Date.now());
+    throw new Error(`${method} failed`);
+  };
+  return thrown;
+}
+
+async function advanceSeconds(t, seconds) {
+  for (let second = 0; second < seconds; second += 1) {
+    t.mock.timers.tick(1000);
+    await pause();
+  }
+}
+
+test('a dispatch claim that throws during the held message\'s timed retry keeps the session held and retries the message', async t => {
+  const h = await heldBehindTimedRetry(t);
+  const thrown = throwOnceIn(h.state, 'claimDispatch', 'dispatchAndObserve');
+  await advanceSeconds(t, 180);
+  assert.deepEqual(thrown, [START + 1000]);
+  assert.deepEqual(submittedOrder(h.state), ['200', '201']);
+});
+
+test('a read that throws as the next message starts neither skips the earlier reply nor leaves the later message unsettled', async t => {
+  let answer;
+  const h = harness(t, {
+    run: attempt => attempt === 1 ? new Promise(resolve => { answer = () => resolve(submitted()); }) : submitted()
+  });
+  h.gateway.boundMessage(h.live('200'));
+  await until(() => h.calls.length === 1, 'the first attempt');
+  h.gateway.boundMessage(h.live('201'));
+  await pause(50);
+  const thrown = throwOnceFrom(h.state, 'getMessage', 'startOwnerEntry', '201');
+  answer();
+  await until(() => ['200', '201'].every(id => h.state.getMessage(id).state === MESSAGE_STATES.REPLIED), 'both replies');
+  assert.equal(thrown.length, 1);
+  let stopped = false;
+  h.gateway.stop().then(() => { stopped = true; });
+  await until(() => stopped, 'the Gateway to stop', 5_000);
+});
+
+for (const [write, firstOutcome] of [['markNotSubmitted', noAnswer], ['markSubmitted', submitted]]) {
+  test(`a ${write} write that throws leaves both messages to be delivered without a restart`, async t => {
+    let answer;
+    const h = harness(t, {
+      run: attempt => attempt === 1 ? new Promise(resolve => { answer = () => resolve(firstOutcome()); }) : submitted()
+    });
+    const thrown = throwOnceIn(h.state, write, 'dispatchAndObserve');
+    h.gateway.consumer.handleMessage(h.live('200')).catch(() => {});
+    await until(() => h.calls.length === 1, 'the first attempt');
+    h.gateway.consumer.handleMessage(h.live('201')).catch(() => {});
+    await pause(50);
+    answer();
+    await until(() => thrown.length === 1, `the ${write} write to throw`);
+    await pause(50);
+    assert.equal(h.calls.length, 1, 'the later message went ahead of the held one');
+    await advanceSeconds(t, 180);
+    await h.gateway.reconcilePending(new Date(Date.now() + 1000).toISOString());
+    await h.gateway.consumer.waitForNativeWork();
+    await advanceSeconds(t, 10);
+    assert.deepEqual(submittedOrder(h.state), ['200', '201']);
+  });
+}
+
+// Reads of message 200 that decide its settled hold throw while `failing` says so, given the times they threw at.
+function failSettleReads(state, failing = thrown => thrown.length === 0) {
+  const original = state.getMessage;
+  const thrown = [];
+  state.getMessage = function (...args) {
+    if (args[0] !== '200' || !failing(thrown) || !new Error().stack.includes('at settledHold (')) return original.apply(this, args);
+    thrown.push(Date.now() - START);
+    throw new Error('getMessage failed');
+  };
+  return thrown;
+}
+
+// The re-checks run on the recovery hand-off's delays: 1 s, then doubling.
+for (const [label, failing, failedAt, releasedAt] of [
+  ['once', undefined, [0], 1000],
+  ['for 30 seconds', () => Date.now() < START + 30_000, [0, 1000, 3000, 7000, 15_000], 31_000]
+]) {
+  test(`a settle read that fails ${label} after a delivered message releases the session at the next re-check`, async t => {
+    const times = [];
+    let answer;
+    const h = harness(t, {
+      run: async () => {
+        times.push(Date.now());
+        return times.length === 1 ? new Promise(resolve => { answer = () => resolve(submitted()); }) : submitted();
+      }
+    });
+    h.gateway.consumer.handleMessage(h.live('200')).catch(() => {});
+    await until(() => times.length === 1, 'the first attempt');
+    h.gateway.consumer.handleMessage(h.live('201')).catch(() => {});
+    await pause(50);
+    const thrown = failSettleReads(h.state, failing);
+    answer();
+    await until(() => h.state.getMessage('200').state === MESSAGE_STATES.REPLIED, 'the first reply');
+    await advanceSeconds(t, 600);
+    assert.deepEqual(thrown, failedAt);
+    assert.deepEqual(submittedOrder(h.state), ['200', '201']);
+    assert.equal(times[1] - START, releasedAt);
+  });
+}
+
+test('a re-check after a failed settle read keeps the session held while its message is still in flight', async t => {
+  let answer;
+  const h = harness(t, { run: attempt => attempt === 1 ? new Promise(resolve => { answer = () => resolve(submitted()); }) : submitted() });
+  h.gateway.providers.codex.observe = async () => null;
+  h.gateway.consumer.handleMessage(h.live('200')).catch(() => {});
+  await until(() => h.calls.length === 1, 'the first attempt');
+  h.gateway.consumer.handleMessage(h.live('201')).catch(() => {});
+  await pause(50);
+  const thrown = failSettleReads(h.state);
+  answer();
+  await until(() => thrown.length === 1, 'the settle read to throw');
+  await h.gateway.consumer.waitForNativeWork();
+  await advanceSeconds(t, 120);
+  assert.equal(h.gateway.recoveryHandoff.keys().includes('owner hold 200'), true);
+  assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.SUBMITTED);
+  assert.deepEqual(h.calls, [CODEX_ID]);
+});
+
+test('a settle that fails again on the retried message while an earlier re-check is queued still releases the session', async t => {
+  let answer;
+  const h = harness(t, { run: attempt => attempt === 1 ? new Promise(resolve => { answer = () => resolve(noAnswer()); }) : submitted() });
+  h.gateway.consumer.handleMessage(h.live('200')).catch(() => {});
+  await until(() => h.calls.length === 1, 'the first attempt');
+  h.gateway.consumer.handleMessage(h.live('201')).catch(() => {});
+  await pause(50);
+  const thrown = failSettleReads(h.state, failed => failed.length < 3);
+  answer();
+  await until(() => thrown.length === 1, 'the first settle read to throw');
+  await h.gateway.reconcilePending(new Date(Date.now() + 1000).toISOString());
+  await until(() => thrown.length === 2, 'the retried message\'s settle read to throw');
+  await advanceSeconds(t, 600);
+  assert.deepEqual(thrown, [0, 0, 1000]);
+  assert.deepEqual(submittedOrder(h.state), ['200', '201']);
+});
+
+test('every claim and outcome write in the dispatch goes through the store retry', () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'native.ts'), 'utf8');
+  const start = source.indexOf('export async function dispatchAndObserve(');
+  const end = source.indexOf('async function untilStored');
+  assert.ok(start >= 0 && end > start);
+  const writes = source.slice(start, end).split('\n').filter(line => /state\.(claimDispatch|mark\w+)\(/.test(line));
+  assert.ok(writes.length >= 4);
+  assert.deepEqual(writes.filter(line => !/untilStored\(\(\) => /.test(line)), []);
+});
+
 test('a parent dispatch resumed after a restart gets the notice and the timer, and the next message follows', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: START });
   const f = courierFixture(t, { includeInitialAgent: false });

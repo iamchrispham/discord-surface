@@ -26,6 +26,9 @@ export type NativeStateExports = {
     CLAUDE: 'claude';
   };
   validateNativeId: (value: unknown) => unknown;
+  AuthorizationError: new (message?: string) => Error;
+  BindingError: new (message?: string) => Error;
+  StaleGenerationError: new (message?: string) => Error;
 };
 
 export type NativeProviderName = NativeStateExports['PROVIDERS'][keyof NativeStateExports['PROVIDERS']];
