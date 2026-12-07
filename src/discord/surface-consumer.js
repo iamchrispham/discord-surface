@@ -112,9 +112,13 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
 
   function blockOnNotSubmitted(message, outcome, ownerEntry) {
     if (outcome?.status !== 'not_submitted') return;
-    ownerEntry.dispatchBlocked = !hasCurrentNativeAcknowledgment(state.getMessage(message.id));
-    if (outcome.attempted) {
-      try { onNotSubmitted?.(message, outcome); } catch {}
+    try {
+      ownerEntry.dispatchBlocked = !hasCurrentNativeAcknowledgment(state.getMessage(message.id));
+    } finally {
+      // A refusal must reach the follow-up even when these reads throw, or the queued timed retry sends it again.
+      if (outcome.attempted) {
+        try { onNotSubmitted?.(message, outcome); } catch {}
+      }
     }
   }
 

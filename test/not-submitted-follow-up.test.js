@@ -358,6 +358,58 @@ for (const [step, ownerOf, method] of CALLS_BEFORE_DISPATCH) {
   });
 }
 
+// Counted from the next not-submitted mark, the `nth` call of `method` about message 200 throws once. Each entry names
+// the caller it hit.
+function throwAtReadAfterMark(state, method, nth) {
+  const original = state[method];
+  const { markNotSubmitted } = state;
+  const thrown = [];
+  let reads = null;
+  state.markNotSubmitted = function (...args) {
+    const marked = markNotSubmitted.apply(this, args);
+    if (reads === null) reads = 0;
+    return marked;
+  };
+  state[method] = function (...args) {
+    const id = typeof args[0] === 'string' ? args[0] : args[0]?.id;
+    if (reads === null || id !== '200' || ++reads !== nth) return original.apply(this, args);
+    thrown.push(new Error().stack.split('\n')[2].trim());
+    throw new Error(`${method} failed`);
+  };
+  return thrown;
+}
+
+const READS_AFTER_REFUSAL = [['getMessage', 1], ['getMessage', 2], ['hasNativeAcknowledgment', 1], ['getMessage', 3]];
+
+for (const [method, nth] of READS_AFTER_REFUSAL) {
+  test(`a refusal on another path ends the queued timed retry when ${method} call ${nth} after it throws`, async t => {
+    let attempt = 0;
+    const h = harness(t, { run: async () => [noAnswer, refused][attempt++]?.() || submitted() });
+    await failOnce(h);
+    await noticeSettled(h);
+    assert.equal(h.gateway.recoveryHandoff.keys().includes(KEY), true);
+    const thrown = throwAtReadAfterMark(h.state, method, nth);
+    await reconnectAttempt(h, 2);
+    assert.equal(thrown.length, 1);
+    await standsDown(t, h);
+    assert.equal(h.calls.length, 2, `the timer dispatched again after a throw ${thrown[0]}`);
+    assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.ACCEPTED);
+  });
+
+  test(`an attempt with no answer on another path keeps the timed retry when ${method} call ${nth} after it throws`, async t => {
+    let attempt = 0;
+    const h = harness(t, { run: async () => [noAnswer, noAnswer][attempt++]?.() || submitted() });
+    await failOnce(h);
+    await noticeSettled(h);
+    const thrown = throwAtReadAfterMark(h.state, method, nth);
+    await reconnectAttempt(h, 2);
+    assert.equal(thrown.length, 1);
+    await timerIdle(t, h);
+    assert.equal(h.calls.length, 3);
+    assert.deepEqual(submittedOrder(h.state), ['200']);
+  });
+}
+
 test('a parent dispatch resumed after a restart gets the notice and the timer, and the next message follows', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: START });
   const f = courierFixture(t, { includeInitialAgent: false });
