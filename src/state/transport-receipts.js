@@ -135,13 +135,17 @@ function createTransportReceiptHandlers({
   },
 
   // Refused messages whose failure notice is owed: none recorded sent and tries left. Never their dispatch.
-  listOwedFailureNotices() {
+  listOwedFailureNoticeIds() {
     return this.db.prepare(`SELECT m.discord_id FROM messages m WHERE m.state=?
         AND NOT EXISTS (SELECT 1 FROM receipts WHERE receipts.discord_id=m.discord_id AND receipts.kind=? AND ${NOTICE_SENT})
         AND (SELECT COUNT(*) FROM receipts WHERE receipts.discord_id=m.discord_id AND receipts.kind=?) < ?
       ORDER BY m.created_at, m.rowid`)
       .all(MESSAGE_STATES.DISPATCH_FAILED, DISPATCH_FAILED_NOTICE_RECEIPTS.OUTCOME, DISPATCH_FAILED_NOTICE_RECEIPTS.ATTEMPT, FAILED_NOTICE_TRIES)
-      .map(row => this.getMessage(row.discord_id));
+      .map(row => row.discord_id);
+  },
+
+  listOwedFailureNotices() {
+    return this.listOwedFailureNoticeIds().map(id => this.getMessage(id));
   },
 
   // One index probe per waiting message, so the read stays flat however many attempts a held message piles up. A held

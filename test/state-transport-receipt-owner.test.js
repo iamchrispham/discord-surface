@@ -10,7 +10,7 @@ const STATE_PATH = require.resolve('../src/state.js');
 const OWNER_PATH = path.join(path.dirname(STATE_PATH), 'state', 'transport-receipts.js');
 
 const METHODS = ['getTransportReceipt', 'beginTransportReceipt', 'authorizeTransportReceipt', 'recordTransportReceiptOutcome',
-  'beginNotSubmittedNotice', 'recordNotSubmittedNoticeOutcome', 'listHeldNotSubmitted', 'listOwedFailureNotices'];
+  'beginNotSubmittedNotice', 'recordNotSubmittedNoticeOutcome', 'listHeldNotSubmitted', 'listOwedFailureNoticeIds', 'listOwedFailureNotices'];
 const DEPENDENCIES = [
   'assertText', 'BindingError', 'MESSAGE_STATES', 'INTERACTION_TRANSPORT', 'READINESS', 'bindingMatchesExpected',
   'parseJson', 'TRANSPORT_RECEIPT_ATTEMPT', 'TRANSPORT_RECEIPT_OUTCOME', 'TRANSPORT_RECEIPT_OUTCOMES', 'NOT_SUBMITTED_NOTICE_RECEIPTS',
@@ -178,6 +178,9 @@ test('not-submitted notice and held reads', () => {
       calls.length = 0;
       assert.equal(receiver.listHeldNotSubmitted(), returns.listHeldNotSubmitted);
       assertOnlyCall(calls, 'listHeldNotSubmitted', receiver, []);
+      calls.length = 0;
+      assert.equal(receiver.listOwedFailureNoticeIds(), returns.listOwedFailureNoticeIds);
+      assertOnlyCall(calls, 'listOwedFailureNoticeIds', receiver, []);
       calls.length = 0;
       assert.equal(receiver.listOwedFailureNotices(), returns.listOwedFailureNotices);
       assertOnlyCall(calls, 'listOwedFailureNotices', receiver, []);

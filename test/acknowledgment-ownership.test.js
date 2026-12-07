@@ -24,6 +24,7 @@ const PUBLIC_NAMES = [
   'acknowledgmentCommand',
   'createAcknowledgmentDelivery',
   'isAcknowledgmentPending',
+  'owedAcknowledgments',
   'pendingAcknowledgments',
   'recordNativeAcknowledgment',
   'waitForAcknowledgment',
@@ -40,7 +41,7 @@ test('facade preserves acknowledgment owner identities', { timeout: 8000 }, () =
   }
 
   // Delivery factories re-export the delivery owner's own functions.
-  for (const name of ['createAcknowledgmentDelivery', 'waitForAcknowledgment']) {
+  for (const name of ['createAcknowledgmentDelivery', 'owedAcknowledgments', 'waitForAcknowledgment']) {
     assert.equal(typeof delivery[name], 'function', `delivery owner is missing ${name}`);
     assert.equal(facade[name], delivery[name], `facade.${name} is not the delivery owner export`);
   }

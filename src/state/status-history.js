@@ -1,25 +1,54 @@
 'use strict';
 
-const STATUS_WINDOW = Object.freeze({ NEWEST_MESSAGES: 50, NEWEST_RECEIPTS: 200 });
+const STATUS_WINDOW = Object.freeze({ NEWEST_MESSAGES: 50, NEWEST_RECEIPTS: 200, OLDEST_OWED_MESSAGES: 200 });
 
-function createStatusHistoryHandlers({ ACTIVE_STATES, DECISION_RECEIPT_KINDS }) {
-  function owedWork(state) {
+function createStatusHistoryHandlers({ ACTIVE_STATES, DECISION_RECEIPT_KINDS, StateCorruptError, DecisionError }) {
+  // A row its owner refuses to decode is listed instead of failing status. Any other error still fails it.
+  function decoded(unreadable, row, read) {
+    try { return [read()]; }
+    catch (error) {
+      if (!(error instanceof StateCorruptError || error instanceof DecisionError)) throw error;
+      unreadable.push({ ...row, error: error.message });
+      return [];
+    }
+  }
+
+  function owedWork(state, unreadable) {
     // Required on use: the acknowledgment build loads this state module.
-    const { pendingAcknowledgments } = require('../acknowledgment');
-    const clickIds = state.listDecisionPendingWork().map(click => click.interactionId);
-    // Infinity: a retry scheduled for later is still owed.
-    const messageIds = [...state.listOwedFailureNotices().map(message => message.id), ...pendingAcknowledgments(state, Infinity), ...clickIds];
+    const { owedAcknowledgments } = require('../acknowledgment');
+    // The decision journal is replayed whole, so one unreadable row hides every pending click.
+    const [clickIds = []] = decoded(unreadable, { read: 'pending decision clicks' },
+      () => state.listDecisionPendingWork().map(click => click.interactionId));
+    const messageIds = [...state.listOwedFailureNoticeIds(), ...owedAcknowledgments(state), ...clickIds];
     return { messageIds: JSON.stringify(messageIds), clickIds: JSON.stringify(clickIds) };
   }
 
-  function statusHistory({ all = false } = {}) {
+  // Owed messages not already unresolved or newest are capped oldest first. One statement keeps the count true to the rows.
+  function windowMessages(state, owed, unreadable) {
     const states = [...ACTIVE_STATES];
-    const owed = all ? null : owedWork(this);
-    const messages = all ? this.listMessages() : this.db.prepare(`SELECT discord_id FROM messages
-      WHERE state IN (${states.map(() => '?').join(', ')})
-        OR rowid IN (SELECT rowid FROM messages ORDER BY created_at DESC, rowid DESC LIMIT ?)
-        OR discord_id IN (SELECT value FROM json_each(?))
-      ORDER BY created_at, rowid`).all(...states, STATUS_WINDOW.NEWEST_MESSAGES, owed.messageIds).map(row => this.getMessage(row.discord_id));
+    const placeholders = states.map(() => '?').join(', ');
+    const rows = state.db.prepare(`WITH newest AS (SELECT rowid FROM messages ORDER BY created_at DESC, rowid DESC LIMIT ?),
+        owed AS (SELECT rowid, created_at FROM messages WHERE discord_id IN (SELECT value FROM json_each(?))
+          AND state NOT IN (${placeholders}) AND rowid NOT IN newest)
+      SELECT discord_id, (SELECT COUNT(*) FROM owed) AS owed_total FROM messages
+      WHERE state IN (${placeholders}) OR rowid IN newest OR rowid IN (SELECT rowid FROM owed ORDER BY created_at, rowid LIMIT ?)
+      ORDER BY created_at, rowid`).all(STATUS_WINDOW.NEWEST_MESSAGES, owed.messageIds, ...states, ...states, STATUS_WINDOW.OLDEST_OWED_MESSAGES);
+    return {
+      leftOut: Math.max(0, Number(rows[0]?.owed_total ?? 0) - STATUS_WINDOW.OLDEST_OWED_MESSAGES),
+      messages: decodedMessages(state, rows.map(row => row.discord_id), unreadable)
+    };
+  }
+
+  function decodedMessages(state, ids, unreadable) {
+    return ids.flatMap(id => decoded(unreadable, { read: 'message', messageId: id }, () => state.getMessage(id)));
+  }
+
+  function statusHistory({ all = false } = {}) {
+    const unreadable = [];
+    const owed = all ? null : owedWork(this, unreadable);
+    const { messages, leftOut } = all ? { messages: decodedMessages(this, this.listMessageIds(), unreadable), leftOut: 0 }
+      : windowMessages(this, owed, unreadable);
+    const plural = leftOut === 1 ? '' : 's';
     // A pending click may have no message row yet, so its decision receipts are its trace.
     const kinds = Object.values(DECISION_RECEIPT_KINDS);
     const receipts = all ? this.listReceipts()
@@ -34,7 +63,9 @@ function createStatusHistoryHandlers({ ACTIVE_STATES, DECISION_RECEIPT_KINDS }) 
       window: {
         all,
         messages: { newest: newest(STATUS_WINDOW.NEWEST_MESSAGES), shown: messages.length, total: total('messages') },
-        receipts: { newest: newest(STATUS_WINDOW.NEWEST_RECEIPTS), shown: receipts.length, total: total('receipts') }
+        receipts: { newest: newest(STATUS_WINDOW.NEWEST_RECEIPTS), shown: receipts.length, total: total('receipts') },
+        ...(unreadable.length ? { unreadable } : {}),
+        ...(leftOut ? { leftOut: `${leftOut} owed message${plural} left out, status --all shows them` } : {})
       },
       messages,
       receipts

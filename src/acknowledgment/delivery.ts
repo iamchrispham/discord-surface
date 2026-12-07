@@ -15,6 +15,9 @@ import {
   isAcknowledgmentPending,
   isRecord,
   latestAcknowledgmentOutcome,
+  latestAcknowledgmentOutcomes,
+  parseReceiptDetail,
+  pendingAcknowledgments,
   property,
   retryableUnknown,
   unknownAcknowledgmentAttempts
@@ -28,6 +31,21 @@ const ACK_EXPIRED = Object.freeze({
 
 function expired(rateLimited: boolean): { terminal: true; reason: string } {
   return { terminal: true, reason: rateLimited ? ACK_EXPIRED.RATE_LIMITED : ACK_EXPIRED.FAILING };
+}
+
+function pastRetryWindow(firstAttemptAt: number, startAt: number): boolean {
+  return startAt - firstAttemptAt > ACK_RETRY.WINDOW_MS;
+}
+
+// Owed means the drain can still send it: a retry due later counts until it could only start past its window.
+export function owedAcknowledgments(state: AcknowledgmentState, now = Date.now()): string[] {
+  const latest = new Map(latestAcknowledgmentOutcomes(state).map(row => [row.discord_id, parseReceiptDetail(row.detail)]));
+  return pendingAcknowledgments(state, Infinity).filter(id => {
+    const detail = latest.get(id);
+    if (!isRecord(detail) || !Number.isFinite(detail.firstAttemptAt)) return true;
+    const startAt = Number.isFinite(detail.retryAt) ? Math.max(now, Number(detail.retryAt)) : now;
+    return !pastRetryWindow(Number(detail.firstAttemptAt), startAt);
+  });
 }
 
 // A retry row with no firstAttemptAt has no window of its own, so a wait longer than one ends it.
@@ -89,7 +107,7 @@ export function createAcknowledgmentDelivery({ state, send }: { state: Acknowled
       const previous = latestAcknowledgmentOutcome(state, id);
       const firstAttemptAt = isRecord(previous) && Number.isFinite(previous.firstAttemptAt) ? Number(previous.firstAttemptAt) : startedAt;
       // A restart or a slow drain can start a retry later than the one scheduled.
-      if (startedAt - firstAttemptAt > ACK_RETRY.WINDOW_MS) {
+      if (pastRetryWindow(firstAttemptAt, startedAt)) {
         outcome(id, ACK_OUTCOMES.UNKNOWN, { firstAttemptAt, ...expired(isRecord(previous) && 'retryAfterMs' in previous) });
         return;
       }
@@ -139,7 +157,7 @@ export function createAcknowledgmentDelivery({ state, send }: { state: Acknowled
           : retryAfterMs;
         const rateLimit = retryAfterMs === null ? {} : { retryAfterMs };
         const retryAt = Date.now() + retryDelay;
-        if (retryAt - firstAttemptAt > ACK_RETRY.WINDOW_MS) {
+        if (pastRetryWindow(firstAttemptAt, retryAt)) {
           outcome(id, ACK_OUTCOMES.UNKNOWN, { ...retry, ...rateLimit, ...expired(retryAfterMs !== null) });
           return;
         }
