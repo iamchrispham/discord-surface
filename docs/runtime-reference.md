@@ -857,8 +857,10 @@ A message row the store cannot read does not stop the Gateway from starting. Suc
 example, a column holding the wrong type, attachments that are not a JSON array, or no id.
 Startup and every later recovery pass set it aside and recover the other messages, including
 later messages for the same session. The set-aside message is never dispatched, retried or
-answered, and a `dispatching` one stays `dispatching` instead of becoming `uncertain`. An
-acknowledgment reaction still owed for it is recorded stale and is not sent. `status` lists it
+answered. A `dispatching` one stays `dispatching` instead of becoming `uncertain`, and a
+`replying` one stays `replying` with its stored error and reply parts instead of becoming
+`reply_unknown`. An acknowledgment reaction still owed for it is recorded stale and is not sent.
+`status` lists it
 under `window.unreadable` with its message id and the decoder's error while it is unresolved or
 owes a failure notice, and `status --all` always does. The adapter writes no such row, so one comes
 from a hand edit or a damaged database. To put the message back into recovery, stop the Gateway,
@@ -875,9 +877,39 @@ sqlite3 "$HOME/.config/discord-surface/surface.sqlite" \
   "UPDATE messages SET error=NULL WHERE discord_id='DISCORD_MESSAGE_ID'"
 ```
 
-The next start recovers it like any other message in its state. A row with no id is listed with a
-`null` message id. Find it with `SELECT rowid, state FROM messages WHERE discord_id IS NULL`. A row
-left unrepaired holds no other message back, but its sender gets no reply, so tell them.
+The next start recovers it like any other message in its state.
+
+A row with no id is listed with a `null` message id, and it is repaired by giving it back the
+Discord message id it lost. With the Gateway stopped and the database backed up as above, list
+these rows with what identifies each message:
+
+```sh
+sqlite3 "$HOME/.config/discord-surface/surface.sqlite" \
+  "SELECT rowid, state, channel_id, author_id, created_at, content FROM messages WHERE discord_id IS NULL"
+```
+
+Find the message in that channel and copy its id, the last number in its message link. Then give
+the row that id, naming the row by the `rowid` the list printed:
+
+```sh
+sqlite3 "$HOME/.config/discord-surface/surface.sqlite" \
+  "UPDATE messages SET discord_id='DISCORD_MESSAGE_ID' WHERE rowid=ROWID AND discord_id IS NULL"
+```
+
+If the message cannot be found, or the update fails with `UNIQUE constraint failed:
+messages.discord_id` because another row already holds that id, nothing can deliver or answer
+this row. Delete it instead:
+
+```sh
+sqlite3 "$HOME/.config/discord-surface/surface.sqlite" \
+  "DELETE FROM messages WHERE rowid=ROWID AND discord_id IS NULL"
+```
+
+A row left unrepaired holds no other message back, but its sender gets no reply, so tell them.
+While it is in an active state (`accepted`, `dispatching`, `uncertain`, `submitted`,
+`reply_ready`, `replying`, `reply_failed` or `reply_unknown`), it still counts as unresolved work on
+its channel, whether or not it has an id, so `rebind`, `unbind` and `handoff` of that channel are
+refused. Once repaired, it holds them only as long as any other message in its state would.
 
 `status` reports pending custody and labels live permission, native approval, quota, billing,
 and connection gates. Simulated tests do not prove those live gates. Completion evidence and
