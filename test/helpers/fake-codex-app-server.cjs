@@ -43,6 +43,10 @@ function handle(request) {
   if (request.method === 'initialize') {
     if (mode === 'hang-before-init') return;
     if (mode === 'init-error') return reply({ id: request.id, error: { code: -32600, message: 'initialize refused' } });
+    if (mode === 'oversized-before-init') return process.stdout.write('x'.repeat(1024 * 1024 + 1));
+    if (mode === 'foreign-error-replies') {
+      for (const id of [99, '1', 2]) reply({ id, error: { code: -32600, message: `error for id ${id}` } });
+    }
     reply({ method: 'configWarning', params: { summary: 'noise before the reply' } });
     reply({ id: request.id, method: 'item/tool/requestUserInput', params: {} });
     reply({ id: 2, result: { queuedSubmission: { id: 'unrequested' } } });
@@ -53,6 +57,8 @@ function handle(request) {
   if (mode === 'close-after-request') process.exit(0);
   if (mode === 'hang-after-request') return;
   if (mode === 'stdout-close-after-request') return process.stdout.end();
+  if (mode === 'foreign-error-replies') reply({ id: 99, error: { code: -32600, message: 'error for id 99' } });
+  if (mode === 'late-init-error') reply({ id: 1, error: { code: -32600, message: 'late initialize error' } });
   const error = /^error(-?\d+)$/.exec(mode);
   if (error) {
     const message = Number(error[1]) === -32603

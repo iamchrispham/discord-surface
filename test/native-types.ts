@@ -33,6 +33,7 @@ const state: NativeState = {
   claimDispatch: () => ({ claimed: true, message }),
   markSubmitted: () => message,
   markNotSubmitted: () => message,
+  markDispatchFailed: () => message,
   markUncertain: () => message,
   markObservationUnavailable: () => message,
   recordNativeReply: () => ({ duplicate: false, message }),

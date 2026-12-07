@@ -188,6 +188,7 @@ export async function dispatchAndObserve(
   providers: Partial<Record<NativeProviderName, NativeProvider>>,
   options: ObserveCodexOptions & {
     stopSignal?: AbortSignal;
+    stopping?: () => boolean;
     dispatch?: (message: NativeMessage, provider: NativeProvider, options: DispatchOptions) => Promise<DispatchOutcome>;
     onDispatchOutcome?: (outcome: unknown) => void;
     onNativeUnavailable?: (message: NativeMessage, error: unknown, outcome: DispatchOutcome) => void;
@@ -245,7 +246,11 @@ export async function dispatchAndObserve(
   }
   if (outcome.status === DISPATCH_STATUSES.NOT_SUBMITTED) {
     try { options.onNativeUnavailable?.(message, outcome.error, outcome); } catch {}
-    const marked = state.markNotSubmitted(message.id, outcome.error);
+    // Only the provider's own dispatch can refuse: a hold or a stand-in outcome leaves the message for a later attempt.
+    // A stopping Gateway sends no notice, so a refusal then leaves the message for the next start to try.
+    const marked = attempted && outcome.refused === true && options.stopping?.() !== true
+      ? state.markDispatchFailed(message.id, outcome.error)
+      : state.markNotSubmitted(message.id, outcome.error);
     return reportOutcome({
       status: DISPATCH_STATUSES.NOT_SUBMITTED,
       message: marked,

@@ -61,7 +61,7 @@ function createOwnerAdmission({ state, compareDiscordIds }) {
 
   function ownerMessageIsTerminal(message) {
     return Boolean(message && [MESSAGE_STATES.REPLY_READY, MESSAGE_STATES.REPLIED, MESSAGE_STATES.REPLY_FAILED, MESSAGE_STATES.REPLY_UNKNOWN,
-      MESSAGE_STATES.AGENT_HANDLED_WITHOUT_POST, MESSAGE_STATES.REJECTED].includes(message.state));
+      MESSAGE_STATES.AGENT_HANDLED_WITHOUT_POST, MESSAGE_STATES.REJECTED, MESSAGE_STATES.DISPATCH_FAILED].includes(message.state));
   }
 
   function ownerCanAdvance(messageId) {

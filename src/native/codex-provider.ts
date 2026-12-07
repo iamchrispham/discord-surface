@@ -57,13 +57,14 @@ export class CodexProvider implements NativeProvider {
   }
 
   async dispatch(message: NativeMessage, { onCursor, stopSignal }: DispatchOptions = {}): Promise<DispatchOutcome> {
+    // These checks fail the same way on every try, so they are refusals.
     try { validateNativeId(message.nativeId); } catch (error) {
-      return { status: DISPATCH_STATUSES.NOT_SUBMITTED, error: asNativeError(error) };
+      return { status: DISPATCH_STATUSES.NOT_SUBMITTED, error: asNativeError(error), refused: true };
     }
     const root = message.sessionRoot || this.root;
     let codexHome;
     try { codexHome = codexHomeForSessionRoot(root); } catch (error) {
-      return { status: DISPATCH_STATUSES.NOT_SUBMITTED, error: asNativeError(error) };
+      return { status: DISPATCH_STATUSES.NOT_SUBMITTED, error: asNativeError(error), refused: true };
     }
     const cursor = readInitialCursor(message.nativeId, root);
     onCursor?.(cursor);

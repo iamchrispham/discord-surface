@@ -161,6 +161,10 @@ function createMessageDispatchHandlers({
     return this.transition(messageId, MESSAGE_STATES.DISPATCHING, MESSAGE_STATES.ACCEPTED, 'dispatch-not-submitted', error);
   },
 
+  markDispatchFailed(messageId, error) {
+    return this.transition(messageId, MESSAGE_STATES.DISPATCHING, MESSAGE_STATES.DISPATCH_FAILED, 'dispatch-failed', error);
+  },
+
   transition(messageId, expected, next, kind, error) {
     return this.transaction(() => {
       const message = this.getMessage(messageId);
@@ -172,7 +176,13 @@ function createMessageDispatchHandlers({
         transitionNext = MESSAGE_STATES.UNCERTAIN;
         transitionKind = 'dispatch-uncertain-after-forward-claim';
       }
-      if ([MESSAGE_STATES.ACCEPTED, MESSAGE_STATES.UNCERTAIN].includes(transitionNext) && this.hasNativeAcknowledgment(message)) {
+      // Every write of `uncertain` leaves a `dispatch-uncertain*` receipt: such an attempt may have queued the message.
+      if (transitionNext === MESSAGE_STATES.DISPATCH_FAILED && (this.hasCourierForwardClaim(messageId) ||
+        this.db.prepare("SELECT 1 FROM receipts WHERE discord_id=? AND kind LIKE 'dispatch-uncertain%' LIMIT 1").get(messageId))) {
+        transitionNext = MESSAGE_STATES.UNCERTAIN;
+        transitionKind = 'dispatch-refused-after-uncertain';
+      }
+      if ([MESSAGE_STATES.ACCEPTED, MESSAGE_STATES.UNCERTAIN, MESSAGE_STATES.DISPATCH_FAILED].includes(transitionNext) && this.hasNativeAcknowledgment(message)) {
         this.db.prepare('UPDATE messages SET state=?, error=NULL, updated_at=? WHERE discord_id=? AND state=?')
           .run(MESSAGE_STATES.SUBMITTED, now(), messageId, expected);
         this.receipt(messageId, 'dispatch-already-acknowledged', { generation: message.generation });
