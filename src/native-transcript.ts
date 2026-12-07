@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { recoveryKind } from './discord/recovery-fetch';
 
 const { validateNativeId } = require('../src/state') as {
   validateNativeId: (value: unknown) => unknown;
@@ -217,7 +218,7 @@ export async function* walkAsync(dir: string, depth = 0, rawOptions: RawValidati
       await new Promise<void>(resolve => setImmediate(resolve));
     }
   } catch (error) {
-    if ((error as { recoveryKind?: RecoveryKind })?.recoveryKind) throw error;
+    if (recoveryKind(error)) throw error;
     return;
   } finally {
     if (handle) await closeDirectoryWithDeadline(handle, scan);
@@ -283,7 +284,7 @@ export async function readCodexSessionIdentityAsync(
       });
       if (matches.length > 1) return { ambiguous: true, files: matches.map(match => match.file) };
     } catch (error) {
-      if ((error as { recoveryKind?: RecoveryKind })?.recoveryKind) throw error;
+      if (recoveryKind(error)) throw error;
       fileFailures += 1;
     } finally {
       options.signal?.removeEventListener('abort', relayAbort);
@@ -444,10 +445,10 @@ export async function validateCodexSessionIdentityAsync(
   try {
     identity = await readCodexSessionIdentityAsync(nativeId, root, options);
   } catch (error) {
-    const recoveryKind = (error as { recoveryKind?: RecoveryKind })?.recoveryKind;
-    if (recoveryKind === CODEX_VALIDATION_KINDS.STOPPED || recoveryKind === CODEX_VALIDATION_KINDS.DEADLINE) {
+    const kind = recoveryKind(error);
+    if (kind === CODEX_VALIDATION_KINDS.STOPPED || kind === CODEX_VALIDATION_KINDS.DEADLINE) {
       const unavailable = new Error('Codex transcript identity is unavailable', { cause: error }) as Error & { recoveryKind: RecoveryKind };
-      unavailable.recoveryKind = recoveryKind;
+      unavailable.recoveryKind = kind;
       throw unavailable;
     }
     throw error;

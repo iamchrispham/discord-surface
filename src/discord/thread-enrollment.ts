@@ -6,6 +6,7 @@ import {
   isPreAdoptionRetryableThread,
   isRetryableIntakeBoundary,
   recoveryFetch,
+  recoveryKind,
   refusesUnqualifiedBaseline,
   retryPendingBoundaryDetail
 } from './recovery-fetch';
@@ -311,8 +312,8 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
   } catch (error) {
     if (!current()) return false;
     if (!checkpointOnly) {
-      const recoveryKind = (error as { recoveryKind?: string })?.recoveryKind;
-      const deadlineReached = recoveryKind === CODEX_VALIDATION_KINDS.DEADLINE;
+      const kind = recoveryKind(error);
+      const deadlineReached = kind === CODEX_VALIDATION_KINDS.DEADLINE;
       if (deadlineReached && !recoveryAttempted) {
         if (!retryableHold) {
           const pending = boundary(THREAD_STATES.PENDING, 'Thread history recovery pending before first fetch', null);
@@ -323,7 +324,7 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
         }
         return false;
       }
-      if (recoveryKind === 'stale') {
+      if (kind === 'stale') {
         const currentEnrollment = gateway.state.getThreadEnrollment(enrollment.threadId);
         const retryable = currentEnrollment?.active && (
           isRetryableThreadBoundary(currentEnrollment) ||

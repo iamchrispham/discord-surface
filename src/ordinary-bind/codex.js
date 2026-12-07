@@ -1,6 +1,7 @@
 const path = require('node:path');
 const { READINESS } = require('../state');
 const { requireInstalled, readSecret } = require('../discord');
+const { caughtError, recoveryKind } = require('../discord/recovery-fetch');
 const { createHandoffFence, deleteHandoffFence } = require('../discord/handoff-fence');
 const { readAdoptionCutoff } = require('../discord/history-access');
 const {
@@ -92,9 +93,9 @@ async function ordinaryBind(args, dependencies = {}) {
           throw new Error('Codex transcript workspace is unavailable');
         }
       } catch (caught) {
-        if (caught?.recoveryKind === CODEX_VALIDATION_KINDS.UNSUPPORTED_ROOT) throw caught;
-        error = caught;
-        if (!invocation.workspace) throw new Error(`Codex transcript workspace is required: ${caught.message}`);
+        if (recoveryKind(caught) === CODEX_VALIDATION_KINDS.UNSUPPORTED_ROOT) throw caught;
+        error = caughtError(caught);
+        if (!invocation.workspace) throw new Error(`Codex transcript workspace is required: ${error.message}`);
       }
       if (detail && invocation.workspace && path.resolve(detail.workspace) !== invocation.workspace) {
         throw new Error('Codex transcript workspace does not match the supplied workspace');

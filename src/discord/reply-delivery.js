@@ -1,3 +1,5 @@
+const { caughtError } = require('./recovery-fetch');
+
 function createReplyDelivery({ state, sendReply, prepareReply, ACK_WAITING, MESSAGE_STATES, classifyReplyError, onUnrecordedReply }) {
   async function deliverReply(message, result, signal) {
     if (result.message?.state !== 'reply_ready') return result;
@@ -7,14 +9,14 @@ function createReplyDelivery({ state, sendReply, prepareReply, ACK_WAITING, MESS
         const prepared = preparation ? await preparation : preparation;
         if (prepared === ACK_WAITING) return { ...result, message: state.getMessage(result.message.id) };
       }
-      catch (error) { return { ...result, message: state.getMessage(result.message.id), error }; }
+      catch (error) { return { ...result, message: state.getMessage(result.message.id), error: caughtError(error) }; }
       if (signal?.aborted) return { ...result, message: state.getMessage(result.message.id) };
     }
     let ready;
     try {
       ready = state.beginReply(result.message.id);
     } catch (error) {
-      return { ...result, message: state.getMessage(result.message.id), error };
+      return { ...result, message: state.getMessage(result.message.id), error: caughtError(error) };
     }
     if (ready.sent) return { ...result, message: ready.message };
     try {
@@ -53,8 +55,9 @@ function createReplyDelivery({ state, sendReply, prepareReply, ACK_WAITING, MESS
           });
         }
         if (saved.state === 'replied') return { ...result, message: saved };
-      } catch (error) {
-        const unknown = classifyReplyError(error) === 'unknown';
+      } catch (caught) {
+        const unknown = classifyReplyError(caught) === 'unknown';
+        const error = caughtError(caught);
         return { ...result, message: state.markReplyFailure(ready.message.id, error, unknown, part.index), error };
       }
     }

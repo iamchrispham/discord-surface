@@ -14,12 +14,12 @@ const { fixture: courierFixture, humanMessage } = require('./courier-route-fixtu
 const { beginPredecessor, retireByUncertainReconciliation } = require('./helpers/watcher-retired-recovery.cjs');
 const { DiscordGateway, classifyReplyError } = require('../src/discord');
 const { createOwnerAdmission } = require('../src/discord/owner-admission');
-const { dispatchAndObserve } = require('../src/native');
+const { ClaudeProvider, dispatchAndObserve } = require('../src/native');
 const { MESSAGE_STATES, READINESS } = require('../src/state');
 const { ACK, createAcknowledgmentDelivery, recordNativeAcknowledgment } = require('../src/acknowledgment');
 const { fetchDiscordChannel, sendDiscordMessage } = require('../src/discord/http-transport');
 const { createReplyDelivery } = require('../src/discord/reply-delivery');
-const { createTransportReceiptDelivery } = require('../src/discord/transport-receipts');
+const { classifyTransportReceiptError, createTransportReceiptDelivery } = require('../src/discord/transport-receipts');
 const {
   RECOVERY_DNS_MARKER_PREFIX,
   caughtError,
@@ -493,11 +493,114 @@ test('a reply send rejected with a value whose read throws records the reply as 
     assert.equal(typeof f.state.getMessage('101').error, 'string');
   }));
 
+const REPLY_DELIVERY_SITES = [
+  { label: 'a reply preparation', setup: (_f, value) => ({ prepareReply: () => { throw value; } }) },
+  { label: 'a reply claim', setup: (f, value) => { f.state.beginReply = () => { throw value; }; return {}; } },
+  { label: 'a reply send', setup: (_f, value) => ({ sendReply: async () => { throw value; } }), stored: true }
+];
+
+for (const { label, setup, stored } of REPLY_DELIVERY_SITES) {
+  test(`${label} that throws any value gives the reply delivery an Error`, { timeout: 15_000 }, t =>
+    eachValue(t, NON_ERRORS, async (subtest, value) => {
+      const f = threadFixture(subtest);
+      const ready = await parentReplyReady(f, '101');
+      const deliverReply = createReplyDelivery({ state: f.state, sendReply: async () => assert.fail('must not send'), MESSAGE_STATES,
+        classifyReplyError, ...setup(f, value) });
+      const result = await deliverReply(ready, { status: ready.state, message: ready });
+      assert.ok(result.error instanceof Error);
+      assert.equal(result.error.cause, value);
+      if (stored) assert.equal(f.state.getMessage('101').error, result.error.message);
+    }));
+}
+
+test('a native provider that throws any value records the message as not submitted', { timeout: 15_000 }, t =>
+  eachValue(t, [...NON_ERRORS, { label: 'an object with no prototype that wrote', status: MESSAGE_STATES.UNCERTAIN,
+    make: () => Object.assign(Object.create(null), { wrote: true }) }], async (subtest, value, { status }) => {
+    const state = acceptNativeMessage(subtest);
+    const provider = new ClaudeProvider({ post: async () => { throw value; } });
+    const result = await dispatchAndObserve(state, '101', { codex: provider }, {
+      dispatch: message => provider.dispatch({ ...message, endpoint: 'native.sock' })
+    });
+    assert.equal(result.status, status || 'not_submitted');
+    assertRecordedFailure(state, result, value, status || MESSAGE_STATES.ACCEPTED);
+  }));
+
+test('a thrown number and a thrown empty string are stored with text that says what was thrown', { timeout: 15_000 }, t =>
+  eachValue(t, [
+    { label: 'a number', make: () => 42, text: /\b42\b/ },
+    { label: 'an empty string', make: () => '', text: /empty string/ }
+  ], async (subtest, value, { text }) => {
+    assert.match(classifyRecoveryFailure(value).detail, text);
+    const state = acceptNativeMessage(subtest);
+    await dispatchAndObserve(state, '101', { codex: { async dispatch() { throw value; } } });
+    assert.match(state.getMessage('101').error, text);
+  }));
+
+function enrollLaterThread(f, threadId) {
+  const binding = f.state.getBinding('1000');
+  f.state.enrollThread({ threadId, parentChannelId: '1000', guildId: 'guild', adoptionCutoff: '100' }, binding);
+  f.state.setThreadBaseline(threadId, '100', binding);
+  f.state.markThreadBoundary(threadId, 'ready');
+  f.channels.set(threadId, { ...f.channels.get('2000'), id: threadId });
+  f.history.set(threadId, []);
+}
+
+test('a thread history lookup rejected with a value whose recoveryKind read throws ends the pass as an Error does', { timeout: 15_000 }, t =>
+  eachValue(t, [{ label: 'an Error', make: () => new Error('history refused') }, ...unreadable('recoveryKind')], async (subtest, value) => {
+    const f = intakeFixture(subtest);
+    enrollLaterThread(f, '3000');
+    f.fail({ kind: 'history', id: '2000', error: value });
+    const result = await f.recover();
+    assert.deepEqual({ ready: result.ready, error: result.error }, { ready: false, error: undefined });
+    assert.equal(f.boundary('2000').state, 'unavailable');
+    assert.equal(typeof f.boundary('2000').detail, 'string');
+    assert.ok(f.calls.some(call => call.kind === 'history' && call.id === '3000'));
+  }));
+
+class UnreadableMessageError extends Error {
+  get message() { throw new Error('message getter refused'); }
+}
+
+const throwingAt = (value, key) => Object.defineProperty(value, key, { get() { throw new Error(`${key} getter refused`); } });
+
+test('caughtError gives an Error whose message is not readable text a message that is, and keeps it as the cause', () => {
+  for (const value of [new UnreadableMessageError(), Object.assign(new Error('refused'), { message: 42 })]) {
+    const converted = caughtError(value);
+    assert.equal(typeof converted.message, 'string');
+    assert.equal(converted.cause, value);
+  }
+});
+
+test('a transport receipt send rejected with an Error whose message getter throws is recorded', async t => {
+  const state = acceptedMessage(t);
+  const delivery = createTransportReceiptDelivery({ state, sendTransportReceipt: async () => { throw new UnreadableMessageError(); } });
+  await delivery.issueTransportReceipt({ id: '101', channelId: 'channel-codex' });
+  assert.equal(state.getTransportReceipt('101').outcome.outcome, 'unknown');
+});
+
+test('a recovery failure keeps its deadline kind when its message is not readable text', () => {
+  for (const error of [
+    Object.assign(new UnreadableMessageError(), { recoveryKind: 'deadline' }),
+    Object.assign(new Error('deadline'), { message: 42, recoveryKind: 'deadline' })
+  ]) {
+    const { detail } = classifyRecoveryFailure(error);
+    assert.equal(typeof detail, 'string');
+    assert.equal(isRetryableFetchBoundary(READINESS.UNAVAILABLE, detail), true);
+  }
+});
+
+test('a send failure keeps the answer one field gave when another field read throws', () => {
+  assert.equal(classifyTransportReceiptError(throwingAt({ status: 403 }, 'message')), 'rejected');
+  assert.equal(classifyTransportReceiptError(throwingAt({ outcome: 'sent', code: 429 }, 'status')), 'rate_limited');
+  assert.equal(classifyReplyError(throwingAt({ status: 403 }, 'message')), 'failed');
+});
+
 const SOURCE_ROOT = path.join(__dirname, '..');
-// Limits: a caught value handed to another function, returned or placed in an object is not followed, and a `?.` read is
-// not flagged, which is safe for undefined and null but not for a getter that throws. Only these entries are read, so not
-// src/cli.js or src/state.js.
-const WALKED_SOURCES = ['src/discord.js', 'src/discord', 'src/cli', 'src/state'];
+// Limits: a caught value handed to a function other than a `state` method, put in an array, returned or rethrown is not
+// followed; an `instanceof` test is not flagged, since it throws only for a revoked Proxy or a throwing getPrototypeOf trap;
+// and a `?.` read is not flagged, which is safe for undefined and null but not for a getter that throws. Only these entries
+// are read, so not src/cli.js or src/state.js.
+const WALKED_SOURCES = ['src/native.ts', 'src/native', 'src/discord.js', 'src/discord', 'src/cli', 'src/state'];
 const DIRECT_CONVERSIONS_ALLOWED = {
   // Read only after `error instanceof Error`.
   'src/discord.js: error.message': 1,
@@ -505,6 +608,7 @@ const DIRECT_CONVERSIONS_ALLOWED = {
   'src/discord/outbound-delivery.js: error.visibility': 1,
   'src/discord/outbound-delivery.js: error.targetMessageId': 1,
   // Kept only to be rethrown.
+  'src/state/schema/indexes.js: error': 2,
   'src/cli/claude-listeners.js: revokeError = error': 1,
   'src/cli/command-cleanup.js: cleanupFailure = error': 1,
   'src/discord/decision.ts: failure = error': 1,
@@ -559,6 +663,26 @@ function isLogical(node) {
     ts.SyntaxKind.AmpersandAmpersandToken].includes(node.operatorToken.kind);
 }
 
+const isStateWriter = callee => ts.isPropertyAccessExpression(callee) &&
+  ((ts.isIdentifier(callee.expression) && callee.expression.text === 'state') ||
+    (ts.isPropertyAccessExpression(callee.expression) && callee.expression.name.text === 'state'));
+
+const isNullish = node => node.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(node) && node.text === 'undefined');
+
+// Each of these coerces or walks its operand, which throws for a getter, a Proxy trap or an object with no prototype.
+function isCoercion(user, value) {
+  if (ts.isSpreadElement(user) || ts.isSpreadAssignment(user) || ts.isAwaitExpression(user)) return true;
+  if (ts.isForInStatement(user)) return user.expression === value;
+  if (ts.isCallExpression(user) && ts.isIdentifier(user.expression)) return ['String', 'Number'].includes(user.expression.text);
+  if (!ts.isBinaryExpression(user)) return false;
+  const operator = user.operatorToken.kind;
+  if (operator === ts.SyntaxKind.InKeyword) return user.right === value;
+  if (operator === ts.SyntaxKind.EqualsEqualsToken || operator === ts.SyntaxKind.ExclamationEqualsToken) {
+    return !isNullish(user.left === value ? user.right : user.left);
+  }
+  return operator === ts.SyntaxKind.PlusToken;
+}
+
 // Returns the expression that converts or dereferences the caught value as if it were an Error, or null.
 function directConversion(identifier) {
   let operand = identifier;
@@ -571,9 +695,13 @@ function directConversion(identifier) {
   while (isWrapper(value.parent) || isLogical(value.parent) ||
     (ts.isConditionalExpression(value.parent) && value.parent.condition !== value)) value = value.parent;
   const user = value.parent;
-  if (ts.isCallExpression(user) && ts.isIdentifier(user.expression) && user.expression.text === 'String') return user;
+  if (isCoercion(user, value)) return user;
   if (ts.isTemplateSpan(user) && user.expression === value) return user.parent;
-  if (ts.isBinaryExpression(user) && user.operatorToken.kind === ts.SyntaxKind.PlusToken) return user;
+  if (ts.isCallExpression(user) && user.arguments.includes(value) && isStateWriter(user.expression)) return user;
+  // `cause` is the one field that keeps the raw value, beside the Error made from it.
+  if ((ts.isPropertyAssignment(user) && user.initializer === value) || ts.isShorthandPropertyAssignment(user)) {
+    return user.name.getText() === 'cause' ? null : user;
+  }
   // An alias or a destructuring copy hides every later read of the value from this walk.
   if (ts.isVariableDeclaration(user) && user.initializer === value) return user;
   if (ts.isBinaryExpression(user) && user.operatorToken.kind === ts.SyntaxKind.EqualsToken && user.right === value) return user;
@@ -631,7 +759,12 @@ test('the caught-value inventory flags each direct conversion of a caught value'
     'try { a(); } catch ({ message }) { log(message); }',
     'p.catch(({ code }) => log(code));',
     'try { a(); } catch (e) { const { message } = e; const failure = e; log(failure.message); }',
-    'let saved; try { a(); } catch (e) { saved = e; }'
+    'let saved; try { a(); } catch (e) { saved = e; }',
+    'try { a(); } catch (e) { state.markFailed(id, e); this.state.markUnknown(id, caughtError(e)); return { status, error: e }; }',
+    'p.catch(error => ({ status, error }));',
+    'try { a(); } catch (e) { throw new Error(caughtError(e).message, { cause: e }); }',
+    "try { a(); } catch (e) { if ('code' in e || e == 'x' || e != null) log(Number(e)); }",
+    'async function f() { try { a(); } catch (e) { log({ ...e }, [...e], await e); for (const k in e) log(k); } }'
   ].join('\n');
   assert.deepEqual(countBy(directConversions('probe.js', probe)), countBy([
     'probe.js: e.message',
@@ -643,7 +776,17 @@ test('the caught-value inventory flags each direct conversion of a caught value'
     'probe.js: { code }',
     'probe.js: { message } = e',
     'probe.js: failure = e',
-    'probe.js: saved = e'
+    'probe.js: saved = e',
+    'probe.js: state.markFailed(id, e)',
+    'probe.js: error: e',
+    'probe.js: error',
+    "probe.js: 'code' in e",
+    "probe.js: e == 'x'",
+    'probe.js: Number(e)',
+    'probe.js: ...e',
+    'probe.js: ...e',
+    'probe.js: await e',
+    'probe.js: for (const k in e) log(k);'
   ]));
 });
 
