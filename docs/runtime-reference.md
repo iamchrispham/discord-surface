@@ -888,12 +888,14 @@ sqlite3 "$HOME/.config/discord-surface/surface.sqlite" \
   "SELECT rowid, state, channel_id, author_id, created_at, content FROM messages WHERE discord_id IS NULL"
 ```
 
-Find the message in that channel and copy its id, the last number in its message link. Then give
-the row that id, naming the row by the `rowid` the list printed:
+Each line of the list starts with the row's `rowid`. Find the message in that channel and copy its
+id, the last number in its message link. Then give the row that id. In this command and the next,
+replace `<rowid from the list above>` with that number. Left in, it fails the command and changes
+nothing.
 
 ```sh
 sqlite3 "$HOME/.config/discord-surface/surface.sqlite" \
-  "UPDATE messages SET discord_id='DISCORD_MESSAGE_ID' WHERE rowid=ROWID AND discord_id IS NULL"
+  "UPDATE messages SET discord_id='DISCORD_MESSAGE_ID' WHERE rowid=<rowid from the list above> AND discord_id IS NULL"
 ```
 
 If the message cannot be found, or the update fails with `UNIQUE constraint failed:
@@ -902,7 +904,7 @@ this row. Delete it instead:
 
 ```sh
 sqlite3 "$HOME/.config/discord-surface/surface.sqlite" \
-  "DELETE FROM messages WHERE rowid=ROWID AND discord_id IS NULL"
+  "DELETE FROM messages WHERE rowid=<rowid from the list above> AND discord_id IS NULL"
 ```
 
 A row left unrepaired holds no other message back, but its sender gets no reply, so tell them.
