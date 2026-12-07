@@ -622,3 +622,107 @@ test('simulated: ACK watcher keeps a concurrent receipt append after its snapsho
     state.close();
   }
 });
+
+test('simulated: a started Gateway sends the 👀 through its acknowledgment watcher', { timeout: 15000 }, async () => {
+  const { dir, state } = fixture();
+  state.bind({ channelId: 'channel-codex', guildId: 'guild-1', provider: 'codex', nativeId: CODEX_ID, workspace: dir }, { intakeCutoff: '100' });
+  state.setBindingReadiness('channel-codex', 'ready');
+  state.acceptDiscordMessage({ id: '151', guildId: 'guild-1', channelId: 'channel-codex', authorId: 'operator-1', isBot: false, content: 'x' });
+  state.claimDispatch('151');
+  recordNativeAcknowledgment(state, { provider: 'codex', messageId: '151', nativeId: CODEX_ID, generation: 1 });
+  const secretFile = path.join(dir, 'discord.secret');
+  fs.writeFileSync(secretFile, 'DISCORD_TOKEN=fixture-token\n', { mode: 0o600 });
+  const reactions = [];
+  const channel = {
+    id: 'channel-codex',
+    guildId: 'guild-1',
+    permissionsFor: () => historyPermissions(),
+    messages: { fetch: async id => ({ react: async reaction => { reactions.push([id, reaction]); } }) },
+    send: async () => ({ id: 'reply-151' })
+  };
+  const gateway = new DiscordGateway({
+    state,
+    client: { user: { id: 'bot-1' }, on() {}, off() {}, async login() {}, channels: { fetch: async () => channel }, async destroy() {} },
+    providers: { codex: { async dispatch() { return { status: 'submitted' }; }, async observe() { return { text: 'answer' }; } } }
+  });
+  gateway.recoverTransport = async () => {
+    gateway.ready = true;
+    return { ready: true, state: 'ready' };
+  };
+  try {
+    await gateway.start(secretFile);
+    await waitForCondition(() => reactions.length > 0, 10000);
+    assert.deepEqual(reactions, [['151', '👀']]);
+    await waitForCondition(() => reactionOutcome(state, '151')?.outcome === 'sent', 10000);
+  } finally {
+    await gateway.stop();
+    state.close();
+  }
+});
+
+function seedRetryRow(state, id, detail) {
+  state.acceptDiscordMessage({ id, guildId: 'guild-1', channelId: 'channel-codex', authorId: 'operator-1', isBot: false, content: id });
+  state.claimDispatch(id);
+  recordNativeAcknowledgment(state, { provider: 'codex', messageId: id, nativeId: CODEX_ID, generation: 1 });
+  state.receipt(id, ACK.OUTCOME, { outcome: 'unknown', attempt: 1, ...detail });
+}
+
+test('simulated: an ACK retry row with no first attempt time is given up when its retry is over 60 seconds away', async () => {
+  const state = acknowledgedFixture([]);
+  const now = Date.now();
+  seedRetryRow(state, '161', { status: 429, retryAfterMs: 70 * 60000, retryAt: now + 70 * 60000 });
+  seedRetryRow(state, '162', { status: 503, retryAt: now + 30000 });
+  const sent = [];
+  const watcher = watchAcknowledgments({
+    state,
+    send: async message => { sent.push(message.id); },
+    watchFactory: () => ({ on() {}, close() {} })
+  });
+  try {
+    await watcher.drain();
+    const far = reactionOutcome(state, '161');
+    assert.equal(far.terminal, true);
+    assert.match(far.reason, /rate limit/);
+    assert.equal('retryAt' in far, false);
+    assert.equal(isAcknowledgmentPending(state, '161', now + 70 * 60000), false);
+    const near = reactionOutcome(state, '162');
+    assert.equal(near.terminal, undefined);
+    assert.equal(near.retryAt, now + 30000);
+    assert.deepEqual(sent, []);
+  } finally {
+    await watcher.stop();
+    state.close();
+  }
+});
+
+test('simulated: the ACK watcher never arms a timer past the 2^31-1 ms setTimeout limit', async () => {
+  const state = acknowledgedFixture([]);
+  const now = Date.now();
+  seedRetryRow(state, '171', { status: 429, firstAttemptAt: now, retryAt: now + 2 ** 32 });
+  const realSetTimeout = global.setTimeout;
+  const realClearTimeout = global.clearTimeout;
+  const timers = [];
+  let watcher;
+  global.setTimeout = (fn, delay = 0) => {
+    const timer = { fn, delay, active: true };
+    timers.push(timer);
+    return timer;
+  };
+  global.clearTimeout = timer => {
+    if (timer) timer.active = false;
+  };
+  try {
+    watcher = watchAcknowledgments({ state, send: async () => {}, watchFactory: () => ({ on() {}, close() {} }) });
+    const first = timers.find(timer => timer.active);
+    first.active = false;
+    first.fn();
+    for (let turn = 0; turn < 50 && !timers.some(timer => timer.active); turn += 1) await new Promise(resolve => setImmediate(resolve));
+    const armed = timers.filter(timer => timer.active).map(timer => timer.delay);
+    assert.deepEqual(armed, [2 ** 31 - 1]);
+  } finally {
+    await watcher?.stop();
+    global.setTimeout = realSetTimeout;
+    global.clearTimeout = realClearTimeout;
+    state.close();
+  }
+});

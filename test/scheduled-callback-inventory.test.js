@@ -16,7 +16,6 @@ const TIMER_MODULES = new Set(['timers', 'node:timers', 'timers/promises', 'node
 // Callbacks scheduled outside the owner, each unable to reach a synchronous database call.
 // A new scheduling call goes through src/scheduled-callback.js, or adds a row here saying why it cannot.
 const UNGUARDED = {
-  'src/acknowledgment/delivery.ts': [1, 'backoff sleep only resolves'],
   'src/acknowledgment/watch.ts': [4, 'timer calls the async drain, retry calls arm() which catches, the watch callback only schedules'],
   'src/agent-attachment.ts': [1, 'fetch deadline only aborts'],
   'src/claude/socket-ownership.ts': [1, 'socket probe deadline only rejects'],
@@ -109,7 +108,6 @@ const GUARD = 'guardListener';
 // Seen: the REGISTRARS methods, addAbortListener and `.on<event> =`. Not seen (issue 394): a callback passed to
 // http.createServer, socket.setTimeout or emitter.on.call.
 const UNGUARDED_LISTENERS = {
-  'src/acknowledgment/delivery.ts': [['abort:finish'], 'backoff sleep only resolves'],
   'src/acknowledgment/watch.ts': [['error:inline'], 'logs and re-arms the watch'],
   'src/agent-attachment.ts': [['abort:onAbort', 'abort:onAbort', 'abort:relayAbort'], 'only reject or abort the fetch'],
   'src/claude-channel.ts': [['=onclose:handleTransportClose', '=onerror:handleTransportClose', 'data:inline', 'end:inline', 'error:reject', 'error:reject'],

@@ -16,6 +16,7 @@ import {
   isRecord,
   latestAcknowledgmentOutcome,
   property,
+  retryableUnknown,
   unknownAcknowledgmentAttempts
 } from './receipts';
 
@@ -27,6 +28,17 @@ const ACK_EXPIRED = Object.freeze({
 
 function expired(rateLimited: boolean): { terminal: true; reason: string } {
   return { terminal: true, reason: rateLimited ? ACK_EXPIRED.RATE_LIMITED : ACK_EXPIRED.FAILING };
+}
+
+// A retry row with no firstAttemptAt has no window of its own, so a wait longer than one ends it.
+export function expireUnwindowedRetry(state: AcknowledgmentState, messageId: string, detail: unknown, now = Date.now()): boolean {
+  if (!retryableUnknown(detail) || Number.isFinite(detail.firstAttemptAt) || detail.retryAt - now <= ACK_RETRY.WINDOW_MS) return false;
+  state.transaction(() => state.receipt(messageId, ACK.OUTCOME, {
+    outcome: ACK_OUTCOMES.UNKNOWN,
+    attempt: detail.attempt,
+    ...expired('retryAfterMs' in detail)
+  }));
+  return true;
 }
 
 export function acknowledgmentFailureStatus(error: unknown): number | null {
