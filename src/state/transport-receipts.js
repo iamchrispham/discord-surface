@@ -145,7 +145,7 @@ function createTransportReceiptHandlers({
   },
 
   listOwedFailureNotices() {
-    return this.listOwedFailureNoticeIds().map(id => this.getMessage(id));
+    return this.readMessages(this.listOwedFailureNoticeIds());
   },
 
   // One index probe per waiting message, so the read stays flat however many attempts a held message piles up. A held

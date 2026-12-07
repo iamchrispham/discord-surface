@@ -36,9 +36,11 @@ function createMessageRecoveryHandlers({ boardRefreshHandlers, topicPublicationH
       const interactionCallbacks = this.recoverInteractionCallbacksInTransaction(ownerAlive);
       decisionHandlers.recoverCallbackAttemptsAfterRestart(this);
       const courierAttempts = courierRouteHandlers.recoverCourierAttemptsAfterRestart(this, { inTransaction: true });
+      const unreadable = [];
       const dispatching = this.db.prepare('SELECT discord_id FROM messages WHERE state=?').all(MESSAGE_STATES.DISPATCHING);
       for (const row of dispatching) {
-        const message = this.getMessage(row.discord_id);
+        const [message] = this.readMessages([row.discord_id], unreadable);
+        if (!message) continue;
         const courierAttempt = this.getCourierAttempt(row.discord_id);
         const courierRetired = Boolean(courierAttempt &&
           this.hasRetiredCourierAttempt(row.discord_id, courierAttempt.attempt.receiptId));
@@ -88,16 +90,17 @@ function createMessageRecoveryHandlers({ boardRefreshHandlers, topicPublicationH
         this.db.prepare("UPDATE reply_parts SET state='unknown', updated_at=? WHERE discord_id=? AND state='sending'").run(now(), row.discord_id);
         this.receipt(row.discord_id, 'reply-unknown-after-restart', {});
       }
-      const candidates = this.recoveryCandidates();
-      return { dispatching: dispatching.length, replying: replying.length, interactionCallbacks, courierAttempts, candidates: candidates.map(row => row.id) };
+      const candidates = this.recoveryCandidates(null, unreadable);
+      return { dispatching: dispatching.length, replying: replying.length, interactionCallbacks, courierAttempts, candidates: candidates.map(row => row.id),
+        ...(unreadable.length ? { unreadable } : {}) };
     });
   },
-  recoveryCandidates(before = null) {
+  recoveryCandidates(before = null, unreadable = []) {
     const states = [MESSAGE_STATES.ACCEPTED, MESSAGE_STATES.SUBMITTED, MESSAGE_STATES.REPLY_READY];
     const rows = before
       ? this.db.prepare(`SELECT discord_id FROM messages WHERE state IN (?, ?, ?) AND created_at<=? ORDER BY created_at, rowid`).all(...states, before)
       : this.db.prepare(`SELECT discord_id FROM messages WHERE state IN (?, ?, ?) ORDER BY created_at, rowid`).all(...states);
-    return rows.map(row => this.getMessage(row.discord_id));
+    return this.readMessages(rows.map(row => row.discord_id), unreadable);
   },
   reconcileAcceptedNotExecuted({ messageId, nativeId, generation, evidenceScope }) {
     if (typeof evidenceScope !== 'string' || !evidenceScope.trim() || evidenceScope.length > 2048 || evidenceScope.includes('\0')) {

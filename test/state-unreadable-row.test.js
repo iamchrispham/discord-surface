@@ -30,11 +30,21 @@ function ownerName(node) {
   return null;
 }
 
+// A rethrow of the error its catch clause caught adds no error of its own.
+function caughtName(statement) {
+  for (let node = statement.parent; node; node = node.parent) {
+    if (ts.isCatchClause(node)) return node.variableDeclaration?.name.getText() ?? null;
+    if (ts.isFunctionLike(node)) return null;
+  }
+  return null;
+}
+
 function classified(statement) {
   for (let node = statement; node.parent; node = node.parent) {
     if (ts.isTryStatement(node.parent) && node.parent.tryBlock === node && node.parent.catchClause) return true;
   }
   const thrown = statement.expression;
+  if (thrown && ts.isIdentifier(thrown) && thrown.text === caughtName(statement)) return true;
   if (!thrown || !ts.isNewExpression(thrown)) return false;
   const name = ts.isPropertyAccessExpression(thrown.expression) ? thrown.expression.name.text : thrown.expression.getText();
   return name === 'StateCorruptError';

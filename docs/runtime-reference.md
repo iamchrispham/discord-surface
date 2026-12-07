@@ -853,6 +853,32 @@ Do not unbind or rebind the channel until `status` shows the notice's
 `dispatch-failed-notice-outcome` receipt with the outcome `sent`. Once the binding changes, the
 notice can never post and the message stays listed as owed one (#595).
 
+A message row the store cannot read does not stop the Gateway from starting. Such a row has, for
+example, a column holding the wrong type, attachments that are not a JSON array, or no id.
+Startup and every later recovery pass set it aside and recover the other messages, including
+later messages for the same session. The set-aside message is never dispatched, retried or
+answered, and a `dispatching` one stays `dispatching` instead of becoming `uncertain`. An
+acknowledgment reaction still owed for it is recorded stale and is not sent. `status` lists it
+under `window.unreadable` with its message id and the decoder's error while it is unresolved or
+owes a failure notice, and `status --all` always does. The adapter writes no such row, so one comes
+from a hand edit or a damaged database. To put the message back into recovery, stop the Gateway,
+back up the database, and correct what the error names. An error naming a column needs a value of
+the right type there: text in every column except `generation` and `reply_next_part`, which hold
+integers, and a JSON array in `attachments`. An error naming a receipt, such as `watcher notice
+provenance is malformed`, needs that message's receipt corrected instead. For a wrong-typed `error`
+column:
+
+```sh
+node src/cli.js stop --state-dir "$HOME/.config/discord-surface"
+sqlite3 "$HOME/.config/discord-surface/surface.sqlite" ".backup '$HOME/surface-before-repair.sqlite'"
+sqlite3 "$HOME/.config/discord-surface/surface.sqlite" \
+  "UPDATE messages SET error=NULL WHERE discord_id='DISCORD_MESSAGE_ID'"
+```
+
+The next start recovers it like any other message in its state. A row with no id is listed with a
+`null` message id. Find it with `SELECT rowid, state FROM messages WHERE discord_id IS NULL`. A row
+left unrepaired holds no other message back, but its sender gets no reply, so tell them.
+
 `status` reports pending custody and labels live permission, native approval, quota, billing,
 and connection gates. Simulated tests do not prove those live gates. Completion evidence and
 live trials remain conductor-owned.
