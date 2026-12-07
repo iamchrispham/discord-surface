@@ -22,7 +22,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     agentAttachmentTimeoutMs = RECOVERY_LIMITS.timeoutMs, agentBotId = () => null, readyForLiveIntake = null, courierRoute = null,
     onUnrecordedReply = null, onNotSubmitted = null } = options;
   const { issueTransportReceipt, launchTransportReceipt, waitForReceipts } = createTransportReceiptDelivery({ state, sendTransportReceipt, trackReceipt });
-  const { abortNativeWork, courierCustodyRequiresOwnerHold, enqueueOwnerWork, existingNativeWork, hasCurrentNativeAcknowledgment, refreshCourierCustodyBlock, refreshNativeWorkChannel, releaseAcknowledged, releaseHandledWithoutPost, startNativeWork, waitForNativeWork, retryRetiredCourierWork } = createOwnerAdmission({ state, compareDiscordIds });
+  const { abortNativeWork, enqueueOwnerWork, existingNativeWork, hasCurrentNativeAcknowledgment, holdOnReadFailure, refreshCourierCustodyBlock, refreshNativeWorkChannel, releaseAcknowledged, releaseHandledWithoutPost, startNativeWork, waitForNativeWork, retryRetiredCourierWork } = createOwnerAdmission({ state, compareDiscordIds });
   const { serializeIntake, releaseIntake } = createIntakeSerialization({ recoveryKind, recoveryError });
   const deliverReply = createReplyDelivery({ state, sendReply, prepareReply, ACK_WAITING, MESSAGE_STATES, classifyReplyError, onUnrecordedReply });
 
@@ -115,10 +115,9 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     if (outcome?.status !== 'not_submitted') return;
     const held = notSubmittedRow(state, message.id, outcome);
     try {
-      ownerEntry.dispatchBlocked = !hasCurrentNativeAcknowledgment(held);
+      ownerEntry.dispatchBlocked = holdOnReadFailure(ownerEntry, () => !hasCurrentNativeAcknowledgment(held));
     } catch {
-      // Held until the message itself is retried or acknowledged, so a failed read never lets later messages go first.
-      ownerEntry.dispatchBlocked = true;
+      // Already held. The follow-up below queues the timed retry that ends the wait, so the error stops here.
     } finally {
       // A refusal must reach the follow-up even when these reads throw, or the queued timed retry sends it again.
       if (outcome.attempted) {
@@ -270,7 +269,6 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
       const settleNative = () => {
         if (nativeSettled) return;
         nativeSettled = true;
-        refreshDispatchBlock();
         onNativeSettled();
       };
       refreshDispatchBlock();
@@ -283,8 +281,8 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
           ? createCourierPickupDeadline(state, message.id, taskSignal, observeOptions.timeoutMs)
           : null;
         try {
-          if (courierCustodyRequiresOwnerHold(message.id)) {
-            ownerEntry.dispatchBlocked = true;
+          refreshDispatchBlock();
+          if (ownerEntry.dispatchBlocked) {
             return { status: COURIER_OUTCOMES.NOT_SUBMITTED, message: state.getMessage(message.id) };
           }
           result = await dispatchParent(message, ownerEntry, refreshDispatchBlock, {
@@ -422,7 +420,6 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
       const settleNative = () => {
         if (nativeSettled) return;
         nativeSettled = true;
-        refreshDispatchBlock();
         onNativeSettled();
       };
       const work = startNativeWork(message, signal, async (taskSignal, stopSignal) => {

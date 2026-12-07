@@ -701,6 +701,75 @@ test('a timed retry queued after the follow-up read throws stands down once the 
   assert.deepEqual(submittedOrder(h.state), ['200']);
 });
 
+// The `nth` call of `method` about message 200 made from inside `caller` throws, once.
+function throwOnceIn(state, method, caller, nth = 1) {
+  const original = state[method];
+  const thrown = [];
+  let calls = 0;
+  state[method] = function (...args) {
+    const id = typeof args[0] === 'string' ? args[0] : args[0]?.id;
+    if (id !== '200' || !new Error().stack.includes(`at ${caller} (`) || ++calls !== nth) return original.apply(this, args);
+    thrown.push(Date.now());
+    throw new Error(`${method} failed`);
+  };
+  return thrown;
+}
+
+async function heldBehindTimedRetry(t) {
+  const times = [];
+  const h = harness(t, { run: async () => { times.push(Date.now()); return times.length === 1 ? noAnswer() : submitted(); } });
+  await failOnce(h);
+  await noticeSettled(h);
+  h.gateway.consumer.handleMessage(h.live('201')).catch(() => {});
+  await pause(50);
+  assert.equal(times.length, 1);
+  return h;
+}
+
+// The starter's check, then the one just before the dispatch.
+for (const [method, nth] of [['getMessage', 1], ['hasNativeAcknowledgment', 1], ['getMessage', 2]]) {
+  test(`a custody check whose ${method} call ${nth} throws during the held message's timed retry keeps the session's order`, async t => {
+    const h = await heldBehindTimedRetry(t);
+    const thrown = throwOnceIn(h.state, method, 'courierCustodyRequiresOwnerHold', nth);
+    await advanceUntil(t, () => submittedOrder(h.state).length === 2, 'both deliveries');
+    assert.deepEqual(thrown, [START + 1000]);
+    assert.deepEqual(submittedOrder(h.state), ['200', '201']);
+  });
+}
+
+test('a read that throws as the timed retry settles leaves the session to the next message, not to a restart', async t => {
+  const h = await heldBehindTimedRetry(t);
+  const thrown = throwOnceIn(h.state, 'getMessage', 'settleNative');
+  await advanceUntil(t, () => thrown.length === 1, 'the settle read to throw');
+  await h.gateway.consumer.waitForNativeWork();
+  h.gateway.consumer.handleMessage(h.live('202')).catch(() => {});
+  await advanceUntil(t, () => submittedOrder(h.state).length === 3, 'all three deliveries');
+  assert.deepEqual(submittedOrder(h.state), ['200', '201', '202']);
+});
+
+test('a settle read that throws after an attempt with no answer releases the session once reads succeed again', async t => {
+  const times = [];
+  let answer;
+  const h = harness(t, {
+    run: async () => {
+      times.push(Date.now());
+      return times.length === 1 ? new Promise(resolve => { answer = () => resolve(noAnswer()); }) : submitted();
+    }
+  });
+  const first = h.gateway.consumer.handleMessage(h.live('200')).catch(error => error);
+  await until(() => times.length === 1, 'the first attempt');
+  h.gateway.consumer.handleMessage(h.live('201')).catch(() => {});
+  await pause(50);
+  const thrown = throwOnceIn(h.state, 'getMessage', 'finishOwner');
+  answer();
+  await first;
+  await pause(50);
+  assert.equal(thrown.length, 1);
+  assert.equal(times.length, 1);
+  await advanceUntil(t, () => submittedOrder(h.state).length === 2, 'both deliveries');
+  assert.deepEqual(submittedOrder(h.state), ['200', '201']);
+});
+
 test('a parent dispatch resumed after a restart gets the notice and the timer, and the next message follows', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: START });
   const f = courierFixture(t, { includeInitialAgent: false });

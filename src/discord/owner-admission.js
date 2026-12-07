@@ -54,9 +54,20 @@ function createOwnerAdmission({ state, compareDiscordIds }) {
       state.hasRetiredCourierAttempt?.(messageId, attempt.attempt.receiptId));
   }
 
+  // A read deciding the not-submitted hold that throws proves nothing about an acknowledgment, so the session stays
+  // held on this message, and the error fails the run so its retry reads again.
+  function holdOnReadFailure(ownerEntry, read) {
+    try {
+      return read();
+    } catch (error) {
+      ownerEntry.dispatchBlocked = true;
+      throw error;
+    }
+  }
+
   function refreshCourierCustodyBlock(messageId, ownerEntry) {
-    if (ownerEntry.dispatchBlocked || !courierCustodyRequiresOwnerHold(messageId)) return;
-    ownerEntry.dispatchBlocked = true;
+    if (ownerEntry.dispatchBlocked) return;
+    ownerEntry.dispatchBlocked = holdOnReadFailure(ownerEntry, () => courierCustodyRequiresOwnerHold(messageId));
   }
 
   function ownerMessageIsTerminal(message) {
@@ -134,29 +145,23 @@ function createOwnerAdmission({ state, compareDiscordIds }) {
     entry.onAbort = null;
   }
 
+  // The reason the session stays blocked on this entry once its run ends, or false when the run releases it.
+  function settledHold(entry) {
+    if (ownerMessageIsTerminal(state.getMessage(entry.message.id))) return false;
+    refreshCourierCustodyBlock(entry.message.id, entry);
+    if (entry.dispatchBlocked || retiredCourierCustodyHeld(entry.message.id)) return 'not_submitted';
+    return ownerCanAdvance(entry.message.id) && ownerBindingReady(entry.message.id) ? false : null;
+  }
+
   function finishOwner(entry) {
     const queue = ownerQueues.get(entry.ownerKey);
     if (!queue || queue.active !== entry) return;
-    if (ownerMessageIsTerminal(state.getMessage(entry.message.id))) {
-      queue.blockedMessageId = null;
-      queue.blockedReason = null;
-      queue.active = null;
-      pumpOwner(entry.ownerKey);
-      return;
-    }
-    if (entry.dispatchBlocked || retiredCourierCustodyHeld(entry.message.id)) {
+    // A read that throws keeps the not-submitted hold the owner just set, since nothing here can retry it.
+    let hold = 'not_submitted';
+    try { hold = holdOnReadFailure(entry, () => settledHold(entry)); } catch {}
+    if (hold !== false) {
       queue.blockedMessageId = entry.message.id;
-      queue.blockedReason = 'not_submitted';
-      return;
-    }
-    if (!ownerCanAdvance(entry.message.id)) {
-      queue.blockedMessageId = entry.message.id;
-      queue.blockedReason = null;
-      return;
-    }
-    if (!ownerBindingReady(entry.message.id)) {
-      queue.blockedMessageId = entry.message.id;
-      queue.blockedReason = null;
+      queue.blockedReason = hold;
       return;
     }
     queue.blockedMessageId = null;
@@ -430,10 +435,10 @@ function createOwnerAdmission({ state, compareDiscordIds }) {
 
   return {
     abortNativeWork,
-    courierCustodyRequiresOwnerHold,
     enqueueOwnerWork,
     existingNativeWork,
     hasCurrentNativeAcknowledgment,
+    holdOnReadFailure,
     refreshCourierCustodyBlock,
     refreshNativeWorkChannel,
     releaseAcknowledged,
