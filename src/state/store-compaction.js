@@ -134,12 +134,13 @@ async function compactStore({ dbPath, swap = false, gatewayStatus }) {
     assertGatewayStopped(gatewayStatus());
     assertAlone(dbPath);
     const source = new DatabaseSync(dbPath);
+    let identity;
     try {
       // The first read rolls back a hot journal before the copy reads any page.
       source.prepare('SELECT COUNT(*) FROM sqlite_master').get();
+      identity = fileIdentity(dbPath);
       await backup(source, copyPath);
     } finally { source.close(); }
-    const identity = fileIdentity(dbPath);
     const beforeBytes = fs.statSync(dbPath).size;
     const copy = new DatabaseSync(copyPath);
     let removed;

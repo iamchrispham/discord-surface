@@ -8,6 +8,8 @@ const { spawnSync } = require('node:child_process');
 const { DatabaseSync } = require('node:sqlite');
 const { SurfaceState, READINESS } = require('../src/state');
 const { readinessFence } = require('../src/state/agent-completion');
+const { processIdentity } = require('../dist/claude/socket-ownership/lock-owner.js');
+const { compactStore } = require('../src/state/store-compaction');
 
 const CLI = path.resolve(__dirname, '..', 'src', 'cli.js');
 const AFTER_EVERY_CUTOFF = '99999999999999999999';
@@ -183,7 +185,7 @@ test('compact-store refuses, and changes nothing, while the store may be written
 
   await t.test('a live maintenance lock refuses every opener and a second compaction', t => {
     const { stateDir, dbPath, original } = repeatedStore(t);
-    fs.writeFileSync(`${dbPath}.maintenance`, JSON.stringify({ pid: process.pid }));
+    fs.writeFileSync(`${dbPath}.maintenance`, JSON.stringify({ pid: process.pid, start: processIdentity(process.pid) }));
     assert.throws(() => new SurfaceState(dbPath), /store maintenance is running \(pid \d+\)/);
     const status = spawnSync(process.execPath, [CLI, 'status', '--state-dir', stateDir], { encoding: 'utf8', timeout: 60000 });
     assert.equal(status.status, 1);
@@ -193,6 +195,20 @@ test('compact-store refuses, and changes nothing, while the store may be written
     assert.match(refused.stderr, /store maintenance is already running/);
     assert.equal(fs.existsSync(`${dbPath}.maintenance`), true);
     assert.deepEqual(receiptIds(dbPath), original);
+  });
+
+  // An update outside receipts keeps every row count, so only the file identity can notice it.
+  await t.test('a write during the copy refuses the swap and stays in the store', async t => {
+    const { dbPath } = repeatedStore(t);
+    const writer = new DatabaseSync(dbPath);
+    writer.exec('PRAGMA busy_timeout = 5000');
+    const running = compactStore({ dbPath, swap: true, gatewayStatus: () => ({ state: 'stopped' }) });
+    writer.prepare("UPDATE bindings SET updated_at='written during the copy' WHERE channel_id='101'").run();
+    writer.close();
+    await assert.rejects(running, /the store changed during compaction; nothing was replaced/);
+    const store = new DatabaseSync(dbPath, { readOnly: true });
+    t.after(() => store.close());
+    assert.equal(store.prepare("SELECT updated_at FROM bindings WHERE channel_id='101'").get().updated_at, 'written during the copy');
   });
 
   await t.test('the open-file check fails without naming a holder', t => {
@@ -206,14 +222,33 @@ test('compact-store refuses, and changes nothing, while the store may be written
     assert.deepEqual(receiptIds(dbPath), original);
   });
 
-  await t.test('a lock left by a dead process lets openers in and makes compaction ask for its removal', t => {
+  const LEFT_BY_A_GONE_PROCESS = 'ps:Thu Jan  1 00:00:00 1970';
+  const leftLocks = [
+    ['a dead process', () => ({ pid: spawnSync(process.execPath, ['-e', ''], { timeout: 30000 }).pid, start: LEFT_BY_A_GONE_PROCESS })],
+    ['a pid since reused by a live process', () => ({ pid: process.pid, start: LEFT_BY_A_GONE_PROCESS })],
+    // Pid 1 is the system's init process, owned by root.
+    ['a pid since reused by another user\'s process', () => ({ pid: 1, start: LEFT_BY_A_GONE_PROCESS })]
+  ];
+  for (const [owner, record] of leftLocks) {
+    await t.test(`a lock left by ${owner} lets openers in and makes compaction ask for its removal`, t => {
+      const { stateDir, dbPath, original } = repeatedStore(t);
+      const lock = record();
+      fs.writeFileSync(`${dbPath}.maintenance`, JSON.stringify(lock));
+      new SurfaceState(dbPath).close();
+      const refused = compact(stateDir, '--swap');
+      assert.equal(refused.status, 1);
+      assert.match(refused.stderr, new RegExp(`maintenance lock left by pid ${lock.pid} remains`));
+      assert.deepEqual(receiptIds(dbPath), original);
+    });
+  }
+
+  await t.test('an empty lock lets openers in and makes compaction name the file to remove', t => {
     const { stateDir, dbPath, original } = repeatedStore(t);
-    const exited = spawnSync(process.execPath, ['-e', ''], { timeout: 30000 });
-    fs.writeFileSync(`${dbPath}.maintenance`, JSON.stringify({ pid: exited.pid }));
+    fs.writeFileSync(`${dbPath}.maintenance`, '');
     new SurfaceState(dbPath).close();
     const refused = compact(stateDir, '--swap');
     assert.equal(refused.status, 1);
-    assert.match(refused.stderr, new RegExp(`maintenance lock left by pid ${exited.pid} remains`));
+    assert.ok(refused.stderr.includes(`an unreadable maintenance lock remains at ${dbPath}.maintenance; remove it`), refused.stderr);
     assert.deepEqual(receiptIds(dbPath), original);
   });
 });

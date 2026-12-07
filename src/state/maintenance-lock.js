@@ -5,58 +5,78 @@ const { spawnSync } = require('node:child_process');
 
 const maintenanceLockPath = dbPath => `${dbPath}.maintenance`;
 
-function processAlive(pid) {
+function processStart(pid) {
+  return require('../../dist/claude/socket-ownership/lock-owner.js').processIdentity(pid);
+}
+
+function processGone(pid) {
   try {
     process.kill(pid, 0);
-    return true;
+    return false;
   } catch (error) {
-    return error?.code === 'EPERM';
+    return error?.code === 'ESRCH';
   }
 }
 
-function readHolder(lockPath) {
-  let text;
-  try { text = fs.readFileSync(lockPath, 'utf8'); }
+// Null when absent. A lock this module publishes is always complete (written, synced, then linked), so a record
+// without a pid and start never belonged to a running holder.
+function readLock(lockPath) {
+  let record = null;
+  try { record = JSON.parse(fs.readFileSync(lockPath, 'utf8')); }
   catch (error) {
     if (error?.code === 'ENOENT') return null;
-    throw error;
   }
-  let pid = null;
-  try { pid = Number(JSON.parse(text).pid); } catch {}
-  return { pid: Number.isSafeInteger(pid) && pid > 0 ? pid : null };
+  const pid = Number(record?.pid);
+  const complete = Number.isSafeInteger(pid) && pid > 0 && typeof record?.start === 'string' && record.start.length > 0;
+  return complete ? { pid, start: record.start } : { pid: null, start: null };
 }
 
-// An unreadable lock counts as held. A holder that died never left the store half swapped: the swap is one rename.
+// A pid whose start cannot be read keeps the lock unless the pid is gone, since a wrong release would admit a writer.
+function holderIsLive(holder) {
+  if (holder?.pid === null || holder?.pid === undefined) return false;
+  const start = processStart(holder.pid);
+  return start === undefined ? !processGone(holder.pid) : start === holder.start;
+}
+
 function liveMaintenanceHolder(dbPath) {
-  const holder = readHolder(maintenanceLockPath(dbPath));
-  if (!holder) return null;
-  return holder.pid === null || processAlive(holder.pid) ? holder : null;
+  const holder = readLock(maintenanceLockPath(dbPath));
+  return holderIsLive(holder) ? holder : null;
 }
 
 function assertNoStoreMaintenance(dbPath) {
   const holder = liveMaintenanceHolder(dbPath);
-  if (holder) throw new Error(`store maintenance is running (pid ${holder.pid ?? 'unknown'}); retry after it finishes`);
+  if (holder) throw new Error(`store maintenance is running (pid ${holder.pid}); retry after it finishes`);
+}
+
+function writeSynced(file, text) {
+  const descriptor = fs.openSync(file, 'w', 0o600);
+  try {
+    fs.writeSync(descriptor, text);
+    fs.fsyncSync(descriptor);
+  } finally { fs.closeSync(descriptor); }
 }
 
 function acquireMaintenanceLock(dbPath) {
   const lockPath = maintenanceLockPath(dbPath);
+  const start = processStart(process.pid);
+  if (!start) throw new Error('cannot read this process start time, so its maintenance lock could not be told from a reused pid');
   const staging = `${lockPath}.${process.pid}`;
-  fs.writeFileSync(staging, JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }), { mode: 0o600 });
+  writeSynced(staging, JSON.stringify({ pid: process.pid, start, startedAt: new Date().toISOString() }));
   try {
     fs.linkSync(staging, lockPath);
   } catch (error) {
     if (error?.code !== 'EEXIST') throw error;
-    const holder = readHolder(lockPath);
-    if (holder && (holder.pid === null || processAlive(holder.pid))) {
-      throw new Error(`store maintenance is already running (pid ${holder.pid ?? 'unknown'})`);
-    }
-    throw new Error(`a maintenance lock left by pid ${holder?.pid} remains at ${lockPath}; remove it and any ${dbPath}.compact-* files, then retry`);
+    const holder = readLock(lockPath);
+    if (holderIsLive(holder)) throw new Error(`store maintenance is already running (pid ${holder.pid})`);
+    const left = holder?.pid ? `a maintenance lock left by pid ${holder.pid}` : 'an unreadable maintenance lock';
+    throw new Error(`${left} remains at ${lockPath}; remove it and any ${dbPath}.compact-* files, then retry`);
   } finally {
     fs.rmSync(staging, { force: true });
   }
   return {
     release() {
-      if (readHolder(lockPath)?.pid === process.pid) fs.rmSync(lockPath, { force: true });
+      const holder = readLock(lockPath);
+      if (holder?.pid === process.pid && holder.start === start) fs.rmSync(lockPath, { force: true });
     }
   };
 }

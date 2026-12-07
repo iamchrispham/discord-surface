@@ -203,10 +203,19 @@ release. It then prints the sizes and leaves the store unchanged. Add `--swap` t
 store with the checked copy. The original stays beside it as
 `surface.sqlite.before-compact-<time>`.
 
-It needs free disk for a full copy plus the compacted file. It refuses while the Gateway or any
-other process has the store open, and every other command refuses while it runs. If it is
-killed, remove `surface.sqlite.maintenance` and any `surface.sqlite.compact-*` files before
-running it again.
+While it runs it needs free disk of about twice the store's size: a full copy, the journal
+SQLite keeps while it deletes from that copy, and the compacted file. It refuses while the
+Gateway or any other process has the store open, and every other command refuses while it runs.
+
+To undo a swap, stop the Gateway and every other process that uses the store, then rename
+`surface.sqlite.before-compact-<time>` over `surface.sqlite`.
+
+If it is killed, other commands open the store again, and the next run refuses until you remove
+`surface.sqlite.maintenance` and any `surface.sqlite.compact-*` files. A run killed after it
+names the original `surface.sqlite.before-compact-<time>` and before it replaces the store
+leaves that name pointing at the live store, not at a copy. `ls -i surface.sqlite
+surface.sqlite.before-compact-*` then prints the same inode number for both, and the extra name
+can be removed.
 
 ## Ordinary Codex session binding
 
