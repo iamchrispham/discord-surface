@@ -381,7 +381,8 @@ test('an owner retry stops, rather than restarting, when the dispatch claim fail
     // The claim runs after the retry stops this work, so the retry reads the claim's result.
     admission.enqueueOwnerWork(message, null, () => admission.startNativeWork(message, null, signal =>
       new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
-        .then(() => dispatchAndObserve(f.state, message.id, { codex: { async dispatch() { assert.fail('a failed claim must not dispatch'); } } }))));
+        .then(() => dispatchAndObserve(f.state, message.id, { codex: { async dispatch() { assert.fail('a failed claim must not dispatch'); } } },
+          { signal }))));
     await new Promise(resolve => setImmediate(resolve));
     let restarts = 0;
     const result = await admission.retryRetiredCourierWork(message, null, {}, () => {

@@ -12,7 +12,7 @@ function sameNativeOwner(left, right) {
   return left.provider === right.provider && left.nativeId === right.nativeId;
 }
 
-function createOwnerAdmission({ state, compareDiscordIds }) {
+function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null }) {
   const nativeWork = new Map();
   const ownerQueues = new Map();
   const queuedNativeWork = new Map();
@@ -153,12 +153,16 @@ function createOwnerAdmission({ state, compareDiscordIds }) {
     return ownerCanAdvance(entry.message.id) && ownerBindingReady(entry.message.id) ? false : null;
   }
 
-  function finishOwner(entry) {
+  function finishOwner(entry, recheck = false) {
     const queue = ownerQueues.get(entry.ownerKey);
     if (!queue || queue.active !== entry) return;
-    // A read that throws keeps the not-submitted hold the owner just set, since nothing here can retry it.
+    // A read that throws keeps the not-submitted hold the owner just set, and the re-check decides again by the same rule.
     let hold = 'not_submitted';
-    try { hold = holdOnReadFailure(entry, () => settledHold(entry)); } catch {}
+    try { hold = holdOnReadFailure(entry, () => settledHold(entry)); } catch (error) {
+      if (recheck) throw error;
+      entry.settleFailed = true;
+      onUnsettledHold?.(entry.message.id, () => recheckHold(entry.ownerKey, entry.message.id), error);
+    }
     if (hold !== false) {
       queue.blockedMessageId = entry.message.id;
       queue.blockedReason = hold;
@@ -168,6 +172,12 @@ function createOwnerAdmission({ state, compareDiscordIds }) {
     queue.blockedReason = null;
     queue.active = null;
     pumpOwner(entry.ownerKey);
+  }
+
+  // The hand-off keeps the first re-check queued for a message, so it re-checks the entry whose settle failed last.
+  function recheckHold(ownerKey, messageId) {
+    const active = ownerQueues.get(ownerKey)?.active;
+    if (active?.message.id === messageId && active.settleFailed) finishOwner(active, true);
   }
 
   function releaseAcknowledged(messageId) {
@@ -257,10 +267,13 @@ function createOwnerAdmission({ state, compareDiscordIds }) {
       entry.reject(error);
       return;
     }
-    const startedMessage = state.getMessage(entry.message.id);
-    if (startedMessage?.state === MESSAGE_STATES.SUBMITTED && hasCurrentNativeAcknowledgment(startedMessage)) {
-      releaseAcknowledged(entry.message.id);
-    }
+    // Often called from the previous run's settle, so a read that throws here releases nothing instead of escaping into it.
+    try {
+      const startedMessage = state.getMessage(entry.message.id);
+      if (startedMessage?.state === MESSAGE_STATES.SUBMITTED && hasCurrentNativeAcknowledgment(startedMessage)) {
+        releaseAcknowledged(entry.message.id);
+      }
+    } catch {}
     Promise.resolve(result).then(entry.resolve, entry.reject);
   }
 

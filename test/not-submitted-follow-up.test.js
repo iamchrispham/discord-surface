@@ -6,14 +6,16 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { performance } = require('node:perf_hooks');
 const { spawnSync } = require('node:child_process');
+const { DatabaseSync } = require('node:sqlite');
 const ts = require('typescript');
 const { createSurfaceConsumer, DiscordGateway } = require('../src/discord');
-const { CodexProvider } = require('../src/native');
-const { DISPATCH_FAILED_NOTICE_RECEIPTS, MESSAGE_STATES, NATIVE_ACK_RECEIPT, NOT_SUBMITTED_NOTICE_RECEIPTS, READINESS, SurfaceState } = require('../src/state');
+const { CodexProvider, dispatchAndObserve } = require('../src/native');
+const { AuthorizationError, BindingError, DISPATCH_FAILED_NOTICE_RECEIPTS, MESSAGE_STATES, NATIVE_ACK_RECEIPT, NOT_SUBMITTED_NOTICE_RECEIPTS, READINESS,
+  StaleGenerationError, StateCorruptError, SurfaceState } = require('../src/state');
 const { FAILED_NOTICE_TRIES } = require('../src/state/transport-receipts');
 const { CLAUDE_ID, CLI_PATH, CODEX_ID, fixture } = require('./surface-fixtures');
 const { createWatcherFixture } = require('./helpers/watcher-retired-recovery.cjs');
-const { fixture: courierFixture, humanMessage } = require('./courier-route-fixture');
+const { consumerFor, fixture: courierFixture, humanMessage } = require('./courier-route-fixture');
 
 const SECOND_ID = '7c7c7c7c-7c7c-4c7c-8c7c-7c7c7c7c7c7c';
 const START = Date.parse('2026-12-04T12:00:00.000Z');
@@ -768,6 +770,361 @@ test('a settle read that throws after an attempt with no answer releases the ses
   assert.equal(times.length, 1);
   await advanceUntil(t, () => submittedOrder(h.state).length === 2, 'both deliveries');
   assert.deepEqual(submittedOrder(h.state), ['200', '201']);
+});
+
+// The first call of `method` about message `id` made directly from `caller` throws.
+function throwOnceFrom(state, method, caller, id = '200') {
+  const original = state[method];
+  const thrown = [];
+  state[method] = function (...args) {
+    const about = typeof args[0] === 'string' ? args[0] : args[0]?.id;
+    if (thrown.length || about !== id || !new Error().stack.split('\n')[2].includes(`at ${caller} (`)) return original.apply(this, args);
+    thrown.push(Date.now());
+    throw new Error(`${method} failed`);
+  };
+  return thrown;
+}
+
+async function advanceSeconds(t, seconds) {
+  for (let second = 0; second < seconds; second += 1) {
+    t.mock.timers.tick(1000);
+    await pause();
+  }
+}
+
+test('a dispatch claim that throws during the held message\'s timed retry keeps the session held and retries the message', async t => {
+  const h = await heldBehindTimedRetry(t);
+  const thrown = throwOnceIn(h.state, 'claimDispatch', 'dispatchAndObserve');
+  await advanceSeconds(t, 180);
+  assert.deepEqual(thrown, [START + 1000]);
+  assert.deepEqual(submittedOrder(h.state), ['200', '201']);
+});
+
+test('a read that throws as the next message starts neither skips the earlier reply nor leaves the later message unsettled', async t => {
+  let answer;
+  const h = harness(t, {
+    run: attempt => attempt === 1 ? new Promise(resolve => { answer = () => resolve(submitted()); }) : submitted()
+  });
+  h.gateway.boundMessage(h.live('200'));
+  await until(() => h.calls.length === 1, 'the first attempt');
+  h.gateway.boundMessage(h.live('201'));
+  await pause(50);
+  const thrown = throwOnceFrom(h.state, 'getMessage', 'startOwnerEntry', '201');
+  answer();
+  await until(() => ['200', '201'].every(id => h.state.getMessage(id).state === MESSAGE_STATES.REPLIED), 'both replies');
+  assert.equal(thrown.length, 1);
+  let stopped = false;
+  h.gateway.stop().then(() => { stopped = true; });
+  await until(() => stopped, 'the Gateway to stop', 5_000);
+});
+
+for (const [write, firstOutcome] of [['markNotSubmitted', noAnswer], ['markSubmitted', submitted]]) {
+  test(`a ${write} write that throws leaves both messages to be delivered without a restart`, async t => {
+    let answer;
+    const h = harness(t, {
+      run: attempt => attempt === 1 ? new Promise(resolve => { answer = () => resolve(firstOutcome()); }) : submitted()
+    });
+    const thrown = throwOnceIn(h.state, write, 'dispatchAndObserve');
+    h.gateway.consumer.handleMessage(h.live('200')).catch(() => {});
+    await until(() => h.calls.length === 1, 'the first attempt');
+    h.gateway.consumer.handleMessage(h.live('201')).catch(() => {});
+    await pause(50);
+    answer();
+    await until(() => thrown.length === 1, `the ${write} write to throw`);
+    await pause(50);
+    assert.equal(h.calls.length, 1, 'the later message went ahead of the held one');
+    await advanceSeconds(t, 180);
+    await h.gateway.reconcilePending(new Date(Date.now() + 1000).toISOString());
+    await h.gateway.consumer.waitForNativeWork();
+    await advanceSeconds(t, 10);
+    assert.deepEqual(submittedOrder(h.state), ['200', '201']);
+  });
+}
+
+test('a cursor write that throws before Codex runs is retried, and both messages are delivered in order', async t => {
+  const cursorsAtRun = [];
+  const h = harness(t, {
+    run: async () => {
+      cursorsAtRun.push(h.state.getMessage('200').observerCursor);
+      return submitted();
+    }
+  });
+  const thrown = throwOnceIn(h.state, 'setObserverCursor', 'CodexProvider.dispatch');
+  h.gateway.consumer.handleMessage(h.live('200')).catch(() => {});
+  h.gateway.consumer.handleMessage(h.live('201')).catch(() => {});
+  await advanceUntil(t, () => submittedOrder(h.state).length === 2, 'both messages to be submitted');
+  assert.equal(thrown.length, 1);
+  assert.ok(cursorsAtRun[0], 'Codex ran before the cursor was stored');
+  assert.deepEqual(submittedOrder(h.state), ['200', '201']);
+  assert.deepEqual(h.calls, [CODEX_ID, CODEX_ID]);
+  assert.deepEqual(h.state.listReceiptsOfKind('dispatch-uncertain'), []);
+});
+
+test('a stop while a cursor write is retried leaves the message for the next start without running Codex', async t => {
+  const h = harness(t, { run: async () => submitted() });
+  let failures = 0;
+  h.state.setObserverCursor = () => {
+    failures += 1;
+    throw new Error('setObserverCursor failed');
+  };
+  h.gateway.consumer.handleMessage(h.live('200')).catch(() => {});
+  await advanceSeconds(t, 5);
+  assert.ok(failures > 1);
+  let stopped = false;
+  h.gateway.stop().then(() => { stopped = true; });
+  await until(() => stopped, 'the Gateway to stop', 5_000);
+  assert.deepEqual(h.calls, []);
+  assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.ACCEPTED);
+});
+
+test('a courier attempt whose cursor write throws once stores the cursor before the courier gets the message', async t => {
+  const f = courierFixture(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const original = f.state.setObserverCursor;
+  let failures = 0;
+  f.state.setObserverCursor = function (...args) {
+    if (failures > 0) return original.apply(this, args);
+    failures += 1;
+    throw new Error('setObserverCursor failed');
+  };
+  const cursorsAtSend = [];
+  let result;
+  consumerFor(f, {
+    dispatchCourier: () => {
+      cursorsAtSend.push(f.state.getMessage(f.message.id).observerCursor);
+      return { status: 'submitted' };
+    }
+  }).processAccepted(f.message).then(value => { result = value; });
+  await advanceUntil(t, () => result, 'the courier delivery');
+  assert.equal(failures, 1);
+  assert.equal(cursorsAtSend.length, 1);
+  assert.ok(cursorsAtSend[0]);
+  assert.equal(f.state.getMessage(f.message.id).state, MESSAGE_STATES.REPLIED);
+});
+
+// 9010 stops before the courier queue on the first start, and 9011 is held behind it. A fresh consumer over the
+// same store stands in for the next start.
+async function courierStopThenRestart(t, stopFirst) {
+  const f = courierFixture(t, { includeInitialAgent: false });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  humanMessage(f, '9010', 'first');
+  humanMessage(f, '9011', 'second');
+  const courierCalls = [];
+  const parentCalls = [];
+  const before = consumerFor(f, { courierCalls, parentCalls });
+  const store = f.state.setObserverCursor;
+  const signal = stopFirst(f);
+  assert.equal((await before.processAccepted(f.state.getMessage('9010'), signal)).status, 'not_submitted');
+  before.processAccepted(f.state.getMessage('9011')).catch(() => {});
+  await pause(50);
+  assert.equal(courierCalls.length, 0);
+  assert.equal(f.state.getMessage('9011').state, MESSAGE_STATES.ACCEPTED);
+  f.state.setObserverCursor = store;
+  f.state.recoverAfterRestart();
+  const after = consumerFor(f, { courierCalls, parentCalls });
+  const replied = () => ['9010', '9011'].every(id => f.state.getMessage(id).state === MESSAGE_STATES.REPLIED);
+  for (const id of ['9010', '9011']) after.processAccepted(f.state.getMessage(id)).catch(() => {});
+  await until(replied, 'both messages to be replied', 3_000);
+  assert.equal(courierCalls.length, 2);
+  assert.deepEqual(courierCalls.map(call => call.envelope.messageId), ['9010', '9011']);
+  assert.deepEqual(parentCalls, []);
+}
+
+test('a courier attempt whose cursor write is refused is sent by the next start, and the message behind it follows', { timeout: 10_000 }, async t => {
+  await courierStopThenRestart(t, f => {
+    f.state.setObserverCursor = () => { throw new StateCorruptError('message row is corrupt'); };
+    return undefined;
+  });
+});
+
+test('a courier attempt stopped once its cursor is stored is sent by the next start, and the message behind it follows', { timeout: 10_000 }, async t => {
+  await courierStopThenRestart(t, f => {
+    const store = f.state.setObserverCursor;
+    const controller = new AbortController();
+    f.state.setObserverCursor = function (...args) {
+      const stored = store.apply(this, args);
+      controller.abort();
+      return stored;
+    };
+    return controller.signal;
+  });
+});
+
+// Reads of message 200 that decide its settled hold throw while `failing` says so, given the times they threw at.
+function failSettleReads(state, failing = thrown => thrown.length === 0) {
+  const original = state.getMessage;
+  const thrown = [];
+  state.getMessage = function (...args) {
+    if (args[0] !== '200' || !failing(thrown) || !new Error().stack.includes('at settledHold (')) return original.apply(this, args);
+    thrown.push(Date.now() - START);
+    throw new Error('getMessage failed');
+  };
+  return thrown;
+}
+
+// The re-checks run on the recovery hand-off's delays: 1 s, then doubling.
+for (const [label, failing, failedAt, releasedAt] of [
+  ['once', undefined, [0], 1000],
+  ['for 30 seconds', () => Date.now() < START + 30_000, [0, 1000, 3000, 7000, 15_000], 31_000]
+]) {
+  test(`a settle read that fails ${label} after a delivered message releases the session at the next re-check`, async t => {
+    const times = [];
+    let answer;
+    const h = harness(t, {
+      run: async () => {
+        times.push(Date.now());
+        return times.length === 1 ? new Promise(resolve => { answer = () => resolve(submitted()); }) : submitted();
+      }
+    });
+    h.gateway.consumer.handleMessage(h.live('200')).catch(() => {});
+    await until(() => times.length === 1, 'the first attempt');
+    h.gateway.consumer.handleMessage(h.live('201')).catch(() => {});
+    await pause(50);
+    const thrown = failSettleReads(h.state, failing);
+    answer();
+    await until(() => h.state.getMessage('200').state === MESSAGE_STATES.REPLIED, 'the first reply');
+    await advanceSeconds(t, 600);
+    assert.deepEqual(thrown, failedAt);
+    assert.deepEqual(submittedOrder(h.state), ['200', '201']);
+    assert.equal(times[1] - START, releasedAt);
+  });
+}
+
+test('a re-check after a failed settle read keeps the session held while its message is still in flight', async t => {
+  let answer;
+  const h = harness(t, { run: attempt => attempt === 1 ? new Promise(resolve => { answer = () => resolve(submitted()); }) : submitted() });
+  h.gateway.providers.codex.observe = async () => null;
+  h.gateway.consumer.handleMessage(h.live('200')).catch(() => {});
+  await until(() => h.calls.length === 1, 'the first attempt');
+  h.gateway.consumer.handleMessage(h.live('201')).catch(() => {});
+  await pause(50);
+  const thrown = failSettleReads(h.state);
+  answer();
+  await until(() => thrown.length === 1, 'the settle read to throw');
+  await h.gateway.consumer.waitForNativeWork();
+  await advanceSeconds(t, 120);
+  assert.equal(h.gateway.recoveryHandoff.keys().includes('owner hold 200'), true);
+  assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.SUBMITTED);
+  assert.deepEqual(h.calls, [CODEX_ID]);
+});
+
+test('a settle that fails again on the retried message while an earlier re-check is queued still releases the session', async t => {
+  let answer;
+  let answerRetry;
+  const h = harness(t, {
+    run: async attempt => {
+      if (attempt === 1) return new Promise(resolve => { answer = () => resolve(noAnswer()); });
+      return attempt === 2 ? new Promise(resolve => { answerRetry = () => resolve(submitted()); }) : submitted();
+    }
+  });
+  h.gateway.consumer.handleMessage(h.live('200')).catch(() => {});
+  await until(() => h.calls.length === 1, 'the first attempt');
+  h.gateway.consumer.handleMessage(h.live('201')).catch(() => {});
+  await pause(50);
+  const thrown = failSettleReads(h.state, failed => failed.length < 3);
+  answer();
+  await until(() => thrown.length === 1, 'the first settle read to throw');
+  h.gateway.reconcilePending(new Date(Date.now() + 1000).toISOString(), undefined, false, null, ['200']).catch(() => {});
+  await until(() => h.calls.length === 2, 'the retried attempt');
+  // 201's own pending intake settles first: once 200 has its reply, any event for 201 would release the session.
+  await pause(50);
+  answerRetry();
+  await until(() => thrown.length === 2, 'the retried message\'s settle read to throw');
+  await advanceSeconds(t, 600);
+  assert.deepEqual(thrown, [0, 0, 1000]);
+  assert.deepEqual(submittedOrder(h.state), ['200', '201']);
+});
+
+for (const Refusal of [AuthorizationError, BindingError, StaleGenerationError, StateCorruptError]) {
+  test(`a dispatch claim refused with ${Refusal.name} ends the dispatch at once instead of being retried`, async t => {
+    const h = harness(t, { run: async () => submitted() });
+    let claims = 0;
+    h.state.claimDispatch = () => {
+      claims += 1;
+      throw new Refusal('refused');
+    };
+    let report;
+    dispatchAndObserve(h.state, '200', h.gateway.providers).then(value => { report = value; });
+    await until(() => report, 'the refused claim to report');
+    assert.equal(report.status, 'rejected');
+    await advanceSeconds(t, 120);
+    assert.equal(claims, 1);
+  });
+}
+
+// Errors raised by the driver itself, so the tests follow the shape node:sqlite gives them.
+function constraintError() {
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.exec('CREATE TABLE t (a INTEGER PRIMARY KEY); INSERT INTO t VALUES (1); INSERT INTO t VALUES (1)');
+  } catch (error) {
+    return error;
+  } finally {
+    db.close();
+  }
+  throw new Error('the duplicate insert did not fail');
+}
+
+function busyError(dir) {
+  const file = path.join(dir, 'busy.sqlite');
+  const holder = new DatabaseSync(file);
+  const other = new DatabaseSync(file, { timeout: 0 });
+  holder.exec('CREATE TABLE t (a INTEGER)');
+  holder.exec('BEGIN IMMEDIATE');
+  try {
+    other.exec('INSERT INTO t VALUES (1)');
+  } catch (error) {
+    return error;
+  } finally {
+    holder.exec('ROLLBACK');
+    holder.close();
+    other.close();
+  }
+  throw new Error('the locked insert did not fail');
+}
+
+test('a dispatch claim that breaks a store constraint ends the dispatch at once instead of being retried', async t => {
+  const h = harness(t, { run: async () => submitted() });
+  const failure = constraintError();
+  let claims = 0;
+  h.state.claimDispatch = () => {
+    claims += 1;
+    throw failure;
+  };
+  let report;
+  dispatchAndObserve(h.state, '200', h.gateway.providers).then(value => { report = value; });
+  await until(() => report, 'the refused claim to report');
+  assert.equal(report.status, 'rejected');
+  await advanceSeconds(t, 120);
+  assert.equal(claims, 1);
+});
+
+test('a dispatch claim that finds the store busy is retried, and the message is delivered', async t => {
+  const h = harness(t, { run: async () => submitted() });
+  const failure = busyError(h.dir);
+  const claim = h.state.claimDispatch;
+  let claims = 0;
+  h.state.claimDispatch = function (...args) {
+    claims += 1;
+    if (claims === 1) throw failure;
+    return claim.apply(this, args);
+  };
+  h.gateway.consumer.handleMessage(h.live('200')).catch(() => {});
+  await advanceUntil(t, () => submittedOrder(h.state).length === 1, 'the message to be submitted');
+  assert.equal(claims, 2);
+  assert.deepEqual(h.calls, [CODEX_ID]);
+});
+
+test('every store write in the dispatch goes through the store retry, the cursor write handed to the provider included', () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'native.ts'), 'utf8');
+  const start = source.indexOf('export async function dispatchAndObserve(');
+  const end = source.indexOf('function untilStored');
+  assert.ok(start >= 0 && end > start);
+  // The claim's catch reads the message only to report the refusal, so it is the one store call left out.
+  const writes = source.slice(start, end).split('\n').filter(line => /\bstate\.(?!getMessage\()\w+\(/.test(line));
+  assert.ok(writes.length >= 5);
+  assert.ok(writes.some(line => line.includes('state.setObserverCursor(')));
+  assert.deepEqual(writes.filter(line => !/untilStored\(\(\) => /.test(line)), []);
 });
 
 test('a parent dispatch resumed after a restart gets the notice and the timer, and the next message follows', async t => {
