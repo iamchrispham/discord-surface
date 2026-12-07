@@ -58,7 +58,7 @@ function compact(stateDir, ...flags) {
 function compactWithEnvironment(stateDir, environment, ...flags) {
   const result = spawnSync(process.execPath, [CLI, 'compact-store', '--state-dir', stateDir, ...flags],
     { encoding: 'utf8', timeout: 120000, env: { ...process.env, NODE_OPTIONS: '', ...environment } });
-  return { status: result.status, report: result.status === 0 ? JSON.parse(result.stdout) : null, stderr: result.stderr };
+  return { status: result.status, signal: result.signal, report: result.status === 0 ? JSON.parse(result.stdout) : null, stderr: result.stderr };
 }
 
 function receiptIds(dbPath) {
@@ -279,14 +279,42 @@ test('compact-store refuses, and changes nothing, while the store may be written
     const lockPath = `${dbPath}.maintenance`;
     // A directory fails the read with EISDIR even for root, which reads past file permissions.
     fs.mkdirSync(lockPath);
-    const refusal = text => text.includes(lockPath) && /store itself is intact/.test(text) && /no compact-store is running/.test(text);
+    const refusal = text => text.includes(`remove ${lockPath} with rm -r`) && /store itself is intact/.test(text) && /no compact-store is running/.test(text);
     assert.throws(() => new SurfaceState(dbPath), error => refusal(error.message));
     const status = spawnSync(process.execPath, [CLI, 'status', '--state-dir', stateDir], { encoding: 'utf8', timeout: 60000 });
     assert.equal(status.status, 1);
     assert.ok(refusal(status.stderr), status.stderr);
     const refused = compact(stateDir, '--swap');
     assert.equal(refused.status, 1);
+    assert.ok(refused.stderr.includes(`an unreadable maintenance lock remains at ${lockPath}; remove it with rm -r`), refused.stderr);
+    assert.deepEqual(receiptIds(dbPath), original);
+  });
+
+  await t.test('a named pipe at the lock path refuses every opener instead of blocking on it', t => {
+    const { stateDir, dbPath, original } = repeatedStore(t);
+    const lockPath = `${dbPath}.maintenance`;
+    assert.equal(spawnSync('mkfifo', [lockPath]).status, 0);
+    // A read of a pipe with no writer blocks, so each open runs in a child that its timeout ends.
+    const status = spawnSync(process.execPath, [CLI, 'status', '--state-dir', stateDir], { encoding: 'utf8', timeout: 60000 });
+    assert.equal(status.status, 1, `status ended by ${status.signal}: ${status.stderr}`);
+    assert.ok(status.stderr.includes(`maintenance lock at ${lockPath} (not a regular file)`), status.stderr);
+    const refused = compact(stateDir, '--swap');
+    assert.equal(refused.status, 1, refused.stderr);
     assert.ok(refused.stderr.includes(`an unreadable maintenance lock remains at ${lockPath}; remove it`), refused.stderr);
     assert.deepEqual(receiptIds(dbPath), original);
   });
+});
+
+test('a swap whose lock becomes unreadable partway still reports success and leaves that lock alone', t => {
+  const { stateDir, dbPath, original } = repeatedStore(t);
+  const lockPath = `${dbPath}.maintenance`;
+  const bin = path.join(stateDir, 'pipe-swapping-lsof');
+  fs.mkdirSync(bin);
+  // The open-file check runs while compaction holds the lock, so this one swaps the lock for a pipe and reports no holder.
+  fs.writeFileSync(path.join(bin, 'lsof'), '#!/bin/sh\nrm -f "$3.maintenance" && mkfifo "$3.maintenance"\nexit 1\n', { mode: 0o700 });
+  const swapped = compactWithEnvironment(stateDir, { PATH: `${bin}:${process.env.PATH}` }, '--swap');
+  assert.equal(swapped.status, 0, `compact-store exited ${swapped.status} (${swapped.signal}): ${swapped.stderr}`);
+  assert.equal(swapped.report.swapped, true);
+  assert.equal(receiptIds(dbPath).length, original.length - swapped.report.removedRepeats);
+  assert.equal(fs.lstatSync(lockPath).isFIFO(), true);
 });
