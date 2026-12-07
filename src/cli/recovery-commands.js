@@ -7,6 +7,17 @@ function createRecoveryCommands({ required, openState, print, gatewayProcessStat
     if (!recovered) process.exitCode = 1;
   }
 
+  // Refuses before any store change, so a recovery never lands while the Gateway that must act on it is unidentified.
+  function knownGatewayRuntime(paths, unchanged) {
+    const runtime = gatewayProcessStatus(paths);
+    if (!runtime || !['running', 'stopped', 'stale'].includes(runtime.state) ||
+        (runtime.state === 'running' && (!Number.isSafeInteger(runtime.pid) || runtime.pid < 1 ||
+          !Array.isArray(runtime.capabilities)))) {
+      throw new Error(`Gateway status is unknown; ${unchanged} was not changed`);
+    }
+    return runtime;
+  }
+
   function recoverCourier(args, dependencies = {}) {
     const messageId = required(args, 'courier-message-id');
     const attemptId = required(args, 'courier-attempt-id');
@@ -135,13 +146,8 @@ function createRecoveryCommands({ required, openState, print, gatewayProcessStat
           }
         ));
       } else if (mode === 'accepted') {
-        const runtime = gatewayProcessStatus(paths);
+        const runtime = knownGatewayRuntime(paths, 'accepted custody');
         const requiredCapability = GATEWAY_CAPABILITIES.acceptedCustodyReconciliation;
-        if (!runtime || !['running', 'stopped', 'stale'].includes(runtime.state) ||
-            (runtime.state === 'running' && (!Number.isSafeInteger(runtime.pid) || runtime.pid < 1 ||
-              !Array.isArray(runtime.capabilities)))) {
-          throw new Error('Gateway status is unknown; accepted custody was not changed');
-        }
         const live = runtime.state === 'running';
         if (live && !runtime.capabilities.includes(requiredCapability)) {
           throw new Error('running Gateway does not support accepted custody reconciliation');
@@ -157,7 +163,14 @@ function createRecoveryCommands({ required, openState, print, gatewayProcessStat
         });
         print({ messageId: result.message.id, state: result.message.state, duplicate: result.duplicate, gatewayWake });
       } else if (mode === 'message' && args.resolution === 'failed') {
-        const message = state.reconcileUncertain(required(args, 'message-id'), args.resolution);
+        const messageId = required(args, 'message-id');
+        knownGatewayRuntime(paths, 'the message');
+        const provider = state.getMessage(messageId)?.provider;
+        // Only these providers get their failure notice posted, so any other failed message would stay owed one forever.
+        if (provider && !require('../discord/not-submitted-follow-up').FOLLOW_UP_PROVIDERS.includes(provider)) {
+          throw new Error(`failed is refused for ${provider} messages, which get no failure notice`);
+        }
+        const message = state.reconcileUncertain(messageId, args.resolution);
         // The wake's recovery pass posts the failure notice and delivers the session's held messages.
         print({ messageId: message.id, state: message.state, gatewayWake: requestGatewayRecovery(paths) });
       } else if (mode === 'message') print(state.reconcileUncertain(required(args, 'message-id'), args.resolution));

@@ -120,4 +120,4 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
   return { noteNotSubmitted, resendFailureNotice };
 }
 
-module.exports = { createNotSubmittedFollowUp, notSubmittedNoticeText, notSubmittedRow };
+module.exports = { createNotSubmittedFollowUp, FOLLOW_UP_PROVIDERS, notSubmittedNoticeText, notSubmittedRow };

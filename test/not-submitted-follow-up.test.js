@@ -10,8 +10,8 @@ const { DatabaseSync } = require('node:sqlite');
 const ts = require('typescript');
 const { createSurfaceConsumer, DiscordGateway } = require('../src/discord');
 const { CodexProvider, dispatchAndObserve } = require('../src/native');
-const { AuthorizationError, BindingError, DISPATCH_FAILED_NOTICE_RECEIPTS, MESSAGE_STATES, NATIVE_ACK_RECEIPT, NOT_SUBMITTED_NOTICE_RECEIPTS, READINESS,
-  StaleGenerationError, StateCorruptError, SurfaceState } = require('../src/state');
+const { AuthorizationError, BindingError, COURIER_RECEIPT_KINDS, DISPATCH_FAILED_NOTICE_RECEIPTS, MESSAGE_STATES, NATIVE_ACK_RECEIPT, NOT_SUBMITTED_NOTICE_RECEIPTS,
+  READINESS, StaleGenerationError, StateCorruptError, SurfaceState } = require('../src/state');
 const { FAILED_NOTICE_TRIES } = require('../src/state/transport-receipts');
 const { CLAUDE_ID, CLI_PATH, CODEX_ID, fixture } = require('./surface-fixtures');
 const { createWatcherFixture } = require('./helpers/watcher-retired-recovery.cjs');
@@ -526,7 +526,8 @@ for (const [label, prepare, refusalPattern, kept] of [
   ['a message whose attempt is still running', () => {}, /message is not uncertain/, MESSAGE_STATES.DISPATCHING],
   ['a natively acknowledged message', state => state.receipt('200', NATIVE_ACK_RECEIPT,
     { provider: 'codex', nativeId: CODEX_ID, generation: state.getMessage('200').generation }), /native acknowledgment/, MESSAGE_STATES.UNCERTAIN],
-  ['a courier-forwarded message', state => { state.hasCourierForwardClaim = () => true; }, /courier forwarding claim/, MESSAGE_STATES.UNCERTAIN]
+  ['a courier-forwarded message', state => state.receipt('200', COURIER_RECEIPT_KINDS.FORWARD_CLAIM, { attemptId: 'attempt-1' }),
+    /courier forwarding claim/, MESSAGE_STATES.UNCERTAIN]
 ]) {
   test(`the failed resolution refuses ${label}`, t => {
     const h = harness(t);
@@ -540,7 +541,20 @@ for (const [label, prepare, refusalPattern, kept] of [
   });
 }
 
-test('only the failed resolution wakes the Gateway, after the store records it', t => {
+// Its failure notice would never be posted, so the message would stay owed one.
+test('the failed resolution refuses a message whose provider gets no failure notice', t => {
+  const h = harness(t, { claudeOutcome: submitted });
+  h.state.acceptDiscordMessage({ id: '200', guildId: 'guild-1', channelId: 'channel-claude', authorId: 'operator-1', isBot: false, content: 'held' }, { ready: true });
+  assert.equal(h.state.claimDispatch('200').claimed, true);
+  h.state.markUncertain('200', new Error('Claude channel closed before replying'));
+  const result = recoverMessage(h, 'failed');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /failed is refused for claude messages, which get no failure notice/);
+  assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.UNCERTAIN);
+  assert.deepEqual(h.state.listOwedFailureNotices(), []);
+});
+
+test('only the failed resolution wakes the Gateway, after the store records it, and an unknown Gateway refuses first', t => {
   const h = harness(t);
   for (const id of ['200', '201', '202']) {
     h.state.acceptDiscordMessage({ id, guildId: 'guild-1', channelId: 'channel-codex', authorId: 'operator-1', isBot: false, content: 'held' }, { ready: true });
@@ -550,14 +564,23 @@ test('only the failed resolution wakes the Gateway, after the store records it',
   const paths = { stateDir: h.dir };
   const wakes = [];
   const printed = [];
+  let runtime;
   const { recover } = createRecoveryCommands({
     required: (args, key) => args[key], openState: () => ({ paths, state: h.reopen() }), print: value => printed.push(value),
-    gatewayProcessStatus: () => null, GATEWAY_CAPABILITIES: {},
+    gatewayProcessStatus: () => runtime, GATEWAY_CAPABILITIES: {},
     requestGatewayRecovery: wakePaths => {
       wakes.push([wakePaths, h.state.getMessage('200').state]);
       return { requested: true };
     }
   });
+  for (const unknown of [null, { state: 'unknown' }, { state: 'running', pid: true, capabilities: [] },
+    { state: 'running', pid: 42, capabilities: 'invalid' }]) {
+    runtime = unknown;
+    assert.throws(() => recover({ 'message-id': '200', resolution: 'failed' }), /Gateway status is unknown; the message was not changed/);
+    assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.UNCERTAIN);
+  }
+  assert.deepEqual([wakes, printed], [[], []]);
+  runtime = { state: 'stopped' };
   recover({ 'message-id': '200', resolution: 'failed' });
   assert.deepEqual(wakes, [[paths, MESSAGE_STATES.DISPATCH_FAILED]]);
   assert.deepEqual(printed, [{ messageId: '200', state: MESSAGE_STATES.DISPATCH_FAILED, gatewayWake: { requested: true } }]);

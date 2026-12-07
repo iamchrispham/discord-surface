@@ -804,25 +804,44 @@ later messages waiting until a native acknowledgment arrives. `--resolution not_
 returns it to `accepted` for the next recovery pass. A refusal of that retry leaves it
 `uncertain` again, because the earlier attempt may still have queued it.
 
-To end an uncertain message with no further attempt, mark it failed:
+To end an uncertain Codex message with no further attempt, first check that its thread neither
+queued it nor ran it. A refusal of a later attempt does not show that an earlier attempt was not
+queued, and a queued message can still run. Every prompt the Gateway delivers carries the marker
+`[[discord-surface:DISCORD_MESSAGE_ID]]`. Search for it in the thread's transcript, the session
+file under the binding's session root (`$CODEX_HOME/sessions` by default), and in its pending
+queue, the `queued_items` table of `queue_1.sqlite` in that Codex home (Codex 0.157):
+
+```sh
+CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"
+grep -rlF '[[discord-surface:DISCORD_MESSAGE_ID]]' "$CODEX_HOME/sessions"
+sqlite3 -readonly "$CODEX_HOME/queue_1.sqlite" "SELECT id FROM queued_items
+  WHERE thread_id = 'THREAD_UUID' AND instr(payload_json, '[[discord-surface:DISCORD_MESSAGE_ID]]') > 0"
+```
+
+A match in either means the message reached the thread, so do not mark it failed. With no match,
+mark it failed:
 
 ```sh
 node src/cli.js recover --state-dir "$HOME/.config/discord-surface" \
   --message-id DISCORD_MESSAGE_ID --resolution failed
 ```
 
-Check first that the message is in neither the Codex thread's pending queue nor its transcript.
-A refusal of a later attempt does not show that an earlier attempt was not queued, and a queued
-message can still run. The command refuses a message that is still `dispatching`, one with a
-native acknowledgment and one with a courier forwarding claim. Otherwise it records
-`dispatch_failed` with an `uncertain-reconciled-failed` receipt and requests a wake from a
-running Gateway, and the response's `gatewayWake` says whether the wake was sent. The wake's
-recovery pass posts the failure notice and delivers the session's later messages. A stopped
-Gateway does both at its next start. The notice reads `This message was not delivered: <error>.
-It will not be tried again. Send it again to retry.`, where `<error>` is the error stored with
-the message, and only Codex messages get it. The message is never tried again. If it was queued
-after all, the session's acknowledgment and reply for it are refused, so that reply never
-reaches Discord.
+Before it changes anything, the command refuses when the Gateway status is unknown, and refuses
+a message that is still `dispatching`, one with a native acknowledgment, one with a courier
+forwarding claim, and one whose provider gets no failure notice (only Codex messages get one).
+Otherwise it records `dispatch_failed` with an `uncertain-reconciled-failed` receipt and then
+requests a wake from a running Gateway. The response's `gatewayWake` says whether the wake was
+sent. The wake's recovery pass posts the failure notice and delivers the session's later
+messages. A stopped Gateway does both at its next start. If `gatewayWake.requested` is false
+while the Gateway runs, both wait for its next recovery pass, so restart the Gateway to run one
+now. The notice reads `This message was not delivered: <error>. It will not be tried again. Send
+it again to retry.`, where `<error>` is the error stored with the message. The message is never
+tried again. If it was queued after all, the session's acknowledgment and reply for it are
+refused, so that reply never reaches Discord.
+
+Do not unbind or rebind the channel until `status` shows the notice's
+`dispatch-failed-notice-outcome` receipt with the outcome `sent`. Once the binding changes, the
+notice can never post and the message stays listed as owed one (#595).
 
 `status` reports pending custody and labels live permission, native approval, quota, billing,
 and connection gates. Simulated tests do not prove those live gates. Completion evidence and
