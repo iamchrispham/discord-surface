@@ -274,7 +274,7 @@ type StoreRetryOptions = { signal?: AbortSignal; stopSignal?: AbortSignal };
 // Only this run knows what its claim, cursor or outcome write was for, so a store call here that fails is tried again until
 // it lands or the run stops, and the session stays held on the message meanwhile. A refusal of the message itself is final.
 // A call that succeeds returns at once, so a run whose store works keeps the timing it had.
-function untilStored<T>(call: () => T, options: StoreRetryOptions): T | Promise<T> {
+export function untilStored<T>(call: () => T, options: StoreRetryOptions): T | Promise<T> {
   try {
     return call();
   } catch (error) {
