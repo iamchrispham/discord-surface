@@ -30,6 +30,15 @@ function dispatchFailedNoticeText(error) {
   return `This message was not delivered: ${reasonText(error)}. It will not be tried again. Send it again to retry.`;
 }
 
+// A read that throws falls back to the row the outcome's own transition wrote, and the timer re-reads before it delivers.
+function notSubmittedRow(state, messageId, outcome) {
+  try {
+    return state.getMessage(messageId);
+  } catch {
+    return outcome.message;
+  }
+}
+
 // After a real dispatch ends not submitted: one durable notice on the message, a timed retry when the app server gave
 // no answer, and one more notice if a refusal ends it, which recovery passes post again until one is sent. The recovery
 // hand-off owns the timer, so stop clears it and a hung attempt holds no other work.
@@ -98,7 +107,7 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
     // Marked before any store read, so a read that throws cannot lose the refusal.
     const queued = outcome.noAnswer !== true && queuedRetries.get(message.id);
     if (queued) queued.refused = true;
-    const held = state.getMessage(message.id);
+    const held = notSubmittedRow(state, message.id, outcome);
     if (stopping() || !FOLLOW_UP_PROVIDERS.includes(held?.provider)) return;
     if (held.state === MESSAGE_STATES.DISPATCH_FAILED) return sendNotice(message, outcome, true);
     if (held.state !== MESSAGE_STATES.ACCEPTED) return;
@@ -111,4 +120,4 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
   return { noteNotSubmitted, resendFailureNotice };
 }
 
-module.exports = { createNotSubmittedFollowUp, notSubmittedNoticeText };
+module.exports = { createNotSubmittedFollowUp, notSubmittedNoticeText, notSubmittedRow };
