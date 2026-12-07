@@ -179,8 +179,8 @@ function createMessageDispatchHandlers({
         return this.getMessage(messageId);
       }
       this.db.prepare('UPDATE messages SET state=?, error=?, updated_at=? WHERE discord_id=? AND state=?')
-        .run(transitionNext, error ? String(error.message || error).slice(0, 1000) : null, now(), messageId, expected);
-      this.receipt(messageId, transitionKind, { error: error ? String(error.message || error).slice(0, 200) : undefined });
+        .run(transitionNext, error ? require('../discord/recovery-fetch').caughtText(error).slice(0, 1000) : null, now(), messageId, expected);
+      this.receipt(messageId, transitionKind, { error: error ? require('../discord/recovery-fetch').caughtText(error).slice(0, 200) : undefined });
       return this.getMessage(messageId);
     });
   }

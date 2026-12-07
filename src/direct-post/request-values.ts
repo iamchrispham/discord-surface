@@ -17,6 +17,4 @@ export function inReplyToValue(value: unknown): string | null {
   return requiredString(value, 'in-reply-to', 128);
 }
 
-export function errorMessage(error: unknown): string {
-  return String((error as { message?: unknown }).message || error);
-}
+export { caughtText as errorMessage } from '../discord/recovery-fetch';
