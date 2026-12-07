@@ -27,7 +27,7 @@ function notSubmittedNoticeText(error, retrying) {
 }
 
 function dispatchFailedNoticeText(error) {
-  return `This message was not delivered: ${reasonText(error)}. It will not be tried again.`;
+  return `This message was not delivered: ${reasonText(error)}. It will not be tried again. Send it again to retry.`;
 }
 
 // After a real dispatch ends not submitted: one durable notice on the message, a timed retry when the app server gave

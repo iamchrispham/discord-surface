@@ -24,7 +24,7 @@ const RETRY_NOTICE = `A delivery attempt for this message got no answer: ${NO_AN
 const OVERSIZED_NOTICE = `A delivery attempt for this message did not go through: ${OVERSIZED}. It will be tried again when the Gateway restarts or its connection recovers.`;
 
 const QUEUE_REFUSED = 'Codex thread/queue/add failed (-32600): thread/queue/add requires experimentalApi capability';
-const FAILED_NOTICE = `This message was not delivered: ${QUEUE_REFUSED}. It will not be tried again.`;
+const FAILED_NOTICE = `This message was not delivered: ${QUEUE_REFUSED}. It will not be tried again. Send it again to retry.`;
 const noAnswer = () => ({ status: 'not_submitted', error: new Error(NO_ANSWER), noAnswer: true });
 const oversized = () => ({ status: 'not_submitted', error: new Error(OVERSIZED) });
 const refusal = () => ({ status: 'not_submitted', error: new Error(QUEUE_REFUSED), refused: true });
@@ -315,6 +315,27 @@ test('a recovery pass that meets a refusal goes on to deliver the next message i
   await h.gateway.consumer.waitForNativeWork();
   assert.equal(h.calls.length, 2);
   assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.DISPATCH_FAILED);
+});
+
+test('a refusal while the Gateway stops leaves the message for the next start, which fails it with its notice', async t => {
+  let attempt = 0;
+  const h = harness(t, {
+    run: async () => {
+      attempt += 1;
+      if (attempt === 1) h.gateway.stopping = true;
+      return refusal();
+    }
+  });
+  assert.equal((await h.gateway.consumer.handleMessage(h.live('200'))).status, 'not_submitted');
+  await pause(20);
+  assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.ACCEPTED);
+  assert.equal(failedNotices(h).length, 0);
+  const restarted = h.makeGateway(h.reopen());
+  await restarted.reconcilePending(new Date(Date.now() + 1000).toISOString());
+  await restarted.consumer.waitForNativeWork();
+  await until(() => failedNotices(h).length === 1, 'the failure notice');
+  assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.DISPATCH_FAILED);
+  assert.equal(h.calls.length, 2);
 });
 
 // The same guards a not-submitted mark has: a forward claim or a native acknowledgment means the message may have arrived.

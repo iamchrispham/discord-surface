@@ -219,12 +219,13 @@ capability. A Codex refusal, an error reply to `initialize` or `thread/queue/add
 from a version without the method, ends the message `dispatch_failed`, and so does a thread ID or
 session root the Gateway rejects before it starts the app server. If an earlier attempt for the
 same message ended uncertain, a refusal leaves it `uncertain` instead, because that attempt may
-have queued it. Each send has a 30 second limit. A send that ends or reaches the limit
+have queued it, and a refusal while the Gateway stops leaves it `accepted` for the next start.
+Each send has a 30 second limit. A send that ends or reaches the limit
 before the request is written is not submitted, and one that does so after the request is
 written but before Codex replies is uncertain. When the app server fails to start, exits or
 reaches the limit before it replies, the Gateway tries the message again by itself, as described
-under Delivery and recovery. A refused message is never tried again, not even by a restart or a
-reconnect, and the refusal ends a timed retry already queued for it. The provider observes only
+under Delivery and recovery. A `dispatch_failed` message is never tried again, not even by a
+restart or a reconnect, and the refusal ends a timed retry already queued for it. The provider observes only
 the matching session JSONL file and does not select a task by name, newest activity, directory,
 or process ID. The runtime never adds approval bypass flags.
 
@@ -740,9 +741,10 @@ not ready, or when the Gateway stops. A later attempt that again gets no answer 
 A message whose
 binding is not ready waits for the next recovery pass, and an uncertain one is never retried.
 A refusal ends the message `dispatch_failed` and gets its own reply, `This message was not
-delivered: <error>. It will not be tried again.`, even after a reply that announced a retry. The
-session's later messages are then delivered, in a running Gateway and in a recovery pass. A
-refusal that arrives while the Gateway stops gets no reply. Any other attempt that is not
+delivered: <error>. It will not be tried again. Send it again to retry.`, even after a reply that
+announced a retry. The session's later messages are then delivered, in a running Gateway and in a
+recovery pass. A refusal that arrives while the Gateway stops does not end the message: it stays
+`accepted`, and the next start tries it again. Any other attempt that is not
 submitted, such as one ended by an oversized line from the app server, gets the reply `A delivery
 attempt for this message did not go through: <error>. It will be tried again when the Gateway
 restarts or its connection recovers.`, and the message waits for the next recovery pass. On a courier route, a delivery the courier makes itself
