@@ -99,7 +99,7 @@ export {
   watcherNoticeCompletionCommand
 };
 
-const { MESSAGE_STATES, PROVIDERS, AuthorizationError, BindingError, StaleGenerationError } = require('../src/state') as NativeStateExports;
+const { MESSAGE_STATES, PROVIDERS, AuthorizationError, BindingError, StaleGenerationError, StateCorruptError } = require('../src/state') as NativeStateExports;
 const { HANDOFF_INITIAL_DELAY_MS, HANDOFF_MAX_DELAY_MS } = require('../src/discord/recovery-handoff') as {
   HANDOFF_INITIAL_DELAY_MS: number;
   HANDOFF_MAX_DELAY_MS: number;
@@ -228,7 +228,7 @@ export async function dispatchAndObserve(
     const dispatchOptions = {
       signal: options.signal,
       stopSignal: options.stopSignal,
-      onCursor: (cursor: ObserverCursor) => state.setObserverCursor(message.id, cursor, marker)
+      onCursor: (cursor: ObserverCursor) => untilStored(() => state.setObserverCursor(message.id, cursor, marker), options)
     };
     if (options.dispatch) {
       outcome = await options.dispatch(dispatchMessage, provider, dispatchOptions);
@@ -271,8 +271,8 @@ export async function dispatchAndObserve(
 
 type StoreRetryOptions = { signal?: AbortSignal; stopSignal?: AbortSignal };
 
-// Only this run knows what its claim or outcome write was for, so a store call here that fails is tried again until it
-// lands or the run stops, and the session stays held on the message meanwhile. A refusal of the message itself is final.
+// Only this run knows what its claim, cursor or outcome write was for, so a store call here that fails is tried again until
+// it lands or the run stops, and the session stays held on the message meanwhile. A refusal of the message itself is final.
 // A call that succeeds returns at once, so a run whose store works keeps the timing it had.
 function untilStored<T>(call: () => T, options: StoreRetryOptions): T | Promise<T> {
   try {
@@ -297,5 +297,6 @@ async function storeAgain<T>(call: () => T, failure: unknown, options: StoreRetr
 }
 
 function refusedByState(error: unknown): boolean {
-  return error instanceof BindingError || error instanceof AuthorizationError || error instanceof StaleGenerationError;
+  return error instanceof BindingError || error instanceof AuthorizationError || error instanceof StaleGenerationError ||
+    error instanceof StateCorruptError;
 }

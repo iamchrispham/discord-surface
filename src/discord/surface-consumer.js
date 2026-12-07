@@ -174,8 +174,15 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
       }
       return { status: COURIER_OUTCOMES.NOT_SUBMITTED, error: courierDispatchError(claimed.status) };
     }
-    dispatchOptions.onCursor?.(observerCursor);
-    if (dispatchOptions.signal?.aborted) {
+    // A cursor that could not be stored ends the attempt before the queue, the same as a stop.
+    let cursorStored = true;
+    try {
+      const stored = dispatchOptions.onCursor?.(observerCursor);
+      if (stored instanceof Promise) await stored;
+    } catch {
+      cursorStored = false;
+    }
+    if (!cursorStored || dispatchOptions.signal?.aborted) {
       state.recordCourierOutcome(message.id, claimed.attempt.attemptId, COURIER_OUTCOMES.NOT_SUBMITTED, {
         reason: 'courier dispatch stopped before queue submission'
       });

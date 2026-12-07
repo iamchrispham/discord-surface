@@ -67,7 +67,13 @@ export class CodexProvider implements NativeProvider {
       return { status: DISPATCH_STATUSES.NOT_SUBMITTED, error: asNativeError(error), refused: true };
     }
     const cursor = readInitialCursor(message.nativeId, root);
-    onCursor?.(cursor);
+    // Codex has not run, so a cursor that could not be stored leaves the message to be sent again.
+    try {
+      const stored = onCursor?.(cursor);
+      if (stored instanceof Promise) await stored;
+    } catch (error) {
+      return { status: DISPATCH_STATUSES.NOT_SUBMITTED, error: asNativeError(error) };
+    }
     const text = codexPrompt(message, this.acknowledgmentFor?.(message), this.completionFor?.(message));
     const result = await this.run(this.command, { threadId: message.nativeId, text }, {
       cwd: message.workspace,

@@ -10,11 +10,11 @@ const ts = require('typescript');
 const { createSurfaceConsumer, DiscordGateway } = require('../src/discord');
 const { CodexProvider, dispatchAndObserve } = require('../src/native');
 const { AuthorizationError, BindingError, DISPATCH_FAILED_NOTICE_RECEIPTS, MESSAGE_STATES, NATIVE_ACK_RECEIPT, NOT_SUBMITTED_NOTICE_RECEIPTS, READINESS,
-  StaleGenerationError, SurfaceState } = require('../src/state');
+  StaleGenerationError, StateCorruptError, SurfaceState } = require('../src/state');
 const { FAILED_NOTICE_TRIES } = require('../src/state/transport-receipts');
 const { CLAUDE_ID, CLI_PATH, CODEX_ID, fixture } = require('./surface-fixtures');
 const { createWatcherFixture } = require('./helpers/watcher-retired-recovery.cjs');
-const { fixture: courierFixture, humanMessage } = require('./courier-route-fixture');
+const { consumerFor, fixture: courierFixture, humanMessage } = require('./courier-route-fixture');
 
 const SECOND_ID = '7c7c7c7c-7c7c-4c7c-8c7c-7c7c7c7c7c7c';
 const START = Date.parse('2026-12-04T12:00:00.000Z');
@@ -840,6 +840,77 @@ for (const [write, firstOutcome] of [['markNotSubmitted', noAnswer], ['markSubmi
   });
 }
 
+test('a cursor write that throws before Codex runs is retried, and both messages are delivered in order', async t => {
+  const cursorsAtRun = [];
+  const h = harness(t, {
+    run: async () => {
+      cursorsAtRun.push(h.state.getMessage('200').observerCursor);
+      return submitted();
+    }
+  });
+  const thrown = throwOnceIn(h.state, 'setObserverCursor', 'CodexProvider.dispatch');
+  h.gateway.consumer.handleMessage(h.live('200')).catch(() => {});
+  h.gateway.consumer.handleMessage(h.live('201')).catch(() => {});
+  await advanceUntil(t, () => submittedOrder(h.state).length === 2, 'both messages to be submitted');
+  assert.equal(thrown.length, 1);
+  assert.ok(cursorsAtRun[0], 'Codex ran before the cursor was stored');
+  assert.deepEqual(submittedOrder(h.state), ['200', '201']);
+  assert.deepEqual(h.calls, [CODEX_ID, CODEX_ID]);
+  assert.deepEqual(h.state.listReceiptsOfKind('dispatch-uncertain'), []);
+});
+
+test('a stop while a cursor write is retried leaves the message for the next start without running Codex', async t => {
+  const h = harness(t, { run: async () => submitted() });
+  let failures = 0;
+  h.state.setObserverCursor = () => {
+    failures += 1;
+    throw new Error('setObserverCursor failed');
+  };
+  h.gateway.consumer.handleMessage(h.live('200')).catch(() => {});
+  await advanceSeconds(t, 5);
+  assert.ok(failures > 1);
+  let stopped = false;
+  h.gateway.stop().then(() => { stopped = true; });
+  await until(() => stopped, 'the Gateway to stop', 5_000);
+  assert.deepEqual(h.calls, []);
+  assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.ACCEPTED);
+});
+
+test('a courier attempt whose cursor write throws once stores the cursor before the courier gets the message', async t => {
+  const f = courierFixture(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const original = f.state.setObserverCursor;
+  let failures = 0;
+  f.state.setObserverCursor = function (...args) {
+    if (failures > 0) return original.apply(this, args);
+    failures += 1;
+    throw new Error('setObserverCursor failed');
+  };
+  const cursorsAtSend = [];
+  let result;
+  consumerFor(f, {
+    dispatchCourier: () => {
+      cursorsAtSend.push(f.state.getMessage(f.message.id).observerCursor);
+      return { status: 'submitted' };
+    }
+  }).processAccepted(f.message).then(value => { result = value; });
+  await advanceUntil(t, () => result, 'the courier delivery');
+  assert.equal(failures, 1);
+  assert.equal(cursorsAtSend.length, 1);
+  assert.ok(cursorsAtSend[0]);
+  assert.equal(f.state.getMessage(f.message.id).state, MESSAGE_STATES.REPLIED);
+});
+
+test('a courier attempt whose cursor write is refused never gives the courier the message', { timeout: 5_000 }, async t => {
+  const f = courierFixture(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  f.state.setObserverCursor = () => { throw new StateCorruptError('message row is corrupt'); };
+  const courierCalls = [];
+  const result = await consumerFor(f, { courierCalls }).processAccepted(f.message);
+  assert.equal(result.status, 'not_submitted');
+  assert.equal(courierCalls.length, 0);
+});
+
 // Reads of message 200 that decide its settled hold throw while `failing` says so, given the times they threw at.
 function failSettleReads(state, failing = thrown => thrown.length === 0) {
   const original = state.getMessage;
@@ -925,7 +996,7 @@ test('a settle that fails again on the retried message while an earlier re-check
   assert.deepEqual(submittedOrder(h.state), ['200', '201']);
 });
 
-for (const Refusal of [AuthorizationError, BindingError, StaleGenerationError]) {
+for (const Refusal of [AuthorizationError, BindingError, StaleGenerationError, StateCorruptError]) {
   test(`a dispatch claim refused with ${Refusal.name} ends the dispatch at once instead of being retried`, async t => {
     const h = harness(t, { run: async () => submitted() });
     let claims = 0;
@@ -942,13 +1013,15 @@ for (const Refusal of [AuthorizationError, BindingError, StaleGenerationError]) 
   });
 }
 
-test('every claim and outcome write in the dispatch goes through the store retry', () => {
+test('every store write in the dispatch goes through the store retry, the cursor write handed to the provider included', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'native.ts'), 'utf8');
   const start = source.indexOf('export async function dispatchAndObserve(');
   const end = source.indexOf('function untilStored');
   assert.ok(start >= 0 && end > start);
-  const writes = source.slice(start, end).split('\n').filter(line => /state\.(claimDispatch|mark\w+)\(/.test(line));
-  assert.ok(writes.length >= 4);
+  // The claim's catch reads the message only to report the refusal, so it is the one store call left out.
+  const writes = source.slice(start, end).split('\n').filter(line => /\bstate\.(?!getMessage\()\w+\(/.test(line));
+  assert.ok(writes.length >= 5);
+  assert.ok(writes.some(line => line.includes('state.setObserverCursor(')));
   assert.deepEqual(writes.filter(line => !/untilStored\(\(\) => /.test(line)), []);
 });
 

@@ -29,6 +29,7 @@ export type NativeStateExports = {
   AuthorizationError: new (message?: string) => Error;
   BindingError: new (message?: string) => Error;
   StaleGenerationError: new (message?: string) => Error;
+  StateCorruptError: new (message?: string) => Error;
 };
 
 export type NativeProviderName = NativeStateExports['PROVIDERS'][keyof NativeStateExports['PROVIDERS']];
@@ -133,7 +134,8 @@ export interface DispatchOutcome {
 }
 
 export interface DispatchOptions {
-  onCursor?: (cursor: ObserverCursor) => void;
+  // A promise it returns settles once the cursor is stored. The message is not sent before then, nor at all if it rejects.
+  onCursor?: (cursor: ObserverCursor) => unknown;
   signal?: AbortSignal;
   // Aborts only when the Gateway stops. A disconnect or a recovery pass ending leaves an app-server attempt to finish.
   stopSignal?: AbortSignal;
