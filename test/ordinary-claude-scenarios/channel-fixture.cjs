@@ -4,6 +4,38 @@ const path = require('node:path');
 const { CHILD_KILL_MS, CHILD_SELF_EXIT_MS } = require('../child-process-limits');
 const { CLAUDE, CLI_PATH, sleep } = require('./fixture.cjs');
 
+// `ending()` names how a closed child ended, the fixture's own kill included, so a wait can report it.
+// It waits for close rather than exit, so output written just before the end has reached the wait.
+function supervise(t, child, name) {
+  let killed = false;
+  let gone = false;
+  const deadline = setTimeout(() => {
+    killed = true;
+    child.kill('SIGKILL');
+  }, CHILD_KILL_MS);
+  deadline.unref();
+  const closed = new Promise((resolve, reject) => {
+    child.once('close', () => {
+      gone = true;
+      resolve();
+    });
+    child.once('error', reject);
+  });
+  const terminate = async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
+    await closed;
+  };
+  t.after(async () => {
+    clearTimeout(deadline);
+    await terminate();
+  });
+  const ending = () => {
+    if (!gone) return null;
+    return killed ? `${name} was killed at its ${CHILD_KILL_MS} ms limit` : `${name} exited (exit code ${child.exitCode}, signal ${child.signalCode})`;
+  };
+  return { child, terminate, ending };
+}
+
 function spawnChannel(t, f) {
   const child = spawn(process.execPath, [CLI_PATH, 'claude-channel', '--state-dir', f.dir, '--db', f.db, '--native-id', CLAUDE, '--socket', f.socketPath], {
     stdio: ['pipe', 'pipe', 'pipe']
@@ -14,32 +46,16 @@ function spawnChannel(t, f) {
   child.stdout.on('data', chunk => { stdout += chunk; });
   child.stderr.setEncoding('utf8');
   child.stderr.on('data', chunk => { stderr += chunk; });
-  const deadline = setTimeout(() => child.kill('SIGKILL'), CHILD_KILL_MS);
-  deadline.unref();
-  const closed = new Promise((resolve, reject) => {
-    child.once('close', resolve);
-    child.once('error', reject);
-  });
-  t.after(async () => {
-    clearTimeout(deadline);
-    if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
-    await closed;
-  });
-  return {
-    child,
-    stdout: () => stdout,
-    stderr: () => stderr,
-    async terminate() {
-      if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
-      await closed;
-    }
-  };
+  return { ...supervise(t, child, 'Claude channel'), stdout: () => stdout, stderr: () => stderr };
 }
 
-async function expectWithin(predicate, label, timeoutMs = CHILD_SELF_EXIT_MS) {
+// Fails as soon as one of `children` has ended, so a scenario that runs past a child's kill reports the kill.
+async function expectWithin(predicate, label, children, timeoutMs = CHILD_SELF_EXIT_MS) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (await predicate()) return;
+    const ending = children.map(child => child.ending()).find(Boolean);
+    if (ending) throw new Error(`${label} did not happen: ${ending}`);
     await sleep(10);
   }
   throw new Error(`${label} did not happen within ${timeoutMs}ms`);
@@ -107,7 +123,9 @@ class FixtureClaudeProvider {
 }
 require.cache[require.resolve(nativePath)].exports = { ...native, ClaudeProvider: FixtureClaudeProvider };
 // Only the test process holds this Gateway's kill timer, so the Gateway ends itself once that process is gone.
-const testProcess = process.ppid;
+// The test passes its pid because it can die before this runs. A descendant that loads this preload watches its own parent.
+const testProcess = Number(process.env.DISCORD_SURFACE_FIXTURE_TEST_PID) || process.ppid;
+delete process.env.DISCORD_SURFACE_FIXTURE_TEST_PID;
 setInterval(() => { if (process.ppid !== testProcess) process.exit(1); }, 1000);
 `.replaceAll('__ARCHIVE__', JSON.stringify(archiveRoot))
     .replaceAll('__CHANNEL__', JSON.stringify(f.binding.channelId))
@@ -116,31 +134,13 @@ setInterval(() => { if (process.ppid !== testProcess) process.exit(1); }, 1000);
   fs.writeFileSync(preloadPath, preloadSource, { mode: 0o600 });
   const child = spawn(process.execPath, [CLI_PATH, 'run', '--state-dir', f.dir, '--db', f.db], {
     cwd: archiveRoot,
-    env: { ...process.env, NODE_OPTIONS: `--require=${preloadPath}`, DISCORD_SURFACE_LOCK_HELD: '1' },
+    env: { ...process.env, NODE_OPTIONS: `--require=${preloadPath}`, DISCORD_SURFACE_LOCK_HELD: '1', DISCORD_SURFACE_FIXTURE_TEST_PID: String(process.pid) },
     stdio: ['ignore', 'pipe', 'pipe']
   });
   let stderr = '';
   child.stderr.setEncoding('utf8');
   child.stderr.on('data', chunk => { stderr += chunk; });
-  const deadline = setTimeout(() => child.kill('SIGKILL'), CHILD_KILL_MS);
-  deadline.unref();
-  const closed = new Promise((resolve, reject) => {
-    child.once('close', resolve);
-    child.once('error', reject);
-  });
-  t.after(async () => {
-    clearTimeout(deadline);
-    if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
-    await closed;
-  });
-  return {
-    child,
-    stderr: () => stderr,
-    async terminate() {
-      if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
-      await closed;
-    }
-  };
+  return { ...supervise(t, child, 'Gateway'), stderr: () => stderr };
 }
 
 module.exports = { expectWithin, readinessReceipts, spawnChannel, spawnGateway };
