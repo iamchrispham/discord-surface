@@ -112,7 +112,7 @@ const expectedExports = [
   'messageRequest', 'observeCodexReply', 'observeSubmitted', 'postUnixJson',
   'probeClaudeChannel', 'probeUnixSocket', 'readClaudeSessionIdentity',
   'readCodexSessionIdentity', 'readCodexSessionIdentityAsync', 'readInitialCursor',
-  'runCodex', 'sessionRoot', 'validateClaudeSessionIdentity',
+  'runCodex', 'sessionRoot', 'untilStored', 'validateClaudeSessionIdentity',
   'validateCodexSessionIdentity', 'validateCodexSessionIdentityAsync', 'waitForReply',
   'walk', 'walkAsync', 'watcherNoticeCompletionCommand'
 ];

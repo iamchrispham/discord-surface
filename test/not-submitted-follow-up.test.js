@@ -1050,6 +1050,105 @@ test('a courier attempt stopped once its cursor is stored is sent by the next st
   });
 });
 
+test('a courier attempt stopped while its begin write fails is sent by the next start, and the message behind it follows', { timeout: 10_000 }, async t => {
+  await courierStopThenRestart(t, f => {
+    const begin = f.state.beginCourierAttempt;
+    const controller = new AbortController();
+    f.state.beginCourierAttempt = function (...args) {
+      if (controller.signal.aborted) return begin.apply(this, args);
+      controller.abort();
+      throw new Error('beginCourierAttempt failed');
+    };
+    return controller.signal;
+  });
+});
+
+for (const [site, method, refusal] of [
+  ['cursor', 'setObserverCursor', 'message row is corrupt'],
+  ['begin', 'beginCourierAttempt', 'courier attempt row is corrupt']
+]) {
+  test(`a courier attempt whose ${site} write is refused records the refusal on the message it leaves accepted`, async t => {
+    const f = courierFixture(t, { includeInitialAgent: false });
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    humanMessage(f, '9010', 'first');
+    f.state[method] = () => { throw new StateCorruptError(refusal); };
+    const courierCalls = [];
+    const result = await consumerFor(f, { courierCalls }).processAccepted(f.state.getMessage('9010'));
+    assert.equal(result.status, 'not_submitted');
+    assert.equal(courierCalls.length, 0);
+    assert.equal(f.state.getMessage('9010').state, MESSAGE_STATES.ACCEPTED);
+    assert.equal(f.state.getMessage('9010').error, refusal);
+  });
+}
+
+test('a stop while the courier outcome write is tried again ends the run and leaves the message uncertain, since the courier may hold it', async t => {
+  const f = courierFixture(t, { includeInitialAgent: false });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  humanMessage(f, '9010', 'first');
+  let failures = 0;
+  f.state.recordCourierOutcome = () => {
+    failures += 1;
+    throw new Error('recordCourierOutcome failed');
+  };
+  const courierCalls = [];
+  const controller = new AbortController();
+  let result;
+  consumerFor(f, { courierCalls }).processAccepted(f.state.getMessage('9010'), controller.signal).then(value => { result = value; });
+  await advanceUntil(t, () => failures > 1, 'the outcome write to be tried again', 5_000);
+  controller.abort();
+  await until(() => result, 'the run to end', 5_000);
+  assert.equal(result.status, 'uncertain');
+  assert.equal(f.state.getMessage('9010').state, MESSAGE_STATES.UNCERTAIN);
+  assert.equal(courierCalls.length, 1);
+});
+
+// 9010's courier ledger write, at the method's nth call, throws once; 9011 waits behind 9010 in the same session.
+for (const [site, method, nth] of [
+  ['the attempt is begun', 'beginCourierAttempt', 1],
+  ['the attempt is authorized before the courier gets it', 'authorizeCourierAttempt', 1],
+  ['the attempt is checked after the courier answers', 'authorizeCourierAttempt', 2],
+  ['the courier outcome is recorded', 'recordCourierOutcome', 1]
+]) {
+  test(`a courier ledger write that throws once as ${site} is tried again, and both messages are replied in order`, async t => {
+    const f = courierFixture(t, { includeInitialAgent: false });
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    humanMessage(f, '9010', 'first');
+    humanMessage(f, '9011', 'second');
+    const write = f.state[method];
+    const thrown = [];
+    let calls = 0;
+    f.state[method] = function (...args) {
+      calls += 1;
+      if (calls !== nth) return write.apply(this, args);
+      thrown.push(args[0]);
+      throw new Error(`${method} failed`);
+    };
+    const courierCalls = [];
+    const replies = [];
+    const consumer = consumerFor(f, { courierCalls, replies });
+    for (const id of ['9010', '9011']) consumer.processAccepted(f.state.getMessage(id)).catch(() => {});
+    const states = () => ['9010', '9011'].map(id => f.state.getMessage(id).state);
+    const settled = () => states()[1] === MESSAGE_STATES.REPLIED || states()[0] === MESSAGE_STATES.UNCERTAIN;
+    await advanceUntil(t, settled, 'the session to settle', 5_000);
+    assert.deepEqual(thrown, ['9010']);
+    assert.deepEqual(states(), [MESSAGE_STATES.REPLIED, MESSAGE_STATES.REPLIED]);
+    assert.deepEqual(courierCalls.map(call => call.envelope.messageId), ['9010', '9011']);
+    assert.deepEqual(replies.map(reply => reply.messageId), ['9010', '9011']);
+  });
+}
+
+test('every courier ledger write in a courier attempt goes through the store retry', () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'discord', 'surface-consumer.js'), 'utf8');
+  const start = source.indexOf('async function dispatchAtCourierBoundary(');
+  const end = source.indexOf('function processAccepted(', start);
+  assert.ok(start >= 0 && end > start);
+  // These reads pick the attempt to begin or replay; every other store call in the attempt writes the ledger.
+  const writes = source.slice(start, end).split('\n')
+    .filter(line => /\bstate\.(?!currentMessageBinding\(|getCourierAttempt\b|hasRetiredCourierAttempt\()\w+\(/.test(line));
+  assert.ok(writes.length >= 7);
+  assert.deepEqual(writes.filter(line => !/untilStored\(\(\) => state\./.test(line)), []);
+});
+
 // Reads of message 200 that decide its settled hold throw while `failing` says so, given the times they threw at.
 function failSettleReads(state, failing = thrown => thrown.length === 0) {
   const original = state.getMessage;

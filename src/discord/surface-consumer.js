@@ -5,7 +5,7 @@ const { PREFIX: AGENT_PREFIX } = require('../agent-message');
 const { WATCHER_NOTICE_PREFIX } = require('../watcher-notice');
 const { AGENT_ATTACHMENT_FILENAME, normalizeAgentMessage } = require('../agent-attachment');
 const { ACK_WAITING, acknowledgmentCommand } = require('../acknowledgment');
-const { codexPrompt, dispatchAndObserve, agentCompletionCommand, isCodexWatcherNotice, watcherNoticeCompletionCommand, observeSubmitted, readInitialCursor } = require('../native');
+const { codexPrompt, dispatchAndObserve, agentCompletionCommand, isCodexWatcherNotice, watcherNoticeCompletionCommand, observeSubmitted, readInitialCursor, untilStored } = require('../native');
 const { MESSAGE_STATES, READINESS, RECOVERY_LIMITS } = require('../state');
 const { COURIER_OUTCOMES, COURIER_RESULT_STATUSES, isCourierOriginAllowed } = require('../state/courier-route');
 const { THREAD_STATES } = require('../state/thread-enrollment');
@@ -144,15 +144,21 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     return new Error(`courier dispatch ${status}`);
   }
 
+  // Nothing is sent before the attempt is begun, so a cursor or begin write that never lands ends it not submitted,
+  // and the store's error is the reason the message keeps.
+  function notStoredBeforeAttempt(error) {
+    return { status: COURIER_OUTCOMES.NOT_SUBMITTED, error: caughtError(error) };
+  }
+
   // A cursor stored at once returns at once, so a run whose store works keeps its timing.
-  function storeCursor(dispatchOptions, observerCursor) {
+  function unstoredCursor(dispatchOptions, observerCursor) {
     let stored;
     try {
       stored = dispatchOptions.onCursor?.(observerCursor);
-    } catch {
-      return false;
+    } catch (error) {
+      return notStoredBeforeAttempt(error);
     }
-    return stored instanceof Promise ? stored.then(() => true, () => false) : true;
+    return stored instanceof Promise ? stored.then(() => null, notStoredBeforeAttempt) : null;
   }
 
   async function dispatchAtCourierBoundary(message, _parentProvider, dispatchOptions, selected) {
@@ -164,24 +170,33 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     const prompt = codexPrompt(message, acknowledgmentCommand(message, state.dbPath), completion);
     const input = { routeId: selected.routeId, prompt, observerCursor };
     // The ledger replays an attempt's first outcome to every later try, so a new attempt is begun only once its cursor
-    // is stored and the run is still live. A stop or a cursor that could not be stored before then leaves no attempt,
-    // and the next try begins one afresh. Nothing is awaited from the stop check to the courier dispatch call.
+    // is stored and the run is still live. A stop, or a cursor or begin write that cannot be stored, leaves no attempt,
+    // and the next try begins one afresh. Nothing is awaited from the stop check to the courier dispatch call unless a
+    // ledger write is tried again, and each try checks for the stop first.
     const latest = state.getCourierAttempt?.(message.id);
     if (!latest || state.hasRetiredCourierAttempt(message.id, latest.attempt.receiptId)) {
-      let stored = storeCursor(dispatchOptions, observerCursor);
-      if (stored instanceof Promise) stored = await stored;
-      if (!stored || dispatchOptions.signal?.aborted) {
+      let unstored = unstoredCursor(dispatchOptions, observerCursor);
+      if (unstored instanceof Promise) unstored = await unstored;
+      if (unstored) return unstored;
+      if (dispatchOptions.signal?.aborted) {
         return { status: COURIER_OUTCOMES.NOT_SUBMITTED, error: courierDispatchError(COURIER_OUTCOMES.NOT_SUBMITTED) };
       }
     }
-    const claimed = state.beginCourierAttempt(message.id, input);
+    let claimed = untilStored(() => state.beginCourierAttempt(message.id, input), dispatchOptions);
+    if (claimed instanceof Promise) {
+      try {
+        claimed = await claimed;
+      } catch (error) {
+        return notStoredBeforeAttempt(error);
+      }
+    }
     if (!claimed.accepted) {
       if (claimed.attempt && state.hasRetiredCourierAttempt(message.id, claimed.attempt.receiptId)) {
         return { status: COURIER_OUTCOMES.NOT_SUBMITTED, error: courierDispatchError(claimed.status) };
       }
       const previousOutcome = claimed.outcome?.outcome;
       if (previousOutcome) {
-        const current = state.authorizeCourierAttempt(message.id, claimed.attempt.attemptId, input);
+        const current = await untilStored(() => state.authorizeCourierAttempt(message.id, claimed.attempt.attemptId, input), dispatchOptions);
         if (!current.authorized && current.status !== COURIER_RESULT_STATUSES.DUPLICATE) {
           const status = previousOutcome === COURIER_OUTCOMES.UNCERTAIN
             ? COURIER_OUTCOMES.UNCERTAIN
@@ -196,7 +211,8 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
       }
       return { status: COURIER_OUTCOMES.NOT_SUBMITTED, error: courierDispatchError(claimed.status) };
     }
-    const authorized = state.authorizeCourierAttempt(message.id, claimed.attempt.attemptId, input);
+    let authorized = untilStored(() => state.authorizeCourierAttempt(message.id, claimed.attempt.attemptId, input), dispatchOptions);
+    if (authorized instanceof Promise) authorized = await authorized;
     if (!authorized.authorized) {
       const priorOutcome = authorized.outcome?.outcome;
       if (Object.values(COURIER_OUTCOMES).includes(priorOutcome)) {
@@ -209,16 +225,16 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
       const status = [COURIER_RESULT_STATUSES.STALE, COURIER_RESULT_STATUSES.HELD, COURIER_RESULT_STATUSES.CONFLICT].includes(authorized.status)
         ? COURIER_OUTCOMES.NOT_SUBMITTED
         : COURIER_OUTCOMES.UNCERTAIN;
-      state.recordCourierOutcome(message.id, claimed.attempt.attemptId, status, {
+      await untilStored(() => state.recordCourierOutcome(message.id, claimed.attempt.attemptId, status, {
         reason: `courier authorization ${authorized.status}`
-      });
+      }), dispatchOptions);
       return { status, error: courierDispatchError(authorized.status) };
     }
     const provider = providers[authorized.route.courier.provider];
     if (!provider || typeof provider.dispatchCourier !== 'function') {
-      state.recordCourierOutcome(message.id, claimed.attempt.attemptId, COURIER_OUTCOMES.NOT_SUBMITTED, {
+      await untilStored(() => state.recordCourierOutcome(message.id, claimed.attempt.attemptId, COURIER_OUTCOMES.NOT_SUBMITTED, {
         reason: 'courier provider has no fixed queue boundary'
-      });
+      }), dispatchOptions);
       return { status: COURIER_OUTCOMES.NOT_SUBMITTED, error: courierDispatchError(COURIER_OUTCOMES.NOT_SUBMITTED) };
     }
     let dispatched;
@@ -228,10 +244,10 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
       dispatched = { status: COURIER_OUTCOMES.UNCERTAIN, error: caughtError(error) };
     }
     const status = courierDispatchStatus(dispatched);
-    state.authorizeCourierAttempt(message.id, claimed.attempt.attemptId, input);
-    const recorded = state.recordCourierOutcome(message.id, claimed.attempt.attemptId, status, {
+    await untilStored(() => state.authorizeCourierAttempt(message.id, claimed.attempt.attemptId, input), dispatchOptions);
+    const recorded = await untilStored(() => state.recordCourierOutcome(message.id, claimed.attempt.attemptId, status, {
       ...(dispatched?.error ? { error: String(dispatched.error.message || dispatched.error).slice(0, 200) } : {})
-    });
+    }), dispatchOptions);
     const savedStatus = recorded.outcome?.outcome || status;
     const error = savedStatus === COURIER_OUTCOMES.NOT_SUBMITTED
       ? courierDispatchError(savedStatus)
