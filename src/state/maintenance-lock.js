@@ -8,13 +8,16 @@ const maintenanceLockPath = dbPath => `${dbPath}.maintenance`;
 const lockOwner = () => require('../../dist/claude/socket-ownership/lock-owner.js');
 
 // Null when absent. A lock this module publishes is always complete (written, synced, then linked), so a record
-// without a pid and start never belonged to a running holder.
+// without a pid and start never belonged to a running holder. A read error says nothing either way, so it is marked.
 function readLock(lockPath) {
-  let record = null;
-  try { record = JSON.parse(fs.readFileSync(lockPath, 'utf8')); }
+  let text;
+  try { text = fs.readFileSync(lockPath, 'utf8'); }
   catch (error) {
     if (error?.code === 'ENOENT') return null;
+    return { pid: null, start: null, unreadable: error?.code || error?.message };
   }
+  let record = null;
+  try { record = JSON.parse(text); } catch {}
   const pid = Number(record?.pid);
   const complete = Number.isSafeInteger(pid) && pid > 0 && typeof record?.start === 'string' && record.start.length > 0;
   return complete ? { pid, start: record.start } : { pid: null, start: null };
@@ -25,14 +28,14 @@ function holderIsLive(holder) {
   return lockOwner().isSocketLockOwnerAlive({ pid: holder.pid, identity: holder.start });
 }
 
-function liveMaintenanceHolder(dbPath) {
-  const holder = readLock(maintenanceLockPath(dbPath));
-  return holderIsLive(holder) ? holder : null;
-}
-
 function assertNoStoreMaintenance(dbPath) {
-  const holder = liveMaintenanceHolder(dbPath);
-  if (holder) throw new Error(`store maintenance is running (pid ${holder.pid}); retry after it finishes`);
+  const lockPath = maintenanceLockPath(dbPath);
+  const holder = readLock(lockPath);
+  if (holder?.unreadable) {
+    throw new Error(`cannot read the store maintenance lock at ${lockPath} (${holder.unreadable}), so a compaction may be running. `
+      + `The store itself is intact. If no compact-store is running, remove ${lockPath} and retry`);
+  }
+  if (holderIsLive(holder)) throw new Error(`store maintenance is running (pid ${holder.pid}); retry after it finishes`);
 }
 
 function writeSynced(file, text) {
@@ -81,4 +84,4 @@ function otherStoreOpeners(dbPath) {
   return [...new Set(pids)];
 }
 
-module.exports = { acquireMaintenanceLock, assertNoStoreMaintenance, liveMaintenanceHolder, maintenanceLockPath, otherStoreOpeners };
+module.exports = { acquireMaintenanceLock, assertNoStoreMaintenance, maintenanceLockPath, otherStoreOpeners };
