@@ -2,6 +2,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { buildSparkCommand, runBoundedSpark } = require('./liaison-process');
+const { caughtText } = require('./discord/recovery-fetch');
 const { MESSAGE_STATES } = require('./state');
 const DRAFT_LABEL = 'liaison draft';
 const CATEGORIES = new Set(['delivery', 'timing', 'checks', 'context']);
@@ -189,7 +190,7 @@ async function runLiaisonDraft({ state, receiptId, signal, timeoutMs = 60000, te
       selection: { factIds: update.fact_ids, category: update.category }
     };
   } catch (error) {
-    return { ...base, status: 'unavailable', reason: 'preview-failed', error: String(error?.message || error).slice(0, 200) };
+    return { ...base, status: 'unavailable', reason: 'preview-failed', error: caughtText(error).slice(0, 200) };
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }

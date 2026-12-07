@@ -1,5 +1,5 @@
 const { scheduleImmediate } = require('../scheduled-callback');
-const { caughtError } = require('./recovery-fetch');
+const { caughtError, caughtText } = require('./recovery-fetch');
 const { HANDOFF_NOT_RUN } = require('./recovery-handoff');
 
 function createLiveAttachmentRecoveryHandlers({ BindingError, recoveryKind, bindingIdentityMatches, AGENT_ATTACHMENT_RECOVERY_KINDS, CODEX_VALIDATION_KINDS, READINESS, THREAD_STATES }) {
@@ -99,8 +99,7 @@ function createLiveAttachmentRecoveryHandlers({ BindingError, recoveryKind, bind
       ? enrollment.recoveredThroughId || enrollment.lastSeenId || null
       : watermark?.recovered_through_id || watermark?.last_seen_id ||
         verifiedEmptyCursor;
-    const failure = caughtError(error);
-    const detail = `live attachment intake failed for ${message?.id || 'unknown message'}: ${String(failure.message || failure).slice(0, 900)}`;
+    const detail = `live attachment intake failed for ${message?.id || 'unknown message'}: ${caughtText(error).slice(0, 900)}`;
     const boundary = childDelivery
       ? this.markThreadBoundary(intakeChannelId, THREAD_STATES.GAP, detail, gapFrom, message?.id || null, binding)
       : await this.recordBoundary(binding, null, 'gap', detail, gapFrom, message?.id || null, signal);

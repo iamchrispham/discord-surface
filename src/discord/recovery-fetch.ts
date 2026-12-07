@@ -48,6 +48,17 @@ export function caughtField(value: unknown, key: string): unknown {
   }
 }
 
+export type CaughtRead = (key: string) => unknown;
+
+// Owner calls that share one reader see one answer per field, so a getter that answers once cannot split them.
+export function caughtReader(value: unknown): CaughtRead {
+  const answers = new Map<string, unknown>();
+  return key => {
+    if (!answers.has(key)) answers.set(key, caughtField(value, key));
+    return answers.get(key);
+  };
+}
+
 function isError(value: unknown): value is Error {
   try {
     return value instanceof Error;
@@ -56,23 +67,48 @@ function isError(value: unknown): value is Error {
   }
 }
 
+const ERROR_WITHOUT_TEXT = 'Error thrown without a text message';
+
+function nonErrorMessage(value: unknown): string {
+  return `Non-Error value thrown: ${describeNonError(value)}`;
+}
+
 // Keeps the string message an error-like object carries, as canonical command failures do, so that message can
 // carry a retry marker: a recorded detail that could be read back as one comes from classifyRecoveryFailure.
-export function caughtError(value: unknown): Error {
-  const message = caughtField(value, 'message');
+export function caughtError(value: unknown, read: CaughtRead = caughtReader(value)): Error {
+  const message = read('message');
   if (typeof message === 'string') return isError(value) ? value : new Error(message, { cause: value });
-  return new Error(isError(value) ? 'Error thrown without a text message' : `Non-Error value thrown: ${describeNonError(value)}`, { cause: value });
+  return new Error(isError(value) ? ERROR_WITHOUT_TEXT : nonErrorMessage(value), { cause: value });
 }
 
-export function recoveryKind(error: unknown): unknown {
-  return caughtField(error, 'recoveryKind') || null;
+// The message caughtError(value) carries, reading `message` once.
+export function caughtMessage(value: unknown, read: CaughtRead = caughtReader(value)): string {
+  const message = read('message');
+  if (typeof message === 'string') return message;
+  return isError(value) ? ERROR_WITHOUT_TEXT : nonErrorMessage(value);
 }
 
-export function classifyRecoveryFailure(error: unknown): { state: 'unavailable'; detail: string } {
-  const detail = isError(error) ? caughtError(error).message : nonErrorFailureDetail(error);
+// The text `String(caughtError(value).message || caughtError(value))` gives, reading `message` and `name` once each.
+export function caughtText(value: unknown, read: CaughtRead = caughtReader(value)): string {
+  const message = caughtMessage(value, read);
+  if (message || !isError(value)) return message || 'Error';
+  const name = read('name');
+  try {
+    return name === undefined ? 'Error' : String(name);
+  } catch {
+    return 'Error';
+  }
+}
+
+export function recoveryKind(error: unknown, read: CaughtRead = caughtReader(error)): unknown {
+  return read('recoveryKind') || null;
+}
+
+export function classifyRecoveryFailure(error: unknown, read: CaughtRead = caughtReader(error)): { state: 'unavailable'; detail: string } {
+  const detail = isError(error) ? caughtMessage(error, read) : nonErrorFailureDetail(error);
   return {
     state: 'unavailable',
-    detail: recoveryKind(error) === 'deadline' && !detail.startsWith(RECOVERY_DEADLINE_MARKER_PREFIX)
+    detail: recoveryKind(error, read) === 'deadline' && !detail.startsWith(RECOVERY_DEADLINE_MARKER_PREFIX)
       ? `${RECOVERY_DEADLINE_MARKER_PREFIX}${detail}`
       : detail
   };

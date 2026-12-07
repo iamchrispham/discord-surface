@@ -37,7 +37,6 @@ const { createRuntimeLifecycle } = require('./cli/runtime-lifecycle');
 const { AGENT_MESSAGE_MAX_ENCODED_LENGTH } = require('./agent-message');
 const { execFileSync, spawnSync } = require('node:child_process');
 
-const { pathToFileURL } = require('node:url');
 const { SurfaceState, BindingError, PROVIDERS, READINESS, RECOVERY_LIMITS, validateNativeId } = require('./state');
 const { discordIdAfter, readSecret, requireInstalled, waitForRecoveryOperation } = require('./discord');
 const { enrollPublicThread } = require('./discord/thread-enrollment');
@@ -55,7 +54,7 @@ const {
 } = require('./ordinary-codex');
 const { validateClaudeSessionIdentity, validateCodexSessionIdentity, validateCodexSessionIdentityAsync } = require('./native');
 const { ordinaryBind, ordinaryBindingArgs, NATIVE_PROOF_STATUSES, ORDINARY_CODEX_RUNTIME_PID_ENV } = require('./ordinary-bind/codex');
-const { ordinaryClaudeBind: runOrdinaryClaudeBind } = require('./ordinary-bind');
+const { ordinaryClaudeBind: runOrdinaryClaudeBind, resolveCurrentClaudeCaller } = require('./ordinary-bind');
 const { GATEWAY_CAPABILITIES } = require('./ordinary-bind/constants');
 
 const ORDINARY_CLAUDE_RUNTIME_PID_ENV = 'DISCORD_SURFACE_ORDINARY_CLAUDE_RUNTIME_PID';
@@ -348,21 +347,6 @@ function ordinaryClaudeBindCommand(args) {
     lockPath,
     environment: supportsBindLock ? { [ORDINARY_CLAUDE_RUNTIME_PID_ENV]: String(runtime.pid) } : {}
   });
-}
-
-async function resolveCurrentClaudeCaller(dependencies = {}) {
-  if (typeof dependencies.resolveClaudeCaller === 'function') return dependencies.resolveClaudeCaller();
-  const resolverPath = path.join(os.homedir(), '.claude', 'hooks', 'session-chat-binding.mjs');
-  let resolver;
-  try {
-    resolver = await import(pathToFileURL(resolverPath).href);
-  } catch (error) {
-    throw new Error(`Claude caller resolver is unavailable: ${error.message}`);
-  }
-  if (typeof resolver.resolveCurrentCallerSessionChatBinding !== 'function') {
-    throw new Error('Claude caller resolver does not expose resolveCurrentCallerSessionChatBinding');
-  }
-  return resolver.resolveCurrentCallerSessionChatBinding();
 }
 
 async function ordinaryClaudeBind(args, dependencies = {}) {

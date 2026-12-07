@@ -23,6 +23,7 @@ import {
   type BoardChannel,
   type BoardMessage
 } from './discord/board-refresh';
+import { caughtText } from './discord/recovery-fetch';
 import type { ProcessOwnerEvidence } from './state/process-owner-evidence';
 import { OWNER_EVIDENCE, OWNER_EVIDENCE_REASON } from './state/process-owner-evidence';
 
@@ -342,9 +343,10 @@ export async function runBoardRefresh({
   }
   if (mutationRejection.rejected) {
     const outcome = transportOutcome(mutationRejection.reason);
+    const error = caughtText(mutationRejection.reason).slice(0, 300);
     const recorded = state.recordBoardRefreshOutcome(target, admission.attemptId, outcome, {
       statusCode: Number((mutationRejection.reason as { status?: unknown })?.status) || null,
-      error: String((mutationRejection.reason as Error)?.message || mutationRejection.reason).slice(0, 300)
+      error
     });
     // The existing failure or unknown classification is saved. Revalidate after
     // the effect, outside that transport classification, then expose the result.
@@ -354,7 +356,7 @@ export async function runBoardRefresh({
       ...resultFromAdmission(admission, binding),
       status: recorded.outcome,
       outcome: recorded.outcome,
-      error: String((mutationRejection.reason as Error)?.message || mutationRejection.reason).slice(0, 300)
+      error
     };
   }
   // Applied evidence is already persisted. A refusal here must not rewrite it
