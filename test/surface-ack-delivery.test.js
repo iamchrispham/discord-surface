@@ -273,6 +273,38 @@ test('simulated: ACK retries end when the next attempt would fall past 60 second
   }
 });
 
+test('simulated: an ACK retry that starts past 60 seconds, as after a restart, ends without sending', async () => {
+  const state = acknowledgedFixture(['115', '116']);
+  const realNow = Date.now;
+  let clock = 0;
+  Date.now = () => clock;
+  try {
+    for (const [id, failure, reason] of [
+      ['115', { status: 503 }, /^retry window expired$/],
+      ['116', { status: 429, retryAfterMs: 25000 }, /rate limit/]
+    ]) {
+      clock = 0;
+      let sends = 0;
+      const deliver = createAcknowledgmentDelivery({ state, send: async () => {
+        sends += 1;
+        throw Object.assign(new Error('reaction failed'), failure);
+      } });
+      await deliver(id);
+      assert.equal(Number.isFinite(reactionOutcome(state, id).retryAt), true, id);
+      clock = 120000;
+      await deliver(id);
+      const outcome = reactionOutcome(state, id);
+      assert.equal(sends, 1, id);
+      assert.equal(outcome.terminal, true, id);
+      assert.match(outcome.reason, reason, id);
+      assert.equal(isAcknowledgmentPending(state, id, clock), false, id);
+    }
+  } finally {
+    Date.now = realNow;
+    state.close();
+  }
+});
+
 function replyReadyGateway(t, react) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
   const state = acknowledgedFixture(['121']);

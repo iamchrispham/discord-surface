@@ -25,6 +25,10 @@ const ACK_EXPIRED = Object.freeze({
   FAILING: 'retry window expired'
 } as const);
 
+function expired(rateLimited: boolean): { terminal: true; reason: string } {
+  return { terminal: true, reason: rateLimited ? ACK_EXPIRED.RATE_LIMITED : ACK_EXPIRED.FAILING };
+}
+
 export function acknowledgmentFailureStatus(error: unknown): number | null {
   const response = property(error, 'response');
   const candidates = [property(error, 'status'), property(error, 'statusCode'), property(response, 'status'), property(error, 'code')];
@@ -70,6 +74,13 @@ export function createAcknowledgmentDelivery({ state, send }: { state: Acknowled
         return;
       }
       const startedAt = Date.now();
+      const previous = latestAcknowledgmentOutcome(state, id);
+      const firstAttemptAt = isRecord(previous) && Number.isFinite(previous.firstAttemptAt) ? Number(previous.firstAttemptAt) : startedAt;
+      // A restart or a slow drain can start a retry later than the one scheduled.
+      if (startedAt - firstAttemptAt > ACK_RETRY.WINDOW_MS) {
+        outcome(id, ACK_OUTCOMES.UNKNOWN, { firstAttemptAt, ...expired(isRecord(previous) && 'retryAfterMs' in previous) });
+        return;
+      }
       try {
         const sent = await send(message, REACTION.ACKNOWLEDGED);
         const targetMessageId = property(sent, 'targetMessageId');
@@ -101,8 +112,6 @@ export function createAcknowledgmentDelivery({ state, send }: { state: Acknowled
           return;
         }
         const attempt = unknownAcknowledgmentAttempts(state, id) + 1;
-        const previous = latestAcknowledgmentOutcome(state, id);
-        const firstAttemptAt = isRecord(previous) && Number.isFinite(previous.firstAttemptAt) ? Number(previous.firstAttemptAt) : startedAt;
         const retry = {
           ...detail,
           attempt,
@@ -119,12 +128,7 @@ export function createAcknowledgmentDelivery({ state, send }: { state: Acknowled
         const rateLimit = retryAfterMs === null ? {} : { retryAfterMs };
         const retryAt = Date.now() + retryDelay;
         if (retryAt - firstAttemptAt > ACK_RETRY.WINDOW_MS) {
-          outcome(id, ACK_OUTCOMES.UNKNOWN, {
-            ...retry,
-            ...rateLimit,
-            terminal: true,
-            reason: retryAfterMs === null ? ACK_EXPIRED.FAILING : ACK_EXPIRED.RATE_LIMITED
-          });
+          outcome(id, ACK_OUTCOMES.UNKNOWN, { ...retry, ...rateLimit, ...expired(retryAfterMs !== null) });
           return;
         }
         outcome(id, ACK_OUTCOMES.UNKNOWN, { ...retry, ...rateLimit, retryAt });
