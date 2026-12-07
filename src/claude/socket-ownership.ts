@@ -231,10 +231,6 @@ export function quarantineMismatchedSocket(
   };
 }
 
-function errorMessage(error: unknown): string {
-  return String((error as { message?: unknown }).message);
-}
-
 export async function withSocketLock<T>(socketPath: string, action: () => Promise<T>): Promise<T> {
   assertSocketPath(socketPath);
   assertSocketDirectory(socketPath);

@@ -1,16 +1,16 @@
 const { REACTION } = require('../acknowledgment');
 const { READINESS, TRANSPORT_RECEIPT_OUTCOMES } = require('../state');
 const { cancelResponseBody, readRetryAfter, sendDiscordMessage } = require('./http-transport');
-const { caughtError, caughtField } = require('./recovery-fetch');
+const { caughtReader, caughtText } = require('./recovery-fetch');
 
 const isRateLimitText = text => typeof text === 'string' && /^RateLimitError(?:\[|$)/.test(text);
 
 // A field whose getter throws says nothing about the send, so it reads as absent.
-function classifyTransportReceiptError(error) {
-  const [outcome, status, code] = ['outcome', 'status', 'code'].map(key => caughtField(error, key));
+function classifyTransportReceiptError(error, read = caughtReader(error)) {
+  const [outcome, status, code] = ['outcome', 'status', 'code'].map(key => read(key));
   if (outcome === 'not_sent') return 'not_sent';
   if (outcome !== 'sent' && TRANSPORT_RECEIPT_OUTCOMES.includes(outcome)) return outcome;
-  if (status === 429 || code === 429 || isRateLimitText(caughtField(error, 'name')) || isRateLimitText(caughtField(error, 'message'))) return 'rate_limited';
+  if (status === 429 || code === 429 || isRateLimitText(read('name')) || isRateLimitText(read('message'))) return 'rate_limited';
   if ([400, 401, 403, 404].includes(status) || code === 50013) return 'rejected';
   return 'unknown';
 }
@@ -148,8 +148,8 @@ function createTransportReceiptDelivery({ state, sendTransportReceipt, trackRece
         ? { reaction: payload.reaction, targetMessageId: message.id }
         : { receiptMessageId });
     } catch (error) {
-      const failure = caughtError(error);
-      return state.recordTransportReceiptOutcome(message.id, classifyTransportReceiptError(error), { error: String(failure.message || failure).slice(0, 200) });
+      const read = caughtReader(error);
+      return state.recordTransportReceiptOutcome(message.id, classifyTransportReceiptError(error, read), { error: caughtText(error, read).slice(0, 200) });
     }
   }
 

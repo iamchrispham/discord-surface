@@ -9,6 +9,7 @@ import type {
 import type { Attachment } from './attachments';
 export { CLAUDE_PICKUP_ACKNOWLEDGMENT } from './acknowledgment/pickup';
 import { createDefaultMcp } from './claude/default-mcp';
+import { caughtMessage as errorMessage } from './discord/recovery-fetch';
 export { createDefaultMcp } from './claude/default-mcp';
 
 const { MESSAGE_STATES, normalizeAttachments, validateNativeId } = require('../src/state') as {
@@ -69,10 +70,6 @@ interface ClaudeBindingIdentity {
   workspace: string;
   endpoint: string;
   generation: number;
-}
-
-function errorMessage(error: unknown): string {
-  return String((error as { message?: unknown }).message);
 }
 
 function bindingMatchesIdentity(binding: ClaudeBinding | null | undefined, identity: ClaudeBindingIdentity): boolean {
