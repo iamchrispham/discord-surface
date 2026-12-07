@@ -93,7 +93,20 @@ test('compact-store removes exact repeats, keeps the first of each run, and repl
   const next = seededChoice(499);
   const values = [[READINESS.RECOVERING, 'Gateway shard disconnected'], [READINESS.READY, 'Gateway resumed'], [READINESS.GAP, 'history request refused']];
   const generated = new Set();
-  const { stateDir, dbPath } = storeWith(t, ({ readiness, candidate, checkpoint }) => {
+  const repeats = [];
+  const { stateDir, dbPath } = storeWith(t, ({ readiness: append, candidate, checkpoint: cut }) => {
+    const newest = new Map();
+    // A repeat matches its channel's newest fence row, and a candidate writes no fence row.
+    const readiness = (channelId, ...value) => {
+      const id = append(channelId, ...value);
+      if (newest.get(channelId) === `${value}`) repeats.push(id);
+      newest.set(channelId, `${value}`);
+      return id;
+    };
+    const checkpoint = channelId => {
+      newest.set(channelId, 'checkpoint');
+      return cut(channelId);
+    };
     kept.push(readiness('101', READINESS.GAP, 'history request refused'), checkpoint('101'));
     kept.push(readiness('101', READINESS.RECOVERING, 'Gateway shard disconnected'));
     kept.push(readiness('102', READINESS.RECOVERING, 'Gateway shard disconnected'));
@@ -136,6 +149,7 @@ test('compact-store removes exact repeats, keeps the first of each run, and repl
   assert.equal(survivors.size, original.length - swapped.report.removedRepeats);
   assert.deepEqual(removable.filter(id => survivors.has(id)), []);
   assert.deepEqual(kept.filter(id => !survivors.has(id)), []);
+  assert.deepEqual(original.filter(id => !survivors.has(id)), repeats);
   assert.deepEqual(receiptIds(swapped.report.backup), original);
   assert.deepEqual(storeFiles(stateDir), ['surface.sqlite', path.basename(swapped.report.backup)]);
   // Both stores are probed over the original's ids, since compaction can remove the last receipt.
