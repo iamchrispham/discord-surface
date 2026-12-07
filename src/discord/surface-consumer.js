@@ -144,15 +144,21 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     return new Error(`courier dispatch ${status}`);
   }
 
+  // Nothing is sent before the attempt is begun, so a cursor or begin write that never lands ends it not submitted,
+  // and the store's error is the reason the message keeps.
+  function notStoredBeforeAttempt(error) {
+    return { status: COURIER_OUTCOMES.NOT_SUBMITTED, error: caughtError(error) };
+  }
+
   // A cursor stored at once returns at once, so a run whose store works keeps its timing.
-  function storeCursor(dispatchOptions, observerCursor) {
+  function unstoredCursor(dispatchOptions, observerCursor) {
     let stored;
     try {
       stored = dispatchOptions.onCursor?.(observerCursor);
-    } catch {
-      return false;
+    } catch (error) {
+      return notStoredBeforeAttempt(error);
     }
-    return stored instanceof Promise ? stored.then(() => true, () => false) : true;
+    return stored instanceof Promise ? stored.then(() => null, notStoredBeforeAttempt) : null;
   }
 
   async function dispatchAtCourierBoundary(message, _parentProvider, dispatchOptions, selected) {
@@ -169,9 +175,10 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     // ledger write is tried again, and each try checks for the stop first.
     const latest = state.getCourierAttempt?.(message.id);
     if (!latest || state.hasRetiredCourierAttempt(message.id, latest.attempt.receiptId)) {
-      let stored = storeCursor(dispatchOptions, observerCursor);
-      if (stored instanceof Promise) stored = await stored;
-      if (!stored || dispatchOptions.signal?.aborted) {
+      let unstored = unstoredCursor(dispatchOptions, observerCursor);
+      if (unstored instanceof Promise) unstored = await unstored;
+      if (unstored) return unstored;
+      if (dispatchOptions.signal?.aborted) {
         return { status: COURIER_OUTCOMES.NOT_SUBMITTED, error: courierDispatchError(COURIER_OUTCOMES.NOT_SUBMITTED) };
       }
     }
@@ -180,7 +187,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
       try {
         claimed = await claimed;
       } catch (error) {
-        return { status: COURIER_OUTCOMES.NOT_SUBMITTED, error: caughtError(error) };
+        return notStoredBeforeAttempt(error);
       }
     }
     if (!claimed.accepted) {

@@ -1063,18 +1063,23 @@ test('a courier attempt stopped while its begin write fails is sent by the next 
   });
 });
 
-test('a courier attempt whose begin write is refused records the refusal on the message it leaves accepted', async t => {
-  const f = courierFixture(t, { includeInitialAgent: false });
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  humanMessage(f, '9010', 'first');
-  f.state.beginCourierAttempt = () => { throw new StateCorruptError('courier attempt row is corrupt'); };
-  const courierCalls = [];
-  const result = await consumerFor(f, { courierCalls }).processAccepted(f.state.getMessage('9010'));
-  assert.equal(result.status, 'not_submitted');
-  assert.equal(courierCalls.length, 0);
-  assert.equal(f.state.getMessage('9010').state, MESSAGE_STATES.ACCEPTED);
-  assert.match(f.state.getMessage('9010').error, /courier attempt row is corrupt/);
-});
+for (const [site, method, refusal] of [
+  ['cursor', 'setObserverCursor', 'message row is corrupt'],
+  ['begin', 'beginCourierAttempt', 'courier attempt row is corrupt']
+]) {
+  test(`a courier attempt whose ${site} write is refused records the refusal on the message it leaves accepted`, async t => {
+    const f = courierFixture(t, { includeInitialAgent: false });
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    humanMessage(f, '9010', 'first');
+    f.state[method] = () => { throw new StateCorruptError(refusal); };
+    const courierCalls = [];
+    const result = await consumerFor(f, { courierCalls }).processAccepted(f.state.getMessage('9010'));
+    assert.equal(result.status, 'not_submitted');
+    assert.equal(courierCalls.length, 0);
+    assert.equal(f.state.getMessage('9010').state, MESSAGE_STATES.ACCEPTED);
+    assert.equal(f.state.getMessage('9010').error, refusal);
+  });
+}
 
 test('a stop while the courier outcome write is tried again ends the run and leaves the message uncertain, since the courier may hold it', async t => {
   const f = courierFixture(t, { includeInitialAgent: false });
