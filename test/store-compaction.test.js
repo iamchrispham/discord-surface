@@ -58,7 +58,7 @@ function compact(stateDir, ...flags) {
 function compactWithEnvironment(stateDir, environment, ...flags) {
   const result = spawnSync(process.execPath, [CLI, 'compact-store', '--state-dir', stateDir, ...flags],
     { encoding: 'utf8', timeout: 120000, env: { ...process.env, NODE_OPTIONS: '', ...environment } });
-  return { status: result.status, signal: result.signal, report: result.status === 0 ? JSON.parse(result.stdout) : null, stderr: result.stderr };
+  return { status: result.status, signal: result.signal, report: result.status === 0 ? JSON.parse(result.stdout) : null, stderr: result.stderr, pid: result.pid };
 }
 
 function receiptIds(dbPath) {
@@ -362,6 +362,15 @@ test('a swap whose cleanup cannot remove a file still reports the finished swap 
       if (run) spawnSync('chflags', ['nouchg', `${run.dbPath}.maintenance`]);
     }
   });
+
+  await t.test('the temporary lock file, and the lock is still released', t => {
+    const store = repeatedStore(t);
+    const lockPath = `${store.dbPath}.maintenance`;
+    const swapped = compactBounded(store.stateDir, { COMPACT_CHILD_FAIL: 'lock-removal', COMPACT_CHILD_LOCK: lockPath }, '--swap');
+    assertFinishedSwap({ ...store, swapped });
+    assert.ok(swapped.stderr.includes(`could not remove ${lockPath}.${swapped.pid} (EPERM)`), swapped.stderr);
+    assert.equal(fs.existsSync(lockPath), false, 'the lock was left behind');
+  });
 });
 
 test('lock taking refuses a pipe or a link at its temporary file instead of blocking on or following it', async t => {
@@ -379,4 +388,30 @@ test('lock taking refuses a pipe or a link at its temporary file instead of bloc
       assert.deepEqual(receiptIds(dbPath), original);
     });
   }
+});
+
+test('lock taking removes its temporary file when writing it fails', async t => {
+  for (const [fault, reason] of [['lock-write', 'ENOSPC'], ['lock-short-write', 'wrote 1 of'], ['lock-sync', 'EIO']]) {
+    await t.test(fault, t => {
+      const { stateDir, dbPath, original } = repeatedStore(t);
+      const refused = compactBounded(stateDir, { COMPACT_CHILD_FAIL: fault, COMPACT_CHILD_LOCK: `${dbPath}.maintenance` }, '--swap');
+      assert.equal(refused.status, 1, `compact-store ended by ${refused.signal}: ${refused.stderr}`);
+      assert.ok(refused.stderr.includes(reason), refused.stderr);
+      assert.deepEqual(storeFiles(stateDir), ['surface.sqlite']);
+      assert.deepEqual(receiptIds(dbPath), original);
+    });
+  }
+});
+
+test('a swap whose directory sync fails reports it done but not yet durable, names the backup, and exits non-zero', t => {
+  const { stateDir, dbPath, original } = repeatedStore(t);
+  const swapped = compactBounded(stateDir, { COMPACT_CHILD_FAIL: 'directory-sync' }, '--swap');
+  assert.equal(swapped.status, 1, `compact-store ended by ${swapped.signal}: ${swapped.stderr}`);
+  const backup = storeFiles(stateDir).find(name => name.startsWith('surface.sqlite.before-compact-'));
+  assert.deepEqual(storeFiles(stateDir), ['surface.sqlite', backup]);
+  assert.deepEqual(receiptIds(path.join(stateDir, backup)), original);
+  assert.ok(receiptIds(dbPath).length < original.length, 'the compacted store is not in place');
+  assert.ok(swapped.stderr.includes(`kept at ${path.join(stateDir, backup)}`), swapped.stderr);
+  assert.match(swapped.stderr, /done but not yet durable/);
+  assert.match(swapped.stderr, /do not run the swap again/i);
 });

@@ -120,7 +120,14 @@ function swapIn({ dbPath, outputPath, identity, stamp }) {
   const backupPath = `${dbPath}.before-compact-${stamp}`;
   fs.linkSync(dbPath, backupPath);
   fs.renameSync(outputPath, dbPath);
-  fsyncPath(path.dirname(dbPath));
+  try { fsyncPath(path.dirname(dbPath)); }
+  catch (error) {
+    // Still a failure for scripts, but worded so the operator neither swaps again nor restores.
+    throw new Error(`the swap is done but not yet durable: the compacted store is in place and the original is kept at ${backupPath}, `
+      + `but syncing ${path.dirname(dbPath)} failed (${error?.code || error?.message}), so a crash before the next successful sync `
+      + 'could bring back the previous file. Do not run the swap again. Run the Gateway as usual, and check status after the next restart',
+    { cause: error });
+  }
   return backupPath;
 }
 

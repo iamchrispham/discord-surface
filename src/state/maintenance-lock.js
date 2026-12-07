@@ -60,11 +60,11 @@ function removeOrReport(file) {
   catch (error) { process.stderr.write(`discord-surface: could not remove ${file} (${error?.code || error?.message})\n`); }
 }
 
-// Exclusive create refuses an existing pipe or link instead of blocking on or following it.
-function writeSynced(file, text) {
-  const descriptor = fs.openSync(file, 'wx', 0o600);
+function writeSynced(descriptor, text) {
   try {
-    fs.writeSync(descriptor, text);
+    const bytes = Buffer.byteLength(text);
+    const written = fs.writeSync(descriptor, text);
+    if (written !== bytes) throw new Error(`wrote ${written} of ${bytes} bytes of the maintenance lock`);
     fs.fsyncSync(descriptor);
   } finally { fs.closeSync(descriptor); }
 }
@@ -74,8 +74,10 @@ function acquireMaintenanceLock(dbPath) {
   const start = lockOwner().processIdentity(process.pid);
   if (!start) throw new Error('cannot read this process start time, so its maintenance lock could not be told from a reused pid');
   const staging = `${lockPath}.${process.pid}`;
-  writeSynced(staging, JSON.stringify({ pid: process.pid, start, startedAt: new Date().toISOString() }));
+  // Exclusive create refuses an existing pipe or link instead of blocking on or following it.
+  const descriptor = fs.openSync(staging, 'wx', 0o600);
   try {
+    writeSynced(descriptor, JSON.stringify({ pid: process.pid, start, startedAt: new Date().toISOString() }));
     fs.linkSync(staging, lockPath);
   } catch (error) {
     if (error?.code !== 'EEXIST') throw error;
