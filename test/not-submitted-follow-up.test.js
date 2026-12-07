@@ -1165,6 +1165,18 @@ function constraintError() {
   throw new Error('the duplicate insert did not fail');
 }
 
+function missingColumnError() {
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.exec('CREATE TABLE t (a INTEGER); UPDATE t SET b = 1');
+  } catch (error) {
+    return error;
+  } finally {
+    db.close();
+  }
+  throw new Error('the update of a missing column did not fail');
+}
+
 function busyError(dir) {
   const file = path.join(dir, 'busy.sqlite');
   const holder = new DatabaseSync(file);
@@ -1183,20 +1195,44 @@ function busyError(dir) {
   throw new Error('the locked insert did not fail');
 }
 
-test('a dispatch claim that breaks a store constraint ends the dispatch at once instead of being retried', async t => {
+for (const [label, finalError] of [['breaks a store constraint', constraintError], ['names a column the store does not have', missingColumnError]]) {
+  test(`a dispatch claim that ${label} ends the dispatch at once instead of being retried`, async t => {
+    const h = harness(t, { run: async () => submitted() });
+    const failure = finalError();
+    let claims = 0;
+    h.state.claimDispatch = () => {
+      claims += 1;
+      throw failure;
+    };
+    let report;
+    dispatchAndObserve(h.state, '200', h.gateway.providers).then(value => { report = value; });
+    await until(() => report, 'the refused claim to report');
+    assert.equal(report.status, 'rejected');
+    await advanceSeconds(t, 120);
+    assert.equal(claims, 1);
+  });
+}
+
+test('a dispatch claim retries only the SQLite result codes a store can recover from', async t => {
   const h = harness(t, { run: async () => submitted() });
-  const failure = constraintError();
-  let claims = 0;
-  h.state.claimDispatch = () => {
-    claims += 1;
-    throw failure;
-  };
-  let report;
-  dispatchAndObserve(h.state, '200', h.gateway.providers).then(value => { report = value; });
-  await until(() => report, 'the refused claim to report');
-  assert.equal(report.status, 'rejected');
-  await advanceSeconds(t, 120);
-  assert.equal(claims, 1);
+  // Every primary result code in sqlite3.h, and an extended I/O code (SQLITE_IOERR_WRITE).
+  const errcodes = [...Array.from({ length: 28 }, (_, index) => index + 1), 778];
+  const retried = [];
+  for (const errcode of errcodes) {
+    let claims = 0;
+    h.state.claimDispatch = () => {
+      claims += 1;
+      if (claims === 1) throw Object.assign(new Error(`SQLite result ${errcode}`), { code: 'ERR_SQLITE_ERROR', errcode });
+      return { claimed: false, reason: 'claimed again' };
+    };
+    let report;
+    dispatchAndObserve(h.state, '200', h.gateway.providers).then(value => { report = value; });
+    await advanceUntil(t, () => report, `the claim that failed with result ${errcode} to report`);
+    if (report.status === 'claimed again') retried.push(errcode);
+    else assert.deepEqual({ errcode, status: report.status, claims }, { errcode, status: 'rejected', claims: 1 });
+  }
+  // BUSY, LOCKED, NOMEM, READONLY, IOERR, FULL, CANTOPEN, SCHEMA, and SQLITE_IOERR_WRITE through its primary code.
+  assert.deepEqual(retried, [5, 6, 7, 8, 10, 13, 14, 17, 778]);
 });
 
 test('a dispatch claim that finds the store busy is retried, and the message is delivered', async t => {

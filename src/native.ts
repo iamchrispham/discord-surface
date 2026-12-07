@@ -296,8 +296,9 @@ async function storeAgain<T>(call: () => T, failure: unknown, options: StoreRetr
   }
 }
 
-// Primary SQLite result codes a retry cannot change. Busy, locked, I/O, full and read-only stores can recover.
-const FINAL_SQLITE_CODES = Object.freeze({ CORRUPT: 11, CONSTRAINT: 19, NOTADB: 26 } as const);
+// Primary SQLite result codes a retry can clear; every other SQLite error fails the same way on every try. CANTOPEN is
+// the journal open failing while file descriptors run out, SCHEMA another connection's migration between prepare and run.
+const RECOVERABLE_SQLITE_CODES = Object.freeze({ BUSY: 5, LOCKED: 6, NOMEM: 7, READONLY: 8, IOERR: 10, FULL: 13, CANTOPEN: 14, SCHEMA: 17 } as const);
 
 function refusedByState(error: unknown): boolean {
   return error instanceof BindingError || error instanceof AuthorizationError || error instanceof StaleGenerationError ||
@@ -307,6 +308,6 @@ function refusedByState(error: unknown): boolean {
 function finalSqliteError(error: unknown): boolean {
   if (typeof error !== 'object' || error === null) return false;
   const { code, errcode } = error as { code?: unknown; errcode?: unknown };
-  return code === 'ERR_SQLITE_ERROR' && typeof errcode === 'number' &&
-    (Object.values(FINAL_SQLITE_CODES) as number[]).includes(errcode & 0xff);
+  return code === 'ERR_SQLITE_ERROR' &&
+    !(typeof errcode === 'number' && (Object.values(RECOVERABLE_SQLITE_CODES) as number[]).includes(errcode & 0xff));
 }
