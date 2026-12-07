@@ -14,6 +14,7 @@ const { createOwnerAdmission } = require('./owner-admission');
 const { optionalReplyContext } = require('./reply-context-fetch');
 const { createReplyDelivery } = require('./reply-delivery');
 const { caughtError } = require('./recovery-fetch');
+const { notSubmittedRow } = require('./not-submitted-follow-up');
 
 function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDiscordIds, bindingIdentityMatches, eventToInput, classifyReplyError }) {
   const { state, stateDir = path.dirname(state.dbPath), providers, sendReply, sendTransportReceipt, prepareReply, trackReceipt, observeOptions = {},
@@ -112,8 +113,12 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
 
   function blockOnNotSubmitted(message, outcome, ownerEntry) {
     if (outcome?.status !== 'not_submitted') return;
+    const held = notSubmittedRow(state, message.id, outcome);
     try {
-      ownerEntry.dispatchBlocked = !hasCurrentNativeAcknowledgment(state.getMessage(message.id));
+      ownerEntry.dispatchBlocked = !hasCurrentNativeAcknowledgment(held);
+    } catch {
+      // Held until the message itself is retried or acknowledged, so a failed read never lets later messages go first.
+      ownerEntry.dispatchBlocked = true;
     } finally {
       // A refusal must reach the follow-up even when these reads throw, or the queued timed retry sends it again.
       if (outcome.attempted) {

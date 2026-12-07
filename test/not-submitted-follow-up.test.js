@@ -656,6 +656,51 @@ for (const [method, nth] of READS_AFTER_REFUSAL) {
   });
 }
 
+// The reads after these belong to the notice's own attempt record and post, so a throw there costs only that notice.
+const READS_AFTER_FIRST_NO_ANSWER = [['getMessage', 1], ['hasNativeAcknowledgment', 1], ['getMessage', 2]];
+
+for (const [method, nth] of READS_AFTER_FIRST_NO_ANSWER) {
+  test(`a first attempt with no answer keeps its notice, timed retry and session hold when ${method} call ${nth} after it throws`, async t => {
+    const times = [];
+    let answer;
+    const h = harness(t, {
+      run: async () => {
+        times.push(Date.now());
+        return times.length === 1 ? new Promise(resolve => { answer = () => resolve(noAnswer()); }) : submitted();
+      }
+    });
+    const thrown = throwAtReadAfterMark(h.state, method, nth);
+    const first = h.gateway.consumer.handleMessage(h.live('200'));
+    await until(() => times.length === 1, 'the first attempt');
+    h.gateway.consumer.handleMessage(h.live('201')).catch(() => {});
+    await pause(50);
+    answer();
+    assert.equal((await first).status, 'not_submitted');
+    await pause(50);
+    assert.equal(thrown.length, 1);
+    assert.equal(times.length, 1, `the later message went ahead of the held one after a throw ${thrown[0]}`);
+    await advanceUntil(t, () => submittedOrder(h.state).length === 2, 'both deliveries');
+    assert.deepEqual(submittedOrder(h.state), ['200', '201']);
+    assert.equal(times[1] - START, 1000);
+    assert.deepEqual(h.notices().map(notice => notice.content), [RETRY_NOTICE]);
+  });
+}
+
+test('a timed retry queued after the follow-up read throws stands down once the stored row is no longer accepted', async t => {
+  let attempt = 0;
+  const h = harness(t, { run: async () => (++attempt === 1 ? noAnswer() : submitted()) });
+  throwAtReadAfterMark(h.state, 'getMessage', 2);
+  await failOnce(h);
+  assert.equal(h.gateway.recoveryHandoff.keys().includes(KEY), true);
+  await h.gateway.reconcilePending(new Date(Date.now() + 1000).toISOString());
+  await until(() => h.calls.length === 2, 'the recovery pass attempt');
+  await h.gateway.consumer.waitForNativeWork();
+  assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.REPLIED);
+  await standsDown(t, h);
+  assert.equal(h.calls.length, 2);
+  assert.deepEqual(submittedOrder(h.state), ['200']);
+});
+
 test('a parent dispatch resumed after a restart gets the notice and the timer, and the next message follows', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: START });
   const f = courierFixture(t, { includeInitialAgent: false });
