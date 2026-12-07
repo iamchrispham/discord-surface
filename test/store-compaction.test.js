@@ -273,4 +273,20 @@ test('compact-store refuses, and changes nothing, while the store may be written
     assert.ok(refused.stderr.includes(`an unreadable maintenance lock remains at ${dbPath}.maintenance; remove it`), refused.stderr);
     assert.deepEqual(receiptIds(dbPath), original);
   });
+
+  await t.test('a lock that cannot be read refuses every opener and names the file', t => {
+    const { stateDir, dbPath, original } = repeatedStore(t);
+    const lockPath = `${dbPath}.maintenance`;
+    // A directory fails the read with EISDIR even for root, which reads past file permissions.
+    fs.mkdirSync(lockPath);
+    const refusal = text => text.includes(lockPath) && /store itself is intact/.test(text) && /no compact-store is running/.test(text);
+    assert.throws(() => new SurfaceState(dbPath), error => refusal(error.message));
+    const status = spawnSync(process.execPath, [CLI, 'status', '--state-dir', stateDir], { encoding: 'utf8', timeout: 60000 });
+    assert.equal(status.status, 1);
+    assert.ok(refusal(status.stderr), status.stderr);
+    const refused = compact(stateDir, '--swap');
+    assert.equal(refused.status, 1);
+    assert.ok(refused.stderr.includes(`an unreadable maintenance lock remains at ${lockPath}; remove it`), refused.stderr);
+    assert.deepEqual(receiptIds(dbPath), original);
+  });
 });
