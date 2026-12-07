@@ -60,8 +60,7 @@ function heldParentRequestIds(state, parentChannelIds, affectedThreadIds = null)
   const affectedValues = affectedThreadIds ? [...affectedThreadIds] : [];
   const affected = affectedValues.length > 0 ? new Set(affectedValues) : null;
   const accepted = state.db.prepare("SELECT discord_id FROM messages WHERE channel_id=? AND state='accepted' ORDER BY created_at, rowid");
-  return parentChannelIds.flatMap(channelId => accepted.all(channelId)
-    .map(row => state.getMessage(row.discord_id))
+  return parentChannelIds.flatMap(channelId => state.readMessages(accepted.all(channelId).map(row => row.discord_id))
     .filter(message => isLegacyParentRequest(message) &&
       (!affected || !message.agentRoute || affected.has(message.agentRoute)))
     .map(message => message.id));

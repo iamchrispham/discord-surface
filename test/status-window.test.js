@@ -271,7 +271,7 @@ test('status names an owed failure notice whose message is unreadable and prints
   const { stateDir, dbPath, owed } = owedStore(t, ({ state, message }) => {
     const [unreadable, printed] = [0, 1].map(index => message(index, MESSAGE_STATES.DISPATCH_FAILED));
     corruptAttachments(state, unreadable);
-    assert.throws(() => state.listOwedFailureNotices(), /message attachments are invalid/);
+    assert.deepEqual(state.listOwedFailureNotices().map(owedMessage => owedMessage.id), [printed]);
     return { printed: [printed], unreadable };
   });
   assertUnreadableMessage(stateDir, dbPath, owed);

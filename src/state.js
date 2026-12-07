@@ -1414,6 +1414,10 @@ class SurfaceState {
     return messageReadHandlers.getMessage.apply(this, arguments);
   }
 
+  readMessages(ids, unreadable) {
+    return messageReadHandlers.readMessages.apply(this, arguments);
+  }
+
   getMessageRowId(messageId) {
     return messageReadHandlers.getMessageRowId.apply(this, arguments);
   }

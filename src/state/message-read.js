@@ -128,6 +128,22 @@ getMessage(messageId) {
     return message;
   },
 
+// A row the decoder refuses is left as it is for the operator, so it never stops the others. Any other error throws.
+readMessages(ids, unreadable = []) {
+    return ids.flatMap(id => {
+      try {
+        const message = this.getMessage(id);
+        // getMessage looks a row up by its id, so a row whose id is NULL reads as no message.
+        if (!message) throw new StateCorruptError('message row has no id');
+        return [message];
+      } catch (error) {
+        if (!(error instanceof StateCorruptError)) throw error;
+        unreadable.push({ read: 'message', messageId: id, error: error.message });
+        return [];
+      }
+    });
+  },
+
 getMessageRowId(messageId) {
     const row = this.db.prepare('SELECT rowid FROM messages WHERE discord_id=?').get(messageId);
     return row ? Number(row.rowid) : null;
@@ -148,8 +164,8 @@ countMessagesByState() {
 
 listMessagesInStates(states, includeMessageId) {
     const placeholders = states.map(() => '?').join(', ');
-    return this.db.prepare(`SELECT discord_id FROM messages WHERE state IN (${placeholders}) OR discord_id=? ORDER BY created_at, rowid`)
-      .all(...states, includeMessageId).map(row => this.getMessage(row.discord_id));
+    return this.readMessages(this.db.prepare(`SELECT discord_id FROM messages WHERE state IN (${placeholders}) OR discord_id=? ORDER BY created_at, rowid`)
+      .all(...states, includeMessageId).map(row => row.discord_id));
   }
   };
 }

@@ -35,17 +35,8 @@ function createStatusHistoryHandlers({ ACTIVE_STATES, DECISION_RECEIPT_KINDS, St
       ORDER BY created_at, rowid`).all(STATUS_WINDOW.NEWEST_MESSAGES, owed.messageIds, ...states, ...states, STATUS_WINDOW.OLDEST_OWED_MESSAGES);
     return {
       leftOut: Math.max(0, Number(rows[0]?.owed_total ?? 0) - STATUS_WINDOW.OLDEST_OWED_MESSAGES),
-      messages: decodedMessages(state, rows.map(row => row.discord_id), unreadable)
+      messages: state.readMessages(rows.map(row => row.discord_id), unreadable)
     };
-  }
-
-  // getMessage looks a row up by its id, so a row whose id is NULL reads as no message.
-  function decodedMessages(state, ids, unreadable) {
-    return ids.flatMap(id => decoded(unreadable, { read: 'message', messageId: id }, () => {
-      const message = state.getMessage(id);
-      if (!message) throw new StateCorruptError('message row has no id');
-      return message;
-    }));
   }
 
   // A courier delivery's binding check can reach a watcher-notice receipt that getMessage never read.
@@ -60,7 +51,7 @@ function createStatusHistoryHandlers({ ACTIVE_STATES, DECISION_RECEIPT_KINDS, St
   function statusHistory({ all = false } = {}) {
     const unreadable = [];
     const owed = all ? null : owedWork(this, unreadable);
-    const { messages, leftOut } = all ? { messages: decodedMessages(this, this.listMessageIds(), unreadable), leftOut: 0 }
+    const { messages, leftOut } = all ? { messages: this.readMessages(this.listMessageIds(), unreadable), leftOut: 0 }
       : windowMessages(this, owed, unreadable);
     const courierDeliveries = decodedCourierDeliveries(this, messages, unreadable);
     const plural = leftOut === 1 ? '' : 's';
