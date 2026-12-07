@@ -1,9 +1,17 @@
 function createTransportReceiptHandlers({
   assertText, BindingError, MESSAGE_STATES, INTERACTION_TRANSPORT, READINESS, bindingMatchesExpected,
-  parseJson, TRANSPORT_RECEIPT_ATTEMPT, TRANSPORT_RECEIPT_OUTCOME, TRANSPORT_RECEIPT_OUTCOMES, NOT_SUBMITTED_NOTICE_RECEIPTS, discordNonce
+  parseJson, TRANSPORT_RECEIPT_ATTEMPT, TRANSPORT_RECEIPT_OUTCOME, TRANSPORT_RECEIPT_OUTCOMES, NOT_SUBMITTED_NOTICE_RECEIPTS,
+  DISPATCH_FAILED_NOTICE_RECEIPTS, discordNonce
 }) {
   function transportReceiptNonce(messageId) {
     return discordNonce(`transport:${messageId}`, 0);
+  }
+
+  // A failure notice is its own notice: one already sent for a retry does not stand in for it.
+  function noticeKind(detail) {
+    return detail?.failed === true
+      ? { receipts: DISPATCH_FAILED_NOTICE_RECEIPTS, state: MESSAGE_STATES.DISPATCH_FAILED, part: 1 }
+      : { receipts: NOT_SUBMITTED_NOTICE_RECEIPTS, state: MESSAGE_STATES.ACCEPTED, part: 0 };
   }
 
   return {
@@ -90,15 +98,16 @@ function createTransportReceiptHandlers({
   // The attempt row is written before the send, so a failed, unknown or interrupted send is never followed by a second post.
   beginNotSubmittedNotice(messageId, detail = {}) {
     assertText(messageId, 'messageId', 128);
+    const kind = noticeKind(detail);
     return this.transaction(() => {
-      if (this.db.prepare('SELECT 1 FROM receipts WHERE discord_id=? AND kind=? LIMIT 1').get(messageId, NOT_SUBMITTED_NOTICE_RECEIPTS.ATTEMPT)) {
+      if (this.db.prepare('SELECT 1 FROM receipts WHERE discord_id=? AND kind=? LIMIT 1').get(messageId, kind.receipts.ATTEMPT)) {
         return { started: false, reason: 'already-attempted' };
       }
       const message = this.getMessage(messageId);
-      if (message?.state !== MESSAGE_STATES.ACCEPTED) return { started: false, reason: 'message-not-accepted' };
+      if (message?.state !== kind.state) return { started: false, reason: `message-not-${kind.state}` };
       if (!this.currentMessageBinding(message).current) return { started: false, reason: 'stale-authority' };
-      const nonce = discordNonce(`not-submitted-notice:${messageId}`, 0);
-      this.receipt(messageId, NOT_SUBMITTED_NOTICE_RECEIPTS.ATTEMPT, { ...detail, nonce });
+      const nonce = discordNonce(`not-submitted-notice:${messageId}`, kind.part);
+      this.receipt(messageId, kind.receipts.ATTEMPT, { ...detail, nonce });
       return { started: true, nonce };
     });
   },
@@ -106,9 +115,10 @@ function createTransportReceiptHandlers({
   recordNotSubmittedNoticeOutcome(messageId, outcome, detail = {}) {
     assertText(messageId, 'messageId', 128);
     if (!TRANSPORT_RECEIPT_OUTCOMES.includes(outcome)) throw new BindingError('invalid not-submitted notice outcome');
+    const { receipts } = noticeKind(detail);
     return this.transaction(() => {
-      if (this.db.prepare('SELECT 1 FROM receipts WHERE discord_id=? AND kind=? LIMIT 1').get(messageId, NOT_SUBMITTED_NOTICE_RECEIPTS.OUTCOME)) return false;
-      this.receipt(messageId, NOT_SUBMITTED_NOTICE_RECEIPTS.OUTCOME, { ...detail, outcome });
+      if (this.db.prepare('SELECT 1 FROM receipts WHERE discord_id=? AND kind=? LIMIT 1').get(messageId, receipts.OUTCOME)) return false;
+      this.receipt(messageId, receipts.OUTCOME, { ...detail, outcome });
       return true;
     });
   },

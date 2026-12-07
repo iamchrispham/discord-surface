@@ -29,8 +29,9 @@ function notSubmitted(error: unknown, noAnswer = false): CodexRunResult {
   return { status: DISPATCH_STATUSES.NOT_SUBMITTED, error: asNativeError(error), ...(noAnswer ? { noAnswer } : {}) };
 }
 
-function rpcFailure(method: string, error: RpcError): Error {
-  return new Error(`Codex ${method} failed (${String(error.code)}): ${String(error.message)}`);
+// A parsed error reply to our own request id: the server answered and queued nothing.
+function refused(method: string, error: RpcError): CodexRunResult {
+  return { status: DISPATCH_STATUSES.NOT_SUBMITTED, error: new Error(`Codex ${method} failed (${String(error.code)}): ${String(error.message)}`), refused: true };
 }
 
 function signalGroup(pid: number | undefined, signal: NodeJS.Signals): void {
@@ -76,7 +77,7 @@ export function runCodex(command: string, submission: CodexQueueSubmission, opti
     const onMessage = (message: RpcMessage) => {
       if (outcome || message.method !== undefined) return;
       if (message.id === INITIALIZE_ID && !written) {
-        if (message.error) return fail(rpcFailure('initialize', message.error));
+        if (message.error) return settle(refused('initialize', message.error), 'SIGTERM');
         send({ method: 'initialized' });
         send({
           id: QUEUE_ID,
@@ -90,7 +91,7 @@ export function runCodex(command: string, submission: CodexQueueSubmission, opti
         written = true;
       } else if (message.id === QUEUE_ID && written) {
         // An error reply is definite: the server refused before anything was queued.
-        settle(message.error ? notSubmitted(rpcFailure('thread/queue/add', message.error)) : { status: DISPATCH_STATUSES.SUBMITTED }, null);
+        settle(message.error ? refused('thread/queue/add', message.error) : { status: DISPATCH_STATUSES.SUBMITTED }, null);
       }
     };
 

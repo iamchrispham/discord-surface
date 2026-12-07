@@ -139,6 +139,7 @@ const TRANSPORT_RECEIPT_ATTEMPT = 'transport-receipt-attempt';
 const TRANSPORT_RECEIPT_OUTCOME = 'transport-receipt-outcome';
 const TRANSPORT_RECEIPT_OUTCOMES = Object.freeze(['sent', 'not_sent', 'rejected', 'rate_limited', 'unknown', 'stale']);
 const NOT_SUBMITTED_NOTICE_RECEIPTS = Object.freeze({ ATTEMPT: 'not-submitted-notice-attempt', OUTCOME: 'not-submitted-notice-outcome' });
+const DISPATCH_FAILED_NOTICE_RECEIPTS = Object.freeze({ ATTEMPT: 'dispatch-failed-notice-attempt', OUTCOME: 'dispatch-failed-notice-outcome' });
 const NATIVE_ACK_RECEIPT = 'native-ack';
 const REPLY_COMPLETED_WITHOUT_POST = 'reply-completed-without-post';
 
@@ -316,7 +317,8 @@ const messageDispatchHandlers = createMessageDispatchHandlers({ BindingError, St
 
 const transportReceiptHandlers = createTransportReceiptHandlers({
   assertText, BindingError, MESSAGE_STATES, INTERACTION_TRANSPORT, READINESS, bindingMatchesExpected,
-  parseJson, TRANSPORT_RECEIPT_ATTEMPT, TRANSPORT_RECEIPT_OUTCOME, TRANSPORT_RECEIPT_OUTCOMES, NOT_SUBMITTED_NOTICE_RECEIPTS, discordNonce
+  parseJson, TRANSPORT_RECEIPT_ATTEMPT, TRANSPORT_RECEIPT_OUTCOME, TRANSPORT_RECEIPT_OUTCOMES, NOT_SUBMITTED_NOTICE_RECEIPTS,
+  DISPATCH_FAILED_NOTICE_RECEIPTS, discordNonce
 });
 
 function assertText(value, name, max = 512) {
@@ -1123,6 +1125,8 @@ class SurfaceState {
 
   markNotSubmitted(messageId, error) { return messageDispatchHandlers.markNotSubmitted.apply(this, arguments); }
 
+  markDispatchFailed(messageId, error) { return messageDispatchHandlers.markDispatchFailed.apply(this, arguments); }
+
   transition(messageId, expected, next, kind, error) { return messageDispatchHandlers.transition.apply(this, arguments); }
 
   nativeReplyFilePreparation(messageId) {
@@ -1493,6 +1497,7 @@ module.exports = {
   TRANSPORT_RECEIPT_OUTCOME,
   TRANSPORT_RECEIPT_OUTCOMES,
   NOT_SUBMITTED_NOTICE_RECEIPTS,
+  DISPATCH_FAILED_NOTICE_RECEIPTS,
   INTERACTION_ORIGIN,
   INTERACTION_TRANSPORT,
   NATIVE_ACK_RECEIPT,

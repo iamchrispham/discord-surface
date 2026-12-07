@@ -98,6 +98,7 @@ export interface NativeState {
   claimDispatch: (messageId: string) => DispatchClaim;
   markSubmitted: (messageId: string, cursor?: PersistedObserverCursor | null, marker?: string | null) => NativeMessage | null | undefined;
   markNotSubmitted: (messageId: string, error?: unknown) => NativeMessage | null | undefined;
+  markDispatchFailed: (messageId: string, error?: unknown) => NativeMessage | null | undefined;
   markUncertain: (messageId: string, error?: unknown) => NativeMessage | null | undefined;
   markObservationUnavailable: (messageId: string, detail?: unknown) => NativeMessage | null | undefined;
   recordNativeReply: (input: NativeReplyInput) => NativeReplyReceipt;
@@ -124,6 +125,8 @@ export interface DispatchOutcome {
   cursor?: PersistedObserverCursor | null;
   endpointUnavailable?: boolean;
   noAnswer?: boolean;
+  // Set only for a parsed error reply to the Gateway's own request, or its checks before the app server starts.
+  refused?: boolean;
 }
 
 export interface DispatchOptions {
@@ -185,7 +188,7 @@ export interface CodexRunOptions {
 
 export type CodexRunResult =
   | { status: typeof DISPATCH_STATUSES.SUBMITTED }
-  | { status: typeof DISPATCH_STATUSES.NOT_SUBMITTED | typeof DISPATCH_STATUSES.UNCERTAIN; error: Error; noAnswer?: boolean };
+  | { status: typeof DISPATCH_STATUSES.NOT_SUBMITTED | typeof DISPATCH_STATUSES.UNCERTAIN; error: Error; noAnswer?: boolean; refused?: boolean };
 
 export interface ObserveCodexOptions {
   marker?: string;

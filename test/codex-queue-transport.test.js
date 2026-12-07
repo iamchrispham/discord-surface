@@ -119,17 +119,42 @@ for (const mode of ['error-32601', 'error-32600', 'error-32603']) {
     assert.equal(outcome.status, DISPATCH_STATUSES.NOT_SUBMITTED);
     assert.match(outcome.error.message, new RegExp(mode.slice(5)));
     assert.equal(outcome.noAnswer, undefined);
+    assert.equal(outcome.refused, true);
     assert.equal(f.requests().at(-1).method, 'thread/queue/add');
   });
 }
 
-for (const [mode, noAnswer] of [['init-error', undefined], ['exit-before-init', true]]) {
+for (const [mode, noAnswer, refused] of [['init-error', undefined, true], ['exit-before-init', true, undefined]]) {
   test(`${mode} before the queue request is not submitted and sends nothing`, async t => {
     const f = fakeCodex(t, mode);
     const outcome = await runCodex(f.command, SUBMISSION, f.options);
     assert.equal(outcome.status, DISPATCH_STATUSES.NOT_SUBMITTED);
     assert.equal(outcome.noAnswer, noAnswer);
+    assert.equal(outcome.refused, refused);
     assert.equal(f.requests().some(request => request.method === 'thread/queue/add'), false);
+  });
+}
+
+test('an oversized line before the queue request is not submitted and is not a refusal', async t => {
+  const f = fakeCodex(t, 'oversized-before-init');
+  const outcome = await runCodex(f.command, SUBMISSION, f.options);
+  assert.equal(outcome.status, DISPATCH_STATUSES.NOT_SUBMITTED);
+  assert.match(outcome.error.message, /oversized line/);
+  assert.equal(outcome.noAnswer, undefined);
+  assert.equal(outcome.refused, undefined);
+  assert.equal(await waitForExit(f.launches()[0].pid), true);
+});
+
+for (const [label, message] of [['an invalid thread id', { nativeId: 'not-a-uuid' }], ['a session root outside sessions', { sessionRoot: '/tmp' }]]) {
+  test(`Codex dispatch refuses ${label} before it starts the app server`, async t => {
+    const f = fakeCodex(t);
+    const outcome = await new CodexProvider({ command: f.command, root: f.root }).dispatch({
+      id: '516001', channelId: '1000', guildId: '100', provider: 'codex', nativeId: THREAD, generation: 1,
+      workspace: f.dir, sessionRoot: f.root, content: 'refused before start', state: 'dispatching', ...message
+    });
+    assert.equal(outcome.status, DISPATCH_STATUSES.NOT_SUBMITTED);
+    assert.equal(outcome.refused, true);
+    assert.deepEqual(f.entries(), []);
   });
 }
 
@@ -138,6 +163,7 @@ test('a missing Codex command is not submitted', async t => {
   const outcome = await runCodex(path.join(f.dir, 'no-such-codex'), SUBMISSION, f.options);
   assert.equal(outcome.status, DISPATCH_STATUSES.NOT_SUBMITTED);
   assert.equal(outcome.noAnswer, true);
+  assert.equal(outcome.refused, undefined);
 });
 
 test('an already aborted send is not submitted and starts no process', async t => {
@@ -145,6 +171,7 @@ test('an already aborted send is not submitted and starts no process', async t =
   const outcome = await runCodex(f.command, SUBMISSION, { ...f.options, signal: AbortSignal.abort() });
   assert.equal(outcome.status, DISPATCH_STATUSES.NOT_SUBMITTED);
   assert.equal(outcome.noAnswer, undefined);
+  assert.equal(outcome.refused, undefined);
   assert.deepEqual(f.entries(), []);
 });
 
@@ -183,6 +210,7 @@ test('a timeout before the queue request is not submitted and kills the child', 
   const outcome = await timeoutAfterRequest(t, f, 'initialize');
   assert.equal(outcome.status, DISPATCH_STATUSES.NOT_SUBMITTED);
   assert.equal(outcome.noAnswer, true);
+  assert.equal(outcome.refused, undefined);
   assert.match(outcome.error.message, /did not reply within 300 ms/);
   assert.equal(await waitForExit(f.launches()[0].pid), true);
 });

@@ -245,7 +245,10 @@ export async function dispatchAndObserve(
   }
   if (outcome.status === DISPATCH_STATUSES.NOT_SUBMITTED) {
     try { options.onNativeUnavailable?.(message, outcome.error, outcome); } catch {}
-    const marked = state.markNotSubmitted(message.id, outcome.error);
+    // Only the provider's own dispatch can refuse: a hold or a stand-in outcome leaves the message for a later attempt.
+    const marked = attempted && outcome.refused === true
+      ? state.markDispatchFailed(message.id, outcome.error)
+      : state.markNotSubmitted(message.id, outcome.error);
     return reportOutcome({
       status: DISPATCH_STATUSES.NOT_SUBMITTED,
       message: marked,

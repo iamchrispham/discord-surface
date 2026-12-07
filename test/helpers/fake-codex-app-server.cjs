@@ -43,6 +43,7 @@ function handle(request) {
   if (request.method === 'initialize') {
     if (mode === 'hang-before-init') return;
     if (mode === 'init-error') return reply({ id: request.id, error: { code: -32600, message: 'initialize refused' } });
+    if (mode === 'oversized-before-init') return process.stdout.write('x'.repeat(1024 * 1024 + 1));
     reply({ method: 'configWarning', params: { summary: 'noise before the reply' } });
     reply({ id: request.id, method: 'item/tool/requestUserInput', params: {} });
     reply({ id: 2, result: { queuedSubmission: { id: 'unrequested' } } });

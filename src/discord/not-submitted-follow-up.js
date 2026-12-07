@@ -22,23 +22,29 @@ function reasonText(error) {
 function notSubmittedNoticeText(error, retrying) {
   const reason = reasonText(error);
   return retrying
-    ? `A delivery attempt for this message got no answer: ${reason}. The Gateway will retry it on its own, and a refused retry waits for a restart or reconnect.`
+    ? `A delivery attempt for this message got no answer: ${reason}. The Gateway will retry it on its own.`
     : `A delivery attempt for this message did not go through: ${reason}. It will be tried again when the Gateway restarts or its connection recovers.`;
 }
 
-// After a real dispatch ends not submitted: one durable notice on the message, and a timed retry when the app server gave
-// no answer. The recovery hand-off owns the timer, so stop clears it and a hung attempt holds no other work.
+function dispatchFailedNoticeText(error) {
+  return `This message was not delivered: ${reasonText(error)}. It will not be tried again.`;
+}
+
+// After a real dispatch ends not submitted: one durable notice on the message, a timed retry when the app server gave
+// no answer, and one more notice if a refusal ends it. The recovery hand-off owns the timer, so stop clears it and a hung
+// attempt holds no other work.
 function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, stopping, track }) {
   // One entry per message with a timed retry queued. A refusal on any path marks it, so the retry stands down, and a
   // later attempt with no answer starts a fresh entry. Memory only, as the queued retry is.
   const queuedRetries = new Map();
 
-  function sendNotice(message, outcome) {
+  function sendNotice(message, outcome, failed = false) {
     const retrying = outcome.noAnswer === true;
+    const kind = failed ? { failed } : {};
     let started;
-    try { started = state.beginNotSubmittedNotice(message.id, { retrying }); } catch { return; }
+    try { started = state.beginNotSubmittedNotice(message.id, failed ? kind : { retrying }); } catch { return; }
     if (!started.started) return;
-    const content = notSubmittedNoticeText(outcome.error, retrying);
+    const content = failed ? dispatchFailedNoticeText(outcome.error) : notSubmittedNoticeText(outcome.error, retrying);
     track((async () => {
       try {
         const sent = await send(message, {
@@ -50,9 +56,9 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
         });
         const noticeMessageId = sent?.id || sent?.messageId;
         state.recordNotSubmittedNoticeOutcome(message.id, noticeMessageId ? 'sent' : 'unknown',
-          noticeMessageId ? { noticeMessageId } : { error: 'Discord did not return a notice message id' });
+          { ...kind, ...(noticeMessageId ? { noticeMessageId } : { error: 'Discord did not return a notice message id' }) });
       } catch (error) {
-        try { state.recordNotSubmittedNoticeOutcome(message.id, classifyTransportReceiptError(error), { error: reasonText(error).slice(0, 200) }); } catch {}
+        try { state.recordNotSubmittedNoticeOutcome(message.id, classifyTransportReceiptError(error), { ...kind, error: reasonText(error).slice(0, 200) }); } catch {}
       }
     })());
   }
@@ -81,7 +87,9 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
     const queued = outcome.noAnswer !== true && queuedRetries.get(message.id);
     if (queued) queued.refused = true;
     const held = state.getMessage(message.id);
-    if (stopping() || held?.state !== MESSAGE_STATES.ACCEPTED || !FOLLOW_UP_PROVIDERS.includes(held.provider)) return;
+    if (stopping() || !FOLLOW_UP_PROVIDERS.includes(held?.provider)) return;
+    if (held.state === MESSAGE_STATES.DISPATCH_FAILED) return sendNotice(message, outcome, true);
+    if (held.state !== MESSAGE_STATES.ACCEPTED) return;
     sendNotice(message, outcome);
     if (outcome.noAnswer !== true) return;
     queuedRetries.set(message.id, { refused: false });

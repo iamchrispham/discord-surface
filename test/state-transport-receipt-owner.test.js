@@ -14,7 +14,7 @@ const METHODS = ['getTransportReceipt', 'beginTransportReceipt', 'authorizeTrans
 const DEPENDENCIES = [
   'assertText', 'BindingError', 'MESSAGE_STATES', 'INTERACTION_TRANSPORT', 'READINESS', 'bindingMatchesExpected',
   'parseJson', 'TRANSPORT_RECEIPT_ATTEMPT', 'TRANSPORT_RECEIPT_OUTCOME', 'TRANSPORT_RECEIPT_OUTCOMES', 'NOT_SUBMITTED_NOTICE_RECEIPTS',
-  'discordNonce'
+  'DISPATCH_FAILED_NOTICE_RECEIPTS', 'discordNonce'
 ];
 const OWNER_STATES = ['preloaded', 'absent'];
 
