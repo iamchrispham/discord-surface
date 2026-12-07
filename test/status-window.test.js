@@ -301,6 +301,51 @@ test('status --all names an unreadable message and prints every other one', t =>
   assert.deepEqual(output.messages.map(message => message.id), storeRows(dbPath).messageIds.filter(id => id !== unreadable));
 });
 
+test('status in both modes names a message whose content is not text, and one with no id, and prints the rest', t => {
+  let ids;
+  const { stateDir } = storeWith(t, ({ state, message }) => {
+    ids = [0, 1, 2, 3].map(index => message(index, MESSAGE_STATES.REPLIED));
+    state.db.prepare("UPDATE messages SET content=X'00' WHERE discord_id=?").run(ids[1]);
+    // The store's foreign key check refuses to open over a receipt that names a missing message.
+    state.db.prepare('DELETE FROM receipts WHERE discord_id=?').run(ids[2]);
+    state.db.prepare('UPDATE messages SET discord_id=NULL WHERE discord_id=?').run(ids[2]);
+  });
+  for (const flags of [[], ['--all']]) {
+    const result = status(stateDir, ...flags);
+    assert.equal(result.status, 0, `${flags} ${result.stderr}`);
+    const output = JSON.parse(result.stdout);
+    assert.deepEqual(output.window.unreadable.map(row => [row.read, row.messageId]), [['message', ids[1]], ['message', null]], `${flags}`);
+    assert.match(output.window.unreadable[0].error, /^message content /, `${flags}`);
+    assert.match(output.window.unreadable[1].error, /^message row has no id/, `${flags}`);
+    assert.deepEqual(output.messages.map(message => message.id), [ids[0], ids[3]], `${flags}`);
+  }
+});
+
+test('status in both modes names a courier delivery whose watcher notice is unreadable and prints the rest', t => {
+  const f = createFixture(t);
+  const other = String(Number(f.messageId) + 1);
+  assert.equal(f.state.acceptDiscordMessage({ id: other, guildId: '100', channelId: '2000', authorId: 'agent-bot', isBot: true, attachments: [],
+    content: encodeAgentMessage({ ...f.packet, id: `request-${other}` }, TOKEN) }, { ready: true, expectedBinding: f.binding, agentToken: TOKEN }).accepted, true);
+  for (const id of [f.messageId, other]) submitCourierAttempt(f, { messageId: id });
+  // Two tampered rows: an agent receipt naming another author sends the binding check to the watcher notice, which is malformed.
+  f.state.db.prepare("UPDATE receipts SET detail=json_set(detail, '$.authorId', 'someone-else') WHERE discord_id=? AND kind='agent-message'")
+    .run(f.messageId);
+  f.state.receipt(f.messageId, 'watcher-notice', { journal: 'tampered' });
+  assert.equal(f.state.getMessage(f.messageId).id, f.messageId);
+  assert.throws(() => f.state.getCourierDeliveryStatus(f.messageId), /watcher notice provenance is malformed/);
+  const printed = f.state.getCourierDeliveryStatus(other);
+  assert.equal(printed.length, 1);
+  for (const flags of [[], ['--all']]) {
+    const result = status(f.dir, '--db', f.dbPath, ...flags);
+    assert.equal(result.status, 0, `${flags} ${result.stderr}`);
+    const output = JSON.parse(result.stdout);
+    assert.deepEqual(output.window.unreadable,
+      [{ read: 'courier delivery', messageId: f.messageId, error: 'watcher notice provenance is malformed' }], `${flags}`);
+    assert.deepEqual(output.messages.map(message => message.id), [f.messageId, other], `${flags}`);
+    assert.deepEqual(output.courierDeliveries, printed, `${flags}`);
+  }
+});
+
 test('status prints the oldest 200 owed messages and says how many it left out', t => {
   const { stateDir, dbPath, owed } = owedStore(t, ({ state, message }) =>
     Array.from({ length: 205 }, (_, index) => acknowledged(state, message(1000 + index, MESSAGE_STATES.SUBMITTED))));

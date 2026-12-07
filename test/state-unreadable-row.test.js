@@ -238,6 +238,33 @@ for (const [label, reason, corrupt] of UNREADABLE) {
   });
 }
 
+// SQLite keeps a blob in a TEXT column, and text, a real or a blob in an INTEGER one.
+const WRONG_VALUES = { TEXT: ['CAST(discord_id AS BLOB)'], INTEGER: ["'x'", '2.5', 'CAST(discord_id AS BLOB)'] };
+
+test('getMessage reports every column of the messages schema holding the wrong type as a corrupt row', () => {
+  const { dir, state } = fixture();
+  try {
+    state.bind({ channelId: 'channel-codex', guildId: 'guild-1', provider: 'codex', nativeId: CODEX_ID, workspace: dir }, { intakeCutoff: '100' });
+    state.db.exec('PRAGMA foreign_keys = OFF');
+    const columns = state.db.prepare("SELECT name, type FROM pragma_table_info('messages')").all();
+    let next = 300;
+    for (const { name, type } of columns) {
+      assert.ok(WRONG_VALUES[type], `messages.${name} is declared ${type}: add its wrong values to WRONG_VALUES`);
+      for (const value of WRONG_VALUES[type]) {
+        const id = String(next++);
+        readyMessage(state, id);
+        assert.equal(state.getMessage(id).id, id);
+        state.db.prepare(`UPDATE messages SET ${name}=${value} WHERE discord_id=?`).run(id);
+        const key = name === 'discord_id' ? Buffer.from(id) : id;
+        assert.throws(() => state.getMessage(key), error => error instanceof StateCorruptError && error.message.startsWith(`message ${name} `),
+          `${name}=${value}`);
+      }
+    }
+  } finally {
+    state.close();
+  }
+});
+
 test('getMessage leaves a database failure unclassified so callers retry it', () => {
   const { dir, state } = fixture();
   try {

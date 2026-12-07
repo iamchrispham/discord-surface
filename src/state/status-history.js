@@ -39,8 +39,22 @@ function createStatusHistoryHandlers({ ACTIVE_STATES, DECISION_RECEIPT_KINDS, St
     };
   }
 
+  // getMessage looks a row up by its id, so a row whose id is NULL reads as no message.
   function decodedMessages(state, ids, unreadable) {
-    return ids.flatMap(id => decoded(unreadable, { read: 'message', messageId: id }, () => state.getMessage(id)));
+    return ids.flatMap(id => decoded(unreadable, { read: 'message', messageId: id }, () => {
+      const message = state.getMessage(id);
+      if (!message) throw new StateCorruptError('message row has no id');
+      return message;
+    }));
+  }
+
+  // A courier delivery's binding check can reach a watcher-notice receipt that getMessage never read.
+  function decodedCourierDeliveries(state, messages, unreadable) {
+    return messages.flatMap(message => {
+      const [rows = []] = decoded(unreadable, { read: 'courier delivery', messageId: message.id },
+        () => (state.getCourierAttempt(message.id) ? state.getCourierDeliveryStatus(message.id) : []));
+      return rows;
+    });
   }
 
   function statusHistory({ all = false } = {}) {
@@ -48,6 +62,7 @@ function createStatusHistoryHandlers({ ACTIVE_STATES, DECISION_RECEIPT_KINDS, St
     const owed = all ? null : owedWork(this, unreadable);
     const { messages, leftOut } = all ? { messages: decodedMessages(this, this.listMessageIds(), unreadable), leftOut: 0 }
       : windowMessages(this, owed, unreadable);
+    const courierDeliveries = decodedCourierDeliveries(this, messages, unreadable);
     const plural = leftOut === 1 ? '' : 's';
     // A pending click may have no message row yet, so its decision receipts are its trace.
     const kinds = Object.values(DECISION_RECEIPT_KINDS);
@@ -68,7 +83,8 @@ function createStatusHistoryHandlers({ ACTIVE_STATES, DECISION_RECEIPT_KINDS, St
         ...(leftOut ? { leftOut: `${leftOut} owed message${plural} left out, status --all shows them` } : {})
       },
       messages,
-      receipts
+      receipts,
+      courierDeliveries
     };
   }
   return { statusHistory };

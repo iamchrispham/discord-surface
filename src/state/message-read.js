@@ -2,6 +2,14 @@ const { AGENT_PRESENTATIONS } = require('../../dist/agent-presentation');
 const { AGENT_ROUTING_VERSION } = require('./agent-routing');
 const { TOWN_HALL_CHILD_CONTRACT } = require('../town-hall-child');
 
+// Every other messages column is TEXT. SQLite still stores a blob in a TEXT column, and text, a real or a blob in an INTEGER one.
+const INTEGER_COLUMNS = ['generation', 'reply_next_part'];
+
+function wrongType(column, value) {
+  if (value === null) return false;
+  return INTEGER_COLUMNS.includes(column) ? !Number.isInteger(value) : value instanceof Uint8Array;
+}
+
 function createMessageReadHandlers({
   parseJson,
   deserializeReplyContext,
@@ -17,9 +25,10 @@ function createMessageReadHandlers({
 }) {
 function rowMessage(row) {
   if (!row) return null;
+  const column = Object.keys(row).find(name => wrongType(name, row[name]));
+  if (column) throw new StateCorruptError(`message ${column} has the wrong type`);
   let attachments;
   try {
-    if (typeof row.attachments !== 'string') throw new TypeError('attachments column is not text');
     const parsed = JSON.parse(row.attachments);
     if (!Array.isArray(parsed)) throw new TypeError('attachments must be an array');
     attachments = normalizeAttachments(parsed);
