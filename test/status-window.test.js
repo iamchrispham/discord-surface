@@ -6,7 +6,8 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { DatabaseSync } = require('node:sqlite');
-const { SurfaceState, MESSAGE_STATES } = require('../src/state');
+const { SurfaceState, MESSAGE_STATES, DECISION_TRANSPORT_OUTCOMES, DECISION_WINNER_SOURCES } = require('../src/state');
+const { ACK, recordNativeAcknowledgment } = require('../src/acknowledgment');
 const { encodeAgentMessage } = require('../src/agent-message');
 const { TOKEN, createFixture, submitCourierAttempt } = require('./helpers/courier-public-recovery.cjs');
 
@@ -49,6 +50,19 @@ function historyStore(t) {
       }
     });
   });
+}
+
+// The owed work is written first, so the newer messages and receipts push it past both limits.
+function owedStore(t, writeOwed) {
+  let owed;
+  const store = storeWith(t, context => {
+    owed = writeOwed(context);
+    for (let index = 0; index < MESSAGES; index++) context.message(100 + index, MESSAGE_STATES.REPLIED);
+    context.state.transaction(() => {
+      for (let index = 0; index < 250; index++) context.state.receipt(null, 'binding-readiness', { channelId: CHANNEL, readiness: 'ready' });
+    });
+  });
+  return { ...store, owed };
 }
 
 function storeRows(dbPath) {
@@ -136,6 +150,91 @@ test('status lists courier deliveries for the printed messages only, and --all l
   const full = JSON.parse(all.stdout);
   assert.deepEqual(full.courierDeliveries, deliveriesFor(ids));
   assert.equal(full.courierDeliveries.length, MESSAGES);
+});
+
+function windowed(stateDir) {
+  const result = status(stateDir);
+  assert.equal(result.status, 0, result.stderr);
+  return JSON.parse(result.stdout);
+}
+
+test('status keeps a failed message whose failure notice is still owed', t => {
+  const { stateDir, dbPath, owed } = owedStore(t, ({ state, message }) => {
+    const [owedNotice, sent, exhausted] = [0, 1, 2].map(index => message(index, MESSAGE_STATES.DISPATCH_FAILED));
+    const tryNotice = (id, outcome) => {
+      assert.equal(state.beginNotSubmittedNotice(id, { failed: true }).started, true);
+      assert.equal(state.recordNotSubmittedNoticeOutcome(id, outcome, { failed: true }), true);
+    };
+    tryNotice(sent, 'sent');
+    for (let attempt = 0; attempt < 5; attempt++) tryNotice(exhausted, 'not_sent');
+    assert.deepEqual(state.listOwedFailureNotices().map(message => message.id), [owedNotice]);
+    return [owedNotice];
+  });
+  const output = windowed(stateDir);
+  assert.deepEqual(output.messages.map(message => message.id), [...owed, ...storeRows(dbPath).messageIds.slice(-50)]);
+  assert.equal(output.window.messages.shown, 51);
+});
+
+test('status keeps a finished message whose acknowledgment is still owed, a scheduled retry included', t => {
+  const { stateDir, dbPath, owed } = owedStore(t, ({ state, message }) => {
+    const acknowledged = (index, outcome) => {
+      const id = message(index, MESSAGE_STATES.SUBMITTED);
+      const { provider, nativeId, generation } = state.getMessage(id);
+      assert.equal(recordNativeAcknowledgment(state, { provider, messageId: id, nativeId, generation }).recorded, true);
+      if (outcome) state.receipt(id, ACK.OUTCOME, outcome);
+      state.db.prepare('UPDATE messages SET state=? WHERE discord_id=?').run(MESSAGE_STATES.REPLIED, id);
+      return id;
+    };
+    const scheduled = acknowledged(0, { outcome: 'unknown', retryAt: Date.now() + 3600000 });
+    const due = acknowledged(1, { outcome: 'unknown', retryAt: Date.now() - 1000 });
+    const untried = acknowledged(2, null);
+    acknowledged(3, { outcome: 'sent' });
+    acknowledged(4, { outcome: 'unknown', terminal: true });
+    return [scheduled, due, untried];
+  });
+  const output = windowed(stateDir);
+  assert.deepEqual(output.messages.map(message => message.id), [...owed, ...storeRows(dbPath).messageIds.slice(-50)]);
+  assert.equal(output.window.messages.shown, 53);
+});
+
+test('status keeps every pending decision click, by its receipts and by its message once it has one', t => {
+  const { stateDir, dbPath, owed } = owedStore(t, ({ state }) => {
+    const binding = state.getBinding(CHANNEL);
+    const presented = index => {
+      const occurrence = { qid: `qid-${index}`, questionGeneration: 'generation-1', target: 'target-1' };
+      state.registerDecisionPresentation({ presentationId: `presentation-${index}`, requestId: `request-${index}`, ...occurrence,
+        guildId: '100', channelId: CHANNEL, binding, keys: ['approve', 'decline'] });
+      state.recordDecisionPresentationOutcome(`presentation-${index}`, DECISION_TRANSPORT_OUTCOMES.SENT, `question-${index}`);
+      return occurrence;
+    };
+    const clicked = index => {
+      const occurrence = presented(index);
+      const interactionId = `interaction-${index}`;
+      assert.equal(state.admitDecisionClick({ interactionId, presentationId: `presentation-${index}`, selectedKey: 'approve', actorId: '900',
+        guildId: '100', channelId: CHANNEL, messageId: `question-${index}`, binding }).accepted, true);
+      return { interactionId, occurrence };
+    };
+    const admitted = clicked(1).interactionId;
+    const returning = clicked(2);
+    assert.equal(state.beginDecisionCallback(returning.interactionId).accepted, true);
+    assert.equal(state.recordDecisionCallbackOutcome(returning.interactionId, DECISION_TRANSPORT_OUTCOMES.UNKNOWN).accepted, true);
+    assert.equal(state.importDecisionWinner(returning.interactionId, { ...returning.occurrence, source: DECISION_WINNER_SOURCES.CURRENT,
+      materialized: true, reference: 'answer-2', answer: 'approve' }).accepted, true);
+    state.db.prepare('UPDATE messages SET state=? WHERE discord_id=?').run(MESSAGE_STATES.REPLIED, returning.interactionId);
+    presented(3);
+    assert.deepEqual(state.listDecisionPendingWork().map(click => click.interactionId), [admitted, returning.interactionId]);
+    return [admitted, returning.interactionId];
+  });
+  const { receiptIds, messageIds } = storeRows(dbPath);
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  const clickReceipts = db.prepare('SELECT id, detail FROM receipts WHERE discord_id IS NULL ORDER BY id').all()
+    .filter(row => owed.includes(JSON.parse(row.detail).interactionId)).map(row => row.id);
+  db.close();
+  assert.ok(clickReceipts.length >= 2 && clickReceipts.every(id => id < receiptIds.at(-200)));
+  const output = windowed(stateDir);
+  assert.deepEqual(output.messages.map(message => message.id), [owed[1], ...messageIds.slice(-50)]);
+  assert.deepEqual(output.receipts.map(receipt => receipt.id), [...clickReceipts, ...receiptIds.slice(-200)]);
+  assert.deepEqual(output.window.receipts, { newest: 200, shown: 200 + clickReceipts.length, total: receiptIds.length });
 });
 
 test('status refuses a value for --all before opening the store', t => {

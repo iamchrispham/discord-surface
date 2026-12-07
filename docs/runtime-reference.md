@@ -215,10 +215,15 @@ does not claim a Discord connection.
 `held`. Message and receipt history is a window, so the output does not grow with the store.
 `messages` holds every message in an unresolved state (`accepted`, `dispatching`, `uncertain`,
 `submitted`, `reply_ready`, `replying`, `reply_failed` or `reply_unknown`), however old, plus the
-newest 50 messages in the order `--all` lists them. `courierDeliveries` covers the messages
-printed, which includes every message a courier recovery can still act on. `receipts` holds the
-newest 200 receipts. The `window` object gives each limit as `newest`, how many rows are `shown`,
-and the `total` in the store. A receipt or resolved message older than the window needs
+newest 50 messages in the order `--all` lists them. It also holds every message the Gateway still
+owes work on, read with the same queries start and reconnect use: a `dispatch_failed` message whose
+failure notice is still owed, a message whose acknowledgment reaction is still owed (a retry
+scheduled for later included), and a pending decision click's message once it has one.
+`courierDeliveries` covers the messages printed, which includes every message a courier recovery
+can still act on. `receipts` holds the newest 200 receipts plus every receipt of a decision click
+that is still pending, because a click gets a message only when its answer is queued for the
+session. The `window` object gives each limit as `newest`, how many rows are `shown`, and the
+`total` in the store. A receipt or resolved message older than the window needs
 `status --all`, which takes no value and prints every message, receipt and courier delivery. On a
 store that has run for months that is hundreds of megabytes, so redirect it to a file.
 
