@@ -7,7 +7,8 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { DatabaseSync } = require('node:sqlite');
 const { SurfaceState, MESSAGE_STATES } = require('../src/state');
-const { createFixture, submitCourierAttempt } = require('./helpers/courier-public-recovery.cjs');
+const { encodeAgentMessage } = require('../src/agent-message');
+const { TOKEN, createFixture, submitCourierAttempt } = require('./helpers/courier-public-recovery.cjs');
 
 const CLI = path.resolve(__dirname, '..', 'src', 'cli.js');
 const CHANNEL = '101';
@@ -100,28 +101,41 @@ test('status --all prints the whole history and the same current state', t => {
     receipts: { newest: null, shown: receiptIds.length, total: receiptIds.length }
   });
   const current = JSON.parse(windowed.stdout);
-  for (const key of ['config', 'gateway', 'readiness', 'bindings', 'held', 'courierDeliveries']) {
+  for (const key of ['config', 'gateway', 'readiness', 'bindings', 'held']) {
     assert.deepEqual(current[key], full[key], key);
   }
 });
 
-test('status keeps courier deliveries of a message older than the window', t => {
+test('status lists courier deliveries for the printed messages only, and --all lists them all', t => {
   const f = createFixture(t);
-  submitCourierAttempt(f);
-  const resolve = id => f.state.db.prepare('UPDATE messages SET state=? WHERE discord_id=?').run(MESSAGE_STATES.REPLIED, id);
-  resolve(f.messageId);
-  for (let index = 1; index <= 55; index++) {
+  const ids = [f.messageId];
+  for (let index = 1; index < MESSAGES; index++) {
     const id = String(Number(f.messageId) + index);
-    f.state.acceptDiscordMessage({ id, guildId: '100', channelId: '2000', authorId: 'operator', isBot: false, content: `later ${id}` }, { ready: true });
-    resolve(id);
+    const accepted = f.state.acceptDiscordMessage({ id, guildId: '100', channelId: '2000', authorId: 'agent-bot', isBot: true, attachments: [],
+      content: encodeAgentMessage({ ...f.packet, id: `request-${id}` }, TOKEN) }, { ready: true, expectedBinding: f.binding, agentToken: TOKEN });
+    assert.equal(accepted.accepted, true, id);
+    ids.push(id);
   }
-  const expected = f.state.getCourierDeliveryStatus(f.messageId);
-  assert.equal(expected.length, 1);
+  for (const id of ids) {
+    submitCourierAttempt(f, { messageId: id });
+    if (id !== f.messageId) f.state.db.prepare('UPDATE messages SET state=? WHERE discord_id=?').run(MESSAGE_STATES.REPLIED, id);
+  }
+  assert.equal(f.state.getMessage(f.messageId).state === MESSAGE_STATES.REPLIED, false);
+  const deliveriesFor = messageIds => messageIds.flatMap(id => f.state.getCourierDeliveryStatus(id));
+  const windowed = [f.messageId, ...ids.slice(-50)];
+
   const result = status(f.dir, '--db', f.dbPath);
   assert.equal(result.status, 0, result.stderr);
   const output = JSON.parse(result.stdout);
-  assert.equal(output.messages.some(message => message.id === f.messageId), false);
-  assert.deepEqual(output.courierDeliveries, expected);
+  assert.deepEqual(output.messages.map(message => message.id), windowed);
+  assert.deepEqual(output.courierDeliveries, deliveriesFor(windowed));
+  assert.equal(output.courierDeliveries.length, 51);
+
+  const all = status(f.dir, '--db', f.dbPath, '--all');
+  assert.equal(all.status, 0, all.stderr);
+  const full = JSON.parse(all.stdout);
+  assert.deepEqual(full.courierDeliveries, deliveriesFor(ids));
+  assert.equal(full.courierDeliveries.length, MESSAGES);
 });
 
 test('status refuses a value for --all before opening the store', t => {

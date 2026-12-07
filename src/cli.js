@@ -380,10 +380,10 @@ function status(args) {
   if (Object.hasOwn(args, 'all') && args.all !== true) throw new Error('--all takes no value');
   const { state } = openState(args);
   try {
-    const { window, messages, receipts, courierMessageIds } = state.statusHistory({ all: args.all === true });
-    const courierDeliveries = courierMessageIds
-      .filter(messageId => state.getCourierAttempt(messageId))
-      .flatMap(messageId => state.getCourierDeliveryStatus(messageId));
+    const { window, messages, receipts } = state.statusHistory({ all: args.all === true });
+    const courierDeliveries = messages
+      .filter(message => state.getCourierAttempt(message.id))
+      .flatMap(message => state.getCourierDeliveryStatus(message.id));
     print({ config: state.getConfig(), gateway: gatewayProcessStatus(pathsFor(args)), readiness: state.getReadiness(), bindings: state.listBindings(), held: state.listHeldNotSubmitted(), window, messages, receipts, courierDeliveries });
   }
   finally { state.close(); }
