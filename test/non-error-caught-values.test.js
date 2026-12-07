@@ -615,8 +615,9 @@ const DIRECT_CONVERSIONS_ALLOWED = {
   // Aliased only after `cause instanceof Error`.
   "src/discord/board-refresh.ts: error = cause instanceof Error ? cause as BoardTransportError : transportError(caughtError(cause).message, undefined, 'unknown', started)": 2,
   "src/discord/board-refresh.ts: error = cause instanceof Error ? cause as BoardTransportError : transportError(caughtError(cause).message, undefined, started ? 'unknown' : 'not_sent', started)": 1,
-  // Read only after `error instanceof BindingError`.
+  // Read only after an `instanceof` test against this repository's own error classes.
   'src/state/agent-routing.ts: error.message': 1,
+  'src/state/status-history.js: error.message': 1,
   // Each try below calls only Node, SQLite and this repository's own code, which throw Error objects.
   'src/cli/binding-commands.js: error.message': 1,
   'src/cli/claude-listeners.js: error.message': 1,

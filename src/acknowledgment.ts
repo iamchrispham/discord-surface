@@ -5,12 +5,12 @@ import * as path from 'node:path';
 
 import { ACK, ACK_OUTCOMES, ACK_WAITING, NATIVE_PROVIDERS, REACTION } from './acknowledgment/constants';
 import { isAcknowledgmentPending, pendingAcknowledgments, recordNativeAcknowledgment } from './acknowledgment/receipts';
-import { createAcknowledgmentDelivery, waitForAcknowledgment } from './acknowledgment/delivery';
+import { createAcknowledgmentDelivery, owedAcknowledgments, waitForAcknowledgment } from './acknowledgment/delivery';
 import { watchAcknowledgments } from './acknowledgment/watch';
 
 export { ACK, ACK_OUTCOMES, ACK_WAITING, NATIVE_PROVIDERS, REACTION };
 export { isAcknowledgmentPending, pendingAcknowledgments, recordNativeAcknowledgment };
-export { createAcknowledgmentDelivery, waitForAcknowledgment };
+export { createAcknowledgmentDelivery, owedAcknowledgments, waitForAcknowledgment };
 export { watchAcknowledgments };
 
 export function acknowledgmentCommand(message: AcknowledgmentCommandInput, dbPath: string, cliPath = path.join(__dirname, '..', 'src', 'cli.js')): string[] {

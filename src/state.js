@@ -159,11 +159,11 @@ const ACTIVE_STATES = new Set([
   MESSAGE_STATES.REPLY_FAILED,
   MESSAGE_STATES.REPLY_UNKNOWN
 ]);
-const statusHistoryHandlers = createStatusHistoryHandlers({ ACTIVE_STATES, DECISION_RECEIPT_KINDS });
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const { REPLY_LIMIT, splitReply } = require('./reply-text');
 
 const { StateCorruptError } = require('./state/errors');
+const statusHistoryHandlers = createStatusHistoryHandlers({ ACTIVE_STATES, DECISION_RECEIPT_KINDS, StateCorruptError, DecisionError });
 class BindingError extends Error {}
 const configurationHandlers = createConfigurationHandlers({ assertText, BindingError });
 class AuthorizationError extends Error {}
@@ -1106,6 +1106,8 @@ class SurfaceState {
   recordNotSubmittedNoticeOutcome(messageId, outcome, detail = {}) { return transportReceiptHandlers.recordNotSubmittedNoticeOutcome.apply(this, arguments); }
 
   listHeldNotSubmitted() { return transportReceiptHandlers.listHeldNotSubmitted.apply(this, arguments); }
+
+  listOwedFailureNoticeIds() { return transportReceiptHandlers.listOwedFailureNoticeIds.apply(this, arguments); }
 
   listOwedFailureNotices() { return transportReceiptHandlers.listOwedFailureNotices.apply(this, arguments); }
 
