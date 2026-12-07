@@ -226,10 +226,10 @@ them. `courierDeliveries` covers the messages printed, which includes every mess
 recovery can still act on. `receipts` holds the newest 200 receipts plus every receipt of a
 decision click that is still pending, because a click gets a message only when its answer is
 queued for the session. The `window` object gives each limit as `newest`, how many rows are
-`shown`, and the `total` in the store. A row its owner cannot read does not stop `status`:
-`window.unreadable` lists it, with the message id or the read that failed and its error, and the
-rest prints. One unreadable decision receipt hides every pending click, because the decision
-history is read as a whole. A receipt or resolved message older than the window needs
+`shown`, and the `total` in the store. A row its owner cannot read does not stop `status` or
+`status --all`: `window.unreadable` lists it, with the message id or the read that failed and its
+error, and the rest prints. One unreadable decision receipt hides every pending click, because the
+decision history is read as a whole. A receipt or resolved message older than the window needs
 `status --all`, which takes no value and prints every message, receipt and courier delivery. On a
 store that has run for months that is hundreds of megabytes, so redirect it to a file.
 

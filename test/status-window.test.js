@@ -286,6 +286,21 @@ test('status names an owed acknowledgment whose message is unreadable and prints
   assertUnreadableMessage(stateDir, dbPath, owed);
 });
 
+test('status --all names an unreadable message and prints every other one', t => {
+  let unreadable;
+  const { stateDir, dbPath } = storeWith(t, ({ state, message }) => {
+    const ids = [0, 1, 2].map(index => message(index, MESSAGE_STATES.REPLIED));
+    unreadable = ids[1];
+    corruptAttachments(state, unreadable);
+  });
+  const result = status(stateDir, '--all');
+  assert.equal(result.status, 0, result.stderr);
+  const output = JSON.parse(result.stdout);
+  assert.deepEqual(output.window.unreadable.map(row => [row.read, row.messageId]), [['message', unreadable]]);
+  assert.match(output.window.unreadable[0].error, /^message attachments are invalid/);
+  assert.deepEqual(output.messages.map(message => message.id), storeRows(dbPath).messageIds.filter(id => id !== unreadable));
+});
+
 test('status prints the oldest 200 owed messages and says how many it left out', t => {
   const { stateDir, dbPath, owed } = owedStore(t, ({ state, message }) =>
     Array.from({ length: 205 }, (_, index) => acknowledged(state, message(1000 + index, MESSAGE_STATES.SUBMITTED))));

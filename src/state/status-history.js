@@ -35,14 +35,19 @@ function createStatusHistoryHandlers({ ACTIVE_STATES, DECISION_RECEIPT_KINDS, St
       ORDER BY created_at, rowid`).all(STATUS_WINDOW.NEWEST_MESSAGES, owed.messageIds, ...states, ...states, STATUS_WINDOW.OLDEST_OWED_MESSAGES);
     return {
       leftOut: Math.max(0, Number(rows[0]?.owed_total ?? 0) - STATUS_WINDOW.OLDEST_OWED_MESSAGES),
-      messages: rows.flatMap(row => decoded(unreadable, { read: 'message', messageId: row.discord_id }, () => state.getMessage(row.discord_id)))
+      messages: decodedMessages(state, rows.map(row => row.discord_id), unreadable)
     };
+  }
+
+  function decodedMessages(state, ids, unreadable) {
+    return ids.flatMap(id => decoded(unreadable, { read: 'message', messageId: id }, () => state.getMessage(id)));
   }
 
   function statusHistory({ all = false } = {}) {
     const unreadable = [];
     const owed = all ? null : owedWork(this, unreadable);
-    const { messages, leftOut } = all ? { messages: this.listMessages(), leftOut: 0 } : windowMessages(this, owed, unreadable);
+    const { messages, leftOut } = all ? { messages: decodedMessages(this, this.listMessageIds(), unreadable), leftOut: 0 }
+      : windowMessages(this, owed, unreadable);
     const plural = leftOut === 1 ? '' : 's';
     // A pending click may have no message row yet, so its decision receipts are its trace.
     const kinds = Object.values(DECISION_RECEIPT_KINDS);
