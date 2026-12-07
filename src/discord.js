@@ -20,6 +20,7 @@ const { assertPublicThread, historyPermission, recoverThread } = require('./disc
 const {
   caughtError,
   caughtField,
+  caughtMessage,
   caughtReader,
   caughtText,
   classifyRecoveryFailure,
@@ -600,9 +601,9 @@ class DiscordGateway {
         timeoutMs: this.interactionCallbackTimeoutMs
       });
     } catch (error) {
-      const reason = caughtText(error);
-      this.logger(`Discord interaction rejection callback failed: ${reason}`);
-      return { outcome: 'unknown', reason: reason.slice(0, 200) };
+      const read = caughtReader(error);
+      this.logger(`Discord interaction rejection callback failed: ${caughtMessage(error, read)}`);
+      return { outcome: 'unknown', reason: caughtText(error, read).slice(0, 200) };
     }
   }
 

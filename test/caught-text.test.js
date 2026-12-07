@@ -3,9 +3,14 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 
 const { fixture: intakeFixture } = require('./helpers/intake-recovery-fixture');
-const { fixture: surfaceFixture, liaisonReceiptFixture, CODEX_ID } = require('./surface-fixtures');
+const { fixture: surfaceFixture, liaisonReceiptFixture, CODEX_ID, CLAUDE_ID } = require('./surface-fixtures');
+const { ClaudeChannel } = require('../src/claude-channel');
+const socketOwnership = require('../src/claude/socket-ownership');
+const { resolveCurrentClaudeCaller } = require('../src/cli');
 const { fixture: interactionFixture, interaction, callbackOutcome, closeFixture } = require('./cs-interaction-fixture');
 const { fixture: boardFixture, fakeFetch, refresh } = require('./board-refresh-fixture');
 const { DiscordGateway } = require('../src/discord');
@@ -116,6 +121,8 @@ test('caughtText and caughtMessage never throw, and read message once', () => {
     assert.equal(typeof caughtMessage(value), 'string');
   }
   assert.equal(caughtText(throwingName()), 'Error');
+  const unprintableName = Object.assign(new Error(''), { name: { toString() { throw new Error('name toString refused'); } } });
+  assert.equal(caughtText(unprintableName), 'Error');
   for (const read of [caughtText, caughtMessage]) {
     const { error, counter } = textOnce();
     assert.equal(read(error), 'lookup refused once');
@@ -186,6 +193,15 @@ test('a dispatch marked uncertain with an Error with a throwing name getter is r
   const state = dispatching(t);
   state.markUncertain('101', HOSTILE.make());
   assert.equal(state.getMessage('101').error, 'Error');
+});
+
+test('a dispatch marked uncertain stores the one message it reads in both the row and the receipt', t => {
+  const state = dispatching(t);
+  const { error, counter } = textOnce();
+  state.markUncertain('101', error);
+  const receipt = state.listReceipts().filter(row => row.discord_id === '101' && row.kind === 'dispatch-uncertain').at(-1);
+  assert.deepEqual({ row: state.getMessage('101').error, receipt: JSON.parse(receipt.detail).error, reads: counter.reads },
+    { row: 'lookup refused once', receipt: 'lookup refused once', reads: 1 });
 });
 
 async function liveAttachmentDetail(t, value) {
@@ -261,16 +277,17 @@ async function rejectionReason(t, value) {
   return { result, lines };
 }
 
-test('an interaction rejection callback that throws returns String(error.message || error) as its reason for an ordinary Error', t =>
+test('an interaction rejection callback that throws returns String(error.message || error) and logs the message for an ordinary Error', t =>
   eachOrdinary(t, async (error, expected) => {
-    const { result } = await rejectionReason(t, error);
+    const { result, lines } = await rejectionReason(t, error);
     assert.deepEqual(result, { outcome: 'unknown', reason: expected.slice(0, 200) });
+    assert.ok(lines.includes(`Discord interaction rejection callback failed: ${error.message}`), lines.join('\n'));
   }));
 
 test('an interaction rejection callback that throws an Error with a throwing name getter returns and logs a reason', async t => {
   const { result, lines } = await rejectionReason(t, HOSTILE.make());
   assert.deepEqual(result, { outcome: 'unknown', reason: 'Error' });
-  assert.ok(lines.includes('Discord interaction rejection callback failed: Error'), lines.join('\n'));
+  assert.ok(lines.includes('Discord interaction rejection callback failed: '), lines.join('\n'));
 });
 
 const CLAUDE_MESSAGE = { provider: 'claude', channelId: 'channel-claude', nativeId: 'claude-native', generation: 3,
@@ -411,3 +428,30 @@ test('a parent channel lookup rejected with an ordinary Error records its messag
     // The boundary stores an empty detail as null.
     assert.equal(f.boundary('1000').detail, error.message || null);
   }));
+
+test('a Claude channel whose socket lock refuses with null rejects its start with that value', async t => {
+  const socketDirectory = fs.mkdtempSync('/tmp/dss-');
+  fs.chmodSync(socketDirectory, 0o700);
+  t.after(() => fs.rmSync(socketDirectory, { recursive: true, force: true }));
+  const socket = path.join(socketDirectory, 'listener.sock');
+  const { dir, state } = surfaceFixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => state.close());
+  state.bind({ channelId: 'claude', guildId: 'guild-1', provider: 'claude', nativeId: CLAUDE_ID, workspace: dir, endpoint: socket },
+    { intakeCutoff: '100' });
+  t.mock.method(socketOwnership, 'acquireSocketLock', () => { throw null; });
+  const channel = new ClaudeChannel({ state, nativeId: CLAUDE_ID, socketPath: socket, mcp: { notification: async () => {} } });
+  let refusal = 'started';
+  try { await channel.start(); } catch (error) { refusal = error; }
+  assert.equal(refusal, null);
+});
+
+test('the CLI Claude caller resolver reports a resolver module that throws null', async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'caught-text-home-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(home, '.claude', 'hooks'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.claude', 'hooks', 'session-chat-binding.mjs'), 'throw null;\n');
+  t.mock.method(os, 'homedir', () => home);
+  await assert.rejects(resolveCurrentClaudeCaller(),
+    { message: 'Claude caller resolver is unavailable: Non-Error value thrown: null' });
+});
