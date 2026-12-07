@@ -20,6 +20,9 @@ const { assertPublicThread, historyPermission, recoverThread } = require('./disc
 const {
   caughtError,
   caughtField,
+  caughtMessage,
+  caughtReader,
+  caughtText,
   classifyRecoveryFailure,
   isInterruptedRetryBoundary,
   isPreAdoptionRetryableThread,
@@ -545,8 +548,7 @@ class DiscordGateway {
           timeoutMs: this.interactionCallbackTimeoutMs
         });
       } catch (error) {
-        const failure = caughtError(error);
-        result = { outcome: 'unknown', reason: String(failure.message || failure).slice(0, 200) };
+        result = { outcome: 'unknown', reason: caughtText(error).slice(0, 200) };
       }
       this.state.recordInteractionCallbackOutcome(parsed.id, result.outcome, {
         ...(result.responseMessageId ? { responseMessageId: result.responseMessageId } : {}),
@@ -600,9 +602,9 @@ class DiscordGateway {
         timeoutMs: this.interactionCallbackTimeoutMs
       });
     } catch (error) {
-      const failure = caughtError(error);
-      this.logger(`Discord interaction rejection callback failed: ${failure.message}`);
-      return { outcome: 'unknown', reason: String(failure.message || failure).slice(0, 200) };
+      const read = caughtReader(error);
+      this.logger(`Discord interaction rejection callback failed: ${caughtMessage(error, read)}`);
+      return { outcome: 'unknown', reason: caughtText(error, read).slice(0, 200) };
     }
   }
 
@@ -1047,7 +1049,7 @@ class DiscordGateway {
     if (!binding || !binding.active || binding.provider !== 'claude' || binding.nativeId !== message.nativeId ||
       binding.generation !== message.generation || binding.workspace !== message.workspace || binding.endpoint !== message.endpoint ||
       !this.state.isOrdinaryBinding(binding)) return;
-    const detail = `${CLAUDE_ENDPOINT_UNAVAILABLE_PREFIX} ${String(error?.message || error || 'unknown error').slice(0, 900)}`;
+    const detail = `${CLAUDE_ENDPOINT_UNAVAILABLE_PREFIX} ${(error ? caughtText(error) : 'unknown error').slice(0, 900)}`;
     const demoted = this.state.setBindingReadiness(binding.channelId, READINESS.UNAVAILABLE, detail, binding);
     if (!demoted || this.stopping) return;
     const lifecycleEpoch = this.lifecycleEpoch;
@@ -1383,7 +1385,8 @@ class DiscordGateway {
         }, signal, deadline);
         if (!channel) throw new Error('Discord channel is unavailable');
       } catch (error) {
-        const kind = recoveryKind(error);
+        const read = caughtReader(error);
+        const kind = recoveryKind(error, read);
         if (kind === CODEX_VALIDATION_KINDS.STOPPED) return { ready: false, state: 'stopped' };
         if (kind === CODEX_VALIDATION_KINDS.DEADLINE && retryBoundary && !recoveryAttempted) {
           const restored = this.state.markIntakeBoundary(binding.channelId, retryBoundary.state,
@@ -1410,19 +1413,19 @@ class DiscordGateway {
             retryBoundary = current.watermark;
             queueRecoveryIfPending();
           }
-          failure ||= { ready: false, state: current?.state || 'unavailable', error: caughtError(error) };
+          failure ||= { ready: false, state: current?.state || 'unavailable', error: caughtError(error, read) };
           continue;
         }
-        const transientChannelLookup = error instanceof Error && isRetryableFetchBoundary(READINESS.UNAVAILABLE, error.message);
+        const transientChannelLookup = error instanceof Error && isRetryableFetchBoundary(READINESS.UNAVAILABLE, read('message'));
         const nativeProofRetry = typeof nativeProofRetryDetail === 'string' &&
           (!recoveryAttempted || transientChannelLookup);
-        const classified = classifyRecoveryFailure(error);
+        const classified = classifyRecoveryFailure(error, read);
         const retryState = nativeProofRetry ? READINESS.UNAVAILABLE : classified.state;
         const retryDetail = nativeProofRetry ? nativeProofRetryDetail : classified.detail;
         const recorded = await recordOwnedBoundary(binding, null, retryState, retryDetail,
           ownedBoundary?.recovered_through_id, null, signal, deadline, ownedBoundary);
         if (recorded?.watermark) ownedBoundary = recorded.watermark;
-        if (!recorded?.concurrentReady) failure ||= { ready: false, state: retryState, error: caughtError(error) };
+        if (!recorded?.concurrentReady) failure ||= { ready: false, state: retryState, error: caughtError(error, read) };
         continue;
       }
       if (!currentRecovery()) {

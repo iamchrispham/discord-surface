@@ -598,12 +598,11 @@ test('a send failure keeps the answer one field gave when another field read thr
 const SOURCE_ROOT = path.join(__dirname, '..');
 // Limits: a caught value handed to a function other than a `state` method, put in an array, returned or rethrown is not
 // followed; an `instanceof` test is not flagged, since it throws only for a revoked Proxy or a throwing getPrototypeOf trap;
-// and a `?.` read is not flagged, which is safe for undefined and null but not for a getter that throws. Only these entries
-// are read, so not src/cli.js or src/state.js.
-const WALKED_SOURCES = ['src/native.ts', 'src/native', 'src/discord.js', 'src/discord', 'src/cli', 'src/state'];
+// and a `?.` read is not flagged, other than of `recoveryKind`, which is safe for undefined and null but not for a getter
+// that throws. Only these entries are read, so not src/cli.js or src/state.js.
+const WALKED_SOURCES = ['src/native.ts', 'src/native', 'src/native-transcript.ts', 'src/discord.js', 'src/discord', 'src/cli',
+  'src/state', 'src/ordinary-bind'];
 const DIRECT_CONVERSIONS_ALLOWED = {
-  // Read only after `error instanceof Error`.
-  'src/discord.js: error.message': 1,
   // Written only when the value carries a 400 to 404 status, so it is an object.
   'src/discord/outbound-delivery.js: error.visibility': 1,
   'src/discord/outbound-delivery.js: error.targetMessageId': 1,
@@ -626,6 +625,7 @@ const DIRECT_CONVERSIONS_ALLOWED = {
   'src/cli/recovery-commands.js: error.requestId': 1,
   'src/cli/runtime-custody.js: error.code': 1,
   'src/cli/runtime-lifecycle.js: error.code': 1,
+  'src/ordinary-bind/codex.js: preflightError = error': 1,
   'src/state/message-read.js: error.message': 2,
   'src/state/native-reply-file.ts: (error as Error).message': 2,
   'src/state/reply-lifecycle.js: error.message': 1,
@@ -689,7 +689,9 @@ function directConversion(identifier) {
   while (isWrapper(operand.parent)) operand = operand.parent;
   const access = operand.parent;
   if ((ts.isPropertyAccessExpression(access) || ts.isElementAccessExpression(access)) && access.expression === operand) {
-    return access.questionDotToken ? null : access;
+    // recoveryKind() owns this field, so a `?.` read of it still goes around that owner.
+    const ownedField = ts.isPropertyAccessExpression(access) && access.name.text === 'recoveryKind';
+    return access.questionDotToken && !ownedField ? null : access;
   }
   let value = identifier;
   while (isWrapper(value.parent) || isLogical(value.parent) ||
@@ -764,7 +766,8 @@ test('the caught-value inventory flags each direct conversion of a caught value'
     'p.catch(error => ({ status, error }));',
     'try { a(); } catch (e) { throw new Error(caughtError(e).message, { cause: e }); }',
     "try { a(); } catch (e) { if ('code' in e || e == 'x' || e != null) log(Number(e)); }",
-    'async function f() { try { a(); } catch (e) { log({ ...e }, [...e], await e); for (const k in e) log(k); } }'
+    'async function f() { try { a(); } catch (e) { log({ ...e }, [...e], await e); for (const k in e) log(k); } }',
+    'p.catch(e => log(e?.recoveryKind, recoveryKind(e)));'
   ].join('\n');
   assert.deepEqual(countBy(directConversions('probe.js', probe)), countBy([
     'probe.js: e.message',
@@ -786,7 +789,8 @@ test('the caught-value inventory flags each direct conversion of a caught value'
     'probe.js: ...e',
     'probe.js: ...e',
     'probe.js: await e',
-    'probe.js: for (const k in e) log(k);'
+    'probe.js: for (const k in e) log(k);',
+    'probe.js: e?.recoveryKind'
   ]));
 });
 
@@ -794,4 +798,72 @@ test('every catch in the walked sources converts a caught value through caughtEr
   const files = WALKED_SOURCES.flatMap(entry => sourceFiles(path.join(SOURCE_ROOT, entry)));
   const found = files.flatMap(file => directConversions(path.relative(SOURCE_ROOT, file).split(path.sep).join('/'), fs.readFileSync(file, 'utf8')));
   assert.deepEqual(countBy(found), DIRECT_CONVERSIONS_ALLOWED);
+});
+
+const SELF_FALLBACK_TEXTS_ALLOWED = {
+  // Inside a try whose catch returns fixed text, so it never throws.
+  'src/discord/recovery-handoff.js: String(error?.message ?? error)': 1,
+  'src/scheduled-callback.js: String(error?.message ?? error)': 1,
+  "src/state/reply-lifecycle.js: String(error?.message || error || 'reply failed')": 1,
+  // File edited by the open #516 change.
+  'src/discord/surface-consumer.js: String(dispatched.error.message || dispatched.error)': 1,
+  "src/state/message-dispatch.js: String(detail?.message || detail || 'native observation unavailable')": 1
+};
+
+const unwrapped = node => (isWrapper(node) ? unwrapped(node.expression) : node);
+
+function fallbackOperands(node) {
+  const value = unwrapped(node);
+  if (ts.isBinaryExpression(value) &&
+    [ts.SyntaxKind.BarBarToken, ts.SyntaxKind.QuestionQuestionToken].includes(value.operatorToken.kind)) {
+    return [...fallbackOperands(value.left), ...fallbackOperands(value.right)];
+  }
+  return [value];
+}
+
+// `String(x.message || x)` and its template form call Error.prototype.toString on x when the message is empty, which
+// reads `name` and throws for a getter that throws. caughtText answers the same question without throwing.
+function selfFallbackTexts(fileName, text) {
+  const kind = fileName.endsWith('.ts') ? ts.ScriptKind.TS : ts.ScriptKind.JS;
+  const source = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true, kind);
+  const compact = node => node.getText(source).replace(/\s+/g, '');
+  const found = [];
+  const visit = node => {
+    const isStringCall = ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'String';
+    const operand = isStringCall ? node.arguments[0] : ts.isTemplateSpan(node) && node.expression;
+    if (operand) {
+      const operands = fallbackOperands(operand);
+      const texts = operands.map(compact);
+      const falls = operands.some(part => ts.isPropertyAccessExpression(part) && part.name.text === 'message' &&
+        texts.includes(compact(unwrapped(part.expression))));
+      if (falls) found.push(`${fileName}: ${(isStringCall ? node : node.parent).getText(source).replace(/\s+/g, ' ')}`);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return found;
+}
+
+test('the self-fallback inventory flags text built from a value\'s message that falls back to the value itself', () => {
+  const probe = [
+    'log(String(e.message || e));',
+    'log(String(e?.message ?? e));',
+    'log(String((error as Error)?.message || error).slice(0, 9));',
+    "log(String(detail?.message || detail || 'none'));",
+    'log(`failed: ${e.message || e}`);',
+    'log(String(caughtError(e).message || "x"), String(e.message), String(a.message || b), caughtText(e));'
+  ].join('\n');
+  assert.deepEqual(countBy(selfFallbackTexts('probe.ts', probe)), countBy([
+    'probe.ts: String(e.message || e)',
+    'probe.ts: String(e?.message ?? e)',
+    'probe.ts: String((error as Error)?.message || error)',
+    "probe.ts: String(detail?.message || detail || 'none')",
+    'probe.ts: `failed: ${e.message || e}`'
+  ]));
+});
+
+test('no source turns a caught value into text with String(value.message || value), or the site is listed', () => {
+  const found = sourceFiles(path.join(SOURCE_ROOT, 'src'))
+    .flatMap(file => selfFallbackTexts(path.relative(SOURCE_ROOT, file).split(path.sep).join('/'), fs.readFileSync(file, 'utf8')));
+  assert.deepEqual(countBy(found), SELF_FALLBACK_TEXTS_ALLOWED);
 });

@@ -188,9 +188,10 @@ function createMessageDispatchHandlers({
         this.receipt(messageId, 'dispatch-already-acknowledged', { generation: message.generation });
         return this.getMessage(messageId);
       }
+      const errorText = error ? require('../discord/recovery-fetch').caughtText(error) : null;
       this.db.prepare('UPDATE messages SET state=?, error=?, updated_at=? WHERE discord_id=? AND state=?')
-        .run(transitionNext, error ? String(error.message || error).slice(0, 1000) : null, now(), messageId, expected);
-      this.receipt(messageId, transitionKind, { error: error ? String(error.message || error).slice(0, 200) : undefined });
+        .run(transitionNext, errorText?.slice(0, 1000) ?? null, now(), messageId, expected);
+      this.receipt(messageId, transitionKind, { error: errorText?.slice(0, 200) });
       return this.getMessage(messageId);
     });
   }

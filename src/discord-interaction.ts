@@ -1,3 +1,5 @@
+import { caughtText } from './discord/recovery-fetch';
+
 const CALLBACK_TYPE = 4;
 const DEFERRED_UPDATE_MESSAGE_CALLBACK_TYPE = 6;
 const APPLICATION_COMMAND_INTERACTION_TYPE = 2;
@@ -342,7 +344,7 @@ async function sendCallbackRequest(
   } catch (error) {
     return {
       outcome: started ? INTERACTION_OUTCOMES.UNKNOWN : INTERACTION_OUTCOMES.NOT_SENT,
-      reason: timedOut ? 'Discord interaction callback deadline exceeded' : String((error as { message?: unknown })?.message || error).slice(0, 200)
+      reason: timedOut ? 'Discord interaction callback deadline exceeded' : caughtText(error).slice(0, 200)
     };
   } finally {
     if (timer) clearTimeout(timer);

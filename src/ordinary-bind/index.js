@@ -14,6 +14,7 @@ const { assertGatewayWakeCompatible } = require('./gateway-capability');
 const { GATEWAY_CAPABILITIES } = require('./constants');
 const { CLAUDE_ENDPOINT_UNAVAILABLE_PREFIX } = require('../ordinary/constants');
 const { readAdoptionCutoff } = require('../discord/history-access');
+const { caughtMessage } = require('../discord/recovery-fetch');
 const { reconcileProofUnavailableIntake } = require('./proof-recovery');
 const { ordinaryBind } = require('./codex');
 const { completeCommandCleanup } = require('../cli/command-cleanup');
@@ -46,7 +47,7 @@ async function resolveCurrentClaudeCaller(dependencies = {}) {
   const resolverPath = path.join(os.homedir(), '.claude', 'hooks', 'session-chat-binding.mjs');
   let resolver;
   try { resolver = await import(pathToFileURL(resolverPath).href); }
-  catch (error) { throw new Error(`Claude caller resolver is unavailable: ${error.message}`); }
+  catch (error) { throw new Error(`Claude caller resolver is unavailable: ${caughtMessage(error)}`); }
   if (typeof resolver.resolveCurrentCallerSessionChatBinding !== 'function') {
     throw new Error('Claude caller resolver does not expose resolveCurrentCallerSessionChatBinding');
   }
