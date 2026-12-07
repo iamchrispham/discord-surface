@@ -211,6 +211,17 @@ PID file exists, `stale` means the recorded process is gone, and `unknown` means
 owner identity cannot be verified. A `running` process reports `connection: unverified-live`. It
 does not claim a Discord connection.
 
+`status` prints the current state in full: `config`, `gateway`, `readiness`, `bindings` and
+`held`. Message and receipt history is a window, so the output does not grow with the store.
+`messages` holds every message in an unresolved state (`accepted`, `dispatching`, `uncertain`,
+`submitted`, `reply_ready`, `replying`, `reply_failed` or `reply_unknown`), however old, plus the
+newest 50 messages in the order `--all` lists them. `courierDeliveries` covers the messages
+printed, which includes every message a courier recovery can still act on. `receipts` holds the
+newest 200 receipts. The `window` object gives each limit as `newest`, how many rows are `shown`,
+and the `total` in the store. A receipt or resolved message older than the window needs
+`status --all`, which takes no value and prints every message, receipt and courier delivery. On a
+store that has run for months that is hundreds of megabytes, so redirect it to a file.
+
 The Codex provider queues each message for thread `<UUID>` by starting
 `codex app-server --listen stdio://` in the bound workspace and sending `initialize` and then
 `thread/queue/add` on its standard input, the same method and persisted queue `codex queue`
