@@ -176,8 +176,13 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
       }
     }
     let claimed = untilStored(() => state.beginCourierAttempt(message.id, input), dispatchOptions);
-    if (claimed instanceof Promise) claimed = await claimed.catch(() => null);
-    if (!claimed) return { status: COURIER_OUTCOMES.NOT_SUBMITTED, error: courierDispatchError(COURIER_OUTCOMES.NOT_SUBMITTED) };
+    if (claimed instanceof Promise) {
+      try {
+        claimed = await claimed;
+      } catch (error) {
+        return { status: COURIER_OUTCOMES.NOT_SUBMITTED, error: caughtError(error) };
+      }
+    }
     if (!claimed.accepted) {
       if (claimed.attempt && state.hasRetiredCourierAttempt(message.id, claimed.attempt.receiptId)) {
         return { status: COURIER_OUTCOMES.NOT_SUBMITTED, error: courierDispatchError(claimed.status) };
