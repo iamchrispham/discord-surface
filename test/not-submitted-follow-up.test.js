@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { performance } = require('node:perf_hooks');
 const { spawnSync } = require('node:child_process');
+const { DatabaseSync } = require('node:sqlite');
 const ts = require('typescript');
 const { createSurfaceConsumer, DiscordGateway } = require('../src/discord');
 const { CodexProvider, dispatchAndObserve } = require('../src/native');
@@ -901,14 +902,52 @@ test('a courier attempt whose cursor write throws once stores the cursor before 
   assert.equal(f.state.getMessage(f.message.id).state, MESSAGE_STATES.REPLIED);
 });
 
-test('a courier attempt whose cursor write is refused never gives the courier the message', { timeout: 5_000 }, async t => {
-  const f = courierFixture(t);
+// 9010 stops before the courier queue on the first start, and 9011 is held behind it. A fresh consumer over the
+// same store stands in for the next start.
+async function courierStopThenRestart(t, stopFirst) {
+  const f = courierFixture(t, { includeInitialAgent: false });
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  f.state.setObserverCursor = () => { throw new StateCorruptError('message row is corrupt'); };
+  humanMessage(f, '9010', 'first');
+  humanMessage(f, '9011', 'second');
   const courierCalls = [];
-  const result = await consumerFor(f, { courierCalls }).processAccepted(f.message);
-  assert.equal(result.status, 'not_submitted');
+  const parentCalls = [];
+  const before = consumerFor(f, { courierCalls, parentCalls });
+  const store = f.state.setObserverCursor;
+  const signal = stopFirst(f);
+  assert.equal((await before.processAccepted(f.state.getMessage('9010'), signal)).status, 'not_submitted');
+  before.processAccepted(f.state.getMessage('9011')).catch(() => {});
+  await pause(50);
   assert.equal(courierCalls.length, 0);
+  assert.equal(f.state.getMessage('9011').state, MESSAGE_STATES.ACCEPTED);
+  f.state.setObserverCursor = store;
+  f.state.recoverAfterRestart();
+  const after = consumerFor(f, { courierCalls, parentCalls });
+  const replied = () => ['9010', '9011'].every(id => f.state.getMessage(id).state === MESSAGE_STATES.REPLIED);
+  for (const id of ['9010', '9011']) after.processAccepted(f.state.getMessage(id)).catch(() => {});
+  await until(replied, 'both messages to be replied', 3_000);
+  assert.equal(courierCalls.length, 2);
+  assert.deepEqual(courierCalls.map(call => call.envelope.messageId), ['9010', '9011']);
+  assert.deepEqual(parentCalls, []);
+}
+
+test('a courier attempt whose cursor write is refused is sent by the next start, and the message behind it follows', { timeout: 10_000 }, async t => {
+  await courierStopThenRestart(t, f => {
+    f.state.setObserverCursor = () => { throw new StateCorruptError('message row is corrupt'); };
+    return undefined;
+  });
+});
+
+test('a courier attempt stopped once its cursor is stored is sent by the next start, and the message behind it follows', { timeout: 10_000 }, async t => {
+  await courierStopThenRestart(t, f => {
+    const store = f.state.setObserverCursor;
+    const controller = new AbortController();
+    f.state.setObserverCursor = function (...args) {
+      const stored = store.apply(this, args);
+      controller.abort();
+      return stored;
+    };
+    return controller.signal;
+  });
 });
 
 // Reads of message 200 that decide its settled hold throw while `failing` says so, given the times they threw at.
@@ -1012,6 +1051,69 @@ for (const Refusal of [AuthorizationError, BindingError, StaleGenerationError, S
     assert.equal(claims, 1);
   });
 }
+
+// Errors raised by the driver itself, so the tests follow the shape node:sqlite gives them.
+function constraintError() {
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.exec('CREATE TABLE t (a INTEGER PRIMARY KEY); INSERT INTO t VALUES (1); INSERT INTO t VALUES (1)');
+  } catch (error) {
+    return error;
+  } finally {
+    db.close();
+  }
+  throw new Error('the duplicate insert did not fail');
+}
+
+function busyError(dir) {
+  const file = path.join(dir, 'busy.sqlite');
+  const holder = new DatabaseSync(file);
+  const other = new DatabaseSync(file, { timeout: 0 });
+  holder.exec('CREATE TABLE t (a INTEGER)');
+  holder.exec('BEGIN IMMEDIATE');
+  try {
+    other.exec('INSERT INTO t VALUES (1)');
+  } catch (error) {
+    return error;
+  } finally {
+    holder.exec('ROLLBACK');
+    holder.close();
+    other.close();
+  }
+  throw new Error('the locked insert did not fail');
+}
+
+test('a dispatch claim that breaks a store constraint ends the dispatch at once instead of being retried', async t => {
+  const h = harness(t, { run: async () => submitted() });
+  const failure = constraintError();
+  let claims = 0;
+  h.state.claimDispatch = () => {
+    claims += 1;
+    throw failure;
+  };
+  let report;
+  dispatchAndObserve(h.state, '200', h.gateway.providers).then(value => { report = value; });
+  await until(() => report, 'the refused claim to report');
+  assert.equal(report.status, 'rejected');
+  await advanceSeconds(t, 120);
+  assert.equal(claims, 1);
+});
+
+test('a dispatch claim that finds the store busy is retried, and the message is delivered', async t => {
+  const h = harness(t, { run: async () => submitted() });
+  const failure = busyError(h.dir);
+  const claim = h.state.claimDispatch;
+  let claims = 0;
+  h.state.claimDispatch = function (...args) {
+    claims += 1;
+    if (claims === 1) throw failure;
+    return claim.apply(this, args);
+  };
+  h.gateway.consumer.handleMessage(h.live('200')).catch(() => {});
+  await advanceUntil(t, () => submittedOrder(h.state).length === 1, 'the message to be submitted');
+  assert.equal(claims, 2);
+  assert.deepEqual(h.calls, [CODEX_ID]);
+});
 
 test('every store write in the dispatch goes through the store retry, the cursor write handed to the provider included', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'native.ts'), 'utf8');

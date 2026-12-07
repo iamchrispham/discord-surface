@@ -296,7 +296,17 @@ async function storeAgain<T>(call: () => T, failure: unknown, options: StoreRetr
   }
 }
 
+// Primary SQLite result codes a retry cannot change. Busy, locked, I/O, full and read-only stores can recover.
+const FINAL_SQLITE_CODES = Object.freeze({ CORRUPT: 11, CONSTRAINT: 19, NOTADB: 26 } as const);
+
 function refusedByState(error: unknown): boolean {
   return error instanceof BindingError || error instanceof AuthorizationError || error instanceof StaleGenerationError ||
-    error instanceof StateCorruptError;
+    error instanceof StateCorruptError || finalSqliteError(error);
+}
+
+function finalSqliteError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  const { code, errcode } = error as { code?: unknown; errcode?: unknown };
+  return code === 'ERR_SQLITE_ERROR' && typeof errcode === 'number' &&
+    (Object.values(FINAL_SQLITE_CODES) as number[]).includes(errcode & 0xff);
 }

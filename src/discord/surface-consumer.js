@@ -144,6 +144,17 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     return new Error(`courier dispatch ${status}`);
   }
 
+  // A cursor stored at once returns at once, so a run whose store works keeps its timing.
+  function storeCursor(dispatchOptions, observerCursor) {
+    let stored;
+    try {
+      stored = dispatchOptions.onCursor?.(observerCursor);
+    } catch {
+      return false;
+    }
+    return stored instanceof Promise ? stored.then(() => true, () => false) : true;
+  }
+
   async function dispatchAtCourierBoundary(message, _parentProvider, dispatchOptions, selected) {
     const binding = state.currentMessageBinding(message)?.binding;
     const observerCursor = readInitialCursor(message.nativeId, binding?.sessionRoot || undefined);
@@ -152,6 +163,17 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
       : message.agentMessage ? agentCompletionCommand(message, state.dbPath, undefined, stateDir) : null;
     const prompt = codexPrompt(message, acknowledgmentCommand(message, state.dbPath), completion);
     const input = { routeId: selected.routeId, prompt, observerCursor };
+    // The ledger replays an attempt's first outcome to every later try, so a new attempt is begun only once its cursor
+    // is stored and the run is still live. A stop or a cursor that could not be stored before then leaves no attempt,
+    // and the next try begins one afresh. Nothing is awaited from the stop check to the courier dispatch call.
+    const latest = state.getCourierAttempt?.(message.id);
+    if (!latest || state.hasRetiredCourierAttempt(message.id, latest.attempt.receiptId)) {
+      let stored = storeCursor(dispatchOptions, observerCursor);
+      if (stored instanceof Promise) stored = await stored;
+      if (!stored || dispatchOptions.signal?.aborted) {
+        return { status: COURIER_OUTCOMES.NOT_SUBMITTED, error: courierDispatchError(COURIER_OUTCOMES.NOT_SUBMITTED) };
+      }
+    }
     const claimed = state.beginCourierAttempt(message.id, input);
     if (!claimed.accepted) {
       if (claimed.attempt && state.hasRetiredCourierAttempt(message.id, claimed.attempt.receiptId)) {
@@ -173,20 +195,6 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
         };
       }
       return { status: COURIER_OUTCOMES.NOT_SUBMITTED, error: courierDispatchError(claimed.status) };
-    }
-    // A cursor that could not be stored ends the attempt before the queue, the same as a stop.
-    let cursorStored = true;
-    try {
-      const stored = dispatchOptions.onCursor?.(observerCursor);
-      if (stored instanceof Promise) await stored;
-    } catch {
-      cursorStored = false;
-    }
-    if (!cursorStored || dispatchOptions.signal?.aborted) {
-      state.recordCourierOutcome(message.id, claimed.attempt.attemptId, COURIER_OUTCOMES.NOT_SUBMITTED, {
-        reason: 'courier dispatch stopped before queue submission'
-      });
-      return { status: COURIER_OUTCOMES.NOT_SUBMITTED, error: courierDispatchError(COURIER_OUTCOMES.NOT_SUBMITTED) };
     }
     const authorized = state.authorizeCourierAttempt(message.id, claimed.attempt.attemptId, input);
     if (!authorized.authorized) {
