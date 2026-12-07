@@ -218,7 +218,9 @@ test('simulated: terminal recovery does not create publication custody', async (
   state.close();
 });
 
-test('simulated: old topic rate limits are irrelevant to static recovery', async () => {
+test('simulated: old topic rate limits are irrelevant to static recovery', { timeout: 5000 }, async t => {
+  // The channel cannot take a reaction, and on a frozen clock the reply settles only if it never waits on one.
+  useTestClock(t);
   for (const [label, makeError, expectedOutcome] of [
     ['rate limit', () => Object.assign(new Error('RateLimitError[/channels/:id]'), { name: 'RateLimitError[/channels/:id]' }), 'rate_limited'],
     ['ambiguous send', () => Object.assign(new Error('socket closed after topic send'), { code: 'ECONNRESET' }), 'unknown']
@@ -235,8 +237,7 @@ test('simulated: old topic rate limits are irrelevant to static recovery', async
       assert.equal(rest.options.rejectOnRateLimit({ method: 'PATCH', route: '/channels/:id' }), true);
       throw makeError();
     } };
-    // Without messages.fetch the acknowledgment reaction fails and the reply waits out its whole retry schedule.
-    const channel = { id: channelId, topic: marker, client: { rest }, permissionsFor: () => historyPermissions(), messages: { fetch: async () => ({ react: async () => {} }) } };
+    const channel = { id: channelId, topic: marker, client: { rest }, permissionsFor: () => historyPermissions() };
     const client = { user: { id: 'bot-1' }, on() {}, off() {}, channels: { fetch: async () => channel }, async destroy() {} };
     let dispatches = 0;
     const gateway = new DiscordGateway({

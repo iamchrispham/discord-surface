@@ -46,7 +46,7 @@ const pending: string[] = pendingAcknowledgments(state);
 const eligible: boolean = isAcknowledgmentPending(state, message.id);
 const result: NativeAcknowledgmentResult = recordNativeAcknowledgment(state, input);
 const waiting: typeof ACK_WAITING = ACK_WAITING;
-const maybeWaiting = waitForAcknowledgment(state, delivery, message.id);
+const maybeWaiting: typeof ACK_WAITING | null = waitForAcknowledgment(state, message.id);
 const watcher: AcknowledgmentWatch = watchAcknowledgments({ state, send, deliver: delivery });
 const stopped: Promise<void> = watcher.stop();
 void ACK;

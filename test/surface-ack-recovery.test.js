@@ -23,9 +23,9 @@ test('simulated: explicit native ACK survives restart without entering reply cus
     async send() { sends += 1; return { id: 'reply-after-ack' }; }
   };
   const gateway = new DiscordGateway({ state, client: { on() {}, off() {}, channels: { fetch: async () => channel }, async destroy() {} } });
-  const delivery = gateway.consumer.deliverReply({ id: '101', guildId: 'guild-1', channelId: 'channel-codex', channel }, {
-    status: 'reply_ready', message: state.getMessage('101')
-  });
+  // A started gateway's watcher sends the 👀, and these gateways are never started.
+  let reactionSettled = false;
+  const reaction = gateway.deliverAcknowledgment('101').finally(() => { reactionSettled = true; });
   await waitForCondition(() => started);
   assert.equal(state.getMessage('101').state, MESSAGE_STATES.REPLY_READY);
   assert.equal(state.listReceipts().some(row => row.discord_id === '101' && row.kind === 'reply-attempt'), false);
@@ -34,10 +34,14 @@ test('simulated: explicit native ACK survives restart without entering reply cus
   assert.equal(recovered.getMessage('101').state, MESSAGE_STATES.REPLY_READY);
   assert.equal(recovered.listReceipts().some(row => row.discord_id === '101' && row.kind === 'reply-unknown-after-restart'), false);
   recovered.close();
-  release();
-  const result = await delivery;
+  const result = await gateway.consumer.deliverReply({ id: '101', guildId: 'guild-1', channelId: 'channel-codex', channel }, {
+    status: 'reply_ready', message: state.getMessage('101')
+  });
   assert.equal(result.message.state, MESSAGE_STATES.REPLIED);
   assert.equal(sends, 1);
+  assert.equal(reactionSettled, false);
+  release();
+  await reaction;
   await gateway.stop();
   state.close();
 });
@@ -67,7 +71,9 @@ test('simulated: authenticated Codex reply supplies omitted native acknowledgmen
   });
   const result = await delivery;
   assert.equal(result.message.state, MESSAGE_STATES.REPLIED);
-  assert.deepEqual(events, ['👀', 'reply']);
+  assert.deepEqual(events, ['reply']);
+  await gateway.deliverAcknowledgment('102');
+  assert.deepEqual(events, ['reply', '👀']);
   await gateway.stop();
   state.close();
 });
@@ -95,7 +101,9 @@ test('simulated: authenticated Claude reply supplies omitted native acknowledgme
     status: 'reply_ready', message: state.getMessage('103')
   });
   assert.equal(result.message.state, MESSAGE_STATES.REPLIED);
-  assert.deepEqual(events, ['👀', 'reply']);
+  assert.deepEqual(events, ['reply']);
+  await gateway.deliverAcknowledgment('103');
+  assert.deepEqual(events, ['reply', '👀']);
   await gateway.stop();
   state.close();
 });
@@ -151,7 +159,9 @@ test('simulated: omitted native ACK survives restart with one reply and no redis
   gateway.ready = true;
   await gateway.reconcilePending();
   assert.equal(state.getMessage('105').state, MESSAGE_STATES.REPLIED);
-  assert.deepEqual(events, ['👀', 'reply']);
+  assert.deepEqual(events, ['reply']);
+  await gateway.deliverAcknowledgment('105');
+  assert.deepEqual(events, ['reply', '👀']);
   assert.equal(dispatches, 0);
   assert.equal(observations, 0);
   assert.equal(state.listReceipts().filter(row => row.discord_id === '105' && row.kind === ACK.RECEIVED).length, 1);
@@ -184,7 +194,9 @@ test('simulated: legacy REPLY_READY with native reply provenance recovers omitte
   gateway.ready = true;
   await gateway.reconcilePending();
   assert.equal(state.getMessage('106').state, MESSAGE_STATES.REPLIED);
-  assert.deepEqual(events, ['👀', 'reply']);
+  assert.deepEqual(events, ['reply']);
+  await gateway.deliverAcknowledgment('106');
+  assert.deepEqual(events, ['reply', '👀']);
   const acknowledgments = state.listReceipts().filter(row => row.discord_id === '106' && row.kind === ACK.RECEIVED);
   assert.equal(acknowledgments.length, 1);
   assert.equal(JSON.parse(acknowledgments[0].detail).source, 'native-reply');
@@ -217,7 +229,9 @@ test('simulated: legacy REPLY_READY with pre-submit reply provenance recovers om
   gateway.ready = true;
   await gateway.reconcilePending();
   assert.equal(state.getMessage('107').state, MESSAGE_STATES.REPLIED);
-  assert.deepEqual(events, ['👀', 'reply']);
+  assert.deepEqual(events, ['reply']);
+  await gateway.deliverAcknowledgment('107');
+  assert.deepEqual(events, ['reply', '👀']);
   assert.equal(state.listReceipts().filter(row => row.discord_id === '107' && row.kind === ACK.RECEIVED).length, 1);
   await gateway.stop();
   state.close();

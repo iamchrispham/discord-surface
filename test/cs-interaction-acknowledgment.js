@@ -54,15 +54,15 @@ test('known callback target records the real reaction target and keeps ACK retry
     const before = Date.now();
     const retryDelivery = createAcknowledgmentDelivery({
       state,
-      send: async () => { throw Object.assign(new Error('Discord rate limit'), { status: 429, retryAfterMs: 120000 }); }
+      send: async () => { throw Object.assign(new Error('Discord rate limit'), { status: 429, retryAfterMs: 45000 }); }
     });
     await retryDelivery(retryMessage.id);
     const retry = latestDetail(state, retryMessage.id, ACK.OUTCOME);
     assert.equal(retry.outcome, 'unknown');
-    assert.equal(retry.retryAfterMs, 120000);
-    assert.ok(retry.retryAt >= before + 120000);
+    assert.equal(retry.retryAfterMs, 45000);
+    assert.ok(retry.retryAt >= before + 45000);
     assert.equal(retry.terminal, undefined);
-    assert.equal(isAcknowledgmentPending(state, retryMessage.id, before + 119999), false);
+    assert.equal(isAcknowledgmentPending(state, retryMessage.id, before + 44999), false);
   } finally {
     closeFixture(fixtureState);
   }

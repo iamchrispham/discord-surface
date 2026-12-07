@@ -650,6 +650,18 @@ mentions disabled and a stable nonce. Neither receipt claims that the native age
 acted on, or answered the input. Receipt delivery is independent of native forwarding and never
 retries an uncertain send. Duplicate or rejected input gets no receipt attempt.
 
+Once the native owner records pickup, the source message also gets a 👀 reaction. A reply waits
+for the pickup to be recorded but never for the reaction. While Discord fails or rate limits
+reactions, a reply can arrive with no 👀, or the 👀 can appear after it. A reaction that fails with
+a server error, a network error or a 429 is retried in the background, never before the
+`retry_after` Discord gave. It is given up after eight attempts, or once its next attempt would
+start more than 60 seconds after its first attempt started. Any other 4xx ends it at once. Each
+attempt is a `native-ack-reaction` row in the `receipts` that `status` prints. Its outcome is
+`sent` when the reaction was added, `failed` when it was refused and is not retried, `stale` when
+the message changed owner, and `unknown` otherwise. An `unknown` row with `retryAt` waits for
+another attempt. One with `terminal: true` was given up. It carries a `reason` when the 60 second
+window ran out, and that reason names a rate limit when a 429 caused it.
+
 Ordinary Discord attachments are retained as validated URL metadata with the message, including
 filename, MIME type, and size. They are not downloaded or archived. The explicit
 `agent-message.tether` transport is the exception: with `--agent-presentation attachment-v1`,

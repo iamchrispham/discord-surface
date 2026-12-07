@@ -16,7 +16,10 @@ import {
   receiptRowsAfter,
   retryableUnknown
 } from './receipts';
-import { createAcknowledgmentDelivery } from './delivery';
+import { createAcknowledgmentDelivery, expireUnwindowedRetry } from './delivery';
+
+// Node runs a setTimeout longer than this after 1 ms.
+const MAX_TIMER_MS = 2 ** 31 - 1;
 
 export function watchAcknowledgments({ state, send, deliver = createAcknowledgmentDelivery({ state, send }), onAcknowledged = null,
   logger = () => {}, watchFactory = fs.watch, rearmMs = 1000 }: AcknowledgmentWatchOptions): AcknowledgmentWatch {
@@ -50,8 +53,11 @@ export function watchAcknowledgments({ state, send, deliver = createAcknowledgme
   }
 
   function rememberRetryAt(messageId: string): void {
-    const detail = latestAcknowledgmentOutcome(state, messageId);
-    if (retryableUnknown(detail)) retryAtByMessage.set(messageId, detail.retryAt);
+    trackRetry(messageId, latestAcknowledgmentOutcome(state, messageId));
+  }
+
+  function trackRetry(messageId: string, detail: unknown): void {
+    if (retryableUnknown(detail) && !expireUnwindowedRetry(state, messageId, detail)) retryAtByMessage.set(messageId, detail.retryAt);
     else retryAtByMessage.delete(messageId);
   }
 
@@ -73,10 +79,7 @@ export function watchAcknowledgments({ state, send, deliver = createAcknowledgme
       ids.push(messageId);
       wakeOnly.add(messageId);
     }
-    for (const row of latestAcknowledgmentOutcomes(state)) {
-      const detail = parseReceiptDetail(row.detail);
-      if (retryableUnknown(detail)) retryAtByMessage.set(row.discord_id, detail.retryAt);
-    }
+    for (const row of latestAcknowledgmentOutcomes(state)) trackRetry(row.discord_id, parseReceiptDetail(row.detail));
     receiptCursor = watermark;
     return { ids, wakeOnly };
   }
@@ -186,7 +189,7 @@ export function watchAcknowledgments({ state, send, deliver = createAcknowledgme
   }
   function schedule(delay = 50) {
     if (closed) return;
-    const wait = Math.max(0, delay, backoffUntil - Date.now());
+    const wait = Math.min(MAX_TIMER_MS, Math.max(0, delay, backoffUntil - Date.now()));
     const dueAt = Date.now() + wait;
     if (timer !== null && timerDueAt !== null && timerDueAt <= dueAt) return;
     if (timer !== null) clearTimeout(timer);
