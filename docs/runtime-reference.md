@@ -744,10 +744,12 @@ A refusal ends the message `dispatch_failed` and gets its own reply, `This messa
 delivered: <error>. It will not be tried again. Send it again to retry.`, even after a reply that
 announced a retry. The session's later messages are then delivered, in a running Gateway and in a
 recovery pass. If that reply is not recorded as sent (a failed or interrupted post, or a stop or
-crash before it), each recovery pass on start or reconnect posts it again with the same text and
-nonce, up to five tries in all, and never dispatches the message again. After the fifth try the
-message stays `dispatch_failed`, and `status` shows each try's `dispatch-failed-notice-outcome`
-receipt. A refusal that arrives while the Gateway stops does not end the message: it stays
+crash before it), every recovery pass that covers its channel posts it again with the same text
+and nonce, up to five tries in all, and never dispatches the message again. Those passes run at
+start and on reconnect, and also when a binding turns ready, on live thread activity, and on the
+Gateway's other recovery triggers, so passes close together during one outage can spend all five
+tries within minutes. Spacing the tries is issue #571. After the fifth try the message stays
+`dispatch_failed`, and `status` shows each try's `dispatch-failed-notice-outcome` receipt. A refusal that arrives while the Gateway stops does not end the message: it stays
 `accepted`, and the next start tries it again. Any other attempt that is not
 submitted, such as one ended by an oversized line from the app server, gets the reply `A delivery
 attempt for this message did not go through: <error>. It will be tried again when the Gateway
