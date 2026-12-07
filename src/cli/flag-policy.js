@@ -58,7 +58,7 @@ const COMMAND_FLAGS = Object.freeze({
   'ordinary-claude-bind': ['channel', 'channel-id', 'endpoint', 'socket', 'transcript', 'workspace', 'native-id'],
   'ordinary-claude-bind-run': ['channel', 'channel-id', 'endpoint', 'socket', 'transcript', 'workspace', 'native-id'],
   unbind: ['channel-id'],
-  status: [],
+  status: ['all'],
   'compact-store': ['swap'],
   mcp: ['provider'],
   'peer-result': ['provider', 'correlation-id'],

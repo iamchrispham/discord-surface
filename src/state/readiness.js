@@ -4,12 +4,14 @@ function createReadinessHandlers({ parseJson, THREAD_STATES, MESSAGE_STATES, REC
   function getReadiness() {
     const config = this.getConfig();
     const bindings = this.listBindings();
-    const messages = this.listMessages();
+    const messageCounts = this.countMessagesByState();
     const watermarks = this.listIntakeWatermarks();
     const threadEnrollments = this.listThreadEnrollments();
     const topicCustody = this.listTopicPublications();
     const topicPublications = new Map();
-    for (const row of this.listReceipts().filter(item => item.kind === 'topic-publication' || item.kind === 'topic-publication-reconciled')) {
+    const topicRows = [...this.listReceiptsOfKind('topic-publication'), ...this.listReceiptsOfKind('topic-publication-reconciled')]
+      .sort((left, right) => left.id - right.id);
+    for (const row of topicRows) {
       const detail = parseJson(row.detail, {});
       if (detail.channelId) topicPublications.set(detail.channelId, { ...detail, recordedAt: row.created_at });
     }
@@ -21,13 +23,14 @@ function createReadinessHandlers({ parseJson, THREAD_STATES, MESSAGE_STATES, REC
     if (watermarkPending || activeThreadPending) connectionBackfill = 'pending';
     if (activeThreadGap) connectionBackfill = activeThreadGap.state === THREAD_STATES.GAP ? 'unrecoverable-gap' : 'unavailable';
     if (watermarkGap) connectionBackfill = watermarkGap.state === 'gap' ? 'unrecoverable-gap' : 'unavailable';
+    const countIn = states => states.reduce((sum, state) => sum + (messageCounts[state] ?? 0), 0);
     return {
       configured: Boolean(config.operatorId && config.guildId && config.secretFile),
       activeBindings: bindings.filter(binding => binding.active).length,
       inactiveBindings: bindings.filter(binding => !binding.active).length,
-      pending: messages.filter(message => [MESSAGE_STATES.ACCEPTED, MESSAGE_STATES.SUBMITTED, MESSAGE_STATES.REPLY_READY].includes(message.state)).length,
-      uncertain: messages.filter(message => message.state === MESSAGE_STATES.UNCERTAIN).length,
-      unknownDelivery: messages.filter(message => [MESSAGE_STATES.REPLY_FAILED, MESSAGE_STATES.REPLY_UNKNOWN].includes(message.state)).length,
+      pending: countIn([MESSAGE_STATES.ACCEPTED, MESSAGE_STATES.SUBMITTED, MESSAGE_STATES.REPLY_READY]),
+      uncertain: countIn([MESSAGE_STATES.UNCERTAIN]),
+      unknownDelivery: countIn([MESSAGE_STATES.REPLY_FAILED, MESSAGE_STATES.REPLY_UNKNOWN]),
       execution: bindings.some(binding => binding.active) ? 'unverified-live' : 'unavailable',
       limits: {
         permission: 'unverified-live',

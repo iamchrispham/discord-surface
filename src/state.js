@@ -8,6 +8,7 @@ const createConductorCustodyHandlers = (...args) => require('./state/conductor-c
 const createMessageDispatchHandlers = (...args) => require('./state/message-dispatch').createMessageDispatchHandlers(...args);
 const createTransportReceiptHandlers = (...args) => require('./state/transport-receipts').createTransportReceiptHandlers(...args);
 const { createReadinessHandlers } = require('./state/readiness');
+const { createStatusHistoryHandlers } = require('./state/status-history');
 const { createConfigurationHandlers } = require('./state/configuration');
 const { PREFIX: AGENT_PREFIX } = require('./agent-message');
 const legacyAgentRequestRoute = require('./state/legacy-agent-request-route');
@@ -158,6 +159,7 @@ const ACTIVE_STATES = new Set([
   MESSAGE_STATES.REPLY_FAILED,
   MESSAGE_STATES.REPLY_UNKNOWN
 ]);
+const statusHistoryHandlers = createStatusHistoryHandlers({ ACTIVE_STATES, COURIER_ATTEMPT_RECEIPT: COURIER_RECEIPT_KINDS.ATTEMPT });
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const { REPLY_LIMIT, splitReply } = require('./reply-text');
 
@@ -1420,6 +1422,14 @@ class SurfaceState {
 
   listMessages() {
     return messageReadHandlers.listMessages.apply(this, arguments);
+  }
+
+  countMessagesByState() {
+    return messageReadHandlers.countMessagesByState.apply(this, arguments);
+  }
+
+  statusHistory() {
+    return statusHistoryHandlers.statusHistory.apply(this, arguments);
   }
 
   listReceipts() {

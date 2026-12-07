@@ -9,11 +9,12 @@ const { assertRefusesNullish } = require('./helpers/type-error-cause.cjs');
 const READS = [
   'getConfig',
   'listBindings',
-  'listMessages',
+  'countMessagesByState',
   'listIntakeWatermarks',
   'listThreadEnrollments',
   'listTopicPublications',
-  'listReceipts'
+  'listReceiptsOfKind',
+  'listReceiptsOfKind'
 ];
 const EMPTY_LIMITS = Object.freeze({});
 const CONFIG = Object.freeze({ operatorId: 'operator', guildId: 'guild', secretFile: '/tmp/secret' });
@@ -38,11 +39,16 @@ function makeReceiver({ config = {}, bindings = [], messages = [], watermarks = 
     order,
     getConfig() { mark('getConfig'); return config; },
     listBindings() { mark('listBindings'); return bindings; },
-    listMessages() { mark('listMessages'); return messages; },
+    countMessagesByState() {
+      mark('countMessagesByState');
+      const counts = {};
+      for (const message of messages) counts[message.state] = (counts[message.state] ?? 0) + 1;
+      return counts;
+    },
     listIntakeWatermarks() { mark('listIntakeWatermarks'); return watermarks; },
     listThreadEnrollments() { mark('listThreadEnrollments'); return threadEnrollments; },
     listTopicPublications() { mark('listTopicPublications'); return topicPublications; },
-    listReceipts() { mark('listReceipts'); return receipts; }
+    listReceiptsOfKind(kind) { mark('listReceiptsOfKind'); return receipts.filter(receipt => receipt.kind === kind); }
   };
 }
 
