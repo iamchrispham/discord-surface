@@ -6,6 +6,9 @@ function createMessageRecoveryHandlers({ boardRefreshHandlers, topicPublicationH
     'transport-receipt-attempt', 'transport-receipt-outcome', INTERACTION_ORIGIN,
     'intake-held-not-ready', 'dispatch-held-not-ready'
   ]);
+  const UNCERTAIN_RESOLUTIONS = Object.freeze({
+    submitted: MESSAGE_STATES.SUBMITTED, not_submitted: MESSAGE_STATES.ACCEPTED, failed: MESSAGE_STATES.DISPATCH_FAILED
+  });
   return {
   recoverAfterRestart(ownerAlive = null) {
     return this.transaction(() => {
@@ -137,20 +140,21 @@ function createMessageRecoveryHandlers({ boardRefreshHandlers, topicPublicationH
     });
   },
   reconcileUncertain(messageId, resolution) {
-    if (!['submitted', 'not_submitted'].includes(resolution)) throw new BindingError('resolution must be submitted or not_submitted');
+    if (!Object.hasOwn(UNCERTAIN_RESOLUTIONS, resolution)) throw new BindingError('resolution must be submitted, not_submitted or failed');
     return this.transaction(() => {
       const message = this.getMessage(messageId);
       if (!message) throw new BindingError('message is not uncertain');
-      if (resolution === 'not_submitted' && this.hasNativeAcknowledgment(message)) {
-        throw new BindingError('native acknowledgment prevents retrying delivery');
+      const refusedAction = resolution === 'failed' ? 'marking delivery failed' : 'retrying delivery';
+      if (resolution !== 'submitted' && this.hasNativeAcknowledgment(message)) {
+        throw new BindingError(`native acknowledgment prevents ${refusedAction}`);
       }
-      if (resolution === 'not_submitted' && this.hasCourierForwardClaim(messageId)) {
-        throw new BindingError('courier forwarding claim prevents retrying delivery');
+      if (resolution !== 'submitted' && this.hasCourierForwardClaim(messageId)) {
+        throw new BindingError(`courier forwarding claim prevents ${refusedAction}`);
       }
       if (message.state !== MESSAGE_STATES.UNCERTAIN) throw new BindingError('message is not uncertain');
-      const next = resolution === 'submitted' ? MESSAGE_STATES.SUBMITTED : MESSAGE_STATES.ACCEPTED;
-      this.db.prepare('UPDATE messages SET state=?, error=NULL, updated_at=? WHERE discord_id=? AND state=?')
-        .run(next, now(), messageId, MESSAGE_STATES.UNCERTAIN);
+      // A failed message keeps its stored error: the failure notice quotes it.
+      this.db.prepare('UPDATE messages SET state=?, error=?, updated_at=? WHERE discord_id=? AND state=?')
+        .run(UNCERTAIN_RESOLUTIONS[resolution], resolution === 'failed' ? message.error : null, now(), messageId, MESSAGE_STATES.UNCERTAIN);
       const receiptKind = resolution === 'not_submitted'
         ? COURIER_RECEIPT_KINDS.RECONCILED_NOT_SUBMITTED
         : `uncertain-reconciled-${resolution}`;

@@ -15,6 +15,7 @@ const { AuthorizationError, BindingError, DISPATCH_FAILED_NOTICE_RECEIPTS, MESSA
 const { FAILED_NOTICE_TRIES } = require('../src/state/transport-receipts');
 const { CLAUDE_ID, CLI_PATH, CODEX_ID, fixture } = require('./surface-fixtures');
 const { createWatcherFixture } = require('./helpers/watcher-retired-recovery.cjs');
+const { createRecoveryCommands } = require('../src/cli/recovery-commands');
 const { consumerFor, fixture: courierFixture, humanMessage } = require('./courier-route-fixture');
 
 const SECOND_ID = '7c7c7c7c-7c7c-4c7c-8c7c-7c7c7c7c7c7c';
@@ -487,6 +488,82 @@ test('a refusal after an attempt that may have queued the message leaves it unce
   await pause(20);
   assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.UNCERTAIN);
   assert.equal(failedNotices(h).length, 0);
+});
+
+const recoverMessage = (h, resolution) => spawnSync(process.execPath, [CLI_PATH, 'recover', '--state-dir', h.dir, '--db', h.db,
+  '--message-id', '200', '--resolution', resolution], { encoding: 'utf8', timeout: 20_000 });
+
+test('an operator ends a message refused after an uncertain attempt as failed, and the next message in its session is delivered', async t => {
+  let attempt = 0;
+  const h = harness(t, { run: async () => [uncertain, refusal][attempt++]?.() || submitted() });
+  const posts = restNotices(t);
+  withToken(h.gateway);
+  assert.equal((await h.gateway.consumer.handleMessage(h.live('200'))).status, 'uncertain');
+  h.state.reconcileUncertain('200', 'not_submitted');
+  await reconnectAttempt(h, 2);
+  assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.UNCERTAIN);
+  const next = h.gateway.consumer.handleMessage(h.live('201'));
+  await pause(20);
+  assert.equal(h.state.getMessage('201').state, MESSAGE_STATES.ACCEPTED);
+  const result = recoverMessage(h, 'failed');
+  assert.equal(result.status, 0, result.stderr);
+  const response = JSON.parse(result.stdout);
+  assert.equal(response.state, MESSAGE_STATES.DISPATCH_FAILED);
+  assert.equal(response.gatewayWake.reason, 'gateway-not-running');
+  // The pass a running Gateway's wake or the next start runs.
+  await nextPass(h.gateway);
+  await until(() => submittedOrder(h.state).includes('201'), 'the next message in the session to be delivered');
+  await next;
+  await h.gateway.consumer.waitForNativeWork();
+  await until(() => failureOutcomes(h).length === 1, 'the failure notice');
+  assert.deepEqual(posts.filter(isFailureNotice).map(post => [post.content, post.message_reference?.message_id]), [[FAILED_NOTICE, '200']]);
+  assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.DISPATCH_FAILED);
+  assert.equal(h.calls.length, 3);
+});
+
+// A message whose attempt is still running, that its session acknowledged, or that a courier forwarded may have arrived.
+for (const [label, prepare, refusalPattern, kept] of [
+  ['a message whose attempt is still running', () => {}, /message is not uncertain/, MESSAGE_STATES.DISPATCHING],
+  ['a natively acknowledged message', state => state.receipt('200', NATIVE_ACK_RECEIPT,
+    { provider: 'codex', nativeId: CODEX_ID, generation: state.getMessage('200').generation }), /native acknowledgment/, MESSAGE_STATES.UNCERTAIN],
+  ['a courier-forwarded message', state => { state.hasCourierForwardClaim = () => true; }, /courier forwarding claim/, MESSAGE_STATES.UNCERTAIN]
+]) {
+  test(`the failed resolution refuses ${label}`, t => {
+    const h = harness(t);
+    h.state.acceptDiscordMessage({ id: '200', guildId: 'guild-1', channelId: 'channel-codex', authorId: 'operator-1', isBot: false, content: 'held' }, { ready: true });
+    assert.equal(h.state.claimDispatch('200').claimed, true);
+    if (kept === MESSAGE_STATES.UNCERTAIN) h.state.markUncertain('200', new Error('Codex app server closed before replying'));
+    prepare(h.state);
+    assert.throws(() => h.state.reconcileUncertain('200', 'failed'), refusalPattern);
+    assert.equal(h.state.getMessage('200').state, kept);
+    assert.deepEqual(h.state.listOwedFailureNotices(), []);
+  });
+}
+
+test('only the failed resolution wakes the Gateway, after the store records it', t => {
+  const h = harness(t);
+  for (const id of ['200', '201', '202']) {
+    h.state.acceptDiscordMessage({ id, guildId: 'guild-1', channelId: 'channel-codex', authorId: 'operator-1', isBot: false, content: 'held' }, { ready: true });
+    assert.equal(h.state.claimDispatch(id).claimed, true);
+    h.state.markUncertain(id, new Error('Codex app server closed before replying'));
+  }
+  const paths = { stateDir: h.dir };
+  const wakes = [];
+  const printed = [];
+  const { recover } = createRecoveryCommands({
+    required: (args, key) => args[key], openState: () => ({ paths, state: h.reopen() }), print: value => printed.push(value),
+    gatewayProcessStatus: () => null, GATEWAY_CAPABILITIES: {},
+    requestGatewayRecovery: wakePaths => {
+      wakes.push([wakePaths, h.state.getMessage('200').state]);
+      return { requested: true };
+    }
+  });
+  recover({ 'message-id': '200', resolution: 'failed' });
+  assert.deepEqual(wakes, [[paths, MESSAGE_STATES.DISPATCH_FAILED]]);
+  assert.deepEqual(printed, [{ messageId: '200', state: MESSAGE_STATES.DISPATCH_FAILED, gatewayWake: { requested: true } }]);
+  recover({ 'message-id': '201', resolution: 'not_submitted' });
+  recover({ 'message-id': '202', resolution: 'submitted' });
+  assert.equal(wakes.length, 1);
 });
 
 test('a retry cut short by an oversized line stands the timer down, and a reconnect pass delivers the message', async t => {

@@ -156,6 +156,10 @@ function createRecoveryCommands({ required, openState, print, gatewayProcessStat
           ...(live ? { expectedPid: runtime.pid } : {}), requiredCapability
         });
         print({ messageId: result.message.id, state: result.message.state, duplicate: result.duplicate, gatewayWake });
+      } else if (mode === 'message' && args.resolution === 'failed') {
+        const message = state.reconcileUncertain(required(args, 'message-id'), args.resolution);
+        // The wake's recovery pass posts the failure notice and delivers the session's held messages.
+        print({ messageId: message.id, state: message.state, gatewayWake: requestGatewayRecovery(paths) });
       } else if (mode === 'message') print(state.reconcileUncertain(required(args, 'message-id'), args.resolution));
       else print(state.recoverAfterRestart());
     }
