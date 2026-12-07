@@ -84,11 +84,11 @@ function createMessageRecoveryHandlers({ boardRefreshHandlers, topicPublicationH
         this.receipt(row.discord_id, 'dispatch-uncertain-after-restart', {});
       }
       const replying = this.db.prepare('SELECT discord_id FROM messages WHERE state=?').all(MESSAGE_STATES.REPLYING);
-      for (const row of replying) {
+      for (const { id } of this.readMessages(replying.map(row => row.discord_id), unreadable)) {
         this.db.prepare('UPDATE messages SET state=?, error=?, updated_at=? WHERE discord_id=?')
-          .run(MESSAGE_STATES.REPLY_UNKNOWN, 'process stopped during reply delivery', now(), row.discord_id);
-        this.db.prepare("UPDATE reply_parts SET state='unknown', updated_at=? WHERE discord_id=? AND state='sending'").run(now(), row.discord_id);
-        this.receipt(row.discord_id, 'reply-unknown-after-restart', {});
+          .run(MESSAGE_STATES.REPLY_UNKNOWN, 'process stopped during reply delivery', now(), id);
+        this.db.prepare("UPDATE reply_parts SET state='unknown', updated_at=? WHERE discord_id=? AND state='sending'").run(now(), id);
+        this.receipt(id, 'reply-unknown-after-restart', {});
       }
       const candidates = this.recoveryCandidates(null, unreadable);
       return { dispatching: dispatching.length, replying: replying.length, interactionCallbacks, courierAttempts, candidates: candidates.map(row => row.id),
