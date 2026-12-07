@@ -807,17 +807,21 @@ returns it to `accepted` for the next recovery pass. A refusal of that retry lea
 To end an uncertain Codex message with no further attempt, first check that its thread neither
 queued it nor ran it. A refusal of a later attempt does not show that an earlier attempt was not
 queued, and a queued message can still run. Every prompt the Gateway delivers carries the marker
-`[[discord-surface:DISCORD_MESSAGE_ID]]`. Search for it in the thread's transcript, the session
-file under the binding's session root (`$CODEX_HOME/sessions` by default), and in its pending
-queue, the `queued_items` table of `queue_1.sqlite` in that Codex home (Codex 0.157):
+`[[discord-surface:DISCORD_MESSAGE_ID]]`, and no other message carries it. Search for it first in
+the thread's pending queue, the `queued_items` table of `queue_1.sqlite` in the Codex home above
+the binding's session root (Codex 0.157), then in the transcripts, the session files under that
+root (`$CODEX_HOME/sessions` by default):
 
 ```sh
 CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"
-grep -rlF '[[discord-surface:DISCORD_MESSAGE_ID]]' "$CODEX_HOME/sessions"
 sqlite3 -readonly "$CODEX_HOME/queue_1.sqlite" "SELECT id FROM queued_items
-  WHERE thread_id = 'THREAD_UUID' AND instr(payload_json, '[[discord-surface:DISCORD_MESSAGE_ID]]') > 0"
+  WHERE instr(payload_json, '[[discord-surface:DISCORD_MESSAGE_ID]]') > 0"
+grep -rlF '[[discord-surface:DISCORD_MESSAGE_ID]]' "$CODEX_HOME/sessions"
 ```
 
+Codex removes a queue row when a turn takes the item, so the queue goes first: in the other order,
+a turn that starts between the two searches is missed by both. The transcript search assumes Codex
+writes session files for the thread, which has not been confirmed for every Codex history mode.
 A match in either means the message reached the thread, so do not mark it failed. With no match,
 mark it failed:
 
