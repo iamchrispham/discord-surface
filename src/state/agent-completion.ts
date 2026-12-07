@@ -75,6 +75,95 @@ function requestProvenanceReceiptId(state: CompletionState, messageId: string): 
   return row && Number.isSafeInteger(row.id) ? Number(row.id) : 0;
 }
 
+const LEGACY_INTAKE_MIGRATION_KIND = 'legacy-intake-migration';
+export const READINESS_FENCE_RECEIPT_KINDS = Object.freeze([
+  'binding-readiness', 'intake-boundary', 'intake-reconcile-requested',
+  'topic-publication-started', 'topic-publication', 'topic-publication-reconciled',
+  'ordinary-root-relocated', LEGACY_INTAKE_MIGRATION_KIND, 'rebound', 'unbound',
+  'conductor-handoff', 'bound', 'ordinary-bound'
+] as const);
+export const RECOVERY_CUTOFF_RECEIPT_KINDS = Object.freeze(['intake-baseline', 'intake-checkpoint'] as const);
+// Every kind the fence orders by id; a row equal to the newest of these per channel changes no fence answer.
+export const READINESS_REPEAT_FENCE_KINDS = Object.freeze([...READINESS_FENCE_RECEIPT_KINDS, ...RECOVERY_CUTOFF_RECEIPT_KINDS]);
+const DEMOTION_RECEIPT_KINDS = READINESS_FENCE_RECEIPT_KINDS.filter(kind => kind !== LEGACY_INTAKE_MIGRATION_KIND);
+const sqlKindList = (kinds: readonly string[]): string => kinds.map(kind => `'${kind}'`).join(', ');
+
+export interface ReadinessFenceDecision {
+  allowed: boolean;
+  cutoffFollowsExplicitDemotion: boolean;
+}
+
+export function readinessFence(
+  db: CompletionState['db'],
+  channelId: string,
+  candidateReceiptId: number,
+  candidateDiscordId: string | null
+): ReadinessFenceDecision {
+  // Receipt ids monotonically fence readiness changes from the candidate result.
+  const bindingReadiness = db.prepare(`SELECT id, kind,
+      json_extract(detail, '$.readiness') AS readiness,
+      json_extract(detail, '$.state') AS state
+    FROM receipts
+    WHERE kind IN (${sqlKindList(READINESS_FENCE_RECEIPT_KINDS)})
+      AND json_extract(detail, '$.channelId')=?
+      AND id < ?
+    ORDER BY id DESC
+    LIMIT 1`).get(channelId, candidateReceiptId) as { id?: number; kind?: unknown; readiness?: unknown; state?: unknown } | undefined;
+  const ready = bindingReadiness?.readiness === 'ready' || bindingReadiness?.state === 'ready';
+
+  // Legacy databases may have crossed a readiness demotion before that
+  // transition was receipt-backed. Only a cutoff following an explicit
+  // non-ready receipt fences that gap; healthy checkpoints do not.
+  const migration = db.prepare(`SELECT id FROM receipts
+    WHERE kind='${LEGACY_INTAKE_MIGRATION_KIND}'
+      AND json_extract(detail, '$.channelId')=?
+      AND id < ?
+    ORDER BY id DESC
+    LIMIT 1`).get(channelId, candidateReceiptId) as { id?: number } | undefined;
+  const cutoffReceipt = db.prepare(`SELECT
+      id,
+      json_extract(detail, '$.recoveredThroughId') AS recoveredThroughId,
+      json_extract(detail, '$.lastSeenId') AS lastSeenId,
+      json_extract(detail, '$.coverageId') AS coverageId
+    FROM receipts
+    WHERE kind IN (${sqlKindList(RECOVERY_CUTOFF_RECEIPT_KINDS)})
+      AND json_extract(detail, '$.channelId')=?
+      AND id < ?
+    ORDER BY id DESC
+    LIMIT 1`).get(channelId, candidateReceiptId) as {
+      id?: number;
+      recoveredThroughId?: unknown;
+      lastSeenId?: unknown;
+      coverageId?: unknown;
+    } | undefined;
+  const recoveryCutoff = [
+    cutoffReceipt?.recoveredThroughId,
+    cutoffReceipt?.coverageId,
+    cutoffReceipt?.lastSeenId
+  ].find((value): value is string => typeof value === 'string' && value.length > 0) ?? null;
+  const cutoffReceiptId = cutoffReceipt?.id;
+  const explicitDemotion = db.prepare(`SELECT id FROM receipts
+    WHERE kind IN (${sqlKindList(DEMOTION_RECEIPT_KINDS)})
+      AND json_extract(detail, '$.channelId')=?
+      AND id < ?
+      AND (
+        (json_extract(detail, '$.readiness') IS NOT NULL AND json_extract(detail, '$.readiness') <> 'ready')
+        OR (json_extract(detail, '$.state') IS NOT NULL AND json_extract(detail, '$.state') <> 'ready')
+      )
+    ORDER BY id DESC
+    LIMIT 1`).get(channelId, candidateReceiptId) as { id?: number } | undefined;
+  const cutoffFollowsExplicitDemotion = recoveryCutoff !== null &&
+    Number.isSafeInteger(cutoffReceiptId) && Number.isSafeInteger(explicitDemotion?.id) &&
+    Number.isSafeInteger(bindingReadiness?.id) &&
+    Number(explicitDemotion?.id) < Number(cutoffReceiptId) &&
+    Number(cutoffReceiptId) < Number(bindingReadiness?.id);
+  const candidateIsAfterRecoveryCutoff = recoveryCutoff !== null &&
+    candidateDiscordId !== null && discordIdAfter(candidateDiscordId, recoveryCutoff);
+  const fenced = (!migration && cutoffFollowsExplicitDemotion && !candidateIsAfterRecoveryCutoff) || (migration &&
+    (!Number.isSafeInteger(bindingReadiness?.id) || Number(bindingReadiness?.id) <= Number(migration.id)));
+  return { allowed: ready && !fenced, cutoffFollowsExplicitDemotion };
+}
+
 function hasReadyLegacyChildAtReceipt(
   state: CompletionState,
   child: AgentAddress,
@@ -133,81 +222,7 @@ function hasReadyLegacyChildAtReceipt(
   ].find((value): value is string => typeof value === 'string' && value.length > 0 &&
     !value.startsWith('{') && !value.startsWith('['));
   if (adoptionCutoff && !discordIdAfter(candidateDiscordId, adoptionCutoff)) return false;
-
-  // Receipt ids monotonically fence readiness changes from the candidate result.
-  const bindingReadiness = state.db.prepare(`SELECT id, kind,
-      json_extract(detail, '$.readiness') AS readiness,
-      json_extract(detail, '$.state') AS state
-    FROM receipts
-    WHERE kind IN (
-      'binding-readiness', 'intake-boundary', 'intake-reconcile-requested',
-      'topic-publication-started', 'topic-publication', 'topic-publication-reconciled',
-      'ordinary-root-relocated', 'legacy-intake-migration', 'rebound', 'unbound',
-      'conductor-handoff', 'bound', 'ordinary-bound'
-    )
-      AND json_extract(detail, '$.channelId')=?
-      AND id < ?
-    ORDER BY id DESC
-    LIMIT 1`).get(parent.channelId, candidateReceiptId) as { id?: number; kind?: unknown; readiness?: unknown; state?: unknown } | undefined;
-  if (bindingReadiness?.readiness !== 'ready' && bindingReadiness?.state !== 'ready') return false;
-
-  // Legacy databases may have crossed a readiness demotion before that
-  // transition was receipt-backed. Only a cutoff following an explicit
-  // non-ready receipt fences that gap; healthy checkpoints do not.
-  const migration = state.db.prepare(`SELECT id FROM receipts
-    WHERE kind='legacy-intake-migration'
-      AND json_extract(detail, '$.channelId')=?
-      AND id < ?
-    ORDER BY id DESC
-    LIMIT 1`).get(parent.channelId, candidateReceiptId) as { id?: number } | undefined;
-  const cutoffReceipt = state.db.prepare(`SELECT
-      id,
-      json_extract(detail, '$.recoveredThroughId') AS recoveredThroughId,
-      json_extract(detail, '$.lastSeenId') AS lastSeenId,
-      json_extract(detail, '$.coverageId') AS coverageId
-    FROM receipts
-    WHERE kind IN ('intake-baseline', 'intake-checkpoint')
-      AND json_extract(detail, '$.channelId')=?
-      AND id < ?
-    ORDER BY id DESC
-    LIMIT 1`).get(parent.channelId, candidateReceiptId) as {
-      id?: number;
-      recoveredThroughId?: unknown;
-      lastSeenId?: unknown;
-      coverageId?: unknown;
-    } | undefined;
-  const recoveryCutoff = [
-    cutoffReceipt?.recoveredThroughId,
-    cutoffReceipt?.coverageId,
-    cutoffReceipt?.lastSeenId
-  ].find((value): value is string => typeof value === 'string' && value.length > 0) ?? null;
-  const cutoffReceiptId = cutoffReceipt?.id;
-  const explicitDemotion = state.db.prepare(`SELECT id FROM receipts
-    WHERE kind IN (
-      'binding-readiness', 'intake-boundary', 'intake-reconcile-requested',
-      'topic-publication-started', 'topic-publication', 'topic-publication-reconciled',
-      'ordinary-root-relocated', 'rebound', 'unbound', 'conductor-handoff',
-      'bound', 'ordinary-bound'
-    )
-      AND json_extract(detail, '$.channelId')=?
-      AND id < ?
-      AND (
-        (json_extract(detail, '$.readiness') IS NOT NULL AND json_extract(detail, '$.readiness') <> 'ready')
-        OR (json_extract(detail, '$.state') IS NOT NULL AND json_extract(detail, '$.state') <> 'ready')
-      )
-    ORDER BY id DESC
-    LIMIT 1`).get(parent.channelId, candidateReceiptId) as { id?: number } | undefined;
-  const cutoffFollowsExplicitDemotion = recoveryCutoff !== null &&
-    Number.isSafeInteger(cutoffReceiptId) && Number.isSafeInteger(explicitDemotion?.id) &&
-    Number.isSafeInteger(bindingReadiness?.id) &&
-    Number(explicitDemotion?.id) < Number(cutoffReceiptId) &&
-    Number(cutoffReceiptId) < Number(bindingReadiness?.id);
-  const candidateIsAfterRecoveryCutoff = recoveryCutoff !== null &&
-    candidateDiscordId !== null && discordIdAfter(candidateDiscordId, recoveryCutoff);
-  if ((!migration && cutoffFollowsExplicitDemotion && !candidateIsAfterRecoveryCutoff) || (migration &&
-      (!Number.isSafeInteger(bindingReadiness?.id) || Number(bindingReadiness.id) <= Number(migration.id)))) {
-    return false;
-  }
+  if (!readinessFence(state.db, parent.channelId, candidateReceiptId, candidateDiscordId).allowed) return false;
 
   const candidateLifecycle = state.db.prepare(`SELECT state,
       EXISTS(SELECT 1 FROM receipts AS held

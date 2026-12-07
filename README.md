@@ -184,6 +184,39 @@ Use `stop --state-dir <directory>` for a normal shutdown. Keep one Gateway consu
 installation. Coordinate a shared deployment before starting another host against the same
 guild, since local locks do not coordinate hosts.
 
+### Shrink a large store
+
+A binding readiness receipt is written only when the binding's readiness or its detail changes,
+and every such change is kept. A store written by an earlier release can hold long runs of
+identical readiness receipts. To remove them, stop the Gateway and every other process that
+uses the store, then run:
+
+```sh
+node src/cli.js compact-store --state-dir "$HOME/.config/discord-surface"
+```
+
+The command copies the store and removes each readiness receipt that repeats the previous
+receipt for its channel exactly. The first receipt of each run stays. It writes a compacted
+copy and checks it: the SQLite integrity check, the same readiness answers for every agent
+result and every receipt position, unchanged receipt ids and id counter, and an open by this
+release. It then prints the sizes and leaves the store unchanged. Add `--swap` to replace the
+store with the checked copy. The original stays beside it as
+`surface.sqlite.before-compact-<time>`.
+
+While it runs it needs free disk of about twice the store's size: a full copy, the journal
+SQLite keeps while it deletes from that copy, and the compacted file. It refuses while the
+Gateway or any other process has the store open, and every other command refuses while it runs.
+
+To undo a swap, stop the Gateway and every other process that uses the store, then rename
+`surface.sqlite.before-compact-<time>` over `surface.sqlite`.
+
+If it is killed, other commands open the store again, and the next run refuses until you remove
+`surface.sqlite.maintenance` and any `surface.sqlite.compact-*` files. A run killed after it
+names the original `surface.sqlite.before-compact-<time>` and before it replaces the store
+leaves that name pointing at the live store, not at a copy. `ls -i surface.sqlite
+surface.sqlite.before-compact-*` then prints the same inode number for both, and the extra name
+can be removed.
+
 ## Ordinary Codex session binding
 
 Run this from the **existing Codex session's own command context**:
