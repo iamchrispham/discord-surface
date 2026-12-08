@@ -3,6 +3,7 @@ import { attemptId, attemptKey, createEnvelope, payloadHash, CourierPromptLimitE
 import { hasCourierForwardClaim } from './forward';
 import { courierPredecessorRouteMatches, retiredCourierPredecessor } from './retirement';
 import { findMatchingRoute, isCourierOriginAllowed, type RouteMatch } from './route';
+import { withMessageId } from '../receipt-message-id';
 import type {
   CourierAttempt,
   CourierAttemptRecord,
@@ -28,11 +29,11 @@ function attemptRows(deps: CourierDependencies, state: CourierState, messageId: 
   const rows = messageId === null
     ? state.db.prepare('SELECT id, discord_id, detail, created_at FROM receipts WHERE kind=? ORDER BY id').all(COURIER_RECEIPT_KINDS.ATTEMPT)
     : state.db.prepare('SELECT id, discord_id, detail, created_at FROM receipts WHERE kind=? AND discord_id=? ORDER BY id').all(COURIER_RECEIPT_KINDS.ATTEMPT, messageId);
-  return rows.map(row => {
+  return withMessageId(rows).map(row => {
     const raw = row as SqlRow;
     return {
       id: Number(raw.id),
-      discordId: String(raw.discord_id),
+      discordId: row.discord_id,
       detail: deps.parseJson(raw.detail, null) || {},
       createdAt: String(raw.created_at)
     };
