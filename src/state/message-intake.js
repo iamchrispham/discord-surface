@@ -11,6 +11,10 @@ const { WATCHER_NOTICE_RECEIPTS, WATCHER_NOTICE_JOURNAL, WATCHER_NOTICE_AUTHORIT
 const { TOWN_HALL_CHILD_CONTRACT, decodeTownHallChild, townHallChildAgentRequest } = require('../town-hall-child');
 const { TOWN_HALL_CHILD_INTAKE_REASON } = require('./town-hall-journal');
 
+// Discord types 0 (default) and 19 (reply). An absent type is a test double, since Discord sets it on every message.
+const ORDINARY_MESSAGE_TYPES = new Set([0, 19]);
+const isOrdinaryMessageType = type => type === undefined || type === null || ORDINARY_MESSAGE_TYPES.has(type);
+
 function createMessageIntakeHandlers({
   assertText, bindingMatchesExpected, INTAKE_BOUNDARY_DETAILS,
   compareDiscordIds, watcherNoticeHandlers, townHallJournalHandlers, BindingError, MESSAGE_STATES, now
@@ -122,6 +126,7 @@ function createMessageIntakeHandlers({
       const signed = Boolean(agent || notice || townHall);
       let reason = invalidAgent || invalidNotice || invalidTownHall ? 'invalid-event' : null;
       if (typeof event.content !== 'string' || event.content.length > 10000 || attachments === null || (event.content.length === 0 && attachments?.length === 0)) reason = 'invalid-event';
+      else if (!isOrdinaryMessageType(event.type)) reason = 'system-message';
       else if (enrollment && event.isBot && !signed) reason = 'bot-source';
       else if (!signed && directPost) reason = 'automatic-publication';
       else if (!signed && event.isBot) reason = 'bot-source';

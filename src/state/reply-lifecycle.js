@@ -1,3 +1,7 @@
+const { THREAD_RECEIPT_KINDS } = require('./thread-enrollment');
+// Loaded at call time: the acknowledgment constants module requires the state module.
+const acknowledgmentConstants = () => require('../../dist/acknowledgment/constants');
+
 // A send failure can be any caught value, and reading or printing a revoked Proxy or a throwing getter throws.
 function replyFailureText(error) {
   try {
@@ -195,6 +199,31 @@ function createReplyLifecycleHandlers({ assertProvider, assertText, assertUuid, 
       this.receipt(messageId, unknown ? 'reply-unknown' : 'reply-failed', { partIndex, error: text.slice(0, 200) });
       return this.getMessage(messageId);
     });
+  },
+
+    // Runs inside the retirement transaction: a deleted thread has nowhere to take a reply or a reaction, and the parent is never a fallback.
+    settleDeletedThreadMessages({ threadId, parentChannelId }) {
+    const { ACK, ACK_OUTCOMES } = acknowledgmentConstants();
+    const text = `Discord thread ${threadId} was deleted`;
+    const owed = [MESSAGE_STATES.ACCEPTED, MESSAGE_STATES.DISPATCHING, MESSAGE_STATES.UNCERTAIN, MESSAGE_STATES.SUBMITTED,
+      MESSAGE_STATES.REPLY_READY, MESSAGE_STATES.REPLYING, MESSAGE_STATES.REPLY_UNKNOWN];
+    const rows = this.db.prepare(`SELECT discord_id, state FROM messages
+      WHERE delivery_channel_id=? AND channel_id=? AND state IN (${owed.map(() => '?').join(', ')})`).all(threadId, parentChannelId, ...owed);
+    for (const row of rows) {
+      this.db.prepare("UPDATE reply_parts SET state='failed', error=?, updated_at=? WHERE discord_id=? AND state<>'sent'").run(text, now(), row.discord_id);
+      this.db.prepare('UPDATE messages SET state=?, error=?, updated_at=? WHERE discord_id=?').run(MESSAGE_STATES.REPLY_FAILED, text, now(), row.discord_id);
+      this.receipt(row.discord_id, THREAD_RECEIPT_KINDS.DELETED_OUTCOME, { threadId, parentChannelId, previousState: row.state });
+    }
+    const pendingReactions = this.db.prepare(`SELECT DISTINCT received.discord_id FROM receipts AS received
+      JOIN messages ON messages.discord_id=received.discord_id
+      WHERE received.kind=? AND messages.delivery_channel_id=? AND messages.channel_id=?
+        AND NOT EXISTS (SELECT 1 FROM receipts AS done WHERE done.discord_id=received.discord_id AND done.kind=?
+          AND COALESCE(json_extract(done.detail, '$.outcome'), '')<>?)`)
+      .all(NATIVE_ACK_RECEIPT, threadId, parentChannelId, ACK.OUTCOME, ACK_OUTCOMES.UNKNOWN);
+    for (const row of pendingReactions) {
+      this.receipt(row.discord_id, ACK.OUTCOME, { outcome: ACK_OUTCOMES.STALE, deletedThreadId: threadId });
+    }
+    return rows.length;
   },
 
     reconcileReplyDelivery(messageId, resolution, { partIndex = null, replyMessageId = null } = {}) {

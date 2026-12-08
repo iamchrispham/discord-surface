@@ -732,6 +732,21 @@ class SurfaceState {
     return threadEnrollmentHandlers.deactivateThreadEnrollments(this, parentChannelId, expectedBinding);
   }
 
+  retireDeletedThread(threadId) {
+    const previous = threadEnrollmentHandlers.getThreadEnrollment(this, threadId);
+    const retired = this.transaction(() => {
+      const updated = threadEnrollmentHandlers.retireDeletedThread(this, threadId);
+      if (updated) replyLifecycleHandlers.settleDeletedThreadMessages.call(this, updated);
+      return updated;
+    });
+    this._notifyThreadBoundaryTransition(previous, retired);
+    return retired;
+  }
+
+  ensureAutoEnrollmentMarker(channelId, sinceId) {
+    return this.transaction(() => threadEnrollmentHandlers.ensureAutoEnrollmentMarker(this, channelId, sinceId));
+  }
+
   _hasActiveThreadEnrollments(parentChannelId) {
     return Boolean(this.db.prepare('SELECT 1 FROM thread_enrollments WHERE parent_channel_id=? AND active=1 LIMIT 1').get(parentChannelId));
   }
