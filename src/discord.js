@@ -793,8 +793,9 @@ class DiscordGateway {
     const controller = new AbortController();
     this.controllers.add(controller);
     const catchUp = () => this.catchUpLiveIntake({ channelId: thread.id });
+    // An expired attempt is aborted, so a fetch that settles late cannot write the enrollment after its held messages moved on.
     const work = waitForRecoveryOperation(() => enrollPublicThread(this.state, this.client, thread.parentId, thread.id, controller.signal, cutoff),
-      controller.signal, Date.now() + this.recoveryTimeoutMs)
+      controller.signal, Date.now() + this.recoveryTimeoutMs, () => controller.abort())
       .then(() => {
         this.autoEnrollments.delete(thread.id);
         for (const pending of waiting) this.boundMessage(pending);

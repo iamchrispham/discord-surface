@@ -245,3 +245,35 @@ test('a stop during a stalled automatic enrollment fetch returns without waiting
   assert.equal(fetchSettled, false);
   assert.equal(f.state.getThreadEnrollment(f.child.id), null);
 });
+
+test('an enrollment whose fetch settles after its deadline writes nothing, and the next message enrolls from the earliest held one', { timeout: 10000 }, async t => {
+  const f = operatorThread(t, {}, '5000');
+  f.gateway.recoveryTimeoutMs = 20;
+  let releaseFetch;
+  const late = new Promise(resolve => { releaseFetch = resolve; });
+  const guard = setTimeout(() => releaseFetch(), 5000);
+  t.after(() => { clearTimeout(guard); releaseFetch(); });
+  const fetch = f.client.channels.fetch;
+  let stalledOnce = false;
+  f.client.channels.fetch = async id => {
+    if (id === f.child.id && !stalledOnce) { stalledOnce = true; await late; }
+    return fetch(id);
+  };
+  const first = f.message('6001');
+  const second = f.message('6002');
+  f.histories.set(f.child.id, [f.message('2001'), first, second]);
+  f.gateway.boundMessage(first);
+  for (let turn = 0; turn < 2000 && !f.gateway.autoEnrollmentRetries.has(f.child.id); turn += 1) {
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.ok(f.gateway.autoEnrollmentRetries.has(f.child.id), 'the expired attempt kept its held message');
+  releaseFetch();
+  for (let turn = 0; turn < 5; turn += 1) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.state.getThreadEnrollment(f.child.id), null);
+  f.gateway.recoveryTimeoutMs = 30000;
+  f.gateway.boundMessage(second);
+  await settle(f);
+  assert.equal(f.state.getThreadEnrollment(f.child.id).adoptedThroughId, '6000');
+  for (const id of ['6001', '6002']) assert.equal(f.state.getMessage(id)?.state, MESSAGE_STATES.REPLIED, id);
+  assert.equal(f.state.getMessage('2001'), null);
+});
