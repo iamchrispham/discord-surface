@@ -1,6 +1,6 @@
 const NOT_EXECUTED_RECEIPT = 'accepted-not-executed';
 
-function createMessageRecoveryHandlers({ boardRefreshHandlers, topicPublicationHandlers, decisionHandlers, courierRouteHandlers, MESSAGE_STATES, COURIER_OUTCOMES, COURIER_RECEIPT_KINDS, TRANSPORT_RECEIPT_OUTCOME, TRANSPORT_RECEIPT_ATTEMPT, INTERACTION_TRANSPORT, INTERACTION_ORIGIN, parseJson, now, BindingError }) {
+function createMessageRecoveryHandlers({ boardRefreshHandlers, topicPublicationHandlers, decisionHandlers, courierRouteHandlers, MESSAGE_STATES, COURIER_OUTCOMES, COURIER_RECEIPT_KINDS, TRANSPORT_RECEIPT_OUTCOME, TRANSPORT_RECEIPT_ATTEMPT, INTERACTION_TRANSPORT, INTERACTION_ORIGIN, parseJson, withMessageId, now, BindingError }) {
   const UNATTEMPTED_RECEIPTS = new Set([
     'accepted', 'agent-message', 'watcher-notice', 'watcher-notice-publication',
     'transport-receipt-attempt', 'transport-receipt-outcome', INTERACTION_ORIGIN,
@@ -26,7 +26,7 @@ function createMessageRecoveryHandlers({ boardRefreshHandlers, topicPublicationH
           AND COALESCE(json_extract(attempt.detail, '$.transport'), '') <> ?
         ORDER BY attempt.id
       `).all(TRANSPORT_RECEIPT_OUTCOME, TRANSPORT_RECEIPT_ATTEMPT, INTERACTION_TRANSPORT);
-      for (const row of transportAttempts) {
+      for (const row of withMessageId(transportAttempts)) {
         this.receipt(row.discord_id, TRANSPORT_RECEIPT_OUTCOME, {
           ...parseJson(row.detail, {}),
           outcome: 'unknown',
