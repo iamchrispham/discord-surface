@@ -200,7 +200,7 @@ test('thread attachment recovery whose intake reconciliation fails runs again an
   assert.ok(f.state.getMessage('102'));
 });
 
-function seedLegacyParentRequest(state, id) {
+function seedLegacyParentRequest(state, id, { storedTarget = true } = {}) {
   const { encodeAgentMessage, KINDS } = require('../src/agent-message');
   const binding = state.getBinding('1000');
   const target = { guildId: '100', channelId: '1000', provider: 'codex', nativeId: binding.nativeId, generation: binding.generation };
@@ -211,8 +211,31 @@ function seedLegacyParentRequest(state, id) {
     native_id, workspace, endpoint, conductor_id, repo_key, generation, state, created_at, updated_at)
     VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, 'guild', '1000', '1000', '901', encodeAgentMessage(packet, 'legacy-token'), '[]',
     binding.provider, binding.nativeId, binding.workspace, binding.endpoint, binding.conductorId, binding.repoKey, binding.generation, 'accepted', now, now);
-  state.receipt(id, 'agent-message', { packet, authorId: '901' });
+  state.receipt(id, 'agent-message', { packet: storedTarget ? packet : { ...packet, target: undefined }, authorId: '901' });
 }
+
+test('a legacy parent reconciliation sets aside a held request with no target and dispatches the others', { timeout: 30_000 }, async t => {
+  const { f, lines } = await startedFixture(t);
+  for (const id of ['8101', '8102', '8103']) seedLegacyParentRequest(f.state, id, { storedTarget: id !== '8102' });
+  const stored = () => f.state.db.prepare("SELECT * FROM messages WHERE discord_id='8102'").get();
+  const held = stored();
+  const reconcilePending = f.gateway.reconcilePending;
+  let pass = null;
+  f.gateway.reconcilePending = function (before, options) {
+    const run = reconcilePending.call(this, before, options);
+    if (options?.messageIds) pass = run;
+    return run;
+  };
+  f.gateway.queueLegacyParentReconciliation('1000', '2000');
+  // The pass is scheduled as a microtask, so it has started or thrown by the next macrotask.
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(pass, `parent reconciliation started no pass: ${lines.join('\n')}`);
+  await pass;
+  await f.gateway.consumer.waitForNativeWork();
+  assert.deepEqual(f.dispatched.map(message => message.id).sort(), ['8101', '8103']);
+  assert.deepEqual(stored(), held, 'the request with no target is left as it was');
+  assert.deepEqual([...(f.gateway.pendingLegacyParentRecoveryChannels || [])], []);
+});
 
 test('a legacy parent reconciliation whose pass fails queues its channels again and runs once more', { timeout: 30_000 }, async t => {
   const { f } = await startedFixture(t);

@@ -9,13 +9,15 @@ function isLegacyParentRequest(message) {
 }
 
 function frozenRoute(state, message) {
+  // Checked before the receipt lookup, so getMessage refuses a request with no target before its route is frozen too.
+  const legacy = isLegacyParentRequest(message);
   const row = state.db.prepare('SELECT detail FROM receipts WHERE discord_id=? AND kind=? ORDER BY id LIMIT 1')
     .get(message.id, ROUTE_RECEIPT);
   if (!row) return null;
   let detail;
   try { detail = JSON.parse(row.detail); }
   catch { throw new StateCorruptError('legacy agent request route receipt is malformed'); }
-  if (!isLegacyParentRequest(message) || !detail || typeof detail !== 'object' ||
+  if (!legacy || !detail || typeof detail !== 'object' ||
       typeof detail.threadId !== 'string' || !detail.threadId || detail.threadId === message.channelId ||
       detail.parentChannelId !== message.channelId || detail.guildId !== message.guildId ||
       detail.provider !== message.provider || detail.nativeId !== message.nativeId ||

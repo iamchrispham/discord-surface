@@ -23,6 +23,11 @@ const CORRUPTIONS = {
     state.db.prepare("UPDATE messages SET attachments='{' WHERE discord_id=?").run(id);
     return id;
   },
+  'an agent request with no target': (state, id) => {
+    state.db.prepare('UPDATE messages SET content=? WHERE discord_id=?').run(`discord-tether:agent:v1:${id}`, id);
+    state.receipt(id, 'agent-message', { packet: { kind: 'request' } });
+    return id;
+  },
   'no id': (state, id) => {
     // The store's foreign key check refuses to open over a receipt or reply part that names a missing message.
     state.db.prepare('DELETE FROM receipts WHERE discord_id=?').run(id);
@@ -132,6 +137,24 @@ test('legacy parent reconciliation lists every held request beside an unreadable
     }
     state.db.prepare("UPDATE messages SET error=X'00' WHERE discord_id=?").run('202');
     assert.deepEqual(heldParentRequestIds(state, ['channel-codex']), ['201', '203']);
+  } finally {
+    state.close();
+  }
+});
+
+test('legacy parent reconciliation sets aside a held request with no target and status lists it', () => {
+  const { dir, state } = stateFixture();
+  try {
+    state.bind({ channelId: 'channel-codex', guildId: 'guild-1', provider: 'codex', nativeId: CODEX_ID, workspace: dir }, { intakeCutoff: '100' });
+    for (const id of ['201', '202', '203']) {
+      state.acceptDiscordMessage({ id, guildId: 'guild-1', channelId: 'channel-codex', authorId: 'operator-1', isBot: false, content: id });
+      state.db.prepare('UPDATE messages SET content=? WHERE discord_id=?').run(`discord-tether:agent:v1:${id}`, id);
+      const target = id === '202' ? {} : { target: { channelId: 'channel-codex' } };
+      state.receipt(id, 'agent-message', { packet: { kind: 'request', ...target } });
+    }
+    assert.deepEqual(heldParentRequestIds(state, ['channel-codex']), ['201', '203']);
+    assert.deepEqual(state.statusHistory().window.unreadable,
+      [{ read: 'message', messageId: '202', error: 'agent request packet has no target' }]);
   } finally {
     state.close();
   }
