@@ -233,7 +233,13 @@ const UNREADABLE = [
   ['a request packet with no target and no legacy route receipt', /agent request packet has no target/,
     (state, id) => agentRequest(state, id, null, { kind: 'request' })],
   ['a decision origin with a missing field', /decision interaction origin is invalid/,
-    (state, id) => state.receipt(id, 'interaction-origin', { source: 'decision-component' })]
+    (state, id) => state.receipt(id, 'interaction-origin', { source: 'decision-component' })],
+  ['a generation past the safe integer range', /^message holds an integer outside the safe range/,
+    (state, id) => state.db.prepare('UPDATE messages SET generation=9007199254740993 WHERE discord_id=?').run(id)],
+  ['a reply part index below the safe integer range', /^message holds an integer outside the safe range/,
+    (state, id) => state.db.prepare('UPDATE reply_parts SET part_index=-9007199254740993 WHERE discord_id=?').run(id)],
+  ['an accepted receipt id past the safe integer range', /^message holds an integer outside the safe range/,
+    (state, id) => state.db.prepare("UPDATE receipts SET id=9007199254740993 WHERE discord_id=? AND kind='accepted'").run(id)]
 ];
 
 for (const [label, reason, corrupt] of UNREADABLE) {

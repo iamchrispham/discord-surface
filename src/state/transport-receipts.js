@@ -1,3 +1,5 @@
+const { OUT_OF_RANGE_ROWS, rowsListingOutOfRange } = require('./out-of-range-rows');
+
 // The live try plus four recovery passes, as start and reconnect run them.
 const FAILED_NOTICE_TRIES = 5;
 const NOTICE_ENDED = "json_extract(detail, '$.outcome') IN ('sent', 'stale')";
@@ -155,12 +157,12 @@ function createTransportReceiptHandlers({
   },
 
   // A message whose notice ended unposted leaves the status window, so status lists the newest such endings on their own.
-  listEndedFailureNotices() {
-    return this.db.prepare(`SELECT messageId, channelId, error, reason, endedAt FROM (SELECT r.id, r.discord_id AS messageId,
+  listEndedFailureNotices(unreadable) {
+    return rowsListingOutOfRange(this.db, `SELECT messageId, channelId, error, reason, endedAt FROM (SELECT r.id, r.discord_id AS messageId,
         m.channel_id AS channelId, m.error, json_extract(r.detail, '$.reason') AS reason, r.created_at AS endedAt
       FROM receipts r JOIN messages m ON m.discord_id=r.discord_id
-      WHERE r.kind=? AND json_extract(r.detail, '$.outcome')='stale' ORDER BY r.id DESC LIMIT ?) ORDER BY id`)
-      .all(DISPATCH_FAILED_NOTICE_RECEIPTS.OUTCOME, ENDED_NOTICES_SHOWN);
+      WHERE r.kind=? AND json_extract(r.detail, '$.outcome')='stale' ORDER BY r.id DESC LIMIT ?) ORDER BY id`,
+    [DISPATCH_FAILED_NOTICE_RECEIPTS.OUTCOME, ENDED_NOTICES_SHOWN], unreadable, OUT_OF_RANGE_ROWS.ENDED_FAILURE_NOTICE);
   },
 
   // One index probe per waiting message, so the read stays flat however many attempts a held message piles up. A held

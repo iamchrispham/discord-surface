@@ -228,7 +228,10 @@ decision click that is still pending, because a click gets a message only when i
 queued for the session. The `window` object gives each limit as `newest`, how many rows are
 `shown`, and the `total` in the store. A row its owner cannot read does not stop `status` or
 `status --all`: `window.unreadable` lists it, with the message id or the read that failed and its
-error, and the rest prints. One unreadable decision receipt hides every pending click, because the
+error, and the rest prints. A row holding an integer outside JavaScript's safe range, above
+9007199254740991 or below -9007199254740991, is listed the same way: a message by its message id,
+and a receipt, binding, topic publication or ended failure notice under that `read` with its `id`
+and an error naming the column and its value. One unreadable decision receipt hides every pending click, because the
 decision history is read as a whole. A receipt or resolved message older than the window needs
 `status --all`, which takes no value and prints every message, receipt and courier delivery. On a
 store that has run for months that is hundreds of megabytes, so redirect it to a file.
@@ -854,7 +857,8 @@ Do not unbind or rebind the channel until `status` shows the notice's
 notice can never post and the message stays listed as owed one (#595).
 
 A message row the store cannot read does not stop the Gateway from starting. Such a row has, for
-example, a column holding the wrong type, attachments that are not a JSON array, or no id.
+example, a column holding the wrong type, attachments that are not a JSON array, no id, or an
+integer outside JavaScript's safe range in the message, its reply parts or its receipts.
 Startup and every later recovery pass set it aside and recover the other messages, including
 later messages for the same session. The set-aside message is never dispatched, retried or
 answered. A `dispatching` one stays `dispatching` instead of becoming `uncertain`, and a
@@ -912,6 +916,45 @@ While it is in an active state (`accepted`, `dispatching`, `uncertain`, `submitt
 `reply_ready`, `replying`, `reply_failed` or `reply_unknown`), it still counts as unresolved work on
 its channel, whether or not it has an id, so `rebind`, `unbind` and `handoff` of that channel are
 refused. Once repaired, it holds them only as long as any other message in its state would.
+
+The store cannot read an integer above 9007199254740991 or below -9007199254740991 at all. The
+adapter writes no such value, so one comes from a hand edit or a damaged database. A message whose
+`generation` or `reply_next_part`, or whose reply part's `part_index`, holds one is set aside as
+above, and its error gives the value. With the Gateway stopped and the database backed up as above,
+find the row and set the value back to what it should be:
+
+```sh
+sqlite3 "$HOME/.config/discord-surface/surface.sqlite" \
+  "SELECT discord_id, generation, reply_next_part FROM messages WHERE abs(generation) > 9007199254740991 OR abs(reply_next_part) > 9007199254740991"
+sqlite3 "$HOME/.config/discord-surface/surface.sqlite" \
+  "SELECT discord_id, part_index FROM reply_parts WHERE abs(part_index) > 9007199254740991"
+```
+
+Only `status` sets aside a binding or topic publication whose `generation` holds one. The Gateway's
+own reads of that row still fail, so correct it before the next start.
+
+A receipt id outside that range stops the Gateway. Receipt ids come from a sequence, so every
+receipt written after it gets a larger id, and each such write saves its row and then fails. Startup
+fails too when it reads one, the courier attempts first. Refusing such a write is tracked in #614.
+To repair the store, stop the Gateway, back up the database as above, and list those receipts:
+
+```sh
+sqlite3 "$HOME/.config/discord-surface/surface.sqlite" \
+  "SELECT id, discord_id, kind, created_at FROM receipts WHERE abs(id) > 9007199254740991 ORDER BY id"
+```
+
+An id below the range comes only from a hand edit, so give that row back the id it had. Then move
+every receipt above the range to the ids just after the highest id in range, in the order they were
+written, and reset the receipts entry in `sqlite_sequence` so the next receipt follows them:
+
+```sh
+sqlite3 "$HOME/.config/discord-surface/surface.sqlite" \
+  "CREATE TEMP TABLE moved AS SELECT id AS old, COALESCE((SELECT MAX(id) FROM receipts WHERE id <= 9007199254740991), 0) + ROW_NUMBER() OVER (ORDER BY id) AS new FROM receipts WHERE id > 9007199254740991;
+   UPDATE receipts SET id=(SELECT new FROM moved WHERE old=receipts.id) WHERE id IN (SELECT old FROM moved);
+   UPDATE sqlite_sequence SET seq=(SELECT MAX(id) FROM receipts) WHERE name='receipts';"
+```
+
+`status` then lists none of them, and the next start reads them like any other receipt.
 
 `status` reports pending custody and labels live permission, native approval, quota, billing,
 and connection gates. Simulated tests do not prove those live gates. Completion evidence and

@@ -2,6 +2,7 @@
 
 const path = require('node:path');
 const { READINESS_RECEIPT_KIND, isExactReadinessRepeat, newestFenceReceipt } = require('./readiness-receipts');
+const { OUT_OF_RANGE_ROWS, rowsListingOutOfRange } = require('./out-of-range-rows');
 
 function createBindingLifecycleHandlers({
   ADOPTION_REFUSAL_DETAILS,
@@ -235,8 +236,8 @@ function createBindingLifecycleHandlers({
       return rowBinding(this.db.prepare('SELECT * FROM bindings WHERE channel_id=?').get(channelId));
     }
 
-  function listBindings() {
-      return this.db.prepare('SELECT * FROM bindings ORDER BY channel_id').all().map(rowBinding);
+  function listBindings(unreadable) {
+      return rowsListingOutOfRange(this.db, 'SELECT * FROM bindings ORDER BY channel_id', [], unreadable, OUT_OF_RANGE_ROWS.BINDING).map(rowBinding);
     }
 
   function findNativeBinding(nativeId, provider = null) {

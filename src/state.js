@@ -9,6 +9,7 @@ const createMessageDispatchHandlers = (...args) => require('./state/message-disp
 const createTransportReceiptHandlers = (...args) => require('./state/transport-receipts').createTransportReceiptHandlers(...args);
 const { createReadinessHandlers } = require('./state/readiness');
 const { createStatusHistoryHandlers } = require('./state/status-history');
+const { OUT_OF_RANGE_ROWS, rowsListingOutOfRange } = require('./state/out-of-range-rows');
 const { createConfigurationHandlers } = require('./state/configuration');
 const { PREFIX: AGENT_PREFIX } = require('./agent-message');
 const legacyAgentRequestRoute = require('./state/legacy-agent-request-route');
@@ -691,8 +692,8 @@ class SurfaceState {
     return bindingLifecycleHandlers.getBinding.call(this, channelId);
   }
 
-  listBindings() {
-    return bindingLifecycleHandlers.listBindings.call(this);
+  listBindings(unreadable) {
+    return bindingLifecycleHandlers.listBindings.call(this, unreadable);
   }
 
   getMessageRoute(deliveryChannelId) {
@@ -1445,12 +1446,12 @@ class SurfaceState {
     return statusHistoryHandlers.statusHistory.apply(this, arguments);
   }
 
-  listReceipts() {
-    return this.db.prepare('SELECT * FROM receipts ORDER BY id').all();
+  listReceipts(unreadable) {
+    return rowsListingOutOfRange(this.db, 'SELECT * FROM receipts ORDER BY id', [], unreadable, OUT_OF_RANGE_ROWS.RECEIPT);
   }
 
-  listReceiptsOfKind(kind) {
-    return this.db.prepare('SELECT * FROM receipts WHERE kind=? ORDER BY id').all(kind);
+  listReceiptsOfKind(kind, unreadable) {
+    return rowsListingOutOfRange(this.db, 'SELECT * FROM receipts WHERE kind=? ORDER BY id', [kind], unreadable, OUT_OF_RANGE_ROWS.RECEIPT);
   }
 
   agentMessageReceiptsFor(id) {

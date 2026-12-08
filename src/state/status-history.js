@@ -1,13 +1,15 @@
 'use strict';
 
+const { OUT_OF_RANGE_ROWS, rowsListingOutOfRange } = require('./out-of-range-rows');
+
 const STATUS_WINDOW = Object.freeze({ NEWEST_MESSAGES: 50, NEWEST_RECEIPTS: 200, OLDEST_OWED_MESSAGES: 200 });
 
 function createStatusHistoryHandlers({ ACTIVE_STATES, DECISION_RECEIPT_KINDS, StateCorruptError, DecisionError }) {
-  // A row its owner refuses to decode is listed instead of failing status. Any other error still fails it.
+  // A row its owner refuses to decode, or that holds an integer the driver cannot read, is listed instead of failing status. Any other error still fails it.
   function decoded(unreadable, row, read) {
     try { return [read()]; }
     catch (error) {
-      if (!(error instanceof StateCorruptError || error instanceof DecisionError)) throw error;
+      if (!(error instanceof StateCorruptError || error instanceof DecisionError || error?.code === 'ERR_OUT_OF_RANGE')) throw error;
       unreadable.push({ ...row, error: error.message });
       return [];
     }
@@ -57,15 +59,18 @@ function createStatusHistoryHandlers({ ACTIVE_STATES, DECISION_RECEIPT_KINDS, St
     const plural = leftOut === 1 ? '' : 's';
     // A pending click may have no message row yet, so its decision receipts are its trace.
     const kinds = Object.values(DECISION_RECEIPT_KINDS);
-    const receipts = all ? this.listReceipts()
-      : this.db.prepare(`SELECT * FROM (SELECT * FROM receipts ORDER BY id DESC LIMIT ?)
+    const receipts = all ? this.listReceipts(unreadable)
+      : rowsListingOutOfRange(this.db, `SELECT * FROM (SELECT * FROM receipts ORDER BY id DESC LIMIT ?)
         UNION SELECT * FROM receipts WHERE kind IN (${kinds.map(() => '?').join(', ')})
           AND json_extract(detail, '$.interactionId') IN (SELECT value FROM json_each(?))
-        ORDER BY id`).all(STATUS_WINDOW.NEWEST_RECEIPTS, ...kinds, owed.clickIds);
+        ORDER BY id`, [STATUS_WINDOW.NEWEST_RECEIPTS, ...kinds, owed.clickIds], unreadable, OUT_OF_RANGE_ROWS.RECEIPT);
+    const current = { config: this.getConfig(), readiness: this.getReadiness(unreadable), bindings: this.listBindings(unreadable),
+      held: this.listHeldNotSubmitted(), endedFailureNotices: this.listEndedFailureNotices(unreadable) };
     // Totals are read after the rows, so a row written in between never shows more rows than the total.
     const total = table => Number(this.db.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get().count);
     const newest = limit => (all ? null : limit);
     return {
+      ...current,
       window: {
         all,
         messages: { newest: newest(STATUS_WINDOW.NEWEST_MESSAGES), shown: messages.length, total: total('messages') },

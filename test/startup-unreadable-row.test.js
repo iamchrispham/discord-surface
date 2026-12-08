@@ -23,6 +23,10 @@ const CORRUPTIONS = {
     state.db.prepare("UPDATE messages SET attachments='{' WHERE discord_id=?").run(id);
     return id;
   },
+  'an integer past the safe range': (state, id) => {
+    state.db.prepare('UPDATE messages SET generation=9007199254740993 WHERE discord_id=?').run(id);
+    return id;
+  },
   'an agent request with no target': (state, id) => {
     state.db.prepare('UPDATE messages SET content=? WHERE discord_id=?').run(`discord-tether:agent:v1:${id}`, id);
     state.receipt(id, 'agent-message', { packet: { kind: 'request' } });
@@ -79,8 +83,8 @@ for (const [label, corrupt] of Object.entries(CORRUPTIONS)) {
       const rowid = f.state.getMessageRowId('202');
       const listedId = corrupt(f.state, '202');
       const stored = () => ({
-        row: f.state.db.prepare('SELECT * FROM messages WHERE rowid=?').get(rowid),
-        parts: f.state.db.prepare('SELECT * FROM reply_parts WHERE discord_id IS ? ORDER BY part_index').all(listedId)
+        row: f.state.db.prepare('SELECT * FROM messages WHERE rowid=?', { readBigInts: true }).get(rowid),
+        parts: f.state.db.prepare('SELECT * FROM reply_parts WHERE discord_id IS ? ORDER BY part_index', { readBigInts: true }).all(listedId)
       });
       const before = stored();
       assert.equal(before.row.state, held);
