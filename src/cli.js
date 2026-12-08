@@ -365,7 +365,7 @@ function status(args) {
   const { state } = openState(args);
   try {
     const { window, messages, receipts, courierDeliveries } = state.statusHistory({ all: args.all === true });
-    print({ config: state.getConfig(), gateway: gatewayProcessStatus(pathsFor(args)), readiness: state.getReadiness(), bindings: state.listBindings(), held: state.listHeldNotSubmitted(), window, messages, receipts, courierDeliveries });
+    print({ config: state.getConfig(), gateway: gatewayProcessStatus(pathsFor(args)), readiness: state.getReadiness(), bindings: state.listBindings(), held: state.listHeldNotSubmitted(), endedFailureNotices: state.listEndedFailureNotices(), window, messages, receipts, courierDeliveries });
   }
   finally { state.close(); }
 }

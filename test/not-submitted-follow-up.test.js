@@ -19,6 +19,7 @@ const { createRecoveryCommands } = require('../src/cli/recovery-commands');
 const { consumerFor, fixture: courierFixture, humanMessage } = require('./courier-route-fixture');
 
 const SECOND_ID = '7c7c7c7c-7c7c-4c7c-8c7c-7c7c7c7c7c7c';
+const THIRD_ID = '7d7d7d7d-7d7d-4d7d-8d7d-7d7d7d7d7d7d';
 const START = Date.parse('2026-12-04T12:00:00.000Z');
 const FAKE = path.join(__dirname, 'helpers', 'fake-codex-app-server.cjs');
 const KEY = 'not-submitted 200';
@@ -551,6 +552,76 @@ test('the failed resolution refuses a message whose provider gets no failure not
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /failed is refused for claude messages, which get no failure notice/);
   assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.UNCERTAIN);
+  assert.deepEqual(h.state.listOwedFailureNotices(), []);
+});
+
+const BINDING_CHANGED = 'the binding changed before the notice was posted';
+const cli = (h, ...args) => spawnSync(process.execPath, [CLI_PATH, ...args, '--state-dir', h.dir, '--db', h.db], { encoding: 'utf8', timeout: 20_000 });
+const failureAttempts = h => h.noticeRows(h.state, DISPATCH_FAILED_NOTICE_RECEIPTS.ATTEMPT);
+
+test('an operator who marks a message failed and unbinds its channel first gets no notice posted, and status names why', async t => {
+  const h = harness(t);
+  const posts = restNotices(t);
+  withToken(h.gateway);
+  h.state.acceptDiscordMessage({ id: '200', guildId: 'guild-1', channelId: 'channel-codex', authorId: 'operator-1', isBot: false, content: 'held' }, { ready: true });
+  assert.equal(h.state.claimDispatch('200').claimed, true);
+  h.state.markUncertain('200', new Error('Codex app server closed before replying'));
+  for (const result of [recoverMessage(h, 'failed'), cli(h, 'unbind', '--channel-id', 'channel-codex')]) assert.equal(result.status, 0, result.stderr);
+  for (let pass = 0; pass < 3; pass += 1) await nextPass(h.gateway);
+  await nextPass(withToken(h.makeGateway(h.reopen())));
+  await pause(20);
+  assert.deepEqual(posts.filter(isFailureNotice), []);
+  assert.deepEqual(h.state.listOwedFailureNotices(), []);
+  assert.deepEqual(failureAttempts(h), []);
+  assert.deepEqual(failureOutcomes(h), [{ failed: true, outcome: 'stale', reason: BINDING_CHANGED }]);
+  const printed = cli(h, 'status');
+  assert.equal(printed.status, 0, printed.stderr);
+  const [ended] = h.noticeRows(h.state, DISPATCH_FAILED_NOTICE_RECEIPTS.OUTCOME);
+  assert.deepEqual(JSON.parse(printed.stdout).endedFailureNotices, [{ messageId: '200', channelId: 'channel-codex',
+    error: h.state.getMessage('200').error, reason: BINDING_CHANGED, endedAt: ended.created_at }]);
+});
+
+// Unbind, rebind and handoff each leave the failed message's binding not current, and a recovery pass then owes it nothing.
+for (const [change, act] of [
+  ['unbound', h => h.state.unbind('channel-codex')],
+  ['rebound to another session', h => h.state.rebind({ channelId: 'channel-codex', guildId: 'guild-1', provider: 'codex', nativeId: THIRD_ID, workspace: h.dir })],
+  ['handed to a new generation', h => h.state.db.prepare('UPDATE bindings SET generation=generation+1 WHERE channel_id=?').run('channel-codex')]
+]) {
+  test(`a failure notice with tries left ends once when its channel is ${change}, counts no try, and is never posted`, async t => {
+    const h = harness(t);
+    const posts = restNotices(t);
+    failedHeld(h);
+    for (let tried = 1; tried <= 2; tried += 1) {
+      assert.equal(h.state.beginNotSubmittedNotice('200', { failed: true }).started, true);
+      assert.equal(h.state.recordNotSubmittedNoticeOutcome('200', 'unknown', { failed: true, try: tried }), true);
+    }
+    act(h);
+    withToken(h.gateway);
+    for (let pass = 0; pass < 3; pass += 1) await nextPass(h.gateway);
+    await pause(20);
+    assert.deepEqual(posts.filter(isFailureNotice), []);
+    assert.deepEqual(h.state.listOwedFailureNotices(), []);
+    assert.equal(failureAttempts(h).length, 2);
+    assert.deepEqual(failureOutcomes(h).map(outcome => outcome.outcome), ['unknown', 'unknown', 'stale']);
+    assert.equal(h.state.recordNotSubmittedNoticeOutcome('200', 'sent', { failed: true }), false);
+  });
+}
+
+test('a failure notice still posting when its channel is unbound keeps its try, and the next start ends it unposted', async t => {
+  const h = harness(t, { run: async () => refusal() });
+  const posts = restNotices(t, () => 'hang');
+  withToken(h.gateway);
+  assert.equal((await h.gateway.consumer.handleMessage(h.live('200'))).status, 'not_submitted');
+  await until(() => posts.some(isFailureNotice), 'the notice post to start');
+  h.state.unbind('channel-codex');
+  await nextPass(h.gateway);
+  assert.deepEqual(failureOutcomes(h), []);
+  await h.gateway.stop();
+  await nextPass(withToken(h.makeGateway(h.reopen())));
+  await pause(20);
+  assert.equal(posts.filter(isFailureNotice).length, 1);
+  assert.equal(failureAttempts(h).length, 1);
+  assert.deepEqual(failureOutcomes(h).map(outcome => outcome.outcome), ['unknown', 'stale']);
   assert.deepEqual(h.state.listOwedFailureNotices(), []);
 });
 
