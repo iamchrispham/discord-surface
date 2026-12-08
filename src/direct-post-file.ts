@@ -5,6 +5,7 @@ import type { AgentProvider } from './agent-message';
 
 export const DIRECT_POST_FILE_LIMITS = Object.freeze({
   maxBytes: 20 * 1024 * 1024,
+  maxFiles: 10,
   maxReservations: 8,
   contentType: 'application/octet-stream'
 });
@@ -17,15 +18,20 @@ export const DIRECT_POST_FILE_PHASES = Object.freeze({
 
 export type DirectPostFilePhase = typeof DIRECT_POST_FILE_PHASES[keyof typeof DIRECT_POST_FILE_PHASES];
 
-export interface DirectPostFileManifest {
-  preparationId: string;
+export interface DirectPostFileEntry {
   sourcePath: string;
   stagedPath: string;
   filename: string;
   size: number;
   sha256: string;
+}
+
+// The top-level file fields describe the first file; `files` is present only when a message carries more than one.
+export interface DirectPostFileManifest extends DirectPostFileEntry {
+  preparationId: string;
   caption: string;
   captionHash: string;
+  files?: DirectPostFileEntry[];
 }
 
 export interface DirectPostFilePreparation extends DirectPostFileManifest {
@@ -61,6 +67,31 @@ function preparationPath(stateDir: string, preparationId: string): string {
   return path.join(path.resolve(stateDir), '.direct-post-files', `${preparationId}.bin`);
 }
 
+function fileStagingId(preparationId: string, index: number): string {
+  return index === 0 ? preparationId : `${preparationId}-${index}`;
+}
+
+function sourceList(sourcePaths: unknown): unknown[] {
+  return Array.isArray(sourcePaths) ? sourcePaths : [sourcePaths];
+}
+
+export function manifestFiles(manifest: DirectPostFileManifest): DirectPostFileEntry[] {
+  if (manifest.files !== undefined) return manifest.files;
+  const { sourcePath, stagedPath, filename, size, sha256 } = manifest;
+  return [{ sourcePath, stagedPath, filename, size, sha256 }];
+}
+
+// A released row keeps its admitted fields, so a repeat after a sent outcome is still checked against what was sent.
+export function admittedFileView<T extends { phase: string; sha256?: string }>(preparation: T | null): T | null {
+  if (preparation?.phase !== DIRECT_POST_FILE_PHASES.RELEASED || !preparation.sha256) return preparation;
+  const { releasedAt: _releasedAt, ...admitted } = preparation as T & { releasedAt?: unknown };
+  return { ...admitted, phase: DIRECT_POST_FILE_PHASES.ADMITTED } as unknown as T;
+}
+
+export function sameManifestFiles(left: DirectPostFileManifest, right: DirectPostFileManifest): boolean {
+  return JSON.stringify(manifestFiles(left)) === JSON.stringify(manifestFiles(right));
+}
+
 function assertPrivateStagedPath(stateDir: string, preparationId: string, stagedPath: string): string {
   const expected = preparationPath(stateDir, preparationId);
   if (path.resolve(stagedPath) !== expected) throw new Error('direct post staged path is outside the private custody directory');
@@ -82,7 +113,32 @@ export function inspectDirectPostFile(sourcePath: unknown): { sourcePath: string
   catch (error) { throw new Error(`attachment file is unavailable: ${(error as Error).message}`); }
   if (!stat.isFile()) throw new Error('attachment file must be a regular file');
   if (stat.size > DIRECT_POST_FILE_LIMITS.maxBytes) throw new Error('attachment file exceeds the 20 MiB limit');
+  try { fs.accessSync(resolved, fs.constants.R_OK); }
+  catch (error) { throw new Error(`attachment file is unreadable: ${(error as Error).message}`); }
   return { sourcePath: resolved, filename: path.basename(resolved), size: stat.size };
+}
+
+export function inspectDirectPostFiles(sourcePaths: unknown): { sourcePath: string; filename: string; size: number }[] {
+  const sources = sourceList(sourcePaths);
+  if (sources.length === 0) throw new Error('attachment-file must be a non-empty path');
+  if (sources.length > DIRECT_POST_FILE_LIMITS.maxFiles) throw new Error('a message carries at most 10 files');
+  const inspected = sources.map(inspectDirectPostFile);
+  if (inspected.reduce((total, file) => total + file.size, 0) > DIRECT_POST_FILE_LIMITS.maxBytes) {
+    throw new Error('attachment files exceed the 20 MiB limit together');
+  }
+  return inspected;
+}
+
+// A source that is gone still matches when the same path was admitted, so a retry can rely on the staged copy.
+export function sourcesMatchManifest(sourcePaths: unknown, manifest: DirectPostFileManifest): boolean {
+  const sources = sourceList(sourcePaths);
+  const files = manifestFiles(manifest);
+  return sources.length === files.length && sources.every((source, index) => {
+    let current;
+    try { current = hashDirectPostFile(source); }
+    catch { return typeof source === 'string' && path.resolve(source) === files[index].sourcePath; }
+    return current.filename === files[index].filename && current.size === files[index].size && current.sha256 === files[index].sha256;
+  });
 }
 
 export function stagedDirectPostFilePath(stateDir: string, preparationId: string): string {
@@ -133,6 +189,20 @@ export function stageDirectPostFile({ sourcePath, stateDir, preparationId, capti
   }
 }
 
+export function stageDirectPostFiles({ sourcePaths, stateDir, preparationId, caption, captionHash }:
+  { sourcePaths: unknown; stateDir: string; preparationId: string; caption: string; captionHash: string }): DirectPostFileManifest {
+  inspectDirectPostFiles(sourcePaths);
+  const staged = sourceList(sourcePaths).map((sourcePath, index) =>
+    stageDirectPostFile({ sourcePath, stateDir, preparationId: fileStagingId(preparationId, index), caption, captionHash }));
+  const manifest = { ...staged[0], preparationId };
+  if (staged.length === 1) return manifest;
+  return { ...manifest, files: staged.map(({ sourcePath, stagedPath, filename, size, sha256 }) => ({ sourcePath, stagedPath, filename, size, sha256 })) };
+}
+
+export function readDirectPostFileSnapshots(manifest: DirectPostFileManifest): { bytes: Buffer; filename: string }[] {
+  return manifestFiles(manifest).map(file => ({ bytes: readDirectPostFileSnapshot({ ...manifest, ...file }), filename: file.filename }));
+}
+
 export function readDirectPostFileSnapshot(manifest: DirectPostFileManifest): Buffer {
   let bytes: Buffer;
   try { bytes = fs.readFileSync(manifest.stagedPath); }
@@ -154,10 +224,13 @@ export function hashDirectPostFile(sourcePath: unknown): { sourcePath: string; f
 export function removeDirectPostFile({ stateDir, preparationId, stagedPath }:
   { stateDir: string; preparationId: string; stagedPath: string }): void {
   const expected = assertPrivateStagedPath(stateDir, preparationId, stagedPath);
-  let found = false;
-  for (const candidate of [expected, `${expected}.partial`]) {
-    try { fs.unlinkSync(candidate); found = true; }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  // Every file path follows from the preparation id, so a crash before admission still has nothing left behind.
+  for (let index = 0; index < DIRECT_POST_FILE_LIMITS.maxFiles; index += 1) {
+    const file = preparationPath(stateDir, fileStagingId(preparationId, index));
+    for (const candidate of [file, `${file}.partial`]) {
+      try { fs.unlinkSync(candidate); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+    }
   }
   try { syncDirectory(path.dirname(expected)); }
   catch (error) {

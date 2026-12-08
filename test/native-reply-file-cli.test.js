@@ -72,10 +72,9 @@ test('native reply custody reopens with child delivery and waits for reconciliat
       }
       assert.equal(f.state.listReplyParts(id)[0].nonce, nonce);
       assert.equal(f.state.getMessage(id).state, 'replied');
-      assert(fs.existsSync(manifest.stagedPath));
-      f.state.releaseNativeReplyFilePreparation(id, manifest.preparationId);
       assert.equal(f.state.activeFilePreparationCount(), 0);
       assert.equal(fs.existsSync(manifest.stagedPath), false);
+      assert.equal(f.state.releaseNativeReplyFilePreparation(id, manifest.preparationId).phase, 'released');
       f.state.close();
     });
   });

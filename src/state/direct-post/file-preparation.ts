@@ -1,6 +1,6 @@
 import { queryFilePreparationRows, latestFilePreparation } from './receipt-queries';
 import type { DirectPostReceiptDetail, DirectPostState, DirectPostFilePreparationSeed, DirectPostPartMeta, DirectPostHandlers, DirectPostErrorConstructor, DirectPostDependencies } from './contracts';
-import { DIRECT_POST_FILE_LIMITS, DIRECT_POST_FILE_PHASES, stagedDirectPostFilePath } from '../../direct-post-file';
+import { DIRECT_POST_FILE_LIMITS, DIRECT_POST_FILE_PHASES, sameManifestFiles, stagedDirectPostFilePath } from '../../direct-post-file';
 import type { DirectPostFileManifest, DirectPostFilePreparation } from '../../direct-post-file';
 import { NATIVE_REPLY_FILE_JOURNAL, NATIVE_REPLY_FILE_PREPARATION } from '../native-reply-file';
 import { normalizeOwnerEvidence, OWNER_EVIDENCE } from '../process-owner-evidence';
@@ -28,6 +28,11 @@ function assertFileIdentity(existing: DirectPostReceiptDetail, incoming: Partial
     const incomingValue = (incoming as unknown as Record<string, unknown>)[key];
     if (existing[key] !== undefined && incomingValue !== undefined && existing[key] !== incomingValue) throw new BindingError(`direct post file preparation cannot override immutable ${key}`);
   }
+  const incomingFiles = (incoming as Partial<DirectPostFileManifest>).files;
+  if (existing.files !== undefined && incomingFiles !== undefined &&
+    !sameManifestFiles(existing as unknown as DirectPostFileManifest, incoming as DirectPostFileManifest)) {
+    throw new BindingError('direct post file preparation cannot override immutable files');
+  }
 }
 
 export function assertFilePreparationClaim(state: DirectPostState, meta: DirectPostPartMeta, BindingError: DirectPostErrorConstructor,
@@ -35,6 +40,7 @@ export function assertFilePreparationClaim(state: DirectPostState, meta: DirectP
   if (!meta.fileManifest) return;
   const preparationId = meta.fileManifest.preparationId;
   const existing = latestFilePreparation(state, kind, parseJson, StateCorruptError, preparationId);
+  if (existing?.detail.phase === DIRECT_POST_FILE_PHASES.RELEASED) throw new BindingError('direct post file request key was already released');
   if (!existing || existing.detail.phase !== DIRECT_POST_FILE_PHASES.ADMITTED) {
     throw new BindingError('direct post file preparation is no longer admitted');
   }
@@ -46,6 +52,9 @@ export function assertFilePreparationClaim(state: DirectPostState, meta: DirectP
     caption: meta.fileManifest.caption,
     captionHash: meta.fileManifest.captionHash
   }, BindingError);
+  if (!sameManifestFiles(existing.detail as unknown as DirectPostFileManifest, meta.fileManifest)) {
+    throw new BindingError('direct post file preparation cannot override immutable files');
+  }
   for (const key of ['requestId', 'channelId', 'guildId', 'provider', 'nativeId', 'generation', 'operatorId', 'inReplyTo'] as const) {
     const expected = existing.detail[key];
     const actual = (meta as unknown as Record<string, unknown>)[key];
@@ -73,6 +82,7 @@ export function createFilePreparationHandlers(dependencies: DirectPostDependenci
 
     beginDirectPostFilePreparation(state, seed) {
       assertFileSeed(seed, BindingError, assertText);
+      state.releaseSentFilePreparations?.();
       return state.transaction(() => {
         const rows = queryFilePreparationRows(state, DIRECT_POST_FILE_PREPARATION, parseJson, StateCorruptError);
         const latestByPreparation = new Map<string, { kind: string; detail: any }>();

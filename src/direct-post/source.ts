@@ -11,15 +11,17 @@ const { BindingError, splitReply } = require('../../src/state') as {
 };
 const {
   DIRECT_POST_FILE_PHASES,
-  hashDirectPostFile,
-  inspectDirectPostFile,
-  stageDirectPostFile,
+  admittedFileView,
+  inspectDirectPostFiles,
+  sourcesMatchManifest,
+  stageDirectPostFiles,
   stagedDirectPostFilePath
 } = require('../../src/direct-post-file') as {
   DIRECT_POST_FILE_PHASES: Readonly<{ PREPARING: 'preparing'; ADMITTED: 'admitted'; RELEASED: 'released' }>;
-  hashDirectPostFile: (sourcePath: unknown) => { sourcePath: string; filename: string; size: number; sha256: string };
-  inspectDirectPostFile: (sourcePath: unknown) => { sourcePath: string; filename: string; size: number };
-  stageDirectPostFile: (input: { sourcePath: unknown; stateDir: string; preparationId: string; caption: string; captionHash: string }) => DirectPostFileManifest;
+  admittedFileView: <T extends { phase: string; sha256?: string }>(preparation: T | null) => T | null;
+  inspectDirectPostFiles: (sourcePaths: unknown) => { sourcePath: string; filename: string; size: number }[];
+  sourcesMatchManifest: (sourcePaths: unknown, manifest: DirectPostFileManifest) => boolean;
+  stageDirectPostFiles: (input: { sourcePaths: unknown; stateDir: string; preparationId: string; caption: string; captionHash: string }) => DirectPostFileManifest;
   stagedDirectPostFilePath: (stateDir: string, preparationId: string) => string;
 };
 
@@ -85,7 +87,8 @@ export function prepareFileSource({ state, requestId, textFile, attachmentFile, 
   if (!state.directPostFilePreparation || !state.beginDirectPostFilePreparation || !state.admitDirectPostFilePreparation) {
     throw new BindingError('direct post file custody is unavailable');
   }
-  const existing = state.directPostFilePreparation(requestId);
+  // The claim still refuses a send from a released row; only a stored sent result can come back.
+  const existing = admittedFileView(state.directPostFilePreparation(requestId));
   if (resume) {
     if (attachmentFile !== undefined || textFile !== undefined) throw new BindingError('direct post resume does not accept replacement files');
     if (!existing || existing.phase !== DIRECT_POST_FILE_PHASES.ADMITTED) throw new BindingError('direct post resume requires an admitted file preparation');
@@ -99,15 +102,12 @@ export function prepareFileSource({ state, requestId, textFile, attachmentFile, 
     throw new BindingError('file posts require one Discord message caption');
   }
   let inspected;
-  try { inspected = inspectDirectPostFile(attachmentFile); }
+  try { [inspected] = inspectDirectPostFiles(attachmentFile); }
   catch (error) { throw new BindingError(errorMessage(error)); }
   const captionHash = captionSource.textHash;
   if (existing && existing.phase === DIRECT_POST_FILE_PHASES.ADMITTED) {
     assertFilePreparationAuthority(existing, binding, operatorId, inReplyTo, page);
-    let descriptor;
-    try { descriptor = hashDirectPostFile(attachmentFile); }
-    catch (error) { throw new BindingError(errorMessage(error)); }
-    if (descriptor.filename !== existing.filename || descriptor.size !== existing.size || descriptor.sha256 !== existing.sha256 || captionHash !== existing.captionHash) {
+    if (!sourcesMatchManifest(attachmentFile, existing) || captionHash !== existing.captionHash) {
       throw new BindingError('direct post file request identity conflicts with its admitted custody');
     }
     return { sourcePath: existing.sourcePath, text: existing.caption, textHash: existing.captionHash,
@@ -147,7 +147,7 @@ export function prepareFileSource({ state, requestId, textFile, attachmentFile, 
   }
   if (admittedSeed.phase !== DIRECT_POST_FILE_PHASES.PREPARING) throw new BindingError('direct post file preparation is unavailable');
   let manifest;
-  try { manifest = stageDirectPostFile({ sourcePath: attachmentFile, stateDir: root, preparationId, caption: captionSource.text, captionHash }); }
+  try { manifest = stageDirectPostFiles({ sourcePaths: attachmentFile, stateDir: root, preparationId, caption: captionSource.text, captionHash }); }
   catch (error) { throw new BindingError(`direct post file preparation ${preparationId} is not admitted: ${errorMessage(error)}`); }
   let admitted;
   try { admitted = state.admitDirectPostFilePreparation(preparationId, manifest); }

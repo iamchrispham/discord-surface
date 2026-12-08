@@ -1,0 +1,196 @@
+const {
+  assert,
+  fs,
+  path,
+  EventEmitter,
+  test,
+  MESSAGE_STATES,
+  DiscordGateway,
+  fixture,
+  submitted
+} = require('./native-reply-file-fixture');
+const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
+const { InMemoryTransport } = require('@modelcontextprotocol/sdk/inMemory.js');
+const { createDefaultMcp } = require('../src/claude-channel');
+
+const MiB = 1024 * 1024;
+
+async function connect(t, f) {
+  const server = createDefaultMcp({ nativeId: f.nativeId, state: f.state });
+  const client = new Client({ name: 'reply-files-client', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  t.after(async () => {
+    await client.close();
+    await server.close();
+  });
+  return client;
+}
+
+function writeFiles(dir, names) {
+  return names.map(name => {
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, Buffer.from(`content of ${name}`));
+    return file;
+  });
+}
+
+function reply(client, id, text, files) {
+  return client.callTool({ name: 'reply', arguments: { messageId: id, generation: 1, text, ...(files ? { files } : {}) } });
+}
+
+async function deliver(f, id, send) {
+  f.state.beginReply(id);
+  const client = new EventEmitter();
+  client.user = { id: 'bot' };
+  const gateway = new DiscordGateway({ state: f.state, client });
+  const part = f.state.listReplyParts(id)[0];
+  return gateway.sendReply({ id, channel: { id: 'channel', send } }, {
+    id, replyText: part.content, replyNonce: part.nonce, replyPart: part
+  });
+}
+
+function stagedNames(f) {
+  const spool = path.join(f.dir, '.direct-post-files');
+  return fs.existsSync(spool) ? fs.readdirSync(spool) : [];
+}
+
+test('the reply tool sends the files the session names in the same message as its text', async t => {
+  const f = fixture(t, 'claude');
+  const id = '621001';
+  submitted(f, id);
+  const client = await connect(t, f);
+  const sources = writeFiles(f.dir, ['report.md', 'diagram.png']);
+  const result = await reply(client, id, 'Report attached.', sources);
+  assert.equal(result.content[0].text, 'Recorded.');
+  assert.equal(f.state.getMessage(id).state, MESSAGE_STATES.REPLY_READY);
+  for (const source of sources) fs.unlinkSync(source);
+  const calls = [];
+  await deliver(f, id, async payload => { calls.push(payload); return { id: 'posted' }; });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].content, 'Report attached.');
+  assert.deepEqual(calls[0].files.map(file => [file.name, file.attachment.toString()]), [
+    ['report.md', 'content of report.md'],
+    ['diagram.png', 'content of diagram.png']
+  ]);
+});
+
+test('the reply tool refuses a bad file list with nothing recorded or staged', async t => {
+  const cases = [
+    ['a missing file', dir => [path.join(dir, 'missing.md')], 'short text', /unavailable/],
+    ['an unreadable file', dir => {
+      const [ok, locked] = writeFiles(dir, ['ok.md', 'locked.md']);
+      fs.chmodSync(locked, 0o000);
+      return [ok, locked];
+    }, 'short text', /unreadable/],
+    ['an oversized file', dir => {
+      const big = path.join(dir, 'big.bin');
+      fs.writeFileSync(big, '');
+      fs.truncateSync(big, 20 * MiB + 1);
+      return [writeFiles(dir, ['ok.md'])[0], big];
+    }, 'short text', /20 MiB/],
+    ['files over 20 MiB together', dir => ['a.bin', 'b.bin'].map(name => {
+      const file = path.join(dir, name);
+      fs.writeFileSync(file, '');
+      fs.truncateSync(file, 10 * MiB + 1);
+      return file;
+    }), 'short text', /20 MiB/],
+    ['eleven files', dir => writeFiles(dir, Array.from({ length: 11 }, (_, index) => `f${index}.md`)), 'short text', /at most 10 files/],
+    ['a relative path', () => ['report.md'], 'short text', /absolute/],
+    ['a caption over one message', dir => writeFiles(dir, ['ok.md']), 'x'.repeat(2001), /2000/]
+  ];
+  for (const [label, makeFiles, text, expected] of cases) await t.test(label, async t2 => {
+    const f = fixture(t2, 'claude');
+    const id = '621002';
+    submitted(f, id);
+    const client = await connect(t2, f);
+    await assert.rejects(reply(client, id, text, makeFiles(f.dir)), expected);
+    assert.equal(f.state.getMessage(id).state, MESSAGE_STATES.SUBMITTED);
+    assert.equal(f.state.nativeReplyFilePreparation(id), null);
+    assert.deepEqual(stagedNames(f), []);
+  });
+});
+
+test('a reply whose file copy fails gives its reservation back so the message can still be answered', async t => {
+  const f = fixture(t, 'claude');
+  const id = '621007';
+  submitted(f, id);
+  const client = await connect(t, f);
+  const [first, second] = writeFiles(f.dir, ['first.md', 'second.md']);
+  const originalOpen = fs.openSync;
+  fs.openSync = (target, flags, ...rest) => {
+    if (path.resolve(String(target)) === second && flags === 'r') throw Object.assign(new Error('injected read failure'), { code: 'EIO' });
+    return originalOpen(target, flags, ...rest);
+  };
+  try {
+    await assert.rejects(reply(client, id, 'Two files.', [first, second]), /not admitted: injected read failure/);
+  } finally {
+    fs.openSync = originalOpen;
+  }
+  assert.equal(f.state.nativeReplyFilePreparation(id).phase, 'released');
+  assert.deepEqual(stagedNames(f), []);
+  assert.equal(f.state.activeFilePreparationCount(), 0);
+  assert.equal((await reply(client, id, 'Answer without the files.')).content[0].text, 'Recorded.');
+  assert.equal(f.state.getMessage(id).state, MESSAGE_STATES.REPLY_READY);
+});
+
+test('a file reply that Discord did not take keeps its snapshot for the retry', async t => {
+  const f = fixture(t, 'claude');
+  const id = '621003';
+  submitted(f, id);
+  const client = await connect(t, f);
+  const sources = writeFiles(f.dir, ['one.md', 'two.md']);
+  await reply(client, id, 'Two files.', sources);
+  for (const source of sources) fs.unlinkSync(source);
+  await assert.rejects(deliver(f, id, async () => { throw Object.assign(new Error('rejected'), { status: 400 }); }));
+  f.state.markReplyFailure(id, new Error('rejected'), false, 0);
+  f.state.reconcileReplyDelivery(id, 'not_sent');
+  assert.equal(f.state.nativeReplyFilePreparation(id).phase, 'admitted');
+  const calls = [];
+  await deliver(f, id, async payload => { calls.push(payload); return { id: 'posted' }; });
+  assert.deepEqual(calls[0].files.map(file => file.attachment.toString()), ['content of one.md', 'content of two.md']);
+  assert.equal(calls[0].nonce, f.state.listReplyParts(id)[0].nonce);
+});
+
+test('a second reply call for a message with files records nothing new', async t => {
+  const f = fixture(t, 'claude');
+  const id = '621004';
+  submitted(f, id);
+  const client = await connect(t, f);
+  const sources = writeFiles(f.dir, ['one.md', 'two.md']);
+  await reply(client, id, 'Two files.', sources);
+  const preparation = f.state.nativeReplyFilePreparation(id);
+  assert.equal((await reply(client, id, 'Two files.', sources)).content[0].text, 'Already recorded.');
+  fs.writeFileSync(sources[1], 'changed');
+  await assert.rejects(reply(client, id, 'Two files.', sources), /identity conflicts/);
+  assert.deepEqual(f.state.nativeReplyFilePreparation(id), preparation);
+  assert.equal(f.state.listReplyParts(id).length, 1);
+});
+
+test('reply text that names a local path attaches only the files named as files', async t => {
+  const f = fixture(t, 'claude');
+  const client = await connect(t, f);
+  const [named, mentioned] = writeFiles(f.dir, ['named.md', 'mentioned.md']);
+  submitted(f, '621005');
+  await reply(client, '621005', `Read ${mentioned} later.`);
+  assert.equal(f.state.listReplyParts('621005')[0].fileManifest, null);
+  assert.equal(f.state.nativeReplyFilePreparation('621005'), null);
+  const plain = [];
+  await deliver(f, '621005', async payload => { plain.push(payload); return { id: 'posted-1' }; });
+  assert.equal(plain[0].files, undefined);
+  submitted(f, '621006');
+  await reply(client, '621006', `Attached. See also ${mentioned}.`, [named]);
+  const withFile = [];
+  await deliver(f, '621006', async payload => { withFile.push(payload); return { id: 'posted-2' }; });
+  assert.deepEqual(withFile[0].files.map(file => file.name), ['named.md']);
+});
+
+test('the channel server offers a files list on reply and tells sessions to attach rather than paste a path', async t => {
+  const f = fixture(t, 'claude');
+  const client = await connect(t, f);
+  const reply = (await client.listTools()).tools.find(tool => tool.name === 'reply');
+  assert.equal(reply.inputSchema.properties.files.type, 'array');
+  assert.equal(reply.inputSchema.properties.files.maxItems, 10);
+  assert.deepEqual(reply.inputSchema.required, ['messageId', 'generation', 'text']);
+  assert.match(client.getInstructions(), /\battach it with the reply tool's files list instead of pasting its local path\b/i);
+});

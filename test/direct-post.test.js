@@ -25,8 +25,9 @@ test('ordinary file post owns an immutable snapshot and explicit resume after so
   assert.equal(recorder.calls.length, 1);
   assert.deepEqual(recorder.calls[0].find(([name]) => name === 'files[0]')[1].bytes, bytes);
   const preparation = f.state.directPostFilePreparation('file-key');
-  assert.equal(preparation.phase, 'admitted');
+  assert.equal(preparation.phase, 'released');
   assert.equal(preparation.size, bytes.length);
+  assert.equal(fs.existsSync(preparation.stagedPath), false);
   fs.writeFileSync(sourceFile, Buffer.from([9, 8, 7, 6, 5]));
   await assert.rejects(() => runDirectPost({ state: f.state, token: 'fixture', nativeId: f.nativeId, generation: 1,
     textFile: captionFile, attachmentFile: sourceFile, dedupeKey: 'file-key', fetchImpl: recorder.fetchImpl }), /identity conflicts/);
@@ -195,10 +196,10 @@ test('cleanup retry after durable delete releases exactly once and claim cannot 
     channelId: 'channel', guildId: 'guild', provider: 'codex', nativeId: f.nativeId, generation: 1,
     conductorId: 'conductor', repoKey: 'repo:fixture', partIndex: 0, partCount: 1, nonce: 'late-nonce', binding,
     presentation: AGENT_PRESENTATIONS.LEGACY, caption: preparation.caption, fileManifest: preparation
-  }), /no longer admitted/);
+  }), /already released/);
   const recorder = multipartRecorder();
   await assert.rejects(runDirectPost({ state: f.state, token: 'fixture', nativeId: f.nativeId, generation: 1,
-    resume: true, dedupeKey: 'cleanup-retry', fetchImpl: recorder.fetchImpl }), /admitted/);
+    resume: true, dedupeKey: 'cleanup-retry', fetchImpl: recorder.fetchImpl }), /already released/);
   assert.equal(recorder.calls.length, 0);
 });
 
@@ -251,18 +252,19 @@ test('mixed unknown and sent custody preserves bytes and recovers one slot exact
     textFile: sentCaption, attachmentFile: sentSource, dedupeKey: 'capacity-sent', fetchImpl: sentRecorder.fetchImpl });
   assert.equal(sentResult.status, 'sent');
   const sentPreparation = f.state.directPostFilePreparation('capacity-sent');
-  const held = [unknownPreparation, sentPreparation];
+  assert.equal(sentPreparation.phase, 'released');
+  assert.equal(fs.existsSync(sentPreparation.stagedPath), false);
+  const held = [unknownPreparation];
   for (let index = 0; index < 6; index += 1) {
     const preparationId = crypto.randomUUID();
     held.push(f.state.beginDirectPostFilePreparation(preparationSeed(f, preparationId, {
       requestId: `capacity-preparing-${index}`, ownerPid: 999999, ownerStartTime: null, ownerCommand: null
     })));
   }
-  assert.equal(held.length, 8);
+  assert.equal(held.length, 7);
+  assert.equal(f.state.activeFilePreparationCount(), 7);
   assert.throws(() => f.state.releaseDirectPostFilePreparation(unknownPreparation.preparationId), /resolved network outcome/);
   assert.deepEqual(fs.readFileSync(unknownPreparation.stagedPath), unknownBytes);
-  fs.unlinkSync(sentPreparation.stagedPath);
-  assert.equal(f.state.releaseDirectPostFilePreparation(sentPreparation.preparationId).phase, 'released');
   assert.equal(f.state.releaseDirectPostFilePreparation(sentPreparation.preparationId).phase, 'released');
   const firstRecovery = f.state.beginDirectPostFilePreparation(preparationSeed(f, crypto.randomUUID(), {
     requestId: 'capacity-recovery-1', ownerPid: 999999, ownerStartTime: null, ownerCommand: null

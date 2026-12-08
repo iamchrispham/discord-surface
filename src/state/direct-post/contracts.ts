@@ -84,6 +84,7 @@ export interface DirectPostState {
   db: DirectPostDatabase;
   isAgentResultForWithdrawnRequest(packet: AgentMessage): boolean;
   activeFilePreparationCount?(): number;
+  releaseSentFilePreparations?(): number;
   transaction<T>(operation: () => T): T;
   directPostRows(requestId?: string | null, channelId?: string | null, relatedChannelIds?: readonly string[]): DirectPostReceiptRow[];
   listThreadEnrollments(parentChannelId?: string | null): Array<{ threadId: string; parentChannelId: string; active: boolean }>;

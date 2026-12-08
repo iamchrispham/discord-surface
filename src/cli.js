@@ -64,10 +64,17 @@ const { recordNativeAcknowledgment } = require('./acknowledgment');
 const { parseLegacyConductorMarker, staticConductorMarker } = require('./topic');
 const { provisionMarker, conductorMarker, legacyAdoptionTopic, validateLegacyMetadata, migrateLegacyTopic, ensureProvisionedChannel } = require('./discord/channel-provisioning');
 
+function repeatableFlags(command) {
+  let policy;
+  try { policy = require('./cli/flag-policy'); }
+  catch { return []; }
+  return Object.hasOwn(policy.REPEATABLE_FLAGS, command) ? policy.REPEATABLE_FLAGS[command] : [];
+}
+
 function parseArgs(argv) {
   const args = {};
   const positional = [];
-  let repeated = null;
+  const repeats = [];
   for (let i = 0; i < argv.length; i += 1) {
     const value = argv[i];
     if (!value.startsWith('--')) {
@@ -78,21 +85,23 @@ function parseArgs(argv) {
     const equalsIndex = raw.indexOf('=');
     const key = equalsIndex === -1 ? raw : raw.slice(0, equalsIndex);
     const inline = equalsIndex === -1 ? undefined : raw.slice(equalsIndex + 1);
-    if (repeated === null && Object.hasOwn(args, key)) repeated = key;
+    const seen = Object.hasOwn(args, key);
+    if (seen) repeats.push(key);
     let parsedValue;
     if (inline !== undefined) parsedValue = inline;
     // Keep single-dash tokens visible to the positional-option guard; use --flag=-value when a dash-prefixed value is intentional.
     else if (argv[i + 1] && !argv[i + 1].startsWith('--') && !/^-[^-]/.test(argv[i + 1])) parsedValue = argv[++i];
     else parsedValue = true;
     // Keep --__proto__ enumerable so the command policy can reject it.
-    Object.defineProperty(args, key, { value: parsedValue, enumerable: true, configurable: true, writable: true });
-  }
-  // Every flag is single-valued, so a repeat is refused rather than letting the last one win.
-  // The scan finishes first so the refusal still names the command, wherever the repeat sits.
-  if (repeated !== null) {
-    throw Object.assign(new Error(`--${repeated} was given more than once; each flag takes one value`), { command: positional[0] });
+    Object.defineProperty(args, key, { value: seen ? [].concat(args[key], parsedValue) : parsedValue, enumerable: true, configurable: true, writable: true });
   }
   const command = positional[0];
+  // A repeat is refused rather than letting the last one win, unless the command lists the flag as repeatable.
+  // The scan finishes first so the refusal still names the command, wherever the repeat sits.
+  const repeated = repeats.find(key => !repeatableFlags(command).includes(key));
+  if (repeated !== undefined) {
+    throw Object.assign(new Error(`--${repeated} was given more than once; each flag takes one value`), { command });
+  }
   const optionLikePositional = positional.find(token => /^-[^-]/.test(token));
   if (optionLikePositional !== undefined) {
     throw Object.assign(new Error(`unknown option ${optionLikePositional} for ${command}`), { command });

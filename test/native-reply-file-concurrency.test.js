@@ -257,8 +257,7 @@ test('concurrent PREPARING native file wakes existing Gateway with exact attachm
       assert.equal(finalPosts[0].files[0].name, 'answer.bin');
       assert.equal(f.state.getMessage(id).state, MESSAGE_STATES.REPLIED);
       const manifest = f.state.nativeReplyFilePreparation(id);
-      assert.equal(manifest.phase, 'admitted');
-      assert.equal(f.state.releaseNativeReplyFilePreparation(id, manifest.preparationId).phase, 'released');
+      assert.equal(manifest.phase, 'released');
       assert.equal(f.state.activeFilePreparationCount(), 0);
       assert.equal(fs.existsSync(manifest.stagedPath), false);
     } finally {

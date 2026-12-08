@@ -53,10 +53,9 @@ test('admitted-file cleanup still enforces sent-part and resolved-network-outcom
   });
   assert.equal(sent.status, 'sent');
   const successful = direct.state.directPostFilePreparation('admitted-direct-success');
-  assert.equal(successful.phase, 'admitted');
-  const directReleased = direct.state.releaseDirectPostFilePreparation(successful.preparationId);
-  assert.equal(directReleased.phase, 'released');
+  assert.equal(successful.phase, 'released');
   assert.equal(fs.existsSync(successful.stagedPath), false);
+  assert.equal(direct.state.releaseDirectPostFilePreparation(successful.preparationId).phase, 'released');
 
   const unresolved = fixture(t);
   const unresolvedCaption = path.join(unresolved.dir, 'caption.txt');

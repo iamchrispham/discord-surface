@@ -1153,6 +1153,10 @@ class SurfaceState {
     return nativeReplyFileHandlers.activeFilePreparationCount(this);
   }
 
+  releaseSentFilePreparations() {
+    return nativeReplyFileHandlers.releaseSentFilePreparations(this);
+  }
+
   prepareNativeReplyFile(input) {
     return nativeReplyFileHandlers.prepareNativeReplyFile(this, input);
   }

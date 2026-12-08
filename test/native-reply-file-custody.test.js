@@ -233,12 +233,13 @@ test('sent cleanup reopens after unlink-before-released receipt failure', t => {
   f.state.recordNativeReply({ provider: 'codex', messageId: id, nativeId: f.nativeId, generation: 1,
     text: 'cleanup', fileManifest: manifest });
   f.state.beginReply(id);
-  f.state.markReplyPartSent(id, 0, 'cleanup-posted');
   const receipt = f.state.receipt.bind(f.state);
   f.state.receipt = (messageId, kind, detail) => {
     if (kind === 'native-reply-file-preparation' && detail?.phase === 'released') throw new Error('injected release receipt failure');
     return receipt(messageId, kind, detail);
   };
+  assert.equal(f.state.markReplyPartSent(id, 0, 'cleanup-posted').state, MESSAGE_STATES.REPLIED);
+  assert.equal(fs.existsSync(manifest.stagedPath), false);
   assert.throws(() => f.state.releaseNativeReplyFilePreparation(id, manifest.preparationId), /injected release receipt failure/);
   assert.equal(fs.existsSync(manifest.stagedPath), false);
   f.state.receipt = receipt;
