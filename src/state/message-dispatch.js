@@ -1,6 +1,6 @@
 function createMessageDispatchHandlers({
   BindingError, StaleGenerationError, AuthorizationError, MESSAGE_STATES, READINESS,
-  NATIVE_ACK_RECEIPT, parseJson, safeDetail, now, legacyAgentRequestRoute
+  NATIVE_ACK_RECEIPT, DISPATCH_CLAIM_RECEIPT, parseJson, safeDetail, now, legacyAgentRequestRoute
 }) {
   return {
     currentMessageBinding(message) {
@@ -103,7 +103,7 @@ function createMessageDispatchHandlers({
         if (!agentRoute.ready) return { claimed: false, message, reason: agentRoute.reason };
         this.db.prepare('UPDATE messages SET state=?, updated_at=? WHERE discord_id=? AND state=?')
           .run(MESSAGE_STATES.DISPATCHING, now(), messageId, MESSAGE_STATES.ACCEPTED);
-        this.receipt(messageId, 'dispatching', { generation: message.generation });
+        this.receipt(messageId, DISPATCH_CLAIM_RECEIPT, { generation: message.generation });
         return { claimed: true, message: this.getMessage(messageId) };
       });
     } catch (error) {
@@ -192,6 +192,7 @@ function createMessageDispatchHandlers({
       this.db.prepare('UPDATE messages SET state=?, error=?, updated_at=? WHERE discord_id=? AND state=?')
         .run(transitionNext, errorText?.slice(0, 1000) ?? null, now(), messageId, expected);
       this.receipt(messageId, transitionKind, { error: errorText?.slice(0, 200) });
+      if (transitionNext === MESSAGE_STATES.ACCEPTED) this.retireStoppedCourierAttempt(messageId);
       return this.getMessage(messageId);
     });
   }

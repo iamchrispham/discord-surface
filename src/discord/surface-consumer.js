@@ -7,7 +7,7 @@ const { AGENT_ATTACHMENT_FILENAME, normalizeAgentMessage } = require('../agent-a
 const { ACK_WAITING, acknowledgmentCommand } = require('../acknowledgment');
 const { codexPrompt, dispatchAndObserve, agentCompletionCommand, isCodexWatcherNotice, watcherNoticeCompletionCommand, observeSubmitted, readInitialCursor, untilStored } = require('../native');
 const { MESSAGE_STATES, READINESS, RECOVERY_LIMITS } = require('../state');
-const { COURIER_OUTCOMES, COURIER_RESULT_STATUSES, isCourierOriginAllowed } = require('../state/courier-route');
+const { COURIER_OUTCOME_REASONS, COURIER_OUTCOMES, COURIER_RESULT_STATUSES, isCourierOriginAllowed } = require('../state/courier-route');
 const { THREAD_STATES } = require('../state/thread-enrollment');
 const { createTransportReceiptDelivery } = require('./transport-receipts');
 const { createOwnerAdmission } = require('./owner-admission');
@@ -245,7 +245,9 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     }
     const status = courierDispatchStatus(dispatched);
     await untilStored(() => state.authorizeCourierAttempt(message.id, claimed.attempt.attemptId, input), dispatchOptions);
+    const stopped = status === COURIER_OUTCOMES.NOT_SUBMITTED && dispatched?.stopped === true;
     const recorded = await untilStored(() => state.recordCourierOutcome(message.id, claimed.attempt.attemptId, status, {
+      ...(stopped ? { reason: COURIER_OUTCOME_REASONS.STOPPED_BEFORE_QUEUE_SUBMISSION } : {}),
       ...(dispatched?.error ? { error: String(dispatched.error.message || dispatched.error).slice(0, 200) } : {})
     }), dispatchOptions);
     const savedStatus = recorded.outcome?.outcome || status;

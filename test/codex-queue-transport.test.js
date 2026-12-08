@@ -183,6 +183,32 @@ test('an already aborted send is not submitted and starts no process', async t =
   assert.equal(outcome.status, DISPATCH_STATUSES.NOT_SUBMITTED);
   assert.equal(outcome.noAnswer, undefined);
   assert.equal(outcome.refused, undefined);
+  assert.equal(outcome.stopped, true);
+  assert.deepEqual(f.entries(), []);
+});
+
+test('an abort while the app server starts is not submitted, marked stopped, and kills the child', { timeout: CHILD_TEST_TIMEOUT_MS }, async t => {
+  const f = fakeCodex(t, 'hang-before-init');
+  const controller = new AbortController();
+  const pending = runCodex(f.command, SUBMISSION, { ...f.options, signal: controller.signal });
+  const deadline = Date.now() + CHILD_SELF_EXIT_MS;
+  while (!f.requests().some(request => request.method === 'initialize') && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  controller.abort();
+  const outcome = await pending;
+  assert.equal(outcome.status, DISPATCH_STATUSES.NOT_SUBMITTED);
+  assert.equal(outcome.stopped, true);
+  assert.equal(outcome.noAnswer, undefined);
+  assert.deepEqual(f.requests().map(request => request.method), ['initialize']);
+  assert.equal(await waitForExit(f.launches()[0].pid), true);
+});
+
+test('a courier dispatch stopped before it starts is not submitted and marked stopped', async t => {
+  const f = fakeCodex(t);
+  const outcome = await new CodexProvider({ command: f.command, root: f.root }).dispatchCourier({}, { signal: AbortSignal.abort() });
+  assert.equal(outcome.status, DISPATCH_STATUSES.NOT_SUBMITTED);
+  assert.equal(outcome.stopped, true);
   assert.deepEqual(f.entries(), []);
 });
 
@@ -245,6 +271,7 @@ test('an abort after the queue request is uncertain and kills the child', async 
   controller.abort();
   const outcome = await pending;
   assert.equal(outcome.status, DISPATCH_STATUSES.UNCERTAIN);
+  assert.equal(outcome.stopped, undefined);
   assert.equal(await waitForExit(f.launches()[0].pid), true);
 });
 

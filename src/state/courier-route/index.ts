@@ -25,7 +25,7 @@ import {
 } from './constants';
 import { createEnvelope } from './envelope';
 import { isConfirmedCourierGuardRefusal, isCourierGuardRefusalReason } from './guard-refusal';
-import { getCourierDeliveryStatus, recoverCourierAttempt } from './recovery';
+import { getCourierDeliveryStatus, recoverCourierAttempt, retireStoppedCourierAttempt } from './recovery';
 import { getRoute, isCourierOriginAllowed, listRoutes, registerRoute, revokeRoute } from './route';
 import type { CourierDependencies, CourierState } from './types';
 
@@ -45,6 +45,7 @@ export function createCourierRouteHandlers(deps: CourierDependencies) {
     recordCourierOutcome: attempts.recordCourierOutcome,
     recoverCourierAttemptsAfterRestart: attempts.recoverCourierAttemptsAfterRestart,
     recoverCourierAttempt: recoverCourierAttempt.bind(null, deps),
+    retireStoppedCourierAttempt: retireStoppedCourierAttempt.bind(null, deps),
     getCourierDeliveryStatus: getCourierDeliveryStatus.bind(null, deps),
     registerCourierRoute: (state: CourierState, input: unknown) => registerRoute(deps, state, input),
     revokeCourierRoute: (state: CourierState, routeId: string, reason: string | null = null) => revokeRoute(deps, state, routeId, reason),

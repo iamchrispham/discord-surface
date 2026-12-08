@@ -9,6 +9,7 @@ const {
   COURIER_RECEIPT_KINDS,
   COURIER_RECOVERY_REASONS
 } = require('../src/state');
+const { COURIER_OUTCOME_REASONS } = require('../src/state/courier-route');
 const {
   PARENT_NATIVE,
   addSyntheticAttempt,
@@ -252,12 +253,10 @@ test('incomplete or unqualified guard outcomes remain refused', t => {
       }
     })),
     {
-      name: 'generic NOT_SUBMITTED',
+      name: 'NOT_SUBMITTED with no reason',
       custody: 'accepted',
       prepare(f, claim) {
-        f.state.recordCourierOutcome(f.messageId, claim.attempt.attemptId, COURIER_OUTCOMES.NOT_SUBMITTED, {
-          reason: 'courier dispatch stopped before queue submission'
-        });
+        f.state.recordCourierOutcome(f.messageId, claim.attempt.attemptId, COURIER_OUTCOMES.NOT_SUBMITTED);
       }
     },
     { name: 'unknown/no outcome', prepare() {} },
@@ -294,6 +293,51 @@ test('incomplete or unqualified guard outcomes remain refused', t => {
     assert.deepEqual(rowsFor(f.state, 'SELECT * FROM receipts ORDER BY id'), before, variant.name);
     assert.equal(recoveryReceipts(f.state, f.messageId).length, 0, variant.name);
   }
+});
+
+function stoppedBeforeQueue(t) {
+  const f = createFixture(t);
+  const claim = submitCourierAttempt(f, { outcome: null });
+  f.state.recordCourierOutcome(f.messageId, claim.attempt.attemptId, COURIER_OUTCOMES.NOT_SUBMITTED, {
+    reason: COURIER_OUTCOME_REASONS.STOPPED_BEFORE_QUEUE_SUBMISSION
+  });
+  f.state.db.prepare('UPDATE messages SET state=? WHERE discord_id=?').run('accepted', f.messageId);
+  return { f, claim };
+}
+
+test('generic NOT_SUBMITTED stopped before queue submission projects eligible and retires once', t => {
+  const { f, claim } = stoppedBeforeQueue(t);
+  const before = rowsFor(f.state, 'SELECT * FROM receipts ORDER BY id');
+  assert.deepEqual(f.state.getCourierDeliveryStatus(f.messageId), [{
+    messageId: f.messageId,
+    attemptId: claim.attempt.attemptId,
+    status: COURIER_DELIVERY_STATUSES.NOT_APPLICABLE,
+    recoveryEligible: true,
+    recoveryReason: COURIER_RECOVERY_REASONS.ELIGIBLE
+  }]);
+  assert.deepEqual(rowsFor(f.state, 'SELECT * FROM receipts ORDER BY id'), before, 'status projection wrote receipts');
+
+  const result = f.state.recoverCourierAttempt(f.messageId, claim.attempt.attemptId);
+  assert.equal(result.retired, true);
+  assert.equal(result.duplicate, false);
+  assert.equal(result.message.state, 'accepted');
+  const after = rowsFor(f.state, 'SELECT * FROM receipts ORDER BY id');
+  assert.equal(after.length, before.length + 1, 'retirement did not append exactly one receipt');
+  assert.deepEqual(after.slice(0, before.length), before, 'retirement rewrote custody history');
+  assert.equal(JSON.parse(after.at(-1).detail).attemptId, claim.attempt.attemptId);
+  assert.equal(f.state.recoverCourierAttempt(f.messageId, claim.attempt.attemptId).duplicate, true);
+});
+
+test('a dispatch claimed after a stopped attempt keeps that attempt refused', t => {
+  const { f, claim } = stoppedBeforeQueue(t);
+  assert.equal(f.state.claimDispatch(f.messageId).claimed, true);
+  f.state.db.prepare('UPDATE messages SET state=? WHERE discord_id=?').run('accepted', f.messageId);
+  const before = rowsFor(f.state, 'SELECT * FROM receipts ORDER BY id');
+  const [projected] = f.state.getCourierDeliveryStatus(f.messageId);
+  assert.equal(projected.recoveryEligible, false);
+  assert.equal(projected.recoveryReason, COURIER_RECOVERY_REASONS.NOT_SUBMITTED);
+  expectRefusedRecovery(f, claim.attempt.attemptId, 'not_submitted', 'later dispatch');
+  assert.deepEqual(rowsFor(f.state, 'SELECT * FROM receipts ORDER BY id'), before);
 });
 
 test('guard refusal refuses stale binding and attempt identity', t => {
@@ -497,10 +541,12 @@ test('guard refusal eligibility has one shared evidence owner', t => {
   const projectionBody = recoverySource.slice(projectionStart);
   const projectedBody = recoverySource.slice(projectedStart, refusalStart);
 
-  assert.equal((recoverySource.match(/recoveryReason\(/g) || []).length, 3,
-    'expected one recoveryReason definition and exactly two consumers');
+  assert.equal((recoverySource.match(/recoveryReason\(/g) || []).length, 4,
+    'expected one recoveryReason definition and exactly three consumers');
   assert.match(mutationBody, /recoveryReason\(deps, state, message, latest, attemptId\)/,
     'mutation must call the shared recoveryReason owner');
+  assert.match(mutationBody, /recoveryReason\(deps, state, message, latest, latest\.attempt\.attemptId\)/,
+    'the stopped-attempt retirement must call the shared recoveryReason owner');
   assert.match(projectionBody, /recoveryReason\(deps, state, message, attempt,/,
     'projection must call the shared recoveryReason owner');
 

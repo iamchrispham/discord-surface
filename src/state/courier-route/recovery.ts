@@ -1,5 +1,6 @@
 import {
   COURIER_DELIVERY_STATUSES,
+  COURIER_OUTCOME_REASONS,
   COURIER_OUTCOMES,
   COURIER_RECEIPT_KINDS,
   COURIER_RECOVERY_REASONS,
@@ -78,12 +79,13 @@ function needsRetryConfirmation(state: RecoveryState, message: CourierMessage, a
     !retiredByRecovery(state, message.id, Number(attempt.attempt.receiptId), attempt.attempt.attemptId, COURIER_RECOVERY_TRIGGERS.EXPLICIT));
 }
 
-const PRE_SUBMISSION_ABORT_REASON = 'courier dispatch stopped before queue submission';
-
-function interruptedSignedSuccessor(message: CourierMessage, attempt: CourierAttemptRecord): boolean {
-  return Boolean(message.watcherNotice && attempt.attempt.predecessorAttemptId &&
-    attempt.outcome?.outcome === COURIER_OUTCOMES.NOT_SUBMITTED &&
-    attempt.outcome.reason === PRE_SUBMISSION_ABORT_REASON);
+// A stop before the queue request was written proves the courier never got the message. A dispatch claimed after the
+// attempt began may have reached the parent session.
+function stoppedBeforeQueueSubmission(deps: CourierDependencies, state: RecoveryState, messageId: string, attempt: CourierAttemptRecord): boolean {
+  return attempt.outcome?.outcome === COURIER_OUTCOMES.NOT_SUBMITTED &&
+    attempt.outcome.reason === COURIER_OUTCOME_REASONS.STOPPED_BEFORE_QUEUE_SUBMISSION &&
+    !state.db.prepare('SELECT 1 FROM receipts WHERE kind=? AND discord_id=? AND id>? LIMIT 1')
+      .get(deps.DISPATCH_CLAIM_RECEIPT, messageId, Number(attempt.attempt.receiptId));
 }
 
 function parentIdentityMatches(message: CourierMessage, attempt: CourierAttemptRecord): boolean {
@@ -120,15 +122,16 @@ function recoveryReason(
   if (hasCourierForwardClaim(state, message.id)) return COURIER_RECOVERY_REASONS.FORWARD_CLAIMED;
   // Issue196: a submitted message with a submitted outcome is the original
   // eligible case. A guard-refused attempt already left accepted custody, so the
-  // accepted message plus confirmed pre-host guard evidence is the one added
-  // eligible case. Anything else remains an explicit not_submitted refusal.
+  // accepted message plus confirmed pre-host guard evidence is an added eligible
+  // case, and so is an accepted message whose attempt stopped before its queue
+  // write. Anything else remains an explicit not_submitted refusal.
   const submittedCustody = attempt.outcome?.outcome === COURIER_OUTCOMES.SUBMITTED &&
     message.state === deps.MESSAGE_STATES.SUBMITTED;
   const guardRefusedCustody = message.state === deps.MESSAGE_STATES.ACCEPTED &&
     isConfirmedCourierGuardRefusal(attempt.outcome);
-  const interruptedSuccessorCustody = message.state === deps.MESSAGE_STATES.ACCEPTED &&
-    interruptedSignedSuccessor(message, attempt);
-  if (!submittedCustody && !guardRefusedCustody && !interruptedSuccessorCustody) return COURIER_RECOVERY_REASONS.NOT_SUBMITTED;
+  const stoppedCustody = message.state === deps.MESSAGE_STATES.ACCEPTED &&
+    stoppedBeforeQueueSubmission(deps, state, message.id, attempt);
+  if (!submittedCustody && !guardRefusedCustody && !stoppedCustody) return COURIER_RECOVERY_REASONS.NOT_SUBMITTED;
   return COURIER_RECOVERY_REASONS.ELIGIBLE;
 }
 
@@ -202,18 +205,32 @@ export function recoverCourierAttempt(
     }
     state.db.prepare('UPDATE messages SET state=?, error=NULL, updated_at=? WHERE discord_id=? AND state=?')
       .run(deps.MESSAGE_STATES.ACCEPTED, deps.now(), messageId, message.state);
-    state.receipt(messageId, COURIER_RECEIPT_KINDS.RECONCILED_NOT_SUBMITTED, {
-      attemptId,
-      route: {
-        routeId: latest.attempt.route.routeId,
-        routeGeneration: latest.attempt.route.routeGeneration
-      },
-      generation: message.generation,
-      source: COURIER_RECOVERY_SOURCES.COURIER_RECOVERY,
-      trigger
-    });
+    writeRetirement(state, message, latest, trigger);
     return { message: state.getMessage(messageId), attemptId, retired: true, duplicate: false };
   });
+}
+
+function writeRetirement(state: RecoveryState, message: CourierMessage, latest: CourierAttemptRecord, trigger: CourierRecoveryTrigger): void {
+  state.receipt(message.id, COURIER_RECEIPT_KINDS.RECONCILED_NOT_SUBMITTED, {
+    attemptId: latest.attempt.attemptId,
+    route: {
+      routeId: latest.attempt.route.routeId,
+      routeGeneration: latest.attempt.route.routeGeneration
+    },
+    generation: message.generation,
+    source: COURIER_RECOVERY_SOURCES.COURIER_RECOVERY,
+    trigger
+  });
+}
+
+// Runs in the caller's transaction once the message is back in accepted: a retired dispatching message turns uncertain at
+// the next start.
+export function retireStoppedCourierAttempt(deps: CourierDependencies, state: RecoveryState, messageId: string): void {
+  const message = state.getMessage(messageId);
+  const latest = state.getCourierAttempt(messageId);
+  if (!message || !latest || !stoppedBeforeQueueSubmission(deps, state, messageId, latest) ||
+      recoveryReason(deps, state, message, latest, latest.attempt.attemptId) !== COURIER_RECOVERY_REASONS.ELIGIBLE) return;
+  writeRetirement(state, message, latest, COURIER_RECOVERY_TRIGGERS.STOPPED_BEFORE_QUEUE_SUBMISSION);
 }
 
 export function getCourierDeliveryStatus(
