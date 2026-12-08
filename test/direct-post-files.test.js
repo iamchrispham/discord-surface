@@ -148,6 +148,31 @@ test('a post refuses more than ten files and files over 20 MiB together, with no
   });
 });
 
+test('a later file that grows past the 20 MiB total while an earlier one is copied refuses the post', async t => {
+  const f = fixture(t);
+  const [first, second] = files(f.dir, ['first.bin', 'second.bin']);
+  const recorder = fetchRecorder();
+  const originalOpen = fs.openSync;
+  let grown = false;
+  fs.openSync = (target, flags, ...rest) => {
+    if (!grown && path.resolve(String(target)) === first && flags === 'r') {
+      grown = true;
+      fs.truncateSync(second, 20 * MiB);
+    }
+    return originalOpen(target, flags, ...rest);
+  };
+  try {
+    await assert.rejects(runDirectPost({ state: f.state, token: 'fixture', nativeId: f.nativeId, generation: 1,
+      textFile: caption(f), attachmentFile: [first, second], dedupeKey: 'grown', fetchImpl: recorder.fetchImpl }), /20 MiB limit together/);
+  } finally {
+    fs.openSync = originalOpen;
+  }
+  assert.equal(grown, true);
+  assert.equal(recorder.calls.length, 0);
+  assert.notEqual(f.state.directPostFilePreparation('grown').phase, 'admitted');
+  assert.deepEqual(stagedNames(f), []);
+});
+
 test('a caption that names a local path attaches only the files named as files', async t => {
   const f = fixture(t);
   const [named, mentioned] = files(f.dir, ['named.md', 'mentioned.md']);

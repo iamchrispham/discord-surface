@@ -194,6 +194,11 @@ export function stageDirectPostFiles({ sourcePaths, stateDir, preparationId, cap
   inspectDirectPostFiles(sourcePaths);
   const staged = sourceList(sourcePaths).map((sourcePath, index) =>
     stageDirectPostFile({ sourcePath, stateDir, preparationId: fileStagingId(preparationId, index), caption, captionHash }));
+  // A later file can grow while an earlier one is copied, so the total is checked again on the copies.
+  if (staged.reduce((total, file) => total + file.size, 0) > DIRECT_POST_FILE_LIMITS.maxBytes) {
+    removeDirectPostFile({ stateDir, preparationId, stagedPath: staged[0].stagedPath });
+    throw new Error('attachment files exceed the 20 MiB limit together');
+  }
   const manifest = { ...staged[0], preparationId };
   if (staged.length === 1) return manifest;
   return { ...manifest, files: staged.map(({ sourcePath, stagedPath, filename, size, sha256 }) => ({ sourcePath, stagedPath, filename, size, sha256 })) };
