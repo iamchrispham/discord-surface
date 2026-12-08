@@ -943,13 +943,40 @@ sqlite3 "$HOME/.config/discord-surface/surface.sqlite" \
   "SELECT id, discord_id, kind, created_at FROM receipts WHERE id NOT BETWEEN -9007199254740991 AND 9007199254740991 ORDER BY id"
 ```
 
-An id below the range comes only from a hand edit, so give that row back the id it had. Then move
-every receipt above the range to the ids just after the highest id in range, in the order they were
-written, and reset the receipts entry in `sqlite_sequence` so the next receipt follows them:
+Several reads take the newest receipt of a kind by its id, such as the latest acknowledgment
+outcome, so every receipt must keep its place in id order. Show the newest receipt still in range:
 
 ```sh
 sqlite3 "$HOME/.config/discord-surface/surface.sqlite" \
-  "CREATE TEMP TABLE moved AS SELECT id AS old, COALESCE((SELECT MAX(id) FROM receipts WHERE id <= 9007199254740991), 0) + ROW_NUMBER() OVER (ORDER BY id) AS new FROM receipts WHERE id > 9007199254740991;
+  "SELECT id, created_at FROM receipts WHERE id <= 9007199254740991 ORDER BY id DESC LIMIT 1"
+```
+
+A listed receipt with an older `created_at` than that one, which includes any id below the range,
+was moved out of range by a hand edit. Give it back the id it had: the free id just after the newest
+receipt in range written at or before it. In the next two commands, replace `CREATED_AT` with its
+`created_at` and `LISTED_ID` with its id from the list:
+
+```sh
+sqlite3 "$HOME/.config/discord-surface/surface.sqlite" \
+  "SELECT MAX(id) + 1 FROM receipts WHERE id BETWEEN -9007199254740991 AND 9007199254740991 AND created_at <= 'CREATED_AT'"
+sqlite3 "$HOME/.config/discord-surface/surface.sqlite" \
+  "UPDATE receipts SET id=<id from the line above> WHERE id=LISTED_ID"
+```
+
+If the update fails with `UNIQUE constraint failed: receipts.id`, that id is taken. Use any free id
+between that receipt and the next one in range instead.
+
+Every receipt still listed was written after the sequence passed the range, so it is newer than every
+receipt in range. Move those to the ids just after the highest id in range, in the order they were
+written, and reset the receipts entry in `sqlite_sequence` so the next receipt follows them. The
+command moves only receipts written no earlier than the newest one in range, so a hand-edited
+receipt you have not put back stays where it is, `status` still lists it, and receipt writes keep
+failing until it is back in range:
+
+```sh
+sqlite3 "$HOME/.config/discord-surface/surface.sqlite" \
+  "CREATE TEMP TABLE moved AS SELECT id AS old, COALESCE((SELECT MAX(id) FROM receipts WHERE id <= 9007199254740991), 0) + ROW_NUMBER() OVER (ORDER BY id) AS new FROM receipts
+     WHERE id > 9007199254740991 AND created_at >= COALESCE((SELECT created_at FROM receipts WHERE id <= 9007199254740991 ORDER BY id DESC LIMIT 1), '');
    UPDATE receipts SET id=(SELECT new FROM moved WHERE old=receipts.id) WHERE id IN (SELECT old FROM moved);
    UPDATE sqlite_sequence SET seq=(SELECT MAX(id) FROM receipts) WHERE name='receipts';"
 ```
