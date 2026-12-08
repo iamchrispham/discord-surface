@@ -5,6 +5,13 @@ import type { ClaudeDefaultMcp, ClaudeDefaultMcpState } from './channel-contract
 const { recordNativeAcknowledgment } = require('../acknowledgment') as typeof import('../acknowledgment');
 const requireInstalled = require;
 
+const DISCORD_FORMATTING_NOTE =
+  'When you write for Discord, format the answer so it scans on a phone. ' +
+  'Discord renders headings, bold, italics, lists, quotes, code blocks, small -# subtext lines and masked links, but not markdown tables, which show as raw pipe characters, so use a short list instead of a table. ' +
+  'Lead a long answer with what the reader needs, the decision, the finding or the ask, in a few formatted lines: bold the line that matters most, keep lists short, use headings only where they help a reader find things, and put commands and ids in code formatting. ' +
+  'Put file paths, links and other record-keeping at the end, not the start. ' +
+  'Send a long document as a file attachment instead of pasting it, and open the file with that same summary, because Discord previews only its first lines.';
+
 export function createDefaultMcp({ nativeId, state }: { nativeId: string; state: ClaudeDefaultMcpState }): ClaudeDefaultMcp<StdioServerTransport> {
   const { Server } = requireInstalled('@modelcontextprotocol/sdk/server/index.js') as {
     Server: new (...args: ConstructorParameters<typeof import('@modelcontextprotocol/sdk/server/index.js').Server>) => ClaudeDefaultMcp<StdioServerTransport>;
@@ -22,7 +29,8 @@ export function createDefaultMcp({ nativeId, state }: { nativeId: string; state:
       capabilities: { experimental: { 'claude/channel': {} }, tools: {} },
       instructions: 'This channel is explicitly opted in by the native Claude session. For each event, call acknowledge at pickup. ' +
         `${CLAUDE_PICKUP_ACKNOWLEDGMENT} ` +
-        "After the acknowledgment branch, follow the event's kind-specific instructions exactly. Do not assume a reply, completion, or consume action from this initialization text. Do not attach, resume, or start another session."
+        "After the acknowledgment branch, follow the event's kind-specific instructions exactly. Do not assume a reply, completion, or consume action from this initialization text. Do not attach, resume, or start another session. " +
+        DISCORD_FORMATTING_NOTE
     }
   );
   mcp.setRequestHandler(ListToolsRequestSchema, async () => ({

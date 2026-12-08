@@ -42,6 +42,12 @@ const SHARED_CONDITION =
   'If acknowledgment fails or its result is missing or ambiguous, stop and report the error without executing the request. ' +
   'Acknowledgment records receipt, not completed work. It never authorizes retrying interrupted work.';
 
+// The channel server's acknowledgment instructions, byte for byte; later guidance may only follow them.
+const ACKNOWLEDGMENT_INSTRUCTIONS =
+  'This channel is explicitly opted in by the native Claude session. For each event, call acknowledge at pickup. ' +
+  `${SHARED_CONDITION} ` +
+  "After the acknowledgment branch, follow the event's kind-specific instructions exactly. Do not assume a reply, completion, or consume action from this initialization text. Do not attach, resume, or start another session.";
+
 function fixture() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-pickup-contract-'));
   const db = path.join(dir, 'surface.sqlite');
@@ -283,6 +289,35 @@ test('real default MCP handshake exposes the shared ACK branch and delegates pos
         client.callTool({ name: 'acknowledge', arguments: { messageId: '2001', generation: f.binding.generation + 1 } }),
         /stale/
       );
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  } finally {
+    dispose(f);
+  }
+});
+
+test('default MCP instructions keep the acknowledgment text and follow it with a Discord formatting note', async () => {
+  const f = fixture();
+  try {
+    const server = createDefaultMcp({ nativeId: CLAUDE_ID, state: f.state });
+    const client = new Client({ name: 'pickup-contract-format-client', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    try {
+      const instructions = client.getInstructions();
+      assert.ok(instructions.startsWith(ACKNOWLEDGMENT_INSTRUCTIONS), `acknowledgment instructions changed: ${instructions}`);
+      const note = instructions.slice(ACKNOWLEDGMENT_INSTRUCTIONS.length);
+      assert.match(note, /^ \S/, 'formatting note missing after the acknowledgment instructions');
+      for (const rendered of ['headings', 'bold', 'italics', 'lists', 'quotes', 'code blocks', 'subtext', 'masked links']) {
+        assert.match(note, new RegExp(`\\b${rendered}\\b`, 'i'), `note must name ${rendered} as rendered: ${note}`);
+      }
+      assert.match(note, /\bnot markdown tables\b/i, `note must say tables do not render: ${note}`);
+      assert.match(note, /\blist instead of a table\b/i, `note must offer a list instead of a table: ${note}`);
+      assert.match(note, /\blead\b[^.]*\bdecision\b[^.]*\bfinding\b[^.]*\bask\b/i, `note must lead with what the reader needs: ${note}`);
+      assert.match(note, /\bfile paths\b[^.]*\blinks\b[^.]*\brecord-keeping\b[^.]*\bend\b/i, `note must put record-keeping last: ${note}`);
+      assert.match(note, /\bfile attachment instead of pasting\b[^.]*\bfirst lines\b/i, `note must prefer an attached document that opens with the summary: ${note}`);
     } finally {
       await client.close();
       await server.close();

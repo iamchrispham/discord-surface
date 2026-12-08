@@ -260,7 +260,11 @@ or process ID. The runtime never adds approval bypass flags.
 
 Claude Channels require opt-in when the native Claude session launches. `claude-channel` is a
 channel server: it declares Claude Code's `claude/channel` capability, and Claude Code starts it
-from the MCP configuration passed at launch. Put the channel server command, with the exact
+from the MCP configuration passed at launch. Its instructions to the session carry the pickup
+acknowledgment rules, followed by a short Discord formatting note: what Discord renders, that
+markdown tables do not render and a short list replaces one, to lead a long answer with the
+decision, finding or ask and keep paths and links for the end, and to send a long document as a
+file attachment. Put the channel server command, with the exact
 pre-bound UUID and short owner-only socket path, in an MCP configuration file:
 
 ```json
