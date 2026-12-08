@@ -27,6 +27,7 @@ import type {
   InteractionTransportRecord
 } from './interaction/contracts';
 import { normalizeOwnerEvidence, OWNER_EVIDENCE, type ProcessOwnerEvidence } from './process-owner-evidence';
+import { withMessageId } from './receipt-message-id';
 
 type OwnerAliveResult = boolean | ProcessOwnerEvidence | null;
 
@@ -160,7 +161,7 @@ export function createInteractionHandlers(): {
         WHERE attempt.kind=? AND json_extract(attempt.detail, '$.transport')=? AND outcome.id IS NULL
         ORDER BY attempt.id`).all<{ discord_id: string; detail: unknown }>('transport-receipt-outcome', INTERACTION_TRANSPORT, 'transport-receipt-attempt', INTERACTION_TRANSPORT);
       let recovered = 0;
-      for (const row of rows) {
+      for (const row of withMessageId(rows)) {
         const detail = parseJson(row.detail);
         const pid = Number((detail as { ownerPid?: unknown }).ownerPid);
         if (!Number.isInteger(pid) || pid < 1) continue;
@@ -187,7 +188,7 @@ export function createInteractionHandlers(): {
           AND outcome.id>origin.id
         WHERE origin.kind=? AND attempt.id IS NULL AND outcome.id IS NULL
         ORDER BY origin.id`).all<{ discord_id: string }>(INTERACTION_TRANSPORT, INTERACTION_TRANSPORT, INTERACTION_ORIGIN);
-      for (const row of missingAttempts) {
+      for (const row of withMessageId(missingAttempts)) {
         state.receipt(row.discord_id, 'transport-receipt-outcome', {
           transport: INTERACTION_TRANSPORT,
           outcome: 'unknown',

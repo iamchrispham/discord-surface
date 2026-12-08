@@ -56,6 +56,7 @@
     "src/state/interaction/contracts.ts",
     "src/state/interaction/origin.ts",
     "src/state/process-owner-evidence.ts",
+    "src/state/receipt-message-id.ts",
     "src/board-text.ts",
     "src/state/board-refresh.ts",
     "src/state/readback-instant.ts",

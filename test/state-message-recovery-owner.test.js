@@ -29,6 +29,7 @@ const DEPENDENCIES = [
   'INTERACTION_TRANSPORT',
   'INTERACTION_ORIGIN',
   'parseJson',
+  'withMessageId',
   'now',
   'BindingError'
 ];
