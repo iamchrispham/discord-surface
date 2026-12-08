@@ -1,15 +1,15 @@
 'use strict';
 
 function createReadinessHandlers({ parseJson, THREAD_STATES, MESSAGE_STATES, RECOVERY_LIMITS }) {
-  function getReadiness() {
+  function getReadiness(unreadable) {
     const config = this.getConfig();
-    const bindings = this.listBindings();
+    const bindings = this.listBindings(unreadable);
     const messageCounts = this.countMessagesByState();
     const watermarks = this.listIntakeWatermarks();
     const threadEnrollments = this.listThreadEnrollments();
-    const topicCustody = this.listTopicPublications();
+    const topicCustody = this.listTopicPublications(null, unreadable);
     const topicPublications = new Map();
-    const topicRows = [...this.listReceiptsOfKind('topic-publication'), ...this.listReceiptsOfKind('topic-publication-reconciled')]
+    const topicRows = [...this.listReceiptsOfKind('topic-publication', unreadable), ...this.listReceiptsOfKind('topic-publication-reconciled', unreadable)]
       .sort((left, right) => left.id - right.id);
     for (const row of topicRows) {
       const detail = parseJson(row.detail, {});

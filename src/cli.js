@@ -364,8 +364,8 @@ function status(args) {
   if (Object.hasOwn(args, 'all') && args.all !== true) throw new Error('--all takes no value');
   const { state } = openState(args);
   try {
-    const { window, messages, receipts, courierDeliveries } = state.statusHistory({ all: args.all === true });
-    print({ config: state.getConfig(), gateway: gatewayProcessStatus(pathsFor(args)), readiness: state.getReadiness(), bindings: state.listBindings(), held: state.listHeldNotSubmitted(), endedFailureNotices: state.listEndedFailureNotices(), window, messages, receipts, courierDeliveries });
+    const { config, readiness, bindings, held, endedFailureNotices, window, messages, receipts, courierDeliveries } = state.statusHistory({ all: args.all === true });
+    print({ config, gateway: gatewayProcessStatus(pathsFor(args)), readiness, bindings, held, endedFailureNotices, window, messages, receipts, courierDeliveries });
   }
   finally { state.close(); }
 }

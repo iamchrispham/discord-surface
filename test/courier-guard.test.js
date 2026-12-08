@@ -400,6 +400,7 @@ test('public hook startup blocks when its module or runtime build is missing', t
   fs.copyFileSync(path.join(path.dirname(CLI), 'state', 'readiness.js'), path.join(isolated, 'state', 'readiness.js'));
   fs.copyFileSync(path.join(path.dirname(CLI), 'state', 'status-history.js'), path.join(isolated, 'state', 'status-history.js'));
   fs.copyFileSync(path.join(path.dirname(CLI), 'state', 'configuration.js'), path.join(isolated, 'state', 'configuration.js'));
+  fs.copyFileSync(path.join(path.dirname(CLI), 'state', 'out-of-range-rows.js'), path.join(isolated, 'state', 'out-of-range-rows.js'));
   fs.copyFileSync(path.join(path.dirname(CLI), 'agent-message.js'), path.join(isolated, 'agent-message.js'));
   result = run();
   denied({ ...result, decision: JSON.parse(result.stdout).hookSpecificOutput }, /build is missing/);

@@ -103,27 +103,34 @@ getWatcherNotice(messageId) {
   },
 
 getMessage(messageId) {
-    const message = rowMessage(this.db.prepare('SELECT * FROM messages WHERE discord_id=?').get(messageId));
-    if (message) {
-      message.replyParts = this.listReplyParts(messageId);
-      const agentShaped = message.content.startsWith(AGENT_PREFIX) || message.content.startsWith(TOWN_HALL_CHILD_CONTRACT.PREFIX);
-      const agent = agentShaped ? this.getAgentMessage(messageId) : null;
-      if (agent) {
-        message.agentMessage = agent.packet;
-        message.agentRoute = legacyAgentRequestRoute.frozenRoute(this, message);
-        if (agent.packet?.kind === 'request' && agent.routingVersion === AGENT_ROUTING_VERSION &&
-            agent.agentPresentation === AGENT_PRESENTATIONS.ATTACHMENT) {
-          message.agentPresentation = agent.agentPresentation;
+    let message;
+    try {
+      message = rowMessage(this.db.prepare('SELECT * FROM messages WHERE discord_id=?').get(messageId));
+      if (message) {
+        message.replyParts = this.listReplyParts(messageId);
+        const agentShaped = message.content.startsWith(AGENT_PREFIX) || message.content.startsWith(TOWN_HALL_CHILD_CONTRACT.PREFIX);
+        const agent = agentShaped ? this.getAgentMessage(messageId) : null;
+        if (agent) {
+          message.agentMessage = agent.packet;
+          message.agentRoute = legacyAgentRequestRoute.frozenRoute(this, message);
+          if (agent.packet?.kind === 'request' && agent.routingVersion === AGENT_ROUTING_VERSION &&
+              agent.agentPresentation === AGENT_PRESENTATIONS.ATTACHMENT) {
+            message.agentPresentation = agent.agentPresentation;
+          }
         }
+        const notice = message.content.startsWith(WATCHER_NOTICE_PREFIX) ? this.getWatcherNotice(messageId) : null;
+        if (notice) {
+          message.watcherNotice = notice.packet;
+          message.watcherNoticeProvenance = notice;
+        }
+        const decisionResult = interactionHandlers.decisionResult(this, message);
+        if (decisionResult) message.decisionResult = decisionResult;
+        else if (!agent && !notice) hydrateReplyContext(this, message);
       }
-      const notice = message.content.startsWith(WATCHER_NOTICE_PREFIX) ? this.getWatcherNotice(messageId) : null;
-      if (notice) {
-        message.watcherNotice = notice.packet;
-        message.watcherNoticeProvenance = notice;
-      }
-      const decisionResult = interactionHandlers.decisionResult(this, message);
-      if (decisionResult) message.decisionResult = decisionResult;
-      else if (!agent && !notice) hydrateReplyContext(this, message);
+    } catch (error) {
+      // The driver refuses an integer past 2^53 inside its own read of the row, its reply parts or its receipts, and no retry clears it.
+      if (error?.code !== 'ERR_OUT_OF_RANGE') throw error;
+      throw new StateCorruptError(`message holds an integer outside the safe range: ${error.message}`);
     }
     return message;
   },

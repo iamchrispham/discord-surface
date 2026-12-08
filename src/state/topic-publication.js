@@ -1,5 +1,6 @@
 const crypto = require('node:crypto');
 const { qualifiedReadbackInstant } = require('./readback-instant');
+const { OUT_OF_RANGE_ROWS, rowsListingOutOfRange } = require('./out-of-range-rows');
 const TOPIC_DEFINITE_NOT_PUBLISHED = new Set(['rate_limited', 'rejected', 'stopped', 'not_published']);
 
 function rowTopicPublication(row) {
@@ -36,10 +37,10 @@ function bindingIdentityMatchesTopicPublication(binding, publication) {
 
 function createTopicPublicationHandlers({ assertText, BindingError, UnresolvedWorkError, StaleGenerationError, READINESS, TOPIC_PUBLICATION_STATES, bindingMatchesExpected, now }) {
   return {
-    listTopicPublications(channelId = null) {
+    listTopicPublications(channelId = null, unreadable) {
     if (channelId !== null) assertText(channelId, 'channelId', 128);
     const rows = channelId === null
-      ? this.db.prepare('SELECT * FROM topic_publications ORDER BY updated_at, request_id').all()
+      ? rowsListingOutOfRange(this.db, 'SELECT * FROM topic_publications ORDER BY updated_at, request_id', [], unreadable, OUT_OF_RANGE_ROWS.TOPIC_PUBLICATION)
       : this.db.prepare('SELECT * FROM topic_publications WHERE channel_id=? ORDER BY updated_at, request_id').all(channelId);
     return rows.map(rowTopicPublication);
   },

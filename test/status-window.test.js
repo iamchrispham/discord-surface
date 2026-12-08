@@ -366,6 +366,60 @@ test('status in both modes names a courier delivery whose watcher notice is unre
   }
 });
 
+const PAST_SAFE = '9007199254740993';
+
+test('status in both modes names every row holding an integer outside the safe range and prints the rest', t => {
+  let ids;
+  const { stateDir, dbPath } = storeWith(t, ({ state, message }) => {
+    ids = [0, 1, 2].map(index => message(index, MESSAGE_STATES.REPLIED));
+    ids.push(message(3, MESSAGE_STATES.DISPATCH_FAILED));
+    state.bind({ guildId: '100', channelId: '102', provider: 'claude', nativeId: '11111111-1111-1111-1111-111111111111',
+      workspace: path.dirname(state.dbPath), endpoint: '/tmp/status-window-2.sock', conductorId: 'conductor-1', repoKey: 'github.com/test/r1' },
+    { intakeCutoff: '100' });
+    state.receipt(ids[3], 'dispatch-failed-notice-outcome', { outcome: 'stale', reason: 'the binding changed before the notice was posted' });
+    state.receipt(null, 'topic-publication', { channelId: CHANNEL, variant: 'only' });
+    state.db.prepare(`INSERT INTO topic_publications(request_id, channel_id, guild_id, provider, native_id, generation,
+      desired_readiness, desired_topic, status, created_at, updated_at) VALUES('request-1', ?, '100', 'claude',
+      '11111111-1111-1111-1111-111111111110', ${PAST_SAFE}, 'ready', 'topic', 'published', '2026-12-07', '2026-12-07')`).run(CHANNEL);
+    state.db.prepare(`UPDATE messages SET generation=${PAST_SAFE} WHERE discord_id=?`).run(ids[1]);
+    state.db.prepare(`UPDATE bindings SET generation=${PAST_SAFE} WHERE channel_id='102'`).run();
+    state.db.prepare(`UPDATE receipts SET id=${PAST_SAFE} WHERE kind='topic-publication'`).run();
+    state.db.prepare(`UPDATE receipts SET detail=json_set(detail, '$.reason', ${PAST_SAFE}) WHERE kind='dispatch-failed-notice-outcome'`).run();
+  });
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  const receiptIds = db.prepare("SELECT id FROM receipts WHERE kind <> 'topic-publication' ORDER BY id").all().map(row => row.id);
+  db.close();
+  for (const flags of [[], ['--all']]) {
+    const result = status(stateDir, ...flags);
+    assert.equal(result.status, 0, `${flags} ${result.stderr}`);
+    const output = JSON.parse(result.stdout);
+    assert.deepEqual(output.window.unreadable.map(row => [row.read, row.messageId ?? row.id]), [['message', ids[1]], ['receipt', PAST_SAFE],
+      ['binding', '102'], ['topic publication', 'request-1'], ['ended failure notice', ids[3]]], `${flags}`);
+    assert.match(output.window.unreadable[0].error, /^message holds an integer outside the safe range/, `${flags}`);
+    assert.deepEqual(output.window.unreadable.slice(1).map(row => row.error.split(' ').slice(0, 3).join(' ')),
+      [`id holds ${PAST_SAFE},`, `generation holds ${PAST_SAFE},`, `generation holds ${PAST_SAFE},`, `reason holds ${PAST_SAFE},`], `${flags}`);
+    assert.deepEqual(output.messages.map(message => message.id), [ids[0], ids[2], ids[3]], `${flags}`);
+    assert.deepEqual(output.receipts.map(receipt => receipt.id), receiptIds, `${flags}`);
+    assert.deepEqual(output.bindings.map(binding => binding.channelId), [CHANNEL], `${flags}`);
+    assert.equal(output.readiness.activeBindings, 1, `${flags}`);
+    assert.deepEqual([output.readiness.legacyTopicPublications, output.readiness.legacyTopicPublicationCustody, output.endedFailureNotices],
+      [[], [], []], `${flags}`);
+  }
+});
+
+test('status names pending decision clicks whose receipt id is outside the safe range and prints the other owed work', t => {
+  let owed;
+  const { stateDir } = storeWith(t, ({ state, message }) => {
+    const { interactionId } = clicked(state, 1);
+    owed = acknowledged(state, message(0, MESSAGE_STATES.SUBMITTED));
+    state.db.prepare(`UPDATE receipts SET id=${PAST_SAFE} WHERE kind=? AND json_extract(detail, '$.interactionId')=?`)
+      .run(DECISION_RECEIPT_KINDS.CLICK, interactionId);
+  });
+  const output = windowed(stateDir);
+  assert.deepEqual(output.window.unreadable.map(row => [row.read, row.id]), [['pending decision clicks', undefined], ['receipt', PAST_SAFE]]);
+  assert.deepEqual(output.messages.map(message => message.id), [owed]);
+});
+
 test('status prints the oldest 200 owed messages and says how many it left out', t => {
   const { stateDir, dbPath, owed } = owedStore(t, ({ state, message }) =>
     Array.from({ length: 205 }, (_, index) => acknowledged(state, message(1000 + index, MESSAGE_STATES.SUBMITTED))));

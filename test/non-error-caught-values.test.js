@@ -628,7 +628,7 @@ const DIRECT_CONVERSIONS_ALLOWED = {
   'src/cli/runtime-custody.js: error.code': 1,
   'src/cli/runtime-lifecycle.js: error.code': 1,
   'src/ordinary-bind/codex.js: preflightError = error': 1,
-  'src/state/message-read.js: error.message': 3,
+  'src/state/message-read.js: error.message': 4,
   'src/state/native-reply-file.ts: (error as Error).message': 2,
   'src/state/reply-lifecycle.js: error.message': 1,
   'src/state/schema/indexes.js: error.message': 1,
