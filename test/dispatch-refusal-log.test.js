@@ -57,7 +57,7 @@ function failFor(state, method, messageId, failure) {
 const naming = (lines, messageId, error) =>
   lines.filter(line => new RegExp(`\\b${messageId}\\b`).test(line) && line.includes(error.message));
 
-function codexGateway(t, run) {
+function codexGateway(t, run, toProvider = message => message) {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const { dir, state } = fixture();
   const root = path.join(dir, '.codex', 'sessions');
@@ -72,7 +72,7 @@ function codexGateway(t, run) {
     state,
     client,
     logger: line => lines.push(line),
-    providers: { codex: { dispatch: (message, options) => provider.dispatch(message, options), observe: async () => ({ text: 'answer' }) } }
+    providers: { codex: { dispatch: (message, options) => provider.dispatch(toProvider(message), options), observe: async () => ({ text: 'answer' }) } }
   });
   gateway.ready = true;
   t.after(async () => {
@@ -139,6 +139,31 @@ for (const [write, run] of CODEX_CASES) {
     assert.equal(naming(h.lines, '200', failure).length, 1, `log lines: ${JSON.stringify(h.lines)}`);
   });
 }
+
+test('a message the Codex provider refuses on its own logs no store refusal', async t => {
+  const h = codexGateway(t, submitted, message => ({ ...message, nativeId: 'not-a-uuid' }));
+  await h.gateway.consumer.handleMessage(h.live('200')).catch(() => {});
+  await pause(20);
+  assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.DISPATCH_FAILED);
+  assert.deepEqual(h.lines.filter(line => /\b200\b/.test(line) && line.includes('must be an exact UUID')), []);
+});
+
+test('a refused write whose message reads only once still logs its line', async t => {
+  const h = codexGateway(t, submitted);
+  const failure = new StateCorruptError();
+  let reads = 0;
+  Object.defineProperty(failure, 'message', {
+    get() {
+      reads += 1;
+      if (reads > 1) throw new Error('message read twice');
+      return 'message row is corrupt';
+    }
+  });
+  failFor(h.state, 'markSubmitted', '200', failure);
+  await h.gateway.consumer.handleMessage(h.live('200')).catch(() => {});
+  await pause(20);
+  assert.deepEqual(h.lines.filter(line => /\b200\b/.test(line)), ['dispatch of message 200 ended on a store refusal: message row is corrupt']);
+});
 
 test('a refused claim logs its line even when the read that reports it fails too', async t => {
   const h = codexGateway(t, submitted);

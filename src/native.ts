@@ -2,7 +2,7 @@ export { observeCodexReply, readInitialCursor, waitForReply } from './native/obs
 export { readClaudeSessionIdentity, validateClaudeSessionIdentity, probeUnixSocket, probeClaudeChannel } from './native/claude-identity';
 import { DISPATCH_STATUSES } from './native/contracts';
 import { sleep } from './native/observation';
-import { caughtError } from './discord/recovery-fetch';
+import { caughtError, caughtMessage } from './discord/recovery-fetch';
 import type {
   NativeStateExports,
   NativeProviderName,
@@ -279,9 +279,17 @@ export async function dispatchAndObserve(
 
 // A refused message keeps holding its session, so this line is how an operator learns which message and why.
 function logFinalRefusal(messageId: string, error: unknown, logger: ((line: string) => void) | undefined): boolean {
-  if (!refusedByState(error)) return false;
-  try { logger?.(`dispatch of message ${messageId} ended on a store refusal: ${caughtError(error).message}`); } catch {}
+  if (typeof error !== 'object' || error === null || !refusedWrites.has(error)) return false;
+  try { logger?.(`dispatch of message ${messageId} ended on a store refusal: ${caughtMessage(error)}`); } catch {}
   return true;
+}
+
+// A provider raises the same error classes for its own refusals, so only a write's refusal is marked here.
+const refusedWrites = new WeakSet<object>();
+
+function refusedWrite(error: unknown): unknown {
+  if (typeof error === 'object' && error !== null) refusedWrites.add(error);
+  return error;
 }
 
 type StoreRetryOptions = { signal?: AbortSignal; stopSignal?: AbortSignal };
@@ -298,7 +306,7 @@ export function untilStored<T>(call: () => T, options: StoreRetryOptions): T | P
 }
 
 async function storeAgain<T>(call: () => T, failure: unknown, options: StoreRetryOptions): Promise<T> {
-  if (refusedByState(failure)) throw failure;
+  if (refusedByState(failure)) throw refusedWrite(failure);
   const stopped = AbortSignal.any([options.signal, options.stopSignal].filter(signal => signal !== undefined));
   for (let delay = HANDOFF_INITIAL_DELAY_MS; ; delay = Math.min(delay * 2, HANDOFF_MAX_DELAY_MS)) {
     await sleep(delay, stopped);
@@ -306,7 +314,7 @@ async function storeAgain<T>(call: () => T, failure: unknown, options: StoreRetr
     try {
       return call();
     } catch (error) {
-      if (refusedByState(error)) throw error;
+      if (refusedByState(error)) throw refusedWrite(error);
     }
   }
 }
