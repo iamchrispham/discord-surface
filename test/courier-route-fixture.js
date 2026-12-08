@@ -181,9 +181,10 @@ function preparedInput(f, message) {
   };
 }
 
-function consumerFor(f, { courierCalls = [], parentCalls = [], replies = [], dispatchCourier, observe, courierRoute = f.route } = {}) {
+function consumerFor(f, { courierCalls = [], parentCalls = [], replies = [], dispatchCourier, observe, courierRoute = f.route, observeOptions } = {}) {
   return createSurfaceConsumer({
     state: f.state,
+    observeOptions,
     courierRoute: courierRoute ? { routeId: courierRoute.routeId } : null,
     providers: {
       codex: {

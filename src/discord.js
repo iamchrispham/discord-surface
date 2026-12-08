@@ -398,6 +398,7 @@ class DiscordGateway {
       courierRoute: courierRoute || recoveryOptions.courierRoute || null,
       observeOptions: {
         ...observeOptions,
+        logger: line => this.logger(line),
         stopping: () => this.stopping,
         onNativeUnavailable: (message, error, outcome) => {
           try { onNativeUnavailable?.(message, error, outcome); } catch {}
