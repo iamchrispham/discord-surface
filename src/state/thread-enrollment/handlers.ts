@@ -238,6 +238,31 @@ export function createThreadEnrollmentHandlers({
       return handlers.getThreadEnrollment(state, threadId);
     },
 
+    // Recorded once per binding generation and only ever moved later: never before the parent's latest adoption
+    // boundary nor before the previous generation's marker. The caller holds the transaction.
+    ensureAutoEnrollmentMarker(state, channelId, sinceId) {
+      const checkedChannelId = assertText(channelId, 'channelId', 128);
+      const binding = state.getBinding(checkedChannelId);
+      if (!binding?.active) return null;
+      const markerOf = (generation: number | null) => {
+        const row = state.db.prepare(`SELECT json_extract(detail, '$.markerId') AS marker_id FROM receipts
+          WHERE kind=? AND json_extract(detail, '$.channelId')=?
+            AND (? IS NULL OR CAST(json_extract(detail, '$.generation') AS INTEGER)=?)
+          ORDER BY id DESC LIMIT 1`).get(THREAD_RECEIPT_KINDS.AUTO_ENROLLMENT_MARKER, checkedChannelId, generation, generation);
+        return row?.marker_id == null ? null : String(row.marker_id);
+      };
+      const recorded = markerOf(binding.generation);
+      if (recorded) return recorded;
+      const baseline = state.db.prepare(`SELECT json_extract(detail, '$.lastSeenId') AS last_seen_id FROM receipts
+        WHERE kind='intake-baseline' AND json_extract(detail, '$.channelId')=? ORDER BY id DESC LIMIT 1`).get(checkedChannelId);
+      const candidates = [assertText(sinceId, 'sinceId', 128), markerOf(null), baseline?.last_seen_id == null ? null : String(baseline.last_seen_id)];
+      const markerId = candidates.reduce<string | null>((latest, candidate) =>
+        typeof candidate === 'string' && /^\d+$/.test(candidate) ? maxId(compareDiscordIds, latest, candidate) : latest, null);
+      if (!markerId) return null;
+      state.receipt(null, THREAD_RECEIPT_KINDS.AUTO_ENROLLMENT_MARKER, { channelId: checkedChannelId, generation: binding.generation, markerId });
+      return markerId;
+    },
+
     setThreadBaseline(state, threadId, latestId, expectedBinding = null, expectedEnrollment = undefined) {
       assertText(threadId, 'threadId', 128);
       if (latestId !== null) assertText(latestId, 'latestId', 128);

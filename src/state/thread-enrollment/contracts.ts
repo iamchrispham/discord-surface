@@ -24,7 +24,8 @@ export const THREAD_RECEIPT_KINDS = Object.freeze({
   BOUNDARY: 'thread-boundary',
   CHECKPOINT: 'thread-checkpoint',
   RECONCILED: 'thread-reconcile-requested',
-  DELETED_OUTCOME: 'thread-deleted-outcome'
+  DELETED_OUTCOME: 'thread-deleted-outcome',
+  AUTO_ENROLLMENT_MARKER: 'thread-auto-enrollment-marker'
 } as const);
 
 export type ThreadReceiptKind = typeof THREAD_RECEIPT_KINDS[keyof typeof THREAD_RECEIPT_KINDS];
@@ -134,6 +135,7 @@ export interface ThreadEnrollmentHandlers {
   assertEnrollmentCoverage(state: ThreadEnrollmentState, parentChannelId: string, proof: ThreadEnrollmentCoverageProof): void;
   deactivateThreadEnrollments(state: ThreadEnrollmentState, parentChannelId: string, expectedBinding?: ThreadBinding | null, detail?: ThreadDeactivationDetail): number;
   retireDeletedThread(state: ThreadEnrollmentState, threadId: string): ThreadEnrollment | null;
+  ensureAutoEnrollmentMarker(state: ThreadEnrollmentState, channelId: string, sinceId: string): string | null;
   setThreadBaseline(state: ThreadEnrollmentState, threadId: string, latestId: string | null, expectedBinding?: ThreadBinding | null, expectedEnrollment?: ThreadEnrollment | null): ThreadEnrollment | null;
   markThreadBoundary(
     state: ThreadEnrollmentState,

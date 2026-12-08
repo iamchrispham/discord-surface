@@ -3,7 +3,9 @@ const assert = require('node:assert/strict');
 const { ChannelType } = require('discord.js');
 const { MESSAGE_STATES } = require('../src/state');
 const { THREAD_STATES } = require('../src/state/thread-enrollment');
-const { fixture, NATIVE } = require('./issue-thread-fixture');
+const { fixture, NATIVE, SUCCESSOR } = require('./issue-thread-fixture');
+const { fixture: startupFixture } = require('./helpers/intake-recovery-fixture');
+const { discordIdAt } = require('../src/discord/thread-enrollment');
 
 async function settle(f) {
   await Promise.all([...f.gateway.inFlight]);
@@ -11,8 +13,10 @@ async function settle(f) {
   await f.gateway.consumer.waitForReceipts();
 }
 
-function operatorThread(t, overrides = {}) {
+// The marker stands where an earlier Gateway run recorded it, so the fixture thread 2000 is newer unless a test moves it.
+function operatorThread(t, overrides = {}, marker = '1999') {
   const f = fixture(t);
+  assert.equal(f.state.ensureAutoEnrollmentMarker(f.parent.id, marker), marker);
   Object.assign(f.child, { ownerId: 'operator' }, overrides);
   f.gateway.ready = true;
   return f;
@@ -123,4 +127,51 @@ test('a thread whose enrollment ended is not re-enrolled automatically', async t
   await settle(f);
   assert.equal(f.state.getThreadEnrollment(f.child.id).active, false);
   assert.equal(f.state.getMessage('2002'), null);
+});
+
+test('an operator thread older than the marker is adopted from its triggering message, with no backlog replay', async t => {
+  const f = operatorThread(t, {}, '5000');
+  const trigger = f.message('6001');
+  f.histories.set(f.child.id, [f.message('2001'), f.message('2002'), trigger]);
+  f.gateway.boundMessage(trigger);
+  await answered(f, '6001');
+  assert.equal(f.state.getThreadEnrollment(f.child.id).adoptedThroughId, '6000');
+  assert.equal(f.state.getMessage('2001'), null);
+  assert.equal(f.state.getMessage('2002'), null);
+});
+
+test('a thread created while the Gateway was down after the marker keeps its first messages', async t => {
+  const f = operatorThread(t);
+  const later = f.message('2003');
+  f.histories.set(f.child.id, [f.message('2001'), f.message('2002'), later]);
+  f.gateway.boundMessage(later);
+  await settle(f);
+  for (const id of ['2001', '2002', '2003']) assert.equal(f.state.getMessage(id)?.state, MESSAGE_STATES.REPLIED, id);
+  assert.equal(f.state.getThreadEnrollment(f.child.id).adoptedThroughId, f.child.id);
+});
+
+test('a rebind moves the marker no earlier than the new adoption boundary and never back', async t => {
+  for (const [cutoff, expected] of [['7000', '7000'], ['1500', '1999']]) {
+    const f = operatorThread(t);
+    const parent = f.state.getBinding(f.parent.id);
+    f.state.rebind({ channelId: parent.channelId, guildId: parent.guildId, provider: parent.provider, nativeId: SUCCESSOR, workspace: parent.workspace },
+      { intakeCutoff: cutoff });
+    assert.equal(f.state.getBinding(f.parent.id).generation, parent.generation + 1);
+    assert.equal(f.state.ensureAutoEnrollmentMarker(f.parent.id, '1'), expected, `rebind cutoff ${cutoff}`);
+    assert.equal(f.state.ensureAutoEnrollmentMarker(f.parent.id, '99999999999999999999'), expected);
+  }
+});
+
+test('a starting Gateway records the marker for each active binding from its start', async t => {
+  const f = startupFixture(t);
+  f.enableDelivery();
+  const before = discordIdAt(Date.now());
+  await f.gateway.start(f.secret);
+  const markers = f.state.db.prepare("SELECT detail FROM receipts WHERE kind='thread-auto-enrollment-marker'").all().map(row => JSON.parse(row.detail));
+  const active = f.state.listBindings().filter(binding => binding.active);
+  assert.ok(active.length > 0);
+  for (const binding of active) {
+    const marker = markers.find(row => row.channelId === binding.channelId && row.generation === binding.generation);
+    assert.ok(marker && BigInt(marker.markerId) >= BigInt(before), `marker for ${binding.channelId}`);
+  }
 });

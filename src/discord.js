@@ -16,7 +16,7 @@ const { BindingError, DISPATCH_OUTCOMES, MESSAGE_STATES, READINESS, RECOVERY_LIM
 const { CLAUDE_ENDPOINT_UNAVAILABLE_PREFIX } = require('./ordinary/constants');
 const { conductorMarkerMatches } = require('./topic');
 const { readDirectPostFileSnapshot } = require('./direct-post-file');
-const { assertPublicThread, enrollPublicThread, historyPermission, isAutoEnrollableThread, recoverThread, THREAD_ENROLLMENT_BOUNDARIES } = require('./discord/thread-enrollment');
+const { assertPublicThread, autoEnrollmentCutoff, discordIdAt, enrollPublicThread, historyPermission, isAutoEnrollableThread, recoverThread } = require('./discord/thread-enrollment');
 const {
   caughtError,
   caughtField,
@@ -271,6 +271,7 @@ class DiscordGateway {
     this.receiptControllers = new Set();
     this.inFlight = new Set();
     this.autoEnrollments = new Map();
+    this.autoEnrollmentSince = discordIdAt(Date.now());
     this.stopping = false;
     this.state.setThreadBoundaryObserver?.((previous, updated) => this.noteThreadBoundaryTransition(previous, updated));
     this.stopPromise = null;
@@ -780,12 +781,15 @@ class DiscordGateway {
       return true;
     }
     if (!isAutoEnrollableThread(this.state, thread, this.state.requireConfig().operatorId)) return false;
+    const marker = this.state.ensureAutoEnrollmentMarker(thread.parentId, this.autoEnrollmentSince);
+    const cutoff = marker && autoEnrollmentCutoff(thread.id, marker, message?.id ?? null);
+    if (!cutoff) return false;
     const waiting = message ? [message] : [];
     this.autoEnrollments.set(thread.id, waiting);
     const controller = new AbortController();
     this.controllers.add(controller);
     const catchUp = () => this.catchUpLiveIntake({ channelId: thread.id });
-    const work = enrollPublicThread(this.state, this.client, thread.parentId, thread.id, controller.signal, THREAD_ENROLLMENT_BOUNDARIES.CREATION)
+    const work = enrollPublicThread(this.state, this.client, thread.parentId, thread.id, controller.signal, cutoff)
       .then(() => {
         this.autoEnrollments.delete(thread.id);
         for (const pending of waiting) this.boundMessage(pending);

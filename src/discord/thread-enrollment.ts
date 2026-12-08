@@ -57,12 +57,20 @@ interface ThreadStateOwner {
   retireDeletedThread(id: string): ThreadEnrollment | null;
 }
 
-export const THREAD_ENROLLMENT_BOUNDARIES = Object.freeze({
-  HISTORY: 'history',
-  CREATION: 'creation'
-} as const);
+const DISCORD_EPOCH_MS = 1420070400000n;
 
-export type ThreadEnrollmentBoundary = typeof THREAD_ENROLLMENT_BOUNDARIES[keyof typeof THREAD_ENROLLMENT_BOUNDARIES];
+export function discordIdAt(milliseconds: number): string {
+  return ((BigInt(Math.trunc(milliseconds)) - DISCORD_EPOCH_MS) << 22n).toString();
+}
+
+// A thread id is its creation time. A thread created after the marker is read from its creation, an older one from
+// the message that found it, so an old thread's backlog is never replayed.
+export function autoEnrollmentCutoff(threadId: string, markerId: string, triggerId: string | null): string | null {
+  if (compareIds(threadId, markerId) > 0) return threadId;
+  return typeof triggerId === 'string' && /^\d+$/.test(triggerId) && BigInt(triggerId) > 0n
+    ? (BigInt(triggerId) - 1n).toString()
+    : null;
+}
 
 // A thread that was ever enrolled, retired included, only comes back through the explicit command.
 export function isAutoEnrollableThread(state: Pick<ThreadStateOwner, 'getBinding' | 'getThreadEnrollment'>,
@@ -106,7 +114,7 @@ const isRetryableThreadBoundary = (enrollment: ThreadEnrollment) => isRetryableI
 });
 
 export async function enrollPublicThread(state: ThreadStateOwner, client: ThreadGateway['client'], parentId: string, threadId: string, signal?: AbortSignal,
-  boundary: ThreadEnrollmentBoundary = THREAD_ENROLLMENT_BOUNDARIES.HISTORY) {
+  automaticCutoff: string | null = null) {
   if (signal?.aborted) throw new Error('Thread enrollment stopped');
   const binding = state.getBinding(parentId);
   if (!binding?.active) throw new Error('Thread parent requires an active binding');
@@ -127,10 +135,7 @@ export async function enrollPublicThread(state: ThreadStateOwner, client: Thread
     if (signal?.aborted) throw new Error('Thread enrollment stopped');
     // The child must acquire its OWN permission-qualified history boundary before the
     // enrollment transaction can insert an active binding.
-    // A thread id is its creation time, so the creation boundary keeps every message posted in the thread.
-    adoptionCutoff = boundary === THREAD_ENROLLMENT_BOUNDARIES.CREATION
-      ? threadId
-      : await readAdoptionCutoff(thread, threadId, client.user, signal);
+    adoptionCutoff = automaticCutoff ?? await readAdoptionCutoff(thread, threadId, client.user, signal);
   }
   const enrollment = state.enrollThread(
     { threadId, parentChannelId: parentId, guildId: binding.guildId, adoptionCutoff },

@@ -740,6 +740,10 @@ class SurfaceState {
     });
   }
 
+  ensureAutoEnrollmentMarker(channelId, sinceId) {
+    return this.transaction(() => threadEnrollmentHandlers.ensureAutoEnrollmentMarker(this, channelId, sinceId));
+  }
+
   _hasActiveThreadEnrollments(parentChannelId) {
     return Boolean(this.db.prepare('SELECT 1 FROM thread_enrollments WHERE parent_channel_id=? AND active=1 LIMIT 1').get(parentChannelId));
   }

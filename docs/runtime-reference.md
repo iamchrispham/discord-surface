@@ -24,14 +24,17 @@ enrollment as pending and requests recovery from a Gateway that supports threads
 the enrollment's readiness. A requested wake does not prove recovery or delivery.
 
 A public thread the operator creates under an active bound text channel enrolls automatically,
-with no command. It joins the parent's native session and generation, and its boundary is the
-thread's creation, so the thread's first message is kept whether Discord delivers that message
-before or after the thread-created event. An operator thread the Gateway never enrolled, one
-created before this release included, is enrolled the same way by its next message, so its
-earlier messages are read too, up to the recovery history bound. Threads created by anyone else
-or by a bot, private threads, forum posts, and threads under an unbound or inactive channel are
-not enrolled automatically. A thread that was enrolled before, including one whose enrollment
-ended, comes back only through `thread-enroll`.
+with no command. It joins the parent's native session and generation. The first time a Gateway
+with automatic enrollment runs for a binding, it records a marker for that binding, never older
+than the binding's adoption boundary. A rebind moves the marker no earlier than the new adoption
+boundary. A thread created after the marker, including one created while the Gateway was down,
+is read from its creation, so its first messages are kept whether Discord delivers the first one
+before or after the thread-created event. An operator thread created before the marker that was
+never enrolled is adopted from the message that reaches the Gateway: that message is kept and the
+thread's earlier history is never replayed. Threads created by anyone else or by a bot, private
+threads, forum posts, and threads under an unbound or inactive channel are not enrolled
+automatically. A thread that was enrolled before, including one whose enrollment ended, comes back
+only through `thread-enroll`.
 
 Deleting an enrolled thread retires its enrollment, from Discord's thread-delete event or, when the
 Gateway did not see that event, at the next recovery read or reply lookup that Discord answers
