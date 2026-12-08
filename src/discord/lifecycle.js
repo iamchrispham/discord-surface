@@ -1,6 +1,7 @@
 'use strict';
 
 const { caughtError } = require('./recovery-fetch');
+const { discordIdAt } = require('./thread-enrollment');
 
 function createGatewayLifecycleHandlers({
   readSecret,
@@ -36,8 +37,10 @@ function createGatewayLifecycleHandlers({
       } catch (error) {
         this.logger(`Discord application command registration failed: ${caughtError(error).message}`);
       }
+      this.autoEnrollmentSince = discordIdAt(Date.now());
       for (const binding of this.state.listBindings().filter(binding => binding.active)) {
         this.state.recoverInterruptedOrdinaryHandoffIntake?.(binding.channelId, binding);
+        this.state.ensureAutoEnrollmentMarker(binding.channelId, this.autoEnrollmentSince);
       }
       const recovery = await this.recoverTransport('startup', epoch);
       if (!this.isCurrentLifecycle(epoch)) throw recoveryError(CODEX_VALIDATION_KINDS.STOPPED, 'Discord startup was stopped during recovery');
@@ -166,6 +169,8 @@ function createGatewayLifecycleHandlers({
       await this.consumer.waitForReceipts();
       await acknowledgmentStop;
       this.client.off?.('messageCreate', this.boundMessage);
+      this.client.off?.('threadCreate', this.boundThreadCreate);
+      this.client.off?.('threadDelete', this.boundThreadDelete);
       this.client.off?.('interactionCreate', this.boundInteraction);
       this.client.off?.('shardResume', this.boundResume);
       this.client.off?.('resume', this.boundResume);

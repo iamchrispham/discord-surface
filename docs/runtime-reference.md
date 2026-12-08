@@ -23,6 +23,30 @@ cursor. Repeating an active enrollment preserves that cursor. The command record
 enrollment as pending and requests recovery from a Gateway that supports threads. `status` shows
 the enrollment's readiness. A requested wake does not prove recovery or delivery.
 
+A public thread the operator creates under an active bound text channel enrolls automatically,
+with no command. It joins the parent's native session and generation. The first time a Gateway
+with automatic enrollment runs for a binding, at its start or when the binding turns ready while
+it runs, it records a marker for that binding, never older than the binding's adoption boundary.
+A rebind moves the marker no earlier than the new adoption boundary. A thread created after the
+marker is read from its creation, so its first messages are kept whether Discord delivers the
+first one before or after the thread-created event. A thread created while the Gateway is stopped
+is picked up at the operator's next message there, and its messages since creation are then
+kept. The Gateway does not look for such threads when it starts (issue #625). An operator thread
+created before the marker that was never enrolled is adopted from the message that reaches the
+Gateway: that message is kept and the thread's earlier history is never replayed. If that
+enrollment fails, the messages it held wait for the next message in the thread, whose enrollment
+then starts at the earliest of them. Threads created by anyone else or by a bot, private
+threads, forum posts, and threads under an unbound or inactive channel are not enrolled
+automatically. A thread that was enrolled before, including one whose enrollment ended, comes back
+only through `thread-enroll`.
+
+Deleting an enrolled thread retires its enrollment, from Discord's thread-delete event or, when the
+Gateway did not see that event, at the next recovery read or reply lookup that Discord answers
+with an unknown channel. No later message is routed for that thread. A reply or reaction still
+owed for one of its messages is not retried and never moves to the parent channel. The message
+ends as `reply_failed` with an error naming the deleted thread, and a `thread-deleted-outcome`
+receipt records it. Archiving is not deletion: an archived thread stays enrolled.
+
 Unbinding the parent retires its thread enrollments. After rebinding the parent, explicitly
 enroll the same thread again to establish a fresh adoption boundary. Messages posted while the
 parent was unbound are excluded from the new enrollment.
@@ -31,7 +55,7 @@ The first history read establishes the adoption boundary. Existing backlog is ex
 messages already accepted during recovery retain custody. Restart recovery backfills newer
 messages from that thread's own cursor. An unlocked archived thread can be read without
 unarchiving it. A normal authorized reply can reactivate it through Discord's send operation.
-Locked, missing or inaccessible threads remain unavailable, with no reply fallback to the parent
+Locked or inaccessible threads remain unavailable, with no reply fallback to the parent
 channel. Their failure does not demote a healthy parent binding. After fixing access, explicitly
 retry recovery with `recover --state-dir <directory> --intake-channel-id <thread-id>`. This
 retains the existing cursor and custody, marks the thread pending and requests a Gateway wake.
@@ -39,7 +63,8 @@ It does not declare delivery successful or reset the adoption boundary.
 
 Enroll an existing public thread explicitly. Private threads, forum posts, direct posts, and
 slash interactions are outside this path. Ordinary text instructions in enrolled threads use the
-existing queue and native session.
+existing queue and native session. Only ordinary messages and replies are instructions. Discord
+system messages, such as the thread-created and pin notices, are skipped in every channel.
 
 ## Conductor channels and handoff
 
