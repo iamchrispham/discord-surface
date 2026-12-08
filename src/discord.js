@@ -271,6 +271,7 @@ class DiscordGateway {
     this.receiptControllers = new Set();
     this.inFlight = new Set();
     this.autoEnrollments = new Map();
+    this.autoEnrollmentRetries = new Map();
     this.autoEnrollmentSince = discordIdAt(Date.now());
     this.stopping = false;
     this.state.setThreadBoundaryObserver?.((previous, updated) => this.noteThreadBoundaryTransition(previous, updated));
@@ -773,6 +774,7 @@ class DiscordGateway {
   }
 
   // A message that arrives before its thread's enrollment is recorded is held, then taken in once the route exists.
+  // A failed enrollment keeps its held messages, so the next attempt's boundary starts at the earliest of them.
   autoEnrollThread(thread, message = null) {
     if (this.stopping || !thread) return false;
     const held = this.autoEnrollments.get(thread.id);
@@ -781,10 +783,12 @@ class DiscordGateway {
       return true;
     }
     if (!isAutoEnrollableThread(this.state, thread, this.state.requireConfig().operatorId)) return false;
+    const waiting = [...(this.autoEnrollmentRetries.get(thread.id) || []), ...(message ? [message] : [])];
+    const earliest = waiting.reduce((first, pending) => first === null || compareDiscordIds(pending.id, first) < 0 ? pending.id : first, null);
     const marker = this.state.ensureAutoEnrollmentMarker(thread.parentId, this.autoEnrollmentSince);
-    const cutoff = marker && autoEnrollmentCutoff(thread.id, marker, message?.id ?? null);
+    const cutoff = marker && autoEnrollmentCutoff(thread.id, marker, earliest);
     if (!cutoff) return false;
-    const waiting = message ? [message] : [];
+    this.autoEnrollmentRetries.delete(thread.id);
     this.autoEnrollments.set(thread.id, waiting);
     const controller = new AbortController();
     this.controllers.add(controller);
@@ -794,7 +798,10 @@ class DiscordGateway {
         this.autoEnrollments.delete(thread.id);
         for (const pending of waiting) this.boundMessage(pending);
         return catchUp().catch(error => this.recoveryHandoff.retry(`live intake ${thread.id}`, catchUp, error));
-      }, error => this.logger(`thread enrollment for ${thread.id} failed: ${caughtError(error).message}`))
+      }, error => {
+        if (waiting.length) this.autoEnrollmentRetries.set(thread.id, waiting);
+        this.logger(`thread enrollment for ${thread.id} failed: ${caughtError(error).message}`);
+      })
       .finally(() => {
         this.controllers.delete(controller);
         this.autoEnrollments.delete(thread.id);
@@ -1691,6 +1698,8 @@ class DiscordGateway {
         failure ||= { ready: false, state: 'unavailable' };
         continue;
       }
+      // Recorded when the binding turns ready, so a thread created while the Gateway is later stopped still counts as new.
+      this.state.ensureAutoEnrollmentMarker(binding.channelId, this.autoEnrollmentSince);
       const finalWatermark = this.state.getIntakeWatermark(binding.channelId);
       const finalBinding = this.state.getBinding(binding.channelId);
       const liveCustodyAhead = finalWatermark?.last_seen_id && (!finalWatermark.recovered_through_id || compareDiscordIds(finalWatermark.last_seen_id, finalWatermark.recovered_through_id) > 0);

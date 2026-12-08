@@ -25,13 +25,17 @@ the enrollment's readiness. A requested wake does not prove recovery or delivery
 
 A public thread the operator creates under an active bound text channel enrolls automatically,
 with no command. It joins the parent's native session and generation. The first time a Gateway
-with automatic enrollment runs for a binding, it records a marker for that binding, never older
-than the binding's adoption boundary. A rebind moves the marker no earlier than the new adoption
-boundary. A thread created after the marker, including one created while the Gateway was down,
-is read from its creation, so its first messages are kept whether Discord delivers the first one
-before or after the thread-created event. An operator thread created before the marker that was
-never enrolled is adopted from the message that reaches the Gateway: that message is kept and the
-thread's earlier history is never replayed. Threads created by anyone else or by a bot, private
+with automatic enrollment runs for a binding, at its start or when the binding turns ready while
+it runs, it records a marker for that binding, never older than the binding's adoption boundary.
+A rebind moves the marker no earlier than the new adoption boundary. A thread created after the
+marker is read from its creation, so its first messages are kept whether Discord delivers the
+first one before or after the thread-created event. A thread created while the Gateway is stopped
+is picked up at the operator's next message there, and its messages since creation are then
+kept. The Gateway does not look for such threads when it starts (issue #625). An operator thread
+created before the marker that was never enrolled is adopted from the message that reaches the
+Gateway: that message is kept and the thread's earlier history is never replayed. If that
+enrollment fails, the messages it held wait for the next message in the thread, whose enrollment
+then starts at the earliest of them. Threads created by anyone else or by a bot, private
 threads, forum posts, and threads under an unbound or inactive channel are not enrolled
 automatically. A thread that was enrolled before, including one whose enrollment ended, comes back
 only through `thread-enroll`.

@@ -38,7 +38,7 @@ async function answered(f, id) {
 test('an operator thread created under a bound channel enrolls under the parent session and generation', async t => {
   const f = operatorThread(t);
   const parent = f.state.getBinding(f.parent.id);
-  f.gateway.boundThreadCreate(f.child, true);
+  f.listeners.get('threadCreate')(f.child, true);
   await settle(f);
   const enrollment = f.state.getThreadEnrollment(f.child.id);
   assert.equal(enrollment?.active, true);
@@ -54,7 +54,7 @@ test('an operator thread created under a bound channel enrolls under the parent 
 
 test('the first thread message after the create event is answered in the thread', async t => {
   const f = operatorThread(t);
-  f.gateway.boundThreadCreate(f.child, true);
+  f.listeners.get('threadCreate')(f.child, true);
   await settle(f);
   const first = f.message('2001');
   f.histories.set(f.child.id, [first]);
@@ -69,7 +69,7 @@ test('the first thread message that arrives before the enrollment is recorded is
   f.gateway.boundMessage(first);
   await answered(f, '2001');
   assert.equal(f.state.getThreadEnrollment(f.child.id).adoptedThroughId, f.child.id);
-  f.gateway.boundThreadCreate(f.child, true);
+  f.listeners.get('threadCreate')(f.child, true);
   await settle(f);
   assert.equal(f.dispatched.length, 1);
 });
@@ -77,7 +77,7 @@ test('the first thread message that arrives before the enrollment is recorded is
 test('a first message that Discord history does not show yet is still taken into custody', async t => {
   for (const createFirst of [false, true]) {
     const f = operatorThread(t);
-    if (createFirst) f.gateway.boundThreadCreate(f.child, true);
+    if (createFirst) f.listeners.get('threadCreate')(f.child, true);
     f.gateway.boundMessage(f.message('2001'));
     await settle(f);
     assert.equal(f.state.getMessage('2001')?.deliveryChannelId, f.child.id, `create first: ${createFirst}`);
@@ -86,7 +86,7 @@ test('a first message that Discord history does not show yet is still taken into
 
 test('a thread joined rather than created is not enrolled by the create event', async t => {
   const f = operatorThread(t);
-  f.gateway.boundThreadCreate(f.child, false);
+  f.listeners.get('threadCreate')(f.child, false);
   await settle(f);
   assert.equal(f.state.getThreadEnrollment(f.child.id), null);
 });
@@ -106,7 +106,7 @@ for (const [name, arrange] of NOT_ENROLLED) {
     arrange(f);
     const first = f.message('2001');
     f.histories.set(f.child.id, [first]);
-    f.gateway.boundThreadCreate(f.child, true);
+    f.listeners.get('threadCreate')(f.child, true);
     f.gateway.boundMessage(first);
     await settle(f);
     assert.equal(f.state.getThreadEnrollment(f.child.id), null);
@@ -118,7 +118,7 @@ for (const [name, arrange] of NOT_ENROLLED) {
 
 test('a thread whose enrollment ended is not re-enrolled automatically', async t => {
   const f = operatorThread(t);
-  f.gateway.boundThreadCreate(f.child, true);
+  f.listeners.get('threadCreate')(f.child, true);
   await settle(f);
   f.state.db.prepare('UPDATE thread_enrollments SET active=0 WHERE thread_id=?').run(f.child.id);
   const later = f.message('2002');
@@ -162,8 +162,9 @@ test('a rebind moves the marker no earlier than the new adoption boundary and ne
   }
 });
 
-test('a starting Gateway records the marker for each active binding from its start', async t => {
+test('a starting Gateway records the marker for each active binding from its start, a held one included', async t => {
   const f = startupFixture(t);
+  f.state.markIntakeBoundary('1000', 'gap', 'explicit uncovered history', '101', '102');
   f.enableDelivery();
   const before = discordIdAt(Date.now());
   await f.gateway.start(f.secret);
@@ -174,4 +175,50 @@ test('a starting Gateway records the marker for each active binding from its sta
     const marker = markers.find(row => row.channelId === binding.channelId && row.generation === binding.generation);
     assert.ok(marker && BigInt(marker.markerId) >= BigInt(before), `marker for ${binding.channelId}`);
   }
+});
+
+test('a binding that turned ready in a running Gateway keeps its marker across a stop, so a thread made while stopped keeps its messages', async t => {
+  const f = fixture(t);
+  Object.assign(f.child, { ownerId: 'operator' });
+  f.gateway.ready = true;
+  f.gateway.autoEnrollmentSince = '1500';
+  await f.gateway.recoverTransport('bind wake', f.gateway.lifecycleEpoch, [f.parent.id]);
+  const restartedAt = discordIdAt(Date.now());
+  assert.equal(f.state.ensureAutoEnrollmentMarker(f.parent.id, restartedAt), '1500');
+  f.gateway.autoEnrollmentSince = restartedAt;
+  const later = f.message('2003');
+  f.histories.set(f.child.id, [f.message('2001'), f.message('2002'), later]);
+  f.gateway.boundMessage(later);
+  await settle(f);
+  for (const id of ['2001', '2002', '2003']) assert.equal(f.state.getMessage(id)?.state, MESSAGE_STATES.REPLIED, id);
+});
+
+test('an old thread keeps its held messages across one failed enrollment and adopts from the earliest', async t => {
+  const f = operatorThread(t, {}, '5000');
+  const fetch = f.client.channels.fetch;
+  let failures = 1;
+  f.client.channels.fetch = async id => {
+    if (id === f.child.id && failures-- > 0) throw Object.assign(new Error('Internal Server Error'), { status: 500 });
+    return fetch(id);
+  };
+  const first = f.message('6001');
+  const second = f.message('6002');
+  f.histories.set(f.child.id, [f.message('2001'), first, second]);
+  f.gateway.boundMessage(first);
+  await settle(f);
+  assert.equal(f.state.getThreadEnrollment(f.child.id), null);
+  f.gateway.boundMessage(second);
+  await settle(f);
+  assert.equal(f.state.getThreadEnrollment(f.child.id).adoptedThroughId, '6000');
+  for (const id of ['6001', '6002']) assert.equal(f.state.getMessage(id)?.state, MESSAGE_STATES.REPLIED, id);
+  assert.equal(f.state.getMessage('2001'), null);
+});
+
+test('the Gateway registers its thread create and delete listeners and removes them at stop', async t => {
+  const f = fixture(t);
+  assert.equal(typeof f.listeners.get('threadCreate'), 'function');
+  assert.equal(typeof f.listeners.get('threadDelete'), 'function');
+  await f.gateway.stop();
+  assert.equal(f.listeners.has('threadCreate'), false);
+  assert.equal(f.listeners.has('threadDelete'), false);
 });

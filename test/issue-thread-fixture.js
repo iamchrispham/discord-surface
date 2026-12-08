@@ -38,7 +38,9 @@ function fixture(t, gatewayRecoveryOptions = {}) {
   const parent = makeChannel('1000', ChannelType.GuildText);
   const child = makeChannel('2000', ChannelType.PublicThread);
   channels.set(parent.id, parent); channels.set(child.id, child);
-  const client = { user: { id: 'bot' }, on() {}, off() {}, async destroy() {},
+  const listeners = new Map();
+  const client = { user: { id: 'bot' }, on(name, listener) { listeners.set(name, listener); },
+    off(name, listener) { if (listeners.get(name) === listener) listeners.delete(name); }, async destroy() {},
     channels: { async fetch(id) { fetched.push(id); return channels.get(id) || null; } }
   };
   const gateway = new DiscordGateway({ state, client, providers: { codex: {
@@ -59,7 +61,7 @@ function fixture(t, gatewayRecoveryOptions = {}) {
     state.markThreadBoundary(child.id, THREAD_STATES.READY, 'fixture adoption', null, null, state.getBinding(parent.id));
     gateway.ready = true;
   }
-  return { dir, state, parent, child, channels, client, gateway, histories, sends, reactions, dispatched, fetched, message, ready, makeChannel };
+  return { dir, state, parent, child, channels, client, gateway, histories, sends, reactions, dispatched, fetched, message, ready, makeChannel, listeners };
 }
 
 module.exports = { fixture, NATIVE, SUCCESSOR };

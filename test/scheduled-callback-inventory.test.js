@@ -315,7 +315,7 @@ const LOGGED_CATCHES = {
     'Discord disconnect readiness update failed': 'the reconnect that follows marks every binding recovering itself',
     'Deferred ordinary handoff recovery failed': 'the pending handoff poll requeues its channels from the database',
     'Claude endpoint recovery failed': HANDS_OFF,
-    'thread enrollment for': 'no enrollment was written, and the next message in the thread runs it again from Discord history'
+    'thread enrollment for': 'no enrollment was written, and its held messages wait for the next message in the thread, whose attempt starts at the earliest'
   },
   'src/discord/lifecycle.js': {
     'Discord application command registration failed': 'registers the slash command and holds no custody'

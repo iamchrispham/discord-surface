@@ -42,7 +42,7 @@ function assertLaterMessageNotRouted(f, id) {
 
 test('the live delete event retires an enrolled thread and no later message is routed for it', async t => {
   const f = fixture(t); f.ready();
-  f.gateway.boundThreadDelete(f.child);
+  f.listeners.get('threadDelete')(f.child);
   await settle(f);
   assertRetired(f);
   await assertLaterMessageNotRouted(f, '2100');
@@ -67,7 +67,7 @@ test('a reply and reaction owed when the thread is deleted mid-work end with an 
   f.gateway.boundMessage(f.message('100'));
   await waitFor(() => f.state.getMessage('100')?.state === MESSAGE_STATES.SUBMITTED, 'the session to take the message');
   const sendsBeforeDelete = f.sends.length;
-  try { f.gateway.boundThreadDelete(f.child); } finally { release(); }
+  try { f.listeners.get('threadDelete')(f.child); } finally { release(); }
   await settle(f);
   await f.gateway.deliverAcknowledgment('100');
   await f.gateway.reconcilePending();
