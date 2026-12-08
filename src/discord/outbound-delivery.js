@@ -1,6 +1,7 @@
 'use strict';
 
-const { caughtError, failedDeliveryLookupState } = require('./recovery-fetch');
+const { caughtError, failedDeliveryLookupState, isDeletedChannelError } = require('./recovery-fetch');
+const { manifestFiles } = require('../direct-post-file');
 
 // Fails before any send, so a converted value is not sent; an Error keeps the outcome the reply path gives it.
 async function fetchReplyChannel(client, channelId) {
@@ -22,6 +23,10 @@ function createOutboundDeliveryHandlers({ bindingIdentityMatches, classifyRecove
     if (!bindingIdentityMatches(stored, binding)) return;
     const enrollment = this.state.getThreadEnrollment(stored.deliveryChannelId);
     if (!enrollment) return;
+    if (isDeletedChannelError(error)) {
+      this.retireDeletedThread(stored.deliveryChannelId);
+      return;
+    }
     const { detail } = classifyRecoveryFailure(error);
     const retryableBoundary = isRetryableFetchBoundary(enrollment.state, enrollment.detail);
     if (['gap', 'unavailable'].includes(enrollment.state) && !retryableBoundary) return;
@@ -66,7 +71,7 @@ function createOutboundDeliveryHandlers({ bindingIdentityMatches, classifyRecove
     this.state.assertMessageCurrent(reply.id, 'reply-send');
     const fileManifest = reply.replyPart?.fileManifest || null;
     const files = fileManifest
-      ? [{ attachment: readDirectPostFileSnapshot(fileManifest), name: fileManifest.filename }]
+      ? manifestFiles(fileManifest).map(file => ({ attachment: readDirectPostFileSnapshot({ ...fileManifest, ...file }), name: file.filename }))
       : undefined;
     this.state.assertMessageCurrent(reply.id, 'reply-send');
     try {

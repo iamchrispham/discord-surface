@@ -23,6 +23,30 @@ cursor. Repeating an active enrollment preserves that cursor. The command record
 enrollment as pending and requests recovery from a Gateway that supports threads. `status` shows
 the enrollment's readiness. A requested wake does not prove recovery or delivery.
 
+A public thread the operator creates under an active bound text channel enrolls automatically,
+with no command. It joins the parent's native session and generation. The first time a Gateway
+with automatic enrollment runs for a binding, at its start or when the binding turns ready while
+it runs, it records a marker for that binding, never older than the binding's adoption boundary.
+A rebind moves the marker no earlier than the new adoption boundary. A thread created after the
+marker is read from its creation, so its first messages are kept whether Discord delivers the
+first one before or after the thread-created event. A thread created while the Gateway is stopped
+is picked up at the operator's next message there, and its messages since creation are then
+kept. The Gateway does not look for such threads when it starts (issue #625). An operator thread
+created before the marker that was never enrolled is adopted from the message that reaches the
+Gateway: that message is kept and the thread's earlier history is never replayed. If that
+enrollment fails, the messages it held wait for the next message in the thread, whose enrollment
+then starts at the earliest of them. Threads created by anyone else or by a bot, private
+threads, forum posts, and threads under an unbound or inactive channel are not enrolled
+automatically. A thread that was enrolled before, including one whose enrollment ended, comes back
+only through `thread-enroll`.
+
+Deleting an enrolled thread retires its enrollment, from Discord's thread-delete event or, when the
+Gateway did not see that event, at the next recovery read or reply lookup that Discord answers
+with an unknown channel. No later message is routed for that thread. A reply or reaction still
+owed for one of its messages is not retried and never moves to the parent channel. The message
+ends as `reply_failed` with an error naming the deleted thread, and a `thread-deleted-outcome`
+receipt records it. Archiving is not deletion: an archived thread stays enrolled.
+
 Unbinding the parent retires its thread enrollments. After rebinding the parent, explicitly
 enroll the same thread again to establish a fresh adoption boundary. Messages posted while the
 parent was unbound are excluded from the new enrollment.
@@ -31,7 +55,7 @@ The first history read establishes the adoption boundary. Existing backlog is ex
 messages already accepted during recovery retain custody. Restart recovery backfills newer
 messages from that thread's own cursor. An unlocked archived thread can be read without
 unarchiving it. A normal authorized reply can reactivate it through Discord's send operation.
-Locked, missing or inaccessible threads remain unavailable, with no reply fallback to the parent
+Locked or inaccessible threads remain unavailable, with no reply fallback to the parent
 channel. Their failure does not demote a healthy parent binding. After fixing access, explicitly
 retry recovery with `recover --state-dir <directory> --intake-channel-id <thread-id>`. This
 retains the existing cursor and custody, marks the thread pending and requests a Gateway wake.
@@ -39,7 +63,8 @@ It does not declare delivery successful or reset the adoption boundary.
 
 Enroll an existing public thread explicitly. Private threads, forum posts, direct posts, and
 slash interactions are outside this path. Ordinary text instructions in enrolled threads use the
-existing queue and native session.
+existing queue and native session. Only ordinary messages and replies are instructions. Discord
+system messages, such as the thread-created and pin notices, are skipped in every channel.
 
 ## Conductor channels and handoff
 
@@ -263,8 +288,9 @@ channel server: it declares Claude Code's `claude/channel` capability, and Claud
 from the MCP configuration passed at launch. Its instructions to the session carry the pickup
 acknowledgment rules, followed by a short Discord formatting note: what Discord renders, that
 markdown tables do not render and a short list replaces one, to lead a long answer with the
-decision, finding or ask and keep paths and links for the end, and to send a long document as a
-file attachment. Put the channel server command, with the exact
+decision, finding or ask and keep paths and links for the end, to send a long document as a
+file attachment, and to attach a local file the operator should read with the `reply` tool's
+`files` list rather than paste its path. Put the channel server command, with the exact
 pre-bound UUID and short owner-only socket path, in an MCP configuration file:
 
 ```json
@@ -309,8 +335,10 @@ documentation says stays out of `--help` during the research preview. EOF or tra
 stops the HTTP server, socket, MCP transport, and local state handle.
 
 The channel process forwards events only after checking its exact native UUID, binding endpoint,
-and generation. Its `reply` tool requires the inbound Discord message ID and generation. It
-persists reply custody before acknowledging the MCP tool call. A Claude session without
+and generation. Its `reply` tool requires the inbound Discord message ID and generation, and an
+optional `files` list attaches local files to the same message (see
+[Native reply local files](#native-reply-local-files)). It persists reply custody before
+acknowledging the MCP tool call. A Claude session without
 launch-time channel opt-in is not attached or resumed by this adapter.
 
 To resume a bound Claude session with Channels on a host without the
@@ -1123,13 +1151,16 @@ operator read them.
 
 ### Direct-post local files
 
-The `post`, `ordinary-post`, `ordinary-claude-post` and `claude-post` commands can carry one
-regular local file beside one non-empty caption. Supply `--attachment-file FILE`, `--text-file
-CAPTION_FILE` and an explicit `--dedupe-key`. The file is copied into private state before the
-Discord request, hashed, and sent as the recorded snapshot. Files up to 20 MiB are accepted,
-including empty regular files. Eight file preparations can remain reserved at once. A repeated
-`--attachment-file` is refused before any file is copied, as is any other repeated flag. Send
-each additional file as its own post with its own dedupe key.
+The `post`, `ordinary-post`, `ordinary-claude-post` and `claude-post` commands can carry up to
+ten regular local files beside one non-empty caption, all in one Discord message. Supply
+`--attachment-file FILE` once per file, `--text-file CAPTION_FILE` and an explicit
+`--dedupe-key`. Every file is checked before any is copied: one missing, unreadable, non-regular
+or oversized file refuses the whole post with nothing staged or sent. Each file may be up to 20
+MiB and the files together may be up to 20 MiB, including empty regular files. The files are
+copied into private state before the Discord request, hashed, and sent as the recorded snapshot.
+Only the files named with `--attachment-file` are attached: a path written in the caption is text.
+`--attachment-file` is the only flag these commands accept more than once. One post holds one
+file reservation whatever its file count, and eight can remain reserved at once.
 
 ```sh
 node src/cli.js post \
@@ -1141,9 +1172,10 @@ node src/cli.js post \
 ```
 
 Resume is explicit and uses the same key. It reads the admitted snapshot, so the original
-caption and file can be absent. Omit `--in-reply-to` on resume so the recorded reference is
+caption and files can be absent. Omit `--in-reply-to` on resume so the recorded reference is
 restored. Replacement `--text-file`, `--attachment-file`, or `--in-reply-to` inputs are refused,
-as are binding or destination changes.
+as are binding or destination changes. Repeating a sent post's key, with or without `--resume`,
+returns the stored result and sends nothing.
 
 The direct-post result includes `filePreparationId` for the named cleanup command.
 
@@ -1154,8 +1186,13 @@ node src/cli.js post \
   --resume --dedupe-key FILE_KEY
 ```
 
-An unknown network outcome retains the snapshot and must be reconciled before cleanup. After the
-network outcome is resolved, release a named preparation using its recorded preparation ID:
+A post recorded as sent releases its reservation and deletes its snapshot without another
+command, and so does an unknown outcome later reconciled as sent. An unknown network outcome
+retains the snapshot until it is reconciled. A post that was definitely not sent keeps its
+snapshot for an explicit resume. A reservation that a sent post or a sent reply still holds, for
+example one written before automatic release, is released the next time a file post or file
+reply counts the reservations. To give up a resolved but unsent post, release its preparation
+using its recorded preparation ID:
 
 ```sh
 node src/cli.js post-file-cleanup \
@@ -1163,8 +1200,8 @@ node src/cli.js post-file-cleanup \
   --preparation-id PREPARATION_ID
 ```
 
-Cleanup deletes only the state-owned snapshot and releases its reservation. Native reply uploads
-and signed agent attachment delivery use separate contracts.
+Cleanup deletes only the state-owned snapshot files and releases the reservation. Native reply
+uploads and signed agent attachment delivery use separate contracts.
 
 ### Native reply local files
 
@@ -1181,6 +1218,13 @@ posts. A repeated `--attachment-file` is refused before the reply is recorded. `
 remains the Claude-only compatibility alias. `native-reply` requires an explicit `--provider` of
 `codex` or `claude`.
 
+The Claude channel server's `reply` tool takes an optional `files` list of absolute paths and
+sends them in the same Discord message as its text, through this same custody: up to ten files,
+each up to 20 MiB and up to 20 MiB together, all checked and staged before the reply is recorded,
+with a text that fits one 2,000-character message. One bad file refuses the whole reply and
+nothing is recorded. Only the listed files are attached: a path written in the text is text. A
+second `reply` call for the same message records nothing new.
+
 ```sh
 node src/cli.js native-reply \
   --state-dir "$HOME/.config/discord-surface" \
@@ -1191,8 +1235,9 @@ node src/cli.js native-reply \
 ```
 
 The result includes `filePreparationId` when a file is admitted. The preparation ID is part of
-the durable reply manifest and must be supplied for cleanup. A sent file part may be released
-explicitly with:
+the durable reply manifest. Recording the file part as sent, by the Gateway or by a `reply_sent`
+reconciliation, releases the reservation and deletes the snapshot without another command. The
+named cleanup remains for a release that failed after the send was recorded:
 
 ```sh
 node src/cli.js native-reply-file-cleanup \
@@ -1204,12 +1249,12 @@ node src/cli.js native-reply-file-cleanup \
 Cleanup compares the named preparation with the stored reply-part manifest before deleting
 bytes. It also accepts a dead-owner `PREPARING` reservation so a pre-stage crash can release its
 slot. Live preparations, pending or unknown reply delivery, and unresolved snapshots retain
-custody. Sending a reply never deletes the snapshot automatically.
+custody.
 
 After a delivery failure, inspect the Discord outcome and use the existing explicit
 reconciliation command. `--resolution reply_not_sent` returns the reply to retryable custody and
 a later Gateway attempt reads the same staged snapshot. `reply_sent` records the observed
-Discord message so the exact preparation can then be cleaned up. A missing or corrupt staged
+Discord message and releases the exact preparation. A missing or corrupt staged
 snapshot cannot be repaired or abandoned through a supported command before a sent outcome is
 established. A `reply_not_sent` retry reports the known local snapshot failure and keeps custody
 for operator recovery. After exact sent-part and manifest proof, cleanup is idempotent even when

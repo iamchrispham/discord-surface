@@ -5,6 +5,7 @@ const { resolveAgentAddress, resolveDedupeKey, resolveDirectBinding, runDirectPo
 const { issueAgentAddress } = require('../agent-message');
 const { readSecret } = require('../discord');
 const { resolveInvocationIdentity } = require('../ordinary-codex');
+const { openRegularFile } = require('../direct-post-file');
 
 function createDirectPostCommands({ required, openState, print, resolveCurrentClaudeCaller }) {
 async function agentSend(args, dependencies = {}) {
@@ -22,7 +23,7 @@ async function agentSend(args, dependencies = {}) {
   if (targetPath !== null) {
     const stat = fs.statSync(targetPath);
     if (!stat.isFile()) throw new Error('agent target file must be a regular file');
-    const fd = fs.openSync(targetPath, 'r');
+    const fd = openRegularFile(targetPath, 'agent target file');
     const chunks = [];
     let bytesRead = 0;
     try {
@@ -105,7 +106,9 @@ async function directPost(args, provider = null, ordinary = false, dependencies 
       provider,
       agentThreadId: dependencies.agentThreadId ?? null,
       textFile: Object.hasOwn(args, 'text-file') ? required(args, 'text-file') : undefined,
-      attachmentFile: Object.hasOwn(args, 'attachment-file') ? required(args, 'attachment-file') : undefined,
+      attachmentFile: Object.hasOwn(args, 'attachment-file')
+        ? [].concat(args['attachment-file']).map(file => required({ 'attachment-file': file }, 'attachment-file'))
+        : undefined,
       resume,
       stateDir: paths.stateDir,
       agentTarget: dependencies.agentTarget ?? null,

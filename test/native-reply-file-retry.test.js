@@ -181,7 +181,9 @@ test('terminal native file retry validates its immutable request identity', asyn
         () => f.state.prepareNativeReplyFile(input),
         /identity conflicts with its admitted custody/
       );
-      assert.deepEqual(f.state.nativeReplyFilePreparation(id), manifest);
+      const latest = f.state.nativeReplyFilePreparation(id);
+      assert.equal(latest.preparationId, manifest.preparationId);
+      assert.equal(latest.phase, terminalState === MESSAGE_STATES.REPLIED ? 'released' : 'admitted');
       assert.deepEqual(f.state.listReplyParts(id), originalParts);
       assert.equal(f.state.activeFilePreparationCount(), originalCapacity);
       assert.equal(f.state.getMessage(id).state, terminalState);

@@ -98,6 +98,14 @@ const COMMAND_FLAGS = Object.freeze({
   'courier-input': ['courier-route-id', 'message-id', 'attempt-id', 'native-id']
 });
 
+// The only flags that may repeat, per command; every other repeat is refused at parse time.
+const REPEATABLE_FLAGS = Object.freeze({
+  post: ['attachment-file'],
+  'ordinary-post': ['attachment-file'],
+  'ordinary-claude-post': ['attachment-file'],
+  'claude-post': ['attachment-file']
+});
+
 // Subcommand-scoped policies. A subcommand that is not listed falls back to the
 // command entry, so an added subcommand must opt in with its own vocabulary.
 const SUBCOMMAND_FLAGS = Object.freeze({
@@ -220,4 +228,4 @@ function validateFlags({ command, subcommand, args } = {}) {
   throw Object.assign(new Error(message), { command });
 }
 
-module.exports = { allowedFlags, COMMAND_FLAGS, COMMON_FLAGS, levenshtein, recoverMode, suggestionFor, validateFlags };
+module.exports = { allowedFlags, COMMAND_FLAGS, COMMON_FLAGS, levenshtein, recoverMode, REPEATABLE_FLAGS, suggestionFor, validateFlags };

@@ -321,7 +321,7 @@ export function createDirectPostHandlers(dependencies: DirectPostDependencies): 
       assertText(requestId, 'requestId', 256);
       assertText(attemptId, 'attemptId', 128);
       if (!isDirectPostOutcome(outcome)) throw new BindingError('invalid direct post outcome');
-      return state.transaction(() => {
+      const recorded = state.transaction(() => {
         const rows = state.directPostRows(requestId);
         const attempt = rows.find(row => row.kind === DIRECT_POST_ATTEMPT && row.detail.attemptId === attemptId);
         if (!attempt) throw new BindingError('direct post attempt is unknown');
@@ -332,6 +332,8 @@ export function createDirectPostHandlers(dependencies: DirectPostDependencies): 
         state.receipt(null, DIRECT_POST_OUTCOME, next);
         return next;
       });
+      if (recorded.outcome === 'sent' && recorded.fileManifest) state.releaseSentFilePreparations?.();
+      return recorded;
     },
 
     reconcileDirectPostOutcome(state, requestId, attemptId, resolution, evidence = {}) {
@@ -347,7 +349,7 @@ export function createDirectPostHandlers(dependencies: DirectPostDependencies): 
         evidence.evidence, evidence.messageId, evidence.nonce]
         .find(value => typeof value === 'string' && value.trim().length > 0);
       if (!evidenceText) throw new BindingError('direct post reconciliation evidence is required');
-      return state.transaction(() => {
+      const reconciled = state.transaction(() => {
         const rows = state.directPostRows(requestId);
         const attempt = rows.find(row => row.kind === DIRECT_POST_ATTEMPT && row.detail.attemptId === attemptId);
         if (!attempt) throw new BindingError('direct post attempt is unknown');
@@ -387,6 +389,8 @@ export function createDirectPostHandlers(dependencies: DirectPostDependencies): 
         });
         return next;
       });
+      if (resolution === 'sent' && (reconciled as DirectPostReceiptDetail).fileManifest) state.releaseSentFilePreparations?.();
+      return reconciled;
     },
 
     directPostOutcomeMatches(state, event, key, value) {

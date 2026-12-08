@@ -3,6 +3,7 @@ import { CODEX_VALIDATION_KINDS } from '../native-transcript';
 import {
   classifyRecoveryFailure,
   failedThreadLookupState,
+  isDeletedChannelError,
   isPreAdoptionRetryableThread,
   isRetryableIntakeBoundary,
   recoveryFetch,
@@ -27,6 +28,7 @@ export interface ThreadChannel {
   parentId?: string | null;
   type?: number;
   locked?: boolean;
+  ownerId?: string | null;
   isThread?: () => boolean;
   permissionsFor?: (user: unknown) => { has: (permission: bigint) => boolean } | null;
   messages?: { fetch: (options: unknown, cacheOptions?: unknown) => Promise<unknown> };
@@ -52,6 +54,31 @@ interface ThreadStateOwner {
   markThreadBoundary(id: string, state: ThreadState, detail: string, from: string | null, to: string | null, binding: ThreadBinding, coverageId?: string | null, lastSeenBaselineId?: string | null, expectedEnrollment?: ThreadEnrollment | null): ThreadEnrollment | null;
   checkpointThread(id: string, coverage: string, binding: ThreadBinding, expectedEnrollment?: ThreadEnrollment | null): ThreadEnrollment | null;
   hasIntakeEvidence(id: string): boolean;
+  retireDeletedThread(id: string): ThreadEnrollment | null;
+}
+
+const DISCORD_EPOCH_MS = 1420070400000n;
+
+export function discordIdAt(milliseconds: number): string {
+  return ((BigInt(Math.trunc(milliseconds)) - DISCORD_EPOCH_MS) << 22n).toString();
+}
+
+// A thread id is its creation time. A thread created after the marker is read from its creation, an older one from
+// the message that found it, so an old thread's backlog is never replayed.
+export function autoEnrollmentCutoff(threadId: string, markerId: string, triggerId: string | null): string | null {
+  if (compareIds(threadId, markerId) > 0) return threadId;
+  return typeof triggerId === 'string' && /^\d+$/.test(triggerId) && BigInt(triggerId) > 0n
+    ? (BigInt(triggerId) - 1n).toString()
+    : null;
+}
+
+// A thread that was ever enrolled, retired included, only comes back through the explicit command.
+export function isAutoEnrollableThread(state: Pick<ThreadStateOwner, 'getBinding' | 'getThreadEnrollment'>,
+  thread: ThreadChannel | null | undefined, operatorId: string): thread is ThreadChannel & { parentId: string } {
+  const { ChannelType } = discord();
+  return Boolean(thread && typeof thread.id === 'string' && thread.type === ChannelType.PublicThread &&
+    typeof operatorId === 'string' && thread.ownerId === operatorId && typeof thread.parentId === 'string' &&
+    state.getBinding(thread.parentId)?.active && !state.getThreadEnrollment(thread.id));
 }
 
 interface HistoryMessage { id: string; [key: string]: unknown }
@@ -86,7 +113,8 @@ const isRetryableThreadBoundary = (enrollment: ThreadEnrollment) => isRetryableI
   recovered_through_id: enrollment.recoveredThroughId
 });
 
-export async function enrollPublicThread(state: ThreadStateOwner, client: ThreadGateway['client'], parentId: string, threadId: string, signal?: AbortSignal) {
+export async function enrollPublicThread(state: ThreadStateOwner, client: ThreadGateway['client'], parentId: string, threadId: string, signal?: AbortSignal,
+  automaticCutoff: string | null = null) {
   if (signal?.aborted) throw new Error('Thread enrollment stopped');
   const binding = state.getBinding(parentId);
   if (!binding?.active) throw new Error('Thread parent requires an active binding');
@@ -107,7 +135,7 @@ export async function enrollPublicThread(state: ThreadStateOwner, client: Thread
     if (signal?.aborted) throw new Error('Thread enrollment stopped');
     // The child must acquire its OWN permission-qualified history boundary before the
     // enrollment transaction can insert an active binding.
-    adoptionCutoff = await readAdoptionCutoff(thread, threadId, client.user, signal);
+    adoptionCutoff = automaticCutoff ?? await readAdoptionCutoff(thread, threadId, client.user, signal);
   }
   const enrollment = state.enrollThread(
     { threadId, parentChannelId: parentId, guildId: binding.guildId, adoptionCutoff },
@@ -311,6 +339,10 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
     return readyBoundary?.state === THREAD_STATES.READY;
   } catch (error) {
     if (!current()) return false;
+    if (isDeletedChannelError(error)) {
+      gateway.state.retireDeletedThread(enrollment.threadId);
+      return false;
+    }
     if (!checkpointOnly) {
       const kind = recoveryKind(error);
       const deadlineReached = kind === CODEX_VALIDATION_KINDS.DEADLINE;

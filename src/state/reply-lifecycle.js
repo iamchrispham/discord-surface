@@ -1,3 +1,7 @@
+const { THREAD_RECEIPT_KINDS } = require('./thread-enrollment');
+// Loaded at call time: the acknowledgment constants module requires the state module.
+const acknowledgmentConstants = () => require('../../dist/acknowledgment/constants');
+
 // A send failure can be any caught value, and reading or printing a revoked Proxy or a throwing getter throws.
 function replyFailureText(error) {
   try {
@@ -58,7 +62,8 @@ function createReplyLifecycleHandlers({ assertProvider, assertText, assertUuid, 
             admittedFile.preparationId !== fileManifest.preparationId || admittedFile.stagedPath !== fileManifest.stagedPath ||
             admittedFile.filename !== fileManifest.filename || admittedFile.size !== fileManifest.size ||
             admittedFile.sha256 !== fileManifest.sha256 || admittedFile.caption !== fileManifest.caption ||
-            admittedFile.captionHash !== fileManifest.captionHash || admittedFile.caption !== text) {
+            admittedFile.captionHash !== fileManifest.captionHash || admittedFile.caption !== text ||
+            JSON.stringify(admittedFile.files) !== JSON.stringify(fileManifest.files)) {
             throw new BindingError('native reply file preparation is not admitted for this reply');
           }
         }
@@ -122,6 +127,7 @@ function createReplyLifecycleHandlers({ assertProvider, assertText, assertUuid, 
 
     markReplyPartSent(messageId, partIndex, replyMessageId) {
     assertText(replyMessageId, 'replyMessageId', 128);
+    let fileSent = false;
     const result = this.transaction(() => {
       const message = this.getMessage(messageId);
       if (!message) throw new BindingError('message is unknown');
@@ -131,6 +137,7 @@ function createReplyLifecycleHandlers({ assertProvider, assertText, assertUuid, 
       if (!part) throw new BindingError('reply part is unknown');
       if (part.state === 'sent') return message;
       this.db.prepare("UPDATE reply_parts SET state='sent', message_id=?, error=NULL, updated_at=? WHERE discord_id=? AND part_index=?").run(replyMessageId, now(), messageId, partIndex);
+      fileSent = Boolean(part.file_manifest);
       const remaining = this.db.prepare("SELECT COUNT(*) AS count FROM reply_parts WHERE discord_id=? AND state<>'sent'").get(messageId).count;
       if (Number(remaining) === 0) {
         this.db.prepare('UPDATE messages SET state=?, reply_message_id=?, error=NULL, updated_at=? WHERE discord_id=? AND state=?')
@@ -142,6 +149,7 @@ function createReplyLifecycleHandlers({ assertProvider, assertText, assertUuid, 
       }
       return this.getMessage(messageId);
     });
+    if (fileSent) this.releaseSentFilePreparations?.();
     return result;
   },
 
@@ -193,8 +201,34 @@ function createReplyLifecycleHandlers({ assertProvider, assertText, assertUuid, 
     });
   },
 
+    // Runs inside the retirement transaction: a deleted thread has nowhere to take a reply or a reaction, and the parent is never a fallback.
+    settleDeletedThreadMessages({ threadId, parentChannelId }) {
+    const { ACK, ACK_OUTCOMES } = acknowledgmentConstants();
+    const text = `Discord thread ${threadId} was deleted`;
+    const owed = [MESSAGE_STATES.ACCEPTED, MESSAGE_STATES.DISPATCHING, MESSAGE_STATES.UNCERTAIN, MESSAGE_STATES.SUBMITTED,
+      MESSAGE_STATES.REPLY_READY, MESSAGE_STATES.REPLYING, MESSAGE_STATES.REPLY_UNKNOWN];
+    const rows = this.db.prepare(`SELECT discord_id, state FROM messages
+      WHERE delivery_channel_id=? AND channel_id=? AND state IN (${owed.map(() => '?').join(', ')})`).all(threadId, parentChannelId, ...owed);
+    for (const row of rows) {
+      this.db.prepare("UPDATE reply_parts SET state='failed', error=?, updated_at=? WHERE discord_id=? AND state<>'sent'").run(text, now(), row.discord_id);
+      this.db.prepare('UPDATE messages SET state=?, error=?, updated_at=? WHERE discord_id=?').run(MESSAGE_STATES.REPLY_FAILED, text, now(), row.discord_id);
+      this.receipt(row.discord_id, THREAD_RECEIPT_KINDS.DELETED_OUTCOME, { threadId, parentChannelId, previousState: row.state });
+    }
+    const pendingReactions = this.db.prepare(`SELECT DISTINCT received.discord_id FROM receipts AS received
+      JOIN messages ON messages.discord_id=received.discord_id
+      WHERE received.kind=? AND messages.delivery_channel_id=? AND messages.channel_id=?
+        AND NOT EXISTS (SELECT 1 FROM receipts AS done WHERE done.discord_id=received.discord_id AND done.kind=?
+          AND COALESCE(json_extract(done.detail, '$.outcome'), '')<>?)`)
+      .all(NATIVE_ACK_RECEIPT, threadId, parentChannelId, ACK.OUTCOME, ACK_OUTCOMES.UNKNOWN);
+    for (const row of pendingReactions) {
+      this.receipt(row.discord_id, ACK.OUTCOME, { outcome: ACK_OUTCOMES.STALE, deletedThreadId: threadId });
+    }
+    return rows.length;
+  },
+
     reconcileReplyDelivery(messageId, resolution, { partIndex = null, replyMessageId = null } = {}) {
     if (!['sent', 'not_sent'].includes(resolution)) throw new BindingError('reply resolution must be sent or not_sent');
+    let fileSent = false;
     const result = this.transaction(() => {
       const message = this.getMessage(messageId);
       if (!message || ![MESSAGE_STATES.REPLY_FAILED, MESSAGE_STATES.REPLY_UNKNOWN].includes(message.state)) {
@@ -214,6 +248,7 @@ function createReplyLifecycleHandlers({ assertProvider, assertText, assertUuid, 
       if (!part || !['sending', 'failed', 'unknown'].includes(part.state)) throw new BindingError('reply part does not need sent reconciliation');
       this.db.prepare("UPDATE reply_parts SET state='sent', message_id=?, error=NULL, updated_at=? WHERE discord_id=? AND part_index=?")
         .run(replyMessageId, now(), messageId, partIndex);
+      fileSent = Boolean(part.file_manifest);
       const remaining = this.db.prepare("SELECT COUNT(*) AS count FROM reply_parts WHERE discord_id=? AND state<>'sent'").get(messageId).count;
       if (Number(remaining) === 0) {
         this.db.prepare('UPDATE messages SET state=?, reply_message_id=?, error=NULL, updated_at=? WHERE discord_id=?')
@@ -226,6 +261,7 @@ function createReplyLifecycleHandlers({ assertProvider, assertText, assertUuid, 
       }
       return this.getMessage(messageId);
     });
+    if (fileSent) this.releaseSentFilePreparations?.();
     return result;
   }
   };

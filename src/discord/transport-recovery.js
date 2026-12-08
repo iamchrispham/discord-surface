@@ -144,6 +144,7 @@ function createTransportRecoveryHandlers({ READINESS, THREAD_STATES, RECOVERY_PO
         this.recoveryController = null;
         this.releaseRecoveredAttachmentIntake();
         this.scheduleHeldLiveCheckpoints();
+        this.recordReadyBindingMarkers();
       };
       activeRecovery.then(cleanup, cleanup).catch(() => {});
       return activeRecovery;

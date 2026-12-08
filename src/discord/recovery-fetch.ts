@@ -114,6 +114,12 @@ export function classifyRecoveryFailure(error: unknown, read: CaughtRead = caugh
   };
 }
 
+const DISCORD_UNKNOWN_CHANNEL = 10003;
+
+export function isDeletedChannelError(error: unknown, read: CaughtRead = caughtReader(error)): boolean {
+  return read('code') === DISCORD_UNKNOWN_CHANNEL;
+}
+
 export function isRetryableFetchBoundary(state: string, detail: unknown): boolean {
   return state === 'unavailable' && typeof detail === 'string' && (
     isRetryableHttp503Boundary(state, detail) ||

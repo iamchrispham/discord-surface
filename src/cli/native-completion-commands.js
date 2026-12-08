@@ -4,6 +4,7 @@ const { PROVIDERS } = require('../state');
 const { resolveInvocationIdentity } = require('../ordinary-codex');
 const { validateCodexSessionIdentityAsync } = require('../native');
 const { GATEWAY_CAPABILITIES } = require('../ordinary-bind/constants');
+const { openRegularFile } = require('../direct-post-file');
 
 function createNativeCompletionCommands({ required, openState, pathsFor, print, resolveCurrentClaudeCaller, gatewayProcessStatus, requestGatewayRecovery }) {
   function nativeReply(args, compatibilityProvider = null) {
@@ -18,7 +19,9 @@ function createNativeCompletionCommands({ required, openState, pathsFor, print, 
       if (!stat.isFile()) throw new Error('text file must be a regular file');
       const messageId = required(args, 'message-id');
       const nativeId = required(args, 'native-id');
-      const text = fs.readFileSync(textFile, 'utf8');
+      const fd = openRegularFile(textFile, 'text file');
+      let text;
+      try { text = fs.readFileSync(fd, 'utf8'); } finally { fs.closeSync(fd); }
       const fileManifest = Object.hasOwn(args, 'attachment-file')
         ? state.prepareNativeReplyFile({ provider, messageId, nativeId, generation, stateDir: pathsFor(args).stateDir,
           sourcePath: path.resolve(required(args, 'attachment-file')), caption: text })

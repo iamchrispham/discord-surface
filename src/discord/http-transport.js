@@ -28,15 +28,16 @@ async function readRetryAfter(response) {
 }
 
 async function sendDiscordMessage({ token, channelId, content, nonce, signal, timeoutMs = RECOVERY_LIMITS.timeoutMs,
-  fetchImpl = globalThis.fetch, messageReference = null, allowedMentions = { parse: [] }, agentAttachment = null, fileAttachment = null, components = null }) {
+  fetchImpl = globalThis.fetch, messageReference = null, allowedMentions = { parse: [] }, agentAttachment = null, fileAttachments = null, components = null }) {
   if (typeof fetchImpl !== 'function') throw Object.assign(new Error('Discord message fetch is unavailable'), { outcome: 'not_sent' });
   if (signal?.aborted) throw Object.assign(new Error('Discord message send stopped before request'), { outcome: 'not_sent' });
   if (agentAttachment !== null && (!Buffer.isBuffer(agentAttachment) || agentAttachment.length === 0 || agentAttachment.length > AGENT_ATTACHMENT_MAX_BYTES)) {
     throw Object.assign(new Error('agent attachment is outside the bounded wire limit'), { outcome: 'not_sent' });
   }
-  if (agentAttachment !== null && fileAttachment !== null) throw Object.assign(new Error('Discord message cannot carry both attachment kinds'), { outcome: 'not_sent' });
-  if (fileAttachment !== null && (!fileAttachment || !Buffer.isBuffer(fileAttachment.bytes) || fileAttachment.bytes.length > DIRECT_POST_FILE_LIMITS.maxBytes ||
-      typeof fileAttachment.filename !== 'string' || !fileAttachment.filename || path.basename(fileAttachment.filename) !== fileAttachment.filename || fileAttachment.filename.length > 255)) {
+  if (agentAttachment !== null && fileAttachments !== null) throw Object.assign(new Error('Discord message cannot carry both attachment kinds'), { outcome: 'not_sent' });
+  if (fileAttachments !== null && (!Array.isArray(fileAttachments) || fileAttachments.length === 0 || fileAttachments.length > DIRECT_POST_FILE_LIMITS.maxFiles ||
+      fileAttachments.some(file => !file || !Buffer.isBuffer(file.bytes) || file.bytes.length > DIRECT_POST_FILE_LIMITS.maxBytes ||
+        typeof file.filename !== 'string' || !file.filename || path.basename(file.filename) !== file.filename || file.filename.length > 255))) {
     throw Object.assign(new Error('file attachment is outside the bounded wire limit'), { outcome: 'not_sent' });
   }
   const controller = new AbortController();
@@ -61,7 +62,7 @@ async function sendDiscordMessage({ token, channelId, content, nonce, signal, ti
         },
         signal: controller.signal
       };
-      if (agentAttachment === null && fileAttachment === null) {
+      if (agentAttachment === null && fileAttachments === null) {
         request.headers['Content-Type'] = 'application/json';
         request.body = JSON.stringify(payload);
       } else {
@@ -70,10 +71,10 @@ async function sendDiscordMessage({ token, channelId, content, nonce, signal, ti
         }
         const form = new FormData();
         form.append('payload_json', JSON.stringify(payload));
-        const bytes = agentAttachment === null ? fileAttachment.bytes : agentAttachment;
-        const filename = agentAttachment === null ? fileAttachment.filename : AGENT_ATTACHMENT_FILENAME;
-        const contentType = agentAttachment === null ? DIRECT_POST_FILE_LIMITS.contentType : AGENT_ATTACHMENT_CONTENT_TYPE;
-        form.append('files[0]', new Blob([bytes], { type: contentType }), filename);
+        const files = agentAttachment === null
+          ? fileAttachments.map(file => ({ ...file, contentType: DIRECT_POST_FILE_LIMITS.contentType }))
+          : [{ bytes: agentAttachment, filename: AGENT_ATTACHMENT_FILENAME, contentType: AGENT_ATTACHMENT_CONTENT_TYPE }];
+        files.forEach((file, index) => form.append(`files[${index}]`, new Blob([file.bytes], { type: file.contentType }), file.filename));
         request.body = form;
       }
       response = await fetchImpl(`https://discord.com/api/v10/channels/${encodeURIComponent(channelId)}/messages`, request);

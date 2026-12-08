@@ -17,8 +17,8 @@ const { allowedFlags, COMMON_FLAGS } = require('../src/cli/flag-policy');
 const CLI = path.join(__dirname, '..', 'src', 'cli.js');
 const REPEATED = /--attachment-file was given more than once/;
 
-function frames(dir) {
-  return ['A', 'B', 'C', 'D'].map(name => {
+function frames(dir, names = ['A', 'B', 'C', 'D']) {
+  return names.map(name => {
     const file = path.join(dir, `${name}.png`);
     fs.writeFileSync(file, Buffer.from(`frame ${name}`));
     return file;
@@ -31,16 +31,16 @@ test('parseArgs keeps single flags and refuses any repeated flag by name', () =>
     subcommand: undefined,
     args: { 'text-file': 'a.txt', 'attachment-file': 'x=y.png', resume: true }
   });
-  assert.throws(() => parseArgs(['post', '--attachment-file', 'a', '--attachment-file', 'b']), REPEATED);
-  assert.throws(() => parseArgs(['post', '--attachment-file=a', '--attachment-file', 'b']), REPEATED);
+  assert.deepEqual(parseArgs(['post', '--attachment-file=a', '--attachment-file', 'b']).args['attachment-file'], ['a', 'b']);
+  assert.throws(() => parseArgs(['native-reply', '--attachment-file', 'a', '--attachment-file', 'b']), REPEATED);
   assert.throws(() => parseArgs(['post', '--resume', '--resume']), /--resume was given more than once/);
   assert.throws(() => parseArgs(['start', '--state-dir', 'a', '--db', 'b', '--state-dir', 'c']), /--state-dir was given more than once/);
 });
 
-test('claude-post refuses several attachment files before custody or network', async t => {
+test('claude-post refuses more than ten attachment files before custody or network', async t => {
   const f = fixture(t, 'claude');
   const caption = path.join(f.dir, 'caption.txt');
-  fs.writeFileSync(caption, 'four frames');
+  fs.writeFileSync(caption, 'eleven frames');
   const calls = [];
   const originalFetch = globalThis.fetch;
   const originalArgv = process.argv;
@@ -49,9 +49,10 @@ test('claude-post refuses several attachment files before custody or network', a
     return { ok: true, status: 200, body: { cancel() {} }, json: async () => ({ id: `file-${calls.length}` }) };
   };
   process.argv = ['node', 'src/cli.js', 'claude-post', '--state-dir', f.dir, '--native-id', f.nativeId, '--generation', '1',
-    '--text-file', caption, '--dedupe-key', 'four-frames', ...frames(f.dir).flatMap(file => ['--attachment-file', file])];
+    '--text-file', caption, '--dedupe-key', 'eleven-frames',
+    ...frames(f.dir, 'ABCDEFGHIJK'.split('')).flatMap(file => ['--attachment-file', file])];
   try {
-    await assert.rejects(main(), REPEATED);
+    await assert.rejects(main(), /at most 10 files/);
   } finally {
     globalThis.fetch = originalFetch;
     process.argv = originalArgv;

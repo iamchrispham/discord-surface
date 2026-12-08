@@ -74,9 +74,9 @@ const { AGENT_PRESENTATIONS, agentMessagePreview } = require('../src/agent-prese
   AGENT_PRESENTATIONS: Readonly<{ LEGACY: 'legacy'; ATTACHMENT: 'attachment-v1' }>;
   agentMessagePreview: (packet: AgentMessage) => string;
 };
-const { DirectPostFileSnapshotError, readDirectPostFileSnapshot } = require('../src/direct-post-file') as {
+const { DirectPostFileSnapshotError, readDirectPostFileSnapshots } = require('../src/direct-post-file') as {
   DirectPostFileSnapshotError: new (message: string, options?: { cause?: unknown }) => Error;
-  readDirectPostFileSnapshot: (manifest: DirectPostFileManifest) => Buffer;
+  readDirectPostFileSnapshots: (manifest: DirectPostFileManifest) => { bytes: Buffer; filename: string }[];
 };
 const path = require('node:path') as typeof import('node:path');
 const {
@@ -101,7 +101,7 @@ const { sendDiscordMessage } = require('../src/discord') as {
       fail_if_not_exists: boolean;
     } | null;
     agentAttachment?: Buffer | null;
-    fileAttachment?: { bytes: Buffer; filename: string } | null;
+    fileAttachments?: { bytes: Buffer; filename: string }[] | null;
     allowedMentions?: AllowedMentions;
   }) => Promise<DiscordMessage>;
 };
@@ -509,7 +509,7 @@ async function runDirectPost(input: DirectPostInput): Promise<DirectPostResult> 
         agentAttachment: isAgentMessage && agentPresentation === AGENT_PRESENTATIONS.ATTACHMENT
           ? Buffer.from(source.parts[partIndex], 'utf8')
           : null,
-        fileAttachment: source.fileManifest ? { bytes: readDirectPostFileSnapshot(source.fileManifest), filename: source.fileManifest.filename } : null,
+        fileAttachments: source.fileManifest ? readDirectPostFileSnapshots(source.fileManifest) : null,
         nonce: claim.nonce,
         messageReference: effectiveReplyTarget === null ? null : { message_id: effectiveReplyTarget, channel_id: binding.channelId, fail_if_not_exists: true },
         allowedMentions: partIndex === 0 ? mention?.allowedMentions : undefined,

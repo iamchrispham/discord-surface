@@ -25,6 +25,7 @@ const ADOPTING_OWNERS = new Map([
 ]);
 const EXCLUDED_OWNERS = new Map([
   ['state/direct-post/file-preparation.ts\u0000releaseDirectPostFilePreparation', 2],
+  ['state/native-reply-file.ts\u0000directPostWasSent', 1],
   ['state/direct-post.ts\u0000recordDirectPostOutcome', 1],
   ['state/direct-post.ts\u0000reconcileDirectPostOutcome', 1],
   ['state/direct-post/recovery.ts\u0000recoverDirectPostReceiptsInternal', 1],
@@ -119,7 +120,7 @@ test('reader inventory classifies exactly the adopted, excluded and facade owner
   const readers = enumerateReaders(SRC_ROOT);
   const direct = readers.filter(reader => reader.callee === 'directPostRows');
   const facadeCalls = readers.filter(reader => reader.callee === 'queryDirectPostRows');
-  assert.equal(direct.length, 11, 'directPostRows call expression count');
+  assert.equal(direct.length, 12, 'directPostRows call expression count');
   assert.equal(facadeCalls.length, 1, 'queryDirectPostRows facade call count');
   const { adopting, excluded, facade } = classifyReaders(readers);
   assert.deepEqual(adopting, ADOPTING_OWNERS);

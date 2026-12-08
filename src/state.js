@@ -732,6 +732,21 @@ class SurfaceState {
     return threadEnrollmentHandlers.deactivateThreadEnrollments(this, parentChannelId, expectedBinding);
   }
 
+  retireDeletedThread(threadId) {
+    const previous = threadEnrollmentHandlers.getThreadEnrollment(this, threadId);
+    const retired = this.transaction(() => {
+      const updated = threadEnrollmentHandlers.retireDeletedThread(this, threadId);
+      if (updated) replyLifecycleHandlers.settleDeletedThreadMessages.call(this, updated);
+      return updated;
+    });
+    this._notifyThreadBoundaryTransition(previous, retired);
+    return retired;
+  }
+
+  ensureAutoEnrollmentMarker(channelId, sinceId) {
+    return this.transaction(() => threadEnrollmentHandlers.ensureAutoEnrollmentMarker(this, channelId, sinceId));
+  }
+
   _hasActiveThreadEnrollments(parentChannelId) {
     return Boolean(this.db.prepare('SELECT 1 FROM thread_enrollments WHERE parent_channel_id=? AND active=1 LIMIT 1').get(parentChannelId));
   }
@@ -1153,6 +1168,10 @@ class SurfaceState {
     return nativeReplyFileHandlers.activeFilePreparationCount(this);
   }
 
+  releaseSentFilePreparations() {
+    return nativeReplyFileHandlers.releaseSentFilePreparations(this);
+  }
+
   prepareNativeReplyFile(input) {
     return nativeReplyFileHandlers.prepareNativeReplyFile(this, input);
   }
@@ -1224,13 +1243,13 @@ class SurfaceState {
     return directPostHandlers.admitDirectPostFilePreparation(this, preparationId, manifest);
   }
 
-  releaseDirectPostFilePreparation(preparationId) {
+  releaseDirectPostFilePreparation(preparationId, callerOwns = false) {
     return directPostHandlers.releaseDirectPostFilePreparation(this, preparationId, preparation => {
       const stateDir = typeof preparation.custodyRoot === 'string'
         ? preparation.custodyRoot
         : path.dirname(path.dirname(preparation.stagedPath));
       removeDirectPostFile({ stateDir, preparationId, stagedPath: preparation.stagedPath });
-    });
+    }, callerOwns);
   }
 
   directPostOwnerIdentity(pid) {
