@@ -1112,6 +1112,8 @@ class SurfaceState {
 
   listOwedFailureNotices() { return transportReceiptHandlers.listOwedFailureNotices.apply(this, arguments); }
 
+  listEndedFailureNotices() { return transportReceiptHandlers.listEndedFailureNotices.apply(this, arguments); }
+
   currentMessageBinding(message) { return messageDispatchHandlers.currentMessageBinding.apply(this, arguments); }
 
   hasNativeAcknowledgment(message) { return messageDispatchHandlers.hasNativeAcknowledgment.apply(this, arguments); }

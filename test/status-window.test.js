@@ -210,6 +210,26 @@ test('status keeps a failed message whose failure notice is still owed', t => {
   assert.equal(output.window.messages.shown, 51);
 });
 
+test('status names the newest 50 failure notices that ended because their binding changed, after they leave the window', t => {
+  const { stateDir, dbPath } = owedStore(t, ({ state, message }) => {
+    const ended = Array.from({ length: 51 }, (_, index) => message(index, MESSAGE_STATES.DISPATCH_FAILED));
+    state.db.prepare('UPDATE messages SET error=? WHERE state=?').run('Codex refused the message', MESSAGE_STATES.DISPATCH_FAILED);
+    state.db.prepare('UPDATE bindings SET generation=generation+1 WHERE channel_id=?').run(CHANNEL);
+    for (const id of ended) assert.equal(state.beginNotSubmittedNotice(id, { failed: true }).started, false);
+    assert.deepEqual(state.listOwedFailureNotices(), []);
+    return [];
+  });
+  const output = windowed(stateDir);
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  const endedRows = db.prepare("SELECT id, discord_id, created_at FROM receipts WHERE kind='dispatch-failed-notice-outcome' ORDER BY id").all();
+  db.close();
+  assert.equal(endedRows.length, 51);
+  assert.deepEqual(output.messages.map(message => message.id), storeRows(dbPath).messageIds.slice(-50));
+  assert.equal(output.receipts.some(receipt => endedRows.some(row => row.id === receipt.id)), false);
+  assert.deepEqual(output.endedFailureNotices, endedRows.slice(-50).map(row => ({ messageId: row.discord_id, channelId: CHANNEL,
+    error: 'Codex refused the message', reason: 'the binding changed before the notice was posted', endedAt: row.created_at })));
+});
+
 test('status keeps a finished message whose acknowledgment is still owed, a scheduled retry included', t => {
   const { stateDir, dbPath, owed } = owedStore(t, ({ state, message }) => {
     const ack = (index, outcome) => acknowledged(state, message(index, MESSAGE_STATES.SUBMITTED), outcome);
