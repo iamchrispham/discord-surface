@@ -79,15 +79,13 @@ function needsRetryConfirmation(state: RecoveryState, message: CourierMessage, a
     !retiredByRecovery(state, message.id, Number(attempt.attempt.receiptId), attempt.attempt.attemptId, COURIER_RECOVERY_TRIGGERS.EXPLICIT));
 }
 
-// The kind claimDispatch writes. One written after the attempt began may have reached the parent session.
-const DISPATCH_CLAIM_RECEIPT = 'dispatching';
-
-// A stop before the queue request was written proves the courier never got the message.
-function stoppedBeforeQueueSubmission(state: RecoveryState, messageId: string, attempt: CourierAttemptRecord): boolean {
+// A stop before the queue request was written proves the courier never got the message. A dispatch claimed after the
+// attempt began may have reached the parent session.
+function stoppedBeforeQueueSubmission(deps: CourierDependencies, state: RecoveryState, messageId: string, attempt: CourierAttemptRecord): boolean {
   return attempt.outcome?.outcome === COURIER_OUTCOMES.NOT_SUBMITTED &&
     attempt.outcome.reason === COURIER_OUTCOME_REASONS.STOPPED_BEFORE_QUEUE_SUBMISSION &&
     !state.db.prepare('SELECT 1 FROM receipts WHERE kind=? AND discord_id=? AND id>? LIMIT 1')
-      .get(DISPATCH_CLAIM_RECEIPT, messageId, Number(attempt.attempt.receiptId));
+      .get(deps.DISPATCH_CLAIM_RECEIPT, messageId, Number(attempt.attempt.receiptId));
 }
 
 function parentIdentityMatches(message: CourierMessage, attempt: CourierAttemptRecord): boolean {
@@ -132,7 +130,7 @@ function recoveryReason(
   const guardRefusedCustody = message.state === deps.MESSAGE_STATES.ACCEPTED &&
     isConfirmedCourierGuardRefusal(attempt.outcome);
   const stoppedCustody = message.state === deps.MESSAGE_STATES.ACCEPTED &&
-    stoppedBeforeQueueSubmission(state, message.id, attempt);
+    stoppedBeforeQueueSubmission(deps, state, message.id, attempt);
   if (!submittedCustody && !guardRefusedCustody && !stoppedCustody) return COURIER_RECOVERY_REASONS.NOT_SUBMITTED;
   return COURIER_RECOVERY_REASONS.ELIGIBLE;
 }
@@ -230,7 +228,7 @@ function writeRetirement(state: RecoveryState, message: CourierMessage, latest: 
 export function retireStoppedCourierAttempt(deps: CourierDependencies, state: RecoveryState, messageId: string): void {
   const message = state.getMessage(messageId);
   const latest = state.getCourierAttempt(messageId);
-  if (!message || !latest || !stoppedBeforeQueueSubmission(state, messageId, latest) ||
+  if (!message || !latest || !stoppedBeforeQueueSubmission(deps, state, messageId, latest) ||
       recoveryReason(deps, state, message, latest, latest.attempt.attemptId) !== COURIER_RECOVERY_REASONS.ELIGIBLE) return;
   writeRetirement(state, message, latest, COURIER_RECOVERY_TRIGGERS.STOPPED_BEFORE_QUEUE_SUBMISSION);
 }

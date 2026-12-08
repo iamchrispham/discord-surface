@@ -207,6 +207,7 @@ export interface CourierState {
 
 export interface CourierDependencies {
   BindingError: new (message: string) => Error;
+  DISPATCH_CLAIM_RECEIPT: string;
   MESSAGE_STATES: { ACCEPTED: string; DISPATCHING: string; SUBMITTED: string; UNCERTAIN: string };
   PROVIDERS: Record<string, AgentProvider>;
   READINESS: { READY: string };

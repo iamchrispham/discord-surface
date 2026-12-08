@@ -143,6 +143,7 @@ const TRANSPORT_RECEIPT_OUTCOMES = Object.freeze(['sent', 'not_sent', 'rejected'
 const NOT_SUBMITTED_NOTICE_RECEIPTS = Object.freeze({ ATTEMPT: 'not-submitted-notice-attempt', OUTCOME: 'not-submitted-notice-outcome' });
 const DISPATCH_FAILED_NOTICE_RECEIPTS = Object.freeze({ ATTEMPT: 'dispatch-failed-notice-attempt', OUTCOME: 'dispatch-failed-notice-outcome' });
 const NATIVE_ACK_RECEIPT = 'native-ack';
+const DISPATCH_CLAIM_RECEIPT = 'dispatching';
 const REPLY_COMPLETED_WITHOUT_POST = 'reply-completed-without-post';
 
 const DIRECT_POST_ATTEMPT = 'direct-post-attempt';
@@ -285,6 +286,7 @@ const threadEnrollmentHandlers = createThreadEnrollmentHandlers({
 
 const courierRouteHandlers = createCourierRouteHandlers({
   BindingError,
+  DISPATCH_CLAIM_RECEIPT,
   MESSAGE_STATES,
   PROVIDERS,
   READINESS,
@@ -316,7 +318,7 @@ const messageIntakeHandlers = createMessageIntakeHandlers({
   compareDiscordIds, watcherNoticeHandlers, townHallJournalHandlers, BindingError, MESSAGE_STATES, now
 });
 
-const messageDispatchHandlers = createMessageDispatchHandlers({ BindingError, StaleGenerationError, AuthorizationError, MESSAGE_STATES, READINESS, NATIVE_ACK_RECEIPT, parseJson, safeDetail, now, legacyAgentRequestRoute });
+const messageDispatchHandlers = createMessageDispatchHandlers({ BindingError, StaleGenerationError, AuthorizationError, MESSAGE_STATES, READINESS, NATIVE_ACK_RECEIPT, DISPATCH_CLAIM_RECEIPT, parseJson, safeDetail, now, legacyAgentRequestRoute });
 
 const transportReceiptHandlers = createTransportReceiptHandlers({
   assertText, BindingError, MESSAGE_STATES, INTERACTION_TRANSPORT, READINESS, bindingMatchesExpected,
