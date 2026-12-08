@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { recordNativeAcknowledgment } = require('../src/acknowledgment');
 const { COURIER_OUTCOMES } = require('../src/state');
+const { COURIER_OUTCOME_REASONS, COURIER_RECOVERY_TRIGGERS } = require('../src/state/courier-route');
 const { COURIER_NATIVE, fixture, humanMessage } = require('./courier-route-fixture');
 const {
   attemptSuffix,
@@ -479,6 +480,28 @@ test('explicit recovery reopens a signed successor interrupted before queue subm
   });
   assert.throws(() => generic.f.state.recoverCourierAttempt(generic.message.id, genericSuccessor.attempt.attemptId),
     /courier recovery refused: not_submitted/);
+});
+
+test('a watcher notice stopped before queue submission is retired as it returns to accepted and still waits for explicit recovery', { timeout: 5000 }, t => {
+  const { f, message } = createWatcherFixture(t);
+  const { claim } = beginPredecessor(f, message);
+  f.state.recordCourierOutcome(message.id, claim.attempt.attemptId, COURIER_OUTCOMES.NOT_SUBMITTED, {
+    reason: COURIER_OUTCOME_REASONS.STOPPED_BEFORE_QUEUE_SUBMISSION
+  });
+  assert.deepEqual(retirementReceipts(f.state, message.id), [], 'the outcome write retired a dispatching message');
+  f.state.markNotSubmitted(message.id, new Error('courier dispatch not_submitted'));
+  assert.equal(f.state.getMessage(message.id).state, 'accepted');
+  assert.deepEqual(retirementReceipts(f.state, message.id).map(row => JSON.parse(row.detail).trigger),
+    [COURIER_RECOVERY_TRIGGERS.STOPPED_BEFORE_QUEUE_SUBMISSION]);
+  assert.equal(f.state.getCourierDeliveryStatus(message.id)[0].recoveryReason, 'retry_confirmation_required');
+  assert.equal(duplicateBegin(f, message).accepted, false, 'a successor opened without explicit recovery');
+
+  const recovery = f.state.recoverCourierAttempt(message.id, claim.attempt.attemptId);
+  assert.equal(recovery.retired, true);
+  assert.equal(recovery.duplicate, false);
+  const successor = duplicateBegin(f, message);
+  assert.equal(successor.accepted, true);
+  assert.equal(successor.attempt.predecessorAttemptId, claim.attempt.attemptId);
 });
 
 test('successor admission preserves route and acknowledgment fences and refuses prompt overflow', { timeout: 5000 }, t => {

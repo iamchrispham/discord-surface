@@ -131,6 +131,8 @@ export interface DispatchOutcome {
   noAnswer?: boolean;
   // Set only for a parsed error reply to the Gateway's own request, or its checks before the app server starts.
   refused?: boolean;
+  // Set only when a stop ended the dispatch before its queue request was written.
+  stopped?: boolean;
 }
 
 export interface DispatchOptions {
@@ -193,7 +195,7 @@ export interface CodexRunOptions {
 
 export type CodexRunResult =
   | { status: typeof DISPATCH_STATUSES.SUBMITTED }
-  | { status: typeof DISPATCH_STATUSES.NOT_SUBMITTED | typeof DISPATCH_STATUSES.UNCERTAIN; error: Error; noAnswer?: boolean; refused?: boolean };
+  | { status: typeof DISPATCH_STATUSES.NOT_SUBMITTED | typeof DISPATCH_STATUSES.UNCERTAIN; error: Error; noAnswer?: boolean; refused?: boolean; stopped?: boolean };
 
 export interface ObserveCodexOptions {
   marker?: string;

@@ -28,10 +28,11 @@ export const COURIER_OUTCOMES = Object.freeze({
   UNCERTAIN: 'uncertain'
 } as const);
 
-// The stable pre-host refusal reason persisted on a guard-refusal outcome
-// receipt. These bytes are persisted evidence: do not reword or reformat.
+// Stable reasons persisted on courier outcome receipts. These bytes are
+// persisted evidence: do not reword or reformat.
 export const COURIER_OUTCOME_REASONS = Object.freeze({
-  GUARD_REFUSED_BEFORE_HOST_CALL: 'courier guard refused before host call'
+  GUARD_REFUSED_BEFORE_HOST_CALL: 'courier guard refused before host call',
+  STOPPED_BEFORE_QUEUE_SUBMISSION: 'courier dispatch stopped before queue submission'
 } as const);
 
 export const COURIER_RESULT_STATUSES = Object.freeze({
@@ -76,7 +77,8 @@ export const COURIER_RECOVERY_SOURCES = Object.freeze({
 
 export const COURIER_RECOVERY_TRIGGERS = Object.freeze({
   EXPLICIT: 'explicit',
-  PICKUP_DEADLINE: 'pickup-deadline'
+  PICKUP_DEADLINE: 'pickup-deadline',
+  STOPPED_BEFORE_QUEUE_SUBMISSION: 'stopped-before-queue-submission'
 } as const);
 
 export const ENVELOPE_TYPE = 'discord-surface:courier:v1' as const;

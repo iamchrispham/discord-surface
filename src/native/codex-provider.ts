@@ -84,7 +84,7 @@ export class CodexProvider implements NativeProvider {
   }
 
   async dispatchCourier(envelope: CourierDispatchEnvelope, { signal }: CourierDispatchOptions = {}): Promise<DispatchOutcome> {
-    if (signal?.aborted) return { status: DISPATCH_STATUSES.NOT_SUBMITTED, error: new Error('courier dispatch stopped before queue submission') };
+    if (signal?.aborted) return { status: DISPATCH_STATUSES.NOT_SUBMITTED, error: new Error('courier dispatch stopped before queue submission'), stopped: true };
     if (envelope?.courier?.provider !== 'codex') {
       return { status: DISPATCH_STATUSES.NOT_SUBMITTED, error: new Error('courier dispatch requires a Codex courier identity') };
     }

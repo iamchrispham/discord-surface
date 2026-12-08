@@ -77,6 +77,7 @@ function createMessageRecoveryHandlers({ boardRefreshHandlers, topicPublicationH
           this.db.prepare('UPDATE messages SET state=?, error=NULL, updated_at=? WHERE discord_id=? AND state=?')
             .run(MESSAGE_STATES.ACCEPTED, now(), row.discord_id, MESSAGE_STATES.DISPATCHING);
           this.receipt(row.discord_id, 'dispatch-not-submitted-after-restart', { afterRestart: true });
+          courierRouteHandlers.retireStoppedCourierAttempt(this, row.discord_id);
           continue;
         }
         this.db.prepare('UPDATE messages SET state=?, error=?, updated_at=? WHERE discord_id=?')

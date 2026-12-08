@@ -192,6 +192,7 @@ function createMessageDispatchHandlers({
       this.db.prepare('UPDATE messages SET state=?, error=?, updated_at=? WHERE discord_id=? AND state=?')
         .run(transitionNext, errorText?.slice(0, 1000) ?? null, now(), messageId, expected);
       this.receipt(messageId, transitionKind, { error: errorText?.slice(0, 200) });
+      if (transitionNext === MESSAGE_STATES.ACCEPTED) this.retireStoppedCourierAttempt(messageId);
       return this.getMessage(messageId);
     });
   }

@@ -29,6 +29,10 @@ function notSubmitted(error: unknown, noAnswer = false): CodexRunResult {
   return { status: DISPATCH_STATUSES.NOT_SUBMITTED, error: asNativeError(error), ...(noAnswer ? { noAnswer } : {}) };
 }
 
+function stoppedBeforeWrite(message: string): CodexRunResult {
+  return { status: DISPATCH_STATUSES.NOT_SUBMITTED, error: new Error(message), stopped: true };
+}
+
 // A parsed error reply to our own request id: the server answered and queued nothing.
 function refused(method: string, error: RpcError): CodexRunResult {
   return { status: DISPATCH_STATUSES.NOT_SUBMITTED, error: new Error(`Codex ${method} failed (${String(error.code)}): ${String(error.message)}`), refused: true };
@@ -41,7 +45,7 @@ function signalGroup(pid: number | undefined, signal: NodeJS.Signals): void {
 
 export function runCodex(command: string, submission: CodexQueueSubmission, options: CodexRunOptions = {}): Promise<CodexRunResult> {
   return new Promise<CodexRunResult>(resolve => {
-    if (options.signal?.aborted) return resolve(notSubmitted(new Error('Codex queue stopped before the app server started')));
+    if (options.signal?.aborted) return resolve(stoppedBeforeWrite('Codex queue stopped before the app server started'));
     const child = spawn(command, APP_SERVER_ARGS, { cwd: options.cwd, env: options.env || process.env, detached: true });
     const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     // Once the queue request is on stdin, only a reply can say whether it was queued.
@@ -69,7 +73,7 @@ export function runCodex(command: string, submission: CodexQueueSubmission, opti
       written ? { status: DISPATCH_STATUSES.UNCERTAIN, error: asNativeError(error) } : notSubmitted(error, noAnswer),
       'SIGTERM'
     );
-    const onAbort = () => fail(new Error('Codex queue stopped'));
+    const onAbort = () => written ? fail(new Error('Codex queue stopped')) : settle(stoppedBeforeWrite('Codex queue stopped'), 'SIGTERM');
     const deadline = setTimeout(() => fail(new Error(`Codex app server did not reply within ${timeoutMs} ms`), true), timeoutMs);
     options.signal?.addEventListener('abort', onAbort, { once: true });
 
