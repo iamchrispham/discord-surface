@@ -103,6 +103,18 @@ function syncDirectory(directory: string): void {
   try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
 }
 
+// A stat cannot vouch for what a later open finds: O_NONBLOCK keeps a swapped-in FIFO from blocking the open, and fstat refuses it.
+export function openRegularFile(filePath: string, label = 'attachment file'): number {
+  const fd = fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+  try {
+    if (!fs.fstatSync(fd).isFile()) throw new Error(`${label} must be a regular file`);
+  } catch (error) {
+    fs.closeSync(fd);
+    throw error;
+  }
+  return fd;
+}
+
 export function inspectDirectPostFile(sourcePath: unknown): { sourcePath: string; filename: string; size: number } {
   if (typeof sourcePath !== 'string' || sourcePath.length === 0 || /[\u0000\u0001-\u001f\u007f]/.test(sourcePath)) {
     throw new Error('attachment-file must be a non-empty path');
@@ -161,7 +173,7 @@ export function stageDirectPostFile({ sourcePath, stateDir, preparationId, capti
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
   try {
-    sourceFd = fs.openSync(inspected.sourcePath, 'r');
+    sourceFd = openRegularFile(inspected.sourcePath);
     partialFd = fs.openSync(partialPath, 'wx', 0o600);
     const buffer = Buffer.allocUnsafe(64 * 1024);
     while (copied < inspected.size) {
@@ -222,7 +234,9 @@ export function readDirectPostFileSnapshot(manifest: DirectPostFileManifest): Bu
 
 export function hashDirectPostFile(sourcePath: unknown): { sourcePath: string; filename: string; size: number; sha256: string } {
   const inspected = inspectDirectPostFile(sourcePath);
-  const bytes = fs.readFileSync(inspected.sourcePath);
+  const fd = openRegularFile(inspected.sourcePath);
+  let bytes: Buffer;
+  try { bytes = fs.readFileSync(fd); } finally { fs.closeSync(fd); }
   return { ...inspected, sha256: crypto.createHash('sha256').update(bytes).digest('hex') };
 }
 

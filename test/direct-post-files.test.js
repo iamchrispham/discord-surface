@@ -4,7 +4,7 @@ const path = require('node:path');
 const test = require('node:test');
 const { main, parseArgs } = require('../src/cli');
 const { runDirectPost } = require('../src/direct-post');
-const { fixture, multipartRecorder, fetchRecorder } = require('./direct-post-fixture');
+const { fixture, multipartRecorder, fetchRecorder, withFifoSwap } = require('./direct-post-fixture');
 
 const MiB = 1024 * 1024;
 
@@ -154,12 +154,12 @@ test('a later file that grows past the 20 MiB total while an earlier one is copi
   const recorder = fetchRecorder();
   const originalOpen = fs.openSync;
   let grown = false;
-  fs.openSync = (target, flags, ...rest) => {
-    if (!grown && path.resolve(String(target)) === first && flags === 'r') {
+  fs.openSync = (target, ...rest) => {
+    if (!grown && path.resolve(String(target)) === first) {
       grown = true;
       fs.truncateSync(second, 20 * MiB);
     }
-    return originalOpen(target, flags, ...rest);
+    return originalOpen(target, ...rest);
   };
   try {
     await assert.rejects(runDirectPost({ state: f.state, token: 'fixture', nativeId: f.nativeId, generation: 1,
@@ -169,8 +169,51 @@ test('a later file that grows past the 20 MiB total while an earlier one is copi
   }
   assert.equal(grown, true);
   assert.equal(recorder.calls.length, 0);
-  assert.notEqual(f.state.directPostFilePreparation('grown').phase, 'admitted');
+  assert.equal(f.state.directPostFilePreparation('grown').phase, 'released');
+  assert.equal(f.state.activeFilePreparationCount(), 0);
   assert.deepEqual(stagedNames(f), []);
+  fs.truncateSync(second, 0);
+  fs.writeFileSync(second, 'bytes of second.bin');
+  const multipart = multipartRecorder();
+  const retried = await runDirectPost({ state: f.state, token: 'fixture', nativeId: f.nativeId, generation: 1,
+    textFile: caption(f), attachmentFile: [first, second], dedupeKey: 'grown', fetchImpl: multipart.fetchImpl });
+  assert.equal(retried.status, 'sent');
+  assert.deepEqual(sentFiles(multipart.calls[0]).map(file => file.filename), ['first.bin', 'second.bin']);
+});
+
+test('a post whose copy fails gives its reservation back and the same key can be posted again', async t => {
+  const f = fixture(t);
+  const [first, second] = files(f.dir, ['first.bin', 'second.bin']);
+  const originalOpen = fs.openSync;
+  fs.openSync = (target, ...rest) => {
+    if (path.resolve(String(target)) === second) throw Object.assign(new Error('injected read failure'), { code: 'EIO' });
+    return originalOpen(target, ...rest);
+  };
+  try {
+    await assert.rejects(runDirectPost({ state: f.state, token: 'fixture', nativeId: f.nativeId, generation: 1,
+      textFile: caption(f), attachmentFile: [first, second], dedupeKey: 'copy-failed', fetchImpl: fetchRecorder().fetchImpl }),
+    /not admitted: injected read failure/);
+  } finally {
+    fs.openSync = originalOpen;
+  }
+  assert.equal(f.state.directPostFilePreparation('copy-failed').phase, 'released');
+  assert.equal(f.state.activeFilePreparationCount(), 0);
+  assert.deepEqual(stagedNames(f), []);
+  const multipart = multipartRecorder();
+  const retried = await runDirectPost({ state: f.state, token: 'fixture', nativeId: f.nativeId, generation: 1,
+    textFile: caption(f), attachmentFile: [first, second], dedupeKey: 'copy-failed', fetchImpl: multipart.fetchImpl });
+  assert.equal(retried.status, 'sent');
+  assert.deepEqual(sentFiles(multipart.calls[0]).map(file => [file.filename, file.bytes.toString()]),
+    [['first.bin', 'bytes of first.bin'], ['second.bin', 'bytes of second.bin']]);
+});
+
+test('a caption file swapped for a FIFO after its check is refused without waiting for a writer', async t => {
+  const f = fixture(t);
+  const textFile = caption(f, 'caption before the swap');
+  const recorder = fetchRecorder();
+  await withFifoSwap(textFile, 'statSync', () => assert.rejects(runDirectPost({ state: f.state, token: 'fixture',
+    nativeId: f.nativeId, generation: 1, textFile, dedupeKey: 'swapped-caption', fetchImpl: recorder.fetchImpl }), /text file must be a regular file/));
+  assert.equal(recorder.calls.length, 0);
 });
 
 test('a caption that names a local path attaches only the files named as files', async t => {

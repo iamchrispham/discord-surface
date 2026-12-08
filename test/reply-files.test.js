@@ -12,6 +12,7 @@ const {
 const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
 const { InMemoryTransport } = require('@modelcontextprotocol/sdk/inMemory.js');
 const { createDefaultMcp } = require('../src/claude-channel');
+const { withFifoSwap } = require('./direct-post-fixture');
 
 const MiB = 1024 * 1024;
 
@@ -118,9 +119,9 @@ test('a reply whose file copy fails gives its reservation back so the message ca
   const client = await connect(t, f);
   const [first, second] = writeFiles(f.dir, ['first.md', 'second.md']);
   const originalOpen = fs.openSync;
-  fs.openSync = (target, flags, ...rest) => {
-    if (path.resolve(String(target)) === second && flags === 'r') throw Object.assign(new Error('injected read failure'), { code: 'EIO' });
-    return originalOpen(target, flags, ...rest);
+  fs.openSync = (target, ...rest) => {
+    if (path.resolve(String(target)) === second) throw Object.assign(new Error('injected read failure'), { code: 'EIO' });
+    return originalOpen(target, ...rest);
   };
   try {
     await assert.rejects(reply(client, id, 'Two files.', [first, second]), /not admitted: injected read failure/);
@@ -132,6 +133,45 @@ test('a reply whose file copy fails gives its reservation back so the message ca
   assert.equal(f.state.activeFilePreparationCount(), 0);
   assert.equal((await reply(client, id, 'Answer without the files.')).content[0].text, 'Recorded.');
   assert.equal(f.state.getMessage(id).state, MESSAGE_STATES.REPLY_READY);
+});
+
+test('a reply file swapped for a FIFO after its check is refused at open without waiting for a writer', async t => {
+  const f = fixture(t, 'claude');
+  const id = '621008';
+  submitted(f, id);
+  const client = await connect(t, f);
+  const [file] = writeFiles(f.dir, ['swapped.md']);
+  await withFifoSwap(file, 'openSync', () => assert.rejects(reply(client, id, 'One file.', [file]), /attachment file must be a regular file/));
+  assert.equal(f.state.getMessage(id).state, MESSAGE_STATES.SUBMITTED);
+  assert.equal(f.state.nativeReplyFilePreparation(id).phase, 'released');
+  assert.deepEqual(stagedNames(f), []);
+});
+
+test('a repeated reply call whose file became a FIFO checks it without waiting for a writer', async t => {
+  const f = fixture(t, 'claude');
+  const id = '621009';
+  submitted(f, id);
+  const client = await connect(t, f);
+  const [file] = writeFiles(f.dir, ['answer.md']);
+  assert.equal((await reply(client, id, 'One file.', [file])).content[0].text, 'Recorded.');
+  const repeated = await withFifoSwap(file, 'statSync', () => reply(client, id, 'One file.', [file]));
+  assert.equal(repeated.content[0].text, 'Already recorded.');
+});
+
+test('a reply call with files after a sent text-only reply is refused instead of dropping the files', async t => {
+  const f = fixture(t, 'claude');
+  const id = '621010';
+  submitted(f, id);
+  const client = await connect(t, f);
+  await reply(client, id, 'Text only.');
+  await deliver(f, id, async () => ({ id: 'posted' }));
+  f.state.markReplyPartSent(id, 0, 'posted');
+  assert.equal(f.state.getMessage(id).state, MESSAGE_STATES.REPLIED);
+  const [file] = writeFiles(f.dir, ['late.md']);
+  await assert.rejects(reply(client, id, 'Text only.', [file]), /already recorded without file custody/);
+  assert.equal(f.state.nativeReplyFilePreparation(id), null);
+  assert.equal(f.state.listReplyParts(id)[0].fileManifest, null);
+  assert.deepEqual(stagedNames(f), []);
 });
 
 test('a file reply that Discord did not take keeps its snapshot for the retry', async t => {

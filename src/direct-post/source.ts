@@ -13,12 +13,14 @@ const {
   DIRECT_POST_FILE_PHASES,
   admittedFileView,
   inspectDirectPostFiles,
+  openRegularFile,
   sourcesMatchManifest,
   stageDirectPostFiles,
   stagedDirectPostFilePath
 } = require('../../src/direct-post-file') as {
   DIRECT_POST_FILE_PHASES: Readonly<{ PREPARING: 'preparing'; ADMITTED: 'admitted'; RELEASED: 'released' }>;
   admittedFileView: <T extends { phase: string; sha256?: string }>(preparation: T | null) => T | null;
+  openRegularFile: (filePath: string, label?: string) => number;
   inspectDirectPostFiles: (sourcePaths: unknown) => { sourcePath: string; filename: string; size: number }[];
   sourcesMatchManifest: (sourcePaths: unknown, manifest: DirectPostFileManifest) => boolean;
   stageDirectPostFiles: (input: { sourcePaths: unknown; stateDir: string; preparationId: string; caption: string; captionHash: string }) => DirectPostFileManifest;
@@ -33,8 +35,10 @@ export function readTextFile(textFile: unknown): DirectPostSource {
   if (!stat.isFile()) throw new BindingError('text file must be a regular file');
   if (stat.size > 40000) throw new BindingError('text file exceeds the 10000 character input limit');
   let text;
-  try { text = fs.readFileSync(sourcePath, 'utf8'); }
-  catch (error) { throw new BindingError(`text file is unreadable: ${(error as { message?: unknown }).message}`); }
+  try {
+    const fd = openRegularFile(sourcePath, 'text file');
+    try { text = fs.readFileSync(fd, 'utf8'); } finally { fs.closeSync(fd); }
+  } catch (error) { throw new BindingError(`text file is unreadable: ${(error as { message?: unknown }).message}`); }
   if (!text.length || !text.trim()) throw new BindingError('text file must contain non-empty text');
   if (text.length > 10000) throw new BindingError('text file must be at most 10000 characters');
   return { sourcePath, text, textHash: hash(text), parts: discordParts(text) };
@@ -77,6 +81,14 @@ function assertFilePreparationAuthority(existing: DirectPostFilePreparation, bin
     ['repoKey', existing.repoKey ?? null, binding.repoKey ?? null]
   ] as const) {
     if (expected !== actual) throw new BindingError(`direct post resume cannot override immutable ${key}`);
+  }
+}
+
+// A refusal after the reservation gives it back at once, so a retry with the same key can start over.
+function releaseOwnPreparation(state: DirectPostState, preparationId: string): void {
+  try { state.releaseDirectPostFilePreparation?.(preparationId, true); }
+  catch {
+    // Left preparing, the reservation is released by post-file-cleanup once this process exits.
   }
 }
 
@@ -148,10 +160,16 @@ export function prepareFileSource({ state, requestId, textFile, attachmentFile, 
   if (admittedSeed.phase !== DIRECT_POST_FILE_PHASES.PREPARING) throw new BindingError('direct post file preparation is unavailable');
   let manifest;
   try { manifest = stageDirectPostFiles({ sourcePaths: attachmentFile, stateDir: root, preparationId, caption: captionSource.text, captionHash }); }
-  catch (error) { throw new BindingError(`direct post file preparation ${preparationId} is not admitted: ${errorMessage(error)}`); }
+  catch (error) {
+    releaseOwnPreparation(state, preparationId);
+    throw new BindingError(`direct post file preparation ${preparationId} is not admitted: ${errorMessage(error)}`);
+  }
   let admitted;
   try { admitted = state.admitDirectPostFilePreparation(preparationId, manifest); }
-  catch (error) { throw new BindingError(`direct post file preparation ${preparationId} could not be admitted: ${errorMessage(error)}`); }
+  catch (error) {
+    releaseOwnPreparation(state, preparationId);
+    throw new BindingError(`direct post file preparation ${preparationId} could not be admitted: ${errorMessage(error)}`);
+  }
   return { sourcePath: admitted.sourcePath, text: admitted.caption, textHash: admitted.captionHash,
     parts: [admitted.caption], fileManifest: admitted, filePreparation: admitted };
 }

@@ -124,6 +124,7 @@ export interface DirectPostState {
   directPostFilePreparation?(requestId: string): DirectPostFilePreparation | null;
   beginDirectPostFilePreparation?(seed: Record<string, unknown>): DirectPostFilePreparation;
   admitDirectPostFilePreparation?(preparationId: string, manifest: DirectPostFileManifest): DirectPostFilePreparation;
+  releaseDirectPostFilePreparation?(preparationId: string, callerOwns?: boolean): unknown;
   getWatcherNoticeArm?(armKey: string): {
     armKey: string;
     provider: 'claude';

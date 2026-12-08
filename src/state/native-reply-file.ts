@@ -179,8 +179,7 @@ export function createNativeReplyFileHandlers(deps: NativeReplyFileDependencies)
         throw new deps.BindingError('native reply file request identity conflicts with its admitted custody');
       }
     }
-    if (message.state === deps.MESSAGE_STATES.REPLIED) return existing?.phase === NATIVE_REPLY_FILE_PHASES.ADMITTED ? existing : null;
-    if (message.state === deps.MESSAGE_STATES.REPLY_READY) {
+    if (message.state === deps.MESSAGE_STATES.REPLIED || message.state === deps.MESSAGE_STATES.REPLY_READY) {
       if (existing?.phase === NATIVE_REPLY_FILE_PHASES.ADMITTED) return existing;
       throw new deps.BindingError('reply is already recorded without file custody');
     }
@@ -259,7 +258,7 @@ export function createNativeReplyFileHandlers(deps: NativeReplyFileDependencies)
     let manifest;
     try { manifest = stageDirectPostFiles({ sourcePaths: sourcePath, stateDir: root, preparationId, caption, captionHash: seed.captionHash }); }
     catch (error) {
-      releaseFailedStaging(state, messageId, preparationId, root);
+      releaseFailedStaging(state, messageId, preparationId);
       throw new deps.BindingError(`native reply file preparation ${preparationId} is not admitted: ${(error as Error).message}`);
     }
     return state.transaction(() => {
@@ -274,7 +273,7 @@ export function createNativeReplyFileHandlers(deps: NativeReplyFileDependencies)
     });
   }
 
-  function releaseNativeReplyFilePreparation(state: NativeReplyFileState, messageId: string, preparationId: string, partIndex = 0): any {
+  function releaseNativeReplyFilePreparation(state: NativeReplyFileState, messageId: string, preparationId: string, partIndex = 0, callerOwns = false): any {
     deps.assertText(messageId, 'messageId', 128);
     deps.assertText(preparationId, 'preparationId', 128);
     if (!Number.isInteger(partIndex) || partIndex < 0) throw new deps.BindingError('reply part index is invalid');
@@ -282,7 +281,8 @@ export function createNativeReplyFileHandlers(deps: NativeReplyFileDependencies)
       const preparation = preparationById(state, deps, messageId, preparationId);
       if (!preparation) throw new deps.BindingError('native reply file preparation is unknown');
       if (preparation.phase === NATIVE_REPLY_FILE_PHASES.RELEASED) return preparation;
-      if (preparation.phase === NATIVE_REPLY_FILE_PHASES.PREPARING) {
+      const ownerGivesBack = callerOwns && Number(preparation.ownerPid) === process.pid;
+      if (preparation.phase === NATIVE_REPLY_FILE_PHASES.PREPARING && !ownerGivesBack) {
         const ownerIdentity = {
           ownerPid: Number(preparation.ownerPid),
           ownerStartTime: typeof preparation.ownerStartTime === 'string' ? preparation.ownerStartTime : null,
@@ -299,7 +299,9 @@ export function createNativeReplyFileHandlers(deps: NativeReplyFileDependencies)
         if (!manifestMatchesPreparation(manifest, preparation)) {
           throw new deps.BindingError('native reply file cleanup manifest does not match the requested preparation');
         }
-      } else throw new deps.BindingError('native reply file preparation cannot be cleaned up');
+      } else if (preparation.phase !== NATIVE_REPLY_FILE_PHASES.PREPARING) {
+        throw new deps.BindingError('native reply file preparation cannot be cleaned up');
+      }
       removeDirectPostFile({ stateDir: path.dirname(path.dirname(preparation.stagedPath)), preparationId: preparation.preparationId, stagedPath: preparation.stagedPath });
       const next = { ...preparation, phase: NATIVE_REPLY_FILE_PHASES.RELEASED, releasedAt: deps.now() };
       state.receipt(messageId, NATIVE_REPLY_FILE_PREPARATION, next);
@@ -308,15 +310,9 @@ export function createNativeReplyFileHandlers(deps: NativeReplyFileDependencies)
   }
 
   // The live owner gives its failed copy back at once; a long-lived channel server would otherwise hold the message until it exits.
-  function releaseFailedStaging(state: NativeReplyFileState, messageId: string, preparationId: string, root: string): void {
-    try {
-      state.transaction(() => {
-        const current = latestPreparation(state, deps, messageId);
-        if (current?.preparationId !== preparationId || current.phase !== NATIVE_REPLY_FILE_PHASES.PREPARING) return;
-        removeDirectPostFile({ stateDir: root, preparationId, stagedPath: current.stagedPath });
-        state.receipt(messageId, NATIVE_REPLY_FILE_PREPARATION, { ...current, phase: NATIVE_REPLY_FILE_PHASES.RELEASED, releasedAt: deps.now() });
-      });
-    } catch {
+  function releaseFailedStaging(state: NativeReplyFileState, messageId: string, preparationId: string): void {
+    try { releaseNativeReplyFilePreparation(state, messageId, preparationId, 0, true); }
+    catch {
       // Left preparing, the reservation is released by the named cleanup once this owner exits.
     }
   }

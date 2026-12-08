@@ -1228,13 +1228,13 @@ class SurfaceState {
     return directPostHandlers.admitDirectPostFilePreparation(this, preparationId, manifest);
   }
 
-  releaseDirectPostFilePreparation(preparationId) {
+  releaseDirectPostFilePreparation(preparationId, callerOwns = false) {
     return directPostHandlers.releaseDirectPostFilePreparation(this, preparationId, preparation => {
       const stateDir = typeof preparation.custodyRoot === 'string'
         ? preparation.custodyRoot
         : path.dirname(path.dirname(preparation.stagedPath));
       removeDirectPostFile({ stateDir, preparationId, stagedPath: preparation.stagedPath });
-    });
+    }, callerOwns);
   }
 
   directPostOwnerIdentity(pid) {

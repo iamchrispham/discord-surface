@@ -206,7 +206,8 @@ export interface DirectPostHandlers extends DirectPostRecoveryHandlers {
   findDirectPostFilePreparation(state: DirectPostState, requestId: string): DirectPostFilePreparation | null;
   beginDirectPostFilePreparation(state: DirectPostState, seed: DirectPostFilePreparationSeed): DirectPostFilePreparation;
   admitDirectPostFilePreparation(state: DirectPostState, preparationId: string, manifest: DirectPostFileManifest): DirectPostFilePreparation;
-  releaseDirectPostFilePreparation(state: DirectPostState, preparationId: string, removeFile: (preparation: DirectPostFilePreparation) => void): DirectPostFilePreparation;
+  releaseDirectPostFilePreparation(state: DirectPostState, preparationId: string, removeFile: (preparation: DirectPostFilePreparation) => void,
+    callerOwns?: boolean): DirectPostFilePreparation;
 }
 
 export interface SqlRow {

@@ -104,8 +104,11 @@ export function createFilePreparationHandlers(dependencies: DirectPostDependenci
             detail
           });
         }
-        const existing = rows.filter(row => row.detail.requestId === seed.requestId).at(-1);
-        if (existing && existing.detail.phase === DIRECT_POST_FILE_PHASES.RELEASED) {
+        const keyRows = rows.filter(row => row.detail.requestId === seed.requestId);
+        const existing = keyRows.at(-1);
+        // A key released before any copy was admitted never reached a send, so a retry may stage it again.
+        if (existing && existing.detail.phase === DIRECT_POST_FILE_PHASES.RELEASED &&
+          keyRows.some(row => row.detail.phase === DIRECT_POST_FILE_PHASES.ADMITTED)) {
           throw new BindingError('direct post file request key was already released');
         }
         if (existing && existing.detail.phase !== DIRECT_POST_FILE_PHASES.RELEASED) {
@@ -156,7 +159,7 @@ export function createFilePreparationHandlers(dependencies: DirectPostDependenci
       });
     },
 
-    releaseDirectPostFilePreparation(state, preparationId, removeFile) {
+    releaseDirectPostFilePreparation(state, preparationId, removeFile, callerOwns = false) {
       assertText(preparationId, 'preparationId', 128);
       return state.transaction(() => {
         const existing = latestFilePreparation(state, DIRECT_POST_FILE_PREPARATION, parseJson, StateCorruptError, preparationId);
@@ -165,7 +168,7 @@ export function createFilePreparationHandlers(dependencies: DirectPostDependenci
         if (existing.detail.phase !== DIRECT_POST_FILE_PHASES.PREPARING && existing.detail.phase !== DIRECT_POST_FILE_PHASES.ADMITTED) {
           throw new BindingError('direct post file preparation cannot be cleaned up');
         }
-        if (existing.detail.phase === DIRECT_POST_FILE_PHASES.PREPARING) {
+        if (existing.detail.phase === DIRECT_POST_FILE_PHASES.PREPARING && !(callerOwns && Number(existing.detail.ownerPid) === process.pid)) {
           const ownerPid = Number(existing.detail.ownerPid);
           if (!Number.isInteger(ownerPid) || ownerPid < 1) throw new BindingError('preparing file cleanup requires an owner identity');
           const ownerIdentity = {
