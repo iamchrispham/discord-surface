@@ -4,6 +4,8 @@ const { MESSAGE_STATES } = require('../src/state');
 const { THREAD_STATES } = require('../src/state/thread-enrollment');
 const { waitForRecoveryOperation } = require('../src/discord');
 const { recoverThread } = require('../src/discord/thread-enrollment');
+const { ChannelType } = require('discord.js');
+const { PREFIX } = require('../src/agent-message');
 const { fixture } = require('./issue-thread-fixture');
 
 const unknownChannel = () => Object.assign(new Error('Unknown Channel'), { name: 'DiscordAPIError[10003]', status: 404, code: 10003 });
@@ -117,4 +119,63 @@ test('an archived thread stays enrolled and keeps answering in the thread', asyn
   await settle(f);
   assert.equal(f.state.getMessage('2100').state, MESSAGE_STATES.REPLIED);
   assert.ok(f.sends.some(send => send.channelId === f.child.id && send.content === 'thread answer'));
+});
+
+// A parent request for an agent route stays held while two ready threads make that route ambiguous.
+function heldParentWithTwoReadyThreads(f) {
+  const binding = f.state.getBinding(f.parent.id);
+  const packet = {
+    id: 'legacy-held-parent', kind: 'request',
+    source: { guildId: f.parent.guildId, channelId: '3500', provider: 'claude', nativeId: '11111111-1111-1111-1111-111111111111', generation: 1 },
+    target: { guildId: f.parent.guildId, channelId: f.parent.id, provider: binding.provider, nativeId: binding.nativeId, generation: binding.generation },
+    replyTo: null, text: 'legacy parent request'
+  };
+  const insert = (id, deliveryChannelId, content) => {
+    const timestamp = new Date().toISOString();
+    f.state.db.prepare(`INSERT INTO messages(discord_id, guild_id, channel_id, delivery_channel_id, author_id, content, attachments,
+      provider, native_id, workspace, endpoint, conductor_id, repo_key, generation, state, created_at, updated_at)
+      VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      id, f.parent.guildId, f.parent.id, deliveryChannelId, 'operator', content, '[]', binding.provider, binding.nativeId,
+      binding.workspace, binding.endpoint, binding.conductorId, binding.repoKey, binding.generation, MESSAGE_STATES.ACCEPTED, timestamp, timestamp
+    );
+  };
+  insert('held-parent', f.parent.id, `${PREFIX}legacy`);
+  f.state.receipt('held-parent', 'agent-message', { packet, authorId: 'operator' });
+  f.state.receipt('held-parent', 'accepted', { channelId: f.parent.id, generation: binding.generation, readiness: 'ready' });
+  const sibling = f.makeChannel('3000', ChannelType.PublicThread);
+  f.channels.set(sibling.id, sibling);
+  f.histories.set(sibling.id, []);
+  for (const threadId of [f.child.id, sibling.id]) {
+    f.state.enrollThread({ threadId, parentChannelId: f.parent.id, guildId: 'guild', adoptionCutoff: '0' }, binding);
+    f.state.setThreadBaseline(threadId, null, binding);
+    f.state.markThreadBoundary(threadId, THREAD_STATES.READY, 'fixture ready', null, null, binding);
+  }
+  insert('owed-in-deleted-thread', f.child.id, 'owed');
+  f.gateway.ready = true;
+  f.gateway.started = true;
+  assert.equal(f.state.claimDispatch('held-parent').reason, 'legacy-agent-route-not-unique');
+  return sibling;
+}
+
+async function assertHeldParentRoutedToSibling(f, sibling) {
+  await new Promise(resolve => setImmediate(resolve));
+  await f.gateway.recoveryPromise;
+  await f.gateway.consumer.waitForNativeWork();
+  assertRetired(f);
+  assert.equal(f.state.getMessage('held-parent').agentRoute, sibling.id);
+  assert.deepEqual(f.dispatched.map(message => message.id), ['held-parent']);
+}
+
+test('a live delete of one of two ready threads releases the held parent request to the other', async t => {
+  const f = fixture(t);
+  const sibling = heldParentWithTwoReadyThreads(f);
+  f.listeners.get('threadDelete')(f.child);
+  await assertHeldParentRoutedToSibling(f, sibling);
+});
+
+test('a reply lookup that finds one of two ready threads deleted releases the held parent request to the other', async t => {
+  const f = fixture(t);
+  const sibling = heldParentWithTwoReadyThreads(f);
+  f.gateway.markThreadDeliveryUnavailable(f.state.getMessage('owed-in-deleted-thread'), unknownChannel());
+  await assertHeldParentRoutedToSibling(f, sibling);
 });

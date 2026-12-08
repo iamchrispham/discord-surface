@@ -733,11 +733,14 @@ class SurfaceState {
   }
 
   retireDeletedThread(threadId) {
-    return this.transaction(() => {
-      const retired = threadEnrollmentHandlers.retireDeletedThread(this, threadId);
-      if (retired) replyLifecycleHandlers.settleDeletedThreadMessages.call(this, retired);
-      return retired;
+    const previous = threadEnrollmentHandlers.getThreadEnrollment(this, threadId);
+    const retired = this.transaction(() => {
+      const updated = threadEnrollmentHandlers.retireDeletedThread(this, threadId);
+      if (updated) replyLifecycleHandlers.settleDeletedThreadMessages.call(this, updated);
+      return updated;
     });
+    this._notifyThreadBoundaryTransition(previous, retired);
+    return retired;
   }
 
   ensureAutoEnrollmentMarker(channelId, sinceId) {

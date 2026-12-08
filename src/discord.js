@@ -793,7 +793,8 @@ class DiscordGateway {
     const controller = new AbortController();
     this.controllers.add(controller);
     const catchUp = () => this.catchUpLiveIntake({ channelId: thread.id });
-    const work = enrollPublicThread(this.state, this.client, thread.parentId, thread.id, controller.signal, cutoff)
+    const work = waitForRecoveryOperation(() => enrollPublicThread(this.state, this.client, thread.parentId, thread.id, controller.signal, cutoff),
+      controller.signal, Date.now() + this.recoveryTimeoutMs)
       .then(() => {
         this.autoEnrollments.delete(thread.id);
         for (const pending of waiting) this.boundMessage(pending);
@@ -809,6 +810,15 @@ class DiscordGateway {
     this.inFlight.add(work);
     work.finally(() => this.inFlight.delete(work));
     return true;
+  }
+
+  // Called once a recovery pass settles, outside its deadline, so a binding that turned ready while the Gateway runs
+  // keeps its marker through a later stop.
+  recordReadyBindingMarkers() {
+    if (this.stopping) return;
+    for (const binding of this.state.listBindings()) {
+      if (binding.active && binding.readiness === READINESS.READY) this.state.ensureAutoEnrollmentMarker(binding.channelId, this.autoEnrollmentSince);
+    }
   }
 
   retireDeletedThread(threadId) {
@@ -1698,8 +1708,6 @@ class DiscordGateway {
         failure ||= { ready: false, state: 'unavailable' };
         continue;
       }
-      // Recorded when the binding turns ready, so a thread created while the Gateway is later stopped still counts as new.
-      this.state.ensureAutoEnrollmentMarker(binding.channelId, this.autoEnrollmentSince);
       const finalWatermark = this.state.getIntakeWatermark(binding.channelId);
       const finalBinding = this.state.getBinding(binding.channelId);
       const liveCustodyAhead = finalWatermark?.last_seen_id && (!finalWatermark.recovered_through_id || compareDiscordIds(finalWatermark.last_seen_id, finalWatermark.recovered_through_id) > 0);

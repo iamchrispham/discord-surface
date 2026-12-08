@@ -222,3 +222,26 @@ test('the Gateway registers its thread create and delete listeners and removes t
   assert.equal(f.listeners.has('threadCreate'), false);
   assert.equal(f.listeners.has('threadDelete'), false);
 });
+
+test('a stop during a stalled automatic enrollment fetch returns without waiting for the fetch', { timeout: 10000 }, async t => {
+  const f = operatorThread(t);
+  let releaseFetch;
+  const stalled = new Promise(resolve => { releaseFetch = resolve; });
+  // A stop that waits on the fetch is released by this guard, so the test fails instead of hanging.
+  const guard = setTimeout(() => releaseFetch(), 5000);
+  t.after(() => { clearTimeout(guard); releaseFetch(); });
+  let fetchStarted;
+  const started = new Promise(resolve => { fetchStarted = resolve; });
+  const fetch = f.client.channels.fetch;
+  f.client.channels.fetch = async id => {
+    if (id === f.child.id) { fetchStarted(); await stalled; }
+    return fetch(id);
+  };
+  f.gateway.boundMessage(f.message('2001'));
+  await started;
+  let fetchSettled = false;
+  stalled.then(() => { fetchSettled = true; });
+  await f.gateway.stop();
+  assert.equal(fetchSettled, false);
+  assert.equal(f.state.getThreadEnrollment(f.child.id), null);
+});
