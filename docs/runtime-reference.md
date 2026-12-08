@@ -925,9 +925,9 @@ find the row and set the value back to what it should be:
 
 ```sh
 sqlite3 "$HOME/.config/discord-surface/surface.sqlite" \
-  "SELECT discord_id, generation, reply_next_part FROM messages WHERE abs(generation) > 9007199254740991 OR abs(reply_next_part) > 9007199254740991"
+  "SELECT discord_id, generation, reply_next_part FROM messages WHERE generation NOT BETWEEN -9007199254740991 AND 9007199254740991 OR reply_next_part NOT BETWEEN -9007199254740991 AND 9007199254740991"
 sqlite3 "$HOME/.config/discord-surface/surface.sqlite" \
-  "SELECT discord_id, part_index FROM reply_parts WHERE abs(part_index) > 9007199254740991"
+  "SELECT discord_id, part_index FROM reply_parts WHERE part_index NOT BETWEEN -9007199254740991 AND 9007199254740991"
 ```
 
 Only `status` sets aside a binding or topic publication whose `generation` holds one. The Gateway's
@@ -940,7 +940,7 @@ To repair the store, stop the Gateway, back up the database as above, and list t
 
 ```sh
 sqlite3 "$HOME/.config/discord-surface/surface.sqlite" \
-  "SELECT id, discord_id, kind, created_at FROM receipts WHERE abs(id) > 9007199254740991 ORDER BY id"
+  "SELECT id, discord_id, kind, created_at FROM receipts WHERE id NOT BETWEEN -9007199254740991 AND 9007199254740991 ORDER BY id"
 ```
 
 An id below the range comes only from a hand edit, so give that row back the id it had. Then move
