@@ -201,18 +201,20 @@ export async function dispatchAndObserve(
     logger?: (line: string) => void;
   } = {}
 ): Promise<DispatchReport> {
+  let refusalLogged = false;
+  const logRefusal = (error: unknown) => { refusalLogged ||= logFinalRefusal(messageId, error, options.logger); };
   const reportOutcome = (outcome: DispatchReport): DispatchReport => {
-    logFinalRefusal(messageId, outcome.error, options.logger);
+    logRefusal(outcome.error);
     try { options.onDispatchOutcome?.(outcome); } catch {}
     return outcome;
   };
-  // A refused outcome write ends the dispatch before any report, so it is logged as it leaves.
+  // A refused write can end the dispatch before any report, so it is logged as it leaves.
   const logRefused = <T>(stored: T | Promise<T>): T | Promise<T> => stored instanceof Promise
-    ? stored.catch((error: unknown) => { logFinalRefusal(messageId, error, options.logger); throw error; })
+    ? stored.catch((error: unknown) => { logRefusal(error); throw error; })
     : stored;
   let claimed: DispatchClaim;
   try {
-    const claim = untilStored(() => state.claimDispatch(messageId), options);
+    const claim = logRefused(untilStored(() => state.claimDispatch(messageId), options));
     claimed = claim instanceof Promise ? await claim : claim;
   } catch (error) {
     return reportOutcome({ status: 'rejected', message: state.getMessage(messageId), error: caughtError(error) });
@@ -276,9 +278,10 @@ export async function dispatchAndObserve(
 }
 
 // A refused message keeps holding its session, so this line is how an operator learns which message and why.
-function logFinalRefusal(messageId: string, error: unknown, logger: ((line: string) => void) | undefined): void {
-  if (!refusedByState(error)) return;
+function logFinalRefusal(messageId: string, error: unknown, logger: ((line: string) => void) | undefined): boolean {
+  if (!refusedByState(error)) return false;
   try { logger?.(`dispatch of message ${messageId} ended on a store refusal: ${caughtError(error).message}`); } catch {}
+  return true;
 }
 
 type StoreRetryOptions = { signal?: AbortSignal; stopSignal?: AbortSignal };

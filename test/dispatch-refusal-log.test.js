@@ -8,7 +8,7 @@ const { performance } = require('node:perf_hooks');
 const { DatabaseSync } = require('node:sqlite');
 const { DiscordGateway } = require('../src/discord');
 const { CodexProvider } = require('../src/native');
-const { MESSAGE_STATES, StaleGenerationError } = require('../src/state');
+const { MESSAGE_STATES, StaleGenerationError, StateCorruptError } = require('../src/state');
 const { CODEX_ID, fixture } = require('./surface-fixtures');
 const { consumerFor, fixture: courierFixture, humanMessage } = require('./courier-route-fixture');
 
@@ -139,6 +139,18 @@ for (const [write, run] of CODEX_CASES) {
     assert.equal(naming(h.lines, '200', failure).length, 1, `log lines: ${JSON.stringify(h.lines)}`);
   });
 }
+
+test('a refused claim logs its line even when the read that reports it fails too', async t => {
+  const h = codexGateway(t, submitted);
+  const claimFailure = missingColumnError();
+  let claimRefused = false;
+  failFor(h.state, 'claimDispatch', '200', () => { claimRefused = true; return claimFailure; });
+  const reads = failFor(h.state, 'getMessage', '200', () => claimRefused ? new StateCorruptError('message row is corrupt') : null);
+  await h.gateway.consumer.handleMessage(h.live('200')).catch(() => {});
+  await pause(20);
+  assert.ok(reads.length > 0);
+  assert.equal(naming(h.lines, '200', claimFailure).length, 1, `log lines: ${JSON.stringify(h.lines)}`);
+});
 
 test('a reply the store refuses after the dispatch was submitted logs no dispatch refusal', async t => {
   const h = codexGateway(t, submitted);
