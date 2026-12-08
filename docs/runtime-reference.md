@@ -943,45 +943,22 @@ sqlite3 "$HOME/.config/discord-surface/surface.sqlite" \
   "SELECT id, discord_id, kind, created_at FROM receipts WHERE id NOT BETWEEN -9007199254740991 AND 9007199254740991 ORDER BY id"
 ```
 
-Several reads take the newest receipt of a kind by its id, such as the latest acknowledgment
-outcome, so every receipt must keep its place in id order. Show the newest receipt still in range:
+Put the damaged receipt back at the id it had before the edit, taken from a backup made before it
+or from whoever made it, then reset the receipts entry in `sqlite_sequence`. Replace `ORIGINAL_ID`
+with that id and `EDITED_ID` with the id it holds now:
 
 ```sh
 sqlite3 "$HOME/.config/discord-surface/surface.sqlite" \
-  "SELECT id, created_at FROM receipts WHERE id <= 9007199254740991 ORDER BY id DESC LIMIT 1"
+  "UPDATE receipts SET id=ORIGINAL_ID WHERE id=EDITED_ID"
+sqlite3 "$HOME/.config/discord-surface/surface.sqlite" \
+  "UPDATE sqlite_sequence SET seq=(SELECT MAX(id) FROM receipts) WHERE name='receipts'"
 ```
 
-A listed receipt with an older `created_at` than that one, which includes any id below the range,
-was moved out of range by a hand edit. Give it back the id it had: the free id just after the newest
-receipt in range written at or before it. In the next two commands, replace `CREATED_AT` with its
-`created_at` and `LISTED_ID` with its id from the list:
-
-```sh
-sqlite3 "$HOME/.config/discord-surface/surface.sqlite" \
-  "SELECT MAX(id) + 1 FROM receipts WHERE id BETWEEN -9007199254740991 AND 9007199254740991 AND created_at <= 'CREATED_AT'"
-sqlite3 "$HOME/.config/discord-surface/surface.sqlite" \
-  "UPDATE receipts SET id=<id from the line above> WHERE id=LISTED_ID"
-```
-
-If the update fails with `UNIQUE constraint failed: receipts.id`, that id is taken. Use any free id
-between that receipt and the next one in range instead.
-
-Every receipt still listed was written after the sequence passed the range, so it is newer than every
-receipt in range. Move those to the ids just after the highest id in range, in the order they were
-written, and reset the receipts entry in `sqlite_sequence` so the next receipt follows them. The
-command moves only receipts written no earlier than the newest one in range, so a hand-edited
-receipt you have not put back stays where it is, `status` still lists it, and receipt writes keep
-failing until it is back in range:
-
-```sh
-sqlite3 "$HOME/.config/discord-surface/surface.sqlite" \
-  "CREATE TEMP TABLE moved AS SELECT id AS old, COALESCE((SELECT MAX(id) FROM receipts WHERE id <= 9007199254740991), 0) + ROW_NUMBER() OVER (ORDER BY id) AS new FROM receipts
-     WHERE id > 9007199254740991 AND created_at >= COALESCE((SELECT created_at FROM receipts WHERE id <= 9007199254740991 ORDER BY id DESC LIMIT 1), '');
-   UPDATE receipts SET id=(SELECT new FROM moved WHERE old=receipts.id) WHERE id IN (SELECT old FROM moved);
-   UPDATE sqlite_sequence SET seq=(SELECT MAX(id) FROM receipts) WHERE name='receipts';"
-```
-
-`status` then lists none of them, and the next start reads them like any other receipt.
+Once the list is empty, `status` lists none of them and the next start reads them like any other
+receipt. If the original id is not known, keep the Gateway stopped: several reads take the newest
+receipt of a kind by its id, such as the latest acknowledgment outcome, so a receipt given any other
+id can make them return the wrong one. Keep it stopped too if the list still shows receipts the
+Gateway wrote after the damaged one. Repairing either case needs the full recipe, tracked in #614.
 
 `status` reports pending custody and labels live permission, native approval, quota, billing,
 and connection gates. Simulated tests do not prove those live gates. Completion evidence and
