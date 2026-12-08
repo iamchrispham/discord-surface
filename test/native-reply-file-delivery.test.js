@@ -48,10 +48,9 @@ test('Codex and Claude file replies recover submitted and uncertain dispatch', a
     assert.deepEqual(calls[0].files[0].attachment, bytes);
     assert.equal(calls[0].files[0].name, 'answer.bin');
     f.state.markReplyPartSent(id, 0, sent.id);
-    assert.equal(fs.existsSync(manifest.stagedPath), true);
-    assert.equal(f.state.nativeReplyFilePreparation(id).phase, 'admitted');
-    assert.equal(f.state.releaseNativeReplyFilePreparation(id, manifest.preparationId).phase, 'released');
+    assert.equal(f.state.nativeReplyFilePreparation(id).phase, 'released');
     assert.equal(fs.existsSync(manifest.stagedPath), false);
+    assert.equal(f.state.releaseNativeReplyFilePreparation(id, manifest.preparationId).phase, 'released');
     });
   }
 });

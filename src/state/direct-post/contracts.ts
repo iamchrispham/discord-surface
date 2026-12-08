@@ -84,6 +84,7 @@ export interface DirectPostState {
   db: DirectPostDatabase;
   isAgentResultForWithdrawnRequest(packet: AgentMessage): boolean;
   activeFilePreparationCount?(): number;
+  releaseSentFilePreparations?(): number;
   transaction<T>(operation: () => T): T;
   directPostRows(requestId?: string | null, channelId?: string | null, relatedChannelIds?: readonly string[]): DirectPostReceiptRow[];
   listThreadEnrollments(parentChannelId?: string | null): Array<{ threadId: string; parentChannelId: string; active: boolean }>;
@@ -205,7 +206,8 @@ export interface DirectPostHandlers extends DirectPostRecoveryHandlers {
   findDirectPostFilePreparation(state: DirectPostState, requestId: string): DirectPostFilePreparation | null;
   beginDirectPostFilePreparation(state: DirectPostState, seed: DirectPostFilePreparationSeed): DirectPostFilePreparation;
   admitDirectPostFilePreparation(state: DirectPostState, preparationId: string, manifest: DirectPostFileManifest): DirectPostFilePreparation;
-  releaseDirectPostFilePreparation(state: DirectPostState, preparationId: string, removeFile: (preparation: DirectPostFilePreparation) => void): DirectPostFilePreparation;
+  releaseDirectPostFilePreparation(state: DirectPostState, preparationId: string, removeFile: (preparation: DirectPostFilePreparation) => void,
+    callerOwns?: boolean): DirectPostFilePreparation;
 }
 
 export interface SqlRow {

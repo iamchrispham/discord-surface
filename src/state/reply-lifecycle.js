@@ -62,7 +62,8 @@ function createReplyLifecycleHandlers({ assertProvider, assertText, assertUuid, 
             admittedFile.preparationId !== fileManifest.preparationId || admittedFile.stagedPath !== fileManifest.stagedPath ||
             admittedFile.filename !== fileManifest.filename || admittedFile.size !== fileManifest.size ||
             admittedFile.sha256 !== fileManifest.sha256 || admittedFile.caption !== fileManifest.caption ||
-            admittedFile.captionHash !== fileManifest.captionHash || admittedFile.caption !== text) {
+            admittedFile.captionHash !== fileManifest.captionHash || admittedFile.caption !== text ||
+            JSON.stringify(admittedFile.files) !== JSON.stringify(fileManifest.files)) {
             throw new BindingError('native reply file preparation is not admitted for this reply');
           }
         }
@@ -126,6 +127,7 @@ function createReplyLifecycleHandlers({ assertProvider, assertText, assertUuid, 
 
     markReplyPartSent(messageId, partIndex, replyMessageId) {
     assertText(replyMessageId, 'replyMessageId', 128);
+    let fileSent = false;
     const result = this.transaction(() => {
       const message = this.getMessage(messageId);
       if (!message) throw new BindingError('message is unknown');
@@ -135,6 +137,7 @@ function createReplyLifecycleHandlers({ assertProvider, assertText, assertUuid, 
       if (!part) throw new BindingError('reply part is unknown');
       if (part.state === 'sent') return message;
       this.db.prepare("UPDATE reply_parts SET state='sent', message_id=?, error=NULL, updated_at=? WHERE discord_id=? AND part_index=?").run(replyMessageId, now(), messageId, partIndex);
+      fileSent = Boolean(part.file_manifest);
       const remaining = this.db.prepare("SELECT COUNT(*) AS count FROM reply_parts WHERE discord_id=? AND state<>'sent'").get(messageId).count;
       if (Number(remaining) === 0) {
         this.db.prepare('UPDATE messages SET state=?, reply_message_id=?, error=NULL, updated_at=? WHERE discord_id=? AND state=?')
@@ -146,6 +149,7 @@ function createReplyLifecycleHandlers({ assertProvider, assertText, assertUuid, 
       }
       return this.getMessage(messageId);
     });
+    if (fileSent) this.releaseSentFilePreparations?.();
     return result;
   },
 
@@ -224,6 +228,7 @@ function createReplyLifecycleHandlers({ assertProvider, assertText, assertUuid, 
 
     reconcileReplyDelivery(messageId, resolution, { partIndex = null, replyMessageId = null } = {}) {
     if (!['sent', 'not_sent'].includes(resolution)) throw new BindingError('reply resolution must be sent or not_sent');
+    let fileSent = false;
     const result = this.transaction(() => {
       const message = this.getMessage(messageId);
       if (!message || ![MESSAGE_STATES.REPLY_FAILED, MESSAGE_STATES.REPLY_UNKNOWN].includes(message.state)) {
@@ -243,6 +248,7 @@ function createReplyLifecycleHandlers({ assertProvider, assertText, assertUuid, 
       if (!part || !['sending', 'failed', 'unknown'].includes(part.state)) throw new BindingError('reply part does not need sent reconciliation');
       this.db.prepare("UPDATE reply_parts SET state='sent', message_id=?, error=NULL, updated_at=? WHERE discord_id=? AND part_index=?")
         .run(replyMessageId, now(), messageId, partIndex);
+      fileSent = Boolean(part.file_manifest);
       const remaining = this.db.prepare("SELECT COUNT(*) AS count FROM reply_parts WHERE discord_id=? AND state<>'sent'").get(messageId).count;
       if (Number(remaining) === 0) {
         this.db.prepare('UPDATE messages SET state=?, reply_message_id=?, error=NULL, updated_at=? WHERE discord_id=?')
@@ -255,6 +261,7 @@ function createReplyLifecycleHandlers({ assertProvider, assertText, assertUuid, 
       }
       return this.getMessage(messageId);
     });
+    if (fileSent) this.releaseSentFilePreparations?.();
     return result;
   }
   };

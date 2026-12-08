@@ -283,7 +283,7 @@ test('real default MCP handshake exposes the shared ACK branch and delegates pos
       const reply = tools.find(tool => tool.name === 'reply');
       assert.deepEqual(reply.inputSchema.required, ['messageId', 'generation', 'text']);
       assert.equal(reply.inputSchema.additionalProperties, false);
-      assert.deepEqual(Object.keys(reply.inputSchema.properties).sort(), ['generation', 'messageId', 'text']);
+      assert.deepEqual(Object.keys(reply.inputSchema.properties).sort(), ['files', 'generation', 'messageId', 'text']);
 
       await assert.rejects(
         client.callTool({ name: 'acknowledge', arguments: { messageId: '2001', generation: f.binding.generation + 1 } }),

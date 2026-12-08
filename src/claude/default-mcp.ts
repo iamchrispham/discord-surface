@@ -1,6 +1,8 @@
+import * as path from 'node:path';
 import type { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CLAUDE_PICKUP_ACKNOWLEDGMENT } from '../acknowledgment/pickup';
-import type { ClaudeDefaultMcp, ClaudeDefaultMcpState } from './channel-contracts';
+import { DIRECT_POST_FILE_LIMITS } from '../direct-post-file';
+import type { ClaudeDefaultMcp, ClaudeDefaultMcpState, ClaudeNativeReplyInput } from './channel-contracts';
 
 const { recordNativeAcknowledgment } = require('../acknowledgment') as typeof import('../acknowledgment');
 const requireInstalled = require;
@@ -10,7 +12,17 @@ const DISCORD_FORMATTING_NOTE =
   'Discord renders headings, bold, italics, lists, quotes, code blocks, small -# subtext lines and masked links, but not markdown tables, which show as raw pipe characters, so use a short list instead of a table. ' +
   'Lead a long answer with what the reader needs, the decision, the finding or the ask, in a few formatted lines: bold the line that matters most, keep lists short, use headings only where they help a reader find things, and put commands and ids in code formatting. ' +
   'Put file paths, links and other record-keeping at the end, not the start. ' +
-  'Send a long document as a file attachment instead of pasting it, and open the file with that same summary, because Discord previews only its first lines.';
+  'Send a long document as a file attachment instead of pasting it, and open the file with that same summary, because Discord previews only its first lines. ' +
+  "When the operator should read a local file, attach it with the reply tool's files list instead of pasting its local path, which opens nothing on a phone.";
+
+// Only paths the session lists become attachments, and a relative one would resolve against this server's directory, not the session's.
+function prepareReplyFiles(state: ClaudeDefaultMcpState, reply: ClaudeNativeReplyInput & { text: string }, files: unknown): unknown {
+  if (!Array.isArray(files) || files.some(file => typeof file !== 'string' || !path.isAbsolute(file))) {
+    throw new Error('reply files must be a list of absolute paths');
+  }
+  if (typeof state.prepareNativeReplyFile !== 'function') throw new Error('reply files are unavailable');
+  return state.prepareNativeReplyFile({ ...reply, stateDir: path.dirname(state.dbPath), sourcePath: files, caption: reply.text });
+}
 
 export function createDefaultMcp({ nativeId, state }: { nativeId: string; state: ClaudeDefaultMcpState }): ClaudeDefaultMcp<StdioServerTransport> {
   const { Server } = requireInstalled('@modelcontextprotocol/sdk/server/index.js') as {
@@ -47,7 +59,14 @@ export function createDefaultMcp({ nativeId, state }: { nativeId: string; state:
         properties: {
           messageId: { type: 'string' },
           generation: { type: 'integer', minimum: 1 },
-          text: { type: 'string', minLength: 1, maxLength: 10000 }
+          text: { type: 'string', minLength: 1, maxLength: 10000 },
+          files: {
+            type: 'array',
+            description: 'Absolute paths of local files to send in the same message as the text, which must then fit one 2,000-character message. At most 10 files and 20 MiB together.',
+            items: { type: 'string', minLength: 1 },
+            minItems: 1,
+            maxItems: DIRECT_POST_FILE_LIMITS.maxFiles
+          }
         },
         required: ['messageId', 'generation', 'text'],
         additionalProperties: false
@@ -66,13 +85,9 @@ export function createDefaultMcp({ nativeId, state }: { nativeId: string; state:
       return { content: [{ type: 'text', text: JSON.stringify(result) }] };
     }
     if (params.name !== 'reply') throw new Error('unknown Claude channel tool');
-    const result = state.recordNativeReply({
-      provider: 'claude',
-      messageId: args.messageId as string,
-      nativeId,
-      generation: args.generation as number,
-      text: args.text as string
-    });
+    const reply = { provider: 'claude' as const, messageId: args.messageId as string, nativeId, generation: args.generation as number };
+    const fileManifest = args.files === undefined ? null : prepareReplyFiles(state, { ...reply, text: args.text as string }, args.files);
+    const result = state.recordNativeReply({ ...reply, text: args.text as string, ...(fileManifest ? { fileManifest } : {}) });
     return { content: [{ type: 'text', text: result.duplicate ? 'Already recorded.' : 'Recorded.' }] };
   });
   mcp.transportFactory = () => new StdioServerTransport();

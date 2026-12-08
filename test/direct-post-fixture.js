@@ -1,6 +1,8 @@
+const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { execFileSync, spawn } = require('node:child_process');
 const { SurfaceState, READINESS, DIRECT_POST_OUTCOMES: stateOutcomes } = require('../src/state');
 const { THREAD_STATES } = require('../src/state/thread-enrollment');
 
@@ -99,4 +101,49 @@ function preparationSeed(f, preparationId, overrides = {}) {
   };
 }
 
-module.exports = { CODEX, CLAUDE, fixture, agentFixture, response, fetchRecorder, multipartRecorder, preparationSeed };
+// The one writer a swapped-in FIFO gets: it frees a reader blocked on the FIFO and exits on its own within 10 seconds.
+const FIFO_WRITER = "const fs = require('node:fs'); setTimeout(() => process.exit(0), 9000); " +
+  "setTimeout(() => fs.open(process.argv[1], 'w', (error, fd) => { if (!error) { fs.writeSync(fd, 'x'); fs.closeSync(fd); } process.exit(0); }), 500);";
+
+// Runs action while fs[method] swaps file for a FIFO, after the call for statSync and before it for openSync.
+async function withFifoSwap(file, method, action) {
+  const original = fs[method];
+  let writerExit = null;
+  const swap = () => {
+    if (writerExit) return;
+    fs.unlinkSync(file);
+    execFileSync('mkfifo', [file]);
+    const writer = spawn(process.execPath, ['-e', FIFO_WRITER, file], { stdio: 'ignore' });
+    writerExit = new Promise(resolve => writer.once('exit', resolve));
+  };
+  fs[method] = function swapping(target, ...rest) {
+    const hit = path.resolve(String(target)) === file;
+    if (hit && method === 'openSync') swap();
+    const result = original.call(this, target, ...rest);
+    if (hit && method === 'statSync') swap();
+    return result;
+  };
+  let outcome;
+  try {
+    outcome = { value: await action() };
+  } catch (error) {
+    outcome = { error };
+  } finally {
+    fs[method] = original;
+  }
+  let waited = false;
+  if (writerExit) {
+    // The writer only finds a reader if the code under test opened the FIFO blocking, so an early exit means it waited.
+    waited = await Promise.race([writerExit.then(() => true), new Promise(resolve => setTimeout(resolve, 300, false))]);
+    let reader = null;
+    try { reader = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK); } catch {}
+    await writerExit;
+    if (reader !== null) fs.closeSync(reader);
+  }
+  if (outcome.error) throw outcome.error;
+  assert.ok(writerExit, `fs.${method} never reached ${file}`);
+  assert.equal(waited, false, 'the read waited for the FIFO writer instead of refusing at open');
+  return outcome.value;
+}
+
+module.exports = { CODEX, CLAUDE, fixture, agentFixture, response, fetchRecorder, multipartRecorder, preparationSeed, withFifoSwap };

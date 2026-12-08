@@ -79,32 +79,38 @@ function peerTransport(hooks = {}) {
 // Simulate a file that changes between the producer read and the consumer read:
 // patch fs.readFileSync so the first read of `file` returns its bytes and then
 // rewrites the file on disk. With the F1 handoff there is exactly one read.
-function mutateAfterFirstRead(file, replacement) {
-  const original = fs.readFileSync;
+// A read counts whether it names the file or a descriptor opened on it.
+function afterFirstRead(file, change) {
+  const originalRead = fs.readFileSync;
+  const originalOpen = fs.openSync;
+  const descriptors = new Set();
   let reads = 0;
+  fs.openSync = function patchedOpen(target, ...args) {
+    const fd = originalOpen.call(this, target, ...args);
+    if (path.resolve(String(target)) === path.resolve(file)) descriptors.add(fd);
+    return fd;
+  };
   fs.readFileSync = function patched(target, ...args) {
-    const value = original.call(this, target, ...args);
-    if (path.resolve(String(target)) === path.resolve(file)) {
+    const value = originalRead.call(this, target, ...args);
+    const source = typeof target === 'number' ? descriptors.delete(target) : path.resolve(String(target)) === path.resolve(file);
+    if (source) {
       reads += 1;
-      if (reads === 1) fs.writeFileSync(file, replacement);
+      if (reads === 1) {
+        change();
+        descriptors.clear();
+      }
     }
     return value;
   };
-  return { reads: () => reads, restore: () => { fs.readFileSync = original; } };
+  return { reads: () => reads, restore: () => { fs.readFileSync = originalRead; fs.openSync = originalOpen; } };
+}
+
+function mutateAfterFirstRead(file, replacement) {
+  return afterFirstRead(file, () => fs.writeFileSync(file, replacement));
 }
 
 function unlinkAfterFirstRead(file) {
-  const original = fs.readFileSync;
-  let reads = 0;
-  fs.readFileSync = function patched(target, ...args) {
-    const value = original.call(this, target, ...args);
-    if (path.resolve(String(target)) === path.resolve(file)) {
-      reads += 1;
-      if (reads === 1) fs.unlinkSync(file);
-    }
-    return value;
-  };
-  return { reads: () => reads, restore: () => { fs.readFileSync = original; } };
+  return afterFirstRead(file, () => fs.unlinkSync(file));
 }
 
 function countRecoveries(state) {
