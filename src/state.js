@@ -732,6 +732,14 @@ class SurfaceState {
     return threadEnrollmentHandlers.deactivateThreadEnrollments(this, parentChannelId, expectedBinding);
   }
 
+  retireDeletedThread(threadId) {
+    return this.transaction(() => {
+      const retired = threadEnrollmentHandlers.retireDeletedThread(this, threadId);
+      if (retired) replyLifecycleHandlers.settleDeletedThreadMessages.call(this, retired);
+      return retired;
+    });
+  }
+
   _hasActiveThreadEnrollments(parentChannelId) {
     return Boolean(this.db.prepare('SELECT 1 FROM thread_enrollments WHERE parent_channel_id=? AND active=1 LIMIT 1').get(parentChannelId));
   }

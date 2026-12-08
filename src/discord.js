@@ -16,7 +16,7 @@ const { BindingError, DISPATCH_OUTCOMES, MESSAGE_STATES, READINESS, RECOVERY_LIM
 const { CLAUDE_ENDPOINT_UNAVAILABLE_PREFIX } = require('./ordinary/constants');
 const { conductorMarkerMatches } = require('./topic');
 const { readDirectPostFileSnapshot } = require('./direct-post-file');
-const { assertPublicThread, historyPermission, recoverThread } = require('./discord/thread-enrollment');
+const { assertPublicThread, enrollPublicThread, historyPermission, isAutoEnrollableThread, recoverThread, THREAD_ENROLLMENT_BOUNDARIES } = require('./discord/thread-enrollment');
 const {
   caughtError,
   caughtField,
@@ -205,6 +205,7 @@ function eventToInput(message) {
   }
   return {
     id: message.id,
+    type: message.type,
     guildId: message.guildId,
     channelId: message.channelId,
     authorId: message.author?.id,
@@ -269,6 +270,7 @@ class DiscordGateway {
     this.controllers = new Set();
     this.receiptControllers = new Set();
     this.inFlight = new Set();
+    this.autoEnrollments = new Map();
     this.stopping = false;
     this.state.setThreadBoundaryObserver?.((previous, updated) => this.noteThreadBoundaryTransition(previous, updated));
     this.stopPromise = null;
@@ -431,6 +433,7 @@ class DiscordGateway {
       if (this.stopping) return;
       let handoffRecovery = null;
       let route = this.state.getMessageRoute(message?.channelId);
+      if (!route && this.autoEnrollThread(message?.channel, message)) return;
       const authorityId = route?.binding.channelId || message?.channelId;
       if (typeof authorityId === 'string') {
         handoffRecovery = this.state.recoverInterruptedOrdinaryHandoffIntake?.(authorityId);
@@ -511,7 +514,13 @@ class DiscordGateway {
       if (!this.started) return Promise.resolve({ ready: false, state: this.starting ? 'starting' : 'stopped' });
       return this.beginReconnectRecovery(`shard-ready${shardId === undefined ? '' : ` (${shardId})`}`);
     }, log);
+    this.boundThreadCreate = guardListener('Discord thread create', (thread, newlyCreated) => {
+      if (newlyCreated === true) this.autoEnrollThread(thread);
+    }, log);
+    this.boundThreadDelete = guardListener('Discord thread delete', thread => { this.retireDeletedThread(thread?.id); }, log);
     this.client.on('messageCreate', this.boundMessage);
+    this.client.on?.('threadCreate', this.boundThreadCreate);
+    this.client.on?.('threadDelete', this.boundThreadDelete);
     this.client.on?.('interactionCreate', this.boundInteraction);
     this.client.on?.('shardResume', this.boundResume);
     this.client.on?.('resume', this.boundResume);
@@ -760,6 +769,40 @@ class DiscordGateway {
       try { this.state.setBindingReadiness(binding.channelId, READINESS.RECOVERING, detail, binding); }
       catch (error) { this.logger(`Discord disconnect readiness update failed: ${caughtError(error).message}`); }
     }
+  }
+
+  // A message that arrives before its thread's enrollment is recorded is held, then taken in once the route exists.
+  autoEnrollThread(thread, message = null) {
+    if (this.stopping || !thread) return false;
+    const held = this.autoEnrollments.get(thread.id);
+    if (held) {
+      if (message) held.push(message);
+      return true;
+    }
+    if (!isAutoEnrollableThread(this.state, thread, this.state.requireConfig().operatorId)) return false;
+    const waiting = message ? [message] : [];
+    this.autoEnrollments.set(thread.id, waiting);
+    const controller = new AbortController();
+    this.controllers.add(controller);
+    const catchUp = () => this.catchUpLiveIntake({ channelId: thread.id });
+    const work = enrollPublicThread(this.state, this.client, thread.parentId, thread.id, controller.signal, THREAD_ENROLLMENT_BOUNDARIES.CREATION)
+      .then(() => {
+        this.autoEnrollments.delete(thread.id);
+        for (const pending of waiting) this.boundMessage(pending);
+        return catchUp().catch(error => this.recoveryHandoff.retry(`live intake ${thread.id}`, catchUp, error));
+      }, error => this.logger(`thread enrollment for ${thread.id} failed: ${caughtError(error).message}`))
+      .finally(() => {
+        this.controllers.delete(controller);
+        this.autoEnrollments.delete(thread.id);
+      });
+    this.inFlight.add(work);
+    work.finally(() => this.inFlight.delete(work));
+    return true;
+  }
+
+  retireDeletedThread(threadId) {
+    if (typeof threadId !== 'string' || !this.state.getThreadEnrollment(threadId)?.active) return null;
+    return this.state.retireDeletedThread(threadId);
   }
 
   async catchUpLiveIntake(message) {

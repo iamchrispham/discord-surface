@@ -225,6 +225,19 @@ export function createThreadEnrollmentHandlers({
       return rows.length;
     },
 
+    // The caller holds the transaction, so the owed messages settle in the same commit as the retirement.
+    retireDeletedThread(state, threadId) {
+      const existing = handlers.getThreadEnrollment(state, threadId);
+      if (!existing?.active) return null;
+      const detail = THREAD_DEACTIVATION_DETAILS.DELETED;
+      state.db.prepare('UPDATE thread_enrollments SET state=?, active=0, detail=?, updated_at=? WHERE thread_id=? AND active=1')
+        .run(states.UNAVAILABLE, detail, now(), threadId);
+      state.receipt(null, THREAD_RECEIPT_KINDS.BOUNDARY, {
+        threadId, parentChannelId: existing.parentChannelId, state: states.UNAVAILABLE, detail
+      });
+      return handlers.getThreadEnrollment(state, threadId);
+    },
+
     setThreadBaseline(state, threadId, latestId, expectedBinding = null, expectedEnrollment = undefined) {
       assertText(threadId, 'threadId', 128);
       if (latestId !== null) assertText(latestId, 'latestId', 128);

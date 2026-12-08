@@ -259,6 +259,8 @@ const GUARDED_SITES = {
   'Discord shard disconnect': 'the reconnect that follows recovers every binding',
   'Discord shard ready': 'reads no database before its async recovery, which catches its own errors',
   'Discord shard reconnecting': 'the reconnect that follows recovers every binding',
+  'Discord thread create': 'an unenrolled thread is enrolled again by its next message, whose live path hands off',
+  'Discord thread delete': 'an enrollment left active is retired by the next recovery read or reply lookup that finds the thread gone',
   'courier pickup deadline': 'catches its own database call',
   'deferred handoff recovery': 'reads no database before its caught async work, and the pending handoff poll requeues',
   'intake boundary retry': `${HANDOFF}: the retry is scheduled again`,
@@ -312,7 +314,8 @@ const LOGGED_CATCHES = {
     'Discord interaction rejection callback failed': 'the rejection reply is ephemeral and holds no custody',
     'Discord disconnect readiness update failed': 'the reconnect that follows marks every binding recovering itself',
     'Deferred ordinary handoff recovery failed': 'the pending handoff poll requeues its channels from the database',
-    'Claude endpoint recovery failed': HANDS_OFF
+    'Claude endpoint recovery failed': HANDS_OFF,
+    'thread enrollment for': 'no enrollment was written, and the next message in the thread runs it again from Discord history'
   },
   'src/discord/lifecycle.js': {
     'Discord application command registration failed': 'registers the slash command and holds no custody'
