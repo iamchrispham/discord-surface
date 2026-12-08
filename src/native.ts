@@ -198,12 +198,18 @@ export async function dispatchAndObserve(
     onDispatchOutcome?: (outcome: unknown) => void;
     onNativeUnavailable?: (message: NativeMessage, error: unknown, outcome: DispatchOutcome) => void;
     onSubmitted?: (message: NativeMessage | null | undefined) => void;
+    logger?: (line: string) => void;
   } = {}
 ): Promise<DispatchReport> {
   const reportOutcome = (outcome: DispatchReport): DispatchReport => {
+    logFinalRefusal(messageId, outcome.error, options.logger);
     try { options.onDispatchOutcome?.(outcome); } catch {}
     return outcome;
   };
+  // A refused outcome write ends the dispatch before any report, so it is logged as it leaves.
+  const logRefused = <T>(stored: T | Promise<T>): T | Promise<T> => stored instanceof Promise
+    ? stored.catch((error: unknown) => { logFinalRefusal(messageId, error, options.logger); throw error; })
+    : stored;
   let claimed: DispatchClaim;
   try {
     const claim = untilStored(() => state.claimDispatch(messageId), options);
@@ -215,7 +221,7 @@ export async function dispatchAndObserve(
   const message = claimed.message as NativeMessage;
   const markUncertain = (error: unknown): DispatchReport | Promise<DispatchReport> => {
     const report = (marked: NativeMessage | null | undefined) => reportOutcome({ status: DISPATCH_STATUSES.UNCERTAIN, message: marked, error });
-    const stored = untilStored(() => state.markUncertain(message.id, error), options);
+    const stored = logRefused(untilStored(() => state.markUncertain(message.id, error), options));
     return stored instanceof Promise ? stored.then(report) : report(stored);
   };
   const provider = providers[message.provider];
@@ -251,7 +257,7 @@ export async function dispatchAndObserve(
     // Only the provider's own dispatch can refuse: a hold or a stand-in outcome leaves the message for a later attempt.
     // A stopping Gateway sends no notice, so a refusal then leaves the message for the next start to try.
     const failed = attempted && outcome.refused === true && options.stopping?.() !== true;
-    const stored = untilStored(() => failed ? state.markDispatchFailed(message.id, error) : state.markNotSubmitted(message.id, error), options);
+    const stored = logRefused(untilStored(() => failed ? state.markDispatchFailed(message.id, error) : state.markNotSubmitted(message.id, error), options));
     const marked = stored instanceof Promise ? await stored : stored;
     return reportOutcome({
       status: DISPATCH_STATUSES.NOT_SUBMITTED,
@@ -261,12 +267,18 @@ export async function dispatchAndObserve(
     });
   }
   if (outcome.status === DISPATCH_STATUSES.UNCERTAIN) return markUncertain(error);
-  const stored = untilStored(() => state.markSubmitted(message.id, cursor || null, marker), options);
+  const stored = logRefused(untilStored(() => state.markSubmitted(message.id, cursor || null, marker), options));
   const submitted = stored instanceof Promise ? await stored : stored;
   reportOutcome({ status: DISPATCH_STATUSES.SUBMITTED, message: submitted });
   try { options.onSubmitted?.(submitted); } catch {}
   const observation = await observeSubmitted(state, submitted as NativeMessage, provider, options);
   return observation;
+}
+
+// A refused message keeps holding its session, so this line is how an operator learns which message and why.
+function logFinalRefusal(messageId: string, error: unknown, logger: ((line: string) => void) | undefined): void {
+  if (!refusedByState(error)) return;
+  try { logger?.(`dispatch of message ${messageId} ended on a store refusal: ${caughtError(error).message}`); } catch {}
 }
 
 type StoreRetryOptions = { signal?: AbortSignal; stopSignal?: AbortSignal };
