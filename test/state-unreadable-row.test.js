@@ -217,7 +217,7 @@ function readyMessage(state, id) {
 function agentRequest(state, id, route, packet = { kind: 'request', target: { channelId: 'channel-codex' } }) {
   state.db.prepare('UPDATE messages SET content=? WHERE discord_id=?').run(`discord-tether:agent:v1:${id}`, id);
   state.receipt(id, 'agent-message', { packet });
-  state.receipt(id, 'legacy-agent-request-route', route);
+  if (route) state.receipt(id, 'legacy-agent-request-route', route);
 }
 
 const goodRoute = { threadId: 'thread-1', parentChannelId: 'channel-codex', guildId: 'guild-1', provider: 'codex', nativeId: CODEX_ID, generation: 1 };
@@ -230,6 +230,8 @@ const UNREADABLE = [
     (state, id) => agentRequest(state, id, goodRoute, { kind: 'result' })],
   ['a legacy route receipt on a request packet with no target', /agent request packet has no target/,
     (state, id) => agentRequest(state, id, goodRoute, { kind: 'request' })],
+  ['a request packet with no target and no legacy route receipt', /agent request packet has no target/,
+    (state, id) => agentRequest(state, id, null, { kind: 'request' })],
   ['a decision origin with a missing field', /decision interaction origin is invalid/,
     (state, id) => state.receipt(id, 'interaction-origin', { source: 'decision-component' })]
 ];
