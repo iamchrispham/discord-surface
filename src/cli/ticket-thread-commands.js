@@ -5,7 +5,9 @@ const { isDeletedChannelError } = require('../discord/recovery-fetch');
 const { resolveDirectBinding } = require('../direct-post');
 const { GATEWAY_CAPABILITIES } = require('../ordinary-bind/constants');
 const { completeCommandCleanup } = require('./command-cleanup');
-const { findTicketThread, findTicketThreadById, recordTicketThreadArchived, recordTicketThreadOpened } = require('../state/ticket-threads');
+const {
+  claimTicketOpen, findTicketThread, findTicketThreadById, recordTicketThreadArchived, recordTicketThreadOpened, releaseTicketOpen
+} = require('../state/ticket-threads');
 
 // The ticket is also the thread name, and Discord trims names and caps them at 100 characters.
 function ticketName(value) {
@@ -76,12 +78,14 @@ async function threadOpen(args, dependencies = {}) {
   const controller = new AbortController();
   const stop = () => controller.abort();
   let client;
+  let claim = null;
   let hadBodyFailure = false;
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
   try {
     const ticket = ticketName(required(args, 'ticket'));
     const binding = await callerBinding(state, args, dependencies);
+    claim = claimTicketOpen(state, binding.channelId, ticket);
     const recorded = findTicketThread(state, binding.channelId, ticket);
     const wasActive = Boolean(recorded && state.getThreadEnrollment(recorded.threadId)?.active);
     const discord = install('discord.js');
@@ -96,7 +100,7 @@ async function threadOpen(args, dependencies = {}) {
       requiredCapability: GATEWAY_CAPABILITIES.threadEnrollmentRecoveryWake
     });
     const latest = findTicketThreadById(state, binding.channelId, opened.threadId);
-    if (latest?.nativeId !== binding.nativeId || latest?.provider !== binding.provider) {
+    if (latest?.nativeId !== binding.nativeId || latest?.provider !== binding.provider || latest?.generation !== binding.generation) {
       assertStillBound(state, binding);
       recordTicketThreadOpened(state, binding, { ticket, threadId: opened.threadId, created: false });
     }
@@ -113,6 +117,7 @@ async function threadOpen(args, dependencies = {}) {
       () => process.off('SIGINT', stop),
       () => process.off('SIGTERM', stop),
       () => client?.destroy(),
+      () => claim && releaseTicketOpen(state, claim),
       () => state.close()
     ], hadBodyFailure);
   }
@@ -132,8 +137,8 @@ async function threadArchive(args, dependencies = {}) {
     const binding = await callerBinding(state, args, dependencies);
     const opened = findTicketThreadById(state, binding.channelId, threadId);
     if (!opened) throw new Error('Thread was not opened as a ticket thread under this binding');
-    if (opened.provider !== binding.provider || opened.nativeId !== binding.nativeId) {
-      throw new Error('Thread was not opened by this session');
+    if (opened.provider !== binding.provider || opened.nativeId !== binding.nativeId || opened.generation !== binding.generation) {
+      throw new Error('Thread was not opened by this session and binding generation, so open the ticket again to take it over');
     }
     const discord = install('discord.js');
     client = new discord.Client({ intents: [discord.GatewayIntentBits.Guilds], rest: { timeout: RECOVERY_LIMITS.timeoutMs } });

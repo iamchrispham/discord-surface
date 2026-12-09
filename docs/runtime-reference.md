@@ -85,7 +85,8 @@ Gateway recovers it. A post into the thread does not wait for that, the same as 
 bound channel.
 
 Opening the same ticket again in the same binding returns its thread, archived or not, and creates
-nothing. If an earlier open stopped after Discord created the thread but before the adapter
+nothing. Opens of one ticket run one at a time: a second open while the first is still running
+exits with an error naming the running process. If an earlier open stopped after Discord created the thread but before the adapter
 recorded it, the next open adopts that thread: the active thread the bot owns under the bound
 channel with the ticket's name. If Discord reports the recorded thread deleted, the next open
 creates a new one. After an unbind and a new bind, opening the ticket enrolls its thread again
@@ -110,9 +111,9 @@ node src/cli.js thread-archive --state-dir "$HOME/.config/discord-surface" \
   --thread-id TICKET_THREAD_ID
 ```
 
-Only the session that opened the thread, under the same binding, can archive it. A thread opened
-under another binding, a thread enrolled any other way, and a thread another session opened are
-refused. Archiving never deletes or locks the thread. It stays enrolled, so the operator's next
+Only the session that opened the thread, under the same binding and generation, can archive it.
+After a rebind, open the ticket again to take its thread over. A thread opened under another
+binding, a thread enrolled any other way, and a thread another session opened are refused. Archiving never deletes or locks the thread. It stays enrolled, so the operator's next
 message there reopens it and reaches the same session, read after the thread's own cursor with no
 replay. Archiving a thread that is already archived changes nothing on Discord. If the binding
 changes while either command waits on Discord, the command exits with an error before its next

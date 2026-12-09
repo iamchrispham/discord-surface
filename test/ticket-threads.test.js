@@ -186,6 +186,34 @@ test('a binding that changes while the command waits on Discord stops the open a
   assert.equal(f.creates.length, 1);
 });
 
+test('opens of one ticket run one at a time, and a claim left by a stopped process does not block', async t => {
+  const f = fixture(t);
+  const outcomes = await Promise.allSettled([threadOpen(f.args({ ticket: 'MOB-653' }), f.deps), threadOpen(f.args({ ticket: 'MOB-653' }), f.deps)]);
+  assert.deepEqual(outcomes.map(outcome => outcome.status).sort(), ['fulfilled', 'rejected']);
+  assert.match(outcomes.find(outcome => outcome.status === 'rejected').reason.message, /Another thread-open for ticket MOB-653 is running/);
+  assert.equal(f.creates.length, 1);
+
+  f.state.receipt(null, 'ticket-thread-open-claimed', { channelId: '1000', ticket: 'MOB-654', claimId: 'stopped-process',
+    ownerPid: 2147483646, ownerStartTime: null, ownerCommand: null });
+  const opened = await threadOpen(f.args({ ticket: 'MOB-654' }), f.deps);
+  assert.equal(opened.created, true);
+});
+
+test('after a new bind the same session archives a ticket thread only once it opens the ticket again', async t => {
+  const f = fixture(t);
+  const opened = await threadOpen(f.args({ ticket: 'MOB-652' }), f.deps);
+  f.state.unbind('1000', { expectedBinding: f.state.getBinding('1000') });
+  f.state.rebind({ channelId: '1000', guildId: 'guild', provider: 'codex', nativeId: NATIVE, workspace: f.dir,
+    conductorId: 'conductor-1000', repoKey: 'repo:1000' }, { intakeCutoff: '0' });
+  const generation = String(f.state.getBinding('1000').generation);
+  assert.notEqual(generation, '1');
+  await assert.rejects(threadArchive(f.args({ 'thread-id': opened.threadId, generation }), f.deps), /not opened by this session/);
+  const again = await threadOpen(f.args({ ticket: 'MOB-652', generation }), f.deps);
+  assert.equal(again.threadId, opened.threadId);
+  const archived = await threadArchive(f.args({ 'thread-id': opened.threadId, generation }), f.deps);
+  assert.equal(archived.archived, true);
+});
+
 test('a new ticket thread asks Discord for the 7-day auto-archive', async t => {
   const f = fixture(t);
   await threadOpen(f.args({ ticket: 'MOB-641' }), f.deps);
