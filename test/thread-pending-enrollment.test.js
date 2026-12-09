@@ -39,6 +39,11 @@ function serviceUnavailable() {
   return Object.assign(new Error('Service Unavailable'), { status: 503 });
 }
 
+// Holds the parent until it is reconciled, where a connect timeout is retried on its own.
+function missingAccess() {
+  return Object.assign(new Error('Missing Access'), { status: 403, code: 50001 });
+}
+
 // The live sequence: the operator creates a thread under the bound parent, Discord posts its thread-created notice in
 // the parent, and the first message arrives while the catch-up's read of the parent fails.
 async function createThreadWhileParentReadFails(t, failure, { retryDelayMs = 5 } = {}) {
@@ -104,12 +109,12 @@ test('an automatic enrollment held by a parent read that failed turns ready and 
 });
 
 test('a pending automatic enrollment whose parent stays unavailable is retried and logged by thread id', async t => {
-  const { f, logs } = await createThreadWhileParentReadFails(t, connectTimeout);
+  const { f, logs } = await createThreadWhileParentReadFails(t, missingAccess);
   assertHeldSequence(f);
   assert.equal(f.state.getBinding(f.parent.id).readiness, READINESS.UNAVAILABLE);
   const named = line => line.includes(`thread enrollment ${f.child.id}`) && line.includes(`parent ${f.parent.id} is unavailable`);
   await until(f, () => logs.some(named), 'a log line naming the pending thread and its parent');
-  assert.match(logs.find(named), /Connect Timeout Error/);
+  assert.match(logs.find(named), /Missing Access/);
   const recoveries = () => f.state.db.prepare("SELECT COUNT(*) AS count FROM receipts WHERE kind='binding-readiness'").get().count;
   const before = recoveries();
   const retried = f.fetched.filter(id => id === f.child.id).length;
@@ -138,7 +143,7 @@ test('a wake requested by thread recovery recovers a pending automatic enrollmen
 });
 
 test('a retry whose delivery pass failed after the thread turned ready delivers the held message on its next run', async t => {
-  const { f, logs } = await createThreadWhileParentReadFails(t, connectTimeout);
+  const { f, logs } = await createThreadWhileParentReadFails(t, missingAccess);
   // The catch-up's own hand-off ends once its rerun reports no error, as it did live, so only the thread retry is left.
   await until(f, () => logs.some(line => line.includes(`live intake ${f.child.id} recovered`)), 'the catch-up hand-off to end');
   await until(f, () => logs.some(line => line.includes(`thread enrollment ${f.child.id} failed`)), 'the thread retry');
