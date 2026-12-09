@@ -112,7 +112,7 @@ export interface DirectPostState {
   getMessageRoute?(deliveryChannelId: string): DirectPostRoute | null;
   directPostRows(requestId?: string | null, channelId?: string | null): DirectPostReceiptRow[];
   agentMessageReceiptsFor(id: string): DirectPostReceiptRow[];
-  getMessage?(messageId: string): { agentRoute?: string | null } | null;
+  getMessage?(messageId: string): { agentRoute?: string | null; deliveryChannelId?: string } | null;
   isAgentRequestWithdrawn(packet: AgentMessage): boolean;
   recoverDirectPostReceipts(): void;
   inspectDirectPostPart(meta: DirectPostPartMeta): DirectPostInspection | null;
@@ -204,6 +204,8 @@ export interface DirectPostInputBase {
   generation: unknown;
   channelId?: string | null;
   provider?: AgentProvider | null;
+  // An enrolled thread under the binding, for plain posts only.
+  threadId?: string | null;
   textFile?: unknown;
   attachmentFile?: unknown;
   resume?: boolean;

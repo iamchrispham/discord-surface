@@ -1,0 +1,170 @@
+const { RECOVERY_LIMITS } = require('../state');
+const { readSecret, requireInstalled, waitForRecoveryOperation } = require('../discord');
+const { enrollPublicThread } = require('../discord/thread-enrollment');
+const { isDeletedChannelError } = require('../discord/recovery-fetch');
+const { resolveDirectBinding } = require('../direct-post');
+const { GATEWAY_CAPABILITIES } = require('../ordinary-bind/constants');
+const { completeCommandCleanup } = require('./command-cleanup');
+const { findTicketThread, findTicketThreadById, recordTicketThreadArchived, recordTicketThreadOpened } = require('../state/ticket-threads');
+
+// The ticket is also the thread name, and Discord trims names and caps them at 100 characters.
+function ticketName(value) {
+  if (typeof value !== 'string' || !value || value !== value.trim() || value.length > 100 || /\p{Cc}/u.test(value)) {
+    throw new Error('--ticket must be 1 to 100 characters with no control characters or surrounding spaces');
+  }
+  return value;
+}
+
+const byDiscordId = (left, right) => (BigInt(left.id) < BigInt(right.id) ? -1 : 1);
+
+function createTicketThreadCommands({ required, openState, print, requestGatewayRecovery, assertOrdinaryPostCaller }) {
+async function callerBinding(state, args, dependencies) {
+  const channelId = required(args, 'channel-id');
+  const candidate = state.getBinding(channelId);
+  if (!candidate?.active) throw new Error('ticket threads require an active binding for --channel-id');
+  const ordinary = state.isOrdinaryBindingRecord(candidate);
+  const binding = resolveDirectBinding(state, { nativeId: required(args, 'native-id'), generation: Number(required(args, 'generation')), channelId, ordinary });
+  if (ordinary) await assertOrdinaryPostCaller(state, binding, dependencies);
+  return binding;
+}
+
+async function openOnDiscord({ state, client, binding, ticket, recorded, discord, signal }) {
+  if (recorded) {
+    try {
+      // A recorded thread that was never enrolled was made for this ticket, so it is read from its creation.
+      const cutoff = state.getThreadEnrollment(recorded.threadId) ? null : recorded.threadId;
+      const enrollment = await enrollPublicThread(state, client, binding.channelId, recorded.threadId, signal, cutoff);
+      return { threadId: recorded.threadId, created: false, enrollment };
+    } catch (error) {
+      if (!isDeletedChannelError(error)) throw error;
+    }
+  }
+  const { ChannelType, PermissionFlagsBits, ThreadAutoArchiveDuration } = discord;
+  const parent = await client.channels.fetch(binding.channelId);
+  if (parent?.type !== ChannelType.GuildText || parent.guildId !== binding.guildId) {
+    throw new Error('Ticket threads open only under the bound text channel');
+  }
+  if (!parent.permissionsFor?.(client.user)?.has(PermissionFlagsBits.CreatePublicThreads)) {
+    throw new Error('Opening a ticket thread requires the Create Public Threads permission on the bound channel');
+  }
+  // An open interrupted after Discord created the thread left it unrecorded, so adopt it rather than make a second one.
+  const active = await parent.threads.fetchActive();
+  const orphan = [...active.threads.values()]
+    .filter(thread => thread.parentId === parent.id && thread.name === ticket && thread.ownerId === client.user?.id)
+    .sort(byDiscordId)[0];
+  const thread = orphan ?? await parent.threads.create({
+    name: ticket, type: ChannelType.PublicThread, autoArchiveDuration: ThreadAutoArchiveDuration.OneWeek, reason: `Ticket ${ticket}`
+  });
+  recordTicketThreadOpened(state, binding, { ticket, threadId: thread.id, created: !orphan });
+  const enrollment = await enrollPublicThread(state, client, binding.channelId, thread.id, signal, thread.id);
+  return { threadId: thread.id, created: !orphan, enrollment };
+}
+
+async function threadOpen(args, dependencies = {}) {
+  const { paths, state } = openState(args);
+  const install = dependencies.requireInstalled || requireInstalled;
+  const controller = new AbortController();
+  const stop = () => controller.abort();
+  let client;
+  let hadBodyFailure = false;
+  process.once('SIGINT', stop);
+  process.once('SIGTERM', stop);
+  try {
+    const ticket = ticketName(required(args, 'ticket'));
+    const binding = await callerBinding(state, args, dependencies);
+    const recorded = findTicketThread(state, binding.channelId, ticket);
+    const current = recorded ? state.getThreadEnrollment(recorded.threadId) : null;
+    let opened;
+    let gatewayWake = null;
+    if (current?.active && current.parentChannelId === binding.channelId) {
+      opened = { threadId: recorded.threadId, created: false, enrollment: current };
+    } else {
+      const discord = install('discord.js');
+      client = new discord.Client({ intents: [discord.GatewayIntentBits.Guilds], rest: { timeout: RECOVERY_LIMITS.timeoutMs } });
+      const deadline = Date.now() + RECOVERY_LIMITS.timeoutMs;
+      const config = state.requireConfig();
+      await waitForRecoveryOperation(() => client.login((dependencies.readSecret || readSecret)(config.secretFile)), controller.signal, deadline, stop);
+      opened = await waitForRecoveryOperation(() => openOnDiscord({ state, client, binding, ticket, recorded, discord, signal: controller.signal }),
+        controller.signal, deadline, stop);
+      gatewayWake = (dependencies.requestGatewayRecovery || requestGatewayRecovery)(paths, {
+        requiredCapability: GATEWAY_CAPABILITIES.threadEnrollmentRecoveryWake
+      });
+    }
+    const latest = findTicketThreadById(state, binding.channelId, opened.threadId);
+    if (latest?.nativeId !== binding.nativeId || latest?.provider !== binding.provider) {
+      recordTicketThreadOpened(state, binding, { ticket, threadId: opened.threadId, created: false });
+    }
+    const result = { ticket, threadId: opened.threadId, parentChannelId: binding.channelId, created: opened.created,
+      enrollment: opened.enrollment, gatewayWake };
+    (dependencies.print || print)(result);
+    return result;
+  } catch (error) {
+    hadBodyFailure = true;
+    throw error;
+  } finally {
+    await completeCommandCleanup([
+      () => controller.abort(),
+      () => process.off('SIGINT', stop),
+      () => process.off('SIGTERM', stop),
+      () => client?.destroy(),
+      () => state.close()
+    ], hadBodyFailure);
+  }
+}
+
+async function threadArchive(args, dependencies = {}) {
+  const { state } = openState(args);
+  const install = dependencies.requireInstalled || requireInstalled;
+  const controller = new AbortController();
+  const stop = () => controller.abort();
+  let client;
+  let hadBodyFailure = false;
+  process.once('SIGINT', stop);
+  process.once('SIGTERM', stop);
+  try {
+    const threadId = required(args, 'thread-id');
+    const binding = await callerBinding(state, args, dependencies);
+    const opened = findTicketThreadById(state, binding.channelId, threadId);
+    if (!opened) throw new Error('Thread was not opened as a ticket thread under this binding');
+    if (opened.provider !== binding.provider || opened.nativeId !== binding.nativeId) {
+      throw new Error('Thread was not opened by this session');
+    }
+    const discord = install('discord.js');
+    client = new discord.Client({ intents: [discord.GatewayIntentBits.Guilds], rest: { timeout: RECOVERY_LIMITS.timeoutMs } });
+    const deadline = Date.now() + RECOVERY_LIMITS.timeoutMs;
+    const config = state.requireConfig();
+    await waitForRecoveryOperation(() => client.login((dependencies.readSecret || readSecret)(config.secretFile)), controller.signal, deadline, stop);
+    const thread = await waitForRecoveryOperation(() => client.channels.fetch(threadId), controller.signal, deadline, stop);
+    if (thread?.id !== threadId || thread.type !== discord.ChannelType.PublicThread ||
+        thread.parentId !== binding.channelId || thread.guildId !== binding.guildId) {
+      throw new Error('Thread must be a public thread under the bound channel');
+    }
+    if (!thread.permissionsFor?.(client.user)?.has(discord.PermissionFlagsBits.ManageThreads)) {
+      throw new Error('Archiving a ticket thread requires the Manage Threads permission');
+    }
+    const alreadyArchived = thread.archived === true;
+    if (!alreadyArchived) {
+      await waitForRecoveryOperation(() => thread.setArchived(true, `Ticket ${opened.ticket} closed`), controller.signal, deadline, stop);
+    }
+    recordTicketThreadArchived(state, binding, opened);
+    const result = { ticket: opened.ticket, threadId, parentChannelId: binding.channelId, archived: true, alreadyArchived };
+    (dependencies.print || print)(result);
+    return result;
+  } catch (error) {
+    hadBodyFailure = true;
+    throw error;
+  } finally {
+    await completeCommandCleanup([
+      () => controller.abort(),
+      () => process.off('SIGINT', stop),
+      () => process.off('SIGTERM', stop),
+      () => client?.destroy(),
+      () => state.close()
+    ], hadBodyFailure);
+  }
+}
+
+return { threadArchive, threadOpen };
+}
+
+module.exports = { createTicketThreadCommands };

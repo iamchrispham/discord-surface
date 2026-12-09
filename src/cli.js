@@ -28,6 +28,7 @@ const { createRecoveryCommands } = require('./cli/recovery-commands');
 const { createBoardRefreshCommands } = require('./cli/board-refresh-commands');
 const { createWatcherCommands } = require('./cli/watcher-commands');
 const { createBindingCommands } = require('./cli/binding-commands');
+const { createTicketThreadCommands } = require('./cli/ticket-thread-commands');
 const { createPeerResultCommand } = require('./cli/peer-result');
 const { resolveCurrentCodexWatcherCaller } = require('./cli/codex-watcher-caller');
 const { writePid, acquireHeldLockUntilAvailable } = require('./cli/runtime-custody');
@@ -176,7 +177,7 @@ const ordinaryHandoffInternal = createOrdinaryHandoff({ required, openState, req
 const GENERAL_USAGE = `Usage: discord-surface <command> [options]
 
 Commands: mcp, peer-result, configure, bind, ordinary-bind, ordinary-claude-bind, rebind, unbind,
-status, compact-store, recover, board-refresh, thread-enroll, provision, handoff, start, stop,
+status, compact-store, recover, board-refresh, thread-enroll, thread-open, thread-archive, provision, handoff, start, stop,
 claude-channel, claude-monitor, native-ack, native-reply, claude-reply, agent-address,
 agent-send, agent-complete, agent-withdraw, watcher-arm, watcher-send, watcher-consume, post, ordinary-post, ordinary-claude-post, claude-post,
 post-file-cleanup,
@@ -411,6 +412,7 @@ const { nativeReply, claudeReply, agentComplete, agentWithdraw } = createNativeC
 const { watcherArm, watcherSend, watcherConsume } = createWatcherCommands({ openState, required, print, resolveCurrentClaudeCaller, resolveCurrentCodexWatcherCaller, gatewayProcessStatus, requestGatewayRecovery });
 const { recoverCourier, recover } = createRecoveryCommands({ required, openState, print, gatewayProcessStatus, requestGatewayRecovery, GATEWAY_CAPABILITIES });
 const { bindingArgs, bind, threadEnroll, unbind } = createBindingCommands({ required, openState, print, requestGatewayRecovery, gatewayProcessStatus });
+const { threadArchive, threadOpen } = createTicketThreadCommands({ required, openState, print, requestGatewayRecovery, assertOrdinaryPostCaller });
 const peerResult = createPeerResultCommand({ required, openState, print, resolveCurrentClaudeCaller });
 
 const { createBindingWakeController, runRuntime, start, stop } = createRuntimeLifecycle({ openState, pathsFor, SurfaceState, resolveCourierRoute, print, pidMatches, waitForExit, acquireHeldLockUntilAvailable, writePid, cliPath: __filename });
@@ -529,6 +531,8 @@ async function main() {
     case 'watcher-consume': return watcherConsume(args);
     case 'decision-present': return decisionPresent(args);
     case 'thread-enroll': return threadEnroll(args);
+    case 'thread-open': return threadOpen(args);
+    case 'thread-archive': return threadArchive(args);
     case 'post': return directPost(args);
     case 'ordinary-post': return directPost(args, 'codex', true);
     case 'ordinary-claude-post': return directPost(args, 'claude', true);
@@ -545,11 +549,11 @@ async function main() {
     case 'liaison':
       if (subcommand !== 'draft') throw new Error('usage: liaison draft --receipt-id RECEIPT_ID');
       return liaisonDraft(args);
-    default: throw new Error('usage: mcp, peer-result, configure, bind, ordinary-bind, ordinary-claude-bind, rebind, unbind, status, compact-store, recover, board-refresh, thread-enroll, provision, handoff, start, stop, claude-channel, claude-monitor, native-ack, native-reply, claude-reply, agent-address, agent-send, agent-complete, agent-withdraw, watcher-arm, watcher-send, watcher-consume, post, ordinary-post, ordinary-claude-post, claude-post, post-file-cleanup, native-reply-file-cleanup, decision-present, courier-guard, liaison draft');
+    default: throw new Error('usage: mcp, peer-result, configure, bind, ordinary-bind, ordinary-claude-bind, rebind, unbind, status, compact-store, recover, board-refresh, thread-enroll, thread-open, thread-archive, provision, handoff, start, stop, claude-channel, claude-monitor, native-ack, native-reply, claude-reply, agent-address, agent-send, agent-complete, agent-withdraw, watcher-arm, watcher-send, watcher-consume, post, ordinary-post, ordinary-claude-post, claude-post, post-file-cleanup, native-reply-file-cleanup, decision-present, courier-guard, liaison draft');
   }
 }
 
-module.exports = { agentComplete, agentSend, agentWithdraw, attachOrdinaryListener, bindingArgs, boardRefresh, claudeChannel, claudeMonitor, claudeReply, conductorMarker, createBindingWakeController, decisionPresent, detachOrdinaryListener, directPost, directPostFileCleanup, ensureProvisionedChannel, GATEWAY_CAPABILITIES, gatewayProcessStatus, handoffInternal, liaisonDraft, main, migrateLegacyTopic, nativeReply, NATIVE_PROOF_STATUSES, ordinaryBind, ordinaryClaudeBind, ordinaryBindingArgs, ordinaryHandoffInternal, openState, parseArgs, pathsFor, provisionMarker, recoverCourier, requestGatewayRecovery, resolveCourierRoute, resolveCurrentClaudeCaller, servedOrdinaryBinding, start, threadEnroll, unbind, watcherArm, watcherConsume, watcherSend };
+module.exports = { agentComplete, agentSend, agentWithdraw, attachOrdinaryListener, bindingArgs, boardRefresh, claudeChannel, claudeMonitor, claudeReply, conductorMarker, createBindingWakeController, decisionPresent, detachOrdinaryListener, directPost, directPostFileCleanup, ensureProvisionedChannel, GATEWAY_CAPABILITIES, gatewayProcessStatus, handoffInternal, liaisonDraft, main, migrateLegacyTopic, nativeReply, NATIVE_PROOF_STATUSES, ordinaryBind, ordinaryClaudeBind, ordinaryBindingArgs, ordinaryHandoffInternal, openState, parseArgs, pathsFor, provisionMarker, recoverCourier, requestGatewayRecovery, resolveCourierRoute, resolveCurrentClaudeCaller, servedOrdinaryBinding, start, threadArchive, threadEnroll, threadOpen, unbind, watcherArm, watcherConsume, watcherSend };
 
 if (require.main === module) {
   main().catch(error => {

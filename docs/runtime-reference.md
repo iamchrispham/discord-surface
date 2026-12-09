@@ -66,6 +66,61 @@ slash interactions are outside this path. Ordinary text instructions in enrolled
 existing queue and native session. Only ordinary messages and replies are instructions. Discord
 system messages, such as the thread-created and pin notices, are skipped in every channel.
 
+### One thread per ticket
+
+A bound session opens one public thread per ticket under its bound text channel:
+
+```sh
+node src/cli.js thread-open --state-dir "$HOME/.config/discord-surface" \
+  --channel-id BOUND_CHANNEL_ID --native-id BOUND_NATIVE_UUID --generation CURRENT_GENERATION \
+  --ticket MOB-632
+```
+
+The ticket is the thread name, so it must be 1 to 100 characters with no control characters or
+surrounding spaces. The thread is created with Discord's longest auto-archive setting, 7 days
+without activity. A thread nobody uses closes on its own, and the adapter runs no timer of its
+own. The command enrolls the thread under the caller's binding and generation before it returns,
+then requests a Gateway wake. As with `thread-enroll`, the enrollment starts pending until the
+Gateway recovers it. A post into the thread does not wait for that, the same as a post into the
+bound channel.
+
+Opening the same ticket again in the same binding returns its thread, archived or not, and creates
+nothing. If an earlier open stopped after Discord created the thread but before the adapter
+recorded it, the next open adopts that thread: the active thread the bot owns under the bound
+channel with the ticket's name. If Discord reports the recorded thread deleted, the next open
+creates a new one. After an unbind and a new bind, opening the ticket enrolls its thread again
+with a fresh adoption boundary. Automatic enrollment never adopts a thread the bot created, so a
+ticket thread is connected only by this command.
+
+Post into the thread with the existing post commands and `--thread-id THREAD_ID`. A post with
+`--in-reply-to` follows the replied message, so a reply to a message received in an enrolled
+thread is sent into that thread. An explicit `--thread-id` that disagrees with the replied
+message's channel is refused. Native replies to messages in the thread already stay in it.
+
+When the work is merged and tested, as each project defines tested, the session asks the operator
+with `decision-present` (see Decision presentations), using `close` and `keep-open` answers and a
+question that names the thread. Decision buttons are presented only in a bound channel, so the
+prompt appears there, not in the thread. The answer returns to the session. Merging never closes
+a thread by itself. On `close`, the session archives the thread:
+
+```sh
+node src/cli.js thread-archive --state-dir "$HOME/.config/discord-surface" \
+  --channel-id BOUND_CHANNEL_ID --native-id BOUND_NATIVE_UUID --generation CURRENT_GENERATION \
+  --thread-id TICKET_THREAD_ID
+```
+
+Only the session that opened the thread, under the same binding, can archive it. A thread opened
+under another binding, a thread enrolled any other way, and a thread another session opened are
+refused. Archiving never deletes or locks the thread. It stays enrolled, so the operator's next
+message there reopens it and reaches the same session, read after the thread's own cursor with no
+replay. Archiving a thread that is already archived changes nothing on Discord.
+
+The bot needs the Create Public Threads permission on the bound channel to open a ticket thread
+and Manage Threads to archive one. Without Create Public Threads, `thread-open` exits with an
+error naming the permission and creates nothing. Without Manage Threads, `thread-archive` exits
+with an error naming the permission and the thread stays open. Opening also needs the view,
+history and send-in-thread permissions that enrollment checks.
+
 ## Conductor channels and handoff
 
 Bind an existing conductor channel to its exact conductor identity and current native session
@@ -1132,7 +1187,8 @@ configured operator, once, in its first part.
 The CLI requires `--dedupe-key`. Existing callers may use `--request-id` as a legacy alias. If
 both are supplied they must match. Direct JavaScript callers may omit both and retain the
 derived fallback identity. Add `--in-reply-to DISCORD_MESSAGE_ID` to attach each part to an
-existing message in the bound channel. Discord validates that reference with
+existing message in the bound channel, or in an enrolled thread, where the reply is then sent.
+Add `--thread-id` to post into an enrolled thread of the binding. Discord validates that reference with
 `fail_if_not_exists`. The reference can predate the current conductor generation or be
 bot-authored. A different target with the same explicit key is rejected by durable custody.
 

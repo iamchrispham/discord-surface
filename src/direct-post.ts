@@ -117,8 +117,18 @@ function errorStatus(error: unknown): unknown {
   return (error as { status?: unknown }).status;
 }
 
+// A reply follows the replied message into its thread, and an explicit thread must agree with it.
+function plainPostThread(state: DirectPostState, binding: DirectPostBinding, threadId: string | null, replyTarget: string | null): string | null {
+  const replyChannel = replyTarget === null ? null : state.getMessage?.(replyTarget)?.deliveryChannelId ?? null;
+  if (threadId !== null && replyChannel !== null && replyChannel !== threadId) {
+    throw new BindingError('thread-id does not match the channel of the replied message');
+  }
+  if (threadId !== null) return threadId;
+  return replyChannel !== null && replyChannel !== binding.channelId ? replyChannel : null;
+}
+
 async function runDirectPost(input: DirectPostInput): Promise<DirectPostResult> {
-  let { state, token, nativeId, generation, channelId = null, provider = null, textFile,
+  let { state, token, nativeId, generation, channelId = null, provider = null, threadId = null, textFile,
     agentThreadId = null, agentMode = false,
     dedupeKey, requestId: legacyRequestId, inReplyTo, signal, fetchImpl, timeoutMs, ordinary = false,
     agentTarget = null, agentKind = KINDS.REQUEST, agentReplyTo = null,
@@ -139,6 +149,7 @@ async function runDirectPost(input: DirectPostInput): Promise<DirectPostResult> 
   };
   const isAgentMessage = agentMode || watcherNotice !== null || agentThreadId !== null || agentTarget !== null || agentKind === KINDS.RESULT;
   if (page && (isAgentMessage || peerRouting)) throw new BindingError('the page marker is not accepted on agent, peer or watcher sends');
+  if (threadId !== null && isAgentMessage) throw new BindingError('thread-id is for plain posts, and agent messages use agent-thread-id');
   const binding = watcherNotice
     ? watcherNotice.binding
     : resolveDirectBinding(state, { nativeId, generation: generationValue(generation), channelId, provider, ordinary });
@@ -213,6 +224,8 @@ async function runDirectPost(input: DirectPostInput): Promise<DirectPostResult> 
     source = { sourcePath: requestedSourcePath, text: legacy.packet.text, textHash: hash(legacy.packet.text), parts: [legacy.packet.text] };
   }
   const effectiveReplyTarget = source.filePreparation?.inReplyTo ?? replyTarget;
+  const postThreadId = isAgentMessage ? null : plainPostThread(state, binding, threadId, effectiveReplyTarget);
+  const postChannelId = postThreadId ?? binding.channelId;
   const marked = source.filePreparation ? source.filePreparation.page === true : page;
   const mention = marked ? requestedMention ?? operatorMention(operatorId) : null;
   if (mention !== null) source = { ...source, parts: mentionedParts(mention, source.text) };
@@ -237,7 +250,7 @@ async function runDirectPost(input: DirectPostInput): Promise<DirectPostResult> 
     }
     catch { return false; }
   };
-  let address = canonicalAddress(binding);
+  let address = postThreadId === null ? canonicalAddress(binding) : resolveAgentAddress(state, binding, postThreadId);
   let allowUnreadyAgentRoute = agentKind === KINDS.RESULT && address.channelId !== binding.channelId;
   const currentBinding = () => {
     if (!watcherNotice) return state.directPostBindingCurrent(binding, operatorId, address.channelId, allowUnreadyAgentRoute);
@@ -298,7 +311,8 @@ async function runDirectPost(input: DirectPostInput): Promise<DirectPostResult> 
     }
     address = resolvedAddress;
   }
-  allowUnreadyAgentRoute = agentKind === KINDS.RESULT && address.channelId !== binding.channelId;
+  // A plain thread post, like a parent post, does not wait for the thread's intake recovery.
+  allowUnreadyAgentRoute = postThreadId !== null || (agentKind === KINDS.RESULT && address.channelId !== binding.channelId);
   if (legacyPacket?.kind === KINDS.REQUEST) verifyAgentAddress(agentTarget, token);
   if (watcherNotice) {
     if (agentThreadId !== null || agentTarget !== null || agentKind === KINDS.RESULT || agentReplyTo !== null) {
@@ -379,7 +393,7 @@ async function runDirectPost(input: DirectPostInput): Promise<DirectPostResult> 
     };
   }
   const legacyMigration = legacyChildAddress === null || legacyPacket?.kind === KINDS.RESULT ? legacyPacket : null;
-  const requestId = explicitCustodyKey ?? requestIdFor(binding, operatorId, source.sourcePath, source.textHash, explicitRequestId, effectiveReplyTarget);
+  const requestId = explicitCustodyKey ?? requestIdFor(binding, operatorId, source.sourcePath, source.textHash, explicitRequestId, effectiveReplyTarget, postThreadId);
   state.recoverDirectPostReceipts();
   const parts: DirectPostPartResult[] = [];
   let claimedAny = false;
@@ -393,6 +407,7 @@ async function runDirectPost(input: DirectPostInput): Promise<DirectPostResult> 
       legacyMigration, agentRequestTarget,
       legacy === null && isAgentMessage ? AGENT_ROUTING_VERSION : null, peerRouting);
     if (deliveryTarget !== null) meta.deliveryChannelId = deliveryTarget.channelId;
+    else if (postThreadId !== null) meta.deliveryChannelId = postThreadId;
     if (mention !== null) meta.page = true;
     if (deliveryTarget !== null) {
       let existing;
@@ -504,14 +519,14 @@ async function runDirectPost(input: DirectPostInput): Promise<DirectPostResult> 
         parts.push({ index: partIndex, status: stale.outcome });
         break;
       }
-      const sent = await sendDiscordMessage({ token, channelId: deliveryTarget?.channelId || binding.channelId,
+      const sent = await sendDiscordMessage({ token, channelId: deliveryTarget?.channelId || postChannelId,
         content: source.displayParts?.[partIndex] ?? source.parts[partIndex],
         agentAttachment: isAgentMessage && agentPresentation === AGENT_PRESENTATIONS.ATTACHMENT
           ? Buffer.from(source.parts[partIndex], 'utf8')
           : null,
         fileAttachments: source.fileManifest ? readDirectPostFileSnapshots(source.fileManifest) : null,
         nonce: claim.nonce,
-        messageReference: effectiveReplyTarget === null ? null : { message_id: effectiveReplyTarget, channel_id: binding.channelId, fail_if_not_exists: true },
+        messageReference: effectiveReplyTarget === null ? null : { message_id: effectiveReplyTarget, channel_id: postChannelId, fail_if_not_exists: true },
         allowedMentions: partIndex === 0 ? mention?.allowedMentions : undefined,
         signal, fetchImpl, timeoutMs });
       const outcome = state.recordDirectPostOutcome(requestId, claim.attemptId, 'sent', { messageId: String(sent.id), status: 200 });
@@ -540,7 +555,7 @@ async function runDirectPost(input: DirectPostInput): Promise<DirectPostResult> 
   const status = parts.every(part => part.status === 'sent') ? 'sent' : parts.find(part => part.status !== 'sent')?.status || 'not_sent';
   const duplicate = !claimedAny && parts.length > 0 && parts.every(part => part.status === 'sent');
   const publicRequestId = explicitRequestId ?? requestId;
-  return { requestId: publicRequestId, dedupeKey: publicRequestId, inReplyTo: effectiveReplyTarget, channelId: deliveryTarget?.channelId || binding.channelId, provider: binding.provider,
+  return { requestId: publicRequestId, dedupeKey: publicRequestId, inReplyTo: effectiveReplyTarget, channelId: deliveryTarget?.channelId || postChannelId, provider: binding.provider,
     nativeId: binding.nativeId, generation: binding.generation, status, state: status, recorded, duplicate,
     ...(source.fileManifest ? { filePreparationId: source.fileManifest.preparationId } : {}),
     messageIds: parts.filter((part): part is DirectPostPartResult & { messageId: string } => typeof part.messageId === 'string')
