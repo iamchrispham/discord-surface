@@ -1,7 +1,7 @@
 const { REACTION } = require('../acknowledgment');
 const { READINESS, TRANSPORT_RECEIPT_OUTCOMES } = require('../state');
 const { cancelResponseBody, readRetryAfter, sendDiscordMessage } = require('./http-transport');
-const { caughtReader, caughtText } = require('./recovery-fetch');
+const { caughtError, caughtReader, caughtText } = require('./recovery-fetch');
 
 const isRateLimitText = text => typeof text === 'string' && /^RateLimitError(?:\[|$)/.test(text);
 
@@ -23,74 +23,88 @@ function transportReceiptText(message, attempt) {
 async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRecoveryOperation) {
   const controller = new AbortController();
   gateway.receiptControllers.add(controller);
+  // A stop or deadline can land after the lookup or under the target read, and no request may start after it.
+  const notStopped = () => {
+    if (controller.signal.aborted) throw Object.assign(new Error('Discord receipt stopped before request'), { outcome: 'not_sent' });
+  };
+  // Set immediately before the first call that can change Discord: a failure before it sent nothing.
+  let requested = false;
+  const beforeRequest = () => {
+    notStopped();
+    requested = true;
+  };
   try {
     let sendPromise;
-    try {
-      const stored = gateway.state.getMessage(message.id);
-      if (stored?.deliveryChannelId && stored.deliveryChannelId !== stored.channelId) {
-        message = await waitForRecoveryOperation(() => gateway.threadDeliveryMessage(message), controller.signal, Date.now() + gateway.recoveryTimeoutMs);
-        gateway.state.assertMessageCurrent(message.id, 'transport-receipt-send');
-      }
-      // discord.js channel.send drops the signal and uses the shared REST retry queue.
-      if (gateway.discordToken && gateway.client?.rest && typeof globalThis.fetch === 'function') {
-        if (receipt.reaction) {
-          const channelId = message.channelId || message.channel.id;
-          const targetMessageId = receipt.targetMessageId || message.id;
-          const url = `https://discord.com/api/v10/channels/${encodeURIComponent(channelId)}/messages/${encodeURIComponent(targetMessageId)}/reactions/${encodeURIComponent(receipt.reaction)}/@me`;
-          sendPromise = globalThis.fetch(url, {
-            method: 'PUT',
-            headers: {
-              Authorization: `Bot ${gateway.discordToken}`,
-              'User-Agent': 'DiscordBot (discord-surface, 0.1.0)',
-              'Content-Type': 'application/json'
-            },
-            signal: controller.signal
-          }).then(async response => {
-            if (!response?.ok) {
-              const retryAfter = response?.status === 429 ? await readRetryAfter(response) : null;
-              await cancelResponseBody(response);
-              const error = new Error('Discord acknowledgment request rejected');
-              error.status = response?.status;
-              if (retryAfter) {
-                error.retryAfter = retryAfter.raw;
-                error.retryAfterMs = retryAfter.milliseconds;
-              }
-              throw error;
-            }
-            await cancelResponseBody(response);
-            return { id: targetMessageId, targetMessageId, reaction: receipt.reaction };
-          });
-        } else {
-          sendPromise = sendDiscordMessage({
-            token: gateway.discordToken, channelId: message.channelId || message.channel.id,
-            content: receipt.content, nonce: receipt.nonce, signal: controller.signal,
-            timeoutMs: gateway.recoveryTimeoutMs, allowedMentions: { parse: [], replied_user: false },
-            messageReference: { message_id: message.id, fail_if_not_exists: false }
-          });
-        }
-      } else if (gateway.discordToken && gateway.client?.rest) {
-        throw new Error('Discord transport receipt fetch is unavailable');
-      } else {
-        const reactToFetchedMessage = async () => {
-          const targetMessageId = receipt.targetMessageId || message.id;
-          const source = await message.channel.messages.fetch(targetMessageId);
-          gateway.state.assertMessageCurrent(message.id, 'native-ack-reaction');
-          return source.react(receipt.reaction);
-        };
+    const stored = gateway.state.getMessage(message.id);
+    if (stored?.deliveryChannelId && stored.deliveryChannelId !== stored.channelId) {
+      message = await waitForRecoveryOperation(() => gateway.threadDeliveryMessage(message), controller.signal, Date.now() + gateway.recoveryTimeoutMs);
+      gateway.state.assertMessageCurrent(message.id, 'transport-receipt-send');
+      notStopped();
+    }
+    // discord.js channel.send drops the signal and uses the shared REST retry queue.
+    if (gateway.discordToken && gateway.client?.rest && typeof globalThis.fetch === 'function') {
+      if (receipt.reaction) {
+        const channelId = message.channelId || message.channel.id;
         const targetMessageId = receipt.targetMessageId || message.id;
-        sendPromise = receipt.reaction
-          ? Promise.resolve(message.react && targetMessageId === message.id ? message.react(receipt.reaction) : reactToFetchedMessage())
-            .then(() => ({ id: targetMessageId, targetMessageId, reaction: receipt.reaction }))
-          : message.channel.send({
-            content: receipt.content,
-            nonce: receipt.nonce,
-            enforceNonce: true,
-            allowedMentions: receipt.allowedMentions,
-            reply: receipt.reply
-          });
+        const url = `https://discord.com/api/v10/channels/${encodeURIComponent(channelId)}/messages/${encodeURIComponent(targetMessageId)}/reactions/${encodeURIComponent(receipt.reaction)}/@me`;
+        beforeRequest();
+        sendPromise = globalThis.fetch(url, {
+          method: 'PUT',
+          headers: {
+            Authorization: `Bot ${gateway.discordToken}`,
+            'User-Agent': 'DiscordBot (discord-surface, 0.1.0)',
+            'Content-Type': 'application/json'
+          },
+          signal: controller.signal
+        }).then(async response => {
+          if (!response?.ok) {
+            const retryAfter = response?.status === 429 ? await readRetryAfter(response) : null;
+            await cancelResponseBody(response);
+            const error = new Error('Discord acknowledgment request rejected');
+            error.status = response?.status;
+            if (retryAfter) {
+              error.retryAfter = retryAfter.raw;
+              error.retryAfterMs = retryAfter.milliseconds;
+            }
+            throw error;
+          }
+          await cancelResponseBody(response);
+          return { id: targetMessageId, targetMessageId, reaction: receipt.reaction };
+        });
+      } else {
+        beforeRequest();
+        sendPromise = sendDiscordMessage({
+          token: gateway.discordToken, channelId: message.channelId || message.channel.id,
+          content: receipt.content, nonce: receipt.nonce, signal: controller.signal,
+          timeoutMs: gateway.recoveryTimeoutMs, allowedMentions: { parse: [], replied_user: false },
+          messageReference: { message_id: message.id, fail_if_not_exists: false }
+        });
       }
-    } catch (error) {
-      sendPromise = Promise.reject(error);
+    } else if (gateway.discordToken && gateway.client?.rest) {
+      throw new Error('Discord transport receipt fetch is unavailable');
+    } else {
+      const react = target => {
+        beforeRequest();
+        return target.react(receipt.reaction);
+      };
+      const reactToFetchedMessage = async () => {
+        const targetMessageId = receipt.targetMessageId || message.id;
+        const source = await message.channel.messages.fetch(targetMessageId);
+        gateway.state.assertMessageCurrent(message.id, 'native-ack-reaction');
+        return react(source);
+      };
+      const targetMessageId = receipt.targetMessageId || message.id;
+      if (!receipt.reaction) beforeRequest();
+      sendPromise = receipt.reaction
+        ? Promise.resolve(message.react && targetMessageId === message.id ? react(message) : reactToFetchedMessage())
+          .then(() => ({ id: targetMessageId, targetMessageId, reaction: receipt.reaction }))
+        : message.channel.send({
+          content: receipt.content,
+          nonce: receipt.nonce,
+          enforceNonce: true,
+          allowedMentions: receipt.allowedMentions,
+          reply: receipt.reply
+        });
     }
     return await waitForRecoveryOperation(
       () => sendPromise,
@@ -98,6 +112,11 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
       Date.now() + gateway.recoveryTimeoutMs,
       () => controller.abort()
     );
+  } catch (error) {
+    if (requested) throw error;
+    const failure = caughtError(error);
+    if (!failure.outcome) failure.outcome = 'not_sent';
+    throw failure;
   } finally {
     gateway.receiptControllers.delete(controller);
   }

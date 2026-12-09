@@ -170,15 +170,92 @@ async function receiptAfterLookupDeadline(t, settle) {
   assert.equal(receiptKinds(f, '101').filter(kind => kind === 'transport-receipt-outcome').length, 1);
   assert.deepEqual([f.reactions.length, f.sends.length], [0, 0], 'no receipt is sent');
   const { state, detail } = f.state.getThreadEnrollment(f.child.id);
-  return { state, detail };
+  return { state, detail, outcome: f.state.getTransportReceipt('101').outcome.outcome };
 }
 
-test('a reply-channel lookup that fails after the receipt deadline records the same thread fact a timely failure does', { timeout: TEST_TIMEOUT_MS }, async t => {
+test('a reply-channel lookup that fails after the receipt deadline records the same thread fact and receipt outcome a timely failure does', { timeout: TEST_TIMEOUT_MS }, async t => {
   const timely = await receiptAfterLookupDeadline(t, 'timely');
   assert.notEqual(timely.state, 'ready');
+  assert.equal(timely.outcome, 'not_sent');
   assert.deepEqual(await receiptAfterLookupDeadline(t, 'late failure'), timely);
 });
 
-test('a reply-channel lookup that succeeds after the receipt deadline writes nothing', { timeout: TEST_TIMEOUT_MS }, async t => {
-  assert.equal((await receiptAfterLookupDeadline(t, 'late success')).state, 'ready');
+test('a reply-channel lookup that succeeds after the receipt deadline writes nothing and leaves the receipt not sent', { timeout: TEST_TIMEOUT_MS }, async t => {
+  const late = await receiptAfterLookupDeadline(t, 'late success');
+  assert.equal(late.state, 'ready');
+  assert.equal(late.outcome, 'not_sent');
 });
+
+async function receiptHeldAt(t, { step, transport, end }) {
+  const f = threadFixture(t);
+  f.ready('100');
+  assert.equal((await f.gateway.consumer.intakeMessage(f.message('101'), true)).accepted, true);
+  f.gateway.recoveryTimeoutMs = RECOVERY_TIMEOUT_MS;
+  const reached = event();
+  let release = null;
+  const hold = value => new Promise(resolve => { release = () => resolve(value); reached.fire(); });
+  const requests = [];
+  const target = { react: reaction => { requests.push(reaction); return step === 'send' ? hold() : Promise.resolve(); } };
+  if (step === 'lookup') {
+    const fetch = f.client.channels.fetch;
+    f.client.channels.fetch = id => id === f.child.id ? hold(f.child) : fetch(id);
+  }
+  if (transport === 'http') {
+    const original = globalThis.fetch;
+    t.after(() => { globalThis.fetch = original; });
+    f.gateway.discordToken = 'fake-token';
+    f.client.rest = {};
+    globalThis.fetch = url => {
+      requests.push(url);
+      const response = { ok: true, status: 204 };
+      return step === 'send' ? hold(response) : Promise.resolve(response);
+    };
+  } else {
+    const read = f.child.messages.fetch;
+    f.child.messages.fetch = async options => {
+      if (typeof options !== 'string') return read(options);
+      return step === 'target' ? hold(target) : target;
+    };
+  }
+  const issue = async expire => {
+    const pending = f.gateway.consumer.issueTransportReceipt(f.state.getMessage('101'));
+    await reached.fired;
+    if (end === 'stop') await f.gateway.stop();
+    else if (end === 'revocation') {
+      f.state.setConfig({ operatorId: 'another-operator' });
+      release();
+    } else if (end === 'stop as it settles') {
+      // The receipt's own controller is the one a gateway stop aborts, and this lands it after the lookup returns.
+      const assertCurrent = f.state.assertMessageCurrent.bind(f.state);
+      f.state.assertMessageCurrent = (id, phase) => {
+        if (phase === 'transport-receipt-send') for (const controller of f.gateway.receiptControllers) controller.abort();
+        return assertCurrent(id, phase);
+      };
+      release();
+    } else expire();
+    await pending;
+  };
+  if (end !== 'deadline') await issue();
+  else await withMockedClock(t, issue);
+  const atEnd = f.state.getTransportReceipt('101');
+  release();
+  for (let i = 0; i < 5; i += 1) await turn();
+  assert.deepEqual(f.state.getTransportReceipt('101'), atEnd, 'a late success changes no recorded outcome');
+  return { outcome: atEnd.outcome.outcome, requests: requests.length + f.sends.length };
+}
+
+for (const held of [
+  { step: 'lookup', transport: 'http', end: 'deadline', outcome: 'not_sent', requests: 0 },
+  { step: 'lookup', transport: 'client', end: 'stop', outcome: 'not_sent', requests: 0 },
+  { step: 'lookup', transport: 'http', end: 'revocation', outcome: 'not_sent', requests: 0 },
+  { step: 'lookup', transport: 'client', end: 'stop as it settles', outcome: 'not_sent', requests: 0 },
+  { step: 'lookup', transport: 'http', end: 'stop as it settles', outcome: 'not_sent', requests: 0 },
+  { step: 'target', transport: 'client', end: 'deadline', outcome: 'not_sent', requests: 0 },
+  { step: 'send', transport: 'client', end: 'deadline', outcome: 'unknown', requests: 1 },
+  { step: 'send', transport: 'http', end: 'deadline', outcome: 'unknown', requests: 1 }
+]) {
+  test(`a thread receipt held at its ${held.step} over ${held.transport} until a ${held.end} records ${held.outcome}`, { timeout: TEST_TIMEOUT_MS }, async t => {
+    const { step, transport, end } = held;
+    assert.deepEqual(await receiptHeldAt(t, { step, transport, end }), { outcome: held.outcome, requests: held.requests });
+  });
+}
