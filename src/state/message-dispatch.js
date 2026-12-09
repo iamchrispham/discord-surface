@@ -1,6 +1,6 @@
 function createMessageDispatchHandlers({
   BindingError, StaleGenerationError, AuthorizationError, MESSAGE_STATES, READINESS,
-  NATIVE_ACK_RECEIPT, DISPATCH_CLAIM_RECEIPT, parseJson, safeDetail, now, legacyAgentRequestRoute
+  NATIVE_ACK_RECEIPT, DISPATCH_CLAIM_RECEIPT, LISTENER_REFUSAL_PREFIX, parseJson, safeDetail, now, legacyAgentRequestRoute
 }) {
   return {
     currentMessageBinding(message) {
@@ -163,6 +163,12 @@ function createMessageDispatchHandlers({
 
   markDispatchFailed(messageId, error) {
     return this.transition(messageId, MESSAGE_STATES.DISPATCHING, MESSAGE_STATES.DISPATCH_FAILED, 'dispatch-failed', error);
+  },
+
+  countListenerRefusals(messageId) {
+    return Number(this.db.prepare(`SELECT COUNT(*) AS count FROM receipts
+      WHERE discord_id=? AND kind='dispatch-not-submitted' AND json_extract(detail, '$.error') LIKE ?`)
+      .get(messageId, `${LISTENER_REFUSAL_PREFIX}4%`).count);
   },
 
   transition(messageId, expected, next, kind, error) {

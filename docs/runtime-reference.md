@@ -683,6 +683,39 @@ Run the [live checks](../INSTALL.md#essential-live-check-and-return-receipt) on 
 host. Simulated tests and package imports do not verify native approval, socket recovery, or
 instruction and reply delivery.
 
+### A listener older than the Gateway
+
+A Claude listener, `claude-channel` or `claude-monitor`, runs the release it was started with
+for as long as it runs. Upgrading the Gateway does not change it, and neither does reconnecting
+the MCP server from inside the session, because the session starts the server again from the
+path it launched with. A session started before an upgrade keeps a listener older than the
+Gateway.
+
+To see which release a listener runs, read the `src/cli.js` path in its command line, for example
+with `ps -ax -o pid,command | grep -e claude-channel -e claude-monitor`, or ask the listener what it
+reads:
+
+```sh
+curl --silent --unix-socket BINDING_ENDPOINT http://localhost/identity
+```
+
+The reply's `capabilities` list names what the listener reads beyond what every listener reads.
+`thread-decision-answer-v1` means it takes a button answer from a thread. A reply without
+`capabilities` comes from a listener older than the list, and the Gateway treats it as the oldest
+kind. To move a session onto the current release, end it and resume it as described under
+[Resume a bound Claude session](#resume-a-bound-claude-session): the launcher starts the channel
+server from the Gateway's installed release.
+
+When a listener refuses a delivery, the Gateway reads its answer. A 409 is a conflict over the
+message's custody that the store can clear, so the message is tried again, and its third 409 ends
+it. Any other 4xx ends it at once, because a retry gets the same answer. An ended message is
+`dispatch_failed`, gets the reply `This message was not delivered: Claude channel rejected event:
+<status>. It will not be tried again. Send it again to retry.` where it was written, in the bound
+channel or the thread, and the session's later messages are delivered. A button answer ended this
+way keeps its saved answer. A message still `accepted` after refusals, such as one an earlier
+release refused, is retired with `recover --resolution not_executed`, described under
+[Delivery and recovery](#delivery-and-recovery).
+
 ### Resume a bound Claude session
 
 On hosts that load the separate Claude launcher, resume an existing binding by its native
@@ -950,8 +983,8 @@ node src/cli.js recover --state-dir "$HOME/.config/discord-surface" \
 ```
 
 Before it changes anything, the command refuses when the Gateway status is unknown, and refuses
-a message that is still `dispatching`, one with a native acknowledgment, one with a courier
-forwarding claim, and one whose provider gets no failure notice (only Codex messages get one).
+a message that is still `dispatching`, one with a native acknowledgment, and one with a courier
+forwarding claim.
 Otherwise it records `dispatch_failed` with an `uncertain-reconciled-failed` receipt and then
 requests a wake from a running Gateway. The response's `gatewayWake` says whether the wake was
 sent. The wake's recovery pass posts the failure notice and delivers the session's later
@@ -1086,8 +1119,10 @@ node src/cli.js recover --state-dir "$HOME/.config/discord-surface" \
 
 This records `rejected` and an `accepted-not-executed` receipt. Content, attachments and
 original routing evidence remain unchanged. A prior dispatch, acknowledgment, observer,
-reply or unknown receipt kind refuses the operation. It never sends a reply or claims native
-pickup. Identical retries are idempotent. Keep actionable requests tracked until their
+reply or unknown receipt kind refuses the operation, with one exception: a Claude message whose
+every dispatch ended in a 4xx refusal from its listener never reached the session, so it is
+retired, and the receipt lists each refusal's receipt ID, error and time under
+`listenerRefusals`. It never sends a reply or claims native pickup. Identical retries are idempotent. Keep actionable requests tracked until their
 actual work is complete.
 
 A running Gateway must advertise `accepted-custody-reconciliation-v1` before any message
@@ -1405,7 +1440,11 @@ sent, and the error names which. Nothing is posted in the bound channel. An arch
 enrolled, so the post reactivates it like any other post, and a click there is recorded against
 the binding that owns the thread and returns to the same session. One request ID is presented in
 one channel only: presenting it again in the same place returns the saved presentation, and
-presenting it in the bound channel and then a thread, or in two threads, is refused.
+presenting it in the bound channel and then a thread, or in two threads, is refused. For a Claude
+session, the buttons go into a thread only when the session's listener says it takes a button
+answer from a thread. Otherwise the request is refused before anything is registered or sent, and
+the error says to restart the session to use buttons in a thread, as described under
+[A listener older than the Gateway](#a-listener-older-than-the-gateway).
 
 The request must be a regular JSON file of at most 64 KiB. The complete canonical menu,
 including any research option added by its owner, must fit one Discord message and no more than

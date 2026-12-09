@@ -105,6 +105,9 @@ const { HANDOFF_INITIAL_DELAY_MS, HANDOFF_MAX_DELAY_MS } = require('../src/disco
   HANDOFF_MAX_DELAY_MS: number;
 };
 
+// A message's third conflict refusal ends it.
+const CONFLICT_REFUSAL_LIMIT = 3;
+
 export { runCodex, CodexProvider } from './native/codex-provider';
 export { postUnixJson, ClaudeProvider } from './native/claude-provider';
 
@@ -258,7 +261,8 @@ export async function dispatchAndObserve(
     try { options.onNativeUnavailable?.(message, error, outcome); } catch {}
     // Only the provider's own dispatch can refuse: a hold or a stand-in outcome leaves the message for a later attempt.
     // A stopping Gateway sends no notice, so a refusal then leaves the message for the next start to try.
-    const failed = attempted && outcome.refused === true && options.stopping?.() !== true;
+    const refused = outcome.refused === true || (outcome.conflict === true && conflictsExhausted(state, message.id));
+    const failed = attempted && refused && options.stopping?.() !== true;
     const stored = logRefused(untilStored(() => failed ? state.markDispatchFailed(message.id, error) : state.markNotSubmitted(message.id, error), options));
     const marked = stored instanceof Promise ? await stored : stored;
     return reportOutcome({
@@ -275,6 +279,15 @@ export async function dispatchAndObserve(
   try { options.onSubmitted?.(submitted); } catch {}
   const observation = await observeSubmitted(state, submitted as NativeMessage, provider, options);
   return observation;
+}
+
+// The refusal in hand plus the ones stored for the message. A count that cannot be read leaves the message for a later try.
+function conflictsExhausted(state: NativeState, messageId: string): boolean {
+  try {
+    return (state.countListenerRefusals?.(messageId) ?? 0) + 1 >= CONFLICT_REFUSAL_LIMIT;
+  } catch {
+    return false;
+  }
 }
 
 // A refused message keeps holding its session, so this line is how an operator learns which message and why.
