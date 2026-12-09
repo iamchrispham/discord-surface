@@ -35,10 +35,16 @@ kept. The Gateway does not look for such threads when it starts (issue #625). An
 created before the marker that was never enrolled is adopted from the message that reaches the
 Gateway: that message is kept and the thread's earlier history is never replayed. If that
 enrollment fails, the messages it held wait for the next message in the thread, whose enrollment
-then starts at the earliest of them. Threads created by anyone else or by a bot, private
-threads, forum posts, and threads under an unbound or inactive channel are not enrolled
-automatically. A thread that was enrolled before, including one whose enrollment ended, comes back
-only through `thread-enroll` or, for a recorded ticket thread, `thread-open`.
+then starts at the earliest of them. A thread holds at most 100 messages. A later one is not held
+and the Gateway log names it. It stays in the thread's Discord history, which a successful
+enrollment reads from the earliest held message. Held messages live only in the Gateway's memory,
+so a restart drops them. A thread created after the marker loses nothing, because its enrollment
+still reads it from its creation. For an older thread, the first enrollment after the restart
+starts at the message that reaches the restarted Gateway, so the messages held before the restart
+are never taken in, though they stay in the thread's Discord history. Threads created by anyone
+else or by a bot, private threads, forum posts, and threads under an unbound or inactive channel
+are not enrolled automatically. A thread that was enrolled before, including one whose enrollment
+ended, comes back only through `thread-enroll` or, for a recorded ticket thread, `thread-open`.
 
 A recovery pass that leaves a thread enrollment pending, for example because its parent channel
 is not ready, hands the thread to a retry of its own that runs until the thread is ready. While

@@ -6,6 +6,10 @@ const { THREAD_STATES } = require('../src/state/thread-enrollment');
 const { fixture, NATIVE, SUCCESSOR } = require('./issue-thread-fixture');
 const { fixture: startupFixture } = require('./helpers/intake-recovery-fixture');
 const { discordIdAt } = require('../src/discord/thread-enrollment');
+const { waitForRecoveryOperation } = require('../src/discord');
+const { CODEX_VALIDATION_KINDS } = require('../src/native');
+
+const HELD_LIMIT = 100;
 
 async function settle(f) {
   await Promise.all([...f.gateway.inFlight]);
@@ -223,8 +227,10 @@ test('the Gateway registers its thread create and delete listeners and removes t
   assert.equal(f.listeners.has('threadDelete'), false);
 });
 
-test('a stop during a stalled automatic enrollment fetch returns without waiting for the fetch', { timeout: 10000 }, async t => {
+test('a stop during a stalled automatic enrollment fetch returns without waiting for the fetch, and logs the stop', { timeout: 10000 }, async t => {
   const f = operatorThread(t);
+  const logs = [];
+  f.gateway.logger = line => logs.push(line);
   let releaseFetch;
   const stalled = new Promise(resolve => { releaseFetch = resolve; });
   // A stop that waits on the fetch is released by this guard, so the test fails instead of hanging.
@@ -244,10 +250,13 @@ test('a stop during a stalled automatic enrollment fetch returns without waiting
   await f.gateway.stop();
   assert.equal(fetchSettled, false);
   assert.equal(f.state.getThreadEnrollment(f.child.id), null);
+  assert.deepEqual(logs.filter(line => line.startsWith('thread enrollment')), [`thread enrollment for ${f.child.id} failed: Discord recovery was stopped`]);
 });
 
-test('an enrollment whose fetch settles after its deadline writes nothing, and the next message enrolls from the earliest held one', { timeout: 10000 }, async t => {
+test('an enrollment whose fetch settles after its deadline writes nothing, logs the deadline, and the next message enrolls from the earliest held one', { timeout: 10000 }, async t => {
   const f = operatorThread(t, {}, '5000');
+  const logs = [];
+  f.gateway.logger = line => logs.push(line);
   f.gateway.recoveryTimeoutMs = 20;
   let releaseFetch;
   const late = new Promise(resolve => { releaseFetch = resolve; });
@@ -267,6 +276,7 @@ test('an enrollment whose fetch settles after its deadline writes nothing, and t
     await new Promise(resolve => setTimeout(resolve, 5));
   }
   assert.ok(f.gateway.autoEnrollmentRetries.has(f.child.id), 'the expired attempt kept its held message');
+  assert.deepEqual(logs.filter(line => line.startsWith('thread enrollment')), [`thread enrollment for ${f.child.id} failed: Discord recovery deadline exceeded`]);
   releaseFetch();
   for (let turn = 0; turn < 5; turn += 1) await new Promise(resolve => setImmediate(resolve));
   assert.equal(f.state.getThreadEnrollment(f.child.id), null);
@@ -276,4 +286,78 @@ test('an enrollment whose fetch settles after its deadline writes nothing, and t
   assert.equal(f.state.getThreadEnrollment(f.child.id).adoptedThroughId, '6000');
   for (const id of ['6001', '6002']) assert.equal(f.state.getMessage(id)?.state, MESSAGE_STATES.REPLIED, id);
   assert.equal(f.state.getMessage('2001'), null);
+});
+
+test('a wait whose deadline callback aborts the signal it listens on rejects with the deadline reason', async () => {
+  const controller = new AbortController();
+  const stalled = new Promise(() => {});
+  await assert.rejects(waitForRecoveryOperation(() => stalled, controller.signal, Date.now() + 20, () => controller.abort()),
+    error => error.recoveryKind === CODEX_VALIDATION_KINDS.DEADLINE && error.message === 'Discord recovery deadline exceeded');
+  assert.equal(controller.signal.aborted, true);
+});
+
+function notHeldIds(logs, threadId) {
+  const pattern = new RegExp(`^thread enrollment for ${threadId} holds ${HELD_LIMIT} messages, so message (\\d+) is not held`);
+  return logs.map(line => pattern.exec(line)?.[1]).filter(Boolean);
+}
+
+function threadMessages(f, count) {
+  const messages = Array.from({ length: count }, (_, index) => f.message(String(6001 + index)));
+  f.histories.set(f.child.id, [f.message('2001'), ...messages]);
+  return messages;
+}
+
+test('a thread that keeps failing to enroll stops holding at the ceiling, logs each message past it, and reads those from history once it enrolls', { timeout: 30000 }, async t => {
+  const f = operatorThread(t, {}, '5000');
+  const logs = [];
+  f.gateway.logger = line => logs.push(line);
+  let locked = true;
+  const fetch = f.client.channels.fetch;
+  f.client.channels.fetch = async id => {
+    if (id === f.child.id && locked) throw Object.assign(new Error('Missing Permissions'), { status: 403 });
+    return fetch(id);
+  };
+  const sent = threadMessages(f, HELD_LIMIT + 3);
+  const last = sent.pop();
+  for (const message of sent) {
+    f.gateway.boundMessage(message);
+    await settle(f);
+  }
+  assert.deepEqual(f.gateway.autoEnrollmentRetries.get(f.child.id).map(message => message.id), sent.slice(0, HELD_LIMIT).map(message => message.id));
+  assert.deepEqual(notHeldIds(logs, f.child.id), ['6101', '6102']);
+  locked = false;
+  f.gateway.boundMessage(last);
+  await settle(f);
+  assert.deepEqual(notHeldIds(logs, f.child.id), ['6101', '6102', '6103']);
+  assert.equal(f.state.getThreadEnrollment(f.child.id).adoptedThroughId, '6000');
+  for (const message of [...sent, last]) assert.equal(f.state.getMessage(message.id)?.state, MESSAGE_STATES.REPLIED, message.id);
+  assert.equal(f.state.getMessage('2001'), null);
+});
+
+test('messages that reach a stalled enrollment past the ceiling are logged, not held, and read from history once it enrolls', { timeout: 30000 }, async t => {
+  const f = operatorThread(t, {}, '5000');
+  const logs = [];
+  f.gateway.logger = line => logs.push(line);
+  let releaseFetch;
+  const stalled = new Promise(resolve => { releaseFetch = resolve; });
+  const guard = setTimeout(() => releaseFetch(), 5000);
+  t.after(() => { clearTimeout(guard); releaseFetch(); });
+  let fetchStarted;
+  const started = new Promise(resolve => { fetchStarted = resolve; });
+  const fetch = f.client.channels.fetch;
+  let stallOnce = true;
+  f.client.channels.fetch = async id => {
+    if (id === f.child.id && stallOnce) { stallOnce = false; fetchStarted(); await stalled; }
+    return fetch(id);
+  };
+  const sent = threadMessages(f, HELD_LIMIT + 2);
+  f.gateway.boundMessage(sent[0]);
+  await started;
+  for (const message of sent.slice(1)) f.gateway.boundMessage(message);
+  assert.equal(f.gateway.autoEnrollments.get(f.child.id).length, HELD_LIMIT);
+  assert.deepEqual(notHeldIds(logs, f.child.id), ['6101', '6102']);
+  releaseFetch();
+  await settle(f);
+  assert.equal(f.state.getThreadEnrollment(f.child.id).adoptedThroughId, '6000');
+  for (const message of sent) assert.equal(f.state.getMessage(message.id)?.state, MESSAGE_STATES.REPLIED, message.id);
 });
