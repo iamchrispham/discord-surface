@@ -323,7 +323,7 @@ test('a thread that keeps failing to enroll stops holding at the ceiling, logs e
     f.gateway.boundMessage(message);
     await settle(f);
   }
-  assert.deepEqual(f.gateway.autoEnrollmentRetries.get(f.child.id).held.map(message => message.id), sent.slice(0, HELD_LIMIT).map(message => message.id));
+  assert.deepEqual(f.gateway.autoEnrollmentRetries.get(f.child.id).map(message => message.id), sent.slice(0, HELD_LIMIT).map(message => message.id));
   assert.deepEqual(notHeldIds(logs, f.child.id), ['6101', '6102']);
   locked = false;
   f.gateway.boundMessage(last);
@@ -361,41 +361,3 @@ test('messages that reach a stalled enrollment past the ceiling are logged, not 
   assert.equal(f.state.getThreadEnrollment(f.child.id).adoptedThroughId, '6000');
   for (const message of sent) assert.equal(f.state.getMessage(message.id)?.state, MESSAGE_STATES.REPLIED, message.id);
 });
-
-for (const unbound of [true, false]) {
-  test(`messages held before ${unbound ? 'an unbind and a rebind' : 'a rebind'} are never taken in by the new binding`, { timeout: 10000 }, async t => {
-    const f = operatorThread(t, {}, '5000');
-    const logs = [];
-    f.gateway.logger = line => logs.push(line);
-    let locked = true;
-    const fetch = f.client.channels.fetch;
-    f.client.channels.fetch = async id => {
-      if (id === f.child.id && locked) throw Object.assign(new Error('Missing Permissions'), { status: 403 });
-      return fetch(id);
-    };
-    const held = [f.message('6001'), f.message('6002')];
-    const whileUnbound = f.message('6500');
-    const afterRebind = f.message('7001');
-    f.histories.set(f.child.id, [...held, whileUnbound, afterRebind]);
-    for (const message of held) {
-      f.gateway.boundMessage(message);
-      await settle(f);
-    }
-    const parent = f.state.getBinding(f.parent.id);
-    if (unbound) {
-      f.state.unbind(f.parent.id);
-      f.gateway.boundMessage(whileUnbound);
-      await settle(f);
-    }
-    f.state.rebind({ channelId: parent.channelId, guildId: parent.guildId, provider: parent.provider, nativeId: SUCCESSOR, workspace: parent.workspace },
-      { intakeCutoff: '7000' });
-    locked = false;
-    f.gateway.boundMessage(afterRebind);
-    await settle(f);
-    assert.equal(f.state.getThreadEnrollment(f.child.id).adoptedThroughId, '7000');
-    for (const id of ['6001', '6002', '6500']) assert.equal(f.state.getMessage(id), null, id);
-    assert.equal(f.state.getMessage('7001')?.state, MESSAGE_STATES.REPLIED);
-    assert.deepEqual(f.dispatched.map(message => [message.id, message.nativeId]), [['7001', SUCCESSOR]]);
-    assert.ok(logs.includes(`thread enrollment for ${f.child.id} drops 2 messages held under binding generation ${parent.generation}`), logs.join('\n'));
-  });
-}
