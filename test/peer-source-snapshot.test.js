@@ -77,32 +77,43 @@ function peerTransport(hooks = {}) {
 }
 
 // Simulate a file that changes between the producer read and the consumer read:
-// patch fs.readFileSync so the first read of `file` returns its bytes and then
-// rewrites the file on disk. With the F1 handoff there is exactly one read.
-// A read counts whether it names the file or a descriptor opened on it.
+// the first read of `file` returns its bytes and then the file is rewritten on
+// disk. With the F1 handoff there is exactly one read. A read counts whether it
+// names the file or reads a descriptor opened on it, and a descriptor read
+// completes when that descriptor closes.
 function afterFirstRead(file, change) {
-  const originalRead = fs.readFileSync;
-  const originalOpen = fs.openSync;
-  const descriptors = new Set();
+  const original = { openSync: fs.openSync, readSync: fs.readSync, readFileSync: fs.readFileSync, closeSync: fs.closeSync };
+  const opened = new Set();
+  const read = new Set();
   let reads = 0;
+  const completed = () => {
+    reads += 1;
+    if (reads === 1) change();
+  };
+  const readFrom = fd => { if (opened.delete(fd)) read.add(fd); };
   fs.openSync = function patchedOpen(target, ...args) {
-    const fd = originalOpen.call(this, target, ...args);
-    if (path.resolve(String(target)) === path.resolve(file)) descriptors.add(fd);
+    const fd = original.openSync.call(this, target, ...args);
+    if (path.resolve(String(target)) === path.resolve(file)) opened.add(fd);
     return fd;
   };
-  fs.readFileSync = function patched(target, ...args) {
-    const value = originalRead.call(this, target, ...args);
-    const source = typeof target === 'number' ? descriptors.delete(target) : path.resolve(String(target)) === path.resolve(file);
-    if (source) {
-      reads += 1;
-      if (reads === 1) {
-        change();
-        descriptors.clear();
-      }
-    }
+  fs.readSync = function patchedReadSync(fd, ...args) {
+    const value = original.readSync.call(this, fd, ...args);
+    readFrom(fd);
     return value;
   };
-  return { reads: () => reads, restore: () => { fs.readFileSync = originalRead; fs.openSync = originalOpen; } };
+  fs.readFileSync = function patched(target, ...args) {
+    const value = original.readFileSync.call(this, target, ...args);
+    if (typeof target === 'number') readFrom(target);
+    else if (path.resolve(String(target)) === path.resolve(file)) completed();
+    return value;
+  };
+  fs.closeSync = function patchedClose(fd, ...args) {
+    const value = original.closeSync.call(this, fd, ...args);
+    opened.delete(fd);
+    if (read.delete(fd)) completed();
+    return value;
+  };
+  return { reads: () => reads, restore: () => Object.assign(fs, original) };
 }
 
 function mutateAfterFirstRead(file, replacement) {
