@@ -121,12 +121,14 @@ function createRecoveryCommands({ required, openState, print, gatewayProcessStat
         const activeThread = thread?.active ? thread : null;
         const recovered = state.reconcileIntake(channelId);
         if (activeThread && !recovered) throw new Error('Thread recovery requires the current active parent binding');
-        print(activeThread ? {
-          enrollment: recovered,
-          gatewayWake: requestGatewayRecovery(paths, {
-            requiredCapability: GATEWAY_CAPABILITIES.threadEnrollmentRecoveryWake
-          })
-        } : recovered);
+        if (activeThread) {
+          print({
+            enrollment: recovered,
+            gatewayWake: requestGatewayRecovery(paths, {
+              requiredCapability: GATEWAY_CAPABILITIES.threadEnrollmentRecoveryWake
+            })
+          });
+        } else print(recovered && { ...recovered, gatewayWake: requestGatewayRecovery(paths) });
       } else if (mode === 'reply') {
         print(state.reconcileReplyDelivery(required(args, 'message-id'), args.resolution === 'reply_sent' ? 'sent' : 'not_sent', {
           partIndex: args['part-index'] === undefined ? null : Number(args['part-index']),
