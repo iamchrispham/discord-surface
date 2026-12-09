@@ -40,6 +40,12 @@ threads, forum posts, and threads under an unbound or inactive channel are not e
 automatically. A thread that was enrolled before, including one whose enrollment ended, comes back
 only through `thread-enroll`.
 
+A recovery pass that leaves a thread enrollment pending, for example because its parent channel
+is not ready, hands the thread to a retry of its own that runs until the thread is ready. While
+it stays pending, the Gateway log names the thread and what it waits for, such as its parent's
+readiness. The retry reads a parent that is waiting for recovery together with the thread, and
+leaves a parent held as unavailable or gap to that parent's own recovery.
+
 Deleting an enrolled thread retires its enrollment, from Discord's thread-delete event or, when the
 Gateway did not see that event, at the next recovery read or reply lookup that Discord answers
 with an unknown channel. No later message is routed for that thread. A reply or reaction still
