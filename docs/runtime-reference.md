@@ -40,6 +40,12 @@ threads, forum posts, and threads under an unbound or inactive channel are not e
 automatically. A thread that was enrolled before, including one whose enrollment ended, comes back
 only through `thread-enroll`.
 
+A recovery pass that leaves a thread enrollment pending, for example because its parent channel
+is not ready, hands the thread to a retry of its own that runs until the thread is ready. While
+it stays pending, the Gateway log names the thread and what it waits for, such as its parent's
+readiness. The retry reads a parent that is waiting for recovery together with the thread, and
+leaves a parent held as unavailable or gap to that parent's own recovery.
+
 Deleting an enrolled thread retires its enrollment, from Discord's thread-delete event or, when the
 Gateway did not see that event, at the next recovery read or reply lookup that Discord answers
 with an unknown channel. No later message is routed for that thread. A reply or reaction still
@@ -1083,14 +1089,20 @@ node src/cli.js recover --state-dir "$HOME/.config/discord-surface" \
   --intake-channel-id CHANNEL_ID
 ```
 
-For an enrolled thread, the command also requests a wake from a compatible running Gateway. For
-a parent channel, it records pending reconciliation without waking the Gateway. Its owner can
-use the exported `requestGatewayRecovery(paths, { expectedPid })` helper in `src/cli.js` after
-verifying the installed Gateway's PID and wake capability. A supported wake keeps the same
-process and does not require a restart. If that capability is absent or the Gateway is stopped,
-coordinate recovery with its owner. Do not send an unchecked signal. A requested wake is not
+For a parent channel or an enrolled thread, the command records pending reconciliation and
+requests a wake from a compatible running Gateway, whose PID and wake capability it checks
+first. The wake recovers the channel in the same process, without a restart. The response's
+`gatewayWake` field says whether the wake was sent. When it was not, its `reason` names what the
+channel waits on: `gateway-not-running` waits for the next start, and `gateway-wake-unsupported`
+waits for a restart into a build that advertises the capability. A requested wake is not
 delivery proof: verify intake readiness, retained custody and the actual native pickup
 afterward.
+
+A Discord read that fails on a transient network error (a connect timeout, a connection reset,
+a refused or unreachable connection, or a temporary DNS failure) records a retry marker, and
+the Gateway reads the channel again with the recovery hand-off's backoff until the read
+succeeds. A channel held by the same failure's raw text, as saved before that marker existed,
+is retried by the next recovery pass.
 
 For a parent held by a recorded `getaddrinfo ENOTFOUND discord.com`, add
 `--intake-expectation-file /absolute/private.json` to require an exact match before requesting

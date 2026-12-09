@@ -577,6 +577,7 @@ test('pre-adoption retry classifier sites stay in the audited owners', () => {
     'discord.js': 6,
     'discord/lifecycle.js': 1,
     'discord/live-checkpoint.js': 4,
+    'discord/pending-thread-retry.js': 2,
     'discord/recovery-fetch.ts': 1,
     'discord/thread-enrollment.ts': 3
   }, 'new retryability consumers must join the class inventory before using this policy');

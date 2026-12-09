@@ -2,6 +2,20 @@ import { THREAD_STATES, type ThreadEnrollment, type ThreadState } from '../state
 
 const RETRYABLE_FETCH_PREFIX = 'Discord HTTP 503 during recovery: ';
 export const RECOVERY_DNS_MARKER_PREFIX = 'Discord DNS failure during recovery: ';
+export const RECOVERY_NETWORK_MARKER_PREFIX = 'Discord network failure during recovery: ';
+const TRANSIENT_NETWORK_CODES: ReadonlySet<unknown> = new Set([
+  'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'UND_ERR_SOCKET',
+  'ECONNRESET', 'ECONNREFUSED', 'ECONNABORTED', 'ETIMEDOUT', 'EPIPE', 'EHOSTUNREACH', 'ENETUNREACH', 'ENETDOWN', 'EAI_AGAIN'
+]);
+// Raw text a build without the network marker saved for those failures, worded exactly as undici and Node word it.
+const LEGACY_NETWORK_DETAILS = [
+  /^Connect Timeout Error(?: \(attempted address(?:es)?: .+, timeout: \d+ms\))?$/,
+  /^(?:Headers|Body) Timeout Error$/,
+  /^other side closed$/,
+  /^Client network socket disconnected before secure TLS connection was established$/,
+  /^(?:read|write|connect) (?:ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|EPIPE|EHOSTUNREACH|ENETUNREACH|ENETDOWN)(?: [\dA-Fa-f.:]+:\d+)?$/,
+  /^getaddrinfo EAI_AGAIN discord\.com$/
+];
 const LEGACY_DEADLINE_DETAIL_SUFFIX = ' recovery exceeded 30000ms';
 const LEGACY_DEADLINE_DETAILS = {
   THREAD: 'Discord recovery deadline exceeded',
@@ -124,8 +138,14 @@ export function isRetryableFetchBoundary(state: string, detail: unknown): boolea
   return state === 'unavailable' && typeof detail === 'string' && (
     isRetryableHttp503Boundary(state, detail) ||
     detail.startsWith(RECOVERY_DNS_MARKER_PREFIX) ||
+    detail.startsWith(RECOVERY_NETWORK_MARKER_PREFIX) ||
     detail.startsWith(RECOVERY_DEADLINE_MARKER_PREFIX)
   );
+}
+
+function isLegacyNetworkBoundary(boundary: RetryBoundaryLike): boolean {
+  const { detail } = boundary;
+  return boundary.state === 'unavailable' && typeof detail === 'string' && LEGACY_NETWORK_DETAILS.some(pattern => pattern.test(detail));
 }
 
 export function isRetryableHttp503Boundary(state: string, detail: unknown): boolean {
@@ -157,7 +177,7 @@ function hasLegacyCursorBounds(boundary: IntakeBoundaryLike): boolean {
 
 export function isRetryableIntakeBoundary(boundary: IntakeBoundaryLike | null | undefined): boolean {
   if (!boundary) return false;
-  if (isRetryableFetchBoundary(boundary.state || '', boundary.detail)) return true;
+  if (isRetryableFetchBoundary(boundary.state || '', boundary.detail) || isLegacyNetworkBoundary(boundary)) return true;
   if (boundary.state !== 'gap' || !isLegacyDeadlineDetail(boundary.detail)) return false;
   const hasConfirmedCursor = hasConfirmedLegacyCursor(boundary);
   const hasEmptyBounds = boundary.gap_from == null && boundary.gap_to == null;
@@ -177,6 +197,7 @@ export function retryPendingBoundaryDetail(reason: string, boundary: RetryBounda
   if (typeof boundary.detail === 'string' && boundary.detail.startsWith(RECOVERY_RETRY_PENDING_PREFIX)) return boundary.detail;
   let source = 'HTTP 503';
   if (boundary.detail?.startsWith(RECOVERY_DNS_MARKER_PREFIX)) source = 'DNS failure';
+  else if (boundary.detail?.startsWith(RECOVERY_NETWORK_MARKER_PREFIX) || isLegacyNetworkBoundary(boundary)) source = 'network failure';
   else if (boundary.state === 'gap' && isLegacyDeadlineDetail(boundary.detail)) source = 'legacy recovery timeout';
   else if (boundary.detail?.startsWith(RECOVERY_DEADLINE_MARKER_PREFIX)) source = 'recovery deadline';
   return `${RECOVERY_RETRY_PENDING_PREFIX}${reason} after ${source}`;
@@ -247,12 +268,16 @@ function recoveryFetchFailure(error: unknown): unknown {
     if (!hasRecoveryControlMetadata(error) && error && typeof error === 'object' && 'status' in error && error.status === 503) {
       return new Error(`${RETRYABLE_FETCH_PREFIX}${error instanceof Error ? error.message : 'Service Unavailable'}`, { cause: error });
     }
-    const dnsCause = supportedDnsCause(error);
-    if (!dnsCause) return error;
-    const detail = typeof dnsCause.message === 'string' && dnsCause.message
-      ? dnsCause.message
-      : `${dnsCause.syscall} ${dnsCause.code} ${dnsCause.hostname}`;
-    return new Error(`${RECOVERY_DNS_MARKER_PREFIX}${detail}`, { cause: error });
+    const dnsCause = supportedTransportCause(error, isStructuredDnsError);
+    if (dnsCause) {
+      const detail = typeof dnsCause.message === 'string' && dnsCause.message
+        ? dnsCause.message
+        : `${dnsCause.syscall} ${dnsCause.code} ${dnsCause.hostname}`;
+      return new Error(`${RECOVERY_DNS_MARKER_PREFIX}${detail}`, { cause: error });
+    }
+    const networkCause = supportedTransportCause(error, isTransientNetworkError);
+    if (!networkCause) return error;
+    return new Error(`${RECOVERY_NETWORK_MARKER_PREFIX}${networkCause.message || networkCause.code}`, { cause: error });
   } catch {
     return new Error(nonErrorFailureDetail(error), { cause: error });
   }
@@ -278,10 +303,18 @@ function isStructuredDnsError(error: unknown): error is StructuredDnsError {
   return candidate.code === 'ENOTFOUND' && candidate.syscall === 'getaddrinfo' && candidate.hostname === 'discord.com';
 }
 
-function supportedDnsCause(error: unknown): StructuredDnsError | null {
+interface TransientNetworkError extends Error {
+  code: string;
+}
+
+function isTransientNetworkError(error: unknown): error is TransientNetworkError {
+  return error instanceof Error && !hasTransportControlMetadata(error) && TRANSIENT_NETWORK_CODES.has((error as Partial<TransientNetworkError>).code);
+}
+
+function supportedTransportCause<T extends Error>(error: unknown, matches: (value: unknown) => value is T): T | null {
   if (hasTransportControlMetadata(error)) return null;
-  if (isStructuredDnsError(error)) return error;
-  if (error instanceof TypeError && error.message === 'fetch failed' && isStructuredDnsError(error.cause)) {
+  if (matches(error)) return error;
+  if (error instanceof TypeError && error.message === 'fetch failed' && matches(error.cause)) {
     return error.cause;
   }
   return null;
