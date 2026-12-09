@@ -7,7 +7,7 @@ import type { ClaudeDefaultMcp, ClaudeDefaultMcpState, ClaudeNativeReplyInput } 
 const { recordNativeAcknowledgment } = require('../acknowledgment') as typeof import('../acknowledgment');
 const requireInstalled = require;
 
-const DISCORD_FORMATTING_NOTE =
+export const DISCORD_FORMATTING_NOTE =
   'When you write for Discord, format the answer so it scans on a phone. ' +
   'Discord renders headings, bold, italics, lists, quotes, code blocks, small -# subtext lines and masked links, but not markdown tables, which show as raw pipe characters, so use a short list instead of a table. ' +
   'Lead a long answer with what the reader needs, the decision, the finding or the ask, in a few formatted lines: bold the line that matters most, keep lists short, use headings only where they help a reader find things, and put commands and ids in code formatting. ' +

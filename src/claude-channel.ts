@@ -10,7 +10,7 @@ import type { Attachment } from './attachments';
 export { CLAUDE_PICKUP_ACKNOWLEDGMENT } from './acknowledgment/pickup';
 import { createDefaultMcp } from './claude/default-mcp';
 import { caughtMessage as errorMessage } from './discord/recovery-fetch';
-export { createDefaultMcp } from './claude/default-mcp';
+export { createDefaultMcp, DISCORD_FORMATTING_NOTE } from './claude/default-mcp';
 
 const { MESSAGE_STATES, normalizeAttachments, validateNativeId } = require('../src/state') as {
   MESSAGE_STATES: {

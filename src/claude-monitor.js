@@ -2,12 +2,13 @@ const crypto = require('node:crypto');
 const { acknowledgmentCommand } = require('./acknowledgment');
 const fs = require('node:fs');
 const path = require('node:path');
-const { ClaudeChannel, CLAUDE_PICKUP_ACKNOWLEDGMENT } = require('./claude-channel');
+const { ClaudeChannel, CLAUDE_PICKUP_ACKNOWLEDGMENT, DISCORD_FORMATTING_NOTE } = require('./claude-channel');
 const { agentCompletionCommand, watcherNoticeCompletionCommand, messageRequest } = require('./native');
 const { MESSAGE_STATES, normalizeAttachments } = require('./state');
 const { scheduleInterval } = require('./scheduled-callback');
 
-const PAYLOAD_SCHEMA_VERSION = 7;
+// Part of the payload file name: any change to payload text needs a bump, so a payload written earlier keeps its own file.
+const PAYLOAD_SCHEMA_VERSION = 8;
 const MONITOR_DEDUPE_CLEANUP_INTERVAL_MS = 1000;
 const MONITOR_DEDUPE_STATES = new Set([MESSAGE_STATES.DISPATCHING, MESSAGE_STATES.SUBMITTED]);
 
@@ -114,7 +115,7 @@ function monitorEvent({ content, messageId, nativeId, generation, attachments = 
     version: PAYLOAD_SCHEMA_VERSION,
     content,
     meta: { messageId, nativeId, generation: String(generation) },
-    instructions,
+    instructions: `${instructions} ${DISCORD_FORMATTING_NOTE}`,
     acknowledgment: { command: acknowledgmentCommand({ id: messageId, nativeId, generation, provider: 'claude' }, dbPath, cliPath) },
     ...(watcher || agent ? {} : { reply: {
       messageId,
