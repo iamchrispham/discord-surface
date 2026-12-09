@@ -137,6 +137,27 @@ test('a wake requested by thread recovery recovers a pending automatic enrollmen
   assertDeliveredInThread(f);
 });
 
+test('a retry whose delivery pass failed after the thread turned ready delivers the held message on its next run', async t => {
+  const { f, logs } = await createThreadWhileParentReadFails(t, connectTimeout);
+  // The catch-up's own hand-off ends once its rerun reports no error, as it did live, so only the thread retry is left.
+  await until(f, () => logs.some(line => line.includes(`live intake ${f.child.id} recovered`)), 'the catch-up hand-off to end');
+  await until(f, () => logs.some(line => line.includes(`thread enrollment ${f.child.id} failed`)), 'the thread retry');
+  const reconcile = f.gateway.reconcilePending;
+  let failures = 0;
+  f.gateway.reconcilePending = function (...args) {
+    const ready = f.state.getThreadEnrollment(f.child.id)?.state === THREAD_STATES.READY;
+    if (ready && failures === 0) {
+      failures += 1;
+      return Promise.reject(new Error('database is locked'));
+    }
+    return reconcile.apply(this, args);
+  };
+  f.state.reconcileIntake(f.parent.id);
+  await until(f, () => delivered(f), 'the held first message after the failed delivery pass');
+  assert.equal(failures, 1);
+  assertDeliveredInThread(f);
+});
+
 test('a pending thread retry ends once the thread is retired', async t => {
   const { f, logs } = await createThreadWhileParentReadFails(t, connectTimeout);
   const key = `thread enrollment ${f.child.id}`;

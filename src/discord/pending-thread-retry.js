@@ -21,17 +21,25 @@ function pendingThreadDetail(state, enrollment) {
 // A pre-adoption retry has its own hand-off, and a gap or unavailable thread waits for the operator.
 function retryPendingThread(gateway, threadId) {
   if (!isRetryablePendingThread(gateway.state.getThreadEnrollment(threadId))) return;
+  const deliver = enrollment => gateway.reconcilePending(undefined, {
+    allowPaused: true, readyOnly: true, channelIds: [enrollment.parentChannelId, threadId]
+  });
   const rerun = async () => {
     // While transport is down, the reconnect pass owns the work and hands the thread back here if it stays pending.
     if (gateway.stopping || (gateway.started && !gateway.transportReady)) return HANDOFF_NOT_RUN;
     const enrollment = gateway.state.getThreadEnrollment(threadId);
-    if (!isRetryablePendingThread(enrollment)) return enrollment?.state === THREAD_STATES.READY ? enrollment : HANDOFF_NOT_RUN;
+    // A thread a failed run left ready still owes that run's delivery.
+    if (enrollment?.active && enrollment.state === THREAD_STATES.READY) {
+      await deliver(enrollment);
+      return enrollment;
+    }
+    if (!isRetryablePendingThread(enrollment)) return HANDOFF_NOT_RUN;
     // A parent waiting for a pass is read with the thread. A held parent is left out, so a retry never writes it again.
     const parentWaiting = gateway.state.getBinding(enrollment.parentChannelId)?.readiness === READINESS.PENDING;
     const scope = parentWaiting ? [enrollment.parentChannelId, threadId] : [threadId];
     const recovery = await gateway.recoverTransport('pending thread retry', gateway.lifecycleEpoch, scope);
     if (recovery.state === 'stopped') return HANDOFF_NOT_RUN;
-    await gateway.reconcilePending(undefined, { allowPaused: true, readyOnly: true, channelIds: [enrollment.parentChannelId, threadId] });
+    await deliver(enrollment);
     const current = gateway.state.getThreadEnrollment(threadId);
     if (isRetryablePendingThread(current)) throw new Error(pendingThreadDetail(gateway.state, current));
     if (recovery.error) throw recovery.error;
