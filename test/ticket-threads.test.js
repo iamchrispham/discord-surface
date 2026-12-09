@@ -208,6 +208,46 @@ test('opens of one ticket run one at a time, and a claim left by a stopped proce
   assert.equal(opened.created, true);
 });
 
+test('an open interrupted while Discord creates the thread keeps the ticket locked until its process is gone', async t => {
+  const f = fixture(t);
+  const parent = f.channels.get('1000');
+  const create = parent.threads.create;
+  let started;
+  const createStarted = new Promise(resolve => { started = resolve; });
+  let finishCreate;
+  parent.threads.create = options => {
+    f.creates.push({ parentId: '1000', ...options });
+    started();
+    return new Promise(resolve => { finishCreate = () => resolve(f.makeThread('5100', '1000', options.name)); });
+  };
+  const before = new Set(process.listeners('SIGINT'));
+  const interrupted = threadOpen(f.args({ ticket: 'MOB-657' }), f.deps);
+  await createStarted;
+  process.listeners('SIGINT').find(listener => !before.has(listener))('SIGINT');
+  await assert.rejects(interrupted, /stopped/);
+  await assert.rejects(threadOpen(f.args({ ticket: 'MOB-657' }), f.deps), /may still be running/);
+  assert.equal(f.creates.length, 1);
+
+  finishCreate();
+  parent.threads.create = create;
+  t.mock.method(SurfaceState.prototype, 'directPostOwnerEvidence', () => ({ status: OWNER_EVIDENCE.ABSENT }));
+  const adopted = await threadOpen(f.args({ ticket: 'MOB-657' }), f.deps);
+  assert.equal(adopted.threadId, '5100');
+  assert.equal(adopted.created, false);
+  assert.equal(f.creates.length, 1);
+});
+
+test('a create Discord refuses releases the ticket for the next open', async t => {
+  const f = fixture(t);
+  const parent = f.channels.get('1000');
+  const create = parent.threads.create;
+  parent.threads.create = async () => { throw Object.assign(new Error('Missing Access'), { status: 403, code: 50001 }); };
+  await assert.rejects(threadOpen(f.args({ ticket: 'MOB-658' }), f.deps), /Missing Access/);
+  parent.threads.create = create;
+  const opened = await threadOpen(f.args({ ticket: 'MOB-658' }), f.deps);
+  assert.equal(opened.created, true);
+});
+
 test('a claim whose owner cannot be proven gone refuses the open', async t => {
   const f = fixture(t);
   f.state.receipt(null, 'ticket-thread-open-claimed', { channelId: '1000', ticket: 'MOB-656', claimId: 'unknown-owner',

@@ -35,7 +35,7 @@ function assertStillBound(state, binding) {
   if (!state.directPostBindingCurrent(binding, null)) throw new Error('The binding changed while the command waited on Discord');
 }
 
-async function openOnDiscord({ state, client, binding, ticket, recorded, discord, signal }) {
+async function openOnDiscord({ state, client, binding, ticket, recorded, discord, signal, pending }) {
   if (recorded) {
     try {
       // A thread deleted while the Gateway was stopped still has an active enrollment, so ask Discord.
@@ -64,9 +64,21 @@ async function openOnDiscord({ state, client, binding, ticket, recorded, discord
       thread.ownerId === client.user?.id)
     .sort(byDiscordId)[0];
   assertStillBound(state, binding);
-  const thread = orphan ?? await parent.threads.create({
-    name: ticket, type: ChannelType.PublicThread, autoArchiveDuration: ThreadAutoArchiveDuration.OneWeek, reason: `Ticket ${ticket}`
-  });
+  let thread = orphan;
+  if (!thread) {
+    if (signal?.aborted) throw new Error('Ticket thread open stopped before creating the thread');
+    pending.createUnresolved = true;
+    try {
+      thread = await parent.threads.create({
+        name: ticket, type: ChannelType.PublicThread, autoArchiveDuration: ThreadAutoArchiveDuration.OneWeek, reason: `Ticket ${ticket}`
+      });
+    } catch (error) {
+      // Only a 4xx answer proves Discord created nothing, and a lost or failed request may still have made the thread.
+      if (error?.status >= 400 && error?.status < 500) pending.createUnresolved = false;
+      throw error;
+    }
+    pending.createUnresolved = false;
+  }
   assertStillBound(state, binding);
   recordTicketThreadOpened(state, binding, { ticket, threadId: thread.id, created: !orphan });
   const enrollment = await enrollPublicThread(state, client, binding.channelId, thread.id, signal, thread.id);
@@ -80,6 +92,7 @@ async function threadOpen(args, dependencies = {}) {
   const stop = () => controller.abort();
   let client;
   let claim = null;
+  const pending = { createUnresolved: false };
   let hadBodyFailure = false;
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
@@ -94,7 +107,7 @@ async function threadOpen(args, dependencies = {}) {
     const deadline = Date.now() + RECOVERY_LIMITS.timeoutMs;
     const config = state.requireConfig();
     await waitForRecoveryOperation(() => client.login((dependencies.readSecret || readSecret)(config.secretFile)), controller.signal, deadline, stop);
-    const opened = await waitForRecoveryOperation(() => openOnDiscord({ state, client, binding, ticket, recorded, discord, signal: controller.signal }),
+    const opened = await waitForRecoveryOperation(() => openOnDiscord({ state, client, binding, ticket, recorded, discord, signal: controller.signal, pending }),
       controller.signal, deadline, stop);
     const reused = wasActive && opened.threadId === recorded.threadId;
     const gatewayWake = reused ? null : (dependencies.requestGatewayRecovery || requestGatewayRecovery)(paths, {
@@ -118,7 +131,8 @@ async function threadOpen(args, dependencies = {}) {
       () => process.off('SIGINT', stop),
       () => process.off('SIGTERM', stop),
       () => client?.destroy(),
-      () => claim && releaseTicketOpen(state, claim),
+      // A create with no known outcome keeps the ticket locked until this process is gone, and the next open adopts.
+      () => claim && !pending.createUnresolved && releaseTicketOpen(state, claim),
       () => state.close()
     ], hadBodyFailure);
   }
