@@ -85,6 +85,7 @@ export interface DecisionConsumerState {
   recordDecisionProjectionOutcome(interactionId: string, outcome: DecisionTransportOutcome): unknown;
   getMessage(messageId: string): DecisionMessage | null;
   listDecisionPendingWork(): DecisionClick[];
+  settleDecisionAnswer?(interactionId: string): unknown;
 }
 
 export interface DecisionProjectionInput {
@@ -449,8 +450,12 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
         continue;
       }
       const stored = safeMessage(state, pendingClick.interactionId);
-      // An answer still accepted was never handed to the session, so recovery hands it over. Past that, message custody owns it.
-      if (stored?.decisionResult && pendingClick.projectionOutcome && stored.state !== MESSAGE_STATES.ACCEPTED) continue;
+      // An answer still accepted was never handed to the session, so recovery hands it over. Past that, message custody owns it,
+      // and a hand-off that ended outside the dispatch transitions (a restart, an operator's resolution) settles its click here.
+      if (stored?.decisionResult && stored.state !== MESSAGE_STATES.ACCEPTED) {
+        state.settleDecisionAnswer?.(pendingClick.interactionId);
+        if (pendingClick.projectionOutcome) continue;
+      }
       try {
         const result = await continueClick(pendingClick, signal);
         if (result.click && state.listDecisionPendingWork().some(click => click.interactionId === pendingClick.interactionId)) {

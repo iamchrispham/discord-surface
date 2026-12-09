@@ -3,10 +3,14 @@ function createMessageDispatchHandlers({
   NATIVE_ACK_RECEIPT, DISPATCH_CLAIM_RECEIPT, LISTENER_REFUSAL_PREFIX, parseJson, safeDetail, now, legacyAgentRequestRoute,
   recordAnswerHandOff
 }) {
+  // A reply state means the session took the answer. reply_failed does not: a deleted thread writes it for an answer never handed over.
+  const HANDED_OVER = [MESSAGE_STATES.SUBMITTED, MESSAGE_STATES.REPLY_READY, MESSAGE_STATES.REPLYING, MESSAGE_STATES.REPLIED];
+
   // Every pass hands a button answer to the session through these transitions, so its click settles here, in the same transaction.
-  function settleAnswerHandOff(state, message, next) {
-    if (!message?.decisionResult || ![MESSAGE_STATES.SUBMITTED, MESSAGE_STATES.DISPATCH_FAILED].includes(next)) return;
-    recordAnswerHandOff(state, message.id, next === MESSAGE_STATES.SUBMITTED);
+  function settleAnswerHandOff(state, message, reached) {
+    if (!message?.decisionResult) return;
+    if (HANDED_OVER.includes(reached)) recordAnswerHandOff(state, message.id, true);
+    else if (reached === MESSAGE_STATES.DISPATCH_FAILED) recordAnswerHandOff(state, message.id, false);
   }
 
   return {
@@ -132,7 +136,10 @@ function createMessageDispatchHandlers({
           .run(serializedCursor, submittedMarker, now(), messageId, MESSAGE_STATES.SUBMITTED);
         return this.getMessage(messageId);
       }
-      if (message.state !== MESSAGE_STATES.DISPATCHING) return message;
+      if (message.state !== MESSAGE_STATES.DISPATCHING) {
+        settleAnswerHandOff(this, message, message.state);
+        return message;
+      }
       this.db.prepare('UPDATE messages SET state=?, observer_cursor=?, observer_marker=?, error=NULL, updated_at=? WHERE discord_id=? AND state=?')
         .run(MESSAGE_STATES.SUBMITTED, serializedCursor, submittedMarker, now(), messageId, MESSAGE_STATES.DISPATCHING);
       this.receipt(messageId, 'submitted', { marker: marker || undefined });
@@ -174,6 +181,14 @@ function createMessageDispatchHandlers({
     return this.transition(messageId, MESSAGE_STATES.DISPATCHING, MESSAGE_STATES.DISPATCH_FAILED, 'dispatch-failed', error);
   },
 
+  // The same rule read from the answer's current state, for a hand-off that ended outside these transitions.
+  settleAnswerFromState(messageId) {
+    return this.transaction(() => {
+      const message = this.getMessage(messageId);
+      settleAnswerHandOff(this, message, message?.state);
+    });
+  },
+
   // Counts 409s, or else the other 4xx, whose claim was made under the message's current binding generation.
   countListenerRefusals(messageId, status) {
     return Number(this.db.prepare(`SELECT COUNT(*) AS count FROM receipts r
@@ -189,7 +204,10 @@ function createMessageDispatchHandlers({
     return this.transaction(() => {
       const message = this.getMessage(messageId);
       if (!message) throw new BindingError('message is unknown');
-      if (message.state !== expected) return message;
+      if (message.state !== expected) {
+        settleAnswerHandOff(this, message, message.state);
+        return message;
+      }
       let transitionNext = next;
       let transitionKind = kind;
       if (transitionNext === MESSAGE_STATES.ACCEPTED && this.hasCourierForwardClaim(messageId)) {

@@ -12,7 +12,7 @@ const { DiscordGateway } = require('../src/discord');
 const { encodeDecisionCustomId } = require('../src/discord-interaction');
 const { RECOVERY_NETWORK_MARKER_PREFIX } = require('../src/discord/recovery-fetch');
 const { DECISION_RECEIPT_KINDS } = require('../src/state/decision');
-const { READINESS, SurfaceState, discordNonce } = require('../src/state');
+const { NATIVE_ACK_RECEIPT, READINESS, SurfaceState, discordNonce } = require('../src/state');
 const { recordTicketThreadArchived, recordTicketThreadOpened } = require('../src/state/ticket-threads');
 
 const NATIVE_ID = '9caa5d21-2169-429d-918b-5f08651b5dbd';
@@ -70,7 +70,7 @@ function present(f, extra = {}) {
     authorizeOrdinary: async () => {}, fetchImpl: f.fetchImpl });
 }
 
-// `answers` lists, per message, what the session's dispatch returns before it takes the message.
+// `answers` lists, per message, what the session's dispatch returns before it takes the message, or a function that returns it.
 function gateway(f, { ready = true, answers = {} } = {}) {
   const g = { edits: [], callbacks: [], dispatches: [], fetched: [], lines: [] };
   const questions = new Map();
@@ -105,7 +105,8 @@ function gateway(f, { ready = true, answers = {} } = {}) {
     state: f.state, client, logger: line => g.lines.push(line),
     providers: { codex: { async dispatch(message) {
       g.dispatches.push(message);
-      return answers[message.id]?.shift() ?? { status: 'submitted' };
+      const next = answers[message.id]?.shift();
+      return (typeof next === 'function' ? next(message) : next) ?? { status: 'submitted' };
     } } },
     interactionFetch: async (_url, options) => {
       g.callbacks.push(JSON.parse(options.body));
@@ -435,6 +436,75 @@ test('D1 a held answer the session keeps refusing until its retries end settles 
   assert.deepEqual([f.state.getDecisionClick('refused-click').state, f.state.getDecisionClick('refused-click').nativeReturn.outcome],
     ['terminal', 'rejected']);
   assert.deepEqual(f.state.listDecisionPendingWork(), []);
+});
+
+// The session writes its reply while the hand-off call is still out, which moves the answer straight to reply_ready.
+const replyFirst = (f, then) => message => {
+  f.state.recordNativeReply({ provider: 'codex', messageId: message.id, nativeId: message.nativeId, generation: message.generation, text: 'done' });
+  return then;
+};
+
+test('D1 a main channel click whose session replies before the hand-off returns settles', { timeout: 30000 }, async t => {
+  for (const [id, returned] of [['reply-then-submitted', { status: 'submitted' }], ['reply-then-uncertain', { status: 'uncertain', error: new Error('lost') }]]) {
+    const f = fixture(t);
+    const presentation = await present(f);
+    const g = gateway(f, { answers: { [id]: [replyFirst(f, returned)] } });
+    assert.equal((await g.gateway.handleInteraction(click(presentation, id, 0), signal())).accepted, true);
+    assert.ok(['reply_ready', 'replying', 'replied'].includes(f.state.getMessage(id).state), `${id}: ${f.state.getMessage(id).state}`);
+    assert.deepEqual([f.state.getDecisionClick(id).state, f.state.listDecisionPendingWork()], ['terminal', []], id);
+  }
+});
+
+test('D1 a thread click whose session replies before the pass for held messages finishes the hand-off settles', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  enroll(f.state, '5553', 'channel', false);
+  const presentation = await present(f, { threadId: '5553' });
+  const g = gateway(f, { answers: { 'thread-reply-first': [replyFirst(f, { status: 'submitted' })] } });
+  await heldClick(f, g, presentation, 'thread-reply-first');
+  f.state.markThreadBoundary('5553', 'ready');
+  const release = holdDecisionRecovery(g);
+  try {
+    await reconcile(g, ['channel', '5553']);
+    assert.deepEqual(g.dispatches.map(message => message.id), ['thread-reply-first']);
+    assert.deepEqual([f.state.getDecisionClick('thread-reply-first').state, f.state.listDecisionPendingWork()], ['terminal', []]);
+  } finally {
+    release();
+  }
+});
+
+test('D1 an answer that a restart finds acknowledged settles its click at the next decision recovery', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  enroll(f.state, '5553', 'channel', false);
+  const presentation = await present(f, { threadId: '5553' });
+  const before = gateway(f);
+  await heldClick(f, before, presentation, 'acknowledged-at-restart');
+  f.state.markThreadBoundary('5553', 'ready');
+  assert.equal(f.state.claimDispatch('acknowledged-at-restart').claimed, true);
+  f.state.receipt('acknowledged-at-restart', NATIVE_ACK_RECEIPT, { provider: 'codex', nativeId: NATIVE_ID, generation: 1, source: 'native-ack' });
+  await before.gateway.stop();
+  f.gateways.length = 0;
+  f.state.close();
+
+  f.state = new SurfaceState(f.db);
+  f.state.recoverAfterRestart();
+  assert.equal(f.state.getMessage('acknowledged-at-restart').state, 'submitted');
+  const after = gateway(f);
+  await after.gateway.startDecisionRecovery(signal(), null);
+  assert.deepEqual([f.state.getDecisionClick('acknowledged-at-restart').state, f.state.listDecisionPendingWork()], ['terminal', []]);
+  assert.deepEqual(after.dispatches, []);
+});
+
+test('D1 an uncertain answer the operator resolves as submitted settles its click at the next decision recovery', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  const presentation = await present(f);
+  const g = gateway(f, { answers: { 'resolved-click': [{ status: 'uncertain', error: new Error('lost') }] } });
+  assert.equal((await g.gateway.handleInteraction(click(presentation, 'resolved-click', 0), signal())).accepted, true);
+  assert.equal(f.state.getMessage('resolved-click').state, 'uncertain');
+  assert.equal(f.state.getDecisionClick('resolved-click').state, 'native_return_pending');
+  f.state.reconcileUncertain('resolved-click', 'submitted');
+  await g.gateway.startDecisionRecovery(signal(), null);
+  assert.deepEqual([f.state.getDecisionClick('resolved-click').state, f.state.listDecisionPendingWork()], ['terminal', []]);
+  assert.equal(g.dispatches.length, 1);
 });
 
 test('D1 a click accepted while its thread recovers keeps its recorded answer when the thread then drops to a gap', { timeout: 30000 }, async t => {
