@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const { OWNER_EVIDENCE } = require('./process-owner-evidence');
 
 // A receipt ledger: store compaction removes only binding readiness receipts, so these survive it.
 const TICKET_THREAD_RECEIPT_KINDS = Object.freeze({
@@ -25,13 +26,14 @@ function findTicketThreadById(state, channelId, threadId) {
   return latest(state, TICKET_THREAD_RECEIPT_KINDS.OPENED, channelId, 'threadId', threadId);
 }
 
-// One open per ticket at a time across processes. A claim is void once released or once its owner process is gone.
+// One open per ticket at a time across processes. A claim is void once released or once its owner is proven gone,
+// and an owner that cannot be proven gone keeps it, since a second open could create a second thread.
 function claimTicketOpen(state, channelId, ticket) {
   return state.transaction(() => {
     const previous = latest(state, TICKET_THREAD_RECEIPT_KINDS.OPEN_CLAIMED, channelId, 'ticket', ticket);
     if (previous && !latest(state, TICKET_THREAD_RECEIPT_KINDS.OPEN_RELEASED, channelId, 'claimId', previous.claimId) &&
-        state.directPostOwnerAlive(previous.ownerPid, previous)) {
-      throw new Error(`Another thread-open for ticket ${ticket} is running in process ${previous.ownerPid}`);
+        state.directPostOwnerEvidence(previous.ownerPid, previous).status !== OWNER_EVIDENCE.ABSENT) {
+      throw new Error(`Another thread-open for ticket ${ticket} may still be running in process ${previous.ownerPid}`);
     }
     const claim = { channelId, ticket, claimId: crypto.randomUUID(), ...state.directPostOwnerIdentity(process.pid) };
     state.receipt(null, TICKET_THREAD_RECEIPT_KINDS.OPEN_CLAIMED, claim);

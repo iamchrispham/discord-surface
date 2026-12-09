@@ -127,6 +127,7 @@ const UNGUARDED_LISTENERS = {
   'src/cli/runtime-custody.js': [['data:inline', 'error:fail', 'exit:inline'], 'lock holder child plumbing only settles'],
   'src/cli/runtime-lifecycle.js': [['SIGINT:inline', 'SIGTERM:inline', 'SIGUSR2:bindingWake.request'],
     'shutdown signals start the async stop, and the wake request reads nothing before its async work, which catches'],
+  'src/cli/ticket-thread-commands.js': [['SIGINT:stop', 'SIGINT:stop', 'SIGTERM:stop', 'SIGTERM:stop'], 'CLI process signal handlers only abort'],
   'src/cli/watcher-commands.js': [['SIGINT:handleSignal', 'SIGTERM:handleSignal'], 'CLI process signal handlers only abort'],
   'src/decision-canonical/process.ts': [['error:inline'], 'ignores the child pipe error'],
   'src/discord-interaction.ts': [['abort:relayAbort'], 'only aborts the callback'],

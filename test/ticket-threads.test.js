@@ -12,6 +12,7 @@ const { recoverThread } = require('../src/discord/thread-enrollment');
 const { recordNativeAcknowledgment } = require('../src/acknowledgment');
 const { parseArgs, threadOpen, threadArchive } = require('../src/cli');
 const { recordTicketThreadOpened } = require('../src/state/ticket-threads');
+const { OWNER_EVIDENCE } = require('../src/state/process-owner-evidence');
 const { validateFlags } = require('../src/cli/flag-policy');
 
 const NATIVE = '9caa5d21-2169-429d-918b-5f08651b5dbd';
@@ -198,13 +199,22 @@ test('opens of one ticket run one at a time, and a claim left by a stopped proce
   const f = fixture(t);
   const outcomes = await Promise.allSettled([threadOpen(f.args({ ticket: 'MOB-653' }), f.deps), threadOpen(f.args({ ticket: 'MOB-653' }), f.deps)]);
   assert.deepEqual(outcomes.map(outcome => outcome.status).sort(), ['fulfilled', 'rejected']);
-  assert.match(outcomes.find(outcome => outcome.status === 'rejected').reason.message, /Another thread-open for ticket MOB-653 is running/);
+  assert.match(outcomes.find(outcome => outcome.status === 'rejected').reason.message, /Another thread-open for ticket MOB-653 may still be running/);
   assert.equal(f.creates.length, 1);
 
   f.state.receipt(null, 'ticket-thread-open-claimed', { channelId: '1000', ticket: 'MOB-654', claimId: 'stopped-process',
     ownerPid: 2147483646, ownerStartTime: null, ownerCommand: null });
   const opened = await threadOpen(f.args({ ticket: 'MOB-654' }), f.deps);
   assert.equal(opened.created, true);
+});
+
+test('a claim whose owner cannot be proven gone refuses the open', async t => {
+  const f = fixture(t);
+  f.state.receipt(null, 'ticket-thread-open-claimed', { channelId: '1000', ticket: 'MOB-656', claimId: 'unknown-owner',
+    ownerPid: 2147483646, ownerStartTime: null, ownerCommand: null });
+  t.mock.method(SurfaceState.prototype, 'directPostOwnerEvidence', () => ({ status: OWNER_EVIDENCE.INDETERMINATE }));
+  await assert.rejects(threadOpen(f.args({ ticket: 'MOB-656' }), f.deps), /may still be running in process 2147483646/);
+  assert.equal(f.creates.length, 0);
 });
 
 test('after a new bind the same session archives a ticket thread only once it opens the ticket again', async t => {
