@@ -72,8 +72,11 @@ test('simulated: stopping the gateway settles an uncertain receipt without touch
     providers: { codex: { async dispatch() { return { status: 'submitted' }; }, async observe() { return { text: 'answer' }; } } }
   });
   gateway.ready = true;
-  const message = { id: '102', guildId: 'guild-1', channelId: 'receipt-stop', content: 'hello', author: { id: 'operator-1', bot: false }, channel };
+  let reactions = 0;
+  const react = () => { reactions += 1; return new Promise(() => {}); };
+  const message = { id: '102', guildId: 'guild-1', channelId: 'receipt-stop', content: 'hello', author: { id: 'operator-1', bot: false }, channel, react };
   const result = await gateway.consumer.handleMessage(message);
+  assert.equal(reactions, 1, 'the receipt reaction is in flight when the gateway stops');
   assert.equal(result.message.state, MESSAGE_STATES.REPLIED);
   await gateway.stop();
   assert.equal(state.getTransportReceipt('102').outcome.outcome, 'unknown');
