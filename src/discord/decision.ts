@@ -29,6 +29,7 @@ import {
   type DecisionPresentation,
   type DecisionTransportOutcome
 } from '../state/decision';
+import { THREAD_STATES } from '../state/thread-enrollment';
 import type { Readiness } from '../topic';
 import { caughtError } from './recovery-fetch';
 
@@ -59,7 +60,7 @@ export interface DecisionMessage {
 
 export interface DecisionConsumerState {
   getBinding(channelId: string): DecisionBinding | null;
-  getMessageRoute(channelId: string): { binding: DecisionBinding } | null;
+  getMessageRoute(channelId: string): { binding: DecisionBinding; ready?: boolean; enrollment?: { state: string } | null } | null;
   getDecisionPresentation(presentationId: string): DecisionPresentation | null;
   admitDecisionClickAndBeginCallback(input: {
     interactionId: string;
@@ -148,6 +149,12 @@ interface CanonicalRead {
 
 const DECISION_ANSWER_LIMIT = 10000;
 const DECISION_REFERENCE_LIMIT = 512;
+
+// Thread states that refuse plain messages at intake refuse clicks too, so no click waits on a thread nobody can reach.
+const THREAD_CLICK_REFUSALS: Readonly<Partial<Record<string, DecisionReason>>> = {
+  [THREAD_STATES.GAP]: DECISION_REASONS.THREAD_GAP,
+  [THREAD_STATES.UNAVAILABLE]: DECISION_REASONS.THREAD_UNAVAILABLE
+};
 
 function record(value: unknown): CanonicalPayload | null {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -366,6 +373,10 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
     const presentation = state.getDecisionPresentation(click.presentationId);
     if (!presentation) return invalidResult(DECISION_REASONS.UNKNOWN_PRESENTATION);
     let current = state.getDecisionClick(click.interactionId) || click;
+    // The answer goes through the click's own thread, so a thread still recovering holds the click for the recovery that readies it.
+    if (state.getMessageRoute(current.channelId)?.ready === false) {
+      return { handled: true, accepted: true, click: current, message: safeMessage(state, current.interactionId) };
+    }
     const canonical = await settleAndRead(current, presentation, signal);
     current = state.getDecisionClick(click.interactionId) || current;
     if (!canonical && !current.canonical) return { ...invalidResult(DECISION_REASONS.CANONICAL_RESULT_CONFLICT), click: current };
@@ -384,9 +395,12 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
     if (!decoded) return refused(parsed, timing, invalidResult(DECISION_REASONS.INVALID_DECISION_INTERACTION));
     const presentation = state.getDecisionPresentation(decoded.presentationId);
     if (!presentation) return refused(parsed, timing, invalidResult(DECISION_REASONS.UNKNOWN_PRESENTATION));
-    const binding = bindingInput(state.getMessageRoute(parsed.channelId)?.binding ?? null);
+    const route = state.getMessageRoute(parsed.channelId);
+    const binding = bindingInput(route?.binding ?? null);
     const selectedKey = presentation.keys[decoded.selectedIndex];
     if (!binding || !selectedKey) return refused(parsed, timing, invalidResult(DECISION_REASONS.PRESENTATION_IDENTITY_MISMATCH));
+    const threadRefusal = route?.enrollment ? THREAD_CLICK_REFUSALS[route.enrollment.state] : undefined;
+    if (threadRefusal) return refused(parsed, timing, invalidResult(threadRefusal));
     const admission = state.admitDecisionClickAndBeginCallback({
       interactionId: parsed.id,
       presentationId: presentation.presentationId,

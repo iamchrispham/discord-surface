@@ -307,6 +307,74 @@ test('a pending thread click holds a conductor handoff of the parent channel on 
   assert.equal(state.getBinding('101').nativeId, CODEX_ID);
 });
 
+test('D1 a click in a thread still recovering is held, then settled once the thread is ready and its answer is delivered', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  enroll(f.state, '5553', 'channel', false);
+  const presentation = await present(f, { threadId: '5553' });
+  const g = gateway(f);
+  const held = await g.gateway.handleInteraction(click(presentation, 'recovering-click', 0), signal());
+  assert.equal(held.accepted, true);
+  assert.deepEqual(g.callbacks, [{ type: 6 }]);
+  assert.deepEqual(g.dispatches, []);
+  assert.deepEqual(f.state.listDecisionPendingWork().map(pending => pending.interactionId), ['recovering-click']);
+  assert.equal(f.state.hasUnresolved('channel'), true);
+
+  // Every pass that finishes a thread's recovery ends in this reconciliation, scoped to the thread and its parent.
+  f.state.markThreadBoundary('5553', 'ready');
+  await g.gateway.reconcilePending(undefined, { allowPaused: true, readyOnly: true, channelIds: ['channel', '5553'] });
+  await g.gateway.decisionRecoveryPromise;
+  assert.deepEqual(f.state.listDecisionPendingWork(), []);
+  assert.equal(f.state.getDecisionClick('recovering-click').state, 'terminal');
+  assert.deepEqual(g.dispatches.map(message => [message.id, message.deliveryChannelId]), [['recovering-click', '5553']]);
+  assert.deepEqual(g.edits.map(edit => [edit.channelId, edit.payload.embeds]), [['5553', [{ description: 'close' }]]]);
+});
+
+test('D2 a click in a locked thread or one with a history gap is refused at the click and leaves nothing behind', { timeout: 30000 }, async t => {
+  for (const [state, detail, reason] of [['unavailable', 'thread is locked', 'thread-unavailable'], ['gap', 'history gap', 'thread-gap']]) {
+    const f = fixture(t);
+    const presentation = await present(f, { threadId: THREAD });
+    f.state.markThreadBoundary(THREAD, state, detail);
+    const g = gateway(f);
+    const id = `${state}-click`;
+    const refused = await g.gateway.handleInteraction(click(presentation, id, 0), signal());
+    // No callback means Discord shows the clicker that the interaction failed.
+    assert.deepEqual([refused.accepted, refused.reason, g.callbacks], [false, reason, []]);
+    assert.ok(g.lines.some(line => line.startsWith(`decision click ${id} `) && line.includes(`not attempted (${reason})`)), g.lines.join('\n'));
+    assert.deepEqual([f.state.getDecisionClick(id), f.state.getMessage(id), g.edits, g.dispatches], [null, null, [], []]);
+    assert.deepEqual(f.state.listDecisionPendingWork(), []);
+    assert.equal(f.state.hasUnresolved('channel'), false);
+    assert.equal(f.state.unbind('channel'), true);
+  }
+});
+
+test('D3 a request whose buttons were not sent says so when it is presented again', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  enroll(f.state, '5553', 'channel');
+  const attempts = [];
+  f.fetchImpl = async url => {
+    attempts.push(url);
+    return { ok: false, status: 403, body: { async cancel() {} } };
+  };
+  const first = await present(f, { threadId: THREAD });
+  assert.deepEqual([first.presentationOutcome, first.messageId], ['not_sent', null]);
+  // The same thread gets the saved outcome back and nothing is posted again.
+  const again = await present(f, { threadId: THREAD });
+  assert.deepEqual([again.presentationOutcome, again.messageId, attempts.length], ['not_sent', null, 1]);
+  const notSent = `decision request was not presented: its buttons were not sent to thread ${THREAD}, and it cannot be presented again`;
+  await assert.rejects(present(f), { message: notSent });
+  await assert.rejects(present(f, { threadId: '5553' }), { message: notSent });
+
+  f.fetchImpl = async url => {
+    attempts.push(url);
+    throw new Error('connection reset after the request was written');
+  };
+  const unknown = await present(f, { requestId: 'unknown-send', threadId: THREAD });
+  assert.equal(unknown.presentationOutcome, 'unknown');
+  await assert.rejects(present(f, { requestId: 'unknown-send' }),
+    { message: `decision request may already be presented in thread ${THREAD}: whether its buttons were posted is unknown` });
+  assert.equal(attempts.length, 2);
+});
+
 test('B7 a thread click still pending at a restart is recovered at the next start', { timeout: 30000 }, async t => {
   const f = fixture(t);
   const presentation = await present(f, { threadId: THREAD });
