@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
+const { ChannelType } = require('discord.js');
 
 const { presentDecision } = require('../src/decision-present');
 const { DiscordGateway } = require('../src/discord');
@@ -69,32 +70,43 @@ function present(f, extra = {}) {
     authorizeOrdinary: async () => {}, fetchImpl: f.fetchImpl });
 }
 
-function gateway(f, { ready = true } = {}) {
+// `answers` lists, per message, what the session's dispatch returns before it takes the message.
+function gateway(f, { ready = true, answers = {} } = {}) {
   const g = { edits: [], callbacks: [], dispatches: [], fetched: [], lines: [] };
   const questions = new Map();
-  const channelFor = channelId => ({
-    id: channelId,
-    messages: {
-      async fetch(messageId) {
-        const post = f.posts.find((item, index) => item.channelId === channelId && `question-${index + 1}` === messageId);
-        assert.ok(post, `no question ${messageId} in ${channelId}`);
-        if (!questions.has(messageId)) {
-          questions.set(messageId, { id: messageId, embeds: [], components: post.body.components,
-            async edit(payload) { g.edits.push({ channelId, messageId, payload }); Object.assign(this, payload); return this; } });
+  const channelFor = channelId => {
+    const parentId = f.state.getThreadEnrollment(channelId)?.parentChannelId;
+    return {
+      id: channelId, guildId: 'guild', type: parentId ? ChannelType.PublicThread : ChannelType.GuildText,
+      ...(parentId ? { parentId, locked: false, archived: false } : {}),
+      isThread: () => Boolean(parentId),
+      permissionsFor: () => ({ has: () => true }),
+      messages: {
+        async fetch(messageId) {
+          if (typeof messageId !== 'string') return [];
+          const post = f.posts.find((item, index) => item.channelId === channelId && `question-${index + 1}` === messageId);
+          assert.ok(post, `no question ${messageId} in ${channelId}`);
+          if (!questions.has(messageId)) {
+            questions.set(messageId, { id: messageId, embeds: [], components: post.body.components,
+              async edit(payload) { g.edits.push({ channelId, messageId, payload }); Object.assign(this, payload); return this; } });
+          }
+          return questions.get(messageId);
         }
-        return questions.get(messageId);
-      }
-    },
-    async send(payload) { return { id: `reply-${payload.nonce}` }; }
-  });
+      },
+      async send(payload) { return { id: `reply-${payload.nonce}` }; }
+    };
+  };
   const client = {
-    application: { id: 'application', commands: null },
+    application: { id: 'application', commands: null }, user: { id: 'bot' },
     channels: { async fetch(channelId) { g.fetched.push(channelId); return channelFor(channelId); } },
     on() {}, off() {}, async destroy() {}
   };
   g.gateway = new DiscordGateway({
     state: f.state, client, logger: line => g.lines.push(line),
-    providers: { codex: { async dispatch(message) { g.dispatches.push(message); return { status: 'submitted' }; } } },
+    providers: { codex: { async dispatch(message) {
+      g.dispatches.push(message);
+      return answers[message.id]?.shift() ?? { status: 'submitted' };
+    } } },
     interactionFetch: async (_url, options) => {
       g.callbacks.push(JSON.parse(options.body));
       return { ok: true, status: 204, body: { async cancel() {} } };
@@ -308,28 +320,121 @@ test('a pending thread click holds a conductor handoff of the parent channel on 
   assert.equal(state.getBinding('101').nativeId, CODEX_ID);
 });
 
-// Every reconciliation starts this recovery, so the one after a thread's recovery reaches the thread's held clicks.
-const recoverDecisions = g => g.gateway.startDecisionRecovery(signal(), new Set(['channel', '5553']));
+// The pass that follows a thread's recovery. It starts decision recovery and delivers held messages, in either order.
+async function reconcile(g, channelIds) {
+  await g.gateway.reconcilePending(undefined, { allowPaused: true, readyOnly: true, channelIds });
+  await g.gateway.consumer.waitForNativeWork();
+}
 
-test('D1 a click in a thread still recovering records its answer at once and settles once the thread is ready and the answer is delivered', { timeout: 30000 }, async t => {
+// Keeps decision recovery waiting until released, so the pass for held messages reaches the answer first.
+function holdDecisionRecovery(g) {
+  const recover = g.gateway.decisionConsumer.recover;
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  g.gateway.decisionConsumer.recover = async (...args) => { await gate; return recover(...args); };
+  return release;
+}
+
+async function heldClick(f, g, presentation, id, selectedIndex = 0) {
+  assert.equal((await g.gateway.handleInteraction(click(presentation, id, selectedIndex), signal())).accepted, true);
+  assert.equal(f.state.getMessage(id).state, 'accepted');
+}
+
+test('D1 a click in a thread still recovering records its answer at once and settles when the pass for held messages delivers it', { timeout: 30000 }, async t => {
   const f = fixture(t);
   enroll(f.state, '5553', 'channel', false);
   const presentation = await present(f, { threadId: '5553' });
   const g = gateway(f);
-  const held = await g.gateway.handleInteraction(click(presentation, 'recovering-click', 0), signal());
-  assert.equal(held.accepted, true);
+  await heldClick(f, g, presentation, 'recovering-click');
   assert.deepEqual(g.callbacks, [{ type: 6 }]);
   assert.equal(f.state.getMessage('recovering-click').decisionResult.answer, 'close');
   assert.deepEqual(g.edits.map(edit => [edit.channelId, edit.payload.embeds]), [['5553', [{ description: 'close' }]]]);
-  assert.deepEqual(g.dispatches, []);
-  assert.deepEqual(f.state.listDecisionPendingWork().map(pending => pending.interactionId), ['recovering-click']);
+  assert.deepEqual([g.dispatches, f.state.listDecisionPendingWork().map(pending => pending.interactionId)], [[], ['recovering-click']]);
 
   f.state.markThreadBoundary('5553', 'ready');
-  await recoverDecisions(g);
+  const release = holdDecisionRecovery(g);
+  try {
+    await reconcile(g, ['channel', '5553']);
+    assert.deepEqual(g.dispatches.map(message => [message.id, message.deliveryChannelId]), [['recovering-click', '5553']]);
+    assert.equal(f.state.getDecisionClick('recovering-click').state, 'terminal');
+    assert.deepEqual(f.state.listDecisionPendingWork(), []);
+  } finally {
+    release();
+  }
+  await g.gateway.decisionRecoveryPromise;
+  assert.equal(g.dispatches.length, 1);
+});
+
+test('D1 two sessions that each hold a thread click are both settled by one reconciliation', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  bindReady(f.state, path.join(f.dir, 'other'), 'channel-2', OTHER_NATIVE_ID);
+  enroll(f.state, '5553', 'channel', false);
+  enroll(f.state, '5554', 'channel-2', false);
+  const first = await present(f, { threadId: '5553' });
+  const second = await present(f, { requestId: 'second-session', channelId: 'channel-2', nativeId: OTHER_NATIVE_ID, threadId: '5554' });
+  const g = gateway(f);
+  await heldClick(f, g, first, 'first-click');
+  await heldClick(f, g, second, 'second-click');
+
+  f.state.markThreadBoundary('5553', 'ready');
+  f.state.markThreadBoundary('5554', 'ready');
+  const release = holdDecisionRecovery(g);
+  try {
+    await reconcile(g, ['channel', '5553', 'channel-2', '5554']);
+    assert.deepEqual(g.dispatches.map(message => message.id).sort(), ['first-click', 'second-click']);
+    assert.deepEqual(f.state.listDecisionPendingWork(), []);
+  } finally {
+    release();
+  }
+  await g.gateway.decisionRecoveryPromise;
+  assert.equal(g.dispatches.length, 2);
+});
+
+test('D1 a held thread click settles when a decision recovery is already running as the reconciliation starts', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  enroll(f.state, '5553', 'channel', false);
+  const presentation = await present(f, { threadId: '5553' });
+  const g = gateway(f);
+  await heldClick(f, g, presentation, 'busy-click');
+  f.state.markThreadBoundary('5553', 'ready');
+  const release = holdDecisionRecovery(g);
+  const running = g.gateway.startDecisionRecovery(signal(), null);
+  try {
+    await reconcile(g, ['channel', '5553']);
+    assert.deepEqual(g.dispatches.map(message => message.id), ['busy-click']);
+    assert.deepEqual(f.state.listDecisionPendingWork(), []);
+  } finally {
+    release();
+  }
+  await running;
+  assert.equal(g.dispatches.length, 1);
+});
+
+test('D1 a held answer the session keeps refusing until its retries end settles its click', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  enroll(f.state, '5553', 'channel', false);
+  const presentation = await present(f, { threadId: '5553' });
+  const refusal = () => ({ status: 'not_submitted', refusal: { status: 409, limit: 2 }, error: new Error('Claude channel rejected event: 409') });
+  const g = gateway(f, { answers: { 'refused-click': [refusal(), refusal()] } });
+  await heldClick(f, g, presentation, 'refused-click');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    f.state.markThreadBoundary('5553', 'ready');
+    await reconcile(g, ['channel', '5553']);
+    assert.equal(f.state.getMessage('refused-click').state, 'accepted');
+    for (let tick = 0; f.state.getMessage('refused-click').state !== 'dispatch_failed'; tick += 1) {
+      assert.ok(tick < 400, 'the retry timer never ended the answer');
+      t.mock.timers.tick(250);
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    await g.gateway.consumer.waitForNativeWork();
+  } finally {
+    t.mock.timers.reset();
+  }
+  assert.equal(g.dispatches.length, 2);
+  assert.deepEqual([f.state.getDecisionClick('refused-click').state, f.state.getDecisionClick('refused-click').nativeReturn.outcome],
+    ['terminal', 'rejected']);
   assert.deepEqual(f.state.listDecisionPendingWork(), []);
-  assert.equal(f.state.getDecisionClick('recovering-click').state, 'terminal');
-  assert.deepEqual(g.dispatches.map(message => [message.id, message.deliveryChannelId]), [['recovering-click', '5553']]);
-  assert.equal(g.edits.length, 1);
 });
 
 test('D1 a click accepted while its thread recovers keeps its recorded answer when the thread then drops to a gap', { timeout: 30000 }, async t => {
@@ -337,16 +442,18 @@ test('D1 a click accepted while its thread recovers keeps its recorded answer wh
   enroll(f.state, '5553', 'channel', false);
   const presentation = await present(f, { threadId: '5553' });
   const g = gateway(f);
-  assert.equal((await g.gateway.handleInteraction(click(presentation, 'gapped-click', 1), signal())).accepted, true);
+  await heldClick(f, g, presentation, 'gapped-click', 1);
   f.state.markThreadBoundary('5553', 'gap', 'history gap');
-  await recoverDecisions(g);
+  await reconcile(g, ['channel', '5553']);
+  await g.gateway.decisionRecoveryPromise;
   const answer = f.state.getMessage('gapped-click');
   assert.deepEqual([answer.state, answer.decisionResult.answer, answer.deliveryChannelId], ['accepted', 'keep-open', '5553']);
   assert.deepEqual(g.edits.map(edit => [edit.channelId, edit.payload.components]), [['5553', []]]);
   assert.deepEqual(g.dispatches, []);
 
   f.state.markThreadBoundary('5553', 'ready');
-  await recoverDecisions(g);
+  await reconcile(g, ['channel', '5553']);
+  await g.gateway.decisionRecoveryPromise;
   assert.deepEqual(g.dispatches.map(message => message.id), ['gapped-click']);
   assert.deepEqual(f.state.listDecisionPendingWork(), []);
 });
@@ -385,7 +492,8 @@ test('D2 a thread unavailable only after a network failure takes the click like 
   assert.deepEqual(g.dispatches, []);
 
   f.state.markThreadBoundary(THREAD, 'ready');
-  await g.gateway.startDecisionRecovery(signal(), new Set(['channel', THREAD]));
+  await reconcile(g, ['channel', THREAD]);
+  await g.gateway.decisionRecoveryPromise;
   assert.deepEqual(g.dispatches.map(message => message.id), ['outage-click']);
   assert.deepEqual(f.state.listDecisionPendingWork(), []);
 });

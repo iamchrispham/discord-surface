@@ -1480,10 +1480,11 @@ carries no such marker is still refused, even while its recovery retries it, unt
 resolved. An accepted click's answer is settled with the canonical CLI and shown on the
 question at once, and only its hand-off to the session waits. Until then the click stays pending
 and the answer holds the parent channel like any other message held in that thread. Once the
-thread is ready the answer is delivered once, either by the decision recovery that runs with the
-reconciliation, which also settles the click, or by the pass that delivers held messages. When
-that pass delivers it, the click can stay listed as pending after its answer was delivered
-(issue #653). A click in a thread with a history gap, or one that is locked or out of reach,
+thread is ready the answer is delivered once, by the decision recovery that runs with the
+reconciliation or by the pass that delivers held messages, and the click settles when its answer
+is handed to the session, whichever pass did it. An answer the session keeps refusing until its
+retries end also settles the click: the answer stays on record and is not sent again. A click in
+a thread with a history gap, or one that is locked or out of reach,
 is refused and nothing is recorded. Only the person who clicked sees a reply that names the
 reason and the `recover --intake-channel-id THREAD_ID` command that clears it, and they click
 again once the thread is recovered. A thread that turns gapped or unreachable after a click keeps

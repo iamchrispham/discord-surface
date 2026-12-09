@@ -12,6 +12,7 @@ import {
   type DecisionClickAdmission,
   type DecisionClickInput,
   type DecisionHandlers,
+  type DecisionNativeOutcome,
   type DecisionPresentationInput,
   type DecisionPresentationLookupInput,
   type DecisionState,
@@ -148,6 +149,20 @@ function admitClickInTransaction(
   });
   if (beginCallback) append(state, DECISION_RECEIPT_KINDS.CALLBACK_ATTEMPT, { interactionId: input.interactionId });
   return { accepted: true, click: mutableClickOutput(clickFor(state, input.interactionId) as MutableClick) };
+}
+
+function recordNativeReturnOutcomeInTransaction(state: DecisionStateStore, id: string, nextOutcome: DecisionNativeOutcome): DecisionTransitionResult {
+  const click = clickFor(state, id);
+  if (!click) return { accepted: false, reason: DECISION_REASONS.UNKNOWN_INTERACTION, click: null };
+  if (!click.nativeReturn) return { accepted: false, reason: DECISION_REASONS.NATIVE_RETURN_NOT_QUEUED, click: mutableClickOutput(click) };
+  if (click.nativeReturn.outcome) {
+    if (click.nativeReturn.outcome === nextOutcome) return { accepted: false, duplicate: true, reason: DECISION_REASONS.NATIVE_OUTCOME_RECORDED, click: mutableClickOutput(click) };
+    const completesInFlight = click.nativeReturn.outcome === DECISION_NATIVE_OUTCOMES.IN_FLIGHT &&
+      nextOutcome === DECISION_NATIVE_OUTCOMES.SUBMITTED;
+    if (!completesInFlight) return { accepted: false, reason: DECISION_REASONS.NATIVE_OUTCOME_CONFLICT, click: mutableClickOutput(click) };
+  }
+  append(state, DECISION_RECEIPT_KINDS.NATIVE_OUTCOME, { interactionId: id, outcome: nextOutcome });
+  return { accepted: true, click: mutableClickOutput(clickFor(state, id) as MutableClick) };
 }
 
 function queueNativeReturnInTransaction(state: DecisionStateStore, interactionId: string): DecisionTransitionResult {
@@ -451,19 +466,17 @@ export function createDecisionHandlers(): DecisionHandlers {
     recordNativeReturnOutcome(state, interactionId, rawOutcome) {
       const id = text(interactionId, 'interactionId', 256);
       const nextOutcome = nativeOutcome(rawOutcome);
-      return state.transaction(() => {
-        const click = clickFor(state, id);
-        if (!click) return { accepted: false, reason: DECISION_REASONS.UNKNOWN_INTERACTION, click: null };
-        if (!click.nativeReturn) return { accepted: false, reason: DECISION_REASONS.NATIVE_RETURN_NOT_QUEUED, click: mutableClickOutput(click) };
-        if (click.nativeReturn.outcome) {
-          if (click.nativeReturn.outcome === nextOutcome) return { accepted: false, duplicate: true, reason: DECISION_REASONS.NATIVE_OUTCOME_RECORDED, click: mutableClickOutput(click) };
-          const completesInFlight = click.nativeReturn.outcome === DECISION_NATIVE_OUTCOMES.IN_FLIGHT &&
-            nextOutcome === DECISION_NATIVE_OUTCOMES.SUBMITTED;
-          if (!completesInFlight) return { accepted: false, reason: DECISION_REASONS.NATIVE_OUTCOME_CONFLICT, click: mutableClickOutput(click) };
-        }
-        append(state, DECISION_RECEIPT_KINDS.NATIVE_OUTCOME, { interactionId: id, outcome: nextOutcome });
-        return { accepted: true, click: mutableClickOutput(clickFor(state, id) as MutableClick) };
-      });
+      return state.transaction(() => recordNativeReturnOutcomeInTransaction(state, id, nextOutcome));
+    },
+
+    // Runs inside the message transition that ends an answer's hand-off, whichever pass made it. An unreadable journal leaves the click.
+    recordAnswerHandOff(state, interactionId, delivered) {
+      try {
+        recordNativeReturnOutcomeInTransaction(state, text(interactionId, 'interactionId', 256),
+          delivered ? DECISION_NATIVE_OUTCOMES.SUBMITTED : DECISION_NATIVE_OUTCOMES.REJECTED);
+      } catch (error) {
+        if (!(error instanceof DecisionError)) throw error;
+      }
     },
 
     pendingWork(state) {

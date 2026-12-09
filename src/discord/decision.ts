@@ -32,19 +32,10 @@ import {
 } from '../state/decision';
 import { THREAD_STATES } from '../state/thread-enrollment';
 import type { Readiness } from '../topic';
-import { caughtError, isRetryableFetchBoundary } from './recovery-fetch';
+import { isRetryableFetchBoundary } from './recovery-fetch';
 
-const { DISPATCH_OUTCOMES, MESSAGE_STATES } = require('../../src/state') as {
-  DISPATCH_OUTCOMES: Readonly<{ NOT_SUBMITTED: string }>;
-  MESSAGE_STATES: Readonly<{
-    ACCEPTED: string;
-    DISPATCHING: string;
-    UNCERTAIN: string;
-    SUBMITTED: string;
-    REPLY_READY: string;
-    REPLYING: string;
-    REPLIED: string;
-  }>;
+const { MESSAGE_STATES } = require('../../src/state') as {
+  MESSAGE_STATES: Readonly<{ ACCEPTED: string }>;
 };
 
 export interface DecisionMessage {
@@ -92,7 +83,6 @@ export interface DecisionConsumerState {
     click: DecisionClick | null;
   };
   recordDecisionProjectionOutcome(interactionId: string, outcome: DecisionTransportOutcome): unknown;
-  recordDecisionNativeReturnOutcome(interactionId: string, outcome: typeof DECISION_NATIVE_OUTCOMES[keyof typeof DECISION_NATIVE_OUTCOMES]): unknown;
   getMessage(messageId: string): DecisionMessage | null;
   listDecisionPendingWork(): DecisionClick[];
 }
@@ -216,17 +206,6 @@ function canonicalWinner(payload: CanonicalPayload): CanonicalWinner | null {
   const winner = record(payload.winner);
   if (!winner || typeof winner.source !== 'string' || typeof winner.materialized !== 'boolean') return null;
   return { source: winner.source, materialized: winner.materialized };
-}
-
-function nativeOutcomeFor(message: DecisionMessage | null, dispatchResult: unknown): typeof DECISION_NATIVE_OUTCOMES[keyof typeof DECISION_NATIVE_OUTCOMES] | null {
-  if (!message) return null;
-  if ([MESSAGE_STATES.SUBMITTED, MESSAGE_STATES.REPLY_READY, MESSAGE_STATES.REPLYING, MESSAGE_STATES.REPLIED].includes(message.state)) {
-    return DECISION_NATIVE_OUTCOMES.SUBMITTED;
-  }
-  const result = record(dispatchResult);
-  if (result?.status === DISPATCH_OUTCOMES.NOT_SUBMITTED || message.state === MESSAGE_STATES.ACCEPTED) return DECISION_NATIVE_OUTCOMES.NOT_SUBMITTED;
-  if (message.state === MESSAGE_STATES.UNCERTAIN || message.state === MESSAGE_STATES.DISPATCHING) return DECISION_NATIVE_OUTCOMES.IN_FLIGHT;
-  return null;
 }
 
 function safeMessage(state: DecisionConsumerState, messageId: string): DecisionMessage | null {
@@ -372,15 +351,8 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
     if (!message || !options.processAccepted || click.nativeReturn?.outcome === DECISION_NATIVE_OUTCOMES.SUBMITTED ||
       click.nativeReturn?.outcome === DECISION_NATIVE_OUTCOMES.NOT_SUBMITTED ||
       click.nativeReturn?.outcome === DECISION_NATIVE_OUTCOMES.REJECTED) return message;
-    const result = await options.processAccepted(message, signal, { continueUntilFinal: false, awaitDispatchOutcome: true });
-    const refreshed = safeMessage(state, click.interactionId);
-    const outcome = nativeOutcomeFor(refreshed, result);
-    if (outcome) {
-      try { state.recordDecisionNativeReturnOutcome(click.interactionId, outcome); } catch (error) {
-        if (!/native-outcome-conflict/.test(caughtError(error).message)) throw error;
-      }
-    }
-    return result;
+    // The message transitions that end the hand-off write the click's outcome, whichever pass delivered the answer.
+    return options.processAccepted(message, signal, { continueUntilFinal: false, awaitDispatchOutcome: true });
   }
 
   async function continueClick(click: DecisionClick, signal?: AbortSignal): Promise<DecisionConsumerResult> {

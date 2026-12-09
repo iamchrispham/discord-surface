@@ -342,7 +342,8 @@ export function snapshot(state: DecisionStateStore): Snapshot {
     } else if (row.kind === DECISION_RECEIPT_KINDS.NATIVE_OUTCOME && click.nativeReturn) {
       const nextOutcome = nativeOutcome(detail.outcome);
       click.nativeReturn.outcome = nextOutcome;
-      click.nativeReturn.state = nextOutcome === DECISION_NATIVE_OUTCOMES.SUBMITTED
+      // A hand-off refused and ended is settled too: the answer stays on record and is never sent again.
+      click.nativeReturn.state = nextOutcome === DECISION_NATIVE_OUTCOMES.SUBMITTED || nextOutcome === DECISION_NATIVE_OUTCOMES.REJECTED
         ? DECISION_STATES.TERMINAL
         : nextOutcome === DECISION_NATIVE_OUTCOMES.IN_FLIGHT
           ? DECISION_STATES.NATIVE_RETURN_PENDING

@@ -1,7 +1,14 @@
 function createMessageDispatchHandlers({
   BindingError, StaleGenerationError, AuthorizationError, MESSAGE_STATES, READINESS,
-  NATIVE_ACK_RECEIPT, DISPATCH_CLAIM_RECEIPT, LISTENER_REFUSAL_PREFIX, parseJson, safeDetail, now, legacyAgentRequestRoute
+  NATIVE_ACK_RECEIPT, DISPATCH_CLAIM_RECEIPT, LISTENER_REFUSAL_PREFIX, parseJson, safeDetail, now, legacyAgentRequestRoute,
+  recordAnswerHandOff
 }) {
+  // Every pass hands a button answer to the session through these transitions, so its click settles here, in the same transaction.
+  function settleAnswerHandOff(state, message, next) {
+    if (!message?.decisionResult || ![MESSAGE_STATES.SUBMITTED, MESSAGE_STATES.DISPATCH_FAILED].includes(next)) return;
+    recordAnswerHandOff(state, message.id, next === MESSAGE_STATES.SUBMITTED);
+  }
+
   return {
     currentMessageBinding(message) {
     const config = this.requireConfig();
@@ -119,6 +126,7 @@ function createMessageDispatchHandlers({
       const serializedCursor = cursor === null || cursor === undefined ? null : safeDetail(cursor);
       const submittedMarker = marker === undefined ? null : marker;
       if (message.state === MESSAGE_STATES.SUBMITTED) {
+        settleAnswerHandOff(this, message, MESSAGE_STATES.SUBMITTED);
         if (serializedCursor === null && submittedMarker === null) return message;
         this.db.prepare('UPDATE messages SET observer_cursor=COALESCE(observer_cursor, ?), observer_marker=COALESCE(observer_marker, ?), updated_at=? WHERE discord_id=? AND state=?')
           .run(serializedCursor, submittedMarker, now(), messageId, MESSAGE_STATES.SUBMITTED);
@@ -128,6 +136,7 @@ function createMessageDispatchHandlers({
       this.db.prepare('UPDATE messages SET state=?, observer_cursor=?, observer_marker=?, error=NULL, updated_at=? WHERE discord_id=? AND state=?')
         .run(MESSAGE_STATES.SUBMITTED, serializedCursor, submittedMarker, now(), messageId, MESSAGE_STATES.DISPATCHING);
       this.receipt(messageId, 'submitted', { marker: marker || undefined });
+      settleAnswerHandOff(this, message, MESSAGE_STATES.SUBMITTED);
       return this.getMessage(messageId);
     });
   },
@@ -197,12 +206,14 @@ function createMessageDispatchHandlers({
         this.db.prepare('UPDATE messages SET state=?, error=NULL, updated_at=? WHERE discord_id=? AND state=?')
           .run(MESSAGE_STATES.SUBMITTED, now(), messageId, expected);
         this.receipt(messageId, 'dispatch-already-acknowledged', { generation: message.generation });
+        settleAnswerHandOff(this, message, MESSAGE_STATES.SUBMITTED);
         return this.getMessage(messageId);
       }
       const errorText = error ? require('../discord/recovery-fetch').caughtText(error) : null;
       this.db.prepare('UPDATE messages SET state=?, error=?, updated_at=? WHERE discord_id=? AND state=?')
         .run(transitionNext, errorText?.slice(0, 1000) ?? null, now(), messageId, expected);
       this.receipt(messageId, transitionKind, { error: errorText?.slice(0, 200) });
+      settleAnswerHandOff(this, message, transitionNext);
       if (transitionNext === MESSAGE_STATES.ACCEPTED) this.retireStoppedCourierAttempt(messageId);
       return this.getMessage(messageId);
     });
