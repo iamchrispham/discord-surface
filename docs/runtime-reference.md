@@ -1402,8 +1402,10 @@ one channel only: presenting it again in the same place returns the saved presen
 presenting it in the bound channel and then a thread, or in two threads, is refused.
 
 A click in an enrolled thread follows the thread's state. In a thread that is still recovering, or
-one marked unavailable only by a network, DNS, HTTP 503 or deadline failure that its recovery
-retries, the click is accepted. Its answer is settled with the canonical CLI and shown on the
+one marked unavailable by a network, DNS, HTTP 503 or deadline failure whose record carries the
+retryable marker, the click is accepted. A thread marked unavailable with older failure text that
+carries no such marker is still refused, even while its recovery retries it, until issue #653 is
+resolved. An accepted click's answer is settled with the canonical CLI and shown on the
 question at once, and only its hand-off to the session waits. Until then the click stays pending
 and the answer holds the parent channel like any other message held in that thread. Once the
 thread is ready the answer is delivered once, either by the decision recovery that runs with the
