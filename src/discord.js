@@ -54,6 +54,7 @@ const { guardListener, scheduleMicrotask, scheduleTimeout } = require('./schedul
 const { HANDOFF_NOT_RUN, createRecoveryHandoff } = require('./discord/recovery-handoff');
 const { RECOVERY_POLICIES } = require('./discord/recovery-policy');
 const { createNotSubmittedFollowUp } = require('./discord/not-submitted-follow-up');
+const { retryPendingThread } = require('./discord/pending-thread-retry');
 
 const requireInstalled = require;
 const DEFERRED_HANDOFF_RECOVERY_INITIAL_DELAY_MS = 100;
@@ -1738,6 +1739,7 @@ class DiscordGateway {
         } else if (currentEnrollment?.active && currentEnrollment.state === THREAD_STATES.PENDING && !this.isPreAdoptionRetryableThread(enrollment.threadId)) {
           const currentCount = this.liveIntakeCounts.get(enrollment.threadId) || 0;
           this.liveIntakeCounts.set(enrollment.threadId, Math.max(currentCount, this.liveCheckpointThreshold));
+          retryPendingThread(this, enrollment.threadId);
         }
       }
     }
