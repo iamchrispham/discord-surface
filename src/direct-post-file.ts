@@ -116,6 +116,23 @@ export function openRegularFile(filePath: string, label = 'attachment file'): nu
   return fd;
 }
 
+// Returns at most maxBytes + 1 bytes, so a caller can refuse a file over its limit without reading it whole.
+export function readRegularFile(filePath: string, label: string, maxBytes: number): Buffer {
+  const buffer = Buffer.alloc(maxBytes + 1);
+  const fd = openRegularFile(filePath, label);
+  let used = 0;
+  try {
+    while (used < buffer.length) {
+      const count = fs.readSync(fd, buffer, used, buffer.length - used, null);
+      if (count === 0) break;
+      used += count;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return buffer.subarray(0, used);
+}
+
 export function inspectDirectPostFile(sourcePath: unknown): { sourcePath: string; filename: string; size: number } {
   if (typeof sourcePath !== 'string' || sourcePath.length === 0 || /[\u0000\u0001-\u001f\u007f]/.test(sourcePath)) {
     throw new Error('attachment-file must be a non-empty path');

@@ -13,19 +13,22 @@ const {
   DIRECT_POST_FILE_PHASES,
   admittedFileView,
   inspectDirectPostFiles,
-  openRegularFile,
+  readRegularFile,
   sourcesMatchManifest,
   stageDirectPostFiles,
   stagedDirectPostFilePath
 } = require('../../src/direct-post-file') as {
   DIRECT_POST_FILE_PHASES: Readonly<{ PREPARING: 'preparing'; ADMITTED: 'admitted'; RELEASED: 'released' }>;
   admittedFileView: <T extends { phase: string; sha256?: string }>(preparation: T | null) => T | null;
-  openRegularFile: (filePath: string, label?: string) => number;
+  readRegularFile: (filePath: string, label: string, maxBytes: number) => Buffer;
   inspectDirectPostFiles: (sourcePaths: unknown) => { sourcePath: string; filename: string; size: number }[];
   sourcesMatchManifest: (sourcePaths: unknown, manifest: DirectPostFileManifest) => boolean;
   stageDirectPostFiles: (input: { sourcePaths: unknown; stateDir: string; preparationId: string; caption: string; captionHash: string }) => DirectPostFileManifest;
   stagedDirectPostFilePath: (stateDir: string, preparationId: string) => string;
 };
+
+// Four UTF-8 bytes per character at the 10000 character limit.
+const TEXT_FILE_MAX_BYTES = 40000;
 
 export function readTextFile(textFile: unknown): DirectPostSource {
   const sourcePath = path.resolve(requiredString(textFile, 'text-file'));
@@ -33,12 +36,11 @@ export function readTextFile(textFile: unknown): DirectPostSource {
   try { stat = fs.statSync(sourcePath); }
   catch (error) { throw new BindingError(`text file is unavailable: ${(error as { message?: unknown }).message}`); }
   if (!stat.isFile()) throw new BindingError('text file must be a regular file');
-  if (stat.size > 40000) throw new BindingError('text file exceeds the 10000 character input limit');
-  let text;
-  try {
-    const fd = openRegularFile(sourcePath, 'text file');
-    try { text = fs.readFileSync(fd, 'utf8'); } finally { fs.closeSync(fd); }
-  } catch (error) { throw new BindingError(`text file is unreadable: ${(error as { message?: unknown }).message}`); }
+  let bytes;
+  try { bytes = readRegularFile(sourcePath, 'text file', TEXT_FILE_MAX_BYTES); }
+  catch (error) { throw new BindingError(`text file is unreadable: ${(error as { message?: unknown }).message}`); }
+  if (bytes.length > TEXT_FILE_MAX_BYTES) throw new BindingError('text file exceeds the 10000 character input limit');
+  const text = bytes.toString('utf8');
   if (!text.length || !text.trim()) throw new BindingError('text file must contain non-empty text');
   if (text.length > 10000) throw new BindingError('text file must be at most 10000 characters');
   return { sourcePath, text, textHash: hash(text), parts: discordParts(text) };
