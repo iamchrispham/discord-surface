@@ -1,7 +1,7 @@
 import { TransportRejection } from './direct-post/transport-rejection';
 import * as fs from 'node:fs';
 import { boardTextEquivalent } from './board-text';
-import { openRegularFile } from './direct-post-file';
+import { readRegularFile } from './direct-post-file';
 import {
   BOARD_OUTCOMES,
   type BoardAdmission,
@@ -72,18 +72,18 @@ function generation(value: unknown): number {
   return parsed;
 }
 
+const BOARD_TEXT_FILE_MAX_BYTES = 12000;
+
 function readBoardFile(file: unknown): string {
   const sourcePath = text(file, 'textFile', 4096);
   let stat: fs.Stats;
   try { stat = fs.statSync(sourcePath); } catch (error) { throw new Error(`board text file is unavailable: ${(error as Error).message}`); }
   if (!stat.isFile()) throw new Error('board text file must be a regular file');
-  if (stat.size > 12000) throw new Error('board text file exceeds the compact board input limit');
-  let content: string;
-  try {
-    const fd = openRegularFile(sourcePath, 'board text file');
-    try { content = fs.readFileSync(fd, 'utf8'); } finally { fs.closeSync(fd); }
-  } catch (error) { throw new Error(`board text file is unreadable: ${(error as Error).message}`); }
-  return readBoardText(content);
+  let bytes: Buffer;
+  try { bytes = readRegularFile(sourcePath, 'board text file', BOARD_TEXT_FILE_MAX_BYTES); }
+  catch (error) { throw new Error(`board text file is unreadable: ${(error as Error).message}`); }
+  if (bytes.length > BOARD_TEXT_FILE_MAX_BYTES) throw new Error('board text file exceeds the compact board input limit');
+  return readBoardText(bytes.toString('utf8'));
 }
 
 function transportOutcome(error: unknown): BoardOutcome {

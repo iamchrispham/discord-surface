@@ -15,7 +15,7 @@ const { CODEX_VALIDATION_KINDS, agentCompletionCommand, watcherNoticeCompletionC
 const { BindingError, DISPATCH_OUTCOMES, MESSAGE_STATES, READINESS, RECOVERY_LIMITS, UnresolvedWorkError } = require('./state');
 const { CLAUDE_ENDPOINT_UNAVAILABLE_PREFIX } = require('./ordinary/constants');
 const { conductorMarkerMatches } = require('./topic');
-const { readDirectPostFileSnapshot } = require('./direct-post-file');
+const { openRegularFile, readDirectPostFileSnapshot } = require('./direct-post-file');
 const { assertPublicThread, autoEnrollmentCutoff, discordIdAt, enrollPublicThread, historyPermission, isAutoEnrollableThread, recoverThread } = require('./discord/thread-enrollment');
 const {
   caughtError,
@@ -181,9 +181,15 @@ function storedChannelMatches(channel, stored) {
 
 function readSecret(secretFile) {
   if (!fs.existsSync(secretFile)) throw new Error('Discord secret file does not exist');
-  const mode = fs.statSync(secretFile).mode & 0o777;
-  if (mode & 0o077) throw new Error('Discord secret file must be owner-only');
-  const lines = fs.readFileSync(secretFile, 'utf8').split(/\r?\n/);
+  const fd = openRegularFile(secretFile, 'Discord secret file');
+  let text;
+  try {
+    if (fs.fstatSync(fd).mode & 0o077) throw new Error('Discord secret file must be owner-only');
+    text = fs.readFileSync(fd, 'utf8');
+  } finally {
+    fs.closeSync(fd);
+  }
+  const lines = text.split(/\r?\n/);
   const assignment = lines.find(line => /^\s*DISCORD_TOKEN\s*=/.test(line));
   const match = assignment?.match(/^\s*DISCORD_TOKEN\s*=\s*(.*?)\s*$/);
   if (!match) throw new Error('Discord secret file must contain a DISCORD_TOKEN assignment');

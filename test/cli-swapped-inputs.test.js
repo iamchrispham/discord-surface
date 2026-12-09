@@ -1,11 +1,47 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
+const { spawnSync } = require('node:child_process');
 const { agentSend, boardRefresh, nativeReply } = require('../src/cli');
+const { readDecisionRequest } = require('../src/decision-present');
+const { readSecret } = require('../src/discord');
+const { runDirectPost } = require('../src/direct-post');
+const { readRegularFile } = require('../src/direct-post-file');
+const { validateClaudeSessionIdentity } = require('../src/native');
 const { MESSAGE_STATES, fixture: nativeFixture, submitted } = require('./native-reply-file-fixture');
-const { agentFixture, withFifoSwap } = require('./direct-post-fixture');
+const { CLAUDE, agentFixture, fixture: directPostFixture, fetchRecorder, withFifoSwap } = require('./direct-post-fixture');
 const { NATIVE_ID, fixture: boardFixture } = require('./board-refresh-fixture');
+
+const NOT_REGULAR = [['directory', file => fs.mkdirSync(file, { mode: 0o700 })], ['device', file => fs.symlinkSync('/dev/null', file)]];
+
+// Runs action while the first fs[method] call on file replaces it with plant(file) after the call returns.
+async function withSwapAfter(file, method, plant, action) {
+  const original = fs[method];
+  let swapped = false;
+  fs[method] = function swapping(target, ...rest) {
+    const result = original.call(this, target, ...rest);
+    if (!swapped && path.resolve(String(target)) === file) {
+      swapped = true;
+      fs.unlinkSync(file);
+      plant(file);
+    }
+    return result;
+  };
+  try {
+    await action();
+  } finally {
+    fs[method] = original;
+  }
+  assert.equal(swapped, true, `fs.${method} never reached ${file}`);
+}
+
+function scratchDir(t, prefix) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
 
 test('native-reply refuses a text file swapped for a FIFO after its check without waiting for a writer', async t => {
   const f = nativeFixture(t, 'codex');
@@ -44,26 +80,195 @@ test('board-refresh refuses a text file swapped for a FIFO after its check witho
   assert.deepEqual(requests, []);
 });
 
-for (const [kind, plant] of [['directory', file => fs.mkdirSync(file)], ['device', file => fs.symlinkSync('/dev/null', file)]]) {
+for (const [kind, plant] of NOT_REGULAR) {
   test(`board-refresh refuses a text file swapped for a ${kind} after its check`, async t => {
     const { f, args, requests } = boardRefreshCase(t);
-    const statSync = fs.statSync;
-    let swapped = false;
-    fs.statSync = function swapping(target, ...rest) {
-      const result = statSync.call(this, target, ...rest);
-      if (!swapped && path.resolve(String(target)) === f.textFile) {
-        swapped = true;
-        fs.unlinkSync(f.textFile);
-        plant(f.textFile);
-      }
-      return result;
-    };
-    try {
-      await assert.rejects(boardRefresh(args), /board text file must be a regular file/);
-    } finally {
-      fs.statSync = statSync;
-    }
-    assert.equal(swapped, true);
+    await withSwapAfter(f.textFile, 'statSync', plant,
+      () => assert.rejects(boardRefresh(args), /board text file must be a regular file/));
     assert.deepEqual(requests, []);
   });
 }
+
+test('board-refresh enforces its size limit on a larger file swapped in after its check', async t => {
+  const { f, args, requests } = boardRefreshCase(t);
+  await withSwapAfter(f.textFile, 'statSync', file => fs.writeFileSync(file, 'x'.repeat(64 * 1024)),
+    () => assert.rejects(boardRefresh(args), /board text file exceeds the compact board input limit/));
+  assert.deepEqual(requests, []);
+});
+
+test('a size-limited read of a named file stops one byte past its limit', t => {
+  const file = path.join(scratchDir(t, 'bounded-read-'), 'input.txt');
+  fs.writeFileSync(file, 'x'.repeat(64 * 1024));
+  assert.equal(readRegularFile(file, 'input file', 100).length, 101);
+  fs.writeFileSync(file, 'short');
+  assert.equal(readRegularFile(file, 'input file', 100).toString('utf8'), 'short');
+});
+
+test('a direct post enforces its text size limit on a larger file swapped in after its check', async t => {
+  const f = directPostFixture(t);
+  const recorder = fetchRecorder();
+  fs.writeFileSync(f.textFile, 'milestone');
+  await withSwapAfter(f.textFile, 'statSync', file => fs.writeFileSync(file, 'x'.repeat(64 * 1024)),
+    () => assert.rejects(runDirectPost({ state: f.state, token: 'fixture', nativeId: f.nativeId, generation: 1,
+      textFile: f.textFile, fetchImpl: recorder.fetchImpl }), /text file exceeds the 10000 character input limit/));
+  assert.equal(recorder.calls.length, 0);
+});
+
+function claudeTranscript(t) {
+  const dir = scratchDir(t, 'claude-transcript-swap-');
+  const file = path.join(dir, `${CLAUDE}.jsonl`);
+  fs.writeFileSync(file, `${JSON.stringify({ cwd: dir, entrypoint: 'cli', version: '1.0.0', sessionId: CLAUDE })}\n`, { mode: 0o600 });
+  assert.equal(validateClaudeSessionIdentity(CLAUDE, file).workspace, dir);
+  return file;
+}
+
+test('a Claude transcript swapped for a FIFO after its check is refused without waiting for a writer', async t => {
+  const file = claudeTranscript(t);
+  await withFifoSwap(file, 'statSync', () => assert.throws(() => validateClaudeSessionIdentity(CLAUDE, file), /Claude transcript path must be a regular file/));
+});
+
+for (const [kind, plant] of NOT_REGULAR) {
+  test(`a Claude transcript swapped for a ${kind} after its check is refused`, async t => {
+    const file = claudeTranscript(t);
+    await withSwapAfter(file, 'statSync', plant,
+      () => assert.throws(() => validateClaudeSessionIdentity(CLAUDE, file), /Claude transcript path must be a regular file/));
+  });
+}
+
+// A fake token in a scratch file, never a real secret.
+function secretFile(t, mode = 0o600) {
+  const file = path.join(scratchDir(t, 'discord-secret-swap-'), 'discord.env');
+  fs.writeFileSync(file, 'DISCORD_TOKEN=fake-swap-token\n', { mode });
+  assert.equal(readSecret(file), 'fake-swap-token');
+  return file;
+}
+
+test('a Discord secret file swapped for a FIFO after its check is refused without waiting for a writer', async t => {
+  const file = secretFile(t);
+  await withFifoSwap(file, 'existsSync', () => assert.throws(() => readSecret(file), /Discord secret file must be a regular file/));
+});
+
+for (const [kind, plant] of NOT_REGULAR) {
+  test(`a Discord secret file swapped for a ${kind} after its check is refused`, async t => {
+    const file = secretFile(t);
+    await withSwapAfter(file, 'existsSync', plant, () => assert.throws(() => readSecret(file), /Discord secret file must be a regular file/));
+  });
+}
+
+test('a group-readable Discord secret file swapped in before the open is refused as not owner-only', t => {
+  const file = secretFile(t);
+  const openSync = fs.openSync;
+  let swapped = false;
+  t.mock.method(fs, 'openSync', function swapping(target, ...rest) {
+    if (!swapped && path.resolve(String(target)) === file) {
+      swapped = true;
+      fs.unlinkSync(file);
+      fs.writeFileSync(file, 'DISCORD_TOKEN=fake-group-readable-token\n', { mode: 0o644 });
+      fs.chmodSync(file, 0o644);
+    }
+    return openSync.call(this, target, ...rest);
+  });
+  assert.throws(() => readSecret(file), /Discord secret file must be owner-only/);
+  assert.equal(swapped, true);
+});
+
+test('the secret file owner-only check reads the opened file, not a group-readable file swapped in after the open', async t => {
+  const file = secretFile(t);
+  const plantGroupReadable = target => {
+    fs.writeFileSync(target, 'DISCORD_TOKEN=fake-group-readable-token\n', { mode: 0o644 });
+    fs.chmodSync(target, 0o644);
+  };
+  await withSwapAfter(file, 'openSync', plantGroupReadable, () => assert.equal(readSecret(file), 'fake-swap-token'));
+});
+
+test('a decision request swapped for a FIFO before its open is refused without waiting for a writer', async t => {
+  const file = path.join(scratchDir(t, 'decision-request-swap-'), 'request.json');
+  fs.writeFileSync(file, '{}', { mode: 0o600 });
+  await withFifoSwap(file, 'openSync', () => assert.throws(() => readDecisionRequest(file), /decision request must be a regular file/));
+});
+
+// The writer frees a reader blocked on the FIFO and is ended by SIGALRM within 9 seconds even while its open blocks.
+const PYTHON_FIFO_SWAP = `
+import json, os, subprocess, sys
+import conductor_worker_proof as proof
+target = sys.argv[1]
+writer_source = "import os, signal, sys, time; signal.alarm(9); time.sleep(0.5); fd = os.open(sys.argv[1], os.O_WRONLY); os.write(fd, b'x'); os.close(fd)"
+lstat = os.lstat
+writer = None
+def swapping(path, *args, **kwargs):
+    global writer
+    result = lstat(path, *args, **kwargs)
+    if path == target and writer is None:
+        os.unlink(target)
+        os.mkfifo(target, 0o600)
+        writer = subprocess.Popen([sys.executable, '-c', writer_source, target])
+    return result
+os.lstat = swapping
+try:
+    proof.read_regular(target, 'worker file')
+    refusal = None
+except proof.GateError as error:
+    refusal = str(error)
+finally:
+    os.lstat = lstat
+try:
+    writer.wait(timeout=0.3)
+    waited = True
+except subprocess.TimeoutExpired:
+    waited = False
+reader = os.open(target, os.O_RDONLY | os.O_NONBLOCK)
+try:
+    writer.wait(timeout=10)
+finally:
+    os.close(reader)
+print(json.dumps({'refusal': refusal, 'waited': waited}))
+`;
+
+test('the conductor proof reader refuses a file swapped for a FIFO after its check without waiting for a writer', t => {
+  const file = path.join(scratchDir(t, 'proof-reader-swap-'), 'worker.json');
+  fs.writeFileSync(file, '{}', { mode: 0o600 });
+  const result = spawnSync(process.env.DISCORD_SURFACE_PYTHON || 'python3', ['-c', PYTHON_FIFO_SWAP, file], {
+    encoding: 'utf8', timeout: 30000, env: { ...process.env, PYTHONPATH: path.join(__dirname, '..', 'src') }
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), { refusal: 'worker file changed identity while opening', waited: false });
+});
+
+const SELF = 'test/cli-swapped-inputs.test.js';
+const PROOF_READER_TEST = 'the conductor proof reader refuses a file swapped for a FIFO after its check without waiting for a writer';
+const PATH_FLAG = /(^|-)(file|transcript|db|path)$/;
+// Each path flag maps to the swap tests that show its readers refuse a FIFO without waiting, or to why it has none.
+const PATH_FLAG_READS = {
+  'attachment-file': {
+    tests: [['test/reply-files.test.js', 'a reply file swapped for a FIFO after its check is refused at open without waiting for a writer']],
+    exempt: 'issue 652: the retry hash at src/direct-post-file.ts reads the whole file after a size check on the path'
+  },
+  db: { exempt: 'issue 652: SQLite opens the store by path after the stat in src/courier-input.js and src/courier-guard.js' },
+  'intake-expectation-file': { tests: [['test/intake-recovery-expectation-file.test.js', 'a FIFO is refused without waiting for a writer']] },
+  'request-file': { tests: [[SELF, 'a decision request swapped for a FIFO before its open is refused without waiting for a writer']] },
+  'secret-file': { tests: [[SELF, 'a Discord secret file swapped for a FIFO after its check is refused without waiting for a writer']] },
+  'session-file': { tests: [[SELF, PROOF_READER_TEST]] },
+  'target-file': { tests: [[SELF, 'agent-send refuses a target file swapped for a FIFO after its check without waiting for a writer']] },
+  'text-file': {
+    tests: [
+      [SELF, 'native-reply refuses a text file swapped for a FIFO after its check without waiting for a writer'],
+      [SELF, 'board-refresh refuses a text file swapped for a FIFO after its check without waiting for a writer'],
+      ['test/direct-post-files.test.js', 'a caption file swapped for a FIFO after its check is refused without waiting for a writer']
+    ]
+  },
+  transcript: { tests: [[SELF, 'a Claude transcript swapped for a FIFO after its check is refused without waiting for a writer']] },
+  'worker-file': { tests: [[SELF, PROOF_READER_TEST]] }
+};
+
+test('every path flag the CLI accepts names its FIFO swap test or an exemption', () => {
+  const root = path.join(__dirname, '..');
+  const policy = fs.readFileSync(path.join(root, 'src', 'cli', 'flag-policy.js'), 'utf8');
+  const flags = new Set([...policy.matchAll(/['"]([a-z][a-z0-9-]*)['"]/g)].map(match => match[1]).filter(flag => PATH_FLAG.test(flag)));
+  assert.deepEqual([...flags].sort(), Object.keys(PATH_FLAG_READS).sort());
+  for (const [flag, { tests = [], exempt = '' }] of Object.entries(PATH_FLAG_READS)) {
+    assert.ok(tests.length > 0 || exempt.trim(), `--${flag} names no swap test and no exemption`);
+    for (const [file, title] of tests) {
+      assert.ok(fs.readFileSync(path.join(root, file), 'utf8').includes(`test('${title}'`), `--${flag}: ${file} has no test '${title}'`);
+    }
+  }
+});
