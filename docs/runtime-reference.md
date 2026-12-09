@@ -38,7 +38,7 @@ enrollment fails, the messages it held wait for the next message in the thread, 
 then starts at the earliest of them. Threads created by anyone else or by a bot, private
 threads, forum posts, and threads under an unbound or inactive channel are not enrolled
 automatically. A thread that was enrolled before, including one whose enrollment ended, comes back
-only through `thread-enroll`.
+only through `thread-enroll` or, for a recorded ticket thread, `thread-open`.
 
 A recovery pass that leaves a thread enrollment pending, for example because its parent channel
 is not ready, hands the thread to a retry of its own that runs until the thread is ready. While
