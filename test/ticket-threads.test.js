@@ -36,10 +36,10 @@ function fixture(t) {
   const permissionsFor = () => ({ has: flag =>
     (flag !== PermissionFlagsBits.CreatePublicThreads || grants.create) && (flag !== PermissionFlagsBits.ManageThreads || grants.manage) });
   const historyOf = id => histories.get(id) || [];
-  const makeThread = (id, parentId, name, ownerId = 'bot') => {
+  const makeThread = (id, parentId, name, ownerId = 'bot', type = ChannelType.PublicThread) => {
     histories.set(id, []);
     const thread = {
-      id, guildId: 'guild', parentId, name, ownerId, type: ChannelType.PublicThread, locked: false, archived: false,
+      id, guildId: 'guild', parentId, name, ownerId, type, locked: false, archived: false,
       isThread: () => true, permissionsFor,
       async send(options) { sends.push({ channelId: id, ...options }); thread.archived = false; return { id: `sent-${sends.length}` }; },
       async setArchived(archived) { archives.push({ threadId: id, archived }); thread.archived = archived; return thread; },
@@ -66,7 +66,7 @@ function fixture(t) {
         },
         async fetchActive() {
           return { threads: new Map([...channels.values()]
-            .filter(channel => channel.parentId === id && channel.type === ChannelType.PublicThread && !channel.archived)
+            .filter(channel => channel.parentId === id && channel.isThread() && !channel.archived && !deleted.has(channel.id))
             .map(channel => [channel.id, channel])) };
         }
       },
@@ -77,11 +77,14 @@ function fixture(t) {
     return parent;
   };
   makeParent('1000');
+  const deleted = new Set();
+  const unknownChannel = () => Object.assign(new Error('Unknown Channel'), { name: 'DiscordAPIError[10003]', status: 404, code: 10003 });
   const client = { user: { id: 'bot' }, on() {}, off() {}, async destroy() {},
-    channels: { async fetch(id) { return channels.get(id) || null; } } };
+    channels: { async fetch(id) { if (deleted.has(id)) throw unknownChannel(); return channels.get(id) || null; } } };
+  const onLogin = [];
   class Client {
     constructor() { Object.assign(this, client); }
-    async login() {}
+    async login() { for (const hook of onLogin.splice(0)) hook(); }
   }
   const wakes = [];
   const deps = {
@@ -101,7 +104,7 @@ function fixture(t) {
   } }, recoveryOptions: { ordinaryNativePreflight: async () => true } });
   t.after(async () => { await gateway.stop(); state.close(); fs.rmSync(dir, { recursive: true, force: true }); });
   return { dir, state, channels, histories, creates, archives, forbidden, sends, dispatched, grants, wakes, deps, args, gateway,
-    client, bindConductor, makeParent, makeThread };
+    client, bindConductor, makeParent, makeThread, deleted, onLogin };
 }
 
 async function settle(f) {
@@ -144,6 +147,7 @@ test('opening a ticket creates one public thread under the bound channel, connec
 
 test('a thread created before an interrupted open is adopted instead of created twice', async t => {
   const f = fixture(t);
+  f.makeThread('4899', '1000', 'MOB-640', 'bot', ChannelType.PrivateThread);
   f.makeThread('4900', '1000', 'MOB-640', 'someone-else');
   const orphan = f.makeThread('4901', '1000', 'MOB-640');
   const opened = await threadOpen(f.args({ ticket: 'MOB-640' }), f.deps);
@@ -151,6 +155,35 @@ test('a thread created before an interrupted open is adopted instead of created 
   assert.equal(opened.created, false);
   assert.equal(f.creates.length, 0);
   assert.equal(f.state.getThreadEnrollment(orphan.id).active, true);
+});
+
+test('a ticket thread deleted while the Gateway was stopped is replaced on the next open', async t => {
+  const f = fixture(t);
+  const first = await threadOpen(f.args({ ticket: 'MOB-649' }), f.deps);
+  f.deleted.add(first.threadId);
+  assert.equal(f.state.getThreadEnrollment(first.threadId).active, true);
+  const second = await threadOpen(f.args({ ticket: 'MOB-649' }), f.deps);
+  assert.notEqual(second.threadId, first.threadId);
+  assert.equal(second.created, true);
+  assert.equal(f.state.getThreadEnrollment(second.threadId).active, true);
+  const third = await threadOpen(f.args({ ticket: 'MOB-649' }), f.deps);
+  assert.equal(third.threadId, second.threadId);
+  assert.equal(f.creates.length, 2);
+});
+
+test('a binding that changes while the command waits on Discord stops the open and the archive', async t => {
+  const f = fixture(t);
+  const opened = await threadOpen(f.args({ ticket: 'MOB-650' }), f.deps);
+  const unbindDuringLogin = channelId => f.onLogin.push(() => f.state.unbind(channelId, { expectedBinding: f.state.getBinding(channelId) }));
+  unbindDuringLogin('1000');
+  await assert.rejects(threadArchive(f.args({ 'thread-id': opened.threadId }), f.deps), /binding changed/);
+  assert.deepEqual(f.archives, []);
+
+  f.makeParent('1100');
+  f.bindConductor('1100', NATIVE);
+  unbindDuringLogin('1100');
+  await assert.rejects(threadOpen(f.args({ 'channel-id': '1100', ticket: 'MOB-651' }), f.deps), /binding changed/);
+  assert.equal(f.creates.length, 1);
 });
 
 test('a new ticket thread asks Discord for the 7-day auto-archive', async t => {

@@ -1,8 +1,10 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const path = require('node:path');
 const { MESSAGE_STATES } = require('../src/state');
 const { directPost } = require('../src/cli');
+const { runDirectPost } = require('../src/direct-post');
 const { agentFixture, response } = require('./direct-post-fixture');
 
 function recorder() {
@@ -50,6 +52,24 @@ test('a thread just opened accepts a post before the Gateway finishes its recove
   const result = await post(f, sent, { 'dedupe-key': 'pending-thread-post', 'thread-id': '104' });
   assert.equal(result.status, 'sent');
   assert.deepEqual(sent.calls.map(call => call.channelId), ['104']);
+});
+
+test('a resumed file post keeps the thread it was prepared for', async t => {
+  const f = agentFixture(t);
+  fs.writeFileSync(f.textFile, 'ticket file');
+  const attachment = path.join(f.dir, 'note.txt');
+  fs.writeFileSync(attachment, 'payload');
+  const channels = [];
+  const fetchImpl = async url => { channels.push(decodeURIComponent(url.split('/channels/')[1].split('/')[0])); return response(`file-${channels.length}`); };
+  const base = { state: f.state, token: 'fixture', nativeId: f.nativeId, generation: 1, dedupeKey: 'thread-file', fetchImpl };
+  const interrupted = new AbortController();
+  interrupted.abort();
+  const first = await runDirectPost({ ...base, textFile: f.textFile, attachmentFile: attachment, threadId: '103', signal: interrupted.signal });
+  assert.equal(first.status, 'not_sent');
+  await assert.rejects(runDirectPost({ ...base, resume: true, threadId: '101' }), /immutable threadId/);
+  const resumed = await runDirectPost({ ...base, resume: true });
+  assert.equal(resumed.status, 'sent');
+  assert.deepEqual(channels, ['103']);
 });
 
 test('a reply to a message received in the thread stays in the thread', async t => {

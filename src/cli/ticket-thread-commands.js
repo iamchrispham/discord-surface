@@ -28,9 +28,16 @@ async function callerBinding(state, args, dependencies) {
   return binding;
 }
 
+// Every Discord wait can outlast the binding, so each write rechecks the authority checked at the start.
+function assertStillBound(state, binding) {
+  if (!state.directPostBindingCurrent(binding, null)) throw new Error('The binding changed while the command waited on Discord');
+}
+
 async function openOnDiscord({ state, client, binding, ticket, recorded, discord, signal }) {
   if (recorded) {
     try {
+      // A thread deleted while the Gateway was stopped still has an active enrollment, so ask Discord.
+      await client.channels.fetch(recorded.threadId);
       // A recorded thread that was never enrolled was made for this ticket, so it is read from its creation.
       const cutoff = state.getThreadEnrollment(recorded.threadId) ? null : recorded.threadId;
       const enrollment = await enrollPublicThread(state, client, binding.channelId, recorded.threadId, signal, cutoff);
@@ -50,11 +57,14 @@ async function openOnDiscord({ state, client, binding, ticket, recorded, discord
   // An open interrupted after Discord created the thread left it unrecorded, so adopt it rather than make a second one.
   const active = await parent.threads.fetchActive();
   const orphan = [...active.threads.values()]
-    .filter(thread => thread.parentId === parent.id && thread.name === ticket && thread.ownerId === client.user?.id)
+    .filter(thread => thread.type === ChannelType.PublicThread && thread.parentId === parent.id && thread.name === ticket &&
+      thread.ownerId === client.user?.id)
     .sort(byDiscordId)[0];
+  assertStillBound(state, binding);
   const thread = orphan ?? await parent.threads.create({
     name: ticket, type: ChannelType.PublicThread, autoArchiveDuration: ThreadAutoArchiveDuration.OneWeek, reason: `Ticket ${ticket}`
   });
+  assertStillBound(state, binding);
   recordTicketThreadOpened(state, binding, { ticket, threadId: thread.id, created: !orphan });
   const enrollment = await enrollPublicThread(state, client, binding.channelId, thread.id, signal, thread.id);
   return { threadId: thread.id, created: !orphan, enrollment };
@@ -73,25 +83,21 @@ async function threadOpen(args, dependencies = {}) {
     const ticket = ticketName(required(args, 'ticket'));
     const binding = await callerBinding(state, args, dependencies);
     const recorded = findTicketThread(state, binding.channelId, ticket);
-    const current = recorded ? state.getThreadEnrollment(recorded.threadId) : null;
-    let opened;
-    let gatewayWake = null;
-    if (current?.active && current.parentChannelId === binding.channelId) {
-      opened = { threadId: recorded.threadId, created: false, enrollment: current };
-    } else {
-      const discord = install('discord.js');
-      client = new discord.Client({ intents: [discord.GatewayIntentBits.Guilds], rest: { timeout: RECOVERY_LIMITS.timeoutMs } });
-      const deadline = Date.now() + RECOVERY_LIMITS.timeoutMs;
-      const config = state.requireConfig();
-      await waitForRecoveryOperation(() => client.login((dependencies.readSecret || readSecret)(config.secretFile)), controller.signal, deadline, stop);
-      opened = await waitForRecoveryOperation(() => openOnDiscord({ state, client, binding, ticket, recorded, discord, signal: controller.signal }),
-        controller.signal, deadline, stop);
-      gatewayWake = (dependencies.requestGatewayRecovery || requestGatewayRecovery)(paths, {
-        requiredCapability: GATEWAY_CAPABILITIES.threadEnrollmentRecoveryWake
-      });
-    }
+    const wasActive = Boolean(recorded && state.getThreadEnrollment(recorded.threadId)?.active);
+    const discord = install('discord.js');
+    client = new discord.Client({ intents: [discord.GatewayIntentBits.Guilds], rest: { timeout: RECOVERY_LIMITS.timeoutMs } });
+    const deadline = Date.now() + RECOVERY_LIMITS.timeoutMs;
+    const config = state.requireConfig();
+    await waitForRecoveryOperation(() => client.login((dependencies.readSecret || readSecret)(config.secretFile)), controller.signal, deadline, stop);
+    const opened = await waitForRecoveryOperation(() => openOnDiscord({ state, client, binding, ticket, recorded, discord, signal: controller.signal }),
+      controller.signal, deadline, stop);
+    const reused = wasActive && opened.threadId === recorded.threadId;
+    const gatewayWake = reused ? null : (dependencies.requestGatewayRecovery || requestGatewayRecovery)(paths, {
+      requiredCapability: GATEWAY_CAPABILITIES.threadEnrollmentRecoveryWake
+    });
     const latest = findTicketThreadById(state, binding.channelId, opened.threadId);
     if (latest?.nativeId !== binding.nativeId || latest?.provider !== binding.provider) {
+      assertStillBound(state, binding);
       recordTicketThreadOpened(state, binding, { ticket, threadId: opened.threadId, created: false });
     }
     const result = { ticket, threadId: opened.threadId, parentChannelId: binding.channelId, created: opened.created,
@@ -143,6 +149,7 @@ async function threadArchive(args, dependencies = {}) {
       throw new Error('Archiving a ticket thread requires the Manage Threads permission');
     }
     const alreadyArchived = thread.archived === true;
+    assertStillBound(state, binding);
     if (!alreadyArchived) {
       await waitForRecoveryOperation(() => thread.setArchived(true, `Ticket ${opened.ticket} closed`), controller.signal, deadline, stop);
     }

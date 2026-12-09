@@ -203,11 +203,12 @@ async function runDirectPost(input: DirectPostInput): Promise<DirectPostResult> 
         allowLegacyChildRoute, null);
     }
   }
+  const requestedThreadId = isAgentMessage ? null : plainPostThread(state, binding, threadId, replyTarget);
   let source: DirectPostSource;
   try {
     source = fileRequested
       ? prepareFileSource({ state, requestId: explicitRequestId as string, textFile, attachmentFile, resume, stateDir,
-        binding, operatorId, inReplyTo, mention: requestedMention })
+        binding, operatorId, inReplyTo, threadId: requestedThreadId, mention: requestedMention })
       : preparedTextSource !== undefined
         ? {
           sourcePath: preparedTextSource.sourcePath,
@@ -224,7 +225,7 @@ async function runDirectPost(input: DirectPostInput): Promise<DirectPostResult> 
     source = { sourcePath: requestedSourcePath, text: legacy.packet.text, textHash: hash(legacy.packet.text), parts: [legacy.packet.text] };
   }
   const effectiveReplyTarget = source.filePreparation?.inReplyTo ?? replyTarget;
-  const postThreadId = isAgentMessage ? null : plainPostThread(state, binding, threadId, effectiveReplyTarget);
+  const postThreadId = source.filePreparation ? source.filePreparation.threadId ?? null : requestedThreadId;
   const postChannelId = postThreadId ?? binding.channelId;
   const marked = source.filePreparation ? source.filePreparation.page === true : page;
   const mention = marked ? requestedMention ?? operatorMention(operatorId) : null;

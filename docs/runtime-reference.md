@@ -95,7 +95,8 @@ ticket thread is connected only by this command.
 Post into the thread with the existing post commands and `--thread-id THREAD_ID`. A post with
 `--in-reply-to` follows the replied message, so a reply to a message received in an enrolled
 thread is sent into that thread. An explicit `--thread-id` that disagrees with the replied
-message's channel is refused. Native replies to messages in the thread already stay in it.
+message's channel is refused. A resumed file post goes to the thread it was prepared for. Native
+replies to messages in the thread already stay in it.
 
 When the work is merged and tested, as each project defines tested, the session asks the operator
 with `decision-present` (see Decision presentations), using `close` and `keep-open` answers and a
@@ -113,7 +114,9 @@ Only the session that opened the thread, under the same binding, can archive it.
 under another binding, a thread enrolled any other way, and a thread another session opened are
 refused. Archiving never deletes or locks the thread. It stays enrolled, so the operator's next
 message there reopens it and reaches the same session, read after the thread's own cursor with no
-replay. Archiving a thread that is already archived changes nothing on Discord.
+replay. Archiving a thread that is already archived changes nothing on Discord. If the binding
+changes while either command waits on Discord, the command exits with an error before its next
+change.
 
 The bot needs the Create Public Threads permission on the bound channel to open a ticket thread
 and Manage Threads to archive one. Without Create Public Threads, `thread-open` exits with an
