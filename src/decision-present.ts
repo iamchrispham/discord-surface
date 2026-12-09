@@ -17,6 +17,7 @@ import { operatorMention, withOperatorMention, type AllowedMentions, type Operat
 
 export interface DecisionRequest extends CanonicalRegisterInput {
   channelId: string;
+  threadId?: string;
   provider: AgentProvider;
   nativeId: string;
   generation: number;
@@ -25,6 +26,7 @@ export interface DecisionRequest extends CanonicalRegisterInput {
 interface ProducerState {
   requireConfig(): { guildId: string; operatorId: string };
   getBinding(channelId: string): DecisionBinding | null;
+  getThreadEnrollment(threadId: string): { parentChannelId: string; guildId: string; active: boolean } | null;
   isOrdinaryBindingRecord(binding: DecisionBinding): boolean;
   registerDecisionPresentation(input: DecisionPresentationInput): DecisionPresentationResult;
   findDecisionPresentation(input: Pick<DecisionRequest, 'namespace' | 'requestId' | 'channelId' | 'provider' | 'nativeId' | 'generation'>): DecisionPresentation | null;
@@ -58,7 +60,7 @@ const { sendDiscordMessage } = require('../src/discord') as { sendDiscordMessage
 
 const REQUEST_FIELDS = new Set([
   'namespace', 'requestId', 'target', 'head', 'question', 'menu',
-  'channelId', 'provider', 'nativeId', 'generation'
+  'channelId', 'threadId', 'provider', 'nativeId', 'generation'
 ]);
 
 function record(value: unknown): Record<string, unknown> {
@@ -79,6 +81,7 @@ export function parseDecisionRequest(value: unknown): DecisionRequest {
   for (const key of ['namespace', 'requestId', 'target', 'channelId', 'nativeId']) text(input[key], key, 256);
   text(input.question, 'question', 10000);
   if (input.head !== undefined) text(input.head, 'head', 256);
+  if (input.threadId !== undefined) text(input.threadId, 'threadId', 128);
   if (!Object.values(PROVIDERS).includes(input.provider as AgentProvider)) throw new DecisionError('invalid decision provider');
   if (!Number.isSafeInteger(input.generation) || Number(input.generation) < 1) throw new DecisionError('invalid binding generation');
   if (!Array.isArray(input.menu) || !input.menu.length || input.menu.length > DECISION_BUTTON_LIMIT) {
@@ -166,6 +169,18 @@ function presentationPayload(request: DecisionRequest, raw: unknown, mention: Op
   return { qid, generation, keys, content, components };
 }
 
+// The thread enrollment record is the only evidence that a thread belongs to a binding.
+function threadRefusal(state: ProducerState, binding: DecisionBinding, threadId: string | undefined): string | null {
+  if (threadId === undefined) return null;
+  if (threadId === binding.channelId) return 'decision thread must be a thread, not the bound channel';
+  const enrollment = state.getThreadEnrollment(threadId);
+  if (!enrollment) return `decision thread ${threadId} is not enrolled under any binding`;
+  if (enrollment.parentChannelId !== binding.channelId || enrollment.guildId !== binding.guildId) {
+    return `decision thread ${threadId} belongs to another binding`;
+  }
+  return enrollment.active ? null : `decision thread ${threadId} is no longer connected`;
+}
+
 function refusalReason(result: CanonicalOperationResult): string {
   const refusal = result.payload?.error;
   if (typeof refusal === 'string' && refusal.trim()) return refusal;
@@ -192,7 +207,14 @@ export async function presentDecision({ state, request: raw, token, canonical = 
   const binding = resolveDirectBinding(state, { ...request, ordinary });
   if (binding.readiness !== READINESS.READY) throw new DecisionError('decision binding is not ready');
   if (ordinary) await authorizeOrdinary(binding);
+  const refusal = threadRefusal(state, binding, request.threadId);
+  if (refusal) throw new DecisionError(refusal);
+  const channelId = request.threadId ?? binding.channelId;
   const previous = state.findDecisionPresentation(request);
+  if (previous && previous.channelId !== channelId) {
+    const where = previous.channelId === binding.channelId ? 'the bound channel' : `thread ${previous.channelId}`;
+    throw new DecisionError(`decision request was already presented in ${where}`);
+  }
   if (previous === null) assertMentionFits(mention, registeredContent(request));
   const savedRoute = previous?.canonicalRoute;
   if (savedRoute && ((canonical.executable !== undefined && path.resolve(canonical.executable) !== savedRoute.executable) ||
@@ -211,7 +233,7 @@ export async function presentDecision({ state, request: raw, token, canonical = 
   const body = presentationPayload(request, registration.payload, mention, previous === null);
   const saved = state.registerDecisionPresentation({
     presentationId: body.qid, namespace: request.namespace, requestId: request.requestId, qid: body.qid, questionGeneration: body.generation,
-    target: request.target, guildId: binding.guildId, channelId: binding.channelId,
+    target: request.target, guildId: binding.guildId, channelId,
     binding: { ...binding, provider: request.provider, readiness: READINESS.READY } as DecisionBindingInput,
     keys: body.keys, content: body.content,
     canonicalRoute: { executable: route.replay.executable, stateRoot: route.replay.stateRoot, telegramRoot: route.replay.telegramRoot }
@@ -223,9 +245,10 @@ export async function presentDecision({ state, request: raw, token, canonical = 
   try {
     const current = resolveDirectBinding(state, { ...request, ordinary });
     if (current.readiness !== READINESS.READY) throw Object.assign(new DecisionError('decision binding is no longer ready'), { outcome: DECISION_TRANSPORT_OUTCOMES.NOT_SENT });
-    const sent = await sendDiscordMessage({ token, channelId: binding.channelId, content: withOperatorMention(mention, body.content),
+    if (threadRefusal(state, current, request.threadId)) throw Object.assign(new DecisionError('decision thread is no longer connected'), { outcome: DECISION_TRANSPORT_OUTCOMES.NOT_SENT });
+    const sent = await sendDiscordMessage({ token, channelId, content: withOperatorMention(mention, body.content),
       allowedMentions: mention.allowedMentions, components: body.components,
-      nonce: discordNonce(`decision-presentation:${binding.channelId}:${body.qid}:${body.generation}`, 0), signal, fetchImpl });
+      nonce: discordNonce(`decision-presentation:${channelId}:${body.qid}:${body.generation}`, 0), signal, fetchImpl });
     messageId = text(sent.id, 'sent message id', 128);
     outcome = DECISION_TRANSPORT_OUTCOMES.SENT;
   } catch (error) {

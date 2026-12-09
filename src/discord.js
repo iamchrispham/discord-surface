@@ -591,7 +591,7 @@ class DiscordGateway {
       this.state.assertMessageCurrent(click.interactionId, 'decision-projection');
     } else {
       const config = this.state.requireConfig();
-      const current = this.state.getBinding(click.channelId);
+      const current = this.state.getBinding(click.binding.channelId);
       const sameBinding = Boolean(current?.active) && current.channelId === click.binding.channelId &&
         current.guildId === click.binding.guildId && current.provider === click.binding.provider &&
         current.nativeId === click.binding.nativeId && current.workspace === click.binding.workspace &&

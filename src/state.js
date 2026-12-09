@@ -736,11 +736,15 @@ class SurfaceState {
     const previous = threadEnrollmentHandlers.getThreadEnrollment(this, threadId);
     const retired = this.transaction(() => {
       const updated = threadEnrollmentHandlers.retireDeletedThread(this, threadId);
-      if (updated) replyLifecycleHandlers.settleDeletedThreadMessages.call(this, updated);
+      if (updated) this.settleDeletedThreadMessages(updated);
       return updated;
     });
     this._notifyThreadBoundaryTransition(previous, retired);
     return retired;
+  }
+
+  settleDeletedThreadMessages(thread) {
+    return replyLifecycleHandlers.settleDeletedThreadMessages.call(this, thread);
   }
 
   ensureAutoEnrollmentMarker(channelId, sinceId) {
@@ -908,7 +912,12 @@ class SurfaceState {
     const row = this.db.prepare(`SELECT 1 FROM messages WHERE channel_id=? AND state IN (${states.map(() => '?').join(',')}) LIMIT 1`)
       .get(channelId, ...states);
     if (row) return true;
-    return this.listDecisionPendingWork().some(click => click.channelId === channelId && !this.getMessage(click.interactionId)?.decisionResult);
+    return this.hasPendingDecisionClick(channelId);
+  }
+
+  // A click made in a thread counts against the binding that owns the thread.
+  hasPendingDecisionClick(channelId) {
+    return this.listDecisionPendingWork().some(click => click.binding.channelId === channelId && !this.getMessage(click.interactionId)?.decisionResult);
   }
 
   hasDispatching(channelId) {

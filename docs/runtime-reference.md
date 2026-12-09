@@ -107,9 +107,9 @@ replies to messages in the thread already stay in it.
 
 When the work is merged and tested, as each project defines tested, the session asks the operator
 with `decision-present` (see Decision presentations), using `close` and `keep-open` answers and a
-question that names the thread. Decision buttons are presented only in a bound channel, so the
-prompt appears there, not in the thread. The answer returns to the session. Merging never closes
-a thread by itself. On `close`, the session archives the thread:
+question that names the thread. The close question belongs in the ticket's thread, so set the
+request's `threadId` to that thread and keep it out of the bound channel. The answer returns to
+the session. Merging never closes a thread by itself. On `close`, the session archives the thread:
 
 ```sh
 node src/cli.js thread-archive --state-dir "$HOME/.config/discord-surface" \
@@ -1383,6 +1383,16 @@ producer uses the canonical CLI's `register` operation and exported path resolve
 consumer uses exact `settle` and generation-bound `read` through that same owner. That CLI
 remains the answer authority. The adapter does not create a separate answer store. If
 `--canonical-cli` is omitted, it uses `~/.claude/skills/phone-notify/scripts/tg-canonical.mjs`.
+
+To present the buttons inside a thread instead of the bound channel, add `"threadId"` with the
+thread's channel ID. Keep `channelId` as the bound channel. The thread must be enrolled under
+that binding, for example a ticket thread from `thread-open`. A thread that is not enrolled,
+belongs to another binding, or is no longer enrolled is refused before anything is registered or
+sent, and the error names which. Nothing is posted in the bound channel. An archived thread stays
+enrolled, so the post reactivates it like any other post, and a click there is recorded against
+the binding that owns the thread and returns to the same session. One request ID is presented in
+one channel only: presenting it again in the same place returns the saved presentation, and
+presenting it in the bound channel and then a thread, or in two threads, is refused.
 
 The request must be a regular JSON file of at most 64 KiB. The complete canonical menu,
 including any research option added by its owner, must fit one Discord message and no more than

@@ -125,9 +125,7 @@ function createConductorCustodyHandlers({
   function assertChannelCustodySettled(state, request) {
     if (state.hasUnresolvedTopicPublication(request.channelId)) refuse();
     if (state.hasUnresolvedBindingPost(request.channelId)) refuse();
-    const pendingDecision = state.listDecisionPendingWork().some(click =>
-      click.channelId === request.channelId && !state.getMessage(click.interactionId)?.decisionResult);
-    if (pendingDecision) refuse();
+    if (state.hasPendingDecisionClick(request.channelId)) refuse();
   }
 
   function validateCandidateReceipts(state, receiptRows, messageRow, request) {

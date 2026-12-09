@@ -59,6 +59,7 @@ export interface DecisionMessage {
 
 export interface DecisionConsumerState {
   getBinding(channelId: string): DecisionBinding | null;
+  getMessageRoute(channelId: string): { binding: DecisionBinding } | null;
   getDecisionPresentation(presentationId: string): DecisionPresentation | null;
   admitDecisionClickAndBeginCallback(input: {
     interactionId: string;
@@ -383,7 +384,7 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
     if (!decoded) return refused(parsed, timing, invalidResult(DECISION_REASONS.INVALID_DECISION_INTERACTION));
     const presentation = state.getDecisionPresentation(decoded.presentationId);
     if (!presentation) return refused(parsed, timing, invalidResult(DECISION_REASONS.UNKNOWN_PRESENTATION));
-    const binding = bindingInput(state.getBinding(parsed.channelId));
+    const binding = bindingInput(state.getMessageRoute(parsed.channelId)?.binding ?? null);
     const selectedKey = presentation.keys[decoded.selectedIndex];
     if (!binding || !selectedKey) return refused(parsed, timing, invalidResult(DECISION_REASONS.PRESENTATION_IDENTITY_MISMATCH));
     const admission = state.admitDecisionClickAndBeginCallback({
@@ -409,7 +410,7 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
     if (callback) state.recordDecisionCallbackOutcome(parsed.id, transportOutcome(callback.outcome));
     const click = state.getDecisionClick(parsed.id) || admission.click;
     if (!click) return { ...invalidResult(DECISION_REASONS.UNKNOWN_INTERACTION), timing };
-    if (options.waitForDispatch && !await options.waitForDispatch(click.channelId, signal)) {
+    if (options.waitForDispatch && !await options.waitForDispatch(click.binding.channelId, signal)) {
       return {
         handled: true,
         accepted: true,
@@ -431,13 +432,14 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
   }
 
   async function recover(signal?: AbortSignal, channelIds: Set<string> | null = null): Promise<DecisionClick[]> {
-    const pending = state.listDecisionPendingWork().filter(click => !channelIds || channelIds.has(click.channelId));
+    const pending = state.listDecisionPendingWork()
+      .filter(click => !channelIds || channelIds.has(click.channelId) || channelIds.has(click.binding.channelId));
     const remaining: DecisionClick[] = [];
     let failed = false;
     let failure: unknown;
     for (const pendingClick of pending) {
       if (signal?.aborted) { remaining.push(pendingClick); continue; }
-      if (!bindingInput(state.getBinding(pendingClick.channelId))) {
+      if (!bindingInput(state.getBinding(pendingClick.binding.channelId))) {
         remaining.push(pendingClick);
         continue;
       }

@@ -52,16 +52,18 @@ export function createInteractionHandlers(): {
     acceptDecisionInteraction(state, input) {
       if (!validDecisionInput(input)) return { accepted: false, reason: DECISION_REASONS.INVALID_DECISION_INTERACTION };
       const config = state.requireConfig();
-      const binding = state.getBinding(input.channelId);
+      // A click in a thread keeps the thread as its delivery channel and the parent binding as its authority.
+      const channelId = input.binding.channelId;
+      const binding = state.getBinding(channelId);
       if (!bindingMatchesExpected(binding, input.binding)) return { accepted: false, reason: DECISION_REASONS.STALE_BINDING };
       if (!binding?.active) return { accepted: false, reason: DECISION_REASONS.INACTIVE_BINDING };
       if (input.guildId !== config.guildId || input.actorId !== config.operatorId) {
         return { accepted: false, reason: DECISION_REASONS.UNAUTHORIZED_INTERACTION };
       }
-      if (state.ordinaryHandoffPauses?.has(input.channelId) || state.getIntakeWatermark?.(input.channelId)?.detail === 'ordinary handoff fence') {
+      if (state.ordinaryHandoffPauses?.has(channelId) || state.getIntakeWatermark?.(channelId)?.detail === 'ordinary handoff fence') {
         return { accepted: false, reason: DECISION_REASONS.HANDOFF_INTAKE_PAUSED };
       }
-      if (binding.guildId !== config.guildId || binding.channelId !== input.channelId) return { accepted: false, reason: DECISION_REASONS.UNKNOWN_BINDING };
+      if (binding.guildId !== config.guildId || binding.channelId !== channelId) return { accepted: false, reason: DECISION_REASONS.UNKNOWN_BINDING };
       if (binding.readiness !== state.interactionVocabulary.readyReadiness) return { accepted: false, reason: DECISION_REASONS.BINDING_NOT_READY };
       const existing = state.getMessage(input.interactionId);
       if (existing) {
@@ -72,13 +74,18 @@ export function createInteractionHandlers(): {
         return { accepted: false, reason: DECISION_REASONS.INTERACTION_ID_CONFLICT };
       }
       const timestamp = new Date().toISOString();
-      state.db.prepare(`INSERT INTO messages(discord_id, guild_id, channel_id, author_id, content, attachments, provider, native_id, workspace, endpoint, conductor_id, repo_key, generation, state, created_at, updated_at)
-        VALUES(?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
-        input.interactionId, input.guildId, input.channelId, input.actorId, input.answer, binding.provider, binding.nativeId,
+      const threadId = input.channelId === channelId ? null : input.channelId;
+      state.db.prepare(`INSERT INTO messages(discord_id, guild_id, channel_id, delivery_channel_id, author_id, content, attachments, provider, native_id, workspace, endpoint, conductor_id, repo_key, generation, state, created_at, updated_at)
+        VALUES(?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+        input.interactionId, input.guildId, channelId, threadId, input.actorId, input.answer, binding.provider, binding.nativeId,
         binding.workspace, binding.endpoint || null, binding.conductorId || null, binding.repoKey || null,
         binding.generation, state.interactionVocabulary.acceptedMessageState, timestamp, timestamp
       );
       state.receipt(input.interactionId, INTERACTION_ORIGIN, decisionOriginDetail(input, binding));
+      // Thread retirement settled the thread's owed work before this answer existed, so the answer settles the same way.
+      if (threadId !== null && !state.getThreadEnrollment(threadId)?.active) {
+        state.settleDeletedThreadMessages({ threadId, parentChannelId: channelId });
+      }
       return { accepted: true };
     },
 
