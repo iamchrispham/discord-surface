@@ -105,14 +105,15 @@ function preparationSeed(f, preparationId, overrides = {}) {
 const FIFO_WRITER = "const fs = require('node:fs'); setTimeout(() => process.exit(0), 9000); " +
   "setTimeout(() => fs.open(process.argv[1], 'w', (error, fd) => { if (!error) { fs.writeSync(fd, 'x'); fs.closeSync(fd); } process.exit(0); }), 500);";
 
-// Runs action while fs[method] swaps file for a FIFO, after the call for statSync and before it for openSync.
+// Runs action while fs[method] swaps file for a FIFO, before the call for openSync and after it for a check such as statSync.
 async function withFifoSwap(file, method, action) {
   const original = fs[method];
   let writerExit = null;
   const swap = () => {
     if (writerExit) return;
     fs.unlinkSync(file);
-    execFileSync('mkfifo', [file]);
+    // Owner-only, so a mode check made by path passes it on to the open.
+    execFileSync('mkfifo', ['-m', '600', file]);
     const writer = spawn(process.execPath, ['-e', FIFO_WRITER, file], { stdio: 'ignore' });
     writerExit = new Promise(resolve => writer.once('exit', resolve));
   };
@@ -120,7 +121,7 @@ async function withFifoSwap(file, method, action) {
     const hit = path.resolve(String(target)) === file;
     if (hit && method === 'openSync') swap();
     const result = original.call(this, target, ...rest);
-    if (hit && method === 'statSync') swap();
+    if (hit && method !== 'openSync') swap();
     return result;
   };
   let outcome;

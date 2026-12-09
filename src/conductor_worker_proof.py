@@ -36,7 +36,8 @@ def read_regular(path, label, limit=PROOF_LIMIT, first_line=False, with_identity
         fail(f'{label} cannot be read: {error}')
     if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
         fail(f'{label} must be a single-link regular file')
-    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+    # O_NONBLOCK: a FIFO swapped in after the lstat opens at once and fails the fstat below.
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
     try:
         descriptor = os.open(path, flags)
     except OSError as error:

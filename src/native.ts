@@ -258,14 +258,16 @@ export async function dispatchAndObserve(
     try { options.onNativeUnavailable?.(message, error, outcome); } catch {}
     // Only the provider's own dispatch can refuse: a hold or a stand-in outcome leaves the message for a later attempt.
     // A stopping Gateway sends no notice, so a refusal then leaves the message for the next start to try.
-    const failed = attempted && outcome.refused === true && options.stopping?.() !== true;
+    const counted = outcome.refusal !== undefined;
+    const refused = outcome.refused === true || (outcome.refusal !== undefined && refusalsExhausted(state, message.id, outcome.refusal));
+    const failed = attempted && refused && options.stopping?.() !== true;
     const stored = logRefused(untilStored(() => failed ? state.markDispatchFailed(message.id, error) : state.markNotSubmitted(message.id, error), options));
     const marked = stored instanceof Promise ? await stored : stored;
     return reportOutcome({
       status: DISPATCH_STATUSES.NOT_SUBMITTED,
       message: marked,
       error,
-      ...(attempted ? { attempted, noAnswer: outcome.noAnswer === true } : {})
+      ...(attempted ? { attempted, noAnswer: outcome.noAnswer === true, ...(counted && !failed ? { retryRefusal: true } : {}) } : {})
     });
   }
   if (outcome.status === DISPATCH_STATUSES.UNCERTAIN) return markUncertain(error);
@@ -275,6 +277,15 @@ export async function dispatchAndObserve(
   try { options.onSubmitted?.(submitted); } catch {}
   const observation = await observeSubmitted(state, submitted as NativeMessage, provider, options);
   return observation;
+}
+
+// The refusal in hand plus the ones stored for the message. A count that cannot be read leaves the message for a later try.
+function refusalsExhausted(state: NativeState, messageId: string, { status, limit }: { status: number; limit: number }): boolean {
+  try {
+    return (state.countListenerRefusals?.(messageId, status) ?? 0) + 1 >= limit;
+  } catch {
+    return false;
+  }
 }
 
 // A refused message keeps holding its session, so this line is how an operator learns which message and why.

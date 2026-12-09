@@ -542,17 +542,16 @@ for (const [label, prepare, refusalPattern, kept] of [
   });
 }
 
-// Its failure notice would never be posted, so the message would stay owed one.
-test('the failed resolution refuses a message whose provider gets no failure notice', t => {
+// A Claude message refused by its listener ends failed with a notice, so the failed resolution owes it the same notice.
+test('the failed resolution ends a Claude message failed and owes it its failure notice', t => {
   const h = harness(t, { claudeOutcome: submitted });
   h.state.acceptDiscordMessage({ id: '200', guildId: 'guild-1', channelId: 'channel-claude', authorId: 'operator-1', isBot: false, content: 'held' }, { ready: true });
   assert.equal(h.state.claimDispatch('200').claimed, true);
   h.state.markUncertain('200', new Error('Claude channel closed before replying'));
   const result = recoverMessage(h, 'failed');
-  assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /failed is refused for claude messages, which get no failure notice/);
-  assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.UNCERTAIN);
-  assert.deepEqual(h.state.listOwedFailureNotices(), []);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.DISPATCH_FAILED);
+  assert.deepEqual(h.state.listOwedFailureNotices().map(message => message.id), ['200']);
 });
 
 const BINDING_CHANGED = 'the binding changed before the notice was posted';

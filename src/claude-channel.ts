@@ -3,6 +3,7 @@ import * as http from 'node:http';
 import { randomUUID } from 'node:crypto';
 import * as socketOwnership from './claude/socket-ownership';
 import { pinIncumbent, waitForIncumbentVacancy } from './claude/startup-recovery';
+import { ADVERTISED_LISTENER_CAPABILITIES } from './claude/listener-capabilities';
 import type {
   MessageState
 } from './acknowledgment';
@@ -417,7 +418,8 @@ export class ClaudeChannel<
             endpoint: this.socketPath,
             workspace: this.bindingIdentity.workspace,
             channelReady: true,
-            listenerInstanceId: this.listenerInstanceId
+            listenerInstanceId: this.listenerInstanceId,
+            capabilities: ADVERTISED_LISTENER_CAPABILITIES
           }));
           return;
         }

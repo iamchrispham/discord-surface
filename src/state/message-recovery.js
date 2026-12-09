@@ -1,6 +1,12 @@
 const NOT_EXECUTED_RECEIPT = 'accepted-not-executed';
 
-function createMessageRecoveryHandlers({ boardRefreshHandlers, topicPublicationHandlers, decisionHandlers, courierRouteHandlers, MESSAGE_STATES, COURIER_OUTCOMES, COURIER_RECEIPT_KINDS, TRANSPORT_RECEIPT_OUTCOME, TRANSPORT_RECEIPT_ATTEMPT, INTERACTION_TRANSPORT, INTERACTION_ORIGIN, parseJson, withMessageId, now, BindingError }) {
+function createMessageRecoveryHandlers({ boardRefreshHandlers, topicPublicationHandlers, decisionHandlers, courierRouteHandlers, MESSAGE_STATES, COURIER_OUTCOMES, COURIER_RECEIPT_KINDS, TRANSPORT_RECEIPT_OUTCOME, TRANSPORT_RECEIPT_ATTEMPT, INTERACTION_TRANSPORT, INTERACTION_ORIGIN, DISPATCH_CLAIM_RECEIPT, isListenerRefusalText, parseJson, withMessageId, now, BindingError }) {
+  // A listener's refusal is certain the session did not get the message, so attempts that all ended refused leave it unexecuted.
+  function listenerRefusals(receipts) {
+    const refusals = receipts.filter(receipt => receipt.kind === 'dispatch-not-submitted' && isListenerRefusalText(parseJson(receipt.detail, {}).error));
+    const claims = receipts.filter(receipt => receipt.kind === DISPATCH_CLAIM_RECEIPT);
+    return refusals.length > 0 && claims.length === refusals.length ? { claims, refusals } : null;
+  }
   const UNATTEMPTED_RECEIPTS = new Set([
     'accepted', 'agent-message', 'watcher-notice', 'watcher-notice-publication',
     'transport-receipt-attempt', 'transport-receipt-outcome', INTERACTION_ORIGIN,
@@ -115,7 +121,7 @@ function createMessageRecoveryHandlers({ boardRefreshHandlers, topicPublicationH
       if (!message || message.nativeId !== nativeId || message.generation !== generation) {
         throw new BindingError('not_executed message identity is stale');
       }
-      const receipts = this.db.prepare('SELECT kind, detail FROM receipts WHERE discord_id=? ORDER BY id').all(messageId);
+      const receipts = this.db.prepare('SELECT id, kind, detail, created_at FROM receipts WHERE discord_id=? ORDER BY id').all(messageId);
       const previous = receipts.find(row => row.kind === NOT_EXECUTED_RECEIPT);
       if (previous) {
         const detail = parseJson(previous.detail, {});
@@ -132,14 +138,22 @@ function createMessageRecoveryHandlers({ boardRefreshHandlers, topicPublicationH
         reply_message_id, reply_next_part, error FROM messages WHERE discord_id=?`).get(messageId);
       const hasReply = row.reply_text !== null || row.reply_nonce !== null || row.reply_message_id !== null || row.reply_next_part !== 0;
       const hasParts = this.db.prepare('SELECT 1 FROM reply_parts WHERE discord_id=? LIMIT 1').get(messageId);
-      if (row.observer_cursor !== null || row.observer_marker !== null || row.error !== null || hasReply || hasParts ||
+      const refused = listenerRefusals(receipts);
+      const refusedAttempt = receipt => Boolean(refused && (refused.claims.includes(receipt) || refused.refusals.includes(receipt)));
+      const errorExplained = row.error === null || Boolean(refused && isListenerRefusalText(row.error));
+      if (row.observer_cursor !== null || row.observer_marker !== null || !errorExplained || hasReply || hasParts ||
           !receipts.some(receipt => receipt.kind === 'accepted' || receipt.kind === INTERACTION_ORIGIN) ||
-          receipts.some(receipt => !UNATTEMPTED_RECEIPTS.has(receipt.kind))) {
+          receipts.some(receipt => !UNATTEMPTED_RECEIPTS.has(receipt.kind) && !refusedAttempt(receipt))) {
         throw new BindingError('not_executed refuses attempted or ambiguous custody');
       }
       this.db.prepare('UPDATE messages SET state=?, updated_at=? WHERE discord_id=? AND state=?')
         .run(MESSAGE_STATES.REJECTED, now(), messageId, MESSAGE_STATES.ACCEPTED);
-      this.receipt(messageId, NOT_EXECUTED_RECEIPT, { nativeId, generation, evidenceScope });
+      this.receipt(messageId, NOT_EXECUTED_RECEIPT, {
+        nativeId, generation, evidenceScope,
+        ...(refused ? { listenerRefusals: refused.refusals.map(receipt => ({
+          receiptId: Number(receipt.id), error: parseJson(receipt.detail, {}).error, at: receipt.created_at
+        })) } : {})
+      });
       return { message: this.getMessage(messageId), duplicate: false };
     });
   },

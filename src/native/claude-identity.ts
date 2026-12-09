@@ -4,11 +4,13 @@ import * as net from 'node:net';
 import * as path from 'node:path';
 import type { ClaudeMetadataRow, ClaudeSessionIdentity, ClaudeBindingExpectation, ClaudeChannelIdentity, NativeStateExports } from './contracts';
 import { CLAUDE_METADATA_RECORD_MAX_BYTES, TRANSCRIPT_BLOCK_BYTES } from '../native-transcript';
+import { openRegularFile } from '../direct-post-file';
 import { asNativeError } from './errors';
+import { readListenerCapabilities } from '../claude/listener-capabilities';
 const { validateNativeId } = require('../../src/state') as NativeStateExports;
 
 function* readClaudeSessionMetadata(file: string): Generator<ClaudeMetadataRow | null> {
-  const fd = fs.openSync(file, 'r');
+  const fd = openRegularFile(file, 'Claude transcript path');
   try {
     const size = fs.fstatSync(fd).size;
     if (!size) throw new Error('Claude transcript metadata is empty');
@@ -203,6 +205,7 @@ export function probeClaudeChannel(
             workspace?: unknown;
             channelReady?: unknown;
             listenerInstanceId?: unknown;
+            capabilities?: unknown;
           };
           try { identity = JSON.parse(output); }
           catch { finish(new Error('Claude channel identity response is invalid JSON')); return; }
@@ -226,7 +229,8 @@ export function probeClaudeChannel(
             endpoint: socketPath,
             harness: 'claude-code',
             generation: expected.generation,
-            channelReady: true
+            channelReady: true,
+            capabilities: readListenerCapabilities(identity.capabilities)
           };
           if (identity.listenerInstanceId !== undefined) proof.listenerInstanceId = identity.listenerInstanceId;
           finish(null, proof);
