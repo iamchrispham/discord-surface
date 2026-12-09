@@ -83,7 +83,7 @@ test('a decision click records and logs click, handler, admission and callback t
   const lines = [];
   const consumer = createDecisionConsumer({
     state: {
-      ...Object.fromEntries(['getBinding', 'getDecisionPresentation', 'getDecisionClick', 'recordDecisionCallbackOutcome',
+      ...Object.fromEntries(['getBinding', 'getMessageRoute', 'getDecisionPresentation', 'getDecisionClick', 'recordDecisionCallbackOutcome',
         'importDecisionWinner', 'recordDecisionProjectionOutcome', 'recordDecisionNativeReturnOutcome', 'getMessage',
         'listDecisionPendingWork'].map(name => [name, (...args) => f.state[name](...args)])),
       admitDecisionClickAndBeginCallback(input) {

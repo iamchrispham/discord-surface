@@ -207,7 +207,7 @@ export function decisionResultForMessage(state: InteractionState, message: Inter
     (binding.repoKey || null) === (message.repoKey || null) &&
     binding.generation === message.generation;
   if (!bindingMatchesMessage || interactionId !== message.id || actorId !== message.authorId ||
-    guildId !== message.guildId || channelId !== message.channelId || answer !== message.content ||
+    guildId !== message.guildId || channelId !== (message.deliveryChannelId ?? message.channelId) || answer !== message.content ||
     provider !== message.provider || nativeId !== message.nativeId || detail.generation !== message.generation ||
     responseMessageId !== questionMessageId) {
     throw new StateCorruptError('decision interaction origin does not match message identity');
@@ -239,7 +239,8 @@ function sameDecisionBinding(detail: unknown, binding: InteractionBinding): bool
 }
 
 export function sameDecisionInteraction(existing: InteractionMessage, detail: Record<string, unknown>, input: DecisionInteractionInput, binding: InteractionBinding): boolean {
-  return existing.id === input.interactionId && existing.guildId === input.guildId && existing.channelId === input.channelId &&
+  return existing.id === input.interactionId && existing.guildId === input.guildId && existing.channelId === binding.channelId &&
+    (existing.deliveryChannelId ?? existing.channelId) === input.channelId &&
     existing.authorId === input.actorId && existing.content === input.answer && existing.provider === binding.provider &&
     existing.nativeId === binding.nativeId && existing.generation === binding.generation &&
     detail.interactionId === input.interactionId && detail.source === INTERACTION_SOURCES.DECISION_COMPONENT &&

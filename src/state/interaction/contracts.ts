@@ -35,6 +35,7 @@ export interface InteractionMessage {
   id: string;
   guildId: string;
   channelId: string;
+  deliveryChannelId?: string;
   authorId: string;
   content: string;
   provider: string;
@@ -58,6 +59,8 @@ export interface InteractionState {
   requireConfig(): { guildId: string; operatorId: string };
   getBinding(channelId: string): InteractionBinding | null;
   getMessage(messageId: string): InteractionMessage | null;
+  getThreadEnrollment(threadId: string): { active: boolean } | null;
+  settleDeletedThreadMessages(thread: { threadId: string; parentChannelId: string }): number;
   getIntakeWatermark?(channelId: string): { detail?: string | null } | null;
   currentMessageBinding(message: InteractionMessage): { current: boolean; binding?: InteractionBinding | null };
   getTransportReceipt(messageId: string, transport?: string | null): InteractionTransportRecord | null;
