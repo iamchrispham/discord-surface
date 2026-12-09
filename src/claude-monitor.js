@@ -9,6 +9,9 @@ const { scheduleInterval } = require('./scheduled-callback');
 
 // Part of the payload file name: any change to payload text needs a bump, so a payload written earlier keeps its own file.
 const PAYLOAD_SCHEMA_VERSION = 8;
+const MONITOR_ATTACHMENT_NOTE =
+  "When the operator should read a local file, attach it by adding --attachment-file and the file's path to reply.command instead of pasting its local path, which opens nothing on a phone. " +
+  'reply.command takes one such file, resolves a relative path against the directory it runs in, and then needs the answer to fit one 2,000-character message.';
 const MONITOR_DEDUPE_CLEANUP_INTERVAL_MS = 1000;
 const MONITOR_DEDUPE_STATES = new Set([MESSAGE_STATES.DISPATCHING, MESSAGE_STATES.SUBMITTED]);
 
@@ -110,12 +113,13 @@ function monitorEvent({ content, messageId, nativeId, generation, attachments = 
   } else {
     instructions = `At pickup run acknowledgment.command once with argument boundaries preserved. ${CLAUDE_PICKUP_ACKNOWLEDGMENT} Then create reply.directory owner-only if needed, write the final answer to reply.textFile, and run reply.command.`;
   }
+  const formatting = watcher || agent ? DISCORD_FORMATTING_NOTE : `${DISCORD_FORMATTING_NOTE} ${MONITOR_ATTACHMENT_NOTE}`;
   const event = {
     type: 'discord-surface/claude-monitor',
     version: PAYLOAD_SCHEMA_VERSION,
     content,
     meta: { messageId, nativeId, generation: String(generation) },
-    instructions: `${instructions} ${DISCORD_FORMATTING_NOTE}`,
+    instructions: `${instructions} ${formatting}`,
     acknowledgment: { command: acknowledgmentCommand({ id: messageId, nativeId, generation, provider: 'claude' }, dbPath, cliPath) },
     ...(watcher || agent ? {} : { reply: {
       messageId,
