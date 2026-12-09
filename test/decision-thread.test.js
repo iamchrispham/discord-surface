@@ -9,6 +9,7 @@ const test = require('node:test');
 const { presentDecision } = require('../src/decision-present');
 const { DiscordGateway } = require('../src/discord');
 const { encodeDecisionCustomId } = require('../src/discord-interaction');
+const { RECOVERY_NETWORK_MARKER_PREFIX } = require('../src/discord/recovery-fetch');
 const { DECISION_RECEIPT_KINDS } = require('../src/state/decision');
 const { READINESS, SurfaceState, discordNonce } = require('../src/state');
 const { recordTicketThreadArchived, recordTicketThreadOpened } = require('../src/state/ticket-threads');
@@ -307,7 +308,10 @@ test('a pending thread click holds a conductor handoff of the parent channel on 
   assert.equal(state.getBinding('101').nativeId, CODEX_ID);
 });
 
-test('D1 a click in a thread still recovering is held, then settled once the thread is ready and its answer is delivered', { timeout: 30000 }, async t => {
+// Every reconciliation starts this recovery, so the one after a thread's recovery reaches the thread's held clicks.
+const recoverDecisions = g => g.gateway.startDecisionRecovery(signal(), new Set(['channel', '5553']));
+
+test('D1 a click in a thread still recovering records its answer at once and settles once the thread is ready and the answer is delivered', { timeout: 30000 }, async t => {
   const f = fixture(t);
   enroll(f.state, '5553', 'channel', false);
   const presentation = await present(f, { threadId: '5553' });
@@ -315,36 +319,75 @@ test('D1 a click in a thread still recovering is held, then settled once the thr
   const held = await g.gateway.handleInteraction(click(presentation, 'recovering-click', 0), signal());
   assert.equal(held.accepted, true);
   assert.deepEqual(g.callbacks, [{ type: 6 }]);
+  assert.equal(f.state.getMessage('recovering-click').decisionResult.answer, 'close');
+  assert.deepEqual(g.edits.map(edit => [edit.channelId, edit.payload.embeds]), [['5553', [{ description: 'close' }]]]);
   assert.deepEqual(g.dispatches, []);
   assert.deepEqual(f.state.listDecisionPendingWork().map(pending => pending.interactionId), ['recovering-click']);
-  assert.equal(f.state.hasUnresolved('channel'), true);
 
-  // Every pass that finishes a thread's recovery ends in this reconciliation, scoped to the thread and its parent.
   f.state.markThreadBoundary('5553', 'ready');
-  await g.gateway.reconcilePending(undefined, { allowPaused: true, readyOnly: true, channelIds: ['channel', '5553'] });
-  await g.gateway.decisionRecoveryPromise;
+  await recoverDecisions(g);
   assert.deepEqual(f.state.listDecisionPendingWork(), []);
   assert.equal(f.state.getDecisionClick('recovering-click').state, 'terminal');
   assert.deepEqual(g.dispatches.map(message => [message.id, message.deliveryChannelId]), [['recovering-click', '5553']]);
-  assert.deepEqual(g.edits.map(edit => [edit.channelId, edit.payload.embeds]), [['5553', [{ description: 'close' }]]]);
+  assert.equal(g.edits.length, 1);
 });
 
-test('D2 a click in a locked thread or one with a history gap is refused at the click and leaves nothing behind', { timeout: 30000 }, async t => {
-  for (const [state, detail, reason] of [['unavailable', 'thread is locked', 'thread-unavailable'], ['gap', 'history gap', 'thread-gap']]) {
+test('D1 a click accepted while its thread recovers keeps its recorded answer when the thread then drops to a gap', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  enroll(f.state, '5553', 'channel', false);
+  const presentation = await present(f, { threadId: '5553' });
+  const g = gateway(f);
+  assert.equal((await g.gateway.handleInteraction(click(presentation, 'gapped-click', 1), signal())).accepted, true);
+  f.state.markThreadBoundary('5553', 'gap', 'history gap');
+  await recoverDecisions(g);
+  const answer = f.state.getMessage('gapped-click');
+  assert.deepEqual([answer.state, answer.decisionResult.answer, answer.deliveryChannelId], ['accepted', 'keep-open', '5553']);
+  assert.deepEqual(g.edits.map(edit => [edit.channelId, edit.payload.components]), [['5553', []]]);
+  assert.deepEqual(g.dispatches, []);
+
+  f.state.markThreadBoundary('5553', 'ready');
+  await recoverDecisions(g);
+  assert.deepEqual(g.dispatches.map(message => message.id), ['gapped-click']);
+  assert.deepEqual(f.state.listDecisionPendingWork(), []);
+});
+
+test('D2 a click in a locked thread or one with a history gap is refused with a reply only the clicker sees, and nothing is stored', { timeout: 30000 }, async t => {
+  for (const [state, detail, reason, named] of [
+    ['unavailable', 'thread is locked', 'thread-unavailable', /locked or out of reach/],
+    ['gap', 'history gap', 'thread-gap', /gap/]
+  ]) {
     const f = fixture(t);
     const presentation = await present(f, { threadId: THREAD });
     f.state.markThreadBoundary(THREAD, state, detail);
     const g = gateway(f);
     const id = `${state}-click`;
     const refused = await g.gateway.handleInteraction(click(presentation, id, 0), signal());
-    // No callback means Discord shows the clicker that the interaction failed.
-    assert.deepEqual([refused.accepted, refused.reason, g.callbacks], [false, reason, []]);
-    assert.ok(g.lines.some(line => line.startsWith(`decision click ${id} `) && line.includes(`not attempted (${reason})`)), g.lines.join('\n'));
+    assert.deepEqual([refused.accepted, refused.reason], [false, reason]);
+    assert.deepEqual(g.callbacks.map(reply => [reply.type, reply.data.flags]), [[4, 64]]);
+    assert.match(g.callbacks[0].data.content, named);
+    assert.ok(g.callbacks[0].data.content.includes(`recover --intake-channel-id ${THREAD}`), g.callbacks[0].data.content);
+    assert.ok(g.lines.some(line => line.startsWith(`decision click ${id} `) && line.includes(`refused (${reason})`)), g.lines.join('\n'));
     assert.deepEqual([f.state.getDecisionClick(id), f.state.getMessage(id), g.edits, g.dispatches], [null, null, [], []]);
     assert.deepEqual(f.state.listDecisionPendingWork(), []);
     assert.equal(f.state.hasUnresolved('channel'), false);
     assert.equal(f.state.unbind('channel'), true);
   }
+});
+
+test('D2 a thread unavailable only after a network failure takes the click like a recovering thread', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  const presentation = await present(f, { threadId: THREAD });
+  f.state.markThreadBoundary(THREAD, 'unavailable', `${RECOVERY_NETWORK_MARKER_PREFIX}socket hang up`);
+  const g = gateway(f);
+  assert.equal((await g.gateway.handleInteraction(click(presentation, 'outage-click', 0), signal())).accepted, true);
+  assert.deepEqual(g.callbacks, [{ type: 6 }]);
+  assert.equal(f.state.getMessage('outage-click').decisionResult.answer, 'close');
+  assert.deepEqual(g.dispatches, []);
+
+  f.state.markThreadBoundary(THREAD, 'ready');
+  await g.gateway.startDecisionRecovery(signal(), new Set(['channel', THREAD]));
+  assert.deepEqual(g.dispatches.map(message => message.id), ['outage-click']);
+  assert.deepEqual(f.state.listDecisionPendingWork(), []);
 });
 
 test('D3 a request whose buttons were not sent says so when it is presented again', { timeout: 30000 }, async t => {

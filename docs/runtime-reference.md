@@ -1401,6 +1401,22 @@ the binding that owns the thread and returns to the same session. One request ID
 one channel only: presenting it again in the same place returns the saved presentation, and
 presenting it in the bound channel and then a thread, or in two threads, is refused.
 
+A click in an enrolled thread follows the thread's state. In a thread that is still recovering, or
+one marked unavailable only by a network, DNS, HTTP 503 or deadline failure that its recovery
+retries, the click is accepted. Its answer is settled with the canonical CLI and shown on the
+question at once, and only its hand-off to the session waits. Until then the click stays pending
+and the answer holds the parent channel like any other message held in that thread. The decision
+recovery that runs with the reconciliation after the thread is ready hands the answer over and
+settles the click. A click in a thread with a history gap, or one that is locked or out of reach,
+is refused and nothing is recorded. Only the person who clicked sees a reply that names the
+reason and the `recover --intake-channel-id THREAD_ID` command that clears it, and they click
+again once the thread is recovered. A thread that turns gapped or unreachable after a click keeps
+the recorded answer and hands it over once the thread is recovered.
+
+A refused second presentation says whether the earlier buttons were posted. A request whose
+buttons were not sent cannot be presented again under the same request ID, because its
+presentation keeps the outcome of its one send.
+
 The request must be a regular JSON file of at most 64 KiB. The complete canonical menu,
 including any research option added by its owner, must fit one Discord message and no more than
 25 buttons. Answer keys and consequences are not truncated. Question identity and question
