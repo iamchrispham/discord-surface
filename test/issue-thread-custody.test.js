@@ -186,7 +186,7 @@ test('public recovery preserves a direct binding after its enrollment is retired
   const result = JSON.parse(output);
   assert.equal(result.channel_id, f.child.id);
   assert.equal(Object.hasOwn(result, 'enrollment'), false);
-  assert.equal(Object.hasOwn(result, 'gatewayWake'), false);
+  assert.deepEqual(result.gatewayWake, { requested: false, state: 'stopped', reason: 'gateway-not-running' });
   assert.equal(f.state.getBinding(f.child.id).nativeId, SUCCESSOR);
   assert.equal(f.state.getThreadEnrollment(f.child.id).active, false);
 });
