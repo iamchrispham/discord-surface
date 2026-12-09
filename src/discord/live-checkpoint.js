@@ -2,6 +2,7 @@
 
 const { scheduleTimeout } = require('../scheduled-callback');
 const { caughtError } = require('./recovery-fetch');
+const { retryPendingThread } = require('./pending-thread-retry');
 
 function createLiveCheckpointHandlers({
   heldParentRequestIds,
@@ -222,6 +223,7 @@ function createLiveCheckpointHandlers({
             const currentCount = this.liveIntakeCounts.get(enrollment.threadId) || 0;
             this.liveIntakeCounts.set(enrollment.threadId, Math.max(currentCount, this.liveCheckpointThreshold));
           }
+          if (!recovered) retryPendingThread(this, enrollment.threadId);
         }
         return advancedChannels;
       }

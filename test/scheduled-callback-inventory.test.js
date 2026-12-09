@@ -661,6 +661,7 @@ const TRANSPORT_RECOVERY_CALLS = {
   'src/discord/lifecycle.js': { startup: RETRIES },
   'src/discord/live-attachment-recovery.js': { 'live-attachment-gap': RETRIES },
   'src/discord/pending-reconciliation.js': { 'accepted custody recovery retry': RETRIES },
+  'src/discord/pending-thread-retry.js': { 'pending thread retry': RETRIES },
   'src/discord/thread-enrollment.ts': { 'thread history recovery deadline retry': RETRIES, 'thread boundary retry': RETRIES },
   'src/discord/transport-recovery.js': { '<dynamic reason>': RETRIES }
 };
