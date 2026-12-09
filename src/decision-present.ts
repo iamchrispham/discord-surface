@@ -65,7 +65,7 @@ const { probeClaudeChannel } = require('../src/native') as {
 
 export type ListenerCapabilitiesReader = (binding: DecisionBinding, signal?: AbortSignal) => Promise<readonly string[]>;
 
-const THREAD_ANSWER_REFUSAL = "the session's listener cannot take a button answer from a thread: restart the session to use buttons in a thread";
+const THREAD_ANSWER_REFUSAL = "the session's listener cannot take a button answer from a thread: point the session's channel configuration at the current release, then relaunch the session to use buttons in a thread";
 
 async function probedListenerCapabilities(binding: DecisionBinding, signal?: AbortSignal): Promise<readonly string[]> {
   if (!binding.endpoint) return [];
@@ -228,11 +228,6 @@ export async function presentDecision({ state, request: raw, token, canonical = 
   if (ordinary) await authorizeOrdinary(binding);
   const refusal = threadRefusal(state, binding, request.threadId);
   if (refusal) throw new DecisionError(refusal);
-  // An answer from a thread is stored in a shape only listeners that name the capability can read.
-  if (request.threadId !== undefined && request.provider === PROVIDERS.CLAUDE &&
-    !(await listenerCapabilities(binding, signal)).includes(LISTENER_CAPABILITIES.threadDecisionAnswer)) {
-    throw new DecisionError(THREAD_ANSWER_REFUSAL);
-  }
   const channelId = request.threadId ?? binding.channelId;
   const previous = state.findDecisionPresentation(request);
   if (previous && previous.channelId !== channelId) {
@@ -240,6 +235,12 @@ export async function presentDecision({ state, request: raw, token, canonical = 
     throw new DecisionError(`decision request was already presented in ${where}`);
   }
   if (previous === null) assertMentionFits(mention, registeredContent(request));
+  // An answer from a thread is stored in a shape only listeners that name the capability can read. A saved
+  // presentation posts nothing new, so only a first presentation asks.
+  if (previous === null && request.threadId !== undefined && request.provider === PROVIDERS.CLAUDE &&
+    !(await listenerCapabilities(binding, signal)).includes(LISTENER_CAPABILITIES.threadDecisionAnswer)) {
+    throw new DecisionError(THREAD_ANSWER_REFUSAL);
+  }
   const savedRoute = previous?.canonicalRoute;
   if (savedRoute && ((canonical.executable !== undefined && path.resolve(canonical.executable) !== savedRoute.executable) ||
       (canonical.stateRoot !== undefined && path.resolve(canonical.stateRoot) !== savedRoute.stateRoot))) {

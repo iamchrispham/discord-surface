@@ -105,9 +105,6 @@ const { HANDOFF_INITIAL_DELAY_MS, HANDOFF_MAX_DELAY_MS } = require('../src/disco
   HANDOFF_MAX_DELAY_MS: number;
 };
 
-// A message's third conflict refusal ends it.
-const CONFLICT_REFUSAL_LIMIT = 3;
-
 export { runCodex, CodexProvider } from './native/codex-provider';
 export { postUnixJson, ClaudeProvider } from './native/claude-provider';
 
@@ -261,7 +258,8 @@ export async function dispatchAndObserve(
     try { options.onNativeUnavailable?.(message, error, outcome); } catch {}
     // Only the provider's own dispatch can refuse: a hold or a stand-in outcome leaves the message for a later attempt.
     // A stopping Gateway sends no notice, so a refusal then leaves the message for the next start to try.
-    const refused = outcome.refused === true || (outcome.conflict === true && conflictsExhausted(state, message.id));
+    const counted = outcome.refusal !== undefined;
+    const refused = outcome.refused === true || (outcome.refusal !== undefined && refusalsExhausted(state, message.id, outcome.refusal));
     const failed = attempted && refused && options.stopping?.() !== true;
     const stored = logRefused(untilStored(() => failed ? state.markDispatchFailed(message.id, error) : state.markNotSubmitted(message.id, error), options));
     const marked = stored instanceof Promise ? await stored : stored;
@@ -269,7 +267,7 @@ export async function dispatchAndObserve(
       status: DISPATCH_STATUSES.NOT_SUBMITTED,
       message: marked,
       error,
-      ...(attempted ? { attempted, noAnswer: outcome.noAnswer === true } : {})
+      ...(attempted ? { attempted, noAnswer: outcome.noAnswer === true, ...(counted && !failed ? { retryRefusal: true } : {}) } : {})
     });
   }
   if (outcome.status === DISPATCH_STATUSES.UNCERTAIN) return markUncertain(error);
@@ -282,9 +280,9 @@ export async function dispatchAndObserve(
 }
 
 // The refusal in hand plus the ones stored for the message. A count that cannot be read leaves the message for a later try.
-function conflictsExhausted(state: NativeState, messageId: string): boolean {
+function refusalsExhausted(state: NativeState, messageId: string, { status, limit }: { status: number; limit: number }): boolean {
   try {
-    return (state.countListenerRefusals?.(messageId) ?? 0) + 1 >= CONFLICT_REFUSAL_LIMIT;
+    return (state.countListenerRefusals?.(messageId, status) ?? 0) + 1 >= limit;
   } catch {
     return false;
   }

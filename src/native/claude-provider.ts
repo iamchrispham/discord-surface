@@ -16,6 +16,9 @@ import type {
 
 const { validateNativeId, LISTENER_REFUSAL_PREFIX } = require('../../src/state') as NativeStateExports;
 
+const CONFLICT_REFUSAL_LIMIT = 3;
+const REFUSAL_LIMIT = 2;
+
 export function postUnixJson(socketPath: string, body: unknown, { timeoutMs = 10000 }: { timeoutMs?: number } = {}): Promise<UnixJsonResponse> {
   return new Promise<UnixJsonResponse>((resolve, reject) => {
     const encoded = Buffer.from(JSON.stringify(body));
@@ -67,10 +70,9 @@ export class ClaudeProvider implements NativeProvider {
       if (result.statusCode === 202) return { status: DISPATCH_STATUSES.SUBMITTED };
       if (result.statusCode !== undefined && result.statusCode >= 400 && result.statusCode < 500) {
         const error = new Error(`${LISTENER_REFUSAL_PREFIX}${result.statusCode}`);
-        // A 409 is a custody conflict the store can clear. Any other 4xx is the listener's verdict on this event, which a retry repeats.
-        return result.statusCode === 409
-          ? { status: DISPATCH_STATUSES.NOT_SUBMITTED, error, conflict: true }
-          : { status: DISPATCH_STATUSES.NOT_SUBMITTED, error, refused: true };
+        // A 409 is a custody conflict the store can clear. Any other 4xx is a verdict on the event, tried once more in case it was momentary.
+        const limit = result.statusCode === 409 ? CONFLICT_REFUSAL_LIMIT : REFUSAL_LIMIT;
+        return { status: DISPATCH_STATUSES.NOT_SUBMITTED, error, refusal: { status: result.statusCode, limit } };
       }
       return { status: DISPATCH_STATUSES.UNCERTAIN, error: new Error(`Claude channel returned ${result.statusCode}`) };
     } catch (error) {

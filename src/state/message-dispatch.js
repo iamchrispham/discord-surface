@@ -165,10 +165,15 @@ function createMessageDispatchHandlers({
     return this.transition(messageId, MESSAGE_STATES.DISPATCHING, MESSAGE_STATES.DISPATCH_FAILED, 'dispatch-failed', error);
   },
 
-  countListenerRefusals(messageId) {
-    return Number(this.db.prepare(`SELECT COUNT(*) AS count FROM receipts
-      WHERE discord_id=? AND kind='dispatch-not-submitted' AND json_extract(detail, '$.error') LIKE ?`)
-      .get(messageId, `${LISTENER_REFUSAL_PREFIX}4%`).count);
+  // Counts 409s, or else the other 4xx, whose claim was made under the message's current binding generation.
+  countListenerRefusals(messageId, status) {
+    return Number(this.db.prepare(`SELECT COUNT(*) AS count FROM receipts r
+      WHERE r.discord_id=? AND r.kind='dispatch-not-submitted'
+        AND json_extract(r.detail, '$.error') LIKE ? AND (json_extract(r.detail, '$.error') = ?) = ?
+        AND (SELECT CAST(json_extract(c.detail, '$.generation') AS INTEGER) FROM receipts c
+          WHERE c.discord_id=r.discord_id AND c.kind=? AND c.id < r.id ORDER BY c.id DESC LIMIT 1)
+          = (SELECT generation FROM messages WHERE discord_id=r.discord_id)`)
+      .get(messageId, `${LISTENER_REFUSAL_PREFIX}4%`, `${LISTENER_REFUSAL_PREFIX}409`, Number(status) === 409 ? 1 : 0, DISPATCH_CLAIM_RECEIPT).count);
   },
 
   transition(messageId, expected, next, kind, error) {

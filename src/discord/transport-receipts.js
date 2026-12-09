@@ -77,7 +77,7 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
           token: gateway.discordToken, channelId: message.channelId || message.channel.id,
           content: receipt.content, nonce: receipt.nonce, signal: controller.signal,
           timeoutMs: gateway.recoveryTimeoutMs, allowedMentions: { parse: [], replied_user: false },
-          messageReference: { message_id: message.id, fail_if_not_exists: false }
+          messageReference: { message_id: receipt.reply?.messageReference ?? message.id, fail_if_not_exists: false }
         });
       }
     } else if (gateway.discordToken && gateway.client?.rest) {

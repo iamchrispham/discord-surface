@@ -34,7 +34,7 @@ const GUILD = '100';
 const CHANNEL = '101';
 const THREAD = '102';
 const AGENT_TOKEN = 'listener-skew-credential';
-const RESTART_REFUSAL = /restart the session to use buttons in a thread/;
+const RESTART_REFUSAL = /point the session's channel configuration at the current release, then relaunch the session to use buttons in a thread/;
 
 let oldBuild = null;
 
@@ -192,6 +192,15 @@ function click(presentation, id, channelId) {
 
 const signal = () => new AbortController().signal;
 
+// Waits on the condition itself; the limit is for a hang, not for timing the work.
+async function until(predicate, label, limitMs = 60_000) {
+  const deadline = Date.now() + limitMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+}
+
 test('V1 a listener from a8c4e504 refuses a button answer from a thread because its reader expects the click in the parent channel', { timeout: 120_000 }, async t => {
   const f = await fixture(t, { listener: 'old' });
   // Buttons posted in the thread before this listener's limits were known, as PR 643's release did.
@@ -209,11 +218,13 @@ test('V1 a listener from a8c4e504 refuses a button answer from a thread because 
   assert.deepEqual([stored.channelId, stored.deliveryChannelId, stored.decisionResult.answer], [CHANNEL, THREAD, 'close']);
 });
 
-test('V4 a thread button answer an older listener refuses settles failed at once, tells the operator, keeps its answer and frees the channel', { timeout: 120_000 }, async t => {
+test('V4 a thread button answer an older listener refuses settles failed at its second refusal, tells the operator, keeps its answer and frees the channel', { timeout: 120_000 }, async t => {
   const f = await fixture(t, { listener: 'old' });
   const presentation = await presentIn(f, { threadId: THREAD }, { listenerCapabilities: async () => [THREAD_DECISION_ANSWER] });
   const g = gateway(t, f);
   await g.gateway.handleInteraction(click(presentation, 'thread-click', THREAD), signal());
+  // The second try waits one second on the Gateway's own retry timer.
+  await until(() => f.state.getMessage('thread-click').state === MESSAGE_STATES.DISPATCH_FAILED, 'the second refusal');
   await g.gateway.consumer.waitForNativeWork();
   const failed = f.state.getMessage('thread-click');
   assert.equal(failed.state, MESSAGE_STATES.DISPATCH_FAILED);
@@ -225,12 +236,15 @@ test('V4 a thread button answer an older listener refuses settles failed at once
   await g.gateway.consumer.waitForNativeWork();
   await g.gateway.reconcilePending(new Date(Date.now() + 1000).toISOString());
   await g.gateway.consumer.waitForNativeWork();
-  assert.deepEqual(g.answers, [['thread-click', 400], ['300', 202]]);
+  assert.deepEqual(g.answers, [['thread-click', 400], ['thread-click', 400], ['300', 202]]);
   assert.equal(f.state.getMessage('300').state, MESSAGE_STATES.SUBMITTED);
   assert.equal(f.notifications.length, 1);
-  const failureNotices = g.notices.filter(notice => notice.content.startsWith('This message was not delivered'));
-  assert.deepEqual(failureNotices.map(notice => [notice.channelId, notice.content]),
-    [[THREAD, 'This message was not delivered: Claude channel rejected event: 400. It will not be tried again. Send it again to retry.']]);
+  // The answer stays on record, so the reply says so under the question instead of asking for the answer again.
+  await until(() => g.notices.length > 0, 'the failure reply');
+  assert.deepEqual(g.notices.map(notice => [notice.channelId, notice.message_reference?.message_id, notice.content]), [[THREAD, presentation.messageId,
+    'Your answer "close" is recorded, but the session did not receive it: Claude channel rejected event: 400. ' +
+    'It will not be sent again, and you do not need to click or type it again: the session can read the recorded answer. ' +
+    "If the session's listener is older than the Gateway, relaunch the session on the current release so later answers reach it."]]);
 });
 
 test('V2 buttons in a thread are refused before anything is sent when the listener does not take a thread answer', { timeout: 120_000 }, async t => {
@@ -246,6 +260,17 @@ test('V2 buttons in a thread are refused before anything is sent when the listen
   assert.equal((await g.gateway.handleInteraction(click(bound, 'bound-click', CHANNEL), signal())).accepted, true);
   assert.deepEqual(g.answers, [['bound-click', 202]]);
   assert.equal(f.notifications.length, 1);
+});
+
+test('V2 presenting the same thread request again returns the saved presentation without asking the listener', { timeout: 120_000 }, async t => {
+  const f = await fixture(t, { listener: 'current' });
+  const first = await presentIn(f, { threadId: THREAD });
+  await f.channel.stop();
+  let asked = 0;
+  const again = await presentIn(f, { threadId: THREAD, requestId: 'request-0' }, { listenerCapabilities: async () => { asked += 1; return []; } });
+  assert.equal(again.messageId, first.messageId);
+  assert.equal(asked, 0);
+  assert.deepEqual(f.posts.map(post => post.channelId), [THREAD]);
 });
 
 test('V2 a listener that takes a thread answer gets buttons in the thread and receives the click', { timeout: 120_000 }, async t => {

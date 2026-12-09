@@ -1,35 +1,65 @@
 'use strict';
 
-// What a Claude listener's refusal does to its message and to the messages behind it.
+// What a Claude listener's refusal does to its message and to the messages behind it. The retry timer runs on a mocked
+// clock, so each wait below is a tick of that clock and never a real sleep.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { performance } = require('node:perf_hooks');
+const { ChannelType } = require('discord.js');
 const { DiscordGateway } = require('../src/discord');
 const { ClaudeProvider } = require('../src/native');
-const { MESSAGE_STATES, SurfaceState } = require('../src/state');
+const { MESSAGE_STATES, NATIVE_ACK_RECEIPT, READINESS, SurfaceState } = require('../src/state');
+const { THREAD_STATES } = require('../src/state/thread-enrollment');
 const { CLAUDE_ID, fixture } = require('./surface-fixtures');
 
-const CHANNEL = 'channel-claude';
+const CHANNEL = '101';
+const THREAD = '102';
+const START = Date.parse('2026-12-09T12:00:00.000Z');
 const failureNotice = code => `This message was not delivered: Claude channel rejected event: ${code}. It will not be tried again. Send it again to retry.`;
 
-test('a 409 from the listener is a conflict the store can clear, and every other 4xx refuses the event outright', async () => {
+test('a 409 from the listener ends the message at its third refusal, and any other 4xx at its second', async () => {
   const outcome = statusCode => new ClaudeProvider({ post: async () => ({ statusCode, body: '', wrote: true }) })
     .dispatch({ id: '200', nativeId: CLAUDE_ID, generation: 1, content: 'held', endpoint: '/tmp/claude.sock' });
   for (const code of [400, 404, 413, 422]) {
     const result = await outcome(code);
-    assert.deepEqual([result.status, result.refused, result.conflict, result.error.message],
-      ['not_submitted', true, undefined, `Claude channel rejected event: ${code}`], String(code));
+    assert.deepEqual([result.status, result.refusal, result.refused, result.error.message],
+      ['not_submitted', { status: code, limit: 2 }, undefined, `Claude channel rejected event: ${code}`], String(code));
   }
   const conflict = await outcome(409);
-  assert.deepEqual([conflict.status, conflict.refused, conflict.conflict], ['not_submitted', undefined, true]);
+  assert.deepEqual([conflict.status, conflict.refusal, conflict.refused], ['not_submitted', { status: 409, limit: 3 }, undefined]);
   assert.equal((await outcome(202)).status, 'submitted');
   assert.equal((await outcome(503)).status, 'uncertain');
 });
 
-// A Claude session whose listener answers each delivery with the next status from `answers` for message 200.
-function harness(t, answers) {
+// Real work runs on the real event loop; the mocked clock moves only when a test moves it.
+async function pause(ms = 5) {
+  const end = performance.now() + ms;
+  while (performance.now() < end) await new Promise(resolve => setImmediate(resolve));
+}
+
+async function until(predicate, label, limitMs = 10_000) {
+  const deadline = performance.now() + limitMs;
+  while (!predicate()) {
+    if (performance.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+    await pause(1);
+  }
+}
+
+async function advanceUntil(t, predicate, label, limitMs = 20_000) {
+  const deadline = performance.now() + limitMs;
+  while (!predicate()) {
+    if (performance.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+    t.mock.timers.tick(250);
+    await pause();
+  }
+}
+
+// A Claude session whose listener answers each delivery of a message with the next status listed for it, then 202.
+function harness(t, answers, held = ['200', '201']) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: START });
   const { dir, db, state } = fixture();
   state.bind({ channelId: CHANNEL, guildId: 'guild-1', provider: 'claude', nativeId: CLAUDE_ID, workspace: dir, endpoint: path.join(dir, 'claude.sock') }, { intakeCutoff: '100' });
   state.markIntakeBoundary(CHANNEL, 'ready');
@@ -43,16 +73,23 @@ function harness(t, answers) {
   };
   const provider = new ClaudeProvider({
     post: async (_socketPath, body) => {
-      posted.push(body.messageId);
-      const statusCode = body.messageId === '200' ? answers.shift() ?? 202 : 202;
-      return { statusCode, body: '', wrote: true };
+      posted.push([body.messageId, Date.now() - START]);
+      return { statusCode: answers[body.messageId]?.shift() ?? 202, body: '', wrote: true };
     }
   });
   const states = [state];
   const gateways = [];
-  const client = { user: { id: 'bot-1' }, rest: {}, channels: { fetch: async id => ({ id, guildId: 'guild-1' }) }, on() {}, off() {}, async destroy() {} };
+  const channelFor = id => ({
+    id, guildId: 'guild-1', type: id === THREAD ? ChannelType.PublicThread : ChannelType.GuildText,
+    ...(id === THREAD ? { parentId: CHANNEL, locked: false, archived: false } : {}),
+    isThread: () => id === THREAD,
+    permissionsFor: () => ({ has: () => true }),
+    messages: { async fetch(options) { return typeof options === 'string' ? { id: options, react: async () => {} } : []; } }
+  });
+  const client = { user: { id: 'bot-1' }, rest: {}, channels: { fetch: async id => channelFor(id) }, on() {}, off() {}, async destroy() {} };
   const h = {
-    db, state, posted, notices,
+    db, state, notices,
+    posted: id => posted.filter(([messageId]) => messageId === id).map(([, at]) => at),
     gateway(current = state) {
       const gateway = new DiscordGateway({ state: current, client, providers: { claude: provider } });
       gateway.ready = true;
@@ -65,65 +102,162 @@ function harness(t, answers) {
       states.push(reopened);
       return reopened;
     },
+    // The pass a start, a reconnect or a listener's attach wake runs.
     async pass(gateway) {
       await gateway.reconcilePending(new Date(Date.now() + 1000).toISOString());
       await gateway.consumer.waitForNativeWork();
-      await new Promise(resolve => setTimeout(resolve, 20));
-    }
+      await pause(20);
+    },
+    failureNotices: () => notices.filter(notice => notice.content.startsWith('This message was not delivered'))
   };
   t.after(async () => {
+    t.mock.timers.reset();
     globalThis.fetch = originalFetch;
     for (const gateway of gateways) await gateway.stop().catch(() => {});
     for (const opened of states) { try { opened.close(); } catch {} }
     fs.rmSync(dir, { recursive: true, force: true });
   });
-  for (const id of ['200', '201']) {
+  for (const id of held) {
     state.acceptDiscordMessage({ id, guildId: 'guild-1', channelId: CHANNEL, authorId: 'operator-1', isBot: false, content: `held ${id}` }, { ready: true });
   }
   return h;
 }
 
-test('a message the listener keeps answering 409 ends failed at its third refusal, across a restart, with one notice, and frees the session', async t => {
-  const h = harness(t, [409, 409, 409, 409]);
-  const first = h.gateway();
-  await h.pass(first);
-  assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.ACCEPTED);
-  await h.pass(first);
-  assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.ACCEPTED);
-  assert.equal(h.state.countListenerRefusals('200'), 2);
-  await first.stop();
+const stateOf = (h, id, current = h.state) => current.getMessage(id).state;
 
-  // The count is stored with the message, so a restarted Gateway resumes it rather than starting over.
-  const restarted = h.reopen();
-  const second = h.gateway(restarted);
-  await h.pass(second);
-  assert.equal(restarted.getMessage('200').state, MESSAGE_STATES.DISPATCH_FAILED);
-  assert.equal(restarted.getMessage('201').state, MESSAGE_STATES.SUBMITTED);
-  await h.pass(second);
-  assert.equal(h.posted.filter(id => id === '200').length, 3);
-  assert.deepEqual(h.notices.filter(notice => notice.content.startsWith('This message was not delivered')).map(notice => [notice.channelId, notice.content]),
-    [[CHANNEL, failureNotice(409)]]);
-  assert.deepEqual(h.notices.filter(notice => notice.content.startsWith('A delivery attempt')), []);
-});
-
-test('a refusal that turns into an acceptance on a retry delivers the message with no notice', async t => {
-  const h = harness(t, [409, 202]);
+test('a message the listener keeps answering 409 ends at its third refusal three seconds after the first, with one reply, and frees the session', async t => {
+  const h = harness(t, { 200: [409, 409, 409, 409] });
   const gateway = h.gateway();
   await h.pass(gateway);
-  assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.ACCEPTED);
+  assert.equal(stateOf(h, '200'), MESSAGE_STATES.ACCEPTED);
+  await advanceUntil(t, () => stateOf(h, '200') === MESSAGE_STATES.DISPATCH_FAILED, 'the third refusal');
+  assert.deepEqual(h.posted('200'), [0, 1000, 3000]);
+  await until(() => stateOf(h, '201') === MESSAGE_STATES.SUBMITTED, 'the next message in the session');
+  await until(() => h.failureNotices().length === 1, 'the failure reply');
+  assert.deepEqual(h.failureNotices().map(notice => [notice.channelId, notice.content]), [[CHANNEL, failureNotice(409)]]);
+  t.mock.timers.tick(120_000);
+  await pause(20);
+  assert.deepEqual(h.posted('200'), [0, 1000, 3000]);
+});
+
+test('any other 4xx ends the message at its second refusal one second after the first', async t => {
+  const h = harness(t, { 200: [400, 400] });
+  const gateway = h.gateway();
   await h.pass(gateway);
-  assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.SUBMITTED);
-  assert.deepEqual(h.posted, ['200', '200']);
+  await advanceUntil(t, () => stateOf(h, '200') === MESSAGE_STATES.DISPATCH_FAILED, 'the second refusal');
+  assert.deepEqual(h.posted('200'), [0, 1000]);
+  await until(() => stateOf(h, '201') === MESSAGE_STATES.SUBMITTED, 'the next message in the session');
+  await until(() => h.failureNotices().length === 1, 'the failure reply');
+  assert.deepEqual(h.failureNotices().map(notice => [notice.channelId, notice.content, notice.message_reference?.message_id]),
+    [[CHANNEL, failureNotice(400), '200']]);
+});
+
+test('an earlier 400 does not shorten the three tries a later 409 gets', async t => {
+  const h = harness(t, { 200: [400, 409, 409, 409] });
+  const gateway = h.gateway();
+  await h.pass(gateway);
+  await advanceUntil(t, () => stateOf(h, '200') === MESSAGE_STATES.DISPATCH_FAILED, 'the third 409');
+  assert.deepEqual(h.posted('200'), [0, 1000, 3000, 7000]);
+  await until(() => h.failureNotices().length === 1, 'the failure reply');
+  assert.equal(h.failureNotices()[0].content, failureNotice(409));
+});
+
+test('refusals stored before the message moved to another binding generation are not counted', t => {
+  const { dir, state } = fixture();
+  t.after(() => { state.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  state.bind({ channelId: CHANNEL, guildId: 'guild-1', provider: 'claude', nativeId: CLAUDE_ID, workspace: dir, endpoint: path.join(dir, 'claude.sock') }, { intakeCutoff: '100' });
+  state.markIntakeBoundary(CHANNEL, 'ready');
+  state.acceptDiscordMessage({ id: '200', guildId: 'guild-1', channelId: CHANNEL, authorId: 'operator-1', isBot: false, content: 'held' }, { ready: true });
+  for (const code of [409, 409, 400]) {
+    assert.equal(state.claimDispatch('200').claimed, true);
+    state.markNotSubmitted('200', new Error(`Claude channel rejected event: ${code}`));
+  }
+  assert.deepEqual([state.countListenerRefusals('200', 409), state.countListenerRefusals('200', 400), state.countListenerRefusals('200', 404)], [2, 1, 1]);
+  // A carried message keeps its row and its receipts, and its next claim is made under the new generation.
+  state.db.prepare('UPDATE messages SET generation=2 WHERE discord_id=?').run('200');
+  state.receipt('200', 'dispatching', { generation: 2 });
+  assert.deepEqual([state.countListenerRefusals('200', 409), state.countListenerRefusals('200', 400)], [0, 0]);
+  state.receipt('200', 'dispatch-not-submitted', { error: 'Claude channel rejected event: 409' });
+  assert.equal(state.countListenerRefusals('200', 409), 1);
+});
+
+test('a momentary refusal, such as a locked store, is delivered by the retry with no reply', async t => {
+  const h = harness(t, { 200: [400] });
+  const gateway = h.gateway();
+  await h.pass(gateway);
+  await advanceUntil(t, () => stateOf(h, '200') === MESSAGE_STATES.SUBMITTED, 'the retry');
+  assert.deepEqual(h.posted('200'), [0, 1000]);
   assert.deepEqual(h.notices, []);
 });
 
-test('a 400 from the listener ends the message at once and the next message is delivered', async t => {
-  const h = harness(t, [400]);
+test('a Gateway stopped during the wait tries nothing, and the next start resumes the stored count and tries at once', async t => {
+  const h = harness(t, { 200: [409, 409, 409] });
+  const first = h.gateway();
+  await h.pass(first);
+  await first.stop();
+  t.mock.timers.tick(60_000);
+  await pause(20);
+  assert.deepEqual(h.posted('200'), [0]);
+
+  const restarted = h.reopen();
+  const second = h.gateway(restarted);
+  await h.pass(second);
+  assert.deepEqual(h.posted('200'), [0, 60_000]);
+  assert.equal(restarted.countListenerRefusals('200', 409), 2);
+  await advanceUntil(t, () => stateOf(h, '200', restarted) === MESSAGE_STATES.DISPATCH_FAILED, 'the third refusal after the restart');
+  assert.deepEqual(h.posted('200'), [0, 60_000, 61_000]);
+});
+
+test('a retry never hands the session a message it acknowledged between tries', async t => {
+  const h = harness(t, { 200: [409] });
   const gateway = h.gateway();
   await h.pass(gateway);
+  h.state.receipt('200', NATIVE_ACK_RECEIPT, { provider: 'claude', nativeId: CLAUDE_ID, generation: h.state.getMessage('200').generation });
+  t.mock.timers.tick(5_000);
+  await pause(20);
+  await gateway.consumer.waitForNativeWork();
+  assert.deepEqual(h.posted('200'), [0]);
+  assert.equal(stateOf(h, '200'), MESSAGE_STATES.SUBMITTED);
+});
+
+test('a listener replaced during the wait takes the message once, and the timer then sends nothing', async t => {
+  const h = harness(t, { 200: [409] });
+  const gateway = h.gateway();
   await h.pass(gateway);
-  assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.DISPATCH_FAILED);
-  assert.equal(h.state.getMessage('201').state, MESSAGE_STATES.SUBMITTED);
-  assert.deepEqual(h.posted, ['200', '201']);
-  assert.deepEqual(h.notices.map(notice => notice.content), [failureNotice(400)]);
+  // The new listener's attach wakes the Gateway, whose pass delivers before the timer is due.
+  await h.pass(gateway);
+  assert.equal(stateOf(h, '200'), MESSAGE_STATES.SUBMITTED);
+  t.mock.timers.tick(5_000);
+  await pause(20);
+  await gateway.consumer.waitForNativeWork();
+  assert.deepEqual(h.posted('200'), [0, 0]);
+});
+
+test('the parent cannot be unbound or rebound while the message waits, and the retry still runs', async t => {
+  const h = harness(t, { 200: [400] });
+  const gateway = h.gateway();
+  await h.pass(gateway);
+  const binding = h.state.getBinding(CHANNEL);
+  assert.throws(() => h.state.unbind(CHANNEL), /cannot unbind while work is unresolved/);
+  assert.throws(() => h.state.rebind({ ...binding, generation: binding.generation + 1 }), /cannot rebind while work drains/);
+  await advanceUntil(t, () => stateOf(h, '200') === MESSAGE_STATES.SUBMITTED, 'the retry');
+  assert.deepEqual(h.posted('200'), [0, 1000]);
+});
+
+test('a thread deleted during the wait settles its message, and the timer sends nothing', async t => {
+  const h = harness(t, { 300: [409] }, []);
+  const binding = h.state.setBindingReadiness(CHANNEL, READINESS.READY, 'fixture ready', h.state.getBinding(CHANNEL));
+  h.state.enrollThread({ threadId: THREAD, parentChannelId: CHANNEL, guildId: 'guild-1', adoptionCutoff: '100' }, binding);
+  h.state.setThreadBaseline(THREAD, '1000', binding);
+  h.state.markThreadBoundary(THREAD, THREAD_STATES.READY, 'fixture adopted', null, null, binding);
+  assert.equal(h.state.acceptDiscordMessage({ id: '300', guildId: 'guild-1', channelId: THREAD, authorId: 'operator-1', isBot: false, content: 'in the thread' }, { ready: true }).accepted, true);
+  const gateway = h.gateway();
+  await h.pass(gateway);
+  assert.deepEqual(h.posted('300'), [0]);
+  h.state.retireDeletedThread(THREAD);
+  assert.equal(stateOf(h, '300'), MESSAGE_STATES.REPLY_FAILED);
+  t.mock.timers.tick(5_000);
+  await pause(20);
+  await gateway.consumer.waitForNativeWork();
+  assert.deepEqual(h.posted('300'), [0]);
 });

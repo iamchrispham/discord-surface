@@ -702,18 +702,31 @@ curl --silent --unix-socket BINDING_ENDPOINT http://localhost/identity
 The reply's `capabilities` list names what the listener reads beyond what every listener reads.
 `thread-decision-answer-v1` means it takes a button answer from a thread. A reply without
 `capabilities` comes from a listener older than the list, and the Gateway treats it as the oldest
-kind. To move a session onto the current release, end it and resume it as described under
-[Resume a bound Claude session](#resume-a-bound-claude-session): the launcher starts the channel
-server from the Gateway's installed release.
+kind. A reconnect starts the server again from the path in the session's channel configuration,
+so to move a session onto the current release, first make that configuration name the current
+release, then relaunch the session. The launcher writes the configuration from the Gateway's
+installed release when it resumes a session, as described under
+[Resume a bound Claude session](#resume-a-bound-claude-session). A hand-written MCP configuration
+must be edited before the relaunch.
 
-When a listener refuses a delivery, the Gateway reads its answer. A 409 is a conflict over the
-message's custody that the store can clear, so the message is tried again, and its third 409 ends
-it. Any other 4xx ends it at once, because a retry gets the same answer. An ended message is
-`dispatch_failed`, gets the reply `This message was not delivered: Claude channel rejected event:
-<status>. It will not be tried again. Send it again to retry.` where it was written, in the bound
-channel or the thread, and the session's later messages are delivered. A button answer ended this
-way keeps its saved answer. A message still `accepted` after refusals, such as one an earlier
-release refused, is retired with `recover --resolution not_executed`, described under
+When a listener refuses a delivery, the Gateway reads its answer and tries the message again on
+its recovery hand-off, one second after the first refusal, then two, then four. A 409 is a
+conflict over the message's custody that the store can clear, so the message's third 409 ends
+it. Any other 4xx ends it at the second such refusal, which keeps it alive through one momentary
+refusal such as a locked store. The Gateway counts the 409s and the other 4xx separately, from
+the message's stored attempts made under its current binding generation, so a Gateway restart
+keeps the count and tries the message again at start. A channel waits about three seconds
+plus three answers behind a listener that keeps answering 409, about one second plus two answers
+behind any other 4xx, and at most 47 seconds for a mix of both, since each delivery request gives
+up after 10 seconds. An ended message is `dispatch_failed`, the session's later messages are
+delivered, and the operator gets a reply where the message was written, in the bound channel or
+the thread. For an ordinary message it reads `This message was not delivered: Claude channel
+rejected event: <status>. It will not be tried again. Send it again to retry.` A button answer
+keeps its saved answer, and its reply goes under the question: it names the recorded answer, says
+the session did not receive it and that it need not be clicked or typed again, since the session
+can read the recorded answer. A 5xx or an attempt that may have reached the session is handled as
+before. A message still `accepted` after refusals, such as one an earlier release refused, is
+retired with `recover --resolution not_executed`, described under
 [Delivery and recovery](#delivery-and-recovery).
 
 ### Resume a bound Claude session
@@ -981,6 +994,19 @@ mark it failed:
 node src/cli.js recover --state-dir "$HOME/.config/discord-surface" \
   --message-id DISCORD_MESSAGE_ID --resolution failed
 ```
+
+An uncertain message of a session served by a listener (`claude-channel` or `claude-monitor`)
+can have reached the session even though the Gateway never saw the listener's answer, for
+example when the listener stopped mid-request. Every event the listener hands the session names
+the message ID, so search the session's transcript, the `.jsonl` file named by its session UUID
+under `~/.claude/projects`, before marking it failed:
+
+```sh
+grep -lF 'DISCORD_MESSAGE_ID' "$HOME"/.claude/projects/*/"$CLAUDE_SESSION_UUID".jsonl
+```
+
+A match means the session received the message, so do not mark it failed. With no match, use the
+same command.
 
 Before it changes anything, the command refuses when the Gateway status is unknown, and refuses
 a message that is still `dispatching`, one with a native acknowledgment, and one with a courier
@@ -1443,7 +1469,8 @@ one channel only: presenting it again in the same place returns the saved presen
 presenting it in the bound channel and then a thread, or in two threads, is refused. For a Claude
 session, the buttons go into a thread only when the session's listener says it takes a button
 answer from a thread. Otherwise the request is refused before anything is registered or sent, and
-the error says to restart the session to use buttons in a thread, as described under
+the error says to point the session's channel configuration at the current release and relaunch
+the session, as described under
 [A listener older than the Gateway](#a-listener-older-than-the-gateway).
 
 The request must be a regular JSON file of at most 64 KiB. The complete canonical menu,

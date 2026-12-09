@@ -1172,7 +1172,7 @@ class SurfaceState {
 
   markDispatchFailed(messageId, error) { return messageDispatchHandlers.markDispatchFailed.apply(this, arguments); }
 
-  countListenerRefusals(messageId) { return messageDispatchHandlers.countListenerRefusals.apply(this, arguments); }
+  countListenerRefusals(messageId, status) { return messageDispatchHandlers.countListenerRefusals.apply(this, arguments); }
 
   transition(messageId, expected, next, kind, error) { return messageDispatchHandlers.transition.apply(this, arguments); }
 
