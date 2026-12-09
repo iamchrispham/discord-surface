@@ -184,6 +184,14 @@ test('a binding that changes while the command waits on Discord stops the open a
   unbindDuringLogin('1100');
   await assert.rejects(threadOpen(f.args({ 'channel-id': '1100', ticket: 'MOB-651' }), f.deps), /binding changed/);
   assert.equal(f.creates.length, 1);
+
+  const rebind = nativeId => f.state.rebind({ channelId: '1000', guildId: 'guild', provider: 'codex', nativeId, workspace: f.dir,
+    conductorId: 'conductor-1000', repoKey: 'repo:1000' }, { intakeCutoff: '0' });
+  rebind(NATIVE);
+  const generation = String(f.state.getBinding('1000').generation);
+  f.onLogin.push(() => { f.state.unbind('1000', { expectedBinding: f.state.getBinding('1000') }); rebind(OTHER); });
+  await assert.rejects(threadOpen(f.args({ ticket: 'MOB-650', generation }), f.deps), /binding changed/);
+  assert.equal(f.state.getThreadEnrollment(opened.threadId).active, false, 'a stale caller must not enroll the thread for the new session');
 });
 
 test('opens of one ticket run one at a time, and a claim left by a stopped process does not block', async t => {

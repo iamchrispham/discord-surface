@@ -42,6 +42,7 @@ async function openOnDiscord({ state, client, binding, ticket, recorded, discord
       await client.channels.fetch(recorded.threadId);
       // A recorded thread that was never enrolled was made for this ticket, so it is read from its creation.
       const cutoff = state.getThreadEnrollment(recorded.threadId) ? null : recorded.threadId;
+      assertStillBound(state, binding);
       const enrollment = await enrollPublicThread(state, client, binding.channelId, recorded.threadId, signal, cutoff);
       return { threadId: recorded.threadId, created: false, enrollment };
     } catch (error) {
