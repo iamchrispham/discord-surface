@@ -68,10 +68,11 @@ function resolveDedupeKey({ dedupeKey, requestId }: { dedupeKey?: unknown; reque
 }
 
 function requestIdFor(binding: DirectPostBinding, _operatorId: unknown, sourcePath: string, textHash: string,
-  explicitRequestId?: unknown, inReplyTo: string | null = null): string {
+  explicitRequestId?: unknown, inReplyTo: string | null = null, threadId: string | null = null): string {
   if (explicitRequestId !== undefined) return requiredString(explicitRequestId, 'request-id', 256);
   const identity = ['direct-post-v1', binding.channelId, binding.guildId, binding.provider, binding.nativeId, binding.generation,
     binding.conductorId, binding.repoKey, sourcePath, textHash];
+  if (threadId !== null) return hash(['direct-post-v3', ...identity, inReplyTo, threadId]);
   if (inReplyTo !== null) return hash(['direct-post-v2', ...identity, inReplyTo]);
   return hash(identity);
 }

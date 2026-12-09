@@ -64,10 +64,13 @@ function directPostStateDir(state: DirectPostState, requested: string | undefine
 }
 
 function assertFilePreparationAuthority(existing: DirectPostFilePreparation, binding: DirectPostBinding, operatorId: string,
-  inReplyTo: unknown, page: boolean, resume = false): void {
+  inReplyTo: unknown, page: boolean, threadId: string | null, resume = false): void {
   if (resume && inReplyTo !== undefined) throw new BindingError('direct post resume does not accept a replacement reply reference');
   const effectiveReplyTarget = inReplyTo === undefined ? existing.inReplyTo : inReplyToValue(inReplyTo);
   if (effectiveReplyTarget !== existing.inReplyTo) throw new BindingError('direct post file request cannot override immutable inReplyTo');
+  if ((threadId ?? existing.threadId ?? null) !== (existing.threadId ?? null)) {
+    throw new BindingError('direct post file request cannot override immutable threadId');
+  }
   const effectivePage = resume ? page || existing.page === true : page;
   if (effectivePage !== (existing.page === true)) throw new BindingError('direct post file request cannot override immutable page');
   for (const [key, expected, actual] of [
@@ -92,9 +95,9 @@ function releaseOwnPreparation(state: DirectPostState, preparationId: string): v
   }
 }
 
-export function prepareFileSource({ state, requestId, textFile, attachmentFile, resume, stateDir, binding, operatorId, inReplyTo, mention }:
+export function prepareFileSource({ state, requestId, textFile, attachmentFile, resume, stateDir, binding, operatorId, inReplyTo, threadId = null, mention }:
   { state: DirectPostState; requestId: string; textFile: unknown; attachmentFile: unknown; resume: boolean; stateDir?: string;
-    binding: DirectPostBinding; operatorId: string; inReplyTo: unknown; mention: OperatorMention | null }): DirectPostSource {
+    binding: DirectPostBinding; operatorId: string; inReplyTo: unknown; threadId?: string | null; mention: OperatorMention | null }): DirectPostSource {
   const page = mention !== null;
   if (!state.directPostFilePreparation || !state.beginDirectPostFilePreparation || !state.admitDirectPostFilePreparation) {
     throw new BindingError('direct post file custody is unavailable');
@@ -104,7 +107,7 @@ export function prepareFileSource({ state, requestId, textFile, attachmentFile, 
   if (resume) {
     if (attachmentFile !== undefined || textFile !== undefined) throw new BindingError('direct post resume does not accept replacement files');
     if (!existing || existing.phase !== DIRECT_POST_FILE_PHASES.ADMITTED) throw new BindingError('direct post resume requires an admitted file preparation');
-    assertFilePreparationAuthority(existing, binding, operatorId, inReplyTo, page, true);
+    assertFilePreparationAuthority(existing, binding, operatorId, inReplyTo, page, threadId, true);
     return { sourcePath: existing.sourcePath, text: existing.caption, textHash: existing.captionHash,
       parts: [existing.caption], fileManifest: existing, filePreparation: existing };
   }
@@ -118,7 +121,7 @@ export function prepareFileSource({ state, requestId, textFile, attachmentFile, 
   catch (error) { throw new BindingError(errorMessage(error)); }
   const captionHash = captionSource.textHash;
   if (existing && existing.phase === DIRECT_POST_FILE_PHASES.ADMITTED) {
-    assertFilePreparationAuthority(existing, binding, operatorId, inReplyTo, page);
+    assertFilePreparationAuthority(existing, binding, operatorId, inReplyTo, page, threadId);
     if (!sourcesMatchManifest(attachmentFile, existing) || captionHash !== existing.captionHash) {
       throw new BindingError('direct post file request identity conflicts with its admitted custody');
     }
@@ -148,6 +151,7 @@ export function prepareFileSource({ state, requestId, textFile, attachmentFile, 
     operatorId,
     inReplyTo: inReplyToValue(inReplyTo),
     ...(page ? { page: true as const } : {}),
+    ...(threadId ? { threadId } : {}),
     ...(binding.conductorId ? { conductorId: binding.conductorId } : {}),
     ...(binding.repoKey ? { repoKey: binding.repoKey } : {}),
     ...ownerIdentity

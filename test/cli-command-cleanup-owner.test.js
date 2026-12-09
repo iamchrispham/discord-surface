@@ -16,6 +16,8 @@ const CLIENT_COMMANDS = [
   { file: 'src/cli/binding-commands.js', name: 'bind' },
   { file: 'src/cli/binding-commands.js', name: 'threadEnroll' },
   { file: 'src/cli/binding-commands.js', name: 'unbind' },
+  { file: 'src/cli/ticket-thread-commands.js', name: 'threadOpen' },
+  { file: 'src/cli/ticket-thread-commands.js', name: 'threadArchive' },
   { file: 'src/cli/provision-commands.js', name: 'provisionInternal' },
   { file: 'src/cli/conductor-handoff.js', name: 'handoffInternal' },
   { file: 'src/cli/conductor-handoff.js', name: 'handoffFromLockInternal' },
@@ -224,7 +226,7 @@ function delegationCalls(fn) {
   return calls;
 }
 
-test('all nine client command exits delegate to the cleanup owner', () => {
+test('all eleven client command exits delegate to the cleanup owner', () => {
   const observed = [];
   for (const file of sourceFiles('src')) {
     const source = sourceFileFor(file);

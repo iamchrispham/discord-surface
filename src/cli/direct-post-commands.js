@@ -105,6 +105,7 @@ async function directPost(args, provider = null, ordinary = false, dependencies 
       channelId,
       provider,
       agentThreadId: dependencies.agentThreadId ?? null,
+      threadId: Object.hasOwn(args, 'thread-id') ? required(args, 'thread-id') : null,
       textFile: Object.hasOwn(args, 'text-file') ? required(args, 'text-file') : undefined,
       attachmentFile: Object.hasOwn(args, 'attachment-file')
         ? [].concat(args['attachment-file']).map(file => required({ 'attachment-file': file }, 'attachment-file'))
