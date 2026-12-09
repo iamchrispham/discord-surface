@@ -64,6 +64,7 @@ const LIVE_CHECKPOINT_RETRY_MAX_DELAY_MS = 30_000;
 const PENDING_HANDOFF_RECOVERY_POLL_MS = 100;
 const INTERACTION_CALLBACK_TIMEOUT_MS = 2500;
 const RECOVERY_WAITER_DEADLINE_GRACE_MS = 250;
+const AUTO_ENROLLMENT_HELD_LIMIT = 100;
 const CLOSING_CUSTODY_DETAIL = 'live Discord custody arrived while recovery readiness was closing';
 const INTERACTION_REJECTION_MESSAGES = Object.freeze({
   'inactive-binding': 'This channel is not connected to an active status session.',
@@ -114,7 +115,9 @@ function waitForRecoveryOperation(operation, signal, deadline, onDeadline = null
     };
     const onAbort = () => finish(reject, recoveryError(CODEX_VALIDATION_KINDS.STOPPED, 'Discord recovery was stopped'));
     timer = scheduleTimeout('Discord recovery deadline', () => {
-      try { onDeadline?.(); } finally { finish(reject, recoveryError(CODEX_VALIDATION_KINDS.DEADLINE, 'Discord recovery deadline exceeded')); }
+      // Settled first, so an onDeadline that aborts this wait's own signal cannot report a stop.
+      finish(reject, recoveryError(CODEX_VALIDATION_KINDS.DEADLINE, 'Discord recovery deadline exceeded'));
+      onDeadline?.();
     }, remaining);
     signal?.addEventListener('abort', onAbort, { once: true });
     Promise.resolve().then(operation).then(
@@ -780,11 +783,12 @@ class DiscordGateway {
     if (this.stopping || !thread) return false;
     const held = this.autoEnrollments.get(thread.id);
     if (held) {
-      if (message) held.push(message);
+      if (message) this.holdForEnrollment(thread.id, held, message);
       return true;
     }
     if (!isAutoEnrollableThread(this.state, thread, this.state.requireConfig().operatorId)) return false;
-    const waiting = [...(this.autoEnrollmentRetries.get(thread.id) || []), ...(message ? [message] : [])];
+    const waiting = [...(this.autoEnrollmentRetries.get(thread.id) || [])];
+    if (message) this.holdForEnrollment(thread.id, waiting, message);
     const earliest = waiting.reduce((first, pending) => first === null || compareDiscordIds(pending.id, first) < 0 ? pending.id : first, null);
     const marker = this.state.ensureAutoEnrollmentMarker(thread.parentId, this.autoEnrollmentSince);
     const cutoff = marker && autoEnrollmentCutoff(thread.id, marker, earliest);
@@ -812,6 +816,12 @@ class DiscordGateway {
     this.inFlight.add(work);
     work.finally(() => this.inFlight.delete(work));
     return true;
+  }
+
+  // Past the ceiling a message is left to the enrollment's history read, which starts at the earliest held one.
+  holdForEnrollment(threadId, held, message) {
+    if (held.length < AUTO_ENROLLMENT_HELD_LIMIT) held.push(message);
+    else this.logger(`thread enrollment for ${threadId} holds ${AUTO_ENROLLMENT_HELD_LIMIT} messages, so message ${message.id} is not held; it is read from the thread's history after an enrollment succeeds`);
   }
 
   // Called once a recovery pass settles, outside its deadline, so a binding that turned ready while the Gateway runs
