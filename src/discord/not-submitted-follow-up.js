@@ -6,9 +6,11 @@ const { caughtError } = require('./recovery-fetch');
 const { classifyTransportReceiptError } = require('./transport-receipts');
 
 const NOTICE_REASON_LIMIT = 300;
-// Only these providers' failures get the notice and the timer. A provider is added once both texts are true for it: a
-// Claude session that is not listening is demoted and waits for its listener, which neither text says.
+// Only these providers' not-submitted attempts get the notice and the timer. A provider is added once both texts are true
+// for it: a Claude session that is not listening is demoted and waits for its listener, which neither text says.
 const FOLLOW_UP_PROVIDERS = Object.freeze([PROVIDERS.CODEX]);
+// The failure text says only that the message was not delivered and will not be tried again, which holds for every provider.
+const FAILURE_NOTICE_PROVIDERS = Object.freeze([PROVIDERS.CODEX, PROVIDERS.CLAUDE]);
 
 function reasonText(error) {
   try {
@@ -30,6 +32,15 @@ function dispatchFailedNoticeText(error) {
   return `This message was not delivered: ${reasonText(error)}. It will not be tried again. Send it again to retry.`;
 }
 
+// A button answer stays on record when it is not delivered, so its reply says so instead of asking for it again.
+function decisionFailedNoticeText(decision, error, provider) {
+  const text = `Your answer "${decision.answer}" is recorded, but the session did not receive it: ${reasonText(error)}. ` +
+    'It will not be sent again, and you do not need to click or type it again: the session can read the recorded answer.';
+  return provider === PROVIDERS.CLAUDE
+    ? `${text} If the session's listener is older than the Gateway, relaunch the session on the current release so later answers reach it.`
+    : text;
+}
+
 // A read that throws falls back to the row the outcome's own transition wrote, and the timer re-reads before it delivers.
 function notSubmittedRow(state, messageId, outcome) {
   try {
@@ -49,14 +60,15 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
   // Failure notices posting now, so a recovery pass does not post one a second time while it is in flight.
   const failureNoticesInFlight = new Set();
 
-  function sendNotice(message, outcome, failed = false) {
+  function sendNotice(message, outcome, failed = false, decision = null) {
     const retrying = outcome.noAnswer === true;
     if (failed && failureNoticesInFlight.has(message.id)) return;
     let started;
     try { started = state.beginNotSubmittedNotice(message.id, failed ? { failed } : { retrying }); } catch { return; }
     if (!started.started) return;
     const kind = failed ? { failed, try: started.try } : {};
-    const content = failed ? dispatchFailedNoticeText(outcome.error) : notSubmittedNoticeText(outcome.error, retrying);
+    let content = notSubmittedNoticeText(outcome.error, retrying);
+    if (failed) content = decision ? decisionFailedNoticeText(decision, outcome.error, message.provider) : dispatchFailedNoticeText(outcome.error);
     if (failed) failureNoticesInFlight.add(message.id);
     track((async () => {
       try {
@@ -65,7 +77,8 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
           nonce: started.nonce,
           reaction: null,
           allowedMentions: { parse: [], repliedUser: false },
-          reply: { messageReference: message.id, failIfNotExists: false }
+          // An answer's id is the click's, which is no message, so its reply goes under the question.
+          reply: { messageReference: decision?.questionMessageId ?? message.id, failIfNotExists: false }
         });
         const noticeMessageId = sent?.id || sent?.messageId;
         state.recordNotSubmittedNoticeOutcome(message.id, noticeMessageId ? 'sent' : 'unknown',
@@ -80,8 +93,8 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
 
   // The stored reason gives the same text as the first try, so with the same nonce a post that already landed shows once.
   function resendFailureNotice(message) {
-    if (stopping() || !FOLLOW_UP_PROVIDERS.includes(message?.provider)) return;
-    sendNotice(message, { error: new Error(message.error || 'unknown error') }, true);
+    if (stopping() || !FAILURE_NOTICE_PROVIDERS.includes(message?.provider)) return;
+    sendNotice(message, { error: new Error(message.error || 'unknown error') }, true, message.decisionResult);
   }
 
   async function deliverHeld(messageId) {
@@ -108,11 +121,20 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
     const queued = outcome.noAnswer !== true && queuedRetries.get(message.id);
     if (queued) queued.refused = true;
     const held = notSubmittedRow(state, message.id, outcome);
-    if (stopping() || !FOLLOW_UP_PROVIDERS.includes(held?.provider)) return;
-    if (held.state === MESSAGE_STATES.DISPATCH_FAILED) return sendNotice(message, outcome, true);
-    if (held.state !== MESSAGE_STATES.ACCEPTED) return;
+    if (stopping()) return;
+    if (held?.state === MESSAGE_STATES.DISPATCH_FAILED) {
+      if (FAILURE_NOTICE_PROVIDERS.includes(held.provider)) sendNotice(message, outcome, true, held.decisionResult);
+      return;
+    }
+    if (held?.state !== MESSAGE_STATES.ACCEPTED) return;
+    // A listener refusal below its limit is tried again on the timer, with no notice until it ends the message.
+    if (outcome.retryRefusal === true) return queueRetry(message, outcome);
+    if (!FOLLOW_UP_PROVIDERS.includes(held.provider)) return;
     sendNotice(message, outcome);
-    if (outcome.noAnswer !== true) return;
+    if (outcome.noAnswer === true) queueRetry(message, outcome);
+  }
+
+  function queueRetry(message, outcome) {
     queuedRetries.set(message.id, { refused: false });
     recoveryHandoff.retry(`not-submitted ${message.id}`, () => retryHeld(message.id), outcome.error);
   }
@@ -120,4 +142,4 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
   return { noteNotSubmitted, resendFailureNotice };
 }
 
-module.exports = { createNotSubmittedFollowUp, FOLLOW_UP_PROVIDERS, notSubmittedNoticeText, notSubmittedRow };
+module.exports = { createNotSubmittedFollowUp, FAILURE_NOTICE_PROVIDERS, FOLLOW_UP_PROVIDERS, notSubmittedNoticeText, notSubmittedRow };

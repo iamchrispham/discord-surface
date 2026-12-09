@@ -14,6 +14,7 @@ import {
   type DecisionPresentationResult, type DecisionPresentation, type DecisionTransportOutcome
 } from './state/decision';
 import { operatorMention, withOperatorMention, type AllowedMentions, type OperatorMention } from './operator-mention';
+import { LISTENER_CAPABILITIES } from './claude/listener-capabilities';
 
 export interface DecisionRequest extends CanonicalRegisterInput {
   channelId: string;
@@ -57,6 +58,22 @@ const { discordNonce, READINESS } = require('../src/state') as {
   READINESS: Readonly<{ READY: Readiness }>;
 };
 const { sendDiscordMessage } = require('../src/discord') as { sendDiscordMessage(options: MessageOptions): Promise<{ id: string }> };
+const { probeClaudeChannel } = require('../src/native') as {
+  probeClaudeChannel(socketPath: string, expected: Pick<DecisionBinding, 'nativeId' | 'generation' | 'workspace'> & { endpoint: string },
+    options?: { signal?: AbortSignal }): Promise<{ capabilities: readonly string[] }>;
+};
+
+export type ListenerCapabilitiesReader = (binding: DecisionBinding, signal?: AbortSignal) => Promise<readonly string[]>;
+
+const THREAD_ANSWER_REFUSAL = "the session's listener cannot take a button answer from a thread: point the session's channel configuration at the current release, then relaunch the session to use buttons in a thread";
+
+async function probedListenerCapabilities(binding: DecisionBinding, signal?: AbortSignal): Promise<readonly string[]> {
+  if (!binding.endpoint) return [];
+  const proof = await probeClaudeChannel(binding.endpoint, {
+    nativeId: binding.nativeId, generation: binding.generation, workspace: binding.workspace, endpoint: binding.endpoint
+  }, { signal });
+  return proof.capabilities;
+}
 
 const REQUEST_FIELDS = new Set([
   'namespace', 'requestId', 'target', 'head', 'question', 'menu',
@@ -190,7 +207,8 @@ function refusalReason(result: CanonicalOperationResult): string {
   return processFailureReason(result.operation, result.status, result);
 }
 
-export async function presentDecision({ state, request: raw, token, canonical = {}, signal, authorizeOrdinary, fetchImpl }: {
+export async function presentDecision({ state, request: raw, token, canonical = {}, signal, authorizeOrdinary, fetchImpl,
+  listenerCapabilities = probedListenerCapabilities }: {
   state: ProducerState;
   request: unknown;
   token: string;
@@ -198,6 +216,7 @@ export async function presentDecision({ state, request: raw, token, canonical = 
   signal?: AbortSignal;
   authorizeOrdinary(binding: DecisionBinding): Promise<void>;
   fetchImpl?: typeof fetch;
+  listenerCapabilities?: ListenerCapabilitiesReader;
 }): Promise<DecisionPresentation> {
   const request = parseDecisionRequest(raw);
   const mention = operatorMention(state.requireConfig().operatorId);
@@ -216,6 +235,12 @@ export async function presentDecision({ state, request: raw, token, canonical = 
     throw new DecisionError(`decision request was already presented in ${where}`);
   }
   if (previous === null) assertMentionFits(mention, registeredContent(request));
+  // An answer from a thread is stored in a shape only listeners that name the capability can read. A saved
+  // presentation posts nothing new, so only a first presentation asks.
+  if (previous === null && request.threadId !== undefined && request.provider === PROVIDERS.CLAUDE &&
+    !(await listenerCapabilities(binding, signal)).includes(LISTENER_CAPABILITIES.threadDecisionAnswer)) {
+    throw new DecisionError(THREAD_ANSWER_REFUSAL);
+  }
   const savedRoute = previous?.canonicalRoute;
   if (savedRoute && ((canonical.executable !== undefined && path.resolve(canonical.executable) !== savedRoute.executable) ||
       (canonical.stateRoot !== undefined && path.resolve(canonical.stateRoot) !== savedRoute.stateRoot))) {

@@ -26,6 +26,7 @@ export type NativeStateExports = {
     CLAUDE: 'claude';
   };
   validateNativeId: (value: unknown) => unknown;
+  LISTENER_REFUSAL_PREFIX: string;
   AuthorizationError: new (message?: string) => Error;
   BindingError: new (message?: string) => Error;
   StaleGenerationError: new (message?: string) => Error;
@@ -103,6 +104,7 @@ export interface NativeState {
   markSubmitted: (messageId: string, cursor?: PersistedObserverCursor | null, marker?: string | null) => NativeMessage | null | undefined;
   markNotSubmitted: (messageId: string, error?: unknown) => NativeMessage | null | undefined;
   markDispatchFailed: (messageId: string, error?: unknown) => NativeMessage | null | undefined;
+  countListenerRefusals?: (messageId: string, status: number) => number;
   markUncertain: (messageId: string, error?: unknown) => NativeMessage | null | undefined;
   markObservationUnavailable: (messageId: string, detail?: unknown) => NativeMessage | null | undefined;
   recordNativeReply: (input: NativeReplyInput) => NativeReplyReceipt;
@@ -131,6 +133,9 @@ export interface DispatchOutcome {
   noAnswer?: boolean;
   // Set only for a parsed error reply to the Gateway's own request, or its checks before the app server starts.
   refused?: boolean;
+  // A listener's refusal: the message is tried again on a timer and ends at `limit` refusals of this status's kind,
+  // this one included.
+  refusal?: { status: number; limit: number };
   // Set only when a stop ended the dispatch before its queue request was written.
   stopped?: boolean;
 }
@@ -276,6 +281,7 @@ export interface ClaudeChannelIdentity extends ClaudeSessionIdentity {
   generation: number;
   channelReady: true;
   listenerInstanceId?: string;
+  capabilities: string[];
 }
 
 export interface UnixJsonResponse {
@@ -296,4 +302,6 @@ export interface DispatchReport {
   // Set only when the provider's own dispatch produced a not_submitted outcome, never for a hold or a stand-in.
   attempted?: boolean;
   noAnswer?: boolean;
+  // A listener refusal below its limit, which the follow-up tries again on a timer.
+  retryRefusal?: boolean;
 }

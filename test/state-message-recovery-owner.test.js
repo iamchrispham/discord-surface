@@ -28,6 +28,8 @@ const DEPENDENCIES = [
   'TRANSPORT_RECEIPT_ATTEMPT',
   'INTERACTION_TRANSPORT',
   'INTERACTION_ORIGIN',
+  'DISPATCH_CLAIM_RECEIPT',
+  'isListenerRefusalText',
   'parseJson',
   'withMessageId',
   'now',

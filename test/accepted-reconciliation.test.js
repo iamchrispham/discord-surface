@@ -1,12 +1,13 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { SurfaceState, MESSAGE_STATES, INTERACTION_ORIGIN } = require('../src/state');
 const { createOwnerAdmission } = require('../src/discord/owner-admission');
 const { createRecoveryCommands } = require('../src/cli/recovery-commands');
 const { GATEWAY_CAPABILITIES } = require('../src/ordinary-bind/constants');
-const { CODEX_ID, SUCCESSOR_ID, CLI_PATH, fixture } = require('./surface-fixtures');
+const { CLAUDE_ID, CODEX_ID, SUCCESSOR_ID, CLI_PATH, fixture } = require('./surface-fixtures');
 
 const NOT_ACCEPTED = /not_executed requires accepted custody under the current binding/;
 const ATTEMPTED = /not_executed refuses attempted or ambiguous custody/;
@@ -204,4 +205,61 @@ test('recovery refuses incompatible live Gateways and wakes a compatible exact p
   assert.equal(state.getMessage('101').state, MESSAGE_STATES.REJECTED);
   assert.equal(wake.expectedPid, 42);
   assert.equal(wake.requiredCapability, GATEWAY_CAPABILITIES.acceptedCustodyReconciliation);
+});
+
+// A Claude message whose every delivery attempt its listener refused, as an older listener refuses a row it cannot read.
+function refusedByListener(t, codes) {
+  const setup = fixture();
+  const { state, dir } = setup;
+  t.after(() => { state.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  state.bind({ channelId: 'channel-1', guildId: 'guild-1', provider: 'claude', nativeId: CLAUDE_ID,
+    workspace: dir, endpoint: path.join(dir, 'claude.sock') }, { intakeCutoff: '100' });
+  state.markIntakeBoundary('channel-1', 'ready');
+  state.acceptDiscordMessage({ id: '101', guildId: 'guild-1', channelId: 'channel-1',
+    authorId: 'operator-1', isBot: false, content: 'Refused by an older listener' }, { ready: true });
+  for (const code of codes) {
+    assert.equal(state.claimDispatch('101').claimed, true);
+    state.markNotSubmitted('101', new Error(`Claude channel rejected event: ${code}`));
+  }
+  return { ...setup, request: { messageId: '101', nativeId: CLAUDE_ID, generation: 1,
+    evidenceScope: 'Every attempt refused by a listener older than the Gateway' } };
+}
+
+test('a message whose every delivery attempt the listener refused is retired with each refusal recorded', t => {
+  const { state, request } = refusedByListener(t, [400, 409, 400]);
+  assert.equal(state.getMessage('101').state, MESSAGE_STATES.ACCEPTED);
+  const result = state.reconcileAcceptedNotExecuted(request);
+  assert.equal(result.message.state, MESSAGE_STATES.REJECTED);
+  assert.equal(result.message.error, 'Claude channel rejected event: 400');
+  const refusals = state.db.prepare("SELECT id FROM receipts WHERE discord_id=? AND kind='dispatch-not-submitted' ORDER BY id").all('101');
+  const recorded = JSON.parse(state.db.prepare('SELECT detail FROM receipts WHERE discord_id=? AND kind=?').get('101', 'accepted-not-executed').detail);
+  assert.equal(recorded.evidenceScope, request.evidenceScope);
+  assert.deepEqual(recorded.listenerRefusals.map(refusal => [refusal.receiptId, refusal.error]),
+    refusals.map((row, index) => [Number(row.id), `Claude channel rejected event: ${[400, 409, 400][index]}`]));
+  assert.ok(recorded.listenerRefusals.every(refusal => typeof refusal.at === 'string'));
+  assert.equal(state.hasUnresolved('channel-1'), false);
+  assert.equal(state.reconcileAcceptedNotExecuted(request).duplicate, true);
+});
+
+test('a refused message with any attempt the listener did not refuse stays held', t => {
+  for (const [label, prepare] of [
+    ['a claim with no refusal', state => { state.receipt('101', 'dispatching', { generation: 1 }); }],
+    ['a refusal after an uncertain attempt', state => { state.receipt('101', 'dispatch-uncertain', {}); }],
+    ['an attempt that ended unanswered', state => {
+      assert.equal(state.claimDispatch('101').claimed, true);
+      state.markNotSubmitted('101', new Error('connect ENOENT claude.sock'));
+    }],
+    ['a refusal from a status that is not a refusal', state => {
+      assert.equal(state.claimDispatch('101').claimed, true);
+      state.markNotSubmitted('101', new Error('Claude channel rejected event: 503'));
+    }]
+  ]) {
+    const { state, request } = refusedByListener(t, [400]);
+    prepare(state);
+    assert.throws(() => state.reconcileAcceptedNotExecuted(request), ATTEMPTED, label);
+    assert.equal(state.getMessage('101').state, MESSAGE_STATES.ACCEPTED, label);
+  }
+  const { state, request } = refusedByListener(t, []);
+  state.db.prepare('UPDATE messages SET error=? WHERE discord_id=?').run('Claude channel rejected event: 400', '101');
+  assert.throws(() => state.reconcileAcceptedNotExecuted(request), ATTEMPTED, 'a refusal error with no refused attempt');
 });

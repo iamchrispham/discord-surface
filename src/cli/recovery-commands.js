@@ -169,7 +169,7 @@ function createRecoveryCommands({ required, openState, print, gatewayProcessStat
         knownGatewayRuntime(paths, 'the message');
         const provider = state.getMessage(messageId)?.provider;
         // Only these providers get their failure notice posted, so any other failed message would stay owed one forever.
-        if (provider && !require('../discord/not-submitted-follow-up').FOLLOW_UP_PROVIDERS.includes(provider)) {
+        if (provider && !require('../discord/not-submitted-follow-up').FAILURE_NOTICE_PROVIDERS.includes(provider)) {
           throw new Error(`failed is refused for ${provider} messages, which get no failure notice`);
         }
         const message = state.reconcileUncertain(messageId, args.resolution);

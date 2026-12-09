@@ -145,6 +145,11 @@ const NOT_SUBMITTED_NOTICE_RECEIPTS = Object.freeze({ ATTEMPT: 'not-submitted-no
 const DISPATCH_FAILED_NOTICE_RECEIPTS = Object.freeze({ ATTEMPT: 'dispatch-failed-notice-attempt', OUTCOME: 'dispatch-failed-notice-outcome' });
 const NATIVE_ACK_RECEIPT = 'native-ack';
 const DISPATCH_CLAIM_RECEIPT = 'dispatching';
+// The Claude provider's error for a listener's 4xx answer, which is all a stored refusal records.
+const LISTENER_REFUSAL_PREFIX = 'Claude channel rejected event: ';
+function isListenerRefusalText(text) {
+  return typeof text === 'string' && text.startsWith(LISTENER_REFUSAL_PREFIX) && /^4\d\d$/.test(text.slice(LISTENER_REFUSAL_PREFIX.length));
+}
 const REPLY_COMPLETED_WITHOUT_POST = 'reply-completed-without-post';
 
 const DIRECT_POST_ATTEMPT = 'direct-post-attempt';
@@ -319,7 +324,7 @@ const messageIntakeHandlers = createMessageIntakeHandlers({
   compareDiscordIds, watcherNoticeHandlers, townHallJournalHandlers, BindingError, MESSAGE_STATES, now
 });
 
-const messageDispatchHandlers = createMessageDispatchHandlers({ BindingError, StaleGenerationError, AuthorizationError, MESSAGE_STATES, READINESS, NATIVE_ACK_RECEIPT, DISPATCH_CLAIM_RECEIPT, parseJson, safeDetail, now, legacyAgentRequestRoute });
+const messageDispatchHandlers = createMessageDispatchHandlers({ BindingError, StaleGenerationError, AuthorizationError, MESSAGE_STATES, READINESS, NATIVE_ACK_RECEIPT, DISPATCH_CLAIM_RECEIPT, LISTENER_REFUSAL_PREFIX, parseJson, safeDetail, now, legacyAgentRequestRoute });
 
 const transportReceiptHandlers = createTransportReceiptHandlers({
   assertText, BindingError, MESSAGE_STATES, INTERACTION_TRANSPORT, READINESS, bindingMatchesExpected,
@@ -525,7 +530,7 @@ const bindingLifecycleHandlers = createBindingLifecycleHandlers({
   threadEnrollmentHandlers
 });
 
-const messageRecoveryHandlers = createMessageRecoveryHandlers({ boardRefreshHandlers, topicPublicationHandlers, decisionHandlers, courierRouteHandlers, MESSAGE_STATES, COURIER_OUTCOMES, COURIER_RECEIPT_KINDS, TRANSPORT_RECEIPT_OUTCOME, TRANSPORT_RECEIPT_ATTEMPT, INTERACTION_TRANSPORT, INTERACTION_ORIGIN, parseJson, withMessageId, now, BindingError });
+const messageRecoveryHandlers = createMessageRecoveryHandlers({ boardRefreshHandlers, topicPublicationHandlers, decisionHandlers, courierRouteHandlers, MESSAGE_STATES, COURIER_OUTCOMES, COURIER_RECEIPT_KINDS, TRANSPORT_RECEIPT_OUTCOME, TRANSPORT_RECEIPT_ATTEMPT, INTERACTION_TRANSPORT, INTERACTION_ORIGIN, DISPATCH_CLAIM_RECEIPT, isListenerRefusalText, parseJson, withMessageId, now, BindingError });
 const provisionIntentHandlers = createProvisionIntentHandlers({ assertProvider, assertUuid, assertConductorId, assertRepoKey, assertText, assertEndpoint, BindingError, now });
 
 class SurfaceState {
@@ -1167,6 +1172,8 @@ class SurfaceState {
 
   markDispatchFailed(messageId, error) { return messageDispatchHandlers.markDispatchFailed.apply(this, arguments); }
 
+  countListenerRefusals(messageId, status) { return messageDispatchHandlers.countListenerRefusals.apply(this, arguments); }
+
   transition(messageId, expected, next, kind, error) { return messageDispatchHandlers.transition.apply(this, arguments); }
 
   nativeReplyFilePreparation(messageId) {
@@ -1558,6 +1565,7 @@ module.exports = {
   TRANSPORT_RECEIPT_OUTCOMES,
   NOT_SUBMITTED_NOTICE_RECEIPTS,
   DISPATCH_FAILED_NOTICE_RECEIPTS,
+  LISTENER_REFUSAL_PREFIX,
   INTERACTION_ORIGIN,
   INTERACTION_TRANSPORT,
   NATIVE_ACK_RECEIPT,
