@@ -787,7 +787,14 @@ class DiscordGateway {
       return true;
     }
     if (!isAutoEnrollableThread(this.state, thread, this.state.requireConfig().operatorId)) return false;
-    const waiting = [...(this.autoEnrollmentRetries.get(thread.id) || [])];
+    const { generation } = this.state.getBinding(thread.parentId);
+    const retained = this.autoEnrollmentRetries.get(thread.id);
+    // Messages held under an earlier binding generation predate the new binding's adoption boundary.
+    if (retained && retained.generation !== generation) {
+      this.autoEnrollmentRetries.delete(thread.id);
+      this.logger(`thread enrollment for ${thread.id} drops ${retained.held.length} messages held under binding generation ${retained.generation}`);
+    }
+    const waiting = retained?.generation === generation ? [...retained.held] : [];
     if (message) this.holdForEnrollment(thread.id, waiting, message);
     const earliest = waiting.reduce((first, pending) => first === null || compareDiscordIds(pending.id, first) < 0 ? pending.id : first, null);
     const marker = this.state.ensureAutoEnrollmentMarker(thread.parentId, this.autoEnrollmentSince);
@@ -806,7 +813,7 @@ class DiscordGateway {
         for (const pending of waiting) this.boundMessage(pending);
         return catchUp().catch(error => this.recoveryHandoff.retry(`live intake ${thread.id}`, catchUp, error));
       }, error => {
-        if (waiting.length) this.autoEnrollmentRetries.set(thread.id, waiting);
+        if (waiting.length) this.autoEnrollmentRetries.set(thread.id, { generation, held: waiting });
         this.logger(`thread enrollment for ${thread.id} failed: ${caughtError(error).message}`);
       })
       .finally(() => {
