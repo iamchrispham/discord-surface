@@ -7,12 +7,13 @@ import type { ClaudeDefaultMcp, ClaudeDefaultMcpState, ClaudeNativeReplyInput } 
 const { recordNativeAcknowledgment } = require('../acknowledgment') as typeof import('../acknowledgment');
 const requireInstalled = require;
 
-const DISCORD_FORMATTING_NOTE =
+export const DISCORD_FORMATTING_NOTE =
   'When you write for Discord, format the answer so it scans on a phone. ' +
   'Discord renders headings, bold, italics, lists, quotes, code blocks, small -# subtext lines and masked links, but not markdown tables, which show as raw pipe characters, so use a short list instead of a table. ' +
   'Lead a long answer with what the reader needs, the decision, the finding or the ask, in a few formatted lines: bold the line that matters most, keep lists short, use headings only where they help a reader find things, and put commands and ids in code formatting. ' +
   'Put file paths, links and other record-keeping at the end, not the start. ' +
-  'Send a long document as a file attachment instead of pasting it, and open the file with that same summary, because Discord previews only its first lines. ' +
+  'Send a long document as a file attachment instead of pasting it, and open the file with that same summary, because Discord previews only its first lines.';
+const CHANNEL_ATTACHMENT_NOTE =
   "When the operator should read a local file, attach it with the reply tool's files list instead of pasting its local path, which opens nothing on a phone.";
 
 // Only paths the session lists become attachments, and a relative one would resolve against this server's directory, not the session's.
@@ -42,7 +43,7 @@ export function createDefaultMcp({ nativeId, state }: { nativeId: string; state:
       instructions: 'This channel is explicitly opted in by the native Claude session. For each event, call acknowledge at pickup. ' +
         `${CLAUDE_PICKUP_ACKNOWLEDGMENT} ` +
         "After the acknowledgment branch, follow the event's kind-specific instructions exactly. Do not assume a reply, completion, or consume action from this initialization text. Do not attach, resume, or start another session. " +
-        DISCORD_FORMATTING_NOTE
+        `${DISCORD_FORMATTING_NOTE} ${CHANNEL_ATTACHMENT_NOTE}`
     }
   );
   mcp.setRequestHandler(ListToolsRequestSchema, async () => ({

@@ -355,7 +355,14 @@ acknowledgment rules, followed by a short Discord formatting note: what Discord 
 markdown tables do not render and a short list replaces one, to lead a long answer with the
 decision, finding or ask and keep paths and links for the end, to send a long document as a
 file attachment, and to attach a local file the operator should read with the `reply` tool's
-`files` list rather than paste its path. Put the channel server command, with the exact
+`files` list rather than paste its path. Both Claude binding kinds receive the same formatting
+guidance with a different attach instruction. The channel server gives it once in its
+instructions to the session, with the `reply` tool sentence above. The native `Monitor` listener
+(`claude-monitor`) ends every payload's `instructions` with it, and a payload that carries a
+`reply.command` adds that a local file is attached by adding `--attachment-file` and its path to
+that command, one file per reply, with the answer then fitting one 2,000-character message.
+Watcher notices and agent packets have no `reply.command` and get the formatting guidance
+alone. Codex bindings receive no formatting note. Put the channel server command, with the exact
 pre-bound UUID and short owner-only socket path, in an MCP configuration file:
 
 ```json
