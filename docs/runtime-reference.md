@@ -136,9 +136,21 @@ Only the session that opened the thread, under the same binding and generation, 
 After a rebind, open the ticket again to take its thread over. A thread opened under another
 binding, a thread enrolled any other way, and a thread another session opened are refused. Archiving never deletes or locks the thread. It stays enrolled, so the operator's next
 message there reopens it and reaches the same session, read after the thread's own cursor with no
-replay. Archiving a thread that is already archived changes nothing on Discord. If the binding
-changes while either command waits on Discord, the command exits with an error before its next
-change.
+replay. Archiving a thread that is already archived and has no delivery pending changes nothing
+on Discord. If the binding changes while either command waits on Discord, the command exits with
+an error before its next change.
+
+To close after answering, record the native reply or start the post before running
+`thread-archive`. The archive gives queued or overlapping delivery about five seconds to
+settle, within the command's Discord deadline. `delivery.waited` says whether the command waited.
+If it cannot confirm the close, it exits with status 1 and `archived: null`.
+`delivery.replies` lists outstanding replies by their original message ID and state, and
+`delivery.postPending` indicates an unresolved post. Check the delivery and retry the archive
+when it settles. New messages or posts after the close can reopen the thread.
+
+Use `status --message-id ORIGINAL_MESSAGE_ID` with the same state directory to check a native
+reply. `delivered: true` confirms a completed reply with a Discord `replyMessageId`. A queued
+reply or a reply completed without posting reports `delivered: false`.
 
 The bot needs the Create Public Threads permission on the bound channel to open a ticket thread
 and Manage Threads to archive one. Without Create Public Threads, `thread-open` exits with an

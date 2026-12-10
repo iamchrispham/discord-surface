@@ -5,8 +5,10 @@ const { caughtMessage, caughtReader, isDeletedChannelError } = require('../disco
 const { resolveDirectBinding } = require('../direct-post');
 const { GATEWAY_CAPABILITIES } = require('../ordinary-bind/constants');
 const { completeCommandCleanup } = require('./command-cleanup');
+const { archiveAfterDelivery } = require('./ticket-thread-archive');
 const {
-  claimTicketOpen, findTicketThread, findTicketThreadById, recordTicketThreadArchived, recordTicketThreadOpened, releaseTicketOpen
+  claimTicketOpen, findTicketThread, findTicketThreadById, readTicketThreadDelivery, recordTicketThreadArchived,
+  recordTicketThreadOpened, releaseTicketOpen
 } = require('../state/ticket-threads');
 
 // The ticket is also the thread name, and Discord trims names and caps them at 100 characters.
@@ -199,21 +201,32 @@ async function threadArchive(args, dependencies = {}) {
     const deadline = Date.now() + RECOVERY_LIMITS.timeoutMs;
     const config = state.requireConfig();
     await waitForRecoveryOperation(() => client.login((dependencies.readSecret || readSecret)(config.secretFile)), controller.signal, deadline, stop);
-    const thread = await waitForRecoveryOperation(() => client.channels.fetch(threadId), controller.signal, deadline, stop);
-    if (thread?.id !== threadId || thread.type !== discord.ChannelType.PublicThread ||
-        thread.parentId !== binding.channelId || thread.guildId !== binding.guildId) {
-      throw new Error('Thread must be a public thread under the bound channel');
-    }
-    if (!thread.permissionsFor?.(client.user)?.has(discord.PermissionFlagsBits.ManageThreads)) {
-      throw new Error('Archiving a ticket thread requires the Manage Threads permission');
-    }
-    const alreadyArchived = thread.archived === true;
+    const outcome = await archiveAfterDelivery({
+      signal: controller.signal,
+      deliveryWaitMs: dependencies.deliveryWaitMs,
+      readDelivery: () => {
+        assertStillBound(state, binding);
+        return readTicketThreadDelivery(state, binding, threadId);
+      },
+      fetchThread: async () => {
+        const thread = await waitForRecoveryOperation(() => client.channels.fetch(threadId, { force: true }), controller.signal, deadline, stop);
+        if (thread?.id !== threadId || thread.type !== discord.ChannelType.PublicThread ||
+            thread.parentId !== binding.channelId || thread.guildId !== binding.guildId) {
+          throw new Error('Thread must be a public thread under the bound channel');
+        }
+        if (!thread.permissionsFor?.(client.user)?.has(discord.PermissionFlagsBits.ManageThreads)) {
+          throw new Error('Archiving a ticket thread requires the Manage Threads permission');
+        }
+        return thread;
+      },
+      setArchived: thread => waitForRecoveryOperation(() => {
+        assertStillBound(state, binding);
+        return thread.setArchived(true, `Ticket ${opened.ticket} closed`);
+      }, controller.signal, deadline, stop)
+    });
     assertStillBound(state, binding);
-    if (!alreadyArchived) {
-      await waitForRecoveryOperation(() => thread.setArchived(true, `Ticket ${opened.ticket} closed`), controller.signal, deadline, stop);
-    }
-    recordTicketThreadArchived(state, binding, opened);
-    const result = { ticket: opened.ticket, threadId, parentChannelId: binding.channelId, archived: true, alreadyArchived };
+    if (outcome.archived) recordTicketThreadArchived(state, binding, opened);
+    const result = { ticket: opened.ticket, threadId, parentChannelId: binding.channelId, ...outcome };
     (dependencies.print || print)(result);
     return result;
   } catch (error) {

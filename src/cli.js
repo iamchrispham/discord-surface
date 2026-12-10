@@ -38,7 +38,7 @@ const { createRuntimeLifecycle } = require('./cli/runtime-lifecycle');
 const { AGENT_MESSAGE_MAX_ENCODED_LENGTH } = require('./agent-message');
 const { execFileSync, spawnSync } = require('node:child_process');
 
-const { SurfaceState, BindingError, PROVIDERS, READINESS, RECOVERY_LIMITS, validateNativeId } = require('./state');
+const { SurfaceState, BindingError, MESSAGE_STATES, PROVIDERS, READINESS, RECOVERY_LIMITS, validateNativeId } = require('./state');
 const { discordIdAfter, readSecret, requireInstalled, waitForRecoveryOperation } = require('./discord');
 const { enrollPublicThread } = require('./discord/thread-enrollment');
 const { readAdoptionCutoff } = require('./discord/history-access');
@@ -372,8 +372,16 @@ async function compactStoreCommand(args) {
 
 function status(args) {
   if (Object.hasOwn(args, 'all') && args.all !== true) throw new Error('--all takes no value');
+  const messageId = Object.hasOwn(args, 'message-id') ? required(args, 'message-id') : null;
+  if (messageId && args.all) throw new Error('--message-id and --all cannot be used together');
   const { state } = openState(args);
   try {
+    if (messageId) {
+      const message = state.getMessage(messageId);
+      if (!message) throw new BindingError('message is unknown');
+      const { state: messageState, replyMessageId } = message;
+      return print({ messageId, state: messageState, delivered: messageState === MESSAGE_STATES.REPLIED && Boolean(replyMessageId), replyMessageId });
+    }
     const { config, readiness, bindings, held, endedFailureNotices, window, messages, receipts, courierDeliveries } = state.statusHistory({ all: args.all === true });
     print({ config, gateway: gatewayProcessStatus(pathsFor(args)), readiness, bindings, held, endedFailureNotices, window, messages, receipts, courierDeliveries });
   }
@@ -532,7 +540,11 @@ async function main() {
     case 'decision-present': return decisionPresent(args);
     case 'thread-enroll': return threadEnroll(args);
     case 'thread-open': return threadOpen(args);
-    case 'thread-archive': return threadArchive(args);
+    case 'thread-archive': {
+      const result = await threadArchive(args);
+      if (!result.archived) process.exitCode = 1;
+      return result;
+    }
     case 'post': return directPost(args);
     case 'ordinary-post': return directPost(args, 'codex', true);
     case 'ordinary-claude-post': return directPost(args, 'claude', true);

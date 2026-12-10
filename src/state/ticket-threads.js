@@ -60,7 +60,25 @@ function recordTicketThreadArchived(state, binding, opened) {
   }));
 }
 
+function readTicketThreadDelivery(state, binding, threadId) {
+  const { MESSAGE_STATES } = require('../state');
+  return state.transaction(() => {
+    const replies = state.db.prepare(`SELECT discord_id AS messageId, state FROM messages
+      WHERE channel_id=? AND guild_id=? AND delivery_channel_id=? AND state IN (?, ?, ?) ORDER BY rowid`)
+      .all(binding.channelId, binding.guildId, threadId, MESSAGE_STATES.REPLY_READY, MESSAGE_STATES.REPLYING, MESSAGE_STATES.REPLY_UNKNOWN)
+      .map(({ messageId, state }) => ({ messageId, state }));
+    const lastReplyReceipt = state.db.prepare(`SELECT MAX(receipts.id) AS id FROM receipts JOIN messages USING (discord_id)
+      WHERE messages.channel_id=? AND messages.guild_id=? AND messages.delivery_channel_id=?
+      AND receipts.kind IN ('reply-sent', 'reply-part-sent', 'reply-reconciled-sent', 'reply-part-reconciled-sent')`)
+      .get(binding.channelId, binding.guildId, threadId).id;
+    // Publication custody follows the thread destination even when the post was issued by its parent binding.
+    const postPending = state.hasUnresolvedBindingPost(threadId);
+    const lastPostReceipt = state.directPostRows(null, null, [threadId]).at(-1)?.id ?? null;
+    return { replies, postPending, lastReplyReceipt, lastPostReceipt };
+  });
+}
+
 module.exports = {
-  TICKET_THREAD_RECEIPT_KINDS, claimTicketOpen, findTicketThread, findTicketThreadById, recordTicketThreadArchived,
+  TICKET_THREAD_RECEIPT_KINDS, claimTicketOpen, findTicketThread, findTicketThreadById, readTicketThreadDelivery, recordTicketThreadArchived,
   recordTicketThreadOpened, releaseTicketOpen
 };
