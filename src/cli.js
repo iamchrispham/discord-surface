@@ -182,7 +182,7 @@ claude-channel, claude-monitor, native-ack, native-reply, claude-reply, agent-ad
 agent-send, agent-complete, agent-withdraw, watcher-arm, watcher-send, watcher-consume, post, ordinary-post, ordinary-claude-post, claude-post,
 post-file-cleanup,
 native-reply-file-cleanup,
-decision-present, courier-guard, liaison draft
+decision-present, courier-guard, table-image, liaison draft
 
 Start options: --state-dir DIR [--courier-route-id ROUTE_ID]
 
@@ -269,6 +269,7 @@ function printUsage(command) {
   if (command === 'watcher-send') usage = WATCHER_SEND_USAGE;
   if (command === 'watcher-consume') usage = WATCHER_CONSUME_USAGE;
   if (command === 'recover') usage = RECOVER_USAGE;
+  if (command === 'table-image') usage = 'Usage: discord-surface table-image --input-file INPUT.json --output-file OUTPUT.png\n\nRender a local JSON table to a new PNG file.\n';
   process.stdout.write(usage);
 }
 
@@ -462,6 +463,8 @@ async function main() {
   switch (command) {
     case 'courier-guard': return require('./courier-guard').courierGuard(args, pathsFor);
     case 'courier-input': return require('./courier-input').courierInput(args);
+    case 'table-image': return print(require('../dist/table-image/command').writeTableImage(
+      required(args, 'input-file'), required(args, 'output-file')));
     case 'mcp': return require('./peer/server').startPeerMcp(args);
     case 'peer-result': return peerResult(args);
     case 'configure': return configure(args);
@@ -549,7 +552,7 @@ async function main() {
     case 'liaison':
       if (subcommand !== 'draft') throw new Error('usage: liaison draft --receipt-id RECEIPT_ID');
       return liaisonDraft(args);
-    default: throw new Error('usage: mcp, peer-result, configure, bind, ordinary-bind, ordinary-claude-bind, rebind, unbind, status, compact-store, recover, board-refresh, thread-enroll, thread-open, thread-archive, provision, handoff, start, stop, claude-channel, claude-monitor, native-ack, native-reply, claude-reply, agent-address, agent-send, agent-complete, agent-withdraw, watcher-arm, watcher-send, watcher-consume, post, ordinary-post, ordinary-claude-post, claude-post, post-file-cleanup, native-reply-file-cleanup, decision-present, courier-guard, liaison draft');
+    default: throw new Error('usage: mcp, peer-result, configure, bind, ordinary-bind, ordinary-claude-bind, rebind, unbind, status, compact-store, recover, board-refresh, thread-enroll, thread-open, thread-archive, provision, handoff, start, stop, claude-channel, claude-monitor, native-ack, native-reply, claude-reply, agent-address, agent-send, agent-complete, agent-withdraw, watcher-arm, watcher-send, watcher-consume, post, ordinary-post, ordinary-claude-post, claude-post, post-file-cleanup, native-reply-file-cleanup, decision-present, courier-guard, table-image, liaison draft');
   }
 }
 

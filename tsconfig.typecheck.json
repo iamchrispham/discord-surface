@@ -5,6 +5,10 @@
     "rootDir": "."
   },
   "include": [
+    "src/table-image/command.ts",
+    "src/table-image/font.ts",
+    "src/table-image/png.ts",
+    "src/table-image/render.ts",
     "src/topic.ts",
     "src/attachments.ts",
     "src/ordinary-codex.ts",
