@@ -252,9 +252,8 @@ export function readDirectPostFileSnapshot(manifest: DirectPostFileManifest): Bu
 
 export function hashDirectPostFile(sourcePath: unknown): { sourcePath: string; filename: string; size: number; sha256: string } {
   const inspected = inspectDirectPostFile(sourcePath);
-  const fd = openRegularFile(inspected.sourcePath);
-  let bytes: Buffer;
-  try { bytes = fs.readFileSync(fd); } finally { fs.closeSync(fd); }
+  // A file that grew after the size check hashes one byte past it, so it still mismatches rather than failing to read.
+  const bytes = readRegularFile(inspected.sourcePath, 'attachment file', inspected.size);
   return { ...inspected, sha256: crypto.createHash('sha256').update(bytes).digest('hex') };
 }
 

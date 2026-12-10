@@ -5,6 +5,7 @@ const path = require('node:path');
 const test = require('node:test');
 const { spawnSync } = require('node:child_process');
 const { agentSend, boardRefresh, nativeReply } = require('../src/cli');
+const { courierInput } = require('../src/courier-input');
 const { readDecisionRequest } = require('../src/decision-present');
 const { readSecret } = require('../src/discord');
 const { runDirectPost } = require('../src/direct-post');
@@ -13,6 +14,8 @@ const { validateClaudeSessionIdentity } = require('../src/native');
 const { MESSAGE_STATES, fixture: nativeFixture, submitted } = require('./native-reply-file-fixture');
 const { CLAUDE, agentFixture, fixture: directPostFixture, fetchRecorder, withFifoSwap } = require('./direct-post-fixture');
 const { NATIVE_ID, fixture: boardFixture } = require('./board-refresh-fixture');
+const { createCourierFixture, persistedSubmittedAttempt, snapshotAllTables } = require('./courier-input-fixture');
+const { fifoSwapEnvironment, startFifoProbe } = require('./helpers/store-fifo-swap.cjs');
 
 const NOT_REGULAR = [['directory', file => fs.mkdirSync(file, { mode: 0o700 })], ['device', file => fs.symlinkSync('/dev/null', file)]];
 
@@ -234,16 +237,76 @@ test('the conductor proof reader refuses a file swapped for a FIFO after its che
   assert.deepEqual(JSON.parse(result.stdout), { refusal: 'worker file changed identity while opening', waited: false });
 });
 
+// Sized for a loaded machine: the child must start and reach its open well inside it.
+const STORE_READ_BOUND_MS = 3000;
+
+test('courier-input gives up on a store swapped for a FIFO after its checks instead of waiting for a writer', async t => {
+  const f = createCourierFixture(t);
+  const attempt = persistedSubmittedAttempt(f);
+  const before = snapshotAllTables(f.state);
+  const courier = f.route.courier.nativeId;
+  const probe = startFifoProbe(f.dbPath, STORE_READ_BOUND_MS + 500);
+  const output = [];
+  assert.throws(() => courierInput({ db: f.dbPath, 'courier-route-id': f.route.routeId, 'message-id': attempt.messageId,
+    'attempt-id': attempt.attemptId, 'native-id': courier }, {
+    workspace: () => f.workspace,
+    resolveInvocationIdentity: () => ({ sessionId: courier }),
+    environment: fifoSwapEnvironment(f.dbPath),
+    stdout: { write: value => output.push(value) },
+    readTimeoutMs: STORE_READ_BOUND_MS
+  }), /courier database read timed out/);
+  assert.equal(await probe, 'no-reader', 'the store read was still waiting on the FIFO after its bound');
+  assert.deepEqual(output, []);
+  assert.deepEqual(snapshotAllTables(f.state), before);
+});
+
+test('a courier store reader left without its parent ends itself while blocked on a FIFO', async t => {
+  const f = createCourierFixture(t);
+  const attempt = persistedSubmittedAttempt(f);
+  const probe = startFifoProbe(f.dbPath, 2000);
+  const reader = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', require.resolve('../src/courier-input')], {
+    input: JSON.stringify({ db: f.dbPath, routeId: f.route.routeId, messageId: attempt.messageId, attemptId: attempt.attemptId,
+      nativeId: f.route.courier.nativeId, workspace: f.workspace, exitAfterMs: 1000 }),
+    encoding: 'utf8', timeout: 20000, env: fifoSwapEnvironment(f.dbPath)
+  });
+  assert.equal(reader.signal, 'SIGKILL', reader.stdout || reader.stderr || reader.error?.message);
+  assert.equal(await probe, 'no-reader', 'the reader was still waiting on the FIFO after its own deadline');
+});
+
+test('courier-guard refuses a store swapped for a FIFO after its checks without waiting for a writer', async t => {
+  const f = createCourierFixture(t);
+  persistedSubmittedAttempt(f);
+  const probe = startFifoProbe(f.dbPath, 1000);
+  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', path.join(__dirname, '..', 'src', 'cli.js'),
+    'courier-guard', '--db', f.dbPath, '--courier-route-id', f.route.routeId], {
+    input: JSON.stringify({ session_id: f.route.courier.nativeId, cwd: f.workspace, tool_input: { threadId: f.route.courier.recipientThreadId, prompt: 'swap' } }),
+    encoding: 'utf8', timeout: 20000, env: fifoSwapEnvironment(f.dbPath)
+  });
+  assert.equal(await probe, 'no-reader', 'the guard was still waiting on the FIFO after the hold');
+  assert.equal(result.status, 2, result.stderr);
+  const decision = JSON.parse(result.stdout).hookSpecificOutput;
+  assert.equal(decision.permissionDecision, 'deny');
+  assert.match(decision.permissionDecisionReason, /state database is not usable/);
+});
+
 const SELF = 'test/cli-swapped-inputs.test.js';
 const PROOF_READER_TEST = 'the conductor proof reader refuses a file swapped for a FIFO after its check without waiting for a writer';
 const PATH_FLAG = /(^|-)(file|transcript|db|path)$/;
 // Each path flag maps to the swap tests that show its readers refuse a FIFO without waiting, or to why it has none.
 const PATH_FLAG_READS = {
   'attachment-file': {
-    tests: [['test/reply-files.test.js', 'a reply file swapped for a FIFO after its check is refused at open without waiting for a writer']],
-    exempt: 'issue 652: the retry hash at src/direct-post-file.ts reads the whole file after a size check on the path'
+    tests: [
+      ['test/reply-files.test.js', 'a reply file swapped for a FIFO after its check is refused at open without waiting for a writer'],
+      ['test/reply-files.test.js', 'a repeated reply call whose file grew after its check reads no more than the checked size and still conflicts']
+    ]
   },
-  db: { exempt: 'issue 652: SQLite opens the store by path after the stat in src/courier-input.js and src/courier-guard.js' },
+  db: {
+    tests: [
+      [SELF, 'courier-input gives up on a store swapped for a FIFO after its checks instead of waiting for a writer'],
+      [SELF, 'courier-guard refuses a store swapped for a FIFO after its checks without waiting for a writer']
+    ],
+    exempt: 'peer-result and compact-store still open the store read-only by path after a check, so a FIFO swapped in there can wait'
+  },
   'intake-expectation-file': { tests: [['test/intake-recovery-expectation-file.test.js', 'a FIFO is refused without waiting for a writer']] },
   'request-file': { tests: [[SELF, 'a decision request swapped for a FIFO before its open is refused without waiting for a writer']] },
   'secret-file': { tests: [[SELF, 'a Discord secret file swapped for a FIFO after its check is refused without waiting for a writer']] },
