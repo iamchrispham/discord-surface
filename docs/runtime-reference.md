@@ -32,8 +32,10 @@ marker is read from its creation, so its first messages are kept whether Discord
 first one before or after the thread-created event. At startup, the Gateway requests one active
 thread listing per server. It scans each active bound text channel for active public threads
 the operator created after the marker and takes in their messages from creation. Archived
-threads are excluded. A scan failure leaves the parent and other channels eligible for normal
-recovery. The next Gateway start retries failed scans and scans parents skipped for a handoff
+threads are excluded. A failed server listing skips discovery for every bound channel that
+shares it until the next start. Ordinary recovery still runs for those channels. A failed parent
+lookup skips discovery only for that parent.
+The next Gateway start retries failed scans and scans parents skipped for a handoff
 if the handoff has ended. The scan uses the full recovery timeout and can add up to 30 seconds
 before normal recovery begins if Discord does not respond. A scan deadline in the log followed
 by a fast recovery pass is a reason to revisit that scan budget. An operator

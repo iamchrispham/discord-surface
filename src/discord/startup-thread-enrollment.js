@@ -16,11 +16,12 @@ function listActiveThreads(client, guildId, signal, deadline, wait) {
 async function scanBoundParent(gateway, { binding, marker }, epoch, signal, deadline, wait, listThreads) {
   const { channelId, guildId } = binding;
   try {
-    const parent = await wait(() => gateway.client.channels.fetch(channelId), signal, deadline);
+    const threads = (await listThreads(guildId)).get(channelId);
+    if (!threads?.length || signal.aborted || !gateway.isCurrentLifecycle(epoch) || !gateway.isCurrentBinding(binding)) return;
+    const parent = await wait(() => gateway.client.channels.fetch(channelId, { force: true }), signal, deadline);
     const { ChannelType } = require('discord.js');
     if (parent?.type !== ChannelType.GuildText || parent.id !== channelId || parent.guildId !== guildId ||
         !gateway.isCurrentLifecycle(epoch) || !gateway.isCurrentBinding(binding)) return;
-    const threads = (await listThreads(guildId)).get(channelId) ?? [];
     const { operatorId } = gateway.state.requireConfig();
     for (const raw of threads) {
       if (signal.aborted || !gateway.isCurrentLifecycle(epoch) || !gateway.isCurrentBinding(binding)) return;

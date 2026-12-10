@@ -148,7 +148,7 @@ test('a failed parent scan leaves both parents usable, recovers the other thread
   assert.equal(f.state.getBinding(f.parent.id).readiness, READINESS.READY);
   assert.equal(f.state.getBinding(otherParent.id).readiness, READINESS.READY);
   assert.equal(f.state.getThreadEnrollment(f.child.id), null);
-  assert.equal(f.state.getThreadEnrollment(otherThread.id)?.state, THREAD_STATES.READY, 'other thread recovers despite the failed listing');
+  assert.equal(f.state.getThreadEnrollment(otherThread.id)?.state, THREAD_STATES.READY, 'other thread recovers despite the failed parent lookup');
   await drainStartup(f);
   assert.equal(f.state.getMessage('1010')?.state, MESSAGE_STATES.REPLIED);
   assert.equal(f.state.getMessage('4001')?.state, MESSAGE_STATES.REPLIED);
@@ -186,6 +186,27 @@ test('bound parents in one server share a listing and retry it once on restart a
   assert.equal(requests, 2, 'parents must share one fresh listing on the next start');
   assert.equal(f.state.getThreadEnrollment(f.child.id)?.parentChannelId, f.parent.id);
   assert.equal(f.state.getThreadEnrollment(siblingThread.id)?.parentChannelId, sibling.id);
+});
+
+test('startup ignores a listed thread whose parent was deleted during the listing', OPTIONS, async t => {
+  const f = startup(t);
+  const sibling = addParent(f, '3000');
+  const siblingThread = addThread(f, '4000', { parentId: sibling.id });
+  const fetchChannel = f.client.channels.fetch;
+  const cachedParent = await fetchChannel(f.parent.id);
+  f.client.channels.fetch = async (id, options) =>
+    id === cachedParent.id && !options?.force ? cachedParent : fetchChannel(id);
+  stubListing(f, async () => {
+    const response = listing(f.child, siblingThread);
+    f.channels.delete(cachedParent.id);
+    return response;
+  });
+
+  await f.start();
+
+  assert.equal(f.state.getBinding(cachedParent.id)?.active, true);
+  assert.equal(f.state.getThreadEnrollment(siblingThread.id)?.state, THREAD_STATES.READY);
+  assert.equal(f.state.getThreadEnrollment(f.child.id), null, 'a cached parent cannot authorize startup enrollment after deletion');
 });
 
 test('startup skips discovery during a live handoff and scans the parent at the next start', OPTIONS, async t => {
