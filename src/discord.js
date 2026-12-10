@@ -77,6 +77,7 @@ const INTERACTION_REJECTION_MESSAGES = Object.freeze({
 const gatewayLifecycleHandlers = createGatewayLifecycleHandlers({
   readSecret,
   recoveryError,
+  waitForRecoveryOperation,
   CODEX_VALIDATION_KINDS,
   READINESS,
   THREAD_STATES,
