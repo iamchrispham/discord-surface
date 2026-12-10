@@ -5,12 +5,14 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
+const { ChannelType } = require('discord.js');
 
 const { presentDecision } = require('../src/decision-present');
 const { DiscordGateway } = require('../src/discord');
 const { encodeDecisionCustomId } = require('../src/discord-interaction');
+const { RECOVERY_NETWORK_MARKER_PREFIX } = require('../src/discord/recovery-fetch');
 const { DECISION_RECEIPT_KINDS } = require('../src/state/decision');
-const { READINESS, SurfaceState, discordNonce } = require('../src/state');
+const { NATIVE_ACK_RECEIPT, READINESS, SurfaceState, discordNonce } = require('../src/state');
 const { recordTicketThreadArchived, recordTicketThreadOpened } = require('../src/state/ticket-threads');
 
 const NATIVE_ID = '9caa5d21-2169-429d-918b-5f08651b5dbd';
@@ -68,32 +70,49 @@ function present(f, extra = {}) {
     authorizeOrdinary: async () => {}, fetchImpl: f.fetchImpl });
 }
 
-function gateway(f, { ready = true } = {}) {
+// `answers` lists, per message, what the session's dispatch returns before it takes the message, or a function that returns it.
+function gateway(f, { ready = true, answers = {}, editsWaitFor = null } = {}) {
   const g = { edits: [], callbacks: [], dispatches: [], fetched: [], lines: [] };
   const questions = new Map();
-  const channelFor = channelId => ({
-    id: channelId,
-    messages: {
-      async fetch(messageId) {
-        const post = f.posts.find((item, index) => item.channelId === channelId && `question-${index + 1}` === messageId);
-        assert.ok(post, `no question ${messageId} in ${channelId}`);
-        if (!questions.has(messageId)) {
-          questions.set(messageId, { id: messageId, embeds: [], components: post.body.components,
-            async edit(payload) { g.edits.push({ channelId, messageId, payload }); Object.assign(this, payload); return this; } });
+  const channelFor = channelId => {
+    const parentId = f.state.getThreadEnrollment(channelId)?.parentChannelId;
+    return {
+      id: channelId, guildId: 'guild', type: parentId ? ChannelType.PublicThread : ChannelType.GuildText,
+      ...(parentId ? { parentId, locked: false, archived: false } : {}),
+      isThread: () => Boolean(parentId),
+      permissionsFor: () => ({ has: () => true }),
+      messages: {
+        async fetch(messageId) {
+          if (typeof messageId !== 'string') return [];
+          const post = f.posts.find((item, index) => item.channelId === channelId && `question-${index + 1}` === messageId);
+          assert.ok(post, `no question ${messageId} in ${channelId}`);
+          if (!questions.has(messageId)) {
+            questions.set(messageId, { id: messageId, embeds: [], components: post.body.components,
+              async edit(payload) {
+                await editsWaitFor;
+                g.edits.push({ channelId, messageId, payload });
+                Object.assign(this, payload);
+                return this;
+              } });
+          }
+          return questions.get(messageId);
         }
-        return questions.get(messageId);
-      }
-    },
-    async send(payload) { return { id: `reply-${payload.nonce}` }; }
-  });
+      },
+      async send(payload) { return { id: `reply-${payload.nonce}` }; }
+    };
+  };
   const client = {
-    application: { id: 'application', commands: null },
+    application: { id: 'application', commands: null }, user: { id: 'bot' },
     channels: { async fetch(channelId) { g.fetched.push(channelId); return channelFor(channelId); } },
     on() {}, off() {}, async destroy() {}
   };
   g.gateway = new DiscordGateway({
     state: f.state, client, logger: line => g.lines.push(line),
-    providers: { codex: { async dispatch(message) { g.dispatches.push(message); return { status: 'submitted' }; } } },
+    providers: { codex: { async dispatch(message) {
+      g.dispatches.push(message);
+      const next = answers[message.id]?.shift();
+      return (typeof next === 'function' ? next(message) : next) ?? { status: 'submitted' };
+    } } },
     interactionFetch: async (_url, options) => {
       g.callbacks.push(JSON.parse(options.body));
       return { ok: true, status: 204, body: { async cancel() {} } };
@@ -305,6 +324,347 @@ test('a pending thread click holds a conductor handoff of the parent channel on 
       intakeCutoff: '200', carryAcceptedHuman }), /cannot handoff while work is unresolved/);
   }
   assert.equal(state.getBinding('101').nativeId, CODEX_ID);
+});
+
+// The pass that follows a thread's recovery. It starts decision recovery and delivers held messages, in either order.
+async function reconcile(g, channelIds) {
+  await g.gateway.reconcilePending(undefined, { allowPaused: true, readyOnly: true, channelIds });
+  await g.gateway.consumer.waitForNativeWork();
+}
+
+// Keeps decision recovery waiting until released, so the pass for held messages reaches the answer first.
+function holdDecisionRecovery(g) {
+  const recover = g.gateway.decisionConsumer.recover;
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  g.gateway.decisionConsumer.recover = async (...args) => { await gate; return recover(...args); };
+  return release;
+}
+
+async function heldClick(f, g, presentation, id, selectedIndex = 0) {
+  assert.equal((await g.gateway.handleInteraction(click(presentation, id, selectedIndex), signal())).accepted, true);
+  assert.equal(f.state.getMessage(id).state, 'accepted');
+}
+
+test('D1 a click in a thread still recovering records its answer at once and settles when the pass for held messages delivers it', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  enroll(f.state, '5553', 'channel', false);
+  const presentation = await present(f, { threadId: '5553' });
+  const g = gateway(f);
+  await heldClick(f, g, presentation, 'recovering-click');
+  assert.deepEqual(g.callbacks, [{ type: 6 }]);
+  assert.equal(f.state.getMessage('recovering-click').decisionResult.answer, 'close');
+  assert.deepEqual(g.edits.map(edit => [edit.channelId, edit.payload.embeds]), [['5553', [{ description: 'close' }]]]);
+  assert.deepEqual([g.dispatches, f.state.listDecisionPendingWork().map(pending => pending.interactionId)], [[], ['recovering-click']]);
+
+  f.state.markThreadBoundary('5553', 'ready');
+  const release = holdDecisionRecovery(g);
+  try {
+    await reconcile(g, ['channel', '5553']);
+    assert.deepEqual(g.dispatches.map(message => [message.id, message.deliveryChannelId]), [['recovering-click', '5553']]);
+    assert.equal(f.state.getDecisionClick('recovering-click').state, 'terminal');
+    assert.deepEqual(f.state.listDecisionPendingWork(), []);
+  } finally {
+    release();
+  }
+  await g.gateway.decisionRecoveryPromise;
+  assert.equal(g.dispatches.length, 1);
+});
+
+test('D1 two sessions that each hold a thread click are both settled by one reconciliation', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  bindReady(f.state, path.join(f.dir, 'other'), 'channel-2', OTHER_NATIVE_ID);
+  enroll(f.state, '5553', 'channel', false);
+  enroll(f.state, '5554', 'channel-2', false);
+  const first = await present(f, { threadId: '5553' });
+  const second = await present(f, { requestId: 'second-session', channelId: 'channel-2', nativeId: OTHER_NATIVE_ID, threadId: '5554' });
+  const g = gateway(f);
+  await heldClick(f, g, first, 'first-click');
+  await heldClick(f, g, second, 'second-click');
+
+  f.state.markThreadBoundary('5553', 'ready');
+  f.state.markThreadBoundary('5554', 'ready');
+  const release = holdDecisionRecovery(g);
+  try {
+    await reconcile(g, ['channel', '5553', 'channel-2', '5554']);
+    assert.deepEqual(g.dispatches.map(message => message.id).sort(), ['first-click', 'second-click']);
+    assert.deepEqual(f.state.listDecisionPendingWork(), []);
+  } finally {
+    release();
+  }
+  await g.gateway.decisionRecoveryPromise;
+  assert.equal(g.dispatches.length, 2);
+});
+
+test('D1 a held thread click settles when a decision recovery is already running as the reconciliation starts', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  enroll(f.state, '5553', 'channel', false);
+  const presentation = await present(f, { threadId: '5553' });
+  const g = gateway(f);
+  await heldClick(f, g, presentation, 'busy-click');
+  f.state.markThreadBoundary('5553', 'ready');
+  const release = holdDecisionRecovery(g);
+  const running = g.gateway.startDecisionRecovery(signal(), null);
+  try {
+    await reconcile(g, ['channel', '5553']);
+    assert.deepEqual(g.dispatches.map(message => message.id), ['busy-click']);
+    assert.deepEqual(f.state.listDecisionPendingWork(), []);
+  } finally {
+    release();
+  }
+  await running;
+  assert.equal(g.dispatches.length, 1);
+});
+
+test('D1 a held answer the session keeps refusing until its retries end settles its click', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  enroll(f.state, '5553', 'channel', false);
+  const presentation = await present(f, { threadId: '5553' });
+  const refusal = () => ({ status: 'not_submitted', refusal: { status: 409, limit: 2 }, error: new Error('Claude channel rejected event: 409') });
+  const g = gateway(f, { answers: { 'refused-click': [refusal(), refusal()] } });
+  await heldClick(f, g, presentation, 'refused-click');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    f.state.markThreadBoundary('5553', 'ready');
+    await reconcile(g, ['channel', '5553']);
+    assert.equal(f.state.getMessage('refused-click').state, 'accepted');
+    for (let tick = 0; f.state.getMessage('refused-click').state !== 'dispatch_failed'; tick += 1) {
+      assert.ok(tick < 400, 'the retry timer never ended the answer');
+      t.mock.timers.tick(250);
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    await g.gateway.consumer.waitForNativeWork();
+  } finally {
+    t.mock.timers.reset();
+  }
+  assert.equal(g.dispatches.length, 2);
+  assert.deepEqual([f.state.getDecisionClick('refused-click').state, f.state.getDecisionClick('refused-click').nativeReturn.outcome],
+    ['terminal', 'rejected']);
+  assert.deepEqual(f.state.listDecisionPendingWork(), []);
+});
+
+// The session writes its reply while the hand-off call is still out, which moves the answer straight to reply_ready.
+const replyFirst = (f, then) => message => {
+  f.state.recordNativeReply({ provider: 'codex', messageId: message.id, nativeId: message.nativeId, generation: message.generation, text: 'done' });
+  return then;
+};
+
+test('D1 a main channel click whose session replies before the hand-off returns settles', { timeout: 30000 }, async t => {
+  for (const [id, returned] of [['reply-then-submitted', { status: 'submitted' }], ['reply-then-uncertain', { status: 'uncertain', error: new Error('lost') }]]) {
+    const f = fixture(t);
+    const presentation = await present(f);
+    const g = gateway(f, { answers: { [id]: [replyFirst(f, returned)] } });
+    assert.equal((await g.gateway.handleInteraction(click(presentation, id, 0), signal())).accepted, true);
+    assert.ok(['reply_ready', 'replying', 'replied'].includes(f.state.getMessage(id).state), `${id}: ${f.state.getMessage(id).state}`);
+    assert.deepEqual([f.state.getDecisionClick(id).state, f.state.listDecisionPendingWork()], ['terminal', []], id);
+  }
+});
+
+test('D1 a thread click whose session replies before the pass for held messages finishes the hand-off settles', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  enroll(f.state, '5553', 'channel', false);
+  const presentation = await present(f, { threadId: '5553' });
+  const g = gateway(f, { answers: { 'thread-reply-first': [replyFirst(f, { status: 'submitted' })] } });
+  await heldClick(f, g, presentation, 'thread-reply-first');
+  f.state.markThreadBoundary('5553', 'ready');
+  const release = holdDecisionRecovery(g);
+  try {
+    await reconcile(g, ['channel', '5553']);
+    assert.deepEqual(g.dispatches.map(message => message.id), ['thread-reply-first']);
+    assert.deepEqual([f.state.getDecisionClick('thread-reply-first').state, f.state.listDecisionPendingWork()], ['terminal', []]);
+  } finally {
+    release();
+  }
+});
+
+test('D1 an answer that a restart finds acknowledged settles its click at the next decision recovery', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  enroll(f.state, '5553', 'channel', false);
+  const presentation = await present(f, { threadId: '5553' });
+  const before = gateway(f);
+  await heldClick(f, before, presentation, 'acknowledged-at-restart');
+  f.state.markThreadBoundary('5553', 'ready');
+  assert.equal(f.state.claimDispatch('acknowledged-at-restart').claimed, true);
+  f.state.receipt('acknowledged-at-restart', NATIVE_ACK_RECEIPT, { provider: 'codex', nativeId: NATIVE_ID, generation: 1, source: 'native-ack' });
+  await before.gateway.stop();
+  f.gateways.length = 0;
+  f.state.close();
+
+  f.state = new SurfaceState(f.db);
+  f.state.recoverAfterRestart();
+  assert.equal(f.state.getMessage('acknowledged-at-restart').state, 'submitted');
+  const after = gateway(f);
+  await after.gateway.startDecisionRecovery(signal(), null);
+  assert.deepEqual([f.state.getDecisionClick('acknowledged-at-restart').state, f.state.listDecisionPendingWork()], ['terminal', []]);
+  assert.deepEqual(after.dispatches, []);
+});
+
+test('D1 an uncertain answer the operator resolves settles its click at the next decision recovery', { timeout: 30000 }, async t => {
+  for (const [resolution, outcome] of [['submitted', 'submitted'], ['failed', 'rejected']]) {
+    const f = fixture(t);
+    const presentation = await present(f);
+    const id = `resolved-${resolution}`;
+    const g = gateway(f, { answers: { [id]: [{ status: 'uncertain', error: new Error('lost') }] } });
+    assert.equal((await g.gateway.handleInteraction(click(presentation, id, 0), signal())).accepted, true);
+    assert.equal(f.state.getMessage(id).state, 'uncertain');
+    assert.equal(f.state.getDecisionClick(id).state, 'native_return_pending');
+    f.state.reconcileUncertain(id, resolution);
+    await g.gateway.startDecisionRecovery(signal(), null);
+    const settled = f.state.getDecisionClick(id);
+    assert.deepEqual([settled.state, settled.nativeReturn.outcome, f.state.listDecisionPendingWork()], ['terminal', outcome, []], resolution);
+    assert.equal(g.dispatches.length, 1);
+  }
+});
+
+test('D1 a main channel click a reconciliation recovers, whose session replies first, stays settled across a restart', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  const presentation = await present(f);
+  const g = gateway(f, { ready: false, answers: { 'recovered-reply-first': [replyFirst(f, { status: 'submitted' })] } });
+  assert.equal((await g.gateway.handleInteraction(click(presentation, 'recovered-reply-first', 0), signal())).accepted, true);
+  assert.equal(f.state.getMessage('recovered-reply-first'), null);
+  g.gateway.ready = true;
+  g.gateway.transportReady = true;
+  await reconcile(g, ['channel']);
+  await g.gateway.decisionRecoveryPromise;
+  assert.deepEqual([f.state.getDecisionClick('recovered-reply-first').state, f.state.listDecisionPendingWork()], ['terminal', []]);
+  await g.gateway.stop();
+  f.gateways.length = 0;
+  f.state.close();
+
+  f.state = new SurfaceState(f.db);
+  f.state.recoverAfterRestart();
+  const after = gateway(f);
+  await after.gateway.startDecisionRecovery(signal(), null);
+  assert.deepEqual([f.state.getDecisionClick('recovered-reply-first').state, f.state.listDecisionPendingWork()], ['terminal', []]);
+  assert.deepEqual([g.dispatches.length, after.dispatches.length], [1, 0]);
+});
+
+test('D1 a click whose answer is handed over during its button edit is edited after a restart, then settles', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  const presentation = await present(f);
+  let releaseEdit;
+  const before = gateway(f, { editsWaitFor: new Promise(resolve => { releaseEdit = resolve; }) });
+  const clicking = before.gateway.handleInteraction(click(presentation, 'edit-race', 0), signal());
+  // The canonical command runs as a child process, so wait on the row it leads to, up to the test's own limit.
+  const deadline = Date.now() + 20000;
+  while (!f.state.getMessage('edit-race')) {
+    assert.ok(Date.now() < deadline, 'the answer row was never written');
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  const releaseRecovery = holdDecisionRecovery(before);
+  const stopped = path.join(f.dir, 'stopped.sqlite');
+  try {
+    await reconcile(before, ['channel']);
+    assert.deepEqual([before.dispatches.length, before.edits], [1, []]);
+    assert.equal(f.state.getDecisionClick('edit-race').state, 'materialized_projection_pending');
+    assert.deepEqual(f.state.listDecisionPendingWork().map(pending => pending.interactionId), ['edit-race']);
+    // The store as a process stopped at this moment would leave it.
+    f.state.db.exec(`VACUUM INTO '${stopped}'`);
+  } finally {
+    releaseEdit();
+    releaseRecovery();
+  }
+  await clicking;
+  await before.gateway.stop();
+  f.gateways.length = 0;
+  f.state.close();
+
+  f.state = new SurfaceState(stopped);
+  f.state.recoverAfterRestart();
+  const after = gateway(f);
+  await after.gateway.startDecisionRecovery(signal(), null);
+  const settled = f.state.getDecisionClick('edit-race');
+  assert.deepEqual([settled.state, settled.projectionOutcome, f.state.listDecisionPendingWork()], ['terminal', 'sent', []]);
+  assert.deepEqual([after.edits.length, before.dispatches.length + after.dispatches.length], [1, 1]);
+});
+
+test('D1 a click accepted while its thread recovers keeps its recorded answer when the thread then drops to a gap', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  enroll(f.state, '5553', 'channel', false);
+  const presentation = await present(f, { threadId: '5553' });
+  const g = gateway(f);
+  await heldClick(f, g, presentation, 'gapped-click', 1);
+  f.state.markThreadBoundary('5553', 'gap', 'history gap');
+  await reconcile(g, ['channel', '5553']);
+  await g.gateway.decisionRecoveryPromise;
+  const answer = f.state.getMessage('gapped-click');
+  assert.deepEqual([answer.state, answer.decisionResult.answer, answer.deliveryChannelId], ['accepted', 'keep-open', '5553']);
+  assert.deepEqual(g.edits.map(edit => [edit.channelId, edit.payload.components]), [['5553', []]]);
+  assert.deepEqual(g.dispatches, []);
+
+  f.state.markThreadBoundary('5553', 'ready');
+  await reconcile(g, ['channel', '5553']);
+  await g.gateway.decisionRecoveryPromise;
+  assert.deepEqual(g.dispatches.map(message => message.id), ['gapped-click']);
+  assert.deepEqual(f.state.listDecisionPendingWork(), []);
+});
+
+test('D2 a click in a locked thread or one with a history gap is refused with a reply only the clicker sees, and nothing is stored', { timeout: 30000 }, async t => {
+  for (const [state, detail, reason, named] of [
+    ['unavailable', 'thread is locked', 'thread-unavailable', /locked or out of reach/],
+    ['gap', 'history gap', 'thread-gap', /gap/]
+  ]) {
+    const f = fixture(t);
+    const presentation = await present(f, { threadId: THREAD });
+    f.state.markThreadBoundary(THREAD, state, detail);
+    const g = gateway(f);
+    const id = `${state}-click`;
+    const refused = await g.gateway.handleInteraction(click(presentation, id, 0), signal());
+    assert.deepEqual([refused.accepted, refused.reason], [false, reason]);
+    assert.deepEqual(g.callbacks.map(reply => [reply.type, reply.data.flags]), [[4, 64]]);
+    assert.match(g.callbacks[0].data.content, named);
+    assert.ok(g.callbacks[0].data.content.includes(`recover --intake-channel-id ${THREAD}`), g.callbacks[0].data.content);
+    assert.ok(g.lines.some(line => line.startsWith(`decision click ${id} `) && line.includes(`refused (${reason})`)), g.lines.join('\n'));
+    assert.deepEqual([f.state.getDecisionClick(id), f.state.getMessage(id), g.edits, g.dispatches], [null, null, [], []]);
+    assert.deepEqual(f.state.listDecisionPendingWork(), []);
+    assert.equal(f.state.hasUnresolved('channel'), false);
+    assert.equal(f.state.unbind('channel'), true);
+  }
+});
+
+test('D2 a thread unavailable only after a network failure takes the click like a recovering thread', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  const presentation = await present(f, { threadId: THREAD });
+  f.state.markThreadBoundary(THREAD, 'unavailable', `${RECOVERY_NETWORK_MARKER_PREFIX}socket hang up`);
+  const g = gateway(f);
+  assert.equal((await g.gateway.handleInteraction(click(presentation, 'outage-click', 0), signal())).accepted, true);
+  assert.deepEqual(g.callbacks, [{ type: 6 }]);
+  assert.equal(f.state.getMessage('outage-click').decisionResult.answer, 'close');
+  assert.deepEqual(g.dispatches, []);
+
+  f.state.markThreadBoundary(THREAD, 'ready');
+  await reconcile(g, ['channel', THREAD]);
+  await g.gateway.decisionRecoveryPromise;
+  assert.deepEqual(g.dispatches.map(message => message.id), ['outage-click']);
+  assert.deepEqual(f.state.listDecisionPendingWork(), []);
+});
+
+test('D3 a request whose buttons were not sent says so when it is presented again', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  enroll(f.state, '5553', 'channel');
+  const attempts = [];
+  f.fetchImpl = async url => {
+    attempts.push(url);
+    return { ok: false, status: 403, body: { async cancel() {} } };
+  };
+  const first = await present(f, { threadId: THREAD });
+  assert.deepEqual([first.presentationOutcome, first.messageId], ['not_sent', null]);
+  // The same thread gets the saved outcome back and nothing is posted again.
+  const again = await present(f, { threadId: THREAD });
+  assert.deepEqual([again.presentationOutcome, again.messageId, attempts.length], ['not_sent', null, 1]);
+  const notSent = `decision request was not presented: its buttons were not sent to thread ${THREAD}, and it cannot be presented again`;
+  await assert.rejects(present(f), { message: notSent });
+  await assert.rejects(present(f, { threadId: '5553' }), { message: notSent });
+
+  f.fetchImpl = async url => {
+    attempts.push(url);
+    throw new Error('connection reset after the request was written');
+  };
+  const unknown = await present(f, { requestId: 'unknown-send', threadId: THREAD });
+  assert.equal(unknown.presentationOutcome, 'unknown');
+  await assert.rejects(present(f, { requestId: 'unknown-send' }),
+    { message: `decision request may already be presented in thread ${THREAD}: whether its buttons were posted is unknown` });
+  assert.equal(attempts.length, 2);
 });
 
 test('B7 a thread click still pending at a restart is recovered at the next start', { timeout: 30000 }, async t => {

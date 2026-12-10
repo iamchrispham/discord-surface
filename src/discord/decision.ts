@@ -3,6 +3,7 @@ import {
   decodeDecisionCustomId,
   parseComponentInteraction,
   sendComponentCallback,
+  sendInteractionCallback,
   type InteractionCallbackResult,
   type InteractionFetch,
   type ParsedComponentInteraction
@@ -29,20 +30,12 @@ import {
   type DecisionPresentation,
   type DecisionTransportOutcome
 } from '../state/decision';
+import { THREAD_STATES } from '../state/thread-enrollment';
 import type { Readiness } from '../topic';
-import { caughtError } from './recovery-fetch';
+import { isRetryableFetchBoundary } from './recovery-fetch';
 
-const { DISPATCH_OUTCOMES, MESSAGE_STATES } = require('../../src/state') as {
-  DISPATCH_OUTCOMES: Readonly<{ NOT_SUBMITTED: string }>;
-  MESSAGE_STATES: Readonly<{
-    ACCEPTED: string;
-    DISPATCHING: string;
-    UNCERTAIN: string;
-    SUBMITTED: string;
-    REPLY_READY: string;
-    REPLYING: string;
-    REPLIED: string;
-  }>;
+const { MESSAGE_STATES } = require('../../src/state') as {
+  MESSAGE_STATES: Readonly<{ ACCEPTED: string }>;
 };
 
 export interface DecisionMessage {
@@ -59,7 +52,11 @@ export interface DecisionMessage {
 
 export interface DecisionConsumerState {
   getBinding(channelId: string): DecisionBinding | null;
-  getMessageRoute(channelId: string): { binding: DecisionBinding } | null;
+  getMessageRoute(channelId: string): {
+    binding: DecisionBinding;
+    ready?: boolean;
+    enrollment?: { state: string; detail?: string | null } | null;
+  } | null;
   getDecisionPresentation(presentationId: string): DecisionPresentation | null;
   admitDecisionClickAndBeginCallback(input: {
     interactionId: string;
@@ -86,9 +83,9 @@ export interface DecisionConsumerState {
     click: DecisionClick | null;
   };
   recordDecisionProjectionOutcome(interactionId: string, outcome: DecisionTransportOutcome): unknown;
-  recordDecisionNativeReturnOutcome(interactionId: string, outcome: typeof DECISION_NATIVE_OUTCOMES[keyof typeof DECISION_NATIVE_OUTCOMES]): unknown;
   getMessage(messageId: string): DecisionMessage | null;
   listDecisionPendingWork(): DecisionClick[];
+  settleDecisionAnswer?(interactionId: string): unknown;
 }
 
 export interface DecisionProjectionInput {
@@ -149,6 +146,20 @@ interface CanonicalRead {
 const DECISION_ANSWER_LIMIT = 10000;
 const DECISION_REFERENCE_LIMIT = 512;
 
+// Thread states that refuse plain messages at intake refuse clicks too, except an outage the thread recovers from by itself.
+function threadClickRefusal(enrollment: { state: string; detail?: string | null } | null | undefined): DecisionReason | null {
+  if (!enrollment || isRetryableFetchBoundary(enrollment.state, enrollment.detail)) return null;
+  if (enrollment.state === THREAD_STATES.GAP) return DECISION_REASONS.THREAD_GAP;
+  return enrollment.state === THREAD_STATES.UNAVAILABLE ? DECISION_REASONS.THREAD_UNAVAILABLE : null;
+}
+
+function threadRefusalReply(reason: DecisionReason, threadId: string): string {
+  const recover = `\`recover --intake-channel-id ${threadId}\``;
+  return reason === DECISION_REASONS.THREAD_GAP
+    ? `Not recorded: this thread's history has a gap. Recover it with ${recover}, then click again.`
+    : `Not recorded: this thread is locked or out of reach. Unlock it or restore access, recover it with ${recover}, then click again.`;
+}
+
 function record(value: unknown): CanonicalPayload | null {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
     ? value as CanonicalPayload
@@ -198,17 +209,6 @@ function canonicalWinner(payload: CanonicalPayload): CanonicalWinner | null {
   return { source: winner.source, materialized: winner.materialized };
 }
 
-function nativeOutcomeFor(message: DecisionMessage | null, dispatchResult: unknown): typeof DECISION_NATIVE_OUTCOMES[keyof typeof DECISION_NATIVE_OUTCOMES] | null {
-  if (!message) return null;
-  if ([MESSAGE_STATES.SUBMITTED, MESSAGE_STATES.REPLY_READY, MESSAGE_STATES.REPLYING, MESSAGE_STATES.REPLIED].includes(message.state)) {
-    return DECISION_NATIVE_OUTCOMES.SUBMITTED;
-  }
-  const result = record(dispatchResult);
-  if (result?.status === DISPATCH_OUTCOMES.NOT_SUBMITTED || message.state === MESSAGE_STATES.ACCEPTED) return DECISION_NATIVE_OUTCOMES.NOT_SUBMITTED;
-  if (message.state === MESSAGE_STATES.UNCERTAIN || message.state === MESSAGE_STATES.DISPATCHING) return DECISION_NATIVE_OUTCOMES.IN_FLIGHT;
-  return null;
-}
-
 function safeMessage(state: DecisionConsumerState, messageId: string): DecisionMessage | null {
   try { return state.getMessage(messageId); } catch { return null; }
 }
@@ -244,7 +244,7 @@ function timingLine(interactionId: string, timing: DecisionClickTiming, callback
   const offset = (mark: number | null) => mark === null ? '-' : `+${mark - origin}ms`;
   const clicked = timing.clickAt === null ? 'at an unknown time (offsets from handler start)' : new Date(timing.clickAt).toISOString();
   const outcome = callback
-    ? [callback.outcome, callback.statusCode, callback.reason && `(${callback.reason})`].filter(Boolean).join(' ')
+    ? [callback.outcome, callback.statusCode, callback.reason && `(${callback.reason})`, refusal && `refused (${refusal})`].filter(Boolean).join(' ')
     : `not attempted${refusal ? ` (${refusal})` : ''}`;
   return `decision click ${interactionId} clicked ${clicked}: handler ${offset(timing.handlerAt)}, ` +
     `admission ${offset(timing.admittedAt)}, callback ${offset(timing.callbackAt)} ${outcome}`;
@@ -266,9 +266,10 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
     try { options.logger?.(timingLine(interactionId, timing, callback, refusal)); } catch {}
   }
 
-  function refused(parsed: ParsedComponentInteraction, timing: DecisionClickTiming, result: DecisionConsumerResult): DecisionConsumerResult {
-    logTiming(parsed.id, timing, undefined, result.reason);
-    return { ...result, timing };
+  function refused(parsed: ParsedComponentInteraction, timing: DecisionClickTiming, result: DecisionConsumerResult,
+    callback?: InteractionCallbackResult): DecisionConsumerResult {
+    logTiming(parsed.id, timing, callback, result.reason);
+    return { ...result, ...(callback ? { callback } : {}), timing };
   }
 
   async function routeFor(presentation: DecisionPresentation, signal?: AbortSignal): Promise<CanonicalRoute | null> {
@@ -351,15 +352,8 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
     if (!message || !options.processAccepted || click.nativeReturn?.outcome === DECISION_NATIVE_OUTCOMES.SUBMITTED ||
       click.nativeReturn?.outcome === DECISION_NATIVE_OUTCOMES.NOT_SUBMITTED ||
       click.nativeReturn?.outcome === DECISION_NATIVE_OUTCOMES.REJECTED) return message;
-    const result = await options.processAccepted(message, signal, { continueUntilFinal: false, awaitDispatchOutcome: true });
-    const refreshed = safeMessage(state, click.interactionId);
-    const outcome = nativeOutcomeFor(refreshed, result);
-    if (outcome) {
-      try { state.recordDecisionNativeReturnOutcome(click.interactionId, outcome); } catch (error) {
-        if (!/native-outcome-conflict/.test(caughtError(error).message)) throw error;
-      }
-    }
-    return result;
+    // The message transitions that end the hand-off write the click's outcome, whichever pass delivered the answer.
+    return options.processAccepted(message, signal, { continueUntilFinal: false, awaitDispatchOutcome: true });
   }
 
   async function continueClick(click: DecisionClick, signal?: AbortSignal): Promise<DecisionConsumerResult> {
@@ -374,6 +368,10 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
     }
     await project(current, presentation, signal);
     current = state.getDecisionClick(click.interactionId) || current;
+    // The answer is recorded and shown first, and only its hand-off waits for the click's own thread to be ready.
+    if (state.getMessageRoute(current.channelId)?.ready === false) {
+      return { handled: true, accepted: true, click: current, canonical: current.canonical, message: safeMessage(state, click.interactionId) };
+    }
     const nativeResult = await native(current, signal);
     return { handled: true, accepted: true, click: state.getDecisionClick(click.interactionId) || current, canonical: current.canonical, message: safeMessage(state, click.interactionId), native: nativeResult };
   }
@@ -384,9 +382,17 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
     if (!decoded) return refused(parsed, timing, invalidResult(DECISION_REASONS.INVALID_DECISION_INTERACTION));
     const presentation = state.getDecisionPresentation(decoded.presentationId);
     if (!presentation) return refused(parsed, timing, invalidResult(DECISION_REASONS.UNKNOWN_PRESENTATION));
-    const binding = bindingInput(state.getMessageRoute(parsed.channelId)?.binding ?? null);
+    const route = state.getMessageRoute(parsed.channelId);
+    const binding = bindingInput(route?.binding ?? null);
     const selectedKey = presentation.keys[decoded.selectedIndex];
     if (!binding || !selectedKey) return refused(parsed, timing, invalidResult(DECISION_REASONS.PRESENTATION_IDENTITY_MISMATCH));
+    const threadRefusal = threadClickRefusal(route?.enrollment);
+    if (threadRefusal) {
+      const reply = await sendInteractionCallback(parsed, { signal, fetchImpl: interactionFetch, ephemeral: true,
+        content: threadRefusalReply(threadRefusal, parsed.channelId), timeoutMs: callbackTimeoutMs });
+      timing.callbackAt = now();
+      return refused(parsed, timing, invalidResult(threadRefusal), reply);
+    }
     const admission = state.admitDecisionClickAndBeginCallback({
       interactionId: parsed.id,
       presentationId: presentation.presentationId,
@@ -444,7 +450,12 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
         continue;
       }
       const stored = safeMessage(state, pendingClick.interactionId);
-      if (stored?.decisionResult && pendingClick.projectionOutcome) continue;
+      // An answer still accepted was never handed to the session, so recovery hands it over. Past that, message custody owns it,
+      // and a hand-off that ended outside the dispatch transitions (a restart, an operator's resolution) settles its click here.
+      if (stored?.decisionResult && stored.state !== MESSAGE_STATES.ACCEPTED) {
+        state.settleDecisionAnswer?.(pendingClick.interactionId);
+        if (pendingClick.projectionOutcome) continue;
+      }
       try {
         const result = await continueClick(pendingClick, signal);
         if (result.click && state.listDecisionPendingWork().some(click => click.interactionId === pendingClick.interactionId)) {

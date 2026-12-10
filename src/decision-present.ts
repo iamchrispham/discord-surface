@@ -198,6 +198,15 @@ function threadRefusal(state: ProducerState, binding: DecisionBinding, threadId:
   return enrollment.active ? null : `decision thread ${threadId} is no longer connected`;
 }
 
+// A presentation keeps the outcome of its one send, so buttons that were never posted cannot be presented again.
+function presentedElsewhere(outcome: DecisionTransportOutcome | null, where: string): string {
+  if (outcome === DECISION_TRANSPORT_OUTCOMES.SENT) return `decision request was already presented in ${where}`;
+  if (outcome === null || outcome === DECISION_TRANSPORT_OUTCOMES.UNKNOWN) {
+    return `decision request may already be presented in ${where}: whether its buttons were posted is unknown`;
+  }
+  return `decision request was not presented: its buttons were not sent to ${where}, and it cannot be presented again`;
+}
+
 function refusalReason(result: CanonicalOperationResult): string {
   const refusal = result.payload?.error;
   if (typeof refusal === 'string' && refusal.trim()) return refusal;
@@ -232,7 +241,7 @@ export async function presentDecision({ state, request: raw, token, canonical = 
   const previous = state.findDecisionPresentation(request);
   if (previous && previous.channelId !== channelId) {
     const where = previous.channelId === binding.channelId ? 'the bound channel' : `thread ${previous.channelId}`;
-    throw new DecisionError(`decision request was already presented in ${where}`);
+    throw new DecisionError(presentedElsewhere(previous.presentationOutcome, where));
   }
   if (previous === null) assertMentionFits(mention, registeredContent(request));
   // An answer from a thread is stored in a shape only listeners that name the capability can read. A saved

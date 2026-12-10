@@ -324,7 +324,8 @@ const messageIntakeHandlers = createMessageIntakeHandlers({
   compareDiscordIds, watcherNoticeHandlers, townHallJournalHandlers, BindingError, MESSAGE_STATES, now
 });
 
-const messageDispatchHandlers = createMessageDispatchHandlers({ BindingError, StaleGenerationError, AuthorizationError, MESSAGE_STATES, READINESS, NATIVE_ACK_RECEIPT, DISPATCH_CLAIM_RECEIPT, LISTENER_REFUSAL_PREFIX, parseJson, safeDetail, now, legacyAgentRequestRoute });
+const messageDispatchHandlers = createMessageDispatchHandlers({ BindingError, StaleGenerationError, AuthorizationError, MESSAGE_STATES, READINESS, NATIVE_ACK_RECEIPT, DISPATCH_CLAIM_RECEIPT, LISTENER_REFUSAL_PREFIX, parseJson, safeDetail, now, legacyAgentRequestRoute,
+  recordAnswerHandOff: (state, interactionId, delivered) => decisionHandlers.recordAnswerHandOff(state, interactionId, delivered) });
 
 const transportReceiptHandlers = createTransportReceiptHandlers({
   assertText, BindingError, MESSAGE_STATES, INTERACTION_TRANSPORT, READINESS, bindingMatchesExpected,
@@ -1171,6 +1172,8 @@ class SurfaceState {
   markNotSubmitted(messageId, error) { return messageDispatchHandlers.markNotSubmitted.apply(this, arguments); }
 
   markDispatchFailed(messageId, error) { return messageDispatchHandlers.markDispatchFailed.apply(this, arguments); }
+
+  settleDecisionAnswer(messageId) { return messageDispatchHandlers.settleAnswerFromState.apply(this, arguments); }
 
   countListenerRefusals(messageId, status) { return messageDispatchHandlers.countListenerRefusals.apply(this, arguments); }
 

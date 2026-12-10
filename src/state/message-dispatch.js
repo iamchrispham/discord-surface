@@ -1,7 +1,18 @@
 function createMessageDispatchHandlers({
   BindingError, StaleGenerationError, AuthorizationError, MESSAGE_STATES, READINESS,
-  NATIVE_ACK_RECEIPT, DISPATCH_CLAIM_RECEIPT, LISTENER_REFUSAL_PREFIX, parseJson, safeDetail, now, legacyAgentRequestRoute
+  NATIVE_ACK_RECEIPT, DISPATCH_CLAIM_RECEIPT, LISTENER_REFUSAL_PREFIX, parseJson, safeDetail, now, legacyAgentRequestRoute,
+  recordAnswerHandOff
 }) {
+  // A reply state means the session took the answer. reply_failed does not: a deleted thread writes it for an answer never handed over.
+  const HANDED_OVER = [MESSAGE_STATES.SUBMITTED, MESSAGE_STATES.REPLY_READY, MESSAGE_STATES.REPLYING, MESSAGE_STATES.REPLIED];
+
+  // Every pass hands a button answer to the session through these transitions, so its click settles here, in the same transaction.
+  function settleAnswerHandOff(state, message, reached) {
+    if (!message?.decisionResult) return;
+    if (HANDED_OVER.includes(reached)) recordAnswerHandOff(state, message.id, true);
+    else if (reached === MESSAGE_STATES.DISPATCH_FAILED) recordAnswerHandOff(state, message.id, false);
+  }
+
   return {
     currentMessageBinding(message) {
     const config = this.requireConfig();
@@ -119,15 +130,20 @@ function createMessageDispatchHandlers({
       const serializedCursor = cursor === null || cursor === undefined ? null : safeDetail(cursor);
       const submittedMarker = marker === undefined ? null : marker;
       if (message.state === MESSAGE_STATES.SUBMITTED) {
+        settleAnswerHandOff(this, message, MESSAGE_STATES.SUBMITTED);
         if (serializedCursor === null && submittedMarker === null) return message;
         this.db.prepare('UPDATE messages SET observer_cursor=COALESCE(observer_cursor, ?), observer_marker=COALESCE(observer_marker, ?), updated_at=? WHERE discord_id=? AND state=?')
           .run(serializedCursor, submittedMarker, now(), messageId, MESSAGE_STATES.SUBMITTED);
         return this.getMessage(messageId);
       }
-      if (message.state !== MESSAGE_STATES.DISPATCHING) return message;
+      if (message.state !== MESSAGE_STATES.DISPATCHING) {
+        settleAnswerHandOff(this, message, message.state);
+        return message;
+      }
       this.db.prepare('UPDATE messages SET state=?, observer_cursor=?, observer_marker=?, error=NULL, updated_at=? WHERE discord_id=? AND state=?')
         .run(MESSAGE_STATES.SUBMITTED, serializedCursor, submittedMarker, now(), messageId, MESSAGE_STATES.DISPATCHING);
       this.receipt(messageId, 'submitted', { marker: marker || undefined });
+      settleAnswerHandOff(this, message, MESSAGE_STATES.SUBMITTED);
       return this.getMessage(messageId);
     });
   },
@@ -165,6 +181,14 @@ function createMessageDispatchHandlers({
     return this.transition(messageId, MESSAGE_STATES.DISPATCHING, MESSAGE_STATES.DISPATCH_FAILED, 'dispatch-failed', error);
   },
 
+  // The same rule read from the answer's current state, for a hand-off that ended outside these transitions.
+  settleAnswerFromState(messageId) {
+    return this.transaction(() => {
+      const message = this.getMessage(messageId);
+      settleAnswerHandOff(this, message, message?.state);
+    });
+  },
+
   // Counts 409s, or else the other 4xx, whose claim was made under the message's current binding generation.
   countListenerRefusals(messageId, status) {
     return Number(this.db.prepare(`SELECT COUNT(*) AS count FROM receipts r
@@ -180,7 +204,10 @@ function createMessageDispatchHandlers({
     return this.transaction(() => {
       const message = this.getMessage(messageId);
       if (!message) throw new BindingError('message is unknown');
-      if (message.state !== expected) return message;
+      if (message.state !== expected) {
+        settleAnswerHandOff(this, message, message.state);
+        return message;
+      }
       let transitionNext = next;
       let transitionKind = kind;
       if (transitionNext === MESSAGE_STATES.ACCEPTED && this.hasCourierForwardClaim(messageId)) {
@@ -197,12 +224,14 @@ function createMessageDispatchHandlers({
         this.db.prepare('UPDATE messages SET state=?, error=NULL, updated_at=? WHERE discord_id=? AND state=?')
           .run(MESSAGE_STATES.SUBMITTED, now(), messageId, expected);
         this.receipt(messageId, 'dispatch-already-acknowledged', { generation: message.generation });
+        settleAnswerHandOff(this, message, MESSAGE_STATES.SUBMITTED);
         return this.getMessage(messageId);
       }
       const errorText = error ? require('../discord/recovery-fetch').caughtText(error) : null;
       this.db.prepare('UPDATE messages SET state=?, error=?, updated_at=? WHERE discord_id=? AND state=?')
         .run(transitionNext, errorText?.slice(0, 1000) ?? null, now(), messageId, expected);
       this.receipt(messageId, transitionKind, { error: errorText?.slice(0, 200) });
+      settleAnswerHandOff(this, message, transitionNext);
       if (transitionNext === MESSAGE_STATES.ACCEPTED) this.retireStoppedCourierAttempt(messageId);
       return this.getMessage(messageId);
     });

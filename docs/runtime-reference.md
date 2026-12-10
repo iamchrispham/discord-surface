@@ -1484,6 +1484,33 @@ the error says to point the session's channel configuration at the current relea
 the session, as described under
 [A listener older than the Gateway](#a-listener-older-than-the-gateway).
 
+A click in an enrolled thread follows the thread's state. In a thread that is still recovering, or
+one marked unavailable by a network, DNS, HTTP 503 or deadline failure whose record carries the
+retryable marker, the click is accepted. A thread marked unavailable with older failure text that
+carries no such marker is still refused, even while its recovery retries it, until issue #653 is
+resolved. An accepted click's answer is settled with the canonical CLI and shown on the
+question at once, and only its hand-off to the session waits. Until then the click stays pending
+and the answer holds the parent channel like any other message held in that thread. Once the
+thread is ready the answer is delivered once, by the decision recovery that runs with the
+reconciliation or by the pass that delivers held messages, and that hand-off settles the click.
+When the answer reaches the session another way, such as an acknowledgment found at a restart or
+an operator's `recover --resolution submitted`, the click settles at the next decision recovery
+pass. An answer the session keeps refusing until its retries end, or one the operator resolves as
+failed, settles the click as not delivered: the answer stays on record and is not sent again. A
+click is done only when both its hand-off and its button edit are recorded, so a click whose
+answer was handed over before the edit finished stays listed until recovery redoes the edit. An
+answer the operator marks not executed, or one left in a thread deleted before its hand-off, still
+leaves its click listed as owed (issue #653). A click in a thread with a history gap, or one that
+is locked or out of reach,
+is refused and nothing is recorded. Only the person who clicked sees a reply that names the
+reason and the `recover --intake-channel-id THREAD_ID` command that clears it, and they click
+again once the thread is recovered. A thread that turns gapped or unreachable after a click keeps
+the recorded answer and hands it over once the thread is recovered.
+
+A refused second presentation says whether the earlier buttons were posted. A request whose
+buttons were not sent cannot be presented again under the same request ID, because its
+presentation keeps the outcome of its one send.
+
 The request must be a regular JSON file of at most 64 KiB. The complete canonical menu,
 including any research option added by its owner, must fit one Discord message and no more than
 25 buttons. Answer keys and consequences are not truncated. Question identity and question

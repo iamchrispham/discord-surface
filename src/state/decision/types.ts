@@ -69,6 +69,8 @@ export const DECISION_REASONS = {
   HANDOFF_INTAKE_PAUSED: 'handoff-intake-paused',
   UNKNOWN_BINDING: 'unknown-binding',
   BINDING_NOT_READY: 'binding-not-ready',
+  THREAD_GAP: 'thread-gap',
+  THREAD_UNAVAILABLE: 'thread-unavailable',
   DUPLICATE_INTERACTION_CONFLICT: 'duplicate-interaction-conflict',
   UNKNOWN_INTERACTION: 'unknown-interaction',
   UNKNOWN_PRESENTATION: 'unknown-presentation',
@@ -335,6 +337,7 @@ export interface DecisionHandlers {
   recordProjectionOutcome(state: DecisionStateStore, interactionId: string, outcome: DecisionTransportOutcome): DecisionTransitionResult;
   queueNativeReturn(state: DecisionStateStore, interactionId: string): DecisionTransitionResult;
   recordNativeReturnOutcome(state: DecisionStateStore, interactionId: string, outcome: DecisionNativeOutcome): DecisionTransitionResult;
+  recordAnswerHandOff(state: DecisionStateStore, interactionId: string, delivered: boolean): void;
   pendingWork(state: DecisionStateStore): DecisionClick[];
 }
 

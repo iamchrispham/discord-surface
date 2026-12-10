@@ -5,7 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { encodeAgentMessage, KINDS } = require('../src/agent-message');
 const { claudeEvent, codexPrompt } = require('../src/native');
-const { DECISION_REASONS: DOMAIN_DECISION_REASONS } = require('../src/state/decision');
+const { DECISION_JOURNAL, DECISION_REASONS: DOMAIN_DECISION_REASONS } = require('../src/state/decision');
 const {
   DECISION_NATIVE_OUTCOMES,
   DECISION_RECEIPT_KINDS,
@@ -21,6 +21,67 @@ const { raisedInTransaction } = require('./helpers/transaction-stage.cjs');
 const { NATIVE_ID, fixture, closeFixture, presentation, click, decisionInteraction, decisionJson, presented, materializedWinner, canonicalRoute } = require('./decision-state-fixture');
 const UNBIND_UNRESOLVED = error => error instanceof UnresolvedWorkError && /cannot unbind while work is unresolved/.test(error.message) &&
   !raisedInTransaction(error);
+
+// A click is done only once its hand-off has ended and its button edit is recorded, whatever order the three receipts arrive in.
+// Keys name the receipts in the order they are written after the answer is imported, and every order must have a row here.
+const HAND_OFF_ORDERS = {
+  'projection': [DECISION_STATES.TERMINAL, false],
+  'return': [DECISION_STATES.NATIVE_RETURN_PENDING, true],
+  'outcome': [DECISION_STATES.MATERIALIZED_PROJECTION_PENDING, true],
+  'projection,return': [DECISION_STATES.NATIVE_RETURN_PENDING, true],
+  'projection,outcome': [DECISION_STATES.TERMINAL, false],
+  'return,projection': [DECISION_STATES.NATIVE_RETURN_PENDING, true],
+  'return,outcome': [DECISION_STATES.MATERIALIZED_PROJECTION_PENDING, true],
+  'outcome,projection': [DECISION_STATES.TERMINAL, false],
+  'outcome,return': [DECISION_STATES.NATIVE_RETURN_PENDING, true],
+  'projection,return,outcome': [DECISION_STATES.TERMINAL, false],
+  'projection,outcome,return': [DECISION_STATES.NATIVE_RETURN_PENDING, true],
+  'return,projection,outcome': [DECISION_STATES.TERMINAL, false],
+  'return,outcome,projection': [DECISION_STATES.TERMINAL, false],
+  'outcome,projection,return': [DECISION_STATES.NATIVE_RETURN_PENDING, true],
+  'outcome,return,projection': [DECISION_STATES.NATIVE_RETURN_PENDING, true]
+};
+
+function arrangements(items) {
+  if (!items.length) return [[]];
+  return items.flatMap((item, index) => [[item], ...arrangements(items.filter((_, other) => other !== index)).filter(rest => rest.length)
+    .map(rest => [item, ...rest])]);
+}
+
+test('a click is done only when its hand-off outcome and its button edit are both recorded, in every order', () => {
+  const orders = arrangements(['projection', 'return', 'outcome']).map(order => order.join(','));
+  assert.deepEqual([...new Set(orders)].sort(), Object.keys(HAND_OFF_ORDERS).sort());
+  for (const outcome of [DECISION_NATIVE_OUTCOMES.SUBMITTED, DECISION_NATIVE_OUTCOMES.REJECTED]) {
+    for (const order of new Set(orders)) {
+      const fixtureState = fixture();
+      try {
+        const { state } = fixtureState;
+        presented(state);
+        assert.equal(state.admitDecisionClick(click(state)).accepted, true);
+        const winner = materializedWinner();
+        const binding = state.getBinding('channel');
+        const write = (kind, detail) => state.receipt(null, kind, { journal: DECISION_JOURNAL, interactionId: 'interaction-1', ...detail });
+        write(DECISION_RECEIPT_KINDS.CANONICAL_IMPORT, winner);
+        const receipts = {
+          projection: () => write(DECISION_RECEIPT_KINDS.PROJECTION_OUTCOME, { outcome: DECISION_TRANSPORT_OUTCOMES.SENT }),
+          return: () => write(DECISION_RECEIPT_KINDS.NATIVE_RETURN, {
+            qid: winner.qid, questionGeneration: winner.questionGeneration, target: winner.target, canonicalReference: winner.reference,
+            provider: binding.provider, nativeId: binding.nativeId, generation: binding.generation, channelId: binding.channelId,
+            guildId: binding.guildId, workspace: binding.workspace
+          }),
+          outcome: () => write(DECISION_RECEIPT_KINDS.NATIVE_OUTCOME, { outcome })
+        };
+        for (const step of order.split(',')) receipts[step]();
+        const [expectedState, listed] = HAND_OFF_ORDERS[order];
+        const current = state.getDecisionClick('interaction-1');
+        assert.deepEqual([current.state, state.listDecisionPendingWork().some(pending => pending.interactionId === 'interaction-1')],
+          [expectedState, listed], `${order} with ${outcome}`);
+      } finally {
+        closeFixture(fixtureState);
+      }
+    }
+  }
+});
 
 test('native return advances from in-flight to submitted across reopen', () => {
   const fixtureState = fixture();
