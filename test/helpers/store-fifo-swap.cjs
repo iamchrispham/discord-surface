@@ -1,15 +1,16 @@
 'use strict';
 const fs = require('node:fs');
 const { execFileSync, spawn } = require('node:child_process');
+const { Worker, isMainThread } = require('node:worker_threads');
 
 const SWAP_ENV = 'DISCORD_SURFACE_TEST_FIFO_SWAP';
 const target = process.env[SWAP_ENV];
 
 // Preloaded into a process whose environment names a store, this turns that store into a FIFO
 // just before the process first opens it with SQLite, so every check on the path has already run.
-if (target) {
+// Workers run the preload too, so only the main thread acts, or each worker would start another.
+if (target && isMainThread) {
   const sqlite = require('node:sqlite');
-  const { Worker } = require('node:worker_threads');
   // A blocked open stops this thread's timers, so the exit deadline runs on a thread of its own.
   new Worker(`setTimeout(() => process.kill(${process.pid}, 'SIGKILL'), 25000);`, { eval: true }).unref();
   const { DatabaseSync } = sqlite;
