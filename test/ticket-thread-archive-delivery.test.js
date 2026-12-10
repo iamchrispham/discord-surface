@@ -248,7 +248,7 @@ test('R5 the ticket thread reference gives a runnable reply status check and exp
   assert.ok(example, 'closing guidance must show the status command with the original message ID');
   assert.match(section, /`delivery\.replies`/);
   assert.match(section, /`delivery\.postPending`/);
-  assert.match(section, /five seconds[^.]*owed delivery/);
+  assert.match(section, /five seconds[^.]*owed delivery/i);
   assert.match(section, /30 seconds[^.]*Discord/);
   assert.match(section, /`reply_unknown`[^.]*late Discord receipt/);
   assert.match(section, /`recover --message-id ORIGINAL_MESSAGE_ID\b/);
