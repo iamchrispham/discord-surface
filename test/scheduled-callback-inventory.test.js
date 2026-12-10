@@ -21,6 +21,7 @@ const UNGUARDED = {
   'src/claude/socket-ownership.ts': [1, 'socket probe deadline only rejects'],
   'src/claude/socket-ownership/bound-identity.ts': [1, 'qualification deadline only rejects'],
   'src/cli/runtime-custody.js': [1, 'lock wait only resolves'],
+  'src/cli/ticket-thread-archive.js': [2, 'the abortable delay only settles the promise awaited by the archive command'],
   'src/discord-interaction.ts': [1, 'callback deadline only aborts and rejects'],
   'src/discord/board-refresh.ts': [1, 'request deadline only aborts and rejects'],
   'src/discord/channel-provisioning.js': [1, 'topic migration deadline only aborts and rejects'],
