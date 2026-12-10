@@ -1,5 +1,5 @@
-import { writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { linkSync, mkdtempDisposableSync, realpathSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { readRegularFile } from '../direct-post-file';
 import { renderTable } from './render';
 
@@ -16,8 +16,21 @@ function readInput(inputFile: string): unknown {
 }
 
 export function writeTableImage(inputFile: string, outputFile: string) {
-  const output = resolve(outputFile);
   const { bytes, ...details } = renderTable(readInput(inputFile));
-  writeFileSync(output, bytes, { flag: 'wx', mode: 0o600 });
+  const name = basename(outputFile);
+  if (outputFile.endsWith('/') || !name || name === '.' || name === '..') {
+    throw new Error('output file must name a file without a trailing slash');
+  }
+  // Native realpath follows symlinks before interpreting ".." in the parent.
+  const directory = realpathSync.native(dirname(outputFile));
+  const output = join(directory, name);
+  const staging = mkdtempDisposableSync(join(directory, '.table-image-'));
+  try {
+    const temporary = join(staging.path, 'image.png');
+    writeFileSync(temporary, bytes, { flag: 'wx', mode: 0o600 });
+    linkSync(temporary, output);
+  } finally {
+    staging.remove();
+  }
   return { outputFile: output, bytes: bytes.length, ...details };
 }

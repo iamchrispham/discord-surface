@@ -33,10 +33,14 @@ function fixture(t) {
 }
 
 function run(...args) {
-  const child = spawnSync(process.execPath, ['--permission', '--allow-fs-read=*', '--allow-fs-write=*', cli, ...args],
+  const child = spawnSync(process.execPath, cliArguments(...args),
     { encoding: 'utf8', timeout: 8000 });
   assert.ifError(child.error);
   return child;
+}
+
+function cliArguments(...args) {
+  return ['--permission', '--allow-fs-read=*', '--allow-fs-write=*', cli, ...args];
 }
 
 function image(result, file) {
@@ -66,7 +70,7 @@ test('the published command has help and writes a titled, aligned PNG to the nam
   const withTitle = image(f.render({ title: 'Sprint', header: ['Item', 'State'], rows: [['One', 'Ready'], ['Two', 'Open']] }), f.output);
   const next = f.output + '.untitled.png';
   const untitled = image(f.render({ header: ['Item', 'State'], rows: [['One', 'Ready'], ['Two', 'Open']] }, next), next);
-  assert.equal(withTitle.result.outputFile, f.output);
+  assert.equal(withTitle.result.outputFile, fs.realpathSync.native(f.output));
   assert.equal(withTitle.width, untitled.width);
   assert.ok(withTitle.height > untitled.height, 'the title adds a distinct row');
   assert.equal(untitled.pixel(0, 0), untitled.pixel(0, untitled.height - 1));
@@ -74,6 +78,82 @@ test('the published command has help and writes a titled, aligned PNG to the nam
     .map((color, x, row) => color !== row[x - 1] ? x : -1).filter(x => x >= 0);
   assert.deepEqual(darkColumns(13), darkColumns(43), 'column dividers align through the header and body');
   assert.equal(withTitle.result.unsupportedCharacters, 0);
+});
+
+test('a partial PNG write leaves no output or staging and permits a retry', t => {
+  const f = fixture(t);
+  const directory = path.dirname(f.output);
+  const sample = path.join(root, 'docs/examples/table-image-664.json');
+  const args = ['table-image', '--input-file', sample, '--output-file', f.output];
+  const limited = spawnSync('/bin/sh', ['-c', 'trap "" XFSZ; ulimit -f 1 && exec "$@"',
+    'table-image-file-limit', process.execPath, ...cliArguments(...args)], { encoding: 'utf8', timeout: 8000 });
+  assert.ifError(limited.error);
+  assert.equal(limited.status, 1, limited.stderr);
+  assert.match(limited.stderr, /EFBIG/);
+  assert.equal(fs.existsSync(f.output), false, 'a partial PNG reached the output path');
+  assert.deepEqual(fs.readdirSync(directory), [], 'the failed render left staging behind');
+  const retried = image(run(...args), f.output);
+  assert.ok(retried.bytes.length > 1024, 'the complete PNG exceeds the limit used above');
+  assert.equal(retried.result.bytes, retried.bytes.length);
+  assert.deepEqual(fs.readdirSync(directory), ['table.png']);
+});
+
+test('output parent traversal follows the OS through a symlink', t => {
+  const f = fixture(t);
+  const directory = path.dirname(f.output);
+  const target = path.join(directory, 'other', 'child');
+  fs.mkdirSync(target, { recursive: true });
+  fs.symlinkSync(target, path.join(directory, 'linked-folder'));
+  const supplied = `${directory}/linked-folder/../table.png`;
+  const result = f.render({ header: ['Item'], rows: [] }, supplied);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(fs.existsSync(supplied), true, 'the OS-resolved output is missing');
+  assert.equal(fs.existsSync(f.output), false, 'the lexical parent received the PNG');
+  const returned = JSON.parse(result.stdout).outputFile;
+  assert.ok(path.isAbsolute(returned));
+  assert.equal(fs.realpathSync.native(returned), fs.realpathSync.native(supplied));
+  image(result, returned);
+});
+
+test('an output path ending in a slash is refused', t => {
+  const f = fixture(t);
+  const result = f.render({ header: ['Item'], rows: [] }, `${f.output}/`);
+  assert.equal(result.status, 1, result.stderr);
+  assert.equal(fs.existsSync(f.output), false);
+  assert.deepEqual(fs.readdirSync(path.dirname(f.output)), ['table.json']);
+});
+
+test('the wider-table guidance runs from a prefix install without its bin on PATH', async t => {
+  const f = fixture(t);
+  const cwd = path.dirname(f.input);
+  const installed = path.join(cwd, "local prefix's tools", 'node_modules', 'discord-surface');
+  for (const directory of ['src', 'dist']) {
+    fs.cpSync(path.join(root, directory), path.join(installed, directory), { recursive: true });
+  }
+  fs.symlinkSync(path.join(root, 'node_modules'), path.join(installed, 'node_modules'));
+  const installedMcp = require(path.join(installed, 'src', 'claude-channel.js'));
+  const server = installedMcp.createDefaultMcp({ nativeId: 'fixture', state: {} });
+  const caller = new Client({ name: 'installed-table-fixture', version: '1.0.0' });
+  const [callerTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  t.after(async () => {
+    await caller.close();
+    await server.close();
+  });
+  await Promise.all([server.connect(serverTransport), caller.connect(callerTransport)]);
+  const instructions = caller.getInstructions();
+  const argvLine = instructions.split('\n').find(line => line.startsWith('["') && line.includes('"table-image"'));
+  const argv = argvLine ? JSON.parse(argvLine) :
+    instructions.match(/run (discord-surface table-image .*?) with a UTF-8/)?.[1].split(' ');
+  assert.ok(argv, 'channel instructions must give a runnable command');
+  const [program, ...args] = argv.map(arg => ({ 'INPUT.json': f.input, 'OUTPUT.png': f.output })[arg] ?? arg);
+  fs.writeFileSync(f.input, JSON.stringify({ header: ['Item'], rows: [['Installed']] }));
+  const permissions = program === process.execPath ? ['--permission', '--allow-fs-read=*', '--allow-fs-write=*'] : [];
+  const result = spawnSync(program, [...permissions, ...args],
+    { cwd, env: { PATH: cwd }, encoding: 'utf8', timeout: 8000 });
+  assert.ifError(result.error);
+  image(result, f.output);
+  assert.equal(program, process.execPath);
+  assert.equal(args[0], fs.realpathSync.native(path.join(installed, 'src', 'cli.js')));
 });
 
 test('wraps long cells, paints the last line and produces identical PNG bytes offline', t => {
@@ -124,6 +204,7 @@ test('a malformed or oversized input and an occupied output are refused without 
   const occupied = f.render({ header: ['A'], rows: [] });
   assert.equal(occupied.status, 1);
   assert.equal(fs.readFileSync(f.output, 'utf8'), 'keep this file');
+  assert.deepEqual(fs.readdirSync(path.dirname(f.output)).sort(), ['table.json', 'table.png']);
 });
 
 test('table-image refuses FIFO input and output paths without waiting for a writer', t => {

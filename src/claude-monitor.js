@@ -8,7 +8,7 @@ const { MESSAGE_STATES, normalizeAttachments } = require('./state');
 const { scheduleInterval } = require('./scheduled-callback');
 
 // Part of the payload file name: any change to payload text needs a bump, so a payload written earlier keeps its own file.
-const PAYLOAD_SCHEMA_VERSION = 9;
+const PAYLOAD_SCHEMA_VERSION = 10;
 const MONITOR_ATTACHMENT_NOTE =
   "When the operator should read a local file, attach it by adding --attachment-file and the file's path to reply.command instead of pasting its local path, which opens nothing on a phone. " +
   'reply.command takes one such file, resolves a relative path against the directory it runs in, and then needs the answer to fit one 2,000-character message.';
@@ -25,7 +25,7 @@ function replyFileFor(directory, messageId, generation) {
 function payloadFileFor(directory, messageId, nativeId, generation, dbPath) {
   const scope = dbPath ? path.resolve(dbPath) : path.resolve(directory);
   const key = crypto.createHash('sha256')
-    .update(`${PAYLOAD_SCHEMA_VERSION}\0${scope}\0${messageId}\0${nativeId}\0${generation}`)
+    .update(`${PAYLOAD_SCHEMA_VERSION}\0${scope}\0${messageId}\0${nativeId}\0${generation}\0${DISCORD_FORMATTING_NOTE}`)
     .digest('hex')
     .slice(0, 32);
   return path.join(path.resolve(directory), '.cm-e', `${key}.json`);
