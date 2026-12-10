@@ -1481,10 +1481,16 @@ resolved. An accepted click's answer is settled with the canonical CLI and shown
 question at once, and only its hand-off to the session waits. Until then the click stays pending
 and the answer holds the parent channel like any other message held in that thread. Once the
 thread is ready the answer is delivered once, by the decision recovery that runs with the
-reconciliation or by the pass that delivers held messages, and the click settles when its answer
-is handed to the session, whichever pass did it. An answer the session keeps refusing until its
-retries end also settles the click: the answer stays on record and is not sent again. A click in
-a thread with a history gap, or one that is locked or out of reach,
+reconciliation or by the pass that delivers held messages, and that hand-off settles the click.
+When the answer reaches the session another way, such as an acknowledgment found at a restart or
+an operator's `recover --resolution submitted`, the click settles at the next decision recovery
+pass. An answer the session keeps refusing until its retries end, or one the operator resolves as
+failed, settles the click as not delivered: the answer stays on record and is not sent again. A
+click is done only when both its hand-off and its button edit are recorded, so a click whose
+answer was handed over before the edit finished stays listed until recovery redoes the edit. An
+answer the operator marks not executed, or one left in a thread deleted before its hand-off, still
+leaves its click listed as owed (issue #653). A click in a thread with a history gap, or one that
+is locked or out of reach,
 is refused and nothing is recorded. Only the person who clicked sees a reply that names the
 reason and the `recover --intake-channel-id THREAD_ID` command that clears it, and they click
 again once the thread is recovered. A thread that turns gapped or unreachable after a click keeps

@@ -71,7 +71,7 @@ function present(f, extra = {}) {
 }
 
 // `answers` lists, per message, what the session's dispatch returns before it takes the message, or a function that returns it.
-function gateway(f, { ready = true, answers = {} } = {}) {
+function gateway(f, { ready = true, answers = {}, editsWaitFor = null } = {}) {
   const g = { edits: [], callbacks: [], dispatches: [], fetched: [], lines: [] };
   const questions = new Map();
   const channelFor = channelId => {
@@ -88,7 +88,12 @@ function gateway(f, { ready = true, answers = {} } = {}) {
           assert.ok(post, `no question ${messageId} in ${channelId}`);
           if (!questions.has(messageId)) {
             questions.set(messageId, { id: messageId, embeds: [], components: post.body.components,
-              async edit(payload) { g.edits.push({ channelId, messageId, payload }); Object.assign(this, payload); return this; } });
+              async edit(payload) {
+                await editsWaitFor;
+                g.edits.push({ channelId, messageId, payload });
+                Object.assign(this, payload);
+                return this;
+              } });
           }
           return questions.get(messageId);
         }
@@ -494,17 +499,83 @@ test('D1 an answer that a restart finds acknowledged settles its click at the ne
   assert.deepEqual(after.dispatches, []);
 });
 
-test('D1 an uncertain answer the operator resolves as submitted settles its click at the next decision recovery', { timeout: 30000 }, async t => {
+test('D1 an uncertain answer the operator resolves settles its click at the next decision recovery', { timeout: 30000 }, async t => {
+  for (const [resolution, outcome] of [['submitted', 'submitted'], ['failed', 'rejected']]) {
+    const f = fixture(t);
+    const presentation = await present(f);
+    const id = `resolved-${resolution}`;
+    const g = gateway(f, { answers: { [id]: [{ status: 'uncertain', error: new Error('lost') }] } });
+    assert.equal((await g.gateway.handleInteraction(click(presentation, id, 0), signal())).accepted, true);
+    assert.equal(f.state.getMessage(id).state, 'uncertain');
+    assert.equal(f.state.getDecisionClick(id).state, 'native_return_pending');
+    f.state.reconcileUncertain(id, resolution);
+    await g.gateway.startDecisionRecovery(signal(), null);
+    const settled = f.state.getDecisionClick(id);
+    assert.deepEqual([settled.state, settled.nativeReturn.outcome, f.state.listDecisionPendingWork()], ['terminal', outcome, []], resolution);
+    assert.equal(g.dispatches.length, 1);
+  }
+});
+
+test('D1 a main channel click a reconciliation recovers, whose session replies first, stays settled across a restart', { timeout: 30000 }, async t => {
   const f = fixture(t);
   const presentation = await present(f);
-  const g = gateway(f, { answers: { 'resolved-click': [{ status: 'uncertain', error: new Error('lost') }] } });
-  assert.equal((await g.gateway.handleInteraction(click(presentation, 'resolved-click', 0), signal())).accepted, true);
-  assert.equal(f.state.getMessage('resolved-click').state, 'uncertain');
-  assert.equal(f.state.getDecisionClick('resolved-click').state, 'native_return_pending');
-  f.state.reconcileUncertain('resolved-click', 'submitted');
-  await g.gateway.startDecisionRecovery(signal(), null);
-  assert.deepEqual([f.state.getDecisionClick('resolved-click').state, f.state.listDecisionPendingWork()], ['terminal', []]);
-  assert.equal(g.dispatches.length, 1);
+  const g = gateway(f, { ready: false, answers: { 'recovered-reply-first': [replyFirst(f, { status: 'submitted' })] } });
+  assert.equal((await g.gateway.handleInteraction(click(presentation, 'recovered-reply-first', 0), signal())).accepted, true);
+  assert.equal(f.state.getMessage('recovered-reply-first'), null);
+  g.gateway.ready = true;
+  g.gateway.transportReady = true;
+  await reconcile(g, ['channel']);
+  await g.gateway.decisionRecoveryPromise;
+  assert.deepEqual([f.state.getDecisionClick('recovered-reply-first').state, f.state.listDecisionPendingWork()], ['terminal', []]);
+  await g.gateway.stop();
+  f.gateways.length = 0;
+  f.state.close();
+
+  f.state = new SurfaceState(f.db);
+  f.state.recoverAfterRestart();
+  const after = gateway(f);
+  await after.gateway.startDecisionRecovery(signal(), null);
+  assert.deepEqual([f.state.getDecisionClick('recovered-reply-first').state, f.state.listDecisionPendingWork()], ['terminal', []]);
+  assert.deepEqual([g.dispatches.length, after.dispatches.length], [1, 0]);
+});
+
+test('D1 a click whose answer is handed over during its button edit is edited after a restart, then settles', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  const presentation = await present(f);
+  let releaseEdit;
+  const before = gateway(f, { editsWaitFor: new Promise(resolve => { releaseEdit = resolve; }) });
+  const clicking = before.gateway.handleInteraction(click(presentation, 'edit-race', 0), signal());
+  // The canonical command runs as a child process, so wait on the row it leads to, up to the test's own limit.
+  const deadline = Date.now() + 20000;
+  while (!f.state.getMessage('edit-race')) {
+    assert.ok(Date.now() < deadline, 'the answer row was never written');
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  const releaseRecovery = holdDecisionRecovery(before);
+  const stopped = path.join(f.dir, 'stopped.sqlite');
+  try {
+    await reconcile(before, ['channel']);
+    assert.deepEqual([before.dispatches.length, before.edits], [1, []]);
+    assert.equal(f.state.getDecisionClick('edit-race').state, 'materialized_projection_pending');
+    assert.deepEqual(f.state.listDecisionPendingWork().map(pending => pending.interactionId), ['edit-race']);
+    // The store as a process stopped at this moment would leave it.
+    f.state.db.exec(`VACUUM INTO '${stopped}'`);
+  } finally {
+    releaseEdit();
+    releaseRecovery();
+  }
+  await clicking;
+  await before.gateway.stop();
+  f.gateways.length = 0;
+  f.state.close();
+
+  f.state = new SurfaceState(stopped);
+  f.state.recoverAfterRestart();
+  const after = gateway(f);
+  await after.gateway.startDecisionRecovery(signal(), null);
+  const settled = f.state.getDecisionClick('edit-race');
+  assert.deepEqual([settled.state, settled.projectionOutcome, f.state.listDecisionPendingWork()], ['terminal', 'sent', []]);
+  assert.deepEqual([after.edits.length, before.dispatches.length + after.dispatches.length], [1, 1]);
 });
 
 test('D1 a click accepted while its thread recovers keeps its recorded answer when the thread then drops to a gap', { timeout: 30000 }, async t => {

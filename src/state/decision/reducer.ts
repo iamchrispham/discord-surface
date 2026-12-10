@@ -314,7 +314,7 @@ export function snapshot(state: DecisionStateStore): Snapshot {
       click.updatedAt = row.created_at;
     } else if (row.kind === DECISION_RECEIPT_KINDS.PROJECTION_OUTCOME) {
       click.projectionOutcome = outcome(detail.outcome);
-      if (click.nativeReturn) click.state = click.nativeReturn.state;
+      if (click.nativeReturn) click.state = stateAfterHandOff(click.nativeReturn.state, click.projectionOutcome);
       else click.state = click.projectionOutcome === DECISION_TRANSPORT_OUTCOMES.UNKNOWN
         ? DECISION_STATES.UNKNOWN
         : DECISION_STATES.TERMINAL;
@@ -348,11 +348,16 @@ export function snapshot(state: DecisionStateStore): Snapshot {
         : nextOutcome === DECISION_NATIVE_OUTCOMES.IN_FLIGHT
           ? DECISION_STATES.NATIVE_RETURN_PENDING
           : DECISION_STATES.UNKNOWN;
-      click.state = click.nativeReturn.state;
+      click.state = stateAfterHandOff(click.nativeReturn.state, click.projectionOutcome);
       click.updatedAt = row.created_at;
     }
   }
   return { presentations, clicks };
+}
+
+// A click is done only when its hand-off has ended and its button edit is recorded, in whichever order the two were written.
+function stateAfterHandOff(handOff: DecisionState, projection: DecisionTransportOutcome | null): DecisionState {
+  return handOff === DECISION_STATES.TERMINAL && !projection ? DECISION_STATES.MATERIALIZED_PROJECTION_PENDING : handOff;
 }
 
 export function presentationFor(state: DecisionStateStore, presentationId: string): MutablePresentation | null {
