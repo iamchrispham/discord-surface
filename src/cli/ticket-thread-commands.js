@@ -30,7 +30,7 @@ function notAdded(error) {
 }
 
 // Discord lists a thread under its channel only for its members. The notice it posts for the add is refused by intake.
-async function addOperator(client, thread, operatorId, { PermissionFlagsBits }) {
+async function addOperator(client, thread, operatorId, { PermissionFlagsBits }, beforeAdd) {
   try {
     await thread.members.fetch({ member: operatorId, force: true });
     return { status: OPERATOR_MEMBERSHIP.ALREADY_MEMBER };
@@ -44,6 +44,7 @@ async function addOperator(client, thread, operatorId, { PermissionFlagsBits }) 
   if (!thread.permissionsFor?.(client.user)?.has(PermissionFlagsBits.SendMessagesInThreads)) {
     return { status: OPERATOR_MEMBERSHIP.NOT_ADDED, reason: 'Adding the operator to the thread requires the Send Messages in Threads permission' };
   }
+  beforeAdd();
   await thread.members.add(operatorId);
   return { status: OPERATOR_MEMBERSHIP.ADDED };
 }
@@ -147,13 +148,13 @@ async function threadOpen(args, dependencies = {}) {
       assertStillBound(state, binding);
       recordTicketThreadOpened(state, binding, { ticket, threadId: opened.threadId, created: false });
     }
-    assertStillBound(state, binding);
     let operatorMembership;
     try {
-      operatorMembership = await waitForRecoveryOperation(() => addOperator(client, opened.thread, config.operatorId, discord),
-        controller.signal, deadline);
+      operatorMembership = await waitForRecoveryOperation(() => addOperator(client, opened.thread, config.operatorId, discord,
+        () => assertStillBound(state, binding)), controller.signal, deadline);
     } catch (error) {
       if (controller.signal.aborted) throw error;
+      assertStillBound(state, binding);
       operatorMembership = notAdded(error);
     }
     const result = { ticket, threadId: opened.threadId, parentChannelId: binding.channelId, created: opened.created,

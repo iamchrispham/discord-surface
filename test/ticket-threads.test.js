@@ -499,7 +499,7 @@ test('M4 an add whose answer is lost says the operator may be a member, and the 
   assert.equal(operatorNotices(f, lost.threadId).length, 1);
 });
 
-test('a stop or a binding change before the add ends the open with the thread kept, and the next open adds', async t => {
+test('a stop, or a binding change while the membership check waits, ends the open with the thread kept and adds nobody', async t => {
   const f = fixture(t);
   const fetch = f.memberApi.fetch;
   const before = new Set(process.listeners('SIGINT'));
@@ -515,10 +515,9 @@ test('a stop or a binding change before the add ends the open with the thread ke
   assert.equal(resumed.threadId, stopped.threadId);
   assert.deepEqual(resumed.operatorMembership, { status: OPERATOR_MEMBERSHIP.ADDED });
 
-  const wake = f.deps.requestGatewayRecovery;
-  f.deps.requestGatewayRecovery = (...wakeArgs) => {
+  f.memberApi.fetch = (threadId, userId) => {
     f.state.unbind('1000', { expectedBinding: f.state.getBinding('1000') });
-    return wake(...wakeArgs);
+    return fetch(threadId, userId);
   };
   await assert.rejects(threadOpen(f.args({ ticket: 'MOB-669' }), f.deps), /binding changed/);
   assert.equal(f.memberAdds.length, 1);
