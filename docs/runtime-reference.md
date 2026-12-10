@@ -141,9 +141,12 @@ on Discord. If the binding changes while either command waits on Discord, the co
 an error before its next change.
 
 To close after answering, record the native reply or start the post before running
-`thread-archive`. The archive gives queued or overlapping delivery about five seconds to
-settle, within the command's Discord deadline. `delivery.waited` says whether the command waited.
-If it cannot confirm the close, it exits with status 1 and `archived: null`.
+`thread-archive`. Five seconds bounds the wait for owed delivery. The command
+allows up to 30 seconds for Discord login, reads, and writes combined. It verifies that the
+thread is archived in Discord before confirming the close. `delivery.waited` says whether the
+command paused for delivery. A delivery or readback refusal exits with status 1 and
+`archived: null`. Its `reason` and `message` explain why the close could not be confirmed and
+what to do next, including when a send finished during the close.
 `delivery.replies` lists outstanding replies by their original message ID and state, and
 `delivery.postPending` indicates an unresolved post. Check the delivery and retry the archive
 when it settles. New messages or posts after the close can reopen the thread.
@@ -151,6 +154,14 @@ when it settles. New messages or posts after the close can reopen the thread.
 Use `status --message-id ORIGINAL_MESSAGE_ID` with the same state directory to check a native
 reply. `delivered: true` confirms a completed reply with a Discord `replyMessageId`. A queued
 reply or a reply completed without posting reports `delivered: false`.
+
+An uncertain reply stays in `reply_unknown` until a late Discord receipt or evidence-backed
+recovery resolves it. When you find the posted part, use
+`recover --message-id ORIGINAL_MESSAGE_ID --resolution reply_sent --part-index N --reply-message-id MESSAGE_ID`.
+When you have evidence Discord created no message for the uncertain part, use
+`recover --message-id ORIGINAL_MESSAGE_ID --resolution reply_not_sent` to queue the reply for
+delivery again. Deletion recovery retires replies owed to a deleted thread. If you have no
+delivery evidence, ask the operator to check Discord before retrying the close.
 
 The bot needs the Create Public Threads permission on the bound channel to open a ticket thread
 and Manage Threads to archive one. Without Create Public Threads, `thread-open` exits with an

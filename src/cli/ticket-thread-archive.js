@@ -1,15 +1,45 @@
 'use strict';
 
 const { setTimeout: delay } = require('node:timers/promises');
+const { MESSAGE_STATES } = require('../state');
 
 const DELIVERY_WAIT_MS = 5000;
 const DELIVERY_POLL_MS = 100;
+const CLOSE_REFUSAL = Object.freeze({
+  DELIVERY_PENDING: 'delivery_pending',
+  DELIVERY_CHANGED: 'delivery_changed',
+  THREAD_NOT_ARCHIVED: 'thread_not_archived'
+});
 
 const hasPendingDelivery = ({ replies, postPending }) => replies.length > 0 || postPending;
 
 function settled(before, after) {
   return !hasPendingDelivery(before) && !hasPendingDelivery(after) &&
     before.lastReplyReceipt === after.lastReplyReceipt && before.lastPostReceipt === after.lastPostReceipt;
+}
+
+function refuseClose(reason, message, { replies, postPending }, waited) {
+  return { archived: null, reason, message, delivery: { waited, replies, postPending } };
+}
+
+function refuseAfterDeliveryWait(delivery, waited) {
+  if (!hasPendingDelivery(delivery)) {
+    return refuseClose(CLOSE_REFUSAL.DELIVERY_CHANGED,
+      'Delivery changed during the close. The thread may be open again. Retry thread-archive after checking the thread.',
+      delivery, waited);
+  }
+
+  const { replies, postPending } = delivery;
+  const owed = [
+    replies.length > 0 && (replies.length === 1 ? 'A reply is still pending.' : 'Replies are still pending.'),
+    postPending && 'A post is still pending.'
+  ].filter(Boolean).join(' ');
+  const recovery = replies.some(reply => reply.state === MESSAGE_STATES.REPLY_UNKNOWN)
+    ? ' The uncertain reply stays in reply_unknown until a late Discord receipt or evidence-backed recover. If you have no delivery evidence, ask the operator.'
+    : '';
+  return refuseClose(CLOSE_REFUSAL.DELIVERY_PENDING,
+    `${owed} The close was not confirmed and the thread may be open.${recovery} Retry thread-archive after delivery settles.`,
+    delivery, waited);
 }
 
 async function archiveAfterDelivery({ readDelivery, fetchThread, setArchived, signal, deliveryWaitMs = DELIVERY_WAIT_MS }) {
@@ -25,17 +55,24 @@ async function archiveAfterDelivery({ readDelivery, fetchThread, setArchived, si
         await setArchived(thread);
         attemptedArchive = true;
         delivery = readDelivery();
+        if (settled(before, delivery)) {
+          thread = await fetchThread();
+          delivery = readDelivery();
+        }
       }
-      // A send can finish and reopen the thread while Discord is answering the archive request.
       if (settled(before, delivery)) {
+        if (thread.archived !== true) {
+          return refuseClose(CLOSE_REFUSAL.THREAD_NOT_ARCHIVED,
+            'Discord reported the thread open after the archive request. Retry thread-archive after checking the thread.',
+            delivery, waited);
+        }
         return { archived: true, alreadyArchived: !attemptedArchive, delivery: { waited, replies: [], postPending: false } };
       }
     }
     do {
       const remaining = deadline - performance.now();
       if (remaining <= 0) {
-        const { replies, postPending } = delivery;
-        return { archived: null, delivery: { waited, replies, postPending } };
+        return refuseAfterDeliveryWait(delivery, waited);
       }
       waited = true;
       await delay(Math.min(remaining, DELIVERY_POLL_MS), undefined, { signal });
