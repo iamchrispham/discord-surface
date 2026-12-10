@@ -96,6 +96,15 @@ then requests a Gateway wake. As with `thread-enroll`, the enrollment starts pen
 Gateway recovers it. A post into the thread does not wait for that, the same as a post into the
 bound channel.
 
+Discord lists a thread in a person's channel list only when they are a member of it, so once the
+thread is recorded and enrolled the command adds the operator as a member. It first asks Discord
+whether the operator already is one, so a repeat open adds nobody twice. The command posts nothing
+itself. Discord writes one notice in the thread for the add, and intake refuses it like any other
+bot message, so it never reaches the session. The printed result carries `operatorMembership`,
+whose `status` is `added`, `already-member` or `not-added`, with a `reason` for `not-added`. An add
+that fails does not fail the open: the thread stays created, recorded and enrolled. To bring a
+ticket thread opened earlier into line, open its ticket again.
+
 Opening the same ticket again in the same binding returns its thread, archived or not, and creates
 nothing. Opens of one ticket run one at a time: a second open while the first is still running
 exits with an error naming the running process. If an earlier open stopped after Discord created the thread but before the adapter
@@ -135,7 +144,9 @@ The bot needs the Create Public Threads permission on the bound channel to open 
 and Manage Threads to archive one. Without Create Public Threads, `thread-open` exits with an
 error naming the permission and creates nothing. Without Manage Threads, `thread-archive` exits
 with an error naming the permission and the thread stays open. Opening also needs the view,
-history and send-in-thread permissions that enrollment checks.
+history and send-in-thread permissions that enrollment checks. Adding the operator needs
+Send Messages in Threads on the thread and an active thread, since Discord adds no member to an
+archived one. Without either, the result says `not-added` and names the reason.
 
 ## Conductor channels and handoff
 
