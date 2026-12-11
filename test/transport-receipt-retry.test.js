@@ -157,6 +157,7 @@ test('the retry stays closed after another pre-request failure', { timeout: 15_0
   await replay(f, message);
   assert.equal(reads, 2);
   assert.equal(receipt(f).outcome.outcome, 'not_sent');
+  assert.notEqual(receipt(f).outcome.retryable, true);
 });
 
 test('a write that might have reached Discord cannot reopen even if it reports not sent', { timeout: 15_000 }, async t => {

@@ -42,13 +42,10 @@ function createOutboundDeliveryHandlers({ bindingIdentityMatches, classifyRecove
     if (!route) throw Object.assign(new Error('Thread delivery has no active parent route'), { outcome: 'not_sent' });
     let channel;
     try {
-      if (receiptRetry) {
-        channel = await recoveryFetch(() => this.client.channels.fetch(stored.deliveryChannelId, { force: true }));
-        assertReceiptThreadOpen(channel);
-      } else {
-        channel = message.channel?.id === stored.deliveryChannelId ? message.channel :
-          await recoveryFetch(() => this.client.channels.fetch(stored.deliveryChannelId));
-      }
+      const fetchOptions = receiptRetry ? { force: true } : undefined;
+      channel = !receiptRetry && message.channel?.id === stored.deliveryChannelId ? message.channel :
+        await recoveryFetch(() => this.client.channels.fetch(stored.deliveryChannelId, fetchOptions));
+      if (receiptRetry) assertReceiptThreadOpen(channel);
       assertPublicThread(channel, binding, stored.deliveryChannelId, this.client.user);
     }
     catch (error) {
