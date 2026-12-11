@@ -945,6 +945,16 @@ ready. Selected-channel recovery keeps its original scope, concurrent follow-ups
 caller's deadline, and stop invalidates unfinished recovery. Uncertain native submissions and
 uncertain Discord sends are never automatically replayed.
 
+At startup and on a binding wake, the Gateway checks submitted Claude messages that still
+have no native acknowledgment. It can offer one again to a verified listener for the same
+binding and generation. A confirmed delivery or an uncertain attempt consumes that listener's
+offer. An offer known to have sent no notification can be retried on a later wake at least one
+second after the recorded failure, including after a Gateway restart. A different listener is
+eligible on its own. A recorded handover to the verified listener prevents a second offer.
+For older handovers without that identity, the listener suppresses a repeated notification
+only when the offer names its instance and it still remembers notifying that message at the
+same generation. An older handover can repeat at startup if the listener no longer remembers it.
+
 An empty Discord history response is accepted as coverage only when the bot's effective channel
 permissions include View Channel and Read Message History. A denied or unknown permission state
 remains visibly unavailable. `status` exposes both the observed message ID and the confirmed

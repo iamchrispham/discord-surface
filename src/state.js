@@ -1161,7 +1161,9 @@ class SurfaceState {
 
   claimDispatch(messageId) { return messageDispatchHandlers.claimDispatch.apply(this, arguments); }
 
-  markSubmitted(messageId, cursor = null, marker = null) { return messageDispatchHandlers.markSubmitted.apply(this, arguments); }
+  markSubmitted(messageId, cursor = null, marker = null, listenerInstanceId) { return messageDispatchHandlers.markSubmitted.apply(this, arguments); }
+
+  wasSubmittedToListener(message, listenerInstanceId) { return messageDispatchHandlers.wasSubmittedToListener.apply(this, arguments); }
 
   setObserverCursor(messageId, cursor, marker = null) { return messageDispatchHandlers.setObserverCursor.apply(this, arguments); }
 

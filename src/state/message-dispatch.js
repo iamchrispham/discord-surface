@@ -40,6 +40,14 @@ function createMessageDispatchHandlers({
     return Boolean(identity && identity.provider === message.provider && identity.nativeId === message.nativeId && identity.generation === message.generation);
   },
 
+  wasSubmittedToListener(message, listenerInstanceId) {
+    const row = this.db.prepare('SELECT detail FROM receipts WHERE discord_id=? AND kind=? ORDER BY id DESC LIMIT 1')
+      .get(message.id, 'submitted');
+    const detail = parseJson(row?.detail, null);
+    return detail?.listenerInstanceId === listenerInstanceId &&
+      detail?.nativeId === message.nativeId && detail?.generation === message.generation;
+  },
+
   recoverNativeReplyAcknowledgment(messageId) {
     return this.transaction(() => {
       const message = this.getMessage(messageId);
@@ -123,7 +131,7 @@ function createMessageDispatchHandlers({
     }
   },
 
-  markSubmitted(messageId, cursor = null, marker = null) {
+  markSubmitted(messageId, cursor = null, marker = null, listenerInstanceId) {
     return this.transaction(() => {
       const message = this.getMessage(messageId);
       if (!message) throw new BindingError('message is unknown');
@@ -142,7 +150,12 @@ function createMessageDispatchHandlers({
       }
       this.db.prepare('UPDATE messages SET state=?, observer_cursor=?, observer_marker=?, error=NULL, updated_at=? WHERE discord_id=? AND state=?')
         .run(MESSAGE_STATES.SUBMITTED, serializedCursor, submittedMarker, now(), messageId, MESSAGE_STATES.DISPATCHING);
-      this.receipt(messageId, 'submitted', { marker: marker || undefined });
+      this.receipt(messageId, 'submitted', {
+        marker: marker || undefined,
+        ...(message.provider === 'claude' && listenerInstanceId ? {
+          listenerInstanceId, nativeId: message.nativeId, generation: message.generation
+        } : {})
+      });
       settleAnswerHandOff(this, message, MESSAGE_STATES.SUBMITTED);
       return this.getMessage(messageId);
     });

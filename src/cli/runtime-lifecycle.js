@@ -12,19 +12,24 @@ function createRuntimeLifecycle({ openState, pathsFor, SurfaceState, resolveCour
     logger = error => process.stderr.write(`discord-surface: ordinary binding recovery failed: ${error.message}\n`) } = {}) {
     let wakePromise = null;
     let wakeRequested = false;
+    let startupReofferPending = true;
     const reoffer = createClaudeSubmittedReoffer({
       probeClaudeChannel,
       logger: error => logger(new Error(`Claude re-offer failed: ${error.message}`, { cause: error }))
     });
-    const request = () => {
-      wakeRequested = true;
+    const start = () => {
       const gateway = getGateway?.();
-      if (isStopping?.() || !gateway || !isTransportReady?.() || wakePromise) return;
+      if ((!wakeRequested && !startupReofferPending) || isStopping?.() || !gateway || !isTransportReady?.() || wakePromise) return;
       wakePromise = (async () => {
-        while (wakeRequested && !isStopping?.()) {
-          wakeRequested = false;
+        while ((wakeRequested || startupReofferPending) && !isStopping?.()) {
           const currentGateway = getGateway?.();
           if (!currentGateway || !isTransportReady?.()) return;
+          if (!wakeRequested) {
+            startupReofferPending = false;
+            await reoffer.run({ gateway: currentGateway, isStopping }).catch(logger);
+            continue;
+          }
+          wakeRequested = false;
           const joinedRecovery = Boolean(currentGateway.recoveryPromise);
           const recovery = await currentGateway.recoverTransport('ordinary-bind', undefined, undefined, undefined, {
             recoveryPolicy: RECOVERY_POLICIES.UNRESOLVED
@@ -48,6 +53,7 @@ function createRuntimeLifecycle({ openState, pathsFor, SurfaceState, resolveCour
                 await currentGateway.reconcilePending(undefined, { ...deliveryOptions, allowPaused: true, readyOnly: true });
               }
               if (!isStopping?.() && isTransportReady?.()) {
+                startupReofferPending = false;
                 await reoffer.run({ gateway: currentGateway, isStopping, handedOver }).catch(logger);
               }
             }
@@ -57,11 +63,12 @@ function createRuntimeLifecycle({ openState, pathsFor, SurfaceState, resolveCour
         }
       })().catch(logger).finally(() => {
         wakePromise = null;
-        if (wakeRequested && !isStopping?.()) request();
+        if (wakeRequested) start();
       });
     };
-    const start = () => {
-      if (wakeRequested) request();
+    const request = () => {
+      wakeRequested = true;
+      start();
     };
     const wait = async () => {
       while (wakePromise) {

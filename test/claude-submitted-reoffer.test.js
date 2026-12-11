@@ -23,7 +23,9 @@ function listenerWakeFixture(t, { post, probe } = {}) {
   const dir = fs.mkdtempSync('/tmp/claude-reoffer-wake-');
   const state = new SurfaceState(path.join(dir, 'surface.sqlite'));
   const endpoint = path.join(dir, 'listener.sock');
-  state.setConfig({ operatorId: '900', guildId: '100', secretFile: path.join(dir, 'unused') });
+  const secretFile = path.join(dir, 'unused');
+  fs.writeFileSync(secretFile, 'DISCORD_TOKEN=disposable-test-token\n', { mode: 0o600 });
+  state.setConfig({ operatorId: '900', guildId: '100', secretFile });
   const bound = state.bind({
     channelId: '101', guildId: '100', provider: 'claude', nativeId: NATIVE_ID, workspace: dir, endpoint
   }, { intakeCutoff: '100' });
@@ -35,9 +37,13 @@ function listenerWakeFixture(t, { post, probe } = {}) {
     permissionsFor: () => ({ has: () => true }), messages: { async fetch() { return { async react() {} }; } }
   };
   const client = Object.assign(new EventEmitter(), {
-    user: { id: 'bot' }, channels: { fetch: async () => discordChannel }, async destroy() {}
+    user: { id: 'bot' }, channels: { fetch: async () => discordChannel }, async login() {}, async destroy() {}
   });
-  const gateway = new DiscordGateway({ state, client, providers: {
+  const gateway = new DiscordGateway({ state, client, fetchHistory: async (_channel, { after }) =>
+    state.listMessages().filter(message => !after || BigInt(message.id) > BigInt(after)).map(message => ({
+      id: message.id, guildId: '100', channelId: '101', author: { id: '900', bot: false },
+      content: message.content, attachments: []
+    })), providers: {
     claude: new ClaudeProvider({ post, waitForReply: () => ({ stopped: true }) })
   } });
   const reconcile = gateway.reconcilePending.bind(gateway);
@@ -67,6 +73,17 @@ function listenerWakeFixture(t, { post, probe } = {}) {
   });
   return {
     gateway, state, wake, createWake, errors,
+    async startGateway() {
+      state.recoverAfterRestart();
+      await gateway.start(secretFile);
+      assert.equal(gateway.transportReady, true);
+      const current = state.getMessage('102');
+      assert.equal(state.currentMessageBinding(current).ready, true, JSON.stringify(state.getIntakeWatermark('101')));
+      await gateway.reconcilePending(new Date().toISOString(), { allowPaused: true, readyOnly: true });
+      wake.start();
+      await wake.wait();
+      assert.deepEqual(errors, []);
+    },
     listenerIdentity() {
       return probeClaudeChannel(endpoint, { nativeId: NATIVE_ID, generation: bound.generation, workspace: dir, endpoint });
     },
@@ -162,6 +179,133 @@ test('a replacement listener receives previously submitted work after hand-over'
   await f.trigger();
 
   assert.deepEqual(replacement, ['102'], 'notifications for older submitted work the replacement had never received');
+});
+
+test('a no-write re-offer can deliver on a later wake without duplicating delivery', { timeout: 10000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const previous = [];
+  const replacement = [];
+  let attempts = 0;
+  const f = listenerWakeFixture(t, {
+    async post(...args) {
+      if (++attempts === 2) throw Object.assign(new Error('connect refused before writing'), { wrote: false });
+      return postUnixJson(...args);
+    }
+  });
+  await f.replaceListener(async event => previous.push(event.params.meta.messageId));
+  f.enqueue('102');
+  await f.gateway.reconcilePending();
+  assert.deepEqual(previous, ['102']);
+  await f.replaceListener(async event => replacement.push(event.params.meta.messageId));
+
+  await f.trigger();
+  assert.deepEqual(f.reofferOutcomes().map(row => row.outcome), ['not_submitted']);
+  assert.deepEqual(replacement, []);
+  await f.trigger();
+  t.mock.timers.tick(999);
+  const restarted = f.createWake();
+  restarted.request();
+  await restarted.wait();
+  assert.equal(attempts, 2, 'same-process and fresh-controller wakes respect the persisted cooldown');
+
+  t.mock.timers.tick(1);
+  await f.trigger();
+  assert.deepEqual(replacement, ['102'], 'the later wake delivers the known-unsent work');
+  restarted.request();
+  await restarted.wait();
+  await f.trigger();
+  assert.equal(attempts, 3, 'success consumes the retry across wakes and restarts');
+  assert.deepEqual(replacement, ['102']);
+});
+
+test('Gateway startup re-offers to a listener attached during the stop', { timeout: 10000 }, async t => {
+  const f = listenerWakeFixture(t);
+  const previous = [];
+  const replacement = [];
+  await f.replaceListener(async event => previous.push(event.params.meta.messageId));
+  f.enqueue('102');
+  await f.gateway.reconcilePending();
+  assert.deepEqual(previous, ['102']);
+  assert.equal(f.state.getMessage('102').state, 'submitted');
+  await f.replaceListener(async event => replacement.push(event.params.meta.messageId));
+
+  await f.startGateway();
+  assert.deepEqual(replacement, ['102'], 'startup delivers with no attach wake');
+  await f.trigger();
+  assert.deepEqual(replacement, ['102'], 'a later attach wake does not deliver it again');
+});
+
+test('Gateway startup skips a recorded handover to the listener that is still attached', { timeout: 10000 }, async t => {
+  const f = listenerWakeFixture(t);
+  const received = [];
+  await f.replaceListener(async event => received.push(event.params.meta.messageId));
+  f.enqueue('102');
+  await f.gateway.reconcilePending();
+  assert.deepEqual(received, ['102']);
+
+  await f.startGateway();
+  assert.deepEqual(received, ['102'], 'startup does not duplicate the original notification');
+  assert.deepEqual(f.reofferOutcomes(), [], 'the original receipt names the current listener');
+});
+
+test('Gateway startup lets a listener suppress a legacy handover it still remembers', { timeout: 10000 }, async t => {
+  const f = listenerWakeFixture(t);
+  const received = [];
+  await f.replaceListener(async event => received.push(event.params.meta.messageId));
+  f.enqueue('102');
+  await f.gateway.reconcilePending();
+  assert.deepEqual(received, ['102']);
+  const { changes } = f.state.db.prepare(`UPDATE receipts SET detail=json_remove(detail, '$.listenerInstanceId', '$.nativeId', '$.generation')
+    WHERE discord_id=? AND kind='submitted'`).run('102');
+  assert.equal(changes, 1);
+
+  await f.startGateway();
+  assert.deepEqual(received, ['102'], 'the listener suppresses the repeat using its own memory');
+  assert.deepEqual(f.reofferOutcomes().map(row => row.outcome), ['duplicate_suppressed']);
+});
+
+test('Gateway startup does not repeat a recorded handover after listener memory evicts it', { timeout: 10000 }, async t => {
+  const f = listenerWakeFixture(t);
+  const received = [];
+  await f.replaceListener(async event => received.push(event.params.meta.messageId));
+  f.enqueue('102');
+  await f.gateway.reconcilePending();
+  assert.deepEqual(received, ['102']);
+  assert.equal(f.state.getMessage('102').state, 'submitted');
+
+  for (let n = 103; n <= 166; n += 1) {
+    const id = String(n);
+    f.enqueue(id);
+    assert.equal(f.state.claimDispatch(id).claimed, true);
+    assert.equal((await f.gateway.providers.claude.dispatch(f.state.getMessage(id))).status, 'submitted');
+    f.state.markSubmitted(id);
+    f.state.transition(id, 'submitted', 'replied', 'fixture-listener-memory');
+  }
+  assert.equal(received.length, 65);
+
+  await f.startGateway();
+  assert.equal(received.filter(id => id === '102').length, 1, 'startup cannot notify the same listener twice after eviction');
+});
+
+test('an older no-write outcome cannot reopen a later interrupted attempt', { timeout: 10000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = listenerWakeFixture(t);
+  await f.replaceListener(async () => {});
+  f.enqueue('102');
+  await f.gateway.reconcilePending();
+  assert.equal(f.state.getMessage('102').state, 'submitted');
+  const received = [];
+  await f.replaceListener(async event => received.push(event.params.meta.messageId));
+  const { listenerInstanceId, generation } = await f.listenerIdentity();
+  const detail = { listenerInstanceId, generation, nativeId: NATIVE_ID };
+  f.state.receipt('102', 'claude-reoffer-attempt', detail);
+  f.state.receipt('102', 'claude-reoffer-outcome', { ...detail, outcome: 'not_submitted' });
+  f.state.receipt('102', 'claude-reoffer-attempt', detail);
+  t.mock.timers.tick(1000);
+
+  await f.trigger();
+  assert.deepEqual(received, [], 'a later attempt without an outcome may already have posted');
+  assert.equal(f.state.listReceiptsOfKind('claude-reoffer-attempt').length, 2);
 });
 
 test('an unreadable re-offer outcome does not block delivery to a replacement', { timeout: 10000 }, async t => {
@@ -324,7 +468,7 @@ test('a replacement after the re-offer probe receives work in the same wake', { 
   assert.notEqual(outcome.recipientListenerInstanceId, outcome.listenerInstanceId);
 });
 
-test('a queued wake can re-offer a row still unacknowledged after replacement', { timeout: 10000 }, async t => {
+test('a queued wake respects the recipient when the listener changes after the probe', { timeout: 10000 }, async t => {
   const first = [];
   const second = [];
   let changed = false;
@@ -345,8 +489,8 @@ test('a queued wake can re-offer a row still unacknowledged after replacement', 
 
   await f.trigger();
 
-  assert.deepEqual(second, ['102', '102'], 'separate wake iterations can re-offer unacknowledged work');
-  assert.deepEqual(f.reofferOutcomes().map(outcome => outcome.outcome), ['submitted', 'submitted']);
+  assert.deepEqual(second, ['102'], 'the listener that took the offer receives one notification');
+  assert.deepEqual(f.reofferOutcomes().map(outcome => outcome.outcome), ['submitted'], 'the recipient receipt fences the queued wake');
 });
 
 test('a refused hand-over leaves the replacement eligible for the existing retry', { timeout: 10000 }, async t => {
