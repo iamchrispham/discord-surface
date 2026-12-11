@@ -50,12 +50,13 @@ function listenerWakeFixture(t, { post, probe } = {}) {
   gateway.ready = true;
   gateway.transportReady = true;
   const errors = [];
-  const wake = createBindingWakeController({
+  const createWake = () => createBindingWakeController({
     getGateway: () => gateway, isReady: () => gateway.ready,
     isTransportReady: () => gateway.transportReady, isStopping: () => gateway.stopping,
     probeClaudeChannel: probe,
     logger: error => errors.push(error)
   });
+  const wake = createWake();
   let listener;
   t.after(async () => {
     await gateway.stop();
@@ -65,7 +66,10 @@ function listenerWakeFixture(t, { post, probe } = {}) {
     fs.rmSync(dir, { recursive: true, force: true });
   });
   return {
-    gateway, state, wake, errors,
+    gateway, state, wake, createWake, errors,
+    reofferOutcomes() {
+      return state.listReceiptsOfKind('claude-reoffer-outcome').map(receipt => JSON.parse(receipt.detail));
+    },
     async replaceListener(notification) {
       await listener?.stop();
       listener = new ClaudeChannel({ state, nativeId: NATIVE_ID, socketPath: endpoint, mcp: { notification } });
@@ -99,7 +103,39 @@ test('a replacement listener receives one notification for a message waiting at 
   assert.equal(f.state.getMessage('102').state, 'submitted');
   assert.deepEqual(previous, []);
   assert.deepEqual(replacement, ['102'], 'notifications received by the replacement in one wake');
-  assert.deepEqual(f.state.listReceiptsOfKind('claude-reoffer-attempt'), [], 'a freshly delivered row needs no re-offer');
+  const [outcome] = f.reofferOutcomes();
+  assert.equal(outcome?.outcome, 'duplicate_suppressed', 'the listener confirms suppression rather than another delivery');
+  assert.equal(outcome.recipientListenerInstanceId, outcome.listenerInstanceId);
+});
+
+test('confirmed suppression allows a later re-offer after restart, but an unanswered attempt still fences it', { timeout: 10000 }, async t => {
+  const received = [];
+  let posts = 0;
+  const f = listenerWakeFixture(t, {
+    async post(...args) {
+      posts += 1;
+      const result = await postUnixJson(...args);
+      if (posts === 3) throw Object.assign(new Error('response lost'), { wrote: true });
+      return result;
+    }
+  });
+  await f.replaceListener(async event => received.push(event.params.meta.messageId));
+  f.enqueue('102');
+  await f.trigger();
+  assert.deepEqual(received, ['102']);
+
+  const restart = async () => {
+    const wake = f.createWake();
+    wake.request();
+    await wake.wait();
+    assert.deepEqual(f.errors, []);
+  };
+  await restart();
+  assert.deepEqual(received, ['102', '102'], 'a confirmed same-wake suppression does not consume later delivery');
+  assert.deepEqual(f.reofferOutcomes().map(outcome => outcome.outcome), ['duplicate_suppressed', 'uncertain']);
+  await restart();
+  assert.equal(posts, 3, 'an older suppression cannot release a later uncertain attempt');
+  assert.deepEqual(received, ['102', '102']);
 });
 
 test('a replacement listener receives previously submitted work after hand-over', { timeout: 10000 }, async t => {
@@ -186,7 +222,34 @@ test('a listener attached during waiting delivery gets the next wake', { timeout
   assert.deepEqual(replacement, ['102'], 'the listener that missed the original hand-over gets a re-offer');
 });
 
-test('a replacement after the re-offer probe still gets work on the queued wake', { timeout: 10000 }, async t => {
+test('a replacement after the re-offer probe receives work in the same wake', { timeout: 10000 }, async t => {
+  const first = [];
+  const replacement = [];
+  let replacementInstanceId;
+  const f = listenerWakeFixture(t, {
+    async probe(...args) {
+      const previous = await probeClaudeChannel(...args);
+      assert.deepEqual(first, ['102'], 'the probed listener already received the waiting message');
+      await f.replaceListener(async event => replacement.push(event.params.meta.messageId));
+      const current = await probeClaudeChannel(...args);
+      replacementInstanceId = current.listenerInstanceId;
+      assert.notEqual(replacementInstanceId, previous.listenerInstanceId);
+      return previous;
+    }
+  });
+  await f.replaceListener(async event => first.push(event.params.meta.messageId));
+  f.enqueue('102');
+
+  await f.trigger();
+
+  assert.deepEqual(replacement, ['102'], 'the replacement receives the re-offer before another wake');
+  const [outcome] = f.reofferOutcomes();
+  assert.equal(outcome.outcome, 'submitted');
+  assert.equal(outcome.recipientListenerInstanceId, replacementInstanceId);
+  assert.notEqual(outcome.recipientListenerInstanceId, outcome.listenerInstanceId);
+});
+
+test('a queued wake can re-offer a row still unacknowledged after replacement', { timeout: 10000 }, async t => {
   const first = [];
   const second = [];
   let changed = false;
@@ -207,8 +270,8 @@ test('a replacement after the re-offer probe still gets work on the queued wake'
 
   await f.trigger();
 
-  assert.deepEqual(second, ['102'], 'the next iteration does not inherit the previous hand-over');
-  assert.equal(f.state.listReceiptsOfKind('claude-reoffer-attempt').length, 1);
+  assert.deepEqual(second, ['102', '102'], 'separate wake iterations can re-offer unacknowledged work');
+  assert.deepEqual(f.reofferOutcomes().map(outcome => outcome.outcome), ['submitted', 'submitted']);
 });
 
 test('a refused hand-over leaves the replacement eligible for the existing retry', { timeout: 10000 }, async t => {
@@ -233,7 +296,7 @@ test('a refused hand-over leaves the replacement eligible for the existing retry
   assert.equal(attempts, 2);
   assert.equal(f.state.getMessage('102').state, 'submitted');
   assert.deepEqual(received, ['102']);
-  assert.deepEqual(f.state.listReceiptsOfKind('claude-reoffer-attempt'), []);
+  assert.ok(f.reofferOutcomes().every(outcome => outcome.outcome === 'duplicate_suppressed'));
 });
 
 test('a failed re-offer read leaves waiting delivery running', { timeout: 10000 }, async t => {

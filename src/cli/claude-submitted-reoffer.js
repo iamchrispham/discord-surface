@@ -6,25 +6,40 @@ const REOFFER_RECEIPT_KINDS = Object.freeze({
 });
 
 const DISPATCH_OUTCOMES = Object.freeze({ submitted: 'submitted', not_submitted: 'not_submitted', uncertain: 'uncertain' });
-const POST_OUTCOMES = Object.freeze({ deferred: 'deferred' });
+const POST_OUTCOMES = Object.freeze({ deferred: 'deferred', duplicateSuppressed: 'duplicate_suppressed' });
 const LISTENER_INSTANCE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 function attemptKey(messageId, detail) {
   return JSON.stringify([messageId, detail.nativeId, detail.generation, detail.listenerInstanceId]);
 }
 
+function receiptDetail(receipt) {
+  if (!receipt.discord_id) return null;
+  let detail;
+  try { detail = typeof receipt.detail === 'string' ? JSON.parse(receipt.detail) : receipt.detail; }
+  catch { return null; }
+  return detail && typeof detail.nativeId === 'string' && typeof detail.listenerInstanceId === 'string' ? detail : null;
+}
+
 function attemptReceiptKeys(state) {
-  if (typeof state.listReceiptsOfKind !== 'function') return new Set();
-  return new Set(state.listReceiptsOfKind(REOFFER_RECEIPT_KINDS.ATTEMPT).flatMap(receipt => {
-    if (receipt.kind !== REOFFER_RECEIPT_KINDS.ATTEMPT || !receipt.discord_id) return [];
-    let detail;
-    try { detail = typeof receipt.detail === 'string' ? JSON.parse(receipt.detail) : receipt.detail; }
-    catch { return []; }
-    return detail && typeof detail === 'object' && typeof detail.nativeId === 'string' &&
-      typeof detail.listenerInstanceId === 'string'
-      ? [attemptKey(receipt.discord_id, detail)]
-      : [];
-  }));
+  const keys = new Set();
+  const attempts = state.listReceiptsOfKind?.(REOFFER_RECEIPT_KINDS.ATTEMPT);
+  if (!attempts?.length) return keys;
+  const suppressed = new Map();
+  for (const receipt of state.listReceiptsOfKind(REOFFER_RECEIPT_KINDS.OUTCOME)) {
+    const detail = receiptDetail(receipt);
+    if (detail?.outcome === POST_OUTCOMES.duplicateSuppressed) {
+      suppressed.set(attemptKey(receipt.discord_id, detail), receipt.id);
+    }
+  }
+  for (const receipt of attempts) {
+    const detail = receiptDetail(receipt);
+    if (!detail) continue;
+    const key = attemptKey(receipt.discord_id, detail);
+    // A confirmed drop releases only earlier attempts for this recipient key.
+    if (!suppressed.has(key) || receipt.id > suppressed.get(key)) keys.add(key);
+  }
+  return keys;
 }
 
 // Only a newly verified listener instance may re-offer; the map remembers the last
@@ -55,7 +70,7 @@ function createClaudeSubmittedReoffer({ probeClaudeChannel, logger = error => pr
       message.nativeId === binding.nativeId && message.generation === binding.generation);
   }
 
-  async function post(state, gateway, binding, message, detail, attemptKeys, isStopping) {
+  async function post(state, gateway, binding, message, detail, attemptKeys, isStopping, alreadyHandedTo) {
     if (isStopping?.()) return;
     const current = state.getMessage(message.id);
     if (!current || current.state !== MESSAGE_STATES.SUBMITTED) return;
@@ -68,15 +83,20 @@ function createClaudeSubmittedReoffer({ probeClaudeChannel, logger = error => pr
     state.receipt(current.id, REOFFER_RECEIPT_KINDS.ATTEMPT, detail);
     attemptKeys.add(key);
     let outcome = DISPATCH_OUTCOMES.uncertain;
+    let recipientListenerInstanceId;
     try {
-      const result = await gateway.providers.claude.dispatch(current);
-      if (result?.status === DISPATCH_OUTCOMES.submitted || result?.status === DISPATCH_OUTCOMES.not_submitted) {
+      const provider = gateway.providers.claude;
+      const result = alreadyHandedTo ? await provider.dispatch(current, { alreadyHandedTo }) : await provider.dispatch(current);
+      if (result?.status === DISPATCH_OUTCOMES.submitted) {
+        outcome = result.duplicateSuppressed ? POST_OUTCOMES.duplicateSuppressed : result.status;
+        recipientListenerInstanceId = result.listenerInstanceId;
+      } else if (result?.status === DISPATCH_OUTCOMES.not_submitted) {
         outcome = result.status;
       }
     } catch (error) {
       logger(error);
     }
-    state.receipt(current.id, REOFFER_RECEIPT_KINDS.OUTCOME, { ...detail, outcome });
+    state.receipt(current.id, REOFFER_RECEIPT_KINDS.OUTCOME, { ...detail, outcome, recipientListenerInstanceId });
   }
 
   async function runBinding(state, gateway, binding, snapshot, attemptKeys, isStopping, handedOver) {
@@ -93,8 +113,7 @@ function createClaudeSubmittedReoffer({ probeClaudeChannel, logger = error => pr
     let deferred = false;
     for (const message of candidates(snapshot, binding)) {
       if (isStopping?.()) return;
-      if (handedOver?.get(message.id) === listenerInstanceId) continue;
-      const result = await post(state, gateway, binding, message, detail, attemptKeys, isStopping);
+      const result = await post(state, gateway, binding, message, detail, attemptKeys, isStopping, handedOver?.get(message.id));
       if (result === POST_OUTCOMES.deferred) deferred = true;
     }
     if (!deferred) {

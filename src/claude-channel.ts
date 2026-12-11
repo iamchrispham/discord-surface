@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import * as socketOwnership from './claude/socket-ownership';
 import { pinIncumbent, waitForIncumbentVacancy } from './claude/startup-recovery';
 import { ADVERTISED_LISTENER_CAPABILITIES } from './claude/listener-capabilities';
-import { CLAUDE_LISTENER_INSTANCE_HEADER } from './native/contracts';
+import { CLAUDE_ALREADY_HANDED_TO_HEADER, CLAUDE_DUPLICATE_SUPPRESSED_HEADER, CLAUDE_LISTENER_INSTANCE_HEADER } from './native/contracts';
 import type {
   MessageState
 } from './acknowledgment';
@@ -219,7 +219,7 @@ export class ClaudeChannel<
     (this.mcp as unknown as ClaudeRuntimeMcp).onerror = handleTransportClose;
   }
 
-  async handleEvent(body: ClaudeChannelEvent): Promise<void> {
+  async handleEvent(body: ClaudeChannelEvent, duplicateSuppressed = false): Promise<void> {
     if (!this.ready) throw new Error('native Claude channel is not ready');
     validateNativeId(body.nativeId);
     if (body.nativeId !== this.nativeId) throw new Error('native session mismatch');
@@ -240,6 +240,7 @@ export class ClaudeChannel<
       (!Array.isArray(body.completion) || body.completion.length === 0 || body.completion.some(argument => typeof argument !== 'string'))) {
       throw new Error('invalid Claude channel completion command');
     }
+    if (duplicateSuppressed) return;
     try {
       const params: ClaudeChannelNotification['params'] = {
         content: body.content,
@@ -432,8 +433,12 @@ export class ClaudeChannel<
         try {
           const body = await parseBody(request) as ClaudeChannelEvent;
           const listenerInstanceId = this.listenerInstanceId;
-          await this.handleEvent(body);
-          response.writeHead(202, listenerInstanceId ? { [CLAUDE_LISTENER_INSTANCE_HEADER]: listenerInstanceId } : {});
+          const duplicateSuppressed = Boolean(listenerInstanceId && request.headers[CLAUDE_ALREADY_HANDED_TO_HEADER] === listenerInstanceId);
+          await this.handleEvent(body, duplicateSuppressed);
+          response.writeHead(202, {
+            ...(listenerInstanceId ? { [CLAUDE_LISTENER_INSTANCE_HEADER]: listenerInstanceId } : {}),
+            ...(duplicateSuppressed ? { [CLAUDE_DUPLICATE_SUPPRESSED_HEADER]: 'true' } : {})
+          });
           response.end('accepted');
         } catch (error) {
           const delivery = potentiallyDelivered(error);
