@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import * as socketOwnership from './claude/socket-ownership';
 import { pinIncumbent, waitForIncumbentVacancy } from './claude/startup-recovery';
 import { ADVERTISED_LISTENER_CAPABILITIES } from './claude/listener-capabilities';
+import { CLAUDE_ALREADY_HANDED_TO_HEADER, CLAUDE_DUPLICATE_SUPPRESSED_HEADER, CLAUDE_LISTENER_INSTANCE_HEADER } from './native/contracts';
 import type {
   MessageState
 } from './acknowledgment';
@@ -53,6 +54,8 @@ interface ClaudeBodyRequest {
   on(event: 'error', listener: (error: Error) => void): void;
   destroy(error?: Error): void;
 }
+
+const RECENT_NOTIFICATION_LIMIT = 64;
 
 export const CLAUDE_STARTUP_PHASES = {
   SOCKET_PREPARATION: 'socket preparation',
@@ -218,7 +221,7 @@ export class ClaudeChannel<
     (this.mcp as unknown as ClaudeRuntimeMcp).onerror = handleTransportClose;
   }
 
-  async handleEvent(body: ClaudeChannelEvent): Promise<void> {
+  async handleEvent(body: ClaudeChannelEvent, duplicateSuppressed = false): Promise<void> {
     if (!this.ready) throw new Error('native Claude channel is not ready');
     validateNativeId(body.nativeId);
     if (body.nativeId !== this.nativeId) throw new Error('native session mismatch');
@@ -239,6 +242,7 @@ export class ClaudeChannel<
       (!Array.isArray(body.completion) || body.completion.length === 0 || body.completion.some(argument => typeof argument !== 'string'))) {
       throw new Error('invalid Claude channel completion command');
     }
+    if (duplicateSuppressed) return;
     try {
       const params: ClaudeChannelNotification['params'] = {
         content: body.content,
@@ -390,6 +394,7 @@ export class ClaudeChannel<
       }
       startupPhase = CLAUDE_STARTUP_PHASES.LISTENER_STARTUP;
       this.startupPhase = startupPhase;
+      const notifiedGenerations = new Map<string, number>();
       this.server = http.createServer(async (request, response) => {
         if (request.method === 'GET' && request.url === '/identity') {
           let current: ClaudeBinding | null | undefined;
@@ -430,8 +435,24 @@ export class ClaudeChannel<
         }
         try {
           const body = await parseBody(request) as ClaudeChannelEvent;
-          await this.handleEvent(body);
-          response.writeHead(202);
+          const listenerInstanceId = this.listenerInstanceId;
+          const notifiedGeneration = body ? notifiedGenerations.get(body.messageId) : undefined;
+          const duplicateSuppressed = Boolean(listenerInstanceId &&
+            request.headers[CLAUDE_ALREADY_HANDED_TO_HEADER] === listenerInstanceId &&
+            notifiedGeneration !== undefined && notifiedGeneration === body.generation);
+          await this.handleEvent(body, duplicateSuppressed);
+          if (!duplicateSuppressed) {
+            notifiedGenerations.delete(body.messageId);
+            notifiedGenerations.set(body.messageId, body.generation);
+            if (notifiedGenerations.size > RECENT_NOTIFICATION_LIMIT) {
+              const oldest = notifiedGenerations.keys().next().value;
+              if (oldest !== undefined) notifiedGenerations.delete(oldest);
+            }
+          }
+          response.writeHead(202, {
+            ...(listenerInstanceId ? { [CLAUDE_LISTENER_INSTANCE_HEADER]: listenerInstanceId } : {}),
+            ...(duplicateSuppressed ? { [CLAUDE_DUPLICATE_SUPPRESSED_HEADER]: 'true' } : {})
+          });
           response.end('accepted');
         } catch (error) {
           const delivery = potentiallyDelivered(error);

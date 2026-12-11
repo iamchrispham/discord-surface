@@ -6,7 +6,7 @@ const REOFFER_RECEIPT_KINDS = Object.freeze({
 });
 
 const DISPATCH_OUTCOMES = Object.freeze({ submitted: 'submitted', not_submitted: 'not_submitted', uncertain: 'uncertain' });
-const POST_OUTCOMES = Object.freeze({ deferred: 'deferred' });
+const POST_OUTCOMES = Object.freeze({ deferred: 'deferred', duplicateSuppressed: 'duplicate_suppressed' });
 const LISTENER_INSTANCE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 function attemptKey(messageId, detail) {
@@ -55,7 +55,7 @@ function createClaudeSubmittedReoffer({ probeClaudeChannel, logger = error => pr
       message.nativeId === binding.nativeId && message.generation === binding.generation);
   }
 
-  async function post(state, gateway, binding, message, detail, attemptKeys, isStopping) {
+  async function post(state, gateway, binding, message, detail, attemptKeys, isStopping, alreadyHandedTo) {
     if (isStopping?.()) return;
     const current = state.getMessage(message.id);
     if (!current || current.state !== MESSAGE_STATES.SUBMITTED) return;
@@ -68,18 +68,23 @@ function createClaudeSubmittedReoffer({ probeClaudeChannel, logger = error => pr
     state.receipt(current.id, REOFFER_RECEIPT_KINDS.ATTEMPT, detail);
     attemptKeys.add(key);
     let outcome = DISPATCH_OUTCOMES.uncertain;
+    let recipientListenerInstanceId;
     try {
-      const result = await gateway.providers.claude.dispatch(current);
-      if (result?.status === DISPATCH_OUTCOMES.submitted || result?.status === DISPATCH_OUTCOMES.not_submitted) {
+      const options = alreadyHandedTo ? { alreadyHandedTo } : undefined;
+      const result = await gateway.providers.claude.dispatch(current, options);
+      if (result?.status === DISPATCH_OUTCOMES.submitted) {
+        outcome = result.duplicateSuppressed ? POST_OUTCOMES.duplicateSuppressed : result.status;
+        recipientListenerInstanceId = result.listenerInstanceId;
+      } else if (result?.status === DISPATCH_OUTCOMES.not_submitted) {
         outcome = result.status;
       }
     } catch (error) {
       logger(error);
     }
-    state.receipt(current.id, REOFFER_RECEIPT_KINDS.OUTCOME, { ...detail, outcome });
+    state.receipt(current.id, REOFFER_RECEIPT_KINDS.OUTCOME, { ...detail, outcome, recipientListenerInstanceId });
   }
 
-  async function runBinding(state, gateway, binding, snapshot, attemptKeys, isStopping) {
+  async function runBinding(state, gateway, binding, snapshot, attemptKeys, isStopping, handedOver) {
     const listenerInstanceId = await probe(binding);
     if (!listenerInstanceId || isStopping?.()) return;
     const current = state.getBinding(binding.channelId);
@@ -93,7 +98,7 @@ function createClaudeSubmittedReoffer({ probeClaudeChannel, logger = error => pr
     let deferred = false;
     for (const message of candidates(snapshot, binding)) {
       if (isStopping?.()) return;
-      const result = await post(state, gateway, binding, message, detail, attemptKeys, isStopping);
+      const result = await post(state, gateway, binding, message, detail, attemptKeys, isStopping, handedOver?.get(message.id));
       if (result === POST_OUTCOMES.deferred) deferred = true;
     }
     if (!deferred) {
@@ -102,7 +107,7 @@ function createClaudeSubmittedReoffer({ probeClaudeChannel, logger = error => pr
     }
   }
 
-  async function run({ gateway, isStopping } = {}) {
+  async function run({ gateway, isStopping, handedOver } = {}) {
     const state = gateway?.state;
     if (!state || typeof state.listBindings !== 'function' || typeof gateway?.providers?.claude?.dispatch !== 'function') return;
     if (isStopping?.()) return;
@@ -112,7 +117,7 @@ function createClaudeSubmittedReoffer({ probeClaudeChannel, logger = error => pr
       if (isStopping?.()) return;
       if (!binding.active || binding.provider !== PROVIDERS.CLAUDE || !binding.endpoint) continue;
       try {
-        await runBinding(state, gateway, binding, snapshot, attemptKeys, isStopping);
+        await runBinding(state, gateway, binding, snapshot, attemptKeys, isStopping, handedOver);
       } catch (error) {
         logger(error);
       }

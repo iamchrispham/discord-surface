@@ -22,6 +22,7 @@ const { KINDS, encodeAgentMessage } = require('../src/agent-message');
 const { runWatcherNoticePost } = require('../src/direct-post');
 const { attachmentMetadata } = require('./surface-fixtures');
 const { readListenerCapabilities } = require('../dist/claude/listener-capabilities');
+const { CLAUDE_ALREADY_HANDED_TO_HEADER } = require('../dist/native/contracts');
 
 // The listener a live session ran on December 9, 2026, when a thread button answer blocked its channel.
 const OLDEST_LISTENER = 'a8c4e504';
@@ -367,4 +368,32 @@ test('V6 the oldest listener takes every other event kind the Gateway sends', { 
     assert.equal(outcome.status, 'submitted', `${kind}: ${outcome.error?.message}`);
   }
   assert.equal(f.notifications.length, kinds.length);
+});
+
+test('the oldest listener accepts a re-offer carrying the same-wake recipient header', { timeout: 120_000 }, async t => {
+  const f = await fixture(t, { listener: 'old' });
+  const binding = f.state.getBinding(CHANNEL);
+  const proof = await probeClaudeChannel(f.socketPath, {
+    nativeId: NATIVE_ID, generation: binding.generation, workspace: f.workspace, endpoint: f.socketPath
+  });
+  const alreadyHandedTo = proof.listenerInstanceId ?? NATIVE_ID;
+  const accepted = f.state.acceptDiscordMessage({
+    id: '401', guildId: GUILD, channelId: CHANNEL, authorId: OPERATOR_ID, isBot: false,
+    content: 'Waiting work.', attachments: []
+  }, { ready: true });
+  assert.equal(accepted.accepted, true);
+  assert.equal(f.state.claimDispatch('401').claimed, true);
+  f.state.markSubmitted('401');
+
+  let heardHint;
+  f.channel.server.prependOnceListener('request', request => {
+    heardHint = request.headers[CLAUDE_ALREADY_HANDED_TO_HEADER];
+  });
+  const provider = new ClaudeProvider();
+  const result = await provider.dispatch(f.state.getMessage('401'), { alreadyHandedTo });
+
+  assert.equal(heardHint, alreadyHandedTo);
+  assert.equal(result.status, 'submitted');
+  assert.equal(result.duplicateSuppressed, undefined);
+  assert.deepEqual(f.notifications.map(event => event.params.meta.messageId), ['401']);
 });

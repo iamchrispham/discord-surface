@@ -197,7 +197,7 @@ export async function dispatchAndObserve(
     dispatch?: (message: NativeMessage, provider: NativeProvider, options: DispatchOptions) => Promise<DispatchOutcome>;
     onDispatchOutcome?: (outcome: unknown) => void;
     onNativeUnavailable?: (message: NativeMessage, error: unknown, outcome: DispatchOutcome) => void;
-    onSubmitted?: (message: NativeMessage | null | undefined) => void;
+    onSubmitted?: (message: NativeMessage | null | undefined, listenerInstanceId?: string) => void;
     logger?: (line: string) => void;
   } = {}
 ): Promise<DispatchReport> {
@@ -274,7 +274,7 @@ export async function dispatchAndObserve(
   const stored = logRefused(untilStored(() => state.markSubmitted(message.id, cursor || null, marker), options));
   const submitted = stored instanceof Promise ? await stored : stored;
   reportOutcome({ status: DISPATCH_STATUSES.SUBMITTED, message: submitted });
-  try { options.onSubmitted?.(submitted); } catch {}
+  try { options.onSubmitted?.(submitted, outcome.listenerInstanceId); } catch {}
   const observation = await observeSubmitted(state, submitted as NativeMessage, provider, options);
   return observation;
 }
