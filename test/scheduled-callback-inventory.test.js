@@ -335,6 +335,10 @@ const LOGGED_CATCHES = {
   'src/discord/pending-reconciliation.js': {
     'Discord reply reconciliation retry failed': HANDS_OFF,
     'Discord accepted custody recovery retry failed': HANDS_OFF
+  },
+  'src/discord/startup-thread-enrollment.js': {
+    'startup thread enrollment for': 'an unwritten enrollment leaves its messages in Discord for the next startup scan or live enrollment',
+    'startup thread scan for': 'the failed listing holds no custody, and the next startup scans again'
   }
 };
 

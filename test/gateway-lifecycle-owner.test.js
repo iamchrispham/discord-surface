@@ -10,6 +10,7 @@ const OWNER_PATH = path.resolve(__dirname, '..', 'src', 'discord', 'lifecycle.js
 const DEPENDENCY_NAMES = [
   'readSecret',
   'recoveryError',
+  'waitForRecoveryOperation',
   'CODEX_VALIDATION_KINDS',
   'READINESS',
   'THREAD_STATES',

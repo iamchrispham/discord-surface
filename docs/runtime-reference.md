@@ -29,10 +29,17 @@ with automatic enrollment runs for a binding, at its start or when the binding t
 it runs, it records a marker for that binding, never older than the binding's adoption boundary.
 A rebind moves the marker no earlier than the new adoption boundary. A thread created after the
 marker is read from its creation, so its first messages are kept whether Discord delivers the
-first one before or after the thread-created event. A thread created while the Gateway is stopped
-is picked up at the operator's next message there, and its messages since creation are then
-kept. The Gateway does not look for such threads when it starts (issue #625). An operator thread
-created before the marker that was never enrolled is adopted from the message that reaches the
+first one before or after the thread-created event. At startup, the Gateway requests one active
+thread listing per server. It scans each active bound text channel for active public threads
+the operator created after the marker and takes in their messages from creation. Archived
+threads are excluded. A failed server listing skips discovery for every bound channel that
+shares it until the next start. Ordinary recovery still runs for those channels. A failed parent
+lookup skips discovery only for that parent.
+The next Gateway start retries failed scans and scans parents skipped for a handoff
+if the handoff has ended. The scan uses the full recovery timeout and can add up to 30 seconds
+before normal recovery begins if Discord does not respond. A scan deadline in the log followed
+by a fast recovery pass is a reason to revisit that scan budget. An operator
+thread created before the marker that was never enrolled is adopted from the message that reaches the
 Gateway: that message is kept and the thread's earlier history is never replayed. If that
 enrollment fails, the messages it held wait for the next message in the thread, whose enrollment
 then starts at the earliest of them. A thread holds at most 100 messages. A later one is not held

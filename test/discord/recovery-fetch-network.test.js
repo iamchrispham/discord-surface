@@ -216,10 +216,15 @@ test('C3 a recover that cannot wake the Gateway says what the channel waits on',
   assert.deepEqual(output.gatewayWake, { requested: false, state: 'stopped', reason: 'gateway-not-running' });
 });
 
-test('C4 a connect timeout during a channel read, then a success, delivers the held messages with no operator action', { timeout: 20000 }, async t => {
+test('C4 a connect timeout during a startup history channel read, then a success, delivers the held messages with no operator action', { timeout: 20000 }, async t => {
   const f = fixture(t);
   f.history.set('1000', [f.message('101', '1000'), f.message('102', '1000')]);
-  const readAt = failOnce(f, '1000', connectTimeout());
+  const recoverTransport = f.gateway.recoverTransport.bind(f.gateway);
+  let readAt;
+  f.gateway.recoverTransport = (reason, ...args) => {
+    if (reason === 'startup') readAt = failOnce(f, '1000', connectTimeout());
+    return recoverTransport(reason, ...args);
+  };
   f.enableDelivery();
   await f.gateway.start(f.secret);
   const heldAfterStart = f.boundary('1000');

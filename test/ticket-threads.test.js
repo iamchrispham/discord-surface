@@ -554,6 +554,17 @@ test('the runtime reference documents runnable open and archive commands, the cl
   for (const status of Object.values(OPERATOR_MEMBERSHIP)) assert.match(section, new RegExp(`\`${status}\``));
 });
 
+test('the runtime reference describes startup discovery, exclusions, retry and the scan budget', () => {
+  const reference = fs.readFileSync(path.join(__dirname, '..', 'docs', 'runtime-reference.md'), 'utf8');
+  const section = reference.split('## Issue and ticket threads')[1].split('### One thread per ticket')[0].replace(/\s+/g, ' ');
+  assert.match(section, /At startup, the Gateway requests one active thread listing per server/);
+  assert.match(section, /active bound text channel for active public threads the operator created after the marker.*messages from creation/);
+  assert.match(section, /Archived threads are excluded/);
+  assert.match(section, /next Gateway start retries failed scans and scans parents skipped for a handoff/);
+  assert.match(section, /full recovery timeout.*up to 30 seconds before normal recovery/);
+  assert.match(section, /scan deadline in the log followed by a fast recovery pass/);
+});
+
 test('the ticket thread commands and the thread target of the post commands are accepted flags', () => {
   validateFlags({ command: 'thread-open', args: { 'channel-id': '1', 'native-id': NATIVE, generation: '1', ticket: 'MOB-1' } });
   validateFlags({ command: 'thread-archive', args: { 'channel-id': '1', 'native-id': NATIVE, generation: '1', 'thread-id': '2' } });
