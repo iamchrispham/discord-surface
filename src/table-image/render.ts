@@ -1,4 +1,4 @@
-import { fontCell, glyphFor, hasGlyph } from './font';
+import { glyphAtlases, glyphFor, hasGlyph, type GlyphAtlas } from './font';
 import { encodeIndexedPng } from './png';
 
 const limits = {
@@ -13,9 +13,30 @@ const limits = {
 } as const;
 
 const color = { page: 0, header: 1, body: 2, stripe: 3, ink: 4, divider: 5, headerInk: 6 } as const;
+
+function makePalette(hex: string) {
+  const colors = [...Buffer.from(hex, 'hex')];
+  const text = (background: number, ink: number) => {
+    const firstEdge = colors.length / 3;
+    for (const level of [1, 2]) {
+      for (let channel = 0; channel < 3; channel += 1) {
+        const base = colors[background * 3 + channel];
+        const stroke = colors[ink * 3 + channel];
+        colors.push(Math.round((base * (3 - level) + stroke * level) / 3));
+      }
+    }
+    return [background, firstEdge, firstEdge + 1, ink];
+  };
+  const title = text(color.page, color.ink);
+  const header = text(color.header, color.headerInk);
+  const body = text(color.body, color.ink);
+  const stripe = text(color.stripe, color.ink);
+  return { bytes: Buffer.from(colors), title, header, body, stripe };
+}
+
 const palettes = {
-  dark: Buffer.from('292b30464b572f3137383b43f0f1f4585d69ffffff', 'hex'),
-  light: Buffer.from('e9edf3253750fffffff3f6fa18263bb3bdcbffffff', 'hex')
+  dark: makePalette('292b30464b572f3137383b43f0f1f4585d69ffffff'),
+  light: makePalette('e9edf3253750fffffff3f6fa18263bb3bdcbffffff')
 } as const;
 type Theme = keyof typeof palettes;
 
@@ -27,11 +48,9 @@ export function parseTheme(value: unknown = 'dark'): Theme {
 const margin = 12;
 const paddingX = 8;
 const paddingY = 6;
-const bodyScale = 2;
-const titleScale = 3;
-const advance = fontCell.width * bodyScale;
-const lineHeight = (fontCell.height + 2) * bodyScale;
-const titledHeight = (fontCell.height + 2) * titleScale + paddingY;
+const advance = glyphAtlases.body.width;
+const lineHeight = glyphAtlases.body.height + 4;
+const titledHeight = glyphAtlases.title.height + 2 * paddingY;
 
 type Cell = string[];
 
@@ -93,7 +112,7 @@ export function renderTable(value: unknown, theme: Theme) {
     Math.min(limits.columnCharacters, Math.max(1, ...matrix.map(row => row[column].length))));
   const columnWidths = columnChars.map(chars => chars * advance + 2 * paddingX);
   const tableWidth = columnWidths.reduce((sum, column) => sum + column, 0);
-  const width = 2 * margin + Math.max(tableWidth, title.length * titleScale * fontCell.width);
+  const width = 2 * margin + Math.max(tableWidth, title.length * glyphAtlases.title.width);
   const lines = matrix.map(row => row.map((cell, column) => wrap(cell, columnChars[column])));
   const rowHeights = lines.map(row => 2 * paddingY + lineHeight * Math.max(...row.map(cell => cell.length)));
   const titleHeight = title.length ? titledHeight : 0;
@@ -102,37 +121,40 @@ export function renderTable(value: unknown, theme: Theme) {
 
   const stride = width + 1;
   const scanlines = Buffer.alloc(stride * height, color.page);
+  const palette = palettes[theme];
   const rect = (x: number, y: number, w: number, h: number, ink: number) => {
     for (let row = y; row < y + h; row += 1) {
       const start = row * stride + 1 + x;
       scanlines.fill(ink, start, start + w);
     }
   };
-  const draw = (line: Cell, x: number, y: number, scale: number, ink: number) => {
+  const draw = (line: Cell, x: number, y: number, atlas: GlyphAtlas, ink: number[]) => {
     line.forEach((char, col) => {
-      const glyph = glyphFor(char);
-      for (let row = 0; row < glyph.length; row += 1) {
-        const bits = glyph[row];
-        for (let i = 0; i < fontCell.width - 1; i += 1) {
-          if (bits & (0x40 >> i)) rect(x + (col * fontCell.width + i) * scale, y + row * scale, scale, scale, ink);
+      const glyph = glyphFor(char, atlas);
+      for (let row = 0; row < atlas.height; row += 1) {
+        const start = (y + row) * stride + 1 + x + col * atlas.width;
+        for (let column = 0; column < atlas.width; column += 1) {
+          const pixel = row * atlas.width + column;
+          const coverage = (glyph[pixel >> 2] >> (6 - 2 * (pixel % 4))) & 3;
+          if (coverage) scanlines[start + column] = ink[coverage];
         }
       }
     });
   };
 
-  draw(title, margin, margin, titleScale, color.ink);
+  draw(title, margin, margin, glyphAtlases.title, palette.title);
   let y = margin + titleHeight;
   lines.forEach((row, rowIndex) => {
     const rowHeight = rowHeights[rowIndex];
     const isHeader = rowIndex === 0;
-    const bodyBackground = rowIndex % 2 ? color.body : color.stripe;
-    const background = isHeader ? color.header : bodyBackground;
-    const ink = isHeader ? color.headerInk : color.ink;
-    rect(margin, y, tableWidth, rowHeight, background);
+    const bodyInk = rowIndex % 2 ? palette.body : palette.stripe;
+    const ink = isHeader ? palette.header : bodyInk;
+    const atlas = isHeader ? glyphAtlases.header : glyphAtlases.body;
+    rect(margin, y, tableWidth, rowHeight, ink[0]);
     let x = margin;
     row.forEach((cell, column) => {
       rect(x, y, 1, rowHeight, color.divider);
-      cell.forEach((line, index) => draw(line, x + paddingX, y + paddingY + index * lineHeight, bodyScale, ink));
+      cell.forEach((line, index) => draw(line, x + paddingX, y + paddingY + index * lineHeight, atlas, ink));
       x += columnWidths[column];
     });
     rect(x - 1, y, 1, rowHeight, color.divider);
@@ -141,5 +163,5 @@ export function renderTable(value: unknown, theme: Theme) {
 
   const unsupportedCharacters = [title, ...matrix.flat()].reduce((count, cell) =>
     count + cell.filter(char => !hasGlyph(char)).length, 0);
-  return { bytes: encodeIndexedPng(width, height, palettes[theme], scanlines), width, height, unsupportedCharacters };
+  return { bytes: encodeIndexedPng(width, height, palette.bytes, scanlines), width, height, unsupportedCharacters };
 }

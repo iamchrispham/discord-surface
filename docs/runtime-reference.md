@@ -1368,7 +1368,10 @@ can remove. The PNG at `outputFile` is ready to attach.
 Printable ASCII is drawn as text.
 Other characters, including control characters, display as a box and each counts once.
 Cells wrap at 28 characters or fewer per column, with long words continuing on the next line.
-The 8 by 16 pixel glyph cells are drawn at 2× for the table and 3× for the title.
+The table uses JetBrains Mono 2.304 Regular for body cells and Bold for column headings
+and the title. Table glyphs are drawn in 16 by 32 pixel cells and title glyphs in 24 by 48
+pixel cells, with smoothed edges at both sizes. The package includes the pre-rendered glyphs
+and the [SIL Open Font License 1.1](../src/table-image/jetbrains-mono/OFL.txt).
 Open and zoom wide images to read detail.
 
 Input limits are 512 KiB, 40 body rows, 8 columns, 256 characters per cell, and 100
@@ -1378,8 +1381,8 @@ can still produce a picture that exceeds one of these ceilings. The command name
 limit, exits with status 1, and leaves the output path untouched. Split the table or shorten
 its cells to reduce the picture size.
 
-The largest measured PNG with dense, varied text was 477,009 bytes at 2,808 × 4,272 pixels
-in either theme, below the 20 MiB post attachment limit.
+The largest of 16 measured dense tables produced an 821,945-byte PNG at 2,808 by
+4,272 pixels in either theme.
 
 Use a caption that states the main finding. For a post, save the caption in `caption.txt` and
 pass the PNG through the existing attachment flag:

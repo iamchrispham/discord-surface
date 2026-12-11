@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
+const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -114,14 +115,18 @@ test('dark is the default, light is opt-in, and both palettes contrast at every 
     const backgrounds = [png.rgb(18, 73), png.rgb(18, 121), png.rgb(18, 169)];
     assert.equal(new Set(backgrounds.map(rgb => rgb.join(','))).size, 3, `${theme} header and bands are distinct`);
     const roles = [
-      ['title', png.rgb(15, 18), png.rgb(0, 0)],
-      ['header', png.rgb(22, 82), backgrounds[0]],
-      ['first body band', png.rgb(22, 130), backgrounds[1]],
-      ['second body band', png.rgb(22, 178), backgrounds[2]]
+      ['title', 12, 12, 24, 48, png.rgb(0, 0)],
+      ['header', 20, 78, 16, 32, backgrounds[0]],
+      ['first body band', 20, 126, 16, 32, backgrounds[1]],
+      ['second body band', 20, 174, 16, 32, backgrounds[2]],
     ];
-    for (const [role, ink, background] of roles) {
-      const [lower, higher] = [luminance(ink), luminance(background)].sort((a, b) => a - b);
-      const contrast = (higher + 0.05) / (lower + 0.05);
+    for (const [role, x, y, width, height, background] of roles) {
+      const contrasts = Array.from({ length: width * height }, (_, index) => {
+        const ink = png.rgb(x + index % width, y + Math.floor(index / width));
+        const [lower, higher] = [luminance(ink), luminance(background)].sort((a, b) => a - b);
+        return (higher + 0.05) / (lower + 0.05);
+      });
+      const contrast = Math.max(...contrasts);
       assert.ok(contrast >= 4.5, `${theme} ${role} contrast: expected at least 4.5, got ${contrast.toFixed(2)}`);
     }
   }
@@ -138,30 +143,72 @@ test('invalid and missing theme values name the choices and write nothing', t =>
   }
 });
 
-test('the painted 8 by 16 cells distinguish all ASCII glyphs and have real descenders', t => {
+const glyphSource = path.join(root, 'src/table-image/jetbrains-mono/glyphs.ts');
+const ascii = Array.from({ length: 95 }, (_, index) => String.fromCharCode(index + 32)).join('');
+
+function glyphMasks({ width, height, coverage }) {
+  const pixels = width * height;
+  assert.equal(coverage.length, ascii.length * pixels / 4);
+  return new Map([...ascii].map((char, glyphIndex) => [char, Array.from({ length: pixels }, (_, index) => {
+    const offset = glyphIndex * pixels + index;
+    return (coverage[offset >> 2] >> (6 - 2 * (offset % 4))) & 3;
+  })]));
+}
+
+test('the committed JetBrains Mono data has the pinned SHA-256', () => {
+  const digest = createHash('sha256').update(fs.readFileSync(glyphSource)).digest('hex');
+  assert.equal(digest, 'c6164649e20aa4b213ac935f39a4fc898c447230e8742edc572731cfe78d8da8');
+});
+
+test('each JetBrains Mono atlas covers printable ASCII with distinct antialiased glyphs', () => {
+  const { glyphAtlases } = require('../dist/table-image/jetbrains-mono/glyphs');
+  assert.deepEqual(Object.keys(glyphAtlases), ['body', 'header', 'title']);
+  for (const [role, atlas] of Object.entries(glyphAtlases)) {
+    const glyphs = glyphMasks(atlas);
+    assert.equal(new Set([...glyphs.values()].map(mask => mask.join(''))).size, 95, role);
+    for (const [char, mask] of glyphs) {
+      assert.equal(mask.some(Boolean), char !== ' ', `${role} ${JSON.stringify(char)} ink`);
+      if (char !== ' ') assert.ok(mask.includes(3), `${role} ${char} has a full stroke`);
+    }
+    assert.ok([...glyphs.values()].some(mask => mask.includes(1) && mask.includes(2)), `${role} antialiasing`);
+  }
+});
+
+test('JetBrains Mono descenders and confusable pairs are distinct in each size and weight', () => {
+  const { glyphAtlases } = require('../dist/table-image/jetbrains-mono/glyphs');
+  for (const [role, atlas] of Object.entries(glyphAtlases)) {
+    const glyphs = glyphMasks(atlas);
+    const lastRow = char => Math.floor(glyphs.get(char).findLastIndex(Boolean) / atlas.width);
+    for (const char of 'Hx') assert.equal(lastRow(char), atlas.baseline - 1, `${role} ${char} baseline`);
+    for (const char of 'gjpqy') assert.ok(lastRow(char) >= atlas.baseline, `${role} ${char} descender`);
+    for (const [a, b] of ['Il', '1l', '0O', '!|', 'hn', 'mn']) {
+      const difference = glyphs.get(a).filter((pixel, index) => (pixel >= 2) !== (glyphs.get(b)[index] >= 2)).length;
+      assert.ok(difference >= 4, `${role} ${a}/${b} should differ by at least 4 stroke pixels, got ${difference}`);
+    }
+  }
+});
+
+test('the CLI paints each JetBrains Mono atlas at its final size and blends coverage into each band', t => {
   const f = fixture(t);
-  const ascii = Array.from({ length: 95 }, (_, i) => String.fromCharCode(i + 32)).join('');
-  const header = ascii.match(/.{19}/g);
-  const png = image(f.render({ header, rows: [] }), f.output);
+  const table = { title: 'Ig', header: ['Ig'], rows: [['Ig'], ['Ig']] };
+  const png = image(f.render(table), f.output);
   assert.equal(png.result.unsupportedCharacters, 0);
-  const background = png.pixel(18, 13);
-  const glyphs = new Map([...ascii].map((char, i) => {
-    const x = 20 + Math.floor(i / 19) * 320 + (i % 19) * 16;
-    const mask = Array.from({ length: 128 }, (_, bit) =>
-      png.pixel(x + 2 * (bit % 8), 18 + 2 * Math.floor(bit / 8)) !== background);
-    return [char, mask];
-  }));
-  assert.equal(new Set([...glyphs.values()].map(mask => mask.join(''))).size, 95);
-  for (const baseline of ['H', 'x']) {
-    assert.equal(glyphs.get(baseline).findLastIndex(Boolean) >> 3, 12, `${baseline} sets the baseline`);
-  }
-  for (const char of 'gjpqy') {
-    const lastRow = glyphs.get(char).findLastIndex(Boolean) >> 3;
-    assert.ok(lastRow > 12, `${char} should descend below row 12, got ${lastRow}`);
-  }
-  for (const [a, b] of ['Il', '1l', '0O', '!|', 'hn', 'mn']) {
-    const difference = glyphs.get(a).filter((pixel, bit) => pixel !== glyphs.get(b)[bit]).length;
-    assert.ok(difference >= 4, `${a} and ${b} should differ by at least 4 pixels, got ${difference}`);
+  const { glyphAtlases } = require('../dist/table-image/jetbrains-mono/glyphs');
+  const roles = [
+    ['title', 12, 12, png.rgb(0, 0), [240, 241, 244]],
+    ['header', 20, 78, png.rgb(18, 73), [255, 255, 255]],
+    ['body', 20, 126, png.rgb(18, 121), [240, 241, 244]],
+    ['body', 20, 174, png.rgb(18, 169), [240, 241, 244]],
+  ];
+  for (const [role, x, y, background, ink] of roles) {
+    const atlas = glyphAtlases[role];
+    const glyphs = glyphMasks(atlas);
+    for (const [column, char] of [...'Ig'].entries()) {
+      const mask = glyphs.get(char);
+      const expected = mask.map(level => background.map((channel, i) => Math.round((channel * (3 - level) + ink[i] * level) / 3)));
+      const actual = mask.map((_, i) => png.rgb(x + column * atlas.width + i % atlas.width, y + Math.floor(i / atlas.width)));
+      assert.deepEqual(actual, expected, `${role} ${char} at ${x},${y}`);
+    }
   }
 });
 
@@ -341,7 +388,7 @@ test('PNG width ceiling accepts the boundary and refuses a wider picture before 
   // Wider test cells reach the guard through the CLI despite the shipping layout's 3,736-pixel maximum.
   const preload = path.join(path.dirname(f.output), 'wide-font.cjs');
   const font = require.resolve('../dist/table-image/font');
-  fs.writeFileSync(preload, `require(${JSON.stringify(font)}).fontCell.width = 11;`);
+  fs.writeFileSync(preload, `require(${JSON.stringify(font)}).glyphAtlases.body.width = 22;`);
   function render(lastColumn, output) {
     const header = [...Array(6).fill('W'.repeat(28)), 'W'.repeat(lastColumn)];
     fs.writeFileSync(f.input, JSON.stringify({ header, rows: [] }));
