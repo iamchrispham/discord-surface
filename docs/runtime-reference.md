@@ -876,8 +876,16 @@ ready binding gets one receipt reaction on the source message. A binding that is
 when the receipt is prepared gets one reply: `Receipt: saved. Delivery was paused when this
 receipt was prepared.` Ready bindings do not get a text receipt. Text receipts are replies with
 mentions disabled and a stable nonce. Neither receipt claims that the native agent has read,
-acted on, or answered the input. Receipt delivery is independent of native forwarding and never
-retries an uncertain send. Duplicate or rejected input gets no receipt attempt.
+acted on, or answered the input. When the Gateway handles the same message again, it can make
+one more receipt attempt under the original binding if the first attempt recorded that its
+Discord write never began. The receipt can appear after the session has already answered.
+Permission refusals, uncertain sends and older records without proof that the write never began
+stay closed. So does a receipt whose initial stored channel lookup was rate limited and left its
+thread unavailable. If the retry's own channel read fails, the Gateway closes the receipt with
+the failure reason and leaves thread availability alone. It refreshes the target thread before
+retrying and records an archived thread as the reason for skipping the write. The final check
+narrows the window. Discord can still archive the thread after that check and before accepting
+the write. Rejected input gets no receipt attempt.
 
 Once the native owner records pickup, the source message also gets a 👀 reaction. A reply waits
 for the pickup to be recorded but never for the reaction. While Discord fails or rate limits
