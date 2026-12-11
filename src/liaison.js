@@ -3,6 +3,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { buildSparkCommand, runBoundedSpark } = require('./liaison-process');
 const { caughtText } = require('./discord/recovery-fetch');
+const { RECEIPT_LOOKUP_FAILURE } = require('./discord/transport-receipts');
 const { MESSAGE_STATES } = require('./state');
 const DRAFT_LABEL = 'liaison draft';
 const CATEGORIES = new Set(['delivery', 'timing', 'checks', 'context']);
@@ -53,7 +54,13 @@ function rawReceiptFor(state, receiptId) {
   };
 }
 
-function outcomeText(outcome) {
+function outcomeText({ outcome, lookupFailure } = {}) {
+  if (outcome === 'not_sent' && lookupFailure === RECEIPT_LOOKUP_FAILURE.NOT_FOUND) {
+    return 'The saved receipt delivery was recorded as not sent because the target was not found.';
+  }
+  if (outcome === 'not_sent' && lookupFailure === RECEIPT_LOOKUP_FAILURE.RATE_LIMITED) {
+    return 'The saved receipt delivery was recorded as not sent because the target lookup was rate limited.';
+  }
   const text = {
     sent: 'The saved receipt delivery was recorded as sent.',
     not_sent: 'The saved receipt delivery was recorded as not sent.',
@@ -67,7 +74,6 @@ function outcomeText(outcome) {
 
 function deriveLiaisonFacts(rawReceipt) {
   const attempt = rawReceipt.transport.attempt;
-  const outcome = rawReceipt.transport.outcome?.outcome;
   const facts = [{
     id: FACT_ID.SAVED,
     text: 'Receipt: saved for this conductor.',
@@ -80,7 +86,7 @@ function deriveLiaisonFacts(rawReceipt) {
       mandatory: true
     });
   }
-  const recordedOutcome = outcomeText(outcome);
+  const recordedOutcome = outcomeText(rawReceipt.transport.outcome ?? undefined);
   if (recordedOutcome) facts.push({ id: FACT_ID.OUTCOME, text: recordedOutcome, mandatory: true });
   const knownStates = new Set(Object.values(MESSAGE_STATES));
   const sourceState = knownStates.has(rawReceipt.source.state) ? rawReceipt.source.state : 'unknown';

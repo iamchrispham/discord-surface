@@ -4,13 +4,30 @@ const { cancelResponseBody, readRetryAfter, sendDiscordMessage } = require('./ht
 const { caughtError, caughtReader, caughtText } = require('./recovery-fetch');
 
 const isRateLimitText = text => typeof text === 'string' && /^RateLimitError(?:\[|$)/.test(text);
+const isRateLimit = read => read('status') === 429 || read('code') === 429 ||
+  isRateLimitText(read('name')) || isRateLimitText(read('message'));
+const preRequestFailures = new WeakMap();
+const RECEIPT_LOOKUP_FAILURE = Object.freeze({
+  NOT_FOUND: 'not_found',
+  RATE_LIMITED: 'rate_limited',
+  PERMISSION_DENIED: 'permission_denied'
+});
+
+function lookupFailureReason(read) {
+  const status = read('status');
+  const code = read('code');
+  if ([401, 403].includes(status) || [50001, 50013].includes(code)) return RECEIPT_LOOKUP_FAILURE.PERMISSION_DENIED;
+  if (status === 404 || [10003, 10008].includes(code)) return RECEIPT_LOOKUP_FAILURE.NOT_FOUND;
+  if (isRateLimit(read)) return RECEIPT_LOOKUP_FAILURE.RATE_LIMITED;
+  return null;
+}
 
 // A field whose getter throws says nothing about the send, so it reads as absent.
 function classifyTransportReceiptError(error, read = caughtReader(error)) {
   const [outcome, status, code] = ['outcome', 'status', 'code'].map(key => read(key));
   if (outcome === 'not_sent') return 'not_sent';
   if (outcome !== 'sent' && TRANSPORT_RECEIPT_OUTCOMES.includes(outcome)) return outcome;
-  if (status === 429 || code === 429 || isRateLimitText(read('name')) || isRateLimitText(read('message'))) return 'rate_limited';
+  if (isRateLimit(read)) return 'rate_limited';
   if ([400, 401, 403, 404].includes(status) || code === 50013) return 'rejected';
   return 'unknown';
 }
@@ -21,6 +38,7 @@ function transportReceiptText(message, attempt) {
 }
 
 async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRecoveryOperation) {
+  preRequestFailures.delete(receipt);
   const controller = new AbortController();
   gateway.receiptControllers.add(controller);
   // A stop or deadline can land after the lookup or under the target read, and no request may start after it.
@@ -29,6 +47,7 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
   };
   // Set immediately before the first call that can change Discord: a failure before it sent nothing.
   let requested = false;
+  let readingTarget = false;
   const beforeRequest = () => {
     notStopped();
     requested = true;
@@ -37,7 +56,9 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
     let sendPromise;
     const stored = gateway.state.getMessage(message.id);
     if (stored?.deliveryChannelId && stored.deliveryChannelId !== stored.channelId) {
+      readingTarget = true;
       message = await waitForRecoveryOperation(() => gateway.threadDeliveryMessage(message), controller.signal, Date.now() + gateway.recoveryTimeoutMs);
+      readingTarget = false;
       gateway.state.assertMessageCurrent(message.id, 'transport-receipt-send');
       notStopped();
     }
@@ -89,7 +110,9 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
       };
       const reactToFetchedMessage = async () => {
         const targetMessageId = receipt.targetMessageId || message.id;
+        readingTarget = true;
         const source = await message.channel.messages.fetch(targetMessageId);
+        readingTarget = false;
         gateway.state.assertMessageCurrent(message.id, 'native-ack-reaction');
         return react(source);
       };
@@ -114,7 +137,12 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
     );
   } catch (error) {
     if (requested) throw error;
-    const failure = caughtError(error);
+    const read = caughtReader(error);
+    const lookupFailure = readingTarget
+      ? lookupFailureReason(read) || lookupFailureReason(caughtReader(read('cause')))
+      : null;
+    preRequestFailures.set(receipt, { lookupFailure });
+    const failure = caughtError(error, read);
     if (!failure.outcome) failure.outcome = 'not_sent';
     throw failure;
   } finally {
@@ -133,8 +161,8 @@ function createTransportReceiptDelivery({ state, sendTransportReceipt, trackRece
     return tracked;
   }
 
-  async function issueTransportReceipt(message) {
-    const started = state.beginTransportReceipt(message.id);
+  async function issueTransportReceipt(message, options) {
+    const started = state.beginTransportReceipt(message.id, options);
     if (!started.started) return started;
     const authorized = state.authorizeTransportReceipt(message.id, started.binding);
     if (!authorized) return state.recordTransportReceiptOutcome(message.id, 'stale', { reason: 'authorization changed before receipt send' });
@@ -168,12 +196,18 @@ function createTransportReceiptDelivery({ state, sendTransportReceipt, trackRece
         : { receiptMessageId });
     } catch (error) {
       const read = caughtReader(error);
-      return state.recordTransportReceiptOutcome(message.id, classifyTransportReceiptError(error, read), { error: caughtText(error, read).slice(0, 200) });
+      const beforeRequest = preRequestFailures.get(payload);
+      const outcome = beforeRequest ? 'not_sent' : classifyTransportReceiptError(error, read);
+      return state.recordTransportReceiptOutcome(message.id, outcome, {
+        error: caughtText(error, read).slice(0, 200),
+        ...(beforeRequest?.lookupFailure ? { lookupFailure: beforeRequest.lookupFailure } : {}),
+        ...(beforeRequest && beforeRequest.lookupFailure !== RECEIPT_LOOKUP_FAILURE.PERMISSION_DENIED ? { retryable: true } : {})
+      });
     }
   }
 
-  function launchTransportReceipt(message) {
-    return trackReceiptWork(issueTransportReceipt(message));
+  function launchTransportReceipt(message, options) {
+    return trackReceiptWork(issueTransportReceipt(message, options));
   }
 
   async function waitForReceipts() {
@@ -183,4 +217,4 @@ function createTransportReceiptDelivery({ state, sendTransportReceipt, trackRece
   return { issueTransportReceipt, launchTransportReceipt, waitForReceipts };
 }
 
-module.exports = { classifyTransportReceiptError, createTransportReceiptDelivery, sendGatewayTransportReceipt };
+module.exports = { classifyTransportReceiptError, createTransportReceiptDelivery, sendGatewayTransportReceipt, RECEIPT_LOOKUP_FAILURE };
