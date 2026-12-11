@@ -188,7 +188,10 @@ async function runLiaisonDraft({ state, receiptId, signal, timeoutMs = 60000, te
     const prompt = buildPrompt(normalizedId, facts);
     const { command, args } = buildCommand({ cwd: tempDir, schemaPath, answerPath, receiptId: normalizedId, facts });
     const childResult = await runBoundedSpark({ command, args, cwd: tempDir, prompt, signal, timeoutMs, terminationGraceMs, spawnProcess, onSpawn });
-    if (!childResult.ok) return { ...base, status: 'unavailable', reason: childResult.reason };
+    if (!childResult.ok) {
+      const { reason, guidance } = childResult;
+      return { ...base, status: 'unavailable', reason, ...(guidance ? { error: guidance } : {}) };
+    }
     const answer = parseAnswer(answerPath);
     const update = validateLiaisonSelection(answer, normalizedId, facts);
     if (!update) return { ...base, status: 'unavailable', reason: 'invalid-output' };
