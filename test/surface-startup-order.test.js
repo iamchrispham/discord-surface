@@ -7,13 +7,19 @@ const { setImmediate } = require('node:timers/promises');
 const { ChannelType } = require('discord.js');
 const { recordNativeAcknowledgment } = require('../src/acknowledgment');
 const { DiscordGateway } = require('../src/discord');
-const { CODEX_ID, fixture, discordMessage, historyPermissions } = require('./surface-fixtures');
+const { createOwnerAdmission } = require('../src/discord/owner-admission');
+const { SurfaceState } = require('../src/state');
+const { staticConductorMarker } = require('../src/topic');
+const { CODEX_ID, SUCCESSOR_ID, fixture, discordMessage, historyPermissions } = require('./surface-fixtures');
 
-function startupFixture(t, threaded, loginIds = ['2001']) {
+function startupFixture(t, threaded, loginIds = ['2001'], {
+  recoveryIds = ['2001', '2002'], beforeLiveSuccessor, bindingMetadata
+} = {}) {
   const { dir, state } = fixture();
   const parentId = '1000';
   const channelId = threaded ? '1100' : parentId;
-  state.bind({ channelId: parentId, guildId: 'guild-1', provider: 'codex', nativeId: CODEX_ID, workspace: dir }, { intakeCutoff: '100' });
+  state.bind({ channelId: parentId, guildId: 'guild-1', provider: 'codex', nativeId: CODEX_ID, workspace: dir, ...bindingMetadata },
+    { intakeCutoff: '100' });
   state.setIntakeBaseline(parentId, '100', 'fixture');
   state.markIntakeBoundary(parentId, 'ready');
   if (threaded) {
@@ -24,6 +30,7 @@ function startupFixture(t, threaded, loginIds = ['2001']) {
   fs.writeFileSync(secret, 'DISCORD_TOKEN=fixture-token\n', { mode: 0o600 });
   const parent = {
     id: parentId, guildId: 'guild-1', type: ChannelType.GuildText, isThread: () => false,
+    ...(bindingMetadata && { topic: staticConductorMarker({ provider: 'codex', ...bindingMetadata }) }),
     permissionsFor: () => historyPermissions(), messages: { async fetch() { return { async react() {} }; } },
     async send() { return { id: 'fixture-reply' }; }
   };
@@ -32,20 +39,21 @@ function startupFixture(t, threaded, loginIds = ['2001']) {
   } : parent;
   const message = id => ({ ...discordMessage({ id, channelId }), channel });
   const dispatched = [];
+  const dispatchOwners = new Map();
   const firstObservation = Promise.withResolvers();
   const client = Object.assign(new EventEmitter(), {
     user: { id: 'bot-1' },
     async login() { for (const id of loginIds) client.emit('messageCreate', message(id)); },
     async destroy() {},
     channels: { async fetch(id) {
-      if (id === channelId && dispatched[0] === '2001') {
+      if (id === channelId && dispatched.includes('2001')) {
         await firstObservation.promise;
         await setImmediate();
       }
       return id === channelId ? channel : parent;
     } }
   });
-  const history = [...new Set(['2001', '2002', ...loginIds])].map(message);
+  const history = [...new Set([...recoveryIds, ...loginIds])].map(message);
   const gateway = new DiscordGateway({
     state, client,
     async fetchHistory(target, { after }) {
@@ -54,7 +62,9 @@ function startupFixture(t, threaded, loginIds = ['2001']) {
     providers: { codex: {
       async dispatch(input) {
         dispatched.push(input.id);
+        dispatchOwners.set(input.id, input.nativeId);
         if (input.id === '2001' && !loginIds.includes('2003')) {
+          beforeLiveSuccessor?.(state, parentId);
           client.emit('messageCreate', message('2003'));
           await setImmediate();
         }
@@ -71,7 +81,7 @@ function startupFixture(t, threaded, loginIds = ['2001']) {
     try { await gateway.stop(); }
     finally { state.close(); fs.rmSync(dir, { recursive: true, force: true }); }
   });
-  return { gateway, state, secret, dispatched };
+  return { gateway, state, secret, dispatched, dispatchOwners, client };
 }
 
 for (const threaded of [false, true]) {
@@ -123,4 +133,163 @@ test('startup retries an owner queue read failure before dispatching the queued 
   await recheck();
   await gateway.consumer.waitForNativeWork();
   assert.deepEqual(dispatched, ['2001', '2002', '2003']);
+});
+
+async function startWithHeldPredecessor(t, beforeLiveSuccessor, bindingMetadata) {
+  const context = startupFixture(t, false, ['2001'], { recoveryIds: ['2001'], beforeLiveSuccessor, bindingMetadata });
+  const { gateway, state, secret, dispatched } = context;
+  await gateway.start(secret);
+  await gateway.reconcilePending(undefined, { allowPaused: true, readyOnly: true });
+  await gateway.consumer.waitForNativeWork();
+  assert.deepEqual(dispatched, ['2001']);
+  assert.equal(state.getMessage('2003').state, 'accepted');
+  return context;
+}
+
+function acceptPredecessor(state, channelId) {
+  const result = state.acceptDiscordMessage({
+    id: '2002', channelId, guildId: 'guild-1', authorId: 'operator-1', isBot: false, content: 'earlier input'
+  });
+  assert.equal(result.accepted, true, result.reason);
+  return result.message;
+}
+
+for (const startsReady of [true, false]) {
+  const route = startsReady ? 'ready' : 'initially unready';
+  test(`deleting an enrolled thread that was ${route} releases the waiting parent`, { timeout: 8000 }, async t => {
+    const { gateway, state, dispatched, client } = await startWithHeldPredecessor(t, (store, parentId) => {
+      const binding = store.getBinding(parentId);
+      store.enrollThread({ threadId: '1100', parentChannelId: parentId, guildId: 'guild-1', adoptionCutoff: '1100' }, binding);
+      store.setThreadBaseline('1100', null, binding);
+      store.markThreadBoundary('1100', 'ready');
+      acceptPredecessor(store, '1100');
+      if (!startsReady) store.markThreadBoundary('1100', 'pending');
+    });
+    if (!startsReady) {
+      assert.equal(state.getMessageRoute('1100').ready, false);
+      state.markThreadBoundary('1100', 'ready');
+      await setImmediate();
+      assert.deepEqual(dispatched, ['2001'], 'readiness alone leaves accepted custody with the predecessor');
+    }
+    client.emit('threadDelete', { id: '1100' });
+    await setImmediate();
+    await gateway.consumer.waitForNativeWork();
+    assert.equal(state.getMessage('2002').state, 'reply_failed');
+    assert.deepEqual(dispatched, ['2001', '2003']);
+  });
+}
+
+test('rejecting an unattempted predecessor wakes its waiting successor at commit', { timeout: 8000 }, async t => {
+  const { gateway, state, dispatched } = await startWithHeldPredecessor(t, acceptPredecessor);
+  const { id: messageId, nativeId, generation } = state.getMessage('2002');
+  const disposition = state.reconcileAcceptedNotExecuted({ messageId, nativeId, generation, evidenceScope: 'fixture unattempted' });
+  assert.equal(disposition.message.state, 'rejected');
+  await setImmediate();
+  await gateway.consumer.waitForNativeWork();
+  assert.deepEqual(dispatched, ['2001', '2003']);
+});
+
+test('transferred accepted work is readmitted in order under the successor generation', { timeout: 8000 }, async t => {
+  const conductor = { conductorId: 'fixture-conductor', repoKey: 'repo:fixture' };
+  const { gateway, state, dispatched, dispatchOwners } = await startWithHeldPredecessor(t, acceptPredecessor, conductor);
+  const { provider, generation, workspace } = state.getBinding('1000');
+  const successor = state.handoffConductor({
+    ...conductor, channelId: '1000', provider, workspace, fromNativeId: CODEX_ID,
+    fromGeneration: generation, nativeId: SUCCESSOR_ID, handoffId: 'fixture-handoff', carryAcceptedHuman: true
+  });
+  assert.equal(state.getMessage('2003').generation, successor.generation);
+  state.markIntakeBoundary('1000', 'ready');
+  await gateway.reconcilePending(undefined, { readyOnly: true });
+  await gateway.consumer.waitForNativeWork();
+  assert.deepEqual(dispatched, ['2001', '2002', '2003']);
+  assert.equal(dispatchOwners.get('2002'), SUCCESSOR_ID);
+  assert.equal(dispatchOwners.get('2003'), SUCCESSOR_ID);
+});
+
+test('a bounded owner recheck sees an uncertain predecessor resolved by another store connection', { timeout: 8000 }, async t => {
+  let recheck;
+  const { gateway, state, secret, dispatched } = startupFixture(t, false, ['2001'], {
+    recoveryIds: ['2001'],
+    beforeLiveSuccessor(store, parentId) {
+      acceptPredecessor(store, parentId);
+      assert.equal(store.claimDispatch('2002').claimed, true);
+      store.markUncertain('2002', new Error('fixture outcome is unknown'));
+    }
+  });
+  const retry = gateway.recoveryHandoff.retry;
+  t.mock.method(gateway.recoveryHandoff, 'retry', (key, task, ...failure) => {
+    if (key === 'owner predecessors') recheck = task;
+    else retry(key, task, ...failure);
+  });
+  await gateway.start(secret);
+  await gateway.reconcilePending(undefined, { allowPaused: true, readyOnly: true });
+  await gateway.consumer.waitForNativeWork();
+  assert.deepEqual(dispatched, ['2001']);
+  assert.equal(state.getMessage('2002').state, 'uncertain');
+  assert.equal(typeof recheck, 'function');
+  const firstCheck = recheck;
+  recheck = undefined;
+  firstCheck();
+  assert.deepEqual(dispatched, ['2001']);
+  assert.equal(typeof recheck, 'function', 'an unfinished predecessor keeps the retry armed');
+  const writer = new SurfaceState(state.dbPath, { requireCurrentSchema: true });
+  try { assert.equal(writer.reconcileUncertain('2002', 'failed').state, 'dispatch_failed'); }
+  finally { writer.close(); }
+  const secondCheck = recheck;
+  recheck = undefined;
+  secondCheck();
+  await gateway.consumer.waitForNativeWork();
+  assert.deepEqual(dispatched, ['2001', '2003']);
+  assert.equal(recheck, undefined, 'an empty queue ends the retry');
+});
+
+for (const threaded of [false, true]) {
+  const route = threaded ? 'thread' : 'channel';
+  test(`an older tracked reply does not mask a startup predecessor in a ${route}`, { timeout: 8000 }, async t => {
+    const { gateway, state, secret, dispatched } = startupFixture(t, threaded, ['1999', '2001']);
+    const endReply = Promise.withResolvers();
+    const sendReply = gateway.sendReply.bind(gateway);
+    t.mock.method(gateway, 'sendReply', async (message, reply) => {
+      if (message.id === '1999') await endReply.promise;
+      return sendReply(message, reply);
+    });
+    try {
+      await gateway.start(secret);
+      await gateway.reconcilePending(undefined, { allowPaused: true, readyOnly: true });
+      assert.equal(state.getMessage('1999').state, 'replying');
+      assert.deepEqual(dispatched, ['1999', '2001', '2002', '2003']);
+    } finally {
+      endReply.resolve();
+    }
+  });
+}
+
+test('a predecessor read failure without a retry callback starts both waiting entries', () => {
+  const rows = ['2001', '2002', '2003'].map(id => ({
+    id, provider: 'codex', nativeId: CODEX_ID, channelId: '1000', createdAt: 'same', state: 'accepted'
+  }));
+  const started = [];
+  const finish = new Map();
+  let fail = false;
+  const state = {
+    getMessage: id => rows.find(row => row.id === id),
+    getMessageRowId: Number,
+    listMessagesInStates() {
+      if (fail) throw new Error('fixture store read failed');
+      return rows;
+    }
+  };
+  const queue = createOwnerAdmission({ state, compareDiscordIds: (left, right) => Number(left) - Number(right) });
+  for (const row of rows) {
+    queue.enqueueOwnerWork(row, null, done => {
+      started.push(row.id);
+      finish.set(row.id, () => { row.state = 'reply_ready'; done(); });
+    });
+  }
+  assert.deepEqual(started, ['2001']);
+  fail = true;
+  finish.get('2001')();
+  finish.get('2002')();
+  assert.deepEqual(started, ['2001', '2002', '2003']);
+  finish.get('2003')();
 });
