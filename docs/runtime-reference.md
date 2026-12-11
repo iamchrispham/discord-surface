@@ -1351,6 +1351,11 @@ in each row as in the header. A table can have a header and zero body rows.
 node src/cli.js table-image --input-file table.json --output-file table.png
 ```
 
+The default theme is dark. Add `--theme light` for a light picture, or `--theme dark`
+to select dark explicitly. Any other theme is refused without writing a file.
+See the [dark example](examples/table-image-664.png) and
+[light example](examples/table-image-664-light.png) from the [same JSON](examples/table-image-664.json).
+
 Use a fresh output path on a volume that supports hard links. If the volume rejects hard
 links, the command reports the operating system's link error, such as `ENOTSUP`, exits with
 status 1 and leaves the output path untouched. Choose a path on another volume.
@@ -1363,12 +1368,13 @@ can remove. The PNG at `outputFile` is ready to attach.
 Printable ASCII is drawn as text.
 Other characters, including control characters, display as a box and each counts once.
 Cells wrap at 28 characters or fewer per column, with long words continuing on the next line.
-The PNG works as the same attachment in either theme. Open and zoom wide images to read detail.
+The 8 by 16 pixel glyph cells are drawn at 2× for the table and 3× for the title.
+Open and zoom wide images to read detail.
 
 Limits are 512 KiB of input, 40 body rows, 8 columns, 256 characters per cell, and 100
-characters in the title. The PNG is limited to 2,048 pixels wide, 3,072 pixels high and
-3,000,000 total pixels, which keeps its file size below 3 MiB. A limit violation names the
-limit and leaves the output path untouched.
+characters in the title. At those limits, including wrapping, the PNG is at most 3,736
+pixels wide, 25,668 pixels high and 95,895,648 pixels in total. A limit violation names
+the limit and leaves the output path untouched.
 
 Use a caption that states the main finding. For a post, save the caption in `caption.txt` and
 pass the PNG through the existing attachment flag:

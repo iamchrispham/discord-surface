@@ -1,4 +1,4 @@
-import { glyphFor, hasGlyph } from './font';
+import { fontCell, glyphFor, hasGlyph } from './font';
 import { encodeIndexedPng } from './png';
 
 const limits = {
@@ -6,21 +6,37 @@ const limits = {
   columns: 8,
   cellCharacters: 256,
   titleCharacters: 100,
-  columnCharacters: 28,
-  width: 2048,
-  height: 3072,
-  pixels: 3_000_000
+  columnCharacters: 28
 } as const;
 
-const color = { page: 0, header: 1, white: 2, stripe: 3, ink: 4, divider: 5 } as const;
-const palette = Buffer.from('e9edf317283efffffff3f6fa18263bc2ccd9', 'hex');
+const color = { page: 0, header: 1, body: 2, stripe: 3, ink: 4, divider: 5, headerInk: 6 } as const;
+const palettes = {
+  dark: Buffer.from('292b30464b572f3137383b43f0f1f4585d69ffffff', 'hex'),
+  light: Buffer.from('e9edf3253750fffffff3f6fa18263bb3bdcbffffff', 'hex')
+} as const;
+type Theme = keyof typeof palettes;
+
+export function parseTheme(value: unknown = 'dark'): Theme {
+  if (value === 'dark' || value === 'light') return value;
+  throw new Error('--theme must be dark or light');
+}
+
 const margin = 12;
 const paddingX = 8;
 const paddingY = 6;
 const bodyScale = 2;
 const titleScale = 3;
-const advance = 6 * bodyScale;
-const lineHeight = 9 * bodyScale;
+const advance = fontCell.width * bodyScale;
+const lineHeight = (fontCell.height + 2) * bodyScale;
+const titledHeight = (fontCell.height + 2) * titleScale + paddingY;
+// Two consecutive non-final wraps consume at least columnCharacters + 2 characters.
+const wrapPairs = Math.ceil((limits.cellCharacters - limits.columnCharacters) / (limits.columnCharacters + 2));
+const maxRowHeight = 2 * paddingY + (2 * wrapPairs + 1) * lineHeight;
+const maxWidth = 2 * margin + Math.max(
+  limits.columns * (limits.columnCharacters * advance + 2 * paddingX),
+  limits.titleCharacters * titleScale * fontCell.width
+);
+const maxHeight = 2 * margin + titledHeight + (limits.rows + 1) * maxRowHeight;
 
 type Cell = string[];
 
@@ -69,21 +85,20 @@ function wrap(cell: Cell, width: number): Cell[] {
 }
 
 function assertPictureSize(width: number, height: number): void {
-  if (width > limits.width) throw new Error('PNG width exceeds 2048 pixels');
-  if (height > limits.height) throw new Error('PNG height exceeds 3072 pixels');
-  if (width * height > limits.pixels) throw new Error('PNG area exceeds 3,000,000 pixels');
+  if (width > maxWidth) throw new Error(`PNG width exceeds ${maxWidth} pixels`);
+  if (height > maxHeight) throw new Error(`PNG height exceeds ${maxHeight} pixels`);
 }
 
-export function renderTable(value: unknown) {
+export function renderTable(value: unknown, theme: Theme) {
   const { title, matrix } = readTable(value);
   const columnChars = matrix[0].map((_, column) =>
     Math.min(limits.columnCharacters, Math.max(1, ...matrix.map(row => row[column].length))));
   const columnWidths = columnChars.map(chars => chars * advance + 2 * paddingX);
   const tableWidth = columnWidths.reduce((sum, column) => sum + column, 0);
-  const width = 2 * margin + Math.max(tableWidth, title.length * titleScale * 6);
+  const width = 2 * margin + Math.max(tableWidth, title.length * titleScale * fontCell.width);
   const lines = matrix.map(row => row.map((cell, column) => wrap(cell, columnChars[column])));
   const rowHeights = lines.map(row => 2 * paddingY + lineHeight * Math.max(...row.map(cell => cell.length)));
-  const titleHeight = title.length ? 9 * titleScale + paddingY : 0;
+  const titleHeight = title.length ? titledHeight : 0;
   const height = 2 * margin + titleHeight + rowHeights.reduce((sum, row) => sum + row, 0);
   assertPictureSize(width, height);
 
@@ -99,9 +114,9 @@ export function renderTable(value: unknown) {
     line.forEach((char, col) => {
       const glyph = glyphFor(char);
       for (let row = 0; row < glyph.length; row += 1) {
-        const bits = parseInt(glyph[row], 32);
-        for (let i = 0; i < 5; i += 1) {
-          if (bits & (16 >> i)) rect(x + (col * 6 + i) * scale, y + row * scale, scale, scale, ink);
+        const bits = glyph[row];
+        for (let i = 0; i < fontCell.width - 1; i += 1) {
+          if (bits & (0x40 >> i)) rect(x + (col * fontCell.width + i) * scale, y + row * scale, scale, scale, ink);
         }
       }
     });
@@ -112,8 +127,9 @@ export function renderTable(value: unknown) {
   lines.forEach((row, rowIndex) => {
     const rowHeight = rowHeights[rowIndex];
     const isHeader = rowIndex === 0;
-    const background = isHeader ? color.header : (rowIndex % 2 ? color.white : color.stripe);
-    const ink = isHeader ? color.white : color.ink;
+    const bodyBackground = rowIndex % 2 ? color.body : color.stripe;
+    const background = isHeader ? color.header : bodyBackground;
+    const ink = isHeader ? color.headerInk : color.ink;
     rect(margin, y, tableWidth, rowHeight, background);
     let x = margin;
     row.forEach((cell, column) => {
@@ -127,5 +143,5 @@ export function renderTable(value: unknown) {
 
   const unsupportedCharacters = [title, ...matrix.flat()].reduce((count, cell) =>
     count + cell.filter(char => !hasGlyph(char)).length, 0);
-  return { bytes: encodeIndexedPng(width, height, palette, scanlines), width, height, unsupportedCharacters };
+  return { bytes: encodeIndexedPng(width, height, palettes[theme], scanlines), width, height, unsupportedCharacters };
 }

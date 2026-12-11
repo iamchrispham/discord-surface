@@ -25,9 +25,9 @@ function fixture(t) {
   return {
     input,
     output: path.join(dir, 'table.png'),
-    render(table, output = path.join(dir, 'table.png')) {
+    render(table, output = path.join(dir, 'table.png'), ...options) {
       fs.writeFileSync(input, JSON.stringify(table));
-      return run('table-image', '--input-file', input, '--output-file', output);
+      return run('table-image', '--input-file', input, '--output-file', output, ...options);
     }
   };
 }
@@ -60,8 +60,12 @@ function image(result, file) {
   assert.deepEqual([...chunks.get('IHDR').subarray(8)], [8, 3, 0, 0, 0]);
   const scanlines = inflateSync(chunks.get('IDAT'));
   assert.equal(scanlines.length, (width + 1) * height);
-  return { bytes, width, height, result: JSON.parse(result.stdout), scanlines,
-    pixel: (x, y) => scanlines[y * (width + 1) + 1 + x] };
+  const pixel = (x, y) => scanlines[y * (width + 1) + 1 + x];
+  const rgb = (x, y) => {
+    const offset = 3 * pixel(x, y);
+    return [...chunks.get('PLTE').subarray(offset, offset + 3)];
+  };
+  return { bytes, width, height, result: JSON.parse(result.stdout), scanlines, pixel, rgb };
 }
 
 test('the published command has help and writes a titled, aligned PNG to the named path', t => {
@@ -76,9 +80,86 @@ test('the published command has help and writes a titled, aligned PNG to the nam
   assert.equal(untitled.pixel(0, 0), untitled.pixel(0, untitled.height - 1));
   const darkColumns = y => Array.from({ length: untitled.width }, (_, x) => untitled.pixel(x, y))
     .map((color, x, row) => color !== row[x - 1] ? x : -1).filter(x => x >= 0);
-  assert.deepEqual(darkColumns(13), darkColumns(43), 'column dividers align through the header and body');
+  assert.deepEqual(darkColumns(13), darkColumns(61), 'column dividers align through the header and body');
   assert.equal(withTitle.result.unsupportedCharacters, 0);
   assert.equal(Object.hasOwn(withTitle.result, 'cleanupWarning'), false);
+});
+
+function luminance(rgb) {
+  const [red, green, blue] = rgb.map(byte => {
+    const level = byte / 255;
+    return level <= 0.04045 ? level / 12.92 : ((level + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+}
+
+test('dark is the default, light is opt-in, and both palettes contrast at every text role', t => {
+  const f = fixture(t);
+  const table = { title: 'I', header: ['I'], rows: [['I'], ['I']] };
+  const dark = image(f.render(table), f.output);
+  const explicitDark = f.output + '.dark.png';
+  assert.deepEqual(image(f.render(table, explicitDark, '--theme', 'dark'), explicitDark).bytes, dark.bytes);
+  const lightPath = f.output + '.light.png';
+  const light = image(f.render(table, lightPath, '--theme', 'light'), lightPath);
+  const repeat = f.output + '.repeat.png';
+  assert.deepEqual(image(f.render(table, repeat, '--theme=light'), repeat).bytes, light.bytes);
+  assert.ok(luminance(dark.rgb(0, 0)) < 0.08, 'the default page is dark');
+  assert.ok(luminance(light.rgb(0, 0)) > 0.75, 'the opt-in page is light');
+  assert.deepEqual(light.scanlines, dark.scanlines, 'the theme only changes the palette');
+
+  for (const [theme, png] of [['dark', dark], ['light', light]]) {
+    const backgrounds = [png.rgb(18, 73), png.rgb(18, 121), png.rgb(18, 169)];
+    assert.equal(new Set(backgrounds.map(rgb => rgb.join(','))).size, 3, `${theme} header and bands are distinct`);
+    const roles = [
+      ['title', png.rgb(15, 18), png.rgb(0, 0)],
+      ['header', png.rgb(22, 82), backgrounds[0]],
+      ['first body band', png.rgb(22, 130), backgrounds[1]],
+      ['second body band', png.rgb(22, 178), backgrounds[2]]
+    ];
+    for (const [role, ink, background] of roles) {
+      const [lower, higher] = [luminance(ink), luminance(background)].sort((a, b) => a - b);
+      const contrast = (higher + 0.05) / (lower + 0.05);
+      assert.ok(contrast >= 4.5, `${theme} ${role} contrast: expected at least 4.5, got ${contrast.toFixed(2)}`);
+    }
+  }
+});
+
+test('invalid and missing theme values name the choices and write nothing', t => {
+  const f = fixture(t);
+  const table = { header: ['Item'], rows: [] };
+  for (const options of [['--theme', 'dusk'], ['--theme'], ['--theme=']]) {
+    const result = f.render(table, f.output, ...options);
+    assert.equal(result.status, 1, result.stdout);
+    assert.match(result.stderr, /--theme must be dark or light/);
+    assert.deepEqual(fs.readdirSync(path.dirname(f.output)), ['table.json']);
+  }
+});
+
+test('the painted 8 by 16 cells distinguish all ASCII glyphs and have real descenders', t => {
+  const f = fixture(t);
+  const ascii = Array.from({ length: 95 }, (_, i) => String.fromCharCode(i + 32)).join('');
+  const header = ascii.match(/.{19}/g);
+  const png = image(f.render({ header, rows: [] }), f.output);
+  assert.equal(png.result.unsupportedCharacters, 0);
+  const background = png.pixel(18, 13);
+  const glyphs = new Map([...ascii].map((char, i) => {
+    const x = 20 + Math.floor(i / 19) * 320 + (i % 19) * 16;
+    const mask = Array.from({ length: 128 }, (_, bit) =>
+      png.pixel(x + 2 * (bit % 8), 18 + 2 * Math.floor(bit / 8)) !== background);
+    return [char, mask];
+  }));
+  assert.equal(new Set([...glyphs.values()].map(mask => mask.join(''))).size, 95);
+  for (const baseline of ['H', 'x']) {
+    assert.equal(glyphs.get(baseline).findLastIndex(Boolean) >> 3, 12, `${baseline} sets the baseline`);
+  }
+  for (const char of 'gjpqy') {
+    const lastRow = glyphs.get(char).findLastIndex(Boolean) >> 3;
+    assert.ok(lastRow > 12, `${char} should descend below row 12, got ${lastRow}`);
+  }
+  for (const [a, b] of ['Il', '1l', '0O', '!|', 'hn', 'mn']) {
+    const difference = glyphs.get(a).filter((pixel, bit) => pixel !== glyphs.get(b)[bit]).length;
+    assert.ok(difference >= 4, `${a} and ${b} should differ by at least 4 pixels, got ${difference}`);
+  }
 });
 
 test('a partial PNG write leaves no output or staging and permits a retry', t => {
@@ -205,19 +286,15 @@ test('wraps long cells, paints the last line and produces identical PNG bytes of
   assert.notDeepEqual(first.scanlines, alternate.scanlines, 'last glyph survives wrapping');
   const shortPath = f.output + '.short.png';
   const short = image(f.render({ ...table, rows: [['A'.repeat(28), 'Ready']] }, shortPath), shortPath);
-  assert.equal(first.height - short.height, 18, 'wrap adds one text line inside the row');
+  assert.equal(first.height - short.height, 36, 'wrap adds one text line inside the row');
 });
 
-test('limits name the offending dimension and leave no output', async t => {
-  const manyCells = Array(8).fill('A'.repeat(256));
+test('input limits name the offending dimension and leave no output', async t => {
   const cases = [
     ['rows', { header: ['A'], rows: Array.from({ length: 41 }, () => ['x']) }, /40 body rows/],
     ['columns', { header: Array(9).fill('A'), rows: [] }, /8 columns/],
     ['cell', { header: ['A'], rows: [['x'.repeat(257)]] }, /256 characters/],
-    ['title', { title: 'x'.repeat(101), header: ['A'], rows: [] }, /100 characters/],
-    ['picture width', { header: manyCells, rows: [] }, /PNG width.*2048 pixels/],
-    ['picture height', { header: ['A'], rows: Array.from({ length: 17 }, () => ['x'.repeat(256)]) }, /PNG height.*3072 pixels/],
-    ['picture area', { header: manyCells.slice(0, 5), rows: Array.from({ length: 12 }, () => manyCells.slice(0, 5)) }, /3,000,000 pixels/]
+    ['title', { title: 'x'.repeat(101), header: ['A'], rows: [] }, /100 characters/]
   ];
   for (const [name, table, expected] of cases) await t.test(name, sub => {
     const f = fixture(sub);
@@ -226,6 +303,23 @@ test('limits name the offending dimension and leave no output', async t => {
     assert.match(result.stderr, expected);
     assert.equal(fs.existsSync(f.output), false);
   });
+});
+
+test('60 text cells clear 960 pixels and the most wraps fit at every input limit', t => {
+  const f = fixture(t);
+  const wide = ['A', 'B', 'C'].map(char => char.repeat(20));
+  assert.ok(image(f.render({ header: wide, rows: [] }), f.output).width >= 960);
+
+  const longestWrap = ('A ' + 'B'.repeat(27) + ' ').repeat(8) + 'A'.repeat(16);
+  assert.equal(longestWrap.length, 256);
+  const row = Array(8).fill(longestWrap);
+  const output = f.output + '.max.png';
+  const result = f.render({ title: 'T'.repeat(100), header: row, rows: Array(40).fill(row) }, output);
+  assert.equal(result.status, 0, result.stderr);
+  const png = JSON.parse(result.stdout);
+  assert.deepEqual([png.width, png.height], [3736, 25668]);
+  assert.equal(png.bytes, fs.statSync(output).size);
+  assert.ok(png.bytes < 4 * 1024 * 1024, `maximum dimensions should render below 4 MiB, got ${png.bytes} bytes`);
 });
 
 test('a malformed or oversized input and an occupied output are refused without changing files', t => {
@@ -321,12 +415,27 @@ test('existing post and reply file options carry the same generated PNG next to 
   assert.deepEqual(calls[0].files?.[0]?.attachment, png.bytes, 'reply preserves the attached PNG');
 });
 
-test('the runtime reference gives the runnable file command, format, limits and both attachment examples', () => {
+test('the runtime reference gives the runnable file command, themes, limits and both attachment examples', () => {
   const docs = fs.readFileSync(path.join(root, 'docs', 'runtime-reference.md'), 'utf8');
   const section = docs.split('### Table images\n')[1]?.split('\n### ')[0] ?? '';
   assert.match(section, /node src\/cli\.js table-image --input-file table.json --output-file table.png/);
+  assert.match(section, /--theme light/);
+  assert.match(section, /--theme dark/);
   assert.match(section, /"header".*"rows"/s);
-  for (const limit of ['40', '8', '256', '100', '512 KiB', '2,048', '3,000,000']) assert.ok(section.includes(limit), limit);
+  for (const limit of ['40', '8', '256', '100', '512 KiB', '3,736', '25,668', '95,895,648']) {
+    assert.ok(section.includes(limit), limit);
+  }
   assert.match(section, /--attachment-file [^\n]*table\.png/);
   assert.match(section, /"files": \["[^"]*table\.png"\]/);
+});
+
+test('both committed example PNGs reproduce from the documented JSON with the CLI', t => {
+  const f = fixture(t);
+  const base = path.join(root, 'docs/examples/table-image-664');
+  for (const [theme, example] of [['dark', base + '.png'], ['light', base + '-light.png']]) {
+    const output = f.output + `.${theme}.png`;
+    const result = run('table-image', '--input-file', base + '.json', '--output-file', output, '--theme', theme);
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(fs.readFileSync(output).equals(fs.readFileSync(example)), `${theme} example bytes differ`);
+  }
 });
