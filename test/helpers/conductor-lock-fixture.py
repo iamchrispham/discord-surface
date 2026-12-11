@@ -56,7 +56,11 @@ def main():
         if not held or slot['owner'] == args.owner or now - slot['beat'] < stale_seconds:
             parser.error('steal requires a different, stale holder')
 
-    slot.update(state='FREE' if args.verb == 'release' else 'HELD', owner=args.owner, beat=int(now))
+    if args.verb == 'release':
+        slot.update(state='RELEASED', owner=None, socket=None, claims='')
+    else:
+        slot.update(state='HELD', owner=args.owner)
+    slot.update(beat=int(now), note=args.note)
     slot['history'].append({
         'at': datetime.fromtimestamp(now, timezone.utc).isoformat(),
         'verb': args.verb, 'who': args.owner, 'note': args.note,

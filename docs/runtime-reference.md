@@ -923,6 +923,9 @@ node src/cli.js liaison draft \
 `--receipt-id` accepts the source Discord message ID or the numeric SQLite receipt row ID. Both
 forms must resolve to one persisted transport receipt.
 
+The preview looks for `codex` on `PATH` by default. If the executable is elsewhere, set
+`DISCORD_SURFACE_LIAISON_COMMAND` to its absolute path in the environment of this command.
+
 During login and reconnect, messages are durably held while a persisted Discord watermark is
 backfilled. Adoption starts at the newest observed message, so pre-adoption history is not
 executed. Backfill is bounded at 100 messages per page, 10 pages, 1,000 messages, or 30 seconds.

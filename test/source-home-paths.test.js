@@ -6,7 +6,8 @@ const path = require('node:path');
 const test = require('node:test');
 
 const ROOT = path.resolve(__dirname, '..');
-const SCAN_PATHS = ['src', 'test', 'scripts', 'docs', ':(top,glob)*.md'];
+const SCAN_PATHS = ['src', 'test', 'scripts', 'docs', ':(top,glob)*'];
+// Literal text only. Tilde expansion and concatenated strings are outside this check.
 const HOME_USER = String.raw`(/(Users|home)/|[[:alpha:]]:[\\/]+[Uu][Ss][Ee][Rr][Ss][\\/]+)[[:alnum:]_.@+-]+`;
 const LOCAL_GIT_VARIABLES = new Set(execFileSync('git', ['rev-parse', '--local-env-vars'], {
   encoding: 'utf8', timeout: 5000,
@@ -36,7 +37,7 @@ function homePaths(root) {
   return [...hits].sort();
 }
 
-test('tracked source, tests, scripts and docs use portable home paths', () => {
+test('tracked source, tests, scripts, docs and root files use portable home paths', () => {
   assert.deepEqual(homePaths(ROOT), []);
 });
 
@@ -61,15 +62,21 @@ test('home path scan reads tracked working and staged text, with the named place
   git(['init', '-q']);
   write('docs/setup.md', placeholder);
   write('INSTALL.md', nearPlaceholder);
+  write('package.json', JSON.stringify({ scripts: { build: linux } }));
+  write('.root-config', 'clean');
   write('scripts/start.sh', [windows, escapedWindows].join('\n'));
   write('test/seed.js', linux);
   write('src/main.js', 'clean');
   git(['add', '.']);
   write('src/main.js', mac);
   write('test/seed.js', 'clean');
+  write('package.json', '{}');
+  write('.root-config', mac);
   write('untracked.md', mac);
   assert.deepEqual(homePaths(root), [
+    `.root-config:1 ${path.posix.dirname(mac)}`,
     `INSTALL.md:1 ${path.posix.dirname(nearPlaceholder)}`,
+    `package.json:1 ${path.posix.dirname(linux)}`,
     'scripts/start.sh:1 ' + ['C:', 'Users', 'builder'].join('\\'),
     'scripts/start.sh:2 ' + ['D:', 'Users', 'developer'].join('\\\\'),
     `src/main.js:1 ${path.posix.dirname(mac)}`,

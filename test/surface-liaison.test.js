@@ -212,13 +212,14 @@ test('simulated: public liaison command returns deterministic null for unknown r
 
 function previewWithPath(bin, dir, env = {}) {
   const result = spawnSync(process.execPath, [CLI_PATH, 'liaison', 'draft', '--state-dir', dir, '--receipt-id', '101'], {
-    env: { ...process.env, ...env, PATH: bin }, encoding: 'utf8', timeout: CHILD_KILL_MS
+    env: { ...process.env, DISCORD_SURFACE_LIAISON_COMMAND: '', ...env, PATH: bin },
+    encoding: 'utf8', timeout: CHILD_KILL_MS
   });
   assert.equal(result.status, 0, result.error?.message || result.stderr);
   return JSON.parse(result.stdout);
 }
 
-test('public liaison uses the Codex CLI on PATH', t => {
+function previewFixture(t) {
   const { state, dir } = liaisonReceiptFixture();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   state.close();
@@ -235,8 +236,24 @@ test('public liaison uses the Codex CLI on PATH', t => {
     "  fs.writeFileSync(answer, JSON.stringify({ updates: [{ id: '101', fact_ids: ['source-state'], category: 'context' }] }));",
     "});"
   ].join('\n'));
-  fs.writeFileSync(path.join(bin, 'codex'), '#!/bin/sh\nexec "$TEST_NODE" "$TEST_SPARK_SCRIPT" "$@"\n', { mode: 0o700 });
-  const result = previewWithPath(bin, dir, { TEST_NODE: process.execPath, TEST_SPARK_SCRIPT: script });
+  return { bin, dir, env: { TEST_NODE: process.execPath, TEST_SPARK_SCRIPT: script } };
+}
+
+const PREVIEW_EXECUTABLE = '#!/bin/sh\nexec "$TEST_NODE" "$TEST_SPARK_SCRIPT" "$@"\n';
+
+test('public liaison uses the Codex CLI on PATH', t => {
+  const { bin, dir, env } = previewFixture(t);
+  fs.writeFileSync(path.join(bin, 'codex'), PREVIEW_EXECUTABLE, { mode: 0o700 });
+  const result = previewWithPath(bin, dir, env);
+  assert.equal(result.status, 'ready');
+  assert.deepEqual(result.selection, { factIds: ['source-state'], category: 'context' });
+});
+
+test('public liaison starts a configured executable outside PATH', t => {
+  const { bin, dir, env } = previewFixture(t);
+  const command = path.join(dir, 'configured executable');
+  fs.writeFileSync(command, PREVIEW_EXECUTABLE, { mode: 0o700 });
+  const result = previewWithPath(bin, dir, { ...env, DISCORD_SURFACE_LIAISON_COMMAND: command });
   assert.equal(result.status, 'ready');
   assert.deepEqual(result.selection, { factIds: ['source-state'], category: 'context' });
 });
@@ -248,5 +265,16 @@ test('public liaison reports how to install and configure a missing Codex CLI', 
   const result = previewWithPath(dir, dir);
   assert.equal(result.status, 'unavailable');
   assert.equal(result.draft, null);
-  assert.equal(result.error, 'Install the Codex CLI and ensure codex is on PATH.');
+  assert.match(result.error, /Install the Codex CLI.*PATH.*DISCORD_SURFACE_LIAISON_COMMAND/);
+});
+
+test('public liaison reports a missing configured executable without falling back to PATH', t => {
+  const { bin, dir, env } = previewFixture(t);
+  fs.writeFileSync(path.join(bin, 'codex'), PREVIEW_EXECUTABLE, { mode: 0o700 });
+  const result = previewWithPath(bin, dir, {
+    ...env, DISCORD_SURFACE_LIAISON_COMMAND: path.join(dir, 'missing executable')
+  });
+  assert.equal(result.status, 'unavailable');
+  assert.equal(result.draft, null);
+  assert.match(result.error, /Install the Codex CLI.*PATH.*DISCORD_SURFACE_LIAISON_COMMAND/);
 });
