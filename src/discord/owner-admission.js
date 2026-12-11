@@ -16,6 +16,7 @@ function sameQueueBinding(left, right) {
   return sameNativeOwner(left, right) && left.channelId === right.channelId && left.generation === right.generation;
 }
 
+// Bounded rechecks require onUnsettledHold. Without it, a failed commit recheck waits for the next commit.
 function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null, stopping = () => false }) {
   const nativeWork = new Map();
   const ownerQueues = new Map();
@@ -240,7 +241,10 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
     if (!queue || queue.active !== entry) return;
     // A read that throws keeps the not-submitted hold the owner just set, and the re-check decides again by the same rule.
     let hold = 'not_submitted';
-    try { hold = holdOnReadFailure(entry, () => settledHold(entry)); } catch (error) {
+    try {
+      hold = holdOnReadFailure(entry, () => settledHold(entry));
+      entry.settleFailed = false;
+    } catch (error) {
       if (recheck) throw error;
       entry.settleFailed = true;
       onUnsettledHold?.(entry.message.id, () => recheckHold(entry.ownerKey, entry.message.id), error);

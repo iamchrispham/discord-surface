@@ -293,3 +293,85 @@ test('a predecessor read failure without a retry callback starts both waiting en
   assert.deepEqual(started, ['2001', '2002', '2003']);
   finish.get('2003')();
 });
+
+function failedSettlementFixture(t) {
+  const { dir, state } = fixture();
+  const channelId = '1000';
+  state.bind({ channelId, guildId: 'guild-1', provider: 'codex', nativeId: CODEX_ID, workspace: dir },
+    { intakeCutoff: '100' });
+  state.setIntakeBaseline(channelId, '100', 'fixture');
+  state.markIntakeBoundary(channelId, 'ready');
+  const started = [];
+  const retries = new Map();
+  const queue = createOwnerAdmission({
+    state,
+    compareDiscordIds: (left, right) => Number(left) - Number(right),
+    onUnsettledHold: (id, recheck) => retries.set(id, recheck)
+  });
+  t.after(() => {
+    try { queue.abortNativeWork(); }
+    finally {
+      state.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  const earlier = acceptPredecessor(state, channelId);
+  let finish;
+  queue.enqueueOwnerWork(earlier, null, done => {
+    assert.equal(state.claimDispatch(earlier.id).claimed, true);
+    state.markUncertain(earlier.id, new Error('fixture uncertainty'));
+    finish = done;
+  });
+  const later = state.acceptDiscordMessage({
+    id: '2003', channelId, guildId: 'guild-1', authorId: 'operator-1', isBot: false, content: 'later input'
+  });
+  assert.equal(later.accepted, true, later.reason);
+  queue.enqueueOwnerWork(later.message, null, () => started.push(later.message.id));
+
+  const getMessage = state.getMessage.bind(state);
+  let failOnce = true;
+  t.mock.method(state, 'getMessage', id => {
+    if (id === earlier.id && failOnce) {
+      failOnce = false;
+      throw new Error('fixture settlement read failed');
+    }
+    return getMessage(id);
+  });
+  finish();
+  assert.equal(failOnce, false);
+  assert.equal(typeof retries.get(earlier.id), 'function');
+  return { state, earlier, started, retries, retrySettlement: retries.get(earlier.id) };
+}
+
+for (const release of ['uncertain resolution', 'current acknowledgment']) {
+  test(`a successful settlement retry restores the commit watch for ${release}`, { timeout: 8000 }, async t => {
+    const { state, earlier, started, retrySettlement } = failedSettlementFixture(t);
+    retrySettlement();
+    assert.equal(state.getMessage(earlier.id).state, 'uncertain');
+    assert.deepEqual(started, []);
+
+    if (release === 'current acknowledgment') {
+      const { id: messageId, provider, nativeId, generation } = earlier;
+      assert.equal(recordNativeAcknowledgment(state, { messageId, provider, nativeId, generation }).recorded, true);
+    } else {
+      state.reconcileUncertain(earlier.id, 'failed');
+      assert.equal(state.getMessage(earlier.id).state, 'dispatch_failed');
+    }
+    await setImmediate();
+    assert.deepEqual(started, ['2003'], 'the commit alone must wake the waiting successor');
+  });
+}
+
+test('an outstanding settlement retry releases its waiting successor once', { timeout: 8000 }, async t => {
+  const { state, earlier, started, retries, retrySettlement } = failedSettlementFixture(t);
+  state.reconcileUncertain(earlier.id, 'failed');
+  await setImmediate();
+  assert.deepEqual(started, [], 'the commit watch must leave settlement to its outstanding retry');
+
+  retrySettlement();
+  retries.get(null)?.();
+  retrySettlement();
+  await setImmediate();
+  assert.deepEqual(started, ['2003']);
+});
