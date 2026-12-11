@@ -2,10 +2,12 @@
 
 const { caughtError } = require('./recovery-fetch');
 const { discordIdAt } = require('./thread-enrollment');
+const { scanStartupThreads } = require('./startup-thread-enrollment');
 
 function createGatewayLifecycleHandlers({
   readSecret,
   recoveryError,
+  waitForRecoveryOperation,
   CODEX_VALIDATION_KINDS,
   READINESS,
   THREAD_STATES,
@@ -38,10 +40,13 @@ function createGatewayLifecycleHandlers({
         this.logger(`Discord application command registration failed: ${caughtError(error).message}`);
       }
       this.autoEnrollmentSince = discordIdAt(Date.now());
+      const boundParents = [];
       for (const binding of this.state.listBindings().filter(binding => binding.active)) {
-        this.state.recoverInterruptedOrdinaryHandoffIntake?.(binding.channelId, binding);
-        this.state.ensureAutoEnrollmentMarker(binding.channelId, this.autoEnrollmentSince);
+        const handoff = this.state.recoverInterruptedOrdinaryHandoffIntake?.(binding.channelId, binding);
+        const marker = this.state.ensureAutoEnrollmentMarker(binding.channelId, this.autoEnrollmentSince);
+        if (marker && !handoff?.deferred) boundParents.push({ binding, marker });
       }
+      await scanStartupThreads(this, boundParents, epoch, waitForRecoveryOperation);
       const recovery = await this.recoverTransport('startup', epoch);
       if (!this.isCurrentLifecycle(epoch)) throw recoveryError(CODEX_VALIDATION_KINDS.STOPPED, 'Discord startup was stopped during recovery');
       const unresolvedBindings = this.state.listBindings().filter(binding => binding.active && binding.readiness !== READINESS.READY);

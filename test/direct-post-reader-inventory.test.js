@@ -30,7 +30,9 @@ const EXCLUDED_OWNERS = new Map([
   ['state/direct-post.ts\u0000reconcileDirectPostOutcome', 1],
   ['state/direct-post/recovery.ts\u0000recoverDirectPostReceiptsInternal', 1],
   // Retirement custody is keyed to the originating caller, not the merged projection.
-  ['peer/service.js\u0000custodyKeyFor', 1]
+  ['peer/service.js\u0000custodyKeyFor', 1],
+  // Archive compares receipt IDs to detect activity across Discord requests.
+  ['state/ticket-threads.js\u0000readTicketThreadDelivery', 1]
 ]);
 const FACADE_OWNER = 'state.js\u0000directPostRows';
 
@@ -120,7 +122,7 @@ test('reader inventory classifies exactly the adopted, excluded and facade owner
   const readers = enumerateReaders(SRC_ROOT);
   const direct = readers.filter(reader => reader.callee === 'directPostRows');
   const facadeCalls = readers.filter(reader => reader.callee === 'queryDirectPostRows');
-  assert.equal(direct.length, 12, 'directPostRows call expression count');
+  assert.equal(direct.length, 13, 'directPostRows call expression count');
   assert.equal(facadeCalls.length, 1, 'queryDirectPostRows facade call count');
   const { adopting, excluded, facade } = classifyReaders(readers);
   assert.deepEqual(adopting, ADOPTING_OWNERS);

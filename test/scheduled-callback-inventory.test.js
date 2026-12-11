@@ -21,6 +21,7 @@ const UNGUARDED = {
   'src/claude/socket-ownership.ts': [1, 'socket probe deadline only rejects'],
   'src/claude/socket-ownership/bound-identity.ts': [1, 'qualification deadline only rejects'],
   'src/cli/runtime-custody.js': [1, 'lock wait only resolves'],
+  'src/cli/ticket-thread-archive.js': [2, 'the abortable delay only settles the promise awaited by the archive command'],
   'src/discord-interaction.ts': [1, 'callback deadline only aborts and rejects'],
   'src/discord/board-refresh.ts': [1, 'request deadline only aborts and rejects'],
   'src/discord/channel-provisioning.js': [1, 'topic migration deadline only aborts and rejects'],
@@ -334,6 +335,10 @@ const LOGGED_CATCHES = {
   'src/discord/pending-reconciliation.js': {
     'Discord reply reconciliation retry failed': HANDS_OFF,
     'Discord accepted custody recovery retry failed': HANDS_OFF
+  },
+  'src/discord/startup-thread-enrollment.js': {
+    'startup thread enrollment for': 'an unwritten enrollment leaves its messages in Discord for the next startup scan or live enrollment',
+    'startup thread scan for': 'the failed listing holds no custody, and the next startup scans again'
   }
 };
 

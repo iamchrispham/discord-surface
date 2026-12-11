@@ -113,10 +113,16 @@ const isRetryableThreadBoundary = (enrollment: ThreadEnrollment) => isRetryableI
   recovered_through_id: enrollment.recoveredThroughId
 });
 
+interface ListedThreadEnrollment {
+  binding: ThreadBinding;
+  parent: ThreadChannel;
+  thread: ThreadChannel;
+}
+
 export async function enrollPublicThread(state: ThreadStateOwner, client: ThreadGateway['client'], parentId: string, threadId: string, signal?: AbortSignal,
-  automaticCutoff: string | null = null) {
+  automaticCutoff: string | null = null, listing?: ListedThreadEnrollment) {
   if (signal?.aborted) throw new Error('Thread enrollment stopped');
-  const binding = state.getBinding(parentId);
+  const binding = listing ? listing.binding : state.getBinding(parentId);
   if (!binding?.active) throw new Error('Thread parent requires an active binding');
   const existing = state.getThreadEnrollment(threadId);
   // Already-active reuse performs no new history read and no rebaseline. It still
@@ -126,11 +132,11 @@ export async function enrollPublicThread(state: ThreadStateOwner, client: Thread
   let adoptionCutoff: string | null = null;
   if (!existing?.active) {
     const { ChannelType } = discord();
-    const parent = await client.channels.fetch(parentId);
+    const parent = listing ? listing.parent : await client.channels.fetch(parentId);
     if (parent?.type !== ChannelType.GuildText || parent.guildId !== binding.guildId) {
       throw new Error('Thread parent must be the bound public text channel');
     }
-    const thread = await client.channels.fetch(threadId);
+    const thread = listing ? listing.thread : await client.channels.fetch(threadId);
     assertPublicThread(thread, binding, threadId, client.user);
     if (signal?.aborted) throw new Error('Thread enrollment stopped');
     // The child must acquire its OWN permission-qualified history boundary before the

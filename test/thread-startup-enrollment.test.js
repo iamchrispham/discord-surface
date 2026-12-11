@@ -1,0 +1,340 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const test = require('node:test');
+const { ChannelType, PermissionFlagsBits, Routes } = require('discord.js');
+const { MESSAGE_STATES, READINESS, SurfaceState } = require('../src/state');
+const { THREAD_STATES } = require('../src/state/thread-enrollment');
+const { fixture, NATIVE, SUCCESSOR } = require('./issue-thread-fixture');
+
+const OPTIONS = { timeout: 8000 };
+
+function startup(t) {
+  const f = fixture(t);
+  const secret = path.join(f.dir, 'unused.secret');
+  fs.writeFileSync(secret, 'DISCORD_TOKEN=disposable-test-token\n', { mode: 0o600 });
+  f.client.login = async () => {};
+  f.state.ensureAutoEnrollmentMarker(f.parent.id, '1999');
+  f.child.ownerId = 'operator';
+  return { ...f, start: () => f.gateway.start(secret) };
+}
+
+function listing(...threads) {
+  return { threads: threads.map(thread => ({
+    id: thread.id, type: thread.type, guild_id: thread.guildId, parent_id: thread.parentId, owner_id: thread.ownerId,
+    thread_metadata: { archived: thread.archived, locked: thread.locked }
+  })) };
+}
+
+function stubListing(f, read) {
+  f.client.rest = { get(route, options) {
+    assert.equal(route, Routes.guildActiveThreads('guild'));
+    return read(options);
+  } };
+}
+
+function addParent(f, id) {
+  const parent = f.makeChannel(id, ChannelType.GuildText);
+  f.channels.set(id, parent);
+  f.histories.set(id, []);
+  f.state.bind({ channelId: id, guildId: 'guild', provider: 'codex', nativeId: SUCCESSOR, workspace: f.dir }, { intakeCutoff: '0' });
+  f.state.ensureAutoEnrollmentMarker(id, '1999');
+  return parent;
+}
+
+function addThread(f, id, properties = {}) {
+  const thread = Object.assign(f.makeChannel(id, ChannelType.PublicThread), { ownerId: 'operator' }, properties);
+  f.channels.set(id, thread);
+  f.histories.set(id, []);
+  return thread;
+}
+
+async function drainStartup(f) {
+  // The CLI reconciles ready routes immediately after Gateway.start().
+  await f.gateway.reconcilePending(new Date().toISOString(), { allowPaused: true, readyOnly: true });
+  await f.gateway.consumer.waitForNativeWork();
+  await f.gateway.consumer.waitForReceipts();
+}
+
+test('startup takes in and answers both offline messages on the parent session in the discovered thread', OPTIONS, async t => {
+  const f = startup(t);
+  stubListing(f, async () => listing(f.child));
+  f.histories.set(f.child.id, [f.message('2001'), f.message('2002')]);
+  await f.start();
+  const enrollment = f.state.getThreadEnrollment(f.child.id);
+  assert.equal(enrollment?.adoptedThroughId, f.child.id, 'startup must enroll from the thread creation ID');
+  assert.equal(enrollment.state, THREAD_STATES.READY);
+  assert.equal(enrollment.recoveredThroughId, '2002');
+  await drainStartup(f);
+  const binding = f.state.getBinding(f.parent.id);
+  for (const id of ['2001', '2002']) {
+    const message = f.state.getMessage(id);
+    assert.equal(message?.state, MESSAGE_STATES.REPLIED, id);
+    assert.equal(message.deliveryChannelId, f.child.id);
+    assert.equal(message.nativeId, NATIVE);
+    assert.equal(message.generation, binding.generation);
+  }
+  assert.deepEqual(f.dispatched.map(message => message.id), ['2001', '2002']);
+  assert.deepEqual(f.sends.map(send => [send.channelId, send.content]), [
+    [f.child.id, 'thread answer'], [f.child.id, 'thread answer']
+  ]);
+});
+
+test('startup excludes old, equal-marker, other-owner, private, archived and retired threads', OPTIONS, async t => {
+  const f = startup(t);
+  const excluded = [
+    addThread(f, '1998'),
+    addThread(f, '1999'),
+    addThread(f, '2010', { ownerId: 'somebody-else' }),
+    addThread(f, '2020', { type: ChannelType.PrivateThread }),
+    addThread(f, '2030', { archived: true }),
+    addThread(f, '2040', { parentId: '9000' })
+  ];
+  const retired = addThread(f, '2050');
+  f.state.enrollThread({ threadId: retired.id, parentChannelId: f.parent.id, guildId: 'guild', adoptionCutoff: retired.id });
+  f.state.retireDeletedThread(retired.id);
+  stubListing(f, async () => listing(f.child, ...excluded, retired));
+  await f.start();
+  for (const thread of excluded) {
+    assert.equal(f.state.getThreadEnrollment(thread.id), null, `unexpected startup enrollment: ${thread.id}`);
+  }
+  assert.equal(f.state.getThreadEnrollment(retired.id)?.active, false, 'retired enrollment must stay retired');
+  assert.equal(f.state.getThreadEnrollment(f.child.id)?.state, THREAD_STATES.READY, 'the same listing contains an eligible thread');
+});
+
+test('startup applies public enrollment checks before writing a listed thread', OPTIONS, async t => {
+  const f = startup(t);
+  const locked = addThread(f, '2010', { locked: true });
+  const restrictedParent = addParent(f, '1500');
+  restrictedParent.permissionsFor = () => ({ has: permission => permission !== PermissionFlagsBits.SendMessagesInThreads });
+  const cannotReply = addThread(f, '2020', { parentId: restrictedParent.id });
+  const wrongGuild = addThread(f, '2030', { guildId: 'elsewhere' });
+  stubListing(f, async () => listing(locked, cannotReply, wrongGuild, f.child));
+  await f.start();
+  assert.equal(f.state.getThreadEnrollment(locked.id), null, 'locked thread must remain unenrolled');
+  assert.equal(f.state.getThreadEnrollment(cannotReply.id), null, 'thread without reply permission must remain unenrolled');
+  assert.equal(f.state.getThreadEnrollment(wrongGuild.id), null, 'thread in a different guild must remain unenrolled');
+  assert.equal(f.state.getThreadEnrollment(f.child.id)?.state, THREAD_STATES.READY, 'eligible sibling must still recover');
+  assert.deepEqual(f.fetched.filter(id => [locked.id, cannotReply.id, wrongGuild.id].includes(id)), []);
+});
+
+test('a failed parent scan leaves both parents usable, recovers the other thread and retries on the next start', OPTIONS, async t => {
+  const f = startup(t);
+  const otherParent = addParent(f, '3000');
+  const otherThread = addThread(f, '4000', { parentId: otherParent.id });
+  f.histories.set(f.parent.id, [f.message('1010', f.parent)]);
+  f.histories.set(f.child.id, [f.message('2001')]);
+  f.histories.set(otherThread.id, [f.message('4001', otherThread)]);
+  const logs = [];
+  f.gateway.logger = line => logs.push(line);
+  const fetchChannel = f.client.channels.fetch;
+  let failParentLookup = true;
+  f.client.channels.fetch = async id => {
+    if (id === f.parent.id && failParentLookup) {
+      failParentLookup = false;
+      throw new Error('parent lookup unavailable');
+    }
+    return fetchChannel(id);
+  };
+  let listings = 0;
+  stubListing(f, async () => {
+    listings++;
+    return listing(f.child, otherThread);
+  });
+  await f.start();
+  assert.equal(f.gateway.started, true);
+  assert.equal(f.state.getBinding(f.parent.id).readiness, READINESS.READY);
+  assert.equal(f.state.getBinding(otherParent.id).readiness, READINESS.READY);
+  assert.equal(f.state.getThreadEnrollment(f.child.id), null);
+  assert.equal(f.state.getThreadEnrollment(otherThread.id)?.state, THREAD_STATES.READY, 'other thread recovers despite the failed parent lookup');
+  await drainStartup(f);
+  assert.equal(f.state.getMessage('1010')?.state, MESSAGE_STATES.REPLIED);
+  assert.equal(f.state.getMessage('4001')?.state, MESSAGE_STATES.REPLIED);
+  assert.ok(logs.some(line => line.includes(f.parent.id) && line.includes('parent lookup unavailable')));
+  await f.gateway.stop();
+  await f.start();
+  await drainStartup(f);
+  assert.equal(listings, 2);
+  assert.equal(f.state.getThreadEnrollment(f.child.id)?.adoptedThroughId, f.child.id);
+  assert.equal(f.state.getMessage('2001')?.state, MESSAGE_STATES.REPLIED);
+  assert.deepEqual(f.dispatched.map(message => message.id), ['1010', '4001', '2001']);
+});
+
+test('bound parents in one server share a listing and retry it once on restart after failure', OPTIONS, async t => {
+  const f = startup(t);
+  const sibling = addParent(f, '3000');
+  const siblingThread = addThread(f, '4000', { parentId: sibling.id });
+  let requests = 0;
+  let unavailable = true;
+  stubListing(f, async () => {
+    requests++;
+    if (unavailable) throw new Error('listing unavailable');
+    return listing(f.child, siblingThread);
+  });
+  await f.start();
+  for (const parent of [f.parent, sibling]) {
+    assert.equal(f.state.getBinding(parent.id)?.readiness, READINESS.READY);
+  }
+  assert.equal(f.state.getThreadEnrollment(f.child.id), null);
+  assert.equal(f.state.getThreadEnrollment(siblingThread.id), null);
+  assert.equal(requests, 1, 'parents must share the failed request');
+  await f.gateway.stop();
+  unavailable = false;
+  await f.start();
+  assert.equal(requests, 2, 'parents must share one fresh listing on the next start');
+  assert.equal(f.state.getThreadEnrollment(f.child.id)?.parentChannelId, f.parent.id);
+  assert.equal(f.state.getThreadEnrollment(siblingThread.id)?.parentChannelId, sibling.id);
+});
+
+test('startup ignores a listed thread whose parent was deleted during the listing', OPTIONS, async t => {
+  const f = startup(t);
+  const sibling = addParent(f, '3000');
+  const siblingThread = addThread(f, '4000', { parentId: sibling.id });
+  const fetchChannel = f.client.channels.fetch;
+  const cachedParent = await fetchChannel(f.parent.id);
+  f.client.channels.fetch = async (id, options) =>
+    id === cachedParent.id && !options?.force ? cachedParent : fetchChannel(id);
+  stubListing(f, async () => {
+    const response = listing(f.child, siblingThread);
+    f.channels.delete(cachedParent.id);
+    return response;
+  });
+
+  await f.start();
+
+  assert.equal(f.state.getBinding(cachedParent.id)?.active, true);
+  assert.equal(f.state.getThreadEnrollment(siblingThread.id)?.state, THREAD_STATES.READY);
+  assert.equal(f.state.getThreadEnrollment(f.child.id), null, 'a cached parent cannot authorize startup enrollment after deletion');
+});
+
+test('startup skips discovery during a live handoff and scans the parent at the next start', OPTIONS, async t => {
+  const f = startup(t);
+  const binding = f.state.getBinding(f.parent.id);
+  const handoffOwner = new SurfaceState(path.join(f.dir, 'surface.sqlite'));
+  let requests = 0;
+  stubListing(f, async () => { requests++; return listing(f.child); });
+  try {
+    assert.ok(handoffOwner.pauseOrdinaryHandoffIntake(f.parent.id, binding));
+    assert.equal(f.state.recoverInterruptedOrdinaryHandoffIntake(f.parent.id, binding)?.deferred, true);
+    await f.start();
+    assert.equal(requests, 0, 'a live handoff must leave the parent out of discovery');
+    assert.equal(f.state.getThreadEnrollment(f.child.id), null);
+    await f.gateway.stop();
+    assert.ok(handoffOwner.restoreOrdinaryHandoffIntake(f.parent.id, binding));
+  } finally {
+    handoffOwner.close();
+  }
+  await f.start();
+  assert.equal(requests, 1);
+  assert.equal(f.state.getThreadEnrollment(f.child.id)?.state, THREAD_STATES.READY);
+});
+
+test('a directly bound thread keeps its route without an enrollment failure log', OPTIONS, async t => {
+  const f = startup(t);
+  const logs = [];
+  f.gateway.logger = line => logs.push(line);
+  f.state.bind({ channelId: f.child.id, guildId: 'guild', provider: 'codex', nativeId: SUCCESSOR, workspace: f.dir }, { intakeCutoff: '0' });
+  const sibling = addThread(f, '2010');
+  stubListing(f, async () => listing(f.child, sibling));
+  await f.start();
+  assert.equal(f.state.getBinding(f.child.id)?.nativeId, SUCCESSOR);
+  assert.equal(f.state.getThreadEnrollment(f.child.id), null);
+  assert.equal(f.state.getThreadEnrollment(sibling.id)?.state, THREAD_STATES.READY);
+  assert.deepEqual(logs.filter(line => line.includes('thread channel is already bound')), []);
+});
+
+test('a listing pending across a rebind cannot assign old history to the successor', OPTIONS, async t => {
+  const f = startup(t);
+  const entered = Promise.withResolvers();
+  const result = Promise.withResolvers();
+  stubListing(f, () => { entered.resolve(); return result.promise; });
+  f.histories.set(f.child.id, [f.message('2001')]);
+  const start = f.start();
+  await Promise.race([entered.promise, start.then(() => assert.fail('startup never requested the listing'))]);
+  try {
+    f.state.rebind({ channelId: f.parent.id, guildId: 'guild', provider: 'codex', nativeId: SUCCESSOR, workspace: f.dir },
+      { intakeCutoff: '2100' });
+  } finally {
+    result.resolve(listing(f.child));
+  }
+  await start;
+  assert.equal(f.state.getThreadEnrollment(f.child.id), null);
+  assert.equal(f.state.getMessage('2001'), null);
+  assert.equal(f.state.getBinding(f.parent.id)?.nativeId, SUCCESSOR);
+});
+
+test('a superseded startup epoch cannot enroll from the completed listing', OPTIONS, async t => {
+  const f = startup(t);
+  const entered = Promise.withResolvers();
+  const result = Promise.withResolvers();
+  stubListing(f, ({ signal }) => { entered.resolve(signal); return result.promise; });
+  const start = f.start();
+  const signal = await Promise.race([entered.promise, start.then(() => assert.fail('startup never requested the listing'))]);
+  const stopped = assert.rejects(start, /startup was stopped/);
+  f.gateway.lifecycleEpoch++;
+  result.resolve(listing(f.child));
+  await stopped;
+  assert.equal(signal.aborted, false, 'the epoch fence is independent of cancellation');
+  assert.equal(f.state.getThreadEnrollment(f.child.id), null);
+});
+
+test('an unbound parent is discarded before evaluating the completed listing', OPTIONS, async t => {
+  const f = startup(t);
+  const entered = Promise.withResolvers();
+  const result = Promise.withResolvers();
+  stubListing(f, () => { entered.resolve(); return result.promise; });
+  const start = f.start();
+  await Promise.race([entered.promise, start.then(() => assert.fail('startup never requested the listing'))]);
+  let inspected = 0;
+  const raw = listing(f.child);
+  Object.defineProperty(raw.threads[0], 'owner_id', { get() { inspected++; return f.child.ownerId; } });
+  try {
+    assert.equal(f.state.unbind(f.parent.id), true);
+  } finally {
+    result.resolve(raw);
+  }
+  await start;
+  assert.equal(f.state.getBinding(f.parent.id)?.active, false);
+  assert.equal(f.state.getThreadEnrollment(f.child.id), null);
+  assert.equal(inspected, 0, 'an inactive binding must not inspect listing candidates for enrollment');
+});
+
+test('stopping during a listing leaves no enrollment when the response arrives after stop', OPTIONS, async t => {
+  const f = startup(t);
+  const entered = Promise.withResolvers();
+  const result = Promise.withResolvers();
+  stubListing(f, ({ signal }) => { entered.resolve(signal); return result.promise; });
+  const start = f.start();
+  const signal = await Promise.race([entered.promise, start.then(() => assert.fail('startup never requested the listing'))]);
+  const stopped = assert.rejects(start, /startup was stopped/);
+  await f.gateway.stop();
+  result.resolve(listing(f.child));
+  await stopped;
+  assert.equal(signal.aborted, true);
+  assert.equal(f.state.getThreadEnrollment(f.child.id), null);
+  assert.equal(f.gateway.started, false);
+});
+
+test('an expired listing leaves the parent ready and has no custody when it resolves late', OPTIONS, async t => {
+  const f = startup(t);
+  const entered = Promise.withResolvers();
+  const result = Promise.withResolvers();
+  const logs = [];
+  f.gateway.logger = line => logs.push(line);
+  stubListing(f, ({ signal }) => { entered.resolve(signal); return result.promise; });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const start = f.start();
+  const signal = await Promise.race([entered.promise, start.then(() => assert.fail('startup never requested the listing'))]);
+  assert.equal(signal.aborted, false);
+  t.mock.timers.tick(f.gateway.recoveryTimeoutMs);
+  await Promise.resolve();
+  const expired = logs.some(line => line.includes(f.parent.id) && line.includes('Discord recovery deadline exceeded'));
+  result.resolve(listing(f.child));
+  await start;
+  assert.equal(f.state.getBinding(f.parent.id)?.readiness, READINESS.READY);
+  assert.equal(f.state.getThreadEnrollment(f.child.id), null);
+  assert.equal(expired, true, 'the listing must expire at the existing recovery deadline');
+  assert.equal(signal.aborted, true, 'expiry must abort the Discord REST request');
+});
