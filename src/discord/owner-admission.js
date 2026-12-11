@@ -281,11 +281,29 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
     const queue = ownerQueues.get(ownerKey);
     if (!queue || queue.active || queue.blockedMessageId) return;
     while (queue.entries.length) {
-      const entry = queue.entries.shift();
+      const entry = queue.entries[0];
       if (entry.cancelled || entry.signal?.aborted) {
+        queue.entries.shift();
         cancelQueuedEntry(entry);
         continue;
       }
+      let earlier;
+      try {
+        // Recovery can own an earlier durable row before it has an entry in this queue.
+        earlier = blockingEarlierOwnerMessage(entry.queueMessage);
+      } catch (error) {
+        if (!onUnsettledHold) {
+          cancelQueuedEntry(entry);
+          throw error;
+        }
+        onUnsettledHold(entry.message.id, () => pumpOwner(ownerKey), error);
+        return;
+      }
+      if (earlier && !nativeWork.has(earlier.id) && !queuedNativeWork.has(earlier.id)) {
+        queue.blockedMessageId = earlier.id;
+        return;
+      }
+      queue.entries.shift();
       queue.active = entry;
       startOwnerEntry(entry);
       return;
@@ -353,10 +371,6 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
       queue.active = entry;
       startOwnerEntry(entry);
       return promise;
-    }
-    const earlier = blockingEarlierOwnerMessage(queueMessage);
-    if (!queue.active && !queue.blockedMessageId && earlier && !nativeWork.has(earlier.id) && !queuedNativeWork.has(earlier.id)) {
-      queue.blockedMessageId = earlier.id;
     }
     queue.entries.push(entry);
     queue.entries.sort(compareOwnerEntries);
