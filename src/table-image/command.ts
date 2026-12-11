@@ -1,7 +1,7 @@
 import { linkSync, mkdtempDisposableSync, realpathSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { readRegularFile } from '../direct-post-file';
-import { renderTable } from './render';
+import { parseTheme, renderTable } from './render';
 
 const maxInputBytes = 512 * 1024;
 
@@ -15,8 +15,9 @@ function readInput(inputFile: string): unknown {
   }
 }
 
-export function writeTableImage(inputFile: string, outputFile: string) {
-  const { bytes, ...details } = renderTable(readInput(inputFile));
+export function writeTableImage(inputFile: string, outputFile: string, theme?: unknown) {
+  const selectedTheme = parseTheme(theme);
+  const { bytes, ...details } = renderTable(readInput(inputFile), selectedTheme);
   const name = basename(outputFile);
   if (outputFile.endsWith('/') || !name || name === '.' || name === '..') {
     throw new Error('output file must name a file without a trailing slash');

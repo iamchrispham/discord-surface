@@ -269,7 +269,7 @@ function printUsage(command) {
   if (command === 'watcher-send') usage = WATCHER_SEND_USAGE;
   if (command === 'watcher-consume') usage = WATCHER_CONSUME_USAGE;
   if (command === 'recover') usage = RECOVER_USAGE;
-  if (command === 'table-image') usage = 'Usage: discord-surface table-image --input-file INPUT.json --output-file OUTPUT.png\n\nRender a local JSON table to a new PNG file.\n';
+  if (command === 'table-image') usage = 'Usage: discord-surface table-image --input-file INPUT.json --output-file OUTPUT.png [--theme dark|light]\n\nRender a local JSON table to a new PNG file. Default theme: dark.\n';
   process.stdout.write(usage);
 }
 
@@ -472,7 +472,7 @@ async function main() {
     case 'courier-guard': return require('./courier-guard').courierGuard(args, pathsFor);
     case 'courier-input': return require('./courier-input').courierInput(args);
     case 'table-image': return print(require('../dist/table-image/command').writeTableImage(
-      required(args, 'input-file'), required(args, 'output-file')));
+      required(args, 'input-file'), required(args, 'output-file'), args.theme));
     case 'mcp': return require('./peer/server').startPeerMcp(args);
     case 'peer-result': return peerResult(args);
     case 'configure': return configure(args);
