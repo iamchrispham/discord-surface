@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { SurfaceState, MESSAGE_STATES } = require('../src/state');
+const { THREAD_STATES } = require('../src/state/thread-enrollment');
 const { deriveLiaisonFacts, rawReceiptFor } = require('../src/liaison');
 const { fixture, SUCCESSOR } = require('./issue-thread-fixture');
 
@@ -68,6 +69,79 @@ test('a permission refusal stays closed across duplicate Gateway events', { time
   await replay(f, message);
   assert.equal(reads, 1);
   assert.equal(savedReactions(f).length, 0);
+});
+
+test('a stored channel lookup stays closed after a rate limit makes the thread unavailable', { timeout: 15_000 }, async t => {
+  const f = fixture(t); f.ready();
+  const stored = accept(f, '101');
+  let reads = 0;
+  f.client.channels.fetch = async () => {
+    if (++reads === 1) throw Object.assign(new Error('channel lookup rate limited'), { status: 429 });
+    return f.child;
+  };
+  await f.gateway.consumer.issueTransportReceipt(stored);
+  assert.equal(f.state.getThreadEnrollment(f.child.id).state, THREAD_STATES.UNAVAILABLE);
+  await replay(f, f.message('101'));
+  assert.equal(reads, 1);
+
+  f.state.markThreadBoundary(f.child.id, THREAD_STATES.READY, 'child recovered', null, null, f.state.getBinding(f.parent.id));
+  await f.gateway.consumer.issueTransportReceipt(stored);
+  assert.equal(reads, 1, 'the old receipt must remain closed when channel reads are healthy');
+  assert.equal(savedReactions(f).length, 0);
+  const raw = rawReceiptFor(f.state, '101');
+  assert.equal(raw.transport.outcome.outcome, 'not_sent');
+  assert.notEqual(raw.transport.outcome.retryable, true);
+  const fact = deriveLiaisonFacts(raw).facts.find(item => item.id === 'receipt-outcome');
+  assert.match(fact.text, /not sent because the target lookup was rate limited/);
+});
+
+for (const readiness of [THREAD_STATES.READY, THREAD_STATES.PENDING]) {
+  test(`a receipt retry never writes into an archived thread at ${readiness} readiness`, { timeout: 15_000 }, async t => {
+    const f = fixture(t); f.ready();
+    accept(f, '101');
+    const message = f.message('101');
+    const read = f.child.messages.fetch;
+    f.child.messages.fetch = async () => { throw deadline(); };
+    await f.gateway.consumer.issueTransportReceipt(message);
+    assert.equal(receipt(f).outcome.retryable, true);
+    f.child.messages.fetch = read;
+    f.state.markThreadBoundary(f.child.id, readiness, 'thread readiness', null, null, f.state.getBinding(f.parent.id));
+    const archived = { ...f.child, archived: true, locked: readiness === THREAD_STATES.PENDING };
+    f.client.channels.fetch = async (id, options) => options?.force ? archived : f.child;
+
+    await replay(f, message);
+    assert.equal(receipt(f).attempt.retry, true);
+    assert.deepEqual([...f.sends, ...savedReactions(f)], []);
+    const raw = rawReceiptFor(f.state, '101');
+    assert.equal(raw.transport.outcome.outcome, 'not_sent');
+    assert.notEqual(raw.transport.outcome.retryable, true);
+    assert.equal(f.state.getThreadEnrollment(f.child.id).state, readiness);
+    const fact = deriveLiaisonFacts(raw).facts.find(item => item.id === 'receipt-outcome');
+    assert.match(fact.text, /not sent because the thread was archived/);
+
+    f.client.channels.fetch = async () => f.child;
+    await replay(f, message);
+    assert.deepEqual([...f.sends, ...savedReactions(f)], []);
+  });
+}
+
+test('a retry rechecks the thread after fetching the reaction target', { timeout: 15_000 }, async t => {
+  const f = fixture(t); f.ready();
+  accept(f, '101');
+  const message = f.message('101');
+  const read = f.child.messages.fetch;
+  f.child.messages.fetch = async () => { throw deadline(); };
+  await f.gateway.consumer.issueTransportReceipt(message);
+  f.child.messages.fetch = async id => {
+    f.child.archived = true;
+    return read(id);
+  };
+
+  await replay(f, message);
+  assert.equal(receipt(f).attempt.retry, true);
+  assert.deepEqual(savedReactions(f), []);
+  const fact = deriveLiaisonFacts(rawReceiptFor(f.state, '101')).facts.find(item => item.id === 'receipt-outcome');
+  assert.match(fact.text, /not sent because the thread was archived/);
 });
 
 test('the retry stays closed after another pre-request failure', { timeout: 15_000 }, async t => {

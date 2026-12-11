@@ -7,6 +7,11 @@ const NOTICE_ENDED = "json_extract(detail, '$.outcome') IN ('sent', 'stale')";
 const NOTICE_BINDING_CHANGED = 'the binding changed before the notice was posted';
 const ENDED_NOTICES_SHOWN = 50;
 
+function receiptRetryRouteIsCurrent(message, attempt, check) {
+  return check.current && attempt.generation === message.generation &&
+    ![THREAD_STATES.GAP, THREAD_STATES.UNAVAILABLE].includes(check.enrollment?.state);
+}
+
 function createTransportReceiptHandlers({
   assertText, BindingError, MESSAGE_STATES, INTERACTION_TRANSPORT, READINESS, bindingMatchesExpected,
   parseJson, TRANSPORT_RECEIPT_ATTEMPT, TRANSPORT_RECEIPT_OUTCOME, TRANSPORT_RECEIPT_OUTCOMES, NOT_SUBMITTED_NOTICE_RECEIPTS,
@@ -60,8 +65,7 @@ function createTransportReceiptHandlers({
         throw new BindingError('interaction callback origin is unknown');
       }
       const check = this.currentMessageBinding(message);
-      if (retry && (!check.current || existing.attempt.generation !== message.generation ||
-          [THREAD_STATES.GAP, THREAD_STATES.UNAVAILABLE].includes(check.enrollment?.state))) {
+      if (retry && !receiptRetryRouteIsCurrent(message, existing.attempt, check)) {
         return { started: false, ...existing, reason: 'retry-not-authorized' };
       }
       if (!check.current) {
@@ -112,6 +116,13 @@ function createTransportReceiptHandlers({
       if (!record?.attempt) throw new BindingError('transport receipt attempt is unknown');
       if (record.outcome) return record;
       const next = { ...detail, nonce: record.attempt.nonce, outcome };
+      if (transport === null && next.retryable === true) {
+        const message = this.getMessage(messageId);
+        if (record.attempt.retry === true || !message || message.state === MESSAGE_STATES.REJECTED ||
+            !receiptRetryRouteIsCurrent(message, record.attempt, this.currentMessageBinding(message))) {
+          delete next.retryable;
+        }
+      }
       this.receipt(messageId, TRANSPORT_RECEIPT_OUTCOME, next);
       return this.getTransportReceipt(messageId);
     });

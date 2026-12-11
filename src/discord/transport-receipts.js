@@ -12,6 +12,15 @@ const RECEIPT_LOOKUP_FAILURE = Object.freeze({
   RATE_LIMITED: 'rate_limited',
   PERMISSION_DENIED: 'permission_denied'
 });
+const RECEIPT_CLOSED_REASON = Object.freeze({ THREAD_ARCHIVED: 'thread_archived' });
+
+function assertReceiptThreadOpen(channel) {
+  if (channel?.archived === true) {
+    throw Object.assign(new Error('Discord receipt thread is archived'), {
+      outcome: 'not_sent', receiptClosedReason: RECEIPT_CLOSED_REASON.THREAD_ARCHIVED
+    });
+  }
+}
 
 function lookupFailureReason(read) {
   const status = read('status');
@@ -50,6 +59,7 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
   let readingTarget = false;
   const beforeRequest = () => {
     notStopped();
+    if (receipt.retry === true) assertReceiptThreadOpen(message.channel);
     requested = true;
   };
   try {
@@ -57,7 +67,11 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
     const stored = gateway.state.getMessage(message.id);
     if (stored?.deliveryChannelId && stored.deliveryChannelId !== stored.channelId) {
       readingTarget = true;
-      message = await waitForRecoveryOperation(() => gateway.threadDeliveryMessage(message), controller.signal, Date.now() + gateway.recoveryTimeoutMs);
+      message = await waitForRecoveryOperation(
+        () => gateway.threadDeliveryMessage(message, { receiptRetry: receipt.retry === true }),
+        controller.signal,
+        Date.now() + gateway.recoveryTimeoutMs
+      );
       readingTarget = false;
       gateway.state.assertMessageCurrent(message.id, 'transport-receipt-send');
       notStopped();
@@ -141,7 +155,10 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
     const lookupFailure = readingTarget
       ? lookupFailureReason(read) || lookupFailureReason(caughtReader(read('cause')))
       : null;
-    preRequestFailures.set(receipt, { lookupFailure });
+    const closedReason = receipt.retry === true && read('receiptClosedReason') === RECEIPT_CLOSED_REASON.THREAD_ARCHIVED
+      ? RECEIPT_CLOSED_REASON.THREAD_ARCHIVED
+      : null;
+    preRequestFailures.set(receipt, { lookupFailure, closedReason });
     const failure = caughtError(error, read);
     if (!failure.outcome) failure.outcome = 'not_sent';
     throw failure;
@@ -198,10 +215,13 @@ function createTransportReceiptDelivery({ state, sendTransportReceipt, trackRece
       const read = caughtReader(error);
       const beforeRequest = preRequestFailures.get(payload);
       const outcome = beforeRequest ? 'not_sent' : classifyTransportReceiptError(error, read);
+      const mayRetry = beforeRequest && !beforeRequest.closedReason &&
+        beforeRequest.lookupFailure !== RECEIPT_LOOKUP_FAILURE.PERMISSION_DENIED;
       return state.recordTransportReceiptOutcome(message.id, outcome, {
         error: caughtText(error, read).slice(0, 200),
         ...(beforeRequest?.lookupFailure ? { lookupFailure: beforeRequest.lookupFailure } : {}),
-        ...(beforeRequest && beforeRequest.lookupFailure !== RECEIPT_LOOKUP_FAILURE.PERMISSION_DENIED ? { retryable: true } : {})
+        ...(beforeRequest?.closedReason ? { reason: beforeRequest.closedReason } : {}),
+        ...(mayRetry ? { retryable: true } : {})
       });
     }
   }
@@ -217,4 +237,7 @@ function createTransportReceiptDelivery({ state, sendTransportReceipt, trackRece
   return { issueTransportReceipt, launchTransportReceipt, waitForReceipts };
 }
 
-module.exports = { classifyTransportReceiptError, createTransportReceiptDelivery, sendGatewayTransportReceipt, RECEIPT_LOOKUP_FAILURE };
+module.exports = {
+  assertReceiptThreadOpen, classifyTransportReceiptError, createTransportReceiptDelivery,
+  sendGatewayTransportReceipt, RECEIPT_CLOSED_REASON, RECEIPT_LOOKUP_FAILURE
+};

@@ -1,6 +1,7 @@
 'use strict';
 
-const { caughtError, failedDeliveryLookupState, isDeletedChannelError } = require('./recovery-fetch');
+const { caughtError, caughtReader, failedDeliveryLookupState, isDeletedChannelError } = require('./recovery-fetch');
+const { assertReceiptThreadOpen, RECEIPT_CLOSED_REASON } = require('./transport-receipts');
 const { manifestFiles } = require('../direct-post-file');
 
 // Fails before any send, so a converted value is not sent; an Error keeps the outcome the reply path gives it.
@@ -33,7 +34,7 @@ function createOutboundDeliveryHandlers({ bindingIdentityMatches, classifyRecove
     this.markThreadBoundary(stored.deliveryChannelId, failedDeliveryLookupState(enrollment, detail),
       detail, null, null, binding, undefined, undefined, enrollment);
   },
-    async threadDeliveryMessage(message) {
+    async threadDeliveryMessage(message, { receiptRetry = false } = {}) {
     const stored = this.state.getMessage(message.id);
     if (!stored?.deliveryChannelId || stored.deliveryChannelId === stored.channelId) return message;
     const binding = this.state.getBinding(stored.channelId);
@@ -41,11 +42,17 @@ function createOutboundDeliveryHandlers({ bindingIdentityMatches, classifyRecove
     if (!route) throw Object.assign(new Error('Thread delivery has no active parent route'), { outcome: 'not_sent' });
     let channel;
     try {
-      channel = message.channel?.id === stored.deliveryChannelId ? message.channel :
-        await recoveryFetch(() => this.client.channels.fetch(stored.deliveryChannelId));
+      if (receiptRetry) {
+        channel = await recoveryFetch(() => this.client.channels.fetch(stored.deliveryChannelId, { force: true }));
+        assertReceiptThreadOpen(channel);
+      } else {
+        channel = message.channel?.id === stored.deliveryChannelId ? message.channel :
+          await recoveryFetch(() => this.client.channels.fetch(stored.deliveryChannelId));
+      }
       assertPublicThread(channel, binding, stored.deliveryChannelId, this.client.user);
     }
     catch (error) {
+      if (receiptRetry && caughtReader(error)('receiptClosedReason') === RECEIPT_CLOSED_REASON.THREAD_ARCHIVED) throw error;
       const deliveryError = caughtError(error);
       this.markThreadDeliveryUnavailable(stored, error);
       deliveryError.outcome = 'not_sent';

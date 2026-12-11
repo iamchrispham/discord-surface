@@ -3,7 +3,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { buildSparkCommand, runBoundedSpark } = require('./liaison-process');
 const { caughtText } = require('./discord/recovery-fetch');
-const { RECEIPT_LOOKUP_FAILURE } = require('./discord/transport-receipts');
+const { RECEIPT_CLOSED_REASON, RECEIPT_LOOKUP_FAILURE } = require('./discord/transport-receipts');
 const { MESSAGE_STATES } = require('./state');
 const DRAFT_LABEL = 'liaison draft';
 const CATEGORIES = new Set(['delivery', 'timing', 'checks', 'context']);
@@ -54,7 +54,10 @@ function rawReceiptFor(state, receiptId) {
   };
 }
 
-function outcomeText({ outcome, lookupFailure } = {}) {
+function outcomeText({ outcome, lookupFailure, reason } = {}) {
+  if (outcome === 'not_sent' && reason === RECEIPT_CLOSED_REASON.THREAD_ARCHIVED) {
+    return 'The saved receipt delivery was recorded as not sent because the thread was archived.';
+  }
   if (outcome === 'not_sent' && lookupFailure === RECEIPT_LOOKUP_FAILURE.NOT_FOUND) {
     return 'The saved receipt delivery was recorded as not sent because the target was not found.';
   }
