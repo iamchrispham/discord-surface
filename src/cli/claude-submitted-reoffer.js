@@ -85,8 +85,8 @@ function createClaudeSubmittedReoffer({ probeClaudeChannel, logger = error => pr
     let outcome = DISPATCH_OUTCOMES.uncertain;
     let recipientListenerInstanceId;
     try {
-      const provider = gateway.providers.claude;
-      const result = alreadyHandedTo ? await provider.dispatch(current, { alreadyHandedTo }) : await provider.dispatch(current);
+      const options = alreadyHandedTo ? { alreadyHandedTo } : undefined;
+      const result = await gateway.providers.claude.dispatch(current, options);
       if (result?.status === DISPATCH_OUTCOMES.submitted) {
         outcome = result.duplicateSuppressed ? POST_OUTCOMES.duplicateSuppressed : result.status;
         recipientListenerInstanceId = result.listenerInstanceId;
