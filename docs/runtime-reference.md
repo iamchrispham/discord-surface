@@ -876,8 +876,16 @@ ready binding gets one receipt reaction on the source message. A binding that is
 when the receipt is prepared gets one reply: `Receipt: saved. Delivery was paused when this
 receipt was prepared.` Ready bindings do not get a text receipt. Text receipts are replies with
 mentions disabled and a stable nonce. Neither receipt claims that the native agent has read,
-acted on, or answered the input. Receipt delivery is independent of native forwarding and never
-retries an uncertain send. Duplicate or rejected input gets no receipt attempt.
+acted on, or answered the input. When the Gateway handles the same message again, it can make
+one more receipt attempt under the original binding if the first attempt recorded that its
+Discord write never began. The receipt can appear after the session has already answered.
+Permission refusals, uncertain sends and older records without proof that the write never began
+stay closed. So does a receipt whose initial stored channel lookup was rate limited and left its
+thread unavailable. If the retry's own channel read fails, the Gateway closes the receipt with
+the failure reason and leaves thread availability alone. It refreshes the target thread before
+retrying and records an archived thread as the reason for skipping the write. The final check
+narrows the window. Discord can still archive the thread after that check and before accepting
+the write. Rejected input gets no receipt attempt.
 
 Once the native owner records pickup, the source message also gets a 👀 reaction. A reply waits
 for the pickup to be recorded but never for the reaction. While Discord fails or rate limits
@@ -1351,6 +1359,11 @@ in each row as in the header. A table can have a header and zero body rows.
 node src/cli.js table-image --input-file table.json --output-file table.png
 ```
 
+The default theme is dark. Add `--theme light` for a light picture, or `--theme dark`
+to select dark explicitly. Any other theme is refused without writing a file.
+See the [dark example](examples/table-image-664.png) and
+[light example](examples/table-image-664-light.png) from the [same JSON](examples/table-image-664.json).
+
 Use a fresh output path on a volume that supports hard links. If the volume rejects hard
 links, the command reports the operating system's link error, such as `ENOTSUP`, exits with
 status 1 and leaves the output path untouched. Choose a path on another volume.
@@ -1363,12 +1376,21 @@ can remove. The PNG at `outputFile` is ready to attach.
 Printable ASCII is drawn as text.
 Other characters, including control characters, display as a box and each counts once.
 Cells wrap at 28 characters or fewer per column, with long words continuing on the next line.
-The PNG works as the same attachment in either theme. Open and zoom wide images to read detail.
+The table uses JetBrains Mono 2.304 Regular for body cells and Bold for column headings
+and the title. Table glyphs are drawn in 16 by 32 pixel cells and title glyphs in 24 by 48
+pixel cells, with smoothed edges at both sizes. The package includes the pre-rendered glyphs
+and the [SIL Open Font License 1.1](../src/table-image/jetbrains-mono/OFL.txt).
+Open and zoom wide images to read detail.
 
-Limits are 512 KiB of input, 40 body rows, 8 columns, 256 characters per cell, and 100
-characters in the title. The PNG is limited to 2,048 pixels wide, 3,072 pixels high and
-3,000,000 total pixels, which keeps its file size below 3 MiB. A limit violation names the
-limit and leaves the output path untouched.
+Input limits are 512 KiB, 40 body rows, 8 columns, 256 characters per cell, and 100
+characters in the title. After wrapping, the picture must also fit within 4,096 pixels
+wide, 8,192 pixels high, and 12,000,000 pixels in total. A table within the input limits
+can still produce a picture that exceeds one of these ceilings. The command names the
+limit, exits with status 1, and leaves the output path untouched. Split the table or shorten
+its cells to reduce the picture size.
+
+The largest of 16 measured dense tables produced an 821,945-byte PNG at 2,808 by
+4,272 pixels in either theme.
 
 Use a caption that states the main finding. For a post, save the caption in `caption.txt` and
 pass the PNG through the existing attachment flag:

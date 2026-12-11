@@ -374,6 +374,14 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     }, awaitExisting, handoff);
   }
 
+  function launchIntakeReceipt(message, intake) {
+    if (intake.accepted) launchTransportReceipt(message);
+    else if (intake.reason === 'duplicate-message' &&
+        message.channelId === (intake.message.deliveryChannelId || intake.message.channelId)) {
+      launchTransportReceipt(message, { retryOnly: true });
+    }
+  }
+
   async function handleMessage(message, signal, expectedBinding = null, onIntake = null, bypassBarrier = false) {
     const childBotRejection = rejectEnrolledChildBot(message, expectedBinding, true);
     if (childBotRejection) {
@@ -401,8 +409,8 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
       if (!result.stale) onIntake?.(message, result);
       return ready ? result : { ...result, held: true };
     }, { signal, bypassBarrier });
+    launchIntakeReceipt(message, intake);
     if (!intake.accepted) return intake;
-    launchTransportReceipt(message);
     if (intake.held) return intake;
     return processAccepted(message, signal);
   }
@@ -430,7 +438,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
           agentToken: input.isBot && (input.content?.startsWith(AGENT_PREFIX) || input.content?.startsWith(WATCHER_NOTICE_PREFIX)) ? agentCredential() : null
       });
     }, { signal, bypassBarrier });
-    if (emitReceipt && intake.accepted) launchTransportReceipt(message);
+    if (emitReceipt) launchIntakeReceipt(message, intake);
     return intake;
   }
 

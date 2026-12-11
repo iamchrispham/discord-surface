@@ -1,10 +1,16 @@
 const { OUT_OF_RANGE_ROWS, rowsListingOutOfRange } = require('./out-of-range-rows');
+const { THREAD_STATES } = require('./thread-enrollment');
 
 // The live try plus four recovery passes, as start and reconnect run them.
 const FAILED_NOTICE_TRIES = 5;
 const NOTICE_ENDED = "json_extract(detail, '$.outcome') IN ('sent', 'stale')";
 const NOTICE_BINDING_CHANGED = 'the binding changed before the notice was posted';
 const ENDED_NOTICES_SHOWN = 50;
+
+function receiptRetryRouteIsCurrent(message, attempt, check) {
+  return check.current && attempt.generation === message.generation &&
+    ![THREAD_STATES.GAP, THREAD_STATES.UNAVAILABLE].includes(check.enrollment?.state);
+}
 
 function createTransportReceiptHandlers({
   assertText, BindingError, MESSAGE_STATES, INTERACTION_TRANSPORT, READINESS, bindingMatchesExpected,
@@ -33,25 +39,35 @@ function createTransportReceiptHandlers({
     for (const row of rows) {
       const detail = parseJson(row.detail, {});
       if (transport !== null && detail.transport !== transport) continue;
-      if (row.kind === TRANSPORT_RECEIPT_ATTEMPT) attempt = { ...detail, recordedAt: row.created_at };
+      if (row.kind === TRANSPORT_RECEIPT_ATTEMPT) {
+        attempt = { ...detail, recordedAt: row.created_at };
+        if (detail.retry === true) outcome = null;
+      }
       if (row.kind === TRANSPORT_RECEIPT_OUTCOME) outcome = { ...detail, recordedAt: row.created_at };
     }
     if (!attempt && !outcome) return null;
     return { messageId, attempt, outcome };
   },
 
-  beginTransportReceipt(messageId, { transport = null, ownerPid = null, ownerIdentity = null, inTransaction = false } = {}) {
+  beginTransportReceipt(messageId, { transport = null, ownerPid = null, ownerIdentity = null, inTransaction = false, retryOnly = false } = {}) {
     assertText(messageId, 'messageId', 128);
     const begin = () => {
       const existing = this.getTransportReceipt(messageId, transport);
-      if (existing) return { started: false, ...existing, reason: 'already-attempted' };
+      const retry = transport === null && existing?.attempt && existing.attempt.retry !== true &&
+        existing.outcome?.outcome === 'not_sent' && existing.outcome.retryable === true;
+      if (!retry && (existing || retryOnly)) return { started: false, ...existing, reason: 'already-attempted' };
       const message = this.getMessage(messageId);
       if (!message) throw new BindingError('message is unknown');
-      if (message.state !== MESSAGE_STATES.ACCEPTED) return { started: false, message, reason: 'message-not-accepted' };
+      if (message.state !== MESSAGE_STATES.ACCEPTED && (!retry || message.state === MESSAGE_STATES.REJECTED)) {
+        return { started: false, message, reason: 'message-not-accepted' };
+      }
       if (transport === INTERACTION_TRANSPORT && !this.isInteractionMessage(messageId)) {
         throw new BindingError('interaction callback origin is unknown');
       }
       const check = this.currentMessageBinding(message);
+      if (retry && !receiptRetryRouteIsCurrent(message, existing.attempt, check)) {
+        return { started: false, ...existing, reason: 'retry-not-authorized' };
+      }
       if (!check.current) {
         const detail = { nonce: transportReceiptNonce(messageId), outcome: 'stale', reason: 'authorization revoked before receipt attempt' };
         this.receipt(messageId, TRANSPORT_RECEIPT_OUTCOME, detail);
@@ -70,6 +86,7 @@ function createTransportReceiptHandlers({
         status: 'attempted'
       };
       if (check.enrollment) detail.deliveryChannelId = check.deliveryChannelId;
+      if (retry) detail.retry = true;
       if (transport !== null) detail.transport = transport;
       if (ownerPid !== null) detail.ownerPid = ownerPid;
       if (ownerIdentity !== null) detail.ownerIdentity = ownerIdentity;
@@ -99,6 +116,13 @@ function createTransportReceiptHandlers({
       if (!record?.attempt) throw new BindingError('transport receipt attempt is unknown');
       if (record.outcome) return record;
       const next = { ...detail, nonce: record.attempt.nonce, outcome };
+      if (transport === null && next.retryable === true) {
+        const message = this.getMessage(messageId);
+        if (record.attempt.retry === true || !message || message.state === MESSAGE_STATES.REJECTED ||
+            !receiptRetryRouteIsCurrent(message, record.attempt, this.currentMessageBinding(message))) {
+          delete next.retryable;
+        }
+      }
       this.receipt(messageId, TRANSPORT_RECEIPT_OUTCOME, next);
       return this.getTransportReceipt(messageId);
     });
