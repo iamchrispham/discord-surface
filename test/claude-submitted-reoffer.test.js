@@ -2,17 +2,165 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const path = require('node:path');
+const { ChannelType } = require('discord.js');
 
 const { SurfaceState, READINESS } = require('../src/state');
 const { createBindingWakeController } = require('../src/cli');
+const { ClaudeChannel } = require('../src/claude-channel');
+const { DiscordGateway } = require('../src/discord');
+const { ClaudeProvider } = require('../src/native');
 
 const NATIVE_ID = '79e3da8e-94b4-4aff-8f88-b45b3a451dd1';
 const OTHER_NATIVE_ID = '44444444-4444-4444-8444-444444444444';
 const FIRST_INSTANCE = '11111111-1111-4111-8111-111111111111';
 const SECOND_INSTANCE = '22222222-2222-4222-8222-222222222222';
 const THIRD_INSTANCE = '33333333-3333-4333-8333-333333333333';
+
+function listenerWakeFixture(t) {
+  const dir = fs.mkdtempSync('/tmp/claude-reoffer-wake-');
+  const state = new SurfaceState(path.join(dir, 'surface.sqlite'));
+  const endpoint = path.join(dir, 'listener.sock');
+  state.setConfig({ operatorId: '900', guildId: '100', secretFile: path.join(dir, 'unused') });
+  const bound = state.bind({
+    channelId: '101', guildId: '100', provider: 'claude', nativeId: NATIVE_ID, workspace: dir, endpoint
+  }, { intakeCutoff: '100' });
+  state.setIntakeBaseline(bound.channelId, '100', 'fixture');
+  state.markIntakeBoundary(bound.channelId, READINESS.READY);
+  state.setBindingReadiness(bound.channelId, READINESS.READY, 'listener ready', bound);
+  const discordChannel = {
+    id: bound.channelId, guildId: bound.guildId, type: ChannelType.GuildText,
+    permissionsFor: () => ({ has: () => true }), messages: { async fetch() { return { async react() {} }; } }
+  };
+  const client = Object.assign(new EventEmitter(), {
+    user: { id: 'bot' }, channels: { fetch: async () => discordChannel }, async destroy() {}
+  });
+  const gateway = new DiscordGateway({ state, client, providers: {
+    claude: new ClaudeProvider({ waitForReply: () => ({ stopped: true }) })
+  } });
+  const reconcile = gateway.reconcilePending.bind(gateway);
+  t.mock.method(gateway, 'reconcilePending', async (...args) => {
+    const result = await reconcile(...args);
+    // Exercise the schedule where dispatch settles before reconciliation returns.
+    await gateway.consumer.waitForNativeWork();
+    return result;
+  });
+  gateway.ready = true;
+  gateway.transportReady = true;
+  const errors = [];
+  const wake = createBindingWakeController({
+    getGateway: () => gateway, isReady: () => gateway.ready,
+    isTransportReady: () => gateway.transportReady, isStopping: () => gateway.stopping,
+    logger: error => errors.push(error)
+  });
+  let listener;
+  t.after(async () => {
+    await gateway.stop();
+    await wake.wait();
+    await listener?.stop();
+    state.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  return {
+    gateway, state, wake, errors,
+    async replaceListener(notification) {
+      await listener?.stop();
+      listener = new ClaudeChannel({ state, nativeId: NATIVE_ID, socketPath: endpoint, mcp: { notification } });
+      await listener.start();
+    },
+    enqueue(id) {
+      assert.equal(state.acceptDiscordMessage({
+        id, guildId: bound.guildId, channelId: bound.channelId, authorId: '900', isBot: false,
+        attachments: [], content: `Please handle request ${id}.`
+      }).accepted, true);
+      assert.equal(state.getMessage(id).state, 'accepted');
+    },
+    async trigger() {
+      wake.request();
+      await wake.wait();
+      assert.deepEqual(errors, []);
+    }
+  };
+}
+
+test('a replacement listener receives one notification for a message waiting at wake', { timeout: 10000 }, async t => {
+  const f = listenerWakeFixture(t);
+  const previous = [];
+  const replacement = [];
+  await f.replaceListener(async event => previous.push(event.params.meta.messageId));
+  f.enqueue('102');
+  await f.replaceListener(async event => replacement.push(event.params.meta.messageId));
+
+  await f.trigger();
+
+  assert.equal(f.state.getMessage('102').state, 'submitted');
+  assert.deepEqual(previous, []);
+  assert.deepEqual(replacement, ['102'], 'notifications received by the replacement in one wake');
+  assert.deepEqual(f.state.listReceiptsOfKind('claude-reoffer-attempt'), [], 'a freshly delivered row needs no re-offer');
+});
+
+test('a replacement listener receives previously submitted work after hand-over', { timeout: 10000 }, async t => {
+  const f = listenerWakeFixture(t);
+  const handedOver = [];
+  const replacement = [];
+  await f.replaceListener(async event => handedOver.push(event.params.meta.messageId));
+  f.enqueue('102');
+  await f.gateway.reconcilePending();
+  assert.deepEqual(handedOver, ['102']);
+  assert.equal(f.state.getMessage('102').state, 'submitted');
+  assert.equal(f.state.hasNativeAcknowledgment(f.state.getMessage('102')), false);
+  await f.replaceListener(async event => replacement.push(event.params.meta.messageId));
+
+  await f.trigger();
+
+  assert.deepEqual(replacement, ['102'], 'notifications for older submitted work the replacement had never received');
+});
+
+test('a listener attached during waiting delivery gets the next wake', { timeout: 10000 }, async t => {
+  const f = listenerWakeFixture(t);
+  const handedOver = [];
+  const replacement = [];
+  await f.replaceListener(async event => handedOver.push(event.params.meta.messageId));
+  f.enqueue('102');
+  const reconcile = f.gateway.reconcilePending.bind(f.gateway);
+  let replaced = false;
+  t.mock.method(f.gateway, 'reconcilePending', async (...args) => {
+    const result = await reconcile(...args);
+    if (!replaced) {
+      replaced = true;
+      assert.equal(f.state.getMessage('102').state, 'submitted');
+      await f.replaceListener(async event => replacement.push(event.params.meta.messageId));
+      f.wake.request();
+    }
+    return result;
+  });
+
+  await f.trigger();
+
+  assert.deepEqual(handedOver, ['102']);
+  assert.deepEqual(replacement, ['102'], 'the queued wake re-offers the earlier submission');
+});
+
+test('a failed re-offer read leaves waiting delivery running', { timeout: 10000 }, async t => {
+  const f = listenerWakeFixture(t);
+  const received = [];
+  await f.replaceListener(async event => received.push(event.params.meta.messageId));
+  f.enqueue('102');
+  const failure = new Error('re-offer receipt read failed');
+  const readReceipts = f.state.listReceiptsOfKind.bind(f.state);
+  t.mock.method(f.state, 'listReceiptsOfKind', kind => {
+    if (kind === 'claude-reoffer-attempt') throw failure;
+    return readReceipts(kind);
+  });
+
+  f.wake.request();
+  await f.wake.wait();
+
+  assert.deepEqual(f.errors, [failure]);
+  assert.deepEqual(received, ['102'], 'waiting delivery proceeds despite the re-offer read error');
+});
 
 test('a newly verified Claude listener re-offers an unacknowledged submitted row once', async t => {
   const dir = fs.mkdtempSync('/tmp/claude-reoffer-');

@@ -36,6 +36,10 @@ function createRuntimeLifecycle({ openState, pathsFor, SurfaceState, resolveCour
           if (recovery?.error) {
             currentGateway.handOffFailedRecovery('ordinary-bind', currentGateway.lifecycleEpoch, null, RECOVERY_POLICIES.UNRESOLVED);
           }
+          // Reconcile only after re-offer so a fresh submission cannot enter both passes.
+          if (!isStopping?.() && isTransportReady?.()) {
+            await reoffer.run({ gateway: currentGateway, isStopping }).catch(logger);
+          }
           if (!isStopping?.()) {
             if (isReady?.() && isTransportReady?.()) {
               if (recovery?.ready) await currentGateway.reconcilePending();
@@ -45,7 +49,6 @@ function createRuntimeLifecycle({ openState, pathsFor, SurfaceState, resolveCour
               await currentGateway.reconcilePending(undefined, { allowPaused: true, readyOnly: true });
             }
           }
-          if (!isStopping?.() && isTransportReady?.()) await reoffer.run({ gateway: currentGateway, isStopping });
         }
       })().catch(logger).finally(() => {
         wakePromise = null;
