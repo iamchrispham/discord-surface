@@ -55,6 +55,8 @@ interface ClaudeBodyRequest {
   destroy(error?: Error): void;
 }
 
+const RECENT_NOTIFICATION_LIMIT = 64;
+
 export const CLAUDE_STARTUP_PHASES = {
   SOCKET_PREPARATION: 'socket preparation',
   MCP_CONNECTION: 'MCP connection',
@@ -392,6 +394,7 @@ export class ClaudeChannel<
       }
       startupPhase = CLAUDE_STARTUP_PHASES.LISTENER_STARTUP;
       this.startupPhase = startupPhase;
+      const notifiedGenerations = new Map<string, number>();
       this.server = http.createServer(async (request, response) => {
         if (request.method === 'GET' && request.url === '/identity') {
           let current: ClaudeBinding | null | undefined;
@@ -433,8 +436,19 @@ export class ClaudeChannel<
         try {
           const body = await parseBody(request) as ClaudeChannelEvent;
           const listenerInstanceId = this.listenerInstanceId;
-          const duplicateSuppressed = Boolean(listenerInstanceId && request.headers[CLAUDE_ALREADY_HANDED_TO_HEADER] === listenerInstanceId);
+          const notifiedGeneration = body ? notifiedGenerations.get(body.messageId) : undefined;
+          const duplicateSuppressed = Boolean(listenerInstanceId &&
+            request.headers[CLAUDE_ALREADY_HANDED_TO_HEADER] === listenerInstanceId &&
+            notifiedGeneration !== undefined && notifiedGeneration === body.generation);
           await this.handleEvent(body, duplicateSuppressed);
+          if (!duplicateSuppressed) {
+            notifiedGenerations.delete(body.messageId);
+            notifiedGenerations.set(body.messageId, body.generation);
+            if (notifiedGenerations.size > RECENT_NOTIFICATION_LIMIT) {
+              const oldest = notifiedGenerations.keys().next().value;
+              if (oldest !== undefined) notifiedGenerations.delete(oldest);
+            }
+          }
           response.writeHead(202, {
             ...(listenerInstanceId ? { [CLAUDE_LISTENER_INSTANCE_HEADER]: listenerInstanceId } : {}),
             ...(duplicateSuppressed ? { [CLAUDE_DUPLICATE_SUPPRESSED_HEADER]: 'true' } : {})

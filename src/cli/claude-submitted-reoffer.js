@@ -13,33 +13,18 @@ function attemptKey(messageId, detail) {
   return JSON.stringify([messageId, detail.nativeId, detail.generation, detail.listenerInstanceId]);
 }
 
-function receiptDetail(receipt) {
-  if (!receipt.discord_id) return null;
-  let detail;
-  try { detail = typeof receipt.detail === 'string' ? JSON.parse(receipt.detail) : receipt.detail; }
-  catch { return null; }
-  return detail && typeof detail.nativeId === 'string' && typeof detail.listenerInstanceId === 'string' ? detail : null;
-}
-
 function attemptReceiptKeys(state) {
-  const keys = new Set();
-  const attempts = state.listReceiptsOfKind?.(REOFFER_RECEIPT_KINDS.ATTEMPT);
-  if (!attempts?.length) return keys;
-  const suppressed = new Map();
-  for (const receipt of state.listReceiptsOfKind(REOFFER_RECEIPT_KINDS.OUTCOME)) {
-    const detail = receiptDetail(receipt);
-    if (detail?.outcome === POST_OUTCOMES.duplicateSuppressed) {
-      suppressed.set(attemptKey(receipt.discord_id, detail), receipt.id);
-    }
-  }
-  for (const receipt of attempts) {
-    const detail = receiptDetail(receipt);
-    if (!detail) continue;
-    const key = attemptKey(receipt.discord_id, detail);
-    // A confirmed drop releases only earlier attempts for this recipient key.
-    if (!suppressed.has(key) || receipt.id > suppressed.get(key)) keys.add(key);
-  }
-  return keys;
+  if (typeof state.listReceiptsOfKind !== 'function') return new Set();
+  return new Set(state.listReceiptsOfKind(REOFFER_RECEIPT_KINDS.ATTEMPT).flatMap(receipt => {
+    if (receipt.kind !== REOFFER_RECEIPT_KINDS.ATTEMPT || !receipt.discord_id) return [];
+    let detail;
+    try { detail = typeof receipt.detail === 'string' ? JSON.parse(receipt.detail) : receipt.detail; }
+    catch { return []; }
+    return detail && typeof detail === 'object' && typeof detail.nativeId === 'string' &&
+      typeof detail.listenerInstanceId === 'string'
+      ? [attemptKey(receipt.discord_id, detail)]
+      : [];
+  }));
 }
 
 // Only a newly verified listener instance may re-offer; the map remembers the last
