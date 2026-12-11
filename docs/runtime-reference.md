@@ -399,7 +399,8 @@ Claude Channels require opt-in when the native Claude session launches. `claude-
 channel server: it declares Claude Code's `claude/channel` capability, and Claude Code starts it
 from the MCP configuration passed at launch. Its instructions to the session carry the pickup
 acknowledgment rules, followed by a short Discord formatting note: what Discord renders, that
-markdown tables do not render and a short list replaces one, to lead a long answer with the
+markdown tables do not render, to use a code block for a table up to 36 characters wide or
+[attach a table image](#table-images) for a wider table with the main finding in the caption, to lead a long answer with the
 decision, finding or ask and keep paths and links for the end, to send a long document as a
 file attachment, and to attach a local file the operator should read with the `reply` tool's
 `files` list rather than paste its path. Both Claude binding kinds receive the same formatting
@@ -1335,6 +1336,59 @@ delivery result are recorded in the existing receipts table.
 No native session, channel binding, automatic publication selection or phone configuration is
 changed. A successful receipt means Discord accepted the returned message IDs, not that the
 operator read them.
+
+### Table images
+
+Render a table locally from UTF-8 JSON. Put the column headings in `header`, the body in
+`rows` and an optional title above the table. Use strings for every cell, with the same count
+in each row as in the header. A table can have a header and zero body rows.
+
+```json
+{"title":"Backlog","header":["Queue","Ready"],"rows":[["Support","12"],["Billing","3"]]}
+```
+
+```sh
+node src/cli.js table-image --input-file table.json --output-file table.png
+```
+
+Use a fresh output path on a volume that supports hard links. If the volume rejects hard
+links, the command reports the operating system's link error, such as `ENOTSUP`, exits with
+status 1 and leaves the output path untouched. Choose a path on another volume.
+
+On success the command prints the absolute `outputFile`, dimensions, file size in bytes and
+`unsupportedCharacters` count. If private staging cleanup fails after the PNG is in place,
+the command still exits with status 0 and includes a `cleanupWarning` with the directory you
+can remove. The PNG at `outputFile` is ready to attach.
+
+Printable ASCII is drawn as text.
+Other characters, including control characters, display as a box and each counts once.
+Cells wrap at 28 characters or fewer per column, with long words continuing on the next line.
+The PNG works as the same attachment in either theme. Open and zoom wide images to read detail.
+
+Limits are 512 KiB of input, 40 body rows, 8 columns, 256 characters per cell, and 100
+characters in the title. The PNG is limited to 2,048 pixels wide, 3,072 pixels high and
+3,000,000 total pixels, which keeps its file size below 3 MiB. A limit violation names the
+limit and leaves the output path untouched.
+
+Use a caption that states the main finding. For a post, save the caption in `caption.txt` and
+pass the PNG through the existing attachment flag:
+
+```sh
+node src/cli.js post --native-id FULL_NATIVE_UUID --generation CURRENT_GENERATION \
+  --text-file caption.txt --attachment-file table.png --dedupe-key BACKLOG_REPORT_KEY
+```
+
+For a reply in a Claude channel, call the `reply` tool with the current message ID and
+generation and the PNG's absolute path from `outputFile`:
+
+```json
+{
+  "messageId": "DISCORD_MESSAGE_ID",
+  "generation": 1,
+  "text": "Support has 12 items ready, four times the Billing queue.",
+  "files": ["/absolute/path/to/table.png"]
+}
+```
 
 ### Direct-post local files
 

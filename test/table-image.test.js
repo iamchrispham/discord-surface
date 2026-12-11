@@ -1,0 +1,332 @@
+const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const test = require('node:test');
+const { inflateSync } = require('node:zlib');
+const { EventEmitter } = require('node:events');
+const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
+const { InMemoryTransport } = require('@modelcontextprotocol/sdk/inMemory.js');
+const { createDefaultMcp } = require('../src/claude-channel');
+const { parseArgs } = require('../src/cli');
+const { runDirectPost } = require('../src/direct-post');
+const { fixture: postFixture, multipartRecorder } = require('./direct-post-fixture');
+const { fixture: replyFixture, DiscordGateway, submitted } = require('./native-reply-file-fixture');
+
+const root = path.resolve(__dirname, '..');
+const cli = path.join(root, 'src', 'cli.js');
+const banner = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+
+function fixture(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'table-image-test-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const input = path.join(dir, 'table.json');
+  return {
+    input,
+    output: path.join(dir, 'table.png'),
+    render(table, output = path.join(dir, 'table.png')) {
+      fs.writeFileSync(input, JSON.stringify(table));
+      return run('table-image', '--input-file', input, '--output-file', output);
+    }
+  };
+}
+
+function run(...args) {
+  const child = spawnSync(process.execPath, cliArguments(...args),
+    { encoding: 'utf8', timeout: 8000 });
+  assert.ifError(child.error);
+  return child;
+}
+
+function cliArguments(...args) {
+  return ['--permission', '--allow-fs-read=*', '--allow-fs-write=*', cli, ...args];
+}
+
+function image(result, file) {
+  assert.equal(result.status, 0, result.stderr);
+  const bytes = fs.readFileSync(file);
+  assert.deepEqual(bytes.subarray(0, 8), banner);
+  const chunks = new Map();
+  for (let offset = 8; offset < bytes.length;) {
+    const length = bytes.readUInt32BE(offset);
+    const type = bytes.toString('ascii', offset + 4, offset + 8);
+    chunks.set(type, bytes.subarray(offset + 8, offset + 8 + length));
+    offset += length + 12;
+  }
+  assert.deepEqual([...chunks.keys()], ['IHDR', 'PLTE', 'IDAT', 'IEND']);
+  const width = chunks.get('IHDR').readUInt32BE(0);
+  const height = chunks.get('IHDR').readUInt32BE(4);
+  assert.deepEqual([...chunks.get('IHDR').subarray(8)], [8, 3, 0, 0, 0]);
+  const scanlines = inflateSync(chunks.get('IDAT'));
+  assert.equal(scanlines.length, (width + 1) * height);
+  return { bytes, width, height, result: JSON.parse(result.stdout), scanlines,
+    pixel: (x, y) => scanlines[y * (width + 1) + 1 + x] };
+}
+
+test('the published command has help and writes a titled, aligned PNG to the named path', t => {
+  const f = fixture(t);
+  assert.match(run('table-image', '--help').stdout, /table-image --input-file .* --output-file/);
+  const withTitle = image(f.render({ title: 'Sprint', header: ['Item', 'State'], rows: [['One', 'Ready'], ['Two', 'Open']] }), f.output);
+  const next = f.output + '.untitled.png';
+  const untitled = image(f.render({ header: ['Item', 'State'], rows: [['One', 'Ready'], ['Two', 'Open']] }, next), next);
+  assert.equal(withTitle.result.outputFile, fs.realpathSync.native(f.output));
+  assert.equal(withTitle.width, untitled.width);
+  assert.ok(withTitle.height > untitled.height, 'the title adds a distinct row');
+  assert.equal(untitled.pixel(0, 0), untitled.pixel(0, untitled.height - 1));
+  const darkColumns = y => Array.from({ length: untitled.width }, (_, x) => untitled.pixel(x, y))
+    .map((color, x, row) => color !== row[x - 1] ? x : -1).filter(x => x >= 0);
+  assert.deepEqual(darkColumns(13), darkColumns(43), 'column dividers align through the header and body');
+  assert.equal(withTitle.result.unsupportedCharacters, 0);
+  assert.equal(Object.hasOwn(withTitle.result, 'cleanupWarning'), false);
+});
+
+test('a partial PNG write leaves no output or staging and permits a retry', t => {
+  const f = fixture(t);
+  const directory = path.dirname(f.output);
+  const sample = path.join(root, 'docs/examples/table-image-664.json');
+  const args = ['table-image', '--input-file', sample, '--output-file', f.output];
+  const limited = spawnSync('/bin/sh', ['-c', 'trap "" XFSZ; ulimit -f 1 && exec "$@"',
+    'table-image-file-limit', process.execPath, ...cliArguments(...args)], { encoding: 'utf8', timeout: 8000 });
+  assert.ifError(limited.error);
+  assert.equal(limited.status, 1, limited.stderr);
+  assert.match(limited.stderr, /EFBIG/);
+  assert.equal(fs.existsSync(f.output), false, 'a partial PNG reached the output path');
+  assert.deepEqual(fs.readdirSync(directory), [], 'the failed render left staging behind');
+  const retried = image(run(...args), f.output);
+  assert.ok(retried.bytes.length > 1024, 'the complete PNG exceeds the limit used above');
+  assert.equal(retried.result.bytes, retried.bytes.length);
+  assert.deepEqual(fs.readdirSync(directory), ['table.png']);
+});
+
+test('a published PNG succeeds with a warning when private staging cleanup fails', t => {
+  const f = fixture(t);
+  const directory = fs.realpathSync.native(path.dirname(f.output));
+  const preload = path.join(directory, 'deny-staging-cleanup.cjs');
+  fs.writeFileSync(preload, `
+const fs = require('node:fs');
+const makeStaging = fs.mkdtempDisposableSync;
+fs.mkdtempDisposableSync = function (prefix, ...args) {
+  const staging = makeStaging(prefix, ...args);
+  if (prefix === ${JSON.stringify(path.join(directory, '.table-image-'))}) {
+    staging.remove = () => { throw new Error('EPERM: injected staging cleanup denial'); };
+  }
+  return staging;
+};
+`);
+  fs.writeFileSync(f.input, JSON.stringify({ header: ['Item'], rows: [['Ready']] }));
+  const args = ['--require', preload, ...cliArguments('table-image', '--input-file', f.input, '--output-file', f.output)];
+  const result = spawnSync(process.execPath, args, { encoding: 'utf8', timeout: 8000 });
+  assert.ifError(result.error);
+  const published = image(result, f.output);
+  const staging = fs.readdirSync(directory).filter(name => name.startsWith('.table-image-'));
+  assert.equal(staging.length, 1);
+  const stagingPath = path.join(directory, staging[0]);
+  assert.equal(published.result.outputFile, fs.realpathSync.native(f.output));
+  assert.ok(published.result.cleanupWarning.includes(stagingPath));
+  assert.match(published.result.cleanupWarning, /EPERM: injected staging cleanup denial/);
+  assert.deepEqual(fs.readFileSync(path.join(stagingPath, 'image.png')), published.bytes);
+
+  const occupied = spawnSync(process.execPath, args, { encoding: 'utf8', timeout: 8000 });
+  assert.ifError(occupied.error);
+  assert.equal(occupied.status, 1);
+  assert.match(occupied.stderr, /EEXIST/);
+  assert.deepEqual(fs.readFileSync(f.output), published.bytes);
+});
+
+test('output parent traversal follows the OS through a symlink', t => {
+  const f = fixture(t);
+  const directory = path.dirname(f.output);
+  const target = path.join(directory, 'other', 'child');
+  fs.mkdirSync(target, { recursive: true });
+  fs.symlinkSync(target, path.join(directory, 'linked-folder'));
+  const supplied = `${directory}/linked-folder/../table.png`;
+  const result = f.render({ header: ['Item'], rows: [] }, supplied);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(fs.existsSync(supplied), true, 'the OS-resolved output is missing');
+  assert.equal(fs.existsSync(f.output), false, 'the lexical parent received the PNG');
+  const returned = JSON.parse(result.stdout).outputFile;
+  assert.ok(path.isAbsolute(returned));
+  assert.equal(fs.realpathSync.native(returned), fs.realpathSync.native(supplied));
+  image(result, returned);
+});
+
+test('an output path ending in a slash is refused', t => {
+  const f = fixture(t);
+  const result = f.render({ header: ['Item'], rows: [] }, `${f.output}/`);
+  assert.equal(result.status, 1, result.stderr);
+  assert.equal(fs.existsSync(f.output), false);
+  assert.deepEqual(fs.readdirSync(path.dirname(f.output)), ['table.json']);
+});
+
+test('the wider-table guidance runs from a prefix install without its bin on PATH', async t => {
+  const f = fixture(t);
+  const cwd = path.dirname(f.input);
+  const installed = path.join(cwd, "local prefix's tools", 'node_modules', 'discord-surface');
+  for (const directory of ['src', 'dist']) {
+    fs.cpSync(path.join(root, directory), path.join(installed, directory), { recursive: true });
+  }
+  fs.symlinkSync(path.join(root, 'node_modules'), path.join(installed, 'node_modules'));
+  const installedMcp = require(path.join(installed, 'src', 'claude-channel.js'));
+  const server = installedMcp.createDefaultMcp({ nativeId: 'fixture', state: {} });
+  const caller = new Client({ name: 'installed-table-fixture', version: '1.0.0' });
+  const [callerTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  t.after(async () => {
+    await caller.close();
+    await server.close();
+  });
+  await Promise.all([server.connect(serverTransport), caller.connect(callerTransport)]);
+  const instructions = caller.getInstructions();
+  const argvLine = instructions.split('\n').find(line => line.startsWith('["') && line.includes('"table-image"'));
+  const argv = argvLine ? JSON.parse(argvLine) :
+    instructions.match(/run (discord-surface table-image .*?) with a UTF-8/)?.[1].split(' ');
+  assert.ok(argv, 'channel instructions must give a runnable command');
+  const [program, ...args] = argv.map(arg => ({ 'INPUT.json': f.input, 'OUTPUT.png': f.output })[arg] ?? arg);
+  fs.writeFileSync(f.input, JSON.stringify({ header: ['Item'], rows: [['Installed']] }));
+  const permissions = program === process.execPath ? ['--permission', '--allow-fs-read=*', '--allow-fs-write=*'] : [];
+  const result = spawnSync(program, [...permissions, ...args],
+    { cwd, env: { PATH: cwd }, encoding: 'utf8', timeout: 8000 });
+  assert.ifError(result.error);
+  image(result, f.output);
+  assert.equal(program, process.execPath);
+  assert.equal(args[0], fs.realpathSync.native(path.join(installed, 'src', 'cli.js')));
+});
+
+test('wraps long cells, paints the last line and produces identical PNG bytes offline', t => {
+  const f = fixture(t);
+  const table = { header: ['Note', 'State'], rows: [['A'.repeat(28) + 'Z', 'Ready']] };
+  const first = image(f.render(table), f.output);
+  const next = f.output + '.again.png';
+  const second = image(f.render(table, next), next);
+  assert.deepEqual(first.bytes, second.bytes);
+  const end = f.output + '.end.png';
+  const alternate = image(f.render({ ...table, rows: [['A'.repeat(28) + 'Q', 'Ready']] }, end), end);
+  assert.equal(first.height, alternate.height);
+  assert.notDeepEqual(first.scanlines, alternate.scanlines, 'last glyph survives wrapping');
+  const shortPath = f.output + '.short.png';
+  const short = image(f.render({ ...table, rows: [['A'.repeat(28), 'Ready']] }, shortPath), shortPath);
+  assert.equal(first.height - short.height, 18, 'wrap adds one text line inside the row');
+});
+
+test('limits name the offending dimension and leave no output', async t => {
+  const manyCells = Array(8).fill('A'.repeat(256));
+  const cases = [
+    ['rows', { header: ['A'], rows: Array.from({ length: 41 }, () => ['x']) }, /40 body rows/],
+    ['columns', { header: Array(9).fill('A'), rows: [] }, /8 columns/],
+    ['cell', { header: ['A'], rows: [['x'.repeat(257)]] }, /256 characters/],
+    ['title', { title: 'x'.repeat(101), header: ['A'], rows: [] }, /100 characters/],
+    ['picture width', { header: manyCells, rows: [] }, /PNG width.*2048 pixels/],
+    ['picture height', { header: ['A'], rows: Array.from({ length: 17 }, () => ['x'.repeat(256)]) }, /PNG height.*3072 pixels/],
+    ['picture area', { header: manyCells.slice(0, 5), rows: Array.from({ length: 12 }, () => manyCells.slice(0, 5)) }, /3,000,000 pixels/]
+  ];
+  for (const [name, table, expected] of cases) await t.test(name, sub => {
+    const f = fixture(sub);
+    const result = f.render(table);
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, expected);
+    assert.equal(fs.existsSync(f.output), false);
+  });
+});
+
+test('a malformed or oversized input and an occupied output are refused without changing files', t => {
+  const f = fixture(t);
+  fs.writeFileSync(f.input, ' '.repeat(512 * 1024 + 1));
+  const oversized = run('table-image', '--input-file', f.input, '--output-file', f.output);
+  assert.match(oversized.stderr, /512 KiB/);
+  assert.equal(fs.existsSync(f.output), false);
+  assert.match(f.render({ header: ['A', 'B'], rows: [['short']] }).stderr, /row 1.*2 cells/i);
+  assert.equal(fs.existsSync(f.output), false);
+  fs.writeFileSync(f.output, 'keep this file');
+  const occupied = f.render({ header: ['A'], rows: [] });
+  assert.equal(occupied.status, 1);
+  assert.equal(fs.readFileSync(f.output, 'utf8'), 'keep this file');
+  assert.deepEqual(fs.readdirSync(path.dirname(f.output)).sort(), ['table.json', 'table.png']);
+});
+
+test('table-image refuses FIFO input and output paths without waiting for a writer', t => {
+  const f = fixture(t);
+  const inputFifo = f.input + '.fifo';
+  const outputFifo = f.output + '.fifo';
+  const created = spawnSync('mkfifo', [inputFifo, outputFifo], { encoding: 'utf8', timeout: 5000 });
+  assert.ifError(created.error);
+  assert.equal(created.status, 0, created.stderr);
+
+  const input = run('table-image', '--input-file', inputFifo, '--output-file', f.output);
+  assert.equal(input.status, 1, input.stderr);
+  assert.match(input.stderr, /input file must be a regular file/);
+  assert.equal(fs.existsSync(f.output), false);
+
+  const output = f.render({ header: ['Queue'], rows: [] }, outputFifo);
+  assert.equal(output.status, 1, output.stderr);
+  assert.match(output.stderr, /EEXIST/);
+  assert.ok(fs.lstatSync(outputFifo).isFIFO());
+});
+
+test('mentions, URLs and markup remain pixels, with one counted placeholder per unsupported character', t => {
+  const f = fixture(t);
+  const text = '<@123> https://x.test **bold**';
+  const unsafe = image(f.render({ header: ['Literal'], rows: [[text], ['é🙂\u001b\n']] }), f.output);
+  assert.equal(unsafe.result.unsupportedCharacters, 4);
+  assert.equal(unsafe.bytes.includes(Buffer.from(text)), false);
+  const output = f.output + '.replacement.png';
+  const placeholder = image(f.render({ header: ['Literal'], rows: [[text], ['□□□□']] }, output), output);
+  assert.deepEqual(unsafe.bytes, placeholder.bytes);
+  const benign = f.output + '.benign.png';
+  const blank = image(f.render({ header: ['Literal'], rows: [[text], ['    ']] }, benign), benign);
+  assert.notDeepEqual(unsafe.scanlines, blank.scanlines, 'placeholder has visible ink');
+});
+
+test('existing post and reply file options carry the same generated PNG next to the caption', async t => {
+  const f = fixture(t);
+  const png = image(f.render({ header: ['Queue'], rows: [['Support']] }), f.output);
+  const caption = 'Support has the most items ready.';
+  const captionFile = path.join(path.dirname(f.output), 'caption.txt');
+  fs.writeFileSync(captionFile, caption);
+
+  const post = postFixture(t);
+  const recorder = multipartRecorder();
+  const { args } = parseArgs(['post', '--text-file', captionFile, '--attachment-file', f.output, '--dedupe-key', 'table']);
+  const request = await runDirectPost({ state: post.state, token: 'fixture', nativeId: post.nativeId, generation: 1,
+    textFile: args['text-file'], attachmentFile: args['attachment-file'], dedupeKey: args['dedupe-key'],
+    fetchImpl: recorder.fetchImpl });
+  assert.equal(request.status, 'sent');
+  const postParts = new Map(recorder.calls[0]);
+  assert.equal(JSON.parse(postParts.get('payload_json')).content, caption);
+  assert.deepEqual(postParts.get('files[0]')?.bytes, png.bytes, 'post preserves the attached PNG');
+
+  const reply = replyFixture(t, 'claude');
+  const messageId = '621001';
+  submitted(reply, messageId);
+  const server = createDefaultMcp({ nativeId: reply.nativeId, state: reply.state });
+  const caller = new Client({ name: 'table-image-fixture', version: '1.0.0' });
+  const [callerTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  t.after(async () => {
+    await caller.close();
+    await server.close();
+  });
+  await Promise.all([server.connect(serverTransport), caller.connect(callerTransport)]);
+  await caller.callTool({ name: 'reply', arguments: { messageId, generation: 1, text: caption, files: [f.output] } });
+  reply.state.beginReply(messageId);
+  const client = new EventEmitter();
+  client.user = { id: 'bot' };
+  const gateway = new DiscordGateway({ state: reply.state, client });
+  const part = reply.state.listReplyParts(messageId)[0];
+  const calls = [];
+  await gateway.sendReply({ id: messageId, channel: { id: 'channel', send: async payload => {
+    calls.push(payload);
+    return { id: 'posted' };
+  } } }, { id: messageId, replyText: part.content, replyNonce: part.nonce, replyPart: part });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].content, caption);
+  assert.deepEqual(calls[0].files?.[0]?.attachment, png.bytes, 'reply preserves the attached PNG');
+});
+
+test('the runtime reference gives the runnable file command, format, limits and both attachment examples', () => {
+  const docs = fs.readFileSync(path.join(root, 'docs', 'runtime-reference.md'), 'utf8');
+  const section = docs.split('### Table images\n')[1]?.split('\n### ')[0] ?? '';
+  assert.match(section, /node src\/cli\.js table-image --input-file table.json --output-file table.png/);
+  assert.match(section, /"header".*"rows"/s);
+  for (const limit of ['40', '8', '256', '100', '512 KiB', '2,048', '3,000,000']) assert.ok(section.includes(limit), limit);
+  assert.match(section, /--attachment-file [^\n]*table\.png/);
+  assert.match(section, /"files": \["[^"]*table\.png"\]/);
+});

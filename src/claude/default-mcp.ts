@@ -6,10 +6,17 @@ import type { ClaudeDefaultMcp, ClaudeDefaultMcpState, ClaudeNativeReplyInput } 
 
 const { recordNativeAcknowledgment } = require('../acknowledgment') as typeof import('../acknowledgment');
 const requireInstalled = require;
+const tableImageCommand = JSON.stringify([
+  process.execPath, path.resolve(__dirname, '../../src/cli.js'), 'table-image',
+  '--input-file', 'INPUT.json', '--output-file', 'OUTPUT.png'
+]);
 
 export const DISCORD_FORMATTING_NOTE =
   'When you write for Discord, format the answer so it scans on a phone. ' +
-  'Discord renders headings, bold, italics, lists, quotes, code blocks, small -# subtext lines and masked links, but not markdown tables, which show as raw pipe characters, so use a short list instead of a table. ' +
+  'Discord renders headings, bold, italics, lists, quotes, code blocks, small -# subtext lines and masked links, but not markdown tables. Never send markdown table syntax. ' +
+  'Put a table up to 36 characters wide in a code block. For a wider table, substitute your input and output paths and run this command with argument boundaries preserved.\n' +
+  `${tableImageCommand}\n` +
+  'Use a UTF-8 JSON object containing header (an array of strings), rows (an array of string arrays) and optional title (a string). Attach the PNG and put the main finding in the text above it. ' +
   'Lead a long answer with what the reader needs, the decision, the finding or the ask, in a few formatted lines: bold the line that matters most, keep lists short, use headings only where they help a reader find things, and put commands and ids in code formatting. ' +
   'Put file paths, links and other record-keeping at the end, not the start. ' +
   'Send a long document as a file attachment instead of pasting it, and open the file with that same summary, because Discord previews only its first lines.';

@@ -236,6 +236,7 @@ test('the conductor proof reader refuses a file swapped for a FIFO after its che
 
 const SELF = 'test/cli-swapped-inputs.test.js';
 const PROOF_READER_TEST = 'the conductor proof reader refuses a file swapped for a FIFO after its check without waiting for a writer';
+const TABLE_IMAGE_FIFO_TEST = ['test/table-image.test.js', 'table-image refuses FIFO input and output paths without waiting for a writer'];
 const PATH_FLAG = /(^|-)(file|transcript|db|path)$/;
 // Each path flag maps to the swap tests that show its readers refuse a FIFO without waiting, or to why it has none.
 const PATH_FLAG_READS = {
@@ -244,7 +245,9 @@ const PATH_FLAG_READS = {
     exempt: 'issue 652: the retry hash at src/direct-post-file.ts reads the whole file after a size check on the path'
   },
   db: { exempt: 'issue 652: SQLite opens the store by path after the stat in src/courier-input.js and src/courier-guard.js' },
+  'input-file': { tests: [TABLE_IMAGE_FIFO_TEST] },
   'intake-expectation-file': { tests: [['test/intake-recovery-expectation-file.test.js', 'a FIFO is refused without waiting for a writer']] },
+  'output-file': { tests: [TABLE_IMAGE_FIFO_TEST] },
   'request-file': { tests: [[SELF, 'a decision request swapped for a FIFO before its open is refused without waiting for a writer']] },
   'secret-file': { tests: [[SELF, 'a Discord secret file swapped for a FIFO after its check is refused without waiting for a writer']] },
   'session-file': { tests: [[SELF, PROOF_READER_TEST]] },

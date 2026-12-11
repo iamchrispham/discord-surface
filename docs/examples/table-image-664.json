@@ -1,0 +1,26 @@
+{
+  "title": "Release readiness",
+  "header": ["Workstream","Status","Owner","Latest check","Next action"],
+  "rows": [
+    ["Account recovery","Needs review","Platform A","Reset flow replayed OK","Review the DNS change before rollout"],
+    ["App shell","Ready","Mobile","Navigation smoke","Publish release candidate"],
+    ["Billing export","In progress","Data","Totals matched","Check time zone conversion"],
+    ["Catalog search","Ready","Discovery","Empty query tested","Release with search update"],
+    ["Checkout","Watching","Commerce","Retry worked","Watch payment error rate"],
+    ["Daily digest","Ready","Messaging","Preview rendered","Send the next scheduled run"],
+    ["Data import","Blocked","Data","Source key expired","Renew the supplier key"],
+    ["Delivery status","Ready","Operations","Webhook replayed","Enable for pilot orders"],
+    ["Event history","Needs review","Platform B","Sort order verified","Confirm the page size"],
+    ["Help center","Ready","Support","Links checked","Publish the revised index"],
+    ["Inbox","In progress","Messaging","Unread badge checked","Test with muted threads"],
+    ["Inventory sync","Watching","Commerce","Backfill complete","Watch low-stock updates"],
+    ["Location search","Ready","Discovery","Saved place loaded","Release with search update"],
+    ["Notifications","Needs review","Mobile","Channel used","Review quiet-hour behavior"],
+    ["Order tracking","Ready","Operations","Status cards loaded","Confirm pilot enrollment"],
+    ["Profile settings","In progress","Mobile","Name edits saved","Verify account switch"],
+    ["Refunds","Blocked","Commerce","Policy unavailable","Get policy approval"],
+    ["Reports","Ready","Data","Filters confirmed","Publish the report template"],
+    ["Support chat","Watching","Support","Reconnect worked","Watch the first handoff"],
+    ["Team access","Ready","Platform B","Invite accepted","Update the setup guide"]
+  ]
+}
