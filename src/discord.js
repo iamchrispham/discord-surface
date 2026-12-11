@@ -1771,7 +1771,8 @@ class DiscordGateway {
     allowPaused = false,
     readyOnly = false,
     channelIds = null,
-    messageIds = null
+    messageIds = null,
+    onClaudeHandover
   } = {}) {
     const lifecycleEpoch = this.lifecycleEpoch;
     const connectionEpoch = this.connectionEpoch;
@@ -1792,7 +1793,8 @@ class DiscordGateway {
       controller.signal,
       readyOnly || allowPaused,
       channelIds,
-      messageIds
+      messageIds,
+      onClaudeHandover
     );
     try { return await this.recoveryPromise; }
     finally {

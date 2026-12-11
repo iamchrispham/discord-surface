@@ -6,7 +6,7 @@ const { HANDOFF_NOT_RUN } = require('./recovery-handoff');
 
 function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STATES, CODEX_VALIDATION_KINDS, recoveryKind, waitForRecoveryOperation, startReconciliationLookup, recoveryFetch, attachReconciliationWaiter, storeReconciliationSnapshot, hasReconciliationLookup, assertPublicThread, storedChannelMatches, conductorMarkerMatchesTopic, DISPATCH_OUTCOMES }) {
   return {
-    async reconcilePending(before, signal, readyOnly = false, channelIds = null, messageIds = null) {
+    async reconcilePending(before, signal, readyOnly = false, channelIds = null, messageIds = null, onClaudeHandover) {
       const deadline = Date.now() + this.recoveryTimeoutMs;
       const passLifecycle = this.lifecycleEpoch;
       const passConnectionEpoch = this.connectionEpoch;
@@ -341,7 +341,9 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
             for (let attempt = 0; attempt < 2; attempt += 1) {
               recoveryOperationStarted = false;
               result = await waitForRecoveryOperation(
-                () => startRecoveryOperation(() => this.consumer.handleStoredMessage(storedMessage, signal, { continueUntilFinal: true, handoff: true, awaitDispatchOutcome: true })),
+                () => startRecoveryOperation(() => this.consumer.handleStoredMessage(storedMessage, signal, {
+                  continueUntilFinal: true, handoff: true, awaitDispatchOutcome: true, onClaudeHandover
+                })),
                 signal,
                 deadline
               );
