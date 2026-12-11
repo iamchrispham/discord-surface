@@ -100,7 +100,7 @@ function createClaudeSubmittedReoffer({ probeClaudeChannel, requestRetry, logger
     const retry = { binding, messageId, timer: null };
     retry.timer = scheduleTimeout('submitted Claude re-offer', () => {
       retry.timer = null;
-      if (isStopping?.() || !submittedCandidate(state, binding, messageId)) return cancelRetry(key);
+      if (isStopping?.()) return cancelRetry(key);
       if (tries < MAX_TRIES) requestRetry(messageId, binding);
     }, delay, line => logger(new Error(line)));
     retry.timer.unref?.();
@@ -212,7 +212,10 @@ function createClaudeSubmittedReoffer({ probeClaudeChannel, requestRetry, logger
     for (const [key, { binding, messageId }] of retries) {
       if (!submittedCandidate(state, binding, messageId)) cancelRetry(key);
     }
-    const snapshot = state.recoveryCandidates();
+    const snapshot = retryTargets
+      ? [...retryTargets].map(([messageId, binding]) => submittedCandidate(state, binding, messageId)?.message).filter(Boolean)
+      : state.recoveryCandidates();
+    if (!snapshot.length && retryTargets) return;
     const receipts = reofferReceipts(state);
     for (const binding of state.listBindings()) {
       if (isStopping?.()) return;
