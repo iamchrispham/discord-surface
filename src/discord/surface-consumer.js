@@ -261,7 +261,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     return retryRetiredCourierWork(message, signal, options, startAccepted);
   }
 
-  function startAccepted(message, signal, { continueUntilFinal = true, awaitExisting = true, handoff = false, awaitDispatchOutcome = false } = {}) {
+  function startAccepted(message, signal, { continueUntilFinal = true, awaitExisting = true, handoff = false, awaitDispatchOutcome = false, onClaudeHandover } = {}) {
     const existing = existingNativeWork(message, awaitExisting);
     if (existing) return existing;
     const durable = state.getMessage(message?.id) || message;
@@ -323,7 +323,8 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
             stopSignal,
             continueUntilFinal,
             ...(dispatchOverride ? { dispatch: dispatchOverride } : {}),
-            onSubmitted: submitted => {
+            onSubmitted: (submitted, listenerInstanceId) => {
+              if (listenerInstanceId) onClaudeHandover?.(message.id, listenerInstanceId);
               settleHandoff?.({ status: 'observing', message: submitted });
               pickupDeadline?.arm();
             }
@@ -433,9 +434,9 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     return intake;
   }
 
-  async function handleStoredMessage(message, signal, { continueUntilFinal = false, handoff = false, awaitDispatchOutcome = false } = {}) {
+  async function handleStoredMessage(message, signal, { continueUntilFinal = false, handoff = false, awaitDispatchOutcome = false, onClaudeHandover } = {}) {
     if (!state.isInteractionMessage?.(message.id)) launchTransportReceipt(message);
-    return processAccepted(message, signal, { continueUntilFinal, awaitExisting: false, handoff, awaitDispatchOutcome });
+    return processAccepted(message, signal, { continueUntilFinal, awaitExisting: false, handoff, awaitDispatchOutcome, onClaudeHandover });
   }
 
   function resumeSubmitted(message, signal, { awaitExisting = false, continueUntilFinal = false, deferReply = false } = {}) {

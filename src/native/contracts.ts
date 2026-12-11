@@ -125,10 +125,13 @@ export const DISPATCH_STATUSES = {
 
 export type DispatchStatus = typeof DISPATCH_STATUSES[keyof typeof DISPATCH_STATUSES];
 
+export const CLAUDE_LISTENER_INSTANCE_HEADER = 'x-discord-surface-listener-instance';
+
 export interface DispatchOutcome {
   status: DispatchStatus;
   error?: Error;
   cursor?: PersistedObserverCursor | null;
+  listenerInstanceId?: string;
   endpointUnavailable?: boolean;
   noAnswer?: boolean;
   // Set only for a parsed error reply to the Gateway's own request, or its checks before the app server starts.
@@ -288,6 +291,7 @@ export interface UnixJsonResponse {
   statusCode?: number;
   body: string;
   wrote: boolean;
+  listenerInstanceId?: string;
 }
 
 export interface NativeError extends Error {

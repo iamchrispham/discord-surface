@@ -79,7 +79,7 @@ function createClaudeSubmittedReoffer({ probeClaudeChannel, logger = error => pr
     state.receipt(current.id, REOFFER_RECEIPT_KINDS.OUTCOME, { ...detail, outcome });
   }
 
-  async function runBinding(state, gateway, binding, snapshot, attemptKeys, isStopping) {
+  async function runBinding(state, gateway, binding, snapshot, attemptKeys, isStopping, handedOver) {
     const listenerInstanceId = await probe(binding);
     if (!listenerInstanceId || isStopping?.()) return;
     const current = state.getBinding(binding.channelId);
@@ -93,6 +93,7 @@ function createClaudeSubmittedReoffer({ probeClaudeChannel, logger = error => pr
     let deferred = false;
     for (const message of candidates(snapshot, binding)) {
       if (isStopping?.()) return;
+      if (handedOver?.get(message.id) === listenerInstanceId) continue;
       const result = await post(state, gateway, binding, message, detail, attemptKeys, isStopping);
       if (result === POST_OUTCOMES.deferred) deferred = true;
     }
@@ -102,7 +103,7 @@ function createClaudeSubmittedReoffer({ probeClaudeChannel, logger = error => pr
     }
   }
 
-  async function run({ gateway, isStopping } = {}) {
+  async function run({ gateway, isStopping, handedOver } = {}) {
     const state = gateway?.state;
     if (!state || typeof state.listBindings !== 'function' || typeof gateway?.providers?.claude?.dispatch !== 'function') return;
     if (isStopping?.()) return;
@@ -112,7 +113,7 @@ function createClaudeSubmittedReoffer({ probeClaudeChannel, logger = error => pr
       if (isStopping?.()) return;
       if (!binding.active || binding.provider !== PROVIDERS.CLAUDE || !binding.endpoint) continue;
       try {
-        await runBinding(state, gateway, binding, snapshot, attemptKeys, isStopping);
+        await runBinding(state, gateway, binding, snapshot, attemptKeys, isStopping, handedOver);
       } catch (error) {
         logger(error);
       }

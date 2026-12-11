@@ -36,18 +36,23 @@ function createRuntimeLifecycle({ openState, pathsFor, SurfaceState, resolveCour
           if (recovery?.error) {
             currentGateway.handOffFailedRecovery('ordinary-bind', currentGateway.lifecycleEpoch, null, RECOVERY_POLICIES.UNRESOLVED);
           }
-          // Reconcile only after re-offer so a fresh submission cannot enter both passes.
-          if (!isStopping?.() && isTransportReady?.()) {
-            await reoffer.run({ gateway: currentGateway, isStopping }).catch(logger);
-          }
-          if (!isStopping?.()) {
-            if (isReady?.() && isTransportReady?.()) {
-              if (recovery?.ready) await currentGateway.reconcilePending();
-              else await currentGateway.reconcilePending(undefined, { allowPaused: true, readyOnly: true });
+          let handedOver = currentGateway.providers?.claude ? new Map() : null;
+          const deliveryOptions = handedOver ? {
+            onClaudeHandover: (messageId, listenerInstanceId) => handedOver?.set(messageId, listenerInstanceId)
+          } : undefined;
+          try {
+            if (!isStopping?.() && isTransportReady?.()) {
+              if (isReady?.() && recovery?.ready) {
+                await currentGateway.reconcilePending(undefined, deliveryOptions);
+              } else if (isReady?.() || ['gap', 'unavailable'].includes(recovery?.state)) {
+                await currentGateway.reconcilePending(undefined, { ...deliveryOptions, allowPaused: true, readyOnly: true });
+              }
+              if (!isStopping?.() && isTransportReady?.()) {
+                await reoffer.run({ gateway: currentGateway, isStopping, handedOver }).catch(logger);
+              }
             }
-            else if (isTransportReady?.() && ['gap', 'unavailable'].includes(recovery?.state)) {
-              await currentGateway.reconcilePending(undefined, { allowPaused: true, readyOnly: true });
-            }
+          } finally {
+            handedOver = null;
           }
         }
       })().catch(logger).finally(() => {

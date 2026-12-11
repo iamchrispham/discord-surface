@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import * as socketOwnership from './claude/socket-ownership';
 import { pinIncumbent, waitForIncumbentVacancy } from './claude/startup-recovery';
 import { ADVERTISED_LISTENER_CAPABILITIES } from './claude/listener-capabilities';
+import { CLAUDE_LISTENER_INSTANCE_HEADER } from './native/contracts';
 import type {
   MessageState
 } from './acknowledgment';
@@ -430,8 +431,9 @@ export class ClaudeChannel<
         }
         try {
           const body = await parseBody(request) as ClaudeChannelEvent;
+          const listenerInstanceId = this.listenerInstanceId;
           await this.handleEvent(body);
-          response.writeHead(202);
+          response.writeHead(202, listenerInstanceId ? { [CLAUDE_LISTENER_INSTANCE_HEADER]: listenerInstanceId } : {});
           response.end('accepted');
         } catch (error) {
           const delivery = potentiallyDelivered(error);

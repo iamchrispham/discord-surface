@@ -1,7 +1,7 @@
 import * as http from 'node:http';
 import { asNativeError } from './errors';
 import { claudeEvent } from './prompts';
-import { DISPATCH_STATUSES } from './contracts';
+import { CLAUDE_LISTENER_INSTANCE_HEADER, DISPATCH_STATUSES } from './contracts';
 import type {
   DispatchOutcome,
   NativeMessage,
@@ -28,7 +28,13 @@ export function postUnixJson(socketPath: string, body: unknown, { timeoutMs = 10
       let output = '';
       response.setEncoding('utf8');
       response.on('data', chunk => { output += chunk; });
-      response.on('end', () => resolve({ statusCode: response.statusCode, body: output, wrote }));
+      response.on('end', () => {
+        const listenerInstanceId = response.headers[CLAUDE_LISTENER_INSTANCE_HEADER];
+        resolve({
+          statusCode: response.statusCode, body: output, wrote,
+          ...(typeof listenerInstanceId === 'string' ? { listenerInstanceId } : {})
+        });
+      });
     });
     request.on('timeout', () => request.destroy(new Error('native channel request timed out')));
     request.on('error', error => {
@@ -67,7 +73,10 @@ export class ClaudeProvider implements NativeProvider {
     if (!message.endpoint) return { status: DISPATCH_STATUSES.NOT_SUBMITTED, endpointUnavailable: true, error: new Error('Claude binding has no native channel endpoint') };
     try {
       const result = await this.post(message.endpoint, claudeEvent(message, this.completionFor?.(message)));
-      if (result.statusCode === 202) return { status: DISPATCH_STATUSES.SUBMITTED };
+      if (result.statusCode === 202) {
+        const { listenerInstanceId } = result;
+        return { status: DISPATCH_STATUSES.SUBMITTED, ...(listenerInstanceId ? { listenerInstanceId } : {}) };
+      }
       if (result.statusCode !== undefined && result.statusCode >= 400 && result.statusCode < 500) {
         const error = new Error(`${LISTENER_REFUSAL_PREFIX}${result.statusCode}`);
         // A 409 is a custody conflict the store can clear. Any other 4xx is a verdict on the event, tried once more in case it was momentary.
