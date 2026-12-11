@@ -203,7 +203,8 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
   }
 
   function watchBlockedOwner(ownerKey, messageId) {
-    if (!ownerQueues.get(ownerKey)?.entries.length) return;
+    const queue = ownerQueues.get(ownerKey);
+    if (!queue?.entries.length || queue.active?.settleFailed) return stopWatchingOwner(ownerKey);
     waitingOwners.set(ownerKey, messageId);
     unsubscribeCommits ??= state.observeCommits?.(scheduleHoldRecheck);
     scheduleOwnerRecheck();

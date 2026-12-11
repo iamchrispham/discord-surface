@@ -270,6 +270,8 @@ const GUARDED_SITES = {
   'live attachment gap recovery': `${HANDOFF}: the gap recovery runs again`,
   'live checkpoint retry': 'its catch schedules the retry again',
   'monitor dedupe cleanup': 'prunes an in-memory map, and the next interval retries',
+  'owner predecessor commit': `${HANDOFF}: the scheduled recheck still owns every waiting queue`,
+  'owner predecessor recheck': `${HANDOFF}: a failed read keeps the predecessor and its waiting entries intact`,
   'pending handoff recovery poll': 'schedules the next poll before it reads',
   'queued owner work abort': 'settles the entry, and the message stays a candidate for the next reconciliation',
   'recovery hand-off': 'catches every failed task and queues it again until stop, which leaves it to the next startup\'s recovery',
