@@ -48,6 +48,7 @@ function transportReceiptText(message, attempt) {
 
 async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRecoveryOperation) {
   preRequestFailures.delete(receipt);
+  const receiptRetry = receipt.retry === true;
   const controller = new AbortController();
   gateway.receiptControllers.add(controller);
   // A stop or deadline can land after the lookup or under the target read, and no request may start after it.
@@ -59,16 +60,16 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
   let readingTarget = false;
   const beforeRequest = () => {
     notStopped();
-    if (receipt.retry === true) assertReceiptThreadOpen(message.channel);
+    if (receiptRetry) assertReceiptThreadOpen(message.channel);
     requested = true;
   };
   try {
     let sendPromise;
     const stored = gateway.state.getMessage(message.id);
-    if (stored?.deliveryChannelId && stored.deliveryChannelId !== stored.channelId) {
+    if (receiptRetry || (stored?.deliveryChannelId && stored.deliveryChannelId !== stored.channelId)) {
       readingTarget = true;
       message = await waitForRecoveryOperation(
-        () => gateway.threadDeliveryMessage(message, { receiptRetry: receipt.retry === true }),
+        () => gateway.threadDeliveryMessage(message, { receiptRetry }),
         controller.signal,
         Date.now() + gateway.recoveryTimeoutMs
       );
@@ -155,7 +156,7 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
     const lookupFailure = readingTarget
       ? lookupFailureReason(read) || lookupFailureReason(caughtReader(read('cause')))
       : null;
-    const closedReason = receipt.retry === true && read('receiptClosedReason') === RECEIPT_CLOSED_REASON.THREAD_ARCHIVED
+    const closedReason = receiptRetry && read('receiptClosedReason') === RECEIPT_CLOSED_REASON.THREAD_ARCHIVED
       ? RECEIPT_CLOSED_REASON.THREAD_ARCHIVED
       : null;
     preRequestFailures.set(receipt, { lookupFailure, closedReason });

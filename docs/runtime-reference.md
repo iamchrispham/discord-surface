@@ -880,9 +880,12 @@ acted on, or answered the input. When the Gateway handles the same message again
 one more receipt attempt under the original binding if the first attempt recorded that its
 Discord write never began. The receipt can appear after the session has already answered.
 Permission refusals, uncertain sends and older records without proof that the write never began
-stay closed. So does a receipt whose stored channel lookup was rate limited and left its thread
-unavailable. If the thread is archived when the Gateway tries again, it records the reason and
-leaves the thread closed. Rejected input gets no receipt attempt.
+stay closed. So does a receipt whose initial stored channel lookup was rate limited and left its
+thread unavailable. If the retry's own channel read fails, the Gateway closes the receipt with
+the failure reason and leaves thread availability alone. It refreshes the target thread before
+retrying and records an archived thread as the reason for skipping the write. The final check
+narrows the window. Discord can still archive the thread after that check and before accepting
+the write. Rejected input gets no receipt attempt.
 
 Once the native owner records pickup, the source message also gets a 👀 reaction. A reply waits
 for the pickup to be recorded but never for the reaction. While Discord fails or rate limits
