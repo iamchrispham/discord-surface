@@ -78,6 +78,7 @@ test('the published command has help and writes a titled, aligned PNG to the nam
     .map((color, x, row) => color !== row[x - 1] ? x : -1).filter(x => x >= 0);
   assert.deepEqual(darkColumns(13), darkColumns(43), 'column dividers align through the header and body');
   assert.equal(withTitle.result.unsupportedCharacters, 0);
+  assert.equal(Object.hasOwn(withTitle.result, 'cleanupWarning'), false);
 });
 
 test('a partial PNG write leaves no output or staging and permits a retry', t => {
@@ -96,6 +97,41 @@ test('a partial PNG write leaves no output or staging and permits a retry', t =>
   assert.ok(retried.bytes.length > 1024, 'the complete PNG exceeds the limit used above');
   assert.equal(retried.result.bytes, retried.bytes.length);
   assert.deepEqual(fs.readdirSync(directory), ['table.png']);
+});
+
+test('a published PNG succeeds with a warning when private staging cleanup fails', t => {
+  const f = fixture(t);
+  const directory = fs.realpathSync.native(path.dirname(f.output));
+  const preload = path.join(directory, 'deny-staging-cleanup.cjs');
+  fs.writeFileSync(preload, `
+const fs = require('node:fs');
+const makeStaging = fs.mkdtempDisposableSync;
+fs.mkdtempDisposableSync = function (prefix, ...args) {
+  const staging = makeStaging(prefix, ...args);
+  if (prefix === ${JSON.stringify(path.join(directory, '.table-image-'))}) {
+    staging.remove = () => { throw new Error('EPERM: injected staging cleanup denial'); };
+  }
+  return staging;
+};
+`);
+  fs.writeFileSync(f.input, JSON.stringify({ header: ['Item'], rows: [['Ready']] }));
+  const args = ['--require', preload, ...cliArguments('table-image', '--input-file', f.input, '--output-file', f.output)];
+  const result = spawnSync(process.execPath, args, { encoding: 'utf8', timeout: 8000 });
+  assert.ifError(result.error);
+  const published = image(result, f.output);
+  const staging = fs.readdirSync(directory).filter(name => name.startsWith('.table-image-'));
+  assert.equal(staging.length, 1);
+  const stagingPath = path.join(directory, staging[0]);
+  assert.equal(published.result.outputFile, fs.realpathSync.native(f.output));
+  assert.ok(published.result.cleanupWarning.includes(stagingPath));
+  assert.match(published.result.cleanupWarning, /EPERM: injected staging cleanup denial/);
+  assert.deepEqual(fs.readFileSync(path.join(stagingPath, 'image.png')), published.bytes);
+
+  const occupied = spawnSync(process.execPath, args, { encoding: 'utf8', timeout: 8000 });
+  assert.ifError(occupied.error);
+  assert.equal(occupied.status, 1);
+  assert.match(occupied.stderr, /EEXIST/);
+  assert.deepEqual(fs.readFileSync(f.output), published.bytes);
 });
 
 test('output parent traversal follows the OS through a symlink', t => {

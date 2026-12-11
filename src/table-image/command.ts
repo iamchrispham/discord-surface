@@ -25,12 +25,18 @@ export function writeTableImage(inputFile: string, outputFile: string) {
   const directory = realpathSync.native(dirname(outputFile));
   const output = join(directory, name);
   const staging = mkdtempDisposableSync(join(directory, '.table-image-'));
+  let cleanupWarning: string | undefined;
   try {
     const temporary = join(staging.path, 'image.png');
     writeFileSync(temporary, bytes, { flag: 'wx', mode: 0o600 });
     linkSync(temporary, output);
   } finally {
-    staging.remove();
+    try {
+      staging.remove();
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      cleanupWarning = `Could not remove private staging directory ${staging.path} (${reason})`;
+    }
   }
-  return { outputFile: output, bytes: bytes.length, ...details };
+  return { outputFile: output, bytes: bytes.length, ...details, ...(cleanupWarning && { cleanupWarning }) };
 }

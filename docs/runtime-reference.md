@@ -1351,8 +1351,16 @@ in each row as in the header. A table can have a header and zero body rows.
 node src/cli.js table-image --input-file table.json --output-file table.png
 ```
 
-Use a fresh output path. On success the command prints the absolute `outputFile`, dimensions,
-file size in bytes and `unsupportedCharacters` count. Printable ASCII is drawn as text.
+Use a fresh output path on a volume that supports hard links. If the volume rejects hard
+links, the command reports the operating system's link error, such as `ENOTSUP`, exits with
+status 1 and leaves the output path untouched. Choose a path on another volume.
+
+On success the command prints the absolute `outputFile`, dimensions, file size in bytes and
+`unsupportedCharacters` count. If private staging cleanup fails after the PNG is in place,
+the command still exits with status 0 and includes a `cleanupWarning` with the directory you
+can remove. The PNG at `outputFile` is ready to attach.
+
+Printable ASCII is drawn as text.
 Other characters, including control characters, display as a box and each counts once.
 Cells wrap at 28 characters or fewer per column, with long words continuing on the next line.
 The PNG works as the same attachment in either theme. Open and zoom wide images to read detail.
