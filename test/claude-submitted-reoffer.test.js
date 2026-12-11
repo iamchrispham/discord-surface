@@ -5,6 +5,9 @@ const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const path = require('node:path');
+const { createRequire } = require('node:module');
+const { compileFunction } = require('node:vm');
+const { setTimeout: delay } = require('node:timers/promises');
 const { ChannelType } = require('discord.js');
 
 const { SurfaceState, READINESS } = require('../src/state');
@@ -12,6 +15,7 @@ const { createBindingWakeController } = require('../src/cli');
 const { ClaudeChannel } = require('../src/claude-channel');
 const { DiscordGateway } = require('../src/discord');
 const { ClaudeProvider, postUnixJson, probeClaudeChannel } = require('../src/native');
+const { recordNativeAcknowledgment } = require('../src/acknowledgment');
 
 const NATIVE_ID = '79e3da8e-94b4-4aff-8f88-b45b3a451dd1';
 const OTHER_NATIVE_ID = '44444444-4444-4444-8444-444444444444';
@@ -56,23 +60,29 @@ function listenerWakeFixture(t, { post, probe } = {}) {
   gateway.ready = true;
   gateway.transportReady = true;
   const errors = [];
-  const createWake = () => createBindingWakeController({
-    getGateway: () => gateway, isReady: () => gateway.ready,
-    isTransportReady: () => gateway.transportReady, isStopping: () => gateway.stopping,
-    probeClaudeChannel: probe,
-    logger: error => errors.push(error)
-  });
+  const controllers = [];
+  const createWake = () => {
+    const controller = createBindingWakeController({
+      getGateway: () => gateway, isReady: () => gateway.ready,
+      isTransportReady: () => gateway.transportReady, isStopping: () => gateway.stopping,
+      probeClaudeChannel: probe,
+      logger: error => errors.push(error)
+    });
+    controllers.push(controller);
+    return controller;
+  };
   const wake = createWake();
   let listener;
   t.after(async () => {
+    const drained = Promise.all(controllers.map(controller => controller.stop()));
     await gateway.stop();
-    await wake.wait();
+    await drained;
     await listener?.stop();
     state.close();
     fs.rmSync(dir, { recursive: true, force: true });
   });
   return {
-    gateway, state, wake, createWake, errors,
+    dir, gateway, state, wake, createWake, errors,
     async startGateway() {
       state.recoverAfterRestart();
       await gateway.start(secretFile);
@@ -108,6 +118,36 @@ function listenerWakeFixture(t, { post, probe } = {}) {
       assert.deepEqual(errors, []);
     }
   };
+}
+
+async function startRuntime(t, f, delivered) {
+  const runtimePath = require.resolve('../src/cli/runtime-lifecycle');
+  const requireRuntime = createRequire(runtimePath);
+  const runtimeProcess = Object.assign(new EventEmitter(), {
+    stderr: { write: message => t.diagnostic(message) },
+    exit: code => exited.resolve(code)
+  });
+  const exited = Promise.withResolvers();
+  const runtimeModule = { exports: {} };
+  const load = compileFunction(fs.readFileSync(runtimePath, 'utf8'), ['require', 'module', 'process'], { filename: runtimePath });
+  load(id => id === '../discord'
+    ? { ...requireRuntime(id), DiscordGateway: class { constructor() { return f.gateway; } } }
+    : requireRuntime(id), runtimeModule, runtimeProcess);
+  const { runRuntime } = runtimeModule.exports.createRuntimeLifecycle({
+    openState: () => ({ paths: { bindLock: path.join(f.dir, 'unused-lock'), pid: path.join(f.dir, 'unused-pid') }, state: f.state }),
+    resolveCourierRoute: () => null,
+    acquireHeldLockUntilAvailable: async () => ({ release() {} }),
+    writePid() {}
+  });
+  const timeout = new AbortController();
+  try {
+    const received = await Promise.race([delivered.then(() => true), runRuntime({}).then(() => false), delay(2000, false, { signal: timeout.signal })]);
+    assert.equal(received, true, 'production run starts the submitted re-offer without a binding wake');
+  } finally {
+    timeout.abort();
+    runtimeProcess.emit('SIGTERM');
+    assert.equal(await exited.promise, 0);
+  }
 }
 
 test('a replacement listener receives one notification for a message waiting at wake', { timeout: 10000 }, async t => {
@@ -182,7 +222,7 @@ test('a replacement listener receives previously submitted work after hand-over'
 });
 
 test('a no-write re-offer can deliver on a later wake without duplicating delivery', { timeout: 10000 }, async t => {
-  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
   const previous = [];
   const replacement = [];
   let attempts = 0;
@@ -202,20 +242,156 @@ test('a no-write re-offer can deliver on a later wake without duplicating delive
   assert.deepEqual(f.reofferOutcomes().map(row => row.outcome), ['not_submitted']);
   assert.deepEqual(replacement, []);
   await f.trigger();
+  await f.wake.stop();
+  const restarted = f.createWake();
+  restarted.start();
+  await restarted.wait();
   t.mock.timers.tick(999);
+  await restarted.wait();
+  assert.equal(attempts, 2, 'same-process and startup scans respect the persisted cooldown');
+
+  t.mock.timers.tick(1);
+  await restarted.wait();
+  assert.deepEqual(replacement, ['102'], 'a restarted Gateway delivers at the remaining floor without another event');
+  restarted.request();
+  await restarted.wait();
+  assert.equal(attempts, 3, 'success consumes the retry across wakes and restarts');
+  assert.deepEqual(replacement, ['102']);
+});
+
+async function refusedReofferFixture(t, failures = Infinity) {
+  let attempts = 0;
+  let probes = 0;
+  const received = [];
+  const f = listenerWakeFixture(t, {
+    async post(...args) {
+      if (++attempts > 1 && attempts <= failures + 1) {
+        throw Object.assign(new Error('connect refused before writing'), { wrote: false });
+      }
+      return postUnixJson(...args);
+    },
+    async probe(...args) {
+      probes++;
+      return probeClaudeChannel(...args);
+    }
+  });
+  await f.replaceListener(async () => {});
+  f.enqueue('102');
+  await f.gateway.reconcilePending();
+  await f.replaceListener(async event => received.push(event.params.meta.messageId));
+  await f.trigger();
+  assert.equal(attempts, 2);
+  return { ...f, attempts: () => attempts, probes: () => probes, received };
+}
+
+test('a known-unsent offer retries without another event after one elapsed second', { timeout: 10000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = await refusedReofferFixture(t, 1);
+  const wallClock = Date.now();
+  const dateNow = t.mock.method(Date, 'now', () => wallClock + 60_000);
+  await f.trigger();
+  assert.equal(f.attempts(), 2, 'a forward wall-clock jump cannot advance the retry');
+  dateNow.mock.mockImplementation(() => wallClock - 60_000);
+  t.mock.timers.tick(999);
+  await f.wake.wait();
+  assert.equal(f.attempts(), 2);
+  t.mock.timers.tick(1);
+  await f.wake.wait();
+  assert.deepEqual(f.received, ['102'], 'an elapsed timer wakes the binding despite a backward wall-clock jump');
+  await f.trigger();
+  assert.equal(f.attempts(), 3);
+  assert.deepEqual(f.received, ['102']);
+});
+
+test('a refusing listener gets ten tries with a backoff capped at one minute', { timeout: 10000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const f = await refusedReofferFixture(t);
+  const delays = [1000, 2000, 4000, 8000, 16000, 32000, 60000, 60000, 60000];
+  for (const [index, wait] of delays.entries()) {
+    t.mock.timers.tick(wait - 1);
+    await f.wake.wait();
+    assert.equal(f.attempts(), index + 2, 'the next attempt waits for its whole delay');
+    t.mock.timers.tick(1);
+    await f.wake.wait();
+    assert.equal(f.attempts(), index + 3, 'the timer wakes exactly one additional attempt');
+  }
+  t.mock.timers.tick(600_000);
+  await f.wake.wait();
+  assert.equal(f.attempts(), 11, 'ten re-offers including the first failure');
+  assert.equal(f.state.getMessage('102').state, 'submitted');
+  await f.trigger();
+  assert.equal(f.attempts(), 12, 'an ordinary wake can still retry the durable submission');
+  t.mock.timers.tick(600_000);
+  await f.wake.wait();
+  assert.equal(f.attempts(), 12);
+});
+
+test('stopping the wake controller cancels the next refusal timer', { timeout: 10000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = await refusedReofferFixture(t);
+  t.mock.timers.tick(1000);
+  await f.wake.wait();
+  assert.equal(f.attempts(), 3, 'the retry was active before stopping');
+  await f.wake.stop();
+  t.mock.timers.tick(60_000);
+  await f.wake.wait();
+  assert.equal(f.attempts(), 3, 'stop cancels the pending retry');
+});
+
+test('a pending timer does not wake a binding after native acknowledgment', { timeout: 10000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = await refusedReofferFixture(t);
+  const message = f.state.getMessage('102');
+  const ack = recordNativeAcknowledgment(f.state, {
+    provider: 'claude', messageId: message.id, nativeId: message.nativeId, generation: message.generation
+  });
+  assert.equal(ack.duplicate, false);
+  const probes = f.probes();
+  t.mock.timers.tick(1000);
+  await f.wake.wait();
+  assert.equal(f.probes(), probes, 'an acknowledged submission does not wake the listener');
+  assert.equal(f.attempts(), 2);
+});
+
+test('an unreadable no-write outcome time permits an immediate retry', { timeout: 10000 }, async t => {
+  const f = await refusedReofferFixture(t, 1);
+  const [outcome] = f.state.listReceiptsOfKind('claude-reoffer-outcome');
+  f.state.db.prepare('UPDATE receipts SET created_at=? WHERE id=?').run('invalid', outcome.id);
   const restarted = f.createWake();
   restarted.request();
   await restarted.wait();
-  assert.equal(attempts, 2, 'same-process and fresh-controller wakes respect the persisted cooldown');
+  assert.deepEqual(f.received, ['102']);
+});
 
-  t.mock.timers.tick(1);
+test('a lost response fences the listener verified after a replacement during POST', { timeout: 10000 }, async t => {
+  const received = [];
+  const later = [];
+  let attempts = 0;
+  const f = listenerWakeFixture(t, {
+    async post(...args) {
+      if (++attempts !== 2) return postUnixJson(...args);
+      await f.replaceListener(async event => received.push(event.params.meta.messageId));
+      await postUnixJson(...args);
+      throw Object.assign(new Error('response lost after notification'), { wrote: true });
+    }
+  });
+  await f.replaceListener(async () => {});
+  f.enqueue('102');
+  await f.gateway.reconcilePending();
+  await f.replaceListener(async () => assert.fail('the listener probed before the offer is replaced'));
   await f.trigger();
-  assert.deepEqual(replacement, ['102'], 'the later wake delivers the known-unsent work');
+  assert.deepEqual(received, ['102']);
+  assert.deepEqual(f.reofferOutcomes().map(row => row.outcome), ['uncertain']);
+
+  await f.trigger();
+  const restarted = f.createWake();
   restarted.request();
   await restarted.wait();
+  assert.equal(attempts, 2, 'neither a wake nor a restart sends to a possible recipient');
+  await f.replaceListener(async event => later.push(event.params.meta.messageId));
   await f.trigger();
-  assert.equal(attempts, 3, 'success consumes the retry across wakes and restarts');
-  assert.deepEqual(replacement, ['102']);
+  assert.equal(attempts, 3);
+  assert.deepEqual(later, ['102'], 'a later listener outside the uncertainty fence remains eligible');
 });
 
 test('Gateway startup re-offers to a listener attached during the stop', { timeout: 10000 }, async t => {
@@ -227,12 +403,14 @@ test('Gateway startup re-offers to a listener attached during the stop', { timeo
   await f.gateway.reconcilePending();
   assert.deepEqual(previous, ['102']);
   assert.equal(f.state.getMessage('102').state, 'submitted');
-  await f.replaceListener(async event => replacement.push(event.params.meta.messageId));
+  const delivered = Promise.withResolvers();
+  await f.replaceListener(async event => {
+    replacement.push(event.params.meta.messageId);
+    delivered.resolve();
+  });
 
-  await f.startGateway();
+  await startRuntime(t, f, delivered.promise);
   assert.deepEqual(replacement, ['102'], 'startup delivers with no attach wake');
-  await f.trigger();
-  assert.deepEqual(replacement, ['102'], 'a later attach wake does not deliver it again');
 });
 
 test('Gateway startup skips a recorded handover to the listener that is still attached', { timeout: 10000 }, async t => {
@@ -248,7 +426,7 @@ test('Gateway startup skips a recorded handover to the listener that is still at
   assert.deepEqual(f.reofferOutcomes(), [], 'the original receipt names the current listener');
 });
 
-test('Gateway startup lets a listener suppress a legacy handover it still remembers', { timeout: 10000 }, async t => {
+test('Gateway startup skips a parent-format receipt and an ordinary wake still offers it', { timeout: 10000 }, async t => {
   const f = listenerWakeFixture(t);
   const received = [];
   await f.replaceListener(async event => received.push(event.params.meta.messageId));
@@ -260,8 +438,29 @@ test('Gateway startup lets a listener suppress a legacy handover it still rememb
   assert.equal(changes, 1);
 
   await f.startGateway();
+  assert.deepEqual(f.reofferOutcomes(), [], 'startup has no evidence that the incumbent missed the handover');
+  await f.trigger();
   assert.deepEqual(received, ['102'], 'the listener suppresses the repeat using its own memory');
   assert.deepEqual(f.reofferOutcomes().map(row => row.outcome), ['duplicate_suppressed']);
+});
+
+test('Gateway startup skips an original accepted without a listener identity', { timeout: 10000 }, async t => {
+  const received = [];
+  const f = listenerWakeFixture(t, {
+    async post(socket, event) {
+      const { listenerInstanceId, ...result } = await postUnixJson(socket, event);
+      return result;
+    }
+  });
+  await f.replaceListener(async event => received.push(event.params.meta.messageId));
+  f.enqueue('102');
+  await f.gateway.reconcilePending();
+  const [submitted] = f.state.listReceiptsOfKind('submitted');
+  assert.equal(JSON.parse(submitted.detail).listenerInstanceId, undefined);
+
+  await f.startGateway();
+  assert.deepEqual(received, ['102'], 'a listener that omits the original identity receives no startup repeat');
+  assert.deepEqual(f.reofferOutcomes(), []);
 });
 
 test('Gateway startup does not repeat a recorded handover after listener memory evicts it', { timeout: 10000 }, async t => {

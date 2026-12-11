@@ -40,12 +40,13 @@ function createMessageDispatchHandlers({
     return Boolean(identity && identity.provider === message.provider && identity.nativeId === message.nativeId && identity.generation === message.generation);
   },
 
-  wasSubmittedToListener(message, listenerInstanceId) {
+  submittedListenerInstanceId(message) {
     const row = this.db.prepare('SELECT detail FROM receipts WHERE discord_id=? AND kind=? ORDER BY id DESC LIMIT 1')
       .get(message.id, 'submitted');
     const detail = parseJson(row?.detail, null);
-    return detail?.listenerInstanceId === listenerInstanceId &&
-      detail?.nativeId === message.nativeId && detail?.generation === message.generation;
+    if (detail?.nativeId === message.nativeId && detail?.generation === message.generation) {
+      return detail?.listenerInstanceId;
+    }
   },
 
   recoverNativeReplyAcknowledgment(messageId) {

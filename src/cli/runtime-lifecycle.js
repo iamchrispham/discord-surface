@@ -13,20 +13,34 @@ function createRuntimeLifecycle({ openState, pathsFor, SurfaceState, resolveCour
     let wakePromise = null;
     let wakeRequested = false;
     let startupReofferPending = true;
+    let retryTargets = new Map();
+    let stopped = false;
+    const stopping = () => stopped || isStopping?.();
+    const hasWork = () => wakeRequested || startupReofferPending || retryTargets.size > 0;
     const reoffer = createClaudeSubmittedReoffer({
       probeClaudeChannel,
+      requestRetry(messageId, binding) {
+        retryTargets.set(messageId, binding);
+        start();
+      },
       logger: error => logger(new Error(`Claude re-offer failed: ${error.message}`, { cause: error }))
     });
     const start = () => {
       const gateway = getGateway?.();
-      if ((!wakeRequested && !startupReofferPending) || isStopping?.() || !gateway || !isTransportReady?.() || wakePromise) return;
+      if (!hasWork() || stopping() || !gateway || !isTransportReady?.() || wakePromise) return;
       wakePromise = (async () => {
-        while ((wakeRequested || startupReofferPending) && !isStopping?.()) {
+        while (hasWork() && !stopping()) {
           const currentGateway = getGateway?.();
           if (!currentGateway || !isTransportReady?.()) return;
           if (!wakeRequested) {
-            startupReofferPending = false;
-            await reoffer.run({ gateway: currentGateway, isStopping }).catch(logger);
+            if (startupReofferPending) {
+              startupReofferPending = false;
+              await reoffer.run({ gateway: currentGateway, isStopping: stopping, startup: true }).catch(logger);
+            } else {
+              const due = retryTargets;
+              retryTargets = new Map();
+              await reoffer.run({ gateway: currentGateway, isStopping: stopping, retryTargets: due }).catch(logger);
+            }
             continue;
           }
           wakeRequested = false;
@@ -46,15 +60,15 @@ function createRuntimeLifecycle({ openState, pathsFor, SurfaceState, resolveCour
             onClaudeHandover: (messageId, listenerInstanceId) => handedOver?.set(messageId, listenerInstanceId)
           } : undefined;
           try {
-            if (!isStopping?.() && isTransportReady?.()) {
+            if (!stopping() && isTransportReady?.()) {
               if (isReady?.() && recovery?.ready) {
                 await currentGateway.reconcilePending(undefined, deliveryOptions);
               } else if (isReady?.() || ['gap', 'unavailable'].includes(recovery?.state)) {
                 await currentGateway.reconcilePending(undefined, { ...deliveryOptions, allowPaused: true, readyOnly: true });
               }
-              if (!isStopping?.() && isTransportReady?.()) {
+              if (!stopping() && isTransportReady?.()) {
                 startupReofferPending = false;
-                await reoffer.run({ gateway: currentGateway, isStopping, handedOver }).catch(logger);
+                await reoffer.run({ gateway: currentGateway, isStopping: stopping, handedOver }).catch(logger);
               }
             }
           } finally {
@@ -63,7 +77,7 @@ function createRuntimeLifecycle({ openState, pathsFor, SurfaceState, resolveCour
         }
       })().catch(logger).finally(() => {
         wakePromise = null;
-        if (wakeRequested) start();
+        if (hasWork()) start();
       });
     };
     const request = () => {
@@ -76,7 +90,13 @@ function createRuntimeLifecycle({ openState, pathsFor, SurfaceState, resolveCour
         await current;
       }
     };
-    return { request, start, wait };
+    const stop = () => {
+      stopped = true;
+      retryTargets.clear();
+      reoffer.stop();
+      return wait();
+    };
+    return { request, start, wait, stop };
   }
 
   async function runRuntime(args) {
@@ -95,7 +115,7 @@ function createRuntimeLifecycle({ openState, pathsFor, SurfaceState, resolveCour
     const stop = async () => {
       if (stopping) return;
       stopping = true;
-      const pendingBindingWake = bindingWake.wait();
+      const pendingBindingWake = bindingWake.stop();
       try { await gateway?.stop(); } finally {
         await pendingBindingWake;
         await startupLock?.release();

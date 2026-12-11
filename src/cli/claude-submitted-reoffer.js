@@ -1,4 +1,6 @@
 const { MESSAGE_STATES, PROVIDERS } = require('../state');
+const { scheduleTimeout } = require('../scheduled-callback');
+const { HANDOFF_INITIAL_DELAY_MS, HANDOFF_MAX_DELAY_MS } = require('../discord/recovery-handoff');
 
 const REOFFER_RECEIPT_KINDS = Object.freeze({
   ATTEMPT: 'claude-reoffer-attempt',
@@ -8,7 +10,15 @@ const REOFFER_RECEIPT_KINDS = Object.freeze({
 const DISPATCH_OUTCOMES = Object.freeze({ submitted: 'submitted', not_submitted: 'not_submitted', uncertain: 'uncertain' });
 const POST_OUTCOMES = Object.freeze({ deferred: 'deferred', duplicateSuppressed: 'duplicate_suppressed' });
 const LISTENER_INSTANCE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-const RETRY_DELAY_MS = 1000;
+const MAX_TRIES = 10;
+
+function retryDelay(tries) {
+  return Math.min(HANDOFF_INITIAL_DELAY_MS * 2 ** (tries - 1), HANDOFF_MAX_DELAY_MS);
+}
+
+function verifiedInstanceId(value) {
+  return typeof value === 'string' && LISTENER_INSTANCE_ID.test(value) ? value : null;
+}
 
 function attemptKey(messageId, detail) {
   return JSON.stringify([messageId, detail.nativeId, detail.generation, detail.listenerInstanceId]);
@@ -23,7 +33,7 @@ function receiptDetail(receipt) {
 }
 
 function recordRecipient(posted, messageId, detail, recipientListenerInstanceId) {
-  if (typeof recipientListenerInstanceId === 'string' && LISTENER_INSTANCE_ID.test(recipientListenerInstanceId)) {
+  if (verifiedInstanceId(recipientListenerInstanceId)) {
     posted.add(attemptKey(messageId, { ...detail, listenerInstanceId: recipientListenerInstanceId }));
   }
 }
@@ -34,7 +44,10 @@ function reofferReceipts(state) {
   if (typeof state.listReceiptsOfKind !== 'function') return { attempts, posted };
   for (const receipt of state.listReceiptsOfKind(REOFFER_RECEIPT_KINDS.ATTEMPT)) {
     const detail = receiptDetail(receipt);
-    if (detail) attempts.set(attemptKey(receipt.discord_id, detail), { id: receipt.id, retryAt: Infinity });
+    if (!detail) continue;
+    const key = attemptKey(receipt.discord_id, detail);
+    const tries = (attempts.get(key)?.tries ?? 0) + 1;
+    attempts.set(key, { id: receipt.id, tries, retryAt: Infinity });
   }
   // An unreadable outcome must never reopen an attempt or stop an unrelated offer.
   for (const receipt of state.listReceiptsOfKind(REOFFER_RECEIPT_KINDS.OUTCOME, [])) {
@@ -43,18 +56,56 @@ function reofferReceipts(state) {
     const attempt = attempts.get(attemptKey(receipt.discord_id, detail));
     if (attempt && receipt.id > attempt.id) {
       const finishedAt = Date.parse(receipt.created_at);
-      attempt.retryAt = detail.outcome === DISPATCH_OUTCOMES.not_submitted && Number.isFinite(finishedAt)
-        ? finishedAt + RETRY_DELAY_MS : Infinity;
+      if (detail.outcome === DISPATCH_OUTCOMES.not_submitted) {
+        attempt.retryAt = Number.isFinite(finishedAt) ? finishedAt + retryDelay(attempt.tries) : 0;
+      } else {
+        attempt.retryAt = Infinity;
+      }
     }
     if (detail.outcome === DISPATCH_OUTCOMES.submitted || detail.outcome === POST_OUTCOMES.duplicateSuppressed) {
       recordRecipient(posted, receipt.discord_id, detail, detail.recipientListenerInstanceId);
+    }
+    if (detail.outcome === DISPATCH_OUTCOMES.uncertain) {
+      recordRecipient(posted, receipt.discord_id, detail, detail.verifiedAfterPost);
     }
   }
   return { attempts, posted };
 }
 
-function createClaudeSubmittedReoffer({ probeClaudeChannel, logger = error => process.stderr.write(`discord-surface: Claude re-offer failed: ${error.message}\n`) } = {}) {
+function sameBinding(current, expected) {
+  return current?.active && current.channelId === expected?.channelId && current.provider === PROVIDERS.CLAUDE &&
+    current.nativeId === expected.nativeId && current.generation === expected.generation && current.endpoint === expected.endpoint;
+}
+
+function submittedCandidate(state, binding, messageId) {
+  const message = state.getMessage(messageId);
+  if (message?.state !== MESSAGE_STATES.SUBMITTED) return null;
+  const route = state.currentMessageBinding(message);
+  if (!route.current || !sameBinding(route.binding, binding) || state.hasNativeAcknowledgment(message)) return null;
+  return { message, ready: route.ready };
+}
+
+function createClaudeSubmittedReoffer({ probeClaudeChannel, requestRetry, logger = error => process.stderr.write(`discord-surface: Claude re-offer failed: ${error.message}\n`) } = {}) {
   const verifiedInstances = new Map();
+  const retries = new Map();
+
+  function cancelRetry(key) {
+    const retry = retries.get(key);
+    if (retry?.timer) clearTimeout(retry.timer);
+    retries.delete(key);
+  }
+
+  function scheduleRetry({ state, binding, messageId, key, delay, tries, isStopping }) {
+    if (isStopping?.() || !requestRetry || !submittedCandidate(state, binding, messageId)) return;
+    const retry = { binding, messageId, timer: null };
+    retry.timer = scheduleTimeout('submitted Claude re-offer', () => {
+      retry.timer = null;
+      if (isStopping?.() || !submittedCandidate(state, binding, messageId)) return cancelRetry(key);
+      if (tries < MAX_TRIES) requestRetry(messageId, binding);
+    }, delay, line => logger(new Error(line)));
+    retry.timer.unref?.();
+    retries.set(key, retry);
+  }
 
   async function probe(binding) {
     let proof;
@@ -68,9 +119,7 @@ function createClaudeSubmittedReoffer({ probeClaudeChannel, logger = error => pr
     } catch (error) {
       return null;
     }
-    return typeof proof?.listenerInstanceId === 'string' && LISTENER_INSTANCE_ID.test(proof.listenerInstanceId)
-      ? proof.listenerInstanceId
-      : null;
+    return verifiedInstanceId(proof?.listenerInstanceId);
   }
 
   function candidates(snapshot, binding) {
@@ -79,21 +128,31 @@ function createClaudeSubmittedReoffer({ probeClaudeChannel, logger = error => pr
       message.nativeId === binding.nativeId && message.generation === binding.generation);
   }
 
-  async function post(state, gateway, binding, message, detail, { attempts, posted }, isStopping, alreadyHandedTo) {
+  async function post(state, gateway, binding, message, detail, { attempts, posted }, { isStopping, alreadyHandedTo, startup }) {
     if (isStopping?.()) return;
-    const current = state.getMessage(message.id);
-    if (!current || current.state !== MESSAGE_STATES.SUBMITTED) return;
-    const route = state.currentMessageBinding(current);
-    if (!route.current || route.binding?.endpoint !== binding.endpoint) return;
-    if (!route.ready) return POST_OUTCOMES.deferred;
-    if (state.hasNativeAcknowledgment(current)) return;
+    const candidate = submittedCandidate(state, binding, message.id);
+    if (!candidate) return;
+    if (!candidate.ready) return POST_OUTCOMES.deferred;
+    const current = candidate.message;
+    const original = verifiedInstanceId(state.submittedListenerInstanceId?.(current));
+    if (startup && !original) return;
+    if (!alreadyHandedTo && original === detail.listenerInstanceId) return;
     const key = attemptKey(current.id, detail);
     const attempt = attempts.get(key);
     if (posted.has(key) || attempt?.retryAt === Infinity) return;
-    if (!alreadyHandedTo && state.wasSubmittedToListener?.(current, detail.listenerInstanceId)) return;
-    if (attempt && Date.now() < attempt.retryAt) return POST_OUTCOMES.deferred;
+    const retry = retries.get(key);
+    if (retry?.timer) return POST_OUTCOMES.deferred;
+    if (attempt && !retry) {
+      const remaining = attempt.retryAt - Date.now();
+      if (remaining > 0) {
+        const delay = Math.min(remaining, retryDelay(attempt.tries));
+        scheduleRetry({ state, binding, messageId: current.id, key, delay, tries: attempt.tries, isStopping });
+        return POST_OUTCOMES.deferred;
+      }
+    }
+    cancelRetry(key);
     state.receipt(current.id, REOFFER_RECEIPT_KINDS.ATTEMPT, detail);
-    const recorded = { retryAt: Infinity };
+    const recorded = { tries: (attempt?.tries ?? 0) + 1, retryAt: Infinity };
     attempts.set(key, recorded);
     let outcome = DISPATCH_OUTCOMES.uncertain;
     let recipientListenerInstanceId;
@@ -110,55 +169,68 @@ function createClaudeSubmittedReoffer({ probeClaudeChannel, logger = error => pr
     } catch (error) {
       logger(error);
     }
-    state.receipt(current.id, REOFFER_RECEIPT_KINDS.OUTCOME, { ...detail, outcome, recipientListenerInstanceId });
+    const verifiedAfterPost = outcome === DISPATCH_OUTCOMES.uncertain ? await probe(binding) : undefined;
+    state.receipt(current.id, REOFFER_RECEIPT_KINDS.OUTCOME, { ...detail, outcome, recipientListenerInstanceId, verifiedAfterPost });
     recordRecipient(posted, current.id, detail, recipientListenerInstanceId);
+    recordRecipient(posted, current.id, detail, verifiedAfterPost);
     if (outcome === DISPATCH_OUTCOMES.not_submitted) {
-      recorded.retryAt = Date.now() + RETRY_DELAY_MS;
+      const delay = retryDelay(recorded.tries);
+      recorded.retryAt = Date.now() + delay;
+      scheduleRetry({ state, binding, messageId: current.id, key, delay, tries: recorded.tries, isStopping });
       return POST_OUTCOMES.deferred;
     }
   }
 
-  async function runBinding(state, gateway, binding, snapshot, receipts, isStopping, handedOver) {
+  async function runBinding(state, gateway, binding, snapshot, receipts, { isStopping, handedOver, startup, retryTargets }) {
     const listenerInstanceId = await probe(binding);
     if (!listenerInstanceId || isStopping?.()) return;
     const current = state.getBinding(binding.channelId);
-    if (!current || !current.active || current.provider !== PROVIDERS.CLAUDE ||
-      current.nativeId !== binding.nativeId || current.generation !== binding.generation ||
-      current.endpoint !== binding.endpoint) return;
+    if (!sameBinding(current, binding)) return;
     const previous = verifiedInstances.get(binding.channelId);
-    if (previous && previous.nativeId === binding.nativeId && previous.generation === binding.generation &&
+    if (!startup && !retryTargets && previous && previous.nativeId === binding.nativeId && previous.generation === binding.generation &&
       previous.endpoint === binding.endpoint && previous.listenerInstanceId === listenerInstanceId) return;
     const detail = { nativeId: binding.nativeId, generation: binding.generation, listenerInstanceId };
     let deferred = false;
     for (const message of candidates(snapshot, binding)) {
       if (isStopping?.()) return;
-      const result = await post(state, gateway, binding, message, detail, receipts, isStopping, handedOver?.get(message.id));
+      if (retryTargets && !sameBinding(binding, retryTargets.get(message.id))) continue;
+      const result = await post(state, gateway, binding, message, detail, receipts, {
+        isStopping, startup, alreadyHandedTo: handedOver?.get(message.id)
+      });
       if (result === POST_OUTCOMES.deferred) deferred = true;
     }
-    if (!deferred) {
+    if (!startup && !retryTargets && !deferred) {
       // A deferred candidate needs another wake even when the listener is unchanged.
       verifiedInstances.set(binding.channelId, { ...detail, endpoint: binding.endpoint });
     }
   }
 
-  async function run({ gateway, isStopping, handedOver } = {}) {
+  async function run({ gateway, isStopping, handedOver, startup = false, retryTargets } = {}) {
     const state = gateway?.state;
     if (!state || typeof state.listBindings !== 'function' || typeof gateway?.providers?.claude?.dispatch !== 'function') return;
     if (isStopping?.()) return;
+    for (const [key, { binding, messageId }] of retries) {
+      if (!submittedCandidate(state, binding, messageId)) cancelRetry(key);
+    }
     const snapshot = state.recoveryCandidates();
     const receipts = reofferReceipts(state);
     for (const binding of state.listBindings()) {
       if (isStopping?.()) return;
       if (!binding.active || binding.provider !== PROVIDERS.CLAUDE || !binding.endpoint) continue;
+      if (retryTargets && !snapshot.some(message => message?.channelId === binding.channelId && sameBinding(binding, retryTargets.get(message.id)))) continue;
       try {
-        await runBinding(state, gateway, binding, snapshot, receipts, isStopping, handedOver);
+        await runBinding(state, gateway, binding, snapshot, receipts, { isStopping, handedOver, startup, retryTargets });
       } catch (error) {
         logger(error);
       }
     }
   }
 
-  return { run, verifiedInstances };
+  function stop() {
+    for (const key of retries.keys()) cancelRetry(key);
+  }
+
+  return { run, stop, verifiedInstances };
 }
 
 module.exports = { createClaudeSubmittedReoffer, REOFFER_RECEIPT_KINDS };
