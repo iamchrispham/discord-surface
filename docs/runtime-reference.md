@@ -951,15 +951,21 @@ generation. Startup requires a recorded original recipient that differs from the
 listener. With no recorded recipient, the message waits for an ordinary wake. On that wake,
 the listener can suppress a repeat if it remembers notifying that message at the same
 generation. Issue [#681](https://github.com/iamchrispham/discord-surface/issues/681) tracks
-wake-time delivery when the original recipient is unknown.
+startup and wake-time delivery when the original recipient is unknown.
 
 A confirmed delivery closes the offer for its recipient. An uncertain offer closes it for
-the listener verified before the POST and any listener verified immediately afterward. A
-later listener outside that group is eligible on its own. A confirmed no-write result starts
-a retry timer at one second, doubling after each failure up to 60 seconds. After ten tries
-for the same message and listener, the Gateway waits for an ordinary wake. A restart reads
-the remaining delay from the saved outcome. Acknowledgment, departure from submitted custody,
-a changed binding, and Gateway stop end pending retries.
+the listener verified before the POST and any listener verified immediately afterward.
+Issue [#682](https://github.com/iamchrispham/discord-surface/issues/682) tracks replacements
+during the offer that these two checks cannot identify reliably.
+
+A confirmed no-write result schedules a retry after one second. Each further no-write or
+blocked turn doubles the delay up to 60 seconds. A turn is blocked if the listener cannot
+be verified or the binding or transport is unready. After ten turns for the same message
+and listener, including the first offer, timed retries end. Each ordinary wake can offer
+once immediately when the listener is verified and the binding and transport are ready.
+A restart rebuilds the count from recorded attempts and the remaining delay from the saved
+outcome. An unreadable saved time makes the retry due immediately. Acknowledgment, departure
+from submitted custody, a changed binding, and Gateway stop end pending retries.
 
 An empty Discord history response is accepted as coverage only when the bot's effective channel
 permissions include View Channel and Read Message History. A denied or unknown permission state

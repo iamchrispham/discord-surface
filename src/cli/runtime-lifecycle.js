@@ -13,34 +13,39 @@ function createRuntimeLifecycle({ openState, pathsFor, SurfaceState, resolveCour
     let wakePromise = null;
     let wakeRequested = false;
     let startupReofferPending = true;
-    let retryTargets = new Map();
+    let retryTargets = new Set();
     let stopped = false;
     const stopping = () => stopped || isStopping?.();
-    const hasWork = () => wakeRequested || startupReofferPending || retryTargets.size > 0;
+    const transportReady = () => Boolean(isTransportReady?.());
+    const hasWork = () => retryTargets.size > 0 || (transportReady() && (wakeRequested || startupReofferPending));
     const reoffer = createClaudeSubmittedReoffer({
       probeClaudeChannel,
-      requestRetry(messageId, binding) {
-        retryTargets.set(messageId, binding);
+      requestRetry(retry) {
+        retryTargets.add(retry);
         start();
       },
       logger: error => logger(new Error(`Claude re-offer failed: ${error.message}`, { cause: error }))
     });
     const start = () => {
       const gateway = getGateway?.();
-      if (!hasWork() || stopping() || !gateway || !isTransportReady?.() || wakePromise) return;
+      if (!hasWork() || stopping() || !gateway || wakePromise) return;
       wakePromise = (async () => {
         while (hasWork() && !stopping()) {
           const currentGateway = getGateway?.();
-          if (!currentGateway || !isTransportReady?.()) return;
+          if (!currentGateway) return;
+          const ready = transportReady();
+          if (retryTargets.size && (!ready || (!wakeRequested && !startupReofferPending))) {
+            const due = retryTargets;
+            retryTargets = new Set();
+            await reoffer.run({
+              gateway: currentGateway, isStopping: stopping, isTransportReady: transportReady, retryTargets: due
+            }).catch(logger);
+            continue;
+          }
+          if (!ready) return;
           if (!wakeRequested) {
-            if (startupReofferPending) {
-              startupReofferPending = false;
-              await reoffer.run({ gateway: currentGateway, isStopping: stopping, startup: true }).catch(logger);
-            } else {
-              const due = retryTargets;
-              retryTargets = new Map();
-              await reoffer.run({ gateway: currentGateway, isStopping: stopping, retryTargets: due }).catch(logger);
-            }
+            startupReofferPending = false;
+            await reoffer.run({ gateway: currentGateway, isStopping: stopping, isTransportReady: transportReady, startup: true }).catch(logger);
             continue;
           }
           wakeRequested = false;
@@ -60,15 +65,15 @@ function createRuntimeLifecycle({ openState, pathsFor, SurfaceState, resolveCour
             onClaudeHandover: (messageId, listenerInstanceId) => handedOver?.set(messageId, listenerInstanceId)
           } : undefined;
           try {
-            if (!stopping() && isTransportReady?.()) {
+            if (!stopping() && transportReady()) {
               if (isReady?.() && recovery?.ready) {
                 await currentGateway.reconcilePending(undefined, deliveryOptions);
               } else if (isReady?.() || ['gap', 'unavailable'].includes(recovery?.state)) {
                 await currentGateway.reconcilePending(undefined, { ...deliveryOptions, allowPaused: true, readyOnly: true });
               }
-              if (!stopping() && isTransportReady?.()) {
+              if (!stopping() && transportReady()) {
                 startupReofferPending = false;
-                await reoffer.run({ gateway: currentGateway, isStopping: stopping, handedOver }).catch(logger);
+                await reoffer.run({ gateway: currentGateway, isStopping: stopping, isTransportReady: transportReady, handedOver }).catch(logger);
               }
             }
           } finally {

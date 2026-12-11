@@ -275,7 +275,7 @@ const GUARDED_SITES = {
   'recovery hand-off': 'catches every failed task and queues it again until stop, which leaves it to the next startup\'s recovery',
   'reply delivery abort': `${HANDOFF}: the reply is settled the way a restart settles it`,
   'reply reconciliation retry': `${HANDOFF}: the batch stays queued until its reads succeed`,
-  'submitted Claude re-offer': 'queues the message before the async wake checks its durable custody',
+  'submitted Claude re-offer': 'queues one due turn for the serialized wake to check custody and reschedule if blocked',
   'transport recovery deadline': 'settles unavailable in finally, the same result as any expired deadline'
 };
 

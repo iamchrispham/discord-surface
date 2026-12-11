@@ -8,7 +8,7 @@ const REOFFER_RECEIPT_KINDS = Object.freeze({
 });
 
 const DISPATCH_OUTCOMES = Object.freeze({ submitted: 'submitted', not_submitted: 'not_submitted', uncertain: 'uncertain' });
-const POST_OUTCOMES = Object.freeze({ deferred: 'deferred', duplicateSuppressed: 'duplicate_suppressed' });
+const POST_OUTCOMES = Object.freeze({ blocked: 'blocked', deferred: 'deferred', duplicateSuppressed: 'duplicate_suppressed' });
 const LISTENER_INSTANCE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const MAX_TRIES = 10;
 
@@ -95,16 +95,30 @@ function createClaudeSubmittedReoffer({ probeClaudeChannel, requestRetry, logger
     retries.delete(key);
   }
 
-  function scheduleRetry({ state, binding, messageId, key, delay, tries, isStopping }) {
+  function scheduleRetry({ state, binding, messageId, key, turns, delay, isStopping }) {
     if (isStopping?.() || !requestRetry || !submittedCandidate(state, binding, messageId)) return;
-    const retry = { binding, messageId, timer: null };
-    retry.timer = scheduleTimeout('submitted Claude re-offer', () => {
-      retry.timer = null;
-      if (isStopping?.()) return cancelRetry(key);
-      if (tries < MAX_TRIES) requestRetry(messageId, binding);
-    }, delay, line => logger(new Error(line)));
-    retry.timer.unref?.();
+    const retry = { binding, messageId, key, turns, timer: null };
     retries.set(key, retry);
+    verifiedInstances.delete(binding.channelId);
+    if (turns < MAX_TRIES) {
+      retry.timer = scheduleTimeout('submitted Claude re-offer', () => {
+        retry.timer = null;
+        if (isStopping?.()) return cancelRetry(key);
+        requestRetry(retry);
+      }, delay, line => logger(new Error(line)));
+      retry.timer.unref?.();
+    }
+  }
+
+  function settleDue(state, due, blocked, isStopping) {
+    for (const retry of due) {
+      if (retries.get(retry.key) !== retry) continue;
+      cancelRetry(retry.key);
+      if (blocked) {
+        const turns = retry.turns + 1;
+        scheduleRetry({ ...retry, state, turns, delay: retryDelay(turns), isStopping });
+      }
+    }
   }
 
   async function probe(binding) {
@@ -128,11 +142,13 @@ function createClaudeSubmittedReoffer({ probeClaudeChannel, requestRetry, logger
       message.nativeId === binding.nativeId && message.generation === binding.generation);
   }
 
-  async function post(state, gateway, binding, message, detail, { attempts, posted }, { isStopping, alreadyHandedTo, startup }) {
+  async function post(state, gateway, binding, message, detail, { attempts, posted }, {
+    isStopping, isTransportReady, alreadyHandedTo, startup, timed
+  }) {
     if (isStopping?.()) return;
     const candidate = submittedCandidate(state, binding, message.id);
     if (!candidate) return;
-    if (!candidate.ready) return POST_OUTCOMES.deferred;
+    if (!candidate.ready || !isTransportReady()) return POST_OUTCOMES.blocked;
     const current = candidate.message;
     const original = verifiedInstanceId(state.submittedListenerInstanceId?.(current));
     if (startup && !original) return;
@@ -141,12 +157,14 @@ function createClaudeSubmittedReoffer({ probeClaudeChannel, requestRetry, logger
     const attempt = attempts.get(key);
     if (posted.has(key) || attempt?.retryAt === Infinity) return;
     const retry = retries.get(key);
+    const turns = Math.max(attempt?.tries ?? 0, retry?.turns ?? 0);
+    if (turns >= MAX_TRIES && (startup || timed)) return POST_OUTCOMES.deferred;
     if (retry?.timer) return POST_OUTCOMES.deferred;
-    if (attempt && !retry) {
+    if (attempt && !retry && turns < MAX_TRIES) {
       const remaining = attempt.retryAt - Date.now();
       if (remaining > 0) {
         const delay = Math.min(remaining, retryDelay(attempt.tries));
-        scheduleRetry({ state, binding, messageId: current.id, key, delay, tries: attempt.tries, isStopping });
+        scheduleRetry({ state, binding, messageId: current.id, key, delay, turns, isStopping });
         return POST_OUTCOMES.deferred;
       }
     }
@@ -174,55 +192,82 @@ function createClaudeSubmittedReoffer({ probeClaudeChannel, requestRetry, logger
     recordRecipient(posted, current.id, detail, recipientListenerInstanceId);
     recordRecipient(posted, current.id, detail, verifiedAfterPost);
     if (outcome === DISPATCH_OUTCOMES.not_submitted) {
-      const delay = retryDelay(recorded.tries);
-      recorded.retryAt = Date.now() + delay;
-      scheduleRetry({ state, binding, messageId: current.id, key, delay, tries: recorded.tries, isStopping });
+      recorded.retryAt = Date.now() + retryDelay(recorded.tries);
+      const spent = turns + 1;
+      scheduleRetry({ state, binding, messageId: current.id, key, delay: retryDelay(spent), turns: spent, isStopping });
       return POST_OUTCOMES.deferred;
     }
   }
 
-  async function runBinding(state, gateway, binding, snapshot, receipts, { isStopping, handedOver, startup, retryTargets }) {
-    const listenerInstanceId = await probe(binding);
-    if (!listenerInstanceId || isStopping?.()) return;
-    const current = state.getBinding(binding.channelId);
-    if (!sameBinding(current, binding)) return;
+  async function runBinding(state, gateway, binding, snapshot, receipts, {
+    isStopping, isTransportReady, handedOver, startup, dueByMessage
+  }) {
+    const messages = candidates(snapshot, binding);
+    const listenerInstanceId = isTransportReady() ? await probe(binding) : null;
+    if (isStopping?.()) return;
+    const bindingMatches = sameBinding(state.getBinding(binding.channelId), binding);
+    if (!listenerInstanceId || !bindingMatches) {
+      if (dueByMessage) {
+        for (const message of messages) settleDue(state, dueByMessage.get(message.id), bindingMatches, isStopping);
+      }
+      return;
+    }
     const previous = verifiedInstances.get(binding.channelId);
-    if (!startup && !retryTargets && previous && previous.nativeId === binding.nativeId && previous.generation === binding.generation &&
+    if (!startup && !dueByMessage && previous && previous.nativeId === binding.nativeId && previous.generation === binding.generation &&
       previous.endpoint === binding.endpoint && previous.listenerInstanceId === listenerInstanceId) return;
     const detail = { nativeId: binding.nativeId, generation: binding.generation, listenerInstanceId };
     let deferred = false;
-    for (const message of candidates(snapshot, binding)) {
+    for (const message of messages) {
       if (isStopping?.()) return;
-      if (retryTargets && !sameBinding(binding, retryTargets.get(message.id))) continue;
+      const due = dueByMessage?.get(message.id);
       const result = await post(state, gateway, binding, message, detail, receipts, {
-        isStopping, startup, alreadyHandedTo: handedOver?.get(message.id)
+        isStopping, isTransportReady, startup, timed: Boolean(due), alreadyHandedTo: handedOver?.get(message.id)
       });
-      if (result === POST_OUTCOMES.deferred) deferred = true;
+      const blocked = result === POST_OUTCOMES.blocked;
+      if (due) settleDue(state, due, blocked, isStopping);
+      if (blocked || result === POST_OUTCOMES.deferred) deferred = true;
     }
-    if (!startup && !retryTargets && !deferred) {
+    if (!startup && !dueByMessage && !deferred) {
       // A deferred candidate needs another wake even when the listener is unchanged.
       verifiedInstances.set(binding.channelId, { ...detail, endpoint: binding.endpoint });
     }
   }
 
-  async function run({ gateway, isStopping, handedOver, startup = false, retryTargets } = {}) {
+  async function run({ gateway, isStopping, isTransportReady = () => true, handedOver, startup = false, retryTargets } = {}) {
     const state = gateway?.state;
     if (!state || typeof state.listBindings !== 'function' || typeof gateway?.providers?.claude?.dispatch !== 'function') return;
     if (isStopping?.()) return;
     for (const [key, { binding, messageId }] of retries) {
       if (!submittedCandidate(state, binding, messageId)) cancelRetry(key);
     }
-    const snapshot = retryTargets
-      ? [...retryTargets].map(([messageId, binding]) => submittedCandidate(state, binding, messageId)?.message).filter(Boolean)
-      : state.recoveryCandidates();
-    if (!snapshot.length && retryTargets) return;
+    let snapshot;
+    let dueByMessage;
+    if (retryTargets) {
+      const dueMessages = new Map();
+      dueByMessage = new Map();
+      for (const retry of retryTargets) {
+        if (retries.get(retry.key) !== retry) continue;
+        const { binding, messageId } = retry;
+        const candidate = submittedCandidate(state, binding, messageId);
+        if (!candidate) continue;
+        dueMessages.set(messageId, candidate.message);
+        const due = dueByMessage.get(messageId) ?? [];
+        due.push(retry);
+        dueByMessage.set(messageId, due);
+      }
+      if (!dueMessages.size) return;
+      snapshot = [...dueMessages.values()];
+    } else {
+      snapshot = state.recoveryCandidates();
+    }
     const receipts = reofferReceipts(state);
     for (const binding of state.listBindings()) {
       if (isStopping?.()) return;
       if (!binding.active || binding.provider !== PROVIDERS.CLAUDE || !binding.endpoint) continue;
-      if (retryTargets && !snapshot.some(message => message?.channelId === binding.channelId && sameBinding(binding, retryTargets.get(message.id)))) continue;
+      if (dueByMessage && !snapshot.some(message =>
+        dueByMessage.get(message.id).some(retry => sameBinding(binding, retry.binding)))) continue;
       try {
-        await runBinding(state, gateway, binding, snapshot, receipts, { isStopping, handedOver, startup, retryTargets });
+        await runBinding(state, gateway, binding, snapshot, receipts, { isStopping, isTransportReady, handedOver, startup, dueByMessage });
       } catch (error) {
         logger(error);
       }
