@@ -1371,10 +1371,15 @@ Cells wrap at 28 characters or fewer per column, with long words continuing on t
 The 8 by 16 pixel glyph cells are drawn at 2× for the table and 3× for the title.
 Open and zoom wide images to read detail.
 
-Limits are 512 KiB of input, 40 body rows, 8 columns, 256 characters per cell, and 100
-characters in the title. At those limits, including wrapping, the PNG is at most 3,736
-pixels wide, 25,668 pixels high and 95,895,648 pixels in total. A limit violation names
-the limit and leaves the output path untouched.
+Input limits are 512 KiB, 40 body rows, 8 columns, 256 characters per cell, and 100
+characters in the title. After wrapping, the picture must also fit within 4,096 pixels
+wide, 8,192 pixels high, and 12,000,000 pixels in total. A table within the input limits
+can still produce a picture that exceeds one of these ceilings. The command names the
+limit, exits with status 1, and leaves the output path untouched. Split the table or shorten
+its cells to reduce the picture size.
+
+The largest measured PNG with dense, varied text was 477,009 bytes at 2,808 × 4,272 pixels
+in either theme, below the 20 MiB post attachment limit.
 
 Use a caption that states the main finding. For a post, save the caption in `caption.txt` and
 pass the PNG through the existing attachment flag:

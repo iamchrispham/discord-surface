@@ -6,7 +6,10 @@ const limits = {
   columns: 8,
   cellCharacters: 256,
   titleCharacters: 100,
-  columnCharacters: 28
+  columnCharacters: 28,
+  width: 4096,
+  height: 8192,
+  pixels: 12_000_000
 } as const;
 
 const color = { page: 0, header: 1, body: 2, stripe: 3, ink: 4, divider: 5, headerInk: 6 } as const;
@@ -29,14 +32,6 @@ const titleScale = 3;
 const advance = fontCell.width * bodyScale;
 const lineHeight = (fontCell.height + 2) * bodyScale;
 const titledHeight = (fontCell.height + 2) * titleScale + paddingY;
-// Two consecutive non-final wraps consume at least columnCharacters + 2 characters.
-const wrapPairs = Math.ceil((limits.cellCharacters - limits.columnCharacters) / (limits.columnCharacters + 2));
-const maxRowHeight = 2 * paddingY + (2 * wrapPairs + 1) * lineHeight;
-const maxWidth = 2 * margin + Math.max(
-  limits.columns * (limits.columnCharacters * advance + 2 * paddingX),
-  limits.titleCharacters * titleScale * fontCell.width
-);
-const maxHeight = 2 * margin + titledHeight + (limits.rows + 1) * maxRowHeight;
 
 type Cell = string[];
 
@@ -84,9 +79,12 @@ function wrap(cell: Cell, width: number): Cell[] {
   return lines;
 }
 
-function assertPictureSize(width: number, height: number): void {
-  if (width > maxWidth) throw new Error(`PNG width exceeds ${maxWidth} pixels`);
-  if (height > maxHeight) throw new Error(`PNG height exceeds ${maxHeight} pixels`);
+export function assertPictureSize(width: number, height: number): void {
+  if (width > limits.width) throw new Error(`PNG width exceeds ${limits.width} pixels`);
+  if (height > limits.height) throw new Error(`PNG height exceeds ${limits.height} pixels`);
+  if (width * height > limits.pixels) {
+    throw new Error(`PNG area exceeds ${limits.pixels.toLocaleString('en-US')} pixels`);
+  }
 }
 
 export function renderTable(value: unknown, theme: Theme) {

@@ -33,8 +33,11 @@ function fixture(t) {
 }
 
 function run(...args) {
-  const child = spawnSync(process.execPath, cliArguments(...args),
-    { encoding: 'utf8', timeout: 8000 });
+  return runNode(cliArguments(...args));
+}
+
+function runNode(args) {
+  const child = spawnSync(process.execPath, args, { encoding: 'utf8', timeout: 8000 });
   assert.ifError(child.error);
   return child;
 }
@@ -305,21 +308,87 @@ test('input limits name the offending dimension and leave no output', async t =>
   });
 });
 
-test('60 text cells clear 960 pixels and the most wraps fit at every input limit', t => {
+test('60 text cells clear 960 pixels', t => {
   const f = fixture(t);
   const wide = ['A', 'B', 'C'].map(char => char.repeat(20));
   assert.ok(image(f.render({ header: wide, rows: [] }), f.output).width >= 960);
+});
 
-  const longestWrap = ('A ' + 'B'.repeat(27) + ' ').repeat(8) + 'A'.repeat(16);
-  assert.equal(longestWrap.length, 256);
-  const row = Array(8).fill(longestWrap);
-  const output = f.output + '.max.png';
-  const result = f.render({ title: 'T'.repeat(100), header: row, rows: Array(40).fill(row) }, output);
-  assert.equal(result.status, 0, result.stderr);
-  const png = JSON.parse(result.stdout);
-  assert.deepEqual([png.width, png.height], [3736, 25668]);
-  assert.equal(png.bytes, fs.statSync(output).size);
-  assert.ok(png.bytes < 4 * 1024 * 1024, `maximum dimensions should render below 4 MiB, got ${png.bytes} bytes`);
+function assertRefusedPicture(f, render, message) {
+  const directory = path.dirname(f.output);
+  const before = fs.readdirSync(directory);
+  const refused = render(f.output);
+  assert.equal(refused.status, 1, refused.stdout);
+  assert.equal(refused.stdout, '');
+  assert.ok(refused.stderr.includes(message), refused.stderr);
+  assert.deepEqual(fs.readdirSync(directory), before);
+  assert.equal(fs.existsSync(f.output), false);
+
+  fs.writeFileSync(f.output, 'keep this file');
+  const occupied = render(f.output);
+  assert.equal(occupied.status, 1, occupied.stdout);
+  assert.ok(occupied.stderr.includes(message), occupied.stderr);
+  assert.equal(fs.readFileSync(f.output, 'utf8'), 'keep this file');
+  assert.deepEqual(fs.readdirSync(directory).sort(), [...before, path.basename(f.output)].sort());
+}
+
+test('PNG width ceiling accepts the boundary and refuses a wider picture before publication', t => {
+  const f = fixture(t);
+  const wide = { header: Array(8).fill('W'.repeat(28)), rows: [] };
+  const natural = f.output + '.natural.png';
+  assert.equal(image(f.render(wide, natural), natural).width, 3736);
+
+  // Wider test cells reach the guard through the CLI despite the shipping layout's 3,736-pixel maximum.
+  const preload = path.join(path.dirname(f.output), 'wide-font.cjs');
+  const font = require.resolve('../dist/table-image/font');
+  fs.writeFileSync(preload, `require(${JSON.stringify(font)}).fontCell.width = 11;`);
+  function render(lastColumn, output) {
+    const header = [...Array(6).fill('W'.repeat(28)), 'W'.repeat(lastColumn)];
+    fs.writeFileSync(f.input, JSON.stringify({ header, rows: [] }));
+    return runNode(['--require', preload, ...cliArguments('table-image', '--input-file', f.input, '--output-file', output)]);
+  }
+
+  const boundary = f.output + '.boundary.png';
+  assert.equal(image(render(12, boundary), boundary).width, 4096);
+  assertRefusedPicture(f, output => render(13, output), 'PNG width exceeds 4096 pixels');
+});
+
+function rowsWithWraps(header, ...groups) {
+  const [first, ...rest] = header;
+  return groups.flatMap(([count, lines]) => Array.from({ length: count }, () => [first.repeat(lines), ...rest]));
+}
+
+test('PNG height ceiling accepts the last reachable height and refuses the next before publication', t => {
+  const f = fixture(t);
+  const header = ['H'.repeat(28)];
+  const boundary = f.output + '.boundary.png';
+  const accepted = { header, rows: rowsWithWraps(header, [12, 6], [28, 5]) };
+  assert.equal(image(f.render(accepted, boundary), boundary).height, 8184);
+
+  const refused = { header, rows: rowsWithWraps(header, [23, 6], [15, 5]) };
+  assertRefusedPicture(f, output => f.render(refused, output), 'PNG height exceeds 8192 pixels');
+});
+
+test('PNG area ceiling accepts a near-limit picture and refuses a larger one before publication', t => {
+  const f = fixture(t);
+  const header = [...Array(4).fill('A'.repeat(28)), 'B'.repeat(6)];
+  const boundary = f.output + '.boundary.png';
+  const accepted = { header, rows: rowsWithWraps(header, [7, 9], [12, 8]) };
+  const png = image(f.render(accepted, boundary), boundary);
+  assert.deepEqual([png.width, png.height], [1992, 6024]);
+
+  const refused = { header, rows: rowsWithWraps(header, [19, 8], [1, 7]) };
+  assertRefusedPicture(f, output => f.render(refused, output), 'PNG area exceeds 12,000,000 pixels');
+});
+
+test('picture size check accepts each exact ceiling and refuses one past it', () => {
+  const { assertPictureSize } = require('../dist/table-image/render');
+  assert.doesNotThrow(() => assertPictureSize(4096, 48));
+  assert.doesNotThrow(() => assertPictureSize(48, 8192));
+  assert.doesNotThrow(() => assertPictureSize(3000, 4000));
+  assert.throws(() => assertPictureSize(4097, 48), /PNG width exceeds 4096 pixels/);
+  assert.throws(() => assertPictureSize(48, 8193), /PNG height exceeds 8192 pixels/);
+  assert.throws(() => assertPictureSize(2557, 4693), /PNG area exceeds 12,000,000 pixels/);
 });
 
 test('a malformed or oversized input and an occupied output are refused without changing files', t => {
@@ -422,7 +491,7 @@ test('the runtime reference gives the runnable file command, themes, limits and 
   assert.match(section, /--theme light/);
   assert.match(section, /--theme dark/);
   assert.match(section, /"header".*"rows"/s);
-  for (const limit of ['40', '8', '256', '100', '512 KiB', '3,736', '25,668', '95,895,648']) {
+  for (const limit of ['40', '8', '256', '100', '512 KiB', '4,096', '8,192', '12,000,000']) {
     assert.ok(section.includes(limit), limit);
   }
   assert.match(section, /--attachment-file [^\n]*table\.png/);
