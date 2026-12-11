@@ -147,6 +147,8 @@ const killedAtRouteCheck = atRouteCheck("process.kill(process.pid, 'SIGKILL');")
 const lookupArgs = (f, canonical, signal) => ({ ...f, canonical, signal, token: 'fixture-token', authorizeOrdinary: async () => {},
   fetchImpl: async () => assert.fail('a failed lookup must not post') });
 
+const windowsStatePath = ['C:', 'Users', 'Customer Acme', 'state.json'].join('\\');
+
 for (const [shape, lookup, output, reason] of [
   ['a resolver that throws',
     "export function resolveStateRoot(flags, env) { throw new Error(`no state root under ${env.HOME}/state in ${new URL(import.meta.url).pathname}`); }",
@@ -154,7 +156,8 @@ for (const [shape, lookup, output, reason] of [
   ['a resolver that throws with a quoted path holding a space and another quote',
     "import { fileURLToPath } from 'node:url';\nexport function resolveStateRoot() { throw new Error(`ENOENT: open \"${fileURLToPath(new URL(\"it's state dir/state.json\", import.meta.url))}\"`); }",
     'dir/state.json', 'canonical path resolver exited with status 1: Error: ENOENT: open "<path>'],
-  ['a resolver that throws with a backslash path', "export function resolveStateRoot() { throw new Error('cannot open C:\\\\Users\\\\Customer Acme\\\\state.json'); }",
+  ['a resolver that throws with a backslash path',
+    `export function resolveStateRoot() { throw new Error(${JSON.stringify('cannot open ' + windowsStatePath)}); }`,
     'Customer Acme', 'canonical path resolver exited with status 1: Error: cannot open C:<path>'],
   ['a resolver that throws a long error', "export function resolveStateRoot() { throw new Error('x'.repeat(500)); }",
     'x'.repeat(151), `canonical path resolver exited with status 1: Error: ${'x'.repeat(150)}...`],
