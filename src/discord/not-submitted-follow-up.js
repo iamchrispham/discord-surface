@@ -177,10 +177,13 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
       const read = caughtReader(error);
       const rateLimit = durable && discordRateLimit(error, read);
       const skipped = durable && read('noticeSkipped') === true;
-      recorded = state.recordNotSubmittedNoticeOutcome(message.id, rateLimit ? 'rate_limited' : classifyTransportReceiptError(error, read), {
+      const status = rateLimit ? 'rate_limited' : classifyTransportReceiptError(error, read);
+      const detail = reasonText(error).slice(0, 200);
+      recorded = state.recordNotSubmittedNoticeOutcome(message.id, status, {
         ...kind, ...(rateLimit ? { retryAfterMs: rateLimit.retryAfterMs, globalRateLimit: read('globalRateLimit') === true } : {}),
         ...(skipped ? { skipped, deferredUntil: read('noticeDeferredUntil') } : {}),
-        error: reasonText(error).slice(0, 200)
+        ...(status === 'stale' ? { reason: detail } : {}),
+        error: detail
       });
       if (skipped && !recorded?.dueAt) schedule.arm(Date.now());
     }

@@ -221,6 +221,9 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
     if (receipt.canSendNotice && (!receipt.canSendNotice() || connectionEpoch !== gateway.connectionEpoch)) {
       throw Object.assign(new Error('Discord notice paused before request'), { outcome: 'not_sent', noticeSkipped: true });
     }
+    if (receipt.decisionParent && readingTarget && isDeletedChannelError(error)) {
+      throw Object.assign(new Error(caughtText(error), { cause: error }), { outcome: 'stale' });
+    }
     const failure = recordPreRequestFailure(receipt, error, { readingTarget, receiptRetry, requestStarted });
     if (!failure.outcome) failure.outcome = 'not_sent';
     throw failure;

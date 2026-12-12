@@ -427,6 +427,38 @@ test('rapid recovery wakes preserve deleted-thread parent notice tries', { timeo
   assert.deepEqual(f.state.listOwedFailureNoticeIds(), ['paced-parent']);
 });
 
+for (const [failure, error, terminal] of [
+  ['Unknown Channel', { status: 404, code: 10003 }, true],
+  ['server error', { status: 500 }, false],
+  ['Missing Access', { status: 403, code: 50001 }, false]
+]) {
+  test(`deleted-thread parent lookup: ${failure}`, { timeout: 30000 }, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+    const f = fixture(t);
+    let parentLookups = 0;
+    let failLookup = false;
+    const g = gateway(f, { beforeChannelFetch: channelId => {
+      if (channelId !== 'channel' || !failLookup) return;
+      parentLookups += 1;
+      throw Object.assign(new Error(failure), error);
+    } });
+    f.state.markThreadBoundary(THREAD, 'pending');
+    const id = 'parent-lookup-failure';
+    await heldClick(f, g, await present(f, { threadId: THREAD }), id);
+    failLookup = true;
+    g.gateway.retireDeletedThread(THREAD);
+    await Promise.all([...g.gateway.inFlight]);
+    const outcomes = () => f.state.listReceiptsOfKind('dispatch-failed-notice-outcome')
+      .filter(row => row.discord_id === id).map(row => JSON.parse(row.detail));
+
+    assert.deepEqual(outcomes().map(({ outcome, error }) => [outcome, error]), [[terminal ? 'stale' : 'not_sent', failure]]);
+    if (terminal) assert.equal(outcomes()[0].reason, failure);
+    t.mock.timers.tick(60_000);
+    await Promise.all([...g.gateway.inFlight]);
+    assert.deepEqual([parentLookups, outcomes().length, g.notices.length], terminal ? [1, 1, 0] : [2, 2, 0]);
+  });
+}
+
 function cloneHeldDecisionRows(state, source, total) {
   const columns = state.db.prepare('PRAGMA table_info(messages)').all().map(column => column.name)
     .filter(name => name !== 'discord_id');
