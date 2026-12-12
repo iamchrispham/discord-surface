@@ -58,7 +58,7 @@ async function advanceUntil(t, predicate, label, limitMs = 20_000) {
 }
 
 // A Claude session whose listener answers each delivery of a message with the next status listed for it, then 202.
-function harness(t, answers, held = ['200', '201']) {
+function harness(t, answers, held = ['200', '201'], noticeStatus = () => 200) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: START });
   const { dir, db, state } = fixture();
   state.bind({ channelId: CHANNEL, guildId: 'guild-1', provider: 'claude', nativeId: CLAUDE_ID, workspace: dir, endpoint: path.join(dir, 'claude.sock') }, { intakeCutoff: '100' });
@@ -69,6 +69,7 @@ function harness(t, answers, held = ['200', '201']) {
   globalThis.fetch = async (url, request) => {
     if (request.method !== 'POST') return { ok: true, status: 204 };
     notices.push({ channelId: String(url).split('/channels/')[1].split('/')[0], ...JSON.parse(request.body) });
+    if (noticeStatus(notices.length) === 403) return { ok: false, status: 403 };
     return { ok: true, status: 200, json: async () => ({ id: `notice-${notices.length}` }) };
   };
   const provider = new ClaudeProvider({
@@ -243,7 +244,11 @@ test('a 503 posts one hold notice and recovery keeps the uncertain message and i
   await h.pass(gateway);
   assert.equal(stateOf(h, '200'), MESSAGE_STATES.UNCERTAIN);
   assert.deepEqual(h.notices.map(notice => [notice.channelId, notice.message_reference?.message_id]), [[CHANNEL, '200']]);
-  assert.match(h.notices[0].content, /Delivery could not be confirmed/);
+  assert.match(h.notices[0].content, /may or may not have reached the session/);
+  assert.match(h.notices[0].content, /`recover --message-id 200 --resolution submitted` if the session shows it received/);
+  assert.match(h.notices[0].content, /`recover --message-id 200 --resolution not_submitted` to resend only if you can confirm/);
+  assert.match(h.notices[0].content, /wrong choice can deliver it twice/);
+  assert.doesNotMatch(h.notices[0].content, /held 200/);
   await gateway.stop();
   const restarted = h.gateway(h.reopen());
   for (let pass = 0; pass < 4; pass++) await h.pass(restarted);
@@ -262,6 +267,85 @@ test('recovery posts a hold notice for an interrupted dispatch before attempting
   assert.deepEqual(h.notices.map(notice => notice.message_reference?.message_id), ['200']);
   assert.deepEqual([h.posted('200'), h.posted('201')], [[], []]);
   assert.equal(stateOf(h, '200', restarted), MESSAGE_STATES.UNCERTAIN);
+});
+
+test('each hold after manual retry gets its own notice and nonce', async t => {
+  const h = harness(t, { 200: [503, 503] });
+  const gateway = h.gateway();
+  await h.pass(gateway);
+  assert.equal(h.notices.length, 1);
+  h.state.reconcileUncertain('200', 'not_submitted');
+  await h.pass(gateway);
+  await h.pass(gateway);
+  assert.equal(stateOf(h, '200'), MESSAGE_STATES.UNCERTAIN);
+  assert.deepEqual(h.notices.map(notice => notice.message_reference?.message_id), ['200', '200']);
+  assert.notEqual(h.notices[0].nonce, h.notices[1].nonce);
+  assert.deepEqual(h.posted('201'), []);
+});
+
+test('the next recovery retries a refused hold notice with its original nonce', async t => {
+  const h = harness(t, { 200: [503] }, ['200', '201'], attempt => attempt === 1 ? 403 : 200);
+  const gateway = h.gateway();
+  await h.pass(gateway);
+  assert.equal(h.notices.length, 1);
+  await h.pass(gateway);
+  await h.pass(gateway);
+  assert.deepEqual(h.notices.map(notice => notice.nonce), [h.notices[0].nonce, h.notices[0].nonce]);
+  assert.deepEqual([h.posted('200'), h.posted('201')], [[0], []]);
+});
+
+test('restart retries a hold notice reserved before the previous Gateway stopped', async t => {
+  const h = harness(t, {});
+  assert.equal(h.state.claimDispatch('200').claimed, true);
+  h.state.markUncertain('200', new Error('delivery interrupted'));
+  h.state.receipt('200', 'uncertain-notice-attempt', { uncertain: true, nonce: 'previous-release-nonce' });
+  const gateway = h.gateway(h.reopen());
+  await h.pass(gateway);
+  await h.pass(gateway);
+  assert.deepEqual(h.notices.map(notice => notice.nonce), ['previous-release-nonce']);
+  assert.deepEqual([h.posted('200'), h.posted('201')], [[], []]);
+});
+
+test('five refused notice attempts leave the message held and visible in status', async t => {
+  const h = harness(t, { 200: [503] }, ['200', '201'], () => 403);
+  const gateway = h.gateway();
+  for (let pass = 0; pass < 7; pass++) await h.pass(gateway);
+  assert.deepEqual(h.notices.map(notice => notice.nonce), Array(5).fill(h.notices[0].nonce));
+  assert.deepEqual([h.posted('200'), h.posted('201')], [[0], []]);
+  assert.deepEqual(h.state.listUncertainHolds().map(({ messageId, noticeAttempts, noticeOutcome }) => [messageId, noticeAttempts, noticeOutcome]),
+    [['200', 5, 'not_sent']]);
+});
+
+test('a notice cannot post for an earlier hold after a new hold starts during thread lookup', async t => {
+  const h = harness(t, {}, []);
+  const binding = h.state.getBinding(CHANNEL);
+  h.state.enrollThread({ threadId: THREAD, parentChannelId: CHANNEL, guildId: 'guild-1', adoptionCutoff: '100' }, binding);
+  h.state.setThreadBaseline(THREAD, '1000', binding);
+  h.state.markThreadBoundary(THREAD, THREAD_STATES.READY, 'fixture adopted', null, null, binding);
+  const id = '300';
+  assert.equal(h.state.acceptDiscordMessage({ id, guildId: 'guild-1', channelId: THREAD, authorId: 'operator-1', isBot: false, content: 'in a thread' }, { ready: true }).accepted, true);
+  const hold = () => {
+    assert.equal(h.state.claimDispatch(id).claimed, true);
+    h.state.markUncertain(id, new Error('listener receipt unknown'));
+  };
+  hold();
+  const first = h.state.beginNotSubmittedNotice(id, { uncertain: true });
+  const gateway = h.gateway();
+  const fetchChannel = gateway.client.channels.fetch;
+  gateway.client.channels.fetch = async channelId => {
+    assert.equal(channelId, THREAD);
+    h.state.reconcileUncertain(id, 'not_submitted');
+    hold();
+    return fetchChannel(channelId);
+  };
+  await assert.rejects(gateway.sendTransportReceipt(h.state.getMessage(id), {
+    uncertain: true, holdId: first.holdId, nonce: first.nonce, content: 'old hold', reply: { messageReference: id }
+  }), /uncertain delivery has settled/);
+  assert.deepEqual(h.notices, []);
+  gateway.client.channels.fetch = fetchChannel;
+  await h.pass(gateway);
+  assert.deepEqual(h.notices.map(notice => notice.message_reference?.message_id), [id]);
+  assert.notEqual(h.notices[0].nonce, first.nonce);
 });
 
 test('the parent cannot be unbound or rebound while the message waits, and the retry still runs', async t => {

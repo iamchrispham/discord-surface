@@ -3,6 +3,7 @@
 const { guardListener, scheduleMicrotask } = require('../scheduled-callback');
 const { caughtError } = require('./recovery-fetch');
 const { HANDOFF_NOT_RUN } = require('./recovery-handoff');
+const { DELETED_DECISION_NOTICE_BATCH } = require('./not-submitted-follow-up');
 
 function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STATES, CODEX_VALIDATION_KINDS, recoveryKind, waitForRecoveryOperation, startReconciliationLookup, recoveryFetch, attachReconciliationWaiter, storeReconciliationSnapshot, hasReconciliationLookup, assertPublicThread, storedChannelMatches, conductorMarkerMatchesTopic, DISPATCH_OUTCOMES }) {
   return {
@@ -32,7 +33,9 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
         (!readyOnly || this.state.getMessageRoute(message.deliveryChannelId || message.channelId)?.ready ||
           isHeldDurable(message));
       this.startDecisionRecovery(signal, selectedChannels);
-      for (const message of this.state.listOwedFailureNotices().filter(inScope)) {
+      const noticeScope = { channelIds: selectedChannels && [...selectedChannels], messageIds: selectedMessages && [...selectedMessages],
+        parentLimit: DELETED_DECISION_NOTICE_BATCH };
+      for (const message of this.state.listOwedFailureNotices(noticeScope)) {
         const threadDecision = message.decisionResult && message.deliveryChannelId !== message.channelId;
         if (threadDecision || allowed(message)) this.notSubmittedFollowUp?.resendFailureNotice(message);
       }

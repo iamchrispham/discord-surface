@@ -11,12 +11,12 @@ const OWNER_PATH = path.join(path.dirname(STATE_PATH), 'state', 'transport-recei
 
 const METHODS = ['getTransportReceipt', 'beginTransportReceipt', 'authorizeTransportReceipt', 'recordTransportReceiptOutcome',
   'beginNotSubmittedNotice', 'recordNotSubmittedNoticeOutcome', 'listHeldNotSubmitted', 'listOwedFailureNoticeIds', 'listOwedFailureNotices',
-  'listOwedUncertainNotices',
+  'listOwedUncertainNotices', 'listUncertainHolds',
   'listEndedFailureNotices'];
 const DEPENDENCIES = [
   'assertText', 'BindingError', 'MESSAGE_STATES', 'INTERACTION_TRANSPORT', 'READINESS', 'bindingMatchesExpected',
   'parseJson', 'TRANSPORT_RECEIPT_ATTEMPT', 'TRANSPORT_RECEIPT_OUTCOME', 'TRANSPORT_RECEIPT_OUTCOMES', 'NOT_SUBMITTED_NOTICE_RECEIPTS',
-  'DISPATCH_FAILED_NOTICE_RECEIPTS', 'discordNonce'
+  'DISPATCH_FAILED_NOTICE_RECEIPTS', 'DISPATCH_CLAIM_RECEIPT', 'NATIVE_ACK_RECEIPT', 'discordNonce'
 ];
 const OWNER_STATES = ['preloaded', 'absent'];
 
@@ -189,6 +189,9 @@ test('not-submitted notice and held reads', () => {
       calls.length = 0;
       assert.equal(receiver.listOwedUncertainNotices(), returns.listOwedUncertainNotices);
       assertOnlyCall(calls, 'listOwedUncertainNotices', receiver, []);
+      calls.length = 0;
+      assert.equal(receiver.listUncertainHolds(messageId), returns.listUncertainHolds);
+      assertOnlyCall(calls, 'listUncertainHolds', receiver, [messageId]);
       calls.length = 0;
       assert.equal(receiver.listEndedFailureNotices(), returns.listEndedFailureNotices);
       assertOnlyCall(calls, 'listEndedFailureNotices', receiver, []);

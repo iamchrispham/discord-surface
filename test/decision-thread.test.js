@@ -360,6 +360,82 @@ test('Discord Unknown Channel on a failed answer redirects its notice to the ori
   assert.doesNotMatch(g.notices[0].content, /refused test answer|close/);
 });
 
+test('Unknown Channel on the fifth thread post leaves the parent a fresh notice budget', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  const presentation = await present(f, { threadId: THREAD });
+  const id = 'deleted-on-fifth-post';
+  f.state.markThreadBoundary(THREAD, 'pending');
+  const g = gateway(f);
+  g.gateway.client.rest = {};
+  g.gateway.discordToken = 'fixture-token';
+  const threadNonces = [];
+  let threadPosts = 0;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, request) => {
+    assert.equal(request.method, 'POST');
+    const channelId = new URL(url).pathname.split('/').at(-2);
+    const payload = JSON.parse(request.body);
+    if (channelId === THREAD) {
+      threadNonces.push(payload.nonce);
+      threadPosts += 1;
+      if (threadPosts < 5) return { ok: false, status: 403 };
+      return { ok: false, status: 404, async json() { return { code: 10003 }; } };
+    }
+    g.notices.push({ channelId, ...payload });
+    return { ok: true, async json() { return { id: 'parent-notice' }; } };
+  };
+  t.after(() => { globalThis.fetch = originalFetch; });
+  await heldClick(f, g, presentation, id);
+  f.state.markThreadBoundary(THREAD, 'ready');
+  assert.equal(f.state.claimDispatch(id).claimed, true);
+  f.state.markDispatchFailed(id, new Error('session refused the answer'));
+  for (let pass = 0; pass < 6; pass++) {
+    await reconcile(g, [THREAD]);
+    await Promise.all([...g.gateway.inFlight]);
+  }
+  assert.equal(threadPosts, 5);
+  assert.deepEqual(g.notices.map(({ channelId, message_reference }) => [channelId, message_reference]), [['channel', undefined]]);
+  assert.equal(new Set(threadNonces).size, 1);
+  assert.notEqual(g.notices[0].nonce, threadNonces[0]);
+  assert.equal(f.state.getThreadEnrollment(THREAD).active, false);
+});
+
+test('deleting a thread caps parent posts and leaves the remaining notice for recovery', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  const g = gateway(f);
+  f.state.markThreadBoundary(THREAD, 'pending');
+  for (let index = 0; index < 21; index++) {
+    const presentation = await present(f, { requestId: `batch-${index}`, threadId: THREAD });
+    await heldClick(f, g, presentation, `batch-click-${index}`);
+  }
+  g.gateway.retireDeletedThread(THREAD);
+  await Promise.all([...g.gateway.inFlight]);
+  assert.equal(g.notices.length, 20);
+  assert.deepEqual(f.state.listOwedFailureNoticeIds(), ['batch-click-20']);
+  await reconcile(g, [THREAD]);
+  await Promise.all([...g.gateway.inFlight]);
+  assert.equal(g.notices.length, 21);
+  assert.ok(g.notices.every(notice => notice.channelId === 'channel' && !notice.reply));
+  assert.deepEqual(f.state.listOwedFailureNoticeIds(), []);
+});
+
+test('a notice read error after deletion leaves the thread retired and the notice owed', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  const g = gateway(f);
+  const presentation = await present(f, { threadId: THREAD });
+  f.state.markThreadBoundary(THREAD, 'pending');
+  await heldClick(f, g, presentation, 'deleted-read-error');
+  const listOwed = f.state.listOwedFailureNotices;
+  f.state.listOwedFailureNotices = () => { throw new Error('notice read failed'); };
+  assert.doesNotThrow(() => g.gateway.retireDeletedThread(THREAD));
+  assert.equal(f.state.getThreadEnrollment(THREAD).active, false);
+  assert.match(g.lines.join('\n'), /notice read failed/);
+  f.state.listOwedFailureNotices = listOwed;
+  await reconcile(g, [THREAD]);
+  await Promise.all([...g.gateway.inFlight]);
+  assert.deepEqual(g.notices.map(notice => notice.channelId), ['channel']);
+});
+
 test('a pending thread click holds a conductor handoff of the parent channel on both handoff paths', t => {
   const { fixture: surfaceFixture, CODEX_ID, SUCCESSOR_ID } = require('./surface-fixtures');
   const { dir, state } = surfaceFixture();
