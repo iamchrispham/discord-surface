@@ -46,7 +46,9 @@ Rebind and handoff post a short-lived Discord message as a fence. The command ha
 from Discord login to read the channel, post the fence and check any required history.
 If the post fails or the deadline expires before commit, the binding stays in place and
 the error names the command to retry. A refused ordinary handoff retains receipts for the
-intake pause and restore that took place. Fence deletion has its own 30-second limit.
+intake pause and restore that took place. A refused transition can also advance the
+previous binding's history cursor over messages already accounted for in the store.
+Fence deletion has its own 30-second limit.
 If deletion fails or times out, the command reports that the fence may still be in Discord.
 A post that times out can also leave a zero-width message in the channel.
 

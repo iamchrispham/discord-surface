@@ -163,3 +163,51 @@ test('rebind refuses to use a posted fence against a changed source generation',
   assert.equal(f.state.getBinding(f.parent.id).nativeId, NATIVE);
   assert.deepEqual(f.calls, ['login', 'post', 'delete', 'destroy']);
 });
+
+for (const route of ['rebind', 'handoff', 'handoff from lock']) {
+  test(`${route} records covered progress when the successor is already owned`, OPTIONS, async t => {
+    const f = setup(t, 0);
+    const original = f.state.getBinding(f.parent.id);
+    f.state.enrollThread({ threadId: f.child.id, parentChannelId: f.parent.id, guildId: 'guild', adoptionCutoff: f.child.id }, original);
+    f.histories.set(f.child.id, []);
+    f.state.markIntakeBoundary(f.parent.id, 'ready', 'fixture ready', null, null, original);
+    const before = f.state.getIntakeWatermark(f.parent.id).recovered_through_id;
+    const covered = [idAt(25), idAt(26)];
+    f.histories.set(f.parent.id, [...covered, f.fence].map(id => f.message(id, f.parent)));
+    f.state.bind({
+      channelId: '9000', guildId: original.guildId, provider: original.provider, nativeId: SUCCESSOR, workspace: f.dir
+    }, { intakeCutoff: '0' });
+    for (const id of covered) {
+      assert.equal(f.state.acceptDiscordMessage({
+        id, guildId: 'guild', channelId: f.parent.id, authorId: 'operator', content: 'covered predecessor message'
+      }, { ready: true }).accepted, true);
+      assert.ok(f.state.claimDispatch(id));
+      f.state.markSubmitted(id);
+      f.state.recordNativeReply({ provider: 'codex', messageId: id, nativeId: NATIVE, generation: 1, text: 'answer' });
+      f.state.beginReply(id);
+      f.state.markReplySent(id, `reply-${id}`);
+    }
+    assert.notEqual(before, covered.at(-1));
+    await assert.rejects(() => transitions[route](f), /native session is already owned/);
+    assert.equal(f.state.getBinding(f.parent.id).generation, 1);
+    const cursor = f.state.getIntakeWatermark(f.parent.id).recovered_through_id;
+    assert.equal(cursor, covered.at(-1));
+    const crossed = f.histories.get(f.parent.id).filter(({ id }) => BigInt(id) > BigInt(before || '0') && BigInt(id) <= BigInt(cursor));
+    assert.deepEqual(crossed.map(({ id }) => f.state.getMessage(id)?.id), covered);
+    assert.deepEqual(crossed.map(({ id }) => f.state.getMessage(id)?.nativeId), [NATIVE, NATIVE]);
+    assert.deepEqual(f.calls, ['login', 'post', 'delete', 'destroy']);
+  });
+}
+
+test('rebind cannot checkpoint past an uncovered predecessor message', OPTIONS, async t => {
+  const f = setup(t, 0);
+  const original = f.state.getBinding(f.parent.id);
+  f.state.enrollThread({ threadId: f.child.id, parentChannelId: f.parent.id, guildId: 'guild', adoptionCutoff: f.child.id }, original);
+  const missing = idAt(25);
+  f.histories.set(f.parent.id, [f.message(missing, f.parent), f.message(f.fence, f.parent)]);
+  const before = f.state.getIntakeWatermark(f.parent.id).recovered_through_id;
+  await assert.rejects(() => transitions.rebind(f), /intake to be durably drained/);
+  assert.equal(f.state.getIntakeWatermark(f.parent.id).recovered_through_id, before);
+  assert.equal(f.state.getMessage(missing), null);
+  assert.equal(f.state.getBinding(f.parent.id).generation, 1);
+});
