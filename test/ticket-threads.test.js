@@ -12,7 +12,7 @@ const { recoverThread } = require('../src/discord/thread-enrollment');
 const { recordNativeAcknowledgment } = require('../src/acknowledgment');
 const { parseArgs, threadOpen, threadArchive } = require('../src/cli');
 const { OPERATOR_MEMBERSHIP } = require('../src/cli/ticket-thread-commands');
-const { findTicketThread, findTicketThreadById, recordTicketThreadOpened } = require('../src/state/ticket-threads');
+const { findTicketThread, findTicketThreadById, recordTicketThreadOpened, TICKET_THREAD_RECEIPT_KINDS } = require('../src/state/ticket-threads');
 const { OWNER_EVIDENCE } = require('../src/state/process-owner-evidence');
 const { validateFlags } = require('../src/cli/flag-policy');
 
@@ -335,6 +335,25 @@ test('the opening session archives its thread; nothing deletes or locks it and i
   assert.equal(f.creates.length, 1);
 });
 
+test('#659 A3 a binding change during the archive request prevents an archive record', { timeout: 5000 }, async t => {
+  const f = fixture(t);
+  const opened = await threadOpen(f.args({ ticket: 'T-659' }), f.deps);
+  const thread = f.channels.get(opened.threadId);
+  const setArchived = thread.setArchived;
+  thread.setArchived = async archived => {
+    await setArchived(archived);
+    f.state.rebind({ ...f.state.getBinding('1000'), nativeId: OTHER }, { intakeCutoff: '0' });
+    return thread;
+  };
+
+  const outcome = await threadArchive(f.args({ 'thread-id': thread.id }), f.deps)
+    .then(result => ({ result }), error => ({ error: error.message }));
+  assert.equal(thread.archived, true, 'Discord accepted the archive');
+  const receipts = f.state.db.prepare('SELECT COUNT(*) AS total FROM receipts WHERE kind=?');
+  assert.equal(receipts.get(TICKET_THREAD_RECEIPT_KINDS.ARCHIVED).total, 0, 'the stale binding did not record the archive');
+  assert.match(outcome.error, /binding changed while the command waited on Discord/);
+});
+
 test('archiving refuses another binding\'s thread, a thread the session did not open, a stale caller and a missing permission', async t => {
   const f = fixture(t);
   f.makeParent('1100');
@@ -499,6 +518,104 @@ test('M4 an add whose answer is lost says the operator may be a member, and the 
   assert.equal(operatorNotices(f, lost.threadId).length, 1);
 });
 
+test('#659 A1 an explicit reopen adds a missing operator to the same archived ticket thread', async t => {
+  const f = fixture(t);
+  const args = f.args({ ticket: 'T-659' });
+  const initial = await threadOpen(args, f.deps);
+  const thread = f.channels.get(initial.threadId);
+  f.threadMembers.get(thread.id).delete('operator');
+  await threadArchive(f.args({ 'thread-id': thread.id }), f.deps);
+
+  const plain = await threadOpen(args, f.deps);
+  assert.equal(thread.archived, true, 'a plain open keeps a closed ticket archived');
+  assert.equal(plain.operatorMembership.status, OPERATOR_MEMBERSHIP.NOT_ADDED);
+
+  f.grants.manage = false;
+  const reopened = await threadOpen({ ...args, 'reopen-for-operator': true }, f.deps);
+  assert.deepEqual(reopened.operatorMembership, { status: OPERATOR_MEMBERSHIP.ADDED });
+  assert.match(plain.operatorMembership.reason, /--reopen-for-operator/);
+  assert.equal(reopened.threadId, thread.id);
+  assert.equal(f.creates.length, 1);
+  assert.equal(thread.archived, false);
+  assert.deepEqual(f.archives.map(call => call.archived), [true, false]);
+  assert.equal(f.memberAdds.length, 2);
+
+  const repeat = await threadOpen({ ...args, 'reopen-for-operator': true }, f.deps);
+  assert.equal(repeat.operatorMembership.status, OPERATOR_MEMBERSHIP.ALREADY_MEMBER);
+  assert.equal(f.memberAdds.length, 2);
+  assert.equal(parseArgs(['thread-open', '--reopen-for-operator']).args['reopen-for-operator'], true);
+});
+
+test('#659 A1 reopening leaves the thread active after a refused add', async t => {
+  const f = fixture(t);
+  const args = f.args({ ticket: 'T-659', 'reopen-for-operator': 'true' });
+  const initial = await threadOpen(args, f.deps);
+  const thread = f.channels.get(initial.threadId);
+  f.threadMembers.get(thread.id).delete('operator');
+  await threadArchive(f.args({ 'thread-id': thread.id }), f.deps);
+  f.memberApi.add = async () => { throw Object.assign(new Error('Missing Access'), { status: 403 }); };
+
+  const reopened = await threadOpen(args, f.deps);
+  assert.deepEqual(reopened.operatorMembership, { status: OPERATOR_MEMBERSHIP.NOT_ADDED, reason: 'Missing Access' });
+  assert.equal(thread.archived, false, 'an add refusal does not roll back the explicit reopen');
+});
+
+test('#659 A1 rebinding during an accepted reopen prevents the add by the old binding', { timeout: 5000 }, async t => {
+  const f = fixture(t);
+  const args = f.args({ ticket: 'T-659' });
+  const initial = await threadOpen(args, f.deps);
+  const thread = f.channels.get(initial.threadId);
+  f.threadMembers.get(thread.id).delete('operator');
+  await threadArchive(f.args({ 'thread-id': thread.id }), f.deps);
+  const setArchived = thread.setArchived;
+  thread.setArchived = async archived => {
+    await setArchived(archived);
+    f.state.rebind({ ...f.state.getBinding('1000'), nativeId: OTHER }, { intakeCutoff: '0' });
+    return thread;
+  };
+
+  await assert.rejects(threadOpen({ ...args, 'reopen-for-operator': true }, f.deps), /binding changed/);
+  assert.equal(thread.archived, false);
+  assert.deepEqual(f.memberAdds, [{ threadId: thread.id, userId: 'operator' }], 'only the original open sent an add');
+});
+
+test('#659 A1 the operator joining during a reopen does not trigger another add', async t => {
+  const f = fixture(t);
+  const args = f.args({ ticket: 'T-659' });
+  const initial = await threadOpen(args, f.deps);
+  const thread = f.channels.get(initial.threadId);
+  f.threadMembers.get(thread.id).delete('operator');
+  await threadArchive(f.args({ 'thread-id': thread.id }), f.deps);
+  const setArchived = thread.setArchived;
+  thread.setArchived = async archived => {
+    await setArchived(archived);
+    f.threadMembers.get(thread.id).add('operator');
+    return thread;
+  };
+
+  const reopened = await threadOpen({ ...args, 'reopen-for-operator': true }, f.deps);
+  assert.equal(reopened.operatorMembership.status, OPERATOR_MEMBERSHIP.ALREADY_MEMBER);
+  assert.equal(thread.archived, false);
+  assert.equal(f.memberAdds.length, 1);
+});
+
+test('#659 A2 a 5xx after an add preserves the HTTP text and reports uncertain membership', async t => {
+  const f = fixture(t);
+  const args = f.args({ ticket: 'T-659' });
+  const add = f.memberApi.add;
+  f.memberApi.add = async (threadId, userId) => {
+    await add(threadId, userId);
+    throw Object.assign(new Error('503 Service Unavailable'), { status: 503 });
+  };
+
+  const reported = await threadOpen(args, f.deps);
+  assert.equal(reported.operatorMembership.status, OPERATOR_MEMBERSHIP.NOT_ADDED);
+  assert.match(reported.operatorMembership.reason, /503 Service Unavailable.*may or may not be a member/);
+  const retry = await threadOpen(args, f.deps);
+  assert.equal(retry.operatorMembership.status, OPERATOR_MEMBERSHIP.ALREADY_MEMBER);
+  assert.equal(f.memberAdds.length, 1);
+});
+
 test('a stop, or a binding change while the membership check waits, ends the open with the thread kept and adds nobody', async t => {
   const f = fixture(t);
   const fetch = f.memberApi.fetch;
@@ -552,6 +669,13 @@ test('the runtime reference documents runnable open and archive commands, the cl
   assert.match(section, /adds the operator/);
   assert.match(section, /Send Messages in Threads/);
   for (const status of Object.values(OPERATOR_MEMBERSHIP)) assert.match(section, new RegExp(`\`${status}\``));
+});
+
+test('#659 A5 the instructions for earlier tickets include the archived case alongside them', () => {
+  const reference = fs.readFileSync(path.join(__dirname, '..', 'docs', 'runtime-reference.md'), 'utf8');
+  const section = reference.split('### One thread per ticket')[1].split('\n## ')[0];
+  const instructions = section.split('\n\n').find(paragraph => paragraph.includes('open its ticket again.'));
+  assert.match(instructions?.replace(/\s+/g, ' '), /open its ticket again\. If .* archived, .*`--reopen-for-operator`/);
 });
 
 test('the runtime reference describes startup discovery, exclusions, retry and the scan budget', () => {

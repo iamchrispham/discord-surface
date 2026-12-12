@@ -87,7 +87,7 @@ const COMMAND_FLAGS = Object.freeze({
   'watcher-consume': ['provider', 'message-id', 'native-id', 'generation', 'channel-id'],
   'decision-present': ['request-file', 'canonical-cli', 'canonical-state-root'],
   'thread-enroll': ['channel-id', 'thread-id'],
-  'thread-open': ['channel-id', 'native-id', 'generation', 'ticket'],
+  'thread-open': ['channel-id', 'native-id', 'generation', 'ticket', 'reopen-for-operator'],
   'thread-archive': ['channel-id', 'native-id', 'generation', 'thread-id'],
   post: ['native-id', 'generation', 'channel-id', 'thread-id', 'text-file', 'attachment-file', 'dedupe-key', 'request-id', 'resume', 'in-reply-to', 'page'],
   'ordinary-post': ['native-id', 'generation', 'channel-id', 'thread-id', 'text-file', 'attachment-file', 'dedupe-key', 'request-id', 'resume', 'in-reply-to', 'page'],
@@ -168,6 +168,7 @@ const BOOLEAN_FLAGS = new Set([
   'board-sole-writer',
   'ordinary',
   'from-lock',
+  'reopen-for-operator',
   'reuse',
   'page'
 ]);

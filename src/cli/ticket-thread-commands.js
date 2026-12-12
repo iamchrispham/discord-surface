@@ -25,28 +25,51 @@ const OPERATOR_MEMBERSHIP = Object.freeze({ ADDED: 'added', ALREADY_MEMBER: 'alr
 
 function notAdded(error) {
   const read = caughtReader(error);
-  const answered = typeof read('status') === 'number';
+  const status = read('status');
   const message = caughtMessage(error, read);
-  return { status: OPERATOR_MEMBERSHIP.NOT_ADDED, reason: answered ? message
-    : `No answer from Discord (${message}), so the operator may or may not be a member. Open the ticket again to check.` };
+  if (typeof status === 'number' && !(status >= 500 && status < 600)) {
+    return { status: OPERATOR_MEMBERSHIP.NOT_ADDED, reason: message };
+  }
+  const detail = typeof status === 'number' ? 'Discord returned a server error' : 'No answer from Discord';
+  return { status: OPERATOR_MEMBERSHIP.NOT_ADDED,
+    reason: `${detail} (${message}), so the operator may or may not be a member. Open the ticket again to check.` };
 }
 
-// Discord lists a thread under its channel only for its members. The notice it posts for the add is refused by intake.
-async function addOperator(client, thread, operatorId, { PermissionFlagsBits }, beforeAdd) {
+async function isOperatorMember(thread, operatorId) {
   try {
     await thread.members.fetch({ member: operatorId, force: true });
-    return { status: OPERATOR_MEMBERSHIP.ALREADY_MEMBER };
+    return true;
   } catch (error) {
     const read = caughtReader(error);
     if (read('status') !== 404 || isDeletedChannelError(error, read)) throw error;
+    return false;
   }
-  if (thread.archived === true) {
-    return { status: OPERATOR_MEMBERSHIP.NOT_ADDED, reason: 'The thread is archived, and Discord adds members only to an active thread' };
+}
+
+// Discord lists a thread under its channel only for its members. The notice it posts for the add is refused by intake.
+async function addOperator(client, thread, operatorId, { PermissionFlagsBits }, { reopenForOperator, assertCurrent }) {
+  if (await isOperatorMember(thread, operatorId)) return { status: OPERATOR_MEMBERSHIP.ALREADY_MEMBER };
+  if (thread.archived === true && !reopenForOperator) {
+    return { status: OPERATOR_MEMBERSHIP.NOT_ADDED,
+      reason: 'The thread is archived. Use thread-open with --reopen-for-operator to leave it active and add the operator.' };
   }
-  if (!thread.permissionsFor?.(client.user)?.has(PermissionFlagsBits.SendMessagesInThreads)) {
+  const permissions = thread.permissionsFor?.(client.user);
+  if (!permissions?.has(PermissionFlagsBits.SendMessagesInThreads)) {
     return { status: OPERATOR_MEMBERSHIP.NOT_ADDED, reason: 'Adding the operator to the thread requires the Send Messages in Threads permission' };
   }
-  beforeAdd();
+  if (thread.archived === true) {
+    if (thread.locked === true && !permissions.has(PermissionFlagsBits.ManageThreads)) {
+      return { status: OPERATOR_MEMBERSHIP.NOT_ADDED, reason: 'Reopening a locked ticket thread requires the Manage Threads permission' };
+    }
+    assertCurrent();
+    thread = await thread.setArchived(false, 'Reopen ticket for operator membership');
+    assertCurrent();
+    if (thread?.archived !== false) {
+      return { status: OPERATOR_MEMBERSHIP.NOT_ADDED, reason: 'Discord did not confirm the thread reopened. Open the ticket again to check.' };
+    }
+    if (await isOperatorMember(thread, operatorId)) return { status: OPERATOR_MEMBERSHIP.ALREADY_MEMBER };
+  }
+  assertCurrent();
   await thread.members.add(operatorId);
   return { status: OPERATOR_MEMBERSHIP.ADDED };
 }
@@ -152,8 +175,15 @@ async function threadOpen(args, dependencies = {}) {
     }
     let operatorMembership;
     try {
-      operatorMembership = await waitForRecoveryOperation(() => addOperator(client, opened.thread, config.operatorId, discord,
-        () => assertStillBound(state, binding)), controller.signal, deadline);
+      const reopenForOperator = args['reopen-for-operator'] === true || args['reopen-for-operator'] === 'true';
+      operatorMembership = await waitForRecoveryOperation(() => addOperator(client, opened.thread, config.operatorId, discord, {
+        reopenForOperator,
+        assertCurrent: () => {
+          controller.signal.throwIfAborted();
+          if (Date.now() >= deadline) throw new Error('Ticket thread open deadline exceeded before updating the thread');
+          assertStillBound(state, binding);
+        }
+      }), controller.signal, deadline);
     } catch (error) {
       if (controller.signal.aborted) throw error;
       assertStillBound(state, binding);
