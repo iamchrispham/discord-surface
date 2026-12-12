@@ -318,6 +318,7 @@ const LOGGED_CATCHES = {
     'interaction handling failed': HANDS_OFF,
     'Discord interaction rejection callback failed': 'the rejection reply is ephemeral and holds no custody',
     'Discord disconnect readiness update failed': 'the reconnect that follows marks every binding recovering itself',
+    'Could not read pending decision notices for deleted thread': 'the deletion is recorded and the next eligible reconciliation reads the owed notices',
     'Deferred ordinary handoff recovery failed': 'the pending handoff poll requeues its channels from the database',
     'Claude endpoint recovery failed': HANDS_OFF,
     'thread enrollment for': 'no enrollment was written, and its held messages wait for the next message in the thread, whose attempt starts at the earliest'
