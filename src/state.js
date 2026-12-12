@@ -325,7 +325,7 @@ const messageIntakeHandlers = createMessageIntakeHandlers({
 });
 
 const messageDispatchHandlers = createMessageDispatchHandlers({ BindingError, StaleGenerationError, AuthorizationError, MESSAGE_STATES, READINESS, NATIVE_ACK_RECEIPT, DISPATCH_CLAIM_RECEIPT, LISTENER_REFUSAL_PREFIX, parseJson, safeDetail, now, legacyAgentRequestRoute,
-  recordAnswerHandOff: (state, interactionId, delivered) => decisionHandlers.recordAnswerHandOff(state, interactionId, delivered) });
+  recordAnswerHandOff: decisionHandlers.recordAnswerHandOff });
 
 const transportReceiptHandlers = createTransportReceiptHandlers({
   assertText, BindingError, MESSAGE_STATES, INTERACTION_TRANSPORT, READINESS, bindingMatchesExpected,
@@ -1193,7 +1193,9 @@ class SurfaceState {
 
   markDispatchFailed(messageId, error) { return messageDispatchHandlers.markDispatchFailed.apply(this, arguments); }
 
-  settleDecisionAnswer(messageId) { return messageDispatchHandlers.settleAnswerFromState.apply(this, arguments); }
+  settleDecisionAnswerInTransaction(message, reached) { return messageDispatchHandlers.settleAnswerHandOffInTransaction.call(this, message, reached); }
+
+  decisionRecoveryWork(channelIds) { return messageDispatchHandlers.decisionRecoveryWork.call(this, channelIds); }
 
   countListenerRefusals(messageId, status) { return messageDispatchHandlers.countListenerRefusals.apply(this, arguments); }
 

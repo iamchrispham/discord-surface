@@ -339,7 +339,8 @@ export interface DecisionHandlers {
   recordProjectionOutcome(state: DecisionStateStore, interactionId: string, outcome: DecisionTransportOutcome, reason?: string | null): DecisionTransitionResult;
   queueNativeReturn(state: DecisionStateStore, interactionId: string): DecisionTransitionResult;
   recordNativeReturnOutcome(state: DecisionStateStore, interactionId: string, outcome: DecisionNativeOutcome): DecisionTransitionResult;
-  recordAnswerHandOff(state: DecisionStateStore, interactionId: string, delivered: boolean): void;
+  recordAnswerHandOff(state: DecisionStateStore, interactionId: string, delivered: boolean,
+    options?: { click?: DecisionClick; reportUnreadable?: boolean }): void;
   pendingWork(state: DecisionStateStore): DecisionClick[];
 }
 

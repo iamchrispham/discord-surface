@@ -1,16 +1,21 @@
+const { deletedBeforeDecisionHandOff } = require('./decision-failure-notice');
+
 function createMessageDispatchHandlers({
   BindingError, StaleGenerationError, AuthorizationError, MESSAGE_STATES, READINESS,
   NATIVE_ACK_RECEIPT, DISPATCH_CLAIM_RECEIPT, LISTENER_REFUSAL_PREFIX, parseJson, safeDetail, now, legacyAgentRequestRoute,
   recordAnswerHandOff
 }) {
-  // A reply state means the session took the answer. reply_failed does not: a deleted thread writes it for an answer never handed over.
-  const HANDED_OVER = [MESSAGE_STATES.SUBMITTED, MESSAGE_STATES.REPLY_READY, MESSAGE_STATES.REPLYING, MESSAGE_STATES.REPLIED];
+  const HANDED_OVER = [MESSAGE_STATES.SUBMITTED, MESSAGE_STATES.REPLY_READY, MESSAGE_STATES.REPLYING,
+    MESSAGE_STATES.REPLIED, MESSAGE_STATES.REPLY_UNKNOWN];
 
-  // Every pass hands a button answer to the session through these transitions, so its click settles here, in the same transaction.
-  function settleAnswerHandOff(state, message, reached) {
+  function settleAnswerHandOff(state, message, reached, options) {
     if (!message?.decisionResult) return;
-    if (HANDED_OVER.includes(reached)) recordAnswerHandOff(state, message.id, true);
-    else if (reached === MESSAGE_STATES.DISPATCH_FAILED) recordAnswerHandOff(state, message.id, false);
+    if (HANDED_OVER.includes(reached)) recordAnswerHandOff(state, message.id, true, options);
+    else if (reached === MESSAGE_STATES.DISPATCH_FAILED || reached === MESSAGE_STATES.REJECTED) {
+      recordAnswerHandOff(state, message.id, false, options);
+    } else if (reached === MESSAGE_STATES.REPLY_FAILED) {
+      recordAnswerHandOff(state, message.id, !deletedBeforeDecisionHandOff(state, message, MESSAGE_STATES), options);
+    }
   }
 
   return {
@@ -106,6 +111,7 @@ function createMessageDispatchHandlers({
           this.db.prepare('UPDATE messages SET state=?, error=NULL, updated_at=? WHERE discord_id=? AND state=?')
             .run(MESSAGE_STATES.SUBMITTED, now(), messageId, MESSAGE_STATES.ACCEPTED);
           this.receipt(messageId, 'dispatch-already-acknowledged', { generation: message.generation });
+          settleAnswerHandOff(this, message, MESSAGE_STATES.SUBMITTED);
           return { claimed: false, message: this.getMessage(messageId), reason: 'native-already-acknowledged' };
         }
         if (this.hasCourierForwardClaim(messageId)) {
@@ -139,14 +145,14 @@ function createMessageDispatchHandlers({
       const serializedCursor = cursor === null || cursor === undefined ? null : safeDetail(cursor);
       const submittedMarker = marker === undefined ? null : marker;
       if (message.state === MESSAGE_STATES.SUBMITTED) {
-        settleAnswerHandOff(this, message, MESSAGE_STATES.SUBMITTED);
+        settleAnswerHandOff(this, message, MESSAGE_STATES.SUBMITTED, { reportUnreadable: false });
         if (serializedCursor === null && submittedMarker === null) return message;
         this.db.prepare('UPDATE messages SET observer_cursor=COALESCE(observer_cursor, ?), observer_marker=COALESCE(observer_marker, ?), updated_at=? WHERE discord_id=? AND state=?')
           .run(serializedCursor, submittedMarker, now(), messageId, MESSAGE_STATES.SUBMITTED);
         return this.getMessage(messageId);
       }
       if (message.state !== MESSAGE_STATES.DISPATCHING) {
-        settleAnswerHandOff(this, message, message.state);
+        settleAnswerHandOff(this, message, message.state, { reportUnreadable: false });
         return message;
       }
       this.db.prepare('UPDATE messages SET state=?, observer_cursor=?, observer_marker=?, error=NULL, updated_at=? WHERE discord_id=? AND state=?')
@@ -195,11 +201,24 @@ function createMessageDispatchHandlers({
     return this.transition(messageId, MESSAGE_STATES.DISPATCHING, MESSAGE_STATES.DISPATCH_FAILED, 'dispatch-failed', error);
   },
 
-  // The same rule read from the answer's current state, for a hand-off that ended outside these transitions.
-  settleAnswerFromState(messageId) {
+  settleAnswerHandOffInTransaction(message, reached) {
+    settleAnswerHandOff(this, message, reached);
+  },
+
+  decisionRecoveryWork(channelIds) {
+    // Hold the write lock while applying answer evidence against the shared journal snapshot.
     return this.transaction(() => {
-      const message = this.getMessage(messageId);
-      settleAnswerHandOff(this, message, message?.state);
+      const unreadable = [];
+      return this.listDecisionPendingWork().filter(click => {
+        if (channelIds && !channelIds.has(click.channelId) && !channelIds.has(click.binding.channelId)) return false;
+        if (!click.nativeReturn) return true;
+        const binding = this.getBinding(click.binding.channelId);
+        if (!binding?.active || binding.readiness !== READINESS.READY) return true;
+        const [message] = this.readMessages([click.interactionId], unreadable);
+        if (!message?.decisionResult || message.state === MESSAGE_STATES.ACCEPTED) return true;
+        settleAnswerHandOff(this, message, message.state, { click, reportUnreadable: false });
+        return !click.projectionOutcome;
+      });
     });
   },
 
@@ -219,7 +238,7 @@ function createMessageDispatchHandlers({
       const message = this.getMessage(messageId);
       if (!message) throw new BindingError('message is unknown');
       if (message.state !== expected) {
-        settleAnswerHandOff(this, message, message.state);
+        settleAnswerHandOff(this, message, message.state, { reportUnreadable: false });
         return message;
       }
       let transitionNext = next;

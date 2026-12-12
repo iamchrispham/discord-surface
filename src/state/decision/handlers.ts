@@ -9,6 +9,7 @@ import {
   type DecisionBinding,
   type DecisionCanonicalResult,
   type DecisionCanonicalRoute,
+  type DecisionClick,
   type DecisionClickAdmission,
   type DecisionClickInput,
   type DecisionHandlers,
@@ -151,18 +152,27 @@ function admitClickInTransaction(
   return { accepted: true, click: mutableClickOutput(clickFor(state, input.interactionId) as MutableClick) };
 }
 
-function recordNativeReturnOutcomeInTransaction(state: DecisionStateStore, id: string, nextOutcome: DecisionNativeOutcome): DecisionTransitionResult {
-  const click = clickFor(state, id);
-  if (!click) return { accepted: false, reason: DECISION_REASONS.UNKNOWN_INTERACTION, click: null };
-  if (!click.nativeReturn) return { accepted: false, reason: DECISION_REASONS.NATIVE_RETURN_NOT_QUEUED, click: mutableClickOutput(click) };
+function writeNativeReturnOutcome(
+  state: DecisionStateStore, click: DecisionClick, nextOutcome: DecisionNativeOutcome, fromAnswer = false
+): Omit<DecisionTransitionResult, 'click'> {
+  if (!click.nativeReturn) return { accepted: false, reason: DECISION_REASONS.NATIVE_RETURN_NOT_QUEUED };
   if (click.nativeReturn.outcome) {
-    if (click.nativeReturn.outcome === nextOutcome) return { accepted: false, duplicate: true, reason: DECISION_REASONS.NATIVE_OUTCOME_RECORDED, click: mutableClickOutput(click) };
+    if (click.nativeReturn.outcome === nextOutcome) return { accepted: false, duplicate: true, reason: DECISION_REASONS.NATIVE_OUTCOME_RECORDED };
     const completesInFlight = click.nativeReturn.outcome === DECISION_NATIVE_OUTCOMES.IN_FLIGHT &&
       nextOutcome === DECISION_NATIVE_OUTCOMES.SUBMITTED;
-    if (!completesInFlight) return { accepted: false, reason: DECISION_REASONS.NATIVE_OUTCOME_CONFLICT, click: mutableClickOutput(click) };
+    const settlesLegacyOutcome = fromAnswer && (
+      (click.nativeReturn.outcome === DECISION_NATIVE_OUTCOMES.NOT_SUBMITTED &&
+        (nextOutcome === DECISION_NATIVE_OUTCOMES.SUBMITTED || nextOutcome === DECISION_NATIVE_OUTCOMES.REJECTED)) ||
+      (click.nativeReturn.outcome === DECISION_NATIVE_OUTCOMES.IN_FLIGHT && nextOutcome === DECISION_NATIVE_OUTCOMES.REJECTED)
+    );
+    if (!completesInFlight && !settlesLegacyOutcome) return { accepted: false, reason: DECISION_REASONS.NATIVE_OUTCOME_CONFLICT };
   }
-  append(state, DECISION_RECEIPT_KINDS.NATIVE_OUTCOME, { interactionId: id, outcome: nextOutcome });
-  return { accepted: true, click: mutableClickOutput(clickFor(state, id) as MutableClick) };
+  append(state, DECISION_RECEIPT_KINDS.NATIVE_OUTCOME, { interactionId: click.interactionId, outcome: nextOutcome });
+  return { accepted: true };
+}
+
+function reportUnreadableClick(interactionId: string): void {
+  process.stderr.write(`discord-surface: could not read decision click ${JSON.stringify(interactionId)} while recording its answer hand-off\n`);
 }
 
 function queueNativeReturnInTransaction(state: DecisionStateStore, interactionId: string): DecisionTransitionResult {
@@ -190,25 +200,7 @@ function queueNativeReturnInTransaction(state: DecisionStateStore, interactionId
       click: mutableClickOutput(click)
     };
   }
-  const interaction = state.acceptDecisionInteraction({
-    interactionId: click.interactionId,
-    presentationId: click.presentationId,
-    selectedKey: click.selectedKey,
-    actorId: click.actorId,
-    guildId: click.guildId,
-    channelId: click.channelId,
-    questionMessageId: click.messageId,
-    binding: click.binding,
-    qid: canonical.qid,
-    questionGeneration: canonical.questionGeneration,
-    target: canonical.target,
-    canonicalSource: canonical.source,
-    canonicalReference: canonical.reference,
-    answer: canonical.answer
-  }, { inTransaction: true });
-  if (!interaction.accepted && !interaction.duplicate) {
-    throw new DecisionError(`materialized winner native interaction admission failed: ${interaction.reason || 'unknown'}`);
-  }
+  // Admission can end an answer immediately if its thread was deleted.
   append(state, DECISION_RECEIPT_KINDS.NATIVE_RETURN, {
     interactionId,
     presentationId: click.presentationId,
@@ -229,6 +221,25 @@ function queueNativeReturnInTransaction(state: DecisionStateStore, interactionId
     repoKey: click.binding.repoKey,
     canonicalReference: canonical.reference
   });
+  const interaction = state.acceptDecisionInteraction({
+    interactionId: click.interactionId,
+    presentationId: click.presentationId,
+    selectedKey: click.selectedKey,
+    actorId: click.actorId,
+    guildId: click.guildId,
+    channelId: click.channelId,
+    questionMessageId: click.messageId,
+    binding: click.binding,
+    qid: canonical.qid,
+    questionGeneration: canonical.questionGeneration,
+    target: canonical.target,
+    canonicalSource: canonical.source,
+    canonicalReference: canonical.reference,
+    answer: canonical.answer
+  }, { inTransaction: true });
+  if (!interaction.accepted && !interaction.duplicate) {
+    throw new DecisionError(`materialized winner native interaction admission failed: ${interaction.reason || 'unknown'}`);
+  }
   return { accepted: true, click: mutableClickOutput(clickFor(state, interactionId) as MutableClick) };
 }
 
@@ -470,17 +481,29 @@ export function createDecisionHandlers(): DecisionHandlers {
     recordNativeReturnOutcome(state, interactionId, rawOutcome) {
       const id = text(interactionId, 'interactionId', 256);
       const nextOutcome = nativeOutcome(rawOutcome);
-      return state.transaction(() => recordNativeReturnOutcomeInTransaction(state, id, nextOutcome));
+      return state.transaction(() => {
+        const click = clickFor(state, id);
+        if (!click) return { accepted: false, reason: DECISION_REASONS.UNKNOWN_INTERACTION, click: null };
+        const result = writeNativeReturnOutcome(state, click, nextOutcome);
+        const recorded = result.accepted ? clickFor(state, id) : click;
+        return { ...result, click: recorded && mutableClickOutput(recorded) };
+      });
     },
 
-    // Runs inside the message transition that ends an answer's hand-off, whichever pass made it. An unreadable journal leaves the click.
-    recordAnswerHandOff(state, interactionId, delivered) {
+    recordAnswerHandOff(state, interactionId, delivered, { click, reportUnreadable = true } = {}) {
+      let current: DecisionClick | null;
       try {
-        recordNativeReturnOutcomeInTransaction(state, text(interactionId, 'interactionId', 256),
-          delivered ? DECISION_NATIVE_OUTCOMES.SUBMITTED : DECISION_NATIVE_OUTCOMES.REJECTED);
+        current = click ?? clickFor(state, interactionId);
       } catch (error) {
         if (!(error instanceof DecisionError)) throw error;
+        current = null;
       }
+      if (!current?.nativeReturn) {
+        if (reportUnreadable) reportUnreadableClick(interactionId);
+        return;
+      }
+      writeNativeReturnOutcome(state, current,
+        delivered ? DECISION_NATIVE_OUTCOMES.SUBMITTED : DECISION_NATIVE_OUTCOMES.REJECTED, true);
     },
 
     pendingWork(state) {

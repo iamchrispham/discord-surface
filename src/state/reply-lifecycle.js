@@ -81,6 +81,7 @@ function createReplyLifecycleHandlers({ assertProvider, assertText, assertUuid, 
           this.db.prepare('DELETE FROM reply_parts WHERE discord_id=?').run(messageId);
           this.receipt(messageId, message.state === MESSAGE_STATES.DISPATCHING ? 'native-reply-before-submit' : 'native-reply', { generation, parts: 0 });
           this.receipt(messageId, REPLY_COMPLETED_WITHOUT_POST, { generation });
+          this.settleDecisionAnswerInTransaction(message, MESSAGE_STATES.REPLIED);
           return { duplicate: false, message: this.getMessage(messageId) };
         }
         this.db.prepare('UPDATE messages SET state=?, reply_text=?, reply_nonce=?, reply_next_part=0, updated_at=? WHERE discord_id=? AND state=?')
@@ -89,6 +90,7 @@ function createReplyLifecycleHandlers({ assertProvider, assertText, assertUuid, 
         const insert = this.db.prepare('INSERT INTO reply_parts(discord_id, part_index, content, nonce, state, file_manifest, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?)');
         parts.forEach((part, index) => insert.run(messageId, index, part, discordNonce(messageId, index), 'pending', index === 0 && fileManifest !== null ? safeDetail(fileManifest) : null, timestamp));
         this.receipt(messageId, message.state === MESSAGE_STATES.DISPATCHING ? 'native-reply-before-submit' : 'native-reply', { generation, parts: parts.length });
+        this.settleDecisionAnswerInTransaction(message, MESSAGE_STATES.REPLY_READY);
         return { duplicate: false, message: this.getMessage(messageId) };
       });
     } catch (error) {
@@ -197,6 +199,7 @@ function createReplyLifecycleHandlers({ assertProvider, assertText, assertUuid, 
       if (partIndex !== null) this.db.prepare('UPDATE reply_parts SET state=?, error=?, updated_at=? WHERE discord_id=? AND part_index=?').run(unknown ? 'unknown' : 'failed', text, now(), messageId, partIndex);
       this.db.prepare('UPDATE messages SET state=?, error=?, updated_at=? WHERE discord_id=?').run(next, text, now(), messageId);
       this.receipt(messageId, unknown ? 'reply-unknown' : 'reply-failed', { partIndex, error: text.slice(0, 200) });
+      this.settleDecisionAnswerInTransaction(message, next);
       return this.getMessage(messageId);
     });
   },
@@ -213,6 +216,8 @@ function createReplyLifecycleHandlers({ assertProvider, assertText, assertUuid, 
       this.db.prepare("UPDATE reply_parts SET state='failed', error=?, updated_at=? WHERE discord_id=? AND state<>'sent'").run(text, now(), row.discord_id);
       this.db.prepare('UPDATE messages SET state=?, error=?, updated_at=? WHERE discord_id=?').run(MESSAGE_STATES.REPLY_FAILED, text, now(), row.discord_id);
       this.receipt(row.discord_id, THREAD_RECEIPT_KINDS.DELETED_OUTCOME, { threadId, parentChannelId, previousState: row.state });
+      const [message] = this.readMessages([row.discord_id]);
+      this.settleDecisionAnswerInTransaction(message, MESSAGE_STATES.REPLY_FAILED);
     }
     const pendingReactions = this.db.prepare(`SELECT DISTINCT received.discord_id FROM receipts AS received
       JOIN messages ON messages.discord_id=received.discord_id
@@ -250,15 +255,17 @@ function createReplyLifecycleHandlers({ assertProvider, assertText, assertUuid, 
         .run(replyMessageId, now(), messageId, partIndex);
       fileSent = Boolean(part.file_manifest);
       const remaining = this.db.prepare("SELECT COUNT(*) AS count FROM reply_parts WHERE discord_id=? AND state<>'sent'").get(messageId).count;
-      if (Number(remaining) === 0) {
+      const reached = Number(remaining) === 0 ? MESSAGE_STATES.REPLIED : MESSAGE_STATES.REPLY_UNKNOWN;
+      if (reached === MESSAGE_STATES.REPLIED) {
         this.db.prepare('UPDATE messages SET state=?, reply_message_id=?, error=NULL, updated_at=? WHERE discord_id=?')
-          .run(MESSAGE_STATES.REPLIED, replyMessageId, now(), messageId);
+          .run(reached, replyMessageId, now(), messageId);
         this.receipt(messageId, 'reply-reconciled-sent', { partIndex, replyMessageId });
       } else {
         this.db.prepare('UPDATE messages SET state=?, error=NULL, updated_at=? WHERE discord_id=?')
-          .run(MESSAGE_STATES.REPLY_UNKNOWN, now(), messageId);
+          .run(reached, now(), messageId);
         this.receipt(messageId, 'reply-part-reconciled-sent', { partIndex, replyMessageId });
       }
+      this.settleDecisionAnswerInTransaction(message, reached);
       return this.getMessage(messageId);
     });
     if (fileSent) this.releaseSentFilePreparations?.();
