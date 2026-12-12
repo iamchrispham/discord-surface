@@ -2,6 +2,7 @@
 
 const { caughtError, isRetryableFetchBoundary } = require('./recovery-fetch');
 const { HANDOFF_NOT_RUN } = require('./recovery-handoff');
+const { needsFencedThreadDiscovery } = require('./startup-thread-enrollment');
 
 function createTransportRecoveryHandlers({ READINESS, THREAD_STATES, RECOVERY_POLICIES, recoveryKind, createTransportRecoveryWaiter, RECOVERY_WAITER_DEADLINE_GRACE_MS }) {
   return {
@@ -34,7 +35,8 @@ function createTransportRecoveryHandlers({ READINESS, THREAD_STATES, RECOVERY_PO
       callerScope = new Set([
         ...this.state.listBindings()
           .filter(binding => binding.active && (binding.readiness !== READINESS.READY ||
-            this.state.getIntakeWatermark(binding.channelId)?.state !== READINESS.READY))
+            this.state.getIntakeWatermark(binding.channelId)?.state !== READINESS.READY ||
+            needsFencedThreadDiscovery(this, binding)))
           .map(binding => binding.channelId),
         ...this.state.listThreadEnrollments()
           .filter(enrollment => enrollment.active && enrollment.state !== THREAD_STATES.READY)

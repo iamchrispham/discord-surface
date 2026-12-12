@@ -341,8 +341,8 @@ const LOGGED_CATCHES = {
     'Discord accepted custody recovery retry failed': HANDS_OFF
   },
   'src/discord/startup-thread-enrollment.js': {
-    'startup thread enrollment for': 'an unwritten enrollment leaves its messages in Discord for the next startup scan or live enrollment',
-    'startup thread scan for': 'the failed listing holds no custody, and the next startup scans again'
+    'startup thread enrollment for': 'Discord retains the messages while transport recovery retries fenced discovery',
+    'startup thread scan for': 'a failed listing is retried by fenced transport recovery or the next startup scan'
   }
 };
 

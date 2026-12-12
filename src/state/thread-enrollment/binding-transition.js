@@ -14,7 +14,7 @@ function threadBindingTransition(db, binding) {
   const previous = db.prepare(`SELECT json_extract(detail, '$.markerId') AS markerId
     FROM receipts WHERE kind=? AND json_extract(detail, '$.channelId')=?
       AND CAST(json_extract(detail, '$.generation') AS INTEGER)<?
-    ORDER BY id DESC LIMIT 1`).get(THREAD_RECEIPT_KINDS.AUTO_ENROLLMENT_MARKER, binding.channelId, binding.generation);
+    ORDER BY id ASC LIMIT 1`).get(THREAD_RECEIPT_KINDS.AUTO_ENROLLMENT_MARKER, binding.channelId, binding.generation);
   return { ...transition, previousMarkerId: previous?.markerId ?? null };
 }
 

@@ -3,6 +3,7 @@ const { createLiveAttachmentRecoveryHandlers } = require('./discord/live-attachm
 const { createPendingReconciliationHandlers } = require('./discord/pending-reconciliation');
 const { createTransportRecoveryWaiter } = require('./discord/transport-recovery-waiter');
 const { createTransportRecoveryHandlers } = require('./discord/transport-recovery');
+const { discoverFencedThreads, needsFencedThreadDiscovery } = require('./discord/startup-thread-enrollment');
 const path = require('node:path');
 const {
   AGENT_ATTACHMENT_RECOVERY_KINDS,
@@ -283,6 +284,8 @@ class DiscordGateway {
     this.inFlight = new Set();
     this.autoEnrollments = new Map();
     this.autoEnrollmentRetries = new Map();
+    this.discoveredThreadGenerations = new Map();
+    this.threadDiscoveryWakes = new Set();
     this.autoEnrollmentSince = discordIdAt(Date.now());
     this.stopping = false;
     this.state.setThreadBoundaryObserver?.((previous, updated) => this.noteThreadBoundaryTransition(previous, updated));
@@ -446,6 +449,10 @@ class DiscordGateway {
       if (this.stopping) return;
       let handoffRecovery = null;
       let route = this.state.getMessageRoute(message?.channelId);
+      if (!heldBinding) {
+        const authorityId = message?.channel?.parentId || message?.channelId;
+        this.wakeThreadDiscovery(route?.binding ?? (typeof authorityId === 'string' && this.state.getBinding(authorityId)));
+      }
       if (!heldBinding && !route && this.autoEnrollThread(message?.channel, message)) return;
       const authorityId = route?.binding.channelId || message?.channelId;
       if (typeof authorityId === 'string') {
@@ -532,7 +539,10 @@ class DiscordGateway {
       return this.beginReconnectRecovery(`shard-ready${shardId === undefined ? '' : ` (${shardId})`}`);
     }, log);
     this.boundThreadCreate = guardListener('Discord thread create', (thread, newlyCreated) => {
-      if (newlyCreated === true) this.autoEnrollThread(thread);
+      if (newlyCreated === true) {
+        if (typeof thread?.parentId === 'string') this.wakeThreadDiscovery(this.state.getBinding(thread.parentId));
+        this.autoEnrollThread(thread);
+      }
     }, log);
     this.retryStaleEnrollment = guardListener('Discord thread enrollment retry',
       ({ thread, binding }) => {
@@ -884,6 +894,21 @@ class DiscordGateway {
     for (const retry of this.autoEnrollmentRetries.values()) this.retryStaleEnrollment(retry);
   }
 
+  wakeThreadDiscovery(binding) {
+    if (!this.transportReady || !needsFencedThreadDiscovery(this, binding) ||
+        this.threadDiscoveryWakes.has(binding.channelId)) return;
+    const { channelId } = binding;
+    const rerun = () => this.catchUpLiveIntake({ channelId }, { includeEnrolledThreads: true });
+    this.threadDiscoveryWakes.add(channelId);
+    const work = rerun()
+      .catch(error => this.recoveryHandoff.retry(`thread discovery ${channelId}`, rerun, error))
+      .finally(() => {
+        this.threadDiscoveryWakes.delete(channelId);
+        this.inFlight.delete(work);
+      });
+    this.inFlight.add(work);
+  }
+
   // Called once a recovery pass settles, outside its deadline, so a binding that turned ready while the Gateway runs
   // keeps its marker through a later stop.
   recordReadyBindingMarkers() {
@@ -898,13 +923,18 @@ class DiscordGateway {
     return this.state.retireDeletedThread(threadId);
   }
 
-  async catchUpLiveIntake(message) {
+  async catchUpLiveIntake(message, { includeEnrolledThreads = false } = {}) {
     const route = this.state.getMessageRoute(message?.channelId);
     if (!route?.binding.active) return HANDOFF_NOT_RUN;
     const channelIds = [...new Set([route.binding.channelId, message.channelId])];
     const recovery = await this.recoverTransport('live intake catch-up', this.lifecycleEpoch, channelIds);
     if (recovery.state === 'stopped') return HANDOFF_NOT_RUN;
     if (recovery.ready || this.ready) {
+      if (includeEnrolledThreads) {
+        for (const enrollment of this.state.listThreadEnrollments(route.binding.channelId)) {
+          if (enrollment.active) channelIds.push(enrollment.threadId);
+        }
+      }
       await this.reconcilePending(undefined, { readyOnly: true, channelIds });
     }
     // Transport recovery reports a failed pass as a result, so rethrow it, once the routes it recovered are dispatched,
@@ -1799,6 +1829,8 @@ class DiscordGateway {
         if (!recorded?.concurrentReady) failure ||= { ready: false, state: 'gap' };
       }
     }
+    const discoveryBindings = this.state.listBindings().filter(binding => !selectedChannels || selectedChannels.has(binding.channelId));
+    const discoveryError = await discoverFencedThreads(this, discoveryBindings, lifecycleEpoch, signal, deadline, waitForRecoveryOperation);
     for (const enrollment of this.state.listThreadEnrollments()) {
       if (!enrollment.active || (selectedChannels && !selectedChannels.has(enrollment.parentChannelId) && !selectedChannels.has(enrollment.threadId))) continue;
       const recovered = await recoverThread(this, enrollment, signal, lifecycleEpoch, waitForRecoveryOperation, false, deadline);
@@ -1813,7 +1845,8 @@ class DiscordGateway {
         }
       }
     }
-    return failure || { ready: true, state: 'ready' };
+    const result = failure || { ready: true, state: 'ready' };
+    return discoveryError ? { ...result, error: discoveryError } : result;
   }
 
   recoverTransport(reason, ...args) { return transportRecovery.recoverTransport.apply(this, arguments); }

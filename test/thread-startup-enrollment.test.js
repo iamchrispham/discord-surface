@@ -58,6 +58,86 @@ async function drainStartup(f) {
   await f.gateway.consumer.waitForReceipts();
 }
 
+function rebindForDiscovery(f, fence, nativeId = SUCCESSOR) {
+  const binding = f.state.getBinding(f.parent.id);
+  f.state.rebind({ ...binding, nativeId }, { intakeCutoff: fence });
+}
+
+test('a missed generation wake is recovered on a parent event', OPTIONS, async t => {
+  const f = startup(t);
+  stubListing(f, async () => listing());
+  await f.start();
+  rebindForDiscovery(f, '2020');
+  f.histories.set(f.child.id, [f.message('2021')]);
+  const read = Promise.withResolvers();
+  stubListing(f, async () => { read.resolve(); return listing(f.child); });
+  f.gateway.boundMessage({ ...f.message('2020', f.parent), author: { id: 'bot', bot: true } });
+  await read.promise;
+  await Promise.all([...f.gateway.inFlight]);
+  await f.gateway.consumer.waitForNativeWork();
+  assert.deepEqual(f.dispatched.map(message => message.id), ['2021']);
+});
+
+test('reconnect recovers after a failed generation listing without a thread event', OPTIONS, async t => {
+  const f = startup(t);
+  stubListing(f, async () => listing());
+  await f.start();
+  rebindForDiscovery(f, '2020');
+  f.histories.set(f.child.id, [f.message('2021')]);
+  stubListing(f, async () => { throw new Error('fixture listing unavailable'); });
+  const failed = await f.gateway.recoverTransport('fixture passive wake');
+  assert.match(failed.error?.message, /fixture listing unavailable/);
+  assert.equal(f.state.getMessage('2021'), null);
+  let requests = 0;
+  stubListing(f, async () => { requests++; return listing(f.child); });
+  await f.gateway.beginReconnectRecovery('fixture reconnect');
+  await f.gateway.recoverTransport('another pass');
+  await drainStartup(f);
+  assert.equal(requests, 1);
+  assert.deepEqual(f.dispatched.map(message => message.id), ['2021']);
+});
+
+for (const change of ['successor', 'unbind', 'stop']) {
+  test(`a generation listing cannot commit stale enrollments after ${change}`, OPTIONS, async t => {
+    const f = startup(t);
+    stubListing(f, async () => listing());
+    await f.start();
+    rebindForDiscovery(f, '2020');
+    f.histories.set(f.child.id, [f.message('2021'), f.message('2024')]);
+    const entered = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    t.after(resume.resolve);
+    let calls = 0;
+    stubListing(f, async ({ signal }) => {
+      if (++calls === 1) {
+        entered.resolve(signal);
+        await resume.promise;
+      }
+      return listing(f.child);
+    });
+    const prior = f.gateway.recoverTransport('previous generation');
+    const signal = await entered.promise;
+    if (change === 'stop') {
+      await f.gateway.stop();
+      assert.equal(signal.aborted, true);
+      resume.resolve();
+      assert.equal((await prior).state, 'stopped');
+    } else {
+      if (change === 'unbind') f.state.unbind(f.parent.id);
+      else rebindForDiscovery(f, '2022', NATIVE);
+      resume.resolve();
+      await prior;
+    }
+    assert.equal(f.state.getThreadEnrollment(f.child.id), null);
+    assert.equal(f.state.getMessage('2021'), null);
+    if (change !== 'successor') return;
+    await f.gateway.beginReconnectRecovery('successor generation');
+    await drainStartup(f);
+    assert.equal(f.state.getMessage('2024')?.generation, 3);
+    assert.deepEqual(f.dispatched.map(message => message.id), ['2024']);
+  });
+}
+
 test('startup takes in and answers both offline messages on the parent session in the discovered thread', OPTIONS, async t => {
   const f = startup(t);
   stubListing(f, async () => listing(f.child));
@@ -249,8 +329,9 @@ test('a listing pending across a rebind cannot assign old history to the success
   const f = startup(t);
   const entered = Promise.withResolvers();
   const result = Promise.withResolvers();
-  stubListing(f, () => { entered.resolve(); return result.promise; });
-  f.histories.set(f.child.id, [f.message('2001')]);
+  let listings = 0;
+  stubListing(f, () => { listings++; entered.resolve(); return result.promise; });
+  f.histories.set(f.child.id, [f.message('2001'), f.message('2101')]);
   const start = f.start();
   await Promise.race([entered.promise, start.then(() => assert.fail('startup never requested the listing'))]);
   try {
@@ -260,9 +341,10 @@ test('a listing pending across a rebind cannot assign old history to the success
     result.resolve(listing(f.child));
   }
   await start;
-  assert.equal(f.state.getThreadEnrollment(f.child.id), null);
+  assert.equal(listings, 2);
+  assert.equal(f.state.getThreadEnrollment(f.child.id)?.adoptedThroughId, '2100');
   assert.equal(f.state.getMessage('2001'), null);
-  assert.equal(f.state.getBinding(f.parent.id)?.nativeId, SUCCESSOR);
+  assert.equal(f.state.getMessage('2101')?.nativeId, SUCCESSOR);
 });
 
 test('a superseded startup epoch cannot enroll from the completed listing', OPTIONS, async t => {
