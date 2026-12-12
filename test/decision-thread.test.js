@@ -71,8 +71,8 @@ function present(f, extra = {}) {
 }
 
 // `answers` lists, per message, what the session's dispatch returns before it takes the message, or a function that returns it.
-function gateway(f, { ready = true, answers = {}, editsWaitFor = null } = {}) {
-  const g = { edits: [], callbacks: [], dispatches: [], fetched: [], lines: [] };
+function gateway(f, { ready = true, answers = {}, editsWaitFor = null, beforeChannelFetch = null } = {}) {
+  const g = { edits: [], callbacks: [], dispatches: [], fetched: [], lines: [], notices: [] };
   const questions = new Map();
   const channelFor = channelId => {
     const parentId = f.state.getThreadEnrollment(channelId)?.parentChannelId;
@@ -98,12 +98,19 @@ function gateway(f, { ready = true, answers = {}, editsWaitFor = null } = {}) {
           return questions.get(messageId);
         }
       },
-      async send(payload) { return { id: `reply-${payload.nonce}` }; }
+      async send(payload) {
+        g.notices.push({ channelId, ...payload });
+        return { id: `reply-${payload.nonce}` };
+      }
     };
   };
   const client = {
     application: { id: 'application', commands: null }, user: { id: 'bot' },
-    channels: { async fetch(channelId) { g.fetched.push(channelId); return channelFor(channelId); } },
+    channels: { async fetch(channelId) {
+      g.fetched.push(channelId);
+      await beforeChannelFetch?.(channelId);
+      return channelFor(channelId);
+    } },
     on() {}, off() {}, async destroy() {}
   };
   g.gateway = new DiscordGateway({
@@ -295,12 +302,62 @@ test('a thread click whose thread is deleted before its answer is written settle
   assert.equal((await before.gateway.handleInteraction(click(presentation, 'orphaned-click', 0), signal())).accepted, true);
   f.state.retireDeletedThread(THREAD);
   const after = gateway(f);
-  await after.gateway.decisionConsumer.recover(signal());
+  await reconcile(after, [THREAD]);
+  await after.gateway.decisionRecoveryPromise;
+  await Promise.all([...after.gateway.inFlight]);
   const answer = f.state.getMessage('orphaned-click');
   assert.deepEqual([answer.state, answer.error, answer.deliveryChannelId], ['reply_failed', `Discord thread ${THREAD} was deleted`, THREAD]);
   assert.equal(answer.decisionResult.answer, 'close');
   assert.deepEqual(after.dispatches, []);
   assert.ok(f.state.listReceipts().some(row => row.kind === 'thread-deleted-outcome' && row.discord_id === 'orphaned-click'));
+  assert.deepEqual(after.notices.map(notice => [notice.channelId, notice.reply]), [['channel', undefined]]);
+  assert.match(after.notices[0].content, /recorded.*thread was deleted/);
+  assert.doesNotMatch(after.notices[0].content, /close|Close the ticket thread/);
+  await reconcile(after, [THREAD]);
+  await Promise.all([...after.gateway.inFlight]);
+  assert.equal(after.notices.length, 1);
+});
+
+test('a deleted decision thread cannot publish into a parent rebound during its lookup', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  const presentation = await present(f, { threadId: THREAD });
+  const before = gateway(f);
+  f.state.markThreadBoundary(THREAD, 'pending');
+  const id = 'changed-parent';
+  await heldClick(f, before, presentation, id);
+  f.state.retireDeletedThread(THREAD);
+  const after = gateway(f, { beforeChannelFetch(channelId) {
+    assert.equal(channelId, 'channel');
+    f.state.db.prepare('UPDATE bindings SET generation=generation+1 WHERE channel_id=?').run(channelId);
+  } });
+  await reconcile(after, [THREAD]);
+  await after.gateway.decisionRecoveryPromise;
+  await Promise.all([...after.gateway.inFlight]);
+  assert.deepEqual(after.fetched, ['channel']);
+  assert.deepEqual(after.notices, []);
+  assert.equal(f.state.getMessage(id).state, 'reply_failed');
+});
+
+test('Discord Unknown Channel on a failed answer redirects its notice to the original parent', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  const presentation = await present(f, { threadId: THREAD });
+  let deleted = false;
+  const id = 'missing-on-lookup';
+  const g = gateway(f, {
+    answers: { [id]: [() => {
+      deleted = true;
+      return { status: 'not_submitted', refused: true, error: new Error('refused test answer') };
+    }] },
+    beforeChannelFetch(channelId) {
+      if (deleted && channelId === THREAD) throw Object.assign(new Error('Unknown Channel'), { code: 10003 });
+    }
+  });
+  assert.equal((await g.gateway.handleInteraction(click(presentation, id, 0), signal())).accepted, true);
+  await Promise.all([...g.gateway.inFlight]);
+  assert.equal(f.state.getMessage(id).state, 'dispatch_failed');
+  assert.equal(f.state.getThreadEnrollment(THREAD).active, false);
+  assert.deepEqual(g.notices.map(notice => [notice.channelId, notice.reply]), [['channel', undefined]]);
+  assert.doesNotMatch(g.notices[0].content, /refused test answer|close/);
 });
 
 test('a pending thread click holds a conductor handoff of the parent channel on both handoff paths', t => {
@@ -499,21 +556,20 @@ test('D1 an answer that a restart finds acknowledged settles its click at the ne
   assert.deepEqual(after.dispatches, []);
 });
 
-test('D1 an uncertain answer the operator resolves settles its click at the next decision recovery', { timeout: 30000 }, async t => {
-  for (const [resolution, outcome] of [['submitted', 'submitted'], ['failed', 'rejected']]) {
-    const f = fixture(t);
-    const presentation = await present(f);
-    const id = `resolved-${resolution}`;
-    const g = gateway(f, { answers: { [id]: [{ status: 'uncertain', error: new Error('lost') }] } });
-    assert.equal((await g.gateway.handleInteraction(click(presentation, id, 0), signal())).accepted, true);
-    assert.equal(f.state.getMessage(id).state, 'uncertain');
-    assert.equal(f.state.getDecisionClick(id).state, 'native_return_pending');
-    f.state.reconcileUncertain(id, resolution);
-    await g.gateway.startDecisionRecovery(signal(), null);
-    const settled = f.state.getDecisionClick(id);
-    assert.deepEqual([settled.state, settled.nativeReturn.outcome, f.state.listDecisionPendingWork()], ['terminal', outcome, []], resolution);
-    assert.equal(g.dispatches.length, 1);
-  }
+test('D1 confirmed submission settles an uncertain answer at the next decision recovery', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  const presentation = await present(f);
+  const id = 'resolved-submitted';
+  const g = gateway(f, { answers: { [id]: [{ status: 'uncertain', error: new Error('lost') }] } });
+  assert.equal((await g.gateway.handleInteraction(click(presentation, id, 0), signal())).accepted, true);
+  assert.equal(f.state.getMessage(id).state, 'uncertain');
+  assert.equal(f.state.getDecisionClick(id).state, 'native_return_pending');
+  assert.throws(() => f.state.reconcileUncertain(id, 'failed'), /delivery is still uncertain/);
+  f.state.reconcileUncertain(id, 'submitted');
+  await g.gateway.startDecisionRecovery(signal(), null);
+  const settled = f.state.getDecisionClick(id);
+  assert.deepEqual([settled.state, settled.nativeReturn.outcome, f.state.listDecisionPendingWork()], ['terminal', 'submitted', []]);
+  assert.equal(g.dispatches.length, 1);
 });
 
 test('D1 a main channel click a reconciliation recovers, whose session replies first, stays settled across a restart', { timeout: 30000 }, async t => {

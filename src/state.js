@@ -1161,6 +1161,8 @@ class SurfaceState {
 
   listOwedFailureNotices() { return transportReceiptHandlers.listOwedFailureNotices.apply(this, arguments); }
 
+  listOwedUncertainNotices() { return transportReceiptHandlers.listOwedUncertainNotices.apply(this, arguments); }
+
   listEndedFailureNotices() { return transportReceiptHandlers.listEndedFailureNotices.apply(this, arguments); }
 
   currentMessageBinding(message) { return messageDispatchHandlers.currentMessageBinding.apply(this, arguments); }

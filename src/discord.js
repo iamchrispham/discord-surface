@@ -409,6 +409,8 @@ class DiscordGateway {
         this.unrecordedReplySettlement(messageId, 'reply outcome could not be recorded')),
       sendTransportReceipt: (message, receipt) => this.sendTransportReceipt(message, receipt),
       onNotSubmitted: (message, outcome) => this.notSubmittedFollowUp.noteNotSubmitted(message, outcome),
+      onUncertain: message => this.notSubmittedFollowUp.noteUncertain(message),
+      waitingForRefusalRetry: messageId => this.notSubmittedFollowUp.waitingForRefusalRetry(messageId),
       onUnsettledHold: (key, recheck, ...failure) => this.recoveryHandoff.retry(key, recheck, ...failure),
       courierRoute: courierRoute || recoveryOptions.courierRoute || null,
       observeOptions: {
@@ -439,6 +441,7 @@ class DiscordGateway {
       logger: line => this.logger(line),
       waitForDispatch: (channelId, signal) => this.waitForInteractionDispatch({ channelId }, signal),
       processAccepted: (message, signal, options) => this.consumer.processAccepted(message, signal, options),
+      onReplyFailed: message => this.notSubmittedFollowUp.resendFailureNotice(message),
       project: (input, signal) => this.projectDecisionMessage(input, signal)
     });
     const log = line => this.logger(line);
@@ -842,7 +845,13 @@ class DiscordGateway {
 
   retireDeletedThread(threadId) {
     if (typeof threadId !== 'string' || !this.state.getThreadEnrollment(threadId)?.active) return null;
-    return this.state.retireDeletedThread(threadId);
+    const retired = this.state.retireDeletedThread(threadId);
+    if (retired && !this.stopping) {
+      for (const message of this.state.listOwedFailureNotices()) {
+        if (message.deliveryChannelId === threadId && message.decisionResult) this.notSubmittedFollowUp.resendFailureNotice(message);
+      }
+    }
+    return retired;
   }
 
   async catchUpLiveIntake(message) {

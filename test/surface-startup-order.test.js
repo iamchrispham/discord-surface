@@ -234,7 +234,7 @@ test('a bounded owner recheck sees an uncertain predecessor resolved by another 
   assert.deepEqual(dispatched, ['2001']);
   assert.equal(typeof recheck, 'function', 'an unfinished predecessor keeps the retry armed');
   const writer = new SurfaceState(state.dbPath, { requireCurrentSchema: true });
-  try { assert.equal(writer.reconcileUncertain('2002', 'failed').state, 'dispatch_failed'); }
+  try { confirmSubmitted(writer, writer.getMessage('2002')); }
   finally { writer.close(); }
   const secondCheck = recheck;
   recheck = undefined;
@@ -346,6 +346,11 @@ function failedSettlementFixture(t) {
   return { state, earlier, started, retries, retrySettlement };
 }
 
+function confirmSubmitted(state, { id: messageId, provider, nativeId, generation }) {
+  assert.equal(state.reconcileUncertain(messageId, 'submitted').state, 'submitted');
+  assert.equal(recordNativeAcknowledgment(state, { messageId, provider, nativeId, generation }).recorded, true);
+}
+
 for (const release of ['uncertain resolution', 'current acknowledgment']) {
   test(`a successful settlement retry restores the commit watch for ${release}`, { timeout: 8000 }, async t => {
     const { state, earlier, started, retrySettlement } = failedSettlementFixture(t);
@@ -357,8 +362,7 @@ for (const release of ['uncertain resolution', 'current acknowledgment']) {
       const { id: messageId, provider, nativeId, generation } = earlier;
       assert.equal(recordNativeAcknowledgment(state, { messageId, provider, nativeId, generation }).recorded, true);
     } else {
-      state.reconcileUncertain(earlier.id, 'failed');
-      assert.equal(state.getMessage(earlier.id).state, 'dispatch_failed');
+      confirmSubmitted(state, earlier);
     }
     await setImmediate();
     assert.deepEqual(started, ['2003'], 'the commit alone must wake the waiting successor');
@@ -367,7 +371,7 @@ for (const release of ['uncertain resolution', 'current acknowledgment']) {
 
 test('an outstanding settlement retry releases its waiting successor once', { timeout: 8000 }, async t => {
   const { state, earlier, started, retries, retrySettlement } = failedSettlementFixture(t);
-  state.reconcileUncertain(earlier.id, 'failed');
+  confirmSubmitted(state, earlier);
   await setImmediate();
   assert.deepEqual(started, [], 'the commit watch must leave settlement to its outstanding retry');
 
@@ -522,7 +526,7 @@ test('owner retry state walk keeps a wake source for each waiting successor', { 
       walk.retry(2 * HANDOFF_INITIAL_DELAY_MS);
       assert.equal((await walk.waiting('successful retry kept the hold')).commitWatch, true);
 
-      if (release === 'resolution') state.reconcileUncertain(earlier.id, 'failed');
+      if (release === 'resolution') confirmSubmitted(state, earlier);
       else if (release === 'acknowledgment') {
         const { id: messageId, provider, nativeId, generation } = earlier;
         assert.equal(recordNativeAcknowledgment(state, { messageId, provider, nativeId, generation }).recorded, true);

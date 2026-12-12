@@ -494,7 +494,22 @@ test('a refusal after an attempt that may have queued the message leaves it unce
 const recoverMessage = (h, resolution) => spawnSync(process.execPath, [CLI_PATH, 'recover', '--state-dir', h.dir, '--db', h.db,
   '--message-id', '200', '--resolution', resolution], { encoding: 'utf8', timeout: 20_000 });
 
-test('an operator ends a message refused after an uncertain attempt as failed, and the next message in its session is delivered', async t => {
+test('manual failure refuses a delivered notification before the session writes a transcript or acknowledgment', async t => {
+  let received = false;
+  const h = harness(t, { claudeOutcome: async () => {
+    received = true;
+    return uncertain();
+  } });
+  assert.equal((await h.gateway.consumer.handleMessage(h.live('200', 'channel-claude'))).status, 'uncertain');
+  assert.equal(received, true);
+  assert.equal(h.state.hasNativeAcknowledgment(h.state.getMessage('200')), false);
+  const result = recoverMessage(h, 'failed');
+  assert.equal(result.status, 1, result.stdout);
+  assert.match(result.stderr, /delivery is still uncertain/);
+  assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.UNCERTAIN);
+});
+
+test('a later refusal does not permit manual failure after an uncertain attempt', async t => {
   let attempt = 0;
   const h = harness(t, { run: async () => [uncertain, refusal][attempt++]?.() || submitted() });
   const posts = restNotices(t);
@@ -503,23 +518,12 @@ test('an operator ends a message refused after an uncertain attempt as failed, a
   h.state.reconcileUncertain('200', 'not_submitted');
   await reconnectAttempt(h, 2);
   assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.UNCERTAIN);
-  const next = h.gateway.consumer.handleMessage(h.live('201'));
-  await pause(20);
-  assert.equal(h.state.getMessage('201').state, MESSAGE_STATES.ACCEPTED);
   const result = recoverMessage(h, 'failed');
-  assert.equal(result.status, 0, result.stderr);
-  const response = JSON.parse(result.stdout);
-  assert.equal(response.state, MESSAGE_STATES.DISPATCH_FAILED);
-  assert.equal(response.gatewayWake.reason, 'gateway-not-running');
-  // The pass a running Gateway's wake or the next start runs.
-  await nextPass(h.gateway);
-  await until(() => submittedOrder(h.state).includes('201'), 'the next message in the session to be delivered');
-  await next;
-  await h.gateway.consumer.waitForNativeWork();
-  await until(() => failureOutcomes(h).length === 1, 'the failure notice');
-  assert.deepEqual(posts.filter(isFailureNotice).map(post => [post.content, post.message_reference?.message_id]), [[FAILED_NOTICE, '200']]);
-  assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.DISPATCH_FAILED);
-  assert.equal(h.calls.length, 3);
+  assert.equal(result.status, 1, result.stdout);
+  assert.match(result.stderr, /delivery is still uncertain/);
+  assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.UNCERTAIN);
+  assert.deepEqual(posts.filter(isFailureNotice), []);
+  assert.equal(h.calls.length, 2);
 });
 
 // A message whose attempt is still running, that its session acknowledged, or that a courier forwarded may have arrived.
@@ -542,30 +546,17 @@ for (const [label, prepare, refusalPattern, kept] of [
   });
 }
 
-// A Claude message refused by its listener ends failed with a notice, so the failed resolution owes it the same notice.
-test('the failed resolution ends a Claude message failed and owes it its failure notice', t => {
-  const h = harness(t, { claudeOutcome: submitted });
-  h.state.acceptDiscordMessage({ id: '200', guildId: 'guild-1', channelId: 'channel-claude', authorId: 'operator-1', isBot: false, content: 'held' }, { ready: true });
-  assert.equal(h.state.claimDispatch('200').claimed, true);
-  h.state.markUncertain('200', new Error('Claude channel closed before replying'));
-  const result = recoverMessage(h, 'failed');
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.DISPATCH_FAILED);
-  assert.deepEqual(h.state.listOwedFailureNotices().map(message => message.id), ['200']);
-});
-
 const BINDING_CHANGED = 'the binding changed before the notice was posted';
 const cli = (h, ...args) => spawnSync(process.execPath, [CLI_PATH, ...args, '--state-dir', h.dir, '--db', h.db], { encoding: 'utf8', timeout: 20_000 });
 const failureAttempts = h => h.noticeRows(h.state, DISPATCH_FAILED_NOTICE_RECEIPTS.ATTEMPT);
 
-test('an operator who marks a message failed and unbinds its channel first gets no notice posted, and status names why', async t => {
+test('unbinding a channel before its failure notice posts leaves the notice unsent and status names why', async t => {
   const h = harness(t);
   const posts = restNotices(t);
   withToken(h.gateway);
-  h.state.acceptDiscordMessage({ id: '200', guildId: 'guild-1', channelId: 'channel-codex', authorId: 'operator-1', isBot: false, content: 'held' }, { ready: true });
-  assert.equal(h.state.claimDispatch('200').claimed, true);
-  h.state.markUncertain('200', new Error('Codex app server closed before replying'));
-  for (const result of [recoverMessage(h, 'failed'), cli(h, 'unbind', '--channel-id', 'channel-codex')]) assert.equal(result.status, 0, result.stderr);
+  failedHeld(h);
+  const unbind = cli(h, 'unbind', '--channel-id', 'channel-codex');
+  assert.equal(unbind.status, 0, unbind.stderr);
   for (let pass = 0; pass < 3; pass += 1) await nextPass(h.gateway);
   await nextPass(withToken(h.makeGateway(h.reopen())));
   await pause(20);
@@ -624,7 +615,7 @@ test('a failure notice still posting when its channel is unbound keeps its try, 
   assert.deepEqual(h.state.listOwedFailureNotices(), []);
 });
 
-test('only the failed resolution wakes the Gateway, after the store records it, and an unknown Gateway refuses first', t => {
+test('uncertain resolution does not wake the Gateway or publish a result when failure is refused', t => {
   const h = harness(t);
   for (const id of ['200', '201', '202']) {
     h.state.acceptDiscordMessage({ id, guildId: 'guild-1', channelId: 'channel-codex', authorId: 'operator-1', isBot: false, content: 'held' }, { ready: true });
@@ -634,29 +625,21 @@ test('only the failed resolution wakes the Gateway, after the store records it, 
   const paths = { stateDir: h.dir };
   const wakes = [];
   const printed = [];
-  let runtime;
   const { recover } = createRecoveryCommands({
     required: (args, key) => args[key], openState: () => ({ paths, state: h.reopen() }), print: value => printed.push(value),
-    gatewayProcessStatus: () => runtime, GATEWAY_CAPABILITIES: {},
+    gatewayProcessStatus: () => ({ state: 'stopped' }), GATEWAY_CAPABILITIES: {},
     requestGatewayRecovery: wakePaths => {
       wakes.push([wakePaths, h.state.getMessage('200').state]);
       return { requested: true };
     }
   });
-  for (const unknown of [null, { state: 'unknown' }, { state: 'running', pid: true, capabilities: [] },
-    { state: 'running', pid: 42, capabilities: 'invalid' }]) {
-    runtime = unknown;
-    assert.throws(() => recover({ 'message-id': '200', resolution: 'failed' }), /Gateway status is unknown; the message was not changed/);
-    assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.UNCERTAIN);
-  }
+  assert.throws(() => recover({ 'message-id': '200', resolution: 'failed' }), /delivery is still uncertain/);
+  assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.UNCERTAIN);
   assert.deepEqual([wakes, printed], [[], []]);
-  runtime = { state: 'stopped' };
-  recover({ 'message-id': '200', resolution: 'failed' });
-  assert.deepEqual(wakes, [[paths, MESSAGE_STATES.DISPATCH_FAILED]]);
-  assert.deepEqual(printed, [{ messageId: '200', state: MESSAGE_STATES.DISPATCH_FAILED, gatewayWake: { requested: true } }]);
   recover({ 'message-id': '201', resolution: 'not_submitted' });
   recover({ 'message-id': '202', resolution: 'submitted' });
-  assert.equal(wakes.length, 1);
+  assert.deepEqual(wakes, []);
+  assert.deepEqual(printed.map(message => [message.id, message.state]), [['201', MESSAGE_STATES.ACCEPTED], ['202', MESSAGE_STATES.SUBMITTED]]);
 });
 
 test('a retry cut short by an oversized line stands the timer down, and a reconnect pass delivers the message', async t => {

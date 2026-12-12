@@ -35,7 +35,7 @@ import type { Readiness } from '../topic';
 import { isRetryableFetchBoundary } from './recovery-fetch';
 
 const { MESSAGE_STATES } = require('../../src/state') as {
-  MESSAGE_STATES: Readonly<{ ACCEPTED: string }>;
+  MESSAGE_STATES: Readonly<{ ACCEPTED: string; REPLY_FAILED: string }>;
 };
 
 export interface DecisionMessage {
@@ -100,6 +100,7 @@ export interface DecisionConsumerOptions {
   callbackTimeoutMs?: number;
   waitForDispatch?: (channelId: string, signal?: AbortSignal) => Promise<boolean>;
   processAccepted?: (message: DecisionMessage, signal?: AbortSignal, options?: Record<string, unknown>) => Promise<unknown>;
+  onReplyFailed?: (message: DecisionMessage) => void;
   project?: (input: DecisionProjectionInput, signal?: AbortSignal) => Promise<unknown>;
   resolveRoute?: typeof resolveCanonicalRoute;
   runCanonical?: typeof runCanonicalOperation;
@@ -349,6 +350,10 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
 
   async function native(click: DecisionClick, signal?: AbortSignal): Promise<unknown> {
     const message = safeMessage(state, click.interactionId);
+    if (message?.state === MESSAGE_STATES.REPLY_FAILED) {
+      if (!signal?.aborted) options.onReplyFailed?.(message);
+      return message;
+    }
     if (!message || !options.processAccepted || click.nativeReturn?.outcome === DECISION_NATIVE_OUTCOMES.SUBMITTED ||
       click.nativeReturn?.outcome === DECISION_NATIVE_OUTCOMES.NOT_SUBMITTED ||
       click.nativeReturn?.outcome === DECISION_NATIVE_OUTCOMES.REJECTED) return message;

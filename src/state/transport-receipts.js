@@ -1,11 +1,14 @@
 const { OUT_OF_RANGE_ROWS, rowsListingOutOfRange } = require('./out-of-range-rows');
-const { THREAD_STATES } = require('./thread-enrollment');
+const { THREAD_STATES, THREAD_RECEIPT_KINDS } = require('./thread-enrollment');
+const { deletedDecisionThread, parentForDeletedDecision } = require('./decision-failure-notice');
+const { INTERACTION_ORIGIN, INTERACTION_SOURCES } = require('../../dist/state/interaction/constants');
 
 // The live try plus four recovery passes, as start and reconnect run them.
 const FAILED_NOTICE_TRIES = 5;
 const NOTICE_ENDED = "json_extract(detail, '$.outcome') IN ('sent', 'stale')";
 const NOTICE_BINDING_CHANGED = 'the binding changed before the notice was posted';
 const ENDED_NOTICES_SHOWN = 50;
+const UNCERTAIN_NOTICE_RECEIPTS = Object.freeze({ ATTEMPT: 'uncertain-notice-attempt', OUTCOME: 'uncertain-notice-outcome' });
 
 function receiptRetryRouteIsCurrent(message, attempt, check) {
   return check.current && attempt.generation === message.generation &&
@@ -57,6 +60,9 @@ function createTransportReceiptHandlers({
   // A failure notice is its own notice: one already sent for a retry does not stand in for it. Nothing retries a failed
   // message, so its notice gets more tries, each with the same nonce.
   function noticeKind(detail) {
+    if (detail?.uncertain === true) {
+      return { receipts: UNCERTAIN_NOTICE_RECEIPTS, state: MESSAGE_STATES.UNCERTAIN, part: 2, tries: 1 };
+    }
     return detail?.failed === true
       ? { receipts: DISPATCH_FAILED_NOTICE_RECEIPTS, state: MESSAGE_STATES.DISPATCH_FAILED, part: 1, tries: FAILED_NOTICE_TRIES }
       : { receipts: NOT_SUBMITTED_NOTICE_RECEIPTS, state: MESSAGE_STATES.ACCEPTED, part: 0, tries: 1 };
@@ -195,8 +201,10 @@ function createTransportReceiptHandlers({
         return { started: false, reason: 'already-ended' };
       }
       const message = this.getMessage(messageId);
-      if (message?.state !== kind.state) return { started: false, reason: `message-not-${kind.state}` };
-      if (!this.currentMessageBinding(message).current) {
+      const deletedDecision = detail.failed === true && deletedDecisionThread(this, message, MESSAGE_STATES);
+      if (message?.state !== kind.state && !deletedDecision) return { started: false, reason: `message-not-${kind.state}` };
+      const current = deletedDecision ? parentForDeletedDecision(this, message, MESSAGE_STATES) : this.currentMessageBinding(message).current;
+      if (!current) {
         // An outcome with no attempt ends the notice without spending a try. It is never posted under the new binding.
         this.receipt(messageId, kind.receipts.OUTCOME, { ...detail, outcome: 'stale', reason: NOTICE_BINDING_CHANGED });
         return { started: false, reason: 'stale-authority' };
@@ -224,16 +232,31 @@ function createTransportReceiptHandlers({
 
   // Refused messages whose failure notice is owed: none recorded sent or ended, and tries left. Never their dispatch.
   listOwedFailureNoticeIds() {
-    return this.db.prepare(`SELECT m.discord_id FROM messages m WHERE m.state=?
+    return this.db.prepare(`SELECT m.discord_id FROM messages m WHERE (m.state=? OR
+        (m.state=? AND EXISTS (SELECT 1 FROM receipts r WHERE r.discord_id=m.discord_id AND r.kind=?
+          AND json_extract(r.detail, '$.previousState') IN (?, ?, ?))
+          AND EXISTS (SELECT 1 FROM receipts r WHERE r.discord_id=m.discord_id AND r.kind=?
+            AND json_extract(r.detail, '$.source')=?)))
         AND NOT EXISTS (SELECT 1 FROM receipts WHERE receipts.discord_id=m.discord_id AND receipts.kind=? AND ${NOTICE_ENDED})
         AND (SELECT COUNT(*) FROM receipts WHERE receipts.discord_id=m.discord_id AND receipts.kind=?) < ?
       ORDER BY m.created_at, m.rowid`)
-      .all(MESSAGE_STATES.DISPATCH_FAILED, DISPATCH_FAILED_NOTICE_RECEIPTS.OUTCOME, DISPATCH_FAILED_NOTICE_RECEIPTS.ATTEMPT, FAILED_NOTICE_TRIES)
+      .all(MESSAGE_STATES.DISPATCH_FAILED, MESSAGE_STATES.REPLY_FAILED, THREAD_RECEIPT_KINDS.DELETED_OUTCOME,
+        MESSAGE_STATES.ACCEPTED, MESSAGE_STATES.DISPATCHING, MESSAGE_STATES.UNCERTAIN,
+        INTERACTION_ORIGIN, INTERACTION_SOURCES.DECISION_COMPONENT,
+        DISPATCH_FAILED_NOTICE_RECEIPTS.OUTCOME, DISPATCH_FAILED_NOTICE_RECEIPTS.ATTEMPT, FAILED_NOTICE_TRIES)
       .map(row => row.discord_id);
   },
 
   listOwedFailureNotices() {
     return this.readMessages(this.listOwedFailureNoticeIds());
+  },
+
+  listOwedUncertainNotices() {
+    const rows = this.db.prepare(`SELECT m.discord_id FROM messages m WHERE m.state=?
+      AND NOT EXISTS (SELECT 1 FROM receipts WHERE discord_id=m.discord_id AND kind IN (?, ?))
+      ORDER BY m.created_at, m.rowid`)
+      .all(MESSAGE_STATES.UNCERTAIN, UNCERTAIN_NOTICE_RECEIPTS.ATTEMPT, UNCERTAIN_NOTICE_RECEIPTS.OUTCOME);
+    return this.readMessages(rows.map(row => row.discord_id));
   },
 
   // A message whose notice ended unposted leaves the status window, so status lists the newest such endings on their own.

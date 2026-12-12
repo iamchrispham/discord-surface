@@ -57,18 +57,25 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
   // One entry per message with a timed retry queued. A refusal on any path marks it, so the retry stands down, and a
   // later attempt with no answer starts a fresh entry. Memory only, as the queued retry is.
   const queuedRetries = new Map();
+  const retryKey = messageId => `not-submitted ${messageId}`;
   // Failure notices posting now, so a recovery pass does not post one a second time while it is in flight.
   const failureNoticesInFlight = new Set();
 
-  function sendNotice(message, outcome, failed = false, decision = null) {
+  function sendNotice(message, outcome, { failed = false, uncertain = false, decision = null } = {}) {
     const retrying = outcome.noAnswer === true;
     if (failed && failureNoticesInFlight.has(message.id)) return;
+    let attempt = { retrying };
+    if (failed) attempt = { failed };
+    if (uncertain) attempt = { uncertain };
     let started;
-    try { started = state.beginNotSubmittedNotice(message.id, failed ? { failed } : { retrying }); } catch { return; }
+    try { started = state.beginNotSubmittedNotice(message.id, attempt); } catch { return; }
     if (!started.started) return;
-    const kind = failed ? { failed, try: started.try } : {};
+    let kind = {};
+    if (failed) kind = { failed, try: started.try };
+    if (uncertain) kind = { uncertain };
     let content = notSubmittedNoticeText(outcome.error, retrying);
     if (failed) content = decision ? decisionFailedNoticeText(decision, outcome.error, message.provider) : dispatchFailedNoticeText(outcome.error);
+    if (uncertain) content = 'Delivery could not be confirmed. Later messages for this session are on hold. Check the message in `status` before using `recover`.';
     if (failed) failureNoticesInFlight.add(message.id);
     track((async () => {
       try {
@@ -76,6 +83,8 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
           content,
           nonce: started.nonce,
           reaction: null,
+          ...(failed && decision ? { decisionFailure: true } : {}),
+          ...(uncertain ? { uncertain: true } : {}),
           allowedMentions: { parse: [], repliedUser: false },
           // An answer's id is the click's, which is no message, so its reply goes under the question.
           reply: { messageReference: decision?.questionMessageId ?? message.id, failIfNotExists: false }
@@ -94,7 +103,12 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
   // The stored reason gives the same text as the first try, so with the same nonce a post that already landed shows once.
   function resendFailureNotice(message) {
     if (stopping() || !FAILURE_NOTICE_PROVIDERS.includes(message?.provider)) return;
-    sendNotice(message, { error: new Error(message.error || 'unknown error') }, true, message.decisionResult);
+    sendNotice(message, { error: new Error(message.error || 'unknown error') }, { failed: true, decision: message.decisionResult });
+  }
+
+  function noteUncertain(message) {
+    if (stopping()) return;
+    sendNotice(message, {}, { uncertain: true });
   }
 
   async function deliverHeld(messageId) {
@@ -123,7 +137,7 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
     const held = notSubmittedRow(state, message.id, outcome);
     if (stopping()) return;
     if (held?.state === MESSAGE_STATES.DISPATCH_FAILED) {
-      if (FAILURE_NOTICE_PROVIDERS.includes(held.provider)) sendNotice(message, outcome, true, held.decisionResult);
+      if (FAILURE_NOTICE_PROVIDERS.includes(held.provider)) sendNotice(message, outcome, { failed: true, decision: held.decisionResult });
       return;
     }
     if (held?.state !== MESSAGE_STATES.ACCEPTED) return;
@@ -135,11 +149,14 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
   }
 
   function queueRetry(message, outcome) {
-    queuedRetries.set(message.id, { refused: false });
-    recoveryHandoff.retry(`not-submitted ${message.id}`, () => retryHeld(message.id), outcome.error);
+    queuedRetries.set(message.id, { refused: false, refusalWait: outcome.retryRefusal === true });
+    recoveryHandoff.retry(retryKey(message.id), () => retryHeld(message.id), outcome.error);
   }
 
-  return { noteNotSubmitted, resendFailureNotice };
+  const waitingForRefusalRetry = messageId => queuedRetries.get(messageId)?.refusalWait === true &&
+    recoveryHandoff.isPending(retryKey(messageId));
+
+  return { noteNotSubmitted, noteUncertain, resendFailureNotice, waitingForRefusalRetry };
 }
 
 module.exports = { createNotSubmittedFollowUp, FAILURE_NOTICE_PROVIDERS, FOLLOW_UP_PROVIDERS, notSubmittedNoticeText, notSubmittedRow };

@@ -26,12 +26,17 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
       this.consumer?.releaseHandledWithoutPost?.();
       this.consumer?.recheckOwnerHolds?.();
       const isHeldDurable = message => message.state === 'submitted' || message.state === 'reply_ready';
-      const allowed = message => (!selectedMessages || selectedMessages.has(message.id)) &&
-        (!selectedChannels || selectedChannels.has(message.channelId) || selectedChannels.has(message.deliveryChannelId)) &&
+      const inScope = message => (!selectedMessages || selectedMessages.has(message.id)) &&
+        (!selectedChannels || selectedChannels.has(message.channelId) || selectedChannels.has(message.deliveryChannelId));
+      const allowed = message => inScope(message) &&
         (!readyOnly || this.state.getMessageRoute(message.deliveryChannelId || message.channelId)?.ready ||
           isHeldDurable(message));
       this.startDecisionRecovery(signal, selectedChannels);
-      for (const message of this.state.listOwedFailureNotices().filter(allowed)) this.notSubmittedFollowUp?.resendFailureNotice(message);
+      for (const message of this.state.listOwedFailureNotices().filter(inScope)) {
+        const threadDecision = message.decisionResult && message.deliveryChannelId !== message.channelId;
+        if (threadDecision || allowed(message)) this.notSubmittedFollowUp?.resendFailureNotice(message);
+      }
+      for (const message of this.state.listOwedUncertainNotices().filter(inScope)) this.notSubmittedFollowUp?.noteUncertain(message);
       const candidates = this.state.recoveryCandidates(before).filter(allowed);
       const retryOrder = messageIds ? new Map(messageIds.map((messageId, index) => [messageId, index])) : null;
       const ordered = candidates.sort((a, b) => {
@@ -350,7 +355,7 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
               );
               const stillAccepted = result?.status === DISPATCH_OUTCOMES.NOT_SUBMITTED &&
                 this.state.getMessage(message.id)?.state === 'accepted';
-              if (!stillAccepted || !this.state.getMessageRoute(message.deliveryChannelId || message.channelId)?.ready) break;
+              if (!stillAccepted || result.retryRefusal || !this.state.getMessageRoute(message.deliveryChannelId || message.channelId)?.ready) break;
             }
           } else if (message.state === 'submitted') {
             const current = this.state.getMessage(message.id);

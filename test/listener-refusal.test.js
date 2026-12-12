@@ -220,17 +220,48 @@ test('a retry never hands the session a message it acknowledged between tries', 
   assert.equal(stateOf(h, '200'), MESSAGE_STATES.SUBMITTED);
 });
 
-test('a listener replaced during the wait takes the message once, and the timer then sends nothing', async t => {
+test('a recovery wake during the refusal wait cannot spend the timed retry', async t => {
   const h = harness(t, { 200: [409] });
   const gateway = h.gateway();
   await h.pass(gateway);
-  // The new listener's attach wakes the Gateway, whose pass delivers before the timer is due.
+  t.mock.timers.tick(1);
   await h.pass(gateway);
-  assert.equal(stateOf(h, '200'), MESSAGE_STATES.SUBMITTED);
+  assert.deepEqual(h.posted('200'), [0]);
+  assert.equal(stateOf(h, '200'), MESSAGE_STATES.ACCEPTED);
+  assert.deepEqual(h.posted('201'), []);
+  t.mock.timers.tick(999);
+  await until(() => stateOf(h, '200') === MESSAGE_STATES.SUBMITTED, 'the retry');
   t.mock.timers.tick(5_000);
   await pause(20);
   await gateway.consumer.waitForNativeWork();
-  assert.deepEqual(h.posted('200'), [0, 0]);
+  assert.deepEqual(h.posted('200'), [0, 1000]);
+});
+
+test('a 503 posts one hold notice and recovery keeps the uncertain message and its successor in custody', async t => {
+  const h = harness(t, { 200: [503] });
+  const gateway = h.gateway();
+  await h.pass(gateway);
+  assert.equal(stateOf(h, '200'), MESSAGE_STATES.UNCERTAIN);
+  assert.deepEqual(h.notices.map(notice => [notice.channelId, notice.message_reference?.message_id]), [[CHANNEL, '200']]);
+  assert.match(h.notices[0].content, /Delivery could not be confirmed/);
+  await gateway.stop();
+  const restarted = h.gateway(h.reopen());
+  for (let pass = 0; pass < 4; pass++) await h.pass(restarted);
+  assert.deepEqual(h.posted('200'), [0]);
+  assert.deepEqual(h.posted('201'), []);
+  assert.equal(h.notices.length, 1);
+});
+
+test('recovery posts a hold notice for an interrupted dispatch before attempting later work', async t => {
+  const h = harness(t, {});
+  assert.equal(h.state.claimDispatch('200').claimed, true);
+  const restarted = h.reopen();
+  restarted.recoverAfterRestart();
+  const gateway = h.gateway(restarted);
+  await h.pass(gateway);
+  assert.deepEqual(h.notices.map(notice => notice.message_reference?.message_id), ['200']);
+  assert.deepEqual([h.posted('200'), h.posted('201')], [[], []]);
+  assert.equal(stateOf(h, '200', restarted), MESSAGE_STATES.UNCERTAIN);
 });
 
 test('the parent cannot be unbound or rebound while the message waits, and the retry still runs', async t => {
