@@ -243,7 +243,7 @@ test('ordinary Claude fence refusal preserves the tombstone and watermark', asyn
     gatewayProcessStatus: () => ({ state: 'stopped' }),
     print: () => {}
   };
-  await assert.rejects(() => ordinaryClaudeBind({ 'state-dir': f.dir, channel: '#dev', transcript: f.session.file, socket: f.socketPath }, deps), /cannot post.*Run ordinary-bind --provider claude/);
+  await assert.rejects(() => ordinaryClaudeBind({ 'state-dir': f.dir, channel: '#dev', transcript: f.session.file, socket: f.socketPath }, deps), /cannot post.*Run ordinary-claude-bind again/);
   assert.deepEqual(f.state.getBinding(f.binding.channelId), beforeBinding);
   assert.deepEqual(f.state.getIntakeWatermark(f.binding.channelId), beforeWatermark);
 });

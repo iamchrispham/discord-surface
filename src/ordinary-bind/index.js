@@ -123,7 +123,7 @@ async function ordinaryClaudeBind(args, dependencies = {}) {
     let decision = ordinaryBindingDecision(existing, boundRequest, existing ? state.isOrdinaryBindingRecord(existing) : false);
     let adoptionCutoff = null;
     if (decision === ORDINARY_BINDING_DECISIONS.REBIND) {
-      adoptionFence = await createHandoffFence(discordChannel, 'ordinary Claude rebind', 'ordinary-bind --provider claude');
+      adoptionFence = await createHandoffFence(discordChannel, 'ordinary Claude rebind', 'ordinary-claude-bind');
       adoptionCutoff = adoptionFence.id;
     } else if (decision === ORDINARY_BINDING_DECISIONS.BIND) {
       // Acquire the coverage boundary from a permission-qualified history read before
