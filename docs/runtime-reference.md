@@ -27,34 +27,38 @@ A public thread the operator creates under an active bound text channel enrolls 
 with no command. It joins the parent's native session and generation. The first time a Gateway
 with automatic enrollment runs for a binding, at its start or when the binding turns ready while
 it runs, it records a marker for that binding, never older than the binding's adoption boundary.
-A thread created after the marker and the binding's rebind boundary is read from its creation,
-so its first messages are kept whether Discord delivers the first one before or after the
-thread-created event. At startup, the Gateway requests one active thread listing per server.
-It scans each active bound text channel for active public threads the operator created after
-the marker and, if rebound, after the current binding's boundary. It takes in their messages
-from creation. Archived
-threads are excluded. A failed server listing skips discovery for every bound channel that
+A thread created after the marker is read from its creation or the current binding's Discord
+fence, whichever came later. The first eligible message is kept whether it arrives before or
+after the thread-created event. At startup, the Gateway requests one active thread listing per
+server. It scans each active bound text channel for active public threads the operator created
+after the marker. After a fenced transition, an earlier recorded marker still qualifies a
+thread for discovery. The current fence limits which messages it can take in.
+Archived threads are excluded. A failed server listing skips discovery for every bound channel that
 shares it until the next start. Ordinary recovery still runs for those channels. A failed parent
 lookup skips discovery only for that parent.
 The next Gateway start retries failed scans and scans parents skipped for a handoff
 if the handoff has ended. The scan uses the full recovery timeout and can add up to 30 seconds
 before normal recovery begins if Discord does not respond. A scan deadline in the log followed
-by a fast recovery pass is a reason to revisit that scan budget. If a thread was created before
-either boundary and was never enrolled, an eligible message reaching the Gateway starts enrollment
-and the thread's earlier history is excluded. If that
-enrollment fails, the next attempt starts at the earliest held message belonging to the current
-binding. Each message is held for the binding in force when it arrives. A rebind, including a
-rebind to the same session or a rebind after unbinding, starts a new generation. When the Gateway
-next handles the thread's held messages, it drops each retired message and logs its ID. Messages posted after
-the rebind can still be held if they arrive during the previous attempt. The new generation
-excludes history through the millisecond the binding was recorded, or through the observed
-cutoff if it is later. This also applies to late deliveries and startup discovery.
+by a fast recovery pass is a reason to revisit that scan budget. For a thread older than the
+marker, an eligible live message starts enrollment at the earliest eligible held message.
+
+Rebind and handoff post a short-lived Discord message as a fence. If the post fails, the
+binding stays in place and the command can be retried. For a thread waiting to enroll,
+messages posted after the fence belong to the new binding, including those posted before
+the change is saved. This applies to held messages, late arrivals and history. A legacy
+transition without a recorded fence uses the marker and the first eligible live message.
+The Gateway drops and logs each held message at or before the fence, including on a
+same-session rebind. The message stays in Discord and the operator can send it again. If
+eligible messages joined a failed attempt from the earlier binding, the Gateway tries
+once under the new binding without waiting for another event. An unbind on its own leaves
+the held messages without a destination. The Gateway names them when it next handles the
+list or stops.
 
 A thread holds at most 100 messages. The Gateway logs each message past the limit and can read
-it from Discord history when enrollment succeeds. Held messages live only in Gateway memory,
-so a restart drops that list. A thread created after both boundaries can recover its eligible
-messages from creation. For an older thread, the first eligible message that reaches the
-restarted Gateway starts enrollment. Earlier messages stay in Discord history. Threads created by anyone
+it from Discord history when enrollment succeeds. On stop, it names each held message still in
+memory. Eligible messages remain in Discord history. Startup can recover them from discoverable
+threads. An older thread waits for its first eligible live message after restart. Earlier
+messages stay in Discord history. Threads created by anyone
 else or by a bot, private threads, forum posts, and threads under an unbound or inactive channel
 are not enrolled automatically. A thread that was enrolled before, including one whose enrollment
 ended, comes back only through `thread-enroll` or, for a recorded ticket thread, `thread-open`.

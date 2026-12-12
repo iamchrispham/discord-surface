@@ -558,7 +558,9 @@ test('the runtime reference describes startup discovery, exclusions, retry and t
   const reference = fs.readFileSync(path.join(__dirname, '..', 'docs', 'runtime-reference.md'), 'utf8');
   const section = reference.split('## Issue and ticket threads')[1].split('### One thread per ticket')[0].replace(/\s+/g, ' ');
   assert.match(section, /At startup, the Gateway requests one active thread listing per server/);
-  assert.match(section, /active bound text channel for active public threads the operator created after the marker.*messages from creation/);
+  assert.match(section, /active bound text channel for active public threads the operator created after the marker/);
+  assert.match(section, /messages posted after the fence belong to the new binding, including those posted before the change is saved/);
+  assert.match(section, /An unbind on its own leaves the held messages without a destination/);
   assert.match(section, /Archived threads are excluded/);
   assert.match(section, /next Gateway start retries failed scans and scans parents skipped for a handoff/);
   assert.match(section, /full recovery timeout.*up to 30 seconds before normal recovery/);
