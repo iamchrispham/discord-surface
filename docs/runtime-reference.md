@@ -406,6 +406,13 @@ schema. The guard never creates, migrates or repairs it. A claim survives restar
 host-call outcome and cannot be retried. It neither acknowledges the message nor completes its
 reply obligation. Installing this command does not trust a project hook or activate a route.
 
+The courier's forwarding prompt has it run `courier-input`, which prints the exact persisted input
+of its attempt. The command reads the store in a child process. When that read has not finished
+after 15 seconds, the command kills the child, prints
+`discord-surface: courier database read timed out after 15000 ms` and exits 1, so a store path
+swapped for a FIFO after its check cannot hold the command forever. If the command itself is killed
+before then, the child ends itself 5 seconds after the 15 second bound.
+
 `status` includes a `gateway` process object. Its `state` is `running` only when the runtime PID
 file and the matching `ps` command identify this adapter and state directory. `stopped` means no
 PID file exists, `stale` means the recorded process is gone, and `unknown` means the PID file or
