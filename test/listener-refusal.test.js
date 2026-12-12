@@ -96,9 +96,11 @@ function harness(t, answers, held = ['200', '201'], noticeStatus = () => 200) {
   const h = {
     db, state, notices, dir,
     posted: id => posted.filter(([messageId]) => messageId === id).map(([, at]) => at),
-    gateway(current = state) {
+    gateway(current = state, { started = true } = {}) {
       const gateway = new DiscordGateway({ state: current, client, providers: { claude: provider } });
       gateway.ready = true;
+      gateway.started = started;
+      gateway.transportReady = started;
       gateway.discordToken = 'fake-token';
       gateways.push(gateway);
       return gateway;
@@ -385,12 +387,71 @@ test('stop cancels a due notice and does not spend another try', async t => {
   makeNotice(h.state, '200');
   const gateway = h.gateway();
   await h.pass(gateway);
+  const clear = t.mock.method(globalThis, 'clearTimeout');
+  const set = t.mock.method(globalThis, 'setTimeout');
+  gateway.notSubmittedFollowUp.schedule.arm(Date.now() + 42_001);
+  const timer = set.mock.calls.find(call => call.arguments[1] === 42_001)?.result;
+  assert.ok(timer, 'the notice timer was armed');
   const stop = gateway.stop();
+  assert.equal(clear.mock.calls.filter(call => call.arguments[0] === timer).length, 1, 'stop clears the armed notice timer');
   t.mock.timers.tick(60_000);
   await stop;
   assert.equal(h.notices.length, 1);
   assert.equal(h.state.listUncertainHolds('200')[0].noticeAttempts, 1);
 });
+
+const connectionEvents = {
+  disconnect: gateway => gateway.boundDisconnect({}, 1006),
+  reconnecting: gateway => gateway.boundReconnecting(0),
+  ready: gateway => gateway.boundShardReady(0),
+  resume: gateway => gateway.boundResume()
+};
+
+for (const { during, after } of [
+  { during: [] },
+  { during: ['disconnect', 'ready'] },
+  { during: ['reconnecting', 'resume'] },
+  { during: ['ready', 'disconnect'], after: 'resume' },
+  { during: ['resume', 'reconnecting'], after: 'ready' }
+]) {
+  test(`startup notice readiness: ${during.join(', ') || 'no shard events'}${after ? `, then ${after} after start` : ''}`, async t => {
+    const h = harness(t, {}, ['200']);
+    makeNotice(h.state, '200');
+    const gateway = h.gateway(h.state, { started: false });
+    const counts = () => [h.notices.length, h.state.listUncertainHolds('200')[0].noticeAttempts];
+    const wake = async () => {
+      gateway.notSubmittedFollowUp.noteUncertain(h.state.getMessage('200'));
+      t.mock.timers.tick(0);
+      await settleNotices(gateway);
+    };
+    const secret = path.join(h.dir, 'discord.secret');
+    fs.writeFileSync(secret, 'DISCORD_TOKEN=fixture-token\n', { mode: 0o600 });
+    gateway.registerApplicationCommand = async () => {
+      for (const event of during) await connectionEvents[event](gateway);
+      await wake();
+    };
+    gateway.recoverTransport = async () => ({ ready: true, state: 'ready' });
+
+    await gateway.start(secret);
+    assert.deepEqual(counts(), [0, 0], 'startup must finish before spending a try');
+    assert.equal(gateway.transportReady, !after);
+    if (after) {
+      await wake();
+      assert.deepEqual(counts(), [0, 0], 'the Gateway is still disconnected');
+      let finishRecovery;
+      gateway.recoverTransport = () => new Promise(resolve => { finishRecovery = resolve; });
+      const recovery = connectionEvents[after](gateway);
+      await until(() => finishRecovery, 'reconnect recovery to start');
+      await wake();
+      assert.deepEqual(counts(), [0, 0], 'reconnect recovery must finish before spending a try');
+      finishRecovery({ ready: true, state: 'ready' });
+      await recovery;
+    }
+    t.mock.timers.tick(0);
+    await settleNotices(gateway);
+    assert.deepEqual(counts(), [1, 1], 'the ready Gateway must post exactly one notice without another shard event');
+  });
+}
 
 test('a disconnected Gateway parks its notice, then sends after reconnect', async t => {
   const h = harness(t, {}, ['200'], attempt => attempt === 1 ? 403 : 200);

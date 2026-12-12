@@ -171,6 +171,8 @@ function harness(t, { run = null, realCodex = false, claudeOutcome = null, rootO
       }
     });
     gateway.ready = true;
+    gateway.started = true;
+    gateway.transportReady = true;
     gateways.push(gateway);
     return gateway;
   };
@@ -1472,6 +1474,8 @@ test('a parent dispatch resumed after a restart gets the notice and the timer, a
       }
     });
     gateway.ready = true;
+    gateway.started = true;
+    gateway.transportReady = true;
     gateway.discordToken = 'fake-token';
     gateway.client.rest = {};
     gateways.push(gateway);
