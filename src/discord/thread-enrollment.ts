@@ -64,11 +64,24 @@ export function discordIdAt(milliseconds: number): string {
   return ((BigInt(Math.trunc(milliseconds)) - DISCORD_EPOCH_MS) << 22n).toString();
 }
 
+export function autoEnrollmentBindingCutoff(transition: { createdAt: string; intakeCutoff: string | null } | null): string {
+  if (!transition) return '0';
+  const at = Date.parse(transition.createdAt);
+  // Snowflakes in the transition millisecond cannot establish which side of the bind they were written on.
+  const lastAtTransition = Number.isFinite(at) ? (BigInt(discordIdAt(at + 1)) - 1n).toString() : '0';
+  const cutoff = transition.intakeCutoff;
+  return cutoff && /^\d+$/.test(cutoff) && compareIds(cutoff, lastAtTransition) > 0 ? cutoff : lastAtTransition;
+}
+
+export function isAfterAutoEnrollmentCutoff(id: unknown, cutoff: string): id is string {
+  return typeof id === 'string' && /^\d+$/.test(id) && compareIds(id, cutoff) > 0;
+}
+
 // A thread id is its creation time. A thread created after the marker is read from its creation, an older one from
 // the message that found it, so an old thread's backlog is never replayed.
-export function autoEnrollmentCutoff(threadId: string, markerId: string, triggerId: string | null): string | null {
-  if (compareIds(threadId, markerId) > 0) return threadId;
-  return typeof triggerId === 'string' && /^\d+$/.test(triggerId) && BigInt(triggerId) > 0n
+export function autoEnrollmentCutoff(threadId: string, markerId: string, triggerId: string | null, bindingCutoff = '0'): string | null {
+  if (compareIds(threadId, markerId) > 0 && isAfterAutoEnrollmentCutoff(threadId, bindingCutoff)) return threadId;
+  return isAfterAutoEnrollmentCutoff(triggerId, bindingCutoff)
     ? (BigInt(triggerId) - 1n).toString()
     : null;
 }
@@ -114,16 +127,16 @@ const isRetryableThreadBoundary = (enrollment: ThreadEnrollment) => isRetryableI
   recovered_through_id: enrollment.recoveredThroughId
 });
 
-interface ListedThreadEnrollment {
+interface ThreadEnrollmentSnapshot {
   binding: ThreadBinding;
-  parent: ThreadChannel;
-  thread: ThreadChannel;
+  parent?: ThreadChannel;
+  thread?: ThreadChannel;
 }
 
 export async function enrollPublicThread(state: ThreadStateOwner, client: ThreadGateway['client'], parentId: string, threadId: string, signal?: AbortSignal,
-  automaticCutoff: string | null = null, listing?: ListedThreadEnrollment) {
+  automaticCutoff: string | null = null, snapshot?: ThreadEnrollmentSnapshot) {
   if (signal?.aborted) throw new Error('Thread enrollment stopped');
-  const binding = listing ? listing.binding : state.getBinding(parentId);
+  const binding = snapshot?.binding ?? state.getBinding(parentId);
   if (!binding?.active) throw new Error('Thread parent requires an active binding');
   const existing = state.getThreadEnrollment(threadId);
   // Already-active reuse performs no new history read and no rebaseline. It still
@@ -133,11 +146,11 @@ export async function enrollPublicThread(state: ThreadStateOwner, client: Thread
   let adoptionCutoff: string | null = null;
   if (!existing?.active) {
     const { ChannelType } = discord();
-    const parent = listing ? listing.parent : await client.channels.fetch(parentId);
+    const parent = snapshot?.parent ?? await client.channels.fetch(parentId);
     if (parent?.type !== ChannelType.GuildText || parent.guildId !== binding.guildId) {
       throw new Error('Thread parent must be the bound public text channel');
     }
-    const thread = listing ? listing.thread : await client.channels.fetch(threadId);
+    const thread = snapshot?.thread ?? await client.channels.fetch(threadId);
     assertPublicThread(thread, binding, threadId, client.user);
     if (signal?.aborted) throw new Error('Thread enrollment stopped');
     // The child must acquire its OWN permission-qualified history boundary before the

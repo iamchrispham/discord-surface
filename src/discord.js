@@ -16,7 +16,7 @@ const { BindingError, DISPATCH_OUTCOMES, MESSAGE_STATES, READINESS, RECOVERY_LIM
 const { CLAUDE_ENDPOINT_UNAVAILABLE_PREFIX } = require('./ordinary/constants');
 const { conductorMarkerMatches } = require('./topic');
 const { openRegularFile, readDirectPostFileSnapshot } = require('./direct-post-file');
-const { assertPublicThread, autoEnrollmentCutoff, discordIdAt, enrollPublicThread, historyPermission, isAutoEnrollableThread, recoverThread } = require('./discord/thread-enrollment');
+const { assertPublicThread, autoEnrollmentBindingCutoff, autoEnrollmentCutoff, discordIdAt, enrollPublicThread, historyPermission, isAfterAutoEnrollmentCutoff, isAutoEnrollableThread, recoverThread } = require('./discord/thread-enrollment');
 const {
   caughtError,
   caughtField,
@@ -442,10 +442,14 @@ class DiscordGateway {
       project: (input, signal) => this.projectDecisionMessage(input, signal)
     });
     const log = line => this.logger(line);
-    const intakeLiveMessage = message => {
+    const intakeLiveMessage = (message, heldBinding) => {
       if (this.stopping) return;
       let handoffRecovery = null;
       let route = this.state.getMessageRoute(message?.channelId);
+      if (heldBinding && !bindingIdentityMatches(heldBinding, route?.binding)) {
+        this.logRetiredEnrollmentMessage(message.channelId, message.id);
+        return;
+      }
       if (!route && this.autoEnrollThread(message?.channel, message)) return;
       const authorityId = route?.binding.channelId || message?.channelId;
       if (typeof authorityId === 'string') {
@@ -453,6 +457,10 @@ class DiscordGateway {
       }
       route = this.state.getMessageRoute(message?.channelId);
       const binding = route?.binding;
+      if (heldBinding && !bindingIdentityMatches(heldBinding, binding)) {
+        this.logRetiredEnrollmentMessage(message.channelId, message.id);
+        return;
+      }
       if (route?.enrollment) {
         try { assertPublicThread(message.channel, binding, route.deliveryChannelId, this.client.user); }
         catch (error) {
@@ -496,8 +504,8 @@ class DiscordGateway {
       work.finally(() => this.inFlight.delete(work));
     };
     // A dropped live message is in Discord history, so the hand-off catches the channel up the way startup does.
-    this.boundMessage = guardListener('Discord message', message => this.recoveryHandoff.attempt(`live intake ${message?.channelId}`,
-      () => intakeLiveMessage(message), () => this.catchUpLiveIntake(message)), log);
+    this.boundMessage = guardListener('Discord message', (message, heldBinding) => this.recoveryHandoff.attempt(`live intake ${message?.channelId}`,
+      () => intakeLiveMessage(message, heldBinding), () => this.catchUpLiveIntake(message)), log);
     this.boundInteraction = guardListener('Discord interaction', interaction => {
       if (this.stopping) return;
       const controller = new AbortController();
@@ -784,21 +792,27 @@ class DiscordGateway {
     }
   }
 
-  // A message that arrives before its thread's enrollment is recorded is held, then taken in once the route exists.
-  // A failed enrollment keeps its held messages, so the next attempt's boundary starts at the earliest of them.
   autoEnrollThread(thread, message = null) {
-    if (this.stopping || !thread) return false;
+    if (this.stopping || typeof thread?.parentId !== 'string') return false;
+    const binding = this.state.getBinding(thread.parentId);
     const held = this.autoEnrollments.get(thread.id);
-    if (held) {
-      if (message) this.holdForEnrollment(thread.id, held, message);
-      return true;
+    const waiting = held ?? this.autoEnrollmentRetries.get(thread.id) ?? [];
+    this.pruneRetiredEnrollmentMessages(thread.id, waiting, binding);
+    if (!held && !waiting.length) this.autoEnrollmentRetries.delete(thread.id);
+    if (!binding?.active || !isAutoEnrollableThread(this.state, thread, this.state.requireConfig().operatorId)) return false;
+    const bindingCutoff = autoEnrollmentBindingCutoff(this.state.getThreadBindingTransition(binding));
+    if (message) {
+      if (!isAfterAutoEnrollmentCutoff(message.id, bindingCutoff)) {
+        this.logRetiredEnrollmentMessage(thread.id, message.id);
+        return true;
+      }
+      this.holdForEnrollment(thread.id, waiting, message, binding);
     }
-    if (!isAutoEnrollableThread(this.state, thread, this.state.requireConfig().operatorId)) return false;
-    const waiting = [...(this.autoEnrollmentRetries.get(thread.id) || [])];
-    if (message) this.holdForEnrollment(thread.id, waiting, message);
-    const earliest = waiting.reduce((first, pending) => first === null || compareDiscordIds(pending.id, first) < 0 ? pending.id : first, null);
+    if (held) return true;
+    const earliest = waiting.reduce((first, pending) =>
+      first === null || compareDiscordIds(pending.id, first) < 0 ? pending.id : first, null);
     const marker = this.state.ensureAutoEnrollmentMarker(thread.parentId, this.autoEnrollmentSince);
-    const cutoff = marker && autoEnrollmentCutoff(thread.id, marker, earliest);
+    const cutoff = marker && autoEnrollmentCutoff(thread.id, marker, earliest, bindingCutoff);
     if (!cutoff) return false;
     this.autoEnrollmentRetries.delete(thread.id);
     this.autoEnrollments.set(thread.id, waiting);
@@ -806,29 +820,42 @@ class DiscordGateway {
     this.controllers.add(controller);
     const catchUp = () => this.catchUpLiveIntake({ channelId: thread.id });
     // An expired attempt is aborted, so a fetch that settles late cannot write the enrollment after its held messages moved on.
-    const work = waitForRecoveryOperation(() => enrollPublicThread(this.state, this.client, thread.parentId, thread.id, controller.signal, cutoff),
+    const work = waitForRecoveryOperation(() => enrollPublicThread(this.state, this.client, thread.parentId, thread.id, controller.signal, cutoff, { binding }),
       controller.signal, Date.now() + this.recoveryTimeoutMs, () => controller.abort())
       .then(() => {
         this.autoEnrollments.delete(thread.id);
-        for (const pending of waiting) this.boundMessage(pending);
+        if (this.stopping) return;
+        for (const pending of waiting) this.boundMessage(pending.message, pending.binding);
         return catchUp().catch(error => this.recoveryHandoff.retry(`live intake ${thread.id}`, catchUp, error));
       }, error => {
-        if (waiting.length) this.autoEnrollmentRetries.set(thread.id, waiting);
+        this.autoEnrollments.delete(thread.id);
+        if (!this.stopping && waiting.length) this.autoEnrollmentRetries.set(thread.id, waiting);
         this.logger(`thread enrollment for ${thread.id} failed: ${caughtError(error).message}`);
       })
       .finally(() => {
         this.controllers.delete(controller);
-        this.autoEnrollments.delete(thread.id);
       });
     this.inFlight.add(work);
     work.finally(() => this.inFlight.delete(work));
     return true;
   }
 
-  // Past the ceiling a message is left to the enrollment's history read, which starts at the earliest held one.
-  holdForEnrollment(threadId, held, message) {
-    if (held.length < AUTO_ENROLLMENT_HELD_LIMIT) held.push(message);
+  holdForEnrollment(threadId, held, message, binding) {
+    if (held.length < AUTO_ENROLLMENT_HELD_LIMIT) held.push({ id: message.id, message, binding });
     else this.logger(`thread enrollment for ${threadId} holds ${AUTO_ENROLLMENT_HELD_LIMIT} messages, so message ${message.id} is not held; it is read from the thread's history after an enrollment succeeds`);
+  }
+
+  pruneRetiredEnrollmentMessages(threadId, held, binding) {
+    let kept = 0;
+    for (const pending of held) {
+      if (bindingIdentityMatches(pending.binding, binding)) held[kept++] = pending;
+      else this.logRetiredEnrollmentMessage(threadId, pending.id);
+    }
+    held.length = kept;
+  }
+
+  logRetiredEnrollmentMessage(threadId, messageId) {
+    this.logger(`thread enrollment for ${threadId}: discarded message ${messageId} because the parent binding changed`);
   }
 
   // Called once a recovery pass settles, outside its deadline, so a binding that turned ready while the Gateway runs
