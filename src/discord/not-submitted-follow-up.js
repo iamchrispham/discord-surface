@@ -59,6 +59,7 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
   const retryKey = messageId => `not-submitted ${messageId}`;
   const noticesInFlight = new Set();
   const destinationWork = new Map();
+  const loggedUnreadableNoticeIds = new Set();
   const schedule = createNoticeRetrySchedule({ drain: drainNotices, logger, available: canSendNotice });
 
   function readNoticeRows(read) {
@@ -70,7 +71,11 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
       return messages;
     } finally {
       if (!loaded) schedule.retryRead();
-      for (const { messageId, error } of unreadable) logger(`Could not read delivery notice for ${messageId}: ${error}`);
+      for (const { messageId, error } of unreadable) {
+        if (loggedUnreadableNoticeIds.has(messageId)) continue;
+        loggedUnreadableNoticeIds.add(messageId);
+        logger(`Could not read delivery notice for ${messageId}: ${error}`);
+      }
     }
   }
 

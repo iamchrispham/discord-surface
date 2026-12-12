@@ -528,7 +528,14 @@ test('twenty unreadable notices are logged and cannot block the next parent noti
   g.gateway.retireDeletedThread(THREAD);
   await Promise.all([...g.gateway.inFlight]);
   assert.deepEqual(g.notices.map(notice => notice.channelId), ['channel']);
-  assert.match(g.lines.join('\n'), /batch-0/);
+  for (let pass = 0; pass < 2; pass++) await reconcile(g, [THREAD]);
+  const unreadable = run => run.lines.filter(line => line.startsWith('Could not read delivery notice for batch-'));
+  assert.equal(unreadable(g).filter(line => line.startsWith('Could not read delivery notice for batch-0:')).length, 1);
+  assert.equal(unreadable(g).length, 20);
+  await g.gateway.stop();
+  const restarted = gateway(f);
+  await reconcile(restarted, [THREAD]);
+  assert.equal(unreadable(restarted).length, 20);
 });
 
 test('a notice read error after deletion leaves the thread retired and the notice owed', { timeout: 30000 }, async t => {
