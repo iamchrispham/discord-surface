@@ -44,7 +44,8 @@ const {
   startReconciliationLookup,
   storeReconciliationSnapshot
 } = require('../dist/discord/reconciliation-lookups.js');
-const { isDiscoveredThreadHistoryPending, THREAD_STATES } = require('./state/thread-enrollment');
+const { THREAD_STATES } = require('./state/thread-enrollment');
+const { isDiscoveredThreadHistoryPending } = require('../dist/state/thread-enrollment/contracts.js');
 const { heldParentRequestIds, legacyParentReconciliationChannel } = require('./state/legacy-agent-request-route');
 const { parseComponentInteraction, parseCsInteraction, sendInteractionCallback, upsertGuildCsCommand } = require('./discord-interaction');
 const { createDecisionConsumer } = require('./discord/decision');

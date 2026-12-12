@@ -19,8 +19,9 @@ import {
   readAdoptionCutoff
 } from './history-access';
 import type { RecoveryPolicy } from './recovery-policy';
+import { DISCOVERED_THREAD_HISTORY_PENDING, isDiscoveredThreadHistoryPending } from '../state/thread-enrollment/contracts';
 import {
-  DISCOVERED_THREAD_HISTORY_PENDING, isDiscoveredThreadHistoryPending, THREAD_STATES,
+  THREAD_STATES,
   type ThreadBinding, type ThreadEnrollment, type ThreadEnrollmentInput, type ThreadRoute, type ThreadState
 } from '../state/thread-enrollment';
 
