@@ -421,6 +421,46 @@ for (const [stage, refusal] of [
   });
 }
 
+test('access restoration hands failed reconciliation back without rereading the child', OPTIONS, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const f = startup(t);
+  stubListing(f, async () => listing());
+  await f.start();
+  rebindForDiscovery(f, '2020');
+  const first = f.message('2021');
+  const second = f.message('2022');
+  f.histories.set(f.child.id, [first]);
+  stubListing(f, async () => listing(f.child));
+  const fetch = f.child.messages.fetch;
+  let reads = 0;
+  t.mock.method(f.child.messages, 'fetch', async options => {
+    if (typeof options !== 'string' && ++reads === 1) {
+      throw Object.assign(new Error('Missing Access'), { status: 403 });
+    }
+    return fetch(options);
+  });
+  t.mock.timers.tick(100);
+  await drainDiscovery(f);
+  assert.equal(f.state.getThreadEnrollment(f.child.id)?.state, THREAD_STATES.UNAVAILABLE);
+
+  const reconcile = f.gateway.reconcilePending.bind(f.gateway);
+  let attempts = 0;
+  t.mock.method(f.gateway, 'reconcilePending', (...args) => {
+    if (++attempts === 1) return Promise.reject(new Error('reconciliation failed after reading history'));
+    return reconcile(...args);
+  });
+  f.histories.set(f.child.id, [first, second]);
+  f.gateway.boundMessage(second);
+  await drainDiscovery(f);
+  assert.deepEqual({ reads, attempts, dispatched: f.dispatched.map(item => item.id) },
+    { reads: 2, attempts: 1, dispatched: [] });
+  t.mock.timers.tick(1000);
+  await new Promise(setImmediate);
+  await drainDiscovery(f);
+  assert.deepEqual({ reads, attempts, dispatched: f.dispatched.map(item => item.id) },
+    { reads: 2, attempts: 2, dispatched: [first.id, second.id] });
+});
+
 test('a live message joins the pending discovery history after HTTP 500', OPTIONS, async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
   const f = startup(t);

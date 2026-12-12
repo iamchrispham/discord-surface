@@ -476,8 +476,20 @@ class DiscordGateway {
           return;
         }
         if (this.transportReady && isDiscoveredThreadAccessUnavailable(route.enrollment)) {
+          const { deliveryChannelId } = route;
+          const readyForReconciliation = () => this.transportReady && this.isCurrentBinding(binding) &&
+            this.state.getMessageRoute(deliveryChannelId)?.ready;
+          const reconcileReady = () => readyForReconciliation()
+            ? this.reconcilePending(undefined, { readyOnly: true, channelIds: [deliveryChannelId] })
+            : HANDOFF_NOT_RUN;
           const work = this.catchUpLiveIntake(message, { recoveryPolicy: RECOVERY_POLICIES.THREAD_ACCESS_RESTORED })
-            .catch(error => this.logger(`thread access recovery for ${route.deliveryChannelId} failed: ${caughtError(error).message}`))
+            .catch(error => {
+              if (readyForReconciliation()) {
+                this.recoveryHandoff.retry(`thread access recovery ${deliveryChannelId}`, reconcileReady, error);
+              } else {
+                this.logger(`thread access recovery for ${deliveryChannelId} failed: ${caughtError(error).message}`);
+              }
+            })
             .finally(() => this.inFlight.delete(work));
           this.inFlight.add(work);
           return;
