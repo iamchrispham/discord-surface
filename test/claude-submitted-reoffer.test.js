@@ -898,6 +898,28 @@ test('a refused outcome write can be completed in place before the next POST', a
   assert.deepEqual(f.posts.map(([id]) => id), ['102', '102', '103']);
 });
 
+test('refusing receipt cleanup rolls back the write-ahead attempt', async t => {
+  const f = retryWalk(t);
+  await f.start();
+  const before = f.state.listReceipts().filter(row => row.kind.startsWith('claude-reoffer-'));
+  f.state.db.exec(`
+    CREATE TEMP TABLE reoffer_cleanup_refusal (enabled INTEGER NOT NULL);
+    INSERT INTO reoffer_cleanup_refusal VALUES (1);
+    CREATE TEMP TRIGGER refuse_reoffer_cleanup BEFORE DELETE ON main.receipts
+    WHEN OLD.kind = 'claude-reoffer-attempt' AND (SELECT enabled FROM reoffer_cleanup_refusal) = 1
+    BEGIN SELECT RAISE(FAIL, 'temporary receipt cleanup refusal'); END;
+  `);
+  await f.tick(1000);
+  assert.deepEqual(f.state.listReceipts().filter(row => row.kind.startsWith('claude-reoffer-')), before);
+  assert.deepEqual(f.posts, [['102', SECOND_INSTANCE]]);
+  assert.match(f.errors[0]?.message, /temporary receipt cleanup refusal/);
+  f.state.db.exec('UPDATE reoffer_cleanup_refusal SET enabled = 0');
+  f.gates.outcome = 'submitted';
+  await f.tick(1000);
+  assert.deepEqual(f.deliveries, [['102', SECOND_INSTANCE]]);
+  assert.deepEqual(f.reofferOutcomes().map(row => row.outcome), ['submitted']);
+});
+
 test('a refused entry with a due sibling keeps custody of both retries', { timeout: 10000 }, async t => {
   const f = retryWalk(t, ['102', '103']);
   await f.request();

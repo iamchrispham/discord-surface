@@ -196,4 +196,20 @@ async function compactStore({ dbPath, swap = false, gatewayStatus }) {
   }
 }
 
-module.exports = { compactStore };
+function compactReofferAttempt(state, messageId, detail, supersededReceiptIds) {
+  state.transaction(() => {
+    state.receipt(messageId, 'claude-reoffer-attempt', detail);
+    const remove = state.db.prepare(`
+      DELETE FROM receipts WHERE id=? AND discord_id=?
+      AND (kind='claude-reoffer-attempt' OR
+        (kind='claude-reoffer-outcome' AND json_extract(detail, '$.outcome')='not_submitted'))
+      AND json_extract(detail, '$.nativeId')=? AND json_extract(detail, '$.generation')=?
+      AND json_extract(detail, '$.listenerInstanceId')=?
+    `);
+    for (const id of supersededReceiptIds) {
+      remove.run(id, messageId, detail.nativeId, detail.generation, detail.listenerInstanceId);
+    }
+  });
+}
+
+module.exports = { compactStore, compactReofferAttempt };

@@ -4,6 +4,7 @@ const { randomUUID } = require('node:crypto');
 const { MESSAGE_STATES, PROVIDERS } = require('../state');
 const { scheduleTimeout } = require('../scheduled-callback');
 const { HANDOFF_INITIAL_DELAY_MS, HANDOFF_MAX_DELAY_MS } = require('../discord/recovery-handoff');
+const { compactReofferAttempt } = require('../state/store-compaction');
 
 const REOFFER_RECEIPT_KINDS = Object.freeze({
   ATTEMPT: 'claude-reoffer-attempt',
@@ -159,7 +160,7 @@ function createClaudeSubmittedReoffer({
 
       const detail = { nativeId: binding.nativeId, generation: binding.generation, listenerInstanceId };
       if (evidence.superseded.length) {
-        state.compactReofferAttempt(messageId, { ...detail, noWrites: evidence.noWrites }, evidence.superseded);
+        compactReofferAttempt(state, messageId, { ...detail, noWrites: evidence.noWrites }, evidence.superseded);
       } else {
         state.receipt(messageId, REOFFER_RECEIPT_KINDS.ATTEMPT, detail);
       }

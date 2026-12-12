@@ -1514,14 +1514,6 @@ class SurfaceState {
     return rowsListingOutOfRange(this.db, sql, params, unreadable, OUT_OF_RANGE_ROWS.RECEIPT);
   }
 
-  compactReofferAttempt(messageId, detail, supersededReceiptIds) {
-    this.transaction(() => {
-      this.receipt(messageId, 'claude-reoffer-attempt', detail);
-      const remove = this.db.prepare('DELETE FROM receipts WHERE id=? AND discord_id=?');
-      for (const id of supersededReceiptIds) remove.run(id, messageId);
-    });
-  }
-
   agentMessageReceiptsFor(id) {
     // UNION, not OR: SQLite serves the OR form from the kind index alone and reads every agent-message row.
     return this.db.prepare(`SELECT * FROM receipts WHERE kind='agent-message' AND discord_id=?
