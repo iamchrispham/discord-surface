@@ -445,24 +445,37 @@ decision history is read as a whole. A receipt or resolved message older than th
 store that has run for months that is hundreds of megabytes, so redirect it to a file.
 
 `compact-store`, run as the README describes, opens the store to copy it, opens that copy
-read-write to remove the repeated receipts, and opens the store and its compacted copy read-only to
-check the result. Each of those opens has a 15 second limit. When one has not returned by then, as
-happens when its path is swapped for a FIFO after the command checks it, the command prints
+read-write to remove the repeated receipts, opens the store and its compacted copy read-only to
+check the result, and opens the compacted copy once more as this release would. Each of those five
+opens has a 15 second limit. When one has not returned by then, as happens when its path is
+swapped for a FIFO after the command checks it, the command prints
 `discord-surface: compact-store database read timed out after 15000 ms` and ends itself with
 SIGKILL, so a shell reports exit status 137. A read-write open waits like this only on a FIFO the
 user cannot write, because SQLite then retries it read-only. On one the user can write it fails at
-once with `disk I/O error`. The work after the opens has no limit, because its time grows with the
-store. A run ended this way has not changed the store. It leaves `surface.sqlite.maintenance`, and
-any copy it had started: `surface.sqlite.compact-copy-<time>` or `surface.sqlite.compact-<time>`.
-As after any killed run, the next run refuses until the lock is removed. It does not use a
-left-over copy again, and the copy can be deleted. With `--swap`, a compacted copy that is not a
-regular file when it is synced, a directory included, is refused with `is not a regular file;
-nothing was replaced`, and the store stays as it was. A copy that cannot be renamed over the store
-fails with `nothing was replaced`, and the backup name made for it is removed again. A copy that is
-replaced after that sync is found once it has been renamed over the store: the original goes back
-in place, and the command fails with `the compacted copy changed before the swap` and says where
-the original is. It does the same, with `the store path could not be read after the swap`, when
-the store path cannot be read after the rename.
+once with `disk I/O error`. A run ended this way has not changed the store. It leaves
+`surface.sqlite.maintenance`, and any copy it had started: `surface.sqlite.compact-copy-<time>` or
+`surface.sqlite.compact-<time>`. As after any killed run, the next run refuses until the lock is
+removed. It does not use a left-over copy again, and the copy can be deleted. The work after the
+opens has no limit, because its time grows with the store. That includes the two copy steps, the
+SQLite backup that writes `surface.sqlite.compact-copy-<time>` and the `VACUUM INTO` that writes
+`surface.sqlite.compact-<time>`, since each opens its file and copies into it in one step. If that
+file is swapped for a FIFO the user cannot write, the step waits without end and prints nothing.
+The store is unchanged. Ctrl-C stops the command and leaves the lock and the FIFO, plus the full
+`compact-copy-<time>` when the wait was in `VACUUM INTO`, and they are cleared the same way. With
+`--swap`, a compacted copy that is not a regular file when it is synced, a directory included, is
+refused with `is not a regular file; nothing was replaced`, and one that cannot be opened for that
+sync fails with `could not be opened for its sync (<code>); nothing was replaced`. In both the
+store stays as it was. When the copy
+cannot be renamed over the store, the backup name made for it is removed again and the command
+fails with `nothing was replaced`, with two exceptions. If the store path no longer holds the
+original, the backup name is kept and the error ends `the original store is kept at <backup>`. If
+the backup name cannot be removed, it is left, the error still ends `nothing was replaced`, and a
+line on standard error says `could not remove <backup>`. When the store path does not hold the
+synced copy after the rename, because the copy or the store path was replaced, the command puts
+the original back in place when it can and fails with `what is at the store path after the swap is
+not the compacted copy that was checked`, saying where the original is. It does the same, with
+`the store path could not be read after the swap`, when the store path cannot be read after the
+rename.
 
 The Codex provider queues each message for thread `<UUID>` by starting
 `codex app-server --listen stdio://` in the bound workspace and sending `initialize` and then

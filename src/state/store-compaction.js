@@ -110,7 +110,13 @@ function verifyCompacted({ dbPath, outputPath, removed, before, inputs, readTime
 
 // Non-blocking and type-checked, so a pipe or directory swapped in for the copy is refused rather than waited on or renamed over the store.
 function syncedDescriptor(file, allowDirectory = false) {
-  const descriptor = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+  let descriptor;
+  try { descriptor = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK); }
+  catch (error) {
+    // The folder is synced after the rename, when the store has been replaced.
+    if (allowDirectory) throw error;
+    throw new Error(`${file} could not be opened for its sync (${error?.code || error?.message}); nothing was replaced`, { cause: error });
+  }
   try {
     const stat = fs.fstatSync(descriptor);
     if (!stat.isFile() && !(allowDirectory && stat.isDirectory())) throw new Error(`${file} is not a regular file; nothing was replaced`);
@@ -170,7 +176,9 @@ function swapIn({ dbPath, outputPath, identity, stamp }) {
     let placed;
     try { placed = fs.lstatSync(dbPath); }
     catch (error) { putOriginalBack(dbPath, backupPath, `the store path could not be read after the swap (${error?.code || error?.message})`); }
-    if (placed.dev !== copy.dev || placed.ino !== copy.ino) putOriginalBack(dbPath, backupPath, 'the compacted copy changed before the swap');
+    if (placed.dev !== copy.dev || placed.ino !== copy.ino) {
+      putOriginalBack(dbPath, backupPath, 'what is at the store path after the swap is not the compacted copy that was checked');
+    }
   } finally { fs.closeSync(synced); }
   try { fsyncPath(path.dirname(dbPath)); }
   catch (error) {

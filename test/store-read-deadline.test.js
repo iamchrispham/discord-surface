@@ -28,7 +28,7 @@ if (request.slowCheckMs) {
 }
 const fs = require('node:fs');
 const COPY = /\\.compact-[0-9TZ-]+$/;
-if (request.changeCopyAfterSync || request.removeStoreAfterRename || request.copyAsDirectory || request.replaceStoreAfterLink) {
+if (request.changeCopyAfterSync || request.removeStoreAfterRename || request.copyAfterChmod || request.replaceStoreAfterLink) {
   new (require('node:worker_threads').Worker)("setTimeout(() => process.kill(process.pid, 'SIGKILL'), 25000);", { eval: true }).unref();
 }
 if (request.changeCopyAfterSync) {
@@ -61,14 +61,20 @@ if (request.replaceStoreAfterLink) {
     }
   };
 }
-if (request.copyAsDirectory) {
+if (request.copyAfterChmod === 'socket') {
+  // A name relative to the store's folder keeps the socket address under the platform's length limit.
+  process.chdir(require('node:path').dirname(request.dbPath));
+  require('node:net').createServer().listen('copy.sock').unref();
+}
+if (request.copyAfterChmod) {
   const { chmodSync } = fs;
   fs.chmodSync = (file, ...rest) => {
     chmodSync(file, ...rest);
-    if (COPY.test(String(file))) {
-      fs.unlinkSync(file);
-      fs.mkdirSync(file);
-    }
+    if (!COPY.test(String(file))) return;
+    fs.unlinkSync(file);
+    if (request.copyAfterChmod === 'directory') fs.mkdirSync(file);
+    if (request.copyAfterChmod === 'dangling') fs.symlinkSync(file + '.gone', file);
+    if (request.copyAfterChmod === 'socket') fs.renameSync('copy.sock', file);
   };
 }
 const fail = error => { process.stderr.write('discord-surface: ' + error.message + '\\n'); process.exitCode = 1; };
@@ -191,7 +197,7 @@ test('compact-store --swap puts the original store back when the compacted copy 
   const result = await run({ command: 'compact-store', dbPath, swap: true, readTimeoutMs: BOUND_MS, changeCopyAfterSync: 'fifo' }, process.env);
   assert.equal(result.status, 1, `compact-store --swap ended ${result.status} (${result.signal}): ${result.stdout}${result.stderr}`);
   assert.equal(result.stdout, '');
-  const backup = result.stderr.match(/the compacted copy changed before the swap, so the original store is back in place; its backup is kept at (\S+)\n/)?.[1];
+  const backup = result.stderr.match(/what is at the store path after the swap is not the compacted copy that was checked, so the original store is back in place; its backup is kept at (\S+)\n/)?.[1];
   assert.ok(backup, result.stderr);
   assert.ok(fs.lstatSync(dbPath).isFile(), 'the store path does not hold a regular file');
   assert.equal(sha256(dbPath), before);
@@ -216,13 +222,29 @@ test('compact-store --swap puts the original store back when the store path is r
 test('compact-store --swap refuses a compacted copy swapped for a directory before it links the backup', async t => {
   const { dir, dbPath } = store(t);
   const before = sha256(dbPath);
-  const result = await run({ command: 'compact-store', dbPath, swap: true, readTimeoutMs: BOUND_MS, copyAsDirectory: true }, process.env);
+  const result = await run({ command: 'compact-store', dbPath, swap: true, readTimeoutMs: BOUND_MS, copyAfterChmod: 'directory' }, process.env);
   assert.equal(result.status, 1, `compact-store --swap ended ${result.status} (${result.signal}): ${result.stdout}${result.stderr}`);
   const copy = result.stderr.match(/discord-surface: (\S+) is not a regular file; nothing was replaced\n/)?.[1];
   assert.ok(copy, result.stderr);
   assert.ok(fs.lstatSync(copy).isDirectory(), 'the refused copy is the directory swapped in');
   assert.equal(sha256(dbPath), before);
   assert.deepEqual(fs.readdirSync(dir).sort(), ['surface.sqlite', path.basename(copy)]);
+});
+
+test('compact-store --swap names the compacted copy and replaces nothing when the copy cannot be opened for its sync', async t => {
+  for (const copyAfterChmod of ['missing', 'dangling', 'socket']) {
+    await t.test(copyAfterChmod, async t => {
+      const { dir, dbPath } = store(t);
+      const before = fs.readFileSync(dbPath);
+      const result = await run({ command: 'compact-store', dbPath, swap: true, readTimeoutMs: BOUND_MS, copyAfterChmod }, process.env);
+      assert.equal(result.status, 1, `compact-store --swap ended ${result.status} (${result.signal}): ${result.stdout}${result.stderr}`);
+      const code = result.stderr.match(/^discord-surface: \S+\/surface\.sqlite\.compact-[0-9TZ-]+ could not be opened for its sync \(([^)]+)\); nothing was replaced\n$/)?.[1];
+      assert.ok(code, result.stderr);
+      if (copyAfterChmod !== 'socket') assert.equal(code, 'ENOENT');
+      assert.deepEqual(fs.readFileSync(dbPath), before, 'the store changed');
+      assert.deepEqual(storeFiles(dir), ['surface.sqlite file'], 'a backup name or copy was left');
+    });
+  }
 });
 
 test('compact-store --swap removes the backup name and replaces nothing when the compacted copy is removed before its rename', async t => {
@@ -330,17 +352,20 @@ function boundedOpens(text) {
   return bounded;
 }
 
-test('every store open in src is listed, and each read-only one is bounded by the store read deadline', () => {
-  const sources = directory => fs.readdirSync(directory, { withFileTypes: true }).flatMap(entry => {
+function sources(directory = path.join(ROOT, 'src')) {
+  return fs.readdirSync(directory, { withFileTypes: true }).flatMap(entry => {
     const full = path.join(directory, entry.name);
     if (entry.isDirectory()) return sources(full);
     return /\.(?:c|m)?[jt]s$/.test(entry.name) && !entry.name.endsWith('.d.ts') ? [full] : [];
   });
+}
+
+test('every store open in src is listed, and each read-only one is bounded by the store read deadline', () => {
   const found = {};
-  for (const file of sources(path.join(ROOT, 'src'))) {
+  for (const file of sources()) {
     const text = fs.readFileSync(file, 'utf8');
     const relative = path.relative(ROOT, file);
-    assert.doesNotMatch(text, /\b(?:DatabaseSync|SurfaceState|openState)\s*:/,
+    assert.doesNotMatch(text, /\b(?:DatabaseSync|SurfaceState|openState)(?:\s*:|\s+as\b)/,
       `${relative} renames a store opener, which hides its opens from this list: list the open under its own name`);
     const count = text.match(STORE_OPEN)?.length ?? 0;
     if (!count) continue;
@@ -352,4 +377,24 @@ test('every store open in src is listed, and each read-only one is bounded by th
   }
   const expected = Object.fromEntries(Object.entries(STORE_OPENS).map(([file, [count, bounded]]) => [file, [count, bounded]]));
   assert.deepEqual(found, expected, 'store opens changed: list the file with its opens and bounded opens, and bound a read-only open with withinStoreReadDeadline');
+});
+
+// A limit on either call would also end a healthy copy of a large store.
+const COPY_STEP = /\bbackup\(|VACUUM INTO/g;
+const NO_LIMIT = 'opens its target and copies in one step, so it has no limit: issue #701';
+const COPY_STEPS = {
+  'src/state/store-compaction.js backup(': NO_LIMIT,
+  'src/state/store-compaction.js VACUUM INTO': NO_LIMIT
+};
+
+test('every copy step in src that opens its own target is listed with why it has no limit', () => {
+  const found = {};
+  for (const file of sources()) {
+    for (const [step] of fs.readFileSync(file, 'utf8').matchAll(COPY_STEP)) {
+      const site = `${path.relative(ROOT, file)} ${step}`;
+      found[site] = (found[site] ?? 0) + 1;
+    }
+  }
+  assert.deepEqual(found, Object.fromEntries(Object.keys(COPY_STEPS).map(site => [site, 1])),
+    'copy steps changed: list each backup( call and VACUUM INTO statement in COPY_STEPS with why it has no limit');
 });
