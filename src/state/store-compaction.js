@@ -109,13 +109,36 @@ function verifyCompacted({ dbPath, outputPath, removed, before, inputs, readTime
 }
 
 // Non-blocking and type-checked, so a pipe swapped in for the copy is refused rather than waited on and renamed over the store.
-function fsyncPath(file) {
+function syncedDescriptor(file) {
   const descriptor = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
   try {
     const stat = fs.fstatSync(descriptor);
     if (!stat.isFile() && !stat.isDirectory()) throw new Error(`${file} is not a regular file; nothing was replaced`);
     fs.fsyncSync(descriptor);
-  } finally { fs.closeSync(descriptor); }
+    return descriptor;
+  } catch (error) {
+    fs.closeSync(descriptor);
+    throw error;
+  }
+}
+
+function fsyncPath(file) {
+  fs.closeSync(syncedDescriptor(file));
+}
+
+function putOriginalBack(dbPath, backupPath) {
+  const changed = 'the compacted copy changed before the swap';
+  try { fs.renameSync(backupPath, dbPath); }
+  catch (error) {
+    throw new Error(`${changed} and putting the original store back failed (${error?.code || error?.message}): the original is intact at ${backupPath}; `
+      + `stop every process that uses the store and rename it over ${dbPath}`, { cause: error });
+  }
+  try { fs.linkSync(dbPath, backupPath); }
+  catch (error) {
+    throw new Error(`${changed}, so the original store is back in place, but keeping its backup at ${backupPath} failed (${error?.code || error?.message})`,
+      { cause: error });
+  }
+  throw new Error(`${changed}, so the original store is back in place; its backup is kept at ${backupPath}`);
 }
 
 function swapIn({ dbPath, outputPath, identity, stamp }) {
@@ -124,10 +147,16 @@ function swapIn({ dbPath, outputPath, identity, stamp }) {
   const journal = JOURNAL_SUFFIXES.map(suffix => `${dbPath}${suffix}`).find(file => fs.existsSync(file));
   if (journal) throw new Error(`${journal} exists; nothing was replaced`);
   fs.chmodSync(outputPath, 0o600);
-  fsyncPath(outputPath);
+  // Held open to the comparison, so the synced copy's inode cannot be reused by whatever replaces its name.
+  const synced = syncedDescriptor(outputPath);
   const backupPath = `${dbPath}.before-compact-${stamp}`;
-  fs.linkSync(dbPath, backupPath);
-  fs.renameSync(outputPath, dbPath);
+  try {
+    fs.linkSync(dbPath, backupPath);
+    fs.renameSync(outputPath, dbPath);
+    const copy = fs.fstatSync(synced);
+    const placed = fs.lstatSync(dbPath);
+    if (placed.dev !== copy.dev || placed.ino !== copy.ino) putOriginalBack(dbPath, backupPath);
+  } finally { fs.closeSync(synced); }
   try { fsyncPath(path.dirname(dbPath)); }
   catch (error) {
     // Still a failure for scripts, but worded so the operator neither swaps again nor restores.

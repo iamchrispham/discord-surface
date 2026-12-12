@@ -220,7 +220,8 @@ reaches it prints `discord-surface: compact-store database read timed out after 
 the way a killed run does.
 
 If it is killed, other commands open the store again, and the next run refuses until you remove
-`surface.sqlite.maintenance` and any `surface.sqlite.compact-*` files. A run killed after it
+`surface.sqlite.maintenance`. The next run does not use any `surface.sqlite.compact-*` files a
+killed run left, and they can be deleted. A run killed after it
 names the original `surface.sqlite.before-compact-<time>` and before it replaces the store
 leaves that name pointing at the live store, not at a copy. `ls -i surface.sqlite
 surface.sqlite.before-compact-*` then prints the same inode number for both, and the extra name

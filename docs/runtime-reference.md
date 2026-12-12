@@ -450,10 +450,13 @@ happens when its path is swapped for a FIFO after the command checks it, the com
 `discord-surface: compact-store database read timed out after 15000 ms` and ends itself with
 SIGKILL, so a shell reports exit status 137. The checks after the opens have no limit, because
 their time grows with the store. A run ended this way has not changed the store. It leaves
-`surface.sqlite.maintenance` and its `surface.sqlite.compact-<time>` copy, and the next run refuses
-until both are removed, as after any killed run. With `--swap`, a compacted copy that is no longer
-a regular file when it is synced is refused with `is not a regular file; nothing was replaced`,
-and the store stays as it was.
+`surface.sqlite.maintenance` and its `surface.sqlite.compact-<time>` copy. As after any killed
+run, the next run refuses until the lock is removed. It does not use the left-over copy again, and
+the copy can be deleted. With `--swap`, a compacted copy that is no longer a regular file when it
+is synced is refused with `is not a regular file; nothing was replaced`, and the store stays as it
+was. A copy that is replaced after that sync is found once it has been renamed over the store: the
+original goes back in place, and the command fails with `the compacted copy changed before the
+swap` and says where the original is.
 
 The Codex provider queues each message for thread `<UUID>` by starting
 `codex app-server --listen stdio://` in the bound workspace and sending `initialize` and then

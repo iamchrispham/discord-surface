@@ -1,6 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -23,6 +24,21 @@ if (request.slowCheckMs) {
   prototype.prepare = function (sql, ...rest) {
     if (/integrity_check/.test(sql)) { const until = Date.now() + request.slowCheckMs; while (Date.now() < until); }
     return prepare.call(this, sql, ...rest);
+  };
+}
+if (request.changeCopyAfterSync) {
+  const fs = require('node:fs');
+  new (require('node:worker_threads').Worker)("setTimeout(() => process.kill(process.pid, 'SIGKILL'), 25000);", { eval: true }).unref();
+  const { linkSync } = fs;
+  let changed = false;
+  fs.linkSync = (from, to, ...rest) => {
+    const copy = String(to).replace('.before-compact-', '.compact-');
+    if (!changed && copy !== String(to)) {
+      changed = true;
+      fs.unlinkSync(copy);
+      require('node:child_process').execFileSync('mkfifo', ['-m', '600', copy]);
+    }
+    return linkSync(from, to, ...rest);
   };
 }
 const fail = error => { process.stderr.write('discord-surface: ' + error.message + '\\n'); process.exitCode = 1; };
@@ -130,6 +146,24 @@ test('compact-store --swap refuses a compacted copy swapped for a FIFO before it
   assert.deepEqual(storeFiles(dir), ['surface.sqlite file']);
 });
 
+const sha256 = file => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+
+// The backup link marks the gap between the copy's sync and the rename, so the runner swaps the copy for a FIFO there.
+test('compact-store --swap puts the original store back when the compacted copy changes between its sync and the swap', async t => {
+  const { dir, dbPath } = store(t);
+  const before = sha256(dbPath);
+  const result = await run({ command: 'compact-store', dbPath, swap: true, readTimeoutMs: BOUND_MS, changeCopyAfterSync: true }, process.env);
+  assert.equal(result.status, 1, `compact-store --swap ended ${result.status} (${result.signal}): ${result.stdout}${result.stderr}`);
+  assert.equal(result.stdout, '');
+  const backup = result.stderr.match(/the compacted copy changed before the swap, so the original store is back in place; its backup is kept at (\S+)\n/)?.[1];
+  assert.ok(backup, result.stderr);
+  assert.ok(fs.lstatSync(dbPath).isFile(), 'the store path does not hold a regular file');
+  assert.equal(sha256(dbPath), before);
+  assert.equal(sha256(backup), before);
+  assert.deepEqual(storeFiles(dir), ['surface.sqlite file', `${path.basename(backup).replace(/compact-[0-9TZ-]+$/, 'compact-<time>')} file`]);
+  assert.match(path.basename(backup), /^surface\.sqlite\.before-compact-[0-9TZ-]+$/);
+});
+
 test('the store read deadline covers only the open, so a slow check of a healthy store runs past it', async t => {
   const { dbPath } = store(t);
   const compaction = await run({ command: 'compact-store', dbPath, swap: false, readTimeoutMs: 300, slowCheckMs: 600 }, process.env);
@@ -163,16 +197,37 @@ test('a store read with no positive whole deadline is refused before it reads', 
   }
 });
 
-// Every read-only SQLite open in src, by file. A new one is bounded by withinStoreReadDeadline, directly or through
-// the readDeadline option of a SurfaceState open, and listed here.
-const READ_ONLY_OPENS = {
-  'src/cli/peer-result.js': 1,
-  'src/courier-input.js': 1,
-  'src/state.js': 1,
-  'src/state/store-compaction.js': 3
+// Every file in src that opens a store, by the spellings that open one, with its count and why none of its opens can
+// wait without end on a FIFO at the path. A read-only open waits for a writer, so it is BOUNDED by withinStoreReadDeadline,
+// directly or through a SurfaceState readDeadline.
+const STORE_OPEN = /new DatabaseSync\(|new SurfaceState\(|\bopenState\(/g;
+const BOUNDED = 'bounded';
+const READ_WRITE = 'read-write only: opening a FIFO read-write returns at once, and SQLite then fails it (disk I/O error)';
+const STORE_OPENS = {
+  'src/cli.js': [9, 'read-write at its own calls; openState passes its caller\'s options to SurfaceState, which bounds a read-only open by readDeadline'],
+  'src/cli/binding-commands.js': [3, READ_WRITE],
+  'src/cli/board-refresh-commands.js': [1, READ_WRITE],
+  'src/cli/claude-listeners.js': [2, READ_WRITE],
+  'src/cli/conductor-handoff.js': [3, READ_WRITE],
+  'src/cli/direct-post-commands.js': [3, READ_WRITE],
+  'src/cli/native-completion-commands.js': [3, READ_WRITE],
+  'src/cli/ordinary-handoff.js': [1, READ_WRITE],
+  'src/cli/peer-result.js': [1, BOUNDED],
+  'src/cli/provision-commands.js': [1, READ_WRITE],
+  'src/cli/recovery-commands.js': [3, READ_WRITE],
+  'src/cli/runtime-lifecycle.js': [2, READ_WRITE],
+  'src/cli/ticket-thread-commands.js': [2, READ_WRITE],
+  'src/cli/watcher-commands.js': [3, READ_WRITE],
+  'src/courier-guard.js': [1, READ_WRITE],
+  'src/courier-input.js': [1, BOUNDED],
+  'src/ordinary-bind/codex.js': [3, READ_WRITE],
+  'src/ordinary-bind/index.js': [3, READ_WRITE],
+  'src/peer/server.js': [1, READ_WRITE],
+  'src/state.js': [2, BOUNDED],
+  'src/state/store-compaction.js': [5, BOUNDED]
 };
 
-test('every read-only store open in src is bounded by the store read deadline', () => {
+test('every store open in src is listed, and each read-only one is bounded by the store read deadline', () => {
   const sources = directory => fs.readdirSync(directory, { withFileTypes: true }).flatMap(entry => {
     const full = path.join(directory, entry.name);
     if (entry.isDirectory()) return sources(full);
@@ -181,11 +236,14 @@ test('every read-only store open in src is bounded by the store read deadline', 
   const found = {};
   for (const file of sources(path.join(ROOT, 'src'))) {
     const text = fs.readFileSync(file, 'utf8');
-    const count = text.match(/readOnly: true/g)?.length ?? 0;
+    const count = text.match(STORE_OPEN)?.length ?? 0;
     if (!count) continue;
     const relative = path.relative(ROOT, file);
     found[relative] = count;
-    assert.match(text, /withinStoreReadDeadline\(|readDeadline: \{/, `${relative} opens the store read-only without the store read deadline`);
+    if (STORE_OPENS[relative]?.[1] === BOUNDED) {
+      assert.match(text, /withinStoreReadDeadline\(|readDeadline: \{/, `${relative} opens the store read-only without the store read deadline`);
+    }
   }
-  assert.deepEqual(found, READ_ONLY_OPENS, 'read-only store opens changed: bound a new one with withinStoreReadDeadline and list it here');
+  const expected = Object.fromEntries(Object.entries(STORE_OPENS).map(([file, [count]]) => [file, count]));
+  assert.deepEqual(found, expected, 'store opens changed: list the file with its count, and bound a read-only open with withinStoreReadDeadline');
 });
