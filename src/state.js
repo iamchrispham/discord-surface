@@ -1506,8 +1506,20 @@ class SurfaceState {
     return rowsListingOutOfRange(this.db, 'SELECT * FROM receipts ORDER BY id', [], unreadable, OUT_OF_RANGE_ROWS.RECEIPT);
   }
 
-  listReceiptsOfKind(kind, unreadable) {
-    return rowsListingOutOfRange(this.db, 'SELECT * FROM receipts WHERE kind=? ORDER BY id', [kind], unreadable, OUT_OF_RANGE_ROWS.RECEIPT);
+  listReceiptsOfKind(kind, unreadable, messageId) {
+    const sql = messageId === undefined
+      ? 'SELECT * FROM receipts WHERE kind=? ORDER BY id'
+      : 'SELECT * FROM receipts WHERE kind=? AND discord_id=? ORDER BY id';
+    const params = messageId === undefined ? [kind] : [kind, messageId];
+    return rowsListingOutOfRange(this.db, sql, params, unreadable, OUT_OF_RANGE_ROWS.RECEIPT);
+  }
+
+  compactReofferAttempt(messageId, detail, supersededReceiptIds) {
+    this.transaction(() => {
+      this.receipt(messageId, 'claude-reoffer-attempt', detail);
+      const remove = this.db.prepare('DELETE FROM receipts WHERE id=? AND discord_id=?');
+      for (const id of supersededReceiptIds) remove.run(id, messageId);
+    });
   }
 
   agentMessageReceiptsFor(id) {
