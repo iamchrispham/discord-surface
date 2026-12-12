@@ -257,6 +257,17 @@ export function isPreAdoptionRetryableThread(enrollment: ThreadEnrollment | null
     (isRetryableFetchBoundary(THREAD_STATES.UNAVAILABLE, enrollment.detail) || isInterruptedRetryBoundary(enrollment)));
 }
 
+export function isRetryableThreadBoundary(enrollment: ThreadEnrollment | null | undefined): boolean {
+  if (!enrollment?.active) return false;
+  return isPreAdoptionRetryableThread(enrollment) || isRetryableIntakeBoundary({
+    state: enrollment.state,
+    detail: enrollment.detail,
+    gap_from: enrollment.gapFrom,
+    gap_to: enrollment.gapTo,
+    recovered_through_id: enrollment.recoveredThroughId
+  });
+}
+
 export interface BaselineRefusalInput {
   /**
    * Historical starting bound proved by the owned snapshot (`recovered_through_id`

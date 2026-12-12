@@ -6,8 +6,7 @@ import {
   failedThreadLookupState,
   isDeletedChannelError,
   isDiscordAccessRefusal,
-  isPreAdoptionRetryableThread,
-  isRetryableIntakeBoundary,
+  isRetryableThreadBoundary,
   recoveryFetch,
   recoveryKind,
   refusesUnqualifiedBaseline,
@@ -135,13 +134,6 @@ interface ThreadGateway {
 
 type WaitOperation = <T>(operation: () => Promise<T>, signal: AbortSignal, deadline: number) => Promise<T>;
 const compareIds = (a: string, b: string) => BigInt(a) < BigInt(b) ? -1 : BigInt(a) > BigInt(b) ? 1 : 0;
-const isRetryableThreadBoundary = (enrollment: ThreadEnrollment) => isRetryableIntakeBoundary({
-  state: enrollment.state,
-  detail: enrollment.detail,
-  gap_from: enrollment.gapFrom,
-  gap_to: enrollment.gapTo,
-  recovered_through_id: enrollment.recoveredThroughId
-});
 
 interface ThreadEnrollmentSnapshot {
   binding: ThreadBinding;
@@ -194,10 +186,8 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
   const parent = gateway.state.getMessageRoute(enrollment.parentChannelId);
   if (!parent?.ready) return false;
   const binding = parent.binding;
-  const retryableBoundary = isRetryableThreadBoundary(enrollment);
+  const retryableHold = isRetryableThreadBoundary(enrollment);
   const discoveryHistory = isDiscoveredThreadHistoryPending(enrollment);
-  const preAdoptionRetryBoundary = isPreAdoptionRetryableThread(enrollment);
-  const retryableHold = retryableBoundary || preAdoptionRetryBoundary;
   if (!checkpointOnly && [THREAD_STATES.GAP, THREAD_STATES.UNAVAILABLE].some(state => state === enrollment.state) &&
       !retryableHold) return false;
   let ownedEnrollment = enrollment;
@@ -407,11 +397,7 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
       }
       if (kind === 'stale') {
         const currentEnrollment = gateway.state.getThreadEnrollment(enrollment.threadId);
-        const retryable = currentEnrollment?.active && (
-          isRetryableThreadBoundary(currentEnrollment) ||
-          isPreAdoptionRetryableThread(currentEnrollment)
-        );
-        if (retryable && gateway.recoverTransport) {
+        if (isRetryableThreadBoundary(currentEnrollment) && gateway.recoverTransport) {
           handOffFailure(gateway.recoverTransport('thread boundary retry', epoch, threadIds, deadline));
         }
         return false;

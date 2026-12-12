@@ -31,9 +31,9 @@ import {
   type DecisionTransportOutcome
 } from '../state/decision';
 import { PENDING_STATES } from '../state/decision/reducer';
-import { THREAD_STATES } from '../state/thread-enrollment';
+import { THREAD_STATES, type ThreadEnrollment } from '../state/thread-enrollment';
 import type { Readiness } from '../topic';
-import { isRetryableFetchBoundary } from './recovery-fetch';
+import { isRetryableThreadBoundary } from './recovery-fetch';
 
 const { MESSAGE_STATES } = require('../../src/state') as {
   MESSAGE_STATES: Readonly<{ ACCEPTED: string; REPLY_FAILED: string }>;
@@ -56,7 +56,7 @@ export interface DecisionConsumerState {
   getMessageRoute(channelId: string): {
     binding: DecisionBinding;
     ready?: boolean;
-    enrollment?: { state: string; detail?: string | null } | null;
+    enrollment?: ThreadEnrollment | null;
   } | null;
   getDecisionPresentation(presentationId: string): DecisionPresentation | null;
   admitDecisionClickAndBeginCallback(input: {
@@ -86,6 +86,7 @@ export interface DecisionConsumerState {
   recordDecisionProjectionOutcome(interactionId: string, outcome: DecisionTransportOutcome, reason?: string): unknown;
   getMessage(messageId: string): DecisionMessage | null;
   listDecisionPendingWork(): DecisionClick[];
+  listDecisionAnswersFromRetiredThreads?(): DecisionClick[];
   decisionRecoveryWork?(channelIds: Set<string> | null): DecisionClick[];
 }
 
@@ -149,8 +150,8 @@ const DECISION_ANSWER_LIMIT = 10000;
 const DECISION_REFERENCE_LIMIT = 512;
 
 // Thread states that refuse plain messages at intake refuse clicks too, except an outage the thread recovers from by itself.
-function threadClickRefusal(enrollment: { state: string; detail?: string | null } | null | undefined): DecisionReason | null {
-  if (!enrollment || isRetryableFetchBoundary(enrollment.state, enrollment.detail)) return null;
+function threadClickRefusal(enrollment: ThreadEnrollment | null | undefined): DecisionReason | null {
+  if (!enrollment || isRetryableThreadBoundary(enrollment)) return null;
   if (enrollment.state === THREAD_STATES.GAP) return DECISION_REASONS.THREAD_GAP;
   return enrollment.state === THREAD_STATES.UNAVAILABLE ? DECISION_REASONS.THREAD_UNAVAILABLE : null;
 }
@@ -445,8 +446,10 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
 
   async function recover(signal?: AbortSignal, channelIds: Set<string> | null = null): Promise<DecisionClick[]> {
     const pending = signal?.aborted ? null : state.decisionRecoveryWork?.(channelIds);
-    const work = pending ?? state.listDecisionPendingWork()
-      .filter(click => !channelIds || channelIds.has(click.channelId) || channelIds.has(click.binding.channelId));
+    const inScope = (click: DecisionClick) => !channelIds || channelIds.has(click.channelId) || channelIds.has(click.binding.channelId);
+    // Retirement closes Discord work while still allowing the canonical answer and parent notice to be recorded.
+    const retired = signal?.aborted ? [] : state.listDecisionAnswersFromRetiredThreads?.() ?? [];
+    const work = [...(pending ?? state.listDecisionPendingWork().filter(inScope)), ...retired.filter(inScope)];
     const remaining: DecisionClick[] = [];
     let failed = false;
     let failure: unknown;

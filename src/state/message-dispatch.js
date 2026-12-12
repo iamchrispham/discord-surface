@@ -3,14 +3,16 @@ const { deletedBeforeDecisionHandOff } = require('./decision-failure-notice');
 function createMessageDispatchHandlers({
   BindingError, StaleGenerationError, AuthorizationError, MESSAGE_STATES, READINESS,
   NATIVE_ACK_RECEIPT, DISPATCH_CLAIM_RECEIPT, LISTENER_REFUSAL_PREFIX, parseJson, safeDetail, now, legacyAgentRequestRoute,
-  recordAnswerHandOff
+  recordAnswerHandOff, recordRetiredDecisionClick
 }) {
   const HANDED_OVER = [MESSAGE_STATES.SUBMITTED, MESSAGE_STATES.REPLY_READY, MESSAGE_STATES.REPLYING,
     MESSAGE_STATES.REPLIED, MESSAGE_STATES.REPLY_UNKNOWN];
 
   function settleAnswerHandOff(state, message, reached, options) {
-    if (!message?.decisionResult && !options?.requireClickReceipt) return;
-    if (HANDED_OVER.includes(reached)) recordAnswerHandOff(state, message.id, true, options);
+    if (!message?.decisionResult && !options?.requireClickEvidence) return;
+    if (HANDED_OVER.includes(reached) || (options?.deletedThread && reached === MESSAGE_STATES.AGENT_HANDLED_WITHOUT_POST)) {
+      recordAnswerHandOff(state, message.id, true, options);
+    }
     else if (reached === MESSAGE_STATES.DISPATCH_FAILED || reached === MESSAGE_STATES.REJECTED) {
       recordAnswerHandOff(state, message.id, false, options);
     } else if (reached === MESSAGE_STATES.REPLY_FAILED) {
@@ -201,22 +203,24 @@ function createMessageDispatchHandlers({
     return this.transition(messageId, MESSAGE_STATES.DISPATCHING, MESSAGE_STATES.DISPATCH_FAILED, 'dispatch-failed', error);
   },
 
-  settleAnswerHandOffInTransaction(message, reached) {
+  settleAnswerHandOffInTransaction(message, reached, click) {
     if (typeof message !== 'string') {
       settleAnswerHandOff(this, message, reached);
       return;
     }
     const [answer] = this.readMessages([message]);
     if (answer?.decisionResult) {
-      settleAnswerHandOff(this, answer, reached);
+      settleAnswerHandOff(this, answer, reached ?? answer.state, { deletedThread: true, click });
       return;
     }
     const evidence = this.db.prepare(`SELECT discord_id AS id, provider, native_id AS nativeId,
-      CAST(generation AS TEXT) AS generation FROM messages WHERE discord_id=?`).get(message);
+      CAST(generation AS TEXT) AS generation, state FROM messages WHERE discord_id=?`).get(message);
     if (evidence) {
       const generation = Number(evidence.generation);
       evidence.generation = Number.isSafeInteger(generation) ? generation : null;
-      settleAnswerHandOff(this, evidence, reached, { requireClickReceipt: true });
+      settleAnswerHandOff(this, evidence, reached ?? evidence.state, { requireClickEvidence: true, deletedThread: true, click });
+    } else if (click) {
+      recordRetiredDecisionClick(this, click);
     }
   },
 

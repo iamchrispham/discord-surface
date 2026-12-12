@@ -327,7 +327,7 @@ const messageIntakeHandlers = createMessageIntakeHandlers({
 });
 
 const messageDispatchHandlers = createMessageDispatchHandlers({ BindingError, StaleGenerationError, AuthorizationError, MESSAGE_STATES, READINESS, NATIVE_ACK_RECEIPT, DISPATCH_CLAIM_RECEIPT, LISTENER_REFUSAL_PREFIX, parseJson, safeDetail, now, legacyAgentRequestRoute,
-  recordAnswerHandOff: decisionHandlers.recordAnswerHandOff });
+  recordAnswerHandOff: decisionHandlers.recordAnswerHandOff, recordRetiredDecisionClick: decisionHandlers.recordRetiredClick });
 
 const transportReceiptHandlers = createTransportReceiptHandlers({
   assertText, BindingError, MESSAGE_STATES, INTERACTION_TRANSPORT, READINESS, bindingMatchesExpected,
@@ -1150,6 +1150,14 @@ class SurfaceState {
     return decisionHandlers.pendingWork(this);
   }
 
+  decisionClicksForThreadRetirement(threadId, parentChannelId) {
+    return decisionHandlers.threadRetirementClicks(this, threadId, parentChannelId);
+  }
+
+  listDecisionAnswersFromRetiredThreads() {
+    return decisionHandlers.retiredThreadAnswers(this);
+  }
+
   getTransportReceipt(messageId, transport = null) { return transportReceiptHandlers.getTransportReceipt.apply(this, arguments); }
 
   beginTransportReceipt(messageId, options = {}) { return transportReceiptHandlers.beginTransportReceipt.apply(this, arguments); }
@@ -1202,7 +1210,7 @@ class SurfaceState {
 
   markDispatchFailed(messageId, error) { return messageDispatchHandlers.markDispatchFailed.apply(this, arguments); }
 
-  settleDecisionAnswerInTransaction(message, reached) { return messageDispatchHandlers.settleAnswerHandOffInTransaction.call(this, message, reached); }
+  settleDecisionAnswerInTransaction(message, reached, click) { return messageDispatchHandlers.settleAnswerHandOffInTransaction.call(this, message, reached, click); }
 
   decisionRecoveryWork(channelIds) { return messageDispatchHandlers.decisionRecoveryWork.call(this, channelIds); }
 
