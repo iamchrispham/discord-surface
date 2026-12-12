@@ -993,11 +993,13 @@ check, or an interrupted read or write adds a pass-wide deadline with a delay of
 do not count as refusals. If a retry becomes overdue during a pass, the timer waits one
 second after the pass finishes before checking again.
 
-Each pass checks the listener of every session with an outstanding eligible submission,
-including sessions whose messages are cooling down or whose check just failed. Passes
-run one at a time, handle all due messages, and use one local socket request per identity
-check. In ten simulated minutes starting at startup, one message took 15 listener checks,
-and 20 messages on one session also took 15. Twenty sessions with first refusals spaced
+Passes run one at a time and check sessions with eligible submissions in turn, including
+sessions whose messages are cooling down or whose last check failed. Each listener check
+uses one local socket request. Loss of transport or a stop request can end a pass early,
+leaving any unreached work pending. Transport loss adds a retry deadline one to 60 seconds
+out. A restart checks the remaining submissions that qualify for startup recovery. In ten
+simulated minutes starting at startup, one message took 15 listener checks, and 20 messages
+on one session also took 15. Twenty sessions with first refusals spaced
 50 ms apart took 5,620 checks. Adding a session whose check always failed raised the total
 to 5,901, including 281 failed checks. Revisit the schedule if listener checks show up as
 load on installations with many sessions. [Issue #686](https://github.com/iamchrispham/discord-surface/issues/686)
