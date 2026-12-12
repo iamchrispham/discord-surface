@@ -46,18 +46,29 @@ function releaseTicketOpen(state, claim) {
     { channelId: claim.channelId, ticket: claim.ticket, claimId: claim.claimId }));
 }
 
+function assertTicketThreadBindingCurrent(state, binding) {
+  if (!state.directPostBindingCurrent(binding, null)) throw new Error('The binding changed while the command waited on Discord');
+}
+
+function recordTicketThreadReceipt(state, binding, kind, detail) {
+  state.transaction(() => {
+    assertTicketThreadBindingCurrent(state, binding);
+    state.receipt(null, kind, detail);
+  });
+}
+
 function recordTicketThreadOpened(state, binding, { ticket, threadId, created }) {
   const detail = { channelId: binding.channelId, guildId: binding.guildId, ticket, threadId, created,
     provider: binding.provider, nativeId: binding.nativeId, generation: binding.generation };
-  state.transaction(() => state.receipt(null, TICKET_THREAD_RECEIPT_KINDS.OPENED, detail));
+  recordTicketThreadReceipt(state, binding, TICKET_THREAD_RECEIPT_KINDS.OPENED, detail);
   return detail;
 }
 
 function recordTicketThreadArchived(state, binding, opened) {
-  state.transaction(() => state.receipt(null, TICKET_THREAD_RECEIPT_KINDS.ARCHIVED, {
+  recordTicketThreadReceipt(state, binding, TICKET_THREAD_RECEIPT_KINDS.ARCHIVED, {
     channelId: binding.channelId, ticket: opened.ticket, threadId: opened.threadId,
     provider: binding.provider, nativeId: binding.nativeId, generation: binding.generation
-  }));
+  });
 }
 
 function readTicketThreadDelivery(state, binding, threadId) {
@@ -79,6 +90,7 @@ function readTicketThreadDelivery(state, binding, threadId) {
 }
 
 module.exports = {
-  TICKET_THREAD_RECEIPT_KINDS, claimTicketOpen, findTicketThread, findTicketThreadById, readTicketThreadDelivery, recordTicketThreadArchived,
+  TICKET_THREAD_RECEIPT_KINDS, assertTicketThreadBindingCurrent, claimTicketOpen, findTicketThread, findTicketThreadById,
+  readTicketThreadDelivery, recordTicketThreadArchived,
   recordTicketThreadOpened, releaseTicketOpen
 };

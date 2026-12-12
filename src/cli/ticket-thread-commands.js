@@ -1,13 +1,15 @@
 const { RECOVERY_LIMITS } = require('../state');
 const { readSecret, requireInstalled, waitForRecoveryOperation } = require('../discord');
 const { enrollPublicThread } = require('../discord/thread-enrollment');
-const { caughtMessage, caughtReader, isDeletedChannelError } = require('../discord/recovery-fetch');
+const { isDeletedChannelError } = require('../discord/recovery-fetch');
 const { resolveDirectBinding } = require('../direct-post');
 const { GATEWAY_CAPABILITIES } = require('../ordinary-bind/constants');
 const { completeCommandCleanup } = require('./command-cleanup');
 const { archiveAfterDelivery } = require('./ticket-thread-archive');
+const { OPERATOR_MEMBERSHIP, addTicketThreadOperator } = require('./ticket-thread-operator');
 const {
-  claimTicketOpen, findTicketThread, findTicketThreadById, readTicketThreadDelivery, recordTicketThreadArchived,
+  assertTicketThreadBindingCurrent: assertStillBound, claimTicketOpen, findTicketThread, findTicketThreadById,
+  readTicketThreadDelivery, recordTicketThreadArchived,
   recordTicketThreadOpened, releaseTicketOpen
 } = require('../state/ticket-threads');
 
@@ -21,59 +23,6 @@ function ticketName(value) {
 
 const byDiscordId = (left, right) => (BigInt(left.id) < BigInt(right.id) ? -1 : 1);
 
-const OPERATOR_MEMBERSHIP = Object.freeze({ ADDED: 'added', ALREADY_MEMBER: 'already-member', NOT_ADDED: 'not-added' });
-
-function notAdded(error) {
-  const read = caughtReader(error);
-  const status = read('status');
-  const message = caughtMessage(error, read);
-  if (typeof status === 'number' && !(status >= 500 && status < 600)) {
-    return { status: OPERATOR_MEMBERSHIP.NOT_ADDED, reason: message };
-  }
-  const detail = typeof status === 'number' ? 'Discord returned a server error' : 'No answer from Discord';
-  return { status: OPERATOR_MEMBERSHIP.NOT_ADDED,
-    reason: `${detail} (${message}), so the operator may or may not be a member. Open the ticket again to check.` };
-}
-
-async function isOperatorMember(thread, operatorId) {
-  try {
-    await thread.members.fetch({ member: operatorId, force: true });
-    return true;
-  } catch (error) {
-    const read = caughtReader(error);
-    if (read('status') !== 404 || isDeletedChannelError(error, read)) throw error;
-    return false;
-  }
-}
-
-// Discord lists a thread under its channel only for its members. The notice it posts for the add is refused by intake.
-async function addOperator(client, thread, operatorId, { PermissionFlagsBits }, { reopenForOperator, assertCurrent }) {
-  if (await isOperatorMember(thread, operatorId)) return { status: OPERATOR_MEMBERSHIP.ALREADY_MEMBER };
-  if (thread.archived === true && !reopenForOperator) {
-    return { status: OPERATOR_MEMBERSHIP.NOT_ADDED,
-      reason: 'The thread is archived. Use thread-open with --reopen-for-operator to leave it active and add the operator.' };
-  }
-  const permissions = thread.permissionsFor?.(client.user);
-  if (!permissions?.has(PermissionFlagsBits.SendMessagesInThreads)) {
-    return { status: OPERATOR_MEMBERSHIP.NOT_ADDED, reason: 'Adding the operator to the thread requires the Send Messages in Threads permission' };
-  }
-  if (thread.archived === true) {
-    if (thread.locked === true && !permissions.has(PermissionFlagsBits.ManageThreads)) {
-      return { status: OPERATOR_MEMBERSHIP.NOT_ADDED, reason: 'Reopening a locked ticket thread requires the Manage Threads permission' };
-    }
-    assertCurrent();
-    thread = await thread.setArchived(false, 'Reopen ticket for operator membership');
-    assertCurrent();
-    if (thread?.archived !== false) {
-      return { status: OPERATOR_MEMBERSHIP.NOT_ADDED, reason: 'Discord did not confirm the thread reopened. Open the ticket again to check.' };
-    }
-    if (await isOperatorMember(thread, operatorId)) return { status: OPERATOR_MEMBERSHIP.ALREADY_MEMBER };
-  }
-  assertCurrent();
-  await thread.members.add(operatorId);
-  return { status: OPERATOR_MEMBERSHIP.ADDED };
-}
-
 function createTicketThreadCommands({ required, openState, print, requestGatewayRecovery, assertOrdinaryPostCaller }) {
 async function callerBinding(state, args, dependencies) {
   const channelId = required(args, 'channel-id');
@@ -85,11 +34,6 @@ async function callerBinding(state, args, dependencies) {
   return binding;
 }
 
-// Every Discord wait can outlast the binding, so each write rechecks the authority checked at the start.
-function assertStillBound(state, binding) {
-  if (!state.directPostBindingCurrent(binding, null)) throw new Error('The binding changed while the command waited on Discord');
-}
-
 async function openOnDiscord({ state, client, binding, ticket, recorded, discord, signal, pending }) {
   if (recorded) {
     try {
@@ -98,7 +42,7 @@ async function openOnDiscord({ state, client, binding, ticket, recorded, discord
       // A recorded thread that was never enrolled was made for this ticket, so it is read from its creation.
       const cutoff = state.getThreadEnrollment(recorded.threadId) ? null : recorded.threadId;
       assertStillBound(state, binding);
-      const enrollment = await enrollPublicThread(state, client, binding.channelId, recorded.threadId, signal, cutoff);
+      const enrollment = await enrollPublicThread(state, client, binding.channelId, recorded.threadId, signal, cutoff, { binding });
       return { thread, threadId: recorded.threadId, created: false, enrollment };
     } catch (error) {
       if (!isDeletedChannelError(error)) throw error;
@@ -134,9 +78,8 @@ async function openOnDiscord({ state, client, binding, ticket, recorded, discord
     }
     pending.createUnresolved = false;
   }
-  assertStillBound(state, binding);
   recordTicketThreadOpened(state, binding, { ticket, threadId: thread.id, created: !orphan });
-  const enrollment = await enrollPublicThread(state, client, binding.channelId, thread.id, signal, thread.id);
+  const enrollment = await enrollPublicThread(state, client, binding.channelId, thread.id, signal, thread.id, { binding });
   return { thread, threadId: thread.id, created: !orphan, enrollment };
 }
 
@@ -170,25 +113,11 @@ async function threadOpen(args, dependencies = {}) {
     });
     const latest = findTicketThreadById(state, binding.channelId, opened.threadId);
     if (latest?.nativeId !== binding.nativeId || latest?.provider !== binding.provider || latest?.generation !== binding.generation) {
-      assertStillBound(state, binding);
       recordTicketThreadOpened(state, binding, { ticket, threadId: opened.threadId, created: false });
     }
-    let operatorMembership;
-    try {
-      const reopenForOperator = args['reopen-for-operator'] === true || args['reopen-for-operator'] === 'true';
-      operatorMembership = await waitForRecoveryOperation(() => addOperator(client, opened.thread, config.operatorId, discord, {
-        reopenForOperator,
-        assertCurrent: () => {
-          controller.signal.throwIfAborted();
-          if (Date.now() >= deadline) throw new Error('Ticket thread open deadline exceeded before updating the thread');
-          assertStillBound(state, binding);
-        }
-      }), controller.signal, deadline);
-    } catch (error) {
-      if (controller.signal.aborted) throw error;
-      assertStillBound(state, binding);
-      operatorMembership = notAdded(error);
-    }
+    const operatorMembership = await addTicketThreadOperator(client, opened.thread, config.operatorId, discord, {
+      signal: controller.signal, deadline, assertBound: () => assertStillBound(state, binding)
+    });
     const result = { ticket, threadId: opened.threadId, parentChannelId: binding.channelId, created: opened.created,
       enrollment: opened.enrollment, gatewayWake, operatorMembership };
     (dependencies.print || print)(result);
@@ -254,8 +183,8 @@ async function threadArchive(args, dependencies = {}) {
         return thread.setArchived(true, `Ticket ${opened.ticket} closed`);
       }, controller.signal, deadline, stop)
     });
-    assertStillBound(state, binding);
     if (outcome.archived) recordTicketThreadArchived(state, binding, opened);
+    else assertStillBound(state, binding);
     const result = { ticket: opened.ticket, threadId, parentChannelId: binding.channelId, ...outcome };
     (dependencies.print || print)(result);
     return result;

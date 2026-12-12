@@ -157,13 +157,21 @@ thread is recorded and enrolled the command adds the operator as a member. It fi
 whether the operator already is one, so a repeat open adds nobody twice. The command posts nothing
 itself. Discord writes one notice in the thread for the add, and intake refuses it like any other
 bot message, so it never reaches the session. The printed result carries `operatorMembership`,
-whose `status` is `added`, `already-member` or `not-added`, with a `reason` for `not-added`. An add
-that fails does not fail the open: the thread stays created, recorded and enrolled. To bring a
-ticket thread opened earlier into line, open its ticket again. If the thread is archived, use
-`thread-open` with `--reopen-for-operator` to reopen it and add the operator if they are still
-missing. Reopening moves the ticket out of the archived list and leaves it active, even if the add
-fails. A plain `thread-open` leaves the thread archived. If a post already reopened it, a plain open
-can add the operator.
+whose `status` is `added`, `already-member` or `not-added`, with a `reason` for `not-added`. Its
+`reopen` is `not-attempted`, `confirmed` when Discord reports the thread active, or `unknown`
+when a reopen was attempted without that confirmation. An add failure keeps the thread recorded
+and enrolled. The next open checks again before attempting another add.
+
+To bring a ticket thread opened earlier into line, open its ticket again. If the thread is
+archived and Discord confirms the operator is missing, the command reopens it, checks membership
+again and adds the operator if they are still missing. An archived thread stays archived when
+the operator is already a member or membership cannot be checked. An open typically comes just
+before a post that would reactivate the thread, so the operator can join before that first post.
+Reopening moves the ticket out of the archived list and keeps it active even if the add fails or
+the session stops before posting. It stays active until archived again. A successful repair
+adds the operator once and writes one join notice. This affects threads opened before PR 658 and
+threads whose add failed. If a post reopens the thread first, the operator stays out until the
+next open of that ticket, which adds them without reopening it again.
 
 Opening the same ticket again in the same binding returns its thread, archived or not, and creates
 nothing. Opens of one ticket run one at a time: a second open while the first is still running
@@ -230,8 +238,9 @@ with an error naming the permission and the thread stays open. Opening also need
 history and send-in-thread permissions that enrollment checks. Adding the operator needs
 Send Messages in Threads on the thread and an active thread, since Discord adds no member to an
 archived one. Reopening a locked thread also needs Manage Threads. If the command cannot add the
-operator, the result says `not-added` and names the reason. A server error on the add can leave
-membership uncertain. Open the ticket again to check.
+operator, the result says `not-added` and names the reason. A server error on the reopen can leave
+the archive state uncertain. A server error on the add can leave membership uncertain. Open the
+ticket again to check.
 
 ## Conductor channels and handoff
 
