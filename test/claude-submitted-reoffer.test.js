@@ -175,6 +175,28 @@ test('a replacement listener receives one notification for a message waiting at 
   assert.deepEqual(f.reofferOutcomes(), []);
 });
 
+test('a handover in this wake prevents another POST to the same listener', { timeout: 10000 }, async t => {
+  const received = [];
+  let posts = 0;
+  const f = listenerWakeFixture(t, {
+    post(...args) {
+      posts += 1;
+      return postUnixJson(...args);
+    }
+  });
+  const markSubmitted = f.state.markSubmitted.bind(f.state);
+  // Isolate reconciliation's recipient evidence from the durable original-recipient fence.
+  t.mock.method(f.state, 'markSubmitted', (id, cursor, marker) => markSubmitted(id, cursor, marker));
+  await f.replaceListener(async event => received.push(event.params.meta.messageId));
+  f.enqueue('102');
+
+  await f.trigger();
+
+  assert.deepEqual(received, ['102']);
+  assert.equal(f.state.submittedListenerInstanceId(f.state.getMessage('102')), undefined);
+  assert.equal(posts, 1, 'the initial POST is the only request on the wire');
+});
+
 test('a suppressed attempt remains fenced across wake controller restarts', { timeout: 10000 }, async t => {
   const received = [];
   const replacement = [];
@@ -562,6 +584,7 @@ function retryWalk(t, ids = ['102']) {
     state: f.state,
     providers: { claude: { async dispatch(message) {
       posts.push([message.id, gates.listener]);
+      if (gates.beforeDispatch) await gates.beforeDispatch(message);
       if (gates.outcome !== 'not_submitted') deliveries.push([message.id, gates.listener]);
       if (gates.outcome === 'throw') throw new Error('POST response lost');
       if (gates.outcome) return { status: gates.outcome, listenerInstanceId: gates.listener };
@@ -631,6 +654,30 @@ function retryWalk(t, ids = ['102']) {
     }
   };
 }
+
+test('an overdue retry waits a full second after the active pass finishes', async t => {
+  const f = retryWalk(t, ['102', '103']);
+  f.gates.beforeDispatch = async message => {
+    if (message.id === '103') {
+      f.advance(2500);
+      f.gates.outcome = 'submitted';
+    }
+  };
+  await f.start();
+  assert.deepEqual(f.posts.map(([id]) => id), ['102', '103']);
+  assert.deepEqual(f.deliveries, [['103', SECOND_INSTANCE]]);
+
+  const [startedAt] = f.checks;
+  const passTimes = () => f.checks.map(at => at - startedAt);
+  f.gates.outcome = 'submitted';
+  await f.tick(0);
+  assert.deepEqual(passTimes(), [0], 'an overdue retry cannot start an immediate pass');
+  await f.tick(999);
+  assert.deepEqual(passTimes(), [0], 'only the initial pass has run before the floor expires');
+  await f.tick(1);
+  assert.deepEqual(passTimes(), [0, 3500]);
+  assert.deepEqual(f.deliveries, [['103', SECOND_INSTANCE], ['102', SECOND_INSTANCE]]);
+});
 
 test('an unready replacement receives the message without a second wake', async t => {
   const f = retryWalk(t);

@@ -974,7 +974,10 @@ result, or with an uncertain result, prevents another offer to that listener. Af
 uncertain result it also skips the listener verified immediately afterward. The offer
 itself does not name a listener instance. A replacement between verification and the
 offer can receive a repeat if the response and second check are lost. Two replacements
-around a lost response can cause a listener that received nothing to be skipped.
+around a lost response can cause a listener that received nothing to be skipped. One
+replacement after the offer is enough if the old listener received it, the response was
+lost, and the new listener answered the follow-up check. Startup and ordinary wakes skip
+that new listener too.
 [Issue #682](https://github.com/iamchrispham/discord-surface/issues/682) tracks those cases.
 
 When a listener confirms that nothing was written, the Gateway starts a retry delay at
@@ -984,12 +987,24 @@ result for each message and listener, along with the count for computing the del
 listener that leaves and returns keeps its own delivery record. A replacement can receive
 its own offer.
 
-One timer schedules the next check. If the transport or route is unready, listener
-verification fails, or a read or write interrupts a pass, the Gateway schedules another
-check with a separate delay of one to 60 seconds. Those failures do not count as refusals.
-Startup and scheduled checks can run while ordinary recovery is waiting. A restart uses the
-saved result to reconstruct the delay. A backward clock step cannot make it wait more than
-60 seconds, and a missing or unreadable result time makes a confirmed no-write retry due.
+One timer schedules the earliest retry. An unready transport or route, a failed identity
+check, or an interrupted read or write adds a pass-wide deadline with a delay of one to
+60 seconds. An earlier message deadline can start the next pass sooner. These failures
+do not count as refusals. If a retry becomes overdue during a pass, the timer waits one
+second after the pass finishes before checking again.
+
+Each pass checks the listener of every session with an outstanding eligible submission,
+including sessions whose messages are cooling down or whose check just failed. Passes
+run one at a time, handle all due messages, and use one local socket request per identity
+check. In ten simulated minutes starting at startup, one message took 15 listener checks,
+and 20 messages on one session also took 15. Twenty sessions with first refusals spaced
+50 ms apart took 5,620 checks. Adding a session whose check always failed raised the total
+to 5,901, including 281 failed checks. Revisit the schedule if listener checks show up as
+load on installations with many sessions. [Issue #686](https://github.com/iamchrispham/discord-surface/issues/686)
+
+Startup and scheduled checks can run while ordinary recovery is waiting. A restart uses
+the saved result to reconstruct the delay. A backward clock step cannot make it wait more
+than 60 seconds, and a missing or unreadable result time makes a confirmed no-write retry due.
 Native acknowledgment, departure from submitted custody, or a change of binding generation
 ends work on that submission. Stop cancels the timer and waits for the active work.
 
