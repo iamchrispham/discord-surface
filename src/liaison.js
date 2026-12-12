@@ -186,8 +186,8 @@ async function runLiaisonDraft({ state, receiptId, signal, timeoutMs = 60000, te
     const answerPath = path.join(tempDir, 'answer.json');
     fs.writeFileSync(schemaPath, `${JSON.stringify(outputSchema())}\n`, { mode: 0o600 });
     const prompt = buildPrompt(normalizedId, facts);
-    const { command, args } = buildCommand({ cwd: tempDir, schemaPath, answerPath, receiptId: normalizedId, facts });
-    const childResult = await runBoundedSpark({ command, args, cwd: tempDir, prompt, signal, timeoutMs, terminationGraceMs, spawnProcess, onSpawn });
+    const { command, args, model } = buildCommand({ cwd: tempDir, schemaPath, answerPath, receiptId: normalizedId, facts });
+    const childResult = await runBoundedSpark({ command, args, model, cwd: tempDir, prompt, signal, timeoutMs, terminationGraceMs, spawnProcess, onSpawn });
     if (!childResult.ok) {
       const { reason, guidance } = childResult;
       return { ...base, status: 'unavailable', reason, ...(guidance ? { error: guidance } : {}) };
