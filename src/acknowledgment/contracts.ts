@@ -37,6 +37,7 @@ export interface AcknowledgmentState {
   getMessage(messageId: string): AcknowledgmentMessage | null | undefined;
   currentMessageBinding(message: AcknowledgmentMessage): AcknowledgmentBinding | null | undefined;
   receipt(discordId: string | null, kind: string, detail: unknown): void;
+  settleDecisionAnswerInTransaction?(message: AcknowledgmentMessage, reached: MessageState): void;
 }
 
 export interface NativeAcknowledgmentInput {
