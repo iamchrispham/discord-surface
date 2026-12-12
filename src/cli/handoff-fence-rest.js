@@ -1,5 +1,6 @@
 'use strict';
 
+const { finished } = require('node:stream/promises');
 const { guardListener, scheduleTimeout } = require('../scheduled-callback');
 
 async function retryDelay(response) {
@@ -9,7 +10,9 @@ async function retryDelay(response) {
     const body = await response.json().catch(() => null);
     seconds = body?.retry_after;
   } else if (typeof response.body?.destroy === 'function') {
+    const retired = finished(response.body, { cleanup: true }).catch(() => {});
     response.body.destroy();
+    await retired;
   } else {
     response.body?.cancel?.()?.catch(() => {});
   }

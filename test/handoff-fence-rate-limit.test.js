@@ -63,6 +63,22 @@ test('one Discord rate limit is waited out within the original fence deadline', 
   assert.deepEqual(requested, [0, 1000]);
 });
 
+test('a rate-limited Undici body is retired before the retry', options, async t => {
+  const { Readable } = require('undici/lib/api/readable');
+  let aborted = 0;
+  const body = new Readable({ resume() {}, abort() { aborted++; } });
+  const limited = { status: 429, headers: rateLimit(1).headers, body };
+  const { requested, post } = setup(t, [limited, json(200, { id: '150' })]);
+  const result = post();
+  result.catch(() => {});
+  await yieldTurn();
+  await yieldTurn();
+  t.mock.timers.tick(1000);
+  assert.equal((await result).id, '150');
+  assert.equal(aborted, 1);
+  assert.deepEqual(requested, [0, 1000]);
+});
+
 test('a rate limit longer than the time remaining is refused immediately', options, async t => {
   const { requested, post } = setup(t, [rateLimit(1)]);
   t.mock.timers.tick(RECOVERY_LIMITS.timeoutMs - 999);
