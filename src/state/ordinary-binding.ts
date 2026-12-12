@@ -195,6 +195,7 @@ export function createOrdinaryBindingHandlers(
       };
       return state.rebind(rebound, {
         intakeCutoff,
+        enrollmentProof: options.enrollmentProof,
         resetIntake: !sessionRootMatches,
         sessionRootOverride: !existing.active && binding.sessionRoot === undefined ? requestedSessionRoot : undefined,
         beforeMutation: options.beforeMutation

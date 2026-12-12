@@ -10,6 +10,13 @@ export const THREAD_STATES = Object.freeze({
 
 export type ThreadState = typeof THREAD_STATES[keyof typeof THREAD_STATES];
 
+export const DISCOVERED_THREAD_HISTORY_PENDING = 'Discovered thread history pending';
+
+export function isDiscoveredThreadHistoryPending(enrollment: Pick<ThreadEnrollment, 'state' | 'detail'>): boolean {
+  return enrollment.state === THREAD_STATES.PENDING &&
+    enrollment.detail?.startsWith(DISCOVERED_THREAD_HISTORY_PENDING) === true;
+}
+
 export const THREAD_DEACTIVATION_DETAILS = Object.freeze({
   UNBOUND: 'parent binding was unbound',
   GENERATION_CHANGED: 'parent binding generation changed',
@@ -85,6 +92,7 @@ export interface ThreadEnrollmentInput {
   parentChannelId: string;
   guildId: string;
   adoptionCutoff?: string | null;
+  discoveryHistory?: boolean;
 }
 
 export interface ThreadEnrollmentCoverageProof {

@@ -250,7 +250,9 @@ test('a stop during a stalled automatic enrollment fetch returns without waiting
   await f.gateway.stop();
   assert.equal(fetchSettled, false);
   assert.equal(f.state.getThreadEnrollment(f.child.id), null);
-  assert.deepEqual(logs.filter(line => line.startsWith('thread enrollment')), [`thread enrollment for ${f.child.id} failed: Discord recovery was stopped`]);
+  const enrollmentLogs = logs.filter(line => line.startsWith('thread enrollment'));
+  assert.ok(enrollmentLogs.some(line => line.includes('Discord recovery was stopped')));
+  assert.ok(enrollmentLogs.some(line => line.includes(f.child.id) && line.includes('message 2001') && line.includes('Discord history')));
 });
 
 test('an enrollment whose fetch settles after its deadline writes nothing, logs the deadline, and the next message enrolls from the earliest held one', { timeout: 10000 }, async t => {
@@ -323,7 +325,7 @@ test('a thread that keeps failing to enroll stops holding at the ceiling, logs e
     f.gateway.boundMessage(message);
     await settle(f);
   }
-  assert.deepEqual(f.gateway.autoEnrollmentRetries.get(f.child.id).map(message => message.id), sent.slice(0, HELD_LIMIT).map(message => message.id));
+  assert.deepEqual(f.gateway.autoEnrollmentRetries.get(f.child.id).waiting.map(message => message.id), sent.slice(0, HELD_LIMIT).map(message => message.id));
   assert.deepEqual(notHeldIds(logs, f.child.id), ['6101', '6102']);
   locked = false;
   f.gateway.boundMessage(last);
@@ -354,7 +356,7 @@ test('messages that reach a stalled enrollment past the ceiling are logged, not 
   f.gateway.boundMessage(sent[0]);
   await started;
   for (const message of sent.slice(1)) f.gateway.boundMessage(message);
-  assert.equal(f.gateway.autoEnrollments.get(f.child.id).length, HELD_LIMIT);
+  assert.equal(f.gateway.autoEnrollments.get(f.child.id).waiting.length, HELD_LIMIT);
   assert.deepEqual(notHeldIds(logs, f.child.id), ['6101', '6102']);
   releaseFetch();
   await settle(f);

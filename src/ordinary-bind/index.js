@@ -14,6 +14,7 @@ const { assertGatewayWakeCompatible } = require('./gateway-capability');
 const { GATEWAY_CAPABILITIES } = require('./constants');
 const { CLAUDE_ENDPOINT_UNAVAILABLE_PREFIX } = require('../ordinary/constants');
 const { readAdoptionCutoff } = require('../discord/history-access');
+const { createFenceCommand } = require('../cli/handoff-fence-command');
 const { caughtMessage } = require('../discord/recovery-fetch');
 const { reconcileProofUnavailableIntake } = require('./proof-recovery');
 const { ordinaryBind } = require('./codex');
@@ -63,6 +64,7 @@ async function ordinaryClaudeBind(args, dependencies = {}) {
   const validate = dependencies.validateClaudeSessionIdentity || validateClaudeSessionIdentity;
   const output = dependencies.print || print;
   let client;
+  let fenceCommand;
   let hadBodyFailure = false;
   try {
     const config = state.requireConfig();
@@ -93,11 +95,11 @@ async function ordinaryClaudeBind(args, dependencies = {}) {
       endpoint: resolvedEndpoint,
       identity: { sessionId, threadId: sessionId, harness: 'claude-code' }
     });
-    const { Client, GatewayIntentBits } = install('discord.js');
-    client = new Client({ intents: [GatewayIntentBits.Guilds] });
-    await client.login(read(config.secretFile));
-    const guild = await client.guilds.fetch(config.guildId);
-    const resolved = await resolveDiscordChannel(guild, channelSelection, config.guildId);
+    fenceCommand = createFenceCommand('ordinary Claude binding', 'ordinary-claude-bind', { requireInstalled: install, readSecret: read });
+    client = fenceCommand.client;
+    await fenceCommand.login(config);
+    const guild = await fenceCommand.wait('fetching the Discord guild', () => client.guilds.fetch(config.guildId));
+    const resolved = await fenceCommand.wait('fetching the Discord channel', () => resolveDiscordChannel(guild, channelSelection, config.guildId));
     const channel = resolved.channel;
     assertSameChannelSelection(channel, args['channel-id'], config.guildId, resolved.fetchedChannels);
     const discordChannel = resolved.discordChannel;
@@ -120,11 +122,14 @@ async function ordinaryClaudeBind(args, dependencies = {}) {
     const existing = state.getBinding(channel.id);
     let decision = ordinaryBindingDecision(existing, boundRequest, existing ? state.isOrdinaryBindingRecord(existing) : false);
     let adoptionCutoff = null;
-    if (decision !== ORDINARY_BINDING_DECISIONS.REUSE && !existing?.active) {
+    if (decision === ORDINARY_BINDING_DECISIONS.REBIND) {
+      const adoptionFence = await fenceCommand.post(discordChannel);
+      adoptionCutoff = adoptionFence.id;
+    } else if (decision === ORDINARY_BINDING_DECISIONS.BIND) {
       // Acquire the coverage boundary from a permission-qualified history read before
       // the active binding is inserted. Never infer it from the channel id, a cached
       // newest message, or any other non-history value.
-      adoptionCutoff = await readAdoptionCutoff(discordChannel, channel.id, client.user);
+      adoptionCutoff = await fenceCommand.readCoverage(() => readAdoptionCutoff(discordChannel, channel.id, client.user));
     }
     let binding;
     if (decision === ORDINARY_BINDING_DECISIONS.REUSE) binding = existing;
@@ -190,6 +195,7 @@ async function ordinaryClaudeBind(args, dependencies = {}) {
     throw error;
   } finally {
     await completeCommandCleanup([
+      () => fenceCommand?.deleteFence(),
       () => client?.destroy(),
       () => state.close()
     ], hadBodyFailure);

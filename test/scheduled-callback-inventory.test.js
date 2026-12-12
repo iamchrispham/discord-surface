@@ -254,6 +254,8 @@ const HANDOFF = 'hands stranded work to src/discord/recovery-handoff.js';
 // Each guarded callback, by label, either hands the durable work it can strand to the recovery hand-off or says why it strands none.
 const GUARDED_SITES = {
   'Claude startup recheck': 'only resolves the startup wait, and the start that awaits it reports its own errors',
+  'Discord fence rate limit abort': 'cancels the owned wait and rejects the command request',
+  'Discord fence rate limit wait': 'only resolves the wait for a confirmed Discord refusal',
   'Discord interaction': 'reads no database before its async work, which catches its own errors',
   'Discord message': `${HANDOFF}: the channel is caught up from history`,
   'Discord recovery deadline': 'only the deadline callback can throw, and the reply settle it calls hands off',
@@ -263,6 +265,7 @@ const GUARDED_SITES = {
   'Discord shard reconnecting': 'the reconnect that follows recovers every binding',
   'Discord thread create': 'an unenrolled thread is enrolled again by its next message, whose live path hands off',
   'Discord thread delete': 'an enrollment left active is retired by the next recovery read or reply lookup that finds the thread gone',
+  'Discord thread enrollment retry': 'held messages stay in the retry list or Discord history until enrollment succeeds',
   'courier pickup deadline': 'catches its own database call',
   'deferred handoff recovery': 'reads no database before its caught async work, and the pending handoff poll requeues',
   'delivery notice retry': 'rearms after a failed read and keeps notice debt in the store',
@@ -342,8 +345,8 @@ const LOGGED_CATCHES = {
     'Discord accepted custody recovery retry failed': HANDS_OFF
   },
   'src/discord/startup-thread-enrollment.js': {
-    'startup thread enrollment for': 'an unwritten enrollment leaves its messages in Discord for the next startup scan or live enrollment',
-    'startup thread scan for': 'the failed listing holds no custody, and the next startup scans again'
+    'startup thread enrollment for': 'Discord retains the messages while transport recovery retries fenced discovery',
+    'startup thread scan for': 'a failed listing is retried by fenced transport recovery or the next startup scan'
   }
 };
 

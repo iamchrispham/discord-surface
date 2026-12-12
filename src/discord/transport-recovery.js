@@ -2,6 +2,7 @@
 
 const { caughtError, isRetryableFetchBoundary } = require('./recovery-fetch');
 const { HANDOFF_NOT_RUN } = require('./recovery-handoff');
+const { needsThreadDiscovery } = require('./startup-thread-enrollment');
 
 function createTransportRecoveryHandlers({ READINESS, THREAD_STATES, RECOVERY_POLICIES, recoveryKind, createTransportRecoveryWaiter, RECOVERY_WAITER_DEADLINE_GRACE_MS }) {
   return {
@@ -26,6 +27,7 @@ function createTransportRecoveryHandlers({ READINESS, THREAD_STATES, RECOVERY_PO
     { recoveryPolicy = RECOVERY_POLICIES.FULL } = {}) {
     if (!this.isCurrentLifecycle(lifecycleEpoch)) return { ready: false, state: 'stopped' };
     const overallDeadline = recoveryDeadline ?? (Date.now() + this.recoveryTimeoutMs);
+    this.retryChangedEnrollments();
     let callerScope = null;
     if (channelIds !== null && channelIds !== undefined) {
       callerScope = new Set(channelIds);
@@ -33,7 +35,8 @@ function createTransportRecoveryHandlers({ READINESS, THREAD_STATES, RECOVERY_PO
       callerScope = new Set([
         ...this.state.listBindings()
           .filter(binding => binding.active && (binding.readiness !== READINESS.READY ||
-            this.state.getIntakeWatermark(binding.channelId)?.state !== READINESS.READY))
+            this.state.getIntakeWatermark(binding.channelId)?.state !== READINESS.READY ||
+            needsThreadDiscovery(this, binding)))
           .map(binding => binding.channelId),
         ...this.state.listThreadEnrollments()
           .filter(enrollment => enrollment.active && enrollment.state !== THREAD_STATES.READY)
@@ -108,7 +111,7 @@ function createTransportRecoveryHandlers({ READINESS, THREAD_STATES, RECOVERY_PO
         waiter.parents.add(parent);
       }
     };
-    const startRecoveryPass = (scope, deadline, passReason, passLifecycle, activeWaiters) => {
+    const startRecoveryPass = (scope, deadline, passReason, passLifecycle, activeWaiters, passPolicy) => {
       if (Date.now() >= deadline || activeWaiters.every(waiter => waiter.settled)) {
         return Promise.resolve({ ready: false, state: 'unavailable' });
       }
@@ -126,7 +129,7 @@ function createTransportRecoveryHandlers({ READINESS, THREAD_STATES, RECOVERY_PO
       Promise.resolve().then(async () => {
         try {
           const result = await this.recoverInbound(controller.signal, passReason, passLifecycle,
-            scope === null ? null : new Set(scope), deadline);
+            scope === null ? null : new Set(scope), deadline, passPolicy);
           if (controller.signal.aborted || connectionEpoch !== this.connectionEpoch || !this.isCurrentLifecycle(passLifecycle)) {
             resolvePass({ ready: false, state: 'stopped' });
             return;
@@ -181,7 +184,7 @@ function createTransportRecoveryHandlers({ READINESS, THREAD_STATES, RECOVERY_PO
         let result;
         try {
           result = await startRecoveryPass(request.scope, passDeadline, request.reason,
-            request.lifecycleEpoch, activeWaiters);
+            request.lifecycleEpoch, activeWaiters, request.recoveryPolicy);
         } catch (error) {
           result = { ready: false, state: recoveryKind(error) || 'unavailable', error: caughtError(error) };
         }
@@ -233,6 +236,7 @@ function createTransportRecoveryHandlers({ READINESS, THREAD_STATES, RECOVERY_PO
         deadline: queuedScoped ? null : overallDeadline,
         reason,
         lifecycleEpoch,
+        recoveryPolicy,
         waiter,
         capturedClosingCustodyAttempts
       });
@@ -243,7 +247,7 @@ function createTransportRecoveryHandlers({ READINESS, THREAD_STATES, RECOVERY_PO
 
     if (callerScope === null) this.ready = false;
     const activeRecovery = startRecoveryPass(callerScope, overallDeadline, reason,
-      lifecycleEpoch, [waiter]);
+      lifecycleEpoch, [waiter], recoveryPolicy);
     activeRecovery.then(
       result => waiter.completeOwn(result),
       error => waiter.completeOwn({ ready: false, state: recoveryKind(error) || 'unavailable', error: caughtError(error) })

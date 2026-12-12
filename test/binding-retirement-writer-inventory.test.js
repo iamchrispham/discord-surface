@@ -178,6 +178,30 @@ test('writer inventory rejects an unclassified added writer and ignores other ta
   assert.doesNotThrow(() => classifyWriters(enumerateWriters(SRC_ROOT)), 'the real tree stays fully classified');
 });
 
+test('every generation-changing method call has a classified fence producer or delegates to one', () => {
+  const expected = {
+    handoffConductor: ['cli/conductor-handoff.js', 'cli/conductor-handoff.js'],
+    handoffOrdinary: ['cli/ordinary-handoff.js', 'cli/ordinary-handoff.js', 'state.js'],
+    rebind: ['cli/binding-commands.js', 'state/ordinary-binding-claude.ts', 'state/ordinary-binding.ts'],
+    rebindOrdinary: ['ordinary-bind/codex.js', 'state.js'],
+    rebindOrdinaryClaude: ['ordinary-bind/index.js', 'state.js']
+  };
+  const actual = Object.fromEntries(Object.keys(expected).map(method => [method, []]));
+  for (const file of sourceFiles(SRC_ROOT)) {
+    const source = ts.createSourceFile(file, fs.readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true);
+    const visit = node => {
+      if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+        const method = node.expression.name.text;
+        if (Object.hasOwn(actual, method)) actual[method].push(path.relative(SRC_ROOT, file).split(path.sep).join('/'));
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(source);
+  }
+  for (const routes of Object.values(actual)) routes.sort();
+  assert.deepEqual(actual, expected, 'classify new callers and prove their Discord fence');
+});
+
 test('exec inventory counts a bindings UPDATE batched with another table and refuses its unknown owner', () => {
   const synthetic = [
     'function addedExecWriter(db: any): void {',

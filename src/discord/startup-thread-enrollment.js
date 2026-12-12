@@ -1,7 +1,27 @@
 'use strict';
 
 const { caughtError } = require('./recovery-fetch');
-const { autoEnrollmentCutoff, enrollPublicThread, isAutoEnrollableThread } = require('./thread-enrollment');
+const {
+  autoEnrollmentBindingCutoff, autoEnrollmentCutoff, enrollPublicThread, isAutoEnrollableThread, ThreadQualificationError
+} = require('./thread-enrollment');
+
+function canDiscoverThreads(gateway) {
+  return typeof gateway.client.channels?.fetch === 'function' && typeof gateway.client.rest?.get === 'function';
+}
+
+function needsThreadDiscovery(gateway, binding) {
+  return binding?.active &&
+    (gateway.overflowThreadDiscoveries.has(binding.channelId) ||
+      (binding.generation > 1 && gateway.discoveredThreadGenerations.get(binding.channelId) !== binding.generation));
+}
+
+function skipThreadDiscovery(gateway, binding, reason) {
+  const { channelId, generation } = binding;
+  if (binding.active) gateway.discoveredThreadGenerations.set(channelId, generation);
+  if (gateway.overflowThreadDiscoveries.delete(channelId)) {
+    gateway.logger(`thread discovery for ${channelId} skipped: ${reason}`);
+  }
+}
 
 function listActiveThreads(client, guildId, signal, deadline, wait) {
   const { Routes } = require('discord.js');
@@ -13,18 +33,35 @@ function listActiveThreads(client, guildId, signal, deadline, wait) {
   }, signal, deadline, () => request.abort());
 }
 
-async function scanBoundParent(gateway, { binding, marker }, epoch, signal, deadline, wait, listThreads) {
+async function scanBoundParent(gateway, { binding, marker }, epoch, signal, deadline, wait, listThreads, discovered) {
   const { channelId, guildId } = binding;
+  const current = () => !signal.aborted && gateway.isCurrentLifecycle(epoch) && gateway.isCurrentBinding(binding);
+  const overflow = gateway.overflowThreadDiscoveries.get(channelId);
+  const complete = () => {
+    gateway.discoveredThreadGenerations.set(channelId, binding.generation);
+    if (gateway.overflowThreadDiscoveries.get(channelId) === overflow) {
+      gateway.overflowThreadDiscoveries.delete(channelId);
+    }
+  };
   try {
     const threads = (await listThreads(guildId)).get(channelId);
-    if (!threads?.length || signal.aborted || !gateway.isCurrentLifecycle(epoch) || !gateway.isCurrentBinding(binding)) return;
+    if (!current()) return;
+    if (!threads?.length) {
+      complete();
+      return;
+    }
     const parent = await wait(() => gateway.client.channels.fetch(channelId, { force: true }), signal, deadline);
     const { ChannelType } = require('discord.js');
-    if (parent?.type !== ChannelType.GuildText || parent.id !== channelId || parent.guildId !== guildId ||
-        !gateway.isCurrentLifecycle(epoch) || !gateway.isCurrentBinding(binding)) return;
+    if (!current()) return;
+    if (parent?.type !== ChannelType.GuildText || parent.id !== channelId || parent.guildId !== guildId) {
+      throw new Error(`Discord thread discovery could not resolve bound text channel ${channelId}`);
+    }
     const { operatorId } = gateway.state.requireConfig();
+    const transition = gateway.state.getThreadBindingTransition(binding);
+    let failure;
     for (const raw of threads) {
-      if (signal.aborted || !gateway.isCurrentLifecycle(epoch) || !gateway.isCurrentBinding(binding)) return;
+      if (!current()) return;
+      if (Date.now() >= deadline) return failure || new Error(`Discord thread discovery deadline exceeded for ${channelId}`);
       if (raw.thread_metadata?.archived !== false ||
           (typeof raw.id === 'string' && gateway.state.getBinding(raw.id)?.active)) continue;
       const thread = {
@@ -37,37 +74,48 @@ async function scanBoundParent(gateway, { binding, marker }, epoch, signal, dead
       };
       if (!isAutoEnrollableThread(gateway.state, thread, operatorId)) continue;
       try {
-        const cutoff = autoEnrollmentCutoff(thread.id, marker, null);
+        const cutoff = autoEnrollmentCutoff(thread.id, marker, null, transition);
         if (!cutoff) continue;
-        await enrollPublicThread(gateway.state, gateway.client, channelId, thread.id, signal, cutoff, {
-          binding, parent, thread
+        const enrollment = await enrollPublicThread(gateway.state, gateway.client, channelId, thread.id, signal, cutoff, {
+          binding, parent, thread, discoveryHistory: true
         });
+        discovered?.push(enrollment);
+        gateway.retryStaleEnrollment({ thread, binding });
       } catch (error) {
+        if (!(error instanceof ThreadQualificationError)) failure ||= caughtError(error);
         gateway.logger(`startup thread enrollment for ${thread.id} failed: ${caughtError(error).message}`);
       }
     }
+    if (!failure && current()) complete();
+    return failure;
   } catch (error) {
     if (gateway.isCurrentLifecycle(epoch)) {
       gateway.logger(`startup thread scan for ${channelId} failed: ${caughtError(error).message}`);
     }
+    return caughtError(error);
   }
 }
 
-async function scanStartupThreads(gateway, boundParents, epoch, wait) {
-  if (!boundParents.length || !gateway.isCurrentLifecycle(epoch) || typeof gateway.client.channels?.fetch !== 'function' ||
-      typeof gateway.client.rest?.get !== 'function') return;
-  const controller = new AbortController();
-  const deadline = Date.now() + gateway.recoveryTimeoutMs;
+async function scanEnrollmentParents(gateway, boundParents, epoch, signal, deadline, wait, discovered = null) {
+  if (!boundParents.length || !gateway.isCurrentLifecycle(epoch) || !canDiscoverThreads(gateway)) return;
   const guildListings = new Map();
   const listThreads = guildId => {
     if (!guildListings.has(guildId)) {
-      guildListings.set(guildId, listActiveThreads(gateway.client, guildId, controller.signal, deadline, wait));
+      guildListings.set(guildId, listActiveThreads(gateway.client, guildId, signal, deadline, wait));
     }
     return guildListings.get(guildId);
   };
+  const results = await Promise.all(boundParents.map(parent =>
+    scanBoundParent(gateway, parent, epoch, signal, deadline, wait, listThreads, discovered)));
+  return results.find(Boolean);
+}
+
+async function scanStartupThreads(gateway, boundParents, epoch, wait) {
+  if (!boundParents.length || !gateway.isCurrentLifecycle(epoch) || !canDiscoverThreads(gateway)) return;
+  const controller = new AbortController();
   gateway.controllers.add(controller);
-  const scan = Promise.all(boundParents.map(parent =>
-    scanBoundParent(gateway, parent, epoch, controller.signal, deadline, wait, listThreads)));
+  const scan = scanEnrollmentParents(gateway, boundParents, epoch, controller.signal,
+    Date.now() + gateway.recoveryTimeoutMs, wait);
   gateway.inFlight.add(scan);
   try {
     await scan;
@@ -77,4 +125,35 @@ async function scanStartupThreads(gateway, boundParents, epoch, wait) {
   }
 }
 
-module.exports = { scanStartupThreads };
+function discoverPendingThreads(gateway, scope, epoch, signal, deadline, wait, discovered) {
+  if (signal.aborted || !gateway.isCurrentLifecycle(epoch)) return;
+  const parents = [];
+  const canDiscover = canDiscoverThreads(gateway);
+  for (const binding of gateway.state.listBindings()) {
+    if (scope && !scope.has(binding.channelId)) continue;
+    if (!needsThreadDiscovery(gateway, binding) || !gateway.isCurrentBinding(binding)) continue;
+    if (!gateway.overflowThreadDiscoveries.has(binding.channelId) &&
+        autoEnrollmentBindingCutoff(gateway.state.getThreadBindingTransition(binding)) === '0') {
+      gateway.discoveredThreadGenerations.set(binding.channelId, binding.generation);
+      continue;
+    }
+    if (!canDiscover) {
+      skipThreadDiscovery(gateway, binding, 'Discord thread listing is unavailable');
+      continue;
+    }
+    const marker = gateway.state.ensureAutoEnrollmentMarker(binding.channelId, gateway.autoEnrollmentSince);
+    if (marker) parents.push({ binding, marker });
+    else skipThreadDiscovery(gateway, binding, 'no discovery marker');
+  }
+  if (!parents.length) return;
+  return scanEnrollmentParents(gateway, parents, epoch, signal, deadline, wait, discovered).then(error => {
+    if (error || signal.aborted || !gateway.isCurrentLifecycle(epoch)) return error;
+    const superseded = parents.find(({ binding }) => {
+      const current = gateway.state.getBinding(binding.channelId);
+      return current?.active && current.generation !== binding.generation;
+    });
+    if (superseded) return new Error(`Discord thread discovery for ${superseded.binding.channelId} needs the successor binding`);
+  });
+}
+
+module.exports = { discoverPendingThreads, needsThreadDiscovery, scanStartupThreads, skipThreadDiscovery };

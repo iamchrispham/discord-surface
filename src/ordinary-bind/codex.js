@@ -2,7 +2,7 @@ const path = require('node:path');
 const { READINESS } = require('../state');
 const { requireInstalled, readSecret } = require('../discord');
 const { caughtError, recoveryKind } = require('../discord/recovery-fetch');
-const { createHandoffFence, deleteHandoffFence } = require('../discord/handoff-fence');
+const { createFenceCommand } = require('../cli/handoff-fence-command');
 const { readAdoptionCutoff } = require('../discord/history-access');
 const {
   createOrdinaryCodexRequestFromEnvironment,
@@ -73,7 +73,7 @@ async function ordinaryBind(args, dependencies = {}) {
   const validate = dependencies.validateCodexSessionIdentity || validateCodexSessionIdentityAsync;
   const output = dependencies.print || print;
   let client;
-  let adoptionFence;
+  let fenceCommand;
   let hadBodyFailure = false;
   try {
     const config = state.requireConfig();
@@ -108,20 +108,20 @@ async function ordinaryBind(args, dependencies = {}) {
       nativeProofError = proof.error;
       resolvedWorkspace = proof.workspace;
     }
-    const { Client, GatewayIntentBits } = install('discord.js');
-    client = new Client({ intents: [GatewayIntentBits.Guilds] });
-    await client.login(read(config.secretFile));
-    const guild = await client.guilds.fetch(config.guildId);
+    fenceCommand = createFenceCommand('ordinary binding', 'ordinary-bind', { requireInstalled: install, readSecret: read });
+    client = fenceCommand.client;
+    await fenceCommand.login(config);
+    const guild = await fenceCommand.wait('fetching the Discord guild', () => client.guilds.fetch(config.guildId));
     const mentionId = channelSelection.match(/^<#([^>]+)>$/)?.[1] || (/^\d+$/.test(channelSelection) ? channelSelection : null);
     let fetchedChannels;
     let fetchedChannelObjects;
     if (mentionId) {
-      const channel = await guild.channels.fetch(mentionId);
+      const channel = await fenceCommand.wait('fetching the Discord channel', () => guild.channels.fetch(mentionId));
       fetchedChannelObjects = channel ? [channel] : [];
       fetchedChannels = channel ? [{ id: channel.id, guildId: channel.guildId || '', name: channel.name || null,
         messageCapable: typeof channel.isTextBased === 'function' && channel.isTextBased() }] : [];
     } else {
-      const fetched = await guild.channels.fetch();
+      const fetched = await fenceCommand.wait('fetching Discord channels', () => guild.channels.fetch());
       const values = Array.isArray(fetched) ? fetched : typeof fetched?.values === 'function' ? [...fetched.values()] : [];
       fetchedChannelObjects = values;
       fetchedChannels = values.map(channel => ({ id: channel.id, guildId: channel.guildId || '', name: channel.name || null,
@@ -162,15 +162,18 @@ async function ordinaryBind(args, dependencies = {}) {
     const nativeProofEvidence = nativeProofDetail ? { ...nativeProofDetail, sessionRoot: validationRoot } : null;
     let decision = ordinaryBindingDecision(existing, request, existing ? state.isOrdinaryBindingRecord(existing) : false, nativeProofEvidence);
     let adoptionCutoff = null;
-    if (decision !== ORDINARY_BINDING_DECISIONS.REUSE && !existing?.active) {
+    if (decision === ORDINARY_BINDING_DECISIONS.REBIND) {
+      const adoptionFence = await fenceCommand.post(discordChannel);
+      adoptionCutoff = adoptionFence.id;
+    } else if (decision === ORDINARY_BINDING_DECISIONS.BIND) {
       if (typeof discordChannel?.send === 'function') {
         // The server fence message is real evidence (case 11's accepted producer).
-        adoptionFence = await createHandoffFence(discordChannel, 'ordinary binding adoption');
+        const adoptionFence = await fenceCommand.post(discordChannel);
         adoptionCutoff = adoptionFence.id;
       } else {
         // No fence channel available: acquire the boundary from a permission-qualified
         // history read. A channel-id-derived value is never a coverage producer.
-        adoptionCutoff = await readAdoptionCutoff(discordChannel, channel.id, client.user);
+        adoptionCutoff = await fenceCommand.readCoverage(() => readAdoptionCutoff(discordChannel, channel.id, client.user));
       }
     }
     let binding;
@@ -178,7 +181,8 @@ async function ordinaryBind(args, dependencies = {}) {
     else if (decision === ORDINARY_BINDING_DECISIONS.REBIND) {
       try {
         binding = state.rebindOrdinary(request, request.identity, nativeProofEvidence, adoptionCutoff, {
-          beforeMutation: assertGatewayCompatible
+          beforeMutation: assertGatewayCompatible,
+          enrollmentProof: { parentChannelId: request.channelId, enrollments: [] }
         });
       } catch (error) {
         const raced = state.getBinding(request.channelId);
@@ -267,7 +271,7 @@ async function ordinaryBind(args, dependencies = {}) {
     throw error;
   } finally {
     await completeCommandCleanup([
-      () => deleteHandoffFence(adoptionFence),
+      () => fenceCommand?.deleteFence(),
       () => client?.destroy(),
       () => state.close()
     ], hadBodyFailure);

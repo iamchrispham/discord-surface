@@ -65,6 +65,50 @@ test('ordinary bind uses the server fence as its adoption cutoff', async t => {
   } finally { state.close(); }
 });
 
+for (const hasThread of [false, true]) {
+  test(`ordinary Codex root relocation ${hasThread ? 'refuses to advance an enrolled thread' : 'records the posted fence'}`, { timeout: 8000 }, async t => {
+    const f = fixture(t);
+    const binding = ordinary(f, '123456789012345678');
+    const target = transcript(t, f.dir);
+    const threadId = '123456789012345680';
+    if (hasThread) {
+      f.state.enrollThread({ threadId, parentChannelId: binding.channelId, guildId: 'guild', adoptionCutoff: '100' }, binding);
+    }
+    const oldThread = f.state.getThreadEnrollment(threadId);
+    const calls = [];
+    const channel = {
+      id: binding.channelId, guildId: 'guild', name: 'dev', isTextBased: () => true,
+      async send() {
+        calls.push('post');
+        return { id: '123456789012345700', async delete() { calls.push('delete'); } };
+      }
+    };
+    class FakeClient {
+      guilds = { fetch: async () => ({ channels: { fetch: async () => channel } }) };
+      async login() {}
+      async destroy() {}
+    }
+    const invoke = () => ordinaryBind({ 'state-dir': f.dir, channel: channel.id, 'session-root': target.root }, {
+      environment: { CODEX_SESSION_ID: CODEX, CODEX_THREAD_ID: CODEX, PWD: f.dir },
+      requireInstalled: () => ({ Client: FakeClient, GatewayIntentBits: { Guilds: 1 } }),
+      readSecret: () => 'fixture-token',
+      validateCodexSessionIdentity: () => ({ file: target.file, sessionId: CODEX, threadId: CODEX, workspace: f.dir }),
+      gatewayProcessStatus: () => ({ state: 'stopped' }),
+      print: () => {}
+    });
+    if (hasThread) {
+      await assert.rejects(invoke, /active thread enrollments changed during handoff proof/);
+      assert.deepEqual(f.state.getBinding(binding.channelId), binding);
+      assert.deepEqual(f.state.getThreadEnrollment(threadId), oldThread);
+    } else {
+      const result = await invoke();
+      assert.equal(result.binding.generation, 2);
+      assert.equal(f.state.getThreadBindingTransition(result.binding)?.intakeCutoff, '123456789012345700');
+    }
+    assert.deepEqual(calls, ['post', 'delete']);
+  });
+}
+
 test('ordinary bind rejects an inactive different owner despite verified proof', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ordinary-successor-bind-'));
   const db = path.join(dir, 'surface.sqlite');

@@ -1,6 +1,6 @@
 import { ORDINARY_RECEIPT_KINDS } from '../../ordinary/constants';
 import { ADOPTION_REFUSAL_DETAILS, PERSISTENCE_REFUSAL_DETAILS } from '../../discord/history-access';
-import { THREAD_STATES, THREAD_DEACTIVATION_DETAILS, THREAD_RECEIPT_KINDS } from './contracts';
+import { DISCOVERED_THREAD_HISTORY_PENDING, THREAD_STATES, THREAD_DEACTIVATION_DETAILS, THREAD_RECEIPT_KINDS } from './contracts';
 import type { ThreadState, ThreadBinding, ThreadEnrollment, SqlRow, ThreadEnrollmentState, ThreadEnrollmentDependencies, ThreadEnrollmentHandlers } from './contracts';
 
 function enrollmentBoundaryMatches(existing: ThreadEnrollment | null, expected: ThreadEnrollment | null | undefined): boolean {
@@ -138,18 +138,19 @@ export function createThreadEnrollmentHandlers({
           throw Object.assign(new BindingError(ADOPTION_REFUSAL_DETAILS.CHILD_CUTOFF), { detail: ADOPTION_REFUSAL_DETAILS.CHILD_CUTOFF });
         }
         const timestamp = now();
+        const detail = input.discoveryHistory === true ? DISCOVERED_THREAD_HISTORY_PENDING : null;
         // Commit activation, adoption timestamp, adopted boundary and covered cursor
         // together so an active row can never exist without its qualified boundary.
         state.db.prepare(`INSERT INTO thread_enrollments(
           thread_id, parent_channel_id, guild_id, state, active,
           adopted_through_id, adopted_at, last_seen_id, recovered_through_id, last_accepted_id,
           gap_from, gap_to, detail, created_at, updated_at
-        ) VALUES(?, ?, ?, ?, 1, ?, ?, NULL, ?, NULL, NULL, NULL, NULL, ?, ?)
+        ) VALUES(?, ?, ?, ?, 1, ?, ?, NULL, ?, NULL, NULL, NULL, ?, ?, ?)
         ON CONFLICT(thread_id) DO UPDATE SET
           state=excluded.state, active=1, adopted_through_id=excluded.adopted_through_id,
           adopted_at=excluded.adopted_at, last_seen_id=NULL, recovered_through_id=excluded.recovered_through_id,
-          last_accepted_id=NULL, gap_from=NULL, gap_to=NULL, detail=NULL, updated_at=excluded.updated_at`).run(
-          threadId, parentChannelId, guildId, states.PENDING, qualifiedCutoff, timestamp, qualifiedCutoff, timestamp, timestamp
+          last_accepted_id=NULL, gap_from=NULL, gap_to=NULL, detail=excluded.detail, updated_at=excluded.updated_at`).run(
+          threadId, parentChannelId, guildId, states.PENDING, qualifiedCutoff, timestamp, qualifiedCutoff, detail, timestamp, timestamp
         );
         state.receipt(null, THREAD_RECEIPT_KINDS.ENROLLED, {
           threadId, parentChannelId, guildId, state: states.PENDING,

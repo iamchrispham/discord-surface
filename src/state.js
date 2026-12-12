@@ -55,6 +55,7 @@ const {
   THREAD_STATES,
   THREAD_RECEIPT_KINDS
 } = require('./state/thread-enrollment');
+const { threadBindingTransition } = require('./state/thread-enrollment/binding-transition');
 const {
   createIntakeHandlers,
   intakeBoundaryMatches,
@@ -765,6 +766,10 @@ class SurfaceState {
 
   ensureAutoEnrollmentMarker(channelId, sinceId) {
     return this.transaction(() => threadEnrollmentHandlers.ensureAutoEnrollmentMarker(this, channelId, sinceId));
+  }
+
+  getThreadBindingTransition(binding) {
+    return threadBindingTransition(this.db, binding);
   }
 
   _hasActiveThreadEnrollments(parentChannelId) {

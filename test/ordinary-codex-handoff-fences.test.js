@@ -228,7 +228,7 @@ test('public conductor handoff rejects enrollment added between proof and commit
 });
 
 test('explicit ordinary handoff fences remote messages through its ownership commit', async t => {
-  async function invokeCase(preFenceId) {
+  async function invokeCase(preFenceId, { denyPost = false } = {}) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ordinary-handoff-fence-'));
     const db = path.join(dir, 'surface.sqlite');
     const successorWorkspace = fs.mkdtempSync(path.join(os.tmpdir(), 'ordinary-handoff-fence-workspace-'));
@@ -265,6 +265,7 @@ test('explicit ordinary handoff fences remote messages through its ownership com
         return new Map([['latest', { id: '100' }]]);
       } },
       send: async () => {
+        if (denyPost) throw new Error('missing send permission');
         const duringFence = new SurfaceState(db);
         try {
           const bindingDuringFence = duringFence.getBinding(original.channelId);
@@ -314,7 +315,8 @@ test('explicit ordinary handoff fences remote messages through its ownership com
     const snapshot = {
       binding: recovered.getBinding(original.channelId),
       watermark: recovered.getIntakeWatermark(original.channelId),
-      retainedEvidence: recovered.hasIntakeEvidence('151')
+      retainedEvidence: recovered.hasIntakeEvidence('151'),
+      receipts: recovered.listReceipts()
     };
     const postAbortIntake = recovered.acceptDiscordMessage({
       id: '160', guildId: 'guild', channelId: original.channelId, authorId: 'operator', content: 'message after aborted handoff'
@@ -346,4 +348,14 @@ test('explicit ordinary handoff fences remote messages through its ownership com
   assert.equal(rejected.postAbortIntake.accepted, true);
   assert.deepEqual(rejected.wakeSignals, [{ pid: 4242, signal: 'SIGUSR2' }]);
   assert.equal(rejected.wasDeleted(), true);
+
+  const denied = await invokeCase('100', { denyPost: true });
+  assert.match(denied.error?.message || '', /missing send permission.*Run handoff --ordinary again/);
+  assert.equal(denied.snapshot.binding.nativeId, CODEX);
+  assert.equal(denied.snapshot.binding.generation, 1);
+  assert.equal(denied.snapshot.binding.readiness, READINESS.READY);
+  assert.ok(denied.snapshot.receipts.some(receipt => receipt.kind === 'ordinary-handoff-intake-paused'));
+  const boundaries = denied.snapshot.receipts.filter(receipt => receipt.kind === 'intake-boundary');
+  assert.deepEqual(boundaries.slice(-2).map(receipt => JSON.parse(receipt.detail).state), ['pending', 'ready']);
+  assert.equal(denied.snapshot.receipts.some(receipt => receipt.kind === 'ordinary-handoff'), false);
 });

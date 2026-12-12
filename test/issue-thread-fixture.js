@@ -15,11 +15,11 @@ const { startReconciliationLookup } = require('../dist/discord/reconciliation-lo
 const NATIVE = '9caa5d21-2169-429d-918b-5f08651b5dbd';
 const SUCCESSOR = 'f8296579-092b-4503-bf98-1f3c2b6d4913';
 
-function fixture(t, gatewayRecoveryOptions = {}) {
+function fixture(t, gatewayRecoveryOptions = {}, bindingFields = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-issue-thread-'));
   const state = new SurfaceState(path.join(dir, 'surface.sqlite'));
   state.setConfig({ operatorId: 'operator', guildId: 'guild', secretFile: path.join(dir, 'unused.secret') });
-  state.bind({ channelId: '1000', guildId: 'guild', provider: 'codex', nativeId: NATIVE, workspace: dir }, { intakeCutoff: '0' });
+  state.bind({ channelId: '1000', guildId: 'guild', provider: 'codex', nativeId: NATIVE, workspace: dir, ...bindingFields }, { intakeCutoff: '0' });
   const sends = [], reactions = [], dispatched = [], fetched = [];
   const histories = new Map([['1000', []], ['2000', []]]);
   const channels = new Map();
