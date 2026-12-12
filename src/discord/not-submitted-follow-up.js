@@ -252,7 +252,10 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
   const waitingForRefusalRetry = messageId => queuedRetries.get(messageId)?.refusalWait === true &&
     recoveryHandoff.isPending(retryKey(messageId));
 
-  return { noteNotSubmitted, noteUncertain, readFailureNotices, readUncertainNotices, resendFailureNotice, waitingForRefusalRetry, schedule };
+  return {
+    noteNotSubmitted, noteUncertain, readFailureNotices, readUncertainNotices, resendFailureNotice, waitingForRefusalRetry, schedule,
+    resetUnreadableNoticeLog: () => loggedUnreadableNoticeIds.clear()
+  };
 }
 
 module.exports = { createNotSubmittedFollowUp, FAILURE_NOTICE_PROVIDERS, FOLLOW_UP_PROVIDERS, notSubmittedNoticeText, notSubmittedRow };

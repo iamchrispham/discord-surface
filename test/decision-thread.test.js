@@ -533,9 +533,12 @@ test('twenty unreadable notices are logged and cannot block the next parent noti
   assert.equal(unreadable(g).filter(line => line.startsWith('Could not read delivery notice for batch-0:')).length, 1);
   assert.equal(unreadable(g).length, 20);
   await g.gateway.stop();
-  const restarted = gateway(f);
-  await reconcile(restarted, [THREAD]);
-  assert.equal(unreadable(restarted).length, 20);
+  g.gateway.client.login = async () => {};
+  g.gateway.registerApplicationCommand = async () => {};
+  g.gateway.recoverTransport = async () => ({ ready: true, state: 'ready' });
+  await g.gateway.start(f.state.getConfig().secretFile);
+  await reconcile(g, [THREAD]);
+  assert.equal(unreadable(g).length, 40, 'a new run of the same Gateway logs each unreadable row again');
 });
 
 test('a notice read error after deletion leaves the thread retired and the notice owed', { timeout: 30000 }, async t => {

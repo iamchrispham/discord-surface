@@ -30,6 +30,7 @@ function createGatewayLifecycleHandlers({
     this.started = false;
     this.startupReadyConnection = null;
     this.setTransportReady(false);
+    this.notSubmittedFollowUp.resetUnreadableNoticeLog();
     const loginConnection = this.connectionEpoch;
     this.createInteractionRecoveryBarrier();
     const startPromise = (async () => {
