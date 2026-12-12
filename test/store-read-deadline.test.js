@@ -26,9 +26,12 @@ if (request.slowCheckMs) {
     return prepare.call(this, sql, ...rest);
   };
 }
-if (request.changeCopyAfterSync) {
-  const fs = require('node:fs');
+const fs = require('node:fs');
+const COPY = /\\.compact-[0-9TZ-]+$/;
+if (request.changeCopyAfterSync || request.removeStoreAfterRename || request.copyAsDirectory || request.replaceStoreAfterLink) {
   new (require('node:worker_threads').Worker)("setTimeout(() => process.kill(process.pid, 'SIGKILL'), 25000);", { eval: true }).unref();
+}
+if (request.changeCopyAfterSync) {
   const { linkSync } = fs;
   let changed = false;
   fs.linkSync = (from, to, ...rest) => {
@@ -36,9 +39,36 @@ if (request.changeCopyAfterSync) {
     if (!changed && copy !== String(to)) {
       changed = true;
       fs.unlinkSync(copy);
-      require('node:child_process').execFileSync('mkfifo', ['-m', '600', copy]);
+      if (request.changeCopyAfterSync === 'fifo') require('node:child_process').execFileSync('mkfifo', ['-m', '600', copy]);
     }
     return linkSync(from, to, ...rest);
+  };
+}
+if (request.removeStoreAfterRename) {
+  const { renameSync } = fs;
+  fs.renameSync = (from, to, ...rest) => {
+    renameSync(from, to, ...rest);
+    if (COPY.test(String(from)) && String(to) === request.dbPath) fs.unlinkSync(to);
+  };
+}
+if (request.replaceStoreAfterLink) {
+  const { linkSync } = fs;
+  fs.linkSync = (from, to, ...rest) => {
+    linkSync(from, to, ...rest);
+    if (String(to).includes('.before-compact-')) {
+      fs.renameSync(from, from + '.moved');
+      fs.mkdirSync(from);
+    }
+  };
+}
+if (request.copyAsDirectory) {
+  const { chmodSync } = fs;
+  fs.chmodSync = (file, ...rest) => {
+    chmodSync(file, ...rest);
+    if (COPY.test(String(file))) {
+      fs.unlinkSync(file);
+      fs.mkdirSync(file);
+    }
   };
 }
 const fail = error => { process.stderr.write('discord-surface: ' + error.message + '\\n'); process.exitCode = 1; };
@@ -98,11 +128,12 @@ test('peer-result gives up on a store swapped for a FIFO after its check instead
 });
 
 function storeFiles(dir) {
-  return fs.readdirSync(dir).map(name => `${name.replace(/compact-[0-9TZ-]+$/, 'compact-<time>')} ${fs.lstatSync(path.join(dir, name)).isFIFO() ? 'fifo' : 'file'}`).sort();
+  return fs.readdirSync(dir).map(name => `${name.replace(/(compact-(?:copy-)?)[0-9TZ-]+$/, '$1<time>')} ${fs.lstatSync(path.join(dir, name)).isFIFO() ? 'fifo' : 'file'}`).sort();
 }
 
-// Runs compaction with and without --swap while swapAt(dbPath) names the read-only open to swap, after every check on its path.
-async function compactionGivesUp(t, swapAt) {
+// Runs compaction with and without --swap while swapAt(dbPath) names the open to swap, after every check on its path,
+// and expects the store and copy files a killed run leaves beside its lock.
+async function compactionGivesUp(t, swapAt, left) {
   await Promise.all([false, true].map(async swap => {
     const { dir, dbPath } = store(t);
     const kept = path.join(dir, 'original-store-link');
@@ -114,24 +145,29 @@ async function compactionGivesUp(t, swapAt) {
     assert.equal(await probe, 'no-reader', `compact-store${swap ? ' --swap' : ''} was still waiting on the FIFO after its bound`);
     assertTimedOut(result, 'compact-store');
     assert.deepEqual(fs.readFileSync(kept), before, 'the original store changed');
-    const swappedOriginal = target === dbPath;
-    assert.deepEqual(storeFiles(dir), [
-      'original-store-link file',
-      `surface.sqlite ${swappedOriginal ? 'fifo' : 'file'}`,
-      `surface.sqlite.compact-<time> ${swappedOriginal ? 'file' : 'fifo'}`,
-      'surface.sqlite.maintenance file'
-    ].sort(), 'a killed run leaves its lock and its compacted copy, and no backup of a swap');
+    assert.deepEqual(storeFiles(dir), ['original-store-link file', 'surface.sqlite.maintenance file', ...left].sort(),
+      'a killed run leaves its lock and what it had copied, and no backup of a swap');
   }));
 }
 
+const COPY_SWAPPED = ['surface.sqlite file', 'surface.sqlite.compact-<time> fifo'];
+
 test('compact-store gives up on the original store swapped for a FIFO after its checks and leaves the original store untouched',
-  t => compactionGivesUp(t, dbPath => [dbPath, { nth: 1 }]));
+  t => compactionGivesUp(t, dbPath => [dbPath, { nth: 1 }], ['surface.sqlite fifo', 'surface.sqlite.compact-<time> file']));
 
 test('compact-store gives up on the compacted copy swapped for a FIFO after its checks and leaves the original store untouched',
-  t => compactionGivesUp(t, dbPath => [`${dbPath}.compact-`, { nth: 1, prefix: true }]));
+  t => compactionGivesUp(t, dbPath => [`${dbPath}.compact-`, { nth: 1, prefix: true }], COPY_SWAPPED));
 
 test('compact-store gives up on the compacted copy reopened as a store swapped for a FIFO after its checks and leaves the original store untouched',
-  t => compactionGivesUp(t, dbPath => [`${dbPath}.compact-`, { nth: 2, prefix: true }]));
+  t => compactionGivesUp(t, dbPath => [`${dbPath}.compact-`, { nth: 2, prefix: true }], COPY_SWAPPED));
+
+// SQLite answers a refused read-write open with a read-only one, which waits for a writer like any other.
+test('compact-store gives up on the store it copies swapped for a FIFO it cannot write and leaves the original store untouched',
+  t => compactionGivesUp(t, dbPath => [dbPath, { nth: 1, readWrite: true, mode: '400' }], ['surface.sqlite fifo']));
+
+test('compact-store gives up on the copy it prunes swapped for a FIFO it cannot write and leaves the original store untouched',
+  t => compactionGivesUp(t, dbPath => [`${dbPath}.compact-copy-`, { nth: 1, prefix: true, readWrite: true, mode: '400' }],
+    ['surface.sqlite file', 'surface.sqlite.compact-copy-<time> fifo']));
 
 test('compact-store --swap refuses a compacted copy swapped for a FIFO before its sync instead of waiting or renaming it', async t => {
   const { dir, dbPath } = store(t);
@@ -152,7 +188,7 @@ const sha256 = file => crypto.createHash('sha256').update(fs.readFileSync(file))
 test('compact-store --swap puts the original store back when the compacted copy changes between its sync and the swap', async t => {
   const { dir, dbPath } = store(t);
   const before = sha256(dbPath);
-  const result = await run({ command: 'compact-store', dbPath, swap: true, readTimeoutMs: BOUND_MS, changeCopyAfterSync: true }, process.env);
+  const result = await run({ command: 'compact-store', dbPath, swap: true, readTimeoutMs: BOUND_MS, changeCopyAfterSync: 'fifo' }, process.env);
   assert.equal(result.status, 1, `compact-store --swap ended ${result.status} (${result.signal}): ${result.stdout}${result.stderr}`);
   assert.equal(result.stdout, '');
   const backup = result.stderr.match(/the compacted copy changed before the swap, so the original store is back in place; its backup is kept at (\S+)\n/)?.[1];
@@ -162,6 +198,52 @@ test('compact-store --swap puts the original store back when the compacted copy 
   assert.equal(sha256(backup), before);
   assert.deepEqual(storeFiles(dir), ['surface.sqlite file', `${path.basename(backup).replace(/compact-[0-9TZ-]+$/, 'compact-<time>')} file`]);
   assert.match(path.basename(backup), /^surface\.sqlite\.before-compact-[0-9TZ-]+$/);
+});
+
+test('compact-store --swap puts the original store back when the store path is removed after the swap', async t => {
+  const { dir, dbPath } = store(t);
+  const before = sha256(dbPath);
+  const result = await run({ command: 'compact-store', dbPath, swap: true, readTimeoutMs: BOUND_MS, removeStoreAfterRename: true }, process.env);
+  assert.equal(result.status, 1, `compact-store --swap ended ${result.status} (${result.signal}): ${result.stdout}${result.stderr}`);
+  assert.equal(result.stdout, '');
+  const backup = result.stderr.match(/the store path could not be read after the swap \(ENOENT\), so the original store is back in place; its backup is kept at (\S+)\n/)?.[1];
+  assert.ok(backup, result.stderr);
+  assert.equal(sha256(dbPath), before);
+  assert.equal(sha256(backup), before);
+  assert.deepEqual(storeFiles(dir), ['surface.sqlite file', 'surface.sqlite.before-compact-<time> file']);
+});
+
+test('compact-store --swap refuses a compacted copy swapped for a directory before it links the backup', async t => {
+  const { dir, dbPath } = store(t);
+  const before = sha256(dbPath);
+  const result = await run({ command: 'compact-store', dbPath, swap: true, readTimeoutMs: BOUND_MS, copyAsDirectory: true }, process.env);
+  assert.equal(result.status, 1, `compact-store --swap ended ${result.status} (${result.signal}): ${result.stdout}${result.stderr}`);
+  const copy = result.stderr.match(/discord-surface: (\S+) is not a regular file; nothing was replaced\n/)?.[1];
+  assert.ok(copy, result.stderr);
+  assert.ok(fs.lstatSync(copy).isDirectory(), 'the refused copy is the directory swapped in');
+  assert.equal(sha256(dbPath), before);
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['surface.sqlite', path.basename(copy)]);
+});
+
+test('compact-store --swap removes the backup name and replaces nothing when the compacted copy is removed before its rename', async t => {
+  const { dir, dbPath } = store(t);
+  const before = sha256(dbPath);
+  const result = await run({ command: 'compact-store', dbPath, swap: true, readTimeoutMs: BOUND_MS, changeCopyAfterSync: 'remove' }, process.env);
+  assert.equal(result.status, 1, `compact-store --swap ended ${result.status} (${result.signal}): ${result.stdout}${result.stderr}`);
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /replacing the store with \S+surface\.sqlite\.compact-[0-9TZ-]+ failed \(ENOENT\); nothing was replaced\n/);
+  assert.equal(sha256(dbPath), before);
+  assert.deepEqual(storeFiles(dir), ['surface.sqlite file']);
+});
+
+test('compact-store --swap keeps the backup name when the store path changed before a rename that failed', async t => {
+  const { dbPath } = store(t);
+  const before = sha256(dbPath);
+  const result = await run({ command: 'compact-store', dbPath, swap: true, readTimeoutMs: BOUND_MS, replaceStoreAfterLink: true }, process.env);
+  assert.equal(result.status, 1, `compact-store --swap ended ${result.status} (${result.signal}): ${result.stdout}${result.stderr}`);
+  const backup = result.stderr.match(/replacing the store with \S+ failed \([A-Z]+\); the original store is kept at (\S+)\n/)?.[1];
+  assert.ok(backup, result.stderr);
+  assert.equal(sha256(backup), before);
 });
 
 test('the store read deadline covers only the open, so a slow check of a healthy store runs past it', async t => {
@@ -197,35 +279,56 @@ test('a store read with no positive whole deadline is refused before it reads', 
   }
 });
 
-// Every file in src that opens a store, by the spellings that open one, with its count and why none of its opens can
-// wait without end on a FIFO at the path. A read-only open waits for a writer, so it is BOUNDED by withinStoreReadDeadline,
-// directly or through a SurfaceState readDeadline.
+// Every file in src that opens a store, by the spellings that open one: its opens, how many of them are bounded by
+// withinStoreReadDeadline (directly or through a SurfaceState readDeadline), and why the rest cannot or may still wait.
 const STORE_OPEN = /new DatabaseSync\(|new SurfaceState\(|\bopenState\(/g;
 const BOUNDED = 'bounded';
-const READ_WRITE = 'read-write only: opening a FIFO read-write returns at once, and SQLite then fails it (disk I/O error)';
+const READ_WRITE = 'read-write only: on a FIFO the user can write the open returns at once and SQLite then fails it '
+  + '(disk I/O error); on one the user cannot write SQLite falls back to a read-only open that waits (issue #701)';
 const STORE_OPENS = {
-  'src/cli.js': [9, 'read-write at its own calls; openState passes its caller\'s options to SurfaceState, which bounds a read-only open by readDeadline'],
-  'src/cli/binding-commands.js': [3, READ_WRITE],
-  'src/cli/board-refresh-commands.js': [1, READ_WRITE],
-  'src/cli/claude-listeners.js': [2, READ_WRITE],
-  'src/cli/conductor-handoff.js': [3, READ_WRITE],
-  'src/cli/direct-post-commands.js': [3, READ_WRITE],
-  'src/cli/native-completion-commands.js': [3, READ_WRITE],
-  'src/cli/ordinary-handoff.js': [1, READ_WRITE],
-  'src/cli/peer-result.js': [1, BOUNDED],
-  'src/cli/provision-commands.js': [1, READ_WRITE],
-  'src/cli/recovery-commands.js': [3, READ_WRITE],
-  'src/cli/runtime-lifecycle.js': [2, READ_WRITE],
-  'src/cli/ticket-thread-commands.js': [2, READ_WRITE],
-  'src/cli/watcher-commands.js': [3, READ_WRITE],
-  'src/courier-guard.js': [1, READ_WRITE],
-  'src/courier-input.js': [1, BOUNDED],
-  'src/ordinary-bind/codex.js': [3, READ_WRITE],
-  'src/ordinary-bind/index.js': [3, READ_WRITE],
-  'src/peer/server.js': [1, READ_WRITE],
-  'src/state.js': [2, BOUNDED],
-  'src/state/store-compaction.js': [5, BOUNDED]
+  'src/cli.js': [9, 0, 'read-write at its own calls; openState passes its caller\'s options to SurfaceState, which bounds a read-only open by readDeadline'],
+  'src/cli/binding-commands.js': [3, 0, READ_WRITE],
+  'src/cli/board-refresh-commands.js': [1, 0, READ_WRITE],
+  'src/cli/claude-listeners.js': [2, 0, READ_WRITE],
+  'src/cli/conductor-handoff.js': [3, 0, READ_WRITE],
+  'src/cli/direct-post-commands.js': [3, 0, READ_WRITE],
+  'src/cli/native-completion-commands.js': [3, 0, READ_WRITE],
+  'src/cli/ordinary-handoff.js': [1, 0, READ_WRITE],
+  'src/cli/peer-result.js': [1, 1, BOUNDED],
+  'src/cli/provision-commands.js': [1, 0, READ_WRITE],
+  'src/cli/recovery-commands.js': [3, 0, READ_WRITE],
+  'src/cli/runtime-lifecycle.js': [2, 0, READ_WRITE],
+  'src/cli/ticket-thread-commands.js': [2, 0, READ_WRITE],
+  'src/cli/watcher-commands.js': [3, 0, READ_WRITE],
+  'src/courier-guard.js': [1, 0, READ_WRITE],
+  'src/courier-input.js': [1, 1, BOUNDED],
+  'src/ordinary-bind/codex.js': [3, 0, READ_WRITE],
+  'src/ordinary-bind/index.js': [3, 0, READ_WRITE],
+  'src/peer/server.js': [1, 0, READ_WRITE],
+  'src/state.js': [2, 1, 'its read-only open is bounded when the caller passes readDeadline; its read-write open is every other command\'s, see READ_WRITE'],
+  'src/state/store-compaction.js': [5, 5, BOUNDED]
 };
+
+function throughClosingParenthesis(text, open) {
+  let depth = 0;
+  for (let index = open; index < text.length; index++) {
+    if (text[index] === '(') depth++;
+    else if (text[index] === ')' && --depth === 0) return text.slice(open, index + 1);
+  }
+  return text.slice(open);
+}
+
+// A bound around a helper (state.js's open, courier-input's readStore) counts as the one open that helper makes.
+function boundedOpens(text) {
+  let bounded = 0;
+  for (const call of text.matchAll(/withinStoreReadDeadline\(/g)) {
+    bounded += throughClosingParenthesis(text, call.index + call[0].length - 1).match(STORE_OPEN)?.length || 1;
+  }
+  for (const call of text.matchAll(/new SurfaceState\(|\bopenState\(/g)) {
+    if (/readDeadline: \{/.test(throughClosingParenthesis(text, call.index + call[0].length - 1))) bounded++;
+  }
+  return bounded;
+}
 
 test('every store open in src is listed, and each read-only one is bounded by the store read deadline', () => {
   const sources = directory => fs.readdirSync(directory, { withFileTypes: true }).flatMap(entry => {
@@ -236,14 +339,17 @@ test('every store open in src is listed, and each read-only one is bounded by th
   const found = {};
   for (const file of sources(path.join(ROOT, 'src'))) {
     const text = fs.readFileSync(file, 'utf8');
+    const relative = path.relative(ROOT, file);
+    assert.doesNotMatch(text, /\b(?:DatabaseSync|SurfaceState|openState)\s*:/,
+      `${relative} renames a store opener, which hides its opens from this list: list the open under its own name`);
     const count = text.match(STORE_OPEN)?.length ?? 0;
     if (!count) continue;
-    const relative = path.relative(ROOT, file);
-    found[relative] = count;
-    if (STORE_OPENS[relative]?.[1] === BOUNDED) {
-      assert.match(text, /withinStoreReadDeadline\(|readDeadline: \{/, `${relative} opens the store read-only without the store read deadline`);
-    }
+    found[relative] = [count, boundedOpens(text)];
+    if (STORE_OPENS[relative]?.[1] === 0) assert.doesNotMatch(text, /readOnly/, `${relative} is listed as read-write only, but opens the store read-only`);
   }
-  const expected = Object.fromEntries(Object.entries(STORE_OPENS).map(([file, [count]]) => [file, count]));
-  assert.deepEqual(found, expected, 'store opens changed: list the file with its count, and bound a read-only open with withinStoreReadDeadline');
+  for (const [file, [count, bounded, why]] of Object.entries(STORE_OPENS)) {
+    if (why === BOUNDED) assert.equal(bounded, count, `${file} is listed as bounded, but only ${bounded} of its ${count} opens are`);
+  }
+  const expected = Object.fromEntries(Object.entries(STORE_OPENS).map(([file, [count, bounded]]) => [file, [count, bounded]]));
+  assert.deepEqual(found, expected, 'store opens changed: list the file with its opens and bounded opens, and bound a read-only open with withinStoreReadDeadline');
 });

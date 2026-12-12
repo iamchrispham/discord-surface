@@ -7,14 +7,14 @@ const SWAP_ENV = 'DISCORD_SURFACE_TEST_FIFO_SWAP';
 const AT_ENV = 'DISCORD_SURFACE_TEST_FIFO_SWAP_AT';
 const target = process.env[SWAP_ENV];
 
-const swapForFifo = file => {
+const swapForFifo = (file, mode = '600') => {
   fs.unlinkSync(file);
-  execFileSync('mkfifo', ['-m', '600', file]);
+  execFileSync('mkfifo', ['-m', mode, file]);
 };
 
 // Preloaded into a process whose environment names a store, this turns that store into a FIFO
 // just before the process first opens it with SQLite, so every check on the path has already run.
-// With an AT, it swaps at the nth read-only open, by SQLite or fs.openSync, of the path or of a path it prefixes.
+// With an AT (see fifoSwapEnvironment) it swaps at the open the AT names instead, by SQLite or fs.openSync.
 // Workers run the preload too, so only the main thread acts, or each worker would start another.
 if (target && isMainThread) {
   const sqlite = require('node:sqlite');
@@ -25,8 +25,8 @@ if (target && isMainThread) {
   let seen = 0;
   const swapAt = (file, readOnly) => {
     const named = at?.prefix ? String(file).startsWith(target) : file === target;
-    if (seen >= (at?.nth ?? 1) || !named || (at && !readOnly) || !fs.existsSync(file)) return;
-    if (++seen === (at?.nth ?? 1)) swapForFifo(file);
+    if (seen >= (at?.nth ?? 1) || !named || (at && readOnly === Boolean(at.readWrite)) || !fs.existsSync(file)) return;
+    if (++seen === (at?.nth ?? 1)) swapForFifo(file, at?.mode);
   };
   sqlite.DatabaseSync = class extends DatabaseSync {
     constructor(file, ...rest) {
@@ -43,14 +43,15 @@ if (target && isMainThread) {
   }
 }
 
-// at: { nth, prefix } swaps the nth read-only open of db, or with prefix of any path starting with db.
+// at: { nth, prefix, readWrite, mode } swaps the nth read-only (or read-write) open of db, or with prefix of any path
+// starting with db, for a FIFO of mode (600 by default).
 function fifoSwapEnvironment(db, at) {
   return { ...process.env, NODE_OPTIONS: `--require ${JSON.stringify(__filename)}`, [SWAP_ENV]: db,
     ...(at ? { [AT_ENV]: JSON.stringify(at) } : {}) };
 }
 
-// Waits for the swap, holds, then opens the FIFO to write without blocking: success frees a reader that
-// was still blocked on it ('freed-reader'), ENXIO means none was ('no-reader'). It exits by itself within 30 s.
+// Waits for the swap, holds, then makes the FIFO writable and opens it to write without blocking: success frees a
+// reader that was still blocked on it ('freed-reader'), ENXIO means none was ('no-reader'). It exits by itself within 30 s.
 // A file ending in * waits for a FIFO whose name starts with the rest.
 const PROBE = `
 const fs = require('node:fs');
@@ -73,7 +74,10 @@ const poll = setInterval(() => {
     clearInterval(poll);
     setTimeout(() => {
       let fd;
-      try { fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK); }
+      try {
+        fs.chmodSync(file, 0o600);
+        fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK);
+      }
       catch (error) { finish(error.code === 'ENXIO' ? 'no-reader' : 'error ' + error.code); }
       fs.closeSync(fd);
       finish('freed-reader');

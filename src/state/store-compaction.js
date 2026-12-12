@@ -108,12 +108,12 @@ function verifyCompacted({ dbPath, outputPath, removed, before, inputs, readTime
   }
 }
 
-// Non-blocking and type-checked, so a pipe swapped in for the copy is refused rather than waited on and renamed over the store.
-function syncedDescriptor(file) {
+// Non-blocking and type-checked, so a pipe or directory swapped in for the copy is refused rather than waited on or renamed over the store.
+function syncedDescriptor(file, allowDirectory = false) {
   const descriptor = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
   try {
     const stat = fs.fstatSync(descriptor);
-    if (!stat.isFile() && !stat.isDirectory()) throw new Error(`${file} is not a regular file; nothing was replaced`);
+    if (!stat.isFile() && !(allowDirectory && stat.isDirectory())) throw new Error(`${file} is not a regular file; nothing was replaced`);
     fs.fsyncSync(descriptor);
     return descriptor;
   } catch (error) {
@@ -123,11 +123,17 @@ function syncedDescriptor(file) {
 }
 
 function fsyncPath(file) {
-  fs.closeSync(syncedDescriptor(file));
+  fs.closeSync(syncedDescriptor(file, true));
 }
 
-function putOriginalBack(dbPath, backupPath) {
-  const changed = 'the compacted copy changed before the swap';
+function sameInode(left, right) {
+  try {
+    const [a, b] = [fs.lstatSync(left), fs.lstatSync(right)];
+    return a.dev === b.dev && a.ino === b.ino;
+  } catch { return false; }
+}
+
+function putOriginalBack(dbPath, backupPath, changed) {
   try { fs.renameSync(backupPath, dbPath); }
   catch (error) {
     throw new Error(`${changed} and putting the original store back failed (${error?.code || error?.message}): the original is intact at ${backupPath}; `
@@ -152,10 +158,19 @@ function swapIn({ dbPath, outputPath, identity, stamp }) {
   const backupPath = `${dbPath}.before-compact-${stamp}`;
   try {
     fs.linkSync(dbPath, backupPath);
-    fs.renameSync(outputPath, dbPath);
+    try { fs.renameSync(outputPath, dbPath); }
+    catch (error) {
+      const failed = `replacing the store with ${outputPath} failed (${error?.code || error?.message})`;
+      // Removed only while it is a second name for the store, so it is never the last name of the original.
+      if (!sameInode(dbPath, backupPath)) throw new Error(`${failed}; the original store is kept at ${backupPath}`, { cause: error });
+      removeOrReport(backupPath);
+      throw new Error(`${failed}; nothing was replaced`, { cause: error });
+    }
     const copy = fs.fstatSync(synced);
-    const placed = fs.lstatSync(dbPath);
-    if (placed.dev !== copy.dev || placed.ino !== copy.ino) putOriginalBack(dbPath, backupPath);
+    let placed;
+    try { placed = fs.lstatSync(dbPath); }
+    catch (error) { putOriginalBack(dbPath, backupPath, `the store path could not be read after the swap (${error?.code || error?.message})`); }
+    if (placed.dev !== copy.dev || placed.ino !== copy.ino) putOriginalBack(dbPath, backupPath, 'the compacted copy changed before the swap');
   } finally { fs.closeSync(synced); }
   try { fsyncPath(path.dirname(dbPath)); }
   catch (error) {
@@ -177,7 +192,7 @@ async function compactStore({ dbPath, swap = false, gatewayStatus, readTimeoutMs
   try {
     assertGatewayStopped(gatewayStatus());
     assertAlone(dbPath);
-    const source = new DatabaseSync(dbPath);
+    const source = withinStoreReadDeadline('compact-store', () => new DatabaseSync(dbPath), readTimeoutMs);
     let identity;
     try {
       // The first read rolls back a hot journal before the copy reads any page.
@@ -186,7 +201,7 @@ async function compactStore({ dbPath, swap = false, gatewayStatus, readTimeoutMs
       await backup(source, copyPath);
     } finally { source.close(); }
     const beforeBytes = fs.statSync(dbPath).size;
-    const copy = new DatabaseSync(copyPath);
+    const copy = withinStoreReadDeadline('compact-store', () => new DatabaseSync(copyPath), readTimeoutMs);
     let removed;
     let before;
     let inputs;

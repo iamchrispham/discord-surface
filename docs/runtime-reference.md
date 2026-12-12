@@ -444,19 +444,25 @@ decision history is read as a whole. A receipt or resolved message older than th
 `status --all`, which takes no value and prints every message, receipt and courier delivery. On a
 store that has run for months that is hundreds of megabytes, so redirect it to a file.
 
-`compact-store`, run as the README describes, opens the store and its compacted copy read-only to
-check the copy. Each of those opens has a 15 second limit. When one has not returned by then, as
+`compact-store`, run as the README describes, opens the store to copy it, opens that copy
+read-write to remove the repeated receipts, and opens the store and its compacted copy read-only to
+check the result. Each of those opens has a 15 second limit. When one has not returned by then, as
 happens when its path is swapped for a FIFO after the command checks it, the command prints
 `discord-surface: compact-store database read timed out after 15000 ms` and ends itself with
-SIGKILL, so a shell reports exit status 137. The checks after the opens have no limit, because
-their time grows with the store. A run ended this way has not changed the store. It leaves
-`surface.sqlite.maintenance` and its `surface.sqlite.compact-<time>` copy. As after any killed
-run, the next run refuses until the lock is removed. It does not use the left-over copy again, and
-the copy can be deleted. With `--swap`, a compacted copy that is no longer a regular file when it
-is synced is refused with `is not a regular file; nothing was replaced`, and the store stays as it
-was. A copy that is replaced after that sync is found once it has been renamed over the store: the
-original goes back in place, and the command fails with `the compacted copy changed before the
-swap` and says where the original is.
+SIGKILL, so a shell reports exit status 137. A read-write open waits like this only on a FIFO the
+user cannot write, because SQLite then retries it read-only. On one the user can write it fails at
+once with `disk I/O error`. The work after the opens has no limit, because its time grows with the
+store. A run ended this way has not changed the store. It leaves `surface.sqlite.maintenance`, and
+any copy it had started: `surface.sqlite.compact-copy-<time>` or `surface.sqlite.compact-<time>`.
+As after any killed run, the next run refuses until the lock is removed. It does not use a
+left-over copy again, and the copy can be deleted. With `--swap`, a compacted copy that is not a
+regular file when it is synced, a directory included, is refused with `is not a regular file;
+nothing was replaced`, and the store stays as it was. A copy that cannot be renamed over the store
+fails with `nothing was replaced`, and the backup name made for it is removed again. A copy that is
+replaced after that sync is found once it has been renamed over the store: the original goes back
+in place, and the command fails with `the compacted copy changed before the swap` and says where
+the original is. It does the same, with `the store path could not be read after the swap`, when
+the store path cannot be read after the rename.
 
 The Codex provider queues each message for thread `<UUID>` by starting
 `codex app-server --listen stdio://` in the bound workspace and sending `initialize` and then

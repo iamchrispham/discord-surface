@@ -215,7 +215,7 @@ and the original is kept at the path it names, but the directory could not be sy
 command exits 1. Do not run the swap again. Start the Gateway as usual and check `status` after
 the next restart.
 
-Each read-only open of the store or of the compacted copy has a 15 second limit. A run that
+Each open of the store, of its copy and of the compacted copy has a 15 second limit. A run that
 reaches it prints `discord-surface: compact-store database read timed out after 15000 ms` and ends
 the way a killed run does.
 
