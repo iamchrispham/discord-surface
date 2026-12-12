@@ -292,6 +292,7 @@ test('courier-guard refuses a store swapped for a FIFO after its checks without 
 const SELF = 'test/cli-swapped-inputs.test.js';
 const PROOF_READER_TEST = 'the conductor proof reader refuses a file swapped for a FIFO after its check without waiting for a writer';
 const TABLE_IMAGE_FIFO_TEST = ['test/table-image.test.js', 'table-image refuses FIFO input and output paths without waiting for a writer'];
+const STORE_READ_DEADLINE = 'test/store-read-deadline.test.js';
 const PATH_FLAG = /(^|-)(file|transcript|db|path)$/;
 // Each path flag maps to the swap tests that show its readers refuse a FIFO without waiting, or to why it has none.
 const PATH_FLAG_READS = {
@@ -307,9 +308,13 @@ const PATH_FLAG_READS = {
   db: {
     tests: [
       [SELF, 'courier-input gives up on a store swapped for a FIFO after its checks instead of waiting for a writer'],
-      [SELF, 'courier-guard refuses a store swapped for a FIFO after its checks without waiting for a writer']
-    ],
-    exempt: 'issue 666: peer-result and compact-store still open the store read-only by path after a check, so a FIFO swapped in there can wait'
+      [SELF, 'courier-guard refuses a store swapped for a FIFO after its checks without waiting for a writer'],
+      [STORE_READ_DEADLINE, 'peer-result gives up on a store swapped for a FIFO after its check instead of waiting for a writer'],
+      [STORE_READ_DEADLINE, 'compact-store gives up on the original store swapped for a FIFO after its checks and leaves the original store untouched'],
+      [STORE_READ_DEADLINE, 'compact-store gives up on the compacted copy swapped for a FIFO after its checks and leaves the original store untouched'],
+      [STORE_READ_DEADLINE, 'compact-store gives up on the compacted copy reopened as a store swapped for a FIFO after its checks and leaves the original store untouched'],
+      [STORE_READ_DEADLINE, 'compact-store --swap refuses a compacted copy swapped for a FIFO before its sync instead of waiting or renaming it']
+    ]
   },
   'input-file': { tests: [TABLE_IMAGE_FIFO_TEST] },
   'intake-expectation-file': { tests: [['test/intake-recovery-expectation-file.test.js', 'a FIFO is refused without waiting for a writer']] },

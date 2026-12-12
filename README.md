@@ -215,6 +215,10 @@ and the original is kept at the path it names, but the directory could not be sy
 command exits 1. Do not run the swap again. Start the Gateway as usual and check `status` after
 the next restart.
 
+Each read-only open of the store or of the compacted copy has a 15 second limit. A run that
+reaches it prints `discord-surface: compact-store database read timed out after 15000 ms` and ends
+the way a killed run does.
+
 If it is killed, other commands open the store again, and the next run refuses until you remove
 `surface.sqlite.maintenance` and any `surface.sqlite.compact-*` files. A run killed after it
 names the original `surface.sqlite.before-compact-<time>` and before it replaces the store

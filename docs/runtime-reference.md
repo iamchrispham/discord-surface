@@ -444,6 +444,17 @@ decision history is read as a whole. A receipt or resolved message older than th
 `status --all`, which takes no value and prints every message, receipt and courier delivery. On a
 store that has run for months that is hundreds of megabytes, so redirect it to a file.
 
+`compact-store`, run as the README describes, opens the store and its compacted copy read-only to
+check the copy. Each of those opens has a 15 second limit. When one has not returned by then, as
+happens when its path is swapped for a FIFO after the command checks it, the command prints
+`discord-surface: compact-store database read timed out after 15000 ms` and ends itself with
+SIGKILL, so a shell reports exit status 137. The checks after the opens have no limit, because
+their time grows with the store. A run ended this way has not changed the store. It leaves
+`surface.sqlite.maintenance` and its `surface.sqlite.compact-<time>` copy, and the next run refuses
+until both are removed, as after any killed run. With `--swap`, a compacted copy that is no longer
+a regular file when it is synced is refused with `is not a regular file; nothing was replaced`,
+and the store stays as it was.
+
 The Codex provider queues each message for thread `<UUID>` by starting
 `codex app-server --listen stdio://` in the bound workspace and sending `initialize` and then
 `thread/queue/add` on its standard input, the same method and persisted queue `codex queue`
@@ -1958,3 +1969,10 @@ receipts without network requests, delivery retries, acknowledgment or completio
 and older schemas are refused without creation or migration. Result text remains peer-provided
 data. A successful inspection does not prove native pickup, active-turn steering or MCP
 adoption.
+
+Opening the store has a 15 second limit. When the open has not returned by then, as happens when
+the store path is swapped for a FIFO after the command checks it, the command prints
+`discord-surface: peer-result database read timed out after 15000 ms`, prints nothing on stdout
+and ends itself with SIGKILL, so a shell reports exit status 137. The limit covers only the open.
+The schema check that follows reads the whole store and has no limit, so a large store is not cut
+short.

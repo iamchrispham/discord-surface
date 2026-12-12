@@ -19,6 +19,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const { assertNoStoreMaintenance } = require('./state/maintenance-lock');
+const { withinStoreReadDeadline } = require('./state/store-read-deadline');
 const { normalizeAttachments } = require('./attachments');
 const { deserializeReplyContext } = require('./reply-context');
 const { ORDINARY_RECEIPT_KINDS } = require('./ordinary/constants');
@@ -543,7 +544,10 @@ class SurfaceState {
     if ((options.requireCurrentSchema || readOnly) && !existed) throw new StateCorruptError('state database is missing');
     if (!readOnly) ensurePrivateDir(path.dirname(dbPath));
     try {
-      this.db = readOnly ? new DatabaseSync(dbPath, { readOnly: true }) : new DatabaseSync(dbPath);
+      const open = () => (readOnly ? new DatabaseSync(dbPath, { readOnly: true }) : new DatabaseSync(dbPath));
+      // Only the open: the schema check after it reads the whole store, and its time grows with the store.
+      this.db = readOnly && options.readDeadline
+        ? withinStoreReadDeadline(options.readDeadline.command, open, options.readDeadline.timeoutMs) : open();
       // Checked after the open so compaction's open-file scan sees any opener that passed this check.
       assertNoStoreMaintenance(dbPath);
       this.db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');

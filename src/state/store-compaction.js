@@ -7,6 +7,7 @@ const { KINDS } = require('../agent-message');
 const { readinessFence } = require('./agent-completion');
 const { READINESS_RECEIPT_KIND, exactReadinessRepeats } = require('./readiness-receipts');
 const { acquireMaintenanceLock, otherStoreOpeners, removeOrReport } = require('./maintenance-lock');
+const { withinStoreReadDeadline } = require('./store-read-deadline');
 
 const JOURNAL_SUFFIXES = Object.freeze(['-journal', '-wal', '-shm']);
 // A discord id after every cutoff, so each candidate is also judged as if it arrived after recovery.
@@ -75,10 +76,11 @@ function survivingReceiptsMatch(original, compacted, removed) {
   return next.done === true;
 }
 
-function verifyCompacted({ dbPath, outputPath, removed, before, inputs }) {
+// Only the opens are bounded: the checks after them read whole stores, and their time grows with the store.
+function verifyCompacted({ dbPath, outputPath, removed, before, inputs, readTimeoutMs }) {
   const failures = [];
-  const original = new DatabaseSync(dbPath, { readOnly: true });
-  const compacted = new DatabaseSync(outputPath, { readOnly: true });
+  const [original, compacted] = withinStoreReadDeadline('compact-store', () =>
+    [new DatabaseSync(dbPath, { readOnly: true }), new DatabaseSync(outputPath, { readOnly: true })], readTimeoutMs);
   try {
     const integrity = compacted.prepare('PRAGMA integrity_check').all().map(row => Object.values(row)[0]);
     if (integrity.length !== 1 || integrity[0] !== 'ok') failures.push(`integrity_check: ${integrity.slice(0, 3).join('; ')}`);
@@ -95,7 +97,8 @@ function verifyCompacted({ dbPath, outputPath, removed, before, inputs }) {
     if (schema(original) !== schema(compacted)) failures.push('schema version differs from the original');
     try {
       const { SurfaceState } = require('../state');
-      new SurfaceState(outputPath, { readOnly: true, requireCurrentSchema: true }).close();
+      new SurfaceState(outputPath, { readOnly: true, requireCurrentSchema: true,
+        readDeadline: { command: 'compact-store', timeoutMs: readTimeoutMs } }).close();
     } catch (error) { failures.push(`store open check: ${error?.message}`); }
     if (failures.length) throw new Error(`compacted store failed its checks: ${failures.join('; ')}`);
     return { integrity: 'ok', fenceAnswersCompared: before.length, schema: schema(compacted) };
@@ -105,9 +108,14 @@ function verifyCompacted({ dbPath, outputPath, removed, before, inputs }) {
   }
 }
 
+// Non-blocking and type-checked, so a pipe swapped in for the copy is refused rather than waited on and renamed over the store.
 function fsyncPath(file) {
-  const descriptor = fs.openSync(file, 'r');
-  try { fs.fsyncSync(descriptor); } finally { fs.closeSync(descriptor); }
+  const descriptor = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+  try {
+    const stat = fs.fstatSync(descriptor);
+    if (!stat.isFile() && !stat.isDirectory()) throw new Error(`${file} is not a regular file; nothing was replaced`);
+    fs.fsyncSync(descriptor);
+  } finally { fs.closeSync(descriptor); }
 }
 
 function swapIn({ dbPath, outputPath, identity, stamp }) {
@@ -131,7 +139,7 @@ function swapIn({ dbPath, outputPath, identity, stamp }) {
   return backupPath;
 }
 
-async function compactStore({ dbPath, swap = false, gatewayStatus }) {
+async function compactStore({ dbPath, swap = false, gatewayStatus, readTimeoutMs }) {
   if (!fs.existsSync(dbPath)) throw new Error(`state database is missing: ${dbPath}`);
   const lock = acquireMaintenanceLock(dbPath);
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
@@ -172,7 +180,7 @@ async function compactStore({ dbPath, swap = false, gatewayStatus }) {
       copy.prepare('VACUUM INTO ?').run(outputPath);
     } finally { copy.close(); }
     fs.rmSync(copyPath, { force: true });
-    const checks = verifyCompacted({ dbPath, outputPath, removed, before, inputs });
+    const checks = verifyCompacted({ dbPath, outputPath, removed, before, inputs, readTimeoutMs });
     const afterBytes = fs.statSync(outputPath).size;
     const report = {
       db: dbPath,
