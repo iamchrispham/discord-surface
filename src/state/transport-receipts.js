@@ -1,11 +1,14 @@
 const { OUT_OF_RANGE_ROWS, rowsListingOutOfRange } = require('./out-of-range-rows');
-const { THREAD_STATES } = require('./thread-enrollment');
+const { THREAD_STATES, THREAD_RECEIPT_KINDS, THREAD_DEACTIVATION_DETAILS } = require('./thread-enrollment');
+const { deletedDecisionThread, parentForDeletedDecision } = require('./decision-failure-notice');
+const { INTERACTION_ORIGIN, INTERACTION_SOURCES } = require('../../dist/state/interaction/constants');
+const { readUncertainNotices, TERMINAL_NOTICE_OUTCOMES, UNCERTAIN_NOTICE_RECEIPTS } = require('./uncertain-notice');
+const { FAILED_NOTICE_TRIES, NOTICE_GAPS_MS, spentNoticeAttemptsSql, noticeWait, extendNoticeWait } = require('./notice-retries');
 
-// The live try plus four recovery passes, as start and reconnect run them.
-const FAILED_NOTICE_TRIES = 5;
 const NOTICE_ENDED = "json_extract(detail, '$.outcome') IN ('sent', 'stale')";
 const NOTICE_BINDING_CHANGED = 'the binding changed before the notice was posted';
 const ENDED_NOTICES_SHOWN = 50;
+const PARENT_NOTICE = "COALESCE(json_extract(detail, '$.parent'), 0)";
 
 function receiptRetryRouteIsCurrent(message, attempt, check) {
   return check.current && attempt.generation === message.generation &&
@@ -48,7 +51,7 @@ function activeReceiptWait(state, message, now = Date.now()) {
 function createTransportReceiptHandlers({
   assertText, BindingError, MESSAGE_STATES, INTERACTION_TRANSPORT, READINESS, bindingMatchesExpected,
   parseJson, TRANSPORT_RECEIPT_ATTEMPT, TRANSPORT_RECEIPT_OUTCOME, TRANSPORT_RECEIPT_OUTCOMES, NOT_SUBMITTED_NOTICE_RECEIPTS,
-  DISPATCH_FAILED_NOTICE_RECEIPTS, discordNonce
+  DISPATCH_FAILED_NOTICE_RECEIPTS, DISPATCH_CLAIM_RECEIPT, NATIVE_ACK_RECEIPT, discordNonce
 }) {
   function transportReceiptNonce(messageId) {
     return discordNonce(`transport:${messageId}`, 0);
@@ -57,9 +60,22 @@ function createTransportReceiptHandlers({
   // A failure notice is its own notice: one already sent for a retry does not stand in for it. Nothing retries a failed
   // message, so its notice gets more tries, each with the same nonce.
   function noticeKind(detail) {
+    if (detail?.uncertain === true) {
+      return { receipts: UNCERTAIN_NOTICE_RECEIPTS, state: MESSAGE_STATES.UNCERTAIN, part: 2, tries: FAILED_NOTICE_TRIES };
+    }
     return detail?.failed === true
       ? { receipts: DISPATCH_FAILED_NOTICE_RECEIPTS, state: MESSAGE_STATES.DISPATCH_FAILED, part: 1, tries: FAILED_NOTICE_TRIES }
       : { receipts: NOT_SUBMITTED_NOTICE_RECEIPTS, state: MESSAGE_STATES.ACCEPTED, part: 0, tries: 1 };
+  }
+
+  function uncertainNotices(state, messageId) {
+    return readUncertainNotices(state, { messageState: MESSAGE_STATES.UNCERTAIN, claimKind: DISPATCH_CLAIM_RECEIPT, messageId });
+  }
+
+  function noticeAttempt(state, messageId, receipts, holdId, parent) {
+    return state.db.prepare(`SELECT id, kind, detail FROM receipts WHERE discord_id=? AND kind IN (?, ?) AND id>?
+      AND COALESCE(json_extract(detail, '$.holdId'), ?)=? AND ${PARENT_NOTICE}=? ORDER BY id DESC LIMIT 1`)
+      .get(messageId, receipts.ATTEMPT, receipts.OUTCOME, holdId, holdId, holdId, Number(parent));
   }
 
   return {
@@ -184,26 +200,49 @@ function createTransportReceiptHandlers({
     pruneExpiredReceiptWaits(this, Date.now());
   },
 
-  // The attempt row is written before the send, so a failed, unknown or interrupted send is never followed by a second post.
   beginNotSubmittedNotice(messageId, detail = {}) {
     assertText(messageId, 'messageId', 128);
     const kind = noticeKind(detail);
     return this.transaction(() => {
-      const tries = this.db.prepare('SELECT COUNT(*) AS count FROM receipts WHERE discord_id=? AND kind=?').get(messageId, kind.receipts.ATTEMPT).count;
-      if (tries >= kind.tries) return { started: false, reason: 'already-attempted' };
-      if (this.db.prepare(`SELECT 1 FROM receipts WHERE discord_id=? AND kind=? AND ${NOTICE_ENDED} LIMIT 1`).get(messageId, kind.receipts.OUTCOME)) {
-        return { started: false, reason: 'already-ended' };
+      const hold = detail.uncertain ? uncertainNotices(this, messageId)[0] : null;
+      if (detail.uncertain && (!hold || (detail.holdId !== undefined && hold.holdId !== detail.holdId))) {
+        return { started: false, reason: 'hold-changed' };
       }
       const message = this.getMessage(messageId);
-      if (message?.state !== kind.state) return { started: false, reason: `message-not-${kind.state}` };
-      if (!this.currentMessageBinding(message).current) {
+      const parent = Boolean(detail.failed && deletedDecisionThread(this, message, MESSAGE_STATES));
+      if (detail.parentOnly && !parent) return { started: false, reason: 'thread-not-deleted' };
+      if (message?.state !== kind.state && !parent) return { started: false, reason: `message-not-${kind.state}` };
+      const tries = hold ? hold.noticeAttempts : this.db.prepare(`SELECT COUNT(*) AS count FROM receipts a
+        WHERE discord_id=? AND kind=? AND ${PARENT_NOTICE}=? AND ${spentNoticeAttemptsSql('?')}`)
+        .get(messageId, kind.receipts.ATTEMPT, Number(parent), kind.receipts.OUTCOME).count;
+      if (tries >= kind.tries) return { started: false, reason: 'already-attempted' };
+      const ended = hold ? TERMINAL_NOTICE_OUTCOMES.includes(hold.noticeOutcome) :
+        this.db.prepare(`SELECT 1 FROM receipts WHERE discord_id=? AND kind=? AND ${NOTICE_ENDED} LIMIT 1`).get(messageId, kind.receipts.OUTCOME);
+      if (ended) {
+        return { started: false, reason: 'already-ended' };
+      }
+      const { parentOnly, expectedDestination, ...receiptDetail } = detail;
+      const scope = hold ? { holdId: hold.holdId } : parent ? { parent: true } : {};
+      const current = parent ? parentForDeletedDecision(this, message, MESSAGE_STATES) : this.currentMessageBinding(message).current;
+      if (!current) {
         // An outcome with no attempt ends the notice without spending a try. It is never posted under the new binding.
-        this.receipt(messageId, kind.receipts.OUTCOME, { ...detail, outcome: 'stale', reason: NOTICE_BINDING_CHANGED });
+        this.receipt(messageId, kind.receipts.OUTCOME, { ...receiptDetail, ...scope, outcome: 'stale', reason: NOTICE_BINDING_CHANGED });
         return { started: false, reason: 'stale-authority' };
       }
-      const nonce = discordNonce(`not-submitted-notice:${messageId}`, kind.part);
-      this.receipt(messageId, kind.receipts.ATTEMPT, { ...detail, nonce });
-      return { started: true, nonce, try: tries + 1 };
+      const durable = kind.tries > 1;
+      const destination = parent ? message.channelId : receiptDestination(message);
+      if (expectedDestination !== undefined && destination !== expectedDestination) {
+        return { started: false, reason: 'notice-destination-changed' };
+      }
+      const latest = durable && noticeAttempt(this, messageId, kind.receipts, hold?.holdId ?? 0, parent);
+      const now = Date.now();
+      const dueAt = durable ? Math.max(parseJson(latest?.detail, {}).dueAt ?? 0, noticeWait(this, destination)) : 0;
+      if (dueAt > now) return { started: false, reason: 'notice-not-due', dueAt };
+      const nonce = hold?.nonce ?? discordNonce(`not-submitted-notice:${messageId}${hold ? `:${hold.holdId}` : ''}`, parent ? 3 : kind.part);
+      const nextDueAt = durable && tries < NOTICE_GAPS_MS.length ? now + NOTICE_GAPS_MS[tries] : 0;
+      this.receipt(messageId, kind.receipts.ATTEMPT, { ...receiptDetail, ...scope, nonce, ...(durable ? { dueAt: nextDueAt } : {}) });
+      const attemptId = durable ? this.db.prepare('SELECT last_insert_rowid() AS id').get().id : undefined;
+      return { started: true, ...scope, nonce, try: tries + 1, ...(durable ? { attemptId, dueAt: nextDueAt, destination } : {}) };
     });
   },
 
@@ -213,8 +252,35 @@ function createTransportReceiptHandlers({
     if (!TRANSPORT_RECEIPT_OUTCOMES.includes(outcome)) throw new BindingError('invalid not-submitted notice outcome');
     const { receipts } = noticeKind(detail);
     return this.transaction(() => {
-      const recorded = this.db.prepare('SELECT COUNT(*) AS count FROM receipts WHERE discord_id=? AND kind=?').get(messageId, receipts.OUTCOME).count;
-      const tries = this.db.prepare('SELECT COUNT(*) AS count FROM receipts WHERE discord_id=? AND kind=?').get(messageId, receipts.ATTEMPT).count;
+      if (detail.attemptId !== undefined) {
+        const holdId = detail.holdId ?? 0;
+        const latest = noticeAttempt(this, messageId, receipts, holdId, detail.parent === true);
+        if (!latest || latest.id !== detail.attemptId || latest.kind !== receipts.ATTEMPT) return false;
+        let dueAt = parseJson(latest.detail, {}).dueAt ?? 0;
+        const { retryAfterMs, globalRateLimit, destination, skipped, deferredUntil, ...record } = detail;
+        const unspent = outcome === 'rate_limited' || skipped === true;
+        if (outcome === 'rate_limited') {
+          const now = Date.now();
+          dueAt = Math.min(Number.MAX_SAFE_INTEGER, now + Math.max(1_000, retryAfterMs ?? 1_000));
+          extendNoticeWait(this, destination, dueAt, now, globalRateLimit);
+        } else if (skipped) {
+          dueAt = deferredUntil ?? 0;
+        }
+        this.receipt(messageId, receipts.OUTCOME, { ...record, outcome, dueAt, ...(unspent ? { unspent: true } : {}) });
+        return { dueAt: TERMINAL_NOTICE_OUTCOMES.includes(outcome) ? 0 : dueAt };
+      }
+      if (detail.uncertain) {
+        const hold = uncertainNotices(this, messageId)[0];
+        if (!hold || hold.lastKind !== receipts.ATTEMPT ||
+            (detail.holdId !== undefined && detail.holdId !== hold.holdId) ||
+            (detail.try !== undefined && detail.try !== hold.noticeAttempts)) return false;
+        this.receipt(messageId, receipts.OUTCOME, { ...detail, holdId: hold.holdId, outcome });
+        return true;
+      }
+      const count = kind => this.db.prepare(`SELECT COUNT(*) AS count FROM receipts
+        WHERE discord_id=? AND kind=? AND ${PARENT_NOTICE}=?`).get(messageId, kind, Number(detail.parent === true)).count;
+      const recorded = count(receipts.OUTCOME);
+      const tries = count(receipts.ATTEMPT);
       if (recorded >= Math.max(tries, 1) ||
         this.db.prepare(`SELECT 1 FROM receipts WHERE discord_id=? AND kind=? AND ${NOTICE_ENDED} LIMIT 1`).get(messageId, receipts.OUTCOME)) return false;
       this.receipt(messageId, receipts.OUTCOME, { ...detail, outcome });
@@ -223,17 +289,69 @@ function createTransportReceiptHandlers({
   },
 
   // Refused messages whose failure notice is owed: none recorded sent or ended, and tries left. Never their dispatch.
-  listOwedFailureNoticeIds() {
-    return this.db.prepare(`SELECT m.discord_id FROM messages m WHERE m.state=?
-        AND NOT EXISTS (SELECT 1 FROM receipts WHERE receipts.discord_id=m.discord_id AND receipts.kind=? AND ${NOTICE_ENDED})
-        AND (SELECT COUNT(*) FROM receipts WHERE receipts.discord_id=m.discord_id AND receipts.kind=?) < ?
-      ORDER BY m.created_at, m.rowid`)
-      .all(MESSAGE_STATES.DISPATCH_FAILED, DISPATCH_FAILED_NOTICE_RECEIPTS.OUTCOME, DISPATCH_FAILED_NOTICE_RECEIPTS.ATTEMPT, FAILED_NOTICE_TRIES)
+  listOwedFailureNoticeIds({ channelIds = null, messageIds = null, deletedThreadId = null } = {}) {
+    return this.db.prepare(`WITH candidates AS (
+      SELECT m.discord_id, m.state, m.created_at, m.rowid, m.provider, m.native_id, m.generation,
+        (t.thread_id IS NOT NULL AND (SELECT json_extract(r.detail, '$.source') FROM receipts r
+          WHERE r.discord_id=m.discord_id AND r.kind=? ORDER BY r.id DESC LIMIT 1)=?) AS parent
+      FROM messages m LEFT JOIN thread_enrollments t ON t.thread_id=m.delivery_channel_id
+        AND t.parent_channel_id=m.channel_id AND t.guild_id=m.guild_id AND t.active=0 AND t.detail=?
+      WHERE m.state IN (?, ?) AND (:threadId IS NULL OR t.thread_id=:threadId)
+        AND (:channels IS NULL OR m.channel_id IN (SELECT value FROM json_each(:channels))
+          OR m.delivery_channel_id IN (SELECT value FROM json_each(:channels)))
+        AND (:messages IS NULL OR m.discord_id IN (SELECT value FROM json_each(:messages)))
+    ), owed AS (
+      SELECT m.discord_id, m.created_at, m.rowid, COALESCE(m.parent, 0) AS parent FROM candidates m WHERE (m.state=? OR
+        (m.parent=1 AND EXISTS (SELECT 1 FROM receipts r WHERE r.discord_id=m.discord_id AND r.kind=?
+          AND json_extract(r.detail, '$.previousState') IN (?, ?, ?))
+          AND NOT COALESCE((SELECT CASE WHEN json_valid(r.detail) THEN json_extract(r.detail, '$.provider')=m.provider
+            AND json_extract(r.detail, '$.nativeId')=m.native_id AND json_type(r.detail, '$.generation')='integer'
+            AND json_extract(r.detail, '$.generation')=m.generation END
+            FROM receipts r WHERE r.discord_id=m.discord_id AND r.kind=? ORDER BY r.id DESC LIMIT 1), 0)))
+        AND NOT EXISTS (SELECT 1 FROM receipts WHERE discord_id=m.discord_id AND kind=? AND ${NOTICE_ENDED})
+        AND (SELECT COUNT(*) FROM receipts a WHERE discord_id=m.discord_id AND kind=? AND ${PARENT_NOTICE}=COALESCE(m.parent, 0)
+          AND ${spentNoticeAttemptsSql('?')}) < ?
+    )
+    SELECT discord_id FROM owed WHERE parent=1 OR :threadId IS NULL ORDER BY created_at, rowid`)
+      .all({ threadId: deletedThreadId, channels: channelIds && JSON.stringify(channelIds), messages: messageIds && JSON.stringify(messageIds) },
+        INTERACTION_ORIGIN, INTERACTION_SOURCES.DECISION_COMPONENT, THREAD_DEACTIVATION_DETAILS.DELETED,
+        MESSAGE_STATES.DISPATCH_FAILED, MESSAGE_STATES.REPLY_FAILED, MESSAGE_STATES.DISPATCH_FAILED,
+        THREAD_RECEIPT_KINDS.DELETED_OUTCOME, MESSAGE_STATES.ACCEPTED, MESSAGE_STATES.DISPATCHING,
+        MESSAGE_STATES.UNCERTAIN, NATIVE_ACK_RECEIPT, DISPATCH_FAILED_NOTICE_RECEIPTS.OUTCOME,
+        DISPATCH_FAILED_NOTICE_RECEIPTS.ATTEMPT, DISPATCH_FAILED_NOTICE_RECEIPTS.OUTCOME, FAILED_NOTICE_TRIES)
       .map(row => row.discord_id);
   },
 
-  listOwedFailureNotices() {
-    return this.readMessages(this.listOwedFailureNoticeIds());
+  listOwedFailureNotices(options, unreadable) {
+    return this.readMessages(this.listOwedFailureNoticeIds(options), unreadable);
+  },
+
+  listOwedUncertainNotices(unreadable) {
+    const owed = uncertainNotices(this).filter(hold => hold.noticeAttempts < FAILED_NOTICE_TRIES &&
+      !TERMINAL_NOTICE_OUTCOMES.includes(hold.noticeOutcome));
+    return this.readMessages(owed.map(hold => hold.messageId), unreadable);
+  },
+
+  closeSettledNoticeRetries() {
+    const { ATTEMPT, OUTCOME } = UNCERTAIN_NOTICE_RECEIPTS;
+    this.transaction(() => {
+      const closed = this.db.prepare(`SELECT r.discord_id AS messageId, json_extract(r.detail, '$.holdId') AS holdId
+        FROM receipts r JOIN messages m ON m.discord_id=r.discord_id
+        WHERE r.kind IN (?, ?) AND json_extract(r.detail, '$.dueAt')>0
+          AND COALESCE(${NOTICE_ENDED}, 0)=0
+          AND (m.state<>? OR json_extract(r.detail, '$.holdId')<>COALESCE((SELECT MAX(c.id) FROM receipts c
+            WHERE c.discord_id=m.discord_id AND c.kind=?), 0))
+          AND r.id=(SELECT MAX(last.id) FROM receipts last WHERE last.discord_id=r.discord_id AND last.kind IN (?, ?)
+            AND json_extract(last.detail, '$.holdId')=json_extract(r.detail, '$.holdId'))`)
+        .all(ATTEMPT, OUTCOME, MESSAGE_STATES.UNCERTAIN, DISPATCH_CLAIM_RECEIPT, ATTEMPT, OUTCOME);
+      for (const { messageId, holdId } of closed) {
+        this.receipt(messageId, OUTCOME, { uncertain: true, holdId, outcome: 'stale', reason: 'the uncertain delivery hold ended' });
+      }
+    });
+  },
+
+  listUncertainHolds(messageId) {
+    return uncertainNotices(this, messageId).map(({ lastKind, nonce, ...hold }) => hold);
   },
 
   // A message whose notice ended unposted leaves the status window, so status lists the newest such endings on their own.

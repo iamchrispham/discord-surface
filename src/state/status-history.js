@@ -65,7 +65,7 @@ function createStatusHistoryHandlers({ ACTIVE_STATES, DECISION_RECEIPT_KINDS, St
           AND json_extract(detail, '$.interactionId') IN (SELECT value FROM json_each(?))
         ORDER BY id`, [STATUS_WINDOW.NEWEST_RECEIPTS, ...kinds, owed.clickIds], unreadable, OUT_OF_RANGE_ROWS.RECEIPT);
     const current = { config: this.getConfig(), readiness: this.getReadiness(unreadable), bindings: this.listBindings(unreadable),
-      held: this.listHeldNotSubmitted(), endedFailureNotices: this.listEndedFailureNotices(unreadable) };
+      held: [...this.listHeldNotSubmitted(), ...this.listUncertainHolds()], endedFailureNotices: this.listEndedFailureNotices(unreadable) };
     // Totals are read after the rows, so a row written in between never shows more rows than the total.
     const total = table => Number(this.db.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get().count);
     const newest = limit => (all ? null : limit);

@@ -20,7 +20,8 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
   const { state, stateDir = path.dirname(state.dbPath), providers, sendReply, sendTransportReceipt, prepareReply, trackReceipt, observeOptions = {},
     agentCredential = () => null, agentAttachmentFetch = globalThis.fetch,
     agentAttachmentTimeoutMs = RECOVERY_LIMITS.timeoutMs, agentBotId = () => null, readyForLiveIntake = null, courierRoute = null,
-    onUnrecordedReply = null, onNotSubmitted = null, onUnsettledHold = null } = options;
+    onUnrecordedReply = null, onNotSubmitted = null, onUncertain = null, waitingForRefusalRetry = null,
+    onUnsettledHold = null } = options;
   const { issueTransportReceipt, launchTransportReceipt, waitForReceipts } = createTransportReceiptDelivery({
     state, sendTransportReceipt, trackReceipt, stopping: observeOptions.stopping
   });
@@ -136,6 +137,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
       ...options,
       onDispatchOutcome: outcome => {
         blockOnNotSubmitted(message, outcome, ownerEntry);
+        if (outcome.message?.state === MESSAGE_STATES.UNCERTAIN) onUncertain?.(message);
         refreshDispatchBlock();
         onOutcome?.(outcome);
       }
@@ -264,6 +266,9 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
   }
 
   function startAccepted(message, signal, { continueUntilFinal = true, awaitExisting = true, handoff = false, awaitDispatchOutcome = false, onClaudeHandover } = {}) {
+    if (waitingForRefusalRetry?.(message.id)) {
+      return Promise.resolve({ status: COURIER_OUTCOMES.NOT_SUBMITTED, retryRefusal: true });
+    }
     const existing = existingNativeWork(message, awaitExisting);
     if (existing) return existing;
     const durable = state.getMessage(message?.id) || message;

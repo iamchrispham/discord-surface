@@ -120,6 +120,32 @@ test('status --all prints the whole history and the same current state', t => {
   }
 });
 
+test('status and message status show the held session and notice beyond the receipt window', t => {
+  const { stateDir, owed } = owedStore(t, ({ state, message }) => {
+    const id = message(0, MESSAGE_STATES.UNCERTAIN);
+    assert.equal(state.beginNotSubmittedNotice(id, { uncertain: true }).started, true);
+    assert.equal(state.recordNotSubmittedNoticeOutcome(id, 'sent', { uncertain: true, noticeMessageId: '999' }), true);
+    const interrupted = message(1, MESSAGE_STATES.UNCERTAIN);
+    assert.equal(state.beginNotSubmittedNotice(interrupted, { uncertain: true }).started, true);
+    const stale = message(2, MESSAGE_STATES.UNCERTAIN);
+    state.db.prepare('UPDATE messages SET generation=generation+1 WHERE discord_id=?').run(stale);
+    assert.equal(state.beginNotSubmittedNotice(stale, { uncertain: true }).reason, 'stale-authority');
+    const untried = message(3, MESSAGE_STATES.UNCERTAIN);
+    return { id, interrupted, stale, untried, nativeId: state.getMessage(id).nativeId };
+  });
+  const result = status(stateDir);
+  assert.equal(result.status, 0, result.stderr);
+  const output = JSON.parse(result.stdout);
+  assert.equal(output.receipts.some(row => row.kind === 'uncertain-notice-outcome'), false);
+  assert.deepEqual(output.held.map(({ messageId, nativeId, noticeOutcome }) => [messageId, nativeId, noticeOutcome]),
+    [[owed.id, owed.nativeId, 'sent'], [owed.interrupted, owed.nativeId, 'unknown'],
+      [owed.stale, owed.nativeId, 'stale'], [owed.untried, owed.nativeId, 'not_yet_tried']]);
+  const byId = status(stateDir, '--message-id', owed.id);
+  assert.equal(byId.status, 0, byId.stderr);
+  const { held } = JSON.parse(byId.stdout);
+  assert.deepEqual(held, output.held[0]);
+});
+
 test('status lists courier deliveries for the printed messages only, and --all lists them all', t => {
   const f = createFixture(t);
   const ids = [f.messageId];

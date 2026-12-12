@@ -35,7 +35,7 @@ function createOutboundDeliveryHandlers({ bindingIdentityMatches, classifyRecove
     this.markThreadBoundary(stored.deliveryChannelId, failedDeliveryLookupState(enrollment, detail),
       detail, null, null, binding, undefined, undefined, enrollment);
   },
-    async threadDeliveryMessage(message, { receiptRetry = false, beforeLookup, receiptEpoch } = {}) {
+    async threadDeliveryMessage(message, { receiptRetry = false, verifyThread = false, beforeLookup, receiptEpoch } = {}) {
     const stored = this.state.getMessage(message.id);
     if (!stored) return message;
     const deliveryChannelId = stored.deliveryChannelId || stored.channelId;
@@ -47,8 +47,8 @@ function createOutboundDeliveryHandlers({ bindingIdentityMatches, classifyRecove
     const binding = enrolledThread ? this.state.getBinding(stored.channelId) : null;
     let channel;
     try {
-      const fetchOptions = receiptRetry ? { force: true } : undefined;
-      channel = !receiptRetry && message.channel?.id === deliveryChannelId ? message.channel :
+      const fetchOptions = receiptRetry || verifyThread ? { force: true } : undefined;
+      channel = !fetchOptions && message.channel?.id === deliveryChannelId ? message.channel :
         await recoveryFetch(() => {
           beforeLookup?.();
           return this.client.channels.fetch(deliveryChannelId, fetchOptions);

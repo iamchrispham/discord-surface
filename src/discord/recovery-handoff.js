@@ -184,7 +184,7 @@ function createRecoveryHandoff({ logger, active = () => true, initialDelayMs = H
     return new Promise(resolve => idleWaiters.push(resolve));
   }
 
-  return { attempt, clear, idle, keys: () => [...backoff.keys()], retry };
+  return { attempt, clear, idle, isPending: key => pending.has(key), keys: () => [...backoff.keys()], retry };
 }
 
 module.exports = { HANDOFF_FAILURE_LOG_INTERVAL_MS, HANDOFF_INITIAL_DELAY_MS, HANDOFF_MAX_DELAY_MS, HANDOFF_NOT_RUN,
