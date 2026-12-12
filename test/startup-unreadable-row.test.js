@@ -218,7 +218,7 @@ test('every list read of message rows goes through the owner that sets an unread
   assert.ok(texts.has(OWNER));
   assert.deepEqual(decodes(), []);
   const transport = path.join('state', 'transport-receipts.js');
-  const mutated = texts.get(transport).replace('return this.readMessages(this.listOwedFailureNoticeIds(options));',
+  const mutated = texts.get(transport).replace('return this.readMessages(this.listOwedFailureNoticeIds(options), unreadable);',
     'return this.listOwedFailureNoticeIds(options).map(id => this.getMessage(id));');
   assert.notEqual(mutated, texts.get(transport));
   texts.set(transport, mutated);

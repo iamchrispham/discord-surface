@@ -982,7 +982,8 @@ When a decision answer loses its delivery thread to a confirmed deletion, the Ga
 the unconfirmed handoff in the original bound parent. The notice gives no answer, question, error
 detail, or link to the deleted thread. A changed binding prevents the parent post. The parent
 has its own five tries, even if the thread used all of its tries. A delete event or recovery pass
-selects up to 20 already-owed parent notices and leaves the rest for later recovery passes.
+can send every due parent notice. Unreadable rows are logged and skipped, so they cannot block
+other notices.
 
 At startup, when the Discord transport is ready again, and on a binding wake, the Gateway
 checks submitted Claude messages that still have no native acknowledgment. It offers a

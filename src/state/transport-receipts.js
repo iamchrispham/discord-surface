@@ -289,7 +289,7 @@ function createTransportReceiptHandlers({
   },
 
   // Refused messages whose failure notice is owed: none recorded sent or ended, and tries left. Never their dispatch.
-  listOwedFailureNoticeIds({ channelIds = null, messageIds = null, deletedThreadId = null, parentLimit = -1 } = {}) {
+  listOwedFailureNoticeIds({ channelIds = null, messageIds = null, deletedThreadId = null } = {}) {
     return this.db.prepare(`WITH candidates AS (
       SELECT m.discord_id, m.state, m.created_at, m.rowid, m.provider, m.native_id, m.generation,
         (t.thread_id IS NOT NULL AND (SELECT json_extract(r.detail, '$.source') FROM receipts r
@@ -312,20 +312,18 @@ function createTransportReceiptHandlers({
         AND (SELECT COUNT(*) FROM receipts a WHERE discord_id=m.discord_id AND kind=? AND ${PARENT_NOTICE}=COALESCE(m.parent, 0)
           AND ${spentNoticeAttemptsSql('?')}) < ?
     )
-    SELECT discord_id, created_at, rowid FROM owed WHERE parent=0 AND :threadId IS NULL
-    UNION ALL SELECT * FROM (SELECT discord_id, created_at, rowid FROM owed WHERE parent=1 ORDER BY created_at, rowid LIMIT ?)
-    ORDER BY created_at, rowid`)
+    SELECT discord_id FROM owed WHERE parent=1 OR :threadId IS NULL ORDER BY created_at, rowid`)
       .all({ threadId: deletedThreadId, channels: channelIds && JSON.stringify(channelIds), messages: messageIds && JSON.stringify(messageIds) },
         INTERACTION_ORIGIN, INTERACTION_SOURCES.DECISION_COMPONENT, THREAD_DEACTIVATION_DETAILS.DELETED,
         MESSAGE_STATES.DISPATCH_FAILED, MESSAGE_STATES.REPLY_FAILED, MESSAGE_STATES.DISPATCH_FAILED,
         THREAD_RECEIPT_KINDS.DELETED_OUTCOME, MESSAGE_STATES.ACCEPTED, MESSAGE_STATES.DISPATCHING,
         MESSAGE_STATES.UNCERTAIN, NATIVE_ACK_RECEIPT, DISPATCH_FAILED_NOTICE_RECEIPTS.OUTCOME,
-        DISPATCH_FAILED_NOTICE_RECEIPTS.ATTEMPT, DISPATCH_FAILED_NOTICE_RECEIPTS.OUTCOME, FAILED_NOTICE_TRIES, parentLimit)
+        DISPATCH_FAILED_NOTICE_RECEIPTS.ATTEMPT, DISPATCH_FAILED_NOTICE_RECEIPTS.OUTCOME, FAILED_NOTICE_TRIES)
       .map(row => row.discord_id);
   },
 
-  listOwedFailureNotices(options) {
-    return this.readMessages(this.listOwedFailureNoticeIds(options));
+  listOwedFailureNotices(options, unreadable) {
+    return this.readMessages(this.listOwedFailureNoticeIds(options), unreadable);
   },
 
   listOwedUncertainNotices(unreadable) {

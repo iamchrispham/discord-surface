@@ -8,7 +8,6 @@ const { createNoticeRetrySchedule } = require('./notice-retry-schedule');
 const { deletedDecisionThread } = require('../state/decision-failure-notice');
 
 const NOTICE_REASON_LIMIT = 300;
-const DELETED_DECISION_NOTICE_BATCH = 20;
 // Only these providers' not-submitted attempts get the notice and the timer. A provider is added once both texts are true
 // for it: a Claude session that is not listening is demoted and waits for its listener, which neither text says.
 const FOLLOW_UP_PROVIDERS = Object.freeze([PROVIDERS.CODEX]);
@@ -62,10 +61,26 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
   const destinationWork = new Map();
   const schedule = createNoticeRetrySchedule({ drain: drainNotices, logger, stopping });
 
+  function readNoticeRows(read) {
+    const unreadable = [];
+    let loaded = false;
+    try {
+      const messages = read(unreadable);
+      loaded = true;
+      return messages;
+    } finally {
+      if (!loaded) schedule.retryRead();
+      for (const { messageId, error } of unreadable) logger(`Could not read delivery notice for ${messageId}: ${error}`);
+    }
+  }
+
+  const readFailureNotices = scope => readNoticeRows(unreadable => state.listOwedFailureNotices(scope, unreadable));
+  const readUncertainNotices = () => readNoticeRows(unreadable => state.listOwedUncertainNotices(unreadable));
+
   function drainNotices() {
     state.closeSettledNoticeRetries();
-    for (const message of state.listOwedFailureNotices()) resendFailureNotice(message);
-    for (const message of state.listOwedUncertainNotices()) noteUncertain(message);
+    for (const message of readFailureNotices()) resendFailureNotice(message);
+    for (const message of readUncertainNotices()) noteUncertain(message);
   }
 
   function sendNotice(message, outcome, { failed = false, uncertain = false, decision = null, parentOnly = false } = {}) {
@@ -228,7 +243,7 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
   const waitingForRefusalRetry = messageId => queuedRetries.get(messageId)?.refusalWait === true &&
     recoveryHandoff.isPending(retryKey(messageId));
 
-  return { noteNotSubmitted, noteUncertain, resendFailureNotice, waitingForRefusalRetry, schedule };
+  return { noteNotSubmitted, noteUncertain, readFailureNotices, readUncertainNotices, resendFailureNotice, waitingForRefusalRetry, schedule };
 }
 
-module.exports = { createNotSubmittedFollowUp, DELETED_DECISION_NOTICE_BATCH, FAILURE_NOTICE_PROVIDERS, FOLLOW_UP_PROVIDERS, notSubmittedNoticeText, notSubmittedRow };
+module.exports = { createNotSubmittedFollowUp, FAILURE_NOTICE_PROVIDERS, FOLLOW_UP_PROVIDERS, notSubmittedNoticeText, notSubmittedRow };

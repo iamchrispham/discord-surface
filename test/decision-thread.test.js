@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { performance } = require('node:perf_hooks');
 const test = require('node:test');
 const { ChannelType } = require('discord.js');
 
@@ -426,23 +427,76 @@ test('rapid recovery wakes preserve deleted-thread parent notice tries', { timeo
   assert.deepEqual(f.state.listOwedFailureNoticeIds(), ['paced-parent']);
 });
 
-test('deleting a thread caps parent posts and leaves the remaining notice for recovery', { timeout: 30000 }, async t => {
+function cloneHeldDecisionRows(state, source, total) {
+  const columns = state.db.prepare('PRAGMA table_info(messages)').all().map(column => column.name)
+    .filter(name => name !== 'discord_id');
+  state.db.prepare(`WITH RECURSIVE seq(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM seq WHERE i+1<?)
+    INSERT INTO messages(discord_id,${columns.join(',')}) SELECT 'batch-' || i, ${columns.join(',')}
+    FROM messages CROSS JOIN seq WHERE discord_id=?`).run(total - 1, source);
+  state.db.prepare(`INSERT INTO receipts(discord_id,kind,detail,created_at)
+    SELECT m.discord_id,r.kind,json_set(r.detail,'$.interactionId',m.discord_id),r.created_at
+    FROM messages m CROSS JOIN receipts r WHERE m.discord_id LIKE 'batch-%' AND r.discord_id=? AND r.kind='interaction-origin'`)
+    .run(source);
+  state.db.prepare(`INSERT INTO receipts(discord_id,kind,detail,created_at)
+    SELECT NULL,r.kind,json_set(r.detail,'$.interactionId',m.discord_id),r.created_at
+    FROM messages m CROSS JOIN receipts r WHERE m.discord_id LIKE 'batch-%' AND r.kind='decision-native-return'
+      AND json_extract(r.detail,'$.interactionId')=?`).run(source);
+}
+
+for (const entry of ['deletion', 'reconciliation', 'projection']) {
+  test(`45 owed parent notices drain in one ${entry} pass`, { timeout: 30000 }, async t => {
+    const f = fixture(t);
+    const g = gateway(f);
+    f.state.markThreadBoundary(THREAD, 'pending');
+    const p = await present(f, { threadId: THREAD });
+    const id = 'live-answer';
+    let finishOriginal;
+    if (entry === 'projection') {
+      let release;
+      const editing = new Promise(resolve => { release = resolve; });
+      const before = gateway(f, { editsWaitFor: editing });
+      const controller = new AbortController();
+      const work = before.gateway.handleInteraction(click(p, id, 0), controller.signal);
+      finishOriginal = async () => { controller.abort(); release(); await work; };
+      t.after(finishOriginal);
+      const deadline = performance.now() + 5000;
+      while (!f.state.getMessage(id) && performance.now() < deadline) await new Promise(resolve => setImmediate(resolve));
+      assert.equal(f.state.getMessage(id)?.state, 'accepted');
+      assert.equal(f.state.getDecisionClick(id).projectionOutcome, null);
+    } else {
+      await heldClick(f, g, p, id);
+    }
+    cloneHeldDecisionRows(f.state, id, 45);
+    if (entry === 'deletion') g.gateway.retireDeletedThread(THREAD);
+    else {
+      f.state.retireDeletedThread(THREAD);
+      if (entry === 'projection') {
+        const listOwed = f.state.listOwedFailureNotices.bind(f.state);
+        f.state.listOwedFailureNotices = (...args) => listOwed(...args).filter(message => message.id !== id);
+      }
+      await reconcile(g, [THREAD]);
+      await g.gateway.decisionRecoveryPromise;
+    }
+    await Promise.all([...g.gateway.inFlight]);
+    assert.equal(g.notices.length, 45);
+    assert.equal(new Set(g.notices.map(notice => notice.nonce)).size, 45);
+    assert.ok(g.notices.every(notice => notice.channelId === 'channel' && !notice.reply));
+    assert.deepEqual(f.state.listOwedFailureNoticeIds(), []);
+    await finishOriginal?.();
+  });
+}
+
+test('twenty unreadable notices are logged and cannot block the next parent notice', { timeout: 30000 }, async t => {
   const f = fixture(t);
   const g = gateway(f);
   f.state.markThreadBoundary(THREAD, 'pending');
-  for (let index = 0; index < 21; index++) {
-    const presentation = await present(f, { requestId: `batch-${index}`, threadId: THREAD });
-    await heldClick(f, g, presentation, `batch-click-${index}`);
-  }
+  await heldClick(f, g, await present(f, { threadId: THREAD }), 'readable-decision');
+  cloneHeldDecisionRows(f.state, 'readable-decision', 21);
+  f.state.db.prepare("UPDATE messages SET attachments='{}', created_at='2020-01-01T00:00:00Z' WHERE discord_id LIKE 'batch-%'").run();
   g.gateway.retireDeletedThread(THREAD);
   await Promise.all([...g.gateway.inFlight]);
-  assert.equal(g.notices.length, 20);
-  assert.deepEqual(f.state.listOwedFailureNoticeIds(), ['batch-click-20']);
-  await reconcile(g, [THREAD]);
-  await Promise.all([...g.gateway.inFlight]);
-  assert.equal(g.notices.length, 21);
-  assert.ok(g.notices.every(notice => notice.channelId === 'channel' && !notice.reply));
-  assert.deepEqual(f.state.listOwedFailureNoticeIds(), []);
+  assert.deepEqual(g.notices.map(notice => notice.channelId), ['channel']);
+  assert.match(g.lines.join('\n'), /batch-0/);
 });
 
 test('a notice read error after deletion leaves the thread retired and the notice owed', { timeout: 30000 }, async t => {

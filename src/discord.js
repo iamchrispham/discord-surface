@@ -53,7 +53,7 @@ const { createGatewayLifecycleHandlers } = require('./discord/lifecycle');
 const { guardListener, scheduleMicrotask, scheduleTimeout } = require('./scheduled-callback');
 const { HANDOFF_NOT_RUN, createRecoveryHandoff } = require('./discord/recovery-handoff');
 const { RECOVERY_POLICIES } = require('./discord/recovery-policy');
-const { createNotSubmittedFollowUp, DELETED_DECISION_NOTICE_BATCH } = require('./discord/not-submitted-follow-up');
+const { createNotSubmittedFollowUp } = require('./discord/not-submitted-follow-up');
 const { retryPendingThread } = require('./discord/pending-thread-retry');
 
 const requireInstalled = require;
@@ -850,7 +850,7 @@ class DiscordGateway {
     const retired = this.state.retireDeletedThread(threadId);
     if (retired && !this.stopping) {
       try {
-        for (const message of this.state.listOwedFailureNotices({ deletedThreadId: threadId, parentLimit: DELETED_DECISION_NOTICE_BATCH })) {
+        for (const message of this.notSubmittedFollowUp.readFailureNotices({ deletedThreadId: threadId })) {
           if (message.decisionResult) this.notSubmittedFollowUp.resendFailureNotice(message);
         }
       } catch (error) {
