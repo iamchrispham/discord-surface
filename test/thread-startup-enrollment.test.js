@@ -284,7 +284,7 @@ test('stopping clears overflow discovery and a fresh start reads discoverable hi
   assert.deepEqual(f.dispatched.map(item => item.id), [message.id]);
 });
 
-for (const fault of [500, 503, 403, 429, 'deleted', 'repeated failure']) {
+for (const fault of [500, 503, 429, 'deleted', 'repeated failure']) {
   test(`a discovered child history read retries without an event after ${fault}`, OPTIONS, async t => {
     t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
     const f = startup(t);
@@ -299,7 +299,7 @@ for (const fault of [500, 503, 403, 429, 'deleted', 'repeated failure']) {
     t.mock.method(f.child.messages, 'fetch', async options => {
       if (typeof options === 'string') return fetch(options);
       if (++reads === 1 || fault === 'repeated failure') {
-        throw Object.assign(new Error(fault === 403 ? 'Missing Access' : `fixture HTTP ${fault}`),
+        throw Object.assign(new Error(`fixture HTTP ${fault}`),
           { status: typeof fault === 'number' ? fault : 500 });
       }
       return fetch(options);
@@ -343,6 +343,114 @@ for (const fault of [500, 503, 403, 429, 'deleted', 'repeated failure']) {
     assert.equal(listings, 1, 'retry the child without repeating successful discovery');
   });
 }
+
+for (const [stage, refusal] of [
+  ['lookup', { status: 403 }], ['history', { status: 403 }],
+  ['lookup', { code: 50001 }], ['history', { code: 50013 }], ['qualification', null]
+]) {
+  test(`discovery holds ${stage} access refusal (${refusal?.status ?? refusal?.code ?? 'permissions'}) without a timed read`, OPTIONS, async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+    const f = startup(t);
+    stubListing(f, async () => listing());
+    await f.start();
+    rebindForDiscovery(f, '2020');
+    const first = f.message('2021');
+    f.histories.set(f.child.id, [first]);
+    stubListing(f, async () => listing(f.child));
+    const permissionsFor = f.child.permissionsFor;
+    const denyHistory = () => ({ has: permission => permission !== PermissionFlagsBits.ReadMessageHistory });
+    let refused = true;
+    let reads = 0;
+    if (stage === 'history') {
+      const fetch = f.child.messages.fetch;
+      t.mock.method(f.child.messages, 'fetch', async options => {
+        if (typeof options !== 'string') {
+          reads++;
+          if (refused) throw Object.assign(new Error('Missing Access'), refusal);
+        }
+        return fetch(options);
+      });
+    } else {
+      const fetch = f.client.channels.fetch;
+      t.mock.method(f.client.channels, 'fetch', async id => {
+        if (id === f.child.id) {
+          reads++;
+          if (refused && refusal) throw Object.assign(new Error('Missing Access'), refusal);
+        }
+        return fetch(id);
+      });
+      if (stage === 'qualification') f.child.permissionsFor = denyHistory;
+    }
+    t.mock.timers.tick(100);
+    await drainDiscovery(f);
+    const initialState = f.state.getThreadEnrollment(f.child.id)?.state;
+    const second = f.message('2022');
+    f.histories.set(f.child.id, [first, second]);
+    const liveDenial = stage === 'history' && refusal.status === 403;
+    if (liveDenial) {
+      f.child.permissionsFor = denyHistory;
+      f.gateway.boundMessage(second);
+      await drainDiscovery(f);
+    }
+    refused = false;
+    f.child.permissionsFor = permissionsFor;
+    for (let poll = 0; poll < 100; poll++) {
+      t.mock.timers.tick(100);
+      await drainDiscovery(f);
+      await new Promise(setImmediate);
+    }
+    const beforeResume = { reads, dispatched: f.dispatched.map(item => item.id) };
+    const restoredEvent = liveDenial ? f.message('2023') : second;
+    const messages = liveDenial ? [first, second, restoredEvent] : [first, second];
+    f.histories.set(f.child.id, messages);
+    if (refusal?.code === 50001) {
+      await f.gateway.stop();
+      await f.start();
+      await drainStartup(f);
+    } else {
+      f.gateway.boundMessage(restoredEvent);
+      await drainDiscovery(f);
+    }
+    assert.deepEqual({
+      initialState, beforeResume, dispatched: f.dispatched.map(item => item.id),
+      finalState: f.state.getThreadEnrollment(f.child.id)?.state
+    }, {
+      initialState: THREAD_STATES.UNAVAILABLE, beforeResume: { reads: 1, dispatched: [] },
+      dispatched: messages.map(item => item.id), finalState: THREAD_STATES.READY
+    });
+  });
+}
+
+test('a live message joins the pending discovery history after HTTP 500', OPTIONS, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const f = startup(t);
+  stubListing(f, async () => listing());
+  await f.start();
+  rebindForDiscovery(f, '2020');
+  const first = f.message('2021');
+  const second = f.message('2022');
+  f.histories.set(f.child.id, [first]);
+  stubListing(f, async () => listing(f.child));
+  const fetch = f.child.messages.fetch;
+  let reads = 0;
+  t.mock.method(f.child.messages, 'fetch', async options => {
+    if (typeof options !== 'string' && ++reads === 1) {
+      throw Object.assign(new Error('fixture HTTP 500'), { status: 500 });
+    }
+    return fetch(options);
+  });
+  t.mock.timers.tick(100);
+  await drainDiscovery(f);
+  f.histories.set(f.child.id, [first, second]);
+  f.gateway.boundMessage(second);
+  await drainDiscovery(f);
+  assert.deepEqual({ reads, dispatched: f.dispatched.map(item => item.id) }, { reads: 1, dispatched: [] });
+  t.mock.timers.tick(1000);
+  await new Promise(setImmediate);
+  await drainDiscovery(f);
+  assert.deepEqual({ reads, dispatched: f.dispatched.map(item => item.id).sort() },
+    { reads: 2, dispatched: [first.id, second.id] });
+});
 
 test('startup discovery hands a failed first history read to the child retry', OPTIONS, async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });

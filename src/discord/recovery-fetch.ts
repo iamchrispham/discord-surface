@@ -73,6 +73,17 @@ export function caughtReader(value: unknown): CaughtRead {
   };
 }
 
+function refusesDiscordAccess(fields: CaughtRead): boolean {
+  const code = fields('code');
+  return fields('status') === 403 || code === 50001 || code === 50013;
+}
+
+export function isDiscordAccessRefusal(error: unknown): boolean {
+  const read = caughtReader(error);
+  const cause = caughtReader(read('cause'));
+  return [read, cause, caughtReader(cause('cause'))].some(refusesDiscordAccess);
+}
+
 export function discordRateLimit(error: unknown, read: CaughtRead = caughtReader(error)): { retryAfterMs: number | null } | null {
   let limited = false;
   let retryAfterMs: number | null = null;
@@ -80,7 +91,7 @@ export function discordRateLimit(error: unknown, read: CaughtRead = caughtReader
   const cause = caughtReader(read('cause'));
   for (const fields of [read, cause, caughtReader(cause('cause'))]) {
     const code = fields('code');
-    if (code === DISCORD_UNKNOWN_CHANNEL || code === 50001 || code === 50013) return null;
+    if (code === DISCORD_UNKNOWN_CHANNEL || refusesDiscordAccess(fields)) return null;
     const sdkError = [fields('name'), fields('message')].some(value =>
       typeof value === 'string' && /^RateLimitError(?:\[|$)/.test(value));
     if (!sdkError && fields('status') !== 429 && code !== 429 && fields('outcome') !== 'rate_limited') continue;

@@ -5,6 +5,7 @@ import {
   discordRateLimit,
   failedThreadLookupState,
   isDeletedChannelError,
+  isDiscordAccessRefusal,
   isPreAdoptionRetryableThread,
   isRetryableIntakeBoundary,
   recoveryFetch,
@@ -40,6 +41,18 @@ export interface ThreadChannel {
 }
 
 export class ThreadQualificationError extends Error {}
+
+const DISCOVERED_THREAD_ACCESS_UNAVAILABLE = 'Discovered thread access unavailable: ';
+
+export function isDiscoveredThreadAccessUnavailable(enrollment: Pick<ThreadEnrollment, 'state' | 'detail'>): boolean {
+  return enrollment.state === THREAD_STATES.UNAVAILABLE &&
+    enrollment.detail?.startsWith(DISCOVERED_THREAD_ACCESS_UNAVAILABLE) === true;
+}
+
+export function threadAccessUnavailableDetail(enrollment: ThreadEnrollment, detail: string): string {
+  return isDiscoveredThreadHistoryPending(enrollment) || isDiscoveredThreadAccessUnavailable(enrollment)
+    ? `${DISCOVERED_THREAD_ACCESS_UNAVAILABLE}${detail}` : detail;
+}
 
 export function assertPublicThread(channel: ThreadChannel | null, binding: ThreadBinding, threadId: string, user: unknown): asserts channel is ThreadChannel {
   const { ChannelType } = discord();
@@ -186,7 +199,7 @@ export async function enrollPublicThread(state: ThreadStateOwner, client: Thread
 
 export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEnrollment, signal: AbortSignal,
   epoch: number, wait: WaitOperation, checkpointOnly = false, deadline = Date.now() + gateway.recoveryTimeoutMs,
-  closingRetry = false): Promise<boolean> {
+  { closingRetry = false, restoreDiscoveredAccess = false } = {}): Promise<boolean> {
   const currentEnrollment = gateway.state.getThreadEnrollment(enrollment.threadId);
   if (!currentEnrollment?.active) return false;
   enrollment = currentEnrollment;
@@ -194,11 +207,12 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
   if (!parent?.ready) return false;
   const binding = parent.binding;
   const retryableBoundary = isRetryableThreadBoundary(enrollment);
-  const discoveryHistory = isDiscoveredThreadHistoryPending(enrollment);
+  const accessUnavailable = isDiscoveredThreadAccessUnavailable(enrollment);
+  const discoveryHistory = isDiscoveredThreadHistoryPending(enrollment) || accessUnavailable;
   const preAdoptionRetryBoundary = isPreAdoptionRetryableThread(enrollment);
   const retryableHold = retryableBoundary || preAdoptionRetryBoundary;
   if (!checkpointOnly && [THREAD_STATES.GAP, THREAD_STATES.UNAVAILABLE].some(state => state === enrollment.state) &&
-      !retryableHold) return false;
+      !retryableHold && !(accessUnavailable && restoreDiscoveredAccess)) return false;
   let ownedEnrollment = enrollment;
   const current = () => !signal.aborted && gateway.isCurrentLifecycle(epoch) && gateway.isCurrentBinding(binding);
   const stale = () => Object.assign(new Error('Thread enrollment changed during recovery'), { recoveryKind: 'stale' });
@@ -366,7 +380,7 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
     if (liveCustodyAhead) {
       if (liveEnrollment.state !== THREAD_STATES.PENDING && liveEnrollment.state !== THREAD_STATES.READY) return false;
       // Custody accepted during the close is still in Discord history, so re-read it once under the same deadline.
-      if (!closingRetry) return recoverThread(gateway, liveEnrollment, signal, epoch, wait, false, deadline, true);
+      if (!closingRetry) return recoverThread(gateway, liveEnrollment, signal, epoch, wait, false, deadline, { closingRetry: true });
       gateway.state.markThreadBoundary(
         enrollment.threadId,
         THREAD_STATES.GAP,
@@ -421,7 +435,9 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
         return false;
       }
       ownedEnrollment = currentEnrollment;
-      if (discoveryHistory && (!channelResolved || fetchingHistory || deadlineReached)) {
+      if (error instanceof ThreadQualificationError || isDiscordAccessRefusal(error)) {
+        boundary(THREAD_STATES.UNAVAILABLE, threadAccessUnavailableDetail(currentEnrollment, detail), after);
+      } else if (discoveryHistory && (!channelResolved || fetchingHistory || deadlineReached)) {
         boundary(THREAD_STATES.PENDING, `${DISCOVERED_THREAD_HISTORY_PENDING}: ${detail}`, after);
       } else {
         boundary(failedThreadLookupState(currentEnrollment, detail), detail, after);

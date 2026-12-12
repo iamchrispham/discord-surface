@@ -17,7 +17,7 @@ const { BindingError, DISPATCH_OUTCOMES, MESSAGE_STATES, READINESS, RECOVERY_LIM
 const { CLAUDE_ENDPOINT_UNAVAILABLE_PREFIX } = require('./ordinary/constants');
 const { conductorMarkerMatches } = require('./topic');
 const { openRegularFile, readDirectPostFileSnapshot } = require('./direct-post-file');
-const { assertPublicThread, autoEnrollmentBindingCutoff, autoEnrollmentCutoff, discordIdAt, enrollPublicThread, historyPermission, isAfterAutoEnrollmentCutoff, isAutoEnrollableThread, recoverThread } = require('./discord/thread-enrollment');
+const { assertPublicThread, autoEnrollmentBindingCutoff, autoEnrollmentCutoff, discordIdAt, enrollPublicThread, historyPermission, isAfterAutoEnrollmentCutoff, isAutoEnrollableThread, isDiscoveredThreadAccessUnavailable, recoverThread, threadAccessUnavailableDetail } = require('./discord/thread-enrollment');
 const {
   caughtError,
   caughtField,
@@ -471,7 +471,15 @@ class DiscordGateway {
       if (route?.enrollment) {
         try { assertPublicThread(message.channel, binding, route.deliveryChannelId, this.client.user); }
         catch (error) {
-          this.markThreadBoundary(route.deliveryChannelId, THREAD_STATES.UNAVAILABLE, classifyRecoveryFailure(error).detail, null, null, binding);
+          const detail = threadAccessUnavailableDetail(route.enrollment, classifyRecoveryFailure(error).detail);
+          this.markThreadBoundary(route.deliveryChannelId, THREAD_STATES.UNAVAILABLE, detail, null, null, binding);
+          return;
+        }
+        if (this.transportReady && isDiscoveredThreadAccessUnavailable(route.enrollment)) {
+          const work = this.catchUpLiveIntake(message, { recoveryPolicy: RECOVERY_POLICIES.THREAD_ACCESS_RESTORED })
+            .catch(error => this.logger(`thread access recovery for ${route.deliveryChannelId} failed: ${caughtError(error).message}`))
+            .finally(() => this.inFlight.delete(work));
+          this.inFlight.add(work);
           return;
         }
       }
@@ -970,7 +978,8 @@ class DiscordGateway {
   async catchUpLiveIntake(message, { recoveryPolicy } = {}) {
     const route = this.state.getMessageRoute(message?.channelId);
     if (!route?.binding.active) return HANDOFF_NOT_RUN;
-    const channelIds = [...new Set([route.binding.channelId, message.channelId])];
+    const channelIds = recoveryPolicy === RECOVERY_POLICIES.THREAD_ACCESS_RESTORED
+      ? [message.channelId] : [...new Set([route.binding.channelId, message.channelId])];
     const recovery = await this.recoverTransport('live intake catch-up', this.lifecycleEpoch, channelIds, null, { recoveryPolicy });
     if (recovery.state === 'stopped') return HANDOFF_NOT_RUN;
     if (recovery.ready || this.ready) {
@@ -1883,9 +1892,11 @@ class DiscordGateway {
       }
     };
     if (recoveryPolicy !== RECOVERY_POLICIES.THREAD_DISCOVERY) {
+      const restoreDiscoveredAccess = reason === 'startup' || recoveryPolicy === RECOVERY_POLICIES.THREAD_ACCESS_RESTORED;
       for (const enrollment of this.state.listThreadEnrollments()) {
         if (!enrollment.active || (selectedChannels && !selectedChannels.has(enrollment.parentChannelId) && !selectedChannels.has(enrollment.threadId))) continue;
-        const recovered = await recoverThread(this, enrollment, signal, lifecycleEpoch, waitForRecoveryOperation, false, deadline);
+        const recovered = await recoverThread(this, enrollment, signal, lifecycleEpoch, waitForRecoveryOperation,
+          false, deadline, { restoreDiscoveredAccess });
         if (!recovered) recordUnrecoveredEnrollment(enrollment);
       }
     }
