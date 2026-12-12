@@ -1865,24 +1865,33 @@ class DiscordGateway {
         if (!recorded?.concurrentReady) failure ||= { ready: false, state: 'gap' };
       }
     }
-    const discovery = discoverFencedThreads(this, selectedChannels, lifecycleEpoch, signal, deadline, waitForRecoveryOperation);
-    const discoveryError = discovery && await discovery;
+    const recordUnrecoveredEnrollment = enrollment => {
+      const currentEnrollment = this.state.getThreadEnrollment(enrollment.threadId);
+      if (currentEnrollment?.active && [THREAD_STATES.GAP, THREAD_STATES.UNAVAILABLE].includes(currentEnrollment.state)) {
+        failure ||= { ready: false, state: currentEnrollment.state };
+      } else if (currentEnrollment?.active && currentEnrollment.state === THREAD_STATES.PENDING && !this.isPreAdoptionRetryableThread(enrollment.threadId)) {
+        const currentCount = this.liveIntakeCounts.get(enrollment.threadId) || 0;
+        this.liveIntakeCounts.set(enrollment.threadId, Math.max(currentCount, this.liveCheckpointThreshold));
+        retryPendingThread(this, enrollment.threadId);
+      }
+    };
     for (const enrollment of this.state.listThreadEnrollments()) {
       if (!enrollment.active || (selectedChannels && !selectedChannels.has(enrollment.parentChannelId) && !selectedChannels.has(enrollment.threadId))) continue;
       const recovered = await recoverThread(this, enrollment, signal, lifecycleEpoch, waitForRecoveryOperation, false, deadline);
-      const currentEnrollment = this.state.getThreadEnrollment(enrollment.threadId);
-      if (!recovered) {
-        if (currentEnrollment?.active && [THREAD_STATES.GAP, THREAD_STATES.UNAVAILABLE].includes(currentEnrollment.state)) {
-          failure ||= { ready: false, state: currentEnrollment.state };
-        } else if (currentEnrollment?.active && currentEnrollment.state === THREAD_STATES.PENDING && !this.isPreAdoptionRetryableThread(enrollment.threadId)) {
-          const currentCount = this.liveIntakeCounts.get(enrollment.threadId) || 0;
-          this.liveIntakeCounts.set(enrollment.threadId, Math.max(currentCount, this.liveCheckpointThreshold));
-          retryPendingThread(this, enrollment.threadId);
-        }
-      }
+      if (!recovered) recordUnrecoveredEnrollment(enrollment);
     }
-    const result = failure || { ready: true, state: 'ready' };
-    return discoveryError ? { ...result, error: discoveryError } : result;
+    const discovered = [];
+    const discovery = discoverFencedThreads(this, selectedChannels, lifecycleEpoch, signal, deadline,
+      waitForRecoveryOperation, discovered);
+    if (discovery) {
+      const error = await discovery;
+      for (const enrollment of discovered) {
+        const recovered = await recoverThread(this, enrollment, signal, lifecycleEpoch, waitForRecoveryOperation, false, deadline);
+        if (!recovered) recordUnrecoveredEnrollment(enrollment);
+      }
+      if (error) return { ...(failure || { ready: true, state: 'ready' }), error };
+    }
+    return failure || { ready: true, state: 'ready' };
   }
 
   recoverTransport(reason, ...args) { return transportRecovery.recoverTransport.apply(this, arguments); }

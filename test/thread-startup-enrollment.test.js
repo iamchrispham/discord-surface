@@ -11,8 +11,8 @@ const { fixture, NATIVE, SUCCESSOR } = require('./issue-thread-fixture');
 
 const OPTIONS = { timeout: 8000 };
 
-function startup(t) {
-  const f = fixture(t);
+function startup(t, recoveryOptions) {
+  const f = fixture(t, recoveryOptions);
   const secret = path.join(f.dir, 'unused.secret');
   fs.writeFileSync(secret, 'DISCORD_TOKEN=disposable-test-token\n', { mode: 0o600 });
   f.client.login = async () => {};
@@ -62,6 +62,42 @@ function rebindForDiscovery(f, fence, nativeId = SUCCESSOR) {
   const binding = f.state.getBinding(f.parent.id);
   f.state.rebind({ ...binding, nativeId }, { intakeCutoff: fence });
 }
+
+async function drainDiscovery(f) {
+  await Promise.all([...f.gateway.inFlight]);
+  await f.gateway.consumer.waitForNativeWork();
+}
+
+test('a stalled discovery leaves another parent’s enrolled thread ready and dispatchable in the same pass', OPTIONS, async t => {
+  const f = startup(t, { timeoutMs: 1000 });
+  t.mock.method(f.gateway, 'schedulePendingHandoffRecoveryPoll', () => {});
+  const parent = addParent(f, '1001');
+  const child = addThread(f, '2001', { parentId: parent.id });
+  f.state.enrollThread({ threadId: child.id, parentChannelId: parent.id, guildId: 'guild', adoptionCutoff: '2001' },
+    f.state.getBinding(parent.id));
+  stubListing(f, async () => listing());
+  await f.start();
+  assert.equal(f.state.getThreadEnrollment(child.id).state, THREAD_STATES.READY);
+  rebindForDiscovery(f, '2020', NATIVE);
+  f.histories.set(child.id, [f.message('2021', child)]);
+  const entered = Promise.withResolvers();
+  stubListing(f, ({ signal }) => new Promise((_, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    entered.resolve(signal);
+  }));
+  const pass = f.gateway.recoverTransport('existing children and discovery');
+  const signal = await Promise.race([entered.promise, pass.then(() => assert.fail('discovery did not start'))]);
+  const readBeforeDiscovery = f.state.getMessage('2021')?.nativeId;
+  const result = await pass;
+  await drainStartup(f);
+  assert.equal(signal.aborted, true);
+  assert.match(result.error?.message, /deadline exceeded/);
+  assert.deepEqual({
+    readBeforeDiscovery,
+    dispatched: f.dispatched.map(message => message.id),
+    state: f.state.getThreadEnrollment(child.id).state
+  }, { readBeforeDiscovery: SUCCESSOR, dispatched: ['2021'], state: THREAD_STATES.READY });
+});
 
 test('a missed generation wake is recovered on a parent event', OPTIONS, async t => {
   const f = startup(t);

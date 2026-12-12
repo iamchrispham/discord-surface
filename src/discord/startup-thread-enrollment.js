@@ -24,7 +24,7 @@ function listActiveThreads(client, guildId, signal, deadline, wait) {
   }, signal, deadline, () => request.abort());
 }
 
-async function scanBoundParent(gateway, { binding, marker }, epoch, signal, deadline, wait, listThreads) {
+async function scanBoundParent(gateway, { binding, marker }, epoch, signal, deadline, wait, listThreads, discovered) {
   const { channelId, guildId } = binding;
   const current = () => !signal.aborted && gateway.isCurrentLifecycle(epoch) && gateway.isCurrentBinding(binding);
   try {
@@ -58,9 +58,10 @@ async function scanBoundParent(gateway, { binding, marker }, epoch, signal, dead
       try {
         const cutoff = autoEnrollmentCutoff(thread.id, marker, null, transition);
         if (!cutoff) continue;
-        await enrollPublicThread(gateway.state, gateway.client, channelId, thread.id, signal, cutoff, {
+        const enrollment = await enrollPublicThread(gateway.state, gateway.client, channelId, thread.id, signal, cutoff, {
           binding, parent, thread
         });
+        discovered?.push(enrollment);
         gateway.retryStaleEnrollment({ thread, binding });
       } catch (error) {
         if (!(error instanceof ThreadQualificationError)) failure ||= caughtError(error);
@@ -77,7 +78,7 @@ async function scanBoundParent(gateway, { binding, marker }, epoch, signal, dead
   }
 }
 
-async function scanEnrollmentParents(gateway, boundParents, epoch, signal, deadline, wait) {
+async function scanEnrollmentParents(gateway, boundParents, epoch, signal, deadline, wait, discovered = null) {
   if (!boundParents.length || !gateway.isCurrentLifecycle(epoch) || !canDiscoverThreads(gateway)) return;
   const guildListings = new Map();
   const listThreads = guildId => {
@@ -87,7 +88,7 @@ async function scanEnrollmentParents(gateway, boundParents, epoch, signal, deadl
     return guildListings.get(guildId);
   };
   const results = await Promise.all(boundParents.map(parent =>
-    scanBoundParent(gateway, parent, epoch, signal, deadline, wait, listThreads)));
+    scanBoundParent(gateway, parent, epoch, signal, deadline, wait, listThreads, discovered)));
   return results.find(Boolean);
 }
 
@@ -106,7 +107,7 @@ async function scanStartupThreads(gateway, boundParents, epoch, wait) {
   }
 }
 
-function discoverFencedThreads(gateway, scope, epoch, signal, deadline, wait) {
+function discoverFencedThreads(gateway, scope, epoch, signal, deadline, wait, discovered) {
   if (signal.aborted || !gateway.isCurrentLifecycle(epoch) || !canDiscoverThreads(gateway)) return;
   const parents = [];
   for (const binding of gateway.state.listBindings()) {
@@ -120,7 +121,7 @@ function discoverFencedThreads(gateway, scope, epoch, signal, deadline, wait) {
     if (marker) parents.push({ binding, marker });
   }
   if (!parents.length) return;
-  return scanEnrollmentParents(gateway, parents, epoch, signal, deadline, wait).then(error => {
+  return scanEnrollmentParents(gateway, parents, epoch, signal, deadline, wait, discovered).then(error => {
     if (error || signal.aborted || !gateway.isCurrentLifecycle(epoch)) return error;
     const superseded = parents.find(({ binding }) => {
       const current = gateway.state.getBinding(binding.channelId);
