@@ -1767,8 +1767,9 @@ proof the session took the answer, or when an operator runs `recover --resolutio
 An interrupted reply post can still be `reply_unknown` even though the session took the answer.
 If the answer reaches its refusal limit, is marked not executed, or loses its thread before delivery
 can be confirmed, the recorded answer stays on file and the click stops waiting for hand-off.
-Deletion settles a held click as soon as the Gateway records the deletion. If the button edit has
-no recorded outcome, the click records it as unknown because the edit may already have started.
+Deletion settles a held click as soon as the Gateway records the deletion, even if the answer
+already reached the session or the click has yet to record an answer. If the button edit has no
+recorded outcome, the click records it as unknown because the edit may already have started.
 If a thread is deleted while its answer is being delivered or delivery is uncertain, the click ends
 without confirmed delivery. The session may still have taken the answer. The parent-channel notice
 says delivery could not be confirmed. See [issue #696](https://github.com/iamchrispham/discord-surface/issues/696).
@@ -1778,7 +1779,7 @@ be read, the log names the click whose hand-off could not be recorded. If the cl
 but has no queued hand-off, the log names that missing record instead.
 The click's callback attempt can identify it for the log if the admission receipt lost its ID.
 An unreadable ordinary message still retires silently.
-A click stays pending until both its hand-off and its button edit have an outcome. Recovery can
+A click with a recorded answer stays pending until both its hand-off and its button edit have an outcome. Recovery can
 also settle pending clicks whose answer reached its outcome under an older release. A click in a
 thread with a history gap that needs manual recovery, or one that is locked or out of reach,
 is refused and nothing is recorded. Only the person who clicked sees a reply that names the

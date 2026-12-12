@@ -50,6 +50,8 @@ import {
   winnerSource
 } from './reducer';
 
+const DELETED_THREAD_PROJECTION_REASON = 'Discord thread was deleted before the button edit could be confirmed';
+
 function requirePresentationInput(input: DecisionPresentationInput): {
   namespace?: string;
   presentationId: string;
@@ -177,9 +179,10 @@ function reportUnreadableClick(interactionId: string): void {
 }
 
 function writeProjectionOutcome(
-  state: DecisionStateStore, click: DecisionClick, nextOutcome: DecisionTransportOutcome, reason: string | null
+  state: DecisionStateStore, click: DecisionClick, nextOutcome: DecisionTransportOutcome, reason: string | null,
+  deletedThread = false
 ): Omit<DecisionTransitionResult, 'click'> {
-  if (!click.canonical?.materialized) return { accepted: false, reason: DECISION_REASONS.PROJECTION_REQUIRES_MATERIALIZED_WINNER };
+  if (!click.canonical?.materialized && !deletedThread) return { accepted: false, reason: DECISION_REASONS.PROJECTION_REQUIRES_MATERIALIZED_WINNER };
   if (click.projectionOutcome) {
     if (click.projectionOutcome === nextOutcome) return { accepted: false, duplicate: true, reason: DECISION_REASONS.PROJECTION_OUTCOME_RECORDED };
     return { accepted: false, reason: DECISION_REASONS.PROJECTION_OUTCOME_CONFLICT };
@@ -187,6 +190,12 @@ function writeProjectionOutcome(
   append(state, DECISION_RECEIPT_KINDS.PROJECTION_OUTCOME, { interactionId: click.interactionId, outcome: nextOutcome,
     ...(reason && nextOutcome !== DECISION_TRANSPORT_OUTCOMES.SENT ? { reason } : {}) });
   return { accepted: true };
+}
+
+function recordRetiredClick(state: DecisionStateStore, click: DecisionClick): void {
+  writeProjectionOutcome(state, click, DECISION_TRANSPORT_OUTCOMES.UNKNOWN,
+    DELETED_THREAD_PROJECTION_REASON, true);
+  append(state, DECISION_RECEIPT_KINDS.THREAD_RETIREMENT, { interactionId: click.interactionId });
 }
 
 function queueNativeReturnInTransaction(state: DecisionStateStore, interactionId: string): DecisionTransitionResult {
@@ -431,6 +440,9 @@ export function createDecisionHandlers(): DecisionHandlers {
       return state.transaction(() => {
         const click = clickFor(state, id);
         if (!click) return { accepted: false, reason: DECISION_REASONS.UNKNOWN_INTERACTION, click: null };
+        if (click.state === DECISION_STATES.TERMINAL && !click.canonical?.materialized) {
+          return { accepted: false, reason: DECISION_REASONS.THREAD_UNAVAILABLE, click: mutableClickOutput(click) };
+        }
         const presentation = presentationFor(state, click.presentationId);
         if (!presentation) return { accepted: false, reason: DECISION_REASONS.UNKNOWN_PRESENTATION, click: mutableClickOutput(click) };
         if (result.qid !== presentation.qid || result.questionGeneration !== presentation.questionGeneration || result.target !== presentation.target) {
@@ -499,13 +511,30 @@ export function createDecisionHandlers(): DecisionHandlers {
       });
     },
 
+    threadRetirementClicks(state, threadId, parentChannelId) {
+      const clicks = new Map<string, DecisionClick>();
+      const pendingIds: string[] = [];
+      try {
+        for (const click of snapshot(state).clicks.values()) {
+          if (click.channelId !== threadId || click.binding.channelId !== parentChannelId) continue;
+          clicks.set(click.interactionId, click);
+          if (PENDING_STATES.has(click.state)) pendingIds.push(click.interactionId);
+        }
+      } catch (error) {
+        if (!(error instanceof DecisionError)) throw error;
+      }
+      return { clicks, pendingIds };
+    },
+
+    recordRetiredClick,
+
     recordAnswerHandOff(state, interactionId, delivered, { click, reportUnreadable = true, requireClickEvidence = false, deletedThread = false } = {}) {
-      if (requireClickEvidence && !state.db.prepare(`SELECT 1 FROM receipts WHERE kind IN (?, ?) AND
+      if (requireClickEvidence && !click && !state.db.prepare(`SELECT 1 FROM receipts WHERE kind IN (?, ?) AND
         CASE WHEN json_valid(detail) THEN json_extract(detail, '$.interactionId') END=? LIMIT 1`)
         .all(DECISION_RECEIPT_KINDS.CLICK, DECISION_RECEIPT_KINDS.CALLBACK_ATTEMPT, interactionId).length) return;
       let current: DecisionClick | null;
       try {
-        current = click ?? clickFor(state, interactionId);
+        current = click === undefined ? clickFor(state, interactionId) : click;
       } catch (error) {
         if (!(error instanceof DecisionError)) throw error;
         current = null;
@@ -518,13 +547,15 @@ export function createDecisionHandlers(): DecisionHandlers {
         if (reportUnreadable) {
           process.stderr.write(`discord-surface: decision click ${JSON.stringify(interactionId)} has no queued answer hand-off.\n`);
         }
+        if (deletedThread && PENDING_STATES.has(current.state)) recordRetiredClick(state, current);
         return;
       }
-      writeNativeReturnOutcome(state, current,
+      const handOff = writeNativeReturnOutcome(state, current,
         delivered ? DECISION_NATIVE_OUTCOMES.SUBMITTED : DECISION_NATIVE_OUTCOMES.REJECTED, true);
       if (deletedThread) {
-        writeProjectionOutcome(state, current, DECISION_TRANSPORT_OUTCOMES.UNKNOWN,
-          'Discord thread was deleted before the button edit could be confirmed');
+        if (!handOff.accepted && current.nativeReturn.state !== DECISION_STATES.TERMINAL) recordRetiredClick(state, current);
+        else writeProjectionOutcome(state, current, DECISION_TRANSPORT_OUTCOMES.UNKNOWN,
+          DELETED_THREAD_PROJECTION_REASON, true);
       }
     },
 

@@ -366,6 +366,9 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
     const presentation = state.getDecisionPresentation(click.presentationId);
     if (!presentation) return invalidResult(DECISION_REASONS.UNKNOWN_PRESENTATION);
     let current = state.getDecisionClick(click.interactionId) || click;
+    if (current.state === DECISION_STATES.TERMINAL && !current.nativeReturn) {
+      return { handled: true, accepted: true, click: current, canonical: current.canonical, message: null };
+    }
     const canonical = await settleAndRead(current, presentation, signal);
     current = state.getDecisionClick(click.interactionId) || current;
     if (!canonical && !current.canonical) return { ...invalidResult(DECISION_REASONS.CANONICAL_RESULT_CONFLICT), click: current };
