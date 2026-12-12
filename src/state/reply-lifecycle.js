@@ -212,11 +212,16 @@ function createReplyLifecycleHandlers({ assertProvider, assertText, assertUuid, 
       MESSAGE_STATES.REPLY_READY, MESSAGE_STATES.REPLYING, MESSAGE_STATES.REPLY_UNKNOWN];
     const rows = this.db.prepare(`SELECT discord_id, state FROM messages
       WHERE delivery_channel_id=? AND channel_id=? AND state IN (${owed.map(() => '?').join(', ')})`).all(threadId, parentChannelId, ...owed);
-    for (const row of rows) {
-      this.db.prepare("UPDATE reply_parts SET state='failed', error=?, updated_at=? WHERE discord_id=? AND state<>'sent'").run(text, now(), row.discord_id);
-      this.db.prepare('UPDATE messages SET state=?, error=?, updated_at=? WHERE discord_id=?').run(MESSAGE_STATES.REPLY_FAILED, text, now(), row.discord_id);
-      this.receipt(row.discord_id, THREAD_RECEIPT_KINDS.DELETED_OUTCOME, { threadId, parentChannelId, previousState: row.state });
-      this.settleDecisionAnswerInTransaction(row.discord_id, MESSAGE_STATES.REPLY_FAILED);
+    const { clicks, pendingIds } = this.decisionClicksForThreadRetirement(threadId, parentChannelId);
+    const owedById = new Map(rows.map(row => [row.discord_id, row.state]));
+    for (const id of new Set([...owedById.keys(), ...pendingIds])) {
+      const previousState = owedById.get(id);
+      if (previousState) {
+        this.db.prepare("UPDATE reply_parts SET state='failed', error=?, updated_at=? WHERE discord_id=? AND state<>'sent'").run(text, now(), id);
+        this.db.prepare('UPDATE messages SET state=?, error=?, updated_at=? WHERE discord_id=?').run(MESSAGE_STATES.REPLY_FAILED, text, now(), id);
+        this.receipt(id, THREAD_RECEIPT_KINDS.DELETED_OUTCOME, { threadId, parentChannelId, previousState });
+      }
+      this.settleDecisionAnswerInTransaction(id, previousState ? MESSAGE_STATES.REPLY_FAILED : null, clicks.get(id) ?? null);
     }
     const pendingReactions = this.db.prepare(`SELECT DISTINCT received.discord_id FROM receipts AS received
       JOIN messages ON messages.discord_id=received.discord_id

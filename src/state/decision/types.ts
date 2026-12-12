@@ -29,6 +29,7 @@ export const DECISION_RECEIPT_KINDS = {
   CALLBACK_OUTCOME: 'decision-callback-outcome',
   CANONICAL_IMPORT: 'decision-canonical-import',
   PROJECTION_OUTCOME: 'decision-projection-outcome',
+  THREAD_RETIREMENT: 'decision-thread-retirement',
   NATIVE_RETURN: 'decision-native-return',
   NATIVE_OUTCOME: 'decision-native-outcome'
 } as const;
@@ -339,8 +340,12 @@ export interface DecisionHandlers {
   recordProjectionOutcome(state: DecisionStateStore, interactionId: string, outcome: DecisionTransportOutcome, reason?: string | null): DecisionTransitionResult;
   queueNativeReturn(state: DecisionStateStore, interactionId: string): DecisionTransitionResult;
   recordNativeReturnOutcome(state: DecisionStateStore, interactionId: string, outcome: DecisionNativeOutcome): DecisionTransitionResult;
+  threadRetirementClicks(state: DecisionStateStore, threadId: string, parentChannelId: string):
+    { clicks: Map<string, DecisionClick>; pendingIds: string[] };
+  recordRetiredClick(state: DecisionStateStore, click: DecisionClick): void;
+  retiredThreadAnswers(state: DecisionStateStore): DecisionClick[];
   recordAnswerHandOff(state: DecisionStateStore, interactionId: string, delivered: boolean,
-    options?: { click?: DecisionClick; reportUnreadable?: boolean; requireClickReceipt?: boolean }): void;
+    options?: { click?: DecisionClick | null; reportUnreadable?: boolean; requireClickEvidence?: boolean; deletedThread?: boolean }): void;
   pendingWork(state: DecisionStateStore): DecisionClick[];
 }
 
@@ -399,4 +404,5 @@ export interface MutableClick {
 export interface Snapshot {
   presentations: Map<string, MutablePresentation>;
   clicks: Map<string, MutableClick>;
+  retired: Set<MutableClick>;
 }

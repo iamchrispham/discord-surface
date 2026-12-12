@@ -209,6 +209,7 @@ export function mutableClickOutput(click: MutableClick): DecisionClick {
 export function snapshot(state: DecisionStateStore): Snapshot {
   const presentations = new Map<string, MutablePresentation>();
   const clicks = new Map<string, MutableClick>();
+  const retired = new Set<MutableClick>();
   for (const row of journal(state)) {
     const detail = parseDetail(row.detail);
     if (!detail) continue;
@@ -313,6 +314,9 @@ export function snapshot(state: DecisionStateStore): Snapshot {
       click.canonical = canonical;
       click.state = materialized ? DECISION_STATES.MATERIALIZED_PROJECTION_PENDING : DECISION_STATES.CLAIM_ONLY;
       click.updatedAt = row.created_at;
+    } else if (row.kind === DECISION_RECEIPT_KINDS.THREAD_RETIREMENT) {
+      retired.add(click);
+      click.updatedAt = row.created_at;
     } else if (row.kind === DECISION_RECEIPT_KINDS.PROJECTION_OUTCOME) {
       click.projectionOutcome = outcome(detail.outcome);
       if (typeof detail.reason === 'string') click.projectionReason = detail.reason;
@@ -354,7 +358,8 @@ export function snapshot(state: DecisionStateStore): Snapshot {
       click.updatedAt = row.created_at;
     }
   }
-  return { presentations, clicks };
+  for (const click of retired) click.state = DECISION_STATES.TERMINAL;
+  return { presentations, clicks, retired };
 }
 
 // A click is done only when its hand-off has ended and its button edit is recorded, in whichever order the two were written.
