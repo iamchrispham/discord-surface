@@ -185,7 +185,7 @@ function createRecoveryHandoff({ logger, active = () => true, initialDelayMs = H
   }
 
   const isRetrying = key => pending.has(key) || failing.has(key);
-  return { attempt, clear, idle, isRetrying, keys: () => [...backoff.keys()], retry };
+  return { attempt, clear, idle, isPending: key => pending.has(key), isRetrying, keys: () => [...backoff.keys()], retry };
 }
 
 module.exports = { HANDOFF_FAILURE_LOG_INTERVAL_MS, HANDOFF_INITIAL_DELAY_MS, HANDOFF_MAX_DELAY_MS, HANDOFF_NOT_RUN,

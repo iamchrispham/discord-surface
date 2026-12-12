@@ -268,6 +268,7 @@ const GUARDED_SITES = {
   'Discord thread enrollment retry': 'held messages stay in the retry list or Discord history until enrollment succeeds',
   'courier pickup deadline': 'catches its own database call',
   'deferred handoff recovery': 'reads no database before its caught async work, and the pending handoff poll requeues',
+  'delivery notice retry': 'rearms after a failed read and keeps notice debt in the store',
   'intake boundary retry': `${HANDOFF}: the retry is scheduled again`,
   'legacy parent reconciliation': `${HANDOFF}: the queued channels stay queued until the read succeeds`,
   'live attachment gap recovery': `${HANDOFF}: the gap recovery runs again`,
@@ -321,6 +322,7 @@ const LOGGED_CATCHES = {
     'interaction handling failed': HANDS_OFF,
     'Discord interaction rejection callback failed': 'the rejection reply is ephemeral and holds no custody',
     'Discord disconnect readiness update failed': 'the reconnect that follows marks every binding recovering itself',
+    'Could not read pending decision notices for deleted thread': 'the deletion is recorded and the notice scheduler retries the read',
     'Deferred ordinary handoff recovery failed': 'the pending handoff poll requeues its channels from the database',
     'Claude endpoint recovery failed': HANDS_OFF,
     'thread enrollment for': 'no enrollment was written, and its held messages wait for the next message in the thread, whose attempt starts at the earliest'

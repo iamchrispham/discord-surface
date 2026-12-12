@@ -170,9 +170,9 @@ function createMessageRecoveryHandlers({ boardRefreshHandlers, topicPublicationH
         throw new BindingError(`courier forwarding claim prevents ${refusedAction}`);
       }
       if (message.state !== MESSAGE_STATES.UNCERTAIN) throw new BindingError('message is not uncertain');
-      // A failed message keeps its stored error: the failure notice quotes it.
+      if (resolution === 'failed') throw new BindingError('delivery is still uncertain. A missing transcript or acknowledgment cannot prove non-delivery');
       this.db.prepare('UPDATE messages SET state=?, error=?, updated_at=? WHERE discord_id=? AND state=?')
-        .run(UNCERTAIN_RESOLUTIONS[resolution], resolution === 'failed' ? message.error : null, now(), messageId, MESSAGE_STATES.UNCERTAIN);
+        .run(UNCERTAIN_RESOLUTIONS[resolution], null, now(), messageId, MESSAGE_STATES.UNCERTAIN);
       const receiptKind = resolution === 'not_submitted'
         ? COURIER_RECEIPT_KINDS.RECONCILED_NOT_SUBMITTED
         : `uncertain-reconciled-${resolution}`;

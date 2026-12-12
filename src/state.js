@@ -331,7 +331,7 @@ const messageDispatchHandlers = createMessageDispatchHandlers({ BindingError, St
 const transportReceiptHandlers = createTransportReceiptHandlers({
   assertText, BindingError, MESSAGE_STATES, INTERACTION_TRANSPORT, READINESS, bindingMatchesExpected,
   parseJson, TRANSPORT_RECEIPT_ATTEMPT, TRANSPORT_RECEIPT_OUTCOME, TRANSPORT_RECEIPT_OUTCOMES, NOT_SUBMITTED_NOTICE_RECEIPTS,
-  DISPATCH_FAILED_NOTICE_RECEIPTS, discordNonce
+  DISPATCH_FAILED_NOTICE_RECEIPTS, DISPATCH_CLAIM_RECEIPT, NATIVE_ACK_RECEIPT, discordNonce
 });
 
 function assertText(value, name, max = 512) {
@@ -1165,6 +1165,12 @@ class SurfaceState {
   listOwedFailureNoticeIds() { return transportReceiptHandlers.listOwedFailureNoticeIds.apply(this, arguments); }
 
   listOwedFailureNotices() { return transportReceiptHandlers.listOwedFailureNotices.apply(this, arguments); }
+
+  listOwedUncertainNotices() { return transportReceiptHandlers.listOwedUncertainNotices.apply(this, arguments); }
+
+  closeSettledNoticeRetries() { return transportReceiptHandlers.closeSettledNoticeRetries.apply(this, arguments); }
+
+  listUncertainHolds(messageId) { return transportReceiptHandlers.listUncertainHolds.apply(this, arguments); }
 
   listEndedFailureNotices() { return transportReceiptHandlers.listEndedFailureNotices.apply(this, arguments); }
 

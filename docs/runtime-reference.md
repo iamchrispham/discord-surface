@@ -431,8 +431,8 @@ from a version without the method, ends the message `dispatch_failed`, and so do
 session root the Gateway rejects before it starts the app server. If an earlier attempt for the
 same message ended uncertain, a refusal leaves it `uncertain` instead, because that attempt may
 have queued it, and a refusal while the Gateway stops leaves it `accepted` for the next start.
-The operator ends such an uncertain message with `recover --resolution failed`, described under
-[Delivery and recovery](#delivery-and-recovery).
+The Gateway reports the uncertain delivery and holds the session's later work while the
+outcome remains unknown. See [Delivery and recovery](#delivery-and-recovery).
 Each send has a 30 second limit. A send that ends or reaches the limit
 before the request is written is not submitted, and one that does so after the request is
 written but before Codex replies is uncertain. When the app server fails to start, exits or
@@ -1013,7 +1013,26 @@ ready. The existing endpoint-unavailable exception remains. During reconnect, he
 can resume while held bindings retain their custody. Neither policy declares an unresolved route
 ready. Selected-channel recovery keeps its original scope, concurrent follow-ups share the
 caller's deadline, and stop invalidates unfinished recovery. Uncertain native submissions and
-uncertain Discord sends are never automatically replayed.
+uncertain Discord sends are never automatically replayed. The Gateway tries to post a notice as
+soon as it records an uncertain native delivery. The notice uses the failure reply schedule below.
+It keeps the same nonce until Discord accepts it, the binding changes, the hold ends, or five tries are
+spent. A later hold on the same message gets a fresh budget and nonce.
+`status` and `status --message-id` show the message, session, attempt count, and current notice
+outcome even after the receipts leave the normal history window. `unknown` means a try has no
+confirmed outcome. After all tries are spent, `status` still shows the hold and notice outcome.
+Later messages for the same session can wait indefinitely until native evidence or an operator
+resolves the delivery. Issue #680 owns changes to how that wait ends.
+
+A recovery pass leaves a live refusal retry timer in charge of the refused message until its wait
+expires. The first wait is one second, and later waits use the existing backoff. Stopping the
+Gateway drops the timer. The next startup recovers the message with its stored refusal count.
+
+When a decision answer loses its delivery thread to a confirmed deletion, the Gateway can report
+the unconfirmed handoff in the original bound parent. The notice gives no answer, question, error
+detail, or link to the deleted thread. A changed binding prevents the parent post. The parent
+has its own five tries, even if the thread used all of its tries. A delete event or recovery pass
+can send every due parent notice. Unreadable rows are logged and skipped, so they cannot block
+other notices.
 
 At startup, when the Discord transport is ready again, and on a binding wake, the Gateway
 checks submitted Claude messages that still have no native acknowledgment. It offers a
@@ -1091,7 +1110,9 @@ change. A Claude delivery whose endpoint is not listening marks an ordinary bind
 instead, and the message waits for the listener to attach again, as described under
 [Ordinary Claude session binding](#ordinary-claude-session-binding). For a Codex delivery, the
 first such attempt gets one reply on the message, with mentions disabled and recorded in the store
-so that a restart never posts it twice. When the app server failed to start, exited or reached its
+so that a restart never posts it twice. The Gateway attempts this reply even when the shard is
+disconnected because it uses Discord's REST API. Recovery never reissues this reply, and the
+Gateway skips it during shutdown. When the app server failed to start, exited or reached its
 limit before replying, the reply reads `A delivery attempt for this message got no answer:
 <error>. The Gateway will retry it on its own.`, and the recovery hand-off tries the message again under the key `not-submitted
 <message ID>`. Each retry that again gets no answer queues the next one. The retries end when an
@@ -1103,13 +1124,28 @@ binding is not ready waits for the next recovery pass, and an uncertain one is n
 A refusal ends the message `dispatch_failed` and gets its own reply, `This message was not
 delivered: <error>. It will not be tried again. Send it again to retry.`, even after a reply that
 announced a retry. The session's later messages are then delivered, in a running Gateway and in a
-recovery pass. If that reply is not recorded as sent (a failed or interrupted post, or a stop or
-crash before it), every recovery pass that covers its channel posts it again with the same text
-and nonce, up to five tries in all, and never dispatches the message again. Those passes run at
-start and on reconnect, and also when a binding turns ready, on live thread activity, and on the
-Gateway's other recovery triggers, so passes close together during one outage can spend all five
-tries within minutes. Spacing the tries is issue #571. After the fifth try the message stays
-`dispatch_failed`, and `status` shows each try's `dispatch-failed-notice-outcome` receipt. A refusal that arrives while the Gateway stops does not end the message: it stays
+recovery pass. The failure reply, uncertain delivery notice, and deleted-thread parent notice each
+get up to five tries with the same text and nonce. These stored notices wait until the Gateway
+has started and the shard is connected. If startup fails, pending notices wait for the next start
+([#692](https://github.com/iamchrispham/discord-surface/issues/692)).
+The first try is immediate once the Gateway is ready. The next tries wait
+at least one minute, ten minutes, one hour, and 24 hours. The gap starts when the preceding try is
+reserved, so a route lookup can make two posts up to 30 seconds closer together. The Gateway
+stores the deadline. Recovery at start, reconnect, binding readiness, or live thread activity can
+send a due notice. While connected and idle, one timer wakes at the earliest deadline. An early
+wake spends nothing. The timer pauses on disconnect and stops with the Gateway. Start and reconnect
+read the deadlines again. A notice written by an older release without a deadline is due immediately.
+If Discord reports `Unknown Channel` when the Gateway looks up the original parent, the Gateway
+ends that notice and records the reason as a `stale` outcome.
+
+If Discord rate-limits a notice, the Gateway waits at least as long as Discord requested before
+posting to that destination again, or to any destination if Discord reports a global rate limit.
+The rate-limited request spends no try. A process interruption
+after reserving a try can spend it if the Gateway cannot tell whether it posted. A reply may arrive
+roughly 25 hours after the first failed try, or appear twice if the first response was lost and
+Discord's nonce window has expired. After the fifth unsuccessful try, the message stays in its
+recorded state and no more notices are sent. `status` shows the hold or the failed message's
+`dispatch-failed-notice-outcome` receipts. A refusal that arrives while the Gateway stops does not end the message: it stays
 `accepted`, and the next start tries it again. Any other attempt that is not
 submitted, such as one ended by an oversized line from the app server, gets the reply `A delivery
 attempt for this message did not go through: <error>. It will be tried again when the Gateway
@@ -1141,18 +1177,18 @@ node src/cli.js recover --state-dir "$HOME/.config/discord-surface" \
   --message-id DISCORD_MESSAGE_ID --resolution submitted
 ```
 
-`--resolution submitted` records that the session has the message, which keeps the session's
-later messages waiting until a native acknowledgment arrives. `--resolution not_submitted`
-returns it to `accepted` for the next recovery pass. A refusal of that retry leaves it
-`uncertain` again, because the earlier attempt may still have queued it.
+Use `--resolution submitted` when the session shows it received the message. Later messages wait
+until native acknowledgment or a reply confirms progress. A listener attach can reoffer a message
+before acknowledgment, so an incorrect `submitted` can hold the queue or lead to duplicate delivery.
+Use `--resolution not_submitted` only when independent evidence confirms the attempt never handed
+off the message. It returns to `accepted` and is sent again on the next recovery pass. If the earlier
+attempt reached the session, this can deliver the message twice. If the retry is refused, the message
+returns to `uncertain` because the earlier attempt may still have queued it.
 
-To end an uncertain Codex message with no further attempt, first check that its thread neither
-queued it nor ran it. A refusal of a later attempt does not show that an earlier attempt was not
-queued, and a queued message can still run. Every prompt the Gateway delivers carries the marker
-`[[discord-surface:DISCORD_MESSAGE_ID]]`, and no other message carries it. Search for it first in
-the thread's pending queue, the `queued_items` table of `queue_1.sqlite` in the Codex home above
-the binding's session root (Codex 0.157), then in the transcripts, the session files under that
-root (`$CODEX_HOME/sessions` by default):
+Use positive evidence to confirm delivery. A native acknowledgment for the original binding
+confirms pickup. To check a Codex delivery, search for its exact marker in the pending queue and
+the session transcript. The `queued_items` table is in `queue_1.sqlite` in the Codex home above the
+binding's session root (Codex 0.157):
 
 ```sh
 CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"
@@ -1161,42 +1197,20 @@ sqlite3 -readonly "$CODEX_HOME/queue_1.sqlite" "SELECT id FROM queued_items
 grep -rlF '[[discord-surface:DISCORD_MESSAGE_ID]]' "$CODEX_HOME/sessions"
 ```
 
-Codex removes a queue row when a turn takes the item, so the queue goes first: in the other order,
-a turn that starts between the two searches is missed by both. The transcript search assumes Codex
-writes session files for the thread, which has not been confirmed for every Codex history mode.
-A match in either means the message reached the thread, so do not mark it failed. With no match,
-mark it failed:
+A turn can take the queue item before the session writes a transcript. Some history modes may
+omit the transcript altogether. A match in either source confirms the message reached the thread.
 
-```sh
-node src/cli.js recover --state-dir "$HOME/.config/discord-surface" \
-  --message-id DISCORD_MESSAGE_ID --resolution failed
-```
-
-An uncertain message of a session served by a listener (`claude-channel` or `claude-monitor`)
-can have reached the session even though the Gateway never saw the listener's answer, for
-example when the listener stopped mid-request. Every event the listener hands the session names
-the message ID, so search the session's transcript, the `.jsonl` file named by its session UUID
-under `~/.claude/projects`, before marking it failed:
+For `claude-channel` or `claude-monitor`, check the session transcript for the exact message ID.
+The listener can hand off a notification before the transcript or acknowledgment appears:
 
 ```sh
 grep -lF 'DISCORD_MESSAGE_ID' "$HOME"/.claude/projects/*/"$CLAUDE_SESSION_UUID".jsonl
 ```
 
-A match means the session received the message, so do not mark it failed. With no match, use the
-same command.
-
-Before it changes anything, the command refuses when the Gateway status is unknown, and refuses
-a message that is still `dispatching`, one with a native acknowledgment, and one with a courier
-forwarding claim.
-Otherwise it records `dispatch_failed` with an `uncertain-reconciled-failed` receipt and then
-requests a wake from a running Gateway. The response's `gatewayWake` says whether the wake was
-sent. The wake's recovery pass posts the failure notice and delivers the session's later
-messages. A stopped Gateway does both at its next start. If `gatewayWake.requested` is false
-while the Gateway runs, both wait for its next recovery pass, so restart the Gateway to run one
-now. The notice reads `This message was not delivered: <error>. It will not be tried again. Send
-it again to retry.`, where `<error>` is the error stored with the message. The message is never
-tried again. If it was queued after all, the session's acknowledgment and reply for it are
-refused, so that reply never reaches Discord.
+An absent transcript, queue item, or acknowledgment can miss a delivery at any age. A definitive
+pre-handoff refusal for the original attempt can confirm non-delivery. A refusal of a later attempt
+says nothing about the earlier one. `recover --resolution failed` refuses while delivery is uncertain
+so a late reply or acknowledgment can still arrive. The operator cannot cancel an uncertain message.
 
 Do not unbind or rebind the channel until `status` shows the notice's
 `dispatch-failed-notice-outcome` receipt with the outcome `sent`. Once the binding changes, the

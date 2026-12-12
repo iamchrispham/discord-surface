@@ -58,7 +58,7 @@ async function advanceUntil(t, predicate, label, limitMs = 20_000) {
 }
 
 // A Claude session whose listener answers each delivery of a message with the next status listed for it, then 202.
-function harness(t, answers, held = ['200', '201']) {
+function harness(t, answers, held = ['200', '201'], noticeStatus = () => 200) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: START });
   const { dir, db, state } = fixture();
   state.bind({ channelId: CHANNEL, guildId: 'guild-1', provider: 'claude', nativeId: CLAUDE_ID, workspace: dir, endpoint: path.join(dir, 'claude.sock') }, { intakeCutoff: '100' });
@@ -69,6 +69,11 @@ function harness(t, answers, held = ['200', '201']) {
   globalThis.fetch = async (url, request) => {
     if (request.method !== 'POST') return { ok: true, status: 204 };
     notices.push({ channelId: String(url).split('/channels/')[1].split('/')[0], ...JSON.parse(request.body) });
+    const status = await noticeStatus(notices.length, request);
+    if (status === 'unknown') throw new Error('response lost');
+    if (status === 'global') return { ok: false, status: 429, json: async () => ({ retry_after: 60, global: true }) };
+    if (status === 429) return { ok: false, status, headers: { 'retry-after': '60' } };
+    if (status === 403) return { ok: false, status };
     return { ok: true, status: 200, json: async () => ({ id: `notice-${notices.length}` }) };
   };
   const provider = new ClaudeProvider({
@@ -86,13 +91,16 @@ function harness(t, answers, held = ['200', '201']) {
     permissionsFor: () => ({ has: () => true }),
     messages: { async fetch(options) { return typeof options === 'string' ? { id: options, react: async () => {} } : []; } }
   });
-  const client = { user: { id: 'bot-1' }, rest: {}, channels: { fetch: async id => channelFor(id) }, on() {}, off() {}, async destroy() {} };
+  const client = { user: { id: 'bot-1' }, rest: {}, channels: { fetch: async id => channelFor(id) }, on() {}, off() {},
+    async login() {}, async destroy() {} };
   const h = {
-    db, state, notices,
+    db, state, notices, dir,
     posted: id => posted.filter(([messageId]) => messageId === id).map(([, at]) => at),
-    gateway(current = state) {
+    gateway(current = state, { started = true } = {}) {
       const gateway = new DiscordGateway({ state: current, client, providers: { claude: provider } });
       gateway.ready = true;
+      gateway.started = started;
+      gateway.transportReady = started;
       gateway.discordToken = 'fake-token';
       gateways.push(gateway);
       return gateway;
@@ -220,17 +228,381 @@ test('a retry never hands the session a message it acknowledged between tries', 
   assert.equal(stateOf(h, '200'), MESSAGE_STATES.SUBMITTED);
 });
 
-test('a listener replaced during the wait takes the message once, and the timer then sends nothing', async t => {
+test('a recovery wake during the refusal wait cannot spend the timed retry', async t => {
   const h = harness(t, { 200: [409] });
   const gateway = h.gateway();
   await h.pass(gateway);
-  // The new listener's attach wakes the Gateway, whose pass delivers before the timer is due.
+  t.mock.timers.tick(1);
   await h.pass(gateway);
-  assert.equal(stateOf(h, '200'), MESSAGE_STATES.SUBMITTED);
+  assert.deepEqual(h.posted('200'), [0]);
+  assert.equal(stateOf(h, '200'), MESSAGE_STATES.ACCEPTED);
+  assert.deepEqual(h.posted('201'), []);
+  t.mock.timers.tick(999);
+  await until(() => stateOf(h, '200') === MESSAGE_STATES.SUBMITTED, 'the retry');
   t.mock.timers.tick(5_000);
   await pause(20);
   await gateway.consumer.waitForNativeWork();
-  assert.deepEqual(h.posted('200'), [0, 0]);
+  assert.deepEqual(h.posted('200'), [0, 1000]);
+});
+
+test('a 503 posts one hold notice and recovery keeps the uncertain message and its successor in custody', async t => {
+  const h = harness(t, { 200: [503] });
+  const gateway = h.gateway();
+  await h.pass(gateway);
+  assert.equal(stateOf(h, '200'), MESSAGE_STATES.UNCERTAIN);
+  assert.deepEqual(h.notices.map(notice => [notice.channelId, notice.message_reference?.message_id]), [[CHANNEL, '200']]);
+  assert.match(h.notices[0].content, /may or may not have reached the session/);
+  assert.match(h.notices[0].content, /`discord-surface recover --message-id 200 --resolution submitted` if the session shows it received/);
+  assert.match(h.notices[0].content, /`discord-surface recover --message-id 200 --resolution not_submitted` to resend only if you can confirm/);
+  assert.match(h.notices[0].content, /wrong choice can deliver it twice/);
+  assert.doesNotMatch(h.notices[0].content, /held 200/);
+  await gateway.stop();
+  const restarted = h.gateway(h.reopen());
+  for (let pass = 0; pass < 4; pass++) await h.pass(restarted);
+  assert.deepEqual(h.posted('200'), [0]);
+  assert.deepEqual(h.posted('201'), []);
+  assert.equal(h.notices.length, 1);
+});
+
+test('recovery posts a hold notice for an interrupted dispatch before attempting later work', async t => {
+  const h = harness(t, {});
+  assert.equal(h.state.claimDispatch('200').claimed, true);
+  const restarted = h.reopen();
+  restarted.recoverAfterRestart();
+  const gateway = h.gateway(restarted);
+  await h.pass(gateway);
+  assert.deepEqual(h.notices.map(notice => notice.message_reference?.message_id), ['200']);
+  assert.deepEqual([h.posted('200'), h.posted('201')], [[], []]);
+  assert.equal(stateOf(h, '200', restarted), MESSAGE_STATES.UNCERTAIN);
+});
+
+test('each hold after manual retry gets its own notice and nonce', async t => {
+  const h = harness(t, { 200: [503, 503] });
+  const gateway = h.gateway();
+  await h.pass(gateway);
+  assert.equal(h.notices.length, 1);
+  h.state.reconcileUncertain('200', 'not_submitted');
+  await h.pass(gateway);
+  await h.pass(gateway);
+  assert.equal(stateOf(h, '200'), MESSAGE_STATES.UNCERTAIN);
+  assert.deepEqual(h.notices.map(notice => notice.message_reference?.message_id), ['200', '200']);
+  assert.notEqual(h.notices[0].nonce, h.notices[1].nonce);
+  assert.deepEqual(h.posted('201'), []);
+});
+
+async function settleNotices(gateway) {
+  while (gateway.inFlight.size) await Promise.allSettled([...gateway.inFlight]);
+}
+
+function makeNotice(state, id, failed = false) {
+  assert.equal(state.claimDispatch(id).claimed, true);
+  const error = new Error('test delivery error');
+  if (failed) state.markDispatchFailed(id, error);
+  else state.markUncertain(id, error);
+}
+
+test('rapid recovery wakes spend one hold try and the idle timer posts the next try with the same nonce', async t => {
+  const failures = [403, 'unknown', 403, 403, 403];
+  let healthy = false;
+  const h = harness(t, { 200: [503] }, ['200', '201'], attempt => healthy ? 200 : failures[attempt - 1]);
+  const gateway = h.gateway();
+  for (let pass = 0; pass < failures.length; pass++) await h.pass(gateway);
+  assert.equal(h.state.listUncertainHolds('200')[0].noticeAttempts, 1);
+  healthy = true;
+  t.mock.timers.tick(59_999);
+  assert.equal(h.notices.length, 1);
+  t.mock.timers.tick(1);
+  await settleNotices(gateway);
+  assert.deepEqual(h.notices.map(notice => notice.nonce), [h.notices[0].nonce, h.notices[0].nonce]);
+  assert.deepEqual([h.posted('200'), h.posted('201')], [[0], []]);
+});
+
+test('rapid recovery wakes preserve ordinary failure notice tries', async t => {
+  const h = harness(t, {}, ['200'], () => 403);
+  makeNotice(h.state, '200', true);
+  const gateway = h.gateway();
+  for (let pass = 0; pass < 6; pass++) await h.pass(gateway);
+  assert.equal(h.failureNotices().length, 1);
+  assert.deepEqual(h.state.listOwedFailureNoticeIds(), ['200']);
+});
+
+test('a 60-second rate limit spends no try and prevents early posts', async t => {
+  const h = harness(t, {}, ['200'], attempt => attempt === 1 ? 429 : 200);
+  makeNotice(h.state, '200');
+  const gateway = h.gateway();
+  await h.pass(gateway);
+  assert.equal(h.state.listUncertainHolds('200')[0].noticeAttempts, 0);
+  t.mock.timers.tick(59_999);
+  await h.pass(gateway);
+  assert.equal(h.notices.length, 1);
+  t.mock.timers.tick(1);
+  await settleNotices(gateway);
+  assert.deepEqual(h.notices.map(notice => notice.nonce), Array(2).fill(h.notices[0].nonce));
+  assert.equal(h.state.listUncertainHolds('200')[0].noticeAttempts, 1);
+});
+
+test('reopening the store halfway through a wait keeps the deadline and nonce', async t => {
+  const h = harness(t, {}, ['200'], attempt => attempt === 1 ? 403 : 200);
+  makeNotice(h.state, '200');
+  const first = h.gateway();
+  await h.pass(first);
+  t.mock.timers.tick(30_000);
+  await first.stop();
+  const restarted = h.gateway(h.reopen());
+  const secret = path.join(h.dir, 'discord.secret');
+  fs.writeFileSync(secret, 'DISCORD_TOKEN=fixture-token\n', { mode: 0o600 });
+  restarted.registerApplicationCommand = async () => {};
+  restarted.recoverTransport = async () => ({ ready: true, state: 'ready' });
+  await restarted.start(secret);
+  t.mock.timers.tick(0);
+  await settleNotices(restarted);
+  assert.equal(h.notices.length, 1);
+  t.mock.timers.tick(29_999);
+  assert.equal(h.notices.length, 1);
+  t.mock.timers.tick(1);
+  await settleNotices(restarted);
+  assert.deepEqual(h.notices.map(notice => notice.nonce), Array(2).fill(h.notices[0].nonce));
+});
+
+test('a transient store error in the idle callback leaves notice work scheduled', async t => {
+  const h = harness(t, {}, ['200'], attempt => attempt === 1 ? 403 : 200);
+  makeNotice(h.state, '200');
+  const gateway = h.gateway();
+  const lines = [];
+  gateway.logger = line => lines.push(line);
+  await h.pass(gateway);
+  const read = h.state.listOwedFailureNotices;
+  h.state.listOwedFailureNotices = () => { throw new Error('fixture store read failed'); };
+  t.mock.timers.tick(60_000);
+  assert.match(lines.join('\n'), /fixture store read failed/);
+  assert.equal(h.notices.length, 1);
+  h.state.listOwedFailureNotices = read;
+  t.mock.timers.tick(60_000);
+  await settleNotices(gateway);
+  assert.equal(h.notices.length, 2);
+});
+
+test('stop cancels a due notice and does not spend another try', async t => {
+  const h = harness(t, {}, ['200'], () => 403);
+  makeNotice(h.state, '200');
+  const gateway = h.gateway();
+  await h.pass(gateway);
+  const clear = t.mock.method(globalThis, 'clearTimeout');
+  const set = t.mock.method(globalThis, 'setTimeout');
+  gateway.notSubmittedFollowUp.schedule.arm(Date.now() + 42_001);
+  const timer = set.mock.calls.find(call => call.arguments[1] === 42_001)?.result;
+  assert.ok(timer, 'the notice timer was armed');
+  const stop = gateway.stop();
+  assert.equal(clear.mock.calls.filter(call => call.arguments[0] === timer).length, 1, 'stop clears the armed notice timer');
+  t.mock.timers.tick(60_000);
+  await stop;
+  assert.equal(h.notices.length, 1);
+  assert.equal(h.state.listUncertainHolds('200')[0].noticeAttempts, 1);
+});
+
+const connectionEvents = {
+  disconnect: gateway => gateway.boundDisconnect({}, 1006),
+  reconnecting: gateway => gateway.boundReconnecting(0),
+  ready: gateway => gateway.boundShardReady(0),
+  resume: gateway => gateway.boundResume()
+};
+
+for (const { during, after } of [
+  { during: [] },
+  { during: ['disconnect', 'ready'] },
+  { during: ['reconnecting', 'resume'] },
+  { during: ['ready', 'disconnect'], after: 'resume' },
+  { during: ['resume', 'reconnecting'], after: 'ready' }
+]) {
+  test(`startup notice readiness: ${during.join(', ') || 'no shard events'}${after ? `, then ${after} after start` : ''}`, async t => {
+    const h = harness(t, {}, ['200']);
+    makeNotice(h.state, '200');
+    const gateway = h.gateway(h.state, { started: false });
+    const counts = () => [h.notices.length, h.state.listUncertainHolds('200')[0].noticeAttempts];
+    const wake = async () => {
+      gateway.notSubmittedFollowUp.noteUncertain(h.state.getMessage('200'));
+      t.mock.timers.tick(0);
+      await settleNotices(gateway);
+    };
+    const secret = path.join(h.dir, 'discord.secret');
+    fs.writeFileSync(secret, 'DISCORD_TOKEN=fixture-token\n', { mode: 0o600 });
+    gateway.registerApplicationCommand = async () => {
+      for (const event of during) await connectionEvents[event](gateway);
+      await wake();
+    };
+    gateway.recoverTransport = async () => ({ ready: true, state: 'ready' });
+
+    await gateway.start(secret);
+    assert.deepEqual(counts(), [0, 0], 'startup must finish before spending a try');
+    assert.equal(gateway.transportReady, !after);
+    if (after) {
+      await wake();
+      assert.deepEqual(counts(), [0, 0], 'the Gateway is still disconnected');
+      let finishRecovery;
+      gateway.recoverTransport = () => new Promise(resolve => { finishRecovery = resolve; });
+      const recovery = connectionEvents[after](gateway);
+      await until(() => finishRecovery, 'reconnect recovery to start');
+      await wake();
+      assert.deepEqual(counts(), [0, 0], 'reconnect recovery must finish before spending a try');
+      finishRecovery({ ready: true, state: 'ready' });
+      await recovery;
+    }
+    t.mock.timers.tick(0);
+    await settleNotices(gateway);
+    assert.deepEqual(counts(), [1, 1], 'the ready Gateway must post exactly one notice without another shard event');
+  });
+}
+
+test('a disconnected Gateway parks its notice, then sends after reconnect', async t => {
+  const h = harness(t, {}, ['200'], attempt => attempt === 1 ? 403 : 200);
+  makeNotice(h.state, '200');
+  const gateway = h.gateway();
+  await h.pass(gateway);
+  t.mock.timers.tick(30_000);
+  gateway.pauseConnection('fixture disconnect');
+  t.mock.timers.tick(30_000);
+  await settleNotices(gateway);
+  assert.equal(h.notices.length, 1);
+  gateway.recoverTransport = async () => ({ ready: false, state: 'gap' });
+  await gateway.beginReconnectRecovery('fixture reconnect');
+  await settleNotices(gateway);
+  assert.equal(h.notices.length, 2);
+});
+
+test('stopping during a due route lookup refunds its reservation and makes no post', async t => {
+  const h = harness(t, {}, []);
+  h.state.enrollThread({ threadId: THREAD, parentChannelId: CHANNEL, guildId: 'guild-1', adoptionCutoff: '100' }, h.state.getBinding(CHANNEL));
+  h.state.markThreadBoundary(THREAD, THREAD_STATES.READY);
+  assert.equal(h.state.acceptDiscordMessage({ id: '200', channelId: THREAD, guildId: 'guild-1', authorId: 'operator-1',
+    isBot: false, content: 'held' }, { ready: true }).accepted, true);
+  makeNotice(h.state, '200');
+  const gateway = h.gateway();
+  const fetch = gateway.client.channels.fetch;
+  let release;
+  const loading = new Promise(resolve => { release = resolve; });
+  gateway.client.channels.fetch = async id => { await loading; return fetch(id); };
+  gateway.notSubmittedFollowUp.noteUncertain(h.state.getMessage('200'));
+  assert.equal(h.state.listUncertainHolds('200')[0].noticeAttempts, 1);
+  const stop = gateway.stop();
+  release();
+  await stop;
+  assert.deepEqual(h.notices, []);
+  assert.equal(h.state.listUncertainHolds('200')[0].noticeAttempts, 0);
+});
+
+for (const transition of ['binding changes', 'hold ends']) {
+  test(`a waiting notice ends stale when the ${transition}`, async t => {
+    const h = harness(t, {}, ['200'], () => 403);
+    makeNotice(h.state, '200');
+    const gateway = h.gateway();
+    await h.pass(gateway);
+    if (transition === 'hold ends') h.state.reconcileUncertain('200', 'submitted');
+    else h.state.db.prepare('UPDATE bindings SET generation=generation+1 WHERE channel_id=?').run(CHANNEL);
+    t.mock.timers.tick(60_000);
+    await settleNotices(gateway);
+    assert.equal(h.notices.length, 1);
+    const latest = h.state.db.prepare("SELECT detail FROM receipts WHERE discord_id='200' AND kind='uncertain-notice-outcome' ORDER BY id DESC LIMIT 1").get();
+    assert.equal(JSON.parse(latest.detail).outcome, 'stale');
+  });
+}
+
+test('all 50 notices reach one destination after its rate limit', async t => {
+  const arrival = [];
+  const h = harness(t, {}, Array.from({ length: 50 }, (_, index) => String(200 + index)), attempt => {
+    arrival.push(Date.now() - START);
+    return attempt === 1 ? 429 : Date.now() < START + 60_000 ? 429 : 200;
+  });
+  for (let id = 200; id < 250; id++) makeNotice(h.state, String(id));
+  const gateway = h.gateway();
+  await h.pass(gateway);
+  assert.deepEqual(arrival, [0]);
+  t.mock.timers.tick(60_000);
+  await settleNotices(gateway);
+  assert.equal(arrival.length, 51);
+  assert.ok(arrival.slice(1).every(at => at === 60_000));
+  assert.equal(h.state.listUncertainHolds().filter(hold => hold.noticeOutcome === 'sent' && hold.noticeAttempts === 1).length, 50);
+});
+
+test('a global rate limit also holds an owed notice for another channel', async t => {
+  const h = harness(t, {}, ['200'], attempt => attempt === 1 ? 'global' : 200);
+  const gateway = h.gateway();
+  makeNotice(h.state, '200');
+  await h.pass(gateway);
+  h.state.enrollThread({ threadId: THREAD, parentChannelId: CHANNEL, guildId: 'guild-1', adoptionCutoff: '100' }, h.state.getBinding(CHANNEL));
+  h.state.markThreadBoundary(THREAD, THREAD_STATES.READY);
+  assert.equal(h.state.acceptDiscordMessage({ id: '201', channelId: THREAD, guildId: 'guild-1', authorId: 'operator-1',
+    isBot: false, content: 'held' }, { ready: true }).accepted, true);
+  makeNotice(h.state, '201');
+  await h.pass(gateway);
+  assert.deepEqual(h.notices.map(notice => notice.channelId), [CHANNEL]);
+  t.mock.timers.tick(60_000);
+  await settleNotices(gateway);
+  assert.deepEqual(h.notices.map(notice => notice.channelId).sort(), [CHANNEL, CHANNEL, THREAD]);
+});
+
+test('restart retries a hold notice reserved before the previous Gateway stopped', async t => {
+  const h = harness(t, {});
+  assert.equal(h.state.claimDispatch('200').claimed, true);
+  h.state.markUncertain('200', new Error('delivery interrupted'));
+  h.state.receipt('200', 'uncertain-notice-attempt', { uncertain: true, nonce: 'previous-release-nonce' });
+  const gateway = h.gateway(h.reopen());
+  await h.pass(gateway);
+  await h.pass(gateway);
+  assert.deepEqual(h.notices.map(notice => notice.nonce), ['previous-release-nonce']);
+  assert.deepEqual([h.posted('200'), h.posted('201')], [[], []]);
+});
+
+test('five refused notice attempts leave the message held and visible in status', async t => {
+  const h = harness(t, { 200: [503] }, ['200', '201'], () => 403);
+  const gateway = h.gateway();
+  await h.pass(gateway);
+  for (const wait of [60_000, 600_000, 3_600_000, 86_400_000]) {
+    t.mock.timers.tick(wait - 1);
+    const previous = h.notices.length;
+    await h.pass(gateway);
+    assert.equal(h.notices.length, previous);
+    t.mock.timers.tick(1);
+    await settleNotices(gateway);
+    assert.equal(h.notices.length, previous + 1);
+  }
+  t.mock.timers.tick(86_400_000);
+  await h.pass(gateway);
+  assert.deepEqual(h.notices.map(notice => notice.nonce), Array(5).fill(h.notices[0].nonce));
+  assert.deepEqual([h.posted('200'), h.posted('201')], [[0], []]);
+  assert.deepEqual(h.state.listUncertainHolds().map(({ messageId, noticeAttempts, noticeOutcome }) => [messageId, noticeAttempts, noticeOutcome]),
+    [['200', 5, 'not_sent']]);
+});
+
+test('a notice cannot post for an earlier hold after a new hold starts during thread lookup', async t => {
+  const h = harness(t, {}, []);
+  const binding = h.state.getBinding(CHANNEL);
+  h.state.enrollThread({ threadId: THREAD, parentChannelId: CHANNEL, guildId: 'guild-1', adoptionCutoff: '100' }, binding);
+  h.state.setThreadBaseline(THREAD, '1000', binding);
+  h.state.markThreadBoundary(THREAD, THREAD_STATES.READY, 'fixture adopted', null, null, binding);
+  const id = '300';
+  assert.equal(h.state.acceptDiscordMessage({ id, guildId: 'guild-1', channelId: THREAD, authorId: 'operator-1', isBot: false, content: 'in a thread' }, { ready: true }).accepted, true);
+  const hold = () => {
+    assert.equal(h.state.claimDispatch(id).claimed, true);
+    h.state.markUncertain(id, new Error('listener receipt unknown'));
+  };
+  hold();
+  const first = h.state.beginNotSubmittedNotice(id, { uncertain: true });
+  const gateway = h.gateway();
+  const fetchChannel = gateway.client.channels.fetch;
+  gateway.client.channels.fetch = async channelId => {
+    assert.equal(channelId, THREAD);
+    h.state.reconcileUncertain(id, 'not_submitted');
+    hold();
+    return fetchChannel(channelId);
+  };
+  await assert.rejects(gateway.sendTransportReceipt(h.state.getMessage(id), {
+    uncertain: true, holdId: first.holdId, nonce: first.nonce, content: 'old hold', reply: { messageReference: id }
+  }), /uncertain delivery has settled/);
+  assert.deepEqual(h.notices, []);
+  gateway.client.channels.fetch = fetchChannel;
+  await h.pass(gateway);
+  assert.deepEqual(h.notices.map(notice => notice.message_reference?.message_id), [id]);
+  assert.notEqual(h.notices[0].nonce, first.nonce);
 });
 
 test('the parent cannot be unbound or rebound while the message waits, and the retry still runs', async t => {

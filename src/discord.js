@@ -416,6 +416,8 @@ class DiscordGateway {
         this.unrecordedReplySettlement(messageId, 'reply outcome could not be recorded')),
       sendTransportReceipt: (message, receipt) => this.sendTransportReceipt(message, receipt),
       onNotSubmitted: (message, outcome) => this.notSubmittedFollowUp.noteNotSubmitted(message, outcome),
+      onUncertain: message => this.notSubmittedFollowUp.noteUncertain(message),
+      waitingForRefusalRetry: messageId => this.notSubmittedFollowUp.waitingForRefusalRetry(messageId),
       onUnsettledHold: (key, recheck, ...failure) => this.recoveryHandoff.retry(key, recheck, ...failure),
       courierRoute: courierRoute || recoveryOptions.courierRoute || null,
       observeOptions: {
@@ -434,6 +436,8 @@ class DiscordGateway {
       send: (message, notice) => this.sendTransportReceipt(message, notice),
       deliver: message => this.consumer.processAccepted(message, null, { continueUntilFinal: true, awaitExisting: false, awaitDispatchOutcome: true }),
       stopping: () => this.stopping,
+      canSendNotice: () => this.canSendDeliveryNotice(),
+      logger: line => this.logger(line),
       track: work => {
         this.inFlight.add(work);
         work.finally(() => this.inFlight.delete(work));
@@ -446,6 +450,7 @@ class DiscordGateway {
       logger: line => this.logger(line),
       waitForDispatch: (channelId, signal) => this.waitForInteractionDispatch({ channelId }, signal),
       processAccepted: (message, signal, options) => this.consumer.processAccepted(message, signal, options),
+      onReplyFailed: message => this.notSubmittedFollowUp.resendFailureNotice(message),
       project: (input, signal) => this.projectDecisionMessage(input, signal)
     });
     const log = line => this.logger(line);
@@ -532,15 +537,14 @@ class DiscordGateway {
       work.finally(() => this.inFlight.delete(work));
     }, log);
     this.boundResume = guardListener('Discord resume', () => {
-      return this.beginReconnectRecovery('resume');
+      return this.onTransportReconnect('resume');
     }, log);
     this.boundDisconnect = guardListener('Discord shard disconnect',
       (_error, code) => this.pauseConnection(`Discord shard disconnected${code === undefined ? '' : ` (${code})`}`), log);
     this.boundReconnecting = guardListener('Discord shard reconnecting',
       shardId => this.pauseConnection(`Discord shard reconnecting${shardId === undefined ? '' : ` (${shardId})`}`), log);
     this.boundShardReady = guardListener('Discord shard ready', shardId => {
-      if (!this.started) return Promise.resolve({ ready: false, state: this.starting ? 'starting' : 'stopped' });
-      return this.beginReconnectRecovery(`shard-ready${shardId === undefined ? '' : ` (${shardId})`}`);
+      return this.onTransportReconnect(`shard-ready${shardId === undefined ? '' : ` (${shardId})`}`);
     }, log);
     this.boundThreadCreate = guardListener('Discord thread create', (thread, newlyCreated) => {
       if (newlyCreated === true) {
@@ -803,10 +807,26 @@ class DiscordGateway {
     this.ready = false;
   }
 
+  canSendDeliveryNotice() {
+    return this.started && this.transportReady && !this.stopping;
+  }
+
+  setTransportReady(ready) {
+    this.transportReady = ready;
+    if (this.canSendDeliveryNotice()) this.notSubmittedFollowUp.schedule.arm(Date.now());
+    else this.notSubmittedFollowUp.schedule.clear();
+  }
+
+  onTransportReconnect(reason) {
+    if (this.started) return this.beginReconnectRecovery(reason);
+    if (this.starting && !this.stopping) this.startupReadyConnection = this.connectionEpoch;
+    return Promise.resolve({ ready: false, state: this.starting ? 'starting' : 'stopped' });
+  }
+
   pauseConnection(detail) {
     if (this.stopping) return;
     this.ready = false;
-    this.transportReady = false;
+    this.setTransportReady(false);
     const retiredConnection = { gateway: this, epoch: this.connectionEpoch };
     this.connectionEpoch += 1;
     pruneReconciliationWaiters(this.client, retiredConnection);
@@ -964,7 +984,17 @@ class DiscordGateway {
       this.logger(`thread enrollment for ${threadId}: released message ${id} because the thread was deleted`);
     }
     if (!this.state.getThreadEnrollment(threadId)?.active) return null;
-    return this.state.retireDeletedThread(threadId);
+    const retired = this.state.retireDeletedThread(threadId);
+    if (retired && !this.stopping) {
+      try {
+        for (const message of this.notSubmittedFollowUp.readFailureNotices({ deletedThreadId: threadId })) {
+          if (message.decisionResult) this.notSubmittedFollowUp.resendFailureNotice(message);
+        }
+      } catch (error) {
+        this.logger(`Could not read pending decision notices for deleted thread ${threadId}: ${caughtError(error).message}`);
+      }
+    }
+    return retired;
   }
 
   async catchUpLiveIntake(message, { recoveryPolicy } = {}) {
@@ -992,7 +1022,7 @@ class DiscordGateway {
 
   beginReconnectRecovery(reason) {
     if (this.stopping) return Promise.resolve({ ready: false, state: 'stopped' });
-    this.transportReady = false;
+    this.setTransportReady(false);
     this.createInteractionRecoveryBarrier();
     const connectionEpoch = this.connectionEpoch;
     const lifecycleEpoch = this.lifecycleEpoch;
@@ -1004,7 +1034,7 @@ class DiscordGateway {
       if (this.stopping || connectionEpoch !== this.connectionEpoch) return { ready: false, state: 'stopped' };
       const result = await this.recoverTransport('reconnect', lifecycleEpoch);
       if (this.isCurrentLifecycle(lifecycleEpoch) && !this.stopping && connectionEpoch === this.connectionEpoch && result.state !== 'stopped') {
-        this.transportReady = true;
+        this.setTransportReady(true);
         if (result.ready) await this.reconcilePending();
         else await this.reconcilePending(undefined, { allowPaused: true, readyOnly: true });
         if (!this.stopping && connectionEpoch === this.connectionEpoch) this.onReady?.();

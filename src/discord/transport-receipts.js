@@ -1,7 +1,11 @@
 const { REACTION } = require('../acknowledgment');
-const { READINESS, TRANSPORT_RECEIPT_OUTCOMES } = require('../state');
+const { MESSAGE_STATES, READINESS, TRANSPORT_RECEIPT_OUTCOMES } = require('../state');
+const { parentForDeletedDecision } = require('../state/decision-failure-notice');
+const { noticeWait } = require('../state/notice-retries');
 const { cancelResponseBody, discordResponseError, extendRetryAfter, sendDiscordMessage } = require('./http-transport');
-const { caughtError, caughtReader, caughtText, discordRateLimit } = require('./recovery-fetch');
+const { caughtError, caughtReader, caughtText, discordRateLimit, isDeletedChannelError } = require('./recovery-fetch');
+
+const DELETED_DECISION_NOTICE = 'Your answer is recorded. The original thread was deleted before delivery to the session could be confirmed. You can check the recorded answer from the session.';
 
 const preRequestFailures = new WeakMap();
 const BARE_RATE_LIMIT_WAIT_MS = 1_000;
@@ -61,10 +65,14 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
   preRequestFailures.delete(receipt);
   const receiptRetry = receipt.retry === true;
   const receiptEpoch = gateway.lifecycleEpoch;
+  const connectionEpoch = gateway.connectionEpoch;
   const controller = new AbortController();
   gateway.receiptControllers.add(controller);
   // A stop or deadline can land after the lookup or under the target read, and no request may start after it.
   const notStopped = () => {
+    if (receipt.canSendNotice && (!receipt.canSendNotice() || connectionEpoch !== gateway.connectionEpoch)) {
+      throw Object.assign(new Error('Discord notice paused before request'), { outcome: 'not_sent', noticeSkipped: true });
+    }
     if (controller.signal.aborted || !gateway.isCurrentLifecycle(receiptEpoch)) {
       throw Object.assign(new Error('Discord receipt stopped before request'), { outcome: 'not_sent' });
     }
@@ -80,6 +88,26 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
   };
   const beforeRequest = () => {
     notStopped();
+    if (receipt.uncertain) {
+      const [hold] = gateway.state.listUncertainHolds(message.id);
+      if (!hold || hold.holdId !== receipt.holdId) {
+        throw Object.assign(new Error('The uncertain delivery has settled'), { outcome: 'stale' });
+      }
+      if (!gateway.state.currentMessageBinding(gateway.state.getMessage(message.id)).current) {
+        throw Object.assign(new Error('The original binding changed before the hold notice was posted'), { outcome: 'stale' });
+      }
+    }
+    if (receipt.decisionParent && !parentForDeletedDecision(gateway.state, gateway.state.getMessage(message.id), MESSAGE_STATES)) {
+      throw Object.assign(new Error('The deleted decision thread no longer has its original parent binding'), { outcome: 'stale' });
+    }
+    if (receipt.canSendNotice) {
+      const until = noticeWait(gateway.state, message.channelId || message.channel?.id);
+      if (until > Date.now()) {
+        throw Object.assign(new Error('Discord notice destination is rate limited'), {
+          outcome: 'not_sent', noticeSkipped: true, noticeDeferredUntil: until
+        });
+      }
+    }
     if (receiptRetry) assertReceiptThreadOpen(message.channel);
     writeStarted = true;
   };
@@ -87,15 +115,28 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
     let sendPromise;
     const stored = gateway.state.getMessage(message.id);
     if (receiptRetry || (stored?.deliveryChannelId && stored.deliveryChannelId !== stored.channelId)) {
+      const lookupDeadline = Date.now() + gateway.recoveryTimeoutMs;
       readingTarget = true;
-      message = await waitForRecoveryOperation(
-        () => gateway.threadDeliveryMessage(message, { receiptRetry, beforeLookup, receiptEpoch }),
-        controller.signal,
-        Date.now() + gateway.recoveryTimeoutMs,
-        () => controller.abort()
-      );
+      if (receipt.decisionParent) {
+        const parent = parentForDeletedDecision(gateway.state, stored, MESSAGE_STATES);
+        if (!parent) throw Object.assign(new Error('The original parent binding changed before lookup'), { outcome: 'stale' });
+        beforeLookup();
+        const channel = await waitForRecoveryOperation(() => gateway.client.channels.fetch(parent.channelId, { force: true }),
+          controller.signal, lookupDeadline, () => controller.abort());
+        const permission = gateway.historyPermission(channel, { requireSend: true });
+        if (channel?.id !== parent.channelId || channel.guildId !== parent.guildId || channel.isThread?.() !== false ||
+            !permission.known || !permission.allowed) throw new Error('The original parent channel is not available for a decision notice');
+        message = { ...message, channelId: parent.channelId, channel };
+      } else {
+        message = await waitForRecoveryOperation(
+          () => gateway.threadDeliveryMessage(message, { receiptRetry, verifyThread: receipt.decisionFailure, beforeLookup, receiptEpoch }),
+          controller.signal,
+          lookupDeadline,
+          () => controller.abort()
+        );
+        gateway.state.assertMessageCurrent(message.id, 'transport-receipt-send');
+      }
       readingTarget = false;
-      gateway.state.assertMessageCurrent(message.id, 'transport-receipt-send');
       notStopped();
     }
     // discord.js channel.send drops the signal and uses the shared REST retry queue.
@@ -130,9 +171,10 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
         beforeRequest();
         return await sendDiscordMessage({
           token: gateway.discordToken, channelId: message.channelId || message.channel.id,
-          content: receipt.content, nonce: receipt.nonce, signal: controller.signal,
+          content: receipt.decisionParent ? DELETED_DECISION_NOTICE : receipt.content, nonce: receipt.nonce, signal: controller.signal,
           timeoutMs: gateway.recoveryTimeoutMs, allowedMentions: { parse: [], replied_user: false },
-          messageReference: { message_id: receipt.reply?.messageReference ?? message.id, fail_if_not_exists: false }
+          readErrorCode: receipt.decisionFailure && !receipt.decisionParent,
+          messageReference: receipt.decisionParent ? null : { message_id: receipt.reply?.messageReference ?? message.id, fail_if_not_exists: false }
         });
       }
     } else if (gateway.discordToken && gateway.client?.rest) {
@@ -157,11 +199,11 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
         ? Promise.resolve(message.react && targetMessageId === message.id ? react(message) : reactToFetchedMessage())
           .then(() => ({ id: targetMessageId, targetMessageId, reaction: receipt.reaction }))
         : message.channel.send({
-          content: receipt.content,
+          content: receipt.decisionParent ? DELETED_DECISION_NOTICE : receipt.content,
           nonce: receipt.nonce,
           enforceNonce: true,
           allowedMentions: receipt.allowedMentions,
-          reply: receipt.reply
+          ...(receipt.decisionParent ? {} : { reply: receipt.reply })
         });
     }
     return await waitForRecoveryOperation(
@@ -171,7 +213,17 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
       () => controller.abort()
     );
   } catch (error) {
+    if (writeStarted && receipt.decisionFailure && !receipt.decisionParent &&
+        gateway.isCurrentLifecycle(receiptEpoch) && isDeletedChannelError(error)) {
+      gateway.markThreadDeliveryUnavailable(message, error);
+    }
     if (writeStarted) throw rateLimitError ?? error;
+    if (receipt.canSendNotice && (!receipt.canSendNotice() || connectionEpoch !== gateway.connectionEpoch)) {
+      throw Object.assign(new Error('Discord notice paused before request'), { outcome: 'not_sent', noticeSkipped: true });
+    }
+    if (receipt.decisionParent && readingTarget && isDeletedChannelError(error)) {
+      throw Object.assign(new Error(caughtText(error), { cause: error }), { outcome: 'stale' });
+    }
     const failure = recordPreRequestFailure(receipt, error, { readingTarget, receiptRetry, requestStarted });
     if (!failure.outcome) failure.outcome = 'not_sent';
     throw failure;

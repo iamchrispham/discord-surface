@@ -31,30 +31,36 @@ function discordResponseError(response, message) {
     error.outcome = 'rate_limited';
     const header = retryAfterHeader(response);
     if (header) error.retryAfterMs = header.milliseconds;
+    const global = response?.headers?.get?.('x-ratelimit-global') ?? response?.headers?.['x-ratelimit-global'];
+    if (global === 'true') error.globalRateLimit = true;
   }
   return error;
 }
 
 async function readRetryAfter(response, header = retryAfterHeader(response)) {
+  let global = false;
   try {
     const body = await response?.json?.();
+    global = body?.global === true;
     const value = body?.retry_after;
     const bodySeconds = typeof value === 'number' || (typeof value === 'string' && value.trim()) ? Number(value) : NaN;
     if (Number.isFinite(bodySeconds) && bodySeconds >= 0) {
       const milliseconds = retryAfterMilliseconds(bodySeconds);
-      if (!header || milliseconds > header.milliseconds) return { raw: value, milliseconds };
+      if (!header || milliseconds > header.milliseconds) header = { raw: value, milliseconds };
     }
   } catch {}
-  return header;
+  return global ? { ...header, global } : header;
 }
 
 async function extendRetryAfter(response, error) {
   const wait = await readRetryAfter(response, { milliseconds: error.retryAfterMs ?? -1 });
   if (wait.milliseconds >= 0) error.retryAfterMs = wait.milliseconds;
+  if (wait.global) error.globalRateLimit = true;
 }
 
 async function sendDiscordMessage({ token, channelId, content, nonce, signal, timeoutMs = RECOVERY_LIMITS.timeoutMs,
-  fetchImpl = globalThis.fetch, messageReference = null, allowedMentions = { parse: [] }, agentAttachment = null, fileAttachments = null, components = null }) {
+  fetchImpl = globalThis.fetch, messageReference = null, allowedMentions = { parse: [] }, agentAttachment = null, fileAttachments = null,
+  components = null, readErrorCode = false }) {
   if (typeof fetchImpl !== 'function') throw Object.assign(new Error('Discord message fetch is unavailable'), { outcome: 'not_sent' });
   if (signal?.aborted) throw Object.assign(new Error('Discord message send stopped before request'), { outcome: 'not_sent' });
   if (agentAttachment !== null && (!Buffer.isBuffer(agentAttachment) || agentAttachment.length === 0 || agentAttachment.length > AGENT_ATTACHMENT_MAX_BYTES)) {
@@ -125,6 +131,9 @@ async function sendDiscordMessage({ token, channelId, content, nonce, signal, ti
         await extendRetryAfter(response, error);
       } else {
         error.outcome = [400, 401, 403, 404].includes(error.status) ? 'not_sent' : 'unknown';
+        if (readErrorCode && error.status === 404) {
+          try { error.code = (await response.json())?.code; } catch {}
+        }
       }
       await cancelResponseBody(response);
       throw error;
