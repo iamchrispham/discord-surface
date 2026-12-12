@@ -264,7 +264,7 @@ test('a no-write re-offer can deliver on a later wake without duplicating delive
   assert.deepEqual(replacement, ['102']);
 });
 
-async function refusedReofferFixture(t, failures = Infinity, canVerify = () => true) {
+async function refusedReofferFixture(t, failures = Infinity, canVerify = () => true, { omitOriginalIdentity = false } = {}) {
   let attempts = 0;
   let probes = 0;
   const received = [];
@@ -273,10 +273,12 @@ async function refusedReofferFixture(t, failures = Infinity, canVerify = () => t
       if (++attempts > 1 && attempts <= failures + 1) {
         throw Object.assign(new Error('connect refused before writing'), { wrote: false });
       }
-      return postUnixJson(...args);
+      const result = await postUnixJson(...args);
+      if (attempts === 1 && omitOriginalIdentity) delete result.listenerInstanceId;
+      return result;
     },
     async probe(...args) {
-      return canVerify(++probes) ? probeClaudeChannel(...args) : null;
+      return await canVerify(++probes) ? probeClaudeChannel(...args) : null;
     }
   });
   await f.replaceListener(async () => {});
@@ -334,7 +336,7 @@ for (const obstruction of ['listener identity', 'binding readiness', 'transport 
   });
 }
 
-test('failed identity checks spend the retry budget and leave no timer', { timeout: 10000 }, async t => {
+test('round 4: failed identity checks keep bounded timers without spending an offer', { timeout: 10000 }, async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const timers = t.mock.method(globalThis, 'setTimeout');
   let canVerify = false;
@@ -343,14 +345,17 @@ test('failed identity checks spend the retry budget and leave no timer', { timeo
     t.mock.timers.tick(delay);
     await f.wake.wait();
   }
-  assert.equal(f.probes(), 10, 'the initial offer and nine blocked turns spend the budget');
-  assert.deepEqual(laterReofferTimers(timers).map(call => call.arguments[1]), REOFFER_DELAYS.slice(1));
+  assert.equal(f.probes(), 10, 'the initial offer and nine blocked turns each checked the listener');
+  assert.deepEqual(laterReofferTimers(timers).map(call => call.arguments[1]), [...REOFFER_DELAYS.slice(1), 60000]);
   assert.equal(f.attempts(), 2);
-  t.mock.timers.tick(600_000);
+  assert.equal(f.state.listReceiptsOfKind('claude-reoffer-attempt').length, 1);
+  assert.equal(f.reofferOutcomes().length, 1);
+  t.mock.timers.tick(59_999);
   await f.wake.wait();
-  assert.equal(f.probes(), 10, 'no further timer fired');
+  assert.equal(f.probes(), 10, 'a blocked timer at maximum backoff cannot probe early');
   canVerify = true;
-  await f.trigger();
+  t.mock.timers.tick(1);
+  await f.wake.wait();
   assert.deepEqual(f.received, ['102']);
 });
 
@@ -424,6 +429,188 @@ test('at the retry limit each ordinary wake immediately makes one offer', { time
   await f.trigger();
   assert.equal(f.attempts(), 13, 'the next wake at the cap also offers once');
 });
+
+for (const obstruction of ['transport', 'identity']) {
+  test(`round 4: a capped wake blocked by ${obstruction} delivers without another wake`, { timeout: 10000 }, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    let pause = false;
+    const f = await refusedReofferFixture(t, 10, async () => {
+      if (!pause) return true;
+      entered.resolve();
+      await release.promise;
+      return obstruction !== 'identity';
+    });
+    for (const wait of REOFFER_DELAYS) {
+      t.mock.timers.tick(wait);
+      await f.wake.wait();
+    }
+    assert.equal(f.reofferOutcomes().length, 10);
+    pause = true;
+    f.wake.request();
+    await entered.promise;
+    if (obstruction === 'transport') f.gateway.transportReady = false;
+    release.resolve();
+    await f.wake.wait();
+    assert.equal(f.attempts(), 11, 'a blocked wake makes no offer');
+    pause = false;
+    f.gateway.transportReady = true;
+    f.wake.start();
+    await f.wake.wait();
+    t.mock.timers.tick(59_999);
+    await f.wake.wait();
+    assert.deepEqual(f.received, []);
+    t.mock.timers.tick(1);
+    await f.wake.wait();
+    assert.deepEqual(f.received, ['102']);
+    await f.trigger();
+    assert.equal(f.attempts(), 12, 'later wakes do not POST again');
+  });
+}
+
+for (const omitOriginalIdentity of [false, true]) {
+  test(`round 4: restart retries a saved no-write with ${omitOriginalIdentity ? 'no' : 'a recorded'} original recipient`,
+    { timeout: 10000 }, async t => {
+      t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+      let canVerify = true;
+      const f = await refusedReofferFixture(t, 1, () => canVerify, { omitOriginalIdentity });
+      await f.wake.stop();
+      t.mock.timers.tick(750);
+      canVerify = false;
+      const restarted = f.createWake();
+      restarted.start();
+      await restarted.wait();
+      assert.equal(f.probes(), 2, 'startup reached the blocked identity check');
+      t.mock.timers.tick(249);
+      await restarted.wait();
+      assert.equal(f.probes(), 2, 'restart observes the remaining delay');
+      t.mock.timers.tick(1);
+      await restarted.wait();
+      canVerify = true;
+      t.mock.timers.tick(2000);
+      await restarted.wait();
+      assert.deepEqual(f.received, ['102']);
+      restarted.request();
+      await restarted.wait();
+      assert.equal(f.attempts(), 3);
+    });
+}
+
+test('round 4: startup at the retry limit offers once to the same verified listener', { timeout: 10000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const f = await refusedReofferFixture(t, 10);
+  for (const wait of REOFFER_DELAYS) {
+    t.mock.timers.tick(wait);
+    await f.wake.wait();
+  }
+  assert.equal(f.reofferOutcomes().length, 10);
+  await f.wake.stop();
+  const restarted = f.createWake();
+  restarted.start();
+  await restarted.wait();
+  assert.deepEqual(f.received, ['102']);
+  restarted.request();
+  await restarted.wait();
+  assert.equal(f.attempts(), 12);
+});
+
+test('round 4: a due retry stays with its recorded listener when a different listener answers', { timeout: 10000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const timers = t.mock.method(globalThis, 'setTimeout');
+  const f = await refusedReofferFixture(t, 1, undefined, { omitOriginalIdentity: true });
+  const other = [];
+  await f.replaceListener(async event => other.push(event.params.meta.messageId));
+  t.mock.timers.tick(1000);
+  await f.wake.wait();
+  assert.deepEqual(other, [], 'a saved retry does not let an unproven listener receive the message');
+  assert.equal(f.attempts(), 2);
+  const [rearmed] = laterReofferTimers(timers);
+  assert.equal(rearmed?.arguments[1], 2000, 'the original retry remains pending');
+
+  await f.trigger();
+  await f.trigger();
+  t.mock.timers.tick(2000);
+  await f.wake.wait();
+  assert.deepEqual(other, ['102'], 'the ordinary wake offers to the replacement once');
+  assert.equal(f.attempts(), 3);
+});
+
+test('round 4: a no-write entry keeps its timer, active pass or quiescent cap through restart and stop',
+  { timeout: 10000 }, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+    const timers = t.mock.method(globalThis, 'setTimeout');
+    const cleared = t.mock.method(globalThis, 'clearTimeout');
+    let canVerify = true;
+    let pausedProbe;
+    const f = await refusedReofferFixture(t, Infinity, async () => {
+      if (pausedProbe) {
+        pausedProbe.entered.resolve();
+        await pausedProbe.release.promise;
+      }
+      return canVerify;
+    });
+    const failedOffers = () => f.reofferOutcomes().filter(row => row.outcome === 'not_submitted').length;
+    const lastRetry = () => laterReofferTimers(timers).at(-1);
+    const pending = call => !cleared.mock.calls.some(clear => clear.arguments[0] === call.result);
+    const tick = async (controller, ms) => {
+      t.mock.timers.tick(ms);
+      await controller.wait();
+    };
+    const assertTimer = (delay, offers, phase) => {
+      assert.equal(lastRetry()?.arguments[1], delay, phase);
+      assert.equal(failedOffers(), offers, phase);
+    };
+
+    const initialTimer = timers.mock.calls.findLast(call => call.arguments[1] === 1000);
+    assert.ok(initialTimer && pending(initialTimer), 'the first known-unsent offer leaves a timer');
+    assert.equal(failedOffers(), 1, 'initial failure recorded');
+    canVerify = false;
+    pausedProbe = { entered: Promise.withResolvers(), release: Promise.withResolvers() };
+    t.mock.timers.tick(1000);
+    await pausedProbe.entered.promise;
+    assert.equal(failedOffers(), 1, 'due entry is in the active identity pass');
+    pausedProbe.release.resolve();
+    await f.wake.wait();
+    pausedProbe = null;
+    assertTimer(2000, 1, 'blocked timed turn has a timer');
+    canVerify = true;
+    const delays = [...REOFFER_DELAYS.slice(1), 60_000];
+    for (const [index, wait] of delays.entries()) {
+      await tick(f.wake, wait);
+      if (index + 1 < delays.length) assertTimer(delays[index + 1], index + 2, 'another no-write leaves a timer');
+    }
+    assert.equal(failedOffers(), 10, 'only actual no-write offers reach the cap');
+    const cappedTimer = lastRetry();
+    await tick(f.wake, 60_000);
+    assert.equal(lastRetry(), cappedTimer, 'the quiescent cap has no pending timer');
+    assert.equal(failedOffers(), 10);
+
+    canVerify = false;
+    await f.trigger();
+    assertTimer(60_000, 10, 'blocked ordinary wake at the cap has a timer');
+    assert.notEqual(lastRetry(), cappedTimer);
+    const wakeTimer = lastRetry().result;
+    await f.wake.stop();
+    assert.ok(cleared.mock.calls.some(call => call.arguments[0] === wakeTimer));
+    const restarted = f.createWake();
+    restarted.start();
+    await restarted.wait();
+    assertTimer(60_000, 10, 'blocked startup reconstructs the capped entry');
+    const startupTimer = lastRetry().result;
+    assert.notEqual(startupTimer, wakeTimer);
+    await tick(restarted, 60_000);
+    assertTimer(60_000, 10, 'still blocked after restart has one more timer');
+    const rearmed = lastRetry().result;
+    assert.notEqual(rearmed, startupTimer);
+    await restarted.stop();
+    assert.ok(cleared.mock.calls.some(call => call.arguments[0] === rearmed));
+    const probes = f.probes();
+    await tick(restarted, 600_000);
+    assert.equal(f.probes(), probes, 'no blocked timer fired after stop');
+    assert.equal(f.state.getMessage('102').state, 'submitted');
+    assert.equal(failedOffers(), 10);
+  });
 
 test('stopping the wake controller cancels the next refusal timer', { timeout: 10000 }, async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });

@@ -947,11 +947,12 @@ uncertain Discord sends are never automatically replayed.
 
 At startup and on a binding wake, the Gateway checks submitted Claude messages that still
 have no native acknowledgment. An offer goes to a verified listener for the same binding and
-generation. Startup requires a recorded original recipient that differs from the attached
-listener. With no recorded recipient, the message waits for an ordinary wake. On that wake,
-the listener can suppress a repeat if it remembers notifying that message at the same
-generation. Issue [#681](https://github.com/iamchrispham/discord-surface/issues/681) tracks
-startup and wake-time delivery when the original recipient is unknown.
+generation. At startup, a listener without a saved no-write retry gets an offer only when the
+recorded original recipient is a different listener. With neither record, the message waits
+for an ordinary wake. On that wake, the listener can suppress a repeat if it remembers
+notifying that message at the same generation. Issue
+[#681](https://github.com/iamchrispham/discord-surface/issues/681) tracks the remaining cases
+where the original recipient is unknown.
 
 A confirmed delivery closes the offer for its recipient. An uncertain offer closes it for
 the listener verified before the POST and any listener verified immediately afterward.
@@ -959,13 +960,23 @@ Issue [#682](https://github.com/iamchrispham/discord-surface/issues/682) tracks 
 during the offer that these two checks cannot identify reliably.
 
 A confirmed no-write result schedules a retry after one second. Each further no-write or
-blocked turn doubles the delay up to 60 seconds. A turn is blocked if the listener cannot
-be verified or the binding or transport is unready. After ten turns for the same message
-and listener, including the first offer, timed retries end. Each ordinary wake can offer
-once immediately when the listener is verified and the binding and transport are ready.
-A restart rebuilds the count from recorded attempts and the remaining delay from the saved
-outcome. An unreadable saved time makes the retry due immediately. Acknowledgment, departure
-from submitted custody, a changed binding, and Gateway stop end pending retries.
+blocked retry doubles the delay up to 60 seconds. Only offers confirmed to have written
+nothing count toward the limit of ten for a message and listener. At that limit, a no-write
+result leaves the message in submitted custody without a timer. Startup and ordinary wakes
+can still make one offer when the listener, binding and transport are ready.
+
+When a pass cannot verify the retry's listener or the binding or transport is unready, it
+keeps the pending timer or starts the next delay at that block. A timer that expires while
+the retry is still blocked rearms without recording an offer, even at the limit. At the
+maximum delay, each blocked entry gets one automatic check per minute.
+
+On restart the Gateway restores saved no-write retries before checking listeners, including
+retries for messages whose original recipient is unknown. It restores the count and any
+remaining delay from saved outcomes below the limit. An unreadable outcome time makes the
+retry due immediately. At the limit the startup pass can offer once without waiting.
+Acknowledgment, departure from submitted custody, a changed binding, or a confirmed or
+uncertain delivery to the listener ends its retry. Stop clears pending timers and waits for
+outstanding work.
 
 An empty Discord history response is accepted as coverage only when the bot's effective channel
 permissions include View Channel and Read Message History. A denied or unknown permission state
