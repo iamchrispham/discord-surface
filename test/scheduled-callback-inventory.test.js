@@ -317,7 +317,6 @@ const HANDS_OFF = 'hands off';
 const LOGGED_CATCHES = {
   'src/discord.js': {
     'message handling failed': HANDS_OFF,
-    'thread access recovery for': HANDS_OFF,
     'live attachment gap recovery failed': 'the live message catch around it then hands the channel off',
     'interaction handling failed': HANDS_OFF,
     'Discord interaction rejection callback failed': 'the rejection reply is ephemeral and holds no custody',

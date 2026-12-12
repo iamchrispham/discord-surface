@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 const { ChannelType, PermissionFlagsBits, Routes } = require('discord.js');
+const { createBindingWakeController, main } = require('../src/cli');
 const { MESSAGE_STATES, READINESS, SurfaceState } = require('../src/state');
 const { THREAD_STATES } = require('../src/state/thread-enrollment');
 const { fixture, NATIVE, SUCCESSOR } = require('./issue-thread-fixture');
@@ -344,122 +345,181 @@ for (const fault of [500, 503, 429, 'deleted', 'repeated failure']) {
   });
 }
 
-for (const [stage, refusal] of [
-  ['lookup', { status: 403 }], ['history', { status: 403 }],
-  ['lookup', { code: 50001 }], ['history', { code: 50013 }], ['qualification', null]
-]) {
-  test(`discovery holds ${stage} access refusal (${refusal?.status ?? refusal?.code ?? 'permissions'}) without a timed read`, OPTIONS, async t => {
-    t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
-    const f = startup(t);
-    stubListing(f, async () => listing());
-    await f.start();
-    rebindForDiscovery(f, '2020');
-    const first = f.message('2021');
-    f.histories.set(f.child.id, [first]);
-    stubListing(f, async () => listing(f.child));
-    const permissionsFor = f.child.permissionsFor;
-    const denyHistory = () => ({ has: permission => permission !== PermissionFlagsBits.ReadMessageHistory });
-    let refused = true;
-    let reads = 0;
-    if (stage === 'history') {
-      const fetch = f.child.messages.fetch;
-      t.mock.method(f.child.messages, 'fetch', async options => {
-        if (typeof options !== 'string') {
-          reads++;
-          if (refused) throw Object.assign(new Error('Missing Access'), refusal);
-        }
-        return fetch(options);
-      });
-    } else {
-      const fetch = f.client.channels.fetch;
-      t.mock.method(f.client.channels, 'fetch', async id => {
-        if (id === f.child.id) {
-          reads++;
-          if (refused && refusal) throw Object.assign(new Error('Missing Access'), refusal);
-        }
-        return fetch(id);
-      });
-      if (stage === 'qualification') f.child.permissionsFor = denyHistory;
-    }
-    t.mock.timers.tick(100);
-    await drainDiscovery(f);
-    const initialState = f.state.getThreadEnrollment(f.child.id)?.state;
-    const second = f.message('2022');
-    f.histories.set(f.child.id, [first, second]);
-    const liveDenial = stage === 'history' && refusal.status === 403;
-    if (liveDenial) {
-      f.child.permissionsFor = denyHistory;
-      f.gateway.boundMessage(second);
-      await drainDiscovery(f);
-    }
-    refused = false;
-    f.child.permissionsFor = permissionsFor;
-    for (let poll = 0; poll < 100; poll++) {
-      t.mock.timers.tick(100);
-      await drainDiscovery(f);
-      await new Promise(setImmediate);
-    }
-    const beforeResume = { reads, dispatched: f.dispatched.map(item => item.id) };
-    const restoredEvent = liveDenial ? f.message('2023') : second;
-    const messages = liveDenial ? [first, second, restoredEvent] : [first, second];
-    f.histories.set(f.child.id, messages);
-    if (refusal?.code === 50001) {
-      await f.gateway.stop();
-      await f.start();
-      await drainStartup(f);
-    } else {
-      f.gateway.boundMessage(restoredEvent);
-      await drainDiscovery(f);
-    }
-    assert.deepEqual({
-      initialState, beforeResume, dispatched: f.dispatched.map(item => item.id),
-      finalState: f.state.getThreadEnrollment(f.child.id)?.state
-    }, {
-      initialState: THREAD_STATES.UNAVAILABLE, beforeResume: { reads: 1, dispatched: [] },
-      dispatched: messages.map(item => item.id), finalState: THREAD_STATES.READY
-    });
-  });
-}
-
-test('access restoration hands failed reconciliation back without rereading the child', OPTIONS, async t => {
+async function firstReadRefused(t, stage, refusal, origin) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
   const f = startup(t);
   stubListing(f, async () => listing());
   await f.start();
-  rebindForDiscovery(f, '2020');
   const first = f.message('2021');
-  const second = f.message('2022');
   f.histories.set(f.child.id, [first]);
-  stubListing(f, async () => listing(f.child));
-  const fetch = f.child.messages.fetch;
-  let reads = 0;
-  t.mock.method(f.child.messages, 'fetch', async options => {
-    if (typeof options !== 'string' && ++reads === 1) {
-      throw Object.assign(new Error('Missing Access'), { status: 403 });
-    }
-    return fetch(options);
-  });
-  t.mock.timers.tick(100);
-  await drainDiscovery(f);
-  assert.equal(f.state.getThreadEnrollment(f.child.id)?.state, THREAD_STATES.UNAVAILABLE);
 
-  const reconcile = f.gateway.reconcilePending.bind(f.gateway);
-  let attempts = 0;
-  t.mock.method(f.gateway, 'reconcilePending', (...args) => {
-    if (++attempts === 1) return Promise.reject(new Error('reconciliation failed after reading history'));
-    return reconcile(...args);
+  const fetchChannel = f.client.channels.fetch;
+  const fetchHistory = f.child.messages.fetch;
+  const permissions = f.child.permissionsFor;
+  const deniedPermissions = () => ({ has: permission => permission !== PermissionFlagsBits.ReadMessageHistory });
+  const readEntered = Promise.withResolvers();
+  const resolveRead = Promise.withResolvers();
+  let refused = true;
+  let lookups = 0;
+  let reads = 0;
+  t.mock.method(f.client.channels, 'fetch', async (id, options) => {
+    if (id === f.child.id && f.state.getThreadEnrollment(id)) {
+      lookups++;
+      if (refused && stage === 'lookup') throw Object.assign(new Error('Missing Access'), refusal);
+    }
+    return fetchChannel(id, options);
   });
-  f.histories.set(f.child.id, [first, second]);
-  f.gateway.boundMessage(second);
+  t.mock.method(f.child.messages, 'fetch', async options => {
+    if (typeof options !== 'string') {
+      reads++;
+      if (refused && stage === 'history') throw Object.assign(new Error('Missing Access'), refusal);
+      if (refused && stage === 'live qualification') {
+        readEntered.resolve();
+        return resolveRead.promise;
+      }
+    }
+    return fetchHistory(options);
+  });
+  f.child.permissionsFor = (...args) => refused && stage === 'qualification' && f.state.getThreadEnrollment(f.child.id)
+    ? deniedPermissions() : permissions(...args);
+
+  if (origin === 'discovery') {
+    rebindForDiscovery(f, f.child.id);
+    stubListing(f, async () => listing(f.child));
+    t.mock.timers.tick(100);
+  } else {
+    f.listeners.get('threadCreate')(f.child, true);
+  }
+  if (stage === 'live qualification') {
+    await readEntered.promise;
+    f.child.permissionsFor = deniedPermissions;
+    f.gateway.boundMessage(f.message('2022'));
+    f.child.permissionsFor = permissions;
+    resolveRead.resolve([]);
+  }
   await drainDiscovery(f);
-  assert.deepEqual({ reads, attempts, dispatched: f.dispatched.map(item => item.id) },
-    { reads: 2, attempts: 1, dispatched: [] });
-  t.mock.timers.tick(1000);
-  await new Promise(setImmediate);
+  assert.equal(f.state.getThreadEnrollment(f.child.id)?.recoveredThroughId, f.child.id);
+  assert.deepEqual(f.dispatched, []);
+  return {
+    ...f,
+    allowAccess() { refused = false; },
+    requests: () => ({ lookups, reads }),
+    dispatchedIds: () => f.dispatched.map(message => message.id)
+  };
+}
+
+async function cliJson(t, f, command, ...args) {
+  let output = '';
+  const write = t.mock.method(process.stdout, 'write', chunk => { output += chunk; return true; });
+  const argv = process.argv;
+  process.argv = [...argv.slice(0, 2), command, '--state-dir', f.dir, ...args];
+  try {
+    await main();
+  } finally {
+    process.argv = argv;
+    write.mock.restore();
+  }
+  return JSON.parse(output);
+}
+
+async function refusedStatus(t, f) {
+  const { readiness } = await cliJson(t, f, 'status');
+  const { state, detail } = readiness.threadEnrollments.find(row => row.threadId === f.child.id);
+  return { state, detail, backfill: readiness.limits.connectionBackfill };
+}
+
+async function resetRefusedThread(t, f) {
+  const { enrollment } = await cliJson(t, f, 'recover', '--intake-channel-id', f.child.id);
+  const wake = createBindingWakeController({
+    getGateway: () => f.gateway, isReady: () => f.gateway.ready,
+    isTransportReady: () => f.gateway.transportReady, isStopping: () => f.gateway.stopping
+  });
+  wake.request();
+  await wake.wait();
   await drainDiscovery(f);
-  assert.deepEqual({ reads, attempts, dispatched: f.dispatched.map(item => item.id) },
-    { reads: 2, attempts: 2, dispatched: [first.id, second.id] });
-});
+  return enrollment;
+}
+
+const ACCESS_REFUSALS = [
+  ...['lookup', 'history'].flatMap(stage =>
+    [{ status: 403 }, { code: 50001 }, { code: 50013 }].map(refusal => [stage, refusal])),
+  ['qualification', null], ['live qualification', null]
+];
+
+for (const origin of ['discovery', 'live enrollment']) {
+  for (const [stage, refusal] of ACCESS_REFUSALS) {
+    const label = refusal?.status ?? refusal?.code ?? 'permissions';
+    test(`${origin} holds a first-read ${stage} refusal (${label}) through polling and restart`, OPTIONS, async t => {
+      const f = await firstReadRefused(t, stage, refusal, origin);
+      const initial = await refusedStatus(t, f);
+      const requests = f.requests();
+      f.allowAccess();
+      for (let poll = 0; poll < 360; poll++) {
+        t.mock.timers.tick(60_000);
+        await drainDiscovery(f);
+      }
+      const afterPolling = f.requests();
+      await f.gateway.stop();
+      await f.start();
+      await drainStartup(f);
+      const expected = {
+        state: THREAD_STATES.UNAVAILABLE, backfill: 'unavailable',
+        detail: refusal ? 'Missing Access' : 'Thread requires view, history and thread-send permissions'
+      };
+      assert.deepEqual({
+        initial, afterPolling, afterRestart: f.requests(),
+        restarted: await refusedStatus(t, f), dispatched: f.dispatchedIds()
+      }, {
+        initial: expected, afterPolling: requests, afterRestart: requests, restarted: expected, dispatched: []
+      });
+    });
+  }
+
+  test(`${origin} takes 50 qualified messages through held intake without reading a refused thread`, OPTIONS, async t => {
+    const f = await firstReadRefused(t, 'history', { status: 403 }, origin);
+    const requests = f.requests();
+    const intake = t.mock.method(f.gateway.consumer, 'intakeMessage');
+    const ids = Array.from({ length: 50 }, (_, index) => String(2022 + index));
+    for (const id of ids) f.gateway.boundMessage(f.message(id));
+    await drainDiscovery(f);
+    const held = f.state.listReceiptsOfKind('intake-rejected').map(row => JSON.parse(row.detail))
+      .filter(row => row.reason === 'thread-unavailable').map(row => row.discordId);
+    assert.deepEqual({
+      requests: f.requests(), intake: intake.mock.calls.map(({ arguments: [message, ready] }) => [message.id, ready]),
+      held, saved: ids.filter(id => f.state.getMessage(id)), dispatched: f.dispatchedIds()
+    }, { requests, intake: ids.map(id => [id, false]), held: ids, saved: [], dispatched: [] });
+  });
+
+  test(`${origin} explicit recovery delivers the unread history once in order after access returns`, OPTIONS, async t => {
+    const f = await firstReadRefused(t, 'history', { status: 403 }, origin);
+    const requests = f.requests();
+    f.histories.set(f.child.id, ['2021', '2023'].map(id => f.message(id)));
+    f.gateway.boundMessage(f.message('2022'));
+    await drainDiscovery(f);
+    const beforeReset = { requests: f.requests(), dispatched: f.dispatchedIds() };
+    f.allowAccess();
+    f.histories.set(f.child.id, ['2023', '2021', '2022'].map(id => f.message(id)));
+    const reset = await resetRefusedThread(t, f);
+    await resetRefusedThread(t, f);
+    assert.deepEqual({
+      state: f.state.getThreadEnrollment(f.child.id)?.state, cursor: reset.recoveredThroughId, dispatched: f.dispatchedIds()
+    }, { state: THREAD_STATES.READY, cursor: f.child.id, dispatched: ['2021', '2022', '2023'] });
+    assert.deepEqual(beforeReset, { requests, dispatched: [] });
+  });
+
+  test(`${origin} explicit recovery of a still-refused thread returns to the same hold after one read`, OPTIONS, async t => {
+    const f = await firstReadRefused(t, 'history', { status: 403 }, origin);
+    const initial = await refusedStatus(t, f);
+    const requests = f.requests();
+    const reset = await resetRefusedThread(t, f);
+    assert.deepEqual({
+      state: reset.state, refused: await refusedStatus(t, f), requests: f.requests(), dispatched: f.dispatchedIds()
+    }, {
+      state: THREAD_STATES.PENDING, refused: initial,
+      requests: { lookups: requests.lookups + 1, reads: requests.reads + 1 }, dispatched: []
+    });
+  });
+}
 
 test('a live message joins the pending discovery history after HTTP 500', OPTIONS, async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });

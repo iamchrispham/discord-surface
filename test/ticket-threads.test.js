@@ -568,7 +568,8 @@ test('the runtime reference describes startup discovery, exclusions, retry and t
   assert.match(section, /If a listing fails or times out, discovery retries on the existing backoff/);
   assert.match(section, /HTTP 500, 503, or 429, a timeout, a connection reset, or an expired read deadline/);
   assert.match(section, /starts at one second and doubles up to one minute/);
-  assert.match(section, /HTTP 403, Discord codes 50001 and 50013, or a failed thread qualification.*unavailable.*access returns and a message arrives or the Gateway starts/);
+  assert.match(section, /HTTP 403, Discord codes 50001 and 50013, or a failed thread qualification.*unavailable.*`status`/);
+  assert.match(section, /Messages that arrive while the thread is unavailable are held.*recover --intake-channel-id <thread-id>.*issues\/693/);
   assert.match(section, /100 outstanding threads.*discovery scan for that parent/);
   assert.match(section, /issues\/688.*issues\/691/);
   assert.match(section, /A refused transition can also advance the previous binding's history cursor over messages already accounted for in the store/);

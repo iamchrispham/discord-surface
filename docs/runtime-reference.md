@@ -75,8 +75,11 @@ with an outstanding overflow, it logs the reason and clears that request.
 After discovery enrolls a thread, HTTP 500, 503, or 429, a timeout, a connection reset, or an
 expired read deadline leaves its first lookup or history read pending. The thread retries on
 its own backoff, which starts at one second and doubles up to one minute. HTTP 403, Discord
-codes 50001 and 50013, or a failed thread qualification leaves the thread unavailable in
-`status`. It stays unavailable until access returns and a message arrives or the Gateway starts.
+codes 50001 and 50013, or a failed thread qualification leave the thread unavailable. The
+`status` command reports the reason. Messages that arrive while the thread is unavailable are
+held in Discord history. After access returns, the operator runs
+`recover --intake-channel-id <thread-id>` to read from the existing cursor. Automatic recovery
+after access returns is tracked in [#693](https://github.com/iamchrispham/discord-surface/issues/693).
 Discord's Unknown Channel response retires the thread.
 
 A thread that predates the discovery marker still needs an eligible live message to enroll

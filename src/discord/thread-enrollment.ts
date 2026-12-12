@@ -42,18 +42,6 @@ export interface ThreadChannel {
 
 export class ThreadQualificationError extends Error {}
 
-const DISCOVERED_THREAD_ACCESS_UNAVAILABLE = 'Discovered thread access unavailable: ';
-
-export function isDiscoveredThreadAccessUnavailable(enrollment: Pick<ThreadEnrollment, 'state' | 'detail'>): boolean {
-  return enrollment.state === THREAD_STATES.UNAVAILABLE &&
-    enrollment.detail?.startsWith(DISCOVERED_THREAD_ACCESS_UNAVAILABLE) === true;
-}
-
-export function threadAccessUnavailableDetail(enrollment: ThreadEnrollment, detail: string): string {
-  return isDiscoveredThreadHistoryPending(enrollment) || isDiscoveredThreadAccessUnavailable(enrollment)
-    ? `${DISCOVERED_THREAD_ACCESS_UNAVAILABLE}${detail}` : detail;
-}
-
 export function assertPublicThread(channel: ThreadChannel | null, binding: ThreadBinding, threadId: string, user: unknown): asserts channel is ThreadChannel {
   const { ChannelType } = discord();
   if (!channel || channel.id !== threadId || channel.type !== ChannelType.PublicThread ||
@@ -199,7 +187,7 @@ export async function enrollPublicThread(state: ThreadStateOwner, client: Thread
 
 export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEnrollment, signal: AbortSignal,
   epoch: number, wait: WaitOperation, checkpointOnly = false, deadline = Date.now() + gateway.recoveryTimeoutMs,
-  { closingRetry = false, restoreDiscoveredAccess = false } = {}): Promise<boolean> {
+  closingRetry = false): Promise<boolean> {
   const currentEnrollment = gateway.state.getThreadEnrollment(enrollment.threadId);
   if (!currentEnrollment?.active) return false;
   enrollment = currentEnrollment;
@@ -207,12 +195,11 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
   if (!parent?.ready) return false;
   const binding = parent.binding;
   const retryableBoundary = isRetryableThreadBoundary(enrollment);
-  const accessUnavailable = isDiscoveredThreadAccessUnavailable(enrollment);
-  const discoveryHistory = isDiscoveredThreadHistoryPending(enrollment) || accessUnavailable;
+  const discoveryHistory = isDiscoveredThreadHistoryPending(enrollment);
   const preAdoptionRetryBoundary = isPreAdoptionRetryableThread(enrollment);
   const retryableHold = retryableBoundary || preAdoptionRetryBoundary;
   if (!checkpointOnly && [THREAD_STATES.GAP, THREAD_STATES.UNAVAILABLE].some(state => state === enrollment.state) &&
-      !retryableHold && !(accessUnavailable && restoreDiscoveredAccess)) return false;
+      !retryableHold) return false;
   let ownedEnrollment = enrollment;
   const current = () => !signal.aborted && gateway.isCurrentLifecycle(epoch) && gateway.isCurrentBinding(binding);
   const stale = () => Object.assign(new Error('Thread enrollment changed during recovery'), { recoveryKind: 'stale' });
@@ -380,7 +367,7 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
     if (liveCustodyAhead) {
       if (liveEnrollment.state !== THREAD_STATES.PENDING && liveEnrollment.state !== THREAD_STATES.READY) return false;
       // Custody accepted during the close is still in Discord history, so re-read it once under the same deadline.
-      if (!closingRetry) return recoverThread(gateway, liveEnrollment, signal, epoch, wait, false, deadline, { closingRetry: true });
+      if (!closingRetry) return recoverThread(gateway, liveEnrollment, signal, epoch, wait, false, deadline, true);
       gateway.state.markThreadBoundary(
         enrollment.threadId,
         THREAD_STATES.GAP,
@@ -436,7 +423,7 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
       }
       ownedEnrollment = currentEnrollment;
       if (error instanceof ThreadQualificationError || isDiscordAccessRefusal(error)) {
-        boundary(THREAD_STATES.UNAVAILABLE, threadAccessUnavailableDetail(currentEnrollment, detail), after);
+        boundary(THREAD_STATES.UNAVAILABLE, detail, after);
       } else if (discoveryHistory && (!channelResolved || fetchingHistory || deadlineReached)) {
         boundary(THREAD_STATES.PENDING, `${DISCOVERED_THREAD_HISTORY_PENDING}: ${detail}`, after);
       } else {
