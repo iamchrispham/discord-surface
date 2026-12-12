@@ -607,14 +607,24 @@ class SurfaceState {
 
   transaction(fn) {
     this.db.exec('BEGIN IMMEDIATE');
+    let value;
     try {
-      const value = fn();
+      value = fn();
       this.db.exec('COMMIT');
-      return value;
     } catch (error) {
       try { this.db.exec('ROLLBACK'); } catch {}
       throw error;
     }
+    for (const observe of this.commitObservers || []) {
+      try { observe(); } catch {}
+    }
+    return value;
+  }
+
+  observeCommits(observe) {
+    this.commitObservers ??= new Set();
+    this.commitObservers.add(observe);
+    return () => this.commitObservers.delete(observe);
   }
 
   listTopicPublications(channelId = null) { return topicPublicationHandlers.listTopicPublications.apply(this, arguments); }
