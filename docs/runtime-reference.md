@@ -33,9 +33,9 @@ after the thread-created event. At startup, the Gateway requests one active thre
 server. It scans each active bound text channel for active public threads the operator created
 after the marker. After a fenced transition, an earlier recorded marker still qualifies a
 thread for discovery. The current fence limits which messages it can take in.
-Archived threads are excluded. A failed server listing skips discovery for every bound channel that
-shares it until the next start. Ordinary recovery still runs for those channels. A failed parent
-lookup skips discovery only for that parent.
+Archived threads are excluded. A failed startup listing skips discovery for the bound channels on
+that server during the startup scan. Ordinary recovery still runs. A failed parent lookup affects
+only that parent.
 The next Gateway start retries failed scans and scans parents skipped for a handoff
 if the handoff has ended. The startup scan uses the full recovery timeout and can add up to 30 seconds
 before normal recovery begins if Discord does not respond. A scan deadline in the log followed
@@ -64,18 +64,28 @@ same-session rebind. The message stays in Discord and the operator can send it a
 eligible messages belong to a discoverable thread, the binding change wakes the Gateway and
 it reads that parent's active threads and their history without waiting for another Discord
 event. This covers reactivation after unbind and handoff, even if the Gateway never held the
-message. A successful discovery runs once per parent generation while the Gateway is running.
-The Gateway's existing intake poll detects changes if it misses the wake. If a discovery
-read fails, transport recovery retries it. A thread that predates the discovery marker still
-needs an eligible live message to enroll.
+message. The Gateway's existing intake poll detects a missed wake. Live recovery reads
+already-enrolled threads before discovery, then reads newly discovered history within the
+remaining pass budget. If a listing fails or times out, discovery retries on the existing backoff.
+If a discovered thread's first history read fails, that thread retries on the existing backoff
+until it reads the history or Discord reports the thread gone. A successful scan completes
+discovery for that generation unless another thread exceeds the hold limit.
+
+A thread that predates the discovery marker still needs an eligible live message to enroll
+([#688](https://github.com/iamchrispham/discord-surface/issues/688)). A thread that reopens after a
+completed listing may wait for a live event if the Gateway missed the event that would enroll it
+([#691](https://github.com/iamchrispham/discord-surface/issues/691)).
 An unbind on its own leaves
 the held messages without a destination. The Gateway names them when it next handles the
 list or stops.
 
 A thread holds at most 100 messages. The Gateway logs each message past the limit and can read
 it from Discord history when enrollment succeeds. On stop, it names each held message still in
-memory. Eligible messages remain in Discord history. Startup can recover them from discoverable
-threads. An older thread waits for its first eligible live message after restart. Earlier
+memory. If 100 outstanding threads already hold slots, the Gateway logs the next message and
+schedules a discovery scan for that parent. The scan can enroll the eligible thread directly,
+even if all slots are still occupied. Eligible messages remain in Discord history.
+Startup can recover them from discoverable threads. An older thread waits for its first
+eligible live message after restart. Earlier
 messages stay in Discord history. Threads created by anyone
 else or by a bot, private threads, forum posts, and threads under an unbound or inactive channel
 are not enrolled automatically. A thread that was enrolled before, including one whose enrollment

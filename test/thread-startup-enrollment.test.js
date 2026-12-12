@@ -224,6 +224,89 @@ test('stopping clears overflow discovery and a fresh start reads discoverable hi
   assert.deepEqual(f.dispatched.map(item => item.id), [message.id]);
 });
 
+for (const fault of [500, 503, 403, 429, 'deleted', 'repeated failure']) {
+  test(`a discovered child history read retries without an event after ${fault}`, OPTIONS, async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+    const f = startup(t);
+    stubListing(f, async () => listing());
+    await f.start();
+    rebindForDiscovery(f, '2020');
+    f.histories.set(f.child.id, [f.message('2021')]);
+    let listings = 0;
+    stubListing(f, async () => { listings++; return listing(f.child); });
+    const fetch = f.child.messages.fetch;
+    let reads = 0;
+    t.mock.method(f.child.messages, 'fetch', async options => {
+      if (typeof options === 'string') return fetch(options);
+      if (++reads === 1 || fault === 'repeated failure') {
+        throw Object.assign(new Error(fault === 403 ? 'Missing Access' : `fixture HTTP ${fault}`),
+          { status: typeof fault === 'number' ? fault : 500 });
+      }
+      return fetch(options);
+    });
+    t.mock.timers.tick(100);
+    await drainDiscovery(f);
+    assert.equal(reads, 1);
+    assert.equal(f.state.getMessage('2021'), null);
+    if (fault === 'deleted') {
+      const fetchChannel = f.client.channels.fetch;
+      t.mock.method(f.client.channels, 'fetch', async id => {
+        if (id === f.child.id) throw Object.assign(new Error('Unknown Channel'), { code: 10003 });
+        return fetchChannel(id);
+      });
+    }
+    for (let time = 0; time < 990; time += 10) {
+      t.mock.timers.tick(10);
+      await drainDiscovery(f);
+    }
+    assert.equal(reads, 1, 'polling must not bypass child retry backoff');
+    t.mock.timers.tick(10);
+    if (fault === 'repeated failure') {
+      for (let time = 0; time < 1990; time += 10) {
+        t.mock.timers.tick(10);
+        await drainDiscovery(f);
+      }
+      assert.equal(reads, 2, 'the second failure stays on the doubled backoff');
+      assert.equal(f.state.getMessage('2021'), null);
+      return;
+    }
+    await f.gateway.recoveryHandoff.idle();
+    await drainDiscovery(f);
+    if (fault === 'deleted') {
+      assert.equal(f.state.getThreadEnrollment(f.child.id).active, false);
+      assert.equal(f.state.getMessage('2021'), null);
+    } else {
+      assert.deepEqual({ reads, dispatched: f.dispatched.map(item => item.id) },
+        { reads: 2, dispatched: ['2021'] });
+      assert.equal(f.state.getMessage('2021')?.nativeId, SUCCESSOR);
+    }
+    assert.equal(listings, 1, 'retry the child without repeating successful discovery');
+  });
+}
+
+test('startup discovery hands a failed first history read to the child retry', OPTIONS, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const f = startup(t);
+  stubListing(f, async () => listing(f.child));
+  f.histories.set(f.child.id, [f.message('2021')]);
+  const fetch = f.child.messages.fetch;
+  let reads = 0;
+  t.mock.method(f.child.messages, 'fetch', async options => {
+    if (typeof options !== 'string' && ++reads === 1) {
+      throw Object.assign(new Error('fixture HTTP 500'), { status: 500 });
+    }
+    return fetch(options);
+  });
+  await f.start();
+  assert.equal(reads, 1);
+  assert.equal(f.state.getMessage('2021'), null);
+  t.mock.timers.tick(1000);
+  await f.gateway.recoveryHandoff.idle();
+  await drainDiscovery(f);
+  assert.deepEqual({ reads, dispatched: f.dispatched.map(item => item.id) },
+    { reads: 2, dispatched: ['2021'] });
+});
+
 test('a missed generation wake is recovered on a parent event', OPTIONS, async t => {
   const f = startup(t);
   stubListing(f, async () => listing());

@@ -19,7 +19,10 @@ import {
   readAdoptionCutoff
 } from './history-access';
 import type { RecoveryPolicy } from './recovery-policy';
-import { THREAD_STATES, type ThreadBinding, type ThreadEnrollment, type ThreadRoute, type ThreadState } from '../state/thread-enrollment';
+import {
+  DISCOVERED_THREAD_HISTORY_PENDING, isDiscoveredThreadHistoryPending, THREAD_STATES,
+  type ThreadBinding, type ThreadEnrollment, type ThreadEnrollmentInput, type ThreadRoute, type ThreadState
+} from '../state/thread-enrollment';
 
 export { ADOPTION_REFUSAL_DETAILS, AdoptionRefusalError, historyPermission, readAdoptionCutoff };
 
@@ -54,7 +57,7 @@ interface ThreadStateOwner {
   getBinding(id: string): ThreadBinding | null;
   getMessageRoute(id: string): ThreadRoute | null;
   getThreadEnrollment(id: string): ThreadEnrollment | null;
-  enrollThread(input: { threadId: string; parentChannelId: string; guildId: string; adoptionCutoff?: string | null }, binding: ThreadBinding): unknown;
+  enrollThread(input: ThreadEnrollmentInput, binding: ThreadBinding): ThreadEnrollment | null;
   setThreadBaseline(id: string, latestId: string | null, binding: ThreadBinding, expectedEnrollment?: ThreadEnrollment | null): ThreadEnrollment | null;
   markThreadBoundary(id: string, state: ThreadState, detail: string, from: string | null, to: string | null, binding: ThreadBinding, coverageId?: string | null, lastSeenBaselineId?: string | null, expectedEnrollment?: ThreadEnrollment | null): ThreadEnrollment | null;
   checkpointThread(id: string, coverage: string, binding: ThreadBinding, expectedEnrollment?: ThreadEnrollment | null): ThreadEnrollment | null;
@@ -142,6 +145,7 @@ interface ThreadEnrollmentSnapshot {
   binding: ThreadBinding;
   parent?: ThreadChannel;
   thread?: ThreadChannel;
+  discoveryHistory?: boolean;
 }
 
 export async function enrollPublicThread(state: ThreadStateOwner, client: ThreadGateway['client'], parentId: string, threadId: string, signal?: AbortSignal,
@@ -169,7 +173,10 @@ export async function enrollPublicThread(state: ThreadStateOwner, client: Thread
     adoptionCutoff = automaticCutoff ?? await readAdoptionCutoff(thread, threadId, client.user, signal);
   }
   const enrollment = state.enrollThread(
-    { threadId, parentChannelId: parentId, guildId: binding.guildId, adoptionCutoff },
+    {
+      threadId, parentChannelId: parentId, guildId: binding.guildId, adoptionCutoff,
+      ...(snapshot?.discoveryHistory ? { discoveryHistory: true } : {})
+    },
     binding
   );
   if (!enrollment) throw new Error('Thread parent binding changed during enrollment');
@@ -186,6 +193,7 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
   if (!parent?.ready) return false;
   const binding = parent.binding;
   const retryableBoundary = isRetryableThreadBoundary(enrollment);
+  const discoveryHistory = isDiscoveredThreadHistoryPending(enrollment);
   const preAdoptionRetryBoundary = isPreAdoptionRetryableThread(enrollment);
   const retryableHold = retryableBoundary || preAdoptionRetryBoundary;
   if (!checkpointOnly && [THREAD_STATES.GAP, THREAD_STATES.UNAVAILABLE].some(state => state === enrollment.state) &&
@@ -227,12 +235,13 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
   const startingLastSeenId = enrollment.lastSeenId;
   let recoveryAttempted = false;
   let channelResolved = false;
+  let fetchingHistory = false;
   try {
     const channel = await wait(() => {
       if (!checkpointOnly) {
         const detail = retryableHold
           ? retryPendingBoundaryDetail('thread history recovery', enrollment)
-          : 'Thread history recovery in progress';
+          : discoveryHistory ? DISCOVERED_THREAD_HISTORY_PENDING : 'Thread history recovery in progress';
         const pending = boundary(THREAD_STATES.PENDING, detail, null);
         if (!pending) throw stale();
       }
@@ -244,7 +253,9 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
     assertPublicThread(channel, binding, enrollment.threadId, gateway.client.user);
     if (!gateway.fetchHistoryInjected && typeof channel.messages?.fetch !== 'function') throw new Error('Thread history fetch is unavailable');
     const readHistory = async (options: { limit: number; after?: string; signal: AbortSignal }) => {
+      fetchingHistory = true;
       const result = await wait(() => recoveryFetch(() => gateway.fetchHistory(channel, options)), signal, deadline);
+      fetchingHistory = false;
       if (!result || (!Array.isArray(result) && typeof (result as { values?: unknown }).values !== 'function')) {
         throw new Error('Thread history result is unavailable');
       }
@@ -383,7 +394,8 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
       const deadlineReached = kind === CODEX_VALIDATION_KINDS.DEADLINE;
       if (deadlineReached && !recoveryAttempted) {
         if (!retryableHold) {
-          const pending = boundary(THREAD_STATES.PENDING, 'Thread history recovery pending before first fetch', null);
+          const detail = discoveryHistory ? DISCOVERED_THREAD_HISTORY_PENDING : 'Thread history recovery pending before first fetch';
+          const pending = boundary(THREAD_STATES.PENDING, detail, null);
           if (!pending) return false;
         }
         if (retryableHold && gateway.recoverTransport) {
@@ -408,7 +420,11 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
         return false;
       }
       ownedEnrollment = currentEnrollment;
-      boundary(failedThreadLookupState(currentEnrollment, detail), detail, after);
+      if (discoveryHistory && (!channelResolved || fetchingHistory || deadlineReached)) {
+        boundary(THREAD_STATES.PENDING, `${DISCOVERED_THREAD_HISTORY_PENDING}: ${detail}`, after);
+      } else {
+        boundary(failedThreadLookupState(currentEnrollment, detail), detail, after);
+      }
     }
     return false;
   }

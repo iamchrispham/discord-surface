@@ -69,7 +69,7 @@ async function scanBoundParent(gateway, { binding, marker }, epoch, signal, dead
         const cutoff = autoEnrollmentCutoff(thread.id, marker, null, transition);
         if (!cutoff) continue;
         const enrollment = await enrollPublicThread(gateway.state, gateway.client, channelId, thread.id, signal, cutoff, {
-          binding, parent, thread
+          binding, parent, thread, discoveryHistory: true
         });
         discovered?.push(enrollment);
         gateway.retryStaleEnrollment({ thread, binding });

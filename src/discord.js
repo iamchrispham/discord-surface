@@ -44,7 +44,7 @@ const {
   startReconciliationLookup,
   storeReconciliationSnapshot
 } = require('../dist/discord/reconciliation-lookups.js');
-const { THREAD_STATES } = require('./state/thread-enrollment');
+const { isDiscoveredThreadHistoryPending, THREAD_STATES } = require('./state/thread-enrollment');
 const { heldParentRequestIds, legacyParentReconciliationChannel } = require('./state/legacy-agent-request-route');
 const { parseComponentInteraction, parseCsInteraction, sendInteractionCallback, upsertGuildCsCommand } = require('./discord-interaction');
 const { createDecisionConsumer } = require('./discord/decision');
@@ -1878,8 +1878,10 @@ class DiscordGateway {
       if (currentEnrollment?.active && [THREAD_STATES.GAP, THREAD_STATES.UNAVAILABLE].includes(currentEnrollment.state)) {
         failure ||= { ready: false, state: currentEnrollment.state };
       } else if (currentEnrollment?.active && currentEnrollment.state === THREAD_STATES.PENDING && !this.isPreAdoptionRetryableThread(enrollment.threadId)) {
-        const currentCount = this.liveIntakeCounts.get(enrollment.threadId) || 0;
-        this.liveIntakeCounts.set(enrollment.threadId, Math.max(currentCount, this.liveCheckpointThreshold));
+        if (!isDiscoveredThreadHistoryPending(currentEnrollment)) {
+          const currentCount = this.liveIntakeCounts.get(enrollment.threadId) || 0;
+          this.liveIntakeCounts.set(enrollment.threadId, Math.max(currentCount, this.liveCheckpointThreshold));
+        }
         retryPendingThread(this, enrollment.threadId);
       }
     };
