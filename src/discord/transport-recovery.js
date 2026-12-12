@@ -111,7 +111,7 @@ function createTransportRecoveryHandlers({ READINESS, THREAD_STATES, RECOVERY_PO
         waiter.parents.add(parent);
       }
     };
-    const startRecoveryPass = (scope, deadline, passReason, passLifecycle, activeWaiters) => {
+    const startRecoveryPass = (scope, deadline, passReason, passLifecycle, activeWaiters, passPolicy) => {
       if (Date.now() >= deadline || activeWaiters.every(waiter => waiter.settled)) {
         return Promise.resolve({ ready: false, state: 'unavailable' });
       }
@@ -129,7 +129,7 @@ function createTransportRecoveryHandlers({ READINESS, THREAD_STATES, RECOVERY_PO
       Promise.resolve().then(async () => {
         try {
           const result = await this.recoverInbound(controller.signal, passReason, passLifecycle,
-            scope === null ? null : new Set(scope), deadline);
+            scope === null ? null : new Set(scope), deadline, passPolicy);
           if (controller.signal.aborted || connectionEpoch !== this.connectionEpoch || !this.isCurrentLifecycle(passLifecycle)) {
             resolvePass({ ready: false, state: 'stopped' });
             return;
@@ -184,7 +184,7 @@ function createTransportRecoveryHandlers({ READINESS, THREAD_STATES, RECOVERY_PO
         let result;
         try {
           result = await startRecoveryPass(request.scope, passDeadline, request.reason,
-            request.lifecycleEpoch, activeWaiters);
+            request.lifecycleEpoch, activeWaiters, request.recoveryPolicy);
         } catch (error) {
           result = { ready: false, state: recoveryKind(error) || 'unavailable', error: caughtError(error) };
         }
@@ -236,6 +236,7 @@ function createTransportRecoveryHandlers({ READINESS, THREAD_STATES, RECOVERY_PO
         deadline: queuedScoped ? null : overallDeadline,
         reason,
         lifecycleEpoch,
+        recoveryPolicy,
         waiter,
         capturedClosingCustodyAttempts
       });
@@ -246,7 +247,7 @@ function createTransportRecoveryHandlers({ READINESS, THREAD_STATES, RECOVERY_PO
 
     if (callerScope === null) this.ready = false;
     const activeRecovery = startRecoveryPass(callerScope, overallDeadline, reason,
-      lifecycleEpoch, [waiter]);
+      lifecycleEpoch, [waiter], recoveryPolicy);
     activeRecovery.then(
       result => waiter.completeOwn(result),
       error => waiter.completeOwn({ ready: false, state: recoveryKind(error) || 'unavailable', error: caughtError(error) })

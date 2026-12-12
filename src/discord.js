@@ -932,7 +932,7 @@ class DiscordGateway {
     const retryKey = `thread discovery ${channelId}`;
     if (this.recoveryHandoff.isRetrying(retryKey)) return;
     const rerun = () => this.transportReady
-      ? this.catchUpLiveIntake({ channelId }, { includeEnrolledThreads: true })
+      ? this.catchUpLiveIntake({ channelId }, { recoveryPolicy: RECOVERY_POLICIES.THREAD_DISCOVERY })
       : HANDOFF_NOT_RUN;
     this.threadDiscoveryWakes.add(channelId);
     const work = rerun()
@@ -967,18 +967,13 @@ class DiscordGateway {
     return this.state.retireDeletedThread(threadId);
   }
 
-  async catchUpLiveIntake(message, { includeEnrolledThreads = false } = {}) {
+  async catchUpLiveIntake(message, { recoveryPolicy } = {}) {
     const route = this.state.getMessageRoute(message?.channelId);
     if (!route?.binding.active) return HANDOFF_NOT_RUN;
     const channelIds = [...new Set([route.binding.channelId, message.channelId])];
-    const recovery = await this.recoverTransport('live intake catch-up', this.lifecycleEpoch, channelIds);
+    const recovery = await this.recoverTransport('live intake catch-up', this.lifecycleEpoch, channelIds, null, { recoveryPolicy });
     if (recovery.state === 'stopped') return HANDOFF_NOT_RUN;
     if (recovery.ready || this.ready) {
-      if (includeEnrolledThreads) {
-        for (const enrollment of this.state.listThreadEnrollments(route.binding.channelId)) {
-          if (enrollment.active) channelIds.push(enrollment.threadId);
-        }
-      }
       await this.reconcilePending(undefined, { readyOnly: true, channelIds });
     }
     // Transport recovery reports a failed pass as a result, so rethrow it, once the routes it recovered are dispatched,
@@ -1306,7 +1301,8 @@ class DiscordGateway {
     return proof;
   }
 
-  async recoverInbound(signal, reason, lifecycleEpoch = this.lifecycleEpoch, channelIds = null, recoveryDeadline = null) {
+  async recoverInbound(signal, reason, lifecycleEpoch = this.lifecycleEpoch, channelIds = null, recoveryDeadline = null,
+    recoveryPolicy = RECOVERY_POLICIES.FULL) {
     if (signal?.aborted || !this.isCurrentLifecycle(lifecycleEpoch)) return { ready: false, state: 'stopped' };
     const deadline = recoveryDeadline ?? (Date.now() + this.recoveryTimeoutMs);
     let baseReason = String(reason || '');
@@ -1374,7 +1370,7 @@ class DiscordGateway {
       return recoverChannel(channelId, retryDeadline);
     };
     // Transport recovery reports a pass that threw as a result, so its error goes to the hand-off to run the retry again.
-    const recoverChannel = (channelId, retryDeadline) => this.recoverTransport(reason, lifecycleEpoch, [channelId], retryDeadline)
+    const recoverChannel = (channelId, retryDeadline) => this.recoverTransport(reason, lifecycleEpoch, [channelId], retryDeadline, { recoveryPolicy })
       .then(recovery => { if (recovery.error) throw recovery.error; })
       .catch(error => {
         this.recoveryHandoff.retry(`intake boundary retry ${channelId}`,
@@ -1886,11 +1882,14 @@ class DiscordGateway {
         retryPendingThread(this, enrollment.threadId);
       }
     };
-    for (const enrollment of this.state.listThreadEnrollments()) {
-      if (!enrollment.active || (selectedChannels && !selectedChannels.has(enrollment.parentChannelId) && !selectedChannels.has(enrollment.threadId))) continue;
-      const recovered = await recoverThread(this, enrollment, signal, lifecycleEpoch, waitForRecoveryOperation, false, deadline);
-      if (!recovered) recordUnrecoveredEnrollment(enrollment);
+    if (recoveryPolicy !== RECOVERY_POLICIES.THREAD_DISCOVERY) {
+      for (const enrollment of this.state.listThreadEnrollments()) {
+        if (!enrollment.active || (selectedChannels && !selectedChannels.has(enrollment.parentChannelId) && !selectedChannels.has(enrollment.threadId))) continue;
+        const recovered = await recoverThread(this, enrollment, signal, lifecycleEpoch, waitForRecoveryOperation, false, deadline);
+        if (!recovered) recordUnrecoveredEnrollment(enrollment);
+      }
     }
+    if (Date.now() >= deadline) return failure || { ready: true, state: 'ready' };
     const discovered = [];
     const discovery = discoverPendingThreads(this, selectedChannels, lifecycleEpoch, signal, deadline,
       waitForRecoveryOperation, discovered);

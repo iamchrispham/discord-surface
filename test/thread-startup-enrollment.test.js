@@ -12,6 +12,9 @@ const { fixture, NATIVE, SUCCESSOR } = require('./issue-thread-fixture');
 const OPTIONS = { timeout: 8000 };
 
 function startup(t, recoveryOptions) {
+  t.mock.method(globalThis, 'fetch', async (_url, { method } = {}) => method === 'PUT'
+    ? new Response(null, { status: 204 })
+    : Response.json({ id: 'simulated-discord-receipt' }));
   const f = fixture(t, recoveryOptions);
   const secret = path.join(f.dir, 'unused.secret');
   fs.writeFileSync(secret, 'DISCORD_TOKEN=disposable-test-token\n', { mode: 0o600 });
@@ -135,6 +138,63 @@ for (const generation of [1, 2]) {
     assert.equal(f.gateway.autoEnrollmentRetries.size, 100);
   });
 }
+
+test('the first overflow poll delivers without reading a stalled enrolled sibling', OPTIONS, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const f = startup(t, { timeoutMs: 500 });
+  const sibling = addThread(f, '2002');
+  f.state.enrollThread({ threadId: sibling.id, parentChannelId: f.parent.id, guildId: 'guild', adoptionCutoff: '2002' },
+    f.state.getBinding(f.parent.id));
+  stubListing(f, async () => listing());
+  await f.start();
+  let siblingReads = 0;
+  t.mock.method(sibling.messages, 'fetch', () => {
+    siblingReads++;
+    return new Promise(() => {});
+  });
+  fillHeldThreads(f);
+  const message = f.message('2021');
+  f.histories.set(f.child.id, [message]);
+  let listings = 0;
+  stubListing(f, async () => { listings++; return listing(f.child, sibling); });
+  f.gateway.boundMessage(message);
+  t.mock.timers.tick(100);
+  await new Promise(setImmediate);
+  if (listings) await drainDiscovery(f);
+  assert.deepEqual({ listings, siblingReads, dispatched: f.dispatched.map(item => item.id) },
+    { listings: 1, siblingReads: 0, dispatched: [message.id] });
+});
+
+test('a second overflow discovery leaves a discovered sibling on its own retry backoff', OPTIONS, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const f = startup(t);
+  const next = addThread(f, '2002');
+  stubListing(f, async () => listing());
+  await f.start();
+  fillHeldThreads(f);
+  const start = Date.now();
+  const readTimes = [];
+  t.mock.method(f.child.messages, 'fetch', async () => {
+    readTimes.push(Date.now() - start);
+    throw Object.assign(new Error('fixture HTTP 500'), { status: 500 });
+  });
+  const first = f.message('2021');
+  f.histories.set(f.child.id, [first]);
+  stubListing(f, async () => listing(f.child));
+  f.gateway.boundMessage(first);
+  t.mock.timers.tick(100);
+  await drainDiscovery(f);
+  assert.deepEqual(readTimes, [100]);
+
+  const second = f.message('2022', next);
+  f.histories.set(next.id, [second]);
+  stubListing(f, async () => listing(f.child, next));
+  f.gateway.boundMessage(second);
+  t.mock.timers.tick(100);
+  await drainDiscovery(f);
+  assert.deepEqual({ readTimes, dispatched: f.dispatched.map(item => item.id) },
+    { readTimes: [100], dispatched: [second.id] });
+});
 
 test('a timed-out overflow listing retries after backoff without another event', OPTIONS, async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
