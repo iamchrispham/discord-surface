@@ -4,7 +4,8 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { PROVIDERS, validateNativeId } = require('../state');
 const { readSecret, requireInstalled } = require('../discord');
-const { assertHandoffIntakeCoverage, createHandoffFence, deleteHandoffFence } = require('../discord/handoff-fence');
+const { assertHandoffIntakeCoverage } = require('../discord/handoff-fence');
+const { createFenceCommand } = require('./handoff-fence-command');
 const { parseLegacyConductorMarker, staticConductorMarker } = require('../topic');
 const { legacyAdoptionTopic } = require('../discord/channel-provisioning');
 const { completeCommandCleanup } = require('./command-cleanup');
@@ -32,17 +33,18 @@ function createConductorHandoff({ required, openState, print, pathsFor, category
     const handoffId = required(args, 'handoff-id');
     const { paths, state } = openState(args);
     let client;
+    let fenceCommand;
     let handoffFence;
     let enrollmentProof = null;
     let hadBodyFailure = false;
     try {
       const config = state.requireConfig();
       const categoryId = categoryFor(provider, args, config);
-      const { Client, GatewayIntentBits } = requireInstalled('discord.js');
-      client = new Client({ intents: [GatewayIntentBits.Guilds] });
-      await client.login(readSecret(config.secretFile));
-      const guild = await client.guilds.fetch(config.guildId);
-      const channel = await guild.channels.fetch(channelId);
+      fenceCommand = createFenceCommand('conductor handoff', 'handoff', { requireInstalled, readSecret });
+      client = fenceCommand.client;
+      await fenceCommand.login(config);
+      const guild = await fenceCommand.wait('fetching the Discord guild', () => client.guilds.fetch(config.guildId));
+      const channel = await fenceCommand.wait('fetching the Discord channel', () => guild.channels.fetch(channelId));
       if (!channel || channel.parentId !== categoryId) throw new Error('handoff channel is outside the configured vendor category');
       const current = state.getBinding(channelId);
       const expectedMarker = current && staticConductorMarker({ provider, conductorId, repoKey });
@@ -53,8 +55,8 @@ function createConductorHandoff({ required, openState, print, pathsFor, category
       }
       const previous = state.findConductorHandoff(handoffId);
       if (!previous) {
-        handoffFence = await createHandoffFence(channel, 'conductor handoff', 'handoff');
-        enrollmentProof = await conductorEnrollmentProof(channel, client, state, current, handoffFence.id);
+        handoffFence = await fenceCommand.post(channel);
+        enrollmentProof = await conductorEnrollmentProof(channel, client, state, current, handoffFence.id, fenceCommand.readCoverage);
       }
       const binding = state.handoffConductor({ channelId, provider, conductorId, repoKey, fromNativeId, fromGeneration, nativeId, workspace, endpoint, handoffId,
         intakeCutoff: handoffFence?.id || null, enrollmentProof });
@@ -65,7 +67,7 @@ function createConductorHandoff({ required, openState, print, pathsFor, category
       throw error;
     } finally {
       await completeCommandCleanup([
-        () => deleteHandoffFence(handoffFence),
+        () => fenceCommand?.deleteFence(),
         () => client?.destroy(),
         () => state.close()
       ], hadBodyFailure);
@@ -173,6 +175,7 @@ function createConductorHandoff({ required, openState, print, pathsFor, category
     if (args['channel-id'] || args['from-native-id'] || args['from-generation'] || args['handoff-id']) throw new Error('--from-lock derives the existing binding and handoff authority');
     let state = openState(args).state;
     let client;
+    let fenceCommand;
     let handoffFence;
     let enrollmentProof = null;
     let hadBodyFailure = false;
@@ -181,17 +184,17 @@ function createConductorHandoff({ required, openState, print, pathsFor, category
       const current = state.findConductorBinding(conductorId, provider);
       if (!current || !current.active || current.repoKey !== repoKey) throw new Error('no active local binding matches the requested conductor and repository');
       const categoryId = categoryFor(provider, args, config);
-      const { Client, GatewayIntentBits } = requireInstalled('discord.js');
-      client = new Client({ intents: [GatewayIntentBits.Guilds] });
-      await client.login(readSecret(config.secretFile));
-      const guild = await client.guilds.fetch(config.guildId);
-      const channel = await guild.channels.fetch(current.channelId);
+      fenceCommand = createFenceCommand('conductor handoff', 'handoff --from-lock', { requireInstalled, readSecret });
+      client = fenceCommand.client;
+      await fenceCommand.login(config);
+      const guild = await fenceCommand.wait('fetching the Discord guild', () => client.guilds.fetch(config.guildId));
+      const channel = await fenceCommand.wait('fetching the Discord channel', () => guild.channels.fetch(current.channelId));
       const marker = staticConductorMarker({ provider, conductorId, repoKey });
       if (!channel || channel.id !== current.channelId || channel.parentId !== categoryId || channel.topic !== marker) throw new Error('handoff channel does not match the static conductor address');
       const reuse = current.nativeId === nativeId;
       if (!reuse) {
-        handoffFence = await createHandoffFence(channel, 'conductor handoff', 'handoff --from-lock');
-        enrollmentProof = await conductorEnrollmentProof(channel, client, state, current, handoffFence.id);
+        handoffFence = await fenceCommand.post(channel);
+        enrollmentProof = await conductorEnrollmentProof(channel, client, state, current, handoffFence.id, fenceCommand.readCoverage);
       }
       state.close();
       state = null;
@@ -202,7 +205,7 @@ function createConductorHandoff({ required, openState, print, pathsFor, category
       throw error;
     } finally {
       await completeCommandCleanup([
-        () => deleteHandoffFence(handoffFence),
+        () => fenceCommand?.deleteFence(),
         () => client?.destroy(),
         () => state?.close()
       ], hadBodyFailure);
@@ -215,9 +218,9 @@ function createConductorHandoff({ required, openState, print, pathsFor, category
 
 module.exports = { createConductorHandoff };
 
-function conductorEnrollmentProof(channel, client, state, binding, fenceId) {
+function conductorEnrollmentProof(channel, client, state, binding, fenceId, readCoverage) {
   if (!state.listThreadEnrollments(binding.channelId).some(enrollment => enrollment.active)) {
     return { parentChannelId: binding.channelId, enrollments: [] };
   }
-  return assertHandoffIntakeCoverage(channel, client, state, binding, fenceId, 'conductor handoff');
+  return assertHandoffIntakeCoverage(channel, client, state, binding, fenceId, 'conductor handoff', readCoverage);
 }

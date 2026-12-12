@@ -3,12 +3,8 @@ const { BindingError, READINESS, RECOVERY_LIMITS } = require('../state');
 const { readSecret, requireInstalled, waitForRecoveryOperation } = require('../discord');
 const { enrollPublicThread } = require('../discord/thread-enrollment');
 const { readAdoptionCutoff } = require('../discord/history-access');
-const {
-  assertOrdinaryIntakeRange,
-  assertHandoffIntakeCoverage,
-  createHandoffFence,
-  deleteHandoffFence
-} = require('../discord/handoff-fence');
+const { assertOrdinaryIntakeRange, assertHandoffIntakeCoverage } = require('../discord/handoff-fence');
+const { createFenceCommand } = require('./handoff-fence-command');
 const { resolveExistingChannel } = require('../ordinary-codex');
 const { GATEWAY_CAPABILITIES } = require('../ordinary-bind/constants');
 const { completeCommandCleanup } = require('./command-cleanup');
@@ -31,7 +27,7 @@ function bindingArgs(args) {
 async function bind(args, rebind = false) {
   const { paths, state } = openState(args);
   let client;
-  let handoffFence;
+  let fenceCommand;
   let enrollmentProof = null;
   let hadBodyFailure = false;
   try {
@@ -45,15 +41,15 @@ async function bind(args, rebind = false) {
     if (rebind) {
       const config = state.requireConfig();
       if (config.guildId !== input.guildId) throw new Error('rebind channel is outside the configured guild');
-      const { Client, GatewayIntentBits } = requireInstalled('discord.js');
-      client = new Client({ intents: [GatewayIntentBits.Guilds] });
-      await client.login(readSecret(config.secretFile));
-      const guild = await client.guilds.fetch(input.guildId);
-      const channel = await guild.channels.fetch(input.channelId);
-      handoffFence = await createHandoffFence(channel, 'parent rebind', 'rebind');
+      fenceCommand = createFenceCommand('parent rebind', 'rebind', { requireInstalled, readSecret });
+      client = fenceCommand.client;
+      await fenceCommand.login(config);
+      const guild = await fenceCommand.wait('fetching the Discord guild', () => client.guilds.fetch(input.guildId));
+      const channel = await fenceCommand.wait('fetching the Discord channel', () => guild.channels.fetch(input.channelId));
+      const handoffFence = await fenceCommand.post(channel);
       const hasActiveThreads = state.listThreadEnrollments(input.channelId).some(enrollment => enrollment.active);
       enrollmentProof = current.active && hasActiveThreads
-        ? await assertHandoffIntakeCoverage(channel, client, state, current, handoffFence.id, 'parent rebind')
+        ? await assertHandoffIntakeCoverage(channel, client, state, current, handoffFence.id, 'parent rebind', fenceCommand.readCoverage)
         : { parentChannelId: input.channelId, enrollments: [] };
       intakeCutoff = handoffFence.id;
     } else {
@@ -79,7 +75,7 @@ async function bind(args, rebind = false) {
     throw error;
   } finally {
     await completeCommandCleanup([
-      () => deleteHandoffFence(handoffFence),
+      () => fenceCommand?.deleteFence(),
       () => client?.destroy(),
       () => state.close()
     ], hadBodyFailure);
@@ -134,7 +130,7 @@ async function unbind(args, dependencies = {}) {
   const wake = dependencies.requestGatewayRecovery || requestGatewayRecovery;
   const output = dependencies.print || print;
   let client;
-  let fence;
+  let fenceCommand;
   let intakePaused = false;
   let binding = null;
   let hadBodyFailure = false;
@@ -146,11 +142,11 @@ async function unbind(args, dependencies = {}) {
       return { unbound: result };
     }
     const config = state.requireConfig();
-    const { Client, GatewayIntentBits } = install('discord.js');
-    client = new Client({ intents: [GatewayIntentBits.Guilds] });
-    await client.login(read(config.secretFile));
-    const guild = await client.guilds.fetch(config.guildId);
-    const channel = await guild.channels.fetch(channelId);
+    fenceCommand = createFenceCommand('ordinary unbind', 'unbind', { requireInstalled: install, readSecret: read });
+    client = fenceCommand.client;
+    await fenceCommand.login(config);
+    const guild = await fenceCommand.wait('fetching the Discord guild', () => client.guilds.fetch(config.guildId));
+    const channel = await fenceCommand.wait('fetching the Discord channel', () => guild.channels.fetch(channelId));
     const channelInfo = resolveExistingChannel(channelId, config.guildId, [{
       id: channel?.id || channelId,
       guildId: channel?.guildId || config.guildId,
@@ -166,8 +162,8 @@ async function unbind(args, dependencies = {}) {
     const paused = state.pauseOrdinaryHandoffIntake(channelId, binding);
     if (!paused) throw new Error('ordinary unbind source binding changed while pausing intake');
     intakePaused = true;
-    fence = await createHandoffFence(channel, 'ordinary unbind');
-    await assertOrdinaryIntakeRange(channel, state, binding, recoveredThrough, fence.id, 'ordinary unbind');
+    const fence = await fenceCommand.post(channel);
+    await assertOrdinaryIntakeRange(channel, state, binding, recoveredThrough, fence.id, 'ordinary unbind', fenceCommand.readCoverage);
     const result = state.unbind(channelId, { expectedBinding: binding, intakeCutoff: fence.id });
     if (!result) throw new Error('ordinary binding changed before intake fence was committed');
     intakePaused = false;
@@ -194,7 +190,7 @@ async function unbind(args, dependencies = {}) {
           });
         }
       },
-      () => deleteHandoffFence(fence),
+      () => fenceCommand?.deleteFence(),
       () => client?.destroy(),
       () => state.close()
     ], hadBodyFailure);
