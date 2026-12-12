@@ -429,6 +429,7 @@ class DiscordGateway {
       send: (message, notice) => this.sendTransportReceipt(message, notice),
       deliver: message => this.consumer.processAccepted(message, null, { continueUntilFinal: true, awaitExisting: false, awaitDispatchOutcome: true }),
       stopping: () => this.stopping,
+      logger: line => this.logger(line),
       track: work => {
         this.inFlight.add(work);
         work.finally(() => this.inFlight.delete(work));
@@ -776,6 +777,7 @@ class DiscordGateway {
     if (this.stopping) return;
     this.ready = false;
     this.transportReady = false;
+    this.notSubmittedFollowUp.schedule.pause();
     const retiredConnection = { gateway: this, epoch: this.connectionEpoch };
     this.connectionEpoch += 1;
     pruneReconciliationWaiters(this.client, retiredConnection);
@@ -896,6 +898,7 @@ class DiscordGateway {
       const result = await this.recoverTransport('reconnect', lifecycleEpoch);
       if (this.isCurrentLifecycle(lifecycleEpoch) && !this.stopping && connectionEpoch === this.connectionEpoch && result.state !== 'stopped') {
         this.transportReady = true;
+        this.notSubmittedFollowUp.schedule.resume();
         if (result.ready) await this.reconcilePending();
         else await this.reconcilePending(undefined, { allowPaused: true, readyOnly: true });
         if (!this.stopping && connectionEpoch === this.connectionEpoch) this.onReady?.();

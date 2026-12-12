@@ -31,26 +31,31 @@ function discordResponseError(response, message) {
     error.outcome = 'rate_limited';
     const header = retryAfterHeader(response);
     if (header) error.retryAfterMs = header.milliseconds;
+    const global = response?.headers?.get?.('x-ratelimit-global') ?? response?.headers?.['x-ratelimit-global'];
+    if (global === 'true') error.globalRateLimit = true;
   }
   return error;
 }
 
 async function readRetryAfter(response, header = retryAfterHeader(response)) {
+  let global = false;
   try {
     const body = await response?.json?.();
+    global = body?.global === true;
     const value = body?.retry_after;
     const bodySeconds = typeof value === 'number' || (typeof value === 'string' && value.trim()) ? Number(value) : NaN;
     if (Number.isFinite(bodySeconds) && bodySeconds >= 0) {
       const milliseconds = retryAfterMilliseconds(bodySeconds);
-      if (!header || milliseconds > header.milliseconds) return { raw: value, milliseconds };
+      if (!header || milliseconds > header.milliseconds) header = { raw: value, milliseconds };
     }
   } catch {}
-  return header;
+  return global ? { ...header, global } : header;
 }
 
 async function extendRetryAfter(response, error) {
   const wait = await readRetryAfter(response, { milliseconds: error.retryAfterMs ?? -1 });
   if (wait.milliseconds >= 0) error.retryAfterMs = wait.milliseconds;
+  if (wait.global) error.globalRateLimit = true;
 }
 
 async function sendDiscordMessage({ token, channelId, content, nonce, signal, timeoutMs = RECOVERY_LIMITS.timeoutMs,

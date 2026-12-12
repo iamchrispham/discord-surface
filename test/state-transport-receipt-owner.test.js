@@ -11,7 +11,7 @@ const OWNER_PATH = path.join(path.dirname(STATE_PATH), 'state', 'transport-recei
 
 const METHODS = ['getTransportReceipt', 'beginTransportReceipt', 'authorizeTransportReceipt', 'recordTransportReceiptOutcome',
   'beginNotSubmittedNotice', 'recordNotSubmittedNoticeOutcome', 'listHeldNotSubmitted', 'listOwedFailureNoticeIds', 'listOwedFailureNotices',
-  'listOwedUncertainNotices', 'listUncertainHolds',
+  'listOwedUncertainNotices', 'listUncertainHolds', 'closeSettledNoticeRetries',
   'listEndedFailureNotices'];
 const DEPENDENCIES = [
   'assertText', 'BindingError', 'MESSAGE_STATES', 'INTERACTION_TRANSPORT', 'READINESS', 'bindingMatchesExpected',
@@ -192,6 +192,9 @@ test('not-submitted notice and held reads', () => {
       calls.length = 0;
       assert.equal(receiver.listUncertainHolds(messageId), returns.listUncertainHolds);
       assertOnlyCall(calls, 'listUncertainHolds', receiver, [messageId]);
+      calls.length = 0;
+      assert.equal(receiver.closeSettledNoticeRetries(), returns.closeSettledNoticeRetries);
+      assertOnlyCall(calls, 'closeSettledNoticeRetries', receiver, []);
       calls.length = 0;
       assert.equal(receiver.listEndedFailureNotices(), returns.listEndedFailureNotices);
       assertOnlyCall(calls, 'listEndedFailureNotices', receiver, []);

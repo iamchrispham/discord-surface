@@ -380,7 +380,7 @@ test('a refusal while the Gateway stops leaves the message for the next start, w
 
 const nextPass = gateway => gateway.reconcilePending(new Date(Date.now() + 1000).toISOString());
 
-test('a failure notice whose post fails is posted again by the next recovery pass, with the same text and nonce', async t => {
+test('a failure notice whose post fails is posted at its deadline with the same text and nonce', async t => {
   const h = harness(t, { run: async () => refusal() });
   const posts = restNotices(t, tried => (tried === 1 ? 503 : 'ok'));
   withToken(h.gateway);
@@ -388,6 +388,8 @@ test('a failure notice whose post fails is posted again by the next recovery pas
   await until(() => failureOutcomes(h).length === 1, 'the first try to be recorded');
   assert.equal(failureOutcomes(h)[0].outcome, 'unknown');
   await nextPass(h.gateway);
+  assert.equal(posts.filter(isFailureNotice).length, 1);
+  t.mock.timers.tick(60_000);
   await until(() => failureOutcomes(h).length === 2, 'the second try to be recorded');
   const notices = posts.filter(isFailureNotice);
   assert.deepEqual(notices.map(post => post.content), [FAILED_NOTICE, FAILED_NOTICE]);
@@ -397,7 +399,7 @@ test('a failure notice whose post fails is posted again by the next recovery pas
   assert.equal(h.calls.length, 1);
 });
 
-test('a stop during the failure notice post leaves the notice for the next start, which posts it', async t => {
+test('a stop during the failure notice post leaves its deadline for the next start', async t => {
   const h = harness(t, { run: async () => refusal() });
   const posts = restNotices(t, tried => (tried === 1 ? 'hang' : 'ok'));
   withToken(h.gateway);
@@ -409,6 +411,8 @@ test('a stop during the failure notice post leaves the notice for the next start
   assert.deepEqual(failureOutcomes(h).map(outcome => outcome.outcome), ['unknown']);
   const restarted = withToken(h.makeGateway(h.reopen()));
   await nextPass(restarted);
+  assert.equal(posts.filter(isFailureNotice).length, 1);
+  t.mock.timers.tick(60_000);
   await until(() => failureOutcomes(h).length === 2, 'the notice from the next start');
   assert.equal(failureOutcomes(h)[1].outcome, 'sent');
   const notices = posts.filter(isFailureNotice);
@@ -449,7 +453,10 @@ test('a failure notice gets a bounded number of tries, then none, and its messag
     assert.deepEqual(h.state.listOwedFailureNotices().map(message => message.id), ['200']);
     const started = h.state.beginNotSubmittedNotice('200', { failed: true });
     assert.equal(started.try, tried);
-    assert.equal(h.state.recordNotSubmittedNoticeOutcome('200', 'unknown', { failed: true, try: tried }), true);
+    assert.deepEqual(h.state.recordNotSubmittedNoticeOutcome('200', 'unknown', {
+      failed: true, try: tried, attemptId: started.attemptId
+    }), { dueAt: started.dueAt });
+    if (started.dueAt) t.mock.timers.tick(started.dueAt - Date.now());
   }
   assert.deepEqual(h.state.listOwedFailureNotices(), []);
   assert.equal(h.state.beginNotSubmittedNotice('200', { failed: true }).started, false);
@@ -582,8 +589,12 @@ for (const [change, act] of [
     const posts = restNotices(t);
     failedHeld(h);
     for (let tried = 1; tried <= 2; tried += 1) {
-      assert.equal(h.state.beginNotSubmittedNotice('200', { failed: true }).started, true);
-      assert.equal(h.state.recordNotSubmittedNoticeOutcome('200', 'unknown', { failed: true, try: tried }), true);
+      const started = h.state.beginNotSubmittedNotice('200', { failed: true });
+      assert.equal(started.started, true);
+      assert.deepEqual(h.state.recordNotSubmittedNoticeOutcome('200', 'unknown', {
+        failed: true, try: tried, attemptId: started.attemptId
+      }), { dueAt: started.dueAt });
+      if (tried === 1) t.mock.timers.tick(started.dueAt - Date.now());
     }
     act(h);
     withToken(h.gateway);

@@ -2,8 +2,10 @@
 
 const { MESSAGE_STATES, PROVIDERS } = require('../state');
 const { HANDOFF_NOT_RUN } = require('./recovery-handoff');
-const { caughtError } = require('./recovery-fetch');
+const { caughtError, caughtReader, discordRateLimit } = require('./recovery-fetch');
 const { classifyTransportReceiptError } = require('./transport-receipts');
+const { createNoticeRetrySchedule } = require('./notice-retry-schedule');
+const { deletedDecisionThread } = require('../state/decision-failure-notice');
 
 const NOTICE_REASON_LIMIT = 300;
 const DELETED_DECISION_NOTICE_BATCH = 20;
@@ -51,22 +53,29 @@ function notSubmittedRow(state, messageId, outcome) {
   }
 }
 
-// After a real dispatch ends not submitted: one durable notice on the message, a timed retry when the app server gave
-// no answer, and one more notice if a refusal ends it, which recovery passes post again until one is sent. The recovery
-// hand-off owns the timer, so stop clears it and a hung attempt holds no other work.
-function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, stopping, track }) {
+function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, stopping, track, logger = () => {} }) {
   // One entry per message with a timed retry queued. A refusal on any path marks it, so the retry stands down, and a
   // later attempt with no answer starts a fresh entry. Memory only, as the queued retry is.
   const queuedRetries = new Map();
   const retryKey = messageId => `not-submitted ${messageId}`;
   const noticesInFlight = new Set();
+  const destinationWork = new Map();
+  const schedule = createNoticeRetrySchedule({ drain: drainNotices, logger, stopping });
+
+  function drainNotices() {
+    state.closeSettledNoticeRetries();
+    for (const message of state.listOwedFailureNotices()) resendFailureNotice(message);
+    for (const message of state.listOwedUncertainNotices()) noteUncertain(message);
+  }
 
   function sendNotice(message, outcome, { failed = false, uncertain = false, decision = null, parentOnly = false } = {}) {
+    const durable = failed || uncertain;
+    if (!schedule.available()) return;
     const retrying = outcome.noAnswer === true;
     let attempt = { retrying };
     if (failed) attempt = { failed, ...(parentOnly ? { parentOnly } : {}) };
-    let started;
     let noticeKey;
+    let destination;
     try {
       if (uncertain) {
         const [hold] = state.listUncertainHolds(message.id);
@@ -77,47 +86,90 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
         noticeKey = `failed:${message.id}`;
       }
       if (noticesInFlight.has(noticeKey)) return;
-      started = state.beginNotSubmittedNotice(message.id, attempt);
-    } catch { return; }
-    if (!started.started) return;
+      if (durable) {
+        const stored = state.getMessage(message.id);
+        if (!stored) return;
+        const parent = failed && deletedDecisionThread(state, stored, MESSAGE_STATES);
+        if (parentOnly && !parent) return;
+        destination = parent ? stored.channelId : stored.deliveryChannelId || stored.channelId;
+        noticesInFlight.add(noticeKey);
+      }
+    } catch {
+      if (durable) schedule.retryRead();
+      return;
+    }
+    const run = async () => {
+      let fallback = false;
+      try {
+        if (!schedule.available()) return;
+        const started = state.beginNotSubmittedNotice(message.id, durable ? { ...attempt, expectedDestination: destination } : attempt);
+        if (started.reason === 'notice-destination-changed') schedule.arm(Date.now());
+        if (started.dueAt && !started.started) schedule.arm(started.dueAt);
+        if (!started.started) return;
+        fallback = await postNotice(message, outcome, { started, failed, uncertain, decision, retrying, durable });
+      } catch {
+        if (durable) schedule.retryRead();
+      } finally {
+        noticesInFlight.delete(noticeKey);
+      }
+      if (fallback && !parentOnly && schedule.available()) {
+        await sendNotice(message, outcome, { failed, decision, parentOnly: true });
+      }
+    };
+    const previous = durable && destinationWork.get(destination);
+    const work = previous ? previous.then(run) : run();
+    if (durable) {
+      destinationWork.set(destination, work);
+      work.finally(() => {
+        if (destinationWork.get(destination) === work) destinationWork.delete(destination);
+      });
+    }
+    track(work);
+    return work;
+  }
+
+  async function postNotice(message, outcome, { started, failed, uncertain, decision, retrying, durable }) {
     let kind = {};
     if (failed) kind = { failed, try: started.try, ...(started.parent ? { parent: true } : {}) };
     if (uncertain) kind = { uncertain, holdId: started.holdId, try: started.try };
+    if (durable) Object.assign(kind, { attemptId: started.attemptId, destination: started.destination });
     let content = notSubmittedNoticeText(outcome.error, retrying);
     if (failed) content = decision ? decisionFailedNoticeText(decision, outcome.error, message.provider) : dispatchFailedNoticeText(outcome.error);
     if (uncertain) content = 'This message may or may not have reached the session. Later messages for this session wait until delivery is settled.\n' +
       `\`discord-surface recover --message-id ${message.id} --resolution submitted\` if the session shows it received the message.\n` +
       `\`discord-surface recover --message-id ${message.id} --resolution not_submitted\` to resend only if you can confirm it never reached the session. ` +
       'A wrong choice can deliver it twice.';
-    if (noticeKey) noticesInFlight.add(noticeKey);
-    const work = (async () => {
-      let sentToDiscord = false;
-      try {
-        const sent = await send(message, {
-          content,
-          nonce: started.nonce,
-          reaction: null,
-          ...(failed && decision ? { decisionFailure: true, decisionParent: started.parent === true } : {}),
-          ...(uncertain ? { uncertain: true, holdId: started.holdId } : {}),
-          allowedMentions: { parse: [], repliedUser: false },
-          // An answer's id is the click's, which is no message, so its reply goes under the question.
-          reply: { messageReference: decision?.questionMessageId ?? message.id, failIfNotExists: false }
-        });
-        const noticeMessageId = sent?.id || sent?.messageId;
-        sentToDiscord = Boolean(noticeMessageId);
-        state.recordNotSubmittedNoticeOutcome(message.id, sentToDiscord ? 'sent' : 'unknown',
-          { ...kind, ...(noticeMessageId ? { noticeMessageId } : { error: 'Discord did not return a notice message id' }) });
-      } catch (error) {
-        try { state.recordNotSubmittedNoticeOutcome(message.id, classifyTransportReceiptError(error), { ...kind, error: reasonText(error).slice(0, 200) }); } catch {}
-      } finally {
-        noticesInFlight.delete(noticeKey);
-      }
-      if (failed && decision && !started.parent && !parentOnly && !sentToDiscord && !stopping()) {
-        await sendNotice(message, outcome, { failed, decision, parentOnly: true });
-      }
-    })();
-    track(work);
-    return work;
+    let sentToDiscord = false;
+    let recorded;
+    try {
+      const sent = await send(message, {
+        content,
+        nonce: started.nonce,
+        reaction: null,
+        ...(failed && decision ? { decisionFailure: true, decisionParent: started.parent === true } : {}),
+        ...(uncertain ? { uncertain: true, holdId: started.holdId } : {}),
+        ...(durable ? { canSendNotice: schedule.available } : {}),
+        allowedMentions: { parse: [], repliedUser: false },
+        // An answer's id is the click's, which is no message, so its reply goes under the question.
+        reply: { messageReference: decision?.questionMessageId ?? message.id, failIfNotExists: false }
+      });
+      const noticeMessageId = sent?.id || sent?.messageId;
+      sentToDiscord = Boolean(noticeMessageId);
+      recorded = state.recordNotSubmittedNoticeOutcome(message.id, sentToDiscord ? 'sent' : 'unknown',
+        { ...kind, ...(noticeMessageId ? { noticeMessageId } : { error: 'Discord did not return a notice message id' }) });
+    } catch (error) {
+      const read = caughtReader(error);
+      const rateLimit = durable && discordRateLimit(error, read);
+      const skipped = durable && read('noticeSkipped') === true;
+      recorded = state.recordNotSubmittedNoticeOutcome(message.id, rateLimit ? 'rate_limited' : classifyTransportReceiptError(error, read), {
+        ...kind, ...(rateLimit ? { retryAfterMs: rateLimit.retryAfterMs, globalRateLimit: read('globalRateLimit') === true } : {}),
+        ...(skipped ? { skipped, deferredUntil: read('noticeDeferredUntil') } : {}),
+        error: reasonText(error).slice(0, 200)
+      });
+      if (skipped && !recorded?.dueAt) schedule.arm(Date.now());
+    }
+    if (recorded?.dueAt) schedule.arm(recorded.dueAt);
+    return failed && decision && !started.parent && !sentToDiscord;
   }
 
   // The stored reason gives the same text as the first try, so with the same nonce a post that already landed shows once.
@@ -176,7 +228,7 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
   const waitingForRefusalRetry = messageId => queuedRetries.get(messageId)?.refusalWait === true &&
     recoveryHandoff.isPending(retryKey(messageId));
 
-  return { noteNotSubmitted, noteUncertain, resendFailureNotice, waitingForRefusalRetry };
+  return { noteNotSubmitted, noteUncertain, resendFailureNotice, waitingForRefusalRetry, schedule };
 }
 
 module.exports = { createNotSubmittedFollowUp, DELETED_DECISION_NOTICE_BATCH, FAILURE_NOTICE_PROVIDERS, FOLLOW_UP_PROVIDERS, notSubmittedNoticeText, notSubmittedRow };

@@ -1,5 +1,6 @@
 'use strict';
 
+const { spentNoticeAttemptsSql } = require('./notice-retries');
 const UNCERTAIN_NOTICE_RECEIPTS = Object.freeze({ ATTEMPT: 'uncertain-notice-attempt', OUTCOME: 'uncertain-notice-outcome' });
 const TERMINAL_NOTICE_OUTCOMES = Object.freeze(['sent', 'stale']);
 
@@ -12,14 +13,16 @@ function readUncertainNotices(state, { messageState, claimKind, messageId }) {
     FROM messages m WHERE m.state=? ${messageId === undefined ? '' : 'AND m.discord_id=?'}
   )
   SELECT h.*, r.kind AS lastKind, json_extract(r.detail, '$.outcome') AS lastOutcome,
-    (SELECT COUNT(*) FROM receipts a WHERE a.discord_id=h.messageId AND a.kind=? AND a.id>h.holdId) AS noticeAttempts,
+    (SELECT COUNT(*) FROM receipts a WHERE a.discord_id=h.messageId AND a.kind=? AND a.id>h.holdId
+      AND ${spentNoticeAttemptsSql('?')}) AS noticeAttempts,
     (SELECT json_extract(a.detail, '$.nonce') FROM receipts a WHERE a.discord_id=h.messageId AND a.kind=?
       AND a.id>h.holdId ORDER BY a.id DESC LIMIT 1) AS nonce
   FROM holds h LEFT JOIN receipts r ON r.id=(SELECT last.id FROM receipts last
-    WHERE last.discord_id=h.messageId AND last.id>h.holdId AND last.kind IN (?, ?) ORDER BY last.id DESC LIMIT 1)
+    WHERE last.discord_id=h.messageId AND last.id>h.holdId AND last.kind IN (?, ?)
+      AND COALESCE(json_extract(last.detail, '$.holdId'), h.holdId)=h.holdId ORDER BY last.id DESC LIMIT 1)
   ORDER BY h.holdId, h.messageId`)
     .all(claimKind, messageState, ...(messageId === undefined ? [] : [messageId]),
-      UNCERTAIN_NOTICE_RECEIPTS.ATTEMPT, UNCERTAIN_NOTICE_RECEIPTS.ATTEMPT,
+      UNCERTAIN_NOTICE_RECEIPTS.ATTEMPT, UNCERTAIN_NOTICE_RECEIPTS.OUTCOME, UNCERTAIN_NOTICE_RECEIPTS.ATTEMPT,
       UNCERTAIN_NOTICE_RECEIPTS.ATTEMPT, UNCERTAIN_NOTICE_RECEIPTS.OUTCOME);
   return rows.map(({ lastKind, lastOutcome, nonce, ...hold }) => ({ ...hold, lastKind, nonce, noticeOutcome: noticeOutcome(lastKind, lastOutcome) }));
 }

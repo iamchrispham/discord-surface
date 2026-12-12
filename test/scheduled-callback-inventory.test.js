@@ -265,6 +265,7 @@ const GUARDED_SITES = {
   'Discord thread delete': 'an enrollment left active is retired by the next recovery read or reply lookup that finds the thread gone',
   'courier pickup deadline': 'catches its own database call',
   'deferred handoff recovery': 'reads no database before its caught async work, and the pending handoff poll requeues',
+  'delivery notice retry': 'rearms after a failed read and keeps notice debt in the store',
   'intake boundary retry': `${HANDOFF}: the retry is scheduled again`,
   'legacy parent reconciliation': `${HANDOFF}: the queued channels stay queued until the read succeeds`,
   'live attachment gap recovery': `${HANDOFF}: the gap recovery runs again`,

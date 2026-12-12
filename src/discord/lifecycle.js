@@ -25,6 +25,7 @@ function createGatewayLifecycleHandlers({
     if (this.stopping) throw new Error('Discord gateway is stopping');
     if (this.startPromise) return this.startPromise;
     const epoch = ++this.lifecycleEpoch;
+    this.notSubmittedFollowUp.schedule.pause();
     this.ready = false;
     this.starting = true;
     this.started = false;
@@ -35,6 +36,7 @@ function createGatewayLifecycleHandlers({
       this.discordToken = token;
       await this.client.login(token);
       if (!this.isCurrentLifecycle(epoch)) throw recoveryError(CODEX_VALIDATION_KINDS.STOPPED, 'Discord startup was stopped during login');
+      this.notSubmittedFollowUp.schedule.resume();
       try {
         await this.registerApplicationCommand();
       } catch (error) {
@@ -117,6 +119,7 @@ function createGatewayLifecycleHandlers({
       this.starting = false;
       if (!this.started) this.ready = false;
       if (!this.started) this.transportReady = false;
+      if (!this.started) this.notSubmittedFollowUp.schedule.pause();
       if (!this.started) this.resolveInteractionRecovery(false);
       if (!this.started) this.discordToken = null;
     }
@@ -126,6 +129,7 @@ function createGatewayLifecycleHandlers({
     this.lifecycleEpoch += 1;
     this.connectionEpoch += 1;
     this.stopping = true;
+    this.notSubmittedFollowUp.schedule.pause();
     this.started = false;
     this.transportReady = false;
     this.resolveInteractionRecovery(false);

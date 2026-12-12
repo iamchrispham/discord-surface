@@ -965,9 +965,9 @@ can resume while held bindings retain their custody. Neither policy declares an 
 ready. Selected-channel recovery keeps its original scope, concurrent follow-ups share the
 caller's deadline, and stop invalidates unfinished recovery. Uncertain native submissions and
 uncertain Discord sends are never automatically replayed. The Gateway tries to post a notice as
-soon as it records an uncertain native delivery. It reuses the same nonce on eligible recovery passes
-until Discord accepts the notice, the binding changes, or five tries are spent. An interruption after
-reserving a try counts toward that limit. A later hold on the same message gets a fresh budget.
+soon as it records an uncertain native delivery. The notice uses the failure reply schedule below.
+It keeps the same nonce until Discord accepts it, the binding changes, the hold ends, or five tries are
+spent. A later hold on the same message gets a fresh budget and nonce.
 `status` and `status --message-id` show the message, session, attempt count, and current notice
 outcome even after the receipts leave the normal history window. `unknown` means a try has no
 confirmed outcome. After all tries are spent, `status` still shows the hold and notice outcome.
@@ -1072,13 +1072,22 @@ binding is not ready waits for the next recovery pass, and an uncertain one is n
 A refusal ends the message `dispatch_failed` and gets its own reply, `This message was not
 delivered: <error>. It will not be tried again. Send it again to retry.`, even after a reply that
 announced a retry. The session's later messages are then delivered, in a running Gateway and in a
-recovery pass. If that reply is not recorded as sent (a failed or interrupted post, or a stop or
-crash before it), every recovery pass that covers its channel posts it again with the same text
-and nonce, up to five tries in all, and never dispatches the message again. Those passes run at
-start and on reconnect, and also when a binding turns ready, on live thread activity, and on the
-Gateway's other recovery triggers, so passes close together during one outage can spend all five
-tries within minutes. Spacing the tries is issue #571. After the fifth try the message stays
-`dispatch_failed`, and `status` shows each try's `dispatch-failed-notice-outcome` receipt. A refusal that arrives while the Gateway stops does not end the message: it stays
+recovery pass. The failure reply, uncertain delivery notice, and deleted-thread parent notice each
+get up to five tries with the same text and nonce. The first try is immediate. The next tries wait
+at least one minute, ten minutes, one hour, and 24 hours after the preceding try starts. The Gateway
+stores the deadline. Recovery at start, reconnect, binding readiness, or live thread activity can
+send a due notice. While connected and idle, one timer wakes at the earliest deadline. An early
+wake spends nothing. The timer pauses on disconnect and stops with the Gateway. Start and reconnect
+read the deadlines again. A notice written by an older release without a deadline is due immediately.
+
+If Discord rate-limits a notice, the Gateway waits at least as long as Discord requested before
+posting to that destination again, or to any destination if Discord reports a global rate limit.
+The rate-limited request spends no try. A process interruption
+after reserving a try can spend it if the Gateway cannot tell whether it posted. A reply may arrive
+roughly 25 hours after the first failed try, or appear twice if the first response was lost and
+Discord's nonce window has expired. After the fifth unsuccessful try, the message stays in its
+recorded state and no more notices are sent. `status` shows the hold or the failed message's
+`dispatch-failed-notice-outcome` receipts. A refusal that arrives while the Gateway stops does not end the message: it stays
 `accepted`, and the next start tries it again. Any other attempt that is not
 submitted, such as one ended by an oversized line from the app server, gets the reply `A delivery
 attempt for this message did not go through: <error>. It will be tried again when the Gateway

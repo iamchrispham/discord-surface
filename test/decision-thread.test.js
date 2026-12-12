@@ -361,6 +361,7 @@ test('Discord Unknown Channel on a failed answer redirects its notice to the ori
 });
 
 test('Unknown Channel on the fifth thread post leaves the parent a fresh notice budget', { timeout: 30000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
   const f = fixture(t);
   const presentation = await present(f, { threadId: THREAD });
   const id = 'deleted-on-fifth-post';
@@ -389,15 +390,40 @@ test('Unknown Channel on the fifth thread post leaves the parent a fresh notice 
   f.state.markThreadBoundary(THREAD, 'ready');
   assert.equal(f.state.claimDispatch(id).claimed, true);
   f.state.markDispatchFailed(id, new Error('session refused the answer'));
-  for (let pass = 0; pass < 6; pass++) {
-    await reconcile(g, [THREAD]);
+  await reconcile(g, [THREAD]);
+  await Promise.all([...g.gateway.inFlight]);
+  for (const wait of [60_000, 600_000, 3_600_000, 86_400_000]) {
+    t.mock.timers.tick(wait);
     await Promise.all([...g.gateway.inFlight]);
   }
+  await Promise.all([...g.gateway.inFlight]);
   assert.equal(threadPosts, 5);
   assert.deepEqual(g.notices.map(({ channelId, message_reference }) => [channelId, message_reference]), [['channel', undefined]]);
   assert.equal(new Set(threadNonces).size, 1);
   assert.notEqual(g.notices[0].nonce, threadNonces[0]);
   assert.equal(f.state.getThreadEnrollment(THREAD).active, false);
+});
+
+test('rapid recovery wakes preserve deleted-thread parent notice tries', { timeout: 30000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const f = fixture(t);
+  const g = gateway(f);
+  f.state.markThreadBoundary(THREAD, 'pending');
+  await heldClick(f, g, await present(f, { threadId: THREAD }), 'paced-parent');
+  g.gateway.client.rest = {};
+  g.gateway.discordToken = 'fixture-token';
+  let attempts = 0;
+  const original = globalThis.fetch;
+  globalThis.fetch = async () => { attempts += 1; return { ok: false, status: 403 }; };
+  t.after(() => { globalThis.fetch = original; });
+  g.gateway.retireDeletedThread(THREAD);
+  await Promise.all([...g.gateway.inFlight]);
+  for (let pass = 0; pass < 5; pass++) {
+    await reconcile(g, [THREAD]);
+    await Promise.all([...g.gateway.inFlight]);
+  }
+  assert.equal(attempts, 1);
+  assert.deepEqual(f.state.listOwedFailureNoticeIds(), ['paced-parent']);
 });
 
 test('deleting a thread caps parent posts and leaves the remaining notice for recovery', { timeout: 30000 }, async t => {

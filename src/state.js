@@ -1163,6 +1163,8 @@ class SurfaceState {
 
   listOwedUncertainNotices() { return transportReceiptHandlers.listOwedUncertainNotices.apply(this, arguments); }
 
+  closeSettledNoticeRetries() { return transportReceiptHandlers.closeSettledNoticeRetries.apply(this, arguments); }
+
   listUncertainHolds(messageId) { return transportReceiptHandlers.listUncertainHolds.apply(this, arguments); }
 
   listEndedFailureNotices() { return transportReceiptHandlers.listEndedFailureNotices.apply(this, arguments); }
