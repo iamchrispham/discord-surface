@@ -560,6 +560,51 @@ test('#659 A1 archived tickets with a member stay archived', async t => {
   assert.deepEqual(f.memberAdds, []);
 });
 
+for (const [description, code, archived] of [
+  ['an archived thread gets a code-less 404', undefined, true],
+  ['an archived thread gets Unknown User', 10013, true],
+  ['an active thread gets a code-less 404', undefined, false]
+]) {
+  test(`#659 round 3 F1 ${description} on the first membership read`, async t => {
+    const { f, args, thread } = await archivedFixture(t);
+    thread.archived = archived;
+    const message = code === 10013 ? 'Unknown User' : 'Not Found';
+    const error = Object.assign(new Error(message), { status: 404 });
+    if (code !== undefined) error.code = code;
+    f.memberApi.fetch = async () => { throw error; };
+
+    const opened = await threadOpen(args, f.deps);
+    assert.deepEqual(f.archives, []);
+    assert.deepEqual(f.memberAdds, []);
+    assert.equal(thread.archived, archived);
+    assert.equal(f.memberChecks.length, 1);
+    assert.deepEqual(opened.operatorMembership, {
+      status: OPERATOR_MEMBERSHIP.NOT_ADDED,
+      reopen: 'not-attempted',
+      reason: `Discord returned ${message}, so the command could not check operator membership. Open the ticket again to check.`
+    });
+  });
+}
+
+test('#659 round 3 F1 a code-less 404 after reopen sends no add', async t => {
+  const { f, args, thread } = await archivedFixture(t);
+  const fetch = f.memberApi.fetch;
+  f.memberApi.fetch = async (...args) => {
+    if (f.memberChecks.length === 2) throw Object.assign(new Error('Not Found'), { status: 404 });
+    return fetch(...args);
+  };
+
+  const opened = await threadOpen(args, f.deps);
+  assert.deepEqual(f.memberAdds, []);
+  assert.equal(thread.archived, false);
+  assert.equal(f.memberChecks.length, 2);
+  assert.deepEqual(opened.operatorMembership, {
+    status: OPERATOR_MEMBERSHIP.NOT_ADDED,
+    reopen: 'confirmed',
+    reason: 'Discord returned Not Found, so the command could not check operator membership. Open the ticket again to check.'
+  });
+});
+
 test('#659 F1 an archived lookup refusal and an add refusal after reopen print different outcomes', async t => {
   const { f, args, thread } = await archivedFixture(t);
   const printed = [];
@@ -720,11 +765,64 @@ test('#659 F4 rebinding during an accepted reopen prevents even the second membe
     return thread;
   };
 
-  await assert.rejects(threadOpen(args, f.deps), /binding changed/);
+  await assert.rejects(threadOpen(args, f.deps), error => {
+    const bindingChanged = 'The binding changed while the command waited on Discord';
+    assert.equal(error.message, `${bindingChanged}. The thread was reopened.`);
+    assert.equal(error.cause?.message, bindingChanged);
+    return true;
+  });
   assert.equal(thread.archived, false);
   assert.equal(f.memberChecks.length, 1);
   assert.deepEqual(f.memberAdds, []);
 });
+
+for (const [stage, expected, added] of [
+  ['after reopen', 'Ticket thread open stopped. No add request was sent. The thread was reopened.', false],
+  ['during reopen', 'Ticket thread open stopped. No add request was sent. The thread may have been reopened.', false],
+  ['during add', 'Discord recovery was stopped. The add request was sent, and the operator may or may not be a member. The thread was reopened.', true]
+]) {
+  test(`#659 round 3 F2 stop ${stage} reports the request outcomes`, async t => {
+    const { f, args, thread } = await archivedFixture(t);
+    const previous = new Set(process.listeners('SIGINT'));
+    const stop = () => {
+      const handler = process.listeners('SIGINT').find(listener => !previous.has(listener));
+      assert.ok(handler);
+      handler();
+    };
+    if (stage === 'during reopen') {
+      const setArchived = thread.setArchived;
+      thread.setArchived = async (...args) => {
+        const reopened = await setArchived(...args);
+        stop();
+        return reopened;
+      };
+    }
+    if (stage === 'after reopen') {
+      const fetch = f.memberApi.fetch;
+      f.memberApi.fetch = (...args) => {
+        if (f.memberChecks.length === 2) stop();
+        return fetch(...args);
+      };
+    }
+    if (stage === 'during add') {
+      const add = f.memberApi.add;
+      f.memberApi.add = async (...args) => {
+        const member = await add(...args);
+        stop();
+        return member;
+      };
+    }
+
+    await assert.rejects(threadOpen(args, f.deps), error => {
+      assert.equal(error.message, expected);
+      assert.equal(error.cause?.message, 'Discord recovery was stopped');
+      return true;
+    });
+    assert.equal(thread.archived, false);
+    assert.equal(f.memberAdds.length, Number(added));
+    assert.equal(f.memberChecks.length, stage === 'during reopen' ? 1 : 2);
+  });
+}
 
 test('#659 F4 a reopen response still showing archived prevents a membership read or add', async t => {
   const { f, args, thread } = await archivedFixture(t);

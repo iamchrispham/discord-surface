@@ -1,6 +1,7 @@
 const { waitForRecoveryOperation } = require('../discord');
-const { caughtMessage, caughtReader, isDeletedChannelError } = require('../discord/recovery-fetch');
+const { caughtMessage, caughtReader } = require('../discord/recovery-fetch');
 
+const DISCORD_UNKNOWN_MEMBER = 10007;
 const OPERATOR_MEMBERSHIP = Object.freeze({ ADDED: 'added', ALREADY_MEMBER: 'already-member', NOT_ADDED: 'not-added' });
 const REOPEN = Object.freeze({ NOT_ATTEMPTED: 'not-attempted', CONFIRMED: 'confirmed', UNKNOWN: 'unknown' });
 const REQUEST = Object.freeze({ MEMBER: 'member-read', THREAD: 'thread-read', REOPEN: 'reopen', ADD: 'add' });
@@ -17,7 +18,7 @@ async function isOperatorMember(thread, operatorId) {
     return true;
   } catch (error) {
     const read = caughtReader(error);
-    if (read('status') !== 404 || isDeletedChannelError(error, read)) throw error;
+    if (read('status') !== 404 || read('code') !== DISCORD_UNKNOWN_MEMBER) throw error;
     return false;
   }
 }
@@ -73,17 +74,32 @@ async function addTicketThreadOperator(client, thread, operatorId, { PermissionF
       return result(OPERATOR_MEMBERSHIP.ADDED);
     }, signal, deadline);
   } catch (error) {
+    let reopenDetail = '';
+    if (reopen === REOPEN.CONFIRMED) reopenDetail = ' The thread was reopened.';
+    if (reopen === REOPEN.UNKNOWN) reopenDetail = ' The thread may have been reopened.';
+
     if (signal.aborted) {
-      if (request === REQUEST.ADD) throw error;
-      if (reopen === REOPEN.NOT_ATTEMPTED) throw new Error('Ticket thread open stopped. No reopen or add request was sent.', { cause: error });
-      throw new Error('Ticket thread open stopped. No add request was sent.', { cause: error });
+      if (request === REQUEST.ADD) {
+        throw new Error(`${caughtMessage(error)}. The add request was sent, and ${REQUEST_OUTCOME[REQUEST.ADD]}.${reopenDetail}`,
+          { cause: error });
+      }
+      const unsent = reopen === REOPEN.NOT_ATTEMPTED ? 'reopen or add' : 'add';
+      throw new Error(`Ticket thread open stopped. No ${unsent} request was sent.${reopenDetail}`, { cause: error });
     }
-    assertBound();
+    try {
+      assertBound();
+    } catch (bindingError) {
+      if (reopen === REOPEN.NOT_ATTEMPTED) throw bindingError;
+      throw new Error(`${caughtMessage(bindingError)}.${reopenDetail}`, { cause: bindingError });
+    }
     if (localDeadline) return notAdded(localDeadline);
     const read = caughtReader(error);
     const status = read('status');
     const message = caughtMessage(error, read);
     if (request === undefined) return notAdded(`${message}. No membership request was sent.`);
+    if (request === REQUEST.MEMBER && status === 404) {
+      return notAdded(`Discord returned ${message}, so ${REQUEST_OUTCOME[request]}. Open the ticket again to check.`);
+    }
     if (typeof status === 'number' && !(status >= 500 && status < 600)) return notAdded(message);
     const detail = typeof status === 'number' ? 'Discord returned a server error' : 'No answer from Discord';
     return notAdded(`${detail} (${message}), so ${REQUEST_OUTCOME[request]}. Open the ticket again to check.`);
