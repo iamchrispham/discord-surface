@@ -9,11 +9,11 @@ const {
   fixture,
   submitted
 } = require('./native-reply-file-fixture');
-const { spawnSync } = require('node:child_process');
 const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
 const { InMemoryTransport } = require('@modelcontextprotocol/sdk/inMemory.js');
 const { createDefaultMcp } = require('../src/claude-channel');
 const { withFifoSwap } = require('./direct-post-fixture');
+const { withResizedFileSwap, repeatResizedInWorker } = require('./helpers/resized-file-swap.cjs');
 
 const MiB = 1024 * 1024;
 
@@ -159,40 +159,6 @@ test('a repeated reply call whose file became a FIFO checks it without waiting f
   assert.equal(repeated.content[0].text, 'Already recorded.');
 });
 
-// The writer the swap starts: it copies the target, extends the copy sparsely to the given size, renames it over the target and exits.
-const GROWN_FILE_WRITER = "const fs = require('node:fs'); setTimeout(() => process.exit(3), 9000).unref(); " +
-  "const [target, size] = process.argv.slice(1); fs.copyFileSync(target, target + '.next'); " +
-  "fs.truncateSync(target + '.next', Number(size)); fs.renameSync(target + '.next', target);";
-
-// Swaps file for a grown copy just before its next open, after every check on the path, and counts each byte read from that open once.
-function withGrownFileSwap(file, size) {
-  const swap = { fd: null, bytesRead: 0 };
-  const { openSync, readSync, readFileSync } = fs;
-  let inReadFile = false;
-  fs.openSync = function swapping(target, ...rest) {
-    if (swap.fd !== null || path.resolve(String(target)) !== file) return openSync.call(this, target, ...rest);
-    const writer = spawnSync(process.execPath, ['-e', GROWN_FILE_WRITER, file, String(size)], { encoding: 'utf8', timeout: 10000 });
-    assert.equal(writer.status, 0, writer.stderr || writer.error?.message);
-    swap.fd = openSync.call(this, target, ...rest);
-    return swap.fd;
-  };
-  fs.readSync = function counting(fd, ...rest) {
-    const count = readSync.call(this, fd, ...rest);
-    if (fd === swap.fd && !inReadFile) swap.bytesRead += count;
-    return count;
-  };
-  // readFileSync reads through fs.readSync, so its own reads are counted here and not again there.
-  fs.readFileSync = function counting(target, ...rest) {
-    inReadFile = true;
-    let value;
-    try { value = readFileSync.call(this, target, ...rest); } finally { inReadFile = false; }
-    if (target === swap.fd) swap.bytesRead += value.length;
-    return value;
-  };
-  swap.restore = () => Object.assign(fs, { openSync, readSync, readFileSync });
-  return swap;
-}
-
 // Records a file reply, then repeats it while the file grows to grownSize after its check, keeping its first bytes.
 async function repeatWithGrownFile(t, id, makeFile, grownSize) {
   const f = fixture(t, 'claude');
@@ -202,7 +168,7 @@ async function repeatWithGrownFile(t, id, makeFile, grownSize) {
   const checked = fs.statSync(file).size;
   assert.equal((await reply(client, id, 'One file.', [file])).content[0].text, 'Recorded.');
   const preparation = f.state.nativeReplyFilePreparation(id);
-  const swap = withGrownFileSwap(file, grownSize);
+  const swap = withResizedFileSwap(file, grownSize);
   try {
     await assert.rejects(reply(client, id, 'One file.', [file]), /identity conflicts/);
   } finally {
@@ -233,6 +199,27 @@ test('a repeated reply call whose file at exactly the 20 MiB limit grew after it
 
 test('a repeated reply call whose file at the 20 MiB limit grew by one byte after its check reads no more than the limit and still conflicts', async t => {
   await repeatWithGrownFile(t, '621013', limitFile, 20 * MiB + 1);
+});
+
+// Covers worker start, the writer process and the read, which itself takes tens of milliseconds.
+const SHRUNK_REPEAT_BOUND_MS = 15000;
+
+test('a repeated reply call whose file shrank after its check stops at the end of the file and still conflicts', async t => {
+  const f = fixture(t, 'claude');
+  const id = '621014';
+  submitted(f, id);
+  const client = await connect(t, f);
+  const [file] = writeFiles(f.dir, ['answer.md']);
+  assert.equal((await reply(client, id, 'One file.', [file])).content[0].text, 'Recorded.');
+  const preparation = f.state.nativeReplyFilePreparation(id);
+  const shrunk = fs.statSync(file).size / 2;
+  const repeat = await repeatResizedInWorker(SHRUNK_REPEAT_BOUND_MS, {
+    dbPath: path.join(f.dir, 'surface.sqlite'), nativeId: f.nativeId, messageId: id, text: 'One file.', file, size: shrunk
+  });
+  assert.ok(repeat.opened, 'the repeated call never opened the file');
+  assert.match(String(repeat.error), /identity conflicts/);
+  assert.ok(repeat.bytesRead <= shrunk, `the repeated call read ${repeat.bytesRead} bytes of a file shrunk to ${shrunk}`);
+  assert.deepEqual(f.state.nativeReplyFilePreparation(id), preparation);
 });
 
 test('a reply call with files after a sent text-only reply is refused instead of dropping the files', async t => {

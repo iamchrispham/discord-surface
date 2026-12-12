@@ -300,7 +300,8 @@ const PATH_FLAG_READS = {
       ['test/reply-files.test.js', 'a reply file swapped for a FIFO after its check is refused at open without waiting for a writer'],
       ['test/reply-files.test.js', 'a repeated reply call whose file grew after its check reads no more than the checked size and still conflicts'],
       ['test/reply-files.test.js', 'a repeated reply call whose file at exactly the 20 MiB limit grew after its check reads no more than the limit and still conflicts'],
-      ['test/reply-files.test.js', 'a repeated reply call whose file at the 20 MiB limit grew by one byte after its check reads no more than the limit and still conflicts']
+      ['test/reply-files.test.js', 'a repeated reply call whose file at the 20 MiB limit grew by one byte after its check reads no more than the limit and still conflicts'],
+      ['test/reply-files.test.js', 'a repeated reply call whose file shrank after its check stops at the end of the file and still conflicts']
     ]
   },
   db: {
