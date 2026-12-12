@@ -271,7 +271,7 @@ export async function dispatchAndObserve(
     });
   }
   if (outcome.status === DISPATCH_STATUSES.UNCERTAIN) return markUncertain(error);
-  const stored = logRefused(untilStored(() => state.markSubmitted(message.id, cursor || null, marker), options));
+  const stored = logRefused(untilStored(() => state.markSubmitted(message.id, cursor || null, marker, outcome.listenerInstanceId), options));
   const submitted = stored instanceof Promise ? await stored : stored;
   reportOutcome({ status: DISPATCH_STATUSES.SUBMITTED, message: submitted });
   try { options.onSubmitted?.(submitted, outcome.listenerInstanceId); } catch {}

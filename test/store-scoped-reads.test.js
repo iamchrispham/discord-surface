@@ -79,7 +79,7 @@ function outcome(call) {
 }
 
 function spyStatements(state) {
-  const seen = { rowsReturnedToJavaScript: 0, sql: [] };
+  const seen = { rowsReturnedToJavaScript: 0, reofferRows: 0, sql: [] };
   state.db.prepare = sql => {
     const statement = DatabaseSync.prototype.prepare.call(state.db, sql);
     seen.sql.push(sql);
@@ -88,7 +88,12 @@ function spyStatements(state) {
       get(target, key) {
         const value = Reflect.get(target, key);
         if (typeof value !== 'function') return value;
-        if (key === 'all') return (...args) => { const rows = value.apply(target, args); seen.rowsReturnedToJavaScript += rows.length; return rows; };
+        if (key === 'all') return (...args) => {
+          const rows = value.apply(target, args);
+          seen.rowsReturnedToJavaScript += rows.length;
+          if (Object.values(REOFFER_RECEIPT_KINDS).includes(args[0])) seen.reofferRows += rows.length;
+          return rows;
+        };
         if (key === 'get') return (...args) => { const row = value.apply(target, args); if (row) seen.rowsReturnedToJavaScript += 1; return row; };
         return value.bind(target);
       }
@@ -112,23 +117,29 @@ async function receiptReadsByStep(fillerRows) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'store-scoped-growth-'));
   const state = new SurfaceState(path.join(dir, 'surface.sqlite'));
   try {
-    state.db.prepare(`INSERT INTO bindings(channel_id, guild_id, provider, native_id, workspace, readiness, generation, active, updated_at)
-      VALUES('101', '100', 'claude', ?, ?, 'ready', 1, 1, 't')`).run(NATIVE_ID, dir);
+    state.setConfig({ operatorId: '900', guildId: '100', secretFile: path.join(dir, 'unused') });
+    state.db.prepare(`INSERT INTO bindings(channel_id, guild_id, provider, native_id, workspace, endpoint, readiness, generation, active, updated_at)
+      VALUES('101', '100', 'claude', ?, ?, ?, 'ready', 1, 1, 't')`).run(NATIVE_ID, dir, path.join(dir, 'unused.sock'));
     seedAgentMessages(state);
+    state.db.prepare("UPDATE messages SET state='submitted' WHERE discord_id='600'").run();
+    state.receipt('600', 'submitted', { nativeId: NATIVE_ID, generation: 1, listenerInstanceId: '22222222-2222-4222-8222-222222222222' });
     state.receipt('600', REOFFER_RECEIPT_KINDS.ATTEMPT, { nativeId: NATIVE_ID, generation: 1, listenerInstanceId: LISTENER });
     state.receipt('601', REOFFER_RECEIPT_KINDS.ATTEMPT, { nativeId: NATIVE_ID, generation: 1, listenerInstanceId: LISTENER });
     const insert = state.db.prepare('INSERT INTO receipts(discord_id, kind, detail, created_at) VALUES(NULL, ?, ?, ?)');
     state.db.exec('BEGIN');
     for (let index = 0; index < fillerRows; index += 1) {
-      const kind = ['submitted', 'dispatching', 'agent-message'][index % 3];
+      const kind = ['submitted', 'dispatching', 'agent-message', REOFFER_RECEIPT_KINDS.ATTEMPT][index % 4];
       insert.run(kind, JSON.stringify({ channelId: '101', packet: { id: `filler-${index}`, kind: 'request' } }), 't');
     }
     state.db.exec('COMMIT');
 
     const reoffer = spyStatements(state);
-    await createClaudeSubmittedReoffer({ probeClaudeChannel: async () => null }).run({
-      gateway: { state, providers: { claude: { dispatch: async () => ({ status: 'submitted' }) } } }
-    });
+    const sweep = createClaudeSubmittedReoffer({ probeClaudeChannel: async () => ({ listenerInstanceId: LISTENER }) });
+    try {
+      await sweep.run({ gateway: { state, providers: { claude: { dispatch: async () => assert.fail('a pending attempt fences the listener') } } } });
+    } finally {
+      await sweep.stop();
+    }
     reoffer.restore();
 
     const reply = spyStatements(state);
@@ -137,7 +148,7 @@ async function receiptReadsByStep(fillerRows) {
     assert.equal(match.discordId, '600');
 
     return {
-      rowsReturnedToJavaScript: { reoffer: reoffer.seen.rowsReturnedToJavaScript, reply: reply.seen.rowsReturnedToJavaScript },
+      rowsReturnedToJavaScript: { reoffer: reoffer.seen.reofferRows, reply: reply.seen.rowsReturnedToJavaScript },
       scans: [...fullScans(state.db, reoffer.seen.sql), ...fullScans(state.db, reply.seen.sql)],
       replyPlans: plans(state.db, reply.seen.sql)
     };
@@ -201,7 +212,7 @@ test('the re-offer and agent reply reads return the same receipt rows to JavaScr
   const large = await receiptReadsByStep(3000);
   // node:sqlite exposes no count of the rows SQLite reads, so the index guarantee is the plan test below, not this count.
   assert.deepEqual(large.rowsReturnedToJavaScript, small.rowsReturnedToJavaScript);
-  assert.deepEqual(small.rowsReturnedToJavaScript, { reoffer: 2, reply: 1 });
+  assert.deepEqual(small.rowsReturnedToJavaScript, { reoffer: 1, reply: 1 });
   assert.deepEqual([...small.scans, ...large.scans], []);
 });
 

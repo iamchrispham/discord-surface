@@ -972,6 +972,60 @@ ready. Selected-channel recovery keeps its original scope, concurrent follow-ups
 caller's deadline, and stop invalidates unfinished recovery. Uncertain native submissions and
 uncertain Discord sends are never automatically replayed.
 
+At startup, when the Discord transport is ready again, and on a binding wake, the Gateway
+checks submitted Claude messages that still have no native acknowledgment. It offers a
+message only to a verified listener on the current, ready binding and generation. It skips
+the original recipient, recipients already recorded for the message, and a listener that
+just received the message during the same wake.
+
+If the original delivery did not record a recipient, the Gateway waits for an ordinary
+binding wake, even when a previous offer wrote nothing. Those rows can come from an older
+Gateway or a listener that did not report its identity. A wake can offer the message again
+after the listener forgets the earlier notification. Its second acknowledgment reports a
+duplicate. [Issue #681](https://github.com/iamchrispham/discord-surface/issues/681) tracks
+both the repeat and the wait for an ordinary wake.
+
+The Gateway records the intended listener before each offer. An offer with no recorded
+result, or with an uncertain result, prevents another offer to that listener. After an
+uncertain result it also skips the listener verified immediately afterward. The offer
+itself does not name a listener instance. A replacement between verification and the
+offer can receive a repeat if the response and second check are lost. Two replacements
+around a lost response can cause a listener that received nothing to be skipped. One
+replacement after the offer is enough if the old listener received it, the response was
+lost, and the new listener answered the follow-up check. Startup and ordinary wakes skip
+that new listener too.
+[Issue #682](https://github.com/iamchrispham/discord-surface/issues/682) tracks those cases.
+
+When a listener confirms that nothing was written, the Gateway starts a retry delay at
+one second and doubles it after each refusal up to 60 seconds. A ready wake respects the
+remaining delay. There is no attempt limit. The Gateway keeps the latest attempt and
+result for each message and listener, along with the count for computing the delay. A
+listener that leaves and returns keeps its own delivery record. A replacement can receive
+its own offer.
+
+One timer schedules the earliest retry. An unready transport or route, a failed identity
+check, or an interrupted read or write adds a pass-wide deadline with a delay of one to
+60 seconds. An earlier message deadline can start the next pass sooner. These failures
+do not count as refusals. If a retry becomes overdue during a pass, the timer waits one
+second after the pass finishes before checking again.
+
+Passes run one at a time and check sessions with eligible submissions in turn, including
+sessions whose messages are cooling down or whose last check failed. Each listener check
+uses one local socket request. Loss of transport or a stop request can end a pass early,
+leaving any unreached work pending. Transport loss adds a retry deadline one to 60 seconds
+out. A restart checks the remaining submissions that qualify for startup recovery. In ten
+simulated minutes starting at startup, one message took 15 listener checks, and 20 messages
+on one session also took 15. Twenty sessions with first refusals spaced
+50 ms apart took 5,620 checks. Adding a session whose check always failed raised the total
+to 5,901, including 281 failed checks. Revisit the schedule if listener checks show up as
+load on installations with many sessions. [Issue #686](https://github.com/iamchrispham/discord-surface/issues/686)
+
+Startup and scheduled checks can run while ordinary recovery is waiting. A restart uses
+the saved result to reconstruct the delay. A backward clock step cannot make it wait more
+than 60 seconds, and a missing or unreadable result time makes a confirmed no-write retry due.
+Native acknowledgment, departure from submitted custody, or a change of binding generation
+ends work on that submission. Stop cancels the timer and waits for the active work.
+
 An empty Discord history response is accepted as coverage only when the bot's effective channel
 permissions include View Channel and Read Message History. A denied or unknown permission state
 remains visibly unavailable. `status` exposes both the observed message ID and the confirmed

@@ -1178,7 +1178,9 @@ class SurfaceState {
 
   claimDispatch(messageId) { return messageDispatchHandlers.claimDispatch.apply(this, arguments); }
 
-  markSubmitted(messageId, cursor = null, marker = null) { return messageDispatchHandlers.markSubmitted.apply(this, arguments); }
+  markSubmitted(messageId, cursor = null, marker = null, listenerInstanceId) { return messageDispatchHandlers.markSubmitted.apply(this, arguments); }
+
+  submittedListenerInstanceId(message) { return messageDispatchHandlers.submittedListenerInstanceId.apply(this, arguments); }
 
   setObserverCursor(messageId, cursor, marker = null) { return messageDispatchHandlers.setObserverCursor.apply(this, arguments); }
 
@@ -1511,8 +1513,12 @@ class SurfaceState {
     return rowsListingOutOfRange(this.db, 'SELECT * FROM receipts ORDER BY id', [], unreadable, OUT_OF_RANGE_ROWS.RECEIPT);
   }
 
-  listReceiptsOfKind(kind, unreadable) {
-    return rowsListingOutOfRange(this.db, 'SELECT * FROM receipts WHERE kind=? ORDER BY id', [kind], unreadable, OUT_OF_RANGE_ROWS.RECEIPT);
+  listReceiptsOfKind(kind, unreadable, messageId) {
+    const sql = messageId === undefined
+      ? 'SELECT * FROM receipts WHERE kind=? ORDER BY id'
+      : 'SELECT * FROM receipts WHERE kind=? AND discord_id=? ORDER BY id';
+    const params = messageId === undefined ? [kind] : [kind, messageId];
+    return rowsListingOutOfRange(this.db, sql, params, unreadable, OUT_OF_RANGE_ROWS.RECEIPT);
   }
 
   agentMessageReceiptsFor(id) {
