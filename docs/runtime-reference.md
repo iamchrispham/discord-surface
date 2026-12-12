@@ -1010,9 +1010,12 @@ The executable selects its default model unless you set `DISCORD_SURFACE_LIAISON
 your account can use. Unset the variable to return to the executable's default. Blank values and
 values that start with a dash are rejected.
 
-When the provider refuses the model for your account, the result has `draft: null` and reason
-`model-unavailable`. The `error` field names the requested model or identifies the executable's
-default, explains that your account cannot use it, and tells you which variable to set.
+The preview recognizes account refusals from the command's exact wording in a `turn.failed` event
+within the first 16 KiB of standard output. After a failed command exits, the preview can wait up to
+one second for the rest of that event, within the draft deadline. A recognized refusal returns
+`draft: null` with reason `model-unavailable`. The `error` field names the refused model whether
+you configured it or the executable selected it, and tells you how to choose a model your
+account can use. Unrecognized refusals return `provider-failed`.
 
 During login and reconnect, messages are durably held while a persisted Discord watermark is
 backfilled. Adoption starts at the newest observed message, so pre-adoption history is not

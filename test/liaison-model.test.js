@@ -100,11 +100,30 @@ test('liaison reports the captured account refusal for the requested model', t =
   assert.match(result.error, /Set DISCORD_SURFACE_LIAISON_MODEL/);
 });
 
-test('liaison identifies a refused default without exposing the provider output', t => {
+test('liaison identifies a refused default without exposing unrelated provider output', t => {
   const result = previewWithProvider(t, { output: `${REFUSAL_EVENT}\n` });
   assert.equal(result.reason, 'model-unavailable');
-  assert.match(result.error, /Your account cannot use the command's default model/);
-  assert.ok(!result.error.includes(REFUSED_MODEL));
+  assert.equal(result.error, `Your account cannot use the command's default model ${JSON.stringify(REFUSED_MODEL)}. Set ${SETTING} to a model your account can use.`);
+});
+
+function defaultRefusal(model) {
+  const message = REFUSAL.replace(REFUSED_MODEL, () => model);
+  return `${JSON.stringify({ type: 'turn.failed', error: { message } })}\n`;
+}
+
+test('liaison quotes refused default model names from the provider', t => {
+  const model = 'quoted "default"\\name\t';
+  const other = JSON.stringify({ type: 'error', message: 'unrelated provider details' });
+  const result = previewWithProvider(t, { output: `${other}\n${defaultRefusal(model)}` });
+  assert.equal(result.reason, 'model-unavailable');
+  assert.equal(result.error, `Your account cannot use the command's default model ${JSON.stringify(model)}. Set ${SETTING} to a model your account can use.`);
+});
+
+test('liaison keeps oversized and malformed default refusal names generic', t => {
+  for (const model of ['x'.repeat(257), '', "embedded'quote", 'embedded\nnewline']) {
+    const result = previewWithProvider(t, { output: defaultRefusal(model) });
+    assert.deepEqual(outcome(result), UNRELATED_FAILURE);
+  }
 });
 
 test('liaison keeps an unrelated failure generic even with incidental refusal text', t => {
@@ -149,6 +168,113 @@ function previewWithStream(t, child, options = {}) {
     buildCommand: () => ({ command: 'fixture', args: [], model: REFUSED_MODEL }), ...options
   });
 }
+
+function previewWithHeldOutput(t, options = {}) {
+  const child = new FixtureChild();
+  const initialEvents = child.stdout.eventNames();
+  const initialResources = process.getActiveResourcesInfo().sort();
+  const grace = 100;
+  const timers = new Map();
+  const started = [];
+  t.mock.method(globalThis, 'setTimeout', (callback, ms) => {
+    const timer = Symbol();
+    timers.set(timer, { callback, ms });
+    started.push(ms);
+    return timer;
+  });
+  t.mock.method(globalThis, 'clearTimeout', timer => timers.delete(timer));
+  t.after(() => child.stdout.destroy());
+  let result;
+  const preview = previewWithStream(t, child, { outputGraceMs: grace, ...options });
+  preview.then(value => { result = value; });
+  return {
+    child, grace, started,
+    get result() { return result; },
+    expire(ms) {
+      const entry = [...timers].find(([, timer]) => timer.ms === ms);
+      assert.ok(entry, `no pending ${ms} ms timer`);
+      const [id, timer] = entry;
+      timers.delete(id);
+      timer.callback();
+    },
+    assertReleased() {
+      assert.equal(timers.size, 0);
+      assert.equal(child.stdout.destroyed, true);
+      assert.deepEqual(child.stdout.eventNames(), initialEvents);
+      assert.deepEqual(process.getActiveResourcesInfo().sort(), initialResources);
+    }
+  };
+}
+
+test('liaison returns a complete refusal on exit while stdout is held open', async t => {
+  const held = previewWithHeldOutput(t);
+  held.child.stdout.write(`${REFUSAL_EVENT}\n`);
+  held.child.exit(1);
+  await nextTurn();
+  assert.equal(held.result?.reason, 'model-unavailable');
+  assert.deepEqual(held.started, [CHILD_KILL_MS]);
+  held.assertReleased();
+});
+
+test('liaison returns a generic failure on grace expiry while stdout is held open', async t => {
+  const held = previewWithHeldOutput(t);
+  assert.deepEqual(held.started, [CHILD_KILL_MS]);
+  held.child.exit(1);
+  await nextTurn();
+  assert.equal(held.result, undefined);
+  held.expire(held.grace);
+  await nextTurn();
+  assert.deepEqual(held.result && outcome(held.result), UNRELATED_FAILURE);
+  held.assertReleased();
+});
+
+test('liaison returns a refusal completed during grace while stdout is held open', async t => {
+  const held = previewWithHeldOutput(t);
+  held.child.stdout.write(REFUSAL_EVENT.slice(0, 24));
+  held.child.exit(1);
+  await nextTurn();
+  assert.equal(held.result, undefined);
+  held.child.stdout.write(`${REFUSAL_EVENT.slice(24)}\n`);
+  await nextTurn();
+  assert.equal(held.result?.reason, 'model-unavailable');
+  assert.deepEqual(held.started, [CHILD_KILL_MS, held.grace]);
+  held.assertReleased();
+});
+
+test('liaison preserves cancellation during the post-exit grace', async t => {
+  const controller = new AbortController();
+  const held = previewWithHeldOutput(t, { signal: controller.signal });
+  held.child.exit(1);
+  await nextTurn();
+  assert.deepEqual(held.started, [CHILD_KILL_MS, held.grace]);
+  controller.abort();
+  await nextTurn();
+  assert.equal(held.result?.reason, 'cancelled');
+  held.assertReleased();
+});
+
+test('liaison preserves the draft deadline during the post-exit grace', async t => {
+  const held = previewWithHeldOutput(t, { timeoutMs: 25 });
+  held.child.stdout.write(REFUSAL_EVENT.slice(0, 24));
+  held.child.exit(1);
+  await nextTurn();
+  assert.deepEqual(held.started, [25, held.grace]);
+  held.expire(25);
+  await nextTurn();
+  assert.deepEqual(held.result && outcome(held.result), UNRELATED_FAILURE);
+  held.assertReleased();
+});
+
+test('liaison reads a final line without a newline if stdout ends before exit', async t => {
+  const held = previewWithHeldOutput(t);
+  held.child.stdout.end(REFUSAL_EVENT);
+  await nextTurn();
+  held.child.exit(1);
+  await nextTurn();
+  assert.equal(held.result?.reason, 'model-unavailable');
+  assert.deepEqual(held.started, [CHILD_KILL_MS]);
+  held.assertReleased();
+});
 
 test('liaison reads a split refusal through stdout end after child exit', async t => {
   const child = new FixtureChild();

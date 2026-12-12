@@ -9,6 +9,8 @@ const SPARK_EFFORT = 'low';
 const MODEL_SETTING = 'DISCORD_SURFACE_LIAISON_MODEL';
 const MODEL_UNAVAILABLE = 'model-unavailable';
 const PROVIDER_OUTPUT_LIMIT_BYTES = 16 * 1024;
+const PROVIDER_OUTPUT_GRACE_MS = 1000;
+const DEFAULT_MODEL_NAME_LIMIT = 256;
 const REFUSAL_SUFFIX = ' model is not supported when using Codex with a ChatGPT account.';
 
 function disabledSkillConfig() {
@@ -93,10 +95,10 @@ function killGroup(child, signal) {
 }
 
 // Cleared, not just unreferenced: a pending timer holds the process open, and an unreferenced one still outlives the wait.
-async function waitForExit(waiter, ms) {
+async function waitWithin(ms, ...pending) {
   let timer;
   try {
-    return await Promise.race([waiter.promise, new Promise(resolve => { timer = setTimeout(resolve, ms, null); })]);
+    return await Promise.race([...pending, new Promise(resolve => { timer = setTimeout(resolve, ms, null); })]);
   } finally {
     clearTimeout(timer);
   }
@@ -105,10 +107,10 @@ async function waitForExit(waiter, ms) {
 async function terminateChild(child, waiter, terminationGraceMs = 3000) {
   if (isExited(child)) return;
   killGroup(child, 'SIGTERM');
-  const graceful = await waitForExit(waiter, terminationGraceMs);
+  const graceful = await waitWithin(terminationGraceMs, waiter.promise);
   if (graceful) return;
   killGroup(child, 'SIGKILL');
-  await waitForExit(waiter, 500);
+  await waitWithin(500, waiter.promise);
 }
 
 function sparkSpawnFailure(reason, error) {
@@ -119,38 +121,62 @@ function sparkSpawnFailure(reason, error) {
   return result;
 }
 
-function isModelRefusal(line, model) {
+function refusedModelName(line, model) {
   let event;
-  try { event = JSON.parse(line); } catch { return false; }
-  if (event?.type !== 'turn.failed') return false;
+  try { event = JSON.parse(line); } catch { return null; }
+  if (event?.type !== 'turn.failed') return null;
   const message = event.error?.message;
-  if (model !== undefined) return message === `The '${model}'${REFUSAL_SUFFIX}`;
   const prefix = "The '";
   const suffix = `'${REFUSAL_SUFFIX}`;
-  if (typeof message !== 'string' || !message.startsWith(prefix) || !message.endsWith(suffix)) return false;
-  return /^[^'\r\n]+$/.test(message.slice(prefix.length, -suffix.length));
+  if (typeof message !== 'string' || !message.startsWith(prefix) || !message.endsWith(suffix)) return null;
+  const name = message.slice(prefix.length, -suffix.length);
+  if (model !== undefined) return name === model ? name : null;
+  return name.length <= DEFAULT_MODEL_NAME_LIMIT && /^[^'\r\n]+$/.test(name) ? name : null;
 }
 
 function observeModelRefusal(stdout, model) {
   if (!stdout) return null;
   const prefix = Buffer.alloc(PROVIDER_OUTPUT_LIMIT_BYTES);
   let length = 0;
+  let lineStart = 0;
   let truncated = false;
+  let refusedModel = null;
+  let done = false;
+  let resolveResult;
+  const result = new Promise(resolve => { resolveResult = resolve; });
+  const settle = () => {
+    done = true;
+    resolveResult();
+  };
   const onOutput = chunk => {
+    if (refusedModel !== null) return;
+    const firstNewByte = length;
     const copied = chunk.copy(prefix, length);
     length += copied;
     truncated ||= copied < chunk.length;
+    for (let i = firstNewByte; i < length; i += 1) {
+      if (prefix[i] !== 0x0a) continue;
+      refusedModel = refusedModelName(prefix.toString('utf8', lineStart, i), model);
+      lineStart = i + 1;
+      if (refusedModel !== null) {
+        settle();
+        break;
+      }
+    }
   };
   stdout.on('data', onOutput);
-  const result = new Promise(resolve => {
-    const cleanup = finished(stdout, { writable: false }, error => {
-      cleanup();
-      const end = truncated ? prefix.lastIndexOf(0x0a, length - 1) + 1 : length;
-      resolve(!error && prefix.toString('utf8', 0, end).split('\n').some(line => isModelRefusal(line, model)));
-    });
+  const cleanup = finished(stdout, { writable: false }, error => {
+    cleanup();
+    if (error) refusedModel = null;
+    else if (refusedModel === null && !truncated && lineStart < length) {
+      refusedModel = refusedModelName(prefix.toString('utf8', lineStart, length), model);
+    }
+    settle();
   });
   return {
     result,
+    get done() { return done; },
+    get refusedModel() { return stdout.destroyed && !stdout.readableEnded ? null : refusedModel; },
     stop() {
       stdout.off('data', onOutput);
       stdout.destroy();
@@ -158,7 +184,10 @@ function observeModelRefusal(stdout, model) {
   };
 }
 
-async function runBoundedSpark({ command, args, model, cwd, prompt, signal, timeoutMs, terminationGraceMs, spawnProcess = spawn, onSpawn }) {
+async function runBoundedSpark({
+  command, args, model, cwd, prompt, signal, timeoutMs, terminationGraceMs,
+  outputGraceMs = PROVIDER_OUTPUT_GRACE_MS, spawnProcess = spawn, onSpawn
+}) {
   let child;
   try {
     child = spawnProcess(command, args, {
@@ -201,16 +230,20 @@ async function runBoundedSpark({ command, args, model, cwd, prompt, signal, time
     if (first?.error) return sparkSpawnFailure('provider-failed', first.error);
     if (first?.code === 0) return { ok: true };
     if (first?.code > 0 && output) {
-      const refused = await Promise.race([output.result, timeout, aborted]);
-      if (refused === true) {
-        const label = model === undefined ? "the command's default model" : `model ${JSON.stringify(model)}`;
+      if (!output.done) {
+        const interrupted = await waitWithin(outputGraceMs, output.result, timeout, aborted);
+        if (interrupted?.reason === 'cancelled') return { ok: false, reason: interrupted.reason };
+        if (interrupted?.reason === 'timeout') return { ok: false, reason: 'provider-failed' };
+      }
+      const refusedModel = output.refusedModel;
+      if (refusedModel !== null) {
+        const label = model === undefined ? "the command's default model" : 'model';
         return {
           ok: false,
           reason: MODEL_UNAVAILABLE,
-          guidance: `Your account cannot use ${label}. Set ${MODEL_SETTING} to a model your account can use.`
+          guidance: `Your account cannot use ${label} ${JSON.stringify(refusedModel)}. Set ${MODEL_SETTING} to a model your account can use.`
         };
       }
-      if (refused?.reason === 'cancelled') return { ok: false, reason: refused.reason };
     }
     return { ok: false, reason: 'provider-failed' };
   } finally {
