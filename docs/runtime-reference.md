@@ -1769,6 +1769,8 @@ When deletion ends an answer that cannot be read, the Gateway uses its message I
 click and records the outcome using the same delivery evidence. If the click's own record cannot
 be read, the log names the click whose hand-off could not be recorded. If the click can be read
 but has no queued hand-off, the log names that missing record instead.
+When no click receipt carries that ID, the Gateway retires the message as an ordinary message
+without recording a click outcome or logging a diagnostic.
 A click stays pending until both its hand-off and its button edit have an outcome. Recovery can
 also settle pending clicks whose answer reached its outcome under an older release. A click in a
 thread with a history gap, or one that
