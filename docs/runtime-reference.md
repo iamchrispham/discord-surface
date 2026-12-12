@@ -64,12 +64,20 @@ same-session rebind. The message stays in Discord and the operator can send it a
 eligible messages belong to a discoverable thread, the binding change wakes the Gateway and
 it reads that parent's active threads and their history without waiting for another Discord
 event. This covers reactivation after unbind and handoff, even if the Gateway never held the
-message. The Gateway's existing intake poll detects a missed wake. Live recovery reads
-already-enrolled threads before discovery, then reads newly discovered history within the
-remaining pass budget. If a listing fails or times out, discovery retries on the existing backoff.
-If a discovered thread's first history read fails, that thread retries on the existing backoff
-until it reads the history or Discord reports the thread gone. A successful scan completes
-discovery for that generation unless another thread exceeds the hold limit.
+message. The Gateway's intake poll detects a missed wake. Discovery runs in a pass of its own
+that reads the parent, lists its active threads, and reads newly enrolled threads. It leaves
+previously enrolled threads to their own recovery. A full recovery pass reads enrolled threads
+before discovery and leaves the scan due if the pass runs out of time. If a listing fails or times
+out, discovery retries on the existing backoff. A successful scan completes discovery for that
+generation unless another thread exceeds the hold limit. When the Gateway cannot scan a parent
+with an outstanding overflow, it logs the reason and clears that request.
+
+After discovery enrolls a thread, HTTP 500, 503, or 429, a timeout, a connection reset, or an
+expired read deadline leaves its first lookup or history read pending. The thread retries on
+its own backoff, which starts at one second and doubles up to one minute. HTTP 403, Discord
+codes 50001 and 50013, or a failed thread qualification leaves the thread unavailable in
+`status`. It stays unavailable until access returns and a message arrives or the Gateway starts.
+Discord's Unknown Channel response retires the thread.
 
 A thread that predates the discovery marker still needs an eligible live message to enroll
 ([#688](https://github.com/iamchrispham/discord-surface/issues/688)). A thread that reopens after a

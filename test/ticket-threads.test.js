@@ -563,9 +563,12 @@ test('the runtime reference describes startup discovery, exclusions, retry and t
   assert.match(section, /A refused ordinary handoff retains receipts for the intake pause and restore/);
   assert.match(section, /Fence deletion has its own 30-second limit/);
   assert.match(section, /reads that parent's active threads and their history without waiting for another Discord event/);
-  assert.match(section, /Live recovery reads already-enrolled threads before discovery/);
+  assert.match(section, /Discovery runs in a pass of its own.*leaves previously enrolled threads to their own recovery/);
+  assert.match(section, /A full recovery pass reads enrolled threads before discovery/);
   assert.match(section, /If a listing fails or times out, discovery retries on the existing backoff/);
-  assert.match(section, /If a discovered thread's first history read fails, that thread retries on the existing backoff/);
+  assert.match(section, /HTTP 500, 503, or 429, a timeout, a connection reset, or an expired read deadline/);
+  assert.match(section, /starts at one second and doubles up to one minute/);
+  assert.match(section, /HTTP 403, Discord codes 50001 and 50013, or a failed thread qualification.*unavailable.*access returns and a message arrives or the Gateway starts/);
   assert.match(section, /100 outstanding threads.*discovery scan for that parent/);
   assert.match(section, /issues\/688.*issues\/691/);
   assert.match(section, /A refused transition can also advance the previous binding's history cursor over messages already accounted for in the store/);

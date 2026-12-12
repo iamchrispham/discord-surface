@@ -506,6 +506,33 @@ test('the existing intake poll recovers a fenced generation when its wake is los
   assert.equal(requests, 1);
 });
 
+for (const missing of ['marker', 'listing capability']) {
+  test(`a marked parent without a ${missing} logs once and does not keep starting passes`, OPTIONS, async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+    const f = startup(t);
+    stubListing(f, async () => listing());
+    await f.start();
+    fillHeldThreads(f);
+    const logs = [];
+    f.gateway.logger = line => logs.push(line);
+    const recover = f.gateway.recoverTransport.bind(f.gateway);
+    let passes = 0;
+    t.mock.method(f.gateway, 'recoverTransport', (...args) => { passes++; return recover(...args); });
+    if (missing === 'marker') t.mock.method(f.state, 'ensureAutoEnrollmentMarker', () => null);
+    else f.client.rest = {};
+    f.gateway.boundMessage(f.message('2021'));
+    for (let poll = 0; poll < 3; poll++) {
+      t.mock.timers.tick(100);
+      await drainDiscovery(f);
+    }
+    assert.deepEqual({
+      extraPasses: Math.max(0, passes - 1),
+      pending: f.gateway.overflowThreadDiscoveries.has(f.parent.id),
+      logs: logs.filter(line => line.includes(`thread discovery for ${f.parent.id} skipped`)).length
+    }, { extraPasses: 0, pending: false, logs: 1 });
+  });
+}
+
 test('failed generation discovery backs off and retries without an event', OPTIONS, async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
   const f = startup(t);

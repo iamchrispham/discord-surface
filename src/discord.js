@@ -3,7 +3,7 @@ const { createLiveAttachmentRecoveryHandlers } = require('./discord/live-attachm
 const { createPendingReconciliationHandlers } = require('./discord/pending-reconciliation');
 const { createTransportRecoveryWaiter } = require('./discord/transport-recovery-waiter');
 const { createTransportRecoveryHandlers } = require('./discord/transport-recovery');
-const { discoverPendingThreads, needsThreadDiscovery } = require('./discord/startup-thread-enrollment');
+const { discoverPendingThreads, needsThreadDiscovery, skipThreadDiscovery } = require('./discord/startup-thread-enrollment');
 const path = require('node:path');
 const {
   AGENT_ATTACHMENT_RECOVERY_KINDS,
@@ -931,7 +931,7 @@ class DiscordGateway {
 
   wakeThreadDiscovery(binding) {
     if (binding && !binding.active) {
-      this.overflowThreadDiscoveries.delete(binding.channelId);
+      skipThreadDiscovery(this, binding, 'parent binding is inactive');
       return;
     }
     if (!this.transportReady || !needsThreadDiscovery(this, binding) ||

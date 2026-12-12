@@ -10,9 +10,17 @@ function canDiscoverThreads(gateway) {
 }
 
 function needsThreadDiscovery(gateway, binding) {
-  return binding?.active && canDiscoverThreads(gateway) &&
+  return binding?.active &&
     (gateway.overflowThreadDiscoveries.has(binding.channelId) ||
       (binding.generation > 1 && gateway.discoveredThreadGenerations.get(binding.channelId) !== binding.generation));
+}
+
+function skipThreadDiscovery(gateway, binding, reason) {
+  const { channelId, generation } = binding;
+  if (binding.active) gateway.discoveredThreadGenerations.set(channelId, generation);
+  if (gateway.overflowThreadDiscoveries.delete(channelId)) {
+    gateway.logger(`thread discovery for ${channelId} skipped: ${reason}`);
+  }
 }
 
 function listActiveThreads(client, guildId, signal, deadline, wait) {
@@ -118,8 +126,9 @@ async function scanStartupThreads(gateway, boundParents, epoch, wait) {
 }
 
 function discoverPendingThreads(gateway, scope, epoch, signal, deadline, wait, discovered) {
-  if (signal.aborted || !gateway.isCurrentLifecycle(epoch) || !canDiscoverThreads(gateway)) return;
+  if (signal.aborted || !gateway.isCurrentLifecycle(epoch)) return;
   const parents = [];
+  const canDiscover = canDiscoverThreads(gateway);
   for (const binding of gateway.state.listBindings()) {
     if (scope && !scope.has(binding.channelId)) continue;
     if (!needsThreadDiscovery(gateway, binding) || !gateway.isCurrentBinding(binding)) continue;
@@ -128,8 +137,13 @@ function discoverPendingThreads(gateway, scope, epoch, signal, deadline, wait, d
       gateway.discoveredThreadGenerations.set(binding.channelId, binding.generation);
       continue;
     }
+    if (!canDiscover) {
+      skipThreadDiscovery(gateway, binding, 'Discord thread listing is unavailable');
+      continue;
+    }
     const marker = gateway.state.ensureAutoEnrollmentMarker(binding.channelId, gateway.autoEnrollmentSince);
     if (marker) parents.push({ binding, marker });
+    else skipThreadDiscovery(gateway, binding, 'no discovery marker');
   }
   if (!parents.length) return;
   return scanEnrollmentParents(gateway, parents, epoch, signal, deadline, wait, discovered).then(error => {
@@ -142,4 +156,4 @@ function discoverPendingThreads(gateway, scope, epoch, signal, deadline, wait, d
   });
 }
 
-module.exports = { discoverPendingThreads, needsThreadDiscovery, scanStartupThreads };
+module.exports = { discoverPendingThreads, needsThreadDiscovery, scanStartupThreads, skipThreadDiscovery };
