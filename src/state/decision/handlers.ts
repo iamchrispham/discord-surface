@@ -498,8 +498,14 @@ export function createDecisionHandlers(): DecisionHandlers {
         if (!(error instanceof DecisionError)) throw error;
         current = null;
       }
-      if (!current?.nativeReturn) {
+      if (!current) {
         if (reportUnreadable) reportUnreadableClick(interactionId);
+        return;
+      }
+      if (!current.nativeReturn) {
+        if (reportUnreadable) {
+          process.stderr.write(`discord-surface: decision click ${JSON.stringify(interactionId)} has no queued answer hand-off. The click was left owed.\n`);
+        }
         return;
       }
       writeNativeReturnOutcome(state, current,

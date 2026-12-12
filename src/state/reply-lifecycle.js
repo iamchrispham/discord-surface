@@ -216,8 +216,7 @@ function createReplyLifecycleHandlers({ assertProvider, assertText, assertUuid, 
       this.db.prepare("UPDATE reply_parts SET state='failed', error=?, updated_at=? WHERE discord_id=? AND state<>'sent'").run(text, now(), row.discord_id);
       this.db.prepare('UPDATE messages SET state=?, error=?, updated_at=? WHERE discord_id=?').run(MESSAGE_STATES.REPLY_FAILED, text, now(), row.discord_id);
       this.receipt(row.discord_id, THREAD_RECEIPT_KINDS.DELETED_OUTCOME, { threadId, parentChannelId, previousState: row.state });
-      const [message] = this.readMessages([row.discord_id]);
-      this.settleDecisionAnswerInTransaction(message, MESSAGE_STATES.REPLY_FAILED);
+      this.settleDecisionAnswerInTransaction(row.discord_id, MESSAGE_STATES.REPLY_FAILED);
     }
     const pendingReactions = this.db.prepare(`SELECT DISTINCT received.discord_id FROM receipts AS received
       JOIN messages ON messages.discord_id=received.discord_id

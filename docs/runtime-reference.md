@@ -1747,7 +1747,9 @@ proof the session took the answer, or when an operator runs `recover --resolutio
 An interrupted reply post can still be `reply_unknown` even though the session took the answer.
 If the answer reaches its refusal limit, is marked not executed, or loses its thread before delivery
 can be confirmed, the recorded answer stays on file and the click stops waiting for hand-off.
-The parent channel can still receive the existing notice when a deleted thread prevents delivery.
+If a thread is deleted while its answer is being delivered or delivery is uncertain, the click ends
+without confirmed delivery. The session may still have taken the answer. The parent-channel notice
+says delivery could not be confirmed. See [issue #696](https://github.com/iamchrispham/discord-surface/issues/696).
 A click stays pending until both its hand-off and its button edit have an outcome. Recovery can
 also settle pending clicks whose answer reached its outcome under an older release. A click in a
 thread with a history gap, or one that

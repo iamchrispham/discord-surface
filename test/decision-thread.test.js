@@ -9,13 +9,14 @@ const { performance } = require('node:perf_hooks');
 const test = require('node:test');
 const { ChannelType } = require('discord.js');
 
+const { recordNativeAcknowledgment } = require('../src/acknowledgment');
 const { presentDecision } = require('../src/decision-present');
 const { createRecoveryCommands } = require('../src/cli/recovery-commands');
 const { DiscordGateway } = require('../src/discord');
 const { encodeDecisionCustomId } = require('../src/discord-interaction');
 const { RECOVERY_NETWORK_MARKER_PREFIX } = require('../src/discord/recovery-fetch');
 const { DECISION_RECEIPT_KINDS } = require('../src/state/decision');
-const { NATIVE_ACK_RECEIPT, READINESS, SurfaceState, discordNonce } = require('../src/state');
+const { INTERACTION_ORIGIN, NATIVE_ACK_RECEIPT, READINESS, SurfaceState, discordNonce } = require('../src/state');
 const { recordTicketThreadArchived, recordTicketThreadOpened } = require('../src/state/ticket-threads');
 const { fixture: decisionFixture, closeFixture, presented, click: decisionClick, materializedWinner } = require('./decision-state-fixture');
 
@@ -736,7 +737,7 @@ test('D1 a thread click whose session replies before the pass for held messages 
   }
 });
 
-test('D1 an answer that a restart finds acknowledged settles its click at the next decision recovery', { timeout: 30000 }, async t => {
+test('restart settles an acknowledged answer before decision recovery', { timeout: 30000 }, async t => {
   const f = fixture(t);
   enroll(f.state, '5553', 'channel', false);
   const presentation = await present(f, { threadId: '5553' });
@@ -752,11 +753,81 @@ test('D1 an answer that a restart finds acknowledged settles its click at the ne
   f.state = new SurfaceState(f.db);
   f.state.recoverAfterRestart();
   assert.equal(f.state.getMessage('acknowledged-at-restart').state, 'submitted');
+  const settled = f.state.getDecisionClick('acknowledged-at-restart');
+  assert.deepEqual([settled.state, settled.nativeReturn.outcome], ['terminal', 'submitted']);
   const after = gateway(f);
   await after.gateway.startDecisionRecovery(signal(), null);
   assert.deepEqual([f.state.getDecisionClick('acknowledged-at-restart').state, f.state.listDecisionPendingWork()], ['terminal', []]);
   assert.deepEqual(after.dispatches, []);
 });
+
+const ownerIdentity = messageId => ({ messageId, provider: 'codex', nativeId: NATIVE_ID, generation: 1 });
+
+const acknowledgmentAndReplyTransitions = [
+  ['claim finds an acknowledgment', 'submitted', (state, id) => {
+    state.receipt(id, NATIVE_ACK_RECEIPT, { ...ownerIdentity(id), source: 'native-ack' });
+    const claim = state.claimDispatch(id);
+    assert.deepEqual([claim.claimed, claim.reason], [false, 'native-already-acknowledged']);
+  }],
+  ['an explicit acknowledgment', 'submitted', (state, id) => {
+    assert.equal(state.claimDispatch(id).claimed, true);
+    assert.equal(recordNativeAcknowledgment(state, ownerIdentity(id)).recorded, true);
+  }],
+  ['an empty native reply', 'replied', (state, id) => {
+    assert.equal(state.claimDispatch(id).claimed, true);
+    state.recordNativeReply({ ...ownerIdentity(id), text: '', parts: [] });
+  }],
+  ['a native reply with content', 'reply_ready', (state, id) => {
+    assert.equal(state.claimDispatch(id).claimed, true);
+    state.recordNativeReply({ ...ownerIdentity(id), text: 'The answer arrived' });
+  }]
+];
+
+for (const [entry, reached, transition] of acknowledgmentAndReplyTransitions) {
+  test(`${entry} settles the click in the message transaction`, { timeout: 30000 }, async t => {
+    const f = fixture(t);
+    const presentation = await present(f, { threadId: THREAD });
+    const id = 'ack-or-reply';
+    f.state.markThreadBoundary(THREAD, 'pending');
+    await heldClick(f, gateway(f), presentation, id);
+    f.state.markThreadBoundary(THREAD, 'ready');
+    assert.equal(f.state.getDecisionClick(id).nativeReturn.outcome, null);
+
+    transition(f.state, id);
+    assert.equal(f.state.getMessage(id).state, reached);
+    assert.equal(f.state.getDecisionClick(id).nativeReturn.outcome, 'submitted');
+    assert.deepEqual(f.state.listDecisionPendingWork(), []);
+  });
+}
+
+for (const reconcileSent of [false, true]) {
+  const entry = reconcileSent ? 'sent reply reconciliation' : 'reply failure';
+  test(`${entry} settles a click left owed by an older release`, { timeout: 30000 }, async t => {
+    const f = fixture(t);
+    const presentation = await present(f, { threadId: THREAD });
+    const id = 'legacy-reply';
+    f.state.markThreadBoundary(THREAD, 'pending');
+    await heldClick(f, gateway(f), presentation, id);
+    f.state.markThreadBoundary(THREAD, 'ready');
+    assert.equal(f.state.claimDispatch(id).claimed, true);
+    f.state.recordNativeReply({ ...ownerIdentity(id), text: 'The answer arrived' });
+    f.state.beginReply(id);
+    if (reconcileSent) f.state.markReplyFailure(id, new Error('post response lost'), true, 0);
+
+    // Older releases could advance the message and its reply part without writing the click outcome.
+    assert.equal(f.state.db.prepare("DELETE FROM receipts WHERE kind=? AND json_extract(detail, '$.interactionId')=?")
+      .run(DECISION_RECEIPT_KINDS.NATIVE_OUTCOME, id).changes, 1);
+    assert.equal(f.state.getDecisionClick(id).nativeReturn.outcome, null);
+
+    const message = reconcileSent
+      ? f.state.reconcileReplyDelivery(id, 'sent', { partIndex: 0, replyMessageId: 'observed-post' })
+      : f.state.markReplyFailure(id, new Error('post failed'), false, 0);
+    assert.equal(message.state, reconcileSent ? 'replied' : 'reply_failed');
+    assert.equal(f.state.listReplyParts(id)[0].state, reconcileSent ? 'sent' : 'failed');
+    assert.equal(f.state.getDecisionClick(id).nativeReturn.outcome, 'submitted');
+    assert.deepEqual(f.state.listDecisionPendingWork(), []);
+  });
+}
 
 test('confirming submission through recover settles the click before the CLI returns', { timeout: 30000 }, async t => {
   const f = fixture(t);
@@ -876,6 +947,38 @@ test('only proven answer outcomes can complete legacy outcomes beyond the public
   }
 });
 
+test('deletion while dispatch is in flight settles the click even if the session accepts', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  const presentation = await present(f, { threadId: THREAD });
+  const id = 'accepted-during-deletion';
+  const acceptances = [];
+  let atDeletion;
+  const g = gateway(f, { answers: { [id]: [message => {
+    const before = f.state.getMessage(id).state;
+    acceptances.push(message.id);
+    g.gateway.retireDeletedThread(THREAD);
+    const answer = f.state.getMessage(id);
+    const click = f.state.getDecisionClick(id);
+    atDeletion = [before, answer.state, click.nativeReturn.outcome];
+    return { status: 'submitted' };
+  }] } });
+  const interaction = click(presentation, id, 0);
+  assert.equal((await g.gateway.handleInteraction(interaction, signal())).accepted, true);
+  await Promise.all([...g.gateway.inFlight]);
+  assert.deepEqual(atDeletion, ['dispatching', 'reply_failed', 'rejected']);
+  assert.equal(f.state.getReadiness().unknownDelivery, 1);
+  assert.equal(f.state.getDecisionClick(id).state, 'terminal');
+  await g.gateway.handleInteraction(interaction, signal());
+  await reconcile(g, ['channel', THREAD]);
+  await Promise.all([...g.gateway.inFlight]);
+
+  assert.deepEqual(acceptances, [id]);
+  assert.deepEqual(g.dispatches.map(message => message.id), [id]);
+  assert.deepEqual(f.state.listDecisionPendingWork(), []);
+  assert.deepEqual(g.notices.map(notice => [notice.channelId, notice.reply]), [['channel', undefined]]);
+  assert.match(g.notices[0].content, /before delivery to the session could be confirmed/);
+});
+
 test('a failed click journal write rolls back the message and thread retirement', { timeout: 30000 }, async t => {
   const f = fixture(t);
   const presentation = await present(f, { threadId: THREAD });
@@ -913,6 +1016,66 @@ test('an unreadable choice logs the click once at the hand-off', { timeout: 3000
     assert.equal(f.state.markSubmitted(id).state, 'submitted');
     const messages = stderr.mock.calls.map(call => String(call.arguments[0]));
     assert.equal(messages.filter(line => line.includes(id)).length, 1);
+  } finally {
+    stderr.mock.restore();
+  }
+});
+
+test('deletion logs each unreadable decision answer once and leaves its click owed', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  const ids = ['broken-native-custody', 'broken-answer-origin'];
+  const presentations = [];
+  for (const id of ids) presentations.push(await present(f, { requestId: id, target: `run:${id}`, threadId: THREAD }));
+  f.state.markThreadBoundary(THREAD, 'pending');
+  const g = gateway(f);
+  for (const [index, id] of ids.entries()) await heldClick(f, g, presentations[index], id);
+  f.state.db.prepare("UPDATE receipts SET detail=json_set(detail, '$.generation', 2) WHERE kind=? AND json_extract(detail, '$.interactionId')=?")
+    .run(DECISION_RECEIPT_KINDS.NATIVE_RETURN, ids[0]);
+  f.state.db.prepare("UPDATE receipts SET detail='[]' WHERE kind=? AND discord_id=?").run(INTERACTION_ORIGIN, ids[1]);
+
+  const stderr = t.mock.method(process.stderr, 'write', () => true);
+  try {
+    f.state.retireDeletedThread(THREAD);
+    f.state.retireDeletedThread(THREAD);
+    const lines = stderr.mock.calls.map(call => String(call.arguments[0])).filter(line => ids.some(id => line.includes(id)));
+    assert.deepEqual(lines.sort(), ids.map(id =>
+      `discord-surface: could not read decision answer message "${id}". Its click was left owed.\n`).sort());
+    for (const id of ids) {
+      assert.equal(f.state.db.prepare('SELECT state FROM messages WHERE discord_id=?').get(id).state, 'reply_failed');
+      assert.equal(f.state.getDecisionClick(id).nativeReturn.outcome, null);
+    }
+    assert.deepEqual(f.state.listDecisionPendingWork().map(click => click.interactionId), ids);
+  } finally {
+    stderr.mock.restore();
+  }
+});
+
+test('a readable choice without a queued hand-off logs that evidence once', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  const id = 'no-queued-hand-off';
+  const presentation = await present(f, { threadId: THREAD });
+  f.state.markThreadBoundary(THREAD, 'pending');
+  await heldClick(f, gateway(f), presentation, id);
+
+  // Keep the stored native receipt readable but put it before the click in replay order.
+  const select = f.state.db.prepare("SELECT id, kind, detail FROM receipts WHERE kind=? AND json_extract(detail, '$.interactionId')=?");
+  const native = select.get(DECISION_RECEIPT_KINDS.NATIVE_RETURN, id);
+  const choice = select.get(DECISION_RECEIPT_KINDS.CLICK, id);
+  const replace = f.state.db.prepare('UPDATE receipts SET kind=?, detail=? WHERE id=?');
+  f.state.transaction(() => {
+    replace.run(native.kind, native.detail, choice.id);
+    replace.run(choice.kind, choice.detail, native.id);
+  });
+  assert.equal(f.state.getDecisionClick(id).nativeReturn, null);
+
+  const stderr = t.mock.method(process.stderr, 'write', () => true);
+  try {
+    f.state.markThreadBoundary(THREAD, 'ready');
+    assert.equal(f.state.claimDispatch(id).claimed, true);
+    assert.equal(f.state.markSubmitted(id).state, 'submitted');
+    f.state.markSubmitted(id);
+    const lines = stderr.mock.calls.map(call => String(call.arguments[0])).filter(line => line.includes(id));
+    assert.deepEqual(lines, [`discord-surface: decision click "${id}" has no queued answer hand-off. The click was left owed.\n`]);
   } finally {
     stderr.mock.restore();
   }

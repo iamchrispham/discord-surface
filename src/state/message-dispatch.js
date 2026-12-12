@@ -1,4 +1,6 @@
 const { deletedBeforeDecisionHandOff } = require('./decision-failure-notice');
+const { DECISION_RECEIPT_KINDS } = require('./decision');
+const { INTERACTION_ORIGIN, INTERACTION_SOURCES } = require('./interaction');
 
 function createMessageDispatchHandlers({
   BindingError, StaleGenerationError, AuthorizationError, MESSAGE_STATES, READINESS,
@@ -7,6 +9,20 @@ function createMessageDispatchHandlers({
 }) {
   const HANDED_OVER = [MESSAGE_STATES.SUBMITTED, MESSAGE_STATES.REPLY_READY, MESSAGE_STATES.REPLYING,
     MESSAGE_STATES.REPLIED, MESSAGE_STATES.REPLY_UNKNOWN];
+
+  function reportUnreadableAnswer(state, messageId) {
+    const origin = state.db.prepare('SELECT detail FROM receipts WHERE discord_id=? AND kind=? ORDER BY id DESC LIMIT 1')
+      .get(messageId, INTERACTION_ORIGIN);
+    if (!origin) return;
+    const source = parseJson(origin.detail)?.source;
+    const decisionAnswer = source === INTERACTION_SOURCES.DECISION_COMPONENT || (!source &&
+      state.db.prepare(`SELECT 1 FROM receipts WHERE kind=? AND
+        CASE WHEN json_valid(detail) THEN json_extract(detail, '$.interactionId') END=? LIMIT 1`)
+        .get(DECISION_RECEIPT_KINDS.NATIVE_RETURN, messageId));
+    if (decisionAnswer) {
+      process.stderr.write(`discord-surface: could not read decision answer message ${JSON.stringify(messageId)}. Its click was left owed.\n`);
+    }
+  }
 
   function settleAnswerHandOff(state, message, reached, options) {
     if (!message?.decisionResult) return;
@@ -202,6 +218,14 @@ function createMessageDispatchHandlers({
   },
 
   settleAnswerHandOffInTransaction(message, reached) {
+    if (typeof message === 'string') {
+      const [answer] = this.readMessages([message]);
+      if (!answer) {
+        reportUnreadableAnswer(this, message);
+        return;
+      }
+      message = answer;
+    }
     settleAnswerHandOff(this, message, reached);
   },
 
