@@ -24,6 +24,7 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
         }
       }
       this.consumer?.releaseHandledWithoutPost?.();
+      this.consumer?.recheckOwnerHolds?.();
       const isHeldDurable = message => message.state === 'submitted' || message.state === 'reply_ready';
       const allowed = message => (!selectedMessages || selectedMessages.has(message.id)) &&
         (!selectedChannels || selectedChannels.has(message.channelId) || selectedChannels.has(message.deliveryChannelId)) &&

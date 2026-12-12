@@ -929,6 +929,17 @@ The preview looks for `codex` on `PATH` by default. If the executable is elsewhe
 During login and reconnect, messages are durably held while a persisted Discord watermark is
 backfilled. Adoption starts at the newest observed message, so pre-adoption history is not
 executed. Backfill is bounded at 100 messages per page, 10 pages, 1,000 messages, or 30 seconds.
+During startup, live intake and recovered history are ordered by Discord message ID among
+messages still waiting to be handed to the same session. If an older message is recovered after
+a newer one was already handed over, the Gateway leaves that delivery in place. An earlier
+unfinished message can hold later messages across all channels and enrolled threads that share
+the session. An uncertain delivery or an unready thread can keep the session waiting. The queue
+can advance once the predecessor can run, a submitted predecessor on a ready route has a current
+native acknowledgment, or the predecessor is resolved, retired, or leaves the session's custody.
+A state change can wake the queue immediately. If a wake is missed while a successor waits, the
+Gateway's scheduled recheck uses a delay capped at 60 seconds. [Issue #680](https://github.com/iamchrispham/discord-surface/issues/680)
+tracks what to do when earlier work cannot make progress. A message seen live and in history
+keeps one delivery record.
 A genuine coverage gap, including a page or message bound, remains held for explicit
 reconciliation. Deadline exhaustion records retryable unavailability instead of claiming missing
 history. A later startup, reconnect, attach, or explicit recovery rechecks the boundary within
