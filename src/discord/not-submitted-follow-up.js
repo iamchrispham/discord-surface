@@ -86,8 +86,8 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
     let content = notSubmittedNoticeText(outcome.error, retrying);
     if (failed) content = decision ? decisionFailedNoticeText(decision, outcome.error, message.provider) : dispatchFailedNoticeText(outcome.error);
     if (uncertain) content = 'This message may or may not have reached the session. Later messages for this session wait until delivery is settled.\n' +
-      `\`recover --message-id ${message.id} --resolution submitted\` if the session shows it received the message.\n` +
-      `\`recover --message-id ${message.id} --resolution not_submitted\` to resend only if you can confirm it never reached the session. ` +
+      `\`discord-surface recover --message-id ${message.id} --resolution submitted\` if the session shows it received the message.\n` +
+      `\`discord-surface recover --message-id ${message.id} --resolution not_submitted\` to resend only if you can confirm it never reached the session. ` +
       'A wrong choice can deliver it twice.';
     if (noticeKey) noticesInFlight.add(noticeKey);
     const work = (async () => {

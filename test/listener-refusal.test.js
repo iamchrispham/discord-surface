@@ -245,8 +245,8 @@ test('a 503 posts one hold notice and recovery keeps the uncertain message and i
   assert.equal(stateOf(h, '200'), MESSAGE_STATES.UNCERTAIN);
   assert.deepEqual(h.notices.map(notice => [notice.channelId, notice.message_reference?.message_id]), [[CHANNEL, '200']]);
   assert.match(h.notices[0].content, /may or may not have reached the session/);
-  assert.match(h.notices[0].content, /`recover --message-id 200 --resolution submitted` if the session shows it received/);
-  assert.match(h.notices[0].content, /`recover --message-id 200 --resolution not_submitted` to resend only if you can confirm/);
+  assert.match(h.notices[0].content, /`discord-surface recover --message-id 200 --resolution submitted` if the session shows it received/);
+  assert.match(h.notices[0].content, /`discord-surface recover --message-id 200 --resolution not_submitted` to resend only if you can confirm/);
   assert.match(h.notices[0].content, /wrong choice can deliver it twice/);
   assert.doesNotMatch(h.notices[0].content, /held 200/);
   await gateway.stop();
