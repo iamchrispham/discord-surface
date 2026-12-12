@@ -92,6 +92,7 @@ export function recordNativeAcknowledgment(
         generation,
         fromState: message.state
       });
+      state.settleDecisionAnswerInTransaction?.(message, MESSAGE_STATES.SUBMITTED);
     }
     return { recorded: true, duplicate: false, messageId };
   });

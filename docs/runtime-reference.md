@@ -1757,14 +1757,23 @@ question at once, and only its hand-off to the session waits. Until then the cli
 and the answer holds the parent channel like any other message held in that thread. Once the
 thread is ready the answer is delivered once, by the decision recovery that runs with the
 reconciliation or by the pass that delivers held messages, and that hand-off settles the click.
-When the answer reaches the session another way, such as an acknowledgment found at a restart or
-an operator's `recover --resolution submitted`, the click settles at the next decision recovery
-pass. An answer the session keeps refusing until its retries end, or one the operator resolves as
-failed, settles the click as not delivered: the answer stays on record and is not sent again. A
-click is done only when both its hand-off and its button edit are recorded, so a click whose
-answer was handed over before the edit finished stays listed until recovery redoes the edit. An
-answer the operator marks not executed, or one left in a thread deleted before its hand-off, still
-leaves its click listed as owed (issue #653). A click in a thread with a history gap, or one that
+The click records delivery when the session acknowledges or replies, when restart recovery finds
+proof the session took the answer, or when an operator runs `recover --resolution submitted`.
+An interrupted reply post can still be `reply_unknown` even though the session took the answer.
+If the answer reaches its refusal limit, is marked not executed, or loses its thread before delivery
+can be confirmed, the recorded answer stays on file and the click stops waiting for hand-off.
+If a thread is deleted while its answer is being delivered or delivery is uncertain, the click ends
+without confirmed delivery. The session may still have taken the answer. The parent-channel notice
+says delivery could not be confirmed. See [issue #696](https://github.com/iamchrispham/discord-surface/issues/696).
+When deletion ends an answer that cannot be read, the Gateway uses its message ID to find the
+click and records the outcome using the same delivery evidence. If the click's own record cannot
+be read, the log names the click whose hand-off could not be recorded. If the click can be read
+but has no queued hand-off, the log names that missing record instead.
+When no click receipt carries that ID, the Gateway retires the message as an ordinary message
+without recording a click outcome or logging a diagnostic.
+A click stays pending until both its hand-off and its button edit have an outcome. Recovery can
+also settle pending clicks whose answer reached its outcome under an older release. A click in a
+thread with a history gap, or one that
 is locked or out of reach,
 is refused and nothing is recorded. Only the person who clicked sees a reply that names the
 reason and the `recover --intake-channel-id THREAD_ID` command that clears it, and they click

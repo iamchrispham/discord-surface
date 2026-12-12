@@ -55,6 +55,7 @@ function createMessageRecoveryHandlers({ boardRefreshHandlers, topicPublicationH
           this.db.prepare('UPDATE messages SET state=?, error=NULL, updated_at=? WHERE discord_id=? AND state=?')
             .run(MESSAGE_STATES.SUBMITTED, now(), row.discord_id, MESSAGE_STATES.DISPATCHING);
           this.receipt(row.discord_id, 'dispatch-already-acknowledged', { generation: message.generation, afterRestart: true });
+          this.settleDecisionAnswerInTransaction(message, MESSAGE_STATES.SUBMITTED);
           continue;
         }
         if (message.watcherNotice && courierRetired && !this.hasCourierForwardClaim(row.discord_id)) {
@@ -91,11 +92,13 @@ function createMessageRecoveryHandlers({ boardRefreshHandlers, topicPublicationH
         this.receipt(row.discord_id, 'dispatch-uncertain-after-restart', {});
       }
       const replying = this.db.prepare('SELECT discord_id FROM messages WHERE state=?').all(MESSAGE_STATES.REPLYING);
-      for (const { id } of this.readMessages(replying.map(row => row.discord_id), unreadable)) {
+      for (const message of this.readMessages(replying.map(row => row.discord_id), unreadable)) {
+        const { id } = message;
         this.db.prepare('UPDATE messages SET state=?, error=?, updated_at=? WHERE discord_id=?')
           .run(MESSAGE_STATES.REPLY_UNKNOWN, 'process stopped during reply delivery', now(), id);
         this.db.prepare("UPDATE reply_parts SET state='unknown', updated_at=? WHERE discord_id=? AND state='sending'").run(now(), id);
         this.receipt(id, 'reply-unknown-after-restart', {});
+        this.settleDecisionAnswerInTransaction(message, MESSAGE_STATES.REPLY_UNKNOWN);
       }
       const candidates = this.recoveryCandidates(null, unreadable);
       return { dispatching: dispatching.length, replying: replying.length, interactionCallbacks, courierAttempts, candidates: candidates.map(row => row.id),
@@ -154,6 +157,7 @@ function createMessageRecoveryHandlers({ boardRefreshHandlers, topicPublicationH
           receiptId: Number(receipt.id), error: parseJson(receipt.detail, {}).error, at: receipt.created_at
         })) } : {})
       });
+      this.settleDecisionAnswerInTransaction(message, MESSAGE_STATES.REJECTED);
       return { message: this.getMessage(messageId), duplicate: false };
     });
   },
@@ -177,6 +181,7 @@ function createMessageRecoveryHandlers({ boardRefreshHandlers, topicPublicationH
         ? COURIER_RECEIPT_KINDS.RECONCILED_NOT_SUBMITTED
         : `uncertain-reconciled-${resolution}`;
       this.receipt(messageId, receiptKind, {});
+      this.settleDecisionAnswerInTransaction(message, UNCERTAIN_RESOLUTIONS[resolution]);
       return this.getMessage(messageId);
     });
   }

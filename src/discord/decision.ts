@@ -30,6 +30,7 @@ import {
   type DecisionPresentation,
   type DecisionTransportOutcome
 } from '../state/decision';
+import { PENDING_STATES } from '../state/decision/reducer';
 import { THREAD_STATES } from '../state/thread-enrollment';
 import type { Readiness } from '../topic';
 import { isRetryableFetchBoundary } from './recovery-fetch';
@@ -85,7 +86,7 @@ export interface DecisionConsumerState {
   recordDecisionProjectionOutcome(interactionId: string, outcome: DecisionTransportOutcome, reason?: string): unknown;
   getMessage(messageId: string): DecisionMessage | null;
   listDecisionPendingWork(): DecisionClick[];
-  settleDecisionAnswer?(interactionId: string): unknown;
+  decisionRecoveryWork?(channelIds: Set<string> | null): DecisionClick[];
 }
 
 export interface DecisionProjectionInput {
@@ -355,7 +356,7 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
       return message;
     }
     if (!message || !options.processAccepted || click.nativeReturn?.outcome === DECISION_NATIVE_OUTCOMES.SUBMITTED ||
-      click.nativeReturn?.outcome === DECISION_NATIVE_OUTCOMES.NOT_SUBMITTED ||
+      (click.nativeReturn?.outcome === DECISION_NATIVE_OUTCOMES.NOT_SUBMITTED && message.state !== MESSAGE_STATES.ACCEPTED) ||
       click.nativeReturn?.outcome === DECISION_NATIVE_OUTCOMES.REJECTED) return message;
     // The message transitions that end the hand-off write the click's outcome, whichever pass delivered the answer.
     return options.processAccepted(message, signal, { continueUntilFinal: false, awaitDispatchOutcome: true });
@@ -443,27 +444,21 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
   }
 
   async function recover(signal?: AbortSignal, channelIds: Set<string> | null = null): Promise<DecisionClick[]> {
-    const pending = state.listDecisionPendingWork()
+    const pending = signal?.aborted ? null : state.decisionRecoveryWork?.(channelIds);
+    const work = pending ?? state.listDecisionPendingWork()
       .filter(click => !channelIds || channelIds.has(click.channelId) || channelIds.has(click.binding.channelId));
     const remaining: DecisionClick[] = [];
     let failed = false;
     let failure: unknown;
-    for (const pendingClick of pending) {
+    for (const pendingClick of work) {
       if (signal?.aborted) { remaining.push(pendingClick); continue; }
       if (!bindingInput(state.getBinding(pendingClick.binding.channelId))) {
         remaining.push(pendingClick);
         continue;
       }
-      const stored = safeMessage(state, pendingClick.interactionId);
-      // An answer still accepted was never handed to the session, so recovery hands it over. Past that, message custody owns it,
-      // and a hand-off that ended outside the dispatch transitions (a restart, an operator's resolution) settles its click here.
-      if (stored?.decisionResult && stored.state !== MESSAGE_STATES.ACCEPTED) {
-        state.settleDecisionAnswer?.(pendingClick.interactionId);
-        if (pendingClick.projectionOutcome) continue;
-      }
       try {
         const result = await continueClick(pendingClick, signal);
-        if (result.click && state.listDecisionPendingWork().some(click => click.interactionId === pendingClick.interactionId)) {
+        if (result.click && PENDING_STATES.has(result.click.state)) {
           remaining.push(result.click);
         }
       } catch (error) {
