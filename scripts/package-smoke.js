@@ -81,6 +81,12 @@ function runInstalledSmoke(installedRoot, env) {
     const attachment = { url: 'https://example.test/file.txt', filename: 'file.txt', size: 3 };
     assert.deepEqual(attachmentFacade.normalizeAttachments([attachment]), [{ ...attachment, contentType: null }]);
     assert.equal(attachmentFacade.normalizeAttachments, attachmentEmitted.normalizeAttachments);
+    // courier-input opens the store only in its child, so the store's own refusal shows the installed child started.
+    const store = path.join(process.env.HOME, 'not-a-store.sqlite');
+    require('node:fs').writeFileSync(store, 'x');
+    const { courierInput } = require(path.join(root, 'src/courier-input.js'));
+    assert.throws(() => courierInput({ db: store, 'courier-route-id': 'r', 'message-id': 'm', 'attempt-id': 'a', 'native-id': 'n' },
+      { resolveInvocationIdentity: () => ({ sessionId: 'n' }) }), /state database is not usable/);
     process.stdout.write(JSON.stringify({ cli: true, discordSdk: true, mcpSdk: true, zod: true, emitted: true }));
   `;
   run(process.execPath, ['-e', script, installedRoot], { env });
