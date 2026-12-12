@@ -252,9 +252,21 @@ export function readDirectPostFileSnapshot(manifest: DirectPostFileManifest): Bu
 
 export function hashDirectPostFile(sourcePath: unknown): { sourcePath: string; filename: string; size: number; sha256: string } {
   const inspected = inspectDirectPostFile(sourcePath);
-  // A file that grew after the size check hashes one byte past it, so it still mismatches rather than failing to read.
-  const bytes = readRegularFile(inspected.sourcePath, 'attachment file', inspected.size);
-  return { ...inspected, sha256: crypto.createHash('sha256').update(bytes).digest('hex') };
+  const fd = openRegularFile(inspected.sourcePath);
+  const digest = crypto.createHash('sha256');
+  try {
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    for (let read = 0; read < inspected.size;) {
+      const count = fs.readSync(fd, buffer, 0, Math.min(buffer.length, inspected.size - read), read);
+      if (count === 0) break;
+      digest.update(buffer.subarray(0, count));
+      read += count;
+    }
+    // Reads stop at the checked size, so only the open file's own size tells a grown file from its unchanged first bytes.
+    return { ...inspected, size: fs.fstatSync(fd).size, sha256: digest.digest('hex') };
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 export function removeDirectPostFile({ stateDir, preparationId, stagedPath }:

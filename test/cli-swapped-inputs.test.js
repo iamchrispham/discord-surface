@@ -298,7 +298,9 @@ const PATH_FLAG_READS = {
   'attachment-file': {
     tests: [
       ['test/reply-files.test.js', 'a reply file swapped for a FIFO after its check is refused at open without waiting for a writer'],
-      ['test/reply-files.test.js', 'a repeated reply call whose file grew after its check reads no more than the checked size and still conflicts']
+      ['test/reply-files.test.js', 'a repeated reply call whose file grew after its check reads no more than the checked size and still conflicts'],
+      ['test/reply-files.test.js', 'a repeated reply call whose file at exactly the 20 MiB limit grew after its check reads no more than the limit and still conflicts'],
+      ['test/reply-files.test.js', 'a repeated reply call whose file at the 20 MiB limit grew by one byte after its check reads no more than the limit and still conflicts']
     ]
   },
   db: {
@@ -306,7 +308,7 @@ const PATH_FLAG_READS = {
       [SELF, 'courier-input gives up on a store swapped for a FIFO after its checks instead of waiting for a writer'],
       [SELF, 'courier-guard refuses a store swapped for a FIFO after its checks without waiting for a writer']
     ],
-    exempt: 'peer-result and compact-store still open the store read-only by path after a check, so a FIFO swapped in there can wait'
+    exempt: 'issue 666: peer-result and compact-store still open the store read-only by path after a check, so a FIFO swapped in there can wait'
   },
   'input-file': { tests: [TABLE_IMAGE_FIFO_TEST] },
   'intake-expectation-file': { tests: [['test/intake-recovery-expectation-file.test.js', 'a FIFO is refused without waiting for a writer']] },
