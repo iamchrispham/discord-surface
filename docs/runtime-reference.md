@@ -964,10 +964,15 @@ ready. The existing endpoint-unavailable exception remains. During reconnect, he
 can resume while held bindings retain their custody. Neither policy declares an unresolved route
 ready. Selected-channel recovery keeps its original scope, concurrent follow-ups share the
 caller's deadline, and stop invalidates unfinished recovery. Uncertain native submissions and
-uncertain Discord sends are never automatically replayed. The Gateway makes one Discord notice
-attempt as soon as it records an uncertain native delivery, or on the first eligible recovery pass
-if it stopped before reserving the notice. It records the attempt and its outcome in `status`.
-Later messages for the same session can wait indefinitely while the delivery remains uncertain.
+uncertain Discord sends are never automatically replayed. The Gateway tries to post a notice as
+soon as it records an uncertain native delivery. It reuses the same nonce on eligible recovery passes
+until Discord accepts the notice, the binding changes, or five tries are spent. An interruption after
+reserving a try counts toward that limit. A later hold on the same message gets a fresh budget.
+`status` and `status --message-id` show the message, session, attempt count, and current notice
+outcome even after the receipts leave the normal history window. `unknown` means a try has no
+confirmed outcome. After all tries are spent, `status` still shows the hold and notice outcome.
+Later messages for the same session can wait indefinitely until native evidence or an operator
+resolves the delivery. Issue #680 owns changes to how that wait ends.
 
 A recovery pass leaves a live refusal retry timer in charge of the refused message until its wait
 expires. The first wait is one second, and later waits use the existing backoff. Stopping the
@@ -975,7 +980,9 @@ Gateway drops the timer. The next startup recovers the message with its stored r
 
 When a decision answer loses its delivery thread to a confirmed deletion, the Gateway can report
 the unconfirmed handoff in the original bound parent. The notice gives no answer, question, error
-detail, or link to the deleted thread. A changed binding prevents the parent post.
+detail, or link to the deleted thread. A changed binding prevents the parent post. The parent
+has its own five tries, even if the thread used all of its tries. A delete event or recovery pass
+selects up to 20 already-owed parent notices and leaves the rest for later recovery passes.
 
 At startup, when the Discord transport is ready again, and on a binding wake, the Gateway
 checks submitted Claude messages that still have no native acknowledgment. It offers a
@@ -1103,10 +1110,13 @@ node src/cli.js recover --state-dir "$HOME/.config/discord-surface" \
   --message-id DISCORD_MESSAGE_ID --resolution submitted
 ```
 
-`--resolution submitted` records that the session has the message, which keeps the session's
-later messages waiting until a native acknowledgment arrives. `--resolution not_submitted`
-returns it to `accepted` for the next recovery pass. A refusal of that retry leaves it
-`uncertain` again, because the earlier attempt may still have queued it.
+Use `--resolution submitted` when the session shows it received the message. Later messages wait
+until native acknowledgment or a reply confirms progress. A listener attach can reoffer a message
+before acknowledgment, so an incorrect `submitted` can hold the queue or lead to duplicate delivery.
+Use `--resolution not_submitted` only when independent evidence confirms the attempt never handed
+off the message. It returns to `accepted` and is sent again on the next recovery pass. If the earlier
+attempt reached the session, this can deliver the message twice. If the retry is refused, the message
+returns to `uncertain` because the earlier attempt may still have queued it.
 
 Use positive evidence to confirm delivery. A native acknowledgment for the original binding
 confirms pickup. To check a Codex delivery, search for its exact marker in the pending queue and
@@ -1130,11 +1140,10 @@ The listener can hand off a notification before the transcript or acknowledgment
 grep -lF 'DISCORD_MESSAGE_ID' "$HOME"/.claude/projects/*/"$CLAUDE_SESSION_UUID".jsonl
 ```
 
-No amount of waiting makes an absent transcript, queue item, or acknowledgment proof of non-delivery.
-`recover --resolution failed` refuses while delivery is uncertain and keeps custody available for a
-late reply or acknowledgment. With positive evidence of delivery, use `--resolution submitted`.
-Use `--resolution not_submitted` only with independent confirmation that the original attempt did
-not hand off the message. A later listener refusal alone cannot establish what an earlier attempt did.
+An absent transcript, queue item, or acknowledgment can miss a delivery at any age. A definitive
+pre-handoff refusal for the original attempt can confirm non-delivery. A refusal of a later attempt
+says nothing about the earlier one. `recover --resolution failed` refuses while delivery is uncertain
+so a late reply or acknowledgment can still arrive. The operator cannot cancel an uncertain message.
 
 Do not unbind or rebind the channel until `status` shows the notice's
 `dispatch-failed-notice-outcome` receipt with the outcome `sent`. Once the binding changes, the
