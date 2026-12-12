@@ -884,10 +884,13 @@ uncertain sends and older records without proof that the write never began stay 
 The Gateway waits on one receipt at a time per destination. An SDK lookup can outlive its
 deadline and overlap a later receipt. After a rate limit, further receipt work for that
 destination waits through the reported delay, up to one hour, including across Gateway restart.
+A stored wait uses the host clock so it survives restart. A forward clock adjustment can
+release the wait early, and a backward adjustment can extend it up to the one-hour cap.
 A response with no wait uses one second. A replay during the wait keeps its attempt. A 429
 response closes the attempted receipt write and keeps the header wait even if the body never
 arrives. A rate limit alone leaves delivery availability unchanged and channel recovery coverage
 pending for the next pass. Definite deletion or permission errors keep their usual disposition.
+Once Gateway shutdown begins, a receipt whose write has yet to start makes no further Discord request.
 If an actual retry's own channel read fails, the Gateway closes the receipt with the failure reason.
 It refreshes the target thread before retrying and records an archived thread as the reason for
 skipping the write. The final check

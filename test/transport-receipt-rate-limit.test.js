@@ -134,6 +134,85 @@ run('Gateway stop drains queued receipts and ignores a late SDK lookup failure',
   assert.equal(f.reactions.length, 0);
 });
 
+run('Gateway stop fences receipt requests while recovery drains', async t => {
+  const f = fixture(t, { timeoutMs: 1000 });
+  f.ready();
+  const [a, b] = ['101', '102'].map(id => accept(f, id));
+  const recoveryStarted = Promise.withResolvers();
+  const drainRecovery = Promise.withResolvers();
+  f.gateway.recoverInbound = async () => {
+    recoveryStarted.resolve();
+    await drainRecovery.promise;
+    return { ready: false, state: 'stopped' };
+  };
+  const recovery = f.gateway.recoverTransport('fixture recovery');
+  const lookupStarted = Promise.withResolvers();
+  const channelLookup = Promise.withResolvers();
+  f.client.channels.fetch = () => {
+    lookupStarted.resolve();
+    return channelLookup.promise;
+  };
+  const targetReads = [];
+  const fetchMessage = f.child.messages.fetch;
+  f.child.messages.fetch = id => {
+    targetReads.push(id);
+    return fetchMessage(id);
+  };
+  const draining = [recovery];
+  try {
+    await recoveryStarted.promise;
+    const first = f.gateway.consumer.issueTransportReceipt({ id: a.id });
+    draining.push(first);
+    await lookupStarted.promise;
+    draining.push(f.gateway.consumer.issueTransportReceipt({ id: b.id }), f.gateway.stop());
+    assert.equal(f.gateway.stopping, true);
+    channelLookup.resolve(f.child);
+    await first;
+    const { outcome, retryable } = f.state.getTransportReceipt(a.id).outcome;
+    assert.deepEqual({ targetReads, writes: f.reactions.length + f.sends.length, outcome, retryable }, {
+      targetReads: [], writes: 0, outcome: 'not_sent', retryable: true
+    });
+  } finally {
+    channelLookup.resolve(f.child);
+    drainRecovery.resolve();
+    await Promise.all(draining);
+  }
+  const queued = f.state.getTransportReceipt(b.id).outcome;
+  assert.deepEqual([queued.outcome, queued.requestSkipped, queued.retryable], ['not_sent', true, true]);
+});
+
+run('clock jumps can release receipt waits early or extend them to the cap', async t => {
+  const f = fixture(t);
+  f.ready();
+  const [short, long] = ['101', '102'].map(id => accept(f, id));
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const oneHour = 3600000;
+  const reads = [];
+  const fetchMessage = f.child.messages.fetch;
+  f.child.messages.fetch = async id => {
+    const firstRead = !reads.includes(id);
+    reads.push(id);
+    if (firstRead) throw limit({ retryAfterMs: id === short.id ? 1000 : oneHour });
+    return fetchMessage(id);
+  };
+  const deliver = (message, retryOnly = false) => f.gateway.consumer.issueTransportReceipt(message, { retryOnly });
+  await deliver(short);
+  assert.equal((await deliver(short, true)).reason, 'rate-limited');
+  t.mock.timers.setTime(now + 60000);
+  const afterJump = await deliver(short, true);
+  assert.deepEqual([afterJump.outcome.outcome, reads], ['sent', [short.id, short.id]]);
+
+  await deliver(long);
+  t.mock.timers.setTime(now - 10000);
+  assert.equal((await deliver(long, true)).reason, 'rate-limited');
+  t.mock.timers.tick(oneHour - 1);
+  assert.equal((await deliver(long, true)).reason, 'rate-limited');
+  t.mock.timers.tick(1);
+  const atCap = await deliver(long, true);
+  assert.deepEqual([atCap.outcome.outcome, reads], ['sent', [short.id, short.id, long.id, long.id]]);
+});
+
 run('storage caps extreme waits and removes an expired dormant row', async t => {
   const f = fixture(t);
   f.ready();

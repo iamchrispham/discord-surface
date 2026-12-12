@@ -65,7 +65,9 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
   gateway.receiptControllers.add(controller);
   // A stop or deadline can land after the lookup or under the target read, and no request may start after it.
   const notStopped = () => {
-    if (controller.signal.aborted) throw Object.assign(new Error('Discord receipt stopped before request'), { outcome: 'not_sent' });
+    if (controller.signal.aborted || !gateway.isCurrentLifecycle(receiptEpoch)) {
+      throw Object.assign(new Error('Discord receipt stopped before request'), { outcome: 'not_sent' });
+    }
   };
   // Set immediately before the first call that can change Discord: a failure before it sent nothing.
   let writeStarted = false;
