@@ -3,7 +3,7 @@ const { createLiveAttachmentRecoveryHandlers } = require('./discord/live-attachm
 const { createPendingReconciliationHandlers } = require('./discord/pending-reconciliation');
 const { createTransportRecoveryWaiter } = require('./discord/transport-recovery-waiter');
 const { createTransportRecoveryHandlers } = require('./discord/transport-recovery');
-const { discoverFencedThreads, needsFencedThreadDiscovery } = require('./discord/startup-thread-enrollment');
+const { discoverPendingThreads, needsThreadDiscovery } = require('./discord/startup-thread-enrollment');
 const path = require('node:path');
 const {
   AGENT_ATTACHMENT_RECOVERY_KINDS,
@@ -287,6 +287,7 @@ class DiscordGateway {
     this.autoEnrollments = new Map();
     this.autoEnrollmentRetries = new Map();
     this.discoveredThreadGenerations = new Map();
+    this.overflowThreadDiscoveries = new Map();
     this.threadDiscoveryWakes = new Set();
     this.autoEnrollmentSince = discordIdAt(Date.now());
     this.stopping = false;
@@ -834,7 +835,8 @@ class DiscordGateway {
     if (!attempt && !this.autoEnrollmentRetries.has(thread.id) &&
         this.autoEnrollments.size + this.autoEnrollmentRetries.size >= AUTO_ENROLLMENT_THREAD_LIMIT) {
       if (message) {
-        this.logger(`thread enrollment holds ${AUTO_ENROLLMENT_THREAD_LIMIT} threads, so message ${message.id} is not held; it is read from the thread's history after an enrollment succeeds`);
+        this.overflowThreadDiscoveries.set(binding.channelId, Symbol());
+        this.logger(`thread enrollment holds ${AUTO_ENROLLMENT_THREAD_LIMIT} threads, so message ${message.id} is not held; scheduled discovery of eligible thread history for parent ${binding.channelId}`);
       }
       return Boolean(message);
     }
@@ -919,12 +921,18 @@ class DiscordGateway {
   }
 
   wakeThreadDiscovery(binding) {
-    if (!this.transportReady || !needsFencedThreadDiscovery(this, binding) ||
+    if (binding && !binding.active) {
+      this.overflowThreadDiscoveries.delete(binding.channelId);
+      return;
+    }
+    if (!this.transportReady || !needsThreadDiscovery(this, binding) ||
         this.threadDiscoveryWakes.has(binding.channelId)) return;
     const { channelId } = binding;
     const retryKey = `thread discovery ${channelId}`;
     if (this.recoveryHandoff.isRetrying(retryKey)) return;
-    const rerun = () => this.catchUpLiveIntake({ channelId }, { includeEnrolledThreads: true });
+    const rerun = () => this.transportReady
+      ? this.catchUpLiveIntake({ channelId }, { includeEnrolledThreads: true })
+      : HANDOFF_NOT_RUN;
     this.threadDiscoveryWakes.add(channelId);
     const work = rerun()
       .catch(error => this.recoveryHandoff.retry(retryKey, rerun, error))
@@ -1881,7 +1889,7 @@ class DiscordGateway {
       if (!recovered) recordUnrecoveredEnrollment(enrollment);
     }
     const discovered = [];
-    const discovery = discoverFencedThreads(this, selectedChannels, lifecycleEpoch, signal, deadline,
+    const discovery = discoverPendingThreads(this, selectedChannels, lifecycleEpoch, signal, deadline,
       waitForRecoveryOperation, discovered);
     if (discovery) {
       const error = await discovery;

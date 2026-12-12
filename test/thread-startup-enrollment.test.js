@@ -99,6 +99,131 @@ test('a stalled discovery leaves another parent’s enrolled thread ready and di
   }, { readBeforeDiscovery: SUCCESSOR, dispatched: ['2021'], state: THREAD_STATES.READY });
 });
 
+function fillHeldThreads(f) {
+  const binding = f.state.getBinding(f.parent.id);
+  for (let index = 0; index < 100; index++) {
+    const id = String(3000 + index);
+    f.gateway.autoEnrollmentRetries.set(id, {
+      thread: { id, parentId: f.parent.id }, binding, waiting: []
+    });
+  }
+}
+
+for (const generation of [1, 2]) {
+  test(`the thread ceiling recovers a declined message under generation ${generation} without another event`, OPTIONS, async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+    const f = startup(t);
+    stubListing(f, async () => listing());
+    await f.start();
+    if (generation === 2) {
+      rebindForDiscovery(f, '2020');
+      await f.gateway.recoverTransport('complete generation discovery');
+    }
+    assert.equal(f.gateway.discoveredThreadGenerations.get(f.parent.id), generation);
+    fillHeldThreads(f);
+    let listings = 0;
+    stubListing(f, async () => { listings++; return listing(f.child); });
+    const message = f.message('2021');
+    f.histories.set(f.child.id, [message]);
+    f.gateway.boundMessage(message);
+    assert.equal(f.gateway.autoEnrollments.has(f.child.id), false);
+    assert.equal(f.state.getMessage(message.id), null);
+    t.mock.timers.tick(100);
+    await drainDiscovery(f);
+    assert.deepEqual({ listings, dispatched: f.dispatched.map(item => item.id) },
+      { listings: 1, dispatched: [message.id] });
+    assert.equal(f.gateway.autoEnrollmentRetries.size, 100);
+  });
+}
+
+test('a timed-out overflow listing retries after backoff without another event', OPTIONS, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const f = startup(t, { timeoutMs: 1000 });
+  stubListing(f, async () => listing());
+  await f.start();
+  fillHeldThreads(f);
+  const message = f.message('2021');
+  f.histories.set(f.child.id, [message]);
+  const entered = Promise.withResolvers();
+  let listings = 0;
+  stubListing(f, ({ signal }) => {
+    if (++listings !== 1) return listing(f.child);
+    return new Promise((_, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      entered.resolve(signal);
+    });
+  });
+  f.gateway.boundMessage(message);
+  t.mock.timers.tick(100);
+  assert.ok(f.gateway.inFlight.size, 'declining a thread leaves discovery work for the intake poll');
+  const signal = await entered.promise;
+  t.mock.timers.tick(1000);
+  await drainDiscovery(f);
+  assert.equal(signal.aborted, true);
+  t.mock.timers.tick(999);
+  await drainDiscovery(f);
+  assert.equal(listings, 1);
+  t.mock.timers.tick(1);
+  await f.gateway.recoveryHandoff.idle();
+  await drainDiscovery(f);
+  assert.deepEqual({ listings, dispatched: f.dispatched.map(item => item.id) },
+    { listings: 2, dispatched: [message.id] });
+});
+
+test('overflow after the active-list snapshot leaves the parent due again without another event', OPTIONS, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const f = startup(t);
+  const secondChild = addThread(f, '2002');
+  stubListing(f, async () => listing());
+  await f.start();
+  fillHeldThreads(f);
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  t.after(release.resolve);
+  let listings = 0;
+  stubListing(f, async () => {
+    if (++listings > 1) return listing(f.child, secondChild);
+    entered.resolve();
+    await release.promise;
+    return listing(f.child);
+  });
+  const decline = (id, child) => {
+    const message = f.message(id, child);
+    f.histories.set(child.id, [message]);
+    f.gateway.boundMessage(message);
+  };
+  decline('2021', f.child);
+  t.mock.timers.tick(100);
+  assert.equal(f.gateway.inFlight.size, 1, 'first declined thread should leave one discovery wake');
+  await entered.promise;
+  decline('2022', secondChild);
+  release.resolve();
+  await drainDiscovery(f);
+  assert.deepEqual(f.dispatched.map(item => item.id), ['2021']);
+  t.mock.timers.tick(100);
+  await drainDiscovery(f);
+  assert.deepEqual({ listings, dispatched: f.dispatched.map(item => item.id) },
+    { listings: 2, dispatched: ['2021', '2022'] });
+});
+
+test('stopping clears overflow discovery and a fresh start reads discoverable history', OPTIONS, async t => {
+  const f = startup(t);
+  stubListing(f, async () => listing());
+  await f.start();
+  fillHeldThreads(f);
+  const message = f.message('2021');
+  f.histories.set(f.child.id, [message]);
+  f.gateway.boundMessage(message);
+  assert.equal(f.gateway.overflowThreadDiscoveries.size, 1);
+  await f.gateway.stop();
+  assert.equal(f.gateway.overflowThreadDiscoveries.size, 0);
+  assert.equal(f.state.getMessage(message.id), null);
+  stubListing(f, async () => listing(f.child));
+  await f.start();
+  await drainStartup(f);
+  assert.deepEqual(f.dispatched.map(item => item.id), [message.id]);
+});
+
 test('a missed generation wake is recovered on a parent event', OPTIONS, async t => {
   const f = startup(t);
   stubListing(f, async () => listing());

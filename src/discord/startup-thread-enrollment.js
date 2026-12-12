@@ -9,9 +9,10 @@ function canDiscoverThreads(gateway) {
   return typeof gateway.client.channels?.fetch === 'function' && typeof gateway.client.rest?.get === 'function';
 }
 
-function needsFencedThreadDiscovery(gateway, binding) {
-  return binding?.active && binding.generation > 1 && canDiscoverThreads(gateway) &&
-    gateway.discoveredThreadGenerations.get(binding.channelId) !== binding.generation;
+function needsThreadDiscovery(gateway, binding) {
+  return binding?.active && canDiscoverThreads(gateway) &&
+    (gateway.overflowThreadDiscoveries.has(binding.channelId) ||
+      (binding.generation > 1 && gateway.discoveredThreadGenerations.get(binding.channelId) !== binding.generation));
 }
 
 function listActiveThreads(client, guildId, signal, deadline, wait) {
@@ -27,17 +28,26 @@ function listActiveThreads(client, guildId, signal, deadline, wait) {
 async function scanBoundParent(gateway, { binding, marker }, epoch, signal, deadline, wait, listThreads, discovered) {
   const { channelId, guildId } = binding;
   const current = () => !signal.aborted && gateway.isCurrentLifecycle(epoch) && gateway.isCurrentBinding(binding);
+  const overflow = gateway.overflowThreadDiscoveries.get(channelId);
+  const complete = () => {
+    gateway.discoveredThreadGenerations.set(channelId, binding.generation);
+    if (gateway.overflowThreadDiscoveries.get(channelId) === overflow) {
+      gateway.overflowThreadDiscoveries.delete(channelId);
+    }
+  };
   try {
     const threads = (await listThreads(guildId)).get(channelId);
     if (!current()) return;
     if (!threads?.length) {
-      gateway.discoveredThreadGenerations.set(channelId, binding.generation);
+      complete();
       return;
     }
     const parent = await wait(() => gateway.client.channels.fetch(channelId, { force: true }), signal, deadline);
     const { ChannelType } = require('discord.js');
-    if (parent?.type !== ChannelType.GuildText || parent.id !== channelId || parent.guildId !== guildId ||
-        !current()) return;
+    if (!current()) return;
+    if (parent?.type !== ChannelType.GuildText || parent.id !== channelId || parent.guildId !== guildId) {
+      throw new Error(`Discord thread discovery could not resolve bound text channel ${channelId}`);
+    }
     const { operatorId } = gateway.state.requireConfig();
     const transition = gateway.state.getThreadBindingTransition(binding);
     let failure;
@@ -68,7 +78,7 @@ async function scanBoundParent(gateway, { binding, marker }, epoch, signal, dead
         gateway.logger(`startup thread enrollment for ${thread.id} failed: ${caughtError(error).message}`);
       }
     }
-    if (!failure && current()) gateway.discoveredThreadGenerations.set(channelId, binding.generation);
+    if (!failure && current()) complete();
     return failure;
   } catch (error) {
     if (gateway.isCurrentLifecycle(epoch)) {
@@ -107,13 +117,14 @@ async function scanStartupThreads(gateway, boundParents, epoch, wait) {
   }
 }
 
-function discoverFencedThreads(gateway, scope, epoch, signal, deadline, wait, discovered) {
+function discoverPendingThreads(gateway, scope, epoch, signal, deadline, wait, discovered) {
   if (signal.aborted || !gateway.isCurrentLifecycle(epoch) || !canDiscoverThreads(gateway)) return;
   const parents = [];
   for (const binding of gateway.state.listBindings()) {
     if (scope && !scope.has(binding.channelId)) continue;
-    if (!needsFencedThreadDiscovery(gateway, binding) || !gateway.isCurrentBinding(binding)) continue;
-    if (autoEnrollmentBindingCutoff(gateway.state.getThreadBindingTransition(binding)) === '0') {
+    if (!needsThreadDiscovery(gateway, binding) || !gateway.isCurrentBinding(binding)) continue;
+    if (!gateway.overflowThreadDiscoveries.has(binding.channelId) &&
+        autoEnrollmentBindingCutoff(gateway.state.getThreadBindingTransition(binding)) === '0') {
       gateway.discoveredThreadGenerations.set(binding.channelId, binding.generation);
       continue;
     }
@@ -131,4 +142,4 @@ function discoverFencedThreads(gateway, scope, epoch, signal, deadline, wait, di
   });
 }
 
-module.exports = { discoverFencedThreads, needsFencedThreadDiscovery, scanStartupThreads };
+module.exports = { discoverPendingThreads, needsThreadDiscovery, scanStartupThreads };
