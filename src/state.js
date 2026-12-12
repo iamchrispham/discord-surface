@@ -1089,8 +1089,8 @@ class SurfaceState {
     return decisionHandlers.findPresentation(this, input);
   }
 
-  recordDecisionPresentationOutcome(presentationId, outcome, messageId = null) {
-    return decisionHandlers.recordPresentationOutcome(this, presentationId, outcome, messageId);
+  recordDecisionPresentationOutcome(presentationId, outcome, messageId = null, reason = null) {
+    return decisionHandlers.recordPresentationOutcome(this, presentationId, outcome, messageId, reason);
   }
 
   markDecisionPresentationStale(presentationId, reason) {
@@ -1125,8 +1125,8 @@ class SurfaceState {
     return decisionHandlers.importWinner(this, interactionId, result);
   }
 
-  recordDecisionProjectionOutcome(interactionId, outcome) {
-    return decisionHandlers.recordProjectionOutcome(this, interactionId, outcome);
+  recordDecisionProjectionOutcome(interactionId, outcome, reason = null) {
+    return decisionHandlers.recordProjectionOutcome(this, interactionId, outcome, reason);
   }
 
   queueDecisionNativeReturn(interactionId) {
@@ -1148,6 +1148,8 @@ class SurfaceState {
   authorizeTransportReceipt(messageId, expectedBinding) { return transportReceiptHandlers.authorizeTransportReceipt.apply(this, arguments); }
 
   recordTransportReceiptOutcome(messageId, outcome, detail = {}, transport = null) { return transportReceiptHandlers.recordTransportReceiptOutcome.apply(this, arguments); }
+
+  pruneExpiredTransportReceiptWaits() { return transportReceiptHandlers.pruneExpiredTransportReceiptWaits.call(this); }
 
   beginNotSubmittedNotice(messageId, detail) { return transportReceiptHandlers.beginNotSubmittedNotice.apply(this, arguments); }
 

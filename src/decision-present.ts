@@ -2,7 +2,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { PROVIDERS, type AgentProvider } from './agent-message';
 import type { Readiness } from './topic';
-import { DECISION_BUTTON_LIMIT, encodeDecisionCustomId } from './discord-interaction';
+import { DECISION_BUTTON_LIMIT, decisionTransportFailure, encodeDecisionCustomId } from './discord-interaction';
 import {
   CANONICAL_OPERATIONS, CANONICAL_RUN_STATUSES, resolveCanonicalRoute, runCanonicalOperation,
   type CanonicalMenuItem, type CanonicalOperationResult, type CanonicalRegisterInput, type CanonicalRouteOptions
@@ -31,7 +31,7 @@ interface ProducerState {
   isOrdinaryBindingRecord(binding: DecisionBinding): boolean;
   registerDecisionPresentation(input: DecisionPresentationInput): DecisionPresentationResult;
   findDecisionPresentation(input: Pick<DecisionRequest, 'namespace' | 'requestId' | 'channelId' | 'provider' | 'nativeId' | 'generation'>): DecisionPresentation | null;
-  recordDecisionPresentationOutcome(id: string, outcome: DecisionTransportOutcome, messageId?: string | null): DecisionPresentation;
+  recordDecisionPresentationOutcome(id: string, outcome: DecisionTransportOutcome, messageId?: string | null, reason?: string): DecisionPresentation;
 }
 
 interface ButtonRow {
@@ -276,6 +276,7 @@ export async function presentDecision({ state, request: raw, token, canonical = 
   if (!saved.created) return saved.presentation;
   let outcome: DecisionTransportOutcome = DECISION_TRANSPORT_OUTCOMES.UNKNOWN;
   let messageId: string | null = null;
+  let reason: string | undefined;
   try {
     const current = resolveDirectBinding(state, { ...request, ordinary });
     if (current.readiness !== READINESS.READY) throw Object.assign(new DecisionError('decision binding is no longer ready'), { outcome: DECISION_TRANSPORT_OUTCOMES.NOT_SENT });
@@ -286,8 +287,9 @@ export async function presentDecision({ state, request: raw, token, canonical = 
     messageId = text(sent.id, 'sent message id', 128);
     outcome = DECISION_TRANSPORT_OUTCOMES.SENT;
   } catch (error) {
-    const value = (error as { outcome?: unknown }).outcome;
+    const { outcome: value, reason: failureReason } = decisionTransportFailure(error);
+    reason = failureReason;
     if (Object.values(DECISION_TRANSPORT_OUTCOMES).includes(value as DecisionTransportOutcome)) outcome = value as DecisionTransportOutcome;
   }
-  return state.recordDecisionPresentationOutcome(body.qid, outcome, messageId);
+  return state.recordDecisionPresentationOutcome(body.qid, outcome, messageId, reason);
 }

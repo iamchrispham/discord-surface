@@ -13,6 +13,23 @@ const { recordNativeAcknowledgment } = require('../src/acknowledgment');
 const { startReconciliationLookup } = require('../dist/discord/reconciliation-lookups');
 const { fixture, NATIVE, SUCCESSOR } = require('./issue-thread-fixture');
 const { CHILD_SELF_EXIT_MS } = require('./child-process-limits');
+test('a throttled enrolled channel lookup keeps history pending until a healthy pass', { timeout: 15000 }, async t => {
+  const f = fixture(t); f.ready('100');
+  const signal = new AbortController().signal;
+  const recover = () => recoverThread(f.gateway, f.state.getThreadEnrollment(f.child.id), signal,
+    f.gateway.lifecycleEpoch, waitForRecoveryOperation);
+  let reads = 0;
+  f.client.channels.fetch = async () => {
+    if (++reads === 1) throw Object.assign(new Error('channel lookup rate limited'), { status: 429, retryAfterMs: 0 });
+    return f.child;
+  };
+  assert.equal(await recover(), false);
+  assert.equal(f.state.getThreadEnrollment(f.child.id).state, THREAD_STATES.PENDING);
+  assert.equal(await recover(), true);
+  assert.equal(f.state.getThreadEnrollment(f.child.id).state, THREAD_STATES.READY);
+  assert.equal(reads, 2);
+});
+
 test('thread recovery keeps an untouched child pending after deadline exhaustion', async t => {
   const f = fixture(t); f.ready('100');
   const result = await recoverThread(

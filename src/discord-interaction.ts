@@ -1,4 +1,4 @@
-import { caughtText } from './discord/recovery-fetch';
+import { caughtReader, caughtText, discordRateLimit } from './discord/recovery-fetch';
 
 const CALLBACK_TYPE = 4;
 const DEFERRED_UPDATE_MESSAGE_CALLBACK_TYPE = 6;
@@ -19,6 +19,17 @@ export const INTERACTION_OUTCOMES = Object.freeze({
 } as const);
 
 export type InteractionOutcome = typeof INTERACTION_OUTCOMES[keyof typeof INTERACTION_OUTCOMES];
+
+export function decisionTransportFailure(error: unknown): { outcome: unknown; reason: string } {
+  const read = caughtReader(error);
+  const status = read('status');
+  const limited = discordRateLimit(error, read);
+  const reason = typeof status === 'number' && Number.isInteger(status) && status >= 400 && status <= 599
+    ? `Discord HTTP ${status}`
+    : limited ? 'Discord rate limited the request' : caughtText(error, read).replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 200);
+  return { outcome: read('outcome') ?? (limited ? INTERACTION_OUTCOMES.RATE_LIMITED : undefined),
+    reason: reason || 'Discord request failed without a reason' };
+}
 
 export const COMPONENT_TYPES = Object.freeze({
   BUTTON: BUTTON_COMPONENT_TYPE

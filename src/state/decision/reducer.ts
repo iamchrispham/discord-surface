@@ -245,6 +245,7 @@ export function snapshot(state: DecisionStateStore): Snapshot {
     if (row.kind === DECISION_RECEIPT_KINDS.PRESENTATION_OUTCOME && presentation) {
       const nextOutcome = outcome(detail.outcome);
       presentation.presentationOutcome = nextOutcome;
+      if (typeof detail.reason === 'string') presentation.presentationReason = detail.reason;
       if (nextOutcome === DECISION_TRANSPORT_OUTCOMES.SENT) {
         const messageId = text(detail.messageId, 'messageId', 256);
         if (presentation.messageId && presentation.messageId !== messageId) throw new DecisionError('presentation message identity changed');
@@ -314,6 +315,7 @@ export function snapshot(state: DecisionStateStore): Snapshot {
       click.updatedAt = row.created_at;
     } else if (row.kind === DECISION_RECEIPT_KINDS.PROJECTION_OUTCOME) {
       click.projectionOutcome = outcome(detail.outcome);
+      if (typeof detail.reason === 'string') click.projectionReason = detail.reason;
       if (click.nativeReturn) click.state = stateAfterHandOff(click.nativeReturn.state, click.projectionOutcome);
       else click.state = click.projectionOutcome === DECISION_TRANSPORT_OUTCOMES.UNKNOWN
         ? DECISION_STATES.UNKNOWN
