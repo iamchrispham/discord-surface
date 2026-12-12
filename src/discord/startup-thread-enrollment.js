@@ -1,7 +1,9 @@
 'use strict';
 
 const { caughtError } = require('./recovery-fetch');
-const { autoEnrollmentBindingCutoff, autoEnrollmentCutoff, enrollPublicThread, isAutoEnrollableThread } = require('./thread-enrollment');
+const {
+  autoEnrollmentBindingCutoff, autoEnrollmentCutoff, enrollPublicThread, isAutoEnrollableThread, ThreadQualificationError
+} = require('./thread-enrollment');
 
 function canDiscoverThreads(gateway) {
   return typeof gateway.client.channels?.fetch === 'function' && typeof gateway.client.rest?.get === 'function';
@@ -61,7 +63,7 @@ async function scanBoundParent(gateway, { binding, marker }, epoch, signal, dead
         });
         gateway.retryStaleEnrollment({ thread, binding });
       } catch (error) {
-        failure ||= caughtError(error);
+        if (!(error instanceof ThreadQualificationError)) failure ||= caughtError(error);
         gateway.logger(`startup thread enrollment for ${thread.id} failed: ${caughtError(error).message}`);
       }
     }

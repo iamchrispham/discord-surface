@@ -137,6 +137,24 @@ test('reconnect recovers after a failed generation listing without a thread even
   assert.deepEqual(f.dispatched.map(message => message.id), ['2021']);
 });
 
+test('an ineligible locked sibling does not trigger repeat generation discovery', OPTIONS, async t => {
+  const f = startup(t);
+  const locked = addThread(f, '2010', { locked: true });
+  stubListing(f, async () => listing());
+  await f.start();
+  rebindForDiscovery(f, '2020');
+  f.histories.set(f.child.id, [f.message('2021')]);
+  let listings = 0;
+  stubListing(f, async () => { listings++; return listing(locked, f.child); });
+  const recovery = await f.gateway.recoverTransport('fixture binding wake');
+  await drainStartup(f);
+  assert.equal(recovery.error, undefined);
+  assert.deepEqual(f.dispatched.map(message => message.id), ['2021']);
+  assert.equal(f.state.getThreadEnrollment(locked.id), null);
+  await f.gateway.recoverTransport('another pass');
+  assert.equal(listings, 1);
+});
+
 for (const change of ['successor', 'unbind', 'stop']) {
   test(`a generation listing cannot commit stale enrollments after ${change}`, OPTIONS, async t => {
     const f = startup(t);

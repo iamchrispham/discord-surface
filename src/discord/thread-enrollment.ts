@@ -35,15 +35,19 @@ export interface ThreadChannel {
   messages?: { fetch: (options: unknown, cacheOptions?: unknown) => Promise<unknown> };
 }
 
+export class ThreadQualificationError extends Error {}
+
 export function assertPublicThread(channel: ThreadChannel | null, binding: ThreadBinding, threadId: string, user: unknown): asserts channel is ThreadChannel {
   const { ChannelType } = discord();
   if (!channel || channel.id !== threadId || channel.type !== ChannelType.PublicThread ||
       channel.guildId !== binding.guildId || channel.parentId !== binding.channelId) {
-    throw new Error('Thread must be a public thread under the bound parent in the configured guild');
+    throw new ThreadQualificationError('Thread must be a public thread under the bound parent in the configured guild');
   }
-  if (channel.locked === true) throw new Error('Thread is locked');
+  if (channel.locked === true) throw new ThreadQualificationError('Thread is locked');
   const permission = historyPermission(channel, user, true);
-  if (!permission.known || !permission.allowed) throw new Error('Thread requires view, history and thread-send permissions');
+  if (!permission.known || !permission.allowed) {
+    throw new ThreadQualificationError('Thread requires view, history and thread-send permissions');
+  }
 }
 
 interface ThreadStateOwner {
