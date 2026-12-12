@@ -923,7 +923,7 @@ class DiscordGateway {
         this.threadDiscoveryWakes.has(binding.channelId)) return;
     const { channelId } = binding;
     const retryKey = `thread discovery ${channelId}`;
-    if (this.recoveryHandoff.keys().includes(retryKey)) return;
+    if (this.recoveryHandoff.isRetrying(retryKey)) return;
     const rerun = () => this.catchUpLiveIntake({ channelId }, { includeEnrolledThreads: true });
     this.threadDiscoveryWakes.add(channelId);
     const work = rerun()

@@ -118,6 +118,33 @@ test('failed generation discovery backs off and retries without an event', OPTIO
   assert.deepEqual(f.dispatched.map(message => message.id), ['2021']);
 });
 
+test('a recovered listing failure does not suppress the next generation poll', OPTIONS, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const f = startup(t);
+  stubListing(f, async () => listing());
+  await f.start();
+  rebindForDiscovery(f, '2020');
+  let requests = 0;
+  stubListing(f, async () => {
+    if (++requests === 1) throw new Error('fixture listing unavailable');
+    return listing();
+  });
+  t.mock.timers.tick(100);
+  await Promise.all([...f.gateway.inFlight]);
+  t.mock.timers.tick(1000);
+  await f.gateway.recoveryHandoff.idle();
+  assert.equal(requests, 2);
+
+  rebindForDiscovery(f, '2022', NATIVE);
+  f.histories.set(f.child.id, [f.message('2024')]);
+  stubListing(f, async () => listing(f.child));
+  t.mock.timers.tick(100);
+  await Promise.all([...f.gateway.inFlight]);
+  await f.gateway.consumer.waitForNativeWork();
+  assert.deepEqual(f.dispatched.map(message => message.id), ['2024']);
+  assert.equal(f.state.getMessage('2024')?.generation, 3);
+});
+
 test('reconnect recovers after a failed generation listing without a thread event', OPTIONS, async t => {
   const f = startup(t);
   stubListing(f, async () => listing());
