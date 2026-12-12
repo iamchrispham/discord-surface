@@ -880,10 +880,14 @@ acted on, or answered the input. When the Gateway handles the same message again
 one more receipt attempt under the original binding if the first attempt recorded that its
 Discord write never began. The receipt can appear after the session has already answered.
 Permission refusals, uncertain sends and older records without proof that the write never began
-stay closed. So does a receipt whose initial stored channel lookup was rate limited and left its
-thread unavailable. If the retry's own channel read fails, the Gateway closes the receipt with
-the failure reason and leaves thread availability alone. It refreshes the target thread before
-retrying and records an archived thread as the reason for skipping the write. The final check
+stay closed. The Gateway runs one receipt attempt at a time per destination. After a rate limit,
+it holds further receipt requests to that destination until Discord's wait expires, including
+across a Gateway restart. A response with no wait uses one second. A replay during the wait
+does not spend the receipt's retry. A rate-limited delivery lookup leaves the thread's availability
+alone. A rate-limited history recovery lookup leaves coverage pending for the next recovery pass.
+If the retry's own channel read fails, the Gateway closes the receipt with the failure reason.
+It refreshes the target thread before retrying and records an archived thread as the reason for
+skipping the write. The final check
 narrows the window. Discord can still archive the thread after that check and before accepting
 the write. Rejected input gets no receipt attempt.
 
@@ -1552,7 +1556,9 @@ The producer and local Gateway decision path are implemented. Gateway button con
 callback custody and gates canonical settlement, original-question projection, and native
 continuation on Gateway readiness. Live Discord delivery and native-session return remain
 separate qualification boundaries. A sent presentation is not proof that a click reached the
-native session.
+native session. Failed question posts and answer edits keep a reason in the decision receipts.
+Reopening a question keeps the original post outcome. An edit failure leaves the canonical
+answer and its native hand-off intact.
 
 Write a request file using the channel, native ID and generation returned by your binding. Use a
 stable namespace and request ID for each question:

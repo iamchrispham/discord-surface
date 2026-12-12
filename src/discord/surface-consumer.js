@@ -21,7 +21,9 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     agentCredential = () => null, agentAttachmentFetch = globalThis.fetch,
     agentAttachmentTimeoutMs = RECOVERY_LIMITS.timeoutMs, agentBotId = () => null, readyForLiveIntake = null, courierRoute = null,
     onUnrecordedReply = null, onNotSubmitted = null, onUnsettledHold = null } = options;
-  const { issueTransportReceipt, launchTransportReceipt, waitForReceipts } = createTransportReceiptDelivery({ state, sendTransportReceipt, trackReceipt });
+  const { issueTransportReceipt, launchTransportReceipt, waitForReceipts } = createTransportReceiptDelivery({
+    state, sendTransportReceipt, trackReceipt, stopping: observeOptions.stopping
+  });
   const { abortNativeWork, enqueueOwnerWork, existingNativeWork, hasCurrentNativeAcknowledgment, holdOnReadFailure, refreshCourierCustodyBlock, refreshNativeWorkChannel, recheckOwnerHolds, releaseAcknowledged, releaseHandledWithoutPost, startNativeWork, waitForNativeWork, retryRetiredCourierWork } = createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold, stopping: observeOptions.stopping });
   const { serializeIntake, releaseIntake } = createIntakeSerialization({ recoveryKind, recoveryError });
   const deliverReply = createReplyDelivery({ state, sendReply, prepareReply, ACK_WAITING, MESSAGE_STATES, classifyReplyError, onUnrecordedReply });

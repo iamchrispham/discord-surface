@@ -2,6 +2,7 @@ const discord = () => require('discord.js') as typeof import('discord.js');
 import { CODEX_VALIDATION_KINDS } from '../native-transcript';
 import {
   classifyRecoveryFailure,
+  discordRateLimit,
   failedThreadLookupState,
   isDeletedChannelError,
   isPreAdoptionRetryableThread,
@@ -201,6 +202,7 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
   const startingAfter = after;
   const startingLastSeenId = enrollment.lastSeenId;
   let recoveryAttempted = false;
+  let channelResolved = false;
   try {
     const channel = await wait(() => {
       if (!checkpointOnly) {
@@ -213,6 +215,7 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
       recoveryAttempted = true;
       return recoveryFetch(() => gateway.client.channels.fetch(enrollment.threadId));
     }, signal, deadline);
+    channelResolved = true;
     if (!current()) return false;
     assertPublicThread(channel, binding, enrollment.threadId, gateway.client.user);
     if (!gateway.fetchHistoryInjected && typeof channel.messages?.fetch !== 'function') throw new Error('Thread history fetch is unavailable');
@@ -345,6 +348,7 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
     return readyBoundary?.state === THREAD_STATES.READY;
   } catch (error) {
     if (!current()) return false;
+    if (!channelResolved && discordRateLimit(error)) return false;
     if (isDeletedChannelError(error)) {
       gateway.state.retireDeletedThread(enrollment.threadId);
       return false;

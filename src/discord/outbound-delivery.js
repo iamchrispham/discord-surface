@@ -1,6 +1,6 @@
 'use strict';
 
-const { caughtError, failedDeliveryLookupState, isDeletedChannelError } = require('./recovery-fetch');
+const { caughtError, discordRateLimit, failedDeliveryLookupState, isDeletedChannelError } = require('./recovery-fetch');
 const { assertReceiptThreadOpen } = require('./transport-receipts');
 const { manifestFiles } = require('../direct-post-file');
 
@@ -18,6 +18,7 @@ async function fetchReplyChannel(client, channelId) {
 function createOutboundDeliveryHandlers({ bindingIdentityMatches, classifyRecoveryFailure, isRetryableFetchBoundary, recoveryFetch, assertPublicThread, storedChannelMatches, readDirectPostFileSnapshot, classifyReplyError, waitForAcknowledgment }) {
   return {
     markThreadDeliveryUnavailable(message, error) {
+    if (discordRateLimit(error)) return;
     const stored = this.state.getMessage(message.id);
     if (!stored?.deliveryChannelId || stored.deliveryChannelId === stored.channelId) return;
     const binding = this.state.getBinding(stored.channelId);

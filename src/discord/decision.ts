@@ -1,6 +1,6 @@
 import { PROVIDERS, type AgentProvider } from '../agent-message';
 import {
-  decodeDecisionCustomId,
+  decisionTransportFailure, decodeDecisionCustomId,
   parseComponentInteraction,
   sendComponentCallback,
   sendInteractionCallback,
@@ -82,7 +82,7 @@ export interface DecisionConsumerState {
     reason?: DecisionReason;
     click: DecisionClick | null;
   };
-  recordDecisionProjectionOutcome(interactionId: string, outcome: DecisionTransportOutcome): unknown;
+  recordDecisionProjectionOutcome(interactionId: string, outcome: DecisionTransportOutcome, reason?: string): unknown;
   getMessage(messageId: string): DecisionMessage | null;
   listDecisionPendingWork(): DecisionClick[];
   settleDecisionAnswer?(interactionId: string): unknown;
@@ -335,15 +335,15 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
   async function project(click: DecisionClick, presentation: DecisionPresentation, signal?: AbortSignal): Promise<void> {
     if (click.projectionOutcome || !click.canonical?.materialized || !click.canonical.answer) return;
     if (typeof options.project !== 'function') {
-      state.recordDecisionProjectionOutcome(click.interactionId, DECISION_TRANSPORT_OUTCOMES.NOT_SENT);
+      state.recordDecisionProjectionOutcome(click.interactionId, DECISION_TRANSPORT_OUTCOMES.NOT_SENT, 'Discord decision edit is unavailable');
       return;
     }
     try {
       await options.project({ click, presentation, answer: click.canonical.answer }, signal);
       state.recordDecisionProjectionOutcome(click.interactionId, DECISION_TRANSPORT_OUTCOMES.SENT);
     } catch (error) {
-      const outcome = transportOutcome((error as { outcome?: unknown })?.outcome);
-      state.recordDecisionProjectionOutcome(click.interactionId, outcome);
+      const failure = decisionTransportFailure(error);
+      state.recordDecisionProjectionOutcome(click.interactionId, transportOutcome(failure.outcome), failure.reason);
     }
   }
 

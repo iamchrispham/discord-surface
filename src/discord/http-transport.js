@@ -19,7 +19,8 @@ async function readRetryAfter(response) {
   }
   try {
     const body = await response?.json?.();
-    const bodySeconds = Number(body?.retry_after);
+    const value = body?.retry_after;
+    const bodySeconds = typeof value === 'number' || (typeof value === 'string' && value.trim()) ? Number(value) : NaN;
     if (Number.isFinite(bodySeconds) && bodySeconds >= 0) {
       return { raw: body.retry_after, milliseconds: Math.ceil(bodySeconds * 1000) };
     }
@@ -84,10 +85,12 @@ async function sendDiscordMessage({ token, channelId, content, nonce, signal, ti
       throw failure;
     }
     if (!response?.ok) {
+      const retryAfter = response?.status === 429 ? await readRetryAfter(response) : null;
       await cancelResponseBody(response);
       const error = new Error('Discord direct post request rejected');
       error.status = response?.status;
       error.outcome = response?.status === 429 ? 'rate_limited' : [400, 401, 403, 404].includes(response?.status) ? 'not_sent' : 'unknown';
+      if (retryAfter) error.retryAfterMs = retryAfter.milliseconds;
       throw error;
     }
     let body;

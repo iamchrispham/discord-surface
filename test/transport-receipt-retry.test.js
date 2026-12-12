@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const { SurfaceState, MESSAGE_STATES } = require('../src/state');
 const { THREAD_STATES } = require('../src/state/thread-enrollment');
 const { deriveLiaisonFacts, rawReceiptFor } = require('../src/liaison');
+const { createSurfaceConsumer, DiscordGateway } = require('../src/discord');
 const { fixture, SUCCESSOR } = require('./issue-thread-fixture');
 
 function accept(f, id) {
@@ -71,29 +72,146 @@ test('a permission refusal stays closed across duplicate Gateway events', { time
   assert.equal(savedReactions(f).length, 0);
 });
 
-test('a stored channel lookup stays closed after a rate limit makes the thread unavailable', { timeout: 15_000 }, async t => {
+test('a rate-limited stored channel lookup leaves the enrolled route ready for a healthy replay', { timeout: 15_000 }, async t => {
   const f = fixture(t); f.ready();
   const stored = accept(f, '101');
   let reads = 0;
   f.client.channels.fetch = async () => {
-    if (++reads === 1) throw Object.assign(new Error('channel lookup rate limited'), { status: 429 });
+    if (++reads === 1) throw Object.assign(new Error('channel lookup rate limited'), { status: 429, retryAfterMs: 0 });
     return f.child;
   };
   await f.gateway.consumer.issueTransportReceipt(stored);
-  assert.equal(f.state.getThreadEnrollment(f.child.id).state, THREAD_STATES.UNAVAILABLE);
-  await replay(f, f.message('101'));
-  assert.equal(reads, 1);
-
-  f.state.markThreadBoundary(f.child.id, THREAD_STATES.READY, 'child recovered', null, null, f.state.getBinding(f.parent.id));
-  await f.gateway.consumer.issueTransportReceipt(stored);
-  assert.equal(reads, 1, 'the old receipt must remain closed when channel reads are healthy');
-  assert.equal(savedReactions(f).length, 0);
+  assert.equal(f.state.getThreadEnrollment(f.child.id).state, THREAD_STATES.READY);
   const raw = rawReceiptFor(f.state, '101');
   assert.equal(raw.transport.outcome.outcome, 'not_sent');
-  assert.notEqual(raw.transport.outcome.retryable, true);
+  assert.equal(raw.transport.outcome.retryable, true);
   const fact = deriveLiaisonFacts(raw).facts.find(item => item.id === 'receipt-outcome');
   assert.match(fact.text, /not sent because the target lookup was rate limited/);
+  await replay(f, f.message('101'));
+  assert.equal(reads, 2);
+  assert.equal(savedReactions(f).length, 1);
+  assert.equal(receipt(f).outcome.outcome, 'sent');
 });
+
+test('one thread lookup establishes a wait for twenty simultaneous receipts and their replays', { timeout: 15_000 }, async t => {
+  const f = fixture(t); f.ready();
+  const messages = Array.from({ length: 20 }, (_, i) => accept(f, String(101 + i)));
+  let reads = 0;
+  let limited = true;
+  f.client.channels.fetch = async () => {
+    reads += 1;
+    if (limited) throw Object.assign(new Error('channel lookup rate limited'), { status: 429, retryAfterMs: 60_000 });
+    return f.child;
+  };
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  await Promise.all(messages.map(message => f.gateway.consumer.issueTransportReceipt(message)));
+  await Promise.all(messages.map(message => f.gateway.consumer.issueTransportReceipt(message, { retryOnly: true })));
+  assert.equal(reads, 1);
+  assert.equal(receipt(f).outcome.outcome, 'not_sent');
+  assert.equal(receipt(f, '120').outcome.retryable, true);
+
+  await f.gateway.stop();
+  const reopened = new SurfaceState(f.state.dbPath);
+  t.after(() => reopened.close());
+  const replacement = new DiscordGateway({ state: reopened, client: f.client, providers: {} });
+  t.after(() => replacement.stop());
+  limited = false;
+  t.mock.timers.tick(59_999);
+  await replacement.consumer.issueTransportReceipt(messages[0], { retryOnly: true });
+  assert.equal(reads, 1);
+  assert.notEqual(reopened.getTransportReceipt('101').attempt.retry, true);
+  t.mock.timers.tick(1);
+  await replacement.consumer.issueTransportReceipt(messages[0], { retryOnly: true });
+  await replacement.consumer.issueTransportReceipt(messages[0], { retryOnly: true });
+  assert.equal(reads, 2);
+  assert.equal(reopened.getTransportReceipt('101').outcome.outcome, 'sent');
+  assert.equal(savedReactions(f).length, 1);
+});
+
+test('a receipt write retry-after limits its own thread without replaying that write', { timeout: 15_000 }, async t => {
+  const f = fixture(t); f.ready();
+  const sibling = f.makeChannel('3000', f.child.type);
+  f.state.enrollThread({ threadId: sibling.id, parentChannelId: f.parent.id, guildId: 'guild', adoptionCutoff: '0' }, f.state.getBinding(f.parent.id));
+  f.state.setThreadBaseline(sibling.id, null, f.state.getBinding(f.parent.id));
+  f.state.markThreadBoundary(sibling.id, THREAD_STATES.READY, 'fixture adoption', null, null, f.state.getBinding(f.parent.id));
+  accept(f, '101');
+  accept(f, '102');
+  assert.equal(f.state.acceptDiscordMessage({
+    id: '103', channelId: sibling.id, guildId: 'guild', authorId: 'operator', content: 'sibling question'
+  }).accepted, true);
+  f.gateway.discordToken = 'fixture-token';
+  f.client.rest = {};
+  const writes = [];
+  t.mock.method(globalThis, 'fetch', async url => {
+    writes.push(new URL(url).pathname.split('/')[4]);
+    return writes.length === 1
+      ? new Response(null, { status: 429, headers: { 'retry-after': '2.125' } })
+      : new Response(null, { status: 204 });
+  });
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  await f.gateway.consumer.issueTransportReceipt(f.message('101'));
+  await f.gateway.consumer.issueTransportReceipt(f.message('103', sibling));
+  t.mock.timers.tick(2_124);
+  await f.gateway.consumer.issueTransportReceipt(f.message('102'));
+  assert.deepEqual(writes, [f.child.id, sibling.id]);
+  t.mock.timers.tick(1);
+  await f.gateway.consumer.issueTransportReceipt(f.message('101'), { retryOnly: true });
+  await f.gateway.consumer.issueTransportReceipt(f.message('102'), { retryOnly: true });
+  assert.deepEqual(writes, [f.child.id, sibling.id, f.child.id]);
+  assert.equal(receipt(f).outcome.outcome, 'rate_limited');
+  assert.equal(receipt(f, '102').outcome.outcome, 'sent');
+});
+
+test('a queued replay retains its retry when a wrapped SDK error sets a longer wait', { timeout: 15_000 }, async t => {
+  const f = fixture(t); f.ready();
+  accept(f, '101');
+  const first = f.message('101');
+  const second = accept(f, '102');
+  const reads = [];
+  const throttle = Promise.withResolvers();
+  const readStarted = Promise.withResolvers();
+  f.client.channels.fetch = async (_id, options) => {
+    reads.push(Boolean(options?.force));
+    if (reads.length === 1) {
+      readStarted.resolve();
+      return throttle.promise;
+    }
+    return f.child;
+  };
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const fetchMessage = f.child.messages.fetch;
+  f.child.messages.fetch = async () => { throw Object.assign(new Error('message target absent'), { status: 404 }); };
+  await f.gateway.consumer.issueTransportReceipt(first);
+  f.child.messages.fetch = fetchMessage;
+  assert.equal(receipt(f).outcome.retryable, true);
+  const other = f.gateway.consumer.issueTransportReceipt(second);
+  await readStarted.promise;
+  const replay = f.gateway.consumer.issueTransportReceipt(first, { retryOnly: true });
+  throttle.reject({ outcome: 'rate_limited', cause: { name: 'RateLimitError', retryAfter: 2500, timeToReset: 1000 } });
+  await Promise.all([other, replay]);
+  assert.deepEqual(reads, [false]);
+  assert.notEqual(receipt(f).attempt.retry, true);
+  t.mock.timers.tick(2_499);
+  await f.gateway.consumer.issueTransportReceipt(first, { retryOnly: true });
+  assert.deepEqual(reads, [false]);
+  t.mock.timers.tick(1);
+  await f.gateway.consumer.issueTransportReceipt(first, { retryOnly: true });
+  assert.deepEqual(reads, [false, true]);
+  assert.equal(receipt(f).outcome.outcome, 'sent');
+});
+
+for (const [status, lookupFailure] of [[404, 'not_found'], [429, 'rate_limited']]) {
+  test(`fallback receipt target fetch preserves ${lookupFailure}`, { timeout: 15_000 }, async t => {
+    const f = fixture(t); f.ready();
+    accept(f, '101');
+    const consumer = createSurfaceConsumer({ state: f.state });
+    f.child.messages.fetch = async () => { throw Object.assign(new Error('target fetch failed'), { status }); };
+    await consumer.issueTransportReceipt(f.message('101'));
+    assert.equal(receipt(f).outcome.lookupFailure, lookupFailure);
+    assert.equal(receipt(f).outcome.outcome, 'not_sent');
+    assert.equal(savedReactions(f).length, 0);
+  });
+}
 
 test('a rate-limited receipt retry leaves the thread ready for the next operator message', { timeout: 15_000 }, async t => {
   const f = fixture(t); f.ready();

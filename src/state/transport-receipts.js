@@ -12,6 +12,19 @@ function receiptRetryRouteIsCurrent(message, attempt, check) {
     ![THREAD_STATES.GAP, THREAD_STATES.UNAVAILABLE].includes(check.enrollment?.state);
 }
 
+const rateLimitKey = channelId => `transport-receipt-rate-limit:${channelId}`;
+const receiptDestination = message => message.deliveryChannelId || message.channelId;
+
+function activeReceiptWait(state, message) {
+  const key = rateLimitKey(receiptDestination(message));
+  const row = state.db.prepare('SELECT value FROM meta WHERE key=?').get(key);
+  if (!row) return null;
+  const until = Number(row.value);
+  if (Number.isSafeInteger(until) && until > Date.now()) return until;
+  state.db.prepare('DELETE FROM meta WHERE key=?').run(key);
+  return null;
+}
+
 function createTransportReceiptHandlers({
   assertText, BindingError, MESSAGE_STATES, INTERACTION_TRANSPORT, READINESS, bindingMatchesExpected,
   parseJson, TRANSPORT_RECEIPT_ATTEMPT, TRANSPORT_RECEIPT_OUTCOME, TRANSPORT_RECEIPT_OUTCOMES, NOT_SUBMITTED_NOTICE_RECEIPTS,
@@ -49,7 +62,7 @@ function createTransportReceiptHandlers({
     return { messageId, attempt, outcome };
   },
 
-  beginTransportReceipt(messageId, { transport = null, ownerPid = null, ownerIdentity = null, inTransaction = false, retryOnly = false } = {}) {
+  beginTransportReceipt(messageId, { transport = null, ownerPid = null, ownerIdentity = null, inTransaction = false, retryOnly = false, deferRetry = false } = {}) {
     assertText(messageId, 'messageId', 128);
     const begin = () => {
       const existing = this.getTransportReceipt(messageId, transport);
@@ -68,6 +81,8 @@ function createTransportReceiptHandlers({
       if (retry && !receiptRetryRouteIsCurrent(message, existing.attempt, check)) {
         return { started: false, ...existing, reason: 'retry-not-authorized' };
       }
+      if (retry && deferRetry) return { started: false, ...existing, reason: 'retry-deferred' };
+      if (retry && activeReceiptWait(this, message)) return { started: false, ...existing, reason: 'rate-limited' };
       if (!check.current) {
         const detail = { nonce: transportReceiptNonce(messageId), outcome: 'stale', reason: 'authorization revoked before receipt attempt' };
         this.receipt(messageId, TRANSPORT_RECEIPT_OUTCOME, detail);
@@ -104,7 +119,8 @@ function createTransportReceiptHandlers({
       const message = this.getMessage(messageId);
       const check = message ? this.currentMessageBinding(message) : null;
       if (!check?.current || !bindingMatchesExpected(check.binding, expectedBinding)) return null;
-      return { message, binding: check.binding, attempt: record.attempt, nonce: record.attempt.nonce };
+      const rateLimitedUntil = record.attempt.transport ? null : activeReceiptWait(this, message);
+      return { message, binding: check.binding, attempt: record.attempt, nonce: record.attempt.nonce, rateLimitedUntil };
     });
   },
 
@@ -116,8 +132,14 @@ function createTransportReceiptHandlers({
       if (!record?.attempt) throw new BindingError('transport receipt attempt is unknown');
       if (record.outcome) return record;
       const next = { ...detail, nonce: record.attempt.nonce, outcome };
-      if (transport === null && next.retryable === true) {
+      if (transport === null && (next.retryable === true || Number.isSafeInteger(next.rateLimitedUntil))) {
         const message = this.getMessage(messageId);
+        if (message && Number.isSafeInteger(next.rateLimitedUntil) && next.rateLimitedUntil > Date.now()) {
+          const key = rateLimitKey(receiptDestination(message));
+          this.db.prepare(`INSERT INTO meta (key, value) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value
+            WHERE CAST(excluded.value AS INTEGER) > CAST(meta.value AS INTEGER)`).run(key, String(next.rateLimitedUntil));
+        }
         if (record.attempt.retry === true || !message || message.state === MESSAGE_STATES.REJECTED ||
             !receiptRetryRouteIsCurrent(message, record.attempt, this.currentMessageBinding(message))) {
           delete next.retryable;
