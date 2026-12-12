@@ -86,6 +86,7 @@ export interface DecisionConsumerState {
   recordDecisionProjectionOutcome(interactionId: string, outcome: DecisionTransportOutcome, reason?: string): unknown;
   getMessage(messageId: string): DecisionMessage | null;
   listDecisionPendingWork(): DecisionClick[];
+  listDecisionAnswersFromRetiredThreads?(): DecisionClick[];
   decisionRecoveryWork?(channelIds: Set<string> | null): DecisionClick[];
 }
 
@@ -366,9 +367,6 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
     const presentation = state.getDecisionPresentation(click.presentationId);
     if (!presentation) return invalidResult(DECISION_REASONS.UNKNOWN_PRESENTATION);
     let current = state.getDecisionClick(click.interactionId) || click;
-    if (current.state === DECISION_STATES.TERMINAL && !current.nativeReturn) {
-      return { handled: true, accepted: true, click: current, canonical: current.canonical, message: null };
-    }
     const canonical = await settleAndRead(current, presentation, signal);
     current = state.getDecisionClick(click.interactionId) || current;
     if (!canonical && !current.canonical) return { ...invalidResult(DECISION_REASONS.CANONICAL_RESULT_CONFLICT), click: current };
@@ -448,8 +446,10 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
 
   async function recover(signal?: AbortSignal, channelIds: Set<string> | null = null): Promise<DecisionClick[]> {
     const pending = signal?.aborted ? null : state.decisionRecoveryWork?.(channelIds);
-    const work = pending ?? state.listDecisionPendingWork()
-      .filter(click => !channelIds || channelIds.has(click.channelId) || channelIds.has(click.binding.channelId));
+    const inScope = (click: DecisionClick) => !channelIds || channelIds.has(click.channelId) || channelIds.has(click.binding.channelId);
+    // Retirement closes Discord work while still allowing the canonical answer and parent notice to be recorded.
+    const retired = signal?.aborted ? [] : state.listDecisionAnswersFromRetiredThreads?.() ?? [];
+    const work = [...(pending ?? state.listDecisionPendingWork().filter(inScope)), ...retired.filter(inScope)];
     const remaining: DecisionClick[] = [];
     let failed = false;
     let failure: unknown;

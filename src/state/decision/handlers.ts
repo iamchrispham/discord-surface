@@ -440,9 +440,6 @@ export function createDecisionHandlers(): DecisionHandlers {
       return state.transaction(() => {
         const click = clickFor(state, id);
         if (!click) return { accepted: false, reason: DECISION_REASONS.UNKNOWN_INTERACTION, click: null };
-        if (click.state === DECISION_STATES.TERMINAL && !click.canonical?.materialized) {
-          return { accepted: false, reason: DECISION_REASONS.THREAD_UNAVAILABLE, click: mutableClickOutput(click) };
-        }
         const presentation = presentationFor(state, click.presentationId);
         if (!presentation) return { accepted: false, reason: DECISION_REASONS.UNKNOWN_PRESENTATION, click: mutableClickOutput(click) };
         if (result.qid !== presentation.qid || result.questionGeneration !== presentation.questionGeneration || result.target !== presentation.target) {
@@ -527,6 +524,13 @@ export function createDecisionHandlers(): DecisionHandlers {
     },
 
     recordRetiredClick,
+
+    retiredThreadAnswers(state) {
+      if (!state.db.prepare('SELECT 1 FROM receipts WHERE kind=? LIMIT 1').all(DECISION_RECEIPT_KINDS.THREAD_RETIREMENT).length) return [];
+      return [...snapshot(state).retired]
+        .filter(click => !click.nativeReturn && !click.canonical?.materialized)
+        .map(mutableClickOutput);
+    },
 
     recordAnswerHandOff(state, interactionId, delivered, { click, reportUnreadable = true, requireClickEvidence = false, deletedThread = false } = {}) {
       if (requireClickEvidence && !click && !state.db.prepare(`SELECT 1 FROM receipts WHERE kind IN (?, ?) AND

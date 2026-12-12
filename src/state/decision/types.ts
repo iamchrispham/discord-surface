@@ -343,6 +343,7 @@ export interface DecisionHandlers {
   threadRetirementClicks(state: DecisionStateStore, threadId: string, parentChannelId: string):
     { clicks: Map<string, DecisionClick>; pendingIds: string[] };
   recordRetiredClick(state: DecisionStateStore, click: DecisionClick): void;
+  retiredThreadAnswers(state: DecisionStateStore): DecisionClick[];
   recordAnswerHandOff(state: DecisionStateStore, interactionId: string, delivered: boolean,
     options?: { click?: DecisionClick | null; reportUnreadable?: boolean; requireClickEvidence?: boolean; deletedThread?: boolean }): void;
   pendingWork(state: DecisionStateStore): DecisionClick[];
@@ -403,4 +404,5 @@ export interface MutableClick {
 export interface Snapshot {
   presentations: Map<string, MutablePresentation>;
   clicks: Map<string, MutableClick>;
+  retired: Set<MutableClick>;
 }

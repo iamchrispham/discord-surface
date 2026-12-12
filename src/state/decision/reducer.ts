@@ -359,7 +359,7 @@ export function snapshot(state: DecisionStateStore): Snapshot {
     }
   }
   for (const click of retired) click.state = DECISION_STATES.TERMINAL;
-  return { presentations, clicks };
+  return { presentations, clicks, retired };
 }
 
 // A click is done only when its hand-off has ended and its button edit is recorded, in whichever order the two were written.

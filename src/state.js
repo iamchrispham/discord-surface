@@ -1150,6 +1150,10 @@ class SurfaceState {
     return decisionHandlers.threadRetirementClicks(this, threadId, parentChannelId);
   }
 
+  listDecisionAnswersFromRetiredThreads() {
+    return decisionHandlers.retiredThreadAnswers(this);
+  }
+
   getTransportReceipt(messageId, transport = null) { return transportReceiptHandlers.getTransportReceipt.apply(this, arguments); }
 
   beginTransportReceipt(messageId, options = {}) { return transportReceiptHandlers.beginTransportReceipt.apply(this, arguments); }

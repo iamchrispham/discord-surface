@@ -1770,6 +1770,8 @@ can be confirmed, the recorded answer stays on file and the click stops waiting 
 Deletion settles a held click as soon as the Gateway records the deletion, even if the answer
 already reached the session or the click has yet to record an answer. If the button edit has no
 recorded outcome, the click records it as unknown because the edit may already have started.
+An answer still waiting for canonical settlement can be recorded as failed on recovery. That
+pass can send the parent notice and skips the deleted thread's button edit.
 If a thread is deleted while its answer is being delivered or delivery is uncertain, the click ends
 without confirmed delivery. The session may still have taken the answer. The parent-channel notice
 says delivery could not be confirmed. See [issue #696](https://github.com/iamchrispham/discord-surface/issues/696).

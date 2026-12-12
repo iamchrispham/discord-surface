@@ -306,6 +306,8 @@ test('a thread click whose thread is deleted before its answer is written settle
   const before = gateway(f, { ready: false });
   assert.equal((await before.gateway.handleInteraction(click(presentation, 'orphaned-click', 0), signal())).accepted, true);
   f.state.retireDeletedThread(THREAD);
+  assert.deepEqual(f.state.listDecisionPendingWork(), []);
+  assert.equal(f.state.getMessage('orphaned-click'), null);
   const after = gateway(f);
   await reconcile(after, [THREAD]);
   await after.gateway.decisionRecoveryPromise;
@@ -314,6 +316,9 @@ test('a thread click whose thread is deleted before its answer is written settle
   assert.deepEqual([answer.state, answer.error, answer.deliveryChannelId], ['reply_failed', `Discord thread ${THREAD} was deleted`, THREAD]);
   assert.equal(answer.decisionResult.answer, 'close');
   assert.equal(f.state.getDecisionClick('orphaned-click').nativeReturn.outcome, 'rejected');
+  assert.equal(f.state.getDecisionClick('orphaned-click').projectionOutcome, 'unknown');
+  assert.deepEqual(after.fetched.filter(channelId => channelId === THREAD), []);
+  assert.deepEqual(after.edits, []);
   assert.deepEqual(after.dispatches, []);
   assert.ok(f.state.listReceipts().some(row => row.kind === 'thread-deleted-outcome' && row.discord_id === 'orphaned-click'));
   assert.deepEqual(after.notices.map(notice => [notice.channelId, notice.reply]), [['channel', undefined]]);
@@ -1611,6 +1616,7 @@ test('W1 thread deletion settles clicks in every answer state without replaying 
         g.gateway.boundThreadDelete({ id: THREAD });
         const pending = f.state.listDecisionPendingWork().map(work => work.interactionId);
         const after = f.state.getDecisionClick(id);
+        assert.deepEqual([f.state.getMessage(id)?.state ?? null, after.nativeReturn?.outcome ?? null], outcomes);
         const changeCount = () => f.state.db.prepare('SELECT total_changes() AS count').get().count;
         const beforeRepeat = [changeCount(), ...g.lines];
         const stderr = row.mock.method(process.stderr, 'write', () => true);
@@ -1636,7 +1642,10 @@ test('W1 thread deletion settles clicks in every answer state without replaying 
           dispatches: restarted.dispatches
         }, { pending: [], fetches: [], edits: [], dispatches: [] });
         assert.equal(after.projectionOutcome, edit ?? 'unknown');
-        assert.deepEqual([f.state.getMessage(id)?.state ?? null, after.nativeReturn?.outcome ?? null], outcomes);
+        const recovered = f.state.getDecisionClick(id);
+        const answerAfterRecovery = answerState === null && edit === null ? [S.REPLY_FAILED, 'rejected'] : outcomes;
+        assert.deepEqual([f.state.getMessage(id)?.state ?? null, recovered.nativeReturn?.outcome ?? null], answerAfterRecovery);
+        assert.deepEqual(f.state.listDecisionPendingWork(), []);
         if (edit) assert.deepEqual(editReceipts(), beforeEdit);
       });
     }
