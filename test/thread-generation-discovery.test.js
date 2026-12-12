@@ -118,7 +118,7 @@ for (const route of ['rebind', 'rebind after unbind', 'direct conductor', 'from-
       f.histories.set(child.id, [old, atFence, current]);
       if (inactive || heldAndListed) {
         f.gateway.boundMessage(current);
-        assert.deepEqual(f.gateway.autoEnrollments.get(child.id)?.map(item => item.id),
+        assert.deepEqual(f.gateway.autoEnrollments.get(child.id)?.waiting.map(item => item.id),
           inactive ? [] : [old.id, current.id]);
       }
       if (inactive) {

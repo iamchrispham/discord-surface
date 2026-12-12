@@ -356,7 +356,7 @@ test('messages that reach a stalled enrollment past the ceiling are logged, not 
   f.gateway.boundMessage(sent[0]);
   await started;
   for (const message of sent.slice(1)) f.gateway.boundMessage(message);
-  assert.equal(f.gateway.autoEnrollments.get(f.child.id).length, HELD_LIMIT);
+  assert.equal(f.gateway.autoEnrollments.get(f.child.id).waiting.length, HELD_LIMIT);
   assert.deepEqual(notHeldIds(logs, f.child.id), ['6101', '6102']);
   releaseFetch();
   await settle(f);

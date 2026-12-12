@@ -104,6 +104,7 @@ export function isAutoEnrollableThread(state: Pick<ThreadStateOwner, 'getBinding
 interface HistoryMessage { id: string; [key: string]: unknown }
 interface ThreadGateway {
   state: ThreadStateOwner;
+  retireDeletedThread?: (id: string) => ThreadEnrollment | null;
   client: { user: unknown; channels: { fetch(id: string): Promise<ThreadChannel | null> } };
   recoveryTimeoutMs: number;
   historyMaxPages: number;
@@ -369,7 +370,8 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
     if (!current()) return false;
     if (!channelResolved && discordRateLimit(error)) return false;
     if (isDeletedChannelError(error)) {
-      gateway.state.retireDeletedThread(enrollment.threadId);
+      if (gateway.retireDeletedThread) gateway.retireDeletedThread(enrollment.threadId);
+      else gateway.state.retireDeletedThread(enrollment.threadId);
       return false;
     }
     if (!checkpointOnly) {

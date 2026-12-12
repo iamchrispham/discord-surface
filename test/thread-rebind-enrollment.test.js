@@ -69,6 +69,56 @@ function assertTakenIn(f, ids, all, nativeId = SUCCESSOR) {
   assert.deepEqual(f.dispatched.map(row => row.id).sort(), [...ids].sort(), 'messages dispatched once');
 }
 
+for (const missing of ['delete event', 'unknown channel response', 'delete during fetch']) {
+  test(`${missing} releases the held copy of an unenrolled thread`, OPTIONS, async t => {
+    const f = setup(t);
+    const message = f.message(11);
+    const first = pauseEnrollment(f, missing === 'unknown channel response'
+      ? Object.assign(new Error('Unknown Channel'), { code: 10003 })
+      : new Error('initial fetch failed'));
+    t.after(first.finish);
+    f.gateway.boundMessage(message);
+    await first.entered;
+    if (missing === 'delete during fetch') f.listeners.get('threadDelete')(f.child);
+    first.finish();
+    await settle(f.gateway);
+    if (missing === 'delete event') {
+      assert.equal(f.gateway.autoEnrollmentRetries.has(f.child.id), true);
+      f.listeners.get('threadDelete')(f.child);
+    }
+    assert.equal(f.gateway.autoEnrollmentRetries.has(f.child.id), false, 'deleted thread does not keep retry custody');
+    assert.equal(f.gateway.autoEnrollments.has(f.child.id), false, 'deleted thread does not keep an active attempt');
+    assert.ok(f.logs.some(line => line.includes(message.id) && line.includes('deleted')));
+    f.rebind(SUCCESSOR, { intakeCutoff: idAt(10) });
+    const fetches = f.fetched.filter(id => id === f.child.id).length;
+    await f.gateway.recoverTransport('test recovery');
+    assert.equal(f.fetched.filter(id => id === f.child.id).length, fetches);
+  });
+}
+
+test('held enrollment threads share a bound across active and failed attempts', OPTIONS, async t => {
+  const f = setup(t);
+  const fetch = f.client.channels.fetch;
+  t.mock.method(f.client.channels, 'fetch', async id => {
+    if (id !== f.parent.id) throw new Error('retryable thread fetch');
+    return fetch(id);
+  });
+  const messages = Array.from({ length: 101 }, (_, index) => {
+    const thread = Object.assign(f.makeChannel(idAt(10 + index), ChannelType.PublicThread), { ownerId: 'operator' });
+    return { ...f.message(200 + index), channel: thread, channelId: thread.id };
+  });
+  f.gateway.boundMessage(messages[0]);
+  await settle(f.gateway);
+  for (const message of messages.slice(1)) f.gateway.boundMessage(message);
+  assert.equal(f.gateway.autoEnrollments.size + f.gateway.autoEnrollmentRetries.size, 100);
+  assert.ok(f.logs.some(line => line.includes(messages.at(-1).id) && line.includes('is not held')));
+  await settle(f.gateway);
+  f.listeners.get('threadDelete')(messages[0].channel);
+  f.gateway.boundMessage(messages.at(-1));
+  await settle(f.gateway);
+  assert.equal(f.gateway.autoEnrollmentRetries.has(messages.at(-1).channelId), true);
+});
+
 test('a rebind excludes two held pre-fence messages from history', OPTIONS, async t => {
   const f = setup(t);
   const first = failEnrollment(f);
@@ -331,7 +381,7 @@ test('an in-flight thread event without a parent is recovered from qualified his
   f.gateway.boundThreadCreate(f.child, true);
   await entered.promise;
   f.gateway.boundMessage({ ...partial, channel: { ...partial.channel, parentId: null } });
-  assert.equal(f.gateway.autoEnrollments.get(f.child.id).length, 0);
+  assert.equal(f.gateway.autoEnrollments.get(f.child.id).waiting.length, 0);
   f.histories.set(f.child.id, [partial]);
   finish.resolve();
   await settle(f.gateway);
