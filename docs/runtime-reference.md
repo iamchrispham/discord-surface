@@ -1016,7 +1016,8 @@ one second for the rest of that event, within the draft deadline. A recognized r
 `draft: null` with reason `model-unavailable`. The `error` field names the refused model whether
 you configured it or the executable selected it, and tells you how to choose a model your
 account can use. Unrecognized refusals return `provider-failed`.
-The `error` field shows characters in the model name that a terminal would hide or act on as escapes.
+The `error` field shows control characters, format characters such as direction marks and
+zero-width spaces, and line and paragraph separators in the model name as escapes.
 
 During login and reconnect, messages are durably held while a persisted Discord watermark is
 backfilled. Adoption starts at the newest observed message, so pre-adoption history is not
