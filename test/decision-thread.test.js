@@ -508,6 +508,9 @@ for (const entry of ['deletion', 'reconciliation', 'projection']) {
     else {
       f.state.retireDeletedThread(THREAD);
       if (entry === 'projection') {
+        // An older Gateway retired the answer before recording the button edit outcome.
+        f.state.db.prepare("DELETE FROM receipts WHERE kind=? AND json_extract(detail, '$.interactionId')=?")
+          .run(DECISION_RECEIPT_KINDS.PROJECTION_OUTCOME, id);
         const listOwed = f.state.listOwedFailureNotices.bind(f.state);
         f.state.listOwedFailureNotices = (...args) => listOwed(...args).filter(message => message.id !== id);
       }
@@ -868,6 +871,42 @@ test('deleting a thread settles its undelivered answer and posts one parent noti
   assert.deepEqual(g.dispatches, []);
 });
 
+test('W1 the delete event settles a held click even while its button edit is in flight', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  const presentation = await present(f, { threadId: THREAD });
+  f.state.markThreadBoundary(THREAD, 'pending');
+  const editing = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const g = gateway(f, { editsWaitFor: {
+    then(resolve) {
+      editing.resolve();
+      return release.promise.then(resolve);
+    }
+  } });
+  const id = 'deleted-during-edit';
+  const clicking = g.gateway.handleInteraction(click(presentation, id, 0), signal());
+  try {
+    await Promise.race([editing.promise, clicking.then(() => assert.fail('the edit never started'))]);
+    assert.equal(f.state.getMessage(id).state, 'accepted');
+    assert.deepEqual(f.state.listDecisionPendingWork().map(work => work.interactionId), [id]);
+
+    g.gateway.boundThreadDelete({ id: THREAD });
+    assert.equal(f.state.getMessage(id).state, 'reply_failed');
+    assert.equal(f.state.getDecisionClick(id).nativeReturn.outcome, 'rejected');
+    assert.deepEqual(f.state.listDecisionPendingWork().map(work => work.interactionId), []);
+    assert.equal(f.state.getDecisionClick(id).projectionOutcome, 'unknown');
+    assert.deepEqual(g.dispatches, []);
+  } finally {
+    release.resolve();
+    await clicking;
+  }
+  g.gateway.boundThreadDelete({ id: THREAD });
+  await Promise.all([...g.gateway.inFlight]);
+  assert.equal(f.state.getDecisionClick(id).projectionOutcome, 'unknown');
+  assert.deepEqual(g.notices.map(notice => notice.channelId), ['channel']);
+  assert.deepEqual(g.dispatches, []);
+});
+
 test('marking an accepted answer not executed settles the click in the custody transaction', { timeout: 30000 }, async t => {
   const f = fixture(t);
   const presentation = await present(f, { threadId: THREAD });
@@ -1138,6 +1177,21 @@ test('deletion names an unreadable click once when its answer is also damaged', 
   assert.deepEqual(repeated, []);
 });
 
+test('W9 deletion names an unreadable click from its callback attempt when the admission ID is missing', { timeout: 30000 }, async t => {
+  const id = 'missing-admission-id';
+  const { state } = await holdAnswerForDeletion(t, id);
+  damageAnswerAttachments(state, id);
+  state.db.prepare("UPDATE receipts SET detail=json_remove(detail, '$.interactionId') WHERE kind=? AND json_extract(detail, '$.interactionId')=?")
+    .run(DECISION_RECEIPT_KINDS.CLICK, id);
+
+  const { first, repeated } = retireWithDiagnostics(t, state);
+  assert.equal(state.db.prepare('SELECT state FROM messages WHERE discord_id=?').get(id).state, 'reply_failed');
+  assert.deepEqual(first, [`discord-surface: could not read decision click "${id}" while recording its answer hand-off\n`]);
+  assert.deepEqual(repeated, []);
+  assert.equal(state.getDecisionClick(id), null);
+  assert.equal(state.listReceipts().some(row => row.kind === DECISION_RECEIPT_KINDS.NATIVE_OUTCOME), false);
+});
+
 for (const transition of ['submission', 'deletion']) {
   test(`a readable choice without a queued hand-off logs that evidence once on ${transition}`, { timeout: 30000 }, async t => {
     const id = 'no-queued-hand-off';
@@ -1316,6 +1370,35 @@ test('D1 a click accepted while its thread recovers keeps its recorded answer wh
   assert.deepEqual(f.state.listDecisionPendingWork(), []);
 });
 
+test('W3 the next recovery delivers a click held when its thread became pending before dispatch', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  const presentation = await present(f, { threadId: THREAD });
+  const g = gateway(f);
+  const id = 'pending-after-ready-read';
+  const processAccepted = g.gateway.consumer.processAccepted;
+  let crossedHandoff = false;
+  g.gateway.consumer.processAccepted = (message, ...args) => {
+    if (!crossedHandoff) {
+      assert.equal(f.state.getMessageRoute(THREAD).ready, true);
+      crossedHandoff = true;
+      f.state.markThreadBoundary(THREAD, 'pending');
+    }
+    return processAccepted(message, ...args);
+  };
+  await heldClick(f, g, presentation, id);
+  assert.equal(crossedHandoff, true);
+  assert.deepEqual(f.state.listDecisionPendingWork().map(work => work.interactionId), [id]);
+  assert.deepEqual(g.dispatches, []);
+
+  const recovered = await g.gateway.recoverTransport('decision fixture', g.gateway.lifecycleEpoch, new Set([THREAD]));
+  assert.equal(recovered.ready, true);
+  assert.equal(f.state.getMessageRoute(THREAD).ready, true);
+  await reconcile(g, [THREAD]);
+  await g.gateway.decisionRecoveryPromise;
+  assert.deepEqual(g.dispatches.map(message => message.id), [id]);
+  assert.deepEqual(f.state.listDecisionPendingWork(), []);
+});
+
 test('D2 a click in a locked thread or one with a history gap is refused with a reply only the clicker sees, and nothing is stored', { timeout: 30000 }, async t => {
   for (const [state, detail, reason, named] of [
     ['unavailable', 'thread is locked', 'thread-unavailable', /locked or out of reach/],
@@ -1339,22 +1422,31 @@ test('D2 a click in a locked thread or one with a history gap is refused with a 
   }
 });
 
-test('D2 a thread unavailable only after a network failure takes the click like a recovering thread', { timeout: 30000 }, async t => {
-  const f = fixture(t);
-  const presentation = await present(f, { threadId: THREAD });
-  f.state.markThreadBoundary(THREAD, 'unavailable', `${RECOVERY_NETWORK_MARKER_PREFIX}socket hang up`);
-  const g = gateway(f);
-  assert.equal((await g.gateway.handleInteraction(click(presentation, 'outage-click', 0), signal())).accepted, true);
-  assert.deepEqual(g.callbacks, [{ type: 6 }]);
-  assert.equal(f.state.getMessage('outage-click').decisionResult.answer, 'close');
-  assert.deepEqual(g.dispatches, []);
+for (const [state, detail] of [
+  ['unavailable', `${RECOVERY_NETWORK_MARKER_PREFIX}socket hang up`],
+  ['unavailable', 'other side closed'],
+  ['gap', 'Discord recovery deadline exceeded']
+]) {
+  test(`W6 an automatically retried thread holds its click: ${detail}`, { timeout: 30000 }, async t => {
+    const f = fixture(t);
+    const presentation = await present(f, { threadId: THREAD });
+    f.state.markThreadBoundary(THREAD, state, detail);
+    const g = gateway(f);
+    const id = 'outage-click';
+    await heldClick(f, g, presentation, id);
+    assert.deepEqual(g.callbacks, [{ type: 6 }]);
+    assert.equal(f.state.getMessage(id).decisionResult.answer, 'close');
+    assert.deepEqual(g.dispatches, []);
 
-  f.state.markThreadBoundary(THREAD, 'ready');
-  await reconcile(g, ['channel', THREAD]);
-  await g.gateway.decisionRecoveryPromise;
-  assert.deepEqual(g.dispatches.map(message => message.id), ['outage-click']);
-  assert.deepEqual(f.state.listDecisionPendingWork(), []);
-});
+    const recovered = await g.gateway.recoverTransport('decision fixture', g.gateway.lifecycleEpoch, new Set([THREAD]));
+    assert.equal(recovered.ready, true);
+    assert.equal(f.state.getMessageRoute(THREAD).ready, true);
+    await reconcile(g, [THREAD]);
+    await g.gateway.decisionRecoveryPromise;
+    assert.deepEqual(g.dispatches.map(message => message.id), [id]);
+    assert.deepEqual(f.state.listDecisionPendingWork(), []);
+  });
+}
 
 test('D3 a request whose buttons were not sent says so when it is presented again', { timeout: 30000 }, async t => {
   const f = fixture(t);

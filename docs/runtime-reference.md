@@ -1748,12 +1748,10 @@ the error says to point the session's channel configuration at the current relea
 the session, as described under
 [A listener older than the Gateway](#a-listener-older-than-the-gateway).
 
-A click in an enrolled thread follows the thread's state. In a thread that is still recovering, or
-one marked unavailable by a network, DNS, HTTP 503 or deadline failure whose record carries the
-retryable marker, the click is accepted. A thread marked unavailable with older failure text that
-carries no such marker is still refused, even while its recovery retries it, until issue #653 is
-resolved. An accepted click's answer is settled with the canonical CLI and shown on the
-question at once, and only its hand-off to the session waits. Until then the click stays pending
+A click in an enrolled thread follows the thread's state. If the thread is recovering or its saved
+failure qualifies for automatic recovery, the click is accepted. This includes older network failure
+text such as `other side closed`. An accepted click's answer is settled with the canonical CLI and
+shown on the question at once, and only its hand-off to the session waits. Until then the click stays pending
 and the answer holds the parent channel like any other message held in that thread. Once the
 thread is ready the answer is delivered once, by the decision recovery that runs with the
 reconciliation or by the pass that delivers held messages, and that hand-off settles the click.
@@ -1762,6 +1760,8 @@ proof the session took the answer, or when an operator runs `recover --resolutio
 An interrupted reply post can still be `reply_unknown` even though the session took the answer.
 If the answer reaches its refusal limit, is marked not executed, or loses its thread before delivery
 can be confirmed, the recorded answer stays on file and the click stops waiting for hand-off.
+Deletion settles a held click as soon as the Gateway records the deletion. If the button edit has
+no recorded outcome, the click records it as unknown because the edit may already have started.
 If a thread is deleted while its answer is being delivered or delivery is uncertain, the click ends
 without confirmed delivery. The session may still have taken the answer. The parent-channel notice
 says delivery could not be confirmed. See [issue #696](https://github.com/iamchrispham/discord-surface/issues/696).
@@ -1769,12 +1769,11 @@ When deletion ends an answer that cannot be read, the Gateway uses its message I
 click and records the outcome using the same delivery evidence. If the click's own record cannot
 be read, the log names the click whose hand-off could not be recorded. If the click can be read
 but has no queued hand-off, the log names that missing record instead.
-When no click receipt carries that ID, the Gateway retires the message as an ordinary message
-without recording a click outcome or logging a diagnostic.
+The click's callback attempt can identify it for the log if the admission receipt lost its ID.
+An unreadable ordinary message still retires silently.
 A click stays pending until both its hand-off and its button edit have an outcome. Recovery can
 also settle pending clicks whose answer reached its outcome under an older release. A click in a
-thread with a history gap, or one that
-is locked or out of reach,
+thread with a history gap that needs manual recovery, or one that is locked or out of reach,
 is refused and nothing is recorded. Only the person who clicked sees a reply that names the
 reason and the `recover --intake-channel-id THREAD_ID` command that clears it, and they click
 again once the thread is recovered. A thread that turns gapped or unreachable after a click keeps

@@ -9,7 +9,7 @@ function createMessageDispatchHandlers({
     MESSAGE_STATES.REPLIED, MESSAGE_STATES.REPLY_UNKNOWN];
 
   function settleAnswerHandOff(state, message, reached, options) {
-    if (!message?.decisionResult && !options?.requireClickReceipt) return;
+    if (!message?.decisionResult && !options?.requireClickEvidence) return;
     if (HANDED_OVER.includes(reached)) recordAnswerHandOff(state, message.id, true, options);
     else if (reached === MESSAGE_STATES.DISPATCH_FAILED || reached === MESSAGE_STATES.REJECTED) {
       recordAnswerHandOff(state, message.id, false, options);
@@ -208,7 +208,7 @@ function createMessageDispatchHandlers({
     }
     const [answer] = this.readMessages([message]);
     if (answer?.decisionResult) {
-      settleAnswerHandOff(this, answer, reached);
+      settleAnswerHandOff(this, answer, reached, { deletedThread: true });
       return;
     }
     const evidence = this.db.prepare(`SELECT discord_id AS id, provider, native_id AS nativeId,
@@ -216,7 +216,7 @@ function createMessageDispatchHandlers({
     if (evidence) {
       const generation = Number(evidence.generation);
       evidence.generation = Number.isSafeInteger(generation) ? generation : null;
-      settleAnswerHandOff(this, evidence, reached, { requireClickReceipt: true });
+      settleAnswerHandOff(this, evidence, reached, { requireClickEvidence: true, deletedThread: true });
     }
   },
 
