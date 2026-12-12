@@ -291,6 +291,7 @@ test('courier-guard refuses a store swapped for a FIFO after its checks without 
 
 const SELF = 'test/cli-swapped-inputs.test.js';
 const PROOF_READER_TEST = 'the conductor proof reader refuses a file swapped for a FIFO after its check without waiting for a writer';
+const TABLE_IMAGE_FIFO_TEST = ['test/table-image.test.js', 'table-image refuses FIFO input and output paths without waiting for a writer'];
 const PATH_FLAG = /(^|-)(file|transcript|db|path)$/;
 // Each path flag maps to the swap tests that show its readers refuse a FIFO without waiting, or to why it has none.
 const PATH_FLAG_READS = {
@@ -307,7 +308,9 @@ const PATH_FLAG_READS = {
     ],
     exempt: 'peer-result and compact-store still open the store read-only by path after a check, so a FIFO swapped in there can wait'
   },
+  'input-file': { tests: [TABLE_IMAGE_FIFO_TEST] },
   'intake-expectation-file': { tests: [['test/intake-recovery-expectation-file.test.js', 'a FIFO is refused without waiting for a writer']] },
+  'output-file': { tests: [TABLE_IMAGE_FIFO_TEST] },
   'request-file': { tests: [[SELF, 'a decision request swapped for a FIFO before its open is refused without waiting for a writer']] },
   'secret-file': { tests: [[SELF, 'a Discord secret file swapped for a FIFO after its check is refused without waiting for a writer']] },
   'session-file': { tests: [[SELF, PROOF_READER_TEST]] },

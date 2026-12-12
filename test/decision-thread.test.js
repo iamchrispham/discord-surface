@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { performance } = require('node:perf_hooks');
 const test = require('node:test');
 const { ChannelType } = require('discord.js');
 
@@ -71,8 +72,8 @@ function present(f, extra = {}) {
 }
 
 // `answers` lists, per message, what the session's dispatch returns before it takes the message, or a function that returns it.
-function gateway(f, { ready = true, answers = {}, editsWaitFor = null } = {}) {
-  const g = { edits: [], callbacks: [], dispatches: [], fetched: [], lines: [] };
+function gateway(f, { ready = true, answers = {}, editsWaitFor = null, beforeChannelFetch = null } = {}) {
+  const g = { edits: [], callbacks: [], dispatches: [], fetched: [], lines: [], notices: [] };
   const questions = new Map();
   const channelFor = channelId => {
     const parentId = f.state.getThreadEnrollment(channelId)?.parentChannelId;
@@ -98,12 +99,19 @@ function gateway(f, { ready = true, answers = {}, editsWaitFor = null } = {}) {
           return questions.get(messageId);
         }
       },
-      async send(payload) { return { id: `reply-${payload.nonce}` }; }
+      async send(payload) {
+        g.notices.push({ channelId, ...payload });
+        return { id: `reply-${payload.nonce}` };
+      }
     };
   };
   const client = {
     application: { id: 'application', commands: null }, user: { id: 'bot' },
-    channels: { async fetch(channelId) { g.fetched.push(channelId); return channelFor(channelId); } },
+    channels: { async fetch(channelId) {
+      g.fetched.push(channelId);
+      await beforeChannelFetch?.(channelId);
+      return channelFor(channelId);
+    } },
     on() {}, off() {}, async destroy() {}
   };
   g.gateway = new DiscordGateway({
@@ -295,12 +303,259 @@ test('a thread click whose thread is deleted before its answer is written settle
   assert.equal((await before.gateway.handleInteraction(click(presentation, 'orphaned-click', 0), signal())).accepted, true);
   f.state.retireDeletedThread(THREAD);
   const after = gateway(f);
-  await after.gateway.decisionConsumer.recover(signal());
+  await reconcile(after, [THREAD]);
+  await after.gateway.decisionRecoveryPromise;
+  await Promise.all([...after.gateway.inFlight]);
   const answer = f.state.getMessage('orphaned-click');
   assert.deepEqual([answer.state, answer.error, answer.deliveryChannelId], ['reply_failed', `Discord thread ${THREAD} was deleted`, THREAD]);
   assert.equal(answer.decisionResult.answer, 'close');
   assert.deepEqual(after.dispatches, []);
   assert.ok(f.state.listReceipts().some(row => row.kind === 'thread-deleted-outcome' && row.discord_id === 'orphaned-click'));
+  assert.deepEqual(after.notices.map(notice => [notice.channelId, notice.reply]), [['channel', undefined]]);
+  assert.match(after.notices[0].content, /recorded.*thread was deleted/);
+  assert.doesNotMatch(after.notices[0].content, /close|Close the ticket thread/);
+  await reconcile(after, [THREAD]);
+  await Promise.all([...after.gateway.inFlight]);
+  assert.equal(after.notices.length, 1);
+});
+
+test('a deleted decision thread cannot publish into a parent rebound during its lookup', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  const presentation = await present(f, { threadId: THREAD });
+  const before = gateway(f);
+  f.state.markThreadBoundary(THREAD, 'pending');
+  const id = 'changed-parent';
+  await heldClick(f, before, presentation, id);
+  f.state.retireDeletedThread(THREAD);
+  const after = gateway(f, { beforeChannelFetch(channelId) {
+    assert.equal(channelId, 'channel');
+    f.state.db.prepare('UPDATE bindings SET generation=generation+1 WHERE channel_id=?').run(channelId);
+  } });
+  await reconcile(after, [THREAD]);
+  await after.gateway.decisionRecoveryPromise;
+  await Promise.all([...after.gateway.inFlight]);
+  assert.deepEqual(after.fetched, ['channel']);
+  assert.deepEqual(after.notices, []);
+  assert.equal(f.state.getMessage(id).state, 'reply_failed');
+});
+
+test('Discord Unknown Channel on a failed answer redirects its notice to the original parent', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  const presentation = await present(f, { threadId: THREAD });
+  let deleted = false;
+  const id = 'missing-on-lookup';
+  const g = gateway(f, {
+    answers: { [id]: [() => {
+      deleted = true;
+      return { status: 'not_submitted', refused: true, error: new Error('refused test answer') };
+    }] },
+    beforeChannelFetch(channelId) {
+      if (deleted && channelId === THREAD) throw Object.assign(new Error('Unknown Channel'), { code: 10003 });
+    }
+  });
+  assert.equal((await g.gateway.handleInteraction(click(presentation, id, 0), signal())).accepted, true);
+  await Promise.all([...g.gateway.inFlight]);
+  assert.equal(f.state.getMessage(id).state, 'dispatch_failed');
+  assert.equal(f.state.getThreadEnrollment(THREAD).active, false);
+  assert.deepEqual(g.notices.map(notice => [notice.channelId, notice.reply]), [['channel', undefined]]);
+  assert.doesNotMatch(g.notices[0].content, /refused test answer|close/);
+});
+
+test('Unknown Channel on the fifth thread post leaves the parent a fresh notice budget', { timeout: 30000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const f = fixture(t);
+  const presentation = await present(f, { threadId: THREAD });
+  const id = 'deleted-on-fifth-post';
+  f.state.markThreadBoundary(THREAD, 'pending');
+  const g = gateway(f);
+  g.gateway.client.rest = {};
+  g.gateway.discordToken = 'fixture-token';
+  const threadNonces = [];
+  let threadPosts = 0;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, request) => {
+    assert.equal(request.method, 'POST');
+    const channelId = new URL(url).pathname.split('/').at(-2);
+    const payload = JSON.parse(request.body);
+    if (channelId === THREAD) {
+      threadNonces.push(payload.nonce);
+      threadPosts += 1;
+      if (threadPosts < 5) return { ok: false, status: 403 };
+      return { ok: false, status: 404, async json() { return { code: 10003 }; } };
+    }
+    g.notices.push({ channelId, ...payload });
+    return { ok: true, async json() { return { id: 'parent-notice' }; } };
+  };
+  t.after(() => { globalThis.fetch = originalFetch; });
+  await heldClick(f, g, presentation, id);
+  f.state.markThreadBoundary(THREAD, 'ready');
+  assert.equal(f.state.claimDispatch(id).claimed, true);
+  f.state.markDispatchFailed(id, new Error('session refused the answer'));
+  await reconcile(g, [THREAD]);
+  await Promise.all([...g.gateway.inFlight]);
+  for (const wait of [60_000, 600_000, 3_600_000, 86_400_000]) {
+    t.mock.timers.tick(wait);
+    await Promise.all([...g.gateway.inFlight]);
+  }
+  await Promise.all([...g.gateway.inFlight]);
+  assert.equal(threadPosts, 5);
+  assert.deepEqual(g.notices.map(({ channelId, message_reference }) => [channelId, message_reference]), [['channel', undefined]]);
+  assert.equal(new Set(threadNonces).size, 1);
+  assert.notEqual(g.notices[0].nonce, threadNonces[0]);
+  assert.equal(f.state.getThreadEnrollment(THREAD).active, false);
+});
+
+test('rapid recovery wakes preserve deleted-thread parent notice tries', { timeout: 30000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const f = fixture(t);
+  const g = gateway(f);
+  f.state.markThreadBoundary(THREAD, 'pending');
+  await heldClick(f, g, await present(f, { threadId: THREAD }), 'paced-parent');
+  g.gateway.client.rest = {};
+  g.gateway.discordToken = 'fixture-token';
+  let attempts = 0;
+  const original = globalThis.fetch;
+  globalThis.fetch = async () => { attempts += 1; return { ok: false, status: 403 }; };
+  t.after(() => { globalThis.fetch = original; });
+  g.gateway.retireDeletedThread(THREAD);
+  await Promise.all([...g.gateway.inFlight]);
+  for (let pass = 0; pass < 5; pass++) {
+    await reconcile(g, [THREAD]);
+    await Promise.all([...g.gateway.inFlight]);
+  }
+  assert.equal(attempts, 1);
+  assert.deepEqual(f.state.listOwedFailureNoticeIds(), ['paced-parent']);
+});
+
+for (const [failure, error, terminal] of [
+  ['Unknown Channel', { status: 404, code: 10003 }, true],
+  ['server error', { status: 500 }, false],
+  ['Missing Access', { status: 403, code: 50001 }, false]
+]) {
+  test(`deleted-thread parent lookup: ${failure}`, { timeout: 30000 }, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+    const f = fixture(t);
+    let parentLookups = 0;
+    let failLookup = false;
+    const g = gateway(f, { beforeChannelFetch: channelId => {
+      if (channelId !== 'channel' || !failLookup) return;
+      parentLookups += 1;
+      throw Object.assign(new Error(failure), error);
+    } });
+    f.state.markThreadBoundary(THREAD, 'pending');
+    const id = 'parent-lookup-failure';
+    await heldClick(f, g, await present(f, { threadId: THREAD }), id);
+    failLookup = true;
+    g.gateway.retireDeletedThread(THREAD);
+    await Promise.all([...g.gateway.inFlight]);
+    const outcomes = () => f.state.listReceiptsOfKind('dispatch-failed-notice-outcome')
+      .filter(row => row.discord_id === id).map(row => JSON.parse(row.detail));
+
+    assert.deepEqual(outcomes().map(({ outcome, error }) => [outcome, error]), [[terminal ? 'stale' : 'not_sent', failure]]);
+    if (terminal) assert.equal(outcomes()[0].reason, failure);
+    t.mock.timers.tick(60_000);
+    await Promise.all([...g.gateway.inFlight]);
+    assert.deepEqual([parentLookups, outcomes().length, g.notices.length], terminal ? [1, 1, 0] : [2, 2, 0]);
+  });
+}
+
+function cloneHeldDecisionRows(state, source, total) {
+  const columns = state.db.prepare('PRAGMA table_info(messages)').all().map(column => column.name)
+    .filter(name => name !== 'discord_id');
+  state.db.prepare(`WITH RECURSIVE seq(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM seq WHERE i+1<?)
+    INSERT INTO messages(discord_id,${columns.join(',')}) SELECT 'batch-' || i, ${columns.join(',')}
+    FROM messages CROSS JOIN seq WHERE discord_id=?`).run(total - 1, source);
+  state.db.prepare(`INSERT INTO receipts(discord_id,kind,detail,created_at)
+    SELECT m.discord_id,r.kind,json_set(r.detail,'$.interactionId',m.discord_id),r.created_at
+    FROM messages m CROSS JOIN receipts r WHERE m.discord_id LIKE 'batch-%' AND r.discord_id=? AND r.kind='interaction-origin'`)
+    .run(source);
+  state.db.prepare(`INSERT INTO receipts(discord_id,kind,detail,created_at)
+    SELECT NULL,r.kind,json_set(r.detail,'$.interactionId',m.discord_id),r.created_at
+    FROM messages m CROSS JOIN receipts r WHERE m.discord_id LIKE 'batch-%' AND r.kind='decision-native-return'
+      AND json_extract(r.detail,'$.interactionId')=?`).run(source);
+}
+
+for (const entry of ['deletion', 'reconciliation', 'projection']) {
+  test(`45 owed parent notices drain in one ${entry} pass`, { timeout: 30000 }, async t => {
+    const f = fixture(t);
+    const g = gateway(f);
+    f.state.markThreadBoundary(THREAD, 'pending');
+    const p = await present(f, { threadId: THREAD });
+    const id = 'live-answer';
+    let finishOriginal;
+    if (entry === 'projection') {
+      let release;
+      const editing = new Promise(resolve => { release = resolve; });
+      const before = gateway(f, { editsWaitFor: editing });
+      const controller = new AbortController();
+      const work = before.gateway.handleInteraction(click(p, id, 0), controller.signal);
+      finishOriginal = async () => { controller.abort(); release(); await work; };
+      t.after(finishOriginal);
+      const deadline = performance.now() + 5000;
+      while (!f.state.getMessage(id) && performance.now() < deadline) await new Promise(resolve => setImmediate(resolve));
+      assert.equal(f.state.getMessage(id)?.state, 'accepted');
+      assert.equal(f.state.getDecisionClick(id).projectionOutcome, null);
+    } else {
+      await heldClick(f, g, p, id);
+    }
+    cloneHeldDecisionRows(f.state, id, 45);
+    if (entry === 'deletion') g.gateway.retireDeletedThread(THREAD);
+    else {
+      f.state.retireDeletedThread(THREAD);
+      if (entry === 'projection') {
+        const listOwed = f.state.listOwedFailureNotices.bind(f.state);
+        f.state.listOwedFailureNotices = (...args) => listOwed(...args).filter(message => message.id !== id);
+      }
+      await reconcile(g, [THREAD]);
+      await g.gateway.decisionRecoveryPromise;
+    }
+    await Promise.all([...g.gateway.inFlight]);
+    assert.equal(g.notices.length, 45);
+    assert.equal(new Set(g.notices.map(notice => notice.nonce)).size, 45);
+    assert.ok(g.notices.every(notice => notice.channelId === 'channel' && !notice.reply));
+    assert.deepEqual(f.state.listOwedFailureNoticeIds(), []);
+    await finishOriginal?.();
+  });
+}
+
+test('twenty unreadable notices are logged and cannot block the next parent notice', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  const g = gateway(f);
+  f.state.markThreadBoundary(THREAD, 'pending');
+  await heldClick(f, g, await present(f, { threadId: THREAD }), 'readable-decision');
+  cloneHeldDecisionRows(f.state, 'readable-decision', 21);
+  f.state.db.prepare("UPDATE messages SET attachments='{}', created_at='2020-01-01T00:00:00Z' WHERE discord_id LIKE 'batch-%'").run();
+  g.gateway.retireDeletedThread(THREAD);
+  await Promise.all([...g.gateway.inFlight]);
+  assert.deepEqual(g.notices.map(notice => notice.channelId), ['channel']);
+  for (let pass = 0; pass < 2; pass++) await reconcile(g, [THREAD]);
+  const unreadable = run => run.lines.filter(line => line.startsWith('Could not read delivery notice for batch-'));
+  assert.equal(unreadable(g).filter(line => line.startsWith('Could not read delivery notice for batch-0:')).length, 1);
+  assert.equal(unreadable(g).length, 20);
+  await g.gateway.stop();
+  g.gateway.client.login = async () => {};
+  g.gateway.registerApplicationCommand = async () => {};
+  g.gateway.recoverTransport = async () => ({ ready: true, state: 'ready' });
+  await g.gateway.start(f.state.getConfig().secretFile);
+  await reconcile(g, [THREAD]);
+  assert.equal(unreadable(g).length, 40, 'a new run of the same Gateway logs each unreadable row again');
+});
+
+test('a notice read error after deletion leaves the thread retired and the notice owed', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  const g = gateway(f);
+  const presentation = await present(f, { threadId: THREAD });
+  f.state.markThreadBoundary(THREAD, 'pending');
+  await heldClick(f, g, presentation, 'deleted-read-error');
+  const listOwed = f.state.listOwedFailureNotices;
+  f.state.listOwedFailureNotices = () => { throw new Error('notice read failed'); };
+  assert.doesNotThrow(() => g.gateway.retireDeletedThread(THREAD));
+  assert.equal(f.state.getThreadEnrollment(THREAD).active, false);
+  assert.match(g.lines.join('\n'), /notice read failed/);
+  f.state.listOwedFailureNotices = listOwed;
+  await reconcile(g, [THREAD]);
+  await Promise.all([...g.gateway.inFlight]);
+  assert.deepEqual(g.notices.map(notice => notice.channelId), ['channel']);
 });
 
 test('a pending thread click holds a conductor handoff of the parent channel on both handoff paths', t => {
@@ -499,21 +754,20 @@ test('D1 an answer that a restart finds acknowledged settles its click at the ne
   assert.deepEqual(after.dispatches, []);
 });
 
-test('D1 an uncertain answer the operator resolves settles its click at the next decision recovery', { timeout: 30000 }, async t => {
-  for (const [resolution, outcome] of [['submitted', 'submitted'], ['failed', 'rejected']]) {
-    const f = fixture(t);
-    const presentation = await present(f);
-    const id = `resolved-${resolution}`;
-    const g = gateway(f, { answers: { [id]: [{ status: 'uncertain', error: new Error('lost') }] } });
-    assert.equal((await g.gateway.handleInteraction(click(presentation, id, 0), signal())).accepted, true);
-    assert.equal(f.state.getMessage(id).state, 'uncertain');
-    assert.equal(f.state.getDecisionClick(id).state, 'native_return_pending');
-    f.state.reconcileUncertain(id, resolution);
-    await g.gateway.startDecisionRecovery(signal(), null);
-    const settled = f.state.getDecisionClick(id);
-    assert.deepEqual([settled.state, settled.nativeReturn.outcome, f.state.listDecisionPendingWork()], ['terminal', outcome, []], resolution);
-    assert.equal(g.dispatches.length, 1);
-  }
+test('D1 confirmed submission settles an uncertain answer at the next decision recovery', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  const presentation = await present(f);
+  const id = 'resolved-submitted';
+  const g = gateway(f, { answers: { [id]: [{ status: 'uncertain', error: new Error('lost') }] } });
+  assert.equal((await g.gateway.handleInteraction(click(presentation, id, 0), signal())).accepted, true);
+  assert.equal(f.state.getMessage(id).state, 'uncertain');
+  assert.equal(f.state.getDecisionClick(id).state, 'native_return_pending');
+  assert.throws(() => f.state.reconcileUncertain(id, 'failed'), /delivery is still uncertain/);
+  f.state.reconcileUncertain(id, 'submitted');
+  await g.gateway.startDecisionRecovery(signal(), null);
+  const settled = f.state.getDecisionClick(id);
+  assert.deepEqual([settled.state, settled.nativeReturn.outcome, f.state.listDecisionPendingWork()], ['terminal', 'submitted', []]);
+  assert.equal(g.dispatches.length, 1);
 });
 
 test('D1 a main channel click a reconciliation recovers, whose session replies first, stays settled across a restart', { timeout: 30000 }, async t => {

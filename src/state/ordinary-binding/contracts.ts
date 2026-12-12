@@ -108,7 +108,7 @@ export interface OrdinaryRebindOptions {
   beforeMutation?: (() => void) | undefined;
 }
 
-export type OrdinaryRebindHandlerOptions = Pick<OrdinaryRebindOptions, 'beforeMutation'>;
+export type OrdinaryRebindHandlerOptions = Pick<OrdinaryRebindOptions, 'beforeMutation' | 'enrollmentProof'>;
 
 export interface OrdinaryBindingState {
   db: OrdinaryBindingDatabase;

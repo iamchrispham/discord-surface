@@ -101,7 +101,7 @@ export interface NativeReplyInput {
 export interface NativeState {
   getMessage: (messageId: string) => NativeMessage | null | undefined;
   claimDispatch: (messageId: string) => DispatchClaim;
-  markSubmitted: (messageId: string, cursor?: PersistedObserverCursor | null, marker?: string | null) => NativeMessage | null | undefined;
+  markSubmitted: (messageId: string, cursor?: PersistedObserverCursor | null, marker?: string | null, listenerInstanceId?: string) => NativeMessage | null | undefined;
   markNotSubmitted: (messageId: string, error?: unknown) => NativeMessage | null | undefined;
   markDispatchFailed: (messageId: string, error?: unknown) => NativeMessage | null | undefined;
   countListenerRefusals?: (messageId: string, status: number) => number;
@@ -125,10 +125,20 @@ export const DISPATCH_STATUSES = {
 
 export type DispatchStatus = typeof DISPATCH_STATUSES[keyof typeof DISPATCH_STATUSES];
 
+export const CLAUDE_LISTENER_INSTANCE_HEADER = 'x-discord-surface-listener-instance';
+export const CLAUDE_ALREADY_HANDED_TO_HEADER = 'x-discord-surface-already-handed-to';
+export const CLAUDE_DUPLICATE_SUPPRESSED_HEADER = 'x-discord-surface-duplicate-suppressed';
+
+export interface ClaudeOfferOptions {
+  alreadyHandedTo?: string;
+}
+
 export interface DispatchOutcome {
   status: DispatchStatus;
   error?: Error;
   cursor?: PersistedObserverCursor | null;
+  listenerInstanceId?: string;
+  duplicateSuppressed?: true;
   endpointUnavailable?: boolean;
   noAnswer?: boolean;
   // Set only for a parsed error reply to the Gateway's own request, or its checks before the app server starts.
@@ -288,6 +298,8 @@ export interface UnixJsonResponse {
   statusCode?: number;
   body: string;
   wrote: boolean;
+  listenerInstanceId?: string;
+  duplicateSuppressed?: true;
 }
 
 export interface NativeError extends Error {

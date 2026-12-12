@@ -1,6 +1,7 @@
 'use strict';
 
-const { caughtError, failedDeliveryLookupState, isDeletedChannelError } = require('./recovery-fetch');
+const { caughtError, discordRateLimit, failedDeliveryLookupState, isDeletedChannelError } = require('./recovery-fetch');
+const { assertReceiptThreadOpen } = require('./transport-receipts');
 const { manifestFiles } = require('../direct-post-file');
 
 // Fails before any send, so a converted value is not sent; an Error keeps the outcome the reply path gives it.
@@ -17,6 +18,7 @@ async function fetchReplyChannel(client, channelId) {
 function createOutboundDeliveryHandlers({ bindingIdentityMatches, classifyRecoveryFailure, isRetryableFetchBoundary, recoveryFetch, assertPublicThread, storedChannelMatches, readDirectPostFileSnapshot, classifyReplyError, waitForAcknowledgment }) {
   return {
     markThreadDeliveryUnavailable(message, error) {
+    if (discordRateLimit(error)) return;
     const stored = this.state.getMessage(message.id);
     if (!stored?.deliveryChannelId || stored.deliveryChannelId === stored.channelId) return;
     const binding = this.state.getBinding(stored.channelId);
@@ -33,25 +35,39 @@ function createOutboundDeliveryHandlers({ bindingIdentityMatches, classifyRecove
     this.markThreadBoundary(stored.deliveryChannelId, failedDeliveryLookupState(enrollment, detail),
       detail, null, null, binding, undefined, undefined, enrollment);
   },
-    async threadDeliveryMessage(message) {
+    async threadDeliveryMessage(message, { receiptRetry = false, verifyThread = false, beforeLookup, receiptEpoch } = {}) {
     const stored = this.state.getMessage(message.id);
-    if (!stored?.deliveryChannelId || stored.deliveryChannelId === stored.channelId) return message;
-    const binding = this.state.getBinding(stored.channelId);
-    const route = this.state.getMessageRoute(stored.deliveryChannelId);
-    if (!route) throw Object.assign(new Error('Thread delivery has no active parent route'), { outcome: 'not_sent' });
+    if (!stored) return message;
+    const deliveryChannelId = stored.deliveryChannelId || stored.channelId;
+    const enrolledThread = deliveryChannelId !== stored.channelId;
+    if (!enrolledThread && (!receiptRetry || message.channel?.isThread?.() === false)) return message;
+    if (enrolledThread && !this.state.getMessageRoute(deliveryChannelId)) {
+      throw Object.assign(new Error('Thread delivery has no active parent route'), { outcome: 'not_sent' });
+    }
+    const binding = enrolledThread ? this.state.getBinding(stored.channelId) : null;
     let channel;
     try {
-      channel = message.channel?.id === stored.deliveryChannelId ? message.channel :
-        await recoveryFetch(() => this.client.channels.fetch(stored.deliveryChannelId));
-      assertPublicThread(channel, binding, stored.deliveryChannelId, this.client.user);
+      const fetchOptions = receiptRetry || verifyThread ? { force: true } : undefined;
+      channel = !fetchOptions && message.channel?.id === deliveryChannelId ? message.channel :
+        await recoveryFetch(() => {
+          beforeLookup?.();
+          return this.client.channels.fetch(deliveryChannelId, fetchOptions);
+        });
+      if (!enrolledThread && (channel?.id !== deliveryChannelId || !storedChannelMatches(channel, stored))) {
+        throw new Error('Discord receipt channel does not match the stored message destination');
+      }
+      if (receiptRetry) assertReceiptThreadOpen(channel);
+      if (enrolledThread) assertPublicThread(channel, binding, deliveryChannelId, this.client.user);
     }
     catch (error) {
       const deliveryError = caughtError(error);
-      this.markThreadDeliveryUnavailable(stored, error);
+      if (!receiptRetry && (receiptEpoch === undefined || this.isCurrentLifecycle(receiptEpoch))) {
+        this.markThreadDeliveryUnavailable(stored, error);
+      }
       deliveryError.outcome = 'not_sent';
       throw deliveryError;
     }
-    return { ...message, channelId: stored.deliveryChannelId, channel };
+    return { ...message, channelId: deliveryChannelId, channel };
   },
     async sendReply(message, reply) {
     const stored = this.state.getMessage(message.id);

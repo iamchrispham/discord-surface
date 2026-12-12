@@ -6,7 +6,7 @@ const { HANDOFF_NOT_RUN } = require('./recovery-handoff');
 
 function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STATES, CODEX_VALIDATION_KINDS, recoveryKind, waitForRecoveryOperation, startReconciliationLookup, recoveryFetch, attachReconciliationWaiter, storeReconciliationSnapshot, hasReconciliationLookup, assertPublicThread, storedChannelMatches, conductorMarkerMatchesTopic, DISPATCH_OUTCOMES }) {
   return {
-    async reconcilePending(before, signal, readyOnly = false, channelIds = null, messageIds = null) {
+    async reconcilePending(before, signal, readyOnly = false, channelIds = null, messageIds = null, onClaudeHandover) {
       const deadline = Date.now() + this.recoveryTimeoutMs;
       const passLifecycle = this.lifecycleEpoch;
       const passConnectionEpoch = this.connectionEpoch;
@@ -24,13 +24,21 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
         }
       }
       this.consumer?.releaseHandledWithoutPost?.();
+      this.consumer?.recheckOwnerHolds?.();
       const isHeldDurable = message => message.state === 'submitted' || message.state === 'reply_ready';
-      const allowed = message => (!selectedMessages || selectedMessages.has(message.id)) &&
-        (!selectedChannels || selectedChannels.has(message.channelId) || selectedChannels.has(message.deliveryChannelId)) &&
+      const inScope = message => (!selectedMessages || selectedMessages.has(message.id)) &&
+        (!selectedChannels || selectedChannels.has(message.channelId) || selectedChannels.has(message.deliveryChannelId));
+      const allowed = message => inScope(message) &&
         (!readyOnly || this.state.getMessageRoute(message.deliveryChannelId || message.channelId)?.ready ||
           isHeldDurable(message));
       this.startDecisionRecovery(signal, selectedChannels);
-      for (const message of this.state.listOwedFailureNotices().filter(allowed)) this.notSubmittedFollowUp?.resendFailureNotice(message);
+      const noticeScope = { channelIds: selectedChannels && [...selectedChannels], messageIds: selectedMessages && [...selectedMessages] };
+      const notices = this.notSubmittedFollowUp;
+      for (const message of notices.readFailureNotices(noticeScope)) {
+        const threadDecision = message.decisionResult && message.deliveryChannelId !== message.channelId;
+        if (threadDecision || allowed(message)) notices.resendFailureNotice(message);
+      }
+      for (const message of notices.readUncertainNotices().filter(inScope)) notices.noteUncertain(message);
       const candidates = this.state.recoveryCandidates(before).filter(allowed);
       const retryOrder = messageIds ? new Map(messageIds.map((messageId, index) => [messageId, index])) : null;
       const ordered = candidates.sort((a, b) => {
@@ -341,13 +349,15 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
             for (let attempt = 0; attempt < 2; attempt += 1) {
               recoveryOperationStarted = false;
               result = await waitForRecoveryOperation(
-                () => startRecoveryOperation(() => this.consumer.handleStoredMessage(storedMessage, signal, { continueUntilFinal: true, handoff: true, awaitDispatchOutcome: true })),
+                () => startRecoveryOperation(() => this.consumer.handleStoredMessage(storedMessage, signal, {
+                  continueUntilFinal: true, handoff: true, awaitDispatchOutcome: true, onClaudeHandover
+                })),
                 signal,
                 deadline
               );
               const stillAccepted = result?.status === DISPATCH_OUTCOMES.NOT_SUBMITTED &&
                 this.state.getMessage(message.id)?.state === 'accepted';
-              if (!stillAccepted || !this.state.getMessageRoute(message.deliveryChannelId || message.channelId)?.ready) break;
+              if (!stillAccepted || result.retryRefusal || !this.state.getMessageRoute(message.deliveryChannelId || message.channelId)?.ready) break;
             }
           } else if (message.state === 'submitted') {
             const current = this.state.getMessage(message.id);

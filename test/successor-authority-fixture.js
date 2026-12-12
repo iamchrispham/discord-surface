@@ -111,7 +111,7 @@ function runPublicPickup({ db, dir, lockDir, repo, repoKey, conductorId, nativeI
   });
 }
 // Shared real-canonical-steal fixture: a disposable lock history written by the
-// canonical lock script, full worker evidence, and a queued enrolled-child
+// fixture lock script, full worker evidence, and a queued enrolled-child
 // message. Used by the public-CLI successful steal (1) and reuse (15) cases.
 function buildStealFixture({ dbName, channelId, threadId, messageId, enroll }) {
   const { dir, db, state } = fixture(dbName);
@@ -125,7 +125,6 @@ function buildStealFixture({ dbName, channelId, threadId, messageId, enroll }) {
   let worker = null;
   const preload = path.join(dir, 'authority-discord-preload.cjs');
   const secret = path.join(dir, 'discord.secret');
-  // Real canonical steal history written by the canonical lock script itself.
   const claim = conductorLock(lockEnvFor(lockDir), ['--repo', repo, '--vendor', 'codex', 'claim', oldOwner, 'predecessor claim']);
   assert.equal(claim.status, 0, claim.stderr);
   const lockPath = path.join(lockDir, 'conductor.lock.json');

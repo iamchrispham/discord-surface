@@ -20,9 +20,12 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
   const { state, stateDir = path.dirname(state.dbPath), providers, sendReply, sendTransportReceipt, prepareReply, trackReceipt, observeOptions = {},
     agentCredential = () => null, agentAttachmentFetch = globalThis.fetch,
     agentAttachmentTimeoutMs = RECOVERY_LIMITS.timeoutMs, agentBotId = () => null, readyForLiveIntake = null, courierRoute = null,
-    onUnrecordedReply = null, onNotSubmitted = null, onUnsettledHold = null } = options;
-  const { issueTransportReceipt, launchTransportReceipt, waitForReceipts } = createTransportReceiptDelivery({ state, sendTransportReceipt, trackReceipt });
-  const { abortNativeWork, enqueueOwnerWork, existingNativeWork, hasCurrentNativeAcknowledgment, holdOnReadFailure, refreshCourierCustodyBlock, refreshNativeWorkChannel, releaseAcknowledged, releaseHandledWithoutPost, startNativeWork, waitForNativeWork, retryRetiredCourierWork } = createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold });
+    onUnrecordedReply = null, onNotSubmitted = null, onUncertain = null, waitingForRefusalRetry = null,
+    onUnsettledHold = null } = options;
+  const { issueTransportReceipt, launchTransportReceipt, waitForReceipts } = createTransportReceiptDelivery({
+    state, sendTransportReceipt, trackReceipt, stopping: observeOptions.stopping
+  });
+  const { abortNativeWork, enqueueOwnerWork, existingNativeWork, hasCurrentNativeAcknowledgment, holdOnReadFailure, refreshCourierCustodyBlock, refreshNativeWorkChannel, recheckOwnerHolds, releaseAcknowledged, releaseHandledWithoutPost, startNativeWork, waitForNativeWork, retryRetiredCourierWork } = createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold, stopping: observeOptions.stopping });
   const { serializeIntake, releaseIntake } = createIntakeSerialization({ recoveryKind, recoveryError });
   const deliverReply = createReplyDelivery({ state, sendReply, prepareReply, ACK_WAITING, MESSAGE_STATES, classifyReplyError, onUnrecordedReply });
 
@@ -134,6 +137,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
       ...options,
       onDispatchOutcome: outcome => {
         blockOnNotSubmitted(message, outcome, ownerEntry);
+        if (outcome.message?.state === MESSAGE_STATES.UNCERTAIN) onUncertain?.(message);
         refreshDispatchBlock();
         onOutcome?.(outcome);
       }
@@ -261,7 +265,10 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     return retryRetiredCourierWork(message, signal, options, startAccepted);
   }
 
-  function startAccepted(message, signal, { continueUntilFinal = true, awaitExisting = true, handoff = false, awaitDispatchOutcome = false } = {}) {
+  function startAccepted(message, signal, { continueUntilFinal = true, awaitExisting = true, handoff = false, awaitDispatchOutcome = false, onClaudeHandover } = {}) {
+    if (waitingForRefusalRetry?.(message.id)) {
+      return Promise.resolve({ status: COURIER_OUTCOMES.NOT_SUBMITTED, retryRefusal: true });
+    }
     const existing = existingNativeWork(message, awaitExisting);
     if (existing) return existing;
     const durable = state.getMessage(message?.id) || message;
@@ -323,7 +330,8 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
             stopSignal,
             continueUntilFinal,
             ...(dispatchOverride ? { dispatch: dispatchOverride } : {}),
-            onSubmitted: submitted => {
+            onSubmitted: (submitted, listenerInstanceId) => {
+              if (listenerInstanceId) onClaudeHandover?.(message.id, listenerInstanceId);
               settleHandoff?.({ status: 'observing', message: submitted });
               pickupDeadline?.arm();
             }
@@ -373,6 +381,14 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     }, awaitExisting, handoff);
   }
 
+  function launchIntakeReceipt(message, intake) {
+    if (intake.accepted) launchTransportReceipt(message);
+    else if (intake.reason === 'duplicate-message' &&
+        message.channelId === (intake.message.deliveryChannelId || intake.message.channelId)) {
+      launchTransportReceipt(message, { retryOnly: true });
+    }
+  }
+
   async function handleMessage(message, signal, expectedBinding = null, onIntake = null, bypassBarrier = false) {
     const childBotRejection = rejectEnrolledChildBot(message, expectedBinding, true);
     if (childBotRejection) {
@@ -400,8 +416,8 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
       if (!result.stale) onIntake?.(message, result);
       return ready ? result : { ...result, held: true };
     }, { signal, bypassBarrier });
+    launchIntakeReceipt(message, intake);
     if (!intake.accepted) return intake;
-    launchTransportReceipt(message);
     if (intake.held) return intake;
     return processAccepted(message, signal);
   }
@@ -429,13 +445,13 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
           agentToken: input.isBot && (input.content?.startsWith(AGENT_PREFIX) || input.content?.startsWith(WATCHER_NOTICE_PREFIX)) ? agentCredential() : null
       });
     }, { signal, bypassBarrier });
-    if (emitReceipt && intake.accepted) launchTransportReceipt(message);
+    if (emitReceipt) launchIntakeReceipt(message, intake);
     return intake;
   }
 
-  async function handleStoredMessage(message, signal, { continueUntilFinal = false, handoff = false, awaitDispatchOutcome = false } = {}) {
+  async function handleStoredMessage(message, signal, { continueUntilFinal = false, handoff = false, awaitDispatchOutcome = false, onClaudeHandover } = {}) {
     if (!state.isInteractionMessage?.(message.id)) launchTransportReceipt(message);
-    return processAccepted(message, signal, { continueUntilFinal, awaitExisting: false, handoff, awaitDispatchOutcome });
+    return processAccepted(message, signal, { continueUntilFinal, awaitExisting: false, handoff, awaitDispatchOutcome, onClaudeHandover });
   }
 
   function resumeSubmitted(message, signal, { awaitExisting = false, continueUntilFinal = false, deferReply = false } = {}) {
@@ -495,7 +511,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
   }
 
   return { abortNativeWork, deliverReply, handleMessage, handleStoredMessage, intakeMessage, issueTransportReceipt, processAccepted,
-    refreshNativeWorkChannel, releaseAcknowledged, releaseHandledWithoutPost, releaseIntake, resumeSubmitted, waitForNativeWork, waitForReceipts };
+    refreshNativeWorkChannel, recheckOwnerHolds, releaseAcknowledged, releaseHandledWithoutPost, releaseIntake, resumeSubmitted, waitForNativeWork, waitForReceipts };
 }
 
 module.exports = { createSurfaceConsumer };

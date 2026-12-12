@@ -1,6 +1,6 @@
 import { PROVIDERS, type AgentProvider } from '../agent-message';
 import {
-  decodeDecisionCustomId,
+  decisionTransportFailure, decodeDecisionCustomId,
   parseComponentInteraction,
   sendComponentCallback,
   sendInteractionCallback,
@@ -35,7 +35,7 @@ import type { Readiness } from '../topic';
 import { isRetryableFetchBoundary } from './recovery-fetch';
 
 const { MESSAGE_STATES } = require('../../src/state') as {
-  MESSAGE_STATES: Readonly<{ ACCEPTED: string }>;
+  MESSAGE_STATES: Readonly<{ ACCEPTED: string; REPLY_FAILED: string }>;
 };
 
 export interface DecisionMessage {
@@ -82,7 +82,7 @@ export interface DecisionConsumerState {
     reason?: DecisionReason;
     click: DecisionClick | null;
   };
-  recordDecisionProjectionOutcome(interactionId: string, outcome: DecisionTransportOutcome): unknown;
+  recordDecisionProjectionOutcome(interactionId: string, outcome: DecisionTransportOutcome, reason?: string): unknown;
   getMessage(messageId: string): DecisionMessage | null;
   listDecisionPendingWork(): DecisionClick[];
   settleDecisionAnswer?(interactionId: string): unknown;
@@ -100,6 +100,7 @@ export interface DecisionConsumerOptions {
   callbackTimeoutMs?: number;
   waitForDispatch?: (channelId: string, signal?: AbortSignal) => Promise<boolean>;
   processAccepted?: (message: DecisionMessage, signal?: AbortSignal, options?: Record<string, unknown>) => Promise<unknown>;
+  onReplyFailed?: (message: DecisionMessage) => void;
   project?: (input: DecisionProjectionInput, signal?: AbortSignal) => Promise<unknown>;
   resolveRoute?: typeof resolveCanonicalRoute;
   runCanonical?: typeof runCanonicalOperation;
@@ -335,20 +336,24 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
   async function project(click: DecisionClick, presentation: DecisionPresentation, signal?: AbortSignal): Promise<void> {
     if (click.projectionOutcome || !click.canonical?.materialized || !click.canonical.answer) return;
     if (typeof options.project !== 'function') {
-      state.recordDecisionProjectionOutcome(click.interactionId, DECISION_TRANSPORT_OUTCOMES.NOT_SENT);
+      state.recordDecisionProjectionOutcome(click.interactionId, DECISION_TRANSPORT_OUTCOMES.NOT_SENT, 'Discord decision edit is unavailable');
       return;
     }
     try {
       await options.project({ click, presentation, answer: click.canonical.answer }, signal);
       state.recordDecisionProjectionOutcome(click.interactionId, DECISION_TRANSPORT_OUTCOMES.SENT);
     } catch (error) {
-      const outcome = transportOutcome((error as { outcome?: unknown })?.outcome);
-      state.recordDecisionProjectionOutcome(click.interactionId, outcome);
+      const failure = decisionTransportFailure(error);
+      state.recordDecisionProjectionOutcome(click.interactionId, transportOutcome(failure.outcome), failure.reason);
     }
   }
 
   async function native(click: DecisionClick, signal?: AbortSignal): Promise<unknown> {
     const message = safeMessage(state, click.interactionId);
+    if (message?.state === MESSAGE_STATES.REPLY_FAILED) {
+      if (!signal?.aborted) options.onReplyFailed?.(message);
+      return message;
+    }
     if (!message || !options.processAccepted || click.nativeReturn?.outcome === DECISION_NATIVE_OUTCOMES.SUBMITTED ||
       click.nativeReturn?.outcome === DECISION_NATIVE_OUTCOMES.NOT_SUBMITTED ||
       click.nativeReturn?.outcome === DECISION_NATIVE_OUTCOMES.REJECTED) return message;

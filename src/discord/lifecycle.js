@@ -2,10 +2,12 @@
 
 const { caughtError } = require('./recovery-fetch');
 const { discordIdAt } = require('./thread-enrollment');
+const { scanStartupThreads } = require('./startup-thread-enrollment');
 
 function createGatewayLifecycleHandlers({
   readSecret,
   recoveryError,
+  waitForRecoveryOperation,
   CODEX_VALIDATION_KINDS,
   READINESS,
   THREAD_STATES,
@@ -26,22 +28,31 @@ function createGatewayLifecycleHandlers({
     this.ready = false;
     this.starting = true;
     this.started = false;
+    this.startupReadyConnection = null;
+    this.setTransportReady(false);
+    this.notSubmittedFollowUp.resetUnreadableNoticeLog();
+    const loginConnection = this.connectionEpoch;
     this.createInteractionRecoveryBarrier();
     const startPromise = (async () => {
+      this.state.pruneExpiredTransportReceiptWaits();
       const token = readSecret(secretFile);
       this.discordToken = token;
       await this.client.login(token);
       if (!this.isCurrentLifecycle(epoch)) throw recoveryError(CODEX_VALIDATION_KINDS.STOPPED, 'Discord startup was stopped during login');
+      if (loginConnection === this.connectionEpoch) this.startupReadyConnection = loginConnection;
       try {
         await this.registerApplicationCommand();
       } catch (error) {
         this.logger(`Discord application command registration failed: ${caughtError(error).message}`);
       }
       this.autoEnrollmentSince = discordIdAt(Date.now());
+      const boundParents = [];
       for (const binding of this.state.listBindings().filter(binding => binding.active)) {
-        this.state.recoverInterruptedOrdinaryHandoffIntake?.(binding.channelId, binding);
-        this.state.ensureAutoEnrollmentMarker(binding.channelId, this.autoEnrollmentSince);
+        const handoff = this.state.recoverInterruptedOrdinaryHandoffIntake?.(binding.channelId, binding);
+        const marker = this.state.ensureAutoEnrollmentMarker(binding.channelId, this.autoEnrollmentSince);
+        if (marker && !handoff?.deferred) boundParents.push({ binding, marker });
       }
+      await scanStartupThreads(this, boundParents, epoch, waitForRecoveryOperation);
       const recovery = await this.recoverTransport('startup', epoch);
       if (!this.isCurrentLifecycle(epoch)) throw recoveryError(CODEX_VALIDATION_KINDS.STOPPED, 'Discord startup was stopped during recovery');
       const unresolvedBindings = this.state.listBindings().filter(binding => binding.active && binding.readiness !== READINESS.READY);
@@ -75,11 +86,11 @@ function createGatewayLifecycleHandlers({
         throw new Error(`Discord intake recovery is ${aggregateRecoveryState}`);
       }
       if (hasEndpointUnavailableBinding) this.ready = true;
-      this.transportReady = true;
       this.started = true;
+      this.setTransportReady(this.startupReadyConnection === this.connectionEpoch);
       if (recovery.error) this.handOffFailedRecovery('startup', epoch);
       this.flushLegacyParentReconciliation();
-      this.resolveInteractionRecovery(true);
+      this.resolveInteractionRecovery(this.transportReady);
       this.schedulePendingHandoffRecoveryPoll();
       this.acknowledgments = watchAcknowledgments({
         state: this.state,
@@ -109,8 +120,9 @@ function createGatewayLifecycleHandlers({
     finally {
       if (this.startPromise === startPromise) this.startPromise = null;
       this.starting = false;
+      this.startupReadyConnection = null;
       if (!this.started) this.ready = false;
-      if (!this.started) this.transportReady = false;
+      if (!this.started) this.setTransportReady(false);
       if (!this.started) this.resolveInteractionRecovery(false);
       if (!this.started) this.discordToken = null;
     }
@@ -121,7 +133,7 @@ function createGatewayLifecycleHandlers({
     this.connectionEpoch += 1;
     this.stopping = true;
     this.started = false;
-    this.transportReady = false;
+    this.setTransportReady(false);
     this.resolveInteractionRecovery(false);
     invalidateReconciliationWaiters(this.client);
     for (const timer of this.liveAttachmentRecoveryTimers) clearImmediate(timer);
@@ -165,6 +177,9 @@ function createGatewayLifecycleHandlers({
       this.acknowledgments = null;
       this.consumer.abortNativeWork();
       await Promise.allSettled([...this.inFlight]);
+      this.discardStoppedEnrollmentMessages();
+      this.discoveredThreadGenerations.clear();
+      this.overflowThreadDiscoveries.clear();
       await this.consumer.waitForNativeWork();
       await this.consumer.waitForReceipts();
       await acknowledgmentStop;

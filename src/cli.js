@@ -38,7 +38,7 @@ const { createRuntimeLifecycle } = require('./cli/runtime-lifecycle');
 const { AGENT_MESSAGE_MAX_ENCODED_LENGTH } = require('./agent-message');
 const { execFileSync, spawnSync } = require('node:child_process');
 
-const { SurfaceState, BindingError, PROVIDERS, READINESS, RECOVERY_LIMITS, validateNativeId } = require('./state');
+const { SurfaceState, BindingError, MESSAGE_STATES, PROVIDERS, READINESS, RECOVERY_LIMITS, validateNativeId } = require('./state');
 const { discordIdAfter, readSecret, requireInstalled, waitForRecoveryOperation } = require('./discord');
 const { enrollPublicThread } = require('./discord/thread-enrollment');
 const { readAdoptionCutoff } = require('./discord/history-access');
@@ -182,7 +182,7 @@ claude-channel, claude-monitor, native-ack, native-reply, claude-reply, agent-ad
 agent-send, agent-complete, agent-withdraw, watcher-arm, watcher-send, watcher-consume, post, ordinary-post, ordinary-claude-post, claude-post,
 post-file-cleanup,
 native-reply-file-cleanup,
-decision-present, courier-guard, liaison draft
+decision-present, courier-guard, table-image, liaison draft
 
 Start options: --state-dir DIR [--courier-route-id ROUTE_ID]
 
@@ -269,6 +269,7 @@ function printUsage(command) {
   if (command === 'watcher-send') usage = WATCHER_SEND_USAGE;
   if (command === 'watcher-consume') usage = WATCHER_CONSUME_USAGE;
   if (command === 'recover') usage = RECOVER_USAGE;
+  if (command === 'table-image') usage = 'Usage: discord-surface table-image --input-file INPUT.json --output-file OUTPUT.png [--theme dark|light]\n\nRender a local JSON table to a new PNG file. Default theme: dark.\n';
   process.stdout.write(usage);
 }
 
@@ -372,8 +373,18 @@ async function compactStoreCommand(args) {
 
 function status(args) {
   if (Object.hasOwn(args, 'all') && args.all !== true) throw new Error('--all takes no value');
+  const messageId = Object.hasOwn(args, 'message-id') ? required(args, 'message-id') : null;
+  if (messageId && args.all) throw new Error('--message-id and --all cannot be used together');
   const { state } = openState(args);
   try {
+    if (messageId) {
+      const message = state.getMessage(messageId);
+      if (!message) throw new BindingError('message is unknown');
+      const { state: messageState, replyMessageId } = message;
+      const [held] = messageState === MESSAGE_STATES.UNCERTAIN ? state.listUncertainHolds(messageId) : [];
+      return print({ messageId, state: messageState, delivered: messageState === MESSAGE_STATES.REPLIED && Boolean(replyMessageId), replyMessageId,
+        ...(held ? { held } : {}) });
+    }
     const { config, readiness, bindings, held, endedFailureNotices, window, messages, receipts, courierDeliveries } = state.statusHistory({ all: args.all === true });
     print({ config, gateway: gatewayProcessStatus(pathsFor(args)), readiness, bindings, held, endedFailureNotices, window, messages, receipts, courierDeliveries });
   }
@@ -406,7 +417,7 @@ async function liaisonDraft(args) {
 const { boardRefresh } = createBoardRefreshCommands({ required, openState, print });
 
 const { migrationRequested, categoryFor, provisionInternal, provision } = createProvisionCommands({ required, openState, pathsFor, print, cliPath: __filename });
-const { handoffInternal, handoff, localHandoff } = createConductorHandoff({ required, openState, print, pathsFor, categoryFor, ordinaryHandoffInternal, cliPath: __filename });
+const { handoffInternal, handoff, localHandoff } = createConductorHandoff({ required, openState, print, pathsFor, categoryFor, ordinaryHandoffInternal, requestGatewayRecovery, cliPath: __filename });
 const { agentSend, assertOrdinaryPostCaller, directPost, directPostFileCleanup } = createDirectPostCommands({ required, openState, print, resolveCurrentClaudeCaller });
 const { nativeReply, claudeReply, agentComplete, agentWithdraw } = createNativeCompletionCommands({ required, openState, pathsFor, print, resolveCurrentClaudeCaller, gatewayProcessStatus, requestGatewayRecovery });
 const { watcherArm, watcherSend, watcherConsume } = createWatcherCommands({ openState, required, print, resolveCurrentClaudeCaller, resolveCurrentCodexWatcherCaller, gatewayProcessStatus, requestGatewayRecovery });
@@ -462,6 +473,8 @@ async function main() {
   switch (command) {
     case 'courier-guard': return require('./courier-guard').courierGuard(args, pathsFor);
     case 'courier-input': return require('./courier-input').courierInput(args);
+    case 'table-image': return print(require('../dist/table-image/command').writeTableImage(
+      required(args, 'input-file'), required(args, 'output-file'), args.theme));
     case 'mcp': return require('./peer/server').startPeerMcp(args);
     case 'peer-result': return peerResult(args);
     case 'configure': return configure(args);
@@ -532,7 +545,11 @@ async function main() {
     case 'decision-present': return decisionPresent(args);
     case 'thread-enroll': return threadEnroll(args);
     case 'thread-open': return threadOpen(args);
-    case 'thread-archive': return threadArchive(args);
+    case 'thread-archive': {
+      const result = await threadArchive(args);
+      if (!result.archived) process.exitCode = 1;
+      return result;
+    }
     case 'post': return directPost(args);
     case 'ordinary-post': return directPost(args, 'codex', true);
     case 'ordinary-claude-post': return directPost(args, 'claude', true);
@@ -549,7 +566,7 @@ async function main() {
     case 'liaison':
       if (subcommand !== 'draft') throw new Error('usage: liaison draft --receipt-id RECEIPT_ID');
       return liaisonDraft(args);
-    default: throw new Error('usage: mcp, peer-result, configure, bind, ordinary-bind, ordinary-claude-bind, rebind, unbind, status, compact-store, recover, board-refresh, thread-enroll, thread-open, thread-archive, provision, handoff, start, stop, claude-channel, claude-monitor, native-ack, native-reply, claude-reply, agent-address, agent-send, agent-complete, agent-withdraw, watcher-arm, watcher-send, watcher-consume, post, ordinary-post, ordinary-claude-post, claude-post, post-file-cleanup, native-reply-file-cleanup, decision-present, courier-guard, liaison draft');
+    default: throw new Error('usage: mcp, peer-result, configure, bind, ordinary-bind, ordinary-claude-bind, rebind, unbind, status, compact-store, recover, board-refresh, thread-enroll, thread-open, thread-archive, provision, handoff, start, stop, claude-channel, claude-monitor, native-ack, native-reply, claude-reply, agent-address, agent-send, agent-complete, agent-withdraw, watcher-arm, watcher-send, watcher-consume, post, ordinary-post, ordinary-claude-post, claude-post, post-file-cleanup, native-reply-file-cleanup, decision-present, courier-guard, table-image, liaison draft');
   }
 }
 

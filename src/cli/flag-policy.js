@@ -58,7 +58,7 @@ const COMMAND_FLAGS = Object.freeze({
   'ordinary-claude-bind': ['channel', 'channel-id', 'endpoint', 'socket', 'transcript', 'workspace', 'native-id'],
   'ordinary-claude-bind-run': ['channel', 'channel-id', 'endpoint', 'socket', 'transcript', 'workspace', 'native-id'],
   unbind: ['channel-id'],
-  status: ['all'],
+  status: ['all', 'message-id'],
   'compact-store': ['swap'],
   mcp: ['provider'],
   'peer-result': ['provider', 'correlation-id'],
@@ -97,6 +97,7 @@ const COMMAND_FLAGS = Object.freeze({
   'native-reply-file-cleanup': ['message-id', 'preparation-id', 'part-index'],
   liaison: ['receipt-id'],
   'courier-guard': ['courier-route-id'],
+  'table-image': ['input-file', 'output-file', 'theme'],
   'courier-input': ['courier-route-id', 'message-id', 'attempt-id', 'native-id']
 });
 

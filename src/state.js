@@ -55,6 +55,7 @@ const {
   THREAD_STATES,
   THREAD_RECEIPT_KINDS
 } = require('./state/thread-enrollment');
+const { threadBindingTransition } = require('./state/thread-enrollment/binding-transition');
 const {
   createIntakeHandlers,
   intakeBoundaryMatches,
@@ -330,7 +331,7 @@ const messageDispatchHandlers = createMessageDispatchHandlers({ BindingError, St
 const transportReceiptHandlers = createTransportReceiptHandlers({
   assertText, BindingError, MESSAGE_STATES, INTERACTION_TRANSPORT, READINESS, bindingMatchesExpected,
   parseJson, TRANSPORT_RECEIPT_ATTEMPT, TRANSPORT_RECEIPT_OUTCOME, TRANSPORT_RECEIPT_OUTCOMES, NOT_SUBMITTED_NOTICE_RECEIPTS,
-  DISPATCH_FAILED_NOTICE_RECEIPTS, discordNonce
+  DISPATCH_FAILED_NOTICE_RECEIPTS, DISPATCH_CLAIM_RECEIPT, NATIVE_ACK_RECEIPT, discordNonce
 });
 
 function assertText(value, name, max = 512) {
@@ -607,14 +608,24 @@ class SurfaceState {
 
   transaction(fn) {
     this.db.exec('BEGIN IMMEDIATE');
+    let value;
     try {
-      const value = fn();
+      value = fn();
       this.db.exec('COMMIT');
-      return value;
     } catch (error) {
       try { this.db.exec('ROLLBACK'); } catch {}
       throw error;
     }
+    for (const observe of this.commitObservers || []) {
+      try { observe(); } catch {}
+    }
+    return value;
+  }
+
+  observeCommits(observe) {
+    this.commitObservers ??= new Set();
+    this.commitObservers.add(observe);
+    return () => this.commitObservers.delete(observe);
   }
 
   listTopicPublications(channelId = null) { return topicPublicationHandlers.listTopicPublications.apply(this, arguments); }
@@ -755,6 +766,10 @@ class SurfaceState {
 
   ensureAutoEnrollmentMarker(channelId, sinceId) {
     return this.transaction(() => threadEnrollmentHandlers.ensureAutoEnrollmentMarker(this, channelId, sinceId));
+  }
+
+  getThreadBindingTransition(binding) {
+    return threadBindingTransition(this.db, binding);
   }
 
   _hasActiveThreadEnrollments(parentChannelId) {
@@ -1079,8 +1094,8 @@ class SurfaceState {
     return decisionHandlers.findPresentation(this, input);
   }
 
-  recordDecisionPresentationOutcome(presentationId, outcome, messageId = null) {
-    return decisionHandlers.recordPresentationOutcome(this, presentationId, outcome, messageId);
+  recordDecisionPresentationOutcome(presentationId, outcome, messageId = null, reason = null) {
+    return decisionHandlers.recordPresentationOutcome(this, presentationId, outcome, messageId, reason);
   }
 
   markDecisionPresentationStale(presentationId, reason) {
@@ -1115,8 +1130,8 @@ class SurfaceState {
     return decisionHandlers.importWinner(this, interactionId, result);
   }
 
-  recordDecisionProjectionOutcome(interactionId, outcome) {
-    return decisionHandlers.recordProjectionOutcome(this, interactionId, outcome);
+  recordDecisionProjectionOutcome(interactionId, outcome, reason = null) {
+    return decisionHandlers.recordProjectionOutcome(this, interactionId, outcome, reason);
   }
 
   queueDecisionNativeReturn(interactionId) {
@@ -1139,6 +1154,8 @@ class SurfaceState {
 
   recordTransportReceiptOutcome(messageId, outcome, detail = {}, transport = null) { return transportReceiptHandlers.recordTransportReceiptOutcome.apply(this, arguments); }
 
+  pruneExpiredTransportReceiptWaits() { return transportReceiptHandlers.pruneExpiredTransportReceiptWaits.call(this); }
+
   beginNotSubmittedNotice(messageId, detail) { return transportReceiptHandlers.beginNotSubmittedNotice.apply(this, arguments); }
 
   recordNotSubmittedNoticeOutcome(messageId, outcome, detail = {}) { return transportReceiptHandlers.recordNotSubmittedNoticeOutcome.apply(this, arguments); }
@@ -1148,6 +1165,12 @@ class SurfaceState {
   listOwedFailureNoticeIds() { return transportReceiptHandlers.listOwedFailureNoticeIds.apply(this, arguments); }
 
   listOwedFailureNotices() { return transportReceiptHandlers.listOwedFailureNotices.apply(this, arguments); }
+
+  listOwedUncertainNotices() { return transportReceiptHandlers.listOwedUncertainNotices.apply(this, arguments); }
+
+  closeSettledNoticeRetries() { return transportReceiptHandlers.closeSettledNoticeRetries.apply(this, arguments); }
+
+  listUncertainHolds(messageId) { return transportReceiptHandlers.listUncertainHolds.apply(this, arguments); }
 
   listEndedFailureNotices() { return transportReceiptHandlers.listEndedFailureNotices.apply(this, arguments); }
 
@@ -1161,7 +1184,9 @@ class SurfaceState {
 
   claimDispatch(messageId) { return messageDispatchHandlers.claimDispatch.apply(this, arguments); }
 
-  markSubmitted(messageId, cursor = null, marker = null) { return messageDispatchHandlers.markSubmitted.apply(this, arguments); }
+  markSubmitted(messageId, cursor = null, marker = null, listenerInstanceId) { return messageDispatchHandlers.markSubmitted.apply(this, arguments); }
+
+  submittedListenerInstanceId(message) { return messageDispatchHandlers.submittedListenerInstanceId.apply(this, arguments); }
 
   setObserverCursor(messageId, cursor, marker = null) { return messageDispatchHandlers.setObserverCursor.apply(this, arguments); }
 
@@ -1494,8 +1519,12 @@ class SurfaceState {
     return rowsListingOutOfRange(this.db, 'SELECT * FROM receipts ORDER BY id', [], unreadable, OUT_OF_RANGE_ROWS.RECEIPT);
   }
 
-  listReceiptsOfKind(kind, unreadable) {
-    return rowsListingOutOfRange(this.db, 'SELECT * FROM receipts WHERE kind=? ORDER BY id', [kind], unreadable, OUT_OF_RANGE_ROWS.RECEIPT);
+  listReceiptsOfKind(kind, unreadable, messageId) {
+    const sql = messageId === undefined
+      ? 'SELECT * FROM receipts WHERE kind=? ORDER BY id'
+      : 'SELECT * FROM receipts WHERE kind=? AND discord_id=? ORDER BY id';
+    const params = messageId === undefined ? [kind] : [kind, messageId];
+    return rowsListingOutOfRange(this.db, sql, params, unreadable, OUT_OF_RANGE_ROWS.RECEIPT);
   }
 
   agentMessageReceiptsFor(id) {

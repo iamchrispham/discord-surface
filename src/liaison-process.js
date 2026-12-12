@@ -3,7 +3,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 
-const SPARK_COMMAND = '/Users/cphamballer/.local/bin/codex';
+const SPARK_COMMAND = 'codex';
 const SPARK_MODEL = 'gpt-5.3-codex-spark';
 const SPARK_EFFORT = 'low';
 
@@ -43,7 +43,7 @@ function buildSparkCommand({ cwd, schemaPath, answerPath }) {
     '-c', `skills.config=[${disabledSkillConfig()}]`,
     '-c', 'web_search="disabled"', '-'
   ];
-  return { command: SPARK_COMMAND, args };
+  return { command: process.env.DISCORD_SURFACE_LIAISON_COMMAND || SPARK_COMMAND, args };
 }
 
 function scrubEnvironment(input) {
@@ -102,6 +102,14 @@ async function terminateChild(child, waiter, terminationGraceMs = 3000) {
   await waitForExit(waiter, 500);
 }
 
+function sparkSpawnFailure(reason, error) {
+  const result = { ok: false, reason, error };
+  if (error?.code === 'ENOENT') {
+    result.guidance = 'Install the Codex CLI and ensure codex is on PATH or set DISCORD_SURFACE_LIAISON_COMMAND to its executable path.';
+  }
+  return result;
+}
+
 async function runBoundedSpark({ command, args, cwd, prompt, signal, timeoutMs, terminationGraceMs, spawnProcess = spawn, onSpawn }) {
   let child;
   try {
@@ -112,7 +120,7 @@ async function runBoundedSpark({ command, args, cwd, prompt, signal, timeoutMs, 
       detached: true
     });
   } catch (error) {
-    return { ok: false, reason: 'spawn-failed', error };
+    return sparkSpawnFailure('spawn-failed', error);
   }
   const waiter = exitWaiter(child);
   try {
@@ -141,7 +149,8 @@ async function runBoundedSpark({ command, args, cwd, prompt, signal, timeoutMs, 
       await terminateChild(child, waiter, terminationGraceMs);
       return { ok: false, reason: first.reason };
     }
-    if (first?.error || first?.code !== 0) return { ok: false, reason: 'provider-failed' };
+    if (first?.error) return sparkSpawnFailure('provider-failed', first.error);
+    if (first?.code !== 0) return { ok: false, reason: 'provider-failed' };
     return { ok: true };
   } finally {
     clearTimeout(timer);

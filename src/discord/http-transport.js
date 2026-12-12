@@ -8,27 +8,59 @@ function cancelResponseBody(response) {
   try { Promise.resolve(response?.body?.cancel?.()).catch(() => {}); } catch {}
 }
 
-async function readRetryAfter(response) {
+function retryAfterMilliseconds(seconds) {
+  return Math.min(Number.MAX_SAFE_INTEGER, Math.ceil(seconds * 1000));
+}
+
+function retryAfterHeader(response) {
   const headerValue = typeof response?.headers?.get === 'function'
     ? response.headers.get('retry-after') ?? response.headers.get('Retry-After')
     : response?.headers?.['retry-after'] ?? response?.headers?.['Retry-After'];
   const hasHeaderValue = headerValue !== null && headerValue !== undefined && String(headerValue).trim() !== '';
   const headerSeconds = hasHeaderValue ? Number(headerValue) : NaN;
   if (Number.isFinite(headerSeconds) && headerSeconds >= 0) {
-    return { raw: headerValue, milliseconds: Math.ceil(headerSeconds * 1000) };
+    return { raw: headerValue, milliseconds: retryAfterMilliseconds(headerSeconds) };
   }
-  try {
-    const body = await response?.json?.();
-    const bodySeconds = Number(body?.retry_after);
-    if (Number.isFinite(bodySeconds) && bodySeconds >= 0) {
-      return { raw: body.retry_after, milliseconds: Math.ceil(bodySeconds * 1000) };
-    }
-  } catch {}
   return null;
 }
 
+function discordResponseError(response, message) {
+  const status = response?.status;
+  const error = Object.assign(new Error(message), { status });
+  if (status === 429) {
+    error.outcome = 'rate_limited';
+    const header = retryAfterHeader(response);
+    if (header) error.retryAfterMs = header.milliseconds;
+    const global = response?.headers?.get?.('x-ratelimit-global') ?? response?.headers?.['x-ratelimit-global'];
+    if (global === 'true') error.globalRateLimit = true;
+  }
+  return error;
+}
+
+async function readRetryAfter(response, header = retryAfterHeader(response)) {
+  let global = false;
+  try {
+    const body = await response?.json?.();
+    global = body?.global === true;
+    const value = body?.retry_after;
+    const bodySeconds = typeof value === 'number' || (typeof value === 'string' && value.trim()) ? Number(value) : NaN;
+    if (Number.isFinite(bodySeconds) && bodySeconds >= 0) {
+      const milliseconds = retryAfterMilliseconds(bodySeconds);
+      if (!header || milliseconds > header.milliseconds) header = { raw: value, milliseconds };
+    }
+  } catch {}
+  return global ? { ...header, global } : header;
+}
+
+async function extendRetryAfter(response, error) {
+  const wait = await readRetryAfter(response, { milliseconds: error.retryAfterMs ?? -1 });
+  if (wait.milliseconds >= 0) error.retryAfterMs = wait.milliseconds;
+  if (wait.global) error.globalRateLimit = true;
+}
+
 async function sendDiscordMessage({ token, channelId, content, nonce, signal, timeoutMs = RECOVERY_LIMITS.timeoutMs,
-  fetchImpl = globalThis.fetch, messageReference = null, allowedMentions = { parse: [] }, agentAttachment = null, fileAttachments = null, components = null }) {
+  fetchImpl = globalThis.fetch, messageReference = null, allowedMentions = { parse: [] }, agentAttachment = null, fileAttachments = null,
+  components = null, readErrorCode = false }) {
   if (typeof fetchImpl !== 'function') throw Object.assign(new Error('Discord message fetch is unavailable'), { outcome: 'not_sent' });
   if (signal?.aborted) throw Object.assign(new Error('Discord message send stopped before request'), { outcome: 'not_sent' });
   if (agentAttachment !== null && (!Buffer.isBuffer(agentAttachment) || agentAttachment.length === 0 || agentAttachment.length > AGENT_ATTACHMENT_MAX_BYTES)) {
@@ -41,10 +73,19 @@ async function sendDiscordMessage({ token, channelId, content, nonce, signal, ti
     throw Object.assign(new Error('file attachment is outside the bounded wire limit'), { outcome: 'not_sent' });
   }
   const controller = new AbortController();
-  const abort = () => controller.abort();
-  signal?.addEventListener('abort', abort, { once: true });
   let timer;
+  let abort;
+  let rateLimitError;
   let started = false;
+  const interruption = new Promise((_, reject) => {
+    const interrupt = message => {
+      reject(rateLimitError ?? Object.assign(new Error(message), { outcome: started ? 'unknown' : 'not_sent' }));
+      controller.abort();
+    };
+    abort = () => interrupt('Discord direct post stopped');
+    signal?.addEventListener('abort', abort, { once: true });
+    timer = setTimeout(() => interrupt('Discord direct post deadline exceeded'), Math.max(1, Number(timeoutMs)));
+  });
   const operation = (async () => {
     started = true;
     let response;
@@ -84,10 +125,17 @@ async function sendDiscordMessage({ token, channelId, content, nonce, signal, ti
       throw failure;
     }
     if (!response?.ok) {
+      const error = discordResponseError(response, 'Discord direct post request rejected');
+      if (error.status === 429) {
+        rateLimitError = error;
+        await extendRetryAfter(response, error);
+      } else {
+        error.outcome = [400, 401, 403, 404].includes(error.status) ? 'not_sent' : 'unknown';
+        if (readErrorCode && error.status === 404) {
+          try { error.code = (await response.json())?.code; } catch {}
+        }
+      }
       await cancelResponseBody(response);
-      const error = new Error('Discord direct post request rejected');
-      error.status = response?.status;
-      error.outcome = response?.status === 429 ? 'rate_limited' : [400, 401, 403, 404].includes(response?.status) ? 'not_sent' : 'unknown';
       throw error;
     }
     let body;
@@ -99,14 +147,8 @@ async function sendDiscordMessage({ token, channelId, content, nonce, signal, ti
     }
     return body;
   })();
-  const deadline = new Promise((_, reject) => {
-    timer = setTimeout(() => {
-      controller.abort();
-      reject(Object.assign(new Error('Discord direct post deadline exceeded'), { outcome: 'unknown' }));
-    }, Math.max(1, Number(timeoutMs)));
-  });
   try {
-    return await Promise.race([operation, deadline]);
+    return await Promise.race([operation, interruption]);
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener('abort', abort);
@@ -169,4 +211,4 @@ async function fetchDiscordChannel({ token, channelId, signal, timeoutMs = RECOV
   }
 }
 
-module.exports = { cancelResponseBody, readRetryAfter, sendDiscordMessage, fetchDiscordChannel };
+module.exports = { cancelResponseBody, discordResponseError, extendRetryAfter, readRetryAfter, sendDiscordMessage, fetchDiscordChannel };

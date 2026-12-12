@@ -21,6 +21,7 @@ const UNGUARDED = {
   'src/claude/socket-ownership.ts': [1, 'socket probe deadline only rejects'],
   'src/claude/socket-ownership/bound-identity.ts': [1, 'qualification deadline only rejects'],
   'src/cli/runtime-custody.js': [1, 'lock wait only resolves'],
+  'src/cli/ticket-thread-archive.js': [2, 'the abortable delay only settles the promise awaited by the archive command'],
   'src/discord-interaction.ts': [1, 'callback deadline only aborts and rejects'],
   'src/discord/board-refresh.ts': [1, 'request deadline only aborts and rejects'],
   'src/discord/channel-provisioning.js': [1, 'topic migration deadline only aborts and rejects'],
@@ -253,6 +254,8 @@ const HANDOFF = 'hands stranded work to src/discord/recovery-handoff.js';
 // Each guarded callback, by label, either hands the durable work it can strand to the recovery hand-off or says why it strands none.
 const GUARDED_SITES = {
   'Claude startup recheck': 'only resolves the startup wait, and the start that awaits it reports its own errors',
+  'Discord fence rate limit abort': 'cancels the owned wait and rejects the command request',
+  'Discord fence rate limit wait': 'only resolves the wait for a confirmed Discord refusal',
   'Discord interaction': 'reads no database before its async work, which catches its own errors',
   'Discord message': `${HANDOFF}: the channel is caught up from history`,
   'Discord recovery deadline': 'only the deadline callback can throw, and the reply settle it calls hands off',
@@ -262,18 +265,23 @@ const GUARDED_SITES = {
   'Discord shard reconnecting': 'the reconnect that follows recovers every binding',
   'Discord thread create': 'an unenrolled thread is enrolled again by its next message, whose live path hands off',
   'Discord thread delete': 'an enrollment left active is retired by the next recovery read or reply lookup that finds the thread gone',
+  'Discord thread enrollment retry': 'held messages stay in the retry list or Discord history until enrollment succeeds',
   'courier pickup deadline': 'catches its own database call',
   'deferred handoff recovery': 'reads no database before its caught async work, and the pending handoff poll requeues',
+  'delivery notice retry': 'rearms after a failed read and keeps notice debt in the store',
   'intake boundary retry': `${HANDOFF}: the retry is scheduled again`,
   'legacy parent reconciliation': `${HANDOFF}: the queued channels stay queued until the read succeeds`,
   'live attachment gap recovery': `${HANDOFF}: the gap recovery runs again`,
   'live checkpoint retry': 'its catch schedules the retry again',
   'monitor dedupe cleanup': 'prunes an in-memory map, and the next interval retries',
+  'owner predecessor commit': `${HANDOFF}: the scheduled recheck still owns every waiting queue`,
+  'owner predecessor recheck': `${HANDOFF}: a failed read keeps the predecessor and its waiting entries intact`,
   'pending handoff recovery poll': 'schedules the next poll before it reads',
   'queued owner work abort': 'settles the entry, and the message stays a candidate for the next reconciliation',
   'recovery hand-off': 'catches every failed task and queues it again until stop, which leaves it to the next startup\'s recovery',
   'reply delivery abort': `${HANDOFF}: the reply is settled the way a restart settles it`,
   'reply reconciliation retry': `${HANDOFF}: the batch stays queued until its reads succeed`,
+  'submitted Claude re-offer': 'requests one serialized pass, which arms the earliest owed check on exit',
   'transport recovery deadline': 'settles unavailable in finally, the same result as any expired deadline'
 };
 
@@ -314,6 +322,7 @@ const LOGGED_CATCHES = {
     'interaction handling failed': HANDS_OFF,
     'Discord interaction rejection callback failed': 'the rejection reply is ephemeral and holds no custody',
     'Discord disconnect readiness update failed': 'the reconnect that follows marks every binding recovering itself',
+    'Could not read pending decision notices for deleted thread': 'the deletion is recorded and the notice scheduler retries the read',
     'Deferred ordinary handoff recovery failed': 'the pending handoff poll requeues its channels from the database',
     'Claude endpoint recovery failed': HANDS_OFF,
     'thread enrollment for': 'no enrollment was written, and its held messages wait for the next message in the thread, whose attempt starts at the earliest'
@@ -334,6 +343,10 @@ const LOGGED_CATCHES = {
   'src/discord/pending-reconciliation.js': {
     'Discord reply reconciliation retry failed': HANDS_OFF,
     'Discord accepted custody recovery retry failed': HANDS_OFF
+  },
+  'src/discord/startup-thread-enrollment.js': {
+    'startup thread enrollment for': 'Discord retains the messages while transport recovery retries fenced discovery',
+    'startup thread scan for': 'a failed listing is retried by fenced transport recovery or the next startup scan'
   }
 };
 

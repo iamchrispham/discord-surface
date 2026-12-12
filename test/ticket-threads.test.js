@@ -12,7 +12,7 @@ const { recoverThread } = require('../src/discord/thread-enrollment');
 const { recordNativeAcknowledgment } = require('../src/acknowledgment');
 const { parseArgs, threadOpen, threadArchive } = require('../src/cli');
 const { OPERATOR_MEMBERSHIP } = require('../src/cli/ticket-thread-commands');
-const { findTicketThread, findTicketThreadById, recordTicketThreadOpened } = require('../src/state/ticket-threads');
+const { findTicketThread, findTicketThreadById, recordTicketThreadOpened, TICKET_THREAD_RECEIPT_KINDS } = require('../src/state/ticket-threads');
 const { OWNER_EVIDENCE } = require('../src/state/process-owner-evidence');
 const { validateFlags } = require('../src/cli/flag-policy');
 
@@ -335,6 +335,25 @@ test('the opening session archives its thread; nothing deletes or locks it and i
   assert.equal(f.creates.length, 1);
 });
 
+test('#659 A3 a binding change during the archive request prevents an archive record', { timeout: 5000 }, async t => {
+  const f = fixture(t);
+  const opened = await threadOpen(f.args({ ticket: 'T-659' }), f.deps);
+  const thread = f.channels.get(opened.threadId);
+  const setArchived = thread.setArchived;
+  thread.setArchived = async archived => {
+    await setArchived(archived);
+    f.state.rebind({ ...f.state.getBinding('1000'), nativeId: OTHER }, { intakeCutoff: '0' });
+    return thread;
+  };
+
+  const outcome = await threadArchive(f.args({ 'thread-id': thread.id }), f.deps)
+    .then(result => ({ result }), error => ({ error: error.message }));
+  assert.equal(thread.archived, true, 'Discord accepted the archive');
+  const receipts = f.state.db.prepare('SELECT COUNT(*) AS total FROM receipts WHERE kind=?');
+  assert.equal(receipts.get(TICKET_THREAD_RECEIPT_KINDS.ARCHIVED).total, 0, 'the stale binding did not record the archive');
+  assert.match(outcome.error, /binding changed while the command waited on Discord/);
+});
+
 test('archiving refuses another binding\'s thread, a thread the session did not open, a stale caller and a missing permission', async t => {
   const f = fixture(t);
   f.makeParent('1100');
@@ -347,16 +366,19 @@ test('archiving refuses another binding\'s thread, a thread the session did not 
   f.state.enrollThread({ threadId: enrolledByHand.id, parentChannelId: '1000', guildId: 'guild', adoptionCutoff: '0' }, f.state.getBinding('1000'));
   await assert.rejects(threadArchive(f.args({ 'thread-id': enrolledByHand.id }), f.deps), notUnderBinding);
 
-  const earlierSession = f.makeThread('4850', '1000', 'MOB-648');
-  recordTicketThreadOpened(f.state, { ...f.state.getBinding('1000'), nativeId: OTHER }, { ticket: 'MOB-648', threadId: earlierSession.id, created: true });
-  await assert.rejects(threadArchive(f.args({ 'thread-id': earlierSession.id }), f.deps), /not opened by this session/);
-
   const own = await threadOpen(f.args({ ticket: 'MOB-646' }), f.deps);
   await assert.rejects(threadArchive(f.args({ 'thread-id': own.threadId, generation: '2' }), f.deps), /binding/);
   f.grants.manage = false;
   await assert.rejects(threadArchive(f.args({ 'thread-id': own.threadId }), f.deps), /Manage Threads/);
   assert.deepEqual(f.archives, []);
   assert.deepEqual(f.forbidden, []);
+
+  const earlierSession = f.makeThread('4850', '1000', 'MOB-648');
+  recordTicketThreadOpened(f.state, f.state.getBinding('1000'), { ticket: 'MOB-648', threadId: earlierSession.id, created: true });
+  f.state.unbind('1100', { expectedBinding: f.state.getBinding('1100') });
+  rebindTicket(f);
+  await assert.rejects(threadArchive(f.args({ 'thread-id': earlierSession.id, 'native-id': OTHER, generation: '2' }), f.deps),
+    /not opened by this session/);
 });
 
 test('after an archive a new message reopens the thread for the same session with no replay', async t => {
@@ -406,7 +428,7 @@ test('M1 an open that creates or adopts a thread adds the operator once the thre
   assert.deepEqual(atAdd, [{ recorded: true, enrolled: true }, { recorded: true, enrolled: true }]);
   assert.equal(created.created, true);
   assert.equal(adopted.created, false);
-  for (const opened of [created, adopted]) assert.deepEqual(opened.operatorMembership, { status: OPERATOR_MEMBERSHIP.ADDED });
+  for (const opened of [created, adopted]) assert.deepEqual(opened.operatorMembership, { status: OPERATOR_MEMBERSHIP.ADDED, reopen: 'not-attempted' });
 });
 
 test('M2 the open posts nothing, and the notice Discord writes for the add never reaches the session', { timeout: 30000 }, async t => {
@@ -443,12 +465,12 @@ test('M3 opening the ticket again asks Discord and adds the operator only when t
   const again = await threadOpen(f.args({ ticket: 'MOB-663' }), f.deps);
   assert.equal(f.memberAdds.length, 1);
   assert.equal(operatorNotices(f, first.threadId).length, 1, 'a repeat open writes no second notice');
-  assert.deepEqual(again.operatorMembership, { status: OPERATOR_MEMBERSHIP.ALREADY_MEMBER });
+  assert.deepEqual(again.operatorMembership, { status: OPERATOR_MEMBERSHIP.ALREADY_MEMBER, reopen: 'not-attempted' });
   assert.deepEqual(f.memberChecks.map(check => [check.member, check.force]), [['operator', true], ['operator', true]]);
   f.threadMembers.get(first.threadId).delete('operator');
   const afterLeaving = await threadOpen(f.args({ ticket: 'MOB-663' }), f.deps);
   assert.equal(f.memberAdds.length, 2);
-  assert.deepEqual(afterLeaving.operatorMembership, { status: OPERATOR_MEMBERSHIP.ADDED });
+  assert.deepEqual(afterLeaving.operatorMembership, { status: OPERATOR_MEMBERSHIP.ADDED, reopen: 'not-attempted' });
 });
 
 test('M4 an add that cannot happen leaves the thread created, recorded and enrolled, and the result says why', async t => {
@@ -473,14 +495,9 @@ test('M4 an add that cannot happen leaves the thread created, recorded and enrol
   f.memberApi.fetch = fetch;
   assert.equal(f.memberAdds.length, 0, 'a check that failed is not read as "not a member"');
 
-  const archived = await threadOpen(f.args({ ticket: 'MOB-666' }), f.deps);
-  f.threadMembers.get(archived.threadId).delete('operator');
-  await threadArchive(f.args({ 'thread-id': archived.threadId }), f.deps);
-  assertOpenedWithout(await threadOpen(f.args({ ticket: 'MOB-666' }), f.deps), 'MOB-666', /archived/);
   f.grants.threadSend = false;
-  f.channels.get(archived.threadId).archived = false;
-  assertOpenedWithout(await threadOpen(f.args({ ticket: 'MOB-666' }), f.deps), 'MOB-666', /Send Messages in Threads/);
-  assert.equal(f.memberAdds.length, 1, 'neither an archived thread nor a missing permission is sent an add');
+  assertOpenedWithout(await threadOpen(f.args({ ticket: 'MOB-664' }), f.deps), 'MOB-664', /Send Messages in Threads/);
+  assert.equal(f.memberAdds.length, 0);
 });
 
 test('M4 an add whose answer is lost says the operator may be a member, and the next open finds the member', async t => {
@@ -495,8 +512,435 @@ test('M4 an add whose answer is lost says the operator may be a member, and the 
   assert.match(lost.operatorMembership.reason, /may or may not be a member/);
   f.memberApi.add = add;
   const again = await threadOpen(f.args({ ticket: 'MOB-667' }), f.deps);
-  assert.deepEqual(again.operatorMembership, { status: OPERATOR_MEMBERSHIP.ALREADY_MEMBER });
+  assert.deepEqual(again.operatorMembership, { status: OPERATOR_MEMBERSHIP.ALREADY_MEMBER, reopen: 'not-attempted' });
   assert.equal(operatorNotices(f, lost.threadId).length, 1);
+});
+
+async function archivedFixture(t, { member = false } = {}) {
+  const f = fixture(t);
+  const args = f.args({ ticket: 'T-659' });
+  const initial = await threadOpen(args, f.deps);
+  const thread = f.channels.get(initial.threadId);
+  if (!member) f.threadMembers.get(thread.id).delete('operator');
+  await threadArchive(f.args({ 'thread-id': thread.id }), f.deps);
+  f.archives.length = 0;
+  f.memberChecks.length = 0;
+  f.memberAdds.length = 0;
+  return { f, args, thread };
+}
+
+function rebindTicket(f, nativeId = OTHER) {
+  return f.state.rebind({ ...f.state.getBinding('1000'), nativeId }, { intakeCutoff: '0' });
+}
+
+test('#659 A1 plain open reopens the same archived ticket and adds the missing operator once', async t => {
+  const { f, args, thread } = await archivedFixture(t);
+  f.grants.manage = false;
+  const reopened = await threadOpen(args, f.deps);
+  assert.deepEqual(reopened.operatorMembership, { status: OPERATOR_MEMBERSHIP.ADDED, reopen: 'confirmed' });
+  assert.equal(reopened.threadId, thread.id);
+  assert.equal(f.creates.length, 1);
+  assert.equal(thread.archived, false);
+  assert.deepEqual(f.archives.map(call => call.archived), [false]);
+  assert.equal(f.memberChecks.length, 2);
+  assert.deepEqual(f.memberAdds, [{ threadId: thread.id, userId: 'operator' }]);
+
+  const repeat = await threadOpen(args, f.deps);
+  assert.deepEqual(repeat.operatorMembership, { status: OPERATOR_MEMBERSHIP.ALREADY_MEMBER, reopen: 'not-attempted' });
+  assert.equal(f.memberAdds.length, 1);
+});
+
+test('#659 A1 archived tickets with a member stay archived', async t => {
+  const { f, args, thread } = await archivedFixture(t, { member: true });
+  const opened = await threadOpen(args, f.deps);
+  assert.deepEqual(opened.operatorMembership, { status: OPERATOR_MEMBERSHIP.ALREADY_MEMBER, reopen: 'not-attempted' });
+  assert.equal(thread.archived, true);
+  assert.equal(f.memberChecks.length, 1);
+  assert.deepEqual(f.archives, []);
+  assert.deepEqual(f.memberAdds, []);
+});
+
+for (const [description, code, archived] of [
+  ['an archived thread gets a code-less 404', undefined, true],
+  ['an archived thread gets Unknown User', 10013, true],
+  ['an active thread gets a code-less 404', undefined, false]
+]) {
+  test(`#659 round 3 F1 ${description} on the first membership read`, async t => {
+    const { f, args, thread } = await archivedFixture(t);
+    thread.archived = archived;
+    const message = code === 10013 ? 'Unknown User' : 'Not Found';
+    const error = Object.assign(new Error(message), { status: 404 });
+    if (code !== undefined) error.code = code;
+    f.memberApi.fetch = async () => { throw error; };
+
+    const opened = await threadOpen(args, f.deps);
+    assert.deepEqual(f.archives, []);
+    assert.deepEqual(f.memberAdds, []);
+    assert.equal(thread.archived, archived);
+    assert.equal(f.memberChecks.length, 1);
+    assert.deepEqual(opened.operatorMembership, {
+      status: OPERATOR_MEMBERSHIP.NOT_ADDED,
+      reopen: 'not-attempted',
+      reason: `Discord returned ${message}, so the command could not check operator membership. Open the ticket again to check.`
+    });
+  });
+}
+
+test('#659 round 3 F1 a code-less 404 after reopen sends no add', async t => {
+  const { f, args, thread } = await archivedFixture(t);
+  const fetch = f.memberApi.fetch;
+  f.memberApi.fetch = async (...args) => {
+    if (f.memberChecks.length === 2) throw Object.assign(new Error('Not Found'), { status: 404 });
+    return fetch(...args);
+  };
+
+  const opened = await threadOpen(args, f.deps);
+  assert.deepEqual(f.memberAdds, []);
+  assert.equal(thread.archived, false);
+  assert.equal(f.memberChecks.length, 2);
+  assert.deepEqual(opened.operatorMembership, {
+    status: OPERATOR_MEMBERSHIP.NOT_ADDED,
+    reopen: 'confirmed',
+    reason: 'Discord returned Not Found, so the command could not check operator membership. Open the ticket again to check.'
+  });
+});
+
+test('#659 F1 an archived lookup refusal and an add refusal after reopen print different outcomes', async t => {
+  const { f, args, thread } = await archivedFixture(t);
+  const printed = [];
+  const deps = { ...f.deps, print: result => printed.push(result.operatorMembership) };
+  const fetch = f.memberApi.fetch;
+  const missingAccess = Object.assign(new Error('Missing Access'), { status: 403 });
+  f.memberApi.fetch = async () => { throw missingAccess; };
+  await threadOpen(args, deps);
+  assert.equal(thread.archived, true);
+  assert.deepEqual(f.archives, []);
+  assert.deepEqual(f.memberAdds, []);
+
+  f.memberApi.fetch = fetch;
+  let attempts = 0;
+  f.memberApi.add = async () => { attempts++; throw missingAccess; };
+  await threadOpen(args, deps);
+  assert.deepEqual(printed, [
+    { status: OPERATOR_MEMBERSHIP.NOT_ADDED, reason: 'Missing Access', reopen: 'not-attempted' },
+    { status: OPERATOR_MEMBERSHIP.NOT_ADDED, reason: 'Missing Access', reopen: 'confirmed' }
+  ]);
+  assert.equal(thread.archived, false);
+  assert.equal(attempts, 1);
+});
+
+test('#659 F1 a failed first membership read sends no write', async t => {
+  const { f, args, thread } = await archivedFixture(t);
+  f.memberApi.fetch = async () => { throw Object.assign(new Error('503 Service Unavailable'), { status: 503 }); };
+  const opened = await threadOpen(args, f.deps);
+  assert.equal(opened.operatorMembership.reopen, 'not-attempted');
+  assert.match(opened.operatorMembership.reason, /503 Service Unavailable.*could not check operator membership/);
+  assert.equal(thread.archived, true);
+  assert.deepEqual(f.archives, []);
+  assert.deepEqual(f.memberAdds, []);
+});
+
+test('#659 F1 a local deadline before reopen says no request was sent', async t => {
+  const { f, args, thread } = await archivedFixture(t);
+  const now = Date.now();
+  let expired = false;
+  t.mock.method(Date, 'now', () => expired ? now + 31_000 : now);
+  const fetch = f.memberApi.fetch;
+  f.memberApi.fetch = (...args) => { expired = true; return fetch(...args); };
+
+  const opened = await threadOpen(args, f.deps);
+  assert.equal(opened.operatorMembership.reopen, 'not-attempted');
+  assert.equal(opened.operatorMembership.reason, 'Ticket thread open deadline exceeded. No reopen request was sent.');
+  assert.equal(thread.archived, true);
+  assert.deepEqual(f.archives, []);
+  assert.deepEqual(f.memberAdds, []);
+});
+
+test('#659 F1 a 503 on reopen leaves archive state uncertain and sends no add', async t => {
+  const { f, args, thread } = await archivedFixture(t);
+  const setArchived = thread.setArchived;
+  thread.setArchived = async archived => {
+    await setArchived(archived);
+    throw Object.assign(new Error('503 Service Unavailable'), { status: 503 });
+  };
+  const opened = await threadOpen(args, f.deps);
+  assert.equal(opened.operatorMembership.reopen, 'unknown');
+  assert.match(opened.operatorMembership.reason, /503 Service Unavailable.*thread may or may not be active/);
+  assert.doesNotMatch(opened.operatorMembership.reason, /may or may not be a member/);
+  assert.equal(thread.archived, false);
+  assert.deepEqual(f.memberAdds, []);
+  const resumed = await threadOpen(args, f.deps);
+  assert.deepEqual(resumed.operatorMembership, { status: OPERATOR_MEMBERSHIP.ADDED, reopen: 'not-attempted' });
+  assert.deepEqual(f.archives, [{ threadId: thread.id, archived: false }]);
+});
+
+test('#659 F1 a reopen that outlasts the deadline cannot start another request', { timeout: 5000 }, async t => {
+  const { f, args, thread } = await archivedFixture(t);
+  const setArchived = thread.setArchived;
+  let finishReopen;
+  let enteredReopen;
+  const entered = new Promise(resolve => { enteredReopen = resolve; });
+  thread.setArchived = async archived => {
+    await setArchived(archived);
+    return new Promise(resolve => {
+      finishReopen = () => resolve(thread);
+      enteredReopen();
+    });
+  };
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const pending = threadOpen(args, f.deps);
+  // If a regression never starts the PATCH, report its returned result.
+  assert.equal(await Promise.race([entered.then(() => 'PATCH'), pending.then(result => result.operatorMembership)]), 'PATCH');
+  t.mock.timers.tick(31_000);
+  const opened = await pending;
+  finishReopen();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(opened.operatorMembership.reopen, 'unknown');
+  assert.match(opened.operatorMembership.reason, /deadline exceeded.*thread may or may not be active/);
+  assert.equal(thread.archived, false);
+  assert.equal(f.memberChecks.length, 1);
+  assert.deepEqual(f.memberAdds, []);
+});
+
+test('#659 F2 a fresh active and unlocked thread skips the reopen and its permission check', async t => {
+  const { f, args, thread } = await archivedFixture(t);
+  f.grants.manage = false;
+  const fetchChannel = f.client.channels.fetch;
+  const stale = { ...thread, archived: true, locked: true };
+  let reads = 0;
+  f.client.channels.fetch = (id, options) => {
+    if (id !== thread.id) return fetchChannel(id, options);
+    reads++;
+    if (options?.force) {
+      assert.equal(f.memberChecks.length, 1, 'the fresh read follows confirmed nonmembership');
+      return fetchChannel(id, options);
+    }
+    return Promise.resolve(stale);
+  };
+  await thread.send({ content: 'A post resumes the ticket' });
+  const opened = await threadOpen(args, f.deps);
+  assert.deepEqual(opened.operatorMembership, { status: OPERATOR_MEMBERSHIP.ADDED, reopen: 'not-attempted' });
+  assert.equal(reads, 2);
+  assert.deepEqual(f.archives, []);
+  assert.deepEqual(f.memberAdds, [{ threadId: thread.id, userId: 'operator' }]);
+});
+
+test('#659 F2 an already enrolled locked thread reaches the Manage Threads check', async t => {
+  const { f, args, thread } = await archivedFixture(t);
+  thread.locked = true;
+  f.grants.manage = false;
+  const refused = await threadOpen(args, f.deps);
+  assert.equal(refused.operatorMembership.reopen, 'not-attempted');
+  assert.match(refused.operatorMembership.reason, /Manage Threads/);
+  assert.equal(thread.archived, true);
+  assert.deepEqual(f.archives, []);
+  assert.deepEqual(f.memberAdds, []);
+
+  f.grants.manage = true;
+  const reopened = await threadOpen(args, f.deps);
+  assert.deepEqual(reopened.operatorMembership, { status: OPERATOR_MEMBERSHIP.ADDED, reopen: 'confirmed' });
+  assert.equal(thread.archived, false);
+});
+
+test('#659 F4 rebind after the fresh thread read prevents the reopen', async t => {
+  const { f, args, thread } = await archivedFixture(t);
+  const fetchChannel = f.client.channels.fetch;
+  f.client.channels.fetch = async (id, options) => {
+    const result = await fetchChannel(id, options);
+    if (id === thread.id && options?.force) rebindTicket(f);
+    return result;
+  };
+  await assert.rejects(threadOpen(args, f.deps), /binding changed/);
+  assert.equal(thread.archived, true);
+  assert.deepEqual(f.archives, []);
+  assert.deepEqual(f.memberAdds, []);
+});
+
+test('#659 F4 rebinding during an accepted reopen prevents even the second membership read', async t => {
+  const { f, args, thread } = await archivedFixture(t);
+  const setArchived = thread.setArchived;
+  thread.setArchived = async archived => {
+    await setArchived(archived);
+    rebindTicket(f);
+    return thread;
+  };
+
+  await assert.rejects(threadOpen(args, f.deps), error => {
+    const bindingChanged = 'The binding changed while the command waited on Discord';
+    assert.equal(error.message, `${bindingChanged}. The thread was reopened.`);
+    assert.equal(error.cause?.message, bindingChanged);
+    return true;
+  });
+  assert.equal(thread.archived, false);
+  assert.equal(f.memberChecks.length, 1);
+  assert.deepEqual(f.memberAdds, []);
+});
+
+for (const [stage, expected, added] of [
+  ['after reopen', 'Ticket thread open stopped. No add request was sent. The thread was reopened.', false],
+  ['during reopen', 'Ticket thread open stopped. No add request was sent. The thread may have been reopened.', false],
+  ['during add', 'Discord recovery was stopped. The add request was sent, and the operator may or may not be a member. The thread was reopened.', true]
+]) {
+  test(`#659 round 3 F2 stop ${stage} reports the request outcomes`, async t => {
+    const { f, args, thread } = await archivedFixture(t);
+    const previous = new Set(process.listeners('SIGINT'));
+    const stop = () => {
+      const handler = process.listeners('SIGINT').find(listener => !previous.has(listener));
+      assert.ok(handler);
+      handler();
+    };
+    if (stage === 'during reopen') {
+      const setArchived = thread.setArchived;
+      thread.setArchived = async (...args) => {
+        const reopened = await setArchived(...args);
+        stop();
+        return reopened;
+      };
+    }
+    if (stage === 'after reopen') {
+      const fetch = f.memberApi.fetch;
+      f.memberApi.fetch = (...args) => {
+        if (f.memberChecks.length === 2) stop();
+        return fetch(...args);
+      };
+    }
+    if (stage === 'during add') {
+      const add = f.memberApi.add;
+      f.memberApi.add = async (...args) => {
+        const member = await add(...args);
+        stop();
+        return member;
+      };
+    }
+
+    await assert.rejects(threadOpen(args, f.deps), error => {
+      assert.equal(error.message, expected);
+      assert.equal(error.cause?.message, 'Discord recovery was stopped');
+      return true;
+    });
+    assert.equal(thread.archived, false);
+    assert.equal(f.memberAdds.length, Number(added));
+    assert.equal(f.memberChecks.length, stage === 'during reopen' ? 1 : 2);
+  });
+}
+
+test('#659 F4 a reopen response still showing archived prevents a membership read or add', async t => {
+  const { f, args, thread } = await archivedFixture(t);
+  let attempts = 0;
+  thread.setArchived = async () => { attempts++; return thread; };
+  const opened = await threadOpen(args, f.deps);
+  assert.equal(opened.operatorMembership.reopen, 'unknown');
+  assert.match(opened.operatorMembership.reason, /did not confirm the thread reopened/);
+  assert.equal(attempts, 1);
+  assert.equal(f.memberChecks.length, 1);
+  assert.deepEqual(f.memberAdds, []);
+});
+
+test('#659 A1 the operator joining during a reopen does not trigger another add', async t => {
+  const { f, args, thread } = await archivedFixture(t);
+  const setArchived = thread.setArchived;
+  thread.setArchived = async archived => {
+    await setArchived(archived);
+    f.threadMembers.get(thread.id).add('operator');
+    return thread;
+  };
+
+  const reopened = await threadOpen(args, f.deps);
+  assert.deepEqual(reopened.operatorMembership, { status: OPERATOR_MEMBERSHIP.ALREADY_MEMBER, reopen: 'confirmed' });
+  assert.equal(thread.archived, false);
+  assert.equal(f.memberChecks.length, 2);
+  assert.deepEqual(f.memberAdds, []);
+});
+
+test('#659 F4 rebind on the second membership read prevents the add', async t => {
+  const { f, args, thread } = await archivedFixture(t);
+  const fetch = f.memberApi.fetch;
+  f.memberApi.fetch = (...args) => {
+    if (f.memberChecks.length === 2) rebindTicket(f);
+    return fetch(...args);
+  };
+  await assert.rejects(threadOpen(args, f.deps), /binding changed/);
+  assert.equal(thread.archived, false);
+  assert.equal(f.memberChecks.length, 2);
+  assert.deepEqual(f.memberAdds, []);
+});
+
+test('#659 F1 a 503 after the reopened thread accepts the add leaves membership uncertain', async t => {
+  const { f, args, thread } = await archivedFixture(t);
+  const add = f.memberApi.add;
+  f.memberApi.add = async (...args) => {
+    await add(...args);
+    throw Object.assign(new Error('503 Service Unavailable'), { status: 503 });
+  };
+  const opened = await threadOpen(args, f.deps);
+  assert.equal(opened.operatorMembership.reopen, 'confirmed');
+  assert.match(opened.operatorMembership.reason, /503 Service Unavailable.*may or may not be a member/);
+  assert.equal(thread.archived, false);
+  const retry = await threadOpen(args, f.deps);
+  assert.deepEqual(retry.operatorMembership, { status: OPERATOR_MEMBERSHIP.ALREADY_MEMBER, reopen: 'not-attempted' });
+  assert.equal(f.memberAdds.length, 1);
+});
+
+test('#659 the unreleased reopen flag is refused by the CLI', () => {
+  assert.throws(() => parseArgs(['thread-open', '--reopen-for-operator']), /unknown --reopen-for-operator for thread-open/);
+});
+
+for (const operation of ['archive', 'create', 'adopt', 'successor']) {
+  test('#659 F3 ' + operation + ' rejects a rebind at the receipt transaction boundary', async t => {
+    const f = fixture(t);
+    const args = f.args({ ticket: 'T-659' });
+    const { ARCHIVED, OPENED } = TICKET_THREAD_RECEIPT_KINDS;
+    const receipts = kind => f.state.db.prepare('SELECT detail FROM receipts WHERE kind=? ORDER BY id').all(kind);
+    const kind = operation === 'archive' ? ARCHIVED : OPENED;
+    let run = () => threadOpen(args, f.deps);
+    let next = OTHER;
+    let thread;
+    if (operation === 'adopt') thread = f.makeThread('4902', '1000', args.ticket);
+    if (operation === 'archive' || operation === 'successor') {
+      const opened = await threadOpen(args, f.deps);
+      thread = f.channels.get(opened.threadId);
+      if (operation === 'archive') run = () => threadArchive(f.args({ 'thread-id': thread.id }), f.deps);
+      else {
+        rebindTicket(f);
+        next = NATIVE;
+        run = () => threadOpen({ ...args, 'native-id': OTHER, generation: '2' }, f.deps);
+      }
+    }
+    const before = receipts(kind);
+    const transaction = SurfaceState.prototype.transaction;
+    const writer = operation === 'archive' ? 'recordTicketThreadArchived' : 'recordTicketThreadOpened';
+    let interposed = false;
+    t.mock.method(SurfaceState.prototype, 'transaction', function (...args) {
+      if (!interposed && this !== f.state && new Error().stack.includes(writer)) {
+        interposed = true;
+        rebindTicket(f, next);
+      }
+      return transaction.apply(this, args);
+    });
+
+    const outcome = await run().then(result => ({ result }), error => ({ error: error.message }));
+    assert.equal(interposed, true);
+    assert.deepEqual(receipts(kind), before, 'the stale binding wrote no receipt');
+    assert.match(outcome.error, /binding changed while the command waited on Discord/);
+    if (operation === 'archive') assert.equal(thread.archived, true);
+  });
+}
+
+test('#659 A2 a 5xx after an add preserves the HTTP text and reports uncertain membership', async t => {
+  const f = fixture(t);
+  const args = f.args({ ticket: 'T-659' });
+  const add = f.memberApi.add;
+  f.memberApi.add = async (threadId, userId) => {
+    await add(threadId, userId);
+    throw Object.assign(new Error('503 Service Unavailable'), { status: 503 });
+  };
+
+  const reported = await threadOpen(args, f.deps);
+  assert.equal(reported.operatorMembership.status, OPERATOR_MEMBERSHIP.NOT_ADDED);
+  assert.match(reported.operatorMembership.reason, /503 Service Unavailable.*may or may not be a member/);
+  const retry = await threadOpen(args, f.deps);
+  assert.equal(retry.operatorMembership.status, OPERATOR_MEMBERSHIP.ALREADY_MEMBER);
+  assert.equal(f.memberAdds.length, 1);
 });
 
 test('a stop, or a binding change while the membership check waits, ends the open with the thread kept and adds nobody', async t => {
@@ -513,7 +957,7 @@ test('a stop, or a binding change while the membership check waits, ends the ope
   assert.equal(f.state.getThreadEnrollment(stopped.threadId).active, true);
   const resumed = await threadOpen(f.args({ ticket: 'MOB-668' }), f.deps);
   assert.equal(resumed.threadId, stopped.threadId);
-  assert.deepEqual(resumed.operatorMembership, { status: OPERATOR_MEMBERSHIP.ADDED });
+  assert.deepEqual(resumed.operatorMembership, { status: OPERATOR_MEMBERSHIP.ADDED, reopen: 'not-attempted' });
 
   f.memberApi.fetch = (threadId, userId) => {
     f.state.unbind('1000', { expectedBinding: f.state.getBinding('1000') });
@@ -534,7 +978,7 @@ test('M5 opening a ticket whose thread was opened before the operator was added 
   assert.equal(opened.threadId, earlier.id);
   assert.equal(f.creates.length, 0);
   assert.deepEqual(f.memberAdds, [{ threadId: earlier.id, userId: 'operator' }]);
-  assert.deepEqual(opened.operatorMembership, { status: OPERATOR_MEMBERSHIP.ADDED });
+  assert.deepEqual(opened.operatorMembership, { status: OPERATOR_MEMBERSHIP.ADDED, reopen: 'not-attempted' });
 });
 
 test('the runtime reference documents runnable open and archive commands, the close prompt and the auto-archive', () => {
@@ -550,8 +994,48 @@ test('the runtime reference documents runnable open and archive commands, the cl
   assert.match(section, /decision-present/);
   assert.match(section, /7 days/);
   assert.match(section, /adds the operator/);
-  assert.match(section, /Send Messages in Threads/);
+  const permissions = section.split('\n\n').find(paragraph => paragraph.startsWith('The bot needs'));
+  assert.match(permissions?.replace(/\s+/g, ' '), /Adding the operator needs Send Messages in Threads/);
+  assert.match(permissions?.replace(/\s+/g, ' '), /Reopening a locked thread also needs Manage Threads/);
   for (const status of Object.values(OPERATOR_MEMBERSHIP)) assert.match(section, new RegExp(`\`${status}\``));
+});
+
+test('#659 A5 the instructions for earlier tickets include the archived case alongside them', () => {
+  const reference = fs.readFileSync(path.join(__dirname, '..', 'docs', 'runtime-reference.md'), 'utf8');
+  const section = reference.split('### One thread per ticket')[1].split('\n## ')[0];
+  const instructions = section.split('\n\n').find(paragraph => paragraph.includes('open its ticket again.'));
+  const paragraph = instructions?.replace(/\s+/g, ' ');
+  assert.match(paragraph, /open its ticket again\. If the thread is archived and Discord confirms the operator is missing, the command reopens it/);
+  assert.match(paragraph, /moves the ticket out of the archived list.*even if the add fails/);
+  assert.match(paragraph, /If a post reopens.*the operator stays out until the next open.*adds them without reopening/);
+  assert.match(paragraph, /opened before PR 658.*whose add failed/);
+});
+
+test('the runtime reference describes startup discovery, exclusions, retry and the scan budget', () => {
+  const reference = fs.readFileSync(path.join(__dirname, '..', 'docs', 'runtime-reference.md'), 'utf8');
+  const section = reference.split('## Issue and ticket threads')[1].split('### One thread per ticket')[0].replace(/\s+/g, ' ');
+  assert.match(section, /At startup, the Gateway requests one active thread listing per server/);
+  assert.match(section, /active bound text channel for active public threads the operator created after the marker/);
+  assert.match(section, /messages posted after the fence belong to the new binding, including those posted before the change is saved/);
+  assert.match(section, /A refused ordinary handoff retains receipts for the intake pause and restore/);
+  assert.match(section, /Fence deletion has its own 30-second limit/);
+  assert.match(section, /reads that parent's active threads and their history without waiting for another Discord event/);
+  assert.match(section, /Discovery runs in a pass of its own.*leaves previously enrolled threads to their own recovery/);
+  assert.match(section, /A full recovery pass reads enrolled threads before discovery/);
+  assert.match(section, /If a listing fails or times out, discovery retries on the existing backoff/);
+  assert.match(section, /HTTP 500, 503, or 429, a timeout, a connection reset, or an expired read deadline/);
+  assert.match(section, /starts at one second and doubles up to one minute/);
+  assert.match(section, /HTTP 403, Discord codes 50001 and 50013, or a failed thread qualification.*unavailable.*`status`/);
+  assert.match(section, /Messages that arrive while the thread is unavailable are held.*recover --intake-channel-id <thread-id>.*issues\/693/);
+  assert.match(section, /100 outstanding threads.*discovery scan for that parent/);
+  assert.match(section, /issues\/688.*issues\/691/);
+  assert.match(section, /A refused transition can also advance the previous binding's history cursor over messages already accounted for in the store/);
+  assert.match(section, /waits out one Discord rate limit if the retry time fits within the remaining deadline/);
+  assert.match(section, /An unbind on its own leaves the held messages without a destination/);
+  assert.match(section, /Archived threads are excluded/);
+  assert.match(section, /next Gateway start retries failed scans and scans parents skipped for a handoff/);
+  assert.match(section, /full recovery timeout.*up to 30 seconds before normal recovery/);
+  assert.match(section, /scan deadline in the log followed by a fast recovery pass/);
 });
 
 test('the ticket thread commands and the thread target of the post commands are accepted flags', () => {

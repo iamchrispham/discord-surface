@@ -2,8 +2,10 @@ const discord = () => require('discord.js') as typeof import('discord.js');
 import { CODEX_VALIDATION_KINDS } from '../native-transcript';
 import {
   classifyRecoveryFailure,
+  discordRateLimit,
   failedThreadLookupState,
   isDeletedChannelError,
+  isDiscordAccessRefusal,
   isPreAdoptionRetryableThread,
   isRetryableIntakeBoundary,
   recoveryFetch,
@@ -18,7 +20,11 @@ import {
   readAdoptionCutoff
 } from './history-access';
 import type { RecoveryPolicy } from './recovery-policy';
-import { THREAD_STATES, type ThreadBinding, type ThreadEnrollment, type ThreadRoute, type ThreadState } from '../state/thread-enrollment';
+import { DISCOVERED_THREAD_HISTORY_PENDING, isDiscoveredThreadHistoryPending } from '../state/thread-enrollment/contracts';
+import {
+  THREAD_STATES,
+  type ThreadBinding, type ThreadEnrollment, type ThreadEnrollmentInput, type ThreadRoute, type ThreadState
+} from '../state/thread-enrollment';
 
 export { ADOPTION_REFUSAL_DETAILS, AdoptionRefusalError, historyPermission, readAdoptionCutoff };
 
@@ -34,22 +40,26 @@ export interface ThreadChannel {
   messages?: { fetch: (options: unknown, cacheOptions?: unknown) => Promise<unknown> };
 }
 
+export class ThreadQualificationError extends Error {}
+
 export function assertPublicThread(channel: ThreadChannel | null, binding: ThreadBinding, threadId: string, user: unknown): asserts channel is ThreadChannel {
   const { ChannelType } = discord();
   if (!channel || channel.id !== threadId || channel.type !== ChannelType.PublicThread ||
       channel.guildId !== binding.guildId || channel.parentId !== binding.channelId) {
-    throw new Error('Thread must be a public thread under the bound parent in the configured guild');
+    throw new ThreadQualificationError('Thread must be a public thread under the bound parent in the configured guild');
   }
-  if (channel.locked === true) throw new Error('Thread is locked');
+  if (channel.locked === true) throw new ThreadQualificationError('Thread is locked');
   const permission = historyPermission(channel, user, true);
-  if (!permission.known || !permission.allowed) throw new Error('Thread requires view, history and thread-send permissions');
+  if (!permission.known || !permission.allowed) {
+    throw new ThreadQualificationError('Thread requires view, history and thread-send permissions');
+  }
 }
 
 interface ThreadStateOwner {
   getBinding(id: string): ThreadBinding | null;
   getMessageRoute(id: string): ThreadRoute | null;
   getThreadEnrollment(id: string): ThreadEnrollment | null;
-  enrollThread(input: { threadId: string; parentChannelId: string; guildId: string; adoptionCutoff?: string | null }, binding: ThreadBinding): unknown;
+  enrollThread(input: ThreadEnrollmentInput, binding: ThreadBinding): ThreadEnrollment | null;
   setThreadBaseline(id: string, latestId: string | null, binding: ThreadBinding, expectedEnrollment?: ThreadEnrollment | null): ThreadEnrollment | null;
   markThreadBoundary(id: string, state: ThreadState, detail: string, from: string | null, to: string | null, binding: ThreadBinding, coverageId?: string | null, lastSeenBaselineId?: string | null, expectedEnrollment?: ThreadEnrollment | null): ThreadEnrollment | null;
   checkpointThread(id: string, coverage: string, binding: ThreadBinding, expectedEnrollment?: ThreadEnrollment | null): ThreadEnrollment | null;
@@ -63,11 +73,30 @@ export function discordIdAt(milliseconds: number): string {
   return ((BigInt(Math.trunc(milliseconds)) - DISCORD_EPOCH_MS) << 22n).toString();
 }
 
-// A thread id is its creation time. A thread created after the marker is read from its creation, an older one from
-// the message that found it, so an old thread's backlog is never replayed.
-export function autoEnrollmentCutoff(threadId: string, markerId: string, triggerId: string | null): string | null {
-  if (compareIds(threadId, markerId) > 0) return threadId;
-  return typeof triggerId === 'string' && /^\d+$/.test(triggerId) && BigInt(triggerId) > 0n
+interface AutoEnrollmentTransition {
+  intakeCutoff: string | null;
+  previousMarkerId?: string | null;
+}
+
+export function autoEnrollmentBindingCutoff(transition: AutoEnrollmentTransition | null): string {
+  const cutoff = transition?.intakeCutoff;
+  return isAfterAutoEnrollmentCutoff(cutoff, '0') ? cutoff : '0';
+}
+
+export function isAfterAutoEnrollmentCutoff(id: unknown, cutoff: string): id is string {
+  return typeof id === 'string' && /^\d+$/.test(id) && compareIds(id, cutoff) > 0;
+}
+
+export function autoEnrollmentCutoff(threadId: string, markerId: string, triggerId: string | null, transition: AutoEnrollmentTransition | null): string | null {
+  const bindingCutoff = autoEnrollmentBindingCutoff(transition);
+  // A successor's marker includes its own fence. Earlier discovery still applies, bounded by that fence.
+  const previousMarker = transition?.previousMarkerId;
+  const discoveryMarker = bindingCutoff !== '0' && isAfterAutoEnrollmentCutoff(previousMarker, '0') &&
+    compareIds(previousMarker, markerId) < 0 ? previousMarker : markerId;
+  if (compareIds(threadId, discoveryMarker) > 0) {
+    return isAfterAutoEnrollmentCutoff(threadId, bindingCutoff) ? threadId : bindingCutoff;
+  }
+  return isAfterAutoEnrollmentCutoff(triggerId, bindingCutoff)
     ? (BigInt(triggerId) - 1n).toString()
     : null;
 }
@@ -84,6 +113,7 @@ export function isAutoEnrollableThread(state: Pick<ThreadStateOwner, 'getBinding
 interface HistoryMessage { id: string; [key: string]: unknown }
 interface ThreadGateway {
   state: ThreadStateOwner;
+  retireDeletedThread?: (id: string) => ThreadEnrollment | null;
   client: { user: unknown; channels: { fetch(id: string): Promise<ThreadChannel | null> } };
   recoveryTimeoutMs: number;
   historyMaxPages: number;
@@ -113,10 +143,17 @@ const isRetryableThreadBoundary = (enrollment: ThreadEnrollment) => isRetryableI
   recovered_through_id: enrollment.recoveredThroughId
 });
 
+interface ThreadEnrollmentSnapshot {
+  binding: ThreadBinding;
+  parent?: ThreadChannel;
+  thread?: ThreadChannel;
+  discoveryHistory?: boolean;
+}
+
 export async function enrollPublicThread(state: ThreadStateOwner, client: ThreadGateway['client'], parentId: string, threadId: string, signal?: AbortSignal,
-  automaticCutoff: string | null = null) {
+  automaticCutoff: string | null = null, snapshot?: ThreadEnrollmentSnapshot) {
   if (signal?.aborted) throw new Error('Thread enrollment stopped');
-  const binding = state.getBinding(parentId);
+  const binding = snapshot?.binding ?? state.getBinding(parentId);
   if (!binding?.active) throw new Error('Thread parent requires an active binding');
   const existing = state.getThreadEnrollment(threadId);
   // Already-active reuse performs no new history read and no rebaseline. It still
@@ -126,11 +163,11 @@ export async function enrollPublicThread(state: ThreadStateOwner, client: Thread
   let adoptionCutoff: string | null = null;
   if (!existing?.active) {
     const { ChannelType } = discord();
-    const parent = await client.channels.fetch(parentId);
+    const parent = snapshot?.parent ?? await client.channels.fetch(parentId);
     if (parent?.type !== ChannelType.GuildText || parent.guildId !== binding.guildId) {
       throw new Error('Thread parent must be the bound public text channel');
     }
-    const thread = await client.channels.fetch(threadId);
+    const thread = snapshot?.thread ?? await client.channels.fetch(threadId);
     assertPublicThread(thread, binding, threadId, client.user);
     if (signal?.aborted) throw new Error('Thread enrollment stopped');
     // The child must acquire its OWN permission-qualified history boundary before the
@@ -138,7 +175,10 @@ export async function enrollPublicThread(state: ThreadStateOwner, client: Thread
     adoptionCutoff = automaticCutoff ?? await readAdoptionCutoff(thread, threadId, client.user, signal);
   }
   const enrollment = state.enrollThread(
-    { threadId, parentChannelId: parentId, guildId: binding.guildId, adoptionCutoff },
+    {
+      threadId, parentChannelId: parentId, guildId: binding.guildId, adoptionCutoff,
+      ...(snapshot?.discoveryHistory ? { discoveryHistory: true } : {})
+    },
     binding
   );
   if (!enrollment) throw new Error('Thread parent binding changed during enrollment');
@@ -155,6 +195,7 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
   if (!parent?.ready) return false;
   const binding = parent.binding;
   const retryableBoundary = isRetryableThreadBoundary(enrollment);
+  const discoveryHistory = isDiscoveredThreadHistoryPending(enrollment);
   const preAdoptionRetryBoundary = isPreAdoptionRetryableThread(enrollment);
   const retryableHold = retryableBoundary || preAdoptionRetryBoundary;
   if (!checkpointOnly && [THREAD_STATES.GAP, THREAD_STATES.UNAVAILABLE].some(state => state === enrollment.state) &&
@@ -195,23 +236,28 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
   const startingAfter = after;
   const startingLastSeenId = enrollment.lastSeenId;
   let recoveryAttempted = false;
+  let channelResolved = false;
+  let fetchingHistory = false;
   try {
     const channel = await wait(() => {
       if (!checkpointOnly) {
         const detail = retryableHold
           ? retryPendingBoundaryDetail('thread history recovery', enrollment)
-          : 'Thread history recovery in progress';
+          : discoveryHistory ? DISCOVERED_THREAD_HISTORY_PENDING : 'Thread history recovery in progress';
         const pending = boundary(THREAD_STATES.PENDING, detail, null);
         if (!pending) throw stale();
       }
       recoveryAttempted = true;
       return recoveryFetch(() => gateway.client.channels.fetch(enrollment.threadId));
     }, signal, deadline);
+    channelResolved = true;
     if (!current()) return false;
     assertPublicThread(channel, binding, enrollment.threadId, gateway.client.user);
     if (!gateway.fetchHistoryInjected && typeof channel.messages?.fetch !== 'function') throw new Error('Thread history fetch is unavailable');
     const readHistory = async (options: { limit: number; after?: string; signal: AbortSignal }) => {
+      fetchingHistory = true;
       const result = await wait(() => recoveryFetch(() => gateway.fetchHistory(channel, options)), signal, deadline);
+      fetchingHistory = false;
       if (!result || (!Array.isArray(result) && typeof (result as { values?: unknown }).values !== 'function')) {
         throw new Error('Thread history result is unavailable');
       }
@@ -339,8 +385,10 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
     return readyBoundary?.state === THREAD_STATES.READY;
   } catch (error) {
     if (!current()) return false;
+    if (!channelResolved && discordRateLimit(error)) return false;
     if (isDeletedChannelError(error)) {
-      gateway.state.retireDeletedThread(enrollment.threadId);
+      if (gateway.retireDeletedThread) gateway.retireDeletedThread(enrollment.threadId);
+      else gateway.state.retireDeletedThread(enrollment.threadId);
       return false;
     }
     if (!checkpointOnly) {
@@ -348,7 +396,8 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
       const deadlineReached = kind === CODEX_VALIDATION_KINDS.DEADLINE;
       if (deadlineReached && !recoveryAttempted) {
         if (!retryableHold) {
-          const pending = boundary(THREAD_STATES.PENDING, 'Thread history recovery pending before first fetch', null);
+          const detail = discoveryHistory ? DISCOVERED_THREAD_HISTORY_PENDING : 'Thread history recovery pending before first fetch';
+          const pending = boundary(THREAD_STATES.PENDING, detail, null);
           if (!pending) return false;
         }
         if (retryableHold && gateway.recoverTransport) {
@@ -373,7 +422,13 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
         return false;
       }
       ownedEnrollment = currentEnrollment;
-      boundary(failedThreadLookupState(currentEnrollment, detail), detail, after);
+      if (error instanceof ThreadQualificationError || isDiscordAccessRefusal(error)) {
+        boundary(THREAD_STATES.UNAVAILABLE, detail, after);
+      } else if (discoveryHistory && (!channelResolved || fetchingHistory || deadlineReached)) {
+        boundary(THREAD_STATES.PENDING, `${DISCOVERED_THREAD_HISTORY_PENDING}: ${detail}`, after);
+      } else {
+        boundary(failedThreadLookupState(currentEnrollment, detail), detail, after);
+      }
     }
     return false;
   }

@@ -46,21 +46,51 @@ function releaseTicketOpen(state, claim) {
     { channelId: claim.channelId, ticket: claim.ticket, claimId: claim.claimId }));
 }
 
+function assertTicketThreadBindingCurrent(state, binding) {
+  if (!state.directPostBindingCurrent(binding, null)) throw new Error('The binding changed while the command waited on Discord');
+}
+
+function recordTicketThreadReceipt(state, binding, kind, detail) {
+  state.transaction(() => {
+    assertTicketThreadBindingCurrent(state, binding);
+    state.receipt(null, kind, detail);
+  });
+}
+
 function recordTicketThreadOpened(state, binding, { ticket, threadId, created }) {
   const detail = { channelId: binding.channelId, guildId: binding.guildId, ticket, threadId, created,
     provider: binding.provider, nativeId: binding.nativeId, generation: binding.generation };
-  state.transaction(() => state.receipt(null, TICKET_THREAD_RECEIPT_KINDS.OPENED, detail));
+  recordTicketThreadReceipt(state, binding, TICKET_THREAD_RECEIPT_KINDS.OPENED, detail);
   return detail;
 }
 
 function recordTicketThreadArchived(state, binding, opened) {
-  state.transaction(() => state.receipt(null, TICKET_THREAD_RECEIPT_KINDS.ARCHIVED, {
+  recordTicketThreadReceipt(state, binding, TICKET_THREAD_RECEIPT_KINDS.ARCHIVED, {
     channelId: binding.channelId, ticket: opened.ticket, threadId: opened.threadId,
     provider: binding.provider, nativeId: binding.nativeId, generation: binding.generation
-  }));
+  });
+}
+
+function readTicketThreadDelivery(state, binding, threadId) {
+  const { MESSAGE_STATES } = require('../state');
+  return state.transaction(() => {
+    const replies = state.db.prepare(`SELECT discord_id AS messageId, state FROM messages
+      WHERE channel_id=? AND guild_id=? AND delivery_channel_id=? AND state IN (?, ?, ?) ORDER BY rowid`)
+      .all(binding.channelId, binding.guildId, threadId, MESSAGE_STATES.REPLY_READY, MESSAGE_STATES.REPLYING, MESSAGE_STATES.REPLY_UNKNOWN)
+      .map(({ messageId, state }) => ({ messageId, state }));
+    const lastReplyReceipt = state.db.prepare(`SELECT MAX(receipts.id) AS id FROM receipts JOIN messages USING (discord_id)
+      WHERE messages.channel_id=? AND messages.guild_id=? AND messages.delivery_channel_id=?
+      AND receipts.kind IN ('reply-sent', 'reply-part-sent', 'reply-reconciled-sent', 'reply-part-reconciled-sent')`)
+      .get(binding.channelId, binding.guildId, threadId).id;
+    // Publication custody follows the thread destination even when the post was issued by its parent binding.
+    const postPending = state.hasUnresolvedBindingPost(threadId);
+    const lastPostReceipt = state.directPostRows(null, null, [threadId]).at(-1)?.id ?? null;
+    return { replies, postPending, lastReplyReceipt, lastPostReceipt };
+  });
 }
 
 module.exports = {
-  TICKET_THREAD_RECEIPT_KINDS, claimTicketOpen, findTicketThread, findTicketThreadById, recordTicketThreadArchived,
+  TICKET_THREAD_RECEIPT_KINDS, assertTicketThreadBindingCurrent, claimTicketOpen, findTicketThread, findTicketThreadById,
+  readTicketThreadDelivery, recordTicketThreadArchived,
   recordTicketThreadOpened, releaseTicketOpen
 };

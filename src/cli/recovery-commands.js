@@ -164,17 +164,6 @@ function createRecoveryCommands({ required, openState, print, gatewayProcessStat
           ...(live ? { expectedPid: runtime.pid } : {}), requiredCapability
         });
         print({ messageId: result.message.id, state: result.message.state, duplicate: result.duplicate, gatewayWake });
-      } else if (mode === 'message' && args.resolution === 'failed') {
-        const messageId = required(args, 'message-id');
-        knownGatewayRuntime(paths, 'the message');
-        const provider = state.getMessage(messageId)?.provider;
-        // Only these providers get their failure notice posted, so any other failed message would stay owed one forever.
-        if (provider && !require('../discord/not-submitted-follow-up').FAILURE_NOTICE_PROVIDERS.includes(provider)) {
-          throw new Error(`failed is refused for ${provider} messages, which get no failure notice`);
-        }
-        const message = state.reconcileUncertain(messageId, args.resolution);
-        // The wake's recovery pass posts the failure notice and delivers the session's held messages.
-        print({ messageId: message.id, state: message.state, gatewayWake: requestGatewayRecovery(paths) });
       } else if (mode === 'message') print(state.reconcileUncertain(required(args, 'message-id'), args.resolution));
       else print(state.recoverAfterRestart());
     }

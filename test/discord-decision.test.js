@@ -643,6 +643,29 @@ test('a resumed click whose question was answered meanwhile takes that answer an
   assert.deepEqual(f.state.listDecisionPendingWork(), []);
 });
 
+test('a failed answer edit keeps its reason and recovery does not edit again', { timeout: 30000 }, async t => {
+  const f = await fixture(t);
+  f.gateway.started = true;
+  f.gateway.transportReady = true;
+  f.gateway.ready = true;
+  let edits = 0;
+  f.question.edit = async () => {
+    edits += 1;
+    throw Object.assign(new Error('edit rejected'), { status: 403 });
+  };
+  const event = component(f.presentation, 'projection-failed', 0);
+  await f.gateway.handleInteraction(event, new AbortController().signal);
+  await f.gateway.handleInteraction(event, new AbortController().signal);
+  const reopened = new SurfaceState(f.db);
+  try {
+    const click = reopened.getDecisionClick(event.id);
+    assert.equal(click.projectionReason, 'Discord HTTP 403');
+    assert.equal(click.canonical.answer, 'approve');
+    assert.equal(edits, 1);
+    assert.equal(f.dispatches.length, 1);
+  } finally { reopened.close(); }
+});
+
 test('losing projection refuses binding and config drift during question fetch', { timeout: 30000 }, async t => {
   const f = await fixture(t);
   f.gateway.started = true;

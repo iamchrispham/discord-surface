@@ -117,7 +117,8 @@ function createBindingLifecycleHandlers({
       sessionRootOverride = undefined,
       intakeCutoff = null,
       enrollmentProof = null,
-      beforeMutation = undefined
+      beforeMutation = undefined,
+      expectedBinding = null
     } = {}) {
       if (intakeCutoff !== null) assertText(intakeCutoff, 'lastSeenId', 128);
       const channelId = assertText(binding.channelId, 'channelId', 128);
@@ -126,6 +127,7 @@ function createBindingLifecycleHandlers({
       }
       const existing = this.getBinding(channelId);
       if (!existing) throw new BindingError('channel is not bound');
+      if (!bindingMatchesExpected(existing, expectedBinding)) throw new StaleGenerationError('rebind source changed while posting the Discord fence; run rebind again');
       if (this.hasUnresolved(channelId)) throw new UnresolvedWorkError('cannot rebind while work drains');
       if (this._hasActiveThreadEnrollments(channelId) && intakeCutoff === null) {
         throw new BindingError('active thread enrollments require an observed intake cutoff');

@@ -15,7 +15,7 @@ const SUCCESSOR_ID = '7b7b7b7b-7b7b-4b7b-8b7b-7b7b7b7b7b7b';
 
 const LOCKF = '/usr/bin/lockf';
 
-const CONDUCTOR_LOCK = '/Users/cphamballer/.claude/skills/conductor-handoff/scripts/conductor-lock.sh';
+const CONDUCTOR_LOCK = path.join(__dirname, 'helpers', 'conductor-lock-fixture.py');
 
 const CLI_PATH = path.resolve(__dirname, '../src/cli.js');
 
