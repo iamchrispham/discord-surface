@@ -409,8 +409,7 @@ class DiscordGateway {
         this.unrecordedReplySettlement(messageId, 'reply outcome could not be recorded')),
       sendTransportReceipt: (message, receipt) => this.sendTransportReceipt(message, receipt),
       onNotSubmitted: (message, outcome) => this.notSubmittedFollowUp.noteNotSubmitted(message, outcome),
-      onUnsettledHold: (messageId, recheck, ...failure) =>
-        this.recoveryHandoff.retry(messageId === null ? 'owner predecessors' : `owner hold ${messageId}`, recheck, ...failure),
+      onUnsettledHold: (key, recheck, ...failure) => this.recoveryHandoff.retry(key, recheck, ...failure),
       courierRoute: courierRoute || recoveryOptions.courierRoute || null,
       observeOptions: {
         ...observeOptions,

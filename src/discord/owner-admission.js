@@ -220,7 +220,7 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
       scheduleOwnerRecheck();
     };
     scheduledRecheck = recheck;
-    onUnsettledHold(null, recheck);
+    onUnsettledHold('owner predecessors', recheck);
   }
 
   function removeAbortHandler(entry) {
@@ -247,7 +247,7 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
     } catch (error) {
       if (recheck) throw error;
       entry.settleFailed = true;
-      onUnsettledHold?.(entry.message.id, () => recheckHold(entry.ownerKey, entry.message.id), error);
+      retryOwner(entry.ownerKey, entry.message.id, error);
     }
     if (hold !== false) {
       queue.blockedMessageId = entry.message.id;
@@ -261,10 +261,13 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
     pumpOwner(entry.ownerKey);
   }
 
-  // The hand-off keeps the first re-check queued for a message, so it re-checks the entry whose settle failed last.
-  function recheckHold(ownerKey, messageId) {
-    const active = ownerQueues.get(ownerKey)?.active;
-    if (active?.message.id === messageId && active.settleFailed) finishOwner(active, true);
+  // The hand-off keeps the first callback, even if the queue needs a different check by the time it runs.
+  function retryOwner(ownerKey, messageId, error) {
+    onUnsettledHold?.(`owner hold ${messageId} ${ownerKey}`, () => {
+      const active = ownerQueues.get(ownerKey)?.active;
+      if (active?.settleFailed) finishOwner(active, true);
+      else pumpOwner(ownerKey);
+    }, error);
   }
 
   function releaseAcknowledged(messageId) {
@@ -394,7 +397,7 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
         earlier = blockingEarlierOwnerMessage(current);
       } catch (error) {
         if (onUnsettledHold) {
-          onUnsettledHold(entry.message.id, () => pumpOwner(ownerKey), error);
+          retryOwner(ownerKey, entry.message.id, error);
           return;
         }
       }
