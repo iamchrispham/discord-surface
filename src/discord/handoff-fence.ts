@@ -6,7 +6,7 @@ const { RECOVERY_LIMITS } = require('../../src/state') as {
   };
 };
 import type { ThreadEnrollmentCoverageProof } from '../state/thread-enrollment';
-import { caughtError } from './recovery-fetch';
+import { caughtError, caughtField, caughtText } from './recovery-fetch';
 
 export interface HandoffFenceMessage {
   id: string;
@@ -102,6 +102,23 @@ function sameEnrollmentSnapshot(expected: HandoffEnrollment[], current: HandoffE
   });
 }
 
+export function fenceFailureReason(error: unknown): string {
+  const message = caughtError(error).message.trim();
+  const retryAfter = caughtField(error, 'retryAfter');
+  if (typeof retryAfter === 'number' && Number.isFinite(retryAfter)) {
+    return `Discord rate limit (retry after ${retryAfter} ms)`;
+  }
+  const status = caughtField(error, 'status');
+  if (typeof status === 'number' && status >= 500 && status < 600) {
+    return message ? `Discord HTTP ${status} (${message})` : `Discord HTTP ${status}`;
+  }
+  const code = caughtField(error, 'code') ?? caughtField(caughtField(error, 'cause'), 'code');
+  if (typeof code === 'string' && !message.includes(code)) {
+    return `${message || 'Discord request failed'} (${code})`;
+  }
+  return message || caughtText(error).trim() || 'Discord request failed';
+}
+
 export async function createHandoffFence(
   channel: HandoffChannel | null | undefined,
   operation = 'ordinary handoff',
@@ -120,7 +137,7 @@ export async function createHandoffFence(
     return message as HandoffFenceMessage;
   } catch (error) {
     if (!retryCommand) throw error;
-    throw new Error(`${operation} could not post a Discord fence: ${caughtError(error).message}. Run ${retryCommand} again.`, { cause: error });
+    throw new Error(`${operation} could not post a Discord fence: ${fenceFailureReason(error)}. Run ${retryCommand} again.`, { cause: error });
   }
 }
 

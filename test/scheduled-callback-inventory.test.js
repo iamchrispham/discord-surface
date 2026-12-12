@@ -254,6 +254,8 @@ const HANDOFF = 'hands stranded work to src/discord/recovery-handoff.js';
 // Each guarded callback, by label, either hands the durable work it can strand to the recovery hand-off or says why it strands none.
 const GUARDED_SITES = {
   'Claude startup recheck': 'only resolves the startup wait, and the start that awaits it reports its own errors',
+  'Discord fence rate limit abort': 'cancels the owned wait and rejects the command request',
+  'Discord fence rate limit wait': 'only resolves the wait for a confirmed Discord refusal',
   'Discord interaction': 'reads no database before its async work, which catches its own errors',
   'Discord message': `${HANDOFF}: the channel is caught up from history`,
   'Discord recovery deadline': 'only the deadline callback can throw, and the reply settle it calls hands off',

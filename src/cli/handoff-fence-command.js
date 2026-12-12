@@ -1,24 +1,23 @@
 const { readSecret, requireInstalled, waitForRecoveryOperation } = require('../discord');
 const { CODEX_VALIDATION_KINDS } = require('../native');
 const { RECOVERY_LIMITS } = require('../state');
-const { createHandoffFence } = require('../discord/handoff-fence');
+const { createHandoffFence, fenceFailureReason } = require('../discord/handoff-fence');
+const { caughtField } = require('../discord/recovery-fetch');
+const { installFenceRequest } = require('./handoff-fence-rest');
 
 function createFenceCommand(operation, retryCommand, { requireInstalled: install = requireInstalled, readSecret: read = readSecret } = {}) {
   const timeout = RECOVERY_LIMITS.timeoutMs;
   const { Client, GatewayIntentBits } = install('discord.js');
   const client = new Client({
     intents: [GatewayIntentBits.Guilds],
-    rest: { timeout, retries: 0, rejectOnRateLimit: () => true }
+    rest: { timeout, retries: 0, globalRequestsPerSecond: Infinity, rejectOnRateLimit: () => true }
   });
   const deadline = Date.now() + timeout;
   let requests = new AbortController();
-  const options = client.rest?.options;
-  const makeRequest = options?.makeRequest;
-  if (makeRequest) {
-    options.makeRequest = (url, init) => makeRequest(url, {
-      ...init, signal: init.signal ? AbortSignal.any([init.signal, requests.signal]) : requests.signal
-    });
-  }
+  let cleanupDeadline = null;
+  installFenceRequest(client.rest?.options, () => ({
+    signal: requests.signal, deadline: cleanupDeadline ?? deadline, cleanup: cleanupDeadline !== null
+  }));
   let fence;
   let fenceChannel;
   const expired = error => error?.recoveryKind === CODEX_VALIDATION_KINDS.DEADLINE;
@@ -28,8 +27,12 @@ function createFenceCommand(operation, retryCommand, { requireInstalled: install
     try {
       return await waitForRecoveryOperation(call, null, deadline);
     } catch (error) {
-      if (!expired(error)) throw error;
-      throw new Error(`${operation} timed out ${step}. Run ${retryCommand} again.`, { cause: error });
+      if (expired(error)) {
+        throw new Error(`${operation} timed out ${step}. Run ${retryCommand} again.`, { cause: error });
+      }
+      const detail = fenceFailureReason(error);
+      if (detail === caughtField(error, 'message')) throw error;
+      throw new Error(`${operation} failed ${step}: ${detail}. Run ${retryCommand} again.`, { cause: error });
     }
   }
 
@@ -60,9 +63,10 @@ function createFenceCommand(operation, retryCommand, { requireInstalled: install
   async function deleteFence() {
     requests.abort();
     requests = new AbortController();
+    cleanupDeadline = Date.now() + timeout;
     try {
       if (typeof fence?.delete === 'function') {
-        await waitForRecoveryOperation(() => fence.delete(), null, Date.now() + timeout);
+        await waitForRecoveryOperation(() => fence.delete(), null, cleanupDeadline);
       }
     } catch {
       warn(`Discord fence ${fence.id} may still be in channel ${fenceChannel}.`);

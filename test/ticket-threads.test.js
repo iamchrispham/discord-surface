@@ -562,7 +562,10 @@ test('the runtime reference describes startup discovery, exclusions, retry and t
   assert.match(section, /messages posted after the fence belong to the new binding, including those posted before the change is saved/);
   assert.match(section, /A refused ordinary handoff retains receipts for the intake pause and restore/);
   assert.match(section, /Fence deletion has its own 30-second limit/);
-  assert.match(section, /eligible messages wait in memory for another thread event or binding change/);
+  assert.match(section, /reads that parent's active threads and their history without waiting for another Discord event/);
+  assert.match(section, /If a discovery read fails, transport recovery retries it/);
+  assert.match(section, /A refused transition can also advance the previous binding's history cursor over messages already accounted for in the store/);
+  assert.match(section, /waits out one Discord rate limit if the retry time fits within the remaining deadline/);
   assert.match(section, /An unbind on its own leaves the held messages without a destination/);
   assert.match(section, /Archived threads are excluded/);
   assert.match(section, /next Gateway start retries failed scans and scans parents skipped for a handoff/);

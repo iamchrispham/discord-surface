@@ -37,7 +37,7 @@ Archived threads are excluded. A failed server listing skips discovery for every
 shares it until the next start. Ordinary recovery still runs for those channels. A failed parent
 lookup skips discovery only for that parent.
 The next Gateway start retries failed scans and scans parents skipped for a handoff
-if the handoff has ended. The scan uses the full recovery timeout and can add up to 30 seconds
+if the handoff has ended. The startup scan uses the full recovery timeout and can add up to 30 seconds
 before normal recovery begins if Discord does not respond. A scan deadline in the log followed
 by a fast recovery pass is a reason to revisit that scan budget. For a thread older than the
 marker, an eligible live message starts enrollment at the earliest eligible held message.
@@ -48,6 +48,9 @@ If the post fails or the deadline expires before commit, the binding stays in pl
 the error names the command to retry. A refused ordinary handoff retains receipts for the
 intake pause and restore that took place. A refused transition can also advance the
 previous binding's history cursor over messages already accounted for in the store.
+For each request, the command waits out one Discord rate limit if the retry time fits
+within the remaining deadline. A second rate limit, a longer wait, or a server or connection
+failure ends the request with its reason.
 Fence deletion has its own 30-second limit.
 If deletion fails or times out, the command reports that the fence may still be in Discord.
 A post that times out can also leave a zero-width message in the channel.
@@ -58,10 +61,13 @@ the change is saved. This applies to held messages, late arrivals and history. A
 transition without a recorded fence uses the marker and the first eligible live message.
 The Gateway drops and logs each held message at or before the fence, including on a
 same-session rebind. The message stays in Discord and the operator can send it again. If
-eligible messages joined a failed attempt from the earlier binding, the binding change
-wakes the Gateway and it tries once under the new binding without waiting for another event.
-If that attempt fails too, the eligible messages wait in memory for another thread event
-or binding change. Their Discord history remains available for startup discovery.
+eligible messages belong to a discoverable thread, the binding change wakes the Gateway and
+it reads that parent's active threads and their history without waiting for another Discord
+event. This covers reactivation after unbind and handoff, even if the Gateway never held the
+message. A successful discovery runs once per parent generation while the Gateway is running.
+The Gateway's existing intake poll detects changes if it misses the wake. If a discovery
+read fails, transport recovery retries it. A thread that predates the discovery marker still
+needs an eligible live message to enroll.
 An unbind on its own leaves
 the held messages without a destination. The Gateway names them when it next handles the
 list or stops.
