@@ -880,6 +880,10 @@ class DiscordGateway {
     this.logger(`thread enrollment for ${threadId}: discarded message ${messageId} because the parent binding changed`);
   }
 
+  retryChangedEnrollments() {
+    for (const retry of this.autoEnrollmentRetries.values()) this.retryStaleEnrollment(retry);
+  }
+
   // Called once a recovery pass settles, outside its deadline, so a binding that turned ready while the Gateway runs
   // keeps its marker through a later stop.
   recordReadyBindingMarkers() {
@@ -1812,12 +1816,7 @@ class DiscordGateway {
     return failure || { ready: true, state: 'ready' };
   }
 
-  recoverTransport(reason, ...args) {
-    if (this.isCurrentLifecycle(args[0] ?? this.lifecycleEpoch)) {
-      for (const retry of this.autoEnrollmentRetries.values()) this.retryStaleEnrollment(retry);
-    }
-    return transportRecovery.recoverTransport.apply(this, arguments);
-  }
+  recoverTransport(reason, ...args) { return transportRecovery.recoverTransport.apply(this, arguments); }
 
   handOffFailedRecovery(reason, ...args) { return transportRecovery.handOffFailedRecovery.apply(this, arguments); }
 

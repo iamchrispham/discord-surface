@@ -26,6 +26,7 @@ function createTransportRecoveryHandlers({ READINESS, THREAD_STATES, RECOVERY_PO
     { recoveryPolicy = RECOVERY_POLICIES.FULL } = {}) {
     if (!this.isCurrentLifecycle(lifecycleEpoch)) return { ready: false, state: 'stopped' };
     const overallDeadline = recoveryDeadline ?? (Date.now() + this.recoveryTimeoutMs);
+    this.retryChangedEnrollments();
     let callerScope = null;
     if (channelIds !== null && channelIds !== undefined) {
       callerScope = new Set(channelIds);
