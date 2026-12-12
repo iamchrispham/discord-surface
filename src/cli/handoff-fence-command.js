@@ -33,13 +33,13 @@ function createFenceCommand(operation, retryCommand, { requireInstalled: install
     }
   }
 
-  async function post(channel, postRetryCommand = retryCommand) {
+  async function post(channel) {
     let started = false;
     let timedOut = false;
     try {
       return await wait('posting the Discord fence', async () => {
         started = true;
-        const message = await createHandoffFence(channel, operation, postRetryCommand);
+        const message = await createHandoffFence(channel, operation, retryCommand);
         if (timedOut) {
           warn(`Discord fence ${message.id} may still be in channel ${channel.id} after a late post.`);
         } else {

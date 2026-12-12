@@ -560,6 +560,9 @@ test('the runtime reference describes startup discovery, exclusions, retry and t
   assert.match(section, /At startup, the Gateway requests one active thread listing per server/);
   assert.match(section, /active bound text channel for active public threads the operator created after the marker/);
   assert.match(section, /messages posted after the fence belong to the new binding, including those posted before the change is saved/);
+  assert.match(section, /A refused ordinary handoff retains receipts for the intake pause and restore/);
+  assert.match(section, /Fence deletion has its own 30-second limit/);
+  assert.match(section, /eligible messages wait in memory for another thread event or binding change/);
   assert.match(section, /An unbind on its own leaves the held messages without a destination/);
   assert.match(section, /Archived threads are excluded/);
   assert.match(section, /next Gateway start retries failed scans and scans parents skipped for a handoff/);

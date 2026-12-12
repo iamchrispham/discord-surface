@@ -42,15 +42,25 @@ before normal recovery begins if Discord does not respond. A scan deadline in th
 by a fast recovery pass is a reason to revisit that scan budget. For a thread older than the
 marker, an eligible live message starts enrollment at the earliest eligible held message.
 
-Rebind and handoff post a short-lived Discord message as a fence. If the post fails, the
-binding stays in place and the command can be retried. For a thread waiting to enroll,
+Rebind and handoff post a short-lived Discord message as a fence. The command has 30 seconds
+from Discord login to read the channel, post the fence and check any required history.
+If the post fails or the deadline expires before commit, the binding stays in place and
+the error names the command to retry. A refused ordinary handoff retains receipts for the
+intake pause and restore that took place. Fence deletion has its own 30-second limit.
+If deletion fails or times out, the command reports that the fence may still be in Discord.
+A post that times out can also leave a zero-width message in the channel.
+
+For a thread waiting to enroll,
 messages posted after the fence belong to the new binding, including those posted before
 the change is saved. This applies to held messages, late arrivals and history. A legacy
 transition without a recorded fence uses the marker and the first eligible live message.
 The Gateway drops and logs each held message at or before the fence, including on a
 same-session rebind. The message stays in Discord and the operator can send it again. If
-eligible messages joined a failed attempt from the earlier binding, the Gateway tries
-once under the new binding without waiting for another event. An unbind on its own leaves
+eligible messages joined a failed attempt from the earlier binding, the binding change
+wakes the Gateway and it tries once under the new binding without waiting for another event.
+If that attempt fails too, the eligible messages wait in memory for another thread event
+or binding change. Their Discord history remains available for startup discovery.
+An unbind on its own leaves
 the held messages without a destination. The Gateway names them when it next handles the
 list or stops.
 

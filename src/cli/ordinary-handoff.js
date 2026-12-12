@@ -127,7 +127,7 @@ function createOrdinaryHandoff({ required, openState, requestGatewayRecovery, pr
         const paused = state.pauseOrdinaryHandoffIntake(channelId, current);
         if (!paused) throw new Error('ordinary handoff source binding changed while pausing intake');
       }
-      const handoffFence = await fenceCommand.post(channel, null);
+      const handoffFence = await fenceCommand.post(channel);
       if (current.active) enrollmentProof = await assertHandoffIntakeCoverage(channel, client, state, current, handoffFence.id, 'ordinary handoff', fenceCommand.readCoverage);
       const binding = state.handoffOrdinary({
         channelId, provider, fromNativeId, fromGeneration, nativeId, workspace,
