@@ -69,12 +69,52 @@ test('a missed generation wake is recovered on a parent event', OPTIONS, async t
   await f.start();
   rebindForDiscovery(f, '2020');
   f.histories.set(f.child.id, [f.message('2021')]);
-  const read = Promise.withResolvers();
-  stubListing(f, async () => { read.resolve(); return listing(f.child); });
+  stubListing(f, async () => listing(f.child));
   f.gateway.boundMessage({ ...f.message('2020', f.parent), author: { id: 'bot', bot: true } });
-  await read.promise;
   await Promise.all([...f.gateway.inFlight]);
   await f.gateway.consumer.waitForNativeWork();
+  assert.deepEqual(f.dispatched.map(message => message.id), ['2021']);
+});
+
+test('the existing intake poll recovers a fenced generation when its wake is lost', OPTIONS, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const f = startup(t);
+  stubListing(f, async () => listing());
+  await f.start();
+  rebindForDiscovery(f, '2020');
+  f.histories.set(f.child.id, [f.message('2021')]);
+  let requests = 0;
+  stubListing(f, async () => { requests++; return listing(f.child); });
+  t.mock.timers.tick(100);
+  await Promise.all([...f.gateway.inFlight]);
+  await f.gateway.consumer.waitForNativeWork();
+  assert.deepEqual(f.dispatched.map(message => message.id), ['2021']);
+  t.mock.timers.tick(1000);
+  await Promise.all([...f.gateway.inFlight]);
+  assert.equal(requests, 1);
+});
+
+test('failed generation discovery backs off and retries without an event', OPTIONS, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const f = startup(t);
+  stubListing(f, async () => listing());
+  await f.start();
+  rebindForDiscovery(f, '2020');
+  f.histories.set(f.child.id, [f.message('2021')]);
+  let requests = 0;
+  stubListing(f, async () => {
+    if (++requests === 1) throw new Error('fixture listing unavailable');
+    return listing(f.child);
+  });
+  t.mock.timers.tick(100);
+  await Promise.all([...f.gateway.inFlight]);
+  t.mock.timers.tick(999);
+  assert.equal(requests, 1);
+  assert.equal(f.state.getMessage('2021'), null);
+  t.mock.timers.tick(1);
+  await f.gateway.recoveryHandoff.idle();
+  await f.gateway.consumer.waitForNativeWork();
+  assert.equal(requests, 2);
   assert.deepEqual(f.dispatched.map(message => message.id), ['2021']);
 });
 
@@ -116,7 +156,9 @@ for (const change of ['successor', 'unbind', 'stop']) {
       return listing(f.child);
     });
     const prior = f.gateway.recoverTransport('previous generation');
-    const signal = await entered.promise;
+    const signal = await Promise.race([
+      entered.promise, prior.then(() => assert.fail('generation recovery skipped discovery'))
+    ]);
     if (change === 'stop') {
       await f.gateway.stop();
       assert.equal(signal.aborted, true);

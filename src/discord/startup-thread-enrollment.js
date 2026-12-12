@@ -59,6 +59,7 @@ async function scanBoundParent(gateway, { binding, marker }, epoch, signal, dead
         await enrollPublicThread(gateway.state, gateway.client, channelId, thread.id, signal, cutoff, {
           binding, parent, thread
         });
+        gateway.retryStaleEnrollment({ thread, binding });
       } catch (error) {
         failure ||= caughtError(error);
         gateway.logger(`startup thread enrollment for ${thread.id} failed: ${caughtError(error).message}`);

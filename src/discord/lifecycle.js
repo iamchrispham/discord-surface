@@ -172,6 +172,7 @@ function createGatewayLifecycleHandlers({
       this.consumer.abortNativeWork();
       await Promise.allSettled([...this.inFlight]);
       this.discardStoppedEnrollmentMessages();
+      this.discoveredThreadGenerations.clear();
       await this.consumer.waitForNativeWork();
       await this.consumer.waitForReceipts();
       await acknowledgmentStop;

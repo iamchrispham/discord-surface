@@ -204,6 +204,7 @@ for (const route of ['rebind', 'rebind after unbind', 'direct conductor', 'from-
     assert.equal(f.state.getMessage(old.id), null);
     assert.equal(row?.nativeId, nativeId, 'post-fence message should reach successor custody');
     assert.equal(dispatches, 1);
+    assert.equal(f.gateway.autoEnrollmentRetries.has(child.id), false);
     assert.equal(f.state.getMessage(atFence.id), null);
     assert.equal(f.state.getMessage(ignored.id), null);
     controller.request();

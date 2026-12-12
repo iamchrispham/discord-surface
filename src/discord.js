@@ -549,7 +549,18 @@ class DiscordGateway {
     this.retryStaleEnrollment = guardListener('Discord thread enrollment retry',
       ({ thread, binding }) => {
         const current = this.state.getBinding(thread.parentId);
-        if (current?.active && current.generation !== binding.generation) this.autoEnrollThread(thread, null, true);
+        if (!current?.active) return;
+        const retry = this.autoEnrollmentRetries.get(thread.id);
+        if (!retry) return;
+        const route = this.state.getMessageRoute(thread.id);
+        if (route?.enrollment && bindingIdentityMatches(current, route.binding)) {
+          this.autoEnrollmentRetries.delete(thread.id);
+          const cutoff = autoEnrollmentBindingCutoff(this.state.getThreadBindingTransition(current));
+          this.pruneRetiredEnrollmentMessages(thread.id, retry.waiting, current, cutoff);
+          for (const { message } of retry.waiting) this.boundMessage(message, current);
+          return;
+        }
+        if (current.generation !== binding.generation) this.autoEnrollThread(thread, null, true);
       }, log);
     this.boundThreadDelete = guardListener('Discord thread delete', thread => { this.retireDeletedThread(thread?.id); }, log);
     this.client.on('messageCreate', this.boundMessage);
@@ -911,10 +922,12 @@ class DiscordGateway {
     if (!this.transportReady || !needsFencedThreadDiscovery(this, binding) ||
         this.threadDiscoveryWakes.has(binding.channelId)) return;
     const { channelId } = binding;
+    const retryKey = `thread discovery ${channelId}`;
+    if (this.recoveryHandoff.keys().includes(retryKey)) return;
     const rerun = () => this.catchUpLiveIntake({ channelId }, { includeEnrolledThreads: true });
     this.threadDiscoveryWakes.add(channelId);
     const work = rerun()
-      .catch(error => this.recoveryHandoff.retry(`thread discovery ${channelId}`, rerun, error))
+      .catch(error => this.recoveryHandoff.retry(retryKey, rerun, error))
       .finally(() => {
         this.threadDiscoveryWakes.delete(channelId);
         this.inFlight.delete(work);
@@ -1205,6 +1218,7 @@ class DiscordGateway {
       this.schedulePendingHandoffRecoveryPoll();
       const pendingHandoffChannels = new Set(this.state.listPendingOrdinaryHandoffChannels?.() || []);
       for (const binding of this.state.listBindings?.() || []) {
+        this.wakeThreadDiscovery(binding);
         if (binding.active && binding.readiness === READINESS.PENDING && this.state.isOrdinaryBinding?.(binding)) {
           pendingHandoffChannels.add(binding.channelId);
         }
