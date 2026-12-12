@@ -284,10 +284,11 @@ export function createDecisionHandlers(): DecisionHandlers {
       });
     },
 
-    recordPresentationOutcome(state, presentationId, rawOutcome, rawMessageId = null) {
+    recordPresentationOutcome(state, presentationId, rawOutcome, rawMessageId = null, rawReason = null) {
       const id = text(presentationId, 'presentationId', 256);
       const nextOutcome = outcome(rawOutcome);
       const messageId = rawMessageId == null ? null : text(rawMessageId, 'messageId', 256);
+      const reason = optionalText(rawReason, 'presentationReason');
       return state.transaction(() => {
         const presentation = presentationFor(state, id);
         if (!presentation) throw new DecisionError('presentation is unknown');
@@ -303,7 +304,8 @@ export function createDecisionHandlers(): DecisionHandlers {
         append(state, DECISION_RECEIPT_KINDS.PRESENTATION_OUTCOME, {
           presentationId: id,
           outcome: nextOutcome,
-          ...(messageId ? { messageId } : {})
+          ...(messageId ? { messageId } : {}),
+          ...(reason && nextOutcome !== DECISION_TRANSPORT_OUTCOMES.SENT ? { reason } : {})
         });
         return mutablePresentationOutput(presentationFor(state, id) as MutablePresentation);
       });
@@ -442,9 +444,10 @@ export function createDecisionHandlers(): DecisionHandlers {
       });
     },
 
-    recordProjectionOutcome(state, interactionId, rawOutcome) {
+    recordProjectionOutcome(state, interactionId, rawOutcome, rawReason = null) {
       const id = text(interactionId, 'interactionId', 256);
       const nextOutcome = outcome(rawOutcome);
+      const reason = optionalText(rawReason, 'projectionReason');
       return state.transaction(() => {
         const click = clickFor(state, id);
         if (!click) return { accepted: false, reason: DECISION_REASONS.UNKNOWN_INTERACTION, click: null };
@@ -453,7 +456,8 @@ export function createDecisionHandlers(): DecisionHandlers {
           if (click.projectionOutcome === nextOutcome) return { accepted: false, duplicate: true, reason: DECISION_REASONS.PROJECTION_OUTCOME_RECORDED, click: mutableClickOutput(click) };
           return { accepted: false, reason: DECISION_REASONS.PROJECTION_OUTCOME_CONFLICT, click: mutableClickOutput(click) };
         }
-        append(state, DECISION_RECEIPT_KINDS.PROJECTION_OUTCOME, { interactionId: id, outcome: nextOutcome });
+        append(state, DECISION_RECEIPT_KINDS.PROJECTION_OUTCOME, { interactionId: id, outcome: nextOutcome,
+          ...(reason && nextOutcome !== DECISION_TRANSPORT_OUTCOMES.SENT ? { reason } : {}) });
         return { accepted: true, click: mutableClickOutput(clickFor(state, id) as MutableClick) };
       });
     },

@@ -177,6 +177,7 @@ export interface DecisionPresentation {
   keys: readonly string[];
   state: DecisionState;
   presentationOutcome: DecisionTransportOutcome | null;
+  presentationReason?: string;
   clickCount: number;
   staleReason: string | null;
   createdAt: string;
@@ -269,6 +270,7 @@ export interface DecisionClick {
   callbackOutcome: DecisionTransportOutcome | null;
   canonical: DecisionCanonicalResult | null;
   projectionOutcome: DecisionTransportOutcome | null;
+  projectionReason?: string;
   nativeReturn: DecisionNativeReturn | null;
   createdAt: string;
   updatedAt: string;
@@ -324,7 +326,7 @@ export interface DecisionTransitionResult {
 export interface DecisionHandlers {
   registerPresentation(state: DecisionStateStore, input: DecisionPresentationInput): DecisionPresentationResult;
   findPresentation(state: DecisionStateStore, input: DecisionPresentationLookupInput): DecisionPresentation | null;
-  recordPresentationOutcome(state: DecisionStateStore, presentationId: string, outcome: DecisionTransportOutcome, messageId?: string | null): DecisionPresentation;
+  recordPresentationOutcome(state: DecisionStateStore, presentationId: string, outcome: DecisionTransportOutcome, messageId?: string | null, reason?: string | null): DecisionPresentation;
   markPresentationStale(state: DecisionStateStore, presentationId: string, reason: string): DecisionPresentation;
   getPresentation(state: DecisionStateStore, presentationId: string): DecisionPresentation | null;
   admitClick(state: DecisionStateStore, input: DecisionClickInput): DecisionClickAdmission;
@@ -334,7 +336,7 @@ export interface DecisionHandlers {
   recordCallbackOutcome(state: DecisionStateStore, interactionId: string, outcome: DecisionTransportOutcome): DecisionTransitionResult;
   recoverCallbackAttemptsAfterRestart(state: DecisionStateStore): number;
   importWinner(state: DecisionStateStore, interactionId: string, result: DecisionCanonicalResult): DecisionTransitionResult;
-  recordProjectionOutcome(state: DecisionStateStore, interactionId: string, outcome: DecisionTransportOutcome): DecisionTransitionResult;
+  recordProjectionOutcome(state: DecisionStateStore, interactionId: string, outcome: DecisionTransportOutcome, reason?: string | null): DecisionTransitionResult;
   queueNativeReturn(state: DecisionStateStore, interactionId: string): DecisionTransitionResult;
   recordNativeReturnOutcome(state: DecisionStateStore, interactionId: string, outcome: DecisionNativeOutcome): DecisionTransitionResult;
   recordAnswerHandOff(state: DecisionStateStore, interactionId: string, delivered: boolean): void;
@@ -364,6 +366,7 @@ export interface MutablePresentation {
   keys: string[];
   state: DecisionState;
   presentationOutcome: DecisionTransportOutcome | null;
+  presentationReason?: string;
   clickIds: string[];
   staleReason: string | null;
   createdAt: string;
@@ -386,6 +389,7 @@ export interface MutableClick {
   callbackOutcome: DecisionTransportOutcome | null;
   canonical: DecisionCanonicalResult | null;
   projectionOutcome: DecisionTransportOutcome | null;
+  projectionReason?: string;
   nativeReturn: DecisionNativeReturn | null;
   createdAt: string;
   updatedAt: string;

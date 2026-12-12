@@ -878,12 +878,22 @@ receipt was prepared.` Ready bindings do not get a text receipt. Text receipts a
 mentions disabled and a stable nonce. Neither receipt claims that the native agent has read,
 acted on, or answered the input. When the Gateway handles the same message again, it can make
 one more receipt attempt under the original binding if the first attempt recorded that its
-Discord write never began. The receipt can appear after the session has already answered.
-Permission refusals, uncertain sends and older records without proof that the write never began
-stay closed. So does a receipt whose initial stored channel lookup was rate limited and left its
-thread unavailable. If the retry's own channel read fails, the Gateway closes the receipt with
-the failure reason and leaves thread availability alone. It refreshes the target thread before
-retrying and records an archived thread as the reason for skipping the write. The final check
+Discord write never began. A receipt skipped before its first lookup or write keeps that first
+attempt. The receipt can appear after the session has already answered. Permission refusals,
+uncertain sends and older records without proof that the write never began stay closed.
+The Gateway waits on one receipt at a time per destination. An SDK lookup can outlive its
+deadline and overlap a later receipt. After a rate limit, further receipt work for that
+destination waits through the reported delay, up to one hour, including across Gateway restart.
+A stored wait uses the host clock so it survives restart. A forward clock adjustment can
+release the wait early, and a backward adjustment can extend it up to the one-hour cap.
+A response with no wait uses one second. A replay during the wait keeps its attempt. A 429
+response closes the attempted receipt write and keeps the header wait even if the body never
+arrives. A rate limit alone leaves delivery availability unchanged and channel recovery coverage
+pending for the next pass. Definite deletion or permission errors keep their usual disposition.
+Once Gateway shutdown begins, a receipt whose write has yet to start makes no further Discord request.
+If an actual retry's own channel read fails, the Gateway closes the receipt with the failure reason.
+It refreshes the target thread before retrying and records an archived thread as the reason for
+skipping the write. The final check
 narrows the window. Discord can still archive the thread after that check and before accepting
 the write. Rejected input gets no receipt attempt.
 
@@ -1606,7 +1616,9 @@ The producer and local Gateway decision path are implemented. Gateway button con
 callback custody and gates canonical settlement, original-question projection, and native
 continuation on Gateway readiness. Live Discord delivery and native-session return remain
 separate qualification boundaries. A sent presentation is not proof that a click reached the
-native session.
+native session. Failed question posts and answer edits keep a reason in the decision receipts.
+Reopening a question keeps the original post outcome. An edit failure leaves the canonical
+answer and its native hand-off intact.
 
 Write a request file using the channel, native ID and generation returned by your binding. Use a
 stable namespace and request ID for each question:

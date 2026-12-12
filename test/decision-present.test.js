@@ -259,6 +259,23 @@ test('ambiguous send remains unknown across a repeat and authority failure sends
   assert.equal(calls, 1);
 });
 
+test('a rate-limited question presentation keeps its reason across reopen and does not post again', { timeout: 15000 }, async t => {
+  const f = fixture(t);
+  let posts = 0;
+  const args = { ...f, token: 'fixture-token', authorizeOrdinary: async () => {}, fetchImpl: async () => {
+    posts += 1;
+    return { ok: false, status: 429 };
+  } };
+  const first = await presentDecision(args);
+  assert.equal(first.presentationOutcome, 'rate_limited');
+  const reopened = new SurfaceState(f.db);
+  try {
+    const saved = await presentDecision({ ...args, state: reopened });
+    assert.equal(saved.presentationReason, 'Discord HTTP 429');
+    assert.equal(posts, 1);
+  } finally { reopened.close(); }
+});
+
 test('decision rejects malformed operator id before canonical registration', { timeout: 15000 }, async t => {
   const f = fixture(t);
   f.state.setConfig({ operatorId: 'not-a-discord-id' });
