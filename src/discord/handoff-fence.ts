@@ -6,6 +6,7 @@ const { RECOVERY_LIMITS } = require('../../src/state') as {
   };
 };
 import type { ThreadEnrollmentCoverageProof } from '../state/thread-enrollment';
+import { caughtError, caughtField, caughtText } from './recovery-fetch';
 
 export interface HandoffFenceMessage {
   id: string;
@@ -57,6 +58,9 @@ interface HistoryMessage {
   id: string;
 }
 
+type ReadCoverage = <T>(operation: () => Promise<T>) => Promise<T>;
+const readDirectly: ReadCoverage = operation => operation();
+
 function compareDiscordIds(left: unknown, right: unknown): number {
   try {
     const a = BigInt(left as string | number | bigint);
@@ -98,20 +102,43 @@ function sameEnrollmentSnapshot(expected: HandoffEnrollment[], current: HandoffE
   });
 }
 
+export function fenceFailureReason(error: unknown): string {
+  const message = caughtError(error).message.trim();
+  const retryAfter = caughtField(error, 'retryAfter');
+  if (typeof retryAfter === 'number' && Number.isFinite(retryAfter)) {
+    return `Discord rate limit (retry after ${retryAfter} ms)`;
+  }
+  const status = caughtField(error, 'status');
+  if (typeof status === 'number' && status >= 500 && status < 600) {
+    return message ? `Discord HTTP ${status} (${message})` : `Discord HTTP ${status}`;
+  }
+  const code = caughtField(error, 'code') ?? caughtField(caughtField(error, 'cause'), 'code');
+  if (typeof code === 'string' && !message.includes(code)) {
+    return `${message || 'Discord request failed'} (${code})`;
+  }
+  return message || caughtText(error).trim() || 'Discord request failed';
+}
+
 export async function createHandoffFence(
   channel: HandoffChannel | null | undefined,
-  operation = 'ordinary handoff'
+  operation = 'ordinary handoff',
+  retryCommand?: string
 ): Promise<HandoffFenceMessage> {
-  if (typeof channel?.send !== 'function') throw new Error(`${operation} requires a Discord server fence`);
-  const message = await channel.send({
-    content: '\u200b',
-    allowedMentions: { parse: [] }
-  });
-  const candidate = message as { id?: unknown } | null | undefined;
-  if (typeof candidate?.id !== 'string' || candidate.id.length === 0) {
-    throw new Error('Discord handoff fence has no stable ID');
+  try {
+    if (typeof channel?.send !== 'function') throw new Error(`${operation} requires a Discord server fence`);
+    const message = await channel.send({
+      content: '\u200b',
+      allowedMentions: { parse: [] }
+    });
+    const candidate = message as { id?: unknown } | null | undefined;
+    if (typeof candidate?.id !== 'string' || !/^[1-9]\d*$/.test(candidate.id)) {
+      throw new Error('Discord handoff fence has no stable ID');
+    }
+    return message as HandoffFenceMessage;
+  } catch (error) {
+    if (!retryCommand) throw error;
+    throw new Error(`${operation} could not post a Discord fence: ${fenceFailureReason(error)}. Run ${retryCommand} again.`, { cause: error });
   }
-  return message as HandoffFenceMessage;
 }
 
 export async function deleteHandoffFence(message: unknown): Promise<void> {
@@ -124,29 +151,27 @@ export function serverDerivedChannelCutoff(channel: HandoffChannel | null | unde
   return typeof channel?.id === 'string' && /^\d+$/.test(channel.id) ? channel.id : null;
 }
 
-export async function assertOrdinaryIntakeRange(
+async function proveOrdinaryIntakeRange(
   channel: HandoffChannel | null | undefined,
   state: HandoffState,
   binding: HandoffBinding,
   recoveredThrough: string | null | undefined,
   fenceId: unknown,
-  operation: string
-): Promise<void> {
+  operation: string,
+  read: ReadCoverage
+): Promise<string> {
   if (!recoveredThrough) throw new Error(`${operation} requires a confirmed Discord intake boundary`);
   if (typeof channel?.messages?.fetch !== 'function') throw new Error(`${operation} requires Discord history range access`);
   let after = recoveredThrough;
   let pages = 0;
   let total = 0;
   while (pages < RECOVERY_LIMITS.maxPages && total < RECOVERY_LIMITS.maxMessages) {
-    const page = historyMessages(await channel.messages!.fetch!({
+    const page = historyMessages(await read(() => channel.messages!.fetch!({
       limit: RECOVERY_LIMITS.pageSize,
       after
-    }));
+    })));
     pages += 1;
-    if (!page.length) {
-      if (after !== recoveredThrough && !state.checkpointIntake(binding.channelId, after, binding)) throw new Error(`${operation} source binding changed`);
-      return;
-    }
+    if (!page.length) return after;
     if (page.some(message => {
       const candidate = message as { id?: unknown } | null | undefined;
       return typeof candidate?.id !== 'string' || candidate.id.length === 0;
@@ -158,10 +183,7 @@ export async function assertOrdinaryIntakeRange(
     const reachedFence = stablePage.some(message => compareDiscordIds(message.id, fenceId) >= 0);
     const fresh = stablePage.filter(message => compareDiscordIds(message.id, after) > 0 && compareDiscordIds(message.id, fenceId) < 0);
     if (!fresh.length) {
-      if (reachedFence || stablePage.length < RECOVERY_LIMITS.pageSize) {
-        if (after !== recoveredThrough && !state.checkpointIntake(binding.channelId, after, binding)) throw new Error(`${operation} source binding changed`);
-        return;
-      }
+      if (reachedFence || stablePage.length < RECOVERY_LIMITS.pageSize) return after;
       throw new Error(`${operation} requires Discord intake to be durably drained`);
     }
     for (const message of fresh) {
@@ -171,12 +193,29 @@ export async function assertOrdinaryIntakeRange(
       after = message.id;
       total += 1;
     }
-    if (reachedFence || stablePage.length < RECOVERY_LIMITS.pageSize) {
-      if (after !== recoveredThrough && !state.checkpointIntake(binding.channelId, after, binding)) throw new Error(`${operation} source binding changed`);
-      return;
-    }
+    if (reachedFence || stablePage.length < RECOVERY_LIMITS.pageSize) return after;
   }
   throw new Error(`${operation} requires Discord intake to be durably drained`);
+}
+
+function checkpointCoveredIntake(state: HandoffState, binding: HandoffBinding, after: string,
+  previous: string | null | undefined, operation: string): void {
+  if (after !== previous && !state.checkpointIntake(binding.channelId, after, binding)) {
+    throw new Error(`${operation} source binding changed`);
+  }
+}
+
+export async function assertOrdinaryIntakeRange(
+  channel: HandoffChannel | null | undefined,
+  state: HandoffState,
+  binding: HandoffBinding,
+  recoveredThrough: string | null | undefined,
+  fenceId: unknown,
+  operation: string,
+  read = readDirectly
+): Promise<void> {
+  const after = await proveOrdinaryIntakeRange(channel, state, binding, recoveredThrough, fenceId, operation, read);
+  checkpointCoveredIntake(state, binding, after, recoveredThrough, operation);
 }
 
 export async function assertEnrolledThreadIntakeRange(
@@ -184,7 +223,8 @@ export async function assertEnrolledThreadIntakeRange(
   state: HandoffCoverageState,
   binding: HandoffBinding,
   fenceId: unknown,
-  operation: string
+  operation: string,
+  read = readDirectly
 ): Promise<ThreadEnrollmentCoverageProof> {
   const enrollments = activeEnrollmentSnapshot(state, binding);
   if (!enrollments.length) {
@@ -195,7 +235,7 @@ export async function assertEnrolledThreadIntakeRange(
     throw new Error(`${operation} requires Discord thread history access`);
   }
   for (const enrollment of enrollments) {
-    const channel = await fetchThreadChannel(enrollment.threadId);
+    const channel = await read(() => fetchThreadChannel(enrollment.threadId));
     if (!channel || channel.id !== enrollment.threadId || typeof channel.messages?.fetch !== 'function') {
       throw new Error(`${operation} requires Discord history range access for enrolled thread ${enrollment.threadId}`);
     }
@@ -207,7 +247,7 @@ export async function assertEnrolledThreadIntakeRange(
     while (pages < RECOVERY_LIMITS.maxPages && total < RECOVERY_LIMITS.maxMessages) {
       const options: { limit: number; before?: string } = { limit: RECOVERY_LIMITS.pageSize };
       if (before) options.before = before;
-      const page = historyMessages(await channel.messages.fetch(options));
+      const page = historyMessages(await read(() => channel.messages!.fetch!(options)));
       pages += 1;
       if (!page.length) {
         complete = true;
@@ -265,9 +305,12 @@ export async function assertHandoffIntakeCoverage(
   state: HandoffCoverageState,
   binding: HandoffBinding,
   fenceId: unknown,
-  operation: string
+  operation: string,
+  read = readDirectly
 ): Promise<ThreadEnrollmentCoverageProof> {
   const recoveredThrough = state.getIntakeWatermark(binding.channelId)?.recovered_through_id || null;
-  await assertOrdinaryIntakeRange(channel, state, binding, recoveredThrough, fenceId, operation);
-  return assertEnrolledThreadIntakeRange(client, state, binding, fenceId, operation);
+  const after = await proveOrdinaryIntakeRange(channel, state, binding, recoveredThrough, fenceId, operation, read);
+  const proof = await assertEnrolledThreadIntakeRange(client, state, binding, fenceId, operation, read);
+  checkpointCoveredIntake(state, binding, after, recoveredThrough, operation);
+  return proof;
 }

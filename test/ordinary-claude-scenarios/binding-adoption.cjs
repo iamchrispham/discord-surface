@@ -105,6 +105,7 @@ test('ordinary Claude bind uses exact caller and transcript, reuses and rebinds 
   const channel = {
     id: 'claude-channel', guildId: 'guild', name: 'dev', isTextBased: () => true,
     permissionsFor: () => ({ has: () => true }),
+    send: async () => ({ id: '201' }),
     messages: { fetch: async () => [] }
   };
   const deps = {
@@ -160,13 +161,15 @@ test('ordinary Claude first adoption commits a latest cutoff before intake', asy
   assert.equal(watermark.state, READINESS.PENDING);
 });
 
-test('ordinary Claude inactive adoption commits a latest cutoff while active reuse does not fetch', async t => {
+test('ordinary Claude reactivation commits a server fence while active reuse does not post', async t => {
   const f = fixture(t);
   f.state.setIntakeCutoff(f.binding.channelId, 'guild', '100', 'seed');
   let fetches = 0;
+  let posts = 0;
   const channel = {
     id: f.binding.channelId, guildId: 'guild', name: 'dev', isTextBased: () => true,
     permissionsFor: () => ({ has: () => true }),
+    send: async () => { posts += 1; return { id: '201' }; },
     messages: { fetch: async () => { fetches += 1; return new Map([['latest', { id: '200' }]]); } }
   };
   const deps = {
@@ -180,18 +183,20 @@ test('ordinary Claude inactive adoption commits a latest cutoff while active reu
   const reused = await ordinaryClaudeBind(args, deps);
   assert.equal(reused.reused, true);
   assert.equal(fetches, 0);
+  assert.equal(posts, 0);
   f.state.unbind(f.binding.channelId);
   const rebound = await ordinaryClaudeBind(args, deps);
   assert.equal(rebound.reused, false);
   assert.equal(rebound.binding.generation, 2);
-  assert.equal(fetches, 1);
+  assert.equal(posts, 1);
+  assert.equal(fetches, 0);
   const watermark = f.state.getIntakeWatermark(f.binding.channelId);
-  assert.equal(watermark.last_seen_id, '200');
-  assert.equal(watermark.recovered_through_id, '200');
+  assert.equal(watermark.last_seen_id, '201');
+  assert.equal(watermark.recovered_through_id, '201');
   assert.equal(watermark.state, READINESS.PENDING);
 });
 
-test('ordinary Claude inactive adoption uses the empty numeric channel cutoff', async t => {
+test('ordinary Claude reactivation of an empty channel records the posted fence', async t => {
   const f = fixture(t, { bind: false });
   const channelId = '123456789012345678';
   const binding = f.state.bindOrdinaryClaude({
@@ -201,6 +206,7 @@ test('ordinary Claude inactive adoption uses the empty numeric channel cutoff', 
   const channel = {
     id: channelId, guildId: 'guild', name: 'dev', isTextBased: () => true,
     permissionsFor: () => ({ has: () => true }),
+    send: async () => ({ id: '223456789012345678' }),
     messages: { fetch: async () => new Map() }
   };
   const deps = {
@@ -213,12 +219,12 @@ test('ordinary Claude inactive adoption uses the empty numeric channel cutoff', 
   const result = await ordinaryClaudeBind({ 'state-dir': f.dir, channel: channelId, transcript: f.session.file, socket: f.socketPath }, deps);
   assert.equal(result.binding.generation, binding.generation + 1);
   const watermark = f.state.getIntakeWatermark(channelId);
-  assert.equal(watermark.last_seen_id, '100');
-  assert.equal(watermark.recovered_through_id, '100');
+  assert.equal(watermark.last_seen_id, '223456789012345678');
+  assert.equal(watermark.recovered_through_id, '223456789012345678');
   assert.equal(watermark.state, READINESS.PENDING);
 });
 
-test('ordinary Claude cutoff fetch failure preserves the tombstone and watermark', async t => {
+test('ordinary Claude fence refusal preserves the tombstone and watermark', async t => {
   const f = fixture(t);
   f.state.setIntakeCutoff(f.binding.channelId, 'guild', '100', 'seed');
   f.state.unbind(f.binding.channelId);
@@ -227,7 +233,8 @@ test('ordinary Claude cutoff fetch failure preserves the tombstone and watermark
   const channel = {
     id: f.binding.channelId, guildId: 'guild', name: 'dev', isTextBased: () => true,
     permissionsFor: () => ({ has: () => true }),
-    messages: { fetch: async () => { throw new Error('history unavailable'); } }
+    send: async () => { throw new Error('cannot post'); },
+    messages: { fetch: async () => [] }
   };
   const deps = {
     resolveClaudeCaller: () => ({ sessionId: CLAUDE, harness: 'claude-code', caller: { pid: 12, processStartTime: 34 } }),
@@ -236,7 +243,7 @@ test('ordinary Claude cutoff fetch failure preserves the tombstone and watermark
     gatewayProcessStatus: () => ({ state: 'stopped' }),
     print: () => {}
   };
-  await assert.rejects(() => ordinaryClaudeBind({ 'state-dir': f.dir, channel: '#dev', transcript: f.session.file, socket: f.socketPath }, deps), /history unavailable/);
+  await assert.rejects(() => ordinaryClaudeBind({ 'state-dir': f.dir, channel: '#dev', transcript: f.session.file, socket: f.socketPath }, deps), /cannot post.*Run ordinary-claude-bind again/);
   assert.deepEqual(f.state.getBinding(f.binding.channelId), beforeBinding);
   assert.deepEqual(f.state.getIntakeWatermark(f.binding.channelId), beforeWatermark);
 });

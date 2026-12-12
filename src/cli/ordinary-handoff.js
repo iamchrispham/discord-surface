@@ -1,7 +1,8 @@
 const path = require('node:path');
 const { PROVIDERS, READINESS, validateNativeId } = require('../state');
 const { requireInstalled, readSecret } = require('../discord');
-const { createHandoffFence, assertHandoffIntakeCoverage, deleteHandoffFence, serverDerivedChannelCutoff } = require('../discord/handoff-fence');
+const { assertHandoffIntakeCoverage } = require('../discord/handoff-fence');
+const { createFenceCommand } = require('./handoff-fence-command');
 const { resolveInvocationIdentity, resolveExistingChannel } = require('../ordinary-codex');
 const { sessionRoot: codexSessionRoot, validateCodexSessionIdentityAsync } = require('../native');
 const { assertGatewayWakeCompatible } = require('../ordinary-bind/gateway-capability');
@@ -36,7 +37,7 @@ function createOrdinaryHandoff({ required, openState, requestGatewayRecovery, pr
     process.once('SIGTERM', handleSignal);
     let client;
     let runtimeInterlock;
-    let handoffFence;
+    let fenceCommand;
     let enrollmentProof = null;
     let sourceBinding = null;
     let handoffCommitted = false;
@@ -98,11 +99,11 @@ function createOrdinaryHandoff({ required, openState, requestGatewayRecovery, pr
         return { binding, gatewayWake, handoffReconciled: Boolean(binding.handoffReconciled) };
       }
       const nativeProof = await validate(nativeId, workspace, validationRoot);
-      const { Client, GatewayIntentBits } = install('discord.js');
-      client = new Client({ intents: [GatewayIntentBits.Guilds] });
-      await client.login(read(config.secretFile));
-      const guild = await client.guilds.fetch(config.guildId);
-      const channel = await guild.channels.fetch(channelId);
+      fenceCommand = createFenceCommand('ordinary handoff', 'handoff --ordinary', { requireInstalled: install, readSecret: read });
+      client = fenceCommand.client;
+      await fenceCommand.login(config);
+      const guild = await fenceCommand.wait('fetching the Discord guild', () => client.guilds.fetch(config.guildId));
+      const channel = await fenceCommand.wait('fetching the Discord channel', () => guild.channels.fetch(channelId));
       const channelInfo = resolveExistingChannel(channelId, config.guildId, [{
         id: channel?.id || channelId,
         guildId: channel?.guildId || config.guildId,
@@ -122,20 +123,15 @@ function createOrdinaryHandoff({ required, openState, requestGatewayRecovery, pr
           throw new Error('ordinary handoff requires Discord intake to be durably drained');
         }
       }
-      let handoffCutoff = (current.active ? recoveredThrough : null) ||
-        serverDerivedChannelCutoff(channel);
       if (current.active) {
         const paused = state.pauseOrdinaryHandoffIntake(channelId, current);
         if (!paused) throw new Error('ordinary handoff source binding changed while pausing intake');
       }
-      handoffFence = await createHandoffFence(channel);
-      if (handoffFence) {
-        if (current.active) enrollmentProof = await assertHandoffIntakeCoverage(channel, client, state, current, handoffFence.id, 'ordinary handoff');
-        handoffCutoff = handoffFence.id;
-      }
+      const handoffFence = await fenceCommand.post(channel);
+      if (current.active) enrollmentProof = await assertHandoffIntakeCoverage(channel, client, state, current, handoffFence.id, 'ordinary handoff', fenceCommand.readCoverage);
       const binding = state.handoffOrdinary({
         channelId, provider, fromNativeId, fromGeneration, nativeId, workspace,
-        sessionRoot: validationRoot, handoffId, intakeCutoff: handoffCutoff,
+        sessionRoot: validationRoot, handoffId, intakeCutoff: handoffFence.id,
         enrollmentProof,
         identity: { sessionId: nativeProof.sessionId, threadId: nativeProof.threadId },
         nativeProof: { ...nativeProof, sessionRoot: validationRoot },
@@ -174,7 +170,7 @@ function createOrdinaryHandoff({ required, openState, requestGatewayRecovery, pr
             });
           }
         },
-        () => deleteHandoffFence(handoffFence),
+        () => fenceCommand?.deleteFence(),
         () => runtimeInterlock?.release(),
         () => client?.destroy(),
         () => state.close()
