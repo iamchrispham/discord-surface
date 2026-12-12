@@ -106,9 +106,11 @@ async function scanStartupThreads(gateway, boundParents, epoch, wait) {
   }
 }
 
-async function discoverFencedThreads(gateway, bindings, epoch, signal, deadline, wait) {
+function discoverFencedThreads(gateway, scope, epoch, signal, deadline, wait) {
+  if (signal.aborted || !gateway.isCurrentLifecycle(epoch) || !canDiscoverThreads(gateway)) return;
   const parents = [];
-  for (const binding of bindings) {
+  for (const binding of gateway.state.listBindings()) {
+    if (scope && !scope.has(binding.channelId)) continue;
     if (!needsFencedThreadDiscovery(gateway, binding) || !gateway.isCurrentBinding(binding)) continue;
     if (autoEnrollmentBindingCutoff(gateway.state.getThreadBindingTransition(binding)) === '0') {
       gateway.discoveredThreadGenerations.set(binding.channelId, binding.generation);
@@ -117,13 +119,15 @@ async function discoverFencedThreads(gateway, bindings, epoch, signal, deadline,
     const marker = gateway.state.ensureAutoEnrollmentMarker(binding.channelId, gateway.autoEnrollmentSince);
     if (marker) parents.push({ binding, marker });
   }
-  const error = await scanEnrollmentParents(gateway, parents, epoch, signal, deadline, wait);
-  if (error || signal.aborted || !gateway.isCurrentLifecycle(epoch)) return error;
-  const superseded = parents.find(({ binding }) => {
-    const current = gateway.state.getBinding(binding.channelId);
-    return current?.active && current.generation !== binding.generation;
+  if (!parents.length) return;
+  return scanEnrollmentParents(gateway, parents, epoch, signal, deadline, wait).then(error => {
+    if (error || signal.aborted || !gateway.isCurrentLifecycle(epoch)) return error;
+    const superseded = parents.find(({ binding }) => {
+      const current = gateway.state.getBinding(binding.channelId);
+      return current?.active && current.generation !== binding.generation;
+    });
+    if (superseded) return new Error(`Discord thread discovery for ${superseded.binding.channelId} needs the successor binding`);
   });
-  if (superseded) return new Error(`Discord thread discovery for ${superseded.binding.channelId} needs the successor binding`);
 }
 
 module.exports = { discoverFencedThreads, needsFencedThreadDiscovery, scanStartupThreads };

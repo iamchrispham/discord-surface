@@ -1865,8 +1865,8 @@ class DiscordGateway {
         if (!recorded?.concurrentReady) failure ||= { ready: false, state: 'gap' };
       }
     }
-    const discoveryBindings = this.state.listBindings().filter(binding => !selectedChannels || selectedChannels.has(binding.channelId));
-    const discoveryError = await discoverFencedThreads(this, discoveryBindings, lifecycleEpoch, signal, deadline, waitForRecoveryOperation);
+    const discovery = discoverFencedThreads(this, selectedChannels, lifecycleEpoch, signal, deadline, waitForRecoveryOperation);
+    const discoveryError = discovery && await discovery;
     for (const enrollment of this.state.listThreadEnrollments()) {
       if (!enrollment.active || (selectedChannels && !selectedChannels.has(enrollment.parentChannelId) && !selectedChannels.has(enrollment.threadId))) continue;
       const recovered = await recoverThread(this, enrollment, signal, lifecycleEpoch, waitForRecoveryOperation, false, deadline);
