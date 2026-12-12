@@ -949,10 +949,12 @@ At startup and on a binding wake, the Gateway checks submitted Claude messages t
 have no native acknowledgment. An offer goes to a verified listener for the same binding and
 generation. At startup, a listener without a saved no-write retry gets an offer only when the
 recorded original recipient is a different listener. With neither record, the message waits
-for an ordinary wake. On that wake, the listener can suppress a repeat if it remembers
-notifying that message at the same generation. Issue
-[#681](https://github.com/iamchrispham/discord-surface/issues/681) tracks the remaining cases
-where the original recipient is unknown.
+for an ordinary wake. With a saved no-write retry for the attached listener, startup continues
+the retry on its saved schedule even if the original recipient is unknown. This avoids
+stranding a known-unsent offer until an unrelated wake. Without a restart, the timer makes
+the same offer. If the same listener received the original and has since forgotten it,
+the session sees a second notification and its second acknowledgment reports a duplicate.
+Issue [#681](https://github.com/iamchrispham/discord-surface/issues/681) tracks that repeat.
 
 A confirmed delivery closes the offer for its recipient. An uncertain offer closes it for
 the listener verified before the POST and any listener verified immediately afterward.
@@ -965,18 +967,24 @@ nothing count toward the limit of ten for a message and listener. At that limit,
 result leaves the message in submitted custody without a timer. Startup and ordinary wakes
 can still make one offer when the listener, binding and transport are ready.
 
-When a pass cannot verify the retry's listener or the binding or transport is unready, it
-keeps the pending timer or starts the next delay at that block. A timer that expires while
-the retry is still blocked rearms without recording an offer, even at the limit. At the
-maximum delay, each blocked entry gets one automatic check per minute.
+An otherwise ready wake keeps a pending timer, so that entry waits for the remaining delay,
+up to 60 seconds. If the pass at expiry is blocked, the next delay can add another 60 seconds.
+The Gateway also starts the next delay when a pass exits before answering an entry, including
+when it cannot verify the listener, transport or binding is unready, or a read or attempt
+write fails. These blocked turns do not count as offers, even at the limit. Once the delay
+reaches 60 seconds, a persistent write refusal logs one error per blocked message per turn
+and retries each message once per minute. An attempt already saved without an outcome
+remains uncertain. An ordinary wake interrupted before re-offer stays requested.
 
 On restart the Gateway restores saved no-write retries before checking listeners, including
 retries for messages whose original recipient is unknown. It restores the count and any
 remaining delay from saved outcomes below the limit. An unreadable outcome time makes the
 retry due immediately. At the limit the startup pass can offer once without waiting.
-Acknowledgment, departure from submitted custody, a changed binding, or a confirmed or
-uncertain delivery to the listener ends its retry. Stop clears pending timers and waits for
-outstanding work.
+Verifying a replacement ends the old listener's retry. The Gateway records the replacement
+so later wakes and restarts cannot revive the old timer. The replacement can receive its
+own offer and retry. Acknowledgment, departure from submitted custody, a changed binding,
+or a confirmed or uncertain delivery to the listener also ends its retry. Stop clears
+pending timers and waits for outstanding work.
 
 An empty Discord history response is accepted as coverage only when the bot's effective channel
 permissions include View Channel and Read Message History. A denied or unknown permission state

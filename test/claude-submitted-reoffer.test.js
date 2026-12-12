@@ -515,7 +515,7 @@ test('round 4: startup at the retry limit offers once to the same verified liste
   assert.equal(f.attempts(), 12);
 });
 
-test('round 4: a due retry stays with its recorded listener when a different listener answers', { timeout: 10000 }, async t => {
+test('a verified replacement retires the old timed retry and receives one offer on its wake', { timeout: 10000 }, async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
   const timers = t.mock.method(globalThis, 'setTimeout');
   const f = await refusedReofferFixture(t, 1, undefined, { omitOriginalIdentity: true });
@@ -525,92 +525,294 @@ test('round 4: a due retry stays with its recorded listener when a different lis
   await f.wake.wait();
   assert.deepEqual(other, [], 'a saved retry does not let an unproven listener receive the message');
   assert.equal(f.attempts(), 2);
-  const [rearmed] = laterReofferTimers(timers);
-  assert.equal(rearmed?.arguments[1], 2000, 'the original retry remains pending');
-
   await f.trigger();
   await f.trigger();
-  t.mock.timers.tick(2000);
+  const checks = f.probes();
+  t.mock.timers.tick(600_000);
   await f.wake.wait();
   assert.deepEqual(other, ['102'], 'the ordinary wake offers to the replacement once');
   assert.equal(f.attempts(), 3);
+  assert.equal(f.probes(), checks, 'the old entry schedules no further checks');
+  assert.deepEqual(laterReofferTimers(timers), [], 'the old retry never rearms');
 });
 
-test('round 4: a no-write entry keeps its timer, active pass or quiescent cap through restart and stop',
-  { timeout: 10000 }, async t => {
-    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
-    const timers = t.mock.method(globalThis, 'setTimeout');
-    const cleared = t.mock.method(globalThis, 'clearTimeout');
-    let canVerify = true;
-    let pausedProbe;
-    const f = await refusedReofferFixture(t, Infinity, async () => {
-      if (pausedProbe) {
-        pausedProbe.entered.resolve();
-        await pausedProbe.release.promise;
-      }
-      return canVerify;
+function retryWalk(t, ids = ['102']) {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const controllers = [];
+  t.after(() => Promise.all(controllers.map(wake => wake.stop())));
+  const f = listenerWakeFixture(t);
+  const timers = new Map();
+  let now = Date.now();
+  t.mock.method(globalThis, 'setTimeout', (callback, delay) => {
+    const handle = { unref() {} };
+    timers.set(handle, { callback, at: now + delay });
+    return handle;
+  });
+  t.mock.method(globalThis, 'clearTimeout', handle => timers.delete(handle));
+  for (const id of ids) {
+    f.enqueue(id);
+    assert.equal(f.state.claimDispatch(id).claimed, true);
+    f.state.markSubmitted(id, null, null, FIRST_INSTANCE);
+  }
+  const posts = [];
+  const checks = [];
+  const errors = [];
+  const gates = {
+    ready: true, listener: SECOND_INSTANCE, probe: async () => {},
+    reconcile: async () => {}, outcome: 'not_submitted'
+  };
+  const gateway = {
+    state: f.state,
+    providers: { claude: { async dispatch(message) {
+      posts.push([message.id, gates.listener]);
+      return { status: gates.outcome, listenerInstanceId: gates.listener };
+    } } },
+    async recoverTransport() { return { ready: true }; },
+    reconcilePending: () => gates.reconcile()
+  };
+  function createWake() {
+    const controller = createBindingWakeController({
+      getGateway: () => gateway,
+      isReady: () => gates.ready,
+      isTransportReady: () => gates.ready,
+      async probeClaudeChannel() {
+        checks.push(now);
+        await gates.probe();
+        return { listenerInstanceId: gates.listener };
+      },
+      logger: error => errors.push(error)
     });
-    const failedOffers = () => f.reofferOutcomes().filter(row => row.outcome === 'not_submitted').length;
-    const lastRetry = () => laterReofferTimers(timers).at(-1);
-    const pending = call => !cleared.mock.calls.some(clear => clear.arguments[0] === call.result);
-    const tick = async (controller, ms) => {
-      t.mock.timers.tick(ms);
-      await controller.wait();
-    };
-    const assertTimer = (delay, offers, phase) => {
-      assert.equal(lastRetry()?.arguments[1], delay, phase);
-      assert.equal(failedOffers(), offers, phase);
-    };
+    controllers.push(controller);
+    return controller;
+  }
+  let controller = createWake();
+  async function request() {
+    controller.request();
+    await controller.wait();
+  }
+  async function start() {
+    controller.start();
+    await controller.wait();
+  }
+  function advance(ms) {
+    now += ms;
+    t.mock.timers.tick(ms);
+    for (const [handle, timer] of timers) {
+      if (timer.at <= now && timers.delete(handle)) timer.callback();
+    }
+  }
+  async function tick(ms) {
+    advance(ms);
+    await controller.wait();
+  }
+  function assertState(phase, expectedDelays, expectedOffers) {
+    assert.deepEqual([...timers.values()].map(timer => timer.at - now).sort((a, b) => a - b),
+      [...expectedDelays].sort((a, b) => a - b), `${phase}: live retry timers`);
+    for (const [id, count] of Object.entries(expectedOffers)) {
+      assert.equal(f.state.listReceiptsOfKind('claude-reoffer-outcome').filter(row =>
+        row.discord_id === id && JSON.parse(row.detail).outcome === 'not_submitted').length, count,
+      `${phase}: counted offers for ${id}`);
+    }
+  }
+  return {
+    ...f, gates, posts, checks, errors, assertState, request, start, advance, tick,
+    wait: () => controller.wait(), stop: () => controller.stop(),
+    async restart() {
+      await controller.stop();
+      controller = createWake();
+      await start();
+    }
+  };
+}
 
-    const initialTimer = timers.mock.calls.findLast(call => call.arguments[1] === 1000);
-    assert.ok(initialTimer && pending(initialTimer), 'the first known-unsent offer leaves a timer');
-    assert.equal(failedOffers(), 1, 'initial failure recorded');
-    canVerify = false;
-    pausedProbe = { entered: Promise.withResolvers(), release: Promise.withResolvers() };
-    t.mock.timers.tick(1000);
-    await pausedProbe.entered.promise;
-    assert.equal(failedOffers(), 1, 'due entry is in the active identity pass');
-    pausedProbe.release.resolve();
-    await f.wake.wait();
-    pausedProbe = null;
-    assertTimer(2000, 1, 'blocked timed turn has a timer');
-    canVerify = true;
+test('a no-write entry keeps exactly one live timer, an active pass or a quiescent cap',
+  { timeout: 10000 }, async t => {
+    const f = retryWalk(t);
+    await f.request();
+    f.assertState('initial no-write', [1000], { 102: 1 });
+
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    f.gates.listener = null;
+    f.gates.probe = () => { entered.resolve(); return release.promise; };
+    f.advance(1000);
+    await entered.promise;
+    try {
+      f.assertState('active check at expiry', [], { 102: 1 });
+    } finally {
+      release.resolve();
+    }
+    await f.wait();
+    f.assertState('first blocked turn', [2000], { 102: 1 });
+
+    f.gates.listener = SECOND_INSTANCE;
     const delays = [...REOFFER_DELAYS.slice(1), 60_000];
     for (const [index, wait] of delays.entries()) {
-      await tick(f.wake, wait);
-      if (index + 1 < delays.length) assertTimer(delays[index + 1], index + 2, 'another no-write leaves a timer');
+      await f.tick(wait);
+      f.assertState(`no-write ${index + 2}`, delays.slice(index + 1, index + 2), { 102: index + 2 });
     }
-    assert.equal(failedOffers(), 10, 'only actual no-write offers reach the cap');
-    const cappedTimer = lastRetry();
-    await tick(f.wake, 60_000);
-    assert.equal(lastRetry(), cappedTimer, 'the quiescent cap has no pending timer');
-    assert.equal(failedOffers(), 10);
+    await f.tick(60_000);
+    f.assertState('quiescent cap', [], { 102: 10 });
 
-    canVerify = false;
-    await f.trigger();
-    assertTimer(60_000, 10, 'blocked ordinary wake at the cap has a timer');
-    assert.notEqual(lastRetry(), cappedTimer);
-    const wakeTimer = lastRetry().result;
-    await f.wake.stop();
-    assert.ok(cleared.mock.calls.some(call => call.arguments[0] === wakeTimer));
-    const restarted = f.createWake();
-    restarted.start();
-    await restarted.wait();
-    assertTimer(60_000, 10, 'blocked startup reconstructs the capped entry');
-    const startupTimer = lastRetry().result;
-    assert.notEqual(startupTimer, wakeTimer);
-    await tick(restarted, 60_000);
-    assertTimer(60_000, 10, 'still blocked after restart has one more timer');
-    const rearmed = lastRetry().result;
-    assert.notEqual(rearmed, startupTimer);
-    await restarted.stop();
-    assert.ok(cleared.mock.calls.some(call => call.arguments[0] === rearmed));
-    const probes = f.probes();
-    await tick(restarted, 600_000);
-    assert.equal(f.probes(), probes, 'no blocked timer fired after stop');
+    f.gates.listener = null;
+    await f.request();
+    f.assertState('blocked wake at cap', [60_000], { 102: 10 });
+    await f.restart();
+    f.assertState('blocked startup at cap', [60_000], { 102: 10 });
+    await f.tick(60_000);
+    f.assertState('repeated block at cap', [60_000], { 102: 10 });
+    await f.stop();
+    f.assertState('stop', [], { 102: 10 });
+    const checks = f.checks.length;
+    await f.tick(600_000);
+    assert.equal(f.checks.length, checks, 'no timer fires after stop');
     assert.equal(f.state.getMessage('102').state, 'submitted');
-    assert.equal(failedOffers(), 10);
   });
+
+test('a refused startup attempt write leaves a saved retry timer', { timeout: 10000 }, async t => {
+  const f = retryWalk(t);
+  await f.request();
+  f.assertState('saved failure', [1000], { 102: 1 });
+  await f.stop();
+  f.advance(1000);
+  f.state.db.exec(`
+    CREATE TEMP TABLE reoffer_test_refusal (enabled INTEGER NOT NULL);
+    INSERT INTO reoffer_test_refusal VALUES (1);
+    CREATE TEMP TRIGGER refuse_reoffer_test_attempt BEFORE INSERT ON main.receipts
+    WHEN NEW.kind = 'claude-reoffer-attempt' AND (SELECT enabled FROM reoffer_test_refusal) = 1
+    BEGIN SELECT RAISE(FAIL, 'temporary attempt write refusal'); END;
+  `);
+  await f.restart();
+  assert.equal(f.errors.length, 1);
+  assert.match(f.errors[0].message, /temporary attempt write refusal/);
+  assert.equal(f.posts.length, 1);
+  f.assertState('refused attempt write', [2000], { 102: 1 });
+
+  f.state.db.exec('UPDATE reoffer_test_refusal SET enabled = 0');
+  f.gates.outcome = 'submitted';
+  await f.tick(1999);
+  assert.equal(f.posts.length, 1);
+  await f.tick(1);
+  assert.deepEqual(f.posts, [['102', SECOND_INSTANCE], ['102', SECOND_INSTANCE]]);
+  f.assertState('confirmed offer', [], { 102: 1 });
+});
+
+test('a read failure before the binding loop rearms every due entry', { timeout: 10000 }, async t => {
+  const f = retryWalk(t, ['102', '103']);
+  await f.request();
+  f.assertState('saved failures', [1000, 1000], { 102: 1, 103: 1 });
+  const listBindings = t.mock.method(f.state, 'listBindings', () => { throw new Error('temporary binding read failure'); });
+  await f.tick(1000);
+  listBindings.mock.restore();
+  assert.ok(f.errors.length > 0);
+  for (const error of f.errors) assert.match(error.message, /temporary binding read failure/);
+  f.assertState('read failed before binding loop', [2000, 2000], { 102: 1, 103: 1 });
+
+  f.gates.outcome = 'submitted';
+  await f.tick(2000);
+  assert.deepEqual(f.posts.map(([id]) => id), ['102', '103', '102', '103']);
+  f.assertState('both confirmed', [], { 102: 1, 103: 1 });
+});
+
+test('a saved attempt with a refused outcome write stays fenced through restart', { timeout: 10000 }, async t => {
+  const f = retryWalk(t);
+  await f.request();
+  f.assertState('saved no-write', [1000], { 102: 1 });
+  const receipt = f.state.receipt.bind(f.state);
+  const write = t.mock.method(f.state, 'receipt', (id, kind, detail) => {
+    if (kind === 'claude-reoffer-outcome') throw new Error('temporary outcome write refusal');
+    return receipt(id, kind, detail);
+  });
+  f.gates.outcome = 'submitted';
+  await f.tick(1000);
+  write.mock.restore();
+  assert.equal(f.errors.length, 1);
+  assert.match(f.errors[0].message, /temporary outcome write refusal/);
+  assert.equal(f.state.listReceiptsOfKind('claude-reoffer-attempt').length, 2);
+  f.assertState('recorded attempt with no outcome', [], { 102: 1 });
+  await f.restart();
+  await f.request();
+  await f.tick(600_000);
+  assert.equal(f.posts.length, 2, 'an uncertain attempt stays closed after restart');
+  f.assertState('closed recipient', [], { 102: 1 });
+});
+
+test('a refused entry with a due sibling keeps custody of both retries', { timeout: 10000 }, async t => {
+  const f = retryWalk(t, ['102', '103']);
+  await f.request();
+  f.assertState('saved failures', [1000, 1000], { 102: 1, 103: 1 });
+  const receipt = f.state.receipt.bind(f.state);
+  const write = t.mock.method(f.state, 'receipt', (id, kind, detail) => {
+    if (id === '102' && kind === 'claude-reoffer-attempt') throw new Error('temporary first-entry write failure');
+    return receipt(id, kind, detail);
+  });
+  f.gates.outcome = 'submitted';
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  f.gates.reconcile = () => { entered.resolve(); return release.promise; };
+  const wake = f.request();
+  await entered.promise;
+  f.advance(1000);
+  release.resolve();
+  await wake;
+  write.mock.restore();
+  assert.equal(f.errors.length, 1);
+  assert.match(f.errors[0].message, /temporary first-entry write failure/);
+  assert.deepEqual(f.posts.map(([id]) => id), ['102', '103', '103']);
+  f.assertState('first entry blocked, sibling delivered', [2000], { 102: 1, 103: 1 });
+  await f.tick(2000);
+  assert.deepEqual(f.posts.map(([id]) => id), ['102', '103', '103', '102']);
+  f.assertState('both confirmed', [], { 102: 1, 103: 1 });
+});
+
+for (const interruption of ['transport drop', 'reconciliation error']) {
+  test(`a capped wake interrupted before re-offer survives ${interruption}`, { timeout: 10000 }, async t => {
+    const f = retryWalk(t);
+    await f.request();
+    for (const wait of REOFFER_DELAYS) await f.tick(wait);
+    f.assertState('quiescent cap', [], { 102: 10 });
+    const probes = f.checks.length;
+    f.gates.reconcile = async () => {
+      if (interruption === 'reconciliation error') throw new Error('temporary reconciliation error');
+      f.gates.ready = false;
+    };
+    await f.request();
+    assert.equal(f.checks.length, probes, 'the interrupted wake cannot probe');
+    f.assertState('interrupted wake at cap', [60_000], { 102: 10 });
+    f.gates.reconcile = async () => {};
+    f.gates.ready = true;
+    f.gates.outcome = 'submitted';
+    await f.start();
+    assert.equal(f.checks.length, probes + 1, 'resume runs the retained wake');
+    assert.equal(f.posts.length, 10, 'the pending timer defers the ready wake');
+    f.assertState('ready wake respects pending timer', [60_000], { 102: 10 });
+    await f.tick(60_000);
+    assert.equal(f.posts.length, 11);
+    f.assertState('confirmed offer after retained wake', [], { 102: 10 });
+  });
+}
+
+test('a verified replacement retires even a pending old retry across restart', { timeout: 10000 }, async t => {
+  const f = retryWalk(t);
+  await f.request();
+  f.assertState('old listener no-write', [1000], { 102: 1 });
+  f.gates.listener = THIRD_INSTANCE;
+  f.gates.outcome = 'submitted';
+  await f.request();
+  assert.deepEqual(f.posts, [['102', SECOND_INSTANCE], ['102', THIRD_INSTANCE]]);
+  f.assertState('replacement retires the old timer', [], { 102: 1 });
+  const probes = f.checks.length;
+  await f.tick(600_000);
+  assert.equal(f.checks.length, probes);
+  f.gates.listener = null;
+  await f.restart();
+  f.assertState('restart with no identity answer cannot resurrect old retry', [], { 102: 1 });
+  const startupProbes = f.checks.length;
+  f.gates.listener = THIRD_INSTANCE;
+  await f.tick(600_000);
+  assert.equal(f.checks.length, startupProbes, 'idle restart adds no checks for the replaced listener');
+  assert.deepEqual(f.posts, [['102', SECOND_INSTANCE], ['102', THIRD_INSTANCE]]);
+});
 
 test('stopping the wake controller cancels the next refusal timer', { timeout: 10000 }, async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -749,6 +951,65 @@ test('Gateway startup skips an original accepted without a listener identity', {
   assert.deepEqual(f.reofferOutcomes(), []);
 });
 
+async function evictFirstNotification(f) {
+  for (let n = 103; n <= 166; n += 1) {
+    const id = String(n);
+    f.enqueue(id);
+    assert.equal(f.state.claimDispatch(id).claimed, true);
+    assert.equal((await f.gateway.providers.claude.dispatch(f.state.getMessage(id))).status, 'submitted');
+    f.state.markSubmitted(id);
+    f.state.transition(id, 'submitted', 'replied', 'fixture-listener-memory');
+  }
+}
+
+for (const restart of [false, true]) {
+  test(`a saved no-write repeats an evicted identity-less delivery ${restart ? 'with' : 'without'} a restart`,
+    { timeout: 10000 }, async t => {
+      t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+      const received = [];
+      let first = true;
+      let refuse = false;
+      const f = listenerWakeFixture(t, {
+        async post(...args) {
+          if (refuse) throw Object.assign(new Error('connect refused before writing'), { wrote: false });
+          const result = await postUnixJson(...args);
+          if (first) {
+            delete result.listenerInstanceId;
+            first = false;
+          }
+          return result;
+        }
+      });
+      await f.replaceListener(async event => received.push(event.params.meta.messageId));
+      f.enqueue('102');
+      await f.gateway.reconcilePending();
+      assert.equal(f.state.submittedListenerInstanceId(f.state.getMessage('102')), undefined);
+      const { listenerInstanceId } = await f.listenerIdentity();
+      await evictFirstNotification(f);
+      refuse = true;
+      await f.trigger();
+      assert.deepEqual(f.reofferOutcomes().map(row => row.outcome), ['not_submitted']);
+      refuse = false;
+
+      let controller = f.wake;
+      if (restart) await controller.stop();
+      t.mock.timers.tick(750);
+      if (restart) {
+        controller = f.createWake();
+        controller.start();
+        await controller.wait();
+      }
+      t.mock.timers.tick(249);
+      await controller.wait();
+      assert.equal(received.filter(id => id === '102').length, 1);
+      t.mock.timers.tick(1);
+      await controller.wait();
+      assert.equal((await f.listenerIdentity()).listenerInstanceId, listenerInstanceId);
+      assert.equal(received.filter(id => id === '102').length, 2);
+      assert.deepEqual(f.reofferOutcomes().map(row => row.outcome), ['not_submitted', 'submitted']);
+    });
+}
+
 test('Gateway startup does not repeat a recorded handover after listener memory evicts it', { timeout: 10000 }, async t => {
   const f = listenerWakeFixture(t);
   const received = [];
@@ -758,14 +1019,7 @@ test('Gateway startup does not repeat a recorded handover after listener memory 
   assert.deepEqual(received, ['102']);
   assert.equal(f.state.getMessage('102').state, 'submitted');
 
-  for (let n = 103; n <= 166; n += 1) {
-    const id = String(n);
-    f.enqueue(id);
-    assert.equal(f.state.claimDispatch(id).claimed, true);
-    assert.equal((await f.gateway.providers.claude.dispatch(f.state.getMessage(id))).status, 'submitted');
-    f.state.markSubmitted(id);
-    f.state.transition(id, 'submitted', 'replied', 'fixture-listener-memory');
-  }
+  await evictFirstNotification(f);
   assert.equal(received.length, 65);
 
   await f.startGateway();

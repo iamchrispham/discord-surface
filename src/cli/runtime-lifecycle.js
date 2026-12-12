@@ -12,21 +12,65 @@ function createRuntimeLifecycle({ openState, pathsFor, SurfaceState, resolveCour
     logger = error => process.stderr.write(`discord-surface: ordinary binding recovery failed: ${error.message}\n`) } = {}) {
     let wakePromise = null;
     let wakeRequested = false;
+    let wakePaused = false;
     let startupReofferPending = true;
     let retryTargets = new Set();
     let stopped = false;
     const stopping = () => stopped || isStopping?.();
     const transportReady = () => Boolean(isTransportReady?.());
-    const hasWork = () => retryTargets.size > 0 || (transportReady() && (wakeRequested || startupReofferPending));
+    const wakePending = () => !wakePaused && (wakeRequested || startupReofferPending);
+    const hasWork = () => retryTargets.size > 0 || (transportReady() && wakePending());
     const reoffer = createClaudeSubmittedReoffer({
       probeClaudeChannel,
       requestRetry(retry) {
         retryTargets.add(retry);
-        start();
+        drain();
       },
       logger: error => logger(new Error(`Claude re-offer failed: ${error.message}`, { cause: error }))
     });
-    const start = () => {
+    async function runOrdinaryWake(gateway) {
+      wakeRequested = false;
+      let joinedRecovery = false;
+      let reachedReoffer = false;
+      let handedOver = gateway.providers?.claude ? new Map() : null;
+      const deliveryOptions = handedOver ? {
+        onClaudeHandover: (messageId, listenerInstanceId) => handedOver?.set(messageId, listenerInstanceId)
+      } : undefined;
+      try {
+        const joining = Boolean(gateway.recoveryPromise);
+        const recovery = await gateway.recoverTransport('ordinary-bind', undefined, undefined, undefined, {
+          recoveryPolicy: RECOVERY_POLICIES.UNRESOLVED
+        });
+        joinedRecovery = joining;
+        if (joinedRecovery) return;
+        if (recovery?.error) {
+          gateway.handOffFailedRecovery('ordinary-bind', gateway.lifecycleEpoch, null, RECOVERY_POLICIES.UNRESOLVED);
+        }
+        if (stopping() || !transportReady()) return;
+        if (isReady?.() && recovery?.ready) {
+          await gateway.reconcilePending(undefined, deliveryOptions);
+        } else if (isReady?.() || ['gap', 'unavailable'].includes(recovery?.state)) {
+          await gateway.reconcilePending(undefined, { ...deliveryOptions, allowPaused: true, readyOnly: true });
+        }
+        if (stopping() || !transportReady()) return;
+        reachedReoffer = true;
+        startupReofferPending = false;
+        await reoffer.run({ gateway, isStopping: stopping, isTransportReady: transportReady, handedOver }).catch(logger);
+      } catch (error) {
+        // A failed reconciliation must not spin while the transport still reports ready.
+        wakePaused = !wakeRequested;
+        logger(error);
+      } finally {
+        handedOver = null;
+        if (!reachedReoffer && !stopping()) {
+          wakeRequested = true;
+          if (!joinedRecovery || !transportReady()) {
+            await reoffer.run({ gateway, isStopping: stopping, isTransportReady: () => false }).catch(logger);
+          }
+        }
+      }
+    }
+    const drain = () => {
       const gateway = getGateway?.();
       if (!hasWork() || stopping() || !gateway || wakePromise) return;
       wakePromise = (async () => {
@@ -34,7 +78,7 @@ function createRuntimeLifecycle({ openState, pathsFor, SurfaceState, resolveCour
           const currentGateway = getGateway?.();
           if (!currentGateway) return;
           const ready = transportReady();
-          if (retryTargets.size && (!ready || (!wakeRequested && !startupReofferPending))) {
+          if (retryTargets.size && (!ready || !wakePending())) {
             const due = retryTargets;
             retryTargets = new Set();
             await reoffer.run({
@@ -48,42 +92,16 @@ function createRuntimeLifecycle({ openState, pathsFor, SurfaceState, resolveCour
             await reoffer.run({ gateway: currentGateway, isStopping: stopping, isTransportReady: transportReady, startup: true }).catch(logger);
             continue;
           }
-          wakeRequested = false;
-          const joinedRecovery = Boolean(currentGateway.recoveryPromise);
-          const recovery = await currentGateway.recoverTransport('ordinary-bind', undefined, undefined, undefined, {
-            recoveryPolicy: RECOVERY_POLICIES.UNRESOLVED
-          });
-          if (joinedRecovery) {
-            wakeRequested = true;
-            continue;
-          }
-          if (recovery?.error) {
-            currentGateway.handOffFailedRecovery('ordinary-bind', currentGateway.lifecycleEpoch, null, RECOVERY_POLICIES.UNRESOLVED);
-          }
-          let handedOver = currentGateway.providers?.claude ? new Map() : null;
-          const deliveryOptions = handedOver ? {
-            onClaudeHandover: (messageId, listenerInstanceId) => handedOver?.set(messageId, listenerInstanceId)
-          } : undefined;
-          try {
-            if (!stopping() && transportReady()) {
-              if (isReady?.() && recovery?.ready) {
-                await currentGateway.reconcilePending(undefined, deliveryOptions);
-              } else if (isReady?.() || ['gap', 'unavailable'].includes(recovery?.state)) {
-                await currentGateway.reconcilePending(undefined, { ...deliveryOptions, allowPaused: true, readyOnly: true });
-              }
-              if (!stopping() && transportReady()) {
-                startupReofferPending = false;
-                await reoffer.run({ gateway: currentGateway, isStopping: stopping, isTransportReady: transportReady, handedOver }).catch(logger);
-              }
-            }
-          } finally {
-            handedOver = null;
-          }
+          await runOrdinaryWake(currentGateway);
         }
       })().catch(logger).finally(() => {
         wakePromise = null;
-        if (hasWork()) start();
+        if (hasWork()) drain();
       });
+    };
+    const start = () => {
+      wakePaused = false;
+      drain();
     };
     const request = () => {
       wakeRequested = true;
