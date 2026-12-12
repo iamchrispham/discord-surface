@@ -1149,6 +1149,8 @@ class SurfaceState {
 
   recordTransportReceiptOutcome(messageId, outcome, detail = {}, transport = null) { return transportReceiptHandlers.recordTransportReceiptOutcome.apply(this, arguments); }
 
+  pruneExpiredTransportReceiptWaits() { return transportReceiptHandlers.pruneExpiredTransportReceiptWaits.call(this); }
+
   beginNotSubmittedNotice(messageId, detail) { return transportReceiptHandlers.beginNotSubmittedNotice.apply(this, arguments); }
 
   recordNotSubmittedNoticeOutcome(messageId, outcome, detail = {}) { return transportReceiptHandlers.recordNotSubmittedNoticeOutcome.apply(this, arguments); }

@@ -35,7 +35,7 @@ function createOutboundDeliveryHandlers({ bindingIdentityMatches, classifyRecove
     this.markThreadBoundary(stored.deliveryChannelId, failedDeliveryLookupState(enrollment, detail),
       detail, null, null, binding, undefined, undefined, enrollment);
   },
-    async threadDeliveryMessage(message, { receiptRetry = false } = {}) {
+    async threadDeliveryMessage(message, { receiptRetry = false, beforeLookup, receiptEpoch } = {}) {
     const stored = this.state.getMessage(message.id);
     if (!stored) return message;
     const deliveryChannelId = stored.deliveryChannelId || stored.channelId;
@@ -49,7 +49,10 @@ function createOutboundDeliveryHandlers({ bindingIdentityMatches, classifyRecove
     try {
       const fetchOptions = receiptRetry ? { force: true } : undefined;
       channel = !receiptRetry && message.channel?.id === deliveryChannelId ? message.channel :
-        await recoveryFetch(() => this.client.channels.fetch(deliveryChannelId, fetchOptions));
+        await recoveryFetch(() => {
+          beforeLookup?.();
+          return this.client.channels.fetch(deliveryChannelId, fetchOptions);
+        });
       if (!enrolledThread && (channel?.id !== deliveryChannelId || !storedChannelMatches(channel, stored))) {
         throw new Error('Discord receipt channel does not match the stored message destination');
       }
@@ -58,7 +61,9 @@ function createOutboundDeliveryHandlers({ bindingIdentityMatches, classifyRecove
     }
     catch (error) {
       const deliveryError = caughtError(error);
-      if (!receiptRetry) this.markThreadDeliveryUnavailable(stored, error);
+      if (!receiptRetry && (receiptEpoch === undefined || this.isCurrentLifecycle(receiptEpoch))) {
+        this.markThreadDeliveryUnavailable(stored, error);
+      }
       deliveryError.outcome = 'not_sent';
       throw deliveryError;
     }

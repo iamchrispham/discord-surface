@@ -79,9 +79,11 @@ export function discordRateLimit(error: unknown, read: CaughtRead = caughtReader
   // A pre-send failure can wrap a non-Error value that already carries the SDK error.
   const cause = caughtReader(read('cause'));
   for (const fields of [read, cause, caughtReader(cause('cause'))]) {
+    const code = fields('code');
+    if (code === DISCORD_UNKNOWN_CHANNEL || code === 50001 || code === 50013) return null;
     const sdkError = [fields('name'), fields('message')].some(value =>
       typeof value === 'string' && /^RateLimitError(?:\[|$)/.test(value));
-    if (!sdkError && fields('status') !== 429 && fields('code') !== 429 && fields('outcome') !== 'rate_limited') continue;
+    if (!sdkError && fields('status') !== 429 && code !== 429 && fields('outcome') !== 'rate_limited') continue;
     limited = true;
     const delays = [fields('retryAfterMs'), ...(sdkError ? [fields('retryAfter'), fields('timeToReset')] : [])]
       .filter((value): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0);

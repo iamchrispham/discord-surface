@@ -1,6 +1,6 @@
 const { REACTION } = require('../acknowledgment');
 const { READINESS, TRANSPORT_RECEIPT_OUTCOMES } = require('../state');
-const { cancelResponseBody, readRetryAfter, sendDiscordMessage } = require('./http-transport');
+const { cancelResponseBody, discordResponseError, extendRetryAfter, sendDiscordMessage } = require('./http-transport');
 const { caughtError, caughtReader, caughtText, discordRateLimit } = require('./recovery-fetch');
 
 const preRequestFailures = new WeakMap();
@@ -29,7 +29,7 @@ function lookupFailureReason(read, rateLimit) {
   return null;
 }
 
-function recordPreRequestFailure(receipt, error, { readingTarget, receiptRetry = false }) {
+function recordPreRequestFailure(receipt, error, { readingTarget, receiptRetry = false, requestStarted = true }) {
   const read = caughtReader(error);
   const rateLimit = discordRateLimit(error, read);
   const lookupFailure = readingTarget
@@ -38,7 +38,7 @@ function recordPreRequestFailure(receipt, error, { readingTarget, receiptRetry =
   const closedReason = receiptRetry && read('receiptClosedReason') === RECEIPT_CLOSED_REASON.THREAD_ARCHIVED
     ? RECEIPT_CLOSED_REASON.THREAD_ARCHIVED
     : null;
-  preRequestFailures.set(receipt, { lookupFailure, closedReason, rateLimit });
+  preRequestFailures.set(receipt, { lookupFailure, closedReason, rateLimit, requestStarted });
   return caughtError(error, read);
 }
 
@@ -60,6 +60,7 @@ function transportReceiptText(message, attempt) {
 async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRecoveryOperation) {
   preRequestFailures.delete(receipt);
   const receiptRetry = receipt.retry === true;
+  const receiptEpoch = gateway.lifecycleEpoch;
   const controller = new AbortController();
   gateway.receiptControllers.add(controller);
   // A stop or deadline can land after the lookup or under the target read, and no request may start after it.
@@ -67,12 +68,18 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
     if (controller.signal.aborted) throw Object.assign(new Error('Discord receipt stopped before request'), { outcome: 'not_sent' });
   };
   // Set immediately before the first call that can change Discord: a failure before it sent nothing.
-  let requested = false;
+  let writeStarted = false;
+  let requestStarted = false;
   let readingTarget = false;
+  let rateLimitError;
+  const beforeLookup = () => {
+    notStopped();
+    requestStarted = true;
+  };
   const beforeRequest = () => {
     notStopped();
     if (receiptRetry) assertReceiptThreadOpen(message.channel);
-    requested = true;
+    writeStarted = true;
   };
   try {
     let sendPromise;
@@ -80,9 +87,10 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
     if (receiptRetry || (stored?.deliveryChannelId && stored.deliveryChannelId !== stored.channelId)) {
       readingTarget = true;
       message = await waitForRecoveryOperation(
-        () => gateway.threadDeliveryMessage(message, { receiptRetry }),
+        () => gateway.threadDeliveryMessage(message, { receiptRetry, beforeLookup, receiptEpoch }),
         controller.signal,
-        Date.now() + gateway.recoveryTimeoutMs
+        Date.now() + gateway.recoveryTimeoutMs,
+        () => controller.abort()
       );
       readingTarget = false;
       gateway.state.assertMessageCurrent(message.id, 'transport-receipt-send');
@@ -105,14 +113,12 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
           signal: controller.signal
         }).then(async response => {
           if (!response?.ok) {
-            const retryAfter = response?.status === 429 ? await readRetryAfter(response) : null;
-            await cancelResponseBody(response);
-            const error = new Error('Discord acknowledgment request rejected');
-            error.status = response?.status;
-            if (retryAfter) {
-              error.retryAfter = retryAfter.raw;
-              error.retryAfterMs = retryAfter.milliseconds;
+            const error = discordResponseError(response, 'Discord acknowledgment request rejected');
+            if (error.status === 429) {
+              rateLimitError = error;
+              await extendRetryAfter(response, error);
             }
+            await cancelResponseBody(response);
             throw error;
           }
           await cancelResponseBody(response);
@@ -120,7 +126,7 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
         });
       } else {
         beforeRequest();
-        sendPromise = sendDiscordMessage({
+        return await sendDiscordMessage({
           token: gateway.discordToken, channelId: message.channelId || message.channel.id,
           content: receipt.content, nonce: receipt.nonce, signal: controller.signal,
           timeoutMs: gateway.recoveryTimeoutMs, allowedMentions: { parse: [], replied_user: false },
@@ -137,6 +143,7 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
       const reactToFetchedMessage = async () => {
         const targetMessageId = receipt.targetMessageId || message.id;
         readingTarget = true;
+        beforeLookup();
         const source = await message.channel.messages.fetch(targetMessageId);
         readingTarget = false;
         gateway.state.assertMessageCurrent(message.id, 'native-ack-reaction');
@@ -162,8 +169,8 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
       () => controller.abort()
     );
   } catch (error) {
-    if (requested) throw error;
-    const failure = recordPreRequestFailure(receipt, error, { readingTarget, receiptRetry });
+    if (writeStarted) throw rateLimitError ?? error;
+    const failure = recordPreRequestFailure(receipt, error, { readingTarget, receiptRetry, requestStarted });
     if (!failure.outcome) failure.outcome = 'not_sent';
     throw failure;
   } finally {
@@ -188,10 +195,10 @@ function createTransportReceiptDelivery({ state, sendTransportReceipt, trackRece
     const authorized = state.authorizeTransportReceipt(message.id, started.binding);
     if (!authorized) return state.recordTransportReceiptOutcome(message.id, 'stale', { reason: 'authorization changed before receipt send' });
     if (stopping()) return state.recordTransportReceiptOutcome(message.id, 'not_sent', {
-      reason: 'Gateway stopped before receipt send', retryable: Boolean(sendTransportReceipt)
+      reason: 'Gateway stopped before receipt send', requestSkipped: true, retryable: Boolean(sendTransportReceipt)
     });
     if (authorized.rateLimitedUntil) return state.recordTransportReceiptOutcome(message.id, 'not_sent', {
-      lookupFailure: RECEIPT_LOOKUP_FAILURE.RATE_LIMITED, retryable: Boolean(sendTransportReceipt)
+      lookupFailure: RECEIPT_LOOKUP_FAILURE.RATE_LIMITED, requestSkipped: true, retryable: Boolean(sendTransportReceipt)
     });
     const payload = {
       ...authorized.attempt,
@@ -236,6 +243,7 @@ function createTransportReceiptDelivery({ state, sendTransportReceipt, trackRece
         error: caughtText(error, read).slice(0, 200),
         ...(beforeRequest?.lookupFailure ? { lookupFailure: beforeRequest.lookupFailure } : {}),
         ...(beforeRequest?.closedReason ? { reason: beforeRequest.closedReason } : {}),
+        ...(beforeRequest?.requestStarted === false ? { requestSkipped: true } : {}),
         ...(rateLimit ? { rateLimitedUntil: Math.min(Number.MAX_SAFE_INTEGER,
           Date.now() + (rateLimit.retryAfterMs ?? BARE_RATE_LIMIT_WAIT_MS)) } : {}),
         ...(mayRetry ? { retryable: true } : {})

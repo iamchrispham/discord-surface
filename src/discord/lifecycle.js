@@ -30,6 +30,7 @@ function createGatewayLifecycleHandlers({
     this.started = false;
     this.createInteractionRecoveryBarrier();
     const startPromise = (async () => {
+      this.state.pruneExpiredTransportReceiptWaits();
       const token = readSecret(secretFile);
       this.discordToken = token;
       await this.client.login(token);
