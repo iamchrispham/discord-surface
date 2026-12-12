@@ -13,6 +13,7 @@ const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
 const { InMemoryTransport } = require('@modelcontextprotocol/sdk/inMemory.js');
 const { createDefaultMcp } = require('../src/claude-channel');
 const { withFifoSwap } = require('./direct-post-fixture');
+const { withResizedFileSwap, repeatResizedInWorker } = require('./helpers/resized-file-swap.cjs');
 
 const MiB = 1024 * 1024;
 
@@ -156,6 +157,69 @@ test('a repeated reply call whose file became a FIFO checks it without waiting f
   assert.equal((await reply(client, id, 'One file.', [file])).content[0].text, 'Recorded.');
   const repeated = await withFifoSwap(file, 'statSync', () => reply(client, id, 'One file.', [file]));
   assert.equal(repeated.content[0].text, 'Already recorded.');
+});
+
+// Records a file reply, then repeats it while the file grows to grownSize after its check, keeping its first bytes.
+async function repeatWithGrownFile(t, id, makeFile, grownSize) {
+  const f = fixture(t, 'claude');
+  submitted(f, id);
+  const client = await connect(t, f);
+  const file = makeFile(f.dir);
+  const checked = fs.statSync(file).size;
+  assert.equal((await reply(client, id, 'One file.', [file])).content[0].text, 'Recorded.');
+  const preparation = f.state.nativeReplyFilePreparation(id);
+  const swap = withResizedFileSwap(file, grownSize);
+  try {
+    await assert.rejects(reply(client, id, 'One file.', [file]), /identity conflicts/);
+  } finally {
+    swap.restore();
+  }
+  assert.notEqual(swap.fd, null, 'the repeated call never opened the file');
+  assert.ok(swap.bytesRead <= checked, `the repeated call read ${swap.bytesRead} bytes of a file checked at ${checked}`);
+  assert.deepEqual(f.state.nativeReplyFilePreparation(id), preparation);
+  return { client, file };
+}
+
+test('a repeated reply call whose file grew after its check reads no more than the checked size and still conflicts', async t => {
+  const id = '621011';
+  const { client, file } = await repeatWithGrownFile(t, id, dir => writeFiles(dir, ['answer.md'])[0], 21 * MiB);
+  fs.unlinkSync(file);
+  assert.equal((await reply(client, id, 'One file.', [file])).content[0].text, 'Already recorded.');
+});
+
+function limitFile(dir) {
+  const [file] = writeFiles(dir, ['limit.bin']);
+  fs.truncateSync(file, 20 * MiB);
+  return file;
+}
+
+test('a repeated reply call whose file at exactly the 20 MiB limit grew after its check reads no more than the limit and still conflicts', async t => {
+  await repeatWithGrownFile(t, '621012', limitFile, 21 * MiB);
+});
+
+test('a repeated reply call whose file at the 20 MiB limit grew by one byte after its check reads no more than the limit and still conflicts', async t => {
+  await repeatWithGrownFile(t, '621013', limitFile, 20 * MiB + 1);
+});
+
+// Covers worker start, the writer process and the read, which itself takes tens of milliseconds.
+const SHRUNK_REPEAT_BOUND_MS = 15000;
+
+test('a repeated reply call whose file shrank after its check stops at the end of the file and still conflicts', async t => {
+  const f = fixture(t, 'claude');
+  const id = '621014';
+  submitted(f, id);
+  const client = await connect(t, f);
+  const [file] = writeFiles(f.dir, ['answer.md']);
+  assert.equal((await reply(client, id, 'One file.', [file])).content[0].text, 'Recorded.');
+  const preparation = f.state.nativeReplyFilePreparation(id);
+  const shrunk = fs.statSync(file).size / 2;
+  const repeat = await repeatResizedInWorker(SHRUNK_REPEAT_BOUND_MS, {
+    dbPath: path.join(f.dir, 'surface.sqlite'), nativeId: f.nativeId, messageId: id, text: 'One file.', file, size: shrunk
+  });
+  assert.ok(repeat.opened, 'the repeated call never opened the file');
+  assert.match(String(repeat.error), /identity conflicts/);
+  assert.ok(repeat.bytesRead <= shrunk, `the repeated call read ${repeat.bytesRead} bytes of a file shrunk to ${shrunk}`);
+  assert.deepEqual(f.state.nativeReplyFilePreparation(id), preparation);
 });
 
 test('a reply call with files after a sent text-only reply is refused instead of dropping the files', async t => {
