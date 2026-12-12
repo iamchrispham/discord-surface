@@ -44,7 +44,7 @@ function previewWithProvider(t, { model, output = '', stderr = '', code = 1, chu
     `  for (let i = 0; i < ${chunks}; i++) {`,
     "    if (!process.stdout.write(chunk)) await once(process.stdout, 'drain');",
     '  }',
-    `  process.stdout.end(${JSON.stringify(output)});`,
+    `  process.stdout.end(Buffer.from(${JSON.stringify(Buffer.from(output).toString('base64'))}, 'base64'));`,
     `  process.stderr.write(${JSON.stringify(stderr)});`,
     `  process.exitCode = ${code};`,
     `  if (${code} === 0) {`,
@@ -117,6 +117,49 @@ test('liaison quotes refused default model names from the provider', t => {
   const result = previewWithProvider(t, { output: `${other}\n${defaultRefusal(model)}` });
   assert.equal(result.reason, 'model-unavailable');
   assert.equal(result.error, `Your account cannot use the command's default model ${JSON.stringify(model)}. Set ${SETTING} to a model your account can use.`);
+});
+
+for (const configured of [false, true]) {
+  test(`liaison escapes hidden characters in a refused ${configured ? 'configured' : 'default'} model`, t => {
+    const name = 'display\u202e\u2066\u009b\u200b\u2028\u2029\u{e0001}name';
+    const result = previewWithProvider(t, { model: configured ? name : undefined, output: defaultRefusal(name) });
+    assert.equal(result.reason, 'model-unavailable');
+    assert.equal(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(result.error), false);
+    for (const escape of ['\\u202e', '\\u2066', '\\u009b', '\\u200b', '\\u2028', '\\u2029', '\\udb40\\udc01']) {
+      assert.ok(result.error.includes(escape), `expected guidance to show ${escape}`);
+    }
+    const flag = result.args.indexOf('--model');
+    if (configured) assert.equal(result.args[flag + 1], name);
+    else assert.equal(flag, -1);
+  });
+}
+
+test('liaison preserves a refused model name with a non-ASCII letter', t => {
+  const name = 'caf\u00e9';
+  const result = previewWithProvider(t, { output: defaultRefusal(name) });
+  assert.equal(result.reason, 'model-unavailable');
+  assert.ok(result.error.includes(JSON.stringify(name)));
+});
+
+function malformedUtf8Refusal() {
+  const [before, after] = defaultRefusal('caf\u00e9').trimEnd().split('\u00e9');
+  return Buffer.concat([Buffer.from(before), Buffer.from([0xc3]), Buffer.from(after)]);
+}
+
+for (const ending of ['newline', 'EOF']) {
+  test(`liaison ignores a refusal with malformed UTF-8 before ${ending}`, t => {
+    const line = malformedUtf8Refusal();
+    const output = ending === 'EOF' ? line : Buffer.concat([line, Buffer.from('\n')]);
+    assert.deepEqual(outcome(previewWithProvider(t, { output })), UNRELATED_FAILURE);
+  });
+}
+
+test('liaison reads a valid refusal after a line with malformed UTF-8', t => {
+  const name = 'genuine\ufffd';
+  const output = Buffer.concat([malformedUtf8Refusal(), Buffer.from(`\n${defaultRefusal(name)}`)]);
+  const result = previewWithProvider(t, { output });
+  assert.equal(result.reason, 'model-unavailable');
+  assert.ok(result.error.includes(JSON.stringify(name)));
 });
 
 test('liaison keeps oversized and malformed default refusal names generic', t => {

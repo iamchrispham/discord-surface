@@ -1,6 +1,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { isUtf8 } = require('node:buffer');
 const { spawn } = require('node:child_process');
 const { finished } = require('node:stream');
 
@@ -121,9 +122,10 @@ function sparkSpawnFailure(reason, error) {
   return result;
 }
 
-function refusedModelName(line, model) {
+function refusedModelName(lineBytes, model) {
+  if (!isUtf8(lineBytes)) return null;
   let event;
-  try { event = JSON.parse(line); } catch { return null; }
+  try { event = JSON.parse(lineBytes.toString('utf8')); } catch { return null; }
   if (event?.type !== 'turn.failed') return null;
   const message = event.error?.message;
   const prefix = "The '";
@@ -156,7 +158,7 @@ function observeModelRefusal(stdout, model) {
     truncated ||= copied < chunk.length;
     for (let i = firstNewByte; i < length; i += 1) {
       if (prefix[i] !== 0x0a) continue;
-      refusedModel = refusedModelName(prefix.toString('utf8', lineStart, i), model);
+      refusedModel = refusedModelName(prefix.subarray(lineStart, i), model);
       lineStart = i + 1;
       if (refusedModel !== null) {
         settle();
@@ -169,7 +171,7 @@ function observeModelRefusal(stdout, model) {
     cleanup();
     if (error) refusedModel = null;
     else if (refusedModel === null && !truncated && lineStart < length) {
-      refusedModel = refusedModelName(prefix.toString('utf8', lineStart, length), model);
+      refusedModel = refusedModelName(prefix.subarray(lineStart, length), model);
     }
     settle();
   });
@@ -182,6 +184,11 @@ function observeModelRefusal(stdout, model) {
       stdout.destroy();
     }
   };
+}
+
+function formatRefusedModel(name) {
+  return JSON.stringify(name).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, character =>
+    character.split('').map(unit => `\\u${unit.charCodeAt(0).toString(16).padStart(4, '0')}`).join(''));
 }
 
 async function runBoundedSpark({
@@ -241,7 +248,7 @@ async function runBoundedSpark({
         return {
           ok: false,
           reason: MODEL_UNAVAILABLE,
-          guidance: `Your account cannot use ${label} ${JSON.stringify(refusedModel)}. Set ${MODEL_SETTING} to a model your account can use.`
+          guidance: `Your account cannot use ${label} ${formatRefusedModel(refusedModel)}. Set ${MODEL_SETTING} to a model your account can use.`
         };
       }
     }
