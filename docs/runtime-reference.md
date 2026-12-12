@@ -1750,6 +1750,10 @@ can be confirmed, the recorded answer stays on file and the click stops waiting 
 If a thread is deleted while its answer is being delivered or delivery is uncertain, the click ends
 without confirmed delivery. The session may still have taken the answer. The parent-channel notice
 says delivery could not be confirmed. See [issue #696](https://github.com/iamchrispham/discord-surface/issues/696).
+When deletion ends an answer that cannot be read, the Gateway uses its message ID to find the
+click and records the outcome using the same delivery evidence. If the click's own record cannot
+be read, the log names the click whose hand-off could not be recorded. If the click can be read
+but has no queued hand-off, the log names that missing record instead.
 A click stays pending until both its hand-off and its button edit have an outcome. Recovery can
 also settle pending clicks whose answer reached its outcome under an older release. A click in a
 thread with a history gap, or one that

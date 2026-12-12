@@ -1021,65 +1021,161 @@ test('an unreadable choice logs the click once at the hand-off', { timeout: 3000
   }
 });
 
-test('deletion logs each unreadable decision answer once and leaves its click owed', { timeout: 30000 }, async t => {
+async function holdAnswerForDeletion(t, id) {
   const f = fixture(t);
-  const ids = ['broken-native-custody', 'broken-answer-origin'];
-  const presentations = [];
-  for (const id of ids) presentations.push(await present(f, { requestId: id, target: `run:${id}`, threadId: THREAD }));
-  f.state.markThreadBoundary(THREAD, 'pending');
-  const g = gateway(f);
-  for (const [index, id] of ids.entries()) await heldClick(f, g, presentations[index], id);
-  f.state.db.prepare("UPDATE receipts SET detail=json_set(detail, '$.generation', 2) WHERE kind=? AND json_extract(detail, '$.interactionId')=?")
-    .run(DECISION_RECEIPT_KINDS.NATIVE_RETURN, ids[0]);
-  f.state.db.prepare("UPDATE receipts SET detail='[]' WHERE kind=? AND discord_id=?").run(INTERACTION_ORIGIN, ids[1]);
-
-  const stderr = t.mock.method(process.stderr, 'write', () => true);
-  try {
-    f.state.retireDeletedThread(THREAD);
-    f.state.retireDeletedThread(THREAD);
-    const lines = stderr.mock.calls.map(call => String(call.arguments[0])).filter(line => ids.some(id => line.includes(id)));
-    assert.deepEqual(lines.sort(), ids.map(id =>
-      `discord-surface: could not read decision answer message "${id}". Its click was left owed.\n`).sort());
-    for (const id of ids) {
-      assert.equal(f.state.db.prepare('SELECT state FROM messages WHERE discord_id=?').get(id).state, 'reply_failed');
-      assert.equal(f.state.getDecisionClick(id).nativeReturn.outcome, null);
-    }
-    assert.deepEqual(f.state.listDecisionPendingWork().map(click => click.interactionId), ids);
-  } finally {
-    stderr.mock.restore();
-  }
-});
-
-test('a readable choice without a queued hand-off logs that evidence once', { timeout: 30000 }, async t => {
-  const f = fixture(t);
-  const id = 'no-queued-hand-off';
   const presentation = await present(f, { threadId: THREAD });
   f.state.markThreadBoundary(THREAD, 'pending');
   await heldClick(f, gateway(f), presentation, id);
+  return f;
+}
 
-  // Keep the stored native receipt readable but put it before the click in replay order.
-  const select = f.state.db.prepare("SELECT id, kind, detail FROM receipts WHERE kind=? AND json_extract(detail, '$.interactionId')=?");
-  const native = select.get(DECISION_RECEIPT_KINDS.NATIVE_RETURN, id);
-  const choice = select.get(DECISION_RECEIPT_KINDS.CLICK, id);
-  const replace = f.state.db.prepare('UPDATE receipts SET kind=?, detail=? WHERE id=?');
-  f.state.transaction(() => {
-    replace.run(native.kind, native.detail, choice.id);
-    replace.run(choice.kind, choice.detail, native.id);
-  });
-  assert.equal(f.state.getDecisionClick(id).nativeReturn, null);
+function damageAnswerAttachments(state, id) {
+  state.db.prepare("UPDATE messages SET attachments='{}' WHERE discord_id=?").run(id);
+}
 
+function retireWithDiagnostics(t, state) {
   const stderr = t.mock.method(process.stderr, 'write', () => true);
   try {
-    f.state.markThreadBoundary(THREAD, 'ready');
-    assert.equal(f.state.claimDispatch(id).claimed, true);
-    assert.equal(f.state.markSubmitted(id).state, 'submitted');
-    f.state.markSubmitted(id);
-    const lines = stderr.mock.calls.map(call => String(call.arguments[0])).filter(line => line.includes(id));
-    assert.deepEqual(lines, [`discord-surface: decision click "${id}" has no queued answer hand-off. The click was left owed.\n`]);
+    state.retireDeletedThread(THREAD);
+    const first = stderr.mock.calls.map(call => String(call.arguments[0]));
+    state.retireDeletedThread(THREAD);
+    const repeated = stderr.mock.calls.slice(first.length).map(call => String(call.arguments[0]));
+    return { first, repeated };
   } finally {
     stderr.mock.restore();
   }
+}
+
+for (const [damage, previousState, acknowledgmentGeneration, expected] of [
+  ['missing origin', 'accepted', null, 'rejected'],
+  ['wrong origin source', 'accepted', null, 'rejected'],
+  ['mismatched native custody', 'accepted', null, 'rejected'],
+  ['invalid origin shape', 'accepted', null, 'rejected'],
+  ['damaged attachments', 'dispatching', null, 'rejected'],
+  ['damaged attachments', 'dispatching', 2, 'rejected'],
+  ['damaged attachments', 'dispatching', 1, 'submitted'],
+  ['damaged attachments', 'submitted', null, 'submitted']
+]) {
+  test(`deletion settles ${damage} from ${previousState}, ack ${acknowledgmentGeneration}: ${expected}`, { timeout: 30000 }, async t => {
+    const id = 'damaged-answer';
+    const { state } = await holdAnswerForDeletion(t, id);
+    if (previousState === 'dispatching') {
+      state.markThreadBoundary(THREAD, 'ready');
+      assert.equal(state.claimDispatch(id).claimed, true);
+    } else if (previousState === 'submitted') {
+      state.db.prepare("UPDATE messages SET state='submitted' WHERE discord_id=?").run(id);
+    }
+    if (acknowledgmentGeneration !== null) {
+      state.receipt(id, NATIVE_ACK_RECEIPT, { ...ownerIdentity(id), generation: acknowledgmentGeneration, source: 'native-ack' });
+    }
+    if (damage === 'missing origin') {
+      state.db.prepare('DELETE FROM receipts WHERE kind=? AND discord_id=?').run(INTERACTION_ORIGIN, id);
+      damageAnswerAttachments(state, id);
+    } else if (damage === 'wrong origin source') {
+      state.db.prepare("UPDATE receipts SET detail=json_set(detail, '$.source', 'wrong') WHERE kind=? AND discord_id=?")
+        .run(INTERACTION_ORIGIN, id);
+      assert.equal(state.getMessage(id).decisionResult, undefined);
+    } else if (damage === 'mismatched native custody') {
+      state.db.prepare("UPDATE receipts SET detail=json_set(detail, '$.generation', 2) WHERE kind=? AND json_extract(detail, '$.interactionId')=?")
+        .run(DECISION_RECEIPT_KINDS.NATIVE_RETURN, id);
+    } else if (damage === 'invalid origin shape') {
+      state.db.prepare("UPDATE receipts SET detail='[]' WHERE kind=? AND discord_id=?").run(INTERACTION_ORIGIN, id);
+    } else {
+      damageAnswerAttachments(state, id);
+    }
+    if (damage !== 'wrong origin source') assert.throws(() => state.getMessage(id));
+    assert.equal(state.getDecisionClick(id).nativeReturn.outcome, null);
+    const { first, repeated } = retireWithDiagnostics(t, state);
+    assert.equal(state.db.prepare('SELECT state FROM messages WHERE discord_id=?').get(id).state, 'reply_failed');
+    assert.equal(state.getDecisionClick(id).nativeReturn.outcome, expected);
+    assert.deepEqual(state.listDecisionPendingWork(), []);
+    assert.deepEqual([first, repeated], [[], []]);
+  });
+}
+
+test('deletion is quiet when a damaged answer already has a settled click', { timeout: 30000 }, async t => {
+  const id = 'settled-before-deletion';
+  const { state } = await holdAnswerForDeletion(t, id);
+  state.markThreadBoundary(THREAD, 'ready');
+  assert.equal(state.claimDispatch(id).claimed, true);
+  assert.equal(state.markSubmitted(id).state, 'submitted');
+  assert.equal(state.getDecisionClick(id).nativeReturn.outcome, 'submitted');
+  damageAnswerAttachments(state, id);
+
+  const { first, repeated } = retireWithDiagnostics(t, state);
+  assert.equal(state.db.prepare('SELECT state FROM messages WHERE discord_id=?').get(id).state, 'reply_failed');
+  assert.equal(state.getDecisionClick(id).nativeReturn.outcome, 'submitted');
+  assert.deepEqual(state.listDecisionPendingWork(), []);
+  assert.deepEqual([first, repeated], [[], []]);
 });
+
+test('deletion ignores a damaged ordinary message with a malformed decision native return', { timeout: 30000 }, t => {
+  const { state } = fixture(t);
+  const id = '200';
+  assert.equal(state.acceptDiscordMessage({ id, guildId: 'guild', channelId: THREAD, authorId: OPERATOR_ID,
+    isBot: false, content: 'ordinary message' }).accepted, true);
+  state.receipt(id, INTERACTION_ORIGIN, []);
+  state.receipt(null, DECISION_RECEIPT_KINDS.NATIVE_RETURN, { interactionId: id, journal: 'unrelated' });
+  damageAnswerAttachments(state, id);
+
+  const { first, repeated } = retireWithDiagnostics(t, state);
+  assert.equal(state.db.prepare('SELECT state FROM messages WHERE discord_id=?').get(id).state, 'reply_failed');
+  assert.equal(state.getDecisionClick(id), null);
+  assert.equal(state.listReceipts().some(row => row.kind === DECISION_RECEIPT_KINDS.NATIVE_OUTCOME), false);
+  assert.deepEqual([first, repeated], [[], []]);
+});
+
+test('deletion names an unreadable click once when its answer is also damaged', { timeout: 30000 }, async t => {
+  const id = 'unreadable-click-on-deletion';
+  const { state } = await holdAnswerForDeletion(t, id);
+  damageAnswerAttachments(state, id);
+  state.db.prepare("UPDATE receipts SET detail=json_set(detail, '$.outcome', 'corrupt') WHERE kind=?")
+    .run(DECISION_RECEIPT_KINDS.PROJECTION_OUTCOME);
+
+  const { first, repeated } = retireWithDiagnostics(t, state);
+  assert.equal(state.db.prepare('SELECT state FROM messages WHERE discord_id=?').get(id).state, 'reply_failed');
+  assert.deepEqual(first, [`discord-surface: could not read decision click "${id}" while recording its answer hand-off\n`]);
+  assert.deepEqual(repeated, []);
+});
+
+for (const transition of ['submission', 'deletion']) {
+  test(`a readable choice without a queued hand-off logs that evidence once on ${transition}`, { timeout: 30000 }, async t => {
+    const id = 'no-queued-hand-off';
+    const { state } = await holdAnswerForDeletion(t, id);
+
+    // Keep the stored native receipt readable but put it before the click in replay order.
+    const select = state.db.prepare("SELECT id, kind, detail FROM receipts WHERE kind=? AND json_extract(detail, '$.interactionId')=?");
+    const native = select.get(DECISION_RECEIPT_KINDS.NATIVE_RETURN, id);
+    const choice = select.get(DECISION_RECEIPT_KINDS.CLICK, id);
+    const replace = state.db.prepare('UPDATE receipts SET kind=?, detail=? WHERE id=?');
+    state.transaction(() => {
+      replace.run(native.kind, native.detail, choice.id);
+      replace.run(choice.kind, choice.detail, native.id);
+    });
+    assert.equal(state.getDecisionClick(id).nativeReturn, null);
+
+    const expected = [`discord-surface: decision click "${id}" has no queued answer hand-off.\n`];
+    if (transition === 'deletion') {
+      damageAnswerAttachments(state, id);
+      const { first, repeated } = retireWithDiagnostics(t, state);
+      assert.equal(state.db.prepare('SELECT state FROM messages WHERE discord_id=?').get(id).state, 'reply_failed');
+      assert.deepEqual(first, expected);
+      assert.deepEqual(repeated, []);
+      return;
+    }
+    const stderr = t.mock.method(process.stderr, 'write', () => true);
+    try {
+      state.markThreadBoundary(THREAD, 'ready');
+      assert.equal(state.claimDispatch(id).claimed, true);
+      assert.equal(state.markSubmitted(id).state, 'submitted');
+      state.markSubmitted(id);
+      const lines = stderr.mock.calls.map(call => String(call.arguments[0])).filter(line => line.includes(id));
+      assert.deepEqual(lines, expected);
+    } finally {
+      stderr.mock.restore();
+    }
+  });
+}
 
 test('a process exit during reply posting leaves delivery unknown but settles the click', { timeout: 30000 }, async t => {
   const f = fixture(t);

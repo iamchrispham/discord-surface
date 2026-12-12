@@ -490,7 +490,10 @@ export function createDecisionHandlers(): DecisionHandlers {
       });
     },
 
-    recordAnswerHandOff(state, interactionId, delivered, { click, reportUnreadable = true } = {}) {
+    recordAnswerHandOff(state, interactionId, delivered, { click, reportUnreadable = true, requireClickReceipt = false } = {}) {
+      if (requireClickReceipt && !state.db.prepare(`SELECT 1 FROM receipts WHERE kind=? AND
+        CASE WHEN json_valid(detail) THEN json_extract(detail, '$.interactionId') END=? LIMIT 1`)
+        .all(DECISION_RECEIPT_KINDS.CLICK, interactionId).length) return;
       let current: DecisionClick | null;
       try {
         current = click ?? clickFor(state, interactionId);
@@ -504,7 +507,7 @@ export function createDecisionHandlers(): DecisionHandlers {
       }
       if (!current.nativeReturn) {
         if (reportUnreadable) {
-          process.stderr.write(`discord-surface: decision click ${JSON.stringify(interactionId)} has no queued answer hand-off. The click was left owed.\n`);
+          process.stderr.write(`discord-surface: decision click ${JSON.stringify(interactionId)} has no queued answer hand-off.\n`);
         }
         return;
       }
