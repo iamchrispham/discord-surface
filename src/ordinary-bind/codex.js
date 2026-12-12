@@ -181,7 +181,8 @@ async function ordinaryBind(args, dependencies = {}) {
     else if (decision === ORDINARY_BINDING_DECISIONS.REBIND) {
       try {
         binding = state.rebindOrdinary(request, request.identity, nativeProofEvidence, adoptionCutoff, {
-          beforeMutation: assertGatewayCompatible
+          beforeMutation: assertGatewayCompatible,
+          enrollmentProof: { parentChannelId: request.channelId, enrollments: [] }
         });
       } catch (error) {
         const raced = state.getBinding(request.channelId);

@@ -36,7 +36,7 @@ async function settle(gateway) {
   await gateway.consumer.waitForReceipts();
 }
 
-function failEnrollment(f) {
+function pauseEnrollment(f, failure) {
   const fetch = f.client.channels.fetch;
   const entered = Promise.withResolvers();
   const finish = Promise.withResolvers();
@@ -45,11 +45,15 @@ function failEnrollment(f) {
       f.client.channels.fetch = fetch;
       entered.resolve();
       await finish.promise;
-      throw new Error('first enrollment fetch failed');
+      if (failure) throw failure;
     }
     return fetch(id);
   };
   return { entered: entered.promise, finish: finish.resolve };
+}
+
+function failEnrollment(f) {
+  return pauseEnrollment(f, new Error('first enrollment fetch failed'));
 }
 
 function assertTakenIn(f, ids, all, nativeId = SUCCESSOR) {
@@ -238,7 +242,7 @@ for (const skew of [-2000, 2000]) {
 
 test('a stale attempt offers its successor message without a further Gateway event', OPTIONS, async t => {
   const f = setup(t);
-  const first = failEnrollment(f);
+  const first = pauseEnrollment(f);
   const [old, afterFence, current] = [11, 25, 31].map(f.message);
   f.histories.set(f.child.id, [old]);
   f.gateway.boundMessage(old);
@@ -251,6 +255,7 @@ test('a stale attempt offers its successor message without a further Gateway eve
   await settle(f.gateway);
   await settle(f.gateway);
   assertTakenIn(f, [afterFence.id, current.id], [old.id, afterFence.id, current.id]);
+  assert.ok(f.logs.some(line => line.includes('Thread parent binding changed during enrollment')));
 });
 
 test('stop names each retired retry and in-flight message after same-session rebind', OPTIONS, async t => {
