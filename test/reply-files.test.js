@@ -212,7 +212,7 @@ test('a repeated reply call whose file shrank after its check stops at the end o
   const [file] = writeFiles(f.dir, ['answer.md']);
   assert.equal((await reply(client, id, 'One file.', [file])).content[0].text, 'Recorded.');
   const preparation = f.state.nativeReplyFilePreparation(id);
-  const shrunk = fs.statSync(file).size / 2;
+  const shrunk = Math.floor(fs.statSync(file).size / 2);
   const repeat = await repeatResizedInWorker(SHRUNK_REPEAT_BOUND_MS, {
     dbPath: path.join(f.dir, 'surface.sqlite'), nativeId: f.nativeId, messageId: id, text: 'One file.', file, size: shrunk
   });
