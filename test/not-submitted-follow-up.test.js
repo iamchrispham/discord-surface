@@ -219,6 +219,72 @@ async function standsDown(t, h) {
   await advanceMinutes(t, 10);
 }
 
+for (const phase of ['running', 'starting', 'stopping']) {
+  test(`one-off retry reply while the Gateway is ${phase}`, async t => {
+    const first = Promise.withResolvers();
+    const h = harness(t, { run: async attempt => attempt === 1 ? first.promise : submitted() });
+    const { gateway, state } = h;
+    const source = h.live('200');
+    const posts = restNotices(t);
+    const retryReplies = () => posts.filter(post => post.message_reference?.message_id === source.id);
+    gateway.client.rest = {};
+    gateway.client.login = async () => {};
+    gateway.providers.codex.observe = async () => ({ stopped: true });
+    const restoreRoutes = async () => {
+      for (const binding of state.listBindings()) state.markIntakeBoundary(binding.channelId, READINESS.READY);
+      return { ready: true, state: READINESS.READY };
+    };
+    gateway.recoverInbound = restoreRoutes;
+    const secret = path.join(h.dir, 'discord.env');
+    fs.writeFileSync(secret, 'DISCORD_TOKEN=fixture-token\n', { mode: 0o600 });
+
+    if (phase === 'starting') {
+      gateway.registerApplicationCommand = async () => {
+        gateway.boundDisconnect({}, 1006);
+        await restoreRoutes();
+        state.acceptDiscordMessage({ id: source.id, channelId: source.channelId, guildId: source.guildId,
+          authorId: source.author.id, isBot: false, content: source.content }, { ready: true });
+        await gateway.consumer.processAccepted(source, null, { awaitDispatchOutcome: true });
+      };
+    } else {
+      gateway.registerApplicationCommand = async () => {};
+      await gateway.start(secret);
+      gateway.boundMessage(source);
+    }
+    const start = phase === 'starting' ? gateway.start(secret) : null;
+    let stop;
+    try {
+      await until(() => h.calls.length === 1, 'native dispatch to reach the provider');
+      if (phase !== 'starting') gateway.boundDisconnect({}, 1006);
+      assert.equal(gateway.transportReady, false);
+      if (phase === 'starting') assert.equal(gateway.starting, true);
+      if (phase === 'stopping') stop = gateway.stop();
+    } finally {
+      first.resolve(noAnswer());
+    }
+    await start;
+    await stop;
+    await gateway.consumer.waitForNativeWork();
+    await Promise.all([...gateway.inFlight]);
+    const attempts = () => h.noticeRows(state, NOT_SUBMITTED_NOTICE_RECEIPTS.ATTEMPT).length;
+    if (phase === 'stopping') {
+      assert.deepEqual([retryReplies().length, attempts()], [0, 0]);
+      return;
+    }
+
+    assert.deepEqual(retryReplies().map(post => post.content), [RETRY_NOTICE]);
+    assert.equal(attempts(), 1);
+    t.mock.timers.tick(1_000);
+    await gateway.boundShardReady(0);
+    await gateway.reconnectPromise;
+    await gateway.consumer.waitForNativeWork();
+    await Promise.all([...gateway.inFlight]);
+    assert.equal(state.getMessage(source.id).state, MESSAGE_STATES.SUBMITTED);
+    assert.equal(h.calls.length, 2);
+    assert.deepEqual([retryReplies().length, attempts()], [1, 1]);
+  });
+}
+
 test('a no-answer delivery to a real app server posts one notice and is delivered by the timer alone', async t => {
   const h = harness(t, { realCodex: true });
   fs.writeFileSync(path.join(h.home, 'fake-codex-mode'), 'hang-before-init');

@@ -430,8 +430,6 @@ class DiscordGateway {
       deliver: message => this.consumer.processAccepted(message, null, { continueUntilFinal: true, awaitExisting: false, awaitDispatchOutcome: true }),
       stopping: () => this.stopping,
       canSendNotice: () => this.canSendDeliveryNotice(),
-      canSendImmediateNotice: () => this.canSendDeliveryNotice() ||
-        (!this.stopping && this.starting && !this.started && this.startupReadyConnection === this.connectionEpoch),
       logger: line => this.logger(line),
       track: work => {
         this.inFlight.add(work);

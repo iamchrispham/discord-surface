@@ -1061,7 +1061,9 @@ change. A Claude delivery whose endpoint is not listening marks an ordinary bind
 instead, and the message waits for the listener to attach again, as described under
 [Ordinary Claude session binding](#ordinary-claude-session-binding). For a Codex delivery, the
 first such attempt gets one reply on the message, with mentions disabled and recorded in the store
-so that a restart never posts it twice. When the app server failed to start, exited or reached its
+so that a restart never posts it twice. The Gateway attempts this reply even when the shard is
+disconnected because it uses Discord's REST API. Recovery never reissues this reply, and the
+Gateway skips it during shutdown. When the app server failed to start, exited or reached its
 limit before replying, the reply reads `A delivery attempt for this message got no answer:
 <error>. The Gateway will retry it on its own.`, and the recovery hand-off tries the message again under the key `not-submitted
 <message ID>`. Each retry that again gets no answer queues the next one. The retries end when an
@@ -1074,7 +1076,10 @@ A refusal ends the message `dispatch_failed` and gets its own reply, `This messa
 delivered: <error>. It will not be tried again. Send it again to retry.`, even after a reply that
 announced a retry. The session's later messages are then delivered, in a running Gateway and in a
 recovery pass. The failure reply, uncertain delivery notice, and deleted-thread parent notice each
-get up to five tries with the same text and nonce. The first try is immediate. The next tries wait
+get up to five tries with the same text and nonce. These stored notices wait until the Gateway
+has started and the shard is connected. If startup fails, pending notices wait for the next start
+([#692](https://github.com/iamchrispham/discord-surface/issues/692)).
+The first try is immediate once the Gateway is ready. The next tries wait
 at least one minute, ten minutes, one hour, and 24 hours. The gap starts when the preceding try is
 reserved, so a route lookup can make two posts up to 30 seconds closer together. The Gateway
 stores the deadline. Recovery at start, reconnect, binding readiness, or live thread activity can

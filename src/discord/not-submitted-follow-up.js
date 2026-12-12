@@ -52,7 +52,7 @@ function notSubmittedRow(state, messageId, outcome) {
   }
 }
 
-function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, stopping, canSendNotice, canSendImmediateNotice, track, logger = () => {} }) {
+function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, stopping, canSendNotice, track, logger = () => {} }) {
   // One entry per message with a timed retry queued. A refusal on any path marks it, so the retry stands down, and a
   // later attempt with no answer starts a fresh entry. Memory only, as the queued retry is.
   const queuedRetries = new Map();
@@ -90,8 +90,7 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
 
   function sendNotice(message, outcome, { failed = false, uncertain = false, decision = null, parentOnly = false } = {}) {
     const durable = failed || uncertain;
-    const available = durable ? schedule.available : canSendImmediateNotice;
-    if (!available()) return;
+    if (durable && !schedule.available()) return;
     const retrying = outcome.noAnswer === true;
     let attempt = { retrying };
     if (failed) attempt = { failed, ...(parentOnly ? { parentOnly } : {}) };
@@ -122,7 +121,7 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
     const run = async () => {
       let fallback = false;
       try {
-        if (!available()) return;
+        if (durable && !schedule.available()) return;
         const started = state.beginNotSubmittedNotice(message.id, durable ? { ...attempt, expectedDestination: destination } : attempt);
         if (started.reason === 'notice-destination-changed') schedule.arm(Date.now());
         if (started.dueAt && !started.started) schedule.arm(started.dueAt);
