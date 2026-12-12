@@ -1075,11 +1075,14 @@ delivered: <error>. It will not be tried again. Send it again to retry.`, even a
 announced a retry. The session's later messages are then delivered, in a running Gateway and in a
 recovery pass. The failure reply, uncertain delivery notice, and deleted-thread parent notice each
 get up to five tries with the same text and nonce. The first try is immediate. The next tries wait
-at least one minute, ten minutes, one hour, and 24 hours after the preceding try starts. The Gateway
+at least one minute, ten minutes, one hour, and 24 hours. The gap starts when the preceding try is
+reserved, so a route lookup can make two posts up to 30 seconds closer together. The Gateway
 stores the deadline. Recovery at start, reconnect, binding readiness, or live thread activity can
 send a due notice. While connected and idle, one timer wakes at the earliest deadline. An early
 wake spends nothing. The timer pauses on disconnect and stops with the Gateway. Start and reconnect
 read the deadlines again. A notice written by an older release without a deadline is due immediately.
+If Discord reports `Unknown Channel` when the Gateway looks up the original parent, the Gateway
+ends that notice and records the reason as a `stale` outcome.
 
 If Discord rate-limits a notice, the Gateway waits at least as long as Discord requested before
 posting to that destination again, or to any destination if Discord reports a global rate limit.
