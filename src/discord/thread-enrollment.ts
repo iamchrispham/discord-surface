@@ -64,23 +64,29 @@ export function discordIdAt(milliseconds: number): string {
   return ((BigInt(Math.trunc(milliseconds)) - DISCORD_EPOCH_MS) << 22n).toString();
 }
 
-export function autoEnrollmentBindingCutoff(transition: { createdAt: string; intakeCutoff: string | null } | null): string {
-  if (!transition) return '0';
-  const at = Date.parse(transition.createdAt);
-  // Snowflakes in the transition millisecond cannot establish which side of the bind they were written on.
-  const lastAtTransition = Number.isFinite(at) ? (BigInt(discordIdAt(at + 1)) - 1n).toString() : '0';
-  const cutoff = transition.intakeCutoff;
-  return cutoff && /^\d+$/.test(cutoff) && compareIds(cutoff, lastAtTransition) > 0 ? cutoff : lastAtTransition;
+interface AutoEnrollmentTransition {
+  intakeCutoff: string | null;
+  previousMarkerId?: string | null;
+}
+
+export function autoEnrollmentBindingCutoff(transition: AutoEnrollmentTransition | null): string {
+  const cutoff = transition?.intakeCutoff;
+  return isAfterAutoEnrollmentCutoff(cutoff, '0') ? cutoff : '0';
 }
 
 export function isAfterAutoEnrollmentCutoff(id: unknown, cutoff: string): id is string {
   return typeof id === 'string' && /^\d+$/.test(id) && compareIds(id, cutoff) > 0;
 }
 
-// A thread id is its creation time. A thread created after the marker is read from its creation, an older one from
-// the message that found it, so an old thread's backlog is never replayed.
-export function autoEnrollmentCutoff(threadId: string, markerId: string, triggerId: string | null, bindingCutoff = '0'): string | null {
-  if (compareIds(threadId, markerId) > 0 && isAfterAutoEnrollmentCutoff(threadId, bindingCutoff)) return threadId;
+export function autoEnrollmentCutoff(threadId: string, markerId: string, triggerId: string | null, transition: AutoEnrollmentTransition | null): string | null {
+  const bindingCutoff = autoEnrollmentBindingCutoff(transition);
+  // A successor's marker includes its own fence. Earlier discovery still applies, bounded by that fence.
+  const previousMarker = transition?.previousMarkerId;
+  const discoveryMarker = bindingCutoff !== '0' && isAfterAutoEnrollmentCutoff(previousMarker, '0') &&
+    compareIds(previousMarker, markerId) < 0 ? previousMarker : markerId;
+  if (compareIds(threadId, discoveryMarker) > 0) {
+    return isAfterAutoEnrollmentCutoff(threadId, bindingCutoff) ? threadId : bindingCutoff;
+  }
   return isAfterAutoEnrollmentCutoff(triggerId, bindingCutoff)
     ? (BigInt(triggerId) - 1n).toString()
     : null;

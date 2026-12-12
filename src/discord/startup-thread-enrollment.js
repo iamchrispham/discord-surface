@@ -1,7 +1,7 @@
 'use strict';
 
 const { caughtError } = require('./recovery-fetch');
-const { autoEnrollmentBindingCutoff, autoEnrollmentCutoff, enrollPublicThread, isAutoEnrollableThread } = require('./thread-enrollment');
+const { autoEnrollmentCutoff, enrollPublicThread, isAutoEnrollableThread } = require('./thread-enrollment');
 
 function listActiveThreads(client, guildId, signal, deadline, wait) {
   const { Routes } = require('discord.js');
@@ -23,7 +23,7 @@ async function scanBoundParent(gateway, { binding, marker }, epoch, signal, dead
     if (parent?.type !== ChannelType.GuildText || parent.id !== channelId || parent.guildId !== guildId ||
         !gateway.isCurrentLifecycle(epoch) || !gateway.isCurrentBinding(binding)) return;
     const { operatorId } = gateway.state.requireConfig();
-    const bindingCutoff = autoEnrollmentBindingCutoff(gateway.state.getThreadBindingTransition(binding));
+    const transition = gateway.state.getThreadBindingTransition(binding);
     for (const raw of threads) {
       if (signal.aborted || !gateway.isCurrentLifecycle(epoch) || !gateway.isCurrentBinding(binding)) return;
       if (raw.thread_metadata?.archived !== false ||
@@ -38,7 +38,7 @@ async function scanBoundParent(gateway, { binding, marker }, epoch, signal, dead
       };
       if (!isAutoEnrollableThread(gateway.state, thread, operatorId)) continue;
       try {
-        const cutoff = autoEnrollmentCutoff(thread.id, marker, null, bindingCutoff);
+        const cutoff = autoEnrollmentCutoff(thread.id, marker, null, transition);
         if (!cutoff) continue;
         await enrollPublicThread(gateway.state, gateway.client, channelId, thread.id, signal, cutoff, {
           binding, parent, thread

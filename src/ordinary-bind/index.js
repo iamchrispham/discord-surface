@@ -14,6 +14,7 @@ const { assertGatewayWakeCompatible } = require('./gateway-capability');
 const { GATEWAY_CAPABILITIES } = require('./constants');
 const { CLAUDE_ENDPOINT_UNAVAILABLE_PREFIX } = require('../ordinary/constants');
 const { readAdoptionCutoff } = require('../discord/history-access');
+const { createHandoffFence, deleteHandoffFence } = require('../discord/handoff-fence');
 const { caughtMessage } = require('../discord/recovery-fetch');
 const { reconcileProofUnavailableIntake } = require('./proof-recovery');
 const { ordinaryBind } = require('./codex');
@@ -63,6 +64,7 @@ async function ordinaryClaudeBind(args, dependencies = {}) {
   const validate = dependencies.validateClaudeSessionIdentity || validateClaudeSessionIdentity;
   const output = dependencies.print || print;
   let client;
+  let adoptionFence;
   let hadBodyFailure = false;
   try {
     const config = state.requireConfig();
@@ -120,7 +122,10 @@ async function ordinaryClaudeBind(args, dependencies = {}) {
     const existing = state.getBinding(channel.id);
     let decision = ordinaryBindingDecision(existing, boundRequest, existing ? state.isOrdinaryBindingRecord(existing) : false);
     let adoptionCutoff = null;
-    if (decision !== ORDINARY_BINDING_DECISIONS.REUSE && !existing?.active) {
+    if (decision === ORDINARY_BINDING_DECISIONS.REBIND) {
+      adoptionFence = await createHandoffFence(discordChannel, 'ordinary Claude rebind', 'ordinary-bind --provider claude');
+      adoptionCutoff = adoptionFence.id;
+    } else if (decision === ORDINARY_BINDING_DECISIONS.BIND) {
       // Acquire the coverage boundary from a permission-qualified history read before
       // the active binding is inserted. Never infer it from the channel id, a cached
       // newest message, or any other non-history value.
@@ -190,6 +195,7 @@ async function ordinaryClaudeBind(args, dependencies = {}) {
     throw error;
   } finally {
     await completeCommandCleanup([
+      () => deleteHandoffFence(adoptionFence),
       () => client?.destroy(),
       () => state.close()
     ], hadBodyFailure);

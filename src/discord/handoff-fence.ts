@@ -6,6 +6,7 @@ const { RECOVERY_LIMITS } = require('../../src/state') as {
   };
 };
 import type { ThreadEnrollmentCoverageProof } from '../state/thread-enrollment';
+import { caughtError } from './recovery-fetch';
 
 export interface HandoffFenceMessage {
   id: string;
@@ -100,18 +101,24 @@ function sameEnrollmentSnapshot(expected: HandoffEnrollment[], current: HandoffE
 
 export async function createHandoffFence(
   channel: HandoffChannel | null | undefined,
-  operation = 'ordinary handoff'
+  operation = 'ordinary handoff',
+  retryCommand?: string
 ): Promise<HandoffFenceMessage> {
-  if (typeof channel?.send !== 'function') throw new Error(`${operation} requires a Discord server fence`);
-  const message = await channel.send({
-    content: '\u200b',
-    allowedMentions: { parse: [] }
-  });
-  const candidate = message as { id?: unknown } | null | undefined;
-  if (typeof candidate?.id !== 'string' || candidate.id.length === 0) {
-    throw new Error('Discord handoff fence has no stable ID');
+  try {
+    if (typeof channel?.send !== 'function') throw new Error(`${operation} requires a Discord server fence`);
+    const message = await channel.send({
+      content: '\u200b',
+      allowedMentions: { parse: [] }
+    });
+    const candidate = message as { id?: unknown } | null | undefined;
+    if (typeof candidate?.id !== 'string' || !/^[1-9]\d*$/.test(candidate.id)) {
+      throw new Error('Discord handoff fence has no stable ID');
+    }
+    return message as HandoffFenceMessage;
+  } catch (error) {
+    if (!retryCommand) throw error;
+    throw new Error(`${operation} could not post a Discord fence: ${caughtError(error).message}. Run ${retryCommand} again.`, { cause: error });
   }
-  return message as HandoffFenceMessage;
 }
 
 export async function deleteHandoffFence(message: unknown): Promise<void> {

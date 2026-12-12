@@ -52,10 +52,9 @@ function createConductorHandoff({ required, openState, print, pathsFor, category
         throw new Error('handoff channel topic does not match the locally bound conductor address');
       }
       const previous = state.findConductorHandoff(handoffId);
-      const hasActiveThreads = state.listThreadEnrollments(channelId).some(enrollment => enrollment.active);
-      if (!previous && hasActiveThreads) {
-        handoffFence = await createHandoffFence(channel, 'conductor handoff');
-        enrollmentProof = await assertHandoffIntakeCoverage(channel, client, state, current, handoffFence.id, 'conductor handoff');
+      if (!previous) {
+        handoffFence = await createHandoffFence(channel, 'conductor handoff', 'handoff');
+        enrollmentProof = await conductorEnrollmentProof(channel, client, state, current, handoffFence.id);
       }
       const binding = state.handoffConductor({ channelId, provider, conductorId, repoKey, fromNativeId, fromGeneration, nativeId, workspace, endpoint, handoffId,
         intakeCutoff: handoffFence?.id || null, enrollmentProof });
@@ -125,6 +124,9 @@ function createConductorHandoff({ required, openState, print, pathsFor, category
         return;
       }
       const carryAcceptedHuman = process.env.DISCORD_SURFACE_HANDOFF_CARRY_ACCEPTED_HUMAN === '1';
+      if (!intakeCutoff && !state.findConductorHandoff(handoffId)) {
+        throw new Error('conductor handoff requires a Discord fence; run handoff --from-lock again');
+      }
       const binding = state.handoffConductor({ channelId, provider, conductorId, repoKey, fromNativeId, fromGeneration, nativeId, workspace, endpoint, handoffId, intakeCutoff, enrollmentProof, carryAcceptedHuman });
       print({ handedOff: true, reused: false, conductorId, repoKey, channelId, handoffId, url: `https://discord.com/channels/${config.guildId}/${channelId}`, binding, readiness: binding.readiness });
     } finally { state.close(); }
@@ -185,9 +187,9 @@ function createConductorHandoff({ required, openState, print, pathsFor, category
       const marker = staticConductorMarker({ provider, conductorId, repoKey });
       if (!channel || channel.id !== current.channelId || channel.parentId !== categoryId || channel.topic !== marker) throw new Error('handoff channel does not match the static conductor address');
       const reuse = current.nativeId === nativeId;
-      if (!reuse && state.listThreadEnrollments(current.channelId).some(enrollment => enrollment.active)) {
-        handoffFence = await createHandoffFence(channel, 'conductor handoff');
-        enrollmentProof = await assertHandoffIntakeCoverage(channel, client, state, current, handoffFence.id, 'conductor handoff');
+      if (!reuse) {
+        handoffFence = await createHandoffFence(channel, 'conductor handoff', 'handoff --from-lock');
+        enrollmentProof = await conductorEnrollmentProof(channel, client, state, current, handoffFence.id);
       }
       state.close();
       state = null;
@@ -210,3 +212,10 @@ function createConductorHandoff({ required, openState, print, pathsFor, category
 }
 
 module.exports = { createConductorHandoff };
+
+function conductorEnrollmentProof(channel, client, state, binding, fenceId) {
+  if (!state.listThreadEnrollments(binding.channelId).some(enrollment => enrollment.active)) {
+    return { parentChannelId: binding.channelId, enrollments: [] };
+  }
+  return assertHandoffIntakeCoverage(channel, client, state, binding, fenceId, 'conductor handoff');
+}

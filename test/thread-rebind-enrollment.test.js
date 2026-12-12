@@ -23,8 +23,8 @@ function setup(t) {
   f.gateway.logger = line => logs.push(line);
   f.gateway.ready = true;
   const message = offset => f.message(idAt(offset), child);
-  const rebind = (nativeId = SUCCESSOR, options = {}) => {
-    t.mock.timers.setTime(EPOCH + 30);
+  const rebind = (nativeId = SUCCESSOR, options = {}, skew = 0) => {
+    t.mock.timers.setTime(EPOCH + 30 + skew);
     f.state.rebind({ channelId: f.parent.id, guildId: 'guild', provider: 'codex', nativeId, workspace: f.dir }, options);
   };
   return { ...f, child, logs, message, rebind };
@@ -60,7 +60,7 @@ function assertTakenIn(f, ids, all, nativeId = SUCCESSOR) {
   assert.deepEqual(f.dispatched.map(row => row.id).sort(), [...ids].sort(), 'messages dispatched once');
 }
 
-test('a rebind without a cutoff excludes two held messages from history', OPTIONS, async t => {
+test('a rebind excludes two held pre-fence messages from history', OPTIONS, async t => {
   const f = setup(t);
   const first = failEnrollment(f);
   const [old, older, current] = [11, 12, 31].map(f.message);
@@ -70,13 +70,13 @@ test('a rebind without a cutoff excludes two held messages from history', OPTION
   f.gateway.boundMessage(older);
   first.finish();
   await settle(f.gateway);
-  f.rebind();
+  f.rebind(SUCCESSOR, { intakeCutoff: idAt(20) });
   f.gateway.boundMessage(current);
   await settle(f.gateway);
   assertTakenIn(f, [current.id], [old.id, older.id, current.id]);
 });
 
-test('a post-rebind message that joins a failing attempt is kept even before it appears in history', OPTIONS, async t => {
+test('a post-fence message in history and a joined message absent from history are both taken in', OPTIONS, async t => {
   const f = setup(t);
   const first = failEnrollment(f);
   const [old, afterFenceBeforeRebind, joined, trigger] = [11, 25, 31, 32].map(f.message);
@@ -89,7 +89,7 @@ test('a post-rebind message that joins a failing attempt is kept even before it 
   await settle(f.gateway);
   f.gateway.boundMessage(trigger);
   await settle(f.gateway);
-  assertTakenIn(f, [joined.id, trigger.id], [old.id, afterFenceBeforeRebind.id, joined.id, trigger.id]);
+  assertTakenIn(f, [afterFenceBeforeRebind.id, joined.id, trigger.id], [old.id, afterFenceBeforeRebind.id, joined.id, trigger.id]);
 });
 
 test('unbind and rebind exclude held messages and messages written while unbound', OPTIONS, async t => {
@@ -104,7 +104,7 @@ test('unbind and rebind exclude held messages and messages written while unbound
   f.gateway.boundMessage(gap);
   first.finish();
   await settle(f.gateway);
-  f.rebind();
+  f.rebind(SUCCESSOR, { intakeCutoff: idAt(30) });
   f.gateway.boundMessage(current);
   await settle(f.gateway);
   assertTakenIn(f, [current.id], [held.id, gap.id, current.id]);
@@ -118,7 +118,7 @@ test('a rebind to the same session drops old held messages and logs each message
   f.gateway.boundMessage(held);
   await first.entered;
   f.gateway.boundMessage(second);
-  f.rebind(NATIVE);
+  f.rebind(NATIVE, { intakeCutoff: idAt(20) });
   first.finish();
   await settle(f.gateway);
   f.gateway.boundMessage(current);
@@ -128,19 +128,17 @@ test('a rebind to the same session drops old held messages and logs each message
     [held.id, second.id].find(id => line.includes(id))), [held.id, second.id]);
 });
 
-test('a restarted Gateway does not recover the retired generation through startup history', OPTIONS, async t => {
+test('a restarted Gateway reads a discoverable thread after the fence without another event', OPTIONS, async t => {
   const f = setup(t);
   const first = failEnrollment(f);
-  const [held, delayed, current] = [11, 24, 31].map(f.message);
-  f.histories.set(f.child.id, [held, delayed, current]);
+  const [held, atFence, afterFence, current] = [11, 20, 24, 31].map(f.message);
+  f.histories.set(f.child.id, [held, atFence, afterFence, current]);
   f.gateway.boundMessage(held);
   await first.entered;
   first.finish();
   await settle(f.gateway);
   await f.gateway.stop();
-  f.rebind();
-  // A marker recorded for the new generation by an earlier Gateway can predate the rebind.
-  f.state.ensureAutoEnrollmentMarker(f.parent.id, idAt(1));
+  f.rebind(SUCCESSOR, { intakeCutoff: atFence.id });
   const secret = f.state.requireConfig().secretFile;
   fs.writeFileSync(secret, 'DISCORD_TOKEN=disposable-test-token\n', { mode: 0o600 });
   f.client.login = async () => {};
@@ -152,13 +150,10 @@ test('a restarted Gateway does not recover the retired generation through startu
     recoveryOptions: { ordinaryNativePreflight: async () => true } });
   try {
     await restarted.start(secret);
-    assert.equal(f.state.getThreadEnrollment(f.child.id), null, 'startup must not enroll a pre-rebind thread from creation');
-    f.listeners.get('messageCreate')(delayed);
+    await restarted.reconcilePending(new Date().toISOString(), { allowPaused: true, readyOnly: true });
     await settle(restarted);
-    assert.equal(f.state.getThreadEnrollment(f.child.id), null, 'delayed old message must not set the boundary');
-    f.listeners.get('messageCreate')(current);
-    await settle(restarted);
-    assertTakenIn(f, [current.id], [held.id, delayed.id, current.id]);
+    assertTakenIn(f, [afterFence.id, current.id], [held.id, atFence.id, afterFence.id, current.id]);
+    assert.equal(f.state.getThreadEnrollment(f.child.id)?.adoptedThroughId, atFence.id);
   } finally {
     await restarted.stop();
   }
@@ -169,7 +164,7 @@ test('a rebind before the enrollment microtask runs cannot borrow the superseded
   const [old, current] = [11, 31].map(f.message);
   f.histories.set(f.child.id, [old, current]);
   f.gateway.boundMessage(old);
-  f.rebind();
+  f.rebind(SUCCESSOR, { intakeCutoff: idAt(20) });
   await settle(f.gateway);
   assert.equal(f.state.getThreadEnrollment(f.child.id), null, 'superseded attempt must not commit under the successor');
   f.gateway.boundMessage(current);
@@ -193,13 +188,16 @@ test('a delayed message at the observed cutoff cannot enroll even if the cutoff 
 test('stopping a Gateway abandons its failed enrollment retry list', OPTIONS, async t => {
   const f = setup(t);
   const first = failEnrollment(f);
-  f.gateway.boundMessage(f.message(11));
+  const current = f.message(11);
+  f.gateway.boundMessage(current);
   await first.entered;
   first.finish();
   await settle(f.gateway);
   assert.equal(f.gateway.autoEnrollmentRetries.size, 1, 'the failed attempt held a retry before stop');
   await f.gateway.stop();
   assert.equal(f.gateway.autoEnrollmentRetries.size, 0, 'stopping retires the in-memory queue');
+  assert.ok(f.logs.some(line => line.includes(f.child.id) && line.includes(current.id) &&
+    line.includes('remains in Discord history')), 'current message is named with its remaining custody');
 });
 
 test('a message arriving when the failed attempt releases the queue starts another enrollment', OPTIONS, async t => {
@@ -209,7 +207,7 @@ test('a message arriving when the failed attempt releases the queue starts anoth
   f.histories.set(f.child.id, [current]);
   f.gateway.boundMessage(held);
   await first.entered;
-  f.rebind();
+  f.rebind(SUCCESSOR, { intakeCutoff: idAt(30) });
   f.gateway.boundMessage(delayed);
   f.gateway.logger = line => {
     if (line.endsWith('first enrollment fetch failed')) queueMicrotask(() => f.gateway.boundMessage(current));
@@ -218,4 +216,142 @@ test('a message arriving when the failed attempt releases the queue starts anoth
   await settle(f.gateway);
   await settle(f.gateway);
   assertTakenIn(f, [current.id], [held.id, delayed.id, current.id]);
+});
+
+for (const skew of [-2000, 2000]) {
+  test(`observed rebind fence governs held messages with host clock skew ${skew}`, OPTIONS, async t => {
+    const f = setup(t);
+    const first = failEnrollment(f);
+    const [old, afterFence, current] = [11, 25, 31].map(f.message);
+    f.histories.set(f.child.id, [old, current]);
+    f.gateway.boundMessage(old);
+    await first.entered;
+    f.gateway.boundMessage(afterFence);
+    first.finish();
+    await settle(f.gateway);
+    f.rebind(SUCCESSOR, { intakeCutoff: idAt(20) }, skew);
+    f.gateway.boundMessage(current);
+    await settle(f.gateway);
+    assertTakenIn(f, [afterFence.id, current.id], [old.id, afterFence.id, current.id]);
+  });
+}
+
+test('a stale attempt offers its successor message without a further Gateway event', OPTIONS, async t => {
+  const f = setup(t);
+  const first = failEnrollment(f);
+  const [old, afterFence, current] = [11, 25, 31].map(f.message);
+  f.histories.set(f.child.id, [old]);
+  f.gateway.boundMessage(old);
+  await first.entered;
+  f.gateway.boundMessage(afterFence);
+  f.rebind(SUCCESSOR, { intakeCutoff: idAt(20) });
+  f.gateway.boundMessage(current);
+  f.histories.set(f.child.id, [old, afterFence, current]);
+  first.finish();
+  await settle(f.gateway);
+  await settle(f.gateway);
+  assertTakenIn(f, [afterFence.id, current.id], [old.id, afterFence.id, current.id]);
+});
+
+test('stop names each retired retry and in-flight message after same-session rebind', OPTIONS, async t => {
+  const f = setup(t);
+  const first = failEnrollment(f);
+  const other = Object.assign(f.makeChannel(idAt(12), ChannelType.PublicThread), { ownerId: 'operator' });
+  f.channels.set(other.id, other);
+  const oldRetry = f.message(11);
+  const [oldInFlight, oldSecond] = [16, 17].map(offset => ({ ...f.message(offset), channel: other, channelId: other.id }));
+  f.gateway.boundMessage(oldRetry);
+  await first.entered;
+  first.finish();
+  await settle(f.gateway);
+
+  const second = failEnrollment({ ...f, child: other });
+  f.gateway.boundMessage(oldInFlight);
+  await second.entered;
+  f.gateway.boundMessage(oldSecond);
+  f.rebind(NATIVE, { intakeCutoff: idAt(20) });
+  const stopping = f.gateway.stop();
+  second.finish();
+  await stopping;
+  const logged = f.logs.filter(line => line.includes('binding changed'));
+  const names = [oldRetry, oldInFlight, oldSecond].filter(message =>
+    logged.some(line => line.includes(message.channelId) && line.includes(message.id)));
+  assert.deepEqual(names.map(message => message.id), [oldRetry.id, oldInFlight.id, oldSecond.id], 'retired message IDs named at stop');
+});
+
+test('a legacy transition without a cutoff drops nothing from discoverable history', OPTIONS, async t => {
+  const f = setup(t);
+  const [old, newer] = [11, 31].map(f.message);
+  f.rebind();
+  f.histories.set(f.child.id, [old, newer]);
+  f.gateway.boundMessage(newer);
+  await settle(f.gateway);
+  assertTakenIn(f, [old.id, newer.id], [old.id, newer.id]);
+});
+
+test('replay refuses a route replaced after its enrollment transaction', OPTIONS, async t => {
+  const f = setup(t);
+  const held = f.message(31);
+  const enroll = f.state.enrollThread.bind(f.state);
+  t.mock.method(f.state, 'enrollThread', (...args) => {
+    const result = enroll(...args);
+    f.rebind(SUCCESSOR, { intakeCutoff: idAt(20) });
+    return result;
+  });
+  f.gateway.boundMessage(held);
+  await settle(f.gateway);
+  assert.equal(f.state.getBinding(f.parent.id).nativeId, SUCCESSOR);
+  assert.equal(f.state.getMessage(held.id), null, 'a retired attempt must not submit its held message to the replacement');
+  assert.ok(f.logs.some(line => line.includes(held.id) && line.includes('binding changed')));
+});
+
+test('an in-flight thread event without a parent is recovered from qualified history', OPTIONS, async t => {
+  const f = setup(t);
+  const entered = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const fetch = f.client.channels.fetch;
+  t.mock.method(f.client.channels, 'fetch', async id => {
+    if (id === f.child.id) {
+      entered.resolve();
+      await finish.promise;
+    }
+    return fetch(id);
+  });
+  const partial = f.message(12);
+  f.gateway.boundThreadCreate(f.child, true);
+  await entered.promise;
+  f.gateway.boundMessage({ ...partial, channel: { ...partial.channel, parentId: null } });
+  assert.equal(f.gateway.autoEnrollments.get(f.child.id).length, 0);
+  f.histories.set(f.child.id, [partial]);
+  finish.resolve();
+  await settle(f.gateway);
+  assert.equal(f.state.getMessage(partial.id)?.nativeId, NATIVE, 'the message reached custody from history');
+});
+
+test('a stale attempt gets one retry even if the successor fetch also fails', OPTIONS, async t => {
+  const f = setup(t);
+  const entered = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const fetch = f.client.channels.fetch;
+  let attempts = 0;
+  t.mock.method(f.client.channels, 'fetch', async id => {
+    if (id !== f.child.id) return fetch(id);
+    attempts += 1;
+    if (attempts === 1) {
+      entered.resolve();
+      await finish.promise;
+    }
+    if (attempts <= 2) throw new Error('enrollment fetch failed');
+    return fetch(id);
+  });
+  const current = f.message(31);
+  f.gateway.boundMessage(f.message(11));
+  await entered.promise;
+  f.rebind(SUCCESSOR, { intakeCutoff: idAt(20) });
+  f.gateway.boundMessage(current);
+  finish.resolve();
+  await settle(f.gateway);
+  await settle(f.gateway);
+  assert.equal(attempts, 2);
+  assert.deepEqual(f.gateway.autoEnrollmentRetries.get(f.child.id)?.map(item => item.id), [current.id]);
 });

@@ -162,7 +162,10 @@ async function ordinaryBind(args, dependencies = {}) {
     const nativeProofEvidence = nativeProofDetail ? { ...nativeProofDetail, sessionRoot: validationRoot } : null;
     let decision = ordinaryBindingDecision(existing, request, existing ? state.isOrdinaryBindingRecord(existing) : false, nativeProofEvidence);
     let adoptionCutoff = null;
-    if (decision !== ORDINARY_BINDING_DECISIONS.REUSE && !existing?.active) {
+    if (decision === ORDINARY_BINDING_DECISIONS.REBIND) {
+      adoptionFence = await createHandoffFence(discordChannel, 'ordinary rebind', 'ordinary-bind');
+      adoptionCutoff = adoptionFence.id;
+    } else if (decision === ORDINARY_BINDING_DECISIONS.BIND) {
       if (typeof discordChannel?.send === 'function') {
         // The server fence message is real evidence (case 11's accepted producer).
         adoptionFence = await createHandoffFence(discordChannel, 'ordinary binding adoption');

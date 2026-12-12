@@ -250,7 +250,9 @@ test('a stop during a stalled automatic enrollment fetch returns without waiting
   await f.gateway.stop();
   assert.equal(fetchSettled, false);
   assert.equal(f.state.getThreadEnrollment(f.child.id), null);
-  assert.deepEqual(logs.filter(line => line.startsWith('thread enrollment')), [`thread enrollment for ${f.child.id} failed: Discord recovery was stopped`]);
+  const enrollmentLogs = logs.filter(line => line.startsWith('thread enrollment'));
+  assert.ok(enrollmentLogs.some(line => line.includes('Discord recovery was stopped')));
+  assert.ok(enrollmentLogs.some(line => line.includes(f.child.id) && line.includes('message 2001') && line.includes('Discord history')));
 });
 
 test('an enrollment whose fetch settles after its deadline writes nothing, logs the deadline, and the next message enrolls from the earliest held one', { timeout: 10000 }, async t => {

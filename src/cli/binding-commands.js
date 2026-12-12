@@ -39,9 +39,10 @@ async function bind(args, rebind = false) {
     if (!rebind && state.getBinding(input.channelId)) {
       throw new BindingError('channel is already bound; use rebind after work drains');
     }
-    const hasActiveThreads = rebind && state.listThreadEnrollments(input.channelId).some(enrollment => enrollment.active);
+    const current = rebind ? state.getBinding(input.channelId) : null;
+    if (rebind && !current) throw new BindingError('channel is not bound');
     let intakeCutoff = null;
-    if (hasActiveThreads) {
+    if (rebind) {
       const config = state.requireConfig();
       if (config.guildId !== input.guildId) throw new Error('rebind channel is outside the configured guild');
       const { Client, GatewayIntentBits } = requireInstalled('discord.js');
@@ -49,11 +50,13 @@ async function bind(args, rebind = false) {
       await client.login(readSecret(config.secretFile));
       const guild = await client.guilds.fetch(input.guildId);
       const channel = await guild.channels.fetch(input.channelId);
-      handoffFence = await createHandoffFence(channel, 'parent rebind');
-      const current = state.getBinding(input.channelId);
-      if (current?.active) enrollmentProof = await assertHandoffIntakeCoverage(channel, client, state, current, handoffFence.id, 'parent rebind');
+      handoffFence = await createHandoffFence(channel, 'parent rebind', 'rebind');
+      const hasActiveThreads = state.listThreadEnrollments(input.channelId).some(enrollment => enrollment.active);
+      enrollmentProof = current.active && hasActiveThreads
+        ? await assertHandoffIntakeCoverage(channel, client, state, current, handoffFence.id, 'parent rebind')
+        : { parentChannelId: input.channelId, enrollments: [] };
       intakeCutoff = handoffFence.id;
-    } else if (!rebind) {
+    } else {
       // A genuinely new parent route acquires its boundary from a permission-qualified
       // history read before activation. The value is never inferred from the channel id,
       // channel creation time, wall clock, or a later retry.
@@ -66,7 +69,7 @@ async function bind(args, rebind = false) {
       const channel = await guild.channels.fetch(input.channelId);
       intakeCutoff = await readAdoptionCutoff(channel, input.channelId, client.user);
     }
-    print(rebind ? state.rebind(input, { intakeCutoff, enrollmentProof }) : state.bind(input, { intakeCutoff, intakeCutoffDetail: 'parent binding adoption cutoff' }));
+    print(rebind ? state.rebind(input, { intakeCutoff, enrollmentProof, expectedBinding: current }) : state.bind(input, { intakeCutoff, intakeCutoffDetail: 'parent binding adoption cutoff' }));
   } catch (error) {
     hadBodyFailure = true;
     throw error;
