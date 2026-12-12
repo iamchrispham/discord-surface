@@ -2,19 +2,24 @@
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const Module = require('node:module');
 const test = require('node:test');
 const { ChannelType } = require('discord.js');
 const { DiscordGateway } = require('../src/discord');
 const { discordIdAt } = require('../src/discord/thread-enrollment');
 const { fixture, NATIVE, SUCCESSOR } = require('./issue-thread-fixture');
+const { createBindingCommands } = require('../src/cli/binding-commands');
+const { createConductorHandoff } = require('../src/cli/conductor-handoff');
+const { createBindingWakeController, openState } = require('../src/cli');
+const { staticConductorMarker } = require('../src/topic');
 
 const OPTIONS = { timeout: 8000 };
 const EPOCH = Date.parse('2026-01-01T00:00:00Z');
 const idAt = offset => discordIdAt(EPOCH + offset);
 
-function setup(t) {
+function setup(t, bindingFields) {
   t.mock.timers.enable({ apis: ['Date'], now: EPOCH });
-  const f = fixture(t);
+  const f = fixture(t, {}, bindingFields);
   const child = Object.assign(f.makeChannel(idAt(10), ChannelType.PublicThread), { ownerId: 'operator' });
   f.channels.set(child.id, child);
   f.histories.set(child.id, []);
@@ -358,5 +363,101 @@ test('a stale attempt gets one retry even if the successor fetch also fails', OP
   await settle(f.gateway);
   await settle(f.gateway);
   assert.equal(attempts, 2);
-  assert.deepEqual(f.gateway.autoEnrollmentRetries.get(f.child.id)?.map(item => item.id), [current.id]);
+  assert.deepEqual(f.gateway.autoEnrollmentRetries.get(f.child.id)?.waiting.map(item => item.id), [current.id]);
 });
+
+for (const scenario of ['rebind', 'conductor handoff', 'two threads', 'successor failure']) {
+  test(`a binding wake revisits a failed pre-commit enrollment (${scenario})`, OPTIONS, async t => {
+    const f = setup(t, { conductorId: 'conductor', repoKey: 'repo', categoryId: 'category' });
+    f.gateway.transportReady = true;
+    Object.assign(f.parent, {
+      parentId: 'category',
+      topic: staticConductorMarker({ provider: 'codex', conductorId: 'conductor', repoKey: 'repo' })
+    });
+    const threads = [f.child];
+    if (scenario === 'two threads') {
+      const child = Object.assign(f.makeChannel(idAt(12), ChannelType.PublicThread), { ownerId: 'operator' });
+      f.channels.set(child.id, child);
+      f.histories.set(child.id, []);
+      threads.push(child);
+    }
+    const entered = Promise.withResolvers();
+    const fail = Promise.withResolvers();
+    const attempts = new Map();
+    const fetch = f.client.channels.fetch;
+    t.mock.method(f.client.channels, 'fetch', async id => {
+      if (!threads.some(thread => thread.id === id)) return fetch(id);
+      const attempt = (attempts.get(id) ?? 0) + 1;
+      attempts.set(id, attempt);
+      if (attempt === 1) {
+        if (attempts.size === threads.length) entered.resolve();
+        await fail.promise;
+        throw new Error('old fetch failed');
+      }
+      if (scenario === 'successor failure') throw new Error('successor fetch failed');
+      return fetch(id);
+    });
+    const old = threads.map((thread, index) => ({ ...f.message(14 + index), channel: thread, channelId: thread.id }));
+    const current = threads.map((thread, index) => ({ ...f.message(25 + index), channel: thread, channelId: thread.id }));
+    for (const [index, thread] of threads.entries()) {
+      const message = current[index];
+      const read = thread.messages.fetch;
+      t.mock.method(thread.messages, 'fetch', options => {
+        if (f.state.getMessage(message.id)) f.histories.set(thread.id, [message]);
+        return read(options);
+      });
+    }
+    for (const message of old) f.gateway.boundMessage(message);
+    await entered.promise;
+    const secret = f.state.requireConfig().secretFile;
+    fs.writeFileSync(secret, 'DISCORD_TOKEN=fixture-token\n', { mode: 0o600 });
+    f.parent.send = async () => {
+      for (const message of current) f.gateway.boundMessage(message);
+      fail.resolve();
+      await settle(f.gateway);
+      assert.equal(f.state.getBinding(f.parent.id).generation, 1);
+      return { id: idAt(20), async delete() {} };
+    };
+    const load = Module._load;
+    t.mock.method(Module, '_load', function(request, ...args) {
+      const loaded = load.call(this, request, ...args);
+      if (request !== 'discord.js') return loaded;
+      return { ...loaded, Client: class {
+        guilds = { fetch: async () => ({ channels: { fetch: async () => f.parent } }) };
+        async login() {}
+        async destroy() {}
+      } };
+    });
+    const controller = createBindingWakeController({
+      getGateway: () => f.gateway, isReady: () => f.gateway.ready, isTransportReady: () => true
+    });
+    t.after(() => controller.stop());
+    const dependencies = {
+      required: (args, key) => args[key], openState, print() {},
+      requestGatewayRecovery: () => controller.request(), categoryFor: () => 'category'
+    };
+    const args = {
+      'state-dir': f.dir, 'channel-id': f.parent.id, 'guild-id': 'guild', provider: 'codex',
+      'native-id': SUCCESSOR, workspace: f.dir, 'conductor-id': 'conductor', 'repo-key': 'repo',
+      'from-native-id': NATIVE, 'from-generation': '1', 'handoff-id': 'fence-window'
+    };
+    if (scenario === 'conductor handoff') await createConductorHandoff(dependencies).handoffInternal(args);
+    else await createBindingCommands(dependencies).bind(args, true);
+    await controller.wait();
+    await settle(f.gateway);
+    assert.equal(f.state.getBinding(f.parent.id).generation, 2);
+    assert.equal(f.state.getThreadBindingTransition(f.state.getBinding(f.parent.id)).intakeCutoff, idAt(20));
+    if (scenario === 'successor failure') {
+      controller.request();
+      await controller.wait();
+      await settle(f.gateway);
+      assert.equal(attempts.get(f.child.id), 2, 'one attempt after the transition, even across repeated wakes');
+      assert.equal(f.gateway.autoEnrollmentRetries.has(f.child.id), true);
+      assertTakenIn(f, [], [...old, ...current].map(message => message.id));
+    } else {
+      assertTakenIn(f, current.map(message => message.id), [...old, ...current].map(message => message.id));
+      assert.ok([...attempts.values()].every(count => count >= 2), 'each thread was offered to the successor');
+    }
+    for (const message of old) assert.ok(f.logs.some(line => line.includes(message.id) && line.includes('binding changed')));
+  });
+}

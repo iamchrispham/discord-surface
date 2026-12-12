@@ -9,7 +9,7 @@ const { parseLegacyConductorMarker, staticConductorMarker } = require('../topic'
 const { legacyAdoptionTopic } = require('../discord/channel-provisioning');
 const { completeCommandCleanup } = require('./command-cleanup');
 
-function createConductorHandoff({ required, openState, print, pathsFor, categoryFor, ordinaryHandoffInternal, cliPath }) {
+function createConductorHandoff({ required, openState, print, pathsFor, categoryFor, ordinaryHandoffInternal, requestGatewayRecovery, cliPath }) {
   async function handoffInternal(args, dependencies = {}) {
     const ordinaryRequested = args.ordinary === true || args.ordinary === 'true';
     if (fromLockRequested(args)) {
@@ -30,7 +30,7 @@ function createConductorHandoff({ required, openState, print, pathsFor, category
     const workspace = path.resolve(required(args, 'workspace'));
     const channelId = required(args, 'channel-id');
     const handoffId = required(args, 'handoff-id');
-    const { state } = openState(args);
+    const { paths, state } = openState(args);
     let client;
     let handoffFence;
     let enrollmentProof = null;
@@ -58,6 +58,7 @@ function createConductorHandoff({ required, openState, print, pathsFor, category
       }
       const binding = state.handoffConductor({ channelId, provider, conductorId, repoKey, fromNativeId, fromGeneration, nativeId, workspace, endpoint, handoffId,
         intakeCutoff: handoffFence?.id || null, enrollmentProof });
+      requestGatewayRecovery(paths);
       print({ handedOff: true, conductorId, repoKey, channelId, url: `https://discord.com/channels/${config.guildId}/${channelId}`, binding, readiness: binding.readiness });
     } catch (error) {
       hadBodyFailure = true;
@@ -113,7 +114,7 @@ function createConductorHandoff({ required, openState, print, pathsFor, category
     if (args['enrollment-proof']) {
       try { enrollmentProof = JSON.parse(args['enrollment-proof']); } catch { throw new Error('invalid --enrollment-proof JSON'); }
     }
-    const { state } = openState(args);
+    const { paths, state } = openState(args);
     try {
       const config = state.requireConfig();
       const current = state.findConductorBinding(conductorId, provider);
@@ -128,6 +129,7 @@ function createConductorHandoff({ required, openState, print, pathsFor, category
         throw new Error('conductor handoff requires a Discord fence; run handoff --from-lock again');
       }
       const binding = state.handoffConductor({ channelId, provider, conductorId, repoKey, fromNativeId, fromGeneration, nativeId, workspace, endpoint, handoffId, intakeCutoff, enrollmentProof, carryAcceptedHuman });
+      requestGatewayRecovery(paths);
       print({ handedOff: true, reused: false, conductorId, repoKey, channelId, handoffId, url: `https://discord.com/channels/${config.guildId}/${channelId}`, binding, readiness: binding.readiness });
     } finally { state.close(); }
   }

@@ -29,7 +29,7 @@ function bindingArgs(args) {
 }
 
 async function bind(args, rebind = false) {
-  const { state } = openState(args);
+  const { paths, state } = openState(args);
   let client;
   let handoffFence;
   let enrollmentProof = null;
@@ -69,7 +69,11 @@ async function bind(args, rebind = false) {
       const channel = await guild.channels.fetch(input.channelId);
       intakeCutoff = await readAdoptionCutoff(channel, input.channelId, client.user);
     }
-    print(rebind ? state.rebind(input, { intakeCutoff, enrollmentProof, expectedBinding: current }) : state.bind(input, { intakeCutoff, intakeCutoffDetail: 'parent binding adoption cutoff' }));
+    const binding = rebind
+      ? state.rebind(input, { intakeCutoff, enrollmentProof, expectedBinding: current })
+      : state.bind(input, { intakeCutoff, intakeCutoffDetail: 'parent binding adoption cutoff' });
+    if (rebind) requestGatewayRecovery(paths);
+    print(binding);
   } catch (error) {
     hadBodyFailure = true;
     throw error;

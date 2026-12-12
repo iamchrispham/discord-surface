@@ -325,7 +325,7 @@ test('a thread that keeps failing to enroll stops holding at the ceiling, logs e
     f.gateway.boundMessage(message);
     await settle(f);
   }
-  assert.deepEqual(f.gateway.autoEnrollmentRetries.get(f.child.id).map(message => message.id), sent.slice(0, HELD_LIMIT).map(message => message.id));
+  assert.deepEqual(f.gateway.autoEnrollmentRetries.get(f.child.id).waiting.map(message => message.id), sent.slice(0, HELD_LIMIT).map(message => message.id));
   assert.deepEqual(notHeldIds(logs, f.child.id), ['6101', '6102']);
   locked = false;
   f.gateway.boundMessage(last);

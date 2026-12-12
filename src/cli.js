@@ -415,7 +415,7 @@ async function liaisonDraft(args) {
 const { boardRefresh } = createBoardRefreshCommands({ required, openState, print });
 
 const { migrationRequested, categoryFor, provisionInternal, provision } = createProvisionCommands({ required, openState, pathsFor, print, cliPath: __filename });
-const { handoffInternal, handoff, localHandoff } = createConductorHandoff({ required, openState, print, pathsFor, categoryFor, ordinaryHandoffInternal, cliPath: __filename });
+const { handoffInternal, handoff, localHandoff } = createConductorHandoff({ required, openState, print, pathsFor, categoryFor, ordinaryHandoffInternal, requestGatewayRecovery, cliPath: __filename });
 const { agentSend, assertOrdinaryPostCaller, directPost, directPostFileCleanup } = createDirectPostCommands({ required, openState, print, resolveCurrentClaudeCaller });
 const { nativeReply, claudeReply, agentComplete, agentWithdraw } = createNativeCompletionCommands({ required, openState, pathsFor, print, resolveCurrentClaudeCaller, gatewayProcessStatus, requestGatewayRecovery });
 const { watcherArm, watcherSend, watcherConsume } = createWatcherCommands({ openState, required, print, resolveCurrentClaudeCaller, resolveCurrentCodexWatcherCaller, gatewayProcessStatus, requestGatewayRecovery });

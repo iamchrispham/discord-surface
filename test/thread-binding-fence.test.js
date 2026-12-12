@@ -58,8 +58,9 @@ function setup(t, skew, { refuse = false, onPost = () => {} } = {}) {
   const db = path.join(f.dir, 'surface.sqlite');
   const deps = {
     required: (args, key) => args[key],
-    openState: () => ({ state: new SurfaceState(db) }),
+    openState: () => ({ paths: { stateDir: f.dir, db }, state: new SurfaceState(db) }),
     print: () => {},
+    requestGatewayRecovery: () => {},
     categoryFor: () => ADDRESS.categoryId,
     pathsFor: () => ({ stateDir: f.dir, db }),
     cliPath: path.join(f.dir, 'fixture-cli.js')

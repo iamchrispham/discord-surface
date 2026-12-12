@@ -535,7 +535,10 @@ class DiscordGateway {
       if (newlyCreated === true) this.autoEnrollThread(thread);
     }, log);
     this.retryStaleEnrollment = guardListener('Discord thread enrollment retry',
-      thread => this.autoEnrollThread(thread, null, true), log);
+      ({ thread, binding }) => {
+        const current = this.state.getBinding(thread.parentId);
+        if (current?.active && current.generation !== binding.generation) this.autoEnrollThread(thread, null, true);
+      }, log);
     this.boundThreadDelete = guardListener('Discord thread delete', thread => { this.retireDeletedThread(thread?.id); }, log);
     this.client.on('messageCreate', this.boundMessage);
     this.client.on?.('threadCreate', this.boundThreadCreate);
@@ -794,7 +797,7 @@ class DiscordGateway {
     if (this.stopping || typeof thread?.parentId !== 'string') return false;
     const binding = this.state.getBinding(thread.parentId);
     const held = this.autoEnrollments.get(thread.id);
-    const waiting = held ?? this.autoEnrollmentRetries.get(thread.id) ?? [];
+    const waiting = held ?? this.autoEnrollmentRetries.get(thread.id)?.waiting ?? [];
     const transition = binding?.active ? this.state.getThreadBindingTransition(binding) : null;
     const bindingCutoff = autoEnrollmentBindingCutoff(transition);
     this.pruneRetiredEnrollmentMessages(thread.id, waiting, binding, bindingCutoff);
@@ -830,12 +833,10 @@ class DiscordGateway {
       }, error => {
         if (!this.stopping) {
           this.autoEnrollments.delete(thread.id);
-          if (waiting.length) this.autoEnrollmentRetries.set(thread.id, waiting);
+          if (waiting.length) this.autoEnrollmentRetries.set(thread.id, { thread, binding, waiting });
         }
         this.logger(`thread enrollment for ${thread.id} failed: ${caughtError(error).message}`);
-        if (!this.stopping && waiting.length && !this.isCurrentBinding(binding)) {
-          this.retryStaleEnrollment(thread);
-        }
+        if (!this.stopping && waiting.length) this.retryStaleEnrollment({ thread, binding });
       })
       .finally(() => {
         this.controllers.delete(controller);
@@ -860,18 +861,19 @@ class DiscordGateway {
   }
 
   discardStoppedEnrollmentMessages() {
-    for (const queue of [this.autoEnrollments, this.autoEnrollmentRetries]) {
-      for (const [threadId, held] of queue) {
-        if (!held.length) continue;
-        const binding = this.state.getBinding(held[0].binding.channelId);
-        const cutoff = autoEnrollmentBindingCutoff(binding?.active ? this.state.getThreadBindingTransition(binding) : null);
-        this.pruneRetiredEnrollmentMessages(threadId, held, binding, cutoff);
-        for (const { id } of held) {
-          this.logger(`thread enrollment for ${threadId}: released message ${id} from memory at stop; it remains in Discord history`);
-        }
+    const release = (threadId, held) => {
+      if (!held.length) return;
+      const binding = this.state.getBinding(held[0].binding.channelId);
+      const cutoff = autoEnrollmentBindingCutoff(binding?.active ? this.state.getThreadBindingTransition(binding) : null);
+      this.pruneRetiredEnrollmentMessages(threadId, held, binding, cutoff);
+      for (const { id } of held) {
+        this.logger(`thread enrollment for ${threadId}: released message ${id} from memory at stop; it remains in Discord history`);
       }
-      queue.clear();
-    }
+    };
+    for (const [threadId, held] of this.autoEnrollments) release(threadId, held);
+    for (const [threadId, { waiting }] of this.autoEnrollmentRetries) release(threadId, waiting);
+    this.autoEnrollments.clear();
+    this.autoEnrollmentRetries.clear();
   }
 
   logRetiredEnrollmentMessage(threadId, messageId) {
@@ -1810,7 +1812,12 @@ class DiscordGateway {
     return failure || { ready: true, state: 'ready' };
   }
 
-  recoverTransport(reason, ...args) { return transportRecovery.recoverTransport.apply(this, arguments); }
+  recoverTransport(reason, ...args) {
+    if (this.isCurrentLifecycle(args[0] ?? this.lifecycleEpoch)) {
+      for (const retry of this.autoEnrollmentRetries.values()) this.retryStaleEnrollment(retry);
+    }
+    return transportRecovery.recoverTransport.apply(this, arguments);
+  }
 
   handOffFailedRecovery(reason, ...args) { return transportRecovery.handOffFailedRecovery.apply(this, arguments); }
 
