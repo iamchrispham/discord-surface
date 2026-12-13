@@ -1,6 +1,7 @@
 'use strict';
 
 const { caughtError } = require('./recovery-fetch');
+const { discardHeldThread, heldThreadTrigger, pruneHeldThreads } = require('./held-thread-enrollment');
 const {
   autoEnrollmentBindingCutoff, autoEnrollmentCutoff, enrollPublicThread, isAutoEnrollableThread, ThreadQualificationError
 } = require('./thread-enrollment');
@@ -72,17 +73,22 @@ async function scanBoundParent(gateway, { binding, marker }, epoch, signal, dead
         // Discord resolves a public thread's channel permissions through its parent.
         permissionsFor: user => parent.permissionsFor?.(user)
       };
-      if (!isAutoEnrollableThread(gateway.state, thread, operatorId)) continue;
+      if (!isAutoEnrollableThread(gateway.state, thread, operatorId)) {
+        if (typeof thread.id === 'string') discardHeldThread(gateway, thread.id, channelId);
+        continue;
+      }
       try {
-        const cutoff = autoEnrollmentCutoff(thread.id, marker, null, transition);
+        const trigger = heldThreadTrigger(gateway, thread.id, binding, transition);
+        const cutoff = autoEnrollmentCutoff(thread.id, marker, trigger, transition);
         if (!cutoff) continue;
         const enrollment = await enrollPublicThread(gateway.state, gateway.client, channelId, thread.id, signal, cutoff, {
-          binding, parent, thread, discoveryHistory: true
+          binding, parent, thread, operatorId, discoveryHistory: true
         });
         discovered?.push(enrollment);
         gateway.retryStaleEnrollment({ thread, binding });
       } catch (error) {
-        if (!(error instanceof ThreadQualificationError)) failure ||= caughtError(error);
+        if (error instanceof ThreadQualificationError && current()) discardHeldThread(gateway, thread.id, channelId);
+        else failure ||= caughtError(error);
         gateway.logger(`startup thread enrollment for ${thread.id} failed: ${caughtError(error).message}`);
       }
     }
@@ -111,7 +117,10 @@ async function scanEnrollmentParents(gateway, boundParents, epoch, signal, deadl
 }
 
 async function scanStartupThreads(gateway, boundParents, epoch, wait) {
-  if (!boundParents.length || !gateway.isCurrentLifecycle(epoch) || !canDiscoverThreads(gateway)) return;
+  if (!gateway.isCurrentLifecycle(epoch)) return;
+  try { pruneHeldThreads(gateway); }
+  catch (error) { gateway.logger(`startup held thread cleanup failed: ${caughtError(error).message}`); }
+  if (!boundParents.length || !canDiscoverThreads(gateway)) return;
   const controller = new AbortController();
   gateway.controllers.add(controller);
   const scan = scanEnrollmentParents(gateway, boundParents, epoch, controller.signal,
