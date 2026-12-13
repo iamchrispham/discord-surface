@@ -48,6 +48,7 @@ function refusedModel(model) {
 function roomParts(text) {
   return planTownHallRoomParts({
     broadcastId: 'b1',
+    deadlineAt: null,
     townHall: { guildId: '100', channelId: '900' },
     source: {
       guildId: '100', channelId: '200', provider: 'codex',
