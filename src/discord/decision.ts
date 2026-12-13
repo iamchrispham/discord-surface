@@ -34,6 +34,7 @@ import {
 import { PENDING_STATES } from '../state/decision/reducer';
 import type { DecisionRecoveryClicks, RetiredDecisionAnswer } from '../state/decision/types';
 import { decisionFailureText } from '../state/decision/deleted-answer-failures';
+import { activeBindingMatches } from '../state/interaction/origin';
 import { THREAD_STATES, type ThreadEnrollment } from '../state/thread-enrollment';
 import type { Readiness } from '../topic';
 import { caughtError, isRetryableThreadBoundary } from './recovery-fetch';
@@ -302,6 +303,10 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
 
   async function settleAndRead(click: DecisionClick, presentation: DecisionPresentation, signal?: AbortSignal,
     diagnose?: (reason: string) => void): Promise<DecisionCanonicalResult | null> {
+    function retiredAttemptEnded() {
+      return diagnose !== undefined &&
+        (signal?.aborted || !activeBindingMatches(state.getBinding(click.binding.channelId), click.binding));
+    }
     function refused(reason: string, fallback: DecisionCanonicalResult | null = null) {
       diagnose?.(reason);
       return fallback;
@@ -309,7 +314,7 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
     let current = click;
     if (current.canonical?.materialized && current.canonical.source !== DECISION_WINNER_SOURCES.CLAIM) return current.canonical;
     const route = await routeFor(presentation, signal);
-    if (diagnose && (signal?.aborted || !state.getBinding(click.binding.channelId)?.active)) return null;
+    if (retiredAttemptEnded()) return null;
     if (!route) return refused('The answer store route does not match the saved route. Restore the saved route.');
     if (!current.canonical || current.canonical.source === DECISION_WINNER_SOURCES.CLAIM) {
       const settle = await runCanonical(route, CANONICAL_OPERATIONS.SETTLE, {
@@ -319,7 +324,7 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
         selected: current.selectedKey,
         provenance: `discord:${current.interactionId}`
       }, { signal, environment: route.replay.environment });
-      if (diagnose && (signal?.aborted || !state.getBinding(click.binding.channelId)?.active)) return null;
+      if (retiredAttemptEnded()) return null;
       // A canonical run that failed answers nothing, so the click stays pending for the hand-off to run it again.
       if (settle.status === CANONICAL_RUN_STATUSES.UNKNOWN) throw settle.error ?? new Error('canonical settle failed');
       if (settle.status !== CANONICAL_RUN_STATUSES.COMPLETE || settle.payload?.ok !== true) {
@@ -344,7 +349,7 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
       qid: presentation.qid,
       generation: presentation.questionGeneration
     }, { signal, environment: route.replay.environment });
-    if (diagnose && (signal?.aborted || !state.getBinding(click.binding.channelId)?.active)) return null;
+    if (retiredAttemptEnded()) return null;
     if (read.status === CANONICAL_RUN_STATUSES.UNKNOWN) throw read.error ?? new Error('canonical read failed');
     if (read.status !== CANONICAL_RUN_STATUSES.COMPLETE || read.payload?.ok !== true) {
       return refused('The answer store did not return a valid answer. Check its record for the saved question.', current.canonical);
@@ -490,15 +495,18 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
   async function recoverRetired(answer: RetiredDecisionAnswer, signal?: AbortSignal): Promise<void> {
     const { click } = answer;
     const id = click.interactionId;
-    if (signal?.aborted || retry?.ready(id) === false) return;
+    if (signal?.aborted) return;
     let failure: unknown = 'The answer was not recorded. Check the saved question and its answer store.';
     try {
       const binding = state.getBinding(click.binding.channelId);
-      if (!binding?.active) return retry?.forget(id);
-      if (!bindingInput(binding)) return;
+      if (!activeBindingMatches(binding, click.binding)) return retry?.forget(id);
+      if (retry?.ready(id) === false || !bindingInput(binding)) return;
       const result = await continueClick(click, signal, answer, reason => { failure = reason; });
       if (result.canonical?.materialized || result.click?.canonical?.materialized) return retry?.forget(id);
-    } catch (error) { failure = caughtError(error); }
+    } catch (error) {
+      if (retry?.ready(id) === false) return;
+      failure = caughtError(error);
+    }
     if (signal?.aborted) return;
 
     try {

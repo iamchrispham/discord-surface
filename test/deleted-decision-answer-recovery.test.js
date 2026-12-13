@@ -11,12 +11,13 @@ const { fixture, closeFixture, canonicalRoute, presentation, click, materialized
 const KEY = 'deleted-decision-answer-failure:';
 const FIRST = 1_765_000_000_000;
 const HOUR = 3_600_000;
+const SUCCESSOR_ID = 'a1d31f50-4c23-4810-9f4b-0bc202c17547';
 const { CANONICAL_OPERATIONS: OPS, CANONICAL_RUN_STATUSES: RUN } = canonical;
 
 const good = payload => ({ status: RUN.COMPLETE, payload: { ok: true, ...payload } });
 
-function setup(t) {
-  const f = fixture();
+function setup(t, binding) {
+  const f = fixture({ binding });
   const gateways = [];
   const failures = new Map();
   const attempts = new Map();
@@ -233,3 +234,139 @@ test('a listed failure permits rebind and unbind, and retirement clears its row 
   assert.equal(s.attempts.get('retired-binding').length, 1);
   assert.equal(log.filter(line => line.includes('retired-binding') && line.includes('binding was retired')).length, 1);
 });
+
+test('a recorded answer stays out of status when deleting its diagnostic fails', { timeout: 30000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: FIRST });
+  const s = setup(t);
+  const id = 'delete-refused';
+  s.admit(id, '5551', 'mismatch');
+  const gateway = s.startGateway();
+  await pass(gateway);
+  assert.equal(s.list()[0]?.interactionId, id);
+  s.f.state.db.exec(`CREATE TRIGGER refuse_diagnostic_delete BEFORE DELETE ON meta WHEN old.key='${KEY}${id}'
+    BEGIN SELECT RAISE(ABORT, 'diagnostic delete refused'); END;`);
+  s.failures.delete(id);
+  await tick(t, gateway, 1000);
+  assert.equal(s.f.state.getMessage(id)?.decisionResult.answer, 'approve');
+  assert.ok(s.row(id));
+  for (const args of [[], ['--all']]) {
+    assert.equal((await cliStatus(t, s.f, ...args)).failedDeletedDecisionAnswers, undefined);
+  }
+  const deleteFailures = () => s.lines.filter(line => line.includes(`Decision click ${id}: answer recorded but its failure record could not be removed: diagnostic delete refused`));
+  assert.equal(deleteFailures().length, 1);
+  s.f.state.db.exec('DROP TRIGGER refuse_diagnostic_delete');
+  await pass(gateway);
+  assert.equal(s.row(id), undefined);
+  assert.equal(deleteFailures().length, 1);
+  assert.equal(s.notices.length, 1);
+});
+
+test('a rebind during route lookup ends the pending retry before settlement', { timeout: 30000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: FIRST });
+  const s = setup(t);
+  const id = 'rebound-in-flight';
+  s.admit(id, '5551', 'mismatch');
+  const gateway = s.startGateway();
+  await pass(gateway);
+  assert.ok(s.row(id));
+  s.failures.set(id, async () => {
+    const previous = s.f.state.getBinding('channel');
+    s.f.state.rebind({ ...previous, nativeId: SUCCESSOR_ID });
+    s.f.state.setBindingReadiness('channel', 'ready');
+  });
+  await tick(t, gateway, 1000);
+  assert.equal(canonical.runCanonicalOperation.mock.callCount(), 0);
+  assert.equal(s.row(id), undefined);
+  assert.equal(gateway.deletedAnswerRetry.ready(id), true);
+  assert.equal(s.f.state.getMessage(id), null);
+  assert.deepEqual(s.notices, []);
+  assert.equal(s.lines.filter(line => line.includes(`Decision click ${id} in deleted thread 5551: recovery ended because its binding was retired`)).length, 1);
+  await tick(t, gateway, 120000);
+  assert.deepEqual(s.attempts.get(id), [FIRST, FIRST + 1000]);
+});
+
+test('status reports an unreadable binding even when it has a failed deleted answer', { timeout: 30000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: FIRST });
+  const s = setup(t);
+  s.admit('unreadable-binding', '5551', 'mismatch');
+  await pass(s.startGateway());
+  assert.equal(s.list()[0]?.interactionId, 'unreadable-binding');
+  s.f.state.db.exec("UPDATE bindings SET generation=9007199254740993 WHERE channel_id='channel'");
+  for (const args of [[], ['--all']]) {
+    const status = await cliStatus(t, s.f, ...args);
+    assert.equal(status.failedDeletedDecisionAnswers, undefined);
+    assert.ok(status.window.unreadable.some(row => row.read === 'binding' && row.id === 'channel'));
+  }
+});
+
+for (const transition of ['unbind and bind again', 'rebind', 'handoff']) {
+  for (const restart of [false, true]) {
+    test(`deleted answer recovery ends after ${transition}${restart ? ' and Gateway restart' : ''}`, { timeout: 30000 }, async t => {
+      t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: FIRST });
+      const s = setup(t, transition === 'handoff' ? { conductorId: 'test-conductor', repoKey: 'repo:test' } : undefined);
+      const previous = s.f.state.getBinding('channel');
+      const id = 'previous-click';
+      s.admit(id, '5551', 'mismatch');
+      let gateway = s.startGateway();
+      await pass(gateway);
+      assert.equal(s.list()[0]?.interactionId, id);
+      assert.equal(gateway.deletedAnswerRetry.ready(id), false);
+
+      switch (transition) {
+        case 'unbind and bind again': {
+          const stderr = t.mock.method(process.stderr, 'write', line => { s.lines.push(String(line)); return true; });
+          try { assert.equal(s.f.state.unbind('channel'), true); }
+          finally { stderr.mock.restore(); }
+          assert.equal(s.f.state.rebind(previous).nativeId, previous.nativeId);
+          break;
+        }
+        case 'rebind':
+          s.f.state.rebind({ ...previous, nativeId: SUCCESSOR_ID });
+          break;
+        case 'handoff':
+          s.f.state.handoffConductor({ ...previous, fromNativeId: previous.nativeId,
+            fromGeneration: previous.generation, nativeId: SUCCESSOR_ID, handoffId: 'conductor-handoff' });
+          break;
+      }
+      s.f.state.setBindingReadiness('channel', 'ready');
+      assert.equal(s.f.state.getBinding('channel').generation, previous.generation + 1);
+      s.failures.delete(id);
+      if (restart) {
+        await gateway.stop();
+        s.f.state.close();
+        s.f.state = new SurfaceState(s.f.dbPath);
+        gateway = s.startGateway();
+      }
+      const recovery = t.mock.method(gateway, 'startDecisionRecovery');
+      const native = t.mock.method(gateway.consumer, 'processAccepted');
+      const statusBeforePass = await cliStatus(t, s.f);
+      const allBeforePass = await cliStatus(t, s.f, '--all');
+      const before = Date.now();
+      t.mock.timers.setTime(before + 1000);
+      await pass(gateway);
+      assert.deepEqual({ attempts: s.attempts.get(id), failures: s.list() },
+        { attempts: [FIRST], failures: [] });
+      assert.equal(statusBeforePass.failedDeletedDecisionAnswers, undefined);
+      assert.equal(allBeforePass.failedDeletedDecisionAnswers, undefined);
+      assert.equal(s.row(id), undefined);
+      assert.equal(gateway.deletedAnswerRetry.ready(id), true);
+      await tick(t, gateway, 120000);
+      assert.equal(recovery.mock.callCount(), 1, 'retired click left a scheduled pass');
+      for (let i = 0; i < 10; i++) await pass(gateway);
+      assert.deepEqual(s.attempts.get(id), [FIRST]);
+      assert.equal(s.f.state.getMessage(id), null);
+      assert.equal(native.mock.callCount(), 0);
+      assert.deepEqual(s.notices, []);
+      assert.equal(s.lines.filter(line => line.includes(`Decision click ${id} in deleted thread 5551: recovery ended because its binding was retired`)).length, 1);
+      for (const args of [[], ['--all']]) {
+        assert.equal((await cliStatus(t, s.f, ...args)).failedDeletedDecisionAnswers, undefined);
+      }
+
+      s.admit('successor-click', '5552', 'mismatch');
+      await pass(gateway);
+      assert.deepEqual(s.attempts.get('successor-click'), [Date.now()]);
+      assert.deepEqual(s.list().map(failure => failure.interactionId), ['successor-click']);
+      assert.deepEqual(s.attempts.get(id), [FIRST]);
+    });
+  }
+}

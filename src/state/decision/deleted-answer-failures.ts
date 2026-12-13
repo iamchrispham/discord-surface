@@ -1,6 +1,7 @@
 import { escapeCodePoint, isHiddenCodePoint } from '../../hidden-characters';
 import { caughtText } from '../../discord/recovery-fetch';
-import { DECISION_RECEIPT_KINDS, type DecisionStateStore, type RetiredDecisionAnswer } from './types';
+import { activeBindingMatches, bindingIdentity, type BindingIdentity } from '../interaction/origin';
+import { DECISION_RECEIPT_KINDS, type DecisionBinding, type DecisionStateStore, type RetiredDecisionAnswer } from './types';
 
 const PREFIX = 'deleted-decision-answer-failure:';
 const HOUR = 3_600_000;
@@ -10,6 +11,7 @@ interface Failure {
   interactionId: string;
   threadId: string;
   parentChannelId: string;
+  binding?: BindingIdentity;
   threadDeletedAt: string;
   firstFailedAt: number;
   failedTries: number;
@@ -24,6 +26,7 @@ function failureFrom(value: unknown): Failure | null {
     const row = JSON.parse(value);
     if (typeof row?.interactionId !== 'string' || typeof row.threadId !== 'string' ||
       typeof row.parentChannelId !== 'string' || typeof row.threadDeletedAt !== 'string' ||
+      (row.binding !== undefined && row.binding?.channelId !== row.parentChannelId) ||
       !Number.isFinite(row.firstFailedAt) || Math.abs(row.firstFailedAt) > 8.64e15 ||
       !Number.isSafeInteger(row.failedTries) || row.failedTries < 1 || typeof row.lastError !== 'string' ||
       !Number.isFinite(row.hourlyAt) || (row.changedAt !== null && !Number.isFinite(row.changedAt))) return null;
@@ -54,6 +57,12 @@ function duration(failure: Failure, now: number): string {
 const answered = (id: string) => `EXISTS (SELECT 1 FROM receipts WHERE kind=? AND CASE WHEN json_valid(detail)
   THEN json_extract(detail,'$.materialized')=1 AND json_extract(detail,'$.interactionId')=${id} END)`;
 
+function retireIfBindingChanged(state: DecisionStateStore, key: string, failure: Failure | null, binding: DecisionBinding | null): string | null {
+  if (activeBindingMatches(binding, failure?.binding ?? null)) return null;
+  const removed = state.db.prepare('DELETE FROM meta WHERE key=? RETURNING 1').all(key).length > 0;
+  return removed && failure ? `${identifies(failure)}: recovery ended because its binding was retired` : null;
+}
+
 export function recordDeletedAnswerFailure(state: DecisionStateStore, answer: RetiredDecisionAnswer, error: unknown, now: number) {
   const { click, threadDeletedAt } = answer;
   const { interactionId, channelId: threadId } = click;
@@ -61,17 +70,20 @@ export function recordDeletedAnswerFailure(state: DecisionStateStore, answer: Re
   const key = PREFIX + interactionId;
   const lastError = decisionFailureText(error);
   return state.transaction(() => {
-    if (!state.getBinding(parentChannelId)?.active ||
-      state.db.prepare(`SELECT 1 WHERE ${answered('?')}`).all(DECISION_RECEIPT_KINDS.CANONICAL_IMPORT, interactionId).length) {
+    if (state.db.prepare(`SELECT 1 WHERE ${answered('?')}`).all(DECISION_RECEIPT_KINDS.CANONICAL_IMPORT, interactionId).length) {
       return { owed: false, line: null };
     }
     const [row] = state.db.prepare('SELECT value FROM meta WHERE key=?').all(key);
     const old = failureFrom(row?.value);
+    const binding = state.getBinding(parentChannelId);
+    if (!activeBindingMatches(binding, click.binding)) {
+      return { owed: false, line: row ? retireIfBindingChanged(state, key, old, binding) : null };
+    }
     const hourly = old !== null && now - old.hourlyAt >= HOUR;
     const changed = old !== null && lastError !== old.lastError && (old.changedAt === null || now - old.changedAt >= HOUR);
     const log = !old || hourly || changed;
     const failure: Failure = {
-      interactionId, threadId, parentChannelId, threadDeletedAt,
+      interactionId, threadId, parentChannelId, threadDeletedAt, binding: bindingIdentity(click.binding),
       firstFailedAt: old?.firstFailedAt ?? now,
       failedTries: Math.min((old?.failedTries ?? 0) + 1, Number.MAX_SAFE_INTEGER),
       lastError,
@@ -95,15 +107,14 @@ export function clearRecordedDecisionFailure(state: DecisionStateStore, interact
   }
 }
 
-const active = `EXISTS (SELECT 1 FROM bindings WHERE channel_id = CASE WHEN json_valid(meta.value)
-  THEN json_extract(meta.value,'$.parentChannelId') END AND active=1)`;
 const answerRecorded = answered('substr(meta.key, ?)');
 
-export function listDeletedAnswerFailures(state: DecisionStateStore) {
-  return state.db.prepare(`SELECT value FROM meta WHERE key GLOB ? AND ${active} AND NOT ${answerRecorded} ORDER BY key`)
+export function listDeletedAnswerFailures(state: DecisionStateStore, bindings: DecisionBinding[]) {
+  const byChannel = new Map(bindings.map(binding => [binding.channelId, binding]));
+  return state.db.prepare(`SELECT value FROM meta WHERE key GLOB ? AND NOT ${answerRecorded} ORDER BY key`)
     .all(PREFIX + '*', DECISION_RECEIPT_KINDS.CANONICAL_IMPORT, PREFIX.length + 1).flatMap(row => {
       const failure = failureFrom(row.value);
-      if (!failure) return [];
+      if (!failure || !activeBindingMatches(byChannel.get(failure.parentChannelId) ?? null, failure.binding ?? null)) return [];
       const { interactionId, threadId, parentChannelId, threadDeletedAt, firstFailedAt, failedTries, lastError } = failure;
       return [{ interactionId, threadId, parentChannelId, threadDeletedAt,
         firstFailedAt: new Date(firstFailedAt).toISOString(), failedTries, lastError }];
@@ -115,12 +126,13 @@ export function retireDeletedAnswerFailures(state: DecisionStateStore, channelId
   return state.transaction(() => {
     state.db.prepare(`DELETE FROM meta WHERE key GLOB ? AND ${answerRecorded}`)
       .all(PREFIX + '*', DECISION_RECEIPT_KINDS.CANONICAL_IMPORT, PREFIX.length + 1);
-    const filter = channelId === undefined ? [] : [channelId];
-    const channel = filter.length ? `AND CASE WHEN json_valid(value) THEN json_extract(value,'$.parentChannelId')=? END` : '';
-    return state.db.prepare(`DELETE FROM meta WHERE key GLOB ? AND NOT ${active} ${channel} RETURNING value`)
-      .all(PREFIX + '*', ...filter).flatMap(row => {
-        const failure = failureFrom(row.value);
-        return failure ? [`${identifies(failure)}: recovery ended because its binding was retired`] : [];
+    const parent = `CASE WHEN json_valid(value) THEN json_extract(value,'$.parentChannelId') END`;
+    const channel = channelId === undefined ? '' : `AND ${parent}=?`;
+    return state.db.prepare(`SELECT key, value, ${parent} AS parent FROM meta WHERE key GLOB ? ${channel}`)
+      .all<{ key: string; value: unknown; parent: unknown }>(PREFIX + '*', ...(channelId === undefined ? [] : [channelId])).flatMap(row => {
+        const binding = typeof row.parent === 'string' ? state.getBinding(row.parent) : null;
+        const line = retireIfBindingChanged(state, row.key, failureFrom(row.value), binding);
+        return line ? [line] : [];
       });
   });
 }
