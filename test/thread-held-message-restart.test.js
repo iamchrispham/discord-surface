@@ -78,6 +78,111 @@ function setMessages(f, ...ids) {
   return messages;
 }
 
+function heldValue(fields = {}) {
+  return JSON.stringify({ parentChannelId: '1000', generation: 1, earliest: '2021', latest: '2021', ...fields });
+}
+
+function putHeld(state, threadId, value = heldValue()) {
+  state.db.prepare('INSERT INTO meta(key, value) VALUES (?, ?)').run(`held-thread:${threadId}`, value);
+}
+
+function hasHeld(state, threadId) {
+  return Boolean(state.db.prepare('SELECT key FROM meta WHERE key=?').get(`held-thread:${threadId}`));
+}
+
+const malformedRecords = [
+  ['invalid JSON', 'sensitive invalid JSON'],
+  ['missing field', heldValue({ generation: undefined })],
+  ['non-decimal earliest', heldValue({ earliest: 'sensitive non-decimal id' })],
+  ['empty thread ID', heldValue()]
+];
+
+for (const [kind, value] of malformedRecords) {
+  for (const action of ['unbind', 'rebind', 'thread delete']) {
+    test(`${action} succeeds with ${kind} in held records`, OPTIONS, async t => {
+      const warnings = t.mock.method(console, 'warn', () => {});
+      const f = setup(t);
+      const first = f.reopen();
+      await first.start();
+      const parent = first.state.getBinding(f.parent.id);
+      if (action === 'thread delete') {
+        first.state.enrollThread({ threadId: f.child.id, parentChannelId: f.parent.id, guildId: 'guild', adoptionCutoff: '2021' });
+      }
+      const keyId = kind === 'empty thread ID' ? '' : f.child.id;
+      putHeld(first.state, keyId, value);
+
+      if (action === 'unbind') {
+        first.state.unbind(f.parent.id);
+        assert.equal(first.state.getBinding(f.parent.id).active, false);
+      } else if (action === 'rebind') {
+        first.state.rebind({ ...parent, nativeId: SUCCESSOR }, { intakeCutoff: '2023' });
+        assert.equal(first.state.getBinding(f.parent.id).nativeId, SUCCESSOR);
+      } else {
+        first.gateway.boundThreadDelete(f.child);
+        assert.equal(first.state.getThreadEnrollment(f.child.id).active, false);
+        f.setActive([]);
+      }
+      if (action === 'unbind' || (action === 'thread delete' && keyId)) {
+        assert.equal(hasHeld(first.state, keyId), false);
+      }
+
+      await first.gateway.stop();
+      const next = f.reopen();
+      await next.start();
+      assert.equal(hasHeld(next.state, keyId), false);
+      assert.deepEqual(warnings.mock.calls.map(call => call.arguments), [[`Discarded unreadable held message record held-thread:${keyId}`]]);
+    });
+  }
+}
+
+test('an unreadable held record does not block another thread from recovering after restart', OPTIONS, async t => {
+  const warnings = t.mock.method(console, 'warn', () => {});
+  const f = setup(t);
+  const [message] = setMessages(f, '2021');
+  const first = f.reopen();
+  await first.start();
+  putHeld(first.state, '1999', 'sensitive invalid JSON');
+  const restore = failChildLookup(f);
+  first.gateway.boundMessage(message);
+  await drain(first);
+  restore();
+  assert.equal(readHeldThread(first.state, f.child.id)?.earliest, message.id);
+  await first.gateway.stop();
+
+  const next = f.reopen();
+  await next.start();
+  await drain(next);
+  assert.equal(hasHeld(next.state, '1999'), false);
+  assert.deepEqual(f.dispatched.map(item => item.id), [message.id]);
+  assert.deepEqual(warnings.mock.calls.map(call => call.arguments), [['Discarded unreadable held message record held-thread:1999']]);
+});
+
+for (const blocked of [null, '', '3000']) {
+  test(`startup prunes held rows independently${blocked === null ? '' : ` when deletion of key held-thread:${blocked} fails`}`, OPTIONS, async t => {
+    const warnings = t.mock.method(console, 'warn', () => {});
+    const f = setup(t);
+    f.setActive([]);
+    const next = f.reopen();
+    putHeld(next.state, '');
+    putHeld(next.state, '3000', heldValue({ parentChannelId: '9999' }));
+    putHeld(next.state, '3001', heldValue({ parentChannelId: '9999' }));
+    putHeld(next.state, '3002');
+    if (blocked !== null) {
+      next.state.db.exec(`CREATE TEMP TRIGGER refuse_prune BEFORE DELETE ON meta
+        WHEN OLD.key = 'held-thread:${blocked}' BEGIN SELECT RAISE(FAIL, 'simulated held prune failure'); END`);
+    }
+    await next.start();
+    assert.equal(hasHeld(next.state, ''), blocked === '');
+    assert.equal(hasHeld(next.state, '3000'), blocked === '3000');
+    assert.equal(hasHeld(next.state, '3001'), false);
+    assert.equal(readHeldThread(next.state, '3002')?.earliest, '2021');
+    assert.deepEqual(warnings.mock.calls.map(call => call.arguments), [[blocked === ''
+      ? 'Could not discard unreadable held message record held-thread:'
+      : 'Discarded unreadable held message record held-thread:']]);
+    if (blocked === '3000') assert.ok(f.logs.some(line => line.includes('held thread cleanup for 3000 failed')));
+  });
+}
+
 function failChildLookup(f) {
   const fetch = f.client.channels.fetch;
   f.client.channels.fetch = async id => {
@@ -203,6 +308,10 @@ for (const stopAt of ['record', 'enrollment']) {
     });
     const readsBefore = f.fetched.length;
     first.gateway.boundMessage(message);
+    if (stopAt === 'record') {
+      assert.equal(first.gateway.stopping, true);
+      assert.equal(first.gateway.autoEnrollments.has(f.child.id), false, 'the record commit observer stopped the Gateway');
+    }
     const { record, enrollment } = await Promise.race([
       reached.promise, drain(first).then(() => assert.fail(`did not reach the ${stopAt} commit`))
     ]);
@@ -314,6 +423,30 @@ for (const transition of ['rebind', 'handoff', 'mixed rebind']) {
   });
 }
 
+for (const restart of [false, true]) {
+  test(`an unfenced rebind ${restart ? 'drops the restart record' : 'can still deliver the message held in memory'}`, OPTIONS, async t => {
+    const f = setup(t);
+    const [held, later] = setMessages(f, '2021', '2030');
+    const first = await leaveHeld(f, held);
+    const parent = first.state.getBinding(f.parent.id);
+    first.state.rebind({ ...parent, nativeId: SUCCESSOR });
+
+    let live = first;
+    if (restart) {
+      await first.gateway.stop();
+      live = f.reopen();
+      await live.start();
+      await drain(live);
+      assert.equal(readHeldThread(live.state, f.child.id), null);
+      assert.deepEqual(f.dispatched, []);
+    }
+    live.gateway.boundMessage(later);
+    await drain(live);
+    const expected = restart ? [later.id] : [held.id, later.id];
+    assert.deepEqual(f.dispatched.map(item => [item.id, item.nativeId]), expected.map(id => [id, SUCCESSOR]));
+  });
+}
+
 for (const ending of ['delete event', 'disqualification', 'unbind', 'explicit enrollment']) {
   test(`a held record ends at ${ending}`, OPTIONS, async t => {
     const f = setup(t);
@@ -384,7 +517,77 @@ test('a scan that runs out of time before reaching the thread leaves the record 
   assert.deepEqual(f.dispatched.map(item => item.id), [message.id]);
 });
 
-test('100 distinct restart records are retained and an additional thread gets a slot after a deletion', OPTIONS, async t => {
+function fillHeldRecords(state, { count = 100, first = 3000 } = {}) {
+  const ids = Array.from({ length: count }, (_, index) => String(first + index));
+  ids.forEach((id, index) => {
+    const earliest = String(4000 + index);
+    putHeld(state, id, heldValue({ earliest, latest: earliest }));
+  });
+  return ids;
+}
+
+test('at capacity the new held thread recovers once after restart and evicts the oldest latest ID', OPTIONS, async t => {
+  const f = setup(t);
+  const [message] = setMessages(f, '6000');
+  const first = f.reopen();
+  await first.start();
+  const previous = ['3000', '3001', ...fillHeldRecords(first.state, { count: 98, first: 3002 })];
+  putHeld(first.state, '3000', heldValue({ earliest: '800', latest: '5000' }));
+  putHeld(first.state, '3001', heldValue({ earliest: '900', latest: '999' }));
+  const restore = failChildLookup(f);
+  first.gateway.boundMessage(message);
+  await drain(first);
+  restore();
+  await first.gateway.stop();
+
+  const next = f.reopen();
+  assert.equal(listHeldThreads(next.state).length, 100);
+  await next.start();
+  await drain(next);
+  assert.deepEqual(f.dispatched.map(item => item.id), [message.id]);
+  next.gateway.boundMessage(message);
+  await drain(next);
+  assert.deepEqual(f.dispatched.map(item => item.id), [message.id]);
+  assert.deepEqual(listHeldThreads(next.state).map(record => record.threadId).sort(), previous.filter(id => id !== '3001'));
+  assert.deepEqual(f.logs.filter(line => line.includes('evicted held thread')),
+    ['thread enrollment for 2000: evicted held thread 3001 at the 100-record limit (earliest message 900)']);
+});
+
+test('updating a held thread at capacity preserves every record', OPTIONS, async t => {
+  const f = setup(t);
+  const [message] = setMessages(f, '5200');
+  const first = f.reopen();
+  await first.start();
+  const previous = fillHeldRecords(first.state, { count: 99 });
+  putHeld(first.state, f.child.id, heldValue({ earliest: '4900', latest: '5100' }));
+  const restore = failChildLookup(f);
+  first.gateway.boundMessage(message);
+  await drain(first);
+  restore();
+  assert.deepEqual(listHeldThreads(first.state).map(record => record.threadId).sort(), [f.child.id, ...previous]);
+  assert.equal(readHeldThread(first.state, f.child.id)?.latest, message.id);
+  assert.ok(f.logs.every(line => !line.includes('evicted held thread')));
+});
+
+test('a failed new hold rolls back the eviction and logs the write failure', OPTIONS, async t => {
+  const f = setup(t);
+  const [message] = setMessages(f, '6000');
+  const first = f.reopen();
+  await first.start();
+  const previous = fillHeldRecords(first.state);
+  first.state.db.exec(`CREATE TEMP TRIGGER refuse_new_held BEFORE INSERT ON meta
+    WHEN NEW.key = 'held-thread:2000' BEGIN SELECT RAISE(FAIL, 'simulated new held write failure'); END`);
+  const restore = failChildLookup(f);
+  first.gateway.boundMessage(message);
+  await drain(first);
+  restore();
+  assert.deepEqual(listHeldThreads(first.state).map(record => record.threadId).sort(), previous);
+  assert.equal(first.gateway.autoEnrollmentRetries.get(f.child.id)?.waiting[0]?.id, message.id);
+  assert.ok(f.logs.every(line => !line.includes('evicted held thread')));
+  assert.ok(f.logs.some(line => line.includes('could not save held message 6000: simulated new held write failure')));
+});
+
+test('150 distinct held threads retain the newest 100 restart records', OPTIONS, async t => {
   const f = setup(t);
   const first = f.reopen();
   await first.start();
@@ -393,18 +596,12 @@ test('100 distinct restart records are retained and an additional thread gets a 
     if (id !== f.parent.id) throw new Error('simulated enrollment lookup failure');
     return fetch(id);
   };
-  const outstanding = Array.from({ length: 101 }, (_, index) => {
+  const outstanding = Array.from({ length: 150 }, (_, index) => {
     const thread = Object.assign(f.makeChannel(String(3000 + index), f.child.type), { ownerId: 'operator' });
     return f.message(String(4000 + index), thread);
   });
-  const extra = outstanding.at(-1);
   for (const message of outstanding) first.gateway.boundMessage(message);
-  assert.equal(listHeldThreads(first.state).length, 100);
-  assert.equal(readHeldThread(first.state, extra.channelId), null);
-  assert.ok(f.logs.some(line => line.includes('message 4100 has no restart record')));
   await drain(first);
-  first.gateway.boundThreadDelete(outstanding[0].channel);
-  first.gateway.boundMessage(extra);
-  assert.equal(listHeldThreads(first.state).length, 100);
-  assert.equal(readHeldThread(first.state, extra.channelId)?.earliest, extra.id);
+  assert.deepEqual(listHeldThreads(first.state).map(record => record.threadId).sort(),
+    outstanding.slice(50).map(message => message.channelId));
 });

@@ -329,6 +329,7 @@ const LOGGED_CATCHES = {
   },
   'src/discord/held-thread-enrollment.js': {
     'thread enrollment for': 'a failed discard leaves the record for a subsequent scan or live event to revalidate',
+    'held thread cleanup for': 'a failed cleanup leaves that record for the next scan and continues checking the other threads',
     'thread enrollment for #2': 'the read falls back to the live candidate or waiting list, and a subsequent scan can read the record again',
     'thread enrollment for #3': 'the current attempt can keep the live message in memory and recover from Discord history'
   },

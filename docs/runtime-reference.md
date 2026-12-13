@@ -44,9 +44,14 @@ marker, an eligible live message starts enrollment at the earliest eligible held
 The Gateway saves one restart record per held thread before attempting enrollment. The record
 contains Discord IDs and the parent binding generation. If the Gateway stops before enrollment,
 the next successful active-thread scan uses the record to read forward from the first eligible
-held message. A later live message also uses the saved boundary. Missing or archived threads keep
-their records until they can be found again. The Gateway discards records for confirmed deletions,
-disqualified threads, and unbound parents. The current binding fence still excludes older messages.
+held message. A later live message also uses the saved boundary. Missing or archived threads can
+keep their records until they are found again or the store needs the slot. The Gateway discards
+records for confirmed deletions, disqualified threads, and unbound parents. It also discards
+unreadable records, including invalid JSON, invalid fields and empty thread IDs, and logs the
+record key without its contents. The current binding fence still excludes older messages.
+A binding change without a recorded fence discards the prior restart record, while a Gateway
+that keeps running can still deliver the message held in memory to the next session
+([#709](https://github.com/iamchrispham/discord-surface/issues/709)).
 
 Rebind and handoff post a short-lived Discord message as a fence. The command has 30 seconds
 from Discord login to read the channel, post the fence and check any required history.
@@ -97,9 +102,12 @@ the held messages without a destination. The Gateway names them when it next han
 list or stops.
 
 A thread holds at most 100 messages in memory. The Gateway logs messages past that limit and
-can read them from Discord history. The store holds at most 100 restart records. When the store is
-full or a write fails, the Gateway logs the missing restart protection and can still enroll while
-it runs. When 100 outstanding threads hold memory slots, it schedules a discovery scan for that parent.
+can read them from Discord history. The store holds at most 100 restart records. At capacity,
+a new thread's record replaces the one whose latest message has the oldest ID. The Gateway logs
+the evicted thread and its earliest message ID. The evicted thread can lose restart recovery.
+Updating a thread's existing record leaves the other records in place. If the write fails,
+the Gateway logs the failure and can still enroll while it runs. When 100 outstanding threads
+hold memory slots, it schedules a discovery scan for that parent.
 An older thread without a restart record can miss its first message if the Gateway stops before
 enrollment. Once enrollment commits, the thread's history cursor takes over and repeated Discord
 events for messages already taken in are deduplicated. Recovery after a restart depends on Discord
