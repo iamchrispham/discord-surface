@@ -325,7 +325,13 @@ const LOGGED_CATCHES = {
     'Could not read pending decision notices for deleted thread': 'the deletion is recorded and the notice scheduler retries the read',
     'Deferred ordinary handoff recovery failed': 'the pending handoff poll requeues its channels from the database',
     'Claude endpoint recovery failed': HANDS_OFF,
-    'thread enrollment for': 'no enrollment was written, and its held messages wait for the next message in the thread, whose attempt starts at the earliest'
+    'thread enrollment for': 'no enrollment was written, and a later attempt can recover from the durable record or the in-memory hold'
+  },
+  'src/discord/held-thread-enrollment.js': {
+    'thread enrollment for': 'a failed discard leaves the record for a subsequent scan or live event to revalidate',
+    'held thread cleanup for': 'a failed cleanup leaves that record for the next scan and continues checking the other threads',
+    'thread enrollment for #2': 'the read falls back to the live candidate or waiting list, and a subsequent scan can read the record again',
+    'thread enrollment for #3': 'the current attempt can keep the live message in memory and recover from Discord history'
   },
   'src/discord/lifecycle.js': {
     'Discord application command registration failed': 'registers the slash command and holds no custody'
@@ -345,6 +351,7 @@ const LOGGED_CATCHES = {
     'Discord accepted custody recovery retry failed': HANDS_OFF
   },
   'src/discord/startup-thread-enrollment.js': {
+    'startup held thread cleanup failed': 'the records remain guarded by the current route and are checked again at the next startup',
     'startup thread enrollment for': 'Discord retains the messages while transport recovery retries fenced discovery',
     'startup thread scan for': 'a failed listing is retried by fenced transport recovery or the next startup scan'
   }

@@ -41,6 +41,17 @@ if the handoff has ended. The startup scan uses the full recovery timeout and ca
 before normal recovery begins if Discord does not respond. A scan deadline in the log followed
 by a fast recovery pass is a reason to revisit that scan budget. For a thread older than the
 marker, an eligible live message starts enrollment at the earliest eligible held message.
+The Gateway saves one restart record per held thread before attempting enrollment. The record
+contains Discord IDs and the parent binding generation. If the Gateway stops before enrollment,
+the next successful active-thread scan uses the record to read forward from the first eligible
+held message. A later live message also uses the saved boundary. Missing or archived threads can
+keep their records until they are found again or the store needs the slot. The Gateway discards
+records for confirmed deletions, disqualified threads, and unbound parents. It also discards
+unreadable records, including invalid JSON, invalid fields and empty thread IDs, and logs the
+record key without its contents. The current binding fence still excludes older messages.
+A binding change without a recorded fence discards the prior restart record, while a Gateway
+that keeps running can still deliver the message held in memory to the next session
+([#709](https://github.com/iamchrispham/discord-surface/issues/709)).
 
 Rebind and handoff post a short-lived Discord message as a fence. The command has 30 seconds
 from Discord login to read the channel, post the fence and check any required history.
@@ -82,22 +93,25 @@ held in Discord history. After access returns, the operator runs
 after access returns is tracked in [#693](https://github.com/iamchrispham/discord-surface/issues/693).
 Discord's Unknown Channel response retires the thread.
 
-A thread that predates the discovery marker still needs an eligible live message to enroll
-([#688](https://github.com/iamchrispham/discord-surface/issues/688)). A thread that reopens after a
-completed listing may wait for a live event if the Gateway missed the event that would enroll it
+A thread that predates the discovery marker needs a held-message record or an eligible live message
+to enroll. A thread that reopens after a completed listing may wait for a live event if the Gateway
+missed the event that would enroll it
 ([#691](https://github.com/iamchrispham/discord-surface/issues/691)).
 An unbind on its own leaves
 the held messages without a destination. The Gateway names them when it next handles the
 list or stops.
 
-A thread holds at most 100 messages. The Gateway logs each message past the limit and can read
-it from Discord history when enrollment succeeds. On stop, it names each held message still in
-memory. If 100 outstanding threads already hold slots, the Gateway logs the next message and
-schedules a discovery scan for that parent. The scan can enroll the eligible thread directly,
-even if all slots are still occupied. Eligible messages remain in Discord history.
-Startup can recover them from discoverable threads. An older thread waits for its first
-eligible live message after restart. Earlier
-messages stay in Discord history. Threads created by anyone
+A thread holds at most 100 messages in memory. The Gateway logs messages past that limit and
+can read them from Discord history. The store holds at most 100 restart records. At capacity,
+a new thread's record replaces the one whose latest message has the oldest ID. The Gateway logs
+the evicted thread and its earliest message ID. The evicted thread can lose restart recovery.
+Updating a thread's existing record leaves the other records in place. If the write fails,
+the Gateway logs the failure and can still enroll while it runs. When 100 outstanding threads
+hold memory slots, it schedules a discovery scan for that parent.
+An older thread without a restart record can miss its first message if the Gateway stops before
+enrollment. Once enrollment commits, the thread's history cursor takes over and repeated Discord
+events for messages already taken in are deduplicated. Recovery after a restart depends on Discord
+history returning the held message. Threads created by anyone
 else or by a bot, private threads, forum posts, and threads under an unbound or inactive channel
 are not enrolled automatically. A thread that was enrolled before, including one whose enrollment
 ended, comes back only through `thread-enroll` or, for a recorded ticket thread, `thread-open`.
