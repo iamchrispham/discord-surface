@@ -28,6 +28,29 @@ const facade = () => require(path.join(root, 'src/state/thread-enrollment.js'));
 const contracts = () => require(path.join(root, 'dist/state/thread-enrollment/contracts.js'));
 const handlers = () => require(path.join(root, 'dist/state/thread-enrollment/handlers.js'));
 
+// Keys computed at runtime are outside this source inventory.
+function literalText(node) {
+  if (!node) return undefined;
+  if (ts.isStringLiteralLike(node) || ts.isTemplateHead(node) ||
+      ts.isTemplateMiddle(node) || ts.isTemplateTail(node) || ts.isRegularExpressionLiteral(node)) return node.text;
+  if (ts.isParenthesizedExpression(node)) return literalText(node.expression);
+  if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+    const left = literalText(node.left);
+    const right = literalText(node.right);
+    if (left !== undefined && right !== undefined) return left + right;
+  }
+  if (ts.isTemplateExpression(node)) {
+    let text = node.head.text;
+    for (const { expression, literal } of node.templateSpans) {
+      const value = literalText(expression);
+      if (value === undefined) return undefined;
+      text += value + literal.text;
+    }
+    return text;
+  }
+  return undefined;
+}
+
 test('facade preserves the public export set', () => {
   assert.deepEqual(exportsOf(parse('src/state/thread-enrollment.ts')).sort(), [...baseline.publicExports].sort());
 });
@@ -85,7 +108,7 @@ test('thread state writers and unavailable decisions stay in their enrollment ow
         if (ts.isCallExpression(node)) {
           const spelling = node.expression.getText(tree);
           const values = [...node.arguments].map(argument => argument.getText(tree));
-          const sql = /\.(?:prepare|exec)$/.test(spelling) ? values[0] || '' : '';
+          const sql = /\.(?:prepare|exec)$/.test(spelling) ? literalText(node.arguments[0]) ?? values[0] ?? '' : '';
           if ((/\bmarkThreadBoundary$/.test(spelling) || spelling === 'boundary') &&
               values.some(value => /\b(UNAVAILABLE|failedThreadLookupState|failedDeliveryLookupState)\b|^'unavailable'$/.test(value))) {
             sites.push('unavailable');
@@ -119,7 +142,7 @@ test('thread state writers and unavailable decisions stay in their enrollment ow
 });
 
 test('refusal metadata keys and writes stay in their owners', () => {
-  const namespace = /^(?:thread-access-refused:|thread-refusal-budget$|thread-refusal-message:)/;
+  const namespace = /thread-access-refused:|thread-refusal-budget|thread-refusal-message:/;
   const owner = 'src/state/thread-enrollment/refusals.ts';
   const held = 'src/state/thread-enrollment/refused-messages.js';
   const found = {};
@@ -129,9 +152,10 @@ test('refusal metadata keys and writes stay in their owners', () => {
     const tree = parse(file);
     const sites = [];
     function scan(node) {
-      if ((ts.isStringLiteralLike(node) || ts.isTemplateHead(node)) && namespace.test(node.text)) sites.push('refusal key');
+      if (namespace.test(literalText(node) ?? '')) sites.push('refusal key');
       if (ts.isCallExpression(node) && [owner, held].includes(file) && /\.(?:prepare|exec)$/.test(node.expression.getText(tree)) &&
-          /\b(?:INSERT(?: OR \w+)? INTO|UPDATE|DELETE FROM)\s+meta\b/i.test(node.arguments[0]?.getText(tree))) {
+          /\b(?:INSERT(?: OR \w+)? INTO|UPDATE|DELETE FROM)\s+meta\b/i.test(
+            literalText(node.arguments[0]) ?? node.arguments[0]?.getText(tree) ?? '')) {
         let writer = node.parent;
         while (writer && !ts.isFunctionDeclaration(writer)) writer = writer.parent;
         sites.push(`meta writer: ${writer?.name?.text}`);
