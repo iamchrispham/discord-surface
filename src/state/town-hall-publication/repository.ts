@@ -279,6 +279,39 @@ export function confirmTownHallPublication(
 
 type Liveness = 'matching-live' | 'indeterminate' | 'absent';
 
+export function settleUnknownTownHallRoomPart(
+  deps: TownHallPublicationReadDependencies & Pick<TownHallPublicationDependencies, 'BindingError'>,
+  state: TownHallPublicationStateStore,
+  broadcast: TownHallBroadcastSnapshot,
+  partId: string,
+  attemptId: string,
+  evidence: { messageId: string; nonce: string } | null
+): TownHallPublication {
+  const { journalKey, plan } = broadcast;
+  const parts = partPlanFor(deps, journalKey, plan);
+  const entry = parts.find(candidate => candidate.part.partId === partId);
+  if (!entry) throw new deps.BindingError(INVALID_PART_MESSAGE);
+  const { context } = entry;
+  return state.transaction(() => {
+    const set = publicationSetFrom(deps, state, journalKey, parts);
+    const current = set.parts.find(part => part.partId === partId)?.publication;
+    if (!current?.owner || current.status !== DIRECT_POST_OUTCOMES.UNKNOWN || current.attemptId !== attemptId) {
+      throw new deps.BindingError(CONFIRM_REFUSED_MESSAGE);
+    }
+    if (evidence) {
+      if (!evidence.messageId || evidence.nonce !== context.nonce ||
+          set.parts.some(part => part.publication.messageId === evidence.messageId)) {
+        throw new deps.BindingError(CONFIRM_REFUSED_MESSAGE);
+      }
+      appendEvent(state, context, TOWN_HALL_PUBLICATION_EVENTS.CONFIRMED, attemptId, current.owner,
+        { messageId: evidence.messageId, guildId: context.guildId, channelId: context.channelId });
+    } else {
+      appendEvent(state, context, TOWN_HALL_PUBLICATION_EVENTS.CONFIRMED_NOT_SENT, attemptId, current.owner, {});
+    }
+    return publicationOf(context, decodePublication(deps, state, context).projection);
+  });
+}
+
 function classifyLiveness(
   deps: TownHallPublicationDependencies,
   state: TownHallPublicationStateStore,

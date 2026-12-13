@@ -2145,6 +2145,69 @@ refused before sending. Terminal sent/unknown recovery still accepts its origina
 identity without resending. Legacy result compatibility uses the latest outcome per attempt,
 excludes preflight receipts, and matches the exact original child or its signed parent.
 
+### Send a town hall instruction
+
+`town-hall-send`, `town-hall-status` and `town-hall-withdraw` take the same
+caller flags as `agent-send`: `--provider`, `--channel-id` (the binding's
+parent channel), `--agent-thread-id` (its enrolled thread), `--native-id` and
+`--generation`. Each command takes `--broadcast-id`. An ordinary binding also
+requires a matching live caller. Recipients must be ready enrolled threads in
+the same guild and local store.
+
+Start with `town-hall-send --town-hall CHANNEL_ID --recipients-file FILE
+--text-file FILE` and exactly one of `--deadline TIME` or `--no-deadline`.
+`TIME` is an ISO 8601 time with `Z` or a UTC offset. The sender chooses because
+a late instruction and a missed instruction can each cause harm. The recipients
+file is a regular UTF-8 JSON file of at most 2,048 bytes containing an array of
+`agent-address` envelopes or their addresses. The text file is a regular UTF-8
+file of at most 10,000 bytes.
+
+The sender completes the room post before it posts to any recipient. A refusal
+in the room stops the send. A changed recipient is recorded and skipped. For a
+child whose recipient is temporarily unready or whose post Discord definitely
+refused with 400, 403 or 404, the sender records the reason and continues. An
+unknown outcome, global rate limit, 401, withdrawal
+or expiry stops the send. For a local rate limit, the sender waits as long as
+Discord asks, up to 60 seconds of waiting across the run. It stops before a wait
+that would exceed the remainder.
+
+Rerun with just the caller flags and broadcast ID to use the saved plan. If you
+supply the plan flags again, the room, text, recipients and deadline must match.
+A rerun tries known unsent posts and leaves unknown posts for `recover`. The send
+exits 0 when every child was posted and 1 otherwise. **Posted is not delivered.**
+
+`town-hall-status` reads the same progress for your broadcast without posting.
+`town-hall-withdraw` records the withdrawal once and reports for each recipient
+whether the instruction stopped, may still arrive or is already in its session.
+A repeated withdrawal reports `recorded: false`. Both commands exit 0 when they
+can read or update your broadcast, and 1 on refusal or failure.
+
+| Recipient state | Meaning |
+| --- | --- |
+| Planned | The saved plan names the recipient and no post outcome has been recorded. |
+| Posted | Discord accepted the child message. |
+| Not sent | The sender knows the child was not posted. The row includes the reason. |
+| Outcome unknown | The sender cannot tell whether Discord accepted the child. Use the row's recovery flags. |
+| Held | The receiver kept the child and reports its cause and next retry. |
+| Accepted | The receiver recorded the instruction for native delivery. |
+| Possibly delivered | A request or native dispatch is in flight or its result is uncertain. |
+| Submitted | The native session received the instruction. |
+| Acknowledged | The native session acknowledged the instruction. |
+| Ended | The instruction expired, was withdrawn, was refused at intake, or the recipient changed. |
+
+For an unknown room part or child, use the `recover` command and flags printed
+with that post. They identify the broadcast ID, journal key, attempt, and either
+the room part or recipient packet ID. Use `--resolution sent` with the confirmed
+Discord message ID and matching nonce or `--resolution not_sent` when you have
+confirmed the post was never made. Recovery writes local evidence. It sends no
+message. A `not_sent` settlement makes the post eligible for the next send.
+
+`status` and `status --all` list unfinished broadcasts of any age under
+`townHallBroadcasts`, with recipient counts by state and whether a post needs
+`recover`. A broadcast is finished when every recipient is acknowledged or
+ended, or after withdrawal or expiry when no recipient is outcome unknown or
+possibly delivered. An unreadable broadcast is listed alongside the readable ones.
+
 ### Town hall intake
 
 The receiving Gateway keeps a signed town hall child when its room publication is incomplete,

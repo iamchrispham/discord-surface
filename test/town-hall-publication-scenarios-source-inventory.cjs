@@ -34,9 +34,9 @@ const PUBLICATION_EVENT_CONSUMER_ALLOWLIST = PUBLICATION_OWNER_FILE_LIST;
 const FINITE_PUBLICATION_VALUES = Object.freeze([
   'planned', 'claimed', 'in_flight', 'sent', 'not_sent', 'rejected', 'rate_limited', 'unknown', 'stale'
 ]);
-const PUBLICATION_EVENT_VOCABULARY = Object.freeze(['reserved', 'in_flight', 'outcome', 'confirmed']);
+const PUBLICATION_EVENT_VOCABULARY = Object.freeze(['reserved', 'in_flight', 'outcome', 'confirmed', 'confirmed_not_sent']);
 const PUBLICATION_PREFIX_LITERALS = Object.freeze(['town-hall-publication/v1:', 'town-hall-instruction/v1:']);
-const APPEND_EVENT_CALL_COUNT = 5;
+const APPEND_EVENT_CALL_COUNT = 7;
 const RETRYABLE_OUTCOME_REFS = Object.freeze([
   'DIRECT_POST_OUTCOMES.NOT_SENT',
   'DIRECT_POST_OUTCOMES.REJECTED',
@@ -233,7 +233,7 @@ function analyzePublicationOwnership(records) {
   const recordsByFile = new Map(records.map(record => [record.file, record]));
   const typesRecord = recordsByFile.get(PUBLICATION_OWNER_FILES.types);
 
-  // 1. exactly one appendEvent definition and exactly five callers.
+  // 1. One appendEvent definition and the enumerated transition callers.
   const appendDefinitions = definitionsNamed('appendEvent');
   if (appendDefinitions.length !== 1) {
     failures.push(`expected exactly one appendEvent definition, found ${appendDefinitions.length}: ${appendDefinitions.map(d => d.file).join(', ') || 'none'}`);

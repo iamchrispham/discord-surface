@@ -139,11 +139,15 @@ test('only message intake, which authorizes every child, calls the town-hall chi
 test('authorization, dispatch and the pre-post check share one town hall delivery policy', () => {
   const call = /(?<!function )\btownHallDeliveryRefusal\s*\(/;
   const authorization = 'src/state/town-hall-journal/authorization.ts';
+  const childPosts = 'src/state/town-hall-journal/child-posts.ts';
   const delivery = 'src/state/town-hall-journal/delivery.ts';
-  assert.deepEqual(productionFilesMatching(call), [authorization, delivery]);
+  const progress = 'src/state/town-hall-journal/progress.ts';
+  assert.deepEqual(productionFilesMatching(call), [authorization, childPosts, delivery, progress]);
   const occurrences = file => fs.readFileSync(path.join(ROOT, file), 'utf8').match(new RegExp(call.source, 'g')).length;
   assert.equal(occurrences(authorization), 1);
+  assert.equal(occurrences(childPosts), 1);
   assert.equal(occurrences(delivery), 2);
+  assert.equal(occurrences(progress), 1);
 });
 
 test('the surface consumer is the sole caller of the signing credential', () => {

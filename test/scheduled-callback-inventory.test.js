@@ -31,7 +31,8 @@ const UNGUARDED = {
   'src/native-transcript.ts': [2, 'scan deadline only rejects and aborts the scan, yield only resolves'],
   'src/native/claude-identity.ts': [2, 'probe deadlines only destroy the socket and reject'],
   'src/native/codex-queue.ts': [2, 'send deadline and kill grace only signal the child and settle'],
-  'src/native/observation.ts': [1, 'sleep only resolves']
+  'src/native/observation.ts': [1, 'sleep only resolves'],
+  'src/town-hall-send.js': [2, 'the abortable wait settles the promise awaited by the sender']
 };
 
 function sourceFiles(directory) {
@@ -129,6 +130,7 @@ const UNGUARDED_LISTENERS = {
   'src/cli/runtime-lifecycle.js': [['SIGINT:inline', 'SIGTERM:inline', 'SIGUSR2:bindingWake.request'],
     'shutdown signals start the async stop, and the wake request reads nothing before its async work, which catches'],
   'src/cli/ticket-thread-commands.js': [['SIGINT:stop', 'SIGINT:stop', 'SIGTERM:stop', 'SIGTERM:stop'], 'CLI process signal handlers only abort'],
+  'src/cli/town-hall-commands.js': [['SIGINT:interrupt', 'SIGTERM:interrupt'], 'CLI process signal handlers only abort'],
   'src/cli/watcher-commands.js': [['SIGINT:handleSignal', 'SIGTERM:handleSignal'], 'CLI process signal handlers only abort'],
   'src/decision-canonical/process.ts': [['error:inline'], 'ignores the child pipe error'],
   'src/discord-interaction.ts': [['abort:relayAbort'], 'only aborts the callback'],

@@ -180,6 +180,7 @@ Commands: mcp, peer-result, configure, bind, ordinary-bind, ordinary-claude-bind
 status, compact-store, recover, board-refresh, thread-enroll, thread-open, thread-archive, provision, handoff, start, stop,
 claude-channel, claude-monitor, native-ack, native-reply, claude-reply, agent-address,
 agent-send, agent-complete, agent-withdraw, watcher-arm, watcher-send, watcher-consume, post, ordinary-post, ordinary-claude-post, claude-post,
+town-hall-send, town-hall-status, town-hall-withdraw,
 post-file-cleanup,
 native-reply-file-cleanup,
 decision-present, courier-guard, table-image, liaison draft
@@ -263,6 +264,11 @@ function printUsage(command) {
   if (command === 'mcp') usage = 'Usage: discord-surface mcp --provider codex|claude [--state-dir DIR] [--db FILE]\n\nRuns authenticated peer tools over stdio. Native caller identity must be available.\n';
   if (command === 'peer-result') usage = 'Usage: discord-surface peer-result --provider codex|claude --correlation-id ID [--state-dir DIR] [--db FILE]\n\nInspect the current native caller\'s correlated replies without acknowledging or completing custody.\n';
   if (command === 'agent-send') usage = AGENT_SEND_USAGE;
+  if (['town-hall-send', 'town-hall-status', 'town-hall-withdraw'].includes(command)) {
+    const caller = '--provider PROVIDER --channel-id PARENT_ID --agent-thread-id THREAD_ID --native-id UUID --generation NUMBER';
+    const plan = '\n  [--town-hall ROOM_ID --recipients-file FILE --text-file FILE (--deadline TIME | --no-deadline)]';
+    usage = `Usage: discord-surface ${command} ${caller} --broadcast-id ID${command === 'town-hall-send' ? plan : ''}\n`;
+  }
   if (command === 'agent-complete') usage = AGENT_COMPLETE_USAGE;
   if (command === 'agent-withdraw') usage = AGENT_WITHDRAW_USAGE;
   if (command === 'watcher-arm') usage = WATCHER_ARM_USAGE;
@@ -388,8 +394,12 @@ function status(args) {
     }
     const { config, readiness, bindings, held, heldSessions, releasedUncertain, endedFailureNotices,
       window, messages, receipts, courierDeliveries } = state.statusHistory({ all: args.all === true });
+    const { listUnfinishedTownHalls } = require('../dist/state/town-hall-journal/progress');
+    const { StateCorruptError, discordNonce } = require('./state');
+    const townHallBroadcasts = listUnfinishedTownHalls({ StateCorruptError, BindingError, discordNonce }, state, MESSAGE_STATES, Date.now());
     print({ config, gateway: gatewayProcessStatus(pathsFor(args)), readiness, bindings, held, heldSessions,
-      ...(releasedUncertain ? { releasedUncertain } : {}), endedFailureNotices, window, messages, receipts, courierDeliveries });
+      ...(releasedUncertain ? { releasedUncertain } : {}), endedFailureNotices, window, messages, receipts, courierDeliveries,
+      ...(townHallBroadcasts.length ? { townHallBroadcasts } : {}) });
   }
   finally { state.close(); }
 }
@@ -555,6 +565,10 @@ async function main() {
         agentThreadId: Object.hasOwn(args, 'agent-thread-id') ? args['agent-thread-id'] : null });
     }
     case 'agent-send': return agentSend(args);
+    case 'town-hall-send':
+    case 'town-hall-status':
+    case 'town-hall-withdraw': return require('./cli/town-hall-commands')
+      .createTownHallCommands({ required, print, openState, assertOrdinaryPostCaller })(command, args);
     case 'agent-complete': return agentComplete(args);
     case 'agent-withdraw': return agentWithdraw(args);
     case 'watcher-arm': return watcherArm(args);
