@@ -12,9 +12,13 @@ const { THREAD_STATES } = require('../src/state/thread-enrollment');
 const options = { timeout: 8000 };
 
 function setup(t, recoveryOptions) {
-  t.mock.method(globalThis, 'fetch', async (_url, { method } = {}) => method === 'PUT'
-    ? new Response(null, { status: 204 })
-    : Response.json({ id: 'simulated-discord-receipt' }));
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (_url, { method } = {}) => {
+    requests.push(method);
+    return method === 'PUT'
+      ? new Response(null, { status: 204 })
+      : Response.json({ id: 'simulated-discord-receipt' });
+  });
   const f = fixture(t, recoveryOptions);
   const { secretFile } = f.state.requireConfig();
   fs.writeFileSync(secretFile, 'DISCORD_TOKEN=disposable-test-token\n', { mode: 0o600 });
@@ -37,7 +41,7 @@ function setup(t, recoveryOptions) {
     return f.fetchThreads(guildId, request);
   } };
   return Object.assign(f, {
-    listings, activeThreads, fetchThreads,
+    listings, activeThreads, fetchThreads, requests,
     start: () => f.gateway.start(secretFile),
     disconnect: () => f.listeners.get('shardDisconnect')({}, 0),
     reconnect: (event = 'shardReady') => f.listeners.get(event)(0),
@@ -99,6 +103,68 @@ function stallListing(f, reply = () => f.activeThreads('guild')) {
     return reply();
   };
   return { entered: entered.promise, release: release.resolve };
+}
+
+async function assertStoppedAndRestart(f, t, listingCount, enrolled, releaseListing) {
+  await f.gateway.stop();
+  releaseListing?.();
+  assert.equal(f.gateway.inFlight.size, 0);
+  assert.equal(f.gateway.controllers.size, 0);
+  assert.equal(f.gateway.pendingHandoffRecoveryPollTimer, null);
+  assert.equal(f.gateway.acknowledgments, null);
+  assert.equal(f.listeners.size, 0);
+  await f.gateway.recoveryHandoff.idle();
+  t.mock.timers.tick(60_000);
+  await drain(f);
+  assert.equal(f.listings.length, listingCount);
+  assert.deepEqual(f.counts().enrolled, enrolled);
+  assert.deepEqual([f.dispatched, f.sends, f.reactions, f.requests], [[], [], [], []]);
+
+  f.replaceStoppedGateway();
+  await f.start();
+  for (let pass = 0; pass < 2; pass++) {
+    await f.gateway.reconcilePending(new Date().toISOString(), { allowPaused: true, readyOnly: true });
+    await drain(f);
+  }
+  assert.equal(f.listings.length, listingCount + 1);
+  assert.deepEqual(f.counts().enrolled, [f.child.id]);
+  assert.deepEqual(f.counts().dispatched, ['2021']);
+}
+
+for (const phase of ['listing still in flight', 'thread already enrolled']) {
+  test(`startup intake disconnect with ${phase} leaves discovery to the next start`, options, async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+    const resume = Promise.withResolvers();
+    t.after(resume.resolve);
+    const f = setup(t, { timeoutMs: 1000 });
+    f.reopen();
+    const listing = phase === 'listing still in flight' ? stallListing(f) : null;
+    const recovery = Promise.withResolvers();
+    const recoverInbound = f.gateway.recoverInbound;
+    f.gateway.recoverInbound = async function (...args) {
+      recovery.resolve(args[1]);
+      await resume.promise;
+      return recoverInbound.apply(this, args);
+    };
+    if (listing) t.after(listing.release);
+    const failure = assert.rejects(f.start(), {
+      message: 'Discord disconnected during startup intake recovery'
+    });
+    if (listing) {
+      const signal = await listing.entered;
+      t.mock.timers.tick(1000);
+      assert.equal(signal.aborted, true);
+    }
+    assert.equal(await recovery.promise, 'startup');
+    const enrolled = listing ? [] : [f.child.id];
+    assert.deepEqual(f.counts().enrolled, enrolled);
+    f.disconnect();
+    await f.reconnect();
+    await f.reconnect();
+    resume.resolve();
+    await failure;
+    await assertStoppedAndRestart(f, t, 1, enrolled, listing?.release);
+  });
 }
 
 for (const event of ['shardReady', 'shardResume']) {
@@ -312,6 +378,7 @@ for (const failure of ['403', '429', 'timeout', 'network']) {
 }
 
 test('stop aborts a reconnect listing and discards the queued repeat', options, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
   const f = setup(t, { timeoutMs: 30_000 });
   await f.start();
   f.disconnect();
@@ -323,9 +390,25 @@ test('stop aborts a reconnect listing and discards the queued repeat', options, 
   const signal = await listing.entered;
   f.disconnect();
   await f.reconnect();
-  await f.gateway.stop();
-  assert.equal(signal.aborted, true);
-  assert.equal(f.gateway.inFlight.size, 0);
-  assert.deepEqual(f.counts(), { listings: ['guild', 'guild'], enrolled: [], dispatched: [] });
-  listing.release();
+  await assertStoppedAndRestart(f, t, 2, [], () => {
+    listing.release();
+    assert.equal(signal.aborted, true);
+  });
+});
+
+test('stop clears reconnect listing backoff and startup recovers the message', options, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const f = setup(t);
+  await f.start();
+  f.disconnect();
+  f.reopen();
+  const fetchThreads = f.fetchThreads;
+  f.fetchThreads = async () => {
+    f.fetchThreads = fetchThreads;
+    throw Object.assign(new Error('test rate limit'), { status: 429, retryAfterMs: 2500 });
+  };
+  await f.reconnect();
+  await drain(f);
+  assert.equal(f.gateway.recoveryHandoff.keys().length, 1);
+  await assertStoppedAndRestart(f, t, 2, []);
 });
