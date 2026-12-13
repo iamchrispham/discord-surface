@@ -1113,34 +1113,36 @@ If the original delivery did not record a recipient, the Gateway offers the mess
 verified, ready listener both at startup and on a binding wake. A listener that attached while
 the Gateway was down can receive the message at startup. The Gateway sends no recovery offer
 when the listener it checks reports no instance identity. Relaunch its session with a release
-that reports an instance identity so the listener can pass the check. The offer does not name
-a listener instance, so a replacement between the check and the offer can still receive it,
-even if the replacement reports no identity. [Issue #682](https://github.com/iamchrispham/discord-surface/issues/682)
-tracks this race.
+that reports an instance identity so the listener can pass the check. The offer names the
+listener instance that passed the check. A replacement that supports addressed offers refuses
+it. A replacement from an earlier release that lacks address support, including one that
+reports no instance identity, can accept it.
 
 Listeners that support repeat suppression remember the last 64 notification entries. They
 suppress a repeat for the same message and generation while they remember it. If that entry
 has been evicted, or the listener predates repeat suppression, the same message ID can appear
-again. Until the session acknowledges or replies, the Gateway offers the message once per
-listener instance. Replacing the listener more than once can notify the session more than
-twice. An acknowledgment returns `duplicate: true` if an earlier acknowledgment or a reply
-already recorded pickup. Follow the notification's duplicate instructions and do not repeat
-the work.
+again. Once an offer is accepted or its result is uncertain, the Gateway skips the listener
+instances it recorded for that offer. It can retry a confirmed refusal. Until an acknowledgment
+or reply records pickup, each replacement can receive an offer, so multiple replacements can
+notify the session more than twice. An acknowledgment returns `duplicate: true` if an earlier
+acknowledgment or a reply already recorded pickup. Follow the notification's duplicate
+instructions and do not repeat the work.
 
-The Gateway addresses each recovery offer to the listener instance it verified. A listener
-that supports addressed offers refuses work addressed to another instance. That refusal
-sends no notification to the session. The Gateway records it as not delivered and probes
-again after a retry delay to find the current listener. The delay follows the message even
-if the listener keeps changing. The first delivery to a session carries no address.
+An address refusal sends no notification to the session. The Gateway records it as not
+delivered and probes again after a retry delay to find the current listener. The delay follows
+the message even if the listener keeps changing. The first delivery to a session carries no address.
 
-The Gateway records the intended listener before sending an offer. When a listener that
-advertised address support leaves the outcome unknown, a later wake or startup can offer
-the message to a different instance. An older listener that reports an instance but lacks
-address support ignores the address. After probing an older listener, the Gateway checks
-the endpoint again if the result is uncertain and skips an older instance it finds there.
-A legacy listener replacement during that check can still cause a repeat notification or leave a message
-waiting for another listener. Relaunch the session with an updated listener to enable
-address checks.
+The Gateway records the intended listener before sending an offer. If the result is uncertain,
+it checks the endpoint again only if the verified listener lacked address support. It then
+skips any older listener instance found by that second check, even if it attached after the
+offer and received nothing.
+
+If the verified listener supported addresses, the Gateway skips the second check so a later
+listener stays eligible. An older listener that takes the socket before the offer can ignore
+the address and notify its session. If its response is lost, a later wake can offer it the
+message again. An older listener with repeat suppression can notify the session a second time
+once 64 other notifications evict the message from its cache. Relaunch the session with an
+updated listener to enable address checks.
 
 When a listener confirms that nothing was written, the Gateway starts a retry delay at
 one second and doubles it after each refusal up to 60 seconds. A ready wake respects the
