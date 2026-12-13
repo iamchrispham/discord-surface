@@ -1109,12 +1109,18 @@ message only to a verified listener on the current, ready binding and generation
 the original recipient, recipients already recorded for the message, and a listener that
 just received the message during the same wake.
 
-If the original delivery did not record a recipient, the Gateway waits for an ordinary
-binding wake, even when a previous offer wrote nothing. Those rows can come from an older
-Gateway or a listener that did not report its identity. A wake can offer the message again
-after the listener forgets the earlier notification. Its second acknowledgment reports a
-duplicate. [Issue #681](https://github.com/iamchrispham/discord-surface/issues/681) tracks
-both the repeat and the wait for an ordinary wake.
+If the original delivery did not record a recipient, the Gateway offers the message to a
+verified, ready listener both at startup and on a binding wake. A listener that attached while
+the Gateway was down can receive the message at startup. A listener that reports no instance
+identity receives no recovery offer. Relaunch its session with a release that reports an
+instance identity to make it eligible.
+
+Listeners that support repeat suppression remember the last 64 notification entries. They
+suppress a repeat for the same message and generation while they remember it. If that entry
+has been evicted, or the listener predates repeat suppression, the session can see a second
+notification with the same message ID. The first acknowledgment records pickup. A subsequent
+acknowledgment returns `duplicate: true`. Follow the notification's duplicate instructions
+and do not repeat the work.
 
 The Gateway records the intended listener before each offer. An offer with no recorded
 result, or with an uncertain result, prevents another offer to that listener. After an
