@@ -43,7 +43,7 @@ function fixture(t, gatewayRecoveryOptions = {}, bindingFields = {}) {
     off(name, listener) { if (listeners.get(name) === listener) listeners.delete(name); }, async destroy() {},
     channels: { async fetch(id) { fetched.push(id); return channels.get(id) || null; } }
   };
-  const gateway = new DiscordGateway({ state, client, providers: { codex: {
+  const createGateway = () => new DiscordGateway({ state, client, providers: { codex: {
     async dispatch(message) {
       dispatched.push(message);
       recordNativeAcknowledgment(state, { provider: 'codex', messageId: message.id, nativeId: message.nativeId, generation: message.generation });
@@ -51,6 +51,7 @@ function fixture(t, gatewayRecoveryOptions = {}, bindingFields = {}) {
     },
     async observe() { return { text: 'thread answer' }; }
   } }, recoveryOptions: { ordinaryNativePreflight: async () => true, ...gatewayRecoveryOptions } });
+  let gateway = createGateway();
   t.after(async () => { await gateway.stop(); state.close(); fs.rmSync(dir, { recursive: true, force: true }); });
   const message = (id, channel = child) => ({ id, guildId: 'guild', channelId: channel.id, content: 'thread question', author: { id: 'operator', bot: false }, channel });
   function ready(baseline = null) {
@@ -61,7 +62,9 @@ function fixture(t, gatewayRecoveryOptions = {}, bindingFields = {}) {
     state.markThreadBoundary(child.id, THREAD_STATES.READY, 'fixture adoption', null, null, state.getBinding(parent.id));
     gateway.ready = true;
   }
-  return { dir, state, parent, child, channels, client, gateway, histories, sends, reactions, dispatched, fetched, message, ready, makeChannel, listeners };
+  return { dir, state, parent, child, channels, client, get gateway() { return gateway; },
+    replaceStoppedGateway() { gateway = createGateway(); return gateway; },
+    histories, sends, reactions, dispatched, fetched, message, ready, makeChannel, listeners };
 }
 
 module.exports = { fixture, NATIVE, SUCCESSOR };
