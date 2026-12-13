@@ -219,7 +219,7 @@ test('a bounded owner recheck sees an uncertain predecessor resolved by another 
   });
   const retry = gateway.recoveryHandoff.retry;
   t.mock.method(gateway.recoveryHandoff, 'retry', (key, task, ...failure) => {
-    if (key === 'owner predecessors') recheck = task;
+    if (key === `owner hold codex:${CODEX_ID}`) recheck = task;
     else retry(key, task, ...failure);
   });
   await gateway.start(secret);
@@ -376,7 +376,7 @@ test('an outstanding settlement retry releases its waiting successor once', { ti
   assert.deepEqual(started, [], 'the commit watch must leave settlement to its outstanding retry');
 
   retrySettlement();
-  retries.get('owner predecessors')?.();
+  retries.get(`owner hold ${earlier.provider}:${earlier.nativeId}`)?.();
   retrySettlement();
   await setImmediate();
   assert.deepEqual(started, ['2003']);
@@ -405,7 +405,7 @@ function ownerRetryWalk(t, release) {
   let stopping = false;
   const queue = createOwnerAdmission({
     state, compareDiscordIds: (left, right) => Number(left) - Number(right), stopping: () => stopping,
-    onUnsettledHold: handoff.retry
+    onUnsettledHold: handoff.retry, cancelUnsettledHold: handoff.cancel
   });
   function stop() {
     stopping = true;

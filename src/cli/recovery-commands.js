@@ -168,7 +168,8 @@ function createRecoveryCommands({ required, openState, print, gatewayProcessStat
         const message = state.reconcileUncertain(required(args, 'message-id'), args.resolution);
         const wake = requestGatewayRecovery(paths, { requiredCapability: GATEWAY_CAPABILITIES.ordinaryBindWake });
         const gatewayWake = wake.requested ? wake : { ...wake,
-          detail: 'Waiting messages move at the Gateway’s next recheck, within 60 seconds while it is running and able to deliver.' };
+          detail: 'A running Gateway from this release rechecks waiting messages within 60 seconds, and a stopped Gateway reads the resolution at startup. ' +
+            'Restart a running Gateway from an earlier release to move messages waiting after a not_submitted resolution.' };
         print({ ...message, gatewayWake });
       }
       else print(state.recoverAfterRestart());

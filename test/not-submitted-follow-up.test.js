@@ -1342,7 +1342,7 @@ test('a re-check after a failed settle read keeps the session held while its mes
   await until(() => thrown.length === 1, 'the settle read to throw');
   await h.gateway.consumer.waitForNativeWork();
   await advanceSeconds(t, 120);
-  assert.equal(h.gateway.recoveryHandoff.keys().includes('owner predecessors'), true);
+  assert.equal(h.gateway.recoveryHandoff.isPending(`owner hold codex:${CODEX_ID}`), true);
   assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.SUBMITTED);
   assert.deepEqual(h.calls, [CODEX_ID]);
 });

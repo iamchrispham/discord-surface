@@ -1095,18 +1095,21 @@ An uncertain delivery holds the whole session until it settles. Use
 acknowledgment or reply before the queue advances. Use `--resolution not_submitted` only when
 it is safe to resend, since the Gateway retries the earlier message before later ones. The command
 wakes a compatible running Gateway after saving the resolution and reports the result in
-`gatewayWake`. When the command cannot verify a compatible running Gateway, it still saves the
-resolution. A running Gateway rechecks waiting messages within 60 seconds. A stopped Gateway
-reads the resolution on startup. A planned follow-up will let the operator release the hold
-without settling the uncertain message. A late reply after release will reference its source message.
+`gatewayWake`. When the command cannot wake a Gateway, it still saves the resolution. A running
+Gateway from this release rechecks waiting messages within 60 seconds, and a stopped Gateway
+reads the resolution at startup. Restart a running Gateway from an earlier release to move
+messages waiting after a `not_submitted` resolution. A planned follow-up will let the operator
+release the hold without settling the uncertain message. A late reply after release will
+reference its source message.
 
 `status` lists the visible blockers for each session under `heldSessions`, including the
 first blocker on each unready thread. Each entry gives the message and route, reason, waiting
 age, number of later messages it holds, and recovery command or `automatic`. A waiting message
 is counted once. For an unsent thread message, waiting age starts when the message was accepted.
 The existing `held` list includes notice details. When a store read fails, the Gateway logs
-the hold and retries once per session. The first retry waits one second and the interval doubles
-up to 60 seconds as long as reads keep failing.
+the hold and retries once per session on the same schedule used to check an unresolved predecessor.
+The first check waits one second and the interval doubles up to 60 seconds. New arrivals share
+the current deadline.
 
 A recovery pass leaves a live refusal retry timer in charge of the refused message until its wait
 expires. The first wait is one second, and later waits use the existing backoff. Stopping the
@@ -1277,8 +1280,9 @@ Use `--resolution submitted` when the session shows it received the message. Lat
 until native acknowledgment or a reply confirms progress. A listener attach can reoffer a message
 before acknowledgment, so an incorrect `submitted` can hold the queue or lead to duplicate delivery.
 Use `--resolution not_submitted` only when independent evidence confirms the attempt never handed
-off the message. It returns to `accepted` and is sent again on the next recovery pass. If the earlier
-attempt reached the session, this can deliver the message twice. If the retry is refused, the message
+off the message. It returns to `accepted`. When the Gateway reads the saved resolution, it sends the
+message again before later messages. If the earlier attempt reached the session, this can deliver
+the message twice. If the retry is refused, the message
 returns to `uncertain` because the earlier attempt may still have queued it.
 
 Use positive evidence to confirm delivery. A native acknowledgment for the original binding

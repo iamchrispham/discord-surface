@@ -257,6 +257,8 @@ test('repeated read failures retry on the capped schedule and keep the queue hel
 test('a genuine not-submitted outcome uses only the 1, 2 and 4 second delivery waits', { timeout: 5000 }, async t => {
   clock(t);
   const f = fixture(t); f.ready();
+  const logs = [];
+  f.gateway.logger = line => logs.push(line);
   outcomes(f, noAnswer, noAnswer, noAnswer);
   await emit(f, '101');
   await emit(f, '102');
@@ -266,9 +268,11 @@ test('a genuine not-submitted outcome uses only the 1, 2 and 4 second delivery w
     await tick(t, 1);
   }
   assert.deepEqual(sent(f), ['101', '101', '101', '101', '102']);
-  const keys = f.gateway.recoveryHandoff.keys();
+  const handoff = f.gateway.recoveryHandoff;
+  const keys = handoff.keys();
   assert.equal(keys.includes('not-submitted 101'), true);
-  assert.deepEqual(keys.filter(key => String(key).startsWith('owner hold ')), []);
+  assert.deepEqual(keys.filter(key => key.startsWith('owner hold ') && handoff.isRetrying(key)), []);
+  assert.deepEqual(logs.filter(line => line.includes('recovery hand-off for owner hold ')), []);
 });
 
 for (const resolution of ['submitted', 'not_submitted']) {
@@ -337,7 +341,9 @@ test('message recovery saves custody with a stopped or unsupported Gateway', { t
     runtime = nextRuntime;
     recover({ 'message-id': '101', resolution: 'not_submitted' });
     assert.equal(output.gatewayWake.reason, reason);
-    assert.match(output.gatewayWake.detail, /next recheck, within 60 seconds/);
+    assert.match(output.gatewayWake.detail, /Gateway from this release rechecks waiting messages within 60 seconds/);
+    assert.match(output.gatewayWake.detail, /stopped Gateway reads the resolution at startup/);
+    assert.match(output.gatewayWake.detail, /Restart a running Gateway from an earlier release .* not_submitted resolution/);
     assert.equal(f.state.getMessage('101').state, MESSAGE_STATES.ACCEPTED);
     assert.equal(f.state.claimDispatch('101').claimed, true);
     f.state.markUncertain('101', new Error('fixture'));
