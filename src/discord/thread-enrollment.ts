@@ -41,13 +41,17 @@ export interface ThreadChannel {
 
 export class ThreadQualificationError extends Error {}
 
-export function assertPublicThread(channel: ThreadChannel | null, binding: ThreadBinding, threadId: string, user: unknown): asserts channel is ThreadChannel {
+export function assertPublicThreadMetadata(channel: ThreadChannel | null, binding: ThreadBinding, threadId: string): asserts channel is ThreadChannel {
   const { ChannelType } = discord();
   if (!channel || channel.id !== threadId || channel.type !== ChannelType.PublicThread ||
       channel.guildId !== binding.guildId || channel.parentId !== binding.channelId) {
     throw new ThreadQualificationError('Thread must be a public thread under the bound parent in the configured guild');
   }
   if (channel.locked === true) throw new ThreadQualificationError('Thread is locked');
+}
+
+export function assertPublicThread(channel: ThreadChannel | null, binding: ThreadBinding, threadId: string, user: unknown): asserts channel is ThreadChannel {
+  assertPublicThreadMetadata(channel, binding, threadId);
   const permission = historyPermission(channel, user, true);
   if (!permission.known || !permission.allowed) {
     throw new ThreadQualificationError('Thread requires view, history and thread-send permissions');
