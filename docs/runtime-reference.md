@@ -1971,6 +1971,8 @@ already reached the session or the click has yet to record an answer. If the but
 recorded outcome, the click records it as unknown because the edit may already have started.
 An answer still waiting for canonical settlement can be recorded as failed on recovery. That
 pass can send the parent notice and skips the deleted thread's button edit.
+A never-dispatched answer resolved as `not_executed` before deletion stays rejected, with no
+delivery status or parent notice.
 For an answer awaiting delivery or a reply when the thread is deleted, `reply_failed` records the
 loss of the Discord reply destination. The parent notice and `status --message-id <click-id>` report
 the separate `answerDelivery` outcome. Each names the deleted thread and says one of the following.
@@ -1982,10 +1984,13 @@ the separate `answerDelivery` outcome. Each names the deleted thread and says on
 A native accept, acknowledgment, or reply can confirm delivery for any button answer that the
 Gateway dispatched, even if recovery or a refusal changed its state before deletion. Evidence is
 tied to the original session and binding generation across process restarts. An acknowledgment or
-reply also requires that the parent binding still authorizes that session. An answer that was never
-dispatched stays not delivered. A late acknowledgment or reply reports that the answer was recorded
-as received. The reply text never goes to Discord after deletion. Message recovery commands with
-`--resolution` refuse a deleted-thread answer and report its recorded delivery outcome.
+reply also requires that the parent binding still authorizes that session. An acknowledgment or
+reply refused before deletion while the answer awaits resend after `recover --resolution not_submitted`
+does not count as evidence after deletion ([#734](https://github.com/iamchrispham/discord-surface/issues/734)).
+An answer still waiting for its first dispatch at deletion stays not delivered. A late acknowledgment
+or reply reports that the answer was recorded as received. The reply text never goes to Discord
+after deletion. Message recovery commands with `--resolution` refuse a deleted-thread answer and
+report its recorded delivery outcome.
 
 Releasing an uncertain answer's hold does not settle its delivery. Deletion ends the release and
 the answer stays unknown until there is evidence that the session received it.

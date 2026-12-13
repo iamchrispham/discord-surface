@@ -1401,12 +1401,13 @@ test('696 every message recovery resolution preserves each deleted answer outcom
   const resolutionArgs = {
     submitted: [],
     not_submitted: [],
+    [HOLD_RELEASE.resolution]: [],
     failed: [],
     not_executed: ['--native-id', NATIVE_ID, '--generation', '1', '--evidence-scope', 'fixture'],
     reply_sent: ['--part-index', '0', '--reply-message-id', '12345'],
     reply_not_sent: []
   };
-  const resolutions = Object.values(MESSAGE_RECOVERY_RESOLUTIONS);
+  const resolutions = [...Object.values(MESSAGE_RECOVERY_RESOLUTIONS), HOLD_RELEASE.resolution];
   assert.deepEqual(Object.keys(resolutionArgs).sort(), resolutions.slice().sort());
 
   for (const [handOff, outcome] of [['submitted', 'delivered'], ['rejected', 'not_delivered'], ['unknown', 'unknown']]) {
@@ -1579,6 +1580,28 @@ async function sendDeletedAnswerEvidence(t, f, id, evidence, nativeId = NATIVE_I
   return cliResult(t, f, ...args);
 }
 
+test('696 evidence refused before deletion after not_submitted leaves delivery unknown', { timeout: 30000 }, async t => {
+  const refusals = [
+    ['acknowledgment', 'native acknowledgment is not accepted in state accepted'],
+    ['reply', 'reply is not accepted in state accepted']
+  ];
+  for (const [evidence, message] of refusals) {
+    await t.test(evidence, async t => {
+      const id = 'refused-before-deletion';
+      const { f, g } = await claimThreadAnswer(t, id);
+      f.state.markUncertain(id, 'lost dispatch response');
+      await cliResult(t, f, 'recover', '--message-id', id, '--resolution', 'not_submitted');
+      const refusal = await sendDeletedAnswerEvidence(t, f, id, evidence).then(() => null, error => error.message);
+
+      g.gateway.boundThreadDelete({ id: THREAD });
+      await Promise.all([...g.gateway.inFlight]);
+      const status = await cliResult(t, f, 'status', '--message-id', id);
+      assert.deepEqual([refusal, status.answerDelivery?.outcome, f.state.getDecisionClick(id).nativeReturn.outcome],
+        [message, 'unknown', 'unknown']);
+    });
+  }
+});
+
 const declinedClaimedAnswers = [
   ['dispatch_failed', (_t, f, id) => f.state.markDispatchFailed(id, 'refused').state],
   ['rejected after confirmed refusal', (_t, f, id) => {
@@ -1692,6 +1715,36 @@ test('696 late evidence cannot convert a deleted unclaimed answer into delivery'
   await assertDeletedDelivery(t, f, id, 'rejected', 'not_delivered');
   assert.deepEqual(g.dispatches, []);
   assert.deepEqual(g.notices.map(({ channelId, content }) => [channelId, content]), [['channel', deliveryDetail('not_delivered')]]);
+});
+
+test('696 deletion preserves a never-dispatched not_executed answer without a parent notice', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  const id = 'not-executed-before-deletion';
+  const g = gateway(f);
+  f.state.markThreadBoundary(THREAD, 'pending');
+  await heldClick(f, g, await present(f, { threadId: THREAD }), id);
+  const resolved = await cliResult(t, f, 'recover', '--message-id', id, '--resolution', 'not_executed',
+    '--native-id', NATIVE_ID, '--generation', '1', '--evidence-scope', 'fixture');
+  assert.equal(resolved.state, 'rejected');
+  assert.equal(f.state.hasMessageDispatchClaim(id), false);
+
+  const assertStillRejected = async current => {
+    await Promise.all([...current.gateway.inFlight]);
+    const status = await cliResult(t, f, 'status', '--message-id', id);
+    assert.deepEqual([status.state, status.answerDelivery, f.state.getDecisionClick(id).nativeReturn.outcome,
+      current.notices.map(({ channelId, content }) => [channelId, content])], ['rejected', undefined, 'rejected', []]);
+  };
+  for (let event = 0; event < 2; event++) {
+    g.gateway.boundThreadDelete({ id: THREAD });
+    await assertStillRejected(g);
+  }
+  await g.gateway.stop();
+  f.state.close();
+  f.state = new SurfaceState(f.db);
+  f.state.recoverAfterRestart();
+  const restarted = gateway(f);
+  await reconcile(restarted, ['channel', THREAD]);
+  await assertStillRejected(restarted);
 });
 
 test('696 hold release retires on deletion and does not change how delivery evidence settles the answer', { timeout: 30000 }, async t => {

@@ -172,14 +172,15 @@ function createMessageRecoveryHandlers({
     });
   },
   reconcileUncertain(messageId, resolution) {
-    if (resolution === holdReleaseResolution) return releaseUncertainHold(this, messageId, { MESSAGE_STATES, BindingError });
-    if (!Object.hasOwn(UNCERTAIN_RESOLUTIONS, resolution)) {
+    const releasingHold = resolution === holdReleaseResolution;
+    if (!releasingHold && !Object.hasOwn(UNCERTAIN_RESOLUTIONS, resolution)) {
       throw new BindingError(`resolution must be submitted, not_submitted or ${holdReleaseResolution}`);
     }
     return this.transaction(() => {
       const message = this.getMessage(messageId);
-      if (!message) throw new BindingError('message is not uncertain');
+      if (!message) throw new BindingError(releasingHold ? 'Message is unknown. Check the message ID.' : 'message is not uncertain');
       assertDecisionAnswerRecoverable(this, message, MESSAGE_STATES, BindingError);
+      if (releasingHold) return releaseUncertainHold(this, message, { MESSAGE_STATES, BindingError });
       const refusedAction = resolution === MESSAGE_RECOVERY_RESOLUTIONS.FAILED ? 'marking delivery failed' : 'retrying delivery';
       if (resolution !== MESSAGE_RECOVERY_RESOLUTIONS.SUBMITTED && this.hasNativeAcknowledgment(message)) {
         throw new BindingError(`native acknowledgment prevents ${refusedAction}`);
