@@ -4,6 +4,8 @@ const { caughtError } = require('./recovery-fetch');
 const { discordIdAt } = require('./thread-enrollment');
 const { scanStartupThreads } = require('./startup-thread-enrollment');
 
+const STARTUP_DISCONNECT = 'startup-disconnect';
+
 function createGatewayLifecycleHandlers({
   readSecret,
   recoveryError,
@@ -57,6 +59,7 @@ function createGatewayLifecycleHandlers({
         if (marker && !handoff?.deferred) boundParents.push({ binding, marker });
       }
       await scanStartupThreads(this, boundParents, epoch, waitForRecoveryOperation);
+      const recoveryConnection = this.connectionEpoch;
       const recovery = await this.recoverTransport('startup', epoch);
       if (!this.isCurrentLifecycle(epoch)) throw recoveryError(CODEX_VALIDATION_KINDS.STOPPED, 'Discord startup was stopped during recovery');
       const unresolvedBindings = this.state.listBindings().filter(binding => binding.active && binding.readiness !== READINESS.READY);
@@ -87,6 +90,9 @@ function createGatewayLifecycleHandlers({
         unresolvedThreadEnrollments.every(enrollment =>
           [THREAD_STATES.PENDING, THREAD_STATES.GAP, THREAD_STATES.UNAVAILABLE].includes(enrollment.state));
       if (!aggregateRecoveryReady && !hasEndpointUnavailableBinding && !hasPersistedRecoveryHolds) {
+        if (recovery.state === 'stopped' && recoveryConnection !== this.connectionEpoch) {
+          throw recoveryError(STARTUP_DISCONNECT, 'Discord disconnected during startup intake recovery');
+        }
         throw new Error(`Discord intake recovery is ${aggregateRecoveryState}`);
       }
       if (hasEndpointUnavailableBinding) this.ready = true;
