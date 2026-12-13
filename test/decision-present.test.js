@@ -180,8 +180,18 @@ for (const [name, prepare, expected] of [
   });
 }
 
+test('a question module path with hidden characters is shown with them escaped', async t => {
+  const f = fixture(t);
+  const executable = path.join(f.dir, 'a‎b​c d‮e.mjs');
+  await assert.rejects(presentDecision(lookupArgs(f, { ...f.canonical, executable })), error => {
+    assert.ok(error.message.includes('a\\u200eb\\u200bc\\u2028d\\u202ee.mjs'), error.message);
+    assert.doesNotMatch(error.message, /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u);
+    return true;
+  });
+});
+
 for (const phase of ['before replay verification', 'after replay verification']) {
-  test(`a replacement question module is refused ${phase}`, async t => {
+  test(`a replacement question module is refused ${phase} and a second run completes`, async t => {
     const f = fixture(t);
     const executable = path.join(f.dir, 'question.mjs');
     const replacement = path.join(f.dir, 'replacement.mjs');
@@ -192,16 +202,22 @@ if (process.argv[2] === 'register') fs.writeFileSync(${JSON.stringify(effect)}, 
     const owner = require('../dist/decision-canonical/process');
     const execute = owner.executeFile;
     let lookups = 0;
-    t.mock.method(owner, 'executeFile', (file, args, ...options) => {
+    const replacing = t.mock.method(owner, 'executeFile', (file, args, ...options) => {
       const replace = phase === 'before replay verification'
         ? args.includes('resolve-canonical-paths') && ++lookups === 3
         : args.includes('run-canonical-operation');
       if (replace) fs.renameSync(replacement, executable);
       return execute(file, args, ...options);
     });
-    await assert.rejects(presentDecision(lookupArgs(f, { ...f.canonical, executable })), /file changed after the route was checked/);
+    await assert.rejects(presentDecision(lookupArgs(f, { ...f.canonical, executable })), {
+      message: `Question module at ${JSON.stringify(executable)} changed while the question was being prepared. Run the command again.`
+    });
     assert.equal(fs.existsSync(effect), false);
     assert.equal(f.state.findDecisionPresentation(f.request), null);
+    replacing.mock.restore();
+    const again = await presentDecision({ ...lookupArgs(f, { ...f.canonical, executable }),
+      fetchImpl: async () => ({ ok: true, json: async () => ({ id: '123456789' }) }) });
+    assert.equal(again.presentationOutcome, 'sent');
   });
 }
 
@@ -218,6 +234,38 @@ test('public CLI refuses a missing question module without initializing store me
     fetchImpl: async () => assert.fail('a missing module must not post')
   }), /question module unavailable/i);
   assert.deepEqual(metadata(), before);
+});
+
+const refusedStoreDependencies = { fetchImpl: async () => assert.fail('a refused store must not post') };
+
+test('public CLI refuses a store at another schema version with a next step and writes nothing', async t => {
+  const f = fixture(t);
+  const file = path.join(f.dir, 'request.json');
+  fs.writeFileSync(file, JSON.stringify(f.request));
+  for (const version of ['1.7', '9.0']) {
+    f.state.db.prepare("UPDATE meta SET value = ? WHERE key = 'schema'").run(version);
+    const before = { files: fs.readdirSync(f.dir), store: fs.readFileSync(f.db) };
+    await assert.rejects(decisionPresent({ db: f.db, 'request-file': file }, refusedStoreDependencies), {
+      message: "state database is not usable: unsupported state schema. Its schema version is not this release's. Run decision-present from the release that runs this store's Gateway, or start this release's Gateway once to migrate an older store."
+    });
+    assert.deepEqual({ files: fs.readdirSync(f.dir), store: fs.readFileSync(f.db) }, before);
+  }
+});
+
+test('public CLI refuses a missing or empty store with a next step and creates nothing', async t => {
+  const f = fixture(t);
+  const file = path.join(f.dir, 'request.json');
+  fs.writeFileSync(file, JSON.stringify(f.request));
+  const empty = path.join(f.dir, 'empty.sqlite');
+  fs.writeFileSync(empty, '');
+  for (const db of [path.join(f.dir, 'absent', 'surface.sqlite'), empty]) {
+    const before = fs.readdirSync(f.dir);
+    await assert.rejects(decisionPresent({ db, 'request-file': file }, refusedStoreDependencies), {
+      message: 'state database is missing. Set up the surface with configure --state-dir <dir> as INSTALL.md shows, or pass the --state-dir the Gateway uses.'
+    });
+    assert.deepEqual(fs.readdirSync(f.dir), before);
+    assert.equal(fs.statSync(empty).size, 0);
+  }
 });
 
 const windowsStatePath = ['C:', 'Users', 'Customer Acme', 'state.json'].join('\\');

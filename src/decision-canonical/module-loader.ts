@@ -51,8 +51,13 @@ async function loadOwner(url) {
 `;
 
 function unavailable(executable: string, reason: string): CanonicalRouteError {
-  const displayedPath = JSON.stringify(executable).replace(/[\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g,
-    character => '\\u' + character.charCodeAt(0).toString(16).padStart(4, '0'));
+  const displayedPath = JSON.stringify(executable).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, character =>
+    character.split('').map(unit => '\\u' + unit.charCodeAt(0).toString(16).padStart(4, '0')).join(''));
+  if (reason === FAILURE.CHANGED) {
+    return new CanonicalRouteError(
+      `Question module at ${displayedPath} changed while the question was being prepared. Run the command again.`,
+    );
+  }
   return new CanonicalRouteError(
     `Question module unavailable at ${displayedPath} (${reason}). Install the question module separately at ${DEFAULT_MODULE}, or pass --canonical-cli /path/to/tg-canonical.mjs to decision-present.`,
   );

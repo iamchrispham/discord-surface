@@ -439,8 +439,23 @@ const {
 async function decisionPresent(args, dependencies = {}) {
   const { readDecisionRequest, presentDecision } = require('./decision-present');
   const { DECISION_TRANSPORT_OUTCOMES } = require('./state/decision');
+  const { StateCorruptError } = require('./state/errors');
   const request = readDecisionRequest(required(args, 'request-file'));
-  const { state } = openState(args, { requireCurrentSchema: true });
+  const storeNextSteps = new Map([
+    ['state database is missing',
+      'Set up the surface with configure --state-dir <dir> as INSTALL.md shows, or pass the --state-dir the Gateway uses.'],
+    // One refusal covers a store older and newer than this release.
+    ['state database is not usable: unsupported state schema',
+      "Its schema version is not this release's. Run decision-present from the release that runs this store's Gateway, or start this release's Gateway once to migrate an older store."]
+  ]);
+  let state;
+  try {
+    ({ state } = openState(args, { requireCurrentSchema: true }));
+  } catch (error) {
+    const nextStep = error instanceof StateCorruptError && storeNextSteps.get(error.message);
+    if (nextStep) throw new StateCorruptError(`${error.message}. ${nextStep}`, { cause: error });
+    throw error;
+  }
   const controller = new AbortController();
   const abort = () => controller.abort();
   process.once('SIGINT', abort);

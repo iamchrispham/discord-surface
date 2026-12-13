@@ -96,30 +96,13 @@ const OPERATION_SENTINEL = 'run-canonical-operation';
 
 // Question and menu text travel on stdin into the owner's own entrypoint: other accounts can read argv.
 const OPERATION_SCRIPT = `${MODULE_LOADER_SCRIPT}
-import { registerHooks } from 'node:module';
-
 const [, executable, identity] = process.argv.slice(1);
 const chunks = [];
 for await (const chunk of process.stdin) chunks.push(chunk);
 const args = JSON.parse(Buffer.concat(chunks).toString('utf8'));
 const entry = verifyEntry(executable, identity);
-const entryUrl = pathToFileURL(entry).href;
-// Recheck the entry while Node reads it, before the CLI's top-level code can run.
-const hooks = registerHooks({
-  load(url, context, nextLoad) {
-    if (url !== entryUrl) return nextLoad(url, context);
-    verifyEntry(executable, identity);
-    const loaded = nextLoad(url, context);
-    verifyEntry(executable, identity);
-    return loaded;
-  },
-});
 process.argv = [process.argv[0], entry, ...args];
-try {
-  await import(entryUrl);
-} finally {
-  hooks.deregister();
-}
+await import(pathToFileURL(entry).href);
 `;
 
 function copyEnvironment(overrides?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
