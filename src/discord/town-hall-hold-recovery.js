@@ -46,7 +46,9 @@ function createTownHallHoldRecovery(gateway) {
     const startup = startupEpoch !== lifecycleEpoch;
     const startedAt = Date.now();
     nextDiscoveryAt = startedAt + REFUSAL_MINUTE_MS;
-    const candidates = listTownHallHolds(state, key => gateway.logger(`Skipped unreadable town hall hold at key ${JSON.stringify(key)}`))
+    const holds = listTownHallHolds(state, key => gateway.logger(`Skipped unreadable town hall hold at key ${JSON.stringify(key)}`));
+    const ended = state.expireTownHallHolds(holds);
+    const candidates = holds.filter(hold => !ended.has(hold.key))
       .filter(({ record }) => record.nextTryAt <= startedAt || (startup && !record.startupTried))
       .sort(oldestDue).slice(0, TOWN_HALL_RETRY_BATCH);
     const accepted = [];
@@ -54,7 +56,9 @@ function createTownHallHoldRecovery(gateway) {
     if (candidates.length) {
       const machineId = await readRetryMachineId(state);
       if (!current()) return 0;
+      const endedDuringRead = state.expireTownHallHolds(holds.filter(hold => !ended.has(hold.key)));
       for (const saved of candidates) {
+        if (endedDuringRead.has(saved.key)) continue;
         try {
           const result = gateway.consumer.retryTownHallChild(saved, machineId);
           if (result.accepted) accepted.push(result.message);

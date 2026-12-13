@@ -45,17 +45,19 @@ function bindReady(store, address, liveMessageId) {
 }
 
 function bindSource(store) {
-  return bindReady(store, SOURCE, '150');
+  bindReady(store, SOURCE, '150');
+  return enrollChild(store.state, SOURCE, '109', null);
 }
 
-function bindTarget(store) {
-  bindReady(store, TARGET, '160');
-  return enrollChild(store.state, TARGET, TARGET_THREAD, null);
+function bindTarget(store, address = TARGET, threadId = TARGET_THREAD) {
+  bindReady(store, address, '160');
+  return enrollChild(store.state, address, threadId, null);
 }
 
 function broadcastInput(source, recipient, overrides = {}) {
   return {
     broadcastId: 'b1',
+    deadlineAt: null,
     townHall: { ...ROOM },
     source: { ...source },
     recipients: [{ ...recipient }],
@@ -73,7 +75,6 @@ function childFor(plan, journalKey, overrides = {}) {
     target: { ...recipient.target },
     replyTo: null,
     routingVersion: 2,
-    text: plan.text,
     purpose: 'town-hall-child/v1',
     scope: plan.scope,
     broadcastId: plan.broadcastId,

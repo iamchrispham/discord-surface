@@ -15,6 +15,7 @@ const {
   TOWN_HALL_CHILD_REFUSALS
 } = require('../dist/state/town-hall-journal/index.js');
 const { enrollChild } = require('./agent-message-fixtures');
+const { encodeAgentMessage } = require('../src/agent-message');
 
 const ROOT = path.resolve(__dirname, '..');
 const { TOKEN, SOURCE, TARGET, ROOM, TAG_DOMAIN, openStore, bindSource, bindTarget, broadcastInput, childFor,
@@ -135,6 +136,16 @@ test('only message intake, which authorizes every child, calls the town-hall chi
   assert.deepEqual(productionFilesMatching(/\bdecodeTownHallChild\b/), ['src/state/message-intake.js', 'src/town-hall-child.ts']);
 });
 
+test('authorization, dispatch and the pre-post check share one town hall delivery policy', () => {
+  const call = /(?<!function )\btownHallDeliveryRefusal\s*\(/;
+  const authorization = 'src/state/town-hall-journal/authorization.ts';
+  const delivery = 'src/state/town-hall-journal/delivery.ts';
+  assert.deepEqual(productionFilesMatching(call), [authorization, delivery]);
+  const occurrences = file => fs.readFileSync(path.join(ROOT, file), 'utf8').match(new RegExp(call.source, 'g')).length;
+  assert.equal(occurrences(authorization), 1);
+  assert.equal(occurrences(delivery), 2);
+});
+
 test('the surface consumer is the sole caller of the signing credential', () => {
   const file = 'src/discord/surface-consumer.js';
   const call = /\bagentCredential\s*\(/g;
@@ -156,7 +167,7 @@ test('same-store child is accepted as a local agent request with town-hall custo
   const stored = store.state.getMessage(event.id);
   assert.deepEqual(stored.agentMessage, {
     id: child.id, kind: 'request', source: child.source, target: child.target,
-    replyTo: null, routingVersion: 2, text: child.text
+    replyTo: null, routingVersion: 2, text: broadcast.plan.text
   });
   const [receipt] = store.state.listReceiptsOfKind('agent-message');
   assert.deepEqual(JSON.parse(receipt.detail).townHallChild, {
@@ -166,6 +177,37 @@ test('same-store child is accepted as a local agent request with town-hall custo
   assert.equal(store.state.acceptDiscordMessage({ ...event, id: '1002' }, { agentToken: TOKEN }).accepted, false);
   assert.equal(store.state.acceptDiscordMessage({ ...event, id: '1003' }, { agentToken: 'wrong' }).accepted, false);
   assert.equal(store.state.listReceiptsOfKind('agent-message').length, 1);
+});
+
+test('town hall sources and recipients must each use an enrolled thread', t => {
+  const store = openStore(t, 'parent-routes');
+  const source = bindSource(store);
+  const target = bindTarget(store);
+  expectRefusal(() => store.state.createTownHallBroadcast(broadcastInput(SOURCE, target)),
+    'town-hall source must be an enrolled thread');
+  expectRefusal(() => store.state.createTownHallBroadcast(broadcastInput(source, TARGET)),
+    'town-hall recipient must be an enrolled thread');
+  assert.deepEqual(journalRows(store.state), []);
+});
+
+test('intake accepts a result addressed back to the enrolled source of its town hall request', t => {
+  const store = openStore(t, 'correlated-result');
+  const { state } = store;
+  const source = bindSource(store);
+  const target = bindTarget(store);
+  const { broadcast } = state.createTownHallBroadcast(broadcastInput(source, target));
+  publishRoom(state, broadcast.journalKey, '5000');
+  const child = childFor(broadcast.plan, broadcast.journalKey);
+  const accepted = state.acceptDiscordMessage(childEvent('1001', target, child), { agentToken: TOKEN });
+  assert.equal(accepted.accepted, true);
+  assert.equal(state.claimDispatch('1001').claimed, true);
+  state.markSubmitted('1001');
+  const result = { id: 'status-result', kind: 'result', source: target, target: source, replyTo: child.id,
+    routingVersion: 2, text: 'Ready to proceed.' };
+  const received = state.acceptDiscordMessage({ id: '1002', guildId: source.guildId, channelId: source.channelId,
+    authorId: '901', isBot: true, content: encodeAgentMessage(result, TOKEN), attachments: [] }, { agentToken: TOKEN });
+  assert.equal(received.accepted, true, received.reason);
+  assert.deepEqual(state.getMessage('1002').agentMessage, result);
 });
 
 test('receiver with no local journal writes nothing and submits nothing', t => {
@@ -218,7 +260,7 @@ test('receiver refuses a signed child that disagrees with its journal or names g
 
 const mismatches = [
   ['TH2 changed fingerprint', target => ({ recipients: [target, { ...target, channelId: '104', nativeId: '33333333-3333-4333-8333-333333333333' }] })],
-  ['TH3 changed text', () => ({ text: 'different text' })],
+  ['TH3 a fingerprint for another instruction', () => ({ text: 'different text' })],
   ['TH4 changed room', () => ({ townHall: { ...ROOM, channelId: '901' } })]
 ];
 
@@ -250,7 +292,9 @@ test('TH5 arbitrary fingerprint fails despite a valid signature', t => {
   const key = crypto.createHmac('sha256', TOKEN).update(domain).digest();
   const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
   event.content = `${prefix}${body}.${crypto.createHmac('sha256', key).update(body).digest('base64url')}`;
-  assert.equal(store.state.acceptDiscordMessage(event, { agentToken: TOKEN }).reason, 'bot-source');
+  assert.equal(store.state.acceptDiscordMessage(event, { agentToken: TOKEN }).reason, TOWN_HALL_CHILD_INTAKE_REASON);
+  assert.equal(JSON.parse(store.state.listReceiptsOfKind('intake-rejected').at(-1).detail).townHallRefusal,
+    TOWN_HALL_CHILD_REFUSALS.PLAN_MISMATCH);
   assert.equal(store.state.getMessage(event.id), null);
   assert.equal(store.state.listReceiptsOfKind('agent-message').length, 0);
   assert.deepEqual(journalRows(store.state), journal);

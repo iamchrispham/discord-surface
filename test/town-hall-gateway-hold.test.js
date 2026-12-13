@@ -158,12 +158,71 @@ for (const cause of ['journal-missing', 'source-unbound']) {
   });
 }
 
-function keep(store, source, target, id) {
-  const { broadcast } = store.state.createTownHallBroadcast(broadcastInput(source, target, { broadcastId: `broadcast-${id}` }));
+function keep(store, source, target, id, deadlineAt = null) {
+  const { broadcast } = store.state.createTownHallBroadcast(broadcastInput(source, target, { broadcastId: `broadcast-${id}`, deadlineAt }));
   const event = childEvent(id, target, childFor(broadcast.plan, broadcast.journalKey));
   assert.equal(store.state.acceptDiscordMessage(event, { agentToken: TOKEN }).accepted, false);
   return { broadcast, event };
 }
+
+for (const clears of [true, false]) {
+  test(`Gateway ${clears ? 'takes the final earlier try' : 'expires without a try at the deadline'}`, { timeout: 10000 }, async t => {
+    enableClock(t);
+    const begin = Date.now();
+    const store = openStore(t, 'deadline');
+    const source = bindSource(store);
+    const target = bindTarget(store);
+    const f = receiver(t, store);
+    await start(t, f);
+    const { broadcast } = keep(store, source, target, '1001', begin + 60 * MINUTE);
+    const tries = t.mock.method(f.gateway.consumer, 'retryTownHallChild');
+    for (const minutes of [1, 2, 4, 8, 16]) await settle(t, f.gateway, minutes * MINUTE);
+    assert.equal(Date.parse(holds(store.state)[0].nextTryAt), begin + 59 * MINUTE);
+    await settle(t, f.gateway, MINUTE);
+    if (clears) publishRoom(store.state, broadcast.journalKey, '5000');
+    await settle(t, f.gateway, 27 * MINUTE);
+    if (clears) {
+      assert.deepEqual(f.dispatched, ['1001']);
+      assert.deepEqual(endings(store.state).map(row => row.ending), ['delivered']);
+    } else {
+      const before = tries.mock.callCount();
+      const receipts = store.state.listReceipts().length;
+      await settle(t, f.gateway, MINUTE);
+      assert.equal(tries.mock.callCount(), before);
+      assert.equal(store.state.listReceipts().length, receipts + 1);
+      assert.deepEqual(endings(store.state).map(row => row.ending), ['expired']);
+      assert.equal(store.state.getMessage('1001'), null);
+      assert.deepEqual(f.dispatched, []);
+    }
+    assert.deepEqual(holds(store.state), []);
+  });
+}
+
+test('one Gateway pass ends 100 expired holds without trying the children', { timeout: 10000 }, async t => {
+  enableClock(t);
+  const store = openStore(t, 'hundred-expire');
+  const source = bindSource(store);
+  const target = bindTarget(store);
+  const children = [target, ...['104', '105', '106', '107'].map(id => enrollChild(store.state, TARGET, id, null))];
+  const deadline = Date.now() + 2 * MINUTE;
+  let id = 1000;
+  for (const child of children) {
+    for (let count = 0; count < 20; count++) keep(store, source, child, String(++id), deadline);
+  }
+  assert.equal(holds(store.state).length, 100);
+  t.mock.timers.setTime(deadline);
+  const f = receiver(t, store);
+  const tries = t.mock.method(f.gateway.consumer, 'retryTownHallChild');
+  await start(t, f);
+  assert.equal(tries.mock.callCount(), 0);
+  assert.deepEqual(holds(store.state), []);
+  const status = store.state.statusHistory({ all: true });
+  const terminal = status.receipts.filter(row => row.kind === 'town-hall-hold-ended');
+  assert.equal(terminal.length, 100);
+  assert.equal(new Set(terminal.map(row => JSON.parse(row.detail).messageId)).size, 100);
+  assert.ok(terminal.every(row => JSON.parse(row.detail).ending === 'expired'));
+  assert.deepEqual(status.messages, []);
+});
 
 test('a bounded pass reads machine identity once, retains 100 due children across a day, and logs no repeated refusals', { timeout: 10000 }, async t => {
   enableClock(t);

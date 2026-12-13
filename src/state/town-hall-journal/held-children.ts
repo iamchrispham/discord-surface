@@ -1,5 +1,5 @@
-import { refusalDelay } from '../thread-enrollment/refusals';
-import { TOWN_HALL_CLEARABLE_REFUSALS, type TownHallChildRefusal, type TownHallJournalDatabase } from './types';
+import { REFUSAL_MINUTE_MS, refusalDelay } from '../thread-enrollment/refusals';
+import { TOWN_HALL_CHILD_REFUSALS, TOWN_HALL_CLEARABLE_REFUSALS, type TownHallChildRefusal, type TownHallJournalDatabase } from './types';
 
 const PREFIX = 'town-hall-held-child:';
 const FORMAT = 1;
@@ -13,7 +13,9 @@ export const TOWN_HALL_HOLD_END = {
   HANDOFF: 'handoff',
   DELETED: 'deleted-thread',
   REFUSED: 'final-refusal',
-  BOUND: 'bound'
+  BOUND: 'bound',
+  EXPIRED: TOWN_HALL_CHILD_REFUSALS.EXPIRED,
+  WITHDRAWN: TOWN_HALL_CHILD_REFUSALS.WITHDRAWN
 } as const;
 export const TOWN_HALL_HOLD_RECEIPT = 'town-hall-hold-ended';
 
@@ -33,6 +35,8 @@ type HoldRecord = Identity & {
   startupTried: boolean;
   cause: HoldCause;
   event: HeldEvent;
+  journalKey?: string;
+  deadlineAt?: number | null;
 };
 type SavedHold = { key: string; value: string; record: HoldRecord };
 
@@ -58,7 +62,9 @@ function parseHold(key: string, value: unknown): SavedHold | null {
       !Number.isSafeInteger(record.attempts) || record.attempts < 0 || typeof record.startupTried !== 'boolean' ||
       event.channelId !== record.channelId || event.id !== record.messageId || event.isBot !== true ||
       !snowflake(event.guildId) || !snowflake(event.authorId) || typeof event.content !== 'string' ||
-      !event.content || event.content.length > 10_000 || !Array.isArray(event.attachments) || event.attachments.length) return null;
+      !event.content || event.content.length > 10_000 || !Array.isArray(event.attachments) || event.attachments.length ||
+      (record.deadlineAt != null && (!timestamp(record.deadlineAt) || !record.journalKey)) ||
+      (record.journalKey !== undefined && !/^[0-9a-f]{64}$/.test(record.journalKey))) return null;
   return { key, value, record };
 }
 
@@ -95,18 +101,31 @@ export function ownsTownHallHold(store: Store, saved: SavedHold): boolean {
   return store.db.prepare('SELECT value FROM meta WHERE key=?').all(saved.key)[0]?.value === saved.value;
 }
 
-export function townHallHoldEndedWithoutDelivery(store: Store, { channelId, generation, messageId }: Identity): boolean {
+export function townHallChildEndedWithoutIntake(store: Store, { childId, channelId, generation, messageId }: Identity): boolean {
   return store.db.prepare(`SELECT 1 FROM receipts WHERE kind=? AND json_extract(detail, '$.channelId')=?
-    AND json_extract(detail, '$.generation')=? AND json_extract(detail, '$.messageId')=?
-    AND json_extract(detail, '$.ending')<>? LIMIT 1`)
-    .all(TOWN_HALL_HOLD_RECEIPT, channelId, generation, messageId, TOWN_HALL_HOLD_END.DELIVERED).length > 0;
+    AND json_extract(detail, '$.generation')=? AND (
+      (json_extract(detail, '$.messageId')=? AND json_extract(detail, '$.ending')<>?) OR
+      (json_extract(detail, '$.childId')=? AND json_extract(detail, '$.ending') IN (?, ?)))
+    UNION ALL SELECT 1 FROM receipts WHERE kind='intake-rejected' AND json_extract(detail, '$.endedTownHallChildId')=?
+    LIMIT 1`)
+    .all(TOWN_HALL_HOLD_RECEIPT, channelId, generation, messageId, TOWN_HALL_HOLD_END.DELIVERED,
+      childId, TOWN_HALL_HOLD_END.EXPIRED, TOWN_HALL_HOLD_END.WITHDRAWN, childId).length > 0;
 }
 
 function recordEnding(store: Store, { childId, channelId, parentChannelId, generation, messageId }: Identity, ending: HoldEnd, cause: string) {
   store.receipt(null, TOWN_HALL_HOLD_RECEIPT, { childId, channelId, parentChannelId, generation, messageId, ending, cause });
 }
 
-export function keepTownHallChild(store: Store, identity: Identity, cause: HoldCause, event: HeldEvent, now: number) {
+function nextHoldTry(now: number, delay: number, deadlineAt: number | null, first: boolean): number {
+  const scheduled = now + delay;
+  if (deadlineAt === null || scheduled < deadlineAt) return scheduled;
+  const early = deadlineAt - REFUSAL_MINUTE_MS;
+  if (early > now || first) return Math.max(now, early);
+  return deadlineAt;
+}
+
+export function keepTownHallChild(store: Store, identity: Identity, cause: HoldCause, event: HeldEvent, now: number,
+  journalKey: string, deadlineAt: number | null) {
   const key = keyFor(identity);
   if (store.db.prepare('SELECT 1 FROM meta WHERE key=?').all(key).length) return 'duplicate';
   const counts = store.db.prepare('SELECT COUNT(*) AS total, COUNT(CASE WHEN key GLOB ? THEN 1 END) AS channel FROM meta WHERE key GLOB ?')
@@ -115,8 +134,8 @@ export function keepTownHallChild(store: Store, identity: Identity, cause: HoldC
     recordEnding(store, identity, TOWN_HALL_HOLD_END.BOUND, cause);
     return TOWN_HALL_HOLD_END.BOUND;
   }
-  const record: HoldRecord = { ...identity, version: FORMAT, cause, firstRefusedAt: now, nextTryAt: now + refusalDelay(0),
-    attempts: 0, startupTried: false, event };
+  const record: HoldRecord = { ...identity, version: FORMAT, cause, firstRefusedAt: now,
+    nextTryAt: nextHoldTry(now, refusalDelay(0), deadlineAt, true), attempts: 0, startupTried: false, event, journalKey, deadlineAt };
   store.db.prepare('INSERT INTO meta(key, value) VALUES (?, ?)').run(key, JSON.stringify(record));
   return 'held';
 }
@@ -125,7 +144,8 @@ export function postponeTownHallHold(store: Store, saved: SavedHold, now: number
   const { record } = saved;
   const next: HoldRecord = now < record.nextTryAt
     ? { ...record, cause, startupTried: true }
-    : { ...record, cause, attempts: record.attempts + 1, nextTryAt: now + refusalDelay(record.attempts + 1), startupTried: false };
+    : { ...record, cause, attempts: record.attempts + 1, startupTried: false,
+      nextTryAt: nextHoldTry(now, refusalDelay(record.attempts + 1), record.deadlineAt ?? null, false) };
   store.db.prepare('UPDATE meta SET value=? WHERE key=? AND value=?').run(JSON.stringify(next), saved.key, saved.value);
 }
 

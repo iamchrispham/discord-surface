@@ -1,4 +1,4 @@
-import { planTownHallRoomParts } from '../../peer/town-hall-room-parts';
+import { townHallRoomPartsFromPlan } from '../../peer/town-hall-room-parts';
 import type { TownHallRoomPart } from '../../peer/town-hall-room-parts';
 import { publicationKeyFor, receiptKindFor } from './projection';
 import type { TownHallBroadcastSnapshot } from '../town-hall-journal/types';
@@ -9,7 +9,6 @@ import type {
 } from './types';
 
 const MISSING_JOURNAL_MESSAGE = 'town-hall publication requires an existing journal';
-const CORRUPT_MESSAGE = 'town-hall publication journal is corrupt';
 
 export interface PublicationContext {
   journalKey: string;
@@ -95,17 +94,7 @@ export function partPlanFor(
   journalKey: string,
   plan: TownHallBroadcastSnapshot['plan']
 ): PartPlanEntry[] {
-  const rebuilt = planTownHallRoomParts({
-    broadcastId: plan.broadcastId,
-    scope: plan.scope,
-    townHall: plan.townHall,
-    source: plan.source,
-    text: plan.text,
-    recipients: plan.recipients.map(recipient => recipient.target)
-  });
-  if (rebuilt.plan.fingerprint !== plan.fingerprint) {
-    throw new deps.StateCorruptError(CORRUPT_MESSAGE);
-  }
+  const rebuilt = townHallRoomPartsFromPlan(plan);
   return rebuilt.parts.map(part => ({
     part,
     context: contextFor(

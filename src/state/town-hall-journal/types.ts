@@ -4,7 +4,9 @@ import type { TownHallChildPacket } from '../../town-hall-child';
 
 export const TOWN_HALL_JOURNAL_RECEIPTS = Object.freeze({
   MANIFEST_PREFIX: 'town-hall-manifest/v1:',
-  RECIPIENT_PREFIX: 'town-hall-recipient/v1:'
+  RECIPIENT_PREFIX: 'town-hall-recipient/v1:',
+  WITHDRAWAL_PREFIX: 'town-hall-withdrawal/v1:',
+  DELIVERY_ENDED: 'town-hall-delivery-ended'
 } as const);
 
 export const TOWN_HALL_JOURNAL_STATES = Object.freeze({
@@ -25,7 +27,9 @@ export const TOWN_HALL_CHILD_REFUSALS = Object.freeze({
   SOURCE_UNBOUND: 'source-unbound',
   SOURCE_NOT_READY: 'source-not-ready',
   PUBLICATION_INCOMPLETE: 'publication-incomplete',
-  ANCHOR_MISMATCH: 'anchor-mismatch'
+  ANCHOR_MISMATCH: 'anchor-mismatch',
+  EXPIRED: 'expired',
+  WITHDRAWN: 'withdrawn'
 } as const);
 
 export const TOWN_HALL_CLEARABLE_REFUSALS = [
@@ -35,6 +39,10 @@ export const TOWN_HALL_CLEARABLE_REFUSALS = [
 ] as const;
 
 export type TownHallChildRefusal = (typeof TOWN_HALL_CHILD_REFUSALS)[keyof typeof TOWN_HALL_CHILD_REFUSALS];
+export type TownHallDeliveryEnd = typeof TOWN_HALL_CHILD_REFUSALS.EXPIRED | typeof TOWN_HALL_CHILD_REFUSALS.WITHDRAWN;
+export type TownHallChildAuthorization =
+  | { refusal: null; text: string }
+  | { refusal: TownHallChildRefusal; deadlineAt?: number | null };
 export type TownHallJournalManifestKind = `${typeof TOWN_HALL_JOURNAL_RECEIPTS.MANIFEST_PREFIX}${string}`;
 export type TownHallJournalRecipientKind = `${typeof TOWN_HALL_JOURNAL_RECEIPTS.RECIPIENT_PREFIX}${string}`;
 
@@ -96,5 +104,5 @@ export interface TownHallJournalHandlers {
   createTownHallBroadcast(state: TownHallJournalStateStore, input: TownHallBroadcastInput): TownHallBroadcastCreateResult;
   getTownHallBroadcast(state: TownHallJournalStateStore, journalKey: string): TownHallBroadcastSnapshot | null;
   listTownHallBroadcasts(state: TownHallJournalStateStore): TownHallBroadcastSnapshot[];
-  authorizeTownHallChild(state: TownHallJournalStateStore, child: TownHallChildPacket, machineId?: string | null): TownHallChildRefusal | null;
+  authorizeTownHallChild(state: TownHallJournalStateStore, child: TownHallChildPacket, machineId?: string | null): TownHallChildAuthorization;
 }

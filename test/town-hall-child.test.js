@@ -26,17 +26,16 @@ const ORDINARY_DOMAIN = 'discord-tether/agent-message/v1';
 const PACKET_ID_PREFIX = 'townhall_';
 const PACKET_ID_DOMAIN = 'discord-surface/town-hall-child/v1';
 const JOURNAL_KEY_DOMAIN = 'discord-surface/town-hall-journal/v1';
-const PLAN_DOMAIN = 'discord-surface/town-hall-plan/v2';
 const RECIPIENTS_DOMAIN = 'discord-surface/town-hall-recipients/v1';
 const MACHINE_PREFIX = 'discord-tether:town-hall:machine:v1:';
 const GLOBAL_PREFIX = 'discord-tether:town-hall:global:v1:';
 const MACHINE_DOMAIN = 'discord-tether/town-hall-child/machine/v1';
 const GLOBAL_DOMAIN = 'discord-tether/town-hall-child/global/v1';
-const MAX_ENCODED_LENGTH = 81496;
+const MAX_ENCODED_LENGTH = 2000;
 
 const PACKET_ERROR = 'invalid town-hall child packet';
 const CREDENTIAL_ERROR = 'town-hall child credential unavailable';
-const LIMIT_ERROR = 'town-hall child exceeds attachment limit';
+const LIMIT_ERROR = 'town-hall child exceeds Discord message limit';
 const ENCODING_ERROR = 'invalid town-hall child encoding';
 const SIGNATURE_ERROR = 'invalid town-hall child signature';
 const TARGET_ERROR = 'town-hall child target is stale or mismatched';
@@ -90,18 +89,6 @@ function recipientsDigestFor(targets) {
   return sha256Hex(JSON.stringify([RECIPIENTS_DOMAIN, targets.map(addressTuple)]));
 }
 
-function fingerprintFor(packet) {
-  return sha256Hex(JSON.stringify([
-    PLAN_DOMAIN,
-    packet.broadcastId,
-    packet.scope,
-    [packet.room.guildId, packet.room.channelId],
-    addressTuple(packet.source),
-    packet.text,
-    packet.recipientsDigest
-  ]));
-}
-
 function rawSourceJournalKey(source, broadcastId) {
   return crypto.createHash('sha256').update(JSON.stringify([
     JOURNAL_KEY_DOMAIN,
@@ -118,13 +105,6 @@ function plainRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-// Recomputes the plan-derived fields only from plain values, so coercion and accessor probes stay unread.
-function fingerprintable(packet) {
-  return typeof packet.text === 'string' && typeof packet.broadcastId === 'string' && typeof packet.scope === 'string' &&
-    plainRecord(packet.room) && plainRecord(packet.source) && plainRecord(packet.target) &&
-    typeof packet.source.nativeId === 'string' && typeof packet.target.nativeId === 'string';
-}
-
 function validPacket(overrides = {}) {
   const packet = {
     id: null,
@@ -133,7 +113,6 @@ function validPacket(overrides = {}) {
     target: { ...TARGET },
     replyTo: null,
     routingVersion: 2,
-    text: 'child instruction text',
     purpose: 'town-hall-child/v1',
     scope: 'machine',
     broadcastId: 'broadcast-1',
@@ -154,15 +133,12 @@ function validPacket(overrides = {}) {
       packet.id = `${PACKET_ID_PREFIX}${'a'.repeat(64)}`;
     }
   }
-  if (fingerprintable(packet)) {
-    if (!has('recipientsDigest')) packet.recipientsDigest = recipientsDigestFor([packet.target]);
-    if (!has('planFingerprint')) packet.planFingerprint = fingerprintFor(packet);
-  }
   return packet;
 }
 
 function planInput(overrides = {}) {
   return {
+    deadlineAt: null,
     broadcastId: 'broadcast-1',
     townHall: { ...ROOM },
     source: { ...SOURCE },
@@ -181,7 +157,6 @@ function childFromPlan(plan, index = 0, overrides = {}) {
     target: { ...recipient.target },
     replyTo: null,
     routingVersion: 2,
-    text: plan.text,
     purpose: 'town-hall-child/v1',
     scope: plan.scope,
     broadcastId: plan.broadcastId,
@@ -277,7 +252,7 @@ function nestedWithAccessor(rootName, key, mode) {
 
 test('planner-derived child round trips every signed field', () => {
   assert.deepEqual(Object.keys(TOWN_HALL_CHILD_CONTRACT).sort(), [
-    'MAX_ENCODED_LENGTH', 'MAX_TEXT_BYTES', 'PREFIX', 'PURPOSE', 'ROOT_FIELDS', 'ROUTING_VERSION', 'SCOPE_WIRES'
+    'MAX_ENCODED_LENGTH', 'PREFIX', 'PURPOSE', 'ROOT_FIELDS', 'ROUTING_VERSION', 'SCOPE_WIRES'
   ]);
   assert.equal(TOWN_HALL_CHILD_CONTRACT.PREFIX, 'discord-tether:town-hall:');
   assert.deepEqual(TOWN_HALL_CHILD_CONTRACT.SCOPE_WIRES, {
@@ -288,19 +263,18 @@ test('planner-derived child round trips every signed field', () => {
   assert.equal(TOWN_HALL_CHILD_CONTRACT.PURPOSE, 'town-hall-child/v1');
   assert.equal(TOWN_HALL_CHILD_CONTRACT.ROUTING_VERSION, 2);
   assert.equal(TOWN_HALL_CHILD_KINDS.REQUEST, 'request');
-  assert.equal(TOWN_HALL_CHILD_CONTRACT.MAX_TEXT_BYTES, 10000);
   assert.equal(TOWN_HALL_CHILD_CONTRACT.MAX_ENCODED_LENGTH, MAX_ENCODED_LENGTH);
   assert.ok(Object.isFrozen(TOWN_HALL_CHILD_CONTRACT));
   assert.ok(Object.isFrozen(TOWN_HALL_CHILD_CONTRACT.ROOT_FIELDS));
   assert.deepEqual([...TOWN_HALL_CHILD_CONTRACT.ROOT_FIELDS], [
-    'id', 'kind', 'source', 'target', 'replyTo', 'routingVersion', 'text', 'purpose', 'scope',
+    'id', 'kind', 'source', 'target', 'replyTo', 'routingVersion', 'purpose', 'scope',
     'broadcastId', 'journalKey', 'planFingerprint', 'recipientsDigest', 'room', 'roomMessageId'
   ]);
 
   const plan = planTownHallBroadcast(planInput());
   assert.equal(plan.recipients.length, 1);
   const packet = childFromPlan(plan);
-  assert.equal(packet.planFingerprint, fingerprintFor(packet));
+  assert.equal(packet.planFingerprint, plan.fingerprint);
 
   assert.doesNotThrow(() => validateTownHallChild(packet));
   expectError(() => validateTownHallChild({ ...packet, text: ' ' }), PACKET_ERROR);
@@ -318,7 +292,7 @@ test('planner-derived child round trips every signed field', () => {
   assert.deepEqual(decoded.target, { ...plan.recipients[0].target });
   assert.equal(decoded.replyTo, null);
   assert.equal(decoded.routingVersion, 2);
-  assert.equal(decoded.text, plan.text);
+  assert.equal(Object.hasOwn(decoded, 'text'), false);
   assert.equal(decoded.purpose, 'town-hall-child/v1');
   assert.equal(decoded.scope, 'machine');
   assert.equal(decoded.broadcastId, plan.broadcastId);
@@ -334,9 +308,7 @@ test('planner-derived child round trips every signed field', () => {
   assert.notEqual(decoded.target, packet.target);
   assert.notEqual(decoded.room, packet.room);
   packet.target.channelId = '999';
-  packet.text = 'mutated caller text';
   assert.equal(decoded.target.channelId, TARGET.channelId);
-  assert.equal(decoded.text, 'child instruction text');
 });
 
 test('rejects journal keys derived for another source or broadcast', () => {
@@ -392,7 +364,6 @@ test('canonical encoder ignores caller property order', () => {
     broadcastId: canonical.broadcastId,
     scope: canonical.scope,
     purpose: canonical.purpose,
-    text: canonical.text,
     routingVersion: canonical.routingVersion,
     replyTo: canonical.replyTo,
     target: {
@@ -425,7 +396,6 @@ test('canonical encoder ignores caller property order', () => {
     target: { ...TARGET },
     replyTo: null,
     routingVersion: 2,
-    text: canonical.text,
     purpose: 'town-hall-child/v1',
     scope: 'machine',
     broadcastId: canonical.broadcastId,
@@ -456,7 +426,6 @@ test('every signed field mutation fails authentication', () => {
     ['target', value => { value.target.channelId = '301'; }],
     ['replyTo', value => { value.replyTo = 'reply-1'; }],
     ['routingVersion', value => { value.routingVersion = 1; }],
-    ['text', value => { value.text = `${value.text} changed`; }],
     ['purpose', value => { value.purpose = 'town-hall-child/v2'; }],
     ['scope', value => { value.scope = 'global'; }],
     ['broadcastId', value => { value.broadcastId = `${value.broadcastId}x`; }],
@@ -496,7 +465,7 @@ test('machine packet relabelled global fails its signature', () => {
   const { body, mac } = wireParts(machineWire);
   expectError(() => decodeTownHallChild(wireOf(body, mac, 'global'), TOKEN, { ...TARGET }), SIGNATURE_ERROR);
 
-  const globalPacket = validPacket({ scope: 'global' });
+  const globalPacket = childFromPlan(planTownHallBroadcast(planInput({ scope: 'global' })));
   const globalWire = encodeTownHallChild(globalPacket, TOKEN);
   assert.ok(globalWire.startsWith(GLOBAL_PREFIX));
   assert.notEqual(globalPacket.planFingerprint, validPacket().planFingerprint);
@@ -504,9 +473,6 @@ test('machine packet relabelled global fails its signature', () => {
   const global = wireParts(globalWire);
   expectError(() => decodeTownHallChild(wireOf(global.body, global.mac, 'machine'), TOKEN, { ...TARGET }), SIGNATURE_ERROR);
 
-  // Signed in the right domain, a body whose scope disagrees with its prefix still refuses.
-  const relabelled = { ...validPacket(), scope: 'global' };
-  expectError(() => decodeTownHallChild(signJson(relabelled, TOKEN, 'global'), TOKEN, { ...TARGET }), PACKET_ERROR);
   expectError(() => decodeTownHallChild(signJson(globalPacket, TOKEN, 'machine'), TOKEN, { ...TARGET }), PACKET_ERROR);
   expectError(() => decodeTownHallChild(signJson(validPacket(), TOKEN, 'global'), TOKEN, { ...TARGET }), PACKET_ERROR);
 });
@@ -531,33 +497,6 @@ test('missing or unknown scope never widens', () => {
   }
 });
 
-test('a fingerprint that does not match the plan, text or room refuses', () => {
-  const plan = planTownHallBroadcast(planInput());
-  const planned = childFromPlan(plan);
-  assert.equal(decodeTownHallChild(encodeTownHallChild(planned, TOKEN), TOKEN, { ...TARGET }).planFingerprint, plan.fingerprint);
-
-  const otherPlan = planTownHallBroadcast(planInput({ text: 'another instruction' }));
-  const swaps = [
-    ['text', { text: 'another instruction' }],
-    ['room', { room: { ...ROOM, channelId: '901' } }],
-    ['scope', { scope: 'global' }],
-    ['source generation', {
-      source: { ...SOURCE, generation: SOURCE.generation + 1 },
-      journalKey: deriveTownHallJournalKey({ ...SOURCE, generation: SOURCE.generation + 1 }, 'broadcast-1'),
-      id: packetIdFor({ source: { ...SOURCE, generation: SOURCE.generation + 1 }, broadcastId: 'broadcast-1', target: TARGET })
-    }],
-    ['recipients', { recipientsDigest: recipientsDigestFor([TARGET, { ...TARGET, channelId: '301', nativeId: THIRD_UUID }]) }],
-    ['other plan', { planFingerprint: otherPlan.fingerprint }]
-  ];
-  for (const [label, overrides] of swaps) {
-    const forged = { ...planned, ...overrides };
-    expectError(() => encodeTownHallChild(forged, TOKEN), PACKET_ERROR);
-    const scope = forged.scope === 'global' ? 'global' : 'machine';
-    expectError(() => decodeTownHallChild(signJson(forged, TOKEN, scope), TOKEN, { ...TARGET }), PACKET_ERROR,
-      `${label} swap must refuse`);
-  }
-});
-
 test('generic agent message limit remains unchanged', () => {
   assert.equal(AGENT_MESSAGE_MAX_ENCODED_LENGTH, 2000);
   assert.equal(TOWN_HALL_CHILD_CONTRACT.MAX_ENCODED_LENGTH, MAX_ENCODED_LENGTH);
@@ -575,19 +514,18 @@ test('generic agent message limit remains unchanged', () => {
   assert.throws(() => encodeAgentMessage({ ...ordinary, text: 'x'.repeat(2000) }, TOKEN),
     /encoded size \d+ characters, maximum 2000 characters/);
 
-  const child = validPacket({ text: 'a'.repeat(1600) });
+  const child = validPacket();
   const childWire = encodeTownHallChild(child, TOKEN);
-  assert.ok(childWire.length > AGENT_MESSAGE_MAX_ENCODED_LENGTH);
+  assert.ok(childWire.length < AGENT_MESSAGE_MAX_ENCODED_LENGTH);
   assert.equal(decodeTownHallChild(childWire, TOKEN, { ...TARGET }).id, child.id);
 });
 
-test('maximum NUL instruction fits exact attachment bound', () => {
+test('maximum child addresses fit in one Discord message', () => {
   const maxGeneration = Number.MAX_SAFE_INTEGER;
   const guild = '9'.repeat(20);
   const roomChannel = '7'.repeat(20);
   const sourceChannel = '8'.repeat(20);
   const targetChannel = `${'8'.repeat(19)}6`;
-  const text = '\u0000'.repeat(10000);
   const longest = scope => {
     const packet = {
       id: null,
@@ -602,7 +540,6 @@ test('maximum NUL instruction fits exact attachment bound', () => {
       },
       replyTo: null,
       routingVersion: 2,
-      text,
       purpose: 'town-hall-child/v1',
       scope,
       broadcastId: 'x'.repeat(128),
@@ -615,83 +552,23 @@ test('maximum NUL instruction fits exact attachment bound', () => {
     packet.journalKey = deriveTownHallJournalKey(packet.source, packet.broadcastId);
     packet.id = packetIdFor(packet);
     packet.recipientsDigest = recipientsDigestFor([packet.target]);
-    packet.planFingerprint = fingerprintFor(packet);
+    packet.planFingerprint = 'a'.repeat(64);
     return packet;
   };
   const packet = longest('machine');
 
-  assert.equal(Buffer.byteLength(text, 'utf8'), 10000);
-  assert.equal(Buffer.byteLength(JSON.stringify(packet), 'utf8'), 61062);
-
   const wire = encodeTownHallChild(packet, TOKEN);
-  assert.equal(wire.length, MAX_ENCODED_LENGTH);
-  assert.equal(wire.length, TOWN_HALL_CHILD_CONTRACT.MAX_ENCODED_LENGTH);
+  assert.ok(wire.length < MAX_ENCODED_LENGTH);
   assert.ok(encodeTownHallChild(longest('global'), TOKEN).length < MAX_ENCODED_LENGTH);
 
   const decoded = decodeTownHallChild(wire, TOKEN, { ...packet.target });
   assert.ok(decoded !== null);
-  assert.equal(decoded.text.length, 10000);
-  assert.equal(decoded.text, text);
-  assert.equal(Buffer.compare(Buffer.from(decoded.text, 'utf8'), Buffer.from(text, 'utf8')), 0);
+  assert.equal(Object.hasOwn(decoded, 'text'), false);
   assert.equal(decoded.id, packet.id);
   assert.equal(decoded.broadcastId, 'x'.repeat(128));
   assert.deepEqual(decoded.source, packet.source);
   assert.deepEqual(decoded.target, packet.target);
   assert.deepEqual(decoded.room, packet.room);
-});
-
-test('UTF-8 byte budget preserves multibyte text and rejects overflow', () => {
-  const fill = (value, bytes) => {
-    const count = bytes / Buffer.byteLength(value, 'utf8');
-    assert.ok(Number.isInteger(count));
-    return value.repeat(count);
-  };
-
-  for (const [unit, boundary] of [['é', 4000], ['é', 10000], ['😀', 10000]]) {
-    const text = fill(unit, boundary);
-    assert.equal(Buffer.byteLength(text, 'utf8'), boundary);
-    const wire = encodeTownHallChild(validPacket({ text }), TOKEN);
-    const decoded = decodeTownHallChild(wire, TOKEN, { ...TARGET });
-    assert.equal(decoded.text, text);
-    assert.equal(Buffer.compare(Buffer.from(decoded.text, 'utf8'), Buffer.from(text, 'utf8')), 0);
-  }
-
-  const asciiBoundary = 'a'.repeat(10000);
-  assert.equal(Buffer.byteLength(asciiBoundary, 'utf8'), 10000);
-  assert.equal(decodeTownHallChild(encodeTownHallChild(validPacket({ text: asciiBoundary }), TOKEN), TOKEN, { ...TARGET }).text, asciiBoundary);
-
-  for (const overflow of ['a'.repeat(10001), `${fill('é', 10000)}a`, `${'😀'.repeat(2500)}a`]) {
-    assert.ok(Buffer.byteLength(overflow, 'utf8') > 10000);
-    expectError(() => encodeTownHallChild(validPacket({ text: overflow }), TOKEN), PACKET_ERROR);
-  }
-});
-
-test('blank and noncanonical Unicode text refuse', () => {
-  for (const text of ['', ' ', '\t\n', '\uD800', 'a\uDC00', '\uD800\uD800']) {
-    expectError(() => encodeTownHallChild(validPacket({ text }), TOKEN), PACKET_ERROR);
-  }
-  for (const text of [42, null, undefined, true, {}, [], new String('boxed')]) {
-    expectError(() => encodeTownHallChild(validPacket({ text }), TOKEN), PACKET_ERROR);
-  }
-
-  let coercions = 0;
-  const coercible = {
-    get [Symbol.toPrimitive]() { coercions += 1; throw new Error('unexpected text coercion'); },
-    toString() { coercions += 1; return 'text'; },
-    valueOf() { coercions += 1; return 'text'; }
-  };
-  expectError(() => encodeTownHallChild(validPacket({ text: coercible }), TOKEN), PACKET_ERROR);
-  assert.equal(coercions, 0);
-
-  const boxed = new String('boxed text');
-  let boxedReads = 0;
-  boxed.toString = () => { boxedReads += 1; return 'boxed text'; };
-  expectError(() => encodeTownHallChild(validPacket({ text: boxed }), TOKEN), PACKET_ERROR);
-  assert.equal(boxedReads, 0);
-
-  const preserved = '  padded\n\ttext  ';
-  const wire = encodeTownHallChild(validPacket({ text: preserved }), TOKEN);
-  assert.equal(decodeTownHallChild(wire, TOKEN, { ...TARGET }).text, preserved);
 });
 
 test('required packet accessors refuse without reads', () => {
@@ -933,8 +810,8 @@ test('signed invalid UTF-8 JSON and oversized wires refuse', () => {
   expectError(() => decodeTownHallChild(wireOf(malformedJson, signBody(malformedJson)), TOKEN, { ...TARGET }), ENCODING_ERROR);
 
   const validBodyBytes = Buffer.from(JSON.stringify(validPacket()), 'utf8');
-  const corruptAt = validBodyBytes.indexOf(Buffer.from('child instruction', 'utf8'));
-  assert.ok(corruptAt >= 0, 'test requires the packet text bytes in the signed body');
+  const corruptAt = validBodyBytes.indexOf(Buffer.from('broadcast-1', 'utf8'));
+  assert.ok(corruptAt >= 0, 'test requires the broadcast ID bytes in the signed body');
   const invalidUtf8Bytes = Buffer.concat([
     validBodyBytes.subarray(0, corruptAt),
     Buffer.from([0xff]),
@@ -943,7 +820,7 @@ test('signed invalid UTF-8 JSON and oversized wires refuse', () => {
   const invalidUtf8 = invalidUtf8Bytes.toString('base64url');
   const lossy = invalidUtf8Bytes.toString('utf8');
   assert.doesNotThrow(() => JSON.parse(lossy), 'lossy UTF-8 decode must still parse as JSON');
-  assert.equal(JSON.parse(lossy).text.includes('\uFFFD'), true);
+  assert.equal(JSON.parse(lossy).broadcastId.includes('\uFFFD'), true);
   assert.notEqual(Buffer.from(lossy, 'utf8').toString('base64url'), invalidUtf8,
     'signed body must fail a UTF-8 round trip');
   expectError(() => decodeTownHallChild(wireOf(invalidUtf8, signBody(invalidUtf8)), TOKEN, { ...TARGET }), ENCODING_ERROR);
@@ -959,10 +836,10 @@ test('signed invalid UTF-8 JSON and oversized wires refuse', () => {
   const reorderedWire = signJson(reorderedPacket);
   const reorderedDecoded = decodeTownHallChild(reorderedWire, TOKEN, { ...TARGET });
   assert.equal(reorderedDecoded.id, validPacket().id);
-  assert.equal(reorderedDecoded.text, validPacket().text);
+  assert.equal(reorderedDecoded.planFingerprint, validPacket().planFingerprint);
 
   const header = MACHINE_PREFIX;
-  const max = TOWN_HALL_CHILD_CONTRACT.MAX_ENCODED_LENGTH;
+  const max = MAX_ENCODED_LENGTH;
   const oversized = header + 'x'.repeat(max - header.length + 1);
   assert.equal(oversized.length, max + 1);
   expectError(() => decodeTownHallChild(oversized, TOKEN, { ...TARGET }), LIMIT_ERROR);

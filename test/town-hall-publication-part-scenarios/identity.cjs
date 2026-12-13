@@ -78,6 +78,7 @@ test('publication part identities bind their canonical content', () => {
       townHall: plan.townHall,
       source: plan.source,
       text: plan.text,
+      deadlineAt: plan.deadlineAt,
       recipients: plan.recipients.map(recipient => recipient.target)
     });
     assert.equal(rebuilt.plan.fingerprint, plan.fingerprint);

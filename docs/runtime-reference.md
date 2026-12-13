@@ -2154,12 +2154,30 @@ to 60 minutes. Each pass checks up to 20 children, oldest due first. An earlier 
 stay held while later messages reach the same session. Town hall instructions carry no order
 between them.
 
-A hold has no receiver deadline so an instruction can still arrive after a long outage.
-The sending step will define freshness. A hold ends when intake accepts the child, the
-recipient is unbound, the binding is replaced or handed off, the thread is deleted, or
-authorization returns a final refusal. The receiver records the ending. A channel can hold
-20 children and a store can hold 100. A duplicate uses its existing place. A child beyond
-either limit is refused with the limit recorded in its receipt.
+The signed child fits in one Discord message and carries the saved plan's fingerprint.
+Intake takes the instruction from the matching plan in the same local store, after it
+authorizes the child. The source and every recipient use enrolled threads.
+
+A broadcast must state an absolute deadline in milliseconds or explicitly choose no
+deadline. The sender makes that choice because an unwanted late instruction and a missed
+instruction can both cause harm. Two older journal formats read as having no deadline,
+with their original journal keys, fingerprints and child IDs. A broadcast with no deadline
+can still deliver after a long outage.
+
+At its deadline, a broadcast stops admitting children. A held child ends as expired and an
+accepted child that has yet to be claimed ends without dispatch. If the next held retry would
+miss the deadline, the receiver tries a minute before it, clamped to the present.
+
+The original source can record one withdrawal for its broadcast. This ends work before
+posting, held children and accepted children that have yet to be claimed. A claimed or
+uncertain dispatch may already have reached its session. A submitted child is already
+in the session. For an acknowledged child, the existing agent request withdrawal can
+retire its result.
+
+A hold also ends on delivery, recipient unbind, rebind or handoff, thread deletion, or a
+final refusal. The receiver records the ending. A channel can hold 20 children and a
+store can hold 100. A duplicate uses its existing place. A child beyond either limit is
+refused with the limit recorded in its receipt.
 
 Both `status` and `status --all` show the current holds under `readiness.heldTownHallChildren`,
 including the cause, age in milliseconds, next try, and binding generation. Acceptance records

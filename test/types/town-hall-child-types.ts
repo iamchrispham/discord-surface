@@ -39,7 +39,7 @@ const machinePrefix: 'discord-tether:town-hall:machine:v1:' = TOWN_HALL_CHILD_CO
 const globalDomain: 'discord-tether/town-hall-child/global/v1' = TOWN_HALL_CHILD_CONTRACT.SCOPE_WIRES.global.domain;
 const purpose: 'town-hall-child/v1' = TOWN_HALL_CHILD_CONTRACT.PURPOSE;
 const routingVersion: 2 = TOWN_HALL_CHILD_CONTRACT.ROUTING_VERSION;
-const maxTextBytes: 10000 = TOWN_HALL_CHILD_CONTRACT.MAX_TEXT_BYTES;
+const maxEncodedLength: 2000 = TOWN_HALL_CHILD_CONTRACT.MAX_ENCODED_LENGTH;
 const rootFields: readonly string[] = TOWN_HALL_CHILD_CONTRACT.ROOT_FIELDS;
 
 if (decoded !== null) {
@@ -48,7 +48,6 @@ if (decoded !== null) {
   const replyTo: null = decoded.replyTo;
   const packetPurpose: 'town-hall-child/v1' = decoded.purpose;
   const scope: TownHallScope = decoded.scope;
-  const text: string = decoded.text;
   const broadcastId: string = decoded.broadcastId;
   const journalKey: string = decoded.journalKey;
   const planFingerprint: string = decoded.planFingerprint;
@@ -62,7 +61,6 @@ if (decoded !== null) {
   void replyTo;
   void packetPurpose;
   void scope;
-  void text;
   void broadcastId;
   void journalKey;
   void planFingerprint;
@@ -80,10 +78,10 @@ void machinePrefix;
 void globalDomain;
 void purpose;
 void routingVersion;
-void maxTextBytes;
+void maxEncodedLength;
 void rootFields;
 
-// @ts-expect-error packet text is provided only by encode(source)
+// @ts-expect-error the child wire has no instruction field
 packet.text = 'replacement';
 // @ts-expect-error packet scope is provided only by encode(source)
 packet.scope = 'global';

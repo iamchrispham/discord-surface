@@ -13,13 +13,13 @@ const { WATCHER_NOTICE_RECEIPTS, WATCHER_NOTICE_JOURNAL, WATCHER_NOTICE_AUTHORIT
 const { TOWN_HALL_CHILD_CONTRACT, decodeTownHallChild, townHallChildAgentRequest } = require('../town-hall-child');
 const { TOWN_HALL_CHILD_INTAKE_REASON } = require('./town-hall-journal');
 const { TOWN_HALL_HOLD_END, endTownHallHold, getTownHallHold, getTownHallHoldForMessage, isClearableTownHallRefusal,
-  keepTownHallChild, ownsTownHallHold, postponeTownHallHold, townHallHoldEndedWithoutDelivery } = require('../../dist/state/town-hall-journal/held-children');
+  keepTownHallChild, ownsTownHallHold, postponeTownHallHold, townHallChildEndedWithoutIntake } = require('../../dist/state/town-hall-journal/held-children');
 
 // Discord types 0 (default) and 19 (reply). An absent type is a test double, since Discord sets it on every message.
 const ORDINARY_MESSAGE_TYPES = new Set([0, 19]);
 const isOrdinaryMessageType = type => type === undefined || type === null || ORDINARY_MESSAGE_TYPES.has(type);
 
-function alreadyAcceptedAgentPacket(state, { id, source, target }) {
+function alreadyAcceptedAgentPacket(state, { id, source, target }, canonicalize = false) {
   return state.db.prepare(`SELECT 1 FROM receipts WHERE kind='agent-message'
     AND json_extract(detail, '$.packet.id')=?
     AND json_extract(detail, '$.packet.source.guildId')=?
@@ -32,8 +32,8 @@ function alreadyAcceptedAgentPacket(state, { id, source, target }) {
     AND json_extract(detail, '$.packet.target.provider')=?
     AND json_extract(detail, '$.packet.target.nativeId')=?
     AND json_extract(detail, '$.packet.target.generation')=? LIMIT 1`)
-    .get(id, source.guildId, source.channelId, source.provider, source.nativeId, source.generation,
-      target.guildId, target.channelId, target.provider, target.nativeId, target.generation);
+    .get(id, source.guildId, source.channelId, source.provider, canonicalize ? source.nativeId.toLowerCase() : source.nativeId, source.generation,
+      target.guildId, target.channelId, target.provider, canonicalize ? target.nativeId.toLowerCase() : target.nativeId, target.generation);
 }
 
 function replayRouteEnding(state, saved, route) {
@@ -216,7 +216,7 @@ function createMessageIntakeHandlers({
         townHallReplayMatches = Boolean(townHallReplay && original?.key === townHallReplay.key && original.record.childId === townHall.id);
         const existing = original || getTownHallHold(this, identity);
         if (townHallReplay && !townHallReplayMatches) reason = 'invalid-event';
-        else if (!townHallReplay && (existing?.record?.messageId === event.id || townHallHoldEndedWithoutDelivery(this, identity))) {
+        else if (!townHallReplay && (existing?.record?.messageId === event.id || townHallChildEndedWithoutIntake(this, identity))) {
           return this.reject(TOWN_HALL_CHILD_INTAKE_REASON);
         }
         else if (!townHallReplay && existing) {
@@ -224,33 +224,43 @@ function createMessageIntakeHandlers({
           townHallRefusal = existing.record?.cause;
           holdDisposition = 'duplicate';
         } else {
-          agent = townHallChildAgentRequest(townHall);
-          townHallPacketAccepted = Boolean(alreadyAcceptedAgentPacket(this, agent));
+          townHallPacketAccepted = Boolean(alreadyAcceptedAgentPacket(this, townHall, true));
           storedTownHallMessage = this.getMessage(event.id);
           if (cutoffReason && !townHallReplayMatches && !storedTownHallMessage) reason = cutoffReason;
           else if (townHallPacketAccepted && !townHallReplay && !storedTownHallMessage) reason = 'agent-message-duplicate';
           else {
-            townHallRefusal = townHallJournalHandlers.authorizeTownHallChild(this, townHall, machineId);
+            const authorization = townHallJournalHandlers.authorizeTownHallChild(this, townHall, machineId);
+            townHallRefusal = authorization.refusal;
             if (townHallRefusal) reason = TOWN_HALL_CHILD_INTAKE_REASON;
+            else agent = townHallChildAgentRequest(townHall, authorization.text);
             if (isClearableTownHallRefusal(townHallRefusal) && !townHallPacketAccepted && !storedTownHallMessage) {
               if (townHallReplayMatches) {
                 postponeTownHallHold(this, townHallReplay, Date.now(), townHallRefusal);
                 return this.reject(TOWN_HALL_CHILD_INTAKE_REASON);
               }
               if (enrollment && /^\d+$/.test(event.id)) {
-                holdDisposition = keepTownHallChild(this, identity, townHallRefusal, { ...event, attachments }, Date.now());
+                holdDisposition = keepTownHallChild(this, identity, townHallRefusal, { ...event, attachments }, Date.now(),
+                  townHall.journalKey, authorization.deadlineAt ?? null);
               }
             }
           }
         }
       }
       if (reason) {
-        if (townHallReplay) endTownHallHold(this, townHallReplay, TOWN_HALL_HOLD_END.REFUSED, townHallRefusal || reason);
+        const townHallEnded = townHallRefusal === TOWN_HALL_HOLD_END.EXPIRED || townHallRefusal === TOWN_HALL_HOLD_END.WITHDRAWN;
+        if (townHallReplay) {
+          if (townHallEnded) {
+            endTownHallHold(this, townHallReplay, townHallRefusal, townHallRefusal);
+            return this.reject(reason);
+          }
+          endTownHallHold(this, townHallReplay, TOWN_HALL_HOLD_END.REFUSED, townHallRefusal || reason);
+        }
         this.receipt(null, 'intake-rejected', {
           discordId: event.id, channelId: authorityChannelId,
           ...(enrollment ? { deliveryChannelId: event.channelId } : {}),
           reason, ready,
           ...(townHallRefusal ? { townHallRefusal } : {}),
+          ...(townHallEnded ? { endedTownHallChildId: townHall.id } : {}),
           ...(holdDisposition ? { townHallHold: holdDisposition } : {})
         });
         return this.reject(reason);

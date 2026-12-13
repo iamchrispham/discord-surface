@@ -52,6 +52,7 @@ function twoRecipients() {
 function input(overrides = {}) {
   return {
     broadcastId: 'b1',
+    deadlineAt: null,
     townHall: { guildId: '100', channelId: '900' },
     source: address({ channelId: '200', nativeId: SOURCE_ID }),
     recipients: [address({ channelId: '300' })],
