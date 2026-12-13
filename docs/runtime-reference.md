@@ -1104,23 +1104,28 @@ can send every due parent notice. Unreadable rows are logged and skipped, so the
 other notices.
 
 At startup, when the Discord transport is ready again, and on a binding wake, the Gateway
-checks submitted Claude messages that still have no native acknowledgment. It offers a
-message only to a verified listener on the current, ready binding and generation. It skips
-the original recipient, recipients already recorded for the message, and a listener that
-just received the message during the same wake.
+checks submitted Claude messages that still have no native acknowledgment. Before offering a
+message, it verifies the listener and checks that the current binding and generation are ready.
+It skips the original recipient, recipients already recorded for the message, and a listener
+that just received the message during the same wake.
 
 If the original delivery did not record a recipient, the Gateway offers the message to a
 verified, ready listener both at startup and on a binding wake. A listener that attached while
-the Gateway was down can receive the message at startup. A listener that reports no instance
-identity receives no recovery offer. Relaunch its session with a release that reports an
-instance identity to make it eligible.
+the Gateway was down can receive the message at startup. The Gateway sends no recovery offer
+when the listener it checks reports no instance identity. Relaunch its session with a release
+that reports an instance identity so the listener can pass the check. The offer does not name
+a listener instance, so a replacement between the check and the offer can still receive it,
+even if the replacement reports no identity. [Issue #682](https://github.com/iamchrispham/discord-surface/issues/682)
+tracks this race.
 
 Listeners that support repeat suppression remember the last 64 notification entries. They
 suppress a repeat for the same message and generation while they remember it. If that entry
-has been evicted, or the listener predates repeat suppression, the session can see a second
-notification with the same message ID. The first acknowledgment records pickup. A subsequent
-acknowledgment returns `duplicate: true`. Follow the notification's duplicate instructions
-and do not repeat the work.
+has been evicted, or the listener predates repeat suppression, the same message ID can appear
+again. Until the session acknowledges or replies, the Gateway offers the message once per
+listener instance. Replacing the listener more than once can notify the session more than
+twice. An acknowledgment returns `duplicate: true` if an earlier acknowledgment or a reply
+already recorded pickup. Follow the notification's duplicate instructions and do not repeat
+the work.
 
 The Gateway records the intended listener before each offer. An offer with no recorded
 result, or with an uncertain result, prevents another offer to that listener. After an
