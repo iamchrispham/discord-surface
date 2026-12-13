@@ -436,8 +436,12 @@ does not claim a Discord connection.
 If a Discord disconnect interrupts startup intake recovery and causes it to fail, `run` prints
 `Discord disconnected during startup intake recovery` on stderr and exits with a nonzero code.
 A supervisor configured to restart on failure starts it again. Without one, start the Gateway
-again manually. The failed recovery sends no owed notices, replies, or reactions. On a successful
-restart, the Gateway resumes that work from the same store and sends each owed item once.
+again manually. The failed recovery sends no owed notices, replies, or reactions. A later start
+resumes that work from the same store and sends each owed item once after Discord reports the
+connection ready. If the start returns while Discord is still disconnected, the owed items wait
+for the connection to become ready.
+When Discord closes the connection during login with a specific reason such as
+`Used disallowed intents`, startup reports that reason so you know what to fix.
 A stopped Gateway object refuses a second call to `start()`. Create a fresh object to start again.
 
 `status` prints the current state in full: `config`, `gateway`, `readiness`, `bindings` and
