@@ -10,7 +10,11 @@ const { recordNativeAcknowledgment } = require('../src/acknowledgment');
 const { conductorMarker } = require('../src/cli');
 const { CODEX_ID, SUCCESSOR_ID, CONDUCTOR_LOCK, CLI_PATH, fixture, historyPermissions, conductorLock, processStartTime, lockArtifacts, waitForFile, waitForProcessGone, waitForChild, waitForChildReady, providers } = require('./surface-fixtures');
 
-for (const operation of ['handoff', 'rebind']) test(`simulated: from-lock pickup verifies the successor and commits through the lock gate (${operation})`, async () => {
+const pickupTitles = {
+  handoff: 'simulated: from-lock handoff verifies the successor and commits through the lock gate',
+  rebind: 'simulated: rebind enforces the intake fence and routes new thread messages to the successor'
+};
+for (const [operation, title] of Object.entries(pickupTitles)) test(title, async () => {
   const { dir, db, state } = fixture('from-lock.sqlite');
   const repo = 'https://github.com/example/discord-pickup.git';
   const oldNativeId = CODEX_ID;

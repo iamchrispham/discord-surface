@@ -243,13 +243,6 @@ export async function presentDecision({ state, request: raw, token, canonical = 
     const where = previous.channelId === binding.channelId ? 'the bound channel' : `thread ${previous.channelId}`;
     throw new DecisionError(presentedElsewhere(previous.presentationOutcome, where));
   }
-  if (previous === null) assertMentionFits(mention, registeredContent(request));
-  // An answer from a thread is stored in a shape only listeners that name the capability can read. A saved
-  // presentation posts nothing new, so only a first presentation asks.
-  if (previous === null && request.threadId !== undefined && request.provider === PROVIDERS.CLAUDE &&
-    !(await listenerCapabilities(binding, signal)).includes(LISTENER_CAPABILITIES.threadDecisionAnswer)) {
-    throw new DecisionError(THREAD_ANSWER_REFUSAL);
-  }
   const savedRoute = previous?.canonicalRoute;
   if (savedRoute && ((canonical.executable !== undefined && path.resolve(canonical.executable) !== savedRoute.executable) ||
       (canonical.stateRoot !== undefined && path.resolve(canonical.stateRoot) !== savedRoute.stateRoot))) {
@@ -260,6 +253,13 @@ export async function presentDecision({ state, request: raw, token, canonical = 
     environment: { ...canonical.environment, TELEGRAM_ROOT: savedRoute.telegramRoot }
   } : canonical;
   const route = await resolveCanonicalRoute({ ...selected, signal });
+  if (previous === null) assertMentionFits(mention, registeredContent(request));
+  // An answer from a thread is stored in a shape only listeners that name the capability can read. A saved
+  // presentation posts nothing new, so only a first presentation asks.
+  if (previous === null && request.threadId !== undefined && request.provider === PROVIDERS.CLAUDE &&
+    !(await listenerCapabilities(binding, signal)).includes(LISTENER_CAPABILITIES.threadDecisionAnswer)) {
+    throw new DecisionError(THREAD_ANSWER_REFUSAL);
+  }
   const registration = await runCanonicalOperation(route, CANONICAL_OPERATIONS.REGISTER, request, { ...selected, signal });
   if (registration.status !== CANONICAL_RUN_STATUSES.COMPLETE || registration.payload?.ok !== true) {
     throw new DecisionError(`canonical registration incomplete: ${refusalReason(registration)}`);

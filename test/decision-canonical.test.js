@@ -17,6 +17,9 @@ const {
   resolveCanonicalRoute,
   runCanonicalOperation,
 } = require(modulePath);
+const questionFixture = path.join(__dirname, 'helpers/decision-question-fixture.mjs');
+const installedModule = path.join(os.homedir(), '.claude', 'skills', 'phone-notify', 'scripts', 'tg-canonical.mjs');
+const installedContract = { skip: fs.existsSync(installedModule) ? false : 'the separately installed question module is absent' };
 
 function rootsRemovedFromEnvironment() {
   const environment = { ...process.env };
@@ -122,7 +125,7 @@ function fixturePid(pidFile) {
   return pid;
 }
 
-test('resolves owner defaults read-only and checks an explicit replay route', async () => {
+test('resolves the installed question module defaults read-only', installedContract, async () => {
   const originalHome = process.env.HOME;
   const defaults = await resolveCanonicalRoute({
     environment: rootsRemovedFromEnvironment(),
@@ -132,7 +135,7 @@ test('resolves owner defaults read-only and checks an explicit replay route', as
   assert.ok(path.isAbsolute(defaults.executable));
   assert.equal(
     defaults.executable,
-    path.join(os.homedir(), '.claude', 'skills', 'phone-notify', 'scripts', 'tg-canonical.mjs'),
+    installedModule,
   );
   assert.ok(path.isAbsolute(defaults.paths.root));
   assert.ok(path.isAbsolute(defaults.paths.stateDir));
@@ -142,12 +145,15 @@ test('resolves owner defaults read-only and checks an explicit replay route', as
     '--state-root',
     defaults.replay.stateRoot,
   ]);
+});
 
+test('checks an explicit replay route without writing state', async () => {
   const stateRoot = temporaryDirectory('route-state');
   const producerRoot = temporaryDirectory('route-producer');
   const ambientStateRoot = temporaryDirectory('route-ambient');
   try {
     const route = await resolveCanonicalRoute({
+      executable: questionFixture,
       stateRoot,
       environment: {
         ...rootsRemovedFromEnvironment(),
@@ -169,7 +175,7 @@ test('resolves owner defaults read-only and checks an explicit replay route', as
   }
 });
 
-test('registers, settles, and reads through the selected route despite changed ambient roots', async () => {
+test('the installed module registers, settles, and reads through the selected route despite changed ambient roots', installedContract, async () => {
   const stateRoot = temporaryDirectory('operation-state');
   const producerRoot = temporaryDirectory('operation-producer');
   const ambientStateRoot = temporaryDirectory('operation-ambient');
@@ -354,6 +360,7 @@ test('reports cancellation as unknown and does not claim a write', async () => {
   const producerRoot = temporaryDirectory('cancel-producer');
   try {
     const route = await resolveCanonicalRoute({
+      executable: questionFixture,
       stateRoot,
       environment: {
         ...rootsRemovedFromEnvironment(),

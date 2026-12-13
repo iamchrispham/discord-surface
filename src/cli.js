@@ -440,7 +440,7 @@ async function decisionPresent(args, dependencies = {}) {
   const { readDecisionRequest, presentDecision } = require('./decision-present');
   const { DECISION_TRANSPORT_OUTCOMES } = require('./state/decision');
   const request = readDecisionRequest(required(args, 'request-file'));
-  const { state } = openState(args);
+  const { state } = openState(args, { requireCurrentSchema: true });
   const controller = new AbortController();
   const abort = () => controller.abort();
   process.once('SIGINT', abort);

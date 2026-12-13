@@ -63,7 +63,13 @@ npm pack
 
 These commands can be entered separately from the repository root. Stop on the first nonzero exit and save the exact command and redacted error. The supervisor requires `NODE_OPTIONS` to be unset, tracks Linux descendants when subreaper and pidfd support are available, and compares the source fingerprint after they exit. Unsupported hosts return no verdict. Add support for another host only when its supervisor accounts for every descendant before the final fingerprint. `npm test` runs the registered build, typecheck and test suite after admission. `package-smoke` creates an isolated installation and imports the package without starting the Gateway. Passing it proves packaging on that host, not native transport support.
 
-The successor handoff tests use the lock fixture bundled with the checkout. The decision tests require the separately installed question-routing module (`tg-canonical.mjs`). On a supported host with that prerequisite, expect exit 0 and zero failures. Without it, six decision-related test files report missing-module failures. [Issue #677](https://github.com/iamchrispham/discord-surface/issues/677) tracks making those tests independent.
+The successor handoff tests use the lock fixture bundled with the checkout. Decision tests use a separate fixture, with the installed-module contract checks reporting a skip when that module is absent.
+
+### Decision presentation prerequisite
+
+`decision-present` requires a configured store and the separately maintained question module (`tg-canonical.mjs`). After an upgrade, start the current release to migrate an older store before presenting a question. Install the module at `~/.claude/skills/phone-notify/scripts/tg-canonical.mjs` or pass `--canonical-cli /path/to/tg-canonical.mjs` to use another installation. If the module is unavailable, the command exits with status 1, names the path it tried and how to configure it, and leaves the question unregistered and unposted.
+
+The Gateway can start without the module. If a click needs an unavailable module, the gateway keeps the click pending for recovery using the path saved with the original presentation.
 
 On a test failure, stop before packaging or installing. Save the failing test names and redacted output with the release commit, OS and Node version so the failure can be reproduced. For exit 98, use the admission and supervisor recovery steps above.
 

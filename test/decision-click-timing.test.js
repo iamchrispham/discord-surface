@@ -46,6 +46,7 @@ async function fixture(t) {
     },
     token: 'fixture-token',
     canonical: {
+      executable: path.join(__dirname, 'helpers/decision-question-fixture.mjs'),
       stateRoot: path.join(dir, 'canonical-state'),
       environment: { TELEGRAM_ROOT: path.join(dir, 'canonical-telegram'), TG_CANONICAL_STATE_ROOT: undefined }
     },

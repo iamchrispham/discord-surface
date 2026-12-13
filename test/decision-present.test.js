@@ -9,14 +9,16 @@ const { resolveDirectBinding } = require('../src/direct-post');
 const { CANONICAL_OPERATIONS, resolveCanonicalRoute, runCanonicalOperation } = require('../src/decision-canonical');
 const { decisionPresent } = require('../src/cli');
 const { decodeDecisionCustomId } = require('../src/discord-interaction');
+const questionFixture = path.join(__dirname, 'helpers/decision-question-fixture.mjs');
+const installedQuestionModule = path.join(os.homedir(), '.claude', 'skills', 'phone-notify', 'scripts', 'tg-canonical.mjs');
 
 const NATIVE = '9caa5d21-2169-429d-918b-5f08651b5dbd';
 const OPERATOR_ID = '123456789012345678';
 
-function fixture(t) {
+function fixture(t, executable = questionFixture) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'decision-present-'));
   const db = path.join(dir, 'surface.sqlite');
-  const state = new SurfaceState(db);
+  const state = new SurfaceState(db, { machineIdReader: () => null });
   const secretFile = path.join(dir, 'secret.env');
   fs.writeFileSync(secretFile, 'DISCORD_TOKEN=fixture-token\n', { mode: 0o600 });
   state.setConfig({ operatorId: OPERATOR_ID, guildId: 'guild', secretFile });
@@ -24,7 +26,8 @@ function fixture(t) {
     { sessionId: NATIVE, threadId: NATIVE }, '100');
   state.recordOrdinaryPreflight(binding, { file: path.join(dir, 'fixture.jsonl'), sessionId: NATIVE, threadId: NATIVE, workspace: dir });
   state.setBindingReadiness('channel', READINESS.READY);
-  const canonical = { stateRoot: path.join(dir, 'canonical'), environment: { TELEGRAM_ROOT: path.join(dir, 'producer'), TG_CANONICAL_STATE_ROOT: undefined } };
+  const canonical = { executable, stateRoot: path.join(dir, 'canonical'),
+    environment: { TELEGRAM_ROOT: path.join(dir, 'producer'), TG_CANONICAL_STATE_ROOT: undefined } };
   const request = { namespace: 'discord-p2', requestId: 'presentation-test', target: 'run:p2-presentation',
     head: '-', question: 'Promote this change?', menu: [{ key: 'promote', consequence: 'publish the reviewed change' }, 'hold'],
     channelId: 'channel', provider: 'codex', nativeId: NATIVE, generation: 1 };
@@ -146,6 +149,76 @@ const killedAtRouteCheck = atRouteCheck("process.kill(process.pid, 'SIGKILL');")
 
 const lookupArgs = (f, canonical, signal) => ({ ...f, canonical, signal, token: 'fixture-token', authorizeOrdinary: async () => {},
   fetchImpl: async () => assert.fail('a failed lookup must not post') });
+
+for (const [name, prepare, expected] of [
+  ['is missing', () => {}, 'file not found'],
+  ['is a directory', file => fs.mkdirSync(file), 'expected a regular file'],
+  ['cannot be read', file => fs.writeFileSync(file, 'export {};', { mode: 0o000 }), 'file could not be read'],
+  ['throws while loading', file => fs.writeFileSync(file, "throw new Error('private module error');"), 'module could not be loaded'],
+  ['has no state root resolver', file => fs.writeFileSync(file, 'export const canonicalPathsFor = () => ({});'), 'missing the resolveStateRoot function'],
+  ['has no path resolver', file => fs.writeFileSync(file, "export const resolveStateRoot = flags => flags['state-root'];"), 'missing the canonicalPathsFor function']
+]) {
+  test(`decision presentation explains when the question module ${name} before any write or post`, {
+    skip: name === 'cannot be read' && process.getuid?.() === 0 ? 'root can read a file with mode 000' : false
+  }, async t => {
+    const f = fixture(t);
+    const executable = path.join(f.dir, 'question.mjs');
+    prepare(executable);
+    const receipts = f.state.listReceipts();
+    await assert.rejects(presentDecision(lookupArgs(f, { ...f.canonical, executable })), error => {
+      assert.ok(error.message.includes(executable), error.message);
+      assert.ok(error.message.includes(expected), error.message);
+      assert.match(error.message, /Install the question module separately/);
+      assert.match(error.message, /~\/\.claude\/skills\/phone-notify\/scripts\/tg-canonical\.mjs/);
+      assert.match(error.message, /--canonical-cli/);
+      assert.doesNotMatch(error.message, /private module error/);
+      return true;
+    });
+    assert.equal(f.state.findDecisionPresentation(f.request), null);
+    assert.deepEqual(f.state.listReceipts(), receipts);
+    assert.equal(fs.existsSync(f.canonical.stateRoot), false);
+  });
+}
+
+for (const phase of ['before replay verification', 'after replay verification']) {
+  test(`a replacement question module is refused ${phase}`, async t => {
+    const f = fixture(t);
+    const executable = path.join(f.dir, 'question.mjs');
+    const replacement = path.join(f.dir, 'replacement.mjs');
+    const effect = path.join(f.dir, 'replacement-ran');
+    fs.copyFileSync(questionFixture, executable);
+    fs.writeFileSync(replacement, `${fs.readFileSync(questionFixture, 'utf8')}
+if (process.argv[2] === 'register') fs.writeFileSync(${JSON.stringify(effect)}, 'ran');`);
+    const owner = require('../dist/decision-canonical/process');
+    const execute = owner.executeFile;
+    let lookups = 0;
+    t.mock.method(owner, 'executeFile', (file, args, ...options) => {
+      const replace = phase === 'before replay verification'
+        ? args.includes('resolve-canonical-paths') && ++lookups === 3
+        : args.includes('run-canonical-operation');
+      if (replace) fs.renameSync(replacement, executable);
+      return execute(file, args, ...options);
+    });
+    await assert.rejects(presentDecision(lookupArgs(f, { ...f.canonical, executable })), /file changed after the route was checked/);
+    assert.equal(fs.existsSync(effect), false);
+    assert.equal(f.state.findDecisionPresentation(f.request), null);
+  });
+}
+
+test('public CLI refuses a missing question module without initializing store metadata', async t => {
+  const f = fixture(t);
+  const file = path.join(f.dir, 'request.json');
+  fs.writeFileSync(file, JSON.stringify(f.request));
+  const metadata = () => f.state.db.prepare('SELECT key, value FROM meta ORDER BY key').all();
+  const before = metadata();
+  assert.ok(before.every(row => row.key !== 'town-hall-machine-tag'));
+  await assert.rejects(decisionPresent({ db: f.db, 'request-file': file, 'canonical-cli': path.join(f.dir, 'missing.mjs') }, {
+    environment: f.canonical.environment,
+    resolveInvocationIdentity: () => ({ sessionId: NATIVE, threadId: NATIVE }),
+    fetchImpl: async () => assert.fail('a missing module must not post')
+  }), /question module unavailable/i);
+  assert.deepEqual(metadata(), before);
+});
 
 const windowsStatePath = ['C:', 'Users', 'Customer Acme', 'state.json'].join('\\');
 
@@ -295,7 +368,7 @@ test('decision rejects malformed operator id before canonical registration', { t
 });
 
 async function assertLimitMatchesRegistration(t, menu) {
-  const f = fixture(t);
+  const f = fixture(t, fs.existsSync(installedQuestionModule) ? installedQuestionModule : questionFixture);
   f.request.menu = menu;
   const route = await resolveCanonicalRoute(f.canonical);
   const probe = await runCanonicalOperation(route, CANONICAL_OPERATIONS.REGISTER,
@@ -375,7 +448,7 @@ test('public CLI uses ordinary invocation identity and restores signal listeners
   const f = fixture(t);
   const file = path.join(f.dir, 'request.json');
   fs.writeFileSync(file, JSON.stringify(f.request));
-  const args = { db: f.db, 'request-file': file, 'canonical-state-root': f.canonical.stateRoot };
+  const args = { db: f.db, 'request-file': file, 'canonical-cli': f.canonical.executable, 'canonical-state-root': f.canonical.stateRoot };
   const baseline = ['SIGINT', 'SIGTERM'].map(name => process.listenerCount(name));
   let posts = 0;
   const dependencies = { environment: f.canonical.environment,

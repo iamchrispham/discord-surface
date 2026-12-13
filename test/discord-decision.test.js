@@ -15,7 +15,9 @@ const { READINESS, SurfaceState } = require('../src/state');
 const NATIVE_ID = '9caa5d21-2169-429d-918b-5f08651b5dbd';
 const OPERATOR_ID = '123456789012345678';
 
-async function fixture(t, { callback = null } = {}) {
+const questionFixture = path.join(__dirname, 'helpers/decision-question-fixture.mjs');
+
+async function fixture(t, { callback = null, isolateModule = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-decision-gateway-'));
   const db = path.join(dir, 'surface.sqlite');
   const secretFile = path.join(dir, 'discord.secret');
@@ -43,12 +45,14 @@ async function fixture(t, { callback = null } = {}) {
     generation: 1
   };
   const canonical = {
+    executable: isolateModule ? path.join(dir, 'question-fixture.mjs') : questionFixture,
     stateRoot: path.join(dir, 'canonical-state'),
     environment: {
       TELEGRAM_ROOT: path.join(dir, 'canonical-telegram'),
       TG_CANONICAL_STATE_ROOT: undefined
     }
   };
+  if (isolateModule) fs.copyFileSync(questionFixture, canonical.executable);
   const posts = [];
   const presentation = await presentDecision({
     state,
@@ -83,6 +87,7 @@ async function fixture(t, { callback = null } = {}) {
     channels: { async fetch(channelId) { assert.equal(channelId, 'channel'); return channel; } },
     on(name, listener) { listeners.set(name, listener); },
     off(name, listener) { if (listeners.get(name) === listener) listeners.delete(name); },
+    async login() {},
     async destroy() {}
   };
   const gateway = new DiscordGateway({
@@ -270,6 +275,35 @@ test('original held click resumes through startDecisionRecovery without a second
   assert.equal(f.dispatches.length, 1);
   assert.equal(f.edits.length, 1);
   assert.equal(decisionMessages(f.state).length, 1);
+});
+
+test('Gateway starts with the saved question module missing and keeps a click for recovery', { timeout: 15000 }, async t => {
+  const f = await fixture(t, { isolateModule: true });
+  const executable = f.presentation.canonicalRoute.executable;
+  const parked = executable + '.parked';
+  fs.renameSync(executable, parked);
+  t.mock.method(f.gateway, 'recoverTransport', async () => {
+    f.gateway.ready = true;
+    return { ready: true, state: READINESS.READY };
+  });
+  await f.gateway.start(f.state.requireConfig().secretFile);
+  assert.equal(f.gateway.started, true);
+
+  const id = 'missing-module-click';
+  await assert.rejects(f.gateway.handleInteraction(component(f.presentation, id, 1), new AbortController().signal),
+    error => error.message.includes(executable) && error.message.includes('--canonical-cli'));
+  assert.equal(f.state.getDecisionClick(id).callbackOutcome, 'sent');
+  assert.equal(f.state.getDecisionClick(id).canonical, null);
+  assert.deepEqual(f.state.listDecisionPendingWork().map(click => click.interactionId), [id]);
+  await f.gateway.startDecisionRecovery(new AbortController().signal);
+  assert.deepEqual(f.state.listDecisionPendingWork().map(click => click.interactionId), [id]);
+  assert.deepEqual([f.dispatches.length, f.edits.length, f.callbacks.length], [0, 0, 1]);
+
+  fs.renameSync(parked, executable);
+  await f.gateway.startDecisionRecovery(new AbortController().signal);
+  assert.equal(f.state.getDecisionClick(id).canonical.answer, 'hold');
+  assert.equal(f.state.getDecisionClick(id).nativeReturn.outcome, 'submitted');
+  assert.deepEqual([f.dispatches.length, f.edits.length, f.callbacks.length], [1, 1, 1]);
 });
 
 // Fires the hand-off's first retry on the mock clock, then gives the rerun real timers for its own work.

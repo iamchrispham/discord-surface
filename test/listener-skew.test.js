@@ -114,7 +114,8 @@ function presentIn(f, extra = {}, dependencies = {}) {
   };
   return presentDecision({
     state: f.state, token: 'fixture-token', fetchImpl, authorizeOrdinary: async () => {},
-    canonical: { stateRoot: path.join(f.dir, 'canonical-state'), environment: { TELEGRAM_ROOT: path.join(f.dir, 'canonical-telegram'), TG_CANONICAL_STATE_ROOT: undefined } },
+    canonical: { executable: path.join(__dirname, 'helpers/decision-question-fixture.mjs'), stateRoot: path.join(f.dir, 'canonical-state'),
+      environment: { TELEGRAM_ROOT: path.join(f.dir, 'canonical-telegram'), TG_CANONICAL_STATE_ROOT: undefined } },
     request: {
       namespace: 'listener-skew', requestId: `request-${f.posts.length}`, target: 'run:listener-skew', head: '-', question: 'Close the ticket?',
       menu: ['close', 'keep-open'], channelId: CHANNEL, provider: 'claude', nativeId: NATIVE_ID, generation: 1, ...extra
