@@ -1069,7 +1069,15 @@ class SurfaceState {
   }
 
   finishRefusedMessages(threadId, binding, agentToken, through, finish) {
-    return finishRefusedMessages(this, threadId, binding, agentToken, through, finish);
+    let transition;
+    const ready = finishRefusedMessages(this, threadId, binding, agentToken, through, coverage => {
+      const previous = this.getThreadEnrollment(threadId);
+      const result = finish(coverage);
+      transition = [previous, this.getThreadEnrollment(threadId)];
+      return result;
+    });
+    if (transition) this._notifyThreadBoundaryTransition(...transition);
+    return ready;
   }
 
   acceptDiscordMessage(event, options = {}) {

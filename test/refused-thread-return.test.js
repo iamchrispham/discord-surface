@@ -8,6 +8,7 @@ const { Client, ChannelType, PermissionFlagsBits, Routes } = require('discord.js
 const { fixture } = require('./helpers/intake-recovery-fixture');
 const { DiscordGateway } = require('../src/discord');
 const { SurfaceState } = require('../src/state');
+const { PREFIX: AGENT_PREFIX } = require('../src/agent-message');
 const { createRefusedThreadRest, createRefusedThreadTransport } = require('../src/discord/refused-thread-transport');
 const { assertPublicThread } = require('../src/discord/thread-enrollment');
 
@@ -644,6 +645,52 @@ test('a return logs and clears an unreadable kept copy between readable copies',
   assert.equal(f.boundary(THREAD).state, 'ready');
   assert.deepEqual(warn.mock.calls.map(call => call.arguments[0]),
     [`Skipped unreadable kept message for thread ${THREAD} at key ${key}`]);
+});
+
+test('a committed return wakes a held parent request once and rollback never wakes it', async t => {
+  const f = await begin(t);
+  const parent = f.state.getBinding('1000');
+  const id = '110';
+  const now = new Date().toISOString();
+  f.state.db.prepare(`INSERT INTO messages(discord_id, guild_id, channel_id, delivery_channel_id, author_id, content,
+    attachments, provider, native_id, workspace, generation, state, created_at, updated_at)
+    VALUES(?, ?, ?, ?, 'operator', ?, '[]', ?, ?, ?, ?, 'accepted', ?, ?)`).run(
+    id, parent.guildId, parent.channelId, parent.channelId, `${AGENT_PREFIX}legacy`, parent.provider, parent.nativeId, parent.workspace,
+    parent.generation, now, now);
+  f.state.receipt(id, 'agent-message', {
+    packet: { id: 'legacy-return-request', kind: 'request', replyTo: null, text: 'legacy request',
+      source: { guildId: parent.guildId, channelId: '3000', provider: 'claude', nativeId: parent.nativeId, generation: 1 },
+      target: { guildId: parent.guildId, channelId: parent.channelId, provider: parent.provider,
+        nativeId: parent.nativeId, generation: parent.generation } },
+    authorId: 'operator'
+  });
+  f.state.receipt(id, 'accepted', { channelId: parent.channelId, generation: parent.generation, readiness: 'ready' });
+  assert.equal(f.state.claimDispatch(id).reason, 'legacy-agent-route-not-unique');
+  const observer = f.state.threadBoundaryObserver;
+  const readyEvents = [];
+  f.state.setThreadBoundaryObserver((previous, updated) => {
+    if (updated.state === 'ready') readyEvents.push([previous.state, f.boundary(THREAD).state, f.state.db.isTransaction]);
+    observer(previous, updated);
+  });
+  const mark = f.state.markThreadBoundary;
+  const interrupt = t.mock.method(f.state, 'markThreadBoundary', function (...args) {
+    const result = mark.apply(this, args);
+    if (args[0] === THREAD && args[1] === 'ready') throw new Error('rollback ready boundary');
+    return result;
+  });
+  t.mock.method(console, 'warn', () => {});
+  f.fail(null);
+  await advance(t, f, MINUTE);
+  interrupt.mock.restore();
+  assert.equal(f.boundary(THREAD).state, 'unavailable');
+  assert.deepEqual(readyEvents, []);
+  assert.equal(f.state.getMessage(id).state, 'accepted');
+
+  await advance(t, f, 2 * MINUTE);
+  assert.equal(f.boundary(THREAD).state, 'ready');
+  assert.equal(f.state.getMessage(id).agentRoute, THREAD);
+  assert.deepEqual(ids(f), [id]);
+  assert.deepEqual(readyEvents, [['pending', 'ready', false]]);
 });
 
 test('a second refusal during history retains the schedule and does not admit a partial page', async t => {
