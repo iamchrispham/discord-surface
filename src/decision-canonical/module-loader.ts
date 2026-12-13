@@ -1,3 +1,4 @@
+import { escapeHiddenCharacters } from '../hidden-characters';
 import { CanonicalRouteError } from './contracts';
 
 const DEFAULT_MODULE = '~/.claude/skills/phone-notify/scripts/tg-canonical.mjs';
@@ -50,25 +51,30 @@ async function loadOwner(url) {
 }
 `;
 
-function unavailable(executable: string, reason: string): CanonicalRouteError {
-  const displayedPath = JSON.stringify(executable).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, character =>
-    character.split('').map(unit => '\\u' + unit.charCodeAt(0).toString(16).padStart(4, '0')).join(''));
-  if (reason === FAILURE.CHANGED) {
-    return new CanonicalRouteError(
-      `Question module at ${displayedPath} changed while the question was being prepared. Run the command again.`,
-    );
+function displayModulePath(executable: string): string {
+  return escapeHiddenCharacters(JSON.stringify(executable));
+}
+
+export class QuestionModuleChangedError extends CanonicalRouteError {
+  readonly displayedPath: string;
+
+  constructor(executable: string) {
+    const displayedPath = displayModulePath(executable);
+    super(`Question module at ${displayedPath} changed after the route was checked.`);
+    this.displayedPath = displayedPath;
   }
-  return new CanonicalRouteError(
-    `Question module unavailable at ${displayedPath} (${reason}). Install the question module separately at ${DEFAULT_MODULE}, or pass --canonical-cli /path/to/tg-canonical.mjs to decision-present.`,
-  );
 }
 
 export function moduleLoadError(executable: string, stderr: string): CanonicalRouteError | null {
   const lines = stderr.split(/\r?\n/);
   const reason = Object.values(FAILURE).find(value => lines.includes(FAILURE_PREFIX + value));
-  return reason ? unavailable(executable, reason) : null;
+  if (!reason) return null;
+  if (reason === FAILURE.CHANGED) return moduleChangedError(executable);
+  return new CanonicalRouteError(
+    `Question module unavailable at ${displayModulePath(executable)} (${reason}). Install the question module separately at ${DEFAULT_MODULE}, or pass --canonical-cli /path/to/tg-canonical.mjs to decision-present.`,
+  );
 }
 
-export function moduleChangedError(executable: string): CanonicalRouteError {
-  return unavailable(executable, FAILURE.CHANGED);
+export function moduleChangedError(executable: string): QuestionModuleChangedError {
+  return new QuestionModuleChangedError(executable);
 }

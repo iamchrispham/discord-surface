@@ -382,11 +382,14 @@ function status(args) {
       if (!message) throw new BindingError('message is unknown');
       const { state: messageState, replyMessageId } = message;
       const [held] = messageState === MESSAGE_STATES.UNCERTAIN ? state.listUncertainHolds(messageId) : [];
+      const uncertainty = held?.holdReleasedAt ? { holdReleasedAt: held.holdReleasedAt, uncertainNotice: held } : held && { held };
       return print({ messageId, state: messageState, delivered: messageState === MESSAGE_STATES.REPLIED && Boolean(replyMessageId), replyMessageId,
-        ...(held ? { held } : {}) });
+        ...uncertainty });
     }
-    const { config, readiness, bindings, held, endedFailureNotices, window, messages, receipts, courierDeliveries } = state.statusHistory({ all: args.all === true });
-    print({ config, gateway: gatewayProcessStatus(pathsFor(args)), readiness, bindings, held, endedFailureNotices, window, messages, receipts, courierDeliveries });
+    const { config, readiness, bindings, held, heldSessions, releasedUncertain, endedFailureNotices,
+      window, messages, receipts, courierDeliveries } = state.statusHistory({ all: args.all === true });
+    print({ config, gateway: gatewayProcessStatus(pathsFor(args)), readiness, bindings, held, heldSessions,
+      ...(releasedUncertain ? { releasedUncertain } : {}), endedFailureNotices, window, messages, receipts, courierDeliveries });
   }
   finally { state.close(); }
 }

@@ -72,7 +72,7 @@ test('recovery admits same-owner parent and child history in Discord order', asy
   assert.deepEqual(f.dispatched.map(message => message.id), ['101', '102']);
 });
 
-test('timed-out child lookup keeps later same-owner custody behind it', { timeout: 5000 }, async t => {
+test('timed-out child lookup keeps child custody and relays the parent before the lookup resolves', { timeout: 5000 }, async t => {
   const f = fixture(t, { timeoutMs: 1000 }); f.ready('100');
   const binding = f.state.getBinding(f.parent.id);
   f.state.setBindingReadiness(f.parent.id, READINESS.READY, 'fixture ready', binding);
@@ -99,30 +99,35 @@ test('timed-out child lookup keeps later same-owner custody behind it', { timeou
   });
 
   const retryPromises = [];
-  let retryStarted;
-  const retryStartedPromise = new Promise(resolve => { retryStarted = resolve; });
+  const childRetry = Promise.withResolvers();
   const reconcile = f.gateway.reconcilePending.bind(f.gateway);
   f.gateway.reconcilePending = (...args) => {
     const promise = reconcile(...args);
     if (args[1]?.messageIds) {
-      retryPromises.push(promise);
-      retryStarted();
+      retryPromises.push({ ids: args[1].messageIds, promise });
+      if (args[1].messageIds.includes('101')) childRetry.resolve();
     }
     return promise;
   };
 
   const initial = f.gateway.reconcilePending(undefined, { readyOnly: true });
   await initial;
-  assert.deepEqual(f.dispatched, [], 'same-owner successor stays queued while lookup is unresolved');
+  await new Promise(resolve => setImmediate(resolve));
+  const parentRetry = retryPromises.find(retry => retry.ids.includes('102'));
+  assert.ok(parentRetry, 'the parent retry was registered while the child lookup was unresolved');
+  await parentRetry.promise;
+  await f.gateway.consumer.waitForNativeWork();
+  assert.deepEqual(f.dispatched.map(message => message.id), ['102']);
+  assert.equal(f.state.getMessage('101').state, MESSAGE_STATES.ACCEPTED);
 
   f.state.listThreadEnrollments = listEnrollments;
   f.histories.set(f.child.id, [f.message('101')]);
   releaseChildLookup();
-  await retryStartedPromise;
+  await childRetry.promise;
   await pendingChildLookup;
-  await Promise.all(retryPromises);
+  await Promise.all(retryPromises.map(retry => retry.promise));
   await f.gateway.consumer.waitForNativeWork();
-  assert.deepEqual(f.dispatched.map(message => message.id), ['101', '102']);
+  assert.deepEqual(f.dispatched.map(message => message.id), ['102', '101']);
 });
 
 test('recovery preserves owner order when another owner is interleaved', async t => {
@@ -272,7 +277,7 @@ test('live child accepted while checkpoint reconciliation waits reaches native d
   } finally { releaseCheckpoint(); releaseRecovery(); await Promise.allSettled([checkpoint, recovery]); }
 });
 
-test('later parent arrival cannot release an already blocked child route', { timeout: 3000 }, async t => {
+test('later parent messages advance while an accepted child waits for readiness', { timeout: 3000 }, async t => {
  const f = fixture(t); f.ready('99');
  const claim = f.state.claimDispatch.bind(f.state);
  let changed = false;
@@ -289,16 +294,17 @@ test('later parent arrival cannot release an already blocked child route', { tim
  await new Promise(r => setTimeout(r, 40));
  await f.gateway.consumer.waitForNativeWork();
  assert.equal(changed, true);
- assert.deepEqual(f.dispatched.filter(m => m.nativeId === NATIVE).map(m=>m.id), []);
+ assert.deepEqual(f.dispatched.filter(m => m.nativeId === NATIVE).map(m=>m.id), ['101']);
  assert.deepEqual(f.dispatched.filter(m => m.nativeId === SUCCESSOR).map(m=>m.id), ['901']);
  f.gateway.boundMessage(f.message('102', f.parent));
  await new Promise(resolve => setTimeout(resolve, 40));
- assert.deepEqual(f.dispatched.filter(m => m.nativeId === NATIVE).map(m=>m.id), []);
+ assert.deepEqual(f.dispatched.filter(m => m.nativeId === NATIVE).map(m=>m.id), ['101', '102']);
+ assert.equal(f.state.getMessage('100').state, MESSAGE_STATES.ACCEPTED);
  f.state.markThreadBoundary(f.child.id, THREAD_STATES.READY, 'explicit recovery complete', null, null, f.state.getBinding(f.parent.id));
  await f.gateway.reconcilePending(undefined, { readyOnly: true, channelIds: [f.child.id] });
  await Promise.all([...f.gateway.inFlight]);
  await f.gateway.consumer.waitForNativeWork();
- assert.deepEqual(f.dispatched.filter(m => m.nativeId === NATIVE).map(m=>m.id), ['100', '101', '102']);
+ assert.deepEqual(f.dispatched.filter(m => m.nativeId === NATIVE).map(m=>m.id), ['101', '102', '100']);
  for (const id of ['100','101','102','901']) assert.equal(f.state.getMessage(id).state, MESSAGE_STATES.REPLIED);
  assert.equal(f.sends.filter(m => m.channelId === f.child.id).length, 1);
  assert.equal(f.sends.filter(m => m.channelId === f.parent.id).length, 2);

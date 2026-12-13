@@ -191,7 +191,7 @@ test('a question module path with hidden characters is shown with them escaped',
 });
 
 for (const phase of ['before replay verification', 'after replay verification']) {
-  test(`a replacement question module is refused ${phase} and a second run completes`, async t => {
+  test(`the CLI refuses a replacement question module ${phase} and a second run completes`, { timeout: 15000 }, async t => {
     const f = fixture(t);
     const executable = path.join(f.dir, 'question.mjs');
     const replacement = path.join(f.dir, 'replacement.mjs');
@@ -209,7 +209,15 @@ if (process.argv[2] === 'register') fs.writeFileSync(${JSON.stringify(effect)}, 
       if (replace) fs.renameSync(replacement, executable);
       return execute(file, args, ...options);
     });
-    await assert.rejects(presentDecision(lookupArgs(f, { ...f.canonical, executable })), {
+    const requestFile = path.join(f.dir, 'request.json');
+    fs.writeFileSync(requestFile, JSON.stringify(f.request));
+    await assert.rejects(decisionPresent({
+      db: f.db, 'request-file': requestFile, 'canonical-cli': executable, 'canonical-state-root': f.canonical.stateRoot
+    }, {
+      environment: f.canonical.environment,
+      resolveInvocationIdentity: () => ({ sessionId: NATIVE, threadId: NATIVE }),
+      fetchImpl: async () => assert.fail('a changed module must not post')
+    }), {
       message: `Question module at ${JSON.stringify(executable)} changed while the question was being prepared. Run the command again.`
     });
     assert.equal(fs.existsSync(effect), false);
@@ -238,17 +246,19 @@ test('public CLI refuses a missing question module without initializing store me
 
 const refusedStoreDependencies = { fetchImpl: async () => assert.fail('a refused store must not post') };
 
-test('public CLI refuses a store at another schema version with a next step and writes nothing', async t => {
+test('public CLI tightens the folder on a schema refusal and preserves the store', async t => {
   const f = fixture(t);
   const file = path.join(f.dir, 'request.json');
   fs.writeFileSync(file, JSON.stringify(f.request));
   for (const version of ['1.7', '9.0']) {
     f.state.db.prepare("UPDATE meta SET value = ? WHERE key = 'schema'").run(version);
+    fs.chmodSync(f.dir, 0o755);
     const before = { files: fs.readdirSync(f.dir), store: fs.readFileSync(f.db) };
     await assert.rejects(decisionPresent({ db: f.db, 'request-file': file }, refusedStoreDependencies), {
       message: "state database is not usable: unsupported state schema. Its schema version is not this release's. Run decision-present from the release that runs this store's Gateway, or start this release's Gateway once to migrate an older store."
     });
     assert.deepEqual({ files: fs.readdirSync(f.dir), store: fs.readFileSync(f.db) }, before);
+    assert.equal(fs.statSync(f.dir).mode & 0o777, 0o700);
   }
 });
 

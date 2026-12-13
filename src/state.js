@@ -17,6 +17,8 @@ const { WATCHER_NOTICE_PREFIX, validateWatcherNotice } = require('./watcher-noti
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+const { DatabaseSync } = require('node:sqlite');
 const { assertNoStoreMaintenance } = require('./state/maintenance-lock');
 const { openStore, refuseNonRegularStoreFiles } = require('./state/store-open');
 const { normalizeAttachments } = require('./attachments');
@@ -68,6 +70,7 @@ const {
 const { ADOPTION_REFUSAL_DETAILS, PERSISTENCE_REFUSAL_DETAILS } = require('./discord/history-access');
 const { createInteractionHandlers, INTERACTION_ORIGIN, INTERACTION_TRANSPORT } = require('./state/interaction');
 const { createMessageReadHandlers } = require('./state/message-read');
+const { HOLD_RELEASE, releaseUncertainHold } = require('./state/uncertain-hold-release');
 const {
   createDecisionHandlers,
   DecisionError,
@@ -172,7 +175,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const { REPLY_LIMIT, splitReply } = require('./reply-text');
 
 const { StateCorruptError } = require('./state/errors');
-const statusHistoryHandlers = createStatusHistoryHandlers({ ACTIVE_STATES, DECISION_RECEIPT_KINDS, StateCorruptError, DecisionError });
+const statusHistoryHandlers = createStatusHistoryHandlers({ ACTIVE_STATES, DECISION_RECEIPT_KINDS, StateCorruptError, DecisionError, compareDiscordIds });
 class BindingError extends Error {}
 const configurationHandlers = createConfigurationHandlers({ assertText, BindingError });
 class AuthorizationError extends Error {}
@@ -532,7 +535,12 @@ const bindingLifecycleHandlers = createBindingLifecycleHandlers({
   threadEnrollmentHandlers
 });
 
-const messageRecoveryHandlers = createMessageRecoveryHandlers({ boardRefreshHandlers, topicPublicationHandlers, decisionHandlers, courierRouteHandlers, MESSAGE_STATES, COURIER_OUTCOMES, COURIER_RECEIPT_KINDS, TRANSPORT_RECEIPT_OUTCOME, TRANSPORT_RECEIPT_ATTEMPT, INTERACTION_TRANSPORT, INTERACTION_ORIGIN, DISPATCH_CLAIM_RECEIPT, isListenerRefusalText, parseJson, withMessageId, now, BindingError });
+const messageRecoveryHandlers = createMessageRecoveryHandlers({
+  boardRefreshHandlers, topicPublicationHandlers, decisionHandlers, courierRouteHandlers, MESSAGE_STATES, COURIER_OUTCOMES,
+  COURIER_RECEIPT_KINDS, TRANSPORT_RECEIPT_OUTCOME, TRANSPORT_RECEIPT_ATTEMPT, INTERACTION_TRANSPORT, INTERACTION_ORIGIN,
+  DISPATCH_CLAIM_RECEIPT, isListenerRefusalText, parseJson, withMessageId, now, BindingError,
+  holdReleaseResolution: HOLD_RELEASE.resolution, releaseUncertainHold
+});
 const provisionIntentHandlers = createProvisionIntentHandlers({ assertProvider, assertUuid, assertConductorId, assertRepoKey, assertText, assertEndpoint, BindingError, now });
 
 class SurfaceState {
@@ -542,30 +550,34 @@ class SurfaceState {
     refuseNonRegularStoreFiles(dbPath);
     const existed = fs.existsSync(dbPath) && fs.statSync(dbPath).size > 0;
     const readOnly = options.readOnly === true;
-    if ((options.requireCurrentSchema || readOnly) && !existed) throw new StateCorruptError('state database is missing');
-    if (!readOnly) ensurePrivateDir(path.dirname(dbPath));
+    const existingOnly = options.existingOnly === true;
+    const requireCurrentSchema = existingOnly || options.requireCurrentSchema;
+    const initializeFile = !readOnly && !existingOnly;
+    if ((requireCurrentSchema || readOnly) && !existed) throw new StateCorruptError('state database is missing');
+    if (initializeFile) ensurePrivateDir(path.dirname(dbPath));
+    const filename = existingOnly && !readOnly ? `${pathToFileURL(dbPath).href}?mode=rw` : dbPath;
     try {
       // A deadline covers only the open and its first read: the schema check after it reads the whole store, and its time grows with the store.
-      this.db = openStore(dbPath, { readOnly, readDeadline: options.readDeadline });
+      this.db = filename === dbPath ? openStore(dbPath, { readOnly, readDeadline: options.readDeadline }) : new DatabaseSync(filename, { readOnly });
       // Checked after the open so compaction's open-file scan sees any opener that passed this check.
       assertNoStoreMaintenance(dbPath);
       this.db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
       if (existed) {
         // A current-schema open writes only its caller's rows beside a live Gateway, so it skips the index check: a rebuild would hold the write lock and a refusal would block the recovery or courier write it exists for.
-        if (!readOnly && !options.requireCurrentSchema) this.migrateSchema();
+        if (!readOnly && !requireCurrentSchema) this.migrateSchema();
         this.assertSchema();
       } else {
         this.createSchema();
         this.assertSchema();
       }
-      if (!readOnly) fs.chmodSync(dbPath, 0o600);
+      if (initializeFile) fs.chmodSync(dbPath, 0o600);
     } catch (error) {
       try { this.db?.close(); } catch {}
       throw new StateCorruptError(`state database is not usable: ${error.message}`, { cause: error });
     }
     this.dbPath = dbPath;
     this.readMachineId = typeof options.machineIdReader === 'function' ? options.machineIdReader : readOsMachineId;
-    if (!readOnly && !options.requireCurrentSchema) {
+    if (!readOnly && !requireCurrentSchema) {
       // A busy store or an unreadable id leaves the tag absent: town-hall intake refuses until the first broadcast records it.
       try { recordMachineTag(this); } catch {}
     }
@@ -1188,6 +1200,11 @@ class SurfaceState {
   currentMessageBinding(message) { return messageDispatchHandlers.currentMessageBinding.apply(this, arguments); }
 
   hasNativeAcknowledgment(message) { return messageDispatchHandlers.hasNativeAcknowledgment.apply(this, arguments); }
+
+  hasMessageDispatchClaim(messageId) {
+    return Boolean(this.db.prepare('SELECT 1 FROM receipts WHERE kind=? AND discord_id=? LIMIT 1')
+      .get(DISPATCH_CLAIM_RECEIPT, messageId));
+  }
 
   recoverNativeReplyAcknowledgment(messageId) { return messageDispatchHandlers.recoverNativeReplyAcknowledgment.apply(this, arguments); }
 

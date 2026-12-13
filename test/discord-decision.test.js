@@ -306,6 +306,40 @@ test('Gateway starts with the saved question module missing and keeps a click fo
   assert.deepEqual([f.dispatches.length, f.edits.length, f.callbacks.length], [1, 1, 1]);
 });
 
+test('Gateway logs that a click is kept and retried when the question module changes', { timeout: 15000 }, async t => {
+  const f = await fixture(t, { isolateModule: true });
+  const { executable, telegramRoot } = f.presentation.canonicalRoute;
+  const owner = require('../dist/decision-canonical/process');
+  const execute = owner.executeFile;
+  const lines = [];
+  f.gateway.logger = line => lines.push(line);
+  startGateway(f.gateway);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const replacing = t.mock.method(owner, 'executeFile', (file, args, ...options) => {
+    if (args.includes('run-canonical-operation')) fs.appendFileSync(executable, '\n');
+    return execute(file, args, ...options);
+  });
+
+  const id = 'changed-module-click';
+  const refusal = `Question module at ${JSON.stringify(executable)} changed while processing the click. The click is kept and will be retried automatically.`;
+  f.listeners.get('interactionCreate')(component(f.presentation, id, 0));
+  await Promise.all([...f.gateway.inFlight]);
+  await f.gateway.startDecisionRecovery(new AbortController().signal, new Set(['channel']));
+  assert.deepEqual(lines.filter(line => !line.startsWith('decision click ')), [
+    `interaction handling failed: ${refusal}`,
+    `recovery hand-off for decision recovery channel failed: ${refusal}`
+  ]);
+  assert.deepEqual(f.state.listDecisionPendingWork().map(click => click.interactionId), [id]);
+  assert.equal(f.state.getDecisionClick(id).canonical, null);
+  assert.equal(fs.existsSync(path.join(telegramRoot, 'answers')), false);
+  assert.deepEqual([f.dispatches.length, f.edits.length, f.callbacks.length], [0, 0, 1]);
+
+  replacing.mock.restore();
+  await runHandoff(t, f.gateway);
+  assert.equal(f.state.getDecisionClick(id).nativeReturn.outcome, 'submitted');
+  assert.deepEqual([f.dispatches.length, f.edits.length, f.callbacks.length], [1, 1, 1]);
+});
+
 // Fires the hand-off's first retry on the mock clock, then gives the rerun real timers for its own work.
 async function runHandoff(t, gateway) {
   t.mock.timers.tick(HANDOFF_INITIAL_DELAY_MS);

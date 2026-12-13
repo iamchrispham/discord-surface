@@ -120,7 +120,7 @@ test('startup retries an owner queue read failure before dispatching the queued 
     return listMessages(states, inputId);
   });
   t.mock.method(gateway.recoveryHandoff, 'retry', (key, task, ...failure) => {
-    if (key !== `owner hold 2003 codex:${CODEX_ID}`) return retry(key, task, ...failure);
+    if (key !== `owner hold codex:${CODEX_ID}`) return retry(key, task, ...failure);
     assert.equal(failure[0], locked);
     recheck = task;
   });
@@ -136,14 +136,14 @@ test('startup retries an owner queue read failure before dispatching the queued 
   assert.deepEqual(dispatched, ['2001', '2002', '2003']);
 });
 
-async function startWithHeldPredecessor(t, beforeLiveSuccessor, bindingMetadata) {
+async function startWithHeldPredecessor(t, beforeLiveSuccessor, bindingMetadata, parentCanAdvance = false) {
   const context = startupFixture(t, false, ['2001'], { recoveryIds: ['2001'], beforeLiveSuccessor, bindingMetadata });
   const { gateway, state, secret, dispatched } = context;
   await gateway.start(secret);
   await gateway.reconcilePending(undefined, { allowPaused: true, readyOnly: true });
   await gateway.consumer.waitForNativeWork();
-  assert.deepEqual(dispatched, ['2001']);
-  assert.equal(state.getMessage('2003').state, 'accepted');
+  assert.deepEqual(dispatched, parentCanAdvance ? ['2001', '2003'] : ['2001']);
+  if (!parentCanAdvance) assert.equal(state.getMessage('2003').state, 'accepted');
   return context;
 }
 
@@ -157,7 +157,7 @@ function acceptPredecessor(state, channelId) {
 
 for (const startsReady of [true, false]) {
   const route = startsReady ? 'ready' : 'initially unready';
-  test(`deleting an enrolled thread that was ${route} releases the waiting parent`, { timeout: 8000 }, async t => {
+  test(`deleting an enrolled thread that was ${route} retires its custody and leaves the parent running`, { timeout: 8000 }, async t => {
     const { gateway, state, dispatched, client } = await startWithHeldPredecessor(t, (store, parentId) => {
       const binding = store.getBinding(parentId);
       store.enrollThread({ threadId: '1100', parentChannelId: parentId, guildId: 'guild-1', adoptionCutoff: '1100' }, binding);
@@ -165,12 +165,12 @@ for (const startsReady of [true, false]) {
       store.markThreadBoundary('1100', 'ready');
       acceptPredecessor(store, '1100');
       if (!startsReady) store.markThreadBoundary('1100', 'pending');
-    });
+    }, undefined, !startsReady);
     if (!startsReady) {
       assert.equal(state.getMessageRoute('1100').ready, false);
       state.markThreadBoundary('1100', 'ready');
       await setImmediate();
-      assert.deepEqual(dispatched, ['2001'], 'readiness alone leaves accepted custody with the predecessor');
+      assert.deepEqual(dispatched, ['2001', '2003']);
     }
     client.emit('threadDelete', { id: '1100' });
     await setImmediate();
@@ -219,7 +219,7 @@ test('a bounded owner recheck sees an uncertain predecessor resolved by another 
   });
   const retry = gateway.recoveryHandoff.retry;
   t.mock.method(gateway.recoveryHandoff, 'retry', (key, task, ...failure) => {
-    if (key === 'owner predecessors') recheck = task;
+    if (key === `owner hold codex:${CODEX_ID}`) recheck = task;
     else retry(key, task, ...failure);
   });
   await gateway.start(secret);
@@ -341,7 +341,7 @@ function failedSettlementFixture(t) {
   });
   finish();
   assert.equal(failOnce, false);
-  const retrySettlement = retries.get(`owner hold ${earlier.id} ${earlier.provider}:${earlier.nativeId}`);
+  const retrySettlement = retries.get(`owner hold ${earlier.provider}:${earlier.nativeId}`);
   assert.equal(typeof retrySettlement, 'function');
   return { state, earlier, started, retries, retrySettlement };
 }
@@ -376,7 +376,7 @@ test('an outstanding settlement retry releases its waiting successor once', { ti
   assert.deepEqual(started, [], 'the commit watch must leave settlement to its outstanding retry');
 
   retrySettlement();
-  retries.get('owner predecessors')?.();
+  retries.get(`owner hold ${earlier.provider}:${earlier.nativeId}`)?.();
   retrySettlement();
   await setImmediate();
   assert.deepEqual(started, ['2003']);
@@ -405,7 +405,7 @@ function ownerRetryWalk(t, release) {
   let stopping = false;
   const queue = createOwnerAdmission({
     state, compareDiscordIds: (left, right) => Number(left) - Number(right), stopping: () => stopping,
-    onUnsettledHold: handoff.retry
+    onUnsettledHold: handoff.retry, cancelUnsettledHold: handoff.cancel
   });
   function stop() {
     stopping = true;

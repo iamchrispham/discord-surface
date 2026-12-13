@@ -1031,6 +1031,15 @@ test('the runtime reference describes startup discovery, exclusions, retry and t
   assert.match(section, /saves one restart record per held thread before attempting enrollment/);
   assert.match(section, /next successful active-thread scan uses the record to read forward from the first eligible held message/);
   assert.match(section, /issues\/691/);
+  assert.match(section, /After a reconnect that starts a new Discord session, the Gateway lists active threads again/);
+  assert.match(section, /a resume adds zero listings/);
+  assert.match(section, /The first ready connection uses the startup listing, even if earlier login attempts failed/);
+  assert.match(section, /reads a parent at most once per scan when a listed thread has no enrollment and qualifies by its own metadata, even if the permission check then refuses access/);
+  assert.match(section, /A scan that joins a listing already in progress, such as overflow recovery during a reconnect, reads the parent for itself as it does without a reconnect/);
+  assert.match(section, /While access stays refused, each new session repeats one read for each such parent, bounded by the number of bound parents/);
+  assert.match(section, /When every listed thread is already enrolled or excluded by its metadata, reconnect discovery adds zero parent or history reads/);
+  assert.match(section, /Stop does not wait for an outstanding parent or history read/);
+  assert.match(section, /misses the event on a connection that never drops.*Post another message to trigger enrollment, or restart the Gateway/);
   assert.match(section, /A refused transition can also advance the previous binding's history cursor over messages already accounted for in the store/);
   assert.match(section, /waits out one Discord rate limit if the retry time fits within the remaining deadline/);
   assert.match(section, /An unbind on its own leaves the held messages without a destination/);
