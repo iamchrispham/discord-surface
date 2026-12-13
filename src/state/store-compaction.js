@@ -108,15 +108,16 @@ function verifyCompacted({ dbPath, outputPath, removed, before, inputs, readTime
   }
 }
 
+function onCopy(file, step, call) {
+  try { return call(); }
+  catch (error) { throw new Error(`${file} could not be ${step} (${error?.code || error?.message}); nothing was replaced`, { cause: error }); }
+}
+
 // Non-blocking and type-checked, so a pipe or directory swapped in for the copy is refused rather than waited on or renamed over the store.
 function syncedDescriptor(file, allowDirectory = false) {
-  let descriptor;
-  try { descriptor = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK); }
-  catch (error) {
-    // The folder is synced after the rename, when the store has been replaced.
-    if (allowDirectory) throw error;
-    throw new Error(`${file} could not be opened for its sync (${error?.code || error?.message}); nothing was replaced`, { cause: error });
-  }
+  const open = () => fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+  // The folder is synced after the rename, when the store has been replaced.
+  const descriptor = allowDirectory ? open() : onCopy(file, 'opened for its sync', open);
   try {
     const stat = fs.fstatSync(descriptor);
     if (!stat.isFile() && !(allowDirectory && stat.isDirectory())) throw new Error(`${file} is not a regular file; nothing was replaced`);
@@ -158,7 +159,7 @@ function swapIn({ dbPath, outputPath, identity, stamp }) {
   if (fileIdentity(dbPath) !== identity) throw new Error('the store changed during compaction; nothing was replaced');
   const journal = JOURNAL_SUFFIXES.map(suffix => `${dbPath}${suffix}`).find(file => fs.existsSync(file));
   if (journal) throw new Error(`${journal} exists; nothing was replaced`);
-  fs.chmodSync(outputPath, 0o600);
+  onCopy(outputPath, 'set to mode 600', () => fs.chmodSync(outputPath, 0o600));
   // Held open to the comparison, so the synced copy's inode cannot be reused by whatever replaces its name.
   const synced = syncedDescriptor(outputPath);
   const backupPath = `${dbPath}.before-compact-${stamp}`;
@@ -233,7 +234,7 @@ async function compactStore({ dbPath, swap = false, gatewayStatus, readTimeoutMs
     } finally { copy.close(); }
     fs.rmSync(copyPath, { force: true });
     const checks = verifyCompacted({ dbPath, outputPath, removed, before, inputs, readTimeoutMs });
-    const afterBytes = fs.statSync(outputPath).size;
+    const afterBytes = onCopy(outputPath, 'read for its size', () => fs.statSync(outputPath).size);
     const report = {
       db: dbPath,
       before: { bytes: beforeBytes, ...beforeCounts },

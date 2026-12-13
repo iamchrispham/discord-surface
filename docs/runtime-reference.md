@@ -460,12 +460,14 @@ opens has no limit, because its time grows with the store. That includes the two
 SQLite backup that writes `surface.sqlite.compact-copy-<time>` and the `VACUUM INTO` that writes
 `surface.sqlite.compact-<time>`, since each opens its file and copies into it in one step. If that
 file is swapped for a FIFO the user cannot write, the step waits without end and prints nothing.
-The store is unchanged. Ctrl-C stops the command and leaves the lock and the FIFO, plus the full
-`compact-copy-<time>` when the wait was in `VACUUM INTO`, and they are cleared the same way. With
+The store is unchanged. Ctrl-C stops the command and leaves the lock and the FIFO, plus
+`compact-copy-<time>`, complete but with its repeated receipts already removed, when the wait was
+in `VACUUM INTO`, and they are cleared the same way. With
 `--swap`, a compacted copy that is not a regular file when it is synced, a directory included, is
 refused with `is not a regular file; nothing was replaced`, and one that cannot be opened for that
-sync fails with `could not be opened for its sync (<code>); nothing was replaced`. In both the
-store stays as it was. When the copy
+sync fails with `could not be opened for its sync (<code>); nothing was replaced`. A copy gone
+earlier, when its size is read or, with `--swap`, its mode is set, gets the same message with that
+step in place of the sync. In each case the store stays as it was. When the copy
 cannot be renamed over the store, the backup name made for it is removed again and the command
 fails with `nothing was replaced`, with two exceptions. If the store path no longer holds the
 original, the backup name is kept and the error ends `the original store is kept at <backup>`. If

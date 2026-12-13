@@ -28,7 +28,7 @@ if (request.slowCheckMs) {
 }
 const fs = require('node:fs');
 const COPY = /\\.compact-[0-9TZ-]+$/;
-if (request.changeCopyAfterSync || request.removeStoreAfterRename || request.copyAfterChmod || request.replaceStoreAfterLink) {
+if (request.changeCopyAfterSync || request.removeStoreAfterRename || request.copyAfterChmod || request.replaceStoreAfterLink || request.removeCopyBefore) {
   new (require('node:worker_threads').Worker)("setTimeout(() => process.kill(process.pid, 'SIGKILL'), 25000);", { eval: true }).unref();
 }
 if (request.changeCopyAfterSync) {
@@ -75,6 +75,18 @@ if (request.copyAfterChmod) {
     if (request.copyAfterChmod === 'directory') fs.mkdirSync(file);
     if (request.copyAfterChmod === 'dangling') fs.symlinkSync(file + '.gone', file);
     if (request.copyAfterChmod === 'socket') fs.renameSync('copy.sock', file);
+  };
+}
+if (request.removeCopyBefore) {
+  const { call, nth = 1, dangling } = request.removeCopyBefore;
+  const original = fs[call];
+  let seen = 0;
+  fs[call] = (file, ...rest) => {
+    if (COPY.test(String(file)) && ++seen === nth) {
+      fs.unlinkSync(file);
+      if (dangling) fs.symlinkSync(file + '.gone', file);
+    }
+    return original(file, ...rest);
   };
 }
 const fail = error => { process.stderr.write('discord-surface: ' + error.message + '\\n'); process.exitCode = 1; };
@@ -247,6 +259,27 @@ test('compact-store --swap names the compacted copy and replaces nothing when th
   }
 });
 
+test('compact-store names the compacted copy and replaces nothing when the copy is gone after its checks', async t => {
+  const cases = {
+    'missing at its mode change': [true, { call: 'chmodSync' }, 'set to mode 600'],
+    'dangling at its mode change': [true, { call: 'chmodSync', dangling: true }, 'set to mode 600'],
+    // The copy's first stat is the store open check inside its verification.
+    'missing at its size read': [false, { call: 'statSync', nth: 2 }, 'read for its size'],
+    'missing at its size read with --swap': [true, { call: 'statSync', nth: 2 }, 'read for its size']
+  };
+  for (const [name, [swap, removeCopyBefore, step]] of Object.entries(cases)) {
+    await t.test(name, async t => {
+      const { dir, dbPath } = store(t);
+      const before = fs.readFileSync(dbPath);
+      const result = await run({ command: 'compact-store', dbPath, swap, readTimeoutMs: BOUND_MS, removeCopyBefore }, process.env);
+      assert.equal(result.status, 1, `compact-store ended ${result.status} (${result.signal}): ${result.stdout}${result.stderr}`);
+      assert.match(result.stderr, new RegExp(`^discord-surface: \\S+/surface\\.sqlite\\.compact-[0-9TZ-]+ could not be ${step} \\(ENOENT\\); nothing was replaced\\n$`));
+      assert.deepEqual(fs.readFileSync(dbPath), before, 'the store changed');
+      assert.deepEqual(storeFiles(dir), ['surface.sqlite file'], 'a backup name or copy was left');
+    });
+  }
+});
+
 test('compact-store --swap removes the backup name and replaces nothing when the compacted copy is removed before its rename', async t => {
   const { dir, dbPath } = store(t);
   const before = sha256(dbPath);
@@ -380,7 +413,8 @@ test('every store open in src is listed, and each read-only one is bounded by th
 });
 
 // A limit on either call would also end a healthy copy of a large store.
-const COPY_STEP = /\bbackup\(|VACUUM INTO/g;
+const COPY_STEP = /\bbackup\(|\bvacuum\s+into\b/gi;
+const SQLITE_NAMES = /\{([^}]*)\}\s*=\s*require\(\s*['"]node:sqlite['"]\s*\)|import\s*\{([^}]*)\}\s*from\s*['"]node:sqlite['"]/g;
 const NO_LIMIT = 'opens its target and copies in one step, so it has no limit: issue #701';
 const COPY_STEPS = {
   'src/state/store-compaction.js backup(': NO_LIMIT,
@@ -390,8 +424,14 @@ const COPY_STEPS = {
 test('every copy step in src that opens its own target is listed with why it has no limit', () => {
   const found = {};
   for (const file of sources()) {
-    for (const [step] of fs.readFileSync(file, 'utf8').matchAll(COPY_STEP)) {
-      const site = `${path.relative(ROOT, file)} ${step}`;
+    const text = fs.readFileSync(file, 'utf8');
+    const relative = path.relative(ROOT, file);
+    for (const [, required, imported] of text.matchAll(SQLITE_NAMES)) {
+      assert.doesNotMatch(required ?? imported, /\bbackup(?:\s*:|\s+as\b)/,
+        `${relative} renames backup, which hides its copy steps from this list: call it as backup(`);
+    }
+    for (const [step] of text.matchAll(COPY_STEP)) {
+      const site = `${relative} ${/^backup/i.test(step) ? 'backup(' : 'VACUUM INTO'}`;
       found[site] = (found[site] ?? 0) + 1;
     }
   }
