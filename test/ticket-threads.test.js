@@ -1033,6 +1033,9 @@ test('the runtime reference describes startup discovery, exclusions, retry and t
   assert.match(section, /issues\/691/);
   assert.match(section, /After a reconnect that starts a new Discord session, the Gateway lists active threads again/);
   assert.match(section, /a resume adds zero listings/);
+  assert.match(section, /The first ready connection uses the startup listing, even if earlier login attempts failed/);
+  assert.match(section, /discovery adds zero parent or history reads/);
+  assert.match(section, /Stop does not wait for an outstanding parent or history read/);
   assert.match(section, /misses the event on a connection that never drops.*Post another message to trigger enrollment, or restart the Gateway/);
   assert.match(section, /A refused transition can also advance the previous binding's history cursor over messages already accounted for in the store/);
   assert.match(section, /waits out one Discord rate limit if the retry time fits within the remaining deadline/);

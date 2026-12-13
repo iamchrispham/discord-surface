@@ -301,6 +301,7 @@ class DiscordGateway {
     this.started = false;
     this.lifecycleEpoch = 0;
     this.connectionEpoch = 0;
+    this.readyConnection = null;
     this.recoveryController = null;
     this.recoveryPromise = null;
     this.decisionRecoveryPromise = null;
@@ -823,11 +824,13 @@ class DiscordGateway {
   }
 
   onTransportReconnect(reason, newSession = false) {
-    if (newSession && !this.stopping && (this.starting || this.started)) {
-      this.reconnectThreadDiscovery.request(this.connectionEpoch);
+    if (!this.stopping && (this.starting || this.started)) {
+      if (newSession && this.readyConnection !== null && this.readyConnection !== this.connectionEpoch) {
+        this.reconnectThreadDiscovery.request(this.connectionEpoch);
+      }
+      this.readyConnection = this.connectionEpoch;
     }
     if (this.started) return this.beginReconnectRecovery(reason);
-    if (this.starting && !this.stopping) this.startupReadyConnection = this.connectionEpoch;
     return Promise.resolve({ ready: false, state: this.starting ? 'starting' : 'stopped' });
   }
 

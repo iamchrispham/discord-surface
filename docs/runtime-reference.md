@@ -85,17 +85,26 @@ with an outstanding overflow, it logs the reason and clears that request.
 
 After a reconnect that starts a new Discord session, the Gateway lists active threads again
 ([#691](https://github.com/iamchrispham/discord-surface/issues/691)).
+The first ready connection uses the startup listing, even if earlier login attempts failed.
 Discord replays missed events when it resumes a session, so a resume adds zero listings.
-A new session adds one listing request per server with bound parents, plus parent and thread
-reads for the discovered routes. With 1, 50, or 500 parents in one server this is one listing
-request in each case. Across ten servers with a binding in each, 50 or 500 parents cost ten
-requests. One parent can occupy only one server and costs one request. The binding command
-accepts parents in the configured server.
+A new session adds one listing request per server with bound parents. With no new eligible
+thread, discovery adds zero parent or history reads, including with 0, 1, 50, or 500 enrolled
+threads in one server. Ordinary recovery still reads previously enrolled routes. Discovery reads
+a parent once to check permissions for threads that qualify from the listing, then recovers the
+history of each new enrollment within the existing limits. A single new thread in one server
+added one listing, one parent read, two thread lookups, and one history read in the comparison
+fixture.
 
-Each server has at most one active listing request. New sessions that arrive during a scan
-coalesce into one repeat after it. A failed listing logs the server and retries independently
-of reconnect and enrolled intake. Retries start at one second and double up to one minute.
-A Discord rate-limit response can postpone the next request beyond that interval.
+Each server has at most one reconnect listing in flight. New sessions that arrive during a
+scan coalesce into one repeat after it. A binding scan can share a listing still in flight.
+After a listing finishes or fails, a later scan makes a fresh request. Failed reconnect listings
+log the server and retry independently of enrolled intake. Retries start at one second and
+double up to one minute. A Discord rate-limit response can postpone the next request.
+
+Stopping the Gateway drops queued repeats and aborts the listing wait and its request signal.
+Stop does not wait for an outstanding parent or history read. The client can complete those
+requests after stop returns. Their replies do not enroll a thread, deliver a message, or write
+to the store. The next startup recovers from saved state and Discord history.
 
 After discovery enrolls a thread, HTTP 500, 503, or 429, a timeout, a connection reset, or an
 expired read deadline leaves its first lookup or history read pending. The thread retries on

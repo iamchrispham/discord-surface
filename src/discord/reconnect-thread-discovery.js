@@ -13,7 +13,7 @@ function createReconnectThreadDiscovery(gateway, wait) {
   const canList = work => work.queued && !gateway.recoveryHandoff.isPending(work.key);
   const hasWork = work => work.threadIds.size > 0 || canList(work);
 
-  async function discoverGuildThreads(guildId, epoch, signal, threadIds) {
+  async function discoverGuildThreads(guildId, epoch, signal, threadIds, listing) {
     const parents = [];
     for (const binding of activeBindings()) {
       if (binding.guildId !== guildId) continue;
@@ -23,7 +23,7 @@ function createReconnectThreadDiscovery(gateway, wait) {
     if (!parents.length) return;
     const discovered = [];
     const deadline = Date.now() + gateway.recoveryTimeoutMs;
-    const failure = await scanEnrollmentParents(gateway, parents, epoch, signal, deadline, wait, discovered);
+    const failure = await scanEnrollmentParents(gateway, parents, epoch, signal, deadline, wait, discovered, listing);
     for (const enrollment of discovered) threadIds.add(enrollment.threadId);
     return failure;
   }
@@ -55,8 +55,10 @@ function createReconnectThreadDiscovery(gateway, wait) {
     const epoch = gateway.lifecycleEpoch;
     const controller = new AbortController();
     gateway.controllers.add(controller);
+    let retryNotBefore = 0;
+    const listing = { deferUntil: time => { retryNotBefore = time; } };
     const task = (async () => {
-      const failure = list ? await discoverGuildThreads(guildId, epoch, controller.signal, work.threadIds) : null;
+      const failure = list ? await discoverGuildThreads(guildId, epoch, controller.signal, work.threadIds, listing) : null;
       // A reconnect pass may have read its enrollment snapshot before the listing enrolled these threads.
       if (canRun() && !controller.signal.aborted && work.threadIds.size) await recoverHistory(work, epoch);
       if (failure) throw failure;
@@ -64,7 +66,10 @@ function createReconnectThreadDiscovery(gateway, wait) {
       .catch(error => {
         if (!gateway.isCurrentLifecycle(epoch)) return HANDOFF_NOT_RUN;
         work.queued = true;
-        gateway.recoveryHandoff.retry(work.key, () => start(guildId, work), error);
+        gateway.recoveryHandoff.retry(work.key, () => {
+          if (Date.now() < retryNotBefore) throw error;
+          return start(guildId, work);
+        }, error);
       })
       .finally(() => {
         gateway.controllers.delete(controller);
