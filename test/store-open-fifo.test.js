@@ -243,7 +243,14 @@ const OPENED_SHAPES = {
     linkAt(path.join(dirAt(r, 's'), 'redirect'), '../actual/nested');
     return linkAt(path.join(r, 's', 'surface.sqlite'), 'redirect/../missing.sqlite');
   },
-  'a chain of 45 links, more than the kernel follows in one lookup': r => chainAt(dirAt(r, 's'), 44, 'real.sqlite')
+  'a chain of 45 links, more than the kernel follows in one lookup': r => chainAt(dirAt(r, 's'), 44, 'real.sqlite'),
+  'a store path whose middle folder is a chain of 45 links': r => {
+    dirAt(r, 'realdir');
+    const chain = dirAt(r, 'c');
+    for (let i = 1; i < 45; i += 1) linkAt(path.join(chain, `l${i}`), `l${i + 1}`);
+    linkAt(path.join(chain, 'l45'), '../realdir');
+    return path.join(chain, 'l1', 'surface.sqlite');
+  }
 };
 const UNOPENED_SHAPES = {
   'a link whose target folder does not exist': r => linkAt(path.join(dirAt(r, 's'), 'surface.sqlite'), 'nofolder/real.sqlite'),

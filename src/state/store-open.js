@@ -22,17 +22,18 @@ function fileKind(stat) {
 }
 
 // The name SQLite opens and puts -journal and -wal beside. The kernel resolves each `..` after the link before it, which
-// text never can; a last name that does not exist yet keeps its name, and links that never end give none.
+// text never can; past its link limit the folder is resolved the same way, a last name that does not exist yet keeps
+// its name, and links that never end give none.
 function storeRealPath(dbPath) {
   let file = dbPath;
   for (let links = 0; links < MAX_STORE_LINKS; links += 1) {
     try { return fs.realpathSync.native(file); } catch {}
-    try {
-      const target = fs.readlinkSync(file);
-      file = path.isAbsolute(target) ? target : `${fs.realpathSync.native(path.dirname(file))}/${target}`;
-    } catch {
-      try { return path.join(fs.realpathSync.native(path.dirname(file)), path.basename(file)); } catch { return file; }
-    }
+    const dir = path.dirname(file) === file ? null : storeRealPath(path.dirname(file));
+    if (dir === null) return null;
+    const name = path.join(dir, path.basename(file));
+    let target;
+    try { target = fs.readlinkSync(name); } catch { return name; }
+    file = path.isAbsolute(target) ? target : `${dir}/${target}`;
   }
   return null;
 }
