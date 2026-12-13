@@ -16,6 +16,7 @@ import {
   type CanonicalOperationResult,
   type CanonicalRoute
 } from '../decision-canonical';
+import { QuestionModuleChangedError } from '../decision-canonical/module-loader';
 import {
   DECISION_NATIVE_OUTCOMES,
   DECISION_REASONS,
@@ -367,7 +368,16 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
     const presentation = state.getDecisionPresentation(click.presentationId);
     if (!presentation) return invalidResult(DECISION_REASONS.UNKNOWN_PRESENTATION);
     let current = state.getDecisionClick(click.interactionId) || click;
-    const canonical = await settleAndRead(current, presentation, signal);
+    let canonical: DecisionCanonicalResult | null;
+    try {
+      canonical = await settleAndRead(current, presentation, signal);
+    } catch (error) {
+      if (!(error instanceof QuestionModuleChangedError)) throw error;
+      throw new Error(
+        `Question module at ${error.displayedPath} changed while processing the click. The click is kept and will be retried automatically.`,
+        { cause: error },
+      );
+    }
     current = state.getDecisionClick(click.interactionId) || current;
     if (!canonical && !current.canonical) return { ...invalidResult(DECISION_REASONS.CANONICAL_RESULT_CONFLICT), click: current };
     if (current.canonical?.source === DECISION_WINNER_SOURCES.CLAIM && !current.canonical.materialized) {

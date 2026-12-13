@@ -1113,14 +1113,15 @@ executed. Backfill is bounded at 100 messages per page, 10 pages, 1,000 messages
 During startup, live intake and recovered history are ordered by Discord message ID among
 messages still waiting to be handed to the same session. If an older message is recovered after
 a newer one was already handed over, the Gateway leaves that delivery in place. An earlier
-unfinished message can hold later messages across all channels and enrolled threads that share
-the session. An uncertain delivery or an unready thread can keep the session waiting. The queue
-can advance once the predecessor can run, a submitted predecessor on a ready route has a current
-native acknowledgment, or the predecessor is resolved, retired, or leaves the session's custody.
-A state change can wake the queue immediately. If a wake is missed while a successor waits, the
-Gateway's scheduled recheck uses a delay capped at 60 seconds. [Issue #680](https://github.com/iamchrispham/discord-surface/issues/680)
-tracks what to do when earlier work cannot make progress. A message seen live and in history
-keeps one delivery record.
+unfinished message can hold later messages for its native session. An accepted message that
+has never been sent because its enrolled thread is unready holds only that thread. The parent
+channel and other threads continue, so a later message in another route can reach the session
+first. Messages in the same route retain their order. A message being sent, awaiting a current
+native acknowledgment, uncertain, or posting its reply can hold the whole session. The queue
+can advance when the predecessor runs, receives a current acknowledgment, settles, or leaves
+the session's custody. A pending thread can recover on its own. For an unavailable thread or
+a coverage gap, use `recover --intake-channel-id` with the thread ID. A message seen live and
+in history keeps one delivery record.
 A genuine coverage gap, including a page or message bound, remains held for explicit
 reconciliation. Deadline exhaustion records retryable unavailability instead of claiming missing
 history. A later startup, reconnect, attach, or explicit recovery rechecks the boundary within
@@ -1129,8 +1130,8 @@ unclassified failures, and explicit gaps do not gain automatic retry permission.
 output cursor is separate from this inbound Discord watermark.
 
 Startup connects in degraded mode when every non-ready binding has a persisted non-ready intake
-boundary. Healthy routes can serve while held routes retain their accepted custody and remain
-non-dispatchable. If every route is held, the transport connects without declaring the Gateway
+boundary. Healthy routes serve while unready threads retain unsent messages. A session-wide
+hold still applies to every route for that session. If every route is held, the transport connects without declaring the Gateway
 ready. The existing endpoint-unavailable exception remains. During reconnect, healthy bindings
 can resume while held bindings retain their custody. Neither policy declares an unresolved route
 ready. Selected-channel recovery keeps its original scope, concurrent follow-ups share the
@@ -1142,8 +1143,35 @@ spent. A later hold on the same message gets a fresh budget and nonce.
 `status` and `status --message-id` show the message, session, attempt count, and current notice
 outcome even after the receipts leave the normal history window. `unknown` means a try has no
 confirmed outcome. After all tries are spent, `status` still shows the hold and notice outcome.
-Later messages for the same session can wait indefinitely until native evidence or an operator
-resolves the delivery. Issue #680 owns changes to how that wait ends.
+An uncertain delivery holds the whole session until it settles. Use
+`recover --message-id ID --resolution submitted` when delivery is confirmed. A submitted message needs a current native
+acknowledgment or reply before the queue advances. Use `--resolution not_submitted` only when
+it is safe to resend, since the Gateway retries the earlier message before later ones. The command
+saves the resolution, then requests a wake if the running Gateway advertises
+`message-settlement-wake-v1` for this store. `gatewayWake.requested` is true when the command sends
+the signal. If the command cannot wake the Gateway, it still saves the resolution. A running
+Gateway with message settlement wake support rechecks waiting messages within 60 seconds, and a
+stopped Gateway reads the resolution at startup. Restart a running Gateway without this support
+to move messages waiting after a `not_submitted` resolution. A planned follow-up will let the operator
+release the hold without settling the uncertain message. A late reply after release will
+reference its source message.
+
+Each waiting session shares a single recheck timer. Stopping the Gateway clears it. After an unbind,
+rebind, or generation change retires the session, the first successful binding read clears its timer.
+The Gateway checks when it commits the change itself, or during reconciliation or a timer tick
+after another process makes the change. A tick that finds the retired binding reads no message
+and schedules no further check. If the binding read fails, the Gateway keeps the timer and retries
+at intervals of one to 60 seconds until a binding read succeeds or the Gateway stops. Those ticks
+read only the binding.
+
+`status` lists the visible blockers for each session under `heldSessions`, including the
+first blocker on each unready thread. Each entry gives the message and route, reason, waiting
+age, number of later messages it holds, and recovery command or `automatic`. A waiting message
+is counted once. For an unsent thread message, waiting age starts when the message was accepted.
+The existing `held` list includes notice details. When a store read fails, the Gateway logs
+the hold and retries once per session on the same schedule used to check an unresolved predecessor.
+The first check waits one second and the interval doubles up to 60 seconds. New arrivals share
+the current deadline.
 
 A recovery pass leaves a live refusal retry timer in charge of the refused message until its wait
 expires. The first wait is one second, and later waits use the existing backoff. Stopping the
@@ -1320,8 +1348,9 @@ Use `--resolution submitted` when the session shows it received the message. Lat
 until native acknowledgment or a reply confirms progress. A listener attach can reoffer a message
 before acknowledgment, so an incorrect `submitted` can hold the queue or lead to duplicate delivery.
 Use `--resolution not_submitted` only when independent evidence confirms the attempt never handed
-off the message. It returns to `accepted` and is sent again on the next recovery pass. If the earlier
-attempt reached the session, this can deliver the message twice. If the retry is refused, the message
+off the message. It returns to `accepted`. When the Gateway reads the saved resolution, it sends the
+message again before later messages. If the earlier attempt reached the session, this can deliver
+the message twice. If the retry is refused, the message
 returns to `uncertain` because the earlier attempt may still have queued it.
 
 Use positive evidence to confirm delivery. A native acknowledgment for the original binding
@@ -1863,14 +1892,17 @@ missing, is not a regular file, cannot be read or loaded, or lacks its `resolveS
 anything. The one-line error names the path, the reason, the default install path and
 `--canonical-cli`. If the module file changes while the question is being prepared, the command
 refuses with `Question module at "<path>" changed while the question was being prepared. Run the
-command again.` Nothing is registered or posted, and running the command again completes.
+command again.` Nothing is registered or posted. Retry once the module is stable.
 
 `decision-present` needs a store at this release's schema and never creates or migrates one, so a
 Gateway of an older release that is still running never has its store migrated under it. A missing
 or empty store is refused with `state database is missing` and a pointer to `configure`. A store at
 another schema version, older or newer, is refused with `unsupported state schema`. Run
 `decision-present` from the release that runs the store's Gateway, or, for an older store, start
-this release's Gateway once so it migrates the store. Nothing is written in either case.
+this release's Gateway once so it migrates the store. These refusals create no files and leave
+the store file and its rows unchanged. Before opening an existing, nonempty store,
+`decision-present` attempts to set the state folder's permissions to `0700`, even when it then
+refuses the schema. A missing or empty store is refused before that step.
 
 To present the buttons inside a thread instead of the bound channel, add `"threadId"` with the
 thread's channel ID. Keep `channelId` as the bound channel. The thread must be enrolled under
@@ -1891,7 +1923,7 @@ A click in an enrolled thread follows the thread's state. If the thread is recov
 failure qualifies for automatic recovery, the click is accepted. This includes older network failure
 text such as `other side closed`. An accepted click's answer is settled with the canonical CLI and
 shown on the question at once, and only its hand-off to the session waits. Until then the click stays pending
-and the answer holds the parent channel like any other message held in that thread. Once the
+and the unsent answer holds only later messages in that thread. Once the
 thread is ready the answer is delivered once, by the decision recovery that runs with the
 reconciliation or by the pass that delivers held messages, and that hand-off settles the click.
 The click records delivery when the session acknowledges or replies, when restart recovery finds

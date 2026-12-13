@@ -4,7 +4,7 @@ const { OUT_OF_RANGE_ROWS, rowsListingOutOfRange } = require('./out-of-range-row
 
 const STATUS_WINDOW = Object.freeze({ NEWEST_MESSAGES: 50, NEWEST_RECEIPTS: 200, OLDEST_OWED_MESSAGES: 200 });
 
-function createStatusHistoryHandlers({ ACTIVE_STATES, DECISION_RECEIPT_KINDS, StateCorruptError, DecisionError }) {
+function createStatusHistoryHandlers({ ACTIVE_STATES, DECISION_RECEIPT_KINDS, StateCorruptError, DecisionError, compareDiscordIds }) {
   // A row its owner refuses to decode, or that holds an integer the driver cannot read, is listed instead of failing status. Any other error still fails it.
   function decoded(unreadable, row, read) {
     try { return [read()]; }
@@ -64,8 +64,12 @@ function createStatusHistoryHandlers({ ACTIVE_STATES, DECISION_RECEIPT_KINDS, St
         UNION SELECT * FROM receipts WHERE kind IN (${kinds.map(() => '?').join(', ')})
           AND json_extract(detail, '$.interactionId') IN (SELECT value FROM json_each(?))
         ORDER BY id`, [STATUS_WINDOW.NEWEST_RECEIPTS, ...kinds, owed.clickIds], unreadable, OUT_OF_RANGE_ROWS.RECEIPT);
+    const { listHeldSessions } = require('./held-sessions');
+    const notSubmitted = this.listHeldNotSubmitted();
+    const heldSessions = listHeldSessions(this, messages, notSubmitted, (messageId, read) =>
+      decoded(unreadable, { read: 'session hold', messageId }, read), compareDiscordIds);
     const current = { config: this.getConfig(), readiness: this.getReadiness(unreadable), bindings: this.listBindings(unreadable),
-      held: [...this.listHeldNotSubmitted(), ...this.listUncertainHolds()], endedFailureNotices: this.listEndedFailureNotices(unreadable) };
+      held: [...notSubmitted, ...this.listUncertainHolds()], heldSessions, endedFailureNotices: this.listEndedFailureNotices(unreadable) };
     // Totals are read after the rows, so a row written in between never shows more rows than the total.
     const total = table => Number(this.db.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get().count);
     const newest = limit => (all ? null : limit);

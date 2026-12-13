@@ -423,6 +423,8 @@ class DiscordGateway {
       onUncertain: message => this.notSubmittedFollowUp.noteUncertain(message),
       waitingForRefusalRetry: messageId => this.notSubmittedFollowUp.waitingForRefusalRetry(messageId),
       onUnsettledHold: (key, recheck, ...failure) => this.recoveryHandoff.retry(key, recheck, ...failure),
+      cancelUnsettledHold: key => this.recoveryHandoff.cancel(key),
+      onSettledPredecessor: messageId => this.reconcilePending(undefined, { allowPaused: true, messageIds: [messageId] }),
       courierRoute: courierRoute || recoveryOptions.courierRoute || null,
       observeOptions: {
         ...observeOptions,
