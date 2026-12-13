@@ -9,6 +9,13 @@ export const REFUSAL_MINUTE_MS = 60_000;
 export const REFUSAL_MAX_DELAY_MS = 60 * REFUSAL_MINUTE_MS;
 const REFUSAL_LIMIT = 10;
 
+export const REFUSAL_MESSAGE_DESTINATION = {
+  RECOVERY: 'recovery',
+  RETIRED: 'retired'
+} as const;
+
+type RefusalMessageDestination = typeof REFUSAL_MESSAGE_DESTINATION[keyof typeof REFUSAL_MESSAGE_DESTINATION];
+
 type Store = Pick<ThreadEnrollmentState, 'db' | 'getBinding' | 'transaction' | 'refusalTick'> & {
   getThreadEnrollment(id: string): ThreadEnrollment | null;
   listThreadEnrollments(): ThreadEnrollment[];
@@ -69,7 +76,7 @@ function pauseUntil(pause: RefusalPause | undefined, now: number, tick: number):
   return tick < pause.from ? pause.at : now + pause.tick - tick;
 }
 
-function readRow({ db }: Database, row: SqlRow | undefined): ThreadRefusal | null {
+function readRow(store: Database, row: SqlRow | undefined): ThreadRefusal | null {
   if (typeof row?.key !== 'string') return null;
   const record = json(row.value) as ThreadRefusal | null;
   if (record && typeof record.threadId === 'string' && PREFIX + record.threadId === row.key &&
@@ -81,7 +88,7 @@ function readRow({ db }: Database, row: SqlRow | undefined): ThreadRefusal | nul
       (record.lastTryTick === null || timestamp(record.lastTryTick)) &&
       (record.attemptId === null || typeof record.attemptId === 'string') && validPause(record.retryNotBefore)) return record;
   let outcome = 'Discarded';
-  try { db.prepare('DELETE FROM meta WHERE key=? AND value IS ?').run(row.key, row.value); }
+  try { endThreadRefusal(store, row.key.slice(PREFIX.length), REFUSAL_MESSAGE_DESTINATION.RETIRED, row); }
   catch { outcome = 'Could not discard'; }
   console.warn(`${outcome} unreadable thread refusal record ${row.key}`);
   return null;
@@ -132,9 +139,29 @@ export function listThreadRefusals(store: Store, options: {
   return current.filter(record => (latest.get(record.threadId) ?? 0n) <= BigInt(record.boundaryReceiptId));
 }
 
-export function clearThreadRefusal({ db }: Database, threadId: string, retireMessages = false): void {
-  db.prepare('DELETE FROM meta WHERE key=?').run(PREFIX + threadId);
-  if (retireMessages) db.prepare('DELETE FROM meta WHERE key GLOB ?').run(`${REFUSED_MESSAGE_PREFIX}${threadId}:*`);
+export function endThreadRefusal({ db }: Database, threadId: string, destination: RefusalMessageDestination,
+  unreadable?: SqlRow): number {
+  const refusalKey = PREFIX + threadId;
+  const messagePrefix = `${REFUSED_MESSAGE_PREFIX}${threadId}`;
+  // Bound the exact prefix even when an unreadable key contains glob syntax.
+  const firstMessageKey = `${messagePrefix}:`;
+  const pastMessageKeys = `${messagePrefix};`;
+  if (unreadable) {
+    // A read may race a replacement refusal or a recovery that already owns the copies.
+    db.prepare(`WITH invalid AS MATERIALIZED (SELECT key FROM meta WHERE key=? AND value IS ?)
+      DELETE FROM meta WHERE key IN (
+        SELECT key FROM invalid
+        UNION ALL
+        SELECT key FROM meta WHERE key >= ? AND key < ? AND EXISTS(SELECT 1 FROM invalid)
+          AND NOT EXISTS(SELECT 1 FROM thread_enrollments WHERE thread_id=? AND active=1 AND state IN (?, ?))
+      )`).run(refusalKey, unreadable.value, firstMessageKey, pastMessageKeys, threadId, THREAD_STATES.PENDING, THREAD_STATES.GAP);
+    return 0;
+  }
+  db.prepare('DELETE FROM meta WHERE key=?').run(refusalKey);
+  if (destination === REFUSAL_MESSAGE_DESTINATION.RECOVERY) return 0;
+  const { changes } = db.prepare('DELETE FROM meta WHERE key >= ? AND key < ?')
+    .run(firstMessageKey, pastMessageKeys) as { changes: number | bigint };
+  return Number(changes);
 }
 
 export function writeThreadRefusal(store: Database, threadId: string, binding: ThreadBinding, detail: string | null,

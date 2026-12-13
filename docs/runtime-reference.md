@@ -90,9 +90,17 @@ Discord code 50001 or 50013, a failed permission check or a lock leaves an enrol
 unavailable and schedules an automatic retry. Messages remain in Discord history. The Gateway
 reads them in order from the existing cursor after access returns. It also saves a qualifying
 live message while the thread is refused and includes it once in that order, even if Discord
-omits it from history. It stores the message before advancing the cursor past it. An archived thread can be
-read. Unknown Channel retires the enrollment. A mismatched parent, server or type, an unbind,
-and a binding change end the automatic retries.
+omits it from history. The kept copy uses the text the Gateway first saw. An edit during the
+refusal does not replace that text, and a deletion does not withdraw the copy. The number of
+kept messages has no limit.
+
+A return clears the copies it processes, including messages that no longer qualify. An
+interrupted return or a history gap keeps the remaining copies for recovery. Discord reporting
+the thread deleted, an unbind, or a binding change discards the copies. A mismatched parent,
+server or channel type also discards them and logs how many were removed. If the thread
+qualifies again later, a manual recovery reads the messages still in Discord history from the
+same cursor. An unreadable refusal record is discarded along with copies that no active
+recovery owns. An archived thread can still be read.
 
 The first try is after one minute. Later waits are two, four, eight, 16 and 32 minutes, then
 60 minutes indefinitely. The thread that has been due longest goes first. If due times tie,

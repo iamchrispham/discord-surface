@@ -1,6 +1,8 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
+const { join } = require('node:path');
 const test = require('node:test');
 const { Client, ChannelType, PermissionFlagsBits, Routes } = require('discord.js');
 const { fixture } = require('./helpers/intake-recovery-fixture');
@@ -22,7 +24,14 @@ async function advance(t, f, ms = 0) {
 
 async function begin(t, fault = { kind: 'history', id: THREAD, error: refusal(50001) }) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
-  const f = fixture(t, { refusalTick: () => Date.now() });
+  const f = fixture({
+    after(cleanup) {
+      t.after(async () => {
+        try { assertKeptMessageCustody(f.state); }
+        finally { await cleanup(); }
+      });
+    }
+  }, { refusalTick: () => Date.now() });
   f.enableDelivery();
   f.fail(fault);
   await f.gateway.start(f.secret);
@@ -37,12 +46,48 @@ function post(f, id, live = false) {
   return message;
 }
 
+async function keepWhileLocked(t, f, ...messages) {
+  const channel = f.channels.get(THREAD);
+  channel.locked = true;
+  try {
+    for (const message of messages) f.gateway.boundMessage(message);
+    await advance(t, f);
+  } finally {
+    channel.locked = false;
+  }
+}
+
 function ids(f) {
   return f.dispatched.map(message => message.id);
 }
 
 function status(f) {
   return f.state.getReadiness().refusedThreads || [];
+}
+
+function keptMessages(state, threadId = THREAD) {
+  return state.db.prepare('SELECT key FROM meta WHERE key GLOB ? ORDER BY key')
+    .all(`thread-refusal-message:${threadId}:*`).map(({ key }) => key.split(':').at(-1));
+}
+
+function assertKeptMessageCustody(state) {
+  const kept = state.db.prepare("SELECT key FROM meta WHERE key GLOB 'thread-refusal-message:*'").all();
+  if (kept.length === 0) return;
+  const refused = new Set((state.getReadiness().refusedThreads || []).map(({ threadId }) => threadId));
+  for (const { key } of kept) {
+    const [, threadId, generation] = key.split(':');
+    const route = state.getMessageRoute(threadId);
+    const phase = route?.enrollment?.state;
+    assert.ok(route?.binding?.active && String(route.binding.generation) === generation &&
+      (refused.has(threadId) || phase === 'pending' || phase === 'gap'), `No refusal or recovery owns ${key}`);
+  }
+}
+
+async function recoverManually(f) {
+  f.state.reconcileIntake(THREAD);
+  await f.gateway.recoverTransport('explicit test recover', f.gateway.lifecycleEpoch, [THREAD]);
+  await f.gateway.reconcilePending(undefined, { readyOnly: true, channelIds: [THREAD] });
+  await f.gateway.consumer.waitForNativeWork();
 }
 
 test('the running Gateway recovers a quiet thread at its stored minute after a 50001', async t => {
@@ -132,14 +177,49 @@ for (const scenario of [
     assert.equal(f.cursor(THREAD), '104');
     assert.equal(f.boundary(THREAD).state, 'ready');
     assert.deepEqual(ids(f), ['101', '102', '103', '104']);
+    assert.deepEqual(keptMessages(f.state), []);
   });
 }
+
+test('a process exit during replay rolls back intake and restart delivers the kept messages once', { timeout: 30000 }, async t => {
+  const f = await begin(t);
+  await keepWhileLocked(t, f, f.message('103', THREAD), f.message('102', THREAD));
+  assert.deepEqual(keptMessages(f.state), ['102', '103']);
+  await f.gateway.stop();
+  f.state.reconcileIntake(THREAD);
+  const child = spawn(process.execPath, [join(__dirname, 'fixtures/refused-thread-replay.cjs'), f.state.dbPath, f.secret],
+    { stdio: ['ignore', 'pipe', 'pipe'] });
+  let output = '';
+  child.stdout.on('data', chunk => { output += chunk; });
+  child.stderr.on('data', chunk => { output += chunk; });
+  const exit = await new Promise((resolve, reject) => {
+    child.once('error', reject);
+    child.once('close', (code, signal) => resolve({ code, signal }));
+  });
+  assert.deepEqual(exit, { code: 74, signal: null }, output);
+  assert.match(output, /interrupted replay after accepting 102/);
+  assert.equal(f.state.getMessage('102'), null);
+  assert.equal(f.cursor(THREAD), '100');
+  assert.deepEqual(keptMessages(f.state), ['102', '103']);
+
+  f.fail(null);
+  post(f, '101');
+  post(f, '104');
+  await f.reopen();
+  await f.gateway.start(f.secret);
+  await f.gateway.reconcilePending(undefined, { allowPaused: true, readyOnly: true });
+  await advance(t, f);
+  assert.equal(f.boundary(THREAD).state, 'ready');
+  assert.deepEqual(ids(f), ['101', '102', '103', '104']);
+  assert.deepEqual(keptMessages(f.state), []);
+});
 
 for (const stage of ['lookup', 'history', 'finished']) {
   for (const access of ['refused', 'restored']) {
     test(`second Gateway starts during ${stage} with access ${access}`, { timeout: 10000 }, async t => {
       const f = await begin(t, { kind: 'channel', id: THREAD, error: refusal(50001) });
-      post(f, '101');
+      await keepWhileLocked(t, f, post(f, '101'));
+      assert.deepEqual(keptMessages(f.state), ['101']);
       f.fail(null);
       const entered = Promise.withResolvers();
       const release = Promise.withResolvers();
@@ -185,6 +265,7 @@ for (const stage of ['lookup', 'history', 'finished']) {
         await advance(t, f);
         assert.equal(requests.filter(kind => kind === 'lookup').length, 1);
         assert.deepEqual(ids(f), access === 'refused' ? [] : ['101']);
+        assert.deepEqual(keptMessages(f.state), access === 'refused' ? ['101'] : []);
         const budget = f.state.db.prepare('SELECT value FROM meta WHERE key=?').get('thread-refusal-budget');
         const refused = JSON.parse(budget.value).entries.length;
         assert.equal(refused, access === 'refused' ? 1 : 0);
@@ -242,6 +323,18 @@ test('a manual-only or corrupt unavailable row makes no retry request', async t 
   assert.deepEqual(status(f), []);
   assert.equal(warnings.length, 1);
   assert.equal(f.state.db.prepare('SELECT value FROM meta WHERE key=?').get(`thread-access-refused:${THREAD}`), undefined);
+});
+
+test('an unreadable refusal and its unowned kept messages are removed together', async t => {
+  const f = await begin(t);
+  await keepWhileLocked(t, f, post(f, '101'));
+  f.state.db.prepare('INSERT INTO meta(key, value) VALUES (?, ?)').run('thread-access-refused:*', '{');
+  assert.deepEqual(status(f).map(record => record.threadId), [THREAD]);
+  assert.deepEqual(keptMessages(f.state), ['101']);
+  f.state.db.prepare('UPDATE meta SET value=? WHERE key=?').run('{', `thread-access-refused:${THREAD}`);
+  assert.deepEqual(status(f), []);
+  assert.equal(f.state.db.prepare('SELECT 1 FROM meta WHERE key=?').get(`thread-access-refused:${THREAD}`), undefined);
+  assert.deepEqual(keptMessages(f.state), []);
 });
 
 test('status shows a refusal when an unrelated binding row is unreadable', async t => {
@@ -317,32 +410,65 @@ test('an observed 429 preserves the cooldown when the transport disconnects', as
 
 test('a deleted thread drops the schedule and becomes inactive', async t => {
   const f = await begin(t);
+  await keepWhileLocked(t, f, post(f, '101'));
+  assert.deepEqual(keptMessages(f.state), ['101']);
   f.fail({ kind: 'channel', id: THREAD, error: Object.assign(new Error('gone'), { status: 404, code: 10003 }) });
   await advance(t, f, MINUTE);
   assert.equal(f.boundary(THREAD).active, false);
   assert.deepEqual(status(f), []);
+  assert.deepEqual(keptMessages(f.state), []);
   const before = f.calls.length;
   await advance(t, f, MINUTE);
   assert.equal(f.calls.length, before);
 });
 
-for (const [kind, change] of [
-  ['parent', child => { child.parentId = '9999'; }],
-  ['guild', child => { child.guildId = 'other'; }],
-  ['type', child => { child.type = 12; }]
+for (const [kind, field, value] of [
+  ['parent', 'parentId', '9999'],
+  ['guild', 'guildId', 'other'],
+  ['type', 'type', ChannelType.PrivateThread]
 ]) {
   test(`a mismatched ${kind} is final for automatic return`, async t => {
     const f = await begin(t);
+    post(f, '101');
+    await keepWhileLocked(t, f, post(f, '102'), post(f, '103'));
+    assert.deepEqual(keptMessages(f.state), ['102', '103']);
+    const child = f.channels.get(THREAD);
+    const original = child[field];
+    child[field] = value;
+    const warn = t.mock.method(console, 'warn', () => {});
     f.fail(null);
-    change(f.channels.get(THREAD));
     await advance(t, f, MINUTE);
     assert.equal(f.boundary(THREAD).state, 'unavailable');
     assert.deepEqual(status(f), []);
+    assert.deepEqual(keptMessages(f.state), []);
+    assert.equal(f.cursor(THREAD), '100');
+    assert.deepEqual(ids(f), []);
+    assert.deepEqual(f.replies, []);
+    assert.deepEqual(warn.mock.calls.map(call => call.arguments[0]).filter(line => line.includes('kept messages')),
+      ['Automatic return ended for refused thread 2000. Removed 2 of its kept messages.']);
     const before = f.calls.length;
     await advance(t, f, MINUTE);
     assert.equal(f.calls.length, before);
+    child[field] = original;
+    await recoverManually(f);
+    assert.equal(f.boundary(THREAD).state, 'ready');
+    assert.deepEqual(ids(f), ['101', '102', '103']);
   });
 }
+
+test('failure to retire kept messages rolls back the terminal boundary and refusal deletion', async t => {
+  const f = await begin(t);
+  await keepWhileLocked(t, f, post(f, '101'));
+  f.channels.get(THREAD).parentId = '9999';
+  f.state.db.exec(`CREATE TEMP TRIGGER fail_retirement BEFORE DELETE ON meta
+    WHEN OLD.key GLOB 'thread-refusal-message:*' BEGIN SELECT RAISE(ABORT, 'retirement failed'); END`);
+  const warn = t.mock.method(console, 'warn', () => {});
+  f.fail(null);
+  await assert.rejects(advance(t, f, MINUTE), /retirement failed/);
+  assert.deepEqual(status(f).map(record => record.threadId), [THREAD]);
+  assert.deepEqual(keptMessages(f.state), ['101']);
+  assert.equal(warn.mock.calls.some(call => String(call.arguments[0]).includes('Removed')), false);
+});
 
 for (const [kind, change] of [
   ['unbind', f => f.state.unbind('1000')],
@@ -350,12 +476,15 @@ for (const [kind, change] of [
 ]) {
   test(`${kind} clears the refusal before another Discord request`, async t => {
     const f = await begin(t);
+    await keepWhileLocked(t, f, post(f, '101'));
+    assert.deepEqual(keptMessages(f.state), ['101']);
     const threadRequests = () => f.calls.filter(call => call.id === THREAD).length;
     const before = threadRequests();
     change(f);
     await advance(t, f, MINUTE);
     assert.equal(threadRequests(), before);
     assert.deepEqual(status(f), []);
+    assert.deepEqual(keptMessages(f.state), []);
     assert.equal(f.boundary(THREAD).active, kind === 'rebind');
     assert.equal(f.state.db.prepare('SELECT value FROM meta WHERE key=?').get(`thread-access-refused:${THREAD}`), undefined);
   });
@@ -363,6 +492,8 @@ for (const [kind, change] of [
 
 test('a manual reconcile supersedes an automatic lookup and retains history custody', async t => {
   const f = await begin(t);
+  await keepWhileLocked(t, f, f.message('102', THREAD));
+  assert.deepEqual(keptMessages(f.state), ['102']);
   f.fail(null);
   post(f, '101');
   const fetch = f.gateway.client.channels.fetch;
@@ -378,17 +509,19 @@ test('a manual reconcile supersedes an automatic lookup and retains history cust
   assert.deepEqual(status(f), []);
   assert.equal(f.cursor(THREAD), '100');
   assert.equal(historyRequests(), before);
-  await f.gateway.recoverTransport('explicit test recover', f.gateway.lifecycleEpoch, [THREAD]);
-  await f.gateway.reconcilePending(undefined, { readyOnly: true, channelIds: [THREAD] });
-  await f.gateway.consumer.waitForNativeWork();
+  assert.deepEqual(keptMessages(f.state), ['102']);
+  await recoverManually(f);
   assert.equal(f.boundary(THREAD).state, 'ready');
-  assert.deepEqual(ids(f), ['101']);
+  assert.deepEqual(ids(f), ['101', '102']);
+  assert.deepEqual(keptMessages(f.state), []);
 });
 
 test('a return that exceeds the first read bound leaves the existing history gap', async t => {
   const f = await begin(t);
-  f.fail(null);
   for (let id = 99; id <= 111; id++) post(f, String(id));
+  await keepWhileLocked(t, f, f.message('112', THREAD));
+  assert.deepEqual(keptMessages(f.state), ['112']);
+  f.fail(null);
   await advance(t, f, MINUTE);
   assert.equal(f.boundary(THREAD).state, 'gap');
   assert.equal(f.cursor(THREAD), '110');
@@ -397,6 +530,51 @@ test('a return that exceeds the first read bound leaves the existing history gap
   assert.ok(f.state.getMessage('101'));
   assert.equal(f.state.getMessage('111'), null);
   assert.deepEqual(ids(f), []);
+  assert.deepEqual(keptMessages(f.state), ['112']);
+  await recoverManually(f);
+  assert.equal(f.boundary(THREAD).state, 'ready');
+  assert.deepEqual(ids(f), Array.from({ length: 12 }, (_, index) => String(101 + index)));
+  assert.deepEqual(keptMessages(f.state), []);
+});
+
+test('a kept message is requalified against current intake settings before delivery', async t => {
+  const f = await begin(t);
+  await keepWhileLocked(t, f, f.message('101', THREAD));
+  assert.deepEqual(keptMessages(f.state), ['101']);
+  f.state.setConfig({ ...f.state.requireConfig(), operatorId: 'new-operator' });
+  f.fail(null);
+  await advance(t, f, MINUTE);
+  assert.equal(f.boundary(THREAD).state, 'ready');
+  assert.equal(f.cursor(THREAD), '101');
+  assert.deepEqual(ids(f), []);
+  assert.deepEqual(keptMessages(f.state), []);
+});
+
+test('an edit in Discord does not replace the kept live text', async t => {
+  const f = await begin(t);
+  const original = { ...f.message('101', THREAD), content: 'first text' };
+  await keepWhileLocked(t, f, original);
+  f.history.get(THREAD).push({ ...original, content: 'corrected text' });
+  assert.deepEqual(keptMessages(f.state), ['101']);
+  f.fail(null);
+  await advance(t, f, MINUTE);
+  assert.deepEqual(f.dispatched.map(({ id, content }) => [id, content]), [['101', 'first text']]);
+  assert.deepEqual(keptMessages(f.state), []);
+});
+
+test('a message deleted in Discord is delivered once from the kept copy', async t => {
+  const f = await begin(t);
+  const deleted = post(f, '102');
+  post(f, '101');
+  await keepWhileLocked(t, f, deleted);
+  f.history.get(THREAD).splice(0, 1);
+  post(f, '103');
+  assert.deepEqual(keptMessages(f.state), ['102']);
+  f.fail(null);
+  await advance(t, f, MINUTE);
+  await advance(t, f, MINUTE);
+  assert.deepEqual(ids(f), ['101', '102', '103']);
+  assert.deepEqual(keptMessages(f.state), []);
 });
 
 test('a second refusal during history retains the schedule and does not admit a partial page', async t => {
