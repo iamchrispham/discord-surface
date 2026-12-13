@@ -102,6 +102,7 @@
     "src/operator-mention.ts",
     "src/decision-canonical.ts",
     "src/decision-canonical/contracts.ts",
+    "src/decision-canonical/module-loader.ts",
     "src/decision-canonical/process.ts",
     "src/decision-present.ts",
     "src/state/decision.ts",

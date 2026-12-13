@@ -163,4 +163,5 @@ export interface ProcessExecution {
 
 export interface ResolverPayload {
   readonly paths: Record<CanonicalPathKey, string>;
+  readonly identity: string;
 }

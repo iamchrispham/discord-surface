@@ -46,15 +46,17 @@ export {
   CanonicalRouteError
 } from './decision-canonical/contracts';
 import { executeFile, processFailureReason } from './decision-canonical/process';
+import { MODULE_LOADER_SCRIPT, moduleChangedError, moduleLoadError } from './decision-canonical/module-loader';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
 const RESOLVER_SENTINEL = 'resolve-canonical-paths';
 const DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024;
+const selectedModules = new WeakMap<CanonicalRoute, string>();
 
-function defaultCanonicalCli(): string {
+function defaultCanonicalCli(environment: NodeJS.ProcessEnv): string {
   return path.join(
-    os.homedir(),
+    environment.HOME || os.userInfo().homedir,
     '.claude',
     'skills',
     'phone-notify',
@@ -63,17 +65,19 @@ function defaultCanonicalCli(): string {
   );
 }
 
-const RESOLVER_SCRIPT = `
-import { pathToFileURL } from 'node:url';
-
+const RESOLVER_SCRIPT = `${MODULE_LOADER_SCRIPT}
 const [, executable, stateRootArg, environmentJson] = process.argv.slice(1);
 const environment = JSON.parse(environmentJson);
-const owner = await import(pathToFileURL(executable).href);
+const { entry, identity } = inspectEntry(executable);
+const owner = await loadOwner(pathToFileURL(entry).href);
 const flags = stateRootArg ? { 'state-root': stateRootArg } : {};
+if (typeof owner.resolveStateRoot !== 'function') moduleFailure(failure.STATE_ROOT);
 const stateRoot = owner.resolveStateRoot(flags, environment);
+if (typeof owner.canonicalPathsFor !== 'function') moduleFailure(failure.PATHS);
 const paths = owner.canonicalPathsFor(stateRoot, environment);
+verifyEntry(executable, identity);
 process.stdout.write(JSON.stringify({
-  stateRoot: stateRoot || null,
+  identity,
   paths: {
     root: paths.root,
     stateDir: paths.stateDir,
@@ -91,15 +95,12 @@ process.stdout.write(JSON.stringify({
 const OPERATION_SENTINEL = 'run-canonical-operation';
 
 // Question and menu text travel on stdin into the owner's own entrypoint: other accounts can read argv.
-const OPERATION_SCRIPT = `
-import { realpathSync } from 'node:fs';
-import { pathToFileURL } from 'node:url';
-
-const [, executable] = process.argv.slice(1);
+const OPERATION_SCRIPT = `${MODULE_LOADER_SCRIPT}
+const [, executable, identity] = process.argv.slice(1);
 const chunks = [];
 for await (const chunk of process.stdin) chunks.push(chunk);
 const args = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-const entry = realpathSync(executable);
+const entry = verifyEntry(executable, identity);
 process.argv = [process.argv[0], entry, ...args];
 await import(pathToFileURL(entry).href);
 `;
@@ -162,7 +163,10 @@ function parseResolverPayload(stdout: string): ResolverPayload {
     throw new CanonicalRouteError('canonical path resolver returned invalid data');
   }
 
-  return { paths: normalizedPaths((parsed as Record<string, unknown>).paths) };
+  const { paths: rawPaths, identity } = parsed as Record<string, unknown>;
+  const paths = normalizedPaths(rawPaths);
+  if (typeof identity !== 'string') throw new CanonicalRouteError('canonical path resolver returned no module identity');
+  return { paths, identity };
 }
 
 async function resolveOwnerPaths(
@@ -171,7 +175,7 @@ async function resolveOwnerPaths(
   environment: NodeJS.ProcessEnv,
   signal: AbortSignal | undefined,
   maxOutputBytes: number,
-): Promise<CanonicalPaths> {
+): Promise<ResolverPayload> {
   const execution = await executeFile(
     process.execPath,
     [
@@ -193,10 +197,11 @@ async function resolveOwnerPaths(
     throw new CanonicalRouteError('canonical path resolver was cancelled');
   }
   if (execution.exitCode !== 0) {
-    throw new CanonicalRouteError(processFailureReason('canonical path resolver', 'failed', execution));
+    throw moduleLoadError(executable, execution.stderr) ??
+      new CanonicalRouteError(processFailureReason('canonical path resolver', 'failed', execution));
   }
 
-  return parseResolverPayload(execution.stdout).paths;
+  return parseResolverPayload(execution.stdout);
 }
 
 function samePaths(left: CanonicalPaths, right: CanonicalPaths): boolean {
@@ -363,20 +368,20 @@ function operationResult(
 export async function resolveCanonicalRoute(
   options: CanonicalRouteOptions = {},
 ): Promise<CanonicalRoute> {
-  const executable = path.resolve(options.executable ?? defaultCanonicalCli());
   const environment = copyEnvironment(options.environment);
+  const executable = path.resolve(options.executable ?? defaultCanonicalCli(environment));
   const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
-  const initialPaths = await resolveOwnerPaths(
+  const initial = await resolveOwnerPaths(
     executable,
     options.stateRoot,
     environment,
     options.signal,
     maxOutputBytes,
   );
-  const replayStateRoot = path.dirname(initialPaths.stateDir);
-  const replayTelegramRoot = initialPaths.root;
+  const replayStateRoot = path.dirname(initial.paths.stateDir);
+  const replayTelegramRoot = initial.paths.root;
   const checkedEnvironment = replayEnvironment(environment, replayTelegramRoot);
-  const checkedPaths = await resolveOwnerPaths(
+  const checked = await resolveOwnerPaths(
     executable,
     replayStateRoot,
     checkedEnvironment,
@@ -384,16 +389,17 @@ export async function resolveCanonicalRoute(
     maxOutputBytes,
   );
 
-  if (!samePaths(initialPaths, checkedPaths)) {
+  if (initial.identity !== checked.identity) throw moduleChangedError(executable);
+  if (!samePaths(initial.paths, checked.paths)) {
     throw new CanonicalRouteError(
       'canonical route changed while deriving replay locations',
       CANONICAL_ERROR_CODES.ROUTE_DRIFT,
     );
   }
 
-  return {
+  const route: CanonicalRoute = {
     executable,
-    paths: initialPaths,
+    paths: initial.paths,
     replay: {
       executable,
       stateRoot: replayStateRoot,
@@ -402,6 +408,8 @@ export async function resolveCanonicalRoute(
       environment: { TELEGRAM_ROOT: replayTelegramRoot },
     },
   };
+  selectedModules.set(route, checked.identity);
+  return route;
 }
 
 async function verifyReplay(
@@ -409,22 +417,25 @@ async function verifyReplay(
   environment: NodeJS.ProcessEnv,
   signal: AbortSignal | undefined,
   maxOutputBytes: number,
-): Promise<void> {
+): Promise<string> {
   const replay = replayEnvironment(environment, route.replay.telegramRoot);
-  const paths = await resolveOwnerPaths(
+  const checked = await resolveOwnerPaths(
     route.replay.executable,
     route.replay.stateRoot,
     replay,
     signal,
     maxOutputBytes,
   );
+  const selected = selectedModules.get(route);
+  if (selected !== undefined && selected !== checked.identity) throw moduleChangedError(route.replay.executable);
 
-  if (!samePaths(route.paths, paths)) {
+  if (!samePaths(route.paths, checked.paths)) {
     throw new CanonicalRouteError(
       'canonical replay locations no longer match the selected route',
       CANONICAL_ERROR_CODES.ROUTE_DRIFT,
     );
   }
+  return checked.identity;
 }
 
 async function runCanonicalOperationImpl(
@@ -442,8 +453,9 @@ async function runCanonicalOperationImpl(
 
   const environment = copyEnvironment(options.environment);
   const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
+  let identity: string;
   try {
-    await verifyReplay(route, environment, options.signal, maxOutputBytes);
+    identity = await verifyReplay(route, environment, options.signal, maxOutputBytes);
   } catch (error) {
     if (options.signal?.aborted) {
       return unknownResult(operation, {
@@ -463,12 +475,17 @@ async function runCanonicalOperationImpl(
       OPERATION_SCRIPT,
       OPERATION_SENTINEL,
       route.replay.executable,
+      identity,
     ],
     replay,
     options.signal,
     maxOutputBytes,
     JSON.stringify([...operationArguments(operation, input), ...route.replay.args]),
   );
+  if (execution.exitCode !== 0) {
+    const error = moduleLoadError(route.replay.executable, execution.stderr);
+    if (error) throw error;
+  }
   return operationResult(operation, execution);
 }
 

@@ -30,6 +30,8 @@ test('15: same-owner reuse after a real verified steal takes the reuse path with
     fs.rmSync(f.predecessorManifest, { force: true });
     const reuse = f.runPickup();
     assert.equal(reuse.status, 0, reuse.stderr);
+    assert.ok(reuse.stdout.trim(), 'the gated local handoff child must report reuse');
+    assert.equal(JSON.parse(reuse.stdout).reused, true, 'the gated local handoff child must report reuse');
     const reused = new SurfaceState(f.db);
     try {
       const binding = reused.getBinding(f.channelId);

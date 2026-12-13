@@ -1787,6 +1787,21 @@ consumer uses exact `settle` and generation-bound `read` through that same owner
 remains the answer authority. The adapter does not create a separate answer store. If
 `--canonical-cli` is omitted, it uses `~/.claude/skills/phone-notify/scripts/tg-canonical.mjs`.
 
+The question module is maintained separately and is not published with this package. If it is
+missing, is not a regular file, cannot be read or loaded, or lacks its `resolveStateRoot` or
+`canonicalPathsFor` function, `decision-present` exits with status 1 before it registers or posts
+anything. The one-line error names the path, the reason, the default install path and
+`--canonical-cli`. If the module file changes while the question is being prepared, the command
+refuses with `Question module at "<path>" changed while the question was being prepared. Run the
+command again.` Nothing is registered or posted, and running the command again completes.
+
+`decision-present` needs a store at this release's schema and never creates or migrates one, so a
+Gateway of an older release that is still running never has its store migrated under it. A missing
+or empty store is refused with `state database is missing` and a pointer to `configure`. A store at
+another schema version, older or newer, is refused with `unsupported state schema`. Run
+`decision-present` from the release that runs the store's Gateway, or, for an older store, start
+this release's Gateway once so it migrates the store. Nothing is written in either case.
+
 To present the buttons inside a thread instead of the bound channel, add `"threadId"` with the
 thread's channel ID. Keep `channelId` as the bound channel. The thread must be enrolled under
 that binding, for example a ticket thread from `thread-open`. A thread that is not enrolled,

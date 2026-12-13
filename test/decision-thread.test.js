@@ -54,6 +54,7 @@ function fixture(t) {
     channelId: 'channel', provider: 'codex', nativeId: NATIVE_ID, generation: 1
   };
   f.canonical = {
+    executable: path.join(__dirname, 'helpers/decision-question-fixture.mjs'),
     stateRoot: path.join(dir, 'canonical-state'),
     environment: { TELEGRAM_ROOT: path.join(dir, 'canonical-telegram'), TG_CANONICAL_STATE_ROOT: undefined }
   };
