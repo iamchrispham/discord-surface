@@ -16,7 +16,9 @@ const { createRecoveryCommands } = require('../src/cli/recovery-commands');
 const { DiscordGateway } = require('../src/discord');
 const { encodeDecisionCustomId } = require('../src/discord-interaction');
 const { RECOVERY_NETWORK_MARKER_PREFIX } = require('../src/discord/recovery-fetch');
+const { dispatchAndObserve } = require('../src/native');
 const { DECISION_RECEIPT_KINDS } = require('../src/state/decision');
+const { LATE_DECISION_ACCEPT } = require('../src/state/decision-failure-notice');
 const { MESSAGE_RECOVERY_RESOLUTIONS } = require('../src/state/message-recovery-resolutions');
 const { INTERACTION_ORIGIN, MESSAGE_STATES, NATIVE_ACK_RECEIPT, READINESS, SurfaceState, discordNonce } = require('../src/state');
 const { recordTicketThreadArchived, recordTicketThreadOpened } = require('../src/state/ticket-threads');
@@ -1068,8 +1070,7 @@ async function assertDeletedDelivery(t, f, id, handOff, outcome) {
   assert.deepEqual(f.state.listDecisionPendingWork(), []);
 }
 
-async function claimThreadAnswer(t, id) {
-  const f = fixture(t);
+async function claimThreadAnswer(t, id, f = fixture(t)) {
   const g = gateway(f);
   const presentation = await present(f, { threadId: THREAD });
   f.state.markThreadBoundary(THREAD, 'pending');
@@ -1152,6 +1153,118 @@ test('696 late accept from an exited process survives until deletion', { timeout
   await assertDeletedDelivery(t, f, id, 'submitted', 'delivered');
   assert.deepEqual(after.dispatches, []);
   assert.equal(after.notices.length, 1);
+});
+
+test('696 a late accept after not_submitted recovery confirms delivery on deletion', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  const id = 'recovered-before-accept';
+  const presentation = await present(f, { threadId: THREAD });
+  const g = gateway(f);
+  f.state.markThreadBoundary(THREAD, 'pending');
+  await heldClick(f, g, presentation, id);
+  f.state.markThreadBoundary(THREAD, 'ready');
+
+  const started = Promise.withResolvers();
+  const accepted = Promise.withResolvers();
+  const dispatches = [];
+  const delivery = dispatchAndObserve(f.state, id, { codex: { dispatch(message) {
+    dispatches.push(message.id);
+    started.resolve();
+    return accepted.promise;
+  } } }, { signal: signal() });
+  await started.promise;
+  try {
+    f.state.recoverAfterRestart();
+    assert.equal(f.state.getMessage(id).state, 'uncertain');
+    await cliResult(t, f, 'recover', '--message-id', id, '--resolution', 'not_submitted');
+    assert.equal(f.state.getMessage(id).state, 'accepted');
+  } finally {
+    accepted.resolve({ status: 'submitted' });
+    await delivery;
+  }
+  assert.equal(f.state.getMessage(id).state, 'accepted');
+  assert.deepEqual(g.notices, []);
+  g.gateway.boundThreadDelete({ id: THREAD });
+  await Promise.all([...g.gateway.inFlight]);
+  await assertDeletedDelivery(t, f, id, 'submitted', 'delivered');
+  assert.deepEqual(dispatches, [id]);
+  assert.deepEqual(g.dispatches, []);
+  assert.deepEqual(g.notices.map(({ content }) => content), [deliveryDetail('delivered')]);
+});
+
+test('696 an accept after not_submitted recovery survives the accepting process', { timeout: 30000 }, async t => {
+  const id = 'recovered-accept-process-exit';
+  const { f, g } = await claimThreadAnswer(t, id);
+  f.state.recoverAfterRestart();
+  await cliResult(t, f, 'recover', '--message-id', id, '--resolution', 'not_submitted');
+  const child = path.join(f.dir, '696-recovered-accept-child.cjs');
+  fs.writeFileSync(child, `
+    setTimeout(() => process.exit(124), ${CHILD_SELF_EXIT_MS}).unref();
+    const { SurfaceState } = require(${JSON.stringify(require.resolve('../src/state'))});
+    const state = new SurfaceState(process.argv[2]);
+    try {
+      process.stdout.write(state.markSubmitted(process.argv[3]).state);
+    } finally {
+      state.close();
+    }
+  `);
+  const completed = spawnSync(process.execPath, [child, f.db, id], { encoding: 'utf8' });
+  assert.equal(completed.status, 0, completed.stderr);
+  assert.equal(completed.stdout, 'accepted');
+  assert.deepEqual(g.notices, []);
+  g.gateway.boundThreadDelete({ id: THREAD });
+  await Promise.all([...g.gateway.inFlight]);
+  await assertDeletedDelivery(t, f, id, 'submitted', 'delivered');
+  assert.deepEqual(g.dispatches, []);
+  assert.deepEqual(g.notices.map(({ content }) => content), [deliveryDetail('delivered')]);
+});
+
+for (const [field, json, type] of [
+  ['generation', 'true', 'true'],
+  ['generation', '"1"', 'text'],
+  ['generation', '1.0', 'real'],
+  ['generation', 'null', 'null'],
+  ['nativeId', '1', 'integer'],
+  ['provider', '1', 'integer']
+]) {
+  test(`696 ignores late accept evidence with ${field} of JSON type ${type}`, { timeout: 30000 }, async t => {
+    const id = 'invalid-late-evidence';
+    const { f, g } = await claimThreadAnswer(t, id);
+    f.state.markUncertain(id, 'lost response');
+    f.state.receipt(id, LATE_DECISION_ACCEPT, ownerIdentity(id));
+    const fieldPath = `$.${field}`;
+    const inserted = f.state.db.prepare(`UPDATE receipts SET detail=json_set(detail, ?, json(?))
+      WHERE discord_id=? AND kind=? RETURNING json_type(detail, ?) AS type`)
+      .get(fieldPath, json, id, LATE_DECISION_ACCEPT, fieldPath);
+    assert.equal(inserted.type, type);
+
+    g.gateway.boundThreadDelete({ id: THREAD });
+    await Promise.all([...g.gateway.inFlight]);
+    await assertDeletedDelivery(t, f, id, 'unknown', 'unknown');
+    assert.deepEqual(g.notices.map(({ content }) => content), [deliveryDetail('unknown')]);
+  });
+}
+
+test('696 ignores late accept evidence from an earlier binding generation', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  const id = 'old-generation-late-evidence';
+  const { channelId, workspace } = f.binding;
+  const identity = { sessionId: NATIVE_ID, threadId: NATIVE_ID };
+  f.state.unbind(channelId);
+  const binding = f.state.rebindOrdinary(f.binding, identity, null, '100');
+  f.state.recordOrdinaryPreflight(binding, { ...identity, file: path.join(workspace, 'fixture.jsonl'), workspace });
+  f.state.setBindingReadiness(channelId, READINESS.READY);
+  enroll(f.state, THREAD, channelId);
+  f.request.generation = binding.generation;
+  const { g } = await claimThreadAnswer(t, id, f);
+  assert.equal(f.state.getMessage(id).generation, 2);
+  f.state.markUncertain(id, 'lost response');
+  f.state.receipt(id, LATE_DECISION_ACCEPT, ownerIdentity(id));
+
+  g.gateway.boundThreadDelete({ id: THREAD });
+  await Promise.all([...g.gateway.inFlight]);
+  await assertDeletedDelivery(t, f, id, 'unknown', 'unknown');
+  assert.deepEqual(g.notices.map(({ content }) => content), [deliveryDetail('unknown')]);
 });
 
 test('696 Gateway late accept records one private receipt on a live thread', { timeout: 30000 }, async t => {

@@ -28,9 +28,11 @@ function canHaveLateEvidence(previousState, states) {
 
 function hasLateDecisionAccept(state, message) {
   return Boolean(state.db.prepare(`SELECT 1 FROM receipts
-    WHERE kind=? AND discord_id=? AND json_valid(detail)
-      AND json_extract(detail, '$.provider')=? AND json_extract(detail, '$.nativeId')=?
-      AND json_extract(detail, '$.generation')=? LIMIT 1`)
+    WHERE kind=? AND discord_id=? AND CASE WHEN json_valid(detail) THEN
+      json_type(detail, '$.provider')='text' AND json_extract(detail, '$.provider')=?
+      AND json_type(detail, '$.nativeId')='text' AND json_extract(detail, '$.nativeId')=?
+      AND json_type(detail, '$.generation')='integer' AND json_extract(detail, '$.generation')=?
+    END LIMIT 1`)
     .get(LATE_DECISION_ACCEPT, message.id, message.provider, message.nativeId, message.generation));
 }
 

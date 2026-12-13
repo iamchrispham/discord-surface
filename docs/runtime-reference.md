@@ -1960,10 +1960,23 @@ reply reports that the answer was recorded as received. The reply text never goe
 the deletion. Message recovery commands with `--resolution` refuse a deleted-thread answer and
 report its recorded delivery outcome.
 
-When a claimed button answer is already `uncertain` and the session returns an accept, the Gateway
-saves one `decision-answer-late-accepted` receipt. Repeated accepts add no rows. Saving it leaves the
-answer, its click, the session hold, and Discord unchanged. Only deleted-thread settlement uses this
-evidence. Older releases can read stores that contain the receipt without a schema upgrade.
+When a claimed button answer's dispatch has already left `dispatching`, the Gateway saves one
+`decision-answer-late-accepted` receipt if it has no accept on record for that session and binding
+generation. Deleted-thread settlement uses the receipt only when its provider and native ID are
+matching JSON text values and its generation is a matching JSON integer.
+
+| When the session accepts | Answer after deletion | Click hand-off |
+| --- | --- | --- |
+| Before the deletion event | Delivered | Submitted |
+| During retirement, before the deletion write | Delivered | Submitted |
+| After the deletion write | Delivered | Submitted |
+| After the deletion write and a store reopen | Delivered | Submitted |
+| After `recover --resolution not_submitted` and before deletion | Delivered | Submitted |
+
+On a live thread, recovery and resend still follow the operator's resolution. The extra receipt
+shifts later receipt IDs for the same message by one, and a notice nonce derived from one of those
+IDs changes. The number and text of notices and Discord calls stay the same. Older releases can
+read stores that contain the receipt without a schema upgrade.
 
 For a deleted thread, confirmed delivery takes precedence. Without confirmation, a dispatch that
 became uncertain remains unknown even if a refusal arrives later. An answer that never left the

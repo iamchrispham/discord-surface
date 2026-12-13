@@ -156,7 +156,7 @@ function createMessageDispatchHandlers({
         return this.getMessage(messageId);
       }
       if (message.state !== MESSAGE_STATES.DISPATCHING) {
-        if (message.state === MESSAGE_STATES.UNCERTAIN) recordLateDecisionAccept(this, message);
+        recordLateDecisionAccept(this, message);
         if (!this.settleDeletedDecisionEvidenceInTransaction(message, HAND_OFF.SUBMITTED, 'native-accept')) {
           settleAnswerHandOff(this, message, message.state, { reportUnreadable: false });
         }
