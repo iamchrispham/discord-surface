@@ -545,11 +545,12 @@ discord-surface: the store could not be opened: /path/to/surface.sqlite-journal 
 ```
 
 and exits 1 at once. The line names the file and says what it is: `a FIFO`, `a directory`,
-`a socket`, `a device` or `something else`. A store path that is a symbolic link is followed
-through every link to the real file, and the `-journal` and `-wal` beside that file are checked,
-because SQLite uses those. The line then names the real file. A `-journal` or `-wal` that is
-itself a link to a FIFO is refused like a FIFO. The refused command creates, changes and removes
-nothing, so it leaves no lock, PID file or copy. `courier-guard` writes the same reason to stderr
+`a socket`, `a device` or `something else`. The check uses the file SQLite opens, so it follows
+every symbolic link on the way in order, in a folder of the store path or in a link's target, and
+a `..` after a link goes up from the folder that link leads to. It checks the `-journal` and
+`-wal` beside that file, and the line names that file. A `-journal` or `-wal` that is itself a
+link to a FIFO is refused like a FIFO. The refused command creates, changes and removes nothing,
+so it leaves no lock, PID file or copy. `courier-guard` writes the same reason to stderr
 without the `discord-surface: ` prefix and exits 2, as for its other startup failures. Remove or
 rename the file the line names, then run the command again. A store that does not exist yet is
 not refused here: a command that creates the store still creates it, and the others report it

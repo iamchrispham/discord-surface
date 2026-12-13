@@ -7,7 +7,9 @@ const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync, spawn } = require('node:child_process');
+const { DatabaseSync } = require('node:sqlite');
 const { SurfaceState } = require('../src/state');
+const { refuseNonRegularStoreFiles } = require('../src/state/store-open');
 const { recordPid, settleAll, startFifoWriter } = require('./helpers/store-fifo-swap.cjs');
 
 const ROOT = path.join(__dirname, '..');
@@ -36,8 +38,9 @@ function cli(args, { env = {}, input = '' } = {}) {
   });
 }
 
+// Its real path, since a refusal names the file SQLite opens and the temp folder can sit behind a link (/var on macOS).
 function folder(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'store-open-fifo-'));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'store-open-fifo-')));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
@@ -199,6 +202,129 @@ test('status follows a chain of links, a relative link into another folder and a
     assert.equal(result.stderr, `discord-surface: ${refusal(named)}\n`, label);
     assert.deepEqual(after, before, `${label}: the refused open changed a folder`);
   }));
+});
+
+const dirAt = (...parts) => { const dir = path.join(...parts); fs.mkdirSync(dir, { recursive: true }); return dir; };
+const linkAt = (at, target) => { fs.symlinkSync(target, at); return at; };
+function chainAt(dir, length, last) {
+  for (let i = 1; i < length; i += 1) linkAt(path.join(dir, `l${i}`), `l${i + 1}`);
+  linkAt(path.join(dir, `l${length}`), last);
+  return linkAt(path.join(dir, 'surface.sqlite'), 'l1');
+}
+
+// Each shape builds a store in r and returns its path as SQLite is given it. A new way of writing the path is a new row.
+const OPENED_SHAPES = {
+  'a plain file': r => path.join(dirAt(r, 's'), 'surface.sqlite'),
+  'a link in the same folder': r => linkAt(path.join(dirAt(r, 's'), 'surface.sqlite'), 'real.sqlite'),
+  'a chain of three links': r => chainAt(dirAt(r, 's'), 2, 'real.sqlite'),
+  'a relative target into another folder': r => { dirAt(r, 'o'); return linkAt(path.join(dirAt(r, 's'), 'surface.sqlite'), '../o/real.sqlite'); },
+  'a target with .. after a folder link': r => {
+    dirAt(r, 'actual', 'nested');
+    linkAt(path.join(dirAt(r, 's'), 'redirect'), '../actual/nested');
+    return linkAt(path.join(r, 's', 'surface.sqlite'), 'redirect/../real.sqlite');
+  },
+  'a target with .. after a link to a folder in another tree': r => {
+    linkAt(path.join(dirAt(r, 'D'), 'd'), dirAt(r, 'X', 'deep', 'inner'));
+    return linkAt(path.join(r, 'D', 'surface.sqlite'), 'd/../real.sqlite');
+  },
+  'a target with . parts and doubled slashes': r => { dirAt(r, 's', 'sub'); return linkAt(path.join(r, 's', 'surface.sqlite'), './sub//./real.sqlite'); },
+  'a target with a trailing slash': r => { dirAt(r, 's', 'sub'); return linkAt(path.join(r, 's', 'surface.sqlite'), 'sub/real.sqlite/'); },
+  'an absolute target': r => linkAt(path.join(dirAt(r, 's'), 'surface.sqlite'), path.join(dirAt(r, 'o'), 'real.sqlite')),
+  'a store path whose middle folder is a link': r => { dirAt(r, 'realdir'); return `${linkAt(path.join(r, 'm'), 'realdir')}/surface.sqlite`; },
+  'a store path with .. after a folder link': r => { dirAt(r, 'a', 'b'); return `${linkAt(path.join(r, 'm'), 'a/b')}/../surface.sqlite`; },
+  'a middle folder link whose target has .. after a folder link': r => {
+    linkAt(path.join(r, 'redirect'), path.relative(r, dirAt(r, 'actual', 'nested')));
+    return `${linkAt(path.join(r, 'm'), 'redirect/..')}/surface.sqlite`;
+  },
+  'a link that leads nowhere': r => linkAt(path.join(dirAt(r, 's'), 'surface.sqlite'), 'missing.sqlite'),
+  'a chain whose last link leads nowhere': r => chainAt(dirAt(r, 's'), 1, 'missing.sqlite'),
+  'a link that leads nowhere through .. after a folder link': r => {
+    dirAt(r, 'actual', 'nested');
+    linkAt(path.join(dirAt(r, 's'), 'redirect'), '../actual/nested');
+    return linkAt(path.join(r, 's', 'surface.sqlite'), 'redirect/../missing.sqlite');
+  },
+  'a chain of 45 links, more than the kernel follows in one lookup': r => chainAt(dirAt(r, 's'), 44, 'real.sqlite')
+};
+const UNOPENED_SHAPES = {
+  'a link whose target folder does not exist': r => linkAt(path.join(dirAt(r, 's'), 'surface.sqlite'), 'nofolder/real.sqlite'),
+  'a loop of two links': r => chainAt(dirAt(r, 's'), 1, 'surface.sqlite'),
+  'a link into a folder without search permission': r => {
+    const closed = dirAt(r, 'closed');
+    fs.writeFileSync(path.join(closed, 'real.sqlite'), '');
+    fs.chmodSync(closed, 0o600);
+    return linkAt(path.join(dirAt(r, 's'), 'surface.sqlite'), '../closed/real.sqlite');
+  }
+};
+
+// Every name under dir, links not followed, so SQLite's journal is found where it is and every link is a name on the way.
+function namesUnder(dir, found = []) {
+  let names;
+  try { names = fs.readdirSync(dir); } catch { return found; }
+  for (const name of names) {
+    const file = path.join(dir, name);
+    let stat;
+    try { stat = fs.lstatSync(file); } catch { continue; }
+    found.push({ file, link: stat.isSymbolicLink() });
+    if (stat.isDirectory()) namesUnder(file, found);
+  }
+  return found;
+}
+
+// A -journal beside each link, beside each link's target read as text, and beside the store path read as text, except
+// where one of them is the journal SQLite uses.
+function unrelatedJournals(r, db, journal) {
+  const links = namesUnder(r).filter(entry => entry.link).map(entry => entry.file);
+  const names = [path.resolve(db), ...links, ...links.map(link => path.resolve(path.dirname(link), fs.readlinkSync(link)))];
+  const landsAt = file => path.join(fs.realpathSync.native(path.dirname(file)), path.basename(file));
+  return [...new Set(names.map(name => `${name}-journal`))].filter(file => {
+    if (!file.startsWith(`${r}${path.sep}`)) return false;
+    try { fs.accessSync(path.dirname(file), fs.constants.W_OK | fs.constants.X_OK); } catch { return false; }
+    return landsAt(file) !== journal;
+  });
+}
+
+test('the check names the journal and write-ahead log SQLite uses for every way of writing the store path, measured by a write through it', async t => {
+  for (const [label, make] of Object.entries(OPENED_SHAPES)) await t.test(label, () => {
+    const r = folder(t);
+    const db = make(r);
+    const sqlite = new DatabaseSync(db);
+    let journals;
+    try {
+      sqlite.exec('CREATE TABLE IF NOT EXISTS shape (x); BEGIN; INSERT INTO shape VALUES (1);');
+      journals = namesUnder(r).map(entry => entry.file).filter(file => file.endsWith('-journal'));
+      sqlite.exec('COMMIT');
+    } finally { sqlite.close(); }
+    assert.equal(journals.length, 1, `${label}: SQLite wrote ${journals.join(', ') || 'no journal'}`);
+    const [journal] = journals;
+    const store = journal.slice(0, -'-journal'.length);
+    const unrelated = unrelatedJournals(r, db, journal);
+    // A store at each name the path gives when read as text, for a check that resolves it that way to stop at.
+    for (const file of unrelated) {
+      try { fs.writeFileSync(file.slice(0, -'-journal'.length), '', { flag: 'wx' }); } catch {}
+      placeFifo(file, '600');
+    }
+    for (const when of ['with the store', 'before the store exists']) {
+      if (when === 'before the store exists') fs.rmSync(store);
+      assert.doesNotThrow(() => refuseNonRegularStoreFiles(db), `${label} ${when}: refused for one of ${unrelated.join(', ')}`);
+      for (const file of [journal, `${store}-wal`]) {
+        placeFifo(file, '600');
+        assert.throws(() => refuseNonRegularStoreFiles(db), { message: refusal(file) }, `${label} ${when}`);
+        fs.rmSync(file);
+      }
+    }
+  });
+  for (const [label, make] of Object.entries(UNOPENED_SHAPES)) await t.test(label, () => {
+    const r = folder(t);
+    try {
+      const db = make(r);
+      assert.throws(() => new DatabaseSync(db).close(), /unable to open database file/, label);
+      const unrelated = unrelatedJournals(r, db, null);
+      for (const file of unrelated) placeFifo(file, '600');
+      assert.doesNotThrow(() => refuseNonRegularStoreFiles(db), `${label}: refused for one of ${unrelated.join(', ')}`);
+    } finally {
+      if (fs.existsSync(path.join(r, 'closed'))) fs.chmodSync(path.join(r, 'closed'), 0o700);
+    }
+  });
 });
 
 test('the Gateway refuses its store at start and at every restart without a step toward Discord, and starts once it is repaired', async t => {

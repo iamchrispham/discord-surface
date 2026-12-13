@@ -10,7 +10,7 @@ const { withinStoreReadDeadline } = require('./store-read-deadline');
 const STORE_FILE_SUFFIXES = Object.freeze(['', '-journal', '-wal']);
 // The first read runs before SurfaceState sets its busy_timeout, so it waits on another writer's lock as long.
 const BUSY_TIMEOUT_MS = 5000;
-// SQLite follows a chain of at most this many links to the store's real name, and fails the open past it.
+// SQLite follows at most this many links to the store's real name, and the kernel's realpath stops at a few dozen.
 const MAX_STORE_LINKS = 201;
 
 function fileKind(stat) {
@@ -21,21 +21,26 @@ function fileKind(stat) {
   return 'something else';
 }
 
-// SQLite names -journal and -wal after the file the store path's links lead to, whether or not that file exists yet.
+// The name SQLite opens and puts -journal and -wal beside. The kernel resolves each `..` after the link before it, which
+// text never can; a last name that does not exist yet keeps its name, and links that never end give none.
 function storeRealPath(dbPath) {
   let file = dbPath;
   for (let links = 0; links < MAX_STORE_LINKS; links += 1) {
+    try { return fs.realpathSync.native(file); } catch {}
     try {
       const target = fs.readlinkSync(file);
-      file = path.resolve(fs.realpathSync(path.dirname(file)), target);
-    } catch { return file; }
+      file = path.isAbsolute(target) ? target : `${fs.realpathSync.native(path.dirname(file))}/${target}`;
+    } catch {
+      try { return path.join(fs.realpathSync.native(path.dirname(file)), path.basename(file)); } catch { return file; }
+    }
   }
-  return file;
+  return null;
 }
 
 // stat follows links, so a -journal or -wal that links to a FIFO is refused too; a path stat cannot read is left to SQLite.
 function refuseNonRegularStoreFiles(dbPath) {
   const store = storeRealPath(dbPath);
+  if (store === null) return;
   for (const suffix of STORE_FILE_SUFFIXES) {
     const file = `${store}${suffix}`;
     let stat;
