@@ -102,6 +102,10 @@ qualifies again later, a manual recovery reads the messages still in Discord his
 same cursor. An unreadable refusal record is discarded along with copies that no active
 recovery owns. An archived thread can still be read.
 
+A failed return preserves the refusal schedule and any copies that still need to be delivered.
+The Gateway logs an unreadable kept copy by thread and storage key, skips it, and clears it
+with the copies processed in that return.
+
 The first try is after one minute. Later waits are two, four, eight, 16 and 32 minutes, then
 60 minutes indefinitely. The thread that has been due longest goes first. If due times tie,
 a thread that has never been tried goes first. A qualifying live message can bring its thread's
@@ -132,7 +136,8 @@ A try refused at the thread lookup makes one request. A fresh lock answer ends t
 that lookup, and a live message already known to be in a locked thread starts no request. With
 access to the thread, the Gateway checks the parent, server roles and bot membership before
 reading history. A successful one-page return makes five requests. A longer return can use all
-ten history pages in the usual recovery bound. If the read cannot establish complete coverage,
+ten history pages in the usual recovery bound. Delivery after the return uses the permissions
+just checked. If the read cannot establish complete coverage,
 the thread shows a gap and follows the existing gap recovery procedure.
 
 A thread that predates the discovery marker needs a held-message record or an eligible live message
