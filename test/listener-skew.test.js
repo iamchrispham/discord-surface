@@ -21,11 +21,13 @@ const { THREAD_STATES } = require('../src/state/thread-enrollment');
 const { KINDS, encodeAgentMessage } = require('../src/agent-message');
 const { runWatcherNoticePost } = require('../src/direct-post');
 const { attachmentMetadata } = require('./surface-fixtures');
+const { listenerWakeFixture } = require('./helpers/claude-reoffer-fixture.cjs');
 const { readListenerCapabilities } = require('../dist/claude/listener-capabilities');
 const { CLAUDE_ALREADY_HANDED_TO_HEADER } = require('../dist/native/contracts');
 
 // The listener a live session ran on December 9, 2026, when a thread button answer blocked its channel.
 const OLDEST_LISTENER = 'a8c4e504';
+const LISTENER_WITHOUT_INSTANCE = 'f39ddb8c';
 const THREAD_DECISION_ANSWER = 'thread-decision-answer-v1';
 const ROOT = path.resolve(__dirname, '..');
 const NATIVE_ID = '9caa5d21-2169-429d-918b-5f08651b5dbd';
@@ -37,7 +39,11 @@ const THREAD = '102';
 const AGENT_TOKEN = 'listener-skew-credential';
 const RESTART_REFUSAL = /point the session's channel configuration at the current release, then relaunch the session to use buttons in a thread/;
 
-let oldBuild = null;
+const listenerBuilds = new Map();
+const buildRoots = [];
+test.after(() => {
+  for (const root of buildRoots) fs.rmSync(root, { recursive: true, force: true });
+});
 
 function run(command, args, options) {
   const result = spawnSync(command, args, { timeout: 120_000, maxBuffer: 512 * 1024 * 1024, ...options });
@@ -46,24 +52,21 @@ function run(command, args, options) {
 }
 
 // The listener is built from git history, the way a session's install was built from its release.
-function oldListener() {
-  if (oldBuild) return oldBuild;
+function historicalListener(release) {
+  if (listenerBuilds.has(release)) return listenerBuilds.get(release);
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'listener-skew-build-'));
-  const archive = run('git', ['archive', '--format=tar', OLDEST_LISTENER, 'src', 'tsconfig.json', 'package.json'], { cwd: ROOT });
+  buildRoots.push(root);
+  const archive = run('git', ['archive', '--format=tar', release, 'src', 'tsconfig.json', 'package.json'], { cwd: ROOT });
   run('tar', ['-x', '-C', root], { input: archive.stdout });
   fs.symlinkSync(path.join(ROOT, 'node_modules'), path.join(root, 'node_modules'));
   run(process.execPath, [require.resolve('typescript/bin/tsc'), '-p', path.join(root, 'tsconfig.json')]);
-  oldBuild = {
-    root,
+  const build = {
     SurfaceState: require(path.join(root, 'src/state')).SurfaceState,
     ClaudeChannel: require(path.join(root, 'dist/claude-channel')).ClaudeChannel
   };
-  return oldBuild;
+  listenerBuilds.set(release, build);
+  return build;
 }
-
-test.after(() => {
-  if (oldBuild) fs.rmSync(oldBuild.root, { recursive: true, force: true });
-});
 
 function writeTranscript(dir, workspace) {
   const file = path.join(dir, 'session.jsonl');
@@ -91,7 +94,7 @@ async function fixture(t, { listener }) {
   state.setBindingReadiness(CHANNEL, READINESS.READY);
   state.enrollThread({ threadId: THREAD, parentChannelId: CHANNEL, guildId: GUILD, adoptionCutoff: '100' }, state.getBinding(CHANNEL));
   state.markThreadBoundary(THREAD, THREAD_STATES.READY);
-  const build = listener === 'old' ? oldListener() : { SurfaceState, ClaudeChannel };
+  const build = listener === 'old' ? historicalListener(OLDEST_LISTENER) : { SurfaceState, ClaudeChannel };
   const listenerState = new build.SurfaceState(db);
   const notifications = [];
   const channel = new build.ClaudeChannel({ state: listenerState, nativeId: NATIVE_ID, socketPath, mcp: { notification: async event => notifications.push(event) } });
@@ -294,7 +297,7 @@ test('V2 a thread presentation whose listener does not answer is refused before 
 });
 
 test('V3 the readiness reply names what the listener takes, and a listener that names nothing reads as the oldest kind', { timeout: 120_000 }, async t => {
-  for (const [listener, expected] of [['current', [THREAD_DECISION_ANSWER]], ['old', []]]) {
+  for (const [listener, expected] of [['current', [THREAD_DECISION_ANSWER, 'addressed-offer-v1']], ['old', []]]) {
     const f = await fixture(t, { listener });
     const proof = await probeClaudeChannel(f.socketPath, { nativeId: NATIVE_ID, generation: 1, workspace: f.workspace, endpoint: f.socketPath });
     assert.deepEqual(proof.capabilities, expected, listener);
@@ -397,4 +400,60 @@ test('the oldest listener accepts a re-offer carrying the same-wake recipient he
   assert.equal(result.status, 'submitted');
   assert.equal(result.duplicateSuppressed, undefined);
   assert.deepEqual(f.notifications.map(event => event.params.meta.messageId), ['401']);
+});
+
+test('a replacement without instance identity accepts an offer after a capable check', { timeout: 120_000 }, async t => {
+  const { ClaudeChannel: LegacyListener } = historicalListener(LISTENER_WITHOUT_INSTANCE);
+  const namespace = fs.mkdtempSync(path.join(os.tmpdir(), 'listener-skew-locks-'));
+  const home = path.join(namespace, 'home');
+  const shared = path.join(namespace, 'shared');
+  fs.mkdirSync(home, { mode: 0o700 });
+  fs.mkdirSync(shared);
+  fs.chmodSync(shared, 0o1777);
+  t.after(() => fs.rmSync(namespace, { recursive: true, force: true }));
+  const userInfo = os.userInfo;
+  const realpathSync = fs.realpathSync;
+  t.mock.method(os, 'userInfo', (...args) => ({ ...userInfo(...args), homedir: home }));
+  t.mock.method(fs, 'realpathSync', (file, ...args) => realpathSync(file === '/tmp' ? shared : file, ...args));
+
+  for (const loseReply of [false, true]) {
+    await t.test(loseReply ? 'the HTTP 202 reply is lost' : 'the HTTP 202 reply arrives', async subtest => {
+      const offers = [];
+      const replies = [];
+      const received = [];
+      let probes = 0;
+      const f = listenerWakeFixture(subtest, {
+        async probe(...args) {
+          probes += 1;
+          return probeClaudeChannel(...args);
+        },
+        async post(endpoint, event, options) {
+          offers.push(options.offerTarget);
+          await f.replaceListener(async notification => received.push(notification.params.meta.messageId), LegacyListener);
+          const reply = await postUnixJson(endpoint, event, options);
+          replies.push([reply.statusCode, reply.listenerInstanceId, reply.offerAddressRefused]);
+          if (loseReply) throw Object.assign(new Error('response lost'), { wrote: true });
+          return reply;
+        }
+      });
+      const selected = [];
+      await f.replaceListener(async notification => selected.push(notification.params.meta.messageId));
+      const identity = await f.listenerIdentity();
+      assert.ok(identity.capabilities.includes('addressed-offer-v1'));
+      f.enqueue('102');
+      assert.equal(f.state.claimDispatch('102').claimed, true);
+      f.state.markSubmitted('102');
+
+      await f.trigger();
+      assert.equal(probes, 1);
+      assert.deepEqual(replies, [[202, undefined, undefined]]);
+      assert.equal((await f.listenerIdentity()).listenerInstanceId, undefined);
+      assert.deepEqual(f.reofferOutcomes().map(row => row.outcome), [loseReply ? 'uncertain' : 'submitted']);
+      await f.trigger();
+      await f.restartScan();
+      assert.deepEqual(offers, [identity.listenerInstanceId]);
+      assert.deepEqual(selected, []);
+      assert.deepEqual(received, ['102']);
+    });
+  }
 });
