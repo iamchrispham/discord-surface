@@ -100,6 +100,10 @@ recovers the history of each new enrollment within the existing limits. A single
 added one listing, one parent read, two thread lookups, and one history read in the comparison
 fixture.
 
+An enrolled thread with a saved access refusal keeps its retry schedule and shares the return
+budget after a reconnect. The listing leaves that record and its kept copies alone, so a
+successful return delivers the copies once in Discord message order.
+
 Each server has at most one reconnect listing in flight. New sessions that arrive during a
 scan coalesce into one repeat after it. A binding scan can share a listing still in flight.
 After a listing finishes or fails, a later scan makes a fresh request. Failed reconnect listings
@@ -113,13 +117,60 @@ to the store. The next startup recovers from saved state and Discord history.
 
 After discovery enrolls a thread, HTTP 500, 503, or 429, a timeout, a connection reset, or an
 expired read deadline leaves its first lookup or history read pending. The thread retries on
-its own backoff, which starts at one second and doubles up to one minute. HTTP 403, Discord
-codes 50001 and 50013, or a failed thread qualification leave the thread unavailable. The
-`status` command reports the reason. Messages that arrive while the thread is unavailable are
-held in Discord history. After access returns, the operator runs
-`recover --intake-channel-id <thread-id>` to read from the existing cursor. Automatic recovery
-after access returns is tracked in [#693](https://github.com/iamchrispham/discord-surface/issues/693).
-Discord's Unknown Channel response retires the thread.
+its own backoff, which starts at one second and doubles up to one minute. HTTP 403 with
+Discord code 50001 or 50013, a failed permission check or a lock leaves an enrolled thread
+unavailable and schedules an automatic retry. Messages remain in Discord history. The Gateway
+reads them in order from the existing cursor after access returns. It also saves a qualifying
+live message while the thread is refused and includes it once in that order, even if Discord
+omits it from history. The kept copy uses the text the Gateway first saw. An edit during the
+refusal does not replace that text, and a deletion does not withdraw the copy. The number of
+kept messages has no limit.
+
+A return clears the copies it processes, including messages that no longer qualify. An
+interrupted return or a history gap keeps the remaining copies for recovery. Discord reporting
+the thread deleted, an unbind, or a binding change discards the copies. A mismatched parent,
+server or channel type also discards them and logs how many were removed. If the thread
+qualifies again later, a manual recovery reads the messages still in Discord history from the
+same cursor. An unreadable refusal record is discarded along with copies that no active
+recovery owns. An archived thread can still be read.
+
+A failed return preserves the refusal schedule and any copies that still need to be delivered.
+The Gateway logs an unreadable kept copy by thread and storage key, skips it, and clears it
+with the copies processed in that return.
+
+The first try is after one minute. Later waits are two, four, eight, 16 and 32 minutes, then
+60 minutes indefinitely. The thread that has been due longest goes first. If due times tie,
+a thread that has never been tried goes first. A qualifying live message can bring its thread's
+next try forward while preserving the place of threads that have been due longer. At ten turns
+per minute, a due thread among N refused threads gets a turn within N divided by ten minutes,
+rounded up. Time spent offline, waiting for a Discord response, or honoring a 429 can extend the wait.
+
+One thread gets at most one try at a time across Gateways sharing a store, including during the
+history read. The Gateway reserves capacity before sending and resumes the schedule on startup.
+It counts every HTTP refusal and every 429 toward the limit of ten in any rolling minute. A
+successful try releases its reservation. A 429 preserves the refusal reason and try count.
+The saved retry time survives restart. A global 429 pauses all automatic thread returns.
+If Discord supplies no retry time, the Gateway waits one minute. An attempt interrupted before
+its outcome is known keeps its reservation until the request deadline and rolling window have passed.
+
+| Threads continuously refused at lookup | Requests and refusals in 10 minutes | Requests and refusals in 24 hours |
+| ---: | ---: | ---: |
+| 1 | 3 | 28 |
+| 50 | 100 | 1,400 |
+| 500 | 100 | 12,500 |
+
+These simulated counts start at the first refusal and count only the scheduled thread requests
+that follow it. In the same simulation, starting the Gateway 20 times during the first ten
+minutes produced the same retry counts. The rolling ceiling is 100 in ten minutes and 14,400
+in 24 hours. Other Gateway traffic uses its own paths.
+
+A try refused at the thread lookup makes one request. A fresh lock answer ends the try after
+that lookup, and a live message already known to be in a locked thread starts no request. With
+access to the thread, the Gateway checks the parent, server roles and bot membership before
+reading history. A successful one-page return makes five requests. A longer return can use all
+ten history pages in the usual recovery bound. Delivery after the return uses the permissions
+just checked. If the read cannot establish complete coverage,
+the thread shows a gap and follows the existing gap recovery procedure.
 
 A thread that predates the discovery marker needs a held-message record or an eligible live message
 to enroll. If the Gateway misses the event on a connection that never drops, or the event is
@@ -167,11 +218,13 @@ The first history read establishes the adoption boundary. Existing backlog is ex
 messages already accepted during recovery retain custody. Restart recovery backfills newer
 messages from that thread's own cursor. An unlocked archived thread can be read without
 unarchiving it. A normal authorized reply can reactivate it through Discord's send operation.
-Locked or inaccessible threads remain unavailable, with no reply fallback to the parent
-channel. Their failure does not demote a healthy parent binding. After fixing access, explicitly
-retry recovery with `recover --state-dir <directory> --intake-channel-id <thread-id>`. This
-retains the existing cursor and custody, marks the thread pending and requests a Gateway wake.
-It does not declare delivery successful or reset the adoption boundary.
+Locked or inaccessible threads stay unavailable until recovery can read them. The parent
+binding can keep serving its own messages. `status` lists each automatically retried thread's
+reason, first refusal time, attempts, next scheduled try and `recover --intake-channel-id`
+command. To force recovery now, run `recover --state-dir <directory> --intake-channel-id
+<thread-id>`. Threads already unavailable before this change, and threads unavailable for
+other reasons, still need the command once. The command keeps the existing cursor and custody,
+marks the thread pending and requests a Gateway wake. Discord receives no status notice.
 
 Enroll an existing public thread explicitly. Private threads, forum posts, direct posts, and
 slash interactions are outside this path. Ordinary text instructions in enrolled threads use the
