@@ -1117,11 +1117,13 @@ to move messages waiting after a `not_submitted` resolution. A planned follow-up
 release the hold without settling the uncertain message. A late reply after release will
 reference its source message.
 
-Each waiting session shares a single recheck timer. Stopping the Gateway clears it. An unbind,
-rebind, or generation change that retires the session in the Gateway's process also prevents an
-in-flight read from scheduling another check. When another process unbinds or rebinds the session,
-the Gateway clears the retired timer on its next reconciliation or timer tick. That tick checks
-the binding, reads no message, and schedules no further check for the retired session.
+Each waiting session shares a single recheck timer. Stopping the Gateway clears it. After an unbind,
+rebind, or generation change retires the session, the first successful binding read clears its timer.
+The Gateway checks when it commits the change itself, or during reconciliation or a timer tick
+after another process makes the change. A tick that finds the retired binding reads no message
+and schedules no further check. If the binding read fails, the Gateway keeps the timer and retries
+at intervals of one to 60 seconds until a binding read succeeds or the Gateway stops. Those ticks
+read only the binding.
 
 `status` lists the visible blockers for each session under `heldSessions`, including the
 first blocker on each unready thread. Each entry gives the message and route, reason, waiting

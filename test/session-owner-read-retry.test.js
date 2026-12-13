@@ -308,6 +308,46 @@ for (const change of ['unbind', 'rebind']) {
   });
 }
 
+test('a retired session keeps one retry until its binding can be read', { timeout: 5000 }, async t => {
+  const h = outage(t);
+  const { f } = h;
+  await h.send(101);
+  assert.equal(h.pending().length, 1);
+  const state = new SurfaceState(f.state.dbPath);
+  try {
+    const binding = state.getBinding(f.parent.id);
+    settleOldCustody(state, binding);
+    rebind(f, state, binding);
+  } finally { state.close(); }
+
+  const getBinding = f.state.getBinding.bind(f.state);
+  let bindingFailures = 2;
+  const bindingReads = t.mock.method(f.state, 'getBinding', id => {
+    assert.equal(id, f.parent.id);
+    if (bindingFailures > 0) {
+      bindingFailures--;
+      throw new Error('binding read failed');
+    }
+    return getBinding(id);
+  });
+  const messageReads = t.mock.method(f.state, 'getMessage');
+
+  await h.move(1000);
+  assert.deepEqual(h.callbacks, [1000]);
+  assert.equal(bindingReads.mock.callCount(), 2);
+  assert.equal(h.pending().length, 1, 'one timer after the binding lookup fails');
+  assert.equal(messageReads.mock.callCount(), 0, 'no message lookup on the failed tick');
+
+  await h.move(2000);
+  assert.deepEqual(h.callbacks, [1000, 3000]);
+  assert.equal(bindingReads.mock.callCount(), 3);
+  assert.equal(h.pending().length, 0, 'the first successful binding read clears the timer');
+  assert.equal(messageReads.mock.callCount(), 0);
+  assert.deepEqual(h.reads, [['101', 0]], 'no predecessor lookup on either tick');
+  assert.deepEqual(f.dispatched, []);
+  assert.deepEqual(f.sends, []);
+});
+
 test('reconciliation after a separate connection rebind retires the pending owner retry', { timeout: 5000 }, async t => {
   const h = outage(t);
   const { f } = h;
