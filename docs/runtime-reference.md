@@ -100,6 +100,10 @@ recovers the history of each new enrollment within the existing limits. A single
 added one listing, one parent read, two thread lookups, and one history read in the comparison
 fixture.
 
+An enrolled thread with a saved access refusal keeps its retry schedule and shares the return
+budget after a reconnect. The listing leaves that record and its kept copies alone, so a
+successful return delivers the copies once in Discord message order.
+
 Each server has at most one reconnect listing in flight. New sessions that arrive during a
 scan coalesce into one repeat after it. A binding scan can share a listing still in flight.
 After a listing finishes or fails, a later scan makes a fresh request. Failed reconnect listings
