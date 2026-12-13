@@ -28,7 +28,6 @@ function createGatewayLifecycleHandlers({
       throw new Error('A stopped Discord Gateway cannot be started again. Create a new Gateway.');
     }
     if (this.startPromise) return this.startPromise;
-    if (this.started) return;
     const epoch = ++this.lifecycleEpoch;
     this.ready = false;
     this.starting = true;
@@ -58,12 +57,8 @@ function createGatewayLifecycleHandlers({
         if (marker && !handoff?.deferred) boundParents.push({ binding, marker });
       }
       await scanStartupThreads(this, boundParents, epoch, waitForRecoveryOperation);
-      const recoveryConnection = this.connectionEpoch;
-      const connectedBeforeRecovery = this.startupReadyConnection === recoveryConnection;
-      let recovery = { ready: false, state: 'stopped' };
-      if (connectedBeforeRecovery) recovery = await this.recoverTransport('startup', epoch);
+      const recovery = await this.recoverTransport('startup', epoch);
       if (!this.isCurrentLifecycle(epoch)) throw recoveryError(CODEX_VALIDATION_KINDS.STOPPED, 'Discord startup was stopped during recovery');
-      const reconnect = !connectedBeforeRecovery || recoveryConnection !== this.connectionEpoch;
       const unresolvedBindings = this.state.listBindings().filter(binding => binding.active && binding.readiness !== READINESS.READY);
       const unresolvedThreadEnrollments = this.state.listThreadEnrollments().filter(enrollment =>
         enrollment.active && enrollment.state !== THREAD_STATES.READY
@@ -91,15 +86,13 @@ function createGatewayLifecycleHandlers({
         }) &&
         unresolvedThreadEnrollments.every(enrollment =>
           [THREAD_STATES.PENDING, THREAD_STATES.GAP, THREAD_STATES.UNAVAILABLE].includes(enrollment.state));
-      if (!aggregateRecoveryReady && !hasEndpointUnavailableBinding && !hasPersistedRecoveryHolds &&
-          !(reconnect && recovery.state === 'stopped')) {
+      if (!aggregateRecoveryReady && !hasEndpointUnavailableBinding && !hasPersistedRecoveryHolds) {
         throw new Error(`Discord intake recovery is ${aggregateRecoveryState}`);
       }
-      if (reconnect) this.ready = false;
-      else if (hasEndpointUnavailableBinding) this.ready = true;
+      if (hasEndpointUnavailableBinding) this.ready = true;
       this.started = true;
-      this.setTransportReady(!reconnect);
-      if (recovery.error && !reconnect) this.handOffFailedRecovery('startup', epoch);
+      this.setTransportReady(this.startupReadyConnection === this.connectionEpoch);
+      if (recovery.error) this.handOffFailedRecovery('startup', epoch);
       this.flushLegacyParentReconciliation();
       this.resolveInteractionRecovery(this.transportReady);
       this.schedulePendingHandoffRecoveryPoll();
@@ -121,9 +114,6 @@ function createGatewayLifecycleHandlers({
         },
         logger: this.logger
       });
-      if (reconnect && this.startupReadyConnection === this.connectionEpoch) {
-        this.beginReconnectRecovery('startup reconnect');
-      }
     })();
     this.startPromise = startPromise;
     try { return await startPromise; }

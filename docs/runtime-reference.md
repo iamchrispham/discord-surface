@@ -419,11 +419,6 @@ PID file exists, `stale` means the recorded process is gone, and `unknown` means
 owner identity cannot be verified. A `running` process reports `connection: unverified-live`. It
 does not claim a Discord connection.
 
-If the Discord connection drops during startup recovery, the Gateway process stays running and
-waits for Discord to reconnect. While it waits, affected active bindings in `status` show
-`recovering`. Once Discord reconnects, recovery runs again and updates each binding's readiness.
-In code, create a new Gateway object after stopping one. A stopped object cannot be started again.
-
 `status` prints the current state in full: `config`, `gateway`, `readiness`, `bindings` and
 `held`. Message and receipt history is a window, so the output does not grow with the store.
 `messages` holds every message in an unresolved state (`accepted`, `dispatching`, `uncertain`,

@@ -121,7 +121,7 @@ function submittedOrder(state) {
   return state.listReceiptsOfKind('submitted').map(row => row.discord_id);
 }
 
-function harness(t, { run = null, realCodex = false, claudeOutcome = null, rootOutsideSessions = false, alreadyStarted = true } = {}) {
+function harness(t, { run = null, realCodex = false, claudeOutcome = null, rootOutsideSessions = false } = {}) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: START });
   const { dir, db, state } = fixture();
   const home = path.join(dir, '.codex');
@@ -170,9 +170,9 @@ function harness(t, { run = null, realCodex = false, claudeOutcome = null, rootO
         ...(claudeOutcome ? { claude: { dispatch: async () => { calls.push('claude'); return claudeOutcome(); }, observe: async () => ({ text: 'answer' }) } } : {})
       }
     });
-    gateway.ready = alreadyStarted;
-    gateway.started = alreadyStarted;
-    gateway.transportReady = alreadyStarted;
+    gateway.ready = true;
+    gateway.started = true;
+    gateway.transportReady = true;
     gateways.push(gateway);
     return gateway;
   };
@@ -222,7 +222,7 @@ async function standsDown(t, h) {
 for (const phase of ['running', 'starting', 'stopping']) {
   test(`one-off retry reply while the Gateway is ${phase}`, async t => {
     const first = Promise.withResolvers();
-    const h = harness(t, { alreadyStarted: false, run: async attempt => attempt === 1 ? first.promise : submitted() });
+    const h = harness(t, { run: async attempt => attempt === 1 ? first.promise : submitted() });
     const { gateway, state } = h;
     const source = h.live('200');
     const posts = restNotices(t);
