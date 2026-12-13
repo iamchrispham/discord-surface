@@ -476,14 +476,19 @@ class DiscordGateway {
         this.logRetiredEnrollmentMessage(message.channelId, message.id);
         return;
       }
+      let canWakeRefusal = true;
       if (route?.enrollment && !(route.enrollment.state === THREAD_STATES.PENDING && this.refusedThreadRecovery.returning(route.deliveryChannelId))) {
         try { assertPublicThread(message.channel, binding, route.deliveryChannelId, this.client.user); }
         catch (error) {
+          const reason = threadRefusalReason(error);
           if (route.enrollment.state !== THREAD_STATES.UNAVAILABLE) {
             this.markThreadBoundary(route.deliveryChannelId, THREAD_STATES.UNAVAILABLE, classifyRecoveryFailure(error).detail,
-              null, null, binding, undefined, undefined, route.enrollment, threadRefusalReason(error));
+              null, null, binding, undefined, undefined, route.enrollment, reason);
           }
-          return;
+          if (!reason) return;
+          route = this.state.getMessageRoute(route.deliveryChannelId);
+          if (route?.enrollment?.state !== THREAD_STATES.UNAVAILABLE) return;
+          canWakeRefusal = false;
         }
       }
       if (handoffRecovery?.deferred) this.scheduleDeferredHandoffRecovery(authorityId);
@@ -499,7 +504,7 @@ class DiscordGateway {
       const work = (readyLive
         ? this.consumer.handleMessage(message, controller.signal, binding, () => this.noteLiveIntake(message))
         : this.consumer.intakeMessage(message, bindingReady, null, binding, true, controller.signal).then(intake => {
-          if (intake?.reason === THREAD_INTAKE_REASONS.UNAVAILABLE && route?.enrollment &&
+          if (canWakeRefusal && intake?.reason === THREAD_INTAKE_REASONS.UNAVAILABLE && route?.enrollment &&
               isAfterAutoEnrollmentCutoff(message.id, route.handoffCutoffId || '0')) this.refusedThreadRecovery.nudge(route.deliveryChannelId);
           if (heldReady && !intake?.stale) this.noteLiveIntake(message);
           return intake;

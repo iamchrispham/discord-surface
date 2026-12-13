@@ -119,7 +119,7 @@ function createRefusedThreadRecovery(gateway, wait) {
       clearTimeout(timer);
       parentSignal.removeEventListener('abort', stop);
       try {
-        if (!signal.aborted && !outcomeUnknown) finishThreadRefusal(state, claim.id, tick(), invalid, rateLimit);
+        if (invalid || (!signal.aborted && !outcomeUnknown)) finishThreadRefusal(state, claim.id, tick(), invalid, rateLimit);
       } finally { controller.abort(); }
     }
     if (recovered && online() && !parentSignal.aborted) {

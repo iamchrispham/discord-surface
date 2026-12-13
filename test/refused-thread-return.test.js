@@ -277,6 +277,44 @@ test('a failed permission check retries, and locked events trigger no Discord re
   assert.deepEqual(ids(f), ['101']);
 });
 
+for (const cachedRefusal of ['lock', 'permissions']) {
+  test(`live custody survives cached ${cachedRefusal} after restart`, async t => {
+    const f = await begin(t, { kind: 'channel', id: THREAD, error: refusal(50001) });
+    const child = f.channels.get(THREAD);
+    if (cachedRefusal === 'lock') child.locked = true;
+    else child.permissionsFor = () => ({ has: () => false });
+    const requests = f.calls.length;
+    post(f, '101');
+    post(f, '103');
+    f.gateway.boundMessage(f.message('102', THREAD));
+    await advance(t, f);
+    assert.equal(f.calls.length, requests);
+    await f.reopen();
+    await f.gateway.start(f.secret);
+    child.locked = false;
+    child.permissionsFor = () => ({ has: () => true });
+    f.fail(null);
+    await advance(t, f, MINUTE);
+    assert.equal(f.cursor(THREAD), '103');
+    assert.deepEqual(ids(f), ['101', '102', '103']);
+  });
+}
+
+test('an observed 429 preserves the cooldown when the transport disconnects', async t => {
+  const f = await begin(t, { kind: 'channel', id: THREAD, error: refusal(50001) });
+  const error = Object.assign(new Error('Discord rate limit at disconnect'), { recoveryKind: 'transport', retryAfterMs: 7 * MINUTE });
+  Object.defineProperty(error, 'status', { get() {
+    f.gateway.pauseConnection('simulated disconnect');
+    return 429;
+  } });
+  f.fail({ kind: 'channel', id: THREAD, error });
+  await advance(t, f, MINUTE);
+  const [record] = status(f);
+  assert.equal(record.reason, 'missing-access');
+  assert.equal(record.attempts, 0);
+  assert.equal(Date.parse(record.nextTryAt) - Date.now(), 7 * MINUTE);
+});
+
 test('a deleted thread drops the schedule and becomes inactive', async t => {
   const f = await begin(t);
   f.fail({ kind: 'channel', id: THREAD, error: Object.assign(new Error('gone'), { status: 404, code: 10003 }) });
