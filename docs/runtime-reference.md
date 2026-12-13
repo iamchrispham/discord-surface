@@ -88,24 +88,32 @@ expired read deadline leaves its first lookup or history read pending. The threa
 its own backoff, which starts at one second and doubles up to one minute. HTTP 403 with
 Discord code 50001 or 50013, a failed permission check or a lock leaves an enrolled thread
 unavailable and schedules an automatic retry. Messages remain in Discord history. The Gateway
-reads them in order from the existing cursor after access returns. A qualifying live message
-can bring the next try forward and stays in history for that read. An archived thread can be
+reads them in order from the existing cursor after access returns. It also saves a qualifying
+live message while the thread is refused and includes it once in that order, even if Discord
+omits it from history. It stores the message before advancing the cursor past it. An archived thread can be
 read. Unknown Channel retires the enrollment. A mismatched parent, server or type, an unbind,
 and a binding change end the automatic retries.
 
 The first try is after one minute. Later waits are two, four, eight, 16 and 32 minutes, then
-60 minutes indefinitely. Even with live messages, one thread gets at most one try at a time
-and waits at least one minute between tries. The Gateway stores each attempt before sending
-a request and resumes the schedule on startup. Gateways sharing a store reserve at most ten
-possible refusals in a rolling minute. A successful try releases its reservation. If all ten
-are refused, other threads wait for capacity. An attempt interrupted before its outcome is
-known keeps its reservation until the request deadline and rolling window have passed.
+60 minutes indefinitely. The thread that has been due longest goes first. If due times tie,
+a thread that has never been tried goes first. A qualifying live message can bring its thread's
+next try forward while preserving the place of threads that have been due longer. With N refused
+threads, a due thread gets its turn within N divided by ten minutes, rounded up, while the Gateway
+is online and Discord has not imposed a cooldown.
+
+One thread gets at most one try at a time across Gateways sharing a store, including during the
+history read. The Gateway reserves capacity before sending and resumes the schedule on startup.
+It counts every HTTP refusal and every 429 toward the limit of ten in any rolling minute. A
+successful try releases its reservation. A 429 preserves the refusal reason and try count.
+The saved retry time survives restart. A global 429 pauses all automatic thread returns.
+If Discord supplies no retry time, the Gateway waits one minute. An attempt interrupted before
+its outcome is known keeps its reservation until the request deadline and rolling window have passed.
 
 | Threads continuously refused at lookup | Requests and refusals in 10 minutes | Requests and refusals in 24 hours |
 | ---: | ---: | ---: |
 | 1 | 3 | 28 |
 | 50 | 100 | 1,400 |
-| 500 | 100 | 12,780 |
+| 500 | 100 | 12,500 |
 
 These simulated counts start at the first refusal and count only the scheduled thread requests
 that follow it. In the same simulation, starting the Gateway 20 times during the first ten

@@ -57,7 +57,8 @@ const {
   THREAD_RECEIPT_KINDS
 } = require('./state/thread-enrollment');
 const { threadBindingTransition } = require('./state/thread-enrollment/binding-transition');
-const { refusalTick } = require('../dist/state/thread-enrollment/refusals');
+const { currentThreadRefusal, isReturningRefusal, refusalTick } = require('../dist/state/thread-enrollment/refusals');
+const { finishRefusedMessages, hasStagedRefusedMessages } = require('./state/thread-enrollment/refused-messages');
 const {
   createIntakeHandlers,
   intakeBoundaryMatches,
@@ -786,10 +787,10 @@ class SurfaceState {
     return threadEnrollmentHandlers.setThreadBaseline(this, threadId, latestId, expectedBinding, expectedEnrollment);
   }
 
-  markThreadBoundary(threadId, state, detail = null, gapFrom = null, gapTo = null, expectedBinding = null, coverageId = undefined, lastSeenBaselineId = undefined, expectedEnrollment = undefined, refusalReason = null, refusalAttemptId = undefined) {
+  markThreadBoundary(threadId, state, detail = null, gapFrom = null, gapTo = null, expectedBinding = null, coverageId = undefined, lastSeenBaselineId = undefined, expectedEnrollment = undefined, refusalReason = null, refusalAttemptId = undefined, inTransaction = false) {
     const previous = this.getThreadEnrollment(threadId);
-    const updated = threadEnrollmentHandlers.markThreadBoundary(this, threadId, state, detail, gapFrom, gapTo, expectedBinding, coverageId, lastSeenBaselineId, expectedEnrollment, refusalReason, refusalAttemptId);
-    this._notifyThreadBoundaryTransition(previous, updated);
+    const updated = threadEnrollmentHandlers.markThreadBoundary(this, threadId, state, detail, gapFrom, gapTo, expectedBinding, coverageId, lastSeenBaselineId, expectedEnrollment, refusalReason, refusalAttemptId, inTransaction);
+    if (!inTransaction) this._notifyThreadBoundaryTransition(previous, updated);
     return updated;
   }
 
@@ -1055,6 +1056,20 @@ class SurfaceState {
 
   reconcileRefusedThread(threadId, binding, attemptId) {
     return threadEnrollmentHandlers.reconcileThread(this, threadId, binding, attemptId);
+  }
+
+  holdsRefusedThread(enrollment, binding) {
+    if (!binding?.active) return false;
+    if (enrollment.state === THREAD_STATES.UNAVAILABLE) return Boolean(currentThreadRefusal(this, enrollment, binding));
+    return enrollment.state === THREAD_STATES.PENDING && isReturningRefusal(this, enrollment.threadId);
+  }
+
+  hasStagedRefusedMessages(threadId, generation) {
+    return hasStagedRefusedMessages(this, threadId, generation);
+  }
+
+  finishRefusedMessages(threadId, binding, agentToken, through, finish) {
+    return finishRefusedMessages(this, threadId, binding, agentToken, through, finish);
   }
 
   acceptDiscordMessage(event, options = {}) {

@@ -1,6 +1,6 @@
 'use strict';
 
-const { listThreadRefusals, nextRefusalTry } = require('../../dist/state/thread-enrollment/refusals');
+const { globalRefusalPause, listThreadRefusals, nextRefusalTry } = require('../../dist/state/thread-enrollment/refusals');
 
 function createReadinessHandlers({ parseJson, THREAD_STATES, MESSAGE_STATES, RECOVERY_LIMITS }) {
   function getReadiness(unreadable) {
@@ -10,9 +10,12 @@ function createReadinessHandlers({ parseJson, THREAD_STATES, MESSAGE_STATES, REC
     const watermarks = this.listIntakeWatermarks();
     const threadEnrollments = this.listThreadEnrollments();
     const now = Date.now();
-    const refusedThreads = this.refusalTick && listThreadRefusals(this, { enrollments: threadEnrollments, bindings }).map(record => ({
+    const refusals = this.refusalTick ? listThreadRefusals(this, { enrollments: threadEnrollments, bindings }) : [];
+    const tick = refusals.length ? this.refusalTick() : 0;
+    const globalPause = refusals.length ? globalRefusalPause(this, now, tick) : -Infinity;
+    const refusedThreads = refusals.map(record => ({
       threadId: record.threadId, reason: record.reason, refusedAt: new Date(record.refusedAt).toISOString(),
-      attempts: record.attempts, nextTryAt: new Date(nextRefusalTry(record, now, false, this.refusalTick())).toISOString(),
+      attempts: record.attempts, nextTryAt: new Date(Math.max(globalPause, nextRefusalTry(record, now, false, tick))).toISOString(),
       recoverCommand: `recover --intake-channel-id ${record.threadId}`
     }));
     const topicCustody = this.listTopicPublications(null, unreadable);

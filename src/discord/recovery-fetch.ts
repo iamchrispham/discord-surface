@@ -1,4 +1,5 @@
 import { THREAD_STATES, type ThreadEnrollment, type ThreadState } from '../state/thread-enrollment';
+import { THREAD_REFUSAL_REASONS, type ThreadRefusalReason } from '../state/thread-enrollment/contracts';
 
 const RETRYABLE_FETCH_PREFIX = 'Discord HTTP 503 during recovery: ';
 export const RECOVERY_DNS_MARKER_PREFIX = 'Discord DNS failure during recovery: ';
@@ -73,34 +74,65 @@ export function caughtReader(value: unknown): CaughtRead {
   };
 }
 
-function refusesDiscordAccess(fields: CaughtRead): boolean {
-  const code = fields('code');
-  return fields('status') === 403 || code === 50001 || code === 50013;
+interface DiscordRecoveryResponse {
+  accessRefusal: boolean;
+  invalidRequest: boolean;
+  refusedReason: ThreadRefusalReason | null;
+  rateLimit: { retryAfterMs: number | null; global: boolean } | null;
 }
 
-export function isDiscordAccessRefusal(error: unknown): boolean {
-  const read = caughtReader(error);
+function retrySeconds(value: unknown): number | null {
+  if (typeof value === 'string' && /^\d+(?:\.\d+)?$/.test(value)) value = Number(value);
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value * 1000 : null;
+}
+
+export function classifyDiscordRecoveryResponse(error: unknown, read: CaughtRead = caughtReader(error)): DiscordRecoveryResponse {
+  let accessRefusal = false;
+  let invalidRequest = false;
+  let refusedReason: ThreadRefusalReason | null = null;
+  let limited = false;
+  let global = false;
+  let deleted = false;
+  let retryAfterMs: number | null = null;
   const cause = caughtReader(read('cause'));
-  return [read, cause, caughtReader(cause('cause'))].some(refusesDiscordAccess);
+  for (const fields of [read, cause, caughtReader(cause('cause'))]) {
+    const raw = caughtReader(fields('rawError') ?? fields('body'));
+    const response = caughtReader(fields('response'));
+    const code = fields('code') ?? raw('code');
+    const status = fields('status') ?? fields('statusCode') ?? response('status');
+    deleted ||= code === DISCORD_UNKNOWN_CHANNEL;
+    const missingAccess = code === 50001;
+    const missingPermissions = code === 50013;
+    accessRefusal ||= status === 403 || missingAccess || missingPermissions;
+    invalidRequest ||= status === 401 || status === 403 || missingAccess || missingPermissions;
+    if (!refusedReason && (status === 403 || status == null)) {
+      if (missingAccess) refusedReason = THREAD_REFUSAL_REASONS.MISSING_ACCESS;
+      if (missingPermissions) refusedReason = THREAD_REFUSAL_REASONS.MISSING_PERMISSIONS;
+    }
+    const sdkError = [fields('name'), fields('message')].some(value =>
+      typeof value === 'string' && /^RateLimitError(?:\[|$)/.test(value));
+    if (!sdkError && status !== 429 && code !== 429 && fields('outcome') !== 'rate_limited') continue;
+    limited = true;
+    const headers = fields('headers') ?? response('headers');
+    const header = (name: string) => {
+      try { if (headers instanceof Headers) return headers.get(name); } catch {}
+      return caughtField(headers, name) ?? caughtField(headers, name.replace(/\b[a-z]/g, letter => letter.toUpperCase()));
+    };
+    global ||= fields('global') === true || raw('global') === true || header('x-ratelimit-global') === 'true' ||
+      header('x-ratelimit-scope') === 'global';
+    const delays = [
+      fields('retryAfterMs'), retrySeconds(fields('retry_after') ?? raw('retry_after')), retrySeconds(header('retry-after')),
+      ...(sdkError ? [fields('retryAfter'), fields('timeToReset'), fields('sublimitTimeout')] : [])
+    ].filter((value): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0);
+    if (delays.length) retryAfterMs = Math.ceil(Math.max(retryAfterMs ?? 0, ...delays));
+  }
+  const rateLimit = limited && !deleted && !accessRefusal ? { retryAfterMs, global } : null;
+  return { accessRefusal, invalidRequest: invalidRequest || limited, refusedReason, rateLimit };
 }
 
 export function discordRateLimit(error: unknown, read: CaughtRead = caughtReader(error)): { retryAfterMs: number | null } | null {
-  let limited = false;
-  let retryAfterMs: number | null = null;
-  // A pre-send failure can wrap a non-Error value that already carries the SDK error.
-  const cause = caughtReader(read('cause'));
-  for (const fields of [read, cause, caughtReader(cause('cause'))]) {
-    const code = fields('code');
-    if (code === DISCORD_UNKNOWN_CHANNEL || refusesDiscordAccess(fields)) return null;
-    const sdkError = [fields('name'), fields('message')].some(value =>
-      typeof value === 'string' && /^RateLimitError(?:\[|$)/.test(value));
-    if (!sdkError && fields('status') !== 429 && code !== 429 && fields('outcome') !== 'rate_limited') continue;
-    limited = true;
-    const delays = [fields('retryAfterMs'), ...(sdkError ? [fields('retryAfter'), fields('timeToReset')] : [])]
-      .filter((value): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0);
-    if (delays.length) retryAfterMs = Math.ceil(Math.max(retryAfterMs ?? 0, ...delays));
-  }
-  return limited ? { retryAfterMs } : null;
+  const limit = classifyDiscordRecoveryResponse(error, read).rateLimit;
+  return limit && { retryAfterMs: limit.retryAfterMs };
 }
 
 function isError(value: unknown): value is Error {

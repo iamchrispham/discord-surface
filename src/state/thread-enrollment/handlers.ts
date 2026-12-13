@@ -162,7 +162,7 @@ export function createThreadEnrollmentHandlers({
           adoptionCutoff: qualifiedCutoff
         });
         clearHeldThread(state, threadId);
-        clearThreadRefusal(state, threadId);
+        clearThreadRefusal(state, threadId, true);
         return handlers.getThreadEnrollment(state, threadId);
       });
     },
@@ -223,7 +223,7 @@ export function createThreadEnrollmentHandlers({
         states.UNAVAILABLE, detail, timestamp, checkedParentChannelId
       );
       for (const row of rows) {
-        clearThreadRefusal(state, String(row.thread_id));
+        clearThreadRefusal(state, String(row.thread_id), true);
         state.receipt(null, THREAD_RECEIPT_KINDS.BOUNDARY, {
           threadId: String(row.thread_id),
           parentChannelId: checkedParentChannelId,
@@ -238,7 +238,7 @@ export function createThreadEnrollmentHandlers({
     // The caller holds the transaction, so the owed messages settle in the same commit as the retirement.
     retireDeletedThread(state, threadId) {
       clearHeldThread(state, threadId);
-      clearThreadRefusal(state, threadId);
+      clearThreadRefusal(state, threadId, true);
       const existing = handlers.getThreadEnrollment(state, threadId);
       if (!existing?.active) return null;
       const detail = THREAD_DEACTIVATION_DETAILS.DELETED;
@@ -325,13 +325,13 @@ export function createThreadEnrollmentHandlers({
       });
     },
 
-    markThreadBoundary(state, threadId, nextState, detail = null, gapFrom = null, gapTo = null, expectedBinding = null, coverageId = undefined, lastSeenBaselineId = undefined, expectedEnrollment = undefined, refusalReason = null, refusalAttemptId) {
+    markThreadBoundary(state, threadId, nextState, detail = null, gapFrom = null, gapTo = null, expectedBinding = null, coverageId = undefined, lastSeenBaselineId = undefined, expectedEnrollment = undefined, refusalReason = null, refusalAttemptId, inTransaction = false) {
       assertText(threadId, 'threadId', 128);
       if (!validStates.has(nextState)) throw new BindingError('invalid thread enrollment state');
       if (gapFrom !== null) assertText(gapFrom, 'gapFrom', 128);
       if (gapTo !== null) assertText(gapTo, 'gapTo', 128);
       const boundedDetail = detail == null ? null : String(detail).slice(0, 1000) || null;
-      return state.transaction(() => {
+      const write = () => {
         const existing = requireEnrollment(state, threadId);
         const binding = currentParent(state, existing, expectedBinding);
         if (!binding || !binding.active) return null;
@@ -339,7 +339,7 @@ export function createThreadEnrollmentHandlers({
         const refusal = (refusalReason || refusalAttemptId) && existing.state === states.UNAVAILABLE
           ? currentThreadRefusal(state, existing, binding) : null;
         if (refusalAttemptId !== undefined && refusal?.attemptId !== refusalAttemptId) return null;
-        if (refusal && nextState === states.UNAVAILABLE && refusal.reason === refusalReason && refusal.detail === boundedDetail) return existing;
+        if (refusal && nextState === states.UNAVAILABLE && refusal.reason === refusalReason) return existing;
         if (nextState === states.READY && coverageId !== undefined && lastSeenBaselineId !== undefined && existing.lastSeenId &&
           (!coverageId || compareDiscordIds(existing.lastSeenId, coverageId) > 0) &&
           (!lastSeenBaselineId || compareDiscordIds(existing.lastSeenId, lastSeenBaselineId) > 0)) return existing;
@@ -358,7 +358,8 @@ export function createThreadEnrollmentHandlers({
           clearThreadRefusal(state, threadId);
         }
         return handlers.getThreadEnrollment(state, threadId);
-      });
+      };
+      return inTransaction ? write() : state.transaction(write);
     },
 
     checkpointThread(state, threadId, coverageId, expectedBinding = null, expectedEnrollment = undefined) {

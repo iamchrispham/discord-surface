@@ -1,10 +1,20 @@
 'use strict';
 
-const { ChannelType, Client, Message, PermissionFlagsBits, PermissionsBitField, REST, Routes } = require('discord.js');
+const { ChannelType, Client, Message, PermissionFlagsBits, PermissionsBitField, RateLimitError, REST, Routes } = require('discord.js');
 
 function createRefusedThreadRest(gateway) {
   if (!(gateway.client instanceof Client)) return null;
-  return new REST({ ...gateway.client.rest.options, rejectOnRateLimit: () => true, retries: 0 }).setToken(gateway.discordToken);
+  const { makeRequest, ...options } = gateway.client.rest.options;
+  return new REST({ ...options, rejectOnRateLimit: () => true, retries: 0,
+    async makeRequest(url, init) {
+      const response = await makeRequest(url, init);
+      if (response.status !== 429) return response;
+      // The SDK only retains the headers. Discord can also report the pause in the body.
+      const rawError = await response.json().catch(() => null);
+      const error = new RateLimitError({ url, method: init.method, global: rawError?.global === true });
+      throw Object.assign(error, { status: 429, rawError, headers: response.headers });
+    }
+  }).setToken(gateway.discordToken);
 }
 
 function locallyRateLimited(rest, route) {
@@ -30,13 +40,13 @@ function qualificationPermissions(parent, guild, member, botId) {
   return permissions;
 }
 
-function createRefusedThreadTransport(gateway, binding, signal, assertCurrent, rest) {
+function createRefusedThreadTransport(gateway, binding, signal, assertCurrent, rest, onOptionalError) {
   const { client } = gateway;
   const get = (route, extra = {}) => {
     assertCurrent();
     // The SDK allocates its delay before applying rejectOnRateLimit.
     if (locallyRateLimited(rest, route)) throw new Error('Discord rate limit postponed the thread request');
-    return rest.get(route, { ...extra, signal });
+    return rest.get(route, { ...extra, signal: extra.signal ? AbortSignal.any([signal, extra.signal]) : signal });
   };
   let channelLookup;
   async function fetchChannel(id) {
@@ -60,6 +70,14 @@ function createRefusedThreadTransport(gateway, binding, signal, assertCurrent, r
 
   return {
     fetchChannel: id => (channelLookup ??= fetchChannel(id)),
+    prepareHistoryMessage(message) {
+      if (!rest || !message?.client) return message;
+      const client = { rest: { get: async (route, options) => {
+        try { return await get(route, options); }
+        catch (error) { onOptionalError?.(error); throw error; }
+      } } };
+      return { ...message, client };
+    },
     async fetchHistory(channel, options) {
       assertCurrent();
       if (!rest || gateway.fetchHistoryInjected) return gateway.fetchHistory(channel, options);

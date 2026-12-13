@@ -7,7 +7,8 @@ const { normalizeAttachments } = require('../attachments');
 const { serializeReplyContext } = require('../reply-context');
 const { THREAD_STATES, THREAD_INTAKE_REASONS } = require('./thread-enrollment');
 const { intakeCutoffDecision } = require('./intake');
-const { isReturningRefusal } = require('../../dist/state/thread-enrollment/refusals');
+const { currentThreadRefusal, isReturningRefusal } = require('../../dist/state/thread-enrollment/refusals');
+const { hasStagedRefusedMessages, stageRefusedMessage } = require('./thread-enrollment/refused-messages');
 const { WATCHER_NOTICE_RECEIPTS, WATCHER_NOTICE_JOURNAL, WATCHER_NOTICE_AUTHORITY, WATCHER_NOTICE_PUBLICATION_SOURCE } = require('./watcher-notice');
 const { TOWN_HALL_CHILD_CONTRACT, decodeTownHallChild, townHallChildAgentRequest } = require('../town-hall-child');
 const { TOWN_HALL_CHILD_INTAKE_REASON } = require('./town-hall-journal');
@@ -21,21 +22,34 @@ function createMessageIntakeHandlers({
   compareDiscordIds, watcherNoticeHandlers, townHallJournalHandlers, BindingError, MESSAGE_STATES, now
 }) {
   return {
-    acceptDiscordMessage(event, { ready = true, coverageId = null, expectedBinding = null, agentToken = null } = {}) {
+    acceptDiscordMessage(event, { ready = true, coverageId = null, expectedBinding = null, agentToken = null, replayRefused = false } = {}) {
     const config = this.requireConfig();
+    const transact = operation => replayRefused ? operation() : this.transaction(operation);
     if (coverageId !== null) assertText(coverageId, 'coverageId', 128);
     const routeHint = typeof event?.channelId === 'string' && event.channelId.length > 0
       ? this.getMessageRoute(event.channelId)
       : null;
     const authorityHint = routeHint?.binding?.channelId || event?.channelId;
-    if (typeof authorityHint === 'string') this.recoverInterruptedOrdinaryHandoffIntake(authorityHint, expectedBinding);
+    if (!replayRefused && typeof authorityHint === 'string') this.recoverInterruptedOrdinaryHandoffIntake(authorityHint, expectedBinding);
+    if (!replayRefused && coverageId && routeHint?.enrollment?.state === THREAD_STATES.PENDING) {
+      const { binding, enrollment } = routeHint;
+      if (isReturningRefusal(this, enrollment.threadId) || hasStagedRefusedMessages(this, enrollment.threadId, binding.generation)) {
+        return this.transaction(() => {
+          const route = this.getMessageRoute(event.channelId);
+          if (!route?.enrollment || route.enrollment.state !== THREAD_STATES.PENDING ||
+              !bindingMatchesExpected(route.binding, expectedBinding)) return { stale: true };
+          stageRefusedMessage(this, route.enrollment, route.binding, event);
+          return { accepted: false };
+        });
+      }
+    }
     let attachments;
     try { attachments = normalizeAttachments(event?.attachments); } catch { attachments = null; }
     const validEvent = event && [event.id, event.guildId, event.channelId, event.authorId].every(value => typeof value === 'string' && value.length > 0) &&
       typeof event.content === 'string' && event.content.length <= 10000 && attachments !== null && (event.content.length > 0 || attachments.length > 0);
     if (!validEvent) {
       if (event && [event.id, event.guildId, event.channelId].every(value => typeof value === 'string' && value.length > 0)) {
-        const result = this.transaction(() => {
+        const result = transact(() => {
           const route = this.getMessageRoute(event.channelId);
           const binding = route?.binding || this.getBinding(event.channelId);
           const enrollment = route?.enrollment || null;
@@ -66,7 +80,7 @@ function createMessageIntakeHandlers({
     }
     const isWatcherNotice = Boolean(event.isBot && event.content.startsWith(WATCHER_NOTICE_PREFIX));
     const directPost = isWatcherNotice ? false : this.excludeDirectPost(event);
-    return this.transaction(() => {
+    return transact(() => {
       const route = this.getMessageRoute(event.channelId);
       const binding = route?.binding || this.getBinding(event.channelId);
       const enrollment = route?.enrollment || null;
@@ -136,8 +150,15 @@ function createMessageIntakeHandlers({
       if (!reason && enrollment && [THREAD_STATES.GAP, THREAD_STATES.UNAVAILABLE].includes(enrollment.state)) {
         reason = enrollment.state === THREAD_STATES.GAP ? THREAD_INTAKE_REASONS.GAP : THREAD_INTAKE_REASONS.UNAVAILABLE;
       }
-      if (!reason && coverageId === null && enrollment?.state === THREAD_STATES.PENDING && isReturningRefusal(this, enrollment.threadId)) {
+      if (!reason && coverageId === null && enrollment?.state === THREAD_STATES.PENDING &&
+          (isReturningRefusal(this, enrollment.threadId) || hasStagedRefusedMessages(this, enrollment.threadId, binding.generation))) {
         reason = THREAD_INTAKE_REASONS.UNAVAILABLE;
+      }
+      if (reason === THREAD_INTAKE_REASONS.UNAVAILABLE && !handoffPaused && /^\d+$/.test(event.id) &&
+          !intakeCutoffDecision(event.id, intakeCutoff, compareDiscordIds) &&
+          !this.getMessage(event.id) && (enrollment.state === THREAD_STATES.PENDING ||
+            currentThreadRefusal(this, enrollment, binding))) {
+        stageRefusedMessage(this, enrollment, binding, { ...event, attachments });
       }
       let townHallRefusal = null;
       if (!reason && townHall) {

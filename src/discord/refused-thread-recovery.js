@@ -1,16 +1,16 @@
 'use strict';
 
 const { scheduleTimeout } = require('../scheduled-callback');
-const { caughtReader, discordRateLimit, recoveryKind } = require('./recovery-fetch');
+const { classifyDiscordRecoveryResponse, recoveryKind } = require('./recovery-fetch');
 const { recoverThread } = require('./thread-enrollment');
 const { createRefusedThreadRest, createRefusedThreadTransport } = require('./refused-thread-transport');
-const { claimThreadRefusal, currentThreadRefusal, finishThreadRefusal, hasThreadRefusals, isReturningRefusal, listThreadRefusals, nextRefusalTry, refusalTick, REFUSAL_MINUTE_MS } =
+const { claimThreadRefusal, currentThreadRefusal, finishThreadRefusal, globalRefusalPause, hasThreadRefusals, isReturningRefusal, listThreadRefusals, nextRefusalTry, refusalTick, REFUSAL_MINUTE_MS } =
   require('../../dist/state/thread-enrollment/refusals');
 
 function createRefusedThreadRecovery(gateway, wait) {
   const { state } = gateway;
   const tick = () => state.refusalTick?.() ?? refusalTick();
-  const nudged = new Set();
+  const nudged = new Map();
   let timer = null;
   let armedFor = Infinity;
   let running = null;
@@ -79,17 +79,24 @@ function createRefusedThreadRecovery(gateway, wait) {
     const epoch = gateway.lifecycleEpoch;
     let invalid = false;
     let outcomeUnknown = false;
+    let rateLimit;
     const owned = () => {
       const route = state.getMessageRoute(claim.enrollment.threadId);
+      if (attemptState.reconciled) {
+        return route?.enrollment?.state === 'pending' && isReturningRefusal(state, claim.enrollment.threadId, claim.id);
+      }
       return Boolean(route?.enrollment && currentThreadRefusal(state, route.enrollment, route.binding)?.attemptId === claim.id);
     };
     const attemptState = {
       id: claim.id,
       ownsRefusal: owned,
       reconciled: false,
-      recordError: error => {
-        const fields = caughtReader(error);
-        invalid ||= [401, 403, 429].includes(fields('status')) || Boolean(discordRateLimit(error));
+      recordError: (error, response) => {
+        invalid ||= response.invalidRequest;
+        if (response.rateLimit) {
+          rateLimit = { ...response.rateLimit, previous: claim.previous, now: Date.now(),
+            retryAfterMs: response.rateLimit.retryAfterMs ?? REFUSAL_MINUTE_MS };
+        }
         outcomeUnknown ||= ['deadline', 'stopped'].includes(recoveryKind(error));
       }
     };
@@ -101,7 +108,8 @@ function createRefusedThreadRecovery(gateway, wait) {
         if (signal.aborted || tick() >= claim.deadlineTick || !online() || !gateway.isCurrentBinding(claim.binding) || (!attemptState.reconciled && !owned())) {
           throw Object.assign(new Error('Thread refusal attempt lost custody'), { recoveryKind: 'stale' });
         }
-      }, rest));
+        if (invalid || globalRefusalPause(state, Date.now(), tick()) > Date.now()) throw new Error('Discord refusal postponed the thread request');
+      }, rest, error => attemptState.recordError(error, classifyDiscordRecoveryResponse(error))));
       recovered = await recoverThread(gateway, claim.enrollment, signal, epoch,
         (operation, requestSignal, end) => wait(operation, requestSignal, end, stop), false, deadline, false, attemptState);
     } catch (error) {
@@ -111,7 +119,7 @@ function createRefusedThreadRecovery(gateway, wait) {
       clearTimeout(timer);
       parentSignal.removeEventListener('abort', stop);
       try {
-        if (!signal.aborted && !outcomeUnknown) finishThreadRefusal(state, claim.id, tick(), invalid);
+        if (!signal.aborted && !outcomeUnknown) finishThreadRefusal(state, claim.id, tick(), invalid, rateLimit);
       } finally { controller.abort(); }
     }
     if (recovered && online() && !parentSignal.aborted) {
@@ -124,11 +132,11 @@ function createRefusedThreadRecovery(gateway, wait) {
     const records = listThreadRefusals(state, { checkReceipts: false });
     if (!records.length) return Infinity;
     const currentIds = new Set(records.map(record => record.threadId));
-    for (const id of nudged) if (!currentIds.has(id)) nudged.delete(id);
+    for (const id of nudged.keys()) if (!currentIds.has(id)) nudged.delete(id);
     const now = Date.now();
     const elapsed = tick();
-    const due = record => nextRefusalTry(record, now, nudged.has(record.threadId), elapsed);
-    records.sort((a, b) => due(a) - due(b));
+    const due = record => nextRefusalTry(record, now, nudged.get(record.threadId) ?? false, elapsed);
+    records.sort((a, b) => due(a) - due(b) || Number(a.lastTryTick !== null) - Number(b.lastTryTick !== null));
     for (const record of records) {
       if (!online() || signal.aborted) break;
       const { threadId } = record;
@@ -136,7 +144,7 @@ function createRefusedThreadRecovery(gateway, wait) {
         next = Math.min(next, due(record));
         continue;
       }
-      const claim = claimThreadRefusal(state, threadId, Date.now(), nudged.has(threadId), gateway.recoveryTimeoutMs, tick());
+      const claim = claimThreadRefusal(state, threadId, Date.now(), nudged.get(threadId) ?? false, gateway.recoveryTimeoutMs, tick());
       if (!claim) continue;
       if (!claim.id) {
         next = Math.min(next, claim.next);
@@ -155,7 +163,7 @@ function createRefusedThreadRecovery(gateway, wait) {
     if (!online() || activeThread === threadId || nudged.has(threadId)) return;
     const route = state.getMessageRoute(threadId);
     if (!route?.enrollment || !currentThreadRefusal(state, route.enrollment, route.binding)) return;
-    nudged.add(threadId);
+    nudged.set(threadId, tick());
     arm(Date.now());
   }
 

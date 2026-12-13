@@ -4,6 +4,8 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const { Client, ChannelType, PermissionFlagsBits, Routes } = require('discord.js');
 const { fixture } = require('./helpers/intake-recovery-fixture');
+const { DiscordGateway } = require('../src/discord');
+const { SurfaceState } = require('../src/state');
 const { createRefusedThreadRest, createRefusedThreadTransport } = require('../src/discord/refused-thread-transport');
 const { assertPublicThread } = require('../src/discord/thread-enrollment');
 
@@ -98,6 +100,115 @@ test('a trigger arriving after reconcile committed still waits for older history
   assert.equal(f.boundary(THREAD).state, 'ready');
   assert.deepEqual(ids(f), ['101', '102', '103']);
 });
+
+for (const scenario of [
+  { name: 'one history omission', history: ['101', '102', '104'], live: ['103'] },
+  { name: 'two history omissions', history: ['101', '102', '104'], live: ['103'], retry: true },
+  { name: 'two missing live messages', history: ['101', '104'], live: ['103', '102'] },
+  { name: 'live message older than the whole history result', history: ['102', '103', '104'], live: ['101'] },
+  { name: 'Gateway restart before the read', history: ['101', '102', '104'], live: ['103'], restart: true }
+]) {
+  test(`refused thread restores held messages in order after ${scenario.name}`, { timeout: 10000 }, async t => {
+    const f = await begin(t);
+    for (const id of scenario.history) post(f, id);
+    const live = scenario.live.map(id => f.message(id, THREAD));
+    for (const event of live) f.gateway.boundMessage(event);
+    await Promise.all([...f.gateway.inFlight]);
+    assert.deepEqual(ids(f), []);
+    if (scenario.restart) {
+      await f.reopen();
+      await f.gateway.start(f.secret);
+    }
+    if (scenario.retry) {
+      f.fail({ kind: 'history', id: THREAD, after: '104', error: refusal(50001) });
+      await advance(t, f, MINUTE);
+      assert.deepEqual(ids(f), []);
+      assert.equal(f.cursor(THREAD), '100');
+    }
+    f.fail(null);
+    await advance(t, f, 2 * MINUTE);
+    for (const event of live) f.gateway.boundMessage(event);
+    await advance(t, f, MINUTE);
+    assert.equal(f.cursor(THREAD), '104');
+    assert.equal(f.boundary(THREAD).state, 'ready');
+    assert.deepEqual(ids(f), ['101', '102', '103', '104']);
+  });
+}
+
+for (const stage of ['lookup', 'history', 'finished']) {
+  for (const access of ['refused', 'restored']) {
+    test(`second Gateway starts during ${stage} with access ${access}`, { timeout: 10000 }, async t => {
+      const f = await begin(t, { kind: 'channel', id: THREAD, error: refusal(50001) });
+      post(f, '101');
+      f.fail(null);
+      const entered = Promise.withResolvers();
+      const release = Promise.withResolvers();
+      const requests = [];
+      const fetch = f.gateway.client.channels.fetch;
+      const fetchHistory = f.gateway.fetchHistory;
+      f.gateway.client.channels.fetch = async (id, opts) => {
+        if (id !== THREAD || !opts?.force) return fetch(id, opts);
+        requests.push('lookup');
+        if (stage === 'lookup') { entered.resolve(); await release.promise; }
+        if (access === 'refused' && stage !== 'history') throw refusal(50001);
+        return fetch(id, opts);
+      };
+      f.gateway.fetchHistory = async (channel, options) => {
+        if (channel.id !== THREAD) return fetchHistory(channel, options);
+        requests.push('history');
+        if (stage === 'history') { entered.resolve(); await release.promise; }
+        if (access === 'refused') throw refusal(50001);
+        return fetchHistory(channel, options);
+      };
+      const secondState = new SurfaceState(f.state.dbPath, { refusalTick: () => Date.now() });
+      let overlappingLookups = 0;
+      let complete = false;
+      const secondClient = { ...f.gateway.client, channels: { fetch(id, opts) {
+        if (id === THREAD && !complete) overlappingLookups++;
+        return f.gateway.client.channels.fetch(id, opts);
+      } } };
+      const second = new DiscordGateway({ state: secondState, client: secondClient,
+        fetchHistory, providers: f.gateway.providers });
+      try {
+        t.mock.timers.tick(MINUTE);
+        if (stage === 'finished') {
+          await advance(t, f);
+          complete = true;
+        } else {
+          await entered.promise;
+        }
+        await second.start(f.secret);
+        t.mock.timers.tick(0);
+        await Promise.all([...second.inFlight]);
+        assert.equal(overlappingLookups, 0);
+        release.resolve();
+        await advance(t, f);
+        assert.equal(requests.filter(kind => kind === 'lookup').length, 1);
+        assert.deepEqual(ids(f), access === 'refused' ? [] : ['101']);
+        const budget = f.state.db.prepare('SELECT value FROM meta WHERE key=?').get('thread-refusal-budget');
+        const refused = JSON.parse(budget.value).entries.length;
+        assert.equal(refused, access === 'refused' ? 1 : 0);
+        t.diagnostic(JSON.stringify({ stage, access, requests, refused, dispatched: ids(f) }));
+      } finally {
+        release.resolve();
+        await advance(t, f);
+        await second.stop();
+        secondState.close();
+      }
+    });
+  }
+}
+
+for (const detail of ['Changed display detail', '', 'Thread is locked']) {
+  test(`stored refusal remains eligible with detail ${JSON.stringify(detail)}`, async t => {
+    const f = await begin(t, { kind: 'channel', id: THREAD, error: refusal(50001) });
+    f.state.db.prepare('UPDATE thread_enrollments SET detail=? WHERE thread_id=?').run(detail, THREAD);
+    assert.equal(status(f)[0]?.reason, 'missing-access');
+    f.fail(null);
+    await advance(t, f, MINUTE);
+    assert.equal(f.boundary(THREAD).state, 'ready');
+  });
+}
 
 test('50 posts coalesce and the next start respects the saved retry count', async t => {
   const f = await begin(t, { kind: 'channel', id: THREAD, error: refusal(50013) });

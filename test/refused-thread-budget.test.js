@@ -6,6 +6,7 @@ const { fixture } = require('./helpers/intake-recovery-fixture');
 const { threadRefusalReason } = require('../src/discord/thread-enrollment');
 const { DiscordGateway } = require('../src/discord');
 const { SurfaceState } = require('../src/state');
+const { Client, DiscordAPIError, RateLimitError } = require('discord.js');
 
 const MINUTE = 60_000;
 const denied = () => Object.assign(new Error('Missing access'), { status: 403, code: 50001 });
@@ -24,14 +25,146 @@ async function settle(f) {
   await Promise.all([...f.gateway.inFlight]);
 }
 
-function recordRequests(f, answer) {
+function recordRequests(f, answer, allowOrdinary = false) {
   const fetch = f.gateway.client.channels.fetch;
   f.gateway.client.channels.fetch = async (id, options) => {
-    if (id === '1000') return fetch(id, options);
+    if (id === '1000' || (allowOrdinary && !options?.force)) return fetch(id, options);
     assert.equal(options?.force, true);
     return answer(id);
   };
   return () => { f.gateway.client.channels.fetch = fetch; };
+}
+
+for (const [shape, refused] of [
+  ['HTTP status and code', denied],
+  ['SDK DiscordAPIError', () => new DiscordAPIError({ message: 'Missing access', code: 50001 }, 50001, 403, 'GET', 'https://discord.invalid', {})],
+  ['wrapped status and code', () => new Error('wrapper', { cause: denied() })],
+  ['double wrapped status and code', () => ({ cause: { cause: denied() } })],
+  ['code without a status', () => ({ code: 50013 })],
+  ['response status and body code', () => ({ response: { status: 403 }, body: { code: 50001 } })],
+  ['plain 403', () => ({ statusCode: 403 })],
+  ['wrapped 401', () => ({ cause: { status: 401 } })],
+  ['SDK rate limit', () => new RateLimitError({ retryAfter: MINUTE })],
+  ['wrapped rate limit', () => ({ cause: { status: 429, retry_after: 60 } })]
+]) {
+  test(`the shared budget counts ${shape}`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+    const f = fixture(t, { refusalTick: () => Date.now() });
+    seed(f, 11);
+    const calls = [];
+    recordRequests(f, id => { calls.push(id); throw refused(); });
+    await f.gateway.start(f.secret);
+    t.mock.timers.tick(MINUTE);
+    await settle(f);
+    assert.equal(calls.length, 10);
+    assert.equal(new Set(calls).size, 10);
+  });
+}
+
+for (const scenario of [
+  { name: 'local seven-minute pause', count: 1, minutes: 7 },
+  { name: 'SDK seven-minute pause across restart', count: 1, minutes: 7, restart: true, sdk: true },
+  { name: 'global seven-minute pause across restart', count: 2, minutes: 7, restart: true, global: true },
+  { name: 'missing retry time', count: 1, minutes: 1 }
+]) {
+  test(`a 429 preserves refusal and honors a ${scenario.name}`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+    const f = fixture(t, { refusalTick: () => Date.now() });
+    f.enableDelivery();
+    seed(f, scenario.count);
+    const calls = [];
+    const install = () => {
+      if (scenario.sdk && !calls.length) {
+        const client = new Client({ intents: [], rest: { hashSweepInterval: 0, handlerSweepInterval: 0,
+          makeRequest: async () => {
+            calls.push('2000');
+            return new Response(JSON.stringify({ retry_after: 420 }), { status: 429 });
+          }
+        } });
+        Object.defineProperty(client, 'user', { value: { id: 'bot' } });
+        f.gateway.client = client;
+      } else {
+        recordRequests(f, id => {
+          calls.push(id);
+          if (calls.length === 1) throw { status: 429, global: scenario.global,
+            ...(scenario.minutes === 7 ? { retryAfterMs: 7 * MINUTE } : {}) };
+          if (id === '2000') return f.channels.get(id);
+          throw denied();
+        }, true);
+      }
+    };
+    await f.gateway.start(f.secret);
+    install();
+    f.history.get('2000').push(f.message('101', '2000'));
+    t.mock.timers.tick(MINUTE);
+    await settle(f);
+    const original = f.state.getReadiness().refusedThreads.find(row => row.threadId === '2000');
+    assert.equal(original.reason, 'missing-access');
+    assert.equal(original.attempts, 0);
+    assert.equal(Date.parse(original.nextTryAt) - Date.now(), scenario.minutes * MINUTE);
+    if (scenario.restart) {
+      await f.reopen();
+      install();
+      await f.gateway.start(f.secret);
+    }
+    for (let min = 1; min < scenario.minutes; min++) {
+      t.mock.timers.tick(MINUTE);
+      await settle(f);
+      assert.deepEqual(calls, ['2000']);
+    }
+    t.mock.timers.tick(MINUTE - 1);
+    await settle(f);
+    assert.deepEqual(calls, ['2000']);
+    t.mock.timers.tick(1);
+    await settle(f);
+    await f.gateway.consumer.waitForNativeWork();
+    assert.equal(calls.filter(id => id === '2000').length, 2);
+    assert.equal(f.boundary('2000').state, 'ready');
+    assert.deepEqual(f.dispatched.map(message => message.id), ['101']);
+  });
+}
+
+for (const population of [11, 50, 200, 500]) {
+  test(`every due thread gets a turn among ${population} refusals`, async t => {
+    const start = Date.now();
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: start });
+    const f = fixture(t, { refusalTick: () => Date.now() });
+    f.enableDelivery();
+    seed(f, population);
+    const busy = new Set(Array.from({ length: 10 }, (_, i) => String(2000 + i)));
+    const quiet = population === 200 ? '2199' : null;
+    for (let i = 1; i < population; i++) {
+      const id = String(2000 + i);
+      f.channels.set(id, { ...f.channels.get('2000'), id });
+      f.history.set(id, []);
+    }
+    if (quiet) f.history.get(quiet).push(f.message('101', quiet));
+    const firstTry = new Map();
+    const refused = [];
+    recordRequests(f, id => {
+      if (!firstTry.has(id)) firstTry.set(id, Date.now() - start);
+      if (id === quiet && Date.now() >= start + 5 * MINUTE) return f.channels.get(id);
+      refused.push(Date.now());
+      throw denied();
+    }, true);
+    await f.gateway.start(f.secret);
+    const windows = Math.ceil(population / 10);
+    for (let minute = 0; minute <= windows + 1; minute++) {
+      if (quiet) {
+        for (const id of busy) f.gateway.boundMessage(f.message(String(10_000 + 10 * minute + Number(id) - 2000), id));
+        await settle(f);
+      }
+      t.mock.timers.tick(minute ? MINUTE : 0);
+      await settle(f);
+    }
+    await f.gateway.consumer.waitForNativeWork();
+    assert.equal(firstTry.size, population);
+    const longestWait = Math.max(...[...firstTry].map(([id, at]) => at - (quiet && busy.has(id) ? 0 : MINUTE)));
+    assert.ok(longestWait <= windows * MINUTE, `longest wait ${longestWait}ms`);
+    for (let i = 10; i < refused.length; i++) assert.ok(refused[i] - refused[i - 10] >= MINUTE);
+    if (quiet) assert.deepEqual(f.dispatched.map(message => message.id), ['101']);
+    t.diagnostic(JSON.stringify({ population, longestWaitMs: longestWait, refusals: refused.length }));
+  });
 }
 
 for (const count of [1, 50, 500]) {
@@ -63,7 +196,7 @@ for (const count of [1, 50, 500]) {
     }
     t.diagnostic(JSON.stringify({ threads: count, tenMinutes, fullDay: calls.length, refused: calls.length, dispatched: f.dispatched.length }));
     assert.equal(tenMinutes, count === 1 ? 3 : 100);
-    assert.equal(calls.length, { 1: 28, 50: 1400, 500: 12780 }[count]);
+    assert.equal(calls.length, { 1: 28, 50: 1400, 500: 12500 }[count]);
     assert.equal(last.size, count);
     assert.equal(f.state.listThreadEnrollments().filter(thread => thread.state === 'unavailable').length, count);
     assert.deepEqual(f.dispatched, []);

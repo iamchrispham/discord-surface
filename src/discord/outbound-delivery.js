@@ -30,6 +30,7 @@ function createOutboundDeliveryHandlers({ bindingIdentityMatches, classifyRecove
       this.retireDeletedThread(stored.deliveryChannelId);
       return;
     }
+    if (this.state.holdsRefusedThread?.(enrollment, binding)) return;
     const { detail } = classifyRecoveryFailure(error);
     const refusal = threadRefusalReason(error);
     const retryableBoundary = isRetryableFetchBoundary(enrollment.state, enrollment.detail);

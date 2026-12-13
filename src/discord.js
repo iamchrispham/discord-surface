@@ -1142,7 +1142,9 @@ class DiscordGateway {
   releaseRecoveredAttachmentIntake(channelId = null) { return liveAttachmentRecovery.releaseRecoveredAttachmentIntake.apply(this, arguments); }
 
   isPreAdoptionRetryableThread(channelId) {
-    return isPreAdoptionRetryableThread(this.state.getThreadEnrollment?.(channelId));
+    const enrollment = this.state.getThreadEnrollment?.(channelId);
+    return isPreAdoptionRetryableThread(enrollment) &&
+      !this.state.holdsRefusedThread?.(enrollment, this.state.getBinding(enrollment.parentChannelId));
   }
 
   isRetryableNativeProofBoundary(binding) {

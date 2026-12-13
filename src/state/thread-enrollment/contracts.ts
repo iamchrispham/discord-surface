@@ -167,7 +167,8 @@ export interface ThreadEnrollmentHandlers {
     lastSeenBaselineId?: string | null,
     expectedEnrollment?: ThreadEnrollment | null,
     refusalReason?: ThreadRefusalReason | null,
-    refusalAttemptId?: string
+    refusalAttemptId?: string,
+    inTransaction?: boolean
   ): ThreadEnrollment | null;
   checkpointThread(state: ThreadEnrollmentState, threadId: string, coverageId: string, expectedBinding?: ThreadBinding | null, expectedEnrollment?: ThreadEnrollment | null): ThreadEnrollment | null;
   reconcileThread(state: ThreadEnrollmentState, threadId: string, expectedBinding?: ThreadBinding | null, refusalAttemptId?: string): ThreadEnrollment | null;
