@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
-const { join } = require('node:path');
+const { dirname, join } = require('node:path');
 const test = require('node:test');
 const { Client, ChannelType, PermissionFlagsBits, Routes } = require('discord.js');
 const { fixture } = require('./helpers/intake-recovery-fixture');
@@ -107,6 +107,66 @@ test('the running Gateway recovers a quiet thread at its stored minute after a 5
   assert.equal(f.boundary(THREAD).state, 'ready');
   assert.deepEqual(ids(f), ['101', '102']);
   assert.deepEqual(status(f), []);
+});
+
+test('kept copies wait behind an uncertain session hold', { timeout: 10000 }, async t => {
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ id: 'fixture-receipt' }));
+  const f = await begin(t);
+  const provider = f.gateway.providers.codex;
+  const dispatch = provider.dispatch;
+  provider.dispatch = async message => {
+    if (message.id !== '101') return dispatch(message);
+    f.dispatched.push(message);
+    return { status: 'uncertain', error: new Error('transport lost confirmation') };
+  };
+  const uncertain = f.message('101', '1000');
+  f.history.get('1000').push(uncertain);
+  f.gateway.boundMessage(uncertain);
+  await advance(t, f);
+  assert.equal(f.state.getMessage('101').state, 'uncertain');
+
+  const waiting = f.message('102', '1000');
+  f.history.get('1000').push(waiting);
+  assert.equal((await f.gateway.consumer.intakeMessage(waiting, true)).accepted, true);
+  await f.gateway.consumer.processAccepted(waiting, null, { handoff: true });
+  assert.equal(f.state.getMessage('102').state, 'accepted');
+
+  const first = f.message('103', THREAD);
+  const second = f.message('104', THREAD);
+  await keepWhileLocked(t, f, second, first);
+  assert.deepEqual(keptMessages(f.state), ['103', '104']);
+  f.fail(null);
+  await advance(t, f, MINUTE);
+
+  assert.equal(f.boundary(THREAD).state, 'ready');
+  assert.deepEqual(status(f), []);
+  assert.deepEqual(keptMessages(f.state), []);
+  assert.deepEqual(ids(f), ['101']);
+  assert.deepEqual(['102', '103', '104'].map(id => f.state.getMessage(id).state),
+    ['accepted', 'accepted', 'accepted']);
+
+  const { main } = require('../src/cli');
+  const argv = process.argv;
+  const write = process.stdout.write;
+  const output = t.mock.method(process.stdout, 'write', function (chunk, ...args) {
+    if (typeof chunk === 'string' && chunk.startsWith('{\n')) return true;
+    return write.call(this, chunk, ...args);
+  });
+  try {
+    process.argv = [process.execPath, 'src/cli.js', 'recover', '--message-id', '101',
+      '--resolution', 'hold_released', '--state-dir', dirname(f.state.dbPath), '--db', f.state.dbPath];
+    await main();
+  } finally {
+    process.argv = argv;
+    output.mock.restore();
+  }
+
+  await advance(t, f, MINUTE);
+  assert.deepEqual(ids(f), ['101', '102', '103', '104']);
+  assert.equal(f.state.getMessage('101').state, 'uncertain');
+  for (const message of [first, second]) f.gateway.boundMessage(message);
+  await advance(t, f, MINUTE);
+  assert.deepEqual(ids(f), ['101', '102', '103', '104']);
 });
 
 test('the qualifying trigger after a 50013 waits for history and is dispatched once', async t => {
