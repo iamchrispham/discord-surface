@@ -385,8 +385,8 @@ function status(args) {
       return print({ messageId, state: messageState, delivered: messageState === MESSAGE_STATES.REPLIED && Boolean(replyMessageId), replyMessageId,
         ...(held ? { held } : {}) });
     }
-    const { config, readiness, bindings, held, endedFailureNotices, window, messages, receipts, courierDeliveries } = state.statusHistory({ all: args.all === true });
-    print({ config, gateway: gatewayProcessStatus(pathsFor(args)), readiness, bindings, held, endedFailureNotices, window, messages, receipts, courierDeliveries });
+    const { config, readiness, bindings, held, heldSessions, endedFailureNotices, window, messages, receipts, courierDeliveries } = state.statusHistory({ all: args.all === true });
+    print({ config, gateway: gatewayProcessStatus(pathsFor(args)), readiness, bindings, held, heldSessions, endedFailureNotices, window, messages, receipts, courierDeliveries });
   }
   finally { state.close(); }
 }
