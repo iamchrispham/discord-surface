@@ -35,7 +35,8 @@ const DEPENDENCIES = [
   'now',
   'BindingError',
   'assertDecisionAnswerRecoverable',
-  'MESSAGE_RECOVERY_RESOLUTIONS'
+  'MESSAGE_RECOVERY_RESOLUTIONS',
+  'LATE_DECISION_ACCEPT'
 ];
 
 function parseFile(filePath) {

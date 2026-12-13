@@ -1,4 +1,5 @@
-const { HAND_OFF, retiredAnswerHandOff, recordLateHandOff, deletedAnswerReceived } = require('./decision-failure-notice');
+const { HAND_OFF, retiredAnswerHandOff, recordLateHandOff, recordLateDecisionAccept, deletedAnswerReceived,
+  hasDispatchUncertainty } = require('./decision-failure-notice');
 
 function createMessageDispatchHandlers({
   BindingError, StaleGenerationError, AuthorizationError, MESSAGE_STATES, READINESS,
@@ -155,6 +156,7 @@ function createMessageDispatchHandlers({
         return this.getMessage(messageId);
       }
       if (message.state !== MESSAGE_STATES.DISPATCHING) {
+        if (message.state === MESSAGE_STATES.UNCERTAIN) recordLateDecisionAccept(this, message);
         if (!this.settleDeletedDecisionEvidenceInTransaction(message, HAND_OFF.SUBMITTED, 'native-accept')) {
           settleAnswerHandOff(this, message, message.state, { reportUnreadable: false });
         }
@@ -280,8 +282,8 @@ function createMessageDispatchHandlers({
         transitionKind = 'dispatch-uncertain-after-forward-claim';
       }
       // Every write of `uncertain` leaves a `dispatch-uncertain*` receipt: such an attempt may have queued the message.
-      if (transitionNext === MESSAGE_STATES.DISPATCH_FAILED && (this.hasCourierForwardClaim(messageId) ||
-        this.db.prepare("SELECT 1 FROM receipts WHERE discord_id=? AND kind LIKE 'dispatch-uncertain%' LIMIT 1").get(messageId))) {
+      if (transitionNext === MESSAGE_STATES.DISPATCH_FAILED &&
+          (this.hasCourierForwardClaim(messageId) || hasDispatchUncertainty(this, messageId))) {
         transitionNext = MESSAGE_STATES.UNCERTAIN;
         transitionKind = 'dispatch-refused-after-uncertain';
       }

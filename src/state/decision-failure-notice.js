@@ -4,6 +4,7 @@ const { THREAD_DEACTIVATION_DETAILS, THREAD_RECEIPT_KINDS } = require('./thread-
 const { DECISION_NATIVE_OUTCOMES: HAND_OFF } = require('../../dist/state/decision/types');
 
 const LATE_HAND_OFF = 'deleted-decision-hand-off';
+const LATE_DECISION_ACCEPT = 'decision-answer-late-accepted';
 const ANSWER_DELIVERY = {
   [HAND_OFF.SUBMITTED]: { outcome: 'delivered', sentence: 'The session received your recorded answer.' },
   [HAND_OFF.REJECTED]: { outcome: 'not_delivered', sentence: 'The session did not receive your recorded answer.' },
@@ -25,11 +26,32 @@ function canHaveLateEvidence(previousState, states) {
   return previousState === states.DISPATCHING || previousState === states.UNCERTAIN || acceptedBeforeDeletion(previousState, states);
 }
 
-function handOffFromDeletion(state, message, states, { previousState }) {
+function hasLateDecisionAccept(state, message) {
+  return Boolean(state.db.prepare(`SELECT 1 FROM receipts
+    WHERE kind=? AND discord_id=? AND json_valid(detail)
+      AND json_extract(detail, '$.provider')=? AND json_extract(detail, '$.nativeId')=?
+      AND json_extract(detail, '$.generation')=? LIMIT 1`)
+    .get(LATE_DECISION_ACCEPT, message.id, message.provider, message.nativeId, message.generation));
+}
+
+function recordLateDecisionAccept(state, message) {
+  if (!message.decisionResult || !state.hasMessageDispatchClaim(message.id) || hasLateDecisionAccept(state, message)) return;
+  const { provider, nativeId, generation } = message;
+  state.receipt(message.id, LATE_DECISION_ACCEPT, { provider, nativeId, generation });
+}
+
+function hasDispatchUncertainty(state, messageId) {
+  return Boolean(state.db.prepare("SELECT 1 FROM receipts WHERE discord_id=? AND kind LIKE 'dispatch-uncertain%' LIMIT 1").get(messageId));
+}
+
+function handOffFromDeletion(state, message, states, { previousState }, proposed = null) {
+  if (proposed === HAND_OFF.SUBMITTED) return HAND_OFF.SUBMITTED;
   const late = state.db.prepare(`SELECT json_extract(detail, '$.outcome') AS outcome FROM receipts
     WHERE discord_id=? AND kind=? AND json_valid(detail) ORDER BY id DESC LIMIT 1`).get(message.id, LATE_HAND_OFF)?.outcome;
-  if (late === HAND_OFF.SUBMITTED || acceptedBeforeDeletion(previousState, states) || state.hasNativeAcknowledgment(message)) return HAND_OFF.SUBMITTED;
-  if (late === HAND_OFF.REJECTED || previousState === states.ACCEPTED) return HAND_OFF.REJECTED;
+  if (late === HAND_OFF.SUBMITTED || acceptedBeforeDeletion(previousState, states) ||
+      state.hasNativeAcknowledgment(message) || hasLateDecisionAccept(state, message)) return HAND_OFF.SUBMITTED;
+  if (previousState === states.UNCERTAIN || hasDispatchUncertainty(state, message.id)) return HAND_OFF.UNKNOWN;
+  if (proposed === HAND_OFF.REJECTED || late === HAND_OFF.REJECTED || previousState === states.ACCEPTED) return HAND_OFF.REJECTED;
   return HAND_OFF.UNKNOWN;
 }
 
@@ -68,9 +90,10 @@ function deletedEvidenceTarget(state, message, states) {
 function recordLateHandOff(state, message, states, outcome, source) {
   const delivery = deletedDecisionThread(state, message, states);
   if (!canHaveLateEvidence(delivery?.previousState, states)) return null;
-  const changed = delivery.outcome !== HAND_OFF.SUBMITTED && delivery.outcome !== outcome;
-  if (changed) state.receipt(message.id, LATE_HAND_OFF, { outcome, source });
-  return { changed, threadId: delivery.threadId, outcome: changed ? outcome : delivery.outcome };
+  const next = handOffFromDeletion(state, message, states, delivery, outcome);
+  const changed = delivery.outcome !== next;
+  if (changed) state.receipt(message.id, LATE_HAND_OFF, { outcome: next, source });
+  return { changed, threadId: delivery.threadId, outcome: next };
 }
 
 function deletedAnswerReceived(threadId) {
@@ -90,5 +113,6 @@ function assertDecisionAnswerRecoverable(state, message, states, BindingError) {
   if (status) throw new BindingError(status.detail);
 }
 
-module.exports = { HAND_OFF, retiredAnswerHandOff, deletedDecisionThread, parentForDeletedDecision, deletedEvidenceTarget,
-  recordLateHandOff, deletedAnswerReceived, deletedDecisionStatus, assertDecisionAnswerRecoverable };
+module.exports = { HAND_OFF, LATE_DECISION_ACCEPT, retiredAnswerHandOff, deletedDecisionThread, parentForDeletedDecision,
+  deletedEvidenceTarget, recordLateHandOff, recordLateDecisionAccept, deletedAnswerReceived, deletedDecisionStatus,
+  assertDecisionAnswerRecoverable, hasDispatchUncertainty };

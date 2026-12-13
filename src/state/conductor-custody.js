@@ -1,5 +1,7 @@
 'use strict';
 
+const { LATE_DECISION_ACCEPT } = require('./decision-failure-notice');
+
 // Issue132 conductor-custody companion. Owns accepted-human custody eligibility,
 // deterministic snapshot construction, snapshot-vs-live comparison, and transfer
 // evidence construction. src/state.js keeps SurfaceState.handoffConductor as the
@@ -64,7 +66,7 @@ function createConductorCustodyHandlers({
       messages: state.db.prepare('SELECT * FROM messages WHERE channel_id=? ORDER BY rowid').all(channelId),
       receipts: state.db.prepare(`SELECT r.* FROM receipts r
         JOIN messages m ON m.discord_id=r.discord_id
-        WHERE m.channel_id=? ORDER BY r.id`).all(channelId),
+        WHERE m.channel_id=? AND r.kind<>? ORDER BY r.id`).all(channelId, LATE_DECISION_ACCEPT),
       replyParts: state.db.prepare(`SELECT p.* FROM reply_parts p
         JOIN messages m ON m.discord_id=p.discord_id
         WHERE m.channel_id=? ORDER BY p.discord_id, p.part_index`).all(channelId),

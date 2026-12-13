@@ -1927,6 +1927,16 @@ records delivery even if the session never received that message ID. A late ackn
 reply reports that the answer was recorded as received. The reply text never goes to Discord after
 the deletion. Message recovery commands with `--resolution` refuse a deleted-thread answer and
 report its recorded delivery outcome.
+
+When a claimed button answer is already `uncertain` and the session returns an accept, the Gateway
+saves one `decision-answer-late-accepted` receipt. Repeated accepts add no rows. Saving it leaves the
+answer, its click, the session hold, and Discord unchanged. Only deleted-thread settlement uses this
+evidence. Older releases can read stores that contain the receipt without a schema upgrade.
+
+For a deleted thread, confirmed delivery takes precedence. Without confirmation, a dispatch that
+became uncertain remains unknown even if a refusal arrives later. An answer that never left the
+Gateway is not delivered. A definite refusal with no prior uncertainty also records non-delivery.
+
 The click and status reflect later evidence even if the parent notice has already been sent.
 When deletion ends an answer that cannot be read, the Gateway uses its message ID to find the
 click and records the outcome using the same delivery evidence. If the click's own record cannot

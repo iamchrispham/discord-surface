@@ -4,7 +4,7 @@ function createMessageRecoveryHandlers({
   boardRefreshHandlers, topicPublicationHandlers, decisionHandlers, courierRouteHandlers, MESSAGE_STATES, COURIER_OUTCOMES,
   COURIER_RECEIPT_KINDS, TRANSPORT_RECEIPT_OUTCOME, TRANSPORT_RECEIPT_ATTEMPT, INTERACTION_TRANSPORT, INTERACTION_ORIGIN,
   DISPATCH_CLAIM_RECEIPT, isListenerRefusalText, parseJson, withMessageId, now, BindingError,
-  assertDecisionAnswerRecoverable, MESSAGE_RECOVERY_RESOLUTIONS
+  assertDecisionAnswerRecoverable, MESSAGE_RECOVERY_RESOLUTIONS, LATE_DECISION_ACCEPT
 }) {
   // A listener's refusal is certain the session did not get the message, so attempts that all ended refused leave it unexecuted.
   function listenerRefusals(receipts) {
@@ -132,7 +132,8 @@ function createMessageRecoveryHandlers({
         throw new BindingError('not_executed message identity is stale');
       }
       assertDecisionAnswerRecoverable(this, message, MESSAGE_STATES, BindingError);
-      const receipts = this.db.prepare('SELECT id, kind, detail, created_at FROM receipts WHERE discord_id=? ORDER BY id').all(messageId);
+      const receipts = this.db.prepare('SELECT id, kind, detail, created_at FROM receipts WHERE discord_id=? AND kind<>? ORDER BY id')
+        .all(messageId, LATE_DECISION_ACCEPT);
       const previous = receipts.find(row => row.kind === NOT_EXECUTED_RECEIPT);
       if (previous) {
         const detail = parseJson(previous.detail, {});
