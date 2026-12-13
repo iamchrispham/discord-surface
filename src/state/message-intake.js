@@ -12,17 +12,46 @@ const { hasStagedRefusedMessages, stageRefusedMessage } = require('./thread-enro
 const { WATCHER_NOTICE_RECEIPTS, WATCHER_NOTICE_JOURNAL, WATCHER_NOTICE_AUTHORITY, WATCHER_NOTICE_PUBLICATION_SOURCE } = require('./watcher-notice');
 const { TOWN_HALL_CHILD_CONTRACT, decodeTownHallChild, townHallChildAgentRequest } = require('../town-hall-child');
 const { TOWN_HALL_CHILD_INTAKE_REASON } = require('./town-hall-journal');
+const { TOWN_HALL_HOLD_END, endTownHallHold, getTownHallHold, getTownHallHoldForMessage, isClearableTownHallRefusal,
+  keepTownHallChild, ownsTownHallHold, postponeTownHallHold, townHallHoldEndedWithoutDelivery } = require('../../dist/state/town-hall-journal/held-children');
 
 // Discord types 0 (default) and 19 (reply). An absent type is a test double, since Discord sets it on every message.
 const ORDINARY_MESSAGE_TYPES = new Set([0, 19]);
 const isOrdinaryMessageType = type => type === undefined || type === null || ORDINARY_MESSAGE_TYPES.has(type);
+
+function alreadyAcceptedAgentPacket(state, { id, source, target }) {
+  return state.db.prepare(`SELECT 1 FROM receipts WHERE kind='agent-message'
+    AND json_extract(detail, '$.packet.id')=?
+    AND json_extract(detail, '$.packet.source.guildId')=?
+    AND json_extract(detail, '$.packet.source.channelId')=?
+    AND json_extract(detail, '$.packet.source.provider')=?
+    AND json_extract(detail, '$.packet.source.nativeId')=?
+    AND json_extract(detail, '$.packet.source.generation')=?
+    AND json_extract(detail, '$.packet.target.guildId')=?
+    AND json_extract(detail, '$.packet.target.channelId')=?
+    AND json_extract(detail, '$.packet.target.provider')=?
+    AND json_extract(detail, '$.packet.target.nativeId')=?
+    AND json_extract(detail, '$.packet.target.generation')=? LIMIT 1`)
+    .get(id, source.guildId, source.channelId, source.provider, source.nativeId, source.generation,
+      target.guildId, target.channelId, target.provider, target.nativeId, target.generation);
+}
+
+function replayRouteEnding(state, saved, route) {
+  const { parentChannelId, generation } = saved.record;
+  const parent = state.getBinding(parentChannelId);
+  if (!parent?.active) return TOWN_HALL_HOLD_END.UNBOUND;
+  if (parent.generation !== generation) return TOWN_HALL_HOLD_END.REBOUND;
+  if (!route?.enrollment?.active || route.binding.channelId !== parentChannelId) return TOWN_HALL_HOLD_END.DELETED;
+  return null;
+}
 
 function createMessageIntakeHandlers({
   assertText, bindingMatchesExpected, INTAKE_BOUNDARY_DETAILS,
   compareDiscordIds, watcherNoticeHandlers, townHallJournalHandlers, BindingError, MESSAGE_STATES, now
 }) {
   return {
-    acceptDiscordMessage(event, { ready = true, coverageId = null, expectedBinding = null, agentToken = null, replayRefused = false } = {}) {
+    acceptDiscordMessage(event, { ready = true, coverageId = null, expectedBinding = null, agentToken = null,
+      replayRefused = false, townHallReplay = null, machineId } = {}) {
     const config = this.requireConfig();
     const transact = operation => replayRefused ? operation() : this.transaction(operation);
     if (coverageId !== null) assertText(coverageId, 'coverageId', 128);
@@ -30,8 +59,8 @@ function createMessageIntakeHandlers({
       ? this.getMessageRoute(event.channelId)
       : null;
     const authorityHint = routeHint?.binding?.channelId || event?.channelId;
-    if (!replayRefused && typeof authorityHint === 'string') this.recoverInterruptedOrdinaryHandoffIntake(authorityHint, expectedBinding);
-    if (!replayRefused && coverageId && routeHint?.enrollment?.state === THREAD_STATES.PENDING) {
+    if (!replayRefused && !townHallReplay && typeof authorityHint === 'string') this.recoverInterruptedOrdinaryHandoffIntake(authorityHint, expectedBinding);
+    if (!replayRefused && !townHallReplay && coverageId && routeHint?.enrollment?.state === THREAD_STATES.PENDING) {
       const { binding, enrollment } = routeHint;
       if (isReturningRefusal(this, enrollment.threadId) || hasStagedRefusedMessages(this, enrollment.threadId, binding.generation)) {
         return this.transaction(() => {
@@ -85,6 +114,20 @@ function createMessageIntakeHandlers({
       const binding = route?.binding || this.getBinding(event.channelId);
       const enrollment = route?.enrollment || null;
       const authorityChannelId = binding?.channelId || event.channelId;
+      if (townHallReplay) {
+        if (event !== townHallReplay.record.event || !ownsTownHallHold(this, townHallReplay)) return { accepted: false, stale: true };
+        const ending = replayRouteEnding(this, townHallReplay, route);
+        if (ending) {
+          endTownHallHold(this, townHallReplay, ending);
+          return { accepted: false, stale: true };
+        }
+        if (!ready || binding.readiness !== THREAD_STATES.READY || enrollment.state !== THREAD_STATES.READY ||
+            this.ordinaryHandoffPauses.has(authorityChannelId) ||
+            this.getIntakeWatermark(authorityChannelId)?.detail === INTAKE_BOUNDARY_DETAILS.ORDINARY_HANDOFF) {
+          postponeTownHallHold(this, townHallReplay, Date.now());
+          return { accepted: false };
+        }
+      }
       if (!bindingMatchesExpected(binding, expectedBinding)) return { accepted: false, stale: true, reason: 'stale-binding' };
       const handoffPaused = this.ordinaryHandoffPauses.has(authorityChannelId) ||
         this.getIntakeWatermark(authorityChannelId)?.detail === INTAKE_BOUNDARY_DETAILS.ORDINARY_HANDOFF;
@@ -108,6 +151,7 @@ function createMessageIntakeHandlers({
       if (enrollment && parentCutoff && (!intakeCutoff || compareDiscordIds(intakeCutoff, parentCutoff) < 0)) {
         intakeCutoff = parentCutoff;
       }
+      const cutoffReason = intakeCutoffDecision(event.id, intakeCutoff, compareDiscordIds);
       if (enrollment) this.noteThreadMessage(enrollment.threadId, event.id, false, coverageId);
       else this.upsertIntakeWatermark(event, ready, coverageId);
       let agent = null;
@@ -155,28 +199,70 @@ function createMessageIntakeHandlers({
         reason = THREAD_INTAKE_REASONS.UNAVAILABLE;
       }
       if (reason === THREAD_INTAKE_REASONS.UNAVAILABLE && !handoffPaused && /^\d+$/.test(event.id) &&
-          !intakeCutoffDecision(event.id, intakeCutoff, compareDiscordIds) &&
+          !cutoffReason &&
           !this.getMessage(event.id) && (enrollment.state === THREAD_STATES.PENDING ||
             currentThreadRefusal(this, enrollment, binding))) {
         stageRefusedMessage(this, enrollment, binding, { ...event, attachments });
       }
       let townHallRefusal = null;
+      let holdDisposition;
+      let townHallReplayMatches = false;
+      let townHallPacketAccepted = false;
+      let storedTownHallMessage = null;
       if (!reason && townHall) {
-        townHallRefusal = townHallJournalHandlers.authorizeTownHallChild(this, townHall);
-        if (townHallRefusal) reason = TOWN_HALL_CHILD_INTAKE_REASON;
-        else agent = townHallChildAgentRequest(townHall);
+        const identity = { childId: townHall.id, channelId: event.channelId, parentChannelId: authorityChannelId,
+          generation: binding.generation, messageId: event.id };
+        const original = getTownHallHoldForMessage(this, event.channelId, binding.generation, event.id);
+        townHallReplayMatches = Boolean(townHallReplay && original?.key === townHallReplay.key && original.record.childId === townHall.id);
+        const existing = original || getTownHallHold(this, identity);
+        if (townHallReplay && !townHallReplayMatches) reason = 'invalid-event';
+        else if (!townHallReplay && (existing?.record?.messageId === event.id || townHallHoldEndedWithoutDelivery(this, identity))) {
+          return this.reject(TOWN_HALL_CHILD_INTAKE_REASON);
+        }
+        else if (!townHallReplay && existing) {
+          reason = TOWN_HALL_CHILD_INTAKE_REASON;
+          townHallRefusal = existing.record?.cause;
+          holdDisposition = 'duplicate';
+        } else {
+          agent = townHallChildAgentRequest(townHall);
+          townHallPacketAccepted = Boolean(alreadyAcceptedAgentPacket(this, agent));
+          storedTownHallMessage = this.getMessage(event.id);
+          if (cutoffReason && !townHallReplayMatches && !storedTownHallMessage) reason = cutoffReason;
+          else if (townHallPacketAccepted && !townHallReplay && !storedTownHallMessage) reason = 'agent-message-duplicate';
+          else {
+            townHallRefusal = townHallJournalHandlers.authorizeTownHallChild(this, townHall, machineId);
+            if (townHallRefusal) reason = TOWN_HALL_CHILD_INTAKE_REASON;
+            if (isClearableTownHallRefusal(townHallRefusal) && !townHallPacketAccepted && !storedTownHallMessage) {
+              if (townHallReplayMatches) {
+                postponeTownHallHold(this, townHallReplay, Date.now(), townHallRefusal);
+                return this.reject(TOWN_HALL_CHILD_INTAKE_REASON);
+              }
+              if (enrollment && /^\d+$/.test(event.id)) {
+                holdDisposition = keepTownHallChild(this, identity, townHallRefusal, { ...event, attachments }, Date.now());
+              }
+            }
+          }
+        }
       }
       if (reason) {
+        if (townHallReplay) endTownHallHold(this, townHallReplay, TOWN_HALL_HOLD_END.REFUSED, townHallRefusal || reason);
         this.receipt(null, 'intake-rejected', {
           discordId: event.id, channelId: authorityChannelId,
           ...(enrollment ? { deliveryChannelId: event.channelId } : {}),
           reason, ready,
-          ...(townHallRefusal ? { townHallRefusal } : {})
+          ...(townHallRefusal ? { townHallRefusal } : {}),
+          ...(holdDisposition ? { townHallHold: holdDisposition } : {})
         });
         return this.reject(reason);
       }
-      const committed = this.getMessage(event.id);
-      if (committed) return { accepted: false, duplicate: true, reason: 'duplicate-message', message: committed };
+      const committed = townHall ? storedTownHallMessage : this.getMessage(event.id);
+      if (committed) {
+        if (townHallReplay) {
+          if (townHallPacketAccepted) endTownHallHold(this, townHallReplay, TOWN_HALL_HOLD_END.DELIVERED);
+          else endTownHallHold(this, townHallReplay, TOWN_HALL_HOLD_END.REFUSED, 'duplicate-message');
+        }
+        return { accepted: false, duplicate: true, reason: 'duplicate-message', message: committed };
+      }
       if (agent && this.isAgentResultForWithdrawnRequest(agent)) {
         this.receipt(null, 'intake-rejected', {
           discordId: event.id, channelId: authorityChannelId,
@@ -185,8 +271,7 @@ function createMessageIntakeHandlers({
         });
         return this.reject('agent-request-withdrawn');
       }
-      const cutoffReason = intakeCutoffDecision(event.id, intakeCutoff, compareDiscordIds);
-      if (cutoffReason) {
+      if (cutoffReason && !townHallReplayMatches) {
         this.receipt(null, 'intake-rejected', {
           discordId: event.id, channelId: authorityChannelId,
           ...(enrollment ? { deliveryChannelId: event.channelId } : {}),
@@ -194,20 +279,8 @@ function createMessageIntakeHandlers({
         });
         return this.reject(cutoffReason);
       }
-      if (agent && this.db.prepare(`SELECT 1 FROM receipts WHERE kind='agent-message'
-        AND json_extract(detail, '$.packet.id')=?
-        AND json_extract(detail, '$.packet.source.guildId')=?
-        AND json_extract(detail, '$.packet.source.channelId')=?
-        AND json_extract(detail, '$.packet.source.provider')=?
-        AND json_extract(detail, '$.packet.source.nativeId')=?
-        AND json_extract(detail, '$.packet.source.generation')=?
-        AND json_extract(detail, '$.packet.target.guildId')=?
-        AND json_extract(detail, '$.packet.target.channelId')=?
-        AND json_extract(detail, '$.packet.target.provider')=?
-        AND json_extract(detail, '$.packet.target.nativeId')=?
-        AND json_extract(detail, '$.packet.target.generation')=? LIMIT 1`)
-        .get(agent.id, agent.source.guildId, agent.source.channelId, agent.source.provider, agent.source.nativeId, agent.source.generation,
-          agent.target.guildId, agent.target.channelId, agent.target.provider, agent.target.nativeId, agent.target.generation)) {
+      if (agent && (townHall ? townHallPacketAccepted : alreadyAcceptedAgentPacket(this, agent))) {
+        if (townHallReplay) endTownHallHold(this, townHallReplay, TOWN_HALL_HOLD_END.DELIVERED);
         this.receipt(null, 'intake-rejected', {
           discordId: event.id,
           channelId: authorityChannelId,
@@ -325,6 +398,7 @@ function createMessageIntakeHandlers({
           ...(enrollment ? { deliveryChannelId: event.channelId } : {})
         });
       }
+      if (townHallReplay) endTownHallHold(this, townHallReplay, TOWN_HALL_HOLD_END.DELIVERED);
       return { accepted: true, message: this.getMessage(event.id) };
     });
   }

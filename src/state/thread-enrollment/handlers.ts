@@ -2,6 +2,7 @@ import { ORDINARY_RECEIPT_KINDS } from '../../ordinary/constants';
 import { ADOPTION_REFUSAL_DETAILS, PERSISTENCE_REFUSAL_DETAILS } from '../../discord/history-access';
 import { DISCOVERED_THREAD_HISTORY_PENDING, THREAD_STATES, THREAD_DEACTIVATION_DETAILS, THREAD_RECEIPT_KINDS } from './contracts';
 import { clearHeldThread, clearHeldThreadsForParent } from './held-messages';
+import { endTownHallHoldsForBinding, endTownHallHoldsForThread, TOWN_HALL_HOLD_END } from '../town-hall-journal/held-children';
 import { currentThreadRefusal, endThreadRefusal, hasStagedRefusedMessages, recoveringThreadRefusal, REFUSAL_MESSAGE_DESTINATION, startRefusalReturn, writeThreadRefusal } from './refusals';
 import type { ThreadState, ThreadBinding, ThreadEnrollment, SqlRow, ThreadEnrollmentState, ThreadEnrollmentDependencies, ThreadEnrollmentHandlers } from './contracts';
 
@@ -213,6 +214,7 @@ export function createThreadEnrollmentHandlers({
       const binding = state.getBinding(checkedParentChannelId);
       if (!binding || !bindingMatchesExpected(binding, expectedBinding || null)) return 0;
       clearHeldThreadsForParent(state, checkedParentChannelId);
+      endTownHallHoldsForBinding(state, binding, TOWN_HALL_HOLD_END.UNBOUND);
       const rows = state.db.prepare('SELECT thread_id FROM thread_enrollments WHERE parent_channel_id=? AND active=1 ORDER BY thread_id')
         .all(checkedParentChannelId);
       if (!rows.length) return 0;
@@ -238,6 +240,7 @@ export function createThreadEnrollmentHandlers({
     // The caller holds the transaction, so the owed messages settle in the same commit as the retirement.
     retireDeletedThread(state, threadId) {
       clearHeldThread(state, threadId);
+      endTownHallHoldsForThread(state, threadId);
       endThreadRefusal(state, threadId, REFUSAL_MESSAGE_DESTINATION.RETIRED);
       const existing = handlers.getThreadEnrollment(state, threadId);
       if (!existing?.active) return null;

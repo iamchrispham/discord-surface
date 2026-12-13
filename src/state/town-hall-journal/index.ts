@@ -27,8 +27,8 @@ export function createTownHallJournalHandlers(deps: TownHallJournalDependencies)
       getBroadcast(deps, state, journalKey),
     listTownHallBroadcasts: (state: TownHallJournalStateStore) =>
       listBroadcasts(deps, state),
-    authorizeTownHallChild: (state: TownHallJournalStateStore, child: TownHallChildPacket) =>
-      authorizeChild(deps, state, child)
+    authorizeTownHallChild: (state: TownHallJournalStateStore, child: TownHallChildPacket, machineId?: string | null) =>
+      authorizeChild(deps, state, child, machineId)
   };
 }
 

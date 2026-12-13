@@ -303,11 +303,11 @@ test('current peer destination keeps one source owner and the declared consumers
   const counts = {};
   for (const file of fs.readdirSync(root, { recursive: true }).filter(entry => /\.[cm]?[jt]sx?$/.test(entry))) {
     const content = fs.readFileSync(path.join(root, file), 'utf8');
-    const count = [...content.matchAll(/\bcurrentPeerDestination\b/g)].length;
+    const count = [...content.matchAll(/\b(?:currentPeerDestination|peerDestinationState)\b/g)].length;
     if (count) counts[file] = count;
   }
   assert.deepEqual(counts, {
-    'peer/resolution.ts': 1,
+    'peer/resolution.ts': 3,
     'peer/service.js': 2,
     'state/message-intake.js': 2,
     'state/town-hall-journal/authorization.ts': 2,

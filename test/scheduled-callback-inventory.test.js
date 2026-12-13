@@ -281,6 +281,7 @@ const GUARDED_SITES = {
   'queued owner work abort': 'settles the entry, and the message stays a candidate for the next reconciliation',
   'recovery hand-off': 'catches every failed task and queues it again until stop, which leaves it to the next startup\'s recovery',
   'refused thread return': 're-arms after a read or write fails and keeps the durable refusal schedule',
+  'town hall hold retry': 're-arms after a failed pass and leaves retained children available to the next pass',
   'refused thread request deadline': 'only aborts the scoped history request',
   'reply delivery abort': `${HANDOFF}: the reply is settled the way a restart settles it`,
   'reply reconciliation retry': `${HANDOFF}: the batch stays queued until its reads succeed`,
@@ -360,6 +361,10 @@ const LOGGED_CATCHES = {
   },
   'src/discord/thread-enrollment.ts': {
     'Return failed for refused thread': 'the stored refusal still owns the copies and schedules the next return'
+  },
+  'src/discord/town-hall-hold-recovery.js': {
+    'Town hall hold retry failed for': 'rolls back intake and moves the saved child to its next try',
+    'Could not reschedule town hall hold': 'leaves the saved child due and schedules another pass in a minute'
   }
 };
 

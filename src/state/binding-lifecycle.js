@@ -3,6 +3,7 @@
 const path = require('node:path');
 const { READINESS_RECEIPT_KIND, isExactReadinessRepeat, newestFenceReceipt } = require('./readiness-receipts');
 const { OUT_OF_RANGE_ROWS, rowsListingOutOfRange } = require('./out-of-range-rows');
+const { endTownHallHoldsForBinding, TOWN_HALL_HOLD_END } = require('../../dist/state/town-hall-journal/held-children');
 
 function createBindingLifecycleHandlers({
   ADOPTION_REFUSAL_DETAILS,
@@ -177,6 +178,7 @@ function createBindingLifecycleHandlers({
         }
         this.db.prepare(`UPDATE bindings SET guild_id=?, provider=?, native_id=?, workspace=?, session_root=?, endpoint=?, category_id=?, readiness=?, generation=?, active=1, updated_at=? WHERE channel_id=?`)
           .run(input.guildId, input.provider, input.nativeId, input.workspace, input.sessionRoot, input.endpoint, input.categoryId, READINESS.PENDING, generation, now(), channelId);
+        endTownHallHoldsForBinding(this, current, TOWN_HALL_HOLD_END.REBOUND);
         this.receipt(null, 'rebound', { channelId, conductorId: input.conductorId, generation, intakeCutoff: intakeCutoff || undefined });
         if (ordinary && !input.conductorId && !input.repoKey) {
           this.receipt(null, ORDINARY_RECEIPT_KINDS.BOUND, {
@@ -361,6 +363,7 @@ function createBindingLifecycleHandlers({
       }
       this.db.prepare(`UPDATE bindings SET native_id=?, workspace=?, session_root=?, endpoint=?, readiness=?, generation=?, updated_at=? WHERE channel_id=? AND provider=? AND conductor_id=? AND generation=? AND native_id=?`)
         .run(input.nativeId, input.workspace, input.sessionRoot, input.endpoint, READINESS.PENDING, generation, updatedAt, channelId, provider, conductorId, fromGeneration, fromNativeId);
+      endTownHallHoldsForBinding(this, current, TOWN_HALL_HOLD_END.HANDOFF);
       if (custodySnapshot) {
         conductorCustodyHandlers.verifySnapshotAndTransfer(this, custodySnapshot, custodyRequest, updatedAt);
       }
