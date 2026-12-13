@@ -7,6 +7,7 @@ const { KINDS } = require('../agent-message');
 const { readinessFence } = require('./agent-completion');
 const { READINESS_RECEIPT_KIND, exactReadinessRepeats } = require('./readiness-receipts');
 const { acquireMaintenanceLock, otherStoreOpeners, removeOrReport } = require('./maintenance-lock');
+const { withinStoreReadDeadline } = require('./store-read-deadline');
 
 const JOURNAL_SUFFIXES = Object.freeze(['-journal', '-wal', '-shm']);
 // A discord id after every cutoff, so each candidate is also judged as if it arrived after recovery.
@@ -75,10 +76,11 @@ function survivingReceiptsMatch(original, compacted, removed) {
   return next.done === true;
 }
 
-function verifyCompacted({ dbPath, outputPath, removed, before, inputs }) {
+// Only the opens are bounded: the checks after them read whole stores, and their time grows with the store.
+function verifyCompacted({ dbPath, outputPath, removed, before, inputs, readTimeoutMs }) {
   const failures = [];
-  const original = new DatabaseSync(dbPath, { readOnly: true });
-  const compacted = new DatabaseSync(outputPath, { readOnly: true });
+  const [original, compacted] = withinStoreReadDeadline('compact-store', () =>
+    [new DatabaseSync(dbPath, { readOnly: true }), new DatabaseSync(outputPath, { readOnly: true })], readTimeoutMs);
   try {
     const integrity = compacted.prepare('PRAGMA integrity_check').all().map(row => Object.values(row)[0]);
     if (integrity.length !== 1 || integrity[0] !== 'ok') failures.push(`integrity_check: ${integrity.slice(0, 3).join('; ')}`);
@@ -95,7 +97,8 @@ function verifyCompacted({ dbPath, outputPath, removed, before, inputs }) {
     if (schema(original) !== schema(compacted)) failures.push('schema version differs from the original');
     try {
       const { SurfaceState } = require('../state');
-      new SurfaceState(outputPath, { readOnly: true, requireCurrentSchema: true }).close();
+      new SurfaceState(outputPath, { readOnly: true, requireCurrentSchema: true,
+        readDeadline: { command: 'compact-store', timeoutMs: readTimeoutMs } }).close();
     } catch (error) { failures.push(`store open check: ${error?.message}`); }
     if (failures.length) throw new Error(`compacted store failed its checks: ${failures.join('; ')}`);
     return { integrity: 'ok', fenceAnswersCompared: before.length, schema: schema(compacted) };
@@ -105,9 +108,50 @@ function verifyCompacted({ dbPath, outputPath, removed, before, inputs }) {
   }
 }
 
+function onCopy(file, step, call) {
+  try { return call(); }
+  catch (error) { throw new Error(`${file} could not be ${step} (${error?.code || error?.message}); nothing was replaced`, { cause: error }); }
+}
+
+// Non-blocking and type-checked, so a pipe or directory swapped in for the copy is refused rather than waited on or renamed over the store.
+function syncedDescriptor(file, allowDirectory = false) {
+  const open = () => fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+  // The folder is synced after the rename, when the store has been replaced.
+  const descriptor = allowDirectory ? open() : onCopy(file, 'opened for its sync', open);
+  try {
+    const stat = fs.fstatSync(descriptor);
+    if (!stat.isFile() && !(allowDirectory && stat.isDirectory())) throw new Error(`${file} is not a regular file; nothing was replaced`);
+    fs.fsyncSync(descriptor);
+    return descriptor;
+  } catch (error) {
+    fs.closeSync(descriptor);
+    throw error;
+  }
+}
+
 function fsyncPath(file) {
-  const descriptor = fs.openSync(file, 'r');
-  try { fs.fsyncSync(descriptor); } finally { fs.closeSync(descriptor); }
+  fs.closeSync(syncedDescriptor(file, true));
+}
+
+function sameInode(left, right) {
+  try {
+    const [a, b] = [fs.lstatSync(left), fs.lstatSync(right)];
+    return a.dev === b.dev && a.ino === b.ino;
+  } catch { return false; }
+}
+
+function putOriginalBack(dbPath, backupPath, changed) {
+  try { fs.renameSync(backupPath, dbPath); }
+  catch (error) {
+    throw new Error(`${changed} and putting the original store back failed (${error?.code || error?.message}): the original is intact at ${backupPath}; `
+      + `stop every process that uses the store and rename it over ${dbPath}`, { cause: error });
+  }
+  try { fs.linkSync(dbPath, backupPath); }
+  catch (error) {
+    throw new Error(`${changed}, so the original store is back in place, but keeping its backup at ${backupPath} failed (${error?.code || error?.message})`,
+      { cause: error });
+  }
+  throw new Error(`${changed}, so the original store is back in place; its backup is kept at ${backupPath}`);
 }
 
 function swapIn({ dbPath, outputPath, identity, stamp }) {
@@ -115,11 +159,28 @@ function swapIn({ dbPath, outputPath, identity, stamp }) {
   if (fileIdentity(dbPath) !== identity) throw new Error('the store changed during compaction; nothing was replaced');
   const journal = JOURNAL_SUFFIXES.map(suffix => `${dbPath}${suffix}`).find(file => fs.existsSync(file));
   if (journal) throw new Error(`${journal} exists; nothing was replaced`);
-  fs.chmodSync(outputPath, 0o600);
-  fsyncPath(outputPath);
+  onCopy(outputPath, 'set to mode 600', () => fs.chmodSync(outputPath, 0o600));
+  // Held open to the comparison, so the synced copy's inode cannot be reused by whatever replaces its name.
+  const synced = syncedDescriptor(outputPath);
   const backupPath = `${dbPath}.before-compact-${stamp}`;
-  fs.linkSync(dbPath, backupPath);
-  fs.renameSync(outputPath, dbPath);
+  try {
+    fs.linkSync(dbPath, backupPath);
+    try { fs.renameSync(outputPath, dbPath); }
+    catch (error) {
+      const failed = `replacing the store with ${outputPath} failed (${error?.code || error?.message})`;
+      // Removed only while it is a second name for the store, so it is never the last name of the original.
+      if (!sameInode(dbPath, backupPath)) throw new Error(`${failed}; the original store is kept at ${backupPath}`, { cause: error });
+      removeOrReport(backupPath);
+      throw new Error(`${failed}; nothing was replaced`, { cause: error });
+    }
+    const copy = fs.fstatSync(synced);
+    let placed;
+    try { placed = fs.lstatSync(dbPath); }
+    catch (error) { putOriginalBack(dbPath, backupPath, `the store path could not be read after the swap (${error?.code || error?.message})`); }
+    if (placed.dev !== copy.dev || placed.ino !== copy.ino) {
+      putOriginalBack(dbPath, backupPath, 'what is at the store path after the swap is not the compacted copy that was checked');
+    }
+  } finally { fs.closeSync(synced); }
   try { fsyncPath(path.dirname(dbPath)); }
   catch (error) {
     // Still a failure for scripts, but worded so the operator neither swaps again nor restores.
@@ -131,7 +192,7 @@ function swapIn({ dbPath, outputPath, identity, stamp }) {
   return backupPath;
 }
 
-async function compactStore({ dbPath, swap = false, gatewayStatus }) {
+async function compactStore({ dbPath, swap = false, gatewayStatus, readTimeoutMs }) {
   if (!fs.existsSync(dbPath)) throw new Error(`state database is missing: ${dbPath}`);
   const lock = acquireMaintenanceLock(dbPath);
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
@@ -140,7 +201,7 @@ async function compactStore({ dbPath, swap = false, gatewayStatus }) {
   try {
     assertGatewayStopped(gatewayStatus());
     assertAlone(dbPath);
-    const source = new DatabaseSync(dbPath);
+    const source = withinStoreReadDeadline('compact-store', () => new DatabaseSync(dbPath), readTimeoutMs);
     let identity;
     try {
       // The first read rolls back a hot journal before the copy reads any page.
@@ -149,7 +210,7 @@ async function compactStore({ dbPath, swap = false, gatewayStatus }) {
       await backup(source, copyPath);
     } finally { source.close(); }
     const beforeBytes = fs.statSync(dbPath).size;
-    const copy = new DatabaseSync(copyPath);
+    const copy = withinStoreReadDeadline('compact-store', () => new DatabaseSync(copyPath), readTimeoutMs);
     let removed;
     let before;
     let inputs;
@@ -172,8 +233,8 @@ async function compactStore({ dbPath, swap = false, gatewayStatus }) {
       copy.prepare('VACUUM INTO ?').run(outputPath);
     } finally { copy.close(); }
     fs.rmSync(copyPath, { force: true });
-    const checks = verifyCompacted({ dbPath, outputPath, removed, before, inputs });
-    const afterBytes = fs.statSync(outputPath).size;
+    const checks = verifyCompacted({ dbPath, outputPath, removed, before, inputs, readTimeoutMs });
+    const afterBytes = onCopy(outputPath, 'read for its size', () => fs.statSync(outputPath).size);
     const report = {
       db: dbPath,
       before: { bytes: beforeBytes, ...beforeCounts },
