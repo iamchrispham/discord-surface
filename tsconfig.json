@@ -103,6 +103,7 @@
     "src/direct-post/delivery-identity.ts",
     "src/direct-post/request-values.ts",
     "src/operator-mention.ts",
+    "src/hidden-characters.ts",
     "src/decision-canonical.ts",
     "src/decision-canonical/contracts.ts",
     "src/decision-canonical/module-loader.ts",

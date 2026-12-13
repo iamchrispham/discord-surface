@@ -30,7 +30,7 @@ it runs, it records a marker for that binding, never older than the binding's ad
 A thread created after the marker is read from its creation or the current binding's Discord
 fence, whichever came later. The first eligible message is kept whether it arrives before or
 after the thread-created event. At startup, the Gateway requests one active thread listing per
-server. It scans each active bound text channel for active public threads the operator created
+server with an active bound parent. It scans each active bound text channel for active public threads the operator created
 after the marker. After a fenced transition, an earlier recorded marker still qualifies a
 thread for discovery. The current fence limits which messages it can take in.
 Archived threads are excluded. A failed startup listing skips discovery for the bound channels on
@@ -76,12 +76,40 @@ eligible messages belong to a discoverable thread, the binding change wakes the 
 it reads that parent's active threads and their history without waiting for another Discord
 event. This covers reactivation after unbind and handoff, even if the Gateway never held the
 message. The Gateway's intake poll detects a missed wake. Discovery runs in a pass of its own
-that reads the parent, lists its active threads, and reads newly enrolled threads. It leaves
+that reads the parent, makes one active thread listing request for its server, and reads newly enrolled threads. It leaves
 previously enrolled threads to their own recovery. A full recovery pass reads enrolled threads
 before discovery and leaves the scan due if the pass runs out of time. If a listing fails or times
 out, discovery retries on the existing backoff. A successful scan completes discovery for that
 generation unless another thread exceeds the hold limit. When the Gateway cannot scan a parent
 with an outstanding overflow, it logs the reason and clears that request.
+
+After a reconnect that starts a new Discord session, the Gateway lists active threads again
+([#691](https://github.com/iamchrispham/discord-surface/issues/691)).
+The first ready connection uses the startup listing, even if earlier login attempts failed.
+Discord replays missed events when it resumes a session, so a resume adds zero listings.
+A new session adds one listing request per server with bound parents. Reconnect discovery
+reads a parent at most once per scan when a listed thread has no enrollment and qualifies by its own
+metadata, even if the permission check then refuses access. A scan that joins a listing already in
+progress, such as overflow recovery during a reconnect, reads the parent for itself as it does
+without a reconnect. While access stays refused, each
+new session repeats one read for each such parent, bounded by the number of bound parents.
+When every listed thread is already enrolled or excluded by its metadata, reconnect discovery
+adds zero parent or history reads. This held with 0, 1, 50, or 500 enrolled threads in one server
+and no other listed threads. Ordinary recovery still reads previously enrolled routes. Discovery
+recovers the history of each new enrollment within the existing limits. A single new thread in one server
+added one listing, one parent read, two thread lookups, and one history read in the comparison
+fixture.
+
+Each server has at most one reconnect listing in flight. New sessions that arrive during a
+scan coalesce into one repeat after it. A binding scan can share a listing still in flight.
+After a listing finishes or fails, a later scan makes a fresh request. Failed reconnect listings
+log the server and retry independently of enrolled intake. Retries start at one second and
+double up to one minute. A Discord rate-limit response can postpone the next request.
+
+Stopping the Gateway drops queued repeats and aborts the listing wait and its request signal.
+Stop does not wait for an outstanding parent or history read. The client can complete those
+requests after stop returns. Their replies do not enroll a thread, deliver a message, or write
+to the store. The next startup recovers from saved state and Discord history.
 
 After discovery enrolls a thread, HTTP 500, 503, or 429, a timeout, a connection reset, or an
 expired read deadline leaves its first lookup or history read pending. The thread retries on
@@ -94,9 +122,11 @@ after access returns is tracked in [#693](https://github.com/iamchrispham/discor
 Discord's Unknown Channel response retires the thread.
 
 A thread that predates the discovery marker needs a held-message record or an eligible live message
-to enroll. A thread that reopens after a completed listing may wait for a live event if the Gateway
-missed the event that would enroll it
-([#691](https://github.com/iamchrispham/discord-surface/issues/691)).
+to enroll. If the Gateway misses the event on a connection that never drops, or the event is
+missing from a resumed session's replay, the message can wait for the next listing or live event.
+Post another message to trigger enrollment, or restart the Gateway to list active threads again.
+The discovery marker still applies. If the thread is too old for discovery, resend the missed
+message after `thread-enroll` has made the route ready.
 An unbind on its own leaves
 the held messages without a destination. The Gateway names them when it next handles the
 list or stops.
@@ -1878,7 +1908,9 @@ The question module is maintained separately and is not published with this pack
 missing, is not a regular file, cannot be read or loaded, or lacks its `resolveStateRoot` or
 `canonicalPathsFor` function, `decision-present` exits with status 1 before it registers or posts
 anything. The one-line error names the path, the reason, the default install path and
-`--canonical-cli`. If the module file changes while the question is being prepared, the command
+`--canonical-cli`. Module paths escape control characters, format characters, and line and
+paragraph separators. Error details taken from the question command's stderr remove those
+characters before truncation. If the module file changes while the question is being prepared, the command
 refuses with `Question module at "<path>" changed while the question was being prepared. Run the
 command again.` Nothing is registered or posted. Retry once the module is stable.
 

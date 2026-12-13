@@ -1,3 +1,4 @@
+import { escapeHiddenCharacters } from '../hidden-characters';
 import { CanonicalRouteError } from './contracts';
 
 const DEFAULT_MODULE = '~/.claude/skills/phone-notify/scripts/tg-canonical.mjs';
@@ -51,8 +52,7 @@ async function loadOwner(url) {
 `;
 
 function displayModulePath(executable: string): string {
-  return JSON.stringify(executable).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, character =>
-    character.split('').map(unit => '\\u' + unit.charCodeAt(0).toString(16).padStart(4, '0')).join(''));
+  return escapeHiddenCharacters(JSON.stringify(executable));
 }
 
 export class QuestionModuleChangedError extends CanonicalRouteError {

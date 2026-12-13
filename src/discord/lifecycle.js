@@ -34,7 +34,7 @@ function createGatewayLifecycleHandlers({
     this.ready = false;
     this.starting = true;
     this.started = false;
-    this.startupReadyConnection = null;
+    this.readyConnection = null;
     this.setTransportReady(false);
     this.notSubmittedFollowUp.resetUnreadableNoticeLog();
     const loginConnection = this.connectionEpoch;
@@ -45,7 +45,7 @@ function createGatewayLifecycleHandlers({
       this.discordToken = token;
       await this.client.login(token);
       if (!this.isCurrentLifecycle(epoch)) throw recoveryError(CODEX_VALIDATION_KINDS.STOPPED, 'Discord startup was stopped during login');
-      if (loginConnection === this.connectionEpoch) this.startupReadyConnection = loginConnection;
+      if (loginConnection === this.connectionEpoch) this.readyConnection = loginConnection;
       try {
         await this.registerApplicationCommand();
       } catch (error) {
@@ -97,7 +97,7 @@ function createGatewayLifecycleHandlers({
       }
       if (hasEndpointUnavailableBinding) this.ready = true;
       this.started = true;
-      this.setTransportReady(this.startupReadyConnection === this.connectionEpoch);
+      this.setTransportReady(this.readyConnection === this.connectionEpoch);
       if (recovery.error) this.handOffFailedRecovery('startup', epoch);
       this.flushLegacyParentReconciliation();
       this.resolveInteractionRecovery(this.transportReady);
@@ -130,7 +130,7 @@ function createGatewayLifecycleHandlers({
     finally {
       if (this.startPromise === startPromise) this.startPromise = null;
       this.starting = false;
-      this.startupReadyConnection = null;
+      if (!this.started) this.readyConnection = null;
       if (!this.started) this.ready = false;
       if (!this.started) this.setTransportReady(false);
       if (!this.started) this.resolveInteractionRecovery(false);
@@ -142,6 +142,7 @@ function createGatewayLifecycleHandlers({
     stoppedGateways.add(this);
     this.lifecycleEpoch += 1;
     this.connectionEpoch += 1;
+    this.readyConnection = null;
     this.stopping = true;
     this.started = false;
     this.setTransportReady(false);
@@ -149,6 +150,7 @@ function createGatewayLifecycleHandlers({
     invalidateReconciliationWaiters(this.client);
     for (const timer of this.liveAttachmentRecoveryTimers) clearImmediate(timer);
     this.liveAttachmentRecoveryTimers.clear();
+    this.reconnectThreadDiscovery.clear();
     this.recoveryHandoff.clear();
     for (const channelId of this.attachmentIntakeBlockedChannels) this.consumer.releaseIntake(channelId);
     this.attachmentIntakeBlockedChannels.clear();
