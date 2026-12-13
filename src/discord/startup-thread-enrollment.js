@@ -1,6 +1,6 @@
 'use strict';
 
-const { caughtError } = require('./recovery-fetch');
+const { caughtError, discordRateLimit } = require('./recovery-fetch');
 const { discardHeldThread, heldThreadTrigger, pruneHeldThreads } = require('./held-thread-enrollment');
 const {
   autoEnrollmentBindingCutoff, autoEnrollmentCutoff, enrollPublicThread, isAutoEnrollableThread, ThreadQualificationError
@@ -24,14 +24,37 @@ function skipThreadDiscovery(gateway, binding, reason) {
   }
 }
 
-function listActiveThreads(client, guildId, signal, deadline, wait) {
+const activeListings = new WeakMap();
+
+function listActiveThreads(gateway, guildId, signal, deadline, wait) {
   const { Routes } = require('discord.js');
-  const request = new AbortController();
-  const requestSignal = AbortSignal.any([signal, request.signal]);
-  return wait(async () => {
-    const { threads } = await client.rest.get(Routes.guildActiveThreads(guildId), { signal: requestSignal });
-    return Map.groupBy(threads, thread => thread?.parent_id);
-  }, signal, deadline, () => request.abort());
+  let guilds = activeListings.get(gateway);
+  if (!guilds) activeListings.set(gateway, guilds = new Map());
+  let controller;
+  return wait(() => {
+    const existing = guilds.get(guildId);
+    if (existing && (existing.retryAt === null || Date.now() < existing.retryAt)) return existing.response;
+    if (signal.aborted) throw signal.reason;
+
+    controller = new AbortController();
+    const requestSignal = AbortSignal.any([signal, controller.signal]);
+    const listing = { retryAt: null, response: null };
+    listing.response = Promise.resolve().then(async () => {
+      requestSignal.throwIfAborted();
+      const { threads } = await gateway.client.rest.get(Routes.guildActiveThreads(guildId), { signal: requestSignal });
+      requestSignal.throwIfAborted();
+      return Map.groupBy(threads, thread => thread?.parent_id);
+    }).catch(error => {
+      const delay = discordRateLimit(error)?.retryAfterMs;
+      if (delay > 0) listing.retryAt = Date.now() + delay;
+      throw error;
+    }).finally(() => {
+      // Only the REST promise can release the guild slot. A caller's timeout can finish before that promise.
+      if (listing.retryAt === null) guilds.delete(guildId);
+    });
+    guilds.set(guildId, listing);
+    return listing.response;
+  }, signal, deadline, () => controller?.abort());
 }
 
 async function scanBoundParent(gateway, { binding, marker }, epoch, signal, deadline, wait, listThreads, discovered) {
@@ -89,14 +112,14 @@ async function scanBoundParent(gateway, { binding, marker }, epoch, signal, dead
       } catch (error) {
         if (error instanceof ThreadQualificationError && current()) discardHeldThread(gateway, thread.id, channelId);
         else failure ||= caughtError(error);
-        gateway.logger(`startup thread enrollment for ${thread.id} failed: ${caughtError(error).message}`);
+        gateway.logger(`Discord thread discovery enrollment for ${thread.id} failed: ${caughtError(error).message}`);
       }
     }
     if (!failure && current()) complete();
     return failure;
   } catch (error) {
     if (gateway.isCurrentLifecycle(epoch)) {
-      gateway.logger(`startup thread scan for ${channelId} failed: ${caughtError(error).message}`);
+      gateway.logger(`Discord thread discovery for ${channelId} failed: ${caughtError(error).message}`);
     }
     return caughtError(error);
   }
@@ -107,7 +130,7 @@ async function scanEnrollmentParents(gateway, boundParents, epoch, signal, deadl
   const guildListings = new Map();
   const listThreads = guildId => {
     if (!guildListings.has(guildId)) {
-      guildListings.set(guildId, listActiveThreads(gateway.client, guildId, signal, deadline, wait));
+      guildListings.set(guildId, listActiveThreads(gateway, guildId, signal, deadline, wait));
     }
     return guildListings.get(guildId);
   };
@@ -165,4 +188,4 @@ function discoverPendingThreads(gateway, scope, epoch, signal, deadline, wait, d
   });
 }
 
-module.exports = { discoverPendingThreads, needsThreadDiscovery, scanStartupThreads, skipThreadDiscovery };
+module.exports = { canDiscoverThreads, discoverPendingThreads, needsThreadDiscovery, scanEnrollmentParents, scanStartupThreads, skipThreadDiscovery };

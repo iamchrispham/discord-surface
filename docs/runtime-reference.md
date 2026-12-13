@@ -30,7 +30,7 @@ it runs, it records a marker for that binding, never older than the binding's ad
 A thread created after the marker is read from its creation or the current binding's Discord
 fence, whichever came later. The first eligible message is kept whether it arrives before or
 after the thread-created event. At startup, the Gateway requests one active thread listing per
-server. It scans each active bound text channel for active public threads the operator created
+server with an active bound parent. It scans each active bound text channel for active public threads the operator created
 after the marker. After a fenced transition, an earlier recorded marker still qualifies a
 thread for discovery. The current fence limits which messages it can take in.
 Archived threads are excluded. A failed startup listing skips discovery for the bound channels on
@@ -76,12 +76,26 @@ eligible messages belong to a discoverable thread, the binding change wakes the 
 it reads that parent's active threads and their history without waiting for another Discord
 event. This covers reactivation after unbind and handoff, even if the Gateway never held the
 message. The Gateway's intake poll detects a missed wake. Discovery runs in a pass of its own
-that reads the parent, lists its active threads, and reads newly enrolled threads. It leaves
+that reads the parent, makes one active thread listing request for its server, and reads newly enrolled threads. It leaves
 previously enrolled threads to their own recovery. A full recovery pass reads enrolled threads
 before discovery and leaves the scan due if the pass runs out of time. If a listing fails or times
 out, discovery retries on the existing backoff. A successful scan completes discovery for that
 generation unless another thread exceeds the hold limit. When the Gateway cannot scan a parent
 with an outstanding overflow, it logs the reason and clears that request.
+
+After a reconnect that starts a new Discord session, the Gateway lists active threads again
+([#691](https://github.com/iamchrispham/discord-surface/issues/691)).
+Discord replays missed events when it resumes a session, so a resume adds zero listings.
+A new session adds one listing request per server with bound parents, plus parent and thread
+reads for the discovered routes. With 1, 50, or 500 parents in one server this is one listing
+request in each case. Across ten servers with a binding in each, 50 or 500 parents cost ten
+requests. One parent can occupy only one server and costs one request. The binding command
+accepts parents in the configured server.
+
+Each server has at most one active listing request. New sessions that arrive during a scan
+coalesce into one repeat after it. A failed listing logs the server and retries independently
+of reconnect and enrolled intake. Retries start at one second and double up to one minute.
+A Discord rate-limit response can postpone the next request beyond that interval.
 
 After discovery enrolls a thread, HTTP 500, 503, or 429, a timeout, a connection reset, or an
 expired read deadline leaves its first lookup or history read pending. The thread retries on
@@ -94,9 +108,11 @@ after access returns is tracked in [#693](https://github.com/iamchrispham/discor
 Discord's Unknown Channel response retires the thread.
 
 A thread that predates the discovery marker needs a held-message record or an eligible live message
-to enroll. A thread that reopens after a completed listing may wait for a live event if the Gateway
-missed the event that would enroll it
-([#691](https://github.com/iamchrispham/discord-surface/issues/691)).
+to enroll. If the Gateway misses the event on a connection that never drops, or the event is
+missing from a resumed session's replay, the message can wait for the next listing or live event.
+Post another message to trigger enrollment, or restart the Gateway to list active threads again.
+The discovery marker still applies. If the thread is too old for discovery, resend the missed
+message after `thread-enroll` has made the route ready.
 An unbind on its own leaves
 the held messages without a destination. The Gateway names them when it next handles the
 list or stops.
