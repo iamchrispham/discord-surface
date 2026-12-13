@@ -8,7 +8,6 @@ const path = require('node:path');
 const { createRequire } = require('node:module');
 const { compileFunction } = require('node:vm');
 const { setTimeout: delay } = require('node:timers/promises');
-const { ChannelType } = require('discord.js');
 
 const { SurfaceState, READINESS } = require('../src/state');
 const { createBindingWakeController } = require('../src/cli');
@@ -17,7 +16,7 @@ const { DiscordGateway } = require('../src/discord');
 const { ClaudeProvider, postUnixJson, probeClaudeChannel } = require('../src/native');
 const { recordNativeAcknowledgment } = require('../src/acknowledgment');
 
-const NATIVE_ID = '79e3da8e-94b4-4aff-8f88-b45b3a451dd1';
+const { listenerWakeFixture, acknowledgeNotifications, NATIVE_ID } = require('./helpers/claude-reoffer-fixture.cjs');
 const OTHER_NATIVE_ID = '44444444-4444-4444-8444-444444444444';
 const FIRST_INSTANCE = '11111111-1111-4111-8111-111111111111';
 const SECOND_INSTANCE = '22222222-2222-4222-8222-222222222222';
@@ -25,119 +24,6 @@ const THIRD_INSTANCE = '33333333-3333-4333-8333-333333333333';
 const REOFFER_DELAYS = [1000, 2000, 4000, 8000, 16000, 32000, 60000, 60000, 60000];
 const FIRST_ACK = { recorded: true, duplicate: false };
 const DUPLICATE_ACK = { recorded: false, duplicate: true };
-
-function acknowledgeNotifications(state, ids) {
-  return ids.map(id => {
-    const { nativeId, generation } = state.getMessage(id);
-    const { recorded, duplicate } = recordNativeAcknowledgment(state, {
-      provider: 'claude', messageId: id, nativeId, generation
-    });
-    return { recorded, duplicate };
-  });
-}
-
-function listenerWakeFixture(t, { post, probe } = {}) {
-  const dir = fs.mkdtempSync('/tmp/claude-reoffer-wake-');
-  const state = new SurfaceState(path.join(dir, 'surface.sqlite'));
-  const endpoint = path.join(dir, 'listener.sock');
-  const secretFile = path.join(dir, 'unused');
-  fs.writeFileSync(secretFile, 'DISCORD_TOKEN=disposable-test-token\n', { mode: 0o600 });
-  state.setConfig({ operatorId: '900', guildId: '100', secretFile });
-  const bound = state.bind({
-    channelId: '101', guildId: '100', provider: 'claude', nativeId: NATIVE_ID, workspace: dir, endpoint
-  }, { intakeCutoff: '100' });
-  state.setIntakeBaseline(bound.channelId, '100', 'fixture');
-  state.markIntakeBoundary(bound.channelId, READINESS.READY);
-  state.setBindingReadiness(bound.channelId, READINESS.READY, 'listener ready', bound);
-  const discordChannel = {
-    id: bound.channelId, guildId: bound.guildId, type: ChannelType.GuildText,
-    permissionsFor: () => ({ has: () => true }), messages: { async fetch() { return { async react() {} }; } }
-  };
-  const client = Object.assign(new EventEmitter(), {
-    user: { id: 'bot' }, channels: { fetch: async () => discordChannel }, async login() {}, async destroy() {}
-  });
-  const gateway = new DiscordGateway({ state, client, fetchHistory: async (_channel, { after }) =>
-    state.listMessages().filter(message => !after || BigInt(message.id) > BigInt(after)).map(message => ({
-      id: message.id, guildId: '100', channelId: '101', author: { id: '900', bot: false },
-      content: message.content, attachments: []
-    })), providers: {
-    claude: new ClaudeProvider({ post, waitForReply: () => ({ stopped: true }) })
-  } });
-  const reconcile = gateway.reconcilePending.bind(gateway);
-  t.mock.method(gateway, 'reconcilePending', async (...args) => {
-    const result = await reconcile(...args);
-    // Exercise the schedule where dispatch settles before reconciliation returns.
-    await gateway.consumer.waitForNativeWork();
-    return result;
-  });
-  gateway.ready = true;
-  gateway.transportReady = true;
-  const errors = [];
-  const controllers = [];
-  let elapsed = 0;
-  const createWake = () => {
-    const controller = createBindingWakeController({
-      getGateway: () => gateway, isReady: () => gateway.ready,
-      isTransportReady: () => gateway.transportReady, isStopping: () => gateway.stopping,
-      probeClaudeChannel: probe,
-      elapsed: () => elapsed,
-      logger: error => errors.push(error)
-    });
-    controllers.push(controller);
-    return controller;
-  };
-  const wake = createWake();
-  let listener;
-  t.after(async () => {
-    const drained = Promise.all(controllers.map(controller => controller.stop()));
-    await gateway.stop();
-    await drained;
-    await listener?.stop();
-    state.close();
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
-  return {
-    dir, gateway, state, wake, createWake, errors,
-    elapse(ms) {
-      elapsed += ms;
-      t.mock.timers.tick(ms);
-    },
-    async startGateway() {
-      state.recoverAfterRestart();
-      await gateway.start(secretFile);
-      assert.equal(gateway.transportReady, true);
-      const current = state.getMessage('102');
-      assert.equal(state.currentMessageBinding(current).ready, true, JSON.stringify(state.getIntakeWatermark('101')));
-      await gateway.reconcilePending(new Date().toISOString(), { allowPaused: true, readyOnly: true });
-      wake.start();
-      await wake.wait();
-      assert.deepEqual(errors, []);
-    },
-    listenerIdentity() {
-      return probeClaudeChannel(endpoint, { nativeId: NATIVE_ID, generation: bound.generation, workspace: dir, endpoint });
-    },
-    reofferOutcomes() {
-      return state.listReceiptsOfKind('claude-reoffer-outcome').map(receipt => JSON.parse(receipt.detail));
-    },
-    async replaceListener(notification) {
-      await listener?.stop();
-      listener = new ClaudeChannel({ state, nativeId: NATIVE_ID, socketPath: endpoint, mcp: { notification } });
-      await listener.start();
-    },
-    enqueue(id) {
-      assert.equal(state.acceptDiscordMessage({
-        id, guildId: bound.guildId, channelId: bound.channelId, authorId: '900', isBot: false,
-        attachments: [], content: `Please handle request ${id}.`
-      }).accepted, true);
-      assert.equal(state.getMessage(id).state, 'accepted');
-    },
-    async trigger() {
-      wake.request();
-      await wake.wait();
-      assert.deepEqual(errors, []);
-    }
-  };
-}
 
 async function startRuntime(t, f, delivered) {
   const runtimePath = require.resolve('../src/cli/runtime-lifecycle');
@@ -1102,7 +988,8 @@ test('an unreadable no-write outcome time permits an immediate retry', { timeout
   assert.deepEqual(f.received, ['102']);
 });
 
-test('a lost response fences the listener verified after a replacement during POST', { timeout: 10000 }, async t => {
+test('a lost address refusal leaves the current listener eligible on the next wake', { timeout: 10000 }, async t => {
+  const original = [];
   const received = [];
   const later = [];
   let attempts = 0;
@@ -1110,27 +997,26 @@ test('a lost response fences the listener verified after a replacement during PO
     async post(...args) {
       if (++attempts !== 2) return postUnixJson(...args);
       await f.replaceListener(async event => received.push(event.params.meta.messageId));
-      await postUnixJson(...args);
-      throw Object.assign(new Error('response lost after notification'), { wrote: true });
+      const outcome = await postUnixJson(...args);
+      assert.equal(outcome.offerAddressRefused, true);
+      throw Object.assign(new Error('refusal response lost'), { wrote: true });
     }
   });
-  await f.replaceListener(async () => {});
+  await f.replaceListener(async event => original.push(event.params.meta.messageId));
   f.enqueue('102');
   await f.gateway.reconcilePending();
   await f.replaceListener(async () => assert.fail('the listener probed before the offer is replaced'));
   await f.trigger();
-  assert.deepEqual(received, ['102']);
+  assert.deepEqual(received, []);
   assert.deepEqual(f.reofferOutcomes().map(row => row.outcome), ['uncertain']);
 
   await f.trigger();
-  const restarted = f.createWake();
-  restarted.request();
-  await restarted.wait();
-  assert.equal(attempts, 2, 'neither a wake nor a restart sends to a possible recipient');
+  assert.deepEqual(received, ['102']);
   await f.replaceListener(async event => later.push(event.params.meta.messageId));
   await f.trigger();
-  assert.equal(attempts, 3);
+  assert.equal(attempts, 4);
   assert.deepEqual(later, ['102'], 'a later listener outside the uncertainty fence remains eligible');
+  assert.deepEqual(acknowledgeNotifications(f.state, [...original, ...received, ...later]), [FIRST_ACK, DUPLICATE_ACK, DUPLICATE_ACK]);
 });
 
 test('Gateway startup re-offers to a listener attached during the stop', { timeout: 10000 }, async t => {
@@ -1492,7 +1378,8 @@ test('a replacement after a probe of the original receives work on the next wake
   assert.equal(outcome.recipientListenerInstanceId, outcome.listenerInstanceId);
 });
 
-test('a queued wake respects the recipient when the listener changes after the probe', { timeout: 10000 }, async t => {
+test('a queued wake respects the retry wait when the listener changes after the probe', { timeout: 10000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const first = [];
   const second = [];
   let changed = false;
@@ -1515,10 +1402,15 @@ test('a queued wake respects the recipient when the listener changes after the p
 
   await f.trigger();
 
+  assert.deepEqual(second, []);
+  assert.deepEqual(f.reofferOutcomes().map(row => [row.outcome, row.addressRefused]), [['not_submitted', true]]);
+  f.elapse(1000);
+  await f.wake.wait();
   assert.deepEqual(second, ['102'], 'the listener that took the offer receives one notification');
-  assert.deepEqual(f.reofferOutcomes().map(outcome => outcome.outcome), ['submitted'], 'the recipient receipt fences the queued wake');
-  const [outcome] = f.reofferOutcomes();
-  assert.notEqual(outcome.recipientListenerInstanceId, outcome.listenerInstanceId);
+  const [, outcome] = f.reofferOutcomes();
+  assert.equal(outcome.outcome, 'submitted');
+  assert.equal(outcome.recipientListenerInstanceId, outcome.listenerInstanceId);
+  assert.deepEqual(acknowledgeNotifications(f.state, [...first, ...second]), [FIRST_ACK, DUPLICATE_ACK]);
 });
 
 test('a refused hand-over leaves the replacement eligible for the existing retry', { timeout: 10000 }, async t => {

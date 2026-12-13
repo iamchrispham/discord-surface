@@ -1,6 +1,7 @@
 // A listener runs the release it was started with, so the Gateway asks what it reads before writing a row older ones cannot.
 export const LISTENER_CAPABILITIES = Object.freeze({
-  threadDecisionAnswer: 'thread-decision-answer-v1'
+  threadDecisionAnswer: 'thread-decision-answer-v1',
+  addressedOffer: 'addressed-offer-v1'
 } as const);
 
 export type ListenerCapability = typeof LISTENER_CAPABILITIES[keyof typeof LISTENER_CAPABILITIES];
