@@ -1985,7 +1985,8 @@ class DiscordGateway {
     readyOnly = false,
     channelIds = null,
     messageIds = null,
-    onClaudeHandover
+    onClaudeHandover,
+    qualifiedThread = null
   } = {}) {
     const lifecycleEpoch = this.lifecycleEpoch;
     const connectionEpoch = this.connectionEpoch;
@@ -2007,7 +2008,8 @@ class DiscordGateway {
       readyOnly || allowPaused,
       channelIds,
       messageIds,
-      onClaudeHandover
+      onClaudeHandover,
+      qualifiedThread
     );
     try { return await this.recoveryPromise; }
     finally {

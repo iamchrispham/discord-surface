@@ -693,6 +693,48 @@ test('a committed return wakes a held parent request once and rollback never wak
   assert.deepEqual(readyEvents, [['pending', 'ready', false]]);
 });
 
+for (const [count, cachedAllowed, freshAllowed] of [[1, true, true], [50, true, true], [2, false, true], [2, true, false]]) {
+  test(`return permissions with ${count} copies, cache ${cachedAllowed}, fresh ${freshAllowed}`, async t => {
+    const f = await begin(t);
+    const messages = Array.from({ length: count }, (_, i) => f.message(String(101 + i), THREAD));
+    await keepWhileLocked(t, f, ...messages);
+    assert.deepEqual(keptMessages(f.state), messages.map(({ id }) => id));
+
+    const child = f.channels.get(THREAD);
+    child.permissionsFor = () => ({ has: () => cachedAllowed });
+    const rights = PermissionFlagsBits.ViewChannel | PermissionFlagsBits.ReadMessageHistory | PermissionFlagsBits.SendMessagesInThreads;
+    const responses = new Map([
+      [Routes.channel(THREAD), { id: THREAD, type: ChannelType.PublicThread, guild_id: 'guild', parent_id: '1000', thread_metadata: { locked: false } }],
+      [Routes.channel('1000'), { id: '1000', type: ChannelType.GuildText, guild_id: 'guild', permission_overwrites: [] }],
+      [Routes.guild('guild'), { id: 'guild', owner_id: 'owner', roles: [{ id: 'guild', permissions: freshAllowed ? rights.toString() : '0' }] }],
+      [Routes.guildMember('guild', 'bot'), { roles: [] }]
+    ]);
+    const requests = [];
+    const client = new Client({ intents: [], rest: { hashSweepInterval: 0, handlerSweepInterval: 0, async makeRequest(url) {
+      const route = new URL(url).pathname.replace(/^\/api\/v\d+/, '');
+      requests.push(route);
+      assert.ok(responses.has(route), route);
+      return new Response(JSON.stringify(responses.get(route)), { headers: { 'Content-Type': 'application/json' } });
+    } } });
+    Object.defineProperty(client, 'user', { value: { id: 'bot' } });
+    t.mock.method(client.channels, '_add', () => child);
+    const fetch = t.mock.method(client.channels, 'fetch', async id => f.channels.get(id));
+    f.gateway.client = client;
+    const before = f.calls.length;
+    f.fail(null);
+    await advance(t, f, MINUTE);
+    const history = f.calls.slice(before).filter(call => call.kind === 'history' && call.id === THREAD).length;
+    t.diagnostic(JSON.stringify({ copies: count, cachedAllowed, freshAllowed, qualificationRequests: requests.length,
+      historyRequests: history, cachedChannelLookups: fetch.mock.callCount() }));
+    assert.deepEqual(requests, [...responses.keys()]);
+    assert.equal(history, freshAllowed ? 1 : 0);
+    assert.equal(f.boundary(THREAD).state, freshAllowed ? 'ready' : 'unavailable');
+    assert.deepEqual(ids(f), freshAllowed ? messages.map(({ id }) => id) : []);
+    if (freshAllowed) assert.deepEqual(keptMessages(f.state), []);
+    else assert.deepEqual(keptMessages(f.state), messages.map(({ id }) => id));
+  });
+}
+
 test('a second refusal during history retains the schedule and does not admit a partial page', async t => {
   const f = await begin(t);
   post(f, '101');

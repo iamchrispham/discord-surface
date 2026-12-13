@@ -123,7 +123,12 @@ function createRefusedThreadRecovery(gateway, wait) {
       } finally { controller.abort(); }
     }
     if (recovered && online() && !parentSignal.aborted) {
-      await gateway.reconcilePending(undefined, { allowPaused: true, readyOnly: true, channelIds: [claim.enrollment.threadId] });
+      const threadId = claim.enrollment.threadId;
+      const channel = await attemptState.fetchChannel(threadId);
+      await gateway.reconcilePending(undefined, {
+        allowPaused: true, readyOnly: true, channelIds: [threadId],
+        qualifiedThread: { channel, binding: claim.binding }
+      });
     }
   }
 
