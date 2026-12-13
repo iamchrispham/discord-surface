@@ -97,6 +97,7 @@ test('both type gates register the extracted owners exactly once', () => {
 
 test('thread state writers and unavailable decisions stay in their enrollment owners', () => {
   const found = {};
+  const discovery = {};
   function check(directory) {
     for (const entry of fs.readdirSync(path.join(root, directory), { withFileTypes: true })) {
       const file = `${directory}/${entry.name}`;
@@ -109,6 +110,11 @@ test('thread state writers and unavailable decisions stay in their enrollment ow
           const spelling = node.expression.getText(tree);
           const values = [...node.arguments].map(argument => argument.getText(tree));
           const sql = /\.(?:prepare|exec)$/.test(spelling) ? literalText(node.arguments[0]) ?? values[0] ?? '' : '';
+          if (spelling === 'scanEnrollmentParents' ||
+              (file === 'src/discord/startup-thread-enrollment.js' &&
+                /^(isAutoEnrollableThread|assertPublicThreadMetadata|enrollPublicThread)$/.test(spelling))) {
+            (discovery[file] ??= []).push(spelling);
+          }
           if ((/\bmarkThreadBoundary$/.test(spelling) || spelling === 'boundary') &&
               values.some(value => /\b(UNAVAILABLE|failedThreadLookupState|failedDeliveryLookupState)\b|^'unavailable'$/.test(value))) {
             sites.push('unavailable');
@@ -138,6 +144,13 @@ test('thread state writers and unavailable decisions stay in their enrollment ow
       'state writer', 'state writer', 'refusal exit', 'state writer', 'refusal exit', 'state writer'
     ],
     'src/state/thread-enrollment/refusals.ts': ['refusal exit']
+  });
+  assert.deepEqual(discovery, {
+    'src/discord/reconnect-thread-discovery.js': ['scanEnrollmentParents'],
+    'src/discord/startup-thread-enrollment.js': [
+      'isAutoEnrollableThread', 'assertPublicThreadMetadata', 'enrollPublicThread',
+      'scanEnrollmentParents', 'scanEnrollmentParents'
+    ]
   });
 });
 
