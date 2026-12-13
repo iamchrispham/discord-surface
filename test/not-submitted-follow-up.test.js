@@ -694,8 +694,9 @@ test('a failure notice still posting when its channel is unbound keeps its try, 
   assert.deepEqual(h.state.listOwedFailureNotices(), []);
 });
 
-test('uncertain resolution does not wake the Gateway or publish a result when failure is refused', t => {
+test('uncertain resolution wakes a running Gateway only after settlement commits', t => {
   const h = harness(t);
+  const { GATEWAY_CAPABILITIES, requestGatewayRecovery } = require('../src/cli');
   for (const id of ['200', '201', '202']) {
     h.state.acceptDiscordMessage({ id, guildId: 'guild-1', channelId: 'channel-codex', authorId: 'operator-1', isBot: false, content: 'held' }, { ready: true });
     assert.equal(h.state.claimDispatch(id).claimed, true);
@@ -704,21 +705,28 @@ test('uncertain resolution does not wake the Gateway or publish a result when fa
   const paths = { stateDir: h.dir };
   const wakes = [];
   const printed = [];
+  const gatewayProcessStatus = () => ({ state: 'running', pid: 123,
+    capabilities: [GATEWAY_CAPABILITIES.messageSettlementWake] });
   const { recover } = createRecoveryCommands({
     required: (args, key) => args[key], openState: () => ({ paths, state: h.reopen() }), print: value => printed.push(value),
-    gatewayProcessStatus: () => ({ state: 'stopped' }), GATEWAY_CAPABILITIES: {},
-    requestGatewayRecovery: wakePaths => {
-      wakes.push([wakePaths, h.state.getMessage('200').state]);
-      return { requested: true };
-    }
+    gatewayProcessStatus, GATEWAY_CAPABILITIES,
+    requestGatewayRecovery: (wakePaths, options) => requestGatewayRecovery(wakePaths, {
+      ...options, status: gatewayProcessStatus, kill: (pid, signal) => {
+        wakes.push([pid, signal, ...['201', '202'].map(id => h.state.getMessage(id).state)]);
+      }
+    })
   });
   assert.throws(() => recover({ 'message-id': '200', resolution: 'failed' }), /delivery is still uncertain/);
   assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.UNCERTAIN);
   assert.deepEqual([wakes, printed], [[], []]);
   recover({ 'message-id': '201', resolution: 'not_submitted' });
   recover({ 'message-id': '202', resolution: 'submitted' });
-  assert.deepEqual(wakes, []);
+  assert.deepEqual(wakes, [
+    [123, 'SIGUSR2', MESSAGE_STATES.ACCEPTED, MESSAGE_STATES.UNCERTAIN],
+    [123, 'SIGUSR2', MESSAGE_STATES.ACCEPTED, MESSAGE_STATES.SUBMITTED]
+  ]);
   assert.deepEqual(printed.map(message => [message.id, message.state]), [['201', MESSAGE_STATES.ACCEPTED], ['202', MESSAGE_STATES.SUBMITTED]]);
+  assert.deepEqual(printed.map(message => message.gatewayWake?.requested), [true, true]);
 });
 
 test('a retry cut short by an oversized line stands the timer down, and a reconnect pass delivers the message', async t => {
@@ -1334,7 +1342,7 @@ test('a re-check after a failed settle read keeps the session held while its mes
   await until(() => thrown.length === 1, 'the settle read to throw');
   await h.gateway.consumer.waitForNativeWork();
   await advanceSeconds(t, 120);
-  assert.equal(h.gateway.recoveryHandoff.keys().includes('owner predecessors'), true);
+  assert.equal(h.gateway.recoveryHandoff.isPending(`owner hold codex:${CODEX_ID}`), true);
   assert.equal(h.state.getMessage('200').state, MESSAGE_STATES.SUBMITTED);
   assert.deepEqual(h.calls, [CODEX_ID]);
 });

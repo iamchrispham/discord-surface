@@ -169,10 +169,12 @@ countMessagesByState() {
       .map(row => [row.state, Number(row.count)]));
   },
 
-listMessagesInStates(states, includeMessageId) {
+listMessagesInStates(states, includeMessageId, owner) {
     const placeholders = states.map(() => '?').join(', ');
-    return this.readMessages(this.db.prepare(`SELECT discord_id FROM messages WHERE state IN (${placeholders}) OR discord_id=? ORDER BY created_at, rowid`)
-      .all(...states, includeMessageId).map(row => row.discord_id));
+    const ownerFilter = owner ? ' AND provider=? AND native_id=?' : '';
+    const ownerArgs = owner ? [owner.provider, owner.nativeId] : [];
+    return this.readMessages(this.db.prepare(`SELECT discord_id FROM messages WHERE (state IN (${placeholders})${ownerFilter})
+      OR discord_id=? ORDER BY created_at, rowid`).all(...states, ...ownerArgs, includeMessageId).map(row => row.discord_id));
   }
   };
 }

@@ -74,7 +74,7 @@ test('a legacy parent reconciliation whose read fails keeps its channels queued 
   assert.deepEqual({ queuedWhileLocked, queuedAfter }, { queuedWhileLocked: ['1000'], queuedAfter: [] });
 });
 
-test('hand-off work running when the Gateway stops is not run again after it starts in the same process', async t => {
+test('hand-off work running when the Gateway stops stays stopped when a new Gateway starts in the same process', async t => {
   const { HANDOFF_INITIAL_DELAY_MS, HANDOFF_MAX_DELAY_MS } = require('../src/discord/recovery-handoff');
   const { fixture } = require('./helpers/intake-recovery-fixture');
   const f = fixture(t);
@@ -92,7 +92,7 @@ test('hand-off work running when the Gateway stops is not run again after it sta
     t.mock.timers.tick(HANDOFF_INITIAL_DELAY_MS);
     assert.equal(runs, 1);
     t.mock.timers.reset();
-    await f.gateway.stop();
+    await f.reopen();
     await f.gateway.start(f.secret);
     t.mock.timers.enable({ apis: ['setTimeout'] });
     reject(new Error('database is locked'));

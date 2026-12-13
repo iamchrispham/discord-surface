@@ -5,6 +5,7 @@ const { createTransportRecoveryWaiter } = require('./discord/transport-recovery-
 const { createTransportRecoveryHandlers } = require('./discord/transport-recovery');
 const { createRefusedThreadRecovery } = require('./discord/refused-thread-recovery');
 const { discoverPendingThreads, needsThreadDiscovery, skipThreadDiscovery } = require('./discord/startup-thread-enrollment');
+const { createReconnectThreadDiscovery } = require('./discord/reconnect-thread-discovery');
 const path = require('node:path');
 const {
   AGENT_ATTACHMENT_RECOVERY_KINDS,
@@ -301,6 +302,7 @@ class DiscordGateway {
     this.started = false;
     this.lifecycleEpoch = 0;
     this.connectionEpoch = 0;
+    this.readyConnection = null;
     this.recoveryController = null;
     this.recoveryPromise = null;
     this.decisionRecoveryPromise = null;
@@ -335,6 +337,7 @@ class DiscordGateway {
     this.deferredHandoffRecoveryDelayMs = DEFERRED_HANDOFF_RECOVERY_INITIAL_DELAY_MS;
     this.recoveryHandoff = createRecoveryHandoff({ logger: line => this.logger(line), active: () => !this.stopping });
     this.refusedThreadRecovery = createRefusedThreadRecovery(this, waitForRecoveryOperation);
+    this.reconnectThreadDiscovery = createReconnectThreadDiscovery(this, waitForRecoveryOperation);
     this.transportReady = false;
     this.interactionRecoveryPromise = null;
     this.interactionRecoveryResolve = null;
@@ -422,6 +425,8 @@ class DiscordGateway {
       onUncertain: message => this.notSubmittedFollowUp.noteUncertain(message),
       waitingForRefusalRetry: messageId => this.notSubmittedFollowUp.waitingForRefusalRetry(messageId),
       onUnsettledHold: (key, recheck, ...failure) => this.recoveryHandoff.retry(key, recheck, ...failure),
+      cancelUnsettledHold: key => this.recoveryHandoff.cancel(key),
+      onSettledPredecessor: messageId => this.reconcilePending(undefined, { allowPaused: true, messageIds: [messageId] }),
       courierRoute: courierRoute || recoveryOptions.courierRoute || null,
       observeOptions: {
         ...observeOptions,
@@ -557,7 +562,7 @@ class DiscordGateway {
     this.boundReconnecting = guardListener('Discord shard reconnecting',
       shardId => this.pauseConnection(`Discord shard reconnecting${shardId === undefined ? '' : ` (${shardId})`}`), log);
     this.boundShardReady = guardListener('Discord shard ready', shardId => {
-      return this.onTransportReconnect(`shard-ready${shardId === undefined ? '' : ` (${shardId})`}`);
+      return this.onTransportReconnect(`shard-ready${shardId === undefined ? '' : ` (${shardId})`}`, true);
     }, log);
     this.boundThreadCreate = guardListener('Discord thread create', (thread, newlyCreated) => {
       if (newlyCreated === true) {
@@ -830,13 +835,20 @@ class DiscordGateway {
   setTransportReady(ready) {
     this.transportReady = ready;
     this.refusedThreadRecovery.transportChanged();
-    if (this.canSendDeliveryNotice()) this.notSubmittedFollowUp.schedule.arm(Date.now());
-    else this.notSubmittedFollowUp.schedule.clear();
+    if (this.canSendDeliveryNotice()) {
+      this.notSubmittedFollowUp.schedule.arm(Date.now());
+      this.reconnectThreadDiscovery.wake();
+    } else this.notSubmittedFollowUp.schedule.clear();
   }
 
-  onTransportReconnect(reason) {
+  onTransportReconnect(reason, newSession = false) {
+    if (!this.stopping && (this.starting || this.started)) {
+      if (newSession && this.readyConnection !== null && this.readyConnection !== this.connectionEpoch) {
+        this.reconnectThreadDiscovery.request(this.connectionEpoch);
+      }
+      this.readyConnection = this.connectionEpoch;
+    }
     if (this.started) return this.beginReconnectRecovery(reason);
-    if (this.starting && !this.stopping) this.startupReadyConnection = this.connectionEpoch;
     return Promise.resolve({ ready: false, state: this.starting ? 'starting' : 'stopped' });
   }
 

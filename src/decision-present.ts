@@ -4,9 +4,10 @@ import { PROVIDERS, type AgentProvider } from './agent-message';
 import type { Readiness } from './topic';
 import { DECISION_BUTTON_LIMIT, decisionTransportFailure, encodeDecisionCustomId } from './discord-interaction';
 import {
-  CANONICAL_OPERATIONS, CANONICAL_RUN_STATUSES, resolveCanonicalRoute, runCanonicalOperation,
+  CANONICAL_OPERATIONS, CANONICAL_RUN_STATUSES, CanonicalRouteError, resolveCanonicalRoute, runCanonicalOperation,
   type CanonicalMenuItem, type CanonicalOperationResult, type CanonicalRegisterInput, type CanonicalRouteOptions
 } from './decision-canonical';
+import { QuestionModuleChangedError } from './decision-canonical/module-loader';
 import { processFailureReason } from './decision-canonical/process';
 import {
   DECISION_TRANSPORT_OUTCOMES, DecisionError,
@@ -216,7 +217,18 @@ function refusalReason(result: CanonicalOperationResult): string {
   return processFailureReason(result.operation, result.status, result);
 }
 
-export async function presentDecision({ state, request: raw, token, canonical = {}, signal, authorizeOrdinary, fetchImpl,
+export async function presentDecision(options: Parameters<typeof presentDecisionImpl>[0]): Promise<DecisionPresentation> {
+  try {
+    return await presentDecisionImpl(options);
+  } catch (error) {
+    if (!(error instanceof QuestionModuleChangedError)) throw error;
+    throw new CanonicalRouteError(
+      `Question module at ${error.displayedPath} changed while the question was being prepared. Run the command again.`,
+    );
+  }
+}
+
+async function presentDecisionImpl({ state, request: raw, token, canonical = {}, signal, authorizeOrdinary, fetchImpl,
   listenerCapabilities = probedListenerCapabilities }: {
   state: ProducerState;
   request: unknown;

@@ -175,7 +175,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const { REPLY_LIMIT, splitReply } = require('./reply-text');
 
 const { StateCorruptError } = require('./state/errors');
-const statusHistoryHandlers = createStatusHistoryHandlers({ ACTIVE_STATES, DECISION_RECEIPT_KINDS, StateCorruptError, DecisionError });
+const statusHistoryHandlers = createStatusHistoryHandlers({ ACTIVE_STATES, DECISION_RECEIPT_KINDS, StateCorruptError, DecisionError, compareDiscordIds });
 class BindingError extends Error {}
 const configurationHandlers = createConfigurationHandlers({ assertText, BindingError });
 class AuthorizationError extends Error {}
@@ -1218,6 +1218,11 @@ class SurfaceState {
   currentMessageBinding(message) { return messageDispatchHandlers.currentMessageBinding.apply(this, arguments); }
 
   hasNativeAcknowledgment(message) { return messageDispatchHandlers.hasNativeAcknowledgment.apply(this, arguments); }
+
+  hasMessageDispatchClaim(messageId) {
+    return Boolean(this.db.prepare('SELECT 1 FROM receipts WHERE kind=? AND discord_id=? LIMIT 1')
+      .get(DISPATCH_CLAIM_RECEIPT, messageId));
+  }
 
   recoverNativeReplyAcknowledgment(messageId) { return messageDispatchHandlers.recoverNativeReplyAcknowledgment.apply(this, arguments); }
 

@@ -355,8 +355,8 @@ const LOGGED_CATCHES = {
   },
   'src/discord/startup-thread-enrollment.js': {
     'startup held thread cleanup failed': 'the records remain guarded by the current route and are checked again at the next startup',
-    'startup thread enrollment for': 'Discord retains the messages while transport recovery retries fenced discovery',
-    'startup thread scan for': 'a failed listing is retried by fenced transport recovery or the next startup scan'
+    'Discord thread discovery enrollment for': 'the shared scan returns retryable failures to its caller',
+    'Discord thread discovery for': 'generation and reconnect discovery retry failures, and startup scans again after restart'
   },
   'src/discord/thread-enrollment.ts': {
     'Return failed for refused thread': 'the stored refusal still owns the copies and schedules the next return'
@@ -689,6 +689,7 @@ const TRANSPORT_RECOVERY_CALLS = {
   'src/discord/live-attachment-recovery.js': { 'live-attachment-gap': RETRIES },
   'src/discord/pending-reconciliation.js': { 'accepted custody recovery retry': RETRIES },
   'src/discord/pending-thread-retry.js': { 'pending thread retry': RETRIES },
+  'src/discord/reconnect-thread-discovery.js': { '<dynamic reason>': RETRIES },
   'src/discord/thread-enrollment.ts': { 'thread history recovery deadline retry': RETRIES, 'thread boundary retry': RETRIES },
   'src/discord/transport-recovery.js': { '<dynamic reason>': RETRIES }
 };
