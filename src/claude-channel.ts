@@ -4,7 +4,10 @@ import { randomUUID } from 'node:crypto';
 import * as socketOwnership from './claude/socket-ownership';
 import { pinIncumbent, waitForIncumbentVacancy } from './claude/startup-recovery';
 import { ADVERTISED_LISTENER_CAPABILITIES } from './claude/listener-capabilities';
-import { CLAUDE_ALREADY_HANDED_TO_HEADER, CLAUDE_DUPLICATE_SUPPRESSED_HEADER, CLAUDE_LISTENER_INSTANCE_HEADER } from './native/contracts';
+import {
+  CLAUDE_ALREADY_HANDED_TO_HEADER, CLAUDE_DUPLICATE_SUPPRESSED_HEADER, CLAUDE_LISTENER_INSTANCE_HEADER,
+  CLAUDE_OFFER_TARGET_HEADER, CLAUDE_OFFER_ADDRESS_REFUSED_HEADER, CLAUDE_OFFER_ADDRESS_REFUSED_STATUS
+} from './native/contracts';
 import type {
   MessageState
 } from './acknowledgment';
@@ -436,6 +439,12 @@ export class ClaudeChannel<
         try {
           const body = await parseBody(request) as ClaudeChannelEvent;
           const listenerInstanceId = this.listenerInstanceId;
+          const offerTarget = request.headers[CLAUDE_OFFER_TARGET_HEADER];
+          if (offerTarget !== undefined && offerTarget !== listenerInstanceId) {
+            response.writeHead(CLAUDE_OFFER_ADDRESS_REFUSED_STATUS, { [CLAUDE_OFFER_ADDRESS_REFUSED_HEADER]: 'true' });
+            response.end('offer addressed to another listener instance');
+            return;
+          }
           const notifiedGeneration = body ? notifiedGenerations.get(body.messageId) : undefined;
           const duplicateSuppressed = Boolean(listenerInstanceId &&
             request.headers[CLAUDE_ALREADY_HANDED_TO_HEADER] === listenerInstanceId &&

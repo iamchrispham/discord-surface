@@ -128,9 +128,13 @@ export type DispatchStatus = typeof DISPATCH_STATUSES[keyof typeof DISPATCH_STAT
 export const CLAUDE_LISTENER_INSTANCE_HEADER = 'x-discord-surface-listener-instance';
 export const CLAUDE_ALREADY_HANDED_TO_HEADER = 'x-discord-surface-already-handed-to';
 export const CLAUDE_DUPLICATE_SUPPRESSED_HEADER = 'x-discord-surface-duplicate-suppressed';
+export const CLAUDE_OFFER_TARGET_HEADER = 'x-discord-surface-offer-target';
+export const CLAUDE_OFFER_ADDRESS_REFUSED_HEADER = 'x-discord-surface-offer-address-refused';
+export const CLAUDE_OFFER_ADDRESS_REFUSED_STATUS = 409;
 
 export interface ClaudeOfferOptions {
   alreadyHandedTo?: string;
+  offerTarget?: string;
 }
 
 export interface DispatchOutcome {
@@ -139,6 +143,7 @@ export interface DispatchOutcome {
   cursor?: PersistedObserverCursor | null;
   listenerInstanceId?: string;
   duplicateSuppressed?: true;
+  offerAddressRefused?: true;
   endpointUnavailable?: boolean;
   noAnswer?: boolean;
   // Set only for a parsed error reply to the Gateway's own request, or its checks before the app server starts.
@@ -300,6 +305,7 @@ export interface UnixJsonResponse {
   wrote: boolean;
   listenerInstanceId?: string;
   duplicateSuppressed?: true;
+  offerAddressRefused?: true;
 }
 
 export interface NativeError extends Error {

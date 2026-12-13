@@ -1122,16 +1122,20 @@ notification with the same message ID. The first acknowledgment records pickup. 
 acknowledgment returns `duplicate: true`. Follow the notification's duplicate instructions
 and do not repeat the work.
 
-The Gateway records the intended listener before each offer. An offer with no recorded
-result, or with an uncertain result, prevents another offer to that listener. After an
-uncertain result it also skips the listener verified immediately afterward. The offer
-itself does not name a listener instance. A replacement between verification and the
-offer can receive a repeat if the response and second check are lost. Two replacements
-around a lost response can cause a listener that received nothing to be skipped. One
-replacement after the offer is enough if the old listener received it, the response was
-lost, and the new listener answered the follow-up check. Startup and ordinary wakes skip
-that new listener too.
-[Issue #682](https://github.com/iamchrispham/discord-surface/issues/682) tracks those cases.
+The Gateway addresses each recovery offer to the listener instance it verified. A listener
+that supports addressed offers refuses work addressed to another instance. That refusal
+sends no notification to the session. The Gateway records it as not delivered and probes
+again after a retry delay to find the current listener. The delay follows the message even
+if the listener keeps changing. The first delivery to a session carries no address.
+
+The Gateway records the intended listener before sending an offer. When a listener that
+advertised address support leaves the outcome unknown, a later wake or startup can offer
+the message to a different instance. An older listener that reports an instance but lacks
+address support ignores the address. After probing an older listener, the Gateway checks
+the endpoint again if the result is uncertain and skips an older instance it finds there.
+A legacy listener replacement during that check can still cause a repeat notification or leave a message
+waiting for another listener. Relaunch the session with an updated listener to enable
+address checks.
 
 When a listener confirms that nothing was written, the Gateway starts a retry delay at
 one second and doubles it after each refusal up to 60 seconds. A ready wake respects the

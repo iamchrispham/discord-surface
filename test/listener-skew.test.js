@@ -294,7 +294,7 @@ test('V2 a thread presentation whose listener does not answer is refused before 
 });
 
 test('V3 the readiness reply names what the listener takes, and a listener that names nothing reads as the oldest kind', { timeout: 120_000 }, async t => {
-  for (const [listener, expected] of [['current', [THREAD_DECISION_ANSWER]], ['old', []]]) {
+  for (const [listener, expected] of [['current', [THREAD_DECISION_ANSWER, 'addressed-offer-v1']], ['old', []]]) {
     const f = await fixture(t, { listener });
     const proof = await probeClaudeChannel(f.socketPath, { nativeId: NATIVE_ID, generation: 1, workspace: f.workspace, endpoint: f.socketPath });
     assert.deepEqual(proof.capabilities, expected, listener);
