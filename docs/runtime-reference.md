@@ -2158,11 +2158,13 @@ A hold has no receiver deadline so an instruction can still arrive after a long 
 The sending step will define freshness. A hold ends when intake accepts the child, the
 recipient is unbound, the binding is replaced or handed off, the thread is deleted, or
 authorization returns a final refusal. The receiver records the ending. A channel can hold
-20 children and a store can hold 100. A duplicate uses its existing place. A child beyond
-either limit is refused with the limit recorded in its receipt.
+20 children and a store can hold 100. A duplicate uses its existing place. The receiver refuses
+a child beyond either limit. Its `town-hall-hold-ended` receipt has `ending: "bound"` and
+`bound: "channel"` or `bound: "store"`. When both limits are reached, the receipt reports `store`.
 
 Both `status` and `status --all` show the current holds under `readiness.heldTownHallChildren`,
-including the cause, age in milliseconds, next try, and binding generation. Acceptance records
+including the cause, age in milliseconds, next try, and binding generation. The receipt appears
+with its bound in recent `status` history or in full history with `status --all`. Acceptance records
 the work for native delivery. Native pickup and reply delivery have their own receipts.
 
 ### Authenticated peer MCP

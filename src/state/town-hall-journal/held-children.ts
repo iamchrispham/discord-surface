@@ -18,6 +18,8 @@ export const TOWN_HALL_HOLD_END = {
 export const TOWN_HALL_HOLD_RECEIPT = 'town-hall-hold-ended';
 
 type HoldEnd = typeof TOWN_HALL_HOLD_END[keyof typeof TOWN_HALL_HOLD_END];
+const HOLD_BOUND = { CHANNEL: 'channel', STORE: 'store' } as const;
+type HoldBound = typeof HOLD_BOUND[keyof typeof HOLD_BOUND];
 type HoldCause = typeof TOWN_HALL_CLEARABLE_REFUSALS[number];
 type Store = {
   db: TownHallJournalDatabase;
@@ -102,8 +104,10 @@ export function townHallHoldEndedWithoutDelivery(store: Store, { channelId, gene
     .all(TOWN_HALL_HOLD_RECEIPT, channelId, generation, messageId, TOWN_HALL_HOLD_END.DELIVERED).length > 0;
 }
 
-function recordEnding(store: Store, { childId, channelId, parentChannelId, generation, messageId }: Identity, ending: HoldEnd, cause: string) {
-  store.receipt(null, TOWN_HALL_HOLD_RECEIPT, { childId, channelId, parentChannelId, generation, messageId, ending, cause });
+function recordEnding(store: Store, { childId, channelId, parentChannelId, generation, messageId }: Identity,
+  ending: HoldEnd, cause: string, bound?: HoldBound) {
+  store.receipt(null, TOWN_HALL_HOLD_RECEIPT, { childId, channelId, parentChannelId, generation, messageId, ending, cause,
+    ...(bound === undefined ? {} : { bound }) });
 }
 
 export function keepTownHallChild(store: Store, identity: Identity, cause: HoldCause, event: HeldEvent, now: number) {
@@ -111,8 +115,10 @@ export function keepTownHallChild(store: Store, identity: Identity, cause: HoldC
   if (store.db.prepare('SELECT 1 FROM meta WHERE key=?').all(key).length) return 'duplicate';
   const counts = store.db.prepare('SELECT COUNT(*) AS total, COUNT(CASE WHEN key GLOB ? THEN 1 END) AS channel FROM meta WHERE key GLOB ?')
     .all(`${channelPrefix(identity.channelId)}*`, `${PREFIX}*`)[0];
-  if (Number(counts.total) >= TOWN_HALL_STORE_HOLD_LIMIT || Number(counts.channel) >= TOWN_HALL_CHANNEL_HOLD_LIMIT) {
-    recordEnding(store, identity, TOWN_HALL_HOLD_END.BOUND, cause);
+  const storeFull = Number(counts.total) >= TOWN_HALL_STORE_HOLD_LIMIT;
+  const channelFull = Number(counts.channel) >= TOWN_HALL_CHANNEL_HOLD_LIMIT;
+  if (storeFull || channelFull) {
+    recordEnding(store, identity, TOWN_HALL_HOLD_END.BOUND, cause, storeFull ? HOLD_BOUND.STORE : HOLD_BOUND.CHANNEL);
     return TOWN_HALL_HOLD_END.BOUND;
   }
   const record: HoldRecord = { ...identity, version: FORMAT, cause, firstRefusedAt: now, nextTryAt: now + refusalDelay(0),

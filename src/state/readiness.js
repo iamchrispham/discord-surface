@@ -1,10 +1,9 @@
 'use strict';
 
-const { townHallHoldStatus } = require('../../dist/state/town-hall-journal/held-children');
-
 function createReadinessHandlers({ parseJson, THREAD_STATES, MESSAGE_STATES, RECOVERY_LIMITS }) {
   function getReadiness(unreadable) {
     const { globalRefusalPause, listThreadRefusals, nextRefusalTry } = require('../../dist/state/thread-enrollment/refusals');
+    const { townHallHoldStatus } = require('../../dist/state/town-hall-journal/held-children');
     const config = this.getConfig();
     const bindings = this.listBindings(unreadable);
     const messageCounts = this.countMessagesByState();

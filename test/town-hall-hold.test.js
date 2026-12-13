@@ -127,19 +127,31 @@ test('per-channel and store caps end the excess child and record the reason', t 
   for (let n = 0; n < 20; n += 1) post(targets[0]);
   const overflowChannel = post(targets[0]);
   assert.equal(holds(state).length, 20);
+  const statusEndings = all => state.statusHistory({ all }).receipts.filter(row => row.kind === 'town-hall-hold-ended')
+    .map(row => JSON.parse(row.detail));
+  const endingFields = ({ messageId, ending, bound }) => [messageId, ending, bound];
+  const channelStatus = statusEndings(false).map(endingFields);
   for (const destination of targets.slice(1, 5)) {
     for (let n = 0; n < 20; n += 1) post(destination);
   }
   assert.equal(holds(state).length, 100);
   const overflowStore = post(targets[5]);
+  const overflowBoth = post(targets[0]);
   assert.equal(holds(state).length, 100);
-  assert.deepEqual(details(state, 'town-hall-hold-ended').map(row => [row.messageId, row.ending]),
-    [[overflowChannel.id, 'bound'], [overflowStore.id, 'bound']]);
+  const expected = [[overflowChannel.id, 'bound', 'channel'], [overflowStore.id, 'bound', 'store'],
+    [overflowBoth.id, 'bound', 'store']];
+  assert.deepEqual(details(state, 'town-hall-hold-ended').map(endingFields), expected);
+  assert.deepEqual(statusEndings(true).map(endingFields), expected);
+  assert.deepEqual(channelStatus, expected.slice(0, 1));
+  assert.deepEqual(statusEndings(false).slice(-2).map(endingFields), expected.slice(-2));
   assert.deepEqual(details(state, 'intake-rejected').filter(row => row.townHallHold === 'bound').map(row => row.discordId),
-    [overflowChannel.id, overflowStore.id]);
+    [overflowChannel.id, overflowStore.id, overflowBoth.id]);
   state.retireDeletedThread(targets[1].channelId);
   assert.equal(accept(state, overflowStore).accepted, false);
   assert.equal(holds(state).length, 80);
   assert.equal(details(state, 'town-hall-hold-ended').filter(row => row.messageId === overflowStore.id).length, 1);
   assert.equal(state.getBinding(SOURCE.channelId).active, true);
+  const { bound, ...legacyEnding } = statusEndings(true)[0];
+  state.receipt(null, 'town-hall-hold-ended', legacyEnding);
+  assert.deepEqual(statusEndings(false).at(-1), legacyEnding);
 });
