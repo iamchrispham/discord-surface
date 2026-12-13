@@ -280,6 +280,7 @@ const GUARDED_SITES = {
   'pending handoff recovery poll': 'schedules the next poll before it reads',
   'queued owner work abort': 'settles the entry, and the message stays a candidate for the next reconciliation',
   'recovery hand-off': 'catches every failed task and queues it again until stop, which leaves it to the next startup\'s recovery',
+  'refused thread discovery': 'the poll re-arms before discovery, and a failed read preserves the saved refusal schedule',
   'refused thread return': 're-arms after a read or write fails and keeps the durable refusal schedule',
   'town hall hold retry': 're-arms after a failed pass and leaves retained children available to the next pass',
   'refused thread request deadline': 'only aborts the scoped history request',
