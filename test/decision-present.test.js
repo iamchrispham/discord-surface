@@ -182,7 +182,7 @@ for (const [name, prepare, expected] of [
 
 test('a question module path with hidden characters is shown with them escaped', async t => {
   const f = fixture(t);
-  const executable = path.join(f.dir, 'a‎b​c d‮e.mjs');
+  const executable = path.join(f.dir, 'a\u200eb\u200bc\u2028d\u202ee.mjs');
   await assert.rejects(presentDecision(lookupArgs(f, { ...f.canonical, executable })), error => {
     assert.ok(error.message.includes('a\\u200eb\\u200bc\\u2028d\\u202ee.mjs'), error.message);
     assert.doesNotMatch(error.message, /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u);
