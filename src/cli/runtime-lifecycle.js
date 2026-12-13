@@ -150,11 +150,9 @@ function createRuntimeLifecycle({ openState, pathsFor, SurfaceState, resolveCour
         courierRoute
       });
       await gateway.start(config.secretFile);
-      if (gateway.transportReady) {
-        const recoveryCutoff = new Date().toISOString();
-        // Ready-only reconciliation still drains durable submitted and reply-ready custody.
-        await gateway.reconcilePending(recoveryCutoff, { allowPaused: true, readyOnly: true });
-      }
+      const recoveryCutoff = new Date().toISOString();
+      // Ready-only reconciliation still drains durable submitted and reply-ready custody.
+      await gateway.reconcilePending(recoveryCutoff, { allowPaused: true, readyOnly: true });
       gatewayReady = true;
       bindingWake.start();
     } catch (error) {
