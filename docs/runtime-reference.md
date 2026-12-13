@@ -87,11 +87,14 @@ After a reconnect that starts a new Discord session, the Gateway lists active th
 ([#691](https://github.com/iamchrispham/discord-surface/issues/691)).
 The first ready connection uses the startup listing, even if earlier login attempts failed.
 Discord replays missed events when it resumes a session, so a resume adds zero listings.
-A new session adds one listing request per server with bound parents. With no new eligible
-thread, discovery adds zero parent or history reads, including with 0, 1, 50, or 500 enrolled
-threads in one server. Ordinary recovery still reads previously enrolled routes. Discovery reads
-a parent once to check permissions for threads that qualify from the listing, then recovers the
-history of each new enrollment within the existing limits. A single new thread in one server
+A new session adds one listing request per server with bound parents. Reconnect discovery
+reads a parent once per listing when a listed thread has no enrollment and qualifies by its own
+metadata, even if the permission check then refuses access. While access stays refused, each
+new session repeats one read for each such parent, bounded by the number of bound parents.
+When every listed thread is already enrolled or excluded by its metadata, reconnect discovery
+adds zero parent or history reads. This held with 0, 1, 50, or 500 enrolled threads in one server
+and no other listed threads. Ordinary recovery still reads previously enrolled routes. Discovery
+recovers the history of each new enrollment within the existing limits. A single new thread in one server
 added one listing, one parent read, two thread lookups, and one history read in the comparison
 fixture.
 

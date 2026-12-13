@@ -19,7 +19,8 @@ function snapshot({ listings = 0, details = 0, history = 1, children = 0, writes
   return { calls: {
     ...(listings ? { listing: { guild: listings } } : {}),
     ...(details ? { parentDetails: parent(details) } : {}),
-    parentLookup: parent(1), history: parent(history),
+    parentLookup: parent(1),
+    ...(history ? { history: parent(history) } : {}),
     ...(children ? { threadLookup: parent(children) } : {}),
     ...(dispatched.length ? { http: { PUT: 1 } } : {})
   }, writes, enrolled, dispatched };
@@ -167,6 +168,33 @@ test('new session with only ineligible thread metadata', options, async t => {
   await f.drain();
   compare(t, 'ineligible metadata', f.measure(), snapshot({ listings: 1, writes: 7 }));
 });
+
+for (const size of [1, 50]) {
+  for (const phase of ['startup', 'new session']) {
+    test(`${phase} with ${size} listed threads under a refused parent`, options, async t => {
+      const f = setup(t);
+      const threads = Array.from({ length: size }, (_, index) =>
+        f.addChannel(String(3000 + index), ChannelType.PublicThread, f.parent));
+      for (const thread of threads) thread.archived = phase === 'new session';
+
+      if (phase === 'new session') {
+        await f.start();
+        await f.drain();
+        f.measure();
+        await f.disconnect();
+      }
+      f.parent.permissionsFor = () => ({ has: () => false });
+      for (const thread of threads) thread.archived = false;
+      if (phase === 'startup') await f.start();
+      else await f.ready();
+      await f.drain();
+
+      compare(t, `${phase}, refused parent`, f.measure(), snapshot({
+        listings: 1, details: 1, history: 0, writes: phase === 'startup' ? 5 : 7
+      }));
+    });
+  }
+}
 
 test('new session with one discoverable thread', options, async t => {
   const f = setup(t);
