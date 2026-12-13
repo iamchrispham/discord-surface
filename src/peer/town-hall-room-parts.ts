@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
+import { escapeCodePoint, isHiddenCodePoint } from '../hidden-characters';
 import { planTownHallBroadcast, type TownHallPlan } from './town-hall-plan';
 
 const HASH_DOMAIN = 'discord-surface/town-hall-room-part/v1' as const;
-const HIDDEN_CODE_POINT = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
 
 export interface TownHallRoomPart {
   readonly index: number;
@@ -27,10 +27,6 @@ function sha256Hex(value: string): string {
   return createHash('sha256').update(value).digest('hex');
 }
 
-function escapeUnit(unit: number): string {
-  return `\\u${unit.toString(16).padStart(4, '0')}`;
-}
-
 // A token is one indivisible unit of the serialized document: one code point,
 // one existing JSON escape, or the two surrogate escapes produced from one
 // supplementary hidden code point.
@@ -48,16 +44,8 @@ function tokenize(document: string): string[] {
       index += size;
       continue;
     }
-    if (unit === '`' || HIDDEN_CODE_POINT.test(String.fromCodePoint(codePoint))) {
-      let escaped = '';
-      for (let offset = 0; offset < width; offset += 1) {
-        escaped += escapeUnit(document.charCodeAt(index + offset));
-      }
-      tokens.push(escaped);
-      index += width;
-      continue;
-    }
-    tokens.push(document.slice(index, index + width));
+    const character = document.slice(index, index + width);
+    tokens.push(unit === '`' || isHiddenCodePoint(character) ? escapeCodePoint(character) : character);
     index += width;
   }
   return tokens;

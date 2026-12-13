@@ -1833,7 +1833,9 @@ The question module is maintained separately and is not published with this pack
 missing, is not a regular file, cannot be read or loaded, or lacks its `resolveStateRoot` or
 `canonicalPathsFor` function, `decision-present` exits with status 1 before it registers or posts
 anything. The one-line error names the path, the reason, the default install path and
-`--canonical-cli`. If the module file changes while the question is being prepared, the command
+`--canonical-cli`. Module paths escape control characters, format characters, and line and
+paragraph separators. Error details taken from the question command's stderr remove those
+characters before truncation. If the module file changes while the question is being prepared, the command
 refuses with `Question module at "<path>" changed while the question was being prepared. Run the
 command again.` Nothing is registered or posted. Retry once the module is stable.
 

@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { stripHiddenCharacters } from '../hidden-characters';
 import { CANONICAL_ERROR_CODES, type CanonicalProcessError, type ProcessExecution } from './contracts';
 
 const PRINTABLE_ERROR_CODES = new Set<unknown>(Object.values(CANONICAL_ERROR_CODES));
@@ -27,8 +28,6 @@ function exitReason(
 
 const ERROR_LINE = /^(?:[A-Z]\w*)?Error(?: \[[A-Z0-9_]+\])?: \S/;
 const PATH_START = /[\\/]/;
-// Bidirectional overrides and isolates reorder how the rest of the line displays.
-const UNPRINTABLE = /[\u0000-\u001f\u007f-\u009f\u202A-\u202E\u2066-\u2069]/g;
 const ERROR_LINE_LIMIT = 160;
 
 function redactedErrorLine(stderr: string): string | null {
@@ -36,7 +35,7 @@ function redactedErrorLine(stderr: string): string | null {
   if (!line) return null;
   // Spaces and quotes inside a path hide where it ends, so nothing from the first slash on is printed.
   const start = line.search(PATH_START);
-  const redacted = (start === -1 ? line : `${line.slice(0, start)}<path>`).replace(UNPRINTABLE, '');
+  const redacted = stripHiddenCharacters(start === -1 ? line : `${line.slice(0, start)}<path>`);
   if (redacted.length <= ERROR_LINE_LIMIT) return redacted;
   // A cut between the two halves of a surrogate pair would leave an unpaired half.
   return `${redacted.slice(0, ERROR_LINE_LIMIT - 3).replace(/[\uD800-\uDBFF]$/, '')}...`;
