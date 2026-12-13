@@ -616,6 +616,7 @@ const DIRECT_CONVERSIONS_ALLOWED = {
   "src/discord/board-refresh.ts: error = cause instanceof Error ? cause as BoardTransportError : transportError(caughtError(cause).message, undefined, 'unknown', started)": 2,
   "src/discord/board-refresh.ts: error = cause instanceof Error ? cause as BoardTransportError : transportError(caughtError(cause).message, undefined, started ? 'unknown' : 'not_sent', started)": 1,
   // Read only after an `instanceof` test against this repository's own error classes.
+  'src/discord/decision.ts: error.displayedPath': 1,
   'src/state/agent-routing.ts: error.message': 1,
   'src/state/status-history.js: error.message': 1,
   // Each try below calls only Node, SQLite and this repository's own code, which throw Error objects.
