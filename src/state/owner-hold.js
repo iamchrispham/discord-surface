@@ -1,6 +1,7 @@
 'use strict';
 
 const { MESSAGE_STATES, READINESS } = require('../state');
+const { uncertainHoldReleasedAt } = require('./uncertain-hold-release');
 
 const OWNER_BLOCKING_STATES = Object.freeze([MESSAGE_STATES.ACCEPTED, MESSAGE_STATES.DISPATCHING,
   MESSAGE_STATES.UNCERTAIN, MESSAGE_STATES.SUBMITTED, MESSAGE_STATES.REPLYING]);
@@ -24,11 +25,12 @@ function unreadyThreadHold(state, message) {
 }
 
 function ownerHoldScope(state, message) {
+  if (message.state === MESSAGE_STATES.UNCERTAIN && uncertainHoldReleasedAt(state, message.id)) return null;
   return { ownerKey: nativeOwnerKey(message), threadId: unreadyThreadHold(state, message)?.threadId };
 }
 
 function ownerHoldCovers(scope, message) {
-  return scope.ownerKey === nativeOwnerKey(message) && (!scope.threadId || scope.threadId === deliveryRouteId(message));
+  return Boolean(scope && scope.ownerKey === nativeOwnerKey(message) && (!scope.threadId || scope.threadId === deliveryRouteId(message)));
 }
 
 function ownerHoldKey(scope) {
