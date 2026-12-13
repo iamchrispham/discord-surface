@@ -706,7 +706,7 @@ test('uncertain resolution wakes a running Gateway only after settlement commits
   const wakes = [];
   const printed = [];
   const gatewayProcessStatus = () => ({ state: 'running', pid: 123,
-    capabilities: [GATEWAY_CAPABILITIES.ordinaryBindWake] });
+    capabilities: [GATEWAY_CAPABILITIES.messageSettlementWake] });
   const { recover } = createRecoveryCommands({
     required: (args, key) => args[key], openState: () => ({ paths, state: h.reopen() }), print: value => printed.push(value),
     gatewayProcessStatus, GATEWAY_CAPABILITIES,

@@ -1108,13 +1108,20 @@ An uncertain delivery holds the whole session until it settles. Use
 `recover --message-id ID --resolution submitted` when delivery is confirmed. A submitted message needs a current native
 acknowledgment or reply before the queue advances. Use `--resolution not_submitted` only when
 it is safe to resend, since the Gateway retries the earlier message before later ones. The command
-wakes a compatible running Gateway after saving the resolution and reports the result in
-`gatewayWake`. When the command cannot wake a Gateway, it still saves the resolution. A running
-Gateway from this release rechecks waiting messages within 60 seconds, and a stopped Gateway
-reads the resolution at startup. Restart a running Gateway from an earlier release to move
-messages waiting after a `not_submitted` resolution. A planned follow-up will let the operator
+saves the resolution, then requests a wake if the running Gateway advertises
+`message-settlement-wake-v1` for this store. `gatewayWake.requested` is true when the command sends
+the signal. If the command cannot wake the Gateway, it still saves the resolution. A running
+Gateway with message settlement wake support rechecks waiting messages within 60 seconds, and a
+stopped Gateway reads the resolution at startup. Restart a running Gateway without this support
+to move messages waiting after a `not_submitted` resolution. A planned follow-up will let the operator
 release the hold without settling the uncertain message. A late reply after release will
 reference its source message.
+
+Each waiting session shares a single recheck timer. Stopping the Gateway clears it. An unbind,
+rebind, or generation change that retires the session in the Gateway's process also prevents an
+in-flight read from scheduling another check. When another process unbinds or rebinds the session,
+the Gateway clears the retired timer on its next reconciliation or timer tick. That tick checks
+the binding, reads no message, and schedules no further check for the retired session.
 
 `status` lists the visible blockers for each session under `heldSessions`, including the
 first blocker on each unready thread. Each entry gives the message and route, reason, waiting

@@ -166,10 +166,10 @@ function createRecoveryCommands({ required, openState, print, gatewayProcessStat
         print({ messageId: result.message.id, state: result.message.state, duplicate: result.duplicate, gatewayWake });
       } else if (mode === 'message') {
         const message = state.reconcileUncertain(required(args, 'message-id'), args.resolution);
-        const wake = requestGatewayRecovery(paths, { requiredCapability: GATEWAY_CAPABILITIES.ordinaryBindWake });
+        const wake = requestGatewayRecovery(paths, { requiredCapability: GATEWAY_CAPABILITIES.messageSettlementWake });
         const gatewayWake = wake.requested ? wake : { ...wake,
-          detail: 'A running Gateway from this release rechecks waiting messages within 60 seconds, and a stopped Gateway reads the resolution at startup. ' +
-            'Restart a running Gateway from an earlier release to move messages waiting after a not_submitted resolution.' };
+          detail: 'A running Gateway with message settlement wake support rechecks waiting messages within 60 seconds, and a stopped Gateway reads the resolution at startup. ' +
+            'Restart a running Gateway without message settlement wake support to move messages waiting after a not_submitted resolution.' };
         print({ ...message, gatewayWake });
       }
       else print(state.recoverAfterRestart());

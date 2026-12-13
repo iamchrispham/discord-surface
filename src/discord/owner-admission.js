@@ -180,7 +180,10 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
 
   function pruneOwnerRecheck(ownerKey) {
     const queue = ownerQueues.get(ownerKey);
-    if (!queue) return cancelOwnerRecheck(ownerKey);
+    if (!queue) {
+      cancelOwnerRecheck(ownerKey);
+      return false;
+    }
     const bindings = new Map();
     const current = ({ queueMessage }) => {
       const { channelId } = queueMessage;
@@ -198,10 +201,22 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
       queue.blockedMessageId = null;
       queue.blockedReason = null;
     }
-    if (queue.entries.length || queue.active?.settleFailed) return;
+    if (queue.entries.length || queue.active?.settleFailed) return true;
     if (!queue.active && !queue.blockedMessageId) ownerQueues.delete(ownerKey);
     stopWatchingOwner(ownerKey);
     cancelOwnerRecheck(ownerKey);
+    return false;
+  }
+
+  function ownerNeedsRecheck(ownerKey) {
+    if (stopping()) return false;
+    if (!cancelUnsettledHold) return true;
+    try { return pruneOwnerRecheck(ownerKey); }
+    catch { return true; }
+  }
+
+  function pruneOwnerRechecks() {
+    for (const ownerKey of ownerRechecks.keys()) ownerNeedsRecheck(ownerKey);
   }
 
   function recheckSettledPredecessor(ownerKey, waiting, message) {
@@ -239,7 +254,7 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
     return recheckSettledPredecessor(ownerKey, waiting);
   });
 
-  function recheckOwnerHolds() {
+  function recheckWaitingOwners() {
     if (stopping()) return;
     for (const [ownerKey, waiting] of [...waitingOwners]) {
       if (waitingOwners.get(ownerKey) === waiting && !ownerRechecks.get(ownerKey)?.readFailed) {
@@ -248,12 +263,13 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
     }
   }
 
+  function recheckOwnerHolds() {
+    pruneOwnerRechecks();
+    recheckWaitingOwners();
+  }
+
   function observeOwnerCommit() {
-    if (!stopping() && cancelUnsettledHold) {
-      for (const ownerKey of ownerRechecks.keys()) {
-        try { pruneOwnerRecheck(ownerKey); } catch {}
-      }
-    }
+    pruneOwnerRechecks();
     scheduleHoldRecheck();
   }
 
@@ -262,7 +278,7 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
     commitRecheckQueued = true;
     scheduleMicrotask('owner predecessor commit', () => {
       commitRecheckQueued = false;
-      recheckOwnerHolds();
+      recheckWaitingOwners();
     });
   }
 
@@ -277,9 +293,10 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
   }
 
   function scheduleOwnerRecheck(ownerKey, ...failure) {
-    if (!onUnsettledHold || stopping()) return;
+    if (!onUnsettledHold) return;
     const existing = ownerRechecks.get(ownerKey);
     if (existing && !failure.length) return;
+    if (!ownerNeedsRecheck(ownerKey)) return;
     const recheck = existing ?? { readFailed: false };
     if (failure.length) recheck.readFailed = true;
     ownerRechecks.set(ownerKey, recheck);
@@ -300,6 +317,7 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
       if (waitingOwners.has(ownerKey)) scheduleOwnerRecheck(ownerKey);
       return result;
     } catch (cause) {
+      if (!ownerNeedsRecheck(ownerKey)) return HANDOFF_NOT_RUN;
       recheck.readFailed = true;
       ownerRechecks.set(ownerKey, recheck);
       throw cause;

@@ -1,10 +1,13 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const test = require('node:test');
 const { ChannelType } = require('discord.js');
 const { createBindingWakeController, GATEWAY_CAPABILITIES, main, requestGatewayRecovery } = require('../src/cli');
 const { createRecoveryCommands } = require('../src/cli/recovery-commands');
+const { writePid } = require('../src/cli/runtime-custody');
 const { DiscordGateway } = require('../src/discord');
 const { MESSAGE_STATES, NATIVE_ACK_RECEIPT, SurfaceState } = require('../src/state');
 const { fixture } = require('./issue-thread-fixture');
@@ -283,7 +286,10 @@ for (const resolution of ['submitted', 'not_submitted']) {
     await emit(f, '101');
     await emit(f, '102');
     await emit(f, '103', f.child);
-    const runtime = { state: 'running', pid: 27, capabilities: [GATEWAY_CAPABILITIES.ordinaryBindWake] };
+    const pidFile = path.join(f.dir, 'gateway.pid');
+    writePid(pidFile, 'guild', f.dir, f.state.dbPath);
+    const { capabilities } = JSON.parse(fs.readFileSync(pidFile, 'utf8'));
+    const runtime = { state: 'running', pid: 27, capabilities };
     const wake = createBindingWakeController({ getGateway: () => f.gateway, isReady: () => true });
     t.after(() => wake.stop());
     let output;
@@ -319,36 +325,35 @@ for (const resolution of ['submitted', 'not_submitted']) {
   });
 }
 
-test('message recovery saves custody with a stopped or unsupported Gateway', { timeout: 5000 }, async t => {
-  const f = fixture(t); f.ready();
-  outcomes(f, uncertain);
-  await emit(f, '101');
-  let output;
-  let runtime;
-  const { recover } = createRecoveryCommands({
-    required: (args, key) => args[key], GATEWAY_CAPABILITIES,
-    openState: () => ({ paths: {}, state: new SurfaceState(f.state.dbPath) }),
-    print: value => { output = value; },
-    gatewayProcessStatus: () => runtime,
-    requestGatewayRecovery: (paths, options) => requestGatewayRecovery(paths, {
-      ...options, status: () => runtime, kill() { assert.fail('no signal should be requested'); }
-    })
-  });
-  for (const [nextRuntime, reason] of [
-    [{ state: 'running', pid: 27, capabilities: [] }, 'gateway-wake-unsupported'],
-    [{ state: 'stopped' }, 'gateway-not-running']
-  ]) {
-    runtime = nextRuntime;
+for (const [runtime, reason, label] of [
+  [{ state: 'running', pid: 27, capabilities: [GATEWAY_CAPABILITIES.ordinaryBindWake] }, 'gateway-wake-unsupported', 'an earlier Gateway'],
+  [{ state: 'stopped' }, 'gateway-not-running', 'a stopped Gateway']
+]) {
+  test(`message recovery commits with ${label} without a signal`, { timeout: 5000 }, async t => {
+    const f = fixture(t); f.ready();
+    outcomes(f, uncertain);
+    await emit(f, '101');
+    let output;
+    const signals = [];
+    const { recover } = createRecoveryCommands({
+      required: (args, key) => args[key], GATEWAY_CAPABILITIES,
+      openState: () => ({ paths: {}, state: new SurfaceState(f.state.dbPath) }),
+      print: value => { output = value; },
+      gatewayProcessStatus: () => runtime,
+      requestGatewayRecovery: (paths, options) => requestGatewayRecovery(paths, {
+        ...options, status: () => runtime, kill(pid, signal) { signals.push([pid, signal]); }
+      })
+    });
     recover({ 'message-id': '101', resolution: 'not_submitted' });
-    assert.equal(output.gatewayWake.reason, reason);
-    assert.match(output.gatewayWake.detail, /Gateway from this release rechecks waiting messages within 60 seconds/);
-    assert.match(output.gatewayWake.detail, /stopped Gateway reads the resolution at startup/);
-    assert.match(output.gatewayWake.detail, /Restart a running Gateway from an earlier release .* not_submitted resolution/);
     assert.equal(f.state.getMessage('101').state, MESSAGE_STATES.ACCEPTED);
-    assert.equal(f.state.claimDispatch('101').claimed, true);
-    f.state.markUncertain('101', new Error('fixture'));
-  }
-});
+    assert.deepEqual(signals, []);
+    assert.equal(output.gatewayWake.requested, false);
+    assert.equal(output.gatewayWake.reason, reason);
+    assert.match(output.gatewayWake.detail, /Gateway with message settlement wake support rechecks waiting messages within 60 seconds/);
+    assert.match(output.gatewayWake.detail, /stopped Gateway reads the resolution at startup/);
+    assert.match(output.gatewayWake.detail, /Restart a running Gateway without message settlement wake support .* not_submitted resolution/);
+  });
+}
 
 for (const resolution of ['submitted', 'not_submitted']) {
   test(`the owner recheck reads a ${resolution} resolution committed without a wake`, { timeout: 5000 }, async t => {

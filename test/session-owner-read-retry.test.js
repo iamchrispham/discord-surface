@@ -3,7 +3,8 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const { ChannelType } = require('discord.js');
-const { MESSAGE_STATES } = require('../src/state');
+const { main } = require('../src/cli');
+const { MESSAGE_STATES, SurfaceState } = require('../src/state');
 const { fixture, NATIVE, SUCCESSOR } = require('./issue-thread-fixture');
 
 async function drain() {
@@ -18,10 +19,14 @@ function outage(t, { failures = Infinity } = {}) {
   const reads = [];
   const callbacks = [];
   const logs = [];
+  let interruptRead;
   f.gateway.logger = line => logs.push(line);
   const list = f.state.listMessagesInStates.bind(f.state);
   f.state.listMessagesInStates = (...args) => {
     reads.push([args[1], Date.now() - initial]);
+    const interrupt = interruptRead;
+    interruptRead = undefined;
+    interrupt?.();
     if (failures-- <= 0) return list(...args);
     throw new Error('predecessor read failed');
   };
@@ -34,6 +39,7 @@ function outage(t, { failures = Infinity } = {}) {
   }, ...failure);
   return {
     f, reads, callbacks, logs,
+    interruptNextRead(action) { interruptRead = action; },
     recover() { failures = 0; },
     fail() { failures = Infinity; },
     pending() { return handoff.keys().filter(key => isOwnerRecheck(key) && handoff.isPending(key)); },
@@ -221,3 +227,101 @@ for (const change of ['unbind', 'rebind']) {
     assert.deepEqual(f.dispatched, []);
   });
 }
+
+function settleOldCustody(state, binding) {
+  state.reconcileAcceptedNotExecuted({ messageId: '101', nativeId: binding.nativeId,
+    generation: binding.generation, evidenceScope: 'fixture' });
+}
+
+function rebind(f, state, binding) {
+  state.rebind({ channelId: f.parent.id, guildId: 'guild', provider: 'codex',
+    nativeId: SUCCESSOR, workspace: f.dir }, { intakeCutoff: '101', expectedBinding: binding });
+}
+
+for (const change of ['unbind', 'rebind', 'generation']) {
+  test(`retirement during an owner read leaves no retry after ${change}`, { timeout: 5000 }, async t => {
+    const h = outage(t);
+    const { f } = h;
+    await h.send(101);
+    assert.equal(h.pending().length, 1);
+    h.interruptNextRead(() => {
+      const binding = f.state.getBinding(f.parent.id);
+      if (change === 'generation') {
+        f.state.transaction(() => f.state.db.prepare(
+          'UPDATE bindings SET generation = generation + 1 WHERE channel_id = ?'
+        ).run(f.parent.id));
+      } else {
+        settleOldCustody(f.state, binding);
+        if (change === 'unbind') f.state.unbind(f.parent.id);
+        else rebind(f, f.state, binding);
+      }
+    });
+    await h.move(1000);
+    assert.deepEqual(h.reads, [['101', 0], ['101', 1000]]);
+    assert.deepEqual(h.callbacks, [1000]);
+    assert.equal(h.pending().length, 0, 'pending timers after the retired binding’s read settled');
+    assert.deepEqual(f.dispatched, []);
+  });
+}
+
+for (const change of ['unbind', 'rebind']) {
+  test(`a separate connection's ${change} permits only the pending owner tick, with no message read`, { timeout: 5000 }, async t => {
+    const h = outage(t);
+    const { f } = h;
+    await h.send(101);
+    assert.equal(h.pending().length, 1);
+    const state = new SurfaceState(f.state.dbPath);
+    try {
+      const binding = state.getBinding(f.parent.id);
+      settleOldCustody(state, binding);
+      if (change === 'unbind') {
+        const argv = process.argv;
+        const print = process.stdout.write;
+        const write = t.mock.method(process.stdout, 'write', function (chunk, ...args) {
+          if (typeof chunk === 'string' && chunk.startsWith('{\n  "unbound":')) return true;
+          return print.call(this, chunk, ...args);
+        });
+        try {
+          process.argv = [process.execPath, 'src/cli.js', 'unbind', '--channel-id', f.parent.id,
+            '--state-dir', f.dir, '--db', f.state.dbPath];
+          assert.deepEqual(await main(), { unbound: true });
+        } finally {
+          process.argv = argv;
+          write.mock.restore();
+        }
+      } else {
+        rebind(f, state, binding);
+      }
+    } finally { state.close(); }
+    assert.equal(h.pending().length, 1);
+    const messageReads = t.mock.method(f.state, 'getMessage');
+    await h.move(999);
+    assert.deepEqual(h.callbacks, []);
+    await h.move(1);
+    assert.deepEqual(h.callbacks, [1000]);
+    assert.deepEqual(h.pending(), []);
+    await h.move(24 * 60 * 60 * 1000);
+    assert.deepEqual(h.callbacks, [1000]);
+    assert.deepEqual(h.reads, [['101', 0]]);
+    assert.equal(messageReads.mock.callCount(), 0);
+    assert.deepEqual(f.dispatched, []);
+  });
+}
+
+test('reconciliation after a separate connection rebind retires the pending owner retry', { timeout: 5000 }, async t => {
+  const h = outage(t);
+  const { f } = h;
+  await h.send(101);
+  assert.equal(h.pending().length, 1);
+  const state = new SurfaceState(f.state.dbPath);
+  try {
+    const binding = state.getBinding(f.parent.id);
+    settleOldCustody(state, binding);
+    rebind(f, state, binding);
+  } finally { state.close(); }
+  await f.gateway.reconcilePending();
+  assert.deepEqual(h.pending(), []);
+  await h.move(24 * 60 * 60 * 1000);
+  assert.deepEqual(h.callbacks, []);
+  assert.deepEqual(f.dispatched, []);
+});
