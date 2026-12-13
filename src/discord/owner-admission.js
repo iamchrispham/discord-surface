@@ -145,7 +145,7 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
       const precedes = isDiscordId(candidate.id) && isDiscordId(message.id)
         ? compareDiscordIds(candidate.id, message.id) < 0
         : candidateIndex < currentIndex;
-      if (!precedes || !isUntrackedBlocker(candidate, message)) continue;
+      if (!precedes || !isDurableBlocker(candidate, message)) continue;
       const scope = ownerHoldScope(state, candidate);
       if (!ownerHoldCovers(scope, message)) continue;
       if (!scope.threadId) return { message: candidate, scope };
@@ -154,11 +154,11 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
     return earlier;
   }
 
-  function isUntrackedBlocker(candidate, message) {
+  function isDurableBlocker(candidate, message) {
     const queued = candidate && queuedNativeWork.get(candidate.id);
     return candidate && sameNativeOwner(candidate, message) && OWNER_BLOCKING_STATES.includes(candidate.state) &&
       // A refused claim can still be unwinding while its accepted row needs to run again.
-      (!nativeWork.has(candidate.id) || candidate.state === MESSAGE_STATES.ACCEPTED) &&
+      (!nativeWork.has(candidate.id) || [MESSAGE_STATES.ACCEPTED, MESSAGE_STATES.UNCERTAIN].includes(candidate.state)) &&
       !(queued && sameQueueBinding(queued.queueMessage, candidate)) &&
       !(candidate.state === MESSAGE_STATES.SUBMITTED && hasCurrentNativeAcknowledgment(candidate));
   }
@@ -337,9 +337,8 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
     const message = state.getMessage(entry.message.id);
     if (ownerMessageIsTerminal(message) ||
       (message?.state === MESSAGE_STATES.SUBMITTED && hasCurrentNativeAcknowledgment(message))) return false;
-    if (message?.state === MESSAGE_STATES.UNCERTAIN) {
-      return ownerHoldScope(state, message) ? MESSAGE_STATES.UNCERTAIN : false;
-    }
+    // The durable queue orders uncertainty by ID, including when an earlier message is sent again.
+    if (message?.state === MESSAGE_STATES.UNCERTAIN) return false;
     refreshCourierCustodyBlock(entry.message.id, entry);
     if (entry.dispatchBlocked || retiredCourierCustodyHeld(entry.message.id)) return 'not_submitted';
     if (message && unreadyThreadHold(state, message)) return false;
@@ -367,8 +366,7 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
     if (hold !== false) {
       queue.blockedMessageId = entry.message.id;
       queue.blockedReason = hold;
-      watchBlockedOwner(entry.ownerKey, entry.message.id,
-        hold === MESSAGE_STATES.UNCERTAIN ? entry.queueMessage : null);
+      watchBlockedOwner(entry.ownerKey, entry.message.id, null);
       return;
     }
     queue.blockedMessageId = null;
@@ -518,8 +516,7 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
     const queue = ownerQueues.get(ownerKey);
     if (!queue) return;
     if (queue.blockedMessageId) {
-      return watchBlockedOwner(ownerKey, queue.blockedMessageId,
-        queue.blockedReason === MESSAGE_STATES.UNCERTAIN ? queue.active?.queueMessage : null);
+      return watchBlockedOwner(ownerKey, queue.blockedMessageId, null);
     }
     if (queue.active) return;
     let blocker;

@@ -27,7 +27,7 @@ function hash(file) {
   return createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 }
 
-async function status(t, f) {
+async function statusText(t, f, ...flags) {
   const before = hash(f.state.dbPath);
   const original = process.stdout.write;
   const argv = process.argv;
@@ -40,7 +40,7 @@ async function status(t, f) {
     return original.call(this, chunk, ...args);
   });
   try {
-    process.argv = [process.execPath, 'src/cli.js', 'status', '--state-dir', f.dir, '--db', f.state.dbPath];
+    process.argv = [process.execPath, 'src/cli.js', 'status', ...flags, '--state-dir', f.dir, '--db', f.state.dbPath];
     await main();
   } finally {
     process.argv = argv;
@@ -48,7 +48,11 @@ async function status(t, f) {
   }
   assert.equal(hash(f.state.dbPath), before);
   assert.equal(chunks.length, 1);
-  const { heldSessions } = JSON.parse(chunks[0]);
+  return chunks[0];
+}
+
+async function status(t, f) {
+  const { heldSessions } = JSON.parse(await statusText(t, f));
   assert.equal(JSON.stringify(heldSessions).includes('private message content'), false);
   return heldSessions;
 }
@@ -75,6 +79,26 @@ for (const count of [2, 3, 10]) {
     assert.deepEqual(await status(t, f), expected);
   });
 }
+
+test('status modes preserve the main output for a store with a thread hold and no uncertainty', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-01-01T00:00:00Z') });
+  const f = fixture(t, {}, { workspace: '/status-fixture' });
+  f.state.setConfig({ operatorId: 'operator', guildId: 'guild', secretFile: '/status-fixture/unused.secret' });
+  const hold = addThread(f, f.child.id, 'gap');
+  accept(f, '101', f.child.id);
+  accept(f, '102', f.child.id);
+  accept(f, '103', f.parent.id);
+  hold();
+
+  // SHA-256 of both commands on main with this same deterministic store.
+  for (const [flags, expected] of [
+    [[], 'eb1287a361c05b8ddc915f2bdff0302b01feed1db55735245d64b0f871231c11'],
+    [['--all'], '8bfbbf2927312dd7afe688a5414495f168c65fa353fd8d1a5ce61bd4f96bc9b4']
+  ]) {
+    const output = await statusText(t, f, ...flags);
+    assert.equal(createHash('sha256').update(output).digest('hex'), expected, `status ${flags.join(' ')} output changed`);
+  }
+});
 
 test('status shows thread and session holds without counting a mixed-scope waiter twice', async t => {
   const f = fixture(t);

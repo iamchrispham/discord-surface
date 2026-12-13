@@ -72,7 +72,11 @@ function createRecoveryCommands({ required, openState, print, gatewayProcessStat
         return printGuardedOutcome(null, channelId, error.requestId);
       }
     }
-    const { paths, state } = expectation ? openState(args, { requireCurrentSchema: true }) : openState(args);
+    const releasingHold = mode === 'message' && args.resolution === HOLD_RELEASE.resolution;
+    let openOptions;
+    if (releasingHold) openOptions = { existingOnly: true };
+    else if (expectation) openOptions = { requireCurrentSchema: true };
+    const { paths, state } = openState(args, openOptions);
     try {
       if (mode === 'board') {
         const boardTarget = {
@@ -167,7 +171,6 @@ function createRecoveryCommands({ required, openState, print, gatewayProcessStat
         print({ messageId: result.message.id, state: result.message.state, duplicate: result.duplicate, gatewayWake });
       } else if (mode === 'message') {
         const message = state.reconcileUncertain(required(args, 'message-id'), args.resolution);
-        const releasingHold = args.resolution === HOLD_RELEASE.resolution;
         if (releasingHold && message.duplicate) return print({ ...message, detail: 'This hold was already released.' });
         const requiredCapability = releasingHold ? GATEWAY_CAPABILITIES.messageHoldReleaseWake : GATEWAY_CAPABILITIES.messageSettlementWake;
         const wake = requestGatewayRecovery(paths, { requiredCapability });

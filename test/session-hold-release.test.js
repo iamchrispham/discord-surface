@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
@@ -8,7 +9,7 @@ const { createBindingWakeController, GATEWAY_CAPABILITIES, main, requestGatewayR
 const { createRecoveryCommands } = require('../src/cli/recovery-commands');
 const { writePid } = require('../src/cli/runtime-custody');
 const { recordNativeAcknowledgment } = require('../src/acknowledgment');
-const { READINESS, SurfaceState } = require('../src/state');
+const { MESSAGE_STATES, READINESS, SurfaceState } = require('../src/state');
 const { fixture, SUCCESSOR } = require('./issue-thread-fixture');
 
 const options = { timeout: 8000 };
@@ -273,14 +274,120 @@ test('an earlier Gateway without release support is not woken, and explicit rese
   assert.equal(f.sends.find(send => send.content === 'thread answer')?.reply, undefined);
 });
 
-test('release refuses non-uncertain states and late acknowledgments cannot cross a binding change', options, async t => {
+
+for (const restart of [false, true]) {
+  for (const crossRoute of [false, true]) {
+    test(`an earlier resend goes before a later uncertainty (${restart ? 'restart' : 'running'}, ${crossRoute ? 'two routes' : 'one route'})`, options, async t => {
+      const f = fixture(t); f.ready();
+      const successfulDispatch = f.gateway.providers.codex.dispatch;
+      unknownDispatches(f, '101', '102');
+      const running = recovering(t, f);
+      await emit(f, '101');
+      await emit(f, '102', crossRoute ? f.child : f.parent);
+      await emit(f, '103');
+      running.command();
+      await running.wake.wait();
+      await drain();
+      assert.deepEqual(submittedIds(f), ['101', '102']);
+      const before = await cli(t, f, 'status');
+      assert.deepEqual(before.heldSessions.map(row => [row.messageId, row.waiting]), [['102', 1]]);
+      assert.deepEqual(before.releasedUncertain.map(row => row.messageId), ['101']);
+
+      if (restart) await f.gateway.stop();
+      f.gateway.providers.codex.dispatch = successfulDispatch;
+      if (restart) {
+        await cli(t, f, 'recover', '--message-id', '101', '--resolution', 'not_submitted');
+        await assert.rejects(cli(t, f, 'recover', '--message-id', '101', '--resolution', 'not_submitted'), /message is not uncertain/);
+        const gateway = f.replaceStoppedGateway();
+        const secret = path.join(f.dir, 'fixture.env');
+        fs.writeFileSync(secret, 'DISCORD_TOKEN=fixture-only\n', { mode: 0o600 });
+        f.client.login = async () => {};
+        gateway.registerApplicationCommand = async () => {};
+        gateway.recoverInbound = async () => restoreParentIntake(f);
+        t.mock.method(globalThis, 'fetch', async () => Response.json({ id: 'fixture-receipt' }));
+        const store = new SurfaceState(f.state.dbPath);
+        try { store.recoverAfterRestart(); } finally { store.close(); }
+        await gateway.start(secret);
+        await gateway.reconcilePending(cutoff(), { allowPaused: true, readyOnly: true });
+      } else {
+        running.command('101', 'not_submitted');
+        assert.throws(() => running.command('101', 'not_submitted'), /message is not uncertain/);
+        await running.wake.wait();
+      }
+      await drain();
+      const after = await cli(t, f, 'status');
+      assert.equal(after.releasedUncertain, undefined);
+      assert.deepEqual(after.heldSessions.map(row => [row.messageId, row.waiting]), [['102', 1]]);
+      const dispatchesBeforeRelease = submittedIds(f);
+      const settle = restart ? recovering(t, f) : running;
+      settle.command('102');
+      await settle.wake.wait();
+      await drain();
+      assert.deepEqual((await cli(t, f, 'status')).heldSessions, []);
+      assert.deepEqual(dispatchesBeforeRelease, ['101', '102', '101']);
+      assert.deepEqual(submittedIds(f), ['101', '102', '101', '103']);
+    });
+  }
+}
+
+
+function captureStore(f) {
+  return {
+    files: fs.readdirSync(f.dir).sort(),
+    hash: createHash('sha256').update(fs.readFileSync(f.state.dbPath)).digest('hex')
+  };
+}
+
+test('release refuses every state except uncertain without writing to the store', options, async t => {
+  const f = fixture(t); f.ready();
+  const release = id => cli(t, f, 'recover', '--message-id', id, '--resolution', 'hold_released');
+  const withoutMachineTag = () => f.state.db.prepare('DELETE FROM meta WHERE key=?').run('town-hall-machine-tag');
+  const assertRefusal = async (id, error) => {
+    withoutMachineTag();
+    const before = captureStore(f);
+    await assert.rejects(release(id), error);
+    assert.deepEqual(captureStore(f), before, `release refusal for ${id} wrote to the store`);
+  };
+
+  await assertRefusal('999', /Message is unknown/);
+  const other = { id: '3000' };
+  f.state.bind({ channelId: other.id, guildId: 'guild', provider: 'codex', nativeId: SUCCESSOR, workspace: f.dir },
+    { intakeCutoff: '0' });
+  accept(f, '301', other);
+  await assertRefusal('301', /state accepted/);
+
+  const update = f.state.db.prepare('UPDATE messages SET state=? WHERE discord_id=?');
+  for (const [index, state] of Object.values(MESSAGE_STATES).entries()) {
+    const id = String(101 + index);
+    accept(f, id);
+    update.run(state, id);
+    if (state === MESSAGE_STATES.UNCERTAIN) {
+      withoutMachineTag();
+      const result = await release(id);
+      assert.equal(result.state, state);
+      assert.ok(result.holdReleasedAt);
+      assert.deepEqual(releases(f), [id]);
+      continue;
+    }
+    await assertRefusal(id, new RegExp(`state ${state}\\.`));
+  }
+});
+
+test('a release against a missing store creates no directory or database', options, async t => {
+  const f = fixture(t);
+  const before = fs.readdirSync(f.dir).sort();
+  const dir = path.join(f.dir, 'missing');
+  const missing = { dir, state: { dbPath: path.join(dir, 'surface.sqlite') } };
+  await assert.rejects(cli(t, missing, 'recover', '--message-id', '999', '--resolution', 'hold_released'),
+    /state database is missing|Message is unknown/);
+  assert.deepEqual(fs.readdirSync(f.dir).sort(), before);
+});
+
+test('late acknowledgments cannot cross a binding change after release', options, async t => {
   const f = fixture(t); f.ready();
   const r = recovering(t, f);
-  assert.throws(() => r.command(), /Message is unknown/);
   accept(f, '101', f.child);
-  assert.throws(() => r.command(), /state accepted/);
   assert.equal(f.state.claimDispatch('101').claimed, true);
-  assert.throws(() => r.command(), /state dispatching/);
   f.state.markUncertain('101', new Error('transport lost confirmation'));
   r.command();
   const original = native(f);
