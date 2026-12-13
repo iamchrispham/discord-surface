@@ -619,25 +619,39 @@ test('D1 a click in a thread still recovering records its answer at once and set
   const f = fixture(t);
   enroll(f.state, '5553', 'channel', false);
   const presentation = await present(f, { threadId: '5553' });
-  const g = gateway(f);
+  const parentId = '601';
+  const g = gateway(f, { answers: { [parentId]: [message => {
+    recordNativeAcknowledgment(f.state, { provider: message.provider, nativeId: message.nativeId,
+      generation: message.generation, messageId: message.id });
+    return { status: 'submitted' };
+  }] } });
   await heldClick(f, g, presentation, 'recovering-click');
   assert.deepEqual(g.callbacks, [{ type: 6 }]);
   assert.equal(f.state.getMessage('recovering-click').decisionResult.answer, 'close');
   assert.deepEqual(g.edits.map(edit => [edit.channelId, edit.payload.embeds]), [['5553', [{ description: 'close' }]]]);
   assert.deepEqual([g.dispatches, f.state.listDecisionPendingWork().map(pending => pending.interactionId)], [[], ['recovering-click']]);
 
+  assert.equal(f.state.acceptDiscordMessage({
+    id: parentId, channelId: 'channel', guildId: 'guild', authorId: OPERATOR_ID, content: 'parent message', isBot: false
+  }, { ready: true }).accepted, true);
+  await g.gateway.consumer.handleStoredMessage(f.state.getMessage(parentId), signal(), { handoff: true });
+  await g.gateway.consumer.waitForNativeWork();
+  assert.deepEqual(g.dispatches.map(message => message.id), [parentId]);
+  assert.equal(f.state.getMessage('recovering-click').state, 'accepted');
+
   f.state.markThreadBoundary('5553', 'ready');
   const release = holdDecisionRecovery(g);
   try {
     await reconcile(g, ['channel', '5553']);
-    assert.deepEqual(g.dispatches.map(message => [message.id, message.deliveryChannelId]), [['recovering-click', '5553']]);
+    assert.deepEqual(g.dispatches.map(message => [message.id, message.deliveryChannelId]),
+      [[parentId, 'channel'], ['recovering-click', '5553']]);
     assert.equal(f.state.getDecisionClick('recovering-click').state, 'terminal');
     assert.deepEqual(f.state.listDecisionPendingWork(), []);
   } finally {
     release();
   }
   await g.gateway.decisionRecoveryPromise;
-  assert.equal(g.dispatches.length, 1);
+  assert.equal(g.dispatches.filter(message => message.id === 'recovering-click').length, 1);
 });
 
 test('D1 two sessions that each hold a thread click are both settled by one reconciliation', { timeout: 30000 }, async t => {
@@ -847,11 +861,21 @@ test('confirming submission through recover settles the click before the CLI ret
   assert.equal(f.state.getMessage(id).state, 'uncertain');
   assert.equal(f.state.getDecisionClick(id).state, 'native_return_pending');
   assert.throws(() => f.state.reconcileUncertain(id, 'failed'), /delivery is still uncertain/);
+  let woke = false;
   const { recover } = createRecoveryCommands({
     required: (args, key) => args[key],
     openState: () => ({ state: new SurfaceState(f.db) }),
-    print: message => assert.equal(message.state, 'submitted'),
-    requestGatewayRecovery: () => assert.fail('recover should settle the click without a wake')
+    GATEWAY_CAPABILITIES: { ordinaryBindWake: 'ordinary-bind-wake' },
+    gatewayProcessStatus: () => ({ state: 'running', pid: 42, capabilities: ['ordinary-bind-wake'] }),
+    print: message => {
+      assert.equal(message.state, 'submitted');
+      assert.equal(woke, true);
+    },
+    requestGatewayRecovery: () => {
+      assert.equal(f.state.getDecisionClick(id).state, 'terminal');
+      woke = true;
+      return { requested: true };
+    }
   });
   recover({ 'message-id': id, resolution: 'submitted' });
   const settled = f.state.getDecisionClick(id);

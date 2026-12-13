@@ -118,9 +118,9 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     if (outcome?.status !== 'not_submitted') return;
     const held = notSubmittedRow(state, message.id, outcome);
     try {
-      ownerEntry.dispatchBlocked = holdOnReadFailure(ownerEntry, () => !hasCurrentNativeAcknowledgment(held));
+      ownerEntry.dispatchBlocked = !hasCurrentNativeAcknowledgment(held);
     } catch {
-      // Already held. The follow-up below queues the timed retry that ends the wait, so the error stops here.
+      ownerEntry.dispatchBlocked = true;
     } finally {
       // A refusal must reach the follow-up even when these reads throw, or the queued timed retry sends it again.
       if (outcome.attempted) {
@@ -265,30 +265,34 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     return retryRetiredCourierWork(message, signal, options, startAccepted);
   }
 
+  function acceptedCourierRoute(durable) {
+    const courierAttempt = state.getCourierAttempt?.(durable.id);
+    const retiredCourierAttempt = Boolean(courierAttempt &&
+      state.hasRetiredCourierAttempt?.(durable.id, courierAttempt.attempt.receiptId));
+    return (!retiredCourierAttempt || isCodexWatcherNotice(durable)) && selectedCourierRoute(durable)
+      ? { routeId: courierRoute.routeId }
+      : null;
+  }
+
   function startAccepted(message, signal, { continueUntilFinal = true, awaitExisting = true, handoff = false, awaitDispatchOutcome = false, onClaudeHandover } = {}) {
     if (waitingForRefusalRetry?.(message.id)) {
       return Promise.resolve({ status: COURIER_OUTCOMES.NOT_SUBMITTED, retryRefusal: true });
     }
     const existing = existingNativeWork(message, awaitExisting);
     if (existing) return existing;
-    const durable = state.getMessage(message?.id) || message;
-    const courierAttempt = state.getCourierAttempt?.(durable.id);
-    const retiredCourierAttempt = Boolean(courierAttempt &&
-      state.hasRetiredCourierAttempt?.(durable.id, courierAttempt.attempt.receiptId));
-    const selected = (!retiredCourierAttempt || isCodexWatcherNotice(durable)) && selectedCourierRoute(durable)
-      ? { routeId: courierRoute.routeId }
-      : null;
-    let dispatchOverride = null;
-    if (selected) {
-      dispatchOverride = (dispatchMessage, parentProvider, dispatchOptions) =>
-        dispatchAtCourierBoundary(dispatchMessage, parentProvider, dispatchOptions, selected);
-    } else if (isCodexWatcherNotice(durable)) {
-      dispatchOverride = async () => ({
-        status: COURIER_OUTCOMES.NOT_SUBMITTED,
-        error: new Error('Codex watcher notice requires a matching courier route')
-      });
-    }
     return enqueueOwnerWork(message, signal, (onNativeSettled, ownerEntry) => {
+      const durable = ownerEntry.queueMessage;
+      const selected = holdOnReadFailure(ownerEntry, () => acceptedCourierRoute(durable), true);
+      let dispatchOverride = null;
+      if (selected) {
+        dispatchOverride = (dispatchMessage, parentProvider, dispatchOptions) =>
+          dispatchAtCourierBoundary(dispatchMessage, parentProvider, dispatchOptions, selected);
+      } else if (isCodexWatcherNotice(durable)) {
+        dispatchOverride = async () => ({
+          status: COURIER_OUTCOMES.NOT_SUBMITTED,
+          error: new Error('Codex watcher notice requires a matching courier route')
+        });
+      }
       let settleHandoff;
       let rejectHandoff;
       let settleDispatchOutcome;
@@ -311,7 +315,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
         nativeSettled = true;
         onNativeSettled();
       };
-      refreshDispatchBlock();
+      refreshCourierCustodyBlock(message.id, ownerEntry, true);
       if (ownerEntry.dispatchBlocked) settleNative();
       const work = ownerEntry.dispatchBlocked
         ? Promise.resolve({ status: COURIER_OUTCOMES.NOT_SUBMITTED, message: state.getMessage(message.id) })
@@ -321,7 +325,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
           ? createCourierPickupDeadline(state, message.id, taskSignal, observeOptions.timeoutMs)
           : null;
         try {
-          refreshDispatchBlock();
+          refreshCourierCustodyBlock(message.id, ownerEntry, true);
           if (ownerEntry.dispatchBlocked) {
             return { status: COURIER_OUTCOMES.NOT_SUBMITTED, message: state.getMessage(message.id) };
           }
