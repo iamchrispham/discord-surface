@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { AsyncLocalStorage } = require('node:async_hooks');
 const test = require('node:test');
 const { ChannelType } = require('discord.js');
 const { SUCCESSOR } = require('./issue-thread-fixture');
@@ -207,4 +208,59 @@ test('new session with one discoverable thread', options, async t => {
   await f.drain();
   compare(t, 'new thread', f.measure(), snapshot({ listings: 1, details: 1, history: 2, children: 2,
     writes: 35, enrolled: 1, dispatched: ['2021'] }));
+});
+
+test('overflow recovery joins the reconnect listing and reads the refused parent once per scan', options, async t => {
+  const f = setup(t);
+  await f.start();
+  await f.drain();
+  await f.disconnect();
+  f.child.archived = false;
+  const message = f.message('2021');
+  f.histories.get(f.child.id).push(message);
+  f.parent.permissionsFor = () => ({ has: () => false });
+  f.measure();
+
+  const scan = new AsyncLocalStorage();
+  const reads = {};
+  const fetch = f.client.channels.fetch;
+  t.mock.method(f.client.channels, 'fetch', (id, request) => {
+    if (id === f.parent.id && request?.force) {
+      const name = scan.getStore() ?? 'unattributed';
+      reads[name] = (reads[name] ?? 0) + 1;
+    }
+    return fetch(id, request);
+  });
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const list = f.list;
+  f.list = async (...args) => {
+    f.list = list;
+    entered.resolve();
+    await release.promise;
+    return list(...args);
+  };
+
+  try {
+    await scan.run('reconnect', () => f.ready());
+    await entered.promise;
+    for (let index = 0; index < 100; index++) f.gateway.autoEnrollments.set(String(8000 + index), {});
+    try {
+      assert.equal(f.gateway.autoEnrollThread(f.child, message), true);
+    } finally {
+      f.gateway.autoEnrollments.clear();
+    }
+    assert.ok(f.gateway.overflowThreadDiscoveries.has(f.parent.id));
+    scan.run('overflow', () => t.mock.timers.tick(100));
+    await new Promise(setImmediate);
+    assert.ok(f.gateway.threadDiscoveryWakes.has(f.parent.id), 'the intake poll started overflow recovery');
+  } finally {
+    release.resolve();
+  }
+  await f.drain();
+
+  assert.deepEqual(reads, { reconnect: 1, overflow: 1 });
+  compare(t, 'joined listing, refused parent', f.measure(), snapshot({
+    listings: 1, details: 2, history: 0, writes: 12
+  }));
 });

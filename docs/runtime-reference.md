@@ -88,8 +88,10 @@ After a reconnect that starts a new Discord session, the Gateway lists active th
 The first ready connection uses the startup listing, even if earlier login attempts failed.
 Discord replays missed events when it resumes a session, so a resume adds zero listings.
 A new session adds one listing request per server with bound parents. Reconnect discovery
-reads a parent once per listing when a listed thread has no enrollment and qualifies by its own
-metadata, even if the permission check then refuses access. While access stays refused, each
+reads a parent at most once per scan when a listed thread has no enrollment and qualifies by its own
+metadata, even if the permission check then refuses access. A scan that joins a listing already in
+progress, such as overflow recovery during a reconnect, reads the parent for itself as it does
+without a reconnect. While access stays refused, each
 new session repeats one read for each such parent, bounded by the number of bound parents.
 When every listed thread is already enrolled or excluded by its metadata, reconnect discovery
 adds zero parent or history reads. This held with 0, 1, 50, or 500 enrolled threads in one server
