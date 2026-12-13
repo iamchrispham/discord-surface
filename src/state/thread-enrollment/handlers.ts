@@ -2,6 +2,7 @@ import { ORDINARY_RECEIPT_KINDS } from '../../ordinary/constants';
 import { ADOPTION_REFUSAL_DETAILS, PERSISTENCE_REFUSAL_DETAILS } from '../../discord/history-access';
 import { DISCOVERED_THREAD_HISTORY_PENDING, THREAD_STATES, THREAD_DEACTIVATION_DETAILS, THREAD_RECEIPT_KINDS } from './contracts';
 import { clearHeldThread, clearHeldThreadsForParent } from './held-messages';
+import { currentThreadRefusal, endThreadRefusal, hasStagedRefusedMessages, recoveringThreadRefusal, REFUSAL_MESSAGE_DESTINATION, startRefusalReturn, writeThreadRefusal } from './refusals';
 import type { ThreadState, ThreadBinding, ThreadEnrollment, SqlRow, ThreadEnrollmentState, ThreadEnrollmentDependencies, ThreadEnrollmentHandlers } from './contracts';
 
 function enrollmentBoundaryMatches(existing: ThreadEnrollment | null, expected: ThreadEnrollment | null | undefined): boolean {
@@ -161,6 +162,7 @@ export function createThreadEnrollmentHandlers({
           adoptionCutoff: qualifiedCutoff
         });
         clearHeldThread(state, threadId);
+        endThreadRefusal(state, threadId, REFUSAL_MESSAGE_DESTINATION.RETIRED);
         return handlers.getThreadEnrollment(state, threadId);
       });
     },
@@ -221,6 +223,7 @@ export function createThreadEnrollmentHandlers({
         states.UNAVAILABLE, detail, timestamp, checkedParentChannelId
       );
       for (const row of rows) {
+        endThreadRefusal(state, String(row.thread_id), REFUSAL_MESSAGE_DESTINATION.RETIRED);
         state.receipt(null, THREAD_RECEIPT_KINDS.BOUNDARY, {
           threadId: String(row.thread_id),
           parentChannelId: checkedParentChannelId,
@@ -235,6 +238,7 @@ export function createThreadEnrollmentHandlers({
     // The caller holds the transaction, so the owed messages settle in the same commit as the retirement.
     retireDeletedThread(state, threadId) {
       clearHeldThread(state, threadId);
+      endThreadRefusal(state, threadId, REFUSAL_MESSAGE_DESTINATION.RETIRED);
       const existing = handlers.getThreadEnrollment(state, threadId);
       if (!existing?.active) return null;
       const detail = THREAD_DEACTIVATION_DETAILS.DELETED;
@@ -321,17 +325,29 @@ export function createThreadEnrollmentHandlers({
       });
     },
 
-    markThreadBoundary(state, threadId, nextState, detail = null, gapFrom = null, gapTo = null, expectedBinding = null, coverageId = undefined, lastSeenBaselineId = undefined, expectedEnrollment = undefined) {
+    markThreadBoundary(state, threadId, nextState, detail = null, gapFrom = null, gapTo = null, expectedBinding = null, coverageId = undefined, lastSeenBaselineId = undefined, expectedEnrollment = undefined, refusalReason = null, refusalAttemptId, inTransaction = false, confirmedMismatch = false) {
       assertText(threadId, 'threadId', 128);
       if (!validStates.has(nextState)) throw new BindingError('invalid thread enrollment state');
       if (gapFrom !== null) assertText(gapFrom, 'gapFrom', 128);
       if (gapTo !== null) assertText(gapTo, 'gapTo', 128);
       const boundedDetail = detail == null ? null : String(detail).slice(0, 1000) || null;
-      return state.transaction(() => {
+      let removedAtRefusalEnd: number | undefined;
+      let failedReturn = false;
+      const write = () => {
         const existing = requireEnrollment(state, threadId);
         const binding = currentParent(state, existing, expectedBinding);
-        if (!binding || !binding.active) return null;
+        if (!existing.active || !binding || !binding.active) return null;
         if (!enrollmentBoundaryMatches(existing, expectedEnrollment)) return null;
+        const refusal = (nextState === states.UNAVAILABLE || refusalAttemptId) && existing.state === states.UNAVAILABLE
+          ? currentThreadRefusal(state, existing, binding) : null;
+        if (refusalAttemptId !== undefined && refusal?.attemptId !== refusalAttemptId) return null;
+        if (refusal && nextState === states.UNAVAILABLE && !confirmedMismatch && refusal.reason === refusalReason) return existing;
+        const interrupted = nextState === states.UNAVAILABLE && !confirmedMismatch
+          ? recoveringThreadRefusal(state, existing, binding) : null;
+        const keptWithoutSchedule = nextState === states.UNAVAILABLE && !confirmedMismatch && !refusalReason &&
+          !interrupted && !refusal && hasStagedRefusedMessages(state, threadId, binding.generation);
+        const boundaryState = keptWithoutSchedule ? states.PENDING : nextState;
+        const savedRefusal = interrupted ?? refusal;
         if (nextState === states.READY && coverageId !== undefined && lastSeenBaselineId !== undefined && existing.lastSeenId &&
           (!coverageId || compareDiscordIds(existing.lastSeenId, coverageId) > 0) &&
           (!lastSeenBaselineId || compareDiscordIds(existing.lastSeenId, lastSeenBaselineId) > 0)) return existing;
@@ -339,13 +355,31 @@ export function createThreadEnrollmentHandlers({
         const persistedGapFrom = nextState === states.READY ? null : gapFrom;
         const persistedGapTo = nextState === states.READY ? null : gapTo;
         state.db.prepare('UPDATE thread_enrollments SET state=?, detail=?, gap_from=?, gap_to=?, updated_at=? WHERE thread_id=? AND active=1')
-          .run(nextState, boundedDetail, persistedGapFrom, persistedGapTo, timestamp, threadId);
+          .run(boundaryState, boundedDetail, persistedGapFrom, persistedGapTo, timestamp, threadId);
         state.receipt(null, THREAD_RECEIPT_KINDS.BOUNDARY, {
-          threadId, parentChannelId: existing.parentChannelId, state: nextState,
+          threadId, parentChannelId: existing.parentChannelId, state: boundaryState,
           detail: boundedDetail, gapFrom: persistedGapFrom, gapTo: persistedGapTo
         });
+        const nextRefusalReason = boundaryState === states.UNAVAILABLE && !confirmedMismatch
+          ? refusalReason ?? savedRefusal?.reason : null;
+        if (nextRefusalReason) {
+          writeThreadRefusal(state, threadId, binding, boundedDetail, nextRefusalReason, Date.parse(timestamp), savedRefusal);
+        } else if (boundaryState !== states.PENDING) {
+          const destination = confirmedMismatch ? REFUSAL_MESSAGE_DESTINATION.RETIRED : REFUSAL_MESSAGE_DESTINATION.RECOVERY;
+          const removed = endThreadRefusal(state, threadId, destination);
+          if (confirmedMismatch && (refusalAttemptId !== undefined || removed > 0)) removedAtRefusalEnd = removed;
+        }
+        failedReturn = keptWithoutSchedule || Boolean(interrupted) && !confirmedMismatch;
         return handlers.getThreadEnrollment(state, threadId);
-      });
+      };
+      if (inTransaction) return write();
+      const updated = state.transaction(write);
+      if (removedAtRefusalEnd !== undefined) {
+        const label = refusalAttemptId === undefined ? 'Return' : 'Automatic return';
+        console.warn(`${label} ended for refused thread ${threadId}. Removed ${removedAtRefusalEnd} of its kept messages.`);
+      }
+      if (failedReturn) console.warn(`Return failed for refused thread ${threadId}: ${boundedDetail}`);
+      return updated;
     },
 
     checkpointThread(state, threadId, coverageId, expectedBinding = null, expectedEnrollment = undefined) {
@@ -366,17 +400,22 @@ export function createThreadEnrollmentHandlers({
       });
     },
 
-    reconcileThread(state, threadId, expectedBinding = null) {
+    reconcileThread(state, threadId, expectedBinding = null, refusalAttemptId) {
       assertText(threadId, 'threadId', 128);
       return state.transaction(() => {
         const existing = requireEnrollment(state, threadId);
         if (!existing.active) return null;
         const binding = currentParent(state, existing, expectedBinding);
         if (!binding || !binding.active) return null;
+        const refusal = existing.state === states.UNAVAILABLE ? currentThreadRefusal(state, existing, binding) : null;
+        if (refusalAttemptId !== undefined && refusal?.attemptId !== refusalAttemptId) return null;
+        if (refusalAttemptId !== undefined && !startRefusalReturn(state, refusalAttemptId)) return null;
         if (existing.state !== states.GAP && existing.state !== states.UNAVAILABLE) return existing;
         const timestamp = now();
         state.db.prepare('UPDATE thread_enrollments SET state=?, detail=NULL, gap_from=NULL, gap_to=NULL, updated_at=? WHERE thread_id=? AND parent_channel_id=? AND active=1')
           .run(states.PENDING, timestamp, threadId, existing.parentChannelId);
+        // Pending owns the copies and keeps the schedule available if recovery fails.
+        if (!refusal) endThreadRefusal(state, threadId, REFUSAL_MESSAGE_DESTINATION.RECOVERY);
         state.receipt(null, THREAD_RECEIPT_KINDS.RECONCILED, {
           threadId,
           parentChannelId: existing.parentChannelId,

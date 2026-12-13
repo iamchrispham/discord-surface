@@ -3,6 +3,7 @@ const { createLiveAttachmentRecoveryHandlers } = require('./discord/live-attachm
 const { createPendingReconciliationHandlers } = require('./discord/pending-reconciliation');
 const { createTransportRecoveryWaiter } = require('./discord/transport-recovery-waiter');
 const { createTransportRecoveryHandlers } = require('./discord/transport-recovery');
+const { createRefusedThreadRecovery } = require('./discord/refused-thread-recovery');
 const { discoverPendingThreads, needsThreadDiscovery, skipThreadDiscovery } = require('./discord/startup-thread-enrollment');
 const { createReconnectThreadDiscovery } = require('./discord/reconnect-thread-discovery');
 const path = require('node:path');
@@ -18,7 +19,7 @@ const { BindingError, DISPATCH_OUTCOMES, MESSAGE_STATES, READINESS, RECOVERY_LIM
 const { CLAUDE_ENDPOINT_UNAVAILABLE_PREFIX } = require('./ordinary/constants');
 const { conductorMarkerMatches } = require('./topic');
 const { openRegularFile, readDirectPostFileSnapshot } = require('./direct-post-file');
-const { assertPublicThread, autoEnrollmentBindingCutoff, autoEnrollmentCutoff, discordIdAt, enrollPublicThread, historyPermission, isAfterAutoEnrollmentCutoff, isAutoEnrollableThread, recoverThread, ThreadQualificationError } = require('./discord/thread-enrollment');
+const { assertPublicThread, autoEnrollmentBindingCutoff, autoEnrollmentCutoff, discordIdAt, enrollPublicThread, historyPermission, isAfterAutoEnrollmentCutoff, isAutoEnrollableThread, isConfirmedThreadMismatch, recoverThread, ThreadQualificationError, threadRefusalReason } = require('./discord/thread-enrollment');
 const { discardHeldThread, heldThreadTrigger, saveHeldThread } = require('./discord/held-thread-enrollment');
 const {
   caughtError,
@@ -46,7 +47,7 @@ const {
   startReconciliationLookup,
   storeReconciliationSnapshot
 } = require('../dist/discord/reconciliation-lookups.js');
-const { THREAD_STATES } = require('./state/thread-enrollment');
+const { THREAD_STATES, THREAD_INTAKE_REASONS } = require('./state/thread-enrollment');
 const { isDiscoveredThreadHistoryPending } = require('../dist/state/thread-enrollment/contracts.js');
 const { heldParentRequestIds, legacyParentReconciliationChannel } = require('./state/legacy-agent-request-route');
 const { parseComponentInteraction, parseCsInteraction, sendInteractionCallback, upsertGuildCsCommand } = require('./discord-interaction');
@@ -335,6 +336,7 @@ class DiscordGateway {
     this.pendingHandoffRecoveryChannels = new Set();
     this.deferredHandoffRecoveryDelayMs = DEFERRED_HANDOFF_RECOVERY_INITIAL_DELAY_MS;
     this.recoveryHandoff = createRecoveryHandoff({ logger: line => this.logger(line), active: () => !this.stopping });
+    this.refusedThreadRecovery = createRefusedThreadRecovery(this, waitForRecoveryOperation);
     this.reconnectThreadDiscovery = createReconnectThreadDiscovery(this, waitForRecoveryOperation);
     this.transportReady = false;
     this.interactionRecoveryPromise = null;
@@ -479,11 +481,19 @@ class DiscordGateway {
         this.logRetiredEnrollmentMessage(message.channelId, message.id);
         return;
       }
-      if (route?.enrollment) {
+      let canWakeRefusal = true;
+      if (route?.enrollment && !(route.enrollment.state === THREAD_STATES.PENDING && this.refusedThreadRecovery.returning(route.deliveryChannelId))) {
         try { assertPublicThread(message.channel, binding, route.deliveryChannelId, this.client.user); }
         catch (error) {
-          this.markThreadBoundary(route.deliveryChannelId, THREAD_STATES.UNAVAILABLE, classifyRecoveryFailure(error).detail, null, null, binding);
-          return;
+          const reason = threadRefusalReason(error);
+          if (route.enrollment.state !== THREAD_STATES.UNAVAILABLE) {
+            this.markThreadBoundary(route.deliveryChannelId, THREAD_STATES.UNAVAILABLE, classifyRecoveryFailure(error).detail,
+              null, null, binding, undefined, undefined, route.enrollment, reason, undefined, false, isConfirmedThreadMismatch(error));
+          }
+          if (!reason) return;
+          route = this.state.getMessageRoute(route.deliveryChannelId);
+          if (route?.enrollment?.state !== THREAD_STATES.UNAVAILABLE) return;
+          canWakeRefusal = false;
         }
       }
       if (handoffRecovery?.deferred) this.scheduleDeferredHandoffRecovery(authorityId);
@@ -499,6 +509,8 @@ class DiscordGateway {
       const work = (readyLive
         ? this.consumer.handleMessage(message, controller.signal, binding, () => this.noteLiveIntake(message))
         : this.consumer.intakeMessage(message, bindingReady, null, binding, true, controller.signal).then(intake => {
+          if (canWakeRefusal && intake?.reason === THREAD_INTAKE_REASONS.UNAVAILABLE && route?.enrollment &&
+              isAfterAutoEnrollmentCutoff(message.id, route.handoffCutoffId || '0')) this.refusedThreadRecovery.nudge(route.deliveryChannelId);
           if (heldReady && !intake?.stale) this.noteLiveIntake(message);
           return intake;
         }))
@@ -777,6 +789,9 @@ class DiscordGateway {
   }
 
   noteThreadBoundaryTransition(previous, updated) {
+    if (updated?.state === THREAD_STATES.UNAVAILABLE && (previous?.state !== updated.state || previous?.detail !== updated.detail)) {
+      this.refusedThreadRecovery.refresh();
+    }
     const parentChannelId = legacyParentReconciliationChannel(previous, updated);
     if (parentChannelId) this.queueLegacyParentReconciliation(parentChannelId, updated.threadId);
   }
@@ -819,6 +834,7 @@ class DiscordGateway {
 
   setTransportReady(ready) {
     this.transportReady = ready;
+    this.refusedThreadRecovery.transportChanged();
     if (this.canSendDeliveryNotice()) {
       this.notSubmittedFollowUp.schedule.arm(Date.now());
       this.reconnectThreadDiscovery.wake();
@@ -1143,7 +1159,9 @@ class DiscordGateway {
   releaseRecoveredAttachmentIntake(channelId = null) { return liveAttachmentRecovery.releaseRecoveredAttachmentIntake.apply(this, arguments); }
 
   isPreAdoptionRetryableThread(channelId) {
-    return isPreAdoptionRetryableThread(this.state.getThreadEnrollment?.(channelId));
+    const enrollment = this.state.getThreadEnrollment?.(channelId);
+    return isPreAdoptionRetryableThread(enrollment) &&
+      !this.state.holdsRefusedThread?.(enrollment, this.state.getBinding(enrollment.parentChannelId));
   }
 
   isRetryableNativeProofBoundary(binding) {
@@ -1285,6 +1303,7 @@ class DiscordGateway {
       if (this.stopping || !this.started) return;
       // Re-arm before the reads so a failed read does not end the poll.
       this.schedulePendingHandoffRecoveryPoll();
+      guardListener('refused thread discovery', () => this.refusedThreadRecovery.discover(), this.logger)();
       const pendingHandoffChannels = new Set(this.state.listPendingOrdinaryHandoffChannels?.() || []);
       for (const binding of this.state.listBindings?.() || []) {
         this.wakeThreadDiscovery(binding);
@@ -1978,7 +1997,8 @@ class DiscordGateway {
     readyOnly = false,
     channelIds = null,
     messageIds = null,
-    onClaudeHandover
+    onClaudeHandover,
+    qualifiedThread = null
   } = {}) {
     const lifecycleEpoch = this.lifecycleEpoch;
     const connectionEpoch = this.connectionEpoch;
@@ -2000,7 +2020,8 @@ class DiscordGateway {
       readyOnly || allowPaused,
       channelIds,
       messageIds,
-      onClaudeHandover
+      onClaudeHandover,
+      qualifiedThread
     );
     try { return await this.recoveryPromise; }
     finally {
