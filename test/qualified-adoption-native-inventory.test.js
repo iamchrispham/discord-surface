@@ -142,8 +142,10 @@ const EXPECTED_MESSAGES_FETCH = [
 
 const EXPECTED_FETCH_HISTORY = [
   'src/discord/live-checkpoint.js|checkpointHealthyIntake|this',
+  'src/discord/refused-thread-transport.js|fetchHistory|gateway',
   'src/discord.js|recoverInbound|this',
-  'src/discord/thread-enrollment.ts|readHistory|gateway'
+  'src/discord/thread-enrollment.ts|readHistory|gateway',
+  'src/discord/thread-enrollment.ts|readHistory|refusalAttempt'
 ];
 
 // Function.prototype.bind exclusions, from the committed exclusion census.
@@ -284,7 +286,7 @@ test('adoption owner inventory rejects an added private creator or history reade
   assert.deepEqual(real.messagesFetch, EXPECTED_MESSAGES_FETCH.slice().sort(),
     'direct messages.fetch multiset must match exactly the seven accepted entries');
   assert.deepEqual(real.fetchHistory, EXPECTED_FETCH_HISTORY.slice().sort(),
-    'fetchHistory multiset must match exactly the three accepted entries');
+    'fetchHistory calls must match the registered history readers');
 
   // Mutant 1: an unreachable extra state.bind()-shaped creator must fail the scan.
   const creatorMutantEntries = entries.map(entry => entry.file === 'src/cli.js'

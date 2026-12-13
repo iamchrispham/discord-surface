@@ -12,6 +12,15 @@ export type ThreadState = typeof THREAD_STATES[keyof typeof THREAD_STATES];
 
 export const DISCOVERED_THREAD_HISTORY_PENDING = 'Discovered thread history pending';
 
+export const THREAD_REFUSAL_REASONS = Object.freeze({
+  MISSING_ACCESS: 'missing-access',
+  MISSING_PERMISSIONS: 'missing-permissions',
+  QUALIFICATION: 'permission-check-failed',
+  LOCKED: 'locked'
+} as const);
+
+export type ThreadRefusalReason = typeof THREAD_REFUSAL_REASONS[keyof typeof THREAD_REFUSAL_REASONS];
+
 export function isDiscoveredThreadHistoryPending(enrollment: Pick<ThreadEnrollment, 'state' | 'detail'>): boolean {
   return enrollment.state === THREAD_STATES.PENDING &&
     enrollment.detail?.startsWith(DISCOVERED_THREAD_HISTORY_PENDING) === true;
@@ -116,6 +125,7 @@ export interface ThreadEnrollmentDatabase {
 
 export interface ThreadEnrollmentState {
   db: ThreadEnrollmentDatabase;
+  refusalTick?(): number;
   transaction<T>(operation: () => T): T;
   getBinding(channelId: string): ThreadBinding | null;
   receipt(discordId: string | null, kind: ThreadReceiptKind, detail: Record<string, unknown>): void;
@@ -155,9 +165,11 @@ export interface ThreadEnrollmentHandlers {
     expectedBinding?: ThreadBinding | null,
     coverageId?: string | null,
     lastSeenBaselineId?: string | null,
-    expectedEnrollment?: ThreadEnrollment | null
+    expectedEnrollment?: ThreadEnrollment | null,
+    refusalReason?: ThreadRefusalReason | null,
+    refusalAttemptId?: string
   ): ThreadEnrollment | null;
   checkpointThread(state: ThreadEnrollmentState, threadId: string, coverageId: string, expectedBinding?: ThreadBinding | null, expectedEnrollment?: ThreadEnrollment | null): ThreadEnrollment | null;
-  reconcileThread(state: ThreadEnrollmentState, threadId: string, expectedBinding?: ThreadBinding | null): ThreadEnrollment | null;
+  reconcileThread(state: ThreadEnrollmentState, threadId: string, expectedBinding?: ThreadBinding | null, refusalAttemptId?: string): ThreadEnrollment | null;
   noteThreadMessage(state: ThreadEnrollmentState, threadId: string, messageId: string, accepted?: boolean, coverageId?: string | null): ThreadEnrollment | null;
 }

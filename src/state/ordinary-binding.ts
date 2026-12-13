@@ -1,5 +1,6 @@
 import * as path from 'node:path';
 import { ORDINARY_RECEIPT_KINDS } from '../ordinary/constants';
+import { clearThreadRefusal } from './thread-enrollment/refusals';
 import type {
   OrdinaryBindingRecord,
   OrdinaryBindingState,
@@ -78,6 +79,7 @@ function advanceEnrolledThreadCutoffs(
     FROM thread_enrollments
     WHERE parent_channel_id=? AND active=1`).all<{ thread_id: string; recovered_through_id: string | null }>(parentChannelId);
   for (const row of rows) {
+    clearThreadRefusal(state, row.thread_id);
     const next = maxDiscordId(compareDiscordIds, row.recovered_through_id, intakeCutoff);
     if (next === row.recovered_through_id) continue;
     state.db.prepare('UPDATE thread_enrollments SET recovered_through_id=?, updated_at=? WHERE thread_id=? AND active=1')

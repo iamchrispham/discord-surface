@@ -2,6 +2,7 @@ const discord = () => require('discord.js') as typeof import('discord.js');
 import { CODEX_VALIDATION_KINDS } from '../native-transcript';
 import {
   classifyRecoveryFailure,
+  caughtReader,
   discordRateLimit,
   failedThreadLookupState,
   isDeletedChannelError,
@@ -19,7 +20,8 @@ import {
   readAdoptionCutoff
 } from './history-access';
 import type { RecoveryPolicy } from './recovery-policy';
-import { DISCOVERED_THREAD_HISTORY_PENDING, isDiscoveredThreadHistoryPending } from '../state/thread-enrollment/contracts';
+import { DISCOVERED_THREAD_HISTORY_PENDING, isDiscoveredThreadHistoryPending, THREAD_REFUSAL_REASONS,
+  type ThreadRefusalReason } from '../state/thread-enrollment/contracts';
 import {
   THREAD_STATES,
   type ThreadBinding, type ThreadEnrollment, type ThreadEnrollmentInput, type ThreadRoute, type ThreadState
@@ -39,7 +41,25 @@ export interface ThreadChannel {
   messages?: { fetch: (options: unknown, cacheOptions?: unknown) => Promise<unknown> };
 }
 
-export class ThreadQualificationError extends Error {}
+export class ThreadQualificationError extends Error {
+  constructor(message: string, readonly refusalReason: ThreadRefusalReason | null = null) { super(message); }
+}
+
+function isThreadQualificationError(error: unknown): error is ThreadQualificationError {
+  try { return error instanceof ThreadQualificationError; } catch { return false; }
+}
+
+export function threadRefusalReason(error: unknown): ThreadRefusalReason | null {
+  if (isThreadQualificationError(error)) return error.refusalReason;
+  const fields = caughtReader(error);
+  const cause = caughtReader(fields('cause'));
+  for (const read of [fields, cause, caughtReader(cause('cause'))]) {
+    if (read('status') !== 403) continue;
+    if (read('code') === 50001) return THREAD_REFUSAL_REASONS.MISSING_ACCESS;
+    if (read('code') === 50013) return THREAD_REFUSAL_REASONS.MISSING_PERMISSIONS;
+  }
+  return null;
+}
 
 export function assertPublicThread(channel: ThreadChannel | null, binding: ThreadBinding, threadId: string, user: unknown): asserts channel is ThreadChannel {
   const { ChannelType } = discord();
@@ -47,10 +67,10 @@ export function assertPublicThread(channel: ThreadChannel | null, binding: Threa
       channel.guildId !== binding.guildId || channel.parentId !== binding.channelId) {
     throw new ThreadQualificationError('Thread must be a public thread under the bound parent in the configured guild');
   }
-  if (channel.locked === true) throw new ThreadQualificationError('Thread is locked');
+  if (channel.locked === true) throw new ThreadQualificationError('Thread is locked', THREAD_REFUSAL_REASONS.LOCKED);
   const permission = historyPermission(channel, user, true);
   if (!permission.known || !permission.allowed) {
-    throw new ThreadQualificationError('Thread requires view, history and thread-send permissions');
+    throw new ThreadQualificationError('Thread requires view, history and thread-send permissions', THREAD_REFUSAL_REASONS.QUALIFICATION);
   }
 }
 
@@ -60,7 +80,8 @@ interface ThreadStateOwner {
   getThreadEnrollment(id: string): ThreadEnrollment | null;
   enrollThread(input: ThreadEnrollmentInput, binding: ThreadBinding): ThreadEnrollment | null;
   setThreadBaseline(id: string, latestId: string | null, binding: ThreadBinding, expectedEnrollment?: ThreadEnrollment | null): ThreadEnrollment | null;
-  markThreadBoundary(id: string, state: ThreadState, detail: string, from: string | null, to: string | null, binding: ThreadBinding, coverageId?: string | null, lastSeenBaselineId?: string | null, expectedEnrollment?: ThreadEnrollment | null): ThreadEnrollment | null;
+  markThreadBoundary(id: string, state: ThreadState, detail: string, from: string | null, to: string | null, binding: ThreadBinding, coverageId?: string | null, lastSeenBaselineId?: string | null, expectedEnrollment?: ThreadEnrollment | null, refusalReason?: ThreadRefusalReason | null, refusalAttemptId?: string): ThreadEnrollment | null;
+  reconcileRefusedThread?(id: string, binding: ThreadBinding, attemptId: string): ThreadEnrollment | null;
   checkpointThread(id: string, coverage: string, binding: ThreadBinding, expectedEnrollment?: ThreadEnrollment | null): ThreadEnrollment | null;
   hasIntakeEvidence(id: string): boolean;
   retireDeletedThread(id: string): ThreadEnrollment | null;
@@ -135,6 +156,15 @@ interface ThreadGateway {
 type WaitOperation = <T>(operation: () => Promise<T>, signal: AbortSignal, deadline: number) => Promise<T>;
 const compareIds = (a: string, b: string) => BigInt(a) < BigInt(b) ? -1 : BigInt(a) > BigInt(b) ? 1 : 0;
 
+interface RefusalAttempt {
+  id: string;
+  fetchChannel(id: string): Promise<ThreadChannel | null>;
+  fetchHistory(channel: ThreadChannel, options: { limit: number; after?: string; signal: AbortSignal }): Promise<unknown>;
+  ownsRefusal(): boolean;
+  reconciled: boolean;
+  recordError(error: unknown): void;
+}
+
 interface ThreadEnrollmentSnapshot {
   binding: ThreadBinding;
   parent?: ThreadChannel;
@@ -187,7 +217,7 @@ export async function enrollPublicThread(state: ThreadStateOwner, client: Thread
 
 export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEnrollment, signal: AbortSignal,
   epoch: number, wait: WaitOperation, checkpointOnly = false, deadline = Date.now() + gateway.recoveryTimeoutMs,
-  closingRetry = false): Promise<boolean> {
+  closingRetry = false, refusalAttempt?: RefusalAttempt): Promise<boolean> {
   const currentEnrollment = gateway.state.getThreadEnrollment(enrollment.threadId);
   if (!currentEnrollment?.active) return false;
   enrollment = currentEnrollment;
@@ -196,10 +226,12 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
   const binding = parent.binding;
   const retryableHold = isRetryableThreadBoundary(enrollment);
   const discoveryHistory = isDiscoveredThreadHistoryPending(enrollment);
+  const beforeRefusalReturn = () => Boolean(refusalAttempt && !refusalAttempt.reconciled);
   if (!checkpointOnly && [THREAD_STATES.GAP, THREAD_STATES.UNAVAILABLE].some(state => state === enrollment.state) &&
-      !retryableHold) return false;
+      !retryableHold && !beforeRefusalReturn()) return false;
   let ownedEnrollment = enrollment;
-  const current = () => !signal.aborted && gateway.isCurrentLifecycle(epoch) && gateway.isCurrentBinding(binding);
+  const current = () => !signal.aborted && gateway.isCurrentLifecycle(epoch) && gateway.isCurrentBinding(binding) &&
+    (!beforeRefusalReturn() || refusalAttempt?.ownsRefusal());
   const stale = () => Object.assign(new Error('Thread enrollment changed during recovery'), { recoveryKind: 'stale' });
   const threadIds = new Set([enrollment.threadId]);
   // A retry pass that fails or rejects leaves the thread held, so it goes to the hand-off.
@@ -212,7 +244,8 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
     detail: string,
     after: string | null,
     coverageId: string | null | undefined = undefined,
-    lastSeenBaselineId: string | null | undefined = undefined
+    lastSeenBaselineId: string | null | undefined = undefined,
+    refusalReason: ThreadRefusalReason | null = null
   ) => {
     if (!current()) return null;
     const next = gateway.state.markThreadBoundary(
@@ -224,7 +257,9 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
       binding,
       coverageId,
       lastSeenBaselineId,
-      ownedEnrollment
+      ownedEnrollment,
+      refusalReason,
+      beforeRefusalReturn() ? refusalAttempt?.id : undefined
     );
     if (next) ownedEnrollment = next;
     return next;
@@ -236,9 +271,19 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
   let recoveryAttempted = false;
   let channelResolved = false;
   let fetchingHistory = false;
+  const deferredHistory: HistoryMessage[] = [];
+  const reconcileRefusal = () => {
+    if (!refusalAttempt || refusalAttempt.reconciled) return true;
+    const pending = gateway.state.reconcileRefusedThread?.(enrollment.threadId, binding, refusalAttempt.id);
+    if (!pending) return false;
+    refusalAttempt.reconciled = true;
+    ownedEnrollment = pending;
+    return true;
+  };
   try {
     const channel = await wait(() => {
-      if (!checkpointOnly) {
+      if (!current()) throw stale();
+      if (!checkpointOnly && !beforeRefusalReturn()) {
         const detail = retryableHold
           ? retryPendingBoundaryDetail('thread history recovery', enrollment)
           : discoveryHistory ? DISCOVERED_THREAD_HISTORY_PENDING : 'Thread history recovery in progress';
@@ -246,7 +291,7 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
         if (!pending) throw stale();
       }
       recoveryAttempted = true;
-      return recoveryFetch(() => gateway.client.channels.fetch(enrollment.threadId));
+      return recoveryFetch(() => refusalAttempt ? refusalAttempt.fetchChannel(enrollment.threadId) : gateway.client.channels.fetch(enrollment.threadId));
     }, signal, deadline);
     channelResolved = true;
     if (!current()) return false;
@@ -254,7 +299,10 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
     if (!gateway.fetchHistoryInjected && typeof channel.messages?.fetch !== 'function') throw new Error('Thread history fetch is unavailable');
     const readHistory = async (options: { limit: number; after?: string; signal: AbortSignal }) => {
       fetchingHistory = true;
-      const result = await wait(() => recoveryFetch(() => gateway.fetchHistory(channel, options)), signal, deadline);
+      const result = await wait(() => {
+        if (!current()) throw stale();
+        return recoveryFetch(() => refusalAttempt ? refusalAttempt.fetchHistory(channel, options) : gateway.fetchHistory(channel, options));
+      }, signal, deadline);
       fetchingHistory = false;
       if (!result || (!Array.isArray(result) && typeof (result as { values?: unknown }).values !== 'function')) {
         throw new Error('Thread history result is unavailable');
@@ -264,7 +312,7 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
     if (!enrollment.adoptedAt) {
       if (checkpointOnly) return false;
       const baseline = await readHistory({ limit: 1, signal });
-      if (!current()) return false;
+      if (!current() || !reconcileRefusal()) return false;
       if (baseline.some(message => !/^\d+$/.test(message.id))) throw new Error('Thread history message has no stable ID');
       const fetchedEnrollment = gateway.state.getThreadEnrollment(enrollment.threadId);
       if (!fetchedEnrollment?.active || fetchedEnrollment.state === THREAD_STATES.GAP || fetchedEnrollment.state === THREAD_STATES.UNAVAILABLE) return false;
@@ -287,6 +335,7 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
       ownedEnrollment = baselineEnrollment;
       after = baselineEnrollment.recoveredThroughId;
     } else if (enrollment.adoptedThroughId === null && enrollment.recoveredThroughId === null) {
+      if (!reconcileRefusal()) return false;
       const pending = boundary(THREAD_STATES.PENDING, 'Thread history recovery pending before first fetch', null);
       if (!pending) return false;
       const baselineEnrollment = gateway.state.setThreadBaseline(enrollment.threadId, '0', binding, pending);
@@ -304,7 +353,8 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
       const page = await readHistory(options);
       if (!current()) return false;
       const fetchedEnrollment = gateway.state.getThreadEnrollment(enrollment.threadId);
-      if (!fetchedEnrollment?.active || fetchedEnrollment.state === THREAD_STATES.GAP || fetchedEnrollment.state === THREAD_STATES.UNAVAILABLE) return false;
+      if (!fetchedEnrollment?.active || fetchedEnrollment.state === THREAD_STATES.GAP ||
+          (fetchedEnrollment.state === THREAD_STATES.UNAVAILABLE && !beforeRefusalReturn())) return false;
       ownedEnrollment = fetchedEnrollment;
       pages += 1;
       if (!page.length) { complete = true; break; }
@@ -320,6 +370,8 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
             const fenced = boundary(THREAD_STATES.PENDING, 'Thread history custody gap detected', message.id);
             return fenced ? recoverThread(gateway, fenced, signal, epoch, wait, false, deadline) : false;
           }
+        } else if (beforeRefusalReturn()) {
+          deferredHistory.push(message);
         } else {
           const intake = await gateway.consumer.intakeMessage(
             gateway.normalizeFetchedMessage(message, channel), false, message.id, binding, false, signal, deadline, true
@@ -341,6 +393,23 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
       if (page.length < gateway.historyPageLimit) { complete = true; break; }
     }
     if (!current()) return false;
+    if (beforeRefusalReturn()) {
+      const lastSeen = ownedEnrollment.lastSeenId;
+      if (complete && lastSeen && (!after || compareIds(lastSeen, after) > 0) && !closingRetry) {
+        return recoverThread(gateway, ownedEnrollment, signal, epoch, wait, false, deadline, true, refusalAttempt);
+      }
+      if (!reconcileRefusal()) return false;
+      for (const message of deferredHistory) {
+        if (!current()) return false;
+        const intake = await gateway.consumer.intakeMessage(
+          gateway.normalizeFetchedMessage(message, channel), false, message.id, binding, false, signal, deadline, true
+        );
+        if (intake?.stale || !current()) return false;
+        const updated = gateway.state.getThreadEnrollment(enrollment.threadId);
+        if (!updated?.active || updated.state !== THREAD_STATES.PENDING) return false;
+        ownedEnrollment = updated;
+      }
+    }
     if (!complete) {
       if (checkpointOnly) {
         const advanced = Boolean(after && (!startingAfter || compareIds(after, startingAfter) > 0));
@@ -365,7 +434,7 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
     if (liveCustodyAhead) {
       if (liveEnrollment.state !== THREAD_STATES.PENDING && liveEnrollment.state !== THREAD_STATES.READY) return false;
       // Custody accepted during the close is still in Discord history, so re-read it once under the same deadline.
-      if (!closingRetry) return recoverThread(gateway, liveEnrollment, signal, epoch, wait, false, deadline, true);
+      if (!closingRetry) return recoverThread(gateway, liveEnrollment, signal, epoch, wait, false, deadline, true, refusalAttempt);
       gateway.state.markThreadBoundary(
         enrollment.threadId,
         THREAD_STATES.GAP,
@@ -382,6 +451,7 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
     const readyBoundary = boundary(THREAD_STATES.READY, 'Thread history recovered', null, after, startingLastSeenId);
     return readyBoundary?.state === THREAD_STATES.READY;
   } catch (error) {
+    refusalAttempt?.recordError(error);
     if (!current()) return false;
     if (!channelResolved && discordRateLimit(error)) return false;
     if (isDeletedChannelError(error)) {
@@ -392,6 +462,14 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
     if (!checkpointOnly) {
       const kind = recoveryKind(error);
       const deadlineReached = kind === CODEX_VALIDATION_KINDS.DEADLINE;
+      if (beforeRefusalReturn()) {
+        if (isThreadQualificationError(error) || isDiscordAccessRefusal(error)) {
+          const latest = gateway.state.getThreadEnrollment(enrollment.threadId);
+          if (latest?.active) ownedEnrollment = latest;
+          boundary(THREAD_STATES.UNAVAILABLE, classifyRecoveryFailure(error).detail, after, undefined, undefined, threadRefusalReason(error));
+        }
+        return false;
+      }
       if (deadlineReached && !recoveryAttempted) {
         if (!retryableHold) {
           const detail = discoveryHistory ? DISCOVERED_THREAD_HISTORY_PENDING : 'Thread history recovery pending before first fetch';
@@ -416,8 +494,8 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
         return false;
       }
       ownedEnrollment = currentEnrollment;
-      if (error instanceof ThreadQualificationError || isDiscordAccessRefusal(error)) {
-        boundary(THREAD_STATES.UNAVAILABLE, detail, after);
+      if (isThreadQualificationError(error) || isDiscordAccessRefusal(error)) {
+        boundary(THREAD_STATES.UNAVAILABLE, detail, after, undefined, undefined, threadRefusalReason(error));
       } else if (discoveryHistory && (!channelResolved || fetchingHistory || deadlineReached)) {
         boundary(THREAD_STATES.PENDING, `${DISCOVERED_THREAD_HISTORY_PENDING}: ${detail}`, after);
       } else {

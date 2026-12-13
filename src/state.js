@@ -57,6 +57,7 @@ const {
   THREAD_RECEIPT_KINDS
 } = require('./state/thread-enrollment');
 const { threadBindingTransition } = require('./state/thread-enrollment/binding-transition');
+const { refusalTick } = require('../dist/state/thread-enrollment/refusals');
 const {
   createIntakeHandlers,
   intakeBoundaryMatches,
@@ -541,6 +542,7 @@ class SurfaceState {
     if (!path.isAbsolute(dbPath)) throw new TypeError('dbPath must be absolute');
     const existed = fs.existsSync(dbPath) && fs.statSync(dbPath).size > 0;
     const readOnly = options.readOnly === true;
+    this.refusalTick = options.refusalTick || refusalTick;
     if ((options.requireCurrentSchema || readOnly) && !existed) throw new StateCorruptError('state database is missing');
     if (!readOnly) ensurePrivateDir(path.dirname(dbPath));
     try {
@@ -784,9 +786,9 @@ class SurfaceState {
     return threadEnrollmentHandlers.setThreadBaseline(this, threadId, latestId, expectedBinding, expectedEnrollment);
   }
 
-  markThreadBoundary(threadId, state, detail = null, gapFrom = null, gapTo = null, expectedBinding = null, coverageId = undefined, lastSeenBaselineId = undefined, expectedEnrollment = undefined) {
+  markThreadBoundary(threadId, state, detail = null, gapFrom = null, gapTo = null, expectedBinding = null, coverageId = undefined, lastSeenBaselineId = undefined, expectedEnrollment = undefined, refusalReason = null, refusalAttemptId = undefined) {
     const previous = this.getThreadEnrollment(threadId);
-    const updated = threadEnrollmentHandlers.markThreadBoundary(this, threadId, state, detail, gapFrom, gapTo, expectedBinding, coverageId, lastSeenBaselineId, expectedEnrollment);
+    const updated = threadEnrollmentHandlers.markThreadBoundary(this, threadId, state, detail, gapFrom, gapTo, expectedBinding, coverageId, lastSeenBaselineId, expectedEnrollment, refusalReason, refusalAttemptId);
     this._notifyThreadBoundaryTransition(previous, updated);
     return updated;
   }
@@ -1049,6 +1051,10 @@ class SurfaceState {
       return threadEnrollmentHandlers.reconcileThread(this, channelId, expectedBinding);
     }
     return intakeHandlers.reconcileIntake(this, channelId, expectedBinding, expectedBoundary);
+  }
+
+  reconcileRefusedThread(threadId, binding, attemptId) {
+    return threadEnrollmentHandlers.reconcileThread(this, threadId, binding, attemptId);
   }
 
   acceptDiscordMessage(event, options = {}) {

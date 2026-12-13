@@ -7,6 +7,7 @@ const { normalizeAttachments } = require('../attachments');
 const { serializeReplyContext } = require('../reply-context');
 const { THREAD_STATES, THREAD_INTAKE_REASONS } = require('./thread-enrollment');
 const { intakeCutoffDecision } = require('./intake');
+const { isReturningRefusal } = require('../../dist/state/thread-enrollment/refusals');
 const { WATCHER_NOTICE_RECEIPTS, WATCHER_NOTICE_JOURNAL, WATCHER_NOTICE_AUTHORITY, WATCHER_NOTICE_PUBLICATION_SOURCE } = require('./watcher-notice');
 const { TOWN_HALL_CHILD_CONTRACT, decodeTownHallChild, townHallChildAgentRequest } = require('../town-hall-child');
 const { TOWN_HALL_CHILD_INTAKE_REASON } = require('./town-hall-journal');
@@ -134,6 +135,9 @@ function createMessageIntakeHandlers({
       if (!reason && (!binding || !binding.active || binding.guildId !== event.guildId)) reason = 'unknown-binding';
       if (!reason && enrollment && [THREAD_STATES.GAP, THREAD_STATES.UNAVAILABLE].includes(enrollment.state)) {
         reason = enrollment.state === THREAD_STATES.GAP ? THREAD_INTAKE_REASONS.GAP : THREAD_INTAKE_REASONS.UNAVAILABLE;
+      }
+      if (!reason && coverageId === null && enrollment?.state === THREAD_STATES.PENDING && isReturningRefusal(this, enrollment.threadId)) {
+        reason = THREAD_INTAKE_REASONS.UNAVAILABLE;
       }
       let townHallRefusal = null;
       if (!reason && townHall) {

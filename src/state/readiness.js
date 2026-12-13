@@ -1,5 +1,7 @@
 'use strict';
 
+const { listThreadRefusals, nextRefusalTry } = require('../../dist/state/thread-enrollment/refusals');
+
 function createReadinessHandlers({ parseJson, THREAD_STATES, MESSAGE_STATES, RECOVERY_LIMITS }) {
   function getReadiness(unreadable) {
     const config = this.getConfig();
@@ -7,6 +9,12 @@ function createReadinessHandlers({ parseJson, THREAD_STATES, MESSAGE_STATES, REC
     const messageCounts = this.countMessagesByState();
     const watermarks = this.listIntakeWatermarks();
     const threadEnrollments = this.listThreadEnrollments();
+    const now = Date.now();
+    const refusedThreads = this.refusalTick && listThreadRefusals(this, { enrollments: threadEnrollments, bindings }).map(record => ({
+      threadId: record.threadId, reason: record.reason, refusedAt: new Date(record.refusedAt).toISOString(),
+      attempts: record.attempts, nextTryAt: new Date(nextRefusalTry(record, now, false, this.refusalTick())).toISOString(),
+      recoverCommand: `recover --intake-channel-id ${record.threadId}`
+    }));
     const topicCustody = this.listTopicPublications(null, unreadable);
     const topicPublications = new Map();
     const topicRows = [...this.listReceiptsOfKind('topic-publication', unreadable), ...this.listReceiptsOfKind('topic-publication-reconciled', unreadable)]
@@ -42,6 +50,7 @@ function createReadinessHandlers({ parseJson, THREAD_STATES, MESSAGE_STATES, REC
       },
       intakeWatermarks: watermarks.map(row => ({ channelId: row.channel_id, lastSeenId: row.last_seen_id, recoveredThroughId: row.recovered_through_id, state: row.state, gapFrom: row.gap_from, gapTo: row.gap_to, detail: row.detail })),
       threadEnrollments,
+      ...(refusedThreads?.length ? { refusedThreads } : {}),
       legacyTopicPublications: [...topicPublications.values()],
       legacyTopicPublicationCustody: topicCustody
     };
