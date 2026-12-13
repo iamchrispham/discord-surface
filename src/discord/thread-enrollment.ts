@@ -57,6 +57,10 @@ export function threadRefusalReason(error: unknown,
   return (response ?? classifyDiscordRecoveryResponse(error)).refusedReason;
 }
 
+export function isConfirmedThreadMismatch(error: unknown): boolean {
+  return isThreadQualificationError(error) && error.refusalReason === null;
+}
+
 export function assertPublicThread(channel: ThreadChannel | null, binding: ThreadBinding, threadId: string, user: unknown): asserts channel is ThreadChannel {
   const { ChannelType } = discord();
   if (!channel || channel.id !== threadId || channel.type !== ChannelType.PublicThread ||
@@ -76,7 +80,7 @@ interface ThreadStateOwner {
   getThreadEnrollment(id: string): ThreadEnrollment | null;
   enrollThread(input: ThreadEnrollmentInput, binding: ThreadBinding): ThreadEnrollment | null;
   setThreadBaseline(id: string, latestId: string | null, binding: ThreadBinding, expectedEnrollment?: ThreadEnrollment | null): ThreadEnrollment | null;
-  markThreadBoundary(id: string, state: ThreadState, detail: string, from: string | null, to: string | null, binding: ThreadBinding, coverageId?: string | null, lastSeenBaselineId?: string | null, expectedEnrollment?: ThreadEnrollment | null, refusalReason?: ThreadRefusalReason | null, refusalAttemptId?: string, inTransaction?: boolean): ThreadEnrollment | null;
+  markThreadBoundary(id: string, state: ThreadState, detail: string, from: string | null, to: string | null, binding: ThreadBinding, coverageId?: string | null, lastSeenBaselineId?: string | null, expectedEnrollment?: ThreadEnrollment | null, refusalReason?: ThreadRefusalReason | null, refusalAttemptId?: string, inTransaction?: boolean, confirmedMismatch?: boolean): ThreadEnrollment | null;
   reconcileRefusedThread?(id: string, binding: ThreadBinding, attemptId: string): ThreadEnrollment | null;
   holdsRefusedThread?(enrollment: ThreadEnrollment, binding: ThreadBinding): boolean;
   hasStagedRefusedMessages?(id: string, generation: number): boolean;
@@ -249,7 +253,8 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
     coverageId: string | null | undefined = undefined,
     lastSeenBaselineId: string | null | undefined = undefined,
     refusalReason: ThreadRefusalReason | null = null,
-    inTransaction = false
+    inTransaction = false,
+    confirmedMismatch = false
   ) => {
     if (!current()) return null;
     const next = gateway.state.markThreadBoundary(
@@ -264,7 +269,8 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
       ownedEnrollment,
       refusalReason,
       beforeRefusalReturn() ? refusalAttempt?.id : undefined,
-      inTransaction
+      inTransaction,
+      confirmedMismatch
     );
     if (next) ownedEnrollment = next;
     return next;
@@ -492,7 +498,10 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
           const latest = gateway.state.getThreadEnrollment(enrollment.threadId);
           if (latest?.active) ownedEnrollment = latest;
           const reason = threadRefusalReason(error, response);
-          boundary(THREAD_STATES.UNAVAILABLE, classifyRecoveryFailure(error).detail, after, undefined, undefined, reason);
+          boundary(THREAD_STATES.UNAVAILABLE, classifyRecoveryFailure(error).detail, after, undefined, undefined, reason, false,
+            isConfirmedThreadMismatch(error));
+        } else if (!response.invalidRequest && !deadlineReached && kind !== 'stale') {
+          console.warn(`Return failed for refused thread ${enrollment.threadId}: ${classifyRecoveryFailure(error).detail}`);
         }
         return false;
       }
@@ -522,7 +531,7 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
       ownedEnrollment = currentEnrollment;
       if (isThreadQualificationError(error) || response.accessRefusal) {
         const reason = threadRefusalReason(error, response);
-        boundary(THREAD_STATES.UNAVAILABLE, detail, after, undefined, undefined, reason);
+        boundary(THREAD_STATES.UNAVAILABLE, detail, after, undefined, undefined, reason, false, isConfirmedThreadMismatch(error));
       } else if (discoveryHistory && (!channelResolved || fetchingHistory || deadlineReached)) {
         boundary(THREAD_STATES.PENDING, `${DISCOVERED_THREAD_HISTORY_PENDING}: ${detail}`, after);
       } else {

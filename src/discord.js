@@ -18,7 +18,7 @@ const { BindingError, DISPATCH_OUTCOMES, MESSAGE_STATES, READINESS, RECOVERY_LIM
 const { CLAUDE_ENDPOINT_UNAVAILABLE_PREFIX } = require('./ordinary/constants');
 const { conductorMarkerMatches } = require('./topic');
 const { openRegularFile, readDirectPostFileSnapshot } = require('./direct-post-file');
-const { assertPublicThread, autoEnrollmentBindingCutoff, autoEnrollmentCutoff, discordIdAt, enrollPublicThread, historyPermission, isAfterAutoEnrollmentCutoff, isAutoEnrollableThread, recoverThread, ThreadQualificationError, threadRefusalReason } = require('./discord/thread-enrollment');
+const { assertPublicThread, autoEnrollmentBindingCutoff, autoEnrollmentCutoff, discordIdAt, enrollPublicThread, historyPermission, isAfterAutoEnrollmentCutoff, isAutoEnrollableThread, isConfirmedThreadMismatch, recoverThread, ThreadQualificationError, threadRefusalReason } = require('./discord/thread-enrollment');
 const { discardHeldThread, heldThreadTrigger, saveHeldThread } = require('./discord/held-thread-enrollment');
 const {
   caughtError,
@@ -483,7 +483,7 @@ class DiscordGateway {
           const reason = threadRefusalReason(error);
           if (route.enrollment.state !== THREAD_STATES.UNAVAILABLE) {
             this.markThreadBoundary(route.deliveryChannelId, THREAD_STATES.UNAVAILABLE, classifyRecoveryFailure(error).detail,
-              null, null, binding, undefined, undefined, route.enrollment, reason);
+              null, null, binding, undefined, undefined, route.enrollment, reason, undefined, false, isConfirmedThreadMismatch(error));
           }
           if (!reason) return;
           route = this.state.getMessageRoute(route.deliveryChannelId);

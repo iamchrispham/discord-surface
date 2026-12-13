@@ -577,6 +577,75 @@ test('a message deleted in Discord is delivered once from the kept copy', async 
   assert.deepEqual(keptMessages(f.state), []);
 });
 
+for (const failure of ['first copy', 'second copy', 'ready boundary', 'manual HTTP 500']) {
+  test(`a failed return preserves its schedule and copies after ${failure}`, async t => {
+    const f = await begin(t);
+    const deleted = post(f, '102');
+    await keepWhileLocked(t, f, deleted, post(f, '103'));
+    f.history.get(THREAD).shift();
+    const warn = t.mock.method(console, 'warn', () => {});
+    assert.deepEqual(keptMessages(f.state), ['102', '103']);
+
+    if (failure === 'manual HTTP 500') {
+      f.fail({ kind: 'history', id: THREAD, status: 500 });
+      await recoverManually(f);
+    } else {
+      let thrown = false;
+      const method = failure === 'ready boundary' ? 'markThreadBoundary' : 'acceptDiscordMessage';
+      const original = f.state[method];
+      const fault = t.mock.method(f.state, method, function (...args) {
+        const target = failure === 'ready boundary'
+          ? args[0] === THREAD && args[1] === 'ready'
+          : args[1]?.replayRefused && args[0].id === (failure === 'first copy' ? '102' : '103');
+        if (target && !thrown) {
+          thrown = true;
+          throw new Error('database is locked');
+        }
+        return original.apply(this, args);
+      });
+      f.fail(null);
+      await advance(t, f, MINUTE);
+      fault.mock.restore();
+      assert.equal(thrown, true);
+    }
+
+    assert.equal(f.boundary(THREAD).state, 'unavailable');
+    assert.deepEqual(keptMessages(f.state), ['102', '103']);
+    assert.deepEqual(ids(f), []);
+    const [record] = status(f);
+    assert.equal(record?.reason, 'missing-access');
+    assert.equal(record.attempts, failure === 'manual HTTP 500' ? 0 : 1);
+    assert.equal(warn.mock.calls.map(call => call.arguments[0]).filter(line => line.includes(`Return failed for refused thread ${THREAD}`) &&
+      line.includes(failure === 'manual HTTP 500' ? 'fetch failed' : 'database is locked')).length, 1);
+
+    f.fail(null);
+    await advance(t, f, Date.parse(record.nextTryAt) - Date.now());
+    assert.equal(f.boundary(THREAD).state, 'ready');
+    assert.deepEqual(ids(f), ['102', '103']);
+    assert.deepEqual(keptMessages(f.state), []);
+    await advance(t, f, 24 * 60 * MINUTE);
+    await f.reopen();
+    await f.gateway.start(f.secret);
+    await advance(t, f);
+    assert.deepEqual(ids(f), ['102', '103']);
+  });
+}
+
+test('a return logs and clears an unreadable kept copy between readable copies', async t => {
+  const f = await begin(t);
+  await keepWhileLocked(t, f, ...['101', '102', '103'].map(id => f.message(id, THREAD)));
+  const key = `thread-refusal-message:${THREAD}:1:102`;
+  f.state.db.prepare('UPDATE meta SET value=? WHERE key=?').run('unreadable secret payload', key);
+  const warn = t.mock.method(console, 'warn', () => {});
+  f.fail(null);
+  await advance(t, f, MINUTE);
+  assert.deepEqual(ids(f), ['101', '103']);
+  assert.deepEqual(keptMessages(f.state), []);
+  assert.equal(f.boundary(THREAD).state, 'ready');
+  assert.deepEqual(warn.mock.calls.map(call => call.arguments[0]),
+    [`Skipped unreadable kept message for thread ${THREAD} at key ${key}`]);
+});
+
 test('a second refusal during history retains the schedule and does not admit a partial page', async t => {
   const f = await begin(t);
   post(f, '101');

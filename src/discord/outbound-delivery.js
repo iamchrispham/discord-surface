@@ -3,7 +3,7 @@
 const { caughtError, discordRateLimit, failedDeliveryLookupState, isDeletedChannelError } = require('./recovery-fetch');
 const { assertReceiptThreadOpen } = require('./transport-receipts');
 const { manifestFiles } = require('../direct-post-file');
-const { threadRefusalReason } = require('./thread-enrollment');
+const { isConfirmedThreadMismatch, threadRefusalReason } = require('./thread-enrollment');
 
 // Fails before any send, so a converted value is not sent; an Error keeps the outcome the reply path gives it.
 async function fetchReplyChannel(client, channelId) {
@@ -36,7 +36,7 @@ function createOutboundDeliveryHandlers({ bindingIdentityMatches, classifyRecove
     const retryableBoundary = isRetryableFetchBoundary(enrollment.state, enrollment.detail);
     if (['gap', 'unavailable'].includes(enrollment.state) && !retryableBoundary) return;
     this.markThreadBoundary(stored.deliveryChannelId, refusal ? 'unavailable' : failedDeliveryLookupState(enrollment, detail),
-      detail, null, null, binding, undefined, undefined, enrollment, refusal);
+      detail, null, null, binding, undefined, undefined, enrollment, refusal, undefined, false, isConfirmedThreadMismatch(error));
   },
     async threadDeliveryMessage(message, { receiptRetry = false, verifyThread = false, beforeLookup, receiptEpoch } = {}) {
     const stored = this.state.getMessage(message.id);

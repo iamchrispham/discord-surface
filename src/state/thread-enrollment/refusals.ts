@@ -94,8 +94,9 @@ function readRow(store: Database, row: SqlRow | undefined): ThreadRefusal | null
   return null;
 }
 
-function matches(record: ThreadRefusal, enrollment: ThreadEnrollment | null, binding: ThreadBinding | null): boolean {
-  return Boolean(enrollment?.active && enrollment.state === THREAD_STATES.UNAVAILABLE &&
+function matches(record: ThreadRefusal, enrollment: ThreadEnrollment | null, binding: ThreadBinding | null,
+  phase: ThreadEnrollment['state'] = THREAD_STATES.UNAVAILABLE): boolean {
+  return Boolean(enrollment?.active && enrollment.state === phase &&
     enrollment.parentChannelId === record.parentChannelId && binding?.active &&
     binding.channelId === record.parentChannelId && binding.guildId === enrollment.guildId && binding.generation === record.generation);
 }
@@ -111,6 +112,17 @@ export function currentThreadRefusal(store: Database, enrollment: ThreadEnrollme
   const row = store.db.prepare('SELECT key, value FROM meta WHERE key=?').get(PREFIX + enrollment.threadId);
   const record = readRow(store, row);
   return record && matches(record, enrollment, binding) && !superseded(store, record) ? record : null;
+}
+
+export function recoveringThreadRefusal(store: Database, enrollment: ThreadEnrollment, binding: ThreadBinding): ThreadRefusal | null {
+  if (enrollment.state !== THREAD_STATES.PENDING) return null;
+  const record = readRow(store, store.db.prepare('SELECT key, value FROM meta WHERE key=?').get(PREFIX + enrollment.threadId));
+  return record && matches(record, enrollment, binding, THREAD_STATES.PENDING) ? record : null;
+}
+
+export function hasStagedRefusedMessages({ db }: Database, threadId: string, generation: number): boolean {
+  return Boolean(db.prepare('SELECT 1 FROM meta WHERE key GLOB ? LIMIT 1')
+    .get(`${REFUSED_MESSAGE_PREFIX}${threadId}:${generation}:*`));
 }
 
 export function hasThreadRefusals({ db }: Database): boolean {

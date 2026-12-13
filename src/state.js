@@ -787,9 +787,9 @@ class SurfaceState {
     return threadEnrollmentHandlers.setThreadBaseline(this, threadId, latestId, expectedBinding, expectedEnrollment);
   }
 
-  markThreadBoundary(threadId, state, detail = null, gapFrom = null, gapTo = null, expectedBinding = null, coverageId = undefined, lastSeenBaselineId = undefined, expectedEnrollment = undefined, refusalReason = null, refusalAttemptId = undefined, inTransaction = false) {
+  markThreadBoundary(threadId, state, detail = null, gapFrom = null, gapTo = null, expectedBinding = null, coverageId = undefined, lastSeenBaselineId = undefined, expectedEnrollment = undefined, refusalReason = null, refusalAttemptId = undefined, inTransaction = false, confirmedMismatch = false) {
     const previous = this.getThreadEnrollment(threadId);
-    const updated = threadEnrollmentHandlers.markThreadBoundary(this, threadId, state, detail, gapFrom, gapTo, expectedBinding, coverageId, lastSeenBaselineId, expectedEnrollment, refusalReason, refusalAttemptId, inTransaction);
+    const updated = threadEnrollmentHandlers.markThreadBoundary(this, threadId, state, detail, gapFrom, gapTo, expectedBinding, coverageId, lastSeenBaselineId, expectedEnrollment, refusalReason, refusalAttemptId, inTransaction, confirmedMismatch);
     if (!inTransaction) this._notifyThreadBoundaryTransition(previous, updated);
     return updated;
   }
