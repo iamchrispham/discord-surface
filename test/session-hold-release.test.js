@@ -8,6 +8,7 @@ const test = require('node:test');
 const { createBindingWakeController, GATEWAY_CAPABILITIES, main, requestGatewayRecovery } = require('../src/cli');
 const { createRecoveryCommands } = require('../src/cli/recovery-commands');
 const { writePid } = require('../src/cli/runtime-custody');
+const { HANDOFF_MAX_DELAY_MS } = require('../src/discord/recovery-handoff');
 const { recordNativeAcknowledgment } = require('../src/acknowledgment');
 const { MESSAGE_STATES, READINESS, SurfaceState } = require('../src/state');
 const { fixture, SUCCESSOR } = require('./issue-thread-fixture');
@@ -102,6 +103,168 @@ function native(f, messageId = '101') {
 function restoreParentIntake(f) {
   f.state.markIntakeBoundary(f.parent.id, READINESS.READY);
   return { state: 'ready', ready: true };
+}
+
+async function startFixtureGateway(t, f) {
+  const secret = path.join(f.dir, 'fixture.env');
+  fs.writeFileSync(secret, 'DISCORD_TOKEN=fixture-only\n', { mode: 0o600 });
+  f.client.login = async () => {};
+  f.gateway.registerApplicationCommand = async () => {};
+  f.gateway.recoverInbound = async () => restoreParentIntake(f);
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ id: 'fixture-receipt' }));
+  await f.gateway.start(secret);
+}
+
+async function heldResend(t, { crossRoute = false, setup = () => {} } = {}) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const f = fixture(t);
+  f.ready();
+  setup(f);
+  await startFixtureGateway(t, f);
+  const dispatch = f.gateway.providers.codex.dispatch;
+  unknownDispatches(f, '101', '102');
+  const running = recovering(t, f);
+  await emit(f, '101');
+  await emit(f, '102', crossRoute ? f.child : f.parent);
+  await emit(f, '103');
+  running.command();
+  await running.wake.wait();
+  await drain();
+  assert.deepEqual(submittedIds(f), ['101', '102']);
+  for (const seconds of [1, 2, 4, 8, 16, 32]) {
+    t.mock.timers.tick(seconds * 1000);
+    await drain();
+  }
+  f.gateway.providers.codex.dispatch = dispatch;
+  const resend = await cli(t, f, 'recover', '--message-id', '101', '--resolution', 'not_submitted');
+  assert.equal(resend.gatewayWake.requested, false);
+  assert.equal(f.state.getMessage('101').state, MESSAGE_STATES.ACCEPTED);
+  return { f, running };
+}
+
+for (const crossRoute of [false, true]) {
+  test(`the hold check recovers an earlier resend when its wake is lost (${crossRoute ? 'two routes' : 'one route'})`, options, async t => {
+    const { f, running } = await heldResend(t, { crossRoute });
+    t.mock.timers.tick(HANDOFF_MAX_DELAY_MS - 1);
+    await drain();
+    assert.deepEqual(submittedIds(f), ['101', '102']);
+    t.mock.timers.tick(1);
+    await drain();
+    assert.deepEqual(submittedIds(f), ['101', '102', '101']);
+    assert.equal(f.state.getMessage('101').state, MESSAGE_STATES.REPLIED);
+    assert.equal(f.state.getMessage('102').state, MESSAGE_STATES.UNCERTAIN);
+    assert.equal(f.state.getMessage('103').state, MESSAGE_STATES.ACCEPTED);
+
+    running.wake.request();
+    await running.wake.wait();
+    t.mock.timers.tick(HANDOFF_MAX_DELAY_MS);
+    await drain();
+    assert.deepEqual(submittedIds(f), ['101', '102', '101']);
+  });
+}
+
+test('an earlier resend stays on the existing hold check after a store read fails', options, async t => {
+  const { f } = await heldResend(t);
+  const list = f.state.listMessagesInStates.bind(f.state);
+  let checks = 0;
+  t.mock.method(f.state, 'listMessagesInStates', (states, id, owner) => {
+    if (++checks === 2) throw new Error('fixture resend lookup failure');
+    return list(states, id, owner);
+  });
+  t.mock.timers.tick(HANDOFF_MAX_DELAY_MS);
+  await drain();
+  assert.equal(checks, 2);
+  assert.equal(f.state.getMessage('101').state, MESSAGE_STATES.ACCEPTED);
+  assert.deepEqual(submittedIds(f), ['101', '102']);
+  t.mock.timers.tick(HANDOFF_MAX_DELAY_MS);
+  await drain();
+  assert.deepEqual(submittedIds(f), ['101', '102', '101']);
+  assert.equal(f.state.getMessage('103').state, MESSAGE_STATES.ACCEPTED);
+});
+
+for (const retire of ['stop', 'binding changed']) {
+  test(`the hold check leaves the earlier resend untouched after ${retire}`, options, async t => {
+    const isOwnerCheck = key => key.startsWith('owner hold ');
+    let ownerChecks = 0;
+    let ownerReads = 0;
+    let checkingOwner = false;
+    const { f } = await heldResend(t, { setup(fixture) {
+      const { recoveryHandoff, state } = fixture.gateway;
+      const retry = recoveryHandoff.retry;
+      t.mock.method(recoveryHandoff, 'retry', (key, task, ...failures) => retry(key, () => {
+        checkingOwner = typeof key === 'string' && isOwnerCheck(key);
+        if (checkingOwner) ownerChecks++;
+        try { return task(); } finally { checkingOwner = false; }
+      }, ...failures));
+      const read = state.listMessagesInStates.bind(state);
+      t.mock.method(state, 'listMessagesInStates', (...args) => {
+        if (checkingOwner) ownerReads++;
+        return read(...args);
+      });
+    } });
+    const handoff = f.gateway.recoveryHandoff;
+    assert.equal(handoff.keys().some(key => isOwnerCheck(key) && handoff.isPending(key)), true);
+    if (retire === 'stop') {
+      await f.gateway.stop();
+    } else {
+      const other = new SurfaceState(f.state.dbPath);
+      try {
+        const update = other.db.prepare('UPDATE bindings SET generation = generation + 1 WHERE channel_id = ?').run(f.parent.id);
+        assert.equal(update.changes, 1);
+      } finally { other.close(); }
+      assert.notEqual(f.state.getBinding(f.parent.id).generation, f.state.getMessage('103').generation);
+    }
+    ownerChecks = 0;
+    ownerReads = 0;
+    for (let tick = 0; tick < 2; tick++) {
+      t.mock.timers.tick(HANDOFF_MAX_DELAY_MS);
+      await drain();
+    }
+    assert.equal(ownerReads, 0);
+    assert.equal(ownerChecks, retire === 'stop' ? 0 : 1);
+    assert.deepEqual(submittedIds(f), ['101', '102']);
+    assert.equal(f.state.getMessage('101').state, MESSAGE_STATES.ACCEPTED);
+  });
+}
+
+for (const hold of ['uncertain delivery', 'unready thread']) {
+  test(`ten check intervals preserve an existing ${hold} hold`, options, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+    const f = fixture(t);
+    f.ready();
+    await startFixtureGateway(t, f);
+    if (hold === 'uncertain delivery') {
+      unknownDispatches(f, '101');
+      await emit(f, '101');
+      await emit(f, '102');
+    } else {
+      accept(f, '101', f.child);
+      accept(f, '102', f.child);
+      f.state.markThreadBoundary(f.child.id, 'pending');
+      await emit(f, '103');
+    }
+    const status = await cli(t, f, 'status');
+    assert.deepEqual(status.heldSessions.map(row => [row.messageId, row.waiting]), [['101', 1]]);
+    const dispatches = submittedIds(f);
+    assert.deepEqual(dispatches, hold === 'uncertain delivery' ? ['101'] : ['103']);
+    for (const seconds of [1, 2, 4, 8, 16, 32]) {
+      t.mock.timers.tick(seconds * 1000);
+      await drain();
+    }
+
+    const countWrites = f.state.db.prepare('SELECT total_changes() AS count');
+    const before = countWrites.get().count;
+    const reads = t.mock.method(f.state, 'listMessagesInStates');
+    for (let tick = 0; tick < 10; tick++) {
+      t.mock.timers.tick(HANDOFF_MAX_DELAY_MS);
+      await drain();
+    }
+    const writes = countWrites.get().count - before;
+    t.diagnostic(JSON.stringify({ hold, dispatches: submittedIds(f), writes, reads: reads.mock.callCount() }));
+    assert.equal(writes, 0);
+    assert.deepEqual(submittedIds(f), dispatches);
+    assert.equal(f.state.getMessage('102').state, MESSAGE_STATES.ACCEPTED);
+  });
 }
 
 test('release wakes a running Gateway, advances both routes, and leaves only the next uncertainty holding', options, async t => {

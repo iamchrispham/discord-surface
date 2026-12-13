@@ -1123,6 +1123,8 @@ with one of these values:
 - `not_submitted` returns the message to the queue when evidence confirms it never arrived. The
   Gateway retries it in message ID order, even when a later uncertain message is holding its own
   successors. Messages delivered during a release have already gone ahead of the retry.
+  If the wake is lost while a later uncertain message holds the session, the running Gateway
+  starts the earlier resend on its next hold check, at most 60 seconds later.
 - `hold_released` allows later messages through in order while the original delivery stays uncertain.
   It does not resend the original. If the original never arrived, the session works on later
   messages without it. Only the operator can release the hold. A repeated release keeps its first

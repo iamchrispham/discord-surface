@@ -2,6 +2,7 @@ const { MESSAGE_STATES, READINESS } = require('../state');
 const { guardListener, scheduleMicrotask } = require('../scheduled-callback');
 const { caughtError } = require('./recovery-fetch');
 const { HANDOFF_NOT_RUN } = require('./recovery-handoff');
+const { COURIER_RECEIPT_KINDS } = require('../../dist/state/courier-route/constants');
 const { OWNER_BLOCKING_STATES, hasCurrentNativeAcknowledgment: hasCurrentAck, isDiscordId,
   nativeOwnerKey: ownerKeyOf, ownerHoldScope, ownerHoldCovers, unreadyThreadHold } = require('../state/owner-hold');
 
@@ -135,7 +136,7 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
     return leftAdmissionOrder - rightAdmissionOrder || left.sequence - right.sequence;
   }
 
-  function blockingEarlierOwnerMessage(message) {
+  function blockingEarlierOwnerMessage(message, { earliest = false } = {}) {
     // Only unfinished rows can block; reading every stored message here blocks the event loop for seconds on a large history.
     const messages = state.listMessagesInStates(OWNER_BLOCKING_STATES, message.id, message);
     const currentIndex = messages.findIndex(candidate => candidate.id === message.id);
@@ -148,7 +149,7 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
       if (!precedes || !isDurableBlocker(candidate, message)) continue;
       const scope = ownerHoldScope(state, candidate);
       if (!ownerHoldCovers(scope, message)) continue;
-      if (!scope.threadId) return { message: candidate, scope };
+      if (!earliest && !scope.threadId) return { message: candidate, scope };
       if (!earlier || compareRecoveryCandidates(candidate, earlier.message) < 0) earlier = { message: candidate, scope };
     }
     return earlier;
@@ -228,11 +229,27 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
     if (!current || !sameQueueBinding(current, waiting.uncertain) ||
       ![MESSAGE_STATES.ACCEPTED, MESSAGE_STATES.SUBMITTED].includes(current.state) ||
       hasCurrentNativeAcknowledgment(current) || !ownerBindingReady(messageId)) return;
+    return recoverWaitingPredecessor(ownerKey, waiting, messageId);
+  }
+
+  function recoverWaitingPredecessor(ownerKey, waiting, messageId) {
     waiting.recovery = true;
     return Promise.resolve().then(() => {
       if (stopping() || waitingOwners.get(ownerKey) !== waiting) return;
       return onSettledPredecessor(messageId);
     }).finally(() => { waiting.recovery = false; });
+  }
+
+  function recheckEarlierResend(ownerKey) {
+    const waiting = waitingOwners.get(ownerKey);
+    const head = ownerQueues.get(ownerKey)?.entries[0]?.queueMessage;
+    if (!head || !waiting || waiting.recovery || !onSettledPredecessor) return;
+    const message = blockingEarlierOwnerMessage(head, { earliest: true })?.message;
+    if (message?.state !== MESSAGE_STATES.ACCEPTED || nativeWork.has(message.id) ||
+      !state.listReceiptsOfKind(COURIER_RECEIPT_KINDS.RECONCILED_NOT_SUBMITTED, undefined, message.id).length) return;
+    const binding = state.currentMessageBinding(message);
+    if (!binding.current || !binding.ready || hasCurrentNativeAcknowledgment(message)) return;
+    return recoverWaitingPredecessor(ownerKey, waiting, message.id);
   }
 
   const recheckWaitingOwner = guardListener('owner predecessor recheck', (ownerKey, waiting) => {
@@ -313,15 +330,19 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
       if (ownerRechecks.get(ownerKey) !== recheck) return HANDOFF_NOT_RUN;
       ownerRechecks.delete(ownerKey);
       const waiting = waitingOwners.get(ownerKey);
-      const result = waiting && !ownerQueues.get(ownerKey)?.active?.settleFailed
+      let result = waiting && !ownerQueues.get(ownerKey)?.active?.settleFailed
         ? recheckWaitingOwner(ownerKey, waiting)
         : retryCurrentOwner(ownerKey);
+      if (waiting && !result && !ownerRechecks.get(ownerKey)?.readFailed) {
+        result = recheckEarlierResend(ownerKey);
+      }
       if (waitingOwners.has(ownerKey)) scheduleOwnerRecheck(ownerKey);
       return result;
     } catch (cause) {
       if (!ownerNeedsRecheck(ownerKey)) return HANDOFF_NOT_RUN;
-      recheck.readFailed = true;
-      ownerRechecks.set(ownerKey, recheck);
+      const pending = ownerRechecks.get(ownerKey) ?? recheck;
+      pending.readFailed = true;
+      ownerRechecks.set(ownerKey, pending);
       throw cause;
     } finally {
       releaseCommitObserver();
