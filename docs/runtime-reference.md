@@ -1121,8 +1121,8 @@ with one of these values:
 - `submitted` confirms delivery. A submitted message still needs a current native acknowledgment or
   reply before the queue advances.
 - `not_submitted` returns the message to the queue when evidence confirms it never arrived. The
-  Gateway retries it before messages that are still waiting. If you previously released the hold,
-  messages delivered during the release have already gone ahead of the retry.
+  Gateway retries it in message ID order, even when a later uncertain message is holding its own
+  successors. Messages delivered during a release have already gone ahead of the retry.
 - `hold_released` allows later messages through in order while the original delivery stays uncertain.
   It does not resend the original. If the original never arrived, the session works on later
   messages without it. Only the operator can release the hold. A repeated release keeps its first
