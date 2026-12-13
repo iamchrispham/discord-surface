@@ -215,8 +215,18 @@ and the original is kept at the path it names, but the directory could not be sy
 command exits 1. Do not run the swap again. Start the Gateway as usual and check `status` after
 the next restart.
 
+The five opens of the store, of its copy and of the compacted copy each have a 15 second limit. A
+run that reaches it prints `discord-surface: compact-store database read timed out after 15000 ms`
+and ends the way a killed run does. The two steps that write the copy and the compacted copy have
+no limit, because each opens its file and copies into it in one step, and that time grows with the
+store. If one of them waits, as it can when its file is swapped for a FIFO you cannot write, the
+command prints nothing and does not end. Stop it with Ctrl-C. The store is unchanged, and the
+stopped run leaves `surface.sqlite.maintenance` and `surface.sqlite.compact-*` files, the FIFO among
+them, so clear them as for a killed run.
+
 If it is killed, other commands open the store again, and the next run refuses until you remove
-`surface.sqlite.maintenance` and any `surface.sqlite.compact-*` files. A run killed after it
+`surface.sqlite.maintenance`. The next run does not use any `surface.sqlite.compact-*` files a
+killed run left, and they can be deleted. A run killed after it
 names the original `surface.sqlite.before-compact-<time>` and before it replaces the store
 leaves that name pointing at the live store, not at a copy. `ls -i surface.sqlite
 surface.sqlite.before-compact-*` then prints the same inode number for both, and the extra name
