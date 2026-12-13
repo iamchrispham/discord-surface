@@ -140,6 +140,8 @@ interface ThreadEnrollmentSnapshot {
   parent?: ThreadChannel;
   thread?: ThreadChannel;
   discoveryHistory?: boolean;
+  operatorId?: string;
+  refreshAutomaticCutoff?: () => string | null;
 }
 
 export async function enrollPublicThread(state: ThreadStateOwner, client: ThreadGateway['client'], parentId: string, threadId: string, signal?: AbortSignal,
@@ -160,11 +162,17 @@ export async function enrollPublicThread(state: ThreadStateOwner, client: Thread
       throw new Error('Thread parent must be the bound public text channel');
     }
     const thread = snapshot?.thread ?? await client.channels.fetch(threadId);
+    if (!thread && snapshot?.operatorId) throw new Error('Automatic thread enrollment could not resolve the thread');
     assertPublicThread(thread, binding, threadId, client.user);
+    if (snapshot?.operatorId && thread.ownerId !== snapshot.operatorId) {
+      throw new ThreadQualificationError('Thread is no longer owned by the operator');
+    }
     if (signal?.aborted) throw new Error('Thread enrollment stopped');
     // The child must acquire its OWN permission-qualified history boundary before the
     // enrollment transaction can insert an active binding.
-    adoptionCutoff = automaticCutoff ?? await readAdoptionCutoff(thread, threadId, client.user, signal);
+    adoptionCutoff = snapshot?.refreshAutomaticCutoff
+      ? snapshot.refreshAutomaticCutoff()
+      : automaticCutoff ?? await readAdoptionCutoff(thread, threadId, client.user, signal);
   }
   const enrollment = state.enrollThread(
     {
