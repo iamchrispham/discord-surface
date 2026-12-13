@@ -22,8 +22,8 @@ function acceptedBeforeDeletion(previousState, states) {
   return [states.SUBMITTED, states.REPLY_READY, states.REPLYING, states.REPLY_UNKNOWN, states.REPLIED].includes(previousState);
 }
 
-function canHaveLateEvidence(previousState, states) {
-  return previousState === states.DISPATCHING || previousState === states.UNCERTAIN || acceptedBeforeDeletion(previousState, states);
+function hasClaimedDecisionDispatch(state, message) {
+  return Boolean(message?.decisionResult && state.hasMessageDispatchClaim(message.id));
 }
 
 function hasLateDecisionAccept(state, message) {
@@ -37,7 +37,7 @@ function hasLateDecisionAccept(state, message) {
 }
 
 function recordLateDecisionAccept(state, message) {
-  if (!message.decisionResult || !state.hasMessageDispatchClaim(message.id) || hasLateDecisionAccept(state, message)) return;
+  if (!hasClaimedDecisionDispatch(state, message) || hasLateDecisionAccept(state, message)) return;
   const { provider, nativeId, generation } = message;
   state.receipt(message.id, LATE_DECISION_ACCEPT, { provider, nativeId, generation });
 }
@@ -53,7 +53,8 @@ function handOffFromDeletion(state, message, states, { previousState }, proposed
   if (late === HAND_OFF.SUBMITTED || acceptedBeforeDeletion(previousState, states) ||
       state.hasNativeAcknowledgment(message) || hasLateDecisionAccept(state, message)) return HAND_OFF.SUBMITTED;
   if (previousState === states.UNCERTAIN || hasDispatchUncertainty(state, message.id)) return HAND_OFF.UNKNOWN;
-  if (proposed === HAND_OFF.REJECTED || late === HAND_OFF.REJECTED || previousState === states.ACCEPTED) return HAND_OFF.REJECTED;
+  if (proposed === HAND_OFF.REJECTED || late === HAND_OFF.REJECTED ||
+      [states.ACCEPTED, states.DISPATCH_FAILED, states.REJECTED].includes(previousState)) return HAND_OFF.REJECTED;
   return HAND_OFF.UNKNOWN;
 }
 
@@ -64,13 +65,14 @@ function retiredAnswerHandOff(state, message, states) {
 
 function deletedDecisionThread(state, message, states) {
   if (!message?.decisionResult || !message.deliveryChannelId || message.deliveryChannelId === message.channelId) return null;
-  if (message.state !== states.REPLY_FAILED && message.state !== states.DISPATCH_FAILED) return null;
+  if (![states.REPLY_FAILED, states.DISPATCH_FAILED, states.REPLIED, states.REJECTED].includes(message.state)) return null;
   const thread = state.getThreadEnrollment(message.deliveryChannelId);
   if (!thread || thread.active || thread.detail !== THREAD_DEACTIVATION_DETAILS.DELETED ||
       thread.parentChannelId !== message.channelId || thread.guildId !== message.guildId) return null;
-  if (message.state === states.DISPATCH_FAILED) return { threadId: thread.threadId, outcome: HAND_OFF.REJECTED };
-  const deletion = deletedOutcome(state, message);
-  if (!deletion || deletion.threadId !== thread.threadId) return null;
+  const recorded = message.state === states.REPLY_FAILED ? deletedOutcome(state, message) : null;
+  if (recorded && recorded.threadId !== thread.threadId) return null;
+  if (!recorded && message.state !== states.DISPATCH_FAILED && !hasClaimedDecisionDispatch(state, message)) return null;
+  const deletion = recorded ?? { threadId: thread.threadId, previousState: message.state };
   return { ...deletion, outcome: handOffFromDeletion(state, message, states, deletion) };
 }
 
@@ -83,15 +85,19 @@ function parentForDeletedDecision(state, message, states) {
   return deletedDecisionThread(state, message, states) ? currentParent(state, message) : null;
 }
 
+function deletedEvidence(state, message, states) {
+  return hasClaimedDecisionDispatch(state, message) ? deletedDecisionThread(state, message, states) : null;
+}
+
 function deletedEvidenceTarget(state, message, states) {
-  const delivery = deletedDecisionThread(state, message, states);
-  if (!canHaveLateEvidence(delivery?.previousState, states) || !currentParent(state, message)) return null;
+  const delivery = deletedEvidence(state, message, states);
+  if (!delivery || !currentParent(state, message)) return null;
   return delivery.threadId;
 }
 
 function recordLateHandOff(state, message, states, outcome, source) {
-  const delivery = deletedDecisionThread(state, message, states);
-  if (!canHaveLateEvidence(delivery?.previousState, states)) return null;
+  const delivery = deletedEvidence(state, message, states);
+  if (!delivery) return null;
   const next = handOffFromDeletion(state, message, states, delivery, outcome);
   const changed = delivery.outcome !== next;
   if (changed) state.receipt(message.id, LATE_HAND_OFF, { outcome: next, source });

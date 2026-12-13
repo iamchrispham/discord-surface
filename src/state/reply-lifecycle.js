@@ -1,5 +1,5 @@
 const { THREAD_RECEIPT_KINDS } = require('./thread-enrollment');
-const { HAND_OFF, assertDecisionAnswerRecoverable } = require('./decision-failure-notice');
+const { HAND_OFF, LATE_DECISION_ACCEPT, assertDecisionAnswerRecoverable } = require('./decision-failure-notice');
 // Loaded at call time: the acknowledgment constants module requires the state module.
 const acknowledgmentConstants = () => require('../../dist/acknowledgment/constants');
 
@@ -216,11 +216,13 @@ function createReplyLifecycleHandlers({ assertProvider, assertText, assertUuid, 
     const text = `Discord thread ${threadId} was deleted`;
     const owed = [MESSAGE_STATES.ACCEPTED, MESSAGE_STATES.DISPATCHING, MESSAGE_STATES.UNCERTAIN, MESSAGE_STATES.SUBMITTED,
       MESSAGE_STATES.REPLY_READY, MESSAGE_STATES.REPLYING, MESSAGE_STATES.REPLY_UNKNOWN];
-    const rows = this.db.prepare(`SELECT discord_id, state FROM messages
-      WHERE delivery_channel_id=? AND channel_id=? AND state IN (${owed.map(() => '?').join(', ')})`).all(threadId, parentChannelId, ...owed);
+    const rows = this.db.prepare(`SELECT m.discord_id, m.state FROM messages m
+      WHERE m.delivery_channel_id=? AND m.channel_id=? AND (m.state IN (${owed.map(() => '?').join(', ')})
+        OR (m.state IN (?, ?) AND EXISTS (SELECT 1 FROM receipts r WHERE r.discord_id=m.discord_id AND r.kind=?)))`)
+      .all(threadId, parentChannelId, ...owed, MESSAGE_STATES.DISPATCH_FAILED, MESSAGE_STATES.REJECTED, LATE_DECISION_ACCEPT);
     const { clicks, pendingIds } = this.decisionClicksForThreadRetirement(threadId, parentChannelId);
-    const owedById = new Map(rows.map(row => [row.discord_id, row.state]));
-    for (const id of new Set([...owedById.keys(), ...pendingIds])) {
+    const owedById = new Map(rows.filter(row => owed.includes(row.state)).map(row => [row.discord_id, row.state]));
+    for (const id of new Set([...rows.map(row => row.discord_id), ...pendingIds])) {
       const previousState = owedById.get(id);
       if (previousState) {
         this.db.prepare("UPDATE reply_parts SET state='failed', error=?, updated_at=? WHERE discord_id=? AND state<>'sent'").run(text, now(), id);
@@ -238,7 +240,7 @@ function createReplyLifecycleHandlers({ assertProvider, assertText, assertUuid, 
     for (const row of pendingReactions) {
       this.receipt(row.discord_id, ACK.OUTCOME, { outcome: ACK_OUTCOMES.STALE, deletedThreadId: threadId });
     }
-    return rows.length;
+    return owedById.size;
   },
 
     reconcileReplyDelivery(messageId, resolution, { partIndex = null, replyMessageId = null } = {}) {

@@ -1979,25 +1979,31 @@ the separate `answerDelivery` outcome. Each names the deleted thread and says on
 - Not delivered. “The session did not receive your recorded answer.”
 - Unknown. “Your recorded answer may or may not have reached the session. Check the session before answering again.”
 
-A native accept, acknowledgment, or reply can confirm delivery. Evidence is tied to the original
-session and binding generation across process restarts, so an acknowledgment from that session
-records delivery even if the session never received that message ID. A late acknowledgment or
-reply reports that the answer was recorded as received. The reply text never goes to Discord after
-the deletion. Message recovery commands with `--resolution` refuse a deleted-thread answer and
-report its recorded delivery outcome.
+A native accept, acknowledgment, or reply can confirm delivery for any button answer that the
+Gateway dispatched, even if recovery or a refusal changed its state before deletion. Evidence is
+tied to the original session and binding generation across process restarts. An acknowledgment or
+reply also requires that the parent binding still authorizes that session. An answer that was never
+dispatched stays not delivered. A late acknowledgment or reply reports that the answer was recorded
+as received. The reply text never goes to Discord after deletion. Message recovery commands with
+`--resolution` refuse a deleted-thread answer and report its recorded delivery outcome.
 
-When a claimed button answer's dispatch has already left `dispatching`, the Gateway saves one
-`decision-answer-late-accepted` receipt if it has no accept on record for that session and binding
-generation. Deleted-thread settlement uses the receipt only when its provider and native ID are
-matching JSON text values and its generation is a matching JSON integer.
+Releasing an uncertain answer's hold does not settle its delivery. Deletion ends the release and
+the answer stays unknown until there is evidence that the session received it.
 
-| When the session accepts | Answer after deletion | Click hand-off |
+When a claimed button answer's dispatch has already left `dispatching`, a late accept can write at
+most one `decision-answer-late-accepted` receipt per answer and binding generation, even if another
+dispatch's accept is already on record. Deleted-thread settlement uses the receipt only when its
+provider and native ID are matching JSON text values and its generation is a matching JSON integer.
+
+| When the Gateway gets evidence from the original session | Answer after deletion | Click hand-off |
 | --- | --- | --- |
-| Before the deletion event | Delivered | Submitted |
-| During retirement, before the deletion write | Delivered | Submitted |
-| After the deletion write | Delivered | Submitted |
-| After the deletion write and a store reopen | Delivered | Submitted |
-| After `recover --resolution not_submitted` and before deletion | Delivered | Submitted |
+| Accept before the deletion event | Delivered | Submitted |
+| Accept during retirement, before the deletion write | Delivered | Submitted |
+| Accept, acknowledgment, or reply after the deletion write | Delivered | Submitted |
+| Accept, acknowledgment, or reply after the deletion write and a store reopen | Delivered | Submitted |
+| Accept after `recover --resolution not_submitted` and before deletion | Delivered | Submitted |
+| Accept, acknowledgment, or reply after `recover --resolution not_submitted` and deletion | Delivered | Submitted |
+| Accept, acknowledgment, or reply after `recover --resolution hold_released` and deletion | Delivered | Submitted |
 
 On a live thread, recovery and resend still follow the operator's resolution. The extra receipt
 shifts later receipt IDs for the same message by one, and a notice nonce derived from one of those

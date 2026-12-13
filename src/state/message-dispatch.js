@@ -1,4 +1,4 @@
-const { HAND_OFF, retiredAnswerHandOff, recordLateHandOff, recordLateDecisionAccept, deletedAnswerReceived,
+const { HAND_OFF, retiredAnswerHandOff, deletedDecisionThread, recordLateHandOff, recordLateDecisionAccept, deletedAnswerReceived,
   hasDispatchUncertainty } = require('./decision-failure-notice');
 
 function createMessageDispatchHandlers({
@@ -15,7 +15,8 @@ function createMessageDispatchHandlers({
       recordAnswerHandOff(state, message.id, HAND_OFF.SUBMITTED, options);
     }
     else if (reached === MESSAGE_STATES.DISPATCH_FAILED || reached === MESSAGE_STATES.REJECTED) {
-      recordAnswerHandOff(state, message.id, HAND_OFF.REJECTED, options);
+      const retired = options?.deletedThread ? deletedDecisionThread(state, message, MESSAGE_STATES) : null;
+      recordAnswerHandOff(state, message.id, retired?.outcome ?? HAND_OFF.REJECTED, options);
     } else if (reached === MESSAGE_STATES.REPLY_FAILED) {
       const retired = retiredAnswerHandOff(state, message, MESSAGE_STATES);
       recordAnswerHandOff(state, message.id, retired ?? HAND_OFF.SUBMITTED, retired ? { ...options, deletedThread: true } : options);
