@@ -69,6 +69,7 @@ const {
 const { ADOPTION_REFUSAL_DETAILS, PERSISTENCE_REFUSAL_DETAILS } = require('./discord/history-access');
 const { createInteractionHandlers, INTERACTION_ORIGIN, INTERACTION_TRANSPORT } = require('./state/interaction');
 const { createMessageReadHandlers } = require('./state/message-read');
+const { HOLD_RELEASE, releaseUncertainHold } = require('./state/uncertain-hold-release');
 const {
   createDecisionHandlers,
   DecisionError,
@@ -533,7 +534,12 @@ const bindingLifecycleHandlers = createBindingLifecycleHandlers({
   threadEnrollmentHandlers
 });
 
-const messageRecoveryHandlers = createMessageRecoveryHandlers({ boardRefreshHandlers, topicPublicationHandlers, decisionHandlers, courierRouteHandlers, MESSAGE_STATES, COURIER_OUTCOMES, COURIER_RECEIPT_KINDS, TRANSPORT_RECEIPT_OUTCOME, TRANSPORT_RECEIPT_ATTEMPT, INTERACTION_TRANSPORT, INTERACTION_ORIGIN, DISPATCH_CLAIM_RECEIPT, isListenerRefusalText, parseJson, withMessageId, now, BindingError });
+const messageRecoveryHandlers = createMessageRecoveryHandlers({
+  boardRefreshHandlers, topicPublicationHandlers, decisionHandlers, courierRouteHandlers, MESSAGE_STATES, COURIER_OUTCOMES,
+  COURIER_RECEIPT_KINDS, TRANSPORT_RECEIPT_OUTCOME, TRANSPORT_RECEIPT_ATTEMPT, INTERACTION_TRANSPORT, INTERACTION_ORIGIN,
+  DISPATCH_CLAIM_RECEIPT, isListenerRefusalText, parseJson, withMessageId, now, BindingError,
+  holdReleaseResolution: HOLD_RELEASE.resolution, releaseUncertainHold
+});
 const provisionIntentHandlers = createProvisionIntentHandlers({ assertProvider, assertUuid, assertConductorId, assertRepoKey, assertText, assertEndpoint, BindingError, now });
 
 class SurfaceState {

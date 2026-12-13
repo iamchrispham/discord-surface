@@ -68,8 +68,11 @@ function createStatusHistoryHandlers({ ACTIVE_STATES, DECISION_RECEIPT_KINDS, St
     const notSubmitted = this.listHeldNotSubmitted();
     const heldSessions = listHeldSessions(this, messages, notSubmitted, (messageId, read) =>
       decoded(unreadable, { read: 'session hold', messageId }, read), compareDiscordIds);
+    const uncertain = this.listUncertainHolds();
+    const releasedUncertain = uncertain.filter(entry => entry.holdReleasedAt);
     const current = { config: this.getConfig(), readiness: this.getReadiness(unreadable), bindings: this.listBindings(unreadable),
-      held: [...notSubmitted, ...this.listUncertainHolds()], heldSessions, endedFailureNotices: this.listEndedFailureNotices(unreadable) };
+      held: [...notSubmitted, ...uncertain.filter(entry => !entry.holdReleasedAt)], heldSessions,
+      ...(releasedUncertain.length ? { releasedUncertain } : {}), endedFailureNotices: this.listEndedFailureNotices(unreadable) };
     // Totals are read after the rows, so a row written in between never shows more rows than the total.
     const total = table => Number(this.db.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get().count);
     const newest = limit => (all ? null : limit);

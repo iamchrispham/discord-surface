@@ -1,4 +1,5 @@
 const { readIntakeRecoveryExpectation } = require('./intake-recovery-expectation');
+const { HOLD_RELEASE } = require('../state/uncertain-hold-release');
 
 function createRecoveryCommands({ required, openState, print, gatewayProcessStatus, requestGatewayRecovery, GATEWAY_CAPABILITIES }) {
   // An expiry caught at read time or inside the write transaction gives scripts the same line and exit code.
@@ -166,7 +167,15 @@ function createRecoveryCommands({ required, openState, print, gatewayProcessStat
         print({ messageId: result.message.id, state: result.message.state, duplicate: result.duplicate, gatewayWake });
       } else if (mode === 'message') {
         const message = state.reconcileUncertain(required(args, 'message-id'), args.resolution);
-        const wake = requestGatewayRecovery(paths, { requiredCapability: GATEWAY_CAPABILITIES.messageSettlementWake });
+        const releasingHold = args.resolution === HOLD_RELEASE.resolution;
+        if (releasingHold && message.duplicate) return print({ ...message, detail: 'This hold was already released.' });
+        const requiredCapability = releasingHold ? GATEWAY_CAPABILITIES.messageHoldReleaseWake : GATEWAY_CAPABILITIES.messageSettlementWake;
+        const wake = requestGatewayRecovery(paths, { requiredCapability });
+        if (releasingHold) {
+          const gatewayWake = wake.requested ? wake : { ...wake,
+            detail: 'A Gateway that supports hold release rechecks within 60 seconds or on startup. Upgrade and restart an earlier Gateway to apply the release.' };
+          return print({ ...message, gatewayWake });
+        }
         const gatewayWake = wake.requested ? wake : { ...wake,
           detail: 'A running Gateway with message settlement wake support rechecks waiting messages within 60 seconds, and a stopped Gateway reads the resolution at startup. ' +
             'Restart a running Gateway without message settlement wake support to move messages waiting after a not_submitted resolution.' };

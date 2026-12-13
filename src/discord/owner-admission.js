@@ -85,6 +85,7 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
   function ownerCanAdvance(messageId) {
     const message = state.getMessage(messageId);
     return !message || message.state === MESSAGE_STATES.ACCEPTED || ownerMessageIsTerminal(message) ||
+      (message.state === MESSAGE_STATES.UNCERTAIN && !ownerHoldScope(state, message)) ||
       (message.state === MESSAGE_STATES.SUBMITTED && hasCurrentNativeAcknowledgment(message));
   }
 
@@ -242,7 +243,8 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
       if (nativeWork.has(messageId)) return;
       const blocked = state.getMessage(messageId);
       const head = queue.entries[0].queueMessage;
-      if (blocked && sameNativeOwner(blocked, head) && !ownerMessageIsTerminal(blocked)) {
+      if (blocked && sameNativeOwner(blocked, head) && !ownerMessageIsTerminal(blocked) &&
+          (blocked.state !== MESSAGE_STATES.UNCERTAIN || ownerHoldScope(state, blocked))) {
         if (blocked.state === MESSAGE_STATES.SUBMITTED) releaseAcknowledged(messageId);
         return recheckSettledPredecessor(ownerKey, waiting, blocked);
       }
@@ -335,7 +337,9 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
     const message = state.getMessage(entry.message.id);
     if (ownerMessageIsTerminal(message) ||
       (message?.state === MESSAGE_STATES.SUBMITTED && hasCurrentNativeAcknowledgment(message))) return false;
-    if (message?.state === MESSAGE_STATES.UNCERTAIN) return MESSAGE_STATES.UNCERTAIN;
+    if (message?.state === MESSAGE_STATES.UNCERTAIN) {
+      return ownerHoldScope(state, message) ? MESSAGE_STATES.UNCERTAIN : false;
+    }
     refreshCourierCustodyBlock(entry.message.id, entry);
     if (entry.dispatchBlocked || retiredCourierCustodyHeld(entry.message.id)) return 'not_submitted';
     if (message && unreadyThreadHold(state, message)) return false;

@@ -100,7 +100,7 @@ test('status shows thread and session holds without counting a mixed-scope waite
       provider: uncertain.provider, nativeId: uncertain.nativeId, generation: uncertain.generation,
       messageId: '103', channelId: f.parent.id, deliveryChannelId: f.parent.id,
       reason: 'uncertain_delivery', since: uncertain.updatedAt,
-      endsWith: 'recover --message-id 103 --resolution <submitted|not_submitted>', waiting: 2
+      endsWith: 'recover --message-id 103 --resolution <submitted|not_submitted|hold_released>', waiting: 2
     }
   ]);
 });
