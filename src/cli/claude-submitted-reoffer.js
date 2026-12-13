@@ -5,6 +5,7 @@ const { MESSAGE_STATES, PROVIDERS } = require('../state');
 const { scheduleTimeout } = require('../scheduled-callback');
 const { HANDOFF_INITIAL_DELAY_MS, HANDOFF_MAX_DELAY_MS } = require('../discord/recovery-handoff');
 const { compactReofferAttempt } = require('../state/store-compaction');
+const { LISTENER_CAPABILITIES } = require('../../dist/claude/listener-capabilities');
 
 const REOFFER_RECEIPT_KINDS = Object.freeze({
   ATTEMPT: 'claude-reoffer-attempt',
@@ -19,6 +20,18 @@ const MAX_BACKOFF_STEP = 1 + Math.ceil(Math.log2(HANDOFF_MAX_DELAY_MS / HANDOFF_
 function nextStep(step) { return Math.min(step + 1, MAX_BACKOFF_STEP); }
 function retryDelay(step) {
   return Math.min(HANDOFF_INITIAL_DELAY_MS * 2 ** (step - 1), HANDOFF_MAX_DELAY_MS);
+}
+
+function savedStep(value) {
+  return Number.isInteger(value) && value > 0 ? Math.min(value, MAX_BACKOFF_STEP) : 0;
+}
+
+function receiptRetryDue(receipt, detail, step, clockId, bootWall) {
+  const timestamp = Date.parse(receipt.created_at);
+  if (!Number.isFinite(timestamp)) return 0;
+  const finished = Number.isFinite(detail.finishedAtMs) ? detail.finishedAtMs : timestamp;
+  const anchored = detail.clockId === clockId ? finished : Math.min(finished, bootWall);
+  return anchored + retryDelay(step);
 }
 
 function verifiedInstanceId(value) {
@@ -40,35 +53,41 @@ function offerEvidence(state, message, listener, clockId, bootWall) {
   let pending;
   let noWrites = 0;
   let due = 0;
+  let latestAttempt;
+  let addressRefusals = 0;
+  let addressRetryDue = 0;
   const superseded = [];
   for (const receipt of history) {
     const detail = receiptDetail(receipt, message);
     if (!detail) continue;
     const sameListener = detail.listenerInstanceId === listener;
     if (receipt.kind === REOFFER_RECEIPT_KINDS.ATTEMPT) {
+      latestAttempt = detail;
+      addressRefusals = 0;
+      addressRetryDue = 0;
       if (!sameListener) continue;
       if (pending) return null;
       pending = receipt.id;
-      if (Number.isInteger(detail.noWrites) && detail.noWrites > 0) {
-        noWrites = Math.max(noWrites, Math.min(detail.noWrites, MAX_BACKOFF_STEP));
-      }
+      noWrites = Math.max(noWrites, savedStep(detail.noWrites));
       continue;
     }
     if ((detail.outcome === OUTCOMES.UNCERTAIN && detail.verifiedAfterPost === listener) ||
         ([OUTCOMES.SUBMITTED, OUTCOMES.SUPPRESSED].includes(detail.outcome) && detail.recipientListenerInstanceId === listener)) {
       return null;
     }
+    if (detail.outcome === OUTCOMES.NO_WRITE && detail.addressRefused === true &&
+        latestAttempt?.listenerInstanceId === detail.listenerInstanceId) {
+      addressRefusals = nextStep(savedStep(latestAttempt.addressRefusals));
+      addressRetryDue = receiptRetryDue(receipt, detail, addressRefusals, clockId, bootWall);
+    }
     if (!sameListener || !pending) continue;
     if (detail.outcome !== OUTCOMES.NO_WRITE) return null;
     noWrites = nextStep(noWrites);
     superseded.push(pending, receipt.id);
     pending = undefined;
-    const timestamp = Date.parse(receipt.created_at);
-    const finished = Number.isFinite(detail.finishedAtMs) ? detail.finishedAtMs : timestamp;
-    const anchored = detail.clockId === clockId ? finished : Math.min(finished, bootWall);
-    due = Number.isFinite(timestamp) ? anchored + retryDelay(noWrites) : 0;
+    due = receiptRetryDue(receipt, detail, noWrites, clockId, bootWall);
   }
-  return pending ? null : { noWrites, due, superseded };
+  return pending ? null : { noWrites, due: Math.max(due, addressRetryDue), superseded, addressRefusals };
 }
 
 function sameBinding(current, expected) {
@@ -126,7 +145,11 @@ function createClaudeSubmittedReoffer({
     try {
       const { nativeId, generation, workspace, endpoint } = binding;
       const proof = await probeClaudeChannel(endpoint, { nativeId, generation, workspace, endpoint });
-      return verifiedInstanceId(proof?.listenerInstanceId);
+      const listenerInstanceId = verifiedInstanceId(proof?.listenerInstanceId);
+      return listenerInstanceId ? {
+        listenerInstanceId,
+        honorsOfferAddress: proof.capabilities?.includes(LISTENER_CAPABILITIES.addressedOffer) === true
+      } : null;
     } catch { return null; }
   }
 
@@ -140,7 +163,7 @@ function createClaudeSubmittedReoffer({
     const state = gateway?.state;
     const stopRequested = () => stopping(context);
 
-    async function offer(binding, messageId, listenerInstanceId) {
+    async function offer(binding, messageId, { listenerInstanceId, honorsOfferAddress }) {
       const evidence = offerEvidence(state, { ...binding, id: messageId }, listenerInstanceId, clockId, bootWall);
       if (!evidence) return;
       const candidate = submittedCandidate(state, messageId);
@@ -158,7 +181,10 @@ function createClaudeSubmittedReoffer({
         return;
       }
 
-      const detail = { nativeId: binding.nativeId, generation: binding.generation, listenerInstanceId };
+      const detail = {
+        nativeId: binding.nativeId, generation: binding.generation, listenerInstanceId,
+        ...(evidence.addressRefusals ? { addressRefusals: evidence.addressRefusals } : {})
+      };
       if (evidence.superseded.length) {
         compactReofferAttempt(state, messageId, { ...detail, noWrites: evidence.noWrites }, evidence.superseded);
       } else {
@@ -166,7 +192,9 @@ function createClaudeSubmittedReoffer({
       }
       let result;
       try {
-        result = await gateway.providers.claude.dispatch(message, { alreadyHandedTo: sameWake || listenerInstanceId });
+        result = await gateway.providers.claude.dispatch(message, {
+          alreadyHandedTo: sameWake || listenerInstanceId, offerTarget: listenerInstanceId
+        });
       } catch (error) { block(error); }
 
       let outcome = OUTCOMES.UNCERTAIN;
@@ -178,14 +206,22 @@ function createClaudeSubmittedReoffer({
         outcome = OUTCOMES.NO_WRITE;
       }
       const finishedAtMs = now();
-      const verifiedAfterPost = outcome === OUTCOMES.UNCERTAIN && !stopRequested() ? await probe(binding) : undefined;
+      const addressRefused = outcome === OUTCOMES.NO_WRITE && result?.offerAddressRefused === true;
+      const listenerAfterPost = outcome === OUTCOMES.UNCERTAIN && !honorsOfferAddress && !stopRequested()
+        ? await probe(binding)
+        : null;
+      const verifiedAfterPost = listenerAfterPost && !listenerAfterPost.honorsOfferAddress
+        ? listenerAfterPost.listenerInstanceId
+        : undefined;
       saveOutcome = () => state.receipt(messageId, REOFFER_RECEIPT_KINDS.OUTCOME, {
-        ...detail, outcome, recipientListenerInstanceId, verifiedAfterPost, finishedAtMs, clockId
+        ...detail, outcome, recipientListenerInstanceId, verifiedAfterPost, finishedAtMs, clockId,
+        ...(addressRefused ? { addressRefused } : {})
       });
       saveOutcome();
       saveOutcome = undefined;
       if (outcome === OUTCOMES.NO_WRITE) {
-        defer(finishedAtMs + retryDelay(nextStep(evidence.noWrites)));
+        const retryStep = addressRefused ? Math.max(evidence.addressRefusals, evidence.noWrites) : evidence.noWrites;
+        defer(finishedAtMs + retryDelay(nextStep(retryStep)));
       }
     }
 
