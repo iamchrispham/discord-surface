@@ -199,11 +199,19 @@ function budget(store: Database, tick: number): RefusalBudget {
       !saved.entries.every(slot => slot && typeof slot.id === 'string' && typeof slot.threadId === 'string' && timestamp(slot.until))) {
     throw new Error('Thread refusal request budget is unreadable');
   }
-  // The monotonic origin can reset after reboot. Preserve the unused window before admitting another request.
-  const entries = tick < saved.asOf
-    ? saved.entries.map(slot => ({ ...slot, returning: false, activeUntil: undefined, until: tick + Math.max(0, slot.until - saved.asOf) }))
-    : saved.entries.filter(slot => slot.until > tick);
-  return { ...saved, entries };
+  // A caller's tick can predate another Gateway's write without a reboot.
+  if (tick >= saved.asOf || (store.refusalTick?.() ?? tick) >= saved.asOf) {
+    return { ...saved, entries: saved.entries.filter(slot => slot.until > tick) };
+  }
+  const rebased: RefusalBudget = {
+    ...saved,
+    asOf: tick,
+    entries: saved.entries.filter(slot => slot.until > saved.asOf)
+      .map(slot => ({ ...slot, returning: false, activeUntil: undefined, until: tick + slot.until - saved.asOf }))
+  };
+  const { changes } = store.db.prepare('UPDATE meta SET value=? WHERE key=? AND value=?')
+    .run(JSON.stringify(rebased), BUDGET_KEY, row.value) as { changes: number | bigint };
+  return Number(changes) ? rebased : budget(store, tick);
 }
 
 function writeBudget(store: Database, value: RefusalBudget, tick: number, entries: Slot[]): void {

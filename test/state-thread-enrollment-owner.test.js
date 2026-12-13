@@ -167,7 +167,7 @@ test('refusal metadata keys and writes stay in their owners', () => {
   }
   assert.deepEqual(found, {
     [owner]: ['refusal key', 'refusal key', 'refusal key', 'meta writer: put',
-      'meta writer: endThreadRefusal', 'meta writer: endThreadRefusal', 'meta writer: endThreadRefusal'],
+      'meta writer: endThreadRefusal', 'meta writer: endThreadRefusal', 'meta writer: endThreadRefusal', 'meta writer: budget'],
     [held]: ['meta writer: stageRefusedMessage', 'meta writer: finishRefusedMessages']
   });
 });

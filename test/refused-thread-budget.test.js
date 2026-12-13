@@ -7,6 +7,7 @@ const { threadRefusalReason } = require('../src/discord/thread-enrollment');
 const { DiscordGateway } = require('../src/discord');
 const { SurfaceState } = require('../src/state');
 const { Client, DiscordAPIError, RateLimitError } = require('discord.js');
+const { claimThreadRefusal } = require('../dist/state/thread-enrollment/refusals');
 
 const MINUTE = 60_000;
 const denied = () => Object.assign(new Error('Missing access'), { status: 403, code: 50001 });
@@ -274,6 +275,56 @@ test('wall-clock jumps do not refill the rolling request budget', async t => {
   assert.equal(calls.length, 20);
   assert.deepEqual(f.dispatched, []);
   t.diagnostic(JSON.stringify({ requests: calls.length, refused: calls.length, unavailable: 50, dispatched: 0 }));
+});
+
+for (const full of [false, true]) {
+  test(`a restarted clock expires ${full ? 'a full budget' : 'its own reservation'}`, async t => {
+    let tick = 500 * MINUTE;
+    const timeout = 30_000;
+    const f = fixture(t, { refusalTick: () => tick });
+    seed(f, full ? 11 : 1);
+    const start = Date.now();
+    for (let index = 0; index < (full ? 10 : 1); index++) {
+      assert.ok(claimThreadRefusal(f.state, String(2000 + index), start, true, timeout, tick)?.id);
+    }
+    await f.reopen();
+    const target = full ? '2010' : '2000';
+    const now = start + 2 * MINUTE;
+    tick = 0;
+    const held = claimThreadRefusal(f.state, target, now, true, timeout, tick);
+    assert.equal(held?.id, undefined);
+    assert.equal(Boolean(held?.limited), full);
+    assert.equal(held?.next, now + MINUTE + timeout);
+    tick = MINUTE + timeout + 1;
+    assert.ok(claimThreadRefusal(f.state, target, now + tick, true, timeout, tick)?.id,
+      'the unused reservation window passed on the restarted clock');
+  });
+}
+
+test('an idle tick saves a rebased budget once and the next idle tick writes nothing', async t => {
+  const start = Date.now();
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: start });
+  let tick = 500 * MINUTE;
+  const f = fixture(t, { refusalTick: () => tick });
+  seed(f, 1);
+  assert.ok(claimThreadRefusal(f.state, '2000', start, true, 30_000, tick)?.id);
+  await f.reopen();
+  tick = 0;
+  t.mock.timers.setTime(start + 2 * MINUTE);
+  const writes = () => Number(f.state.db.prepare('SELECT total_changes() AS total').get().total);
+  await f.gateway.start(f.secret);
+  const calls = f.calls.length;
+  const before = writes();
+  t.mock.timers.tick(0);
+  await settle(f);
+  const afterRebase = writes();
+  tick = MINUTE;
+  t.mock.timers.tick(MINUTE);
+  await settle(f);
+  const idleWrites = [afterRebase - before, writes() - afterRebase];
+  t.diagnostic(JSON.stringify({ idleWrites, requests: f.calls.length - calls }));
+  assert.equal(f.calls.length, calls);
+  assert.deepEqual(idleWrites, [1, 0]);
 });
 
 test('a year-2100 next try cannot strand a thread and a negative count is removed', async t => {
