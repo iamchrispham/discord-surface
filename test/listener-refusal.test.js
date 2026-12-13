@@ -348,7 +348,7 @@ test('reopening the store halfway through a wait keeps the deadline and nonce', 
   await h.pass(first);
   t.mock.timers.tick(30_000);
   await first.stop();
-  const restarted = h.gateway(h.reopen());
+  const restarted = h.gateway(h.reopen(), { started: false });
   const secret = path.join(h.dir, 'discord.secret');
   fs.writeFileSync(secret, 'DISCORD_TOKEN=fixture-token\n', { mode: 0o600 });
   restarted.registerApplicationCommand = async () => {};
