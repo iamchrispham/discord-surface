@@ -1085,6 +1085,45 @@ for (const scenario of [
   });
 }
 
+test('an unrecorded submission gets one offer per listener instance until pickup', { timeout: 10000 }, async t => {
+  let offers = 0;
+  const f = listenerWakeFixture(t, {
+    async post(...args) {
+      offers += 1;
+      return postUnixJson(...args);
+    }
+  });
+  f.enqueue('102');
+  assert.equal(f.state.claimDispatch('102').claimed, true);
+  assert.equal(f.state.markSubmitted('102').state, 'submitted');
+  assert.equal(f.state.submittedListenerInstanceId(f.state.getMessage('102')), undefined);
+
+  const notifications = [];
+  async function attachListener() {
+    const received = [];
+    await f.replaceListener(async event => received.push(event.params.meta.messageId));
+    notifications.push(received);
+  }
+
+  await attachListener();
+  await f.startGateway();
+  await attachListener();
+  await f.trigger();
+  await attachListener();
+  await f.trigger();
+  assert.equal(offers, 3);
+  assert.deepEqual(notifications, [['102'], ['102'], ['102']]);
+
+  await f.trigger();
+  assert.equal(offers, 3, 'a second sweep for the third listener makes no offer');
+
+  assert.deepEqual(acknowledgeNotifications(f.state, ['102']), [FIRST_ACK]);
+  await attachListener();
+  await f.trigger();
+  assert.equal(offers, 3, 'pickup stops offers to future listeners');
+  assert.deepEqual(notifications, [['102'], ['102'], ['102'], []]);
+});
+
 test('startup and wake hold an unrecorded submission until a listener reports its identity', { timeout: 10000 }, async t => {
   let reportsIdentity = false;
   let posts = 0;
