@@ -125,4 +125,11 @@ function startFifoWriter(file, holdMs, waitMs = 0) {
   return { result, writeNow: () => writer.stdin.end('now') };
 }
 
-module.exports = { fifoSwapEnvironment, recordPid, startFifoProbe, startFifoWriter };
+// Promise.all would end the test at the first failing case, and its cleanup would then remove folders that the commands
+// still running in the other cases create again.
+async function settleAll(cases) {
+  const failed = (await Promise.allSettled(cases)).find(outcome => outcome.status === 'rejected');
+  if (failed) throw failed.reason;
+}
+
+module.exports = { fifoSwapEnvironment, recordPid, settleAll, startFifoProbe, startFifoWriter };

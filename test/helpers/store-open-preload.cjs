@@ -1,6 +1,7 @@
 'use strict';
 // Preloaded into each command test/store-open-fifo.test.js runs. Workers run preloads too, so only the main thread acts.
 const fs = require('node:fs');
+const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { Worker, isMainThread } = require('node:worker_threads');
 
@@ -39,8 +40,9 @@ if (isMainThread) {
     for (const name of ['writeFileSync', 'appendFileSync', 'linkSync', 'symlinkSync', 'renameSync', 'copyFileSync']) wrap(name, () => true);
   }
 
-  // { target: 'copy' | 'compacted', mode, at: 'check' | 'create' }: a FIFO appears at that compact-store target the
-  // first time anything reads the name ('check'), or the first time anything opens it ('create').
+  // { target: 'copy' | 'compacted', mode, at: 'check' | 'create', elsewhere? }: a FIFO appears at that compact-store
+  // target the first time anything reads the name ('check'), or the first time anything opens it ('create'). With
+  // elsewhere, the FIFO goes in that folder and the target becomes a link to it.
   const target = process.env[TARGET_ENV] ? JSON.parse(process.env[TARGET_ENV]) : null;
   if (target) {
     const named = target.target === 'copy' ? /\.compact-copy-[0-9TZ-]+$/ : /\.compact-[0-9TZ-]+$/;
@@ -48,13 +50,15 @@ if (isMainThread) {
     const place = file => {
       if (placed || !named.test(String(file))) return;
       placed = true;
-      execFileSync('mkfifo', ['-m', target.mode, String(file)]);
+      const fifo = target.elsewhere ? path.join(target.elsewhere, path.basename(String(file))) : String(file);
+      execFileSync('mkfifo', ['-m', target.mode, fifo]);
+      if (target.elsewhere) fs.symlinkSync(fifo, String(file));
     };
     const hook = (owner, name) => {
       const original = owner[name];
       owner[name] = function (file, ...rest) { place(file); return original.call(this, file, ...rest); };
     };
-    if (target.at === 'check') hook(fs, 'statSync');
+    if (target.at === 'check') { hook(fs, 'readlinkSync'); hook(fs, 'statSync'); }
     hook(fs, 'openSync');
     const sqlite = require('node:sqlite');
     hook(sqlite, 'backup');

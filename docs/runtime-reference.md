@@ -545,25 +545,30 @@ discord-surface: the store could not be opened: /path/to/surface.sqlite-journal 
 ```
 
 and exits 1 at once. The line names the file and says what it is: `a FIFO`, `a directory`,
-`a socket`, `a device` or `something else`. A store path that is a link is followed, and its
-target is checked. The refused command creates, changes and removes nothing, so it leaves no
-lock, PID file or copy. `courier-guard` writes the same reason to stderr without the
-`discord-surface: ` prefix and exits 2, as for its other startup failures. Remove or rename the
-file the line names, then run the command again. A store that does not exist yet is not refused
-here: a command that creates the store still creates it, and the others report it missing as
-before.
+`a socket`, `a device` or `something else`. A store path that is a symbolic link is followed
+through every link to the real file, and the `-journal` and `-wal` beside that file are checked,
+because SQLite uses those. The line then names the real file. A `-journal` or `-wal` that is
+itself a link to a FIFO is refused like a FIFO. The refused command creates, changes and removes
+nothing, so it leaves no lock, PID file or copy. `courier-guard` writes the same reason to stderr
+without the `discord-surface: ` prefix and exits 2, as for its other startup failures. Remove or
+rename the file the line names, then run the command again. A store that does not exist yet is
+not refused here: a command that creates the store still creates it, and the others report it
+missing as before. A link that leads nowhere counts as a store that does not exist yet.
 
 The Gateway does the same at every start. `start` and `run` print that line and exit 1 before
 they take the singleton lock or open a connection to Discord. The Gateway does not retry, because
-the file stays wrong until someone removes it. A supervisor that restarts it on failure gets the
-same line and exit at each restart until then.
+the file stays wrong until someone removes it. A supervisor set to restart it on failure starts it
+again at its own interval, and each start adds one refusal line to the log.
 
-The check runs just before the open, so a file swapped for a FIFO between the two is not caught.
-`peer-result`, `courier-input` and `compact-store` give their opens, and the first read where
-SQLite reads `-journal` and `-wal`, a 15 second limit, and end with
-`discord-surface: <command> database read timed out after 15000 ms`. Every other command opens
-the store read-write with no limit, the Gateway included, and can then wait until it is stopped.
-Ctrl-C or a signal to its process stops it, and the store is unchanged.
+The check runs just before the open, so a file swapped for a FIFO between the two, or a link
+changed to lead somewhere else, is not caught. `peer-result`, `courier-input` and `compact-store`
+give their opens, and the first read where SQLite reads `-journal` and `-wal`, a 15 second limit.
+`peer-result` and `compact-store` then print
+`discord-surface: <command> database read timed out after 15000 ms` and end themselves with
+SIGKILL, so a shell reports exit status 137. `courier-input` prints
+`discord-surface: courier database read timed out after 15000 ms` and exits 1. Every other
+command opens the store read-write with no limit, the Gateway included, and can then wait until
+it is stopped. Ctrl-C or a signal to its process stops it, and the store is unchanged.
 
 ### Claude Channels configuration
 

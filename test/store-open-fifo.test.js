@@ -8,7 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { execFileSync, spawn } = require('node:child_process');
 const { SurfaceState } = require('../src/state');
-const { recordPid, startFifoWriter } = require('./helpers/store-fifo-swap.cjs');
+const { recordPid, settleAll, startFifoWriter } = require('./helpers/store-fifo-swap.cjs');
 
 const ROOT = path.join(__dirname, '..');
 const CLI = path.join(ROOT, 'src', 'cli.js');
@@ -36,9 +36,14 @@ function cli(args, { env = {}, input = '' } = {}) {
   });
 }
 
-function store(t, configured = false) {
+function folder(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'store-open-fifo-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function store(t, configured = false) {
+  const dir = folder(t);
   const db = path.join(dir, 'surface.sqlite');
   const state = new SurfaceState(db);
   if (configured) {
@@ -49,11 +54,19 @@ function store(t, configured = false) {
   return { dir, db };
 }
 
+// SQLite reads the journal and write-ahead log beside real.sqlite, which the refusal names by its resolved folder.
+function linkedStore(t) {
+  const { dir, db } = store(t);
+  fs.renameSync(db, path.join(dir, 'real.sqlite'));
+  fs.symlinkSync('real.sqlite', db);
+  return { dir, db, real: path.join(fs.realpathSync(dir), 'real.sqlite') };
+}
+
 // Name, type, mode and size of everything in the folder, so a refused open is seen to create, change and remove nothing.
 function listing(dir) {
   return fs.readdirSync(dir).sort().map(name => {
     const stat = fs.lstatSync(path.join(dir, name));
-    const type = stat.isFIFO() ? 'fifo' : stat.isDirectory() ? 'dir' : 'file';
+    const type = stat.isSymbolicLink() ? 'link' : stat.isFIFO() ? 'fifo' : stat.isDirectory() ? 'dir' : 'file';
     return `${name.replace(/(compact-(?:copy-)?)[0-9TZ-]+$/, '$1<time>')} ${type} ${(stat.mode & 0o777).toString(8)} ${type === 'file' ? stat.size : '-'}`;
   });
 }
@@ -90,11 +103,11 @@ function createdLog(t, dir) {
   return { log, read: () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8') : '') };
 }
 
-async function refusedAtOnce(t, name, suffix, mode) {
+async function refusedAtOnce(t, name, suffix, mode, linked) {
   const command = COMMANDS[name];
-  const { dir, db } = store(t);
+  const { dir, db, real = db } = linked ? linkedStore(t) : store(t);
   const created = createdLog(t, dir);
-  const file = `${db}${suffix}`;
+  const file = `${real}${suffix}`;
   placeFifo(file, mode);
   const bytes = suffix ? sha256(db) : null;
   const before = listing(dir);
@@ -112,10 +125,81 @@ async function refusedAtOnce(t, name, suffix, mode) {
 }
 
 for (const name of Object.keys(COMMANDS)) {
-  test(`${name} refuses a store, journal or write-ahead log that is a FIFO at once, names it and changes nothing`, async t => {
-    await Promise.all(PATHS.flatMap(suffix => MODES.map(mode => refusedAtOnce(t, name, suffix, mode))));
+  test(`${name} refuses a store, journal or write-ahead log that is a FIFO at once, behind a link to the store too, names it and changes nothing`, async t => {
+    await settleAll(PATHS.flatMap(suffix => MODES.flatMap(mode => [false, true].map(linked => refusedAtOnce(t, name, suffix, mode, linked)))));
   });
 }
+
+test('a FIFO beside the name of a link to the store does not refuse the store behind it, for any command', async t => {
+  await settleAll(Object.entries(COMMANDS).map(async ([name, command]) => {
+    const outcome = async withFifo => {
+      const { dir, db } = linkedStore(t);
+      const fifo = `${db}-journal`;
+      if (withFifo) placeFifo(fifo, '600');
+      const writer = withFifo ? startFifoWriter(fifo, HOLD_MS) : null;
+      const result = await cli(command.args(dir), { env: command.env, input: command.input });
+      writer?.writeNow();
+      const files = listing(dir).filter(row => !row.startsWith('surface.sqlite-journal ')).map(row => row.split(' ').slice(0, 3).join(' '));
+      const stderr = result.stderr.split(fs.realpathSync(dir)).join('<dir>').split(dir).join('<dir>');
+      return { status: result.status, signal: result.signal, stderr, files, writer: await writer?.result };
+    };
+    const beside = await outcome(true);
+    assert.equal(beside.writer, 'no-reader', `${name} opened the FIFO beside the link`);
+    if (name === 'compact-store --swap') {
+      // The swap refuses anything at the -journal beside the name it renames over, as it does on main.
+      assert.equal(beside.stderr, 'discord-surface: <dir>/surface.sqlite-journal exists; nothing was replaced\n');
+      return;
+    }
+    const plain = await outcome(false);
+    assert.deepEqual({ ...beside, writer: undefined }, { ...plain, writer: undefined }, `${name} treated the store behind the link differently`);
+  }));
+});
+
+// Each layout returns where it wants the FIFO and the file the refusal must name, which is the one SQLite would read.
+const LINK_LAYOUTS = {
+  'a chain of two links': (dir, db) => {
+    new SurfaceState(path.join(dir, 'real.sqlite')).close();
+    fs.symlinkSync('real.sqlite', path.join(dir, 'middle.sqlite'));
+    fs.symlinkSync('middle.sqlite', db);
+    const journal = path.join(fs.realpathSync(dir), 'real.sqlite-journal');
+    return { fifo: journal, named: journal };
+  },
+  'a relative link into another folder': (dir, db, other) => {
+    new SurfaceState(path.join(other, 'real.sqlite')).close();
+    fs.symlinkSync(path.join('..', path.basename(other), 'real.sqlite'), db);
+    const journal = path.join(fs.realpathSync(other), 'real.sqlite-journal');
+    return { fifo: journal, named: journal };
+  },
+  'a link that leads nowhere': (dir, db) => {
+    fs.symlinkSync('missing.sqlite', db);
+    const journal = path.join(fs.realpathSync(dir), 'missing.sqlite-journal');
+    return { fifo: journal, named: journal };
+  },
+  'a journal that links to a FIFO': (dir, db, other) => {
+    new SurfaceState(db).close();
+    fs.symlinkSync(path.join(other, 'elsewhere.fifo'), `${db}-journal`);
+    return { fifo: path.join(other, 'elsewhere.fifo'), named: `${db}-journal` };
+  }
+};
+
+test('status follows a chain of links, a relative link into another folder and a link that leads nowhere to the journal SQLite reads, and refuses a journal that links to a FIFO', async t => {
+  await settleAll(Object.entries(LINK_LAYOUTS).map(async ([label, make]) => {
+    const dir = folder(t);
+    const other = folder(t);
+    const db = path.join(dir, 'surface.sqlite');
+    const { fifo, named } = make(dir, db, other);
+    placeFifo(fifo, '400');
+    const before = [listing(dir), listing(other)];
+    const writer = startFifoWriter(fifo, HOLD_MS);
+    const result = await cli(['status', '--state-dir', dir]);
+    const after = [listing(dir), listing(other)];
+    writer.writeNow();
+    assert.equal(await writer.result, 'no-reader', `${label}: status was still waiting on the FIFO`);
+    assert.equal(result.status, 1, `${label}: ${result.stderr}`);
+    assert.equal(result.stderr, `discord-surface: ${refusal(named)}\n`, label);
+    assert.deepEqual(after, before, `${label}: the refused open changed a folder`);
+  }));
+});
 
 test('the Gateway refuses its store at start and at every restart without a step toward Discord, and starts once it is repaired', async t => {
   const { dir, db } = store(t, true);
@@ -150,26 +234,31 @@ test('the Gateway refuses its store at start and at every restart without a step
 
 const TARGETS = { copy: 'surface.sqlite.compact-copy-<time>', compacted: 'surface.sqlite.compact-<time>' };
 
-test('compact-store refuses a FIFO at the target of its copy or its compacted copy at once and leaves it and the store as they were', async t => {
-  const cases = Object.keys(TARGETS).flatMap(target => MODES.flatMap(mode => ['check', 'create'].map(at => ({ target, mode, at }))));
-  await Promise.all(cases.map(async ({ target, mode, at }) => {
+// With elsewhere, the target is a link to a FIFO of the same name in that folder.
+test('compact-store refuses a FIFO, or a link to one, at the target of its copy or its compacted copy at once and leaves it and the store as they were', async t => {
+  const cases = Object.keys(TARGETS).flatMap(target => MODES.flatMap(mode => ['check', 'create'].flatMap(at => [false, true].map(linked => ({ target, mode, at, linked })))));
+  await settleAll(cases.map(async ({ target, mode, at, linked }) => {
     const { dir, db } = store(t);
+    const elsewhere = linked ? folder(t) : undefined;
     const bytes = sha256(db);
-    const writer = startFifoWriter(`${db}.${target === 'copy' ? 'compact-copy-' : 'compact-'}*`, HOLD_MS, 20000);
+    const prefix = `${target === 'copy' ? 'surface.sqlite.compact-copy-' : 'surface.sqlite.compact-'}`;
+    const writer = startFifoWriter(`${path.join(elsewhere ?? dir, prefix)}*`, HOLD_MS, 20000);
     const result = await cli(['compact-store', '--state-dir', dir],
-      { env: { DISCORD_SURFACE_TEST_FIFO_TARGET: JSON.stringify({ target, mode, at }) } });
+      { env: { DISCORD_SURFACE_TEST_FIFO_TARGET: JSON.stringify({ target, mode, at, elsewhere }) } });
     writer.writeNow();
-    const label = `${target} ${mode} at its ${at}`;
+    const label = `${target} ${mode} at its ${at}${linked ? ' behind a link' : ''}`;
     assert.equal(await writer.result, 'no-reader', `${label}: compact-store was still waiting on the FIFO`);
-    const fifo = fs.readdirSync(dir).find(name => fs.lstatSync(path.join(dir, name)).isFIFO());
-    assert.ok(fifo, `${label}: no FIFO was placed`);
-    const file = path.join(dir, fifo);
+    const name = fs.readdirSync(dir).find(entry => entry.startsWith(prefix));
+    assert.ok(name, `${label}: nothing was placed`);
+    const file = path.join(dir, name);
+    const fifo = path.join(elsewhere ?? dir, name);
+    assert.ok(fs.lstatSync(fifo).isFIFO(), `${label}: the FIFO is gone`);
     assert.equal(result.signal, null, `${label}: ${result.stderr}`);
     assert.equal(result.status, 1, `${label}: ${result.stderr}`);
-    const why = at === 'check' ? refusal(file) : 'EEXIST';
+    const why = at === 'check' ? refusal(fifo) : 'EEXIST';
     assert.equal(result.stderr, `discord-surface: ${file} could not be created (${why}); nothing was replaced\n`, label);
     assert.equal(sha256(db), bytes, `${label}: the store changed`);
-    assert.deepEqual(listing(dir).map(row => row.split(' ').slice(0, 2).join(' ')), ['surface.sqlite file', `${TARGETS[target]} fifo`],
+    assert.deepEqual(listing(dir).map(row => row.split(' ').slice(0, 2).join(' ')), ['surface.sqlite file', `${TARGETS[target]} ${linked ? 'link' : 'fifo'}`],
       `${label}: the refused target was removed, or a lock or copy was left`);
   }));
 });
@@ -189,7 +278,8 @@ test('a directory, a socket or a link to a FIFO at the store path is refused and
     fs.rmSync(`${db}.fifo`, { force: true });
     await make();
     const before = listing(dir);
-    assert.throws(() => new SurfaceState(db), { message: `the store could not be opened: ${db} is ${kind}, not a regular file` }, name);
+    const named = name === 'link to a FIFO' ? `${db}.fifo` : db;
+    assert.throws(() => new SurfaceState(db), { message: `the store could not be opened: ${named} is ${kind}, not a regular file` }, name);
     assert.deepEqual(listing(dir), before, name);
   }
 });

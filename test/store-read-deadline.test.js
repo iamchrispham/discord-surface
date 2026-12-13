@@ -8,7 +8,7 @@ const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { SurfaceState } = require('../src/state');
 const { withinStoreReadDeadline } = require('../src/state/store-read-deadline');
-const { fifoSwapEnvironment, recordPid, startFifoProbe } = require('./helpers/store-fifo-swap.cjs');
+const { fifoSwapEnvironment, recordPid, settleAll, startFifoProbe } = require('./helpers/store-fifo-swap.cjs');
 
 const ROOT = path.join(__dirname, '..');
 // The bound starts just before the open, so only the watchdog thread's start and the kill must fit in the hold.
@@ -153,7 +153,7 @@ function storeFiles(dir) {
 // Runs compaction with and without --swap while swapAt(dbPath) names the open to swap, after every check on its path,
 // and expects the store and copy files a killed run leaves beside its lock.
 async function compactionGivesUp(t, swapAt, left) {
-  await Promise.all([false, true].map(async swap => {
+  await settleAll([false, true].map(async swap => {
     const { dir, dbPath } = store(t);
     const kept = path.join(dir, 'original-store-link');
     fs.linkSync(dbPath, kept);
@@ -191,7 +191,7 @@ test('compact-store gives up on the copy it prunes swapped for a FIFO it cannot 
 // The check runs before the open, and SQLite reads -journal and -wal at the first read, so a FIFO swapped in at the open
 // holds that read, which the deadline also covers.
 test('peer-result gives up on a journal or write-ahead log swapped for a FIFO after its check', async t => {
-  await Promise.all([['-journal', '600'], ['-journal', '400'], ['-wal', '400']].map(async ([suffix, mode]) => {
+  await settleAll([['-journal', '600'], ['-journal', '400'], ['-wal', '400']].map(async ([suffix, mode]) => {
     const { dbPath } = store(t);
     const probe = startFifoProbe(`${dbPath}${suffix}`, HOLD_MS);
     const result = await run({ command: 'peer-result', readTimeoutMs: BOUND_MS,

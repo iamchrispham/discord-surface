@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('node:fs');
+const path = require('node:path');
 const { DatabaseSync, backup } = require('node:sqlite');
 const { StateCorruptError } = require('./errors');
 const { withinStoreReadDeadline } = require('./store-read-deadline');
@@ -9,6 +10,8 @@ const { withinStoreReadDeadline } = require('./store-read-deadline');
 const STORE_FILE_SUFFIXES = Object.freeze(['', '-journal', '-wal']);
 // The first read runs before SurfaceState sets its busy_timeout, so it waits on another writer's lock as long.
 const BUSY_TIMEOUT_MS = 5000;
+// SQLite follows a chain of at most this many links to the store's real name, and fails the open past it.
+const MAX_STORE_LINKS = 201;
 
 function fileKind(stat) {
   if (stat.isFIFO()) return 'a FIFO';
@@ -18,10 +21,23 @@ function fileKind(stat) {
   return 'something else';
 }
 
-// stat follows links, so a store behind a symlink still opens; a path stat cannot read is left to SQLite, which fails on it too.
+// SQLite names -journal and -wal after the file the store path's links lead to, whether or not that file exists yet.
+function storeRealPath(dbPath) {
+  let file = dbPath;
+  for (let links = 0; links < MAX_STORE_LINKS; links += 1) {
+    try {
+      const target = fs.readlinkSync(file);
+      file = path.resolve(fs.realpathSync(path.dirname(file)), target);
+    } catch { return file; }
+  }
+  return file;
+}
+
+// stat follows links, so a -journal or -wal that links to a FIFO is refused too; a path stat cannot read is left to SQLite.
 function refuseNonRegularStoreFiles(dbPath) {
+  const store = storeRealPath(dbPath);
   for (const suffix of STORE_FILE_SUFFIXES) {
-    const file = `${dbPath}${suffix}`;
+    const file = `${store}${suffix}`;
     let stat;
     try { stat = fs.statSync(file); } catch { continue; }
     if (!stat.isFile()) throw new StateCorruptError(`the store could not be opened: ${file} is ${fileKind(stat)}, not a regular file`);
