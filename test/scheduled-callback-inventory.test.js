@@ -357,6 +357,9 @@ const LOGGED_CATCHES = {
     'startup held thread cleanup failed': 'the records remain guarded by the current route and are checked again at the next startup',
     'startup thread enrollment for': 'Discord retains the messages while transport recovery retries fenced discovery',
     'startup thread scan for': 'a failed listing is retried by fenced transport recovery or the next startup scan'
+  },
+  'src/discord/thread-enrollment.ts': {
+    'Return failed for refused thread': 'the stored refusal still owns the copies and schedules the next return'
   }
 };
 
