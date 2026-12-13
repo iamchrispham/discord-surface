@@ -4,7 +4,7 @@ const { OUT_OF_RANGE_ROWS, rowsListingOutOfRange } = require('./out-of-range-row
 
 const STATUS_WINDOW = Object.freeze({ NEWEST_MESSAGES: 50, NEWEST_RECEIPTS: 200, OLDEST_OWED_MESSAGES: 200 });
 
-function createStatusHistoryHandlers({ ACTIVE_STATES, DECISION_RECEIPT_KINDS, StateCorruptError, DecisionError }) {
+function createStatusHistoryHandlers({ ACTIVE_STATES, MESSAGE_STATES, DECISION_RECEIPT_KINDS, StateCorruptError, DecisionError }) {
   // A row its owner refuses to decode, or that holds an integer the driver cannot read, is listed instead of failing status. Any other error still fails it.
   function decoded(unreadable, row, read) {
     try { return [read()]; }
@@ -51,6 +51,7 @@ function createStatusHistoryHandlers({ ACTIVE_STATES, DECISION_RECEIPT_KINDS, St
   }
 
   function statusHistory({ all = false } = {}) {
+    const { deletedDecisionStatus } = require('./decision-failure-notice');
     const unreadable = [];
     const owed = all ? null : owedWork(this, unreadable);
     const { messages, leftOut } = all ? { messages: this.readMessages(this.listMessageIds(), unreadable), leftOut: 0 }
@@ -78,7 +79,10 @@ function createStatusHistoryHandlers({ ACTIVE_STATES, DECISION_RECEIPT_KINDS, St
         ...(unreadable.length ? { unreadable } : {}),
         ...(leftOut ? { leftOut: `${leftOut} owed message${plural} left out, status --all shows them` } : {})
       },
-      messages,
+      messages: messages.map(message => {
+        const answerDelivery = deletedDecisionStatus(this, message, MESSAGE_STATES);
+        return answerDelivery ? { ...message, answerDelivery } : message;
+      }),
       receipts,
       courierDeliveries
     };

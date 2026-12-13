@@ -372,6 +372,7 @@ async function compactStoreCommand(args) {
 }
 
 function status(args) {
+  const { deletedDecisionStatus } = require('./state/decision-failure-notice');
   if (Object.hasOwn(args, 'all') && args.all !== true) throw new Error('--all takes no value');
   const messageId = Object.hasOwn(args, 'message-id') ? required(args, 'message-id') : null;
   if (messageId && args.all) throw new Error('--message-id and --all cannot be used together');
@@ -382,8 +383,9 @@ function status(args) {
       if (!message) throw new BindingError('message is unknown');
       const { state: messageState, replyMessageId } = message;
       const [held] = messageState === MESSAGE_STATES.UNCERTAIN ? state.listUncertainHolds(messageId) : [];
+      const answerDelivery = deletedDecisionStatus(state, message, MESSAGE_STATES);
       return print({ messageId, state: messageState, delivered: messageState === MESSAGE_STATES.REPLIED && Boolean(replyMessageId), replyMessageId,
-        ...(held ? { held } : {}) });
+        ...(held ? { held } : {}), ...(answerDelivery ? { answerDelivery } : {}) });
     }
     const { config, readiness, bindings, held, endedFailureNotices, window, messages, receipts, courierDeliveries } = state.statusHistory({ all: args.all === true });
     print({ config, gateway: gatewayProcessStatus(pathsFor(args)), readiness, bindings, held, endedFailureNotices, window, messages, receipts, courierDeliveries });

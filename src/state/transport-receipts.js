@@ -291,7 +291,7 @@ function createTransportReceiptHandlers({
   // Refused messages whose failure notice is owed: none recorded sent or ended, and tries left. Never their dispatch.
   listOwedFailureNoticeIds({ channelIds = null, messageIds = null, deletedThreadId = null } = {}) {
     return this.db.prepare(`WITH candidates AS (
-      SELECT m.discord_id, m.state, m.created_at, m.rowid, m.provider, m.native_id, m.generation,
+      SELECT m.discord_id, m.state, m.created_at, m.rowid,
         (t.thread_id IS NOT NULL AND (SELECT json_extract(r.detail, '$.source') FROM receipts r
           WHERE r.discord_id=m.discord_id AND r.kind=? ORDER BY r.id DESC LIMIT 1)=?) AS parent
       FROM messages m LEFT JOIN thread_enrollments t ON t.thread_id=m.delivery_channel_id
@@ -302,12 +302,7 @@ function createTransportReceiptHandlers({
         AND (:messages IS NULL OR m.discord_id IN (SELECT value FROM json_each(:messages)))
     ), owed AS (
       SELECT m.discord_id, m.created_at, m.rowid, COALESCE(m.parent, 0) AS parent FROM candidates m WHERE (m.state=? OR
-        (m.parent=1 AND EXISTS (SELECT 1 FROM receipts r WHERE r.discord_id=m.discord_id AND r.kind=?
-          AND json_extract(r.detail, '$.previousState') IN (?, ?, ?))
-          AND NOT COALESCE((SELECT CASE WHEN json_valid(r.detail) THEN json_extract(r.detail, '$.provider')=m.provider
-            AND json_extract(r.detail, '$.nativeId')=m.native_id AND json_type(r.detail, '$.generation')='integer'
-            AND json_extract(r.detail, '$.generation')=m.generation END
-            FROM receipts r WHERE r.discord_id=m.discord_id AND r.kind=? ORDER BY r.id DESC LIMIT 1), 0)))
+        (m.parent=1 AND EXISTS (SELECT 1 FROM receipts r WHERE r.discord_id=m.discord_id AND r.kind=?)))
         AND NOT EXISTS (SELECT 1 FROM receipts WHERE discord_id=m.discord_id AND kind=? AND ${NOTICE_ENDED})
         AND (SELECT COUNT(*) FROM receipts a WHERE discord_id=m.discord_id AND kind=? AND ${PARENT_NOTICE}=COALESCE(m.parent, 0)
           AND ${spentNoticeAttemptsSql('?')}) < ?
@@ -316,8 +311,7 @@ function createTransportReceiptHandlers({
       .all({ threadId: deletedThreadId, channels: channelIds && JSON.stringify(channelIds), messages: messageIds && JSON.stringify(messageIds) },
         INTERACTION_ORIGIN, INTERACTION_SOURCES.DECISION_COMPONENT, THREAD_DEACTIVATION_DETAILS.DELETED,
         MESSAGE_STATES.DISPATCH_FAILED, MESSAGE_STATES.REPLY_FAILED, MESSAGE_STATES.DISPATCH_FAILED,
-        THREAD_RECEIPT_KINDS.DELETED_OUTCOME, MESSAGE_STATES.ACCEPTED, MESSAGE_STATES.DISPATCHING,
-        MESSAGE_STATES.UNCERTAIN, NATIVE_ACK_RECEIPT, DISPATCH_FAILED_NOTICE_RECEIPTS.OUTCOME,
+        THREAD_RECEIPT_KINDS.DELETED_OUTCOME, DISPATCH_FAILED_NOTICE_RECEIPTS.OUTCOME,
         DISPATCH_FAILED_NOTICE_RECEIPTS.ATTEMPT, DISPATCH_FAILED_NOTICE_RECEIPTS.OUTCOME, FAILED_NOTICE_TRIES)
       .map(row => row.discord_id);
   },

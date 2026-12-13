@@ -1,4 +1,4 @@
-const { deletedBeforeDecisionHandOff } = require('./decision-failure-notice');
+const { HAND_OFF, retiredAnswerHandOff, recordLateHandOff, deletedAnswerReceived } = require('./decision-failure-notice');
 
 function createMessageDispatchHandlers({
   BindingError, StaleGenerationError, AuthorizationError, MESSAGE_STATES, READINESS,
@@ -11,12 +11,13 @@ function createMessageDispatchHandlers({
   function settleAnswerHandOff(state, message, reached, options) {
     if (!message?.decisionResult && !options?.requireClickEvidence) return;
     if (HANDED_OVER.includes(reached) || (options?.deletedThread && reached === MESSAGE_STATES.AGENT_HANDLED_WITHOUT_POST)) {
-      recordAnswerHandOff(state, message.id, true, options);
+      recordAnswerHandOff(state, message.id, HAND_OFF.SUBMITTED, options);
     }
     else if (reached === MESSAGE_STATES.DISPATCH_FAILED || reached === MESSAGE_STATES.REJECTED) {
-      recordAnswerHandOff(state, message.id, false, options);
+      recordAnswerHandOff(state, message.id, HAND_OFF.REJECTED, options);
     } else if (reached === MESSAGE_STATES.REPLY_FAILED) {
-      recordAnswerHandOff(state, message.id, !deletedBeforeDecisionHandOff(state, message, MESSAGE_STATES), options);
+      const retired = retiredAnswerHandOff(state, message, MESSAGE_STATES);
+      recordAnswerHandOff(state, message.id, retired ?? HAND_OFF.SUBMITTED, retired ? { ...options, deletedThread: true } : options);
     }
   }
 
@@ -154,7 +155,9 @@ function createMessageDispatchHandlers({
         return this.getMessage(messageId);
       }
       if (message.state !== MESSAGE_STATES.DISPATCHING) {
-        settleAnswerHandOff(this, message, message.state, { reportUnreadable: false });
+        if (!this.settleDeletedDecisionEvidenceInTransaction(message, HAND_OFF.SUBMITTED, 'native-accept')) {
+          settleAnswerHandOff(this, message, message.state, { reportUnreadable: false });
+        }
         return message;
       }
       this.db.prepare('UPDATE messages SET state=?, observer_cursor=?, observer_marker=?, error=NULL, updated_at=? WHERE discord_id=? AND state=?')
@@ -201,6 +204,13 @@ function createMessageDispatchHandlers({
 
   markDispatchFailed(messageId, error) {
     return this.transition(messageId, MESSAGE_STATES.DISPATCHING, MESSAGE_STATES.DISPATCH_FAILED, 'dispatch-failed', error);
+  },
+
+  settleDeletedDecisionEvidenceInTransaction(message, outcome, source) {
+    const result = recordLateHandOff(this, message, MESSAGE_STATES, outcome, source);
+    if (!result) return null;
+    recordAnswerHandOff(this, message.id, result.outcome, { deletedThread: true, reportUnreadable: false });
+    return { ...result, detail: result.outcome === HAND_OFF.SUBMITTED ? deletedAnswerReceived(result.threadId) : undefined };
   },
 
   settleAnswerHandOffInTransaction(message, reached, click) {
@@ -257,7 +267,10 @@ function createMessageDispatchHandlers({
       const message = this.getMessage(messageId);
       if (!message) throw new BindingError('message is unknown');
       if (message.state !== expected) {
-        settleAnswerHandOff(this, message, message.state, { reportUnreadable: false });
+        const refused = expected === MESSAGE_STATES.DISPATCHING && [MESSAGE_STATES.ACCEPTED, MESSAGE_STATES.DISPATCH_FAILED].includes(next);
+        if (!refused || !this.settleDeletedDecisionEvidenceInTransaction(message, HAND_OFF.REJECTED, kind)) {
+          settleAnswerHandOff(this, message, message.state, { reportUnreadable: false });
+        }
         return message;
       }
       let transitionNext = next;

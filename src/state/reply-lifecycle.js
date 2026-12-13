@@ -1,4 +1,5 @@
 const { THREAD_RECEIPT_KINDS } = require('./thread-enrollment');
+const { HAND_OFF } = require('./decision-failure-notice');
 // Loaded at call time: the acknowledgment constants module requires the state module.
 const acknowledgmentConstants = () => require('../../dist/acknowledgment/constants');
 
@@ -33,6 +34,11 @@ function createReplyLifecycleHandlers({ assertProvider, assertText, assertUuid, 
         if (message.provider !== provider || !check.binding || message.nativeId !== nativeId || message.generation !== generation ||
           check.binding.nativeId !== nativeId || check.binding.generation !== generation || check.binding.provider !== message.provider || check.binding.provider !== provider) {
           throw new StaleGenerationError('native reply is stale');
+        }
+        const deletedThreadId = this.deletedDecisionEvidenceTarget(message);
+        if (deletedThreadId) {
+          const result = this.settleDeletedDecisionEvidenceInTransaction(message, HAND_OFF.SUBMITTED, 'native-reply');
+          return { duplicate: !result.changed, message, deletedThreadId, detail: result.detail };
         }
         if (!check.current) throw new AuthorizationError('native reply authorization is no longer valid');
         const ensureNativeReplyAcknowledgment = () => {

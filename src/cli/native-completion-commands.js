@@ -22,7 +22,7 @@ function createNativeCompletionCommands({ required, openState, pathsFor, print, 
       const fd = openRegularFile(textFile, 'text file');
       let text;
       try { text = fs.readFileSync(fd, 'utf8'); } finally { fs.closeSync(fd); }
-      const fileManifest = Object.hasOwn(args, 'attachment-file')
+      const fileManifest = Object.hasOwn(args, 'attachment-file') && !state.deletedDecisionEvidenceTarget?.(state.getMessage(messageId))
         ? state.prepareNativeReplyFile({ provider, messageId, nativeId, generation, stateDir: pathsFor(args).stateDir,
           sourcePath: path.resolve(required(args, 'attachment-file')), caption: text })
         : null;
@@ -39,6 +39,7 @@ function createNativeCompletionCommands({ required, openState, pathsFor, print, 
         recorded: !result.duplicate,
         duplicate: Boolean(result.duplicate),
         state: result.message.state,
+        ...(result.deletedThreadId ? { deletedThreadId: result.deletedThreadId, detail: result.detail } : {}),
         ...(fileManifest ? { filePreparationId: fileManifest.preparationId } : {})
       });
     } finally { state.close(); }

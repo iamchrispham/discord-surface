@@ -1111,11 +1111,10 @@ expires. The first wait is one second, and later waits use the existing backoff.
 Gateway drops the timer. The next startup recovers the message with its stored refusal count.
 
 When a decision answer loses its delivery thread to a confirmed deletion, the Gateway can report
-the unconfirmed handoff in the original bound parent. The notice gives no answer, question, error
-detail, or link to the deleted thread. A changed binding prevents the parent post. The parent
-has its own five tries, even if the thread used all of its tries. A delete event or recovery pass
-can send every due parent notice. Unreadable rows are logged and skipped, so they cannot block
-other notices.
+whether the session received the answer in the original bound parent. A changed binding prevents
+the parent post. The parent has its own five tries, even if the thread used all of its tries. A
+delete event or recovery pass can send every due parent notice. Unreadable rows are logged and
+skipped, so they cannot block other notices.
 
 At startup, when the Discord transport is ready again, and on a binding wake, the Gateway
 checks submitted Claude messages that still have no native acknowledgment. Before offering a
@@ -1858,16 +1857,25 @@ reconciliation or by the pass that delivers held messages, and that hand-off set
 The click records delivery when the session acknowledges or replies, when restart recovery finds
 proof the session took the answer, or when an operator runs `recover --resolution submitted`.
 An interrupted reply post can still be `reply_unknown` even though the session took the answer.
-If the answer reaches its refusal limit, is marked not executed, or loses its thread before delivery
-can be confirmed, the recorded answer stays on file and the click stops waiting for hand-off.
+If the answer reaches its refusal limit, is marked not executed, or loses its thread, the
+recorded answer stays on file and the click stops waiting for hand-off.
 Deletion settles a held click as soon as the Gateway records the deletion, even if the answer
 already reached the session or the click has yet to record an answer. If the button edit has no
 recorded outcome, the click records it as unknown because the edit may already have started.
 An answer still waiting for canonical settlement can be recorded as failed on recovery. That
 pass can send the parent notice and skips the deleted thread's button edit.
-If a thread is deleted while its answer is being delivered or delivery is uncertain, the click ends
-without confirmed delivery. The session may still have taken the answer. The parent-channel notice
-says delivery could not be confirmed. See [issue #696](https://github.com/iamchrispham/discord-surface/issues/696).
+For an answer awaiting delivery or a reply when the thread is deleted, `reply_failed` records the
+loss of the Discord reply destination. The parent notice and `status --message-id <click-id>` report
+the separate `answerDelivery` outcome. Each names the deleted thread and says one of the following.
+
+- Delivered. “The session received your recorded answer.”
+- Not delivered. “The session did not receive your recorded answer.”
+- Unknown. “Your recorded answer may or may not have reached the session. Check the session before answering again.”
+
+A native accept, acknowledgment, or reply can confirm delivery to the original session. A late
+acknowledgment or reply must match the original session and binding generation. It reports that
+the answer was recorded as received. The reply text never goes to Discord after the deletion.
+The click and status reflect later evidence even if the parent notice has already been sent.
 When deletion ends an answer that cannot be read, the Gateway uses its message ID to find the
 click and records the outcome using the same delivery evidence. If the click's own record cannot
 be read, the log names the click whose hand-off could not be recorded. If the click can be read
