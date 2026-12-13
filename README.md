@@ -13,7 +13,7 @@ session or change native approval settings.
 | Use | How |
 | --- | --- |
 | Talk to an existing session | Bind a channel to that session and use its native delivery integration. |
-| Keep ticket discussions separate | Open one public thread per ticket, or enroll an existing one, under a bound parent channel. |
+| Keep ticket discussions separate | Open or enroll a public thread under a bound channel. Messages waiting for an unready thread stay in that thread's queue. |
 | Publish a milestone or file | Post from the bound session with a stable dedupe key. |
 | Ask for a decision | Ask a question with buttons and retain its answer. |
 | Exchange work between sessions | Send signed requests and correlated results through the CLI or peer MCP tools. |

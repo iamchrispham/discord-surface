@@ -72,6 +72,19 @@ function createRecoveryHandoff({ logger, active = () => true, initialDelayMs = H
     settleIdle();
   }
 
+  function cancel(key) {
+    const queued = pending.get(key);
+    if (queued) clearTimeout(queued.timer);
+    pending.delete(key);
+    backoff.delete(key);
+    const episode = failing.get(key);
+    if (episode) {
+      failing.delete(key);
+      ended(key, episode, 'another recovery owns the work');
+    }
+    settleIdle();
+  }
+
   // Logs a key's first failure, its first change of text in an interval, and one line an interval while it lasts.
   function noteFailure(key, error, counted = true) {
     const message = failureText(error);
@@ -185,7 +198,7 @@ function createRecoveryHandoff({ logger, active = () => true, initialDelayMs = H
   }
 
   const isRetrying = key => pending.has(key) || failing.has(key);
-  return { attempt, clear, idle, isPending: key => pending.has(key), isRetrying, keys: () => [...backoff.keys()], retry };
+  return { attempt, cancel, clear, idle, isPending: key => pending.has(key), isRetrying, keys: () => [...backoff.keys()], retry };
 }
 
 module.exports = { HANDOFF_FAILURE_LOG_INTERVAL_MS, HANDOFF_INITIAL_DELAY_MS, HANDOFF_MAX_DELAY_MS, HANDOFF_NOT_RUN,

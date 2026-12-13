@@ -1,0 +1,79 @@
+'use strict';
+
+const { MESSAGE_STATES, READINESS } = require('../state');
+const { OWNER_BLOCKING_STATES, deliveryRouteId, hasCurrentNativeAcknowledgment, isDiscordId, nativeOwnerKey,
+  unreadyThreadHold } = require('./owner-hold');
+
+const HOLD_REASON = Object.freeze({
+  UNCERTAIN: 'uncertain_delivery',
+  NOT_SUBMITTED: 'not_submitted',
+  SENT: 'sent_not_acknowledged',
+  REPLYING: 'replying',
+  THREAD: 'thread_not_ready'
+});
+
+function holdDetails(state, message, notSubmitted) {
+  const { id, state: phase, updatedAt } = message;
+  if (phase === MESSAGE_STATES.UNCERTAIN) {
+    return { reason: HOLD_REASON.UNCERTAIN, since: updatedAt,
+      endsWith: `recover --message-id ${id} --resolution <submitted|not_submitted>` };
+  }
+  const routeId = deliveryRouteId(message);
+  if (phase === MESSAGE_STATES.DISPATCHING || phase === MESSAGE_STATES.SUBMITTED) {
+    return { reason: HOLD_REASON.SENT, since: updatedAt, endsWith: 'automatic' };
+  }
+  if (phase === MESSAGE_STATES.REPLYING) return { reason: HOLD_REASON.REPLYING, since: updatedAt, endsWith: 'automatic' };
+  if (notSubmitted) return { reason: HOLD_REASON.NOT_SUBMITTED, since: notSubmitted.heldSince,
+    endsWith: `recover --intake-channel-id ${routeId}` };
+  const courier = state.getCourierAttempt(id);
+  if (courier) return { reason: HOLD_REASON.NOT_SUBMITTED, since: courier.attempt.createdAt,
+    endsWith: `recover --courier-message-id ${id} --courier-attempt-id ${courier.attempt.attemptId}` };
+  const thread = unreadyThreadHold(state, message);
+  if (!thread) return null;
+  return { reason: HOLD_REASON.THREAD, threadState: thread.state, since: message.createdAt,
+    endsWith: thread.state === READINESS.GAP || thread.state === READINESS.UNAVAILABLE
+      ? `recover --intake-channel-id ${routeId}` : 'automatic' };
+}
+
+// Status already loads the unresolved rows. Do not read completed history to count the queue behind a hold.
+function listHeldSessions(state, messages, notSubmitted, decoded, compareDiscordIds) {
+  const heldByMessage = new Map(notSubmitted.map(hold => [hold.messageId, hold]));
+  const sessions = new Map();
+  for (const message of messages) {
+    if (!OWNER_BLOCKING_STATES.includes(message.state)) continue;
+    const [row] = decoded(message.id, () => {
+      if (message.state === MESSAGE_STATES.SUBMITTED && hasCurrentNativeAcknowledgment(state, message)) return null;
+      return { message, hold: holdDetails(state, message, heldByMessage.get(message.id)) };
+    });
+    if (!row) continue;
+    const key = nativeOwnerKey(message);
+    const rows = sessions.get(key) || [];
+    rows.push(row);
+    sessions.set(key, rows);
+  }
+  const result = [];
+  for (const rows of sessions.values()) {
+    const precedes = (a, b) => isDiscordId(a.id) && isDiscordId(b.id)
+      ? compareDiscordIds(a.id, b.id) : a.createdAt.localeCompare(b.createdAt);
+    rows.sort((a, b) => precedes(a.message, b.message));
+    let sessionHold;
+    const threadHolds = new Map();
+    for (const { message, hold } of rows) {
+      const deliveryChannelId = deliveryRouteId(message);
+      const threadHold = threadHolds.get(deliveryChannelId);
+      const predecessor = sessionHold || threadHold;
+      if (predecessor && message.state === MESSAGE_STATES.ACCEPTED) predecessor.waiting++;
+      if (!hold || (hold.reason === HOLD_REASON.THREAD && threadHold)) continue;
+      const entry = {
+        provider: message.provider, nativeId: message.nativeId, generation: message.generation,
+        messageId: message.id, channelId: message.channelId, deliveryChannelId, ...hold, waiting: 0
+      };
+      result.push(entry);
+      if (hold.reason === HOLD_REASON.THREAD) threadHolds.set(deliveryChannelId, entry);
+      else sessionHold ??= entry;
+    }
+  }
+  return result;
+}
+
+module.exports = { listHeldSessions };
