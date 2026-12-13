@@ -53,7 +53,7 @@ function createRuntimeLifecycle({ openState, pathsFor, SurfaceState, resolveCour
                 await gateway.reconcilePending(undefined, { ...deliveryOptions, allowPaused: true, readyOnly: true });
               }
               if (!stopping() && transportReady()) {
-                scan(gateway, { ordinary: true, handedOver });
+                scan(gateway, { handedOver });
                 await reoffer.wait();
                 continue;
               }

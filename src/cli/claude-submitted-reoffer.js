@@ -83,7 +83,7 @@ function submittedCandidate(state, messageId) {
       state.hasNativeAcknowledgment(message)) return null;
   const route = state.currentMessageBinding(message);
   if (!route.current) return null;
-  return { message, route, original: verifiedInstanceId(state.submittedListenerInstanceId(message)) };
+  return { message, route };
 }
 
 function createClaudeSubmittedReoffer({
@@ -136,7 +136,7 @@ function createClaudeSubmittedReoffer({
     let firstError;
     const defer = time => { due = Math.min(due, time); };
     const block = error => { blocked = true; firstError ??= error; };
-    const { gateway, ordinary, handedOver, isTransportReady = () => true } = context;
+    const { gateway, handedOver, isTransportReady = () => true } = context;
     const state = gateway?.state;
     const stopRequested = () => stopping(context);
 
@@ -145,16 +145,16 @@ function createClaudeSubmittedReoffer({
       if (!evidence) return;
       const candidate = submittedCandidate(state, messageId);
       if (!candidate || stopRequested()) return;
-      const { message, route, original } = candidate;
+      const { message, route } = candidate;
+      const original = verifiedInstanceId(state.submittedListenerInstanceId(message));
       const sameWake = verifiedInstanceId(handedOver.get(messageId));
-      const automatic = Boolean(original || sameWake);
-      if ((!automatic && !ordinary) || listenerInstanceId === original || listenerInstanceId === sameWake) return;
+      if (listenerInstanceId === original || listenerInstanceId === sameWake) return;
       if (evidence.due > now()) {
-        if (automatic) defer(evidence.due);
+        defer(evidence.due);
         return;
       }
       if (!sameBinding(route.binding, binding) || !route.ready || !isTransportReady()) {
-        if (automatic) block();
+        block();
         return;
       }
 
@@ -184,7 +184,7 @@ function createClaudeSubmittedReoffer({
       });
       saveOutcome();
       saveOutcome = undefined;
-      if (outcome === OUTCOMES.NO_WRITE && automatic) {
+      if (outcome === OUTCOMES.NO_WRITE) {
         defer(finishedAtMs + retryDelay(nextStep(evidence.noWrites)));
       }
     }
@@ -200,7 +200,7 @@ function createClaudeSubmittedReoffer({
       for (const row of state.recoveryCandidates()) {
         if (row.state !== MESSAGE_STATES.SUBMITTED || row.provider !== PROVIDERS.CLAUDE) continue;
         const current = submittedCandidate(state, row.id);
-        if (!current || (!ordinary && !current.original && !handedOver.has(row.id))) continue;
+        if (!current) continue;
         const channel = current.route.binding.channelId;
         if (!byChannel.has(channel)) byChannel.set(channel, []);
         byChannel.get(channel).push(row.id);
@@ -253,7 +253,7 @@ function createClaudeSubmittedReoffer({
     if (stopping(context)) return;
     const handedOver = pending?.handedOver ?? new Map();
     for (const [id, listener] of context.handedOver ?? []) handedOver.set(id, listener);
-    pending = { ...context, ordinary: Boolean(pending?.ordinary || context.ordinary), handedOver };
+    pending = { ...context, handedOver };
     running ??= Promise.resolve().then(drain);
     return running;
   }
