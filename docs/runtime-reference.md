@@ -433,6 +433,17 @@ PID file exists, `stale` means the recorded process is gone, and `unknown` means
 owner identity cannot be verified. A `running` process reports `connection: unverified-live`. It
 does not claim a Discord connection.
 
+If a Discord disconnect interrupts startup intake recovery and causes it to fail, `run` prints
+`Discord disconnected during startup intake recovery` on stderr and exits with a nonzero code.
+A supervisor configured to restart on failure starts it again. Without one, start the Gateway
+again manually. The failed recovery sends no owed notices, replies, or reactions. A later start
+resumes that work from the same store and sends each owed item once. A start can return while
+Discord is still disconnected. A saved reply and an acknowledgment reaction can be sent before
+the connection is ready. A failure notice is sent once the connection is ready.
+When Discord closes the connection during login with a specific reason such as
+`Used disallowed intents`, startup reports that reason so you know what to fix.
+A stopped Gateway object refuses a second call to `start()`. Create a fresh object to start again.
+
 `status` prints the current state in full: `config`, `gateway`, `readiness`, `bindings` and
 `held`. Message and receipt history is a window, so the output does not grow with the store.
 `messages` holds every message in an unresolved state (`accepted`, `dispatching`, `uncertain`,
@@ -1853,14 +1864,17 @@ missing, is not a regular file, cannot be read or loaded, or lacks its `resolveS
 anything. The one-line error names the path, the reason, the default install path and
 `--canonical-cli`. If the module file changes while the question is being prepared, the command
 refuses with `Question module at "<path>" changed while the question was being prepared. Run the
-command again.` Nothing is registered or posted, and running the command again completes.
+command again.` Nothing is registered or posted. Retry once the module is stable.
 
 `decision-present` needs a store at this release's schema and never creates or migrates one, so a
 Gateway of an older release that is still running never has its store migrated under it. A missing
 or empty store is refused with `state database is missing` and a pointer to `configure`. A store at
 another schema version, older or newer, is refused with `unsupported state schema`. Run
 `decision-present` from the release that runs the store's Gateway, or, for an older store, start
-this release's Gateway once so it migrates the store. Nothing is written in either case.
+this release's Gateway once so it migrates the store. These refusals create no files and leave
+the store file and its rows unchanged. Before opening an existing, nonempty store,
+`decision-present` attempts to set the state folder's permissions to `0700`, even when it then
+refuses the schema. A missing or empty store is refused before that step.
 
 To present the buttons inside a thread instead of the bound channel, add `"threadId"` with the
 thread's channel ID. Keep `channelId` as the bound channel. The thread must be enrolled under
