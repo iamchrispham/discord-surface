@@ -1028,7 +1028,9 @@ test('the runtime reference describes startup discovery, exclusions, retry and t
   assert.match(section, /HTTP 403, Discord codes 50001 and 50013, or a failed thread qualification.*unavailable.*`status`/);
   assert.match(section, /Messages that arrive while the thread is unavailable are held.*recover --intake-channel-id <thread-id>.*issues\/693/);
   assert.match(section, /100 outstanding threads.*discovery scan for that parent/);
-  assert.match(section, /issues\/688.*issues\/691/);
+  assert.match(section, /saves one restart record per held thread before attempting enrollment/);
+  assert.match(section, /next successful active-thread scan uses the record to read forward from the first eligible held message/);
+  assert.match(section, /issues\/691/);
   assert.match(section, /A refused transition can also advance the previous binding's history cursor over messages already accounted for in the store/);
   assert.match(section, /waits out one Discord rate limit if the retry time fits within the remaining deadline/);
   assert.match(section, /An unbind on its own leaves the held messages without a destination/);
