@@ -1153,14 +1153,19 @@ with one of these values:
 - `not_submitted` returns the message to the queue when evidence confirms it never arrived. The
   Gateway retries it in message ID order, even when a later uncertain message is holding its own
   successors. Messages delivered during a release have already gone ahead of the retry.
-  If the wake is lost while a later uncertain message holds the session, the running Gateway
-  starts the earlier resend on its next hold check, at most 60 seconds later.
+  If the wake is lost while later messages wait behind a hold, the running Gateway starts the
+  earlier resend on its next hold check, at most 60 seconds later. With the wake lost and nothing
+  else queued, the resend waits for the next reconciliation as before.
+  See [issue #730](https://github.com/iamchrispham/discord-surface/issues/730).
 - `hold_released` allows later messages through in order while the original delivery stays uncertain.
   It does not resend the original. If the original never arrived, the session works on later
   messages without it. Only the operator can release the hold. A repeated release keeps its first
   timestamp. The original message still accepts a late acknowledgment or reply, and the first part
   of a late reply references the source in Discord. If the source message was deleted, the reply
   still posts in the original route if the route is available.
+
+A refused release makes no writes of its own. SQLite rolls back a journal left by an interrupted
+write when it opens the store, as it does for every command that opens the store for writing.
 
 The command saves the resolution before requesting a wake. The running Gateway must advertise
 `message-settlement-wake-v1` for the two settlement resolutions or `message-hold-release-wake-v1`
@@ -1177,6 +1182,11 @@ after another process makes the change. A tick that finds the retired binding re
 and schedules no further check. If the binding read fails, the Gateway keeps the timer and retries
 at intervals of one to 60 seconds until a binding read succeeds or the Gateway stops. Those ticks
 read only the binding.
+
+In a simulated session held by an uncertain delivery, each periodic check executed 32 SQL statements,
+up from 8 on `52b449c8`. Both runs recorded zero store writes, Discord calls, and native dispatches
+during the measured checks. The [verification for #727](https://github.com/iamchrispham/discord-surface/pull/727#verification)
+includes the measurement command.
 
 `status` lists the visible blockers for each session under `heldSessions`, including the
 first blocker on each unready thread. Each entry gives the message and route, reason, waiting

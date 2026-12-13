@@ -11,6 +11,7 @@ const { writePid } = require('../src/cli/runtime-custody');
 const { HANDOFF_MAX_DELAY_MS } = require('../src/discord/recovery-handoff');
 const { recordNativeAcknowledgment } = require('../src/acknowledgment');
 const { MESSAGE_STATES, READINESS, SurfaceState } = require('../src/state');
+const { COURIER_RECEIPT_KINDS } = require('../dist/state/courier-route/constants');
 const { fixture, SUCCESSOR } = require('./issue-thread-fixture');
 
 const options = { timeout: 8000 };
@@ -162,6 +163,30 @@ for (const crossRoute of [false, true]) {
     assert.deepEqual(submittedIds(f), ['101', '102', '101']);
   });
 }
+
+test('periodic hold checks require approval to resend an earlier accepted message', options, async t => {
+  for (const crossRoute of [false, true]) {
+    await t.test(crossRoute ? 'two routes' : 'one route', options, async route => {
+      const { f } = await heldResend(route, { crossRoute });
+      const receiptKind = COURIER_RECEIPT_KINDS.RECONCILED_NOT_SUBMITTED;
+      const other = new SurfaceState(f.state.dbPath);
+      try {
+        const update = other.db.prepare('UPDATE receipts SET kind=? WHERE discord_id=? AND kind=?');
+        assert.equal(update.run('fixture-unapproved', '101', receiptKind).changes, 1);
+      } finally { other.close(); }
+
+      for (let check = 0; check < 10; check++) {
+        route.mock.timers.tick(HANDOFF_MAX_DELAY_MS);
+        await drain();
+      }
+
+      assert.deepEqual(submittedIds(f), ['101', '102']);
+      assert.equal(f.state.getMessage('101').state, MESSAGE_STATES.ACCEPTED);
+      assert.equal(f.state.getMessage('102').state, MESSAGE_STATES.UNCERTAIN);
+      assert.equal(f.state.getMessage('103').state, MESSAGE_STATES.ACCEPTED);
+    });
+  }
+});
 
 test('an earlier resend stays on the existing hold check after a store read fails', options, async t => {
   const { f } = await heldResend(t);
