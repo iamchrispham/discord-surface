@@ -1,6 +1,7 @@
 import { ORDINARY_RECEIPT_KINDS } from '../../ordinary/constants';
 import { ADOPTION_REFUSAL_DETAILS, PERSISTENCE_REFUSAL_DETAILS } from '../../discord/history-access';
 import { DISCOVERED_THREAD_HISTORY_PENDING, THREAD_STATES, THREAD_DEACTIVATION_DETAILS, THREAD_RECEIPT_KINDS } from './contracts';
+import { clearHeldThread, clearHeldThreadsForParent } from './held-messages';
 import type { ThreadState, ThreadBinding, ThreadEnrollment, SqlRow, ThreadEnrollmentState, ThreadEnrollmentDependencies, ThreadEnrollmentHandlers } from './contracts';
 
 function enrollmentBoundaryMatches(existing: ThreadEnrollment | null, expected: ThreadEnrollment | null | undefined): boolean {
@@ -130,7 +131,10 @@ export function createThreadEnrollmentHandlers({
           }
           // An active concurrent winner already committed its own qualified snapshot;
           // preserve it rather than overwriting adoption metadata.
-          if (existing.active) return existing;
+          if (existing.active) {
+            clearHeldThread(state, threadId);
+            return existing;
+          }
         }
         // Fresh activation or reactivation from inactive both require an explicit
         // decimal adoption cutoff. Already-active reuse above does no new read.
@@ -156,6 +160,7 @@ export function createThreadEnrollmentHandlers({
           threadId, parentChannelId, guildId, state: states.PENDING,
           adoptionCutoff: qualifiedCutoff
         });
+        clearHeldThread(state, threadId);
         return handlers.getThreadEnrollment(state, threadId);
       });
     },
@@ -205,6 +210,7 @@ export function createThreadEnrollmentHandlers({
       const checkedParentChannelId = assertText(parentChannelId, 'parentChannelId', 128);
       const binding = state.getBinding(checkedParentChannelId);
       if (!binding || !bindingMatchesExpected(binding, expectedBinding || null)) return 0;
+      clearHeldThreadsForParent(state, checkedParentChannelId);
       const rows = state.db.prepare('SELECT thread_id FROM thread_enrollments WHERE parent_channel_id=? AND active=1 ORDER BY thread_id')
         .all(checkedParentChannelId);
       if (!rows.length) return 0;
@@ -228,6 +234,7 @@ export function createThreadEnrollmentHandlers({
 
     // The caller holds the transaction, so the owed messages settle in the same commit as the retirement.
     retireDeletedThread(state, threadId) {
+      clearHeldThread(state, threadId);
       const existing = handlers.getThreadEnrollment(state, threadId);
       if (!existing?.active) return null;
       const detail = THREAD_DEACTIVATION_DETAILS.DELETED;
