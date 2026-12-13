@@ -85,5 +85,10 @@ function deletedDecisionStatus(state, message, states) {
   return { threadId, outcome, detail: `Discord thread ${threadId} was deleted. ${sentence}` };
 }
 
+function assertDecisionAnswerRecoverable(state, message, states, BindingError) {
+  const status = deletedDecisionStatus(state, message, states);
+  if (status) throw new BindingError(status.detail);
+}
+
 module.exports = { HAND_OFF, retiredAnswerHandOff, deletedDecisionThread, parentForDeletedDecision, deletedEvidenceTarget,
-  recordLateHandOff, deletedAnswerReceived, deletedDecisionStatus };
+  recordLateHandOff, deletedAnswerReceived, deletedDecisionStatus, assertDecisionAnswerRecoverable };

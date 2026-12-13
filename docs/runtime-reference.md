@@ -1263,7 +1263,13 @@ A refusal ends the message `dispatch_failed` and gets its own reply, `This messa
 delivered: <error>. It will not be tried again. Send it again to retry.`, even after a reply that
 announced a retry. The session's later messages are then delivered, in a running Gateway and in a
 recovery pass. The failure reply, uncertain delivery notice, and deleted-thread parent notice each
-get up to five tries with the same text and nonce. These stored notices wait until the Gateway
+get up to five tries with the same nonce. The failure reply and uncertain delivery notice also
+reuse their text. A deleted-thread parent notice uses the delivery evidence available when it
+posts, so a retry after a failed post can use newer wording. Once the Gateway saves a successful
+parent post, it neither edits nor repeats the notice. If Discord accepted the post and the Gateway
+stopped before saving that outcome, a retry after Discord's nonce window can post the notice again.
+[#723](https://github.com/iamchrispham/discord-surface/issues/723) tracks this case.
+These stored notices wait until the Gateway
 has started and the shard is connected. If startup fails, pending notices wait for the next start
 ([#692](https://github.com/iamchrispham/discord-surface/issues/692)).
 The first try is immediate once the Gateway is ready. The next tries wait
@@ -1915,9 +1921,12 @@ the separate `answerDelivery` outcome. Each names the deleted thread and says on
 - Not delivered. “The session did not receive your recorded answer.”
 - Unknown. “Your recorded answer may or may not have reached the session. Check the session before answering again.”
 
-A native accept, acknowledgment, or reply can confirm delivery to the original session. A late
-acknowledgment or reply must match the original session and binding generation. It reports that
-the answer was recorded as received. The reply text never goes to Discord after the deletion.
+A native accept, acknowledgment, or reply can confirm delivery. Evidence is tied to the original
+session and binding generation across process restarts, so an acknowledgment from that session
+records delivery even if the session never received that message ID. A late acknowledgment or
+reply reports that the answer was recorded as received. The reply text never goes to Discord after
+the deletion. Message recovery commands with `--resolution` refuse a deleted-thread answer and
+report its recorded delivery outcome.
 The click and status reflect later evidence even if the parent notice has already been sent.
 When deletion ends an answer that cannot be read, the Gateway uses its message ID to find the
 click and records the outcome using the same delivery evidence. If the click's own record cannot

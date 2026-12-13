@@ -1,4 +1,5 @@
 const { readIntakeRecoveryExpectation } = require('./intake-recovery-expectation');
+const { MESSAGE_RECOVERY_RESOLUTIONS } = require('../state/message-recovery-resolutions');
 
 function createRecoveryCommands({ required, openState, print, gatewayProcessStatus, requestGatewayRecovery, GATEWAY_CAPABILITIES }) {
   // An expiry caught at read time or inside the write transaction gives scripts the same line and exit code.
@@ -130,7 +131,8 @@ function createRecoveryCommands({ required, openState, print, gatewayProcessStat
           });
         } else print(recovered && { ...recovered, gatewayWake: requestGatewayRecovery(paths) });
       } else if (mode === 'reply') {
-        print(state.reconcileReplyDelivery(required(args, 'message-id'), args.resolution === 'reply_sent' ? 'sent' : 'not_sent', {
+        const resolution = args.resolution === MESSAGE_RECOVERY_RESOLUTIONS.REPLY_SENT ? 'sent' : 'not_sent';
+        print(state.reconcileReplyDelivery(required(args, 'message-id'), resolution, {
           partIndex: args['part-index'] === undefined ? null : Number(args['part-index']),
           replyMessageId: args['reply-message-id']
         }));

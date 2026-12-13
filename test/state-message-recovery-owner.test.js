@@ -33,7 +33,9 @@ const DEPENDENCIES = [
   'parseJson',
   'withMessageId',
   'now',
-  'BindingError'
+  'BindingError',
+  'assertDecisionAnswerRecoverable',
+  'MESSAGE_RECOVERY_RESOLUTIONS'
 ];
 
 function parseFile(filePath) {

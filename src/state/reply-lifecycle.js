@@ -1,5 +1,5 @@
 const { THREAD_RECEIPT_KINDS } = require('./thread-enrollment');
-const { HAND_OFF } = require('./decision-failure-notice');
+const { HAND_OFF, assertDecisionAnswerRecoverable } = require('./decision-failure-notice');
 // Loaded at call time: the acknowledgment constants module requires the state module.
 const acknowledgmentConstants = () => require('../../dist/acknowledgment/constants');
 
@@ -246,6 +246,7 @@ function createReplyLifecycleHandlers({ assertProvider, assertText, assertUuid, 
     let fileSent = false;
     const result = this.transaction(() => {
       const message = this.getMessage(messageId);
+      assertDecisionAnswerRecoverable(this, message, MESSAGE_STATES, BindingError);
       if (!message || ![MESSAGE_STATES.REPLY_FAILED, MESSAGE_STATES.REPLY_UNKNOWN].includes(message.state)) {
         throw new BindingError('message does not need reply delivery reconciliation');
       }

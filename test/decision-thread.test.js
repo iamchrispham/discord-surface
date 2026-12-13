@@ -16,8 +16,10 @@ const { DiscordGateway } = require('../src/discord');
 const { encodeDecisionCustomId } = require('../src/discord-interaction');
 const { RECOVERY_NETWORK_MARKER_PREFIX } = require('../src/discord/recovery-fetch');
 const { DECISION_RECEIPT_KINDS } = require('../src/state/decision');
+const { MESSAGE_RECOVERY_RESOLUTIONS } = require('../src/state/message-recovery-resolutions');
 const { INTERACTION_ORIGIN, MESSAGE_STATES, NATIVE_ACK_RECEIPT, READINESS, SurfaceState, discordNonce } = require('../src/state');
 const { recordTicketThreadArchived, recordTicketThreadOpened } = require('../src/state/ticket-threads');
+const { CHILD_SELF_EXIT_MS } = require('./child-process-limits');
 const { fixture: decisionFixture, closeFixture, presented, click: decisionClick, materializedWinner } = require('./decision-state-fixture');
 
 const NATIVE_ID = '9caa5d21-2169-429d-918b-5f08651b5dbd';
@@ -1063,6 +1065,111 @@ async function assertDeletedDelivery(t, f, id, handOff, outcome) {
   assert.equal(f.state.getDecisionClick(id).state, 'terminal');
   assert.deepEqual(f.state.listDecisionPendingWork(), []);
 }
+
+test('696 reply_not_sent refuses a deleted answer and preserves confirmed delivery', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  const id = 'deleted-answer-recovery';
+  const g = gateway(f);
+  f.state.markThreadBoundary(THREAD, 'pending');
+  await heldClick(f, g, await present(f, { threadId: THREAD }), id);
+  f.state.markThreadBoundary(THREAD, 'ready');
+  assert.equal(f.state.claimDispatch(id).claimed, true);
+  f.state.markSubmitted(id);
+  g.gateway.boundThreadDelete({ id: THREAD });
+  await Promise.all([...g.gateway.inFlight]);
+  await assertDeletedDelivery(t, f, id, 'submitted', 'delivered');
+
+  const deadline = path.join(f.dir, 'recover-deadline.cjs');
+  fs.writeFileSync(deadline, `setTimeout(() => process.exit(124), ${CHILD_SELF_EXIT_MS}).unref();\n`);
+  const { status, stderr } = spawnSync(process.execPath, [
+    '--require', deadline,
+    path.join(__dirname, '../src/cli.js'), 'recover', '--state-dir', f.dir, '--db', f.db,
+    '--message-id', id, '--resolution', 'reply_not_sent'
+  ], { encoding: 'utf8' });
+  const after = await cliResult(t, f, 'status', '--message-id', id);
+  assert.deepEqual([status, stderr.trim(), after.answerDelivery?.outcome],
+    [1, `discord-surface: ${deliveryDetail('delivered')}`, 'delivered']);
+  await assertDeletedDelivery(t, f, id, 'submitted', 'delivered');
+});
+
+test('696 every message recovery resolution preserves each deleted answer outcome', { timeout: 30000 }, async t => {
+  const resolutionArgs = {
+    submitted: [],
+    not_submitted: [],
+    failed: [],
+    not_executed: ['--native-id', NATIVE_ID, '--generation', '1', '--evidence-scope', 'fixture'],
+    reply_sent: ['--part-index', '0', '--reply-message-id', '12345'],
+    reply_not_sent: []
+  };
+  const resolutions = Object.values(MESSAGE_RECOVERY_RESOLUTIONS);
+  assert.deepEqual(Object.keys(resolutionArgs).sort(), resolutions.slice().sort());
+
+  for (const [handOff, outcome] of [['submitted', 'delivered'], ['rejected', 'not_delivered'], ['unknown', 'unknown']]) {
+    await t.test(outcome, async t => {
+      const f = fixture(t);
+      const id = 'deleted-recovery-matrix';
+      const g = gateway(f);
+      f.state.markThreadBoundary(THREAD, 'pending');
+      await heldClick(f, g, await present(f, { threadId: THREAD }), id);
+      f.state.markThreadBoundary(THREAD, 'ready');
+      if (handOff !== 'rejected') assert.equal(f.state.claimDispatch(id).claimed, true);
+      if (handOff === 'submitted') {
+        f.state.markSubmitted(id);
+        f.state.recordNativeReply({ provider: 'codex', messageId: id, nativeId: NATIVE_ID, generation: 1, text: 'recorded reply' });
+      }
+      g.gateway.boundThreadDelete({ id: THREAD });
+      await Promise.all([...g.gateway.inFlight]);
+      await assertDeletedDelivery(t, f, id, handOff, outcome);
+      const before = f.state.listReceipts();
+
+      for (const resolution of resolutions) {
+        await assert.rejects(cliResult(t, f, 'recover', '--message-id', id, '--resolution', resolution,
+          ...resolutionArgs[resolution]), { message: deliveryDetail(outcome) }, resolution);
+        await assertDeletedDelivery(t, f, id, handOff, outcome);
+      }
+      assert.deepEqual(f.state.listReceipts(), before);
+      await cliResult(t, f, 'recover');
+      await assertDeletedDelivery(t, f, id, handOff, outcome);
+    });
+  }
+});
+
+test('696 a failed parent notice retry uses later delivery evidence once', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  const id = 'deleted-updated-notice';
+  const g = gateway(f);
+  const fetchChannel = g.gateway.client.channels.fetch.bind(g.gateway.client.channels);
+  const attempts = [];
+  g.gateway.client.channels.fetch = async channelId => {
+    const channel = await fetchChannel(channelId);
+    if (channelId !== 'channel') return channel;
+    return { ...channel, async send(payload) {
+      attempts.push(payload.content);
+      if (attempts.length === 1) throw new Error('fixture post failed');
+      return channel.send(payload);
+    } };
+  };
+
+  f.state.markThreadBoundary(THREAD, 'pending');
+  await heldClick(f, g, await present(f, { threadId: THREAD }), id);
+  f.state.markThreadBoundary(THREAD, 'ready');
+  assert.equal(f.state.claimDispatch(id).claimed, true);
+  g.gateway.boundThreadDelete({ id: THREAD });
+  await Promise.all([...g.gateway.inFlight]);
+  assert.deepEqual(attempts, [deliveryDetail('unknown')]);
+  assert.deepEqual(g.notices, []);
+
+  f.state.markSubmitted(id);
+  const due = Date.now() + 2 * 86_400_000;
+  t.mock.method(Date, 'now', () => due);
+  for (let pass = 0; pass < 2; pass++) {
+    await reconcile(g, ['channel', THREAD]);
+    await Promise.all([...g.gateway.inFlight]);
+  }
+  assert.deepEqual(attempts, [deliveryDetail('unknown'), deliveryDetail('delivered')]);
+  assert.deepEqual(g.notices.map(({ content }) => content), [deliveryDetail('delivered')]);
+  await assertDeletedDelivery(t, f, id, 'submitted', 'delivered');
+});
 
 for (const [previousState, result, handOff, outcome] of [
   ['dispatching', { status: 'submitted' }, 'submitted', 'delivered'],
