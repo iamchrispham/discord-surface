@@ -32,9 +32,11 @@ import {
   type DecisionTransportOutcome
 } from '../state/decision';
 import { PENDING_STATES } from '../state/decision/reducer';
+import type { DecisionRecoveryClicks, RetiredDecisionAnswer } from '../state/decision/types';
+import { decisionFailureText } from '../state/decision/deleted-answer-failures';
 import { THREAD_STATES, type ThreadEnrollment } from '../state/thread-enrollment';
 import type { Readiness } from '../topic';
-import { isRetryableThreadBoundary } from './recovery-fetch';
+import { caughtError, isRetryableThreadBoundary } from './recovery-fetch';
 
 const { MESSAGE_STATES } = require('../../src/state') as {
   MESSAGE_STATES: Readonly<{ ACCEPTED: string; REPLY_FAILED: string }>;
@@ -83,12 +85,15 @@ export interface DecisionConsumerState {
     duplicate?: boolean;
     reason?: DecisionReason;
     click: DecisionClick | null;
+    recordedFailureLine?: string;
   };
   recordDecisionProjectionOutcome(interactionId: string, outcome: DecisionTransportOutcome, reason?: string): unknown;
   getMessage(messageId: string): DecisionMessage | null;
   listDecisionPendingWork(): DecisionClick[];
   listDecisionAnswersFromRetiredThreads?(): DecisionClick[];
-  decisionRecoveryWork?(channelIds: Set<string> | null): DecisionClick[];
+  decisionRecoveryWork?(channelIds: Set<string> | null, retiredOnly: boolean): DecisionRecoveryClicks;
+  recordDeletedAnswerFailure?(answer: RetiredDecisionAnswer, error: unknown, now: number): { owed: boolean; line: string | null };
+  retireDeletedAnswerFailures?(): string[];
 }
 
 export interface DecisionProjectionInput {
@@ -109,6 +114,12 @@ export interface DecisionConsumerOptions {
   runCanonical?: typeof runCanonicalOperation;
   now?: () => number;
   logger?: (line: string) => void;
+  deletedAnswerRetry?: {
+    ready(interactionId: string): boolean;
+    failed(interactionId: string): void;
+    forget(interactionId: string): void;
+    retain(ids: Set<string>): void;
+  };
 }
 
 export interface DecisionClickTiming {
@@ -265,9 +276,14 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
   const resolveRoute = options.resolveRoute || resolveCanonicalRoute;
   const runCanonical = options.runCanonical || runCanonicalOperation;
   const now = options.now || (() => Date.now());
+  const retry = options.deletedAnswerRetry;
+
+  function log(line: string): void {
+    try { options.logger?.(line); } catch {}
+  }
 
   function logTiming(interactionId: string, timing: DecisionClickTiming, callback?: InteractionCallbackResult, refusal?: string): void {
-    try { options.logger?.(timingLine(interactionId, timing, callback, refusal)); } catch {}
+    log(timingLine(interactionId, timing, callback, refusal));
   }
 
   function refused(parsed: ParsedComponentInteraction, timing: DecisionClickTiming, result: DecisionConsumerResult,
@@ -284,11 +300,17 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
     return routeMatchesSaved(route, saved) ? route : null;
   }
 
-  async function settleAndRead(click: DecisionClick, presentation: DecisionPresentation, signal?: AbortSignal): Promise<DecisionCanonicalResult | null> {
+  async function settleAndRead(click: DecisionClick, presentation: DecisionPresentation, signal?: AbortSignal,
+    diagnose?: (reason: string) => void): Promise<DecisionCanonicalResult | null> {
+    function refused(reason: string, fallback: DecisionCanonicalResult | null = null) {
+      diagnose?.(reason);
+      return fallback;
+    }
     let current = click;
     if (current.canonical?.materialized && current.canonical.source !== DECISION_WINNER_SOURCES.CLAIM) return current.canonical;
     const route = await routeFor(presentation, signal);
-    if (!route) return null;
+    if (diagnose && (signal?.aborted || !state.getBinding(click.binding.channelId)?.active)) return null;
+    if (!route) return refused('The answer store route does not match the saved route. Restore the saved route.');
     if (!current.canonical || current.canonical.source === DECISION_WINNER_SOURCES.CLAIM) {
       const settle = await runCanonical(route, CANONICAL_OPERATIONS.SETTLE, {
         qid: presentation.qid,
@@ -297,9 +319,12 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
         selected: current.selectedKey,
         provenance: `discord:${current.interactionId}`
       }, { signal, environment: route.replay.environment });
+      if (diagnose && (signal?.aborted || !state.getBinding(click.binding.channelId)?.active)) return null;
       // A canonical run that failed answers nothing, so the click stays pending for the hand-off to run it again.
       if (settle.status === CANONICAL_RUN_STATUSES.UNKNOWN) throw settle.error ?? new Error('canonical settle failed');
-      if (settle.status !== CANONICAL_RUN_STATUSES.COMPLETE || settle.payload?.ok !== true) return current.canonical;
+      if (settle.status !== CANONICAL_RUN_STATUSES.COMPLETE || settle.payload?.ok !== true) {
+        return refused('The answer store refused settlement. Check that the saved question can accept this answer.', current.canonical);
+      }
       const winner = canonicalWinner(settle.payload);
       const reference = canonicalReference(settle.payload.canonical_reference, presentation.qid, presentation.questionGeneration);
       if (winner?.source === DECISION_WINNER_SOURCES.CLAIM && winner?.materialized === false && reference && !current.canonical) {
@@ -311,7 +336,7 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
           materialized: false,
           reference
         });
-        if (!claim.accepted && !claim.duplicate) return null;
+        if (!claim.accepted && !claim.duplicate) return refused(`Could not save the answer claim (${claim.reason}). Check the saved question identity.`);
         current = state.getDecisionClick(current.interactionId) || current;
       }
     }
@@ -319,10 +344,13 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
       qid: presentation.qid,
       generation: presentation.questionGeneration
     }, { signal, environment: route.replay.environment });
+    if (diagnose && (signal?.aborted || !state.getBinding(click.binding.channelId)?.active)) return null;
     if (read.status === CANONICAL_RUN_STATUSES.UNKNOWN) throw read.error ?? new Error('canonical read failed');
-    if (read.status !== CANONICAL_RUN_STATUSES.COMPLETE || read.payload?.ok !== true) return current.canonical;
+    if (read.status !== CANONICAL_RUN_STATUSES.COMPLETE || read.payload?.ok !== true) {
+      return refused('The answer store did not return a valid answer. Check its record for the saved question.', current.canonical);
+    }
     const winner = validatedRead(read.payload, presentation);
-    if (!winner) return null;
+    if (!winner) return refused('The answer store returned an invalid answer. Check its record for the saved question and generation.');
     const imported = state.importDecisionWinner(current.interactionId, {
       qid: presentation.qid,
       questionGeneration: presentation.questionGeneration,
@@ -332,7 +360,8 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
       reference: winner.reference,
       answer: winner.answer
     });
-    if (!imported.accepted && !imported.duplicate) return null;
+    if (!imported.accepted && !imported.duplicate) return refused(`Could not save the answer (${imported.reason}). Check the saved question identity.`);
+    if (imported.recordedFailureLine) log(imported.recordedFailureLine);
     return imported.click?.canonical || state.getDecisionClick(current.interactionId)?.canonical || null;
   }
 
@@ -364,13 +393,17 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
     return options.processAccepted(message, signal, { continueUntilFinal: false, awaitDispatchOutcome: true });
   }
 
-  async function continueClick(click: DecisionClick, signal?: AbortSignal): Promise<DecisionConsumerResult> {
-    const presentation = state.getDecisionPresentation(click.presentationId);
-    if (!presentation) return invalidResult(DECISION_REASONS.UNKNOWN_PRESENTATION);
-    let current = state.getDecisionClick(click.interactionId) || click;
+  async function continueClick(click: DecisionClick, signal?: AbortSignal,
+    retired?: RetiredDecisionAnswer, diagnose?: (reason: string) => void): Promise<DecisionConsumerResult> {
+    const presentation = retired ? retired.presentation : state.getDecisionPresentation(click.presentationId);
+    if (!presentation) {
+      diagnose?.('The saved presentation is missing. Check the decision journal.');
+      return invalidResult(DECISION_REASONS.UNKNOWN_PRESENTATION);
+    }
+    let current = retired ? click : state.getDecisionClick(click.interactionId) || click;
     let canonical: DecisionCanonicalResult | null;
     try {
-      canonical = await settleAndRead(current, presentation, signal);
+      canonical = await settleAndRead(current, presentation, signal, diagnose);
     } catch (error) {
       if (!(error instanceof QuestionModuleChangedError)) throw error;
       throw new Error(
@@ -454,12 +487,35 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
     return parsed ? handleParsed(parsed, signal) : null;
   }
 
-  async function recover(signal?: AbortSignal, channelIds: Set<string> | null = null): Promise<DecisionClick[]> {
-    const pending = signal?.aborted ? null : state.decisionRecoveryWork?.(channelIds);
+  async function recoverRetired(answer: RetiredDecisionAnswer, signal?: AbortSignal): Promise<void> {
+    const { click } = answer;
+    const id = click.interactionId;
+    if (signal?.aborted || retry?.ready(id) === false) return;
+    let failure: unknown = 'The answer was not recorded. Check the saved question and its answer store.';
+    try {
+      const binding = state.getBinding(click.binding.channelId);
+      if (!binding?.active) return retry?.forget(id);
+      if (!bindingInput(binding)) return;
+      const result = await continueClick(click, signal, answer, reason => { failure = reason; });
+      if (result.canonical?.materialized || result.click?.canonical?.materialized) return retry?.forget(id);
+    } catch (error) { failure = caughtError(error); }
+    if (signal?.aborted) return;
+
+    try {
+      const report = state.recordDeletedAnswerFailure?.(answer, failure, now());
+      if (report?.line) log(report.line);
+      if (report?.owed === false) return retry?.forget(id);
+    } catch (error) {
+      log(`Decision click ${id} in deleted thread ${click.channelId}: could not save its failed try: ${decisionFailureText(error)}`);
+    }
+    retry?.failed(id);
+  }
+
+  async function recover(signal?: AbortSignal, channelIds: Set<string> | null = null, retiredOnly = false): Promise<DecisionClick[]> {
+    if (signal?.aborted) return [];
+    const recovery = state.decisionRecoveryWork?.(channelIds, retiredOnly);
     const inScope = (click: DecisionClick) => !channelIds || channelIds.has(click.channelId) || channelIds.has(click.binding.channelId);
-    // Retirement closes Discord work while still allowing the canonical answer and parent notice to be recorded.
-    const retired = signal?.aborted ? [] : state.listDecisionAnswersFromRetiredThreads?.() ?? [];
-    const work = [...(pending ?? state.listDecisionPendingWork().filter(inScope)), ...retired.filter(inScope)];
+    const work = retiredOnly ? [] : recovery?.pending ?? state.listDecisionPendingWork().filter(inScope);
     const remaining: DecisionClick[] = [];
     let failed = false;
     let failure: unknown;
@@ -482,6 +538,14 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
         }
       }
     }
+    // Deleted clicks can owe an answer after the Discord work has ended.
+    const retired = recovery?.retired ?? state.listDecisionAnswersFromRetiredThreads?.()
+      .map(click => ({ click, threadDeletedAt: click.updatedAt, presentation: state.getDecisionPresentation(click.presentationId) })) ?? [];
+    if (!channelIds) retry?.retain(new Set(retired.map(({ click }) => click.interactionId)));
+    try {
+      for (const line of state.retireDeletedAnswerFailures?.() ?? []) log(line);
+    } catch (error) { log(`Could not clear retired decision answer failures: ${decisionFailureText(error)}`); }
+    for (const item of retired) if (inScope(item.click)) await recoverRetired(item, signal);
     // The saved click stays pending, so the caller's hand-off runs the recovery again once every other click had its turn.
     if (failed) throw failure;
     return remaining;

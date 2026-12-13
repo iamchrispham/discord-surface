@@ -724,7 +724,13 @@ class SurfaceState {
   }
 
   unbind(channelId, options) {
-    return bindingLifecycleHandlers.unbind.call(this, channelId, options);
+    const unbound = bindingLifecycleHandlers.unbind.call(this, channelId, options);
+    try {
+      for (const line of this.retireDeletedAnswerFailures(channelId)) process.stderr.write(`discord-surface: ${line}\n`);
+    } catch {
+      process.stderr.write(`discord-surface: could not clear retired decision answer failures for ${channelId}\n`);
+    }
+    return unbound;
   }
 
   getBinding(channelId) {
@@ -1174,6 +1180,18 @@ class SurfaceState {
     return decisionHandlers.retiredThreadAnswers(this);
   }
 
+  listDecisionRecoveryClicks() {
+    return decisionHandlers.recoveryClicks(this);
+  }
+
+  recordDeletedAnswerFailure(answer, error, now) {
+    return require('../dist/state/decision/deleted-answer-failures').recordDeletedAnswerFailure(this, answer, error, now);
+  }
+
+  retireDeletedAnswerFailures(channelId) {
+    return require('../dist/state/decision/deleted-answer-failures').retireDeletedAnswerFailures(this, channelId);
+  }
+
   getTransportReceipt(messageId, transport = null) { return transportReceiptHandlers.getTransportReceipt.apply(this, arguments); }
 
   beginTransportReceipt(messageId, options = {}) { return transportReceiptHandlers.beginTransportReceipt.apply(this, arguments); }
@@ -1235,7 +1253,7 @@ class SurfaceState {
   settleDeletedDecisionEvidenceInTransaction(message, outcome, source) { return messageDispatchHandlers.settleDeletedDecisionEvidenceInTransaction.call(this, message, outcome, source); }
   deletedDecisionEvidenceTarget(message) { return require('./state/decision-failure-notice').deletedEvidenceTarget(this, message, MESSAGE_STATES); }
 
-  decisionRecoveryWork(channelIds) { return messageDispatchHandlers.decisionRecoveryWork.call(this, channelIds); }
+  decisionRecoveryWork(channelIds, retiredOnly) { return messageDispatchHandlers.decisionRecoveryWork.call(this, channelIds, retiredOnly); }
 
   countListenerRefusals(messageId, status) { return messageDispatchHandlers.countListenerRefusals.apply(this, arguments); }
 

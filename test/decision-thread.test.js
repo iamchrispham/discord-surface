@@ -2101,7 +2101,12 @@ test('a process exit during reply posting leaves delivery unknown but settles th
   assert.deepEqual([after.dispatches, after.notices], [[], []]);
 });
 
-test('recovering handed-over answers uses a bounded number of complete journal reads', { timeout: 30000 }, async t => {
+function completeDecisionReads(prepare) {
+  return prepare.mock.calls.filter(({ arguments: [sql] }) =>
+    /^SELECT id, kind, detail, created_at FROM receipts WHERE kind IN \([?, ]+\) ORDER BY id$/.test(sql)).length;
+}
+
+test('recovering handed-over answers uses one complete journal read without a deletion receipt', { timeout: 30000 }, async t => {
   const f = fixture(t);
   const ids = Array.from({ length: 3 }, (_, index) => `already-handed-over-${index}`);
   const presentations = [];
@@ -2122,10 +2127,26 @@ test('recovering handed-over answers uses a bounded number of complete journal r
   }
   const journalReads = t.mock.method(f.state.db, 'prepare');
   await g.gateway.startDecisionRecovery(signal(), null);
-  const reads = journalReads.mock.calls.filter(call => call.arguments[0].includes('SELECT id, kind, detail, created_at FROM receipts WHERE kind IN'));
-  assert.ok(reads.length <= 2, `expected at most 2 full journal reads, received ${reads.length}`);
+  assert.equal(completeDecisionReads(journalReads), 1, 'complete journal reads');
   assert.deepEqual(f.state.listDecisionPendingWork(), []);
   assert.deepEqual(ids.map(id => f.state.getDecisionClick(id).nativeReturn.outcome), ids.map(() => 'submitted'));
+});
+
+test('recovering an unanswered click in a deleted thread uses one complete journal read', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  const presentation = await present(f, { threadId: THREAD });
+  const before = gateway(f, { ready: false });
+  const id = 'deleted-click-journal-read';
+  assert.equal((await before.gateway.handleInteraction(click(presentation, id, 0), signal())).accepted, true);
+  f.state.retireDeletedThread(THREAD);
+  const after = gateway(f);
+  const read = t.mock.method(f.state.db, 'prepare');
+  await after.gateway.startDecisionRecovery(signal(), new Set([THREAD]));
+  assert.equal(completeDecisionReads(read), 1, 'complete journal reads while importing the deleted answer');
+  assert.equal(f.state.getMessage(id).decisionResult.answer, 'close');
+  const previous = completeDecisionReads(read);
+  await after.gateway.startDecisionRecovery(signal(), null);
+  assert.equal(completeDecisionReads(read) - previous, 1, 'complete journal reads after importing the deleted answer');
 });
 
 test('D1 a main channel click a reconciliation recovers, whose session replies first, stays settled across a restart', { timeout: 30000 }, async t => {

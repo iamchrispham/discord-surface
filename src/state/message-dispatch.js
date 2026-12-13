@@ -237,11 +237,13 @@ function createMessageDispatchHandlers({
     }
   },
 
-  decisionRecoveryWork(channelIds) {
+  decisionRecoveryWork(channelIds, retiredOnly = false) {
     // Hold the write lock while applying answer evidence against the shared journal snapshot.
     return this.transaction(() => {
       const unreadable = [];
-      return this.listDecisionPendingWork().filter(click => {
+      const { pending, retired } = this.listDecisionRecoveryClicks();
+      if (retiredOnly) return { pending: [], retired };
+      const remaining = pending.filter(click => {
         if (channelIds && !channelIds.has(click.channelId) && !channelIds.has(click.binding.channelId)) return false;
         if (!click.nativeReturn) return true;
         const binding = this.getBinding(click.binding.channelId);
@@ -251,6 +253,7 @@ function createMessageDispatchHandlers({
         settleAnswerHandOff(this, message, message.state, { click, reportUnreadable: false });
         return !click.projectionOutcome;
       });
+      return { pending: remaining, retired };
     });
   },
 

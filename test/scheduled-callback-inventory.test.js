@@ -268,6 +268,7 @@ const GUARDED_SITES = {
   'Discord thread enrollment retry': 'held messages stay in the retry list or Discord history until enrollment succeeds',
   'courier pickup deadline': 'catches its own database call',
   'deferred handoff recovery': 'reads no database before its caught async work, and the pending handoff poll requeues',
+  'deleted decision answer recovery': 'rearms the unanswered clicks after a failed pass or leaves them for startup on stop',
   'delivery notice retry': 'rearms after a failed read and keeps notice debt in the store',
   'intake boundary retry': `${HANDOFF}: the retry is scheduled again`,
   'legacy parent reconciliation': `${HANDOFF}: the queued channels stay queued until the read succeeds`,
@@ -316,6 +317,10 @@ const HANDS_OFF = 'hands off';
 // around the callback does not see what such a catch swallows, so each one hands the work it ends to the recovery
 // hand-off or says why that work is not stranded.
 const LOGGED_CATCHES = {
+  'src/discord/decision.ts': {
+    'Decision click': 'the failed diagnostic write leaves the click on its own retry schedule',
+    'Could not clear retired decision answer failures': 'the next recovery retries cleanup and status omits obsolete records'
+  },
   'src/discord.js': {
     'message handling failed': HANDS_OFF,
     'live attachment gap recovery failed': 'the live message catch around it then hands the channel off',

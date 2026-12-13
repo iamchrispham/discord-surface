@@ -1,0 +1,126 @@
+import { escapeCodePoint, isHiddenCodePoint } from '../../hidden-characters';
+import { caughtText } from '../../discord/recovery-fetch';
+import { DECISION_RECEIPT_KINDS, type DecisionStateStore, type RetiredDecisionAnswer } from './types';
+
+const PREFIX = 'deleted-decision-answer-failure:';
+const HOUR = 3_600_000;
+const ERROR_LIMIT = 1000;
+
+interface Failure {
+  interactionId: string;
+  threadId: string;
+  parentChannelId: string;
+  threadDeletedAt: string;
+  firstFailedAt: number;
+  failedTries: number;
+  lastError: string;
+  hourlyAt: number;
+  changedAt: number | null;
+}
+
+function failureFrom(value: unknown): Failure | null {
+  if (typeof value !== 'string') return null;
+  try {
+    const row = JSON.parse(value);
+    if (typeof row?.interactionId !== 'string' || typeof row.threadId !== 'string' ||
+      typeof row.parentChannelId !== 'string' || typeof row.threadDeletedAt !== 'string' ||
+      !Number.isFinite(row.firstFailedAt) || Math.abs(row.firstFailedAt) > 8.64e15 ||
+      !Number.isSafeInteger(row.failedTries) || row.failedTries < 1 || typeof row.lastError !== 'string' ||
+      !Number.isFinite(row.hourlyAt) || (row.changedAt !== null && !Number.isFinite(row.changedAt))) return null;
+    return row;
+  } catch { return null; }
+}
+
+export function decisionFailureText(error: unknown): string {
+  const text = typeof error === 'string' ? error : caughtText(error);
+  let displayed = '';
+  for (const char of text) {
+    const segment = isHiddenCodePoint(char) ? escapeCodePoint(char) : char;
+    if (displayed.length + segment.length >= ERROR_LIMIT) return displayed + '…';
+    displayed += segment;
+  }
+  return displayed || 'Unknown error';
+}
+
+function identifies(failure: Pick<Failure, 'interactionId' | 'threadId'>): string {
+  return `Decision click ${failure.interactionId} in deleted thread ${failure.threadId}`;
+}
+
+function duration(failure: Failure, now: number): string {
+  const seconds = Math.max(0, Math.floor((now - failure.firstFailedAt) / 1000));
+  return `${seconds} seconds, ${failure.failedTries} failed ${failure.failedTries === 1 ? 'try' : 'tries'}`;
+}
+
+const answered = (id: string) => `EXISTS (SELECT 1 FROM receipts WHERE kind=? AND CASE WHEN json_valid(detail)
+  THEN json_extract(detail,'$.materialized')=1 AND json_extract(detail,'$.interactionId')=${id} END)`;
+
+export function recordDeletedAnswerFailure(state: DecisionStateStore, answer: RetiredDecisionAnswer, error: unknown, now: number) {
+  const { click, threadDeletedAt } = answer;
+  const { interactionId, channelId: threadId } = click;
+  const parentChannelId = click.binding.channelId;
+  const key = PREFIX + interactionId;
+  const lastError = decisionFailureText(error);
+  return state.transaction(() => {
+    if (!state.getBinding(parentChannelId)?.active ||
+      state.db.prepare(`SELECT 1 WHERE ${answered('?')}`).all(DECISION_RECEIPT_KINDS.CANONICAL_IMPORT, interactionId).length) {
+      return { owed: false, line: null };
+    }
+    const [row] = state.db.prepare('SELECT value FROM meta WHERE key=?').all(key);
+    const old = failureFrom(row?.value);
+    const hourly = old !== null && now - old.hourlyAt >= HOUR;
+    const changed = old !== null && lastError !== old.lastError && (old.changedAt === null || now - old.changedAt >= HOUR);
+    const log = !old || hourly || changed;
+    const failure: Failure = {
+      interactionId, threadId, parentChannelId, threadDeletedAt,
+      firstFailedAt: old?.firstFailedAt ?? now,
+      failedTries: Math.min((old?.failedTries ?? 0) + 1, Number.MAX_SAFE_INTEGER),
+      lastError,
+      hourlyAt: !old || hourly ? now : old.hourlyAt,
+      changedAt: changed ? now : old?.changedAt ?? null
+    };
+    state.db.prepare('INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
+      .all(key, JSON.stringify(failure));
+    const event = old ? `still failing after ${duration(failure, now)}` : 'answer not recorded';
+    return { owed: true, line: log ? `${identifies(failure)}: ${event}: ${lastError}` : null };
+  });
+}
+
+export function clearRecordedDecisionFailure(state: DecisionStateStore, interactionId: string): string | null {
+  try {
+    const [row] = state.db.prepare('DELETE FROM meta WHERE key=? RETURNING value').all(PREFIX + interactionId);
+    const failure = failureFrom(row?.value);
+    return failure ? `${identifies(failure)}: answer recorded after ${duration(failure, Date.now())}` : null;
+  } catch (error) {
+    return `Decision click ${interactionId}: answer recorded but its failure record could not be removed: ${decisionFailureText(error)}`;
+  }
+}
+
+const active = `EXISTS (SELECT 1 FROM bindings WHERE channel_id = CASE WHEN json_valid(meta.value)
+  THEN json_extract(meta.value,'$.parentChannelId') END AND active=1)`;
+const answerRecorded = answered('substr(meta.key, ?)');
+
+export function listDeletedAnswerFailures(state: DecisionStateStore) {
+  return state.db.prepare(`SELECT value FROM meta WHERE key GLOB ? AND ${active} AND NOT ${answerRecorded} ORDER BY key`)
+    .all(PREFIX + '*', DECISION_RECEIPT_KINDS.CANONICAL_IMPORT, PREFIX.length + 1).flatMap(row => {
+      const failure = failureFrom(row.value);
+      if (!failure) return [];
+      const { interactionId, threadId, parentChannelId, threadDeletedAt, firstFailedAt, failedTries, lastError } = failure;
+      return [{ interactionId, threadId, parentChannelId, threadDeletedAt,
+        firstFailedAt: new Date(firstFailedAt).toISOString(), failedTries, lastError }];
+    });
+}
+
+export function retireDeletedAnswerFailures(state: DecisionStateStore, channelId?: string): string[] {
+  if (!state.db.prepare('SELECT 1 FROM meta WHERE key GLOB ? LIMIT 1').all(PREFIX + '*').length) return [];
+  return state.transaction(() => {
+    state.db.prepare(`DELETE FROM meta WHERE key GLOB ? AND ${answerRecorded}`)
+      .all(PREFIX + '*', DECISION_RECEIPT_KINDS.CANONICAL_IMPORT, PREFIX.length + 1);
+    const filter = channelId === undefined ? [] : [channelId];
+    const channel = filter.length ? `AND CASE WHEN json_valid(value) THEN json_extract(value,'$.parentChannelId')=? END` : '';
+    return state.db.prepare(`DELETE FROM meta WHERE key GLOB ? AND NOT ${active} ${channel} RETURNING value`)
+      .all(PREFIX + '*', ...filter).flatMap(row => {
+        const failure = failureFrom(row.value);
+        return failure ? [`${identifies(failure)}: recovery ended because its binding was retired`] : [];
+      });
+  });
+}

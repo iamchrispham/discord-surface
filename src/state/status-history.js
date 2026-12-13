@@ -1,6 +1,7 @@
 'use strict';
 
 const { OUT_OF_RANGE_ROWS, rowsListingOutOfRange } = require('./out-of-range-rows');
+const { listDeletedAnswerFailures } = require('../../dist/state/decision/deleted-answer-failures');
 
 const STATUS_WINDOW = Object.freeze({ NEWEST_MESSAGES: 50, NEWEST_RECEIPTS: 200, OLDEST_OWED_MESSAGES: 200 });
 
@@ -74,9 +75,11 @@ function createStatusHistoryHandlers({
       decoded(unreadable, { read: 'session hold', messageId }, read), compareDiscordIds);
     const uncertain = this.listUncertainHolds();
     const releasedUncertain = uncertain.filter(entry => entry.holdReleasedAt);
+    const failedDeletedDecisionAnswers = listDeletedAnswerFailures(this);
     const current = { config: this.getConfig(), readiness: this.getReadiness(unreadable), bindings: this.listBindings(unreadable),
       held: [...notSubmitted, ...uncertain.filter(entry => !entry.holdReleasedAt)], heldSessions,
-      ...(releasedUncertain.length ? { releasedUncertain } : {}), endedFailureNotices: this.listEndedFailureNotices(unreadable) };
+      ...(releasedUncertain.length ? { releasedUncertain } : {}), endedFailureNotices: this.listEndedFailureNotices(unreadable),
+      ...(failedDeletedDecisionAnswers.length ? { failedDeletedDecisionAnswers } : {}) };
     // Totals are read after the rows, so a row written in between never shows more rows than the total.
     const messageTotal = Number(this.db.prepare('SELECT COUNT(*) AS count FROM messages').get().count);
     const receiptTotal = Number(this.db.prepare('SELECT COUNT(*) AS count FROM receipts WHERE kind<>?').get(LATE_DECISION_ACCEPT).count);

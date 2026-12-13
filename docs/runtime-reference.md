@@ -499,6 +499,12 @@ decision history is read as a whole. A receipt or resolved message older than th
 `status --all`, which takes no value and prints every message, receipt and courier delivery. On a
 store that has run for months that is hundreds of megabytes, so redirect it to a file.
 
+When a click in a deleted thread has an answer recovery could not record, both `status` and
+`status --all` include it in `failedDeletedDecisionAnswers`. Each entry gives the interaction,
+thread and parent channel IDs, the deletion time, the first failure time, the failed try count
+and the last error. Hidden characters in errors are escaped, and long errors are shortened.
+The click is finished for binding operations, so it does not block rebind or unbind.
+
 `compact-store`, run as the README describes, opens the store to copy it, opens that copy
 read-write to remove the repeated receipts, opens the store and its compacted copy read-only to
 check the result, and opens the compacted copy once more as this release would. Each of those five
@@ -1608,6 +1614,13 @@ key's delay starts over when the key is queued more than a minute after its last
 a run that fails after more than a minute also starts it over. Stop drops the queue, and the next
 startup's recovery owns the work. A click saved while a decision recovery for its channel is
 already running gets its own run on the hand-off once that recovery ends.
+
+For a click in a deleted thread, retries start at 1 second and double to 60 seconds for that
+click, independently of other recovery work. The failure count survives a Gateway restart.
+The log names the click and thread on first failure, once an hour while it keeps failing, and on
+the first change of error in an hour. Recovery keeps trying until it records the answer or the
+parent binding is retired. Either event removes the entry and is logged. When the answer is
+recorded, the log also gives the duration and failure count.
 
 The hand-off writes `recovery hand-off for <key> failed: <message>` on a key's first failure.
 While the key keeps failing, it writes `recovery hand-off for <key> still failing after
