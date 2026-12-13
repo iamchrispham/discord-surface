@@ -146,5 +146,13 @@ test('only the reviewed sites write binding-readiness rows or delete receipts', 
   assert.deepEqual(matching(/INSERT\s+(OR\s+\w+\s+)?INTO\s+receipts/i), ['state.js']);
   assert.deepEqual(matching(/receipt\([^,()]*,\s*('binding-readiness'|"binding-readiness"|READINESS_RECEIPT_KIND)/),
     ['state/binding-lifecycle.js', 'state/intake.js']);
-  assert.deepEqual(matching(/DELETE\s+FROM\s+receipts/i), ['state/store-compaction.js']);
+  const deleteReceipts = /DELETE\s+FROM\s+receipts\b/i;
+  const holdReleaseFile = 'state/uncertain-hold-release.js';
+  assert.deepEqual(matching(deleteReceipts), ['state/store-compaction.js', holdReleaseFile]);
+
+  const holdRelease = sources.find(source => source.file === holdReleaseFile);
+  const deletes = holdRelease.text.split(deleteReceipts).slice(1);
+  assert.equal(deletes.length, 1, 'hold release has exactly one reviewed receipt delete');
+  assert.match(deletes[0], /^\s+WHERE\s+kind='\$\{HOLD_RELEASE\.activeReceipt\}'\s+AND\s+discord_id\s*=\s*NEW\.discord_id\s*;/i,
+    'hold release deletes only the changed message\'s active release receipt');
 });
