@@ -3,6 +3,13 @@
 const { caughtError, discordRateLimit, failedDeliveryLookupState, isDeletedChannelError } = require('./recovery-fetch');
 const { assertReceiptThreadOpen } = require('./transport-receipts');
 const { manifestFiles } = require('../direct-post-file');
+const { needsReleasedReplyReference } = require('../state/uncertain-hold-release');
+
+function releasedReplySource(state, message, part) {
+  if (part?.index !== 0 || !needsReleasedReplyReference(state, message.id)) return null;
+  return message.decisionResult?.questionMessageId ??
+    (state.isInteractionMessage(message.id) ? state.interactionResponseTarget(message.id) : message.id);
+}
 
 // Fails before any send, so a converted value is not sent; an Error keeps the outcome the reply path gives it.
 async function fetchReplyChannel(client, channelId) {
@@ -89,13 +96,15 @@ function createOutboundDeliveryHandlers({ bindingIdentityMatches, classifyRecove
     const files = fileManifest
       ? manifestFiles(fileManifest).map(file => ({ attachment: readDirectPostFileSnapshot({ ...fileManifest, ...file }), name: file.filename }))
       : undefined;
+    const reference = stored && releasedReplySource(this.state, stored, reply.replyPart);
     this.state.assertMessageCurrent(reply.id, 'reply-send');
     try {
       return await channel.send({
         content: reply.replyText,
         nonce: reply.replyNonce,
         enforceNonce: true,
-        allowedMentions: { parse: [] },
+        allowedMentions: { parse: [], ...(reference ? { repliedUser: false } : {}) },
+        ...(reference ? { reply: { messageReference: reference, failIfNotExists: false } } : {}),
         ...(files ? { files } : {})
       });
     } catch (error) {

@@ -2,7 +2,8 @@
 
 const { MESSAGE_STATES, READINESS } = require('../state');
 const { OWNER_BLOCKING_STATES, deliveryRouteId, hasCurrentNativeAcknowledgment, isDiscordId, nativeOwnerKey,
-  unreadyThreadHold } = require('./owner-hold');
+  ownerHoldScope, unreadyThreadHold } = require('./owner-hold');
+const { HOLD_RELEASE } = require('./uncertain-hold-release');
 
 const HOLD_REASON = Object.freeze({
   UNCERTAIN: 'uncertain_delivery',
@@ -15,8 +16,9 @@ const HOLD_REASON = Object.freeze({
 function holdDetails(state, message, notSubmitted) {
   const { id, state: phase, updatedAt } = message;
   if (phase === MESSAGE_STATES.UNCERTAIN) {
+    if (!ownerHoldScope(state, message)) return null;
     return { reason: HOLD_REASON.UNCERTAIN, since: updatedAt,
-      endsWith: `recover --message-id ${id} --resolution <submitted|not_submitted>` };
+      endsWith: `recover --message-id ${id} --resolution <submitted|not_submitted|${HOLD_RELEASE.resolution}>` };
   }
   const routeId = deliveryRouteId(message);
   if (phase === MESSAGE_STATES.DISPATCHING || phase === MESSAGE_STATES.SUBMITTED) {

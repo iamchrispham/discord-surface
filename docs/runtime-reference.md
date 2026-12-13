@@ -543,8 +543,8 @@ from a version without the method, ends the message `dispatch_failed`, and so do
 session root the Gateway rejects before it starts the app server. If an earlier attempt for the
 same message ended uncertain, a refusal leaves it `uncertain` instead, because that attempt may
 have queued it, and a refusal while the Gateway stops leaves it `accepted` for the next start.
-The Gateway reports the uncertain delivery and holds the session's later work while the
-outcome remains unknown. See [Delivery and recovery](#delivery-and-recovery).
+The Gateway reports the uncertain delivery and holds the session's later work until the
+delivery is resolved or the operator releases the hold. See [Delivery and recovery](#delivery-and-recovery).
 Each send has a 30 second limit. A send that ends or reaches the limit
 before the request is written is not submitted, and one that does so after the request is
 written but before Codex replies is uncertain. When the app server fails to start, exits or
@@ -1145,18 +1145,35 @@ spent. A later hold on the same message gets a fresh budget and nonce.
 `status` and `status --message-id` show the message, session, attempt count, and current notice
 outcome even after the receipts leave the normal history window. `unknown` means a try has no
 confirmed outcome. After all tries are spent, `status` still shows the hold and notice outcome.
-An uncertain delivery holds the whole session until it settles. Use
-`recover --message-id ID --resolution submitted` when delivery is confirmed. A submitted message needs a current native
-acknowledgment or reply before the queue advances. Use `--resolution not_submitted` only when
-it is safe to resend, since the Gateway retries the earlier message before later ones. The command
-saves the resolution, then requests a wake if the running Gateway advertises
-`message-settlement-wake-v1` for this store. `gatewayWake.requested` is true when the command sends
-the signal. If the command cannot wake the Gateway, it still saves the resolution. A running
-Gateway with message settlement wake support rechecks waiting messages within 60 seconds, and a
-stopped Gateway reads the resolution at startup. Restart a running Gateway without this support
-to move messages waiting after a `not_submitted` resolution. A planned follow-up will let the operator
-release the hold without settling the uncertain message. A late reply after release will
-reference its source message.
+An uncertain delivery holds the whole session by default. Run `recover --message-id ID --resolution`
+with one of these values:
+
+- `submitted` confirms delivery. A submitted message still needs a current native acknowledgment or
+  reply before the queue advances.
+- `not_submitted` returns the message to the queue when evidence confirms it never arrived. The
+  Gateway retries it in message ID order, even when a later uncertain message is holding its own
+  successors. Messages delivered during a release have already gone ahead of the retry.
+  If the wake is lost while later messages wait behind a hold, the running Gateway starts the
+  earlier resend on its next hold check, at most 60 seconds later. With the wake lost and nothing
+  else queued, the resend waits for the next reconciliation as before.
+  See [issue #730](https://github.com/iamchrispham/discord-surface/issues/730).
+- `hold_released` allows later messages through in order while the original delivery stays uncertain.
+  It does not resend the original. If the original never arrived, the session works on later
+  messages without it. Only the operator can release the hold. A repeated release keeps its first
+  timestamp. The original message still accepts a late acknowledgment or reply, and the first part
+  of a late reply references the source in Discord. If the source message was deleted, the reply
+  still posts in the original route if the route is available.
+
+A refused release makes no writes of its own. SQLite rolls back a journal left by an interrupted
+write when it opens the store, as it does for every command that opens the store for writing.
+
+The command saves the resolution before requesting a wake. The running Gateway must advertise
+`message-settlement-wake-v1` for the two settlement resolutions or `message-hold-release-wake-v1`
+for a release. `gatewayWake.requested` reports whether it sent the signal. A compatible Gateway
+rechecks waiting messages within 60 seconds or reads the resolution at startup if it was stopped.
+An earlier Gateway keeps holding the uncertain message. Upgrade and restart that Gateway for a release
+to take effect. Restart a Gateway without settlement wake support after a `not_submitted` resolution
+to move waiting messages.
 
 Each waiting session shares a single recheck timer. Stopping the Gateway clears it. After an unbind,
 rebind, or generation change retires the session, the first successful binding read clears its timer.
@@ -1166,11 +1183,18 @@ and schedules no further check. If the binding read fails, the Gateway keeps the
 at intervals of one to 60 seconds until a binding read succeeds or the Gateway stops. Those ticks
 read only the binding.
 
+In a simulated session held by an uncertain delivery, each periodic check executed 32 SQL statements,
+up from 8 on `52b449c8`. Both runs recorded zero store writes, Discord calls, and native dispatches
+during the measured checks. The [verification for #727](https://github.com/iamchrispham/discord-surface/pull/727#verification)
+includes the measurement command.
+
 `status` lists the visible blockers for each session under `heldSessions`, including the
 first blocker on each unready thread. Each entry gives the message and route, reason, waiting
 age, number of later messages it holds, and recovery command or `automatic`. A waiting message
 is counted once. For an unsent thread message, waiting age starts when the message was accepted.
-The existing `held` list includes notice details. When a store read fails, the Gateway logs
+The `held` list includes notice details for messages still held. `releasedUncertain` groups the
+messages whose holds were released, with their `holdReleasedAt` timestamps. `status --message-id ID`
+also shows that timestamp while the message is uncertain. When a store read fails, the Gateway logs
 the hold and retries once per session on the same schedule used to check an unresolved predecessor.
 The first check waits one second and the interval doubles up to 60 seconds. New arrivals share
 the current deadline.
@@ -1351,9 +1375,11 @@ until native acknowledgment or a reply confirms progress. A listener attach can 
 before acknowledgment, so an incorrect `submitted` can hold the queue or lead to duplicate delivery.
 Use `--resolution not_submitted` only when independent evidence confirms the attempt never handed
 off the message. It returns to `accepted`. When the Gateway reads the saved resolution, it sends the
-message again before later messages. If the earlier attempt reached the session, this can deliver
+message again before messages that are still waiting. If the earlier attempt reached the session, this can deliver
 the message twice. If the retry is refused, the message
 returns to `uncertain` because the earlier attempt may still have queued it.
+Use `--resolution hold_released` to let the waiting messages through with no resend of the uncertain
+message. See [Delivery and recovery](#delivery-and-recovery) for the status and late-reply behavior.
 
 Use positive evidence to confirm delivery. A native acknowledgment for the original binding
 confirms pickup. To check a Codex delivery, search for its exact marker in the pending queue and
