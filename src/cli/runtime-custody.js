@@ -19,7 +19,8 @@ function writePid(pidFile, guildId, stateDir, db, courierRouteId = null) {
     GATEWAY_CAPABILITIES.watcherNoticeIngress,
     GATEWAY_CAPABILITIES.courierRecovery,
     GATEWAY_CAPABILITIES.acceptedCustodyReconciliation,
-    GATEWAY_CAPABILITIES.messageSettlementWake
+    GATEWAY_CAPABILITIES.messageSettlementWake,
+    GATEWAY_CAPABILITIES.messageHoldReleaseWake
   ];
   if (typeof courierRouteId === 'string' && courierRouteId.length > 0) {
     capabilities.push(GATEWAY_CAPABILITIES.codexWatcherNoticeIngress);

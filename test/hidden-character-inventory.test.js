@@ -1,0 +1,240 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const test = require('node:test');
+const ts = require('typescript');
+
+// Reads regex literals and static RegExp patterns. Constructor aliases, Reflect.construct, .source reads, and runtime-computed patterns are out of scope.
+const category = /^(?:(?:gc|General_Category)=)?(?:Cf|Format|Zl|Line_Separator|Zp|Paragraph_Separator)$|^Bidi_Control$/;
+const guardedCharacter = /[\p{Cf}\p{Zl}\p{Zp}]/u;
+
+function codePoint(token) {
+  if (/^\\(?:u[\da-f]{4}|u\{[\da-f]{1,6}\}|x[\da-f]{2})$/i.test(token)) {
+    return Number.parseInt(token.slice(2).replace(/[{}]/g, ''), 16);
+  }
+  if (/^\\u[\da-f]{4}\\u[\da-f]{4}$/i.test(token)) {
+    return String.fromCharCode(
+      Number.parseInt(token.slice(2, 6), 16),
+      Number.parseInt(token.slice(8), 16),
+    ).codePointAt(0);
+  }
+  if (!token.startsWith('\\')) return token.codePointAt(0);
+  if (guardedCharacter.test(token.slice(1))) return token.codePointAt(1);
+  return undefined;
+}
+
+function classDepthAfter(token, depth, unicodeSets) {
+  if (token === '[' && (depth === 0 || unicodeSets)) return depth + 1;
+  if (token === ']' && depth > 0) return depth - 1;
+  return depth;
+}
+
+function legacyOctalTokens(tokens) {
+  const escapes = new Map();
+  let depth = 0;
+  let captureCount = 0;
+  for (const [index, token] of tokens.entries()) {
+    depth = classDepthAfter(token, depth, false);
+    if (/^\\[0-7]/.test(token)) escapes.set(index, depth > 0);
+    if (depth === 0 && token === '(') {
+      const namedGroup = tokens[index + 2] === '<' && !['=', '!'].includes(tokens[index + 3]);
+      if (tokens[index + 1] !== '?' || namedGroup) captureCount += 1;
+    }
+  }
+  return tokens.flatMap((token, index) => {
+    if (!escapes.has(index)) return token;
+    const backreference = !escapes.get(index) && token[1] !== '0' && Number(token.slice(1)) <= captureCount;
+    if (backreference) return token;
+    const octal = /^\\(?:[0-3][0-7]{0,2}|[4-7][0-7]?)/.exec(token)[0];
+    const hex = Number.parseInt(octal.slice(1), 8).toString(16).padStart(2, '0');
+    return ['\\x' + hex, ...token.slice(octal.length)];
+  });
+}
+
+function containsGuardedCharacter(pattern, flags) {
+  const unicodeSets = flags?.includes('v');
+  const tokens = pattern.match(/\\[pP]\{[^}]+\}|\\u[dD][89aAbB][\da-fA-F]{2}\\u[dD][c-fC-F][\da-fA-F]{2}|\\u\{[\da-fA-F]+\}|\\u[\da-fA-F]{4}|\\x[\da-fA-F]{2}|\\[0-9]+|\\[\s\S]|./gsu) ?? [];
+  const legacyOctal = flags !== undefined && !/[uv]/.test(flags);
+  const members = legacyOctal && tokens.some(token => /^\\[0-7]/.test(token)) ? legacyOctalTokens(tokens) : tokens;
+  let depth = 0;
+  for (let index = 0; index < members.length; index += 1) {
+    const token = members[index];
+    const nextDepth = classDepthAfter(token, depth, unicodeSets);
+    if (nextDepth !== depth) {
+      depth = nextDepth;
+      continue;
+    }
+    if (unicodeSets && depth > 0 && (token === '-' || token === '&') && members[index + 1] === token) {
+      index += 1;
+      continue;
+    }
+    // Flagless property escapes are flagged because they would match literal text.
+    if (/^\\[pP]\{/.test(token) && category.test(token.slice(3, -1))) return true;
+    const first = codePoint(token);
+    if (first === undefined) continue;
+    const end = members[index + 2];
+    const rangeEnd = depth > 0 && members[index + 1] === '-' && end !== undefined && end !== ']' &&
+        !(unicodeSets && (end === '[' || end === '-'))
+      ? codePoint(end)
+      : undefined;
+    for (let point = first; point <= Math.min(rangeEnd ?? first, 0x10ffff); point += 1) {
+      if (guardedCharacter.test(String.fromCodePoint(point))) return true;
+    }
+    if (rangeEnd !== undefined) index += 2;
+  }
+  return false;
+}
+
+function numberLiteral(node) {
+  if (ts.isParenthesizedExpression(node)) return numberLiteral(node.expression);
+  if (ts.isNumericLiteral(node)) return Number(node.text);
+  if (ts.isPrefixUnaryExpression(node) && ts.isNumericLiteral(node.operand)) {
+    if (node.operator === ts.SyntaxKind.PlusToken) return Number(node.operand.text);
+    if (node.operator === ts.SyntaxKind.MinusToken) return -Number(node.operand.text);
+  }
+  return undefined;
+}
+
+function unwrapParentheses(node) {
+  while (ts.isParenthesizedExpression(node)) node = node.expression;
+  return node;
+}
+
+function namedCallee(expression) {
+  const callee = unwrapParentheses(expression);
+  if (ts.isIdentifier(callee)) return { name: callee.text, identifier: callee };
+  if (ts.isPropertyAccessExpression(callee)) {
+    return { name: callee.name.text, receiver: unwrapParentheses(callee.expression) };
+  }
+  if (ts.isElementAccessExpression(callee) && callee.argumentExpression) {
+    const key = unwrapParentheses(callee.argumentExpression);
+    if (ts.isStringLiteral(key)) return { name: key.text, receiver: unwrapParentheses(callee.expression) };
+  }
+  return {};
+}
+
+function staticCharacterCodeCall(node, checker) {
+  const { name: method, receiver, identifier } = namedCallee(node.expression);
+  if (method !== 'fromCharCode' && method !== 'fromCodePoint') return undefined;
+  if (receiver && (!ts.isIdentifier(receiver) || receiver.text !== 'String')) return undefined;
+  if (checker.getSymbolAtLocation(receiver ?? identifier)) return undefined;
+  const points = [];
+  for (const argument of node.arguments) {
+    const point = numberLiteral(argument);
+    if (point === undefined) return undefined;
+    points.push(point);
+  }
+  if (method === 'fromCharCode') return String.fromCharCode(...points);
+  if (points.some(point => !Number.isInteger(point) || point < 0 || point > 0x10ffff)) return undefined;
+  return String.fromCodePoint(...points);
+}
+
+function staticString(node, checker, parents = new Set()) {
+  if (!node || parents.has(node)) return undefined;
+  const visited = new Set(parents).add(node);
+  const read = expression => staticString(expression, checker, visited);
+  if (ts.isStringLiteralLike(node)) return node.text;
+  if (ts.isParenthesizedExpression(node)) return read(node.expression);
+  if (ts.isCallExpression(node)) return staticCharacterCodeCall(node, checker);
+  if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+    const left = read(node.left);
+    const right = read(node.right);
+    return left === undefined || right === undefined ? undefined : left + right;
+  }
+  if (ts.isTemplateExpression(node)) {
+    let value = node.head.text;
+    for (const span of node.templateSpans) {
+      const part = read(span.expression);
+      if (part === undefined) return undefined;
+      value += part + span.literal.text;
+    }
+    return value;
+  }
+  if (ts.isIdentifier(node)) {
+    const declaration = checker.getSymbolAtLocation(node)?.valueDeclaration;
+    if (declaration && ts.isVariableDeclaration(declaration) && declaration.parent.flags & ts.NodeFlags.Const) {
+      return read(declaration.initializer);
+    }
+  }
+  return undefined;
+}
+
+function findViolations(root) {
+  const owner = path.join(root, 'hidden-characters.ts');
+  const files = fs.readdirSync(root, { recursive: true, withFileTypes: true })
+    .filter(entry => entry.isFile())
+    .map(entry => path.join(entry.parentPath, entry.name))
+    .filter(file => file !== owner)
+    .sort();
+  const scripts = files.filter(file => /\.[cm]?[jt]sx?$/.test(file));
+  const program = ts.createProgram(scripts, { allowJs: true, noLib: true, noResolve: true, types: [] });
+  const checker = program.getTypeChecker();
+  const violations = [];
+  for (const file of program.getSourceFiles()) {
+    function visit(node) {
+      let pattern;
+      let flags;
+      if (ts.isRegularExpressionLiteral(node)) {
+        const literal = node.getText(file);
+        const end = literal.lastIndexOf('/');
+        pattern = literal.slice(1, end);
+        flags = literal.slice(end + 1);
+      } else if ((ts.isNewExpression(node) || ts.isCallExpression(node)) &&
+          namedCallee(node.expression).name === 'RegExp') {
+        pattern = staticString(node.arguments?.[0], checker);
+        flags = node.arguments?.[1] ? staticString(node.arguments[1], checker) : '';
+      }
+      if (pattern !== undefined && containsGuardedCharacter(pattern, flags)) {
+        const { line } = file.getLineAndCharacterOfPosition(node.getStart(file));
+        violations.push(path.relative(root, file.fileName) + ':' + (line + 1));
+      }
+      ts.forEachChild(node, visit);
+    }
+    visit(file);
+  }
+  const scriptFiles = new Set(scripts);
+  for (const file of files.filter(file => !scriptFiles.has(file))) {
+    const lines = fs.readFileSync(file, 'utf8').split('\n');
+    for (const [index, line] of lines.entries()) {
+      if (guardedCharacter.test(line)) {
+        violations.push(path.relative(root, file) + ':' + (index + 1));
+      }
+    }
+  }
+  return violations;
+}
+
+test('only the hidden character owner defines display patterns under src/', () => {
+  assert.deepEqual(findViolations(path.join(__dirname, '..', 'src')), []);
+});
+
+test('the inventory reports static guarded patterns and raw characters in non-code files', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hidden-character-inventory-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fixtures = [
+    ['nested-range', '/[[x]\\u2000-\\u2010]/v', true],
+    ['nested-member', '/[[x]--[[\\u200b]]]/v', true],
+    ['octal', '/\\255/', true],
+    ['octal-range', '/[\\254-\\256]/', true],
+    ['char-code', "RegExp(String['fromCharCode'](0x200b), 'u')", true],
+    ['code-point', "RegExp(String['fromCodePoint'](0x200b), 'u')", true],
+    ['parenthesized', "new (RegExp)('\\u200b', 'u')", true],
+    ['property', "new globalThis.RegExp('\\u200b', 'u')", true],
+    ['flagless-property', '/\\p{Cf}/', true],
+    ['flat-bracket', '/[[x]\\u2000-\\u2010]/', false],
+    ['backreference', '/(x)\\1/', false],
+    ['control-octal', '/\\011/', false],
+  ];
+  for (const [name, expression] of fixtures) {
+    fs.writeFileSync(path.join(root, name + '.cjs'), 'const pattern = ' + expression + ';\n');
+  }
+  fs.writeFileSync(path.join(root, 'examples.txt'), 'The spellings \\p{Cf} and \\u200b describe format characters.\n');
+  fs.writeFileSync(path.join(root, 'raw.txt'), 'A raw mark follows.\n' + String.fromCodePoint(0x200b) + '\n');
+
+  const expected = fixtures.filter(([, , reported]) => reported).map(([name]) => name + '.cjs:1');
+  expected.push('raw.txt:2');
+  assert.deepEqual(findViolations(root).sort(), expected.sort());
+});

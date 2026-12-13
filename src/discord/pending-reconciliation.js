@@ -51,7 +51,7 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
       const block = message => {
         const current = this.state.getMessage(message.id) || message;
         const scope = ownerHoldScope(this.state, current);
-        blockedOwners.add(ownerHoldKey(scope));
+        if (scope) blockedOwners.add(ownerHoldKey(scope));
         return scope;
       };
       let reconciliationRetryQueued = false;

@@ -1,6 +1,11 @@
 const NOT_EXECUTED_RECEIPT = 'accepted-not-executed';
 
-function createMessageRecoveryHandlers({ boardRefreshHandlers, topicPublicationHandlers, decisionHandlers, courierRouteHandlers, MESSAGE_STATES, COURIER_OUTCOMES, COURIER_RECEIPT_KINDS, TRANSPORT_RECEIPT_OUTCOME, TRANSPORT_RECEIPT_ATTEMPT, INTERACTION_TRANSPORT, INTERACTION_ORIGIN, DISPATCH_CLAIM_RECEIPT, isListenerRefusalText, parseJson, withMessageId, now, BindingError }) {
+function createMessageRecoveryHandlers({
+  boardRefreshHandlers, topicPublicationHandlers, decisionHandlers, courierRouteHandlers, MESSAGE_STATES, COURIER_OUTCOMES,
+  COURIER_RECEIPT_KINDS, TRANSPORT_RECEIPT_OUTCOME, TRANSPORT_RECEIPT_ATTEMPT, INTERACTION_TRANSPORT, INTERACTION_ORIGIN,
+  DISPATCH_CLAIM_RECEIPT, isListenerRefusalText, parseJson, withMessageId, now, BindingError,
+  holdReleaseResolution, releaseUncertainHold
+}) {
   // A listener's refusal is certain the session did not get the message, so attempts that all ended refused leave it unexecuted.
   function listenerRefusals(receipts) {
     const refusals = receipts.filter(receipt => receipt.kind === 'dispatch-not-submitted' && isListenerRefusalText(parseJson(receipt.detail, {}).error));
@@ -162,7 +167,10 @@ function createMessageRecoveryHandlers({ boardRefreshHandlers, topicPublicationH
     });
   },
   reconcileUncertain(messageId, resolution) {
-    if (!Object.hasOwn(UNCERTAIN_RESOLUTIONS, resolution)) throw new BindingError('resolution must be submitted, not_submitted or failed');
+    if (resolution === holdReleaseResolution) return releaseUncertainHold(this, messageId, { MESSAGE_STATES, BindingError });
+    if (!Object.hasOwn(UNCERTAIN_RESOLUTIONS, resolution)) {
+      throw new BindingError(`resolution must be submitted, not_submitted or ${holdReleaseResolution}`);
+    }
     return this.transaction(() => {
       const message = this.getMessage(messageId);
       if (!message) throw new BindingError('message is not uncertain');
