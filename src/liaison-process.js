@@ -4,6 +4,7 @@ const path = require('node:path');
 const { isUtf8 } = require('node:buffer');
 const { spawn } = require('node:child_process');
 const { finished } = require('node:stream');
+const { escapeHiddenCharacters } = require('../dist/hidden-characters');
 
 const SPARK_COMMAND = 'codex';
 const SPARK_EFFORT = 'low';
@@ -186,11 +187,6 @@ function observeModelRefusal(stdout, model) {
   };
 }
 
-function formatRefusedModel(name) {
-  return JSON.stringify(name).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, character =>
-    character.split('').map(unit => `\\u${unit.charCodeAt(0).toString(16).padStart(4, '0')}`).join(''));
-}
-
 async function runBoundedSpark({
   command, args, model, cwd, prompt, signal, timeoutMs, terminationGraceMs,
   outputGraceMs = PROVIDER_OUTPUT_GRACE_MS, spawnProcess = spawn, onSpawn
@@ -248,7 +244,7 @@ async function runBoundedSpark({
         return {
           ok: false,
           reason: MODEL_UNAVAILABLE,
-          guidance: `Your account cannot use ${label} ${formatRefusedModel(refusedModel)}. Set ${MODEL_SETTING} to a model your account can use.`
+          guidance: `Your account cannot use ${label} ${escapeHiddenCharacters(JSON.stringify(refusedModel))}. Set ${MODEL_SETTING} to a model your account can use.`
         };
       }
     }
