@@ -1306,8 +1306,8 @@ class DiscordGateway {
       if (this.stopping || !this.started) return;
       // Re-arm before the reads so a failed read does not end the poll.
       this.schedulePendingHandoffRecoveryPoll();
-      this.refusedThreadRecovery.discover();
-      this.townHallHoldRecovery.discover();
+      guardListener('refused thread discovery', () => this.refusedThreadRecovery.discover(), this.logger)();
+      guardListener('town hall hold discovery', () => this.townHallHoldRecovery.discover(), this.logger)();
       const pendingHandoffChannels = new Set(this.state.listPendingOrdinaryHandoffChannels?.() || []);
       for (const binding of this.state.listBindings?.() || []) {
         this.wakeThreadDiscovery(binding);
