@@ -2,7 +2,7 @@
 
 const { MESSAGE_STATES, READINESS } = require('../state');
 const { OWNER_BLOCKING_STATES, deliveryRouteId, hasCurrentNativeAcknowledgment, isDiscordId, nativeOwnerKey,
-  ownerHoldCovers, unreadyThreadHold } = require('./owner-hold');
+  unreadyThreadHold } = require('./owner-hold');
 
 const HOLD_REASON = Object.freeze({
   UNCERTAIN: 'uncertain_delivery',
@@ -52,21 +52,26 @@ function listHeldSessions(state, messages, notSubmitted, decoded, compareDiscord
     sessions.set(key, rows);
   }
   const result = [];
-  for (const [ownerKey, rows] of sessions) {
+  for (const rows of sessions.values()) {
     const precedes = (a, b) => isDiscordId(a.id) && isDiscordId(b.id)
       ? compareDiscordIds(a.id, b.id) : a.createdAt.localeCompare(b.createdAt);
     rows.sort((a, b) => precedes(a.message, b.message));
-    const index = rows.findIndex(row => row.hold);
-    if (index < 0) continue;
-    const { message, hold } = rows[index];
-    const deliveryChannelId = deliveryRouteId(message);
-    const scope = { ownerKey, threadId: hold.reason === HOLD_REASON.THREAD ? deliveryChannelId : undefined };
-    const waiting = rows.slice(index + 1).filter(row =>
-      row.message.state === MESSAGE_STATES.ACCEPTED && ownerHoldCovers(scope, row.message)).length;
-    result.push({
-      provider: message.provider, nativeId: message.nativeId, generation: message.generation,
-      messageId: message.id, channelId: message.channelId, deliveryChannelId, ...hold, waiting
-    });
+    let sessionHold;
+    const threadHolds = new Map();
+    for (const { message, hold } of rows) {
+      const deliveryChannelId = deliveryRouteId(message);
+      const threadHold = threadHolds.get(deliveryChannelId);
+      const predecessor = sessionHold || threadHold;
+      if (predecessor && message.state === MESSAGE_STATES.ACCEPTED) predecessor.waiting++;
+      if (!hold || (hold.reason === HOLD_REASON.THREAD && threadHold)) continue;
+      const entry = {
+        provider: message.provider, nativeId: message.nativeId, generation: message.generation,
+        messageId: message.id, channelId: message.channelId, deliveryChannelId, ...hold, waiting: 0
+      };
+      result.push(entry);
+      if (hold.reason === HOLD_REASON.THREAD) threadHolds.set(deliveryChannelId, entry);
+      else sessionHold ??= entry;
+    }
   }
   return result;
 }

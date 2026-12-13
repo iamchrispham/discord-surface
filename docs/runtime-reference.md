@@ -1095,16 +1095,18 @@ An uncertain delivery holds the whole session until it settles. Use
 acknowledgment or reply before the queue advances. Use `--resolution not_submitted` only when
 it is safe to resend, since the Gateway retries the earlier message before later ones. The command
 wakes a compatible running Gateway after saving the resolution and reports the result in
-`gatewayWake`. If the Gateway is stopped, the next startup reads the resolution. Stop or
-restart a running Gateway that does not support the wake before changing the resolution. A
-separate operator release that leaves an uncertain delivery open is planned.
+`gatewayWake`. When the command cannot verify a compatible running Gateway, it still saves the
+resolution. A running Gateway rechecks waiting messages within 60 seconds. A stopped Gateway
+reads the resolution on startup. A planned follow-up will let the operator release the hold
+without settling the uncertain message. A late reply after release will reference its source message.
 
-`status` lists each session's first visible blocker under `heldSessions`, with the
-message and route, reason, waiting age, number of later messages it holds, and recovery
-command or `automatic`. For an unsent thread message, waiting age starts when the message
-was accepted. The existing `held` list includes notice details. A failed store read can hold
-the queue before the store can show the reason. The Gateway logs that hold and reads again
-after one second, then doubles the interval up to 60 seconds as long as reads keep failing.
+`status` lists the visible blockers for each session under `heldSessions`, including the
+first blocker on each unready thread. Each entry gives the message and route, reason, waiting
+age, number of later messages it holds, and recovery command or `automatic`. A waiting message
+is counted once. For an unsent thread message, waiting age starts when the message was accepted.
+The existing `held` list includes notice details. When a store read fails, the Gateway logs
+the hold and retries once per session. The first retry waits one second and the interval doubles
+up to 60 seconds as long as reads keep failing.
 
 A recovery pass leaves a live refusal retry timer in charge of the refused message until its wait
 expires. The first wait is one second, and later waits use the existing backoff. Stopping the

@@ -7,6 +7,13 @@ function createGatewayProcessInspection(cliFilename) {
     return execFileSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8' });
   }
 
+  function readProcessIdentity(pid) {
+    const identity = execFileSync('ps', ['-p', String(pid), '-o', 'lstart=', '-o', 'command='],
+      { encoding: 'utf8', env: { ...process.env, LC_ALL: 'C' } }).trimStart();
+    const start = identity.match(/^\w+\s+\w+\s+\d+\s+\d\d:\d\d:\d\d\s+\d{4}\s+/)?.[0];
+    return { startedAt: Date.parse(start?.trim()), command: start ? identity.slice(start.length) : '' };
+  }
+
   function pidMatches(value, stateDir, db, command) {
     if (!value || value.command !== 'run' || value.stateDir !== stateDir) return false;
     try {
@@ -56,7 +63,17 @@ function createGatewayProcessInspection(cliFilename) {
     }
 
     let command;
-    try { command = readProcessCommand(runtimePid); }
+    try {
+      if (value.startedAt == null) command = readProcessCommand(runtimePid);
+      else {
+        const identity = readProcessIdentity(runtimePid);
+        const recordedAt = Date.parse(value.startedAt);
+        if (!Number.isFinite(recordedAt) || !(identity.startedAt <= recordedAt)) {
+          return { state: 'unknown', pid: runtimePid, connection: 'unknown', reason: 'pid-owner-mismatch' };
+        }
+        command = identity.command;
+      }
+    }
     catch { return { state: 'unknown', pid: runtimePid, connection: 'unknown', reason: 'process-inspection-failed' }; }
     if (!pidMatches(value, paths.stateDir, paths.db, command)) {
       return { state: 'unknown', pid: runtimePid, connection: 'unknown', reason: 'pid-owner-mismatch' };

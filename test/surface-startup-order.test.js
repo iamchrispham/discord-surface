@@ -120,7 +120,7 @@ test('startup retries an owner queue read failure before dispatching the queued 
     return listMessages(states, inputId);
   });
   t.mock.method(gateway.recoveryHandoff, 'retry', (key, task, ...failure) => {
-    if (key !== `owner hold 2003 codex:${CODEX_ID}`) return retry(key, task, ...failure);
+    if (key !== `owner hold codex:${CODEX_ID}`) return retry(key, task, ...failure);
     assert.equal(failure[0], locked);
     recheck = task;
   });
@@ -341,7 +341,7 @@ function failedSettlementFixture(t) {
   });
   finish();
   assert.equal(failOnce, false);
-  const retrySettlement = retries.get(`owner hold ${earlier.id} ${earlier.provider}:${earlier.nativeId}`);
+  const retrySettlement = retries.get(`owner hold ${earlier.provider}:${earlier.nativeId}`);
   assert.equal(typeof retrySettlement, 'function');
   return { state, earlier, started, retries, retrySettlement };
 }

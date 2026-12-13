@@ -165,16 +165,10 @@ function createRecoveryCommands({ required, openState, print, gatewayProcessStat
         });
         print({ messageId: result.message.id, state: result.message.state, duplicate: result.duplicate, gatewayWake });
       } else if (mode === 'message') {
-        const runtime = knownGatewayRuntime(paths, 'message custody');
-        const requiredCapability = GATEWAY_CAPABILITIES.ordinaryBindWake;
-        const live = runtime.state === 'running';
-        if (live && !runtime.capabilities.includes(requiredCapability)) {
-          throw new Error('running Gateway does not support message recovery wake; stop or restart it before recovery');
-        }
         const message = state.reconcileUncertain(required(args, 'message-id'), args.resolution);
-        const gatewayWake = requestGatewayRecovery(paths, {
-          ...(live ? { expectedPid: runtime.pid } : {}), requiredCapability
-        });
+        const wake = requestGatewayRecovery(paths, { requiredCapability: GATEWAY_CAPABILITIES.ordinaryBindWake });
+        const gatewayWake = wake.requested ? wake : { ...wake,
+          detail: 'Waiting messages move at the Gateway’s next recheck, within 60 seconds while it is running and able to deliver.' };
         print({ ...message, gatewayWake });
       }
       else print(state.recoverAfterRestart());

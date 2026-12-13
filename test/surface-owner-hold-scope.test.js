@@ -224,7 +224,7 @@ for (const entry of ['live', 'reconciliation']) {
     assert.deepEqual(sent(f), []);
     await tick(t, 1);
     assert.deepEqual(sent(f), ['101', '102']);
-    assert.match(logs[0], /recovery hand-off for owner hold 101 .* failed: one failed custody read/);
+    assert.match(logs[0], /recovery hand-off for owner hold codex:.* failed: one failed custody read/);
     assert.match(logs[1], /recovered after 1 second/);
   });
 }
@@ -315,12 +315,12 @@ for (const resolution of ['submitted', 'not_submitted']) {
   });
 }
 
-test('message recovery saves custody while stopped and refuses an older running Gateway', { timeout: 5000 }, async t => {
+test('message recovery saves custody with a stopped or unsupported Gateway', { timeout: 5000 }, async t => {
   const f = fixture(t); f.ready();
   outcomes(f, uncertain);
   await emit(f, '101');
   let output;
-  let runtime = { state: 'running', pid: 27, capabilities: [] };
+  let runtime;
   const { recover } = createRecoveryCommands({
     required: (args, key) => args[key], GATEWAY_CAPABILITIES,
     openState: () => ({ paths: {}, state: new SurfaceState(f.state.dbPath) }),
@@ -330,11 +330,42 @@ test('message recovery saves custody while stopped and refuses an older running 
       ...options, status: () => runtime, kill() { assert.fail('no signal should be requested'); }
     })
   });
-  const args = { 'message-id': '101', resolution: 'not_submitted' };
-  assert.throws(() => recover(args), /running Gateway does not support message recovery wake/);
-  assert.equal(f.state.getMessage('101').state, MESSAGE_STATES.UNCERTAIN);
-  runtime = { state: 'stopped' };
-  recover(args);
-  assert.equal(output.gatewayWake.reason, 'gateway-not-running');
-  assert.equal(f.state.getMessage('101').state, MESSAGE_STATES.ACCEPTED);
+  for (const [nextRuntime, reason] of [
+    [{ state: 'running', pid: 27, capabilities: [] }, 'gateway-wake-unsupported'],
+    [{ state: 'stopped' }, 'gateway-not-running']
+  ]) {
+    runtime = nextRuntime;
+    recover({ 'message-id': '101', resolution: 'not_submitted' });
+    assert.equal(output.gatewayWake.reason, reason);
+    assert.match(output.gatewayWake.detail, /next recheck, within 60 seconds/);
+    assert.equal(f.state.getMessage('101').state, MESSAGE_STATES.ACCEPTED);
+    assert.equal(f.state.claimDispatch('101').claimed, true);
+    f.state.markUncertain('101', new Error('fixture'));
+  }
 });
+
+for (const resolution of ['submitted', 'not_submitted']) {
+  test(`the owner recheck reads a ${resolution} resolution committed without a wake`, { timeout: 5000 }, async t => {
+    clock(t);
+    const f = fixture(t); f.ready();
+    outcomes(f, uncertain);
+    await emit(f, '101');
+    await emit(f, '102');
+    for (const delay of [1000, 2000, 4000, 8000, 16000, 32000]) await tick(t, delay);
+    const store = new SurfaceState(f.state.dbPath);
+    try {
+      if (resolution === 'submitted') {
+        const { provider, nativeId, generation } = store.getMessage('101');
+        store.receipt('101', NATIVE_ACK_RECEIPT, { provider, nativeId, generation });
+      }
+      store.reconcileUncertain('101', resolution);
+    } finally {
+      store.close();
+    }
+    assert.deepEqual(sent(f), ['101']);
+    await tick(t, 59_999);
+    assert.deepEqual(sent(f), ['101']);
+    await tick(t, 1);
+    assert.deepEqual(sent(f), resolution === 'submitted' ? ['101', '102'] : ['101', '101', '102']);
+  });
+}
