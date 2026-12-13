@@ -26,7 +26,8 @@ function acknowledgeNotifications(state, ids) {
 
 function listenerWakeFixture(t, { post, probe } = {}) {
   const dir = fs.mkdtempSync('/tmp/claude-reoffer-wake-');
-  const state = new SurfaceState(path.join(dir, 'surface.sqlite'));
+  const db = path.join(dir, 'surface.sqlite');
+  const state = new SurfaceState(db);
   const endpoint = path.join(dir, 'listener.sock');
   const secretFile = path.join(dir, 'unused');
   fs.writeFileSync(secretFile, 'DISCORD_TOKEN=disposable-test-token\n', { mode: 0o600 });
@@ -62,10 +63,11 @@ function listenerWakeFixture(t, { post, probe } = {}) {
   gateway.transportReady = true;
   const errors = [];
   const controllers = [];
+  const reopenedStates = [];
   let elapsed = 0;
-  const createWake = () => {
+  const createWake = (currentGateway = gateway) => {
     const controller = createBindingWakeController({
-      getGateway: () => gateway, isReady: () => gateway.ready,
+      getGateway: () => currentGateway, isReady: () => gateway.ready,
       isTransportReady: () => gateway.transportReady, isStopping: () => gateway.stopping,
       probeClaudeChannel: probe,
       elapsed: () => elapsed,
@@ -81,11 +83,23 @@ function listenerWakeFixture(t, { post, probe } = {}) {
     await gateway.stop();
     await drained;
     await listener?.stop();
+    for (const reopened of reopenedStates) reopened.close();
     state.close();
     fs.rmSync(dir, { recursive: true, force: true });
   });
   return {
     dir, gateway, state, wake, createWake, errors,
+    async restartScan() {
+      await Promise.all(controllers.map(controller => controller.stop()));
+      const reopened = new SurfaceState(db);
+      reopenedStates.push(reopened);
+      reopened.recoverAfterRestart();
+      const restarted = createWake({ state: reopened, providers: gateway.providers });
+      restarted.start();
+      await restarted.wait();
+      assert.deepEqual(errors, []);
+      return restarted;
+    },
     elapse(ms) {
       elapsed += ms;
       t.mock.timers.tick(ms);

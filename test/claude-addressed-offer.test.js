@@ -13,10 +13,10 @@ const OTHER = '33333333-3333-4333-8333-333333333333';
 const FIRST_ACK = { recorded: true, duplicate: false };
 const DUPLICATE_ACK = { recorded: false, duplicate: true };
 
-function submit(f) {
+function submit(f, original = ORIGINAL) {
   f.enqueue(MESSAGE);
   assert.equal(f.state.claimDispatch(MESSAGE).claimed, true);
-  assert.equal(f.state.markSubmitted(MESSAGE, null, null, ORIGINAL).state, 'submitted');
+  assert.equal(f.state.markSubmitted(MESSAGE, null, null, original).state, 'submitted');
 }
 
 function notify(received) {
@@ -47,6 +47,7 @@ async function legacyTakeover(t, { checkedListenerSupportsAddresses, loseReply }
       const reply = await postUnixJson(endpoint, event, options);
       assert.equal(reply.statusCode, 202);
       if (loseReply) throw Object.assign(new Error('response lost'), { wrote: true });
+      f.wake.request();
       return reply;
     }
   });
@@ -103,38 +104,67 @@ test('a legacy listener verified after a lost reply is skipped after cache evict
   });
   assert.equal(probeCount(), 2);
   await sendOtherNotifications(f, 64);
+  f.wake.start();
+  await f.wake.wait();
+  assert.deepEqual(addresses, [target], 'the current controller does not offer again');
   await f.trigger();
+  assert.deepEqual(addresses, [target], 'a wake does not offer again');
+  const restarted = await f.restartScan();
+  assert.deepEqual(addresses, [target], 'a restart does not offer again');
   assert.deepEqual(messageNotifications(), [MESSAGE]);
-  assert.deepEqual(addresses, [target]);
   const [receipt] = f.reofferOutcomes();
   assert.deepEqual([receipt.outcome, receipt.listenerInstanceId, receipt.verifiedAfterPost], ['uncertain', target, replacement]);
+
+  const later = [];
+  const listener = await f.replaceListener(notify(later));
+  restarted.start();
+  await restarted.wait();
+  assert.deepEqual(addresses, [target, listener.listenerInstanceId]);
+  assert.deepEqual(later, [MESSAGE]);
 });
 
 test('a legacy listener that confirmed delivery is skipped after cache eviction', { timeout: 10000 }, async t => {
   const { f, addresses, target, replacement, probeCount, messageNotifications } = await legacyTakeover(t, {
     checkedListenerSupportsAddresses: false, loseReply: false
   });
-  assert.equal(probeCount(), 1);
+  assert.ok(probeCount() > 1, 'the queued wake checked the replacement');
+  assert.deepEqual(f.reofferOutcomes().map(row => row.outcome), ['submitted']);
   await sendOtherNotifications(f, 64);
+  f.wake.start();
+  await f.wake.wait();
+  assert.deepEqual(addresses, [target], 'the current controller does not offer again');
   await f.trigger();
+  assert.deepEqual(addresses, [target], 'a wake does not offer again');
+  await f.restartScan();
+  assert.deepEqual(addresses, [target], 'a restart does not offer again');
   assert.deepEqual(messageNotifications(), [MESSAGE]);
-  assert.deepEqual(addresses, [target]);
   const [receipt] = f.reofferOutcomes();
   assert.deepEqual([receipt.outcome, receipt.listenerInstanceId, receipt.recipientListenerInstanceId], ['submitted', target, replacement]);
 });
 
-test('receipt history scopes past offers to the correct listener and outcome', { timeout: 10000 }, async t => {
+test('receipt history scopes past offers to the correct listener and outcome', async t => {
   const now = Date.now();
   const attempt = (listener = CHECKED) => ['attempt', listener];
   const outcome = (status, listener = CHECKED, extra = {}) => ['outcome', listener, { outcome: status, finishedAtMs: 0, ...extra }];
   const scenarios = [
     { name: 'a receipt for a prior generation is ignored', rows: [['attempt', CHECKED, { generation: 0 }]], eligible: true },
+    { name: 'a receipt for another session is ignored', rows: [['attempt', CHECKED, { nativeId: OTHER }]], eligible: true },
+    { name: 'an invalid listener identity on a refusal is ignored', rows: [
+      attempt('invalid'), outcome('not_submitted', 'invalid', { addressRefused: true, finishedAtMs: now })
+    ], eligible: true },
     { name: 'a later refusal does not clear two overlapping attempts', rows: [attempt(), attempt(), outcome('not_submitted')] },
+    { name: 'an interrupted attempt keeps its target closed', rows: [attempt()] },
     { name: 'a no-write result does not identify a recipient', rows: [outcome('not_submitted', OTHER, {
       verifiedAfterPost: CHECKED, recipientListenerInstanceId: CHECKED
     })], eligible: true },
     { name: 'a suppressed delivery closes the recipient even if the target differs', rows: [
       attempt(OTHER), outcome('duplicate_suppressed', OTHER, { recipientListenerInstanceId: CHECKED })
+    ] },
+    { name: 'a confirmed delivery closes the recipient even if the target differs', rows: [
+      attempt(OTHER), outcome('submitted', OTHER, { recipientListenerInstanceId: CHECKED })
+    ] },
+    { name: 'a legacy follow-up closes the verified listener even if the target differs', rows: [
+      attempt(OTHER), outcome('uncertain', OTHER, { verifiedAfterPost: CHECKED })
     ] },
     { name: 'uncertainty with an unexpected refusal marker does not delay other listeners', rows: [
       attempt(OTHER), outcome('uncertain', OTHER, { addressRefused: true, finishedAtMs: now })
@@ -142,29 +172,84 @@ test('receipt history scopes past offers to the correct listener and outcome', {
     { name: 'an address refusal does not borrow a newer attempt to delay another listener', rows: [
       attempt(ORIGINAL), attempt(OTHER), outcome('not_submitted', ORIGINAL, { addressRefused: true, finishedAtMs: now })
     ], eligible: true },
+    { name: 'a newer attempt supersedes an earlier address refusal delay', rows: [
+      attempt(OTHER), outcome('not_submitted', OTHER, { addressRefused: true, finishedAtMs: now }), attempt(ORIGINAL)
+    ], eligible: true },
     { name: 'another listener’s refusal does not clear an interrupted attempt', rows: [
       attempt(), attempt(OTHER), outcome('not_submitted', OTHER)
     ] },
     { name: 'a no-write result without its attempt does not delay an offer', rows: [
       outcome('not_submitted', CHECKED, { finishedAtMs: now })
     ], eligible: true },
-    { name: 'an uncertain result keeps its target closed after the retry interval', rows: [attempt(), outcome('uncertain')] }
+    { name: 'an uncertain result keeps its target closed after the retry interval', rows: [attempt(), outcome('uncertain')] },
+    { name: 'a confirmed outcome keeps its target closed', rows: [attempt(), outcome('submitted')] },
+    { name: 'a recorded original stays closed', rows: [], original: CHECKED },
+    { name: 'a recorded native acknowledgment prevents another offer', rows: [], prepare(state) {
+      assert.deepEqual(acknowledgeNotifications(state, [MESSAGE]), [FIRST_ACK]);
+    } },
+    { name: 'an unreadable refusal time does not defer the offer', rows: [
+      attempt(), outcome('not_submitted', CHECKED, { finishedAtMs: now })
+    ], eligible: true, prepare(state) {
+      state.db.prepare('UPDATE receipts SET created_at=? WHERE discord_id=? AND kind=?')
+        .run('invalid', MESSAGE, 'claude-reoffer-outcome');
+    } },
+    { name: 'ordinary no-write preserves the retry window', rows: [
+      attempt(), outcome('not_submitted', CHECKED, { finishedAtMs: now })
+    ], retry: 1000 },
+    { name: 'an unmarked refusal does not delay another listener', rows: [
+      attempt(OTHER), outcome('not_submitted', OTHER, { finishedAtMs: now })
+    ], eligible: true },
+    { name: 'a marked refusal delays a different listener', rows: [
+      ['attempt', OTHER, { addressRefusals: 2 }],
+      outcome('not_submitted', OTHER, { addressRefused: true, finishedAtMs: now })
+    ], retry: 4000 }
   ];
-  for (const { name, rows, eligible } of scenarios) {
-    await t.test(name, async subtest => {
-      subtest.mock.timers.enable({ apis: ['setTimeout', 'Date'], now });
-      const f = listenerWakeFixture(subtest);
-      const received = [];
-      const listener = await f.replaceListener(notify(received));
-      listener.listenerInstanceId = CHECKED;
-      submit(f);
-      const { nativeId, generation } = f.state.getMessage(MESSAGE);
-      for (const [kind, listenerInstanceId, extra] of rows) {
-        f.state.receipt(MESSAGE, `claude-reoffer-${kind}`, { nativeId, generation, listenerInstanceId, ...extra });
-      }
-      await f.trigger();
-      assert.deepEqual(received, eligible ? [MESSAGE] : []);
-    });
+  for (const { name, rows, eligible, original, retry, prepare } of scenarios) {
+    for (const moment of ['current scan', 'later wake', 'restart']) {
+      await t.test(`${name} on ${moment}`, { timeout: 10000 }, async subtest => {
+        subtest.mock.timers.enable({ apis: ['setTimeout', 'Date'], now });
+        const addresses = [];
+        const received = [];
+        const f = listenerWakeFixture(subtest, {
+          post(endpoint, event, options) {
+            addresses.push(options.offerTarget);
+            return postUnixJson(endpoint, event, options);
+          }
+        });
+        const listener = await f.replaceListener(notify(received));
+        listener.listenerInstanceId = CHECKED;
+        if (moment === 'later wake') {
+          f.wake.start();
+          await f.wake.wait();
+        }
+        submit(f, original);
+        const { nativeId, generation } = f.state.getMessage(MESSAGE);
+        const record = ([kind, listenerInstanceId, extra]) => {
+          f.state.receipt(MESSAGE, `claude-reoffer-${kind}`, { nativeId, generation, listenerInstanceId, ...extra });
+        };
+        rows.forEach(record);
+        prepare?.(f.state);
+
+        let active = f.wake;
+        if (moment === 'restart') active = await f.restartScan();
+        else if (moment === 'later wake') await f.trigger();
+        else {
+          active.start();
+          await active.wait();
+        }
+        assert.deepEqual(addresses, eligible ? [CHECKED] : [], 'offers while the receipt applies');
+        assert.deepEqual(received, eligible ? [MESSAGE] : []);
+        if (retry) {
+          f.elapse(retry - 1);
+          await active.wait();
+          assert.deepEqual(addresses, [], 'no offer before the recorded retry is due');
+          f.elapse(1);
+          await active.wait();
+          assert.deepEqual(addresses, [CHECKED], 'one offer when the recorded retry is due');
+          assert.deepEqual(received, [MESSAGE]);
+        }
+      });
+    }
   }
 });
 
@@ -336,10 +421,9 @@ test('address refusal survives a restart and schedules one notification to the a
   assert.deepEqual(selected, []);
   assert.deepEqual(replacement, []);
   assert.deepEqual(f.reofferOutcomes().map(row => [row.outcome, row.addressRefused]), [['not_submitted', true]]);
-  await f.wake.stop();
-  const restarted = f.createWake();
-  restarted.start();
-  await restarted.wait();
+  await f.trigger();
+  assert.equal(replies.length, 1, 'an early wake still waits for the recorded refusal');
+  const restarted = await f.restartScan();
   f.elapse(999);
   await restarted.wait();
   assert.equal(replies.length, 1);
