@@ -4,6 +4,8 @@ const { caughtError } = require('./recovery-fetch');
 const { discordIdAt } = require('./thread-enrollment');
 const { scanStartupThreads } = require('./startup-thread-enrollment');
 
+const STARTUP_DISCONNECT = 'startup-disconnect';
+
 function createGatewayLifecycleHandlers({
   readSecret,
   recoveryError,
@@ -20,9 +22,13 @@ function createGatewayLifecycleHandlers({
   DEFERRED_HANDOFF_RECOVERY_INITIAL_DELAY_MS,
   LIVE_CHECKPOINT_RETRY_INITIAL_DELAY_MS
 }) {
+  const stoppedGateways = new WeakSet();
   return {
     async start(secretFile) {
     if (this.stopping) throw new Error('Discord gateway is stopping');
+    if (stoppedGateways.has(this)) {
+      throw new Error('A stopped Discord Gateway cannot be started again. Create a new Gateway.');
+    }
     if (this.startPromise) return this.startPromise;
     const epoch = ++this.lifecycleEpoch;
     this.ready = false;
@@ -53,6 +59,7 @@ function createGatewayLifecycleHandlers({
         if (marker && !handoff?.deferred) boundParents.push({ binding, marker });
       }
       await scanStartupThreads(this, boundParents, epoch, waitForRecoveryOperation);
+      const recoveryConnection = this.connectionEpoch;
       const recovery = await this.recoverTransport('startup', epoch);
       if (!this.isCurrentLifecycle(epoch)) throw recoveryError(CODEX_VALIDATION_KINDS.STOPPED, 'Discord startup was stopped during recovery');
       const unresolvedBindings = this.state.listBindings().filter(binding => binding.active && binding.readiness !== READINESS.READY);
@@ -83,6 +90,9 @@ function createGatewayLifecycleHandlers({
         unresolvedThreadEnrollments.every(enrollment =>
           [THREAD_STATES.PENDING, THREAD_STATES.GAP, THREAD_STATES.UNAVAILABLE].includes(enrollment.state));
       if (!aggregateRecoveryReady && !hasEndpointUnavailableBinding && !hasPersistedRecoveryHolds) {
+        if (recovery.state === 'stopped' && recoveryConnection !== this.connectionEpoch) {
+          throw recoveryError(STARTUP_DISCONNECT, 'Discord disconnected during startup intake recovery');
+        }
         throw new Error(`Discord intake recovery is ${aggregateRecoveryState}`);
       }
       if (hasEndpointUnavailableBinding) this.ready = true;
@@ -129,6 +139,7 @@ function createGatewayLifecycleHandlers({
   },
     async stop() {
     if (this.stopPromise) return this.stopPromise;
+    stoppedGateways.add(this);
     this.lifecycleEpoch += 1;
     this.connectionEpoch += 1;
     this.stopping = true;

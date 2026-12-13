@@ -22,7 +22,10 @@ function startup(t, recoveryOptions) {
   f.client.login = async () => {};
   f.state.ensureAutoEnrollmentMarker(f.parent.id, '1999');
   f.child.ownerId = 'operator';
-  return { ...f, start: () => f.gateway.start(secret) };
+  return Object.assign(f, {
+    start: () => f.gateway.start(secret),
+    startFresh: () => f.replaceStoppedGateway().start(secret)
+  });
 }
 
 function listing(...threads) {
@@ -280,7 +283,7 @@ test('stopping clears overflow discovery and a fresh start reads discoverable hi
   assert.equal(f.gateway.overflowThreadDiscoveries.size, 0);
   assert.equal(f.state.getMessage(message.id), null);
   stubListing(f, async () => listing(f.child));
-  await f.start();
+  await f.startFresh();
   await drainStartup(f);
   assert.deepEqual(f.dispatched.map(item => item.id), [message.id]);
 });
@@ -400,12 +403,11 @@ async function firstReadRefused(t, stage, refusal, origin) {
   await drainDiscovery(f);
   assert.equal(f.state.getThreadEnrollment(f.child.id)?.recoveredThroughId, f.child.id);
   assert.deepEqual(f.dispatched, []);
-  return {
-    ...f,
+  return Object.assign(f, {
     allowAccess() { refused = false; },
     requests: () => ({ lookups, reads }),
     dispatchedIds: () => f.dispatched.map(message => message.id)
-  };
+  });
 }
 
 async function cliJson(t, f, command, ...args) {
@@ -460,7 +462,7 @@ for (const origin of ['discovery', 'live enrollment']) {
       }
       const afterPolling = f.requests();
       await f.gateway.stop();
-      await f.start();
+      await f.startFresh();
       await drainStartup(f);
       const expected = {
         state: THREAD_STATES.UNAVAILABLE, backfill: 'unavailable',
@@ -860,7 +862,7 @@ test('a failed parent scan leaves both parents usable, recovers the other thread
   assert.equal(f.state.getMessage('4001')?.state, MESSAGE_STATES.REPLIED);
   assert.ok(logs.some(line => line.includes(f.parent.id) && line.includes('parent lookup unavailable')));
   await f.gateway.stop();
-  await f.start();
+  await f.startFresh();
   await drainStartup(f);
   assert.equal(listings, 2);
   assert.equal(f.state.getThreadEnrollment(f.child.id)?.adoptedThroughId, f.child.id);
@@ -888,7 +890,7 @@ test('bound parents in one server share a listing and retry it once on restart a
   assert.equal(requests, 1, 'parents must share the failed request');
   await f.gateway.stop();
   unavailable = false;
-  await f.start();
+  await f.startFresh();
   assert.equal(requests, 2, 'parents must share one fresh listing on the next start');
   assert.equal(f.state.getThreadEnrollment(f.child.id)?.parentChannelId, f.parent.id);
   assert.equal(f.state.getThreadEnrollment(siblingThread.id)?.parentChannelId, sibling.id);
@@ -932,7 +934,7 @@ test('startup skips discovery during a live handoff and scans the parent at the 
   } finally {
     handoffOwner.close();
   }
-  await f.start();
+  await f.startFresh();
   assert.equal(requests, 1);
   assert.equal(f.state.getThreadEnrollment(f.child.id)?.state, THREAD_STATES.READY);
 });

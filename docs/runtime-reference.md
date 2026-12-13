@@ -433,6 +433,17 @@ PID file exists, `stale` means the recorded process is gone, and `unknown` means
 owner identity cannot be verified. A `running` process reports `connection: unverified-live`. It
 does not claim a Discord connection.
 
+If a Discord disconnect interrupts startup intake recovery and causes it to fail, `run` prints
+`Discord disconnected during startup intake recovery` on stderr and exits with a nonzero code.
+A supervisor configured to restart on failure starts it again. Without one, start the Gateway
+again manually. The failed recovery sends no owed notices, replies, or reactions. A later start
+resumes that work from the same store and sends each owed item once. A start can return while
+Discord is still disconnected. A saved reply and an acknowledgment reaction can be sent before
+the connection is ready. A failure notice is sent once the connection is ready.
+When Discord closes the connection during login with a specific reason such as
+`Used disallowed intents`, startup reports that reason so you know what to fix.
+A stopped Gateway object refuses a second call to `start()`. Create a fresh object to start again.
+
 `status` prints the current state in full: `config`, `gateway`, `readiness`, `bindings` and
 `held`. Message and receipt history is a window, so the output does not grow with the store.
 `messages` holds every message in an unresolved state (`accepted`, `dispatching`, `uncertain`,
