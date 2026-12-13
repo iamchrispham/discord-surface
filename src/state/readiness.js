@@ -1,9 +1,8 @@
 'use strict';
 
-const { globalRefusalPause, listThreadRefusals, nextRefusalTry } = require('../../dist/state/thread-enrollment/refusals');
-
 function createReadinessHandlers({ parseJson, THREAD_STATES, MESSAGE_STATES, RECOVERY_LIMITS }) {
   function getReadiness(unreadable) {
+    const { globalRefusalPause, listThreadRefusals, nextRefusalTry } = require('../../dist/state/thread-enrollment/refusals');
     const config = this.getConfig();
     const bindings = this.listBindings(unreadable);
     const messageCounts = this.countMessagesByState();
