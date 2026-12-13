@@ -2,12 +2,11 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { DatabaseSync, backup } = require('node:sqlite');
 const { KINDS } = require('../agent-message');
 const { readinessFence } = require('./agent-completion');
 const { READINESS_RECEIPT_KIND, exactReadinessRepeats } = require('./readiness-receipts');
 const { acquireMaintenanceLock, otherStoreOpeners, removeOrReport } = require('./maintenance-lock');
-const { withinStoreReadDeadline } = require('./store-read-deadline');
+const { copyStore, createCopyTarget, openStore, refuseNonRegularStoreFiles, vacuumStoreInto } = require('./store-open');
 
 const JOURNAL_SUFFIXES = Object.freeze(['-journal', '-wal', '-shm']);
 // A discord id after every cutoff, so each candidate is also judged as if it arrived after recovery.
@@ -76,11 +75,14 @@ function survivingReceiptsMatch(original, compacted, removed) {
   return next.done === true;
 }
 
-// Only the opens are bounded: the checks after them read whole stores, and their time grows with the store.
+// Only the opens and their first reads are bounded: the checks after them read whole stores, and their time grows with the store.
 function verifyCompacted({ dbPath, outputPath, removed, before, inputs, readTimeoutMs }) {
   const failures = [];
-  const [original, compacted] = withinStoreReadDeadline('compact-store', () =>
-    [new DatabaseSync(dbPath, { readOnly: true }), new DatabaseSync(outputPath, { readOnly: true })], readTimeoutMs);
+  const readDeadline = { command: 'compact-store', timeoutMs: readTimeoutMs };
+  const original = openStore(dbPath, { readOnly: true, readDeadline });
+  let compacted;
+  try { compacted = openStore(outputPath, { readOnly: true, readDeadline }); }
+  catch (error) { original.close(); throw error; }
   try {
     const integrity = compacted.prepare('PRAGMA integrity_check').all().map(row => Object.values(row)[0]);
     if (integrity.length !== 1 || integrity[0] !== 'ok') failures.push(`integrity_check: ${integrity.slice(0, 3).join('; ')}`);
@@ -194,23 +196,32 @@ function swapIn({ dbPath, outputPath, identity, stamp }) {
 
 async function compactStore({ dbPath, swap = false, gatewayStatus, readTimeoutMs }) {
   if (!fs.existsSync(dbPath)) throw new Error(`state database is missing: ${dbPath}`);
+  // Before the lock, so a refused store gets no maintenance lock, even for a moment.
+  refuseNonRegularStoreFiles(dbPath);
   const lock = acquireMaintenanceLock(dbPath);
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const copyPath = `${dbPath}.compact-copy-${stamp}`;
   const outputPath = `${dbPath}.compact-${stamp}`;
+  // Only names this run created are removed, so a refused target is left as it was found.
+  const created = [];
+  const createTarget = file => {
+    onCopy(file, 'created', () => createCopyTarget(file));
+    created.push(file);
+  };
   try {
     assertGatewayStopped(gatewayStatus());
     assertAlone(dbPath);
-    const source = withinStoreReadDeadline('compact-store', () => new DatabaseSync(dbPath), readTimeoutMs);
+    const readDeadline = { command: 'compact-store', timeoutMs: readTimeoutMs };
+    // Its first read rolls back a hot journal before the identity is read or the copy reads any page.
+    const source = openStore(dbPath, { readDeadline });
     let identity;
     try {
-      // The first read rolls back a hot journal before the copy reads any page.
-      source.prepare('SELECT COUNT(*) FROM sqlite_master').get();
       identity = fileIdentity(dbPath);
-      await backup(source, copyPath);
+      createTarget(copyPath);
+      await copyStore(source, copyPath);
     } finally { source.close(); }
     const beforeBytes = fs.statSync(dbPath).size;
-    const copy = withinStoreReadDeadline('compact-store', () => new DatabaseSync(copyPath), readTimeoutMs);
+    const copy = openStore(copyPath, { readDeadline });
     let removed;
     let before;
     let inputs;
@@ -230,7 +241,8 @@ async function compactStore({ dbPath, swap = false, gatewayStatus, readTimeoutMs
         copy.exec('ROLLBACK');
         throw error;
       }
-      copy.prepare('VACUUM INTO ?').run(outputPath);
+      createTarget(outputPath);
+      vacuumStoreInto(copy, outputPath);
     } finally { copy.close(); }
     fs.rmSync(copyPath, { force: true });
     const checks = verifyCompacted({ dbPath, outputPath, removed, before, inputs, readTimeoutMs });
@@ -250,7 +262,7 @@ async function compactStore({ dbPath, swap = false, gatewayStatus, readTimeoutMs
     report.swapped = true;
     return report;
   } finally {
-    for (const file of [copyPath, outputPath]) {
+    for (const file of created) {
       for (const suffix of ['', ...JOURNAL_SUFFIXES]) removeOrReport(`${file}${suffix}`);
     }
     lock.release();

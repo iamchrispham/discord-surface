@@ -8,8 +8,13 @@ const AT_ENV = 'DISCORD_SURFACE_TEST_FIFO_SWAP_AT';
 const target = process.env[SWAP_ENV];
 
 const swapForFifo = (file, mode = '600') => {
-  fs.unlinkSync(file);
+  fs.rmSync(file, { force: true });
   execFileSync('mkfifo', ['-m', mode, file]);
+};
+
+// Set by a run that checks afterwards that every process the tests started has ended.
+const recordPid = pid => {
+  if (process.env.DISCORD_SURFACE_TEST_PID_LOG && pid) fs.appendFileSync(process.env.DISCORD_SURFACE_TEST_PID_LOG, `${pid}\n`);
 };
 
 // Preloaded into a process whose environment names a store, this turns that store into a FIFO
@@ -26,7 +31,7 @@ if (target && isMainThread) {
   const swapAt = (file, readOnly) => {
     const named = at?.prefix ? String(file).startsWith(target) : file === target;
     if (seen >= (at?.nth ?? 1) || !named || (at && readOnly === Boolean(at.readWrite)) || !fs.existsSync(file)) return;
-    if (++seen === (at?.nth ?? 1)) swapForFifo(file, at?.mode);
+    if (++seen === (at?.nth ?? 1)) swapForFifo(`${file}${at?.suffix ?? ''}`, at?.mode);
   };
   sqlite.DatabaseSync = class extends DatabaseSync {
     constructor(file, ...rest) {
@@ -43,8 +48,8 @@ if (target && isMainThread) {
   }
 }
 
-// at: { nth, prefix, readWrite, mode } swaps the nth read-only (or read-write) open of db, or with prefix of any path
-// starting with db, for a FIFO of mode (600 by default).
+// at: { nth, prefix, readWrite, mode, suffix } swaps the nth read-only (or read-write) open of db, or with prefix of any
+// path starting with db, for a FIFO of mode (600 by default); with suffix the FIFO goes at that path plus suffix instead.
 function fifoSwapEnvironment(db, at) {
   return { ...process.env, NODE_OPTIONS: `--require ${JSON.stringify(__filename)}`, [SWAP_ENV]: db,
     ...(at ? { [AT_ENV]: JSON.stringify(at) } : {}) };
@@ -68,20 +73,24 @@ const isFifo = () => {
   if (found) file = found;
   return Boolean(found);
 };
+const write = () => {
+  let fd;
+  if (prefix) isFifo();
+  try {
+    fs.chmodSync(file, 0o600);
+    fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK);
+  }
+  catch (error) { finish(error.code === 'ENXIO' ? 'no-reader' : 'error ' + error.code); }
+  fs.closeSync(fd);
+  finish('freed-reader');
+};
+// A writer told on stdin that its command has ended writes then instead of waiting out the hold.
+if (process.argv[4] === 'early') process.stdin.once('data', write).resume();
 const started = Date.now();
 const poll = setInterval(() => {
   if (isFifo()) {
     clearInterval(poll);
-    setTimeout(() => {
-      let fd;
-      try {
-        fs.chmodSync(file, 0o600);
-        fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK);
-      }
-      catch (error) { finish(error.code === 'ENXIO' ? 'no-reader' : 'error ' + error.code); }
-      fs.closeSync(fd);
-      finish('freed-reader');
-    }, Number(hold));
+    setTimeout(write, Number(hold));
   } else if (Date.now() - started > Number(wait)) {
     clearInterval(poll);
     finish('no-fifo');
@@ -92,6 +101,7 @@ const poll = setInterval(() => {
 // waitMs bounds the wait for the FIFO itself, for a swap that is refused and removed before the probe can see it.
 function startFifoProbe(file, holdMs, waitMs = 20000) {
   const probe = spawn(process.execPath, ['-e', PROBE, file, String(holdMs), String(waitMs)], { stdio: ['ignore', 'pipe', 'inherit'] });
+  recordPid(probe.pid);
   let output = '';
   probe.stdout.on('data', chunk => { output += chunk; });
   return new Promise((resolve, reject) => {
@@ -100,4 +110,19 @@ function startFifoProbe(file, holdMs, waitMs = 20000) {
   });
 }
 
-module.exports = { fifoSwapEnvironment, startFifoProbe };
+// startFifoProbe that also opens the FIFO to write at once after writeNow(), so a test whose command has ended need not
+// wait out the hold. It exits by itself within 30 s.
+function startFifoWriter(file, holdMs, waitMs = 0) {
+  const writer = spawn(process.execPath, ['-e', PROBE, file, String(holdMs), String(waitMs), 'early'], { stdio: ['pipe', 'pipe', 'inherit'] });
+  recordPid(writer.pid);
+  let output = '';
+  writer.stdout.on('data', chunk => { output += chunk; });
+  writer.stdin.on('error', () => {});
+  const result = new Promise((resolve, reject) => {
+    writer.once('error', reject);
+    writer.once('close', () => resolve(output));
+  });
+  return { result, writeNow: () => writer.stdin.end('now') };
+}
+
+module.exports = { fifoSwapEnvironment, recordPid, startFifoProbe, startFifoWriter };

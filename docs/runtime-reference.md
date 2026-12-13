@@ -425,7 +425,9 @@ of its attempt. The command reads the store in a child process. When that read h
 after 15 seconds, the command kills the child, prints
 `discord-surface: courier database read timed out after 15000 ms` and exits 1, so a store path
 swapped for a FIFO after its check cannot hold the command forever. If the command itself is killed
-before then, the child ends itself 5 seconds after the 15 second bound.
+before then, the child ends itself 5 seconds after the 15 second bound. A store, journal or
+write-ahead log that is not a regular file is refused before the child starts, as described under
+[A store file that is not a regular file](#a-store-file-that-is-not-a-regular-file).
 
 `status` includes a `gateway` process object. Its `state` is `running` only when the runtime PID
 file and the matching `ps` command identify this adapter and state directory. `stopped` means no
@@ -471,23 +473,30 @@ store that has run for months that is hundreds of megabytes, so redirect it to a
 
 `compact-store`, run as the README describes, opens the store to copy it, opens that copy
 read-write to remove the repeated receipts, opens the store and its compacted copy read-only to
-check the result, and opens the compacted copy once more as this release would. Each of those five
-opens has a 15 second limit. When one has not returned by then, as happens when its path is
+check the result, and opens the compacted copy once more as this release would. A store, journal
+or write-ahead log that is not a regular file is refused before the lock is taken, as described
+under [A store file that is not a regular file](#a-store-file-that-is-not-a-regular-file). Each of
+the five opens has a 15 second limit, which also covers its first read, where SQLite reads
+`-journal` and `-wal`. When one has not returned by then, as happens when one of those files is
 swapped for a FIFO after the command checks it, the command prints
 `discord-surface: compact-store database read timed out after 15000 ms` and ends itself with
-SIGKILL, so a shell reports exit status 137. A read-write open waits like this only on a FIFO the
-user cannot write, because SQLite then retries it read-only. On one the user can write it fails at
-once with `disk I/O error`. A run ended this way has not changed the store. It leaves
-`surface.sqlite.maintenance`, and any copy it had started: `surface.sqlite.compact-copy-<time>` or
-`surface.sqlite.compact-<time>`. As after any killed run, the next run refuses until the lock is
-removed. It does not use a left-over copy again, and the copy can be deleted. The work after the
-opens has no limit, because its time grows with the store. That includes the two copy steps, the
-SQLite backup that writes `surface.sqlite.compact-copy-<time>` and the `VACUUM INTO` that writes
-`surface.sqlite.compact-<time>`, since each opens its file and copies into it in one step. If that
-file is swapped for a FIFO the user cannot write, the step waits without end and prints nothing.
-The store is unchanged. Ctrl-C stops the command and leaves the lock and the FIFO, plus
-`compact-copy-<time>`, complete but with its repeated receipts already removed, when the wait was
-in `VACUUM INTO`, and they are cleared the same way. With
+SIGKILL, so a shell reports exit status 137. A run ended this way has not changed the store. It
+leaves `surface.sqlite.maintenance`, and any copy it had started:
+`surface.sqlite.compact-copy-<time>` or `surface.sqlite.compact-<time>`. As after any killed run,
+the next run refuses until the lock is removed. It does not use a left-over copy again, and the
+copy can be deleted. The work after the opens has no limit, because its time grows with the
+store. That includes the two copy steps, the SQLite backup that writes
+`surface.sqlite.compact-copy-<time>` and the `VACUUM INTO` that writes
+`surface.sqlite.compact-<time>`, since each opens its file and copies into it in one step. So the
+command first makes each of those files as its own new empty file. When anything is already at
+that name, a FIFO included, the run fails at once with
+`discord-surface: <file> could not be created (<reason>); nothing was replaced`, where the reason
+is the line above for a file that is not a regular file and `EEXIST` otherwise. It leaves what it
+found at the name, removes its lock and changes nothing else. A file swapped for a FIFO after the
+command made it still makes that step wait without end, printing nothing, and the store is
+unchanged. Ctrl-C stops the command and leaves the lock and the FIFO, plus `compact-copy-<time>`,
+complete but with its repeated receipts already removed, when the wait was in `VACUUM INTO`, and
+they are cleared the same way. With
 `--swap`, a compacted copy that is not a regular file when it is synced, a directory included, is
 refused with `is not a regular file; nothing was replaced`, and one that cannot be opened for that
 sync fails with `could not be opened for its sync (<code>); nothing was replaced`. A copy gone
@@ -523,6 +532,38 @@ under Delivery and recovery. A `dispatch_failed` message is never tried again, n
 restart or a reconnect, and the refusal ends a timed retry already queued for it. The provider observes only
 the matching session JSONL file and does not select a task by name, newest activity, directory,
 or process ID. The runtime never adds approval bypass flags.
+
+### A store file that is not a regular file
+
+Every command that opens the store first checks the store path and the `-journal` and `-wal`
+files beside it, because SQLite reads each of them when it exists and a read of a FIFO waits for
+a writer that may never come. When one of them exists and is not a regular file, the command
+prints a line such as
+
+```text
+discord-surface: the store could not be opened: /path/to/surface.sqlite-journal is a FIFO, not a regular file
+```
+
+and exits 1 at once. The line names the file and says what it is: `a FIFO`, `a directory`,
+`a socket`, `a device` or `something else`. A store path that is a link is followed, and its
+target is checked. The refused command creates, changes and removes nothing, so it leaves no
+lock, PID file or copy. `courier-guard` writes the same reason to stderr without the
+`discord-surface: ` prefix and exits 2, as for its other startup failures. Remove or rename the
+file the line names, then run the command again. A store that does not exist yet is not refused
+here: a command that creates the store still creates it, and the others report it missing as
+before.
+
+The Gateway does the same at every start. `start` and `run` print that line and exit 1 before
+they take the singleton lock or open a connection to Discord. The Gateway does not retry, because
+the file stays wrong until someone removes it. A supervisor that restarts it on failure gets the
+same line and exit at each restart until then.
+
+The check runs just before the open, so a file swapped for a FIFO between the two is not caught.
+`peer-result`, `courier-input` and `compact-store` give their opens, and the first read where
+SQLite reads `-journal` and `-wal`, a 15 second limit, and end with
+`discord-surface: <command> database read timed out after 15000 ms`. Every other command opens
+the store read-write with no limit, the Gateway included, and can then wait until it is stopped.
+Ctrl-C or a signal to its process stops it, and the store is unchanged.
 
 ### Claude Channels configuration
 
@@ -2065,9 +2106,12 @@ and older schemas are refused without creation or migration. Result text remains
 data. A successful inspection does not prove native pickup, active-turn steering or MCP
 adoption.
 
-Opening the store has a 15 second limit. When the open has not returned by then, as happens when
-the store path is swapped for a FIFO after the command checks it, the command prints
+A store, journal or write-ahead log that is not a regular file is refused at once, as described
+under [A store file that is not a regular file](#a-store-file-that-is-not-a-regular-file).
+Opening the store and its first read, where SQLite reads `-journal` and `-wal`, have a 15 second
+limit together. When they have not returned by then, as happens when one of those files is
+swapped for a FIFO after the command checks it, the command prints
 `discord-surface: peer-result database read timed out after 15000 ms`, prints nothing on stdout
-and ends itself with SIGKILL, so a shell reports exit status 137. The limit covers only the open.
-The schema check that follows reads the whole store and has no limit, so a large store is not cut
-short.
+and ends itself with SIGKILL, so a shell reports exit status 137. The limit covers only the open
+and that first read. The schema check that follows reads the whole store and has no limit, so a
+large store is not cut short.

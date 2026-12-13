@@ -1,0 +1,54 @@
+'use strict';
+
+const fs = require('node:fs');
+const { DatabaseSync, backup } = require('node:sqlite');
+const { StateCorruptError } = require('./errors');
+const { withinStoreReadDeadline } = require('./store-read-deadline');
+
+// SQLite opens or reads each of these when it exists, and on a FIFO that open or read can wait for a writer without end.
+const STORE_FILE_SUFFIXES = Object.freeze(['', '-journal', '-wal']);
+// The first read runs before SurfaceState sets its busy_timeout, so it waits on another writer's lock as long.
+const BUSY_TIMEOUT_MS = 5000;
+
+function fileKind(stat) {
+  if (stat.isFIFO()) return 'a FIFO';
+  if (stat.isDirectory()) return 'a directory';
+  if (stat.isSocket()) return 'a socket';
+  if (stat.isCharacterDevice() || stat.isBlockDevice()) return 'a device';
+  return 'something else';
+}
+
+// stat follows links, so a store behind a symlink still opens; a path stat cannot read is left to SQLite, which fails on it too.
+function refuseNonRegularStoreFiles(dbPath) {
+  for (const suffix of STORE_FILE_SUFFIXES) {
+    const file = `${dbPath}${suffix}`;
+    let stat;
+    try { stat = fs.statSync(file); } catch { continue; }
+    if (!stat.isFile()) throw new StateCorruptError(`the store could not be opened: ${file} is ${fileKind(stat)}, not a regular file`);
+  }
+}
+
+// With a deadline the first read runs inside it too, because SQLite reads -journal and -wal there, not in the open.
+function openStore(dbPath, { readOnly = false, readDeadline = null } = {}) {
+  refuseNonRegularStoreFiles(dbPath);
+  if (!readDeadline) return new DatabaseSync(dbPath, { readOnly });
+  return withinStoreReadDeadline(readDeadline.command, () => {
+    const db = new DatabaseSync(dbPath, { readOnly, timeout: BUSY_TIMEOUT_MS });
+    try { db.prepare('SELECT COUNT(*) FROM sqlite_master').get(); }
+    catch (error) { db.close(); throw error; }
+    return db;
+  }, readDeadline.timeoutMs);
+}
+
+// A copy step opens its target and copies in one call with no limit, so the target is made first as this command's own
+// empty file: anything already at the name is refused, and nothing is created when it is.
+function createCopyTarget(file) {
+  refuseNonRegularStoreFiles(file);
+  fs.closeSync(fs.openSync(file, 'wx', 0o600));
+}
+
+// Each target must be a file createCopyTarget made.
+const copyStore = (source, target) => backup(source, target);
+const vacuumStoreInto = (db, target) => db.prepare('VACUUM INTO ?').run(target);
+
+module.exports = { copyStore, createCopyTarget, openStore, refuseNonRegularStoreFiles, vacuumStoreInto };
