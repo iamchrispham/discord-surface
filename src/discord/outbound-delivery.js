@@ -3,6 +3,7 @@
 const { caughtError, discordRateLimit, failedDeliveryLookupState, isDeletedChannelError } = require('./recovery-fetch');
 const { assertReceiptThreadOpen } = require('./transport-receipts');
 const { manifestFiles } = require('../direct-post-file');
+const { isConfirmedThreadMismatch, threadRefusalReason } = require('./thread-enrollment');
 const { needsReleasedReplyReference } = require('../state/uncertain-hold-release');
 
 function releasedReplySource(state, message, part) {
@@ -36,11 +37,13 @@ function createOutboundDeliveryHandlers({ bindingIdentityMatches, classifyRecove
       this.retireDeletedThread(stored.deliveryChannelId);
       return;
     }
+    if (this.state.holdsRefusedThread?.(enrollment, binding)) return;
     const { detail } = classifyRecoveryFailure(error);
+    const refusal = threadRefusalReason(error);
     const retryableBoundary = isRetryableFetchBoundary(enrollment.state, enrollment.detail);
     if (['gap', 'unavailable'].includes(enrollment.state) && !retryableBoundary) return;
-    this.markThreadBoundary(stored.deliveryChannelId, failedDeliveryLookupState(enrollment, detail),
-      detail, null, null, binding, undefined, undefined, enrollment);
+    this.markThreadBoundary(stored.deliveryChannelId, refusal ? 'unavailable' : failedDeliveryLookupState(enrollment, detail),
+      detail, null, null, binding, undefined, undefined, enrollment, refusal, undefined, false, isConfirmedThreadMismatch(error));
   },
     async threadDeliveryMessage(message, { receiptRetry = false, verifyThread = false, beforeLookup, receiptEpoch } = {}) {
     const stored = this.state.getMessage(message.id);

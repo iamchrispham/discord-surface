@@ -1025,8 +1025,13 @@ test('the runtime reference describes startup discovery, exclusions, retry and t
   assert.match(section, /If a listing fails or times out, discovery retries on the existing backoff/);
   assert.match(section, /HTTP 500, 503, or 429, a timeout, a connection reset, or an expired read deadline/);
   assert.match(section, /starts at one second and doubles up to one minute/);
-  assert.match(section, /HTTP 403, Discord codes 50001 and 50013, or a failed thread qualification.*unavailable.*`status`/);
-  assert.match(section, /Messages that arrive while the thread is unavailable are held.*recover --intake-channel-id <thread-id>.*issues\/693/);
+  assert.match(section, /HTTP 403 with Discord code 50001 or 50013.*unavailable and schedules an automatic retry/);
+  assert.match(section, /Messages remain in Discord history.*reads them in order from the existing cursor/);
+  assert.match(section, /thread that has been due longest goes first/);
+  assert.match(section, /limit of ten in any rolling minute/);
+  assert.match(section, /saved retry time survives restart/);
+  assert.match(section, /includes it once in that order, even if Discord omits it from history/);
+  assert.match(section, /`status` lists each automatically retried thread's reason, first refusal time, attempts, next scheduled try and `recover --intake-channel-id` command/);
   assert.match(section, /100 outstanding threads.*discovery scan for that parent/);
   assert.match(section, /saves one restart record per held thread before attempting enrollment/);
   assert.match(section, /next successful active-thread scan uses the record to read forward from the first eligible held message/);

@@ -139,6 +139,7 @@ const UNGUARDED_LISTENERS = {
   'src/discord/http-transport.js': [['abort:abort', 'abort:abort'], 'only abort the request'],
   'src/discord/intake-serialization.js': [['abort:onAbort'], 'only rejects'],
   'src/discord/owner-admission.js': [['abort:onAbort'], 'only aborts the native work'],
+  'src/discord/refused-thread-recovery.js': [['abort:stop'], 'only aborts the scoped history request'],
   'src/discord/reply-context-fetch.js': [['abort:inline', 'abort:relayAbort'], 'only abort or resolve degraded'],
   'src/liaison-process.js': [['abort:abortHandler', 'data:onOutput', 'error:inline', 'exit:inline'], 'child process plumbing only settles or copies a bounded stdout prefix'],
   'src/native-transcript.ts': [['abort:onAbort', 'abort:relayAbort'], 'close the file handle and reject, or abort the scan'],
@@ -279,6 +280,9 @@ const GUARDED_SITES = {
   'pending handoff recovery poll': 'schedules the next poll before it reads',
   'queued owner work abort': 'settles the entry, and the message stays a candidate for the next reconciliation',
   'recovery hand-off': 'catches every failed task and queues it again until stop, which leaves it to the next startup\'s recovery',
+  'refused thread discovery': 'the poll re-arms before discovery, and a failed read preserves the saved refusal schedule',
+  'refused thread return': 're-arms after a read or write fails and keeps the durable refusal schedule',
+  'refused thread request deadline': 'only aborts the scoped history request',
   'reply delivery abort': `${HANDOFF}: the reply is settled the way a restart settles it`,
   'reply reconciliation retry': `${HANDOFF}: the batch stays queued until its reads succeed`,
   'submitted Claude re-offer': 'requests one serialized pass, which arms the earliest owed check on exit',
@@ -354,6 +358,9 @@ const LOGGED_CATCHES = {
     'startup held thread cleanup failed': 'the records remain guarded by the current route and are checked again at the next startup',
     'Discord thread discovery enrollment for': 'the shared scan returns retryable failures to its caller',
     'Discord thread discovery for': 'generation and reconnect discovery retry failures, and startup scans again after restart'
+  },
+  'src/discord/thread-enrollment.ts': {
+    'Return failed for refused thread': 'the stored refusal still owns the copies and schedules the next return'
   }
 };
 
