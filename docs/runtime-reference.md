@@ -988,11 +988,11 @@ intake and does not archive a separate copy of the bytes. CDN URLs can expire, s
 sessions receive ordinary attachment references as untrusted user data and decide whether they
 need to read them.
 
-An operator may request one manual Spark preview from an existing durable receipt. The command
+An operator may request one manual liaison preview from an existing durable receipt. The command
 reads one persisted source message and its transport receipt, keeps that raw evidence beside the
-result, and sends only code-derived facts to the isolated read-only Spark subprocess. The result
+result, and sends only code-derived facts to the isolated read-only drafting subprocess. The result
 is labeled `liaison draft`. It is never posted to Discord and never changes forwarding or
-custody. Missing receipts, unavailable Spark, invalid output, quota failure, timeout, and
+custody. Missing receipts, an unavailable provider, invalid output, quota failure, timeout, and
 cancellation return `draft: null`.
 
 ```sh
@@ -1006,6 +1006,18 @@ forms must resolve to one persisted transport receipt.
 
 The preview looks for `codex` on `PATH` by default. If the executable is elsewhere, set
 `DISCORD_SURFACE_LIAISON_COMMAND` to its absolute path in the environment of this command.
+The executable selects its default model unless you set `DISCORD_SURFACE_LIAISON_MODEL` to a model
+your account can use. Unset the variable to return to the executable's default. Blank values and
+values that start with a dash are rejected.
+
+The preview recognizes account refusals from the command's exact wording in a `turn.failed` event
+within the first 16 KiB of standard output. After a failed command exits, the preview can wait up to
+one second for the rest of that event, within the draft deadline. A recognized refusal returns
+`draft: null` with reason `model-unavailable`. The `error` field names the refused model whether
+you configured it or the executable selected it, and tells you how to choose a model your
+account can use. Unrecognized refusals return `provider-failed`.
+The `error` field shows control characters, format characters such as direction marks and
+zero-width spaces, and line and paragraph separators in the model name as escapes.
 
 During login and reconnect, messages are durably held while a persisted Discord watermark is
 backfilled. Adoption starts at the newest observed message, so pre-adoption history is not
