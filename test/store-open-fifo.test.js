@@ -415,10 +415,12 @@ test('a hold release refuses a missing store and creates neither it nor its fold
 
 test('a hold release through a linked folder, a `..` after a link and a linked store file releases the hold in the store SQLite opens', async t => {
   for (const label of ['a store path whose middle folder is a link', 'a target with .. after a folder link', 'a relative target into another folder']) {
-    const r = folder(t);
-    const db = OPENED_SHAPES[label](r);
-    holdMessage(db, r);
-    await releasesThrough(r, db, label);
+    await t.test(label, async () => {
+      const r = folder(t);
+      const db = OPENED_SHAPES[label](r);
+      holdMessage(db, r);
+      await releasesThrough(r, db, label);
+    });
   }
 });
 
