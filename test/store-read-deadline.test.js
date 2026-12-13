@@ -372,7 +372,7 @@ const STORE_OPENS = {
   'src/cli/ordinary-handoff.js': [1, 0, READ_WRITE],
   'src/cli/peer-result.js': [1, 1, BOUNDED],
   'src/cli/provision-commands.js': [1, 0, READ_WRITE],
-  'src/cli/recovery-commands.js': [3, 0, READ_WRITE],
+  'src/cli/recovery-commands.js': [2, 0, READ_WRITE],
   'src/cli/runtime-lifecycle.js': [2, 0, READ_WRITE],
   'src/cli/ticket-thread-commands.js': [2, 0, READ_WRITE],
   'src/cli/watcher-commands.js': [3, 0, READ_WRITE],

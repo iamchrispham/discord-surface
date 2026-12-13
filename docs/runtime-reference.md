@@ -585,6 +585,9 @@ without the `discord-surface: ` prefix and exits 2, as for its other startup fai
 rename the file the line names, then run the command again. A store that does not exist yet is
 not refused here: a command that creates the store still creates it, and the others report it
 missing as before. A link that leads nowhere counts as a store that does not exist yet.
+`recover --resolution hold_released`, which opens only a store that already exists, is checked the
+same way: it refuses such a file with the line above, and reports a missing store as
+`state database is missing` without creating the store or its folder.
 
 The Gateway does the same at every start. `start` and `run` print that line and exit 1 before
 they take the singleton lock or open a connection to Discord. The Gateway does not retry, because
@@ -1213,6 +1216,8 @@ with one of these values:
 
 A refused release makes no writes of its own. SQLite rolls back a journal left by an interrupted
 write when it opens the store, as it does for every command that opens the store for writing.
+A store, journal or write-ahead log that is not a regular file is refused before that open, as
+described under [A store file that is not a regular file](#a-store-file-that-is-not-a-regular-file).
 
 The command saves the resolution before requesting a wake. The running Gateway must advertise
 `message-settlement-wake-v1` for the two settlement resolutions or `message-hold-release-wake-v1`

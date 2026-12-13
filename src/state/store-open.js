@@ -50,12 +50,17 @@ function refuseNonRegularStoreFiles(dbPath) {
   }
 }
 
+// SQLite takes mode=rw, which never creates the store, only in a URI. Each name is encoded as it stands, because
+// pathToFileURL resolves `..` as text, so SQLite opens the path the check named.
+const existingStoreUri = dbPath => `file://${dbPath.split('/').map(encodeURIComponent).join('/')}?mode=rw`;
+
 // With a deadline the first read runs inside it too, because SQLite reads -journal and -wal there, not in the open.
-function openStore(dbPath, { readOnly = false, readDeadline = null } = {}) {
+function openStore(dbPath, { readOnly = false, readDeadline = null, existingOnly = false } = {}) {
   refuseNonRegularStoreFiles(dbPath);
-  if (!readDeadline) return new DatabaseSync(dbPath, { readOnly });
+  const filename = existingOnly && !readOnly ? existingStoreUri(dbPath) : dbPath;
+  if (!readDeadline) return new DatabaseSync(filename, { readOnly });
   return withinStoreReadDeadline(readDeadline.command, () => {
-    const db = new DatabaseSync(dbPath, { readOnly, timeout: BUSY_TIMEOUT_MS });
+    const db = new DatabaseSync(filename, { readOnly, timeout: BUSY_TIMEOUT_MS });
     try { db.prepare('SELECT COUNT(*) FROM sqlite_master').get(); }
     catch (error) { db.close(); throw error; }
     return db;

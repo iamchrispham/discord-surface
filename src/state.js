@@ -17,8 +17,6 @@ const { WATCHER_NOTICE_PREFIX, validateWatcherNotice } = require('./watcher-noti
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
-const { pathToFileURL } = require('node:url');
-const { DatabaseSync } = require('node:sqlite');
 const { assertNoStoreMaintenance } = require('./state/maintenance-lock');
 const { openStore, refuseNonRegularStoreFiles } = require('./state/store-open');
 const { normalizeAttachments } = require('./attachments');
@@ -555,10 +553,9 @@ class SurfaceState {
     const initializeFile = !readOnly && !existingOnly;
     if ((requireCurrentSchema || readOnly) && !existed) throw new StateCorruptError('state database is missing');
     if (initializeFile) ensurePrivateDir(path.dirname(dbPath));
-    const filename = existingOnly && !readOnly ? `${pathToFileURL(dbPath).href}?mode=rw` : dbPath;
     try {
       // A deadline covers only the open and its first read: the schema check after it reads the whole store, and its time grows with the store.
-      this.db = filename === dbPath ? openStore(dbPath, { readOnly, readDeadline: options.readDeadline }) : new DatabaseSync(filename, { readOnly });
+      this.db = openStore(dbPath, { readOnly, existingOnly, readDeadline: options.readDeadline });
       // Checked after the open so compaction's open-file scan sees any opener that passed this check.
       assertNoStoreMaintenance(dbPath);
       this.db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');

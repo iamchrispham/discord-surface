@@ -9,7 +9,7 @@ const path = require('node:path');
 const { execFileSync, spawn } = require('node:child_process');
 const { DatabaseSync } = require('node:sqlite');
 const { SurfaceState } = require('../src/state');
-const { refuseNonRegularStoreFiles } = require('../src/state/store-open');
+const { openStore, refuseNonRegularStoreFiles } = require('../src/state/store-open');
 const { recordPid, settleAll, startFifoWriter } = require('./helpers/store-fifo-swap.cjs');
 
 const ROOT = path.join(__dirname, '..');
@@ -96,7 +96,8 @@ const COMMANDS = {
   start: { args: dir => ['start', '--state-dir', dir] },
   run: { args: dir => ['run', '--state-dir', dir], env: { DISCORD_SURFACE_LOCK_HELD: '1' } },
   'compact-store': { args: dir => ['compact-store', '--state-dir', dir] },
-  'compact-store --swap': { args: dir => ['compact-store', '--state-dir', dir, '--swap'] }
+  'compact-store --swap': { args: dir => ['compact-store', '--state-dir', dir, '--swap'] },
+  'recover --resolution hold_released': { args: dir => ['recover', '--state-dir', dir, '--message-id', '101', '--resolution', 'hold_released'] }
 };
 
 // The command's log of what it asked Node to create, kept beside the store's folder so the folder listing ignores it.
@@ -332,6 +333,100 @@ test('the check names the journal and write-ahead log SQLite uses for every way 
       if (fs.existsSync(path.join(r, 'closed'))) fs.chmodSync(path.join(r, 'closed'), 0o700);
     }
   });
+});
+
+test('an open of an existing store opens the file SQLite opens for every way of writing its path, and never creates one', async t => {
+  for (const [label, make] of Object.entries(OPENED_SHAPES)) await t.test(label, () => {
+    const r = folder(t);
+    const db = make(r);
+    new DatabaseSync(db).close();
+    const sqlite = openStore(db, { existingOnly: true });
+    let journals;
+    try {
+      sqlite.exec('CREATE TABLE IF NOT EXISTS shape (x); BEGIN; INSERT INTO shape VALUES (1);');
+      journals = namesUnder(r).map(entry => entry.file).filter(file => file.endsWith('-journal'));
+      sqlite.exec('COMMIT');
+    } finally { sqlite.close(); }
+    assert.equal(journals.length, 1, `${label}: the open wrote ${journals.join(', ') || 'no journal'}`);
+    const store = journals[0].slice(0, -'-journal'.length);
+    fs.rmSync(store);
+    const before = namesUnder(r).map(entry => entry.file);
+    assert.throws(() => openStore(db, { existingOnly: true }).close(), /unable to open database file/, label);
+    assert.deepEqual(namesUnder(r).map(entry => entry.file), before, `${label}: the open of a missing store created a file`);
+  });
+});
+
+const HELD_NATIVE = '01a27000-0000-7000-8000-000000000702';
+
+// One uncertain delivery, which is the hold `recover --resolution hold_released` releases.
+function holdMessage(db, workspace) {
+  const state = new SurfaceState(db);
+  try {
+    state.setConfig({ operatorId: 'operator', guildId: 'guild', secretFile: path.join(workspace, 'unused.secret') });
+    state.bind({ channelId: '1000', guildId: 'guild', provider: 'codex', nativeId: HELD_NATIVE, workspace }, { intakeCutoff: '0' });
+    assert.equal(state.acceptDiscordMessage({ id: '101', channelId: '1000', guildId: 'guild', authorId: 'operator', content: 'held', isBot: false },
+      { ready: true }).accepted, true);
+    assert.equal(state.claimDispatch('101').claimed, true);
+    state.markUncertain('101', new Error('transport lost confirmation'));
+  } finally { state.close(); }
+}
+
+const released = store => {
+  const state = new SurfaceState(store, { readOnly: true });
+  try { return state.listReceiptsOfKind('uncertain-hold-released').map(row => row.discord_id); } finally { state.close(); }
+};
+
+const releaseHold = (r, db) => cli(['recover', '--state-dir', r, '--db', db, '--message-id', '101', '--resolution', 'hold_released']);
+
+// A FIFO at the journal SQLite would read is refused by that name, and one beside any other name on the way is not read.
+async function releasesThrough(r, db, label) {
+  const stores = namesUnder(r).filter(entry => !entry.link && entry.file.endsWith('.sqlite')).map(entry => entry.file);
+  assert.equal(stores.length, 1, `${label}: stores ${stores.join(', ')}`);
+  const [store] = stores;
+  const journal = `${store}-journal`;
+  for (const file of unrelatedJournals(r, db, journal)) {
+    try { fs.writeFileSync(file.slice(0, -'-journal'.length), '', { flag: 'wx' }); } catch {}
+    placeFifo(file, '600');
+  }
+  placeFifo(journal, '600');
+  const writer = startFifoWriter(journal, HOLD_MS);
+  const refused = await releaseHold(r, db);
+  writer.writeNow();
+  assert.equal(await writer.result, 'no-reader', `${label}: the release was still waiting on the journal FIFO`);
+  assert.equal(refused.status, 1, `${label}: ${refused.stderr}`);
+  assert.equal(refused.stderr, `discord-surface: ${refusal(journal)}\n`, label);
+  fs.rmSync(journal);
+  const links = namesUnder(r).filter(entry => entry.link).map(entry => entry.file);
+  const result = await releaseHold(r, db);
+  assert.equal(result.status, 0, `${label}: ${result.stderr}`);
+  assert.ok(JSON.parse(result.stdout).holdReleasedAt, label);
+  assert.deepEqual(released(store), ['101'], `${label}: the hold was not released in the store SQLite opens`);
+  assert.deepEqual(namesUnder(r).filter(entry => entry.link).map(entry => entry.file), links, `${label}: a link changed`);
+}
+
+test('a hold release refuses a missing store and creates neither it nor its folder', async t => {
+  const r = folder(t);
+  const missing = path.join(r, 'missing');
+  const result = await releaseHold(missing, path.join(missing, 'surface.sqlite'));
+  assert.equal(result.status, 1, result.stderr);
+  assert.equal(result.stderr, 'discord-surface: state database is missing\n');
+  assert.deepEqual(fs.readdirSync(r), []);
+});
+
+test('a hold release through a linked folder, a `..` after a link and a linked store file releases the hold in the store SQLite opens', async t => {
+  for (const label of ['a store path whose middle folder is a link', 'a target with .. after a folder link', 'a relative target into another folder']) {
+    const r = folder(t);
+    const db = OPENED_SHAPES[label](r);
+    holdMessage(db, r);
+    await releasesThrough(r, db, label);
+  }
+});
+
+test('a hold release opens the store named by a folder with a space, a %, a ?, a # and a non-ASCII character', async t => {
+  const r = folder(t);
+  const db = path.join(dirAt(r, 'a b%25?c#dé'), 'surface.sqlite');
+  holdMessage(db, r);
+  await releasesThrough(r, db, 'special characters');
 });
 
 test('the Gateway refuses its store at start and at every restart without a step toward Discord, and starts once it is repaired', async t => {
