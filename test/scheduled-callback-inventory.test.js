@@ -140,7 +140,7 @@ const UNGUARDED_LISTENERS = {
   'src/discord/intake-serialization.js': [['abort:onAbort'], 'only rejects'],
   'src/discord/owner-admission.js': [['abort:onAbort'], 'only aborts the native work'],
   'src/discord/reply-context-fetch.js': [['abort:inline', 'abort:relayAbort'], 'only abort or resolve degraded'],
-  'src/liaison-process.js': [['abort:abortHandler', 'error:inline', 'exit:inline'], 'child process plumbing only settles'],
+  'src/liaison-process.js': [['abort:abortHandler', 'data:onOutput', 'error:inline', 'exit:inline'], 'child process plumbing only settles or copies a bounded stdout prefix'],
   'src/native-transcript.ts': [['abort:onAbort', 'abort:relayAbort'], 'close the file handle and reject, or abort the scan'],
   'src/native/claude-identity.ts': [['abort:onAbort', 'close:onRequestClose', 'connect:onConnect', 'data:inline', 'end:inline', 'error:inline', 'error:inline',
     'error:onError'], 'identity probe only settles'],

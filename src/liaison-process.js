@@ -1,11 +1,18 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { isUtf8 } = require('node:buffer');
 const { spawn } = require('node:child_process');
+const { finished } = require('node:stream');
 
 const SPARK_COMMAND = 'codex';
-const SPARK_MODEL = 'gpt-5.3-codex-spark';
 const SPARK_EFFORT = 'low';
+const MODEL_SETTING = 'DISCORD_SURFACE_LIAISON_MODEL';
+const MODEL_UNAVAILABLE = 'model-unavailable';
+const PROVIDER_OUTPUT_LIMIT_BYTES = 16 * 1024;
+const PROVIDER_OUTPUT_GRACE_MS = 1000;
+const DEFAULT_MODEL_NAME_LIMIT = 256;
+const REFUSAL_SUFFIX = ' model is not supported when using Codex with a ChatGPT account.';
 
 function disabledSkillConfig() {
   const roots = [
@@ -28,9 +35,14 @@ function disabledSkillConfig() {
 }
 
 function buildSparkCommand({ cwd, schemaPath, answerPath }) {
+  const model = process.env[MODEL_SETTING];
+  if (model !== undefined && (!model.trim() || model.trimStart().startsWith('-'))) {
+    throw new Error(`${MODEL_SETTING} must be a non-empty model name that does not start with a dash, or be unset to use the default.`);
+  }
   const args = [
     'exec', '--ignore-user-config', '--ephemeral', '--skip-git-repo-check', '--sandbox', 'read-only',
-    '--model', SPARK_MODEL, '--cd', cwd, '--json', '--output-schema', schemaPath,
+    ...(model === undefined ? [] : ['--model', model]),
+    '--cd', cwd, '--json', '--output-schema', schemaPath,
     '--output-last-message', answerPath,
     '-c', `model_reasoning_effort="${SPARK_EFFORT}"`,
     '-c', 'forced_login_method="chatgpt"',
@@ -43,7 +55,7 @@ function buildSparkCommand({ cwd, schemaPath, answerPath }) {
     '-c', `skills.config=[${disabledSkillConfig()}]`,
     '-c', 'web_search="disabled"', '-'
   ];
-  return { command: process.env.DISCORD_SURFACE_LIAISON_COMMAND || SPARK_COMMAND, args };
+  return { command: process.env.DISCORD_SURFACE_LIAISON_COMMAND || SPARK_COMMAND, args, model };
 }
 
 function scrubEnvironment(input) {
@@ -84,10 +96,10 @@ function killGroup(child, signal) {
 }
 
 // Cleared, not just unreferenced: a pending timer holds the process open, and an unreferenced one still outlives the wait.
-async function waitForExit(waiter, ms) {
+async function waitWithin(ms, ...pending) {
   let timer;
   try {
-    return await Promise.race([waiter.promise, new Promise(resolve => { timer = setTimeout(resolve, ms, null); })]);
+    return await Promise.race([...pending, new Promise(resolve => { timer = setTimeout(resolve, ms, null); })]);
   } finally {
     clearTimeout(timer);
   }
@@ -96,10 +108,10 @@ async function waitForExit(waiter, ms) {
 async function terminateChild(child, waiter, terminationGraceMs = 3000) {
   if (isExited(child)) return;
   killGroup(child, 'SIGTERM');
-  const graceful = await waitForExit(waiter, terminationGraceMs);
+  const graceful = await waitWithin(terminationGraceMs, waiter.promise);
   if (graceful) return;
   killGroup(child, 'SIGKILL');
-  await waitForExit(waiter, 500);
+  await waitWithin(500, waiter.promise);
 }
 
 function sparkSpawnFailure(reason, error) {
@@ -110,36 +122,109 @@ function sparkSpawnFailure(reason, error) {
   return result;
 }
 
-async function runBoundedSpark({ command, args, cwd, prompt, signal, timeoutMs, terminationGraceMs, spawnProcess = spawn, onSpawn }) {
+function refusedModelName(lineBytes, model) {
+  if (!isUtf8(lineBytes)) return null;
+  let event;
+  try { event = JSON.parse(lineBytes.toString('utf8')); } catch { return null; }
+  if (event?.type !== 'turn.failed') return null;
+  const message = event.error?.message;
+  const prefix = "The '";
+  const suffix = `'${REFUSAL_SUFFIX}`;
+  if (typeof message !== 'string' || !message.startsWith(prefix) || !message.endsWith(suffix)) return null;
+  const name = message.slice(prefix.length, -suffix.length);
+  if (model !== undefined) return name === model ? name : null;
+  return name.length <= DEFAULT_MODEL_NAME_LIMIT && /^[^'\r\n]+$/.test(name) ? name : null;
+}
+
+function observeModelRefusal(stdout, model) {
+  if (!stdout) return null;
+  const prefix = Buffer.alloc(PROVIDER_OUTPUT_LIMIT_BYTES);
+  let length = 0;
+  let lineStart = 0;
+  let truncated = false;
+  let refusedModel = null;
+  let done = false;
+  let resolveResult;
+  const result = new Promise(resolve => { resolveResult = resolve; });
+  const settle = () => {
+    done = true;
+    resolveResult();
+  };
+  const onOutput = chunk => {
+    if (refusedModel !== null) return;
+    const firstNewByte = length;
+    const copied = chunk.copy(prefix, length);
+    length += copied;
+    truncated ||= copied < chunk.length;
+    for (let i = firstNewByte; i < length; i += 1) {
+      if (prefix[i] !== 0x0a) continue;
+      refusedModel = refusedModelName(prefix.subarray(lineStart, i), model);
+      lineStart = i + 1;
+      if (refusedModel !== null) {
+        settle();
+        break;
+      }
+    }
+  };
+  stdout.on('data', onOutput);
+  const cleanup = finished(stdout, { writable: false }, error => {
+    cleanup();
+    if (error) refusedModel = null;
+    else if (refusedModel === null && !truncated && lineStart < length) {
+      refusedModel = refusedModelName(prefix.subarray(lineStart, length), model);
+    }
+    settle();
+  });
+  return {
+    result,
+    get done() { return done; },
+    get refusedModel() { return stdout.destroyed && !stdout.readableEnded ? null : refusedModel; },
+    stop() {
+      stdout.off('data', onOutput);
+      stdout.destroy();
+    }
+  };
+}
+
+function formatRefusedModel(name) {
+  return JSON.stringify(name).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, character =>
+    character.split('').map(unit => `\\u${unit.charCodeAt(0).toString(16).padStart(4, '0')}`).join(''));
+}
+
+async function runBoundedSpark({
+  command, args, model, cwd, prompt, signal, timeoutMs, terminationGraceMs,
+  outputGraceMs = PROVIDER_OUTPUT_GRACE_MS, spawnProcess = spawn, onSpawn
+}) {
   let child;
   try {
     child = spawnProcess(command, args, {
       cwd,
       env: scrubEnvironment(process.env),
-      stdio: ['pipe', 'ignore', 'ignore'],
+      stdio: ['pipe', 'pipe', 'ignore'],
       detached: true
     });
   } catch (error) {
     return sparkSpawnFailure('spawn-failed', error);
   }
   const waiter = exitWaiter(child);
-  try {
-    onSpawn?.(child);
-  } catch (error) {
-    await terminateChild(child, waiter, terminationGraceMs);
-    return { ok: false, reason: 'spawn-failed', error };
-  }
+  const output = observeModelRefusal(child.stdout, model);
   let timer;
   let abortHandler;
-  const timeout = new Promise(resolve => {
-    timer = setTimeout(() => resolve({ reason: 'timeout' }), timeoutMs);
-  });
-  const aborted = signal ? new Promise(resolve => {
-    abortHandler = () => resolve({ reason: 'cancelled' });
-    if (signal.aborted) abortHandler();
-    else signal.addEventListener('abort', abortHandler, { once: true });
-  }) : new Promise(() => {});
   try {
+    try {
+      onSpawn?.(child);
+    } catch (error) {
+      await terminateChild(child, waiter, terminationGraceMs);
+      return { ok: false, reason: 'spawn-failed', error };
+    }
+    const timeout = new Promise(resolve => {
+      timer = setTimeout(() => resolve({ reason: 'timeout' }), timeoutMs);
+    });
+    const aborted = signal ? new Promise(resolve => {
+      abortHandler = () => resolve({ reason: 'cancelled' });
+      if (signal.aborted) abortHandler();
+      else signal.addEventListener('abort', abortHandler, { once: true });
+    }) : new Promise(() => {});
     try { child.stdin.end(prompt); } catch (error) {
       await terminateChild(child, waiter, terminationGraceMs);
       return { ok: false, reason: 'stdin-failed', error };
@@ -150,9 +235,26 @@ async function runBoundedSpark({ command, args, cwd, prompt, signal, timeoutMs, 
       return { ok: false, reason: first.reason };
     }
     if (first?.error) return sparkSpawnFailure('provider-failed', first.error);
-    if (first?.code !== 0) return { ok: false, reason: 'provider-failed' };
-    return { ok: true };
+    if (first?.code === 0) return { ok: true };
+    if (first?.code > 0 && output) {
+      if (!output.done) {
+        const interrupted = await waitWithin(outputGraceMs, output.result, timeout, aborted);
+        if (interrupted?.reason === 'cancelled') return { ok: false, reason: interrupted.reason };
+        if (interrupted?.reason === 'timeout') return { ok: false, reason: 'provider-failed' };
+      }
+      const refusedModel = output.refusedModel;
+      if (refusedModel !== null) {
+        const label = model === undefined ? "the command's default model" : 'model';
+        return {
+          ok: false,
+          reason: MODEL_UNAVAILABLE,
+          guidance: `Your account cannot use ${label} ${formatRefusedModel(refusedModel)}. Set ${MODEL_SETTING} to a model your account can use.`
+        };
+      }
+    }
+    return { ok: false, reason: 'provider-failed' };
   } finally {
+    output?.stop();
     clearTimeout(timer);
     if (signal && abortHandler) signal.removeEventListener('abort', abortHandler);
   }
