@@ -3,6 +3,7 @@ import { CODEX_VALIDATION_KINDS } from '../native-transcript';
 import {
   classifyRecoveryFailure,
   classifyDiscordRecoveryResponse,
+  caughtField,
   failedThreadLookupState,
   isDeletedChannelError,
   isRetryableThreadBoundary,
@@ -47,9 +48,13 @@ function isThreadQualificationError(error: unknown): error is ThreadQualificatio
   try { return error instanceof ThreadQualificationError; } catch { return false; }
 }
 
-export function threadRefusalReason(error: unknown): ThreadRefusalReason | null {
-  if (isThreadQualificationError(error)) return error.refusalReason;
-  return classifyDiscordRecoveryResponse(error).refusedReason;
+export function threadRefusalReason(error: unknown,
+  response?: ReturnType<typeof classifyDiscordRecoveryResponse>): ThreadRefusalReason | null {
+  if (isThreadQualificationError(error)) {
+    const reason = caughtField(error, 'refusalReason');
+    return Object.values(THREAD_REFUSAL_REASONS).find(value => value === reason) ?? null;
+  }
+  return (response ?? classifyDiscordRecoveryResponse(error)).refusedReason;
 }
 
 export function assertPublicThread(channel: ThreadChannel | null, binding: ThreadBinding, threadId: string, user: unknown): asserts channel is ThreadChannel {
@@ -486,7 +491,7 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
         if (isThreadQualificationError(error) || response.accessRefusal) {
           const latest = gateway.state.getThreadEnrollment(enrollment.threadId);
           if (latest?.active) ownedEnrollment = latest;
-          const reason = isThreadQualificationError(error) ? error.refusalReason : response.refusedReason;
+          const reason = threadRefusalReason(error, response);
           boundary(THREAD_STATES.UNAVAILABLE, classifyRecoveryFailure(error).detail, after, undefined, undefined, reason);
         }
         return false;
@@ -516,7 +521,7 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
       }
       ownedEnrollment = currentEnrollment;
       if (isThreadQualificationError(error) || response.accessRefusal) {
-        const reason = isThreadQualificationError(error) ? error.refusalReason : response.refusedReason;
+        const reason = threadRefusalReason(error, response);
         boundary(THREAD_STATES.UNAVAILABLE, detail, after, undefined, undefined, reason);
       } else if (discoveryHistory && (!channelResolved || fetchingHistory || deadlineReached)) {
         boundary(THREAD_STATES.PENDING, `${DISCOVERED_THREAD_HISTORY_PENDING}: ${detail}`, after);

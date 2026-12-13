@@ -97,9 +97,9 @@ and a binding change end the automatic retries.
 The first try is after one minute. Later waits are two, four, eight, 16 and 32 minutes, then
 60 minutes indefinitely. The thread that has been due longest goes first. If due times tie,
 a thread that has never been tried goes first. A qualifying live message can bring its thread's
-next try forward while preserving the place of threads that have been due longer. With N refused
-threads, a due thread gets its turn within N divided by ten minutes, rounded up, while the Gateway
-is online and Discord has not imposed a cooldown.
+next try forward while preserving the place of threads that have been due longer. At ten turns
+per minute, a due thread among N refused threads gets a turn within N divided by ten minutes,
+rounded up. Time spent offline, waiting for a Discord response, or honoring a 429 can extend the wait.
 
 One thread gets at most one try at a time across Gateways sharing a store, including during the
 history read. The Gateway reserves capacity before sending and resumes the schedule on startup.
