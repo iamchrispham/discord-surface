@@ -10,14 +10,21 @@ const test = require('node:test');
 const { ChannelType } = require('discord.js');
 
 const { recordNativeAcknowledgment } = require('../src/acknowledgment');
+const { encodeAgentMessage } = require('../src/agent-message');
 const { presentDecision } = require('../src/decision-present');
 const { createRecoveryCommands } = require('../src/cli/recovery-commands');
 const { DiscordGateway } = require('../src/discord');
 const { encodeDecisionCustomId } = require('../src/discord-interaction');
 const { RECOVERY_NETWORK_MARKER_PREFIX } = require('../src/discord/recovery-fetch');
+const { dispatchAndObserve } = require('../src/native');
 const { DECISION_RECEIPT_KINDS } = require('../src/state/decision');
+const { LATE_DECISION_ACCEPT } = require('../src/state/decision-failure-notice');
+const { MESSAGE_RECOVERY_RESOLUTIONS } = require('../src/state/message-recovery-resolutions');
+const { HOLD_RELEASE } = require('../src/state/uncertain-hold-release');
 const { INTERACTION_ORIGIN, MESSAGE_STATES, NATIVE_ACK_RECEIPT, READINESS, SurfaceState, discordNonce } = require('../src/state');
 const { recordTicketThreadArchived, recordTicketThreadOpened } = require('../src/state/ticket-threads');
+const { CHILD_SELF_EXIT_MS } = require('./child-process-limits');
+const { target: agentTarget, packet: agentPacket, token: agentToken, enrollChild } = require('./agent-message-fixtures');
 const { fixture: decisionFixture, closeFixture, presented, click: decisionClick, materializedWinner } = require('./decision-state-fixture');
 
 const NATIVE_ID = '9caa5d21-2169-429d-918b-5f08651b5dbd';
@@ -323,7 +330,7 @@ test('a thread click whose thread is deleted before its answer is written settle
   assert.deepEqual(after.dispatches, []);
   assert.ok(f.state.listReceipts().some(row => row.kind === 'thread-deleted-outcome' && row.discord_id === 'orphaned-click'));
   assert.deepEqual(after.notices.map(notice => [notice.channelId, notice.reply]), [['channel', undefined]]);
-  assert.match(after.notices[0].content, /recorded.*thread was deleted/);
+  assert.equal(after.notices[0].content, deliveryDetail('not_delivered'));
   assert.doesNotMatch(after.notices[0].content, /close|Close the ticket thread/);
   await reconcile(after, [THREAD]);
   await Promise.all([...after.gateway.inFlight]);
@@ -900,7 +907,19 @@ test('deleting a thread settles its undelivered answer and posts one parent noti
   await reconcile(g, ['channel']);
   await Promise.all([...g.gateway.inFlight]);
   assert.deepEqual(g.notices.map(notice => notice.channelId), ['channel']);
+  assert.equal(g.notices[0].content, deliveryDetail('not_delivered'));
   assert.deepEqual(g.dispatches, []);
+  await g.gateway.stop();
+  f.state.close();
+  f.state = new SurfaceState(f.db);
+  f.state.recoverAfterRestart();
+  const restarted = gateway(f);
+  for (let pass = 0; pass < 2; pass += 1) {
+    await reconcile(restarted, ['channel', THREAD]);
+    await Promise.all([...restarted.gateway.inFlight]);
+  }
+  assert.deepEqual(restarted.notices, []);
+  assert.equal((await cliResult(t, f, 'status', '--message-id', id)).answerDelivery.outcome, 'not_delivered');
 });
 
 test('W1 the delete event settles a held click even while its button edit is in flight', { timeout: 30000 }, async t => {
@@ -1018,36 +1037,826 @@ test('only proven answer outcomes can complete legacy outcomes beyond the public
   }
 });
 
-test('deletion while dispatch is in flight settles the click even if the session accepts', { timeout: 30000 }, async t => {
+function deliveryDetail(outcome) {
+  const sentences = {
+    delivered: 'The session received your recorded answer.',
+    not_delivered: 'The session did not receive your recorded answer.',
+    unknown: 'Your recorded answer may or may not have reached the session. Check the session before answering again.'
+  };
+  return `Discord thread ${THREAD} was deleted. ${sentences[outcome]}`;
+}
+
+async function cliResult(t, f, ...args) {
+  const argv = process.argv;
+  const output = [];
+  const stdout = t.mock.method(process.stdout, 'write', chunk => { output.push(String(chunk)); return true; });
+  try {
+    process.argv = [...argv.slice(0, 2), ...args, '--state-dir', f.dir, '--db', f.db];
+    await require('../src/cli').main();
+    return JSON.parse(output.join(''));
+  } finally {
+    process.argv = argv;
+    stdout.mock.restore();
+  }
+}
+
+async function assertDeletedDelivery(t, f, id, handOff, outcome) {
+  const status = await cliResult(t, f, 'status', '--message-id', id);
+  assert.equal(status.state, 'reply_failed');
+  assert.equal(status.replyMessageId, null);
+  assert.deepEqual(status.answerDelivery, { threadId: THREAD, outcome, detail: deliveryDetail(outcome) });
+  assert.deepEqual(f.state.statusHistory().messages.find(message => message.id === id).answerDelivery, status.answerDelivery);
+  assert.equal(f.state.getDecisionClick(id).nativeReturn.outcome, handOff);
+  assert.equal(f.state.getDecisionClick(id).state, 'terminal');
+  assert.deepEqual(f.state.listDecisionPendingWork(), []);
+}
+
+async function claimThreadAnswer(t, id, f = fixture(t)) {
+  const g = gateway(f);
+  const presentation = await present(f, { threadId: THREAD });
+  f.state.markThreadBoundary(THREAD, 'pending');
+  await heldClick(f, g, presentation, id);
+  f.state.markThreadBoundary(THREAD, 'ready');
+  assert.equal(f.state.claimDispatch(id).claimed, true);
+  return { f, g };
+}
+
+for (const previous of ['dispatching', 'uncertain']) {
+  for (const timing of ['before event', 'during retirement', 'after retirement', 'after reopen']) {
+    test(`696 late accept ${timing} from ${previous}`, { timeout: 30000 }, async t => {
+      const id = 'late-accept-order';
+      const { f, g } = await claimThreadAnswer(t, id);
+      let peer = new SurfaceState(f.db);
+      t.after(() => peer.close());
+      if (previous === 'uncertain') peer.recoverAfterRestart();
+      if (timing === 'before event') f.state.markSubmitted(id);
+      if (timing === 'during retirement') {
+        const retire = peer.retireDeletedThread.bind(peer);
+        peer.retireDeletedThread = threadId => {
+          f.state.markSubmitted(id);
+          return retire(threadId);
+        };
+      }
+      g.gateway.state = peer;
+      g.gateway.boundThreadDelete({ id: THREAD });
+      g.gateway.state = f.state;
+      if (timing === 'after reopen') {
+        peer.close();
+        peer = new SurfaceState(f.db);
+        peer.recoverAfterRestart();
+      }
+      if (timing.startsWith('after')) f.state.markSubmitted(id);
+      await Promise.all([...g.gateway.inFlight]);
+      await assertDeletedDelivery(t, f, id, 'submitted', 'delivered');
+      assert.deepEqual(g.dispatches, []);
+      assert.equal(g.notices.length, 1);
+    });
+  }
+}
+
+test('696 late accept during retirement uses a single store', { timeout: 30000 }, async t => {
+  const id = 'late-accept-single-store';
+  const { f, g } = await claimThreadAnswer(t, id);
+  f.state.recoverAfterRestart();
+  const retire = f.state.retireDeletedThread.bind(f.state);
+  f.state.retireDeletedThread = threadId => {
+    f.state.markSubmitted(id);
+    return retire(threadId);
+  };
+  g.gateway.boundThreadDelete({ id: THREAD });
+  await Promise.all([...g.gateway.inFlight]);
+  await assertDeletedDelivery(t, f, id, 'submitted', 'delivered');
+  assert.deepEqual(g.dispatches, []);
+  assert.equal(g.notices.length, 1);
+});
+
+test('696 late accept from an exited process survives until deletion', { timeout: 30000 }, async t => {
+  const id = 'late-accept-process-exit';
+  const { f, g } = await claimThreadAnswer(t, id);
+  const child = path.join(f.dir, '696-accept-child.cjs');
+  fs.writeFileSync(child, `
+    setTimeout(() => process.exit(124), ${CHILD_SELF_EXIT_MS}).unref();
+    const { SurfaceState } = require(${JSON.stringify(require.resolve('../src/state'))});
+    const state = new SurfaceState(process.argv[2]);
+    state.recoverAfterRestart();
+    process.stdout.write(state.markSubmitted(process.argv[3]).state);
+    state.close();
+  `);
+  const completed = spawnSync(process.execPath, [child, f.db, id], { encoding: 'utf8' });
+  assert.equal(completed.status, 0, completed.stderr);
+  assert.equal(completed.stdout, 'uncertain');
+  await g.gateway.stop();
+  f.state.close();
+  f.state = new SurfaceState(f.db);
+  const after = gateway(f);
+  after.gateway.boundThreadDelete({ id: THREAD });
+  await Promise.all([...after.gateway.inFlight]);
+  await assertDeletedDelivery(t, f, id, 'submitted', 'delivered');
+  assert.deepEqual(after.dispatches, []);
+  assert.equal(after.notices.length, 1);
+});
+
+test('696 a late accept after not_submitted recovery confirms delivery on deletion', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  const id = 'recovered-before-accept';
+  const presentation = await present(f, { threadId: THREAD });
+  const g = gateway(f);
+  f.state.markThreadBoundary(THREAD, 'pending');
+  await heldClick(f, g, presentation, id);
+  f.state.markThreadBoundary(THREAD, 'ready');
+
+  const started = Promise.withResolvers();
+  const accepted = Promise.withResolvers();
+  const dispatches = [];
+  const delivery = dispatchAndObserve(f.state, id, { codex: { dispatch(message) {
+    dispatches.push(message.id);
+    started.resolve();
+    return accepted.promise;
+  } } }, { signal: signal() });
+  await started.promise;
+  try {
+    f.state.recoverAfterRestart();
+    assert.equal(f.state.getMessage(id).state, 'uncertain');
+    await cliResult(t, f, 'recover', '--message-id', id, '--resolution', 'not_submitted');
+    assert.equal(f.state.getMessage(id).state, 'accepted');
+  } finally {
+    accepted.resolve({ status: 'submitted' });
+    await delivery;
+  }
+  assert.equal(f.state.getMessage(id).state, 'accepted');
+  assert.deepEqual(g.notices, []);
+  g.gateway.boundThreadDelete({ id: THREAD });
+  await Promise.all([...g.gateway.inFlight]);
+  await assertDeletedDelivery(t, f, id, 'submitted', 'delivered');
+  assert.deepEqual(dispatches, [id]);
+  assert.deepEqual(g.dispatches, []);
+  assert.deepEqual(g.notices.map(({ content }) => content), [deliveryDetail('delivered')]);
+});
+
+test('696 an accept after not_submitted recovery survives the accepting process', { timeout: 30000 }, async t => {
+  const id = 'recovered-accept-process-exit';
+  const { f, g } = await claimThreadAnswer(t, id);
+  f.state.recoverAfterRestart();
+  await cliResult(t, f, 'recover', '--message-id', id, '--resolution', 'not_submitted');
+  const child = path.join(f.dir, '696-recovered-accept-child.cjs');
+  fs.writeFileSync(child, `
+    setTimeout(() => process.exit(124), ${CHILD_SELF_EXIT_MS}).unref();
+    const { SurfaceState } = require(${JSON.stringify(require.resolve('../src/state'))});
+    const state = new SurfaceState(process.argv[2]);
+    try {
+      process.stdout.write(state.markSubmitted(process.argv[3]).state);
+    } finally {
+      state.close();
+    }
+  `);
+  const completed = spawnSync(process.execPath, [child, f.db, id], { encoding: 'utf8' });
+  assert.equal(completed.status, 0, completed.stderr);
+  assert.equal(completed.stdout, 'accepted');
+  assert.deepEqual(g.notices, []);
+  g.gateway.boundThreadDelete({ id: THREAD });
+  await Promise.all([...g.gateway.inFlight]);
+  await assertDeletedDelivery(t, f, id, 'submitted', 'delivered');
+  assert.deepEqual(g.dispatches, []);
+  assert.deepEqual(g.notices.map(({ content }) => content), [deliveryDetail('delivered')]);
+});
+
+for (const [field, json, type] of [
+  ['generation', 'true', 'true'],
+  ['generation', '"1"', 'text'],
+  ['generation', '1.0', 'real'],
+  ['generation', 'null', 'null'],
+  ['nativeId', '1', 'integer'],
+  ['provider', '1', 'integer']
+]) {
+  test(`696 ignores late accept evidence with ${field} of JSON type ${type}`, { timeout: 30000 }, async t => {
+    const id = 'invalid-late-evidence';
+    const { f, g } = await claimThreadAnswer(t, id);
+    f.state.markUncertain(id, 'lost response');
+    f.state.receipt(id, LATE_DECISION_ACCEPT, ownerIdentity(id));
+    const fieldPath = `$.${field}`;
+    const inserted = f.state.db.prepare(`UPDATE receipts SET detail=json_set(detail, ?, json(?))
+      WHERE discord_id=? AND kind=? RETURNING json_type(detail, ?) AS type`)
+      .get(fieldPath, json, id, LATE_DECISION_ACCEPT, fieldPath);
+    assert.equal(inserted.type, type);
+
+    g.gateway.boundThreadDelete({ id: THREAD });
+    await Promise.all([...g.gateway.inFlight]);
+    await assertDeletedDelivery(t, f, id, 'unknown', 'unknown');
+    assert.deepEqual(g.notices.map(({ content }) => content), [deliveryDetail('unknown')]);
+  });
+}
+
+test('696 ignores late accept evidence from an earlier binding generation', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  const id = 'old-generation-late-evidence';
+  const { channelId, workspace } = f.binding;
+  const identity = { sessionId: NATIVE_ID, threadId: NATIVE_ID };
+  f.state.unbind(channelId);
+  const binding = f.state.rebindOrdinary(f.binding, identity, null, '100');
+  f.state.recordOrdinaryPreflight(binding, { ...identity, file: path.join(workspace, 'fixture.jsonl'), workspace });
+  f.state.setBindingReadiness(channelId, READINESS.READY);
+  enroll(f.state, THREAD, channelId);
+  f.request.generation = binding.generation;
+  const { g } = await claimThreadAnswer(t, id, f);
+  assert.equal(f.state.getMessage(id).generation, 2);
+  f.state.markUncertain(id, 'lost response');
+  f.state.receipt(id, LATE_DECISION_ACCEPT, ownerIdentity(id));
+
+  g.gateway.boundThreadDelete({ id: THREAD });
+  await Promise.all([...g.gateway.inFlight]);
+  await assertDeletedDelivery(t, f, id, 'unknown', 'unknown');
+  assert.deepEqual(g.notices.map(({ content }) => content), [deliveryDetail('unknown')]);
+});
+
+test('696 Gateway late accept records one private receipt on a live thread', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  const id = 'late-accept-native-return';
+  const presentation = await present(f, { threadId: THREAD });
+  const changes = () => f.state.db.prepare('SELECT total_changes() AS count').get().count;
+  const receipt = () => f.state.listReceiptsOfKind('decision-answer-late-accepted', undefined, id);
+  const snapshot = () => ({
+    message: f.state.getMessage(id),
+    click: f.state.getDecisionClick(id),
+    notices: g.notices.slice(), channels: g.fetched.slice(), dispatches: g.dispatches.slice(),
+    current: f.state.statusHistory(), all: f.state.statusHistory({ all: true })
+  });
+  let before, writes;
+  const g = gateway(f, {
+    answers: { [id]: [() => {
+      assert.equal(f.state.getMessage(id).state, 'dispatching');
+      f.state.recoverAfterRestart();
+      g.gateway.transportReady = false;
+      before = snapshot();
+      writes = changes();
+      return { status: 'submitted' };
+    }] }
+  });
+  assert.equal((await g.gateway.handleInteraction(click(presentation, id, 0), signal())).accepted, true);
+  await g.gateway.consumer.waitForNativeWork();
+  await Promise.all([...g.gateway.inFlight]);
+  assert.equal(f.state.getMessage(id).state, 'uncertain');
+  assert.deepEqual(receipt().map(row => JSON.parse(row.detail)), [{ provider: 'codex', nativeId: NATIVE_ID, generation: 1 }]);
+  assert.equal(changes() - writes, 1);
+  assert.deepEqual(snapshot(), before);
+  f.state.markSubmitted(id);
+  assert.equal(changes() - writes, 1);
+  assert.deepEqual(snapshot(), before);
+});
+
+test('696 an earlier accept gets one receipt after a later dispatch was accepted and replied to', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  const g = gateway(f);
+  const id = 'earlier-accept';
+  const presentation = await present(f, { threadId: THREAD });
+  f.state.markThreadBoundary(THREAD, 'pending');
+  await heldClick(f, g, presentation, id);
+  f.state.markThreadBoundary(THREAD, 'ready');
+
+  const entered = Promise.withResolvers();
+  const accept = Promise.withResolvers();
+  const first = dispatchAndObserve(f.state, id, { codex: { dispatch() {
+    entered.resolve();
+    return accept.promise;
+  } } }, { signal: signal() });
+  const late = () => f.state.listReceiptsOfKind(LATE_DECISION_ACCEPT, undefined, id);
+  try {
+    await entered.promise;
+    f.state.recoverAfterRestart();
+    await cliResult(t, f, 'recover', '--message-id', id, '--resolution', 'not_submitted');
+    await dispatchAndObserve(f.state, id, { codex: { dispatch: () => ({ status: 'submitted' }) } }, { signal: signal() });
+    assert.equal(f.state.getMessage(id).state, MESSAGE_STATES.SUBMITTED);
+    f.state.recordNativeReply({ ...ownerIdentity(id), text: 'reply from the later dispatch' });
+    f.state.beginReply(id);
+    f.state.markReplySent(id, 'reply-from-later-dispatch');
+    assert.equal(f.state.getMessage(id).state, MESSAGE_STATES.REPLIED);
+    assert.equal(f.state.listReceiptsOfKind('submitted', undefined, id).length, 1);
+    assert.deepEqual(late(), []);
+  } finally {
+    accept.resolve({ status: 'submitted' });
+    await first;
+  }
+  assert.deepEqual(late().map(({ detail }) => JSON.parse(detail)), [{ provider: 'codex', nativeId: NATIVE_ID, generation: 1 }]);
+  const receipts = late();
+  f.state.markSubmitted(id);
+  assert.deepEqual(late(), receipts);
+  assert.equal(f.state.getMessage(id).state, MESSAGE_STATES.REPLIED);
+});
+
+test('696 late accept writes no evidence for an ordinary message or an agent request', t => {
+  const { state, dir } = fixture(t);
+  const ordinaryId = '105';
+  assert.equal(state.acceptDiscordMessage({ id: ordinaryId, channelId: 'channel', guildId: 'guild',
+    authorId: OPERATOR_ID, content: 'Message', isBot: false }, { ready: true }).accepted, true);
+  assert.equal(state.claimDispatch(ordinaryId).claimed, true);
+  state.markUncertain(ordinaryId, 'lost response');
+
+  const agentState = new SurfaceState(path.join(dir, 'agent.sqlite'));
+  t.after(() => agentState.close());
+  agentState.setConfig({ operatorId: '900', guildId: agentTarget.guildId, secretFile: path.join(dir, 'discord.secret') });
+  agentState.bind({ ...agentTarget, workspace: dir, endpoint: path.join(dir, 'agent.sock') }, { intakeCutoff: '100' });
+  const destination = enrollChild(agentState, agentTarget, '103', null);
+  const requestId = '1001';
+  const request = encodeAgentMessage({ ...agentPacket, target: destination }, agentToken);
+  assert.equal(agentState.acceptDiscordMessage({ id: requestId, guildId: destination.guildId, channelId: destination.channelId,
+    authorId: '901', isBot: true, attachments: [], content: request }, { agentToken }).accepted, true);
+  assert.equal(agentState.getMessage(requestId).agentMessage.kind, 'request');
+  assert.equal(agentState.claimDispatch(requestId).claimed, true);
+  agentState.markUncertain(requestId, 'lost response');
+
+  for (const [store, id] of [[state, ordinaryId], [agentState, requestId]]) {
+    const changes = () => store.db.prepare('SELECT total_changes() AS count').get().count;
+    const before = changes();
+    assert.equal(store.markSubmitted(id).state, 'uncertain');
+    assert.equal(changes(), before);
+  }
+});
+
+test('696 reply_not_sent refuses a deleted answer and preserves confirmed delivery', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  const id = 'deleted-answer-recovery';
+  const g = gateway(f);
+  f.state.markThreadBoundary(THREAD, 'pending');
+  await heldClick(f, g, await present(f, { threadId: THREAD }), id);
+  f.state.markThreadBoundary(THREAD, 'ready');
+  assert.equal(f.state.claimDispatch(id).claimed, true);
+  f.state.markSubmitted(id);
+  g.gateway.boundThreadDelete({ id: THREAD });
+  await Promise.all([...g.gateway.inFlight]);
+  await assertDeletedDelivery(t, f, id, 'submitted', 'delivered');
+
+  const deadline = path.join(f.dir, 'recover-deadline.cjs');
+  fs.writeFileSync(deadline, `setTimeout(() => process.exit(124), ${CHILD_SELF_EXIT_MS}).unref();\n`);
+  const { status, stderr } = spawnSync(process.execPath, [
+    '--require', deadline,
+    path.join(__dirname, '../src/cli.js'), 'recover', '--state-dir', f.dir, '--db', f.db,
+    '--message-id', id, '--resolution', 'reply_not_sent'
+  ], { encoding: 'utf8' });
+  const after = await cliResult(t, f, 'status', '--message-id', id);
+  assert.deepEqual([status, stderr.trim(), after.answerDelivery?.outcome],
+    [1, `discord-surface: ${deliveryDetail('delivered')}`, 'delivered']);
+  await assertDeletedDelivery(t, f, id, 'submitted', 'delivered');
+});
+
+test('696 every message recovery resolution preserves each deleted answer outcome', { timeout: 30000 }, async t => {
+  const resolutionArgs = {
+    submitted: [],
+    not_submitted: [],
+    [HOLD_RELEASE.resolution]: [],
+    failed: [],
+    not_executed: ['--native-id', NATIVE_ID, '--generation', '1', '--evidence-scope', 'fixture'],
+    reply_sent: ['--part-index', '0', '--reply-message-id', '12345'],
+    reply_not_sent: []
+  };
+  const resolutions = [...Object.values(MESSAGE_RECOVERY_RESOLUTIONS), HOLD_RELEASE.resolution];
+  assert.deepEqual(Object.keys(resolutionArgs).sort(), resolutions.slice().sort());
+
+  for (const [handOff, outcome] of [['submitted', 'delivered'], ['rejected', 'not_delivered'], ['unknown', 'unknown']]) {
+    await t.test(outcome, async t => {
+      const f = fixture(t);
+      const id = 'deleted-recovery-matrix';
+      const g = gateway(f);
+      f.state.markThreadBoundary(THREAD, 'pending');
+      await heldClick(f, g, await present(f, { threadId: THREAD }), id);
+      f.state.markThreadBoundary(THREAD, 'ready');
+      if (handOff !== 'rejected') assert.equal(f.state.claimDispatch(id).claimed, true);
+      if (handOff === 'submitted') {
+        f.state.markSubmitted(id);
+        f.state.recordNativeReply({ provider: 'codex', messageId: id, nativeId: NATIVE_ID, generation: 1, text: 'recorded reply' });
+      }
+      g.gateway.boundThreadDelete({ id: THREAD });
+      await Promise.all([...g.gateway.inFlight]);
+      await assertDeletedDelivery(t, f, id, handOff, outcome);
+      const before = f.state.listReceipts();
+
+      for (const resolution of resolutions) {
+        await assert.rejects(cliResult(t, f, 'recover', '--message-id', id, '--resolution', resolution,
+          ...resolutionArgs[resolution]), { message: deliveryDetail(outcome) }, resolution);
+        await assertDeletedDelivery(t, f, id, handOff, outcome);
+      }
+      assert.deepEqual(f.state.listReceipts(), before);
+      await cliResult(t, f, 'recover');
+      await assertDeletedDelivery(t, f, id, handOff, outcome);
+    });
+  }
+});
+
+test('696 a failed parent notice retry uses later delivery evidence once', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  const id = 'deleted-updated-notice';
+  const g = gateway(f);
+  const fetchChannel = g.gateway.client.channels.fetch.bind(g.gateway.client.channels);
+  const attempts = [];
+  g.gateway.client.channels.fetch = async channelId => {
+    const channel = await fetchChannel(channelId);
+    if (channelId !== 'channel') return channel;
+    return { ...channel, async send(payload) {
+      attempts.push(payload.content);
+      if (attempts.length === 1) throw new Error('fixture post failed');
+      return channel.send(payload);
+    } };
+  };
+
+  f.state.markThreadBoundary(THREAD, 'pending');
+  await heldClick(f, g, await present(f, { threadId: THREAD }), id);
+  f.state.markThreadBoundary(THREAD, 'ready');
+  assert.equal(f.state.claimDispatch(id).claimed, true);
+  g.gateway.boundThreadDelete({ id: THREAD });
+  await Promise.all([...g.gateway.inFlight]);
+  assert.deepEqual(attempts, [deliveryDetail('unknown')]);
+  assert.deepEqual(g.notices, []);
+
+  f.state.markSubmitted(id);
+  const due = Date.now() + 2 * 86_400_000;
+  t.mock.method(Date, 'now', () => due);
+  for (let pass = 0; pass < 2; pass++) {
+    await reconcile(g, ['channel', THREAD]);
+    await Promise.all([...g.gateway.inFlight]);
+  }
+  assert.deepEqual(attempts, [deliveryDetail('unknown'), deliveryDetail('delivered')]);
+  assert.deepEqual(g.notices.map(({ content }) => content), [deliveryDetail('delivered')]);
+  await assertDeletedDelivery(t, f, id, 'submitted', 'delivered');
+});
+
+const nativeRefusal = { status: 'not_submitted', refused: true, error: new Error('listener refused') };
+
+for (const [previousState, result, handOff, outcome, priorAccept = false] of [
+  ['dispatching', { status: 'submitted' }, 'submitted', 'delivered'],
+  ['uncertain', { status: 'submitted' }, 'submitted', 'delivered'],
+  ['dispatching', nativeRefusal, 'rejected', 'not_delivered'],
+  ['uncertain', nativeRefusal, 'unknown', 'unknown'],
+  ['uncertain', nativeRefusal, 'submitted', 'delivered', true],
+  ['dispatching', { status: 'uncertain', error: new Error('listener response lost') }, 'unknown', 'unknown']
+]) {
+  test(`696 ${result.status} after deletion from ${previousState}${priorAccept ? ' with a recorded accept' : ''}`, { timeout: 30000 }, async t => {
+    const f = fixture(t);
+    const presentation = await present(f, { threadId: THREAD });
+    const id = 'dispatch-at-deletion';
+    const releaseLookup = Promise.withResolvers();
+    let atDeletion;
+    const g = gateway(f, {
+      beforeChannelFetch: channelId => channelId === 'channel' ? releaseLookup.promise : undefined,
+      answers: { [id]: [() => {
+        if (previousState === 'uncertain') f.state.markUncertain(id, 'listener response lost');
+        if (priorAccept) f.state.markSubmitted(id);
+        assert.equal(f.state.getMessage(id).state, previousState);
+        g.gateway.retireDeletedThread(THREAD);
+        atDeletion = [f.state.getMessage(id).state, f.state.getDecisionClick(id).nativeReturn.outcome];
+        return result;
+      }] }
+    });
+    const interaction = click(presentation, id, 0);
+    try {
+      assert.equal((await g.gateway.handleInteraction(interaction, signal())).accepted, true);
+      assert.deepEqual(atDeletion, ['reply_failed', priorAccept ? 'submitted' : 'unknown']);
+      await assertDeletedDelivery(t, f, id, handOff, outcome);
+    } finally { releaseLookup.resolve(); }
+    await Promise.all([...g.gateway.inFlight]);
+    await g.gateway.handleInteraction(interaction, signal());
+    await reconcile(g, ['channel', THREAD]);
+    await Promise.all([...g.gateway.inFlight]);
+    assert.deepEqual(g.dispatches.map(message => message.id), [id]);
+    assert.deepEqual(g.notices.map(({ channelId, content, reply }) => [channelId, content, reply]),
+      [['channel', deliveryDetail(outcome), undefined]]);
+  });
+}
+
+test('696 a previous uncertain dispatch remains evidence after a new claim and late refusal', { timeout: 30000 }, async t => {
+  const id = 'claimed-again-after-uncertainty';
+  const { f, g } = await claimThreadAnswer(t, id);
+  f.state.markUncertain(id, 'lost response');
+  f.state.reconcileUncertain(id, 'not_submitted');
+  assert.equal(f.state.claimDispatch(id).claimed, true);
+  g.gateway.boundThreadDelete({ id: THREAD });
+  f.state.markDispatchFailed(id, 'listener refused');
+  await Promise.all([...g.gateway.inFlight]);
+  await assertDeletedDelivery(t, f, id, 'unknown', 'unknown');
+  assert.deepEqual(g.notices.map(({ content }) => content), [deliveryDetail('unknown')]);
+});
+
+for (const command of ['native-ack', 'native-reply']) {
+  test(`696 ${command} after deletion records only the original owner's evidence`, { timeout: 30000 }, async t => {
+    const f = fixture(t);
+    const id = 'late-owner-evidence';
+    const presentation = await present(f, { threadId: THREAD });
+    const g = gateway(f);
+    f.state.markThreadBoundary(THREAD, 'pending');
+    await heldClick(f, g, presentation, id);
+    f.state.markThreadBoundary(THREAD, 'ready');
+    assert.equal(f.state.claimDispatch(id).claimed, true);
+    g.gateway.retireDeletedThread(THREAD);
+    await Promise.all([...g.gateway.inFlight]);
+    await assertDeletedDelivery(t, f, id, 'unknown', 'unknown');
+    assert.deepEqual(g.notices.map(({ content }) => content), [deliveryDetail('unknown')]);
+
+    const textFile = path.join(f.dir, 'reply.txt');
+    fs.writeFileSync(textFile, 'private native reply');
+    const invoke = (nativeId, generation) => cliResult(t, f, command, '--provider', 'codex', '--message-id', id,
+      '--native-id', nativeId, '--generation', String(generation), ...(command === 'native-reply' ? ['--text-file', textFile] : []));
+    await assert.rejects(invoke(OTHER_NATIVE_ID, 1), /stale/);
+    await assert.rejects(invoke(NATIVE_ID, 2), /stale/);
+    await assertDeletedDelivery(t, f, id, 'unknown', 'unknown');
+    const reply = await invoke(NATIVE_ID, 1);
+    assert.deepEqual([reply.recorded, reply.deletedThreadId, reply.detail],
+      [true, THREAD, `Discord thread ${THREAD} was deleted. The answer was recorded as received.`]);
+    assert.equal((await invoke(NATIVE_ID, 1)).duplicate, true);
+    await assertDeletedDelivery(t, f, id, 'submitted', 'delivered');
+    assert.deepEqual(f.state.listReplyParts(id), []);
+    await reconcile(g, ['channel', THREAD]);
+    await Promise.all([...g.gateway.inFlight]);
+    assert.deepEqual(g.notices.map(({ content }) => content), [deliveryDetail('unknown')]);
+  });
+}
+
+async function sendDeletedAnswerEvidence(t, f, id, evidence, nativeId = NATIVE_ID, generation = 1) {
+  if (evidence === 'accept') return f.state.markSubmitted(id);
+  const args = [evidence === 'acknowledgment' ? 'native-ack' : 'native-reply',
+    '--provider', 'codex', '--message-id', id, '--native-id', nativeId, '--generation', String(generation)];
+  if (evidence !== 'acknowledgment') {
+    const file = path.join(f.dir, 'late-reply.txt');
+    fs.writeFileSync(file, 'private late reply');
+    args.push('--text-file', file);
+    if (evidence === 'reply with attachment') args.push('--attachment-file', path.join(f.dir, 'no-staging-required.png'));
+  }
+  return cliResult(t, f, ...args);
+}
+
+test('696 evidence refused before deletion after not_submitted leaves delivery unknown', { timeout: 30000 }, async t => {
+  const refusals = [
+    ['acknowledgment', 'native acknowledgment is not accepted in state accepted'],
+    ['reply', 'reply is not accepted in state accepted']
+  ];
+  for (const [evidence, message] of refusals) {
+    await t.test(evidence, async t => {
+      const id = 'refused-before-deletion';
+      const { f, g } = await claimThreadAnswer(t, id);
+      f.state.markUncertain(id, 'lost dispatch response');
+      await cliResult(t, f, 'recover', '--message-id', id, '--resolution', 'not_submitted');
+      const refusal = await sendDeletedAnswerEvidence(t, f, id, evidence).then(() => null, error => error.message);
+
+      g.gateway.boundThreadDelete({ id: THREAD });
+      await Promise.all([...g.gateway.inFlight]);
+      const status = await cliResult(t, f, 'status', '--message-id', id);
+      assert.deepEqual([refusal, status.answerDelivery?.outcome, f.state.getDecisionClick(id).nativeReturn.outcome],
+        [message, 'unknown', 'unknown']);
+    });
+  }
+});
+
+const declinedClaimedAnswers = [
+  ['dispatch_failed', (_t, f, id) => f.state.markDispatchFailed(id, 'refused').state],
+  ['rejected after confirmed refusal', (_t, f, id) => {
+    f.state.markNotSubmitted(id, new Error('Claude channel rejected event: 409'));
+    return f.state.reconcileAcceptedNotExecuted({ ...ownerIdentity(id), evidenceScope: 'listener refused the only attempt' }).message.state;
+  }]
+];
+
+const ownerEvidence = ['acknowledgment', 'reply'];
+const claimedAnswerBeforeDeletion = [
+  ['accepted after not_submitted recovery', async (t, f, id) => {
+    f.state.markUncertain(id, 'lost dispatch response');
+    await cliResult(t, f, 'recover', '--message-id', id, '--resolution', 'not_submitted');
+    return MESSAGE_STATES.ACCEPTED;
+  }, [...ownerEvidence, 'reply with attachment']],
+  ['accepted after listener refusal', (_t, f, id) => {
+    f.state.markNotSubmitted(id, new Error('Claude channel rejected event: 409'));
+    return MESSAGE_STATES.ACCEPTED;
+  }, ownerEvidence],
+  ['uncertain', (_t, f, id) => f.state.markUncertain(id, new Error('lost response')).state, ownerEvidence],
+  ['submitted', (_t, f, id) => f.state.markSubmitted(id).state, ownerEvidence],
+  ...declinedClaimedAnswers,
+  ...[MESSAGE_STATES.REPLY_READY, MESSAGE_STATES.REPLYING, MESSAGE_STATES.REPLY_UNKNOWN,
+    MESSAGE_STATES.REPLIED, MESSAGE_STATES.REPLY_FAILED].map(previous => [previous, (_t, f, id) => {
+    f.state.markSubmitted(id);
+    f.state.recordNativeReply({ ...ownerIdentity(id), text: 'original reply' });
+    if (previous === MESSAGE_STATES.REPLY_READY) return f.state.getMessage(id).state;
+    f.state.beginReply(id);
+    if (previous === MESSAGE_STATES.REPLYING) return f.state.getMessage(id).state;
+    if (previous === MESSAGE_STATES.REPLIED) return f.state.markReplySent(id, 'original-reply-id').state;
+    return f.state.markReplyFailure(id, 'Discord did not confirm the reply', previous === MESSAGE_STATES.REPLY_UNKNOWN).state;
+  }, [MESSAGE_STATES.REPLIED, MESSAGE_STATES.REPLY_FAILED].includes(previous) ? ['accept', ...ownerEvidence] : ownerEvidence])
+];
+
+for (const [previous, reachState, evidenceKinds = ['accept', ...ownerEvidence]] of claimedAnswerBeforeDeletion) {
+  for (const evidence of evidenceKinds) {
+    test(`696 late evidence ${evidence} for a claimed answer ${previous}`, { timeout: 30000 }, async t => {
+      const id = 'claimed-answer';
+      const { f, g } = await claimThreadAnswer(t, id);
+      const previousState = await reachState(t, f, id);
+      assert.equal(f.state.getMessage(id).state, previousState);
+      g.gateway.retireDeletedThread(THREAD);
+      await Promise.all([...g.gateway.inFlight]);
+      const posted = g.notices.slice();
+      const originalParts = f.state.listReplyParts(id);
+      if (evidence !== 'accept') {
+        await assert.rejects(sendDeletedAnswerEvidence(t, f, id, evidence, OTHER_NATIVE_ID), /stale/);
+        await assert.rejects(sendDeletedAnswerEvidence(t, f, id, evidence, NATIVE_ID, 2), /stale/);
+      }
+      let received;
+      try { received = await sendDeletedAnswerEvidence(t, f, id, evidence); }
+      catch (error) { received = error.message; }
+      const status = await cliResult(t, f, 'status', '--message-id', id);
+      assert.deepEqual([status.answerDelivery?.outcome, f.state.getDecisionClick(id).nativeReturn.outcome],
+        ['delivered', 'submitted'], typeof received === 'string' ? received : evidence);
+      assert.deepEqual(status.answerDelivery, { threadId: THREAD, outcome: 'delivered', detail: deliveryDetail('delivered') });
+      if (evidence !== 'accept') {
+        assert.equal(received.deletedThreadId, THREAD);
+        assert.equal(received.detail, `Discord thread ${THREAD} was deleted. The answer was recorded as received.`);
+      }
+      const receipts = f.state.listReceipts();
+      const repeated = await sendDeletedAnswerEvidence(t, f, id, evidence);
+      if (evidence !== 'accept') assert.equal(repeated.duplicate, true);
+      f.state.markDispatchFailed(id, 'late listener refusal');
+      assert.deepEqual(f.state.listReceipts(), receipts);
+      assert.equal(f.state.getDecisionClick(id).nativeReturn.outcome, 'submitted');
+      assert.deepEqual(f.state.listReplyParts(id), originalParts);
+      await reconcile(g, ['channel', THREAD]);
+      await Promise.all([...g.gateway.inFlight]);
+      assert.deepEqual(g.notices, posted);
+    });
+  }
+}
+
+for (const [previous, reachState] of declinedClaimedAnswers) {
+  test(`696 late evidence accept before deletion of a claimed answer ${previous}`, { timeout: 30000 }, async t => {
+    const id = 'late-accept-before-deletion';
+    const { f, g } = await claimThreadAnswer(t, id);
+    const stateBeforeDeletion = await reachState(t, f, id);
+    f.state.markSubmitted(id);
+    assert.equal(f.state.getMessage(id).state, stateBeforeDeletion);
+    assert.equal(f.state.getDecisionClick(id).nativeReturn.outcome, 'rejected');
+    g.gateway.boundThreadDelete({ id: THREAD });
+    await Promise.all([...g.gateway.inFlight]);
+    const status = await cliResult(t, f, 'status', '--message-id', id);
+    assert.deepEqual([status.answerDelivery?.outcome, f.state.getDecisionClick(id).nativeReturn.outcome], ['delivered', 'submitted']);
+    assert.equal(status.state, stateBeforeDeletion);
+  });
+}
+
+test('696 late evidence cannot convert a deleted unclaimed answer into delivery', { timeout: 30000 }, async t => {
+  const id = 'unclaimed-answer';
+  const f = fixture(t);
+  const g = gateway(f);
+  const presentation = await present(f, { threadId: THREAD });
+  f.state.markThreadBoundary(THREAD, 'pending');
+  await heldClick(f, g, presentation, id);
+  g.gateway.boundThreadDelete({ id: THREAD });
+  await Promise.all([...g.gateway.inFlight]);
+  assert.equal(f.state.hasMessageDispatchClaim(id), false);
+  await assert.rejects(sendDeletedAnswerEvidence(t, f, id, 'acknowledgment', OTHER_NATIVE_ID), /stale/);
+  await assert.rejects(sendDeletedAnswerEvidence(t, f, id, 'acknowledgment', NATIVE_ID, 2), /stale/);
+  await assert.rejects(sendDeletedAnswerEvidence(t, f, id, 'reply', OTHER_NATIVE_ID), /stale/);
+  await assert.rejects(sendDeletedAnswerEvidence(t, f, id, 'reply', NATIVE_ID, 2), /stale/);
+  await assert.rejects(sendDeletedAnswerEvidence(t, f, id, 'acknowledgment'), /stale/);
+  await assert.rejects(sendDeletedAnswerEvidence(t, f, id, 'reply'), /authorization/);
+  const receipts = f.state.listReceipts();
+  f.state.markSubmitted(id);
+  f.state.markDispatchFailed(id, 'late listener refusal');
+  assert.deepEqual(f.state.listReceipts(), receipts);
+  await assertDeletedDelivery(t, f, id, 'rejected', 'not_delivered');
+  assert.deepEqual(g.dispatches, []);
+  assert.deepEqual(g.notices.map(({ channelId, content }) => [channelId, content]), [['channel', deliveryDetail('not_delivered')]]);
+});
+
+test('696 deletion preserves a never-dispatched not_executed answer without a parent notice', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  const id = 'not-executed-before-deletion';
+  const g = gateway(f);
+  f.state.markThreadBoundary(THREAD, 'pending');
+  await heldClick(f, g, await present(f, { threadId: THREAD }), id);
+  const resolved = await cliResult(t, f, 'recover', '--message-id', id, '--resolution', 'not_executed',
+    '--native-id', NATIVE_ID, '--generation', '1', '--evidence-scope', 'fixture');
+  assert.equal(resolved.state, 'rejected');
+  assert.equal(f.state.hasMessageDispatchClaim(id), false);
+
+  const assertStillRejected = async current => {
+    await Promise.all([...current.gateway.inFlight]);
+    const status = await cliResult(t, f, 'status', '--message-id', id);
+    assert.deepEqual([status.state, status.answerDelivery, f.state.getDecisionClick(id).nativeReturn.outcome,
+      current.notices.map(({ channelId, content }) => [channelId, content])], ['rejected', undefined, 'rejected', []]);
+  };
+  for (let event = 0; event < 2; event++) {
+    g.gateway.boundThreadDelete({ id: THREAD });
+    await assertStillRejected(g);
+  }
+  await g.gateway.stop();
+  f.state.close();
+  f.state = new SurfaceState(f.db);
+  f.state.recoverAfterRestart();
+  const restarted = gateway(f);
+  await reconcile(restarted, ['channel', THREAD]);
+  await assertStillRejected(restarted);
+});
+
+test('696 hold release retires on deletion and does not change how delivery evidence settles the answer', { timeout: 30000 }, async t => {
+  for (const released of [true, false]) {
+    for (const evidence of ['accept', 'acknowledgment', 'reply', null]) {
+      await t.test(`${released ? 'released' : 'held'} with ${evidence ?? 'no evidence'}`, async t => {
+        const id = '601';
+        const laterId = '602';
+        const { f, g } = await claimThreadAnswer(t, id);
+        f.state.markUncertain(id, new Error('lost dispatch response'));
+        const releaseRows = () => [HOLD_RELEASE.activeReceipt, HOLD_RELEASE.replyReceipt]
+          .flatMap(kind => f.state.listReceiptsOfKind(kind, undefined, id));
+        const hasHold = () => f.state.statusHistory().heldSessions.some(hold => hold.messageId === id);
+        assert.equal(hasHold(), true);
+        if (released) {
+          const release = await cliResult(t, f, 'recover', '--message-id', id, '--resolution', 'hold_released');
+          assert.ok(release.holdReleasedAt);
+          assert.equal(releaseRows().length, 1);
+          assert.equal(hasHold(), false);
+        }
+        g.gateway.boundThreadDelete({ id: THREAD });
+        await Promise.all([...g.gateway.inFlight]);
+        await assertDeletedDelivery(t, f, id, 'unknown', 'unknown');
+
+        if (evidence) await sendDeletedAnswerEvidence(t, f, id, evidence);
+        await assertDeletedDelivery(t, f, id, evidence ? 'submitted' : 'unknown', evidence ? 'delivered' : 'unknown');
+        assert.deepEqual(releaseRows(), []);
+        assert.equal(hasHold(), false);
+        const deletion = f.state.listReceiptsOfKind('thread-deleted-outcome', undefined, id);
+        assert.deepEqual(deletion.map(({ detail }) => JSON.parse(detail)),
+          [{ threadId: THREAD, parentChannelId: 'channel', previousState: 'uncertain' }]);
+
+        assert.equal(f.state.acceptDiscordMessage({
+          id: laterId, channelId: 'channel', guildId: 'guild', authorId: OPERATOR_ID, content: 'Later message', isBot: false
+        }, { ready: true }).accepted, true);
+        await g.gateway.consumer.handleStoredMessage(f.state.getMessage(laterId), signal(), { handoff: true });
+        await g.gateway.consumer.waitForNativeWork();
+        assert.deepEqual(g.dispatches.map(message => message.id), [laterId]);
+        assert.equal(f.state.getMessage(laterId).state, MESSAGE_STATES.SUBMITTED);
+      });
+    }
+  }
+});
+
+test('696 deletion and restart keep each answer independent and late accept monotonic', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  const accepted = await present(f, { threadId: THREAD });
+  const neverSent = await present(f, { requestId: 'never-sent', threadId: THREAD });
+  const g = gateway(f);
+  f.state.markThreadBoundary(THREAD, 'pending');
+  await heldClick(f, g, accepted, 'late-accept');
+  await heldClick(f, g, neverSent, 'never-sent');
+  f.state.markThreadBoundary(THREAD, 'ready');
+  assert.equal(f.state.claimDispatch('late-accept').claimed, true);
+  g.gateway.retireDeletedThread(THREAD);
+  g.gateway.retireDeletedThread(THREAD);
+  await Promise.all([...g.gateway.inFlight]);
+  assert.deepEqual(g.notices.map(({ content }) => content).sort(), [deliveryDetail('unknown'), deliveryDetail('not_delivered')].sort());
+  await g.gateway.stop();
+  f.state.close();
+  f.state = new SurfaceState(f.db);
+  f.state.recoverAfterRestart();
+
+  f.state.markSubmitted('late-accept');
+  f.state.markSubmitted('late-accept');
+  f.state.markDispatchFailed('late-accept', new Error('delayed refusal'));
+  assert.throws(() => recordNativeAcknowledgment(f.state, { ...ownerIdentity('late-accept'), generation: 2 }), /stale/);
+  await assertDeletedDelivery(t, f, 'late-accept', 'submitted', 'delivered');
+  await assertDeletedDelivery(t, f, 'never-sent', 'rejected', 'not_delivered');
+  const restarted = gateway(f);
+  await reconcile(restarted, ['channel', THREAD]);
+  await Promise.all([...restarted.gateway.inFlight]);
+  assert.deepEqual([restarted.dispatches, restarted.notices], [[], []]);
+});
+
+test('696 parent rebind refuses old-owner evidence and suppresses the parent notice', { timeout: 30000 }, async t => {
   const f = fixture(t);
   const presentation = await present(f, { threadId: THREAD });
-  const id = 'accepted-during-deletion';
-  const acceptances = [];
-  let atDeletion;
-  const g = gateway(f, { answers: { [id]: [message => {
-    const before = f.state.getMessage(id).state;
-    acceptances.push(message.id);
-    g.gateway.retireDeletedThread(THREAD);
-    const answer = f.state.getMessage(id);
-    const click = f.state.getDecisionClick(id);
-    atDeletion = [before, answer.state, click.nativeReturn.outcome];
-    return { status: 'submitted' };
-  }] } });
-  const interaction = click(presentation, id, 0);
-  assert.equal((await g.gateway.handleInteraction(interaction, signal())).accepted, true);
-  await Promise.all([...g.gateway.inFlight]);
-  assert.deepEqual(atDeletion, ['dispatching', 'reply_failed', 'rejected']);
-  assert.equal(f.state.getReadiness().unknownDelivery, 1);
-  assert.equal(f.state.getDecisionClick(id).state, 'terminal');
-  await g.gateway.handleInteraction(interaction, signal());
+  const g = gateway(f);
+  const id = 'rebound-owner';
+  f.state.markThreadBoundary(THREAD, 'pending');
+  await heldClick(f, g, presentation, id);
+  f.state.markThreadBoundary(THREAD, 'ready');
+  assert.equal(f.state.claimDispatch(id).claimed, true);
+  f.state.retireDeletedThread(THREAD);
+  assert.throws(() => f.state.unbind('channel'), /work is unresolved/);
+  f.state.db.prepare('UPDATE bindings SET generation=generation+1 WHERE channel_id=?').run('channel');
+
+  assert.throws(() => recordNativeAcknowledgment(f.state, ownerIdentity(id)), /stale/);
+  assert.throws(() => f.state.recordNativeReply({ ...ownerIdentity(id), text: 'private reply' }), /stale/);
+  await assertDeletedDelivery(t, f, id, 'unknown', 'unknown');
   await reconcile(g, ['channel', THREAD]);
   await Promise.all([...g.gateway.inFlight]);
+  assert.deepEqual(g.notices, []);
+});
 
-  assert.deepEqual(acceptances, [id]);
-  assert.deepEqual(g.dispatches.map(message => message.id), [id]);
-  assert.deepEqual(f.state.listDecisionPendingWork(), []);
-  assert.deepEqual(g.notices.map(notice => [notice.channelId, notice.reply]), [['channel', undefined]]);
-  assert.match(g.notices[0].content, /before delivery to the session could be confirmed/);
+test('696 a deletion receipt without evidence cannot confirm the answer', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  const id = 'unreadable-previous-state';
+  const presentation = await present(f, { threadId: THREAD });
+  const g = gateway(f);
+  f.state.markThreadBoundary(THREAD, 'pending');
+  await heldClick(f, g, presentation, id);
+  f.state.markThreadBoundary(THREAD, 'ready');
+  assert.equal(f.state.claimDispatch(id).claimed, true);
+  f.state.retireDeletedThread(THREAD);
+  f.state.db.prepare("UPDATE receipts SET detail=json_remove(detail, '$.previousState') WHERE discord_id=? AND kind='thread-deleted-outcome'").run(id);
+
+  await assertDeletedDelivery(t, f, id, 'unknown', 'unknown');
+  await reconcile(g, ['channel', THREAD]);
+  await Promise.all([...g.gateway.inFlight]);
+  assert.deepEqual(g.notices.map(({ content }) => content), [deliveryDetail('unknown')]);
 });
 
 test('a failed click journal write rolls back the message and thread retirement', { timeout: 30000 }, async t => {
@@ -1122,8 +1931,8 @@ for (const [damage, previousState, acknowledgmentGeneration, expected] of [
   ['wrong origin source', 'accepted', null, 'rejected'],
   ['mismatched native custody', 'accepted', null, 'rejected'],
   ['invalid origin shape', 'accepted', null, 'rejected'],
-  ['damaged attachments', 'dispatching', null, 'rejected'],
-  ['damaged attachments', 'dispatching', 2, 'rejected'],
+  ['damaged attachments', 'dispatching', null, 'unknown'],
+  ['damaged attachments', 'dispatching', 2, 'unknown'],
   ['damaged attachments', 'dispatching', 1, 'submitted'],
   ['damaged attachments', 'submitted', null, 'submitted']
 ]) {
@@ -1597,8 +2406,8 @@ test('W1 thread deletion settles clicks in every answer state without replaying 
   const S = MESSAGE_STATES;
   const expected = {
     [S.ACCEPTED]: [S.REPLY_FAILED, 'rejected'],
-    [S.DISPATCHING]: [S.REPLY_FAILED, 'rejected'],
-    [S.UNCERTAIN]: [S.REPLY_FAILED, 'rejected'],
+    [S.DISPATCHING]: [S.REPLY_FAILED, 'unknown'],
+    [S.UNCERTAIN]: [S.REPLY_FAILED, 'unknown'],
     [S.SUBMITTED]: [S.REPLY_FAILED, 'submitted'],
     [S.REPLY_READY]: [S.REPLY_FAILED, 'submitted'],
     [S.REPLYING]: [S.REPLY_FAILED, 'submitted'],

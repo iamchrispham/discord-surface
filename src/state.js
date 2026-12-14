@@ -175,7 +175,9 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const { REPLY_LIMIT, splitReply } = require('./reply-text');
 
 const { StateCorruptError } = require('./state/errors');
-const statusHistoryHandlers = createStatusHistoryHandlers({ ACTIVE_STATES, DECISION_RECEIPT_KINDS, StateCorruptError, DecisionError, compareDiscordIds });
+const statusHistoryHandlers = createStatusHistoryHandlers({
+  ACTIVE_STATES, MESSAGE_STATES, DECISION_RECEIPT_KINDS, StateCorruptError, DecisionError, compareDiscordIds
+});
 class BindingError extends Error {}
 const configurationHandlers = createConfigurationHandlers({ assertText, BindingError });
 class AuthorizationError extends Error {}
@@ -535,10 +537,13 @@ const bindingLifecycleHandlers = createBindingLifecycleHandlers({
   threadEnrollmentHandlers
 });
 
+const { assertDecisionAnswerRecoverable, LATE_DECISION_ACCEPT } = require('./state/decision-failure-notice');
+const { MESSAGE_RECOVERY_RESOLUTIONS } = require('./state/message-recovery-resolutions');
 const messageRecoveryHandlers = createMessageRecoveryHandlers({
   boardRefreshHandlers, topicPublicationHandlers, decisionHandlers, courierRouteHandlers, MESSAGE_STATES, COURIER_OUTCOMES,
   COURIER_RECEIPT_KINDS, TRANSPORT_RECEIPT_OUTCOME, TRANSPORT_RECEIPT_ATTEMPT, INTERACTION_TRANSPORT, INTERACTION_ORIGIN,
   DISPATCH_CLAIM_RECEIPT, isListenerRefusalText, parseJson, withMessageId, now, BindingError,
+  assertDecisionAnswerRecoverable, MESSAGE_RECOVERY_RESOLUTIONS, LATE_DECISION_ACCEPT,
   holdReleaseResolution: HOLD_RELEASE.resolution, releaseUncertainHold
 });
 const provisionIntentHandlers = createProvisionIntentHandlers({ assertProvider, assertUuid, assertConductorId, assertRepoKey, assertText, assertEndpoint, BindingError, now });
@@ -1253,6 +1258,8 @@ class SurfaceState {
   markDispatchFailed(messageId, error) { return messageDispatchHandlers.markDispatchFailed.apply(this, arguments); }
 
   settleDecisionAnswerInTransaction(message, reached, click) { return messageDispatchHandlers.settleAnswerHandOffInTransaction.call(this, message, reached, click); }
+  settleDeletedDecisionEvidenceInTransaction(message, outcome, source) { return messageDispatchHandlers.settleDeletedDecisionEvidenceInTransaction.call(this, message, outcome, source); }
+  deletedDecisionEvidenceTarget(message) { return require('./state/decision-failure-notice').deletedEvidenceTarget(this, message, MESSAGE_STATES); }
 
   decisionRecoveryWork(channelIds) { return messageDispatchHandlers.decisionRecoveryWork.call(this, channelIds); }
 

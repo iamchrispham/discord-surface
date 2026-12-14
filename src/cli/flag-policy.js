@@ -4,6 +4,8 @@
 // nearest-option suggestion. It is intentionally free of I/O so src/cli.js can run
 // it at parse time, ahead of the courier-guard startup path and main dispatch.
 
+const { MESSAGE_RECOVERY_RESOLUTIONS } = require('../state/message-recovery-resolutions');
+
 const COMMON_FLAGS = Object.freeze(['state-dir', 'db', 'help']);
 const DIRECT_HANDOFF_FLAGS = Object.freeze(['ordinary', 'from-lock', 'provider', 'conductor-id', 'repo-key', 'from-native-id', 'native-id',
   'from-generation', 'endpoint', 'workspace', 'channel-id', 'handoff-id', 'category-id']);
@@ -39,9 +41,9 @@ function recoverMode(args = {}) {
   if (Object.keys(args).some(key => key.startsWith('board-') && args[key] !== undefined)) return 'board';
   if (args['topic-channel-id']) return 'topic';
   if (args['intake-channel-id']) return 'intake';
-  if (args['message-id'] && ['reply_sent', 'reply_not_sent'].includes(args.resolution)) return 'reply';
+  if (args['message-id'] && [MESSAGE_RECOVERY_RESOLUTIONS.REPLY_SENT, MESSAGE_RECOVERY_RESOLUTIONS.REPLY_NOT_SENT].includes(args.resolution)) return 'reply';
   if (args['direct-post-request-id']) return 'directPost';
-  if (args['message-id'] && args.resolution === 'not_executed') return 'accepted';
+  if (args['message-id'] && args.resolution === MESSAGE_RECOVERY_RESOLUTIONS.NOT_EXECUTED) return 'accepted';
   if (args['message-id'] && args.resolution) return 'message';
   return 'restart';
 }

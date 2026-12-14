@@ -1,11 +1,9 @@
 const { REACTION } = require('../acknowledgment');
 const { MESSAGE_STATES, READINESS, TRANSPORT_RECEIPT_OUTCOMES } = require('../state');
-const { parentForDeletedDecision } = require('../state/decision-failure-notice');
+const { deletedDecisionStatus, parentForDeletedDecision } = require('../state/decision-failure-notice');
 const { noticeWait } = require('../state/notice-retries');
 const { cancelResponseBody, discordResponseError, extendRetryAfter, sendDiscordMessage } = require('./http-transport');
 const { caughtError, caughtReader, caughtText, discordRateLimit, isDeletedChannelError } = require('./recovery-fetch');
-
-const DELETED_DECISION_NOTICE = 'Your answer is recorded. The original thread was deleted before delivery to the session could be confirmed. You can check the recorded answer from the session.';
 
 const preRequestFailures = new WeakMap();
 const BARE_RATE_LIMIT_WAIT_MS = 1_000;
@@ -82,6 +80,7 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
   let requestStarted = false;
   let readingTarget = false;
   let rateLimitError;
+  let content = receipt.content;
   const beforeLookup = () => {
     notStopped();
     requestStarted = true;
@@ -97,8 +96,12 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
         throw Object.assign(new Error('The original binding changed before the hold notice was posted'), { outcome: 'stale' });
       }
     }
-    if (receipt.decisionParent && !parentForDeletedDecision(gateway.state, gateway.state.getMessage(message.id), MESSAGE_STATES)) {
-      throw Object.assign(new Error('The deleted decision thread no longer has its original parent binding'), { outcome: 'stale' });
+    if (receipt.decisionParent) {
+      const stored = gateway.state.getMessage(message.id);
+      if (!parentForDeletedDecision(gateway.state, stored, MESSAGE_STATES)) {
+        throw Object.assign(new Error('The deleted decision thread no longer has its original parent binding'), { outcome: 'stale' });
+      }
+      content = deletedDecisionStatus(gateway.state, stored, MESSAGE_STATES).detail;
     }
     if (receipt.canSendNotice) {
       const until = noticeWait(gateway.state, message.channelId || message.channel?.id);
@@ -171,7 +174,7 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
         beforeRequest();
         return await sendDiscordMessage({
           token: gateway.discordToken, channelId: message.channelId || message.channel.id,
-          content: receipt.decisionParent ? DELETED_DECISION_NOTICE : receipt.content, nonce: receipt.nonce, signal: controller.signal,
+          content, nonce: receipt.nonce, signal: controller.signal,
           timeoutMs: gateway.recoveryTimeoutMs, allowedMentions: { parse: [], replied_user: false },
           readErrorCode: receipt.decisionFailure && !receipt.decisionParent,
           messageReference: receipt.decisionParent ? null : { message_id: receipt.reply?.messageReference ?? message.id, fail_if_not_exists: false }
@@ -199,7 +202,7 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
         ? Promise.resolve(message.react && targetMessageId === message.id ? react(message) : reactToFetchedMessage())
           .then(() => ({ id: targetMessageId, targetMessageId, reaction: receipt.reaction }))
         : message.channel.send({
-          content: receipt.decisionParent ? DELETED_DECISION_NOTICE : receipt.content,
+          content,
           nonce: receipt.nonce,
           enforceNonce: true,
           allowedMentions: receipt.allowedMentions,
