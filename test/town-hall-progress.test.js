@@ -108,6 +108,22 @@ test('only the right recipient completes, with the first accepted result ID and 
   assert.deepEqual(status(f, ['--all']), []);
 });
 
+test('a result for another session does not complete the acknowledged recipient', async t => {
+  const f = fixture(t);
+  fs.writeFileSync(f.recipientsFile, JSON.stringify([f.target]));
+  const [post] = await postChildren(f);
+  const packet = acceptChild(f.state, post, f.target);
+  pickUpChild(f.state, post.id, f.target);
+
+  const wrongTarget = resultWire('9100', f.target, f.extra, packet.id);
+  const intake = acceptResult(f.state, f.extra, '9100', wrongTarget);
+  assert.equal(intake.accepted, true, intake.reason);
+  assert.deepEqual(view(f).map(row => [row.state, row.messageId]), [['acknowledged', post.id]]);
+
+  result(f, '9101', f.target, packet.id);
+  assert.deepEqual(view(f).map(row => [row.state, row.messageId]), [['completed', '9101']]);
+});
+
 test('two stores show posted to completed from the accepted result, even when its message row is unreadable', async t => {
   const sender = fixture(t);
   fs.writeFileSync(sender.recipientsFile, JSON.stringify([sender.target]));
