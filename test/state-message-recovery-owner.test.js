@@ -34,6 +34,9 @@ const DEPENDENCIES = [
   'withMessageId',
   'now',
   'BindingError',
+  'assertDecisionAnswerRecoverable',
+  'MESSAGE_RECOVERY_RESOLUTIONS',
+  'LATE_DECISION_ACCEPT',
   'holdReleaseResolution',
   'releaseUncertainHold'
 ];

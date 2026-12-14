@@ -4,7 +4,9 @@ const { OUT_OF_RANGE_ROWS, rowsListingOutOfRange } = require('./out-of-range-row
 
 const STATUS_WINDOW = Object.freeze({ NEWEST_MESSAGES: 50, NEWEST_RECEIPTS: 200, OLDEST_OWED_MESSAGES: 200 });
 
-function createStatusHistoryHandlers({ ACTIVE_STATES, DECISION_RECEIPT_KINDS, StateCorruptError, DecisionError, compareDiscordIds }) {
+function createStatusHistoryHandlers({
+  ACTIVE_STATES, MESSAGE_STATES, DECISION_RECEIPT_KINDS, StateCorruptError, DecisionError, compareDiscordIds
+}) {
   // A row its owner refuses to decode, or that holds an integer the driver cannot read, is listed instead of failing status. Any other error still fails it.
   function decoded(unreadable, row, read) {
     try { return [read()]; }
@@ -51,6 +53,7 @@ function createStatusHistoryHandlers({ ACTIVE_STATES, DECISION_RECEIPT_KINDS, St
   }
 
   function statusHistory({ all = false } = {}) {
+    const { deletedDecisionStatus, LATE_DECISION_ACCEPT } = require('./decision-failure-notice');
     const unreadable = [];
     const owed = all ? null : owedWork(this, unreadable);
     const { messages, leftOut } = all ? { messages: this.readMessages(this.listMessageIds(), unreadable), leftOut: 0 }
@@ -59,11 +62,12 @@ function createStatusHistoryHandlers({ ACTIVE_STATES, DECISION_RECEIPT_KINDS, St
     const plural = leftOut === 1 ? '' : 's';
     // A pending click may have no message row yet, so its decision receipts are its trace.
     const kinds = Object.values(DECISION_RECEIPT_KINDS);
-    const receipts = all ? this.listReceipts(unreadable)
-      : rowsListingOutOfRange(this.db, `SELECT * FROM (SELECT * FROM receipts ORDER BY id DESC LIMIT ?)
+    const receipts = all ? rowsListingOutOfRange(this.db, 'SELECT * FROM receipts WHERE kind<>? ORDER BY id',
+      [LATE_DECISION_ACCEPT], unreadable, OUT_OF_RANGE_ROWS.RECEIPT)
+      : rowsListingOutOfRange(this.db, `SELECT * FROM (SELECT * FROM receipts WHERE kind<>? ORDER BY id DESC LIMIT ?)
         UNION SELECT * FROM receipts WHERE kind IN (${kinds.map(() => '?').join(', ')})
           AND json_extract(detail, '$.interactionId') IN (SELECT value FROM json_each(?))
-        ORDER BY id`, [STATUS_WINDOW.NEWEST_RECEIPTS, ...kinds, owed.clickIds], unreadable, OUT_OF_RANGE_ROWS.RECEIPT);
+        ORDER BY id`, [LATE_DECISION_ACCEPT, STATUS_WINDOW.NEWEST_RECEIPTS, ...kinds, owed.clickIds], unreadable, OUT_OF_RANGE_ROWS.RECEIPT);
     const { listHeldSessions } = require('./held-sessions');
     const notSubmitted = this.listHeldNotSubmitted();
     const heldSessions = listHeldSessions(this, messages, notSubmitted, (messageId, read) =>
@@ -74,18 +78,22 @@ function createStatusHistoryHandlers({ ACTIVE_STATES, DECISION_RECEIPT_KINDS, St
       held: [...notSubmitted, ...uncertain.filter(entry => !entry.holdReleasedAt)], heldSessions,
       ...(releasedUncertain.length ? { releasedUncertain } : {}), endedFailureNotices: this.listEndedFailureNotices(unreadable) };
     // Totals are read after the rows, so a row written in between never shows more rows than the total.
-    const total = table => Number(this.db.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get().count);
+    const messageTotal = Number(this.db.prepare('SELECT COUNT(*) AS count FROM messages').get().count);
+    const receiptTotal = Number(this.db.prepare('SELECT COUNT(*) AS count FROM receipts WHERE kind<>?').get(LATE_DECISION_ACCEPT).count);
     const newest = limit => (all ? null : limit);
     return {
       ...current,
       window: {
         all,
-        messages: { newest: newest(STATUS_WINDOW.NEWEST_MESSAGES), shown: messages.length, total: total('messages') },
-        receipts: { newest: newest(STATUS_WINDOW.NEWEST_RECEIPTS), shown: receipts.length, total: total('receipts') },
+        messages: { newest: newest(STATUS_WINDOW.NEWEST_MESSAGES), shown: messages.length, total: messageTotal },
+        receipts: { newest: newest(STATUS_WINDOW.NEWEST_RECEIPTS), shown: receipts.length, total: receiptTotal },
         ...(unreadable.length ? { unreadable } : {}),
         ...(leftOut ? { leftOut: `${leftOut} owed message${plural} left out, status --all shows them` } : {})
       },
-      messages,
+      messages: messages.map(message => {
+        const answerDelivery = deletedDecisionStatus(this, message, MESSAGE_STATES);
+        return answerDelivery ? { ...message, answerDelivery } : message;
+      }),
       receipts,
       courierDeliveries
     };

@@ -508,7 +508,9 @@ of its attempt. The command reads the store in a child process. When that read h
 after 15 seconds, the command kills the child, prints
 `discord-surface: courier database read timed out after 15000 ms` and exits 1, so a store path
 swapped for a FIFO after its check cannot hold the command forever. If the command itself is killed
-before then, the child ends itself 5 seconds after the 15 second bound.
+before then, the child ends itself 5 seconds after the 15 second bound. A store, journal or
+write-ahead log that is not a regular file is refused before the child starts, as described under
+[A store file that is not a regular file](#a-store-file-that-is-not-a-regular-file).
 
 `status` includes a `gateway` process object. Its `state` is `running` only when the runtime PID
 file and the matching `ps` command identify this adapter and state directory. `stopped` means no
@@ -554,23 +556,30 @@ store that has run for months that is hundreds of megabytes, so redirect it to a
 
 `compact-store`, run as the README describes, opens the store to copy it, opens that copy
 read-write to remove the repeated receipts, opens the store and its compacted copy read-only to
-check the result, and opens the compacted copy once more as this release would. Each of those five
-opens has a 15 second limit. When one has not returned by then, as happens when its path is
+check the result, and opens the compacted copy once more as this release would. A store, journal
+or write-ahead log that is not a regular file is refused before the lock is taken, as described
+under [A store file that is not a regular file](#a-store-file-that-is-not-a-regular-file). Each of
+the five opens has a 15 second limit, which also covers its first read, where SQLite reads
+`-journal` and `-wal`. When one has not returned by then, as happens when one of those files is
 swapped for a FIFO after the command checks it, the command prints
 `discord-surface: compact-store database read timed out after 15000 ms` and ends itself with
-SIGKILL, so a shell reports exit status 137. A read-write open waits like this only on a FIFO the
-user cannot write, because SQLite then retries it read-only. On one the user can write it fails at
-once with `disk I/O error`. A run ended this way has not changed the store. It leaves
-`surface.sqlite.maintenance`, and any copy it had started: `surface.sqlite.compact-copy-<time>` or
-`surface.sqlite.compact-<time>`. As after any killed run, the next run refuses until the lock is
-removed. It does not use a left-over copy again, and the copy can be deleted. The work after the
-opens has no limit, because its time grows with the store. That includes the two copy steps, the
-SQLite backup that writes `surface.sqlite.compact-copy-<time>` and the `VACUUM INTO` that writes
-`surface.sqlite.compact-<time>`, since each opens its file and copies into it in one step. If that
-file is swapped for a FIFO the user cannot write, the step waits without end and prints nothing.
-The store is unchanged. Ctrl-C stops the command and leaves the lock and the FIFO, plus
-`compact-copy-<time>`, complete but with its repeated receipts already removed, when the wait was
-in `VACUUM INTO`, and they are cleared the same way. With
+SIGKILL, so a shell reports exit status 137. A run ended this way has not changed the store. It
+leaves `surface.sqlite.maintenance`, and any copy it had started:
+`surface.sqlite.compact-copy-<time>` or `surface.sqlite.compact-<time>`. As after any killed run,
+the next run refuses until the lock is removed. It does not use a left-over copy again, and the
+copy can be deleted. The work after the opens has no limit, because its time grows with the
+store. That includes the two copy steps, the SQLite backup that writes
+`surface.sqlite.compact-copy-<time>` and the `VACUUM INTO` that writes
+`surface.sqlite.compact-<time>`, since each opens its file and copies into it in one step. So the
+command first makes each of those files as its own new empty file. When anything is already at
+that name, a FIFO included, the run fails at once with
+`discord-surface: <file> could not be created (<reason>); nothing was replaced`, where the reason
+is the line above for a file that is not a regular file and `EEXIST` otherwise. It leaves what it
+found at the name, removes its lock and changes nothing else. A file swapped for a FIFO after the
+command made it still makes that step wait without end, printing nothing, and the store is
+unchanged. Ctrl-C stops the command and leaves the lock and the FIFO, plus `compact-copy-<time>`,
+complete but with its repeated receipts already removed, when the wait was in `VACUUM INTO`, and
+they are cleared the same way. With
 `--swap`, a compacted copy that is not a regular file when it is synced, a directory included, is
 refused with `is not a regular file; nothing was replaced`, and one that cannot be opened for that
 sync fails with `could not be opened for its sync (<code>); nothing was replaced`. A copy gone
@@ -606,6 +615,47 @@ under Delivery and recovery. A `dispatch_failed` message is never tried again, n
 restart or a reconnect, and the refusal ends a timed retry already queued for it. The provider observes only
 the matching session JSONL file and does not select a task by name, newest activity, directory,
 or process ID. The runtime never adds approval bypass flags.
+
+### A store file that is not a regular file
+
+Every command that opens the store first checks the store path and the `-journal` and `-wal`
+files beside it, because SQLite reads each of them when it exists and a read of a FIFO waits for
+a writer that may never come. When one of them exists and is not a regular file, the command
+prints a line such as
+
+```text
+discord-surface: the store could not be opened: /path/to/surface.sqlite-journal is a FIFO, not a regular file
+```
+
+and exits 1 at once. The line names the file and says what it is: `a FIFO`, `a directory`,
+`a socket`, `a device` or `something else`. The check uses the file SQLite opens, so it follows
+every symbolic link on the way in order, in a folder of the store path or in a link's target, and
+a `..` after a link goes up from the folder that link leads to. It checks the `-journal` and
+`-wal` beside that file, and the line names that file. A `-journal` or `-wal` that is itself a
+link to a FIFO is refused like a FIFO. The refused command creates, changes and removes nothing,
+so it leaves no lock, PID file or copy. `courier-guard` writes the same reason to stderr
+without the `discord-surface: ` prefix and exits 2, as for its other startup failures. Remove or
+rename the file the line names, then run the command again. A store that does not exist yet is
+not refused here: a command that creates the store still creates it, and the others report it
+missing as before. A link that leads nowhere counts as a store that does not exist yet.
+`recover --resolution hold_released`, which opens only a store that already exists, is checked the
+same way: it refuses such a file with the line above, and reports a missing store as
+`state database is missing` without creating the store or its folder.
+
+The Gateway does the same at every start. `start` and `run` print that line and exit 1 before
+they take the singleton lock or open a connection to Discord. The Gateway does not retry, because
+the file stays wrong until someone removes it. A supervisor set to restart it on failure starts it
+again at its own interval, and each start adds one refusal line to the log.
+
+The check runs just before the open, so a file swapped for a FIFO between the two, or a link
+changed to lead somewhere else, is not caught. `peer-result`, `courier-input` and `compact-store`
+give their opens, and the first read where SQLite reads `-journal` and `-wal`, a 15 second limit.
+`peer-result` and `compact-store` then print
+`discord-surface: <command> database read timed out after 15000 ms` and end themselves with
+SIGKILL, so a shell reports exit status 137. `courier-input` prints
+`discord-surface: courier database read timed out after 15000 ms` and exits 1. Every other
+command opens the store read-write with no limit, the Gateway included, and can then wait until
+it is stopped. Ctrl-C or a signal to its process stops it, and the store is unchanged.
 
 ### Claude Channels configuration
 
@@ -1219,6 +1269,8 @@ with one of these values:
 
 A refused release makes no writes of its own. SQLite rolls back a journal left by an interrupted
 write when it opens the store, as it does for every command that opens the store for writing.
+A store, journal or write-ahead log that is not a regular file is refused before that open, as
+described under [A store file that is not a regular file](#a-store-file-that-is-not-a-regular-file).
 
 The command saves the resolution before requesting a wake. The running Gateway must advertise
 `message-settlement-wake-v1` for the two settlement resolutions or `message-hold-release-wake-v1`
@@ -1257,11 +1309,10 @@ expires. The first wait is one second, and later waits use the existing backoff.
 Gateway drops the timer. The next startup recovers the message with its stored refusal count.
 
 When a decision answer loses its delivery thread to a confirmed deletion, the Gateway can report
-the unconfirmed handoff in the original bound parent. The notice gives no answer, question, error
-detail, or link to the deleted thread. A changed binding prevents the parent post. The parent
-has its own five tries, even if the thread used all of its tries. A delete event or recovery pass
-can send every due parent notice. Unreadable rows are logged and skipped, so they cannot block
-other notices.
+whether the session received the answer in the original bound parent. A changed binding prevents
+the parent post. The parent has its own five tries, even if the thread used all of its tries. A
+delete event or recovery pass can send every due parent notice. Unreadable rows are logged and
+skipped, so they cannot block other notices.
 
 At startup, when the Discord transport is ready again, and on a binding wake, the Gateway
 checks submitted Claude messages that still have no native acknowledgment. Before offering a
@@ -1371,7 +1422,13 @@ A refusal ends the message `dispatch_failed` and gets its own reply, `This messa
 delivered: <error>. It will not be tried again. Send it again to retry.`, even after a reply that
 announced a retry. The session's later messages are then delivered, in a running Gateway and in a
 recovery pass. The failure reply, uncertain delivery notice, and deleted-thread parent notice each
-get up to five tries with the same text and nonce. These stored notices wait until the Gateway
+get up to five tries with the same nonce. The failure reply and uncertain delivery notice also
+reuse their text. A deleted-thread parent notice uses the delivery evidence available when it
+posts, so a retry after a failed post can use newer wording. Once the Gateway saves a successful
+parent post, it neither edits nor repeats the notice. If Discord accepted the post and the Gateway
+stopped before saving that outcome, a retry after Discord's nonce window can post the notice again.
+[#723](https://github.com/iamchrispham/discord-surface/issues/723) tracks this case.
+These stored notices wait until the Gateway
 has started and the shard is connected. If startup fails, pending notices wait for the next start
 ([#692](https://github.com/iamchrispham/discord-surface/issues/692)).
 The first try is immediate once the Gateway is ready. The next tries wait
@@ -2012,16 +2069,62 @@ reconciliation or by the pass that delivers held messages, and that hand-off set
 The click records delivery when the session acknowledges or replies, when restart recovery finds
 proof the session took the answer, or when an operator runs `recover --resolution submitted`.
 An interrupted reply post can still be `reply_unknown` even though the session took the answer.
-If the answer reaches its refusal limit, is marked not executed, or loses its thread before delivery
-can be confirmed, the recorded answer stays on file and the click stops waiting for hand-off.
+If the answer reaches its refusal limit, is marked not executed, or loses its thread, the
+recorded answer stays on file and the click stops waiting for hand-off.
 Deletion settles a held click as soon as the Gateway records the deletion, even if the answer
 already reached the session or the click has yet to record an answer. If the button edit has no
 recorded outcome, the click records it as unknown because the edit may already have started.
 An answer still waiting for canonical settlement can be recorded as failed on recovery. That
 pass can send the parent notice and skips the deleted thread's button edit.
-If a thread is deleted while its answer is being delivered or delivery is uncertain, the click ends
-without confirmed delivery. The session may still have taken the answer. The parent-channel notice
-says delivery could not be confirmed. See [issue #696](https://github.com/iamchrispham/discord-surface/issues/696).
+A never-dispatched answer resolved as `not_executed` before deletion stays rejected, with no
+delivery status or parent notice.
+For an answer awaiting delivery or a reply when the thread is deleted, `reply_failed` records the
+loss of the Discord reply destination. The parent notice and `status --message-id <click-id>` report
+the separate `answerDelivery` outcome. Each names the deleted thread and says one of the following.
+
+- Delivered. “The session received your recorded answer.”
+- Not delivered. “The session did not receive your recorded answer.”
+- Unknown. “Your recorded answer may or may not have reached the session. Check the session before answering again.”
+
+A native accept, acknowledgment, or reply can confirm delivery for any button answer that the
+Gateway dispatched, even if recovery or a refusal changed its state before deletion. Evidence is
+tied to the original session and binding generation across process restarts. An acknowledgment or
+reply also requires that the parent binding still authorizes that session. An acknowledgment or
+reply refused before deletion while the answer awaits resend after `recover --resolution not_submitted`
+does not count as evidence after deletion ([#734](https://github.com/iamchrispham/discord-surface/issues/734)).
+An answer still waiting for its first dispatch at deletion stays not delivered. A late acknowledgment
+or reply reports that the answer was recorded as received. The reply text never goes to Discord
+after deletion. Message recovery commands with `--resolution` refuse a deleted-thread answer and
+report its recorded delivery outcome.
+
+Releasing an uncertain answer's hold does not settle its delivery. Deletion ends the release and
+the answer stays unknown until there is evidence that the session received it.
+
+When a claimed button answer's dispatch has already left `dispatching`, a late accept can write at
+most one `decision-answer-late-accepted` receipt per answer and binding generation, even if another
+dispatch's accept is already on record. Deleted-thread settlement uses the receipt only when its
+provider and native ID are matching JSON text values and its generation is a matching JSON integer.
+
+| When the Gateway gets evidence from the original session | Answer after deletion | Click hand-off |
+| --- | --- | --- |
+| Accept before the deletion event | Delivered | Submitted |
+| Accept during retirement, before the deletion write | Delivered | Submitted |
+| Accept, acknowledgment, or reply after the deletion write | Delivered | Submitted |
+| Accept, acknowledgment, or reply after the deletion write and a store reopen | Delivered | Submitted |
+| Accept after `recover --resolution not_submitted` and before deletion | Delivered | Submitted |
+| Accept, acknowledgment, or reply after `recover --resolution not_submitted` and deletion | Delivered | Submitted |
+| Accept, acknowledgment, or reply after `recover --resolution hold_released` and deletion | Delivered | Submitted |
+
+On a live thread, recovery and resend still follow the operator's resolution. The extra receipt
+shifts later receipt IDs for the same message by one, and a notice nonce derived from one of those
+IDs changes. The number and text of notices and Discord calls stay the same. Older releases can
+read stores that contain the receipt without a schema upgrade.
+
+For a deleted thread, confirmed delivery takes precedence. Without confirmation, a dispatch that
+became uncertain remains unknown even if a refusal arrives later. An answer that never left the
+Gateway is not delivered. A definite refusal with no prior uncertainty also records non-delivery.
+
+The click and status reflect later evidence even if the parent notice has already been sent.
 When deletion ends an answer that cannot be read, the Gateway uses its message ID to find the
 click and records the outcome using the same delivery evidence. If the click's own record cannot
 be read, the log names the click whose hand-off could not be recorded. If the click can be read
@@ -2232,9 +2335,12 @@ and older schemas are refused without creation or migration. Result text remains
 data. A successful inspection does not prove native pickup, active-turn steering or MCP
 adoption.
 
-Opening the store has a 15 second limit. When the open has not returned by then, as happens when
-the store path is swapped for a FIFO after the command checks it, the command prints
+A store, journal or write-ahead log that is not a regular file is refused at once, as described
+under [A store file that is not a regular file](#a-store-file-that-is-not-a-regular-file).
+Opening the store and its first read, where SQLite reads `-journal` and `-wal`, have a 15 second
+limit together. When they have not returned by then, as happens when one of those files is
+swapped for a FIFO after the command checks it, the command prints
 `discord-surface: peer-result database read timed out after 15000 ms`, prints nothing on stdout
-and ends itself with SIGKILL, so a shell reports exit status 137. The limit covers only the open.
-The schema check that follows reads the whole store and has no limit, so a large store is not cut
-short.
+and ends itself with SIGKILL, so a shell reports exit status 137. The limit covers only the open
+and that first read. The schema check that follows reads the whole store and has no limit, so a
+large store is not cut short.

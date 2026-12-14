@@ -57,6 +57,7 @@ export type ClaudeAcknowledgmentState = ClaudeChannelState & AcknowledgmentState
 export type ClaudeDefaultMcpState = AcknowledgmentState & {
   recordNativeReply: (input: ClaudeNativeReplyInput & { text: string; fileManifest?: unknown }) => {
     duplicate: boolean;
+    detail?: string;
   };
   prepareNativeReplyFile?: (input: ClaudeNativeReplyInput & { stateDir: string; sourcePath: string[]; caption: string }) => unknown;
 };

@@ -9,6 +9,7 @@ import {
   validateNativeId
 } from './constants';
 import type { MessageState } from './constants';
+import { DECISION_NATIVE_OUTCOMES } from '../state/decision/types';
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object';
@@ -73,10 +74,16 @@ export function recordNativeAcknowledgment(
   }
   return state.transaction(() => {
     const message = state.getMessage(messageId);
-    const current = message && state.currentMessageBinding(message);
-    if (!message || !current?.current || message.provider !== provider || message.nativeId !== nativeId || message.generation !== generation) {
+    if (!message || message.provider !== provider || message.nativeId !== nativeId || message.generation !== generation) {
       throw new Error('native acknowledgment owner or generation is stale');
     }
+    const deletedThreadId = state.deletedDecisionEvidenceTarget?.(message);
+    if (deletedThreadId) {
+      const result = state.settleDeletedDecisionEvidenceInTransaction?.(message, DECISION_NATIVE_OUTCOMES.SUBMITTED, 'native-acknowledgment');
+      if (result) return { recorded: result.changed, duplicate: !result.changed, messageId, deletedThreadId,
+        detail: result.detail };
+    }
+    if (!state.currentMessageBinding(message)?.current) throw new Error('native acknowledgment owner or generation is stale');
     const duplicate = state.db.prepare('SELECT id FROM receipts WHERE discord_id=? AND kind=? LIMIT 1').get(messageId, ACK.RECEIVED);
     if (duplicate) return { recorded: false, duplicate: true, messageId };
     if (!([MESSAGE_STATES.DISPATCHING, MESSAGE_STATES.SUBMITTED, MESSAGE_STATES.REPLY_READY,

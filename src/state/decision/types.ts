@@ -344,7 +344,7 @@ export interface DecisionHandlers {
     { clicks: Map<string, DecisionClick>; pendingIds: string[] };
   recordRetiredClick(state: DecisionStateStore, click: DecisionClick): void;
   retiredThreadAnswers(state: DecisionStateStore): DecisionClick[];
-  recordAnswerHandOff(state: DecisionStateStore, interactionId: string, delivered: boolean,
+  recordAnswerHandOff(state: DecisionStateStore, interactionId: string, outcome: DecisionNativeOutcome,
     options?: { click?: DecisionClick | null; reportUnreadable?: boolean; requireClickEvidence?: boolean; deletedThread?: boolean }): void;
   pendingWork(state: DecisionStateStore): DecisionClick[];
 }
