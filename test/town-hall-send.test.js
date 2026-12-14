@@ -3,94 +3,20 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { execFileSync, spawn, spawnSync } = require('node:child_process');
+const { execFileSync, spawn } = require('node:child_process');
 const { once } = require('node:events');
 const test = require('node:test');
-const { BindingError, MESSAGE_STATES, READINESS, StateCorruptError, SurfaceState, discordNonce } = require('../src/state');
+const { BindingError, MESSAGE_STATES, READINESS, StateCorruptError, discordNonce } = require('../src/state');
 const { TownHallChildPosts } = require('../dist/state/town-hall-journal/child-posts');
 const { readTownHallProgress } = require('../dist/state/town-hall-journal/progress');
 const { issueAgentAddress } = require('../src/agent-message');
 const { recordNativeAcknowledgment } = require('../src/acknowledgment');
 const { decodeTownHallChild } = require('../src/town-hall-child');
-const { createTownHallCommands } = require('../src/cli/town-hall-commands');
-const { createDirectPostCommands } = require('../src/cli/direct-post-commands');
-const { parseArgs } = require('../src/cli');
-const { enrollChild } = require('./agent-message-fixtures');
 const { withFifoSwap } = require('./direct-post-fixture');
-const { TOKEN, ROOM, SOURCE, TARGET, openStore, bindReady, bindTarget, broadcastInput, childEvent } = require('./helpers/town-hall-receiving');
+const { TOKEN, ROOM, SOURCE, TARGET, bindTarget, broadcastInput, childEvent } = require('./helpers/town-hall-receiving');
+const { EXTRA, fixture, refused, transport } = require('./helpers/town-hall-sending');
 
-const CLI = path.resolve(__dirname, '../src/cli.js');
-const EXTRA = { ...TARGET, channelId: '104', nativeId: '33333333-3333-4333-8333-333333333333' };
 const SUCCESSOR = '44444444-4444-4444-8444-444444444444';
-
-function transport(respond = () => null, firstId = 7000) {
-  const calls = [];
-  const accepted = [];
-  const fetchImpl = async (url, options) => {
-    assert.equal(options.method, 'POST');
-    const channelId = /\/channels\/(\d+)\/messages$/.exec(url)?.[1];
-    const payload = JSON.parse(options.body);
-    assert.equal(payload.enforce_nonce, true);
-    assert.deepEqual(payload.allowed_mentions, { parse: [] });
-    const call = { channelId, ...payload, id: String(firstId + calls.length) };
-    calls.push(call);
-    const override = await respond(call);
-    if (override) return override;
-    accepted.push(call);
-    return { ok: true, json: async () => ({ id: call.id }) };
-  };
-  return { calls, accepted, fetchImpl };
-}
-
-function refused(status, retryAfter, global = false) {
-  return { ok: false, status, json: async () => ({ retry_after: retryAfter, global }) };
-}
-
-function fixture(t) {
-  const store = openStore(t, '217-send');
-  const { state, dir } = store;
-  bindReady(store, { ...SOURCE, conductorId: 'source', repoKey: 'repo:source' }, '150');
-  const source = enrollChild(state, SOURCE, '109', null);
-  const target = bindTarget(store);
-  const extra = bindTarget(store, EXTRA, '105');
-  const recipientsFile = path.join(dir, '217-recipients.json');
-  const textFile = path.join(dir, '217-text.txt');
-  fs.writeFileSync(recipientsFile, JSON.stringify([issueAgentAddress(target, TOKEN), extra]));
-  fs.writeFileSync(textFile, 'Report your branch status.');
-  fs.writeFileSync(state.requireConfig().secretFile, `DISCORD_TOKEN=${TOKEN}\n`, { mode: 0o600 });
-  const db = state.db.location();
-  const opts = ['--state-dir', dir, '--db', db];
-  const base = ['--provider', source.provider, '--channel-id', SOURCE.channelId, '--native-id', source.nativeId,
-    '--generation', String(source.generation), '--agent-thread-id', source.channelId, '--broadcast-id', '217'];
-  const plan = ['--town-hall', ROOM.channelId, '--recipients-file', recipientsFile, '--text-file', textFile];
-  const required = (args, name) => {
-    if (typeof args[name] !== 'string' || !args[name]) throw new Error(`missing --${name}`);
-    return args[name];
-  };
-  const { assertOrdinaryPostCaller } = createDirectPostCommands({ required });
-  const command = createTownHallCommands({ required, assertOrdinaryPostCaller, openState: () => ({
-    state: new SurfaceState(db, { machineIdReader: () => store.machineId })
-  }) });
-  async function run(name, flags = [], dependencies = {}, caller = base) {
-    const exit = process.exitCode;
-    const output = [];
-    try {
-      const { args } = parseArgs([name, ...caller, ...flags]);
-      process.exitCode = 0;
-      const result = await command(name, args, { fetchImpl: () => assert.fail('unexpected Discord request'), ...dependencies,
-        print: value => output.push(value) });
-      assert.deepEqual(output, [result]);
-      return { result, exit: process.exitCode };
-    } finally { process.exitCode = exit; }
-  }
-  function cli(name, flags = []) {
-    const result = spawnSync(process.execPath, [CLI, name, ...opts, ...flags], { encoding: 'utf8', timeout: 6000 });
-    if (result.error) throw result.error;
-    return { result: result.stdout ? JSON.parse(result.stdout) : null, exit: result.status, error: result.stderr };
-  }
-  return { state, store, source, target, extra, base, plan, run, cli, textFile, recipientsFile,
-    send: (dependencies, flags = [...plan, '--no-deadline']) => run('town-hall-send', flags, dependencies) };
-}
 
 const states = result => result.recipients.map(row => row.state);
 
@@ -393,7 +319,7 @@ test('withdrawal between children records once and keeps unfinished old or unrea
     assert.equal(result.townHallBroadcasts.length, 2);
     assert.deepEqual(result.townHallBroadcasts.find(row => row.broadcastId === other.plan.broadcastId).counts, {
       planned: 1, posted: 0, 'not sent': 0, 'outcome unknown': 0, held: 0, accepted: 0,
-      'possibly delivered': 0, submitted: 0, acknowledged: 0, ended: 0
+      'possibly delivered': 0, submitted: 0, acknowledged: 0, completed: 0, ended: 0
     });
     assert.equal(result.townHallBroadcasts.find(row => row.journalKey === malformedKey).state, 'unreadable');
   }
@@ -480,7 +406,7 @@ test('status follows a posted child into holds and native custody, and withdrawa
   const withdrawn = f.cli('town-hall-withdraw', f.base).result;
   assert.deepEqual(states(withdrawn), ['ended', 'acknowledged']);
   assert.deepEqual(withdrawn.withdrawal.recipients.map(row => row.disposition), ['stopped', 'already in session']);
-  assert.equal(f.cli('status').result.townHallBroadcasts, undefined);
+  assert.equal(f.cli('status').result.townHallBroadcasts?.[0]?.counts.acknowledged, 1);
 });
 
 test('a posted child refused after the source unbinds ends the broadcast', async t => {

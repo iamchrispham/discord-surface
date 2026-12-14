@@ -1,5 +1,7 @@
+import { KINDS, sameAddress, validAddress } from '../../agent-message';
 import { DIRECT_POST_OUTCOMES, DIRECT_POST_PART_STATUSES } from '../../direct-post/contracts';
 import { caughtError } from '../../discord/recovery-fetch';
+import { AGENT_WITHDRAWAL_RECEIPTS } from '../agent-request-withdrawal';
 import { OWNER_EVIDENCE, OWNER_EVIDENCE_REASON } from '../process-owner-evidence';
 import { readTownHallPublicationSetInTransaction } from '../town-hall-publication/repository';
 import type { TownHallPublication } from '../town-hall-publication/types';
@@ -12,12 +14,12 @@ import { TOWN_HALL_CHILD_REFUSALS, TOWN_HALL_JOURNAL_RECEIPTS, type TownHallBroa
 export const TOWN_HALL_PROGRESS = {
   PLANNED: 'planned', POSTED: 'posted', NOT_SENT: 'not sent', UNKNOWN: 'outcome unknown', HELD: 'held',
   ACCEPTED: 'accepted', POSSIBLY_DELIVERED: 'possibly delivered', SUBMITTED: 'submitted',
-  ACKNOWLEDGED: 'acknowledged', ENDED: 'ended'
+  ACKNOWLEDGED: 'acknowledged', COMPLETED: 'completed', ENDED: 'ended'
 } as const;
 
 const END_REASON = {
   EXPIRED: TOWN_HALL_CHILD_REFUSALS.EXPIRED, WITHDRAWN: TOWN_HALL_CHILD_REFUSALS.WITHDRAWN,
-  REFUSED: 'refused', RECIPIENT_CHANGED: 'recipient changed'
+  REFUSED: 'refused', RECIPIENT_CHANGED: 'recipient changed', REQUEST_WITHDRAWN: 'agent request withdrawn'
 } as const;
 
 type Message = { id: string; state: string; error: string | null };
@@ -34,7 +36,7 @@ type ProgressRow = {
   state: typeof TOWN_HALL_PROGRESS[keyof typeof TOWN_HALL_PROGRESS];
   reason?: string;
   status?: number;
-  messageId?: string;
+  messageId?: string | null;
   cause?: string;
   nextTryAt?: string;
 };
@@ -80,9 +82,10 @@ function endReason(value: unknown): EndReason {
 
 function fromMessage(state: ProgressStore, states: MessageStates, message: Message): ProgressRow {
   const messageId = message.id;
+  if (message.state === states.AGENT_HANDLED_WITHOUT_POST) return { state: TOWN_HALL_PROGRESS.COMPLETED, messageId: null };
   if (state.hasNativeAcknowledgment(message)) return { state: TOWN_HALL_PROGRESS.ACKNOWLEDGED, messageId };
   if ([states.SUBMITTED, states.REPLY_READY, states.REPLYING, states.REPLIED, states.REPLY_FAILED,
-    states.REPLY_UNKNOWN, states.AGENT_HANDLED_WITHOUT_POST].includes(message.state)) {
+    states.REPLY_UNKNOWN].includes(message.state)) {
     return { state: TOWN_HALL_PROGRESS.SUBMITTED, messageId };
   }
   if ([states.DISPATCHING, states.UNCERTAIN].includes(message.state) || state.hasCourierForwardClaim(messageId)) {
@@ -92,22 +95,50 @@ function fromMessage(state: ProgressStore, states: MessageStates, message: Messa
   return ended(endReason(message.error), messageId, message.error ?? undefined);
 }
 
-function decodedReceiptFacts(state: ProgressStore, journalKey: string, packetIds: string[]) {
-  const receipts = state.db.prepare(`SELECT discord_id, json_extract(detail, '$.packet.id') AS packet_id
-      FROM receipts WHERE kind='agent-message' AND json_extract(detail, '$.townHallChild.journalKey')=? ORDER BY id`).all(journalKey);
+function matchesPlanAddress(expected: unknown, encoded: string): boolean {
+  const address: unknown = JSON.parse(encoded);
+  return validAddress(address) && sameAddress(expected, { ...address, nativeId: address.nativeId.toLowerCase() });
+}
+
+function acceptedResultIds(state: ProgressStore, broadcast: TownHallBroadcastSnapshot, packetIdsJson: string) {
+  const targets = new Map(broadcast.recipients.map(({ packetId, target }) => [packetId, target]));
+  const results = new Map<string, string>();
+  const receipts = state.db.prepare(`SELECT discord_id, json_extract(detail, '$.packet.replyTo') AS reply_to,
+      detail -> '$.packet.source' AS source, detail -> '$.packet.target' AS target
+    FROM receipts WHERE kind='agent-message' AND json_extract(detail, '$.packet.kind')=?
+    AND json_extract(detail, '$.packet.replyTo') IN (SELECT value FROM json_each(?)) ORDER BY id`)
+    .all(KINDS.RESULT, packetIdsJson);
+  for (const row of receipts) {
+    if (typeof row.reply_to !== 'string' || typeof row.discord_id !== 'string' || !row.discord_id ||
+        typeof row.source !== 'string' || typeof row.target !== 'string' || results.has(row.reply_to)) continue;
+    if (matchesPlanAddress(targets.get(row.reply_to), row.source) &&
+        matchesPlanAddress(broadcast.plan.source, row.target)) results.set(row.reply_to, row.discord_id);
+  }
+  return results;
+}
+
+function decodedReceiptFacts(state: ProgressStore, broadcast: TownHallBroadcastSnapshot) {
+  const packetIdsJson = JSON.stringify(broadcast.recipients.map(entry => entry.packetId));
+  const receipts = state.db.prepare(`SELECT request.discord_id, json_extract(request.detail, '$.packet.id') AS packet_id,
+      EXISTS (SELECT 1 FROM receipts AS withdrawal WHERE withdrawal.discord_id=request.discord_id AND withdrawal.kind=?
+        AND json_extract(withdrawal.detail, '$.packetId')=json_extract(request.detail, '$.packet.id')) AS withdrawn
+      FROM receipts AS request WHERE request.kind='agent-message'
+        AND json_extract(request.detail, '$.townHallChild.journalKey')=? ORDER BY request.id`)
+    .all(AGENT_WITHDRAWAL_RECEIPTS.REQUEST_WITHDRAWN, broadcast.journalKey);
   const acceptedIds = new Map(receipts.map(row => [String(row.packet_id), String(row.discord_id)]));
+  const withdrawals = new Set(receipts.filter(row => Number(row.withdrawn) === 1).map(row => String(row.discord_id)));
   const messages = new Map(state.readMessages([...acceptedIds.values()]).map(message => [message.id, message]));
   const holdEnds = new Map<string, { reason: EndReason; messageId: string; cause: string }>();
   for (const row of state.db.prepare(`SELECT json_extract(detail, '$.childId') AS packet_id,
       json_extract(detail, '$.ending') AS ending, json_extract(detail, '$.messageId') AS message_id,
       json_extract(detail, '$.cause') AS cause FROM receipts WHERE kind=?
       AND json_extract(detail, '$.childId') IN (SELECT value FROM json_each(?)) ORDER BY id`)
-    .all(TOWN_HALL_HOLD_RECEIPT, JSON.stringify(packetIds))) {
+    .all(TOWN_HALL_HOLD_RECEIPT, packetIdsJson)) {
     if (row.ending !== TOWN_HALL_HOLD_END.DELIVERED) {
       holdEnds.set(String(row.packet_id), { reason: endReason(row.ending), messageId: String(row.message_id), cause: String(row.cause) });
     }
   }
-  return { acceptedIds, messages, holdEnds };
+  return { acceptedIds, messages, holdEnds, withdrawals, results: acceptedResultIds(state, broadcast, packetIdsJson) };
 }
 
 function refusedAtIntake(state: ProgressStore, packetId: string, messageId: string | undefined) {
@@ -124,7 +155,7 @@ export function readTownHallProgress(deps: TownHallJournalDependencies, state: P
   return state.transaction(() => {
     const { plan, journalKey } = broadcast;
     const deliveryStop = townHallDeliveryRefusal(state, broadcast, now);
-    const { acceptedIds, messages, holdEnds } = decodedReceiptFacts(state, journalKey, broadcast.recipients.map(entry => entry.packetId));
+    const { acceptedIds, messages, holdEnds, withdrawals, results } = decodedReceiptFacts(state, broadcast);
     const holds = new Map(listTownHallHolds(state).filter(entry => entry.record.journalKey === journalKey)
       .map(({ record }) => [record.childId, record]));
     const posts = new TownHallChildPosts(deps, state, broadcast);
@@ -146,8 +177,13 @@ export function readTownHallProgress(deps: TownHallJournalDependencies, state: P
       const holdEnd = holdEnds.get(packetId);
       const refused = acceptedId === undefined && !hold && refusedAtIntake(state, packetId, post?.messageId);
       const recover = post?.state === CHILD_POST.UNKNOWN ? recoveryFor(broadcast, '--town-hall-recipient-id', packetId, post) : null;
+      const resultId = results.get(packetId);
       let progress: ProgressRow;
-      if (message) {
+      if (acceptedId !== undefined && withdrawals.has(acceptedId)) {
+        progress = ended(END_REASON.REQUEST_WITHDRAWN, acceptedId);
+      } else if (resultId !== undefined) {
+        progress = { state: TOWN_HALL_PROGRESS.COMPLETED, messageId: resultId };
+      } else if (message) {
         progress = fromMessage(state, states, message);
         if (deliveryStop && progress.state === TOWN_HALL_PROGRESS.ACCEPTED) progress = ended(deliveryStop, message.id);
       } else if (acceptedId !== undefined) {
@@ -193,9 +229,10 @@ export function listUnfinishedTownHalls(deps: TownHallJournalDependencies, state
       const broadcast = state.getTownHallBroadcast(journalKey);
       if (!broadcast) return [];
       const { broadcastId, source, deadlineAt, withdrawn, expired, room, recipients } = readTownHallProgress(deps, state, states, broadcast, now);
-      const terminal = recipients.every(row => row.state === TOWN_HALL_PROGRESS.ACKNOWLEDGED || row.state === TOWN_HALL_PROGRESS.ENDED);
-      const uncertain = recipients.some(row => row.state === TOWN_HALL_PROGRESS.UNKNOWN || row.state === TOWN_HALL_PROGRESS.POSSIBLY_DELIVERED);
-      if (terminal || ((withdrawn || expired) && !uncertain)) return [];
+      const terminal = recipients.every(row => row.state === TOWN_HALL_PROGRESS.COMPLETED || row.state === TOWN_HALL_PROGRESS.ENDED);
+      const pending = recipients.some(row => row.state === TOWN_HALL_PROGRESS.UNKNOWN || row.state === TOWN_HALL_PROGRESS.POSSIBLY_DELIVERED ||
+        row.state === TOWN_HALL_PROGRESS.SUBMITTED || row.state === TOWN_HALL_PROGRESS.ACKNOWLEDGED);
+      if (terminal || ((withdrawn || expired) && !pending)) return [];
       const counts = Object.fromEntries(Object.values(TOWN_HALL_PROGRESS).map(status => [status, 0]));
       for (const recipient of recipients) counts[recipient.state] += 1;
       const needsRecovery = room.parts.some(part => part.recover) || recipients.some(recipient => recipient.recover);
