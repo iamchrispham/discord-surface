@@ -10,6 +10,7 @@ const { SurfaceState, READINESS } = require('../src/state');
 const { DiscordGateway } = require('../src/discord');
 const { recordNativeAcknowledgment } = require('../src/acknowledgment');
 const { HANDOFF_INITIAL_DELAY_MS, HANDOFF_NOT_RUN } = require('../src/discord/recovery-handoff');
+const { listTownHallHolds } = require('../dist/state/town-hall-journal/held-children');
 const { enrollChild } = require('./agent-message-fixtures');
 const { TOKEN, GUILD, SOURCE, TARGET, TARGET_THREAD, openStore, bindSource, bindTarget, broadcastInput, childFor,
   childEvent, publishRoom } = require('./helpers/town-hall-receiving');
@@ -246,6 +247,118 @@ function keepStartupBatch(store, count) {
 }
 
 const attemptedIds = spy => spy.mock.calls.map(call => call.arguments[0].record.messageId);
+
+function setHoldRetryAt(state, messageId, nextTryAt, startupTried = false) {
+  const saved = listTownHallHolds(state).find(hold => hold.record.messageId === messageId);
+  const record = { ...saved.record, nextTryAt, startupTried };
+  state.db.prepare('UPDATE meta SET value=? WHERE key=?').run(JSON.stringify(record), saved.key);
+}
+
+function refuseHoldWrites(state, messageId) {
+  const { key } = listTownHallHolds(state).find(hold => hold.record.messageId === messageId);
+  const { literal } = state.db.prepare('SELECT quote(?) AS literal').get(key);
+  for (const [operation, row] of [['INSERT', 'NEW'], ['UPDATE', 'OLD'], ['DELETE', 'OLD']]) {
+    state.db.exec(`CREATE TEMP TRIGGER refuse_hold_${operation} BEFORE ${operation} ON meta
+      WHEN ${row}.key = ${literal}
+      BEGIN SELECT RAISE(FAIL, 'fixture reschedule write refused'); END`);
+  }
+}
+
+function failHoldRetry(t, gateway, messageId) {
+  const retryTownHallChild = gateway.consumer.retryTownHallChild;
+  return t.mock.method(gateway.consumer, 'retryTownHallChild', (saved, machineId) => {
+    if (saved.record.messageId === messageId) throw new Error('fixture hold retry failure');
+    return retryTownHallChild(saved, machineId);
+  });
+}
+
+test('a failed reschedule in the first batch waits a minute after startup drains', { timeout: 10000 }, async t => {
+  enableClock(t);
+  const store = openStore(t, 'startup-write-refused');
+  const ids = keepStartupBatch(store, 41);
+  const [due] = ids;
+  const began = Date.now();
+  setHoldRetryAt(store.state, due, began);
+  assert.ok(listTownHallHolds(store.state).every(({ record }) => !record.startupTried));
+  refuseHoldWrites(store.state, due);
+  const f = receiver(t, store);
+  const attempts = failHoldRetry(t, f.gateway, due);
+
+  await start(t, f);
+  const batchSizes = [attempts.mock.callCount()];
+  for (let pass = 0; pass < 4; pass += 1) {
+    const before = attempts.mock.callCount();
+    await settle(t, f.gateway);
+    const size = attempts.mock.callCount() - before;
+    if (!size) break;
+    batchSizes.push(size);
+  }
+
+  assert.equal(Date.now(), began);
+  assert.equal(attemptedIds(attempts).filter(id => id === due).length, 1, `batches at time 0: ${batchSizes.join(', ')}`);
+  assert.deepEqual(batchSizes, [20, 20, 1]);
+  assert.deepEqual(attemptedIds(attempts), ids);
+  assert.equal(f.logs.filter(line => line.includes('fixture reschedule write refused')).length, 1);
+  assert.equal(Date.parse(holds(store.state).find(hold => hold.messageId === due).nextTryAt), began);
+
+  await settle(t, f.gateway, MINUTE - 1);
+  assert.deepEqual(attemptedIds(attempts), ids);
+  await settle(t, f.gateway, 1);
+  assert.equal(attemptedIds(attempts)[ids.length], due);
+  assert.equal(attemptedIds(attempts).filter(id => id === due).length, 2);
+});
+
+for (const phase of ['in the last startup batch', 'after startup']) {
+  test(`a failed reschedule ${phase} waits a minute`, { timeout: 10000 }, async t => {
+    enableClock(t);
+    const store = openStore(t, 'write-refused');
+    const [due] = keepStartupBatch(store, 1);
+    const afterStartup = phase === 'after startup';
+    const initialDelay = afterStartup ? 1000 : 0;
+    setHoldRetryAt(store.state, due, Date.now() + initialDelay, afterStartup);
+    refuseHoldWrites(store.state, due);
+    const f = receiver(t, store);
+    const attempts = failHoldRetry(t, f.gateway, due);
+
+    await start(t, f);
+    if (afterStartup) {
+      assert.deepEqual(attemptedIds(attempts), []);
+      await settle(t, f.gateway, initialDelay);
+    }
+    assert.deepEqual(attemptedIds(attempts), [due]);
+    assert.equal(f.logs.filter(line => line.includes('fixture reschedule write refused')).length, 1);
+    await settle(t, f.gateway, MINUTE - 1);
+    assert.deepEqual(attemptedIds(attempts), [due]);
+    await settle(t, f.gateway, 1);
+    assert.deepEqual(attemptedIds(attempts), [due, due]);
+  });
+}
+
+test('a lifecycle epoch change forgets the old startup reschedule failure', { timeout: 10000 }, async t => {
+  enableClock(t);
+  const store = openStore(t, 'startup-write-lifecycle');
+  const ids = keepStartupBatch(store, 41);
+  const [due] = ids;
+  setHoldRetryAt(store.state, due, Date.now());
+  refuseHoldWrites(store.state, due);
+  const f = receiver(t, store);
+  const attempts = failHoldRetry(t, f.gateway, due);
+
+  await start(t, f);
+  assert.deepEqual(attemptedIds(attempts), ids.slice(0, 20));
+  assert.equal(f.logs.filter(line => line.includes('fixture reschedule write refused')).length, 1);
+
+  f.gateway.lifecycleEpoch += 1;
+  store.state.db.exec('DROP TRIGGER refuse_hold_UPDATE');
+  setHoldRetryAt(store.state, due, Date.now() + 1000, true);
+  await settle(t, f.gateway);
+  await settle(t, f.gateway);
+  assert.deepEqual(attemptedIds(attempts), ids);
+  await settle(t, f.gateway, 999);
+  assert.deepEqual(attemptedIds(attempts), ids);
+  await settle(t, f.gateway, 1);
+  assert.deepEqual(attemptedIds(attempts), [...ids, due]);
+});
 
 for (const count of [40, 41]) {
   test(`startup drains ${count} future-dated town hall holds in oldest-first batches`, { timeout: 10000 }, async t => {

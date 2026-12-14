@@ -2253,8 +2253,10 @@ excludes preflight receipts, and matches the exact original child or its signed 
 The receiving Gateway keeps a signed town hall child when its room publication is incomplete,
 its source is bound but unready, or the machine ID cannot be read. At startup it tries every
 hold still owed an attempt, in batches of up to 20, oldest due first. Each hold gets one early
-attempt per saved retry interval. Scheduled retries start at one minute and double up to
-60 minutes. An earlier child can stay held while later messages reach the same session.
+attempt per saved retry interval when the Gateway can save the attempt. If that write fails, the
+Gateway tries the hold again on its next start, even if the retry is still scheduled for later.
+Scheduled retries start at one minute and double up to 60 minutes. An earlier child can stay held
+while later messages reach the same session.
 Town hall instructions carry no order between them.
 
 A hold has no receiver deadline so an instruction can still arrive after a long outage.

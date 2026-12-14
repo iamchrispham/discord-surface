@@ -19,7 +19,7 @@ function createTownHallHoldRecovery(gateway) {
   let timer = null;
   let running = false;
   let startupEpoch = null;
-  let startupAttempts = null;
+  let startup = null;
   let nextDiscoveryAt = 0;
   const online = () => gateway.started && gateway.transportReady && !gateway.stopping && Boolean(gateway.discordToken);
 
@@ -46,13 +46,13 @@ function createTownHallHoldRecovery(gateway) {
     const current = () => online() && gateway.lifecycleEpoch === lifecycleEpoch && gateway.connectionEpoch === connectionEpoch;
     if (startupEpoch !== lifecycleEpoch) {
       startupEpoch = lifecycleEpoch;
-      startupAttempts = new Set();
+      startup = { attempted: new Set(), retryWriteFailed: false };
     }
-    const owesStartupTry = ({ key, record }) => startupAttempts !== null && !record.startupTried && !startupAttempts.has(key);
+    const owesStartupTry = ({ key, record }) => startup !== null && !record.startupTried && !startup.attempted.has(key);
     const startedAt = Date.now();
     nextDiscoveryAt = startedAt + REFUSAL_MINUTE_MS;
     const candidates = listTownHallHolds(state, key => gateway.logger(`Skipped unreadable town hall hold at key ${JSON.stringify(key)}`))
-      .filter(saved => !startupAttempts?.has(saved.key) && (saved.record.nextTryAt <= startedAt || owesStartupTry(saved)))
+      .filter(saved => !startup?.attempted.has(saved.key) && (saved.record.nextTryAt <= startedAt || owesStartupTry(saved)))
       .sort(oldestDue).slice(0, TOWN_HALL_RETRY_BATCH);
     const accepted = [];
     let retryWriteFailed = false;
@@ -60,7 +60,7 @@ function createTownHallHoldRecovery(gateway) {
       const machineId = await readRetryMachineId(state);
       if (!current()) return 0;
       for (const saved of candidates) {
-        startupAttempts?.add(saved.key);
+        startup?.attempted.add(saved.key);
         try {
           const result = gateway.consumer.retryTownHallChild(saved, machineId);
           if (result.accepted) accepted.push(result.message);
@@ -68,7 +68,8 @@ function createTownHallHoldRecovery(gateway) {
           gateway.logger(`Town hall hold retry failed for ${saved.record.messageId}: ${caughtError(error).message}`);
           try { state.transaction(() => postponeTownHallHold(state, saved, Date.now())); }
           catch (retryError) {
-            retryWriteFailed = true;
+            if (startup) startup.retryWriteFailed = true;
+            else retryWriteFailed = true;
             gateway.logger(`Could not reschedule town hall hold ${saved.record.messageId}: ${caughtError(retryError).message}`);
           }
         }
@@ -86,12 +87,13 @@ function createTownHallHoldRecovery(gateway) {
         gateway.recoveryHandoff.retry(key, reconcile);
       });
     }
-    if (retryWriteFailed && startupAttempts === null) return REFUSAL_MINUTE_MS;
+    if (retryWriteFailed) return REFUSAL_MINUTE_MS;
     const now = Date.now();
     const remaining = listTownHallHolds(state);
     if (remaining.some(owesStartupTry)) return 0;
-    startupAttempts = null;
-    if (retryWriteFailed) return REFUSAL_MINUTE_MS;
+    const startupRetryWriteFailed = startup?.retryWriteFailed;
+    startup = null;
+    if (startupRetryWriteFailed) return REFUSAL_MINUTE_MS;
     if (remaining.length === 0) return null;
     const dueAt = Math.min(now + REFUSAL_MINUTE_MS, ...remaining.map(({ record }) => record.nextTryAt));
     return Math.max(0, dueAt - now);
@@ -113,7 +115,7 @@ function createTownHallHoldRecovery(gateway) {
     if (hasTownHallHolds(state)) arm();
     else {
       startupEpoch = gateway.lifecycleEpoch;
-      startupAttempts = null;
+      startup = null;
     }
   }
 
