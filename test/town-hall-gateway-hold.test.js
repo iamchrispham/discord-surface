@@ -500,6 +500,32 @@ test('a due hold that advances its interval is tried once during startup', { tim
   assert.ok(holds(store.state).every(hold => Date.parse(hold.nextTryAt) === began + 2 * MINUTE));
 });
 
+test('Gateway ends a due hold that expires during the machine ID read without trying it', { timeout: 10000 }, async t => {
+  enableClock(t);
+  const store = openStore(t, 'expires-during-machine-read');
+  const source = bindSource(store);
+  const target = bindTarget(store);
+  const deadline = Date.now() + 2 * MINUTE;
+  keep(store, source, target, '1001', deadline);
+  keep(store, source, target, '1002');
+  t.mock.timers.setTime(deadline - 1);
+  const saved = listTownHallHolds(store.state);
+  assert.equal(saved.length, 2);
+  assert.ok(saved.every(({ record }) => record.nextTryAt <= Date.now()));
+
+  const f = receiver(t, store);
+  const attempts = t.mock.method(f.gateway.consumer, 'retryTownHallChild');
+  t.mock.method(store.state, 'readMachineId', () => {
+    t.mock.timers.setTime(deadline);
+    return store.machineId;
+  }, { times: 1 });
+  await start(t, f);
+
+  assert.deepEqual(attemptedIds(attempts), ['1002']);
+  assert.deepEqual(endings(store.state).map(({ messageId, ending }) => [messageId, ending]), [['1001', 'expired']]);
+  assert.deepEqual(holds(store.state).map(hold => hold.messageId), ['1002']);
+});
+
 test('a lifecycle epoch change resets the attempts from an interrupted startup', { timeout: 10000 }, async t => {
   enableClock(t);
   const store = openStore(t, 'startup-lifecycle');
