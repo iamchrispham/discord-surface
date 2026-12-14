@@ -238,7 +238,7 @@ export function listUnfinishedTownHalls(deps: TownHallJournalDependencies, state
       const { broadcastId, source, deadlineAt, withdrawn, expired, room, recipients } = readTownHallProgress(deps, state, states, broadcast, now);
       const terminal = recipients.every(row => row.state === TOWN_HALL_PROGRESS.COMPLETED || row.state === TOWN_HALL_PROGRESS.ENDED);
       const pending = recipients.some(row => row.state === TOWN_HALL_PROGRESS.UNKNOWN || row.state === TOWN_HALL_PROGRESS.POSSIBLY_DELIVERED ||
-        row.state === TOWN_HALL_PROGRESS.SUBMITTED || row.state === TOWN_HALL_PROGRESS.ACKNOWLEDGED);
+        row.state === TOWN_HALL_PROGRESS.ACKNOWLEDGED);
       if (terminal || ((withdrawn || expired) && !pending)) return [];
       const counts = Object.fromEntries(Object.values(TOWN_HALL_PROGRESS).map(status => [status, 0]));
       for (const recipient of recipients) counts[recipient.state] += 1;

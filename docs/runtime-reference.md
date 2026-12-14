@@ -2326,30 +2326,28 @@ prints the saved withdrawal and its recipient results, then exits 1.
 
 | Recipient state | Meaning |
 | --- | --- |
-| Planned | The saved plan names the recipient and no post outcome has been recorded. |
-| Posted | Discord accepted the child message. |
-| Not sent | The sender knows the child was not posted. The row includes the reason. |
-| Outcome unknown | The sender cannot tell whether Discord accepted the child. Use the row's recovery flags. |
-| Held | The receiver kept the child and reports its cause and next retry. |
-| Accepted | The receiver recorded the instruction for native delivery. |
+| Planned | The saved plan names the recipient. Rerun the send to post the child, or withdraw the broadcast. |
+| Posted | Discord accepted the child message. Wait for intake or withdraw the broadcast. |
+| Not sent | The sender knows the child was not posted. Check the reason in the row, then rerun the send or withdraw the broadcast. |
+| Outcome unknown | The sender cannot tell whether Discord accepted the child. Use `recover` with the flags in the row. |
+| Held | The receiver kept the child. Check the cause and next retry, or withdraw the broadcast. |
+| Accepted | The receiver recorded the instruction. Wait for native delivery or withdraw the broadcast. |
 | Possibly delivered | A request or native dispatch is in flight, its result is uncertain, or the recipient's saved message row is unreadable. |
-| Submitted | The native session received the instruction. |
-| Acknowledged | The native session acknowledged the instruction. |
+| Submitted | The native session received the instruction. If it never acknowledges, withdraw the broadcast. |
+| Acknowledged | The native session acknowledged the instruction. Wait for the result or retire the individual request with `agent-withdraw`. |
 | Completed | The sender's store accepted a result for this recipient, or the local session finished without a native post. `messageId` is the first accepted result's Discord message ID, or `null` until a result is accepted. Read the result text in the sender's session. |
 | Ended | The instruction expired, was withdrawn, the recipient changed, or intake recorded a final refusal. For every refusal intake treats as final, a posted child shows its message ID and recorded cause. For example, intake can refuse a child when the recipient's binding changes between posting and intake. An acknowledged request retired with `agent-withdraw` shows `agent request withdrawn`. |
 
-If the recipient's custody is in another store, the sender can only see the
-post and the returned result. The row goes straight from `posted` to `completed`
-when that result is accepted. This describes progress when a result arrives.
-Town hall child delivery still requires the saved journal on the receiving
-side and supports machine scope.
+If the recipient's custody is in another store, the sender's row shows `posted`,
+then `ended` if the broadcast is withdrawn or expires first, and `completed`
+once the sender's store accepts the result. Town hall child delivery still
+requires the saved journal on the receiving side and supports machine scope.
 
 Without an attached listener, the posted child waits in `accepted` until its
 session can take it. With a deadline it ends at expiry before native delivery.
-Without a deadline it stays accepted and listed. A child already in session
-can still return a result after the deadline or a town hall withdrawal. To stop
-an outstanding result for an acknowledged child, use `agent-withdraw` on the
-individual request.
+Without a deadline it stays accepted and listed while the broadcast is active.
+A child already in session can still return a result after the deadline or a
+town hall withdrawal.
 
 For an unknown room part or child, use the `recover` command and flags printed
 with that post. They identify the broadcast ID, journal key, attempt, and either
@@ -2371,11 +2369,32 @@ supports town hall deadlines and withdrawal.
 
 `status` and `status --all` list unfinished broadcasts of any age under
 `townHallBroadcasts`, with recipient counts by state and whether a post needs
-`recover`. A broadcast is finished when every recipient is completed or ended.
-After withdrawal or expiry, a submitted or acknowledged child still keeps it
-listed, as does a child whose post outcome is unknown or whose delivery is
-possible. A recipient that never finishes keeps its broadcast listed until you
-retire the request. An unreadable broadcast is listed alongside the readable ones.
+`recover`. Before withdrawal or expiry, a broadcast stays listed until every
+recipient is completed or ended. After withdrawal or expiry, only an acknowledged
+recipient, a possibly delivered child, or a child whose post outcome is unknown
+keeps it listed. An unreadable broadcast is listed alongside the readable ones.
+
+The table shows whether the recipient keeps a broadcast listed when every other
+recipient is completed.
+
+| Recipient state | Active | Withdrawn | Expired |
+| --- | --- | --- | --- |
+| Planned | Yes | N/A | N/A |
+| Posted | Yes | N/A | N/A |
+| Not sent | Yes | N/A | N/A |
+| Outcome unknown | Yes | Yes | Yes |
+| Held | Yes | N/A | N/A |
+| Accepted | Yes | N/A | N/A |
+| Possibly delivered | Yes | Yes | Yes |
+| Submitted | Yes | No | No |
+| Acknowledged | Yes | Yes | Yes |
+| Completed | No | No | No |
+| Ended | No | No | No |
+
+In the N/A cases, `town-hall-status` shows the recipient as ended. Withdrawing
+a broadcast clears it from `status` if its only unfinished children are
+submitted. Those recipients can still acknowledge the instruction and send a
+result to the sender's session. `town-hall-status` still shows their progress.
 
 ### Town hall intake
 

@@ -5,10 +5,12 @@ const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 const { KINDS, encodeAgentMessage } = require('../src/agent-message');
+const { BindingError, MESSAGE_STATES, StateCorruptError, discordNonce } = require('../src/state');
 const { AGENT_PRESENTATIONS } = require('../src/agent-presentation');
 const { runDirectPost } = require('../src/direct-post');
 const { decodeTownHallChild } = require('../src/town-hall-child');
 const { currentPeerDestination } = require('../dist/peer/resolution');
+const { listUnfinishedTownHalls, readTownHallProgress } = require('../dist/state/town-hall-journal/progress');
 const { TARGET, TOKEN, bindSource, bindTarget, broadcastInput, childEvent, openStore, publishRoom } = require('./helpers/town-hall-receiving');
 const { acceptChild, fixture, pickUpChild, refused, submitChild, transport } = require('./helpers/town-hall-sending');
 
@@ -208,18 +210,88 @@ for (const stop of ['withdrawal', 'deadline']) {
       const secondPacket = acceptChild(f.state, second, f.extra);
       pickUpChild(f.state, first.id, f.target);
       submitChild(f.state, second.id, f.extra);
+      if (stop === 'withdrawal') {
+        for (const flags of [[], ['--all']]) assert.equal(status(f, flags)[0]?.counts.submitted, 1);
+      }
       clock?.mock.restore();
       if (stop === 'withdrawal') assert.equal(f.cli('town-hall-withdraw', f.base).exit, 0);
       assert.deepEqual(view(f).map(row => row.state), ['acknowledged', 'submitted']);
-      assert.equal(status(f)[0]?.counts.acknowledged, 1);
+      for (const flags of [[], ['--all']]) assert.equal(status(f, flags)[0]?.counts.acknowledged, 1);
       result(f, '9100', f.target, firstPacket.id);
-      assert.equal(status(f)[0]?.counts.submitted, 1);
+      assert.deepEqual(view(f).map(row => row.state), ['completed', 'submitted']);
+      for (const flags of [[], ['--all']]) assert.deepEqual(status(f, flags).map(row => row.broadcastId), []);
       result(f, '9101', f.extra, secondPacket.id);
       assert.deepEqual(view(f).map(row => [row.state, row.messageId]), [['completed', '9100'], ['completed', '9101']]);
       assert.deepEqual(status(f), []);
     } finally { clock?.mock.restore(); }
   });
 }
+
+test('unfinished status follows each recipient state before and after a broadcast stops', async t => {
+  // Null cells are unreachable: the progress reader projects those recipients as ended once stopped.
+  const visibility = [
+    // Recipient state       Active  Withdrawn  Expired
+    ['planned',             true,   null,      null],
+    ['posted',              true,   null,      null],
+    ['not sent',            true,   null,      null],
+    ['outcome unknown',     true,   true,      true],
+    ['held',                true,   null,      null],
+    ['accepted',            true,   null,      null],
+    ['possibly delivered',  true,   true,      true],
+    ['submitted',           true,   false,     false],
+    ['acknowledged',        true,   true,      true],
+    ['completed',           false,  false,     false],
+    ['ended',               false,  false,     false]
+  ];
+  const deps = { BindingError, StateCorruptError, discordNonce };
+  for (const [recipientState, active, withdrawn, expired] of visibility) {
+    await t.test(recipientState, async t => {
+      const f = fixture(t);
+      const now = Date.now();
+      const deadline = now + 60_000;
+      const discord = transport(call => {
+        if (recipientState === 'planned') return refused(401);
+        if (call.channelId !== f.target.channelId) return null;
+        if (recipientState === 'not sent') return refused(403);
+        if (recipientState === 'outcome unknown') throw new Error('response lost');
+        return null;
+      });
+      await f.send(discord, [...f.plan, '--deadline', new Date(deadline).toISOString()]);
+      const [broadcast] = f.state.listTownHallBroadcasts();
+      const [focus, other] = broadcast.recipients;
+      result(f, '9100', f.extra, other.packetId);
+
+      const post = discord.accepted.find(call => call.channelId === f.target.channelId);
+      if (recipientState === 'held') {
+        const packet = decodeTownHallChild(post.content, TOKEN, f.target);
+        const event = childEvent(post.id, f.target, packet);
+        assert.equal(f.state.acceptDiscordMessage(event, { agentToken: TOKEN, machineId: null }).accepted, false);
+      } else if (['accepted', 'possibly delivered', 'submitted', 'acknowledged', 'completed', 'ended'].includes(recipientState)) {
+        acceptChild(f.state, post, f.target);
+        if (recipientState === 'possibly delivered') assert.equal(f.state.claimDispatch(post.id).claimed, true);
+        if (recipientState === 'submitted') submitChild(f.state, post.id, f.target);
+        if (['acknowledged', 'ended'].includes(recipientState)) pickUpChild(f.state, post.id, f.target);
+        if (recipientState === 'completed') result(f, '9101', f.target, focus.packetId);
+        if (recipientState === 'ended') {
+          assert.equal(f.state.withdrawAgentRequest({ messageId: post.id, packetId: focus.packetId,
+            provider: f.source.provider, nativeId: f.source.nativeId, generation: f.source.generation }).withdrawn, true);
+        }
+      }
+
+      function check(listed, at, phase) {
+        if (listed === null) return;
+        const progress = readTownHallProgress(deps, f.state, MESSAGE_STATES, broadcast, at);
+        assert.deepEqual(progress.recipients.map(row => row.state), [recipientState, 'completed'], phase);
+        const summaries = listUnfinishedTownHalls(deps, f.state, MESSAGE_STATES, at);
+        assert.deepEqual(summaries.map(row => row.broadcastId), listed ? ['217'] : [], phase);
+      }
+      check(active, now, 'active');
+      check(expired, deadline, 'expired');
+      assert.equal(f.cli('town-hall-withdraw', f.base).exit, 0);
+      check(withdrawn, now, 'withdrawn');
+    });
+  }
+});
 
 test('a result received while rerun posts another child appears in send progress without changing its exit', async t => {
   const f = fixture(t);
