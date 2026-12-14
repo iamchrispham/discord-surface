@@ -2336,7 +2336,7 @@ prints the saved withdrawal and its recipient results, then exits 1.
 | Submitted | The native session received the instruction. |
 | Acknowledged | The native session acknowledged the instruction. |
 | Completed | The sender's store accepted a result for this recipient, or the local session finished without a native post. `messageId` is the first accepted result's Discord message ID, or `null` until a result is accepted. Read the result text in the sender's session. |
-| Ended | The instruction expired, was withdrawn, was refused at intake, or the recipient changed. A posted child refused for good appears with its message ID and refusal reason. An acknowledged request retired with `agent-withdraw` shows `agent request withdrawn`. |
+| Ended | The instruction expired, was withdrawn, the recipient changed, or intake recorded a final refusal. For every refusal intake treats as final, a posted child shows its message ID and recorded cause. For example, intake can refuse a child when the recipient's binding changes between posting and intake. An acknowledged request retired with `agent-withdraw` shows `agent request withdrawn`. |
 
 If the recipient's custody is in another store, the sender can only see the
 post and the returned result. The row goes straight from `posted` to `completed`

@@ -11,6 +11,10 @@ import { listTownHallHolds, TOWN_HALL_HOLD_END, TOWN_HALL_HOLD_RECEIPT } from '.
 import { TOWN_HALL_CHILD_REFUSALS, TOWN_HALL_JOURNAL_RECEIPTS, type TownHallBroadcastRecipient,
   type TownHallBroadcastSnapshot, type TownHallJournalDependencies } from './types';
 
+const { FINAL_INTAKE_REFUSAL_REASONS } = require('../../../src/state/intake') as {
+  FINAL_INTAKE_REFUSAL_REASONS: readonly string[];
+};
+
 export const TOWN_HALL_PROGRESS = {
   PLANNED: 'planned', POSTED: 'posted', NOT_SENT: 'not sent', UNKNOWN: 'outcome unknown', HELD: 'held',
   ACCEPTED: 'accepted', POSSIBLY_DELIVERED: 'possibly delivered', SUBMITTED: 'submitted',
@@ -143,10 +147,13 @@ function decodedReceiptFacts(state: ProgressStore, broadcast: TownHallBroadcastS
 
 function refusedAtIntake(state: ProgressStore, packetId: string, messageId: string | undefined) {
   const [row] = state.db.prepare(`SELECT COALESCE(json_extract(detail, '$.discordId'), discord_id) AS message_id,
-      json_extract(detail, '$.townHallRefusal') AS reason
-    FROM receipts WHERE kind='intake-rejected' AND json_extract(detail, '$.townHallRefusal') IS NOT NULL
-    AND (discord_id=? OR json_extract(detail, '$.discordId')=? OR json_extract(detail, '$.endedTownHallChildId')=?)
-    ORDER BY id DESC LIMIT 1`).all(messageId ?? null, messageId ?? null, packetId);
+      COALESCE(json_extract(detail, '$.townHallRefusal'), json_extract(detail, '$.reason')) AS reason
+    FROM receipts WHERE kind='intake-rejected' AND (
+      ((discord_id=? OR json_extract(detail, '$.discordId')=?)
+        AND json_extract(detail, '$.reason') IN (SELECT value FROM json_each(?)))
+      OR (json_extract(detail, '$.endedTownHallChildId')=? AND json_extract(detail, '$.townHallRefusal') IS NOT NULL)
+    )
+    ORDER BY id DESC LIMIT 1`).all(messageId ?? null, messageId ?? null, JSON.stringify(FINAL_INTAKE_REFUSAL_REASONS), packetId);
   return row ? ended(endReason(row.reason), row.message_id == null ? undefined : String(row.message_id), String(row.reason)) : null;
 }
 
