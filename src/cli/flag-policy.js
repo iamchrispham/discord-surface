@@ -15,6 +15,9 @@ const LOCK_HANDOFF_FLAGS = Object.freeze(['from-lock', 'repo', 'provider', 'cond
   'native-id', 'endpoint', 'workspace', 'session-file', 'worker-file', 'category-id']);
 const LOCAL_HANDOFF_FLAGS = Object.freeze(['provider', 'conductor-id', 'repo-key', 'from-native-id', 'native-id',
   'from-generation', 'endpoint', 'workspace', 'channel-id', 'handoff-id', 'enrollment-proof', 'intake-cutoff', 'reuse']);
+const TOWN_HALL_CALLER_FLAGS = ['provider', 'channel-id', 'agent-thread-id', 'native-id', 'generation', 'broadcast-id'];
+const TOWN_HALL_RECOVER_FLAGS = ['town-hall-broadcast-id', 'town-hall-journal-key', 'town-hall-attempt-id',
+  'town-hall-message-id', 'town-hall-nonce', 'resolution'];
 const RECOVER_FLAGS = Object.freeze({
   board: ['board-attempt-id', 'board-channel-id', 'board-evidence-scope', 'board-guild-id', 'board-message-id',
     'board-no-hidden-retry', 'board-readback', 'board-readback-at', 'board-resolution', 'board-single-attempt', 'board-sole-writer'],
@@ -26,6 +29,8 @@ const RECOVER_FLAGS = Object.freeze({
   message: ['message-id', 'resolution'],
   accepted: ['message-id', 'resolution', 'native-id', 'generation', 'evidence-scope'],
   courier: ['courier-message-id', 'courier-attempt-id'],
+  townHallRoom: [...TOWN_HALL_RECOVER_FLAGS, 'town-hall-part-id'],
+  townHallChild: [...TOWN_HALL_RECOVER_FLAGS, 'town-hall-recipient-id'],
   restart: []
 });
 
@@ -38,6 +43,8 @@ const RECOVER_NON_COURIER_SELECTORS = Object.freeze([
 
 function recoverMode(args = {}) {
   if (args['courier-message-id'] !== undefined || args['courier-attempt-id'] !== undefined) return 'courier';
+  if (args['town-hall-part-id'] !== undefined) return 'townHallRoom';
+  if (Object.keys(args).some(key => key.startsWith('town-hall-'))) return 'townHallChild';
   if (Object.keys(args).some(key => key.startsWith('board-') && args[key] !== undefined)) return 'board';
   if (args['topic-channel-id']) return 'topic';
   if (args['intake-channel-id']) return 'intake';
@@ -82,6 +89,9 @@ const COMMAND_FLAGS = Object.freeze({
   'agent-address': ['provider', 'channel-id', 'agent-thread-id', 'native-id', 'generation'],
   'agent-send': ['provider', 'channel-id', 'agent-thread-id', 'native-id', 'generation', 'target-file', 'text-file', 'attachment-file',
     'dedupe-key', 'request-id', 'agent-presentation', 'agent-reply-to', 'resume', 'in-reply-to'],
+  'town-hall-send': [...TOWN_HALL_CALLER_FLAGS, 'town-hall', 'recipients-file', 'text-file', 'deadline', 'no-deadline'],
+  'town-hall-status': TOWN_HALL_CALLER_FLAGS,
+  'town-hall-withdraw': TOWN_HALL_CALLER_FLAGS,
   'agent-complete': ['provider', 'message-id', 'native-id', 'generation', 'channel-id'],
   'agent-withdraw': ['provider', 'message-id', 'packet-id', 'native-id', 'generation'],
   'watcher-arm': ['arm-key', 'provider', 'channel-id', 'agent-thread-id', 'native-id', 'generation'],

@@ -1,6 +1,15 @@
 const crypto = require('node:crypto');
 const { PERSISTENCE_REFUSAL_DETAILS } = require('../discord/history-access');
-const { TOWN_HALL_CHILD_INTAKE_REASON } = require('./town-hall-journal');
+const { TOWN_HALL_CHILD_INTAKE_REASON } = require('../../dist/state/town-hall-journal/types');
+
+const FINAL_INTAKE_REFUSAL_REASONS = Object.freeze([
+  'bot-source',
+  'automatic-publication',
+  'unauthorized-sender',
+  'invalid-event',
+  'agent-message-duplicate',
+  TOWN_HALL_CHILD_INTAKE_REASON
+]);
 
 function persistenceRefusal(BindingError, detail) {
   // Guard the refusal constructor: a mis-referenced constant must fail loudly with
@@ -196,12 +205,13 @@ function assertGuardedRecoveryTime(proof) {
 
 function createIntakeHandlers({ BindingError, READINESS, assertText, bindingMatchesExpected, compareDiscordIds, now }) {
   return {
-    hasIntakeEvidence(state, discordId) {      assertText(discordId, 'discordId', 128);
+    hasIntakeEvidence(state, discordId) {
+      assertText(discordId, 'discordId', 128);
       const row = state.db.prepare(`SELECT 1 FROM messages message WHERE message.discord_id=?
         AND NOT EXISTS (SELECT 1 FROM receipts origin WHERE origin.discord_id=message.discord_id AND origin.kind='interaction-origin')
         UNION ALL SELECT 1 FROM receipts WHERE kind='intake-rejected'
           AND json_extract(detail, '$.discordId')=?
-          AND json_extract(detail, '$.reason') IN ('bot-source', 'automatic-publication', 'unauthorized-sender', 'invalid-event', 'agent-message-duplicate', '${TOWN_HALL_CHILD_INTAKE_REASON}')
+          AND json_extract(detail, '$.reason') IN (SELECT value FROM json_each(?))
         UNION ALL SELECT 1 FROM receipts WHERE kind='direct-post-outcome'
           AND json_extract(detail, '$.messageId')=?
           AND json_extract(detail, '$.deliveryChannelId') IS NULL
@@ -211,7 +221,7 @@ function createIntakeHandlers({ BindingError, READINESS, assertText, bindingMatc
             AND json_extract(callback.detail, '$.transport')='interaction-callback'
             AND json_extract(callback.detail, '$.responseMessageId')=?
             AND callback.discord_id<>?
-        LIMIT 1`).get(discordId, discordId, discordId, discordId, discordId);
+        LIMIT 1`).get(discordId, discordId, JSON.stringify(FINAL_INTAKE_REFUSAL_REASONS), discordId, discordId, discordId);
       return Boolean(row);
     },
 
@@ -444,6 +454,7 @@ function createIntakeHandlers({ BindingError, READINESS, assertText, bindingMatc
 }
 
 module.exports = {
+  FINAL_INTAKE_REFUSAL_REASONS,
   intakeBoundaryMatches,
   createIntakeHandlers,
   intakeCutoffDecision,

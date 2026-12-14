@@ -6,7 +6,7 @@ const ts = require('typescript');
 const root = path.resolve(__dirname, '..');
 const read = file => fs.readFileSync(path.join(root, file), 'utf8');
 const files = Object.freeze({ journal: 'src/state/town-hall-publication/journal.ts', repository: 'src/state/town-hall-publication/repository.ts' });
-const repositoryPublicExports = Object.freeze(['SqlRow', 'confirmTownHallPublication', 'getTownHallPublication', 'getTownHallPublicationSet', 'markTownHallPublicationInFlight', 'readTownHallPublicationSetInTransaction', 'recordTownHallPublicationOutcome', 'recoverTownHallPublication', 'reserveTownHallPublication']);
+const repositoryPublicExports = Object.freeze(['SqlRow', 'confirmTownHallPublication', 'getTownHallPublication', 'getTownHallPublicationSet', 'markTownHallPublicationInFlight', 'readTownHallPublicationSetInTransaction', 'recordTownHallPublicationOutcome', 'recoverTownHallPublication', 'reserveTownHallPublication', 'settleUnknownTownHallRoomPartInTransaction']);
 const journalPublicExports = Object.freeze(['appendEvent', 'decodePublication', 'readRowsByPrefix']);
 const journalFunctionNames = Object.freeze(['appendEvent', 'canonicalEvent', 'decodePublication', 'readRows', 'readRowsByPrefix']);
 const parse = owner => {
@@ -49,7 +49,7 @@ test('publication journal helpers have one owner', () => {
 test('publication journal reader and writer ownership remains explicit', () => {
   const append = node => ts.isIdentifier(node.expression) && node.expression.text === 'appendEvent';
   const receipt = node => ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'receipt';
-  assert.equal(countCalls('repository', append), 5);
+  assert.equal(countCalls('repository', append), 7);
   assert.equal(countCalls('journal', append), 0);
   assert.equal(countCalls('repository', receipt), 0);
   assert.equal(countCalls('journal', receipt), 1);

@@ -23,7 +23,8 @@ export const TOWN_HALL_PUBLICATION_EVENTS = Object.freeze({
   RESERVED: 'reserved',
   IN_FLIGHT: 'in_flight',
   OUTCOME: 'outcome',
-  CONFIRMED: 'confirmed'
+  CONFIRMED: 'confirmed',
+  CONFIRMED_NOT_SENT: 'confirmed_not_sent'
 } as const);
 
 export type TownHallPublicationEvent = (typeof TOWN_HALL_PUBLICATION_EVENTS)[keyof typeof TOWN_HALL_PUBLICATION_EVENTS];

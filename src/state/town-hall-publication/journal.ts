@@ -85,14 +85,16 @@ function isPublicationEvent(value: unknown): value is TownHallPublicationEvent {
   return value === TOWN_HALL_PUBLICATION_EVENTS.RESERVED ||
     value === TOWN_HALL_PUBLICATION_EVENTS.IN_FLIGHT ||
     value === TOWN_HALL_PUBLICATION_EVENTS.OUTCOME ||
-    value === TOWN_HALL_PUBLICATION_EVENTS.CONFIRMED;
+    value === TOWN_HALL_PUBLICATION_EVENTS.CONFIRMED ||
+    value === TOWN_HALL_PUBLICATION_EVENTS.CONFIRMED_NOT_SENT;
 }
 
 function eventKeysFor(record: Record<string, unknown>): readonly string[] | null {
   const event = record.event;
   if (event === TOWN_HALL_PUBLICATION_EVENTS.OUTCOME) return [...COMMON_DETAIL_KEYS, ...OUTCOME_EXTRA_KEYS];
   if (event === TOWN_HALL_PUBLICATION_EVENTS.CONFIRMED) return [...COMMON_DETAIL_KEYS, ...CONFIRMED_EXTRA_KEYS];
-  if (event === TOWN_HALL_PUBLICATION_EVENTS.RESERVED || event === TOWN_HALL_PUBLICATION_EVENTS.IN_FLIGHT) {
+  if (event === TOWN_HALL_PUBLICATION_EVENTS.RESERVED || event === TOWN_HALL_PUBLICATION_EVENTS.IN_FLIGHT ||
+      event === TOWN_HALL_PUBLICATION_EVENTS.CONFIRMED_NOT_SENT) {
     return COMMON_DETAIL_KEYS;
   }
   return null;
@@ -179,13 +181,23 @@ function canonicalEvent(
 }
 
 function toPublicationEvents(events: readonly DecodedEvent[]): PublicationEvent[] {
-  return events.map(entry => ({
-    event: entry.event,
-    attemptId: entry.attemptId,
-    owner: entry.owner,
-    outcome: entry.outcome ?? undefined,
-    messageId: entry.messageId
-  }));
+  const projected: PublicationEvent[] = [];
+  for (const entry of events) {
+    if (entry.event === TOWN_HALL_PUBLICATION_EVENTS.CONFIRMED_NOT_SENT) {
+      const outcome = projected.at(-1);
+      const inFlight = projected.at(-2);
+      if (outcome?.event !== TOWN_HALL_PUBLICATION_EVENTS.OUTCOME || outcome.outcome !== DIRECT_POST_OUTCOMES.UNKNOWN ||
+          inFlight?.event !== TOWN_HALL_PUBLICATION_EVENTS.IN_FLIGHT || outcome.attemptId !== entry.attemptId ||
+          inFlight.attemptId !== entry.attemptId || !sameOwner(outcome.owner, entry.owner)) {
+        throw new Error('misordered confirmation event');
+      }
+      projected[projected.length - 1] = { ...outcome, outcome: DIRECT_POST_OUTCOMES.NOT_SENT };
+      continue;
+    }
+    projected.push({ event: entry.event, attemptId: entry.attemptId, owner: entry.owner,
+      outcome: entry.outcome ?? undefined, messageId: entry.messageId });
+  }
+  return projected;
 }
 
 export function decodePublication(

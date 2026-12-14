@@ -142,6 +142,8 @@
     "src/state/town-hall-journal/authorization.ts",
     "src/state/town-hall-journal/delivery-policy.ts",
     "src/state/town-hall-journal/delivery.ts",
+    "src/state/town-hall-journal/child-posts.ts",
+    "src/state/town-hall-journal/progress.ts",
     "src/state/town-hall-journal/held-children.ts",
     "src/town-hall-child.ts",
     "src/state/town-hall-publication/index.ts",

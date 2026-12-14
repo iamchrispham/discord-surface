@@ -375,6 +375,7 @@ const STORE_OPENS = {
   'src/cli/recovery-commands.js': [2, 0, READ_WRITE],
   'src/cli/runtime-lifecycle.js': [2, 0, READ_WRITE],
   'src/cli/ticket-thread-commands.js': [2, 0, READ_WRITE],
+  'src/cli/town-hall-commands.js': [1, 0, READ_WRITE],
   'src/cli/watcher-commands.js': [3, 0, READ_WRITE],
   'src/courier-guard.js': [1, 0, READ_WRITE],
   'src/courier-input.js': [1, 1, BOUNDED],

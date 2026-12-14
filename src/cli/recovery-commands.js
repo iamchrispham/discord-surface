@@ -141,6 +141,8 @@ function createRecoveryCommands({ required, openState, print, gatewayProcessStat
           partIndex: args['part-index'] === undefined ? null : Number(args['part-index']),
           replyMessageId: args['reply-message-id']
         }));
+      } else if (mode === 'townHallRoom' || mode === 'townHallChild') {
+        print(require('./town-hall-recovery').recoverTownHall(state, mode, args, required));
       } else if (mode === 'directPost') {
         const resolution = required(args, 'resolution');
         if (!['sent', 'not_sent'].includes(resolution)) throw new Error('--resolution must be sent or not_sent for direct-post reconciliation');

@@ -279,6 +279,39 @@ export function confirmTownHallPublication(
 
 type Liveness = 'matching-live' | 'indeterminate' | 'absent';
 
+export function settleUnknownTownHallRoomPartInTransaction(
+  deps: TownHallPublicationReadDependencies & Pick<TownHallPublicationDependencies, 'BindingError'>,
+  state: TownHallPublicationStateStore & Required<Pick<TownHallPublicationStateStore, 'directPostOwnerEvidence'>>,
+  broadcast: TownHallBroadcastSnapshot,
+  partId: string,
+  attemptId: string,
+  evidence: { messageId: string; nonce: string } | null
+): TownHallPublication {
+  const { journalKey, plan } = broadcast;
+  const parts = partPlanFor(deps, journalKey, plan);
+  const entry = parts.find(candidate => candidate.part.partId === partId);
+  if (!entry) throw new deps.BindingError(INVALID_PART_MESSAGE);
+  const { context } = entry;
+  const set = publicationSetFrom(deps, state, journalKey, parts);
+  const current = set.parts.find(part => part.partId === partId)?.publication;
+  if (!current?.owner || current.attemptId !== attemptId || (evidence && evidence.nonce !== context.nonce)) {
+    throw new deps.BindingError(CONFIRM_REFUSED_MESSAGE);
+  }
+  if (current.status === DIRECT_POST_PART_STATUSES.IN_FLIGHT &&
+      state.directPostOwnerEvidence(current.owner.ownerPid, current.owner).status !== OWNER_EVIDENCE.MATCHING_LIVE) {
+    appendRecoveryOutcome(state, context, attemptId, current.owner, DIRECT_POST_OUTCOMES.UNKNOWN);
+  } else if (current.status !== DIRECT_POST_OUTCOMES.UNKNOWN) {
+    throw new deps.BindingError(CONFIRM_REFUSED_MESSAGE);
+  }
+  if (evidence) {
+    appendEvent(state, context, TOWN_HALL_PUBLICATION_EVENTS.CONFIRMED, attemptId, current.owner,
+      { messageId: evidence.messageId, guildId: context.guildId, channelId: context.channelId });
+  } else {
+    appendEvent(state, context, TOWN_HALL_PUBLICATION_EVENTS.CONFIRMED_NOT_SENT, attemptId, current.owner, {});
+  }
+  return publicationOf(context, decodePublication(deps, state, context).projection);
+}
+
 function classifyLiveness(
   deps: TownHallPublicationDependencies,
   state: TownHallPublicationStateStore,
@@ -293,6 +326,16 @@ function classifyLiveness(
   if (shared.status === OWNER_EVIDENCE.ABSENT) return 'absent';
   if (shared.status === OWNER_EVIDENCE.MATCHING_LIVE) return 'matching-live';
   return 'indeterminate';
+}
+
+function appendRecoveryOutcome(
+  state: TownHallPublicationStateStore,
+  context: PublicationContext,
+  attemptId: string,
+  owner: TownHallPublicationOwner,
+  outcome: DirectPostOutcome
+): void {
+  appendEvent(state, context, TOWN_HALL_PUBLICATION_EVENTS.OUTCOME, attemptId, owner, { outcome, messageId: null });
 }
 
 export function recoverTownHallPublication(
@@ -326,10 +369,7 @@ export function recoverTownHallPublication(
       outcome = DIRECT_POST_OUTCOMES.UNKNOWN;
     }
     if (outcome === null) return publicationOf(context, second.projection);
-    appendEvent(state, context, TOWN_HALL_PUBLICATION_EVENTS.OUTCOME, attemptId, storedOwner, {
-      outcome,
-      messageId: null
-    });
+    appendRecoveryOutcome(state, context, attemptId, storedOwner, outcome);
     const updated = decodePublication(deps, state, context);
     return publicationOf(context, updated.projection);
   });
