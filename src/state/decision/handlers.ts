@@ -20,6 +20,8 @@ import {
   type DecisionStateStore,
   type DecisionTransitionResult,
   type DecisionTransportOutcome,
+  type RetiredDecisionAnswer,
+  type Snapshot,
   type MutableClick,
   type MutablePresentation
 } from './types';
@@ -49,6 +51,7 @@ import {
   text,
   winnerSource
 } from './reducer';
+import { clearRecordedDecisionFailure } from './deleted-answer-failures';
 
 const DELETED_THREAD_PROJECTION_REASON = 'Discord thread was deleted before the button edit could be confirmed';
 
@@ -203,6 +206,19 @@ function recordRetiredClick(state: DecisionStateStore, click: DecisionClick): vo
   append(state, DECISION_RECEIPT_KINDS.THREAD_RETIREMENT, { interactionId: click.interactionId });
 }
 
+function retiredThreadAnswers({ retired, presentations }: Snapshot): RetiredDecisionAnswer[] {
+  return [...retired].filter(([click]) => !click.nativeReturn && !click.canonical?.materialized)
+    .map(([click, threadDeletedAt]) => {
+      const presentation = presentations.get(click.presentationId);
+      return { click: mutableClickOutput(click), threadDeletedAt,
+        presentation: presentation ? mutablePresentationOutput(presentation) : null };
+    });
+}
+
+function pendingWork({ clicks }: Snapshot): DecisionClick[] {
+  return [...clicks.values()].filter(click => PENDING_STATES.has(click.state)).map(mutableClickOutput);
+}
+
 function queueNativeReturnInTransaction(state: DecisionStateStore, interactionId: string): DecisionTransitionResult {
   const click = clickFor(state, interactionId);
   if (!click) return { accepted: false, reason: DECISION_REASONS.UNKNOWN_INTERACTION, click: null };
@@ -211,7 +227,7 @@ function queueNativeReturnInTransaction(state: DecisionStateStore, interactionId
     return { accepted: false, reason: DECISION_REASONS.NATIVE_RETURN_REQUIRES_MATERIALIZED_WINNER, click: mutableClickOutput(click) };
   }
   if (click.nativeReturn) return { accepted: false, duplicate: true, reason: DECISION_REASONS.NATIVE_RETURN_ALREADY_QUEUED, click: mutableClickOutput(click) };
-  const existing = [...snapshot(state).clicks.values()].find(candidate => {
+  const existing = [...snapshot(state, { occurrence: canonical }).clicks.values()].find(candidate => {
     const nativeReturn = candidate.nativeReturn;
     if (!nativeReturn) return false;
     return sameOccurrence(nativeReturn, canonical) &&
@@ -450,7 +466,7 @@ export function createDecisionHandlers(): DecisionHandlers {
         if (result.qid !== presentation.qid || result.questionGeneration !== presentation.questionGeneration || result.target !== presentation.target) {
           return { accepted: false, reason: DECISION_REASONS.CANONICAL_IDENTITY_MISMATCH, click: mutableClickOutput(click) };
         }
-        const conflictingOccurrence = [...snapshot(state).clicks.values()].find(candidate => candidate.canonical?.materialized &&
+        const conflictingOccurrence = result.materialized && [...snapshot(state, { occurrence: result }).clicks.values()].find(candidate => candidate.canonical?.materialized &&
           sameOccurrence(candidate.canonical, result) && !sameMaterializedAnswer(candidate.canonical, result));
         if (result.materialized && conflictingOccurrence) {
           return { accepted: false, reason: DECISION_REASONS.CANONICAL_RESULT_CONFLICT, click: mutableClickOutput(click) };
@@ -479,7 +495,10 @@ export function createDecisionHandlers(): DecisionHandlers {
           const native = queueNativeReturnInTransaction(state, id);
           if (!native.accepted && !native.duplicate) throw new DecisionError('materialized winner native return admission failed');
         }
-        return { accepted: true, click: mutableClickOutput(clickFor(state, id) as MutableClick) };
+        const recordedFailureLine = result.materialized && click.state === DECISION_STATES.TERMINAL
+          && clearRecordedDecisionFailure(state, id);
+        return { accepted: true, click: mutableClickOutput(clickFor(state, id) as MutableClick),
+          ...(recordedFailureLine ? { recordedFailureLine } : {}) };
       });
     },
 
@@ -517,7 +536,7 @@ export function createDecisionHandlers(): DecisionHandlers {
       const clicks = new Map<string, DecisionClick>();
       const pendingIds: string[] = [];
       try {
-        for (const click of snapshot(state).clicks.values()) {
+        for (const click of snapshot(state, { threadId, parentChannelId }).clicks.values()) {
           if (click.channelId !== threadId || click.binding.channelId !== parentChannelId) continue;
           clicks.set(click.interactionId, click);
           if (PENDING_STATES.has(click.state)) pendingIds.push(click.interactionId);
@@ -531,10 +550,12 @@ export function createDecisionHandlers(): DecisionHandlers {
     recordRetiredClick,
 
     retiredThreadAnswers(state) {
-      if (!state.db.prepare('SELECT 1 FROM receipts WHERE kind=? LIMIT 1').all(DECISION_RECEIPT_KINDS.THREAD_RETIREMENT).length) return [];
-      return [...snapshot(state).retired]
-        .filter(click => !click.nativeReturn && !click.canonical?.materialized)
-        .map(mutableClickOutput);
+      return retiredThreadAnswers(snapshot(state)).map(({ click }) => click);
+    },
+
+    recoveryClicks(state) {
+      const current = snapshot(state);
+      return { pending: pendingWork(current), retired: retiredThreadAnswers(current) };
     },
 
     recordAnswerHandOff(state, interactionId, outcome, { click, reportUnreadable = true, requireClickEvidence = false, deletedThread = false } = {}) {
@@ -569,8 +590,7 @@ export function createDecisionHandlers(): DecisionHandlers {
     },
 
     pendingWork(state) {
-      const current = snapshot(state);
-      return [...current.clicks.values()].filter(click => PENDING_STATES.has(click.state)).map(mutableClickOutput);
+      return pendingWork(snapshot(state));
     }
   };
 }

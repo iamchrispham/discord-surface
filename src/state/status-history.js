@@ -54,6 +54,7 @@ function createStatusHistoryHandlers({
 
   function statusHistory({ all = false } = {}) {
     const { deletedDecisionStatus, LATE_DECISION_ACCEPT } = require('./decision-failure-notice');
+    const { listDeletedAnswerFailures } = require('../../dist/state/decision/deleted-answer-failures');
     const unreadable = [];
     const owed = all ? null : owedWork(this, unreadable);
     const { messages, leftOut } = all ? { messages: this.readMessages(this.listMessageIds(), unreadable), leftOut: 0 }
@@ -74,9 +75,14 @@ function createStatusHistoryHandlers({
       decoded(unreadable, { read: 'session hold', messageId }, read), compareDiscordIds);
     const uncertain = this.listUncertainHolds();
     const releasedUncertain = uncertain.filter(entry => entry.holdReleasedAt);
-    const current = { config: this.getConfig(), readiness: this.getReadiness(unreadable), bindings: this.listBindings(unreadable),
+    const config = this.getConfig();
+    const readiness = this.getReadiness(unreadable);
+    const bindings = this.listBindings(unreadable);
+    const failedDeletedDecisionAnswers = listDeletedAnswerFailures(this, bindings);
+    const current = { config, readiness, bindings,
       held: [...notSubmitted, ...uncertain.filter(entry => !entry.holdReleasedAt)], heldSessions,
-      ...(releasedUncertain.length ? { releasedUncertain } : {}), endedFailureNotices: this.listEndedFailureNotices(unreadable) };
+      ...(releasedUncertain.length ? { releasedUncertain } : {}), endedFailureNotices: this.listEndedFailureNotices(unreadable),
+      ...(failedDeletedDecisionAnswers.length ? { failedDeletedDecisionAnswers } : {}) };
     // Totals are read after the rows, so a row written in between never shows more rows than the total.
     const messageTotal = Number(this.db.prepare('SELECT COUNT(*) AS count FROM messages').get().count);
     const receiptTotal = Number(this.db.prepare('SELECT COUNT(*) AS count FROM receipts WHERE kind<>?').get(LATE_DECISION_ACCEPT).count);

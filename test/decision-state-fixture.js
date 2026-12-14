@@ -20,7 +20,7 @@ const {
 
 const NATIVE_ID = '9caa5d21-2169-429d-918b-5f08651b5dbd';
 
-function fixture({ guildId = 'guild', channelId = 'channel' } = {}) {
+function fixture({ guildId = 'guild', channelId = 'channel', binding = {} } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-decision-state-'));
   const dbPath = path.join(dir, 'surface.sqlite');
   const state = new SurfaceState(dbPath);
@@ -34,7 +34,8 @@ function fixture({ guildId = 'guild', channelId = 'channel' } = {}) {
     guildId,
     provider: 'codex',
     nativeId: NATIVE_ID,
-    workspace: dir
+    workspace: dir,
+    ...binding
   }, { intakeCutoff: '100' });
   state.setBindingReadiness(channelId, 'ready');
   return { dir, dbPath, state };

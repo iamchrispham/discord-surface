@@ -389,9 +389,10 @@ function status(args) {
         ...uncertainty, ...(answerDelivery ? { answerDelivery } : {}) });
     }
     const { config, readiness, bindings, held, heldSessions, releasedUncertain, endedFailureNotices,
-      window, messages, receipts, courierDeliveries } = state.statusHistory({ all: args.all === true });
+      failedDeletedDecisionAnswers, window, messages, receipts, courierDeliveries } = state.statusHistory({ all: args.all === true });
     print({ config, gateway: gatewayProcessStatus(pathsFor(args)), readiness, bindings, held, heldSessions,
-      ...(releasedUncertain ? { releasedUncertain } : {}), endedFailureNotices, window, messages, receipts, courierDeliveries });
+      ...(releasedUncertain ? { releasedUncertain } : {}), endedFailureNotices,
+      ...(failedDeletedDecisionAnswers ? { failedDeletedDecisionAnswers } : {}), window, messages, receipts, courierDeliveries });
   }
   finally { state.close(); }
 }

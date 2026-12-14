@@ -389,7 +389,7 @@ test('a decision recovery that fails is run again by the hand-off and resumes th
   f.gateway.started = true;
   f.gateway.transportReady = true;
   f.gateway.ready = true;
-  failOnce(f.state, 'listDecisionPendingWork');
+  failOnce(f.state, 'listDecisionRecoveryClicks');
   t.mock.timers.enable({ apis: ['setTimeout'] });
   await f.gateway.reconcilePending();
   await f.gateway.decisionRecoveryPromise;
@@ -438,7 +438,7 @@ test('a pass and its decision recovery that fail on one cause count as one faile
     return reconcilePending.call(this, before, options);
   };
   // One locked database fails the pass and the decision recovery it starts, until the third rerun.
-  for (const method of ['recoveryCandidates', 'listDecisionPendingWork']) {
+  for (const method of ['recoveryCandidates', 'listDecisionRecoveryClicks']) {
     const original = f.state[method];
     f.state[method] = function (...args) {
       if (reruns < 3) throw new Error('database is locked');
@@ -461,7 +461,7 @@ test('a pass and its decision recovery that fail on one cause count as one faile
 
 test('a decision rerun that finds a newer connection tries nothing and writes a closing line, not a recovered one', { timeout: 30000 }, async t => {
   const { f, lines } = await heldClick(t);
-  failOnce(f.state, 'listDecisionPendingWork');
+  failOnce(f.state, 'listDecisionRecoveryClicks');
   t.mock.timers.enable({ apis: ['setTimeout'] });
   await f.gateway.reconcilePending();
   await f.gateway.decisionRecoveryPromise;
@@ -480,7 +480,7 @@ test('a decision rerun that finds a newer connection tries nothing and writes a 
   assert.deepEqual({ failed, rest }, { failed: 'recovery hand-off for decision recovery all channels failed: database is locked', rest: [] });
   assert.match(closing, /^recovery hand-off for decision recovery all channels ended without recovering after \d+ seconds?, 1 failed run: another recovery owns the work$/);
   // The newer connection's recovery owns the click, so a later failure there is a new first line.
-  failOnce(f.state, 'listDecisionPendingWork');
+  failOnce(f.state, 'listDecisionRecoveryClicks');
   await f.gateway.reconcilePending();
   await f.gateway.decisionRecoveryPromise;
   assert.equal(handoffLines(lines).at(-1), 'recovery hand-off for decision recovery all channels failed: database is locked', lines.join('\n'));
