@@ -538,6 +538,59 @@ test('a permanent intake refusal appears in progress without changing the saved 
   assert.equal(recipient.cause, 'machine-mismatch');
 });
 
+async function acceptPostedRecipients(f) {
+  const discord = transport();
+  assert.equal((await f.send(discord)).exit, 0);
+  const [, first, second] = discord.accepted;
+  for (const [call, target] of [[first, f.target], [second, f.extra]]) {
+    const packet = decodeTownHallChild(call.content, TOKEN, target);
+    const intake = f.state.acceptDiscordMessage(childEvent(call.id, target, packet), { agentToken: TOKEN });
+    assert.equal(intake.accepted, true);
+  }
+  return first.id;
+}
+
+function corruptAttachments(f, messageId) {
+  f.state.db.prepare('UPDATE messages SET attachments=? WHERE discord_id=?').run('{', messageId);
+  assert.throws(() => f.state.getMessage(messageId), /message attachments are invalid/);
+}
+
+test('each progress command keeps reporting beside an unreadable accepted recipient', async t => {
+  const f = fixture(t);
+  const messageId = await acceptPostedRecipients(f);
+  const show = () => f.cli('town-hall-status', f.base);
+  const resend = () => f.run('town-hall-send');
+  const before = await show();
+  const beforeResend = await resend();
+  const summaryBefore = f.cli('status');
+  const allBefore = f.cli('status', ['--all']);
+  assert.deepEqual(states(before.result), ['accepted', 'accepted']);
+  assert.equal(summaryBefore.result.townHallBroadcasts[0].counts.accepted, 2);
+  corruptAttachments(f, messageId);
+
+  for (const [label, read, control] of [['town-hall-status', show, before], ['send rerun', resend, beforeResend]]) {
+    await t.test(label, async () => {
+      const { result, exit } = await read();
+      assert.equal(exit, control.exit);
+      assert.equal(result.allPosted, true);
+      const [unreadable, other] = result.recipients;
+      assert.equal(unreadable.state, 'possibly delivered');
+      assert.equal(unreadable.messageId, messageId);
+      assert.match(unreadable.cause, /message row is unreadable/);
+      assert.deepEqual(other, control.result.recipients[1]);
+    });
+  }
+  for (const [flags, control] of [[[], summaryBefore], [['--all'], allBefore]]) {
+    await t.test(['status', ...flags].join(' '), () => {
+      const { result, exit } = f.cli('status', flags);
+      assert.equal(exit, control.exit);
+      const [previous] = control.result.townHallBroadcasts;
+      assert.deepEqual(result.townHallBroadcasts, [{ ...previous,
+        counts: { ...previous.counts, accepted: 1, 'possibly delivered': 1 } }]);
+    });
+  }
+});
+
 test('room unknown prevents every child until a matching nonce and message id settle it', async t => {
   const f = fixture(t);
   const discord = transport(() => { throw new Error('response lost'); });
