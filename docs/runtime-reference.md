@@ -2278,14 +2278,19 @@ message row cannot be read. The withdrawal stops future intake, held children an
 children that have yet to be claimed. It reports one outcome per recipient.
 
 - `withdrawn` means the withdrawal stopped the child or barred a child that had yet to arrive.
-- `ended` means the child had already ended, for example at expiry or after a final refusal.
+  A child refused on arrival without a record linking it to the recipient also reports
+  `withdrawn`, with no message ID.
+- `ended` means the receiver recorded an ending before the withdrawal and returns the message ID.
+  This covers a child the receiver kept that then expired, was cleared, or was refused for good.
+  The receiver also records an ending when it refuses a child on arrival for expiry or a hold limit.
 - `possibly-delivered` means dispatch was claimed or uncertain, or the message row was unreadable.
 - `in-session` means the child has been submitted or acknowledged. For an acknowledged child,
   the existing agent request withdrawal can retire its result.
 
-A hold also ends on delivery, recipient unbind, rebind or handoff, thread deletion, or a
-final refusal. The receiver records the ending. A channel can hold 20 children and a
-store can hold 100. A duplicate uses its existing place. The receiver refuses a child beyond
+A hold also ends on delivery, recipient unbind, rebind or handoff, thread deletion, or when the
+receiver retries the held child and refuses it for good. The receiver records the ending.
+A channel can hold 20 children and a store can hold 100. A duplicate uses its existing place.
+The receiver refuses a child beyond
 either limit. Its `town-hall-hold-ended` receipt has `ending: "bound"` and
 `bound: "channel"` or `bound: "store"`. When both limits are reached, the receipt reports `store`.
 

@@ -137,6 +137,31 @@ for (const expired of [true, false]) {
   });
 }
 
+test('withdrawal distinguishes a kept child from an arrival refused for the same reason', t => {
+  const { state, source, target, dir } = fixture(t);
+  const other = bindTarget({ state, dir }, {
+    ...TARGET, channelId: '201', nativeId: '22222222-2222-4222-8222-222222222223'
+  }, '301');
+  const { broadcast } = state.createTownHallBroadcast(broadcastInput(source, target, { recipients: [target, other] }));
+  assert.equal(accept(state, broadcast, '1001').accepted, false);
+  const [held] = listTownHallHolds(state);
+  assert.equal(held.record.messageId, '1001');
+
+  publishRoom(state, broadcast.journalKey, '5001');
+  assert.equal(state.acceptDiscordMessage(held.record.event, { agentToken: TOKEN, townHallReplay: held }).accepted, false);
+  assert.equal(accept(state, broadcast, '1002', 1).accepted, false);
+  const refusals = rows(state, 'intake-rejected').slice(-2);
+  assert.deepEqual(refusals.map(({ discordId, townHallRefusal }) => [discordId, townHallRefusal]),
+    [['1001', 'anchor-mismatch'], ['1002', 'anchor-mismatch']]);
+  assert.deepEqual(listTownHallHolds(state), []);
+
+  const { recipients } = state.withdrawTownHallBroadcast(source, 'b1');
+  assert.deepEqual(recipients.map(({ target: { channelId }, status, messageId }) => [channelId, status, messageId]), [
+    [target.channelId, 'ended', '1001'],
+    [other.channelId, 'withdrawn', null]
+  ]);
+});
+
 test('withdrawal ends held and accepted children and reports dispatching, uncertain and submitted custody', t => {
   const { state, source, target, dir } = fixture(t);
   const recipients = [target];
