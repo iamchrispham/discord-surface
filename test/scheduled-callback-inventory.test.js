@@ -366,7 +366,8 @@ const LOGGED_CATCHES = {
   },
   'src/discord/town-hall-hold-recovery.js': {
     'Town hall hold retry failed for': 'rolls back intake and moves the saved child to its next try',
-    'Could not reschedule town hall hold': 'leaves the saved child due and schedules another pass in a minute'
+    'Could not reschedule town hall hold': 'leaves the saved child due for the next scheduled pass',
+    'Town hall reconciliation failed for': HANDS_OFF
   }
 };
 
@@ -598,6 +599,9 @@ const QUEUES_WITHOUT_FAILURE = {
   'src/discord/pending-reconciliation.js': {
     'reply reconciliation': 'logs the failed retry once, and the reconciliation rerun rejects with its own failure',
     'accepted custody recovery': 'logs the failed retry once, and the recovery rerun throws its pass error'
+  },
+  'src/discord/town-hall-hold-recovery.js': {
+    key: 'logs the accepted IDs once, and the reconciliation rerun rejects with its own failure'
   }
 };
 

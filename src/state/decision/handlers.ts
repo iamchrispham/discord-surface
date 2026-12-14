@@ -156,7 +156,7 @@ function admitClickInTransaction(
 }
 
 function writeNativeReturnOutcome(
-  state: DecisionStateStore, click: DecisionClick, nextOutcome: DecisionNativeOutcome, fromAnswer = false
+  state: DecisionStateStore, click: DecisionClick, nextOutcome: DecisionNativeOutcome, fromAnswer = false, deletedThread = false
 ): Omit<DecisionTransitionResult, 'click'> {
   if (!click.nativeReturn) return { accepted: false, reason: DECISION_REASONS.NATIVE_RETURN_NOT_QUEUED };
   if (click.nativeReturn.outcome) {
@@ -168,7 +168,12 @@ function writeNativeReturnOutcome(
         (nextOutcome === DECISION_NATIVE_OUTCOMES.SUBMITTED || nextOutcome === DECISION_NATIVE_OUTCOMES.REJECTED)) ||
       (click.nativeReturn.outcome === DECISION_NATIVE_OUTCOMES.IN_FLIGHT && nextOutcome === DECISION_NATIVE_OUTCOMES.REJECTED)
     );
-    if (!completesInFlight && !settlesLegacyOutcome) return { accepted: false, reason: DECISION_REASONS.NATIVE_OUTCOME_CONFLICT };
+    const settlesDeletedAnswer = deletedThread && click.nativeReturn.outcome !== DECISION_NATIVE_OUTCOMES.SUBMITTED && (
+      nextOutcome === DECISION_NATIVE_OUTCOMES.SUBMITTED || click.nativeReturn.outcome !== DECISION_NATIVE_OUTCOMES.REJECTED
+    );
+    if (!completesInFlight && !settlesLegacyOutcome && !settlesDeletedAnswer) {
+      return { accepted: false, reason: DECISION_REASONS.NATIVE_OUTCOME_CONFLICT };
+    }
   }
   append(state, DECISION_RECEIPT_KINDS.NATIVE_OUTCOME, { interactionId: click.interactionId, outcome: nextOutcome });
   return { accepted: true };
@@ -532,7 +537,7 @@ export function createDecisionHandlers(): DecisionHandlers {
         .map(mutableClickOutput);
     },
 
-    recordAnswerHandOff(state, interactionId, delivered, { click, reportUnreadable = true, requireClickEvidence = false, deletedThread = false } = {}) {
+    recordAnswerHandOff(state, interactionId, outcome, { click, reportUnreadable = true, requireClickEvidence = false, deletedThread = false } = {}) {
       if (requireClickEvidence && !click && !state.db.prepare(`SELECT 1 FROM receipts WHERE kind IN (?, ?) AND
         CASE WHEN json_valid(detail) THEN json_extract(detail, '$.interactionId') END=? LIMIT 1`)
         .all(DECISION_RECEIPT_KINDS.CLICK, DECISION_RECEIPT_KINDS.CALLBACK_ATTEMPT, interactionId).length) return;
@@ -554,10 +559,10 @@ export function createDecisionHandlers(): DecisionHandlers {
         if (deletedThread && PENDING_STATES.has(current.state)) recordRetiredClick(state, current);
         return;
       }
-      const handOff = writeNativeReturnOutcome(state, current,
-        delivered ? DECISION_NATIVE_OUTCOMES.SUBMITTED : DECISION_NATIVE_OUTCOMES.REJECTED, true);
+      const handOff = writeNativeReturnOutcome(state, current, outcome, true, deletedThread);
       if (deletedThread) {
-        if (!handOff.accepted && current.nativeReturn.state !== DECISION_STATES.TERMINAL) recordRetiredClick(state, current);
+        if (PENDING_STATES.has(current.state) && (outcome === DECISION_NATIVE_OUTCOMES.UNKNOWN ||
+            (!handOff.accepted && current.nativeReturn.state !== DECISION_STATES.TERMINAL))) recordRetiredClick(state, current);
         else writeProjectionOutcome(state, current, DECISION_TRANSPORT_OUTCOMES.UNKNOWN,
           DELETED_THREAD_PROJECTION_REASON, true);
       }

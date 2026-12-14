@@ -4,6 +4,7 @@ function createMessageRecoveryHandlers({
   boardRefreshHandlers, topicPublicationHandlers, decisionHandlers, courierRouteHandlers, MESSAGE_STATES, COURIER_OUTCOMES,
   COURIER_RECEIPT_KINDS, TRANSPORT_RECEIPT_OUTCOME, TRANSPORT_RECEIPT_ATTEMPT, INTERACTION_TRANSPORT, INTERACTION_ORIGIN,
   DISPATCH_CLAIM_RECEIPT, isListenerRefusalText, parseJson, withMessageId, now, BindingError,
+  assertDecisionAnswerRecoverable, MESSAGE_RECOVERY_RESOLUTIONS, LATE_DECISION_ACCEPT,
   holdReleaseResolution, releaseUncertainHold
 }) {
   // A listener's refusal is certain the session did not get the message, so attempts that all ended refused leave it unexecuted.
@@ -18,7 +19,9 @@ function createMessageRecoveryHandlers({
     'intake-held-not-ready', 'dispatch-held-not-ready'
   ]);
   const UNCERTAIN_RESOLUTIONS = Object.freeze({
-    submitted: MESSAGE_STATES.SUBMITTED, not_submitted: MESSAGE_STATES.ACCEPTED, failed: MESSAGE_STATES.DISPATCH_FAILED
+    [MESSAGE_RECOVERY_RESOLUTIONS.SUBMITTED]: MESSAGE_STATES.SUBMITTED,
+    [MESSAGE_RECOVERY_RESOLUTIONS.NOT_SUBMITTED]: MESSAGE_STATES.ACCEPTED,
+    [MESSAGE_RECOVERY_RESOLUTIONS.FAILED]: MESSAGE_STATES.DISPATCH_FAILED
   });
   return {
   recoverAfterRestart(ownerAlive = null) {
@@ -129,7 +132,9 @@ function createMessageRecoveryHandlers({
       if (!message || message.nativeId !== nativeId || message.generation !== generation) {
         throw new BindingError('not_executed message identity is stale');
       }
-      const receipts = this.db.prepare('SELECT id, kind, detail, created_at FROM receipts WHERE discord_id=? ORDER BY id').all(messageId);
+      assertDecisionAnswerRecoverable(this, message, MESSAGE_STATES, BindingError);
+      const receipts = this.db.prepare('SELECT id, kind, detail, created_at FROM receipts WHERE discord_id=? AND kind<>? ORDER BY id')
+        .all(messageId, LATE_DECISION_ACCEPT);
       const previous = receipts.find(row => row.kind === NOT_EXECUTED_RECEIPT);
       if (previous) {
         const detail = parseJson(previous.detail, {});
@@ -167,25 +172,27 @@ function createMessageRecoveryHandlers({
     });
   },
   reconcileUncertain(messageId, resolution) {
-    if (resolution === holdReleaseResolution) return releaseUncertainHold(this, messageId, { MESSAGE_STATES, BindingError });
-    if (!Object.hasOwn(UNCERTAIN_RESOLUTIONS, resolution)) {
+    const releasingHold = resolution === holdReleaseResolution;
+    if (!releasingHold && !Object.hasOwn(UNCERTAIN_RESOLUTIONS, resolution)) {
       throw new BindingError(`resolution must be submitted, not_submitted or ${holdReleaseResolution}`);
     }
     return this.transaction(() => {
       const message = this.getMessage(messageId);
-      if (!message) throw new BindingError('message is not uncertain');
-      const refusedAction = resolution === 'failed' ? 'marking delivery failed' : 'retrying delivery';
-      if (resolution !== 'submitted' && this.hasNativeAcknowledgment(message)) {
+      if (!message) throw new BindingError(releasingHold ? 'Message is unknown. Check the message ID.' : 'message is not uncertain');
+      assertDecisionAnswerRecoverable(this, message, MESSAGE_STATES, BindingError);
+      if (releasingHold) return releaseUncertainHold(this, message, { MESSAGE_STATES, BindingError });
+      const refusedAction = resolution === MESSAGE_RECOVERY_RESOLUTIONS.FAILED ? 'marking delivery failed' : 'retrying delivery';
+      if (resolution !== MESSAGE_RECOVERY_RESOLUTIONS.SUBMITTED && this.hasNativeAcknowledgment(message)) {
         throw new BindingError(`native acknowledgment prevents ${refusedAction}`);
       }
-      if (resolution !== 'submitted' && this.hasCourierForwardClaim(messageId)) {
+      if (resolution !== MESSAGE_RECOVERY_RESOLUTIONS.SUBMITTED && this.hasCourierForwardClaim(messageId)) {
         throw new BindingError(`courier forwarding claim prevents ${refusedAction}`);
       }
       if (message.state !== MESSAGE_STATES.UNCERTAIN) throw new BindingError('message is not uncertain');
-      if (resolution === 'failed') throw new BindingError('delivery is still uncertain. A missing transcript or acknowledgment cannot prove non-delivery');
+      if (resolution === MESSAGE_RECOVERY_RESOLUTIONS.FAILED) throw new BindingError('delivery is still uncertain. A missing transcript or acknowledgment cannot prove non-delivery');
       this.db.prepare('UPDATE messages SET state=?, error=?, updated_at=? WHERE discord_id=? AND state=?')
         .run(UNCERTAIN_RESOLUTIONS[resolution], null, now(), messageId, MESSAGE_STATES.UNCERTAIN);
-      const receiptKind = resolution === 'not_submitted'
+      const receiptKind = resolution === MESSAGE_RECOVERY_RESOLUTIONS.NOT_SUBMITTED
         ? COURIER_RECEIPT_KINDS.RECONCILED_NOT_SUBMITTED
         : `uncertain-reconciled-${resolution}`;
       this.receipt(messageId, receiptKind, {});
