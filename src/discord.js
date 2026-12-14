@@ -59,6 +59,7 @@ const { createSurfaceConsumer: createSurfaceConsumerImpl } = require('./discord/
 const { createGatewayLifecycleHandlers } = require('./discord/lifecycle');
 const { guardListener, scheduleMicrotask, scheduleTimeout } = require('./scheduled-callback');
 const { HANDOFF_NOT_RUN, createRecoveryHandoff } = require('./discord/recovery-handoff');
+const { createDeletedAnswerRetry } = require('./discord/deleted-answer-retry');
 const { RECOVERY_POLICIES } = require('./discord/recovery-policy');
 const { createNotSubmittedFollowUp } = require('./discord/not-submitted-follow-up');
 const { retryPendingThread } = require('./discord/pending-thread-retry');
@@ -338,6 +339,11 @@ class DiscordGateway {
     this.deferredHandoffRecoveryDelayMs = DEFERRED_HANDOFF_RECOVERY_INITIAL_DELAY_MS;
     this.recoveryHandoff = createRecoveryHandoff({ logger: line => this.logger(line), active: () => !this.stopping });
     this.refusedThreadRecovery = createRefusedThreadRecovery(this, waitForRecoveryOperation);
+    this.deletedAnswerRetry = createDeletedAnswerRetry(async () => {
+      const epoch = this.lifecycleEpoch;
+      await this.decisionRecoveryPromise;
+      if (this.isCurrentLifecycle(epoch)) await this.startDecisionRecovery(undefined, null, true);
+    }, line => this.logger(line));
     this.townHallHoldRecovery = createTownHallHoldRecovery(this);
     this.reconnectThreadDiscovery = createReconnectThreadDiscovery(this, waitForRecoveryOperation);
     this.transportReady = false;
@@ -455,6 +461,7 @@ class DiscordGateway {
     });
     this.decisionConsumer = createDecisionConsumer({
       state,
+      deletedAnswerRetry: this.deletedAnswerRetry,
       interactionFetch: this.interactionFetch,
       callbackTimeoutMs: this.interactionCallbackTimeoutMs,
       logger: line => this.logger(line),
@@ -2037,7 +2044,7 @@ class DiscordGateway {
 
   _reconcilePending(before, signal, ...args) { return pendingReconciliation.reconcilePending.apply(this, arguments); }
 
-  startDecisionRecovery(signal, channelIds = null) {
+  startDecisionRecovery(signal, channelIds = null, retiredOnly = false) {
     if (this.stopping || !this.decisionConsumer) return this.decisionRecoveryPromise;
     if (this.decisionRecoveryPromise) {
       // A recovery running for other channels leaves these clicks pending, so they get their own run after it.
@@ -2051,9 +2058,10 @@ class DiscordGateway {
     if (signal?.aborted) controller.abort();
     else signal?.addEventListener('abort', relayAbort, { once: true });
     this.decisionRecoveryController = controller;
-    this.decisionRecoveryScope = channelIds ? new Set(channelIds) : null;
-    const work = Promise.resolve().then(() => this.decisionConsumer.recover(controller.signal, channelIds));
+    this.decisionRecoveryScope = retiredOnly ? new Set() : channelIds ? new Set(channelIds) : null;
+    const work = Promise.resolve().then(() => this.decisionConsumer.recover(controller.signal, channelIds, retiredOnly));
     const tracked = work.catch(error => {
+      if (retiredOnly) throw error;
       this.handOffDecisionRecovery(channelIds, error);
       return [];
     });

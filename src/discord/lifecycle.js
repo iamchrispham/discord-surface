@@ -152,6 +152,7 @@ function createGatewayLifecycleHandlers({
     this.liveAttachmentRecoveryTimers.clear();
     this.reconnectThreadDiscovery.clear();
     this.recoveryHandoff.clear();
+    this.deletedAnswerRetry.clear();
     for (const channelId of this.attachmentIntakeBlockedChannels) this.consumer.releaseIntake(channelId);
     this.attachmentIntakeBlockedChannels.clear();
     this.attachmentIntakeRetryPendingChannels.clear();
