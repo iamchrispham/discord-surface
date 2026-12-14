@@ -4,6 +4,7 @@ const { createPendingReconciliationHandlers } = require('./discord/pending-recon
 const { createTransportRecoveryWaiter } = require('./discord/transport-recovery-waiter');
 const { createTransportRecoveryHandlers } = require('./discord/transport-recovery');
 const { createRefusedThreadRecovery } = require('./discord/refused-thread-recovery');
+const { createTownHallHoldRecovery } = require('./discord/town-hall-hold-recovery');
 const { discoverPendingThreads, needsThreadDiscovery, skipThreadDiscovery } = require('./discord/startup-thread-enrollment');
 const { createReconnectThreadDiscovery } = require('./discord/reconnect-thread-discovery');
 const path = require('node:path');
@@ -337,6 +338,7 @@ class DiscordGateway {
     this.deferredHandoffRecoveryDelayMs = DEFERRED_HANDOFF_RECOVERY_INITIAL_DELAY_MS;
     this.recoveryHandoff = createRecoveryHandoff({ logger: line => this.logger(line), active: () => !this.stopping });
     this.refusedThreadRecovery = createRefusedThreadRecovery(this, waitForRecoveryOperation);
+    this.townHallHoldRecovery = createTownHallHoldRecovery(this);
     this.reconnectThreadDiscovery = createReconnectThreadDiscovery(this, waitForRecoveryOperation);
     this.transportReady = false;
     this.interactionRecoveryPromise = null;
@@ -835,6 +837,7 @@ class DiscordGateway {
   setTransportReady(ready) {
     this.transportReady = ready;
     this.refusedThreadRecovery.transportChanged();
+    this.townHallHoldRecovery.transportChanged();
     if (this.canSendDeliveryNotice()) {
       this.notSubmittedFollowUp.schedule.arm(Date.now());
       this.reconnectThreadDiscovery.wake();
@@ -1304,6 +1307,7 @@ class DiscordGateway {
       // Re-arm before the reads so a failed read does not end the poll.
       this.schedulePendingHandoffRecoveryPoll();
       guardListener('refused thread discovery', () => this.refusedThreadRecovery.discover(), this.logger)();
+      guardListener('town hall hold discovery', () => this.townHallHoldRecovery.discover(), this.logger)();
       const pendingHandoffChannels = new Set(this.state.listPendingOrdinaryHandoffChannels?.() || []);
       for (const binding of this.state.listBindings?.() || []) {
         this.wakeThreadDiscovery(binding);

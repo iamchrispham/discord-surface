@@ -2248,6 +2248,32 @@ refused before sending. Terminal sent/unknown recovery still accepts its origina
 identity without resending. Legacy result compatibility uses the latest outcome per attempt,
 excludes preflight receipts, and matches the exact original child or its signed parent.
 
+### Town hall intake
+
+The receiving Gateway keeps a signed town hall child when its room publication is incomplete,
+its source is bound but unready, or the machine ID cannot be read. At startup it tries every
+hold still owed an attempt, in batches of up to 20, oldest due first. Each hold gets one early
+attempt per saved retry interval when the Gateway can save the attempt. If that write fails, the
+Gateway tries the hold again on its next start, even if the retry is still scheduled for later.
+Scheduled retries start at one minute and double up to 60 minutes. An earlier child can stay held
+while later messages reach the same session.
+Town hall instructions carry no order between them.
+
+A hold has no receiver deadline so an instruction can still arrive after a long outage.
+The sending step will define freshness. A hold ends when intake accepts the child, the
+recipient is unbound, the binding is replaced or handed off, the thread is deleted, or
+authorization returns a final refusal. The receiver records the ending. A channel can hold
+20 children and a store can hold 100. A duplicate uses its existing place. The receiver refuses
+a child beyond either limit. Its `town-hall-hold-ended` receipt has `ending: "bound"` and
+`bound: "channel"` or `bound: "store"`. When both limits are reached, the receipt reports `store`.
+
+Both `status` and `status --all` show the current holds under `readiness.heldTownHallChildren`,
+including the cause, age in milliseconds, next try, and binding generation. The receipt appears
+with its bound in recent `status` history or in full history with `status --all`. Acceptance records
+the work for native delivery. If reconciliation fails after intake accepts a held child, the
+Gateway logs the accepted message IDs and retries reconciliation for those messages. Native
+pickup and reply delivery have their own receipts.
+
 ### Authenticated peer MCP
 
 `discord-surface mcp --provider codex|claude [--state-dir DIR] [--db FILE]` serves tools over

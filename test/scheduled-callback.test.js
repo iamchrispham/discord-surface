@@ -189,6 +189,7 @@ test('the pending handoff poll keeps polling after a database read fails', t => 
     pendingHandoffRecoveryPollTimer: null,
     logger: line => lines.push(line),
     refusedThreadRecovery: { discover() {} },
+    townHallHoldRecovery: { discover() {} },
     state: { listPendingOrdinaryHandoffChannels() { reads += 1; return read(); } },
     scheduleDeferredHandoffRecovery() {},
     schedulePendingHandoffRecoveryPoll: DiscordGateway.prototype.schedulePendingHandoffRecoveryPoll
@@ -217,6 +218,7 @@ test('the pending handoff poll recovers handoffs when refused thread discovery f
     pendingHandoffRecoveryPollTimer: null,
     logger: line => lines.push(line),
     refusedThreadRecovery: { discover() { calls.push('discover'); return read(); } },
+    townHallHoldRecovery: { discover() {} },
     state: { listPendingOrdinaryHandoffChannels() { calls.push('read'); return ['123']; } },
     scheduleDeferredHandoffRecovery(channelId, options) { calls.push([channelId, options]); },
     schedulePendingHandoffRecoveryPoll: DiscordGateway.prototype.schedulePendingHandoffRecoveryPoll
@@ -225,4 +227,27 @@ test('the pending handoff poll recovers handoffs when refused thread discovery f
   t.mock.timers.tick(100);
   assert.deepEqual(calls, ['discover', 'read', ['123', { pendingGeneration: true }]]);
   assert.deepEqual(lines, ['refused thread discovery callback failed: database is locked']);
+});
+
+test('the pending handoff poll recovers handoffs when town hall discovery fails', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { DiscordGateway } = require('../src/discord.js');
+  const read = lockedDatabase(t);
+  const calls = [];
+  const lines = [];
+  const gateway = {
+    stopping: false,
+    started: true,
+    pendingHandoffRecoveryPollTimer: null,
+    logger: line => lines.push(line),
+    refusedThreadRecovery: { discover() {} },
+    townHallHoldRecovery: { discover() { calls.push('discover'); return read(); } },
+    state: { listPendingOrdinaryHandoffChannels() { calls.push('read'); return ['123']; } },
+    scheduleDeferredHandoffRecovery(channelId, options) { calls.push([channelId, options]); },
+    schedulePendingHandoffRecoveryPoll: DiscordGateway.prototype.schedulePendingHandoffRecoveryPoll
+  };
+  gateway.schedulePendingHandoffRecoveryPoll();
+  t.mock.timers.tick(100);
+  assert.deepEqual(calls, ['discover', 'read', ['123', { pendingGeneration: true }]]);
+  assert.deepEqual(lines, ['town hall hold discovery callback failed: database is locked']);
 });

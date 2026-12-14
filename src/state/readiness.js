@@ -3,12 +3,14 @@
 function createReadinessHandlers({ parseJson, THREAD_STATES, MESSAGE_STATES, RECOVERY_LIMITS }) {
   function getReadiness(unreadable) {
     const { globalRefusalPause, listThreadRefusals, nextRefusalTry } = require('../../dist/state/thread-enrollment/refusals');
+    const { townHallHoldStatus } = require('../../dist/state/town-hall-journal/held-children');
     const config = this.getConfig();
     const bindings = this.listBindings(unreadable);
     const messageCounts = this.countMessagesByState();
     const watermarks = this.listIntakeWatermarks();
     const threadEnrollments = this.listThreadEnrollments();
     const now = Date.now();
+    const heldTownHallChildren = townHallHoldStatus(this, now, key => unreadable?.push({ read: 'town hall hold', key }));
     const refusals = this.refusalTick ? listThreadRefusals(this, { enrollments: threadEnrollments, bindings }) : [];
     const tick = refusals.length ? this.refusalTick() : 0;
     const globalPause = refusals.length ? globalRefusalPause(this, now, tick) : -Infinity;
@@ -53,6 +55,7 @@ function createReadinessHandlers({ parseJson, THREAD_STATES, MESSAGE_STATES, REC
       intakeWatermarks: watermarks.map(row => ({ channelId: row.channel_id, lastSeenId: row.last_seen_id, recoveredThroughId: row.recovered_through_id, state: row.state, gapFrom: row.gap_from, gapTo: row.gap_to, detail: row.detail })),
       threadEnrollments,
       ...(refusedThreads?.length ? { refusedThreads } : {}),
+      ...(heldTownHallChildren.length ? { heldTownHallChildren } : {}),
       legacyTopicPublications: [...topicPublications.values()],
       legacyTopicPublicationCustody: topicCustody
     };

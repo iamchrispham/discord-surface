@@ -1,10 +1,10 @@
 import { sameAddress, type AgentAddress } from '../../agent-message';
-import { currentPeerDestination } from '../../peer/resolution';
+import { PEER_DESTINATION_STATES, peerDestinationState } from '../../peer/resolution';
 import { TOWN_HALL_SCOPES } from '../../peer/town-hall-plan';
 import type { TownHallChildPacket } from '../../town-hall-child';
 import { readTownHallPublicationSetInTransaction } from '../town-hall-publication/repository';
 import type { TownHallPublicationSet } from '../town-hall-publication/types';
-import { machineTagMatches } from './machine-tag';
+import { machineTagRefusal } from './machine-tag';
 import { readTownHallBroadcastInTransaction } from './repository';
 import {
   TOWN_HALL_CHILD_REFUSALS,
@@ -36,10 +36,12 @@ function childMatchesPlan(child: TownHallChildPacket, broadcast: TownHallBroadca
 export function authorizeTownHallChild(
   deps: TownHallJournalDependencies,
   state: TownHallJournalStateStore,
-  child: TownHallChildPacket
+  child: TownHallChildPacket,
+  machineId?: string | null
 ): TownHallChildRefusal | null {
   if (child.scope !== TOWN_HALL_SCOPES.MACHINE) return TOWN_HALL_CHILD_REFUSALS.SCOPE_UNSUPPORTED;
-  if (!machineTagMatches(state)) return TOWN_HALL_CHILD_REFUSALS.MACHINE_MISMATCH;
+  const machineRefusal = machineTagRefusal(state, machineId);
+  if (machineRefusal === TOWN_HALL_CHILD_REFUSALS.MACHINE_MISMATCH) return machineRefusal;
   let broadcast: TownHallBroadcastSnapshot | null;
   try {
     broadcast = readTownHallBroadcastInTransaction(deps, state, child.journalKey);
@@ -49,7 +51,8 @@ export function authorizeTownHallChild(
   }
   if (broadcast === null) return TOWN_HALL_CHILD_REFUSALS.JOURNAL_MISSING;
   if (!childMatchesPlan(child, broadcast)) return TOWN_HALL_CHILD_REFUSALS.PLAN_MISMATCH;
-  if (!currentPeerDestination(state, broadcast.plan.source)) return TOWN_HALL_CHILD_REFUSALS.SOURCE_UNBOUND;
+  const source = peerDestinationState(state, broadcast.plan.source);
+  if (source === PEER_DESTINATION_STATES.UNBOUND) return TOWN_HALL_CHILD_REFUSALS.SOURCE_UNBOUND;
   let publication: TownHallPublicationSet;
   try {
     publication = readTownHallPublicationSetInTransaction(deps, state, child.journalKey, broadcast.plan);
@@ -57,7 +60,8 @@ export function authorizeTownHallChild(
     if (error instanceof deps.StateCorruptError) return TOWN_HALL_CHILD_REFUSALS.JOURNAL_UNREADABLE;
     throw error;
   }
-  if (!publication.complete) return TOWN_HALL_CHILD_REFUSALS.PUBLICATION_INCOMPLETE;
-  if (publication.anchorMessageId !== child.roomMessageId) return TOWN_HALL_CHILD_REFUSALS.ANCHOR_MISMATCH;
-  return null;
+  if (publication.complete && publication.anchorMessageId !== child.roomMessageId) return TOWN_HALL_CHILD_REFUSALS.ANCHOR_MISMATCH;
+  if (machineRefusal) return machineRefusal;
+  if (source === PEER_DESTINATION_STATES.NOT_READY) return TOWN_HALL_CHILD_REFUSALS.SOURCE_NOT_READY;
+  return publication.complete ? null : TOWN_HALL_CHILD_REFUSALS.PUBLICATION_INCOMPLETE;
 }

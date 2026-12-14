@@ -18,13 +18,21 @@ export const TOWN_HALL_CHILD_INTAKE_REASON = 'town-hall-child-refused';
 export const TOWN_HALL_CHILD_REFUSALS = Object.freeze({
   SCOPE_UNSUPPORTED: 'scope-unsupported',
   MACHINE_MISMATCH: 'machine-mismatch',
+  MACHINE_ID_UNREADABLE: 'machine-id-unreadable',
   JOURNAL_MISSING: 'journal-missing',
   JOURNAL_UNREADABLE: 'journal-unreadable',
   PLAN_MISMATCH: 'plan-mismatch',
   SOURCE_UNBOUND: 'source-unbound',
+  SOURCE_NOT_READY: 'source-not-ready',
   PUBLICATION_INCOMPLETE: 'publication-incomplete',
   ANCHOR_MISMATCH: 'anchor-mismatch'
 } as const);
+
+export const TOWN_HALL_CLEARABLE_REFUSALS = [
+  TOWN_HALL_CHILD_REFUSALS.PUBLICATION_INCOMPLETE,
+  TOWN_HALL_CHILD_REFUSALS.SOURCE_NOT_READY,
+  TOWN_HALL_CHILD_REFUSALS.MACHINE_ID_UNREADABLE
+] as const;
 
 export type TownHallChildRefusal = (typeof TOWN_HALL_CHILD_REFUSALS)[keyof typeof TOWN_HALL_CHILD_REFUSALS];
 export type TownHallJournalManifestKind = `${typeof TOWN_HALL_JOURNAL_RECEIPTS.MANIFEST_PREFIX}${string}`;
@@ -88,5 +96,5 @@ export interface TownHallJournalHandlers {
   createTownHallBroadcast(state: TownHallJournalStateStore, input: TownHallBroadcastInput): TownHallBroadcastCreateResult;
   getTownHallBroadcast(state: TownHallJournalStateStore, journalKey: string): TownHallBroadcastSnapshot | null;
   listTownHallBroadcasts(state: TownHallJournalStateStore): TownHallBroadcastSnapshot[];
-  authorizeTownHallChild(state: TownHallJournalStateStore, child: TownHallChildPacket): TownHallChildRefusal | null;
+  authorizeTownHallChild(state: TownHallJournalStateStore, child: TownHallChildPacket, machineId?: string | null): TownHallChildRefusal | null;
 }

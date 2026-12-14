@@ -3,6 +3,7 @@ const { createIntakeSerialization } = require('./intake-serialization');
 const { createCourierPickupDeadline } = require('./courier-pickup-deadline');
 const { PREFIX: AGENT_PREFIX } = require('../agent-message');
 const { WATCHER_NOTICE_PREFIX } = require('../watcher-notice');
+const { TOWN_HALL_CHILD_CONTRACT } = require('../town-hall-child');
 const { AGENT_ATTACHMENT_FILENAME, normalizeAgentMessage } = require('../agent-attachment');
 const { ACK_WAITING, acknowledgmentCommand } = require('../acknowledgment');
 const { codexPrompt, dispatchAndObserve, agentCompletionCommand, isCodexWatcherNotice, watcherNoticeCompletionCommand, observeSubmitted, readInitialCursor, untilStored } = require('../native');
@@ -29,12 +30,20 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
   const { serializeIntake, releaseIntake } = createIntakeSerialization({ recoveryKind, recoveryError });
   const deliverReply = createReplyDelivery({ state, sendReply, prepareReply, ACK_WAITING, MESSAGE_STATES, classifyReplyError, onUnrecordedReply });
 
+  function needsSigningToken({ isBot, content }) {
+    return isBot && typeof content === 'string' && [AGENT_PREFIX, WATCHER_NOTICE_PREFIX, TOWN_HALL_CHILD_CONTRACT.PREFIX]
+      .some(prefix => content.startsWith(prefix));
+  }
+
+  function signingTokenFor(input) {
+    return needsSigningToken(input) ? agentCredential() : null;
+  }
+
   function rejectEnrolledChildBot(message, expectedBinding, ready, coverageId = null) {
     const route = state.getMessageRoute(message?.channelId);
     if (!route?.enrollment || !message?.author?.bot) return null;
-    const content = typeof message.content === 'string' ? message.content : '';
     const input = eventToInput(message);
-    if (content.startsWith(AGENT_PREFIX) || content.startsWith(WATCHER_NOTICE_PREFIX) || input.attachments?.length) return null;
+    if (needsSigningToken(input) || input.attachments?.length) return null;
     return state.acceptDiscordMessage(input, { ready, coverageId, expectedBinding });
   }
 
@@ -415,7 +424,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
       const result = state.acceptDiscordMessage(input, {
         ready,
         expectedBinding,
-        agentToken: input.isBot && (input.content?.startsWith(AGENT_PREFIX) || input.content?.startsWith(WATCHER_NOTICE_PREFIX)) ? agentCredential() : null
+        agentToken: signingTokenFor(input)
       });
       if (!result.stale) onIntake?.(message, result);
       return ready ? result : { ...result, held: true };
@@ -446,7 +455,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
         ready: effectiveReady,
         coverageId,
         expectedBinding,
-          agentToken: input.isBot && (input.content?.startsWith(AGENT_PREFIX) || input.content?.startsWith(WATCHER_NOTICE_PREFIX)) ? agentCredential() : null
+        agentToken: signingTokenFor(input)
       });
     }, { signal, bypassBarrier });
     if (emitReceipt) launchIntakeReceipt(message, intake);
@@ -456,6 +465,11 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
   async function handleStoredMessage(message, signal, { continueUntilFinal = false, handoff = false, awaitDispatchOutcome = false, onClaudeHandover } = {}) {
     if (!state.isInteractionMessage?.(message.id)) launchTransportReceipt(message);
     return processAccepted(message, signal, { continueUntilFinal, awaitExisting: false, handoff, awaitDispatchOutcome, onClaudeHandover });
+  }
+
+  function retryTownHallChild(townHallReplay, machineId) {
+    const input = townHallReplay.record.event;
+    return state.acceptDiscordMessage(input, { agentToken: signingTokenFor(input), townHallReplay, machineId });
   }
 
   function resumeSubmitted(message, signal, { awaitExisting = false, continueUntilFinal = false, deferReply = false } = {}) {
@@ -515,7 +529,8 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
   }
 
   return { abortNativeWork, deliverReply, handleMessage, handleStoredMessage, intakeMessage, issueTransportReceipt, processAccepted,
-    refreshNativeWorkChannel, recheckOwnerHolds, releaseAcknowledged, releaseHandledWithoutPost, releaseIntake, resumeSubmitted, waitForNativeWork, waitForReceipts };
+    refreshNativeWorkChannel, recheckOwnerHolds, releaseAcknowledged, releaseHandledWithoutPost, releaseIntake, resumeSubmitted,
+    retryTownHallChild, waitForNativeWork, waitForReceipts };
 }
 
 module.exports = { createSurfaceConsumer };

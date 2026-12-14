@@ -24,6 +24,14 @@ type PeerDestinationTarget = {
   generation: number;
 };
 
+export const PEER_DESTINATION_STATES = {
+  READY: 'ready',
+  NOT_READY: 'not-ready',
+  UNBOUND: 'unbound'
+} as const;
+
+type PeerDestinationState = typeof PEER_DESTINATION_STATES[keyof typeof PEER_DESTINATION_STATES];
+
 export function canonicalNativeId(value: unknown): unknown {
   return typeof value === 'string' ? value.toLowerCase() : value;
 }
@@ -42,27 +50,43 @@ export function currentPeerDestination(
   expectedChildId: string | null = null,
   allowUnreadyChild = false
 ): boolean {
-  if (!target || typeof target !== 'object') return false;
+  return peerDestinationState(state, target, expectedBinding, expectedChildId, allowUnreadyChild) === PEER_DESTINATION_STATES.READY;
+}
+
+export function peerDestinationState(
+  state: PeerState,
+  target: PeerDestinationTarget | null | undefined,
+  expectedBinding: PeerBinding | null = null,
+  expectedChildId: string | null = null,
+  allowUnreadyChild = false
+): PeerDestinationState {
+  if (!target || typeof target !== 'object') return PEER_DESTINATION_STATES.UNBOUND;
   const { guildId } = state.requireConfig();
   const candidates = state.listBindings().filter(binding =>
     binding.active && binding.guildId === guildId && binding.guildId === target.guildId &&
     binding.provider === target.provider && canonicalNativeId(binding.nativeId) === canonicalNativeId(target.nativeId) &&
     binding.generation === target.generation && (!expectedBinding || samePeerBinding(binding, expectedBinding))
   );
-  const routes = candidates.filter(binding => {
+  let bound = 0;
+  let ready = 0;
+  for (const binding of candidates) {
     const children = state.listThreadEnrollments(binding.channelId).filter(child =>
       child.active && child.parentChannelId === binding.channelId && child.guildId === binding.guildId
     );
     const watermark = state.getIntakeWatermark(binding.channelId);
     const parentRoute = binding.channelId === target.channelId &&
       (!expectedBinding || samePeerBinding(binding, expectedBinding));
-    const childRoute = children.some(child => (allowUnreadyChild || child.state === THREAD_STATES.READY) &&
+    const childRoute = children.find(child =>
       child.threadId === target.channelId &&
       (expectedChildId === null || expectedChildId === child.threadId));
-    return binding.readiness === READINESS.READY &&
-      (!watermark || watermark.state === READINESS.READY) && (parentRoute || childRoute);
-  });
-  return routes.length === 1;
+    if (!parentRoute && !childRoute) continue;
+    bound += 1;
+    if (binding.readiness === READINESS.READY && (!watermark || watermark.state === READINESS.READY) &&
+        (parentRoute || allowUnreadyChild || childRoute?.state === THREAD_STATES.READY)) ready += 1;
+  }
+  if (ready === 1) return PEER_DESTINATION_STATES.READY;
+  if (bound === 1) return PEER_DESTINATION_STATES.NOT_READY;
+  return PEER_DESTINATION_STATES.UNBOUND;
 }
 
 export function validatePeerSelector(selector: PeerSelector): void {
