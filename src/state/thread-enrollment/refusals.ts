@@ -7,6 +7,8 @@ const BUDGET_KEY = 'thread-refusal-budget';
 export const REFUSED_MESSAGE_PREFIX = 'thread-refusal-message:';
 export const REFUSAL_MINUTE_MS = 60_000;
 export const REFUSAL_MAX_DELAY_MS = 60 * REFUSAL_MINUTE_MS;
+export const refusalDelay = (attempts: number): number =>
+  Math.min(2 ** Math.min(attempts, 6) * REFUSAL_MINUTE_MS, REFUSAL_MAX_DELAY_MS);
 const REFUSAL_LIMIT = 10;
 
 export const REFUSAL_MESSAGE_DESTINATION = {
@@ -265,7 +267,7 @@ export function claimThreadRefusal(store: Store, threadId: string, now: number, 
     if (own.length) return { next: now + own[0].until - tick };
     if (used.length === REFUSAL_LIMIT) return { next: now + Math.min(...used.map(slot => slot.until)) - tick, limited: true };
     const id = randomUUID();
-    const delay = Math.min(2 ** Math.min(record.attempts + 1, 6) * REFUSAL_MINUTE_MS, REFUSAL_MAX_DELAY_MS);
+    const delay = refusalDelay(record.attempts + 1);
     const until = tick + timeout + REFUSAL_MINUTE_MS;
     writeBudget(store, currentBudget, tick, [...used, { id, threadId, until, activeUntil: tick + timeout }]);
     put(store, PREFIX + threadId, {

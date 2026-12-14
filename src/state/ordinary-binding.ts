@@ -1,6 +1,7 @@
 import * as path from 'node:path';
 import { ORDINARY_RECEIPT_KINDS } from '../ordinary/constants';
 import { endThreadRefusal, REFUSAL_MESSAGE_DESTINATION } from './thread-enrollment/refusals';
+import { endTownHallHoldsForBinding, TOWN_HALL_HOLD_END } from './town-hall-journal/held-children';
 import type {
   OrdinaryBindingRecord,
   OrdinaryBindingState,
@@ -346,6 +347,7 @@ export function createOrdinaryBindingHandlers(
             WHERE channel_id=? AND provider=? AND generation=? AND native_id=? AND active=?`)
             .run(input.nativeId, input.workspace, input.sessionRoot, READINESS.PENDING, generation, updatedAt, channelId,
               PROVIDERS.CODEX, fromGeneration, fromNativeId, existing.active ? 1 : 0);
+          endTownHallHoldsForBinding(state, current, TOWN_HALL_HOLD_END.HANDOFF);
           state.db.prepare("UPDATE intake_watermarks SET state='pending', detail=?, gap_from=NULL, gap_to=NULL, updated_at=? WHERE channel_id=?")
             .run('ordinary handoff; intake recovery reopened', updatedAt, channelId);
           state.receipt(null, ORDINARY_RECEIPT_KINDS.HANDOFF, {

@@ -12,6 +12,7 @@ const READS = [
   'countMessagesByState',
   'listIntakeWatermarks',
   'listThreadEnrollments',
+  'readTownHallHolds',
   'listTopicPublications',
   'listReceiptsOfKind',
   'listReceiptsOfKind'
@@ -37,6 +38,7 @@ function makeReceiver({ config = {}, bindings = [], messages = [], watermarks = 
   const mark = name => { order.push(name); };
   return {
     order,
+    db: { prepare() { return { all() { mark('readTownHallHolds'); return []; } }; } },
     getConfig() { mark('getConfig'); return config; },
     listBindings() { mark('listBindings'); return bindings; },
     countMessagesByState() {
