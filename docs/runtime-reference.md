@@ -2331,7 +2331,7 @@ prints the saved withdrawal and its recipient results, then exits 1.
 | Possibly delivered | A request or native dispatch is in flight, its result is uncertain, or the recipient's saved message row is unreadable. |
 | Submitted | The native session received the instruction. |
 | Acknowledged | The native session acknowledged the instruction. |
-| Ended | The instruction expired, was withdrawn, was refused at intake, or the recipient changed. A posted child refused for good appears with its message ID and refusal reason. |
+| Ended | The instruction expired, was withdrawn, the recipient changed, or intake recorded a final refusal. For every refusal intake treats as final, a posted child shows its message ID and recorded cause. For example, intake can refuse a child when the recipient's binding changes between posting and intake. |
 
 For an unknown room part or child, use the `recover` command and flags printed
 with that post. They identify the broadcast ID, journal key, attempt, and either

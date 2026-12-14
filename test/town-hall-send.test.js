@@ -519,6 +519,78 @@ test('a posted child refused after the source unbinds ends the broadcast', async
   });
 });
 
+async function postOneChild(f) {
+  fs.writeFileSync(f.recipientsFile, JSON.stringify([f.target]));
+  const discord = transport();
+  assert.equal((await f.send(discord)).exit, 0);
+  const [, child] = discord.accepted;
+  const packet = decodeTownHallChild(child.content, TOKEN, f.target);
+  const initial = f.cli('status').result.townHallBroadcasts[0];
+  assert.equal(initial.deadlineAt, null);
+  assert.equal(initial.counts.posted, 1);
+  return childEvent(child.id, f.target, packet);
+}
+
+const finalRefusalCases = [
+  ['recipient rebound', 'bot-source', (f, event) => {
+    f.state.rebind({ ...f.state.getBinding(TARGET.channelId), nativeId: SUCCESSOR }, { intakeCutoff: '170' });
+    return event;
+  }],
+  ['invalid event', 'invalid-event', (_f, event) => ({ ...event, authorId: '' })]
+];
+
+for (const [scenario, reason, prepareEvent] of finalRefusalCases) {
+  test(`a posted child with a final intake refusal ends the broadcast: ${scenario}`, async t => {
+    const f = fixture(t);
+    const event = await postOneChild(f);
+    const intake = f.state.acceptDiscordMessage(prepareEvent(f, event), { agentToken: TOKEN });
+    assert.equal(intake.reason, reason);
+    const refusal = JSON.parse(f.state.listReceiptsOfKind('intake-rejected').at(-1).detail);
+    assert.equal(refusal.discordId, event.id);
+    assert.equal(refusal.reason, reason);
+    assert.equal(refusal.townHallRefusal, undefined);
+
+    await t.test('town hall status shows the recorded cause and posted message ID', () => {
+      const { result, exit } = f.cli('town-hall-status', f.base);
+      assert.equal(exit, 0);
+      const [recipient] = result.recipients;
+      assert.deepEqual(
+        { state: recipient.state, reason: recipient.reason, cause: recipient.cause, messageId: recipient.messageId },
+        { state: 'ended', reason: 'refused', cause: refusal.reason, messageId: event.id }
+      );
+      assert.equal(recipient.posted, true);
+    });
+    await t.test('plain status omits the finished broadcast', () => {
+      const { result, exit } = f.cli('status');
+      assert.equal(exit, 0);
+      assert.equal(result.townHallBroadcasts, undefined);
+    });
+  });
+}
+
+test('a posted child refused during an intake pause stays posted until accepted', async t => {
+  const f = fixture(t);
+  const event = await postOneChild(f);
+  const binding = f.state.getBinding(TARGET.channelId);
+  assert.ok(f.state.pauseOrdinaryHandoffIntake(binding.channelId, binding));
+  // A partial event is rejected before the enrolled-thread intake can defer readiness.
+  const paused = f.state.acceptDiscordMessage({ ...event, authorId: '' }, { agentToken: TOKEN });
+  assert.equal(paused.accepted, false);
+  const refusal = JSON.parse(f.state.listReceiptsOfKind('intake-rejected').at(-1).detail);
+  assert.equal(refusal.discordId, event.id);
+  assert.equal(refusal.reason, 'handoff-intake-paused');
+  assert.equal(f.state.hasIntakeEvidence(event.id), false);
+  const [posted] = f.cli('town-hall-status', f.base).result.recipients;
+  assert.equal(posted.state, 'posted');
+  assert.equal(posted.messageId, event.id);
+
+  assert.ok(f.state.restoreOrdinaryHandoffIntake(binding.channelId, binding));
+  assert.equal(f.state.acceptDiscordMessage(event, { agentToken: TOKEN }).accepted, true);
+  const [accepted] = f.cli('town-hall-status', f.base).result.recipients;
+  assert.equal(accepted.state, 'accepted');
+  assert.equal(accepted.messageId, event.id);
+});
+
 test('a permanent intake refusal appears in progress without changing the saved withdrawal answer', async t => {
   const f = fixture(t);
   const discord = transport();
