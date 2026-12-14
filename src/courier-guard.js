@@ -76,6 +76,7 @@ function courierGuard(args, pathsFor, argumentError = null) {
     }
     event = readHookEvent(0);
     const { db } = pathsFor(args);
+    require('./state/store-open').refuseNonRegularStoreFiles(db);
     const stat = fs.statSync(db);
     if (!stat.isFile() || stat.size === 0) throw new Error('courier state database is missing');
     const { SurfaceState } = require('./state');

@@ -8,7 +8,7 @@ const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { SurfaceState } = require('../src/state');
 const { withinStoreReadDeadline } = require('../src/state/store-read-deadline');
-const { fifoSwapEnvironment, startFifoProbe } = require('./helpers/store-fifo-swap.cjs');
+const { fifoSwapEnvironment, recordPid, settleAll, startFifoProbe } = require('./helpers/store-fifo-swap.cjs');
 
 const ROOT = path.join(__dirname, '..');
 // The bound starts just before the open, so only the watchdog thread's start and the kill must fit in the hold.
@@ -112,6 +112,7 @@ function run(request, env) {
   const started = Date.now();
   const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', '-e', RUNNER, JSON.stringify({ root: ROOT, ...request })],
     { env, timeout: 30000, killSignal: 'SIGKILL', stdio: ['ignore', 'pipe', 'pipe'] });
+  recordPid(child.pid);
   let stdout = '';
   let stderr = '';
   child.stdout.on('data', chunk => { stdout += chunk; });
@@ -152,13 +153,13 @@ function storeFiles(dir) {
 // Runs compaction with and without --swap while swapAt(dbPath) names the open to swap, after every check on its path,
 // and expects the store and copy files a killed run leaves beside its lock.
 async function compactionGivesUp(t, swapAt, left) {
-  await Promise.all([false, true].map(async swap => {
+  await settleAll([false, true].map(async swap => {
     const { dir, dbPath } = store(t);
     const kept = path.join(dir, 'original-store-link');
     fs.linkSync(dbPath, kept);
     const before = fs.readFileSync(kept);
     const [target, at] = swapAt(dbPath);
-    const probe = startFifoProbe(at.prefix ? `${target}*` : target, HOLD_MS);
+    const probe = startFifoProbe(at.prefix ? `${target}*` : `${target}${at.suffix ?? ''}`, HOLD_MS);
     const result = await run({ command: 'compact-store', dbPath, swap, readTimeoutMs: BOUND_MS }, fifoSwapEnvironment(target, at));
     assert.equal(await probe, 'no-reader', `compact-store${swap ? ' --swap' : ''} was still waiting on the FIFO after its bound`);
     assertTimedOut(result, 'compact-store');
@@ -186,6 +187,25 @@ test('compact-store gives up on the store it copies swapped for a FIFO it cannot
 test('compact-store gives up on the copy it prunes swapped for a FIFO it cannot write and leaves the original store untouched',
   t => compactionGivesUp(t, dbPath => [`${dbPath}.compact-copy-`, { nth: 1, prefix: true, readWrite: true, mode: '400' }],
     ['surface.sqlite file', 'surface.sqlite.compact-copy-<time> fifo']));
+
+// The check runs before the open, and SQLite reads -journal and -wal at the first read, so a FIFO swapped in at the open
+// holds that read, which the deadline also covers.
+test('peer-result gives up on a journal or write-ahead log swapped for a FIFO after its check', async t => {
+  await settleAll([['-journal', '600'], ['-journal', '400'], ['-wal', '400']].map(async ([suffix, mode]) => {
+    const { dbPath } = store(t);
+    const probe = startFifoProbe(`${dbPath}${suffix}`, HOLD_MS);
+    const result = await run({ command: 'peer-result', readTimeoutMs: BOUND_MS,
+      args: { provider: 'codex', 'correlation-id': 'swapped-journal', db: dbPath } }, fifoSwapEnvironment(dbPath, { nth: 1, suffix, mode }));
+    assert.equal(await probe, 'no-reader', `peer-result was still waiting on a mode ${mode} FIFO at ${suffix} after its bound`);
+    assertTimedOut(result, 'peer-result');
+  }));
+});
+
+test('compact-store gives up on the journal of the store it copies swapped for a FIFO after its checks and leaves the original store untouched',
+  t => compactionGivesUp(t, dbPath => [dbPath, { nth: 1, readWrite: true, suffix: '-journal' }], ['surface.sqlite file', 'surface.sqlite-journal fifo']));
+
+test('compact-store gives up on the write-ahead log of the store it copies swapped for a FIFO it cannot write and leaves the original store untouched',
+  t => compactionGivesUp(t, dbPath => [dbPath, { nth: 1, readWrite: true, suffix: '-wal', mode: '400' }], ['surface.sqlite file', 'surface.sqlite-wal fifo']));
 
 test('compact-store --swap refuses a compacted copy swapped for a FIFO before its sync instead of waiting or renaming it', async t => {
   const { dir, dbPath } = store(t);
@@ -263,9 +283,9 @@ test('compact-store names the compacted copy and replaces nothing when the copy 
   const cases = {
     'missing at its mode change': [true, { call: 'chmodSync' }, 'set to mode 600'],
     'dangling at its mode change': [true, { call: 'chmodSync', dangling: true }, 'set to mode 600'],
-    // The copy's first stat is the store open check inside its verification.
-    'missing at its size read': [false, { call: 'statSync', nth: 2 }, 'read for its size'],
-    'missing at its size read with --swap': [true, { call: 'statSync', nth: 2 }, 'read for its size']
+    // The copy's first five stats are the check before it is made and the store open checks inside its verification.
+    'missing at its size read': [false, { call: 'statSync', nth: 6 }, 'read for its size'],
+    'missing at its size read with --swap': [true, { call: 'statSync', nth: 6 }, 'read for its size']
   };
   for (const [name, [swap, removeCopyBefore, step]] of Object.entries(cases)) {
     await t.test(name, async t => {
@@ -334,14 +354,15 @@ test('a store read with no positive whole deadline is refused before it reads', 
   }
 });
 
-// Every file in src that opens a store, by the spellings that open one: its opens, how many of them are bounded by
-// withinStoreReadDeadline (directly or through a SurfaceState readDeadline), and why the rest cannot or may still wait.
-const STORE_OPEN = /new DatabaseSync\(|new SurfaceState\(|\bopenState\(/g;
+// Every file in src that opens a store through its owner, by the calls that open one: its opens, how many of them carry
+// the store read deadline (a readDeadline, or inside withinStoreReadDeadline), and why the rest may still wait.
+const STORE_OPEN = /\bnew\s+SurfaceState\s*\(|(?<!function\s+)\bopenState\s*\(|(?<!function\s+)\bopenStore\s*\(/g;
 const BOUNDED = 'bounded';
-const READ_WRITE = 'read-write only: on a FIFO the user can write the open returns at once and SQLite then fails it '
-  + '(disk I/O error); on one the user cannot write SQLite falls back to a read-only open that waits (issue #701)';
+const READ_WRITE = 'read-write only: a store, journal or write-ahead log that is not a regular file is refused before the '
+  + 'open, but one swapped for a FIFO after that check can hold it: on a FIFO the user cannot write, SQLite falls back to a '
+  + 'read-only open that waits (issue #701)';
 const STORE_OPENS = {
-  'src/cli.js': [9, 0, 'read-write at its own calls; openState passes its caller\'s options to SurfaceState, which bounds a read-only open by readDeadline'],
+  'src/cli.js': [8, 0, 'read-write at its own calls; openState passes its caller\'s options to SurfaceState'],
   'src/cli/binding-commands.js': [3, 0, READ_WRITE],
   'src/cli/board-refresh-commands.js': [1, 0, READ_WRITE],
   'src/cli/claude-listeners.js': [2, 0, READ_WRITE],
@@ -351,16 +372,16 @@ const STORE_OPENS = {
   'src/cli/ordinary-handoff.js': [1, 0, READ_WRITE],
   'src/cli/peer-result.js': [1, 1, BOUNDED],
   'src/cli/provision-commands.js': [1, 0, READ_WRITE],
-  'src/cli/recovery-commands.js': [3, 0, READ_WRITE],
+  'src/cli/recovery-commands.js': [2, 0, READ_WRITE],
   'src/cli/runtime-lifecycle.js': [2, 0, READ_WRITE],
   'src/cli/ticket-thread-commands.js': [2, 0, READ_WRITE],
   'src/cli/watcher-commands.js': [3, 0, READ_WRITE],
   'src/courier-guard.js': [1, 0, READ_WRITE],
   'src/courier-input.js': [1, 1, BOUNDED],
-  'src/ordinary-bind/codex.js': [3, 0, READ_WRITE],
-  'src/ordinary-bind/index.js': [3, 0, READ_WRITE],
+  'src/ordinary-bind/codex.js': [2, 0, READ_WRITE],
+  'src/ordinary-bind/index.js': [2, 0, READ_WRITE],
   'src/peer/server.js': [1, 0, READ_WRITE],
-  'src/state.js': [2, 1, 'its read-only open is bounded when the caller passes readDeadline; its read-write open is every other command\'s, see READ_WRITE'],
+  'src/state.js': [1, 1, 'its one open passes its caller\'s readDeadline to openStore, which only peer-result and compact-store pass'],
   'src/state/store-compaction.js': [5, 5, BOUNDED]
 };
 
@@ -373,14 +394,14 @@ function throughClosingParenthesis(text, open) {
   return text.slice(open);
 }
 
-// A bound around a helper (state.js's open, courier-input's readStore) counts as the one open that helper makes.
+// A bound around a helper (courier-input's readStore) counts as the one open that helper makes.
 function boundedOpens(text) {
   let bounded = 0;
-  for (const call of text.matchAll(/withinStoreReadDeadline\(/g)) {
+  for (const call of text.matchAll(/withinStoreReadDeadline\s*\(/g)) {
     bounded += throughClosingParenthesis(text, call.index + call[0].length - 1).match(STORE_OPEN)?.length || 1;
   }
-  for (const call of text.matchAll(/new SurfaceState\(|\bopenState\(/g)) {
-    if (/readDeadline: \{/.test(throughClosingParenthesis(text, call.index + call[0].length - 1))) bounded++;
+  for (const call of text.matchAll(STORE_OPEN)) {
+    if (/\breadDeadline\b/.test(throughClosingParenthesis(text, call.index + call[0].length - 1))) bounded++;
   }
   return bounded;
 }
@@ -398,7 +419,7 @@ test('every store open in src is listed, and each read-only one is bounded by th
   for (const file of sources()) {
     const text = fs.readFileSync(file, 'utf8');
     const relative = path.relative(ROOT, file);
-    assert.doesNotMatch(text, /\b(?:DatabaseSync|SurfaceState|openState)(?:\s*:|\s+as\b)/,
+    assert.doesNotMatch(text, /\b(?:SurfaceState|openState|openStore)(?:\s*:|\s+as\b)/,
       `${relative} renames a store opener, which hides its opens from this list: list the open under its own name`);
     const count = text.match(STORE_OPEN)?.length ?? 0;
     if (!count) continue;
@@ -409,32 +430,51 @@ test('every store open in src is listed, and each read-only one is bounded by th
     if (why === BOUNDED) assert.equal(bounded, count, `${file} is listed as bounded, but only ${bounded} of its ${count} opens are`);
   }
   const expected = Object.fromEntries(Object.entries(STORE_OPENS).map(([file, [count, bounded]]) => [file, [count, bounded]]));
-  assert.deepEqual(found, expected, 'store opens changed: list the file with its opens and bounded opens, and bound a read-only open with withinStoreReadDeadline');
+  assert.deepEqual(found, expected, 'store opens changed: list the file with its opens and bounded opens, and bound a read-only open with a readDeadline');
 });
 
-// A limit on either call would also end a healthy copy of a large store.
-const COPY_STEP = /\bbackup\(|\bvacuum\s+into\b/gi;
-const SQLITE_NAMES = /\{([^}]*)\}\s*=\s*require\(\s*['"]node:sqlite['"]\s*\)|import\s*\{([^}]*)\}\s*from\s*['"]node:sqlite['"]/g;
-const NO_LIMIT = 'opens its target and copies in one step, so it has no limit: issue #701';
-const COPY_STEPS = {
-  'src/state/store-compaction.js backup(': NO_LIMIT,
-  'src/state/store-compaction.js VACUUM INTO': NO_LIMIT
+// The one owner of every SQLite open and copy step, which refuses a store, journal or write-ahead log that is not a
+// regular file before SQLite sees it, and makes each copy target as the command's own new file first.
+const OWNER = 'src/state/store-open.js';
+// Each way into SQLite. Outside the owner any of them would open a store or a copy around that check.
+const SQLITE_ENTRY = /\bDatabaseSync\b|['"`]node:sqlite['"`]|\bvacuum\s+into\b|\battach\s+(?:database\s+)?['"`?:@$]/gi;
+// A copy step by any spelling: called with or without a space before the parenthesis, or read as a member into a variable.
+const COPY_STEP = /(?<![\w$.])backup\s*\(|\.\s*backup\b(?!\s*=(?!=))|\[\s*['"`]backup['"`]\s*\]/g;
+// The copy steps have no limit, because each opens its target and copies in one step and a limit would also end a
+// healthy copy of a large store.
+const OWNER_ENTRIES = {
+  DatabaseSync: [3, 'imported once, and opened twice in openStore after refuseNonRegularStoreFiles'],
+  backup: [2, 'imported once, and called once in copyStore, whose target createCopyTarget made'],
+  'VACUUM INTO': [1, 'in vacuumStoreInto, whose target createCopyTarget made'],
+  ATTACH: [0, 'never']
 };
 
-test('every copy step in src that opens its own target is listed with why it has no limit', () => {
-  const found = {};
+const aroundOwner = text => [...text.matchAll(SQLITE_ENTRY), ...text.matchAll(COPY_STEP)].map(([entry]) => entry);
+const ownerEntries = text => ({
+  DatabaseSync: text.match(/\bDatabaseSync\b/g)?.length ?? 0,
+  backup: text.match(/\bbackup\b/g)?.length ?? 0,
+  'VACUUM INTO': text.match(/\bvacuum\s+into\b/gi)?.length ?? 0,
+  ATTACH: text.match(/\battach\s+(?:database\s+)?['"`?:@$]/gi)?.length ?? 0
+});
+
+test('every SQLite open and copy step in src is in the store open owner, and each one there is listed', () => {
   for (const file of sources()) {
-    const text = fs.readFileSync(file, 'utf8');
     const relative = path.relative(ROOT, file);
-    for (const [, required, imported] of text.matchAll(SQLITE_NAMES)) {
-      assert.doesNotMatch(required ?? imported, /\bbackup(?:\s*:|\s+as\b)/,
-        `${relative} renames backup, which hides its copy steps from this list: call it as backup(`);
-    }
-    for (const [step] of text.matchAll(COPY_STEP)) {
-      const site = `${relative} ${/^backup/i.test(step) ? 'backup(' : 'VACUUM INTO'}`;
-      found[site] = (found[site] ?? 0) + 1;
-    }
+    if (relative === OWNER) continue;
+    assert.deepEqual(aroundOwner(fs.readFileSync(file, 'utf8')), [],
+      `${relative} reaches SQLite around ${OWNER}: open a store with openStore, and copy one with copyStore or vacuumStoreInto`);
   }
-  assert.deepEqual(found, Object.fromEntries(Object.keys(COPY_STEPS).map(site => [site, 1])),
-    'copy steps changed: list each backup( call and VACUUM INTO statement in COPY_STEPS with why it has no limit');
+  assert.deepEqual(ownerEntries(fs.readFileSync(path.join(ROOT, OWNER), 'utf8')),
+    Object.fromEntries(Object.entries(OWNER_ENTRIES).map(([entry, [count]]) => [entry, count])),
+    `SQLite opens or copy steps in ${OWNER} changed: list each in OWNER_ENTRIES with why the check covers it`);
+});
+
+test('the SQLite inventory catches an open or copy step read into a variable or written with a space before the parenthesis', () => {
+  const owner = fs.readFileSync(path.join(ROOT, OWNER), 'utf8');
+  const spellings = ['const copyStore = sqlite.backup;', 'await backup (db, target);', "const copy = sqlite['backup'];",
+    'const Database = DatabaseSync;', 'new DatabaseSync (file);', "db.exec('vacuum  into ?');", "db.exec(\"ATTACH DATABASE 'x' AS y\");"];
+  for (const spelling of spellings) {
+    assert.notDeepEqual(ownerEntries(`${owner}\n${spelling}\n`), ownerEntries(owner), `the owner's list missed ${spelling}`);
+    assert.notDeepEqual(aroundOwner(`${spelling}\n`), [], `the check outside the owner missed ${spelling}`);
+  }
 });

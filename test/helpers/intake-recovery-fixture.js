@@ -7,10 +7,10 @@ const { SurfaceState } = require('../../src/state');
 const { DiscordGateway } = require('../../src/discord');
 const { recordNativeAcknowledgment } = require('../../src/acknowledgment');
 
-function fixture(t, { adoptThread = true } = {}) {
+function fixture(t, { adoptThread = true, refusalTick } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'intake-recovery-'));
   const db = path.join(dir, 'surface.sqlite');
-  let state = new SurfaceState(db);
+  let state = new SurfaceState(db, { refusalTick });
   state.setConfig({ operatorId: 'operator', guildId: 'guild', secretFile: path.join(dir, 'unused') });
   state.bind({ channelId: '1000', guildId: 'guild', provider: 'codex',
     nativeId: '11111111-1111-1111-1111-111111111111', workspace: dir }, { intakeCutoff: '100' });
@@ -72,7 +72,7 @@ function fixture(t, { adoptThread = true } = {}) {
     get state() { return state; }, get gateway() { return gateway; }, calls, history, channels, dispatched, replies, secret,
     enableDelivery() { deliveryAllowed = true; },
     fail(value) { fault = value; },
-    async reopen() { await gateway.stop(); state.close(); state = new SurfaceState(db); gateway = new DiscordGateway({ ...options, state }); },
+    async reopen() { await gateway.stop(); state.close(); state = new SurfaceState(db, { refusalTick }); gateway = new DiscordGateway({ ...options, state }); },
     recover(signal = new AbortController().signal) { return gateway.recoverInbound(signal, 'restart'); },
     boundary(id) { return id === '1000' ? state.getIntakeWatermark(id) : state.getThreadEnrollment(id); },
     cursor(id) { return id === '1000' ? state.getIntakeWatermark(id).recovered_through_id : state.getThreadEnrollment(id).recoveredThroughId; },

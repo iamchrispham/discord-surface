@@ -100,6 +100,10 @@ recovers the history of each new enrollment within the existing limits. A single
 added one listing, one parent read, two thread lookups, and one history read in the comparison
 fixture.
 
+An enrolled thread with a saved access refusal keeps its retry schedule and shares the return
+budget after a reconnect. The listing leaves that record and its kept copies alone, so a
+successful return delivers the copies once in Discord message order.
+
 Each server has at most one reconnect listing in flight. New sessions that arrive during a
 scan coalesce into one repeat after it. A binding scan can share a listing still in flight.
 After a listing finishes or fails, a later scan makes a fresh request. Failed reconnect listings
@@ -113,13 +117,60 @@ to the store. The next startup recovers from saved state and Discord history.
 
 After discovery enrolls a thread, HTTP 500, 503, or 429, a timeout, a connection reset, or an
 expired read deadline leaves its first lookup or history read pending. The thread retries on
-its own backoff, which starts at one second and doubles up to one minute. HTTP 403, Discord
-codes 50001 and 50013, or a failed thread qualification leave the thread unavailable. The
-`status` command reports the reason. Messages that arrive while the thread is unavailable are
-held in Discord history. After access returns, the operator runs
-`recover --intake-channel-id <thread-id>` to read from the existing cursor. Automatic recovery
-after access returns is tracked in [#693](https://github.com/iamchrispham/discord-surface/issues/693).
-Discord's Unknown Channel response retires the thread.
+its own backoff, which starts at one second and doubles up to one minute. HTTP 403 with
+Discord code 50001 or 50013, a failed permission check or a lock leaves an enrolled thread
+unavailable and schedules an automatic retry. Messages remain in Discord history. The Gateway
+reads them in order from the existing cursor after access returns. It also saves a qualifying
+live message while the thread is refused and includes it once in that order, even if Discord
+omits it from history. The kept copy uses the text the Gateway first saw. An edit during the
+refusal does not replace that text, and a deletion does not withdraw the copy. The number of
+kept messages has no limit.
+
+A return clears the copies it processes, including messages that no longer qualify. An
+interrupted return or a history gap keeps the remaining copies for recovery. Discord reporting
+the thread deleted, an unbind, or a binding change discards the copies. A mismatched parent,
+server or channel type also discards them and logs how many were removed. If the thread
+qualifies again later, a manual recovery reads the messages still in Discord history from the
+same cursor. An unreadable refusal record is discarded along with copies that no active
+recovery owns. An archived thread can still be read.
+
+A failed return preserves the refusal schedule and any copies that still need to be delivered.
+The Gateway logs an unreadable kept copy by thread and storage key, skips it, and clears it
+with the copies processed in that return.
+
+The first try is after one minute. Later waits are two, four, eight, 16 and 32 minutes, then
+60 minutes indefinitely. The thread that has been due longest goes first. If due times tie,
+a thread that has never been tried goes first. A qualifying live message can bring its thread's
+next try forward while preserving the place of threads that have been due longer. At ten turns
+per minute, a due thread among N refused threads gets a turn within N divided by ten minutes,
+rounded up. Time spent offline, waiting for a Discord response, or honoring a 429 can extend the wait.
+
+One thread gets at most one try at a time across Gateways sharing a store, including during the
+history read. The Gateway reserves capacity before sending and resumes the schedule on startup.
+It counts every HTTP refusal and every 429 toward the limit of ten in any rolling minute. A
+successful try releases its reservation. A 429 preserves the refusal reason and try count.
+The saved retry time survives restart. A global 429 pauses all automatic thread returns.
+If Discord supplies no retry time, the Gateway waits one minute. An attempt interrupted before
+its outcome is known keeps its reservation until the request deadline and rolling window have passed.
+
+| Threads continuously refused at lookup | Requests and refusals in 10 minutes | Requests and refusals in 24 hours |
+| ---: | ---: | ---: |
+| 1 | 3 | 28 |
+| 50 | 100 | 1,400 |
+| 500 | 100 | 12,500 |
+
+These simulated counts start at the first refusal and count only the scheduled thread requests
+that follow it. In the same simulation, starting the Gateway 20 times during the first ten
+minutes produced the same retry counts. The rolling ceiling is 100 in ten minutes and 14,400
+in 24 hours. Other Gateway traffic uses its own paths.
+
+A try refused at the thread lookup makes one request. A fresh lock answer ends the try after
+that lookup, and a live message already known to be in a locked thread starts no request. With
+access to the thread, the Gateway checks the parent, server roles and bot membership before
+reading history. A successful one-page return makes five requests. A longer return can use all
+ten history pages in the usual recovery bound. Delivery after the return uses the permissions
+just checked. If the read cannot establish complete coverage,
+the thread shows a gap and follows the existing gap recovery procedure.
 
 A thread that predates the discovery marker needs a held-message record or an eligible live message
 to enroll. If the Gateway misses the event on a connection that never drops, or the event is
@@ -167,11 +218,13 @@ The first history read establishes the adoption boundary. Existing backlog is ex
 messages already accepted during recovery retain custody. Restart recovery backfills newer
 messages from that thread's own cursor. An unlocked archived thread can be read without
 unarchiving it. A normal authorized reply can reactivate it through Discord's send operation.
-Locked or inaccessible threads remain unavailable, with no reply fallback to the parent
-channel. Their failure does not demote a healthy parent binding. After fixing access, explicitly
-retry recovery with `recover --state-dir <directory> --intake-channel-id <thread-id>`. This
-retains the existing cursor and custody, marks the thread pending and requests a Gateway wake.
-It does not declare delivery successful or reset the adoption boundary.
+Locked or inaccessible threads stay unavailable until recovery can read them. The parent
+binding can keep serving its own messages. `status` lists each automatically retried thread's
+reason, first refusal time, attempts, next scheduled try and `recover --intake-channel-id`
+command. To force recovery now, run `recover --state-dir <directory> --intake-channel-id
+<thread-id>`. Threads already unavailable before this change, and threads unavailable for
+other reasons, still need the command once. The command keeps the existing cursor and custody,
+marks the thread pending and requests a Gateway wake. Discord receives no status notice.
 
 Enroll an existing public thread explicitly. Private threads, forum posts, direct posts, and
 slash interactions are outside this path. Ordinary text instructions in enrolled threads use the
@@ -455,7 +508,9 @@ of its attempt. The command reads the store in a child process. When that read h
 after 15 seconds, the command kills the child, prints
 `discord-surface: courier database read timed out after 15000 ms` and exits 1, so a store path
 swapped for a FIFO after its check cannot hold the command forever. If the command itself is killed
-before then, the child ends itself 5 seconds after the 15 second bound.
+before then, the child ends itself 5 seconds after the 15 second bound. A store, journal or
+write-ahead log that is not a regular file is refused before the child starts, as described under
+[A store file that is not a regular file](#a-store-file-that-is-not-a-regular-file).
 
 `status` includes a `gateway` process object. Its `state` is `running` only when the runtime PID
 file and the matching `ps` command identify this adapter and state directory. `stopped` means no
@@ -508,23 +563,30 @@ and long errors are shortened. The click does not block rebind or unbind.
 
 `compact-store`, run as the README describes, opens the store to copy it, opens that copy
 read-write to remove the repeated receipts, opens the store and its compacted copy read-only to
-check the result, and opens the compacted copy once more as this release would. Each of those five
-opens has a 15 second limit. When one has not returned by then, as happens when its path is
+check the result, and opens the compacted copy once more as this release would. A store, journal
+or write-ahead log that is not a regular file is refused before the lock is taken, as described
+under [A store file that is not a regular file](#a-store-file-that-is-not-a-regular-file). Each of
+the five opens has a 15 second limit, which also covers its first read, where SQLite reads
+`-journal` and `-wal`. When one has not returned by then, as happens when one of those files is
 swapped for a FIFO after the command checks it, the command prints
 `discord-surface: compact-store database read timed out after 15000 ms` and ends itself with
-SIGKILL, so a shell reports exit status 137. A read-write open waits like this only on a FIFO the
-user cannot write, because SQLite then retries it read-only. On one the user can write it fails at
-once with `disk I/O error`. A run ended this way has not changed the store. It leaves
-`surface.sqlite.maintenance`, and any copy it had started: `surface.sqlite.compact-copy-<time>` or
-`surface.sqlite.compact-<time>`. As after any killed run, the next run refuses until the lock is
-removed. It does not use a left-over copy again, and the copy can be deleted. The work after the
-opens has no limit, because its time grows with the store. That includes the two copy steps, the
-SQLite backup that writes `surface.sqlite.compact-copy-<time>` and the `VACUUM INTO` that writes
-`surface.sqlite.compact-<time>`, since each opens its file and copies into it in one step. If that
-file is swapped for a FIFO the user cannot write, the step waits without end and prints nothing.
-The store is unchanged. Ctrl-C stops the command and leaves the lock and the FIFO, plus
-`compact-copy-<time>`, complete but with its repeated receipts already removed, when the wait was
-in `VACUUM INTO`, and they are cleared the same way. With
+SIGKILL, so a shell reports exit status 137. A run ended this way has not changed the store. It
+leaves `surface.sqlite.maintenance`, and any copy it had started:
+`surface.sqlite.compact-copy-<time>` or `surface.sqlite.compact-<time>`. As after any killed run,
+the next run refuses until the lock is removed. It does not use a left-over copy again, and the
+copy can be deleted. The work after the opens has no limit, because its time grows with the
+store. That includes the two copy steps, the SQLite backup that writes
+`surface.sqlite.compact-copy-<time>` and the `VACUUM INTO` that writes
+`surface.sqlite.compact-<time>`, since each opens its file and copies into it in one step. So the
+command first makes each of those files as its own new empty file. When anything is already at
+that name, a FIFO included, the run fails at once with
+`discord-surface: <file> could not be created (<reason>); nothing was replaced`, where the reason
+is the line above for a file that is not a regular file and `EEXIST` otherwise. It leaves what it
+found at the name, removes its lock and changes nothing else. A file swapped for a FIFO after the
+command made it still makes that step wait without end, printing nothing, and the store is
+unchanged. Ctrl-C stops the command and leaves the lock and the FIFO, plus `compact-copy-<time>`,
+complete but with its repeated receipts already removed, when the wait was in `VACUUM INTO`, and
+they are cleared the same way. With
 `--swap`, a compacted copy that is not a regular file when it is synced, a directory included, is
 refused with `is not a regular file; nothing was replaced`, and one that cannot be opened for that
 sync fails with `could not be opened for its sync (<code>); nothing was replaced`. A copy gone
@@ -560,6 +622,47 @@ under Delivery and recovery. A `dispatch_failed` message is never tried again, n
 restart or a reconnect, and the refusal ends a timed retry already queued for it. The provider observes only
 the matching session JSONL file and does not select a task by name, newest activity, directory,
 or process ID. The runtime never adds approval bypass flags.
+
+### A store file that is not a regular file
+
+Every command that opens the store first checks the store path and the `-journal` and `-wal`
+files beside it, because SQLite reads each of them when it exists and a read of a FIFO waits for
+a writer that may never come. When one of them exists and is not a regular file, the command
+prints a line such as
+
+```text
+discord-surface: the store could not be opened: /path/to/surface.sqlite-journal is a FIFO, not a regular file
+```
+
+and exits 1 at once. The line names the file and says what it is: `a FIFO`, `a directory`,
+`a socket`, `a device` or `something else`. The check uses the file SQLite opens, so it follows
+every symbolic link on the way in order, in a folder of the store path or in a link's target, and
+a `..` after a link goes up from the folder that link leads to. It checks the `-journal` and
+`-wal` beside that file, and the line names that file. A `-journal` or `-wal` that is itself a
+link to a FIFO is refused like a FIFO. The refused command creates, changes and removes nothing,
+so it leaves no lock, PID file or copy. `courier-guard` writes the same reason to stderr
+without the `discord-surface: ` prefix and exits 2, as for its other startup failures. Remove or
+rename the file the line names, then run the command again. A store that does not exist yet is
+not refused here: a command that creates the store still creates it, and the others report it
+missing as before. A link that leads nowhere counts as a store that does not exist yet.
+`recover --resolution hold_released`, which opens only a store that already exists, is checked the
+same way: it refuses such a file with the line above, and reports a missing store as
+`state database is missing` without creating the store or its folder.
+
+The Gateway does the same at every start. `start` and `run` print that line and exit 1 before
+they take the singleton lock or open a connection to Discord. The Gateway does not retry, because
+the file stays wrong until someone removes it. A supervisor set to restart it on failure starts it
+again at its own interval, and each start adds one refusal line to the log.
+
+The check runs just before the open, so a file swapped for a FIFO between the two, or a link
+changed to lead somewhere else, is not caught. `peer-result`, `courier-input` and `compact-store`
+give their opens, and the first read where SQLite reads `-journal` and `-wal`, a 15 second limit.
+`peer-result` and `compact-store` then print
+`discord-surface: <command> database read timed out after 15000 ms` and end themselves with
+SIGKILL, so a shell reports exit status 137. `courier-input` prints
+`discord-surface: courier database read timed out after 15000 ms` and exits 1. Every other
+command opens the store read-write with no limit, the Gateway included, and can then wait until
+it is stopped. Ctrl-C or a signal to its process stops it, and the store is unchanged.
 
 ### Claude Channels configuration
 
@@ -1173,6 +1276,8 @@ with one of these values:
 
 A refused release makes no writes of its own. SQLite rolls back a journal left by an interrupted
 write when it opens the store, as it does for every command that opens the store for writing.
+A store, journal or write-ahead log that is not a regular file is refused before that open, as
+described under [A store file that is not a regular file](#a-store-file-that-is-not-a-regular-file).
 
 The command saves the resolution before requesting a wake. The running Gateway must advertise
 `message-settlement-wake-v1` for the two settlement resolutions or `message-hold-release-wake-v1`
@@ -2232,9 +2337,12 @@ and older schemas are refused without creation or migration. Result text remains
 data. A successful inspection does not prove native pickup, active-turn steering or MCP
 adoption.
 
-Opening the store has a 15 second limit. When the open has not returned by then, as happens when
-the store path is swapped for a FIFO after the command checks it, the command prints
+A store, journal or write-ahead log that is not a regular file is refused at once, as described
+under [A store file that is not a regular file](#a-store-file-that-is-not-a-regular-file).
+Opening the store and its first read, where SQLite reads `-journal` and `-wal`, have a 15 second
+limit together. When they have not returned by then, as happens when one of those files is
+swapped for a FIFO after the command checks it, the command prints
 `discord-surface: peer-result database read timed out after 15000 ms`, prints nothing on stdout
-and ends itself with SIGKILL, so a shell reports exit status 137. The limit covers only the open.
-The schema check that follows reads the whole store and has no limit, so a large store is not cut
-short.
+and ends itself with SIGKILL, so a shell reports exit status 137. The limit covers only the open
+and that first read. The schema check that follows reads the whole store and has no limit, so a
+large store is not cut short.

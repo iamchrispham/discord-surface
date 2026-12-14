@@ -17,10 +17,8 @@ const { WATCHER_NOTICE_PREFIX, validateWatcherNotice } = require('./watcher-noti
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
-const { pathToFileURL } = require('node:url');
-const { DatabaseSync } = require('node:sqlite');
 const { assertNoStoreMaintenance } = require('./state/maintenance-lock');
-const { withinStoreReadDeadline } = require('./state/store-read-deadline');
+const { openStore, refuseNonRegularStoreFiles } = require('./state/store-open');
 const { normalizeAttachments } = require('./attachments');
 const { deserializeReplyContext } = require('./reply-context');
 const { ORDINARY_RECEIPT_KINDS } = require('./ordinary/constants');
@@ -58,6 +56,8 @@ const {
   THREAD_RECEIPT_KINDS
 } = require('./state/thread-enrollment');
 const { threadBindingTransition } = require('./state/thread-enrollment/binding-transition');
+const { currentThreadRefusal, isReturningRefusal, refusalTick } = require('../dist/state/thread-enrollment/refusals');
+const { finishRefusedMessages, hasStagedRefusedMessages } = require('./state/thread-enrollment/refused-messages');
 const {
   createIntakeHandlers,
   intakeBoundaryMatches,
@@ -551,19 +551,19 @@ const provisionIntentHandlers = createProvisionIntentHandlers({ assertProvider, 
 class SurfaceState {
   constructor(dbPath, options = {}) {
     if (!path.isAbsolute(dbPath)) throw new TypeError('dbPath must be absolute');
+    // Before the missing-store check, which would report a FIFO at the store path as a missing store.
+    refuseNonRegularStoreFiles(dbPath);
     const existed = fs.existsSync(dbPath) && fs.statSync(dbPath).size > 0;
     const readOnly = options.readOnly === true;
+    this.refusalTick = options.refusalTick || refusalTick;
     const existingOnly = options.existingOnly === true;
     const requireCurrentSchema = existingOnly || options.requireCurrentSchema;
     const initializeFile = !readOnly && !existingOnly;
     if ((requireCurrentSchema || readOnly) && !existed) throw new StateCorruptError('state database is missing');
     if (initializeFile) ensurePrivateDir(path.dirname(dbPath));
-    const filename = existingOnly && !readOnly ? `${pathToFileURL(dbPath).href}?mode=rw` : dbPath;
     try {
-      const open = () => new DatabaseSync(filename, { readOnly });
-      // Only the open: the schema check after it reads the whole store, and its time grows with the store.
-      this.db = readOnly && options.readDeadline
-        ? withinStoreReadDeadline(options.readDeadline.command, open, options.readDeadline.timeoutMs) : open();
+      // A deadline covers only the open and its first read: the schema check after it reads the whole store, and its time grows with the store.
+      this.db = openStore(dbPath, { readOnly, existingOnly, readDeadline: options.readDeadline });
       // Checked after the open so compaction's open-file scan sees any opener that passed this check.
       assertNoStoreMaintenance(dbPath);
       this.db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
@@ -806,10 +806,10 @@ class SurfaceState {
     return threadEnrollmentHandlers.setThreadBaseline(this, threadId, latestId, expectedBinding, expectedEnrollment);
   }
 
-  markThreadBoundary(threadId, state, detail = null, gapFrom = null, gapTo = null, expectedBinding = null, coverageId = undefined, lastSeenBaselineId = undefined, expectedEnrollment = undefined) {
+  markThreadBoundary(threadId, state, detail = null, gapFrom = null, gapTo = null, expectedBinding = null, coverageId = undefined, lastSeenBaselineId = undefined, expectedEnrollment = undefined, refusalReason = null, refusalAttemptId = undefined, inTransaction = false, confirmedMismatch = false) {
     const previous = this.getThreadEnrollment(threadId);
-    const updated = threadEnrollmentHandlers.markThreadBoundary(this, threadId, state, detail, gapFrom, gapTo, expectedBinding, coverageId, lastSeenBaselineId, expectedEnrollment);
-    this._notifyThreadBoundaryTransition(previous, updated);
+    const updated = threadEnrollmentHandlers.markThreadBoundary(this, threadId, state, detail, gapFrom, gapTo, expectedBinding, coverageId, lastSeenBaselineId, expectedEnrollment, refusalReason, refusalAttemptId, inTransaction, confirmedMismatch);
+    if (!inTransaction) this._notifyThreadBoundaryTransition(previous, updated);
     return updated;
   }
 
@@ -1071,6 +1071,32 @@ class SurfaceState {
       return threadEnrollmentHandlers.reconcileThread(this, channelId, expectedBinding);
     }
     return intakeHandlers.reconcileIntake(this, channelId, expectedBinding, expectedBoundary);
+  }
+
+  reconcileRefusedThread(threadId, binding, attemptId) {
+    return threadEnrollmentHandlers.reconcileThread(this, threadId, binding, attemptId);
+  }
+
+  holdsRefusedThread(enrollment, binding) {
+    if (!binding?.active) return false;
+    if (enrollment.state === THREAD_STATES.UNAVAILABLE) return Boolean(currentThreadRefusal(this, enrollment, binding));
+    return enrollment.state === THREAD_STATES.PENDING && isReturningRefusal(this, enrollment.threadId);
+  }
+
+  hasStagedRefusedMessages(threadId, generation) {
+    return hasStagedRefusedMessages(this, threadId, generation);
+  }
+
+  finishRefusedMessages(threadId, binding, agentToken, through, finish) {
+    let transition;
+    const ready = finishRefusedMessages(this, threadId, binding, agentToken, through, coverage => {
+      const previous = this.getThreadEnrollment(threadId);
+      const result = finish(coverage);
+      transition = [previous, this.getThreadEnrollment(threadId)];
+      return result;
+    });
+    if (transition) this._notifyThreadBoundaryTransition(...transition);
+    return ready;
   }
 
   acceptDiscordMessage(event, options = {}) {

@@ -8,7 +8,7 @@ const { nativeOwnerKey, ownerHoldCovers, ownerHoldKey, ownerHoldScope, ownerRout
 
 function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STATES, CODEX_VALIDATION_KINDS, recoveryKind, waitForRecoveryOperation, startReconciliationLookup, recoveryFetch, attachReconciliationWaiter, storeReconciliationSnapshot, hasReconciliationLookup, assertPublicThread, storedChannelMatches, conductorMarkerMatchesTopic, DISPATCH_OUTCOMES }) {
   return {
-    async reconcilePending(before, signal, readyOnly = false, channelIds = null, messageIds = null, onClaudeHandover) {
+    async reconcilePending(before, signal, readyOnly = false, channelIds = null, messageIds = null, onClaudeHandover, qualifiedThread = null) {
       const deadline = Date.now() + this.recoveryTimeoutMs;
       const passLifecycle = this.lifecycleEpoch;
       const passConnectionEpoch = this.connectionEpoch;
@@ -192,6 +192,9 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
         try {
           channel = await waitForRecoveryOperation(
             () => {
+              if (qualifiedThread?.channel?.id === lookupDestinationId && this.isCurrentBinding(qualifiedThread.binding)) {
+                return qualifiedThread.channel;
+              }
               const lookupPromise = startReconciliationLookup(
                 this.client,
                 lookupDestinationId,
