@@ -19,6 +19,7 @@ function createTownHallHoldRecovery(gateway) {
   let timer = null;
   let running = false;
   let startupEpoch = null;
+  let startupAttempts = null;
   let nextDiscoveryAt = 0;
   const online = () => gateway.started && gateway.transportReady && !gateway.stopping && Boolean(gateway.discordToken);
 
@@ -43,11 +44,15 @@ function createTownHallHoldRecovery(gateway) {
   async function drain() {
     const { lifecycleEpoch, connectionEpoch } = gateway;
     const current = () => online() && gateway.lifecycleEpoch === lifecycleEpoch && gateway.connectionEpoch === connectionEpoch;
-    const startup = startupEpoch !== lifecycleEpoch;
+    if (startupEpoch !== lifecycleEpoch) {
+      startupEpoch = lifecycleEpoch;
+      startupAttempts = new Set();
+    }
+    const owesStartupTry = ({ key, record }) => startupAttempts !== null && !record.startupTried && !startupAttempts.has(key);
     const startedAt = Date.now();
     nextDiscoveryAt = startedAt + REFUSAL_MINUTE_MS;
     const candidates = listTownHallHolds(state, key => gateway.logger(`Skipped unreadable town hall hold at key ${JSON.stringify(key)}`))
-      .filter(({ record }) => record.nextTryAt <= startedAt || (startup && !record.startupTried))
+      .filter(saved => !startupAttempts?.has(saved.key) && (saved.record.nextTryAt <= startedAt || owesStartupTry(saved)))
       .sort(oldestDue).slice(0, TOWN_HALL_RETRY_BATCH);
     const accepted = [];
     let retryWriteFailed = false;
@@ -55,6 +60,7 @@ function createTownHallHoldRecovery(gateway) {
       const machineId = await readRetryMachineId(state);
       if (!current()) return 0;
       for (const saved of candidates) {
+        startupAttempts?.add(saved.key);
         try {
           const result = gateway.consumer.retryTownHallChild(saved, machineId);
           if (result.accepted) accepted.push(result.message);
@@ -68,17 +74,24 @@ function createTownHallHoldRecovery(gateway) {
         }
       }
     }
-    startupEpoch = lifecycleEpoch;
     if (accepted.length) {
       const messageIds = accepted.map(message => message.id);
       const channelIds = [...new Set(accepted.map(message => message.deliveryChannelId))];
-      gateway.recoveryHandoff.attempt(`town hall accepted ${messageIds.join(' ')}`, () => online()
+      const key = `town hall accepted ${messageIds.join(' ')}`;
+      const reconcile = () => online()
         ? gateway.reconcilePending(undefined, { allowPaused: true, readyOnly: true, channelIds, messageIds })
-        : HANDOFF_NOT_RUN);
+        : HANDOFF_NOT_RUN;
+      Promise.resolve(gateway.recoveryHandoff.attempt(key, reconcile)).catch(error => {
+        try { gateway.logger(`Town hall reconciliation failed for ${messageIds.join(' ')}: ${caughtError(error).message}`); } catch {}
+        gateway.recoveryHandoff.retry(key, reconcile);
+      });
     }
-    if (retryWriteFailed) return REFUSAL_MINUTE_MS;
+    if (retryWriteFailed && startupAttempts === null) return REFUSAL_MINUTE_MS;
     const now = Date.now();
     const remaining = listTownHallHolds(state);
+    if (remaining.some(owesStartupTry)) return 0;
+    startupAttempts = null;
+    if (retryWriteFailed) return REFUSAL_MINUTE_MS;
     if (remaining.length === 0) return null;
     const dueAt = Math.min(now + REFUSAL_MINUTE_MS, ...remaining.map(({ record }) => record.nextTryAt));
     return Math.max(0, dueAt - now);
@@ -98,7 +111,10 @@ function createTownHallHoldRecovery(gateway) {
     if (!online() || running || timer !== null || Date.now() < nextDiscoveryAt) return;
     nextDiscoveryAt = Date.now() + REFUSAL_MINUTE_MS;
     if (hasTownHallHolds(state)) arm();
-    else startupEpoch = gateway.lifecycleEpoch;
+    else {
+      startupEpoch = gateway.lifecycleEpoch;
+      startupAttempts = null;
+    }
   }
 
   return { transportChanged, discover };

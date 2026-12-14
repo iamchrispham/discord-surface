@@ -4,10 +4,12 @@ const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const test = require('node:test');
+const { setImmediate: nextTurn } = require('node:timers/promises');
 const { ChannelType } = require('discord.js');
 const { SurfaceState, READINESS } = require('../src/state');
 const { DiscordGateway } = require('../src/discord');
 const { recordNativeAcknowledgment } = require('../src/acknowledgment');
+const { HANDOFF_INITIAL_DELAY_MS, HANDOFF_NOT_RUN } = require('../src/discord/recovery-handoff');
 const { enrollChild } = require('./agent-message-fixtures');
 const { TOKEN, GUILD, SOURCE, TARGET, TARGET_THREAD, openStore, bindSource, bindTarget, broadcastInput, childFor,
   childEvent, publishRoom } = require('./helpers/town-hall-receiving');
@@ -164,6 +166,150 @@ function keep(store, source, target, id) {
   assert.equal(store.state.acceptDiscordMessage(event, { agentToken: TOKEN }).accepted, false);
   return { broadcast, event };
 }
+
+for (const mode of ['rejected', 'thrown', 'offline']) {
+  test(`an accepted town hall batch handles reconciliation in the ${mode} case`, { timeout: 10000 }, async t => {
+    enableClock(t);
+    const store = openStore(t, `${mode}-reconciliation`);
+    const source = bindSource(store);
+    const target = bindTarget(store);
+    const f = receiver(t, store);
+    await start(t, f);
+    const messageIds = ['1001', '1002'];
+    for (const id of messageIds) {
+      const { broadcast } = keep(store, source, target, id);
+      publishRoom(store.state, broadcast.journalKey, '5000');
+    }
+
+    const key = `town hall accepted ${messageIds.join(' ')}`;
+    const failure = new Error('fixture reconciliation rejection');
+    const { gateway } = f;
+    const handoff = gateway.recoveryHandoff;
+    const attempt = t.mock.method(handoff, 'attempt');
+    const retry = t.mock.method(handoff, 'retry');
+    const unhandled = [];
+    const onUnhandled = error => {
+      unhandled.push(error.message);
+      t.diagnostic(JSON.stringify({ unhandled, queued: handoff.keys() }));
+    };
+    process.prependListener('unhandledRejection', onUnhandled);
+    t.after(() => process.off('unhandledRejection', onUnhandled));
+    const reconcilePending = gateway.reconcilePending;
+    let wasCalled = false;
+    const reconcile = t.mock.method(gateway, 'reconcilePending', function (...args) {
+      if (wasCalled) return reconcilePending.apply(this, args);
+      wasCalled = true;
+      if (mode === 'thrown') throw failure;
+      return Promise.reject(failure);
+    });
+
+    await settle(t, gateway, MINUTE);
+    await nextTurn();
+    assert.deepEqual(holds(store.state), []);
+    assert.ok(messageIds.every(id => store.state.getMessage(id)));
+    assert.deepEqual({ unhandled, queued: handoff.keys() }, { unhandled: [], queued: [key] });
+    assert.ok(handoff.isPending(key));
+    assert.equal(attempt.mock.callCount(), 1);
+    const [attemptKey, task] = attempt.mock.calls[0].arguments;
+    assert.equal(attemptKey, key);
+    assert.deepEqual(retry.mock.calls.map(call => call.arguments), mode === 'thrown' ? [] : [[key, task]]);
+    assert.equal(reconcile.mock.callCount(), 1);
+    assert.equal(f.logs.filter(line => line.includes(failure.message) &&
+      (mode === 'thrown' || line.includes(messageIds.join(' ')))).length, 1);
+    if (mode === 'offline') {
+      gateway.setTransportReady(false);
+      assert.equal(task(), HANDOFF_NOT_RUN);
+    }
+
+    await settle(t, gateway, HANDOFF_INITIAL_DELAY_MS);
+    await handoff.idle();
+    await nextTurn();
+    assert.equal(handoff.isRetrying(key), false);
+    assert.deepEqual(unhandled, []);
+    assert.equal(reconcile.mock.callCount(), mode === 'offline' ? 1 : 2);
+    if (mode !== 'offline') assert.deepEqual(reconcile.mock.calls[1].arguments, reconcile.mock.calls[0].arguments);
+    assert.deepEqual(f.dispatched, mode === 'offline' ? [] : messageIds);
+  });
+}
+
+function keepStartupBatch(store, count) {
+  const source = bindSource(store);
+  const target = bindTarget(store);
+  const targets = [target, ...['104', '105'].map(id => enrollChild(store.state, TARGET, id, null))];
+  const ids = Array.from({ length: count }, (_, i) => String(1001 + i));
+  for (const [index, id] of [...ids].reverse().entries()) {
+    keep(store, source, targets[Math.floor(index / 20)], id);
+  }
+  assert.equal(holds(store.state).length, count);
+  assert.ok(holds(store.state).every(hold => Date.parse(hold.nextTryAt) > Date.now()));
+  return ids;
+}
+
+const attemptedIds = spy => spy.mock.calls.map(call => call.arguments[0].record.messageId);
+
+for (const count of [40, 41]) {
+  test(`startup drains ${count} future-dated town hall holds in oldest-first batches`, { timeout: 10000 }, async t => {
+    enableClock(t);
+    const store = openStore(t, `startup-${count}`);
+    const ids = keepStartupBatch(store, count);
+    const f = receiver(t, store);
+    const retryTownHallChild = f.gateway.consumer.retryTownHallChild;
+    const attempts = t.mock.method(f.gateway.consumer, 'retryTownHallChild', (saved, machineId) => {
+      if (count === 41 && saved.record.messageId === ids[0]) throw new Error('fixture startup intake failure');
+      return retryTownHallChild(saved, machineId);
+    });
+    const began = Date.now();
+    await start(t, f);
+    assert.equal(attempts.mock.callCount(), 20);
+    for (let expected = 40; expected < count + 20; expected += 20) {
+      await settle(t, f.gateway);
+      assert.equal(attempts.mock.callCount(), Math.min(expected, count));
+    }
+    await settle(t, f.gateway);
+    assert.equal(Date.now(), began);
+    assert.deepEqual(attemptedIds(attempts), ids);
+    if (count === 41) {
+      const failed = holds(store.state).find(hold => hold.messageId === ids[0]);
+      assert.equal(Date.parse(failed.nextTryAt), began + MINUTE);
+      assert.equal(f.logs.filter(line => line.includes('fixture startup intake failure')).length, 1);
+    }
+  });
+}
+
+test('a due hold that advances its interval is tried once during startup', { timeout: 10000 }, async t => {
+  enableClock(t);
+  const store = openStore(t, 'startup-due');
+  const ids = keepStartupBatch(store, 40);
+  t.mock.timers.tick(MINUTE);
+  const f = receiver(t, store);
+  const attempts = t.mock.method(f.gateway.consumer, 'retryTownHallChild');
+  const began = Date.now();
+  await start(t, f);
+  assert.equal(attempts.mock.callCount(), 20);
+  await settle(t, f.gateway);
+  await settle(t, f.gateway);
+  assert.equal(Date.now(), began);
+  assert.deepEqual(attemptedIds(attempts), ids);
+  assert.ok(holds(store.state).every(hold => Date.parse(hold.nextTryAt) === began + 2 * MINUTE));
+});
+
+test('a lifecycle epoch change resets the attempts from an interrupted startup', { timeout: 10000 }, async t => {
+  enableClock(t);
+  const store = openStore(t, 'startup-lifecycle');
+  const ids = keepStartupBatch(store, 41);
+  t.mock.timers.tick(MINUTE);
+  const f = receiver(t, store);
+  const attempts = t.mock.method(f.gateway.consumer, 'retryTownHallChild');
+  await start(t, f);
+  assert.deepEqual(attemptedIds(attempts), ids.slice(0, 20));
+  f.gateway.lifecycleEpoch += 1;
+  attempts.mock.resetCalls();
+  await settle(t, f.gateway);
+  assert.deepEqual(attemptedIds(attempts), ids.slice(20, 40));
+  await settle(t, f.gateway);
+  await settle(t, f.gateway);
+  assert.deepEqual(attemptedIds(attempts), [...ids.slice(20), ...ids.slice(0, 20)]);
+});
 
 test('a bounded pass reads machine identity once, retains 100 due children across a day, and logs no repeated refusals', { timeout: 10000 }, async t => {
   enableClock(t);
