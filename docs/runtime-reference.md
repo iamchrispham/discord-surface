@@ -2341,12 +2341,13 @@ room parts. A refused recovery leaves the attempt unchanged. Recovery writes
 local evidence and sends no message. A `not_sent` settlement makes the post
 eligible for the next send.
 
-A release from before step 2 cannot read a broadcast created by step 2, with or
-without a deadline, and refuses its child messages. The Gateway still starts,
-`status` and `status --all` still work, and ordinary messages are accepted.
-Rolling back leaves outstanding instructions from those broadcasts undelivered
-on that machine, so upgrade each receiving machine to step 2 before sending it
-an instruction.
+A release that predates town hall deadlines and withdrawal cannot read a broadcast
+created by a release that supports those features, with or without a deadline, and
+refuses its child messages. The Gateway still starts, `status` and `status --all`
+still work, and ordinary messages are accepted. Rolling back to an older release
+leaves outstanding instructions from those broadcasts undelivered on that machine.
+Before sending an instruction, upgrade each receiving machine to a release that
+supports town hall deadlines and withdrawal.
 
 `status` and `status --all` list unfinished broadcasts of any age under
 `townHallBroadcasts`, with recipient counts by state and whether a post needs
