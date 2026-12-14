@@ -38,6 +38,16 @@ if (process.argv[2] === 'hold-child') {
     if (channelId === '900' && process.env.DISCORD_217_INTERRUPT_ROOM !== '1') {
       return { ok: true, json: async () => ({ id: '7999' }) };
     }
+    const mixed = process.env.DISCORD_217_MIXED_SEND;
+    if (mixed) {
+      const [delivered, knownUnsent, unknown] = mixed.split(',');
+      if (channelId === delivered) {
+        process.send({ id: '8000', channelId, content: JSON.parse(options.body).content });
+        return { ok: true, json: async () => ({ id: '8000' }) };
+      }
+      if (channelId === knownUnsent) return { ok: false, status: 403, json: async () => ({}) };
+      assert.equal(channelId, unknown);
+    }
     process.send({ channelId, nonce: JSON.parse(options.body).nonce });
     await new Promise(() => {});
   } }).then(() => { clearTimeout(deadline); process.disconnect(); });

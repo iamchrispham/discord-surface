@@ -51,7 +51,8 @@ function bindSource(store) {
 
 function bindTarget(store, address = TARGET, threadId = TARGET_THREAD) {
   bindReady(store, address, '160');
-  return enrollChild(store.state, address, threadId, null);
+  const { conductorId, repoKey, ...target } = address;
+  return enrollChild(store.state, target, threadId, null);
 }
 
 function broadcastInput(source, recipient, overrides = {}) {
