@@ -726,7 +726,7 @@ class SurfaceState {
   unbind(channelId, options) {
     const unbound = bindingLifecycleHandlers.unbind.call(this, channelId, options);
     try {
-      for (const line of this.retireDeletedAnswerFailures(channelId)) process.stderr.write(`discord-surface: ${line}\n`);
+      for (const { line } of this.retireDeletedAnswerFailures(channelId)) process.stderr.write(`discord-surface: ${line}\n`);
     } catch {
       process.stderr.write(`discord-surface: could not clear retired decision answer failures for ${channelId}\n`);
     }

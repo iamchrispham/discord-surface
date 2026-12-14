@@ -501,6 +501,7 @@ store that has run for months that is hundreds of megabytes, so redirect it to a
 
 When recovery cannot record an answer from a deleted thread, both `status` and `status --all`
 include it in `failedDeletedDecisionAnswers` while the click's original binding is active.
+Both commands omit failure rows with no saved binding, and recovery removes those rows.
 Each entry gives the interaction, thread and parent channel IDs, the deletion time, the first
 failure time, the failed try count and the last error. Hidden characters in errors are escaped,
 and long errors are shortened. The click does not block rebind or unbind.
@@ -1616,15 +1617,18 @@ startup's recovery owns the work. A click saved while a decision recovery for it
 already running gets its own run on the hand-off once that recovery ends.
 
 Each click in a deleted thread has its own retry clock. After a failure, the delay starts at
-1 second and doubles to 60 seconds. The failure count survives a Gateway restart. The log names
-the click and thread on first failure, once an hour while it keeps failing, and on the first
-change of error in an hour. A slow attempt can delay others in the shared pass (#738).
+1 second and doubles to 60 seconds. The failure count survives a Gateway restart. A due try that
+throws still counts if the clock moves backward during the try. A binding read error during the
+retry wait leaves the count unchanged. The log names the click and thread on first failure,
+once an hour while it keeps failing, and on the first change of error in an hour. A slow attempt
+can delay others in the shared pass (#738).
 
 Recovery stops when it records the answer or when the click's original binding is removed or
 replaced by an unbind, rebind or handoff. Once that binding ends, answer admission refuses the
 saved binding as stale and recovery passes cannot record the answer. The click and its answer
-do not transfer to the new owner. Recovery removes the failure entry and logs the retirement
-once.
+do not transfer to the new owner. Recovery removes any failure entry. It logs the click ID and
+deleted thread ID once per Gateway run when the binding has been replaced or removed, even when
+the click had no failure entry.
 
 When recovery records the answer and removes the failure row, the log gives the duration and
 failure count. If removal fails, the answer stays recorded and both status commands omit the

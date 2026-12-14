@@ -106,6 +106,112 @@ async function cliStatus(t, f, ...args) {
   }
 }
 
+function rebindChannel(state) {
+  state.rebind({ ...state.getBinding('channel'), nativeId: SUCCESSOR_ID });
+  state.setBindingReadiness('channel', 'ready');
+}
+
+function removeSavedFailureBinding(s, id) {
+  const failure = JSON.parse(s.row(id).value);
+  delete failure.binding;
+  s.f.state.db.prepare('UPDATE meta SET value=? WHERE key=?').run(JSON.stringify(failure), KEY + id);
+}
+
+const retirementLines = (lines, id) => lines.filter(line =>
+  line.includes(`Decision click ${id} in deleted thread 5551: recovery ended because its binding`));
+
+test('a failure without a saved binding stays out of status and is retired after rebind', { timeout: 30000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: FIRST });
+  const s = setup(t);
+  const id = 'missing-binding';
+  s.admit(id, '5551', 'mismatch');
+  const gateway = s.startGateway();
+  await pass(gateway);
+  removeSavedFailureBinding(s, id);
+  rebindChannel(s.f.state);
+  const listed = async () => [
+    (await cliStatus(t, s.f)).failedDeletedDecisionAnswers?.map(row => row.interactionId) ?? [],
+    (await cliStatus(t, s.f, '--all')).failedDeletedDecisionAnswers?.map(row => row.interactionId) ?? []
+  ];
+  const before = await listed();
+  for (let i = 0; i < 6; i++) await pass(gateway);
+  assert.deepEqual({ before, after: await listed(), hasRow: Boolean(s.row(id)), retirements: retirementLines(s.lines, id).length },
+    { before: [[], []], after: [[], []], hasRow: false, retirements: 1 });
+});
+
+test('a click replaced before its first recovery logs once per Gateway run', { timeout: 30000 }, async t => {
+  const s = setup(t);
+  const id = 'replaced-before-recovery';
+  s.admit(id, '5551');
+  rebindChannel(s.f.state);
+  const gateway = s.startGateway();
+  for (let i = 0; i < 6; i++) await pass(gateway);
+  assert.deepEqual(retirementLines(s.lines, id), [
+    `Decision click ${id} in deleted thread 5551: recovery ended because its binding was replaced or removed`
+  ]);
+  await gateway.stop();
+  const restarted = s.startGateway();
+  for (let i = 0; i < 6; i++) await pass(restarted);
+  assert.equal(retirementLines(s.lines, id).length, 2);
+  assert.equal(s.attempts.has(id), false);
+  assert.equal(s.row(id), undefined);
+});
+
+test('recording a failed try retires a diagnostic that lost its binding during the attempt', { timeout: 30000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: FIRST });
+  const s = setup(t);
+  const id = 'missing-binding-in-flight';
+  s.admit(id, '5551', 'mismatch');
+  const gateway = s.startGateway();
+  await pass(gateway);
+  s.failures.set(id, () => {
+    removeSavedFailureBinding(s, id);
+    rebindChannel(s.f.state);
+    throw new Error('route read failed');
+  });
+  await tick(t, gateway, 1000);
+  assert.equal(s.row(id), undefined);
+  assert.equal(retirementLines(s.lines, id).length, 1);
+  await pass(gateway);
+  assert.equal(retirementLines(s.lines, id).length, 1);
+});
+
+test('a due try that throws still counts when the clock moves backward', { timeout: 30000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: FIRST });
+  const s = setup(t);
+  const id = 'clock-moved-backward';
+  s.admit(id, '5551', 'mismatch');
+  const gateway = s.startGateway();
+  await pass(gateway);
+  assert.equal(s.list()[0]?.failedTries, 1);
+  s.failures.set(id, () => {
+    t.mock.timers.setTime(FIRST);
+    throw new Error('read failed after the clock moved');
+  });
+  const ready = t.mock.method(gateway.deletedAnswerRetry, 'ready');
+  t.mock.timers.setTime(FIRST + 1000);
+  await pass(gateway);
+  assert.deepEqual(s.attempts.get(id), [FIRST, FIRST + 1000]);
+  assert.equal(s.list()[0]?.failedTries, 2);
+  assert.equal(ready.mock.callCount(), 1);
+});
+
+test('an unreadable binding does not count as a failed try while the retry is still waiting', { timeout: 30000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: FIRST });
+  const s = setup(t);
+  const id = 'read-error-before-due';
+  s.admit(id, '5551', 'mismatch');
+  const gateway = s.startGateway();
+  await pass(gateway);
+  const ready = t.mock.method(gateway.deletedAnswerRetry, 'ready');
+  const getBinding = t.mock.method(s.f.state, 'getBinding', () => { throw new Error('binding read failed'); });
+  await pass(gateway);
+  getBinding.mock.restore();
+  assert.equal(ready.mock.callCount(), 1);
+  assert.deepEqual(s.attempts.get(id), [FIRST]);
+  assert.equal(s.list()[0]?.failedTries, 1);
+});
+
 test('20 failures survive restart and the status window, then the answer records once with one notice', { timeout: 30000 }, async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: FIRST });
   const s = setup(t);
@@ -232,7 +338,8 @@ test('a listed failure permits rebind and unbind, and retirement clears its row 
   assert.equal(s.row('retired-binding'), undefined);
   await tick(t, g, 120000);
   assert.equal(s.attempts.get('retired-binding').length, 1);
-  assert.equal(log.filter(line => line.includes('retired-binding') && line.includes('binding was retired')).length, 1);
+  assert.equal(retirementLines(log, 'retired-binding').length, 1);
+  assert.equal(retirementLines(s.lines, 'retired-binding').length, 0);
 });
 
 test('a recorded answer stays out of status when deleting its diagnostic fails', { timeout: 30000 }, async t => {
@@ -280,7 +387,7 @@ test('a rebind during route lookup ends the pending retry before settlement', { 
   assert.equal(gateway.deletedAnswerRetry.ready(id), true);
   assert.equal(s.f.state.getMessage(id), null);
   assert.deepEqual(s.notices, []);
-  assert.equal(s.lines.filter(line => line.includes(`Decision click ${id} in deleted thread 5551: recovery ended because its binding was retired`)).length, 1);
+  assert.equal(retirementLines(s.lines, id).length, 1);
   await tick(t, gateway, 120000);
   assert.deepEqual(s.attempts.get(id), [FIRST, FIRST + 1000]);
 });
@@ -357,7 +464,7 @@ for (const transition of ['unbind and bind again', 'rebind', 'handoff']) {
       assert.equal(s.f.state.getMessage(id), null);
       assert.equal(native.mock.callCount(), 0);
       assert.deepEqual(s.notices, []);
-      assert.equal(s.lines.filter(line => line.includes(`Decision click ${id} in deleted thread 5551: recovery ended because its binding was retired`)).length, 1);
+      assert.equal(retirementLines(s.lines, id).length, transition === 'unbind and bind again' && restart ? 2 : 1);
       for (const args of [[], ['--all']]) {
         assert.equal((await cliStatus(t, s.f, ...args)).failedDeletedDecisionAnswers, undefined);
       }

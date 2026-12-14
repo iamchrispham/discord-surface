@@ -60,8 +60,8 @@ export function bindingMatchesExpected(binding: InteractionBinding | null, expec
     (binding.repoKey || null) === (expected.repoKey || null));
 }
 
-export function activeBindingMatches(binding: InteractionBinding | null, expected: BindingIdentity | null): boolean {
-  return Boolean(binding?.active) && bindingMatchesExpected(binding, expected);
+export function activeBindingMatches(binding: InteractionBinding | null, expected: BindingIdentity | null | undefined): boolean {
+  return !!expected && Boolean(binding?.active) && bindingMatchesExpected(binding, expected);
 }
 
 export function originDetail(input: InteractionInput, binding: InteractionBinding): Record<string, unknown> {
