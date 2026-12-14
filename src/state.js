@@ -17,10 +17,8 @@ const { WATCHER_NOTICE_PREFIX, validateWatcherNotice } = require('./watcher-noti
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
-const { pathToFileURL } = require('node:url');
-const { DatabaseSync } = require('node:sqlite');
 const { assertNoStoreMaintenance } = require('./state/maintenance-lock');
-const { withinStoreReadDeadline } = require('./state/store-read-deadline');
+const { openStore, refuseNonRegularStoreFiles } = require('./state/store-open');
 const { normalizeAttachments } = require('./attachments');
 const { deserializeReplyContext } = require('./reply-context');
 const { ORDINARY_RECEIPT_KINDS } = require('./ordinary/constants');
@@ -553,6 +551,8 @@ const provisionIntentHandlers = createProvisionIntentHandlers({ assertProvider, 
 class SurfaceState {
   constructor(dbPath, options = {}) {
     if (!path.isAbsolute(dbPath)) throw new TypeError('dbPath must be absolute');
+    // Before the missing-store check, which would report a FIFO at the store path as a missing store.
+    refuseNonRegularStoreFiles(dbPath);
     const existed = fs.existsSync(dbPath) && fs.statSync(dbPath).size > 0;
     const readOnly = options.readOnly === true;
     this.refusalTick = options.refusalTick || refusalTick;
@@ -561,12 +561,9 @@ class SurfaceState {
     const initializeFile = !readOnly && !existingOnly;
     if ((requireCurrentSchema || readOnly) && !existed) throw new StateCorruptError('state database is missing');
     if (initializeFile) ensurePrivateDir(path.dirname(dbPath));
-    const filename = existingOnly && !readOnly ? `${pathToFileURL(dbPath).href}?mode=rw` : dbPath;
     try {
-      const open = () => new DatabaseSync(filename, { readOnly });
-      // Only the open: the schema check after it reads the whole store, and its time grows with the store.
-      this.db = readOnly && options.readDeadline
-        ? withinStoreReadDeadline(options.readDeadline.command, open, options.readDeadline.timeoutMs) : open();
+      // A deadline covers only the open and its first read: the schema check after it reads the whole store, and its time grows with the store.
+      this.db = openStore(dbPath, { readOnly, existingOnly, readDeadline: options.readDeadline });
       // Checked after the open so compaction's open-file scan sees any opener that passed this check.
       assertNoStoreMaintenance(dbPath);
       this.db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
