@@ -307,6 +307,41 @@ function keepStartupBatch(store, count) {
 
 const attemptedIds = spy => spy.mock.calls.map(call => call.arguments[0].record.messageId);
 
+test('startup expires holds before filling its retry batches', { timeout: 10000 }, async t => {
+  enableClock(t);
+  const store = openStore(t, 'startup-mixed-expiry');
+  const source = bindSource(store);
+  const expiredTarget = bindTarget(store);
+  const liveTargets = ['104', '105'].map(id => enrollChild(store.state, TARGET, id, null));
+  const deadline = Date.now() + MINUTE;
+  const expiredIds = Array.from({ length: 5 }, (_, index) => String(1001 + index));
+  for (const id of expiredIds) keep(store, source, expiredTarget, id, deadline);
+
+  const liveIds = Array.from({ length: 40 }, (_, index) => String(1045 - index));
+  for (const [index, id] of liveIds.entries()) {
+    t.mock.timers.tick(1);
+    keep(store, source, liveTargets[Math.floor(index / 20)], id);
+  }
+  t.mock.timers.setTime(deadline);
+  const saved = listTownHallHolds(store.state);
+  assert.equal(saved.length, 45);
+  assert.ok(saved.filter(({ record }) => liveIds.includes(record.messageId))
+    .every(({ record }) => record.nextTryAt > Date.now() && !record.startupTried));
+
+  const f = receiver(t, store);
+  const attempts = t.mock.method(f.gateway.consumer, 'retryTownHallChild');
+  await start(t, f);
+  const expired = endings(store.state).map(({ messageId, ending }) => [messageId, ending]).sort();
+  assert.deepEqual(expired, expiredIds.map(id => [id, 'expired']));
+  assert.deepEqual(attemptedIds(attempts), liveIds.slice(0, 20), 'expired holds must leave all 20 first-batch slots available');
+
+  await settle(t, f.gateway);
+  assert.deepEqual(attemptedIds(attempts), liveIds);
+  await settle(t, f.gateway);
+  assert.deepEqual(attemptedIds(attempts), liveIds);
+  assert.equal(Date.now(), deadline);
+});
+
 function setHoldRetryAt(state, messageId, nextTryAt, startupTried = false) {
   const saved = listTownHallHolds(state).find(hold => hold.record.messageId === messageId);
   const record = { ...saved.record, nextTryAt, startupTried };
