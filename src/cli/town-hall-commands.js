@@ -14,6 +14,7 @@ const { readTownHallProgress, TOWN_HALL_PROGRESS } = require('../../dist/state/t
 const { runTownHallSend } = require('../town-hall-send');
 
 const journalDependencies = { BindingError, StateCorruptError, discordNonce };
+const RECIPIENTS_FILE_MAX_BYTES = 1_048_576;
 const PLAN_FLAGS = ['town-hall', 'recipients-file', 'text-file', 'deadline', 'no-deadline'];
 const ZONED_TIME = /^\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:?\d\d)$/i;
 
@@ -55,7 +56,7 @@ function deadlineFrom(args, required) {
 }
 
 function planFrom(args, required, source, broadcastId, token, deadlineAt) {
-  const input = JSON.parse(readBoundedFile(required(args, 'recipients-file'), 'recipients file', 2048));
+  const input = JSON.parse(readBoundedFile(required(args, 'recipients-file'), 'recipients file', RECIPIENTS_FILE_MAX_BYTES));
   if (!Array.isArray(input)) throw new Error('recipients file must contain a JSON array of agent addresses');
   const recipients = input.map(address => validAddress(address) ? address : verifyAgentAddress(address, token));
   return { source, broadcastId, deadlineAt, recipients,
@@ -121,7 +122,7 @@ function createTownHallCommands({ required, print, openState, assertOrdinaryPost
           process.removeListener('SIGTERM', interrupt);
         }
         const result = view(stopped);
-        if (!result.allPosted) process.exitCode = 1;
+        if (!result.allPosted || result.recipients.some(row => row.recover)) process.exitCode = 1;
         output(result);
         return result;
       }

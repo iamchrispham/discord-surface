@@ -3,10 +3,11 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { spawn, spawnSync } = require('node:child_process');
+const { execFileSync, spawn, spawnSync } = require('node:child_process');
 const { once } = require('node:events');
 const test = require('node:test');
-const { READINESS, SurfaceState } = require('../src/state');
+const { BindingError, READINESS, StateCorruptError, SurfaceState, discordNonce } = require('../src/state');
+const { TownHallChildPosts } = require('../dist/state/town-hall-journal/child-posts');
 const { issueAgentAddress } = require('../src/agent-message');
 const { recordNativeAcknowledgment } = require('../src/acknowledgment');
 const { decodeTownHallChild } = require('../src/town-hall-child');
@@ -14,13 +15,14 @@ const { createTownHallCommands } = require('../src/cli/town-hall-commands');
 const { createDirectPostCommands } = require('../src/cli/direct-post-commands');
 const { parseArgs } = require('../src/cli');
 const { enrollChild } = require('./agent-message-fixtures');
+const { withFifoSwap } = require('./direct-post-fixture');
 const { TOKEN, ROOM, SOURCE, TARGET, openStore, bindReady, bindTarget, broadcastInput, childEvent } = require('./helpers/town-hall-receiving');
 
 const CLI = path.resolve(__dirname, '../src/cli.js');
 const EXTRA = { ...TARGET, channelId: '104', nativeId: '33333333-3333-4333-8333-333333333333' };
 const SUCCESSOR = '44444444-4444-4444-8444-444444444444';
 
-function transport(respond = () => null) {
+function transport(respond = () => null, firstId = 7000) {
   const calls = [];
   const accepted = [];
   const fetchImpl = async (url, options) => {
@@ -29,7 +31,7 @@ function transport(respond = () => null) {
     const payload = JSON.parse(options.body);
     assert.equal(payload.enforce_nonce, true);
     assert.deepEqual(payload.allowed_mentions, { parse: [] });
-    const call = { channelId, ...payload, id: String(7000 + calls.length) };
+    const call = { channelId, ...payload, id: String(firstId + calls.length) };
     calls.push(call);
     const override = await respond(call);
     if (override) return override;
@@ -91,6 +93,60 @@ function fixture(t) {
 
 const states = result => result.recipients.map(row => row.state);
 
+function sentFlags(recover, messageId) {
+  return recover.sent.map(value => value === '<message-id>' ? messageId : value);
+}
+
+function assertRecoveryRefused(f, flags, reason) {
+  const receipts = f.state.listReceipts();
+  const refusal = f.cli('recover', flags);
+  assert.equal(refusal.exit, 1, 'invalid evidence must refuse settlement');
+  assert.match(refusal.error, reason);
+  assert.deepEqual(f.state.listReceipts(), receipts);
+}
+
+function assertWrongNonceRefused(f, recover, messageId) {
+  const flags = sentFlags(recover, messageId);
+  flags[flags.indexOf('--town-hall-nonce') + 1] = 'wrong-nonce';
+  assertRecoveryRefused(f, flags, /not admissible/);
+}
+
+function addThirdRecipient(f) {
+  const third = bindTarget(f.store, { ...EXTRA, channelId: '106',
+    nativeId: '99999999-9999-4999-8999-999999999999' }, '107');
+  fs.writeFileSync(f.recipientsFile, JSON.stringify([f.target, f.extra, third]));
+  return third;
+}
+
+function loseChildResponse(target, firstId) {
+  return transport(call => {
+    if (call.channelId === target.channelId) throw new Error('lost response');
+  }, firstId);
+}
+
+async function assertRecipientsFileRefused(f) {
+  const receipts = f.state.listReceipts();
+  const discord = transport();
+  const { exit, result } = await f.send(discord);
+  assert.equal(exit, 1);
+  assert.match(result.stopped, /recipients file must be a regular file/);
+  assert.deepEqual(discord.calls, []);
+  assert.deepEqual(f.state.listReceipts(), receipts);
+  assert.deepEqual(f.state.listTownHallBroadcasts(), []);
+}
+
+test('town-hall-send refuses a recipients FIFO without creating a broadcast', async t => {
+  const f = fixture(t);
+  fs.unlinkSync(f.recipientsFile);
+  execFileSync('mkfifo', ['-m', '600', f.recipientsFile]);
+  await assertRecipientsFileRefused(f);
+});
+
+test('town-hall-send refuses a recipients file swapped for a FIFO without waiting for a writer', async t => {
+  const f = fixture(t);
+  await withFifoSwap(f.recipientsFile, 'statSync', () => assertRecipientsFileRefused(f));
+});
+
 test('room parts are first, refusal can be retried by id, a different plan conflicts, and receiver progress takes precedence', async t => {
   const f = fixture(t);
   fs.writeFileSync(f.textFile, 'Report status. '.repeat(180));
@@ -136,35 +192,151 @@ test('required deadline, parent source and duplicate or oversized recipient file
   assert.match(parent.result.stopped, /source must be an enrolled thread/);
   fs.writeFileSync(f.recipientsFile, JSON.stringify([f.target, f.target]));
   assert.match((await f.send(discord)).result.stopped, /invalid town-hall broadcast plan/);
-  fs.writeFileSync(f.recipientsFile, JSON.stringify(Array.from({ length: 100 }, (_, index) => ({ ...f.target,
-    nativeId: `55555555-5555-4555-8555-${String(index).padStart(12, '0')}`, channelId: String(1000 + index) }))));
+  const valid = JSON.stringify([f.target]);
+  fs.writeFileSync(f.recipientsFile, valid.padEnd(1_048_577));
   assert.match((await f.send(discord)).result.stopped, /recipients file is too large/);
   assert.deepEqual(discord.calls, []);
   assert.deepEqual(f.state.listTownHallBroadcasts(), []);
 });
 
-test('unknown child stops the send and needs recovering before the rerun can post again', async t => {
+test('a file of 500 signed addresses creates a plan for 500 recipients', async t => {
   const f = fixture(t);
-  const discord = transport(call => { if (call.channelId === f.target.channelId) throw new Error('lost response'); });
+  const recipients = [f.target, f.extra];
+  for (let index = 0; index < 498; index += 1) {
+    const parent = { ...TARGET, channelId: String(1000 + index),
+      nativeId: `55555555-5555-4555-8555-${String(index).padStart(12, '0')}` };
+    recipients.push(bindTarget(f.store, parent, String(2000 + index)));
+  }
+  const signed = JSON.stringify(recipients.map(address => issueAgentAddress(address, TOKEN)));
+  fs.writeFileSync(f.recipientsFile, signed);
+  t.diagnostic(`500 signed addresses use ${Buffer.byteLength(signed)} bytes`);
+  const discord = transport(() => refused(401));
+  const { exit, result } = await f.send(discord);
+  assert.equal(exit, 1);
+  assert.equal(result.stopped, 'credential-refused');
+  assert.equal(discord.calls.length, 1);
+  assert.equal(discord.calls[0].channelId, ROOM.channelId);
+  assert.deepEqual(states(result), Array(500).fill('planned'));
+  const [broadcast] = f.state.listTownHallBroadcasts();
+  assert.equal(broadcast.recipients.length, 500);
+});
+
+test('unknown child refuses a wrong nonce and can be settled not sent before a recipient rebind', async t => {
+  const f = fixture(t);
+  const discord = loseChildResponse(f.target);
   const first = await f.send(discord);
   assert.equal(first.exit, 1);
   assert.deepEqual(states(first.result), ['outcome unknown', 'planned']);
   assert.deepEqual(discord.accepted.map(call => call.channelId), [ROOM.channelId]);
-  const next = transport();
-  assert.equal((await f.send(next, [])).result.stopped, 'child-outcome-unknown');
-  assert.deepEqual(next.calls, []);
   const unknown = f.cli('town-hall-status', f.base).result.recipients[0];
-  const wrong = unknown.recover.sent.map(value => value === '<message-id>' ? '7001' : value);
-  wrong[wrong.length - 1] = 'wrong';
-  assert.equal(f.cli('recover', wrong).exit, 1);
+  assertWrongNonceRefused(f, unknown.recover, '7001');
+  assert.equal(f.cli('town-hall-status', f.base).result.recipients[0].state, 'outcome unknown');
   assert.equal(f.cli('recover', unknown.recover.notSent).result.state, 'not_sent');
   assert.equal(f.cli('recover', unknown.recover.notSent).exit, 1);
   f.state.rebind({ ...f.state.getBinding(TARGET.channelId), nativeId: SUCCESSOR }, { intakeCutoff: '170' });
+  const next = transport(undefined, 7100);
   const rerun = await f.send(next, []);
   assert.equal(rerun.exit, 1);
   assert.deepEqual(rerun.result.recipients.map(row => [row.state, row.reason]), [['ended', 'recipient changed'], ['posted', undefined]]);
   assert.deepEqual(next.calls.map(call => call.channelId), [f.extra.channelId]);
   assert.deepEqual(states(f.cli('town-hall-status', f.base).result), ['ended', 'posted']);
+});
+
+test('rerun posts two planned children after a saved unknown and keeps its recovery flags intact', async t => {
+  const f = fixture(t);
+  const third = addThirdRecipient(f);
+  const first = await f.send(loseChildResponse(f.target));
+  assert.equal(first.exit, 1);
+  assert.equal(first.result.stopped, 'child-outcome-unknown');
+  assert.deepEqual(states(first.result), ['outcome unknown', 'planned', 'planned']);
+  const [unknown] = first.result.recipients;
+  const postReceipts = () => f.state.listReceipts().filter(row => row.kind.endsWith(`:${unknown.packetId}`));
+  const before = postReceipts();
+  assert.ok(before.length > 0);
+
+  const discord = transport(undefined, 7100);
+  const rerun = await f.send(discord, []);
+  assert.equal(rerun.exit, 1);
+  assert.equal(rerun.result.stopped, 'child-recovery-required');
+  assert.deepEqual(states(rerun.result), ['outcome unknown', 'posted', 'posted']);
+  assert.deepEqual(rerun.result.recipients[0], unknown);
+  assert.deepEqual(postReceipts(), before);
+  assert.deepEqual(discord.calls.map(call => call.channelId), [f.extra.channelId, third.channelId]);
+
+  assert.equal(f.cli('recover', sentFlags(unknown.recover, '7001')).exit, 0);
+  const complete = await f.send(discord, []);
+  assert.equal(complete.exit, 0);
+  assert.equal(complete.result.stopped, null);
+  assert.equal(discord.calls.length, 2);
+});
+
+test('rerun stops at a newly unknown child before posting the next one', async t => {
+  const f = fixture(t);
+  addThirdRecipient(f);
+  assert.equal((await f.send(loseChildResponse(f.target))).result.stopped, 'child-outcome-unknown');
+  const discord = loseChildResponse(f.extra, 7100);
+  const rerun = await f.send(discord, []);
+  assert.equal(rerun.exit, 1);
+  assert.equal(rerun.result.stopped, 'child-outcome-unknown');
+  assert.deepEqual(states(rerun.result), ['outcome unknown', 'outcome unknown', 'planned']);
+  assert.deepEqual(discord.calls.map(call => call.channelId), [f.extra.channelId]);
+});
+
+test('rerun exits one while a child needs recovery even if intake already accepted it', async t => {
+  const f = fixture(t);
+  const discord = loseChildResponse(f.target);
+  assert.equal((await f.send(discord)).result.stopped, 'child-outcome-unknown');
+  const [, unknown] = discord.calls;
+  const packet = decodeTownHallChild(unknown.content, TOKEN, f.target);
+  const intake = f.state.acceptDiscordMessage(childEvent(unknown.id, f.target, packet), { agentToken: TOKEN });
+  assert.equal(intake.accepted, true);
+
+  const rerun = await f.send(transport(undefined, 7100), []);
+  assert.equal(rerun.exit, 1);
+  assert.equal(rerun.result.stopped, 'child-recovery-required');
+  assert.equal(rerun.result.allPosted, true);
+  assert.deepEqual(states(rerun.result), ['accepted', 'posted']);
+  const [accepted] = rerun.result.recipients;
+  assert.equal(f.cli('recover', sentFlags(accepted.recover, unknown.id)).result.state, 'sent');
+  assert.equal((await f.send(transport(), [])).exit, 0);
+});
+
+test('child recovery refuses malformed ids and ids belonging to a room part or another child', async t => {
+  const f = fixture(t);
+  const first = await f.send(loseChildResponse(f.target));
+  const rerun = await f.send(transport(undefined, 7100), []);
+  assert.equal(rerun.exit, 1);
+  const [unknown, other] = f.cli('town-hall-status', f.base).result.recipients;
+  assert.equal(other.state, 'posted');
+  assertRecoveryRefused(f, sentFlags(unknown.recover, 'not-a-snowflake'), /requires a Discord message id/);
+  assertRecoveryRefused(f, sentFlags(unknown.recover, first.result.room.anchorMessageId), /already belongs/);
+  assertRecoveryRefused(f, sentFlags(unknown.recover, other.messageId), /already belongs/);
+  assert.deepEqual(f.cli('town-hall-status', f.base).result.recipients[0], unknown);
+  assert.equal(f.cli('recover', sentFlags(unknown.recover, '7001')).result.state, 'sent');
+});
+
+test('room recovery refuses malformed ids and ids belonging to another room part or a child', async t => {
+  const f = fixture(t);
+  fs.writeFileSync(f.textFile, 'Report status. '.repeat(180));
+  const discord = transport(call => {
+    if (call.id === '7001') throw new Error('lost room response');
+  });
+  const first = await f.send(discord);
+  const unknown = first.result.room.parts[1];
+  assert.ok(unknown.recover);
+
+  const [broadcast] = f.state.listTownHallBroadcasts();
+  const [{ packetId }] = broadcast.recipients;
+  const posts = new TownHallChildPosts({ BindingError, StateCorruptError, discordNonce }, f.state, broadcast);
+  const { post: { attemptId } } = posts.reserve(packetId);
+  posts.start(packetId, attemptId, Date.now);
+  posts.record(packetId, attemptId, { state: 'sent', messageId: '7100' });
+
+  assertRecoveryRefused(f, sentFlags(unknown.recover, 'not-a-snowflake'), /requires a Discord message id/);
+  assertRecoveryRefused(f, sentFlags(unknown.recover, first.result.room.parts[0].messageId), /already belongs/);
+  assertRecoveryRefused(f, sentFlags(unknown.recover, '7100'), /already belongs/);
+  assert.deepEqual(f.cli('town-hall-status', f.base).result.room.parts[1], unknown);
+  assert.equal(f.cli('recover', sentFlags(unknown.recover, '7001')).result.state, 'sent');
 });
 
 test('withdrawal between children records once and keeps unfinished old or unreadable broadcasts visible', async t => {
@@ -217,9 +389,6 @@ test('rate limits obey a shared wait budget, a deadline during a wait, and globa
       if (scenario === 'global' && call.channelId === f.extra.channelId) return refused(429, 1, true);
       return null;
     });
-    const flags = scenario === 'deadline' ? [...f.plan, '--deadline', new Date(start + 20_000).toISOString()] : undefined;
-    const settled = await f.send({ ...discord, now: () => now, wait: async delay => { waits.push(delay); now += delay; } }, flags);
-    assert.equal(settled.exit, 1);
     const expected = {
       'over-budget': ['rate-limit-wait-exceeded', ['not sent', 'planned'], [ROOM.channelId], []],
       'shared-budget': ['rate-limit-wait-exceeded', ['not sent', 'planned'], [ROOM.channelId], [35_000]],
@@ -227,6 +396,13 @@ test('rate limits obey a shared wait budget, a deadline during a wait, and globa
       global: ['global-rate-limit', ['posted', 'not sent'], [ROOM.channelId, f.target.channelId], []],
       'room-401': ['credential-refused', ['planned', 'planned'], [], []]
     }[scenario];
+    const flags = scenario === 'deadline' ? [...f.plan, '--deadline', new Date(start + 20_000).toISOString()] : undefined;
+    const settled = await f.send({ ...discord, now: () => now, wait: async delay => {
+      waits.push(delay);
+      assert.ok(waits.length <= expected[3].length, `${scenario}: unexpected wait #${waits.length}`);
+      now += delay;
+    } }, flags);
+    assert.equal(settled.exit, 1);
     assert.deepEqual([settled.result.stopped, states(settled.result), discord.accepted.map(call => call.channelId), waits], expected, scenario);
     const { result } = f.cli('town-hall-status', f.base);
     assert.deepEqual(states(result), scenario === 'deadline' ? ['not sent', 'planned'] : expected[1], scenario);
@@ -291,73 +467,98 @@ test('room unknown prevents every child until a matching nonce and message id se
   const { recover } = f.cli('town-hall-status', f.base).result.room.parts[0];
   assert.equal(f.cli('recover', recover.notSent).result.state, 'not_sent');
   const retry = await f.send(discord, []);
-  const sentFlags = retry.result.room.parts[0].recover.sent.map(value => value === '<message-id>' ? '7000' : value);
-  assert.equal(f.cli('recover', sentFlags).result.state, 'sent');
+  const unknown = retry.result.room.parts[0];
+  assertWrongNonceRefused(f, unknown.recover, '7000');
+  assert.deepEqual(f.cli('town-hall-status', f.base).result.room.parts[0], unknown);
+  const flags = sentFlags(unknown.recover, '7000');
+  assert.equal(f.cli('recover', flags).result.state, 'sent');
   const next = transport();
   assert.equal((await f.send(next, [])).exit, 0);
   assert.deepEqual(next.calls.map(call => call.channelId), [f.target.channelId, f.extra.channelId]);
-  assert.equal(f.cli('recover', sentFlags).exit, 1);
+  assert.equal(f.cli('recover', flags).exit, 1);
 });
 
 test('a simultaneous send stops at the live child claim without a duplicate request', { timeout: 8000 }, async t => {
   const f = fixture(t);
+  const third = addThirdRecipient(f);
+  assert.equal((await f.send(loseChildResponse(f.target))).result.stopped, 'child-outcome-unknown');
   let arrived;
   let release;
   const entered = new Promise(resolve => { arrived = resolve; });
   const blocked = new Promise(resolve => { release = resolve; });
   const deadline = setTimeout(release, 6000);
   const first = transport(async call => {
-    if (call.channelId === f.target.channelId) {
+    if (call.channelId === f.extra.channelId) {
       arrived();
       await blocked;
     }
-  });
-  const pending = f.send(first);
+  }, 7100);
+  const pending = f.send(first, []);
   try {
     await Promise.race([entered, pending.then(() => assert.fail('first send never reached its child'))]);
     const second = transport();
     const concurrent = await f.send(second, []);
     assert.equal(concurrent.exit, 1);
     assert.equal(concurrent.result.stopped, 'child-post-in-progress');
-    assert.deepEqual(states(concurrent.result), ['planned', 'planned']);
+    assert.deepEqual(states(concurrent.result), ['outcome unknown', 'planned', 'planned']);
     assert.deepEqual(second.calls, []);
   } finally {
     clearTimeout(deadline);
     release();
     await pending;
   }
-  assert.deepEqual(first.accepted.map(call => call.channelId), [ROOM.channelId, f.target.channelId, f.extra.channelId]);
-  assert.deepEqual(states(f.cli('town-hall-status', f.base).result), ['posted', 'posted']);
+  assert.deepEqual(first.accepted.map(call => call.channelId), [f.extra.channelId, third.channelId]);
+  assert.deepEqual(states(f.cli('town-hall-status', f.base).result), ['outcome unknown', 'posted', 'posted']);
 });
 
-test('a sender killed after the request leaves unknown custody across a restart', { timeout: 15_000 }, async t => {
-  const f = fixture(t);
+async function interruptSender(f, channelId) {
   const sender = spawn(process.execPath, [path.join(__dirname, 'helpers/town-hall-interrupted-send.cjs'),
     'town-hall-send', '--db', f.state.db.location(), ...f.base, ...f.plan, '--no-deadline'],
-  { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+  { env: { ...process.env, DISCORD_217_INTERRUPT_ROOM: channelId === ROOM.channelId ? '1' : '0' },
+    stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
   const exited = once(sender, 'exit');
   try {
     const spawnedPid = sender.pid;
     const owner = f.state.directPostOwnerIdentity(spawnedPid);
     assert.ok(spawnedPid && owner?.ownerStartTime);
     const [request] = await Promise.race([once(sender, 'message'), exited.then(() => assert.fail('sender exited before request'))]);
-    assert.equal(request.channelId, f.target.channelId);
+    assert.equal(request.channelId, channelId);
     assert.deepEqual(f.state.directPostOwnerIdentity(spawnedPid), owner);
     assert.equal(sender.kill('SIGKILL'), true);
     assert.deepEqual(await exited, [null, 'SIGKILL']);
-
-    const next = transport();
-    const repeated = await f.send(next, []);
-    assert.equal(repeated.exit, 1);
-    assert.deepEqual(states(repeated.result), ['outcome unknown', 'planned']);
-    assert.deepEqual(next.calls, []);
-    const status = f.cli('town-hall-status', f.base).result;
-    assert.deepEqual(states(status), ['outcome unknown', 'planned']);
-    assert.equal(status.room.anchorMessageId, '7999');
-    const sent = status.recipients[0].recover.sent.map(value => value === '<message-id>' ? '8000' : value);
-    assert.equal(sent.at(-1), request.nonce);
-    assert.equal(f.cli('recover', sent).result.state, 'sent');
-    assert.equal((await f.send(next, [])).exit, 0);
-    assert.deepEqual(next.calls.map(call => call.channelId), [f.extra.channelId]);
+    return request;
   } finally { await exited; }
+}
+
+test('a sender killed after the request leaves unknown custody across a restart', { timeout: 15_000 }, async t => {
+  const f = fixture(t);
+  const request = await interruptSender(f, f.target.channelId);
+  const next = transport();
+  const repeated = await f.send(next, []);
+  assert.equal(repeated.exit, 1);
+  assert.equal(repeated.result.stopped, 'child-recovery-required');
+  assert.deepEqual(states(repeated.result), ['outcome unknown', 'posted']);
+  assert.deepEqual(next.calls.map(call => call.channelId), [f.extra.channelId]);
+  const status = f.cli('town-hall-status', f.base).result;
+  assert.deepEqual(states(status), ['outcome unknown', 'posted']);
+  assert.equal(status.room.anchorMessageId, '7999');
+  const sent = sentFlags(status.recipients[0].recover, '8000');
+  assert.equal(sent.at(-1), request.nonce);
+  assert.equal(f.cli('recover', sent).result.state, 'sent');
+  assert.equal((await f.send(next, [])).exit, 0);
+  assert.deepEqual(next.calls.map(call => call.channelId), [f.extra.channelId]);
+});
+
+test('refused room evidence leaves an orphaned in-flight attempt untouched', { timeout: 15_000 }, async t => {
+  const f = fixture(t);
+  const { nonce } = await interruptSender(f, ROOM.channelId);
+  const [broadcast] = f.state.listTownHallBroadcasts();
+  const { partId, publication } = f.state.getTownHallPublicationSet(broadcast.journalKey).parts[0];
+  assert.equal(publication.status, 'in_flight');
+  const flags = ['--town-hall-broadcast-id', broadcast.plan.broadcastId, '--town-hall-journal-key', broadcast.journalKey,
+    '--town-hall-attempt-id', publication.attemptId, '--town-hall-part-id', partId,
+    '--resolution', 'sent', '--town-hall-message-id', '7999', '--town-hall-nonce'];
+  assertRecoveryRefused(f, [...flags, 'wrong-nonce'], /not admissible/);
+  assert.deepEqual(f.state.getTownHallPublication(broadcast.journalKey, partId), publication);
+  assert.equal(f.cli('recover', [...flags, nonce]).result.state, 'sent');
 });

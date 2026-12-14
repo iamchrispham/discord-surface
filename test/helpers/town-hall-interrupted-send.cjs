@@ -14,7 +14,9 @@ const run = createTownHallCommands({
 
 run(command, args, { fetchImpl: async (url, options) => {
   const [, channelId] = /\/channels\/(\d+)\/messages$/.exec(url);
-  if (channelId === '900') return { ok: true, json: async () => ({ id: '7999' }) };
+  if (channelId === '900' && process.env.DISCORD_217_INTERRUPT_ROOM !== '1') {
+    return { ok: true, json: async () => ({ id: '7999' }) };
+  }
   process.send({ channelId, nonce: JSON.parse(options.body).nonce });
   await new Promise(() => {});
 } }).then(() => { clearTimeout(deadline); process.disconnect(); });

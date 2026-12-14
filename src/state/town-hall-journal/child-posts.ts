@@ -90,6 +90,13 @@ export class TownHallChildPosts {
     return this.observed(this.read(packetId));
   }
 
+  hasSentMessageId(messageId: string): boolean {
+    return this.broadcast.recipients.some(({ packetId }) => {
+      const post = this.read(packetId);
+      return post?.state === CHILD_POST.SENT && post.messageId === messageId;
+    });
+  }
+
   reserve(packetId: string): { claimed: boolean; post: ChildPost } {
     this.recipient(packetId);
     return this.store.transaction(() => {
@@ -143,16 +150,18 @@ export class TownHallChildPosts {
   }
 
   settle(packetId: string, attemptId: string, evidence: { messageId: string; nonce: string } | null): ChildPost {
+    return this.store.transaction(() => this.settleInTransaction(packetId, attemptId, evidence));
+  }
+
+  settleInTransaction(packetId: string, attemptId: string, evidence: { messageId: string; nonce: string } | null): ChildPost {
     this.recipient(packetId);
-    return this.store.transaction(() => {
-      const post = this.observed(this.read(packetId));
-      if (!post || post.state !== CHILD_POST.UNKNOWN || attemptId !== post.attemptId ||
-          (evidence && (!evidence.messageId || evidence.nonce !== post.nonce))) {
-        throw new this.deps.BindingError('town-hall child post settlement is not admissible');
-      }
-      return evidence
-        ? this.append({ ...post, state: CHILD_POST.SENT, messageId: evidence.messageId })
-        : this.append({ ...post, state: CHILD_POST.NOT_SENT, reason: 'confirmed not sent' });
-    });
+    const post = this.observed(this.read(packetId));
+    if (!post || post.state !== CHILD_POST.UNKNOWN || attemptId !== post.attemptId ||
+        (evidence && (!evidence.messageId || evidence.nonce !== post.nonce))) {
+      throw new this.deps.BindingError('town-hall child post settlement is not admissible');
+    }
+    return evidence
+      ? this.append({ ...post, state: CHILD_POST.SENT, messageId: evidence.messageId })
+      : this.append({ ...post, state: CHILD_POST.NOT_SENT, reason: 'confirmed not sent' });
   }
 }

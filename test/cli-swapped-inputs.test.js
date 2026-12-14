@@ -319,6 +319,10 @@ const PATH_FLAG_READS = {
   'input-file': { tests: [TABLE_IMAGE_FIFO_TEST] },
   'intake-expectation-file': { tests: [['test/intake-recovery-expectation-file.test.js', 'a FIFO is refused without waiting for a writer']] },
   'output-file': { tests: [TABLE_IMAGE_FIFO_TEST] },
+  'recipients-file': { tests: [
+    ['test/town-hall-send.test.js', 'town-hall-send refuses a recipients FIFO without creating a broadcast'],
+    ['test/town-hall-send.test.js', 'town-hall-send refuses a recipients file swapped for a FIFO without waiting for a writer']
+  ] },
   'request-file': { tests: [[SELF, 'a decision request swapped for a FIFO before its open is refused without waiting for a writer']] },
   'secret-file': { tests: [[SELF, 'a Discord secret file swapped for a FIFO after its check is refused without waiting for a writer']] },
   'session-file': { tests: [[SELF, PROOF_READER_TEST]] },

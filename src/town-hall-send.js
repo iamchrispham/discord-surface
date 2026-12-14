@@ -36,6 +36,11 @@ async function runTownHallSend({ state, broadcast, posts, token, fetchImpl, sign
   now = Date.now, wait = (ms, abortSignal) => waitFor(ms, undefined, { signal: abortSignal }) }) {
   const { journalKey, plan } = broadcast;
   const request = { token, fetchImpl, signal };
+  const previouslyUnknown = new Map();
+  for (const { packetId } of broadcast.recipients) {
+    const post = posts.get(packetId);
+    if (post?.state === CHILD_POST.UNKNOWN) previouslyUnknown.set(packetId, post.attemptId);
+  }
   let waited = 0;
   function deliveryStop() {
     return state.checkTownHallDelivery(journalKey) ||
@@ -104,7 +109,10 @@ async function runTownHallSend({ state, broadcast, posts, token, fetchImpl, sign
       if (stopped) return stopped;
       const saved = posts.get(packetId);
       if (saved?.state === CHILD_POST.SENT || saved?.state === CHILD_POST.RECIPIENT_CHANGED) break;
-      if (saved?.state === CHILD_POST.UNKNOWN) return 'child-outcome-unknown';
+      if (saved?.state === CHILD_POST.UNKNOWN) {
+        if (previouslyUnknown.get(packetId) !== saved.attemptId) return 'child-outcome-unknown';
+        break;
+      }
       const content = childContent(broadcast, recipient, room.anchorMessageId, recipientsDigest, token);
       const { claimed, post } = posts.reserve(packetId);
       if (!claimed) {
@@ -135,6 +143,9 @@ async function runTownHallSend({ state, broadcast, posts, token, fetchImpl, sign
       const rateStop = await rateLimitStop(error);
       if (rateStop) return rateStop;
     }
+  }
+  for (const packetId of previouslyUnknown.keys()) {
+    if (posts.get(packetId)?.state === CHILD_POST.UNKNOWN) return 'child-recovery-required';
   }
   return null;
 }

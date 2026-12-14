@@ -174,16 +174,18 @@ function print(value) {
 
 const ordinaryHandoffInternal = createOrdinaryHandoff({ required, openState, requestGatewayRecovery, print, gatewayProcessStatus, acquireHeldLockUntilAvailable });
 
-const GENERAL_USAGE = `Usage: discord-surface <command> [options]
-
-Commands: mcp, peer-result, configure, bind, ordinary-bind, ordinary-claude-bind, rebind, unbind,
+const PUBLIC_COMMANDS = `mcp, peer-result, configure, bind, ordinary-bind, ordinary-claude-bind, rebind, unbind,
 status, compact-store, recover, board-refresh, thread-enroll, thread-open, thread-archive, provision, handoff, start, stop,
 claude-channel, claude-monitor, native-ack, native-reply, claude-reply, agent-address,
 agent-send, agent-complete, agent-withdraw, watcher-arm, watcher-send, watcher-consume, post, ordinary-post, ordinary-claude-post, claude-post,
 town-hall-send, town-hall-status, town-hall-withdraw,
 post-file-cleanup,
 native-reply-file-cleanup,
-decision-present, courier-guard, table-image, liaison draft
+decision-present, courier-guard, table-image, liaison draft`;
+
+const GENERAL_USAGE = `Usage: discord-surface <command> [options]
+
+Commands: ${PUBLIC_COMMANDS}
 
 Start options: --state-dir DIR [--courier-route-id ROUTE_ID]
 
@@ -598,7 +600,7 @@ async function main() {
     case 'liaison':
       if (subcommand !== 'draft') throw new Error('usage: liaison draft --receipt-id RECEIPT_ID');
       return liaisonDraft(args);
-    default: throw new Error('usage: mcp, peer-result, configure, bind, ordinary-bind, ordinary-claude-bind, rebind, unbind, status, compact-store, recover, board-refresh, thread-enroll, thread-open, thread-archive, provision, handoff, start, stop, claude-channel, claude-monitor, native-ack, native-reply, claude-reply, agent-address, agent-send, agent-complete, agent-withdraw, watcher-arm, watcher-send, watcher-consume, post, ordinary-post, ordinary-claude-post, claude-post, post-file-cleanup, native-reply-file-cleanup, decision-present, courier-guard, table-image, liaison draft');
+    default: throw new Error(`usage: ${PUBLIC_COMMANDS.replaceAll('\n', ' ')}`);
   }
 }
 

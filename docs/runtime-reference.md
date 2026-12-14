@@ -2158,23 +2158,27 @@ Start with `town-hall-send --town-hall CHANNEL_ID --recipients-file FILE
 --text-file FILE` and exactly one of `--deadline TIME` or `--no-deadline`.
 `TIME` is an ISO 8601 time with `Z` or a UTC offset. The sender chooses because
 a late instruction and a missed instruction can each cause harm. The recipients
-file is a regular UTF-8 JSON file of at most 2,048 bytes containing an array of
+file is a regular UTF-8 JSON file of at most 1,048,576 bytes containing an array of
 `agent-address` envelopes or their addresses. The text file is a regular UTF-8
 file of at most 10,000 bytes.
 
 The sender completes the room post before it posts to any recipient. A refusal
-in the room stops the send. A changed recipient is recorded and skipped. For a
-child whose recipient is temporarily unready or whose post Discord definitely
-refused with 400, 403 or 404, the sender records the reason and continues. An
-unknown outcome, global rate limit, 401, withdrawal
-or expiry stops the send. For a local rate limit, the sender waits as long as
-Discord asks, up to 60 seconds of waiting across the run. It stops before a wait
-that would exceed the remainder.
+or unknown outcome in the room stops the send. A changed recipient is recorded
+and skipped. For a child whose recipient is temporarily unready or whose post
+Discord definitely refused with 400, 403 or 404, the sender records the reason
+and continues. A child post that becomes unknown during the run, a live sender's
+claim, a global rate limit, a 401, withdrawal or expiry stops the send. For a
+local rate limit, the sender waits as long as Discord asks, up to 60 seconds
+across the run. It stops before a wait that would exceed the remainder.
 
 Rerun with just the caller flags and broadcast ID to use the saved plan. If you
 supply the plan flags again, the room, text, recipients and deadline must match.
-A rerun tries known unsent posts and leaves unknown posts for `recover`. The send
-exits 0 when every child was posted and 1 otherwise. **Posted is not delivered.**
+A rerun leaves child posts that were already unknown for `recover` and tries
+the other eligible unsent children. If it reaches the end with unknown
+children still awaiting recovery, it reports `child-recovery-required` as the
+stop reason. The send exits 0 when every child was posted and no child recovery
+remains, and 1 otherwise. `Posted` confirms Discord accepted the message.
+Check the recipient row for native submission or acknowledgment.
 
 `town-hall-status` reads the same progress for your broadcast without posting.
 `town-hall-withdraw` records the withdrawal once and reports for each recipient
@@ -2199,8 +2203,12 @@ For an unknown room part or child, use the `recover` command and flags printed
 with that post. They identify the broadcast ID, journal key, attempt, and either
 the room part or recipient packet ID. Use `--resolution sent` with the confirmed
 Discord message ID and matching nonce or `--resolution not_sent` when you have
-confirmed the post was never made. Recovery writes local evidence. It sends no
-message. A `not_sent` settlement makes the post eligible for the next send.
+confirmed the post was never made. The message ID must contain 1 to 20 digits
+and be unused by any other post in the broadcast, including room parts. A refused
+recovery leaves the attempt unchanged. Recovery writes local evidence and sends
+no message. A `not_sent` settlement makes the post eligible for the next send.
+Older releases cannot read the broadcast's room publication journal after
+a room part is settled as `not_sent`, even if a later send completes the room.
 
 `status` and `status --all` list unfinished broadcasts of any age under
 `townHallBroadcasts`, with recipient counts by state and whether a post needs
