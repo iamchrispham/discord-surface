@@ -44,13 +44,24 @@ function validDecisionBinding(binding: unknown): binding is InteractionBinding {
     (candidate.readiness === null || validDecisionText(candidate.readiness, 64));
 }
 
-export function bindingMatchesExpected(binding: InteractionBinding | null, expected: InteractionBinding | null): boolean {
+export type BindingIdentity = Pick<InteractionBinding,
+  'active' | 'channelId' | 'guildId' | 'provider' | 'nativeId' | 'generation' | 'sessionRoot' | 'conductorId' | 'repoKey'>;
+
+export function bindingIdentity({ active, channelId, guildId, provider, nativeId, generation, sessionRoot, conductorId, repoKey }: BindingIdentity): BindingIdentity {
+  return { active, channelId, guildId, provider, nativeId, generation, sessionRoot, conductorId, repoKey };
+}
+
+export function bindingMatchesExpected(binding: InteractionBinding | null, expected: BindingIdentity | null): boolean {
   if (!expected) return Boolean(binding?.active);
   return Boolean(binding && expected && binding.active === expected.active && binding.channelId === expected.channelId &&
     binding.guildId === expected.guildId && binding.provider === expected.provider && binding.nativeId === expected.nativeId &&
     binding.generation === expected.generation && (binding.sessionRoot || null) === (expected.sessionRoot || null) &&
     (binding.conductorId || null) === (expected.conductorId || null) &&
     (binding.repoKey || null) === (expected.repoKey || null));
+}
+
+export function activeBindingMatches(binding: InteractionBinding | null, expected: BindingIdentity | null | undefined): boolean {
+  return !!expected && Boolean(binding?.active) && bindingMatchesExpected(binding, expected);
 }
 
 export function originDetail(input: InteractionInput, binding: InteractionBinding): Record<string, unknown> {

@@ -38,6 +38,8 @@ export interface AcknowledgmentState {
   currentMessageBinding(message: AcknowledgmentMessage): AcknowledgmentBinding | null | undefined;
   receipt(discordId: string | null, kind: string, detail: unknown): void;
   settleDecisionAnswerInTransaction?(message: AcknowledgmentMessage, reached: MessageState): void;
+  deletedDecisionEvidenceTarget?(message: AcknowledgmentMessage): string | null;
+  settleDeletedDecisionEvidenceInTransaction?(message: AcknowledgmentMessage, outcome: 'submitted', source: string): { changed: boolean; detail: string } | null;
 }
 
 export interface NativeAcknowledgmentInput {
@@ -58,6 +60,8 @@ export interface NativeAcknowledgmentResult {
   recorded: boolean;
   duplicate: boolean;
   messageId: string;
+  deletedThreadId?: string;
+  detail?: string;
 }
 
 export interface AcknowledgmentWaitStopped {

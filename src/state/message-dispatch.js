@@ -1,4 +1,5 @@
-const { deletedBeforeDecisionHandOff } = require('./decision-failure-notice');
+const { HAND_OFF, retiredAnswerHandOff, deletedDecisionThread, recordLateHandOff, recordLateDecisionAccept, deletedAnswerReceived,
+  hasDispatchUncertainty } = require('./decision-failure-notice');
 
 function createMessageDispatchHandlers({
   BindingError, StaleGenerationError, AuthorizationError, MESSAGE_STATES, READINESS,
@@ -11,12 +12,14 @@ function createMessageDispatchHandlers({
   function settleAnswerHandOff(state, message, reached, options) {
     if (!message?.decisionResult && !options?.requireClickEvidence) return;
     if (HANDED_OVER.includes(reached) || (options?.deletedThread && reached === MESSAGE_STATES.AGENT_HANDLED_WITHOUT_POST)) {
-      recordAnswerHandOff(state, message.id, true, options);
+      recordAnswerHandOff(state, message.id, HAND_OFF.SUBMITTED, options);
     }
     else if (reached === MESSAGE_STATES.DISPATCH_FAILED || reached === MESSAGE_STATES.REJECTED) {
-      recordAnswerHandOff(state, message.id, false, options);
+      const retired = options?.deletedThread ? deletedDecisionThread(state, message, MESSAGE_STATES) : null;
+      recordAnswerHandOff(state, message.id, retired?.outcome ?? HAND_OFF.REJECTED, options);
     } else if (reached === MESSAGE_STATES.REPLY_FAILED) {
-      recordAnswerHandOff(state, message.id, !deletedBeforeDecisionHandOff(state, message, MESSAGE_STATES), options);
+      const retired = retiredAnswerHandOff(state, message, MESSAGE_STATES);
+      recordAnswerHandOff(state, message.id, retired ?? HAND_OFF.SUBMITTED, retired ? { ...options, deletedThread: true } : options);
     }
   }
 
@@ -158,7 +161,10 @@ function createMessageDispatchHandlers({
         return this.getMessage(messageId);
       }
       if (message.state !== MESSAGE_STATES.DISPATCHING) {
-        settleAnswerHandOff(this, message, message.state, { reportUnreadable: false });
+        recordLateDecisionAccept(this, message);
+        if (!this.settleDeletedDecisionEvidenceInTransaction(message, HAND_OFF.SUBMITTED, 'native-accept')) {
+          settleAnswerHandOff(this, message, message.state, { reportUnreadable: false });
+        }
         return message;
       }
       this.db.prepare('UPDATE messages SET state=?, observer_cursor=?, observer_marker=?, error=NULL, updated_at=? WHERE discord_id=? AND state=?')
@@ -207,6 +213,13 @@ function createMessageDispatchHandlers({
     return this.transition(messageId, MESSAGE_STATES.DISPATCHING, MESSAGE_STATES.DISPATCH_FAILED, 'dispatch-failed', error);
   },
 
+  settleDeletedDecisionEvidenceInTransaction(message, outcome, source) {
+    const result = recordLateHandOff(this, message, MESSAGE_STATES, outcome, source);
+    if (!result) return null;
+    recordAnswerHandOff(this, message.id, result.outcome, { deletedThread: true, reportUnreadable: false });
+    return { ...result, detail: result.outcome === HAND_OFF.SUBMITTED ? deletedAnswerReceived(result.threadId) : undefined };
+  },
+
   settleAnswerHandOffInTransaction(message, reached, click) {
     if (typeof message !== 'string') {
       settleAnswerHandOff(this, message, reached);
@@ -228,11 +241,13 @@ function createMessageDispatchHandlers({
     }
   },
 
-  decisionRecoveryWork(channelIds) {
+  decisionRecoveryWork(channelIds, retiredOnly = false) {
     // Hold the write lock while applying answer evidence against the shared journal snapshot.
     return this.transaction(() => {
       const unreadable = [];
-      return this.listDecisionPendingWork().filter(click => {
+      const { pending, retired } = this.listDecisionRecoveryClicks();
+      if (retiredOnly) return { pending: [], retired };
+      const remaining = pending.filter(click => {
         if (channelIds && !channelIds.has(click.channelId) && !channelIds.has(click.binding.channelId)) return false;
         if (!click.nativeReturn) return true;
         const binding = this.getBinding(click.binding.channelId);
@@ -242,6 +257,7 @@ function createMessageDispatchHandlers({
         settleAnswerHandOff(this, message, message.state, { click, reportUnreadable: false });
         return !click.projectionOutcome;
       });
+      return { pending: remaining, retired };
     });
   },
 
@@ -261,7 +277,10 @@ function createMessageDispatchHandlers({
       const message = this.getMessage(messageId);
       if (!message) throw new BindingError('message is unknown');
       if (message.state !== expected) {
-        settleAnswerHandOff(this, message, message.state, { reportUnreadable: false });
+        const refused = expected === MESSAGE_STATES.DISPATCHING && [MESSAGE_STATES.ACCEPTED, MESSAGE_STATES.DISPATCH_FAILED].includes(next);
+        if (!refused || !this.settleDeletedDecisionEvidenceInTransaction(message, HAND_OFF.REJECTED, kind)) {
+          settleAnswerHandOff(this, message, message.state, { reportUnreadable: false });
+        }
         return message;
       }
       let transitionNext = next;
@@ -271,8 +290,8 @@ function createMessageDispatchHandlers({
         transitionKind = 'dispatch-uncertain-after-forward-claim';
       }
       // Every write of `uncertain` leaves a `dispatch-uncertain*` receipt: such an attempt may have queued the message.
-      if (transitionNext === MESSAGE_STATES.DISPATCH_FAILED && (this.hasCourierForwardClaim(messageId) ||
-        this.db.prepare("SELECT 1 FROM receipts WHERE discord_id=? AND kind LIKE 'dispatch-uncertain%' LIMIT 1").get(messageId))) {
+      if (transitionNext === MESSAGE_STATES.DISPATCH_FAILED &&
+          (this.hasCourierForwardClaim(messageId) || hasDispatchUncertainty(this, messageId))) {
         transitionNext = MESSAGE_STATES.UNCERTAIN;
         transitionKind = 'dispatch-refused-after-uncertain';
       }

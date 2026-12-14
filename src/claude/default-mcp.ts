@@ -94,9 +94,11 @@ export function createDefaultMcp({ nativeId, state }: { nativeId: string; state:
     }
     if (params.name !== 'reply') throw new Error('unknown Claude channel tool');
     const reply = { provider: 'claude' as const, messageId: args.messageId as string, nativeId, generation: args.generation as number };
-    const fileManifest = args.files === undefined ? null : prepareReplyFiles(state, { ...reply, text: args.text as string }, args.files);
+    const message = args.files === undefined ? null : state.getMessage(reply.messageId);
+    const fileManifest = args.files === undefined || (message && state.deletedDecisionEvidenceTarget?.(message))
+      ? null : prepareReplyFiles(state, { ...reply, text: args.text as string }, args.files);
     const result = state.recordNativeReply({ ...reply, text: args.text as string, ...(fileManifest ? { fileManifest } : {}) });
-    return { content: [{ type: 'text', text: result.duplicate ? 'Already recorded.' : 'Recorded.' }] };
+    return { content: [{ type: 'text', text: result.detail ?? (result.duplicate ? 'Already recorded.' : 'Recorded.') }] };
   });
   mcp.transportFactory = () => new StdioServerTransport();
   return mcp;

@@ -20,11 +20,11 @@ import {
   type DecisionStateStore,
   type DecisionTransportOutcome,
   type DecisionWinnerSource,
-  type JournalRow,
   type MutableClick,
   type MutablePresentation,
   type Snapshot
 } from './types';
+import { journalRows, type DecisionJournalScope } from './journal-reads';
 import * as path from 'node:path';
 
 const BINDING_KEYS: readonly (keyof DecisionBinding)[] = [
@@ -40,7 +40,6 @@ const BINDING_KEYS: readonly (keyof DecisionBinding)[] = [
   'generation'
 ];
 
-const RECEIPT_KIND_VALUES = Object.values(DECISION_RECEIPT_KINDS) as DecisionReceiptKind[];
 const TRANSPORT_OUTCOME_VALUES = Object.values(DECISION_TRANSPORT_OUTCOMES) as DecisionTransportOutcome[];
 const WINNER_SOURCE_VALUES = Object.values(DECISION_WINNER_SOURCES) as DecisionWinnerSource[];
 const NATIVE_OUTCOME_VALUES = Object.values(DECISION_NATIVE_OUTCOMES) as DecisionNativeOutcome[];
@@ -177,12 +176,6 @@ export function parseDetail(value: unknown): Record<string, unknown> | null {
   }
 }
 
-export function journal(state: DecisionStateStore): JournalRow[] {
-  const placeholders = RECEIPT_KIND_VALUES.map(() => '?').join(', ');
-  return state.db.prepare('SELECT id, kind, detail, created_at FROM receipts WHERE kind IN (' + placeholders + ') ORDER BY id')
-    .all<JournalRow>(...RECEIPT_KIND_VALUES);
-}
-
 export function append(state: DecisionStateStore, kind: DecisionReceiptKind, detail: Record<string, unknown>): void {
   state.receipt(null, kind, { journal: DECISION_JOURNAL, ...detail });
 }
@@ -206,11 +199,11 @@ export function mutableClickOutput(click: MutableClick): DecisionClick {
   };
 }
 
-export function snapshot(state: DecisionStateStore): Snapshot {
+export function snapshot(state: DecisionStateStore, scope?: DecisionJournalScope): Snapshot {
   const presentations = new Map<string, MutablePresentation>();
   const clicks = new Map<string, MutableClick>();
-  const retired = new Set<MutableClick>();
-  for (const row of journal(state)) {
+  const retired = new Map<MutableClick, string>();
+  for (const row of journalRows(state, scope)) {
     const detail = parseDetail(row.detail);
     if (!detail) continue;
     const presentationId = typeof detail.presentationId === 'string' ? detail.presentationId : null;
@@ -315,7 +308,7 @@ export function snapshot(state: DecisionStateStore): Snapshot {
       click.state = materialized ? DECISION_STATES.MATERIALIZED_PROJECTION_PENDING : DECISION_STATES.CLAIM_ONLY;
       click.updatedAt = row.created_at;
     } else if (row.kind === DECISION_RECEIPT_KINDS.THREAD_RETIREMENT) {
-      retired.add(click);
+      if (!retired.has(click)) retired.set(click, row.created_at);
       click.updatedAt = row.created_at;
     } else if (row.kind === DECISION_RECEIPT_KINDS.PROJECTION_OUTCOME) {
       click.projectionOutcome = outcome(detail.outcome);
@@ -358,7 +351,7 @@ export function snapshot(state: DecisionStateStore): Snapshot {
       click.updatedAt = row.created_at;
     }
   }
-  for (const click of retired) click.state = DECISION_STATES.TERMINAL;
+  for (const click of retired.keys()) click.state = DECISION_STATES.TERMINAL;
   return { presentations, clicks, retired };
 }
 
@@ -368,7 +361,8 @@ function stateAfterHandOff(handOff: DecisionState, projection: DecisionTransport
 }
 
 export function presentationFor(state: DecisionStateStore, presentationId: string): MutablePresentation | null {
-  return snapshot(state).presentations.get(text(presentationId, 'presentationId', 256)) || null;
+  const id = text(presentationId, 'presentationId', 256);
+  return snapshot(state, { presentationId: id }).presentations.get(id) || null;
 }
 
 export function normalizePresentationLookup(value: DecisionPresentationLookupInput): DecisionPresentationLookupInput {
@@ -402,7 +396,8 @@ export function findPresentation(
 }
 
 export function clickFor(state: DecisionStateStore, interactionId: string): MutableClick | null {
-  return snapshot(state).clicks.get(text(interactionId, 'interactionId', 256)) || null;
+  const id = text(interactionId, 'interactionId', 256);
+  return snapshot(state, { interactionId: id }).clicks.get(id) || null;
 }
 
 export function sameCanonical(left: DecisionCanonicalResult, right: DecisionCanonicalResult): boolean {

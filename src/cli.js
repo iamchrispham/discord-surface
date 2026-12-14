@@ -380,6 +380,7 @@ async function compactStoreCommand(args) {
 }
 
 function status(args) {
+  const { deletedDecisionStatus } = require('./state/decision-failure-notice');
   if (Object.hasOwn(args, 'all') && args.all !== true) throw new Error('--all takes no value');
   const messageId = Object.hasOwn(args, 'message-id') ? required(args, 'message-id') : null;
   if (messageId && args.all) throw new Error('--message-id and --all cannot be used together');
@@ -390,17 +391,19 @@ function status(args) {
       if (!message) throw new BindingError('message is unknown');
       const { state: messageState, replyMessageId } = message;
       const [held] = messageState === MESSAGE_STATES.UNCERTAIN ? state.listUncertainHolds(messageId) : [];
+      const answerDelivery = deletedDecisionStatus(state, message, MESSAGE_STATES);
       const uncertainty = held?.holdReleasedAt ? { holdReleasedAt: held.holdReleasedAt, uncertainNotice: held } : held && { held };
       return print({ messageId, state: messageState, delivered: messageState === MESSAGE_STATES.REPLIED && Boolean(replyMessageId), replyMessageId,
-        ...uncertainty });
+        ...uncertainty, ...(answerDelivery ? { answerDelivery } : {}) });
     }
     const { config, readiness, bindings, held, heldSessions, releasedUncertain, endedFailureNotices,
-      window, messages, receipts, courierDeliveries } = state.statusHistory({ all: args.all === true });
+      failedDeletedDecisionAnswers, window, messages, receipts, courierDeliveries } = state.statusHistory({ all: args.all === true });
     const { listUnfinishedTownHalls } = require('../dist/state/town-hall-journal/progress');
     const { StateCorruptError, discordNonce } = require('./state');
     const townHallBroadcasts = listUnfinishedTownHalls({ StateCorruptError, BindingError, discordNonce }, state, MESSAGE_STATES, Date.now());
     print({ config, gateway: gatewayProcessStatus(pathsFor(args)), readiness, bindings, held, heldSessions,
-      ...(releasedUncertain ? { releasedUncertain } : {}), endedFailureNotices, window, messages, receipts, courierDeliveries,
+      ...(releasedUncertain ? { releasedUncertain } : {}), endedFailureNotices,
+      ...(failedDeletedDecisionAnswers ? { failedDeletedDecisionAnswers } : {}), window, messages, receipts, courierDeliveries,
       ...(townHallBroadcasts.length ? { townHallBroadcasts } : {}) });
   }
   finally { state.close(); }

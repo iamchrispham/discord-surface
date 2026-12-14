@@ -47,6 +47,7 @@ function courierInput(args, dependencies = {}) {
   // A relative database path would silently depend on the caller's cwd; refuse it
   // rather than resolving it.
   if (!path.isAbsolute(db)) throw new Error('--db must be an absolute path');
+  require('./state/store-open').refuseNonRegularStoreFiles(db);
   const stat = fs.statSync(db);
   if (!stat.isFile() || stat.size === 0) throw new Error('courier state database is missing');
 

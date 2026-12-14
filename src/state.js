@@ -17,10 +17,8 @@ const { WATCHER_NOTICE_PREFIX, validateWatcherNotice } = require('./watcher-noti
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
-const { pathToFileURL } = require('node:url');
-const { DatabaseSync } = require('node:sqlite');
 const { assertNoStoreMaintenance } = require('./state/maintenance-lock');
-const { withinStoreReadDeadline } = require('./state/store-read-deadline');
+const { openStore, refuseNonRegularStoreFiles } = require('./state/store-open');
 const { normalizeAttachments } = require('./attachments');
 const { deserializeReplyContext } = require('./reply-context');
 const { ORDINARY_RECEIPT_KINDS } = require('./ordinary/constants');
@@ -177,7 +175,9 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const { REPLY_LIMIT, splitReply } = require('./reply-text');
 
 const { StateCorruptError } = require('./state/errors');
-const statusHistoryHandlers = createStatusHistoryHandlers({ ACTIVE_STATES, DECISION_RECEIPT_KINDS, StateCorruptError, DecisionError, compareDiscordIds });
+const statusHistoryHandlers = createStatusHistoryHandlers({
+  ACTIVE_STATES, MESSAGE_STATES, DECISION_RECEIPT_KINDS, StateCorruptError, DecisionError, compareDiscordIds
+});
 class BindingError extends Error {}
 const configurationHandlers = createConfigurationHandlers({ assertText, BindingError });
 class AuthorizationError extends Error {}
@@ -538,10 +538,13 @@ const bindingLifecycleHandlers = createBindingLifecycleHandlers({
   threadEnrollmentHandlers
 });
 
+const { assertDecisionAnswerRecoverable, LATE_DECISION_ACCEPT } = require('./state/decision-failure-notice');
+const { MESSAGE_RECOVERY_RESOLUTIONS } = require('./state/message-recovery-resolutions');
 const messageRecoveryHandlers = createMessageRecoveryHandlers({
   boardRefreshHandlers, topicPublicationHandlers, decisionHandlers, courierRouteHandlers, MESSAGE_STATES, COURIER_OUTCOMES,
   COURIER_RECEIPT_KINDS, TRANSPORT_RECEIPT_OUTCOME, TRANSPORT_RECEIPT_ATTEMPT, INTERACTION_TRANSPORT, INTERACTION_ORIGIN,
   DISPATCH_CLAIM_RECEIPT, isListenerRefusalText, parseJson, withMessageId, now, BindingError,
+  assertDecisionAnswerRecoverable, MESSAGE_RECOVERY_RESOLUTIONS, LATE_DECISION_ACCEPT,
   holdReleaseResolution: HOLD_RELEASE.resolution, releaseUncertainHold
 });
 const provisionIntentHandlers = createProvisionIntentHandlers({ assertProvider, assertUuid, assertConductorId, assertRepoKey, assertText, assertEndpoint, BindingError, now });
@@ -549,6 +552,8 @@ const provisionIntentHandlers = createProvisionIntentHandlers({ assertProvider, 
 class SurfaceState {
   constructor(dbPath, options = {}) {
     if (!path.isAbsolute(dbPath)) throw new TypeError('dbPath must be absolute');
+    // Before the missing-store check, which would report a FIFO at the store path as a missing store.
+    refuseNonRegularStoreFiles(dbPath);
     const existed = fs.existsSync(dbPath) && fs.statSync(dbPath).size > 0;
     const readOnly = options.readOnly === true;
     this.refusalTick = options.refusalTick || refusalTick;
@@ -557,12 +562,9 @@ class SurfaceState {
     const initializeFile = !readOnly && !existingOnly;
     if ((requireCurrentSchema || readOnly) && !existed) throw new StateCorruptError('state database is missing');
     if (initializeFile) ensurePrivateDir(path.dirname(dbPath));
-    const filename = existingOnly && !readOnly ? `${pathToFileURL(dbPath).href}?mode=rw` : dbPath;
     try {
-      const open = () => new DatabaseSync(filename, { readOnly });
-      // Only the open: the schema check after it reads the whole store, and its time grows with the store.
-      this.db = readOnly && options.readDeadline
-        ? withinStoreReadDeadline(options.readDeadline.command, open, options.readDeadline.timeoutMs) : open();
+      // A deadline covers only the open and its first read: the schema check after it reads the whole store, and its time grows with the store.
+      this.db = openStore(dbPath, { readOnly, existingOnly, readDeadline: options.readDeadline });
       // Checked after the open so compaction's open-file scan sees any opener that passed this check.
       assertNoStoreMaintenance(dbPath);
       this.db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
@@ -723,7 +725,13 @@ class SurfaceState {
   }
 
   unbind(channelId, options) {
-    return bindingLifecycleHandlers.unbind.call(this, channelId, options);
+    const unbound = bindingLifecycleHandlers.unbind.call(this, channelId, options);
+    try {
+      for (const { line } of this.retireDeletedAnswerFailures(channelId)) process.stderr.write(`discord-surface: ${line}\n`);
+    } catch {
+      process.stderr.write(`discord-surface: could not clear retired decision answer failures for ${channelId}\n`);
+    }
+    return unbound;
   }
 
   getBinding(channelId) {
@@ -1211,6 +1219,18 @@ class SurfaceState {
     return decisionHandlers.retiredThreadAnswers(this);
   }
 
+  listDecisionRecoveryClicks() {
+    return decisionHandlers.recoveryClicks(this);
+  }
+
+  recordDeletedAnswerFailure(answer, error, now) {
+    return require('../dist/state/decision/deleted-answer-failures').recordDeletedAnswerFailure(this, answer, error, now);
+  }
+
+  retireDeletedAnswerFailures(channelId) {
+    return require('../dist/state/decision/deleted-answer-failures').retireDeletedAnswerFailures(this, channelId);
+  }
+
   getTransportReceipt(messageId, transport = null) { return transportReceiptHandlers.getTransportReceipt.apply(this, arguments); }
 
   beginTransportReceipt(messageId, options = {}) { return transportReceiptHandlers.beginTransportReceipt.apply(this, arguments); }
@@ -1269,8 +1289,10 @@ class SurfaceState {
   markDispatchFailed(messageId, error) { return messageDispatchHandlers.markDispatchFailed.apply(this, arguments); }
 
   settleDecisionAnswerInTransaction(message, reached, click) { return messageDispatchHandlers.settleAnswerHandOffInTransaction.call(this, message, reached, click); }
+  settleDeletedDecisionEvidenceInTransaction(message, outcome, source) { return messageDispatchHandlers.settleDeletedDecisionEvidenceInTransaction.call(this, message, outcome, source); }
+  deletedDecisionEvidenceTarget(message) { return require('./state/decision-failure-notice').deletedEvidenceTarget(this, message, MESSAGE_STATES); }
 
-  decisionRecoveryWork(channelIds) { return messageDispatchHandlers.decisionRecoveryWork.call(this, channelIds); }
+  decisionRecoveryWork(channelIds, retiredOnly) { return messageDispatchHandlers.decisionRecoveryWork.call(this, channelIds, retiredOnly); }
 
   countListenerRefusals(messageId, status) { return messageDispatchHandlers.countListenerRefusals.apply(this, arguments); }
 

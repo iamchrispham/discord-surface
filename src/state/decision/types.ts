@@ -322,6 +322,18 @@ export interface DecisionTransitionResult {
   reason?: DecisionReason;
   existingInteractionId?: string;
   click: DecisionClick | null;
+  recordedFailureLine?: string;
+}
+
+export interface RetiredDecisionAnswer {
+  click: DecisionClick;
+  threadDeletedAt: string;
+  presentation: DecisionPresentation | null;
+}
+
+export interface DecisionRecoveryClicks {
+  pending: DecisionClick[];
+  retired: RetiredDecisionAnswer[];
 }
 
 export interface DecisionHandlers {
@@ -344,7 +356,8 @@ export interface DecisionHandlers {
     { clicks: Map<string, DecisionClick>; pendingIds: string[] };
   recordRetiredClick(state: DecisionStateStore, click: DecisionClick): void;
   retiredThreadAnswers(state: DecisionStateStore): DecisionClick[];
-  recordAnswerHandOff(state: DecisionStateStore, interactionId: string, delivered: boolean,
+  recoveryClicks(state: DecisionStateStore): DecisionRecoveryClicks;
+  recordAnswerHandOff(state: DecisionStateStore, interactionId: string, outcome: DecisionNativeOutcome,
     options?: { click?: DecisionClick | null; reportUnreadable?: boolean; requireClickEvidence?: boolean; deletedThread?: boolean }): void;
   pendingWork(state: DecisionStateStore): DecisionClick[];
 }
@@ -404,5 +417,5 @@ export interface MutableClick {
 export interface Snapshot {
   presentations: Map<string, MutablePresentation>;
   clicks: Map<string, MutableClick>;
-  retired: Set<MutableClick>;
+  retired: Map<MutableClick, string>;
 }
