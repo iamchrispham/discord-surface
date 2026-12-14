@@ -72,6 +72,7 @@ function townHallAddress(channelId, nativeId) {
 function townHallPlan(broadcastId) {
   return {
     broadcastId,
+    deadlineAt: null,
     townHall: { guildId: '100', channelId: '900' },
     source: townHallAddress('200', TOWN_HALL_SOURCE_NATIVE),
     recipients: [townHallAddress('300', TOWN_HALL_NATIVE)],

@@ -351,7 +351,7 @@ const STORE_OPENS = {
   'src/cli/ordinary-handoff.js': [1, 0, READ_WRITE],
   'src/cli/peer-result.js': [1, 1, BOUNDED],
   'src/cli/provision-commands.js': [1, 0, READ_WRITE],
-  'src/cli/recovery-commands.js': [3, 0, READ_WRITE],
+  'src/cli/recovery-commands.js': [2, 0, READ_WRITE],
   'src/cli/runtime-lifecycle.js': [2, 0, READ_WRITE],
   'src/cli/ticket-thread-commands.js': [2, 0, READ_WRITE],
   'src/cli/town-hall-commands.js': [1, 0, READ_WRITE],
@@ -361,7 +361,7 @@ const STORE_OPENS = {
   'src/ordinary-bind/codex.js': [3, 0, READ_WRITE],
   'src/ordinary-bind/index.js': [3, 0, READ_WRITE],
   'src/peer/server.js': [1, 0, READ_WRITE],
-  'src/state.js': [2, 1, 'its read-only open is bounded when the caller passes readDeadline; its read-write open is every other command\'s, see READ_WRITE'],
+  'src/state.js': [1, 1, 'one open serves read-write callers and read-only callers, with a bound when a read-only caller passes readDeadline'],
   'src/state/store-compaction.js': [5, 5, BOUNDED]
 };
 

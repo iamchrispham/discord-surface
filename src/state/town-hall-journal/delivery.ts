@@ -1,8 +1,8 @@
 import { validAddress } from '../../agent-message';
 import { PEER_DESTINATION_STATES, peerDestinationState } from '../../peer/resolution';
 import type { TownHallAddress } from '../../peer/town-hall-plan';
-import { townHallDeliveryRefusal } from './delivery-policy';
-import { endTownHallHold, listTownHallHolds, TOWN_HALL_HOLD_END } from './held-children';
+import { hasTownHallWithdrawal, townHallDeliveryRefusal } from './delivery-policy';
+import { endTownHallHold, listTownHallHolds, TOWN_HALL_HOLD_END, TOWN_HALL_HOLD_RECEIPT } from './held-children';
 import { deriveTownHallJournalKey } from './key';
 import { readTownHallBroadcastInTransaction } from './repository';
 import {
@@ -12,7 +12,7 @@ import {
 
 type Message = { id: string; state: string };
 type DeliveryStore = TownHallJournalStateStore & {
-  getMessage(id: string): Message | null;
+  readMessages(ids: string[], unreadable: { messageId: string }[]): Message[];
   getAgentMessage(id: string): { townHallChild?: { journalKey: string } } | null;
   hasNativeAcknowledgment(message: Message): boolean;
   hasCourierForwardClaim(id: string): boolean;
@@ -21,12 +21,13 @@ type MessageStates = Record<'ACCEPTED' | 'REJECTED' | 'DISPATCHING' | 'UNCERTAIN
   'REPLY_READY' | 'REPLYING' | 'REPLIED' | 'REPLY_FAILED' | 'REPLY_UNKNOWN' | 'AGENT_HANDLED_WITHOUT_POST', string>;
 type SavedHold = ReturnType<typeof listTownHallHolds>[number];
 
-const WITHDRAWAL_STATES = {
+export const WITHDRAWAL_STATES = {
   STOPPED: 'withdrawn',
   POSSIBLY_DELIVERED: 'possibly-delivered',
   IN_SESSION: 'in-session',
   ENDED: 'ended'
 } as const;
+type WithdrawalState = typeof WITHDRAWAL_STATES[keyof typeof WITHDRAWAL_STATES];
 
 function checkTownHallDeliveryInTransaction(deps: TownHallJournalDependencies, state: TownHallJournalStateStore, key: string, now: number) {
   let broadcast;
@@ -88,8 +89,32 @@ export function stopTownHallDispatch(
 
 function withdrawalMessages(state: DeliveryStore, key: string) {
   const rows = state.db.prepare(`SELECT discord_id, json_extract(detail, '$.packet.id') AS packet_id
-    FROM receipts WHERE kind='agent-message' AND json_extract(detail, '$.townHallChild.journalKey')=? ORDER BY id`).all(key);
-  return new Map(rows.map(row => [String(row.packet_id), state.getMessage(String(row.discord_id))]));
+    FROM receipts WHERE kind='agent-message' AND json_extract(detail, '$.townHallChild.journalKey')=? ORDER BY id`)
+    .all<{ packet_id: string; discord_id: string }>(key);
+  const idsByPacket = new Map(rows.map(row => [row.packet_id, row.discord_id]));
+  const unreadable: { messageId: string }[] = [];
+  const messagesById = new Map(state.readMessages([...idsByPacket.values()], unreadable).map(message => [message.id, message]));
+  const unreadableIds = new Set(unreadable.map(row => row.messageId));
+  return { idsByPacket, messagesById, unreadableIds };
+}
+
+function withdrawalEndings(state: DeliveryStore, packetIds: string[]) {
+  const recipients = JSON.stringify(packetIds);
+  const rows = state.db.prepare(`SELECT json_extract(detail, '$.childId') AS packetId,
+      json_extract(detail, '$.messageId') AS messageId, json_extract(detail, '$.ending') AS ending, id
+    FROM receipts WHERE kind=? AND json_valid(detail)
+      AND json_extract(detail, '$.ending')<>?
+      AND json_extract(detail, '$.childId') IN (SELECT value FROM json_each(?))
+    UNION ALL
+    SELECT json_extract(detail, '$.endedTownHallChildId'), json_extract(detail, '$.discordId'), ?, id
+    FROM receipts WHERE kind='intake-rejected' AND json_valid(detail)
+      AND json_extract(detail, '$.townHallRefusal')=?
+      AND json_extract(detail, '$.endedTownHallChildId') IN (SELECT value FROM json_each(?))
+    ORDER BY id`).all<{ packetId: string; messageId: string | null; ending: string }>(
+    TOWN_HALL_HOLD_RECEIPT, TOWN_HALL_HOLD_END.DELIVERED, recipients,
+    TOWN_HALL_CHILD_REFUSALS.EXPIRED, TOWN_HALL_CHILD_REFUSALS.EXPIRED, recipients
+  );
+  return new Map(rows.map(row => [row.packetId, row]));
 }
 
 export function withdrawTownHallBroadcast(
@@ -104,20 +129,25 @@ export function withdrawTownHallBroadcast(
     if (!broadcast || peerDestinationState(state, broadcast.plan.source, null, null, true) === PEER_DESTINATION_STATES.UNBOUND) {
       throw new deps.BindingError('town-hall withdrawal requires the current broadcast source');
     }
-    const kind = TOWN_HALL_JOURNAL_RECEIPTS.WITHDRAWAL_PREFIX + key;
-    const recorded = state.db.prepare('SELECT 1 FROM receipts WHERE kind=? LIMIT 1').all(kind).length === 0;
+    const recorded = !hasTownHallWithdrawal(state, key);
     const now = Date.now();
-    if (recorded) state.receipt(null, kind, { version: 1, journalKey: key, withdrawnAt: now });
+    if (recorded) state.receipt(null, TOWN_HALL_JOURNAL_RECEIPTS.WITHDRAWAL_PREFIX + key,
+      { version: 1, journalKey: key, withdrawnAt: now });
     const holds = new Map(listTownHallHolds(state).map(hold => [hold.record.childId, hold]));
-    const messages = withdrawalMessages(state, key);
+    const { idsByPacket, messagesById, unreadableIds } = withdrawalMessages(state, key);
+    const endings = withdrawalEndings(state, broadcast.recipients.map(({ packetId }) => packetId));
     const inSession = [states.SUBMITTED, states.REPLY_READY, states.REPLYING, states.REPLIED,
       states.REPLY_FAILED, states.REPLY_UNKNOWN, states.AGENT_HANDLED_WITHOUT_POST];
     const recipients = broadcast.recipients.map(({ packetId, target }) => {
       const hold = holds.get(packetId);
       if (recorded && hold) endTownHallHold(state, hold, TOWN_HALL_HOLD_END.WITHDRAWN, TOWN_HALL_HOLD_END.WITHDRAWN);
-      const message = messages.get(packetId);
-      let status = WITHDRAWAL_STATES.STOPPED as typeof WITHDRAWAL_STATES[keyof typeof WITHDRAWAL_STATES];
-      if (message) {
+      const messageId = idsByPacket.get(packetId);
+      const message = messageId === undefined ? undefined : messagesById.get(messageId);
+      const ending = endings.get(packetId);
+      let status: WithdrawalState = WITHDRAWAL_STATES.STOPPED;
+      if (messageId !== undefined && unreadableIds.has(messageId)) {
+        status = WITHDRAWAL_STATES.POSSIBLY_DELIVERED;
+      } else if (message) {
         if (inSession.includes(message.state) || state.hasNativeAcknowledgment(message)) status = WITHDRAWAL_STATES.IN_SESSION;
         else if ([states.DISPATCHING, states.UNCERTAIN].includes(message.state) || state.hasCourierForwardClaim(message.id)) {
           status = WITHDRAWAL_STATES.POSSIBLY_DELIVERED;
@@ -127,8 +157,10 @@ export function withdrawTownHallBroadcast(
           .all(message.id, TOWN_HALL_JOURNAL_RECEIPTS.DELIVERY_ENDED, TOWN_HALL_CHILD_REFUSALS.WITHDRAWN).length) {
           status = WITHDRAWAL_STATES.ENDED;
         }
+      } else if (!hold && ending && ending.ending !== TOWN_HALL_HOLD_END.WITHDRAWN) {
+        status = WITHDRAWAL_STATES.ENDED;
       }
-      return { packetId, target, messageId: message?.id ?? hold?.record.messageId ?? null, status };
+      return { packetId, target, messageId: messageId ?? hold?.record.messageId ?? ending?.messageId ?? null, status };
     });
     return { recorded, recipients };
   });

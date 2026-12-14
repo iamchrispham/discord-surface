@@ -8,6 +8,7 @@ const { SurfaceState, MESSAGE_STATES } = require('../src/state');
 const { recordNativeAcknowledgment } = require('../src/acknowledgment');
 const { dispatchAndObserve } = require('../src/native');
 const { townHallRecipientsDigest } = require('../dist/peer/town-hall-plan');
+const { listTownHallHolds } = require('../dist/state/town-hall-journal/held-children');
 const { enrollChild } = require('./agent-message-fixtures');
 const { TARGET, SOURCE, TOKEN, openStore, bindSource, bindTarget, broadcastInput, childFor,
   childEvent, publishRoom } = require('./helpers/town-hall-receiving');
@@ -87,6 +88,7 @@ test('time between authorization and a dispatch claim ends the child and frees l
   assert.equal(later.accepted, true);
   assert.equal(state.claimDispatch('1003').claimed, true);
   assert.equal(state.statusHistory({ all: true }).messages.find(message => message.id === '1001').error, 'expired');
+  assert.equal(state.withdrawTownHallBroadcast(source, 'b1').recipients[0].status, 'ended');
 });
 
 test('a late arrival is a final refusal even when the publication is incomplete', t => {
@@ -102,44 +104,108 @@ test('a late arrival is a final refusal even when the publication is incomplete'
   publishRoom(state, broadcast.journalKey, '5000');
   assert.equal(accept(state, broadcast, '1002').accepted, false);
   assert.equal(rows(state, 'intake-rejected').length, 1);
+  const { recipients } = state.withdrawTownHallBroadcast(source, 'b1');
+  assert.deepEqual([recipients[0].status, recipients[0].messageId], ['ended', '1001']);
 });
+
+for (const expired of [true, false]) {
+  test(`withdrawal reports a hold ${expired ? 'expired' : 'finally refused'} earlier as ended`, t => {
+    const { state, source, target } = fixture(t);
+    t.mock.timers.enable({ apis: ['Date'], now: NOW });
+    const { broadcast } = state.createTownHallBroadcast(broadcastInput(source, target, {
+      deadlineAt: expired ? NOW + 1 : null
+    }));
+    assert.equal(accept(state, broadcast).accepted, false);
+    const [hold] = listTownHallHolds(state);
+    assert.ok(hold);
+    if (expired) {
+      t.mock.timers.tick(1);
+      assert.equal(state.expireTownHallHolds([hold]).size, 1);
+    } else {
+      publishRoom(state, broadcast.journalKey, '5001');
+      assert.equal(state.acceptDiscordMessage(hold.record.event, { agentToken: TOKEN, townHallReplay: hold }).accepted, false);
+    }
+    assert.equal(rows(state, 'town-hall-hold-ended').at(-1).ending, expired ? 'expired' : 'final-refusal');
+    assert.deepEqual(listTownHallHolds(state), []);
+
+    const answer = state.withdrawTownHallBroadcast(source, 'b1');
+    assert.equal(answer.recorded, true);
+    assert.deepEqual([answer.recipients[0].status, answer.recipients[0].messageId], ['ended', '1001']);
+    const receipts = state.listReceipts();
+    assert.deepEqual(state.withdrawTownHallBroadcast(source, 'b1'), { ...answer, recorded: false });
+    assert.deepEqual(state.listReceipts(), receipts);
+  });
+}
 
 test('withdrawal ends held and accepted children and reports dispatching, uncertain and submitted custody', t => {
   const { state, source, target, dir } = fixture(t);
   const recipients = [target];
-  for (let index = 1; index <= 5; index++) {
+  for (let index = 1; index <= 6; index++) {
     const address = { ...TARGET, channelId: String(200 + index), nativeId: `22222222-2222-4222-8222-22222222222${index + 2}` };
     recipients.push(bindTarget({ state, dir }, address, String(300 + index)));
   }
   const { broadcast } = state.createTownHallBroadcast(broadcastInput(source, target, { recipients }));
   publishRoom(state, broadcast.journalKey, '5000');
   assert.equal(accept(state, broadcast, '1001', 0, null).accepted, false);
-  for (let index = 1; index <= 4; index++) assert.equal(accept(state, broadcast, String(1001 + index), index).accepted, true);
-  for (const id of ['1003', '1004', '1005']) assert.equal(state.claimDispatch(id).claimed, true);
+  for (let index = 1; index <= 5; index++) assert.equal(accept(state, broadcast, String(1001 + index), index).accepted, true);
+  for (const id of ['1003', '1004', '1005', '1006']) assert.equal(state.claimDispatch(id).claimed, true);
   state.markUncertain('1004', new Error('lost outcome'));
   state.markSubmitted('1005');
-  const submitted = state.getMessage('1005');
-  recordNativeAcknowledgment(state, { provider: submitted.provider, messageId: submitted.id,
-    nativeId: submitted.nativeId, generation: submitted.generation });
+  const acknowledged = state.getMessage('1006');
+  assert.equal(recordNativeAcknowledgment(state, { provider: acknowledged.provider, messageId: acknowledged.id,
+    nativeId: acknowledged.nativeId, generation: acknowledged.generation }).recorded, true);
   assert.throws(() => state.withdrawTownHallBroadcast(target, 'b1'), /requires the current broadcast source/);
 
   const result = state.withdrawTownHallBroadcast(source, 'b1');
   assert.equal(result.recorded, true);
   assert.deepEqual(result.recipients.map(child => child.status),
-    ['withdrawn', 'withdrawn', 'possibly-delivered', 'possibly-delivered', 'in-session', 'withdrawn']);
+    ['withdrawn', 'withdrawn', 'possibly-delivered', 'possibly-delivered', 'in-session', 'in-session', 'withdrawn']);
+  assert.deepEqual(result.recipients.map(child => child.messageId), ['1001', '1002', '1003', '1004', '1005', '1006', null]);
   assert.equal(state.checkTownHallDelivery(broadcast.journalKey), 'withdrawn');
   assert.equal(state.getMessage('1001'), null);
-  assert.deepEqual(['1002', '1003', '1004', '1005'].map(id => state.getMessage(id).state),
-    [MESSAGE_STATES.REJECTED, MESSAGE_STATES.DISPATCHING, MESSAGE_STATES.UNCERTAIN, MESSAGE_STATES.SUBMITTED]);
+  assert.deepEqual(['1002', '1003', '1004', '1005', '1006'].map(id => state.getMessage(id).state),
+    [MESSAGE_STATES.REJECTED, MESSAGE_STATES.DISPATCHING, MESSAGE_STATES.UNCERTAIN, MESSAGE_STATES.SUBMITTED, MESSAGE_STATES.SUBMITTED]);
   assert.equal(state.getReadiness().heldTownHallChildren, undefined);
   assert.equal(rows(state, 'town-hall-hold-ended').at(-1).ending, 'withdrawn');
   assert.equal(rows(state, 'town-hall-delivery-ended').at(-1).reason, 'withdrawn');
-  assert.equal(accept(state, broadcast, '1006', 5).accepted, false);
+  assert.equal(state.claimDispatch('1002').claimed, false);
+  assert.equal(accept(state, broadcast, '1007', 6).accepted, false);
   assert.equal(rows(state, 'intake-rejected').at(-1).townHallRefusal, 'withdrawn');
   const receipts = state.listReceipts();
-  assert.equal(state.withdrawTownHallBroadcast(source, 'b1').recorded, false);
+  assert.deepEqual(state.withdrawTownHallBroadcast(source, 'b1'), { ...result, recorded: false });
   assert.deepEqual(state.listReceipts(), receipts);
 });
+
+for (const mixed of [true, false]) {
+  test(`withdrawal records with ${mixed ? 'one unreadable row among two' : 'an unreadable sole recipient'}`, t => {
+    const { state, source, target, dir } = fixture(t);
+    const recipients = [target];
+    if (mixed) {
+      recipients.push(bindTarget({ state, dir }, {
+        ...TARGET, channelId: '201', nativeId: '22222222-2222-4222-8222-222222222223'
+      }, '301'));
+    }
+    const { broadcast } = state.createTownHallBroadcast(broadcastInput(source, target, { recipients }));
+    publishRoom(state, broadcast.journalKey, '5000');
+    for (const index of recipients.keys()) {
+      assert.equal(accept(state, broadcast, String(1001 + index), index).accepted, true);
+    }
+    const unreadableId = mixed ? '1002' : '1001';
+    state.db.prepare("UPDATE messages SET attachments='{' WHERE discord_id=?").run(unreadableId);
+
+    const { recorded, recipients: answer } = state.withdrawTownHallBroadcast(source, 'b1');
+    assert.equal(recorded, true);
+    assert.deepEqual(answer.map(({ messageId, status }) => [messageId, status]), mixed
+      ? [['1001', 'withdrawn'], [unreadableId, 'possibly-delivered']]
+      : [[unreadableId, 'possibly-delivered']]);
+    assert.equal(rows(state, `town-hall-withdrawal/v1:${broadcast.journalKey}`).length, 1);
+    assert.deepEqual(rows(state, 'town-hall-delivery-ended'), mixed
+      ? [{ journalKey: broadcast.journalKey, reason: 'withdrawn' }]
+      : []);
+    if (mixed) assert.equal(state.claimDispatch('1001').claimed, false);
+    assert.equal(state.checkTownHallDelivery(broadcast.journalKey), 'withdrawn');
+  });
+}
 
 test('a claim with an open transaction wins over a concurrent withdrawal', t => {
   const { state, source, target, dir } = fixture(t);

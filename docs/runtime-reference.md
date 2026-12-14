@@ -2231,19 +2231,25 @@ At its deadline, a broadcast stops admitting children. A held child ends as expi
 accepted child that has yet to be claimed ends without dispatch. If the next held retry would
 miss the deadline, the receiver tries a minute before it, clamped to the present.
 
-The original source can record one withdrawal for its broadcast. This ends work before
-posting, held children and accepted children that have yet to be claimed. A claimed or
-uncertain dispatch may already have reached its session. A submitted child is already
-in the session. For an acknowledged child, the existing agent request withdrawal can
-retire its result.
+The original source can record one withdrawal for its broadcast, even if a recipient's
+message row cannot be read. The withdrawal stops future intake, held children and accepted
+children that have yet to be claimed. It reports one outcome per recipient.
+
+- `withdrawn` means the withdrawal stopped the child or barred a child that had yet to arrive.
+- `ended` means the child had already ended, for example at expiry or after a final refusal.
+- `possibly-delivered` means dispatch was claimed or uncertain, or the message row was unreadable.
+- `in-session` means the child has been submitted or acknowledged. For an acknowledged child,
+  the existing agent request withdrawal can retire its result.
 
 A hold also ends on delivery, recipient unbind, rebind or handoff, thread deletion, or a
 final refusal. The receiver records the ending. A channel can hold 20 children and a
-store can hold 100. A duplicate uses its existing place. A child beyond either limit is
-refused with the limit recorded in its receipt.
+store can hold 100. A duplicate uses its existing place. The receiver refuses a child beyond
+either limit. Its `town-hall-hold-ended` receipt has `ending: "bound"` and
+`bound: "channel"` or `bound: "store"`. When both limits are reached, the receipt reports `store`.
 
 Both `status` and `status --all` show the current holds under `readiness.heldTownHallChildren`,
-including the cause, age in milliseconds, next try, and binding generation. Acceptance records
+including the cause, age in milliseconds, next try, and binding generation. The receipt appears
+with its bound in recent `status` history or in full history with `status --all`. Acceptance records
 the work for native delivery. Native pickup and reply delivery have their own receipts.
 
 ### Authenticated peer MCP
