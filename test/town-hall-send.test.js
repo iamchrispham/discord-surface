@@ -6,8 +6,9 @@ const path = require('node:path');
 const { execFileSync, spawn, spawnSync } = require('node:child_process');
 const { once } = require('node:events');
 const test = require('node:test');
-const { BindingError, READINESS, StateCorruptError, SurfaceState, discordNonce } = require('../src/state');
+const { BindingError, MESSAGE_STATES, READINESS, StateCorruptError, SurfaceState, discordNonce } = require('../src/state');
 const { TownHallChildPosts } = require('../dist/state/town-hall-journal/child-posts');
+const { readTownHallProgress } = require('../dist/state/town-hall-journal/progress');
 const { issueAgentAddress } = require('../src/agent-message');
 const { recordNativeAcknowledgment } = require('../src/acknowledgment');
 const { decodeTownHallChild } = require('../src/town-hall-child');
@@ -480,6 +481,61 @@ test('status follows a posted child into holds and native custody, and withdrawa
   assert.deepEqual(states(withdrawn), ['ended', 'acknowledged']);
   assert.deepEqual(withdrawn.withdrawal.recipients.map(row => row.disposition), ['stopped', 'already in session']);
   assert.equal(f.cli('status').result.townHallBroadcasts, undefined);
+});
+
+test('a posted child refused after the source unbinds ends the broadcast', async t => {
+  const f = fixture(t);
+  fs.writeFileSync(f.recipientsFile, JSON.stringify([f.target]));
+  const discord = transport();
+  assert.equal((await f.send(discord)).exit, 0);
+  const [, child] = discord.accepted;
+  const packet = decodeTownHallChild(child.content, TOKEN, f.target);
+  const [broadcast] = f.state.listTownHallBroadcasts();
+  assert.equal(broadcast.plan.deadlineAt, null);
+  assert.equal(f.cli('status').result.townHallBroadcasts[0].counts.posted, 1);
+
+  f.state.unbind(SOURCE.channelId);
+  const intake = f.state.acceptDiscordMessage(childEvent(child.id, f.target, packet), { agentToken: TOKEN });
+  assert.equal(intake.reason, 'town-hall-child-refused');
+  const refusal = JSON.parse(f.state.listReceiptsOfKind('intake-rejected').at(-1).detail);
+  assert.equal(refusal.discordId, child.id);
+  assert.equal(refusal.townHallRefusal, 'source-unbound');
+  assert.equal(refusal.endedTownHallChildId, undefined);
+
+  await t.test('progress keeps the reason and the posted message ID', () => {
+    const progress = readTownHallProgress({ BindingError, StateCorruptError, discordNonce }, f.state, MESSAGE_STATES,
+      broadcast, Date.now());
+    const [recipient] = progress.recipients;
+    assert.equal(recipient.state, 'ended');
+    assert.equal(recipient.reason, 'refused');
+    assert.equal(recipient.cause, 'source-unbound');
+    assert.equal(recipient.messageId, child.id);
+    assert.equal(recipient.posted, true);
+  });
+  await t.test('plain status omits the finished broadcast', () => {
+    const { result, exit } = f.cli('status');
+    assert.equal(exit, 0);
+    assert.equal(result.townHallBroadcasts, undefined);
+  });
+});
+
+test('a permanent intake refusal appears in progress without changing the saved withdrawal answer', async t => {
+  const f = fixture(t);
+  const discord = transport();
+  assert.equal((await f.send(discord)).exit, 0);
+  const [, child] = discord.accepted;
+  const packet = decodeTownHallChild(child.content, TOKEN, f.target);
+  const intake = f.state.acceptDiscordMessage(childEvent(child.id, f.target, packet), { agentToken: TOKEN, machineId: 'machine-b' });
+  assert.equal(intake.reason, 'town-hall-child-refused');
+  const { result, exit } = f.cli('town-hall-withdraw', f.base);
+  assert.equal(exit, 0);
+  assert.equal(result.withdrawal.recorded, true);
+  assert.equal(result.withdrawal.recipients[0].status, 'withdrawn');
+  assert.equal(result.withdrawal.recipients[0].disposition, 'stopped');
+  const [recipient] = result.recipients;
+  assert.equal(recipient.state, 'ended');
+  assert.equal(recipient.messageId, child.id);
+  assert.equal(recipient.cause, 'machine-mismatch');
 });
 
 test('room unknown prevents every child until a matching nonce and message id settle it', async t => {

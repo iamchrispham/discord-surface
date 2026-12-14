@@ -113,10 +113,12 @@ function decodedReceiptFacts(state: ProgressStore, journalKey: string, packetIds
 }
 
 function refusedAtIntake(state: ProgressStore, packetId: string, messageId: string | undefined) {
-  const [row] = state.db.prepare(`SELECT discord_id, json_extract(detail, '$.townHallRefusal') AS reason
+  const [row] = state.db.prepare(`SELECT COALESCE(json_extract(detail, '$.discordId'), discord_id) AS message_id,
+      json_extract(detail, '$.townHallRefusal') AS reason
     FROM receipts WHERE kind='intake-rejected' AND json_extract(detail, '$.townHallRefusal') IS NOT NULL
-    AND (discord_id=? OR json_extract(detail, '$.endedTownHallChildId')=?) ORDER BY id DESC LIMIT 1`).all(messageId ?? null, packetId);
-  return row ? ended(endReason(row.reason), String(row.discord_id), String(row.reason)) : null;
+    AND (discord_id=? OR json_extract(detail, '$.discordId')=? OR json_extract(detail, '$.endedTownHallChildId')=?)
+    ORDER BY id DESC LIMIT 1`).all(messageId ?? null, messageId ?? null, packetId);
+  return row ? ended(endReason(row.reason), row.message_id == null ? undefined : String(row.message_id), String(row.reason)) : null;
 }
 
 export function readTownHallProgress(deps: TownHallJournalDependencies, state: ProgressStore, states: MessageStates,
