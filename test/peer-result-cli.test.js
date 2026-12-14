@@ -704,7 +704,8 @@ test('unknown-command usage matches the public help command list', t => {
   assert.notEqual(helpStart, -1, 'public help did not expose its command list');
   const helpList = help.stdout.slice(helpStart + 'Commands:'.length).split('\n\n', 1)[0];
   const helpCommands = helpList.split(',').map(command => command.replace(/\s+/g, ' ').trim());
-  for (const command of ['peer-result', 'watcher-arm', 'watcher-send', 'watcher-consume']) {
+  for (const command of ['peer-result', 'watcher-arm', 'watcher-send', 'watcher-consume',
+    'town-hall-send', 'town-hall-status', 'town-hall-withdraw']) {
     assert.ok(helpCommands.includes(command), `public help omitted ${command}`);
   }
   const usageLine = unknown.stderr.split('\n').find(line => line.includes('usage:'));

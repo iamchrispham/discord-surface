@@ -2203,12 +2203,18 @@ For an unknown room part or child, use the `recover` command and flags printed
 with that post. They identify the broadcast ID, journal key, attempt, and either
 the room part or recipient packet ID. Use `--resolution sent` with the confirmed
 Discord message ID and matching nonce or `--resolution not_sent` when you have
-confirmed the post was never made. The message ID must contain 1 to 20 digits
-and be unused by any other post in the broadcast, including room parts. A refused
-recovery leaves the attempt unchanged. Recovery writes local evidence and sends
-no message. A `not_sent` settlement makes the post eligible for the next send.
-Older releases cannot read the broadcast's room publication journal after
-a room part is settled as `not_sent`, even if a later send completes the room.
+confirmed the post was never made. The message ID must contain 1 to 20 digits,
+have no leading zero, and be unused by any other post in the broadcast, including
+room parts. A refused recovery leaves the attempt unchanged. Recovery writes
+local evidence and sends no message. A `not_sent` settlement makes the post
+eligible for the next send.
+
+A release from before step 2 cannot read a broadcast created by step 2, with or
+without a deadline, and refuses its child messages. The Gateway still starts,
+`status` and `status --all` still work, and ordinary messages are accepted.
+Rolling back leaves outstanding instructions from those broadcasts undelivered
+on that machine, so upgrade each receiving machine to step 2 before sending it
+an instruction.
 
 `status` and `status --all` list unfinished broadcasts of any age under
 `townHallBroadcasts`, with recipient counts by state and whether a post needs

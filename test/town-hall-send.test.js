@@ -206,6 +206,22 @@ test('required deadline, parent source and duplicate or oversized recipient file
   assert.deepEqual(f.state.listTownHallBroadcasts(), []);
 });
 
+test('town-hall-send creates a broadcast from a recipients file exactly at the byte limit', async t => {
+  const f = fixture(t);
+  const payload = JSON.stringify([issueAgentAddress(f.target, TOKEN)]).padEnd(1_048_576);
+  fs.writeFileSync(f.recipientsFile, payload);
+  assert.equal(fs.statSync(f.recipientsFile).size, 1_048_576);
+  const discord = transport();
+
+  const { exit, result } = await f.send(discord);
+
+  assert.equal(exit, 0, result.stopped);
+  assert.deepEqual(discord.calls.map(call => call.channelId), [ROOM.channelId, f.target.channelId]);
+  const [broadcast] = f.state.listTownHallBroadcasts();
+  assert.equal(broadcast.plan.broadcastId, '217');
+  assert.equal(broadcast.recipients.length, 1);
+});
+
 test('a file of 500 signed addresses creates a plan for 500 recipients', async t => {
   const f = fixture(t);
   const recipients = [f.target, f.extra];
@@ -520,19 +536,80 @@ test('a simultaneous send stops at the live child claim without a duplicate requ
   assert.deepEqual(states(f.cli('town-hall-status', f.base).result), ['outcome unknown', 'posted', 'posted']);
 });
 
-async function interruptSender(f, channelId) {
-  const sender = spawn(process.execPath, [path.join(__dirname, 'helpers/town-hall-interrupted-send.cjs'),
-    'town-hall-send', '--db', f.state.db.location(), ...f.base, ...f.plan, '--no-deadline'],
-  { env: { ...process.env, DISCORD_217_INTERRUPT_ROOM: channelId === ROOM.channelId ? '1' : '0' },
-    stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+function startSender(f, args, env = {}) {
+  const sender = spawn(process.execPath, [path.join(__dirname, 'helpers/town-hall-interrupted-send.cjs'), ...args],
+    { env: { ...process.env, ...env }, stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
   const exited = once(sender, 'exit');
+  const started = Promise.race([once(sender, 'message').then(([message]) => message),
+    exited.then(() => assert.fail('sender exited before reporting its attempt'))]);
+  const pid = sender.pid;
+  const owner = f.state.directPostOwnerIdentity(pid);
+  return { sender, exited, started, pid, owner, async disconnect() {
+    if (sender.connected) sender.disconnect();
+    return exited;
+  } };
+}
+
+function startInterruptedSender(f, channelId) {
+  return startSender(f, ['town-hall-send', '--db', f.state.db.location(), ...f.base, ...f.plan, '--no-deadline'],
+    { DISCORD_217_INTERRUPT_ROOM: channelId === ROOM.channelId ? '1' : '0' });
+}
+
+test('room recovery refuses both settlements while the sender is alive', { timeout: 18_000 }, async t => {
+  const f = fixture(t);
+  const live = startInterruptedSender(f, ROOM.channelId);
   try {
-    const spawnedPid = sender.pid;
-    const owner = f.state.directPostOwnerIdentity(spawnedPid);
-    assert.ok(spawnedPid && owner?.ownerStartTime);
-    const [request] = await Promise.race([once(sender, 'message'), exited.then(() => assert.fail('sender exited before request'))]);
+    const request = await live.started;
+    assert.equal(request.channelId, ROOM.channelId);
+    const [broadcast] = f.state.listTownHallBroadcasts();
+    const { partId, publication } = f.state.getTownHallPublicationSet(broadcast.journalKey).parts[0];
+    assert.equal(publication.status, 'in_flight');
+    assert.ok(live.pid && live.owner?.ownerStartTime);
+    assert.deepEqual(publication.owner, live.owner);
+    const flags = ['--town-hall-broadcast-id', broadcast.plan.broadcastId, '--town-hall-journal-key', broadcast.journalKey,
+      '--town-hall-part-id', partId, '--town-hall-attempt-id', publication.attemptId, '--resolution'];
+    assertRecoveryRefused(f, [...flags, 'sent', '--town-hall-message-id', '7000', '--town-hall-nonce', request.nonce], /not admissible/);
+    assertRecoveryRefused(f, [...flags, 'not_sent'], /not admissible/);
+    assert.deepEqual(f.state.getTownHallPublication(broadcast.journalKey, partId), publication);
+  } finally { assert.deepEqual(await live.disconnect(), [0, null]); }
+});
+
+test('a send stops at a child whose other sender exits during this run', { timeout: 18_000 }, async t => {
+  const f = fixture(t);
+  addThirdRecipient(f);
+  const initial = await f.send(transport(call => call.channelId === f.target.channelId ? refused(401) : null));
+  assert.equal(initial.result.stopped, 'credential-refused');
+  const [broadcast] = f.state.listTownHallBroadcasts();
+  const packetId = broadcast.recipients.find(({ target }) => target.channelId === f.extra.channelId).packetId;
+  const other = startSender(f, ['hold-child', f.state.db.location(), broadcast.journalKey, packetId]);
+  try {
+    const attempt = await other.started;
+    assert.equal(attempt.packetId, packetId);
+    const posts = new TownHallChildPosts({ BindingError, StateCorruptError, discordNonce }, f.state, broadcast);
+    assert.equal(posts.get(packetId).state, 'in_flight');
+    const discord = transport(async call => {
+      if (call.channelId === f.target.channelId) await other.disconnect();
+    }, 7100);
+
+    const run = await f.send(discord, []);
+
+    assert.equal(run.result.stopped, 'child-outcome-unknown');
+    assert.equal(run.exit, 1);
+    assert.deepEqual(discord.calls.map(call => call.channelId), [f.target.channelId]);
+    const [unknown] = run.result.recipients.filter(row => row.state === 'outcome unknown');
+    assert.equal(unknown?.packetId, packetId);
+    const flags = unknown.recover.notSent;
+    assert.equal(flags[flags.indexOf('--town-hall-attempt-id') + 1], attempt.attemptId);
+  } finally { assert.deepEqual(await other.disconnect(), [0, null]); }
+});
+
+async function interruptSender(f, channelId) {
+  const { sender, exited, started, pid, owner } = startInterruptedSender(f, channelId);
+  try {
+    assert.ok(pid && owner?.ownerStartTime);
+    const request = await started;
     assert.equal(request.channelId, channelId);
-    assert.deepEqual(f.state.directPostOwnerIdentity(spawnedPid), owner);
+    assert.deepEqual(f.state.directPostOwnerIdentity(pid), owner);
     assert.equal(sender.kill('SIGKILL'), true);
     assert.deepEqual(await exited, [null, 'SIGKILL']);
     return request;
