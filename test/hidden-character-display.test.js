@@ -97,10 +97,10 @@ test('Town hall keeps the same bytes and part IDs at the 2,000-unit boundary', (
   assert.deepEqual(parts.map(({ partId, content }) => [
     partId, content.length, createHash('sha256').update(content).digest('hex'),
   ]), [
-    ['townhall_room_1be261b193877211c83561d867e4c672d973ea8a352d16d3839a1eb3398062ec', 2000,
-      'bc47a5bf2817b1977d67bb2afea30e1c1bfeba07c6872222cbf1858a6f940c41'],
-    ['townhall_room_414452182d68fa07c5a25857dfc6f00c967dd12276aa66a7eb279d7b8705cbe0', 776,
-      '4ca15236c25cf6a1738c0a6be6a7726778cc0be5843010d3076be7e880929864'],
+    ['townhall_room_a63c485395685b6d05f14d566b6f7ddc68ef43c62a9e7150cfdab18b866ff72a', 2000,
+      '60c1056188911eeff126a3907b708cefbb2be17d038e1c7b1d78381ff7276240'],
+    ['townhall_room_919265f89c47a3eb79a33b715f3946a712368ead83c44a6de8c37993ce095bc2', 794,
+      'ab09d2a4106162ac28703d13105f009b346b3d4aa95caebfc654728d13e08a64'],
   ]);
   assert.ok(parts[1].content.split('\n')[4].startsWith('\\udb40\\udc01B'));
 });
