@@ -1,7 +1,6 @@
 'use strict';
 
 const { BindingError, StateCorruptError, discordNonce } = require('../state');
-const { isSnowflakeId } = require('../reply-context');
 const { TownHallChildPosts } = require('../../dist/state/town-hall-journal/child-posts');
 const { readTownHallPublicationSetInTransaction, settleUnknownTownHallRoomPartInTransaction } =
   require('../../dist/state/town-hall-publication/repository');
@@ -16,7 +15,7 @@ function recoverTownHall(state, mode, args, required) {
     throw new Error('message id and nonce are only used with --resolution sent');
   }
   const evidence = resolution === 'sent' ? { messageId: required(args, 'town-hall-message-id'), nonce: required(args, 'town-hall-nonce') } : null;
-  if (evidence && !isSnowflakeId(evidence.messageId)) throw new BindingError('town-hall recovery requires a Discord message id');
+  if (evidence && !/^[1-9][0-9]{0,19}$/.test(evidence.messageId)) throw new BindingError('town-hall recovery requires a Discord message id');
   const broadcast = state.getTownHallBroadcast(journalKey);
   if (!broadcast || broadcast.plan.broadcastId !== broadcastId) throw new Error('town-hall broadcast not found');
   const deps = { BindingError, StateCorruptError, discordNonce };

@@ -111,6 +111,13 @@ function assertWrongNonceRefused(f, recover, messageId) {
   assertRecoveryRefused(f, flags, /not admissible/);
 }
 
+function assertNoncanonicalIdsRefused(f, recover, postedId) {
+  assert.equal(postedId, '7000');
+  for (const messageId of ['07000', '007000', '0', '00', '01234567890123456789']) {
+    assertRecoveryRefused(f, sentFlags(recover, messageId), /requires a Discord message id/);
+  }
+}
+
 function addThirdRecipient(f) {
   const third = bindTarget(f.store, { ...EXTRA, channelId: '106',
     nativeId: '99999999-9999-4999-8999-999999999999' }, '107');
@@ -308,6 +315,7 @@ test('child recovery refuses malformed ids and ids belonging to a room part or a
   assert.equal(rerun.exit, 1);
   const [unknown, other] = f.cli('town-hall-status', f.base).result.recipients;
   assert.equal(other.state, 'posted');
+  assertNoncanonicalIdsRefused(f, unknown.recover, first.result.room.anchorMessageId);
   assertRecoveryRefused(f, sentFlags(unknown.recover, 'not-a-snowflake'), /requires a Discord message id/);
   assertRecoveryRefused(f, sentFlags(unknown.recover, first.result.room.anchorMessageId), /already belongs/);
   assertRecoveryRefused(f, sentFlags(unknown.recover, other.messageId), /already belongs/);
@@ -332,6 +340,7 @@ test('room recovery refuses malformed ids and ids belonging to another room part
   posts.start(packetId, attemptId, Date.now);
   posts.record(packetId, attemptId, { state: 'sent', messageId: '7100' });
 
+  assertNoncanonicalIdsRefused(f, unknown.recover, first.result.room.parts[0].messageId);
   assertRecoveryRefused(f, sentFlags(unknown.recover, 'not-a-snowflake'), /requires a Discord message id/);
   assertRecoveryRefused(f, sentFlags(unknown.recover, first.result.room.parts[0].messageId), /already belongs/);
   assertRecoveryRefused(f, sentFlags(unknown.recover, '7100'), /already belongs/);
