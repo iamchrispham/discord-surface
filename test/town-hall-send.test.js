@@ -591,6 +591,43 @@ test('each progress command keeps reporting beside an unreadable accepted recipi
   }
 });
 
+test('withdraw prints the saved answer beside an unreadable recipient row', async t => {
+  const f = fixture(t);
+  const messageId = await acceptPostedRecipients(f);
+  corruptAttachments(f, messageId);
+  const { result, exit } = f.cli('town-hall-withdraw', f.base);
+  const [{ journalKey }] = f.state.listTownHallBroadcasts();
+  assert.equal(f.state.listReceiptsOfKind(`town-hall-withdrawal/v1:${journalKey}`).length, 1);
+  assert.equal(exit, 0);
+  assert.equal(result.withdrawn, true);
+  assert.equal(result.withdrawal.recorded, true);
+  assert.deepEqual(result.withdrawal.recipients.map(row => row.status), ['possibly-delivered', 'withdrawn']);
+  assert.equal(result.withdrawal.recipients[0].messageId, messageId);
+  assert.equal(result.recipients[0].state, 'possibly delivered');
+});
+
+test('withdraw prints the saved answer when room progress cannot be read', async t => {
+  const f = fixture(t);
+  await acceptPostedRecipients(f);
+  const [{ journalKey }] = f.state.listTownHallBroadcasts();
+  const before = f.cli('town-hall-status', f.base).result;
+  f.state.receipt(null, `town-hall-publication-part/v1:${journalKey}:unexpected`, {});
+  const kind = `town-hall-withdrawal/v1:${journalKey}`;
+  const expectedRecipients = before.recipients.map(({ packetId, target, messageId }) =>
+    ({ packetId, target, messageId, status: 'withdrawn' }));
+
+  const first = f.cli('town-hall-withdraw', f.base);
+  assert.equal(f.state.listReceiptsOfKind(kind).length, 1);
+  const second = f.cli('town-hall-withdraw', f.base);
+  assert.equal(f.state.listReceiptsOfKind(kind).length, 1);
+  for (const [attempt, recorded] of [[first, true], [second, false]]) {
+    assert.equal(attempt.exit, 1);
+    assert.equal(attempt.result.withdrawn, true);
+    assert.match(attempt.result.stopped, /progress could not be read.*town-hall publication journal is corrupt/i);
+    assert.deepEqual(attempt.result.withdrawal, { recorded, recipients: expectedRecipients });
+  }
+});
+
 test('room unknown prevents every child until a matching nonce and message id settle it', async t => {
   const f = fixture(t);
   const discord = transport(() => { throw new Error('response lost'); });

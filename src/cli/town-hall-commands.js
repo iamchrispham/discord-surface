@@ -84,6 +84,7 @@ function createTownHallCommands({ required, print, openState, assertOrdinaryPost
     const now = dependencies.now ?? Date.now;
     let state;
     let broadcast;
+    let withdrawal;
     let broadcastId = args['broadcast-id'] ?? null;
     const view = (stopped) => readTownHallProgress(journalDependencies, state, MESSAGE_STATES, broadcast, now(), stopped);
     try {
@@ -128,7 +129,7 @@ function createTownHallCommands({ required, print, openState, assertOrdinaryPost
       }
       if (!broadcast) throw new Error('town-hall broadcast not found for this source');
       if (command === 'town-hall-withdraw') {
-        const withdrawal = state.withdrawTownHallBroadcast(source, broadcastId);
+        withdrawal = state.withdrawTownHallBroadcast(source, broadcastId);
         const progress = view();
         const byPacket = new Map(progress.recipients.map(row => [row.packetId, row]));
         const recipients = withdrawal.recipients.map(row => {
@@ -150,11 +151,12 @@ function createTownHallCommands({ required, print, openState, assertOrdinaryPost
       process.exitCode = 1;
       const failure = caughtError(error);
       let result;
-      if (broadcast) {
+      if (broadcast && !withdrawal) {
         try { result = view(failure.message); } catch {}
       }
-      result ??= { broadcastId, deadlineAt: broadcast?.plan.deadlineAt ?? null, withdrawn: null,
-        room: null, stopped: failure.message, recipients: [], allPosted: false, postedIsDelivered: false };
+      const stopped = withdrawal ? `Progress could not be read after withdrawal. ${failure.message}` : failure.message;
+      result ??= { broadcastId, deadlineAt: broadcast?.plan.deadlineAt ?? null, withdrawn: withdrawal ? true : null,
+        room: null, stopped, recipients: [], allPosted: false, postedIsDelivered: false, ...(withdrawal ? { withdrawal } : {}) };
       output(result);
       return result;
     } finally { state?.close(); }

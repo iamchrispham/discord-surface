@@ -2317,6 +2317,8 @@ Check the recipient row for native submission or acknowledgment.
 whether the instruction stopped, may still arrive or is already in its session.
 A repeated withdrawal reports `recorded: false`. Both commands exit 0 when they
 can read or update your broadcast, and 1 on refusal or failure.
+If progress cannot be read after a withdrawal is saved, the command still
+prints the saved withdrawal and its recipient results, then exits 1.
 
 | Recipient state | Meaning |
 | --- | --- |
@@ -2326,10 +2328,10 @@ can read or update your broadcast, and 1 on refusal or failure.
 | Outcome unknown | The sender cannot tell whether Discord accepted the child. Use the row's recovery flags. |
 | Held | The receiver kept the child and reports its cause and next retry. |
 | Accepted | The receiver recorded the instruction for native delivery. |
-| Possibly delivered | A request or native dispatch is in flight or its result is uncertain. |
+| Possibly delivered | A request or native dispatch is in flight, its result is uncertain, or the recipient's saved message row is unreadable. |
 | Submitted | The native session received the instruction. |
 | Acknowledged | The native session acknowledged the instruction. |
-| Ended | The instruction expired, was withdrawn, was refused at intake, or the recipient changed. |
+| Ended | The instruction expired, was withdrawn, was refused at intake, or the recipient changed. A posted child refused for good appears with its message ID and refusal reason. |
 
 For an unknown room part or child, use the `recover` command and flags printed
 with that post. They identify the broadcast ID, journal key, attempt, and either
