@@ -82,10 +82,11 @@ const answered = (id: string) => `EXISTS (SELECT 1 FROM receipts WHERE kind=? AN
   THEN json_extract(detail,'$.materialized')=1 AND json_extract(detail,'$.interactionId')=${id} END)`;
 
 function retireIfBindingChanged(state: DecisionStateStore, key: string, failure: Failure | null,
-  binding: DecisionBinding | null): DeletedAnswerRetirement | null {
+  binding: DecisionBinding | null): { retirement: DeletedAnswerRetirement | null } | null {
   if (activeBindingMatches(binding, failure?.binding)) return null;
   const removed = state.db.prepare('DELETE FROM meta WHERE key=? RETURNING 1').all(key).length > 0;
-  return removed && failure ? deletedAnswerRetirement(failure.interactionId, failure.threadId) : null;
+  if (!removed) return null;
+  return { retirement: failure?.binding ? deletedAnswerRetirement(failure.interactionId, failure.threadId) : null };
 }
 
 export function recordDeletedAnswerFailure(state: DecisionStateStore, answer: RetiredDecisionAnswer, error: unknown,
@@ -102,11 +103,12 @@ export function recordDeletedAnswerFailure(state: DecisionStateStore, answer: Re
     const [row] = state.db.prepare('SELECT value FROM meta WHERE key=?').all(key);
     const saved = failureFrom(row?.value);
     const binding = state.getBinding(parentChannelId);
-    const retirement = row ? retireIfBindingChanged(state, key, saved, binding) : null;
+    const removal = row ? retireIfBindingChanged(state, key, saved, binding) : null;
+    const retirement = removal?.retirement ?? null;
     if (!activeBindingMatches(binding, click.binding)) {
       return { owed: false, line: null, bindingEnded: true, retirement };
     }
-    const old = retirement ? null : saved;
+    const old = removal ? null : saved;
     const hourly = old !== null && now - old.hourlyAt >= HOUR;
     const changed = old !== null && lastError !== old.lastError && (old.changedAt === null || now - old.changedAt >= HOUR);
     const log = !old || hourly || changed;
@@ -159,7 +161,7 @@ export function retireDeletedAnswerFailures(state: DecisionStateStore, channelId
     return state.db.prepare(`SELECT key, value, ${parent} AS parent FROM meta WHERE key GLOB ? ${channel}`)
       .all<{ key: string; value: unknown; parent: unknown }>(PREFIX + '*', ...(channelId === undefined ? [] : [channelId])).flatMap(row => {
         const binding = typeof row.parent === 'string' ? state.getBinding(row.parent) : null;
-        const retirement = retireIfBindingChanged(state, row.key, failureFrom(row.value), binding);
+        const retirement = retireIfBindingChanged(state, row.key, failureFrom(row.value), binding)?.retirement;
         return retirement ? [retirement] : [];
       });
   });

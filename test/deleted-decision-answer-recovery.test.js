@@ -120,7 +120,26 @@ function removeSavedFailureBinding(s, id) {
 const retirementLines = (lines, id) => lines.filter(line =>
   line.includes(`Decision click ${id} in deleted thread 5551: recovery ended because its binding`));
 
-test('a failure without a saved binding stays out of status and is retired after rebind', { timeout: 30000 }, async t => {
+test('a failure without a saved binding logs only when its current click later loses the binding', { timeout: 30000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: FIRST });
+  const s = setup(t);
+  const id = 'binding-ends-after-cleanup';
+  s.admit(id, '5551', 'mismatch');
+  const gateway = s.startGateway();
+  await pass(gateway);
+  removeSavedFailureBinding(s, id);
+  await pass(gateway);
+  const afterCleanup = { row: s.row(id), retirements: retirementLines(s.lines, id).length };
+  const lineCount = s.lines.length;
+  rebindChannel(s.f.state);
+  for (let i = 0; i < 6; i++) await pass(gateway);
+  assert.deepEqual({
+    afterCleanup,
+    afterRebind: retirementLines(s.lines.slice(lineCount), id).length
+  }, { afterCleanup: { row: undefined, retirements: 0 }, afterRebind: 1 });
+});
+
+test('a row without a saved binding stays out of status and the stale click logs its own retirement', { timeout: 30000 }, async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: FIRST });
   const s = setup(t);
   const id = 'missing-binding';
@@ -134,10 +153,39 @@ test('a failure without a saved binding stays out of status and is retired after
     (await cliStatus(t, s.f, '--all')).failedDeletedDecisionAnswers?.map(row => row.interactionId) ?? []
   ];
   const before = await listed();
+  const sweep = t.mock.method(s.f.state, 'retireDeletedAnswerFailures');
   for (let i = 0; i < 6; i++) await pass(gateway);
+  assert.ok(sweep.mock.calls.length > 0);
+  for (const { result } of sweep.mock.calls) assert.deepEqual(result, []);
   assert.deepEqual({ before, after: await listed(), hasRow: Boolean(s.row(id)), retirements: retirementLines(s.lines, id).length },
     { before: [[], []], after: [[], []], hasRow: false, retirements: 1 });
 });
+
+for (const [label, damage] of [
+  ['a failure row without a saved binding', removeSavedFailureBinding],
+  ['an unreadable failure row', (s, id) => s.f.state.db.prepare('UPDATE meta SET value=? WHERE key=?').run('{', KEY + id)]
+]) {
+  test(`${label} is removed silently and the next failed try starts a fresh row`, { timeout: 30000 }, async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: FIRST });
+    const s = setup(t);
+    const id = 'invalid-failure-still-owed';
+    s.admit(id, '5551', 'mismatch');
+    const gateway = s.startGateway();
+    await pass(gateway);
+    damage(s, id);
+    for (const args of [[], ['--all']]) {
+      assert.equal((await cliStatus(t, s.f, ...args)).failedDeletedDecisionAnswers, undefined);
+    }
+    const lineCount = s.lines.length;
+    await pass(gateway);
+    assert.equal(s.row(id), undefined);
+    assert.deepEqual(s.lines.slice(lineCount), []);
+    await tick(t, gateway, 1000);
+    assert.equal(s.list()[0]?.failedTries, 1);
+    assert.match(s.lines.slice(lineCount).join('\n'), /answer not recorded/);
+    assert.deepEqual(retirementLines(s.lines, id), []);
+  });
+}
 
 test('a click replaced before its first recovery logs once per Gateway run', { timeout: 30000 }, async t => {
   const s = setup(t);
@@ -169,11 +217,32 @@ test('recording a failed try retires a diagnostic that lost its binding during t
     rebindChannel(s.f.state);
     throw new Error('route read failed');
   });
+  const record = t.mock.method(s.f.state, 'recordDeletedAnswerFailure');
   await tick(t, gateway, 1000);
+  assert.equal(record.mock.calls[0]?.result.bindingEnded, true);
+  assert.equal(record.mock.calls[0]?.result.retirement, null);
   assert.equal(s.row(id), undefined);
   assert.equal(retirementLines(s.lines, id).length, 1);
   await pass(gateway);
   assert.equal(retirementLines(s.lines, id).length, 1);
+});
+
+test('a failed try replaces a diagnostic that lost its saved binding while the click stayed current', { timeout: 30000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: FIRST });
+  const s = setup(t);
+  const id = 'missing-binding-during-failed-try';
+  s.admit(id, '5551', 'mismatch');
+  const gateway = s.startGateway();
+  await pass(gateway);
+  s.failures.set(id, () => {
+    removeSavedFailureBinding(s, id);
+    throw new Error('route read failed');
+  });
+  const lineCount = s.lines.length;
+  await tick(t, gateway, 1000);
+  assert.equal(s.list()[0]?.failedTries, 1);
+  assert.match(s.lines.slice(lineCount).join('\n'), /answer not recorded/);
+  assert.deepEqual(retirementLines(s.lines, id), []);
 });
 
 test('a due try that throws still counts when the clock moves backward', { timeout: 30000 }, async t => {
@@ -204,12 +273,27 @@ test('an unreadable binding does not count as a failed try while the retry is st
   const gateway = s.startGateway();
   await pass(gateway);
   const ready = t.mock.method(gateway.deletedAnswerRetry, 'ready');
-  const getBinding = t.mock.method(s.f.state, 'getBinding', () => { throw new Error('binding read failed'); });
+  const originalGetBinding = s.f.state.getBinding.bind(s.f.state);
+  let readFailed = false;
+  const getBinding = t.mock.method(s.f.state, 'getBinding', channelId => {
+    if (!readFailed && ready.mock.callCount() === 1) {
+      readFailed = true;
+      throw new Error('binding read failed once');
+    }
+    return originalGetBinding(channelId);
+  });
   await pass(gateway);
   getBinding.mock.restore();
+  assert.equal(readFailed, true);
   assert.equal(ready.mock.callCount(), 1);
-  assert.deepEqual(s.attempts.get(id), [FIRST]);
-  assert.equal(s.list()[0]?.failedTries, 1);
+  const failedTries = s.list()[0]?.failedTries;
+  t.mock.timers.setTime(FIRST + 999);
+  await pass(gateway);
+  const beforeDue = [...s.attempts.get(id)];
+  t.mock.timers.setTime(FIRST + 1000);
+  await pass(gateway);
+  assert.deepEqual({ failedTries, beforeDue, atDue: s.attempts.get(id) },
+    { failedTries: 1, beforeDue: [FIRST], atDue: [FIRST, FIRST + 1000] });
 });
 
 test('20 failures survive restart and the status window, then the answer records once with one notice', { timeout: 30000 }, async t => {

@@ -556,7 +556,8 @@ store that has run for months that is hundreds of megabytes, so redirect it to a
 
 When recovery cannot record an answer from a deleted thread, both `status` and `status --all`
 include it in `failedDeletedDecisionAnswers` while the click's original binding is active.
-Both commands omit failure rows with no saved binding, and recovery removes those rows.
+Both commands omit failure rows with no saved binding or that cannot be read. Recovery removes
+those rows without logging that the binding ended.
 Each entry gives the interaction, thread and parent channel IDs, the deletion time, the first
 failure time, the failed try count and the last error. Hidden characters in errors are escaped,
 and long errors are shortened. The click does not block rebind or unbind.
@@ -1731,9 +1732,11 @@ can delay others in the shared pass (#738).
 Recovery stops when it records the answer or when the click's original binding is removed or
 replaced by an unbind, rebind or handoff. Once that binding ends, answer admission refuses the
 saved binding as stale and recovery passes cannot record the answer. The click and its answer
-do not transfer to the new owner. Recovery removes any failure entry. It logs the click ID and
-deleted thread ID once per Gateway run when the binding has been replaced or removed, even when
-the click had no failure entry.
+do not transfer to the new owner. Recovery removes any failure entry. The Gateway logs the
+click ID and deleted thread ID once per run when the binding ends, even when the click had no
+failure entry. If the `unbind` command removes a failure entry for the binding it ended, it
+prints the retirement line to the person who ran it. A running Gateway writes its own line on
+its next pass.
 
 When recovery records the answer and removes the failure row, the log gives the duration and
 failure count. If removal fails, the answer stays recorded and both status commands omit the
