@@ -7,8 +7,9 @@ const test = require('node:test');
 const { KINDS, encodeAgentMessage } = require('../src/agent-message');
 const { AGENT_PRESENTATIONS } = require('../src/agent-presentation');
 const { runDirectPost } = require('../src/direct-post');
+const { decodeTownHallChild } = require('../src/town-hall-child');
 const { currentPeerDestination } = require('../dist/peer/resolution');
-const { TARGET, TOKEN, bindSource, bindTarget, broadcastInput, openStore, publishRoom } = require('./helpers/town-hall-receiving');
+const { TARGET, TOKEN, bindSource, bindTarget, broadcastInput, childEvent, openStore, publishRoom } = require('./helpers/town-hall-receiving');
 const { acceptChild, fixture, pickUpChild, refused, submitChild, transport } = require('./helpers/town-hall-sending');
 
 const RESULT_TEXT = 'Result text belongs in the sender session.';
@@ -160,6 +161,38 @@ test('retiring an acknowledged child through agent withdrawal ends it and keeps 
   assert.equal(intake.reason, 'agent-request-withdrawn');
   const [row] = view(f);
   assert.deepEqual([row.state, row.reason, row.messageId], ['ended', 'agent request withdrawn', post.id]);
+  assert.deepEqual(status(f), []);
+});
+
+test('a result, a final intake refusal and request withdrawal finish a broadcast together', async t => {
+  const f = fixture(t);
+  const third = bindTarget(f.store, { ...TARGET, channelId: '106',
+    nativeId: '99999999-9999-4999-8999-999999999999' }, '107');
+  fs.writeFileSync(f.recipientsFile, JSON.stringify([f.target, f.extra, third]));
+  const [completed, refusedPost, retired] = await postChildren(f);
+  assert.deepEqual(status(f).map(row => row.broadcastId), ['217']);
+
+  const completion = acceptChild(f.state, completed, f.target);
+  pickUpChild(f.state, completed.id, f.target);
+  result(f, '9100', f.target, completion.id);
+
+  const refusedPacket = decodeTownHallChild(refusedPost.content, TOKEN, f.extra);
+  const { binding } = f.state.getMessageRoute(f.extra.channelId);
+  f.state.rebind({ ...binding, nativeId: '44444444-4444-4444-8444-444444444444' },
+    { intakeCutoff: '170' });
+  const intake = f.state.acceptDiscordMessage(childEvent(refusedPost.id, f.extra, refusedPacket), { agentToken: TOKEN });
+  assert.equal(intake.reason, 'bot-source');
+
+  const request = acceptChild(f.state, retired, third);
+  pickUpChild(f.state, retired.id, third);
+  assert.equal(f.state.withdrawAgentRequest({ messageId: retired.id, packetId: request.id, provider: f.source.provider,
+    nativeId: f.source.nativeId, generation: f.source.generation }).withdrawn, true);
+
+  assert.deepEqual(view(f).map(({ state, reason, cause, messageId }) => [state, reason, cause, messageId]), [
+    ['completed', undefined, undefined, '9100'],
+    ['ended', 'refused', 'bot-source', refusedPost.id],
+    ['ended', 'agent request withdrawn', undefined, retired.id]
+  ]);
   assert.deepEqual(status(f), []);
 });
 
