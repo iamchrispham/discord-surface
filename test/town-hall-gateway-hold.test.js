@@ -161,12 +161,71 @@ for (const cause of ['journal-missing', 'source-unbound']) {
   });
 }
 
-function keep(store, source, target, id) {
-  const { broadcast } = store.state.createTownHallBroadcast(broadcastInput(source, target, { broadcastId: `broadcast-${id}` }));
+function keep(store, source, target, id, deadlineAt = null) {
+  const { broadcast } = store.state.createTownHallBroadcast(broadcastInput(source, target, { broadcastId: `broadcast-${id}`, deadlineAt }));
   const event = childEvent(id, target, childFor(broadcast.plan, broadcast.journalKey));
   assert.equal(store.state.acceptDiscordMessage(event, { agentToken: TOKEN }).accepted, false);
   return { broadcast, event };
 }
+
+for (const clears of [true, false]) {
+  test(`Gateway ${clears ? 'takes the final earlier try' : 'expires without a try at the deadline'}`, { timeout: 10000 }, async t => {
+    enableClock(t);
+    const begin = Date.now();
+    const store = openStore(t, 'deadline');
+    const source = bindSource(store);
+    const target = bindTarget(store);
+    const f = receiver(t, store);
+    await start(t, f);
+    const { broadcast } = keep(store, source, target, '1001', begin + 60 * MINUTE);
+    const tries = t.mock.method(f.gateway.consumer, 'retryTownHallChild');
+    for (const minutes of [1, 2, 4, 8, 16]) await settle(t, f.gateway, minutes * MINUTE);
+    assert.equal(Date.parse(holds(store.state)[0].nextTryAt), begin + 59 * MINUTE);
+    await settle(t, f.gateway, MINUTE);
+    if (clears) publishRoom(store.state, broadcast.journalKey, '5000');
+    await settle(t, f.gateway, 27 * MINUTE);
+    if (clears) {
+      assert.deepEqual(f.dispatched, ['1001']);
+      assert.deepEqual(endings(store.state).map(row => row.ending), ['delivered']);
+    } else {
+      const before = tries.mock.callCount();
+      const receipts = store.state.listReceipts().length;
+      await settle(t, f.gateway, MINUTE);
+      assert.equal(tries.mock.callCount(), before);
+      assert.equal(store.state.listReceipts().length, receipts + 1);
+      assert.deepEqual(endings(store.state).map(row => row.ending), ['expired']);
+      assert.equal(store.state.getMessage('1001'), null);
+      assert.deepEqual(f.dispatched, []);
+    }
+    assert.deepEqual(holds(store.state), []);
+  });
+}
+
+test('one Gateway pass ends 100 expired holds without trying the children', { timeout: 10000 }, async t => {
+  enableClock(t);
+  const store = openStore(t, 'hundred-expire');
+  const source = bindSource(store);
+  const target = bindTarget(store);
+  const children = [target, ...['104', '105', '106', '107'].map(id => enrollChild(store.state, TARGET, id, null))];
+  const deadline = Date.now() + 2 * MINUTE;
+  let id = 1000;
+  for (const child of children) {
+    for (let count = 0; count < 20; count++) keep(store, source, child, String(++id), deadline);
+  }
+  assert.equal(holds(store.state).length, 100);
+  t.mock.timers.setTime(deadline);
+  const f = receiver(t, store);
+  const tries = t.mock.method(f.gateway.consumer, 'retryTownHallChild');
+  await start(t, f);
+  assert.equal(tries.mock.callCount(), 0);
+  assert.deepEqual(holds(store.state), []);
+  const status = store.state.statusHistory({ all: true });
+  const terminal = status.receipts.filter(row => row.kind === 'town-hall-hold-ended');
+  assert.equal(terminal.length, 100);
+  assert.equal(new Set(terminal.map(row => JSON.parse(row.detail).messageId)).size, 100);
+  assert.ok(terminal.every(row => JSON.parse(row.detail).ending === 'expired'));
+  assert.deepEqual(status.messages, []);
+});
 
 for (const mode of ['rejected', 'thrown', 'offline']) {
   test(`an accepted town hall batch handles reconciliation in the ${mode} case`, { timeout: 10000 }, async t => {
@@ -247,6 +306,41 @@ function keepStartupBatch(store, count) {
 }
 
 const attemptedIds = spy => spy.mock.calls.map(call => call.arguments[0].record.messageId);
+
+test('startup expires holds before filling its retry batches', { timeout: 10000 }, async t => {
+  enableClock(t);
+  const store = openStore(t, 'startup-mixed-expiry');
+  const source = bindSource(store);
+  const expiredTarget = bindTarget(store);
+  const liveTargets = ['104', '105'].map(id => enrollChild(store.state, TARGET, id, null));
+  const deadline = Date.now() + MINUTE;
+  const expiredIds = Array.from({ length: 5 }, (_, index) => String(1001 + index));
+  for (const id of expiredIds) keep(store, source, expiredTarget, id, deadline);
+
+  const liveIds = Array.from({ length: 40 }, (_, index) => String(1045 - index));
+  for (const [index, id] of liveIds.entries()) {
+    t.mock.timers.tick(1);
+    keep(store, source, liveTargets[Math.floor(index / 20)], id);
+  }
+  t.mock.timers.setTime(deadline);
+  const saved = listTownHallHolds(store.state);
+  assert.equal(saved.length, 45);
+  assert.ok(saved.filter(({ record }) => liveIds.includes(record.messageId))
+    .every(({ record }) => record.nextTryAt > Date.now() && !record.startupTried));
+
+  const f = receiver(t, store);
+  const attempts = t.mock.method(f.gateway.consumer, 'retryTownHallChild');
+  await start(t, f);
+  const expired = endings(store.state).map(({ messageId, ending }) => [messageId, ending]).sort();
+  assert.deepEqual(expired, expiredIds.map(id => [id, 'expired']));
+  assert.deepEqual(attemptedIds(attempts), liveIds.slice(0, 20), 'expired holds must leave all 20 first-batch slots available');
+
+  await settle(t, f.gateway);
+  assert.deepEqual(attemptedIds(attempts), liveIds);
+  await settle(t, f.gateway);
+  assert.deepEqual(attemptedIds(attempts), liveIds);
+  assert.equal(Date.now(), deadline);
+});
 
 function setHoldRetryAt(state, messageId, nextTryAt, startupTried = false) {
   const saved = listTownHallHolds(state).find(hold => hold.record.messageId === messageId);
@@ -404,6 +498,32 @@ test('a due hold that advances its interval is tried once during startup', { tim
   assert.equal(Date.now(), began);
   assert.deepEqual(attemptedIds(attempts), ids);
   assert.ok(holds(store.state).every(hold => Date.parse(hold.nextTryAt) === began + 2 * MINUTE));
+});
+
+test('Gateway ends a due hold that expires during the machine ID read without trying it', { timeout: 10000 }, async t => {
+  enableClock(t);
+  const store = openStore(t, 'expires-during-machine-read');
+  const source = bindSource(store);
+  const target = bindTarget(store);
+  const deadline = Date.now() + 2 * MINUTE;
+  keep(store, source, target, '1001', deadline);
+  keep(store, source, target, '1002');
+  t.mock.timers.setTime(deadline - 1);
+  const saved = listTownHallHolds(store.state);
+  assert.equal(saved.length, 2);
+  assert.ok(saved.every(({ record }) => record.nextTryAt <= Date.now()));
+
+  const f = receiver(t, store);
+  const attempts = t.mock.method(f.gateway.consumer, 'retryTownHallChild');
+  t.mock.method(store.state, 'readMachineId', () => {
+    t.mock.timers.setTime(deadline);
+    return store.machineId;
+  }, { times: 1 });
+  await start(t, f);
+
+  assert.deepEqual(attemptedIds(attempts), ['1002']);
+  assert.deepEqual(endings(store.state).map(({ messageId, ending }) => [messageId, ending]), [['1001', 'expired']]);
+  assert.deepEqual(holds(store.state).map(hold => hold.messageId), ['1002']);
 });
 
 test('a lifecycle epoch change resets the attempts from an interrupted startup', { timeout: 10000 }, async t => {

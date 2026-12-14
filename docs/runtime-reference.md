@@ -2288,12 +2288,39 @@ Scheduled retries start at one minute and double up to 60 minutes. An earlier ch
 while later messages reach the same session.
 Town hall instructions carry no order between them.
 
-A hold has no receiver deadline so an instruction can still arrive after a long outage.
-The sending step will define freshness. A hold ends when intake accepts the child, the
-recipient is unbound, the binding is replaced or handed off, the thread is deleted, or
-authorization returns a final refusal. The receiver records the ending. A channel can hold
-20 children and a store can hold 100. A duplicate uses its existing place. The receiver refuses
-a child beyond either limit. Its `town-hall-hold-ended` receipt has `ending: "bound"` and
+The signed child fits in one Discord message and carries the saved plan's fingerprint.
+Intake takes the instruction from the matching plan in the same local store, after it
+authorizes the child. The source and every recipient use enrolled threads.
+
+A broadcast must state an absolute deadline in milliseconds or explicitly choose no
+deadline. The sender makes that choice because an unwanted late instruction and a missed
+instruction can both cause harm. Two older journal formats read as having no deadline,
+with their original journal keys, fingerprints and child IDs. A broadcast with no deadline
+can still deliver after a long outage.
+
+At its deadline, a broadcast stops admitting children. A held child ends as expired and an
+accepted child that has yet to be claimed ends without dispatch. If the next held retry would
+miss the deadline, the receiver tries a minute before it, clamped to the present.
+
+The original source can record one withdrawal for its broadcast, even if a recipient's
+message row cannot be read. The withdrawal stops future intake, held children and accepted
+children that have yet to be claimed. It reports one outcome per recipient.
+
+- `withdrawn` means the withdrawal stopped the child or barred a child that had yet to arrive.
+  A child refused on arrival without a record linking it to the recipient also reports
+  `withdrawn`, with no message ID.
+- `ended` means the receiver recorded an ending before the withdrawal and returns the message ID.
+  This covers a child the receiver kept that then expired, was cleared, or was refused for good.
+  The receiver also records an ending when it refuses a child on arrival for expiry or a hold limit.
+- `possibly-delivered` means dispatch was claimed or uncertain, or the message row was unreadable.
+- `in-session` means the child has been submitted or acknowledged. For an acknowledged child,
+  the existing agent request withdrawal can retire its result.
+
+A hold also ends on delivery, recipient unbind, rebind or handoff, thread deletion, or when the
+receiver retries the held child and refuses it for good. The receiver records the ending.
+A channel can hold 20 children and a store can hold 100. A duplicate uses its existing place.
+The receiver refuses a child beyond
+either limit. Its `town-hall-hold-ended` receipt has `ending: "bound"` and
 `bound: "channel"` or `bound: "store"`. When both limits are reached, the receipt reports `store`.
 
 Both `status` and `status --all` show the current holds under `readiness.heldTownHallChildren`,

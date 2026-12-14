@@ -4,7 +4,7 @@ const { HAND_OFF, retiredAnswerHandOff, deletedDecisionThread, recordLateHandOff
 function createMessageDispatchHandlers({
   BindingError, StaleGenerationError, AuthorizationError, MESSAGE_STATES, READINESS,
   NATIVE_ACK_RECEIPT, DISPATCH_CLAIM_RECEIPT, LISTENER_REFUSAL_PREFIX, parseJson, safeDetail, now, legacyAgentRequestRoute,
-  recordAnswerHandOff, recordRetiredDecisionClick
+  recordAnswerHandOff, recordRetiredDecisionClick, townHallJournalHandlers
 }) {
   const HANDED_OVER = [MESSAGE_STATES.SUBMITTED, MESSAGE_STATES.REPLY_READY, MESSAGE_STATES.REPLYING,
     MESSAGE_STATES.REPLIED, MESSAGE_STATES.REPLY_UNKNOWN];
@@ -121,6 +121,10 @@ function createMessageDispatchHandlers({
         }
         if (this.hasCourierForwardClaim(messageId)) {
           return { claimed: false, message, reason: 'courier-forward-already-claimed' };
+        }
+        if (message.agentMessage) {
+          const reason = townHallJournalHandlers.stopTownHallDispatch(this, MESSAGE_STATES, messageId);
+          if (reason) return { claimed: false, message: this.getMessage(messageId), reason };
         }
         if (check.binding.readiness !== READINESS.READY || !check.ready) {
           this.receipt(messageId, 'dispatch-held-not-ready', {

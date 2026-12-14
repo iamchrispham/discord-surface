@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { escapeCodePoint, isHiddenCodePoint } from '../hidden-characters';
-import { planTownHallBroadcast, type TownHallPlan } from './town-hall-plan';
+import { planTownHallBroadcast, townHallPlanDocument, type TownHallPlan } from './town-hall-plan';
 
 const HASH_DOMAIN = 'discord-surface/town-hall-room-part/v1' as const;
 
@@ -91,7 +91,11 @@ function segmentTokens(
 
 export function planTownHallRoomParts(input: unknown): TownHallRoomParts {
   const plan = planTownHallBroadcast(input);
-  const tokens = tokenize(JSON.stringify(plan));
+  return townHallRoomPartsFromPlan(plan);
+}
+
+export function townHallRoomPartsFromPlan(plan: TownHallPlan): TownHallRoomParts {
+  const tokens = tokenize(JSON.stringify(townHallPlanDocument(plan)));
 
   // Numbering width must stabilize before the actual index/total labels exist.
   let width = 1;

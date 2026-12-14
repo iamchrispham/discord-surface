@@ -21,8 +21,12 @@ function bindTownHallParticipants(state, input) {
     readiness, generation, active, updated_at) VALUES(?, ?, ?, ?, ?, 'ready', ?, 1, ?)
     ON CONFLICT(channel_id) DO UPDATE SET guild_id=excluded.guild_id, provider=excluded.provider,
       native_id=excluded.native_id, readiness='ready', generation=excluded.generation, active=1`);
+  const enroll = state.db.prepare(`INSERT OR IGNORE INTO thread_enrollments
+    (thread_id, parent_channel_id, guild_id, state, created_at, updated_at) VALUES (?, ?, ?, 'ready', ?, ?)`);
   for (const address of [plan.source, ...plan.recipients.map(recipient => recipient.target)]) {
-    bind.run(address.channelId, address.guildId, address.provider, address.nativeId, '/tmp/town-hall-fixture', address.generation, BOUND_AT);
+    const parentChannelId = `9${address.channelId}`;
+    bind.run(parentChannelId, address.guildId, address.provider, address.nativeId, '/tmp/town-hall-fixture', address.generation, BOUND_AT);
+    enroll.run(address.channelId, parentChannelId, address.guildId, BOUND_AT, BOUND_AT);
   }
 }
 

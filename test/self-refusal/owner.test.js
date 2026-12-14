@@ -16,7 +16,7 @@ const CHILD_OWNER = 'src/town-hall-child.ts';
 const COURIER_ROUTE_OWNER = 'src/state/courier-route/route.ts';
 const SELF_REFUSAL_CONSUMER_INVENTORY = Object.freeze([
   Object.freeze({ file: AGENT_OWNER, functionName: 'validateAgentMessage' }),
-  Object.freeze({ file: PLANNER_OWNER, functionName: 'planTownHallBroadcast' }),
+  Object.freeze({ file: PLANNER_OWNER, functionName: 'rebuildTownHallPlan' }),
   Object.freeze({ file: COURIER_ROUTE_OWNER, functionName: 'routeInput' }),
   Object.freeze({ file: CHILD_OWNER, functionName: 'snapshotPacket' })
 ]);
@@ -396,7 +396,7 @@ test('self-refusal is delegated to one shared sameAgentSession owner in current 
   // (a) Every current consumer routes its self refusal through the owner.
   assertDelegatedSelfRefusal(agentSource, 'validateAgentMessage');
   assertDelegatedSelfRefusal(childSource, 'snapshotPacket');
-  assertDelegatedSelfRefusal(plannerSource, 'planTownHallBroadcast',
+  assertDelegatedSelfRefusal(plannerSource, 'rebuildTownHallPlan',
     { forbiddenIdentifiers: ['sourceIdentity'] });
 
   // (a2) A new production file with an inline comparator must fail the same
@@ -486,7 +486,7 @@ export function validateAgentMessage(packet: unknown): void {
     'a decoy owner call cannot hide an inline comparator');
 
   const plannerBypass = parseSourceText(PLANNER_OWNER, `
-export function planTownHallBroadcast(input: unknown): void {
+export function rebuildTownHallPlan(input: unknown): void {
   const source = input.source;
   for (const target of input.recipients) {
     if (sameAgentSession(source, target)) throw new Error('invalid town-hall broadcast plan');
@@ -496,7 +496,7 @@ export function planTownHallBroadcast(input: unknown): void {
   }
 }
 `);
-  assert.throws(() => assertDelegatedSelfRefusal(plannerBypass, 'planTownHallBroadcast',
+  assert.throws(() => assertDelegatedSelfRefusal(plannerBypass, 'rebuildTownHallPlan',
     { forbiddenIdentifiers: ['sourceIdentity'] }), /sourceIdentity/,
     'a leftover sourceIdentity is rejected');
 
@@ -534,7 +534,7 @@ export function validateAgentMessage(packet: unknown): void {
 
   // The real planner's target-only `identity` local is consumed by seen.has()
   // (a call, not a self comparison), so the hardened taint pass must accept it.
-  assert.doesNotThrow(() => assertDelegatedSelfRefusal(plannerSource, 'planTownHallBroadcast',
+  assert.doesNotThrow(() => assertDelegatedSelfRefusal(plannerSource, 'rebuildTownHallPlan',
     { forbiddenIdentifiers: ['sourceIdentity'] }),
   'real planner identity dedup is not mistaken for an inline self comparator');
 
@@ -551,6 +551,7 @@ export function validateAgentMessage(packet: unknown): void {
   const lowB = '11111111-1111-4111-8111-aabbccddeeff';
   const nonSelfInput = {
     broadcastId: 'b1',
+    deadlineAt: null,
     townHall: { guildId: '100', channelId: '900' },
     source: { guildId: '100', channelId: '200', provider: 'codex', nativeId: lowA, generation: 1 },
     recipients: [{ guildId: '100', channelId: '300', provider: 'codex', nativeId: lowB, generation: 1 }],

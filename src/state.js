@@ -331,6 +331,7 @@ const messageIntakeHandlers = createMessageIntakeHandlers({
 });
 
 const messageDispatchHandlers = createMessageDispatchHandlers({ BindingError, StaleGenerationError, AuthorizationError, MESSAGE_STATES, READINESS, NATIVE_ACK_RECEIPT, DISPATCH_CLAIM_RECEIPT, LISTENER_REFUSAL_PREFIX, parseJson, safeDetail, now, legacyAgentRequestRoute,
+  townHallJournalHandlers,
   recordAnswerHandOff: decisionHandlers.recordAnswerHandOff, recordRetiredDecisionClick: decisionHandlers.recordRetiredClick });
 
 const transportReceiptHandlers = createTransportReceiptHandlers({
@@ -894,6 +895,18 @@ class SurfaceState {
 
   listTownHallBroadcasts(...args) {
     return townHallJournalHandlers.listTownHallBroadcasts(this, ...args);
+  }
+
+  checkTownHallDelivery(journalKey) {
+    return townHallJournalHandlers.checkTownHallDelivery(this, journalKey);
+  }
+
+  expireTownHallHolds(holds) {
+    return townHallJournalHandlers.expireTownHallHolds(this, holds);
+  }
+
+  withdrawTownHallBroadcast(source, broadcastId) {
+    return townHallJournalHandlers.withdrawTownHallBroadcast(this, MESSAGE_STATES, source, broadcastId);
   }
 
   reserveTownHallPublication(...args) {

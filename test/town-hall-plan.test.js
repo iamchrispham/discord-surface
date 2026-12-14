@@ -4,7 +4,7 @@ const crypto = require('node:crypto');
 const { planTownHallBroadcast } = require('../dist/peer/town-hall-plan');
 
 const CHILD_DOMAIN = 'discord-surface/town-hall-child/v1';
-const PLAN_DOMAIN = 'discord-surface/town-hall-plan/v2';
+const PLAN_DOMAIN = 'discord-surface/town-hall-plan/v3';
 const RECIPIENTS_DOMAIN = 'discord-surface/town-hall-recipients/v1';
 const PACKET_PREFIX = 'townhall_';
 const INVALID = 'invalid town-hall broadcast plan';
@@ -31,6 +31,7 @@ function address(overrides = {}) {
 function input(overrides = {}) {
   return {
     broadcastId: 'b1',
+    deadlineAt: null,
     townHall: { guildId: '100', channelId: '900' },
     source: address({ channelId: '200', nativeId: SOURCE_UUID }),
     recipients: [address({ channelId: '300' })],
@@ -88,7 +89,8 @@ function expectedFingerprint(broadcastId, townHall, source, text, targets, scope
     [room.guildId, room.channelId],
     tuple(source),
     text,
-    recipientsDigest
+    recipientsDigest,
+    null
   ]));
 }
 
@@ -104,7 +106,7 @@ test('emitted planner export resolves and builds one recipient', () => {
   const source = input();
   const plan = planTownHallBroadcast(source);
 
-  assert.equal(plan.version, 1);
+  assert.equal(plan.version, 3);
   assert.equal(plan.broadcastId, 'b1');
   assert.deepEqual(plan.townHall, { guildId: '100', channelId: '900' });
   assert.deepEqual(plan.source, canonical(source.source));
@@ -117,7 +119,7 @@ test('emitted planner export resolves and builds one recipient', () => {
   assert.equal(plan.fingerprint, expectedFingerprint('b1', source.townHall, source.source, 'hello', source.recipients));
 
   assert.equal(plan.scope, 'machine');
-  assert.equal(JSON.stringify(Object.keys(plan)), JSON.stringify(['version', 'broadcastId', 'scope', 'townHall', 'source', 'text', 'recipients', 'fingerprint']));
+  assert.deepEqual(Object.keys(plan), ['version', 'broadcastId', 'scope', 'townHall', 'source', 'text', 'deadlineAt', 'recipients', 'fingerprint']);
   assert.equal(JSON.stringify(Object.keys(plan.townHall)), JSON.stringify(['guildId', 'channelId']));
   assert.equal(JSON.stringify(Object.keys(plan.source)), JSON.stringify(['guildId', 'channelId', 'provider', 'nativeId', 'generation']));
 

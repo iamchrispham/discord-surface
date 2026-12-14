@@ -11,7 +11,6 @@ import {
 import {
   TOWN_HALL_SCOPES,
   townHallPacketId,
-  townHallPlanFingerprint,
   type TownHallScope
 } from './peer/town-hall-plan';
 import { deriveTownHallJournalKey } from './state/town-hall-journal/key';
@@ -28,8 +27,7 @@ const SCOPE_WIRES = Object.freeze({
   })
 } as const);
 const PACKET_ID_PREFIX = 'townhall_' as const;
-const MAX_TEXT_BYTES = 10000;
-const MAX_ENCODED_LENGTH = 81496;
+const MAX_ENCODED_LENGTH = 2000;
 
 export const TOWN_HALL_CHILD_KINDS = Object.freeze({
   REQUEST: 'request' as const
@@ -42,7 +40,6 @@ const ROOT_FIELDS = Object.freeze([
   'target',
   'replyTo',
   'routingVersion',
-  'text',
   'purpose',
   'scope',
   'broadcastId',
@@ -61,7 +58,6 @@ export const TOWN_HALL_CHILD_CONTRACT = Object.freeze({
   SCOPE_WIRES,
   PURPOSE: 'town-hall-child/v1' as const,
   ROUTING_VERSION: 2 as const,
-  MAX_TEXT_BYTES,
   MAX_ENCODED_LENGTH,
   ROOT_FIELDS
 } as const);
@@ -88,7 +84,6 @@ export interface TownHallChildPacket {
   readonly target: TownHallChildAddress;
   readonly replyTo: null;
   readonly routingVersion: typeof TOWN_HALL_CHILD_CONTRACT.ROUTING_VERSION;
-  readonly text: string;
   readonly purpose: typeof TOWN_HALL_CHILD_CONTRACT.PURPOSE;
   readonly scope: TownHallScope;
   readonly broadcastId: string;
@@ -113,7 +108,7 @@ function credentialUnavailable(): Error {
 }
 
 function exceedsLimit(): Error {
-  return new Error('town-hall child exceeds attachment limit');
+  return new Error('town-hall child exceeds Discord message limit');
 }
 
 function invalidEncoding(): Error {
@@ -173,13 +168,6 @@ function snapshotRoom(value: unknown): TownHallChildRoom | null {
   return { guildId: values.guildId, channelId: values.channelId };
 }
 
-function snapshotText(value: unknown): string | null {
-  if (typeof value !== 'string' || value.trim() === '') return null;
-  if (Buffer.from(value, 'utf8').toString('utf8') !== value) return null;
-  if (Buffer.byteLength(value, 'utf8') > MAX_TEXT_BYTES) return null;
-  return value;
-}
-
 function isScope(value: unknown): value is TownHallScope {
   return Object.values(TOWN_HALL_SCOPES).includes(value as TownHallScope);
 }
@@ -206,18 +194,11 @@ function snapshotPacket(packet: unknown): TownHallChildPacket {
   if (typeof values.planFingerprint !== 'string' || !HEX64_PATTERN.test(values.planFingerprint)) throw invalid();
   if (typeof values.recipientsDigest !== 'string' || !HEX64_PATTERN.test(values.recipientsDigest)) throw invalid();
   if (typeof values.roomMessageId !== 'string' || !SNOWFLAKE_PATTERN.test(values.roomMessageId)) throw invalid();
-  const text = snapshotText(values.text);
-  if (text === null) throw invalid();
 
   if (source.guildId !== target.guildId || source.guildId !== room.guildId) throw invalid();
   if (room.channelId === source.channelId || room.channelId === target.channelId) throw invalid();
   if (sameAgentSession(source, target)) throw invalid();
   if (values.id !== townHallPacketId(source, values.broadcastId, target)) throw invalid();
-  const fingerprint = townHallPlanFingerprint(
-    { broadcastId: values.broadcastId, scope: values.scope, townHall: room, source, text },
-    values.recipientsDigest
-  );
-  if (values.planFingerprint !== fingerprint) throw invalid();
 
   return {
     id: values.id,
@@ -226,7 +207,6 @@ function snapshotPacket(packet: unknown): TownHallChildPacket {
     target,
     replyTo: null,
     routingVersion: TOWN_HALL_CHILD_CONTRACT.ROUTING_VERSION,
-    text,
     purpose: TOWN_HALL_CHILD_CONTRACT.PURPOSE,
     scope: values.scope,
     broadcastId: values.broadcastId,
@@ -305,7 +285,7 @@ export function decodeTownHallChild(
 }
 
 // An authorized child reaches the native session as an ordinary agent request from its source.
-export function townHallChildAgentRequest(packet: TownHallChildPacket): AgentMessage {
+export function townHallChildAgentRequest(packet: TownHallChildPacket, text: string): AgentMessage {
   return {
     id: packet.id,
     kind: KINDS.REQUEST,
@@ -313,6 +293,6 @@ export function townHallChildAgentRequest(packet: TownHallChildPacket): AgentMes
     target: canonicalAddress(packet.target),
     replyTo: null,
     routingVersion: TOWN_HALL_CHILD_CONTRACT.ROUTING_VERSION,
-    text: packet.text
+    text
   };
 }

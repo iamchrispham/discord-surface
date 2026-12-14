@@ -1,5 +1,6 @@
 import { currentPeerDestination } from '../../peer/resolution';
-import { planTownHallBroadcast, TOWN_HALL_SCOPES, type TownHallPlan } from '../../peer/town-hall-plan';
+import { planTownHallBroadcast, rebuildTownHallPlan, TOWN_HALL_PLAN_VERSIONS, TOWN_HALL_SCOPES, type TownHallPlan } from '../../peer/town-hall-plan';
+import { isTownHallDeadlineExpired } from './delivery-policy';
 import { deriveTownHallJournalKey } from './key';
 import { adoptMachineTag } from './machine-tag';
 import {
@@ -19,10 +20,14 @@ const CONFLICT_MESSAGE = 'town-hall broadcast identity conflict';
 const GLOBAL_UNAVAILABLE_MESSAGE = 'global town-hall delivery is not available';
 const SOURCE_UNBOUND_MESSAGE = 'town-hall source is not bound on this machine';
 const RECIPIENT_UNBOUND_MESSAGE = 'town-hall recipient is not bound on this machine';
+const SOURCE_PARENT_MESSAGE = 'town-hall source must be an enrolled thread';
+const RECIPIENT_PARENT_MESSAGE = 'town-hall recipient must be an enrolled thread';
 const KEY_PATTERN = /^[0-9a-f]{64}$/;
 
 const MANIFEST_DETAIL_KEYS = ['version', 'journalKey', 'plan'] as const;
-const PLAN_KEYS = ['version', 'broadcastId', 'scope', 'townHall', 'source', 'text', 'recipients', 'fingerprint'] as const;
+const UNSCOPED_PLAN_KEYS = ['version', 'broadcastId', 'townHall', 'source', 'text', 'recipients', 'fingerprint'] as const;
+const SCOPED_PLAN_KEYS = [...UNSCOPED_PLAN_KEYS, 'scope'] as const;
+const DEADLINE_PLAN_KEYS = [...SCOPED_PLAN_KEYS, 'deadlineAt'] as const;
 const RECIPIENT_ENTRY_KEYS = ['target', 'packetId'] as const;
 const RECIPIENT_DETAIL_KEYS = ['version', 'journalKey', 'fingerprint', 'packetId', 'target'] as const;
 const ADDRESS_KEYS = ['guildId', 'channelId', 'provider', 'nativeId', 'generation'] as const;
@@ -89,13 +94,23 @@ function parseDetail(deps: TownHallJournalDependencies, detail: string): unknown
   }
 }
 
+function storedPlanVersion(plan: Record<string, unknown>): TownHallPlan['version'] | null {
+  if (plan.version === TOWN_HALL_PLAN_VERSIONS.DEADLINE && hasExactKeys(plan, DEADLINE_PLAN_KEYS)) return TOWN_HALL_PLAN_VERSIONS.DEADLINE;
+  if (plan.version !== 1) return null;
+  if (hasExactKeys(plan, SCOPED_PLAN_KEYS)) return TOWN_HALL_PLAN_VERSIONS.SCOPED;
+  if (hasExactKeys(plan, UNSCOPED_PLAN_KEYS)) return TOWN_HALL_PLAN_VERSIONS.UNSCOPED;
+  return null;
+}
+
 function canonicalPlan(deps: TownHallJournalDependencies, key: string, detail: string): ReceiptProjection {
   const parsed = parseDetail(deps, detail);
   if (!isPlainRecord(parsed) || !hasExactKeys(parsed, MANIFEST_DETAIL_KEYS)) reject(deps);
   if (parsed.version !== 1 || parsed.journalKey !== key) reject(deps);
   const plan = parsed.plan;
-  if (!isPlainRecord(plan) || !hasExactKeys(plan, PLAN_KEYS)) reject(deps);
-  if (plan.version !== 1) reject(deps);
+  if (!isPlainRecord(plan)) reject(deps);
+  const version = storedPlanVersion(plan);
+  if (version === null) reject(deps);
+  const scope = version === TOWN_HALL_PLAN_VERSIONS.UNSCOPED ? TOWN_HALL_SCOPES.MACHINE : plan.scope;
   if (typeof plan.broadcastId !== 'string' || typeof plan.text !== 'string' || typeof plan.fingerprint !== 'string') reject(deps);
   if (!isPlainRecord(plan.townHall) || !hasExactKeys(plan.townHall, ROOM_KEYS)) reject(deps);
   if (!isPlainRecord(plan.source) || !hasExactKeys(plan.source, ADDRESS_KEYS)) reject(deps);
@@ -111,19 +126,20 @@ function canonicalPlan(deps: TownHallJournalDependencies, key: string, detail: s
   }
   let replanned: TownHallPlan;
   try {
-    replanned = planTownHallBroadcast({
+    replanned = rebuildTownHallPlan({
       broadcastId: plan.broadcastId,
-      scope: plan.scope,
+      scope,
       townHall: plan.townHall,
       source: plan.source,
       recipients: targets,
-      text: plan.text
-    });
+      text: plan.text,
+      deadlineAt: version === TOWN_HALL_PLAN_VERSIONS.DEADLINE ? plan.deadlineAt : null
+    }, version);
   } catch {
     return reject(deps);
   }
-  if (replanned.version !== 1 || replanned.broadcastId !== plan.broadcastId || replanned.text !== plan.text) reject(deps);
-  if (replanned.scope !== plan.scope || replanned.fingerprint !== plan.fingerprint) reject(deps);
+  if (replanned.broadcastId !== plan.broadcastId || replanned.text !== plan.text) reject(deps);
+  if (replanned.scope !== scope || replanned.fingerprint !== plan.fingerprint) reject(deps);
   if (deriveTownHallJournalKey(replanned.source, replanned.broadcastId) !== key) reject(deps);
   if (replanned.townHall.guildId !== plan.townHall.guildId || replanned.townHall.channelId !== plan.townHall.channelId) reject(deps);
   const source = replanned.source;
@@ -180,8 +196,11 @@ function freezeSnapshot(plan: TownHallPlan, journalKey: string): TownHallBroadca
 // The scope answer for a machine broadcast: every participant has a current route in this store.
 function assertLocalParticipants(deps: TownHallJournalDependencies, state: TownHallJournalStateStore, plan: TownHallPlan): void {
   if (plan.scope !== TOWN_HALL_SCOPES.MACHINE) throw new deps.BindingError(GLOBAL_UNAVAILABLE_MESSAGE);
+  const parentChannels = new Set(state.listBindings().filter(binding => binding.active).map(binding => binding.channelId));
+  if (parentChannels.has(plan.source.channelId)) throw new deps.BindingError(SOURCE_PARENT_MESSAGE);
   if (!currentPeerDestination(state, plan.source)) throw new deps.BindingError(SOURCE_UNBOUND_MESSAGE);
   for (const recipient of plan.recipients) {
+    if (parentChannels.has(recipient.target.channelId)) throw new deps.BindingError(RECIPIENT_PARENT_MESSAGE);
     if (!currentPeerDestination(state, recipient.target)) throw new deps.BindingError(RECIPIENT_UNBOUND_MESSAGE);
   }
   adoptMachineTag(deps, state);
@@ -208,6 +227,7 @@ export function createTownHallBroadcast(
   const plan = planTownHallBroadcast(input);
   const key = deriveTownHallJournalKey(plan.source, plan.broadcastId);
   return state.transaction(() => {
+    if (isTownHallDeadlineExpired(plan.deadlineAt, Date.now())) throw new deps.BindingError('town-hall deadline has passed');
     assertLocalParticipants(deps, state, plan);
     const manifestRows = readRows(deps, state, TOWN_HALL_JOURNAL_RECEIPTS.MANIFEST_PREFIX + key);
     const recipientRows = readRows(deps, state, TOWN_HALL_JOURNAL_RECEIPTS.RECIPIENT_PREFIX + key);

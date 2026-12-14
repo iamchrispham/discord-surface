@@ -12,6 +12,7 @@ import type { TownHallBroadcastInput } from '../../src/peer/town-hall-plan';
 
 const input: TownHallBroadcastInput = {
   broadcastId: 'b1',
+  deadlineAt: null,
   townHall: { guildId: '100', channelId: '900' },
   source: {
     guildId: '100',

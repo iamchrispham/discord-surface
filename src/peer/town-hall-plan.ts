@@ -2,13 +2,12 @@ import { createHash } from 'node:crypto';
 import { sameAgentSession, validAddress, type AgentAddress, type AgentProvider } from '../agent-message';
 
 const CHILD_DOMAIN = 'discord-surface/town-hall-child/v1' as const;
-const PLAN_DOMAIN = 'discord-surface/town-hall-plan/v2' as const;
 const RECIPIENTS_DOMAIN = 'discord-surface/town-hall-recipients/v1' as const;
 const PACKET_PREFIX = 'townhall_' as const;
 const MAX_TEXT_BYTES = 10000;
 const ADDRESS_KEYS = ['guildId', 'channelId', 'provider', 'nativeId', 'generation'] as const;
 const ROOM_KEYS = ['guildId', 'channelId'] as const;
-const ROOT_KEYS = ['broadcastId', 'townHall', 'source', 'recipients', 'text'] as const;
+const ROOT_KEYS = ['broadcastId', 'townHall', 'source', 'recipients', 'text', 'deadlineAt'] as const;
 const SCOPED_ROOT_KEYS = [...ROOT_KEYS, 'scope'] as const;
 
 export const TOWN_HALL_SCOPES = Object.freeze({
@@ -17,6 +16,9 @@ export const TOWN_HALL_SCOPES = Object.freeze({
 } as const);
 
 export type TownHallScope = typeof TOWN_HALL_SCOPES[keyof typeof TOWN_HALL_SCOPES];
+
+export const TOWN_HALL_PLAN_VERSIONS = { UNSCOPED: 1, SCOPED: 2, DEADLINE: 3 } as const;
+type PlanVersion = typeof TOWN_HALL_PLAN_VERSIONS[keyof typeof TOWN_HALL_PLAN_VERSIONS];
 
 export interface TownHallAddress {
   readonly guildId: string;
@@ -43,10 +45,11 @@ export interface TownHallBroadcastInput {
   readonly source: TownHallAddress;
   readonly recipients: readonly TownHallAddress[];
   readonly text: string;
+  readonly deadlineAt: number | null;
 }
 
 export interface TownHallPlan {
-  readonly version: 1;
+  readonly version: PlanVersion;
   readonly broadcastId: string;
   readonly scope: TownHallScope;
   readonly townHall: TownHallRoom;
@@ -54,6 +57,7 @@ export interface TownHallPlan {
   readonly text: string;
   readonly recipients: readonly TownHallRecipient[];
   readonly fingerprint: string;
+  readonly deadlineAt: number | null;
 }
 
 function invalid(): Error {
@@ -152,23 +156,32 @@ export function townHallRecipientsDigest(targets: readonly TownHallAddress[]): s
   return sha256Hex(JSON.stringify([RECIPIENTS_DOMAIN, targets.map(addressTuple)]));
 }
 
-// The child packet carries every input but the recipient list, so it can recompute this from its digest.
-export function townHallPlanFingerprint(
-  fields: Pick<TownHallPlan, 'broadcastId' | 'scope' | 'townHall' | 'source' | 'text'>,
-  recipientsDigest: string
+function townHallPlanFingerprint(
+  fields: Pick<TownHallPlan, 'version' | 'broadcastId' | 'scope' | 'townHall' | 'source' | 'text' | 'deadlineAt'>,
+  targets: readonly TownHallAddress[]
 ): string {
+  if (fields.version === TOWN_HALL_PLAN_VERSIONS.UNSCOPED) {
+    return sha256Hex(JSON.stringify([
+      'discord-surface/town-hall-plan/v1', fields.broadcastId, fields.townHall, fields.source, fields.text, targets
+    ]));
+  }
   return sha256Hex(JSON.stringify([
-    PLAN_DOMAIN,
+    `discord-surface/town-hall-plan/v${fields.version}`,
     fields.broadcastId,
     fields.scope,
     [fields.townHall.guildId, fields.townHall.channelId],
     addressTuple(fields.source),
     fields.text,
-    recipientsDigest
+    townHallRecipientsDigest(targets),
+    ...(fields.version === TOWN_HALL_PLAN_VERSIONS.DEADLINE ? [fields.deadlineAt] : [])
   ]));
 }
 
 export function planTownHallBroadcast(input: unknown): TownHallPlan {
+  return rebuildTownHallPlan(input, TOWN_HALL_PLAN_VERSIONS.DEADLINE);
+}
+
+export function rebuildTownHallPlan(input: unknown, version: PlanVersion): TownHallPlan {
   if (input === null || typeof input !== 'object' || Array.isArray(input)) throw invalid();
   const record = input as Record<string, unknown>;
   if (!hasExactOwnKeys(record, ROOT_KEYS) && !hasExactOwnKeys(record, SCOPED_ROOT_KEYS)) throw invalid();
@@ -178,6 +191,9 @@ export function planTownHallBroadcast(input: unknown): TownHallPlan {
   const townHall = copyRoom(ownDataProperty(record, 'townHall'));
   const source = copyAddress(ownDataProperty(record, 'source'));
   const text = copyText(ownDataProperty(record, 'text'));
+  const deadlineAt = ownDataProperty(record, 'deadlineAt');
+  if (deadlineAt !== null && (typeof deadlineAt !== 'number' ||
+      !Number.isSafeInteger(deadlineAt) || deadlineAt < 0 || deadlineAt > 8.64e15)) throw invalid();
 
   const recipients = ownDataProperty(record, 'recipients');
   if (!Array.isArray(recipients) || recipients.length < 1) throw invalid();
@@ -198,7 +214,8 @@ export function planTownHallBroadcast(input: unknown): TownHallPlan {
   }
 
   targets.sort(compareAddresses);
-  const fingerprint = townHallPlanFingerprint({ broadcastId, scope, townHall, source, text }, townHallRecipientsDigest(targets));
+  const fields = { version, broadcastId, scope, townHall, source, text, deadlineAt };
+  const fingerprint = townHallPlanFingerprint(fields, targets);
 
   Object.freeze(townHall);
   Object.freeze(source);
@@ -210,15 +227,21 @@ export function planTownHallBroadcast(input: unknown): TownHallPlan {
   Object.freeze(frozenRecipients);
 
   const plan: TownHallPlan = {
-    version: 1,
-    broadcastId,
-    scope,
-    townHall,
-    source,
-    text,
+    ...fields,
     recipients: frozenRecipients,
     fingerprint
   };
   Object.freeze(plan);
   return plan;
+}
+
+// Published room parts commit to the original plan's serialized shape.
+export function townHallPlanDocument(plan: TownHallPlan): object {
+  const { version, broadcastId, scope, townHall, source, text, recipients, fingerprint, deadlineAt } = plan;
+  if (version === TOWN_HALL_PLAN_VERSIONS.DEADLINE) return plan;
+  return {
+    version: 1, broadcastId,
+    ...(version === TOWN_HALL_PLAN_VERSIONS.SCOPED ? { scope } : {}),
+    townHall, source, text, recipients, fingerprint
+  };
 }
