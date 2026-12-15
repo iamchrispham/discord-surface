@@ -169,6 +169,17 @@ The saved retry time survives restart. A global 429 pauses all automatic thread 
 If Discord supplies no retry time, the Gateway waits one minute. An attempt interrupted before
 its outcome is known keeps its reservation until the request deadline and rolling window have passed.
 
+If an automatic return reaches its 30-second deadline after making the thread pending, the
+first retry is due two minutes after that return started, 90 seconds after its deadline.
+Later waits double up to an hour. Each deadline is logged with the next scheduled try.
+The deadline count resets only when Discord refuses the thread again.
+After the tenth such deadline, automatic returns stop and the thread stays pending with its
+messages held. Both `status` and `status --all` list it under `readiness.refusedThreads`
+with the deadline count and the recovery command. When retries end, the entry shows
+`returnRetriesExhausted: true` with no next try. A Gateway start, a reconnect, or
+`recover --intake-channel-id <thread-id>` with the Gateway's state directory picks up the
+thread. Successful recovery removes the refusal entry and its count.
+
 | Threads continuously refused at lookup | Requests and refusals in 10 minutes | Requests and refusals in 24 hours |
 | ---: | ---: | ---: |
 | 1 | 3 | 28 |
@@ -184,9 +195,15 @@ A try refused at the thread lookup makes one request. A fresh lock answer ends t
 that lookup, and a live message already known to be in a locked thread starts no request. With
 access to the thread, the Gateway checks the parent, server roles and bot membership before
 reading history. A successful one-page return makes five requests. A longer return can use all
-ten history pages in the usual recovery bound. Delivery after the return uses the permissions
-just checked. If the read cannot establish complete coverage,
-the thread shows a gap and follows the existing gap recovery procedure.
+ten history pages in the usual recovery bound. Before marking the thread ready, a successful
+return refreshes the cached permissions used by live messages. The next qualifying live message
+can be delivered immediately. A Discord permission update or a parent lookup that changes the
+cache during the return takes precedence over the return's reads. If the cache still denies
+access, the Gateway keeps the message for recovery. The first retry is about a minute later.
+Later messages can be delayed while the cache still denies access. A permission update or a
+successful refresh ends that delay.
+If the read cannot establish complete coverage, the thread shows a gap and follows the existing
+gap recovery procedure.
 
 A thread that predates the discovery marker needs a held-message record or an eligible live message
 to enroll. If the Gateway misses the event on a connection that never drops, or the event is
