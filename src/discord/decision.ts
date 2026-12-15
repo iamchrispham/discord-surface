@@ -34,7 +34,7 @@ import {
 import { PENDING_STATES, owesDeletedAnswer } from '../state/decision/reducer';
 import type { DecisionRecoveryClicks, RetiredDecisionAnswer } from '../state/decision/types';
 import {
-  decisionFailureText, deletedAnswerRetirement, takeUnbindRetirements, UNRECORDED_ANSWER_NOTICE_DELAY_MS,
+  decisionFailureText, UNRECORDED_ANSWER_NOTICE_DELAY_MS,
   type listDeletedAnswerFailures, type readUnrecordedAnswerNoticeWake,
   type DeletedAnswerFailureReport, type DeletedAnswerRetirement
 } from '../state/decision/deleted-answer-failures';
@@ -101,6 +101,7 @@ export interface DecisionConsumerState {
   listDecisionAnswersFromRetiredThreads?(): DecisionClick[];
   decisionRecoveryWork?(channelIds: Set<string> | null, retiredOnly: boolean): DecisionRecoveryClicks;
   recordDeletedAnswerFailure?(answer: RetiredDecisionAnswer, error: unknown, now: number): DeletedAnswerFailureReport;
+  endDeletedAnswerRecovery?(click: DecisionClick, now: number): DeletedAnswerRetirement | null;
   retireDeletedAnswerFailures?(channelId?: string, onUnreadableNotice?: () => void): DeletedAnswerRetirement[];
 }
 
@@ -293,18 +294,10 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
   const runCanonical = options.runCanonical || runCanonicalOperation;
   const now = options.now || (() => Date.now());
   const retry = options.deletedAnswerRetry;
-  const loggedRetirements = new Set<string>();
   let restoredNoticeTimes: Map<string, number> | undefined;
 
   function log(line: string): void {
     try { options.logger?.(line); } catch {}
-  }
-
-  function logRetirement({ interactionId, line }: DeletedAnswerRetirement): void {
-    for (const id of takeUnbindRetirements(state) ?? []) loggedRetirements.add(id);
-    if (loggedRetirements.has(interactionId)) return;
-    loggedRetirements.add(interactionId);
-    log(line);
   }
 
   function scheduleFirstNotice(click: DecisionClick, due: number, failedAt?: number, signal?: AbortSignal): void {
@@ -537,7 +530,8 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
     try {
       const binding = state.getBinding(click.binding.channelId);
       if (!activeBindingMatches(binding, click.binding)) {
-        logRetirement(deletedAnswerRetirement(id, click.channelId));
+        const retirement = state.endDeletedAnswerRecovery?.(click, now());
+        if (retirement) log(retirement.line);
         return retry?.forget(id);
       }
       if (!due || !bindingInput(binding)) return;
@@ -556,8 +550,7 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
     try {
       const report = state.recordDeletedAnswerFailure?.(answer, failure, failedAt);
       if (report?.line) log(report.line);
-      if (report?.bindingEnded) logRetirement(report.retirement ?? deletedAnswerRetirement(id, click.channelId));
-      else if (report?.retirement) log(report.retirement.line);
+      if (report?.retirement) log(report.retirement.line);
       if (report?.owed === false) return retry?.forget(id);
       firstFailedAt = report?.firstFailedAt;
     } catch (error) {
@@ -607,7 +600,7 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
     }
     try {
       const retirements = state.retireDeletedAnswerFailures?.(undefined, () => log('Some unrecorded answer notice reservations were unreadable')) ?? [];
-      for (const retirement of retirements) logRetirement(retirement);
+      for (const { line } of retirements) log(line);
     } catch (error) { log(`Could not clear retired decision answer failures: ${decisionFailureText(error)}`); }
     if (attempts && retired.length && !restoredNoticeTimes && options.readDeletedAnswerFailures) {
       try {

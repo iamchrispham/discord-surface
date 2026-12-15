@@ -3,11 +3,20 @@
 const { createHash } = require('node:crypto');
 const { Client, Routes } = require('discord.js');
 const { sendDiscordMessage } = require('./http-transport');
-const { discordRateLimit } = require('./recovery-fetch');
+const { caughtField, classifyDiscordRecoveryResponse } = require('./recovery-fetch');
 const { classifyTransportReceiptError } = require('./transport-receipts');
+const { NOTICE_RETRY_GAP_MS } = require('./notice-retry-schedule');
+const { extendNoticeWait } = require('../state/notice-retries');
+const { ANSWER_NOTICE_KIND } = require('../state/decision/answer-notice-schedule');
+const { ANSWER_NOTICE_OUTCOMES: OUTCOME } = require('../../dist/state/decision/answer-notice-outcome');
 const {
   authorizeUnrecordedAnswerNotice, decisionFailureText, reserveUnrecordedAnswerNotice, settleUnrecordedAnswerNotice
 } = require('../../dist/state/decision/deleted-answer-failures');
+const {
+  deferUnclaimedEndedAnswerNotice, recordEndedAnswerLookupFailure, reserveEndedAnswerNotice, settleEndedAnswerNotice
+} = require('../../dist/state/decision/ended-answer-notice');
+
+const BARE_RATE_LIMIT_WAIT_MS = 1_000;
 
 async function fetchNoticeParent(client, id, signal) {
   if (!(client instanceof Client)) return client.channels.fetch(id, { force: true, signal });
@@ -17,84 +26,132 @@ async function fetchNoticeParent(client, id, signal) {
   return client.channels._add(data);
 }
 
-function startUnrecordedAnswerNotice(gateway, click, now, signal, waitForRecoveryOperation) {
-  if (signal?.aborted || !gateway.canSendDeliveryNotice()) return;
-  const describeFailure = error => `${click.interactionId} in deleted thread ${click.channelId}: could not save its unrecorded answer notice: ${decisionFailureText(error)}`;
-  let attempt;
-  try {
-    attempt = reserveUnrecordedAnswerNotice(gateway.state, click, now);
-  } catch (error) {
-    gateway.logger(`Decision click ${describeFailure(error)}`);
-    return;
-  }
-  if (attempt === null) return;
+function startUnrecordedAnswerNotice(gateway, _click, _now, signal, waitForRecoveryOperation) {
+  gateway.answerNotices.refresh(true, signal, waitForRecoveryOperation);
+}
+
+function flushEndedAnswerNotices(gateway, waitForRecoveryOperation, { signal } = {}) {
+  gateway.answerNotices.refresh(true, signal, waitForRecoveryOperation);
+}
+
+async function startAnswerNotice(gateway, target, signal, waitForRecoveryOperation, saveOutcome, readFailed) {
   const controller = new AbortController();
   const abort = () => controller.abort();
   signal?.addEventListener('abort', abort, { once: true });
   gateway.controllers.add(controller);
-  const work = sendUnrecordedAnswerNotice(gateway, click, attempt, controller.signal, waitForRecoveryOperation);
+  const work = sendAnswerNotice(gateway, target, controller.signal, waitForRecoveryOperation, saveOutcome, readFailed);
   gateway.inFlight.add(work);
-  const finished = () => {
+  try {
+    await work;
+  } finally {
     signal?.removeEventListener('abort', abort);
     gateway.controllers.delete(controller);
     gateway.inFlight.delete(work);
-  };
-  work.then(finished, error => {
-    finished();
-    gateway.logger(`Decision click ${describeFailure(error)}`);
-  }).catch(() => {});
+  }
 }
 
-async function sendUnrecordedAnswerNotice(gateway, click, attempt, signal, waitForRecoveryOperation) {
+async function sendAnswerNotice(gateway, target, signal, waitForRecoveryOperation, saveOutcome, readFailed) {
   const { state, recoveryTimeoutMs, connectionEpoch } = gateway;
-  const { interactionId, channelId: threadId, binding } = click;
-  const available = () => !signal?.aborted && gateway.canSendDeliveryNotice() && gateway.connectionEpoch === connectionEpoch;
+  const { kind, interactionId, threadId, parentChannelId, guildId } = target;
+  const first = kind === ANSWER_NOTICE_KIND.FIRST;
+  const describeFailure = `${interactionId} in deleted thread ${threadId}: could not save its ${kind} answer notice`;
+  const available = () => !signal.aborted && gateway.canSendDeliveryNotice() && gateway.connectionEpoch === connectionEpoch;
   const deadline = () => Date.now() + recoveryTimeoutMs;
+  let attempt;
   let requestStarted = false;
-  let outcome = { kind: 'skipped' };
+  let chargeUnclaimedEnding = false;
+  let rateLimit;
+  let skippedRetryAt;
+  let outcome = { kind: OUTCOME.SKIPPED };
+
+  const readClaim = claim => {
+    try {
+      return claim();
+    } catch (error) {
+      readFailed();
+      gateway.logger(`Decision click ${describeFailure}: ${decisionFailureText(error)}`);
+      return null;
+    }
+  };
+  if (!available()) return;
+  if (first) {
+    attempt = readClaim(() => reserveUnrecordedAnswerNotice(state, target, Date.now()));
+    if (attempt === null) return;
+  }
   try {
     const lookupTimeout = new AbortController();
     const lookupSignal = AbortSignal.any([signal, lookupTimeout.signal]);
     let lookup;
     const parent = await waitForRecoveryOperation(() => {
       if (!available()) return null;
-      lookup = fetchNoticeParent(gateway.client, binding.channelId, lookupSignal);
+      lookup = fetchNoticeParent(gateway.client, parentChannelId, lookupSignal);
       return lookup;
     }, signal, deadline(), () => lookupTimeout.abort()).finally(async () => {
       if (lookupSignal.aborted) await Promise.allSettled([lookup]);
     });
-    if (available()) {
-      const permission = gateway.historyPermission(parent, { requireSend: true });
-      if (parent?.id !== binding.channelId || parent.guildId !== binding.guildId || parent.isThread?.() !== false ||
-          !permission.known || !permission.allowed) {
-        throw new Error('The original parent channel is not available for a decision notice');
-      }
-      const content = `Discord thread ${threadId} was deleted. Your answer has not been recorded yet. ` +
-        'The Gateway will keep trying. The question stays open until your answer is recorded.';
-      const nonce = 'ds-' + createHash('sha256').update(`unrecorded-answer:${interactionId}`).digest('base64url').slice(0, 21);
-      const direct = gateway.discordToken && gateway.client?.rest;
-      const post = async () => {
-        if (!available() || !authorizeUnrecordedAnswerNotice(state, interactionId, attempt)) return { kind: 'skipped' };
-        requestStarted = true;
-        const sent = direct
-          ? await sendDiscordMessage({ token: gateway.discordToken, channelId: binding.channelId, content, nonce, signal,
-            timeoutMs: recoveryTimeoutMs, allowedMentions: { parse: [], replied_user: false } })
-          : await parent.send({ content, nonce, enforceNonce: true, allowedMentions: { parse: [], repliedUser: false } });
-        return { kind: sent?.id || sent?.messageId ? 'posted' : 'unknown' };
-      };
-      outcome = await (direct ? post() : waitForRecoveryOperation(post, signal, deadline()));
+    if (!available()) return;
+    const permission = gateway.historyPermission(parent, { requireSend: true });
+    const originalParent = parent?.id === parentChannelId && parent.guildId === guildId && parent.isThread?.() === false;
+    chargeUnclaimedEnding = parent != null && (!originalParent || permission.known);
+    if (!originalParent || !permission.known || !permission.allowed) {
+      throw new Error('The original parent channel is not available for a decision notice');
     }
+    const detail = first
+      ? 'Your answer has not been recorded yet. The Gateway will keep trying. The question stays open until your answer is recorded.'
+      : 'Your answer could not be recorded and was dropped because the session that asked no longer holds this channel.';
+    const content = `Discord thread ${threadId} was deleted. ${detail}`;
+    const nonce = 'ds-' + createHash('sha256').update(`${kind}-answer:${interactionId}`).digest('base64url').slice(0, 21);
+    const direct = gateway.discordToken && gateway.client?.rest;
+    const post = async () => {
+      if (!available()) return { kind: OUTCOME.SKIPPED };
+      const authorized = readClaim(() => {
+        if (first) return authorizeUnrecordedAnswerNotice(state, interactionId, attempt);
+        attempt = reserveEndedAnswerNotice(state, interactionId, Date.now(), true);
+        return attempt !== null;
+      });
+      if (!authorized) return { kind: OUTCOME.SKIPPED };
+      requestStarted = true;
+      const sent = direct
+        ? await sendDiscordMessage({ token: gateway.discordToken, channelId: parentChannelId, content, nonce, signal,
+          timeoutMs: recoveryTimeoutMs, allowedMentions: { parse: [], replied_user: false } })
+        : await parent.send({ content, nonce, enforceNonce: true, allowedMentions: { parse: [], repliedUser: false } });
+      return { kind: sent?.id || sent?.messageId ? OUTCOME.POSTED : OUTCOME.UNKNOWN };
+    };
+    outcome = await (direct ? post() : waitForRecoveryOperation(post, signal, deadline()));
   } catch (error) {
     const classified = classifyTransportReceiptError(error);
-    if (!requestStarted && !available()) outcome = { kind: 'skipped' };
-    else if (!requestStarted || ['not_sent', 'rejected', 'rate_limited'].includes(classified)) {
-      const delay = discordRateLimit(error)?.retryAfterMs;
-      outcome = { kind: 'not_sent', ...(delay ? { retryAt: Date.now() + delay } : {}) };
-    } else outcome = { kind: 'unknown' };
-  }
-  if (settleUnrecordedAnswerNotice(state, interactionId, attempt, outcome)) {
-    gateway.logger(`Decision click ${interactionId} in deleted thread ${threadId}: could not post the unrecorded answer notice after five tries`);
+    const { accessRefusal, missingChannel, rateLimit: limit } = classifyDiscordRecoveryResponse(error);
+    chargeUnclaimedEnding ||= accessRefusal || missingChannel;
+    const now = Date.now();
+    const retryAt = limit
+      ? Math.min(Number.MAX_SAFE_INTEGER, now + (limit.retryAfterMs ?? BARE_RATE_LIMIT_WAIT_MS))
+      : now + NOTICE_RETRY_GAP_MS;
+    if (limit) {
+      rateLimit = { retryAt, now, global: limit.global || caughtField(error, 'globalRateLimit') === true };
+    }
+    if (!requestStarted && !available() && !limit) outcome = { kind: OUTCOME.SKIPPED };
+    else if (limit || !requestStarted || [OUTCOME.NOT_SENT, 'rejected', 'rate_limited'].includes(classified)) {
+      outcome = { kind: OUTCOME.NOT_SENT, retryAt };
+    } else outcome = { kind: OUTCOME.UNKNOWN };
+  } finally {
+    if (outcome.kind === OUTCOME.SKIPPED && !gateway.stopping && gateway.canSendDeliveryNotice() &&
+        (signal.aborted || (gateway.connectionEpoch !== connectionEpoch && gateway.readyConnection !== gateway.connectionEpoch))) {
+      skippedRetryAt = Date.now() + NOTICE_RETRY_GAP_MS;
+    }
+    if (attempt != null || outcome.kind === OUTCOME.NOT_SENT || (!first && skippedRetryAt !== undefined)) {
+      saveOutcome(() => {
+        if (rateLimit) extendNoticeWait(state, parentChannelId, rateLimit.retryAt, rateLimit.now, rateLimit.global);
+        let exhausted;
+        if (first) exhausted = settleUnrecordedAnswerNotice(state, interactionId, attempt, outcome, skippedRetryAt);
+        else if (attempt != null) exhausted = settleEndedAnswerNotice(state, interactionId, attempt, outcome);
+        else if (skippedRetryAt !== undefined || !chargeUnclaimedEnding) {
+          deferUnclaimedEndedAnswerNotice(state, interactionId, Date.now(), skippedRetryAt ?? outcome.retryAt);
+        }
+        else exhausted = recordEndedAnswerLookupFailure(state, interactionId, Date.now(), true, outcome.retryAt);
+        if (exhausted) gateway.logger(`Decision click ${interactionId} in deleted thread ${threadId}: could not post the ${kind} answer notice after five tries`);
+      }, describeFailure, outcome.retryAt);
+    }
   }
 }
 
-module.exports = { startUnrecordedAnswerNotice };
+module.exports = { startAnswerNotice, startUnrecordedAnswerNotice, flushEndedAnswerNotices };

@@ -53,6 +53,7 @@ import {
   winnerSource
 } from './reducer';
 import { clearRecordedDecisionFailure } from './deleted-answer-failures';
+import { endedAnswerIds } from './ended-answer-notice';
 
 const DELETED_THREAD_PROJECTION_REASON = 'Discord thread was deleted before the button edit could be confirmed';
 
@@ -207,8 +208,10 @@ function recordRetiredClick(state: DecisionStateStore, click: DecisionClick): vo
   append(state, DECISION_RECEIPT_KINDS.THREAD_RETIREMENT, { interactionId: click.interactionId });
 }
 
-function retiredThreadAnswers({ retired, presentations }: Snapshot): RetiredDecisionAnswer[] {
-  return [...retired].filter(([click]) => owesDeletedAnswer(click))
+function retiredThreadAnswers(state: DecisionStateStore, { retired, presentations }: Snapshot): RetiredDecisionAnswer[] {
+  if (!retired.size) return [];
+  const ended = endedAnswerIds(state);
+  return [...retired].filter(([click]) => owesDeletedAnswer(click) && !ended.has(click.interactionId))
     .map(([click, threadDeletedAt]) => {
       const presentation = presentations.get(click.presentationId);
       return { click: mutableClickOutput(click), threadDeletedAt,
@@ -551,12 +554,12 @@ export function createDecisionHandlers(): DecisionHandlers {
     recordRetiredClick,
 
     retiredThreadAnswers(state) {
-      return retiredThreadAnswers(snapshot(state)).map(({ click }) => click);
+      return retiredThreadAnswers(state, snapshot(state)).map(({ click }) => click);
     },
 
     recoveryClicks(state) {
       const current = snapshot(state);
-      return { pending: pendingWork(current), retired: retiredThreadAnswers(current) };
+      return { pending: pendingWork(current), retired: retiredThreadAnswers(state, current) };
     },
 
     recordAnswerHandOff(state, interactionId, outcome, { click, reportUnreadable = true, requireClickEvidence = false, deletedThread = false } = {}) {
