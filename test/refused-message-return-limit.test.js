@@ -17,7 +17,7 @@ function fill(f, threadId, ids) {
   });
 }
 
-async function returned(t, { kept = [], fillStore = false, history, lateId, deleted = false, lateDuringReplay = false }) {
+async function returned(t, { kept = [], fillStore = false, history, lateId, deleted = false, lateDuringReplay = false, beforeReadId }) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
   t.mock.method(globalThis, 'fetch', async () => Response.json({ id: 'fixture-receipt' }));
   const f = fixture(t, { refusalTick: () => Date.now() });
@@ -28,7 +28,14 @@ async function returned(t, { kept = [], fillStore = false, history, lateId, dele
   assert.equal(f.boundary(THREAD).state, 'unavailable');
   fill(f, THREAD, kept);
   if (fillStore) {
-    for (const id of range(2100, 5)) fill(f, id, range(20000, 1000));
+    for (const id of range(2100, 5)) fill(f, id, range(20000, id === '2104' && beforeReadId ? 999 : 1000));
+  }
+  if (beforeReadId) {
+    f.channels.get(THREAD).locked = true;
+    f.gateway.boundMessage(f.message(beforeReadId, THREAD));
+    await Promise.all([...f.gateway.inFlight]);
+    f.channels.get(THREAD).locked = false;
+    assert.equal(f.boundary(THREAD).lastSeenId, beforeReadId);
   }
   f.history.set(THREAD, history.map(id => f.message(id, THREAD)));
   const seen = { thread: 0, store: 0 };
@@ -150,4 +157,12 @@ test('below both caps, requests, kept rows and delivery order match main', async
     requests: [['channel', null], ['history', '100']],
     before: { thread: 1, store: 1 }, after: { thread: 0, store: 0 }, peak: { thread: 3, store: 3 }, limits: []
   });
+});
+
+test('an out-of-order overflow is picked up even when lastSeenId stays put', async t => {
+  const r = await returned(t, { fillStore: true, beforeReadId: '103', history: ['101'], lateId: '102' });
+  assert.deepEqual(r.peak, { thread: 1, store: 5000 });
+  assert.deepEqual(r.limits, ['store']);
+  assert.equal(r.state, 'ready');
+  assert.deepEqual(r.ids, ['101', '102', '103']);
 });

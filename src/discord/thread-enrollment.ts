@@ -90,7 +90,9 @@ interface ThreadStateOwner {
   reconcileRefusedThread?(id: string, binding: ThreadBinding, attemptId: string): ThreadEnrollment | null;
   holdsRefusedThread?(enrollment: ThreadEnrollment, binding: ThreadBinding): boolean;
   hasStagedRefusedMessages?(id: string, generation: number): boolean;
-  latestUnkeptRefusedMessage?(id: string, parentId: string, after: string | null, boundaryReceiptId: number): string | null;
+  refusedMessageReceiptCursor?(): number;
+  unkeptRefusedMessageCoverage?(id: string, parentId: string, after: string | null, boundaryReceiptId: number):
+    { discordId: string; latestReceiptId: number } | null;
   finishRefusedMessages?(id: string, binding: ThreadBinding, agentToken: string | null, through: string | null,
     finish: (through: string | null) => boolean, historyOverflow?: RefusedHistoryEvent[]): boolean;
   checkpointThread(id: string, coverage: string, binding: ThreadBinding, expectedEnrollment?: ThreadEnrollment | null): ThreadEnrollment | null;
@@ -374,13 +376,13 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
     let pages = 0;
     let total = 0;
     let complete = false;
-    let seenBeforePage: string | null = null;
+    let receiptsBeforePage = 0;
     let unkeptCoverage: string | null = null;
     for (;;) {
       while (!complete && pages < gateway.historyMaxPages && total < gateway.historyMaxMessages) {
         if (!current()) return false;
         const options = { limit: gateway.historyPageLimit, signal, ...(after ? { after } : {}) };
-        if (refusalAttempt) seenBeforePage = gateway.state.getThreadEnrollment(enrollment.threadId)?.lastSeenId ?? null;
+        if (refusalAttempt) receiptsBeforePage = gateway.state.refusedMessageReceiptCursor?.() ?? 0;
         const page = await readHistory(options);
         if (!current()) return false;
         const fetchedEnrollment = gateway.state.getThreadEnrollment(enrollment.threadId);
@@ -423,15 +425,15 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
         if (page.length < gateway.historyPageLimit) { complete = true; break; }
       }
       if (!current()) return false;
-      const unkeptId = complete && refusalAttempt
-        ? gateway.state.latestUnkeptRefusedMessage?.(enrollment.threadId, binding.channelId, after, refusalAttempt.boundaryReceiptId)
+      const unkept = complete && refusalAttempt
+        ? gateway.state.unkeptRefusedMessageCoverage?.(enrollment.threadId, binding.channelId, after, refusalAttempt.boundaryReceiptId)
         : null;
-      if (unkeptId && (!seenBeforePage || compareIds(unkeptId, seenBeforePage) > 0)) {
+      if (unkept && unkept.latestReceiptId > receiptsBeforePage) {
         // The final page can predate live intake. Continue from its cursor with the same budget.
         complete = false;
         continue;
       }
-      unkeptCoverage = unkeptId ?? null;
+      unkeptCoverage = unkept?.discordId ?? null;
       if (!refusalAttempt || refusalAttempt.reconciled) break;
       const lastSeen = ownedEnrollment.lastSeenId;
       if (complete && !unkeptCoverage && lastSeen && (!after || compareIds(lastSeen, after) > 0) && !closingRetry &&
