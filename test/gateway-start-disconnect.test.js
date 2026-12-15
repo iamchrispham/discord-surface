@@ -7,6 +7,7 @@ const { createRequire } = require('node:module');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const test = require('node:test');
+const { setTimeout: delay } = require('node:timers/promises');
 const { ChannelType } = require('discord.js');
 const { DiscordGateway } = require('../src/discord');
 const { DISPATCH_FAILED_NOTICE_RECEIPTS, MESSAGE_STATES, READINESS } = require('../src/state');
@@ -437,7 +438,7 @@ test('concurrent starts join, and a disconnected Gateway can stop without a read
 });
 
 for (const close of ['a running reconnectable close', 'a running terminal close', 'a close during final setup']) {
-  test(`explicit start after ${close} matches a repeat on main`, timeLimit, async t => {
+  test(`explicit start after ${close} repeats startup and replaces the watcher`, timeLimit, async t => {
     const f = setup(t);
     const duringSetup = close === 'a close during final setup';
     const watcherHandles = new Set();
@@ -490,10 +491,11 @@ for (const close of ['a running reconnectable close', 'a running terminal close'
     assert.equal(gateway.transportReady, true);
     assert.deepEqual(f.logs, [readyLog, disconnectedLog, readyLog]);
     assert.notEqual(gateway.acknowledgments, firstWatcher);
-    assert.equal(watcherHandles.size, 2);
-    await gateway.stop();
     await flush();
     assert.equal(watcherHandles.size, 1);
+    await gateway.stop();
+    await flush();
+    assert.equal(watcherHandles.size, 0);
   });
 }
 
@@ -647,6 +649,71 @@ test('a terminal close immediately after disconnected startup uses running behav
   assert.equal((await gateway.handleInteraction(slash('5005'))).reason, 'binding-not-ready');
 });
 
+for (const intakeInterrupted of [false, true]) {
+  const scenario = intakeInterrupted ? 'after reconnectable intake interruption' : 'after ordinary startup';
+  test(`a repeat ${scenario} closes the replaced acknowledgment watcher`, timeLimit, async t => {
+    const f = setup(t);
+    const handles = new Set();
+    const dir = path.dirname(f.state.dbPath);
+    const watch = fs.watch;
+    t.mock.method(fs, 'watch', (filename, ...args) => {
+      const handle = watch(filename, ...args);
+      if (filename === dir) {
+        handles.add(handle);
+        handle.once('close', () => handles.delete(handle));
+      }
+      return handle;
+    });
+    let cutIntake = false;
+    const gateway = f.open(async () => {
+      if (intakeInterrupted && !cutIntake) {
+        cutIntake = true;
+        drop(f.client);
+      }
+      return [];
+    });
+    await gateway.start(f.secretFile);
+    assert.equal(gateway.transportReady, !intakeInterrupted);
+    const first = gateway.acknowledgments;
+    const stopFirst = first.stop.bind(first);
+    const drain = Promise.withResolvers();
+    const previousStop = intakeInterrupted ? null : t.mock.method(first, 'stop', async () => {
+      await stopFirst();
+      await drain.promise;
+    });
+    try {
+      const afterFirst = handles.size;
+      await gateway.start(f.secretFile);
+      assert.notEqual(gateway.acknowledgments, first);
+      await flush();
+      const afterRepeat = handles.size;
+      let stopped = false;
+      const stopping = gateway.stop().then(() => { stopped = true; });
+      await flush();
+      const waitedForPriorStop = !stopped;
+      if (previousStop?.mock.callCount()) drain.reject(new Error('replaced watcher drain failed'));
+      await stopping;
+      await flush();
+      if (intakeInterrupted) {
+        f.state.close();
+        const marker = `${path.basename(f.state.dbPath)}.watcher-test`;
+        fs.writeFileSync(path.join(dir, marker), 'changed after stop');
+        for (const handle of handles) handle.emit('change', 'change', marker);
+        await delay(75);
+      }
+      assert.deepEqual({ watchers: [afterFirst, afterRepeat, handles.size],
+        closedStoreRead: f.logs.find(line => line.includes('native acknowledgment drain failed')),
+        ...(previousStop && { waitedForPriorStop })
+      }, { watchers: [1, 1, 0], closedStoreRead: undefined,
+        ...(previousStop && { waitedForPriorStop: true })
+      });
+    } finally {
+      drain.resolve();
+      await stopFirst();
+    }
+  });
+}
+
 test('a start queued between cleanup and public settlement logs in again', timeLimit, async t => {
   const f = setup(t);
   const gateway = f.open();
@@ -722,10 +789,11 @@ test('a terminal close in final setup leaves the watcher owned by the completed 
   try {
     const afterFirst = handles.size;
     await gateway.start(f.secretFile);
+    await flush();
     const afterRepeat = handles.size;
     await gateway.stop();
     await flush();
-    assert.deepEqual([result, afterFirst, afterRepeat, handles.size], ['resolved', 1, 2, 1]);
+    assert.deepEqual([result, afterFirst, afterRepeat, handles.size], ['resolved', 1, 1, 0]);
   } finally {
     await firstWatcher?.stop();
   }

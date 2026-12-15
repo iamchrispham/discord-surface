@@ -112,7 +112,19 @@ function createGatewayLifecycleHandlers({
       this.flushLegacyParentReconciliation();
       this.resolveInteractionRecovery(this.transportReady);
       this.schedulePendingHandoffRecoveryPoll();
-      this.acknowledgments = watchAcknowledgments({
+      const replaceAcknowledgments = options => {
+        if (!this.acknowledgments) return watchAcknowledgments(options);
+        const draining = Promise.allSettled([this.acknowledgments.stop()]);
+        const watcher = watchAcknowledgments(options);
+        return {
+          drain: watcher.drain,
+          async stop() {
+            try { await watcher.stop(); }
+            finally { await draining; }
+          }
+        };
+      };
+      this.acknowledgments = replaceAcknowledgments({
         state: this.state,
         send: (message, reaction) => this.sendAcknowledgment(message, reaction),
         deliver: this.deliverAcknowledgment,

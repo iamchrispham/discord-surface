@@ -599,9 +599,10 @@ and defers dispatch until recovery when necessary. A slash command received whil
 binding is recovering gets a private rejection and creates no queued request.
 
 A call to `start()` while startup is pending joins that attempt. Calling `start()` again on a
-running Gateway after a close logs in again, runs startup recovery and starts an acknowledgment
-watcher, including when its first start returned while disconnected. A stopped Gateway object
-refuses to start again.
+running Gateway logs in again, runs startup recovery and replaces the acknowledgment watcher.
+This also applies when the first start returned while disconnected. The new start closes the old
+watcher without waiting for its active pass. Stopping the Gateway waits for both watchers to finish
+before the store closes. A stopped Gateway object refuses to start again.
 
 `status` prints the current state in full: `config`, `gateway`, `readiness`, `bindings` and
 `held`. Message and receipt history is a window, so the output does not grow with the store.
