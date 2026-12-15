@@ -134,6 +134,7 @@ export const CLAUDE_DUPLICATE_SUPPRESSED_HEADER = 'x-discord-surface-duplicate-s
 export const CLAUDE_OFFER_TARGET_HEADER = 'x-discord-surface-offer-target';
 export const CLAUDE_OFFER_ADDRESS_REFUSED_HEADER = 'x-discord-surface-offer-address-refused';
 export const CLAUDE_OFFER_ADDRESS_REFUSED_STATUS = 409;
+export const CLAUDE_EVENT_MAX_LENGTH = 20000;
 
 export interface ClaudeOfferOptions {
   alreadyHandedTo?: string;
@@ -166,6 +167,7 @@ export interface DispatchOptions {
   signal?: AbortSignal;
   // Aborts only when the Gateway stops. A disconnect or a recovery pass ending leaves an app-server attempt to finish.
   stopSignal?: AbortSignal;
+  repeatOffer?: boolean;
 }
 
 export interface CourierDispatchEnvelope {

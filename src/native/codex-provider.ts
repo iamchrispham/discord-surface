@@ -56,7 +56,9 @@ export class CodexProvider implements NativeProvider {
     this.courierInputFor = courierInputFor;
   }
 
-  async dispatch(message: NativeMessage, { onCursor, stopSignal, transcriptSearch, assertCurrent }: DispatchOptions = {}): Promise<DispatchOutcome> {
+  async dispatch(message: NativeMessage, {
+    onCursor, stopSignal, transcriptSearch, assertCurrent, repeatOffer
+  }: DispatchOptions = {}): Promise<DispatchOutcome> {
     // These checks fail the same way on every try, so they are refusals.
     try { validateNativeId(message.nativeId); } catch (error) {
       return { status: DISPATCH_STATUSES.NOT_SUBMITTED, error: asNativeError(error), refused: true };
@@ -86,7 +88,7 @@ export class CodexProvider implements NativeProvider {
     if (stopSignal?.aborted) {
       return { status: DISPATCH_STATUSES.NOT_SUBMITTED, error: new Error('Codex dispatch stopped before queue submission'), stopped: true };
     }
-    const text = codexPrompt(message, this.acknowledgmentFor?.(message), this.completionFor?.(message));
+    const text = codexPrompt(message, this.acknowledgmentFor?.(message), this.completionFor?.(message), { repeatOffer });
     const result = await this.run(this.command, { threadId: message.nativeId, text }, {
       cwd: message.workspace,
       env: { ...process.env, CODEX_HOME: codexHome },

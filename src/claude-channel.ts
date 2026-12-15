@@ -6,7 +6,8 @@ import { pinIncumbent, waitForIncumbentVacancy } from './claude/startup-recovery
 import { ADVERTISED_LISTENER_CAPABILITIES } from './claude/listener-capabilities';
 import {
   CLAUDE_ALREADY_HANDED_TO_HEADER, CLAUDE_DUPLICATE_SUPPRESSED_HEADER, CLAUDE_LISTENER_INSTANCE_HEADER,
-  CLAUDE_OFFER_TARGET_HEADER, CLAUDE_OFFER_ADDRESS_REFUSED_HEADER, CLAUDE_OFFER_ADDRESS_REFUSED_STATUS
+  CLAUDE_OFFER_TARGET_HEADER, CLAUDE_OFFER_ADDRESS_REFUSED_HEADER, CLAUDE_OFFER_ADDRESS_REFUSED_STATUS,
+  CLAUDE_EVENT_MAX_LENGTH
 } from './native/contracts';
 import type {
   MessageState
@@ -107,7 +108,7 @@ export function parseBody(request: ClaudeBodyRequest): Promise<unknown> {
     request.setEncoding('utf8');
     request.on('data', chunk => {
       body += chunk;
-      if (body.length > 20000) request.destroy(new Error('request too large'));
+      if (body.length > CLAUDE_EVENT_MAX_LENGTH) request.destroy(new Error('request too large'));
     });
     request.on('end', () => {
       try { resolve(JSON.parse(body)); } catch { reject(new Error('invalid JSON')); }
@@ -253,6 +254,7 @@ export class ClaudeChannel<
       };
       if (attachments.length) params.attachments = attachments;
       if (body.completion?.length) params.completion = [...body.completion];
+      if (typeof body.offerAge === 'string' && body.offerAge) params.offerAge = body.offerAge;
       await (this.mcp as unknown as ClaudeRuntimeMcp).notification({ method: 'notifications/claude/channel', params });
     } catch (error) {
       markPotentiallyDelivered(error);

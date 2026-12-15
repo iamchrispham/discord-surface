@@ -11,7 +11,7 @@ const { readInitialCursorAsync } = require('../../dist/native/observation');
 const { TranscriptSearch } = require('../../dist/native/transcript-search');
 const { clearMissingTranscripts, writeMissingTranscript } = require('../state/missing-transcripts');
 const { MESSAGE_STATES, READINESS, RECOVERY_LIMITS } = require('../state');
-const { COURIER_OUTCOME_REASONS, COURIER_OUTCOMES, COURIER_RESULT_STATUSES, isCourierOriginAllowed } = require('../state/courier-route');
+const { COURIER_OUTCOME_REASONS, COURIER_OUTCOMES, COURIER_RESULT_STATUSES, courierPromptLimit, isCourierOriginAllowed } = require('../state/courier-route');
 const { THREAD_STATES } = require('../state/thread-enrollment');
 const { createTransportReceiptDelivery } = require('./transport-receipts');
 const { createOwnerAdmission } = require('./owner-admission');
@@ -193,14 +193,18 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     const completion = message.watcherNotice
       ? watcherNoticeCompletionCommand(message, state.dbPath, undefined, stateDir)
       : message.agentMessage ? agentCompletionCommand(message, state.dbPath, undefined, stateDir) : null;
-    const prompt = codexPrompt(message, acknowledgmentCommand(message, state.dbPath), completion);
+    const latest = state.getCourierAttempt?.(message.id);
+    const retired = latest && state.hasRetiredCourierAttempt(message.id, latest.attempt.receiptId);
+    const prompt = codexPrompt(message, acknowledgmentCommand(message, state.dbPath), completion, {
+      repeatOffer: dispatchOptions.repeatOffer,
+      maxLength: courierPromptLimit(Boolean(retired && isCodexWatcherNotice(message)))
+    });
     const input = { routeId: selected.routeId, prompt, observerCursor };
     // The ledger replays an attempt's first outcome to every later try, so a new attempt is begun only once its cursor
     // is stored and the run is still live. A stop, or a cursor or begin write that cannot be stored, leaves no attempt,
     // and the next try begins one afresh. Nothing is awaited from the stop check to the courier dispatch call unless a
     // ledger write is tried again, and each try checks for the stop first.
-    const latest = state.getCourierAttempt?.(message.id);
-    if (!latest || state.hasRetiredCourierAttempt(message.id, latest.attempt.receiptId)) {
+    if (!latest || retired) {
       let unstored = unstoredCursor(dispatchOptions, observerCursor);
       if (unstored instanceof Promise) unstored = await unstored;
       if (unstored) return unstored;
@@ -290,13 +294,14 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     return retryRetiredCourierWork(message, signal, options, startAccepted);
   }
 
-  function acceptedCourierRoute(durable) {
+  function acceptedDelivery(durable) {
     const courierAttempt = state.getCourierAttempt?.(durable.id);
     const retiredCourierAttempt = Boolean(courierAttempt &&
       state.hasRetiredCourierAttempt?.(durable.id, courierAttempt.attempt.receiptId));
-    return (!retiredCourierAttempt || isCodexWatcherNotice(durable)) && selectedCourierRoute(durable)
+    const selected = (!retiredCourierAttempt || isCodexWatcherNotice(durable)) && selectedCourierRoute(durable)
       ? { routeId: courierRoute.routeId }
       : null;
+    return { selected, repeatOffer: retiredCourierAttempt && courierAttempt.outcome?.outcome === COURIER_OUTCOMES.SUBMITTED };
   }
 
   function startAccepted(message, signal, { continueUntilFinal = true, awaitExisting = true, handoff = false, awaitDispatchOutcome = false, onClaudeHandover } = {}) {
@@ -307,7 +312,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     if (existing) return existing;
     return enqueueOwnerWork(message, signal, (onNativeSettled, ownerEntry) => {
       const durable = ownerEntry.queueMessage;
-      const selected = holdOnReadFailure(ownerEntry, () => acceptedCourierRoute(durable), true);
+      const { selected, repeatOffer } = holdOnReadFailure(ownerEntry, () => acceptedDelivery(durable), true);
       let dispatchOverride = null;
       if (selected) {
         dispatchOverride = (dispatchMessage, parentProvider, dispatchOptions) =>
@@ -358,6 +363,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
             signal: pickupDeadline?.signal || taskSignal,
             stopSignal,
             continueUntilFinal,
+            repeatOffer,
             ...(dispatchOverride ? { dispatch: dispatchOverride } : {}),
             onSubmitted: (submitted, listenerInstanceId) => {
               if (listenerInstanceId) onClaudeHandover?.(message.id, listenerInstanceId);
@@ -373,7 +379,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
                 error: new Error('Codex watcher notice requires a matching courier route')
               };
             } else {
-              result = await dispatchParent(message, ownerEntry, refreshDispatchBlock, { signal: taskSignal, stopSignal, continueUntilFinal });
+              result = await dispatchParent(message, ownerEntry, refreshDispatchBlock, { signal: taskSignal, stopSignal, continueUntilFinal, repeatOffer: true });
             }
           }
           const promoted = state.getMessage(message.id);
@@ -527,7 +533,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
                 error: new Error('Codex watcher notice requires a matching courier route')
               };
             } else {
-              result = await dispatchParent(message, ownerEntry, refreshDispatchBlock, { signal: taskSignal, stopSignal, continueUntilFinal });
+              result = await dispatchParent(message, ownerEntry, refreshDispatchBlock, { signal: taskSignal, stopSignal, continueUntilFinal, repeatOffer: true });
             }
           }
         } finally {

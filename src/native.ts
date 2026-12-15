@@ -205,6 +205,7 @@ export async function dispatchAndObserve(
   providers: Partial<Record<NativeProviderName, NativeProvider>>,
   options: ObserveCodexOptions & {
     stopSignal?: AbortSignal;
+    repeatOffer?: boolean;
     stopping?: () => boolean;
     dispatch?: (message: NativeMessage, provider: NativeProvider, options: DispatchOptions) => Promise<DispatchOutcome>;
     onDispatchOutcome?: (outcome: unknown) => void;
@@ -258,6 +259,7 @@ export async function dispatchAndObserve(
       stopSignal: options.stopSignal,
       transcriptSearch: options.transcriptSearch,
       assertCurrent,
+      ...(options.repeatOffer ? { repeatOffer: true } : {}),
       onCursor: (cursor: ObserverCursor) => untilStored(() => state.setObserverCursor(
         message.id, checkedCursor(cursor), marker
       ), options)
