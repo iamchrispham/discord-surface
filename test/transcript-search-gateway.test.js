@@ -120,6 +120,69 @@ async function cliReadiness(t, state, all) {
   return JSON.parse(chunks.join('')).readiness;
 }
 
+async function watchReportedTranscript(t, { gateway, state, root }) {
+  const file = path.join(root, `${ID}.jsonl`);
+  const open = fs.promises.opendir;
+  t.mock.method(fs.promises, 'opendir', async dir => dir === root && !fs.existsSync(file)
+    ? { read: async () => null, close: async () => {} }
+    : open(dir));
+  seedSubmitted(state, 2);
+  await gateway.reconcilePending(undefined, { allowPaused: true, readyOnly: true });
+  await flush();
+  await simulateFirstMinute(t);
+  t.mock.timers.tick(1);
+  await flush();
+  assert.equal(state.getReadiness().missingTranscripts?.length, 1);
+  return file;
+}
+
+function writeRestoredTranscript(file) {
+  fs.writeFileSync(file, JSON.stringify({ type: 'session_meta', payload: { id: ID } }) + '\n');
+}
+
+function failFirstNoteRemoval(t, state) {
+  let attempts = 0;
+  const prepare = state.db.prepare;
+  t.mock.method(state.db, 'prepare', function (sql) {
+    if (sql === 'DELETE FROM meta WHERE key=?' && ++attempts === 1) {
+      throw Object.assign(new Error('database is locked'), { code: 'ERR_SQLITE_ERROR', errcode: 5 });
+    }
+    return prepare.call(this, sql);
+  });
+  return () => attempts;
+}
+
+async function waitForNoteRemovalAttempt(attempts) {
+  for (let turn = 0; turn < 500 && attempts() === 0; turn++) await flush();
+  assert.equal(attempts(), 1);
+}
+
+test('a busy store retries removing the restored transcript note at the next event', { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: START });
+  const f = fixture(t);
+  const file = await watchReportedTranscript(t, f);
+  const attempts = failFirstNoteRemoval(t, f.state);
+  writeRestoredTranscript(file);
+  t.mock.timers.tick(3_749);
+  await waitForNoteRemovalAttempt(attempts);
+  assert.equal((await cliReadiness(t, f.state, false)).missingTranscripts?.length, 1);
+  t.mock.timers.tick(60_000);
+  await flush();
+  assert.equal((await cliReadiness(t, f.state, false)).missingTranscripts, undefined);
+  assert.equal(f.state.countMessagesByState().submitted, 2);
+  assert.equal(attempts(), 2);
+});
+
+test('Gateway stop retries a busy removal before closing the search owner', { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: START });
+  const f = fixture(t);
+  await watchReportedTranscript(t, f);
+  const attempts = failFirstNoteRemoval(t, f.state);
+  await f.gateway.stop();
+  assert.equal((await cliReadiness(t, f.state, true)).missingTranscripts, undefined);
+  assert.equal(attempts(), 2);
+});
+
 test('both status modes count pending messages, and disconnect and stop preserve message custody', { timeout: 5000 }, async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: START });
   const { state, root, gateway } = fixture(t);

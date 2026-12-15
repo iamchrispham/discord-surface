@@ -144,13 +144,14 @@ const UNGUARDED_LISTENERS = {
   'src/discord/refused-thread-recovery.js': [['abort:stop'], 'only aborts the scoped history request'],
   'src/discord/reply-context-fetch.js': [['abort:inline', 'abort:relayAbort'], 'only abort or resolve degraded'],
   'src/liaison-process.js': [['abort:abortHandler', 'data:onOutput', 'error:inline', 'exit:inline'], 'child process plumbing only settles or copies a bounded stdout prefix'],
-  'src/native-transcript.ts': [['abort:onAbort', 'abort:relayAbort'], 'close the file handle and reject, or abort the scan'],
+  'src/native-transcript.ts': [['abort:abort', 'abort:onAbort', 'abort:relayAbort'], 'close the file handle and reject, or abort the scan'],
   'src/native/claude-identity.ts': [['abort:onAbort', 'close:onRequestClose', 'connect:onConnect', 'data:inline', 'end:inline', 'error:inline', 'error:inline',
     'error:onError'], 'identity probe only settles'],
   'src/native/claude-provider.ts': [['data:inline', 'end:inline', 'error:onError', 'error:onError', 'timeout:inline'], 'HTTP request and response callbacks only settle'],
   'src/native/codex-queue.ts': [['abort:onAbort', 'close:inline', 'data:inline', 'data:inline', 'end:inline', 'error:inline', 'error:inline'],
     'app server pipe plumbing only signals the child and settles'],
   'src/native/observation.ts': [['abort:onAbort'], 'sleep only resolves'],
+  'src/native/transcript-search.ts': [['abort:abort'], 'settles the retired search without publishing a result'],
   'src/peer/caller.js': [['abort:onAbort'], 'only settles the request'],
   'src/peer/server.js': [['=onclose:inline', 'SIGINT:onSignal', 'SIGTERM:onSignal'], 'peer server process: abort and async close']
 };
@@ -278,6 +279,7 @@ const GUARDED_SITES = {
   'live attachment gap recovery': `${HANDOFF}: the gap recovery runs again`,
   'live checkpoint retry': 'its catch schedules the retry again',
   'monitor dedupe cleanup': 'prunes an in-memory map, and the next interval retries',
+  'missing transcript cleanup': 'retries only advisory deletes and leaves submitted messages in custody',
   'missing transcript status': 'reports an advisory record and leaves message custody with the observer',
   'transcript probe abort': 'settles the cursor read and leaves any other observers attached',
   'transcript search': 'checks for a transcript without changing message custody',

@@ -3,7 +3,7 @@ import { findCodexSessionFileAsync, matchesTranscriptFile } from '../native-tran
 
 const { scheduleTimeout, guardListener } = require('../../src/scheduled-callback') as {
   scheduleTimeout: (label: string, callback: () => void, delay: number, logger?: (line: string) => void) => NodeJS.Timeout;
-  guardListener: <T>(label: string, callback: (value: T) => void, logger?: (line: string) => void) => (value: T) => void;
+  guardListener: <T, R>(label: string, callback: (value: T) => R, logger?: (line: string) => void) => (value: T) => R | undefined;
 };
 
 const FIRST_RETRY_MS = 250;
@@ -59,8 +59,10 @@ interface DispatchFile {
 export class TranscriptSearch {
   private readonly entries = new Map<string, Entry>();
   private readonly dispatchFiles = new Map<string, DispatchFile>();
+  private readonly pendingFactRemovals = new Set<string>();
+  private factRemovalTimer?: NodeJS.Timeout;
   private closed = false;
-  private readonly report: (value: { key: string; fact: MissingTranscript | null }) => void;
+  private readonly report: (value: { key: string; fact: MissingTranscript | null }) => boolean | undefined;
 
   constructor({
     find = findCodexSessionFileAsync,
@@ -72,7 +74,10 @@ export class TranscriptSearch {
     logger?: (line: string) => void;
   } = {}) {
     this.find = find;
-    this.report = guardListener('missing transcript status', ({ key, fact }) => onMissing(key, fact), logger);
+    this.report = guardListener('missing transcript status', ({ key, fact }) => {
+      onMissing(key, fact);
+      return true;
+    }, logger);
   }
 
   private readonly find: typeof findCodexSessionFileAsync;
@@ -165,8 +170,31 @@ export class TranscriptSearch {
   }
 
   private clearFact(key: string, entry: Entry): void {
-    if (entry.reported) this.report({ key, fact: null });
+    if (!entry.reported) return;
     entry.reported = false;
+    this.removeFact(key);
+  }
+
+  private removeFact(key: string): void {
+    if (this.report({ key, fact: null })) {
+      this.forgetFactRemoval(key);
+    } else {
+      this.pendingFactRemovals.add(key);
+      if (!this.closed && !this.factRemovalTimer) {
+        this.factRemovalTimer = scheduleTimeout('missing transcript cleanup', () => {
+          this.factRemovalTimer = undefined;
+          for (const pending of this.pendingFactRemovals) this.removeFact(pending);
+        }, MAX_RETRY_MS);
+        this.factRemovalTimer.unref();
+      }
+    }
+  }
+
+  private forgetFactRemoval(key: string): void {
+    this.pendingFactRemovals.delete(key);
+    if (this.pendingFactRemovals.size || !this.factRemovalTimer) return;
+    clearTimeout(this.factRemovalTimer);
+    this.factRemovalTimer = undefined;
   }
 
   private reset(key: string, entry: Entry): void {
@@ -192,6 +220,7 @@ export class TranscriptSearch {
   }
 
   private startSearch(key: string, entry: Entry, updateSchedule: boolean): void {
+    if (this.pendingFactRemovals.has(key)) this.removeFact(key);
     const controller = new AbortController();
     entry.controller = controller;
     entry.searches++;
@@ -233,6 +262,7 @@ export class TranscriptSearch {
     const now = Date.now();
     const reportAt = entry.since + REPORT_AFTER_MS + 1;
     if (now >= reportAt && (!entry.reported || updateFact)) {
+      this.forgetFactRemoval(key);
       entry.reported = true;
       this.report({
         key,
@@ -257,7 +287,11 @@ export class TranscriptSearch {
   close(): void {
     this.closed = true;
     this.dispatchFiles.clear();
+    if (this.factRemovalTimer) clearTimeout(this.factRemovalTimer);
+    this.factRemovalTimer = undefined;
     for (const [key, entry] of this.entries) this.retire(key, entry);
+    for (const key of this.pendingFactRemovals) this.removeFact(key);
+    this.pendingFactRemovals.clear();
   }
 }
 
