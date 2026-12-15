@@ -258,6 +258,7 @@ const HANDOFF = 'hands stranded work to src/discord/recovery-handoff.js';
 const GUARDED_SITES = {
   'Claude startup recheck': 'only resolves the startup wait, and the start that awaits it reports its own errors',
   'Discord Gateway disconnected report': 'records observation only and catches its own database write',
+  'Discord Gateway connection report retry': 'retries saving the in-memory observation without changing transport state',
   'Discord fence rate limit abort': 'cancels the owned wait and rejects the command request',
   'Discord fence rate limit wait': 'only resolves the wait for a confirmed Discord refusal',
   'Discord interaction': 'reads no database before its async work, which catches its own errors',
@@ -327,7 +328,7 @@ const HANDS_OFF = 'hands off';
 // hand-off or says why that work is not stranded.
 const LOGGED_CATCHES = {
   'src/discord/connection-report.js': {
-    'Discord Gateway connection report write failed': 'only the last connection observation is affected, and the next report attempts a write'
+    'Discord Gateway connection report write failed': 'failed saves retry the current observation and failed deletes leave a stale report'
   },
   'src/discord/decision.ts': {
     'Decision click': 'the failed diagnostic write leaves the click on its own retry schedule',

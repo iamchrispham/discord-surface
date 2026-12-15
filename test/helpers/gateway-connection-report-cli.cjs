@@ -9,7 +9,6 @@ if (process.argv[2] === 'run') {
   const { ChannelType } = require('discord.js');
   const custody = require('../../src/cli/runtime-custody');
   custody.acquireHeldLockUntilAvailable = async () => ({ release: async () => {} });
-  const { DiscordGateway } = require('../../src/discord');
   const client = new EventEmitter();
   client.user = { id: 'fixture-bot' };
   client.channels = {
@@ -29,11 +28,20 @@ if (process.argv[2] === 'run') {
   globalThis.fetch = async () => assert.fail('unexpected Discord request');
 
   const HOUR = 3_600_000;
+  const scheduled = require('../../src/scheduled-callback');
+  const scheduleTimeout = scheduled.scheduleTimeout;
   const realSetTimeout = globalThis.setTimeout;
   const realClearTimeout = globalThis.clearTimeout;
   let wall = Date.now();
   let elapsed = 0;
   let hourly;
+  let retry;
+  scheduled.scheduleTimeout = (label, callback, delay, logger) => {
+    if (label !== 'Discord Gateway connection report retry') return scheduleTimeout(label, callback, delay, logger);
+    assert.equal(retry, undefined, 'only one report retry can be live');
+    retry = { callback, due: elapsed + delay, unref() {} };
+    return retry;
+  };
   globalThis.Date = class extends Date {
     constructor(...args) { super(...(args.length ? args : [wall])); }
     static now() { return wall; }
@@ -47,10 +55,22 @@ if (process.argv[2] === 'run') {
   };
   globalThis.clearTimeout = timer => {
     if (timer && timer === hourly) hourly = undefined;
+    else if (timer && timer === retry) retry = undefined;
     else realClearTimeout(timer);
   };
+  function advanceRetry(ms) {
+    elapsed += ms;
+    wall += ms;
+    if (retry?.due <= elapsed) {
+      const timer = retry;
+      retry = undefined;
+      timer.callback();
+    }
+  }
 
+  const { DiscordGateway } = require('../../src/discord');
   let gateway;
+  let refuseReportSave = false;
   const lines = [];
   class SimulatedGateway extends DiscordGateway {
     constructor(options) {
@@ -58,6 +78,12 @@ if (process.argv[2] === 'run') {
         recoveryOptions: { ordinaryNativePreflight: async () => true },
         logger: line => lines.push(line) });
       gateway = this;
+      const db = this.state.db;
+      const prepare = db.prepare.bind(db);
+      db.prepare = sql => {
+        if (refuseReportSave && sql.startsWith('INSERT INTO meta')) throw new Error('database is locked');
+        return prepare(sql);
+      };
     }
     async start(...args) {
       await super.start(...args);
@@ -66,8 +92,9 @@ if (process.argv[2] === 'run') {
   }
   require.cache[require.resolve('../../src/discord')].exports.DiscordGateway = SimulatedGateway;
 
-  process.on('message', async ({ action, events = [], hours }) => {
+  process.on('message', async ({ action, events = [], hours, ms, savesBlocked }) => {
     try {
+      if (savesBlocked !== undefined) refuseReportSave = savesBlocked;
       if (action === 'exit') {
         process.exit(0);
       } else if (action === 'ready') {
@@ -85,9 +112,10 @@ if (process.argv[2] === 'run') {
           hourly = undefined;
           timer?.callback();
         }
-      } else if (action === 'stop') await gateway.stop();
+      } else if (action === 'advance-retry') advanceRetry(ms);
+      else if (action === 'stop') await gateway.stop();
       for (const event of events) client.emit(event, 0);
-      process.send({ lines: lines.slice(), timer: !!hourly, time: new Date().toISOString() });
+      process.send({ lines: lines.slice(), timer: !!hourly, retry: !!retry, time: new Date().toISOString() });
     } catch (error) {
       process.send({ error: error.stack });
     }

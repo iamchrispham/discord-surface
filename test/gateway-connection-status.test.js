@@ -112,6 +112,24 @@ function reportLines(snapshot) {
   return snapshot.lines.filter(line => line.includes(PREFIX));
 }
 
+test('both status modes show the dropped connection after its first save retry', TIME_LIMIT, async t => {
+  const gateway = await startFixture(t, 0);
+  const initial = await gateway.send({ action: 'ready' });
+  const connected = { state: 'connected', since: initial.time, stale: false };
+  await assertStatus(gateway.dir, 'running', connected);
+
+  const dropped = await gateway.send({ events: ['shardDisconnect', 'shardDisconnect'], savesBlocked: true });
+  await assertStatus(gateway.dir, 'running', connected);
+
+  await gateway.send({ action: 'advance-retry', ms: 999, savesBlocked: false });
+  await assertStatus(gateway.dir, 'running', connected);
+  const retried = await gateway.send({ action: 'advance-retry', ms: 1 });
+  await assertStatus(gateway.dir, 'running', { state: 'disconnected', since: dropped.time, stale: false });
+  assert.deepEqual(retried.lines, dropped.lines);
+  assert.equal(retried.retry, false);
+  assert.equal(retried.timer, true);
+});
+
 for (const bindings of [0, 1, 3]) {
   test(`24 hours disconnected with ${bindings} bindings`, TIME_LIMIT, async t => {
     const gateway = await startFixture(t, bindings);
@@ -169,6 +187,20 @@ test('clean stop cancels a disconnected repeat and removes the row', TIME_LIMIT,
   assert.equal(stopped.timer, false);
   const after = await gateway.send({ action: 'advance', hours: 1, events: ['shardDisconnect'] });
   assert.deepEqual(reportLines(after), reportLines(stopped));
+  await assertStatus(gateway.dir, 'running', undefined);
+});
+
+test('clean stop cancels a pending report retry', TIME_LIMIT, async t => {
+  const gateway = await startFixture(t, 0);
+  await gateway.send({ action: 'ready' });
+  const dropped = await gateway.send({ events: ['shardDisconnect'], savesBlocked: true });
+  assert.equal(dropped.retry, true);
+
+  const stopped = await gateway.send({ action: 'stop' });
+  assert.equal(stopped.retry, false);
+  assert.equal(stopped.timer, false);
+  const after = await gateway.send({ action: 'advance-retry', ms: 1_000, savesBlocked: false });
+  assert.deepEqual(after.lines, stopped.lines);
   await assertStatus(gateway.dir, 'running', undefined);
 });
 

@@ -10,6 +10,7 @@ const START = Date.parse('2026-12-14T20:00:00Z');
 const KEY = 'gateway.connection-report';
 const WRITER = { pid: 718, startedAt: '2026-12-14T19:00:00.000Z' };
 const RUNTIME = { state: 'running', ...WRITER, connection: 'unverified-live' };
+const SAVE_FAILURE = 'Discord Gateway connection report write failed: database is locked';
 
 function fixture(t) {
   const db = new DatabaseSync(':memory:');
@@ -33,6 +34,20 @@ function fixture(t) {
   return { db, report, lines, advance };
 }
 
+function controlSaves(t, db) {
+  const prepare = db.prepare.bind(db);
+  const attempts = [];
+  let locked = false;
+  t.mock.method(db, 'prepare', sql => {
+    if (sql.startsWith('INSERT')) {
+      attempts.push(performance.now());
+      if (locked) throw new Error('database is locked');
+    }
+    return prepare(sql);
+  });
+  return { attempts, setLocked(value) { locked = value; } };
+}
+
 test('the disconnected repeat uses elapsed time despite a backward wall clock', t => {
   const { db, report, lines, advance } = fixture(t);
   report.disconnect();
@@ -52,7 +67,7 @@ test('the disconnected repeat uses elapsed time despite a backward wall clock', 
   assert.equal(lines.length, 3);
 });
 
-test('closed and busy writes log once per failed event and later events can still be saved', t => {
+test('closed and busy writes log once per state and report a failed stop deletion', t => {
   const { db, report, lines, advance } = fixture(t);
   const original = db.prepare.bind(db);
   let busy = true;
@@ -75,13 +90,76 @@ test('closed and busy writes log once per failed event and later events can stil
   assert.equal(lines.filter(line => /still disconnected/.test(line)).length, 1);
 });
 
+test('one retry backs off to one minute while the hourly observation stays on schedule', t => {
+  const { db, report, lines, advance } = fixture(t);
+  const saves = controlSaves(t, db);
+  saves.setLocked(true);
+  report.disconnect();
+  assert.deepEqual(saves.attempts, [0]);
+  for (const gap of [1, 2, 4, 8, 16, 32, ...Array(58).fill(60)]) {
+    const count = saves.attempts.length;
+    advance(gap * 1000 - 1);
+    report.disconnect();
+    assert.equal(saves.attempts.length, count);
+    advance(1);
+    assert.equal(saves.attempts.length, count + 1);
+    assert.equal(saves.attempts.at(-1) - saves.attempts.at(-2), gap * 1000);
+  }
+  advance(57_000);
+  assert.equal(saves.attempts.at(-1), HOUR);
+  assert.equal(lines.filter(line => line.includes('still disconnected')).length, 1);
+  assert.equal(lines.filter(line => line === SAVE_FAILURE).length, 1);
+  assert.equal(gatewayStatusWithConnectionReport(db, RUNTIME).lastConnectionReport, undefined);
+
+  saves.setLocked(false);
+  advance(2_999);
+  assert.equal(saves.attempts.at(-1), HOUR);
+  advance(1);
+  assert.equal(saves.attempts.at(-1), HOUR + 3_000);
+  const saved = gatewayStatusWithConnectionReport(db, RUNTIME).lastConnectionReport;
+  assert.deepEqual(saved, { state: 'disconnected', since: new Date(START).toISOString(), stale: false });
+  advance(60_000);
+  assert.equal(saves.attempts.at(-1), HOUR + 3_000);
+});
+
+test('a newer ready replaces an unsaved disconnect and starts its own retry delay', t => {
+  const { db, report, lines, advance } = fixture(t);
+  const saves = controlSaves(t, db);
+  report.ready();
+  advance(100);
+  saves.setLocked(true);
+  report.disconnect();
+  advance(1000);
+  advance(500);
+  report.ready();
+  const readyTime = new Date().toISOString();
+
+  saves.setLocked(false);
+  advance(999);
+  assert.equal(saves.attempts.at(-1), 1_600);
+  advance(1);
+  assert.deepEqual(saves.attempts, [0, 100, 1_100, 1_600, 2_600]);
+  const saved = gatewayStatusWithConnectionReport(db, RUNTIME).lastConnectionReport;
+  assert.deepEqual(saved, { state: 'connected', since: readyTime, stale: false });
+  advance(HOUR);
+  assert.equal(saves.attempts.at(-1), 2_600);
+  assert.equal(lines.filter(line => line === SAVE_FAILURE).length, 2);
+  assert.equal(lines.filter(line => line.includes('still disconnected')).length, 0);
+});
+
 test('a stop removes only the report it last saved, and mismatched identities are stale', t => {
   const { db, report, advance } = fixture(t);
+  report.ready();
+  const saves = controlSaves(t, db);
+  saves.setLocked(true);
   report.disconnect();
+  saves.setLocked(false);
   const otherWriter = { ...WRITER, startedAt: '2026-12-14T19:20:00.000Z' };
   const other = createConnectionReport(db, otherWriter, () => {});
   other.ready();
   report.clear();
+  advance(1_000);
+  assert.deepEqual(saves.attempts, [0, 0]);
   advance(HOUR);
   const expected = { state: 'connected', since: '2026-12-14T20:00:00.000Z', stale: true };
   assert.deepEqual(gatewayStatusWithConnectionReport(db, RUNTIME).lastConnectionReport, expected);

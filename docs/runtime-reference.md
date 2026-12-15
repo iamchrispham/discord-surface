@@ -521,13 +521,18 @@ owner identity cannot be verified. A running process without a saved report stil
 Both `status` and `status --all` show `gateway.lastConnectionReport` when a valid report is
 saved. It contains the Gateway's last reported `state` (`connected` or `disconnected`) and
 `since` time in UTC. `stale: true` means the writer could not be verified as the running
-Gateway. This can happen after a crash or a restart. A clean stop removes its own report.
+Gateway. This can happen after a crash or a restart. A clean stop removes its last report if
+it still owns the row and the store accepts the write. If the store refuses the removal, the
+Gateway still stops and status marks the retained report stale.
 
 The Gateway logs `<time> Discord Gateway disconnected` when it detects a lost connection
 and `<time> Discord Gateway ready` when it connects or resumes. During an outage it logs
 `<time> Discord Gateway still disconnected for <hours>h (since <time>)` at most once an
-hour. This works without bindings. If saving fails, the Gateway logs the write error and
-continues. Status can show the previous saved observation until the next successful write.
+hour. This works without bindings. If saving fails, the Gateway logs the first save failure for
+that state and retries after one second. After each retry fails, it doubles the wait up to one
+minute. A successful save ends the retry. A newer state replaces the pending observation and
+starts at one second if its save fails. Both status modes keep showing the last successfully
+saved observation while a save is pending.
 
 If a Discord disconnect interrupts startup intake recovery and causes it to fail, `run` prints
 `Discord disconnected during startup intake recovery` on stderr and exits with a nonzero code.
