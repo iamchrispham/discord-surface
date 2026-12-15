@@ -2324,6 +2324,19 @@ can read or update your broadcast, and 1 on refusal or failure.
 If progress cannot be read after a withdrawal is saved, the command still
 prints the saved withdrawal and its recipient results, then exits 1.
 
+If the source thread was deleted, the original sender can still use
+`town-hall-status` and `town-hall-withdraw` with the same caller flags, deleted
+thread ID and broadcast ID. The current binding must match the provider, session
+ID and generation saved with the broadcast. The deleted thread must belong to
+that binding's channel because the same session bound on another channel can
+derive the same broadcast key. Both commands return `sourceThreadDeleted: true`.
+
+`town-hall-send` stops after source deletion. An unposted child stays unposted.
+On the next intake or retry, a posted or held child is refused as `source-unbound`.
+An already accepted child can still reach its session unless withdrawn or expired.
+If an acknowledged child tries to send a result to the deleted thread, the result
+is recorded as `not_sent`.
+
 | Recipient state | Meaning |
 | --- | --- |
 | Planned | The saved plan names the recipient. Rerun the send to post the child, or withdraw the broadcast. |
@@ -2369,32 +2382,38 @@ supports town hall deadlines and withdrawal.
 
 `status` and `status --all` list unfinished broadcasts of any age under
 `townHallBroadcasts`, with recipient counts by state and whether a post needs
-`recover`. Before withdrawal or expiry, a broadcast stays listed until every
-recipient is completed or ended. After withdrawal or expiry, only an acknowledged
-recipient, a possibly delivered child, or a child whose post outcome is unknown
-keeps it listed. An unreadable broadcast is listed alongside the readable ones.
+`recover`. An entry for an active broadcast with a deleted source includes
+`sourceThreadDeleted: true` and `withdrawCommand: "town-hall-withdraw"`.
+Before withdrawal or expiry, a broadcast stays listed until every recipient is
+completed or ended. An unreadable broadcast is listed alongside the readable ones.
 
 The table shows whether the recipient keeps a broadcast listed when every other
 recipient is completed.
 
-| Recipient state | Active | Withdrawn | Expired |
-| --- | --- | --- | --- |
-| Planned | Yes | N/A | N/A |
-| Posted | Yes | N/A | N/A |
-| Not sent | Yes | N/A | N/A |
-| Outcome unknown | Yes | Yes | Yes |
-| Held | Yes | N/A | N/A |
-| Accepted | Yes | N/A | N/A |
-| Possibly delivered | Yes | Yes | Yes |
-| Submitted | Yes | No | No |
-| Acknowledged | Yes | Yes | Yes |
-| Completed | No | No | No |
-| Ended | No | No | No |
+| Recipient state | Live source, active | Live source, withdrawn | Live source, expired | Deleted source, active | Deleted source, withdrawn | Deleted source, expired |
+| --- | --- | --- | --- | --- | --- | --- |
+| Planned | Yes | N/A | N/A | Yes | N/A | N/A |
+| Posted | Yes | N/A | N/A | Yes | N/A | N/A |
+| Not sent | Yes | N/A | N/A | Yes | N/A | N/A |
+| Outcome unknown | Yes | Yes | Yes | Yes | Yes | Yes |
+| Held | Yes | N/A | N/A | Yes | N/A | N/A |
+| Accepted | Yes | N/A | N/A | Yes | N/A | N/A |
+| Possibly delivered | Yes | Yes | Yes | Yes | Yes | Yes |
+| Possibly delivered because the row is unreadable | Yes | No | No | Yes | No | No |
+| Submitted | Yes | No | No | Yes | No | No |
+| Acknowledged | Yes | Yes | Yes | Yes | No | No |
+| Completed | No | No | No | No | No | No |
+| Ended | No | No | No | No | No | No |
 
 In the N/A cases, `town-hall-status` shows the recipient as ended. Withdrawing
 a broadcast clears it from `status` if its only unfinished children are
 submitted. Those recipients can still acknowledge the instruction and send a
 result to the sender's session. `town-hall-status` still shows their progress.
+
+After withdrawal or expiry, an unreadable child or an acknowledged child with
+a deleted source can leave the aggregate list while its session is still working.
+`town-hall-status` still shows those recipients, and `status` and `status --all`
+still report unreadable message rows under `window.unreadable`.
 
 ### Town hall intake
 

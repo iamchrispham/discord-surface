@@ -4,6 +4,7 @@ import { copyOwner, sameOwner, validOwner } from '../town-hall-publication/journ
 import type { TownHallPublicationOwner } from '../town-hall-publication/types';
 import { OWNER_EVIDENCE, OWNER_EVIDENCE_REASON, type ProcessOwnerEvidence } from '../process-owner-evidence';
 import { townHallDeliveryRefusal } from './delivery-policy';
+import { isTownHallSourceDeleted, TOWN_HALL_SOURCE_DELETED_MESSAGE } from './source-access';
 import type { TownHallBroadcastRecipient, TownHallBroadcastSnapshot, TownHallJournalDependencies, TownHallJournalStateStore } from './types';
 
 export const TOWN_HALL_CHILD_POST_RECEIPTS = { PREFIX: 'town-hall-child-post/v1:' } as const;
@@ -30,7 +31,7 @@ type ChildPost = Readonly<{
   status?: number;
 }>;
 
-export type ChildPostStore = TownHallJournalStateStore & {
+export type ChildPostStore = TownHallJournalStateStore & Parameters<typeof isTownHallSourceDeleted>[0] & {
   directPostOwnerIdentity(pid: number): TownHallPublicationOwner | null;
   directPostOwnerEvidence(pid: number, owner: TownHallPublicationOwner): ProcessOwnerEvidence;
 };
@@ -127,7 +128,8 @@ export class TownHallChildPosts {
     const { target } = this.recipient(packetId);
     return this.store.transaction(() => {
       const post = this.owned(packetId, attemptId, CHILD_POST.RESERVED);
-      const stopped = townHallDeliveryRefusal(this.store, this.broadcast, now());
+      const stopped = isTownHallSourceDeleted(this.store, this.broadcast.plan.source) ? TOWN_HALL_SOURCE_DELETED_MESSAGE
+        : townHallDeliveryRefusal(this.store, this.broadcast, now());
       if (stopped) return { post: this.append({ ...post, state: CHILD_POST.NOT_SENT, reason: stopped }), stopped };
       const route = peerDestinationState(this.store, target, null, target.channelId);
       if (this.store.listBindings().some(binding => binding.active && binding.channelId === target.channelId) ||
