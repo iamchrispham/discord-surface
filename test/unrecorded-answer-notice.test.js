@@ -411,6 +411,21 @@ function unbindInChild(f) {
   return child.stderr;
 }
 
+test('a definite ending lookup failure settles without reserving a POST', async t => {
+  const f = setup(t);
+  const { events, start } = simulation(t, f);
+  admit(f);
+  rebind(f.state);
+  f.state.db.exec(`CREATE TEMP TRIGGER no_post_reservation BEFORE UPDATE ON meta
+    WHEN NEW.key GLOB 'ended-decision-answer:*' AND json_extract(NEW.value, '$.notice') = 'reserved'
+    BEGIN SELECT RAISE(ABORT, 'there is no POST to reserve'); END;`);
+  events.fetch = async () => { throw Object.assign(new Error('parent not found'), { status: 404 }); };
+  await pass(start());
+  assert.deepEqual(events.posts, []);
+  assert.equal(endedStatus(f.state)?.noticeStatus, 'retrying');
+  assert.equal(endedStatus(f.state)?.noticeTries, 1);
+});
+
 for (const boundary of ['parent lookup', 'send dispatch', 'final shared wait read']) {
   test(`a separate CLI unbind during the ${boundary} suppresses the first notice`, async t => {
     const f = setup(t);

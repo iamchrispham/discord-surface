@@ -12,7 +12,7 @@ const {
   authorizeUnrecordedAnswerNotice, decisionFailureText, reserveUnrecordedAnswerNotice, settleUnrecordedAnswerNotice
 } = require('../../dist/state/decision/deleted-answer-failures');
 const {
-  listEndedAnswerNoticeTargets, reserveEndedAnswerNotice, settleEndedAnswerNotice
+  listEndedAnswerNoticeTargets, recordEndedAnswerLookupFailure, reserveEndedAnswerNotice, settleEndedAnswerNotice
 } = require('../../dist/state/decision/ended-answer-notice');
 
 const BARE_RATE_LIMIT_WAIT_MS = 1_000;
@@ -64,6 +64,7 @@ function startEndedAnswerNotice(gateway, target, signal, waitForRecoveryOperatio
     kind: 'ended',
     resume: () => startEndedAnswerNotice(gateway, target, undefined, waitForRecoveryOperation, true),
     reserve: () => reserveEndedAnswerNotice(gateway.state, id, Date.now(), retry),
+    lookupFailed: retryAt => recordEndedAnswerLookupFailure(gateway.state, id, Date.now(), retry, retryAt),
     settle: settleEndedAnswerNotice
   });
   const finished = () => {
@@ -170,11 +171,11 @@ async function sendAnswerNotice(gateway, target, attempt, signal, waitForRecover
       outcome = { kind: OUTCOME.NOT_SENT, retryAt };
     } else outcome = { kind: OUTCOME.UNKNOWN };
   }
+  let exhausted;
   if (attempt === undefined && outcome.kind === OUTCOME.NOT_SENT) {
-    attempt = readOrSaveNotice(gateway, describeFailure, notice.reserve);
-  }
-  if (attempt == null) return;
-  const exhausted = notice.settle(state, interactionId, attempt, outcome);
+    exhausted = readOrSaveNotice(gateway, describeFailure, () => notice.lookupFailed(outcome.retryAt));
+  } else if (attempt != null) exhausted = notice.settle(state, interactionId, attempt, outcome);
+  if (exhausted == null) return;
   if (exhausted) {
     gateway.logger(`Decision click ${interactionId} in deleted thread ${threadId}: could not post the ${notice.kind} answer notice after five tries`);
   } else if (outcome.kind === OUTCOME.NOT_SENT && outcome.retryAt !== undefined && available()) {

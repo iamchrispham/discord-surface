@@ -87,13 +87,32 @@ function update(state: DecisionStateStore, row: Ending): void {
   state.db.prepare('UPDATE meta SET value=? WHERE key=?').all(JSON.stringify(row), PREFIX + row.interactionId);
 }
 
+function getDueEnding(state: DecisionStateStore, id: string, now: number, retry: boolean): Ending | null {
+  const row = getEnding(state, id);
+  return row && noticeOwed(row, retry) && now >= (row.retryAt ?? 0) ? row : null;
+}
+
 export function reserveEndedAnswerNotice(state: DecisionStateStore, id: string, now: number, retry: boolean): number | null {
   return state.transaction(() => {
-    const row = getEnding(state, id);
-    if (!row || !noticeOwed(row, retry) || now < (row.retryAt ?? 0)) return null;
+    const row = getDueEnding(state, id, now, retry);
+    if (!row) return null;
     const attempt = Math.max(now, (row.attempt ?? 0) + 1);
     update(state, { ...row, notice: NOTICE.RESERVED, tries: row.tries + 1, attempt });
     return attempt;
+  });
+}
+
+function recordEndingFailure(state: DecisionStateStore, row: Ending, retryAt?: number): boolean {
+  const exhausted = row.tries === MAX_TRIES;
+  update(state, { ...row, notice: exhausted ? NOTICE.EXHAUSTED : NOTICE.RETRYING, retryAt });
+  return exhausted;
+}
+
+export function recordEndedAnswerLookupFailure(state: DecisionStateStore, id: string, now: number,
+  retry: boolean, retryAt?: number): boolean | null {
+  return state.transaction(() => {
+    const row = getDueEnding(state, id, now, retry);
+    return row ? recordEndingFailure(state, { ...row, tries: row.tries + 1 }, retryAt) : null;
   });
 }
 
@@ -106,11 +125,8 @@ export function settleEndedAnswerNotice(state: DecisionStateStore, id: string, a
       update(state, { ...row, tries, notice: tries === 0 ? NOTICE.PENDING : NOTICE.RETRYING });
       return false;
     }
-    const exhausted = outcome.kind === ANSWER_NOTICE_OUTCOMES.NOT_SENT && row.tries === MAX_TRIES;
-    const notice = outcome.kind === ANSWER_NOTICE_OUTCOMES.NOT_SENT
-      ? { notice: exhausted ? NOTICE.EXHAUSTED : NOTICE.RETRYING, retryAt: outcome.retryAt }
-      : { notice: outcome.kind };
-    update(state, { ...row, ...notice });
-    return exhausted;
+    if (outcome.kind === ANSWER_NOTICE_OUTCOMES.NOT_SENT) return recordEndingFailure(state, row, outcome.retryAt);
+    update(state, { ...row, notice: outcome.kind });
+    return false;
   });
 }
