@@ -169,6 +169,16 @@ The saved retry time survives restart. A global 429 pauses all automatic thread 
 If Discord supplies no retry time, the Gateway waits one minute. An attempt interrupted before
 its outcome is known keeps its reservation until the request deadline and rolling window have passed.
 
+If an automatic return reaches its 30-second deadline after making the thread pending, the
+refused-thread schedule tries again at its saved time. It uses the same one-minute initial wait
+and doubling intervals up to an hour. Each deadline is logged with the next scheduled try.
+After the tenth such deadline, automatic returns stop and the thread stays pending with its
+messages held. Both `status` and `status --all` list it under `readiness.refusedThreads`
+with the deadline count and the recovery command. When retries end, the entry shows
+`returnRetriesExhausted: true` with no next try. Run `recover --intake-channel-id <thread-id>`
+with the Gateway's state directory, or let the next Gateway start recover it. Successful
+recovery removes the refusal entry and its count.
+
 | Threads continuously refused at lookup | Requests and refusals in 10 minutes | Requests and refusals in 24 hours |
 | ---: | ---: | ---: |
 | 1 | 3 | 28 |
