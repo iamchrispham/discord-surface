@@ -1449,7 +1449,8 @@ nonce must match.
 
 If the Gateway saves a match as sent with its original message ID, it skips the retry. A miss,
 access or lookup failure, rate limit, deadline, or unsuccessful save leaves the normal try to
-start. These results leave no receipt or retry wait. Any later due retry with an unresolved attempt
+start. These results leave no receipt or retry wait. Store commit observers are notified only
+when the history check saves a receipt. Any later due retry with an unresolved attempt
 checks history again. A stop or disconnect during the check cancels it and leaves the attempt as
 it was before the retry came due.
 

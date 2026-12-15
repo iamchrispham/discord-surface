@@ -9,6 +9,7 @@ const NOTICE_ENDED = "json_extract(detail, '$.outcome') IN ('sent', 'stale')";
 const NOTICE_BINDING_CHANGED = 'the binding changed before the notice was posted';
 const ENDED_NOTICES_SHOWN = 50;
 const PARENT_NOTICE = "COALESCE(json_extract(detail, '$.parent'), 0)";
+const RECOVERED_NOTICE_REFUSED = Symbol('recovered notice refused');
 
 function receiptRetryRouteIsCurrent(message, attempt, check) {
   return check.current && attempt.generation === message.generation &&
@@ -152,14 +153,19 @@ function createTransportReceiptHandlers({
   },
 
   recordRecoveredNotice(messageId, { attemptId, destination, ...detail }, noticeMessageId) {
-    return withoutBusyWait(this.db, () => this.transaction(() => {
-      const pending = unresolvedNotice(this, messageId, { ...detail, attemptId, destination });
-      if (!pending) return false;
-      this.receipt(messageId, pending.receipts.OUTCOME, {
-        ...detail, attemptId, noticeMessageId, outcome: 'sent', dueAt: pending.attempt.dueAt ?? 0
-      });
-      return true;
-    }));
+    try {
+      return withoutBusyWait(this.db, () => this.transaction(() => {
+        const pending = unresolvedNotice(this, messageId, { ...detail, attemptId, destination });
+        if (!pending) throw RECOVERED_NOTICE_REFUSED;
+        this.receipt(messageId, pending.receipts.OUTCOME, {
+          ...detail, attemptId, noticeMessageId, outcome: 'sent', dueAt: pending.attempt.dueAt ?? 0
+        });
+        return true;
+      }));
+    } catch (error) {
+      if (error === RECOVERED_NOTICE_REFUSED) return false;
+      throw error;
+    }
   },
 
   getTransportReceipt(messageId, transport = null) {

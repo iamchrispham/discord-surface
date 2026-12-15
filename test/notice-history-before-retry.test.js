@@ -284,6 +284,42 @@ test('a late thread outcome settles the notice while the parent history read is 
   assert.deepEqual(h.outcomes().map(row => row.noticeMessageId), ['thread-post']);
 });
 
+for (const settlesDuringRead of [true, false]) {
+  test(`a ${settlesDuringRead ? 'refused' : 'successful'} history save only notifies for a committed receipt`,
+    { timeout: 5000 }, async t => {
+      const h = setup(t, 'parent');
+      await h.loseFirstOutcome();
+      const gateway = h.reopen();
+      const historyId = h.history[0].id;
+      if (settlesDuringRead) {
+        h.readStatus = () => {
+          h.state.receipt(h.id, 'dispatch-failed-notice-outcome', {
+            failed: true, outcome: 'sent', noticeMessageId: 'settled-by-other-connection'
+          });
+        };
+      }
+      const saved = [];
+      const notified = [];
+      const record = gateway.state.recordRecoveredNotice.bind(gateway.state);
+      t.mock.method(gateway.state, 'recordRecoveredNotice', (...args) => {
+        const unsubscribe = gateway.state.observeCommits(() => notified.push(h.outcomes().map(row => row.noticeMessageId)));
+        try {
+          const result = record(...args);
+          saved.push(result);
+          return result;
+        } finally {
+          unsubscribe();
+        }
+      });
+      await reconcile(gateway);
+      assert.deepEqual(saved, [!settlesDuringRead]);
+      assert.deepEqual(notified, settlesDuringRead ? [] : [[historyId]]);
+      assert.deepEqual(h.outcomes().map(row => row.noticeMessageId),
+        [settlesDuringRead ? 'settled-by-other-connection' : historyId]);
+      assert.equal(h.posts.length, 1);
+    });
+}
+
 const mainRetry = {
   dispatch: { attempt: 9, requests: [['POST', 'channel', 0]] },
   uncertain: { attempt: 9, requests: [['POST', 'channel', 0]] },
