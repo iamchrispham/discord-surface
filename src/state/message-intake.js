@@ -5,10 +5,10 @@ const { AGENT_ROUTING_VERSION } = require('./agent-routing');
 const { WATCHER_NOTICE_PREFIX, decodeWatcherNotice, sameWatcherNotice } = require('../watcher-notice');
 const { normalizeAttachments } = require('../attachments');
 const { serializeReplyContext } = require('../reply-context');
-const { THREAD_STATES, THREAD_INTAKE_REASONS } = require('./thread-enrollment');
+const { THREAD_STATES, THREAD_INTAKE_REASONS, THREAD_RECEIPT_KINDS } = require('./thread-enrollment');
 const { intakeCutoffDecision } = require('./intake');
 const { heldMessageRejection, recordIntakeRejection } = require('./intake-rejection');
-const { currentThreadRefusal, isReturningRefusal, recoveringThreadRefusal } = require('../../dist/state/thread-enrollment/refusals');
+const { currentThreadRefusal, isReturningRefusal } = require('../../dist/state/thread-enrollment/refusals');
 const { hasStagedRefusedMessages, stageRefusedMessage } = require('./thread-enrollment/refused-messages');
 const { WATCHER_NOTICE_RECEIPTS, WATCHER_NOTICE_JOURNAL, WATCHER_NOTICE_AUTHORITY, WATCHER_NOTICE_PUBLICATION_SOURCE } = require('./watcher-notice');
 const { TOWN_HALL_CHILD_CONTRACT, decodeTownHallChild, townHallChildAgentRequest } = require('../town-hall-child');
@@ -46,12 +46,17 @@ function replayRouteEnding(state, saved, route) {
   return null;
 }
 
-function firstRefusedMessageLimit(state, enrollment, binding, refusal) {
-  const since = refusal ? new Date(refusal.refusedAt).toISOString() : enrollment.createdAt;
-  return !state.db.prepare(`SELECT 1 FROM receipts WHERE kind='intake-rejected'
+function firstRefusedMessageLimit(state, enrollment, binding) {
+  return !state.db.prepare(`SELECT 1 FROM receipts WHERE kind='intake-rejected' AND json_valid(detail)
     AND json_extract(detail, '$.channelId')=? AND json_extract(detail, '$.deliveryChannelId')=?
-    AND json_type(detail, '$.refusedMessageLimit')='text' AND created_at>=? ORDER BY id DESC LIMIT 1`)
-    .get(binding.channelId, enrollment.threadId, since);
+    AND json_type(detail, '$.refusedMessageLimit')='text' AND id > COALESCE((
+      SELECT id FROM receipts WHERE json_valid(detail)
+      AND json_extract(detail, '$.parentChannelId')=? AND json_extract(detail, '$.threadId')=?
+      AND (kind=? OR (kind=? AND json_extract(detail, '$.state')=?))
+      ORDER BY id DESC LIMIT 1
+    ), 0) ORDER BY id DESC LIMIT 1`)
+    .get(binding.channelId, enrollment.threadId, binding.channelId, enrollment.threadId,
+      THREAD_RECEIPT_KINDS.ENROLLED, THREAD_RECEIPT_KINDS.BOUNDARY, THREAD_STATES.READY);
 }
 
 function createMessageIntakeHandlers({
@@ -208,8 +213,7 @@ function createMessageIntakeHandlers({
         if (pending || refusal) {
           refusedMessageLimit = stageRefusedMessage(this, enrollment, binding, { ...event, attachments });
           if (refusedMessageLimit) {
-            logRefusedMessageLimit = firstRefusedMessageLimit(this, enrollment, binding,
-              refusal ?? recoveringThreadRefusal(this, enrollment, binding));
+            logRefusedMessageLimit = firstRefusedMessageLimit(this, enrollment, binding);
           }
         }
       }

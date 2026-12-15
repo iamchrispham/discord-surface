@@ -133,6 +133,32 @@ test('live intake serializes arrivals at the thread cap and logs the first refus
   assert.equal(logs.filter(line => line.includes('limit for kept messages')).length, 1);
 });
 
+test('an earlier refusal cannot suppress the log during a later pending return', async t => {
+  const f = await startRefused(t);
+  const logs = [];
+  f.gateway.logger = line => logs.push(line);
+  for (let i = 0; i < 5; i++) fill(f.state, String(2100 + i), 1000, 10000 + i * 1000);
+  await live(f, THREAD, 1101);
+  assert.deepEqual(rejections(f.state, 1101).map(row => row.refusedMessageLimit), ['store']);
+  await returnThread(t, f);
+  assert.equal(f.boundary(THREAD).state, 'ready');
+
+  const binding = f.state.getBinding('1000');
+  f.state.markThreadBoundary(THREAD, 'unavailable', 'locked', null, null, binding, undefined, undefined,
+    f.state.getThreadEnrollment(THREAD), 'locked');
+  assert.equal(f.boundary(THREAD).state, 'unavailable');
+  f.state.db.prepare('DELETE FROM meta WHERE key=?').run('thread-refusal-message:2100:1:10000');
+  assert.equal(stage(f.state, THREAD, 1102), null);
+  f.state.markThreadBoundary(THREAD, 'gap', 'Thread history recovery bound reached');
+  assert.equal(f.state.reconcileRefusedThread(THREAD, binding).state, 'pending');
+  assert.equal(f.state.db.prepare('SELECT 1 FROM meta WHERE key=?').get(`thread-access-refused:${THREAD}`), undefined);
+
+  for (const id of ['1103', '1104']) f.gateway.boundMessage(f.message(id, THREAD));
+  await Promise.all([...f.gateway.inFlight]);
+  assert.deepEqual([1103, 1104].map(id => rejections(f.state, id).map(row => row.refusedMessageLimit)), [['store'], ['store']]);
+  assert.equal(logs.filter(line => line.includes('limit for kept messages')).length, 2);
+});
+
 test('a full store rejects a sixth thread, then deletion frees room', async t => {
   const f = await startRefused(t);
   for (let i = 0; i < 5; i++) {

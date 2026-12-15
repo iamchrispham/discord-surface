@@ -145,8 +145,8 @@ The Gateway keeps up to 1,000 messages per refused thread across binding generat
 to 5,000 in the store. The per-thread limit matches the automatic return's history read of
 ten pages of 100 messages. The store limit has room for five full threads. When a limit is
 full, the arriving message is not kept. Its `intake-rejected` receipt names the limit in
-`refusedMessageLimit` (`thread` or `store`), and the Gateway logs the first such refusal for
-the thread. The return can still deliver the message from Discord history. When the message
+`refusedMessageLimit` (`thread` or `store`), and the Gateway logs the first limit hit during
+each refusal. The return can still deliver the message from Discord history. When the message
 arrives during the return after its last page, the return reads again from its cursor using
 the same deadline and history limits. If Discord deletes the message before the read reaches
 it, its receipt is the remaining trace.
