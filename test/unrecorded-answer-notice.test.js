@@ -363,6 +363,43 @@ test('a thread returned as the parent or a parent rebind during lookup cannot re
 
 const endedStatus = (state, id = ID) => state.statusHistory().endedDeletedDecisionAnswers?.find(row => row.interactionId === id);
 
+for (const exitDuring of ['lookup', 'post']) {
+  test(`an exit during the ending notice ${exitDuring} preserves its send outcome on restart`, async t => {
+    const f = setup(t);
+    const { events, start, restart } = simulation(t, f);
+    admit(f);
+    rebind(f.state);
+    const offline = start();
+    offline.setTransportReady(false);
+    await pass(offline);
+    assert.equal(endedStatus(f.state)?.noticeStatus, 'pending');
+
+    const child = spawnSync(process.execPath, [
+      path.join(__dirname, 'ended-answer-notice-exit-fixture.js'), f.dbPath, exitDuring
+    ], { encoding: 'utf8' });
+    assert.equal(child.status, 0, child.stderr);
+    assert.equal(child.stdout, `exited during ${exitDuring}\n`);
+    const before = endedStatus(f.state);
+    const gateway = await restart(offline);
+    await pass(gateway);
+    gateway.pauseConnection('probe disconnect');
+    t.mock.method(gateway, 'recoverTransport', async () => ({ ready: true, state: 'ready' }));
+    await gateway.onTransportReconnect('probe reconnect');
+    await Promise.all([...gateway.inFlight]);
+
+    const posted = exitDuring === 'post';
+    assert.deepEqual({
+      posts: events.posts.map(({ content }) => content),
+      before: [before?.noticeStatus, before?.noticeTries],
+      after: [endedStatus(f.state)?.noticeStatus, endedStatus(f.state)?.noticeTries]
+    }, {
+      posts: posted ? [] : [endingText('5551')],
+      before: posted ? ['unknown', 1] : ['pending', 0],
+      after: posted ? ['unknown', 1] : ['posted', 1]
+    });
+  });
+}
+
 function unbindInChild(f) {
   const cli = path.join(__dirname, '../src/cli.js');
   const child = spawnSync(process.execPath, [

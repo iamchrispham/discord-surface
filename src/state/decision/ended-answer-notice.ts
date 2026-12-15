@@ -96,11 +96,6 @@ export function reserveEndedAnswerNotice(state: DecisionStateStore, id: string, 
   });
 }
 
-export function authorizeEndedAnswerNotice(state: DecisionStateStore, id: string, attempt: number): boolean {
-  const row = getEnding(state, id);
-  return row?.notice === NOTICE.RESERVED && row.attempt === attempt;
-}
-
 export function settleEndedAnswerNotice(state: DecisionStateStore, id: string, attempt: number, outcome: AnswerNoticeOutcome): boolean {
   return state.transaction(() => {
     const row = getEnding(state, id);

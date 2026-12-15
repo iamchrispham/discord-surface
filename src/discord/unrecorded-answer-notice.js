@@ -11,10 +11,11 @@ const {
   authorizeUnrecordedAnswerNotice, decisionFailureText, reserveUnrecordedAnswerNotice, settleUnrecordedAnswerNotice
 } = require('../../dist/state/decision/deleted-answer-failures');
 const {
-  authorizeEndedAnswerNotice, listEndedAnswerNoticeTargets, reserveEndedAnswerNotice, settleEndedAnswerNotice
+  listEndedAnswerNoticeTargets, reserveEndedAnswerNotice, settleEndedAnswerNotice
 } = require('../../dist/state/decision/ended-answer-notice');
 
 const BARE_RATE_LIMIT_WAIT_MS = 1_000;
+const endingNoticesInFlight = new WeakMap();
 
 async function fetchNoticeParent(client, id, signal) {
   if (!(client instanceof Client)) return client.channels.fetch(id, { force: true, signal });
@@ -48,13 +49,20 @@ function flushEndedAnswerNotices(gateway, waitForRecoveryOperation, { retry = fa
   const now = Date.now();
   const targets = readOrSaveNotice(gateway, 'ending notices could not be read', () =>
     listEndedAnswerNoticeTargets(gateway.state, now, retry));
+  let inFlight = endingNoticesInFlight.get(gateway);
+  if (!inFlight) endingNoticesInFlight.set(gateway, inFlight = new Set());
   for (const target of targets ?? []) {
-    startAnswerNotice(gateway, target, signal, waitForRecoveryOperation, {
+    const id = target.interactionId;
+    if (inFlight.has(id)) continue;
+    inFlight.add(id);
+    const work = startAnswerNotice(gateway, target, signal, waitForRecoveryOperation, {
       kind: 'ended',
-      reserve: () => reserveEndedAnswerNotice(gateway.state, target.interactionId, now, retry),
-      authorize: authorizeEndedAnswerNotice,
+      reserve: () => reserveEndedAnswerNotice(gateway.state, id, Date.now(), retry),
       settle: settleEndedAnswerNotice
     });
+    const finished = () => { inFlight.delete(id); };
+    if (work) work.then(finished, finished);
+    else finished();
   }
 }
 
@@ -62,14 +70,16 @@ function startAnswerNotice(gateway, target, signal, waitForRecoveryOperation, no
   if (signal?.aborted || !gateway.canSendDeliveryNotice()) return;
   const { interactionId, threadId, parentChannelId } = target;
   const describeFailure = `${interactionId} in deleted thread ${threadId}: could not save its ${notice.kind} answer notice`;
-  const attempt = readOrSaveNotice(gateway, describeFailure, () =>
-    noticeWait(gateway.state, parentChannelId) > Date.now() ? null : notice.reserve());
+  const attempt = readOrSaveNotice(gateway, describeFailure, () => {
+    if (noticeWait(gateway.state, parentChannelId) > Date.now()) return null;
+    if (notice.kind === 'unrecorded') return notice.reserve();
+  });
   if (attempt === null) return;
   const controller = new AbortController();
   const abort = () => controller.abort();
   signal?.addEventListener('abort', abort, { once: true });
   gateway.controllers.add(controller);
-  const work = sendAnswerNotice(gateway, target, attempt, controller.signal, waitForRecoveryOperation, notice);
+  const work = sendAnswerNotice(gateway, target, attempt, controller.signal, waitForRecoveryOperation, notice, describeFailure);
   gateway.inFlight.add(work);
   const finished = () => {
     signal?.removeEventListener('abort', abort);
@@ -80,9 +90,10 @@ function startAnswerNotice(gateway, target, signal, waitForRecoveryOperation, no
     finished();
     gateway.logger(`Decision click ${describeFailure}: ${decisionFailureText(error)}`);
   }).catch(() => {});
+  return work;
 }
 
-async function sendAnswerNotice(gateway, target, attempt, signal, waitForRecoveryOperation, notice) {
+async function sendAnswerNotice(gateway, target, attempt, signal, waitForRecoveryOperation, notice, describeFailure) {
   const { state, recoveryTimeoutMs, connectionEpoch } = gateway;
   const { interactionId, threadId, parentChannelId, guildId } = target;
   const available = () => !signal?.aborted && gateway.canSendDeliveryNotice() && gateway.connectionEpoch === connectionEpoch;
@@ -113,8 +124,13 @@ async function sendAnswerNotice(gateway, target, attempt, signal, waitForRecover
       const nonce = 'ds-' + createHash('sha256').update(`${notice.kind}-answer:${interactionId}`).digest('base64url').slice(0, 21);
       const direct = gateway.discordToken && gateway.client?.rest;
       const post = async () => {
-        if (noticeWait(state, parentChannelId) > Date.now() || !available() ||
-            !notice.authorize(state, interactionId, attempt)) return { kind: OUTCOME.SKIPPED };
+        if (noticeWait(state, parentChannelId) > Date.now() || !available()) return { kind: OUTCOME.SKIPPED };
+        if (notice.kind === 'ended') {
+          attempt = readOrSaveNotice(gateway, describeFailure, notice.reserve);
+          if (attempt === null) return { kind: OUTCOME.SKIPPED };
+        } else if (!notice.authorize(state, interactionId, attempt)) {
+          return { kind: OUTCOME.SKIPPED };
+        }
         requestStarted = true;
         const sent = direct
           ? await sendDiscordMessage({ token: gateway.discordToken, channelId: parentChannelId, content, nonce, signal,
@@ -139,7 +155,10 @@ async function sendAnswerNotice(gateway, target, attempt, signal, waitForRecover
       outcome = { kind: OUTCOME.NOT_SENT, retryAt };
     } else outcome = { kind: OUTCOME.UNKNOWN };
   }
-  if (notice.settle(state, interactionId, attempt, outcome)) {
+  if (attempt === undefined && outcome.kind === OUTCOME.NOT_SENT) {
+    attempt = readOrSaveNotice(gateway, describeFailure, notice.reserve);
+  }
+  if (attempt != null && notice.settle(state, interactionId, attempt, outcome)) {
     gateway.logger(`Decision click ${interactionId} in deleted thread ${threadId}: could not post the ${notice.kind} answer notice after five tries`);
   }
 }
