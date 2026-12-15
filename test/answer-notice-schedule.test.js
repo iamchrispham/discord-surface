@@ -47,8 +47,8 @@ function setup(t, disk = null, binding = {}) {
       return events.send ? events.send(payload) : { id: 'posted-781' };
     }
   };
-  function createGateway() {
-    const gateway = new DiscordGateway({ state, providers: {}, logger: line => events.logs.push(line), client: {
+  function createGateway(gatewayState = state) {
+    const gateway = new DiscordGateway({ state: gatewayState, providers: {}, logger: line => events.logs.push(line), client: {
       user: { id: 'bot' }, on() {}, off() {}, async login() {}, async destroy() {}, channels: {
         async fetch(id, options) {
           events.fetches.push({ id, at: Date.now() - START });
@@ -315,6 +315,34 @@ for (const kind of ['first', 'ending']) {
     assert.equal(events.posts.length, 2, 'expected initial refused attempt and next-run successful attempt');
   });
 }
+
+test('stop saves a known ending refusal for a fresh store connection', async t => {
+  const { state, events, createGateway } = setup(t, diskPath());
+  const click = failedClick(state);
+  state.unbind('channel');
+  const gateway = createGateway();
+  const locker = secondConnection(state);
+  t.after(() => locker.close());
+  events.send = () => {
+    locker.db.exec('BEGIN EXCLUSIVE');
+    throw limit();
+  };
+  send('ending', gateway, click);
+  await idle(gateway);
+  assert.equal(events.posts.length, 1);
+  assert.ok(events.logs.some(line => line.includes('database is locked')));
+  locker.db.exec('ROLLBACK');
+  await gateway.stop();
+
+  const reopened = secondConnection(state);
+  t.after(() => reopened.close());
+  assert.deepEqual([stored(reopened, 'ending').notice, stored(reopened, 'ending').tries], ['retrying', 1]);
+  events.send = null;
+  const replacement = await boot(t, () => createGateway(reopened));
+  await tick(t, GAP, replacement);
+  assert.deepEqual(postKinds(events), ['ending', 'ending']);
+  assert.equal(stored(reopened, 'ending').notice, 'posted');
+});
 
 test('first notice can be retried after stop when the pre-POST refund was refused', async t => {
   const { state, events, parent, createGateway } = setup(t, diskPath());
