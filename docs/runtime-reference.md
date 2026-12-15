@@ -2042,18 +2042,23 @@ Recovery stops when it records the answer or when the click's original binding i
 replaced by an unbind, rebind or handoff. Once that binding ends, answer admission refuses the
 saved binding as stale and recovery passes cannot record the answer. The answer is dropped.
 The Gateway records and logs the ending once per click, including clicks with no failure entry.
-The `unbind` command can record and print the ending itself. The Gateway posts the notice in
-the original parent channel at its next recovery pass, start or reconnect.
+The `unbind` command can record and print the ending itself and signals the Gateway to check
+for it. The Gateway posts the ending notice in the original parent channel.
 
 The notice explains why the answer was dropped, even if the Gateway already posted a notice
 that it was still trying. Immediately before either notice posts, one database transaction
-checks the notice claim, the click's binding and whether the answer has been recorded.
+checks the notice claim, the click's binding, whether the answer has been recorded and both
+shared rate limits. The request starts as soon as that transaction returns. If an unbind,
+rebind or handoff commits in that instant, the first notice can post and the ending notice follows.
 A confirmed or uncertain send ends the retries. A definite failure gets another try until it
 spends all five. A destination or global rate limit sets the next time even if its response
 arrives after a reconnect. Waiting for a limit or for the Gateway to be ready uses no try.
-A failed store read keeps a timed retry. If saving the result fails, the Gateway retries the
-save before it can try another post. The existing delivery notice timer handles those retries.
-Stopping the Gateway clears its timers. The next start revisits notices that are still owed.
+The Gateway reads SQLite for the earliest eligible first or ending notice and sets one timer
+for that time. It checks again after every try, at startup and reconnect, on binding and
+shared wait changes, and after local writes. With no notice owed it keeps no timer.
+A failed store read gets another check. If saving a known result fails, the Gateway retries
+that save before another post, including during a graceful stop while the store is open.
+An unanswered POST may have succeeded, so the Gateway does not repeat it after a restart.
 An exit during the ending notice's parent lookup leaves it owed.
 
 When recovery records the answer and removes the failure row, the log gives the duration and

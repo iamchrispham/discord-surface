@@ -189,14 +189,14 @@ test('first eligible retry posts once with no private fields, restart preserves 
   admit(f);
   let gateway = start();
   await pass(gateway);
-  await advance(t, gateway, ...DELAYS.slice(0, -1), 29_000);
+  await advance(t, gateway, ...DELAYS.slice(0, -1), 28_999);
   assert.deepEqual(events.posts, []);
   assert.equal(noticeRow(f.state), undefined);
-  await advance(t, gateway, 3000);
+  await advance(t, gateway, 1, 3000);
   assert.deepEqual(events.attempts, [0, 1000, 3000, 7000, 15000, 31000, 63000]);
   assert.equal(events.posts.length, 1);
   const [notice] = events.posts;
-  assert.equal(notice.time, 63000);
+  assert.equal(notice.time, 60000);
   assert.equal(notice.content, noticeText('5551'));
   assert.equal(notice.content.includes(ANSWER), false);
   assert.equal(notice.content.includes(BUTTON), false);
@@ -375,10 +375,11 @@ for (const kind of ['first', 'ending']) {
 
     const other = new SurfaceState(f.dbPath);
     t.after(() => other.close());
-    let waitReads = 0;
+    const gateway = start();
+    let checkedParent = false;
     let committed = false;
     const commitChange = () => {
-      if (waitReads !== 2 || committed) return;
+      if (!checkedParent || committed) return;
       if (kind === 'first') {
         other.unbind('channel');
         assert.ok(other.rebind(answer.click.binding).generation > answer.click.binding.generation);
@@ -387,15 +388,10 @@ for (const kind of ['first', 'ending']) {
       }
       committed = true;
     };
-    const prepare = state.db.prepare.bind(state.db);
-    t.mock.method(state.db, 'prepare', sql => {
-      const statement = prepare(sql);
-      if (sql.includes('SELECT MAX(CAST(value AS INTEGER))')) {
-        return { get(...args) { waitReads++; return statement.get(...args); } };
-      }
-      // On the split-read path the first two authorization reads have already returned.
-      if (sql.startsWith('SELECT 1 WHERE EXISTS')) commitChange();
-      return statement;
+    const permission = gateway.historyPermission.bind(gateway);
+    t.mock.method(gateway, 'historyPermission', (...args) => {
+      checkedParent = true;
+      return permission(...args);
     });
     const exec = state.db.exec.bind(state.db);
     t.mock.method(state.db, 'exec', sql => {
@@ -403,7 +399,6 @@ for (const kind of ['first', 'ending']) {
       return exec(sql);
     });
 
-    const gateway = start();
     const sendEnding = () => flushEndedAnswerNotices(gateway, waitForRecoveryOperation);
     if (kind === 'first') startUnrecordedAnswerNotice(gateway, answer.click, START, undefined, waitForRecoveryOperation);
     else sendEnding();
@@ -693,8 +688,12 @@ const noticeExitCases = [
 ];
 
 for (const kind of ['first', 'ending']) {
-  for (const [exit, exercise] of noticeExitCases) {
-    test(`${kind} notice retry after ${exit}`, async t => {
+  const cases = noticeExitCases.flatMap(([exit, exercise]) => [
+    { exit, exercise, spent: 0 },
+    ...(exit === 'fifth definite refusal' ? [] : [{ exit, exercise, spent: 1 }])
+  ]);
+  for (const { exit, exercise, spent } of cases) {
+    test(`${kind} notice retry after ${exit}${spent ? ' with a prior refusal' : ''}`, async t => {
       const f = setup(t);
       const { state } = f;
       const { events, parent, start, boot } = simulation(t, f);
@@ -702,11 +701,27 @@ for (const kind of ['first', 'ending']) {
       attemptAtMinute(f, answer);
       if (kind === 'ending') state.unbind('channel');
       const gateway = start();
+      if (spent && kind === 'first') {
+        const { reserveUnrecordedAnswerNotice, settleUnrecordedAnswerNotice } = require('../dist/state/decision/deleted-answer-failures');
+        const attempt = reserveUnrecordedAnswerNotice(state, answer.click, START);
+        settleUnrecordedAnswerNotice(state, ID, attempt, { kind: 'not_sent', retryAt: START });
+        state.db.prepare('UPDATE meta SET value=json_set(value, \'$.attemptedAt\', ?) WHERE key=?')
+          .run(START - 1, NOTICE_KEY + ID);
+      }
+      if (spent && kind === 'ending') {
+        const { reserveEndedAnswerNotice, settleEndedAnswerNotice } = require('../dist/state/decision/ended-answer-notice');
+        const attempt = reserveEndedAnswerNotice(state, ID, START, true);
+        settleEndedAnswerNotice(state, ID, attempt, { kind: 'not_sent', retryAt: START });
+      }
       const send = (wait = waitForRecoveryOperation, signal) => kind === 'first'
         ? startUnrecordedAnswerNotice(gateway, answer.click, Date.now(), signal, wait)
         : flushEndedAnswerNotices(gateway, wait, { signal });
-      const snapshot = () => kind === 'first' ? JSON.parse(noticeRow(state)?.value ?? 'null') : {
+      const saved = () => kind === 'first' ? JSON.parse(noticeRow(state)?.value ?? 'null') : {
         state: endedStatus(state)?.noticeStatus, tries: endedStatus(state)?.noticeTries
+      };
+      const snapshot = () => {
+        const notice = saved();
+        return notice && { ...notice, tries: notice.tries - spent };
       };
       const { before, gap = RETRY_GAP, tries, terminal, restart } = await exercise({ t, f, state, parent, events, gateway, send, snapshot });
       const expectedAt = Date.now() - START + gap;
@@ -861,18 +876,19 @@ for (const boundary of ['parent lookup', 'send dispatch', 'final shared wait rea
         return operation();
       }, ...args);
     } else {
-      const prepare = state.db.prepare.bind(state.db);
-      let reads = 0;
-      const probe = t.mock.method(state.db, 'prepare', sql => {
-        const statement = prepare(sql);
-        if (!sql.includes('SELECT MAX(CAST(value AS INTEGER))')) return statement;
-        return { get(...params) {
-          if (++reads === 2) {
-            probe.mock.restore();
-            unbind();
-          }
-          return statement.get(...params);
-        } };
+      let checkedParent = false;
+      const permission = gateway.historyPermission.bind(gateway);
+      t.mock.method(gateway, 'historyPermission', (...args) => {
+        checkedParent = true;
+        return permission(...args);
+      });
+      const exec = state.db.exec.bind(state.db);
+      const probe = t.mock.method(state.db, 'exec', sql => {
+        if (checkedParent && sql === 'BEGIN IMMEDIATE') {
+          probe.mock.restore();
+          unbind();
+        }
+        return exec(sql);
       });
     }
 
@@ -968,11 +984,13 @@ test('an ending notice spends five tries across real Gateway start and reconnect
   await pass(initial);
   assert.equal(events.posts.length, 1);
   await initial.stop();
+  t.mock.timers.tick(RETRY_GAP);
   const gateway = await boot();
   await Promise.all([...gateway.inFlight]);
   assert.equal(events.posts.length, 2);
   for (let cycle = 0; cycle < 4; cycle++) {
     gateway.pauseConnection('test disconnect');
+    t.mock.timers.tick(RETRY_GAP);
     await gateway.onTransportReconnect('resume');
     await Promise.all([...gateway.inFlight]);
     assert.equal(events.posts.length, Math.min(cycle + 3, 5));
@@ -1002,6 +1020,7 @@ test('the second reconnect retries an ending while the previous lookup is still 
     return lookup.promise;
   };
   gateway.pauseConnection('first disconnect');
+  t.mock.timers.tick(RETRY_GAP);
   await gateway.onTransportReconnect('first reconnect');
   await entered.promise;
   const triesDuringLookup = endedStatus(f.state)?.noticeTries;

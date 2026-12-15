@@ -277,7 +277,8 @@ const GUARDED_SITES = {
   'deferred handoff recovery': 'reads no database before its caught async work, and the pending handoff poll requeues',
   'deleted decision answer recovery': 'rearms the unanswered clicks after a failed pass or leaves them for startup on stop',
   'delivery notice retry': 'rearms after a failed read and keeps notice debt in the store',
-  'answer notice retry': 'arms a fallback before resuming a due notice and keeps it if the resume fails',
+  'answer notice retry': 'reads the next due notice from SQLite and recomputes again when each try finishes',
+  'answer notice change': 'recomputes the schedule after the store commits',
   'intake boundary retry': `${HANDOFF}: the retry is scheduled again`,
   'legacy parent reconciliation': `${HANDOFF}: the queued channels stay queued until the read succeeds`,
   'live attachment gap recovery': `${HANDOFF}: the gap recovery runs again`,
@@ -339,6 +340,42 @@ test('every guarded callback in src hands off the work it can strand or says why
     'guarded callbacks changed. Give each a literal or template label and a GUARDED_SITES entry: the hand-off it uses, or why its failure strands no durable work.');
 });
 
+function answerNoticeTimerCalls(source) {
+  const calls = [];
+  const notice = /answer[ -]?notice|unrecordedAnswer|endedAnswer/i;
+  const timer = /^(?:scheduleTimeout|setTimeout|clearTimeout|scheduleInterval|setInterval|clearInterval)$/;
+  function visit(node) {
+    if (ts.isCallExpression(node)) {
+      const name = ts.isPropertyAccessExpression(node.expression)
+        ? node.expression.name.getText() : node.expression.getText();
+      if (timer.test(name) && notice.test(node.getText())) calls.push(name);
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(source);
+  return calls;
+}
+
+test('one owner arms and clears the answer notice timer', () => {
+  const owner = 'src/discord/answer-notice-scheduler.js';
+  const found = {};
+  for (const file of sourceFiles(SRC)) {
+    const relative = path.relative(ROOT, file);
+    const source = ts.createSourceFile(file, fs.readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true);
+    const calls = answerNoticeTimerCalls(source);
+    if (relative === owner) {
+      assert.equal((source.text.match(/\bclearTimeout\(/g) ?? []).length, 1);
+      calls.push('clearTimeout');
+    }
+    if (calls.length) found[relative] = calls;
+  }
+  assert.deepEqual(found, { [owner]: ['scheduleTimeout', 'clearTimeout'] });
+  const probe = ts.createSourceFile('probe.js',
+    'answerNoticeTimer = setTimeout(kickAnswerNotice, 0); clearTimeout(answerNoticeTimer);',
+    ts.ScriptTarget.Latest, true);
+  assert.deepEqual(answerNoticeTimerCalls(probe), ['setTimeout', 'clearTimeout']);
+});
+
 const HANDS_OFF = 'hands off';
 
 // Every catch in the Gateway that logs a failure and carries on, keyed by file and the start of its log line. A guard
@@ -353,8 +390,12 @@ const LOGGED_CATCHES = {
     'Could not clear retired decision answer failures': 'the next recovery retries cleanup and status omits obsolete records'
   },
   'src/discord/unrecorded-answer-notice.js': {
-    'Decision click': 'failed scans, claims and settlements keep their own retry, and a failed final read refunds the claim before retrying',
-    'Decision click #2': 'the sender handles both send outcomes and store failures before detaching'
+    'Decision click': 'the schedule retries a failed claim and refunds a first notice that did not post'
+  },
+  'src/discord/answer-notice-scheduler.js': {
+    'Decision click': 'a failed settlement stays owned by the scheduler',
+    'Answer notice schedule could not be read': 'the same timer retries the failed store read',
+    'Answer notice try failed': 'the try recomputes the schedule before reporting its error'
   },
   'src/discord.js': {
     'message handling failed': HANDS_OFF,
