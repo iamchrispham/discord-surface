@@ -392,8 +392,12 @@ function status(args) {
       const { state: messageState, replyMessageId } = message;
       const [held] = messageState === MESSAGE_STATES.UNCERTAIN ? state.listUncertainHolds(messageId) : [];
       const answerDelivery = deletedDecisionStatus(state, message, MESSAGE_STATES);
+      const { readLateNativeEvidence } = require('../dist/state/not-submitted-evidence');
+      const { MESSAGE_RECOVERY_RESOLUTIONS } = require('./state/message-recovery-resolutions');
+      const evidence = readLateNativeEvidence(state, message);
       const uncertainty = held?.holdReleasedAt ? { holdReleasedAt: held.holdReleasedAt, uncertainNotice: held } : held && { held };
       return print({ messageId, state: messageState, delivered: messageState === MESSAGE_STATES.REPLIED && Boolean(replyMessageId), replyMessageId,
+        ...(evidence ? { lateNativeEvidence: { resolution: MESSAGE_RECOVERY_RESOLUTIONS.NOT_SUBMITTED, evidence } } : {}),
         ...uncertainty, ...(answerDelivery ? { answerDelivery } : {}) });
     }
     const { config, readiness, bindings, held, heldSessions, releasedUncertain, endedFailureNotices,

@@ -1580,27 +1580,39 @@ async function sendDeletedAnswerEvidence(t, f, id, evidence, nativeId = NATIVE_I
   return cliResult(t, f, ...args);
 }
 
-test('696 evidence refused before deletion after not_submitted leaves delivery unknown', { timeout: 30000 }, async t => {
-  const refusals = [
-    ['acknowledgment', 'native acknowledgment is not accepted in state accepted'],
-    ['reply', 'reply is not accepted in state accepted']
-  ];
-  for (const [evidence, message] of refusals) {
-    await t.test(evidence, async t => {
-      const id = 'refused-before-deletion';
-      const { f, g } = await claimThreadAnswer(t, id);
-      f.state.markUncertain(id, 'lost dispatch response');
-      await cliResult(t, f, 'recover', '--message-id', id, '--resolution', 'not_submitted');
-      const refusal = await sendDeletedAnswerEvidence(t, f, id, evidence).then(() => null, error => error.message);
+for (const deletionFirst of [false, true]) {
+  test(`734 ${deletionFirst ? 'deletion before evidence' : 'evidence before deletion'} shows late evidence in status`, { timeout: 30000 }, async t => {
+    for (const [evidence, recordedState] of [['acknowledgment', 'submitted'], ['reply', 'reply_ready']]) {
+      await t.test(evidence, async t => {
+        const id = 'answered-around-deletion';
+        const { f, g } = await claimThreadAnswer(t, id);
+        f.state.markUncertain(id, 'lost dispatch response');
+        await cliResult(t, f, 'recover', '--message-id', id, '--resolution', 'not_submitted');
+        const deleteThread = async () => {
+          g.gateway.boundThreadDelete({ id: THREAD });
+          await Promise.all([...g.gateway.inFlight]);
+        };
 
-      g.gateway.boundThreadDelete({ id: THREAD });
-      await Promise.all([...g.gateway.inFlight]);
-      const status = await cliResult(t, f, 'status', '--message-id', id);
-      assert.deepEqual([refusal, status.answerDelivery?.outcome, f.state.getDecisionClick(id).nativeReturn.outcome],
-        [message, 'unknown', 'unknown']);
-    });
-  }
-});
+        if (deletionFirst) {
+          await deleteThread();
+          const before = await cliResult(t, f, 'status', '--message-id', id);
+          assert.equal(before.lateNativeEvidence, undefined);
+        }
+        const result = await sendDeletedAnswerEvidence(t, f, id, evidence).catch(error => ({ refusal: error.message }));
+        assert.deepEqual([result.recorded, result.refusal], [true, undefined]);
+        assert.equal(f.state.getMessage(id).state, deletionFirst ? 'reply_failed' : recordedState);
+        if (!deletionFirst) await deleteThread();
+
+        const status = await cliResult(t, f, 'status', '--message-id', id);
+        assert.deepEqual([status.state, status.answerDelivery?.outcome, f.state.getDecisionClick(id).nativeReturn.outcome],
+          ['reply_failed', 'delivered', 'submitted']);
+        assert.deepEqual(status.lateNativeEvidence, { resolution: 'not_submitted', evidence });
+        assert.deepEqual(g.dispatches, []);
+        assert.deepEqual(g.notices.map(({ content }) => content), [deliveryDetail(deletionFirst ? 'unknown' : 'delivered')]);
+      });
+    }
+  });
+}
 
 const declinedClaimedAnswers = [
   ['dispatch_failed', (_t, f, id) => f.state.markDispatchFailed(id, 'refused').state],

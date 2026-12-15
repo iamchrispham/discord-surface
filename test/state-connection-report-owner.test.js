@@ -22,7 +22,7 @@ const OTHER_META_ACCESSES = {
   'state/store-compaction.js': 1,
   'state/thread-enrollment/held-messages.ts': 6,
   'state/thread-enrollment/refusals.ts': 13,
-  'state/thread-enrollment/refused-messages.js': 3,
+  'state/thread-enrollment/refused-messages.js': 5,
   'state/town-hall-journal/held-children.ts': 10,
   'state/town-hall-journal/machine-tag.ts': 3,
   'state/transport-receipts.js': 5

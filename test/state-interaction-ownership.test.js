@@ -170,6 +170,7 @@ test('facade and owners preserve responsibilities and identities', { timeout: 80
       if (request === wrapperRequest) {
         const missing = new Error(`Cannot find module '${wrapperRequest}'`);
         missing.code = 'MODULE_NOT_FOUND';
+        missing.requireStack = [facadePath];
         throw missing;
       }
       return originalLoad.apply(this, arguments);

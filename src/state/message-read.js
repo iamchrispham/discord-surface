@@ -1,4 +1,6 @@
-const { AGENT_PRESENTATIONS } = require('../../dist/agent-presentation');
+const { loadRuntimeBuild } = require('../runtime-build');
+
+const { AGENT_PRESENTATIONS } = loadRuntimeBuild(require, __filename, '../../dist/agent-presentation');
 const { AGENT_ROUTING_VERSION } = require('./agent-routing');
 const { TOWN_HALL_CHILD_CONTRACT } = require('../town-hall-child');
 

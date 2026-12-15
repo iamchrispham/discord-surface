@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const { dirname } = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const test = require('node:test');
+const { isReturningRefusal } = require('../dist/state/thread-enrollment/refusals');
 const { main } = require('../src/cli');
 const { fixture } = require('./helpers/intake-recovery-fixture');
 
@@ -124,6 +125,50 @@ test('a timed out return dispatches kept, history and pending live messages in o
   ]);
   await advance(t, f, 24 * 60 * MINUTE);
   assert.deepEqual(f.dispatched.map(message => message.id), ['101', '102', '103', '104']);
+});
+
+test('a pending thread at its kept-message limit retains live intake after a return deadline', { timeout: 120_000 }, async t => {
+  const { f } = await begin(t);
+  post(f, '101');
+  const entered = Promise.withResolvers();
+  const hold = t.mock.method(f.gateway.consumer, 'intakeMessage', async (_message, _ready, _coverage, _binding, _townHall, signal) => {
+    entered.resolve();
+    await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+    signal.throwIfAborted();
+  });
+  t.mock.timers.tick(record(f).nextTryAt - Date.now());
+  await Promise.race([entered.promise, settle(f).then(() => assert.fail('Return did not reach history intake'))]);
+  await advance(t, f, DEADLINE);
+  hold.mock.restore();
+  const retry = record(f);
+  assert.equal(retry.returnDeadlineAttempts, 1);
+  assert.ok(retry.nextTryAt > Date.now());
+  assert.equal(f.boundary(THREAD).state, 'pending');
+  assert.equal(isReturningRefusal(f.state, THREAD), false);
+
+  const keptCount = () => f.state.db.prepare('SELECT COUNT(*) AS count FROM meta WHERE key GLOB ?')
+    .get(`thread-refusal-message:${THREAD}:*`).count;
+  assert.equal(keptCount(), 0);
+  post(f, '103', { live: true, history: false });
+  await settle(f);
+  assert.equal(keptCount(), 1, 'the pending refusal retains the first live message');
+
+  for (let id = 102; id <= 1101; id++) {
+    if (id !== 103) post(f, String(id), { live: true, history: false });
+  }
+  await settle(f);
+  assert.equal(keptCount(), 1000);
+  post(f, '1102', { live: true, history: false });
+  await settle(f);
+  assert.equal(keptCount(), 1001, 'the pending thread keeps live messages past the idle limit');
+  assert.deepEqual(f.dispatched, []);
+
+  await advance(t, f, retry.nextTryAt - Date.now());
+  assert.equal(f.boundary(THREAD).state, 'ready');
+  assert.deepEqual(f.dispatched.map(message => message.id), Array.from({ length: 1002 }, (_, i) => String(101 + i)));
+  assert.equal(f.cursor(THREAD), '1102');
+  assert.equal(keptCount(), 0);
+  assert.equal(record(f), null);
 });
 
 test('live messages stay held during the first return and are delivered once in order', options, async t => {
