@@ -175,9 +175,9 @@ and doubling intervals up to an hour. Each deadline is logged with the next sche
 After the tenth such deadline, automatic returns stop and the thread stays pending with its
 messages held. Both `status` and `status --all` list it under `readiness.refusedThreads`
 with the deadline count and the recovery command. When retries end, the entry shows
-`returnRetriesExhausted: true` with no next try. Run `recover --intake-channel-id <thread-id>`
-with the Gateway's state directory, or let the next Gateway start recover it. Successful
-recovery removes the refusal entry and its count.
+`returnRetriesExhausted: true` with no next try. A Gateway start, a reconnect, or
+`recover --intake-channel-id <thread-id>` with the Gateway's state directory picks up the
+thread. Successful recovery removes the refusal entry and its count.
 
 | Threads continuously refused at lookup | Requests and refusals in 10 minutes | Requests and refusals in 24 hours |
 | ---: | ---: | ---: |
