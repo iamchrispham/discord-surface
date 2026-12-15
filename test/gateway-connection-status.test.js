@@ -131,7 +131,7 @@ test('both status modes show the dropped connection after its first save retry',
   assert.equal(retried.timer, true);
 });
 
-test('an older retry and hourly refresh preserve another Gateway report', TIME_LIMIT, async t => {
+async function assertForeignReportSurvives(t, readyOffset) {
   const first = await startFixture(t, 0);
   const second = await startFixture(t, 0, first.db);
   const at = Date.parse('2026-12-14T20:00:00.000Z');
@@ -142,7 +142,7 @@ test('an older retry and hourly refresh preserve another Gateway report', TIME_L
 
   const dropped = await first.send({ events: ['shardDisconnect'], savesBlocked: true, at: at + 100 });
   assert.equal(dropped.retry, true);
-  const secondReady = await second.send({ action: 'ready', at: at + 200 });
+  const secondReady = await second.send({ action: 'ready', at: at + readyOffset });
   const secondReport = { state: 'connected', since: secondReady.time, stale: false };
   const expectedInFirst = { ...secondReport, stale: true };
   const retried = await first.send({ action: 'advance-retry', ms: 1_000, savesBlocked: false });
@@ -155,14 +155,20 @@ test('an older retry and hourly refresh preserve another Gateway report', TIME_L
   await assertStatus(second.dir, 'running', secondReport, first.db);
   await first.send({ action: 'stop' });
   await assertStatus(second.dir, 'running', secondReport, first.db);
-});
+}
 
-for (const previous of ['older', 'missing']) {
-  test(`a retry saves when the other Gateway report is ${previous}`, TIME_LIMIT, async t => {
+for (const [clock, readyOffset] of [['backward', 50], ['forward', 200], ['equal', 100]]) {
+  test(`an older retry and hourly refresh preserve another Gateway report with the clock ${clock}`, TIME_LIMIT,
+    t => assertForeignReportSurvives(t, readyOffset));
+}
+
+for (const previous of ['its own', 'missing']) {
+  test(`a retry saves when the stored report is ${previous}`, TIME_LIMIT, async t => {
     const first = await startFixture(t, 0);
     const second = await startFixture(t, 0, first.db);
     const at = Date.parse('2026-12-14T20:00:00.000Z');
     await second.send({ action: 'ready', at });
+    if (previous === 'its own') await first.send({ action: 'ready', at });
     const dropped = await first.send({ events: ['shardDisconnect'], savesBlocked: true, at: at + 100 });
     assert.equal(dropped.retry, true);
     if (previous === 'missing') await second.send({ action: 'stop' });

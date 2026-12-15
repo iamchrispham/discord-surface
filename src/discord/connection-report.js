@@ -37,7 +37,7 @@ function createConnectionReport(store, writer, logger) {
     if (retry) return;
     retry = scheduleTimeout('Discord Gateway connection report retry', () => {
       retry = undefined;
-      save({ preserveNewer: true });
+      save({ expectedValue: lastSaved });
     }, retryDelay, logger);
     retry.unref();
     retryDelay = Math.min(retryDelay * 2, MAX_RETRY_MS);
@@ -65,7 +65,7 @@ function createConnectionReport(store, writer, logger) {
     repeat = scheduleTimeout('Discord Gateway disconnected report', () => {
       const hours = Math.floor((performance.now() - disconnectedAt) / HOUR_MS);
       logger(`${new Date().toISOString()} Discord Gateway still disconnected for ${hours}h (since ${report.since})`);
-      save({ preserveNewer: true });
+      save({ expectedValue: lastSaved });
       scheduleRepeat(disconnectedAt);
     }, HOUR_MS, logger);
     repeat.unref();

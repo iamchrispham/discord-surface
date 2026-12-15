@@ -530,9 +530,10 @@ and `<time> Discord Gateway ready` when it connects or resumes. During an outage
 `<time> Discord Gateway still disconnected for <hours>h (since <time>)` at most once an
 hour. This works without bindings. If saving fails, the Gateway logs the first save failure for
 that state and retries after one second. After each retry fails, it doubles the wait up to one
-minute. A successful save ends the retry. The retry also ends if another Gateway has saved an
-observation at least as recent. An hourly refresh preserves that report as well. A newer local
-state replaces the pending observation and starts at one second if its save fails.
+minute. A retry or hourly refresh saves only if the stored value still matches the last report
+this Gateway saved, or if the row is absent. A retry ends when it saves or finds that the row
+has changed. A connection transition replaces the pending observation and saves immediately.
+If that save fails, its first retry waits one second.
 
 If another process holds a write lock that prevents the store from opening, both status modes
 report `state database is not usable: database is locked`. Once the store can be read, both

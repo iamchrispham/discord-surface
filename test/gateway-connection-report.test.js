@@ -178,6 +178,28 @@ test('a stop removes only the report it last saved, and mismatched identities ar
   assert.deepEqual(gatewayStatusWithConnectionReport(db, RUNTIME), RUNTIME);
 });
 
+test('a retry and hourly refresh require the exact saved value even for the same identity', t => {
+  const { db, report, advance } = fixture(t);
+  report.ready();
+  const saves = controlSaves(t, db);
+  saves.setLocked(true);
+  report.disconnect();
+
+  const previous = db.prepare('SELECT value FROM meta WHERE key=?').get(KEY).value;
+  const changed = ` ${previous}`;
+  db.prepare('UPDATE meta SET value=? WHERE key=?').run(changed, KEY);
+  saves.setLocked(false);
+
+  advance(1_000);
+  advance(HOUR - 1_000);
+  assert.deepEqual(saves.attempts, [0]);
+  assert.equal(db.prepare('SELECT value FROM meta WHERE key=?').get(KEY).value, changed);
+
+  report.ready();
+  assert.deepEqual(gatewayStatusWithConnectionReport(db, RUNTIME).lastConnectionReport,
+    { state: 'connected', since: new Date(START + HOUR).toISOString(), stale: false });
+});
+
 test('missing and malformed reports retain the old process status', t => {
   const { db } = fixture(t);
   assert.deepEqual(gatewayStatusWithConnectionReport(db, RUNTIME), RUNTIME);

@@ -18,13 +18,11 @@ function isSameWriter(left, right) {
   return left.pid === right.pid && left.startedAt === right.startedAt;
 }
 
-function saveConnectionReport(report, writer, { preserveNewer = false } = {}) {
-  if (!preserveNewer) return writeConnectionReport(this.db, report, writer);
+function saveConnectionReport(report, writer, condition) {
+  if (condition === undefined) return writeConnectionReport(this.db, report, writer);
   return this.transaction(() => {
-    const current = readConnectionReport(this.db);
-    if (current && !isSameWriter(current.writer, writer) && Date.parse(current.since) >= Date.parse(report.since)) {
-      return undefined;
-    }
+    const current = readConnectionReportRow(this.db);
+    if (current && current.value !== condition.expectedValue) return undefined;
     return writeConnectionReport(this.db, report, writer);
   });
 }
@@ -33,8 +31,12 @@ function removeConnectionReport(value) {
   this.db.prepare('DELETE FROM meta WHERE key=? AND value=?').run(REPORT_KEY, value);
 }
 
+function readConnectionReportRow(db) {
+  return db.prepare('SELECT value FROM meta WHERE key=?').get(REPORT_KEY);
+}
+
 function readConnectionReport(db) {
-  const row = db.prepare('SELECT value FROM meta WHERE key=?').get(REPORT_KEY);
+  const row = readConnectionReportRow(db);
   if (!row) return undefined;
   let report;
   try { report = JSON.parse(row.value); } catch { return undefined; }
