@@ -168,6 +168,7 @@ const compareIds = (a: string, b: string) => BigInt(a) < BigInt(b) ? -1 : BigInt
 interface RefusalAttempt {
   id: string;
   fetchChannel(id: string): Promise<ThreadChannel | null>;
+  refreshPermissions(): void;
   fetchHistory(channel: ThreadChannel, options: { limit: number; after?: string; signal: AbortSignal }): Promise<unknown>;
   prepareHistoryMessage(message: unknown): unknown;
   ownsRefusal(): boolean;
@@ -261,6 +262,7 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
     confirmedMismatch = false
   ) => {
     if (!current()) return null;
+    if (state === THREAD_STATES.READY) refusalAttempt?.refreshPermissions();
     const next = gateway.state.markThreadBoundary(
       enrollment.threadId,
       state,

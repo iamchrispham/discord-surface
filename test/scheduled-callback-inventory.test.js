@@ -141,6 +141,7 @@ const UNGUARDED_LISTENERS = {
   'src/discord/http-transport.js': [['abort:abort', 'abort:abort'], 'only abort the request'],
   'src/discord/intake-serialization.js': [['abort:onAbort'], 'only rejects'],
   'src/discord/owner-admission.js': [['abort:onAbort'], 'only aborts the native work'],
+  'src/discord/refused-thread-permission-cache.js': [['Events.Raw:onPacket', 'abort:inline'], 'only records cache invalidation or removes the observer'],
   'src/discord/refused-thread-recovery.js': [['abort:stop'], 'only aborts the scoped history request'],
   'src/discord/reply-context-fetch.js': [['abort:inline', 'abort:relayAbort'], 'only abort or resolve degraded'],
   'src/liaison-process.js': [['abort:abortHandler', 'data:onOutput', 'error:inline', 'exit:inline'], 'child process plumbing only settles or copies a bounded stdout prefix'],
