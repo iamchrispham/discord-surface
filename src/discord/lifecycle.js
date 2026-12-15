@@ -59,50 +59,47 @@ function createGatewayLifecycleHandlers({
     if (hasEndpointUnavailableBinding) this.ready = true;
   }
 
-  return {
-    hasStartupDisconnect(gateway) {
-      return startingGateways.get(gateway)?.disconnectDetail != null;
-    },
-    noteStartupDisconnect(gateway, detail, terminalClose) {
-      const startup = startingGateways.get(gateway);
-      if (!startup || startup.error) return;
-      startup.disconnectDetail = detail;
-      if (!terminalClose) return;
-      const { GatewayCloseCodes } = require('discord.js');
-      const closeCode = terminalClose.code;
-      const name = typeof closeCode === 'number' ? GatewayCloseCodes[closeCode] : undefined;
-      const reason = name?.replace(/([A-Z])([A-Z][a-z])/g, '$1 $2').replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase() ||
-        'unrecoverable Gateway close';
-      const code = closeCode === undefined ? '' : `${closeCode}: `;
-      startup.error = recoveryError(STARTUP_DISCONNECT, `Discord refused Gateway startup (${code}${reason})`);
-      startup.error.closeCode = closeCode;
-      startup.reject(startup.error);
-    },
-    async start(secretFile) {
-    if (this.stopping) throw new Error('Discord gateway is stopping');
-    if (stoppedGateways.has(this)) {
-      throw new Error('A stopped Discord Gateway cannot be started again. Create a new Gateway.');
-    }
-    if (this.startPromise) return this.startPromise;
+  function startGateway(secretFile) {
     const epoch = ++this.lifecycleEpoch;
     const close = Promise.withResolvers();
+    const result = Promise.withResolvers();
     const startup = { disconnectDetail: null, error: null, reject: close.reject };
     startingGateways.set(this, startup);
+    this.startPromise = result.promise;
     const ensureStarting = step => {
       if (startup.error) throw startup.error;
       if (!this.isCurrentLifecycle(epoch)) {
         throw recoveryError(CODEX_VALIDATION_KINDS.STOPPED, `Discord startup was stopped during ${step}`);
       }
     };
-    this.ready = false;
-    this.starting = true;
-    this.started = false;
-    this.readyConnection = null;
-    this.setTransportReady(false);
-    this.notSubmittedFollowUp.resetUnreadableNoticeLog();
-    const loginConnection = this.connectionEpoch;
-    this.createInteractionRecoveryBarrier();
-    const work = Promise.resolve().then(async () => {
+    const finishStart = () => {
+      this.starting = false;
+      this.startPromise = null;
+      startingGateways.delete(this);
+    };
+    const rejectStart = error => {
+      this.started = false;
+      try {
+        this.readyConnection = null;
+        this.ready = false;
+        this.setTransportReady(false);
+        this.resolveInteractionRecovery(false);
+        this.discordToken = null;
+      } catch (cleanupError) {
+        error = cleanupError;
+      }
+      finishStart();
+      result.reject(startup.error ?? error);
+    };
+    const work = (async () => {
+      this.ready = false;
+      this.starting = true;
+      this.started = false;
+      this.readyConnection = null;
+      this.setTransportReady(false);
+      this.notSubmittedFollowUp.resetUnreadableNoticeLog();
+      const loginConnection = this.connectionEpoch;
+      this.createInteractionRecoveryBarrier();
       ensureStarting('login');
       this.consumer.clearMissingTranscripts();
       this.state.pruneExpiredTransportReceiptWaits();
@@ -159,11 +156,10 @@ function createGatewayLifecycleHandlers({
         },
         logger: this.logger
       });
-    });
-    const startPromise = Promise.race([work, close.promise]).then(() => {
+    })();
+    const setup = work.then(() => {
       ensureStarting('setup');
-      const disconnected = startup.disconnectDetail !== null;
-      if (disconnected) {
+      if (startup.disconnectDetail !== null) {
         // A failed disconnect mark or a later startup write can leave a binding ready on the retired connection.
         for (const binding of this.state.listBindings()) {
           if (!binding.active || binding.readiness !== READINESS.READY) continue;
@@ -171,28 +167,54 @@ function createGatewayLifecycleHandlers({
         }
         this.logger('Discord Gateway is up and waiting for the connection to be ready');
       }
-      ensureStarting('setup');
-      startingGateways.delete(this);
-      this.starting = false;
-      if (disconnected && this.readyConnection === this.connectionEpoch) this.beginReconnectRecovery('startup reconnect');
     });
-    this.startPromise = startPromise;
-    try { return await startPromise; }
-    catch (error) {
-      this.started = false;
-      throw error;
-    }
-    finally {
-      startingGateways.delete(this);
-      if (this.startPromise === startPromise) this.startPromise = null;
-      this.starting = false;
-      if (!this.started) this.readyConnection = null;
-      if (!this.started) this.ready = false;
-      if (!this.started) this.setTransportReady(false);
-      if (!this.started) this.resolveInteractionRecovery(false);
-      if (!this.started) this.discordToken = null;
-    }
-  },
+    Promise.race([setup, close.promise]).then(() => {
+      try {
+        ensureStarting('setup');
+        if (startup.disconnectDetail !== null && this.readyConnection === this.connectionEpoch) {
+          this.beginReconnectRecovery('startup reconnect');
+        }
+        ensureStarting('setup');
+      } catch (error) {
+        rejectStart(error);
+        return;
+      }
+      finishStart();
+      result.resolve();
+    }, rejectStart);
+    return result.promise;
+  }
+
+  return {
+    hasStartupDisconnect(gateway) {
+      return startingGateways.get(gateway)?.disconnectDetail != null;
+    },
+    noteStartupDisconnect(gateway, detail, terminalClose) {
+      const startup = startingGateways.get(gateway);
+      if (!startup || startup.error) return;
+      startup.disconnectDetail = detail;
+      if (!terminalClose) return;
+      const { GatewayCloseCodes } = require('discord.js');
+      const closeCode = terminalClose.code;
+      const name = typeof closeCode === 'number' ? GatewayCloseCodes[closeCode] : undefined;
+      const reason = name?.replace(/([A-Z])([A-Z][a-z])/g, '$1 $2').replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase() ||
+        'unrecoverable Gateway close';
+      const code = closeCode === undefined ? '' : `${closeCode}: `;
+      startup.error = recoveryError(STARTUP_DISCONNECT, `Discord refused Gateway startup (${code}${reason})`);
+      startup.error.closeCode = closeCode;
+      startup.reject(startup.error);
+    },
+    start(secretFile) {
+      try {
+        if (this.stopping) throw new Error('Discord gateway is stopping');
+        if (stoppedGateways.has(this)) {
+          throw new Error('A stopped Discord Gateway cannot be started again. Create a new Gateway.');
+        }
+        return this.startPromise ?? startGateway.call(this, secretFile);
+      } catch (error) {
+        return Promise.reject(error);
+      }
+    },
     async stop() {
     if (this.stopPromise) return this.stopPromise;
     stoppedGateways.add(this);

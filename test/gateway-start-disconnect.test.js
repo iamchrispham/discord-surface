@@ -334,7 +334,10 @@ test('concurrent starts join, and a disconnected Gateway can stop without a read
   const login = f.client.login;
   f.client.login = async () => { await login(); drop(f.client); };
   const gateway = f.open();
-  await Promise.all([gateway.start(f.secretFile), gateway.start(f.secretFile)]);
+  const starting = gateway.start(f.secretFile);
+  const joining = gateway.start(f.secretFile);
+  assert.equal(joining, starting);
+  await Promise.all([starting, joining]);
   assert.equal(f.state.getBinding(channelId).readiness, READINESS.RECOVERING);
   assert.equal(f.logins(), 1);
   assert.equal(gateway.started, true);
@@ -399,7 +402,9 @@ for (const close of ['a running reconnectable close', 'a running terminal close'
 test('no-close startup preserves the main request sequence, store and logs', timeLimit, async t => {
   const f = setup(t);
   const gateway = f.open();
-  await gateway.start(f.secretFile);
+  const starting = gateway.start(f.secretFile);
+  assert.deepEqual(f.calls, ['login']);
+  await starting;
   assert.deepEqual(f.calls, ['login', 'fetch-command', 'create-command', 'thread-scan', 'fetch-channel', 'intake']);
   assert.deepEqual(f.writes, [{ kind: 'command', payload: 'cs', connected: false }]);
   assert.deepEqual(f.logs, []);
@@ -488,6 +493,46 @@ test('a terminal close immediately after disconnected startup uses running behav
   assert.equal(f.state.getBindingReadinessReceipt(channelId).detail, 'Discord shard disconnected (7)');
   assert.equal((await gateway.handleInteraction(slash('5005'))).reason, 'binding-not-ready');
 });
+
+for (const boundary of ['final log', 'continuation after the final log', 'final reconnect handoff']) {
+  test(`terminal close queued from the ${boundary} rejects startup with its code`, timeLimit, async t => {
+    const f = setup(t);
+    const gateway = injectAt('login', f, () => drop(f.client));
+    const logger = gateway.logger;
+    let closeDelivered = false;
+    const close = () => {
+      closeDelivered = true;
+      refuse(f.client);
+    };
+    gateway.logger = line => {
+      logger(line);
+      if (line !== 'Discord Gateway is up and waiting for the connection to be ready') return;
+      if (boundary === 'final log') queueMicrotask(close);
+      if (boundary === 'continuation after the final log') queueMicrotask(() => queueMicrotask(close));
+      if (boundary === 'final reconnect handoff') ready(f.client);
+    };
+    if (boundary === 'final reconnect handoff') {
+      const reconnect = gateway.beginReconnectRecovery.bind(gateway);
+      t.mock.method(gateway, 'beginReconnectRecovery', reason => {
+        const recovery = reconnect(reason);
+        close();
+        return recovery;
+      });
+    }
+
+    await assert.rejects(gateway.start(f.secretFile), {
+      recoveryKind: 'startup-disconnect',
+      closeCode: 4014,
+      message: 'Discord refused Gateway startup (4014: disallowed intents)'
+    });
+    assert.equal(closeDelivered, true);
+    assert.equal(gateway.started, false);
+    assert.equal(gateway.starting, false);
+    assert.equal(gateway.transportReady, false);
+    assert.equal(gateway.startPromise, null);
+    assert.deepEqual(f.passes, []);
+  });
+}
 
 test('owed writes and slash custody match a running Gateway across a reconnectable close', timeLimit, async t => {
   async function scenario(duringStartup) {

@@ -539,9 +539,10 @@ the Gateway attempts the initial response within the existing 2.5-second callbac
 and defers dispatch until recovery when necessary. A slash command received while its
 binding is recovering gets a private rejection and creates no queued request.
 
-If Discord reports that it will not reconnect during any startup step, `run` reports the
-close code and reason on stderr and exits nonzero. For example, code `4014` means disallowed
-intents. A login error still reports the reason returned by login.
+If Discord reports that it will not reconnect before startup finishes, including during its
+final setup, `run` reports the close code and reason on stderr and exits nonzero.
+For example, code `4014` means disallowed intents. A login error still reports the reason
+returned by login.
 A call to `start()` while startup is pending joins that attempt. Calling `start()` again on a
 running Gateway after a close logs in again and runs startup recovery, including when its first
 start returned while disconnected. A stopped Gateway object refuses to start again.

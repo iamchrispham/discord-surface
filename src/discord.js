@@ -1122,7 +1122,7 @@ class DiscordGateway {
     return task;
   }
 
-  async start(secretFile) {
+  start(secretFile) {
     return gatewayLifecycleHandlers.start.apply(this, arguments);
   }
 
