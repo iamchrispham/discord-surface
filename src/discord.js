@@ -1312,15 +1312,22 @@ class DiscordGateway {
       this.schedulePendingHandoffRecoveryPoll();
       guardListener('refused thread discovery', () => this.refusedThreadRecovery.discover(), this.logger)();
       guardListener('town hall hold discovery', () => this.townHallHoldRecovery.discover(), this.logger)();
-      const pendingHandoffChannels = new Set(this.state.listPendingOrdinaryHandoffChannels?.() || []);
-      for (const binding of this.state.listBindings?.() || []) {
-        this.wakeThreadDiscovery(binding);
-        if (binding.active && binding.readiness === READINESS.PENDING && this.state.isOrdinaryBinding?.(binding)) {
-          pendingHandoffChannels.add(binding.channelId);
-        }
+      const pendingChannels = guardListener('pending handoff channel read',
+        () => this.state.listPendingOrdinaryHandoffChannels?.(), this.logger)();
+      const pendingHandoffChannels = new Set(Array.isArray(pendingChannels) ? pendingChannels : []);
+      const bindings = guardListener('pending handoff binding list', () => this.state.listBindings?.(), this.logger)();
+      for (const binding of Array.isArray(bindings) ? bindings : []) {
+        guardListener(`thread discovery wake ${binding.channelId}`, () => this.wakeThreadDiscovery(binding), this.logger)();
+        guardListener(`pending handoff binding check ${binding.channelId}`, () => {
+          if (!binding.active || binding.readiness !== READINESS.PENDING) return;
+          const ordinary = this.state.isOrdinaryBinding?.(binding);
+          if (ordinary === true) pendingHandoffChannels.add(binding.channelId);
+          return ordinary;
+        }, this.logger)();
       }
       for (const channelId of pendingHandoffChannels) {
-        this.scheduleDeferredHandoffRecovery(channelId, { pendingGeneration: true });
+        guardListener(`deferred handoff recovery scheduling ${channelId}`,
+          () => this.scheduleDeferredHandoffRecovery(channelId, { pendingGeneration: true }), this.logger)();
       }
     }, PENDING_HANDOFF_RECOVERY_POLL_MS, this.logger);
     timer.unref?.();
