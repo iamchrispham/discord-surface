@@ -118,7 +118,8 @@ for (const count of [1, 60]) {
   });
 }
 
-test('one observer can leave a shared scan, and same-root rebound replaces it immediately', { timeout: 2000 }, async t => {
+test('one observer can leave a shared scan, and same-root rebound replaces it after settlement', { timeout: 2000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000 });
   const calls = [];
   const search = new TranscriptSearch({ find: (id, root, signal) => new Promise(resolve => calls.push({ id, root, signal, resolve })) });
   t.after(() => search.close());
@@ -136,28 +137,109 @@ test('one observer can leave a shared scan, and same-root rebound replaces it im
   await flush();
   assert.equal(calls[0].signal.aborted, true);
   assert.deepEqual(calls.map(({ id, root }) => [id, root]), [
-    [ID, '/test/sessions'], [ID, '/test/sessions']
+    [ID, '/test/sessions'], [ID, '/test/relocated']
   ]);
+  assert.equal(await cursorProbe, undefined);
   calls[0].resolve('/test/sessions/stale.jsonl');
   await flush();
   assert.equal(rebound.file, null);
-  assert.deepEqual(calls.map(({ id, root }) => [id, root]), [
-    [ID, '/test/sessions'], [ID, '/test/sessions'], [OTHER_ID, '/test/sessions']
-  ]);
-  calls[1].resolve('/test/sessions/current.jsonl');
-  assert.equal(await cursorProbe, '/test/sessions/current.jsonl');
+  assert.equal(calls.length, 2);
+  t.mock.timers.tick(250);
   await flush();
-  assert.equal(calls.length, 4);
-  assert.equal(calls[3].root, '/test/relocated');
+  assert.deepEqual(calls.map(({ id, root }) => [id, root]), [
+    [ID, '/test/sessions'], [ID, '/test/relocated'], [ID, '/test/sessions']
+  ]);
+  calls[2].resolve('/test/sessions/current.jsonl');
+  await flush();
   assert.equal(rebound.file, '/test/sessions/current.jsonl');
+  assert.equal(other.file, null);
+  t.mock.timers.tick(500);
+  await flush();
+  assert.equal(calls[3].id, OTHER_ID);
   for (const watch of watches.slice(1)) watch.release();
   rebound.release();
   other.release();
   relocated.release();
-  for (const call of calls.slice(2)) {
+  for (const call of [calls[1], calls[3]]) {
     assert.equal(call.signal.aborted, true);
     call.resolve(null);
   }
+});
+
+test('five observer replacements leave one pending open and a healthy folder remains immediately searchable', { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000 });
+  const stuckRoot = fixture(t);
+  const healthyRoot = fixture(t);
+  const healthyFile = writeSession(healthyRoot, OTHER_ID);
+  const search = new TranscriptSearch();
+  t.after(() => search.close());
+  const open = fs.promises.opendir;
+  const stuck = new Promise(() => {});
+  let stuckOpens = 0;
+  t.mock.method(fs.promises, 'opendir', dir => {
+    if (dir !== stuckRoot) return open(dir);
+    stuckOpens++;
+    return stuck;
+  });
+
+  for (let cycle = 0; cycle <= 5; cycle++) {
+    const waiting = search.follow(ID, stuckRoot);
+    await flush();
+    assert.equal(stuckOpens, 1, `replacement ${cycle} must share the folder's existing place`);
+    if (cycle > 0) {
+      const [entry] = search.entries.values();
+      assert.equal(entry.timer !== undefined, true);
+      assert.equal(entry.searching, undefined);
+    }
+    const ready = search.follow(OTHER_ID, healthyRoot);
+    await ready.firstSearch;
+    assert.equal(ready.file, healthyFile);
+    assert.equal(Date.now(), 1_000);
+    ready.release();
+    waiting.release();
+    await waiting.firstSearch;
+    assert.equal(search.capacity.pending.size, 1);
+    assert.equal(search.entries.size, 0);
+  }
+});
+
+test('two live opens hold the cap and a third folder starts at its scheduled retry', { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000 });
+  const [first, second, third] = Array.from({ length: 3 }, () => fixture(t));
+  const thirdId = '33333333-3333-3333-3333-333333333333';
+  const file = writeSession(third, thirdId);
+  const search = new TranscriptSearch();
+  t.after(() => search.close());
+  const firstOpen = Promise.withResolvers();
+  const open = fs.promises.opendir;
+  const calls = [];
+  t.mock.method(fs.promises, 'opendir', dir => {
+    calls.push(dir);
+    if (dir === first) return firstOpen.promise;
+    if (dir === second) return new Promise(() => {});
+    return open(dir);
+  });
+  const releasedPlace = search.follow(ID, first);
+  search.follow(OTHER_ID, second);
+  const waiting = search.follow(thirdId, third);
+  const found = new Promise(resolve => waiting.onFileFound(resolve));
+  await flush();
+  assert.deepEqual(calls, [first, second]);
+  assert.equal(search.capacity.pending.size, 2);
+  assert.equal(search.capacity.waiters?.size ?? 0, 0);
+  assert.equal([...search.entries.values()].filter(entry => entry.timer).length, 1);
+  assert.equal([...search.entries.values()].filter(entry => entry.searching).length, 2);
+  assert.equal(await search.probe(thirdId, third), undefined);
+  firstOpen.resolve(await open(first));
+  await releasedPlace.firstSearch;
+  t.mock.timers.tick(249);
+  await flush();
+  assert.deepEqual(calls, [first, second]);
+  t.mock.timers.tick(1);
+  await found;
+  assert.equal(waiting.file, file);
+  assert.equal(calls[2], third);
+  assert.equal(Date.now(), 1_250);
 });
 
 test('retired filesystem requests leave at most two opens pending across three folders', { timeout: 5000 }, async t => {
@@ -226,7 +308,8 @@ test('retired filesystem requests leave at most two opens pending across three f
   for (const watch of waiting) watch.release();
 });
 
-test('a hung directory open leaves no live scan and a successor finds the restored file immediately', { timeout: 3000 }, async t => {
+test('a hung directory open leaves no live scan, and its successor waits for the late close', { timeout: 3000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000 });
   const root = fixture(t);
   const search = new TranscriptSearch();
   t.after(() => search.close());
@@ -257,8 +340,9 @@ test('a hung directory open leaves no live scan and a successor finds the restor
   const file = writeSession(root, ID);
   fs.promises.opendir.mock.restore();
   const restored = search.follow(ID, root);
-  await restored.firstSearch;
-  assert.equal(restored.file, file);
+  const found = new Promise(resolve => restored.onFileFound(resolve));
+  assert.equal(restored.firstSearch, undefined);
+  assert.equal(restored.file, null);
   let lateCloses = 0;
   pendingOpens.at(-1)({
     read: async () => assert.fail('retired search read a late directory handle'),
@@ -266,6 +350,8 @@ test('a hung directory open leaves no live scan and a successor finds the restor
   });
   await flush();
   assert.equal(lateCloses, 1);
+  t.mock.timers.tick(250);
+  await found;
   assert.equal(restored.file, file);
   restored.release();
   assert.equal(search.entries.size, 0);

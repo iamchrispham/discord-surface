@@ -189,6 +189,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     if (dispatchOptions.signal?.aborted) {
       return { status: COURIER_OUTCOMES.NOT_SUBMITTED, error: courierDispatchError(COURIER_OUTCOMES.NOT_SUBMITTED) };
     }
+    if (!observerCursor) return notStoredBeforeAttempt(new Error('Transcript search is busy'));
     const completion = message.watcherNotice
       ? watcherNoticeCompletionCommand(message, state.dbPath, undefined, stateDir)
       : message.agentMessage ? agentCompletionCommand(message, state.dbPath, undefined, stateDir) : null;

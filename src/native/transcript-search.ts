@@ -135,9 +135,10 @@ export class TranscriptSearch {
     return this.attach(nativeId, root, binding).lease;
   }
 
-  async probe(nativeId: string, root: string, signal?: AbortSignal, binding?: TranscriptBinding): Promise<string | null> {
+  async probe(nativeId: string, root: string, signal?: AbortSignal, binding?: TranscriptBinding): Promise<string | null | undefined> {
     if (signal?.aborted || this.closed) return null;
     root = path.resolve(root);
+    if (this.capacity.hasPending(root)) return undefined;
     let hint: DispatchFile | undefined;
     if (binding) {
       hint = this.dispatchFiles.get(binding.channelId);
@@ -148,6 +149,7 @@ export class TranscriptSearch {
       if (hint.file && matchesTranscriptFile(hint.file, nativeId)) return hint.file;
       hint.file = null;
     }
+    if (!this.capacity.available(root)) return undefined;
     const { key, entry, lease } = this.attach(nativeId, root, binding);
     if (entry.file && !matchesTranscriptFile(entry.file, nativeId)) lease.fileDisappeared(entry.file);
     if (!entry.file && !entry.searching && entry.timer) this.startSearch(key, entry, false);
@@ -217,10 +219,7 @@ export class TranscriptSearch {
     const controller = entry.controller;
     entry.controller = undefined;
     entry.searching = undefined;
-    if (controller) {
-      controller.abort();
-      this.capacity.notify();
-    }
+    controller?.abort();
     entry.file = null;
     entry.since = Date.now();
     entry.searches = 0;
@@ -238,23 +237,31 @@ export class TranscriptSearch {
   }
 
   private startSearch(key: string, entry: Entry, updateSchedule: boolean): void {
-    if (this.pendingFactRemovals.has(key)) this.removeFact(key);
     const controller = new AbortController();
-    entry.controller = controller;
     const { nativeId, root } = entry;
-    const find = this.find;
+    const pending = this.capacity.start(root, nativeId, () => {
+      if (controller.signal.aborted) return Promise.resolve(null);
+      entry.searches++;
+      if (entry.heldBack) {
+        entry.heldBack = undefined;
+        this.publishFact(key, entry);
+      }
+      return this.find(nativeId, root, controller.signal);
+    });
+    if (!pending) {
+      if (updateSchedule) this.scheduleRetry(entry);
+      entry.heldBack = true;
+      this.publishFact(key, entry);
+      this.advance(key, entry);
+      return;
+    }
+    if (this.pendingFactRemovals.has(key)) this.removeFact(key);
+    entry.controller = controller;
     let abort: () => void;
-    const result = new Promise<string | null | undefined>(resolve => {
+    const result = new Promise<string | null>(resolve => {
       abort = () => resolve(null);
       controller.signal.addEventListener('abort', abort, { once: true });
-      Promise.resolve().then(() => this.capacity.run(controller.signal, () => {
-        entry.searches++;
-        if (entry.heldBack) {
-          entry.heldBack = undefined;
-          this.publishFact(key, entry);
-        }
-        return find(nativeId, root, controller.signal);
-      })).then(resolve, abort);
+      pending.then(resolve, abort);
     });
     entry.searching = result
       .then(file => {
@@ -262,7 +269,7 @@ export class TranscriptSearch {
         if (entry.controller !== controller) return;
         entry.controller = undefined;
         entry.searching = undefined;
-        entry.file = file ?? null;
+        entry.file = file;
         if (file) {
           if (entry.timer) clearTimeout(entry.timer);
           entry.timer = undefined;
@@ -270,16 +277,14 @@ export class TranscriptSearch {
           for (const wake of entry.onFound) wake();
           return;
         }
-        if (updateSchedule) {
-          entry.nextSearchAt = Date.now() + entry.delay;
-          entry.delay = Math.min(entry.delay * 2, MAX_RETRY_MS);
-        }
-        if (file === undefined) {
-          entry.heldBack = true;
-          this.publishFact(key, entry);
-        }
-        this.advance(key, entry, file !== undefined);
+        if (updateSchedule) this.scheduleRetry(entry);
+        this.advance(key, entry, true);
       });
+  }
+
+  private scheduleRetry(entry: Entry): void {
+    entry.nextSearchAt = Date.now() + entry.delay;
+    entry.delay = Math.min(entry.delay * 2, MAX_RETRY_MS);
   }
 
   private advance(key: string, entry: Entry, updateFact = false): void {

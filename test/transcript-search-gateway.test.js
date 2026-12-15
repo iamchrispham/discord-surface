@@ -442,12 +442,58 @@ function dispatchFixture(t, kind, search) {
     search.close();
   });
   return {
-    state, message, sessionRoot, sends, consumer,
+    state, message, sessionRoot, sessionFile, sends, consumer, codex, route,
     run: () => consumer.processAccepted(message, undefined, { awaitDispatchOutcome: true })
   };
 }
 
 for (const kind of ['direct', 'courier']) {
+  test(`${kind} dispatch leaves a message accepted while its folder is busy and recovery sends it`, { timeout: 5000 }, async t => {
+    const search = new TranscriptSearch();
+    const { state, message, sessionRoot, sessionFile, sends, codex, route, run } = dispatchFixture(t, kind, search);
+    const open = fs.promises.opendir;
+    const firstOpen = Promise.withResolvers();
+    let opens = 0;
+    t.mock.method(fs.promises, 'opendir', dir => dir === sessionRoot && ++opens === 1 ? firstOpen.promise : open(dir));
+    const watch = search.follow(message.nativeId, sessionRoot);
+    await flush();
+    const dispatch = run();
+    await new Promise(resolve => setTimeout(resolve, 1));
+    assert.equal(opens, 1);
+    assert.deepEqual(sends, []);
+    assert.equal((await dispatch).status, 'not_submitted');
+    assert.equal(state.getMessage(message.id).state, 'accepted');
+    assert.equal(state.getMessage(message.id).observerCursor, null);
+    assert.equal(state.getCourierAttempt(message.id), null);
+
+    writeRestoredTranscript(sessionFile);
+    firstOpen.resolve(await open(sessionRoot));
+    await watch.firstSearch;
+    watch.release();
+
+    const client = new EventEmitter();
+    client.user = { id: 'bot' };
+    client.destroy = async () => {};
+    client.channels = { fetch: async id => ({
+      id, guildId: message.guildId, parentId: message.channelId,
+      type: require('discord.js').ChannelType.PublicThread, permissionsFor: () => ({ has: () => true })
+    }) };
+    const gateway = new DiscordGateway({
+      client, state, providers: { codex }, observeOptions: { transcriptSearch: search },
+      courierRoute: kind === 'courier' ? route : null
+    });
+    try {
+      await gateway.reconcilePending(undefined, { allowPaused: true, readyOnly: true, messageIds: [message.id] });
+      for (let turn = 0; turn < 500 && state.getMessage(message.id).state === 'dispatching'; turn++) await flush();
+      assert.equal(state.getMessage(message.id).state, 'submitted');
+      assert.equal(sends.length, 1);
+      assert.equal(sends[0].file, sessionFile);
+      assert.equal(sends[0].offset, fs.statSync(sessionFile).size);
+    } finally {
+      await gateway.stop();
+    }
+  });
+
   test(`${kind} dispatch sends with an empty cursor after one missing search`, { timeout: 3000 }, async t => {
     const { search, calls, finish } = heldSearch();
     const { sends, run } = dispatchFixture(t, kind, search);

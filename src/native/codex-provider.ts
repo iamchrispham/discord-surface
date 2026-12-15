@@ -70,6 +70,9 @@ export class CodexProvider implements NativeProvider {
     if (stopSignal?.aborted) {
       return { status: DISPATCH_STATUSES.NOT_SUBMITTED, error: new Error('Codex dispatch stopped before queue submission'), stopped: true };
     }
+    if (!cursor) {
+      return { status: DISPATCH_STATUSES.NOT_SUBMITTED, error: new Error('Transcript search is busy') };
+    }
     // Codex has not run, so a cursor that could not be stored leaves the message to be sent again.
     try {
       const stored = onCursor?.(cursor);

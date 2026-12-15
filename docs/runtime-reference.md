@@ -559,12 +559,13 @@ waiting for the same Codex session and root. It searches immediately, then waits
 after a miss and doubles the wait after each miss up to 60 seconds. A found file, a changed
 root or a rebound session resets the schedule. At the ceiling, a miss schedules the next
 search 60 seconds later. When a search finds the file, it wakes every waiting observer immediately.
-When the last observer leaves or the session is rebound, any pending search retires at once.
-A retired search may still have a filesystem request pending. Each Gateway has two places
-for transcript searches, and a retired search holds its place until the request returns and
-any open handles close. A folder can be searched immediately when a place is free. When
-retired searches hold both places, observers wait for the next scheduled retry with a free
-place. The Gateway discards results from retired searches.
+Each Gateway allows one pending search operation per folder and two across different folders.
+When the last observer leaves or the session is rebound, its search retires immediately. Any
+pending filesystem work keeps its place until it returns and its handles close. The Gateway
+discards a retired search's result. Two folders that never answer pause searches for all other
+folders until one answers or the Gateway restarts. Observers try again on the same schedule.
+A dispatch that cannot read its cursor because a search place is busy leaves the message
+accepted for the next recovery pass.
 
 After a transcript has been missing for more than a minute, `status` and `status --all`
 show it under `readiness.missingTranscripts`, with the provider, native ID, root, first missing
@@ -576,8 +577,7 @@ Gateway starts on the same store, the Gateway still watching a missing session r
 its record at its next search. Restore the original transcript at this root if available.
 If the session is gone, no recover command settles an already-submitted message.
 
-When both places are held by retired searches, a blocked search appears in both status
-commands with a note that a session folder is not answering. Its search count only increases
+A blocked search appears in both status commands with a note that a session folder is not answering. Its search count only increases
 when a search runs. Check that the session folders are reachable from the Gateway host.
 The Gateway retries automatically and restores the ordinary guidance when the search resumes.
 

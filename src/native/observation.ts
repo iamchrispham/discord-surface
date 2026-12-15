@@ -177,8 +177,9 @@ export function readInitialCursor(nativeId: string, root = sessionRoot()): Obser
 
 export async function readInitialCursorAsync(nativeId: string, root = sessionRoot(), {
   transcriptSearch = defaultTranscriptSearch, signal, binding
-}: { transcriptSearch?: typeof defaultTranscriptSearch; signal?: AbortSignal; binding?: TranscriptBinding } = {}): Promise<ObserverCursor> {
-  return cursorForFile(await transcriptSearch.probe(nativeId, root, signal, binding));
+}: { transcriptSearch?: typeof defaultTranscriptSearch; signal?: AbortSignal; binding?: TranscriptBinding } = {}): Promise<ObserverCursor | null> {
+  const file = await transcriptSearch.probe(nativeId, root, signal, binding);
+  return file === undefined ? null : cursorForFile(file);
 }
 
 function cursorForFile(file: string | null): ObserverCursor {
