@@ -20,3 +20,28 @@ export function escapeHiddenCharacters(value: string): string {
 export function stripHiddenCharacters(value: string): string {
   return value.replace(HIDDEN_CHARACTERS, '');
 }
+
+const LAYOUT_CONTROLS = /[\t-\r]+/gu;
+const PREVIEW_WHITESPACE = /[^\S\uFEFF]+/gu;
+const EDGE_WHITESPACE = /[^\S\uFEFF\u2028\u2029]/u;
+
+export function boundedSingleLineDisplay(value: string, limit: number,
+  { collapseWhitespace = false, ellipsis = '' } = {}): string {
+  const whitespace = collapseWhitespace ? PREVIEW_WHITESPACE : LAYOUT_CONTROLS;
+  const normalized = value.replace(whitespace, ' ');
+  let start = 0;
+  let end = normalized.length;
+  while (start < end && EDGE_WHITESPACE.test(normalized[start])) start += 1;
+  while (end > start && EDGE_WHITESPACE.test(normalized[end - 1])) end -= 1;
+  let display = '';
+  let ellipsisBoundary = 0;
+  for (const character of normalized.slice(start, end)) {
+    const segment = isHiddenCodePoint(character) ? escapeCodePoint(character) : character;
+    if (display.length + segment.length > limit) {
+      return ellipsis ? display.slice(0, ellipsisBoundary).trimEnd() + ellipsis : display;
+    }
+    display += segment;
+    if (display.length <= limit - ellipsis.length) ellipsisBoundary = display.length;
+  }
+  return display;
+}
