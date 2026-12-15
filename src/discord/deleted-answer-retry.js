@@ -11,6 +11,43 @@ function createDeletedAnswerRetry(run, logger, attempts, canSendNotice) {
   let running = false;
   let generation = 0;
 
+  function noticeDue(id, notice) {
+    if (notice.sending) return Infinity;
+    const answer = waiting.get(id);
+    if (notice.independent || attempts.blocked(id) || !answer) return notice.due;
+    // Reserve one backoff interval for the due answer attempt before sending independently.
+    return Math.max(notice.due, answer.due + (answer.delay || HANDOFF_INITIAL_DELAY_MS));
+  }
+
+  async function tryNotice(id, notice, now) {
+    if (notice.sending || notice.due > now || !canSendNotice()) return;
+    notice.sending = true;
+    const delay = waiting.get(id)?.delay || HANDOFF_INITIAL_DELAY_MS;
+    try {
+      const current = notice.read();
+      if (!current) return notices.delete(id);
+      if (!current.ready || current.due > now) {
+        notice.due = current.ready ? current.due : now + delay;
+        return;
+      }
+      const signal = attempts.signalFor(id);
+      // A notice on the recovered connection can outlive the old attempt's abort.
+      const work = notice.send(now, signal?.aborted ? undefined : signal);
+      if (work) await work;
+      if (notices.get(id) !== notice) return;
+      const next = notice.read();
+      if (!next) return notices.delete(id);
+      notice.independent = !work || next.tries === current.tries;
+      notice.due = work && notice.independent ? next.due : Math.max(next.due, Date.now() + delay);
+    } catch (error) {
+      notice.due = Date.now() + delay;
+      try { logger(`Deleted decision answer notice for ${id} could not be retried: ${error}`); } catch {}
+    } finally {
+      notice.sending = false;
+      if (notices.get(id) === notice) schedule();
+    }
+  }
+
   function schedule() {
     let earliest = Infinity;
     if (!running) {
@@ -19,8 +56,8 @@ function createDeletedAnswerRetry(run, logger, attempts, canSendNotice) {
       }
     }
     if (canSendNotice()) {
-      for (const [id, { due }] of notices) {
-        if (attempts.signalFor(id)) earliest = Math.min(earliest, due);
+      for (const [id, notice] of notices) {
+        earliest = Math.min(earliest, noticeDue(id, notice));
       }
     }
     if (timer && earliest === scheduledAt) return;
@@ -36,11 +73,7 @@ function createDeletedAnswerRetry(run, logger, attempts, canSendNotice) {
       if (ready.length) running = true;
       try {
         for (const [id, notice] of notices) {
-          const signal = attempts.signalFor(id);
-          if (!signal || notice.due > now || !canSendNotice()) continue;
-          notices.delete(id);
-          // A notice on the recovered connection can outlive the old attempt's abort.
-          notice.send(now, signal.aborted ? undefined : signal);
+          if (noticeDue(id, notice) <= now) void tryNotice(id, notice, now);
         }
         if (ready.length) {
           schedule();
@@ -88,12 +121,14 @@ function createDeletedAnswerRetry(run, logger, attempts, canSendNotice) {
       waiting.set(id, { due: Date.now() + delay, delay });
       schedule();
     },
-    noticeAt(id, due, send) {
-      notices.set(id, { due, send });
+    noticeAt(id, due, actions, failedAt) {
+      let notice = notices.get(id);
+      if (!notice) {
+        notice = { due, ...actions, sending: false, independent: false };
+        notices.set(id, notice);
+      }
+      if (failedAt !== undefined) void tryNotice(id, notice, failedAt);
       schedule();
-    },
-    forgetNotice(id) {
-      if (notices.delete(id)) schedule();
     },
     forget(id) {
       waiting.delete(id);

@@ -269,22 +269,268 @@ test('a retry held after restart keeps the saved first failure time', { timeout:
   await heldRetryNotice(t, true);
 });
 
-for (const { label, reconnectAt, postedAt } of [
-  { label: 'transport stays up', reconnectAt: null, postedAt: 60_000 },
-  { label: 'transport returns one second before the minute', reconnectAt: 59_000, postedAt: 60_000 },
-  { label: 'the minute passes offline', reconnectAt: 61_000, postedAt: 61_000 }
-]) {
-  test(`a held retry posts one first notice when ${label}`, { timeout: 5000 }, async t => {
-    const f = setup(t);
-    const { events, start } = simulation(t, f);
-    admit(f);
-    const gateway = start();
-    await pass(gateway);
-    const lookup = Promise.withResolvers();
+const heldWakeCases = [
+  { name: 'A1/A3 timer starts a held retry while transport stays up', at: 60_000 },
+  { name: 'A5/A7 scoped retry aborts and transport returns before the minute', at: 60_000, reconnectAt: 59_000, scoped: true },
+  { name: 'A3/A7 timer-scoped retry survives an offline minute', at: 61_000, reconnectAt: 61_000 },
+  { name: 'A5/A7 aborted scoped retry spans the offline minute', at: 61_000, reconnectAt: 61_000, scoped: true }
+].map(({ name, at, reconnectAt, scoped = false }) => ({
+  name, at,
+  async exercise({ t, events, gateway, hold, move, recoverOnTransport, reconnect, posts }) {
+    const lookup = hold();
     let retrySignal;
     events.answerLookup = signal => {
       retrySignal = signal;
       return lookup.promise;
+    };
+    if (scoped) {
+      t.mock.timers.setTime(START + 1000);
+      gateway.recoveryController = new AbortController();
+      await recoverOnTransport();
+      await flush();
+    } else await move(1000);
+    assert.deepEqual(events.attempts, [0, 1000]);
+    await move(58_000);
+    if (reconnectAt) gateway.pauseConnection('simulated disconnect');
+    if (reconnectAt === 59_000) await reconnect();
+    assert.deepEqual(posts(), []);
+    await move(1000);
+    if (reconnectAt === 61_000) {
+      assert.deepEqual(posts(), []);
+      await move(1000);
+      await reconnect();
+      await move(0);
+    }
+    assert.equal(retrySignal.aborted, scoped);
+    assert.deepEqual(posts(), [at]);
+  }
+}));
+
+const firstNoticeWakeCases = [
+  {
+    name: 'A8 parent lookup loses its connection before posting', at: 62_000,
+    async exercise({ events, parent, gateway, hold, move, reconnect }) {
+      const lookup = hold();
+      const holdAnswer = hold();
+      events.answerLookup = () => holdAnswer.promise;
+      const parentLookups = [];
+      events.fetch = async () => {
+        parentLookups.push(Date.now() - START);
+        if (parentLookups.length === 1) await lookup.promise;
+        return parent;
+      };
+      await move(1000);
+      await move(59_000);
+      assert.deepEqual(parentLookups, [60_000]);
+      gateway.pauseConnection('disconnect during parent lookup');
+      await move(1000);
+      await reconnect();
+      await move(1000);
+      lookup.resolve();
+      await flush();
+      await move(0);
+      assert.deepEqual(events.attempts, [0, 1000]);
+    }
+  },
+  {
+    name: 'A2/A6 answer retry fails offline and the next retry hangs', at: 62_000,
+    async exercise({ events, gateway, hold, move, reconnect, f }) {
+      const first = hold();
+      events.answerLookup = () => first.promise;
+      await move(1000);
+      await move(58_000);
+      gateway.pauseConnection('disconnect before failed retry');
+      await move(1000);
+      first.reject(new Error('answer store failed while offline'));
+      await flush();
+      assert.equal(failedStatus(f.state).failedTries, 2);
+      const second = hold();
+      events.answerLookup = () => second.promise;
+      await move(1000);
+      await reconnect();
+      await move(1000);
+      await move(0);
+      assert.deepEqual(events.attempts, [0, 1000, 62_000]);
+    }
+  },
+  ...heldWakeCases,
+  {
+    name: 'A4 first minute passes between answer retries', at: 63_000,
+    async exercise({ events, move, posts }) {
+      for (const delay of DELAYS.slice(0, -1)) await move(delay);
+      await move(29_000);
+      assert.deepEqual(posts(), []);
+      await move(3000);
+      assert.deepEqual(events.attempts, [0, 1000, 3000, 7000, 15_000, 31_000, 63_000]);
+    }
+  },
+  {
+    name: 'A4 timer pass throws before starting the answer', at: 60_000,
+    async exercise({ t, f, events, hold, move }) {
+      const read = f.state.decisionRecoveryWork.bind(f.state);
+      let reads = 0;
+      t.mock.method(f.state, 'decisionRecoveryWork', (...args) => {
+        if (++reads === 1) throw new Error('read temporarily unavailable');
+        return read(...args);
+      });
+      const lookup = hold();
+      events.answerLookup = () => lookup.promise;
+      await move(1000);
+      assert.deepEqual(events.attempts, [0]);
+      await move(1000);
+      assert.deepEqual(events.attempts, [0, 2000]);
+      await move(58_000);
+    }
+  },
+  {
+    name: 'A6 aborted attempt settles after reconnect', at: 60_000,
+    async exercise({ t, events, gateway, hold, move, recoverOnTransport, reconnect }) {
+      const lookup = hold();
+      events.answerLookup = () => lookup.promise;
+      t.mock.timers.setTime(START + 1000);
+      gateway.recoveryController = new AbortController();
+      await recoverOnTransport();
+      await move(57_000);
+      gateway.pauseConnection('offline while the first retry is held');
+      await move(1000);
+      await reconnect();
+      const next = hold();
+      events.answerLookup = () => next.promise;
+      lookup.resolve();
+      await flush();
+      await move(0);
+      assert.deepEqual(events.attempts, [0, 1000, 59_000]);
+      await move(1000);
+    }
+  },
+  {
+    name: 'A6 failure could not be saved but the first wake still has its deadline', at: 60_000,
+    async exercise({ f, events, hold, move }) {
+      const lookup = hold();
+      events.answerLookup = () => lookup.promise;
+      f.state.db.exec(`CREATE TEMP TRIGGER refuse_failure BEFORE UPDATE ON meta
+        WHEN new.key='${FAILURE_KEY}${ID}' BEGIN SELECT RAISE(FAIL, 'temporarily unavailable'); END`);
+      await move(1000);
+      lookup.reject(new Error('answer store refused the retry'));
+      await flush();
+      assert.equal(failedStatus(f.state).failedTries, 1);
+      f.state.db.exec('DROP TRIGGER refuse_failure');
+      const next = hold();
+      events.answerLookup = () => next.promise;
+      await move(2000);
+      assert.deepEqual(events.attempts, [0, 1000, 3000]);
+      await move(57_000);
+    }
+  },
+  {
+    name: 'A8 parent binding is unready at the minute', at: 61_000,
+    async exercise({ events, f, hold, move, posts }) {
+      const lookup = hold();
+      events.answerLookup = () => lookup.promise;
+      await move(1000);
+      await move(58_000);
+      f.state.setBindingReadiness('channel', 'recovering');
+      await move(1000);
+      assert.deepEqual(posts(), []);
+      f.state.setBindingReadiness('channel', 'ready');
+      await move(1000);
+    }
+  },
+  ...['posted', 'unknown', 'not_sent'].map(outcome => ({
+    name: `A9 connection changes during a send that settles ${outcome}`,
+    at: outcome === 'not_sent' ? 64_000 : 60_000,
+    async exercise({ events, gateway, hold, move, reconnect, posts }) {
+      const lookup = hold();
+      const response = hold();
+      events.answerLookup = () => lookup.promise;
+      events.send = () => response.promise;
+      await move(1000);
+      await move(59_000);
+      assert.deepEqual(posts(), [60_000]);
+      gateway.pauseConnection('disconnect during send');
+      await move(1000);
+      await reconnect();
+      await move(1000);
+      assert.deepEqual(posts(), [60_000]);
+      if (outcome === 'posted') response.resolve({ id: 'notice' });
+      else if (outcome === 'unknown') response.reject(new Error('disconnected after request'));
+      else {
+        events.posts.pop();
+        events.send = undefined;
+        response.reject(Object.assign(new Error('rate limited'), { status: 429, retryAfterMs: 2000 }));
+      }
+      await flush();
+      await move(1000);
+      assert.deepEqual(posts(), outcome === 'not_sent' ? [] : [60_000]);
+      await move(1000);
+    }
+  })),
+  {
+    name: 'A10 answer materializes before the notice', at: null,
+    async exercise({ f, events, move }) {
+      events.repaired = true;
+      await move(1000);
+      assert.ok(f.state.getDecisionClick(ID).canonical.materialized);
+    }
+  },
+  {
+    name: 'A11 scoped pass keeps the wake for another thread', at: 60_000,
+    async exercise({ events, gateway, hold, move }) {
+      const lookup = hold();
+      events.answerLookup = () => lookup.promise;
+      await move(1000);
+      await move(58_000);
+      await gateway.startDecisionRecovery(undefined, new Set(['unrelated-thread']));
+      await move(1000);
+    }
+  },
+  {
+    name: 'A10/A11 full pass retires a click after its binding is replaced', at: null,
+    async exercise({ f, events, gateway, hold, move }) {
+      const lookup = hold();
+      events.answerLookup = () => lookup.promise;
+      await move(1000);
+      rebind(f.state);
+      await recover(gateway);
+      assert.equal(failedStatus(f.state), undefined);
+      await move(59_000);
+    }
+  },
+  {
+    name: 'A12 stop leaves the saved wake for a fresh Gateway', at: 62_000,
+    async exercise({ events, gateway, hold, move, posts, restart }) {
+      const lookup = hold();
+      events.answerLookup = () => lookup.promise;
+      await move(1000);
+      await move(58_000);
+      const stopped = gateway.stop();
+      lookup.resolve();
+      await stopped;
+      await move(3000);
+      assert.deepEqual(posts(), []);
+      const next = hold();
+      events.answerLookup = () => next.promise;
+      await recover(await restart(gateway));
+      await move(0);
+    }
+  }
+];
+
+for (const { name, at, exercise } of firstNoticeWakeCases) {
+  test(`first notice wake: ${name}`, { timeout: 5000 }, async t => {
+    const f = setup(t);
+    const { events, parent, start, restart } = simulation(t, f);
+    admit(f);
+    const gateway = start();
+    const held = [];
+    const hold = () => {
+      const work = Promise.withResolvers();
+      held.push(work);
+      return work;
+    };
+    const move = async ms => {
+      t.mock.timers.tick(ms);
+      await flush();
     };
     const recoverOnTransport = () => gateway.startDecisionRecovery(gateway.recoveryController.signal, new Set(['5551']));
     const reconnect = () => {
@@ -294,41 +540,19 @@ for (const { label, reconnectAt, postedAt } of [
       gateway.setTransportReady(true);
       return recoverOnTransport();
     };
-    const times = () => events.posts.filter(post => post.content === noticeText('5551')).map(post => post.time);
+    const posts = () => events.posts.filter(post => post.content === noticeText('5551')).map(post => post.time);
     try {
-      if (reconnectAt === 59_000) {
-        t.mock.timers.setTime(START + 1000);
-        gateway.recoveryController = new AbortController();
-        await recoverOnTransport();
-      } else t.mock.timers.tick(1000);
+      await pass(gateway);
+      await exercise({ t, events, parent, gateway, f, hold, move, recoverOnTransport, reconnect, posts, restart });
+      const expected = at === null ? [] : [at];
+      await move(START + 90_000 - Date.now());
+      assert.deepEqual(posts(), expected);
+      for (const work of held) work.resolve();
       await flush();
-      assert.deepEqual(events.attempts, [0, 1000]);
-      t.mock.timers.tick(58_000);
-      if (reconnectAt !== null) gateway.pauseConnection('simulated disconnect');
-      if (reconnectAt === 59_000) await reconnect();
-      assert.deepEqual(times(), []);
-      t.mock.timers.tick(1000);
-      await flush();
-      if (reconnectAt === 61_000) {
-        assert.deepEqual(times(), []);
-        t.mock.timers.tick(1000);
-        await reconnect();
-        t.mock.timers.tick(0);
-        await flush();
-      }
-      const first = times();
-      const aborted = retrySignal.aborted;
-      lookup.resolve();
-      await flush();
-      t.mock.timers.tick(0);
-      await flush();
-      t.mock.timers.tick(90_000 - postedAt);
-      await flush();
-      assert.equal(aborted, reconnectAt === 59_000);
-      assert.deepEqual(first, [postedAt]);
-      assert.deepEqual(times(), [postedAt]);
+      await move(60_000);
+      assert.deepEqual(posts(), expected);
     } finally {
-      lookup.resolve();
+      for (const work of held) work.resolve();
     }
   });
 }

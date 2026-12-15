@@ -53,7 +53,7 @@ const { isDiscoveredThreadHistoryPending } = require('../dist/state/thread-enrol
 const { heldParentRequestIds, legacyParentReconciliationChannel } = require('./state/legacy-agent-request-route');
 const { parseComponentInteraction, parseCsInteraction, sendInteractionCallback, upsertGuildCsCommand } = require('./discord-interaction');
 const { createDecisionConsumer, createDeletedAnswerAttempts } = require('./discord/decision');
-const { listDeletedAnswerFailures } = require('../dist/state/decision/deleted-answer-failures');
+const { listDeletedAnswerFailures, readUnrecordedAnswerNoticeWake } = require('../dist/state/decision/deleted-answer-failures');
 const { sendDiscordMessage, fetchDiscordChannel } = require('./discord/http-transport');
 const { sendGatewayTransportReceipt } = require('./discord/transport-receipts');
 const { createSurfaceConsumer: createSurfaceConsumerImpl } = require('./discord/surface-consumer');
@@ -486,7 +486,13 @@ class DiscordGateway {
       deletedAnswerAttempts: this.deletedAnswerAttempts,
       deletedAnswerRetry: this.deletedAnswerRetry,
       readDeletedAnswerFailures: () => listDeletedAnswerFailures(state, state.listBindings()),
-      notifyUnrecordedAnswer: (click, now, signal) => startUnrecordedAnswerNotice(this, click, now, signal, waitForRecoveryOperation),
+      readUnrecordedAnswerNoticeWake: click => readUnrecordedAnswerNoticeWake(state, click),
+      notifyUnrecordedAnswer: (click, now, signal) => {
+        // The sender registers its work synchronously, before the first parent lookup.
+        const previous = new Set(this.inFlight);
+        startUnrecordedAnswerNotice(this, click, now, signal, waitForRecoveryOperation);
+        return [...this.inFlight].find(work => !previous.has(work));
+      },
       interactionFetch: this.interactionFetch,
       callbackTimeoutMs: this.interactionCallbackTimeoutMs,
       logger: line => this.logger(line),

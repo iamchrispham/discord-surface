@@ -35,7 +35,7 @@ import { PENDING_STATES, owesDeletedAnswer } from '../state/decision/reducer';
 import type { DecisionRecoveryClicks, RetiredDecisionAnswer } from '../state/decision/types';
 import {
   decisionFailureText, deletedAnswerRetirement, takeUnbindRetirements, UNRECORDED_ANSWER_NOTICE_DELAY_MS,
-  type listDeletedAnswerFailures,
+  type listDeletedAnswerFailures, type readUnrecordedAnswerNoticeWake,
   type DeletedAnswerFailureReport, type DeletedAnswerRetirement
 } from '../state/decision/deleted-answer-failures';
 import { activeBindingMatches } from '../state/interaction/origin';
@@ -122,7 +122,8 @@ export interface DecisionConsumerOptions {
   runCanonical?: typeof runCanonicalOperation;
   now?: () => number;
   logger?: (line: string) => void;
-  notifyUnrecordedAnswer?: (click: DecisionClick, now: number, signal?: AbortSignal) => void;
+  notifyUnrecordedAnswer?: (click: DecisionClick, now: number, signal?: AbortSignal) => Promise<void> | void;
+  readUnrecordedAnswerNoticeWake?: (click: DecisionClick) => ReturnType<typeof readUnrecordedAnswerNoticeWake>;
   readDeletedAnswerFailures?: () => ReturnType<typeof listDeletedAnswerFailures>;
   deletedAnswerAttempts?: ReturnType<typeof createDeletedAnswerAttempts>;
   deletedAnswerRetry?: {
@@ -130,8 +131,10 @@ export interface DecisionConsumerOptions {
     failed(interactionId: string): void;
     forget(interactionId: string): void;
     retain(ids: Set<string>): void;
-    noticeAt?(id: string, due: number, send: (now: number, signal: AbortSignal) => void): void;
-    forgetNotice?(id: string): void;
+    noticeAt?(id: string, due: number, notice: {
+      send: (now: number, signal?: AbortSignal) => Promise<void> | void;
+      read: () => ReturnType<typeof readUnrecordedAnswerNoticeWake>;
+    }, failedAt?: number): void;
   };
 }
 
@@ -304,8 +307,17 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
     log(line);
   }
 
-  function scheduleFirstNotice(click: DecisionClick, due: number): void {
-    retry?.noticeAt?.(click.interactionId, due, (time, signal) => options.notifyUnrecordedAnswer?.(click, time, signal));
+  function scheduleFirstNotice(click: DecisionClick, due: number, failedAt?: number, signal?: AbortSignal): void {
+    const { notifyUnrecordedAnswer, readUnrecordedAnswerNoticeWake } = options;
+    if (!notifyUnrecordedAnswer) return;
+    if (retry?.noticeAt && readUnrecordedAnswerNoticeWake) {
+      retry.noticeAt(click.interactionId, due, {
+        send: (time, signal) => notifyUnrecordedAnswer(click, time, signal),
+        read: () => readUnrecordedAnswerNoticeWake(click)
+      }, failedAt);
+    } else if (failedAt !== undefined && failedAt >= due) {
+      notifyUnrecordedAnswer(click, failedAt, signal);
+    }
   }
 
   function logTiming(interactionId: string, timing: DecisionClickTiming, callback?: InteractionCallbackResult, refusal?: string): void {
@@ -552,13 +564,8 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
       log(`Decision click ${id} in deleted thread ${click.channelId}: could not save its failed try: ${decisionFailureText(error)}`);
     }
     retry?.failed(id);
-    if (firstFailedAt === undefined || !options.notifyUnrecordedAnswer) return;
-    const noticeDue = firstFailedAt + UNRECORDED_ANSWER_NOTICE_DELAY_MS;
-    if (failedAt >= noticeDue) {
-      retry?.forgetNotice?.(id);
-      options.notifyUnrecordedAnswer?.(click, failedAt, signal);
-    } else {
-      scheduleFirstNotice(click, noticeDue);
+    if (firstFailedAt !== undefined) {
+      scheduleFirstNotice(click, firstFailedAt + UNRECORDED_ANSWER_NOTICE_DELAY_MS, failedAt, signal);
     }
   }
 
@@ -605,8 +612,8 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
     if (attempts && retired.length && !restoredNoticeTimes && options.readDeletedAnswerFailures) {
       try {
         const failures = options.readDeletedAnswerFailures();
-        restoredNoticeTimes = new Map(failures.filter(row => !row.noticeStatus)
-          .map(row => [row.interactionId, Date.parse(row.firstFailedAt) + UNRECORDED_ANSWER_NOTICE_DELAY_MS]));
+        restoredNoticeTimes = new Map(failures.map(row =>
+          [row.interactionId, Date.parse(row.firstFailedAt) + UNRECORDED_ANSWER_NOTICE_DELAY_MS]));
       } catch (error) { log(`Could not read first failed decision answer times: ${decisionFailureText(error)}`); }
     }
     for (const item of retired) {
