@@ -69,7 +69,14 @@ function harness(t, answers, held = ['200', '201'], noticeStatus = () => 200) {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (url, request) => {
     if (request.method === 'GET') {
-      noticeHistoryReads.push(new URL(url).pathname);
+      const pathname = new URL(url).pathname;
+      if (!pathname.endsWith('/messages')) {
+        const target = channelFor(pathname.split('/').at(-1));
+        return { ok: true, status: 200, json: async () => ({
+          id: target.id, guild_id: target.guildId, parent_id: target.parentId, type: target.type
+        }) };
+      }
+      noticeHistoryReads.push(pathname);
       return { ok: true, status: 200, json: async () => [] };
     }
     if (request.method !== 'POST') return { ok: true, status: 204 };

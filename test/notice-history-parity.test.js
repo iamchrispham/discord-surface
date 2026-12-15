@@ -66,9 +66,11 @@ for (const route of ROUTES) {
         let index = 0;
         postponeOutcomeWrites(t, h, () => index === expected.tries.length - 1);
         const wireOffsets = [];
-        let rateLimitLatency = 0;
+        let historyLatency = 0;
+        const delaysByTry = [];
+        const outcomeDelays = [];
         for (const offset of expected.tries) {
-          const priorLatency = rateLimitLatency;
+          const priorLatency = historyLatency;
           t.mock.timers.setTime(START + offset + priorLatency);
           const read = failHistory(h, mode);
           if (mode === 'miss') h.readStatus = () => undefined;
@@ -89,20 +91,21 @@ for (const route of ROUTES) {
           const post = h.postTimes[index];
           const latency = delayed ? DEADLINE_MS : 0;
           wireOffsets.push(post === undefined ? null : post - START - priorLatency - latency);
-          if (response === 429) rateLimitLatency = latency;
+          historyLatency += latency;
+          delaysByTry.push(historyLatency);
+          if (response === 429 || index === expected.tries.length - 1) outcomeDelays.push(historyLatency);
           index++;
         }
         assert.deepEqual(wireOffsets, expected.tries, 'POSTs by scheduled try, excluding elapsed GET deadline');
         assert.deepEqual(h.attempts().map(row => row.dueAt ? row.dueAt - START : 0), expected.tries.map((offset, index) => {
           const tryIndex = expected.responses[index - 1] === 429 ? index - 1 : index;
           const next = TRY_OFFSETS[tryIndex + 1];
-          const precedingWait = expected.responses[index - 1] === 429 ? rateLimitLatency : 0;
-          return next === undefined ? 0 : next + offset - TRY_OFFSETS[tryIndex] + precedingWait;
+          return next === undefined ? 0 : next + offset - TRY_OFFSETS[tryIndex] + delaysByTry[index];
         }));
-        assert.deepEqual(outcomeTimeline(h), expected.final.map(([attempt, outcome, due, unspent]) =>
-          [attempt, outcome, due ? due + rateLimitLatency : 0, unspent]));
+        assert.deepEqual(outcomeTimeline(h), expected.final.map(([attempt, outcome, due, unspent], i) =>
+          [attempt, outcome, due ? due + outcomeDelays[i] : 0, unspent]));
         const finalWait = scenario === 'one rate-limited post' ? 60_000 + WAIT_MS : 0;
-        assert.equal(noticeWait(h.state, h.destination), finalWait ? START + finalWait + rateLimitLatency : 0);
+        assert.equal(noticeWait(h.state, h.destination), finalWait ? START + finalWait + outcomeDelays[0] : 0);
         assert.equal(noticeWait(h.state, 'other'), 0);
       });
     }
@@ -110,37 +113,32 @@ for (const route of ROUTES) {
 }
 
 for (const route of ROUTES) {
-  const lookupKinds = route === 'decision' || route === 'parent' ? ['history', 'destination'] : ['history'];
-  for (const kind of lookupKinds) {
     for (const global of [false, true]) {
-      test(`${route} ${kind} 429 keeps main's ${global ? 'global' : 'destination'} wait and try`, { timeout: 5_000 }, async t => {
+      test(`${route} history 429 leaves the POST to set main's ${global ? 'global' : 'destination'} wait`, { timeout: 5_000 }, async t => {
         const h = setup(t, route);
         h.accepts = false;
         await h.loseFirstOutcome();
         h.accepts = true;
         t.mock.timers.setTime(START + 60_000);
         const gateway = h.reopen();
-        h.readStatus = () => rateLimit(global);
-        if (kind === 'destination') {
-          h.lookupError = Object.assign(new Error('rate limited'), { status: 429, retry_after: WAIT_MS / 1_000, global });
-        }
+        h.readStatus = () => rateLimit(!global);
+        h.postResult = () => rateLimit(global);
         await reconcile(gateway);
-        assert.deepEqual(h.postTimes, [START]);
+        assert.deepEqual(h.postTimes, [START, START + 60_000]);
         assert.deepEqual(outcomeTimeline(h), [[2, 'rate_limited', 60_000 + WAIT_MS, true]]);
         assert.equal(noticeWait(h.state, h.destination), START + 60_000 + WAIT_MS);
         assert.equal(noticeWait(h.state, 'other'), global ? START + 60_000 + WAIT_MS : 0);
         h.readStatus = undefined;
-        h.lookupError = undefined;
+        h.postResult = acceptedId;
         t.mock.timers.setTime(START + 60_000 + WAIT_MS - 1);
         await reconcile(gateway);
-        assert.deepEqual(h.postTimes, [START]);
+        assert.deepEqual(h.postTimes, [START, START + 60_000]);
         t.mock.timers.setTime(START + 60_000 + WAIT_MS);
         await reconcile(gateway);
-        assert.deepEqual(h.postTimes, [START, START + 60_000 + WAIT_MS]);
+        assert.deepEqual(h.postTimes, [START, START + 60_000, START + 60_000 + WAIT_MS]);
         assert.deepEqual(outcomeTimeline(h), [[2, 'rate_limited', 60_000 + WAIT_MS, true], [2, 'sent', 660_000 + WAIT_MS, false]]);
       });
     }
-  }
 }
 
 test('a required destination deadline on the final try cannot give back a try', { timeout: 5_000 }, async t => {
@@ -161,12 +159,15 @@ test('a required destination deadline on the final try cannot give back a try', 
   const last = START + TRY_OFFSETS[4];
   t.mock.timers.setTime(last);
   const entered = Promise.withResolvers();
-  const late = Promise.withResolvers();
-  h.lookup = () => { entered.resolve(); return late.promise; };
+  let lookups = 0;
+  h.lookup = () => {
+    if (++lookups === 1) throw new Error('history destination lookup failed');
+    entered.resolve();
+    return new Promise(() => {});
+  };
   const work = reconcile(gateway);
   assert.equal(await beforeDeadline(t, entered, work), true);
   await work;
-  late.resolve();
   h.lookup = undefined;
   h.accepts = true;
   t.mock.timers.setTime(last + DAY);
@@ -176,23 +177,23 @@ test('a required destination deadline on the final try cannot give back a try', 
   assert.deepEqual(h.postTimes, TRY_OFFSETS.slice(0, 4).map(offset => START + offset));
 });
 
-test('a 429 header survives a history response whose body hangs', { timeout: 5_000 }, async t => {
+test('a history 429 header and hanging body leave the POST unchanged', { timeout: 5_000 }, async t => {
   const h = setup(t, 'dispatch');
   h.accepts = false;
   await h.loseFirstOutcome();
   t.mock.timers.setTime(START + 60_000);
-  const entered = Promise.withResolvers();
+  let consumed = false;
   h.readStatus = () => ({ ok: false, status: 429, headers: { 'retry-after': '2' }, json() {
-    entered.resolve();
+    consumed = true;
     return new Promise(() => {});
   } });
   const gateway = h.reopen();
-  const work = reconcile(gateway);
-  assert.equal(await beforeDeadline(t, entered, work), true);
-  await work;
-  assert.deepEqual(h.postTimes, [START]);
-  assert.deepEqual(outcomeTimeline(h), [[2, 'rate_limited', 63_000, true]]);
-  assert.equal(noticeWait(h.state, h.destination), START + 63_000);
+  h.postResult = acceptedId;
+  await reconcile(gateway);
+  assert.equal(consumed, false);
+  assert.deepEqual(h.postTimes, [START, START + 60_000]);
+  assert.deepEqual(outcomeTimeline(h), [[2, 'sent', 660_000, false]]);
+  assert.equal(noticeWait(h.state, h.destination), 0);
 });
 
 const savedRowControls = [

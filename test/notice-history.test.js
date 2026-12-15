@@ -120,7 +120,7 @@ test('the 500th history message can settle the retry', { timeout: 5000 }, async 
   assert.equal(h.outcomes()[0].noticeMessageId, original.id);
 });
 
-test('another Gateway respects the reservation across a backward clock step', { timeout: 5000 }, async t => {
+test('another Gateway respects the original due time during a history read', { timeout: 5000 }, async t => {
   const h = setup(t);
   await h.loseFirstOutcome();
   const entered = Promise.withResolvers();
@@ -130,8 +130,9 @@ test('another Gateway respects the reservation across a backward clock step', { 
   };
   const first = reconcile(h.reopen());
   await entered.promise;
-  t.mock.timers.setTime(START + 2 * DAY - 1);
+  t.mock.timers.setTime(START + 59_999);
   await reconcile(h.reopen());
+  t.mock.timers.setTime(START + 2 * DAY);
   release.resolve();
   await first;
   assert.equal(h.posts.length, 1);
@@ -149,38 +150,33 @@ test('an original acceptance that becomes visible while history is in flight set
   assert.deepEqual(h.outcomes().map(row => row.noticeMessageId), [first.id]);
 });
 
-test('a failed save of a match leaves the original attempt available to the next read', { timeout: 5000 }, async t => {
+test('a failed match save and an interrupted retry outcome leave the original match available', { timeout: 5000 }, async t => {
   const h = setup(t, 'dispatch');
   await h.loseFirstOutcome();
   const [original] = h.history;
   const gateway = h.reopen();
-  const save = gateway.state.recordNotSubmittedNoticeOutcome.bind(gateway.state);
-  const loss = t.mock.method(gateway.state, 'recordNotSubmittedNoticeOutcome', (id, outcome, detail) => {
-    if (detail.noticeMessageId === original.id) throw new Error('lost match outcome');
-    return save(id, outcome, detail);
-  });
+  const miss = t.mock.method(gateway.state, 'recordRecoveredNotice', () => { throw new Error('lost match outcome'); });
+  const loss = t.mock.method(gateway.state, 'recordNotSubmittedNoticeOutcome', () => { throw new Error('lost POST outcome'); });
+  h.accepts = false;
   await reconcile(gateway);
+  miss.mock.restore();
   loss.mock.restore();
   assert.deepEqual(h.outcomes(), []);
   t.mock.timers.setTime(START + 2 * DAY + 600_000);
   await reconcile(gateway);
   assert.equal(h.reads.length, 2);
-  assert.equal(h.posts.length, 1);
+  assert.equal(h.posts.length, 2);
   assert.deepEqual(h.outcomes().map(row => row.noticeMessageId), [original.id]);
 });
 
-test('a read failure after a lost match outcome tries the post again', { timeout: 5000 }, async t => {
+test('a failed match save immediately falls through to the normal POST', { timeout: 5000 }, async t => {
   const h = setup(t, 'dispatch');
   await h.loseFirstOutcome();
   const gateway = h.reopen();
-  const loss = t.mock.method(gateway.state, 'recordNotSubmittedNoticeOutcome', () => { throw new Error('lost match outcome'); });
+  const loss = t.mock.method(gateway.state, 'recordRecoveredNotice', () => { throw new Error('lost match outcome'); });
   await reconcile(gateway);
   loss.mock.restore();
-  assert.equal(h.posts.length, 1);
-  h.readStatus = () => 503;
-  t.mock.timers.setTime(START + 2 * DAY + 600_000);
-  await reconcile(gateway);
-  assert.equal(h.reads.length, 2);
+  assert.equal(h.reads.length, 1);
   assert.equal(h.posts.length, 2);
   assert.equal(h.posts[0].nonce, h.posts[1].nonce);
   assert.equal(h.outcomes()[0].noticeMessageId, h.history[0].id);

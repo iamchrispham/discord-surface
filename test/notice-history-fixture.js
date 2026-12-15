@@ -48,10 +48,11 @@ function setup(t, route = 'parent', failure = 'listener refused', sourceCount = 
   const posts = [];
   const postTimes = [];
   const reads = [];
+  const requests = [];
   const history = [];
   const gateways = [];
   const reopened = [];
-  const h = { state, id, sourceIds, posts, postTimes, reads, history, destination, accepts: true };
+  const h = { state, dbPath: f.dbPath, id, sourceIds, posts, postTimes, reads, requests, history, destination, accepts: true };
   const destinations = new Set([destination]);
   h.addFailedSource = (messageId, channelId) => {
     if (!destinations.has(channelId)) {
@@ -72,6 +73,7 @@ function setup(t, route = 'parent', failure = 'listener refused', sourceCount = 
   h.gateway = (store = state) => {
     const gateway = new DiscordGateway({ state: store, providers: {}, recoveryOptions: { timeoutMs: 1000 }, client: {
       user: { id: BOT }, rest: {}, on() {}, off() {}, async destroy() {}, channels: { async fetch(id) {
+        requests.push({ method: 'lookup', channelId: id, at: Date.now() });
         if (h.lookupError) throw h.lookupError;
         await h.lookup?.(id);
         return channel(id);
@@ -90,8 +92,19 @@ function setup(t, route = 'parent', failure = 'listener refused', sourceCount = 
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     const request = new URL(url);
     const channelId = request.pathname.split('/')[4];
-    assert.equal(request.pathname, `/api/v10/channels/${channelId}/messages`);
     assert.ok(destinations.has(channelId));
+    if (request.pathname === `/api/v10/channels/${channelId}`) {
+      assert.equal(options.method, 'GET');
+      requests.push({ method: 'history lookup', channelId, at: Date.now() });
+      if (h.lookupError) throw h.lookupError;
+      await h.lookup?.(channelId);
+      const target = channel(channelId);
+      return { ok: true, json: async () => ({
+        id: target.id, guild_id: target.guildId, parent_id: target.parentId, type: target.type
+      }) };
+    }
+    assert.equal(request.pathname, `/api/v10/channels/${channelId}/messages`);
+    requests.push({ method: options.method, channelId, at: Date.now() });
     if (options.method === 'POST') {
       const post = JSON.parse(options.body);
       posts.push(post);

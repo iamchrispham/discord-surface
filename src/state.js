@@ -1243,7 +1243,11 @@ class SurfaceState {
 
   beginNotSubmittedNotice(messageId, detail) { return transportReceiptHandlers.beginNotSubmittedNotice.apply(this, arguments); }
 
-  authorizeNotSubmittedNoticeAttempt(messageId, detail) { return transportReceiptHandlers.authorizeNotSubmittedNoticeAttempt.apply(this, arguments); }
+  readFailureNoticeTarget(messageId) { return transportReceiptHandlers.readFailureNoticeTarget.apply(this, arguments); }
+
+  readUnresolvedNotice(messageId, detail) { return transportReceiptHandlers.readUnresolvedNotice.apply(this, arguments); }
+
+  recordRecoveredNotice(messageId, detail, noticeMessageId) { return transportReceiptHandlers.recordRecoveredNotice.apply(this, arguments); }
 
   recordNotSubmittedNoticeOutcome(messageId, outcome, detail = {}) { return transportReceiptHandlers.recordNotSubmittedNoticeOutcome.apply(this, arguments); }
 
