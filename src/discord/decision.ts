@@ -31,7 +31,7 @@ import {
   type DecisionPresentation,
   type DecisionTransportOutcome
 } from '../state/decision';
-import { PENDING_STATES } from '../state/decision/reducer';
+import { PENDING_STATES, owesDeletedAnswer } from '../state/decision/reducer';
 import type { DecisionRecoveryClicks, RetiredDecisionAnswer } from '../state/decision/types';
 import {
   decisionFailureText, deletedAnswerRetirement, takeUnbindRetirements, UNRECORDED_ANSWER_NOTICE_DELAY_MS,
@@ -529,7 +529,9 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
         return retry?.forget(id);
       }
       if (!due || !bindingInput(binding)) return;
-      const result = await continueClick(click, signal, answer, reason => { failure = reason; });
+      const current = state.getDecisionClick(id);
+      if (!current || !owesDeletedAnswer(current)) return retry?.forget(id);
+      const result = await continueClick(current, signal, answer, reason => { failure = reason; });
       if (result.canonical?.materialized || result.click?.canonical?.materialized) return retry?.forget(id);
     } catch (error) {
       if (!due) return;

@@ -66,7 +66,7 @@ function setup(t, binding) {
     gateways.push(gateway);
     return gateway;
   }
-  function admit(id, threadId, failure, question = id) {
+  function admit(id, threadId, failure, question = id, { retire = true } = {}) {
     const { state, dir } = f;
     const binding = state.getBinding('channel');
     state.enrollThread({ threadId, parentChannelId: 'channel', guildId: 'guild', adoptionCutoff: '100' }, binding);
@@ -78,7 +78,7 @@ function setup(t, binding) {
     assert.equal(state.admitDecisionClickAndBeginCallback(click(state, { interactionId: id, channelId: threadId,
       presentationId: input.presentationId, messageId: 'question-message' })).accepted, true);
     state.recordDecisionCallbackOutcome(id, 'sent');
-    state.retireDeletedThread(threadId);
+    if (retire) state.retireDeletedThread(threadId);
     if (failure) failures.set(id, failure);
     return input;
   }
@@ -243,6 +243,35 @@ test('disconnect keeps the abort from the transport pass after the decision pass
   await tick(t, gateway, 0);
   assert.deepEqual(s.attempts.get('held'), [FIRST, FIRST]);
   assert.equal(s.f.state.getDecisionClick('held').canonical.answer, 'approve');
+});
+
+test('a pass that waited on a live click does not replay an already recorded deleted answer', { timeout: 5000 }, async t => {
+  const s = setup(t);
+  const retiredHold = Promise.withResolvers();
+  const liveHold = Promise.withResolvers();
+  s.admit('retired-before-live', '5551', () => retiredHold.promise);
+  const gateway = s.startGateway();
+  let secondPass;
+  try {
+    await startPass(gateway);
+    await flush();
+    assert.equal(s.attempts.get('retired-before-live')?.length, 1);
+    s.admit('live-during-pass', '5552', () => liveHold.promise, 'live-during-pass', { retire: false });
+    secondPass = startPass(gateway);
+    await flush();
+    assert.equal(s.attempts.get('live-during-pass')?.length, 1);
+
+    retiredHold.resolve();
+    await flush();
+    assert.equal(s.f.state.getDecisionClick('retired-before-live').canonical?.answer, 'approve');
+  } finally {
+    retiredHold.resolve();
+    liveHold.resolve();
+  }
+  await secondPass;
+  await Promise.all([...gateway.inFlight]);
+  assert.equal(s.attempts.get('retired-before-live').length, 1);
+  assert.deepEqual(s.settles, ['discord:retired-before-live', 'discord:live-during-pass']);
 });
 
 async function cliStatus(t, f, ...args) {

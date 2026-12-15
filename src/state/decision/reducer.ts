@@ -199,6 +199,10 @@ export function mutableClickOutput(click: MutableClick): DecisionClick {
   };
 }
 
+export function owesDeletedAnswer(click: DecisionClick): boolean {
+  return !click.nativeReturn && !click.canonical?.materialized;
+}
+
 export function snapshot(state: DecisionStateStore, scope?: DecisionJournalScope): Snapshot {
   const presentations = new Map<string, MutablePresentation>();
   const clicks = new Map<string, MutableClick>();
