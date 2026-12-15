@@ -99,7 +99,9 @@ test('status modes preserve the main hold output and show empty refused-message 
     const rendered = JSON.parse(output);
     assert.equal(output, `${JSON.stringify(rendered, null, 2)}\n`);
     assert.deepEqual(rendered.readiness.keptRefusedMessages, { threads: [], total: 0, limits: { thread: 1000, store: 5000 } });
+    assert.deepEqual(rendered.setAsideMessages, { count: 0, messages: [] });
     delete rendered.readiness.keptRefusedMessages;
+    delete rendered.setAsideMessages;
     const legacy = `${JSON.stringify(rendered, null, 2)}\n`;
     assert.equal(createHash('sha256').update(legacy).digest('hex'), expected, `status ${flags.join(' ')} hold output changed`);
   }

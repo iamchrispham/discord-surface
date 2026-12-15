@@ -7,6 +7,7 @@ const { normalizeAttachments } = require('../attachments');
 const { serializeReplyContext } = require('../reply-context');
 const { THREAD_STATES, THREAD_INTAKE_REASONS, THREAD_RECEIPT_KINDS } = require('./thread-enrollment');
 const { intakeCutoffDecision } = require('./intake');
+const { MESSAGE_SET_ASIDE, readMessageForWork } = require('./unreadable-message');
 const { heldMessageRejection, recordIntakeRejection } = require('./intake-rejection');
 const { currentThreadRefusal, isReturningRefusal, recoveringThreadRefusal } = require('../../dist/state/thread-enrollment/refusals');
 const { hasStagedRefusedMessages, stageRefusedMessage, stageLiveRefusedMessage } = require('./thread-enrollment/refused-messages');
@@ -212,10 +213,17 @@ function createMessageIntakeHandlers({
       }
       let refusedMessageLimit;
       let logRefusedMessageLimit = false;
-      if (reason === THREAD_INTAKE_REASONS.UNAVAILABLE && !handoffPaused && /^\d+$/.test(event.id) &&
-          !cutoffReason &&
-          !this.getMessage(event.id) && (enrollment.state === THREAD_STATES.PENDING ||
-            currentThreadRefusal(this, enrollment, binding))) {
+      const checkRefusedMessage = reason === THREAD_INTAKE_REASONS.UNAVAILABLE && !handoffPaused &&
+        /^\d+$/.test(event.id) && !cutoffReason;
+      const stored = !reason || checkRefusedMessage
+        ? readMessageForWork(this, event.id, { offeredChannelId: event.channelId })
+        : null;
+      if (stored?.setAside) {
+        if (townHallReplay) endTownHallHold(this, townHallReplay, TOWN_HALL_HOLD_END.REFUSED, MESSAGE_SET_ASIDE);
+        return { accepted: false, reason: MESSAGE_SET_ASIDE, newSetAside: stored.newSetAside };
+      }
+      if (checkRefusedMessage && !stored.message && (enrollment.state === THREAD_STATES.PENDING ||
+          currentThreadRefusal(this, enrollment, binding))) {
         refusedMessageLimit = stageLiveRefusedMessage(this, enrollment, binding, { ...event, attachments });
         if (refusedMessageLimit) {
           logRefusedMessageLimit = firstRefusedMessageLimit(this, enrollment, binding);
@@ -225,8 +233,8 @@ function createMessageIntakeHandlers({
       let holdDisposition;
       let townHallReplayMatches = false;
       let townHallPacketAccepted = false;
-      let storedTownHallMessage = null;
       if (!reason && townHall) {
+        const storedTownHallMessage = stored.message;
         const identity = { childId: townHall.id, channelId: event.channelId, parentChannelId: authorityChannelId,
           generation: binding.generation, messageId: event.id };
         const original = getTownHallHoldForMessage(this, event.channelId, binding.generation, event.id);
@@ -242,7 +250,6 @@ function createMessageIntakeHandlers({
           holdDisposition = 'duplicate';
         } else {
           townHallPacketAccepted = Boolean(alreadyAcceptedAgentPacket(this, townHall, true));
-          storedTownHallMessage = this.getMessage(event.id);
           if (cutoffReason && !townHallReplayMatches && !storedTownHallMessage) reason = cutoffReason;
           else if (townHallPacketAccepted && !townHallReplay && !storedTownHallMessage) reason = 'agent-message-duplicate';
           else {
@@ -284,7 +291,7 @@ function createMessageIntakeHandlers({
         const rejection = this.reject(reason);
         return logRefusedMessageLimit ? { ...rejection, logRefusedMessageLimit: refusedMessageLimit } : rejection;
       }
-      const committed = townHall ? storedTownHallMessage : this.getMessage(event.id);
+      const committed = stored.message;
       if (committed) {
         if (townHallReplay) {
           if (townHallPacketAccepted) endTownHallHold(this, townHallReplay, TOWN_HALL_HOLD_END.DELIVERED);
@@ -334,7 +341,9 @@ function createMessageIntakeHandlers({
             ...(enrollment ? { deliveryChannelId: event.channelId } : {}),
             reason: 'watcher-notice-duplicate', ready
           });
-          return { accepted: false, duplicate: true, reason: 'watcher-notice-duplicate', message: this.getMessage(prior.messageId) };
+          const previous = readMessageForWork(this, prior.messageId);
+          return { accepted: false, duplicate: true, reason: 'watcher-notice-duplicate',
+            message: previous.message, ...(previous.newSetAside ? { newSetAside: previous.newSetAside } : {}) };
         }
       }
       const legacyCorrelatedResult = agent && agent.kind === 'result' && agent.routingVersion === AGENT_ROUTING_VERSION &&

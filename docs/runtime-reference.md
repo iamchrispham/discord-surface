@@ -679,6 +679,16 @@ decision history is read as a whole. A receipt or resolved message older than th
 `status --all`, which takes no value and prints every message, receipt and courier delivery. On a
 store that has run for months that is hundreds of megabytes, so redirect it to a file.
 
+When the Gateway is offered a message whose stored row it cannot read, it sets that message
+aside and continues taking in later messages. It leaves the stored message untouched and logs
+the set-aside once. Both status modes show the complete `setAsideMessages` list and its `count`.
+Each entry gives the message ID, its Discord channel or thread ID, the first 256 characters of
+the read error, and when the record was made. A readable offer of that same message clears the
+record and follows normal intake and duplicate handling. The store keeps one record per
+unreadable message through restarts, binding changes, Discord deletions and compaction until
+such an offer. If the stored row loses its ID, the record still blocks taking in a replacement
+from Discord. The record can outlive the message's place in the normal status history window.
+
 The Gateway shares one asynchronous transcript search and retry schedule across messages
 waiting for the same Codex session and root. The first search starts immediately when a place
 is free. Each Gateway allows one pending search operation per folder and two across different

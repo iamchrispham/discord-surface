@@ -49,6 +49,7 @@ const {
   storeReconciliationSnapshot
 } = require('../dist/discord/reconciliation-lookups.js');
 const { THREAD_STATES, THREAD_INTAKE_REASONS } = require('./state/thread-enrollment');
+const { readMessageForWork } = require('./state/unreadable-message');
 const { isDiscoveredThreadHistoryPending } = require('../dist/state/thread-enrollment/contracts.js');
 const { heldParentRequestIds, legacyParentReconciliationChannel } = require('./state/legacy-agent-request-route');
 const { parseComponentInteraction, parseCsInteraction, sendInteractionCallback, upsertGuildCsCommand } = require('./discord-interaction');
@@ -1096,7 +1097,7 @@ class DiscordGateway {
   // Startup marks a reply it cannot account for as unknown, which releases the owner's later messages.
   unrecordedReplySettlement(messageId, reason) {
     return () => {
-      const current = this.state.getMessage(messageId);
+      const { message: current } = readMessageForWork(this.state, messageId, { logger: this.logger });
       if (current?.state !== MESSAGE_STATES.REPLYING) return current;
       return this.state.markReplyFailure(messageId, new Error(reason), true);
     };

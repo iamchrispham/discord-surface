@@ -1104,14 +1104,14 @@ class SurfaceState {
     return hasStagedRefusedMessages(this, threadId, generation);
   }
 
-  finishRefusedMessages(threadId, binding, agentToken, through, finish) {
+  finishRefusedMessages(threadId, binding, agentToken, through, finish, logger) {
     let transition;
     const ready = finishRefusedMessages(this, threadId, binding, agentToken, through, coverage => {
       const previous = this.getThreadEnrollment(threadId);
       const result = finish(coverage);
       transition = [previous, this.getThreadEnrollment(threadId)];
       return result;
-    });
+    }, logger);
     if (transition) this._notifyThreadBoundaryTransition(...transition);
     return ready;
   }
@@ -1306,7 +1306,7 @@ class SurfaceState {
 
   assertMessageCurrent(messageId, phase) { return messageDispatchHandlers.assertMessageCurrent.apply(this, arguments); }
 
-  claimDispatch(messageId) { return messageDispatchHandlers.claimDispatch.apply(this, arguments); }
+  claimDispatch(messageId, logger) { return messageDispatchHandlers.claimDispatch.call(this, messageId, logger); }
 
   markSubmitted(messageId, cursor = null, marker = null, listenerInstanceId) { return messageDispatchHandlers.markSubmitted.apply(this, arguments); }
 

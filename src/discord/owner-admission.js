@@ -4,6 +4,7 @@ const { caughtError } = require('./recovery-fetch');
 const { HANDOFF_NOT_RUN } = require('./recovery-handoff');
 const { COURIER_RECEIPT_KINDS } = require('../../dist/state/courier-route/constants');
 const { createResendApprovals } = require('./resend-approvals');
+const { MESSAGE_SET_ASIDE, readMessageForWork } = require('../state/unreadable-message');
 const { OWNER_BLOCKING_STATES, hasCurrentNativeAcknowledgment: hasCurrentAck, isDiscordId,
   nativeOwnerKey: ownerKeyOf, ownerHoldScope, ownerHoldCovers, unreadyThreadHold } = require('../state/owner-hold');
 
@@ -19,7 +20,7 @@ const ownerReadRetryKey = ownerKey => `owner hold ${ownerKey}`;
 
 // Bounded rechecks require onUnsettledHold. Without it, a failed commit recheck waits for the next commit.
 function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null, cancelUnsettledHold = null,
-  onSettledPredecessor = null, canRecoverResends = () => false, stopping = () => false }) {
+  onSettledPredecessor = null, canRecoverResends = () => false, stopping = () => false, logger }) {
   const nativeWork = new Map();
   const ownerQueues = new Map();
   const queuedNativeWork = new Map();
@@ -30,6 +31,9 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
   let commitRecheckQueued = false;
   let queueSequence = 0;
 
+  const readWorkMessage = messageId => readMessageForWork(state, messageId, { logger });
+  const getWorkMessage = messageId => readWorkMessage(messageId).message;
+
   function compareRecoveryCandidates(left, right) {
     if (sameNativeOwner(left, right) && isDiscordId(left.id) && isDiscordId(right.id)) {
       const byDiscordId = compareDiscordIds(left.id, right.id);
@@ -39,7 +43,7 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
   }
 
   function nativeOwnerKey(message) {
-    const durable = message.provider && message.nativeId ? message : state.getMessage(message.id) || message;
+    const durable = message.provider && message.nativeId ? message : getWorkMessage(message.id) || message;
     return ownerKeyOf(durable);
   }
 
@@ -48,7 +52,7 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
   }
 
   function courierCustodyRequiresOwnerHold(messageId) {
-    const latest = state.getMessage(messageId);
+    const latest = getWorkMessage(messageId);
     const attempt = state.getCourierAttempt?.(messageId);
     return Boolean(latest && latest.state === MESSAGE_STATES.ACCEPTED &&
       !hasCurrentNativeAcknowledgment(latest) && attempt &&
@@ -57,7 +61,7 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
   }
 
   function retiredCourierCustodyHeld(messageId) {
-    const latest = state.getMessage(messageId);
+    const latest = getWorkMessage(messageId);
     const attempt = state.getCourierAttempt?.(messageId);
     return Boolean(latest && latest.state === MESSAGE_STATES.ACCEPTED &&
       !hasCurrentNativeAcknowledgment(latest) && attempt &&
@@ -86,14 +90,14 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
   }
 
   function ownerCanAdvance(messageId) {
-    const message = state.getMessage(messageId);
+    const message = getWorkMessage(messageId);
     return !message || message.state === MESSAGE_STATES.ACCEPTED || ownerMessageIsTerminal(message) ||
       (message.state === MESSAGE_STATES.UNCERTAIN && !ownerHoldScope(state, message)) ||
       (message.state === MESSAGE_STATES.SUBMITTED && hasCurrentNativeAcknowledgment(message));
   }
 
   function ownerBindingReady(messageId) {
-    const message = state.getMessage(messageId);
+    const message = getWorkMessage(messageId);
     if (!message) return true;
     if (ownerMessageIsTerminal(message)) return true;
     const route = state.getMessageRoute(message.deliveryChannelId || message.channelId);
@@ -106,8 +110,8 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
     const ownerKey = nativeOwnerKey(message);
     const queue = ownerQueues.get(ownerKey);
     if (!queue?.blockedMessageId || !ownerBindingReady(queue.blockedMessageId)) return;
-    const blocked = state.getMessage(queue.blockedMessageId);
-    if (!blocked || !ownerMessageIsTerminal(blocked)) return;
+    const { message: blocked, setAside } = readWorkMessage(queue.blockedMessageId);
+    if (!setAside && !ownerMessageIsTerminal(blocked)) return;
     if (queue.active?.message.id === queue.blockedMessageId) queue.active = null;
     queue.blockedMessageId = null;
     queue.blockedReason = null;
@@ -247,7 +251,7 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
     const { messageId } = waiting;
     if (!waiting.uncertain || waiting.recovery || waitingOwners.get(ownerKey) !== waiting ||
       nativeWork.has(messageId) || !onSettledPredecessor) return;
-    const current = message ?? state.getMessage(messageId);
+    const current = message ?? getWorkMessage(messageId);
     if (!current || !sameQueueBinding(current, waiting.uncertain) ||
       ![MESSAGE_STATES.ACCEPTED, MESSAGE_STATES.SUBMITTED].includes(current.state) ||
       hasCurrentNativeAcknowledgment(current) || !ownerBindingReady(messageId)) return;
@@ -280,7 +284,7 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
     const { messageId } = waiting;
     if (queue.blockedMessageId === messageId) {
       if (nativeWork.has(messageId)) return;
-      const blocked = state.getMessage(messageId);
+      const blocked = getWorkMessage(messageId);
       const head = queue.entries[0].queueMessage;
       if (blocked && sameNativeOwner(blocked, head) && !ownerMessageIsTerminal(blocked) &&
           (blocked.state !== MESSAGE_STATES.UNCERTAIN || ownerHoldScope(state, blocked))) {
@@ -378,7 +382,7 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
   }
 
   function settledHold(entry) {
-    const message = state.getMessage(entry.message.id);
+    const message = getWorkMessage(entry.message.id);
     if (ownerMessageIsTerminal(message) ||
       (message?.state === MESSAGE_STATES.SUBMITTED && hasCurrentNativeAcknowledgment(message))) return false;
     // The durable queue orders uncertainty by ID, including when an earlier message is sent again.
@@ -429,7 +433,7 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
       entry.failedRead = null;
       return finishOwner(entry, true);
     }
-    const current = state.getMessage(entry.message.id);
+    const current = getWorkMessage(entry.message.id);
     const sameCustody = current?.state === MESSAGE_STATES.ACCEPTED && sameQueueBinding(current, entry.queueMessage);
     entry.failedRead = null;
     entry.settleFailed = false;
@@ -446,7 +450,7 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
   }
 
   function releaseAcknowledged(messageId) {
-    const message = state.getMessage(messageId);
+    const message = getWorkMessage(messageId);
     if (!message || !hasCurrentNativeAcknowledgment(message) || !ownerCanAdvance(messageId)) return false;
     const ownerKey = nativeOwnerKey(message);
     const queue = ownerQueues.get(ownerKey);
@@ -470,7 +474,7 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
   }
 
   function releaseHandledWithoutPostId(messageId) {
-    const message = state.getMessage(messageId);
+    const message = getWorkMessage(messageId);
     if (!message || ![MESSAGE_STATES.AGENT_HANDLED_WITHOUT_POST, MESSAGE_STATES.REJECTED].includes(message.state)) return false;
     const queue = ownerQueues.get(nativeOwnerKey(message));
     if (!queue) return false;
@@ -528,7 +532,7 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
         }
       }
     }
-    try { if (message === undefined) message = state.getMessage(entry.message.id); }
+    try { if (message === undefined) message = getWorkMessage(entry.message.id); }
     finally { entry.resolve({ status, message: message ?? null }); }
   }
 
@@ -571,9 +575,9 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
       }
       let earlier;
       try {
-        const current = state.getMessage(entry.message.id);
+        const { message: current, setAside } = readWorkMessage(entry.message.id);
         if (!current || !sameQueueBinding(current, entry.queueMessage) || ownerMessageIsTerminal(current)) {
-          cancelQueuedEntry(entry, current ?? null);
+          cancelQueuedEntry(entry, current ?? null, setAside ? MESSAGE_SET_ASIDE : undefined);
           continue;
         }
         if (unreadyThreadHold(state, current)) {
@@ -609,26 +613,28 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
   function existingNativeWork(message, awaitExisting) {
     releaseReadyOwnerBlock(message);
     const existing = nativeWork.get(message.id)?.promise;
-    if (existing) return awaitExisting ? existing : Promise.resolve({ status: 'observing', message: state.getMessage(message.id) });
+    if (existing) return awaitExisting ? existing : Promise.resolve({ status: 'observing', message: getWorkMessage(message.id) });
     const queued = queuedNativeWork.get(message.id);
     if (!queued) return null;
     if (message.provider && message.nativeId && !sameQueueBinding(queued.queueMessage, message)) {
-      const current = state.getMessage(message.id);
+      const current = getWorkMessage(message.id);
       if (current && !sameQueueBinding(queued.queueMessage, current)) {
         cancelQueuedEntry(queued, current);
         pumpOwner(queued.ownerKey);
         return null;
       }
     }
-    return awaitExisting ? queued.promise : Promise.resolve({ status: 'observing', message: state.getMessage(message.id) });
+    return awaitExisting ? queued.promise : Promise.resolve({ status: 'observing', message: getWorkMessage(message.id) });
   }
 
   function enqueueOwnerWork(message, signal, starter, awaitExisting = true, returnWhenQueued = false) {
     const existing = existingNativeWork(message, awaitExisting);
     if (existing) return existing;
     const ownerKey = nativeOwnerKey(message);
+    const stored = readWorkMessage(message.id);
+    if (stored.setAside) return Promise.resolve({ status: MESSAGE_SET_ASIDE, message: null });
     const queue = ownerQueueFor(ownerKey);
-    const queueMessage = state.getMessage(message.id) || message;
+    const queueMessage = stored.message || message;
     const dispatchBlocked = queue.blockedReason === 'not_submitted';
     const failedRead = queue.active?.settleFailed ? queue.active.failedRead : null;
     const ownsHold = queue.blockedMessageId === message.id;
@@ -683,7 +689,7 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
     }
     queueEntry(queue, entry);
     pumpOwner(ownerKey);
-    return returnWhenQueued ? Promise.resolve({ status: 'observing', message: state.getMessage(message.id) }) : promise;
+    return returnWhenQueued ? Promise.resolve({ status: 'observing', message: getWorkMessage(message.id) }) : promise;
   }
 
   function queueEntry(queue, entry) {
@@ -774,9 +780,9 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
       old.controller.abort();
       return old.promise.then(
         result => result?.error || signal?.aborted || ownerQueues.get(ownerKey) !== queue || !retiredCourierCustodyHeld(message.id)
-          ? { status: 'stopped', message: state.getMessage(message.id) }
+          ? { status: 'stopped', message: getWorkMessage(message.id) }
           : startAccepted(message, signal, options),
-        () => ({ status: 'stopped', message: state.getMessage(message.id) })
+        () => ({ status: 'stopped', message: getWorkMessage(message.id) })
       );
     }
     return startAccepted(message, signal, options);
