@@ -1,8 +1,9 @@
 'use strict';
 
 const { BindingError, StateCorruptError, discordNonce } = require('../state');
+const { assertRecoveryMessageId } = require('../../dist/state/recovery-message-id');
 const { TownHallChildPosts } = require('../../dist/state/town-hall-journal/child-posts');
-const { readTownHallPublicationSetInTransaction, settleUnknownTownHallRoomPartInTransaction } =
+const { settleUnknownTownHallRoomPartInTransaction } =
   require('../../dist/state/town-hall-publication/repository');
 
 function recoverTownHall(state, mode, args, required) {
@@ -15,26 +16,22 @@ function recoverTownHall(state, mode, args, required) {
     throw new Error('message id and nonce are only used with --resolution sent');
   }
   const evidence = resolution === 'sent' ? { messageId: required(args, 'town-hall-message-id'), nonce: required(args, 'town-hall-nonce') } : null;
-  if (evidence && !/^[1-9][0-9]{0,19}$/.test(evidence.messageId)) throw new BindingError('town-hall recovery requires a Discord message id');
   const broadcast = state.getTownHallBroadcast(journalKey);
   if (!broadcast || broadcast.plan.broadcastId !== broadcastId) throw new Error('town-hall broadcast not found');
   const deps = { BindingError, StateCorruptError, discordNonce };
   const posts = new TownHallChildPosts(deps, state, broadcast);
+  const room = mode === 'townHallRoom';
+  const postId = required(args, room ? 'town-hall-part-id' : 'town-hall-recipient-id');
   return state.transaction(() => {
     if (evidence) {
-      const room = readTownHallPublicationSetInTransaction(deps, state, journalKey, broadcast.plan);
-      if (room.parts.some(part => part.publication.messageId === evidence.messageId) || posts.hasSentMessageId(evidence.messageId)) {
-        throw new BindingError('Discord message id already belongs to a post in this town-hall broadcast');
-      }
+      assertRecoveryMessageId(state.db, BindingError, evidence.messageId, { kind: mode, journalKey, postId, attemptId });
     }
-    if (mode === 'townHallRoom') {
-      const partId = required(args, 'town-hall-part-id');
-      const publication = settleUnknownTownHallRoomPartInTransaction(deps, state, broadcast, partId, attemptId, evidence);
-      return { broadcastId, partId, state: publication.status, messageId: publication.messageId };
+    if (room) {
+      const publication = settleUnknownTownHallRoomPartInTransaction(deps, state, broadcast, postId, attemptId, evidence);
+      return { broadcastId, partId: postId, state: publication.status, messageId: publication.messageId };
     }
-    const packetId = required(args, 'town-hall-recipient-id');
-    const post = posts.settleInTransaction(packetId, attemptId, evidence);
-    return { broadcastId, packetId, state: post.state, messageId: post.messageId ?? null };
+    const post = posts.settleInTransaction(postId, attemptId, evidence);
+    return { broadcastId, packetId: postId, state: post.state, messageId: post.messageId ?? null };
   });
 }
 

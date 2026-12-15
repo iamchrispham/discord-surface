@@ -78,7 +78,7 @@ test('an unknown file post keeps custody until it is reconciled as sent', async 
   assert.equal(fs.existsSync(held.stagedPath), true);
   assert.equal(f.state.activeFilePreparationCount(), 1);
   const attempt = f.state.directPostRows('unknown').find(row => row.kind === 'direct-post-attempt');
-  f.state.reconcileDirectPostOutcome('unknown', attempt.detail.attemptId, 'sent', { messageId: 'seen-in-discord' });
+  f.state.reconcileDirectPostOutcome('unknown', attempt.detail.attemptId, 'sent', { messageId: '8001' });
   assert.equal(f.state.directPostFilePreparation('unknown').phase, 'released');
   assert.equal(fs.existsSync(held.stagedPath), false);
   assert.equal(f.state.activeFilePreparationCount(), 0);

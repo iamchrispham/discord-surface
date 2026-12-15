@@ -114,10 +114,10 @@ test('sender inspection projects the matching unknown and its later reconciled o
   const { state, meta } = fixture(t);
   const current = meta('attempt-1');
   seedAttempt(state, current, 'unknown', { reason: 'transport' });
-  state.reconcileDirectPostOutcome(current.requestId, current.attemptId, 'sent', { reason: 'reconciled', messageId: 'm1' });
+  state.reconcileDirectPostOutcome(current.requestId, current.attemptId, 'sent', { reason: 'reconciled', messageId: '8001' });
   const projected = state.inspectDirectPostPart(current);
   assert.equal(projected.status, 'sent');
-  assert.equal(projected.outcome.messageId, 'm1');
+  assert.equal(projected.outcome.messageId, '8001');
   assert.equal(projected.outcome.reconciledFrom, 'unknown');
 });
 
