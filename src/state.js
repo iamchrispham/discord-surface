@@ -905,8 +905,8 @@ class SurfaceState {
     return townHallJournalHandlers.expireTownHallHolds(this, holds);
   }
 
-  withdrawTownHallBroadcast(source, broadcastId) {
-    return townHallJournalHandlers.withdrawTownHallBroadcast(this, MESSAGE_STATES, source, broadcastId);
+  withdrawTownHallBroadcast(source, broadcastId, parentChannelId) {
+    return townHallJournalHandlers.withdrawTownHallBroadcast(this, MESSAGE_STATES, source, broadcastId, parentChannelId);
   }
 
   reserveTownHallPublication(...args) {

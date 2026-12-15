@@ -8,6 +8,7 @@ import type { TownHallPublication } from '../town-hall-publication/types';
 import { CHILD_POST, TownHallChildPosts, type ChildPostStore } from './child-posts';
 import { townHallDeliveryRefusal } from './delivery-policy';
 import { listTownHallHolds, TOWN_HALL_HOLD_END, TOWN_HALL_HOLD_RECEIPT } from './held-children';
+import { isTownHallSourceDeleted } from './source-access';
 import { TOWN_HALL_CHILD_REFUSALS, TOWN_HALL_JOURNAL_RECEIPTS, type TownHallBroadcastRecipient,
   type TownHallBroadcastSnapshot, type TownHallJournalDependencies } from './types';
 
@@ -25,6 +26,7 @@ const END_REASON = {
   EXPIRED: TOWN_HALL_CHILD_REFUSALS.EXPIRED, WITHDRAWN: TOWN_HALL_CHILD_REFUSALS.WITHDRAWN,
   REFUSED: 'refused', RECIPIENT_CHANGED: 'recipient changed', REQUEST_WITHDRAWN: 'agent request withdrawn'
 } as const;
+const UNREADABLE_MESSAGE_CAUSE = 'message row is unreadable';
 
 type Message = { id: string; state: string; error: string | null };
 type ProgressStore = ChildPostStore & {
@@ -45,7 +47,8 @@ type ProgressRow = {
   nextTryAt?: string;
 };
 type BroadcastSummary = { broadcastId: string; source: TownHallBroadcastSnapshot['plan']['source'];
-  deadlineAt: number | null; counts: Record<string, number>; needsRecovery: boolean }
+  deadlineAt: number | null; counts: Record<string, number>; needsRecovery: boolean;
+  sourceThreadDeleted?: true; withdrawCommand?: 'town-hall-withdraw' }
   | { journalKey: string; state: 'unreadable'; error: string };
 
 type Recoverable = { attemptId: string | null; nonce: string };
@@ -194,7 +197,7 @@ export function readTownHallProgress(deps: TownHallJournalDependencies, state: P
         progress = fromMessage(state, states, message);
         if (deliveryStop && progress.state === TOWN_HALL_PROGRESS.ACCEPTED) progress = ended(deliveryStop, message.id);
       } else if (acceptedId !== undefined) {
-        progress = { state: TOWN_HALL_PROGRESS.POSSIBLY_DELIVERED, messageId: acceptedId, cause: 'message row is unreadable' };
+        progress = { state: TOWN_HALL_PROGRESS.POSSIBLY_DELIVERED, messageId: acceptedId, cause: UNREADABLE_MESSAGE_CAUSE };
       } else if (hold && !deliveryStop) {
         progress = { state: TOWN_HALL_PROGRESS.HELD, messageId: hold.messageId, cause: hold.cause,
           nextTryAt: new Date(hold.nextTryAt).toISOString() };
@@ -223,9 +226,18 @@ export function readTownHallProgress(deps: TownHallJournalDependencies, state: P
 
     const recipients = broadcast.recipients.map(project);
     return { broadcastId: plan.broadcastId, source: plan.source, deadlineAt: plan.deadlineAt,
+      ...(isTownHallSourceDeleted(state, plan.source) ? { sourceThreadDeleted: true as const } : {}),
       withdrawn: deliveryStop === END_REASON.WITHDRAWN, expired: plan.deadlineAt !== null && now >= plan.deadlineAt,
       room, stopped: stopped ?? deliveryStop, recipients, allPosted: recipients.every(row => row.posted), postedIsDelivered: false };
   });
+}
+
+function keepsBroadcastListed(recipient: ProgressRow, stopped: boolean, sourceThreadDeleted: boolean) {
+  const { state, cause } = recipient;
+  if (!stopped) return state !== TOWN_HALL_PROGRESS.COMPLETED && state !== TOWN_HALL_PROGRESS.ENDED;
+  return state === TOWN_HALL_PROGRESS.UNKNOWN ||
+    (state === TOWN_HALL_PROGRESS.POSSIBLY_DELIVERED && cause !== UNREADABLE_MESSAGE_CAUSE) ||
+    (state === TOWN_HALL_PROGRESS.ACKNOWLEDGED && !sourceThreadDeleted);
 }
 
 export function listUnfinishedTownHalls(deps: TownHallJournalDependencies, state: ProgressStore, states: MessageStates, now: number) {
@@ -235,15 +247,15 @@ export function listUnfinishedTownHalls(deps: TownHallJournalDependencies, state
     try {
       const broadcast = state.getTownHallBroadcast(journalKey);
       if (!broadcast) return [];
-      const { broadcastId, source, deadlineAt, withdrawn, expired, room, recipients } = readTownHallProgress(deps, state, states, broadcast, now);
-      const terminal = recipients.every(row => row.state === TOWN_HALL_PROGRESS.COMPLETED || row.state === TOWN_HALL_PROGRESS.ENDED);
-      const pending = recipients.some(row => row.state === TOWN_HALL_PROGRESS.UNKNOWN || row.state === TOWN_HALL_PROGRESS.POSSIBLY_DELIVERED ||
-        row.state === TOWN_HALL_PROGRESS.ACKNOWLEDGED);
-      if (terminal || ((withdrawn || expired) && !pending)) return [];
+      const { broadcastId, source, deadlineAt, withdrawn, expired, room, recipients, sourceThreadDeleted = false } =
+        readTownHallProgress(deps, state, states, broadcast, now);
+      const stopped = withdrawn || expired;
+      if (!recipients.some(row => keepsBroadcastListed(row, stopped, sourceThreadDeleted))) return [];
       const counts = Object.fromEntries(Object.values(TOWN_HALL_PROGRESS).map(status => [status, 0]));
       for (const recipient of recipients) counts[recipient.state] += 1;
       const needsRecovery = room.parts.some(part => part.recover) || recipients.some(recipient => recipient.recover);
-      return [{ broadcastId, source, deadlineAt, counts, needsRecovery }];
+      return [{ broadcastId, source, deadlineAt, counts, needsRecovery,
+        ...(sourceThreadDeleted ? { sourceThreadDeleted: true, ...(!stopped ? { withdrawCommand: 'town-hall-withdraw' } : {}) } : {}) }];
     } catch (error) {
       const failure: unknown = caughtError(error);
       if (!(failure instanceof deps.StateCorruptError || failure instanceof deps.BindingError ||
