@@ -12,6 +12,7 @@ const SRC = path.resolve(__dirname, '..', 'src');
 // Every owner getMessage reads a row through. null means every function in the file.
 const READ_PATH = [
   ['state/message-read.js', null],
+  ['state/transport-receipts.js', ['selectRow']],
   ['state/legacy-agent-request-route.js', null],
   ['state/interaction/origin.ts', null],
   ['state/interaction.ts', ['decisionResult']],
@@ -19,7 +20,7 @@ const READ_PATH = [
   ['state.js', ['rowReplyPart']]
 ];
 const GET_MESSAGE_CALLEES = ['decisionResult', 'frozenRoute', 'get', 'getAgentMessage', 'getWatcherNotice',
-  'hydrateReplyContext', 'listReplyParts', 'prepare', 'rowMessage', 'startsWith'];
+  'hydrateReplyContext', 'listReplyParts', 'prepare', 'rowMessage', 'selectRow', 'startsWith'];
 
 function ownerName(node) {
   for (let current = node.parent; current; current = current.parent) {
@@ -289,11 +290,13 @@ test('getMessage leaves a database failure unclassified so callers retry it', ()
     state.bind({ channelId: 'channel-codex', guildId: 'guild-1', provider: 'codex', nativeId: CODEX_ID, workspace: dir }, { intakeCutoff: '100' });
     readyMessage(state, '201');
     const prepare = state.db.prepare.bind(state.db);
+    const databaseError = new Error('database is locked');
     state.db.prepare = sql => {
-      if (sql.includes('FROM receipts')) throw new Error('database is locked');
+      if (sql.includes('FROM receipts')) throw databaseError;
       return prepare(sql);
     };
-    assert.throws(() => state.getMessage('201'), error => !(error instanceof StateCorruptError) && /database is locked/.test(error.message));
+    assert.throws(() => state.getMessage('201'), error => error === databaseError);
+    assert.throws(() => state.readFailureNoticeTarget('201'), error => error === databaseError);
     state.db.prepare = prepare;
   } finally {
     state.close();
@@ -311,6 +314,16 @@ test('every throw on the getMessage read path classifies the row as corrupt', ()
   assert.deepEqual(all(), []);
   assert.deepEqual(getMessageCallees(texts.get('state/message-read.js')), GET_MESSAGE_CALLEES,
     'getMessage reads through a new owner: add it to READ_PATH');
+
+  const selectorFile = 'state/transport-receipts.js';
+  const transportReceipts = texts.get(selectorFile);
+  const selectorWithThrow = transportReceipts.replace('      if (!row) return null;',
+    "      if (!row) throw new Error('notice target is missing');");
+  assert.notEqual(selectorWithThrow, transportReceipts);
+  texts.set(selectorFile, selectorWithThrow);
+  const selectorLine = selectorWithThrow.split('\n').findIndex(text => text.includes('notice target is missing')) + 1;
+  assert.deepEqual(all(), [`${selectorFile}:${selectorLine}`]);
+  texts.set(selectorFile, transportReceipts);
 
   const route = texts.get('state/legacy-agent-request-route.js');
   const mutated = route.replace('  return detail.threadId;', "  if (!detail.threadId.trim()) throw new Error('route is blank');\n  return detail.threadId;");
