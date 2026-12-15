@@ -170,8 +170,9 @@ If Discord supplies no retry time, the Gateway waits one minute. An attempt inte
 its outcome is known keeps its reservation until the request deadline and rolling window have passed.
 
 If an automatic return reaches its 30-second deadline after making the thread pending, the
-refused-thread schedule tries again at its saved time. It uses the same one-minute initial wait
-and doubling intervals up to an hour. Each deadline is logged with the next scheduled try.
+first retry is due two minutes after that return started, 90 seconds after its deadline.
+Later waits double up to an hour. Each deadline is logged with the next scheduled try.
+The deadline count resets only when Discord refuses the thread again.
 After the tenth such deadline, automatic returns stop and the thread stays pending with its
 messages held. Both `status` and `status --all` list it under `readiness.refusedThreads`
 with the deadline count and the recovery command. When retries end, the entry shows
