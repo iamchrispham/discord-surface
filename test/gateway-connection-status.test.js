@@ -121,7 +121,7 @@ test('both status modes show the dropped connection after its first save retry',
   const connected = { state: 'connected', since: initial.time, stale: false };
   await assertStatus(gateway.dir, 'running', connected);
 
-  const dropped = await gateway.send({ events: ['shardDisconnect', 'shardDisconnect'], savesBlocked: true });
+  const dropped = await gateway.send({ events: ['shardReconnecting', 'shardReconnecting'], savesBlocked: true });
   await assertStatus(gateway.dir, 'running', connected);
 
   await gateway.send({ action: 'advance-retry', ms: 999, savesBlocked: false });
@@ -137,14 +137,14 @@ const FIRST_EVENT_TIME = Date.parse('2026-12-14T20:00:00.000Z');
 
 for (const [name, event, state, leavesReport] of [
   ['ready with a crashed predecessor', 'shardReady', 'connected', true],
-  ['disconnect with a crashed predecessor', 'shardDisconnect', 'disconnected', true],
+  ['disconnect with a crashed predecessor', 'shardReconnecting', 'disconnected', true],
   ['ready with an empty store', 'shardReady', 'connected', false]
 ]) {
   test(`a locked first ${name} is current in both status modes after retry`, TIME_LIMIT, async t => {
     const predecessor = leavesReport ? await startFixture(t, 0) : undefined;
     let stale;
     if (predecessor) {
-      const dropped = await predecessor.send({ action: 'ready', events: ['shardDisconnect'], at: FIRST_EVENT_TIME - 2_000 });
+      const dropped = await predecessor.send({ action: 'ready', events: ['shardReconnecting'], at: FIRST_EVENT_TIME - 2_000 });
       stale = { state: 'disconnected', since: dropped.time, stale: true };
       await predecessor.kill();
     }
@@ -171,7 +171,7 @@ for (const [name, event, state, leavesReport] of [
 test('a first retry uses the first readable value when startup and the first save cannot read it', TIME_LIMIT, async t => {
   const first = await startFixture(t, 0);
   const second = await startFixture(t, 0, first.db, true);
-  const dropped = await second.send({ events: ['shardDisconnect'], savesBlocked: true, at: FIRST_EVENT_TIME });
+  const dropped = await second.send({ events: ['shardReconnecting'], savesBlocked: true, at: FIRST_EVENT_TIME });
   assert.equal(dropped.retry, true);
   const ready = await first.send({ action: 'ready', at: FIRST_EVENT_TIME + 100 });
   await assertStatus(first.dir, 'running', { state: 'connected', since: ready.time, stale: false }, first.db);
@@ -190,7 +190,7 @@ for (const [name, replaceValue, foreign] of [
 ]) {
   test(`a locked first ready retries with ${name} in the store`, TIME_LIMIT, async t => {
     const predecessor = await startFixture(t, 0);
-    await predecessor.send({ action: 'ready', events: ['shardDisconnect'], at: FIRST_EVENT_TIME - 2_000 });
+    await predecessor.send({ action: 'ready', events: ['shardReconnecting'], at: FIRST_EVENT_TIME - 2_000 });
     const gateway = await startFixture(t, 0, predecessor.db);
     await gateway.send({ action: 'fail-busy-immediately' });
     const lock = new DatabaseSync(gateway.db);
@@ -218,7 +218,7 @@ test('a first retry keeps a row written after an empty startup read, and stop le
   const second = await startFixture(t, 0, first.db);
   const ready = await first.send({ action: 'ready', at: FIRST_EVENT_TIME });
   const connected = { state: 'connected', since: ready.time, stale: false };
-  const dropped = await second.send({ events: ['shardDisconnect'], savesBlocked: true, at: FIRST_EVENT_TIME + 100 });
+  const dropped = await second.send({ events: ['shardReconnecting'], savesBlocked: true, at: FIRST_EVENT_TIME + 100 });
   assert.equal(dropped.retry, true);
 
   const retried = await second.send({ action: 'advance-retry', ms: 1_000, savesBlocked: false });
@@ -237,7 +237,7 @@ async function assertForeignReportSurvives(t, readyOffset) {
   await assertStatus(first.dir, 'running', firstReport, first.db);
   await assertStatus(second.dir, 'running', { ...firstReport, stale: true }, first.db);
 
-  const dropped = await first.send({ events: ['shardDisconnect'], savesBlocked: true, at: at + 100 });
+  const dropped = await first.send({ events: ['shardReconnecting'], savesBlocked: true, at: at + 100 });
   assert.equal(dropped.retry, true);
   const secondReady = await second.send({ action: 'ready', at: at + readyOffset });
   const secondReport = { state: 'connected', since: secondReady.time, stale: false };
@@ -266,7 +266,7 @@ for (const previous of ['its own', 'missing']) {
     const at = Date.parse('2026-12-14T20:00:00.000Z');
     await second.send({ action: 'ready', at });
     if (previous === 'its own') await first.send({ action: 'ready', at });
-    const dropped = await first.send({ events: ['shardDisconnect'], savesBlocked: true, at: at + 100 });
+    const dropped = await first.send({ events: ['shardReconnecting'], savesBlocked: true, at: at + 100 });
     assert.equal(dropped.retry, true);
     if (previous === 'missing') await second.send({ action: 'stop' });
 
@@ -289,7 +289,7 @@ for (const bindings of [0, 1, 3]) {
     assert.deepEqual(reportLines(duplicateReady), reportLines(initial));
     await assertStatus(gateway.dir, 'running', { state: 'connected', since: initial.time, stale: false });
 
-    const dropped = await gateway.send({ events: ['shardDisconnect', 'shardDisconnect', 'shardReconnecting'] });
+    const dropped = await gateway.send({ events: ['shardReconnecting', 'shardReconnecting', 'shardReconnecting'] });
     assert.equal(dropped.timer, true);
     assert.deepEqual(reportLines(dropped).slice(1), [`${dropped.time}${PREFIX}disconnected`]);
     const disconnected = { state: 'disconnected', since: dropped.time, stale: false };
@@ -332,10 +332,10 @@ test('failed login never creates a ready report', TIME_LIMIT, async t => {
 
 test('clean stop cancels a disconnected repeat and removes the row', TIME_LIMIT, async t => {
   const gateway = await startFixture(t, 0);
-  await gateway.send({ action: 'ready', events: ['shardDisconnect'] });
+  await gateway.send({ action: 'ready', events: ['shardReconnecting'] });
   const stopped = await gateway.send({ action: 'stop' });
   assert.equal(stopped.timer, false);
-  const after = await gateway.send({ action: 'advance', hours: 1, events: ['shardDisconnect'] });
+  const after = await gateway.send({ action: 'advance', hours: 1, events: ['shardReconnecting'] });
   assert.deepEqual(reportLines(after), reportLines(stopped));
   await assertStatus(gateway.dir, 'running', undefined);
 });
@@ -343,7 +343,7 @@ test('clean stop cancels a disconnected repeat and removes the row', TIME_LIMIT,
 test('clean stop cancels a pending report retry', TIME_LIMIT, async t => {
   const gateway = await startFixture(t, 0);
   await gateway.send({ action: 'ready' });
-  const dropped = await gateway.send({ events: ['shardDisconnect'], savesBlocked: true });
+  const dropped = await gateway.send({ events: ['shardReconnecting'], savesBlocked: true });
   assert.equal(dropped.retry, true);
 
   const stopped = await gateway.send({ action: 'stop' });
@@ -356,7 +356,7 @@ test('clean stop cancels a pending report retry', TIME_LIMIT, async t => {
 
 test('after SIGKILL both status modes show the stale observation from the dead Gateway', TIME_LIMIT, async t => {
   const gateway = await startFixture(t, 0);
-  const dropped = await gateway.send({ action: 'ready', events: ['shardDisconnect'] });
+  const dropped = await gateway.send({ action: 'ready', events: ['shardReconnecting'] });
   await gateway.kill();
   await assertStatus(gateway.dir, 'stale', { state: 'disconnected', since: dropped.time, stale: true });
   fs.unlinkSync(path.join(gateway.dir, 'runtime.pid'));

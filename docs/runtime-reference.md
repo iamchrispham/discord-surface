@@ -629,20 +629,29 @@ Transport readiness stays down until recovery for the new connection completes. 
 arrived during startup, the Gateway begins that recovery at the end of setup. Otherwise, the next
 ready or resume starts it. The reconnect pass resumes from the saved history cursor and message rows.
 
+Binding `ready` describes intake that caught up through its saved cursor. Use
+`status` or `status --all` and `gateway.lastConnectionReport` to check the transport. A binding
+can be `ready` after a disconnected start or a refused readiness write. The next ready or resume
+still runs catch-up from the saved cursor before live dispatch resumes.
+
+If Discord reports a final close to a running Gateway, `run` performs the same ordered cleanup
+as a signal stop and exits nonzero. The log and the exit error identify the close code and shard
+and include the event's reason if present. A close during an ongoing signal stop leaves the
+successful stop's exit code at zero. The ordered stop has no overall deadline.
+
 | Startup step | What happens if Discord will not reconnect |
 | --- | --- |
 | Shard login | The close event itself leaves the login result to discord.js. A login rejection still fails startup. With a reconnectable close, the shard's login waits for ready. |
 | Command registration, handoff recovery and thread discovery | The close event does not fail startup. If the remaining steps succeed, the Gateway stays up without a connection. |
 | Intake recovery | A terminal close that interrupts the pass makes `run` print `Discord disconnected during startup intake recovery` to stderr and exit nonzero. |
-| Final setup | Startup finishes. The running Gateway handles the close. |
+| Final setup | Startup finishes with the transport paused. |
 
 When a close interrupts intake, the bindings the Gateway marked stay `recovering` until the next
 recovery. If the store refuses a readiness update at disconnect, the Gateway logs the failure
-and continues. See [issue #761](https://github.com/iamchrispham/discord-surface/issues/761) for
-follow-up on terminal-close handling and refused readiness updates.
+and continues. The connection report tracks the disconnect separately.
 
-HTTP writes follow the running Gateway's behavior. A saved reply, acknowledgment reaction, or
-interaction response can be sent while the event connection is down. Failure and uncertain
+During a reconnectable outage, a saved reply, acknowledgment reaction, or interaction response
+can be sent while the event connection is down. Failure and uncertain
 delivery notices wait for transport readiness. For a slash command admitted before the close,
 the Gateway attempts the initial response within the existing 2.5-second callback budget
 and defers dispatch until recovery when necessary. A slash command received while its

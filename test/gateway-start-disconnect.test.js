@@ -71,7 +71,7 @@ function setup(t) {
     return { ok: true, status: 200, json: async () => ({ id: '900' }) };
   });
 
-  function open(fetchHistory = async () => []) {
+  function open(fetchHistory = async () => [], options = {}) {
     gateway = new DiscordGateway({
       state, client, logger: line => logs.push(line),
       async fetchHistory(...args) { calls.push('intake'); return fetchHistory(...args); },
@@ -79,7 +79,8 @@ function setup(t) {
       providers: { codex: {
         async dispatch(message) { dispatches.push(message.id); return { status: 'submitted' }; },
         async observe() { return { text: 'fixture answer' }; }
-      } }
+      } },
+      ...options
     });
     const recover = gateway.recoverTransport.bind(gateway);
     gateway.recoverTransport = (reason, ...args) => {
@@ -184,6 +185,31 @@ function injectAt(stage, { client, state, open }, emit) {
   }
   return gateway;
 }
+
+test('a ready binding after disconnected startup catches up at the next shard ready', timeLimit, async t => {
+  const f = setup(t);
+  const writer = { pid: 761, startedAt: new Date().toISOString() };
+  const status = () => f.state.gatewayStatusWithConnectionReport({ state: 'running', ...writer }).lastConnectionReport;
+  let messages = [];
+  f.client.application.commands.fetch = async () => { drop(f.client); return []; };
+  const gateway = f.open((...args) => history(messages)(...args), { runtimeIdentity: writer });
+
+  await gateway.start(f.secretFile);
+  messages = ['101'];
+  assert.equal(f.state.getBinding(channelId).readiness, READINESS.READY);
+  assert.equal(gateway.transportReady, false);
+  assert.deepEqual(status(), { state: 'disconnected', since: writer.startedAt, stale: false });
+  assert.deepEqual(f.dispatches, []);
+
+  ready(f.client);
+  await gateway.reconnectPromise;
+  await gateway.consumer.waitForNativeWork();
+  assert.deepEqual(f.passes, ['startup', 'reconnect']);
+  assert.equal(f.state.getIntakeWatermark(channelId).recovered_through_id, '101');
+  assert.deepEqual(f.dispatches, ['101']);
+  assert.equal(gateway.transportReady, true);
+  assert.equal(status()?.state, 'connected');
+});
 
 for (const stage of ['login', 'command registration', 'handoff recovery', 'thread scan', 'intake', 'setup']) {
   test(`terminal close during ${stage} follows the existing startup outcome`, timeLimit, async t => {
@@ -664,37 +690,145 @@ for (const [event, emit] of [['ready', ready], ['resume', resume]]) {
   });
 }
 
-for (const kind of ['reconnectable', 'terminal']) {
-  test(`a ${kind} close after startup follows the running Gateway policy on main`, timeLimit, async t => {
-    const f = setup(t);
-    const gateway = f.open();
-    await gateway.start(f.secretFile);
-    if (kind === 'terminal') refuse(f.client);
-    else drop(f.client);
-    assert.equal(gateway.started, true);
-    assert.equal(gateway.transportReady, false);
-    assert.equal(f.state.getBinding(channelId).readiness, READINESS.RECOVERING);
-    const detail = kind === 'terminal' ? 'Discord shard disconnected (7)' : 'Discord shard reconnecting (7)';
-    assert.equal(f.state.getBindingReadinessReceipt(channelId).detail, detail);
-    assert.deepEqual(f.logs, [readyLog, disconnectedLog]);
-    assert.deepEqual(f.passes, ['startup']);
-    if (kind === 'reconnectable') {
-      ready(f.client);
-      await gateway.reconnectPromise;
-      assert.deepEqual(f.passes, ['startup', 'reconnect']);
-    }
+test('a reconnectable close pauses a running Gateway and ready dispatches each message once', timeLimit, async t => {
+  const f = setup(t);
+  const finalCloses = [];
+  let messages = [];
+  const gateway = f.open((...args) => history(messages)(...args), {
+    onFinalClose: error => finalCloses.push(error)
   });
-}
+  await gateway.start(f.secretFile);
+  drop(f.client);
+  assert.equal(gateway.started, true);
+  assert.equal(gateway.transportReady, false);
+  assert.equal(f.state.getBinding(channelId).readiness, READINESS.RECOVERING);
+  assert.equal(f.state.getBindingReadinessReceipt(channelId).detail, 'Discord shard reconnecting (7)');
+  assert.deepEqual(f.logs, [readyLog, disconnectedLog]);
+  assert.deepEqual(f.passes, ['startup']);
+  messages = ['101', '102'];
+  ready(f.client);
+  await gateway.reconnectPromise;
+  assert.deepEqual(f.passes, ['startup', 'reconnect']);
+  ready(f.client);
+  await gateway.reconnectPromise;
+  await gateway.consumer.waitForNativeWork();
+  assert.equal(gateway.transportReady, true);
+  assert.deepEqual(f.dispatches, messages);
+  assert.deepEqual(finalCloses, []);
+});
+
+test('a terminal close of a running Gateway starts one stop and reports the first code and reason', timeLimit, async t => {
+  const f = setup(t);
+  const errors = [];
+  let stopped;
+  const gateway = f.open(undefined, { onFinalClose(error) { errors.push(error.message); stopped = gateway.stop(); } });
+  await gateway.start(f.secretFile);
+  f.client.emit('shardDisconnect', { code: 4014, reason: 'Disallowed intents' }, 7);
+  f.client.emit('shardDisconnect', { code: 4004, reason: 'Authentication failed' }, 9);
+  ready(f.client);
+  await stopped;
+  assertStopped(gateway, f.client);
+  assert.deepEqual(errors, ['Discord Gateway cannot reconnect (close code 4014, shard 7): Disallowed intents']);
+  assert.equal(f.state.getBinding(channelId).readiness, READINESS.RECOVERING);
+  const detail = 'Discord shard disconnected (close code 4014, shard 7): Disallowed intents';
+  assert.equal(f.state.getBindingReadinessReceipt(channelId).detail, detail);
+  assert.deepEqual(f.logs, [readyLog, disconnectedLog, detail]);
+  assert.deepEqual(f.passes, ['startup']);
+});
 
 test('a terminal close immediately after disconnected startup uses running behavior', timeLimit, async t => {
   const f = setup(t);
   const gateway = injectAt('login', f, () => drop(f.client));
+  let stopped;
+  gateway.onFinalClose = () => { stopped = gateway.stop(); };
   await gateway.start(f.secretFile);
   refuse(f.client);
-  assert.equal(gateway.started, true);
-  assert.equal(gateway.transportReady, false);
-  assert.equal(f.state.getBindingReadinessReceipt(channelId).detail, 'Discord shard disconnected (7)');
+  await stopped;
+  assertStopped(gateway, f.client);
+  assert.equal(f.state.getBindingReadinessReceipt(channelId).detail, 'Discord shard disconnected (close code 4014, shard 7)');
   assert.equal((await gateway.handleInteraction(slash('5005'))).reason, 'binding-not-ready');
+});
+
+test('a final close aborts dispatch and answer work and waits before saving outcomes and destroying the client', timeLimit, async t => {
+  const f = setup(t);
+  const dispatchEntered = Promise.withResolvers();
+  const answerEntered = Promise.withResolvers();
+  const releaseDispatch = Promise.withResolvers();
+  const releaseAnswer = Promise.withResolvers();
+  const events = [];
+  let stopped;
+  const gateway = f.open(undefined, {
+    onFinalClose() { stopped = gateway.stop(); },
+    providers: { codex: {
+      async dispatch(_message, { stopSignal }) {
+        stopSignal.addEventListener('abort', () => events.push('dispatch aborted'), { once: true });
+        dispatchEntered.resolve();
+        await releaseDispatch.promise;
+        events.push('dispatch settled');
+        return { status: 'not_submitted', error: new Error('stopped before submission') };
+      }
+    } }
+  });
+  const saveKnownOutcomes = gateway.answerNotices.saveKnownOutcomes;
+  t.mock.method(gateway.answerNotices, 'saveKnownOutcomes', () => {
+    events.push('saved answer outcomes');
+    return saveKnownOutcomes();
+  });
+  f.client.destroy = async () => { events.push('destroyed'); };
+  await gateway.start(f.secretFile);
+  const answer = { click: { interactionId: '771' } };
+  gateway.deletedAnswerAttempts.start(answer, undefined, async signal => {
+    signal.addEventListener('abort', () => events.push('answer aborted'), { once: true });
+    answerEntered.resolve();
+    await releaseAnswer.promise;
+    events.push('answer settled');
+    return false;
+  });
+  f.client.emit('interactionCreate', slash('5005'));
+  try {
+    await Promise.all([dispatchEntered.promise, answerEntered.promise]);
+    assert.equal(f.state.getMessage('5005').state, MESSAGE_STATES.DISPATCHING);
+    refuse(f.client);
+    await flush();
+    assert.deepEqual(events, ['answer aborted', 'dispatch aborted']);
+    releaseAnswer.resolve();
+    await flush();
+    assert.deepEqual(events, ['answer aborted', 'dispatch aborted', 'answer settled']);
+  } finally {
+    releaseAnswer.resolve();
+    releaseDispatch.resolve();
+    await stopped;
+  }
+  assert.deepEqual(events, ['answer aborted', 'dispatch aborted', 'answer settled', 'dispatch settled', 'saved answer outcomes', 'destroyed']);
+  assert.equal(f.state.getMessage('5005').state, MESSAGE_STATES.ACCEPTED);
+  assertStopped(gateway, f.client);
+});
+
+test('a final close during reconnect intake aborts recovery before client destruction', timeLimit, async t => {
+  const f = setup(t);
+  const entered = Promise.withResolvers();
+  const historyPending = Promise.withResolvers();
+  let holdHistory = false;
+  let stopped;
+  const gateway = f.open(async () => {
+    if (!holdHistory) return [];
+    entered.resolve();
+    return historyPending.promise;
+  }, { onFinalClose() { stopped = gateway.stop(); } });
+  await gateway.start(f.secretFile);
+  holdHistory = true;
+  drop(f.client);
+  ready(f.client);
+  try {
+    await entered.promise;
+    const recoverySignal = gateway.recoveryController.signal;
+    refuse(f.client);
+    assert.ok(stopped, 'terminal close must start the stop');
+    assert.equal(recoverySignal.aborted, true);
+    await stopped;
+    assertStopped(gateway, f.client);
+    assert.equal(gateway.reconnectPromise, null);
+  } finally { historyPending.resolve([]); }
 });
 
 for (const intakeInterrupted of [false, true]) {

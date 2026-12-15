@@ -35,6 +35,7 @@ const { writePid, acquireHeldLockUntilAvailable } = require('./cli/runtime-custo
 const { gatewayProcessStatus, pidMatches, waitForExit } = createGatewayProcessInspection(__filename);
 const createClaudeListeners = require('./cli/claude-listeners');
 const { createRuntimeLifecycle } = require('./cli/runtime-lifecycle');
+const { GatewayFinalCloseError } = require('./discord/lifecycle');
 const { AGENT_MESSAGE_MAX_ENCODED_LENGTH } = require('./agent-message');
 const { execFileSync, spawnSync } = require('node:child_process');
 
@@ -617,7 +618,9 @@ module.exports = { agentComplete, agentSend, agentWithdraw, attachOrdinaryListen
 
 if (require.main === module) {
   main().catch(error => {
-    process.stderr.write(`discord-surface: ${error.message}\n`);
     process.exitCode = 1;
+    const line = `discord-surface: ${error.message}\n`;
+    if (error instanceof GatewayFinalCloseError) process.stderr.write(line, () => process.exit(1));
+    else process.stderr.write(line);
   });
 }

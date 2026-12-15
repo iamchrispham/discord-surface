@@ -7,6 +7,26 @@ const { COURIER_RECEIPT_KINDS } = require('../../dist/state/courier-route/consta
 
 const STARTUP_DISCONNECT = 'startup-disconnect';
 
+class GatewayFinalCloseError extends Error {}
+
+function handleShardDisconnect(closeEvent, shardId) {
+  if (this.stopping) return;
+  if (this.starting && !this.started) this.terminalIntakeDisconnect = true;
+  const running = this.started && !this.starting;
+  const code = closeEvent?.code ?? 'unknown';
+  const shard = shardId === undefined ? '' : `, shard ${shardId}`;
+  const reason = closeEvent?.reason ? `: ${closeEvent.reason}` : '';
+  const detail = `(close code ${code}${shard})${reason}`;
+  try {
+    this.pauseConnection(`Discord shard disconnected ${detail}`);
+  } finally {
+    if (running && this.onFinalClose) {
+      this.onFinalClose(new GatewayFinalCloseError(`Discord Gateway cannot reconnect ${detail}`));
+      this.logger(`Discord shard disconnected ${detail}`);
+    }
+  }
+}
+
 function createGatewayLifecycleHandlers({
   readSecret,
   recoveryError,
@@ -256,4 +276,4 @@ function createGatewayLifecycleHandlers({
   };
 }
 
-module.exports = { createGatewayLifecycleHandlers };
+module.exports = { createGatewayLifecycleHandlers, GatewayFinalCloseError, handleShardDisconnect };
