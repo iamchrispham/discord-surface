@@ -10,6 +10,7 @@ const { DiscordGateway } = require('../src/discord');
 const canonical = require('../src/decision-canonical');
 const { encodeDecisionCustomId } = require('../src/discord-interaction');
 const { DISPATCH_FAILED_NOTICE_RECEIPTS, RECOVERY_LIMITS, SurfaceState } = require('../src/state');
+const { extendNoticeWait, noticeWait } = require('../src/state/notice-retries');
 const { fixture, closeFixture, canonicalRoute, presentation, click, materializedWinner } = require('./decision-state-fixture');
 
 const START = 1_765_000_000_000;
@@ -22,9 +23,10 @@ const BUTTON = 'private-button-label';
 const DELAYS = [1000, 2000, 4000, 8000, 16000, 32000];
 const successText = thread => `Discord thread ${thread} was deleted. The session did not receive your recorded answer.`;
 const noticeText = thread => `Discord thread ${thread} was deleted. Your answer has not been recorded yet. The Gateway will keep trying. The question stays open until your answer is recorded.`;
+const endingText = thread => `Discord thread ${thread} was deleted. Your answer could not be recorded and was dropped because the session that asked no longer holds this channel.`;
 
-function setup(t) {
-  const f = fixture();
+function setup(t, binding) {
+  const f = fixture({ binding });
   f.gateways = [];
   t.after(async () => {
     for (const gateway of f.gateways) await gateway.stop();
@@ -321,7 +323,7 @@ test('missing and future first-failure time never qualify a notice early', { tim
   assert.deepEqual(events.posts.map(post => post.content), [noticeText('5552'), noticeText('5551')]);
 });
 
-test('retirement before or after a notice leaves the successor with no notice work', { timeout: 30000 }, async t => {
+test('retirement replaces first-notice work with a separate ending notice', { timeout: 30000 }, async t => {
   const f = setup(t);
   const { events, start } = simulation(t, f);
   attemptAtMinute(f, admit(f));
@@ -334,7 +336,7 @@ test('retirement before or after a notice leaves the successor with no notice wo
   assert.equal(noticeRow(f.state), undefined);
   assert.equal(noticeRow(f.state, secondId), undefined);
   await advance(t, gateway, ...DELAYS);
-  assert.deepEqual(events.posts.map(post => post.content), [noticeText('5551')]);
+  assert.deepEqual(events.posts.map(post => post.content), [noticeText('5551'), endingText('5551'), endingText('5552')]);
   assert.equal(failedStatus(f.state), undefined);
 });
 
@@ -348,13 +350,182 @@ test('a thread returned as the parent or a parent rebind during lookup cannot re
   assert.deepEqual(events.posts, []);
   assert.equal(failedStatus(f.state).noticeStatus, 'retrying');
   events.fetch = async () => {
+    events.fetch = null;
     rebind(f.state);
     return parent;
   };
   await advance(t, gateway, 1000);
+  await pass(gateway);
+  assert.deepEqual(events.posts.map(post => post.content), [endingText('5551')]);
+  assert.equal(noticeRow(f.state), undefined);
+});
+
+const endedStatus = (state, id = ID) => state.statusHistory().endedDeletedDecisionAnswers?.find(row => row.interactionId === id);
+
+function unbindInChild(f) {
+  const cli = path.join(__dirname, '../src/cli.js');
+  const child = spawnSync(process.execPath, [
+    '-e', 'setTimeout(() => process.exit(124), 10000).unref(); require(process.argv[1]).main().catch(error => { console.error(error); process.exitCode = 1; });',
+    cli, 'unbind', '--channel-id', 'channel', '--state-dir', f.dir, '--db', f.dbPath
+  ], { encoding: 'utf8' });
+  assert.equal(child.status, 0, child.stderr);
+  assert.deepEqual(JSON.parse(child.stdout), { unbound: true });
+  return child.stderr;
+}
+
+for (const transition of ['handoff', 'same-session rebind', 'other-session rebind', 'unbind']) {
+  for (const firstPosted of [false, true]) {
+    for (const restartBeforePost of [false, true]) {
+      test(`${transition}: ending posts once with first notice ${firstPosted ? 'posted' : 'absent'} and ${restartBeforePost ? 'a restart' : 'the Gateway running'}`,
+        { timeout: 30000 }, async t => {
+          const f = setup(t, transition === 'handoff' ? { conductorId: 'test-conductor', repoKey: 'repo:test' } : undefined);
+          const { events, start, restart } = simulation(t, f);
+          const answer = admit(f);
+          attemptAtMinute(f, answer, firstPosted ? START - 60_000 : START);
+          let gateway = start();
+          if (firstPosted) await pass(gateway);
+          const previous = f.state.getBinding('channel');
+          let cliLog = '';
+          if (transition === 'unbind') {
+            cliLog = unbindInChild(f);
+            assert.equal(endedStatus(f.state)?.noticeStatus, 'pending');
+            assert.deepEqual(f.state.listDecisionAnswersFromRetiredThreads(), []);
+            assert.match(cliLog, /recovery ended because its binding was replaced or removed/);
+          } else if (transition === 'handoff') {
+            f.state.handoffConductor({ ...previous, fromNativeId: previous.nativeId,
+              fromGeneration: previous.generation, nativeId: 'a1d31f50-4c23-4810-9f4b-0bc202c17547', handoffId: 'ending-handoff' });
+          } else if (transition === 'same-session rebind') {
+            f.state.rebind(previous);
+          } else {
+            rebind(f.state);
+          }
+          assert.deepEqual(events.posts.map(post => post.content), firstPosted ? [noticeText('5551')] : []);
+          if (restartBeforePost) gateway = await restart(gateway);
+          await pass(gateway);
+          for (let cycle = 0; cycle < 2; cycle++) {
+            gateway = await restart(gateway);
+            await pass(gateway);
+          }
+          assert.deepEqual(events.posts.map(post => post.content),
+            [...(firstPosted ? [noticeText('5551')] : []), endingText('5551')]);
+          assert.deepEqual(events.posts.at(-1).allowedMentions, { parse: [], repliedUser: false });
+          assert.equal(new Set(events.posts.map(post => post.nonce)).size, events.posts.length);
+          assert.equal(endedStatus(f.state)?.noticeStatus, 'posted');
+          assert.equal(endedStatus(f.state)?.noticeTries, 1);
+          assert.equal(failedStatus(f.state), undefined);
+          assert.equal(noticeRow(f.state), undefined);
+          assert.deepEqual(f.state.listDecisionAnswersFromRetiredThreads(), []);
+          assert.equal(f.state.getMessage(ID), null);
+          assert.equal([cliLog, ...events.logs].filter(line => line.includes('recovery ended because its binding')).length, 1);
+        });
+    }
+  }
+}
+
+test('a reserved first notice cannot post after its binding ends', { timeout: 30000 }, async t => {
+  const f = setup(t);
+  const { events, parent, start } = simulation(t, f);
+  attemptAtMinute(f, admit(f));
+  const gateway = start();
+  const held = Promise.withResolvers();
+  events.fetch = async () => {
+    events.fetch = null;
+    return held.promise;
+  };
+  await recover(gateway);
+  assert.equal(JSON.parse(noticeRow(f.state).value).state, 'reserved');
+  rebind(f.state);
+  held.resolve(parent);
+  await Promise.all([...gateway.inFlight]);
   assert.deepEqual(events.posts, []);
   await pass(gateway);
+  assert.deepEqual(events.posts.map(post => post.content), [endingText('5551')]);
   assert.equal(noticeRow(f.state), undefined);
+});
+
+test('an ending notice spends five tries across real Gateway start and reconnect entrypoints', { timeout: 30000 }, async t => {
+  const f = setup(t);
+  const { events, start, boot } = simulation(t, f);
+  admit(f);
+  rebind(f.state);
+  events.send = () => { throw Object.assign(new Error('denied'), { status: 403 }); };
+  const initial = start();
+  await pass(initial);
+  await pass(initial);
+  assert.equal(events.posts.length, 1);
+  await initial.stop();
+  const gateway = await boot();
+  await Promise.all([...gateway.inFlight]);
+  assert.equal(events.posts.length, 2);
+  for (let cycle = 0; cycle < 4; cycle++) {
+    gateway.pauseConnection('test disconnect');
+    await gateway.onTransportReconnect('resume');
+    await Promise.all([...gateway.inFlight]);
+    assert.equal(events.posts.length, Math.min(cycle + 3, 5));
+  }
+  assert.deepEqual(events.posts.map(post => post.content), Array(5).fill(endingText('5551')));
+  assert.equal(new Set(events.posts.map(post => post.nonce)).size, 1);
+  assert.equal(endedStatus(f.state)?.noticeStatus, 'exhausted');
+  assert.equal(endedStatus(f.state)?.noticeTries, 5);
+  assert.equal(events.logs.filter(line => line.includes('could not post the ended answer notice after five tries')).length, 1);
+});
+
+test('an unknown ending write is not replayed after restart', { timeout: 30000 }, async t => {
+  const f = setup(t);
+  const { events, start, restart } = simulation(t, f);
+  admit(f);
+  rebind(f.state);
+  events.send = () => { throw new Error('connection reset after request'); };
+  let gateway = start();
+  await pass(gateway);
+  assert.equal(endedStatus(f.state)?.noticeStatus, 'unknown');
+  gateway = await restart(gateway);
+  await pass(gateway);
+  assert.deepEqual(events.posts.map(post => post.content), [endingText('5551')]);
+});
+
+for (const global of [false, true]) {
+  test(`a shared ${global ? 'global' : 'destination'} wait spends neither answer notice's try`, { timeout: 30000 }, async t => {
+    const f = setup(t);
+    const { events, start } = simulation(t, f);
+    admit(f);
+    rebind(f.state);
+    const nextId = '733000002';
+    attemptAtMinute(f, admit(f, nextId, '5552'));
+    extendNoticeWait(f.state, global ? 'other-channel' : 'channel', START + 1000, START, global);
+    const gateway = start();
+    await pass(gateway);
+    assert.deepEqual(events.posts, []);
+    assert.equal(endedStatus(f.state)?.noticeTries, 0);
+    assert.equal(noticeRow(f.state, nextId), undefined);
+    await advance(t, gateway, 1000);
+    assert.deepEqual(events.posts.map(post => post.content).sort(), [endingText('5551'), noticeText('5552')].sort());
+  });
+}
+
+for (const first of [true, false]) {
+  test(`a ${first ? 'first' : 'ending'} answer notice shares a rate limit with other notice senders`, { timeout: 30000 }, async t => {
+    const f = setup(t);
+    const { events, start } = simulation(t, f);
+    const answer = admit(f);
+    if (first) attemptAtMinute(f, answer);
+    else rebind(f.state);
+    events.send = () => {
+      throw Object.assign(new Error('limited'), { status: 429, retryAfterMs: 4000, global: !first });
+    };
+    await pass(start());
+    assert.equal(noticeWait(f.state, 'channel'), START + 4000);
+    assert.equal(noticeWait(f.state, 'unrelated-destination'), first ? 0 : START + 4000);
+  });
+}
+
+test('the sender uses the shared notice outcome vocabulary', { timeout: 30000 }, () => {
+  const { ANSWER_NOTICE_OUTCOMES } = require('../dist/state/decision/answer-notice-outcome');
+  const source = fs.readFileSync(require.resolve('../src/discord/unrecorded-answer-notice'), 'utf8');
+  for (const [name, wire] of Object.entries(ANSWER_NOTICE_OUTCOMES)) {
+    assert.match(source, new RegExp(`\\bOUTCOME\\.${name}\\b`));
+    assert.doesNotMatch(source, new RegExp("['\"`]" + wire + "['\"`]"));
+  }
 });
 
 test('repair while the parent lookup is pending suppresses the outdated notice', { timeout: 30000 }, async t => {

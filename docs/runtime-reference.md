@@ -703,6 +703,10 @@ and long errors are shortened. Once a parent notice is attempted, `noticeStatus`
 `posted`, `retrying`, `exhausted` or `unknown`. An unreadable notice reservation shows
 `unreadable` while the failed click remains visible. The click does not block rebind or unbind.
 
+After recovery records that a binding was replaced or removed, both commands list the click under
+`endedDeletedDecisionAnswers` with its reason, ending time, notice status and try count.
+An `unknown` notice may have been posted. An `exhausted` notice used all five tries without posting.
+
 `compact-store`, run as the README describes, opens the store to copy it, opens that copy
 read-write to remove the repeated receipts, opens the store and its compacted copy read-only to
 check the result, and opens the compacted copy once more as this release would. A store, journal
@@ -1999,12 +2003,16 @@ retry an unknown outcome while it has tries left.
 
 Recovery stops when it records the answer or when the click's original binding is removed or
 replaced by an unbind, rebind or handoff. Once that binding ends, answer admission refuses the
-saved binding as stale and recovery passes cannot record the answer. The click and its answer
-do not transfer to the new owner. Recovery removes any failure entry and notice reservation. The Gateway logs the
-click ID and deleted thread ID once per run when the binding ends, even when the click had no
-failure entry. If the `unbind` command removes a failure entry for the binding it ended, it
-prints the retirement line to the person who ran it. A running Gateway writes its own line on
-its next pass.
+saved binding as stale and recovery passes cannot record the answer. The answer is dropped.
+The Gateway records and logs the ending once per click, including clicks with no failure entry.
+The `unbind` command can record and print the ending itself. The Gateway posts the notice in
+the original parent channel at its next recovery pass, start or reconnect.
+
+The notice explains why the answer was dropped, even if the Gateway already posted a notice
+that it was still trying. A first notice that has yet to send is skipped. Failed ending notices
+get up to five tries at Gateway starts or reconnects, with one log line if all tries fail.
+An uncertain send ends the retries. Both notices honor the destination and global rate-limit
+waits shared with other delivery notices. Waiting for an existing limit uses no try.
 
 When recovery records the answer and removes the failure row, the log gives the duration and
 failure count. If removal fails, the answer stays recorded and both status commands omit the

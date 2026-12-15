@@ -1231,6 +1231,10 @@ class SurfaceState {
     return require('../dist/state/decision/deleted-answer-failures').recordDeletedAnswerFailure(this, answer, error, now);
   }
 
+  endDeletedAnswerRecovery(click, now) {
+    return require('../dist/state/decision/deleted-answer-failures').endDeletedAnswerRecovery(this, click, now);
+  }
+
   retireDeletedAnswerFailures(channelId, onUnreadableNotice) {
     return require('../dist/state/decision/deleted-answer-failures').retireDeletedAnswerFailures(this, channelId, onUnreadableNotice);
   }

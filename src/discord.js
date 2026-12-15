@@ -60,7 +60,7 @@ const { createGatewayLifecycleHandlers } = require('./discord/lifecycle');
 const { guardListener, scheduleMicrotask, scheduleTimeout } = require('./scheduled-callback');
 const { HANDOFF_NOT_RUN, createRecoveryHandoff } = require('./discord/recovery-handoff');
 const { createDeletedAnswerRetry } = require('./discord/deleted-answer-retry');
-const { startUnrecordedAnswerNotice } = require('./discord/unrecorded-answer-notice');
+const { startUnrecordedAnswerNotice, flushEndedAnswerNotices } = require('./discord/unrecorded-answer-notice');
 const { RECOVERY_POLICIES } = require('./discord/recovery-policy');
 const { createNotSubmittedFollowUp } = require('./discord/not-submitted-follow-up');
 const { readNoticeHistory } = require('./discord/notice-history');
@@ -846,10 +846,12 @@ class DiscordGateway {
   }
 
   setTransportReady(ready) {
+    const wasReady = this.canSendDeliveryNotice();
     this.transportReady = ready;
     this.refusedThreadRecovery.transportChanged();
     this.townHallHoldRecovery.transportChanged();
     if (this.canSendDeliveryNotice()) {
+      if (!wasReady) flushEndedAnswerNotices(this, waitForRecoveryOperation, { retry: true });
       this.notSubmittedFollowUp.schedule.arm(Date.now());
       this.reconnectThreadDiscovery.wake();
     } else this.notSubmittedFollowUp.schedule.clear();
@@ -2075,6 +2077,8 @@ class DiscordGateway {
       if (retiredOnly) throw error;
       this.handOffDecisionRecovery(channelIds, error);
       return [];
+    }).finally(() => {
+      flushEndedAnswerNotices(this, waitForRecoveryOperation, { signal: controller.signal });
     });
     this.decisionRecoveryPromise = tracked;
     this.inFlight.add(tracked);

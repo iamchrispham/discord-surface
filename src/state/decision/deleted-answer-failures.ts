@@ -1,7 +1,9 @@
 import { escapeCodePoint, isHiddenCodePoint } from '../../hidden-characters';
 import { caughtText } from '../../discord/recovery-fetch';
 import { activeBindingMatches, bindingIdentity, parseJson, validText, type BindingIdentity } from '../interaction/origin';
-import { DECISION_RECEIPT_KINDS, type DecisionBinding, type DecisionClick, type DecisionStateStore, type RetiredDecisionAnswer } from './types';
+import { ANSWER_NOTICE_OUTCOMES, type AnswerNoticeOutcome } from './answer-notice-outcome';
+import { recordEndedAnswerInTransaction } from './ended-answer-notice';
+import { DECISION_RECEIPT_KINDS, type DecisionBinding, type DecisionClick, type DecisionRecoveryClicks, type DecisionStateStore, type RetiredDecisionAnswer } from './types';
 
 const PREFIX = 'deleted-decision-answer-failure:';
 const HOUR = 3_600_000;
@@ -10,7 +12,8 @@ const NOTICE_PREFIX = 'unrecorded-decision-answer-notice:';
 export const UNRECORDED_ANSWER_NOTICE_DELAY_MS = 60_000;
 const NOTICE_TRIES = 5;
 const NOTICE_STATE = {
-  RESERVED: 'reserved', POSTED: 'posted', UNKNOWN: 'unknown', RETRYING: 'retrying', EXHAUSTED: 'exhausted'
+  RESERVED: 'reserved', POSTED: ANSWER_NOTICE_OUTCOMES.POSTED, UNKNOWN: ANSWER_NOTICE_OUTCOMES.UNKNOWN,
+  RETRYING: 'retrying', EXHAUSTED: 'exhausted'
 } as const;
 type NoticeState = typeof NOTICE_STATE[keyof typeof NOTICE_STATE];
 const UNREADABLE_NOTICE = 'unreadable';
@@ -23,10 +26,9 @@ interface Notice {
   state: NoticeState;
 }
 
-type NoticeOutcome = { kind: 'posted' | 'unknown' | 'skipped' } | { kind: 'not_sent'; retryAt?: number };
-
 type NoticeRetirementStore = DecisionStateStore & {
   listOwedFailureNoticeIds(options: { messageIds: string[]; includeUnsettledParent: true }): string[];
+  listDecisionRecoveryClicks(): DecisionRecoveryClicks;
 };
 
 interface Failure {
@@ -53,14 +55,6 @@ export interface DeletedAnswerFailureReport {
   bindingEnded?: boolean;
   retirement?: DeletedAnswerRetirement | null;
   firstFailedAt?: number;
-}
-
-const unbindRetirements = new WeakMap<object, Set<string>>();
-
-export function takeUnbindRetirements(state: object): Set<string> | undefined {
-  const retired = unbindRetirements.get(state);
-  unbindRetirements.delete(state);
-  return retired;
 }
 
 function failureFrom(value: unknown): Failure | null {
@@ -92,7 +86,7 @@ function identifies(failure: Pick<Failure, 'interactionId' | 'threadId'>): strin
   return `Decision click ${failure.interactionId} in deleted thread ${failure.threadId}`;
 }
 
-export function deletedAnswerRetirement(interactionId: string, threadId: string): DeletedAnswerRetirement {
+function deletedAnswerRetirement(interactionId: string, threadId: string): DeletedAnswerRetirement {
   return { interactionId, line: `${identifies({ interactionId, threadId })}: recovery ended because its binding was replaced or removed` };
 }
 
@@ -167,16 +161,16 @@ export function authorizeUnrecordedAnswerNotice(state: DecisionStateStore, id: s
   return !!notice && noticeBindingCurrent(state, notice.binding) && !answerIsRecorded(state, id);
 }
 
-export function settleUnrecordedAnswerNotice(state: DecisionStateStore, id: string, attempt: number, outcome: NoticeOutcome): boolean {
+export function settleUnrecordedAnswerNotice(state: DecisionStateStore, id: string, attempt: number, outcome: AnswerNoticeOutcome): boolean {
   return state.transaction(() => {
     const notice = activeNoticeAttempt(state, id, attempt);
     if (!notice) return false;
-    if (outcome.kind === 'skipped') {
+    if (outcome.kind === ANSWER_NOTICE_OUTCOMES.SKIPPED) {
       writeNotice(state, id, { ...notice, tries: notice.tries - 1, state: NOTICE_STATE.RETRYING });
       return false;
     }
-    const exhausted = outcome.kind === 'not_sent' && notice.tries === NOTICE_TRIES;
-    const next = outcome.kind === 'not_sent'
+    const exhausted = outcome.kind === ANSWER_NOTICE_OUTCOMES.NOT_SENT && notice.tries === NOTICE_TRIES;
+    const next = outcome.kind === ANSWER_NOTICE_OUTCOMES.NOT_SENT
       ? { state: exhausted ? NOTICE_STATE.EXHAUSTED : NOTICE_STATE.RETRYING, retryAt: outcome.retryAt }
       : { state: outcome.kind };
     writeNotice(state, id, { ...notice, ...next });
@@ -198,11 +192,32 @@ export function clearSettledUnrecordedAnswerNotice(state: NoticeRetirementStore,
 }
 
 function retireIfBindingChanged(state: DecisionStateStore, key: string, failure: Failure | null,
-  binding: DecisionBinding | null): { retirement: DeletedAnswerRetirement | null } | null {
+  binding: DecisionBinding | null, now: number): { retirement: DeletedAnswerRetirement | null } | null {
   if (activeBindingMatches(binding, failure?.binding)) return null;
   const removed = state.db.prepare('DELETE FROM meta WHERE key=? RETURNING 1').all(key).length > 0;
   if (!removed) return null;
-  return { retirement: failure?.binding ? deletedAnswerRetirement(failure.interactionId, failure.threadId) : null };
+  const retirement = failure?.binding && validText(failure.binding.guildId)
+    ? endAnswerInTransaction(state, failure.interactionId, failure.threadId, failure.binding, now) : null;
+  return { retirement };
+}
+
+function endAnswerInTransaction(state: DecisionStateStore, interactionId: string, threadId: string,
+  binding: BindingIdentity, now: number): DeletedAnswerRetirement | null {
+  const inserted = recordEndedAnswerInTransaction(state,
+    { interactionId, threadId, parentChannelId: binding.channelId, guildId: binding.guildId }, now);
+  state.db.prepare('DELETE FROM meta WHERE key=?').all(PREFIX + interactionId);
+  clearUnrecordedAnswerNotice(state, interactionId);
+  return inserted ? deletedAnswerRetirement(interactionId, threadId) : null;
+}
+
+function endStaleClickInTransaction(state: DecisionStateStore, click: DecisionClick, now: number): DeletedAnswerRetirement | null {
+  if (activeBindingMatches(state.getBinding(click.binding.channelId), click.binding) ||
+      answerIsRecorded(state, click.interactionId)) return null;
+  return endAnswerInTransaction(state, click.interactionId, click.channelId, click.binding, now);
+}
+
+export function endDeletedAnswerRecovery(state: DecisionStateStore, click: DecisionClick, now: number): DeletedAnswerRetirement | null {
+  return state.transaction(() => endStaleClickInTransaction(state, click, now));
 }
 
 export function recordDeletedAnswerFailure(state: DecisionStateStore, answer: RetiredDecisionAnswer, error: unknown,
@@ -219,12 +234,11 @@ export function recordDeletedAnswerFailure(state: DecisionStateStore, answer: Re
     const [row] = state.db.prepare('SELECT value FROM meta WHERE key=?').all(key);
     const saved = failureFrom(row?.value);
     const binding = state.getBinding(parentChannelId);
-    const removal = row ? retireIfBindingChanged(state, key, saved, binding) : null;
-    const retirement = removal?.retirement ?? null;
     if (!activeBindingMatches(binding, click.binding)) {
+      const retirement = endAnswerInTransaction(state, interactionId, threadId, click.binding, now);
       return { owed: false, line: null, bindingEnded: true, retirement };
     }
-    const old = removal ? null : saved;
+    const old = activeBindingMatches(binding, saved?.binding) ? saved : null;
     const hourly = old !== null && now - old.hourlyAt >= HOUR;
     const changed = old !== null && lastError !== old.lastError && (old.changedAt === null || now - old.changedAt >= HOUR);
     const log = !old || hourly || changed;
@@ -239,7 +253,7 @@ export function recordDeletedAnswerFailure(state: DecisionStateStore, answer: Re
     state.db.prepare('INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
       .all(key, JSON.stringify(failure));
     const event = old ? `still failing after ${duration(failure, now)}` : 'answer not recorded';
-    return { owed: true, line: log ? `${identifies(failure)}: ${event}: ${lastError}` : null, retirement,
+    return { owed: true, line: log ? `${identifies(failure)}: ${event}: ${lastError}` : null,
       firstFailedAt: failure.firstFailedAt };
   });
 }
@@ -299,23 +313,28 @@ function retireUnrecordedAnswerNotices(state: NoticeRetirementStore, channelId?:
 export function retireDeletedAnswerFailures(state: NoticeRetirementStore, channelId?: string,
   onUnreadableNotice?: () => void): DeletedAnswerRetirement[] {
   const hasFailures = state.db.prepare('SELECT 1 FROM meta WHERE key GLOB ? LIMIT 1').all(PREFIX + '*').length > 0;
-  const retired = hasFailures ? state.transaction(() => {
+  const retired = hasFailures || channelId !== undefined ? state.transaction(() => {
     state.db.prepare(`DELETE FROM meta WHERE key GLOB ? AND ${answerRecorded}`)
       .all(PREFIX + '*', DECISION_RECEIPT_KINDS.CANONICAL_IMPORT, PREFIX.length + 1);
     const parent = `CASE WHEN json_valid(value) THEN json_extract(value,'$.parentChannelId') END`;
     const channel = channelId === undefined ? '' : `AND ${parent}=?`;
-    return state.db.prepare(`SELECT key, value, ${parent} AS parent FROM meta WHERE key GLOB ? ${channel}`)
+    const now = Date.now();
+    const retired = state.db.prepare(`SELECT key, value, ${parent} AS parent FROM meta WHERE key GLOB ? ${channel}`)
       .all<{ key: string; value: unknown; parent: unknown }>(PREFIX + '*', ...(channelId === undefined ? [] : [channelId])).flatMap(row => {
         const binding = typeof row.parent === 'string' ? state.getBinding(row.parent) : null;
-        const retirement = retireIfBindingChanged(state, row.key, failureFrom(row.value), binding)?.retirement;
+        const retirement = retireIfBindingChanged(state, row.key, failureFrom(row.value), binding, now)?.retirement;
         return retirement ? [retirement] : [];
       });
+    if (channelId !== undefined && state.db.prepare('SELECT 1 FROM receipts WHERE kind=? LIMIT 1')
+      .all(DECISION_RECEIPT_KINDS.THREAD_RETIREMENT).length) {
+      for (const { click } of state.listDecisionRecoveryClicks().retired) {
+        if (click.binding.channelId !== channelId) continue;
+        const retirement = endStaleClickInTransaction(state, click, now);
+        if (retirement) retired.push(retirement);
+      }
+    }
+    return retired;
   }) : [];
-  if (channelId !== undefined && retired.length) {
-    const logged = unbindRetirements.get(state) ?? new Set<string>();
-    for (const { interactionId } of retired) logged.add(interactionId);
-    unbindRetirements.set(state, logged);
-  }
   retireUnrecordedAnswerNotices(state, channelId, onUnreadableNotice);
   return retired;
 }
