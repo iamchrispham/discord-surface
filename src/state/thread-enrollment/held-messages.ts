@@ -1,4 +1,4 @@
-import type { SqlRow, ThreadBinding, ThreadEnrollmentState } from './contracts';
+import { THREAD_RECEIPT_KINDS, type SqlRow, type ThreadBinding, type ThreadEnrollmentState } from './contracts';
 
 const { heldBindingFence, heldMessageDisposition } = require('../../../src/state/thread-enrollment/held-message-disposition') as {
   heldBindingFence(transition: { intakeCutoff: string | null } | null): string;
@@ -7,9 +7,9 @@ const { heldBindingFence, heldMessageDisposition } = require('../../../src/state
 const { threadBindingTransition } = require('../../../src/state/thread-enrollment/binding-transition') as {
   threadBindingTransition(db: ThreadEnrollmentState['db'], binding: ThreadBinding): { intakeCutoff: string | null } | null;
 };
-const { heldMessageRejection, recordIntakeRejection } = require('../../../src/state/intake-rejection') as {
-  heldMessageRejection(state: Store, channelId: string, threadId: string, id: string, throughId?: string): string | null;
-  recordIntakeRejection(state: ThreadEnrollmentState, input: Record<string, unknown>): void;
+const { findHeldMessageRejection, readHeldMessageRejections } = require('../../../src/state/intake-rejection') as {
+  findHeldMessageRejection(rows: HeldMessageRejection[], id: string, throughId?: string): string | null;
+  readHeldMessageRejections(state: Store, channelId: string, threadId: string): HeldMessageRejection[];
 };
 
 const KEY_PREFIX = 'held-thread:';
@@ -39,6 +39,12 @@ interface HeldEntry {
 
 export interface HeldDrop extends HeldEntry {
   threadId: string;
+  reason: string;
+}
+
+interface HeldMessageRejection {
+  first: string;
+  last: string | null;
   reason: string;
 }
 
@@ -163,18 +169,19 @@ function writeHeldThread(state: Store, threadId: string, parentChannelId: string
 }
 
 export function recordHeldDrop(state: ThreadEnrollmentState, threadId: string, channelId: string,
-  binding: ThreadBinding | null, entry: HeldEntry, reason: string): HeldDrop | null {
-  if (heldMessageRejection(state, channelId, threadId, entry.id, entry.throughId)) return null;
-  recordIntakeRejection(state, {
-    id: entry.id, channelId, deliveryChannelId: threadId, reason, ready: false,
-    held: { heldGeneration: entry.generation, generation: binding?.generation ?? null,
-      ...(entry.throughId ? { heldThroughId: entry.throughId } : {}) }
+  binding: ThreadBinding | null, entry: HeldEntry, reason: string, rejections: HeldMessageRejection[]): HeldDrop | null {
+  if (findHeldMessageRejection(rejections, entry.id, entry.throughId)) return null;
+  state.receipt(null, THREAD_RECEIPT_KINDS.HELD_DROP, {
+    discordId: entry.id, channelId, deliveryChannelId: threadId, reason, ready: false,
+    heldGeneration: entry.generation, generation: binding?.generation ?? null,
+    ...(entry.throughId ? { heldThroughId: entry.throughId } : {})
   });
+  rejections.push({ first: entry.id, last: entry.throughId ?? null, reason });
   return { ...entry, threadId, reason };
 }
 
 export function settleHeldThread(state: ThreadEnrollmentState, record: HeldThread, binding: ThreadBinding | null,
-  dropped: HeldDrop[]): HeldEntry[] {
+  dropped: HeldDrop[], rejections?: HeldMessageRejection[]): HeldEntry[] {
   const cutoff = heldBindingFence(binding?.active ? threadBindingTransition(state.db, binding) : null);
   const remaining: HeldEntry[] = [];
   for (const entry of record.entries) {
@@ -185,8 +192,9 @@ export function settleHeldThread(state: ThreadEnrollmentState, record: HeldThrea
     }
     const last = entry.throughId;
     const keepTail = last && !heldMessageDisposition(last, entry.generation, binding, cutoff);
+    rejections ??= readHeldMessageRejections(state, record.parentChannelId, record.threadId);
     const drop = recordHeldDrop(state, record.threadId, record.parentChannelId, binding,
-      keepTail ? { ...entry, throughId: cutoff } : entry, reason);
+      keepTail ? { ...entry, throughId: cutoff } : entry, reason, rejections);
     if (drop) dropped.push(drop);
     if (keepTail) remaining.push({ ...entry, id: (BigInt(cutoff) + 1n).toString() });
   }

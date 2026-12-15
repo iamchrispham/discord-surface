@@ -5,6 +5,7 @@ const path = require('node:path');
 const test = require('node:test');
 const { readHeldThread, rememberHeldThread } = require('../dist/state/thread-enrollment/held-messages');
 const { heldMessageRejection } = require('../src/state/intake-rejection');
+const { THREAD_RECEIPT_KINDS } = require('../src/state/thread-enrollment');
 const { setup, drain, setMessages, failChildLookup, leaveHeld, SUCCESSOR } = require('./thread-held-message-fixture');
 const { NATIVE } = require('./issue-thread-fixture');
 
@@ -23,8 +24,8 @@ const ordinaryHandoff = (state, parent) => {
     nativeProof: { ...identity, file: path.join(parent.workspace, 'successor.jsonl'), workspace: parent.workspace }
   });
 };
-const dropReceipts = (state, threadId) => state.listReceiptsOfKind('intake-rejected').map(row => JSON.parse(row.detail))
-  .filter(receipt => receipt.deliveryChannelId === threadId && Object.hasOwn(receipt, 'heldGeneration'));
+const dropReceipts = (state, threadId) => state.listReceiptsOfKind(THREAD_RECEIPT_KINDS.HELD_DROP)
+  .map(row => JSON.parse(row.detail)).filter(receipt => receipt.deliveryChannelId === threadId);
 const intake = (f, message) => f.listeners.get('messageCreate')(message);
 
 test('failed enrollment keeps the saved hold bounded through 10,000 messages', { timeout: 45000 }, async t => {
@@ -163,7 +164,7 @@ test('the range cap preserves recent generations and denies unknown provenance w
 test('a prior range receipt covering the first ID does not erase a longer drop', OPTIONS, async t => {
   const f = setup(t);
   const parent = f.state.getBinding(f.parent.id);
-  f.state.receipt(null, 'intake-rejected', {
+  f.state.receipt(null, THREAD_RECEIPT_KINDS.HELD_DROP, {
     discordId: '2200', heldThroughId: '2201', heldGeneration: 1, channelId: f.parent.id,
     deliveryChannelId: f.child.id, reason: 'held-binding-generation-changed'
   });

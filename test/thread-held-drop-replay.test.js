@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const { readHeldThread } = require('../dist/state/thread-enrollment/held-messages');
+const { THREAD_RECEIPT_KINDS } = require('../src/state/thread-enrollment');
 const { setup, drain, leaveHeld, SUCCESSOR } = require('./thread-held-message-fixture');
 
 const OPTIONS = { timeout: 8000 };
@@ -23,8 +24,9 @@ for (const stickerOnly of [true, false]) {
     await live.gateway.stop();
     const original = receiptsFor(live.state, held.id);
     assert.equal(original.length, 1);
-    assert.equal(original[0].kind, 'intake-rejected');
+    assert.equal(original[0].kind, THREAD_RECEIPT_KINDS.HELD_DROP);
     assert.equal(JSON.parse(original[0].detail).heldGeneration, parent.generation);
+    assert.equal(live.state.hasIntakeEvidence(held.id), false);
 
     const fresh = f.message('2030');
     f.setActive([f.child]);
@@ -51,6 +53,7 @@ test('a held drop seen before any enrollment keeps its original receipt', OPTION
   live.state.unbind(f.parent.id);
   const original = receiptsFor(live.state, held.id);
   assert.equal(original.length, 1);
+  assert.equal(original[0].kind, THREAD_RECEIPT_KINDS.HELD_DROP);
   f.listeners.get('messageCreate')(held);
   await drain(live);
   assert.deepEqual(receiptsFor(live.state, held.id), original);

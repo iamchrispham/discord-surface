@@ -24,7 +24,9 @@ test('held message release and rejection have one route each', () => {
     'state/intake-rejection.js: state.receipt(null, INTAKE_REJECTED, {'
   ]);
   assert.deepEqual(matches(/^\s*recordIntakeRejection\([^)]*\{/), [
-    'state/message-intake.js: recordIntakeRejection(this, {',
-    'state/thread-enrollment/held-messages.ts: recordIntakeRejection(state, {'
+    'state/message-intake.js: recordIntakeRejection(this, {'
+  ]);
+  assert.deepEqual(matches(/\.receipt\(null, THREAD_RECEIPT_KINDS\.HELD_DROP,/), [
+    'state/thread-enrollment/held-messages.ts: state.receipt(null, THREAD_RECEIPT_KINDS.HELD_DROP, {'
   ]);
 });

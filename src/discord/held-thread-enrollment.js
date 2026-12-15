@@ -3,7 +3,7 @@
 const { forgetHeldThread, listHeldThreads, readHeldThread, recordHeldDrop, rememberHeldThread, settleHeldThread, HELD_THREAD_LIMIT, HELD_MESSAGE_LIMIT } =
   require('../../dist/state/thread-enrollment/held-messages');
 const { caughtError } = require('./recovery-fetch');
-const { heldMessageRejection } = require('../state/intake-rejection');
+const { findHeldMessageRejection, readHeldMessageRejections } = require('../state/intake-rejection');
 const { heldBindingFence, heldDropLog, heldMessageDisposition } = require('../state/thread-enrollment/held-message-disposition');
 
 function heldThreadWaiting(gateway, threadId) {
@@ -43,9 +43,13 @@ function reconcileHeldMessages(gateway, threadId, parentChannelId, waiting = hel
     const ownsHold = record?.parentChannelId === parentChannelId;
     const enrolled = (ownsHold || waiting.length) &&
       (state.getBinding(threadId)?.active || state.getThreadEnrollment(threadId));
+    const checksArrival = binding?.active && message;
+    const checksWaiting = !enrolled || transferred;
+    const rejections = ownsHold || (checksWaiting && waiting.length) || checksArrival
+      ? readHeldMessageRejections(state, parentChannelId, threadId) : [];
     let trigger = null;
     if (ownsHold) {
-      const eligible = settleHeldThread(state, record, binding, dropped);
+      const eligible = settleHeldThread(state, record, binding, dropped, rejections);
       if (enrolled) {
         const remaining = readHeldThread(state, threadId);
         if (remaining) forgetHeldThread(state, remaining);
@@ -56,17 +60,17 @@ function reconcileHeldMessages(gateway, threadId, parentChannelId, waiting = hel
       }
     }
     const rejects = (id, generation, fromMemory = false) => {
-      if (heldMessageRejection(state, parentChannelId, threadId, id)) return true;
+      if (findHeldMessageRejection(rejections, id)) return true;
       if (fromMemory && stopping) return false;
       const reason = heldMessageDisposition(id, generation, binding, fence);
       if (!reason) return false;
-      const drop = recordHeldDrop(state, threadId, parentChannelId, binding, { id, generation }, reason);
+      const drop = recordHeldDrop(state, threadId, parentChannelId, binding, { id, generation }, reason, rejections);
       if (drop) dropped.push(drop);
       return true;
     };
-    const eligible = !enrolled || transferred
+    const eligible = checksWaiting
       ? waiting.filter(item => !rejects(item.id, item.binding.generation, true)) : [];
-    const rejected = Boolean(binding?.active && message && rejects(message.id, binding.generation));
+    const rejected = Boolean(checksArrival && rejects(message.id, binding.generation));
     return { binding, transition, eligible, trigger, rejected };
   });
   for (const drop of dropped) gateway.logger(heldDropLog(drop));

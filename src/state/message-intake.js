@@ -105,8 +105,9 @@ function createMessageIntakeHandlers({
       if (!bindingMatchesExpected(binding, expectedBinding)) return { accepted: false, stale: true, reason: 'stale-binding' };
       const handoffPaused = this.ordinaryHandoffPauses.has(authorityChannelId) ||
         this.getIntakeWatermark(authorityChannelId)?.detail === INTAKE_BOUNDARY_DETAILS.ORDINARY_HANDOFF;
-      const heldParentId = enrollment?.parentChannelId || threadParentId;
-      if (heldParentId || !route) {
+      const heldParentId = enrollment?.parentChannelId || threadParentId ||
+        (!route && this.getThreadEnrollment(event.channelId)?.parentChannelId);
+      if (heldParentId) {
         const heldRejection = heldMessageRejection(this, heldParentId, event.channelId, event.id);
         if (heldRejection) {
           if (enrollment) this.noteThreadMessage(enrollment.threadId, event.id, false, handoffPaused ? null : coverageId);

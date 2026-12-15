@@ -3,13 +3,14 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const { readHeldThread } = require('../dist/state/thread-enrollment/held-messages');
+const { THREAD_RECEIPT_KINDS } = require('../src/state/thread-enrollment');
 const { setup, drain, failChildLookup, leaveHeld, SUCCESSOR } = require('./thread-held-message-fixture');
 
 const OPTIONS = { timeout: 12000 };
 const intake = (f, message) => f.listeners.get('messageCreate')(message);
-const heldReceipts = (live, threadId) => live.state.listReceiptsOfKind('intake-rejected')
+const heldReceipts = (live, threadId) => live.state.listReceiptsOfKind(THREAD_RECEIPT_KINDS.HELD_DROP)
   .map(row => JSON.parse(row.detail))
-  .filter(row => row.deliveryChannelId === threadId && Object.hasOwn(row, 'heldGeneration'));
+  .filter(row => row.deliveryChannelId === threadId);
 
 function fillThreadLimit(f) {
   for (let i = 0; i < 100; i++) {
