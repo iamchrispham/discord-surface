@@ -144,6 +144,7 @@ const UNGUARDED_LISTENERS = {
   'src/discord/refused-thread-permission-cache.js': [['Events.Raw:onPacket', 'abort:inline'], 'only records cache invalidation or removes the observer'],
   'src/discord/refused-thread-recovery.js': [['abort:stop'], 'only aborts the scoped history request'],
   'src/discord/reply-context-fetch.js': [['abort:inline', 'abort:relayAbort'], 'only abort or resolve degraded'],
+  'src/discord/unrecorded-answer-notice.js': [['abort:abort'], 'only aborts the notice request'],
   'src/liaison-process.js': [['abort:abortHandler', 'data:onOutput', 'error:inline', 'exit:inline'], 'child process plumbing only settles or copies a bounded stdout prefix'],
   'src/native-transcript.ts': [['abort:abort', 'abort:onAbort', 'abort:relayAbort'], 'close the file handle and reject, or abort the scan'],
   'src/native/claude-identity.ts': [['abort:onAbort', 'close:onRequestClose', 'connect:onConnect', 'data:inline', 'end:inline', 'error:inline', 'error:inline',
@@ -292,6 +293,11 @@ const GUARDED_SITES = {
   'owner predecessor commit': `${HANDOFF}: the scheduled recheck still owns every waiting queue`,
   'owner predecessor recheck': `${HANDOFF}: a failed read keeps the predecessor and its waiting entries intact`,
   'pending handoff recovery poll': 'schedules the next poll before it reads',
+  'pending handoff channel read': 'the next poll reads the durable handoff rows again',
+  'pending handoff binding list': 'the next poll reloads the bindings, and known handoff channels can still be scheduled',
+  'thread discovery wake ${binding.channelId}': 'the next poll rechecks discovery for the binding',
+  'pending handoff binding check ${binding.channelId}': 'the next poll rechecks the binding and its durable readiness',
+  'deferred handoff recovery scheduling ${channelId}': 'the next poll can schedule the channel again from durable state',
   'queued owner work abort': 'settles the entry, and the message stays a candidate for the next reconciliation',
   'recovery hand-off': 'catches every failed task and queues it again until stop, which leaves it to the next startup\'s recovery',
   'refused thread discovery': 'the poll re-arms before discovery, and a failed read preserves the saved refusal schedule',
@@ -312,7 +318,9 @@ function guardedLabels(file) {
   const visit = node => {
     if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && GUARDED_CALLS.has(node.expression.text)) {
       const [label] = node.arguments;
-      labels.push(label && ts.isStringLiteralLike(label) ? label.text : `<label at ${path.relative(ROOT, file)}:${source.getLineAndCharacterOfPosition(node.getStart()).line + 1}>`);
+      if (label && ts.isStringLiteralLike(label)) labels.push(label.text);
+      else if (label && ts.isTemplateExpression(label)) labels.push(label.getText().slice(1, -1));
+      else labels.push(`<label at ${path.relative(ROOT, file)}:${source.getLineAndCharacterOfPosition(node.getStart()).line + 1}>`);
     }
     ts.forEachChild(node, visit);
   };
@@ -327,7 +335,7 @@ test('every guarded callback in src hands off the work it can strand or says why
     for (const label of guardedLabels(file)) labels.add(label);
   }
   assert.deepEqual([...labels].sort(), Object.keys(GUARDED_SITES).sort(),
-    'guarded callbacks changed. Give each a literal label and a GUARDED_SITES entry: the hand-off it uses, or why its failure strands no durable work.');
+    'guarded callbacks changed. Give each a literal or template label and a GUARDED_SITES entry: the hand-off it uses, or why its failure strands no durable work.');
 });
 
 const HANDS_OFF = 'hands off';
@@ -342,6 +350,10 @@ const LOGGED_CATCHES = {
   'src/discord/decision.ts': {
     'Decision click': 'the failed diagnostic write leaves the click on its own retry schedule',
     'Could not clear retired decision answer failures': 'the next recovery retries cleanup and status omits obsolete records'
+  },
+  'src/discord/unrecorded-answer-notice.js': {
+    'Decision click': 'a reservation failure leaves the answer retry scheduled',
+    'Decision click #2': 'a failed settlement leaves its reservation in place to prevent a duplicate'
   },
   'src/discord.js': {
     'message handling failed': HANDS_OFF,

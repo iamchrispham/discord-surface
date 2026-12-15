@@ -405,8 +405,11 @@ test('public hook startup blocks when its module or runtime build is missing', t
     fs.copyFileSync(path.join(path.dirname(CLI), 'state', owner), path.join(isolated, 'state', owner));
   }
   fs.copyFileSync(path.join(path.dirname(CLI), 'agent-message.js'), path.join(isolated, 'agent-message.js'));
+  fs.copyFileSync(path.join(path.dirname(CLI), 'runtime-build.js'), path.join(isolated, 'runtime-build.js'));
   result = run();
-  denied({ ...result, decision: JSON.parse(result.stdout).hookSpecificOutput }, /build is missing/);
+  const decision = JSON.parse(result.stdout).hookSpecificOutput;
+  denied({ ...result, decision });
+  assert.equal(decision.permissionDecisionReason, 'discord-surface agent message build is missing; run npm run build before starting');
   assert.equal(f.claims().length, 0);
 });
 

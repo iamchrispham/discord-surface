@@ -43,6 +43,7 @@ function createGatewayLifecycleHandlers({
     const startPromise = (async () => {
       this.connectionReport.start();
       this.consumer.clearMissingTranscripts();
+      this.state.startFailureNoticeRun();
       this.state.pruneExpiredTransportReceiptWaits();
       const token = readSecret(secretFile);
       this.discordToken = token;

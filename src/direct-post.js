@@ -1,25 +1,25 @@
 'use strict';
 
-try {
-  const {
-    readTextFile,
-    resolveAgentAddress,
-    requestIdFor,
-    resolveDedupeKey,
-    resolveDirectBinding,
-    runDirectPost,
-    runWatcherNoticePost
-  } = require('../dist/direct-post.js');
-  module.exports = {
-    readTextFile,
-    resolveAgentAddress,
-    requestIdFor,
-    resolveDedupeKey,
-    resolveDirectBinding,
-    runDirectPost,
-    runWatcherNoticePost
-  };
-} catch (error) {
-  if (error?.code !== 'MODULE_NOT_FOUND' || !String(error?.message || '').includes("Cannot find module '../dist/direct-post.js'")) throw error;
-  throw new Error('discord-surface direct post build is missing; run npm run build before starting', { cause: error });
-}
+const { loadRuntimeBuild } = require('./runtime-build');
+
+const {
+  readTextFile,
+  resolveAgentAddress,
+  requestIdFor,
+  resolveDedupeKey,
+  resolveDirectBinding,
+  runDirectPost,
+  runWatcherNoticePost
+} = loadRuntimeBuild(
+  require, __filename, '../dist/direct-post.js',
+  'discord-surface direct post build is missing; run npm run build before starting'
+);
+module.exports = {
+  readTextFile,
+  resolveAgentAddress,
+  requestIdFor,
+  resolveDedupeKey,
+  resolveDirectBinding,
+  runDirectPost,
+  runWatcherNoticePost
+};

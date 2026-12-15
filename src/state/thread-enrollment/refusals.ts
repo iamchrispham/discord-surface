@@ -5,6 +5,7 @@ import type { ThreadBinding, ThreadEnrollment, ThreadEnrollmentState, ThreadRefu
 const PREFIX = 'thread-access-refused:';
 const BUDGET_KEY = 'thread-refusal-budget';
 export const REFUSED_MESSAGE_PREFIX = 'thread-refusal-message:';
+export const REFUSED_MESSAGE_LIMITS = Object.freeze({ thread: 1_000, store: 5_000 });
 export const REFUSAL_MINUTE_MS = 60_000;
 export const REFUSAL_MAX_DELAY_MS = 60 * REFUSAL_MINUTE_MS;
 export const refusalDelay = (attempts: number): number =>

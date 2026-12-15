@@ -338,7 +338,7 @@ const messageDispatchHandlers = createMessageDispatchHandlers({ BindingError, St
 const transportReceiptHandlers = createTransportReceiptHandlers({
   assertText, BindingError, MESSAGE_STATES, INTERACTION_TRANSPORT, READINESS, bindingMatchesExpected,
   parseJson, TRANSPORT_RECEIPT_ATTEMPT, TRANSPORT_RECEIPT_OUTCOME, TRANSPORT_RECEIPT_OUTCOMES, NOT_SUBMITTED_NOTICE_RECEIPTS,
-  DISPATCH_FAILED_NOTICE_RECEIPTS, DISPATCH_CLAIM_RECEIPT, NATIVE_ACK_RECEIPT, discordNonce
+  DISPATCH_FAILED_NOTICE_RECEIPTS, DISPATCH_CLAIM_RECEIPT, NATIVE_ACK_RECEIPT, RECOVERY_LIMITS, discordNonce
 });
 
 function assertText(value, name, max = 512) {
@@ -1231,8 +1231,8 @@ class SurfaceState {
     return require('../dist/state/decision/deleted-answer-failures').recordDeletedAnswerFailure(this, answer, error, now);
   }
 
-  retireDeletedAnswerFailures(channelId) {
-    return require('../dist/state/decision/deleted-answer-failures').retireDeletedAnswerFailures(this, channelId);
+  retireDeletedAnswerFailures(channelId, onUnreadableNotice) {
+    return require('../dist/state/decision/deleted-answer-failures').retireDeletedAnswerFailures(this, channelId, onUnreadableNotice);
   }
 
   getTransportReceipt(messageId, transport = null) { return transportReceiptHandlers.getTransportReceipt.apply(this, arguments); }
@@ -1245,15 +1245,29 @@ class SurfaceState {
 
   pruneExpiredTransportReceiptWaits() { return transportReceiptHandlers.pruneExpiredTransportReceiptWaits.call(this); }
 
+  startFailureNoticeRun() { return transportReceiptHandlers.startFailureNoticeRun.call(this); }
+
   beginNotSubmittedNotice(messageId, detail) { return transportReceiptHandlers.beginNotSubmittedNotice.apply(this, arguments); }
 
   readFailureNoticeTarget(messageId) { return transportReceiptHandlers.readFailureNoticeTarget.apply(this, arguments); }
 
   readUnresolvedNotice(messageId, detail) { return transportReceiptHandlers.readUnresolvedNotice.apply(this, arguments); }
 
-  recordRecoveredNotice(messageId, detail, noticeMessageId) { return transportReceiptHandlers.recordRecoveredNotice.apply(this, arguments); }
+  recordRecoveredNotice(messageId, detail, noticeMessageId) {
+    const recorded = transportReceiptHandlers.recordRecoveredNotice.apply(this, arguments);
+    if (recorded && detail.failed === true && detail.parent === true) {
+      require('../dist/state/decision/deleted-answer-failures').clearSettledUnrecordedAnswerNotice(this, messageId);
+    }
+    return recorded;
+  }
 
-  recordNotSubmittedNoticeOutcome(messageId, outcome, detail = {}) { return transportReceiptHandlers.recordNotSubmittedNoticeOutcome.apply(this, arguments); }
+  recordNotSubmittedNoticeOutcome(messageId, outcome, detail = {}) {
+    const recorded = transportReceiptHandlers.recordNotSubmittedNoticeOutcome.apply(this, arguments);
+    if (recorded && detail.failed === true && detail.parent === true) {
+      require('../dist/state/decision/deleted-answer-failures').clearSettledUnrecordedAnswerNotice(this, messageId);
+    }
+    return recorded;
+  }
 
   listHeldNotSubmitted() { return transportReceiptHandlers.listHeldNotSubmitted.apply(this, arguments); }
 
