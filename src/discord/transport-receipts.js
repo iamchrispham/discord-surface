@@ -169,7 +169,7 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
           historySignal, Date.now() + gateway.recoveryTimeoutMs, () => historyDeadline.abort()
         );
       } catch (error) {
-        const rejection = historyRateLimit ?? error;
+        const rejection = historyRateLimit ?? caughtError(error);
         const { rateLimit } = classifyDiscordRecoveryResponse(rejection);
         if (rateLimit) throw new NoticeHistoryRateLimited(rejection, rateLimit);
         notStopped();
