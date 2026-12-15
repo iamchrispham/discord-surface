@@ -1950,8 +1950,9 @@ at most once per pass and continues with other clicks.
 Use `status` to find the error and restore access to the original question or answer store.
 Recovery retries the saved click. When the answer is recorded, the existing parent notice
 reports whether the session received it. The earlier reservation is cleared when the later notice
-is sent or ends with no tries left, including an unknown final outcome. The existing later notice
-can still retry an unknown outcome while it has tries left.
+is sent or its last try settles without a send confirmation, including an unknown final outcome.
+An in-flight try or a skipped try returned to the retry budget keeps the reservation. The existing
+later notice can still retry an unknown outcome while it has tries left.
 
 Recovery stops when it records the answer or when the click's original binding is removed or
 replaced by an unbind, rebind or handoff. Once that binding ends, answer admission refuses the

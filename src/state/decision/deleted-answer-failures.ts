@@ -26,7 +26,7 @@ interface Notice {
 type NoticeOutcome = { kind: 'posted' | 'unknown' | 'skipped' } | { kind: 'not_sent'; retryAt?: number };
 
 type NoticeRetirementStore = DecisionStateStore & {
-  listOwedFailureNoticeIds(options: { messageIds: string[] }): string[];
+  listOwedFailureNoticeIds(options: { messageIds: string[]; includeUnsettledParent: true }): string[];
 };
 
 interface Failure {
@@ -191,7 +191,7 @@ export function clearUnrecordedAnswerNotice(state: DecisionStateStore, id: strin
 export function clearSettledUnrecordedAnswerNotice(state: NoticeRetirementStore, id: string): void {
   try {
     if (state.db.prepare('SELECT 1 FROM meta WHERE key=?').all(NOTICE_PREFIX + id).length &&
-        !state.listOwedFailureNoticeIds({ messageIds: [id] }).length) clearUnrecordedAnswerNotice(state, id);
+        !state.listOwedFailureNoticeIds({ messageIds: [id], includeUnsettledParent: true }).length) clearUnrecordedAnswerNotice(state, id);
   } catch {
     // The retirement sweep retries a missed cleanup after the notice receipt commits.
   }
@@ -292,7 +292,7 @@ function retireUnrecordedAnswerNotices(state: NoticeRetirementStore, channelId?:
   }
   if (unreadable) onUnreadable?.();
   if (!candidates.length) return;
-  const owed = new Set(state.listOwedFailureNoticeIds({ messageIds: candidates }));
+  const owed = new Set(state.listOwedFailureNoticeIds({ messageIds: candidates, includeUnsettledParent: true }));
   for (const id of candidates) if (!owed.has(id)) clearUnrecordedAnswerNotice(state, id);
 }
 

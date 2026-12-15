@@ -538,6 +538,44 @@ for (const outcome of ['rejected', 'unknown']) {
   });
 }
 
+test('the sweep keeps a reservation through a held and refunded fifth repair try', { timeout: 10000 }, async t => {
+  const f = setup(t);
+  const { events, start } = simulation(t, f);
+  attemptAtMinute(f, admit(f));
+  const gateway = start();
+  await pass(gateway);
+  events.repaired = true;
+  events.send = () => { throw Object.assign(new Error('repair post refused'), { status: 403 }); };
+  await advance(t, gateway, 1000, 60_000, 600_000, 3_600_000);
+  assert.equal(events.posts.length, 5);
+  const reservation = noticeRow(f.state);
+  assert.ok(reservation);
+
+  t.mock.timers.setTime(Date.now() + 86_400_000);
+  const attempt = f.state.beginNotSubmittedNotice(ID, { failed: true, parentOnly: true });
+  assert.equal(attempt.started, true);
+  assert.equal(attempt.try, 5);
+  const options = { messageIds: [ID] };
+  assert.deepEqual(f.state.listOwedFailureNoticeIds(options), []);
+  f.state.retireDeletedAnswerFailures();
+  const duringTry = noticeRow(f.state);
+  assert.ok(f.state.recordNotSubmittedNoticeOutcome(ID, 'not_sent', {
+    failed: true, parent: true, attemptId: attempt.attemptId, skipped: true
+  }));
+  assert.deepEqual(f.state.listOwedFailureNoticeIds(options), [ID]);
+  f.state.retireDeletedAnswerFailures();
+  assert.deepEqual([duringTry, noticeRow(f.state)], [reservation, reservation],
+    'the in-flight and refunded tries both retain the original reservation');
+
+  events.send = null;
+  gateway.notSubmittedFollowUp.resendFailureNotice(f.state.getMessage(ID));
+  await Promise.all([...gateway.inFlight]);
+  await pass(gateway);
+  assert.deepEqual(f.state.listOwedFailureNoticeIds(options), []);
+  assert.equal(noticeRow(f.state), undefined);
+  assert.deepEqual(events.posts.map(post => post.content), [noticeText('5551'), ...Array(5).fill(successText('5551'))]);
+});
+
 test('the retirement sweep removes an exhausted repair reservation after a refused delete', { timeout: 10000 }, async t => {
   const f = setup(t);
   const { events, start } = simulation(t, f);
