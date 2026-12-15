@@ -169,12 +169,19 @@ The saved retry time survives restart. A global 429 pauses all automatic thread 
 If Discord supplies no retry time, the Gateway waits one minute. An attempt interrupted before
 its outcome is known keeps its reservation until the request deadline and rolling window have passed.
 
-If an automatic return reaches its 30-second deadline after making the thread pending, the
-first retry is due two minutes after that return started, 90 seconds after its deadline.
-Later waits double up to an hour. Each deadline is logged with the next scheduled try.
-The deadline count resets only when Discord refuses the thread again.
-After the tenth such deadline, automatic returns stop and the thread stays pending with its
-messages held. Both `status` and `status --all` list it under `readiness.refusedThreads`
+If an automatic return reaches its 30-second deadline after making the thread pending, its
+next try uses the existing refusal schedule, which advances for each refused or timed-out
+attempt. If the first scheduled attempt times out, the next try is due two minutes
+after it started (90 seconds after expiry). If a return times out after five earlier refused
+attempts, the next try is due one hour after it started (59 minutes 30 seconds after expiry).
+Each deadline is logged with the next scheduled try while deadline retries remain.
+
+The deadline count belongs to the refusal record. Another refusal before the thread becomes ready
+keeps the count. A ready return or thread retirement ends the record. A refusal after the thread
+became ready starts a new record with no deadlines counted.
+After the tenth deadline, automatic retries of the pending return stop and the thread holds its
+messages. A thread that becomes unavailable again follows the ordinary refusal schedule with its
+saved deadline count. Both `status` and `status --all` list the pending return under `readiness.refusedThreads`
 with the deadline count and the recovery command. When retries end, the entry shows
 `returnRetriesExhausted: true` with no next try. A Gateway start, a reconnect, or
 `recover --intake-channel-id <thread-id>` with the Gateway's state directory picks up the

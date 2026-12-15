@@ -49,6 +49,13 @@ function post(f, id, { live = false, history = true } = {}) {
   if (live) f.gateway.boundMessage(message);
 }
 
+async function postWithCachedDenial(f, id) {
+  const message = f.message(id, THREAD);
+  message.channel = { ...message.channel, permissionsFor: () => ({ has: () => false }) };
+  f.gateway.boundMessage(message);
+  await settle(f);
+}
+
 function pauseIntake(t, f, target) {
   const original = f.gateway.consumer.intakeMessage;
   const entered = Promise.withResolvers();
@@ -231,7 +238,7 @@ for (const outcome of ['refused', 'rate limit', 'deleted']) {
       assert.equal(f.boundary(THREAD).active, false);
       assert.equal(record(f), null);
     } else {
-      assert.equal(record(f).returnDeadlineAttempts, outcome === 'refused' ? undefined : 1);
+      assert.equal(record(f).returnDeadlineAttempts, 1);
       assert.equal(f.boundary(THREAD).state, outcome === 'refused' ? 'unavailable' : 'pending');
       assert.equal(record(f).attempts, saved.attempts + Number(outcome === 'refused'));
       if (outcome === 'rate limit') assert.equal(record(f).retryNotBefore.at, Date.now() + 30_000);
@@ -240,7 +247,7 @@ for (const outcome of ['refused', 'rate limit', 'deleted']) {
   });
 }
 
-test('a new refusal after ten deadlines gets its own return retries', options, async t => {
+test('a refusal after ten deadlines does not restart deadline retries', options, async t => {
   const { f } = await begin(t);
   post(f, '101');
   for (let attempt = 0; attempt < 10; attempt++) await expireReturn(t, f);
@@ -249,15 +256,64 @@ test('a new refusal after ten deadlines gets its own return retries', options, a
   f.fail({ kind: 'channel', id: THREAD, error: denied() });
   await f.gateway.beginReconnectRecovery('test access refused again');
   assert.equal(f.boundary(THREAD).state, 'unavailable');
-  assert.equal(record(f).returnDeadlineAttempts, undefined);
+  assert.equal(record(f).returnDeadlineAttempts, 10);
   f.fail(null);
 
   await expireReturn(t, f);
+  assert.equal(record(f).returnDeadlineAttempts, 10);
+  assert.equal(f.boundary(THREAD).state, 'pending');
+  const requests = f.calls.length;
+  await advance(t, f, 6 * 60 * MINUTE);
+  assert.equal(f.calls.length, requests);
+  assert.deepEqual(f.dispatched, []);
+});
+
+test('a live message denied by cached permissions keeps the pending return count', options, async t => {
+  const { f } = await begin(t);
+  post(f, '101');
+  await expireReturn(t, f);
+  const requests = f.calls.length;
+
+  await postWithCachedDenial(f, '102');
+  assert.equal(f.boundary(THREAD).state, 'unavailable');
+  assert.equal(record(f).reason, 'permission-check-failed');
+  assert.equal(f.calls.length, requests);
   assert.equal(record(f).returnDeadlineAttempts, 1);
+  assert.deepEqual(f.dispatched, []);
+});
+
+test('deadlines alternating with cached live denials stop after ten deadlines', options, async t => {
+  const { f } = await begin(t);
+  post(f, '101');
+  for (let index = 1; index <= 10; index++) {
+    await expireReturn(t, f);
+    if (index < 10) await postWithCachedDenial(f, String(101 + index));
+  }
+
+  assert.equal(record(f).returnDeadlineAttempts, 10);
+  assert.equal(f.boundary(THREAD).state, 'pending');
+  const requests = f.calls.length;
+  await advance(t, f, 6 * 60 * MINUTE);
+  assert.equal(f.calls.length, requests);
+  assert.deepEqual(f.dispatched, []);
+});
+
+test('a refusal after the thread becomes ready starts without a deadline count', options, async t => {
+  const { f } = await begin(t);
+  post(f, '101');
+  await expireReturn(t, f);
+  await postWithCachedDenial(f, '102');
+  assert.equal(record(f).returnDeadlineAttempts, 1);
+
   await advance(t, f, record(f).nextTryAt - Date.now());
   assert.equal(f.boundary(THREAD).state, 'ready');
-  assert.deepEqual(f.dispatched.map(message => message.id), ['101']);
   assert.equal(record(f), null);
+  assert.deepEqual(f.dispatched.map(message => message.id), ['101', '102']);
+
+  await postWithCachedDenial(f, '103');
+  assert.equal(f.boundary(THREAD).state, 'unavailable');
+  assert.equal(record(f).attempts, 0);
+  assert.equal(record(f).returnDeadlineAttempts, undefined);
 });
 
 test('a server error on a pending return keeps its three deadlines', options, async t => {

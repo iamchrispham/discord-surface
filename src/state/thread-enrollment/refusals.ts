@@ -201,7 +201,7 @@ export function endThreadRefusal({ db }: Database, threadId: string, destination
 }
 
 export function writeThreadRefusal(store: Database, threadId: string, binding: ThreadBinding, detail: string | null,
-  reason: ThreadRefusalReason, now: number, previous: ThreadRefusal | null, returnDeadlineAttempts: number | undefined): void {
+  reason: ThreadRefusalReason, now: number, previous: ThreadRefusal | null): void {
   const receipt = store.db.prepare('SELECT last_insert_rowid() AS id').get();
   put(store, PREFIX + threadId, {
     threadId, parentChannelId: binding.channelId, generation: binding.generation,
@@ -210,7 +210,7 @@ export function writeThreadRefusal(store: Database, threadId: string, binding: T
     nextTryAt: previous?.nextTryAt ?? (now + REFUSAL_MINUTE_MS),
     attempts: previous?.attempts ?? 0, lastTryAt: previous?.lastTryAt ?? null,
     lastTryTick: previous?.lastTryTick ?? null, attemptId: previous?.attemptId ?? null,
-    returnDeadlineAttempts, retryNotBefore: previous?.retryNotBefore
+    returnDeadlineAttempts: previous?.returnDeadlineAttempts, retryNotBefore: previous?.retryNotBefore
   } satisfies ThreadRefusal);
 }
 
