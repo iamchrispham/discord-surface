@@ -1,6 +1,6 @@
 import * as path from 'node:path';
 import { findCodexSessionFileAsync, matchesTranscriptFile } from '../native-transcript';
-import { TranscriptSearchCapacity } from './transcript-search-capacity';
+import { TranscriptSearchCapacity, type TranscriptSearchBlock } from './transcript-search-capacity';
 
 const { scheduleTimeout, guardListener } = require('../../src/scheduled-callback') as {
   scheduleTimeout: (label: string, callback: () => void, delay: number, logger?: (line: string) => void) => NodeJS.Timeout;
@@ -17,8 +17,8 @@ export interface MissingTranscript {
   root: string;
   since: number;
   searches: number;
-  nextSearchAt: number;
-  heldBack?: true;
+  nextSearchAt: number | null;
+  blockedBy?: TranscriptSearchBlock;
 }
 
 export interface TranscriptBinding {
@@ -30,6 +30,7 @@ interface Entry {
   nativeId: string;
   root: string;
   watchers: number;
+  observers: number;
   bindings: Map<string, number>;
   onFound: Set<() => void>;
   file: string | null;
@@ -38,8 +39,9 @@ interface Entry {
   delay: number;
   nextSearchAt: number;
   reported: boolean;
-  heldBack?: true;
+  waitingForCapacity: boolean;
   timer?: NodeJS.Timeout;
+  reportTimer?: NodeJS.Timeout;
   controller?: AbortController;
   searching?: Promise<void>;
 }
@@ -86,14 +88,14 @@ export class TranscriptSearch {
 
   private readonly find: typeof findCodexSessionFileAsync;
 
-  private attach(nativeId: string, root: string, binding?: TranscriptBinding): { key: string; entry: Entry; lease: TranscriptWatch } {
+  private attach(nativeId: string, root: string, binding: TranscriptBinding | undefined, observing: boolean): { key: string; entry: Entry; lease: TranscriptWatch } {
     root = path.resolve(root);
     const key = JSON.stringify(['codex', nativeId, root]);
     let existing = this.entries.get(key);
     if (!existing) {
       existing = {
-        nativeId, root, watchers: 0, bindings: new Map(), onFound: new Set(), file: null, since: Date.now(), searches: 0,
-        delay: FIRST_RETRY_MS, nextSearchAt: 0, reported: false
+        nativeId, root, watchers: 0, observers: 0, bindings: new Map(), onFound: new Set(), file: null,
+        since: Date.now(), searches: 0, delay: FIRST_RETRY_MS, nextSearchAt: 0, reported: false, waitingForCapacity: false
       };
       if (!this.closed) this.entries.set(key, existing);
     }
@@ -104,6 +106,7 @@ export class TranscriptSearch {
       if (prior === undefined || binding.generation > prior) entry.bindings.set(binding.channelId, binding.generation);
     }
     entry.watchers++;
+    if (observing && ++entry.observers === 1) entry.since = Date.now();
     if (!this.closed) this.advance(key, entry);
     let released = false;
     return {
@@ -119,6 +122,7 @@ export class TranscriptSearch {
         release: () => {
           if (released) return;
           released = true;
+          if (observing && --entry.observers === 0) this.clearFact(key, entry);
           if (--entry.watchers === 0 && this.entries.get(key) === entry) this.retire(key, entry);
         },
         fileDisappeared: file => {
@@ -132,7 +136,7 @@ export class TranscriptSearch {
   }
 
   follow(nativeId: string, root: string, binding?: TranscriptBinding): TranscriptWatch {
-    return this.attach(nativeId, root, binding).lease;
+    return this.attach(nativeId, root, binding, true).lease;
   }
 
   async probe(nativeId: string, root: string, signal?: AbortSignal, binding?: TranscriptBinding): Promise<string | null | undefined> {
@@ -150,7 +154,7 @@ export class TranscriptSearch {
       hint.file = null;
     }
     if (!this.capacity.available(root)) return undefined;
-    const { key, entry, lease } = this.attach(nativeId, root, binding);
+    const { key, entry, lease } = this.attach(nativeId, root, binding, false);
     if (entry.file && !matchesTranscriptFile(entry.file, nativeId)) lease.fileDisappeared(entry.file);
     if (!entry.file && !entry.searching && entry.timer) this.startSearch(key, entry, false);
     const { controller, searching } = entry;
@@ -176,6 +180,8 @@ export class TranscriptSearch {
   }
 
   private clearFact(key: string, entry: Entry): void {
+    if (entry.reportTimer) clearTimeout(entry.reportTimer);
+    entry.reportTimer = undefined;
     if (!entry.reported) return;
     entry.reported = false;
     this.removeFact(key);
@@ -184,11 +190,22 @@ export class TranscriptSearch {
   private publishFact(key: string, entry: Entry): void {
     this.forgetFactRemoval(key);
     entry.reported = true;
-    const { nativeId, root, since, searches, nextSearchAt, heldBack } = entry;
+    const { nativeId, root, since, searches, nextSearchAt, searching, waitingForCapacity } = entry;
+    const blockedBy = searching || waitingForCapacity ? this.capacity.blockage(root) : undefined;
     this.report({
       key,
-      fact: { provider: 'codex', nativeId, root, since, searches, nextSearchAt, ...(heldBack && { heldBack }) }
+      fact: { provider: 'codex', nativeId, root, since, searches, nextSearchAt: searching ? null : nextSearchAt,
+        ...(blockedBy && { blockedBy }) }
     });
+  }
+
+  private scheduleReport(key: string, entry: Entry): void {
+    if (!entry.observers || entry.file || entry.reported || entry.reportTimer) return;
+    entry.reportTimer = scheduleTimeout('missing transcript report', () => {
+      entry.reportTimer = undefined;
+      this.publishFact(key, entry);
+    }, Math.max(0, entry.since + REPORT_AFTER_MS - Date.now()));
+    entry.reportTimer.unref();
   }
 
   private removeFact(key: string): void {
@@ -225,7 +242,7 @@ export class TranscriptSearch {
     entry.searches = 0;
     entry.delay = FIRST_RETRY_MS;
     entry.nextSearchAt = 0;
-    entry.heldBack = undefined;
+    entry.waitingForCapacity = false;
     this.clearFact(key, entry);
   }
 
@@ -242,20 +259,17 @@ export class TranscriptSearch {
     const pending = this.capacity.start(root, nativeId, () => {
       if (controller.signal.aborted) return Promise.resolve(null);
       entry.searches++;
-      if (entry.heldBack) {
-        entry.heldBack = undefined;
-        this.publishFact(key, entry);
-      }
       return this.find(nativeId, root, controller.signal);
     });
     if (!pending) {
       if (updateSchedule) this.scheduleRetry(entry);
-      entry.heldBack = true;
-      this.publishFact(key, entry);
+      entry.waitingForCapacity = true;
+      if (entry.reported) this.publishFact(key, entry);
       this.advance(key, entry);
       return;
     }
     if (this.pendingFactRemovals.has(key)) this.removeFact(key);
+    entry.waitingForCapacity = false;
     entry.controller = controller;
     let abort: () => void;
     const result = new Promise<string | null>(resolve => {
@@ -278,7 +292,8 @@ export class TranscriptSearch {
           return;
         }
         if (updateSchedule) this.scheduleRetry(entry);
-        this.advance(key, entry, true);
+        if (entry.reported) this.publishFact(key, entry);
+        this.advance(key, entry);
       });
   }
 
@@ -287,20 +302,18 @@ export class TranscriptSearch {
     entry.delay = Math.min(entry.delay * 2, MAX_RETRY_MS);
   }
 
-  private advance(key: string, entry: Entry, updateFact = false): void {
+  private advance(key: string, entry: Entry): void {
+    this.scheduleReport(key, entry);
     if (entry.timer || entry.searching || entry.file) return;
     const now = Date.now();
-    const reportAt = entry.since + REPORT_AFTER_MS + 1;
-    if (now >= reportAt && (!entry.reported || updateFact)) this.publishFact(key, entry);
     if (now >= entry.nextSearchAt) {
       this.startSearch(key, entry, true);
       return;
     }
-    const due = entry.reported ? entry.nextSearchAt : Math.min(reportAt, entry.nextSearchAt);
     entry.timer = scheduleTimeout('transcript search', () => {
       entry.timer = undefined;
       this.advance(key, entry);
-    }, due - now);
+    }, entry.nextSearchAt - now);
     entry.timer.unref();
   }
 

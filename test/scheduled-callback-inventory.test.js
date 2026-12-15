@@ -280,6 +280,7 @@ const GUARDED_SITES = {
   'live checkpoint retry': 'its catch schedules the retry again',
   'monitor dedupe cleanup': 'prunes an in-memory map, and the next interval retries',
   'missing transcript cleanup': 'retries only advisory deletes and leaves submitted messages in custody',
+  'missing transcript report': 'writes an advisory note independently of filesystem progress and leaves message custody with the observer',
   'missing transcript status': 'reports an advisory record and leaves message custody with the observer',
   'transcript probe abort': 'settles the cursor read and leaves any other observers attached',
   'transcript search': 'checks for a transcript without changing message custody',

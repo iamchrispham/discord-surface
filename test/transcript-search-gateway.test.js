@@ -55,20 +55,20 @@ function simulatedGateway(state, root, logger = []) {
   });
 }
 
-function seedSubmitted(state, count) {
+function seedSubmitted(state, count, { channelId = CHANNEL, nativeId = ID, firstId = 200 } = {}) {
   for (let index = 0; index < count; index++) {
-    const id = String(200 + index);
-    seedAccepted(state, id);
+    const id = String(firstId + index);
+    seedAccepted(state, id, channelId);
     assert.equal(state.claimDispatch(id).claimed, true);
     const message = state.markSubmitted(id);
     assert.equal(message.state, 'submitted');
-    recordNativeAcknowledgment(state, { provider: 'codex', messageId: id, nativeId: ID, generation: message.generation });
+    recordNativeAcknowledgment(state, { provider: 'codex', messageId: id, nativeId, generation: message.generation });
   }
 }
 
-function seedAccepted(state, id) {
+function seedAccepted(state, id, channelId = CHANNEL) {
   assert.equal(state.acceptDiscordMessage({
-    id, channelId: CHANNEL, guildId: 'guild', authorId: 'operator', content: 'work', attachments: [], isBot: false
+    id, channelId, guildId: 'guild', authorId: 'operator', content: 'work', attachments: [], isBot: false
   }).accepted, true);
 }
 
@@ -134,8 +134,6 @@ async function watchReportedTranscript(t, { gateway, state, root }) {
   await gateway.reconcilePending(undefined, { allowPaused: true, readyOnly: true });
   await flush();
   await simulateFirstMinute(t);
-  t.mock.timers.tick(1);
-  await flush();
   assert.equal(state.getReadiness().missingTranscripts?.length, 1);
   return file;
 }
@@ -167,7 +165,7 @@ test('a busy store retries removing the restored transcript note at the next eve
   const file = await watchReportedTranscript(t, f);
   const attempts = failFirstNoteRemoval(t, f.state);
   writeRestoredTranscript(file);
-  t.mock.timers.tick(3_749);
+  t.mock.timers.tick(3_750);
   await waitForNoteRemovalAttempt(attempts);
   assert.equal((await cliReadiness(t, f.state, false)).missingTranscripts?.length, 1);
   t.mock.timers.tick(60_000);
@@ -197,7 +195,7 @@ test('a running Gateway restores its note at the next search after another Gatew
   try {
     await second.start(f.secretFile);
     assert.equal(f.state.getReadiness().missingTranscripts, undefined);
-    t.mock.timers.tick(3_749);
+    t.mock.timers.tick(3_750);
     await flush();
     const [restored] = (await cliReadiness(t, f.state, false)).missingTranscripts ?? [];
     assert.equal(restored?.nativeId, ID);
@@ -220,7 +218,7 @@ test('finding a transcript in the same folder clears its note while another repl
   fs.appendFileSync(file, JSON.stringify({ type: 'event_msg', payload: {
     type: 'item_completed', item: { phase: 'final_answer', content: [{ type: 'Text', text: '[[discord-surface:200]]\nrestored reply' }] }
   } }) + '\n');
-  t.mock.timers.tick(3_749);
+  t.mock.timers.tick(3_750);
   for (let turn = 0; turn < 500 && !f.state.getMessage('200').replyText; turn++) await flush();
   assert.equal(f.state.getMessage('200').replyText, 'restored reply');
   assert.equal(f.state.getMessage('201').state, 'submitted');
@@ -236,9 +234,6 @@ test('both status modes count pending messages, and disconnect and stop preserve
   await gateway.reconcilePending(undefined, { allowPaused: true, readyOnly: true });
   await flush();
   await simulateFirstMinute(t);
-  assert.equal(state.getReadiness().missingTranscripts, undefined);
-  t.mock.timers.tick(1);
-  await flush();
   gateway.pauseConnection('simulated disconnect');
   await flush();
   for (const all of [false, true]) {
@@ -257,52 +252,99 @@ test('both status modes count pending messages, and disconnect and stop preserve
   assert.equal(state.countMessagesByState().submitted, 2);
 });
 
-test('both status modes show a folder held at the search cap until its next search', { timeout: 5000 }, async t => {
+test('both status modes report an unanswered first open at one minute and clear the note on discovery', { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: START });
+  const { state, root, gateway } = fixture(t);
+  const file = path.join(root, `${ID}.jsonl`);
+  const firstOpen = Promise.withResolvers();
+  const open = fs.promises.opendir;
+  let opens = 0;
+  t.mock.method(fs.promises, 'opendir', dir => dir === root && ++opens === 1 ? firstOpen.promise : open(dir));
+
+  seedSubmitted(state, 2);
+  await gateway.reconcilePending(undefined, { allowPaused: true, readyOnly: true });
+  await flush();
+  t.mock.timers.tick(59_999);
+  await flush();
+  assert.equal(state.getReadiness().missingTranscripts, undefined);
+  t.mock.timers.tick(1);
+  await flush();
+  assert.equal(opens, 1);
+  for (const all of [false, true]) {
+    const [note] = (await cliReadiness(t, state, all)).missingTranscripts ?? [];
+    assert.equal(note?.nativeId, ID);
+    assert.equal(note.searches, 1);
+    assert.equal(note.submitted, 2);
+    assert.equal(note.nextSearchAt, null);
+    assert.match(note.action, /^This session's folder is not answering/);
+  }
+  writeRestoredTranscript(file);
+  firstOpen.resolve(await open(root));
+  for (let turn = 0; turn < 500 && state.getReadiness().missingTranscripts; turn++) await flush();
+  for (const all of [false, true]) {
+    assert.equal((await cliReadiness(t, state, all)).missingTranscripts, undefined);
+  }
+  assert.equal(state.countMessagesByState().submitted, 2);
+});
+
+test('both status modes name the two folders holding the cap, then update and remove the note', { timeout: 5000 }, async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: START });
   const { dir, state, root, gateway } = fixture(t);
   const second = path.join(dir, 'second');
   const third = path.join(dir, 'third');
+  const secondId = '22222222-2222-2222-2222-222222222222';
+  const thirdId = '33333333-3333-3333-3333-333333333333';
+  const file = path.join(third, `${thirdId}.jsonl`);
   fs.mkdirSync(second);
   fs.mkdirSync(third);
   const pending = new Map();
   const calls = [];
   const open = fs.promises.opendir;
   t.mock.method(fs.promises, 'opendir', dir => {
-    if (dir === root || dir === second) return new Promise(resolve => pending.set(dir, resolve));
+    if (dir === root || dir === second) {
+      if (!pending.has(dir)) return new Promise(resolve => pending.set(dir, resolve));
+      return { read: async () => null, close: async () => {} };
+    }
     if (dir === third) {
       calls.push(Date.now());
-      return { read: async () => null, close: async () => {} };
+      if (!fs.existsSync(file)) return { read: async () => null, close: async () => {} };
     }
     return open(dir);
   });
 
   seedSubmitted(state, 2);
+  for (const [channelId, nativeId, sessionRoot, firstId] of [['2000', secondId, second, 300], ['3000', thirdId, third, 400]]) {
+    state.bind({ channelId, guildId: 'guild', provider: 'codex', nativeId, workspace: dir, sessionRoot }, { intakeCutoff: '100' });
+    state.setIntakeBaseline(channelId, '100', 'test');
+    state.markIntakeBoundary(channelId, 'ready');
+    seedSubmitted(state, 2, { channelId, nativeId, firstId });
+  }
   await gateway.reconcilePending(undefined, { allowPaused: true, readyOnly: true });
   await flush();
-  const move = state.db.prepare('UPDATE bindings SET session_root=? WHERE channel_id=?');
-  for (const nextRoot of [second, third]) {
-    move.run(nextRoot, CHANNEL);
-    t.mock.timers.tick(250);
-    await flush();
-  }
   assert.equal(pending.size, 2);
   assert.deepEqual(calls, []);
+  assert.equal(state.getReadiness().missingTranscripts, undefined);
+  await simulateFirstMinute(t);
 
   for (const all of [false, true]) {
-    const [held] = (await cliReadiness(t, state, all)).missingTranscripts ?? [];
+    const held = (await cliReadiness(t, state, all)).missingTranscripts?.find(note => note.nativeId === thirdId);
     assert.equal(held?.root, third);
     assert.equal(held.searches, 0);
     assert.equal(held.submitted, 2);
-    assert.match(held.action, /session folder is not answering/i);
+    assert.match(held.action, /^This session's search is paused because two other session folders are not answering/);
+    assert.ok(held.action.includes(`${ID} at ${root}`));
+    assert.ok(held.action.includes(`${secondId} at ${second}`));
     assert.match(held.action, /reachable from the Gateway host/i);
   }
-  await simulateFirstMinute(t);
-  const [stillHeld] = (await cliReadiness(t, state, false)).missingTranscripts;
+  const stillHeld = (await cliReadiness(t, state, false)).missingTranscripts.find(note => note.nativeId === thirdId);
   assert.equal(stillHeld.searches, 0);
   assert.deepEqual(calls, []);
 
-  pending.get(root)({ close: async () => {} });
-  await flush();
+  writeRestoredTranscript(path.join(root, `${ID}.jsonl`));
+  pending.get(root)(await open(root));
+  const hasFirstNote = () => state.getReadiness().missingTranscripts?.some(note => note.nativeId === ID);
+  for (let turn = 0; turn < 500 && hasFirstNote(); turn++) await flush();
+  assert.equal(hasFirstNote(), false);
   const due = Date.parse(stillHeld.nextSearchAt);
   t.mock.timers.tick(due - Date.now() - 1);
   await flush();
@@ -311,9 +353,17 @@ test('both status modes show a folder held at the search cap until its next sear
   await flush();
   assert.deepEqual(calls, [due]);
   for (const all of [false, true]) {
-    const [ordinary] = (await cliReadiness(t, state, all)).missingTranscripts;
+    const ordinary = (await cliReadiness(t, state, all)).missingTranscripts.find(note => note.nativeId === thirdId);
     assert.equal(ordinary.searches, 1);
     assert.match(ordinary.action, /^Restore the original transcript/);
+  }
+
+  fs.writeFileSync(file, JSON.stringify({ type: 'session_meta', payload: { id: thirdId } }) + '\n');
+  t.mock.timers.tick(60_000);
+  const hasThirdNote = () => state.getReadiness().missingTranscripts?.some(note => note.nativeId === thirdId);
+  for (let turn = 0; turn < 500 && hasThirdNote(); turn++) await flush();
+  for (const all of [false, true]) {
+    assert.equal((await cliReadiness(t, state, all)).missingTranscripts?.some(note => note.nativeId === thirdId) ?? false, false);
   }
 });
 
@@ -323,9 +373,10 @@ test('startup retires a saved fact for a now healthy session', { timeout: 5000 }
   fs.writeFileSync(path.join(root, `${ID}.jsonl`), JSON.stringify({ type: 'session_meta', payload: { id: ID } }) + '\n');
   state.db.prepare('INSERT INTO meta(key, value) VALUES(?, ?)').run(
     `missing-transcript:${JSON.stringify(['codex', ID, root])}`,
-    JSON.stringify({ provider: 'codex', nativeId: ID, root, since: START, searches: 9, nextSearchAt: START + 120_000 })
+    JSON.stringify({ provider: 'codex', nativeId: ID, root, since: START, searches: 9, nextSearchAt: START + 120_000, heldBack: true })
   );
-  assert.equal(state.getReadiness().missingTranscripts?.length, 1);
+  const [saved] = state.getReadiness().missingTranscripts;
+  assert.match(saved.action, /^A session folder is not answering/);
   await gateway.start(secretFile);
   assert.equal(state.getReadiness().missingTranscripts, undefined);
   assert.equal(state.db.prepare("SELECT count(*) AS count FROM meta WHERE key GLOB 'missing-transcript:*'").get().count, 0);

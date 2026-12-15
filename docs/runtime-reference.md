@@ -567,18 +567,22 @@ folders until one answers or the Gateway restarts. Observers try again on the sa
 A dispatch that cannot read its cursor because a search place is busy leaves the message
 accepted for the next recovery pass.
 
-After a transcript has been missing for more than a minute, `status` and `status --all`
+After one minute without a transcript, `status` and `status --all`
 show it under `readiness.missingTranscripts`, with the provider, native ID, root, first missing
-time, search count, next search time and number of submitted messages waiting. The Gateway
+time, search count, next search time and number of submitted messages waiting. The note appears
+even when a search is pending or has never started. The next search time is `null` while a
+search is still running. The Gateway
 stores one readiness record for the session and removes it when it finds the file or stops
 watching the session. If removal fails, it retries on the next search, within 60 seconds
 if no search is due, and at Gateway stop. Startup clears the saved records. If a second
 Gateway starts on the same store, the Gateway still watching a missing session restores
-its record at its next search. Restore the original transcript at this root if available.
-If the session is gone, no recover command settles an already-submitted message.
+its record at its next search.
 
-A blocked search appears in both status commands with a note that a session folder is not answering. Its search count only increases
-when a search runs. Check that the session folders are reachable from the Gateway host.
+The note gives one of three actions.
+
+- **This session's folder is not answering.** Check that its root is reachable from the Gateway host.
+- **This session's search is paused because two other session folders are not answering.** Check the two named sessions' folders from the Gateway host. The Gateway retries automatically.
+- **Restore the original transcript.** If available, put it back at the listed root. If the session is gone, no recover command settles an already-submitted message.
 The Gateway retries automatically and restores the ordinary guidance when the search resumes.
 
 When recovery cannot record an answer from a deleted thread, both `status` and `status --all`

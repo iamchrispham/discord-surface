@@ -4,7 +4,18 @@ const path = require('node:path');
 
 const PREFIX = 'missing-transcript:';
 const ADVICE = 'Restore the original transcript at this root if available, since no recover command settles an already-submitted message from a lost session.';
-const HELD_BACK_ADVICE = 'A session folder is not answering. Check that the folder is reachable from the Gateway host. The Gateway will retry automatically.';
+const UNANSWERED_ADVICE = "This session's folder is not answering. Check that the folder is reachable from the Gateway host.";
+const LEGACY_HELD_ADVICE = 'A session folder is not answering. Check that the folder is reachable from the Gateway host. The Gateway will retry automatically.';
+
+function transcriptAdvice({ blockedBy, heldBack }) {
+  if (blockedBy?.kind === 'folder') return UNANSWERED_ADVICE;
+  if (blockedBy?.kind === 'capacity') {
+    const sessions = blockedBy.sessions.map(({ nativeId, root }) => `${nativeId} at ${root}`).join(', ');
+    return `This session's search is paused because two other session folders are not answering (${sessions}). ` +
+      'Check that those folders are reachable from the Gateway host. The Gateway will retry automatically.';
+  }
+  return heldBack === true ? LEGACY_HELD_ADVICE : ADVICE;
+}
 
 function writeMissingTranscript(state, key, fact) {
   if (!state.db) return;
@@ -28,7 +39,7 @@ function listMissingTranscripts(state, bindings, submittedState, unreadable) {
   return rows.flatMap(row => {
     try {
       const fact = JSON.parse(row.value);
-      const { provider, nativeId, root, since, searches, nextSearchAt, heldBack } = fact;
+      const { provider, nativeId, root, since, searches, nextSearchAt } = fact;
       const matching = activeBindings.filter(binding => binding.provider === provider &&
         binding.nativeId === nativeId && (!binding.sessionRoot || path.resolve(binding.sessionRoot) === root));
       const submitted = matching.reduce((count, binding) => count +
@@ -36,8 +47,8 @@ function listMissingTranscripts(state, bindings, submittedState, unreadable) {
       if (!submitted) return [];
       return [{
         provider, nativeId, root, searches, submitted,
-        since: new Date(since).toISOString(), nextSearchAt: new Date(nextSearchAt).toISOString(),
-        action: heldBack === true ? HELD_BACK_ADVICE : ADVICE
+        since: new Date(since).toISOString(), nextSearchAt: nextSearchAt === null ? null : new Date(nextSearchAt).toISOString(),
+        action: transcriptAdvice(fact)
       }];
     } catch (error) {
       const { caughtError } = require('../discord/recovery-fetch');
