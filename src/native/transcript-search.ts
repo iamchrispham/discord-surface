@@ -10,6 +10,7 @@ const { scheduleTimeout, guardListener } = require('../../src/scheduled-callback
 const FIRST_RETRY_MS = 250;
 const MAX_RETRY_MS = 60_000;
 const REPORT_AFTER_MS = 60_000;
+const REFRESH_PENDING_AFTER_MS = 5_000;
 
 export interface MissingTranscript {
   provider: 'codex';
@@ -42,6 +43,7 @@ interface Entry {
   waitingForCapacity: boolean;
   timer?: NodeJS.Timeout;
   reportTimer?: NodeJS.Timeout;
+  pendingReportTimer?: NodeJS.Timeout;
   controller?: AbortController;
   searching?: Promise<void>;
 }
@@ -200,6 +202,7 @@ export class TranscriptSearch {
   private clearFact(key: string, entry: Entry): void {
     if (entry.reportTimer) clearTimeout(entry.reportTimer);
     entry.reportTimer = undefined;
+    this.cancelPendingReport(entry);
     if (!entry.reported) return;
     entry.reported = false;
     this.removeFact(key);
@@ -224,6 +227,11 @@ export class TranscriptSearch {
       this.publishFact(key, entry);
     }, Math.max(0, entry.since + REPORT_AFTER_MS - Date.now()));
     entry.reportTimer.unref();
+  }
+
+  private cancelPendingReport(entry: Entry): void {
+    if (entry.pendingReportTimer) clearTimeout(entry.pendingReportTimer);
+    entry.pendingReportTimer = undefined;
   }
 
   private removeFact(key: string): void {
@@ -303,9 +311,17 @@ export class TranscriptSearch {
     entry.controller = controller;
     entry.searching = promise;
     controller.signal.addEventListener('abort', abort, { once: true });
+    if (entry.reported) {
+      entry.pendingReportTimer = scheduleTimeout('pending transcript report', () => {
+        entry.pendingReportTimer = undefined;
+        this.publishFact(key, entry);
+      }, REFRESH_PENDING_AFTER_MS);
+      entry.pendingReportTimer.unref();
+    }
   }
 
   private settleSearch(key: string, entry: Entry, file: string | null, updateSchedule: boolean): void {
+    this.cancelPendingReport(entry);
     entry.controller = undefined;
     entry.searching = undefined;
     entry.file = file;

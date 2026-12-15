@@ -287,6 +287,93 @@ test('both status modes report an unanswered first open at one minute and clear 
   assert.equal(state.countMessagesByState().submitted, 2);
 });
 
+async function beginReportedRetry(t) {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: START });
+  const { dir, state, root, gateway } = fixture(t);
+  const retry = Promise.withResolvers();
+  const miss = { read: async () => null, close: async () => {} };
+  const open = fs.promises.opendir;
+  let opens = 0;
+  let hold = false;
+  t.mock.method(fs.promises, 'opendir', async folder => {
+    if (folder !== root) return open(folder);
+    opens++;
+    return hold ? retry.promise : miss;
+  });
+  seedSubmitted(state, 2);
+  await gateway.reconcilePending(undefined, { allowPaused: true, readyOnly: true });
+  await flush();
+  await simulateFirstMinute(t);
+  const [previous] = (await cliReadiness(t, state, false)).missingTranscripts;
+  assert.equal(previous.searches, opens);
+  const schedule = t.mock.method(globalThis, 'setTimeout');
+  const cancel = t.mock.method(globalThis, 'clearTimeout');
+  hold = true;
+  t.mock.timers.tick(Date.parse(previous.nextSearchAt) - Date.now());
+  await flush();
+  assert.equal(opens, previous.searches + 1);
+  return { dir, state, gateway, retry, previous, miss, schedule, cancel };
+}
+
+test('both status modes refresh a reported transcript note after five seconds of an unanswered retry', { timeout: 5000 }, async t => {
+  const { state, previous } = await beginReportedRetry(t);
+  t.mock.timers.tick(4_999);
+  await flush();
+  for (const all of [false, true]) {
+    assert.deepEqual((await cliReadiness(t, state, all)).missingTranscripts, [previous]);
+  }
+  t.mock.timers.tick(1);
+  await flush();
+  for (const all of [false, true]) {
+    const [note] = (await cliReadiness(t, state, all)).missingTranscripts;
+    assert.match(note.action, /^This session's folder is not answering/);
+    assert.equal(note.searches, previous.searches + 1);
+    assert.equal(note.nextSearchAt, null);
+    assert.equal(note.since, previous.since);
+  }
+});
+
+for (const end of ['return', 'retirement', 'stop']) {
+  test(`the pending transcript note timer is cancelled on ${end}`, { timeout: 5000 }, async t => {
+    const { dir, state, gateway, retry, previous, miss, schedule, cancel } = await beginReportedRetry(t);
+    const refreshes = () => schedule.mock.calls.filter(call => call.arguments[1] === 5_000);
+    assert.equal(refreshes().length, 1);
+    const timer = refreshes()[0].result;
+    t.mock.timers.tick(2_000);
+    await flush();
+    for (const all of [false, true]) {
+      assert.deepEqual((await cliReadiness(t, state, all)).missingTranscripts, [previous]);
+    }
+    if (end === 'return') {
+      retry.resolve(miss);
+    } else if (end === 'retirement') {
+      state.db.prepare('UPDATE bindings SET session_root=? WHERE channel_id=?').run(path.join(dir, 'moved'), CHANNEL);
+      t.mock.timers.tick(250);
+    } else {
+      await gateway.stop();
+    }
+    await flush();
+    assert.equal(cancel.mock.calls.filter(call => call.arguments[0] === timer).length, 1);
+    t.mock.timers.tick(5_000);
+    await flush();
+    if (end !== 'return') retry.resolve(miss);
+    await flush();
+    assert.equal(refreshes().length, 1);
+    for (const all of [false, true]) {
+      const { missingTranscripts } = await cliReadiness(t, state, all);
+      if (end === 'return') {
+        const [note] = missingTranscripts;
+        assert.match(note.action, /^Restore the original transcript/);
+        assert.equal(note.searches, previous.searches + 1);
+        assert.ok(Date.parse(note.nextSearchAt) > Date.now());
+      } else {
+        assert.equal(missingTranscripts, undefined);
+        assert.equal(state.db.prepare("SELECT count(*) AS count FROM meta WHERE key GLOB 'missing-transcript:*'").get().count, 0);
+      }
+    }
+  });
+}
+
 test('both status modes name the two folders holding the cap, then update and remove the note', { timeout: 5000 }, async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: START });
   const { dir, state, root, gateway } = fixture(t);

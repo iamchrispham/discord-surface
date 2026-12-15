@@ -572,9 +572,10 @@ next recovery pass.
 After one minute without a transcript, `status` and `status --all`
 show it under `readiness.missingTranscripts`, with the provider, native ID, root, first missing
 time, search count, next search time and number of submitted messages waiting. The note appears
-even when a search is pending or has never started. The next search time is `null` while a
-search is still running. The Gateway
-stores one readiness record for the session and removes it when it finds the file or stops
+even when a search is pending or has never started. Once a note exists, a retry still waiting
+after five seconds updates it with the current search count, the folder-not-answering guidance
+and a next search time of `null`. A retry that returns sooner uses the usual note update.
+The Gateway stores one readiness record for the session and removes it when it finds the file or stops
 watching the session. If removal fails, it retries on the next search, within 60 seconds
 if no search is due, and at Gateway stop. Startup clears the saved records. If a second
 Gateway starts on the same store, the Gateway still watching a missing session restores
@@ -585,7 +586,7 @@ The note gives one of three actions.
 - **This session's folder is not answering.** Check that its root is reachable from the Gateway host.
 - **This session's search is paused because two other session folders are not answering.** Check the two named sessions' folders from the Gateway host. The Gateway retries automatically.
 - **Restore the original transcript.** If available, put it back at the listed root. If the session is gone, no recover command settles an already-submitted message.
-The Gateway retries automatically and restores the ordinary guidance when the search resumes.
+The Gateway retries automatically and restores the ordinary guidance when a search finishes without finding the file.
 
 When recovery cannot record an answer from a deleted thread, both `status` and `status --all`
 include it in `failedDeletedDecisionAnswers` while the click's original binding is active.
