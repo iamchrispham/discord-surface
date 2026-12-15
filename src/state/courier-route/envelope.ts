@@ -1,7 +1,7 @@
 import * as crypto from 'node:crypto';
 import { KINDS } from '../../agent-message';
 import { sameWatcherNotice } from '../../watcher-notice';
-import { COURIER_SOURCE_KINDS, ENVELOPE_TYPE } from './constants';
+import { COURIER_PROMPT_MAX_LENGTH, COURIER_SOURCE_KINDS, ENVELOPE_TYPE } from './constants';
 import type {
   CourierDispatchInput,
   CourierEnvelope,
@@ -11,6 +11,15 @@ import type {
 } from './types';
 
 export class CourierPromptLimitError extends Error {}
+
+const ATTEMPT_ID_PREFIX = 'courier-';
+const ATTEMPT_HASH_LENGTH = 48;
+const SUCCESSOR_MARKER_PREFIX = '\n\n[discord-courier-delivery-attempt:';
+const SUCCESSOR_MARKER_LENGTH = SUCCESSOR_MARKER_PREFIX.length + ATTEMPT_ID_PREFIX.length + ATTEMPT_HASH_LENGTH + 1;
+
+export function courierPromptLimit(hasPredecessor: boolean): number {
+  return COURIER_PROMPT_MAX_LENGTH - (hasPredecessor ? SUCCESSOR_MARKER_LENGTH : 0);
+}
 
 function sourceFor(message: CourierMessage): CourierSource {
   if (message.watcherNotice) {
@@ -82,7 +91,7 @@ export function attemptKey(message: CourierMessage, route: CourierRoute, hash: s
 }
 
 export function attemptId(key: string): string {
-  return `courier-${crypto.createHash('sha256').update(key).digest('hex').slice(0, 48)}`;
+  return ATTEMPT_ID_PREFIX + crypto.createHash('sha256').update(key).digest('hex').slice(0, ATTEMPT_HASH_LENGTH);
 }
 
 function deepFreeze<T>(value: T): T {
@@ -107,9 +116,9 @@ export function createEnvelope(
   }
   const source = sourceFor(message);
   const prompt = predecessorAttemptId
-    ? `${input.prompt}\n\n[discord-courier-delivery-attempt:${id}]`
+    ? `${input.prompt}${SUCCESSOR_MARKER_PREFIX}${id}]`
     : input.prompt;
-  if (prompt.length > 100000) throw new CourierPromptLimitError('courier forwarded prompt exceeds 100000 characters');
+  if (prompt.length > COURIER_PROMPT_MAX_LENGTH) throw new CourierPromptLimitError(`courier forwarded prompt exceeds ${COURIER_PROMPT_MAX_LENGTH} characters`);
   const body = {
     type: ENVELOPE_TYPE,
     attemptId: id,

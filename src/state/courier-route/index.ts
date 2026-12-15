@@ -23,7 +23,7 @@ import {
   ENVELOPE_TYPE,
   PROMPT_PREFIX
 } from './constants';
-import { createEnvelope } from './envelope';
+import { courierPromptLimit, createEnvelope } from './envelope';
 import { isConfirmedCourierGuardRefusal, isCourierGuardRefusalReason } from './guard-refusal';
 import { getCourierDeliveryStatus, recoverCourierAttempt, retireStoppedCourierAttempt } from './recovery';
 import { getRoute, isCourierOriginAllowed, listRoutes, registerRoute, revokeRoute } from './route';
@@ -68,6 +68,7 @@ export {
   ENVELOPE_TYPE,
   PROMPT_PREFIX,
   canonicalWorkspace,
+  courierPromptLimit,
   createEnvelope,
   isConfirmedCourierGuardRefusal,
   isCourierGuardRefusalReason,

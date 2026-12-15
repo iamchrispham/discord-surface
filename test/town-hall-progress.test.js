@@ -244,68 +244,75 @@ for (const stop of ['withdrawal', 'deadline']) {
 }
 
 test('unfinished status follows each recipient state before and after a broadcast stops', async t => {
-  // Null cells are unreachable: the progress reader projects those recipients as ended once stopped.
+  // Null cells project to ended after a stop.
   const visibility = [
-    // Recipient state       Active  Withdrawn  Expired
-    ['planned',             true,   null,      null],
-    ['posted',              true,   null,      null],
-    ['not sent',            true,   null,      null],
-    ['outcome unknown',     true,   true,      true],
-    ['held',                true,   null,      null],
-    ['accepted',            true,   null,      null],
-    ['possibly delivered',  true,   true,      true],
-    ['submitted',           true,   false,     false],
-    ['acknowledged',        true,   true,      true],
-    ['completed',           false,  false,     false],
-    ['ended',               false,  false,     false]
+    // Recipient state       Active / withdrawn / expired for live and deleted sources
+    ['planned',              [true, null, null],    [true, null, null]],
+    ['posted',               [true, null, null],    [true, null, null]],
+    ['not sent',             [true, null, null],    [true, null, null]],
+    ['outcome unknown',      [true, true, true],    [true, true, true]],
+    ['held',                 [true, null, null],    [true, null, null]],
+    ['accepted',             [true, null, null],    [true, null, null]],
+    ['possibly delivered',   [true, true, true],    [true, true, true]],
+    ['unreadable',           [true, false, false],  [true, false, false]],
+    ['submitted',            [true, false, false],  [true, false, false]],
+    ['acknowledged',         [true, true, true],    [true, false, false]],
+    ['completed',            [false, false, false], [false, false, false]],
+    ['ended',                [false, false, false], [false, false, false]]
   ];
   const deps = { BindingError, StateCorruptError, discordNonce };
-  for (const [recipientState, active, withdrawn, expired] of visibility) {
-    await t.test(recipientState, async t => {
-      const f = fixture(t);
-      const now = Date.now();
-      const deadline = now + 60_000;
-      const discord = transport(call => {
-        if (recipientState === 'planned') return refused(401);
-        if (call.channelId !== f.target.channelId) return null;
-        if (recipientState === 'not sent') return refused(403);
-        if (recipientState === 'outcome unknown') throw new Error('response lost');
-        return null;
-      });
-      await f.send(discord, [...f.plan, '--deadline', new Date(deadline).toISOString()]);
-      const [broadcast] = f.state.listTownHallBroadcasts();
-      const [focus, other] = broadcast.recipients;
-      result(f, '9100', f.extra, other.packetId);
+  for (const [recipientState, live, deleted] of visibility) {
+    for (const [sourceDeleted, [active, withdrawn, expired]] of [[false, live], [true, deleted]]) {
+      await t.test(`${recipientState}, ${sourceDeleted ? 'deleted' : 'live'} source`, async t => {
+        const f = fixture(t);
+        const now = Date.now();
+        const deadline = now + 60_000;
+        const discord = transport(call => {
+          if (recipientState === 'planned') return refused(401);
+          if (call.channelId !== f.target.channelId) return null;
+          if (recipientState === 'not sent') return refused(403);
+          if (recipientState === 'outcome unknown') throw new Error('response lost');
+          return null;
+        });
+        await f.send(discord, [...f.plan, '--deadline', new Date(deadline).toISOString()]);
+        const [broadcast] = f.state.listTownHallBroadcasts();
+        const [focus, other] = broadcast.recipients;
+        result(f, '9100', f.extra, other.packetId);
 
-      const post = discord.accepted.find(call => call.channelId === f.target.channelId);
-      if (recipientState === 'held') {
-        const packet = decodeTownHallChild(post.content, TOKEN, f.target);
-        const event = childEvent(post.id, f.target, packet);
-        assert.equal(f.state.acceptDiscordMessage(event, { agentToken: TOKEN, machineId: null }).accepted, false);
-      } else if (['accepted', 'possibly delivered', 'submitted', 'acknowledged', 'completed', 'ended'].includes(recipientState)) {
-        acceptChild(f.state, post, f.target);
-        if (recipientState === 'possibly delivered') assert.equal(f.state.claimDispatch(post.id).claimed, true);
-        if (recipientState === 'submitted') submitChild(f.state, post.id, f.target);
-        if (['acknowledged', 'ended'].includes(recipientState)) pickUpChild(f.state, post.id, f.target);
-        if (recipientState === 'completed') result(f, '9101', f.target, focus.packetId);
-        if (recipientState === 'ended') {
-          assert.equal(f.state.withdrawAgentRequest({ messageId: post.id, packetId: focus.packetId,
-            provider: f.source.provider, nativeId: f.source.nativeId, generation: f.source.generation }).withdrawn, true);
+        const post = discord.accepted.find(call => call.channelId === f.target.channelId);
+        if (recipientState === 'held') {
+          const packet = decodeTownHallChild(post.content, TOKEN, f.target);
+          const event = childEvent(post.id, f.target, packet);
+          assert.equal(f.state.acceptDiscordMessage(event, { agentToken: TOKEN, machineId: null }).accepted, false);
+        } else if (['accepted', 'possibly delivered', 'unreadable', 'submitted', 'acknowledged', 'completed', 'ended'].includes(recipientState)) {
+          acceptChild(f.state, post, f.target);
+          if (recipientState === 'possibly delivered') assert.equal(f.state.claimDispatch(post.id).claimed, true);
+          if (recipientState === 'unreadable') f.state.db.prepare("UPDATE messages SET attachments='{' WHERE discord_id=?").run(post.id);
+          if (recipientState === 'submitted') submitChild(f.state, post.id, f.target);
+          if (['acknowledged', 'ended'].includes(recipientState)) pickUpChild(f.state, post.id, f.target);
+          if (recipientState === 'completed') result(f, '9101', f.target, focus.packetId);
+          if (recipientState === 'ended') {
+            assert.equal(f.state.withdrawAgentRequest({ messageId: post.id, packetId: focus.packetId,
+              provider: f.source.provider, nativeId: f.source.nativeId, generation: f.source.generation }).withdrawn, true);
+          }
         }
-      }
 
-      function check(listed, at, phase) {
-        if (listed === null) return;
-        const progress = readTownHallProgress(deps, f.state, MESSAGE_STATES, broadcast, at);
-        assert.deepEqual(progress.recipients.map(row => row.state), [recipientState, 'completed'], phase);
-        const summaries = listUnfinishedTownHalls(deps, f.state, MESSAGE_STATES, at);
-        assert.deepEqual(summaries.map(row => row.broadcastId), listed ? ['217'] : [], phase);
-      }
-      check(active, now, 'active');
-      check(expired, deadline, 'expired');
-      assert.equal(f.cli('town-hall-withdraw', f.base).exit, 0);
-      check(withdrawn, now, 'withdrawn');
-    });
+        if (sourceDeleted) f.state.retireDeletedThread(f.source.channelId);
+        function check(listed, at, phase) {
+          const progress = readTownHallProgress(deps, f.state, MESSAGE_STATES, broadcast, at);
+          const projected = recipientState === 'unreadable' ? 'possibly delivered' : recipientState;
+          assert.deepEqual(progress.recipients.map(row => row.state), [listed === null ? 'ended' : projected, 'completed'], phase);
+          if (recipientState === 'unreadable') assert.equal(progress.recipients[0].cause, 'message row is unreadable');
+          const summaries = listUnfinishedTownHalls(deps, f.state, MESSAGE_STATES, at);
+          assert.deepEqual(summaries.map(row => row.broadcastId), listed ? ['217'] : [], phase);
+          if (listed) assert.equal(summaries[0].sourceThreadDeleted, sourceDeleted ? true : undefined, phase);
+        }
+        check(active, now, 'active');
+        check(expired, deadline, 'expired');
+        assert.equal(f.cli('town-hall-withdraw', f.base).exit, 0);
+        check(withdrawn, now, 'withdrawn');
+      });
+    }
   }
 });
 
