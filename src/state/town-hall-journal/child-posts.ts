@@ -90,13 +90,6 @@ export class TownHallChildPosts {
     return this.observed(this.read(packetId));
   }
 
-  hasSentMessageId(messageId: string): boolean {
-    return this.broadcast.recipients.some(({ packetId }) => {
-      const post = this.read(packetId);
-      return post?.state === CHILD_POST.SENT && post.messageId === messageId;
-    });
-  }
-
   reserve(packetId: string): { claimed: boolean; post: ChildPost } {
     this.recipient(packetId);
     return this.store.transaction(() => {

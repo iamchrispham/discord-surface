@@ -243,7 +243,7 @@ function createReplyLifecycleHandlers({ assertProvider, assertText, assertUuid, 
     return owedById.size;
   },
 
-    reconcileReplyDelivery(messageId, resolution, { partIndex = null, replyMessageId = null } = {}) {
+    reconcileReplyDelivery(messageId, resolution, { partIndex = null, replyMessageId = null, typedMessageId = false } = {}) {
     if (!['sent', 'not_sent'].includes(resolution)) throw new BindingError('reply resolution must be sent or not_sent');
     let fileSent = false;
     const result = this.transaction(() => {
@@ -261,9 +261,13 @@ function createReplyLifecycleHandlers({ assertProvider, assertText, assertUuid, 
         return this.getMessage(messageId);
       }
       if (!Number.isInteger(partIndex) || partIndex < 0) throw new BindingError('sent reconciliation requires partIndex');
-      assertText(replyMessageId, 'replyMessageId', 128);
+      if (!typedMessageId) assertText(replyMessageId, 'replyMessageId', 128);
       const part = this.db.prepare('SELECT * FROM reply_parts WHERE discord_id=? AND part_index=?').get(messageId, partIndex);
       if (!part || !['sending', 'failed', 'unknown'].includes(part.state)) throw new BindingError('reply part does not need sent reconciliation');
+      if (typedMessageId) {
+        const { assertRecoveryMessageId } = require('../../dist/state/recovery-message-id');
+        assertRecoveryMessageId(this.db, BindingError, replyMessageId, { kind: 'reply', messageId, partIndex });
+      }
       this.db.prepare("UPDATE reply_parts SET state='sent', message_id=?, error=NULL, updated_at=? WHERE discord_id=? AND part_index=?")
         .run(replyMessageId, now(), messageId, partIndex);
       fileSent = Boolean(part.file_manifest);

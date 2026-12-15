@@ -243,4 +243,4 @@ function validateFlags({ command, subcommand, args } = {}) {
   throw Object.assign(new Error(message), { command });
 }
 
-module.exports = { allowedFlags, COMMAND_FLAGS, COMMON_FLAGS, levenshtein, recoverMode, REPEATABLE_FLAGS, suggestionFor, validateFlags };
+module.exports = { allowedFlags, COMMAND_FLAGS, COMMON_FLAGS, levenshtein, RECOVER_FLAGS, recoverMode, REPEATABLE_FLAGS, suggestionFor, validateFlags };

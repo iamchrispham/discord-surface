@@ -1,6 +1,7 @@
 import { createFilePreparationHandlers, assertFilePreparationClaim } from './direct-post/file-preparation';
 import { createDirectPostRecoveryHandlers } from './direct-post/recovery';
 import { projectNewestDirectPostAttempt } from './direct-post/receipt-queries';
+import { assertRecoveryMessageId } from './recovery-message-id';
 export { queryDirectPostRows, querySentAgentResultRows, projectNewestDirectPostAttempt } from './direct-post/receipt-queries';
 import { isDirectPostOutcome } from './direct-post/contracts';
 import type {
@@ -371,10 +372,13 @@ export function createDirectPostHandlers(dependencies: DirectPostDependencies): 
           reconciliationEvidence: evidence
         };
         if (resolution === 'sent') {
-          const messageId = evidence.messageId === undefined ? null : assertText(evidence.messageId, 'messageId', 128);
+          const messageId = evidence.messageId;
+          if (messageId !== undefined) {
+            assertRecoveryMessageId(state.db, BindingError, messageId, { kind: 'directPost', requestId, attemptId });
+            next.messageId = messageId;
+          }
           const nonce = evidence.nonce === undefined ? null : assertText(evidence.nonce, 'nonce', 256);
           if (!messageId && !nonce) throw new BindingError('sent direct post reconciliation requires a messageId or nonce');
-          if (messageId) next.messageId = messageId;
           if (nonce) {
             if (attempt.detail.nonce !== undefined && nonce !== attempt.detail.nonce) {
               throw new BindingError('sent direct post reconciliation nonce does not match the attempt');
