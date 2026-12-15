@@ -18,7 +18,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { assertNoStoreMaintenance } = require('./state/maintenance-lock');
-const { openStore, refuseNonRegularStoreFiles } = require('./state/store-open');
+const { openStore, refuseNonRegularStoreFiles, storeRecoveryRequired } = require('./state/store-open');
 const { normalizeAttachments } = require('./attachments');
 const { deserializeReplyContext } = require('./reply-context');
 const { ORDINARY_RECEIPT_KINDS } = require('./ordinary/constants');
@@ -174,7 +174,7 @@ const ACTIVE_STATES = new Set([
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const { REPLY_LIMIT, splitReply } = require('./reply-text');
 
-const { StateCorruptError, StoreRecoveryRequiredError } = require('./state/errors');
+const { StateCorruptError } = require('./state/errors');
 const statusHistoryHandlers = createStatusHistoryHandlers({
   ACTIVE_STATES, MESSAGE_STATES, DECISION_RECEIPT_KINDS, StateCorruptError, DecisionError, compareDiscordIds
 });
@@ -579,7 +579,9 @@ class SurfaceState {
       if (initializeFile) fs.chmodSync(dbPath, 0o600);
     } catch (error) {
       try { this.db?.close(); } catch {}
-      if (error instanceof StoreRecoveryRequiredError) throw error;
+      // A read-only open without a deadline makes its first read here, after the maintenance check.
+      const recovery = readOnly && storeRecoveryRequired(error, dbPath);
+      if (recovery) throw recovery;
       throw new StateCorruptError(`state database is not usable: ${error.message}`, { cause: error });
     }
     this.dbPath = dbPath;

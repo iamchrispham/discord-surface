@@ -10,6 +10,7 @@ const { fixture, addRecipient } = require('./fixtures/peer-fixture');
 const { CHILD_SELF_EXIT_MS, CHILD_KILL_MS } = require('./child-process-limits');
 const { KINDS } = require('../src/agent-message');
 const { openStore } = require('../src/state/store-open');
+const { processIdentity } = require('../dist/claude/socket-ownership/lock-owner.js');
 
 const CLI = path.resolve(__dirname, '../src/cli.js');
 const NATIVE_ID = '11111111-1111-1111-1111-111111111111';
@@ -74,6 +75,19 @@ function cli(dir, ...args) {
   return result;
 }
 
+const courierInput = (dir, db) => cli(dir, 'courier-input', '--db', db, '--courier-route-id', 'route-1',
+  '--message-id', 'message-1', '--attempt-id', 'attempt-1', '--native-id', NATIVE_ID);
+
+function cleanStore(t) {
+  const f = fixture(t);
+  f.state.close();
+  const dir = fs.realpathSync.native(path.dirname(f.state.dbPath));
+  return { dir, db: path.join(dir, 'surface.sqlite') };
+}
+
+const holdMaintenance = db => fs.writeFileSync(`${db}.maintenance`,
+  JSON.stringify({ pid: process.pid, start: processIdentity(process.pid) }));
+
 function assertJournalRefusal(result, journal) {
   assert.equal(result.status, 1, result.stderr);
   assert.equal(result.stdout, '');
@@ -117,8 +131,31 @@ test('a read-only store open with a read deadline, as compact-store checks a sto
 test('courier-input reports the same journal in its child without changing store files', t => {
   const { dir, db, journal } = interruptedStore(t);
   const before = contents(dir);
-  const result = cli(dir, 'courier-input', '--db', db, '--courier-route-id', 'route-1',
-    '--message-id', 'message-1', '--attempt-id', 'attempt-1', '--native-id', NATIVE_ID);
+  const result = courierInput(dir, db);
   assert.deepEqual(contents(dir), before, 'courier-input changed the store directory');
   assertJournalRefusal(result, journal);
+});
+
+// Each expected line other than the journal line is main's own message for the same case.
+test('while store maintenance runs, each read-only command keeps main\'s order of checks', t => {
+  const corrupt = cleanStore(t);
+  fs.writeFileSync(corrupt.db, 'x'.repeat(8192));
+  holdMaintenance(corrupt.db);
+  const journal = interruptedStore(t);
+  holdMaintenance(journal.db);
+  const maintenance = 'discord-surface: state database is not usable: store maintenance is running '
+    + `(pid ${process.pid}); retry after it finishes\n`;
+
+  // courier-input checks for maintenance before its first read.
+  for (const { dir, db } of [corrupt, journal]) {
+    const result = courierInput(dir, db);
+    assert.equal(result.status, 1, result.stderr);
+    assert.equal(result.stdout, '');
+    assert.equal(result.stderr, maintenance);
+  }
+  // peer-result reads first, inside its deadline.
+  const reader = cli(corrupt.dir, 'peer-result', '--provider', 'codex', '--correlation-id', CORRELATION_ID);
+  assert.equal(reader.status, 1, reader.stderr);
+  assert.equal(reader.stderr, 'discord-surface: state database is not usable: file is not a database\n');
+  assertJournalRefusal(cli(journal.dir, 'peer-result', '--provider', 'codex', '--correlation-id', CORRELATION_ID), journal.journal);
 });

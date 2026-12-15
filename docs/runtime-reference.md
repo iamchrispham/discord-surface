@@ -678,7 +678,9 @@ The read-only command leaves the store and its files as they were. Run
 `discord-surface status` with the same `--db` or `--state-dir` if you set one, then retry
 the read. Starting the Gateway on the same store also lets SQLite roll back the journal.
 `compact-store` opens the store for writing before its read-only checks, so SQLite rolls the
-journal back there first.
+journal back there first. While `compact-store` runs, `courier-input` reports
+`store maintenance is running` before it reads the store, as it does for any other store, and
+`peer-result`, which reads the store before that check, can still print the journal line.
 
 ### Claude Channels configuration
 
