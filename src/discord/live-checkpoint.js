@@ -3,6 +3,7 @@
 const { scheduleTimeout } = require('../scheduled-callback');
 const { caughtError } = require('./recovery-fetch');
 const { retryPendingThread } = require('./pending-thread-retry');
+const { hasRefusedReturnDeadline } = require('../../dist/state/thread-enrollment/refusals');
 
 function createLiveCheckpointHandlers({
   heldParentRequestIds,
@@ -214,7 +215,7 @@ function createLiveCheckpointHandlers({
         for (const enrollment of this.state.listThreadEnrollments()) {
           if (!enrollment.active || ![THREAD_STATES.READY, THREAD_STATES.PENDING].includes(enrollment.state) ||
               (triggeredChannels.size && !triggeredChannels.has(enrollment.threadId))) continue;
-          if (this.isPreAdoptionRetryableThread(enrollment.threadId)) continue;
+          if (this.isPreAdoptionRetryableThread(enrollment.threadId) || hasRefusedReturnDeadline(this.state, enrollment)) continue;
           const checkpointOnly = enrollment.state === THREAD_STATES.READY;
           const recovered = await recoverThread(this, enrollment, signal, lifecycleEpoch, waitForRecoveryOperation, checkpointOnly, deadline);
           if (recovered) {

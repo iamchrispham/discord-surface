@@ -3,7 +3,8 @@
 function createReadinessHandlers({ parseJson, THREAD_STATES, MESSAGE_STATES, RECOVERY_LIMITS }) {
   function getReadiness(unreadable) {
     const { listMissingTranscripts } = require('./missing-transcripts');
-    const { globalRefusalPause, listThreadRefusals, nextRefusalTry } = require('../../dist/state/thread-enrollment/refusals');
+    const { globalRefusalPause, listThreadRefusals, nextRefusalTry, REFUSAL_RETURN_DEADLINE_LIMIT } =
+      require('../../dist/state/thread-enrollment/refusals');
     const { townHallHoldStatus } = require('../../dist/state/town-hall-journal/held-children');
     const config = this.getConfig();
     const bindings = this.listBindings(unreadable);
@@ -16,11 +17,16 @@ function createReadinessHandlers({ parseJson, THREAD_STATES, MESSAGE_STATES, REC
     const refusals = this.refusalTick ? listThreadRefusals(this, { enrollments: threadEnrollments, bindings }) : [];
     const tick = refusals.length ? this.refusalTick() : 0;
     const globalPause = refusals.length ? globalRefusalPause(this, now, tick) : -Infinity;
-    const refusedThreads = refusals.map(record => ({
-      threadId: record.threadId, reason: record.reason, refusedAt: new Date(record.refusedAt).toISOString(),
-      attempts: record.attempts, nextTryAt: new Date(Math.max(globalPause, nextRefusalTry(record, now, false, tick))).toISOString(),
-      recoverCommand: `recover --intake-channel-id ${record.threadId}`
-    }));
+    const refusedThreads = refusals.map(record => {
+      const exhausted = record.pendingReturn && record.returnDeadlineAttempts >= REFUSAL_RETURN_DEADLINE_LIMIT;
+      return {
+        threadId: record.threadId, reason: record.reason, refusedAt: new Date(record.refusedAt).toISOString(),
+        attempts: record.attempts, nextTryAt: exhausted ? null :
+          new Date(Math.max(globalPause, nextRefusalTry(record, now, false, tick))).toISOString(),
+        recoverCommand: `recover --intake-channel-id ${record.threadId}`,
+        ...(record.pendingReturn ? { returnDeadlineAttempts: record.returnDeadlineAttempts, returnRetriesExhausted: exhausted } : {})
+      };
+    });
     const topicCustody = this.listTopicPublications(null, unreadable);
     const topicPublications = new Map();
     const topicRows = [...this.listReceiptsOfKind('topic-publication', unreadable), ...this.listReceiptsOfKind('topic-publication-reconciled', unreadable)]
