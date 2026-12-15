@@ -180,11 +180,13 @@ test('a first retry uses the first readable value when startup and the first sav
   await assertStatus(second.dir, 'running', { state: 'disconnected', since: dropped.time, stale: false }, first.db);
 });
 
-for (const [name, corrupt] of [
+const FOREIGN_REPORT_SINCE = new Date(FIRST_EVENT_TIME + 100).toISOString();
+
+for (const [name, replaceValue, foreign] of [
   ['an invalid timestamp', report => JSON.stringify({ ...report, since: 'invalid' })],
   ['invalid JSON', () => '{malformed'],
   ['a missing writer', ({ state, since }) => JSON.stringify({ state, since })],
-  ['a valid foreign report', null]
+  ['a valid foreign report', report => JSON.stringify({ ...report, state: 'connected', since: FOREIGN_REPORT_SINCE }), true]
 ]) {
   test(`a locked first ready retries with ${name} in the store`, TIME_LIMIT, async t => {
     const predecessor = await startFixture(t, 0);
@@ -198,17 +200,12 @@ for (const [name, corrupt] of [
       ready = await gateway.send({ events: ['shardReady'], at: FIRST_EVENT_TIME });
       assert.equal(ready.retry, true);
       assert.match(ready.lines.at(-1), /connection report write failed: database is locked/);
-      if (corrupt) {
-        const { value } = lock.prepare('SELECT value FROM meta WHERE key=?').get(REPORT_KEY);
-        lock.prepare('UPDATE meta SET value=? WHERE key=?').run(corrupt(JSON.parse(value)), REPORT_KEY);
-      }
+      const { value } = lock.prepare('SELECT value FROM meta WHERE key=?').get(REPORT_KEY);
+      lock.prepare('UPDATE meta SET value=? WHERE key=?').run(replaceValue(JSON.parse(value)), REPORT_KEY);
       lock.exec('COMMIT');
     } finally { lock.close(); }
 
-    const foreign = corrupt ? undefined : await predecessor.send({
-      events: ['shardReady'], at: FIRST_EVENT_TIME + 100
-    });
-    const expected = { state: 'connected', since: foreign?.time ?? ready.time, stale: Boolean(foreign) };
+    const expected = { state: 'connected', since: foreign ? FOREIGN_REPORT_SINCE : ready.time, stale: Boolean(foreign) };
     const retried = await gateway.send({ action: 'advance-retry', ms: 1_000 });
     assert.equal(retried.retry, false);
     await assertStatus(gateway.dir, 'running', expected, gateway.db);
