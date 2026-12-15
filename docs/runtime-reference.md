@@ -184,9 +184,15 @@ A try refused at the thread lookup makes one request. A fresh lock answer ends t
 that lookup, and a live message already known to be in a locked thread starts no request. With
 access to the thread, the Gateway checks the parent, server roles and bot membership before
 reading history. A successful one-page return makes five requests. A longer return can use all
-ten history pages in the usual recovery bound. Delivery after the return uses the permissions
-just checked. If the read cannot establish complete coverage,
-the thread shows a gap and follows the existing gap recovery procedure.
+ten history pages in the usual recovery bound. Before marking the thread ready, a successful
+return refreshes the cached permissions used by live messages. The next qualifying live message
+can be delivered immediately. A Discord permission update or a parent lookup that changes the
+cache during the return takes precedence over the return's reads. If the cache still denies
+access, the Gateway keeps the message for recovery. The first retry is about a minute later.
+Later messages can be delayed while the cache still denies access. A permission update or a
+successful refresh ends that delay.
+If the read cannot establish complete coverage, the thread shows a gap and follows the existing
+gap recovery procedure.
 
 A thread that predates the discovery marker needs a held-message record or an eligible live message
 to enroll. If the Gateway misses the event on a connection that never drops, or the event is
@@ -539,8 +545,40 @@ write-ahead log that is not a regular file is refused before the child starts, a
 `status` includes a `gateway` process object. Its `state` is `running` only when the runtime PID
 file and the matching `ps` command identify this adapter and state directory. `stopped` means no
 PID file exists, `stale` means the recorded process is gone, and `unknown` means the PID file or
-owner identity cannot be verified. A `running` process reports `connection: unverified-live`. It
-does not claim a Discord connection.
+owner identity cannot be verified. A running process without a saved report still shows
+`connection: unverified-live`.
+
+Both `status` and `status --all` show `gateway.lastConnectionReport` when a valid report is
+saved. It contains the Gateway's last reported `state` (`connected` or `disconnected`) and
+`since` time in UTC. `stale: true` means the writer could not be verified as the running
+Gateway. This can happen after a crash or a restart. A clean stop removes its last report if
+it still owns the row and the store accepts the write. If the store refuses the removal, the
+Gateway still stops and status marks the retained report stale.
+
+The Gateway logs `<time> Discord Gateway disconnected` when it detects a lost connection
+and `<time> Discord Gateway ready` when it connects or resumes. During an outage it logs
+`<time> Discord Gateway still disconnected for <hours>h (since <time>)` at most once an
+hour. This works without bindings. If saving fails, the Gateway logs the first save failure for
+that state and retries after one second. After each retry fails, it doubles the wait up to one
+minute. A connection transition replaces the pending observation and saves immediately. If
+that save fails, its first retry waits one second.
+
+Before login, the Gateway reads the saved value as its baseline. An absent row counts as a
+successful read. If the store is locked at startup, the first save attempt or retry that can
+read it takes the baseline. Each successful save advances the baseline to the value just
+written. A retry or hourly refresh saves if the row still matches the baseline, is absent,
+or does not contain a valid report. A retry ends when it saves or finds a valid report that
+differs from the baseline. Stop or failed startup cancels pending saves and discards the
+baseline. Cleanup can remove only the value this Gateway last saved.
+
+When two Gateways share one store, a delayed first save can replace the other Gateway's report
+once if that report is the first value it can read.
+
+<!-- The full test run for this issue #718 revision is pending. -->
+
+If another process holds a write lock that prevents the store from opening, both status modes
+report `state database is not usable: database is locked`. Once the store can be read, both
+modes show the last successfully saved observation.
 
 If a Discord disconnect interrupts startup intake recovery and causes it to fail, `run` prints
 `Discord disconnected during startup intake recovery` on stderr and exits with a nonzero code.
@@ -1563,9 +1601,38 @@ recovery pass. The failure reply, uncertain delivery notice, and deleted-thread 
 get up to five tries with the same nonce. The failure reply and uncertain delivery notice also
 reuse their text. A deleted-thread parent notice uses the delivery evidence available when it
 posts, so a retry after a failed post can use newer wording. Once the Gateway saves a successful
-parent post, it neither edits nor repeats the notice. If Discord accepted the post and the Gateway
-stopped before saving that outcome, a retry after Discord's nonce window can post the notice again.
-[#723](https://github.com/iamchrispham/discord-surface/issues/723) tracks this case.
+parent post, it neither edits nor repeats the notice. When a retry is due and the previous attempt
+has no saved outcome, the Gateway checks the destination and reads up to 500 recent messages in
+five requests before reserving a try. The check has its own deadline and cancellation. Its time
+limit includes the destination lookup and uses the Gateway recovery timeout, which defaults to
+30 seconds and is capped there by `RECOVERY_LIMITS.timeoutMs`. First tries and retries after a
+saved outcome skip the check.
+
+A match requires the Gateway's author ID, a post at or after the unresolved attempt, and the exact
+notice text. A reply must reference the source message or decision question. A hold notice also
+requires the hold's nonce because one message can have multiple holds with the same reply text.
+A deleted-thread parent notice requires its source-specific nonce and the exact wording for that
+thread and a recorded delivery status. That wording can change as evidence arrives. Any returned
+nonce must match.
+
+If the Gateway saves a match as sent with its original message ID, it skips the retry. A miss,
+access or lookup failure, rate limit, deadline, or unsuccessful save leaves the normal try to
+start. These results leave no receipt or retry wait. Store commit observers are notified only
+when the history check saves a receipt. Any later due retry with an unresolved attempt
+checks history again. A stop or disconnect during the check cancels it and leaves the attempt as
+it was before the retry came due.
+
+On a busy SQLite store, the initial notice lookup waits as it does on main, up to the store's
+timeout for each statement, and the history read adds no busy wait. If the store is still locked,
+the existing notice retry path waits for another chance to read it. The history check's later
+store read and save use a zero busy timeout.
+
+Notices wait behind earlier work queued for the same destination. Each earlier unresolved notice
+can add up to one history check's time limit to that wait. A notice with an unresolved attempt can
+also spend that long on its own check. The try has its own destination lookup, deadline and
+rate-limit handling.
+Discord may rate-limit the POST after a rate-limited check. If the check cannot find or save a
+notice Discord already accepted, the Gateway can post it again after Discord's nonce window expires.
 These stored notices wait until the Gateway
 has started and the shard is connected. If startup fails, pending notices wait for the next start
 ([#692](https://github.com/iamchrispham/discord-surface/issues/692)).
@@ -1581,10 +1648,10 @@ ends that notice and records the reason as a `stale` outcome.
 
 If Discord rate-limits a notice, the Gateway waits at least as long as Discord requested before
 posting to that destination again, or to any destination if Discord reports a global rate limit.
-The rate-limited request spends no try. A process interruption
+The rate-limited request spends no try, including on the final try.
+A process interruption
 after reserving a try can spend it if the Gateway cannot tell whether it posted. A reply may arrive
-roughly 25 hours after the first failed try, or appear twice if the first response was lost and
-Discord's nonce window has expired. After the fifth unsuccessful try, the message stays in its
+roughly 25 hours after the first failed try. After the fifth unsuccessful try, the message stays in its
 recorded state and no more notices are sent. `status` shows the hold or the failed message's
 `dispatch-failed-notice-outcome` receipts. A refusal that arrives while the Gateway stops does not end the message: it stays
 `accepted`, and the next start tries it again. Any other attempt that is not

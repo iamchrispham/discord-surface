@@ -142,6 +142,7 @@ const EXPECTED_MESSAGES_FETCH = [
 
 const EXPECTED_FETCH_HISTORY = [
   'src/discord/live-checkpoint.js|checkpointHealthyIntake|this',
+  'src/discord/notice-history.js|fetchNoticePage|gateway',
   'src/discord/refused-thread-transport.js|fetchHistory|gateway',
   'src/discord.js|recoverInbound|this',
   'src/discord/thread-enrollment.ts|readHistory|gateway',

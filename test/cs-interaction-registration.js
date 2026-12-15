@@ -70,7 +70,9 @@ test('command registration failure is reported without taking down the ordinary 
     assert.equal(gateway.transportReady, true);
     assert.equal(destroyCalls, 0);
     assert.equal(typeof listeners.get('messageCreate'), 'function');
-    assert.deepEqual(logs, ['Discord application command registration failed: registration transport unavailable']);
+    assert.equal(logs.length, 2);
+    assert.match(logs[0], /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z Discord Gateway ready$/);
+    assert.equal(logs[1], 'Discord application command registration failed: registration transport unavailable');
 
     listeners.get('messageCreate')({
       id: 'ordinary-after-registration-failure',
