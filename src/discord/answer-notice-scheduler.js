@@ -69,13 +69,12 @@ function createAnswerNoticeScheduler(gateway, send, waitForRecoveryOperation) {
   }
 
   function refresh(runDue = false, signal, wait = waitForRecoveryOperation) {
-    if (gateway.stopping) {
+    if (gateway.stopping || !gateway.started) {
       unsubscribe?.();
       unsubscribe = undefined;
       arm(Infinity);
       return;
     }
-    if (!gateway.started) return;
     if (!unsubscribe) {
       const commits = gateway.state.observeCommits?.(() => { if (hasDebt) changed(); });
       const notices = observeAnswerNoticeChanges(gateway.state, changed);

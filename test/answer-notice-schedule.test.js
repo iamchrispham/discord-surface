@@ -548,3 +548,32 @@ for (const kind of ['first', 'ending']) {
     });
   }
 }
+
+
+test('failed startup clears the armed answer notice wake and the next start finds the debt', async t => {
+  const { state, events, createGateway } = setup(t);
+  state.transaction(() => recordEndedAnswerInTransaction(state, TARGET, START));
+  extendNoticeWait(state, 'channel', START + 1000, START, false);
+  const timer = setTimeout;
+  let wakes = 0;
+  t.mock.method(globalThis, 'setTimeout', (callback, delay, ...args) => {
+    if (!new Error().stack.includes('/answer-notice-scheduler.js:')) return timer(callback, delay, ...args);
+    return timer((...given) => { wakes++; return callback(...given); }, delay, ...args);
+  });
+
+  const gateway = createGateway();
+  const secret = join(mkdtempSync(join(tmpdir(), '739-failed-start-')), 'discord.env');
+  writeFileSync(secret, 'DISCORD_TOKEN=fixture-token\n', { mode: 0o600 });
+  t.mock.method(gateway, 'registerApplicationCommand', async () => {});
+  t.mock.method(gateway, 'recoverTransport', async () => ({ ready: true, state: 'ready' }));
+  const flush = t.mock.method(gateway, 'flushLegacyParentReconciliation', () => {
+    throw new Error('late startup failed');
+  });
+  await assert.rejects(gateway.start(secret), /late startup failed/);
+  await tick(t, 1000, gateway);
+  assert.deepEqual([wakes, stored(state, 'ending').notice, postKinds(events)], [0, 'pending', []]);
+  flush.mock.restore();
+  await gateway.start(secret);
+  await idle(gateway);
+  assert.deepEqual(postKinds(events), ['ending']);
+});
