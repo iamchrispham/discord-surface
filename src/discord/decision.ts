@@ -35,12 +35,16 @@ import { PENDING_STATES } from '../state/decision/reducer';
 import type { DecisionRecoveryClicks, RetiredDecisionAnswer } from '../state/decision/types';
 import {
   decisionFailureText, deletedAnswerRetirement, takeUnbindRetirements, UNRECORDED_ANSWER_NOTICE_DELAY_MS,
+  type listDeletedAnswerFailures,
   type DeletedAnswerFailureReport, type DeletedAnswerRetirement
 } from '../state/decision/deleted-answer-failures';
 import { activeBindingMatches } from '../state/interaction/origin';
 import { THREAD_STATES, type ThreadEnrollment } from '../state/thread-enrollment';
 import type { Readiness } from '../topic';
+import type { createDeletedAnswerAttempts } from './deleted-answer-attempts';
 import { caughtError, isRetryableThreadBoundary } from './recovery-fetch';
+
+export { createDeletedAnswerAttempts } from './deleted-answer-attempts';
 
 const { MESSAGE_STATES } = require('../../src/state') as {
   MESSAGE_STATES: Readonly<{ ACCEPTED: string; REPLY_FAILED: string }>;
@@ -119,11 +123,15 @@ export interface DecisionConsumerOptions {
   now?: () => number;
   logger?: (line: string) => void;
   notifyUnrecordedAnswer?: (click: DecisionClick, now: number, signal?: AbortSignal) => void;
+  readDeletedAnswerFailures?: () => ReturnType<typeof listDeletedAnswerFailures>;
+  deletedAnswerAttempts?: ReturnType<typeof createDeletedAnswerAttempts>;
   deletedAnswerRetry?: {
     ready(interactionId: string): boolean;
     failed(interactionId: string): void;
     forget(interactionId: string): void;
     retain(ids: Set<string>): void;
+    noticeAt?(id: string, due: number, send: (now: number, signal: AbortSignal) => void): void;
+    forgetNotice?(id: string): void;
   };
 }
 
@@ -283,6 +291,7 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
   const now = options.now || (() => Date.now());
   const retry = options.deletedAnswerRetry;
   const loggedRetirements = new Set<string>();
+  let restoredNoticeTimes: Map<string, number> | undefined;
 
   function log(line: string): void {
     try { options.logger?.(line); } catch {}
@@ -293,6 +302,10 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
     if (loggedRetirements.has(interactionId)) return;
     loggedRetirements.add(interactionId);
     log(line);
+  }
+
+  function scheduleFirstNotice(click: DecisionClick, due: number): void {
+    retry?.noticeAt?.(click.interactionId, due, (time, signal) => options.notifyUnrecordedAnswer?.(click, time, signal));
   }
 
   function logTiming(interactionId: string, timing: DecisionClickTiming, callback?: InteractionCallbackResult, refusal?: string): void {
@@ -504,11 +517,10 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
     return parsed ? handleParsed(parsed, signal) : null;
   }
 
-  async function recoverRetired(answer: RetiredDecisionAnswer, signal?: AbortSignal): Promise<void> {
+  async function recoverRetired(answer: RetiredDecisionAnswer, signal: AbortSignal | undefined, due: boolean): Promise<void> {
     const { click } = answer;
     const id = click.interactionId;
     if (signal?.aborted) return;
-    const due = retry?.ready(id) !== false;
     let failure: unknown = 'The answer was not recorded. Check the saved question and its answer store.';
     try {
       const binding = state.getBinding(click.binding.channelId);
@@ -538,8 +550,13 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
       log(`Decision click ${id} in deleted thread ${click.channelId}: could not save its failed try: ${decisionFailureText(error)}`);
     }
     retry?.failed(id);
-    if (firstFailedAt !== undefined && failedAt - firstFailedAt >= UNRECORDED_ANSWER_NOTICE_DELAY_MS) {
+    if (firstFailedAt === undefined || !options.notifyUnrecordedAnswer) return;
+    const noticeDue = firstFailedAt + UNRECORDED_ANSWER_NOTICE_DELAY_MS;
+    if (failedAt >= noticeDue) {
+      retry?.forgetNotice?.(id);
       options.notifyUnrecordedAnswer?.(click, failedAt, signal);
+    } else {
+      scheduleFirstNotice(click, noticeDue);
     }
   }
 
@@ -573,12 +590,37 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
     // Deleted clicks can owe an answer after the Discord work has ended.
     const retired = recovery?.retired ?? state.listDecisionAnswersFromRetiredThreads?.()
       .map(click => ({ click, threadDeletedAt: click.updatedAt, presentation: state.getDecisionPresentation(click.presentationId) })) ?? [];
-    if (!channelIds) retry?.retain(new Set(retired.map(({ click }) => click.interactionId)));
+    const attempts = options.deletedAnswerAttempts;
+    if (!channelIds) {
+      const ids = new Set(retired.map(({ click }) => click.interactionId));
+      attempts?.retain(ids);
+      retry?.retain(ids);
+    }
     try {
       const retirements = state.retireDeletedAnswerFailures?.(undefined, () => log('Some unrecorded answer notice reservations were unreadable')) ?? [];
       for (const retirement of retirements) logRetirement(retirement);
     } catch (error) { log(`Could not clear retired decision answer failures: ${decisionFailureText(error)}`); }
-    for (const item of retired) if (inScope(item.click)) await recoverRetired(item, signal);
+    if (attempts && retired.length && !restoredNoticeTimes && options.readDeletedAnswerFailures) {
+      try {
+        const failures = options.readDeletedAnswerFailures();
+        restoredNoticeTimes = new Map(failures.filter(row => !row.noticeStatus)
+          .map(row => [row.interactionId, Date.parse(row.firstFailedAt) + UNRECORDED_ANSWER_NOTICE_DELAY_MS]));
+      } catch (error) { log(`Could not read first failed decision answer times: ${decisionFailureText(error)}`); }
+    }
+    for (const item of retired) {
+      if (signal?.aborted) break;
+      const id = item.click.interactionId;
+      if (!inScope(item.click) || attempts?.skipInFlight(id)) continue;
+      const due = retry?.ready(id) !== false;
+      if (due && attempts) {
+        const noticeDue = restoredNoticeTimes?.get(id);
+        if (noticeDue !== undefined) {
+          restoredNoticeTimes?.delete(id);
+          scheduleFirstNotice(item.click, noticeDue);
+        }
+        attempts.start(item, signal, attemptSignal => recoverRetired(item, attemptSignal, due));
+      } else await recoverRetired(item, signal, due);
+    }
     // The saved click stays pending, so the caller's hand-off runs the recovery again once every other click had its turn.
     if (failed) throw failure;
     return remaining;

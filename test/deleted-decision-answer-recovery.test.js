@@ -21,26 +21,30 @@ function setup(t, binding) {
   const gateways = [];
   const failures = new Map();
   const attempts = new Map();
+  const settles = [];
   const lines = [];
   const notices = [];
   t.after(async () => {
     for (const gateway of gateways) await gateway.stop();
     closeFixture(f);
   });
-  t.mock.method(canonical, 'resolveCanonicalRoute', async ({ executable, stateRoot, environment }) => {
+  t.mock.method(canonical, 'resolveCanonicalRoute', async ({ executable, stateRoot, environment, signal }) => {
     const id = stateRoot.split('/').at(-2);
     const times = attempts.get(id) || [];
     times.push(Date.now());
     attempts.set(id, times);
     const failure = failures.get(id);
     if (failure instanceof Error) throw failure;
-    if (typeof failure === 'function') await failure();
+    if (typeof failure === 'function') await failure(signal);
     const telegramRoot = failure === 'mismatch' ? `${environment.TELEGRAM_ROOT}/moved` : environment.TELEGRAM_ROOT;
     return { replay: { executable, stateRoot, telegramRoot, environment } };
   });
   t.mock.method(canonical, 'runCanonicalOperation', async (route, op, input) => {
     const id = route.replay.stateRoot.split('/').at(-2);
-    if (op === OPS.SETTLE) return failures.get(id) === 'refused' ? { status: RUN.COMPLETE, payload: { ok: false } } : good({});
+    if (op === OPS.SETTLE) {
+      settles.push(input.provenance);
+      return failures.get(id) === 'refused' ? { status: RUN.COMPLETE, payload: { ok: false } } : good({});
+    }
     const answer = { qid: input.qid, question_generation: input.generation, target: `run:${id}`, answer: 'approve' };
     return good({ ...answer, answer: failures.get(id) === 'invalid' ? {} : answer, operation: OPS.READ,
       evidence_name: `${id}.json`, source: 'current' });
@@ -62,13 +66,13 @@ function setup(t, binding) {
     gateways.push(gateway);
     return gateway;
   }
-  function admit(id, threadId, failure) {
+  function admit(id, threadId, failure, question = id) {
     const { state, dir } = f;
     const binding = state.getBinding('channel');
     state.enrollThread({ threadId, parentChannelId: 'channel', guildId: 'guild', adoptionCutoff: '100' }, binding);
     const input = presentation(state, { channelId: threadId, binding, presentationId: `presentation-${id}`,
-      requestId: `request-${id}`, qid: `question-${id}`, questionGeneration: `generation-${id}`, target: `run:${id}`,
-      canonicalRoute: canonicalRoute(dir, id), content: 'Synthetic question' });
+      requestId: `request-${id}`, qid: `question-${question}`, questionGeneration: `generation-${question}`, target: `run:${question}`,
+      canonicalRoute: canonicalRoute(dir, question), content: 'Synthetic question' });
     assert.equal(state.registerDecisionPresentation(input).created, true);
     state.recordDecisionPresentationOutcome(input.presentationId, 'sent', 'question-message');
     assert.equal(state.admitDecisionClickAndBeginCallback(click(state, { interactionId: id, channelId: threadId,
@@ -80,17 +84,166 @@ function setup(t, binding) {
   }
   const list = () => f.state.statusHistory().failedDeletedDecisionAnswers ?? [];
   const row = id => f.state.db.prepare('SELECT value FROM meta WHERE key=?').get(KEY + id);
-  return { f, startGateway, admit, attempts, failures, lines, notices, list, row };
+  return { f, startGateway, admit, attempts, failures, settles, lines, notices, list, row };
 }
 
-const pass = gateway => gateway.startDecisionRecovery(new AbortController().signal, null);
+const startPass = gateway => gateway.startDecisionRecovery(new AbortController().signal, null);
+const flush = () => new Promise(resolve => setImmediate(resolve));
+
+async function pass(gateway) {
+  await startPass(gateway);
+  await Promise.all([...gateway.inFlight]);
+}
 
 async function tick(t, gateway, ms) {
   t.mock.timers.tick(ms);
-  await new Promise(resolve => setImmediate(resolve));
+  await flush();
   await gateway.decisionRecoveryPromise;
   await Promise.all([...gateway.inFlight]);
 }
+
+test('a six-second retry leaves other clicks and three recovery passes free to finish', { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: FIRST });
+  const s = setup(t);
+  s.admit('slow', '5551', new Error('offline'));
+  s.admit('fast', '5552', new Error('offline'));
+  const gateway = s.startGateway();
+  await pass(gateway);
+  const ends = [];
+  const recover = gateway.decisionConsumer.recover;
+  t.mock.method(gateway.decisionConsumer, 'recover', async (...args) => {
+    const result = await recover(...args);
+    ends.push(Date.now() - FIRST);
+    return result;
+  });
+  const hold = Promise.withResolvers();
+  s.failures.set('slow', async () => {
+    await hold.promise;
+    throw new Error('offline');
+  });
+
+  let duringHold;
+  try {
+    t.mock.timers.tick(1000);
+    await flush();
+    for (let i = 0; i < 2; i++) {
+      void startPass(gateway);
+      await flush();
+    }
+    duringHold = { ends: [...ends], slow: [...s.attempts.get('slow')], fast: [...s.attempts.get('fast')] };
+    t.mock.timers.tick(6000);
+    await flush();
+  } finally { hold.resolve(); }
+  await flush();
+  assert.deepEqual(duringHold, { ends: [1000, 1000, 1000], slow: [FIRST, FIRST + 1000], fast: [FIRST, FIRST + 1000] });
+  assert.equal(s.list().find(row => row.interactionId === 'slow').failedTries, 2);
+  await tick(t, gateway, 1999);
+  assert.deepEqual(s.attempts.get('slow'), [FIRST, FIRST + 1000]);
+  await tick(t, gateway, 1);
+  assert.deepEqual(s.attempts.get('slow'), [FIRST, FIRST + 1000, FIRST + 9000]);
+});
+
+test('clicks on one question settle in admission order without another backoff', { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: FIRST });
+  const s = setup(t);
+  s.admit('first', '5551', null, 'shared');
+  s.admit('second', '5552', null, 'shared');
+  s.admit('separate', '5553');
+  const hold = Promise.withResolvers();
+  s.failures.set('shared', () => hold.promise);
+  const gateway = s.startGateway();
+  let duringHold;
+  try {
+    void startPass(gateway);
+    await flush();
+    duringHold = { shared: s.attempts.get('shared')?.length, settles: [...s.settles] };
+  } finally { hold.resolve(); }
+  await flush();
+  t.mock.timers.tick(0);
+  await flush();
+  assert.deepEqual(duringHold, { shared: 1, settles: ['discord:separate'] });
+  assert.deepEqual(s.settles, ['discord:separate', 'discord:first', 'discord:second']);
+  assert.deepEqual(s.attempts.get('shared'), [FIRST, FIRST]);
+  assert.equal(s.f.state.getDecisionClick('first').canonical.answer, 'approve');
+  assert.equal(s.f.state.getDecisionClick('second').canonical.answer, 'approve');
+});
+
+for (const honoursAbort of [true, false]) {
+  test(`stop aborts and drains a detached attempt that ${honoursAbort ? 'honours' : 'ignores'} abort`, { timeout: 5000 }, async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: FIRST });
+    const s = setup(t);
+    const hold = Promise.withResolvers();
+    let aborted = false;
+    s.admit('held', '5551', signal => {
+      signal.addEventListener('abort', () => {
+        aborted = true;
+        if (honoursAbort) hold.resolve();
+      }, { once: true });
+      return hold.promise;
+    });
+    const gateway = s.startGateway();
+    let passEnded = false;
+    let stoppedAt;
+    void startPass(gateway).then(() => { passEnded = true; });
+    await flush();
+    const detached = passEnded;
+    t.mock.timers.tick(1000);
+    const stop = gateway.stop().then(() => { stoppedAt = Date.now() - FIRST; });
+    let atOneSecond;
+    try {
+      await flush();
+      atOneSecond = { aborted, stoppedAt };
+      if (!honoursAbort) t.mock.timers.tick(5000);
+    } finally { hold.resolve(); }
+    await stop;
+    assert.deepEqual(atOneSecond, { aborted: true, stoppedAt: honoursAbort ? 1000 : undefined });
+    assert.equal(stoppedAt, honoursAbort ? 1000 : 6000);
+    assert.equal(detached, true);
+    assert.equal(gateway.inFlight.size, 0);
+    assert.equal(s.row('held'), undefined);
+    assert.equal(s.f.state.getMessage('held'), null);
+    assert.deepEqual(s.settles, []);
+    await tick(t, gateway, 60_000);
+    assert.deepEqual(s.attempts.get('held'), [FIRST]);
+  });
+}
+
+test('disconnect keeps the abort from the transport pass after the decision pass ends', { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: FIRST });
+  const s = setup(t);
+  const hold = Promise.withResolvers();
+  let aborted = false;
+  s.admit('held', '5551', signal => {
+    signal.addEventListener('abort', () => { aborted = true; }, { once: true });
+    return hold.promise;
+  });
+  const gateway = s.startGateway();
+  const transport = new AbortController();
+  gateway.recoveryController = transport;
+  let passEnded = false;
+  const pass = gateway.startDecisionRecovery(transport.signal).then(() => { passEnded = true; });
+  let beforeDisconnect;
+  try {
+    await flush();
+    beforeDisconnect = { passEnded, aborted };
+    gateway.pauseConnection('simulated disconnect');
+    await flush();
+    assert.equal(aborted, true);
+    s.f.state.setBindingReadiness('channel', 'ready');
+    void startPass(gateway);
+    await flush();
+    assert.deepEqual(s.attempts.get('held'), [FIRST]);
+    s.failures.delete('held');
+  } finally { hold.resolve(); }
+  await pass;
+  await flush();
+  assert.deepEqual(beforeDisconnect, { passEnded: true, aborted: false });
+  assert.equal(s.row('held'), undefined);
+  assert.deepEqual(s.settles, []);
+  await tick(t, gateway, 0);
+  assert.deepEqual(s.attempts.get('held'), [FIRST, FIRST]);
+  assert.equal(s.f.state.getDecisionClick('held').canonical.answer, 'approve');
+});
 
 async function cliStatus(t, f, ...args) {
   const saved = process.argv;

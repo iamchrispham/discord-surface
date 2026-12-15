@@ -208,6 +208,7 @@ function createGatewayLifecycleHandlers({
       this.ready = false;
       this.recoveryController?.abort();
       this.decisionRecoveryController?.abort();
+      this.deletedAnswerAttempts.abort();
       this.liveCheckpointController?.abort();
       const recovery = this.recoveryPromise;
       const reconnect = this.reconnectPromise;

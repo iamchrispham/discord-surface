@@ -1965,11 +1965,14 @@ Each click in a deleted thread has its own retry clock. After a failure, the del
 1 second and doubles to 60 seconds. The failure count survives a Gateway restart. A due try that
 throws still counts if the clock moves backward during the try. A binding read error during the
 retry wait leaves the count unchanged. The log names the click and thread on first failure,
-once an hour while it keeps failing, and on the first change of error in an hour. A slow attempt
-to record an answer can delay others in the shared pass (#738).
+once an hour while it keeps failing, and on the first change of error in an hour. Attempts for
+different questions can run together. The shared pass ends after starting the due attempts.
+Clicks on the same question wait in order. A waiting click keeps its due time and can run when
+the earlier attempt ends. The next backoff starts when a failed attempt ends. Gateway stop
+aborts and waits for attempts in flight, including steps that finish after receiving the abort.
 
-At the first failed retry at least one minute after the first failure, the Gateway tries to post
-one notice for that click in the deleted thread's parent channel:
+After one minute, a retry still in flight can trigger the first notice in the deleted thread's
+parent channel. If the click is between attempts, the next failed retry can trigger the notice:
 
 > Discord thread X was deleted. Your answer has not been recorded yet. The Gateway will keep
 > trying. The question stays open until your answer is recorded.
