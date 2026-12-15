@@ -340,6 +340,7 @@ test('every guarded callback in src hands off the work it can strand or says why
     'guarded callbacks changed. Give each a literal or template label and a GUARDED_SITES entry: the hand-off it uses, or why its failure strands no durable work.');
 });
 
+// A call must name answer notice work in its text. A named callback and generic label can hide it.
 function answerNoticeTimerCalls(source) {
   const calls = [];
   const notice = /answer[ -]?notice|unrecordedAnswer|endedAnswer/i;

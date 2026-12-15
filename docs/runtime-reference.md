@@ -2046,18 +2046,26 @@ The `unbind` command can record and print the ending itself and signals the Gate
 for it. The Gateway posts the ending notice in the original parent channel.
 
 The notice explains why the answer was dropped, even if the Gateway already posted a notice
-that it was still trying. Immediately before either notice posts, one database transaction
-checks the notice claim, the click's binding, whether the answer has been recorded and both
-shared rate limits. The request starts as soon as that transaction returns. If an unbind,
+that it was still trying. The first notice's authorization checks its reservation, the click's
+binding, whether the answer has been recorded, and both shared waits. The ending notice's
+authorization checks the saved ending, whether the answer has been recorded, and both shared waits.
+The request starts as soon as the authorizing transaction returns. If an unbind,
 rebind or handoff commits in that instant, the first notice can post and the ending notice follows.
 A confirmed or uncertain send ends the retries. A definite failure gets another try until it
-spends all five. A destination or global rate limit sets the next time even if its response
-arrives after a reconnect. Waiting for a limit or for the Gateway to be ready uses no try.
+spends all five. A transient parent lookup failure preserves the ending notice's try budget.
+A missing parent or a definite access refusal spends a try. A destination or global rate limit
+sets the next time even if its response arrives after a reconnect. Waiting for a limit or for the
+Gateway to be ready uses no try. After other definite POST failures the ending notice retries a
+minute later, and startup and reconnect honor that retry time.
 The Gateway reads SQLite for the earliest eligible first or ending notice and sets one timer
 for that time. It checks again after every try, at startup and reconnect, on binding and
-shared wait changes, and after local writes. With no notice owed it keeps no timer.
-A failed store read gets another check. If saving a known result fails, the Gateway retries
-that save before another post, including during a graceful stop while the store is open.
+shared wait changes, and after local writes. A notice held for readiness is checked once a minute.
+Unreadable records count as settled, and repeat immediate wakes are spaced at least a second apart.
+A successful read with no notice owed leaves the timer clear. A failed schedule read arms one
+check a minute later, even when no notice is owed.
+If saving a known result fails, the Gateway retries that save before another post, including
+during a graceful stop while the store is open. A store locked through stop can lose a result held
+only in memory. After restart, the saved reservation counts as possibly sent and suppresses a retry.
 An unanswered POST may have succeeded, so the Gateway does not repeat it after a restart.
 An exit during the ending notice's parent lookup leaves it owed.
 
