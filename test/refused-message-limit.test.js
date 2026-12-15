@@ -17,7 +17,8 @@ function event(id, channelId, content = shortText) {
 }
 
 function stage(state, threadId, id, generation = 1, content) {
-  return state.transaction(() => stageLiveRefusedMessage(state, { threadId }, { generation }, event(id, threadId, content)));
+  const enrollment = { threadId, state: 'unavailable' };
+  return state.transaction(() => stageLiveRefusedMessage(state, enrollment, { generation }, event(id, threadId, content)));
 }
 
 function fill(state, threadId, count, start = 101) {
@@ -150,12 +151,8 @@ test('an earlier refusal cannot suppress the log when a later refusal is idle wi
   assert.equal(f.boundary(THREAD).state, 'unavailable');
   f.state.db.prepare('DELETE FROM meta WHERE key=?').run('thread-refusal-message:2100:1:10000');
   assert.equal(stage(f.state, THREAD, 1102), null);
-  f.state.markThreadBoundary(THREAD, 'gap', 'Thread history recovery bound reached');
-  assert.equal(f.state.reconcileRefusedThread(THREAD, binding).state, 'pending');
-  assert.equal(f.state.db.prepare('SELECT 1 FROM meta WHERE key=?').get(`thread-access-refused:${THREAD}`), undefined);
 
-  for (const id of ['1103', '1104']) f.gateway.boundMessage(f.message(id, THREAD));
-  await Promise.all([...f.gateway.inFlight]);
+  await live(f, THREAD, 1103, 1104);
   assert.deepEqual([1103, 1104].map(id => rejections(f.state, id).map(row => row.refusedMessageLimit)), [['store'], ['store']]);
   assert.equal(logs.filter(line => line.includes('limit for kept messages')).length, 2);
 });

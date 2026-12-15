@@ -24,7 +24,15 @@ function kept(f) {
   return { thread, store };
 }
 
-async function returnWithLiveArrival(t, { seed = [], storeFull = false, history, late, deleted = false, failReplay = false }) {
+async function automaticReturn(f, t) {
+  t.mock.timers.tick(MINUTE);
+  await Promise.all([...f.gateway.inFlight]);
+}
+
+async function returnWithLiveArrival(t, {
+  seed = [], storeFull = false, history, late, deleted = false, failReplay = false,
+  prepareReturn, runReturn = automaticReturn
+}) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
   t.mock.method(globalThis, 'fetch', async () => Response.json({ id: 'fixture-receipt' }));
   const f = fixture(t, { refusalTick: () => Date.now() });
@@ -38,6 +46,8 @@ async function returnWithLiveArrival(t, { seed = [], storeFull = false, history,
     for (const id of range(2100, 5)) fill(f, id, range(20000, 1000));
   }
   f.history.set(THREAD, history.map(id => f.message(id, THREAD)));
+  f.fail(null);
+  await prepareReturn?.(f);
   const peak = kept(f);
   const accept = f.state.acceptDiscordMessage;
   t.mock.method(f.state, 'acceptDiscordMessage', function (...args) {
@@ -69,9 +79,7 @@ async function returnWithLiveArrival(t, { seed = [], storeFull = false, history,
       BEGIN SELECT RAISE(ABORT, 'fixture replay failed'); END`);
   }
   const firstCall = f.calls.length;
-  f.fail(null);
-  t.mock.timers.tick(MINUTE);
-  await Promise.all([...f.gateway.inFlight]);
+  await runReturn(f, t);
   await f.gateway.consumer.waitForNativeWork();
   assert.equal(injected, Boolean(late));
   return { f, result: {
@@ -93,6 +101,81 @@ test('a returning thread with 1,000 kept messages delivers two more in order', a
   assert.deepEqual(result.peak, { thread: 1002, store: 1002 });
   assert.deepEqual(result.remaining, { thread: 0, store: 0 });
 });
+
+function reconcileThread(f) {
+  assert.equal(f.state.reconcileIntake(THREAD).state, 'pending');
+}
+
+async function retryAcceptedCustody(f, t) {
+  f.state.markThreadBoundary(THREAD, 'ready');
+  const message = f.message('101', THREAD);
+  assert.equal(f.state.acceptDiscordMessage({ ...message, authorId: 'operator', isBot: false }).accepted, true);
+  const lookupStarted = Promise.withResolvers();
+  const lookupResult = Promise.withResolvers();
+  const fetchChannel = f.gateway.client.channels.fetch;
+  let started = false;
+  t.mock.method(f.gateway.client.channels, 'fetch', function (id, ...args) {
+    if (id !== THREAD || started) return fetchChannel.call(this, id, ...args);
+    started = true;
+    lookupStarted.resolve();
+    return lookupResult.promise;
+  });
+  const retryStarted = Promise.withResolvers();
+  const recover = f.gateway.recoverTransport;
+  t.mock.method(f.gateway, 'recoverTransport', function (...args) {
+    const result = recover.apply(this, args);
+    if (args[0] === 'accepted custody recovery retry') retryStarted.resolve(result);
+    return result;
+  });
+
+  const timeout = f.gateway.recoveryTimeoutMs;
+  f.gateway.recoveryTimeoutMs = 50;
+  const pass = f.gateway.reconcilePending();
+  await lookupStarted.promise;
+  t.mock.timers.tick(50);
+  await pass;
+  f.gateway.recoveryTimeoutMs = timeout;
+  lookupResult.resolve(f.channels.get(THREAD));
+  await retryStarted.promise;
+  await f.gateway.reconcilePending(undefined, { readyOnly: true, channelIds: [THREAD] });
+}
+
+for (const [kind, prepareReturn, runReturn] of [
+  ['manual recover', undefined, async f => {
+    reconcileThread(f);
+    await f.gateway.recoverTransport('explicit intake reconciliation requested', f.gateway.lifecycleEpoch, [THREAD]);
+    await f.gateway.reconcilePending(undefined, { readyOnly: true, channelIds: [THREAD] });
+  }],
+  ['startup recovery', async f => {
+    reconcileThread(f);
+    await f.reopen();
+    f.gateway.historyPageLimit = 100;
+  }, async f => {
+    await f.gateway.start(f.secret);
+    await Promise.all([...f.gateway.inFlight]);
+    await f.gateway.consumer.waitForNativeWork();
+    await f.gateway.reconcilePending(undefined, { allowPaused: true, readyOnly: true });
+  }],
+  ['reconnect recovery', reconcileThread, async f => {
+    f.gateway.boundDisconnect(null, 1006);
+    await f.gateway.boundResume();
+  }],
+  ['live checkpoint recovery', reconcileThread, async f => {
+    f.gateway.beginLiveCheckpoint(new Map([[THREAD, 1]]));
+    await f.gateway.liveCheckpointPromise;
+  }],
+  ['accepted custody retry', undefined, retryAcceptedCustody]
+]) {
+  test(`${kind} with 1,000 kept messages delivers two more in order`, async t => {
+    const { result } = await returnWithLiveArrival(t, {
+      seed: range(101, 1000), history: ['1101'], late: '1102', prepareReturn, runReturn
+    });
+    assert.equal(result.state, 'ready');
+    assert.equal(result.cursor, '1102');
+    assert.deepEqual(result.ids, range(101, 1002));
+    assert.deepEqual(result.remaining, { thread: 0, store: 0 });
+  });
+}
 
 test('at the store limit a return delivers a live ID between two fetched IDs', async t => {
   const { result } = await returnWithLiveArrival(t, { storeFull: true, history: ['101', '103'], late: '102' });

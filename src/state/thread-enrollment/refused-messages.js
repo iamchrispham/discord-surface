@@ -1,5 +1,6 @@
 'use strict';
 
+const { THREAD_STATES } = require('../thread-enrollment');
 const { REFUSED_MESSAGE_PREFIX, REFUSED_MESSAGE_LIMITS, hasStagedRefusedMessages, isReturningRefusal } =
   require('../../../dist/state/thread-enrollment/refusals');
 
@@ -19,7 +20,9 @@ function stageLiveRefusedMessage(state, enrollment, binding, event) {
   if (counts.duplicate) return null;
   const threadFull = counts.thread >= REFUSED_MESSAGE_LIMITS.thread;
   const storeFull = counts.total >= REFUSED_MESSAGE_LIMITS.store;
-  if ((threadFull || storeFull) && !isReturningRefusal(state, threadId)) return threadFull ? 'thread' : 'store';
+  if (enrollment.state === THREAD_STATES.UNAVAILABLE && (threadFull || storeFull) && !isReturningRefusal(state, threadId)) {
+    return threadFull ? 'thread' : 'store';
+  }
   stageRefusedMessage(state, enrollment, binding, event);
   return null;
 }

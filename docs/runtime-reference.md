@@ -141,21 +141,20 @@ live message while the thread is refused and includes it once in that order, eve
 omits it from history. The kept copy uses the text the Gateway first saw. An edit during the
 refusal does not replace that text, and a deletion does not withdraw the copy.
 
-When a refused thread has no return running, the Gateway keeps up to 1,000 messages for that
-thread across binding generations and up to 5,000 across the store. The thread limit matches
-the automatic return's history bound of ten pages of 100 messages. The store limit has room
+The Gateway applies the limits to live arrivals when a thread is unavailable and no automatic
+return holds it. The limits are 1,000 kept messages per thread across binding generations and
+5,000 across the store. The thread limit matches the automatic return's history bound of ten
+pages of 100 messages. The store limit has room
 for five full threads. An arrival past either limit leaves an `intake-rejected` receipt with
 `refusedMessageLimit` set to `thread` or `store`. The Gateway logs the first limit hit during
 each refusal. A later return can still deliver that arrival from Discord history. If Discord
 deletes it first, the receipt is the remaining trace.
 
-During a return, the Gateway keeps fetched history and qualifying live arrivals so it can
-replay them together in ID order, including live copies that Discord deletes. A thread can
-hold its 1,000 kept messages, plus what one return reads (at most 1,000), plus what arrives
-while that return runs. The store total can also exceed its limit during a return. Remaining
-copies after a failed return stay in the counts, including any above either limit. While
-the thread has no return running, it can keep another live arrival only when both counts
-are below their limits.
+Once an automatic return takes up a thread or another return sets it pending, the Gateway
+keeps fetched history and qualifying live arrivals for replay in ID order, including live
+copies that Discord deletes. Failed returns can each leave more kept messages, and a thread
+that stays pending continues to keep arrivals. Either can push the thread and store counts
+past the limits. See [issue 773](https://github.com/iamchrispham/discord-surface/issues/773).
 
 Both `status` and `status --all` report each thread's count, the store total and both limits
 under `readiness.keptRefusedMessages`. A short message of ten characters used about 182
