@@ -7,7 +7,9 @@ const path = require('node:path');
 const test = require('node:test');
 const ts = require('typescript');
 
-// Reads regex literals and static RegExp patterns. Constructor aliases, Reflect.construct, .source reads, and runtime-computed patterns are out of scope.
+// Reads regex literals and static RegExp patterns, including String and globalThis.String
+// character-code calls, String.raw templates with static string substitutions, and explicit undefined flags.
+// Constructor aliases, Reflect.construct, .source reads, and runtime-computed patterns are out of scope.
 const category = /^(?:(?:gc|General_Category)=)?(?:Cf|Format|Zl|Line_Separator|Zp|Paragraph_Separator)$|^Bidi_Control$/;
 const guardedCharacter = /[\p{Cf}\p{Zl}\p{Zp}]/u;
 const controlCategory = /^(?:(?:gc|General_Category)=)?(?:Cc|Control|cntrl)$/;
@@ -128,11 +130,22 @@ function namedCallee(expression) {
   return {};
 }
 
+function unshadowedIdentifier(node, name, checker) {
+  return ts.isIdentifier(node) && node.text === name && !checker.getSymbolAtLocation(node)?.declarations?.length;
+}
+
+function isBuiltinString(node, checker) {
+  const { name, receiver, identifier } = namedCallee(node);
+  if (name !== 'String') return false;
+  if (receiver) return unshadowedIdentifier(receiver, 'globalThis', checker);
+  return unshadowedIdentifier(identifier, 'String', checker);
+}
+
 function staticCharacterCodeCall(node, checker) {
   const { name: method, receiver, identifier } = namedCallee(node.expression);
   if (method !== 'fromCharCode' && method !== 'fromCodePoint') return undefined;
-  if (receiver && (!ts.isIdentifier(receiver) || receiver.text !== 'String')) return undefined;
-  if (checker.getSymbolAtLocation(receiver ?? identifier)) return undefined;
+  if (receiver && !isBuiltinString(receiver, checker)) return undefined;
+  if (identifier && checker.getSymbolAtLocation(identifier)) return undefined;
   const points = [];
   for (const argument of node.arguments) {
     const point = numberLiteral(argument);
@@ -142,6 +155,18 @@ function staticCharacterCodeCall(node, checker) {
   if (method === 'fromCharCode') return String.fromCharCode(...points);
   if (points.some(point => !Number.isInteger(point) || point < 0 || point > 0x10ffff)) return undefined;
   return String.fromCodePoint(...points);
+}
+
+function staticTemplate(node, read, raw = false) {
+  const text = segment => raw ? (segment.rawText ?? segment.text) : segment.text;
+  if (ts.isNoSubstitutionTemplateLiteral(node)) return text(node);
+  let value = text(node.head);
+  for (const span of node.templateSpans) {
+    const part = read(span.expression);
+    if (part === undefined) return undefined;
+    value += part + text(span.literal);
+  }
+  return value;
 }
 
 function staticString(node, checker, parents = new Set()) {
@@ -156,14 +181,12 @@ function staticString(node, checker, parents = new Set()) {
     const right = read(node.right);
     return left === undefined || right === undefined ? undefined : left + right;
   }
-  if (ts.isTemplateExpression(node)) {
-    let value = node.head.text;
-    for (const span of node.templateSpans) {
-      const part = read(span.expression);
-      if (part === undefined) return undefined;
-      value += part + span.literal.text;
+  if (ts.isTemplateExpression(node)) return staticTemplate(node, read);
+  if (ts.isTaggedTemplateExpression(node)) {
+    const { name, receiver } = namedCallee(node.tag);
+    if (name === 'raw' && receiver && isBuiltinString(receiver, checker)) {
+      return staticTemplate(node.template, read, true);
     }
-    return value;
   }
   if (ts.isIdentifier(node)) {
     const declaration = checker.getSymbolAtLocation(node)?.valueDeclaration;
@@ -185,7 +208,11 @@ function staticPattern(expression, checker, visited = new Set()) {
   if ((ts.isNewExpression(node) || ts.isCallExpression(node)) && namedCallee(node.expression).name === 'RegExp') {
     const pattern = staticString(node.arguments?.[0], checker);
     if (pattern === undefined) return undefined;
-    return { pattern, flags: node.arguments?.[1] ? staticString(node.arguments[1], checker) : '' };
+    const flags = node.arguments?.[1];
+    if (!flags || unshadowedIdentifier(unwrapParentheses(flags), 'undefined', checker)) {
+      return { pattern, flags: '' };
+    }
+    return { pattern, flags: staticString(flags, checker) };
   }
   if (ts.isIdentifier(node)) {
     const declaration = checker.getSymbolAtLocation(node)?.valueDeclaration;
@@ -256,10 +283,18 @@ test('the inventory reports static guarded patterns and raw characters in non-co
     ['code-point', "RegExp(String['fromCodePoint'](0x200b), 'u')", true],
     ['parenthesized', "new (RegExp)('\\u200b', 'u')", true],
     ['property', "new globalThis.RegExp('\\u200b', 'u')", true],
+    ['global-string', "new RegExp(globalThis.String.fromCharCode(0x200b), 'u')", true],
+    ['raw-template', "RegExp(String.raw`[\\p{Cf}\\p{Zl}\\p{Zp}]`, 'u')", true],
+    ['raw-template-parts', "RegExp(globalThis['String']['raw']`[\\p{${'Zl'}}]`, 'u')", true],
+    ['undefined-flags', "new RegExp('\\\\255', undefined)", true],
     ['flagless-property', '/\\p{Cf}/', true],
     ['flat-bracket', '/[[x]\\u2000-\\u2010]/', false],
     ['backreference', '/(x)\\1/', false],
     ['control-octal', '/\\011/', false],
+    ['raw-literal-backslash', "RegExp(String.raw`\\\\p{Cf}`, 'u')", false],
+    ['shadowed-global-string', "(globalThis) => RegExp(globalThis.String.fromCharCode(0x200b), 'u')", false],
+    ['shadowed-raw', "(String) => RegExp(String.raw`\\p{Cf}`, 'u')", false],
+    ['shadowed-undefined', "(undefined) => RegExp('\\\\255', undefined)", false],
   ];
   for (const [name, expression] of fixtures) {
     fs.writeFileSync(path.join(root, name + '.cjs'), 'const pattern = ' + expression + ';\n');
