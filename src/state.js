@@ -174,7 +174,7 @@ const ACTIVE_STATES = new Set([
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const { REPLY_LIMIT, splitReply } = require('./reply-text');
 
-const { StateCorruptError } = require('./state/errors');
+const { StateCorruptError, StoreRecoveryRequiredError } = require('./state/errors');
 const statusHistoryHandlers = createStatusHistoryHandlers({
   ACTIVE_STATES, MESSAGE_STATES, DECISION_RECEIPT_KINDS, StateCorruptError, DecisionError, compareDiscordIds
 });
@@ -579,6 +579,7 @@ class SurfaceState {
       if (initializeFile) fs.chmodSync(dbPath, 0o600);
     } catch (error) {
       try { this.db?.close(); } catch {}
+      if (error instanceof StoreRecoveryRequiredError) throw error;
       throw new StateCorruptError(`state database is not usable: ${error.message}`, { cause: error });
     }
     this.dbPath = dbPath;

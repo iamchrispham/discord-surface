@@ -3,13 +3,14 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { DatabaseSync, backup } = require('node:sqlite');
-const { StateCorruptError } = require('./errors');
+const { StateCorruptError, StoreRecoveryRequiredError } = require('./errors');
 const { withinStoreReadDeadline } = require('./store-read-deadline');
 
 // SQLite opens or reads each of these when it exists, and on a FIFO that open or read can wait for a writer without end.
 const STORE_FILE_SUFFIXES = Object.freeze(['', '-journal', '-wal']);
 // The first read runs before SurfaceState sets its busy_timeout, so it waits on another writer's lock as long.
 const BUSY_TIMEOUT_MS = 5000;
+const SQLITE_READONLY_ROLLBACK = 776;
 // SQLite follows at most this many links to the store's real name, and the kernel's realpath stops at a few dozen.
 const MAX_STORE_LINKS = 201;
 
@@ -55,16 +56,23 @@ function refuseNonRegularStoreFiles(dbPath) {
 const existingStoreUri = dbPath => `file://${dbPath.split('/').map(encodeURIComponent).join('/')}?mode=rw`;
 
 // With a deadline the first read runs inside it too, because SQLite reads -journal and -wal there, not in the open.
+// A read-only open always reads first: it may not roll back a journal left by an interrupted write, so it names it.
 function openStore(dbPath, { readOnly = false, readDeadline = null, existingOnly = false } = {}) {
   refuseNonRegularStoreFiles(dbPath);
   const filename = existingOnly && !readOnly ? existingStoreUri(dbPath) : dbPath;
-  if (!readDeadline) return new DatabaseSync(filename, { readOnly });
-  return withinStoreReadDeadline(readDeadline.command, () => {
+  if (!readDeadline && !readOnly) return new DatabaseSync(filename, { readOnly });
+  const open = () => {
     const db = new DatabaseSync(filename, { readOnly, timeout: BUSY_TIMEOUT_MS });
     try { db.prepare('SELECT COUNT(*) FROM sqlite_master').get(); }
-    catch (error) { db.close(); throw error; }
+    catch (error) {
+      db.close();
+      if (!readOnly || error?.code !== 'ERR_SQLITE_ERROR' || error?.errcode !== SQLITE_READONLY_ROLLBACK) throw error;
+      throw new StoreRecoveryRequiredError(`the store could not be opened: ${storeRealPath(dbPath) ?? dbPath}-journal was left by `
+        + 'an interrupted write. Run `discord-surface status` on the same store to recover it', { cause: error });
+    }
     return db;
-  }, readDeadline.timeoutMs);
+  };
+  return readDeadline ? withinStoreReadDeadline(readDeadline.command, open, readDeadline.timeoutMs) : open();
 }
 
 // A copy step opens its target and copies in one call with no limit, so the target is made first as this command's own
