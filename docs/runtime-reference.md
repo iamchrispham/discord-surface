@@ -1967,12 +1967,15 @@ throws still counts if the clock moves backward during the try. A binding read e
 retry wait leaves the count unchanged. The log names the click and thread on first failure,
 once an hour while it keeps failing, and on the first change of error in an hour. Attempts for
 different questions can run together. The shared pass ends after starting the due attempts.
-Clicks on the same question wait in order. A waiting click keeps its due time and can run when
-the earlier attempt ends. The next backoff starts when a failed attempt ends. Gateway stop
+Each click keeps the same journal writes, posts, log entries, and their order as before. Those
+events can interleave across different questions. Clicks on the same question wait in order.
+A waiting click keeps its due time and can run when the earlier attempt ends. The next backoff
+starts when a failed attempt ends. Gateway stop
 aborts and waits for attempts in flight, including steps that finish after receiving the abort.
 
 After one minute, a retry still in flight can trigger the first notice in the deleted thread's
-parent channel. If the click is between attempts, the next failed retry can trigger the notice:
+parent channel. If the Gateway is offline, the scheduled notice waits for the connection to return.
+If the click is between attempts, the next failed retry can trigger the notice:
 
 > Discord thread X was deleted. Your answer has not been recorded yet. The Gateway will keep
 > trying. The question stays open until your answer is recorded.
