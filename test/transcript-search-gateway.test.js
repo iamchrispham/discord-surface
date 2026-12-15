@@ -30,6 +30,17 @@ function fixture(t) {
   state.bind(binding, { intakeCutoff: '100' });
   state.setIntakeBaseline(CHANNEL, '100', 'test');
   state.markIntakeBoundary(CHANNEL, 'ready');
+  const logger = [];
+  const gateway = simulatedGateway(state, root, logger);
+  t.after(async () => {
+    await gateway.stop();
+    state.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  return { dir, state, root, gateway, secretFile, logger };
+}
+
+function simulatedGateway(state, root, logger = []) {
   const client = new EventEmitter();
   client.user = { id: 'bot' };
   client.login = async () => {};
@@ -38,17 +49,10 @@ function fixture(t) {
     id: CHANNEL, guildId: 'guild', permissionsFor: () => ({ has: () => true }),
     messages: { fetch: async () => ({ react: async () => {} }) }
   }) };
-  const logger = [];
-  const gateway = new DiscordGateway({
+  return new DiscordGateway({
     state, client, fetchHistory: async () => [], logger: line => logger.push(line),
     providers: { codex: new CodexProvider({ root, run: async () => assert.fail('submitted work must never redispatch') }) }
   });
-  t.after(async () => {
-    await gateway.stop();
-    state.close();
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
-  return { dir, state, root, gateway, secretFile, logger };
 }
 
 function seedSubmitted(state, count) {
@@ -181,6 +185,29 @@ test('Gateway stop retries a busy removal before closing the search owner', { ti
   await f.gateway.stop();
   assert.equal((await cliReadiness(t, f.state, true)).missingTranscripts, undefined);
   assert.equal(attempts(), 2);
+});
+
+test('a running Gateway restores its note at the next search after another Gateway starts', { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: START });
+  const f = fixture(t);
+  await watchReportedTranscript(t, f);
+  const [firstNote] = f.state.getReadiness().missingTranscripts;
+  const otherState = new SurfaceState(f.state.dbPath);
+  const second = simulatedGateway(otherState, f.root);
+  try {
+    await second.start(f.secretFile);
+    assert.equal(f.state.getReadiness().missingTranscripts, undefined);
+    t.mock.timers.tick(3_749);
+    await flush();
+    const [restored] = (await cliReadiness(t, f.state, false)).missingTranscripts ?? [];
+    assert.equal(restored?.nativeId, ID);
+    assert.equal(restored.since, firstNote.since);
+    assert.equal(restored.searches, firstNote.searches + 1);
+    assert.equal(restored.submitted, 2);
+  } finally {
+    await second.stop();
+    otherState.close();
+  }
 });
 
 test('both status modes count pending messages, and disconnect and stop preserve message custody', { timeout: 5000 }, async t => {
