@@ -575,20 +575,21 @@ report `state database is not usable: database is locked`. Once the store can be
 modes show the last successfully saved observation.
 
 When a reconnectable close interrupts startup intake, the Gateway finishes starting.
-The reconnect pass resumes from the saved history cursor and message rows.
+Transport readiness stays down until recovery for the new connection completes. If ready or resume
+arrived during startup, the Gateway begins that recovery at the end of setup. Otherwise, the next
+ready or resume starts it. The reconnect pass resumes from the saved history cursor and message rows.
 
-| Startup step | What happens if Discord will reconnect |
+| Startup step | What happens if Discord will not reconnect |
 | --- | --- |
-| Shard login | The shard's login waits for ready before returning. |
-| Command registration, handoff recovery and thread discovery | Startup continues. A later ready or resume triggers the running Gateway's reconnect recovery. |
-| Intake recovery | An interrupted pass goes on to final setup. If ready or resume already arrived for the current connection, reconnect recovery begins as setup finishes. |
-| Final setup | The Gateway marks itself started and runs the remaining setup without awaiting between steps. A ready or resume that arrives after the Gateway marks itself started uses the running Gateway path. |
+| Shard login | The close event itself leaves the login result to discord.js. A login rejection still fails startup. With a reconnectable close, the shard's login waits for ready. |
+| Command registration, handoff recovery and thread discovery | The close event does not fail startup. If the remaining steps succeed, the Gateway stays up without a connection. |
+| Intake recovery | A terminal close that interrupts the pass makes `run` print `Discord disconnected during startup intake recovery` to stderr and exit nonzero. |
+| Final setup | Startup finishes. The running Gateway handles the close. |
 
-Before a disconnected start succeeds, the Gateway checks for bindings still marked `ready`.
-It retries marking them `recovering` once and fails startup if the retry fails.
-If the Gateway finishes while the transport is down, it logs
-`Discord Gateway is up and waiting for the connection to be ready` to stderr.
-It waits for the connection to return without a startup deadline or a separate Discord message.
+When a close interrupts intake, the bindings the Gateway marked stay `recovering` until the next
+recovery. If the store refuses a readiness update at disconnect, the Gateway logs the failure
+and continues. See [issue #761](https://github.com/iamchrispham/discord-surface/issues/761) for
+follow-up on terminal-close handling and refused readiness updates.
 
 HTTP writes follow the running Gateway's behavior. A saved reply, acknowledgment reaction, or
 interaction response can be sent while the event connection is down. Failure and uncertain
@@ -596,11 +597,6 @@ delivery notices wait for transport readiness. For a slash command admitted befo
 the Gateway attempts the initial response within the existing 2.5-second callback budget
 and defers dispatch until recovery when necessary. A slash command received while its
 binding is recovering gets a private rejection and creates no queued request.
-
-A terminal close reported before startup settles rejects it with the code from the shard event.
-For example, `run` reports `4014: disallowed intents` on stderr and exits nonzero.
-A direct login error still reports the reason returned by login. After startup settles, the
-running Gateway handles both kinds of close as usual.
 
 A call to `start()` while startup is pending joins that attempt. Calling `start()` again on a
 running Gateway after a close logs in again, runs startup recovery and starts an acknowledgment
