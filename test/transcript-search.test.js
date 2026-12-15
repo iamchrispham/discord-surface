@@ -79,6 +79,45 @@ test('an observer can read the first found file before its next poll', { timeout
   assert.equal(outcome.text, 'ready');
 });
 
+for (const count of [1, 60]) {
+  test(`the ceiling search wakes ${count} waiting observers at discovery`, { timeout: 3000 }, async t => {
+    const startedAt = 1_000;
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: startedAt });
+    const root = fixture(t);
+    let restoredFile = null;
+    const discoveries = [];
+    const search = new TranscriptSearch({ find: async () => {
+      if (restoredFile) discoveries.push(Date.now() - startedAt);
+      return restoredFile;
+    } });
+    const stop = new AbortController();
+    t.after(() => { stop.abort(); search.close(); });
+    const replies = [];
+    const waiting = Array.from({ length: count }, (_, index) =>
+      observeCodexReply(ID, null, {
+        marker: `marker-${index}`, root, transcriptSearch: search, signal: stop.signal, continueUntilFinal: true
+      }).then(answer => replies.push({ text: answer.text, elapsed: Date.now() - startedAt })));
+    await flush();
+    for (const wait of [250, 500, 1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000, 60_000, 1]) {
+      t.mock.timers.tick(wait);
+      await flush();
+    }
+    assert.equal(Date.now() - startedAt, 243_751);
+    restoredFile = writeSession(root, ID);
+    for (let index = 0; index < count; index++) {
+      fs.appendFileSync(restoredFile, JSON.stringify({ type: 'event_msg', payload: {
+        type: 'item_completed', item: { phase: 'final_answer', content: [{ type: 'Text', text: `marker-${index}\nreply-${index}` }] }
+      } }) + '\n');
+    }
+    t.mock.timers.tick(59_999);
+    await flush();
+    assert.deepEqual(discoveries, [303_750]);
+    assert.equal(replies.length, count, 'all replies are due at discovery, before the next observer poll');
+    await Promise.all(waiting);
+    assert.deepEqual(replies, Array.from({ length: count }, (_, index) => ({ text: `reply-${index}`, elapsed: 303_750 })));
+  });
+}
+
 test('one observer can leave a shared scan, and same-root rebound replaces it immediately', { timeout: 2000 }, async t => {
   const calls = [];
   const search = new TranscriptSearch({ find: (id, root, signal) => new Promise(resolve => calls.push({ id, root, signal, resolve })) });

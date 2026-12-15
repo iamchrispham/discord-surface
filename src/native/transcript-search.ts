@@ -29,6 +29,7 @@ interface Entry {
   root: string;
   watchers: number;
   bindings: Map<string, number>;
+  onFound: Set<() => void>;
   file: string | null;
   since: number;
   searches: number;
@@ -43,6 +44,7 @@ interface Entry {
 export interface TranscriptWatch {
   readonly file: string | null;
   readonly firstSearch?: Promise<void>;
+  onFileFound(wake: () => void): () => void;
   release(): void;
   fileDisappeared(file: string): void;
 }
@@ -81,7 +83,7 @@ export class TranscriptSearch {
     let existing = this.entries.get(key);
     if (!existing) {
       existing = {
-        nativeId, root, watchers: 0, bindings: new Map(), file: null, since: Date.now(), searches: 0,
+        nativeId, root, watchers: 0, bindings: new Map(), onFound: new Set(), file: null, since: Date.now(), searches: 0,
         delay: FIRST_RETRY_MS, nextSearchAt: 0, reported: false
       };
       if (!this.closed) this.entries.set(key, existing);
@@ -101,6 +103,10 @@ export class TranscriptSearch {
       lease: {
         get file() { return entry.file; },
         firstSearch: entry.searching,
+        onFileFound: wake => {
+          entry.onFound.add(wake);
+          return () => { entry.onFound.delete(wake); };
+        },
         release: () => {
           if (released) return;
           released = true;
@@ -181,6 +187,7 @@ export class TranscriptSearch {
   private retire(key: string, entry: Entry): void {
     this.reset(key, entry);
     entry.bindings.clear();
+    entry.onFound.clear();
     this.entries.delete(key);
   }
 
@@ -210,6 +217,7 @@ export class TranscriptSearch {
           if (entry.timer) clearTimeout(entry.timer);
           entry.timer = undefined;
           this.clearFact(key, entry);
+          for (const wake of entry.onFound) wake();
           return;
         }
         if (updateSchedule) {

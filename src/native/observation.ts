@@ -8,22 +8,24 @@ import type { NativeStateExports, NativeState, PersistedObserverCursor, Observer
 
 const { MESSAGE_STATES } = require('../../src/state') as NativeStateExports;
 
-export function sleep(ms: number, signal?: AbortSignal, wake?: Promise<void>): Promise<void> {
+export function sleep(ms: number, signal?: AbortSignal, onWake?: TranscriptWatch['onFileFound']): Promise<void> {
   if (signal?.aborted) return Promise.resolve();
   return new Promise<void>(resolve => {
     let settled = false;
     let timer: NodeJS.Timeout;
+    let unsubscribe: (() => void) | undefined;
     const finish = () => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
+      unsubscribe?.();
       resolve();
     };
     const onAbort = () => finish();
     timer = setTimeout(finish, ms);
     signal?.addEventListener('abort', onAbort, { once: true });
-    wake?.then(finish, finish);
+    unsubscribe = onWake?.(finish);
   });
 }
 
@@ -103,12 +105,8 @@ export async function observeCodexReply(
         tailBytes = Buffer.alloc(0);
         since = initialSince;
       }
-      let firstSearch: Promise<void> | undefined;
       if (!file && activeRoot) {
-        if (!watch) {
-          watch = transcriptSearch.follow(nativeId, activeRoot, binding);
-          firstSearch = watch.firstSearch;
-        }
+        watch ??= transcriptSearch.follow(nativeId, activeRoot, binding);
         file = watch.file;
       }
       if (file) {
@@ -165,7 +163,7 @@ export async function observeCodexReply(
           onCursor?.(currentCursor());
         }
       }
-      await sleep(pollMs, signal, firstSearch);
+      await sleep(pollMs, signal, file ? undefined : watch?.onFileFound);
     }
     return { stopped: Boolean(signal?.aborted), cursor: currentCursor() };
   } finally {
