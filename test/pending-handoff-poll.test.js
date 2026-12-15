@@ -18,6 +18,7 @@ const callOrder = [
 
 function startPoll(t, failAt, failure = () => { throw new Error('injected failure'); }) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 0 });
+  const failedJobs = [].concat(failAt);
   const calls = [];
   const lines = [];
   const rearmTimes = [];
@@ -28,7 +29,8 @@ function startPoll(t, failAt, failure = () => { throw new Error('injected failur
   ];
   const call = (args, result) => {
     calls.push(args);
-    if (args.slice(0, 2).join(' ') === failAt) return failure(gateway, bindings);
+    const job = args.slice(0, 2).join(' ');
+    if (failedJobs.includes(job)) return failure(gateway, bindings, job);
     return result;
   };
   const gateway = {
@@ -69,9 +71,9 @@ const failures = [
   ['refused discovery', 'refused thread discovery'],
   ['town hall discovery', 'town hall hold discovery'],
   ['list bindings', 'pending handoff binding list', call => ['wake', 'ordinary'].includes(call[0]) === false && call[1] !== '200'],
-  ['wake 100', 'thread discovery wake'],
-  ['ordinary 200', 'pending handoff binding check', call => call[0] !== 'schedule' || call[1] !== '200'],
-  ['schedule 90', 'deferred handoff recovery scheduling']
+  ['wake 100', 'thread discovery wake 100'],
+  ['ordinary 200', 'pending handoff binding check 200', call => call[0] !== 'schedule' || call[1] !== '200'],
+  ['schedule 90', 'deferred handoff recovery scheduling 90']
 ];
 for (const [job, label, keep = () => true] of failures) {
   test(`the poll continues independent jobs after ${job} fails`, t => {
@@ -81,6 +83,18 @@ for (const [job, label, keep = () => true] of failures) {
     assert.deepEqual(lines, [`${label} callback failed: injected failure`]);
   });
 }
+
+test('two bindings failing on the same poll each log their wake failure', t => {
+  const { calls, lines, tick } = startPoll(t, ['wake 100', 'wake 200'], (_gateway, _bindings, job) => {
+    throw new Error(job);
+  });
+  tick();
+  assert.deepEqual(calls, callOrder);
+  assert.deepEqual(lines, [
+    'thread discovery wake 100 callback failed: wake 100',
+    'thread discovery wake 200 callback failed: wake 200'
+  ]);
+});
 
 test('every external job in the poll has its own guard', () => {
   const file = ts.createSourceFile('poll.js', `class Gateway { ${schedulePoll} }`, ts.ScriptTarget.Latest, true);

@@ -1313,8 +1313,8 @@ class DiscordGateway {
       const pendingHandoffChannels = new Set(Array.isArray(pendingChannels) ? pendingChannels : []);
       const bindings = guardListener('pending handoff binding list', () => this.state.listBindings?.(), this.logger)();
       for (const binding of Array.isArray(bindings) ? bindings : []) {
-        guardListener('thread discovery wake', () => this.wakeThreadDiscovery(binding), this.logger)();
-        guardListener('pending handoff binding check', () => {
+        guardListener(`thread discovery wake ${binding.channelId}`, () => this.wakeThreadDiscovery(binding), this.logger)();
+        guardListener(`pending handoff binding check ${binding.channelId}`, () => {
           if (!binding.active || binding.readiness !== READINESS.PENDING) return;
           const ordinary = this.state.isOrdinaryBinding?.(binding);
           if (ordinary === true) pendingHandoffChannels.add(binding.channelId);
@@ -1322,7 +1322,7 @@ class DiscordGateway {
         }, this.logger)();
       }
       for (const channelId of pendingHandoffChannels) {
-        guardListener('deferred handoff recovery scheduling',
+        guardListener(`deferred handoff recovery scheduling ${channelId}`,
           () => this.scheduleDeferredHandoffRecovery(channelId, { pendingGeneration: true }), this.logger)();
       }
     }, PENDING_HANDOFF_RECOVERY_POLL_MS, this.logger);
