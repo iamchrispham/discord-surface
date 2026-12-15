@@ -300,7 +300,7 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
   try {
     const channel = await wait(() => {
       if (!current()) throw stale();
-      if (!checkpointOnly && !beforeRefusalReturn()) {
+      if (!checkpointOnly && !refusalAttempt) {
         const detail = retryableHold
           ? retryPendingBoundaryDetail('thread history recovery', enrollment)
           : discoveryHistory ? DISCOVERED_THREAD_HISTORY_PENDING : 'Thread history recovery in progress';
@@ -388,7 +388,7 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
             const fenced = boundary(THREAD_STATES.PENDING, 'Thread history custody gap detected', message.id);
             return fenced ? recoverThread(gateway, fenced, signal, epoch, wait, false, deadline) : false;
           }
-        } else if (beforeRefusalReturn()) {
+        } else if (refusalAttempt) {
           deferredHistory.push(message);
         } else {
           const intake = await gateway.consumer.intakeMessage(
@@ -411,7 +411,7 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
       if (page.length < gateway.historyPageLimit) { complete = true; break; }
     }
     if (!current()) return false;
-    if (refusalAttempt && !refusalAttempt.reconciled) {
+    if (refusalAttempt) {
       const lastSeen = ownedEnrollment.lastSeenId;
       if (complete && lastSeen && (!after || compareIds(lastSeen, after) > 0) && !closingRetry &&
           !gateway.state.hasStagedRefusedMessages?.(enrollment.threadId, binding.generation)) {
