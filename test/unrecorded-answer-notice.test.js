@@ -1,0 +1,411 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const test = require('node:test');
+const { ChannelType } = require('discord.js');
+const { DiscordGateway } = require('../src/discord');
+const canonical = require('../src/decision-canonical');
+const { encodeDecisionCustomId } = require('../src/discord-interaction');
+const { SurfaceState } = require('../src/state');
+const { fixture, closeFixture, canonicalRoute, presentation, click, materializedWinner } = require('./decision-state-fixture');
+
+const START = 1_765_000_000_000;
+const ID = '733000001';
+const FAILURE_KEY = 'deleted-decision-answer-failure:';
+const NOTICE_KEY = 'unrecorded-decision-answer-notice:';
+const { CANONICAL_OPERATIONS: OPS, CANONICAL_RUN_STATUSES: RUN } = canonical;
+const ANSWER = 'private-canonical-answer';
+const BUTTON = 'private-button-label';
+const DELAYS = [1000, 2000, 4000, 8000, 16000, 32000];
+const successText = thread => `Discord thread ${thread} was deleted. The session did not receive your recorded answer.`;
+const noticeText = thread => `Discord thread ${thread} was deleted. Your answer has not been recorded yet. The Gateway will keep trying. The question stays open until your answer is recorded.`;
+
+function setup(t) {
+  const f = fixture();
+  f.gateways = [];
+  t.after(async () => {
+    for (const gateway of f.gateways) await gateway.stop();
+    closeFixture(f);
+  });
+  return f;
+}
+
+function admit(f, id = ID, thread = '5551', { live = false, deleteNow = true } = {}) {
+  const { state, dir } = f;
+  const binding = state.getBinding('channel');
+  if (!state.getThreadEnrollment(thread)) {
+    state.enrollThread({ threadId: thread, parentChannelId: 'channel', guildId: 'guild', adoptionCutoff: '100' }, binding);
+  }
+  const input = presentation(state, { channelId: thread, binding, presentationId: `presentation-${id}`,
+    requestId: `request-${id}`, qid: `question-${id}`, questionGeneration: `generation-${id}`,
+    target: `run:${id}`, canonicalRoute: canonicalRoute(dir, id), content: 'Synthetic question', keys: [BUTTON, 'another-answer'] });
+  assert.equal(state.registerDecisionPresentation(input).created, true);
+  state.recordDecisionPresentationOutcome(input.presentationId, 'sent', `message-${id}`);
+  if (live) return input;
+  assert.equal(state.admitDecisionClickAndBeginCallback(click(state, { interactionId: id, channelId: thread,
+    presentationId: input.presentationId, messageId: `message-${id}`, selectedKey: input.keys[0] })).accepted, true);
+  state.recordDecisionCallbackOutcome(id, 'sent');
+  if (!deleteNow) return input;
+  state.retireDeletedThread(thread);
+  return state.decisionRecoveryWork(null, true).retired.find(item => item.click.interactionId === id);
+}
+
+const noticeRow = (state, id = ID) => state.db.prepare('SELECT value FROM meta WHERE key=?').get(NOTICE_KEY + id);
+const failedStatus = (state, id = ID) => state.statusHistory().failedDeletedDecisionAnswers?.find(row => row.interactionId === id);
+
+function simulation(t, f) {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: START });
+  const events = { fetches: [], posts: [], callbacks: [], logs: [], attempts: [], repaired: false };
+  t.mock.method(canonical, 'resolveCanonicalRoute', async ({ executable, stateRoot, environment }) => {
+    events.attempts.push(Date.now() - START);
+    const telegramRoot = events.repaired ? environment.TELEGRAM_ROOT : environment.TELEGRAM_ROOT + '/offline';
+    return { replay: { executable, stateRoot, telegramRoot, environment } };
+  });
+  t.mock.method(canonical, 'runCanonicalOperation', async (route, op, input) => {
+    const id = route.replay.stateRoot.split('/').at(-2);
+    const answer = { qid: input.qid, question_generation: input.generation, target: `run:${id}`, answer: ANSWER };
+    return { status: RUN.COMPLETE, payload: { ok: true, ...(op === OPS.READ
+      ? { ...answer, answer, operation: OPS.READ, evidence_name: 'answer.json', source: 'current' } : {}) } };
+  });
+  const parent = {
+    id: 'channel', guildId: 'guild', type: ChannelType.GuildText, isThread: () => false,
+    permissionsFor: () => ({ has: () => true }),
+    async send(payload) {
+      events.posts.push({ time: Date.now() - START, ...payload });
+      if (events.send) return events.send(payload);
+      return { id: 'notice' };
+    }
+  };
+  const start = () => {
+    const gateway = new DiscordGateway({ state: f.state, providers: {}, logger: line => events.logs.push(line),
+      interactionFetch: async (_url, options) => {
+        events.callbacks.push(JSON.parse(options.body));
+        return { ok: true, status: 204, body: { async cancel() {} } };
+      },
+      client: { user: { id: 'bot' }, application: { id: 'application' }, on() {}, off() {}, async destroy() {},
+        channels: { async fetch(id, options) {
+          events.fetches.push({ id, force: options?.force });
+          return events.fetch ? events.fetch(id) : parent;
+        } } }
+    });
+    gateway.started = gateway.ready = gateway.transportReady = true;
+    f.gateways.push(gateway);
+    return gateway;
+  };
+  const restart = async gateway => {
+    await gateway.stop();
+    f.state.close();
+    f.state = new SurfaceState(f.dbPath);
+    return start();
+  };
+  return { events, parent, start, restart };
+}
+
+const pass = gateway => gateway.startDecisionRecovery(undefined, null, true);
+
+async function advance(t, gateway, ...delays) {
+  for (const delay of delays) {
+    t.mock.timers.tick(delay);
+    await new Promise(resolve => setImmediate(resolve));
+    await gateway.decisionRecoveryPromise;
+    await Promise.all([...gateway.inFlight]);
+  }
+}
+
+function rebind(state) {
+  state.rebind({ ...state.getBinding('channel'), nativeId: 'a1d31f50-4c23-4810-9f4b-0bc202c17547' });
+  state.setBindingReadiness('channel', 'ready');
+}
+
+function attemptAtMinute(f, answer, firstFailedAt = START - 60_000) {
+  f.state.recordDeletedAnswerFailure(answer, 'offline', firstFailedAt);
+}
+
+test('reservation uses elapsed failure time, survives a rewritten failure and blocks same-tick retries', { timeout: 30000 }, t => {
+  const {
+    reserveUnrecordedAnswerNotice: reserve, settleUnrecordedAnswerNotice: settle,
+    authorizeUnrecordedAnswerNotice: authorize
+  } = require('../dist/state/decision/deleted-answer-failures');
+  const f = setup(t);
+  const { state } = f;
+  const answer = admit(f);
+  const start = START + 60_000;
+  state.recordDeletedAnswerFailure(answer, 'offline', START);
+  assert.equal(reserve(state, answer.click, start - 1), null);
+  assert.equal(noticeRow(state), undefined);
+  const attempt = reserve(state, answer.click, start);
+  assert.equal(attempt, start);
+  assert.equal(authorize(state, ID, attempt), true);
+  assert.equal(reserve(state, answer.click, start), null);
+  state.recordDeletedAnswerFailure(answer, 'still offline', start);
+  assert.equal(authorize(state, ID, attempt), true);
+  assert.equal(settle(state, ID, attempt, { kind: 'not_sent' }), false);
+  assert.equal(reserve(state, answer.click, start), null);
+  assert.equal(reserve(state, answer.click, start - 10_000), null);
+  assert.equal(reserve(state, answer.click, start + 60_000), start + 60_000);
+  assert.equal(settle(state, ID, attempt, { kind: 'posted' }), false);
+  assert.equal(failedStatus(state).noticeStatus, 'unknown');
+});
+
+test('first eligible retry posts once with no private fields, restart preserves it, repair posts main text', { timeout: 30000 }, async t => {
+  const f = setup(t);
+  const { events, start, restart } = simulation(t, f);
+  admit(f);
+  let gateway = start();
+  await pass(gateway);
+  await advance(t, gateway, ...DELAYS.slice(0, -1), 29_000);
+  assert.deepEqual(events.posts, []);
+  assert.equal(noticeRow(f.state), undefined);
+  await advance(t, gateway, 3000);
+  assert.deepEqual(events.attempts, [0, 1000, 3000, 7000, 15000, 31000, 63000]);
+  assert.equal(events.posts.length, 1);
+  const [notice] = events.posts;
+  assert.equal(notice.time, 63000);
+  assert.equal(notice.content, noticeText('5551'));
+  assert.equal(notice.content.includes(ANSWER), false);
+  assert.equal(notice.content.includes(BUTTON), false);
+  assert.equal(notice.content.includes('@'), false);
+  assert.equal(Object.hasOwn(notice, 'reply'), false);
+  assert.deepEqual(notice.allowedMentions, { parse: [], repliedUser: false });
+  assert.equal(failedStatus(f.state).noticeStatus, 'posted');
+  gateway = await restart(gateway);
+  await pass(gateway);
+  await advance(t, gateway, 1000);
+  assert.equal(events.posts.length, 1);
+  events.repaired = true;
+  await advance(t, gateway, 2000);
+  assert.deepEqual(events.posts.map(post => post.content), [noticeText('5551'), successText('5551')]);
+  assert.equal(f.state.getMessage(ID).decisionResult.answer, ANSWER);
+  assert.equal(noticeRow(f.state), undefined);
+});
+
+test('repair inside the minute and an unready binding keep main requests, rows and logs', { timeout: 30000 }, async t => {
+  const f = setup(t);
+  const { events, start } = simulation(t, f);
+  admit(f);
+  const gateway = start();
+  await pass(gateway);
+  assert.deepEqual(events.fetches, []);
+  const lines = [...events.logs];
+  const failure = failedStatus(f.state);
+  f.state.setBindingReadiness('channel', 'recovering');
+  await advance(t, gateway, 1000);
+  assert.deepEqual(events.attempts, [0]);
+  assert.deepEqual(events.logs, lines);
+  assert.deepEqual(failedStatus(f.state), failure);
+  assert.equal(noticeRow(f.state), undefined);
+  assert.deepEqual(events.fetches, []);
+  f.state.setBindingReadiness('channel', 'ready');
+  events.repaired = true;
+  await advance(t, gateway, 1000);
+  assert.deepEqual(events.posts.map(post => post.content), [successText('5551')]);
+  assert.equal(failedStatus(f.state), undefined);
+  assert.equal(noticeRow(f.state), undefined);
+});
+
+test('a live-thread answer refusal only ends the callback spinner', { timeout: 30000 }, async t => {
+  const f = setup(t);
+  const { events, start } = simulation(t, f);
+  const p = admit(f, ID, '5551', { live: true });
+  const gateway = start();
+  await gateway.handleInteraction({ type: 3, id: ID, applicationId: 'application', guildId: 'guild', channelId: '5551',
+    token: 'simulated-token', user: { id: 'operator' }, message: { id: `message-${ID}` }, componentType: 2,
+    customId: encodeDecisionCustomId(p.presentationId, 0), createdTimestamp: START });
+  await advance(t, gateway, 60_000);
+  assert.deepEqual(events.callbacks, [{ type: 6 }]);
+  assert.deepEqual(events.fetches, []);
+  assert.deepEqual(events.posts, []);
+  assert.equal(failedStatus(f.state), undefined);
+  assert.equal(noticeRow(f.state), undefined);
+  assert.equal(events.logs.some(line => line.includes('answer not recorded')), false);
+});
+
+test('definite refusal spends five later retries, including rate limiting, then logs once', { timeout: 30000 }, async t => {
+  const f = setup(t);
+  const { events, start } = simulation(t, f);
+  const answer = admit(f);
+  attemptAtMinute(f, answer);
+  events.send = () => {
+    if (events.posts.length === 1) throw Object.assign(new Error('limited'), { status: 429, retryAfterMs: 4_000 });
+    throw Object.assign(new Error('denied'), { status: 403 });
+  };
+  const gateway = start();
+  await pass(gateway);
+  assert.equal(failedStatus(f.state).noticeStatus, 'retrying');
+  await advance(t, gateway, 1000, 2000, 4000, 8000, 16000, 32000, 60000, 60000, 60000);
+  assert.deepEqual(events.posts.map(post => post.time), [0, 7000, 15000, 31000, 63000]);
+  assert.equal(new Set(events.posts.map(post => post.nonce)).size, 1);
+  assert.equal(failedStatus(f.state).noticeStatus, 'exhausted');
+  assert.equal(events.logs.filter(line => line.includes('could not post the unrecorded answer notice after five tries')).length, 1);
+});
+
+test('an ambiguous transport error or a reservation interrupted before posting is never replayed', { timeout: 30000 }, async t => {
+  const f = setup(t);
+  const { events, start, restart } = simulation(t, f);
+  const first = admit(f);
+  const secondId = '733000002';
+  const second = admit(f, secondId, '5552');
+  attemptAtMinute(f, first);
+  attemptAtMinute(f, second);
+  const { reserveUnrecordedAnswerNotice } = require('../dist/state/decision/deleted-answer-failures');
+  assert.equal(reserveUnrecordedAnswerNotice(f.state, second.click, START), START);
+  let gateway = await restart(start());
+  events.send = () => { throw new Error('connection reset after request'); };
+  await pass(gateway);
+  gateway = await restart(gateway);
+  await pass(gateway);
+  await advance(t, gateway, ...DELAYS);
+  assert.deepEqual(events.posts.map(post => post.content), [noticeText('5551')]);
+  assert.equal(failedStatus(f.state).noticeStatus, 'unknown');
+  assert.equal(failedStatus(f.state, secondId).noticeStatus, 'unknown');
+});
+
+test('separate clicks in one thread and under one parent each get one notice', { timeout: 30000 }, async t => {
+  const f = setup(t);
+  const { events, start } = simulation(t, f);
+  admit(f, ID, '5551', { deleteNow: false });
+  admit(f, '733000002', '5551');
+  admit(f, '733000003', '5552');
+  const gateway = start();
+  await pass(gateway);
+  await advance(t, gateway, ...DELAYS, 60000);
+  assert.deepEqual(events.posts.map(post => post.content).sort(), [noticeText('5551'), noticeText('5551'), noticeText('5552')]);
+  assert.equal(new Set(events.posts.map(post => post.nonce)).size, 3);
+});
+
+test('missing and future first-failure time never qualify a notice early', { timeout: 30000 }, async t => {
+  const f = setup(t);
+  const { events, start } = simulation(t, f);
+  attemptAtMinute(f, admit(f), START + 30_000);
+  const secondId = '733000002';
+  attemptAtMinute(f, admit(f, secondId, '5552'));
+  f.state.db.prepare("UPDATE meta SET value=json_remove(value, '$.firstFailedAt') WHERE key=?").run(FAILURE_KEY + secondId);
+  const gateway = start();
+  await pass(gateway);
+  assert.deepEqual(events.posts, []);
+  await advance(t, gateway, ...DELAYS);
+  assert.deepEqual(events.posts.map(post => post.content), [noticeText('5552')]);
+  await advance(t, gateway, 60_000);
+  assert.deepEqual(events.posts.map(post => post.content), [noticeText('5552'), noticeText('5551')]);
+});
+
+test('retirement before or after a notice leaves the successor with no notice work', { timeout: 30000 }, async t => {
+  const f = setup(t);
+  const { events, start } = simulation(t, f);
+  attemptAtMinute(f, admit(f));
+  const gateway = start();
+  await pass(gateway);
+  assert.ok(noticeRow(f.state));
+  const secondId = '733000002';
+  attemptAtMinute(f, admit(f, secondId, '5552'), START);
+  f.state.unbind('channel');
+  assert.equal(noticeRow(f.state), undefined);
+  assert.equal(noticeRow(f.state, secondId), undefined);
+  await advance(t, gateway, ...DELAYS);
+  assert.deepEqual(events.posts.map(post => post.content), [noticeText('5551')]);
+  assert.equal(failedStatus(f.state), undefined);
+});
+
+test('a thread returned as the parent or a parent rebind during lookup cannot receive a notice', { timeout: 30000 }, async t => {
+  const f = setup(t);
+  const { events, parent, start } = simulation(t, f);
+  attemptAtMinute(f, admit(f));
+  const gateway = start();
+  events.fetch = async () => ({ ...parent, isThread: () => true });
+  await pass(gateway);
+  assert.deepEqual(events.posts, []);
+  assert.equal(failedStatus(f.state).noticeStatus, 'retrying');
+  events.fetch = async () => {
+    rebind(f.state);
+    return parent;
+  };
+  await advance(t, gateway, 1000);
+  assert.deepEqual(events.posts, []);
+  await pass(gateway);
+  assert.equal(noticeRow(f.state), undefined);
+});
+
+test('repair while the parent lookup is pending suppresses the outdated notice', { timeout: 30000 }, async t => {
+  const f = setup(t);
+  const { events, parent, start } = simulation(t, f);
+  attemptAtMinute(f, admit(f));
+  const gateway = start();
+  events.fetch = async () => {
+    events.fetch = null;
+    assert.equal(f.state.importDecisionWinner(ID, materializedWinner({ qid: `question-${ID}`,
+      questionGeneration: `generation-${ID}`, target: `run:${ID}`, answer: ANSWER })).accepted, true);
+    return parent;
+  };
+  await pass(gateway);
+  assert.deepEqual(events.posts, []);
+  assert.equal(failedStatus(f.state), undefined);
+  assert.ok(noticeRow(f.state));
+  gateway.notSubmittedFollowUp.resendFailureNotice(f.state.getMessage(ID));
+  await Promise.all([...gateway.inFlight]);
+  assert.deepEqual(events.posts.map(post => post.content), [successText('5551')]);
+  assert.equal(noticeRow(f.state), undefined);
+});
+
+test('Gateway stop after starting a notice leaves unknown and does not resend after restart', { timeout: 30000 }, async t => {
+  const f = setup(t);
+  const { events, start, restart } = simulation(t, f);
+  attemptAtMinute(f, admit(f));
+  const started = Promise.withResolvers();
+  const response = Promise.withResolvers();
+  events.send = () => { started.resolve(); return response.promise; };
+  const gateway = start();
+  const recovery = pass(gateway);
+  await Promise.race([started.promise, recovery.then(() => assert.fail('Notice never started'))]);
+  const restarted = await restart(gateway);
+  await recovery;
+  response.resolve({ id: 'posted' });
+  await pass(restarted);
+  assert.deepEqual(events.posts.map(post => post.content), [noticeText('5551')]);
+  assert.equal(failedStatus(f.state).noticeStatus, 'unknown');
+});
+
+test('repair during an in-flight post clears the reservation only after the repair post succeeds', { timeout: 30000 }, async t => {
+  const f = setup(t);
+  const { events, start } = simulation(t, f);
+  attemptAtMinute(f, admit(f));
+  const started = Promise.withResolvers();
+  const response = Promise.withResolvers();
+  events.send = () => { started.resolve(); return response.promise; };
+  const gateway = start();
+  const recovery = pass(gateway);
+  await Promise.race([started.promise, recovery.then(() => assert.fail('Notice never started'))]);
+  assert.equal(f.state.importDecisionWinner(ID, materializedWinner({ qid: `question-${ID}`,
+    questionGeneration: `generation-${ID}`, target: `run:${ID}`, answer: ANSWER })).accepted, true);
+  assert.ok(noticeRow(f.state));
+  events.send = null;
+  gateway.notSubmittedFollowUp.resendFailureNotice(f.state.getMessage(ID));
+  await Promise.all([...gateway.inFlight].filter(work => work !== recovery));
+  assert.equal(noticeRow(f.state), undefined);
+  response.resolve({ id: 'late-notice' });
+  await recovery;
+  assert.deepEqual(events.posts.map(post => post.content), [noticeText('5551'), successText('5551')]);
+  assert.equal(noticeRow(f.state), undefined);
+});
+
+test('the HTTP path sends no reply reference or mentions and records a confirmed post', { timeout: 30000 }, async t => {
+  const f = setup(t);
+  const { events, start } = simulation(t, f);
+  attemptAtMinute(f, admit(f));
+  const gateway = start();
+  gateway.client.rest = {};
+  gateway.discordToken = 'fixture-token';
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, { body, method }) => {
+    calls.push({ url, method, body: JSON.parse(body) });
+    return { ok: true, async json() { return { id: 'http-notice' }; } };
+  });
+  await pass(gateway);
+  assert.equal(events.posts.length, 0);
+  assert.equal(calls.length, 1);
+  const [{ url, method, body }] = calls;
+  assert.equal(url, 'https://discord.com/api/v10/channels/channel/messages');
+  assert.equal(method, 'POST');
+  assert.deepEqual(body, { content: noticeText('5551'), nonce: body.nonce, enforce_nonce: true,
+    allowed_mentions: { parse: [], replied_user: false } });
+  assert.equal(failedStatus(f.state).noticeStatus, 'posted');
+});

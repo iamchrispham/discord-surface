@@ -624,7 +624,8 @@ Both commands omit failure rows with no saved binding or that cannot be read. Re
 those rows without logging that the binding ended.
 Each entry gives the interaction, thread and parent channel IDs, the deletion time, the first
 failure time, the failed try count and the last error. Hidden characters in errors are escaped,
-and long errors are shortened. The click does not block rebind or unbind.
+and long errors are shortened. Once a parent notice is attempted, `noticeStatus` shows
+`posted`, `retrying`, `exhausted` or `unknown`. The click does not block rebind or unbind.
 
 `compact-store`, run as the README describes, opens the store to copy it, opens that copy
 read-write to remove the repeated receipts, opens the store and its compacted copy read-only to
@@ -1861,6 +1862,19 @@ throws still counts if the clock moves backward during the try. A binding read e
 retry wait leaves the count unchanged. The log names the click and thread on first failure,
 once an hour while it keeps failing, and on the first change of error in an hour. A slow attempt
 can delay others in the shared pass (#738).
+
+At the first failed retry at least one minute after the first failure, the Gateway tries to post
+one notice for that click in the deleted thread's parent channel:
+
+> Discord thread X was deleted. Your answer has not been recorded yet. The Gateway will keep
+> trying. The question stays open until your answer is recorded.
+
+The notice includes the thread ID and leaves out the answer, the button label and mentions.
+If the parent refuses it, the Gateway tries on later failed retries, up to five attempts total.
+An unknown post outcome ends those attempts because the notice may already be visible.
+Use `status` to find the error and restore access to the original question or answer store.
+Recovery retries the saved click. When the answer is recorded, the existing parent notice
+reports whether the session received it.
 
 Recovery stops when it records the answer or when the click's original binding is removed or
 replaced by an unbind, rebind or handoff. Once that binding ends, answer admission refuses the

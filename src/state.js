@@ -1231,7 +1231,8 @@ class SurfaceState {
   }
 
   retireDeletedAnswerFailures(channelId) {
-    return require('../dist/state/decision/deleted-answer-failures').retireDeletedAnswerFailures(this, channelId);
+    return require('../dist/state/decision/deleted-answer-failures')
+      .retireDeletedAnswerFailures(this, DISPATCH_FAILED_NOTICE_RECEIPTS.OUTCOME, channelId);
   }
 
   getTransportReceipt(messageId, transport = null) { return transportReceiptHandlers.getTransportReceipt.apply(this, arguments); }
@@ -1246,7 +1247,17 @@ class SurfaceState {
 
   beginNotSubmittedNotice(messageId, detail) { return transportReceiptHandlers.beginNotSubmittedNotice.apply(this, arguments); }
 
-  recordNotSubmittedNoticeOutcome(messageId, outcome, detail = {}) { return transportReceiptHandlers.recordNotSubmittedNoticeOutcome.apply(this, arguments); }
+  recordNotSubmittedNoticeOutcome(messageId, outcome, detail = {}) {
+    const recorded = transportReceiptHandlers.recordNotSubmittedNoticeOutcome.apply(this, arguments);
+    if (recorded && outcome === 'sent' && detail.failed === true && detail.parent === true) {
+      try {
+        require('../dist/state/decision/deleted-answer-failures').clearUnrecordedAnswerNotice(this, messageId);
+      } catch {
+        // The retirement sweep can retry cleanup from the saved parent receipt.
+      }
+    }
+    return recorded;
+  }
 
   listHeldNotSubmitted() { return transportReceiptHandlers.listHeldNotSubmitted.apply(this, arguments); }
 
