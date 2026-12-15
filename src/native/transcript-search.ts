@@ -40,17 +40,18 @@ interface Entry {
   delay: number;
   nextSearchAt: number;
   reported: boolean;
-  waitingForCapacity: boolean;
+  generationLifetime: AbortController;
+  leaveLine?: () => void;
   timer?: NodeJS.Timeout;
   reportTimer?: NodeJS.Timeout;
   pendingReportTimer?: NodeJS.Timeout;
   controller?: AbortController;
-  searching?: Promise<void>;
+  searching?: Promise<string | null>;
 }
 
 export interface TranscriptWatch {
   readonly file: string | null;
-  readonly firstSearch?: Promise<void>;
+  readonly firstSearch?: Promise<string | null>;
   onFileFound(wake: () => void): () => void;
   release(): void;
   fileDisappeared(file: string): void;
@@ -98,19 +99,24 @@ export class TranscriptSearch {
     if (!existing) {
       existing = {
         nativeId, root, watchers: 0, observers: 0, bindings: new Map(), onFound: new Set(), file: null,
-        since: Date.now(), searches: 0, delay: FIRST_RETRY_MS, nextSearchAt: 0, reported: false, waitingForCapacity: false
+        since: Date.now(), searches: 0, delay: FIRST_RETRY_MS, nextSearchAt: 0, reported: false,
+        generationLifetime: new AbortController()
       };
       if (!this.closed) this.entries.set(key, existing);
     }
     const entry = existing;
     if (binding) {
       const prior = entry.bindings.get(binding.channelId);
-      if (prior !== undefined && binding.generation > prior) this.reset(key, entry);
+      if (prior !== undefined && binding.generation > prior) {
+        entry.generationLifetime.abort();
+        entry.generationLifetime = new AbortController();
+        this.reset(key, entry);
+      }
       if (prior === undefined || binding.generation > prior) entry.bindings.set(binding.channelId, binding.generation);
     }
     entry.watchers++;
     if (observing && ++entry.observers === 1) entry.since = Date.now();
-    if (!this.closed) this.advance(key, entry);
+    if (observing && !this.closed) this.advance(key, entry);
     let released = false;
     return {
       key,
@@ -125,7 +131,13 @@ export class TranscriptSearch {
         release: () => {
           if (released) return;
           released = true;
-          if (observing && --entry.observers === 0) this.clearFact(key, entry);
+          if (observing && --entry.observers === 0) {
+            entry.leaveLine?.();
+            entry.leaveLine = undefined;
+            if (entry.timer) clearTimeout(entry.timer);
+            entry.timer = undefined;
+            this.clearFact(key, entry);
+          }
           if (--entry.watchers === 0 && this.entries.get(key) === entry) this.retire(key, entry);
         },
         fileDisappeared: file => {
@@ -146,20 +158,7 @@ export class TranscriptSearch {
     if (this.closed) return undefined;
     if (signal?.aborted) return null;
     root = path.resolve(root);
-    let waited = false;
-    for (let released = this.capacity.releaseSignal(root); released; released = this.capacity.releaseSignal(root)) {
-      waited = true;
-      const signals = [released, this.lifetime.signal];
-      if (signal) signals.push(signal);
-      const wake = AbortSignal.any(signals);
-      if (!wake.aborted) {
-        await new Promise<void>(resolve => {
-          const onWake = guardListener('transcript folder released', () => resolve());
-          wake.addEventListener('abort', onWake, { once: true });
-        });
-      }
-      if (this.closed || signal?.aborted) return undefined;
-    }
+    const waited = !this.capacity.available(root);
     let hint: DispatchFile | undefined;
     if (binding) {
       hint = this.dispatchFiles.get(binding.channelId);
@@ -167,31 +166,38 @@ export class TranscriptSearch {
         hint = { nativeId, root, generation: binding.generation, file: null };
         this.dispatchFiles.set(binding.channelId, hint);
       }
-      if (!waited && hint.file && matchesTranscriptFile(hint.file, nativeId)) return hint.file;
+      if (!this.capacity.isFolderBusy(root) && hint.file && matchesTranscriptFile(hint.file, nativeId)) return hint.file;
       hint.file = null;
     }
-    if (!this.capacity.available(root)) return undefined;
     const { key, entry, lease } = this.attach(nativeId, root, binding, false);
-    if (entry.file && !matchesTranscriptFile(entry.file, nativeId)) lease.fileDisappeared(entry.file);
-    if ((!entry.file || waited) && !entry.searching) {
-      this.startSearch(key, entry, !entry.timer && Date.now() >= entry.nextSearchAt);
-    }
-    const { controller, searching } = entry;
-    const stop = signal && controller ? AbortSignal.any([signal, controller.signal]) : controller?.signal || signal;
+    const signals = [this.lifetime.signal, entry.generationLifetime.signal];
+    if (signal) signals.push(signal);
+    const stop = AbortSignal.any(signals);
     let removeAbortListener: (() => void) | undefined;
     try {
-      if (searching && stop && !stop.aborted) {
-        const aborted = new Promise<void>(resolve => {
-          const onAbort = guardListener('transcript probe abort', () => resolve());
-          stop.addEventListener('abort', onAbort, { once: true });
-          removeAbortListener = () => stop.removeEventListener('abort', onAbort);
+      const file = await new Promise<string | null | undefined>((resolve, reject) => {
+        if (stop.aborted) return resolve(undefined);
+        let leaveLine: (() => void) | undefined;
+        const onAbort = guardListener('transcript probe abort', () => {
+          leaveLine?.();
+          resolve(!leaveLine && signal?.aborted && !this.closed ? null : undefined);
         });
-        await Promise.race([searching, aborted]);
-      }
+        stop.addEventListener('abort', onAbort, { once: true });
+        removeAbortListener = () => stop.removeEventListener('abort', onAbort);
+        leaveLine = this.capacity.whenAvailable(root, () => {
+          leaveLine = undefined;
+          if (entry.file && !waited) {
+            if (matchesTranscriptFile(entry.file, nativeId)) return resolve(entry.file);
+            this.reset(key, entry);
+          }
+          entry.leaveLine?.();
+          entry.leaveLine = undefined;
+          this.startSearch(key, entry, !entry.timer && Date.now() >= entry.nextSearchAt).then(resolve, reject);
+        });
+      });
       if (this.closed) return undefined;
-      if (stop?.aborted) return null;
-      const file = lease.file;
-      if (hint) hint.file = file;
+      if (stop.aborted) return signal?.aborted && file !== undefined ? null : undefined;
+      if (hint && file !== undefined) hint.file = file;
       return file;
     } finally {
       removeAbortListener?.();
@@ -211,11 +217,12 @@ export class TranscriptSearch {
   private publishFact(key: string, entry: Entry): void {
     this.forgetFactRemoval(key);
     entry.reported = true;
-    const { nativeId, root, since, searches, nextSearchAt, searching, waitingForCapacity } = entry;
-    const blockedBy = searching || waitingForCapacity ? this.capacity.blockage(root) : undefined;
+    const { nativeId, root, since, searches, nextSearchAt, searching, leaveLine } = entry;
+    const waiting = searching || leaveLine;
+    const blockedBy = waiting ? this.capacity.blockage(root) : undefined;
     this.report({
       key,
-      fact: { provider: 'codex', nativeId, root, since, searches, nextSearchAt: searching ? null : nextSearchAt,
+      fact: { provider: 'codex', nativeId, root, since, searches, nextSearchAt: waiting ? null : nextSearchAt,
         ...(blockedBy && { blockedBy }) }
     });
   }
@@ -232,6 +239,15 @@ export class TranscriptSearch {
   private cancelPendingReport(entry: Entry): void {
     if (entry.pendingReportTimer) clearTimeout(entry.pendingReportTimer);
     entry.pendingReportTimer = undefined;
+  }
+
+  private schedulePendingReport(key: string, entry: Entry): void {
+    if (!entry.reported || entry.pendingReportTimer) return;
+    entry.pendingReportTimer = scheduleTimeout('pending transcript report', () => {
+      entry.pendingReportTimer = undefined;
+      this.publishFact(key, entry);
+    }, REFRESH_PENDING_AFTER_MS);
+    entry.pendingReportTimer.unref();
   }
 
   private removeFact(key: string): void {
@@ -259,6 +275,8 @@ export class TranscriptSearch {
   private reset(key: string, entry: Entry): void {
     if (entry.timer) clearTimeout(entry.timer);
     entry.timer = undefined;
+    entry.leaveLine?.();
+    entry.leaveLine = undefined;
     const controller = entry.controller;
     entry.controller = undefined;
     entry.searching = undefined;
@@ -268,7 +286,6 @@ export class TranscriptSearch {
     entry.searches = 0;
     entry.delay = FIRST_RETRY_MS;
     entry.nextSearchAt = 0;
-    entry.waitingForCapacity = false;
     this.clearFact(key, entry);
   }
 
@@ -279,14 +296,14 @@ export class TranscriptSearch {
     this.entries.delete(key);
   }
 
-  private startSearch(key: string, entry: Entry, updateSchedule: boolean): void {
+  private startSearch(key: string, entry: Entry, updateSchedule: boolean): Promise<string | null> {
     const controller = new AbortController();
     const { nativeId, root } = entry;
-    let resolve!: () => void;
+    let resolve!: (file: string | null) => void;
     let reject!: (error: unknown) => void;
-    const promise = new Promise<void>((done, failed) => { resolve = done; reject = failed; });
-    const abort = guardListener('transcript search abort', () => resolve());
-    const started = this.capacity.start(root, nativeId, () => {
+    const promise = new Promise<string | null>((done, failed) => { resolve = done; reject = failed; });
+    const abort = guardListener('transcript search abort', () => resolve(null));
+    this.capacity.start(root, nativeId, () => {
       if (controller.signal.aborted) return Promise.resolve(null);
       entry.searches++;
       return this.find(nativeId, root, controller.signal);
@@ -294,30 +311,17 @@ export class TranscriptSearch {
       controller.signal.removeEventListener('abort', abort);
       try {
         if (entry.controller === controller) this.settleSearch(key, entry, file, updateSchedule);
-        resolve();
+        resolve(file);
       } catch (error) {
         reject(error);
       }
     });
-    if (!started) {
-      if (updateSchedule) this.scheduleRetry(entry);
-      entry.waitingForCapacity = true;
-      if (entry.reported) this.publishFact(key, entry);
-      this.advance(key, entry);
-      return;
-    }
     if (this.pendingFactRemovals.has(key)) this.removeFact(key);
-    entry.waitingForCapacity = false;
     entry.controller = controller;
     entry.searching = promise;
     controller.signal.addEventListener('abort', abort, { once: true });
-    if (entry.reported) {
-      entry.pendingReportTimer = scheduleTimeout('pending transcript report', () => {
-        entry.pendingReportTimer = undefined;
-        this.publishFact(key, entry);
-      }, REFRESH_PENDING_AFTER_MS);
-      entry.pendingReportTimer.unref();
-    }
+    this.schedulePendingReport(key, entry);
+    return promise;
   }
 
   private settleSearch(key: string, entry: Entry, file: string | null, updateSchedule: boolean): void {
@@ -343,11 +347,16 @@ export class TranscriptSearch {
   }
 
   private advance(key: string, entry: Entry): void {
+    if (!entry.observers) return;
     this.scheduleReport(key, entry);
-    if (entry.timer || entry.searching || entry.file) return;
+    if (entry.timer || entry.searching || entry.file || entry.leaveLine) return;
     const now = Date.now();
     if (now >= entry.nextSearchAt) {
-      this.startSearch(key, entry, true);
+      entry.leaveLine = this.capacity.whenAvailable(entry.root, () => {
+        entry.leaveLine = undefined;
+        this.startSearch(key, entry, true);
+      });
+      if (entry.leaveLine) this.schedulePendingReport(key, entry);
       return;
     }
     entry.timer = scheduleTimeout('transcript search', () => {

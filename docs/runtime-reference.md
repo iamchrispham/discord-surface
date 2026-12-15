@@ -555,26 +555,27 @@ decision history is read as a whole. A receipt or resolved message older than th
 store that has run for months that is hundreds of megabytes, so redirect it to a file.
 
 The Gateway shares one asynchronous transcript search and retry schedule across messages
-waiting for the same Codex session and root. It searches immediately, then waits 250 ms
-after a miss and doubles the wait after each miss up to 60 seconds. A found file, a changed
-root or a rebound session resets the schedule. At the ceiling, a miss schedules the next
-search 60 seconds later. When a search finds the file, it wakes every waiting observer immediately.
-Each Gateway allows one pending search operation per folder and two across different folders.
-When the last observer leaves or the session is rebound, its search retires immediately. Any
-pending filesystem work keeps its place until it returns and its handles close. The Gateway
-discards a retired search's result. Two folders that never answer pause searches for all other
-folders until one answers or the Gateway restarts. Observers try again on the same schedule.
-A dispatch waits for a pending search in its folder to finish before starting its own search.
-It takes the cursor from that fresh search. While its folder remains unanswered, it sends
-nothing. If both places are held by other folders, it leaves the message accepted for the
-next recovery pass.
+waiting for the same Codex session and root. The first search starts immediately when a place
+is free. Each Gateway allows one pending search operation per folder and two across different
+folders. If either limit is reached, the search joins the line. When a read returns or throws
+and its handles close, the first queued search whose folder is free starts in the same turn.
+Waiting in line leaves the search count and retry schedule alone.
+
+After a miss the Gateway waits 250 ms, then doubles the wait after each miss up to 60 seconds.
+A found file, a changed root or a rebound session resets the schedule. When a search finds the
+file, it wakes every waiting observer immediately. When the last observer leaves or the session
+is rebound, its observer search retires and leaves the line. Pending filesystem work keeps its
+place until it returns and its handles close. The Gateway discards a retired search's result.
+Two unanswered folders can pause searches in other folders until one answers or the Gateway
+restarts. A dispatch that needs a search joins the same line and reads a fresh cursor from its
+own search.
 
 After one minute without a transcript, `status` and `status --all`
 show it under `readiness.missingTranscripts`, with the provider, native ID, root, first missing
 time, search count, next search time and number of submitted messages waiting. The note appears
-even when a search is pending or has never started. Once a note exists, a retry still waiting
-after five seconds updates it with the current search count, the folder-not-answering guidance
-and a next search time of `null`. A retry that returns sooner uses the usual note update.
+even when a search is pending or in line. Once a note exists, a retry still in line or pending
+after five seconds updates it with the current search count, the relevant folder guidance and
+a next search time of `null`. A retry that returns sooner uses the usual note update.
 The Gateway stores one readiness record for the session and removes it when it finds the file or stops
 watching the session. If removal fails, it retries on the next search, within 60 seconds
 if no search is due, and at Gateway stop. Startup clears the saved records. If a second

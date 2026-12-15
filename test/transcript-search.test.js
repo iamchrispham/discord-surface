@@ -14,6 +14,123 @@ const ID = '11111111-1111-1111-1111-111111111111';
 const OTHER_ID = '22222222-2222-2222-2222-222222222222';
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
+for (const count of [6, 10]) {
+  test(`${count} healthy sessions share a folder and start at each release`, { timeout: 2000 }, async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 0 });
+    const calls = [];
+    const search = new TranscriptSearch({ find: id => {
+      calls.push([id, Date.now()]);
+      return new Promise(resolve => setTimeout(() => resolve(`/test/shared/${id}.jsonl`), 50));
+    } });
+    t.after(() => search.close());
+    const ids = Array.from({ length: count }, (_, index) => `session-${index}`);
+    const watches = ids.map(id => search.follow(id, '/test/shared'));
+    await flush();
+    for (let index = 0; index < count; index++) {
+      t.mock.timers.tick(50);
+      await flush();
+    }
+    assert.deepEqual(calls, ids.map((id, index) => [id, index * 50]));
+    assert.deepEqual(watches.map(watch => watch.file), ids.map(id => `/test/shared/${id}.jsonl`));
+    assert.ok([...search.entries.values()].every(entry => entry.delay === 250 && !entry.timer));
+    for (const watch of watches) watch.release();
+    assert.equal(search.entries.size, 0);
+    assert.equal(search.capacity.waiters.size, 0);
+    assert.equal(search.capacity.pending.size, 0);
+  });
+}
+
+test('a healthy third folder starts when the first of two missing searches returns', { timeout: 2000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 0 });
+  const calls = [];
+  const search = new TranscriptSearch({ find: (id, root) => {
+    calls.push([id, Date.now()]);
+    if (id === 'healthy') return Promise.resolve(`${root}/ready.jsonl`);
+    return new Promise(resolve => setTimeout(() => resolve(null), id === 'first' ? 50 : 80));
+  } });
+  t.after(() => search.close());
+  const watches = ['first', 'second', 'healthy'].map(id => search.follow(id, `/test/${id}`));
+  await flush();
+  assert.deepEqual(calls, [['first', 0], ['second', 0]]);
+  t.mock.timers.tick(50);
+  await flush();
+  assert.deepEqual(calls, [['first', 0], ['second', 0], ['healthy', 50]]);
+  assert.equal(watches[2].file, '/test/healthy/ready.jsonl');
+  for (const watch of watches) watch.release();
+  t.mock.timers.tick(30);
+  await flush();
+  assert.equal(search.entries.size, 0);
+  assert.equal(search.capacity.waiters.size, 0);
+  assert.equal(search.capacity.pending.size, 0);
+});
+
+test('releasing a place starts the first ready search past a busy folder', { timeout: 1000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 0 });
+  const reads = [];
+  const search = new TranscriptSearch({ find: id => new Promise((resolve, reject) => reads.push({ id, resolve, reject })) });
+  t.after(() => search.close());
+  search.follow('busy', '/test/busy');
+  search.follow('returning', '/test/returning');
+  search.follow('same-folder', '/test/busy');
+  search.follow('ready', '/test/ready');
+  await flush();
+  assert.equal(search.capacity.waiters.size, 2);
+  reads[1].reject(new Error('read failed'));
+  await flush();
+  assert.deepEqual(reads.map(read => read.id), ['busy', 'returning', 'ready']);
+  assert.equal(search.capacity.waiters.size, 1);
+  assert.equal(Date.now(), 0);
+  search.close();
+  assert.equal(search.capacity.waiters.size, 0);
+  reads[0].resolve(null);
+  reads[2].resolve(null);
+  await flush();
+  assert.equal(search.capacity.pending.size, 0);
+  assert.equal(reads.length, 3);
+});
+
+test('a reported search refreshes after five seconds in line without counting a read', { timeout: 2000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 0 });
+  const reads = [];
+  const reports = [];
+  const search = new TranscriptSearch({
+    find: (id, root) => new Promise((resolve, reject) => reads.push({ id, root, resolve, reject })),
+    onMissing: (key, fact) => reports.push([JSON.parse(key)[1], fact])
+  });
+  t.after(() => search.close());
+  const subject = search.follow('subject', '/test/subject');
+  await flush();
+  t.mock.timers.tick(60_000);
+  reads[0].resolve(null);
+  await flush();
+  const previous = reports.at(-1);
+  const blockers = ['first', 'second'].map(id => search.follow(id, `/test/${id}`));
+  await flush();
+  t.mock.timers.tick(250);
+  t.mock.timers.tick(4_999);
+  await flush();
+  assert.equal(reports.at(-1), previous);
+  assert.equal(search.capacity.waiters.size, 1);
+  t.mock.timers.tick(1);
+  assert.deepEqual(reports.at(-1), ['subject', {
+    ...previous[1], searches: 1, nextSearchAt: null,
+    blockedBy: { kind: 'capacity', sessions: [
+      { nativeId: 'first', root: '/test/first' }, { nativeId: 'second', root: '/test/second' }
+    ] }
+  }]);
+  assert.equal(reads.length, 3);
+  reads[1].reject(new Error('folder read failed'));
+  await flush();
+  assert.equal(reads[3].id, 'subject');
+  reads[3].resolve('/test/subject/ready.jsonl');
+  await flush();
+  assert.deepEqual(reports.at(-1), ['subject', null]);
+  for (const watch of [subject, ...blockers]) watch.release();
+  assert.equal(search.entries.size, 0);
+  assert.equal(search.capacity.waiters.size, 0);
+  reads[2].resolve(null);
+});
+
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-transcript-733-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -146,17 +263,19 @@ test('one observer can leave a shared scan, and same-root rebound replaces it af
     [ID, '/test/sessions'], [ID, '/test/relocated'], [ID, '/test/sessions']
   ]);
   calls[2].resolve('/test/sessions/current.jsonl');
-  assert.equal(await cursorProbe, '/test/sessions/current.jsonl');
+  await flush();
   assert.equal(rebound.file, '/test/sessions/current.jsonl');
   assert.equal(other.file, null);
-  t.mock.timers.tick(750);
+  assert.equal(calls[3].id, ID);
+  calls[3].resolve('/test/sessions/current.jsonl');
+  assert.equal(await cursorProbe, '/test/sessions/current.jsonl');
   await flush();
-  assert.equal(calls[3].id, OTHER_ID);
+  assert.equal(calls[4].id, OTHER_ID);
   for (const watch of watches.slice(1)) watch.release();
   rebound.release();
   other.release();
   relocated.release();
-  for (const call of [calls[1], calls[3]]) {
+  for (const call of [calls[1], calls[4]]) {
     assert.equal(call.signal.aborted, true);
     call.resolve(null);
   }
@@ -184,7 +303,8 @@ test('five observer replacements leave one pending open and a healthy folder rem
     assert.equal(stuckOpens, 1, `replacement ${cycle} must share the folder's existing place`);
     if (cycle > 0) {
       const [entry] = search.entries.values();
-      assert.equal(entry.timer !== undefined, true);
+      assert.equal(entry.timer, undefined);
+      assert.equal(search.capacity.waiters.size, 1);
       assert.equal(entry.searching, undefined);
     }
     const ready = search.follow(OTHER_ID, healthyRoot);
@@ -195,11 +315,12 @@ test('five observer replacements leave one pending open and a healthy folder rem
     waiting.release();
     await waiting.firstSearch;
     assert.equal(search.capacity.pending.size, 1);
+    assert.equal(search.capacity.waiters.size, 0);
     assert.equal(search.entries.size, 0);
   }
 });
 
-test('two live opens hold the cap and a third folder starts at its scheduled retry', { timeout: 5000 }, async t => {
+test('two live opens hold the cap and a third folder starts at release', { timeout: 5000 }, async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000 });
   const [first, second, third] = Array.from({ length: 3 }, () => fixture(t));
   const thirdId = '33333333-3333-3333-3333-333333333333';
@@ -222,20 +343,15 @@ test('two live opens hold the cap and a third folder starts at its scheduled ret
   await flush();
   assert.deepEqual(calls, [first, second]);
   assert.equal(search.capacity.pending.size, 2);
-  assert.equal(search.capacity.waiters?.size ?? 0, 0);
-  assert.equal([...search.entries.values()].filter(entry => entry.timer).length, 1);
+  assert.equal(search.capacity.waiters.size, 1);
+  assert.equal([...search.entries.values()].filter(entry => entry.timer).length, 0);
   assert.equal([...search.entries.values()].filter(entry => entry.searching).length, 2);
-  assert.equal(await search.probe(thirdId, third), undefined);
   firstOpen.resolve(await open(first));
   await releasedPlace.firstSearch;
-  t.mock.timers.tick(249);
-  await flush();
-  assert.deepEqual(calls, [first, second]);
-  t.mock.timers.tick(1);
   await found;
   assert.equal(waiting.file, file);
   assert.equal(calls[2], third);
-  assert.equal(Date.now(), 1_250);
+  assert.equal(Date.now(), 1_000);
 });
 
 test('retired filesystem requests leave at most two opens pending across three folders', { timeout: 5000 }, async t => {
@@ -293,13 +409,7 @@ test('retired filesystem requests leave at most two opens pending across three f
 
   pending.get(first)();
   await flush();
-  assert.equal(pending.size, 1);
-  t.mock.timers.tick(3_749);
-  await flush();
-  assert.equal(requests.length, 2);
-  t.mock.timers.tick(1);
-  await flush();
-  assert.deepEqual(requests.at(-1), { dir: third, time: 603_750 });
+  assert.deepEqual(requests.at(-1), { dir: third, time: 600_000 });
   assert.equal(pending.size, 2);
   for (const watch of waiting) watch.release();
 });
@@ -346,7 +456,6 @@ test('a hung directory open leaves no live scan, and its successor waits for the
   });
   await flush();
   assert.equal(lateCloses, 1);
-  t.mock.timers.tick(250);
   await found;
   assert.equal(restored.file, file);
   restored.release();
@@ -371,6 +480,28 @@ test('a known dispatch file is revalidated before reusing its path', { timeout: 
   fs.writeFileSync(file, JSON.stringify({ type: 'session_meta', payload: { id: OTHER_ID } }) + '\n');
   assert.equal(await search.probe(ID, root, undefined, binding), null);
   assert.equal(opens, 2);
+});
+
+test('a cached dispatch cursor can revalidate while two other folders are busy', { timeout: 2000 }, async t => {
+  const root = fixture(t);
+  const file = writeSession(root, ID);
+  const binding = { channelId: 'channel', generation: 1 };
+  const pendingRead = Promise.withResolvers();
+  const search = new TranscriptSearch({ find: (id) => id === ID ? Promise.resolve(file) : pendingRead.promise });
+  t.after(() => search.close());
+  assert.equal(await search.probe(ID, root, undefined, binding), file);
+  search.follow('first', '/test/first');
+  search.follow('second', '/test/second');
+  await flush();
+  let cursor;
+  const dispatch = search.probe(ID, root, undefined, binding).then(result => { cursor = result; });
+  await flush();
+  assert.equal(cursor, file);
+  assert.equal(search.capacity.pending.size, 2);
+  assert.equal(search.capacity.waiters.size, 0);
+  search.close();
+  pendingRead.resolve(null);
+  await dispatch;
 });
 
 test('a dispatch search during observer backoff leaves the next observer retry due', { timeout: 3000 }, async t => {
@@ -464,8 +595,6 @@ test('a retired read keeps its place until its directory handle closes', { timeo
   assert.deepEqual(opens, [first, second]);
 
   firstClose.resolve();
-  await flush();
-  t.mock.timers.tick(500);
   await flush();
   assert.deepEqual(opens, [first, second, waiting]);
   watch.release();

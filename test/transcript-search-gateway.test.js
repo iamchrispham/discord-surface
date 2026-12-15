@@ -425,6 +425,7 @@ test('both status modes name the two folders holding the cap, then update and re
   }
   const stillHeld = (await cliReadiness(t, state, false)).missingTranscripts.find(note => note.nativeId === thirdId);
   assert.equal(stillHeld.searches, 0);
+  assert.equal(stillHeld.nextSearchAt, null);
   assert.deepEqual(calls, []);
 
   writeRestoredTranscript(path.join(root, `${ID}.jsonl`));
@@ -432,13 +433,8 @@ test('both status modes name the two folders holding the cap, then update and re
   const hasFirstNote = () => state.getReadiness().missingTranscripts?.some(note => note.nativeId === ID);
   for (let turn = 0; turn < 500 && hasFirstNote(); turn++) await flush();
   assert.equal(hasFirstNote(), false);
-  const due = Date.parse(stillHeld.nextSearchAt);
-  t.mock.timers.tick(due - Date.now() - 1);
   await flush();
-  assert.deepEqual(calls, []);
-  t.mock.timers.tick(1);
-  await flush();
-  assert.deepEqual(calls, [due]);
+  assert.deepEqual(calls, [Date.now()]);
   for (const all of [false, true]) {
     const ordinary = (await cliReadiness(t, state, all)).missingTranscripts.find(note => note.nativeId === thirdId);
     assert.equal(ordinary.searches, 1);
