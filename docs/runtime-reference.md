@@ -139,8 +139,24 @@ unavailable and schedules an automatic retry. Messages remain in Discord history
 reads them in order from the existing cursor after access returns. It also saves a qualifying
 live message while the thread is refused and includes it once in that order, even if Discord
 omits it from history. The kept copy uses the text the Gateway first saw. An edit during the
-refusal does not replace that text, and a deletion does not withdraw the copy. The number of
-kept messages has no limit.
+refusal does not replace that text, and a deletion does not withdraw the copy.
+
+The Gateway keeps up to 1,000 messages per refused thread across binding generations and up
+to 5,000 in the store. The per-thread limit matches the automatic return's history read of
+ten pages of 100 messages. The store limit has room for five full threads. When a limit is
+full, the arriving message is not kept. Its `intake-rejected` receipt names the limit in
+`refusedMessageLimit` (`thread` or `store`), and the Gateway logs the first such refusal for
+the thread. The return can still deliver the message from Discord history. If that message
+is deleted before the return reads it, its receipt is the remaining trace.
+Existing copies above either limit stay in the store. New copies can be kept when both counts
+are below their limits.
+
+Both `status` and `status --all` report each thread's count, the store total and both limits
+under `readiness.keptRefusedMessages`. A short message of ten characters used about 182
+bytes for the key and value in a fixture, or roughly 182 KB per full thread and 910 KB per full
+store. The largest measured normalized value with escaped content and maximal attachment
+metadata was 125,737 bytes, or about 126 MB per full thread and 629 MB per full store at that
+size, plus keys. SQLite pages, indexes and receipts also take space.
 
 A return clears the copies it processes, including messages that no longer qualify. An
 interrupted return or a history gap keeps the remaining copies for recovery. Discord reporting

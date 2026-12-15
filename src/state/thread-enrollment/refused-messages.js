@@ -1,12 +1,29 @@
 'use strict';
 
-const { REFUSED_MESSAGE_PREFIX, hasStagedRefusedMessages } = require('../../../dist/state/thread-enrollment/refusals');
+const { REFUSED_MESSAGE_PREFIX, REFUSED_MESSAGE_LIMITS, hasStagedRefusedMessages } = require('../../../dist/state/thread-enrollment/refusals');
 
 const prefix = (threadId, generation) => `${REFUSED_MESSAGE_PREFIX}${threadId}:${generation}:`;
 
 function stageRefusedMessage(state, enrollment, binding, event) {
-  const key = prefix(enrollment.threadId, binding.generation) + event.id;
+  const { threadId } = enrollment;
+  const key = prefix(threadId, binding.generation) + event.id;
+  if (state.db.prepare('SELECT 1 FROM meta WHERE key=?').get(key)) return null;
+  const counts = state.db.prepare(`SELECT COUNT(*) AS total,
+    COUNT(CASE WHEN key >= ? AND key < ? THEN 1 END) AS thread FROM meta WHERE key GLOB ?`)
+    .get(`${REFUSED_MESSAGE_PREFIX}${threadId}:`, `${REFUSED_MESSAGE_PREFIX}${threadId};`, `${REFUSED_MESSAGE_PREFIX}*`);
+  if (counts.thread >= REFUSED_MESSAGE_LIMITS.thread) return 'thread';
+  if (counts.total >= REFUSED_MESSAGE_LIMITS.store) return 'store';
   state.db.prepare('INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)').run(key, JSON.stringify(event));
+  return null;
+}
+
+function refusedMessageStatus({ db }) {
+  const threads = db.prepare(`WITH keys AS (
+      SELECT substr(key, ?) AS suffix FROM meta WHERE key GLOB ?
+    ) SELECT substr(suffix, 1, instr(suffix, ':') - 1) AS threadId, COUNT(*) AS count
+    FROM keys GROUP BY threadId ORDER BY threadId`)
+    .all(REFUSED_MESSAGE_PREFIX.length + 1, `${REFUSED_MESSAGE_PREFIX}*`);
+  return { threads, total: threads.reduce((total, thread) => total + thread.count, 0), limits: REFUSED_MESSAGE_LIMITS };
 }
 
 function keptMessage(row, threadId, generation) {
@@ -17,7 +34,7 @@ function keptMessage(row, threadId, generation) {
     event: event?.id === id && event.channelId === threadId ? event : null };
 }
 
-function finishRefusedMessages(state, threadId, binding, agentToken, through, finish) {
+function finishRefusedMessages(state, threadId, binding, agentToken, through, finish, historyOverflow = []) {
   const unreadable = [];
   const finished = state.transaction(() => {
     const route = state.getMessageRoute(threadId);
@@ -25,8 +42,15 @@ function finishRefusedMessages(state, threadId, binding, agentToken, through, fi
         route.binding.channelId !== binding.channelId || route.binding.generation !== binding.generation) return false;
     const staged = state.db.prepare('SELECT key, value FROM meta WHERE key GLOB ?')
       .all(prefix(threadId, binding.generation) + '*')
-      .map(row => keptMessage(row, threadId, binding.generation))
-      .sort((a, b) => (a.id ?? 0n) < (b.id ?? 0n) ? -1 : 1);
+      .map(row => keptMessage(row, threadId, binding.generation));
+    const savedIds = new Set(staged.filter(row => row.event).map(row => row.event.id));
+    // A live copy saved during the history read still wins over Discord's copy.
+    for (const event of historyOverflow) {
+      if (savedIds.has(event.id)) continue;
+      staged.push({ key: null, id: BigInt(event.id), event });
+      savedIds.add(event.id);
+    }
+    staged.sort((a, b) => (a.id ?? 0n) < (b.id ?? 0n) ? -1 : 1);
     const limit = through === null ? null : BigInt(through);
     let covered = null;
     for (const { key, id, event } of staged) {
@@ -40,7 +64,7 @@ function finishRefusedMessages(state, threadId, binding, agentToken, through, fi
         if (result.stale) throw new Error('Refused thread binding changed during history commit');
       }
       if (id !== null && (covered === null || id > covered)) covered = id;
-      state.db.prepare('DELETE FROM meta WHERE key=?').run(key);
+      if (key !== null) state.db.prepare('DELETE FROM meta WHERE key=?').run(key);
     }
     const enrollment = state.getThreadEnrollment(threadId);
     const cursor = enrollment.recoveredThroughId;
@@ -50,4 +74,4 @@ function finishRefusedMessages(state, threadId, binding, agentToken, through, fi
   return finished;
 }
 
-module.exports = { stageRefusedMessage, hasStagedRefusedMessages, finishRefusedMessages };
+module.exports = { stageRefusedMessage, hasStagedRefusedMessages, finishRefusedMessages, refusedMessageStatus };

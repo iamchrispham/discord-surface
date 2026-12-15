@@ -78,6 +78,8 @@ export function assertPublicThread(channel: ThreadChannel | null, binding: Threa
   }
 }
 
+interface RefusedHistoryEvent { id: string; channelId: string }
+
 interface ThreadStateOwner {
   getBinding(id: string): ThreadBinding | null;
   getMessageRoute(id: string): ThreadRoute | null;
@@ -89,7 +91,7 @@ interface ThreadStateOwner {
   holdsRefusedThread?(enrollment: ThreadEnrollment, binding: ThreadBinding): boolean;
   hasStagedRefusedMessages?(id: string, generation: number): boolean;
   finishRefusedMessages?(id: string, binding: ThreadBinding, agentToken: string | null, through: string | null,
-    finish: (through: string | null) => boolean): boolean;
+    finish: (through: string | null) => boolean, historyOverflow?: RefusedHistoryEvent[]): boolean;
   checkpointThread(id: string, coverage: string, binding: ThreadBinding, expectedEnrollment?: ThreadEnrollment | null): ThreadEnrollment | null;
   hasIntakeEvidence(id: string): boolean;
   retireDeletedThread(id: string): ThreadEnrollment | null;
@@ -158,7 +160,8 @@ interface ThreadGateway {
   normalizeFetchedMessage(message: HistoryMessage, channel: ThreadChannel): unknown;
   consumer: {
     intakeMessage(message: unknown, ready: boolean, coverage: string | null, binding: ThreadBinding,
-      emitReceipt?: boolean, signal?: AbortSignal | null, deadline?: number | null, bypassBarrier?: boolean): Promise<{ stale?: boolean }>;
+      emitReceipt?: boolean, signal?: AbortSignal | null, deadline?: number | null, bypassBarrier?: boolean):
+      Promise<{ stale?: boolean; unstagedRefusedMessage?: RefusedHistoryEvent }>;
   };
 }
 
@@ -287,6 +290,7 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
   let channelResolved = false;
   let fetchingHistory = false;
   const deferredHistory: HistoryMessage[] = [];
+  const historyOverflow: RefusedHistoryEvent[] = [];
   const reconcileRefusal = () => {
     if (!refusalAttempt || refusalAttempt.reconciled) return true;
     const pending = gateway.state.reconcileRefusedThread?.(enrollment.threadId, binding, refusalAttempt.id);
@@ -393,6 +397,7 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
             gateway.normalizeFetchedMessage(message, channel), false, message.id, binding, false, signal, deadline, true
           );
           if (intake?.stale || !current()) return false;
+          if (intake?.unstagedRefusedMessage) historyOverflow.push(intake.unstagedRefusedMessage);
           const afterIntake = gateway.state.getThreadEnrollment(enrollment.threadId);
           if (!afterIntake?.active || afterIntake.state === THREAD_STATES.GAP || afterIntake.state === THREAD_STATES.UNAVAILABLE) return false;
           ownedEnrollment = afterIntake;
@@ -423,6 +428,7 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
           false, message.id, binding, false, signal, deadline, true
         );
         if (intake?.stale || !current()) return false;
+        if (intake?.unstagedRefusedMessage) historyOverflow.push(intake.unstagedRefusedMessage);
         const updated = gateway.state.getThreadEnrollment(enrollment.threadId);
         if (!updated?.active || updated.state !== THREAD_STATES.PENDING) return false;
         ownedEnrollment = updated;
@@ -442,7 +448,7 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
           }
           return boundary(THREAD_STATES.READY, 'Thread history recovered', null, covered ?? after,
             startingLastSeenId, null, true)?.state === THREAD_STATES.READY;
-        });
+        }, historyOverflow);
     }
     if (!complete) {
       if (checkpointOnly) {

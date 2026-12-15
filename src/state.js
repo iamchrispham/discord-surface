@@ -1100,14 +1100,14 @@ class SurfaceState {
     return hasStagedRefusedMessages(this, threadId, generation);
   }
 
-  finishRefusedMessages(threadId, binding, agentToken, through, finish) {
+  finishRefusedMessages(threadId, binding, agentToken, through, finish, historyOverflow) {
     let transition;
     const ready = finishRefusedMessages(this, threadId, binding, agentToken, through, coverage => {
       const previous = this.getThreadEnrollment(threadId);
       const result = finish(coverage);
       transition = [previous, this.getThreadEnrollment(threadId)];
       return result;
-    });
+    }, historyOverflow);
     if (transition) this._notifyThreadBoundaryTransition(...transition);
     return ready;
   }
