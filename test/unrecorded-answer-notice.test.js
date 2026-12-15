@@ -562,6 +562,43 @@ test('an ending notice spends five tries across real Gateway start and reconnect
   assert.equal(events.logs.filter(line => line.includes('could not post the ended answer notice after five tries')).length, 1);
 });
 
+test('the second reconnect retries an ending while the previous lookup is still in flight', async t => {
+  const f = setup(t);
+  const { events, parent, start } = simulation(t, f);
+  admit(f);
+  rebind(f.state);
+  const gateway = start();
+  t.mock.method(gateway, 'recoverTransport', async () => ({ ready: true, state: 'ready' }));
+  events.send = () => { throw Object.assign(new Error('permission denied'), { status: 403 }); };
+  await pass(gateway);
+  assert.equal(endedStatus(f.state)?.noticeStatus, 'retrying');
+
+  const entered = Promise.withResolvers();
+  const lookup = Promise.withResolvers();
+  events.fetch = () => {
+    entered.resolve();
+    return lookup.promise;
+  };
+  gateway.pauseConnection('first disconnect');
+  await gateway.onTransportReconnect('first reconnect');
+  await entered.promise;
+  const triesDuringLookup = endedStatus(f.state)?.noticeTries;
+
+  events.fetch = null;
+  events.send = null;
+  gateway.pauseConnection('second disconnect');
+  await gateway.onTransportReconnect('second reconnect');
+  lookup.resolve(parent);
+  await Promise.all([...gateway.inFlight]);
+
+  assert.equal(triesDuringLookup, 1);
+  assert.deepEqual({
+    posts: events.posts.map(({ content }) => content),
+    status: endedStatus(f.state)?.noticeStatus,
+    tries: endedStatus(f.state)?.noticeTries
+  }, { posts: [endingText('5551'), endingText('5551')], status: 'posted', tries: 2 });
+});
+
 test('an unknown ending write is not replayed after restart', { timeout: 30000 }, async t => {
   const f = setup(t);
   const { events, start, restart } = simulation(t, f);

@@ -50,17 +50,20 @@ function flushEndedAnswerNotices(gateway, waitForRecoveryOperation, { retry = fa
   const targets = readOrSaveNotice(gateway, 'ending notices could not be read', () =>
     listEndedAnswerNoticeTargets(gateway.state, now, retry));
   let inFlight = endingNoticesInFlight.get(gateway);
-  if (!inFlight) endingNoticesInFlight.set(gateway, inFlight = new Set());
+  if (!inFlight) endingNoticesInFlight.set(gateway, inFlight = new Map());
+  const epoch = gateway.connectionEpoch;
   for (const target of targets ?? []) {
     const id = target.interactionId;
-    if (inFlight.has(id)) continue;
-    inFlight.add(id);
+    if (inFlight.get(id) === epoch) continue;
+    inFlight.set(id, epoch);
     const work = startAnswerNotice(gateway, target, signal, waitForRecoveryOperation, {
       kind: 'ended',
       reserve: () => reserveEndedAnswerNotice(gateway.state, id, Date.now(), retry),
       settle: settleEndedAnswerNotice
     });
-    const finished = () => { inFlight.delete(id); };
+    const finished = () => {
+      if (inFlight.get(id) === epoch) inFlight.delete(id);
+    };
     if (work) work.then(finished, finished);
     else finished();
   }
