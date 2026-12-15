@@ -1343,6 +1343,10 @@ offer more than 10 minutes after the request was sent, when the Discord ID suppl
 time and the line fits the existing transport size limit. The time comes from the
 Discord ID. It is independent of when the Gateway recorded the request.
 
+A file-based listener started from an earlier release does not show the age line.
+A session sees the line on eligible offers from the moment its file-based listener
+runs this release.
+
 There is no age limit. A request can still matter months later, and dropping it by
 age could lose it without anyone knowing. Check whether an older or repeated request
 still applies before acting. Ask the sender if that is unclear.
