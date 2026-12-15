@@ -1,0 +1,103 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const test = require('node:test');
+const ts = require('typescript');
+const { DiscordGateway } = require('../src/discord');
+const { READINESS } = require('../src/state');
+
+const schedulePoll = DiscordGateway.prototype.schedulePendingHandoffRecoveryPoll;
+
+const callOrder = [
+  ['refused discovery'], ['town hall discovery'], ['read handoffs'], ['list bindings'],
+  ['wake', '100'], ['ordinary', '100'], ['wake', '200'], ['ordinary', '200'], ['wake', '300'],
+  ['schedule', '90', { pendingGeneration: true }],
+  ['schedule', '100', { pendingGeneration: true }],
+  ['schedule', '200', { pendingGeneration: true }]
+];
+
+function startPoll(t, failAt, failure = () => { throw new Error('injected failure'); }) {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 0 });
+  const calls = [];
+  const lines = [];
+  const rearmTimes = [];
+  const bindings = [
+    { channelId: '100', active: true, readiness: READINESS.PENDING },
+    { channelId: '200', active: true, readiness: READINESS.PENDING },
+    { channelId: '300', active: false, readiness: READINESS.PENDING }
+  ];
+  const call = (args, result) => {
+    calls.push(args);
+    if (args.slice(0, 2).join(' ') === failAt) return failure(gateway, bindings);
+    return result;
+  };
+  const gateway = {
+    started: true,
+    stopping: false,
+    pendingHandoffRecoveryPollTimer: null,
+    logger: line => lines.push(line),
+    refusedThreadRecovery: { discover: () => call(['refused discovery']) },
+    townHallHoldRecovery: { discover: () => call(['town hall discovery']) },
+    state: {
+      listPendingOrdinaryHandoffChannels: () => call(['read handoffs'], ['90', '100', '90']),
+      listBindings: () => call(['list bindings'], bindings),
+      isOrdinaryBinding: binding => call(['ordinary', binding.channelId], true)
+    },
+    wakeThreadDiscovery: binding => call(['wake', binding.channelId]),
+    scheduleDeferredHandoffRecovery: (id, options) => call(['schedule', id, options]),
+    schedulePendingHandoffRecoveryPoll() {
+      rearmTimes.push(Date.now());
+      return schedulePoll.call(this);
+    }
+  };
+  gateway.schedulePendingHandoffRecoveryPoll();
+  return { gateway, bindings, calls, lines, rearmTimes, tick: (ms = 100) => t.mock.timers.tick(ms) };
+}
+
+test('the successful poll retains the base call order, options, deduplication and cadence', t => {
+  const { calls, lines, tick, rearmTimes } = startPoll(t);
+  tick(99);
+  assert.deepEqual(calls, []);
+  tick(1);
+  assert.deepEqual(calls, callOrder);
+  assert.deepEqual(lines, []);
+  assert.deepEqual(rearmTimes, [0, 100]);
+});
+
+const failures = [
+  ['read handoffs', 'pending handoff channel read', call => call[1] !== '90'],
+  ['refused discovery', 'refused thread discovery'],
+  ['town hall discovery', 'town hall hold discovery'],
+  ['list bindings', 'pending handoff binding list', call => ['wake', 'ordinary'].includes(call[0]) === false && call[1] !== '200'],
+  ['wake 100', 'thread discovery wake'],
+  ['ordinary 200', 'pending handoff binding check', call => call[0] !== 'schedule' || call[1] !== '200'],
+  ['schedule 90', 'deferred handoff recovery scheduling']
+];
+for (const [job, label, keep = () => true] of failures) {
+  test(`the poll continues independent jobs after ${job} fails`, t => {
+    const { calls, lines, tick } = startPoll(t, job);
+    tick();
+    assert.deepEqual(calls, callOrder.filter(keep));
+    assert.deepEqual(lines, [`${label} callback failed: injected failure`]);
+  });
+}
+
+test('every external job in the poll has its own guard', () => {
+  const file = ts.createSourceFile('poll.js', `class Gateway { ${schedulePoll} }`, ts.ScriptTarget.Latest, true);
+  const method = file.statements[0].members[0];
+  const timer = method.body.statements.find(statement => ts.isVariableStatement(statement))
+    .declarationList.declarations[0].initializer;
+  const unguarded = [];
+  function visit(node) {
+    if (ts.isCallExpression(node)) {
+      const callee = node.expression;
+      if (ts.isCallExpression(callee) && callee.expression.getText() === 'guardListener') return;
+      if (!['this.schedulePendingHandoffRecoveryPoll', 'Array.isArray'].includes(callee.getText())) {
+        unguarded.push(callee.getText());
+      }
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(timer.arguments[1]);
+  assert.deepEqual(unguarded, []);
+});
