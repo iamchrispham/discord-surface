@@ -80,7 +80,7 @@ function createStatusHistoryHandlers({
     const readiness = this.getReadiness(unreadable);
     const bindings = this.listBindings(unreadable);
     const failedDeletedDecisionAnswers = listDeletedAnswerFailures(this, bindings);
-    const endedDeletedDecisionAnswers = listEndedAnswers(this);
+    const endedDeletedDecisionAnswers = listEndedAnswers(this, all ? undefined : STATUS_WINDOW.NEWEST_RECEIPTS);
     const current = { config, readiness, bindings,
       held: [...notSubmitted, ...uncertain.filter(entry => !entry.holdReleasedAt)], heldSessions,
       ...(releasedUncertain.length ? { releasedUncertain } : {}), endedFailureNotices: this.listEndedFailureNotices(unreadable),

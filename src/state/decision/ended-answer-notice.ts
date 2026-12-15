@@ -64,8 +64,10 @@ export function recordEndedAnswerInTransaction(state: DecisionStateStore, target
     .all(PREFIX + target.interactionId, JSON.stringify(row)).length === 1;
 }
 
-export function listEndedAnswers(state: DecisionStateStore) {
-  return endings(state).map(({ interactionId, threadId, parentChannelId, endedAt, notice, tries }) => ({
+export function listEndedAnswers(state: DecisionStateStore, limit?: number) {
+  const rows = endings(state).sort((left, right) => left.endedAt - right.endedAt);
+  const visible = limit === undefined ? rows : rows.slice(Math.max(0, rows.length - limit));
+  return visible.map(({ interactionId, threadId, parentChannelId, endedAt, notice, tries }) => ({
     interactionId, threadId, parentChannelId, endedAt: new Date(endedAt).toISOString(), reason: REASON,
     noticeStatus: notice === NOTICE.RESERVED ? NOTICE.UNKNOWN : notice, noticeTries: tries
   }));

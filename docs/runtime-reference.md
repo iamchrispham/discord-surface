@@ -703,8 +703,9 @@ and long errors are shortened. Once a parent notice is attempted, `noticeStatus`
 `posted`, `retrying`, `exhausted` or `unknown`. An unreadable notice reservation shows
 `unreadable` while the failed click remains visible. The click does not block rebind or unbind.
 
-After recovery records that a binding was replaced or removed, both commands list the click under
-`endedDeletedDecisionAnswers` with its reason, ending time, notice status and try count.
+After recovery records that a binding was replaced or removed, `status` lists the newest
+200 endings under `endedDeletedDecisionAnswers` with their reason, ending time, notice status
+and try count. `status --all` includes every saved ending.
 An `unknown` notice may have been posted. An `exhausted` notice used all five tries without posting.
 
 `compact-store`, run as the README describes, opens the store to copy it, opens that copy
@@ -2009,10 +2010,11 @@ The `unbind` command can record and print the ending itself. The Gateway posts t
 the original parent channel at its next recovery pass, start or reconnect.
 
 The notice explains why the answer was dropped, even if the Gateway already posted a notice
-that it was still trying. A first notice that has yet to send is skipped. Failed ending notices
-get up to five tries at Gateway starts or reconnects, with one log line if all tries fail.
-An uncertain send ends the retries. Both notices honor the destination and global rate-limit
-waits shared with other delivery notices. Waiting for an existing limit uses no try.
+that it was still trying. The Gateway checks that recovery is still open immediately before
+sending the first notice. Failed ending notices get up to five tries, with one log line if
+all tries fail. If the Gateway exits during the parent lookup, the notice stays owed and the
+next start can try it again. An uncertain send ends the retries. Both notices retry when a
+shared destination or global rate-limit wait expires. Waiting uses no try.
 
 When recovery records the answer and removes the failure row, the log gives the duration and
 failure count. If removal fails, the answer stays recorded and both status commands omit the
