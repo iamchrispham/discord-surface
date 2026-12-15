@@ -1458,8 +1458,10 @@ The initial notice lookup waits on a busy SQLite store at most once, up to `BUSY
 (5,000 ms). If the store is still locked, the existing notice retry path waits for another chance
 to read it. The history check's later store read and save use a zero busy timeout.
 
-The check delays the start of the try and can also delay other notices to the same destination
-by up to its time limit. The try has its own destination lookup, deadline and rate-limit handling.
+Notices wait behind earlier work queued for the same destination. Each earlier unresolved notice
+can add up to one history check's time limit to that wait. A notice with an unresolved attempt can
+also spend that long on its own check. The try has its own destination lookup, deadline and
+rate-limit handling.
 Discord may rate-limit the POST after a rate-limited check. If the check cannot find or save a
 notice Discord already accepted, the Gateway can post it again after Discord's nonce window expires.
 These stored notices wait until the Gateway

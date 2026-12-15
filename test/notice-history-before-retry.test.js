@@ -172,6 +172,48 @@ test('F4 a slow failed read holds the queue before it reserves a retry', { timeo
   assert.equal(h.attempts('201')[0].dueAt, DUE + 200 + 60_000);
 });
 
+test('two history deadlines delay the next notice by two read limits', { timeout: 5000 }, async t => {
+  const h = setup(t, 'dispatch', 'listener refused', 2);
+  const initial = h.gateway();
+  h.accepts = false;
+  const lose = t.mock.method(h.state, 'recordNotSubmittedNoticeOutcome', () => { throw new Error('lost outcome'); });
+  await reconcile(initial);
+  lose.mock.restore();
+  await initial.stop();
+  assert.equal(h.posts.length, 2);
+  assert.equal(h.reads.length, 0);
+
+  h.addFailedSource('202', h.destination);
+  h.accepts = true;
+  const wake = START + 2 * DAY;
+  t.mock.timers.setTime(wake);
+  const gateway = h.reopen();
+  const limit = gateway.recoveryTimeoutMs;
+  assert.equal(limit, 1_000);
+  const entered = [Promise.withResolvers(), Promise.withResolvers()];
+  const pending = Promise.withResolvers();
+  h.readStatus = read => {
+    entered[h.reads.length - 1].resolve(read);
+    return pending.promise;
+  };
+  const work = reconcile(gateway);
+  try {
+    for (const [index, read] of entered.entries()) {
+      const { at, signal } = await read.promise;
+      assert.equal(at, wake + index * limit);
+      t.mock.timers.tick(limit - 1);
+      assert.equal(h.attempts('202').length, 0);
+      t.mock.timers.tick(1);
+      assert.equal(signal.aborted, true);
+    }
+    await work;
+  } finally {
+    pending.resolve(503);
+  }
+  assert.deepEqual(h.postTimes.slice(2), [wake + limit, wake + 2 * limit, wake + 2 * limit]);
+  assert.equal(h.posts.at(-1).message_reference.message_id, '202');
+});
+
 test('F5 a busy match save cannot spend the final try before the POST', { timeout: 5000 }, async t => {
   const h = setup(t, 'dispatch');
   const gateway = h.gateway();
