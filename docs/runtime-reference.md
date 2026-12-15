@@ -41,8 +41,17 @@ if the handoff has ended. The startup scan uses the full recovery timeout and ca
 before normal recovery begins if Discord does not respond. A scan deadline in the log followed
 by a fast recovery pass is a reason to revisit that scan budget. For a thread older than the
 marker, an eligible live message starts enrollment at the earliest eligible held message.
-The Gateway saves one restart record per held thread before attempting enrollment. The record
-contains the Discord ID and binding generation of each held operator message. If the Gateway stops before enrollment,
+The Gateway saves one restart record per held thread before attempting enrollment. It records
+up to 100 exact Discord message IDs and their binding generations, the same limit as the
+in-memory queue. Further arrivals extend an inclusive range for their receiving generation.
+The record holds up to 100 ranges and 15,666 UTF-8 bytes of JSON. If a new generation needs a
+range at capacity, the two oldest ranges merge with unknown provenance. The merged range
+is dropped after an unfenced change. A range applies its generation's outcome to every ID
+it covers, including messages that were missed on arrival. A dropped range leaves one
+receipt with its first and last IDs, and history skips messages covered by that receipt.
+Eligible overflow is read from thread history when enrollment succeeds. Repeated arrivals
+in the same generation update the range endpoints without growing the list.
+If the Gateway stops before enrollment,
 the next successful active-thread scan uses the record to read forward from the first eligible
 held message. A later live message also uses the saved boundary. Missing or archived threads can
 keep their records until they are found again or the store needs the slot. The Gateway discards

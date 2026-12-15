@@ -8,7 +8,7 @@ function recordIntakeRejection(state, { id, channelId, deliveryChannelId, reason
   });
 }
 
-function heldMessageRejection(state, channelId, threadId, id) {
+function heldMessageRejection(state, channelId, threadId, id, throughId = id) {
   const rows = state.db.prepare(`SELECT json_extract(detail, '$.discordId') AS first,
       json_extract(detail, '$.heldThroughId') AS last, json_extract(detail, '$.reason') AS reason
     FROM receipts
@@ -17,10 +17,10 @@ function heldMessageRejection(state, channelId, threadId, id) {
       AND json_type(detail, '$.heldGeneration') IS NOT NULL
       AND (json_extract(detail, '$.discordId') = ? OR json_type(detail, '$.heldThroughId') IS NOT NULL)`)
     .all(channelId, INTAKE_REJECTED, threadId, id);
-  return rows.find(row => row.first === id || (
+  return rows.find(row => (row.first === id && throughId === id) || (
     typeof row.first === 'string' && typeof row.last === 'string' &&
-    /^\d+$/.test(row.first) && /^\d+$/.test(row.last) && /^\d+$/.test(id) &&
-    BigInt(row.first) <= BigInt(id) && BigInt(id) <= BigInt(row.last)
+    /^\d+$/.test(row.first) && /^\d+$/.test(row.last) && /^\d+$/.test(id) && /^\d+$/.test(throughId) &&
+    BigInt(row.first) <= BigInt(id) && BigInt(throughId) <= BigInt(row.last)
   ))?.reason ?? null;
 }
 

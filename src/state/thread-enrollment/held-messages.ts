@@ -8,14 +8,16 @@ const { threadBindingTransition } = require('../../../src/state/thread-enrollmen
   threadBindingTransition(db: ThreadEnrollmentState['db'], binding: ThreadBinding): { intakeCutoff: string | null } | null;
 };
 const { heldMessageRejection, recordIntakeRejection } = require('../../../src/state/intake-rejection') as {
-  heldMessageRejection(state: Store, channelId: string, threadId: string, id: string): string | null;
+  heldMessageRejection(state: Store, channelId: string, threadId: string, id: string, throughId?: string): string | null;
   recordIntakeRejection(state: ThreadEnrollmentState, input: Record<string, unknown>): void;
 };
 
 const KEY_PREFIX = 'held-thread:';
 const KEY_PATTERN = `${KEY_PREFIX}*`;
-const DECIMAL_ID = /^\d+$/;
+const DECIMAL_ID = /^\d{1,20}(?![\s\S])/;
 export const HELD_THREAD_LIMIT = 100;
+export const HELD_MESSAGE_LIMIT = 100;
+const HELD_RANGE_LIMIT = 100;
 
 interface HeldThread {
   threadId: string;
@@ -25,6 +27,8 @@ interface HeldThread {
   latest: string;
   value: string;
   entries: HeldEntry[];
+  compacted: boolean;
+  overflow: boolean;
 }
 
 interface HeldEntry {
@@ -47,13 +51,23 @@ function parseRecord(threadId: string, value: unknown): HeldThread | null {
   catch { return null; }
   if (!record || typeof record !== 'object') return null;
   const { parentChannelId, generation = null, earliest, latest } = record;
-  if (typeof parentChannelId !== 'string' || !parentChannelId ||
+  if (!validId(parentChannelId) ||
       !validGeneration(generation) ||
-      typeof earliest !== 'string' || !DECIMAL_ID.test(earliest) ||
-      typeof latest !== 'string' || !DECIMAL_ID.test(latest) || BigInt(earliest) > BigInt(latest)) return null;
+      !validId(earliest) || !validId(latest) || BigInt(earliest) > BigInt(latest)) return null;
   const entries = record.entries ?? [{ id: earliest, generation, ...(latest === earliest ? {} : { throughId: latest }) }];
   if (!Array.isArray(entries) || !entries.length || !entries.every(validEntry)) return null;
-  return { threadId, parentChannelId, generation, earliest, latest, entries, value };
+  const exactCount = entries.filter(entry => entry.throughId === undefined).length;
+  const compacted = exactCount > HELD_MESSAGE_LIMIT || entries.length - exactCount > HELD_RANGE_LIMIT;
+  const bounded: HeldEntry[] = [];
+  let overflow = record.overflow === true;
+  if (compacted) {
+    for (const entry of entries) overflow = appendHeldEntry(bounded, entry, overflow);
+  }
+  return { threadId, parentChannelId, generation, earliest, latest, entries: compacted ? bounded : entries, value, compacted, overflow };
+}
+
+function validId(id: unknown): id is string {
+  return typeof id === 'string' && DECIMAL_ID.test(id);
 }
 
 function validGeneration(generation: unknown): generation is number | null {
@@ -63,8 +77,39 @@ function validGeneration(generation: unknown): generation is number | null {
 function validEntry(entry: unknown): entry is HeldEntry {
   if (!entry || typeof entry !== 'object') return false;
   const { id, generation, throughId } = entry as Partial<HeldEntry>;
-  return typeof id === 'string' && DECIMAL_ID.test(id) && validGeneration(generation) &&
-    (throughId === undefined || (typeof throughId === 'string' && DECIMAL_ID.test(throughId) && BigInt(throughId) >= BigInt(id)));
+  return validId(id) && validGeneration(generation) &&
+    (throughId === undefined || (validId(throughId) && BigInt(throughId) >= BigInt(id)));
+}
+
+function mergeHeldRange(first: HeldEntry, second: HeldEntry, generation: number | null): HeldEntry {
+  const firstEnd = first.throughId ?? first.id;
+  const secondEnd = second.throughId ?? second.id;
+  return {
+    id: BigInt(first.id) <= BigInt(second.id) ? first.id : second.id,
+    generation,
+    throughId: BigInt(firstEnd) >= BigInt(secondEnd) ? firstEnd : secondEnd
+  };
+}
+
+function appendHeldEntry(entries: HeldEntry[], entry: HeldEntry, overflow: boolean): boolean {
+  const ranges = entries.flatMap(({ throughId }, index) => throughId === undefined ? [] : [index]);
+  if (!overflow && entry.throughId === undefined && entries.length - ranges.length < HELD_MESSAGE_LIMIT) {
+    entries.push(entry);
+    return false;
+  }
+  const enteredOverflow = overflow || entry.throughId === undefined;
+  const sameGeneration = ranges.find(index => entries[index].generation === entry.generation);
+  if (sameGeneration !== undefined) {
+    entries[sameGeneration] = mergeHeldRange(entries[sameGeneration], entry, entry.generation);
+    return enteredOverflow;
+  }
+  if (ranges.length >= HELD_RANGE_LIMIT) {
+    const [oldest, next] = ranges;
+    entries[oldest] = mergeHeldRange(entries[oldest], entries[next], null);
+    entries.splice(next, 1);
+  }
+  entries.push({ ...entry, throughId: entry.throughId ?? entry.id });
+  return enteredOverflow;
 }
 
 function decode({ db }: Store, row: SqlRow | undefined): HeldThread | null {
@@ -103,7 +148,8 @@ export function clearHeldThreadsForParent(state: Store, parentChannelId: string)
   }
 }
 
-function writeHeldThread(state: Store, threadId: string, parentChannelId: string, generation: number | null, entries: HeldEntry[]): void {
+function writeHeldThread(state: Store, threadId: string, parentChannelId: string, generation: number | null,
+  entries: HeldEntry[], overflow: boolean): void {
   let earliest = entries[0].id;
   let latest = earliest;
   for (const { id, throughId = id } of entries) {
@@ -111,12 +157,14 @@ function writeHeldThread(state: Store, threadId: string, parentChannelId: string
     if (BigInt(throughId) > BigInt(latest)) latest = throughId;
   }
   state.db.prepare('INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)').run(KEY_PREFIX + threadId,
-    JSON.stringify({ parentChannelId, generation, earliest, latest, entries }));
+    JSON.stringify({ parentChannelId, generation, earliest, latest,
+      entries: entries.map(({ id, generation, throughId }) => ({ id, generation, throughId })),
+      ...(overflow ? { overflow: true } : {}) }));
 }
 
 export function recordHeldDrop(state: ThreadEnrollmentState, threadId: string, channelId: string,
   binding: ThreadBinding | null, entry: HeldEntry, reason: string): HeldDrop | null {
-  if (heldMessageRejection(state, channelId, threadId, entry.id)) return null;
+  if (heldMessageRejection(state, channelId, threadId, entry.id, entry.throughId)) return null;
   recordIntakeRejection(state, {
     id: entry.id, channelId, deliveryChannelId: threadId, reason, ready: false,
     held: { heldGeneration: entry.generation, generation: binding?.generation ?? null,
@@ -143,8 +191,9 @@ export function settleHeldThread(state: ThreadEnrollmentState, record: HeldThrea
     if (keepTail) remaining.push({ ...entry, id: (BigInt(cutoff) + 1n).toString() });
   }
   if (!remaining.length) forgetHeldThread(state, record);
-  else if (remaining.some((entry, index) => entry !== record.entries[index]) || remaining.length !== record.entries.length) {
-    writeHeldThread(state, record.threadId, record.parentChannelId, record.generation, remaining);
+  else if (record.compacted || remaining.length !== record.entries.length ||
+      remaining.some((entry, index) => entry !== record.entries[index])) {
+    writeHeldThread(state, record.threadId, record.parentChannelId, record.generation, remaining, record.overflow);
   }
   return remaining;
 }
@@ -166,6 +215,7 @@ function oldestHeldThreadAtCapacity(state: Store, threadId: string): HeldThread 
 }
 
 export function rememberHeldThread(state: ThreadEnrollmentState, threadId: string, binding: ThreadBinding, id: string): HeldThread | null {
+  if (!validId(id) || !validId(binding.channelId) || !validGeneration(binding.generation)) return null;
   return state.transaction(() => {
     const current = state.getBinding(binding.channelId);
     if (!current?.active || current.generation !== binding.generation ||
@@ -173,11 +223,17 @@ export function rememberHeldThread(state: ThreadEnrollmentState, threadId: strin
         state.db.prepare('SELECT 1 FROM thread_enrollments WHERE thread_id=?').get(threadId)) return null;
     const held = readHeldThread(state, threadId);
     const previous = held?.parentChannelId === binding.channelId ? held : null;
-    if (previous?.entries.some(entry => entry.id === id)) return null;
+    const entries = previous?.entries ?? [];
+    const duplicate = entries.some(entry => entry.id === id || (
+      entry.generation === binding.generation && entry.throughId !== undefined &&
+      BigInt(entry.id) <= BigInt(id) && BigInt(id) <= BigInt(entry.throughId)
+    ));
+    if (duplicate && !previous?.compacted) return null;
+    const wasOverflowing = previous?.overflow ?? false;
+    const overflow = duplicate ? wasOverflowing : appendHeldEntry(entries, { id, generation: binding.generation }, wasOverflowing);
     const evicted = held ? null : oldestHeldThreadAtCapacity(state, threadId);
     if (evicted) forgetHeldThread(state, evicted);
-    writeHeldThread(state, threadId, binding.channelId, binding.generation,
-      [...(previous?.entries ?? []), { id, generation: binding.generation }]);
+    writeHeldThread(state, threadId, binding.channelId, binding.generation, entries, overflow);
     return evicted;
   });
 }

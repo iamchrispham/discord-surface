@@ -21,7 +21,7 @@ const { CLAUDE_ENDPOINT_UNAVAILABLE_PREFIX } = require('./ordinary/constants');
 const { conductorMarkerMatches } = require('./topic');
 const { openRegularFile, readDirectPostFileSnapshot } = require('./direct-post-file');
 const { assertPublicThread, autoEnrollmentCutoff, discordIdAt, enrollPublicThread, historyPermission, isAfterAutoEnrollmentCutoff, isAutoEnrollableThread, isConfirmedThreadMismatch, recoverThread, ThreadQualificationError, threadRefusalReason } = require('./discord/thread-enrollment');
-const { discardHeldThread, reconcileHeldMessages, saveHeldThread } = require('./discord/held-thread-enrollment');
+const { discardHeldThread, reconcileHeldMessages, saveHeldThread, HELD_MESSAGE_LIMIT } = require('./discord/held-thread-enrollment');
 const {
   caughtError,
   caughtField,
@@ -72,7 +72,6 @@ const LIVE_CHECKPOINT_RETRY_MAX_DELAY_MS = 30_000;
 const PENDING_HANDOFF_RECOVERY_POLL_MS = 100;
 const INTERACTION_CALLBACK_TIMEOUT_MS = 2500;
 const RECOVERY_WAITER_DEADLINE_GRACE_MS = 250;
-const AUTO_ENROLLMENT_HELD_LIMIT = 100;
 const AUTO_ENROLLMENT_THREAD_LIMIT = 100;
 const CLOSING_CUSTODY_DETAIL = 'live Discord custody arrived while recovery readiness was closing';
 const INTERACTION_REJECTION_MESSAGES = Object.freeze({
@@ -954,8 +953,8 @@ class DiscordGateway {
   }
 
   holdForEnrollment(threadId, held, message, binding) {
-    if (held.length < AUTO_ENROLLMENT_HELD_LIMIT) held.push({ id: message.id, message, binding });
-    else this.logger(`thread enrollment for ${threadId} holds ${AUTO_ENROLLMENT_HELD_LIMIT} messages, so message ${message.id} is not held; it is read from the thread's history after an enrollment succeeds`);
+    if (held.length < HELD_MESSAGE_LIMIT) held.push({ id: message.id, message, binding });
+    else this.logger(`thread enrollment for ${threadId} holds ${HELD_MESSAGE_LIMIT} messages, so message ${message.id} is not held; it is read from the thread's history after an enrollment succeeds`);
   }
 
   releaseHeldEnrollmentMessages(thread, waiting) {

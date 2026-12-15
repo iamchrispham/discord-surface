@@ -1,6 +1,6 @@
 'use strict';
 
-const { forgetHeldThread, listHeldThreads, readHeldThread, recordHeldDrop, rememberHeldThread, settleHeldThread, HELD_THREAD_LIMIT } =
+const { forgetHeldThread, listHeldThreads, readHeldThread, recordHeldDrop, rememberHeldThread, settleHeldThread, HELD_THREAD_LIMIT, HELD_MESSAGE_LIMIT } =
   require('../../dist/state/thread-enrollment/held-messages');
 const { caughtError } = require('./recovery-fetch');
 const { heldMessageRejection } = require('../state/intake-rejection');
@@ -74,4 +74,4 @@ function saveHeldThread(gateway, threadId, binding, message) {
   }
 }
 
-module.exports = { discardHeldThread, pruneHeldThreads, reconcileHeldMessages, saveHeldThread };
+module.exports = { discardHeldThread, pruneHeldThreads, reconcileHeldMessages, saveHeldThread, HELD_MESSAGE_LIMIT };

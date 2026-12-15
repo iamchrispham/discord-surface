@@ -3,7 +3,8 @@
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const test = require('node:test');
-const { readHeldThread } = require('../dist/state/thread-enrollment/held-messages');
+const { readHeldThread, rememberHeldThread } = require('../dist/state/thread-enrollment/held-messages');
+const { heldMessageRejection } = require('../src/state/intake-rejection');
 const { setup, drain, setMessages, failChildLookup, leaveHeld, SUCCESSOR } = require('./thread-held-message-fixture');
 const { NATIVE } = require('./issue-thread-fixture');
 
@@ -25,6 +26,156 @@ const ordinaryHandoff = (state, parent) => {
 const dropReceipts = (state, threadId) => state.listReceiptsOfKind('intake-rejected').map(row => JSON.parse(row.detail))
   .filter(receipt => receipt.deliveryChannelId === threadId && Object.hasOwn(receipt, 'heldGeneration'));
 const intake = (f, message) => f.listeners.get('messageCreate')(message);
+
+test('failed enrollment keeps the saved hold bounded through 10,000 messages', { timeout: 45000 }, async t => {
+  const f = setup(t);
+  f.setActive([]);
+  const live = f.reopen();
+  await live.start();
+  const restore = failChildLookup(f);
+  const sizes = [];
+  const exactCounts = [];
+  let last = 0;
+  let value;
+  for (const count of [100, 101, 1000, 10000]) {
+    for (let i = last + 1; i <= count; i++) intake(f, f.message(String(10000000000000000000n + BigInt(i))));
+    await drain(live);
+    assert.equal(live.state.getThreadEnrollment(f.child.id), null);
+    ({ value } = live.state.db.prepare('SELECT value FROM meta WHERE key=?').get(`held-thread:${f.child.id}`));
+    sizes.push(Buffer.byteLength(value));
+    exactCounts.push(JSON.parse(value).entries.filter(entry => entry.throughId === undefined).length);
+    if (count >= 1000) assert.equal(sizes.at(-1), sizes[1], `saved bytes at ${count} vs 101 messages`);
+    last = count;
+  }
+  restore();
+  t.diagnostic(`saved bytes at 100, 101, 1,000, 10,000 messages: ${sizes.join(', ')}`);
+  assert.ok(sizes.every(size => size <= 15666));
+  assert.deepEqual(exactCounts, [100, 100, 100, 100]);
+  assert.equal(live.gateway.autoEnrollmentRetries.get(f.child.id).waiting.length, 100);
+  assert.deepEqual(JSON.parse(value).entries.slice(100), [
+    { id: '10000000000000000101', generation: 1, throughId: '10000000000000010000' }
+  ]);
+});
+
+for (const restart of [false, true]) {
+  for (const fenced of [false, true]) {
+    test(`overflow follows its generation after a ${fenced ? 'fenced' : 'unfenced'} change ${restart ? 'with restart' : 'live'}`,
+      OPTIONS, async t => {
+        const f = setup(t);
+        f.setActive([]);
+        const first = f.reopen();
+        await first.start();
+        const restore = failChildLookup(f);
+        const exact = Array.from({ length: 100 }, (_, i) => f.message(String(2100 + i)));
+        const [a, middleA, lastA, b, middleB, lastB, later] = setMessages(f, '2200', '2201', '2202', '2210', '2211', '2212', '2230');
+        for (const message of [...exact, a, lastA]) intake(f, message);
+        await drain(first);
+        const parent = first.state.getBinding(f.parent.id);
+        const second = rebind(first.state, parent, SUCCESSOR, '2120');
+        for (const message of [b, lastB]) intake(f, message);
+        await drain(first);
+        restore();
+        const record = readHeldThread(first.state, f.child.id);
+        const remainingExact = exact.slice(21);
+        assert.deepEqual(record.entries.slice(0, remainingExact.length).map(entry => [entry.id, entry.generation]),
+          remainingExact.map(message => [message.id, parent.generation]));
+        assert.deepEqual(record.entries.slice(remainingExact.length), [
+          { id: a.id, generation: parent.generation, throughId: lastA.id },
+          { id: b.id, generation: second.generation, throughId: lastB.id }
+        ]);
+        const current = rebind(first.state, second, NATIVE, fenced ? '2201' : null);
+        f.histories.set(f.child.id, [...exact, a, middleA, lastA, b, middleB, lastB, later]);
+        f.setActive([f.child]);
+        let live = first;
+        if (restart) {
+          await first.gateway.stop();
+          live = f.reopen();
+          await live.start();
+        }
+        intake(f, later);
+        await drain(live);
+        intake(f, middleA);
+        await drain(live);
+        const delivered = fenced ? [lastA, b, middleB, lastB, later] : [later];
+        assert.deepEqual(f.dispatched.map(row => [row.id, row.generation]).sort(),
+          delivered.map(message => [message.id, current.generation]), f.logs.join('\n'));
+        const receipts = dropReceipts(live.state, f.child.id);
+        assert.deepEqual(receipts.filter(row => row.heldThroughId === undefined).map(row => row.discordId).sort(),
+          exact.map(message => message.id));
+        assert.deepEqual(receipts.filter(row => row.heldThroughId !== undefined)
+          .map(row => [row.discordId, row.heldThroughId, row.heldGeneration, row.reason]), fenced
+          ? [[a.id, middleA.id, parent.generation, 'before-intake-cutoff']]
+          : [
+            [a.id, lastA.id, parent.generation, 'held-binding-generation-changed'],
+            [b.id, lastB.id, second.generation, 'held-binding-generation-changed']
+          ]);
+        assert.equal(live.state.getMessage(middleA.id), null);
+        assert.equal(readHeldThread(live.state, f.child.id), null);
+      });
+  }
+}
+
+test('an oversized round 1 hold compacts on restart and excludes its overflow on unbind', OPTIONS, async t => {
+  const f = setup(t);
+  f.setActive([]);
+  const exact = Array.from({ length: 100 }, (_, i) => ({ id: String(2100 + i), generation: 1 }));
+  const entries = [...exact, { id: '2200', generation: 1 }, { id: '2203', generation: 1 }];
+  f.state.db.prepare('INSERT INTO meta(key, value) VALUES (?, ?)').run(`held-thread:${f.child.id}`,
+    JSON.stringify({ parentChannelId: f.parent.id, generation: 1, earliest: '2100', latest: '2203', entries }));
+  const live = f.reopen();
+  await live.start();
+  const record = readHeldThread(live.state, f.child.id);
+  assert.deepEqual(JSON.parse(record.value).entries, [...exact, { id: '2200', generation: 1, throughId: '2203' }]);
+  live.state.unbind(f.parent.id);
+  assert.equal(readHeldThread(live.state, f.child.id), null);
+  assert.deepEqual(dropReceipts(live.state, f.child.id).filter(row => row.heldThroughId !== undefined)
+    .map(row => [row.discordId, row.heldThroughId, row.reason]), [['2200', '2203', 'held-parent-inactive']]);
+  assert.equal(heldMessageRejection(live.state, f.parent.id, f.child.id, '2202'), 'held-parent-inactive');
+});
+
+test('the range cap preserves recent generations and denies unknown provenance without a fence', OPTIONS, async t => {
+  const f = setup(t);
+  let parent = f.state.getBinding(f.parent.id);
+  for (let i = 2100; i < 2200; i++) rememberHeldThread(f.state, f.child.id, parent, String(i));
+  for (let i = 0; i <= 100; i++) {
+    if (i) parent = rebind(f.state, parent, i % 2 ? SUCCESSOR : NATIVE, '2099');
+    rememberHeldThread(f.state, f.child.id, parent, String(2300 + i * 2));
+  }
+  const record = readHeldThread(f.state, f.child.id);
+  const ranges = record.entries.filter(entry => entry.throughId !== undefined);
+  assert.equal(ranges.length, 100);
+  assert.ok(Buffer.byteLength(record.value) <= 15666);
+  assert.deepEqual(ranges[0], { id: '2300', generation: null, throughId: '2302' });
+  assert.deepEqual(ranges.at(-1), { id: '2500', generation: parent.generation, throughId: '2500' });
+
+  const current = rebind(f.state, parent, SUCCESSOR);
+  const [middle, later] = setMessages(f, '2301', '2600');
+  const live = f.reopen();
+  await live.start();
+  intake(f, later);
+  await drain(live);
+  assert.deepEqual(f.dispatched.map(row => [row.id, row.generation]), [[later.id, current.generation]]);
+  assert.deepEqual(dropReceipts(live.state, f.child.id).filter(row => row.heldGeneration === null)
+    .map(row => [row.discordId, row.heldThroughId, row.reason]), [['2300', '2302', 'held-binding-generation-changed']]);
+  assert.equal(live.state.getMessage(middle.id), null);
+});
+
+test('a prior range receipt covering the first ID does not erase a longer drop', OPTIONS, async t => {
+  const f = setup(t);
+  const parent = f.state.getBinding(f.parent.id);
+  f.state.receipt(null, 'intake-rejected', {
+    discordId: '2200', heldThroughId: '2201', heldGeneration: 1, channelId: f.parent.id,
+    deliveryChannelId: f.child.id, reason: 'held-binding-generation-changed'
+  });
+  f.state.db.prepare('INSERT INTO meta(key, value) VALUES (?, ?)').run(`held-thread:${f.child.id}`,
+    JSON.stringify({ parentChannelId: f.parent.id, generation: 1, earliest: '2200', latest: '2203' }));
+  rebind(f.state, parent);
+  f.setActive([]);
+  const live = f.reopen();
+  await live.start();
+  assert.equal(heldMessageRejection(live.state, f.parent.id, f.child.id, '2203'), 'held-binding-generation-changed');
+  assert.deepEqual(dropReceipts(live.state, f.child.id).map(row => row.heldThroughId), ['2201', '2203']);
+});
 
 const paths = [
   ['unfenced rebind', rebind],
