@@ -1,13 +1,13 @@
 'use strict';
 const assert = require('node:assert/strict');
-const { spawnSync } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const test = require('node:test');
 const { fixture, addRecipient } = require('./fixtures/peer-fixture');
-const { CHILD_SELF_EXIT_MS, CHILD_KILL_MS } = require('./child-process-limits');
+const { CHILD_SELF_EXIT_MS, CHILD_KILL_MS, CHILD_TEST_TIMEOUT_MS } = require('./child-process-limits');
 const { KINDS } = require('../src/agent-message');
 const { openStore } = require('../src/state/store-open');
 const { processIdentity } = require('../dist/claude/socket-ownership/lock-owner.js');
@@ -176,4 +176,88 @@ test('while store maintenance runs, each read-only command keeps main\'s order o
   assert.equal(reader.status, 1, reader.stderr);
   assert.equal(reader.stderr, 'discord-surface: state database is not usable: file is not a database\n');
   assertJournalRefusal(cli(journal.dir, 'peer-result', '--provider', 'codex', '--correlation-id', CORRELATION_ID), journal.journal);
+});
+
+const notUsable = reason => `discord-surface: state database is not usable: ${reason}\n`;
+const READ_ONLY_COMMANDS = {
+  'peer-result': store => cli(store.dir, 'peer-result', '--provider', 'codex', '--correlation-id', CORRELATION_ID),
+  'courier-input': store => courierInput(store.dir, store.db)
+};
+const readOnlyCommands = store => Object.fromEntries(Object.entries(READ_ONLY_COMMANDS).map(([name, run]) => [name, run(store)]));
+
+function assertMainMessages(results, expected) {
+  for (const [command, result] of Object.entries(results)) {
+    assert.equal(result.status, 1, `${command}: ${result.stderr}`);
+    assert.equal(result.stdout, '', command);
+    assert.equal(result.stderr, expected[command], command);
+  }
+}
+
+// Holds the store's write lock until its stdin closes, or past the CLI's own kill bound at the latest.
+const LOCK_HOLDER = `
+setTimeout(() => process.exit(124), ${CHILD_KILL_MS + 5000}).unref();
+const { DatabaseSync } = require('node:sqlite');
+const db = new DatabaseSync(process.argv[1]);
+db.exec("BEGIN EXCLUSIVE; UPDATE config SET value='locked'");
+process.stdin.on('end', () => { db.exec('ROLLBACK'); db.close(); process.exit(0); });
+process.stdin.resume();
+process.stdout.write('holding\\n');
+`;
+
+async function whileLocked(db, run) {
+  const holder = spawn(process.execPath, ['-e', LOCK_HOLDER, db],
+    { stdio: ['pipe', 'pipe', 'inherit'], timeout: CHILD_TEST_TIMEOUT_MS, killSignal: 'SIGKILL' });
+  const exited = new Promise(resolve => holder.once('exit', (code, signal) => resolve({ code, signal })));
+  try {
+    await new Promise((resolve, reject) => {
+      holder.stdout.once('data', resolve);
+      holder.once('exit', () => reject(new Error('the lock holder exited before it held the lock')));
+    });
+    return run();
+  } finally {
+    holder.stdin.end();
+    assert.deepEqual(await exited, { code: 0, signal: null }, 'the lock holder outlived the commands');
+  }
+}
+
+test('every other cause a read-only open can meet keeps main\'s message and exit code', async t => {
+  await t.test('a store another process holds locked', async t => {
+    const store = cleanStore(t);
+    const expected = notUsable('database is locked');
+    for (const [command, run] of Object.entries(READ_ONLY_COMMANDS)) {
+      const result = await whileLocked(store.db, () => run(store));
+      assertMainMessages({ [command]: result }, { [command]: expected });
+    }
+  });
+
+  await t.test('a corrupt store', t => {
+    const store = cleanStore(t);
+    fs.writeFileSync(store.db, 'x'.repeat(8192));
+    const expected = notUsable('file is not a database');
+    assertMainMessages(readOnlyCommands(store), { 'peer-result': expected, 'courier-input': expected });
+  });
+
+  await t.test('a store of another schema version', t => {
+    const store = cleanStore(t);
+    const writer = new DatabaseSync(store.db);
+    try { writer.exec("UPDATE meta SET value='0' WHERE key='schema'"); } finally { writer.close(); }
+    const expected = notUsable('unsupported state schema');
+    assertMainMessages(readOnlyCommands(store), { 'peer-result': expected, 'courier-input': expected });
+  });
+
+  await t.test('a missing store file', t => {
+    const store = cleanStore(t);
+    fs.rmSync(store.db);
+    assertMainMessages(readOnlyCommands(store), {
+      'peer-result': 'discord-surface: state database is missing\n',
+      'courier-input': `discord-surface: ENOENT: no such file or directory, stat '${store.db}'\n`
+    });
+  });
+
+  await t.test('a store file that is not readable', { skip: process.getuid?.() === 0 && 'root can read it' }, t => {
+    const store = cleanStore(t);
+    fs.chmodSync(store.db, 0o000);
+    const expected = notUsable('unable to open database file');
+    assertMainMessages(readOnlyCommands(store), { 'peer-result': expected, 'courier-input': expected });
+  });
 });

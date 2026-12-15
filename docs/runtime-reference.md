@@ -668,7 +668,9 @@ it is stopped. Ctrl-C or a signal to its process stops it, and the store is unch
 ### A journal left by an interrupted write
 
 When SQLite needs to roll back a journal left by an interrupted write, a read-only command
-such as `peer-result` or `courier-input` prints a line like this and exits 1.
+such as `peer-result` or `courier-input` prints a line like this and exits 1. Only that case
+prints it: a store another process holds locked, a corrupt or unreadable store file, another
+schema version or a missing store keep their own messages.
 
 ```text
 discord-surface: the store could not be opened: /path/to/surface.sqlite-journal was left by an interrupted write. Run `discord-surface status` on the same store to recover it (the store file must be writable)
