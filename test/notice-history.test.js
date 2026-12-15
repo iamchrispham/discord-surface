@@ -224,9 +224,11 @@ test('legacy attempts use their saved time and a returned nonce identifies the o
   assert.deepEqual(h.outcomes().map(row => row.noticeMessageId), [first.id]);
 });
 
-test('failed history tries run on the existing schedule and stop at five attempts', { timeout: 5000 }, async t => {
+test('failed history tries run on the existing schedule and post on the fifth try', { timeout: 5000 }, async t => {
   const h = setup(t);
+  h.accepts = false;
   await h.loseFirstOutcome();
+  h.accepts = true;
   h.readStatus = () => 503;
   const gateway = h.reopen();
   await reconcile(gateway);
@@ -241,10 +243,79 @@ test('failed history tries run on the existing schedule and stop at five attempt
   }
   t.mock.timers.tick(2 * DAY);
   await reconcile(gateway);
-  assert.equal(h.posts.length, 1);
+  assert.equal(h.posts.length, 2);
   assert.equal(h.reads.length, 4);
-  assert.deepEqual(h.outcomes(), []);
+  assert.deepEqual(h.outcomes().map(row => [row.try, row.outcome, row.noticeMessageId]), [[5, 'sent', h.history[0].id]]);
   assert.equal(h.attempts().length, 5);
+});
+
+for (const route of ['dispatch', 'uncertain']) {
+  for (const failure of [401, 503, 'hang', 'deadline']) {
+    test(`${route} posts by the last try after repeated history ${failure}`, { timeout: 5000 }, async t => {
+      const h = setup(t, route);
+      h.accepts = false;
+      await h.loseFirstOutcome();
+      h.accepts = true;
+      const restartedAt = Date.now();
+      const gateway = h.reopen();
+      for (const elapsed of [0, 600_000, 4_200_000, 4_200_000 + DAY]) {
+        const entered = Promise.withResolvers();
+        h.readStatus = ({ signal }) => {
+          entered.resolve(signal);
+          if (failure === 'hang') return new Promise(() => {});
+          if (failure === 'deadline') {
+            return new Promise(resolve => signal.addEventListener('abort', () => resolve(503), { once: true }));
+          }
+          return failure;
+        };
+        t.mock.timers.setTime(restartedAt + elapsed);
+        const work = reconcile(gateway);
+        if (typeof failure === 'string') {
+          const signal = await Promise.race([entered.promise, work]);
+          if (signal) {
+            t.mock.timers.tick(1000);
+            assert.equal(signal.aborted, true);
+          }
+        }
+        await work;
+      }
+      const status = h.state.statusHistory({ all: true });
+      assert.equal(h.posts.length, 2);
+      assert.deepEqual(h.outcomes().map(row => [row.try, row.outcome, row.noticeMessageId]), [[5, 'sent', h.history[0].id]]);
+      assert.deepEqual(status.endedFailureNotices, []);
+      assert.equal(status.held.find(hold => hold.messageId === h.id)?.noticeOutcome, route === 'uncertain' ? 'sent' : undefined);
+      assert.equal(h.reads.length, 4);
+    });
+  }
+}
+
+test('stopping a final history read leaves the final try available after restart', { timeout: 5000 }, async t => {
+  const h = setup(t, 'dispatch');
+  await h.loseFirstOutcome();
+  const gateway = h.reopen();
+  h.readStatus = () => 503;
+  const restartedAt = Date.now();
+  for (const elapsed of [0, 600_000, 4_200_000]) {
+    t.mock.timers.setTime(restartedAt + elapsed);
+    await reconcile(gateway);
+  }
+  const entered = Promise.withResolvers();
+  h.readStatus = ({ signal }) => {
+    entered.resolve();
+    return new Promise(resolve => signal.addEventListener('abort', () => resolve(503), { once: true }));
+  };
+  t.mock.timers.setTime(restartedAt + 4_200_000 + DAY);
+  const work = reconcile(gateway);
+  await entered.promise;
+  await gateway.stop();
+  await work;
+  assert.equal(h.posts.length, 1);
+  h.readStatus = undefined;
+  const [original] = h.history;
+  await reconcile(h.reopen());
+  assert.equal(h.posts.length, 1);
+  assert.equal(h.reads.length, 5);
+  assert.deepEqual(h.outcomes().at(-1)?.noticeMessageId, original.id);
 });
 
 for (const interruption of ['deadline', 'stop', 'channel deleted']) {

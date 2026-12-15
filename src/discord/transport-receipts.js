@@ -1,7 +1,7 @@
 const { REACTION } = require('../acknowledgment');
 const { MESSAGE_STATES, READINESS, TRANSPORT_RECEIPT_OUTCOMES } = require('../state');
 const { deletedDecisionStatus, parentForDeletedDecision } = require('../state/decision-failure-notice');
-const { noticeWait } = require('../state/notice-retries');
+const { FAILED_NOTICE_TRIES, noticeWait } = require('../state/notice-retries');
 const { cancelResponseBody, discordResponseError, extendRetryAfter, sendDiscordMessage } = require('./http-transport');
 const { findNoticeInHistory, NoticeRetryDeferred } = require('./notice-history');
 const { caughtError, caughtReader, caughtText, discordRateLimit, isDeletedChannelError } = require('./recovery-fetch');
@@ -66,6 +66,7 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
   const receiptEpoch = gateway.lifecycleEpoch;
   const connectionEpoch = gateway.connectionEpoch;
   const controller = new AbortController();
+  const lastNoticeTry = receipt.noticeAttempt?.try === FAILED_NOTICE_TRIES;
   gateway.receiptControllers.add(controller);
   // A stop or deadline can land after the lookup or under the target read, and no request may start after it.
   const notStopped = () => {
@@ -158,14 +159,17 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
       validateDestination();
       authorizeNotice();
       const lookup = { content, ...receipt.noticeHistory, sourceMessageId };
+      const historyDeadline = new AbortController();
+      const historySignal = AbortSignal.any([controller.signal, historyDeadline.signal]);
       let found;
       try {
         found = await waitForRecoveryOperation(
-          () => findNoticeInHistory(gateway, message, lookup, controller.signal, beforeLookup),
-          controller.signal, Date.now() + gateway.recoveryTimeoutMs, () => controller.abort()
+          () => findNoticeInHistory(gateway, message, lookup, historySignal, beforeLookup),
+          historySignal, Date.now() + gateway.recoveryTimeoutMs, () => historyDeadline.abort()
         );
       } catch (error) {
-        throw new NoticeRetryDeferred('Discord notice history could not be read', { cause: error });
+        notStopped();
+        if (!lastNoticeTry) throw new NoticeRetryDeferred('Discord notice history could not be read', { cause: error });
       }
       if (found) {
         validateDestination();
@@ -255,6 +259,11 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
     if (writeStarted) throw rateLimitError ?? error;
     if (receipt.noticeHistory && (controller.signal.aborted || !gateway.isCurrentLifecycle(receiptEpoch) ||
         (receipt.canSendNotice && (!receipt.canSendNotice() || connectionEpoch !== gateway.connectionEpoch)))) {
+      if (lastNoticeTry) {
+        throw Object.assign(new Error('Discord notice paused before request', { cause: error }), {
+          outcome: 'not_sent', noticeSkipped: true
+        });
+      }
       throw new NoticeRetryDeferred('Discord notice retry was interrupted', { cause: error });
     }
     if (receipt.canSendNotice && (!receipt.canSendNotice() || connectionEpoch !== gateway.connectionEpoch)) {
@@ -263,7 +272,9 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
     if (receipt.decisionParent && readingTarget && isDeletedChannelError(error)) {
       throw Object.assign(new Error(caughtText(error), { cause: error }), { outcome: 'stale' });
     }
-    if (receipt.noticeHistory && readingTarget) throw new NoticeRetryDeferred('Discord notice destination could not be read', { cause: error });
+    if (receipt.noticeHistory && readingTarget && !lastNoticeTry) {
+      throw new NoticeRetryDeferred('Discord notice destination could not be read', { cause: error });
+    }
     const failure = recordPreRequestFailure(receipt, error, { readingTarget, receiptRetry, requestStarted });
     if (!failure.outcome) failure.outcome = 'not_sent';
     throw failure;

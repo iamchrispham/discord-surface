@@ -39,6 +39,7 @@ async function findNoticeInHistory(gateway, destination, lookup, signal, assertC
   if (!authorId || !Number.isFinite(since)) throw new Error('Discord notice history is missing its author or attempt time');
   let before;
   for (let searched = 0; searched < HISTORY_LIMIT;) {
+    signal.throwIfAborted();
     assertCurrent();
     const limit = Math.min(PAGE_LIMIT, HISTORY_LIMIT - searched);
     let result;
@@ -48,6 +49,7 @@ async function findNoticeInHistory(gateway, destination, lookup, signal, assertC
       if (classifyDiscordRecoveryResponse(error).accessRefusal) return null;
       throw error;
     }
+    signal.throwIfAborted();
     assertCurrent();
     if (typeof result?.values !== 'function') throw new Error('Discord notice history response is unavailable');
     const page = [...result.values()];

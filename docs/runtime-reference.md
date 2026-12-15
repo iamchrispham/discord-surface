@@ -1441,9 +1441,14 @@ A deleted-thread parent notice has no reply reference and must carry its origina
 nonce. A different returned nonce rules out a match. The Gateway saves the matching ID as sent and
 posts with the original nonce if it finds no match or if Discord refuses history permission. A notice
 can appear twice if more than 500 newer messages put the first post outside the scan, or if the
-Gateway cannot read history for lack of permission. Other history failures leave the attempt for
-the next scheduled try, up to the existing limit. A first try or a retry after a saved outcome
-does not read history.
+Gateway cannot read history for lack of permission. On earlier tries, other history failures and
+read deadlines leave the unresolved post for the next scheduled try. On the final try, they let
+the Gateway post with the existing nonce. If the Gateway stops or disconnects during that final
+read, the final try stays available after recovery. A first try or a retry after a saved POST
+outcome does not read history.
+
+When a history response omits a post Discord has already accepted, the retry sends a second POST.
+The existing nonce prevents a duplicate if the original post is from the last few minutes.
 These stored notices wait until the Gateway
 has started and the shard is connected. If startup fails, pending notices wait for the next start
 ([#692](https://github.com/iamchrispham/discord-surface/issues/692)).

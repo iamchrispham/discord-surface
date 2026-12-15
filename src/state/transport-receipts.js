@@ -241,9 +241,9 @@ function createTransportReceiptHandlers({
       if (dueAt > now) return { started: false, reason: 'notice-not-due', dueAt };
       const nonce = hold?.nonce ?? discordNonce(`not-submitted-notice:${messageId}${hold ? `:${hold.holdId}` : ''}`, parent ? 3 : kind.part);
       const nextDueAt = durable && tries < NOTICE_GAPS_MS.length ? now + NOTICE_GAPS_MS[tries] : 0;
-      const noticeHistory = latest?.kind === kind.receipts.ATTEMPT
-        ? latestDetail.noticeHistory ?? { since: latest.created_at, nonce: latestDetail.nonce ?? nonce }
-        : undefined;
+      const noticeHistory = latestDetail.noticeHistory ?? (latest?.kind === kind.receipts.ATTEMPT
+        ? { since: latest.created_at, nonce: latestDetail.nonce ?? nonce }
+        : undefined);
       this.receipt(messageId, kind.receipts.ATTEMPT, { ...receiptDetail, ...scope, nonce, noticeHistory,
         ...(durable ? { dueAt: nextDueAt } : {}) });
       const attemptId = durable ? this.db.prepare('SELECT last_insert_rowid() AS id').get().id : undefined;

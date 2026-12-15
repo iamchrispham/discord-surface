@@ -192,7 +192,7 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
       const detail = reasonText(error).slice(0, 200);
       recorded = state.recordNotSubmittedNoticeOutcome(message.id, status, {
         ...kind, ...(rateLimit ? { retryAfterMs: rateLimit.retryAfterMs, globalRateLimit: read('globalRateLimit') === true } : {}),
-        ...(skipped ? { skipped, deferredUntil: read('noticeDeferredUntil') } : {}),
+        ...(skipped ? { skipped, deferredUntil: read('noticeDeferredUntil'), noticeHistory: started.noticeHistory } : {}),
         ...(status === 'stale' ? { reason: detail } : {}),
         error: detail
       });
