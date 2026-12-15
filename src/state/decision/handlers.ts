@@ -40,6 +40,7 @@ import {
   normalizeKeys,
   optionalText,
   outcome,
+  owesDeletedAnswer,
   presentationFor,
   questionGeneration,
   sameMaterializedAnswer,
@@ -210,7 +211,7 @@ function recordRetiredClick(state: DecisionStateStore, click: DecisionClick): vo
 function retiredThreadAnswers(state: DecisionStateStore, { retired, presentations }: Snapshot): RetiredDecisionAnswer[] {
   if (!retired.size) return [];
   const ended = endedAnswerIds(state);
-  return [...retired].filter(([click]) => !click.nativeReturn && !click.canonical?.materialized && !ended.has(click.interactionId))
+  return [...retired].filter(([click]) => owesDeletedAnswer(click) && !ended.has(click.interactionId))
     .map(([click, threadDeletedAt]) => {
       const presentation = presentations.get(click.presentationId);
       return { click: mutableClickOutput(click), threadDeletedAt,

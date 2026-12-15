@@ -31,16 +31,18 @@ import {
   type DecisionPresentation,
   type DecisionTransportOutcome
 } from '../state/decision';
-import { PENDING_STATES } from '../state/decision/reducer';
+import { PENDING_STATES, owesDeletedAnswer } from '../state/decision/reducer';
 import type { DecisionRecoveryClicks, RetiredDecisionAnswer } from '../state/decision/types';
 import {
-  decisionFailureText, UNRECORDED_ANSWER_NOTICE_DELAY_MS,
-  type DeletedAnswerFailureReport, type DeletedAnswerRetirement
+  decisionFailureText, type DeletedAnswerFailureReport, type DeletedAnswerRetirement
 } from '../state/decision/deleted-answer-failures';
 import { activeBindingMatches } from '../state/interaction/origin';
 import { THREAD_STATES, type ThreadEnrollment } from '../state/thread-enrollment';
 import type { Readiness } from '../topic';
+import type { createDeletedAnswerAttempts } from './deleted-answer-attempts';
 import { caughtError, isRetryableThreadBoundary } from './recovery-fetch';
+
+export { createDeletedAnswerAttempts } from './deleted-answer-attempts';
 
 const { MESSAGE_STATES } = require('../../src/state') as {
   MESSAGE_STATES: Readonly<{ ACCEPTED: string; REPLY_FAILED: string }>;
@@ -119,7 +121,7 @@ export interface DecisionConsumerOptions {
   runCanonical?: typeof runCanonicalOperation;
   now?: () => number;
   logger?: (line: string) => void;
-  notifyUnrecordedAnswer?: (click: DecisionClick, now: number, signal?: AbortSignal) => void;
+  deletedAnswerAttempts?: ReturnType<typeof createDeletedAnswerAttempts>;
   deletedAnswerRetry?: {
     ready(interactionId: string): boolean;
     failed(interactionId: string): void;
@@ -497,43 +499,51 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
     return parsed ? handleParsed(parsed, signal) : null;
   }
 
-  async function recoverRetired(answer: RetiredDecisionAnswer, signal?: AbortSignal): Promise<void> {
+  async function recoverRetired(answer: RetiredDecisionAnswer, signal: AbortSignal | undefined, due: boolean): Promise<boolean> {
     const { click } = answer;
     const id = click.interactionId;
-    if (signal?.aborted) return;
-    const due = retry?.ready(id) !== false;
+    if (signal?.aborted) return false;
     let failure: unknown = 'The answer was not recorded. Check the saved question and its answer store.';
     try {
       const binding = state.getBinding(click.binding.channelId);
       if (!activeBindingMatches(binding, click.binding)) {
         const retirement = state.endDeletedAnswerRecovery?.(click, now());
         if (retirement) log(retirement.line);
-        return retry?.forget(id);
+        retry?.forget(id);
+        return Boolean(retirement);
       }
-      if (!due || !bindingInput(binding)) return;
-      const result = await continueClick(click, signal, answer, reason => { failure = reason; });
-      if (result.canonical?.materialized || result.click?.canonical?.materialized) return retry?.forget(id);
+      if (!due || !bindingInput(binding)) return false;
+      const current = state.getDecisionClick(id);
+      if (!current || !owesDeletedAnswer(current)) {
+        retry?.forget(id);
+        return false;
+      }
+      const result = await continueClick(current, signal, answer, reason => { failure = reason; });
+      if (result.canonical?.materialized || result.click?.canonical?.materialized) {
+        retry?.forget(id);
+        return true;
+      }
     } catch (error) {
-      if (!due) return;
+      if (!due) return false;
       failure = caughtError(error);
     }
-    if (signal?.aborted) return;
+    if (signal?.aborted) return false;
 
-    const failedAt = now();
-    let firstFailedAt: number | undefined;
+    let changed = false;
     try {
-      const report = state.recordDeletedAnswerFailure?.(answer, failure, failedAt);
+      const report = state.recordDeletedAnswerFailure?.(answer, failure, now());
       if (report?.line) log(report.line);
       if (report?.retirement) log(report.retirement.line);
-      if (report?.owed === false) return retry?.forget(id);
-      firstFailedAt = report?.firstFailedAt;
+      if (report?.owed === false) {
+        retry?.forget(id);
+        return Boolean(report.retirement);
+      }
+      changed = report?.owed === true;
     } catch (error) {
       log(`Decision click ${id} in deleted thread ${click.channelId}: could not save its failed try: ${decisionFailureText(error)}`);
     }
     retry?.failed(id);
-    if (firstFailedAt !== undefined && failedAt - firstFailedAt >= UNRECORDED_ANSWER_NOTICE_DELAY_MS) {
-      options.notifyUnrecordedAnswer?.(click, failedAt, signal);
-    }
+    return changed;
   }
 
   async function recover(signal?: AbortSignal, channelIds: Set<string> | null = null, retiredOnly = false): Promise<DecisionClick[]> {
@@ -566,12 +576,25 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
     // Deleted clicks can owe an answer after the Discord work has ended.
     const retired = recovery?.retired ?? state.listDecisionAnswersFromRetiredThreads?.()
       .map(click => ({ click, threadDeletedAt: click.updatedAt, presentation: state.getDecisionPresentation(click.presentationId) })) ?? [];
-    if (!channelIds) retry?.retain(new Set(retired.map(({ click }) => click.interactionId)));
+    const attempts = options.deletedAnswerAttempts;
+    if (!channelIds) {
+      const ids = new Set(retired.map(({ click }) => click.interactionId));
+      attempts?.retain(ids);
+      retry?.retain(ids);
+    }
     try {
       const retirements = state.retireDeletedAnswerFailures?.(undefined, () => log('Some unrecorded answer notice reservations were unreadable')) ?? [];
       for (const { line } of retirements) log(line);
     } catch (error) { log(`Could not clear retired decision answer failures: ${decisionFailureText(error)}`); }
-    for (const item of retired) if (inScope(item.click)) await recoverRetired(item, signal);
+    for (const item of retired) {
+      if (signal?.aborted) break;
+      const id = item.click.interactionId;
+      if (!inScope(item.click) || attempts?.skipInFlight(id)) continue;
+      const due = retry?.ready(id) !== false;
+      if (due && attempts) {
+        attempts.start(item, signal, attemptSignal => recoverRetired(item, attemptSignal, due));
+      } else await recoverRetired(item, signal, due);
+    }
     // The saved click stays pending, so the caller's hand-off runs the recovery again once every other click had its turn.
     if (failed) throw failure;
     return remaining;

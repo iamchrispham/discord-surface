@@ -52,7 +52,7 @@ const { THREAD_STATES, THREAD_INTAKE_REASONS } = require('./state/thread-enrollm
 const { isDiscoveredThreadHistoryPending } = require('../dist/state/thread-enrollment/contracts.js');
 const { heldParentRequestIds, legacyParentReconciliationChannel } = require('./state/legacy-agent-request-route');
 const { parseComponentInteraction, parseCsInteraction, sendInteractionCallback, upsertGuildCsCommand } = require('./discord-interaction');
-const { createDecisionConsumer } = require('./discord/decision');
+const { createDecisionConsumer, createDeletedAnswerAttempts } = require('./discord/decision');
 const { sendDiscordMessage, fetchDiscordChannel } = require('./discord/http-transport');
 const { sendGatewayTransportReceipt } = require('./discord/transport-receipts');
 const { createSurfaceConsumer: createSurfaceConsumerImpl } = require('./discord/surface-consumer');
@@ -344,11 +344,25 @@ class DiscordGateway {
     this.deferredHandoffRecoveryDelayMs = DEFERRED_HANDOFF_RECOVERY_INITIAL_DELAY_MS;
     this.recoveryHandoff = createRecoveryHandoff({ logger: line => this.logger(line), active: () => !this.stopping });
     this.refusedThreadRecovery = createRefusedThreadRecovery(this, waitForRecoveryOperation);
+    this.deletedAnswerAttempts = createDeletedAnswerAttempts({
+      track: (controller, signal, work) => {
+        this.controllers.add(controller);
+        this.inFlight.add(work);
+        return changed => {
+          this.controllers.delete(controller);
+          this.inFlight.delete(work);
+          if (changed && this.canSendDeliveryNotice()) this.answerNotices.refresh(true, signal);
+        };
+      },
+      defer: id => this.deletedAnswerRetry.defer(id),
+      begin: id => this.deletedAnswerRetry.begin(id),
+      onError: (id, error) => this.logger(`Deleted decision answer recovery for ${id} failed: ${caughtError(error).message}`)
+    });
     this.deletedAnswerRetry = createDeletedAnswerRetry(async () => {
       const epoch = this.lifecycleEpoch;
       await this.decisionRecoveryPromise;
       if (this.isCurrentLifecycle(epoch)) await this.startDecisionRecovery(undefined, null, true);
-    }, line => this.logger(line));
+    }, line => this.logger(line), this.deletedAnswerAttempts);
     this.townHallHoldRecovery = createTownHallHoldRecovery(this);
     this.reconnectThreadDiscovery = createReconnectThreadDiscovery(this, waitForRecoveryOperation);
     this.transportReady = false;
@@ -470,6 +484,7 @@ class DiscordGateway {
     });
     this.decisionConsumer = createDecisionConsumer({
       state,
+      deletedAnswerAttempts: this.deletedAnswerAttempts,
       deletedAnswerRetry: this.deletedAnswerRetry,
       interactionFetch: this.interactionFetch,
       callbackTimeoutMs: this.interactionCallbackTimeoutMs,
@@ -2074,23 +2089,20 @@ class DiscordGateway {
       return this.decisionRecoveryPromise;
     }
     const controller = new AbortController();
-    const relayAbort = () => controller.abort();
-    if (signal?.aborted) controller.abort();
-    else signal?.addEventListener('abort', relayAbort, { once: true });
+    const recoverySignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
     this.decisionRecoveryController = controller;
     this.decisionRecoveryScope = retiredOnly ? new Set() : channelIds ? new Set(channelIds) : null;
-    const work = Promise.resolve().then(() => this.decisionConsumer.recover(controller.signal, channelIds, retiredOnly));
+    const work = Promise.resolve().then(() => this.decisionConsumer.recover(recoverySignal, channelIds, retiredOnly));
     const tracked = work.catch(error => {
       if (retiredOnly) throw error;
       this.handOffDecisionRecovery(channelIds, error);
       return [];
     }).finally(() => {
-      this.answerNotices.refresh(true, controller.signal);
+      this.answerNotices.refresh(true, recoverySignal);
     });
     this.decisionRecoveryPromise = tracked;
     this.inFlight.add(tracked);
     tracked.finally(() => {
-      signal?.removeEventListener('abort', relayAbort);
       this.inFlight.delete(tracked);
       if (this.decisionRecoveryPromise === tracked) this.decisionRecoveryPromise = null;
       if (this.decisionRecoveryController === controller) this.decisionRecoveryController = null;
@@ -2100,8 +2112,7 @@ class DiscordGateway {
     return tracked;
   }
 
-  // Decision recovery runs inside a reconciliation, which holds it until the Gateway is ready. The rerun waits for that
-  // recovery, so the hand-off counts it as recovered only once the clicks settle, and a pass that fails with it as one run.
+  // The hand-off waits for the scoped decision pass so a failed journal read keeps the request queued.
   handOffDecisionRecovery(channelIds, ...failure) {
     const scope = channelIds ? [...channelIds].sort() : null;
     this.recoveryHandoff.retry(decisionRecoveryKey(scope), async () => {

@@ -134,7 +134,7 @@ const UNGUARDED_LISTENERS = {
   'src/cli/watcher-commands.js': [['SIGINT:handleSignal', 'SIGTERM:handleSignal'], 'CLI process signal handlers only abort'],
   'src/decision-canonical/process.ts': [['error:inline'], 'ignores the child pipe error'],
   'src/discord-interaction.ts': [['abort:relayAbort'], 'only aborts the callback'],
-  'src/discord.js': [['abort:onAbort', 'abort:onAbort', 'abort:relayAbort', 'abort:relayAbort'],
+  'src/discord.js': [['abort:onAbort', 'abort:onAbort', 'abort:relayAbort'],
     'recovery and dispatch waits only settle, relays only abort a child controller whose listeners are checked on their own'],
   'src/discord/board-refresh.ts': [['abort:relayAbort'], 'only aborts the request'],
   'src/discord/courier-pickup-deadline.js': [['abort:onAbort'], 'aborts the observer and resolves'],

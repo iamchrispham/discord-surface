@@ -63,8 +63,9 @@ const failedStatus = (state, id = ID) => state.statusHistory().failedDeletedDeci
 function simulation(t, f) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: START });
   const events = { fetches: [], posts: [], callbacks: [], logs: [], attempts: [], repaired: false };
-  t.mock.method(canonical, 'resolveCanonicalRoute', async ({ executable, stateRoot, environment }) => {
+  t.mock.method(canonical, 'resolveCanonicalRoute', async ({ executable, stateRoot, environment, signal }) => {
     events.attempts.push(Date.now() - START);
+    if (events.answerLookup) await events.answerLookup(signal);
     const telegramRoot = events.repaired ? environment.TELEGRAM_ROOT : environment.TELEGRAM_ROOT + '/offline';
     return { replay: { executable, stateRoot, telegramRoot, environment } };
   });
@@ -213,6 +214,62 @@ test('first eligible retry posts once with no private fields, restart preserves 
   assert.deepEqual(events.posts.map(post => post.content), [noticeText('5551'), successText('5551')]);
   assert.equal(f.state.getMessage(ID).decisionResult.answer, ANSWER);
   assert.equal(noticeRow(f.state), undefined);
+});
+
+async function heldRetryNotice(t, restarted) {
+  const f = setup(t);
+  const { events, start, restart, parent } = simulation(t, f);
+  admit(f);
+  let gateway = start();
+  await pass(gateway);
+  const answerLookup = Promise.withResolvers();
+  const parentLookup = Promise.withResolvers();
+  events.answerLookup = () => answerLookup.promise;
+  holdLookup(events, parentLookup);
+  const failureBefore = failedStatus(f.state);
+  let beforeMinute, reservation, afterSweep, postedAt;
+  try {
+    if (restarted) gateway = await restart(gateway);
+    t.mock.timers.tick(1000);
+    if (restarted) void recover(gateway);
+    await flush();
+    t.mock.timers.tick(58_999);
+    await flush();
+    beforeMinute = noticeRow(f.state);
+    t.mock.timers.tick(1);
+    await flush();
+    reservation = noticeRow(f.state);
+    void recover(gateway);
+    await flush();
+    afterSweep = { notice: noticeRow(f.state), failure: failedStatus(f.state) };
+    events.fetch = undefined;
+    parentLookup.resolve(parent);
+    await flush();
+    postedAt = events.posts[0]?.time;
+    events.repaired = true;
+  } finally {
+    parentLookup.resolve(parent);
+    answerLookup.resolve();
+  }
+  await flush();
+  assert.equal(beforeMinute, undefined);
+  assert.equal(postedAt, 60_000);
+  assert.equal(JSON.parse(reservation.value).state, 'reserved');
+  assert.deepEqual(afterSweep, { notice: reservation, failure: { ...failureBefore, noticeStatus: 'unknown' } });
+  assert.deepEqual(events.attempts, [0, 1000]);
+  assert.deepEqual(events.posts.map(post => post.content), [noticeText('5551'), successText('5551')]);
+  assert.equal(f.state.getMessage(ID)?.decisionResult.answer, ANSWER);
+  assert.equal(failedStatus(f.state), undefined);
+  assert.equal(f.state.db.prepare('SELECT value FROM meta WHERE key=?').get(FAILURE_KEY + ID), undefined);
+  assert.equal(noticeRow(f.state), undefined);
+}
+
+test('a held answer retry gets its minute notice and keeps both rows through the sweep', { timeout: 5000 }, async t => {
+  await heldRetryNotice(t, false);
+});
+
+test('a retry held after restart keeps the saved first failure time', { timeout: 5000 }, async t => {
+  await heldRetryNotice(t, true);
 });
 
 test('repair inside the minute and an unready binding keep main requests, rows and logs', { timeout: 30000 }, async t => {
@@ -1453,7 +1510,9 @@ for (const [label, value] of [
     insert.run(NOTICE_KEY + healthyOrphanId,
       JSON.stringify({ binding: active.click.binding, tries: 1, attemptedAt: START, state: 'posted' }));
     for (const args of [[], ['--all']]) {
-      const display = spawnSync(process.execPath, [path.join(__dirname, '../src/cli.js'), 'status',
+      const display = spawnSync(process.execPath, [
+        '-e', 'setTimeout(() => process.exit(124), 10000).unref(); require(process.argv[1]).main().catch(error => { console.error(error); process.exitCode = 1; });',
+        path.join(__dirname, '../src/cli.js'), 'status',
         '--state-dir', f.dir, '--db', f.dbPath, ...args], { encoding: 'utf8' });
       assert.equal(display.status, 0, display.stderr);
       const rows = JSON.parse(display.stdout).failedDeletedDecisionAnswers;

@@ -2006,11 +2006,17 @@ Each click in a deleted thread has its own retry clock. After a failure, the del
 1 second and doubles to 60 seconds. The failure count survives a Gateway restart. A due try that
 throws still counts if the clock moves backward during the try. A binding read error during the
 retry wait leaves the count unchanged. The log names the click and thread on first failure,
-once an hour while it keeps failing, and on the first change of error in an hour. A slow attempt
-to record an answer can delay others in the shared pass (#738).
+once an hour while it keeps failing, and on the first change of error in an hour. Attempts for
+different questions can run together. The shared pass ends after starting the due attempts.
+Within an answer attempt, journal writes, posts, and log entries keep their previous order.
+Events can interleave across different questions. Clicks on the same question wait in order.
+A waiting click keeps its due time and can run when the earlier attempt ends. The next backoff
+starts when a failed attempt ends. Gateway stop aborts and waits for attempts in flight, including
+steps that finish after receiving the abort.
 
-At the first failed retry at least one minute after the first failure, the Gateway tries to post
-one notice for that click in the deleted thread's parent channel:
+The first notice is due one minute after the first failed answer attempt. The answer notice
+schedule can send it to the deleted thread's parent while an answer attempt is still in flight.
+If the Gateway is offline, the notice stays pending until it can send:
 
 > Discord thread X was deleted. Your answer has not been recorded yet. The Gateway will keep
 > trying. The question stays open until your answer is recorded.
@@ -2021,7 +2027,7 @@ Only one notice attempt per click can run at a time. On stop, the Gateway aborts
 and waits for it to end. A lookup interrupted before posting leaves the try available. If stop
 interrupts a send after the request starts, the Gateway waits for it to settle and saves an unknown
 outcome when delivery could not be confirmed.
-If the parent refuses it, the Gateway tries on later failed retries, up to five attempts total.
+If the parent refuses it, the schedule can try again up to a total of five attempts.
 An unknown post outcome ends those attempts because the notice may already be visible.
 An unreadable reservation also suppresses another post. Recovery logs unreadable reservations
 at most once per pass and continues with other clicks.
