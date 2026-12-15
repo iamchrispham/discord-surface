@@ -598,16 +598,35 @@ If another process holds a write lock that prevents the store from opening, both
 report `state database is not usable: database is locked`. Once the store can be read, both
 modes show the last successfully saved observation.
 
-If a Discord disconnect interrupts startup intake recovery and causes it to fail, `run` prints
-`Discord disconnected during startup intake recovery` on stderr and exits with a nonzero code.
-A supervisor configured to restart on failure starts it again. Without one, start the Gateway
-again manually. The failed recovery sends no owed notices, replies, or reactions. A later start
-resumes that work from the same store and sends each owed item once. A start can return while
-Discord is still disconnected. A saved reply and an acknowledgment reaction can be sent before
-the connection is ready. A failure notice is sent once the connection is ready.
-When Discord closes the connection during login with a specific reason such as
-`Used disallowed intents`, startup reports that reason so you know what to fix.
-A stopped Gateway object refuses a second call to `start()`. Create a fresh object to start again.
+When a reconnectable close interrupts startup intake, the Gateway finishes starting.
+Transport readiness stays down until recovery for the new connection completes. If ready or resume
+arrived during startup, the Gateway begins that recovery at the end of setup. Otherwise, the next
+ready or resume starts it. The reconnect pass resumes from the saved history cursor and message rows.
+
+| Startup step | What happens if Discord will not reconnect |
+| --- | --- |
+| Shard login | The close event itself leaves the login result to discord.js. A login rejection still fails startup. With a reconnectable close, the shard's login waits for ready. |
+| Command registration, handoff recovery and thread discovery | The close event does not fail startup. If the remaining steps succeed, the Gateway stays up without a connection. |
+| Intake recovery | A terminal close that interrupts the pass makes `run` print `Discord disconnected during startup intake recovery` to stderr and exit nonzero. |
+| Final setup | Startup finishes. The running Gateway handles the close. |
+
+When a close interrupts intake, the bindings the Gateway marked stay `recovering` until the next
+recovery. If the store refuses a readiness update at disconnect, the Gateway logs the failure
+and continues. See [issue #761](https://github.com/iamchrispham/discord-surface/issues/761) for
+follow-up on terminal-close handling and refused readiness updates.
+
+HTTP writes follow the running Gateway's behavior. A saved reply, acknowledgment reaction, or
+interaction response can be sent while the event connection is down. Failure and uncertain
+delivery notices wait for transport readiness. For a slash command admitted before the close,
+the Gateway attempts the initial response within the existing 2.5-second callback budget
+and defers dispatch until recovery when necessary. A slash command received while its
+binding is recovering gets a private rejection and creates no queued request.
+
+A call to `start()` while startup is pending joins that attempt. Calling `start()` again on a
+running Gateway logs in again, runs startup recovery and replaces the acknowledgment watcher.
+This also applies when the first start returned while disconnected. The new start closes the old
+watcher without waiting for its active pass. Stopping the Gateway waits for both watchers to finish
+before the store closes. A stopped Gateway object refuses to start again.
 
 `status` prints the current state in full: `config`, `gateway`, `readiness`, `bindings` and
 `held`. Message and receipt history is a window, so the output does not grow with the store.

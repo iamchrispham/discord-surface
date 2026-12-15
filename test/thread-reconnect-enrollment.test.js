@@ -132,7 +132,7 @@ async function assertStoppedAndRestart(f, t, listingCount, enrolled, releaseList
 }
 
 for (const phase of ['listing still in flight', 'thread already enrolled']) {
-  test(`startup intake disconnect with ${phase} leaves discovery to the next start`, options, async t => {
+  test(`startup intake reconnect with ${phase} recovers discovery on the same Gateway`, options, async t => {
     t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
     const resume = Promise.withResolvers();
     t.after(resume.resolve);
@@ -147,9 +147,7 @@ for (const phase of ['listing still in flight', 'thread already enrolled']) {
       return recoverInbound.apply(this, args);
     };
     if (listing) t.after(listing.release);
-    const failure = assert.rejects(f.start(), {
-      message: 'Discord disconnected during startup intake recovery'
-    });
+    const start = f.start();
     if (listing) {
       const signal = await listing.entered;
       t.mock.timers.tick(1000);
@@ -158,12 +156,19 @@ for (const phase of ['listing still in flight', 'thread already enrolled']) {
     assert.equal(await recovery.promise, 'startup');
     const enrolled = listing ? [] : [f.child.id];
     assert.deepEqual(f.counts().enrolled, enrolled);
-    f.disconnect();
+    f.listeners.get('shardReconnecting')(0);
     await f.reconnect();
     await f.reconnect();
     resume.resolve();
-    await failure;
-    await assertStoppedAndRestart(f, t, 1, enrolled, listing?.release);
+    await start;
+    assert.equal(f.gateway.started, true);
+    assert.equal(f.gateway.transportReady, false);
+    assert.deepEqual(f.dispatched, []);
+    listing?.release();
+    await f.gateway.reconnectPromise;
+    await drain(f);
+    assert.equal(f.gateway.transportReady, true);
+    assert.deepEqual(f.counts(), { listings: ['guild', 'guild'], enrolled: [f.child.id], dispatched: ['2021'] });
   });
 }
 
