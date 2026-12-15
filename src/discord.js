@@ -859,7 +859,9 @@ class DiscordGateway {
       }
       this.readyConnection = this.connectionEpoch;
     }
-    if (this.started && !this.starting) return this.beginReconnectRecovery(reason);
+    if (this.started && !gatewayLifecycleHandlers.hasStartupDisconnect(this)) {
+      return this.beginReconnectRecovery(reason);
+    }
     return Promise.resolve({ ready: false, state: this.starting ? 'starting' : 'stopped' });
   }
 

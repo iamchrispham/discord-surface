@@ -366,6 +366,51 @@ test('no-close startup preserves the main request sequence, store and logs', tim
   assert.equal(f.state.db.prepare('SELECT count(*) AS n FROM messages').get().n, 0);
 });
 
+for (const stage of ['login', 'command lookup', 'command write', 'thread listing', 'channel fetch', 'history', 'final setup']) {
+  test(`first ready during ${stage} without a close matches main`, timeLimit, async t => {
+    const f = setup(t);
+    const gateway = f.open();
+    const [owner, method] = {
+      login: [f.client, 'login'],
+      'command lookup': [f.client.application.commands, 'fetch'],
+      'command write': [f.client.application.commands, 'create'],
+      'thread listing': [f.client.rest, 'get'],
+      'channel fetch': [f.client.channels, 'fetch'],
+      history: [gateway, 'fetchHistory'],
+      'final setup': [gateway, 'schedulePendingHandoffRecoveryPoll']
+    }[stage];
+    const original = owner[method];
+    let firstReady;
+    const intercept = t.mock.method(owner, method, function (...args) {
+      intercept.mock.restore();
+      queueMicrotask(() => {
+        firstReady = { started: gateway.started, starting: gateway.starting };
+        ready(f.client);
+      });
+      return original.apply(this, args);
+    });
+
+    await gateway.start(f.secretFile);
+    await gateway.reconnectPromise;
+    const finalSetup = stage === 'final setup';
+    const requests = ['login', 'fetch-command', 'create-command', 'thread-scan', 'fetch-channel', 'intake'];
+    if (finalSetup) requests.push('fetch-channel', 'intake');
+    assert.deepEqual(firstReady, { started: finalSetup, starting: true });
+    assert.deepEqual(f.calls, requests);
+    assert.deepEqual(f.passes, finalSetup ? ['startup', 'reconnect'] : ['startup']);
+    assert.deepEqual(f.writes, [{ kind: 'command', payload: 'cs', connected: false }]);
+    assert.deepEqual(f.logs, []);
+    const binding = f.state.getBinding(channelId);
+    assert.deepEqual([binding.active, binding.generation, binding.readiness], [true, 1, READINESS.READY]);
+    const watermark = f.state.getIntakeWatermark(channelId);
+    assert.deepEqual([watermark.state, watermark.recovered_through_id], [READINESS.READY, '100']);
+    assert.equal(f.state.getBindingReadinessReceipt(channelId).detail,
+      finalSetup ? 'reconnect intake recovery in progress' : 'startup intake recovery in progress');
+    assert.deepEqual(f.state.db.prepare('SELECT * FROM messages').all(), []);
+    assert.equal(gateway.transportReady, true);
+  });
+}
+
 for (const kind of ['reconnectable', 'terminal']) {
   test(`a ${kind} close after startup follows the running Gateway policy on main`, timeLimit, async t => {
     const f = setup(t);

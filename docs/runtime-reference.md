@@ -529,6 +529,9 @@ resumes from the saved coverage and message rows. Affected bindings show `recove
 pass confirms their readiness. Without a ready or resume, the process stays up and waits
 indefinitely. It sends no separate Discord message about the connection.
 
+On startup without a close, a first ready during the final setup runs the usual reconnect
+recovery once the Gateway is marked started.
+
 HTTP writes follow the running Gateway's behavior. A saved reply, acknowledgment reaction, or
 interaction response can be sent while the event connection is down. Failure and uncertain
 delivery notices wait for transport readiness. For a slash command admitted before the close,

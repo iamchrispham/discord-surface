@@ -60,6 +60,9 @@ function createGatewayLifecycleHandlers({
   }
 
   return {
+    hasStartupDisconnect(gateway) {
+      return startingGateways.get(gateway)?.disconnectDetail != null;
+    },
     noteStartupDisconnect(gateway, detail, terminalClose) {
       const startup = startingGateways.get(gateway);
       if (!startup || startup.error) return;
