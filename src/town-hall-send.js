@@ -8,6 +8,7 @@ const { TOWN_HALL_CHILD_KINDS, TOWN_HALL_CHILD_CONTRACT } = require('../dist/tow
 const { townHallRecipientsDigest } = require('../dist/peer/town-hall-plan');
 const { CHILD_POST } = require('../dist/state/town-hall-journal/child-posts');
 const { isTownHallDeadlineExpired } = require('../dist/state/town-hall-journal/delivery-policy');
+const { isTownHallSourceDeleted, TOWN_HALL_SOURCE_DELETED_MESSAGE } = require('../dist/state/town-hall-journal/source-access');
 
 const RATE_LIMIT_BUDGET_MS = 60_000;
 const ACTIVE_ROOM_POST = new Set([DIRECT_POST_PART_STATUSES.CLAIMED, DIRECT_POST_PART_STATUSES.IN_FLIGHT]);
@@ -43,6 +44,7 @@ async function runTownHallSend({ state, broadcast, posts, token, fetchImpl, sign
   }
   let waited = 0;
   function deliveryStop() {
+    if (isTownHallSourceDeleted(state, plan.source)) return TOWN_HALL_SOURCE_DELETED_MESSAGE;
     return state.checkTownHallDelivery(journalKey) ||
       (isTownHallDeadlineExpired(plan.deadlineAt, now()) ? 'expired' : null) ||
       (signal?.aborted ? 'interrupted' : null);
