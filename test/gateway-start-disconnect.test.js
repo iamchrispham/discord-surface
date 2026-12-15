@@ -342,6 +342,54 @@ function queueAfterPoll(t, gateway, depth, action) {
   });
 }
 
+test('a failed login terminal close does not taint the next intake reconnect', timeLimit, async t => {
+  const f = setup(t);
+  let cutIntake = false;
+  const gateway = f.open(async () => {
+    if (!cutIntake) {
+      cutIntake = true;
+      drop(f.client);
+    }
+    return [];
+  });
+  const failure = new Error('independent first login failure');
+  const firstLogin = t.mock.method(f.client, 'login', async () => {
+    refuse(f.client);
+    throw failure;
+  });
+  await assert.rejects(gateway.start(f.secretFile), error => error === failure);
+  firstLogin.mock.restore();
+
+  await gateway.start(f.secretFile);
+  assert.equal(cutIntake, true);
+  assert.equal(gateway.transportReady, false);
+  ready(f.client);
+  await gateway.reconnectPromise;
+  assert.deepEqual(f.passes, ['startup', 'reconnect']);
+  assert.equal(gateway.transportReady, true);
+});
+
+test('a ready during synchronous setup runs one reconnect after interrupted intake', timeLimit, async t => {
+  const f = setup(t);
+  let cutIntake = false;
+  const gateway = f.open(async () => {
+    if (!cutIntake) {
+      cutIntake = true;
+      drop(f.client);
+    }
+    return [];
+  });
+  queueAfterPoll(t, gateway, 0, () => {
+    assert.equal(cutIntake, true);
+    ready(f.client);
+  });
+
+  await gateway.start(f.secretFile);
+  await gateway.reconnectPromise;
+  assert.deepEqual(f.passes, ['startup', 'reconnect']);
+  assert.equal(gateway.transportReady, true);
+});
+
 for (const stage of ['intake', 'late setup']) {
   test(`a refused disconnect mark during ${stage} logs once and leaves recovery to ready`, timeLimit, async t => {
     const f = setup(t);
