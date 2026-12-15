@@ -168,8 +168,7 @@ function createRefusedThreadRecovery(gateway, wait) {
   async function drain(signal) {
     let next = Date.now() + REFUSAL_MINUTE_MS;
     saveDeadline();
-    const records = listThreadRefusals(state, { checkReceipts: false }).filter(record =>
-      !record.pendingReturn || record.returnDeadlineAttempts < REFUSAL_RETURN_DEADLINE_LIMIT);
+    const records = listThreadRefusals(state, { checkReceipts: false });
     if (!records.length) return Infinity;
     const currentIds = new Set(records.map(record => record.threadId));
     for (const id of nudged.keys()) if (!currentIds.has(id)) nudged.delete(id);

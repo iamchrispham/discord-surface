@@ -227,6 +227,20 @@ test('a stop after reconciliation does not count as a deadline', options, async 
   assert.deepEqual(f.dispatched, []);
 });
 
+test('a deadline that fires before stop is counted once', options, async t => {
+  const { f } = await begin(t);
+  post(f, '101');
+  const hold = pauseIntake(t, f, '101');
+  t.mock.timers.tick(MINUTE);
+  await hold.entered;
+  t.mock.timers.tick(DEADLINE);
+  await f.gateway.stop();
+  hold.restore();
+  assert.equal(f.boundary(THREAD).state, 'pending');
+  assert.equal(record(f).returnDeadlineAttempts, 1);
+  assert.deepEqual(f.dispatched, []);
+});
+
 test('manual recovery can end the wait before its scheduled try', options, async t => {
   const { f } = await begin(t);
   post(f, '101');
@@ -337,8 +351,11 @@ test('manual and timer wakes cannot start a second return while it is reading hi
   t.mock.timers.tick(record(f).nextTryAt - Date.now());
   await entered.promise;
   try {
+    const activeWork = [...f.gateway.inFlight];
     f.gateway.refusedThreadRecovery.refresh();
     f.gateway.refusedThreadRecovery.refresh();
+    t.mock.timers.tick(0);
+    assert.deepEqual([...f.gateway.inFlight], activeWork);
     f.state.reconcileIntake(THREAD);
     const recovery = await f.gateway.recoverTransport('explicit test recover', f.gateway.lifecycleEpoch, [THREAD]);
     assert.equal(recovery.ready, false);

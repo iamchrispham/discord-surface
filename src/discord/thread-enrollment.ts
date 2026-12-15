@@ -427,7 +427,6 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
         if (!updated?.active || updated.state !== THREAD_STATES.PENDING) return false;
         ownedEnrollment = updated;
       }
-      if (!current()) return false;
     }
     if (!checkpointOnly && gateway.state.finishRefusedMessages &&
         (refusalAttempt || gateway.state.hasStagedRefusedMessages?.(enrollment.threadId, binding.generation))) {
