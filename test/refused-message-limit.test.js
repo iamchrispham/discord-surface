@@ -297,6 +297,7 @@ test('short refused copies fit the size and SQL work budgets at 5000 rows', asyn
     assert.ok(counts.statements <= 26, `${counts.statements} statements for one intake`);
     assert.ok(counts.rowsRead <= 14, `${counts.rowsRead} rows returned for one intake`);
   }
-  assert.ok(startup.counts.statements <= 158, `${startup.counts.statements} statements for reopen and start`);
-  assert.ok(startup.counts.rowsRead <= 309, `${startup.counts.rowsRead} rows returned for reopen and start`);
+  // The startup budget includes the one-row receipt watermark read.
+  assert.ok(startup.counts.statements <= 159, `${startup.counts.statements} statements for reopen and start`);
+  assert.ok(startup.counts.rowsRead <= 310, `${startup.counts.rowsRead} rows returned for reopen and start`);
 });
