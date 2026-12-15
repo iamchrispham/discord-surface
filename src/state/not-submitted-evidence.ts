@@ -1,6 +1,7 @@
 import { ACK, DISPATCH_CLAIM_RECEIPT, MESSAGE_STATES, REPLY_READY_RECEIPTS } from '../acknowledgment/constants';
 import type { AcknowledgmentMessage, AcknowledgmentState } from '../acknowledgment/contracts';
 import { COURIER_RECEIPT_KINDS } from './courier-route/constants';
+import { DECISION_NATIVE_OUTCOMES } from './decision/types';
 
 type ReceiptReader = Pick<AcknowledgmentState, 'db'>;
 
@@ -35,6 +36,14 @@ export function readLateNativeEvidence(state: ReceiptReader, message: Acknowledg
     WHERE EXISTS (SELECT 1 FROM receipts WHERE discord_id=:messageId AND kind=:ack AND id>resolution.id
       AND CASE WHEN json_valid(detail) THEN json_extract(detail, '$.provider')=:provider
         AND json_extract(detail, '$.nativeId')=:nativeId AND json_extract(detail, '$.generation')=:generation END)
+    UNION ALL
+    SELECT CASE json_extract(receipt.detail, '$.source') WHEN :reply THEN 'reply' ELSE 'acknowledgment' END
+    FROM unretried_resolution resolution JOIN receipts receipt ON receipt.id>resolution.id
+    WHERE receipt.discord_id=:messageId AND receipt.kind='deleted-decision-hand-off'
+      AND CASE WHEN json_valid(receipt.detail) THEN json_extract(receipt.detail, '$.outcome')=:submitted
+        AND json_extract(receipt.detail, '$.source') IN ('native-acknowledgment', :reply) END
+    LIMIT 1
   `).get<{ evidence: 'reply' | 'acknowledgment' }>({ ...windowParameters(message), ':reply': REPLY_READY_RECEIPTS.REPLY,
-    ':ack': ACK.RECEIVED, ':provider': message.provider, ':nativeId': message.nativeId })?.evidence;
+    ':ack': ACK.RECEIVED, ':provider': message.provider, ':nativeId': message.nativeId,
+    ':submitted': DECISION_NATIVE_OUTCOMES.SUBMITTED })?.evidence;
 }

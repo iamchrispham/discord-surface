@@ -1389,10 +1389,12 @@ with one of these values:
   Gateway retries it in message ID order, even when a later uncertain message is holding its own
   successors. Messages delivered during a release have already gone ahead of the retry.
   If the original session acknowledges or replies at the same binding generation before the
-  retry is claimed, the Gateway cancels the retry. An acknowledgment puts the message back in
-  `submitted`, and a reply follows normal delivery. `status --message-id ID` shows
-  `lateNativeEvidence` with `resolution: "not_submitted"` and `evidence: "acknowledgment"` or
-  `"reply"`. Once the retry is claimed, incoming evidence follows the normal dispatch rules.
+  retry is claimed, the Gateway cancels the retry. While the thread is available, an acknowledgment
+  puts the message back in `submitted` and a reply enters `reply_ready` for normal delivery.
+  `status --message-id ID` shows `lateNativeEvidence` with `resolution: "not_submitted"` and
+  `evidence: "acknowledgment"` or `"reply"`, including for a decision answer whose thread was
+  deleted before or after that evidence arrived. Once the retry is claimed, incoming evidence
+  follows the normal dispatch rules.
   A received wake starts reconciliation immediately. If the wake is lost, the acknowledgment
   watcher finds the approval on its next successful receipt read and schedules a session check,
   even when no other message is queued. With an idle watcher, a ready session and an available
@@ -2355,6 +2357,13 @@ provider and native ID are matching JSON text values and its generation is a mat
 | Accept, acknowledgment, or reply after `recover --resolution not_submitted` and before both deletion and a retry claim | Delivered | Submitted |
 | Accept, acknowledgment, or reply after `recover --resolution not_submitted` and deletion | Delivered | Submitted |
 | Accept, acknowledgment, or reply after `recover --resolution hold_released` and deletion | Delivered | Submitted |
+
+After `not_submitted` and before a retry claim, an acknowledgment moves a decision answer to
+`submitted` and a reply moves it to `reply_ready` if the thread still exists. Deletion then moves
+the answer to `reply_failed`. If deletion happens first, the answer enters `reply_failed` at
+deletion and stays there when the session acknowledges or replies. In both orders,
+`status --message-id ID` shows `lateNativeEvidence` and an `answerDelivery` outcome of `delivered`,
+and the click hand-off reads `submitted`.
 
 The `decision-answer-late-accepted` receipt shifts later receipt IDs for the same message by one,
 and a notice nonce derived from one of those IDs changes. Older releases can read stores that
