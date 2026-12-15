@@ -1,12 +1,39 @@
 'use strict';
 
-const { REFUSED_MESSAGE_PREFIX, hasStagedRefusedMessages } = require('../../../dist/state/thread-enrollment/refusals');
+const { THREAD_STATES } = require('../thread-enrollment');
+const { REFUSED_MESSAGE_PREFIX, REFUSED_MESSAGE_LIMITS, hasStagedRefusedMessages, isReturningRefusal } =
+  require('../../../dist/state/thread-enrollment/refusals');
 
 const prefix = (threadId, generation) => `${REFUSED_MESSAGE_PREFIX}${threadId}:${generation}:`;
 
 function stageRefusedMessage(state, enrollment, binding, event) {
   const key = prefix(enrollment.threadId, binding.generation) + event.id;
   state.db.prepare('INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)').run(key, JSON.stringify(event));
+}
+
+function stageLiveRefusedMessage(state, enrollment, binding, event) {
+  const { threadId } = enrollment;
+  const key = prefix(threadId, binding.generation) + event.id;
+  const counts = state.db.prepare(`SELECT COUNT(*) AS total, COUNT(CASE WHEN key=? THEN 1 END) AS duplicate,
+    COUNT(CASE WHEN key >= ? AND key < ? THEN 1 END) AS thread FROM meta WHERE key GLOB ?`)
+    .get(key, `${REFUSED_MESSAGE_PREFIX}${threadId}:`, `${REFUSED_MESSAGE_PREFIX}${threadId};`, `${REFUSED_MESSAGE_PREFIX}*`);
+  if (counts.duplicate) return null;
+  const threadFull = counts.thread >= REFUSED_MESSAGE_LIMITS.thread;
+  const storeFull = counts.total >= REFUSED_MESSAGE_LIMITS.store;
+  if (enrollment.state === THREAD_STATES.UNAVAILABLE && (threadFull || storeFull) && !isReturningRefusal(state, threadId)) {
+    return threadFull ? 'thread' : 'store';
+  }
+  stageRefusedMessage(state, enrollment, binding, event);
+  return null;
+}
+
+function refusedMessageStatus({ db }) {
+  const threads = db.prepare(`WITH keys AS (
+      SELECT substr(key, ?) AS suffix FROM meta WHERE key GLOB ?
+    ) SELECT substr(suffix, 1, instr(suffix, ':') - 1) AS threadId, COUNT(*) AS count
+    FROM keys GROUP BY threadId ORDER BY threadId`)
+    .all(REFUSED_MESSAGE_PREFIX.length + 1, `${REFUSED_MESSAGE_PREFIX}*`);
+  return { threads, total: threads.reduce((total, thread) => total + thread.count, 0), limits: REFUSED_MESSAGE_LIMITS };
 }
 
 function keptMessage(row, threadId, generation) {
@@ -50,4 +77,4 @@ function finishRefusedMessages(state, threadId, binding, agentToken, through, fi
   return finished;
 }
 
-module.exports = { stageRefusedMessage, hasStagedRefusedMessages, finishRefusedMessages };
+module.exports = { stageRefusedMessage, stageLiveRefusedMessage, hasStagedRefusedMessages, finishRefusedMessages, refusedMessageStatus };

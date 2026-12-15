@@ -14,6 +14,7 @@ const READS = [
   'listIntakeWatermarks',
   'listThreadEnrollments',
   'readTownHallHolds',
+  'readKeptRefusedMessages',
   'listTopicPublications',
   'listReceiptsOfKind',
   'listReceiptsOfKind'
@@ -39,8 +40,10 @@ function makeReceiver({ config = {}, bindings = [], messages = [], watermarks = 
   const mark = name => { order.push(name); };
   return {
     order,
-    db: { prepare() { return { all(prefix) {
-      mark(prefix === 'missing-transcript:*' ? 'readMissingTranscripts' : 'readTownHallHolds');
+    db: { prepare() { return { all(...args) {
+      const prefix = args.at(-1);
+      const reads = { 'missing-transcript:*': 'readMissingTranscripts', 'thread-refusal-message:*': 'readKeptRefusedMessages' };
+      mark(reads[prefix] ?? 'readTownHallHolds');
       return [];
     } }; } },
     getConfig() { mark('getConfig'); return config; },
@@ -98,6 +101,7 @@ function expected({
     },
     intakeWatermarks,
     threadEnrollments,
+    keptRefusedMessages: { threads: [], total: 0, limits: { thread: 1000, store: 5000 } },
     legacyTopicPublications,
     legacyTopicPublicationCustody
   };
@@ -217,6 +221,7 @@ test('readiness preserves empty configuration and output key order', () => {
     'limits',
     'intakeWatermarks',
     'threadEnrollments',
+    'keptRefusedMessages',
     'legacyTopicPublications',
     'legacyTopicPublicationCustody'
   ]);

@@ -5,11 +5,11 @@ const { AGENT_ROUTING_VERSION } = require('./agent-routing');
 const { WATCHER_NOTICE_PREFIX, decodeWatcherNotice, sameWatcherNotice } = require('../watcher-notice');
 const { normalizeAttachments } = require('../attachments');
 const { serializeReplyContext } = require('../reply-context');
-const { THREAD_STATES, THREAD_INTAKE_REASONS } = require('./thread-enrollment');
+const { THREAD_STATES, THREAD_INTAKE_REASONS, THREAD_RECEIPT_KINDS } = require('./thread-enrollment');
 const { intakeCutoffDecision } = require('./intake');
 const { heldMessageRejection, recordIntakeRejection } = require('./intake-rejection');
 const { currentThreadRefusal, isReturningRefusal, recoveringThreadRefusal } = require('../../dist/state/thread-enrollment/refusals');
-const { hasStagedRefusedMessages, stageRefusedMessage } = require('./thread-enrollment/refused-messages');
+const { hasStagedRefusedMessages, stageRefusedMessage, stageLiveRefusedMessage } = require('./thread-enrollment/refused-messages');
 const { WATCHER_NOTICE_RECEIPTS, WATCHER_NOTICE_JOURNAL, WATCHER_NOTICE_AUTHORITY, WATCHER_NOTICE_PUBLICATION_SOURCE } = require('./watcher-notice');
 const { TOWN_HALL_CHILD_CONTRACT, decodeTownHallChild, townHallChildAgentRequest } = require('../town-hall-child');
 const { TOWN_HALL_CHILD_INTAKE_REASON } = require('./town-hall-journal');
@@ -50,6 +50,19 @@ function replayRouteEnding(state, saved, route) {
   if (parent.generation !== generation) return TOWN_HALL_HOLD_END.REBOUND;
   if (!route?.enrollment?.active || route.binding.channelId !== parentChannelId) return TOWN_HALL_HOLD_END.DELETED;
   return null;
+}
+
+function firstRefusedMessageLimit(state, enrollment, binding) {
+  return !state.db.prepare(`SELECT 1 FROM receipts WHERE kind='intake-rejected' AND json_valid(detail)
+    AND json_extract(detail, '$.channelId')=? AND json_extract(detail, '$.deliveryChannelId')=?
+    AND json_type(detail, '$.refusedMessageLimit')='text' AND id > COALESCE((
+      SELECT id FROM receipts WHERE json_valid(detail)
+      AND json_extract(detail, '$.parentChannelId')=? AND json_extract(detail, '$.threadId')=?
+      AND (kind=? OR (kind=? AND json_extract(detail, '$.state')=?))
+      ORDER BY id DESC LIMIT 1
+    ), 0) ORDER BY id DESC LIMIT 1`)
+    .get(binding.channelId, enrollment.threadId, binding.channelId, enrollment.threadId,
+      THREAD_RECEIPT_KINDS.ENROLLED, THREAD_RECEIPT_KINDS.BOUNDARY, THREAD_STATES.READY);
 }
 
 function createMessageIntakeHandlers({
@@ -197,11 +210,16 @@ function createMessageIntakeHandlers({
           ownsPendingRefusedMessages(this, enrollment, binding)) {
         reason = THREAD_INTAKE_REASONS.UNAVAILABLE;
       }
+      let refusedMessageLimit;
+      let logRefusedMessageLimit = false;
       if (reason === THREAD_INTAKE_REASONS.UNAVAILABLE && !handoffPaused && /^\d+$/.test(event.id) &&
           !cutoffReason &&
           !this.getMessage(event.id) && (enrollment.state === THREAD_STATES.PENDING ||
             currentThreadRefusal(this, enrollment, binding))) {
-        stageRefusedMessage(this, enrollment, binding, { ...event, attachments });
+        refusedMessageLimit = stageLiveRefusedMessage(this, enrollment, binding, { ...event, attachments });
+        if (refusedMessageLimit) {
+          logRefusedMessageLimit = firstRefusedMessageLimit(this, enrollment, binding);
+        }
       }
       let townHallRefusal = null;
       let holdDisposition;
@@ -258,11 +276,13 @@ function createMessageIntakeHandlers({
           discordId: event.id, channelId: authorityChannelId,
           ...(enrollment ? { deliveryChannelId: event.channelId } : {}),
           reason, ready,
+          ...(refusedMessageLimit ? { refusedMessageLimit } : {}),
           ...(townHallRefusal ? { townHallRefusal } : {}),
           ...(townHallEnded ? { endedTownHallChildId: townHall.id } : {}),
           ...(holdDisposition ? { townHallHold: holdDisposition } : {})
         });
-        return this.reject(reason);
+        const rejection = this.reject(reason);
+        return logRefusedMessageLimit ? { ...rejection, logRefusedMessageLimit: refusedMessageLimit } : rejection;
       }
       const committed = townHall ? storedTownHallMessage : this.getMessage(event.id);
       if (committed) {

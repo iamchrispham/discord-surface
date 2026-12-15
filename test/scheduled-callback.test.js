@@ -199,7 +199,7 @@ test('the pending handoff poll keeps polling after a database read fails', t => 
   t.mock.timers.tick(100);
   assert.equal(reads, 2, 'a failed read must not end the poll');
   assert.equal(lines.length, 1);
-  assert.match(lines[0], /^pending handoff recovery poll callback failed: database is locked$/);
+  assert.match(lines[0], /^pending handoff channel read callback failed: database is locked$/);
   gateway.stopping = true;
   t.mock.timers.tick(100);
   t.mock.timers.tick(100);
