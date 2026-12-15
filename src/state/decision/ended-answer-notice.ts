@@ -71,14 +71,13 @@ export function listEndedAnswers(state: DecisionStateStore) {
   }));
 }
 
-function canAttempt(row: Ending, now: number, retry: boolean): boolean {
-  return (row.notice === NOTICE.PENDING || (retry && row.notice === NOTICE.RETRYING)) &&
-    row.tries < MAX_TRIES && now >= (row.retryAt ?? 0);
+function noticeOwed(row: Ending, retry: boolean): boolean {
+  return (row.notice === NOTICE.PENDING || (retry && row.notice === NOTICE.RETRYING)) && row.tries < MAX_TRIES;
 }
 
-export function listEndedAnswerNoticeTargets(state: DecisionStateStore, now: number, retry: boolean): EndingTarget[] {
-  return endings(state).filter(row => canAttempt(row, now, retry)).map(
-    ({ interactionId, threadId, parentChannelId, guildId }) => ({ interactionId, threadId, parentChannelId, guildId })
+export function listEndedAnswerNoticeTargets(state: DecisionStateStore, retry: boolean): (EndingTarget & { retryAt?: number })[] {
+  return endings(state).filter(row => noticeOwed(row, retry)).map(
+    ({ interactionId, threadId, parentChannelId, guildId, retryAt }) => ({ interactionId, threadId, parentChannelId, guildId, retryAt })
   );
 }
 
@@ -89,7 +88,7 @@ function update(state: DecisionStateStore, row: Ending): void {
 export function reserveEndedAnswerNotice(state: DecisionStateStore, id: string, now: number, retry: boolean): number | null {
   return state.transaction(() => {
     const row = getEnding(state, id);
-    if (!row || !canAttempt(row, now, retry)) return null;
+    if (!row || !noticeOwed(row, retry) || now < (row.retryAt ?? 0)) return null;
     const attempt = Math.max(now, (row.attempt ?? 0) + 1);
     update(state, { ...row, notice: NOTICE.RESERVED, tries: row.tries + 1, attempt });
     return attempt;

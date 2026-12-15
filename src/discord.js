@@ -61,6 +61,7 @@ const { guardListener, scheduleMicrotask, scheduleTimeout } = require('./schedul
 const { HANDOFF_NOT_RUN, createRecoveryHandoff } = require('./discord/recovery-handoff');
 const { createDeletedAnswerRetry } = require('./discord/deleted-answer-retry');
 const { startUnrecordedAnswerNotice, flushEndedAnswerNotices } = require('./discord/unrecorded-answer-notice');
+const { drainAnswerNoticeWaits, rearmAnswerNoticeWaits, clearAnswerNoticeWaits } = require('./discord/answer-notice-waits');
 const { RECOVERY_POLICIES } = require('./discord/recovery-policy');
 const { createNotSubmittedFollowUp } = require('./discord/not-submitted-follow-up');
 const { readNoticeHistory } = require('./discord/notice-history');
@@ -460,6 +461,7 @@ class DiscordGateway {
       deliver: message => this.consumer.processAccepted(message, null, { continueUntilFinal: true, awaitExisting: false, awaitDispatchOutcome: true }),
       stopping: () => this.stopping,
       canSendNotice: () => this.canSendDeliveryNotice(),
+      drainAnswerNoticeWaits: () => drainAnswerNoticeWaits(this),
       logger: line => this.logger(line),
       track: work => {
         this.inFlight.add(work);
@@ -851,10 +853,16 @@ class DiscordGateway {
     this.refusedThreadRecovery.transportChanged();
     this.townHallHoldRecovery.transportChanged();
     if (this.canSendDeliveryNotice()) {
-      if (!wasReady) flushEndedAnswerNotices(this, waitForRecoveryOperation, { retry: true });
+      if (!wasReady) {
+        flushEndedAnswerNotices(this, waitForRecoveryOperation, { retry: true });
+        rearmAnswerNoticeWaits(this);
+      }
       this.notSubmittedFollowUp.schedule.arm(Date.now());
       this.reconnectThreadDiscovery.wake();
-    } else this.notSubmittedFollowUp.schedule.clear();
+    } else {
+      this.notSubmittedFollowUp.schedule.clear();
+      if (this.stopping) clearAnswerNoticeWaits(this);
+    }
     if (!this.canSendDeliveryNotice()) {
       for (const controller of this.noticeHistoryControllers) controller.abort();
     }

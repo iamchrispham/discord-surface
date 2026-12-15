@@ -613,6 +613,46 @@ test('an unknown ending write is not replayed after restart', { timeout: 30000 }
   assert.deepEqual(events.posts.map(post => post.content), [endingText('5551')]);
 });
 
+test('the only ending posts when its shared wait expires without another recovery pass', async t => {
+  const f = setup(t);
+  const { events, start } = simulation(t, f);
+  admit(f);
+  rebind(f.state);
+  extendNoticeWait(f.state, 'channel', START + 1000, START, false);
+  const gateway = start();
+  await pass(gateway);
+  assert.deepEqual(f.state.listDecisionRecoveryClicks().retired, []);
+  assert.equal(endedStatus(f.state)?.noticeTries, 0);
+
+  await advance(t, gateway, 999);
+  assert.deepEqual(events.posts, []);
+  await advance(t, gateway, 1);
+  assert.deepEqual(events.posts.map(({ content, time }) => ({ content, time })), [
+    { content: endingText('5551'), time: 1000 }
+  ]);
+  assert.equal(endedStatus(f.state)?.noticeTries, 1);
+});
+
+test('a first notice waits out an extended shared limit without spending a try', async t => {
+  const f = setup(t);
+  const { events, start } = simulation(t, f);
+  const answer = admit(f);
+  attemptAtMinute(f, answer);
+  const gateway = start();
+  extendNoticeWait(f.state, 'channel', START + 1000, START, false);
+  startUnrecordedAnswerNotice(gateway, answer.click, START, undefined, waitForRecoveryOperation);
+  assert.equal(noticeRow(f.state), undefined);
+
+  extendNoticeWait(f.state, 'other-channel', START + 2000, START, true);
+  await advance(t, gateway, 1000);
+  assert.deepEqual(events.posts, []);
+  assert.equal(noticeRow(f.state), undefined);
+  await advance(t, gateway, 1000);
+  assert.deepEqual(events.posts.map(({ content, time }) => ({ content, time })), [
+    { content: noticeText('5551'), time: 2000 }
+  ]);
+});
+
 for (const global of [false, true]) {
   test(`a shared ${global ? 'global' : 'destination'} wait spends neither answer notice's try`, { timeout: 30000 }, async t => {
     const f = setup(t);
