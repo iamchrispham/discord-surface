@@ -180,7 +180,7 @@ for (const outcome of ['refused', 'rate limit', 'deleted']) {
       assert.equal(f.boundary(THREAD).active, false);
       assert.equal(record(f), null);
     } else {
-      assert.equal(record(f).returnDeadlineAttempts, 1);
+      assert.equal(record(f).returnDeadlineAttempts, outcome === 'refused' ? undefined : 1);
       assert.equal(f.boundary(THREAD).state, outcome === 'refused' ? 'unavailable' : 'pending');
       assert.equal(record(f).attempts, saved.attempts + Number(outcome === 'refused'));
       if (outcome === 'rate limit') assert.equal(record(f).retryNotBefore.at, Date.now() + 30_000);
@@ -188,6 +188,26 @@ for (const outcome of ['refused', 'rate limit', 'deleted']) {
     assert.deepEqual(f.dispatched, []);
   });
 }
+
+test('a new refusal after ten deadlines gets its own return retries', options, async t => {
+  const { f } = await begin(t);
+  post(f, '101');
+  for (let attempt = 0; attempt < 10; attempt++) await expireReturn(t, f);
+  assert.equal(record(f).returnDeadlineAttempts, 10);
+
+  f.fail({ kind: 'channel', id: THREAD, error: denied() });
+  await f.gateway.beginReconnectRecovery('test access refused again');
+  assert.equal(f.boundary(THREAD).state, 'unavailable');
+  assert.equal(record(f).returnDeadlineAttempts, undefined);
+  f.fail(null);
+
+  await expireReturn(t, f);
+  assert.equal(record(f).returnDeadlineAttempts, 1);
+  await advance(t, f, record(f).nextTryAt - Date.now());
+  assert.equal(f.boundary(THREAD).state, 'ready');
+  assert.deepEqual(f.dispatched.map(message => message.id), ['101']);
+  assert.equal(record(f), null);
+});
 
 for (const stage of ['lookup', 'history']) {
   test(`a resumed pending return counts a deadline during ${stage}`, options, async t => {

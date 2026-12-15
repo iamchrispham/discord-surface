@@ -210,7 +210,7 @@ export function writeThreadRefusal(store: Database, threadId: string, binding: T
     nextTryAt: previous?.nextTryAt ?? (now + REFUSAL_MINUTE_MS),
     attempts: previous?.attempts ?? 0, lastTryAt: previous?.lastTryAt ?? null,
     lastTryTick: previous?.lastTryTick ?? null, attemptId: previous?.attemptId ?? null,
-    returnDeadlineAttempts: previous?.returnDeadlineAttempts, retryNotBefore: previous?.retryNotBefore
+    retryNotBefore: previous?.retryNotBefore
   } satisfies ThreadRefusal);
 }
 
