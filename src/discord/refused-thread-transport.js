@@ -1,6 +1,7 @@
 'use strict';
 
 const { ChannelType, Client, Message, PermissionFlagsBits, PermissionsBitField, RateLimitError, REST, Routes } = require('discord.js');
+const { watchPermissionUpdates, cacheThreadPermissions } = require('./refused-thread-permission-cache');
 
 function createRefusedThreadRest(gateway) {
   if (!(gateway.client instanceof Client)) return null;
@@ -49,9 +50,12 @@ function createRefusedThreadTransport(gateway, binding, signal, assertCurrent, r
     return rest.get(route, { ...extra, signal: extra.signal ? AbortSignal.any([signal, extra.signal]) : signal });
   };
   let channelLookup;
+  let refreshPermissions;
   async function fetchChannel(id) {
     assertCurrent();
     if (!rest) return client.channels.fetch(id, { force: true, signal });
+    const cachedGuild = client.guilds.cache.get(binding.guildId);
+    const updates = cachedGuild && watchPermissionUpdates(client, binding, cachedGuild, id, signal);
     const data = await get(Routes.channel(id));
     if (data.id !== id || data.type !== ChannelType.PublicThread || data.guild_id !== binding.guildId || data.parent_id !== binding.channelId) return null;
     assertCurrent();
@@ -65,11 +69,18 @@ function createRefusedThreadTransport(gateway, binding, signal, assertCurrent, r
     assertCurrent();
     const fresh = Object.create(channel);
     fresh.permissionsFor = () => qualificationPermissions(parent, guild, member, botId);
+    refreshPermissions = () => {
+      if (!signal.aborted && gateway.client === client && cachedGuild && !updates.superseded &&
+          client.guilds.cache.get(cachedGuild.id) === cachedGuild) {
+        cacheThreadPermissions(client, cachedGuild, parent, guild, member, botId);
+      }
+    };
     return fresh;
   }
 
   return {
     fetchChannel: id => (channelLookup ??= fetchChannel(id)),
+    refreshPermissions: () => refreshPermissions?.(),
     prepareHistoryMessage(message) {
       if (!rest || !message?.client) return message;
       const client = { rest: { get: async (route, options) => {
