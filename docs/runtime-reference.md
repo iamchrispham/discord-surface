@@ -139,8 +139,34 @@ unavailable and schedules an automatic retry. Messages remain in Discord history
 reads them in order from the existing cursor after access returns. It also saves a qualifying
 live message while the thread is refused and includes it once in that order, even if Discord
 omits it from history. The kept copy uses the text the Gateway first saw. An edit during the
-refusal does not replace that text, and a deletion does not withdraw the copy. The number of
-kept messages has no limit.
+refusal does not replace that text, and a deletion does not withdraw the copy.
+
+The Gateway applies the limits to live arrivals when a thread is unavailable and no automatic
+return holds it. The limits are 1,000 kept messages per thread across binding generations and
+5,000 across the store. The thread limit matches the automatic return's history bound of ten
+pages of 100 messages. The store limit has room
+for five full threads. An arrival past either limit leaves an `intake-rejected` receipt with
+`refusedMessageLimit` set to `thread` or `store`. The Gateway logs the first limit hit during
+each refusal. A later return can still deliver that arrival from Discord history. If Discord
+deletes it first, the receipt is the remaining trace.
+
+Once an automatic return takes up a thread or another return sets it pending, the Gateway
+keeps fetched history and qualifying live arrivals for replay in ID order, including live
+copies that Discord deletes. Failed returns can each leave more kept messages, and a thread
+that stays pending continues to keep arrivals. Either can push the thread and store counts
+past the limits. See [issue 773](https://github.com/iamchrispham/discord-surface/issues/773).
+
+Both `status` and `status --all` report each thread's count, the store total and both limits
+under `readiness.keptRefusedMessages`. A short message of ten characters used about 182
+bytes for the key and value in a fixture, or roughly 182 KB per full thread and 910 KB per full
+store. The largest measured normalized value with escaped content and maximal attachment
+metadata was 125,737 bytes, or about 126 MB per full thread and 629 MB per full store at that
+size, plus keys. SQLite pages, indexes and receipts also take space.
+
+With 5,000 ten-character copies and their intake receipts, the test store used 2,445,312
+bytes including the WAL. One intake at either cap ran 26 SQLite statements and returned
+14 result rows to the application. Reopening and starting ran 158 statements and returned
+309 result rows.
 
 A return clears the copies it processes, including messages that no longer qualify. An
 interrupted return or a history gap keeps the remaining copies for recovery. Discord reporting
