@@ -699,7 +699,9 @@ Both commands omit failure rows with no saved binding or that cannot be read. Re
 those rows without logging that the binding ended.
 Each entry gives the interaction, thread and parent channel IDs, the deletion time, the first
 failure time, the failed try count and the last error. Hidden characters in errors are escaped,
-and long errors are shortened. The click does not block rebind or unbind.
+and long errors are shortened. Once a parent notice is attempted, `noticeStatus` shows
+`posted`, `retrying`, `exhausted` or `unknown`. An unreadable notice reservation shows
+`unreadable` while the failed click remains visible. The click does not block rebind or unbind.
 
 `compact-store`, run as the README describes, opens the store to copy it, opens that copy
 read-write to remove the repeated receipts, opens the store and its compacted copy read-only to
@@ -1964,12 +1966,41 @@ Each click in a deleted thread has its own retry clock. After a failure, the del
 throws still counts if the clock moves backward during the try. A binding read error during the
 retry wait leaves the count unchanged. The log names the click and thread on first failure,
 once an hour while it keeps failing, and on the first change of error in an hour. A slow attempt
-can delay others in the shared pass (#738).
+to record an answer can delay others in the shared pass (#738).
+
+At the first failed retry at least one minute after the first failure, the Gateway tries to post
+one notice for that click in the deleted thread's parent channel:
+
+> Discord thread X was deleted. Your answer has not been recorded yet. The Gateway will keep
+> trying. The question stays open until your answer is recorded.
+
+The notice includes the thread ID and leaves out the answer, the button label and mentions.
+Parent lookup and posting run beside answer recovery, so every click keeps its retry schedule.
+Only one notice attempt per click can run at a time. On stop, the Gateway aborts the parent lookup
+and waits for it to end. A lookup interrupted before posting leaves the try available. If stop
+interrupts a send after the request starts, the Gateway waits for it to settle and saves an unknown
+outcome when delivery could not be confirmed.
+If the parent refuses it, the Gateway tries on later failed retries, up to five attempts total.
+An unknown post outcome ends those attempts because the notice may already be visible.
+An unreadable reservation also suppresses another post. Recovery logs unreadable reservations
+at most once per pass and continues with other clicks.
+Use `status` to find the error and restore access to the original question or answer store.
+Recovery retries the saved click. When the answer is recorded, the existing parent notice
+reports whether the session received it. The earlier reservation is cleared when the later notice
+is sent or its last try settles without a send confirmation, including an unknown final outcome.
+If the later notice spends its last try without a saved outcome, the reservation stays until its
+attempt receipt is 60 seconds old by the machine's clock (30 seconds each for parent lookup
+and sending), or until the next Gateway start. Setting the clock back can delay expiry by up
+to the amount the clock moved. At that age, the sweep treats the try as ended even if it is
+still in flight. The Gateway checks for a recorded answer before reserving or sending another
+unrecorded-answer notice for the same click and skips the notice if the answer is recorded.
+A skipped try returned to the retry budget keeps the reservation. The later notice can still
+retry an unknown outcome while it has tries left.
 
 Recovery stops when it records the answer or when the click's original binding is removed or
 replaced by an unbind, rebind or handoff. Once that binding ends, answer admission refuses the
 saved binding as stale and recovery passes cannot record the answer. The click and its answer
-do not transfer to the new owner. Recovery removes any failure entry. The Gateway logs the
+do not transfer to the new owner. Recovery removes any failure entry and notice reservation. The Gateway logs the
 click ID and deleted thread ID once per run when the binding ends, even when the click had no
 failure entry. If the `unbind` command removes a failure entry for the binding it ended, it
 prints the retirement line to the person who ran it. A running Gateway writes its own line on
@@ -1978,7 +2009,8 @@ its next pass.
 When recovery records the answer and removes the failure row, the log gives the duration and
 failure count. If removal fails, the answer stays recorded and both status commands omit the
 row. Recovery logs the cleanup failure and removes the row on the next pass if the store allows
-the delete.
+the delete. The sweep also removes any notice reservation, readable or unreadable, once the
+click has no failure row and no later notice is owed.
 
 The hand-off writes `recovery hand-off for <key> failed: <message>` on a key's first failure.
 While the key keeps failing, it writes `recovery hand-off for <key> still failing after

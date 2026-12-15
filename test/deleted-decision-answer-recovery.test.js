@@ -296,7 +296,7 @@ test('an unreadable binding does not count as a failed try while the retry is st
     { failedTries: 1, beforeDue: [FIRST], atDue: [FIRST, FIRST + 1000] });
 });
 
-test('20 failures survive restart and the status window, then the answer records once with one notice', { timeout: 30000 }, async t => {
+test('20 failures survive restart and the status window, then the answer records once with its delivery notice', { timeout: 30000 }, async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: FIRST });
   const s = setup(t);
   const id = 'unrecorded-click';
@@ -317,13 +317,14 @@ test('20 failures survive restart and the status window, then the answer records
     const status = await cliStatus(t, s.f, ...args);
     assert.deepEqual(status.failedDeletedDecisionAnswers, [{ interactionId: id, threadId: '5551', parentChannelId: 'channel',
       threadDeletedAt: new Date(FIRST).toISOString(), firstFailedAt: new Date(FIRST).toISOString(), failedTries: 20,
-      lastError: 'Answer store unavailable' }]);
+      lastError: 'Answer store unavailable', noticeStatus: 'posted' }]);
     assert.deepEqual(status.held, []);
   }
   assert.equal(s.f.state.getDecisionClick(id).state, 'terminal');
   assert.deepEqual(s.f.state.listDecisionPendingWork(), []);
   assert.equal(s.f.state.hasUnresolved('channel'), false);
-  assert.deepEqual(s.notices, []);
+  assert.equal(s.notices.length, 1);
+  assert.match(s.notices[0], /Your answer has not been recorded yet/);
   assert.equal(s.lines.filter(line => line.includes('answer not recorded')).length, 1);
   const recorded = [];
   const stopObserving = s.f.state.observeCommits(() => {
@@ -337,7 +338,7 @@ test('20 failures survive restart and the status window, then the answer records
   await Promise.all([...restarted.inFlight]);
   assert.equal(s.f.state.getMessage(id).decisionResult.answer, 'approve');
   assert.equal(s.f.state.getMessage(id).state, 'reply_failed');
-  assert.equal(s.notices.length, 1);
+  assert.deepEqual(s.notices.slice(1), ['Discord thread 5551 was deleted. The session did not receive your recorded answer.']);
   assert.equal(s.row(id), undefined);
   assert.deepEqual(s.list(), []);
   assert.equal((await cliStatus(t, s.f)).failedDeletedDecisionAnswers, undefined);

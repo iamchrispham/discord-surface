@@ -144,6 +144,7 @@ const UNGUARDED_LISTENERS = {
   'src/discord/refused-thread-permission-cache.js': [['Events.Raw:onPacket', 'abort:inline'], 'only records cache invalidation or removes the observer'],
   'src/discord/refused-thread-recovery.js': [['abort:stop'], 'only aborts the scoped history request'],
   'src/discord/reply-context-fetch.js': [['abort:inline', 'abort:relayAbort'], 'only abort or resolve degraded'],
+  'src/discord/unrecorded-answer-notice.js': [['abort:abort'], 'only aborts the notice request'],
   'src/liaison-process.js': [['abort:abortHandler', 'data:onOutput', 'error:inline', 'exit:inline'], 'child process plumbing only settles or copies a bounded stdout prefix'],
   'src/native-transcript.ts': [['abort:abort', 'abort:onAbort', 'abort:relayAbort'], 'close the file handle and reject, or abort the scan'],
   'src/native/claude-identity.ts': [['abort:onAbort', 'close:onRequestClose', 'connect:onConnect', 'data:inline', 'end:inline', 'error:inline', 'error:inline',
@@ -349,6 +350,10 @@ const LOGGED_CATCHES = {
   'src/discord/decision.ts': {
     'Decision click': 'the failed diagnostic write leaves the click on its own retry schedule',
     'Could not clear retired decision answer failures': 'the next recovery retries cleanup and status omits obsolete records'
+  },
+  'src/discord/unrecorded-answer-notice.js': {
+    'Decision click': 'a reservation failure leaves the answer retry scheduled',
+    'Decision click #2': 'a failed settlement leaves its reservation in place to prevent a duplicate'
   },
   'src/discord.js': {
     'message handling failed': HANDS_OFF,

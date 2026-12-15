@@ -60,6 +60,7 @@ const { createGatewayLifecycleHandlers } = require('./discord/lifecycle');
 const { guardListener, scheduleMicrotask, scheduleTimeout } = require('./scheduled-callback');
 const { HANDOFF_NOT_RUN, createRecoveryHandoff } = require('./discord/recovery-handoff');
 const { createDeletedAnswerRetry } = require('./discord/deleted-answer-retry');
+const { startUnrecordedAnswerNotice } = require('./discord/unrecorded-answer-notice');
 const { RECOVERY_POLICIES } = require('./discord/recovery-policy');
 const { createNotSubmittedFollowUp } = require('./discord/not-submitted-follow-up');
 const { readNoticeHistory } = require('./discord/notice-history');
@@ -468,6 +469,7 @@ class DiscordGateway {
     this.decisionConsumer = createDecisionConsumer({
       state,
       deletedAnswerRetry: this.deletedAnswerRetry,
+      notifyUnrecordedAnswer: (click, now, signal) => startUnrecordedAnswerNotice(this, click, now, signal, waitForRecoveryOperation),
       interactionFetch: this.interactionFetch,
       callbackTimeoutMs: this.interactionCallbackTimeoutMs,
       logger: line => this.logger(line),
