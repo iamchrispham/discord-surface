@@ -86,7 +86,7 @@ function createGatewayLifecycleHandlers({
         this.resolveInteractionRecovery(false);
         this.discordToken = null;
       } catch (cleanupError) {
-        error = cleanupError;
+        error = caughtError(cleanupError);
       }
       finishStart();
       result.reject(startup.error ?? error);
