@@ -351,7 +351,7 @@ class DiscordGateway {
         return changed => {
           this.controllers.delete(controller);
           this.inFlight.delete(work);
-          if (changed) this.answerNotices.refresh(true, signal);
+          if (changed && this.canSendDeliveryNotice()) this.answerNotices.refresh(true, signal);
         };
       },
       defer: id => this.deletedAnswerRetry.defer(id),
