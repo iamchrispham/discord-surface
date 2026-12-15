@@ -78,4 +78,4 @@ function createCopyTarget(file) {
 const copyStore = (source, target) => backup(source, target);
 const vacuumStoreInto = (db, target) => db.prepare('VACUUM INTO ?').run(target);
 
-module.exports = { copyStore, createCopyTarget, openStore, refuseNonRegularStoreFiles, vacuumStoreInto };
+module.exports = { BUSY_TIMEOUT_MS, copyStore, createCopyTarget, openStore, refuseNonRegularStoreFiles, vacuumStoreInto };

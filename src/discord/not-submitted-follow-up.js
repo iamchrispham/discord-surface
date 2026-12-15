@@ -9,6 +9,8 @@ const { deletedDecisionThread } = require('../state/decision-failure-notice');
 const { FAILED_NOTICE_TRIES } = require('../state/notice-retries');
 
 const NOTICE_REASON_LIMIT = 300;
+const SQLITE_BUSY = 5;
+const SQLITE_PRIMARY_CODE_MASK = 0xff;
 // Only these providers' not-submitted attempts get the notice and the timer. A provider is added once both texts are true
 // for it: a Claude session that is not listening is demoted and waits for its listener, which neither text says.
 const FOLLOW_UP_PROVIDERS = Object.freeze([PROVIDERS.CODEX]);
@@ -123,7 +125,12 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, readNoticeHi
       if (durable) {
         let target;
         if (failed && state.readFailureNoticeTarget) {
-          try { target = state.readFailureNoticeTarget(message.id); } catch {}
+          try {
+            target = state.readFailureNoticeTarget(message.id);
+          } catch (error) {
+            const sqliteCode = caughtReader(error)('errcode');
+            if (typeof sqliteCode === 'number' && (sqliteCode & SQLITE_PRIMARY_CODE_MASK) === SQLITE_BUSY) throw error;
+          }
         }
         const stored = target ? target.stored : state.getMessage(message.id);
         if (!stored) return;

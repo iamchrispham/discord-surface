@@ -234,6 +234,41 @@ test('a direct retry trigger reads history without another scan', { timeout: 500
   assert.equal(h.outcomes()[0].noticeMessageId, h.history[0].id);
 });
 
+test('an exclusive store lock gets one notice lookup before the retry stands down', { timeout: 5000 }, async t => {
+  const h = setup(t, 'dispatch');
+  h.accepts = false;
+  await h.loseFirstOutcome();
+  const gateway = h.reopen();
+  const stored = gateway.state.getMessage(h.id);
+  const rows = h.savedRows();
+  const writer = new DatabaseSync(h.dbPath);
+  const { timeout } = gateway.state.db.prepare('PRAGMA busy_timeout').get();
+  assert.equal(timeout, 5_000);
+  gateway.state.db.exec('PRAGMA busy_timeout = 40');
+  const errors = [];
+  const getMessage = gateway.state.getMessage.bind(gateway.state);
+  t.mock.method(gateway.state, 'getMessage', (...args) => {
+    try { return getMessage(...args); }
+    catch (error) { errors.push(error.errcode); throw error; }
+  });
+  writer.exec('BEGIN EXCLUSIVE');
+  try {
+    gateway.notSubmittedFollowUp.resendFailureNotice(stored);
+  } finally {
+    writer.close();
+  }
+  assert.deepEqual(errors, [5]);
+  assert.deepEqual(h.savedRows(), rows);
+  assert.equal(h.reads.length, 0);
+  assert.equal(h.posts.length, 1);
+  assert.equal(gateway.state.db.prepare('PRAGMA busy_timeout').get().timeout, 40);
+
+  h.accepts = true;
+  await reconcile(gateway);
+  assert.equal(h.posts.length, 2);
+  assert.equal(h.attempts().length, 2);
+});
+
 test('a late thread outcome settles the notice while the parent history read is in flight', { timeout: 5000 }, async t => {
   const h = setup(t, 'parent');
   await h.loseFirstOutcome();

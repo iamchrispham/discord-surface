@@ -1453,6 +1453,10 @@ start. These results leave no receipt or retry wait. Any later due retry with an
 checks history again. A stop or disconnect during the check cancels it and leaves the attempt as
 it was before the retry came due.
 
+The initial notice lookup waits on a busy SQLite store at most once, up to `BUSY_TIMEOUT_MS`
+(5,000 ms). If the store is still locked, the existing notice retry path waits for another chance
+to read it. The history check's later store read and save use a zero busy timeout.
+
 The check delays the start of the try and can also delay other notices to the same destination
 by up to its time limit. The try has its own destination lookup, deadline and rate-limit handling.
 Discord may rate-limit the POST after a rate-limited check. If the check cannot find or save a
