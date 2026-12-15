@@ -572,8 +572,10 @@ class DiscordGateway {
     this.boundResume = guardListener('Discord resume', () => {
       return this.onTransportReconnect('resume');
     }, log);
-    this.boundDisconnect = guardListener('Discord shard disconnect',
-      (_error, code) => this.pauseConnection(`Discord shard disconnected${code === undefined ? '' : ` (${code})`}`), log);
+    this.boundDisconnect = guardListener('Discord shard disconnect', (_error, code) => {
+      if (this.starting && !this.started) this.terminalIntakeDisconnect = true;
+      this.pauseConnection(`Discord shard disconnected${code === undefined ? '' : ` (${code})`}`);
+    }, log);
     this.boundReconnecting = guardListener('Discord shard reconnecting',
       shardId => this.pauseConnection(`Discord shard reconnecting${shardId === undefined ? '' : ` (${shardId})`}`), log);
     this.boundShardReady = guardListener('Discord shard ready', shardId => {

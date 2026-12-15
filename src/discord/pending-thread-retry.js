@@ -4,9 +4,10 @@ const { READINESS } = require('../state');
 const { HANDOFF_NOT_RUN } = require('./recovery-handoff');
 const { isPreAdoptionRetryableThread } = require('./recovery-fetch');
 const { THREAD_STATES } = require('../state/thread-enrollment');
+const { hasRefusedReturnDeadline } = require('../../dist/state/thread-enrollment/refusals');
 
-const isRetryablePendingThread = enrollment => Boolean(enrollment?.active && enrollment.state === THREAD_STATES.PENDING &&
-  !isPreAdoptionRetryableThread(enrollment));
+const isRetryablePendingThread = (state, enrollment) => Boolean(enrollment?.active && enrollment.state === THREAD_STATES.PENDING &&
+  !isPreAdoptionRetryableThread(enrollment) && !hasRefusedReturnDeadline(state, enrollment));
 
 function pendingThreadDetail(state, enrollment) {
   const { threadId, parentChannelId } = enrollment;
@@ -20,7 +21,7 @@ function pendingThreadDetail(state, enrollment) {
 
 // A pre-adoption retry has its own hand-off, and a gap or unavailable thread waits for the operator.
 function retryPendingThread(gateway, threadId) {
-  if (!isRetryablePendingThread(gateway.state.getThreadEnrollment(threadId))) return;
+  if (!isRetryablePendingThread(gateway.state, gateway.state.getThreadEnrollment(threadId))) return;
   const deliver = enrollment => gateway.reconcilePending(undefined, {
     allowPaused: true, readyOnly: true, channelIds: [enrollment.parentChannelId, threadId]
   });
@@ -33,7 +34,7 @@ function retryPendingThread(gateway, threadId) {
       await deliver(enrollment);
       return enrollment;
     }
-    if (!isRetryablePendingThread(enrollment)) return HANDOFF_NOT_RUN;
+    if (!isRetryablePendingThread(gateway.state, enrollment)) return HANDOFF_NOT_RUN;
     // A parent waiting for a pass is read with the thread. A held parent is left out, so a retry never writes it again.
     const parentWaiting = gateway.state.getBinding(enrollment.parentChannelId)?.readiness === READINESS.PENDING;
     const scope = parentWaiting ? [enrollment.parentChannelId, threadId] : [threadId];
@@ -41,7 +42,7 @@ function retryPendingThread(gateway, threadId) {
     if (recovery.state === 'stopped') return HANDOFF_NOT_RUN;
     await deliver(enrollment);
     const current = gateway.state.getThreadEnrollment(threadId);
-    if (isRetryablePendingThread(current)) throw new Error(pendingThreadDetail(gateway.state, current));
+    if (isRetryablePendingThread(gateway.state, current)) throw new Error(pendingThreadDetail(gateway.state, current));
     if (recovery.error) throw recovery.error;
     return current?.state === THREAD_STATES.READY ? current : HANDOFF_NOT_RUN;
   };

@@ -3,15 +3,28 @@
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
+const { createRequire } = require('node:module');
+const path = require('node:path');
+const { DatabaseSync } = require('node:sqlite');
 const test = require('node:test');
+const { setTimeout: delay } = require('node:timers/promises');
 const { ChannelType } = require('discord.js');
 const { DiscordGateway } = require('../src/discord');
 const { DISPATCH_FAILED_NOTICE_RECEIPTS, MESSAGE_STATES, READINESS } = require('../src/state');
-const { CODEX_ID, fixture, historyPermissions, waitForCondition } = require('./surface-fixtures');
+const { interaction, callbackOutcome } = require('./cs-interaction-fixture');
+const { CODEX_ID, fixture, historyPermissions } = require('./surface-fixtures');
 
 const channelId = '1000';
-const noWrites = { reactions: 0, replies: 0, notices: 0, commands: 0, edits: 0, dispatches: 0 };
 const timeLimit = { timeout: 8000 };
+const readyLog = '2026-12-15T08:00:00.000Z Discord Gateway ready';
+const disconnectedLog = '2026-12-15T08:00:00.000Z Discord Gateway disconnected';
+const drop = client => client.emit('shardReconnecting', 7);
+const ready = client => client.emit('shardReady', 7);
+const resume = client => client.emit('shardResume', 7);
+const refuse = client => client.emit('shardDisconnect', { code: 4014, reason: '' }, 7);
+const slash = id => interaction(id, false, { channelId, guildId: 'guild-1', user: { id: 'operator-1' } });
+
+test.beforeEach(t => t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-15T08:00:00Z') }));
 
 function setup(t) {
   const { dir, state } = fixture();
@@ -20,39 +33,59 @@ function setup(t) {
   state.bind({ channelId, guildId: 'guild-1', provider: 'codex', nativeId: CODEX_ID, workspace: dir }, { intakeCutoff: '100' });
   state.setIntakeBaseline(channelId, '100', 'fixture');
   state.markIntakeBoundary(channelId, READINESS.READY);
-  const traffic = { ...noWrites };
+  const calls = [];
+  const writes = [];
+  const dispatches = [];
+  const logs = [];
+  const passes = [];
   const gateways = [];
   let logins = 0;
-  let registeredCommand;
+  let gateway;
+  const write = (kind, payload) => writes.push({ kind, payload, connected: gateway.transportReady });
   const client = new EventEmitter();
   const channel = { id: channelId, guildId: 'guild-1', type: ChannelType.GuildText, topic: '',
     permissionsFor: () => historyPermissions(),
-    async send() { traffic.replies += 1; return { id: '901' }; }
+    async send(payload) { write('reply', payload.content); return { id: '901' }; }
   };
   client.user = { id: 'bot-1' };
-  client.channels = { fetch: async () => channel };
-  client.login = async () => { logins += 1; };
+  client.channels = { fetch: async () => { calls.push('fetch-channel'); return channel; } };
+  client.login = async () => { calls.push('login'); logins += 1; };
   client.destroy = async () => {};
-  client.rest = {};
-  t.mock.method(globalThis, 'fetch', async (_url, options) => {
-    if (options.method === 'PUT') traffic.reactions += 1;
-    else if (options.method === 'POST' && JSON.parse(options.body).content.startsWith('This message was not delivered')) {
-      traffic.notices += 1;
-    } else {
-      assert.fail(`unexpected Discord request method ${options.method}`);
+  client.rest = { get: async () => { calls.push('thread-scan'); return { threads: [] }; } };
+  client.application = { id: 'application', commands: {
+    async fetch() { calls.push('fetch-command'); return []; },
+    async create(command) {
+      calls.push('create-command');
+      write('command', command.name);
+      return { ...command, id: '903' };
     }
+  } };
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (options.method === 'PUT') write('reaction', new URL(url).pathname);
+    else if (new URL(url).pathname.includes('/interactions/')) {
+      write('callback', { id: new URL(url).pathname.split('/').at(-3), ...JSON.parse(options.body) });
+      return { ok: true, status: 200, json: async () => ({ interaction: { response_message_id: '900' } }) };
+    } else if (options.method === 'POST' && JSON.parse(options.body).content.startsWith('This message was not delivered')) {
+      write('notice', JSON.parse(options.body).content);
+    } else assert.fail(`unexpected Discord request: ${options.method} ${url}`);
     return { ok: true, status: 200, json: async () => ({ id: '900' }) };
   });
 
   function open(fetchHistory = async () => []) {
-    const gateway = new DiscordGateway({
-      state, client, fetchHistory,
+    gateway = new DiscordGateway({
+      state, client, logger: line => logs.push(line),
+      async fetchHistory(...args) { calls.push('intake'); return fetchHistory(...args); },
       recoveryOptions: { ordinaryNativePreflight: async () => true },
       providers: { codex: {
-        async dispatch() { traffic.dispatches += 1; return { status: 'submitted' }; },
+        async dispatch(message) { dispatches.push(message.id); return { status: 'submitted' }; },
         async observe() { return { text: 'fixture answer' }; }
       } }
     });
+    const recover = gateway.recoverTransport.bind(gateway);
+    gateway.recoverTransport = (reason, ...args) => {
+      passes.push(reason);
+      return recover(reason, ...args);
+    };
     gateways.push(gateway);
     return gateway;
   }
@@ -66,18 +99,7 @@ function setup(t) {
     state.markDispatchFailed('101', new Error('fixture delivery refusal'));
     state.markSubmitted('102');
     state.recordNativeReply({ provider: 'codex', messageId: '102', nativeId: CODEX_ID, generation: 1, text: 'owed reply' });
-    client.application = { commands: {
-      async fetch() {
-        if (logins === 1) throw new Error('fixture command lookup unavailable');
-        return registeredCommand ? [registeredCommand] : [];
-      },
-      async create(command) {
-        traffic.commands += 1;
-        registeredCommand = { ...command, id: '903' };
-        return registeredCommand;
-      },
-      async edit() { traffic.edits += 1; }
-    } };
+    state.checkpointIntake(channelId, '102', state.getBinding(channelId));
   }
 
   t.after(async () => {
@@ -88,7 +110,7 @@ function setup(t) {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
-  return { client, open, state, secretFile, traffic, seedOwedWork, logins: () => logins };
+  return { client, open, state, secretFile, calls, writes, dispatches, logs, passes, seedOwedWork, logins: () => logins };
 }
 
 function assertStopped(gateway, client) {
@@ -102,51 +124,801 @@ function assertStopped(gateway, client) {
   assert.deepEqual(client.eventNames(), []);
 }
 
-for (const order of ['disconnect then ready', 'disconnect without ready', 'ready then disconnect then ready']) {
-  test(`startup intake ${order} reports the disconnect and preserves owed work`, timeLimit, async t => {
-    const { client, open, state, secretFile, traffic, seedOwedWork } = setup(t);
-    seedOwedWork();
-    const before = state.getIntakeWatermark(channelId);
-    const messages = [state.getMessage('101'), state.getMessage('102')];
-    const entered = Promise.withResolvers();
-    const release = Promise.withResolvers();
-    const gateway = open(async () => {
-      entered.resolve();
-      await release.promise;
-      return [];
-    });
-    const outcome = gateway.start(secretFile).then(() => null, error => error);
-    await entered.promise;
-    if (order === 'ready then disconnect then ready') client.emit('shardReady', 0);
-    client.emit('shardDisconnect', {}, 0);
-    if (order !== 'disconnect without ready') client.emit('shardReady', 0);
-    release.resolve();
-    const error = await outcome;
-    await gateway.stop();
-    assertStopped(gateway, client);
-    assert.deepEqual(traffic, noWrites);
-    assert.deepEqual([state.getMessage('101'), state.getMessage('102')], messages);
-    const after = state.getIntakeWatermark(channelId);
-    assert.deepEqual(after, before);
-    assert.equal(state.getBinding(channelId).readiness, READINESS.RECOVERING);
-    assert.equal(state.getBindingReadinessReceipt(channelId).detail, 'Discord shard disconnected (0)');
-    t.diagnostic(JSON.stringify({ failure: error?.message, recoveryKind: error?.recoveryKind, failedWrites: traffic }));
+const flush = () => new Promise(resolve => setImmediate(resolve));
 
-    const fresh = open();
-    await fresh.start(secretFile);
-    await fresh.reconcilePending(undefined, { allowPaused: true, readyOnly: true });
-    await fresh.acknowledgments.drain();
-    await waitForCondition(() => state.getMessage('102').state === MESSAGE_STATES.REPLIED &&
-      state.listReceiptsOfKind(DISPATCH_FAILED_NOTICE_RECEIPTS.OUTCOME).length === 1);
-    await fresh.reconcilePending(undefined, { allowPaused: true, readyOnly: true });
-    await fresh.acknowledgments.drain();
-    assert.deepEqual(traffic, { ...noWrites, reactions: 1, replies: 1, notices: 1, commands: 1 });
+test('a reconnectable close inside shard login leaves startup pending until ready', timeLimit, async t => {
+  const f = setup(t);
+  const gateway = f.open();
+  const { WebSocketShard } = createRequire(require.resolve('discord.js'))('@discordjs/ws');
+  const shard = new WebSocketShard({}, 7);
+  const entered = Promise.withResolvers();
+  shard.internalConnect = async () => {
+    drop(f.client);
+    entered.resolve();
+  };
+  f.client.login = () => shard.connect();
 
-    assert.deepEqual({ kind: error?.recoveryKind, message: error?.message }, {
-      kind: 'startup-disconnect', message: 'Discord disconnected during startup intake recovery'
+  let settled = false;
+  const starting = gateway.start(f.secretFile).finally(() => { settled = true; });
+  try {
+    await Promise.race([entered.promise, starting]);
+    await flush();
+    assert.equal(settled, false);
+    assert.equal(gateway.started, false);
+    assert.equal(gateway.transportReady, false);
+    assert.deepEqual(f.calls, []);
+    assert.deepEqual(f.passes, []);
+  } finally {
+    ready(f.client);
+    shard.emit('ready', {});
+    await starting;
+  }
+  await gateway.reconnectPromise;
+  assert.equal(gateway.transportReady, true);
+  assert.equal(f.state.getBinding(channelId).readiness, READINESS.READY);
+});
+
+function history(ids) {
+  return async (_channel, { after }) => ids
+    .filter(id => !after || BigInt(id) > BigInt(after))
+    .map(id => ({ id, guildId: 'guild-1', channelId, content: `message ${id}`,
+      author: { id: 'operator-1', bot: false } }));
+}
+
+function injectAt(stage, { client, state, open }, emit) {
+  if (stage === 'login') client.login = async () => { emit(); };
+  if (stage === 'command registration') client.application.commands.fetch = async () => { emit(); return []; };
+  if (stage === 'handoff recovery') {
+    const recover = state.recoverInterruptedOrdinaryHandoffIntake.bind(state);
+    state.recoverInterruptedOrdinaryHandoffIntake = (...args) => {
+      state.recoverInterruptedOrdinaryHandoffIntake = recover;
+      emit();
+      return recover(...args);
+    };
+  }
+  if (stage === 'thread scan') client.rest.get = async () => { emit(); return { threads: [] }; };
+  const gateway = open(stage === 'intake' ? async () => { emit(); return []; } : undefined);
+  if (stage === 'setup') {
+    const poll = gateway.schedulePendingHandoffRecoveryPoll.bind(gateway);
+    gateway.schedulePendingHandoffRecoveryPoll = () => { emit(); return poll(); };
+  }
+  return gateway;
+}
+
+for (const stage of ['login', 'command registration', 'handoff recovery', 'thread scan', 'intake', 'setup']) {
+  test(`terminal close during ${stage} follows the existing startup outcome`, timeLimit, async t => {
+    const f = setup(t);
+    const gateway = injectAt(stage, f, () => refuse(f.client));
+    if (stage === 'intake') {
+      await assert.rejects(gateway.start(f.secretFile), {
+        recoveryKind: 'startup-disconnect',
+        message: 'Discord disconnected during startup intake recovery'
+      });
+    } else {
+      await gateway.start(f.secretFile);
+    }
+    assert.equal(gateway.started, stage !== 'intake');
+    assert.equal(gateway.transportReady, false);
+  });
+
+  test(`recoverable close during ${stage} pauses startup until a ready`, timeLimit, async t => {
+    const f = setup(t);
+    let disconnected = false;
+    const gateway = injectAt(stage, f, () => {
+      if (disconnected) return;
+      disconnected = true;
+      drop(f.client);
     });
+    await gateway.start(f.secretFile);
+    assert.equal(disconnected, true);
+    assert.equal(gateway.started, true);
+    assert.equal(gateway.transportReady, false);
+    const cutRecovery = stage === 'intake' || stage === 'setup';
+    assert.equal(f.state.getBinding(channelId).readiness, cutRecovery ? READINESS.RECOVERING : READINESS.READY);
+    assert.deepEqual(f.logs, stage === 'login' ? [disconnectedLog] : [readyLog, disconnectedLog]);
+    ready(f.client);
+    await gateway.reconnectPromise;
+    assert.equal(gateway.transportReady, true);
+    assert.equal(f.state.getBinding(channelId).readiness, READINESS.READY);
+    assert.equal(f.passes.at(-1), 'reconnect');
   });
 }
+
+test('terminal close after a reconnectable intake interruption still rejects startup', timeLimit, async t => {
+  const f = setup(t);
+  const gateway = injectAt('intake', f, () => {
+    drop(f.client);
+    refuse(f.client);
+    ready(f.client);
+  });
+  await assert.rejects(gateway.start(f.secretFile), {
+    recoveryKind: 'startup-disconnect',
+    message: 'Discord disconnected during startup intake recovery'
+  });
+  assert.deepEqual(f.passes, ['startup']);
+  assert.equal(gateway.started, false);
+  assert.equal(gateway.transportReady, false);
+});
+
+for (const order of ['ready during intake', 'ready after start', 'ready then close in the same tick']) {
+  test(`partially recovered intake survives ${order} and dispatches each message once`, timeLimit, async t => {
+    const { client, open, state, secretFile, dispatches, passes, writes } = setup(t);
+    const ids = ['201', '202', '203'];
+    const accept = state.acceptDiscordMessage.bind(state);
+    let accepted = 0;
+    state.acceptDiscordMessage = (...args) => {
+      const result = accept(...args);
+      if (result.accepted && ++accepted === 2) {
+        if (order === 'ready then close in the same tick') ready(client);
+        drop(client);
+        if (order === 'ready during intake') ready(client);
+      }
+      return result;
+    };
+    const gateway = open(history(ids));
+    const initialReadiness = [];
+    const setTransportReady = gateway.setTransportReady.bind(gateway);
+    t.mock.method(gateway, 'setTransportReady', value => {
+      if (gateway.started) initialReadiness.push(value);
+      return setTransportReady(value);
+    });
+    await gateway.start(secretFile);
+    assert.equal(initialReadiness[0], false);
+    if (order === 'ready during intake') assert.ok(gateway.reconnectPromise);
+    if (order !== 'ready during intake') {
+      assert.equal(gateway.transportReady, false);
+      assert.deepEqual(ids.map(id => state.getMessage(id)?.state),
+        [MESSAGE_STATES.ACCEPTED, MESSAGE_STATES.ACCEPTED, undefined]);
+      drop(client);
+      assert.equal(gateway.reconnectPromise, null);
+      assert.equal((await gateway.handleInteraction(slash('5007'))).reason, 'binding-not-ready');
+      assert.equal(state.getMessage('5007'), null);
+      ready(client);
+    }
+    await gateway.reconnectPromise;
+    await gateway.acknowledgments.drain();
+    await flush();
+    assert.equal(gateway.transportReady, true);
+    assert.equal(state.getBinding(channelId).readiness, READINESS.READY);
+    assert.deepEqual(passes, ['startup', 'reconnect']);
+    assert.deepEqual(dispatches, ids);
+    assert.deepEqual(state.db.prepare("SELECT discord_id AS id FROM messages ORDER BY discord_id").all().map(row => row.id), ids);
+    assert.deepEqual(ids.map(id => state.getMessage(id).state), ids.map(() => MESSAGE_STATES.REPLIED));
+    assert.equal(writes.filter(write => write.kind === 'reply').length, 3);
+  });
+}
+
+test('interrupted repeat recovers an early ready while an older reconnect is settling', timeLimit, async t => {
+  const f = setup(t);
+  let cutIntake = false;
+  const gateway = f.open(async () => {
+    if (cutIntake) {
+      cutIntake = false;
+      drop(f.client);
+      ready(f.client);
+    }
+    return [];
+  });
+  await gateway.start(f.secretFile);
+  const firstWatcher = gateway.acknowledgments;
+  const entered = Promise.withResolvers();
+  const settleOldReconnect = Promise.withResolvers();
+  const reconcile = gateway.reconcilePending.bind(gateway);
+  const intercept = t.mock.method(gateway, 'reconcilePending', () => {
+    intercept.mock.restore();
+    entered.resolve();
+    return settleOldReconnect.promise;
+  });
+  drop(f.client);
+  ready(f.client);
+  const oldReconnect = gateway.reconnectPromise;
+  try {
+    await entered.promise;
+    cutIntake = true;
+    await gateway.start(f.secretFile);
+    const currentReconnect = gateway.reconnectPromise;
+    assert.ok(currentReconnect);
+    assert.notEqual(currentReconnect, oldReconnect);
+    await currentReconnect;
+    assert.equal(gateway.transportReady, true);
+    assert.equal(f.state.getBinding(channelId).readiness, READINESS.READY);
+  } finally {
+    settleOldReconnect.resolve();
+    await oldReconnect;
+    await firstWatcher.stop();
+  }
+});
+
+function queueAfterPoll(t, gateway, depth, action) {
+  const poll = gateway.schedulePendingHandoffRecoveryPoll.bind(gateway);
+  const intercept = t.mock.method(gateway, 'schedulePendingHandoffRecoveryPoll', () => {
+    intercept.mock.restore();
+    function deliver(remaining) {
+      if (remaining === 0) action();
+      else queueMicrotask(() => deliver(remaining - 1));
+    }
+    deliver(depth);
+    return poll();
+  });
+}
+
+test('a failed login terminal close does not taint the next intake reconnect', timeLimit, async t => {
+  const f = setup(t);
+  let cutIntake = false;
+  const gateway = f.open(async () => {
+    if (!cutIntake) {
+      cutIntake = true;
+      drop(f.client);
+    }
+    return [];
+  });
+  const failure = new Error('independent first login failure');
+  const firstLogin = t.mock.method(f.client, 'login', async () => {
+    refuse(f.client);
+    throw failure;
+  });
+  await assert.rejects(gateway.start(f.secretFile), error => error === failure);
+  firstLogin.mock.restore();
+
+  await gateway.start(f.secretFile);
+  assert.equal(cutIntake, true);
+  assert.equal(gateway.transportReady, false);
+  ready(f.client);
+  await gateway.reconnectPromise;
+  assert.deepEqual(f.passes, ['startup', 'reconnect']);
+  assert.equal(gateway.transportReady, true);
+});
+
+test('a ready during synchronous setup runs one reconnect after interrupted intake', timeLimit, async t => {
+  const f = setup(t);
+  let cutIntake = false;
+  const gateway = f.open(async () => {
+    if (!cutIntake) {
+      cutIntake = true;
+      drop(f.client);
+    }
+    return [];
+  });
+  queueAfterPoll(t, gateway, 0, () => {
+    assert.equal(cutIntake, true);
+    ready(f.client);
+  });
+
+  await gateway.start(f.secretFile);
+  await gateway.reconnectPromise;
+  assert.deepEqual(f.passes, ['startup', 'reconnect']);
+  assert.equal(gateway.transportReady, true);
+});
+
+for (const stage of ['intake', 'late setup']) {
+  test(`a refused disconnect mark during ${stage} logs once and leaves recovery to ready`, timeLimit, async t => {
+    const f = setup(t);
+    f.state.db.exec('PRAGMA busy_timeout = 0');
+    const writer = new DatabaseSync(f.state.dbPath);
+    t.after(() => writer.close());
+    let closed = false;
+    const disconnect = () => {
+      if (closed) return;
+      closed = true;
+      writer.exec('BEGIN IMMEDIATE');
+      try { drop(f.client); } finally { writer.exec('ROLLBACK'); }
+    };
+    const gateway = stage === 'intake' ? injectAt('intake', f, disconnect) : f.open();
+    if (stage === 'late setup') queueAfterPoll(t, gateway, 2, disconnect);
+    await gateway.start(f.secretFile);
+    assert.equal(gateway.transportReady, false);
+    assert.deepEqual(f.logs, [readyLog, disconnectedLog, 'Discord disconnect readiness update failed: database is locked']);
+    assert.equal(f.state.getBinding(channelId).readiness, stage === 'intake' ? READINESS.RECOVERING : READINESS.READY);
+    ready(f.client);
+    await gateway.reconnectPromise;
+    assert.deepEqual(f.passes, ['startup', 'reconnect']);
+    assert.equal(gateway.transportReady, true);
+    assert.equal(f.state.getBinding(channelId).readiness, READINESS.READY);
+  });
+}
+
+test('a second close aborts reconnect intake, and the next ready recovers', timeLimit, async t => {
+  const f = setup(t);
+  const entered = Promise.withResolvers();
+  const pendingHistory = Promise.withResolvers();
+  let pass = 0;
+  const gateway = f.open(async () => {
+    if (++pass === 1) drop(f.client);
+    if (pass === 2) { entered.resolve(); return pendingHistory.promise; }
+    return [];
+  });
+  await gateway.start(f.secretFile);
+  ready(f.client);
+  const interrupted = gateway.reconnectPromise;
+  await entered.promise;
+  drop(f.client);
+  assert.equal((await gateway.handleInteraction(slash('5002'))).reason, 'binding-not-ready');
+  ready(f.client);
+  const replacement = gateway.reconnectPromise;
+  pendingHistory.resolve([]);
+  assert.equal((await interrupted).state, 'stopped');
+  await replacement;
+  assert.equal(gateway.transportReady, true);
+  assert.equal(f.state.getBinding(channelId).readiness, READINESS.READY);
+  assert.deepEqual(f.passes, ['startup', 'reconnect', 'reconnect']);
+});
+
+test('a reconnect with missing access leaves the binding held and refuses slash commands', timeLimit, async t => {
+  const f = setup(t);
+  f.client.login = async () => drop(f.client);
+  const gateway = f.open(async () => {
+    throw Object.assign(new Error('missing access'), { status: 403 });
+  });
+  await gateway.start(f.secretFile);
+  ready(f.client);
+  assert.equal((await gateway.reconnectPromise).ready, false);
+  assert.equal(gateway.started, true);
+  assert.equal(f.state.getBinding(channelId).readiness, READINESS.UNAVAILABLE);
+  assert.equal((await gateway.handleInteraction(slash('5003'))).reason, 'binding-not-ready');
+  assert.deepEqual(f.dispatches, []);
+});
+
+test('concurrent starts join, and a disconnected Gateway can stop without a ready', timeLimit, async t => {
+  const f = setup(t);
+  let cut = false;
+  const gateway = f.open(async () => {
+    if (!cut) drop(f.client);
+    cut = true;
+    return [];
+  });
+  const starting = gateway.start(f.secretFile);
+  const joining = gateway.start(f.secretFile);
+  assert.notEqual(joining, starting);
+  await Promise.all([starting, joining]);
+  assert.equal(f.state.getBinding(channelId).readiness, READINESS.RECOVERING);
+  assert.equal(f.logins(), 1);
+  assert.equal(gateway.started, true);
+  assert.equal(gateway.transportReady, false);
+  assert.equal((await gateway.handleInteraction(slash('5004'))).reason, 'binding-not-ready');
+  await gateway.stop();
+  const requests = f.writes.length;
+  f.client.emit('interactionCreate', slash('5006'));
+  ready(f.client);
+  assert.equal(f.writes.length, requests);
+  assert.equal(f.state.getMessage('5006'), null);
+  assertStopped(gateway, f.client);
+  assert.deepEqual(f.passes, ['startup']);
+});
+
+for (const close of ['a running reconnectable close', 'a running terminal close', 'a close during final setup']) {
+  test(`explicit start after ${close} repeats startup and replaces the watcher`, timeLimit, async t => {
+    const f = setup(t);
+    const duringSetup = close === 'a close during final setup';
+    const watcherHandles = new Set();
+    const watch = fs.watch;
+    const dir = path.dirname(f.state.dbPath);
+    t.mock.method(fs, 'watch', function (filename, ...args) {
+      const watcher = watch.call(this, filename, ...args);
+      if (filename === dir) {
+        watcherHandles.add(watcher);
+        watcher.once('close', () => watcherHandles.delete(watcher));
+      }
+      return watcher;
+    });
+    const gateway = f.open();
+    if (duringSetup) {
+      const poll = gateway.schedulePendingHandoffRecoveryPoll.bind(gateway);
+      const inject = t.mock.method(gateway, 'schedulePendingHandoffRecoveryPoll', () => {
+        inject.mock.restore();
+        drop(f.client);
+        return poll();
+      });
+    }
+    await gateway.start(f.secretFile);
+    const firstWatcher = gateway.acknowledgments;
+    t.after(() => firstWatcher.stop());
+    if (!duringSetup) {
+      if (close === 'a running terminal close') refuse(f.client);
+      else drop(f.client);
+    }
+    assert.equal(gateway.started, true);
+    assert.equal(gateway.transportReady, false);
+    assert.equal(f.state.getBinding(channelId).readiness, READINESS.RECOVERING);
+    assert.deepEqual(f.passes, ['startup']);
+
+    await gateway.start(f.secretFile);
+    assert.equal(f.logins(), 2);
+    assert.deepEqual(f.passes, ['startup', 'startup']);
+    const requestSequence = ['login', 'fetch-command', 'create-command', 'thread-scan', 'fetch-channel', 'intake'];
+    assert.deepEqual(f.calls, [...requestSequence, ...requestSequence]);
+    assert.deepEqual(f.writes, [
+      { kind: 'command', payload: 'cs', connected: false },
+      { kind: 'command', payload: 'cs', connected: false }
+    ]);
+    const binding = f.state.getBinding(channelId);
+    assert.deepEqual([binding.active, binding.generation, binding.readiness], [true, 1, READINESS.READY]);
+    const watermark = f.state.getIntakeWatermark(channelId);
+    assert.deepEqual([watermark.state, watermark.recovered_through_id], [READINESS.READY, '100']);
+    assert.equal(f.state.getBindingReadinessReceipt(channelId).detail, 'startup intake recovery in progress');
+    assert.deepEqual(f.state.db.prepare('SELECT * FROM messages').all(), []);
+    assert.equal(gateway.transportReady, true);
+    assert.deepEqual(f.logs, [readyLog, disconnectedLog, readyLog]);
+    assert.notEqual(gateway.acknowledgments, firstWatcher);
+    await flush();
+    assert.equal(watcherHandles.size, 1);
+    await gateway.stop();
+    await flush();
+    assert.equal(watcherHandles.size, 0);
+  });
+}
+
+test('no-close startup preserves the main request sequence, store and logs', timeLimit, async t => {
+  const f = setup(t);
+  const gateway = f.open();
+  const setTransportReady = gateway.setTransportReady.bind(gateway);
+  const readinessChanges = [];
+  t.mock.method(gateway, 'setTransportReady', value => {
+    readinessChanges.push([value, gateway.started]);
+    return setTransportReady(value);
+  });
+  const starting = gateway.start(f.secretFile);
+  assert.deepEqual(f.calls, ['login']);
+  await starting;
+  assert.deepEqual(f.calls, ['login', 'fetch-command', 'create-command', 'thread-scan', 'fetch-channel', 'intake']);
+  assert.deepEqual(f.writes, [{ kind: 'command', payload: 'cs', connected: false }]);
+  assert.deepEqual(f.logs, [readyLog]);
+  assert.deepEqual(f.passes, ['startup']);
+  assert.deepEqual(readinessChanges, [[false, false], [true, true]]);
+  assert.equal(gateway.transportReady, true);
+  assert.equal(f.state.getBinding(channelId).readiness, READINESS.READY);
+  assert.equal(f.state.getBindingReadinessReceipt(channelId).detail, 'startup intake recovery in progress');
+  assert.equal(f.state.getIntakeWatermark(channelId).state, READINESS.READY);
+  assert.equal(f.state.db.prepare('SELECT count(*) AS n FROM messages').get().n, 0);
+});
+
+function scheduleStartupEvent(t, f, gateway, stage, event) {
+  const [owner, method] = {
+    login: [f.client, 'login'],
+    'command lookup': [f.client.application.commands, 'fetch'],
+    'command write': [f.client.application.commands, 'create'],
+    handoff: [f.state, 'recoverInterruptedOrdinaryHandoffIntake'],
+    'thread listing': [f.client.rest, 'get'],
+    'channel fetch': [f.client.channels, 'fetch'],
+    history: [gateway, 'fetchHistory'],
+    'final setup': [gateway, 'schedulePendingHandoffRecoveryPoll']
+  }[stage];
+  const original = owner[method];
+  const intercept = t.mock.method(owner, method, function (...args) {
+    intercept.mock.restore();
+    queueMicrotask(event);
+    return original.apply(this, args);
+  });
+}
+
+const stages = ['login', 'command lookup', 'command write', 'handoff', 'thread listing', 'channel fetch', 'history', 'final setup'];
+
+for (const [event, emit] of [['ready', ready], ['resume', resume]]) for (const stage of stages) {
+  test(`first ${event} during ${stage} without a close matches main`, timeLimit, async t => {
+    const f = setup(t);
+    const gateway = f.open();
+    let observed;
+    scheduleStartupEvent(t, f, gateway, stage, () => {
+      observed = { started: gateway.started, starting: gateway.starting, watcher: Boolean(gateway.acknowledgments) };
+      emit(f.client);
+    });
+
+    await gateway.start(f.secretFile);
+    await gateway.reconnectPromise;
+    const finalSetup = stage === 'final setup';
+    const requests = ['login', 'fetch-command', 'create-command', 'thread-scan', 'fetch-channel', 'intake'];
+    if (finalSetup) requests.push('fetch-channel', 'intake');
+    assert.deepEqual(observed, { started: finalSetup, starting: true, watcher: finalSetup });
+    assert.deepEqual(f.calls, requests);
+    assert.deepEqual(f.passes, finalSetup ? ['startup', 'reconnect'] : ['startup']);
+    assert.deepEqual(f.writes, [{ kind: 'command', payload: 'cs', connected: false }]);
+    assert.deepEqual(f.logs, [readyLog]);
+    const binding = f.state.getBinding(channelId);
+    assert.deepEqual([binding.active, binding.generation, binding.readiness], [true, 1, READINESS.READY]);
+    const watermark = f.state.getIntakeWatermark(channelId);
+    assert.deepEqual([watermark.state, watermark.recovered_through_id], [READINESS.READY, '100']);
+    assert.equal(f.state.getBindingReadinessReceipt(channelId).detail,
+      finalSetup ? 'reconnect intake recovery in progress' : 'startup intake recovery in progress');
+    assert.deepEqual(f.state.db.prepare('SELECT * FROM messages').all(), []);
+    assert.equal(gateway.transportReady, true);
+  });
+}
+
+const stopOutcomes = {
+  login: ['stopped', [], READINESS.READY],
+  'command lookup': ['stopped', ['startup'], READINESS.READY],
+  'command write': ['stopped', ['startup'], READINESS.READY],
+  handoff: ['stopped', ['startup'], READINESS.READY],
+  'thread listing': ['stopped', ['startup'], READINESS.READY],
+  'channel fetch': ['stopped', ['startup'], READINESS.RECOVERING],
+  history: ['stopped', ['startup'], READINESS.RECOVERING],
+  'final setup': ['resolved', ['startup'], READINESS.READY]
+};
+
+for (const stage of stages) {
+  test(`stop during ${stage} matches the startup outcome on main`, timeLimit, async t => {
+    const f = setup(t);
+    const gateway = f.open();
+    let stopping;
+    scheduleStartupEvent(t, f, gateway, stage, () => { stopping = gateway.stop(); });
+    const result = await gateway.start(f.secretFile).then(() => 'resolved', error => error.recoveryKind);
+    assert.ok(stopping);
+    await stopping;
+    assert.deepEqual([result, f.passes, f.state.getBinding(channelId).readiness], stopOutcomes[stage]);
+    assertStopped(gateway, f.client);
+  });
+}
+
+for (const [event, emit] of [['ready', ready], ['resume', resume]]) {
+  test(`late ${event} leaves transport ready at the startup result as on main`, timeLimit, async t => {
+    const f = setup(t);
+    const gateway = f.open();
+    queueAfterPoll(t, gateway, 4, () => emit(f.client));
+    const atReturn = await gateway.start(f.secretFile).then(() => ({
+      started: gateway.started, starting: gateway.starting, transport: gateway.transportReady, passes: [...f.passes]
+    }));
+    assert.deepEqual(atReturn, { started: true, starting: false, transport: true, passes: ['startup'] });
+    await flush();
+    await gateway.reconnectPromise;
+    assert.deepEqual(f.passes, ['startup', 'reconnect']);
+    assert.equal(gateway.transportReady, true);
+  });
+}
+
+for (const kind of ['reconnectable', 'terminal']) {
+  test(`a ${kind} close after startup follows the running Gateway policy on main`, timeLimit, async t => {
+    const f = setup(t);
+    const gateway = f.open();
+    await gateway.start(f.secretFile);
+    if (kind === 'terminal') refuse(f.client);
+    else drop(f.client);
+    assert.equal(gateway.started, true);
+    assert.equal(gateway.transportReady, false);
+    assert.equal(f.state.getBinding(channelId).readiness, READINESS.RECOVERING);
+    const detail = kind === 'terminal' ? 'Discord shard disconnected (7)' : 'Discord shard reconnecting (7)';
+    assert.equal(f.state.getBindingReadinessReceipt(channelId).detail, detail);
+    assert.deepEqual(f.logs, [readyLog, disconnectedLog]);
+    assert.deepEqual(f.passes, ['startup']);
+    if (kind === 'reconnectable') {
+      ready(f.client);
+      await gateway.reconnectPromise;
+      assert.deepEqual(f.passes, ['startup', 'reconnect']);
+    }
+  });
+}
+
+test('a terminal close immediately after disconnected startup uses running behavior', timeLimit, async t => {
+  const f = setup(t);
+  const gateway = injectAt('login', f, () => drop(f.client));
+  await gateway.start(f.secretFile);
+  refuse(f.client);
+  assert.equal(gateway.started, true);
+  assert.equal(gateway.transportReady, false);
+  assert.equal(f.state.getBindingReadinessReceipt(channelId).detail, 'Discord shard disconnected (7)');
+  assert.equal((await gateway.handleInteraction(slash('5005'))).reason, 'binding-not-ready');
+});
+
+for (const intakeInterrupted of [false, true]) {
+  const scenario = intakeInterrupted ? 'after reconnectable intake interruption' : 'after ordinary startup';
+  test(`a repeat ${scenario} closes the replaced acknowledgment watcher`, timeLimit, async t => {
+    const f = setup(t);
+    const handles = new Set();
+    const dir = path.dirname(f.state.dbPath);
+    const watch = fs.watch;
+    t.mock.method(fs, 'watch', (filename, ...args) => {
+      const handle = watch(filename, ...args);
+      if (filename === dir) {
+        handles.add(handle);
+        handle.once('close', () => handles.delete(handle));
+      }
+      return handle;
+    });
+    let cutIntake = false;
+    const gateway = f.open(async () => {
+      if (intakeInterrupted && !cutIntake) {
+        cutIntake = true;
+        drop(f.client);
+      }
+      return [];
+    });
+    await gateway.start(f.secretFile);
+    assert.equal(gateway.transportReady, !intakeInterrupted);
+    const first = gateway.acknowledgments;
+    const stopFirst = first.stop.bind(first);
+    const drain = Promise.withResolvers();
+    const previousStop = intakeInterrupted ? null : t.mock.method(first, 'stop', async () => {
+      await stopFirst();
+      await drain.promise;
+    });
+    try {
+      const afterFirst = handles.size;
+      await gateway.start(f.secretFile);
+      assert.notEqual(gateway.acknowledgments, first);
+      await flush();
+      const afterRepeat = handles.size;
+      let stopped = false;
+      const stopping = gateway.stop().then(() => { stopped = true; });
+      await flush();
+      const waitedForPriorStop = !stopped;
+      if (previousStop?.mock.callCount()) drain.reject(new Error('replaced watcher drain failed'));
+      await stopping;
+      await flush();
+      if (intakeInterrupted) {
+        f.state.close();
+        const marker = `${path.basename(f.state.dbPath)}.watcher-test`;
+        fs.writeFileSync(path.join(dir, marker), 'changed after stop');
+        for (const handle of handles) handle.emit('change', 'change', marker);
+        await delay(75);
+      }
+      assert.deepEqual({ watchers: [afterFirst, afterRepeat, handles.size],
+        closedStoreRead: f.logs.find(line => line.includes('native acknowledgment drain failed')),
+        ...(previousStop && { waitedForPriorStop })
+      }, { watchers: [1, 1, 0], closedStoreRead: undefined,
+        ...(previousStop && { waitedForPriorStop: true })
+      });
+    } finally {
+      drain.resolve();
+      await stopFirst();
+    }
+  });
+}
+
+test('a start queued between cleanup and public settlement logs in again', timeLimit, async t => {
+  const f = setup(t);
+  const gateway = f.open();
+  const repeat = Promise.withResolvers();
+  let firstObserved = false;
+  let atRepeat;
+  let firstWatcher;
+  queueAfterPoll(t, gateway, 2, () => {
+    atRepeat = [firstObserved, gateway.starting, Boolean(gateway.startPromise)];
+    firstWatcher = gateway.acknowledgments;
+    repeat.resolve(gateway.start(f.secretFile));
+  });
+  t.after(() => firstWatcher?.stop());
+  const first = gateway.start(f.secretFile).then(() => { firstObserved = true; });
+  await Promise.all([first, repeat.promise]);
+  assert.deepEqual(atRepeat, [false, false, false]);
+  assert.equal(f.logins(), 2);
+  assert.deepEqual(f.passes, ['startup', 'startup']);
+});
+
+for (const closeTiming of ['while stopping', 'just before stopping']) {
+  test(`a terminal close ${closeTiming} leaves held login to stop`, timeLimit, async t => {
+    const f = setup(t);
+    const gateway = f.open();
+    const login = Promise.withResolvers();
+    const drain = Promise.withResolvers();
+    const draining = Promise.withResolvers();
+    f.client.login = () => login.promise;
+    gateway.consumer.waitForNativeWork = () => { draining.resolve(); return drain.promise; };
+    let settled = false;
+    const starting = gateway.start(f.secretFile).then(
+      () => { settled = true; return 'resolved'; },
+      error => { settled = true; return [error.recoveryKind, error.message]; }
+    );
+    if (closeTiming === 'just before stopping') refuse(f.client);
+    const stopping = gateway.stop();
+    try {
+      await draining.promise;
+      assert.equal(f.client.listenerCount('shardDisconnect'), 1);
+      if (closeTiming === 'while stopping') refuse(f.client);
+      await flush();
+      assert.equal(settled, false);
+      drain.resolve();
+      await stopping;
+      await flush();
+      assert.equal(settled, false);
+    } finally {
+      drain.resolve();
+      login.resolve();
+      await Promise.all([starting, stopping]);
+    }
+    assert.deepEqual(await starting, ['stopped', 'Discord startup was stopped during login']);
+    assertStopped(gateway, f.client);
+  });
+}
+
+test('a terminal close in final setup leaves the watcher owned by the completed start', timeLimit, async t => {
+  const f = setup(t);
+  const gateway = f.open();
+  const handles = new Set();
+  const watch = fs.watch;
+  t.mock.method(fs, 'watch', (filename, ...args) => {
+    const handle = watch(filename, ...args);
+    if (filename === path.dirname(f.state.dbPath)) {
+      handles.add(handle);
+      handle.once('close', () => handles.delete(handle));
+    }
+    return handle;
+  });
+  queueAfterPoll(t, gateway, 1, () => refuse(f.client));
+  const result = await gateway.start(f.secretFile).then(() => 'resolved', error => error.message);
+  const firstWatcher = gateway.acknowledgments;
+  try {
+    const afterFirst = handles.size;
+    await gateway.start(f.secretFile);
+    await flush();
+    const afterRepeat = handles.size;
+    await gateway.stop();
+    await flush();
+    assert.deepEqual([result, afterFirst, afterRepeat, handles.size], ['resolved', 1, 1, 0]);
+  } finally {
+    await firstWatcher?.stop();
+  }
+  await flush();
+  assert.equal(handles.size, 0);
+});
+
+test('terminal close after login failure preserves the original result and one barrier reset', timeLimit, async t => {
+  const f = setup(t);
+  const gateway = f.open();
+  const failed = new Error('first login error');
+  const reset = gateway.resolveInteractionRecovery.bind(gateway);
+  const resets = [];
+  t.mock.method(gateway, 'resolveInteractionRecovery', value => {
+    resets.push(value);
+    return reset(value);
+  });
+  f.client.login = () => {
+    queueMicrotask(() => queueMicrotask(() => queueMicrotask(() => refuse(f.client))));
+    return Promise.reject(failed);
+  };
+  await assert.rejects(gateway.start(f.secretFile), error => error === failed);
+  await flush();
+  assert.deepEqual(resets, [false]);
+  assert.equal(gateway.acknowledgments, null);
+});
+
+test('owed writes and slash custody match a running Gateway across a reconnectable close', timeLimit, async t => {
+  async function scenario(duringStartup) {
+    const f = setup(t);
+    let admitted;
+    const disconnect = () => {
+      f.seedOwedWork();
+      admitted = gateway.handleInteraction(slash('6001'));
+      drop(f.client);
+    };
+    const gateway = duringStartup ? injectAt('setup', f, disconnect) : f.open();
+    await gateway.start(f.secretFile);
+    if (!duringStartup) disconnect();
+    assert.equal((await admitted).deferred, true);
+    assert.equal(callbackOutcome(f.state, '6001')?.outcome, 'sent');
+    assert.equal(f.state.getMessage('6001').state, MESSAGE_STATES.ACCEPTED);
+    assert.equal((await gateway.handleInteraction(slash('6002'))).reason, 'binding-not-ready');
+    assert.equal(f.state.getMessage('6002'), null);
+    await gateway.reconcilePending(undefined, { allowPaused: true, readyOnly: true });
+    await gateway.acknowledgments.drain();
+    await flush();
+    const offline = f.writes.filter(write => write.kind !== 'command');
+    const held = { binding: f.state.getBinding(channelId).readiness, ready: gateway.transportReady,
+      failure: f.state.getMessage('101').state, reply: f.state.getMessage('102').state };
+    assert.deepEqual(f.dispatches, []);
+    ready(f.client);
+    await gateway.reconnectPromise;
+    await gateway.acknowledgments.drain();
+    await flush();
+    const after = f.writes.filter(write => write.kind !== 'command').slice(offline.length);
+    t.diagnostic(JSON.stringify({ duringStartup, held, offline, after,
+      passes: f.passes, logs: f.logs, state: f.state.getMessage('6001').state,
+      readiness: f.state.getBinding(channelId).readiness }));
+    assert.deepEqual(f.dispatches, ['6001']);
+    assert.equal(f.state.listReceiptsOfKind(DISPATCH_FAILED_NOTICE_RECEIPTS.OUTCOME).length, 1);
+    assert.equal(f.state.getBinding(channelId).readiness, READINESS.READY);
+    await gateway.handleInteraction(slash('6003'));
+    await gateway.consumer.waitForNativeWork();
+    assert.equal(callbackOutcome(f.state, '6003')?.outcome, 'sent');
+    assert.deepEqual(f.dispatches, ['6001', '6003']);
+    await gateway.stop();
+    return { offline, held, after };
+  }
+  const duringStartup = await scenario(true);
+  const running = await scenario(false);
+  assert.deepEqual(duringStartup, running);
+  assert.deepEqual(duringStartup.offline.map(write => write.kind).sort(), ['callback', 'callback', 'reaction', 'reply']);
+  assert.deepEqual(duringStartup.after.map(write => write.kind).sort(), ['notice', 'reaction', 'reply']);
+  assert.deepEqual(duringStartup.held, { binding: READINESS.RECOVERING, ready: false,
+    failure: MESSAGE_STATES.DISPATCH_FAILED, reply: MESSAGE_STATES.REPLIED });
+});
 
 test('start after stop refuses before login or writing to the store', timeLimit, async t => {
   const { client, open, state, secretFile, logins } = setup(t);

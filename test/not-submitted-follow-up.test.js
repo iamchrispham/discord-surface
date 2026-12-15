@@ -240,7 +240,7 @@ for (const phase of ['running', 'starting', 'stopping']) {
 
     if (phase === 'starting') {
       gateway.registerApplicationCommand = async () => {
-        gateway.boundDisconnect({}, 1006);
+        gateway.boundReconnecting(0);
         await restoreRoutes();
         state.acceptDiscordMessage({ id: source.id, channelId: source.channelId, guildId: source.guildId,
           authorId: source.author.id, isBot: false, content: source.content }, { ready: true });

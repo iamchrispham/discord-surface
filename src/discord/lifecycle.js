@@ -66,6 +66,7 @@ function createGatewayLifecycleHandlers({
       }
       await scanStartupThreads(this, boundParents, epoch, waitForRecoveryOperation);
       const recoveryConnection = this.connectionEpoch;
+      this.terminalIntakeDisconnect = false;
       const recovery = await this.recoverTransport('startup', epoch);
       if (!this.isCurrentLifecycle(epoch)) throw recoveryError(CODEX_VALIDATION_KINDS.STOPPED, 'Discord startup was stopped during recovery');
       const unresolvedBindings = this.state.listBindings().filter(binding => binding.active && binding.readiness !== READINESS.READY);
@@ -95,20 +96,35 @@ function createGatewayLifecycleHandlers({
         }) &&
         unresolvedThreadEnrollments.every(enrollment =>
           [THREAD_STATES.PENDING, THREAD_STATES.GAP, THREAD_STATES.UNAVAILABLE].includes(enrollment.state));
-      if (!aggregateRecoveryReady && !hasEndpointUnavailableBinding && !hasPersistedRecoveryHolds) {
-        if (recovery.state === 'stopped' && recoveryConnection !== this.connectionEpoch) {
+      const intakeDisconnected = recovery.state === 'stopped' && recoveryConnection !== this.connectionEpoch;
+      const reconnectableIntake = intakeDisconnected && !this.terminalIntakeDisconnect;
+      if (!reconnectableIntake && !aggregateRecoveryReady && !hasEndpointUnavailableBinding && !hasPersistedRecoveryHolds) {
+        if (intakeDisconnected) {
           throw recoveryError(STARTUP_DISCONNECT, 'Discord disconnected during startup intake recovery');
         }
         throw new Error(`Discord intake recovery is ${aggregateRecoveryState}`);
       }
       if (hasEndpointUnavailableBinding) this.ready = true;
+      const reconnectBeforeSetup = this.reconnectPromise;
       this.started = true;
-      this.setTransportReady(this.readyConnection === this.connectionEpoch);
+      this.setTransportReady(!reconnectableIntake && this.readyConnection === this.connectionEpoch);
       if (recovery.error) this.handOffFailedRecovery('startup', epoch);
       this.flushLegacyParentReconciliation();
       this.resolveInteractionRecovery(this.transportReady);
       this.schedulePendingHandoffRecoveryPoll();
-      this.acknowledgments = watchAcknowledgments({
+      const replaceAcknowledgments = options => {
+        if (!this.acknowledgments) return watchAcknowledgments(options);
+        const draining = Promise.allSettled([this.acknowledgments.stop()]);
+        const watcher = watchAcknowledgments(options);
+        return {
+          drain: watcher.drain,
+          async stop() {
+            try { await watcher.stop(); }
+            finally { await draining; }
+          }
+        };
+      };
+      this.acknowledgments = replaceAcknowledgments({
         state: this.state,
         send: (message, reaction) => this.sendAcknowledgment(message, reaction),
         deliver: this.deliverAcknowledgment,
@@ -130,6 +146,9 @@ function createGatewayLifecycleHandlers({
         },
         logger: this.logger
       });
+      if (reconnectableIntake && this.readyConnection === this.connectionEpoch && this.reconnectPromise === reconnectBeforeSetup) {
+        this.beginReconnectRecovery('startup');
+      }
     })();
     this.startPromise = startPromise;
     try { return await startPromise; }
