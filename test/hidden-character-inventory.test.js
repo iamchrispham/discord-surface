@@ -12,9 +12,14 @@ const category = /^(?:(?:gc|General_Category)=)?(?:Cf|Format|Zl|Line_Separator|Z
 const guardedCharacter = /[\p{Cf}\p{Zl}\p{Zp}]/u;
 const controlCategory = /^(?:(?:gc|General_Category)=)?(?:Cc|Control|cntrl)$/;
 const nonLayoutControl = /[^\P{Cc}\t-\r]/u;
+const controlEscapes = new Map([
+  ['\\0', 0], ['\\t', 9], ['\\n', 10], ['\\v', 11], ['\\f', 12], ['\\r', 13],
+]);
 
-function codePoint(token, inClass = false) {
-  if (/^\\(?:u[\da-f]{4}|u\{[\da-f]{1,6}\}|x[\da-f]{2})$/i.test(token)) {
+function codePoint(token, inClass, legacy) {
+  if (controlEscapes.has(token)) return controlEscapes.get(token);
+  if (legacy && token.startsWith('\\u{')) return undefined;
+  if (/^\\(?:u[\da-f]{4}|u\{[\da-f]+\}|x[\da-f]{2})$/i.test(token)) {
     return Number.parseInt(token.slice(2).replace(/[{}]/g, ''), 16);
   }
   if (/^\\u[\da-f]{4}\\u[\da-f]{4}$/i.test(token)) {
@@ -23,10 +28,13 @@ function codePoint(token, inClass = false) {
       Number.parseInt(token.slice(8), 16),
     ).codePointAt(0);
   }
-  if (/^\\c[A-Za-z]$/.test(token)) return token.charCodeAt(2) % 32;
+  if (/^\\c[A-Za-z]$/.test(token) || (legacy && inClass && /^\\c[0-9_]$/.test(token))) {
+    return token.charCodeAt(2) % 32;
+  }
   if (inClass && token === '\\b') return 8;
   if (!token.startsWith('\\')) return token.codePointAt(0);
-  if (guardedCharacter.test(token.slice(1))) return token.codePointAt(1);
+  const escaped = token.slice(1);
+  if (guardedCharacter.test(escaped) || (legacy && /^\p{Cc}$/u.test(escaped))) return escaped.codePointAt(0);
   return undefined;
 }
 
@@ -60,9 +68,9 @@ function legacyOctalTokens(tokens) {
 
 function containsGuardedCharacter(pattern, flags, { property = category, character = guardedCharacter } = {}) {
   const unicodeSets = flags?.includes('v');
-  const tokens = pattern.match(/\\[pP]\{[^}]+\}|\\u[dD][89aAbB][\da-fA-F]{2}\\u[dD][c-fC-F][\da-fA-F]{2}|\\u\{[\da-fA-F]+\}|\\u[\da-fA-F]{4}|\\x[\da-fA-F]{2}|\\c[A-Za-z]|\\[0-9]+|\\[\s\S]|./gsu) ?? [];
-  const legacyOctal = flags !== undefined && !/[uv]/.test(flags);
-  const members = legacyOctal && tokens.some(token => /^\\[0-7]/.test(token)) ? legacyOctalTokens(tokens) : tokens;
+  const tokens = pattern.match(/\\[pP]\{[^}]+\}|\\u[dD][89aAbB][\da-fA-F]{2}\\u[dD][c-fC-F][\da-fA-F]{2}|\\u\{[\da-fA-F]+\}|\\u[\da-fA-F]{4}|\\x[\da-fA-F]{2}|\\c[A-Za-z0-9_]|\\[0-9]+|\\[\s\S]|./gsu) ?? [];
+  const legacy = flags !== undefined && !/[uv]/.test(flags);
+  const members = legacy && tokens.some(token => /^\\[0-7]/.test(token)) ? legacyOctalTokens(tokens) : tokens;
   let depth = 0;
   for (let index = 0; index < members.length; index += 1) {
     const token = members[index];
@@ -75,14 +83,14 @@ function containsGuardedCharacter(pattern, flags, { property = category, charact
       index += 1;
       continue;
     }
-    // Flagless property escapes are flagged because they would match literal text.
-    if (/^\\[pP]\{/.test(token) && property.test(token.slice(3, -1))) return true;
-    const first = codePoint(token, depth > 0);
+    // The format inventory also forbids property spelling without Unicode mode.
+    if (/^\\[pP]\{/.test(token) && property.test(token.slice(3, -1)) && (!legacy || property === category)) return true;
+    const first = codePoint(token, depth > 0, legacy);
     if (first === undefined) continue;
     const end = members[index + 2];
     const rangeEnd = depth > 0 && members[index + 1] === '-' && end !== undefined && end !== ']' &&
         !(unicodeSets && (end === '[' || end === '-'))
-      ? codePoint(end, true)
+      ? codePoint(end, true, legacy)
       : undefined;
     for (let point = first; point <= Math.min(rangeEnd ?? first, 0x10ffff); point += 1) {
       if (character.test(String.fromCodePoint(point))) return true;
@@ -272,11 +280,22 @@ test('the inventory reports control replacements and accepts refusal and layout 
     ['reason', "text => text.replace(/[\\x80-\\x9f]+/g, '')", true],
     ['constant', "const pattern = /\\p{Cc}/gu; text.replaceAll((pattern), ' ')", true],
     ['constructor', "text => text['replace'](new RegExp('\\\\p{Control}', 'gu'), '')", true],
+    ['nul', "text => text.replace(/\\0/gu, '')", true],
+    ['nul-class', "text => text.replace(/[\\0]/gv, '')", true],
     ['control-letter', "text => text.replace(/\\cA/gu, '')", true],
+    ['control-digit', "text => text.replace(/[\\c1]/g, '')", true],
+    ['control-underscore', "text => text.replace(/[\\c_]/g, '')", true],
+    ['control-range', "text => text.replace(/[\\0-\\t]/u, '')", true],
+    ['padded-code-point', "text => text.replace(/[\\u{0000001}]/v, '')", true],
+    ['legacy-braced-escape', "text => text.replace(/\\u{1}/, '')", false],
+    ['legacy-control-identity', "text => text.replace(/\\c1/, '')", false],
+    ['legacy-escaped-literal', "text => text.replace(/[" + String.fromCharCode(92, 31) + "]/, '')", true],
+    ['legacy-property-identity', "text => text.replace(/\\p{Cc}/, '')", false],
     ['backspace', "text => text.replace(/[\\b]/gu, '')", true],
     ['refusal', 'text => /[\\u0000-\\u001f\\u007f]/u.test(text)', false],
     ['property-refusal', 'text => /\\p{Cc}/u.test(text)', false],
     ['layout', "text => text.replace(/[\\r\\n]+$/u, '')", false],
+    ['layout-letter-range', "text => text.replace(/[\\t-\\r]/v, ' ')", false],
     ['layout-range', "text => text.replace(/[\\x09-\\x0d]+/g, ' ')", false],
     ['word-boundary', "text => text.replace(/\\b/gu, '')", false],
   ];
