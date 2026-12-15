@@ -113,6 +113,51 @@ test('a timed out return dispatches kept, history and pending live messages in o
   assert.deepEqual(f.dispatched.map(message => message.id), ['101', '102', '103', '104']);
 });
 
+test('live messages stay held during the first return and are delivered once in order', options, async t => {
+  const { f } = await begin(t);
+  post(f, '101');
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const intake = f.gateway.consumer.intakeMessage;
+  const hold = t.mock.method(f.gateway.consumer, 'intakeMessage', async function (...args) {
+    if (args[0].id === '101' && args[2]) {
+      entered.resolve();
+      await release.promise;
+    }
+    return intake.apply(this, args);
+  });
+  const kept = () => f.state.db.prepare('SELECT key FROM meta WHERE key GLOB ? ORDER BY key')
+    .all(`thread-refusal-message:${THREAD}:*`).map(({ key }) => key.split(':').at(-1));
+  const live = ['102', '103'];
+  const stored = () => live.map(id => f.state.getMessage(id)?.state ?? null);
+  const dispatched = () => f.dispatched.map(message => message.id);
+  t.mock.timers.tick(MINUTE);
+  try {
+    await Promise.race([entered.promise, settle(f).then(() => assert.fail('Return did not reach intake'))]);
+    const returning = new Set(f.gateway.inFlight);
+    post(f, live[0], { live: true });
+    post(f, live[1], { live: true, history: false });
+    await Promise.all([...f.gateway.inFlight].filter(work => !returning.has(work)));
+    assert.equal(f.boundary(THREAD).state, 'pending');
+    assert.equal(record(f).returnDeadlineAttempts ?? 0, 0);
+    assert.equal(record(f).attempts, 1);
+    assert.deepEqual(kept(), live);
+    assert.deepEqual(stored(), [null, null]);
+    assert.deepEqual(dispatched(), []);
+  } finally {
+    release.resolve();
+    hold.mock.restore();
+    await settle(f);
+  }
+  await advance(t, f, 0);
+  assert.equal(f.boundary(THREAD).state, 'ready');
+  assert.deepEqual(kept(), []);
+  assert.equal(f.cursor(THREAD), '103');
+  assert.equal(record(f), null);
+  assert.deepEqual(stored(), ['replied', 'replied']);
+  assert.deepEqual(dispatched(), ['101', '102', '103']);
+});
+
 test('ten deadlines survive reopening the store and leave a visible pending thread', options, async t => {
   const { f, logs } = await begin(t);
   post(f, '101');
