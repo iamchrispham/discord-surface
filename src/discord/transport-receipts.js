@@ -156,7 +156,7 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
       validateDestination();
       authorizeNotice();
       const contents = receipt.decisionParent ? deletedDecisionNoticeTexts(stored.deliveryChannelId) : [content];
-      const lookup = { contents, ...receipt.noticeHistory, sourceMessageId };
+      const lookup = { contents, ...receipt.noticeHistory, sourceMessageId, requiresNonce: receipt.uncertain === true };
       const found = await recoverNoticeFromHistory(gateway, message, lookup, {
         signal: controller.signal, deadline: lookupDeadline, waitForRecoveryOperation, assertCurrent: notStopped
       });

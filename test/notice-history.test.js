@@ -35,7 +35,7 @@ for (const route of ['parent', 'dispatch', 'uncertain', 'decision']) {
     if (route === 'uncertain') {
       assert.notEqual(second.content, h.posts[0].content);
       h.readStatus = read => {
-        if (h.reads.length === 1) read.snapshot = [{ ...second, content: h.posts[0].content }];
+        if (h.reads.length === 1) read.snapshot = [{ ...second, content: h.posts[0].content, nonce: h.posts[0].nonce }];
       };
     } else {
       assert.equal(second.content, h.posts[0].content);

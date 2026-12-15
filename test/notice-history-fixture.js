@@ -100,8 +100,9 @@ function setup(t, route = 'parent', failure = 'listener refused', sourceCount = 
       if (response) return response;
       if (!h.accepts || h.acceptPost?.(post) === false) throw new Error('simulated failure before acceptance');
       const id = SnowflakeUtil.generate({ timestamp: Date.now(), increment: posts.length }).toString();
-      history.unshift({ id, author: { id: BOT }, content: post.content,
-        channelId, ...(post.message_reference ? { message_reference: post.message_reference } : { nonce: post.nonce }) });
+      history.unshift({ id, author: { id: BOT }, content: post.content, channelId,
+        ...(post.message_reference ? { message_reference: post.message_reference } : {}),
+        ...(!post.message_reference || route === 'uncertain' ? { nonce: post.nonce } : {}) });
       return { ok: true, json: async () => ({ id }) };
     }
     const before = request.searchParams.get('before');

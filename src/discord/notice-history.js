@@ -20,8 +20,10 @@ function noticeLookupRateLimit(error) {
 
 function matchesNotice(item, lookup, authorId) {
   if (item.author?.id !== authorId || !lookup.contents.includes(item.content)) return false;
-  if (item.nonce != null && item.nonce !== lookup.nonce) return false;
-  if (lookup.sourceMessageId === null) return item.nonce != null;
+  const hasNonce = item.nonce != null;
+  if (hasNonce && item.nonce !== lookup.nonce) return false;
+  if (lookup.sourceMessageId === null) return hasNonce;
+  if (lookup.requiresNonce && !hasNonce) return false;
   const replyTarget = item.message_reference?.message_id ?? item.reference?.messageId;
   return replyTarget === lookup.sourceMessageId;
 }

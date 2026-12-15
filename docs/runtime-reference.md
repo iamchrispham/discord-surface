@@ -1439,9 +1439,11 @@ messages in five requests within the destination lookup deadline. First tries an
 saved outcome skip the check.
 
 A match requires the Gateway's author ID, a post at or after the unresolved attempt, and the exact
-notice text. A reply must reference the source message or decision question. A deleted-thread
-parent notice requires its source-specific nonce and the exact wording for that thread and a
-recorded delivery status. That wording can change as evidence arrives. Any returned nonce must match.
+notice text. A reply must reference the source message or decision question. A hold notice also
+requires the hold's nonce because one message can have multiple holds with the same reply text.
+A deleted-thread parent notice requires its source-specific nonce and the exact wording for that
+thread and a recorded delivery status. That wording can change as evidence arrives. Any returned
+nonce must match.
 
 | History result | What the Gateway does |
 | --- | --- |
