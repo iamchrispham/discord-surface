@@ -388,11 +388,7 @@ const LOGGED_CATCHES = {
   },
   'src/discord/decision.ts': {
     'Decision click': 'the failed diagnostic write leaves the click on its own retry schedule',
-    'Could not clear retired decision answer failures': 'the next recovery retries cleanup and status omits obsolete records',
-    'Could not read first failed decision answer times': 'the next pass reads the times again and a failed attempt can still trigger its notice'
-  },
-  'src/discord/deleted-answer-retry.js': {
-    'Deleted decision answer notice for': 'the retry clock retains the notice and re-arms it after backoff'
+    'Could not clear retired decision answer failures': 'the next recovery retries cleanup and status omits obsolete records'
   },
   'src/discord/unrecorded-answer-notice.js': {
     'Decision click': 'the schedule retries a failed claim and refunds a first notice that did not post'

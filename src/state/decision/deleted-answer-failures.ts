@@ -138,22 +138,6 @@ function noticeBindingCurrent(state: DecisionStateStore, expected: BindingIdenti
   return binding?.readiness === 'ready' && activeBindingMatches(binding, expected);
 }
 
-export function readUnrecordedAnswerNoticeWake(state: DecisionStateStore, click: DecisionClick) {
-  const id = click.interactionId;
-  const [row] = state.db.prepare('SELECT value FROM meta WHERE key=?').all(PREFIX + id);
-  const failure = failureFrom(row?.value);
-  const binding = state.getBinding(click.binding.channelId);
-  if (!failure || !activeBindingMatches(binding, click.binding) || answerIsRecorded(state, id)) return null;
-  const notice = readNotice(state, id);
-  if (notice === UNREADABLE_NOTICE || (notice && (notice.state !== NOTICE_STATE.RETRYING || notice.tries >= NOTICE_TRIES))) return null;
-  return {
-    ready: binding?.readiness === 'ready',
-    due: Math.max(failure.firstFailedAt + UNRECORDED_ANSWER_NOTICE_DELAY_MS,
-      notice ? Math.floor(notice.attemptedAt) + 1 : -Infinity, notice?.retryAt ?? -Infinity),
-    tries: notice?.tries ?? 0
-  };
-}
-
 export function reserveUnrecordedAnswerNotice(state: DecisionStateStore, click: Pick<DecisionClick, 'interactionId' | 'binding'>, now: number): number | null {
   const id = click.interactionId;
   return state.transaction(() => {

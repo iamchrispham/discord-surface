@@ -53,7 +53,6 @@ const { isDiscoveredThreadHistoryPending } = require('../dist/state/thread-enrol
 const { heldParentRequestIds, legacyParentReconciliationChannel } = require('./state/legacy-agent-request-route');
 const { parseComponentInteraction, parseCsInteraction, sendInteractionCallback, upsertGuildCsCommand } = require('./discord-interaction');
 const { createDecisionConsumer, createDeletedAnswerAttempts } = require('./discord/decision');
-const { listDeletedAnswerFailures, readUnrecordedAnswerNoticeWake } = require('../dist/state/decision/deleted-answer-failures');
 const { sendDiscordMessage, fetchDiscordChannel } = require('./discord/http-transport');
 const { sendGatewayTransportReceipt } = require('./discord/transport-receipts');
 const { createSurfaceConsumer: createSurfaceConsumerImpl } = require('./discord/surface-consumer');
@@ -61,7 +60,7 @@ const { createGatewayLifecycleHandlers } = require('./discord/lifecycle');
 const { guardListener, scheduleMicrotask, scheduleTimeout } = require('./scheduled-callback');
 const { HANDOFF_NOT_RUN, createRecoveryHandoff } = require('./discord/recovery-handoff');
 const { createDeletedAnswerRetry } = require('./discord/deleted-answer-retry');
-const { startAnswerNotice, startUnrecordedAnswerNotice } = require('./discord/unrecorded-answer-notice');
+const { startAnswerNotice } = require('./discord/unrecorded-answer-notice');
 const { createAnswerNoticeScheduler } = require('./discord/answer-notice-scheduler');
 const { RECOVERY_POLICIES } = require('./discord/recovery-policy');
 const { createNotSubmittedFollowUp } = require('./discord/not-submitted-follow-up');
@@ -346,14 +345,14 @@ class DiscordGateway {
     this.recoveryHandoff = createRecoveryHandoff({ logger: line => this.logger(line), active: () => !this.stopping });
     this.refusedThreadRecovery = createRefusedThreadRecovery(this, waitForRecoveryOperation);
     this.deletedAnswerAttempts = createDeletedAnswerAttempts({
-      track: (controller, work) => {
+      track: (controller, signal, work) => {
         this.controllers.add(controller);
         this.inFlight.add(work);
-        const finished = () => {
+        return changed => {
           this.controllers.delete(controller);
           this.inFlight.delete(work);
+          if (changed) this.answerNotices.refresh(true, signal);
         };
-        work.then(finished, finished);
       },
       defer: id => this.deletedAnswerRetry.defer(id),
       begin: id => this.deletedAnswerRetry.begin(id),
@@ -363,7 +362,7 @@ class DiscordGateway {
       const epoch = this.lifecycleEpoch;
       await this.decisionRecoveryPromise;
       if (this.isCurrentLifecycle(epoch)) await this.startDecisionRecovery(undefined, null, true);
-    }, line => this.logger(line), this.deletedAnswerAttempts, () => this.canSendDeliveryNotice());
+    }, line => this.logger(line), this.deletedAnswerAttempts);
     this.townHallHoldRecovery = createTownHallHoldRecovery(this);
     this.reconnectThreadDiscovery = createReconnectThreadDiscovery(this, waitForRecoveryOperation);
     this.transportReady = false;
@@ -487,14 +486,6 @@ class DiscordGateway {
       state,
       deletedAnswerAttempts: this.deletedAnswerAttempts,
       deletedAnswerRetry: this.deletedAnswerRetry,
-      readDeletedAnswerFailures: () => listDeletedAnswerFailures(state, state.listBindings()),
-      readUnrecordedAnswerNoticeWake: click => readUnrecordedAnswerNoticeWake(state, click),
-      notifyUnrecordedAnswer: (click, now, signal) => {
-        // The sender registers its work synchronously, before the first parent lookup.
-        const previous = new Set(this.inFlight);
-        startUnrecordedAnswerNotice(this, click, now, signal, waitForRecoveryOperation);
-        return [...this.inFlight].find(work => !previous.has(work));
-      },
       interactionFetch: this.interactionFetch,
       callbackTimeoutMs: this.interactionCallbackTimeoutMs,
       logger: line => this.logger(line),
@@ -876,7 +867,6 @@ class DiscordGateway {
   setTransportReady(ready) {
     const wasReady = this.canSendDeliveryNotice();
     this.transportReady = ready;
-    this.deletedAnswerRetry.transportChanged();
     this.refusedThreadRecovery.transportChanged();
     this.townHallHoldRecovery.transportChanged();
     if (this.canSendDeliveryNotice()) {

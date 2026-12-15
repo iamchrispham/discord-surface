@@ -4,7 +4,7 @@ import type { DecisionPresentation, RetiredDecisionAnswer } from '../state/decis
 type Question = Pick<DecisionPresentation, 'qid' | 'questionGeneration' | 'target'>;
 
 interface AttemptLifecycle {
-  track(controller: AbortController, work: Promise<void>): void;
+  track(controller: AbortController, signal: AbortSignal, work: Promise<void>): (changed: boolean) => void;
   defer(id: string): void;
   begin(id: string): (recheck: boolean) => void;
   onError(id: string, error: unknown): void;
@@ -13,7 +13,6 @@ interface AttemptLifecycle {
 export function createDeletedAnswerAttempts(lifecycle: AttemptLifecycle) {
   const active = new Map<string, {
     controller: AbortController;
-    signal: AbortSignal;
     question: Question | null;
     seenAgain: boolean;
   }>();
@@ -34,14 +33,14 @@ export function createDeletedAnswerAttempts(lifecycle: AttemptLifecycle) {
 
   return {
     blocked,
-    signalFor(id: string) { return active.get(id)?.signal; },
+    inFlight(id: string) { return active.has(id); },
     skipInFlight(id: string): boolean {
       const attempt = active.get(id);
       if (!attempt) return false;
       attempt.seenAgain = true;
       return true;
     },
-    start(answer: RetiredDecisionAnswer, signal: AbortSignal | undefined, run: (signal: AbortSignal) => Promise<void>) {
+    start(answer: RetiredDecisionAnswer, signal: AbortSignal | undefined, run: (signal: AbortSignal) => Promise<boolean>) {
       const { click, presentation } = answer;
       const id = click.interactionId;
       const question = presentation;
@@ -54,16 +53,23 @@ export function createDeletedAnswerAttempts(lifecycle: AttemptLifecycle) {
       waiting.delete(id);
       const controller = new AbortController();
       const attemptSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
-      const attempt = { controller, signal: attemptSignal, question, seenAgain: false };
+      const attempt = { controller, question, seenAgain: false };
       active.set(id, attempt);
       const finishRetry = lifecycle.begin(id);
-      const work = Promise.resolve().then(() => run(attemptSignal)).catch(error => {
-        if (!attemptSignal.aborted) lifecycle.onError(id, error);
-      }).finally(() => {
-        active.delete(id);
-        finishRetry(!stopped && attemptSignal.aborted && attempt.seenAgain);
+      const work = Promise.resolve().then(async () => {
+        let changed = false;
+        try {
+          changed = await run(attemptSignal);
+        } catch (error) {
+          if (!attemptSignal.aborted) lifecycle.onError(id, error);
+        } finally {
+          active.delete(id);
+          finishRetry(!stopped && attemptSignal.aborted && attempt.seenAgain);
+          finishTracking(changed);
+        }
       });
-      lifecycle.track(controller, work);
+      const finishTracking = lifecycle.track(controller, attemptSignal, work);
+      work.catch(() => {});
     },
     retain(ids: Set<string>) {
       for (const id of waiting.keys()) if (!ids.has(id)) waiting.delete(id);
