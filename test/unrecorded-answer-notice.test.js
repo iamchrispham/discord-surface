@@ -59,9 +59,9 @@ const failedStatus = (state, id = ID) => state.statusHistory().failedDeletedDeci
 function simulation(t, f) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: START });
   const events = { fetches: [], posts: [], callbacks: [], logs: [], attempts: [], repaired: false };
-  t.mock.method(canonical, 'resolveCanonicalRoute', async ({ executable, stateRoot, environment }) => {
+  t.mock.method(canonical, 'resolveCanonicalRoute', async ({ executable, stateRoot, environment, signal }) => {
     events.attempts.push(Date.now() - START);
-    if (events.answerLookup) await events.answerLookup();
+    if (events.answerLookup) await events.answerLookup(signal);
     const telegramRoot = events.repaired ? environment.TELEGRAM_ROOT : environment.TELEGRAM_ROOT + '/offline';
     return { replay: { executable, stateRoot, telegramRoot, environment } };
   });
@@ -268,6 +268,70 @@ test('a held answer retry gets its minute notice and keeps both rows through the
 test('a retry held after restart keeps the saved first failure time', { timeout: 5000 }, async t => {
   await heldRetryNotice(t, true);
 });
+
+for (const { label, reconnectAt, postedAt } of [
+  { label: 'transport stays up', reconnectAt: null, postedAt: 60_000 },
+  { label: 'transport returns one second before the minute', reconnectAt: 59_000, postedAt: 60_000 },
+  { label: 'the minute passes offline', reconnectAt: 61_000, postedAt: 61_000 }
+]) {
+  test(`a held retry posts one first notice when ${label}`, { timeout: 5000 }, async t => {
+    const f = setup(t);
+    const { events, start } = simulation(t, f);
+    admit(f);
+    const gateway = start();
+    await pass(gateway);
+    const lookup = Promise.withResolvers();
+    let retrySignal;
+    events.answerLookup = signal => {
+      retrySignal = signal;
+      return lookup.promise;
+    };
+    const recoverOnTransport = () => gateway.startDecisionRecovery(gateway.recoveryController.signal, new Set(['5551']));
+    const reconnect = () => {
+      f.state.setBindingReadiness('channel', 'ready');
+      gateway.recoveryController = new AbortController();
+      gateway.ready = true;
+      gateway.setTransportReady(true);
+      return recoverOnTransport();
+    };
+    const times = () => events.posts.filter(post => post.content === noticeText('5551')).map(post => post.time);
+    try {
+      if (reconnectAt === 59_000) {
+        t.mock.timers.setTime(START + 1000);
+        gateway.recoveryController = new AbortController();
+        await recoverOnTransport();
+      } else t.mock.timers.tick(1000);
+      await flush();
+      assert.deepEqual(events.attempts, [0, 1000]);
+      t.mock.timers.tick(58_000);
+      if (reconnectAt !== null) gateway.pauseConnection('simulated disconnect');
+      if (reconnectAt === 59_000) await reconnect();
+      assert.deepEqual(times(), []);
+      t.mock.timers.tick(1000);
+      await flush();
+      if (reconnectAt === 61_000) {
+        assert.deepEqual(times(), []);
+        t.mock.timers.tick(1000);
+        await reconnect();
+        t.mock.timers.tick(0);
+        await flush();
+      }
+      const first = times();
+      const aborted = retrySignal.aborted;
+      lookup.resolve();
+      await flush();
+      t.mock.timers.tick(0);
+      await flush();
+      t.mock.timers.tick(90_000 - postedAt);
+      await flush();
+      assert.equal(aborted, reconnectAt === 59_000);
+      assert.deepEqual(first, [postedAt]);
+      assert.deepEqual(times(), [postedAt]);
+    } finally {
+      lookup.resolve();
+    }
+  });
+}
 
 test('repair inside the minute and an unready binding keep main requests, rows and logs', { timeout: 30000 }, async t => {
   const f = setup(t);

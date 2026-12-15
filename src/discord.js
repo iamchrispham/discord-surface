@@ -362,7 +362,7 @@ class DiscordGateway {
       const epoch = this.lifecycleEpoch;
       await this.decisionRecoveryPromise;
       if (this.isCurrentLifecycle(epoch)) await this.startDecisionRecovery(undefined, null, true);
-    }, line => this.logger(line), this.deletedAnswerAttempts);
+    }, line => this.logger(line), this.deletedAnswerAttempts, () => this.canSendDeliveryNotice());
     this.townHallHoldRecovery = createTownHallHoldRecovery(this);
     this.reconnectThreadDiscovery = createReconnectThreadDiscovery(this, waitForRecoveryOperation);
     this.transportReady = false;
@@ -864,6 +864,7 @@ class DiscordGateway {
 
   setTransportReady(ready) {
     this.transportReady = ready;
+    this.deletedAnswerRetry.transportChanged();
     this.refusedThreadRecovery.transportChanged();
     this.townHallHoldRecovery.transportChanged();
     if (this.canSendDeliveryNotice()) {

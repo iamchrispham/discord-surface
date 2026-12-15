@@ -3,7 +3,7 @@
 const { scheduleTimeout } = require('../scheduled-callback');
 const { HANDOFF_INITIAL_DELAY_MS, HANDOFF_MAX_DELAY_MS } = require('./recovery-handoff');
 
-function createDeletedAnswerRetry(run, logger, attempts) {
+function createDeletedAnswerRetry(run, logger, attempts, canSendNotice) {
   const waiting = new Map();
   const notices = new Map();
   let timer;
@@ -18,8 +18,10 @@ function createDeletedAnswerRetry(run, logger, attempts) {
         if (!attempts.blocked(id)) earliest = Math.min(earliest, due);
       }
     }
-    for (const [id, { due }] of notices) {
-      if (attempts.signalFor(id)) earliest = Math.min(earliest, due);
+    if (canSendNotice()) {
+      for (const [id, { due }] of notices) {
+        if (attempts.signalFor(id)) earliest = Math.min(earliest, due);
+      }
     }
     if (timer && earliest === scheduledAt) return;
     if (timer) clearTimeout(timer);
@@ -35,9 +37,10 @@ function createDeletedAnswerRetry(run, logger, attempts) {
       try {
         for (const [id, notice] of notices) {
           const signal = attempts.signalFor(id);
-          if (!signal || notice.due > now) continue;
+          if (!signal || notice.due > now || !canSendNotice()) continue;
           notices.delete(id);
-          if (!signal.aborted) notice.send(now, signal);
+          // A notice on the recovered connection can outlive the old attempt's abort.
+          notice.send(now, signal.aborted ? undefined : signal);
         }
         if (ready.length) {
           schedule();
@@ -64,6 +67,7 @@ function createDeletedAnswerRetry(run, logger, attempts) {
   }
 
   return {
+    transportChanged: schedule,
     ready(id) { return !waiting.has(id) || waiting.get(id).due <= Date.now(); },
     defer(id) {
       if (!waiting.has(id)) waiting.set(id, { due: Date.now(), delay: 0 });
