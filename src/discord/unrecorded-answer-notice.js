@@ -113,8 +113,8 @@ async function sendAnswerNotice(gateway, target, attempt, signal, waitForRecover
       const nonce = 'ds-' + createHash('sha256').update(`${notice.kind}-answer:${interactionId}`).digest('base64url').slice(0, 21);
       const direct = gateway.discordToken && gateway.client?.rest;
       const post = async () => {
-        if (!available() || !notice.authorize(state, interactionId, attempt) ||
-            noticeWait(state, parentChannelId) > Date.now()) return { kind: OUTCOME.SKIPPED };
+        if (noticeWait(state, parentChannelId) > Date.now() || !available() ||
+            !notice.authorize(state, interactionId, attempt)) return { kind: OUTCOME.SKIPPED };
         requestStarted = true;
         const sent = direct
           ? await sendDiscordMessage({ token: gateway.discordToken, channelId: parentChannelId, content, nonce, signal,

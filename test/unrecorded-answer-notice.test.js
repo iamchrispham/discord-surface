@@ -6,7 +6,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 const { ChannelType, Client, Routes } = require('discord.js');
-const { DiscordGateway } = require('../src/discord');
+const { DiscordGateway, waitForRecoveryOperation } = require('../src/discord');
+const { startUnrecordedAnswerNotice } = require('../src/discord/unrecorded-answer-notice');
 const canonical = require('../src/decision-canonical');
 const { encodeDecisionCustomId } = require('../src/discord-interaction');
 const { DISPATCH_FAILED_NOTICE_RECEIPTS, RECOVERY_LIMITS, SurfaceState } = require('../src/state');
@@ -371,6 +372,60 @@ function unbindInChild(f) {
   assert.equal(child.status, 0, child.stderr);
   assert.deepEqual(JSON.parse(child.stdout), { unbound: true });
   return child.stderr;
+}
+
+for (const boundary of ['parent lookup', 'send dispatch', 'final shared wait read']) {
+  test(`a separate CLI unbind during the ${boundary} suppresses the first notice`, async t => {
+    const f = setup(t);
+    const { state } = f;
+    const { events, parent, start } = simulation(t, f);
+    const answer = admit(f);
+    attemptAtMinute(f, answer);
+    const gateway = start();
+    let cliLog;
+    const unbind = () => { cliLog = unbindInChild(f); };
+    let waitForOperation = waitForRecoveryOperation;
+    if (boundary === 'parent lookup') {
+      events.fetch = async () => {
+        await flush();
+        unbind();
+        events.fetch = null;
+        return parent;
+      };
+    } else if (boundary === 'send dispatch') {
+      let operations = 0;
+      waitForOperation = (operation, ...args) => waitForRecoveryOperation(async () => {
+        if (++operations === 2) {
+          await flush();
+          unbind();
+        }
+        return operation();
+      }, ...args);
+    } else {
+      const prepare = state.db.prepare.bind(state.db);
+      let reads = 0;
+      const probe = t.mock.method(state.db, 'prepare', sql => {
+        const statement = prepare(sql);
+        if (!sql.includes('SELECT MAX(CAST(value AS INTEGER))')) return statement;
+        return { get(...params) {
+          if (++reads === 2) {
+            probe.mock.restore();
+            unbind();
+          }
+          return statement.get(...params);
+        } };
+      });
+    }
+
+    startUnrecordedAnswerNotice(gateway, answer.click, START, undefined, waitForOperation);
+    await Promise.all([...gateway.inFlight]);
+    assert.match(cliLog, /recovery ended because its binding was replaced or removed/);
+    assert.equal(endedStatus(state)?.noticeStatus, 'pending');
+    const beforeEnding = events.posts.map(({ content }) => content);
+    await pass(gateway);
+    assert.deepEqual(beforeEnding, []);
+    assert.deepEqual(events.posts.map(({ content }) => content), [endingText('5551')]);
+  });
 }
 
 for (const transition of ['handoff', 'same-session rebind', 'other-session rebind', 'unbind']) {
