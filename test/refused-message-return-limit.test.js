@@ -17,7 +17,14 @@ function fill(f, threadId, ids) {
   });
 }
 
-async function returned(t, { kept = [], fillStore = false, history, lateId, deleted = false, lateDuringReplay = false, beforeReadId }) {
+function kept(f) {
+  const { thread, store } = f.state.db.prepare(`SELECT COUNT(*) AS store,
+    COUNT(CASE WHEN key GLOB 'thread-refusal-message:2000:*' THEN 1 END) AS thread
+    FROM meta WHERE key GLOB 'thread-refusal-message:*'`).get();
+  return { thread, store };
+}
+
+async function returnWithLiveArrival(t, { seed = [], storeFull = false, history, late, deleted = false, failReplay = false }) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
   t.mock.method(globalThis, 'fetch', async () => Response.json({ id: 'fixture-receipt' }));
   const f = fixture(t, { refusalTick: () => Date.now() });
@@ -26,143 +33,125 @@ async function returned(t, { kept = [], fillStore = false, history, lateId, dele
   f.fail({ kind: 'history', id: THREAD, error: Object.assign(new Error('Missing access'), { status: 403, code: 50001 }) });
   await f.gateway.start(f.secret);
   assert.equal(f.boundary(THREAD).state, 'unavailable');
-  fill(f, THREAD, kept);
-  if (fillStore) {
-    for (const id of range(2100, 5)) fill(f, id, range(20000, id === '2104' && beforeReadId ? 999 : 1000));
-  }
-  if (beforeReadId) {
-    f.channels.get(THREAD).locked = true;
-    f.gateway.boundMessage(f.message(beforeReadId, THREAD));
-    await Promise.all([...f.gateway.inFlight]);
-    f.channels.get(THREAD).locked = false;
-    assert.equal(f.boundary(THREAD).lastSeenId, beforeReadId);
+  fill(f, THREAD, seed);
+  if (storeFull) {
+    for (const id of range(2100, 5)) fill(f, id, range(20000, 1000));
   }
   f.history.set(THREAD, history.map(id => f.message(id, THREAD)));
-  const seen = { thread: 0, store: 0 };
-  const count = f.state.db.prepare(`SELECT COUNT(*) AS store,
-    COUNT(CASE WHEN key GLOB 'thread-refusal-message:2000:*' THEN 1 END) AS thread
-    FROM meta WHERE key GLOB 'thread-refusal-message:*'`);
-  const sample = () => {
-    const sizes = count.get();
-    seen.thread = Math.max(seen.thread, sizes.thread);
-    seen.store = Math.max(seen.store, sizes.store);
-    return { thread: sizes.thread, store: sizes.store };
-  };
-  const intake = f.state.acceptDiscordMessage;
+  const peak = kept(f);
+  const accept = f.state.acceptDiscordMessage;
   t.mock.method(f.state, 'acceptDiscordMessage', function (...args) {
-    const result = intake.apply(this, args);
-    if (!args[1]?.replayRefused) sample();
+    const result = accept.apply(this, args);
+    if (!args[1]?.replayRefused) {
+      const counts = kept(f);
+      peak.thread = Math.max(peak.thread, counts.thread);
+      peak.store = Math.max(peak.store, counts.store);
+    }
     return result;
   });
-  const before = sample();
   const read = f.gateway.fetchHistory;
   let injected = false;
-  async function injectLate() {
-    injected = true;
-    const activeWork = new Set(f.gateway.inFlight);
-    const message = f.message(lateId, THREAD);
-    f.history.get(THREAD).push(message);
-    f.gateway.boundMessage(message);
-    await Promise.all([...f.gateway.inFlight].filter(work => !activeWork.has(work)));
-    if (deleted) f.history.get(THREAD).pop();
-  }
   t.mock.method(f.gateway, 'fetchHistory', async function (channel, options) {
     const page = await read.call(this, channel, options);
-    if (!lateDuringReplay && !injected && lateId && channel.id === THREAD && page.length < options.limit) {
-      await injectLate();
+    if (!injected && late && channel.id === THREAD) {
+      injected = true;
+      const activeWork = new Set(f.gateway.inFlight);
+      const message = f.message(late, THREAD);
+      f.history.get(THREAD).push(message);
+      f.gateway.boundMessage(message);
+      await Promise.all([...f.gateway.inFlight].filter(work => !activeWork.has(work)));
+      if (deleted) f.history.get(THREAD).pop();
     }
     return page;
   });
-  if (lateDuringReplay) {
-    const stageHistory = f.gateway.consumer.intakeMessage;
-    t.mock.method(f.gateway.consumer, 'intakeMessage', async function (message, ready, coverageId, ...args) {
-      if (!injected && message.channelId === THREAD && coverageId) await injectLate();
-      return stageHistory.call(this, message, ready, coverageId, ...args);
-    });
+  if (failReplay) {
+    f.state.db.exec(`CREATE TEMP TRIGGER fail_replay BEFORE INSERT ON messages
+      BEGIN SELECT RAISE(ABORT, 'fixture replay failed'); END`);
   }
   const firstCall = f.calls.length;
   f.fail(null);
   t.mock.timers.tick(MINUTE);
   await Promise.all([...f.gateway.inFlight]);
   await f.gateway.consumer.waitForNativeWork();
-  assert.equal(injected, Boolean(lateId));
-  const receipts = f.state.db.prepare(`SELECT detail FROM receipts WHERE kind='intake-rejected'
-    AND json_extract(detail, '$.discordId')=? ORDER BY id`).all(lateId ?? '').map(row => JSON.parse(row.detail));
-  return {
+  assert.equal(injected, Boolean(late));
+  return { f, result: {
     state: f.boundary(THREAD).state,
     cursor: f.cursor(THREAD),
     ids: f.dispatched.map(message => message.id),
     requests: f.calls.slice(firstCall).filter(call => call.id === THREAD).map(call => [call.kind, call.after ?? null]),
-    before,
-    after: sample(),
-    peak: seen,
-    limits: receipts.flatMap(receipt => receipt.refusedMessageLimit ?? [])
-  };
+    peak,
+    remaining: kept(f)
+  } };
 }
 
-test('at the thread cap, the same return delivers 1,002 messages in order', async t => {
-  const r = await returned(t, { kept: range(101, 1000), history: ['1101'], lateId: '1102' });
-  assert.deepEqual(r.peak, { thread: 1000, store: 1000 });
-  assert.deepEqual(r.limits, ['thread']);
-  assert.equal(r.state, 'ready');
-  assert.equal(r.cursor, '1102');
-  assert.deepEqual(r.ids, range(101, 1002));
-  assert.deepEqual(r.requests, [['channel', null], ['history', '100'], ['history', '1101']]);
-  assert.deepEqual(r.after, { thread: 0, store: 0 });
+test('a returning thread with 1,000 kept messages delivers two more in order', async t => {
+  const { result } = await returnWithLiveArrival(t, { seed: range(101, 1000), history: ['1101'], late: '1102' });
+  assert.equal(result.state, 'ready');
+  assert.deepEqual(result.ids, range(101, 1002));
+  assert.equal(result.cursor, '1102');
+  assert.deepEqual(result.requests, [['channel', null], ['history', '100']]);
+  assert.deepEqual(result.peak, { thread: 1002, store: 1002 });
+  assert.deepEqual(result.remaining, { thread: 0, store: 0 });
 });
 
-test('at the store cap, the returning thread reads late arrivals from history', async t => {
-  const r = await returned(t, { fillStore: true, history: ['101'], lateId: '102' });
-  assert.deepEqual(r.peak, { thread: 0, store: 5000 });
-  assert.deepEqual(r.limits, ['store']);
-  assert.equal(r.state, 'ready');
-  assert.deepEqual(r.ids, ['101', '102']);
-  assert.deepEqual(r.requests, [['channel', null], ['history', '100'], ['history', '101']]);
-  assert.deepEqual(r.after, { thread: 0, store: 5000 });
+test('at the store limit a return delivers a live ID between two fetched IDs', async t => {
+  const { result } = await returnWithLiveArrival(t, { storeFull: true, history: ['101', '103'], late: '102' });
+  assert.equal(result.state, 'ready');
+  assert.deepEqual(result.ids, ['101', '102', '103']);
+  assert.equal(result.cursor, '103');
+  assert.deepEqual(result.requests, [['channel', null], ['history', '100']]);
+  assert.deepEqual(result.peak, { thread: 3, store: 5003 });
+  assert.deepEqual(result.remaining, { thread: 0, store: 5000 });
 });
 
-test('an overflow deleted before the re-read leaves its receipt and the thread ready', async t => {
-  const r = await returned(t, { fillStore: true, history: ['101'], lateId: '102', deleted: true });
-  assert.deepEqual(r.peak, { thread: 0, store: 5000 });
-  assert.deepEqual(r.limits, ['store']);
-  assert.equal(r.state, 'ready');
-  assert.equal(r.cursor, '101');
-  assert.deepEqual(r.ids, ['101']);
-  assert.deepEqual(r.requests, [['channel', null], ['history', '100'], ['history', '101']]);
+test('a live arrival deleted from Discord during the return is delivered from its kept copy', async t => {
+  const { f, result } = await returnWithLiveArrival(t, { storeFull: true, history: ['101'], late: '102', deleted: true });
+  assert.deepEqual(f.history.get(THREAD).map(message => message.id), ['101']);
+  assert.equal(result.state, 'ready');
+  assert.deepEqual(result.ids, ['101', '102']);
+  assert.equal(result.cursor, '102');
+  assert.deepEqual(result.requests, [['channel', null], ['history', '100']]);
+  assert.deepEqual(result.remaining, { thread: 0, store: 5000 });
 });
 
-test('overflow during deferred intake still uses the same return', async t => {
-  const r = await returned(t, { fillStore: true, history: ['101'], lateId: '102', lateDuringReplay: true });
-  assert.deepEqual(r.peak, { thread: 0, store: 5000 });
-  assert.deepEqual(r.limits, ['store']);
-  assert.equal(r.state, 'ready');
-  assert.deepEqual(r.ids, ['101', '102']);
-});
-
-test('exceeding the history bound still ends in GAP at 1,000', async t => {
-  const r = await returned(t, { kept: range(101, 1000), history: range(101, 1001) });
-  assert.deepEqual(r.peak, { thread: 1000, store: 1000 });
-  assert.equal(r.state, 'gap');
-  assert.equal(r.cursor, '1100');
-  assert.deepEqual(r.ids, []);
-  assert.deepEqual(r.requests, [['channel', null], ...[100, 200, 300, 400, 500, 600, 700, 800, 900, 1000]
+test('a return beyond the history bound leaves GAP and the later live copy', async t => {
+  const { result } = await returnWithLiveArrival(t, {
+    seed: range(101, 1000), history: range(1101, 1001), late: '2102'
+  });
+  assert.equal(result.state, 'gap');
+  assert.equal(result.cursor, '2100');
+  assert.deepEqual(result.ids, []);
+  assert.deepEqual(result.requests, [['channel', null], ...[100, 1200, 1300, 1400, 1500, 1600, 1700, 1800, 1900, 2000]
     .map(cursor => ['history', String(cursor)])]);
-  assert.deepEqual(r.after, { thread: 0, store: 0 });
+  assert.deepEqual(result.peak, { thread: 2001, store: 2001 });
+  assert.deepEqual(result.remaining, { thread: 1, store: 1 });
 });
 
-test('below both caps, requests, kept rows and delivery order match main', async t => {
-  const r = await returned(t, { kept: ['101'], history: ['101', '102'], lateId: '103' });
-  assert.deepEqual(r, {
+test('below both limits, requests, kept rows and delivery order match main', async t => {
+  const { result } = await returnWithLiveArrival(t, { seed: ['101'], history: ['101', '102'], late: '103' });
+  assert.deepEqual(result, {
     state: 'ready', cursor: '103', ids: ['101', '102', '103'],
     requests: [['channel', null], ['history', '100']],
-    before: { thread: 1, store: 1 }, after: { thread: 0, store: 0 }, peak: { thread: 3, store: 3 }, limits: []
+    peak: { thread: 3, store: 3 }, remaining: { thread: 0, store: 0 }
   });
 });
 
-test('an out-of-order overflow is picked up even when lastSeenId stays put', async t => {
-  const r = await returned(t, { fillStore: true, beforeReadId: '103', history: ['101'], lateId: '102' });
-  assert.deepEqual(r.peak, { thread: 1, store: 5000 });
-  assert.deepEqual(r.limits, ['store']);
-  assert.equal(r.state, 'ready');
-  assert.deepEqual(r.ids, ['101', '102', '103']);
+test('a failed replay retains and counts its staged rows, then idle intake enforces the cap', async t => {
+  const { f, result } = await returnWithLiveArrival(t, { seed: range(101, 1000), history: ['1101'], late: '1102', failReplay: true });
+  assert.equal(result.state, 'unavailable');
+  assert.deepEqual(result.ids, []);
+  assert.deepEqual(result.remaining, { thread: 1002, store: 1002 });
+  assert.equal(f.gateway.refusedThreadRecovery.returning(THREAD), false);
+  const status = f.state.getReadiness().keptRefusedMessages;
+  assert.deepEqual(status.threads.map(({ threadId, count }) => [threadId, count]), [[THREAD, 1002]]);
+  assert.equal(status.total, 1002);
+
+  f.channels.get(THREAD).locked = true;
+  f.gateway.boundMessage(f.message('1103', THREAD));
+  await Promise.all([...f.gateway.inFlight]);
+  assert.equal(f.boundary(THREAD).state, 'unavailable');
+  assert.deepEqual(kept(f), { thread: 1002, store: 1002 });
+  const receipt = f.state.db.prepare(`SELECT json_extract(detail, '$.refusedMessageLimit') AS limitName
+    FROM receipts WHERE kind='intake-rejected' AND json_extract(detail, '$.discordId')=?`).get('1103');
+  assert.equal(receipt.limitName, 'thread');
 });

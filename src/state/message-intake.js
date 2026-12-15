@@ -9,7 +9,7 @@ const { THREAD_STATES, THREAD_INTAKE_REASONS, THREAD_RECEIPT_KINDS } = require('
 const { intakeCutoffDecision } = require('./intake');
 const { heldMessageRejection, recordIntakeRejection } = require('./intake-rejection');
 const { currentThreadRefusal, isReturningRefusal } = require('../../dist/state/thread-enrollment/refusals');
-const { hasStagedRefusedMessages, stageRefusedMessage } = require('./thread-enrollment/refused-messages');
+const { hasStagedRefusedMessages, stageRefusedMessage, stageLiveRefusedMessage } = require('./thread-enrollment/refused-messages');
 const { WATCHER_NOTICE_RECEIPTS, WATCHER_NOTICE_JOURNAL, WATCHER_NOTICE_AUTHORITY, WATCHER_NOTICE_PUBLICATION_SOURCE } = require('./watcher-notice');
 const { TOWN_HALL_CHILD_CONTRACT, decodeTownHallChild, townHallChildAgentRequest } = require('../town-hall-child');
 const { TOWN_HALL_CHILD_INTAKE_REASON } = require('./town-hall-journal');
@@ -83,8 +83,8 @@ function createMessageIntakeHandlers({
               !bindingMatchesExpected(route.binding, expectedBinding)) return { stale: true };
           const heldRejection = heldMessageRejection(this, route.binding.channelId, event.channelId, event.id);
           if (heldRejection) return this.reject(heldRejection);
-          const limit = stageRefusedMessage(this, route.enrollment, route.binding, event);
-          return limit ? { accepted: false, unstagedRefusedMessage: event } : { accepted: false };
+          stageRefusedMessage(this, route.enrollment, route.binding, event);
+          return { accepted: false };
         });
       }
     }
@@ -207,14 +207,12 @@ function createMessageIntakeHandlers({
       let refusedMessageLimit;
       let logRefusedMessageLimit = false;
       if (reason === THREAD_INTAKE_REASONS.UNAVAILABLE && !handoffPaused && /^\d+$/.test(event.id) &&
-          !cutoffReason && !this.getMessage(event.id)) {
-        const pending = enrollment.state === THREAD_STATES.PENDING;
-        const refusal = pending ? null : currentThreadRefusal(this, enrollment, binding);
-        if (pending || refusal) {
-          refusedMessageLimit = stageRefusedMessage(this, enrollment, binding, { ...event, attachments });
-          if (refusedMessageLimit) {
-            logRefusedMessageLimit = firstRefusedMessageLimit(this, enrollment, binding);
-          }
+          !cutoffReason &&
+          !this.getMessage(event.id) && (enrollment.state === THREAD_STATES.PENDING ||
+            currentThreadRefusal(this, enrollment, binding))) {
+        refusedMessageLimit = stageLiveRefusedMessage(this, enrollment, binding, { ...event, attachments });
+        if (refusedMessageLimit) {
+          logRefusedMessageLimit = firstRefusedMessageLimit(this, enrollment, binding);
         }
       }
       let townHallRefusal = null;

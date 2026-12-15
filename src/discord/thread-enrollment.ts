@@ -78,8 +78,6 @@ export function assertPublicThread(channel: ThreadChannel | null, binding: Threa
   }
 }
 
-interface RefusedHistoryEvent { id: string; channelId: string }
-
 interface ThreadStateOwner {
   getBinding(id: string): ThreadBinding | null;
   getMessageRoute(id: string): ThreadRoute | null;
@@ -90,11 +88,8 @@ interface ThreadStateOwner {
   reconcileRefusedThread?(id: string, binding: ThreadBinding, attemptId: string): ThreadEnrollment | null;
   holdsRefusedThread?(enrollment: ThreadEnrollment, binding: ThreadBinding): boolean;
   hasStagedRefusedMessages?(id: string, generation: number): boolean;
-  refusedMessageReceiptCursor?(): number;
-  unkeptRefusedMessageCoverage?(id: string, parentId: string, after: string | null, boundaryReceiptId: number):
-    { discordId: string; latestReceiptId: number } | null;
   finishRefusedMessages?(id: string, binding: ThreadBinding, agentToken: string | null, through: string | null,
-    finish: (through: string | null) => boolean, historyOverflow?: RefusedHistoryEvent[]): boolean;
+    finish: (through: string | null) => boolean): boolean;
   checkpointThread(id: string, coverage: string, binding: ThreadBinding, expectedEnrollment?: ThreadEnrollment | null): ThreadEnrollment | null;
   hasIntakeEvidence(id: string): boolean;
   retireDeletedThread(id: string): ThreadEnrollment | null;
@@ -163,8 +158,7 @@ interface ThreadGateway {
   normalizeFetchedMessage(message: HistoryMessage, channel: ThreadChannel): unknown;
   consumer: {
     intakeMessage(message: unknown, ready: boolean, coverage: string | null, binding: ThreadBinding,
-      emitReceipt?: boolean, signal?: AbortSignal | null, deadline?: number | null, bypassBarrier?: boolean):
-      Promise<{ stale?: boolean; unstagedRefusedMessage?: RefusedHistoryEvent }>;
+      emitReceipt?: boolean, signal?: AbortSignal | null, deadline?: number | null, bypassBarrier?: boolean): Promise<{ stale?: boolean }>;
   };
 }
 
@@ -173,7 +167,6 @@ const compareIds = (a: string, b: string) => BigInt(a) < BigInt(b) ? -1 : BigInt
 
 interface RefusalAttempt {
   id: string;
-  boundaryReceiptId: number;
   fetchChannel(id: string): Promise<ThreadChannel | null>;
   fetchHistory(channel: ThreadChannel, options: { limit: number; after?: string; signal: AbortSignal }): Promise<unknown>;
   prepareHistoryMessage(message: unknown): unknown;
@@ -294,7 +287,6 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
   let channelResolved = false;
   let fetchingHistory = false;
   const deferredHistory: HistoryMessage[] = [];
-  const historyOverflow: RefusedHistoryEvent[] = [];
   const reconcileRefusal = () => {
     if (!refusalAttempt || refusalAttempt.reconciled) return true;
     const pending = gateway.state.reconcileRefusedThread?.(enrollment.threadId, binding, refusalAttempt.id);
@@ -331,11 +323,6 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
         throw new Error('Thread history result is unavailable');
       }
       return gateway.historyMessages(result);
-    };
-    const intakeRecoveredHistory = (message: HistoryMessage) => {
-      const fetched = gateway.normalizeFetchedMessage(message, channel);
-      return gateway.consumer.intakeMessage(refusalAttempt?.prepareHistoryMessage(fetched) ?? fetched,
-        false, message.id, binding, false, signal, deadline, true);
     };
     if (!enrollment.adoptedAt) {
       if (checkpointOnly) return false;
@@ -376,76 +363,66 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
     let pages = 0;
     let total = 0;
     let complete = false;
-    let receiptsBeforePage = 0;
-    let unkeptCoverage: string | null = null;
-    for (;;) {
-      while (!complete && pages < gateway.historyMaxPages && total < gateway.historyMaxMessages) {
-        if (!current()) return false;
-        const options = { limit: gateway.historyPageLimit, signal, ...(after ? { after } : {}) };
-        if (refusalAttempt) receiptsBeforePage = gateway.state.refusedMessageReceiptCursor?.() ?? 0;
-        const page = await readHistory(options);
-        if (!current()) return false;
-        const fetchedEnrollment = gateway.state.getThreadEnrollment(enrollment.threadId);
-        if (!fetchedEnrollment?.active || fetchedEnrollment.state === THREAD_STATES.GAP ||
-            (fetchedEnrollment.state === THREAD_STATES.UNAVAILABLE && !beforeRefusalReturn())) return false;
-        ownedEnrollment = fetchedEnrollment;
-        pages += 1;
-        if (!page.length) { complete = true; break; }
-        if (page.some(message => !/^\d+$/.test(message.id))) throw new Error('Thread history message has no stable ID');
-        page.sort((a, b) => compareIds(a.id, b.id));
-        const fresh = after ? page.filter(message => compareIds(message.id, after!) > 0) : page;
-        if (!fresh.length) { complete = true; break; }
-        for (const message of fresh) {
-          if (!current()) return false;
-          if (total >= gateway.historyMaxMessages) break;
-          if (checkpointOnly) {
-            if (!gateway.state.hasIntakeEvidence(message.id)) {
-              const fenced = boundary(THREAD_STATES.PENDING, 'Thread history custody gap detected', message.id);
-              return fenced ? recoverThread(gateway, fenced, signal, epoch, wait, false, deadline) : false;
-            }
-          } else if (beforeRefusalReturn()) {
-            deferredHistory.push(message);
-          } else {
-            const intake = await intakeRecoveredHistory(message);
-            if (intake?.stale || !current()) return false;
-            if (intake?.unstagedRefusedMessage) historyOverflow.push(intake.unstagedRefusedMessage);
-            const afterIntake = gateway.state.getThreadEnrollment(enrollment.threadId);
-            if (!afterIntake?.active || afterIntake.state === THREAD_STATES.GAP || afterIntake.state === THREAD_STATES.UNAVAILABLE) return false;
-            ownedEnrollment = afterIntake;
-          }
-          after = message.id;
-          total += 1;
-        }
-        if (total >= gateway.historyMaxMessages) {
-          const consumedPage = after === fresh[fresh.length - 1].id;
-          if (page.length < gateway.historyPageLimit && consumedPage) complete = true;
-          break;
-        }
-        if (fresh.length < page.length && page.length === gateway.historyPageLimit) throw new Error('Thread history overlapped cursor without complete coverage');
-        if (page.length < gateway.historyPageLimit) { complete = true; break; }
-      }
+    while (pages < gateway.historyMaxPages && total < gateway.historyMaxMessages) {
       if (!current()) return false;
-      const unkept = complete && refusalAttempt
-        ? gateway.state.unkeptRefusedMessageCoverage?.(enrollment.threadId, binding.channelId, after, refusalAttempt.boundaryReceiptId)
-        : null;
-      if (unkept && unkept.latestReceiptId > receiptsBeforePage) {
-        // The final page can predate live intake. Continue from its cursor with the same budget.
-        complete = false;
-        continue;
+      const options = { limit: gateway.historyPageLimit, signal, ...(after ? { after } : {}) };
+      const page = await readHistory(options);
+      if (!current()) return false;
+      const fetchedEnrollment = gateway.state.getThreadEnrollment(enrollment.threadId);
+      if (!fetchedEnrollment?.active || fetchedEnrollment.state === THREAD_STATES.GAP ||
+          (fetchedEnrollment.state === THREAD_STATES.UNAVAILABLE && !beforeRefusalReturn())) return false;
+      ownedEnrollment = fetchedEnrollment;
+      pages += 1;
+      if (!page.length) { complete = true; break; }
+      if (page.some(message => !/^\d+$/.test(message.id))) throw new Error('Thread history message has no stable ID');
+      page.sort((a, b) => compareIds(a.id, b.id));
+      const fresh = after ? page.filter(message => compareIds(message.id, after!) > 0) : page;
+      if (!fresh.length) { complete = true; break; }
+      for (const message of fresh) {
+        if (!current()) return false;
+        if (total >= gateway.historyMaxMessages) break;
+        if (checkpointOnly) {
+          if (!gateway.state.hasIntakeEvidence(message.id)) {
+            const fenced = boundary(THREAD_STATES.PENDING, 'Thread history custody gap detected', message.id);
+            return fenced ? recoverThread(gateway, fenced, signal, epoch, wait, false, deadline) : false;
+          }
+        } else if (beforeRefusalReturn()) {
+          deferredHistory.push(message);
+        } else {
+          const intake = await gateway.consumer.intakeMessage(
+            gateway.normalizeFetchedMessage(message, channel), false, message.id, binding, false, signal, deadline, true
+          );
+          if (intake?.stale || !current()) return false;
+          const afterIntake = gateway.state.getThreadEnrollment(enrollment.threadId);
+          if (!afterIntake?.active || afterIntake.state === THREAD_STATES.GAP || afterIntake.state === THREAD_STATES.UNAVAILABLE) return false;
+          ownedEnrollment = afterIntake;
+        }
+        after = message.id;
+        total += 1;
       }
-      unkeptCoverage = unkept?.discordId ?? null;
-      if (!refusalAttempt || refusalAttempt.reconciled) break;
+      if (total >= gateway.historyMaxMessages) {
+        const consumedPage = after === fresh[fresh.length - 1].id;
+        if (page.length < gateway.historyPageLimit && consumedPage) complete = true;
+        break;
+      }
+      if (fresh.length < page.length && page.length === gateway.historyPageLimit) throw new Error('Thread history overlapped cursor without complete coverage');
+      if (page.length < gateway.historyPageLimit) { complete = true; break; }
+    }
+    if (!current()) return false;
+    if (refusalAttempt && !refusalAttempt.reconciled) {
       const lastSeen = ownedEnrollment.lastSeenId;
-      if (complete && !unkeptCoverage && lastSeen && (!after || compareIds(lastSeen, after) > 0) && !closingRetry &&
+      if (complete && lastSeen && (!after || compareIds(lastSeen, after) > 0) && !closingRetry &&
           !gateway.state.hasStagedRefusedMessages?.(enrollment.threadId, binding.generation)) {
         return recoverThread(gateway, ownedEnrollment, signal, epoch, wait, false, deadline, true, refusalAttempt);
       }
       if (!reconcileRefusal()) return false;
       for (const message of deferredHistory) {
         if (!current()) return false;
-        const intake = await intakeRecoveredHistory(message);
+        const intake = await gateway.consumer.intakeMessage(
+          refusalAttempt.prepareHistoryMessage(gateway.normalizeFetchedMessage(message, channel)),
+          false, message.id, binding, false, signal, deadline, true
+        );
         if (intake?.stale || !current()) return false;
-        if (intake?.unstagedRefusedMessage) historyOverflow.push(intake.unstagedRefusedMessage);
         const updated = gateway.state.getThreadEnrollment(enrollment.threadId);
         if (!updated?.active || updated.state !== THREAD_STATES.PENDING) return false;
         ownedEnrollment = updated;
@@ -456,19 +433,16 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
       return gateway.state.finishRefusedMessages(enrollment.threadId, binding, gateway.discordToken ?? null,
         complete ? null : after, covered => {
           ownedEnrollment = gateway.state.getThreadEnrollment(enrollment.threadId) ?? ownedEnrollment;
-          let coverage = covered;
-          for (const id of [after, unkeptCoverage]) {
-            if (id && (!coverage || compareIds(id, coverage) > 0)) coverage = id;
-          }
           const limitReached = !complete || Boolean(ownedEnrollment.lastSeenId &&
-            (!coverage || compareIds(ownedEnrollment.lastSeenId, coverage) > 0));
+            (!covered || compareIds(ownedEnrollment.lastSeenId, covered) > 0) &&
+            (!after || compareIds(ownedEnrollment.lastSeenId, after) > 0));
           if (limitReached) {
             boundary(THREAD_STATES.GAP, 'Thread history recovery bound reached', covered, undefined, undefined, null, true);
             return false;
           }
-          return boundary(THREAD_STATES.READY, 'Thread history recovered', null, coverage,
+          return boundary(THREAD_STATES.READY, 'Thread history recovered', null, covered ?? after,
             startingLastSeenId, null, true)?.state === THREAD_STATES.READY;
-        }, historyOverflow);
+        });
     }
     if (!complete) {
       if (checkpointOnly) {

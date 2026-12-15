@@ -6,7 +6,7 @@ const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const test = require('node:test');
 const { fixture } = require('./helpers/intake-recovery-fixture');
-const { stageRefusedMessage } = require('../src/state/thread-enrollment/refused-messages');
+const { stageLiveRefusedMessage } = require('../src/state/thread-enrollment/refused-messages');
 
 const THREAD = '2000';
 const MINUTE = 60_000;
@@ -17,7 +17,7 @@ function event(id, channelId, content = shortText) {
 }
 
 function stage(state, threadId, id, generation = 1, content) {
-  return state.transaction(() => stageRefusedMessage(state, { threadId }, { generation }, event(id, threadId, content)));
+  return state.transaction(() => stageLiveRefusedMessage(state, { threadId }, { generation }, event(id, threadId, content)));
 }
 
 function fill(state, threadId, count, start = 101) {
@@ -133,13 +133,14 @@ test('live intake serializes arrivals at the thread cap and logs the first refus
   assert.equal(logs.filter(line => line.includes('limit for kept messages')).length, 1);
 });
 
-test('an earlier refusal cannot suppress the log during a later pending return', async t => {
+test('an earlier refusal cannot suppress the log when a later refusal is idle with kept rows', async t => {
   const f = await startRefused(t);
   const logs = [];
   f.gateway.logger = line => logs.push(line);
   for (let i = 0; i < 5; i++) fill(f.state, String(2100 + i), 1000, 10000 + i * 1000);
   await live(f, THREAD, 1101);
   assert.deepEqual(rejections(f.state, 1101).map(row => row.refusedMessageLimit), ['store']);
+  f.history.get(THREAD).push(f.message('1101', THREAD));
   await returnThread(t, f);
   assert.equal(f.boundary(THREAD).state, 'ready');
 

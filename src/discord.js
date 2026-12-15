@@ -513,16 +513,15 @@ class DiscordGateway {
       this.controllers.add(controller);
       const work = (readyLive
         ? this.consumer.handleMessage(message, controller.signal, binding, () => this.noteLiveIntake(message))
-        : this.consumer.intakeMessage(message, bindingReady, null, binding, true, controller.signal))
-        .then(intake => {
+        : this.consumer.intakeMessage(message, bindingReady, null, binding, true, controller.signal).then(intake => {
           if (intake?.logRefusedMessageLimit) {
             this.logger(`Refused thread ${message.channelId} reached the ${intake.logRefusedMessageLimit} limit for kept messages.`);
           }
-          if (!readyLive && canWakeRefusal && intake?.reason === THREAD_INTAKE_REASONS.UNAVAILABLE && route?.enrollment &&
+          if (canWakeRefusal && intake?.reason === THREAD_INTAKE_REASONS.UNAVAILABLE && route?.enrollment &&
               isAfterAutoEnrollmentCutoff(message.id, route.handoffCutoffId || '0')) this.refusedThreadRecovery.nudge(route.deliveryChannelId);
           if (heldReady && !intake?.stale) this.noteLiveIntake(message);
           return intake;
-        })
+        }))
         .catch(async error => {
           let gapRecorded = false;
           if (this.isAttachmentIntakeFailure(error)) {

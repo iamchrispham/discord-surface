@@ -141,16 +141,20 @@ live message while the thread is refused and includes it once in that order, eve
 omits it from history. The kept copy uses the text the Gateway first saw. An edit during the
 refusal does not replace that text, and a deletion does not withdraw the copy.
 
-The Gateway keeps up to 1,000 messages per refused thread across binding generations and up
-to 5,000 in the store. The per-thread limit matches the automatic return's history read of
-ten pages of 100 messages. The store limit has room for five full threads. When a limit is
-full, the arriving message is not kept. Its `intake-rejected` receipt names the limit in
-`refusedMessageLimit` (`thread` or `store`), and the Gateway logs the first limit hit during
-each refusal. The return can still deliver the message from Discord history. When the message
-arrives during the return after its last page, the return reads again from its cursor using
-the same deadline and history limits. If Discord deletes the message before the read reaches
-it, its receipt is the remaining trace.
-Existing copies above either limit stay in the store. New copies can be kept when both counts
+When a refused thread has no return running, the Gateway keeps up to 1,000 messages for that
+thread across binding generations and up to 5,000 across the store. The thread limit matches
+the automatic return's history bound of ten pages of 100 messages. The store limit has room
+for five full threads. An arrival past either limit leaves an `intake-rejected` receipt with
+`refusedMessageLimit` set to `thread` or `store`. The Gateway logs the first limit hit during
+each refusal. A later return can still deliver that arrival from Discord history. If Discord
+deletes it first, the receipt is the remaining trace.
+
+During a return, the Gateway keeps fetched history and qualifying live arrivals so it can
+replay them together in ID order, including live copies that Discord deletes. A thread can
+hold its 1,000 kept messages, plus what one return reads (at most 1,000), plus what arrives
+while that return runs. The store total can also exceed its limit during a return. Remaining
+copies after a failed return stay in the counts, including any above either limit. While
+the thread has no return running, it can keep another live arrival only when both counts
 are below their limits.
 
 Both `status` and `status --all` report each thread's count, the store total and both limits
