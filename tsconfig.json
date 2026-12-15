@@ -76,6 +76,7 @@
     "src/discord/board-refresh.ts",
     "src/board-refresh.ts",
     "src/state/direct-post.ts",
+    "src/state/recovery-message-id.ts",
     "src/state/direct-post/contracts.ts",
     "src/state/direct-post/recovery.ts",
     "src/state/direct-post/receipt-queries.ts",

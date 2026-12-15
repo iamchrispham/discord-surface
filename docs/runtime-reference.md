@@ -1711,6 +1711,10 @@ after evidence that no Discord message was created, or `--resolution reply_sent 
 --reply-message-id MESSAGE_ID` after finding the message. The adapter does not infer either
 outcome from a timeout.
 
+The message ID must contain 1 to 20 digits, have no leading zero, be at most
+`18446744073709551615`, and be unused by any other post in the store. A refused recovery leaves
+the attempt unchanged. This applies to every reply part.
+
 While the Gateway runs, durable work that a failure leaves unfinished, such as a live message
 whose intake failed, a decision click whose settle failed, a recovery pass that failed, or a Codex
 message whose app server gave no answer, is run
@@ -1941,6 +1945,13 @@ node src/cli.js post-file-cleanup \
 
 Cleanup deletes only the state-owned snapshot files and releases the reservation. Native reply
 uploads and signed agent attachment delivery use separate contracts.
+
+For a direct post with an unknown outcome, use `recover --direct-post-request-id REQUEST_ID`
+with `--direct-post-attempt-id ATTEMPT_ID --resolution sent --evidence-scope SCOPE` and the
+confirmed `--direct-post-message-id MESSAGE_ID` or matching `--direct-post-nonce NONCE`.
+The message ID must contain 1 to 20 digits, have no leading zero, be at most
+`18446744073709551615`, and be unused by any other post in the store. A refused recovery leaves
+the attempt unchanged.
 
 ### Native reply local files
 
@@ -2366,9 +2377,9 @@ For an unknown room part or child, use the `recover` command and flags printed
 with that post. They identify the broadcast ID, journal key, attempt, and either
 the room part or recipient packet ID. Use `--resolution sent` with the confirmed
 Discord message ID and matching nonce or `--resolution not_sent` when you have
-confirmed the post was never made. The message ID must contain 1 to 20 digits,
-have no leading zero, and be unused by any other post in the broadcast, including
-room parts. A refused recovery leaves the attempt unchanged. Recovery writes
+confirmed the post was never made. The message ID must contain 1 to 20 digits, have no leading zero, be at most
+`18446744073709551615`, and be unused by any other post in the store. A refused recovery leaves
+the attempt unchanged. Recovery writes
 local evidence and sends no message. A `not_sent` settlement makes the post
 eligible for the next send.
 
