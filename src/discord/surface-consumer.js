@@ -46,6 +46,10 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     return needsSigningToken(input) ? agentCredential() : null;
   }
 
+  function threadParentId(message) {
+    return message.channel?.isThread?.() ? message.channel.parentId : null;
+  }
+
   function rejectEnrolledChildBot(message, expectedBinding, ready, coverageId = null) {
     const route = state.getMessageRoute(message?.channelId);
     if (!route?.enrollment || !message?.author?.bot) return null;
@@ -452,6 +456,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
       const result = state.acceptDiscordMessage(input, {
         ready,
         expectedBinding,
+        threadParentId: threadParentId(message),
         agentToken: signingTokenFor(input)
       });
       if (!result.stale) onIntake?.(message, result);
@@ -483,6 +488,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
         ready: effectiveReady,
         coverageId,
         expectedBinding,
+        threadParentId: threadParentId(message),
         agentToken: signingTokenFor(input)
       });
     }, { signal, bypassBarrier });
