@@ -1350,10 +1350,37 @@ with one of these values:
 - `not_submitted` returns the message to the queue when evidence confirms it never arrived. The
   Gateway retries it in message ID order, even when a later uncertain message is holding its own
   successors. Messages delivered during a release have already gone ahead of the retry.
-  If the wake is lost while later messages wait behind a hold, the running Gateway starts the
-  earlier resend on its next hold check, at most 60 seconds later. With the wake lost and nothing
-  else queued, the resend waits for the next reconciliation as before.
-  See [issue #730](https://github.com/iamchrispham/discord-surface/issues/730).
+  A received wake starts reconciliation immediately. If the wake is lost, the acknowledgment
+  watcher finds the approval on its next successful receipt read and schedules a session check,
+  even when no other message is queued. With an idle watcher, a ready session and an available
+  transport, the first dispatch check is due about 1.05 seconds after the file notice
+  (`ACK_WATCH_SETTLE_MS` plus `HANDOFF_INITIAL_DELAY_MS`).
+
+  If the watcher is sending acknowledgments, it finishes that pass before reading again.
+  After a successful pass with more work, the next read is due within `ACK_WATCH_SETTLE_MS`
+  of completion, sooner if a read was already scheduled. An acknowledgment with a pending
+  retry can also trigger a read when its saved `retryAt` comes due.
+
+  A failed receipt read or acknowledgment pass starts drain backoff at one second (`rearmMs`).
+  Consecutive failures double it up to 60 seconds (`ACK_DRAIN_MAX_BACKOFF_MS`). A timer or
+  file notice during that interval waits for the remaining backoff. A successful read finds
+  the approval and schedules the session check. A subsequent failure starts another backoff.
+
+  If the store folder watch reports an error, it closes and file notices can be missed.
+  Reattachment starts after one second (`rearmMs`). The delay doubles on each failure up to
+  60 seconds and resets on a notice from the current watch. Successful attachment schedules
+  a receipt read within `ACK_WATCH_SETTLE_MS`, subject to drain backoff. A failed setup also
+  schedules a receipt read after the current reattachment delay, subject to drain backoff.
+  A read already due sooner can find the approval first. Startup also schedules a receipt read.
+  These waits can extend past a minute from approval.
+
+  If the session or transport is unready, the approval stays queued until a later session check
+  or ordinary recovery sees a ready route. The check interval doubles up to 60 seconds
+  (`HANDOFF_MAX_DELAY_MS`). Readiness has no deadline. A stopped Gateway checks at startup.
+  The resend check uses the pending reconciliation pass a received wake also runs.
+  The pass can send ready, authorized saved decisions from other sessions.
+  Until dispatch starts, `status --message-id ID` shows `accepted`. When dispatch starts or the
+  message leaves the queue, the Gateway stops checking that approval.
 - `hold_released` allows later messages through in order while the original delivery stays uncertain.
   It does not resend the original. If the original never arrived, the session works on later
   messages without it. Only the operator can release the hold. A repeated release keeps its first
@@ -1369,7 +1396,9 @@ described under [A store file that is not a regular file](#a-store-file-that-is-
 The command saves the resolution before requesting a wake. The running Gateway must advertise
 `message-settlement-wake-v1` for the two settlement resolutions or `message-hold-release-wake-v1`
 for a release. `gatewayWake.requested` reports whether it sent the signal. A compatible Gateway
-rechecks waiting messages within 60 seconds or reads the resolution at startup if it was stopped.
+rechecks waiting messages on its session check or reads the resolution at startup if it was stopped.
+The acknowledgment watcher and session checks above determine the wait for an isolated
+`not_submitted` approval.
 An earlier Gateway keeps holding the uncertain message. Upgrade and restart that Gateway for a release
 to take effect. Restart a Gateway without settlement wake support after a `not_submitted` resolution
 to move waiting messages.

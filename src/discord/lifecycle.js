@@ -3,6 +3,7 @@
 const { caughtError } = require('./recovery-fetch');
 const { discordIdAt } = require('./thread-enrollment');
 const { scanStartupThreads } = require('./startup-thread-enrollment');
+const { COURIER_RECEIPT_KINDS } = require('../../dist/state/courier-route/constants');
 
 const STARTUP_DISCONNECT = 'startup-disconnect';
 
@@ -107,6 +108,10 @@ function createGatewayLifecycleHandlers({
         state: this.state,
         send: (message, reaction) => this.sendAcknowledgment(message, reaction),
         deliver: this.deliverAcknowledgment,
+        receiptObserver: {
+          kind: COURIER_RECEIPT_KINDS.RECONCILED_NOT_SUBMITTED,
+          notify: messageIds => this.consumer.observeResendApprovals(messageIds)
+        },
         onAcknowledged: messageId => {
           if (this.stopping) return null;
           const message = this.state.getMessage(messageId);

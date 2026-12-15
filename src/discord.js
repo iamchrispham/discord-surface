@@ -433,7 +433,9 @@ class DiscordGateway {
       waitingForRefusalRetry: messageId => this.notSubmittedFollowUp.waitingForRefusalRetry(messageId),
       onUnsettledHold: (key, recheck, ...failure) => this.recoveryHandoff.retry(key, recheck, ...failure),
       cancelUnsettledHold: key => this.recoveryHandoff.cancel(key),
-      onSettledPredecessor: messageId => this.reconcilePending(undefined, { allowPaused: true, messageIds: [messageId] }),
+      onSettledPredecessor: (messageIds, { approvedResendsOnly = false } = {}) =>
+        this.reconcilePending(approvedResendsOnly ? null : undefined, { allowPaused: true, messageIds, approvedResendsOnly }),
+      canRecoverResends: () => this.started && this.transportReady,
       courierRoute: courierRoute || recoveryOptions.courierRoute || null,
       observeOptions: {
         ...observeOptions,
@@ -1990,7 +1992,8 @@ class DiscordGateway {
     channelIds = null,
     messageIds = null,
     onClaudeHandover,
-    qualifiedThread = null
+    qualifiedThread = null,
+    approvedResendsOnly = false
   } = {}) {
     const lifecycleEpoch = this.lifecycleEpoch;
     const connectionEpoch = this.connectionEpoch;
@@ -1999,6 +2002,12 @@ class DiscordGateway {
       if (!this.isCurrentLifecycle(lifecycleEpoch) || connectionEpoch !== this.connectionEpoch) return HANDOFF_NOT_RUN;
     }
     if (!this.isCurrentLifecycle(lifecycleEpoch)) return HANDOFF_NOT_RUN;
+    if (approvedResendsOnly) {
+      if (!this.transportReady || !messageIds?.length) return HANDOFF_NOT_RUN;
+      const approved = new Set(this.state.undispatchedResendApprovals(messageIds).map(message => message.id));
+      messageIds = messageIds.filter(id => approved.has(id));
+      if (!messageIds.length) return HANDOFF_NOT_RUN;
+    }
     const cutoff = before === undefined ? new Date().toISOString() : before;
     const hasReadyBinding = this.state.listBindings().some(binding => {
       return binding.active && binding.readiness === READINESS.READY;

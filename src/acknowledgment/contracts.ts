@@ -82,6 +82,7 @@ export interface AcknowledgmentWatchOptions {
   send: AcknowledgmentSend;
   deliver?: AcknowledgmentDelivery;
   onAcknowledged?: ((messageId: string) => unknown | Promise<unknown>) | null;
+  receiptObserver?: { kind: string; notify: (messageIds: string[] | null) => void };
   logger?: (message: string) => void;
   watchFactory?: typeof fs.watch;
   rearmMs?: number;
