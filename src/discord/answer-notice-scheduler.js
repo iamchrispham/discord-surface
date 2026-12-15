@@ -7,12 +7,14 @@ const { decisionFailureText } = require('../../dist/state/decision/deleted-answe
 const { NOTICE_RETRY_GAP_MS } = require('./notice-retry-schedule');
 
 const MAX_DELAY_MS = 2_147_483_647;
+const IMMEDIATE_WAKE_GAP_MS = 1_000;
 const unsavedByStore = new WeakMap();
 
 function createAnswerNoticeScheduler(gateway, send, waitForRecoveryOperation) {
   const active = new Map();
   let timer;
   let armedAt = Infinity;
+  let lastImmediateWakeAt = -Infinity;
   let storeRetryAt = 0;
   let readRetryAt = 0;
   let unsubscribe;
@@ -20,6 +22,9 @@ function createAnswerNoticeScheduler(gateway, send, waitForRecoveryOperation) {
   let hasDebt = false;
 
   function arm(dueAt) {
+    const now = Date.now();
+    const immediate = dueAt <= now;
+    if (immediate) dueAt = Math.max(dueAt, lastImmediateWakeAt + IMMEDIATE_WAKE_GAP_MS);
     if (dueAt === armedAt) return;
     if (timer !== undefined) clearTimeout(timer);
     timer = undefined;
@@ -29,8 +34,9 @@ function createAnswerNoticeScheduler(gateway, send, waitForRecoveryOperation) {
       if (timer !== wake) return;
       timer = undefined;
       armedAt = Infinity;
+      if (immediate) lastImmediateWakeAt = Date.now();
       refresh(true);
-    }, Math.min(MAX_DELAY_MS, Math.max(0, dueAt - Date.now())), gateway.logger);
+    }, Math.min(MAX_DELAY_MS, Math.max(0, dueAt - now)), gateway.logger);
     timer = wake;
     wake.unref?.();
   }
@@ -72,6 +78,7 @@ function createAnswerNoticeScheduler(gateway, send, waitForRecoveryOperation) {
     if (gateway.stopping || !gateway.started) {
       unsubscribe?.();
       unsubscribe = undefined;
+      lastImmediateWakeAt = -Infinity;
       arm(Infinity);
       return;
     }

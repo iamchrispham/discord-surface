@@ -204,6 +204,61 @@ for (const definite of [false, true]) {
   });
 }
 
+for (const record of ['first failure', 'first reservation', 'ending']) {
+  test(`an unreadable ${record} arms no notice wake`, async t => {
+    const { state, events, createGateway } = setup(t);
+    const click = failedClick(state);
+    if (record === 'ending') {
+      state.unbind('channel');
+      state.db.prepare("UPDATE meta SET value=json_set(value,'$.endedAt','invalid') WHERE key=?").run(ENDING + ID);
+      assert.equal(ending.listEndedAnswers(state).length, 0);
+    } else if (record === 'first reservation') {
+      state.db.prepare('INSERT INTO meta(key,value) VALUES(?,?)').run(FIRST + ID, JSON.stringify({
+        binding: { ...click.binding, nativeId: null }, state: 'retrying', tries: 0, attemptedAt: START - 1
+      }));
+    } else {
+      state.db.prepare("UPDATE meta SET value=json_set(value,'$.failedTries',-1) WHERE key=?")
+        .run('deleted-decision-answer-failure:' + ID);
+    }
+    const gateway = createGateway();
+    const timer = setTimeout;
+    const delays = [];
+    t.mock.method(globalThis, 'setTimeout', (callback, delay, ...args) => {
+      if (new Error().stack.includes('/answer-notice-scheduler.js:')) delays.push(delay);
+      return timer(callback, delay, ...args);
+    });
+    send(record === 'ending' ? 'ending' : 'first', gateway, click);
+    await idle(gateway);
+    for (let i = 0; i < 4; i++) await tick(t, 1, gateway);
+    assert.deepEqual(delays, []);
+    assert.deepEqual(events.fetches, []);
+  });
+}
+
+test('a repeatedly declined claim cannot wake twice in one second', async t => {
+  const { state, events, createGateway } = setup(t);
+  const click = failedClick(state);
+  const gateway = createGateway();
+  const getBinding = state.getBinding.bind(state);
+  const lookup = t.mock.method(state, 'getBinding', id => ({ ...getBinding(id), readiness: 'recovering' }));
+  const timer = setTimeout;
+  const wakes = [];
+  t.mock.method(globalThis, 'setTimeout', (callback, delay, ...args) => {
+    if (!new Error().stack.includes('/answer-notice-scheduler.js:')) return timer(callback, delay, ...args);
+    return timer((...given) => { wakes.push(Date.now() - START); return callback(...given); }, delay, ...args);
+  });
+  send('first', gateway, click);
+  await idle(gateway);
+  for (let i = 0; i < 4; i++) await tick(t, 1, gateway);
+  assert.deepEqual(wakes, [1]);
+  await tick(t, 996, gateway);
+  assert.deepEqual(wakes, [1]);
+  lookup.mock.restore();
+  await tick(t, 1, gateway);
+  assert.deepEqual(wakes, [1, 1001]);
+  assert.deepEqual(postKinds(events), ['first']);
+});
+
 for (const kind of ['first', 'ending']) {
   test(`${kind} retries an unsaved result after the scratch store recovers`, async t => {
     const { state, events, parent, createGateway } = setup(t, diskPath());

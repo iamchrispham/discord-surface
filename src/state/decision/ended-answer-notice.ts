@@ -48,6 +48,10 @@ function readEnding(interactionId: string, value: unknown): Ending | null {
   return { ...row, interactionId } as Ending;
 }
 
+export function isReadableEndingAnswerNotice(id: string, value: unknown): boolean {
+  return readEnding(id, value) !== null;
+}
+
 function getEnding(state: DecisionStateStore, id: string): Ending | null {
   const [row] = state.db.prepare('SELECT value FROM meta WHERE key=?').all(PREFIX + id);
   return readEnding(id, row?.value);

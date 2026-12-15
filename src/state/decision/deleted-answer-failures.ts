@@ -119,6 +119,10 @@ function noticeFrom(value: unknown): Notice | typeof UNREADABLE_NOTICE {
   return { binding, tries, attemptedAt, retryAt, state };
 }
 
+export function isReadableFirstAnswerNotice(failure: unknown, hasPrevious: boolean, previous: unknown): boolean {
+  return failureFrom(failure) !== null && (!hasPrevious || noticeFrom(previous) !== UNREADABLE_NOTICE);
+}
+
 function readNotice(state: DecisionStateStore, id: string): Notice | typeof UNREADABLE_NOTICE | null {
   const [row] = state.db.prepare('SELECT value FROM meta WHERE key=?').all(NOTICE_PREFIX + id);
   return row ? noticeFrom(row.value) : null;

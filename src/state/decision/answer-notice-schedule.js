@@ -2,10 +2,10 @@
 
 const {
   DELETED_ANSWER_FAILURE_PREFIX, FIRST_ANSWER_NOTICE_PREFIX, FIRST_ANSWER_NOTICE_STATE,
-  FIRST_ANSWER_NOTICE_TRIES, UNRECORDED_ANSWER_NOTICE_DELAY_MS
+  FIRST_ANSWER_NOTICE_TRIES, UNRECORDED_ANSWER_NOTICE_DELAY_MS, isReadableFirstAnswerNotice
 } = require('../../../dist/state/decision/deleted-answer-failures');
 const {
-  ENDING_ANSWER_NOTICE_PREFIX, ENDING_ANSWER_NOTICE_STATE, ENDING_ANSWER_NOTICE_TRIES
+  ENDING_ANSWER_NOTICE_PREFIX, ENDING_ANSWER_NOTICE_STATE, ENDING_ANSWER_NOTICE_TRIES, isReadableEndingAnswerNotice
 } = require('../../../dist/state/decision/ended-answer-notice');
 const { materializedAnswerExists } = require('../../../dist/state/decision/journal-reads');
 const { DECISION_RECEIPT_KINDS } = require('../../../dist/state/decision/types');
@@ -13,9 +13,18 @@ const { GLOBAL_WAIT_KEY, WAIT_PREFIX } = require('../notice-retries');
 
 const ANSWER_NOTICE_KIND = Object.freeze({ FIRST: 'unrecorded', ENDING: 'ended' });
 const noticeKey = (kind, id) => `${kind}:${id}`;
+const registeredReaders = new WeakSet();
 
 function nextAnswerNoticeTry(state, now, available, checkHeldAt, activeKeys) {
-  const rows = state.db.prepare(`
+  const { db } = state;
+  if (!registeredReaders.has(db)) {
+    db.function('first_answer_notice_readable', { deterministic: true, directOnly: true },
+      (failure, hasPrevious, previous) => Number(isReadableFirstAnswerNotice(failure, Boolean(hasPrevious), previous)));
+    db.function('ending_answer_notice_readable', { deterministic: true, directOnly: true },
+      (id, ending) => Number(isReadableEndingAnswerNotice(id, ending)));
+    registeredReaders.add(db);
+  }
+  const rows = db.prepare(`
     WITH first_notices AS (
       SELECT substr(f.key, :failureOffset) AS id,
         CASE WHEN json_valid(f.value) THEN f.value END AS failure,
@@ -46,11 +55,13 @@ function nextAnswerNoticeTry(state, now, available, checkHeldAt, activeKeys) {
         AND (previousKey IS NULL OR (json_extract(previous, '$.state') = :firstRetrying
           AND json_extract(previous, '$.tries') BETWEEN 0 AND :firstMax - 1
           AND json_type(previous, '$.attemptedAt') IN ('integer', 'real')))
+        AND first_answer_notice_readable(failure, previousKey IS NOT NULL, previous)
       UNION ALL
       SELECT :endingKind, id, ending, 1, COALESCE(json_extract(ending, '$.retryAt'), 0)
       FROM ending_notices
       WHERE json_extract(ending, '$.notice') IN (:endingPending, :endingRetrying)
         AND json_extract(ending, '$.tries') BETWEEN 0 AND :endingMax - 1
+        AND ending_answer_notice_readable(id, ending)
     ), scheduled AS MATERIALIZED (
       SELECT c.kind, c.id, c.detail, c.ready, MAX(c.ownDue,
         COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key = :globalWait), 0),
