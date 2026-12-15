@@ -118,7 +118,7 @@ export interface DecisionConsumerOptions {
   runCanonical?: typeof runCanonicalOperation;
   now?: () => number;
   logger?: (line: string) => void;
-  notifyUnrecordedAnswer?: (click: DecisionClick, now: number, signal?: AbortSignal) => Promise<void>;
+  notifyUnrecordedAnswer?: (click: DecisionClick, now: number, signal?: AbortSignal) => void;
   deletedAnswerRetry?: {
     ready(interactionId: string): boolean;
     failed(interactionId: string): void;
@@ -526,23 +526,21 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
     if (signal?.aborted) return;
 
     const failedAt = now();
-    let noticeDue = false;
+    let firstFailedAt: number | undefined;
     try {
       const report = state.recordDeletedAnswerFailure?.(answer, failure, failedAt);
       if (report?.line) log(report.line);
       if (report?.bindingEnded) logRetirement(report.retirement ?? deletedAnswerRetirement(id, click.channelId));
       else if (report?.retirement) log(report.retirement.line);
       if (report?.owed === false) return retry?.forget(id);
-      noticeDue = report?.firstFailedAt !== undefined && failedAt - report.firstFailedAt >= UNRECORDED_ANSWER_NOTICE_DELAY_MS;
-      if (noticeDue) {
-        retry?.failed(id);
-        await options.notifyUnrecordedAnswer?.(click, failedAt, signal);
-      }
+      firstFailedAt = report?.firstFailedAt;
     } catch (error) {
-      const record = noticeDue ? 'unrecorded answer notice' : 'failed try';
-      log(`Decision click ${id} in deleted thread ${click.channelId}: could not save its ${record}: ${decisionFailureText(error)}`);
+      log(`Decision click ${id} in deleted thread ${click.channelId}: could not save its failed try: ${decisionFailureText(error)}`);
     }
-    if (!noticeDue) retry?.failed(id);
+    retry?.failed(id);
+    if (firstFailedAt !== undefined && failedAt - firstFailedAt >= UNRECORDED_ANSWER_NOTICE_DELAY_MS) {
+      options.notifyUnrecordedAnswer?.(click, failedAt, signal);
+    }
   }
 
   async function recover(signal?: AbortSignal, channelIds: Set<string> | null = null, retiredOnly = false): Promise<DecisionClick[]> {

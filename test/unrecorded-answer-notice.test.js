@@ -101,12 +101,18 @@ function simulation(t, f) {
   return { events, parent, start, restart };
 }
 
-const pass = gateway => gateway.startDecisionRecovery(undefined, null, true);
+const recover = gateway => gateway.startDecisionRecovery(undefined, null, true);
+async function pass(gateway) {
+  await recover(gateway);
+  await Promise.all([...gateway.inFlight]);
+}
+
+const flush = () => new Promise(resolve => setImmediate(resolve));
 
 async function advance(t, gateway, ...delays) {
   for (const delay of delays) {
     t.mock.timers.tick(delay);
-    await new Promise(resolve => setImmediate(resolve));
+    await flush();
     await gateway.decisionRecoveryPromise;
     await Promise.all([...gateway.inFlight]);
   }
@@ -346,6 +352,53 @@ test('repair while the parent lookup is pending suppresses the outdated notice',
   assert.equal(noticeRow(f.state), undefined);
 });
 
+for (const stage of ['lookup', 'send']) {
+  test(`a held notice ${stage} leaves both clicks on the ordinary retry schedule`, { timeout: 5000 }, async t => {
+    const f = setup(t);
+    const { events, start } = simulation(t, f);
+    attemptAtMinute(f, admit(f));
+    const other = '733000002';
+    admit(f, other, '5552');
+    const hold = Promise.withResolvers();
+    if (stage === 'lookup') events.fetch = () => hold.promise;
+    else events.send = () => hold.promise;
+    const gateway = start();
+    const first = recover(gateway);
+    await flush();
+    assert.equal(failedStatus(f.state, other)?.failedTries, 1, 'both clicks get their first try at 0s');
+    await first;
+    t.mock.timers.tick(1000);
+    await flush();
+    assert.deepEqual(events.attempts, [0, 0, 1000, 1000]);
+    assert.equal(failedStatus(f.state)?.failedTries, 3);
+    assert.equal(failedStatus(f.state, other)?.failedTries, 2);
+    assert.equal(events.fetches.length, 1, 'the busy click does not start another notice');
+    assert.equal(events.posts.length, stage === 'send' ? 1 : 0);
+  });
+
+  test(`Gateway stop settles a detached notice during ${stage}`, { timeout: 5000 }, async t => {
+    const f = setup(t);
+    const { events, parent, start } = simulation(t, f);
+    attemptAtMinute(f, admit(f));
+    const hold = Promise.withResolvers();
+    if (stage === 'lookup') events.fetch = () => hold.promise;
+    else events.send = () => hold.promise;
+    const gateway = start();
+    let recovered = false;
+    const recovery = recover(gateway).then(() => { recovered = true; });
+    await flush();
+    assert.ok(recovered, 'the answer pass ends while the notice is in flight');
+    assert.equal(gateway.inFlight.size, 1);
+    await gateway.stop();
+    assert.equal(gateway.inFlight.size, 0);
+    assert.equal(failedStatus(f.state).noticeStatus, stage === 'lookup' ? 'retrying' : 'unknown');
+    hold.resolve(stage === 'lookup' ? parent : { id: 'late-notice' });
+    await recovery;
+    await flush();
+    assert.equal(events.posts.length, stage === 'send' ? 1 : 0);
+  });
+}
+
 test('Gateway stop after starting a notice leaves unknown and does not resend after restart', { timeout: 30000 }, async t => {
   const f = setup(t);
   const { events, start, restart } = simulation(t, f);
@@ -354,8 +407,8 @@ test('Gateway stop after starting a notice leaves unknown and does not resend af
   const response = Promise.withResolvers();
   events.send = () => { started.resolve(); return response.promise; };
   const gateway = start();
-  const recovery = pass(gateway);
-  await Promise.race([started.promise, recovery.then(() => assert.fail('Notice never started'))]);
+  const recovery = recover(gateway);
+  await started.promise;
   const restarted = await restart(gateway);
   await recovery;
   response.resolve({ id: 'posted' });
@@ -372,17 +425,19 @@ test('repair during an in-flight post clears the reservation only after the repa
   const response = Promise.withResolvers();
   events.send = () => { started.resolve(); return response.promise; };
   const gateway = start();
-  const recovery = pass(gateway);
-  await Promise.race([started.promise, recovery.then(() => assert.fail('Notice never started'))]);
+  const recovery = recover(gateway);
+  await started.promise;
   assert.equal(f.state.importDecisionWinner(ID, materializedWinner({ qid: `question-${ID}`,
     questionGeneration: `generation-${ID}`, target: `run:${ID}`, answer: ANSWER })).accepted, true);
   assert.ok(noticeRow(f.state));
   events.send = null;
   gateway.notSubmittedFollowUp.resendFailureNotice(f.state.getMessage(ID));
-  await Promise.all([...gateway.inFlight].filter(work => work !== recovery));
+  const repair = [...gateway.inFlight].at(-1);
+  await repair;
   assert.equal(noticeRow(f.state), undefined);
   response.resolve({ id: 'late-notice' });
   await recovery;
+  await Promise.all([...gateway.inFlight]);
   assert.deepEqual(events.posts.map(post => post.content), [noticeText('5551'), successText('5551')]);
   assert.equal(noticeRow(f.state), undefined);
 });

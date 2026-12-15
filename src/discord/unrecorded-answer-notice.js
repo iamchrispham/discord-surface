@@ -5,15 +5,40 @@ const { sendDiscordMessage } = require('./http-transport');
 const { discordRateLimit } = require('./recovery-fetch');
 const { classifyTransportReceiptError } = require('./transport-receipts');
 const {
-  authorizeUnrecordedAnswerNotice, reserveUnrecordedAnswerNotice, settleUnrecordedAnswerNotice
+  authorizeUnrecordedAnswerNotice, decisionFailureText, reserveUnrecordedAnswerNotice, settleUnrecordedAnswerNotice
 } = require('../../dist/state/decision/deleted-answer-failures');
 
-async function sendUnrecordedAnswerNotice(gateway, click, now, signal, waitForRecoveryOperation) {
+function startUnrecordedAnswerNotice(gateway, click, now, signal, waitForRecoveryOperation) {
   if (signal?.aborted || !gateway.canSendDeliveryNotice()) return;
+  const describeFailure = error => `${click.interactionId} in deleted thread ${click.channelId}: could not save its unrecorded answer notice: ${decisionFailureText(error)}`;
+  let attempt;
+  try {
+    attempt = reserveUnrecordedAnswerNotice(gateway.state, click, now);
+  } catch (error) {
+    gateway.logger(`Decision click ${describeFailure(error)}`);
+    return;
+  }
+  if (attempt === null) return;
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  signal?.addEventListener('abort', abort, { once: true });
+  gateway.controllers.add(controller);
+  const work = sendUnrecordedAnswerNotice(gateway, click, attempt, controller.signal, waitForRecoveryOperation);
+  gateway.inFlight.add(work);
+  const finished = () => {
+    signal?.removeEventListener('abort', abort);
+    gateway.controllers.delete(controller);
+    gateway.inFlight.delete(work);
+  };
+  work.then(finished, error => {
+    finished();
+    gateway.logger(`Decision click ${describeFailure(error)}`);
+  }).catch(() => {});
+}
+
+async function sendUnrecordedAnswerNotice(gateway, click, attempt, signal, waitForRecoveryOperation) {
   const { state, recoveryTimeoutMs, connectionEpoch } = gateway;
   const { interactionId, channelId: threadId, binding } = click;
-  const attempt = reserveUnrecordedAnswerNotice(state, click, now);
-  if (attempt === null) return;
   const available = () => !signal?.aborted && gateway.canSendDeliveryNotice() && gateway.connectionEpoch === connectionEpoch;
   const deadline = () => Date.now() + recoveryTimeoutMs;
   let requestStarted = false;
@@ -57,4 +82,4 @@ async function sendUnrecordedAnswerNotice(gateway, click, now, signal, waitForRe
   }
 }
 
-module.exports = { sendUnrecordedAnswerNotice };
+module.exports = { startUnrecordedAnswerNotice };
