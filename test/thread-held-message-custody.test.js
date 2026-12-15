@@ -195,7 +195,34 @@ for (const ending of ['unreadable record', 'disqualification', 'parent clear']) 
   }
 }
 
-test('failed deletion keeps both copies until retirement commits', OPTIONS, async t => {
+for (const [author, reason] of [
+  [{ id: 'someone else', bot: false }, 'unauthorized-sender'],
+  [{ id: 'another bot', bot: true }, 'bot-source']
+]) {
+  test(`a ${reason} arrival starts enrollment without dispatch`, OPTIONS, async t => {
+    const f = setup(t);
+    f.setActive([]);
+    const live = f.reopen();
+    await live.start();
+    const message = { ...f.message('2021'), author };
+    f.histories.set(f.child.id, [message]);
+    assert.equal(live.state.getThreadEnrollment(f.child.id), null);
+
+    intake(f, message);
+    await drain(live);
+
+    const enrollment = live.state.getThreadEnrollment(f.child.id);
+    assert.equal(enrollment?.active, true);
+    assert.equal(readHeldThread(live.state, f.child.id), null);
+    assert.deepEqual(f.dispatched, []);
+    const reasons = live.state.listReceiptsOfKind('intake-rejected')
+      .map(row => JSON.parse(row.detail)).filter(row => row.discordId === message.id).map(row => row.reason);
+    assert.deepEqual(reasons, [reason, reason]);
+    t.diagnostic(JSON.stringify({ enrolled: enrollment.active, reasons, deliveries: [] }));
+  });
+}
+
+test('thread deletion releases memory even if durable retirement fails', OPTIONS, async t => {
   const f = setup(t);
   f.setActive([]);
   const old = f.message('2021');
@@ -204,7 +231,7 @@ test('failed deletion keeps both copies until retirement commits', OPTIONS, asyn
     WHEN OLD.key = 'held-thread:2000' BEGIN SELECT RAISE(FAIL, 'simulated delete failure'); END`);
   f.listeners.get('threadDelete')(f.child);
   assert.equal(readHeldThread(live.state, f.child.id)?.earliest, old.id);
-  assert.equal(live.gateway.autoEnrollmentRetries.get(f.child.id)?.waiting[0]?.id, old.id);
+  assert.equal(live.gateway.autoEnrollmentRetries.has(f.child.id), false);
   live.state.db.exec('DROP TRIGGER refuse_held_delete');
   f.listeners.get('threadDelete')(f.child);
   assert.equal(readHeldThread(live.state, f.child.id), null);

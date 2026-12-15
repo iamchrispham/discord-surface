@@ -898,7 +898,7 @@ class DiscordGateway {
       }
       return Boolean(message);
     }
-    if (operatorMessage) this.holdForEnrollment(thread.id, waiting, message, binding);
+    if (message) this.holdForEnrollment(thread.id, waiting, message, binding);
     if (attempt) return true;
     const marker = this.state.ensureAutoEnrollmentMarker(thread.parentId, this.autoEnrollmentSince);
     const selectCutoff = preserved => {
@@ -907,7 +907,7 @@ class DiscordGateway {
       return marker && autoEnrollmentCutoff(thread.id, marker, earliest, transition);
     };
     const cutoff = selectCutoff(trigger);
-    if (!cutoff) return operatorMessage;
+    if (!cutoff) return false;
     this.autoEnrollmentRetries.delete(thread.id);
     const controller = new AbortController();
     const pending = { waiting, controller };
@@ -932,8 +932,6 @@ class DiscordGateway {
         if (this.autoEnrollments.get(thread.id) !== pending) return;
         if (!this.stopping) {
           if (isDeletedChannelError(error)) {
-            this.autoEnrollments.delete(thread.id);
-            if (waiting.length) this.autoEnrollmentRetries.set(thread.id, { thread, binding, waiting });
             this.boundThreadDelete(thread);
             return;
           }
@@ -1020,7 +1018,6 @@ class DiscordGateway {
 
   retireDeletedThread(threadId) {
     if (typeof threadId !== 'string') return null;
-    const retired = this.state.retireDeletedThread(threadId);
     const attempt = this.autoEnrollments.get(threadId);
     const retry = this.autoEnrollmentRetries.get(threadId);
     this.autoEnrollments.delete(threadId);
@@ -1029,6 +1026,7 @@ class DiscordGateway {
     for (const { id } of attempt?.waiting ?? retry?.waiting ?? []) {
       this.logger(`thread enrollment for ${threadId}: released message ${id} because the thread was deleted`);
     }
+    const retired = this.state.retireDeletedThread(threadId);
     if (retired && !this.stopping) {
       try {
         for (const message of this.notSubmittedFollowUp.readFailureNotices({ deletedThreadId: threadId })) {
