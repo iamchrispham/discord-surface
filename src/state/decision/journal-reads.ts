@@ -10,6 +10,16 @@ function field(name: string): string {
   return `CASE WHEN json_valid(detail) THEN json_extract(detail, '$.${name}') END`;
 }
 
+export function materializedAnswerExists(id: string): string {
+  return `EXISTS (SELECT 1 FROM receipts WHERE kind=? AND CASE WHEN json_valid(detail)
+    THEN json_extract(detail,'$.materialized')=1 AND json_extract(detail,'$.interactionId')=${id} END)`;
+}
+
+export function answerIsRecorded(state: DecisionStateStore, id: string): boolean {
+  return state.db.prepare(`SELECT 1 WHERE ${materializedAnswerExists('?')}`)
+    .all(DECISION_RECEIPT_KINDS.CANONICAL_IMPORT, id).length > 0;
+}
+
 function selectClicks(scope: Exclude<DecisionJournalScope, { presentationId: string }>): [string, string[]] {
   const { CLICK, CANONICAL_IMPORT, NATIVE_RETURN } = DECISION_RECEIPT_KINDS;
   if ('interactionId' in scope) return [`SELECT ?`, [scope.interactionId]];

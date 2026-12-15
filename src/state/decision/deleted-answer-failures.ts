@@ -3,6 +3,7 @@ import { caughtText } from '../../discord/recovery-fetch';
 import { activeBindingMatches, bindingIdentity, parseJson, validText, type BindingIdentity } from '../interaction/origin';
 import { ANSWER_NOTICE_OUTCOMES, type AnswerNoticeOutcome } from './answer-notice-outcome';
 import { recordEndedAnswerInTransaction } from './ended-answer-notice';
+import { answerIsRecorded, materializedAnswerExists } from './journal-reads';
 import { DECISION_RECEIPT_KINDS, type DecisionBinding, type DecisionClick, type DecisionRecoveryClicks, type DecisionStateStore, type RetiredDecisionAnswer } from './types';
 
 const PREFIX = 'deleted-decision-answer-failure:';
@@ -95,13 +96,6 @@ function duration(failure: Failure, now: number): string {
   return `${seconds} seconds, ${failure.failedTries} failed ${failure.failedTries === 1 ? 'try' : 'tries'}`;
 }
 
-const answered = (id: string) => `EXISTS (SELECT 1 FROM receipts WHERE kind=? AND CASE WHEN json_valid(detail)
-  THEN json_extract(detail,'$.materialized')=1 AND json_extract(detail,'$.interactionId')=${id} END)`;
-
-function answerIsRecorded(state: DecisionStateStore, id: string): boolean {
-  return state.db.prepare(`SELECT 1 WHERE ${answered('?')}`).all(DECISION_RECEIPT_KINDS.CANONICAL_IMPORT, id).length > 0;
-}
-
 function noticeFrom(value: unknown): Notice | typeof UNREADABLE_NOTICE {
   const { binding, tries, attemptedAt, retryAt, state } = parseJson(value) as Partial<Notice>;
   const optionalText = (text: unknown, max: number) => text == null || validText(text, max);
@@ -157,8 +151,10 @@ function activeNoticeAttempt(state: DecisionStateStore, id: string, attempt: num
 }
 
 export function authorizeUnrecordedAnswerNotice(state: DecisionStateStore, id: string, attempt: number): boolean {
-  const notice = activeNoticeAttempt(state, id, attempt);
-  return !!notice && noticeBindingCurrent(state, notice.binding) && !answerIsRecorded(state, id);
+  return state.transaction(() => {
+    const notice = activeNoticeAttempt(state, id, attempt);
+    return !!notice && noticeBindingCurrent(state, notice.binding) && !answerIsRecorded(state, id);
+  });
 }
 
 export function settleUnrecordedAnswerNotice(state: DecisionStateStore, id: string, attempt: number, outcome: AnswerNoticeOutcome): boolean {
@@ -265,7 +261,7 @@ export function clearRecordedDecisionFailure(state: DecisionStateStore, interact
   }
 }
 
-const answerRecorded = answered('substr(meta.key, ?)');
+const answerRecorded = materializedAnswerExists('substr(meta.key, ?)');
 
 export function listDeletedAnswerFailures(state: DecisionStateStore, bindings: DecisionBinding[]) {
   const byChannel = new Map(bindings.map(binding => [binding.channelId, binding]));

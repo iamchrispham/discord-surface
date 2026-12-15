@@ -7,7 +7,7 @@ const path = require('node:path');
 const test = require('node:test');
 const { ChannelType, Client, Routes } = require('discord.js');
 const { DiscordGateway, waitForRecoveryOperation } = require('../src/discord');
-const { startUnrecordedAnswerNotice } = require('../src/discord/unrecorded-answer-notice');
+const { flushEndedAnswerNotices, startUnrecordedAnswerNotice } = require('../src/discord/unrecorded-answer-notice');
 const canonical = require('../src/decision-canonical');
 const { encodeDecisionCustomId } = require('../src/discord-interaction');
 const { DISPATCH_FAILED_NOTICE_RECEIPTS, RECOVERY_LIMITS, SurfaceState } = require('../src/state');
@@ -362,6 +362,60 @@ test('a thread returned as the parent or a parent rebind during lookup cannot re
 });
 
 const endedStatus = (state, id = ID) => state.statusHistory().endedDeletedDecisionAnswers?.find(row => row.interactionId === id);
+
+for (const kind of ['first', 'ending']) {
+  test(`final ${kind} notice decision sees the other connection's committed change`, async t => {
+    const f = setup(t);
+    const { state } = f;
+    const { events, start } = simulation(t, f);
+    const answer = admit(f);
+    attemptAtMinute(f, answer);
+    if (kind === 'ending') state.unbind('channel');
+
+    const other = new SurfaceState(f.dbPath);
+    t.after(() => other.close());
+    let waitReads = 0;
+    let committed = false;
+    const commitChange = () => {
+      if (waitReads !== 2 || committed) return;
+      if (kind === 'first') {
+        other.unbind('channel');
+        assert.ok(other.rebind(answer.click.binding).generation > answer.click.binding.generation);
+      } else {
+        other.receipt(null, 'decision-canonical-import', { interactionId: ID, materialized: true });
+      }
+      committed = true;
+    };
+    const prepare = state.db.prepare.bind(state.db);
+    t.mock.method(state.db, 'prepare', sql => {
+      const statement = prepare(sql);
+      if (sql.includes('SELECT MAX(CAST(value AS INTEGER))')) {
+        return { get(...args) { waitReads++; return statement.get(...args); } };
+      }
+      // On the split-read path the first two authorization reads have already returned.
+      if (sql.startsWith('SELECT 1 WHERE EXISTS')) commitChange();
+      return statement;
+    });
+    const exec = state.db.exec.bind(state.db);
+    t.mock.method(state.db, 'exec', sql => {
+      if (sql === 'BEGIN IMMEDIATE') commitChange();
+      return exec(sql);
+    });
+
+    const gateway = start();
+    const sendEnding = () => flushEndedAnswerNotices(gateway, waitForRecoveryOperation);
+    if (kind === 'first') startUnrecordedAnswerNotice(gateway, answer.click, START, undefined, waitForRecoveryOperation);
+    else sendEnding();
+    await Promise.all([...gateway.inFlight]);
+    assert.equal(committed, true);
+    if (kind === 'first') {
+      assert.equal(endedStatus(state)?.noticeStatus, 'pending');
+      sendEnding();
+      await Promise.all([...gateway.inFlight]);
+    }
+    assert.deepEqual(events.posts.map(post => post.content), kind === 'first' ? [endingText('5551')] : []);
+  });
+}
 
 for (const exitDuring of ['lookup', 'post']) {
   test(`an exit during the ending notice ${exitDuring} preserves its send outcome on restart`, async t => {
