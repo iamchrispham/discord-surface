@@ -6,6 +6,10 @@ import { hasEndedAnswer, recordEndedAnswerInTransaction } from './ended-answer-n
 import { answerIsRecorded, materializedAnswerExists } from './journal-reads';
 import { DECISION_RECEIPT_KINDS, type DecisionBinding, type DecisionClick, type DecisionRecoveryClicks, type DecisionStateStore, type RetiredDecisionAnswer } from './types';
 
+const { noticeWait } = require('../../../src/state/notice-retries') as {
+  noticeWait(state: DecisionStateStore, destination: string): number;
+};
+
 export const DELETED_ANSWER_FAILURE_PREFIX = 'deleted-decision-answer-failure:';
 const PREFIX = DELETED_ANSWER_FAILURE_PREFIX;
 const HOUR = 3_600_000;
@@ -158,7 +162,7 @@ export function authorizeUnrecordedAnswerNotice(state: DecisionStateStore, id: s
   return state.transaction(() => {
     const notice = activeNoticeAttempt(state, id, attempt);
     return !!notice && noticeBindingCurrent(state, notice.binding) &&
-      !hasEndedAnswer(state, id) && !answerIsRecorded(state, id);
+      !hasEndedAnswer(state, id) && !answerIsRecorded(state, id) && noticeWait(state, notice.binding.channelId) <= Date.now();
   });
 }
 

@@ -3,6 +3,10 @@ import { ANSWER_NOTICE_OUTCOMES, type AnswerNoticeOutcome } from './answer-notic
 import { answerIsRecorded } from './journal-reads';
 import type { DecisionStateStore } from './types';
 
+const { noticeWait } = require('../../../src/state/notice-retries') as {
+  noticeWait(state: DecisionStateStore, destination: string): number;
+};
+
 export const ENDING_ANSWER_NOTICE_PREFIX = 'ended-decision-answer:';
 const PREFIX = ENDING_ANSWER_NOTICE_PREFIX;
 const REASON = 'binding replaced or removed';
@@ -97,7 +101,7 @@ function getDueEnding(state: DecisionStateStore, id: string, now: number, retry:
 export function reserveEndedAnswerNotice(state: DecisionStateStore, id: string, now: number, retry: boolean): number | null {
   return state.transaction(() => {
     const row = getDueEnding(state, id, now, retry);
-    if (!row) return null;
+    if (!row || noticeWait(state, row.parentChannelId) > now) return null;
     const attempt = Math.max(now, (row.attempt ?? 0) + 1);
     update(state, { ...row, notice: NOTICE.RESERVED, tries: row.tries + 1, attempt });
     return attempt;
