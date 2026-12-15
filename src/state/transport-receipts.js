@@ -115,7 +115,7 @@ function createTransportReceiptHandlers({
       WHERE discord_id=messages.discord_id AND kind IN (?, ?) AND ${PARENT_NOTICE}=? ORDER BY id DESC LIMIT 1`;
     let localAttemptId;
     let parentAttemptId;
-    const stored = this.getMessage(messageId, (db, id) => {
+    const selectRow = (db, id) => {
       const row = db.prepare(`SELECT messages.*, (${selection}) AS local_attempt_id, (${selection}) AS parent_attempt_id
         FROM messages WHERE discord_id=?`).get(ATTEMPT, ATTEMPT, OUTCOME, 0, ATTEMPT, ATTEMPT, OUTCOME, 1, id);
       if (!row) return null;
@@ -123,7 +123,8 @@ function createTransportReceiptHandlers({
       localAttemptId = local_attempt_id;
       parentAttemptId = parent_attempt_id;
       return message;
-    });
+    };
+    const stored = this.getMessage(messageId, selectRow);
     return { stored, localAttemptId, parentAttemptId };
   },
 
