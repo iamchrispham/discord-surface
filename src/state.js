@@ -1610,6 +1610,8 @@ class SurfaceState {
     return statusHistoryHandlers.statusHistory.apply(this, arguments);
   }
 
+  readConnectionReportValue() { return connectionReport().readConnectionReportValue.call(this); }
+
   saveConnectionReport(report, writer, options) { return connectionReport().saveConnectionReport.call(this, report, writer, options); }
 
   removeConnectionReport(value) { return connectionReport().removeConnectionReport.call(this, value); }

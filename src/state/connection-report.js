@@ -35,6 +35,10 @@ function readConnectionReportRow(db) {
   return db.prepare('SELECT value FROM meta WHERE key=?').get(REPORT_KEY);
 }
 
+function readConnectionReportValue() {
+  return readConnectionReportRow(this.db)?.value ?? null;
+}
+
 function readConnectionReport(db) {
   const row = readConnectionReportRow(db);
   if (!row) return undefined;
@@ -54,4 +58,4 @@ function gatewayStatusWithConnectionReport(runtime) {
   return { ...runtime, lastConnectionReport: { state, since, stale } };
 }
 
-module.exports = { CONNECTION, saveConnectionReport, removeConnectionReport, gatewayStatusWithConnectionReport };
+module.exports = { CONNECTION, readConnectionReportValue, saveConnectionReport, removeConnectionReport, gatewayStatusWithConnectionReport };

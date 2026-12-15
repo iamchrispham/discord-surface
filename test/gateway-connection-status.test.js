@@ -6,6 +6,7 @@ const { once } = require('node:events');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { DatabaseSync } = require('node:sqlite');
 const test = require('node:test');
 const { SurfaceState, READINESS } = require('../src/state');
 
@@ -34,9 +35,10 @@ function makeStore(bindings) {
   return { dir, db };
 }
 
-function launch(dir, mode, ...flags) {
+function launch(dir, mode, flags, initialReadBlocked = false) {
   return spawn(process.execPath, [CLI, mode, '--state-dir', dir, ...flags], {
-    env: { ...process.env, NODE_OPTIONS: `--require=${JSON.stringify(PRELOAD)}`, DISCORD_SURFACE_LOCK_HELD: '1' },
+    env: { ...process.env, NODE_OPTIONS: `--require=${JSON.stringify(PRELOAD)}`, DISCORD_SURFACE_LOCK_HELD: '1',
+      DISCORD_718_FIXTURE_REPORT_READ_BLOCKED: initialReadBlocked ? '1' : '0' },
     stdio: ['ignore', 'pipe', 'pipe', ...(mode === 'run' ? ['ipc'] : [])]
   });
 }
@@ -45,10 +47,10 @@ function processStart(pid) {
   return execFileSync('/bin/ps', ['-p', String(pid), '-o', 'lstart='], { encoding: 'utf8' }).trim();
 }
 
-async function startFixture(t, bindings, sharedDb) {
+async function startFixture(t, bindings, sharedDb, initialReadBlocked) {
   const { dir, db } = sharedDb === undefined ? makeStore(bindings)
     : { dir: fs.mkdtempSync(path.join(os.tmpdir(), 'discord-718-status-')), db: sharedDb };
-  const child = launch(dir, 'run', '--db', db);
+  const child = launch(dir, 'run', ['--db', db], initialReadBlocked);
   const exited = once(child, 'exit');
   const startsAt = processStart(child.pid);
   let stderr = '';
@@ -89,7 +91,7 @@ async function startFixture(t, bindings, sharedDb) {
 }
 
 async function status(dir, ...flags) {
-  const child = launch(dir, 'status', ...flags);
+  const child = launch(dir, 'status', flags);
   child.stderr.setEncoding('utf8');
   child.stdout.setEncoding('utf8');
   let stdout = '';
@@ -129,6 +131,68 @@ test('both status modes show the dropped connection after its first save retry',
   assert.deepEqual(retried.lines, dropped.lines);
   assert.equal(retried.retry, false);
   assert.equal(retried.timer, true);
+});
+
+const FIRST_EVENT_TIME = Date.parse('2026-12-14T20:00:00.000Z');
+
+for (const [name, event, state, leavesReport] of [
+  ['ready with a crashed predecessor', 'shardReady', 'connected', true],
+  ['disconnect with a crashed predecessor', 'shardDisconnect', 'disconnected', true],
+  ['ready with an empty store', 'shardReady', 'connected', false]
+]) {
+  test(`a locked first ${name} is current in both status modes after retry`, TIME_LIMIT, async t => {
+    const predecessor = leavesReport ? await startFixture(t, 0) : undefined;
+    let stale;
+    if (predecessor) {
+      const dropped = await predecessor.send({ action: 'ready', events: ['shardDisconnect'], at: FIRST_EVENT_TIME - 2_000 });
+      stale = { state: 'disconnected', since: dropped.time, stale: true };
+      await predecessor.kill();
+    }
+    const gateway = await startFixture(t, 0, predecessor?.db);
+    await gateway.send({ action: 'fail-busy-immediately' });
+    const lock = new DatabaseSync(gateway.db);
+    let observation;
+    try {
+      lock.exec('BEGIN IMMEDIATE');
+      observation = await gateway.send({ events: [event], at: FIRST_EVENT_TIME });
+      assert.equal(observation.retry, true);
+      assert.match(observation.lines.at(-1), /connection report write failed: database is locked/);
+    } finally { lock.close(); }
+
+    await gateway.send({ action: 'ready' });
+    await gateway.send({ action: 'advance-retry', ms: 999 });
+    await assertStatus(gateway.dir, 'running', stale, gateway.db);
+    const retried = await gateway.send({ action: 'advance-retry', ms: 1 });
+    await assertStatus(gateway.dir, 'running', { state, since: observation.time, stale: false }, gateway.db);
+    assert.equal(retried.retry, false);
+  });
+}
+
+test('a first retry uses the first readable value when startup and the first save cannot read it', TIME_LIMIT, async t => {
+  const first = await startFixture(t, 0);
+  const second = await startFixture(t, 0, first.db, true);
+  const dropped = await second.send({ events: ['shardDisconnect'], savesBlocked: true, at: FIRST_EVENT_TIME });
+  assert.equal(dropped.retry, true);
+  const ready = await first.send({ action: 'ready', at: FIRST_EVENT_TIME + 100 });
+  await assertStatus(first.dir, 'running', { state: 'connected', since: ready.time, stale: false }, first.db);
+
+  await second.send({ action: 'advance-retry', ms: 1_000, readsBlocked: false, savesBlocked: false });
+  await assertStatus(second.dir, 'running', { state: 'disconnected', since: dropped.time, stale: false }, first.db);
+});
+
+test('a first retry keeps a row written after an empty startup read, and stop leaves it in place', TIME_LIMIT, async t => {
+  const first = await startFixture(t, 0);
+  const second = await startFixture(t, 0, first.db);
+  const ready = await first.send({ action: 'ready', at: FIRST_EVENT_TIME });
+  const connected = { state: 'connected', since: ready.time, stale: false };
+  const dropped = await second.send({ events: ['shardDisconnect'], savesBlocked: true, at: FIRST_EVENT_TIME + 100 });
+  assert.equal(dropped.retry, true);
+
+  const retried = await second.send({ action: 'advance-retry', ms: 1_000, savesBlocked: false });
+  assert.equal(retried.retry, false);
+  await assertStatus(first.dir, 'running', connected, first.db);
+  await second.send({ action: 'stop' });
+  await assertStatus(first.dir, 'running', connected, first.db);
 });
 
 async function assertForeignReportSurvives(t, readyOffset) {

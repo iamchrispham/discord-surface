@@ -70,6 +70,7 @@ if (process.argv[2] === 'run') {
 
   const { DiscordGateway } = require('../../src/discord');
   let gateway;
+  let refuseReportRead = process.env.DISCORD_718_FIXTURE_REPORT_READ_BLOCKED === '1';
   let refuseReportSave = false;
   const lines = [];
   class SimulatedGateway extends DiscordGateway {
@@ -81,6 +82,7 @@ if (process.argv[2] === 'run') {
       const db = this.state.db;
       const prepare = db.prepare.bind(db);
       db.prepare = sql => {
+        if (refuseReportRead && sql === 'SELECT value FROM meta WHERE key=?') throw new Error('database is locked');
         if (refuseReportSave && sql.startsWith('INSERT INTO meta')) throw new Error('database is locked');
         return prepare(sql);
       };
@@ -92,9 +94,10 @@ if (process.argv[2] === 'run') {
   }
   require.cache[require.resolve('../../src/discord')].exports.DiscordGateway = SimulatedGateway;
 
-  process.on('message', async ({ action, events = [], hours, ms, savesBlocked, at }) => {
+  process.on('message', async ({ action, events = [], hours, ms, readsBlocked, savesBlocked, at }) => {
     try {
       if (at !== undefined) wall = at;
+      if (readsBlocked !== undefined) refuseReportRead = readsBlocked;
       if (savesBlocked !== undefined) refuseReportSave = savesBlocked;
       if (action === 'exit') {
         process.exit(0);
@@ -114,6 +117,7 @@ if (process.argv[2] === 'run') {
           timer?.callback();
         }
       } else if (action === 'advance-retry') advanceRetry(ms);
+      else if (action === 'fail-busy-immediately') gateway.state.db.exec('PRAGMA busy_timeout = 0');
       else if (action === 'stop') await gateway.stop();
       for (const event of events) client.emit(event, 0);
       process.send({ lines: lines.slice(), timer: !!hourly, retry: !!retry, time: new Date().toISOString() });
