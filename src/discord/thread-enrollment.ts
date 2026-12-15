@@ -70,9 +70,9 @@ export function assertPublicThreadMetadata(channel: ThreadChannel | null, bindin
   if (channel.locked === true) throw new ThreadQualificationError('Thread is locked', THREAD_REFUSAL_REASONS.LOCKED);
 }
 
-export function assertPublicThread(channel: ThreadChannel | null, binding: ThreadBinding, threadId: string, user: unknown, requireHistory = true): asserts channel is ThreadChannel {
+export function assertPublicThread(channel: ThreadChannel | null, binding: ThreadBinding, threadId: string, user: unknown): asserts channel is ThreadChannel {
   assertPublicThreadMetadata(channel, binding, threadId);
-  const permission = historyPermission(channel, user, true, requireHistory);
+  const permission = historyPermission(channel, user, true);
   if (!permission.known || !permission.allowed) {
     throw new ThreadQualificationError('Thread requires view, history and thread-send permissions', THREAD_REFUSAL_REASONS.QUALIFICATION);
   }

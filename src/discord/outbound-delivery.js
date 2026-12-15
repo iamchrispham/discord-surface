@@ -45,7 +45,7 @@ function createOutboundDeliveryHandlers({ bindingIdentityMatches, classifyRecove
     this.markThreadBoundary(stored.deliveryChannelId, refusal ? 'unavailable' : failedDeliveryLookupState(enrollment, detail),
       detail, null, null, binding, undefined, undefined, enrollment, refusal, undefined, false, isConfirmedThreadMismatch(error));
   },
-    async threadDeliveryMessage(message, { receiptRetry = false, verifyThread = false, beforeLookup, receiptEpoch, requireHistory = true } = {}) {
+    async threadDeliveryMessage(message, { receiptRetry = false, verifyThread = false, beforeLookup, receiptEpoch } = {}) {
     const stored = this.state.getMessage(message.id);
     if (!stored) return message;
     const deliveryChannelId = stored.deliveryChannelId || stored.channelId;
@@ -67,7 +67,7 @@ function createOutboundDeliveryHandlers({ bindingIdentityMatches, classifyRecove
         throw new Error('Discord receipt channel does not match the stored message destination');
       }
       if (receiptRetry) assertReceiptThreadOpen(channel);
-      if (enrolledThread) assertPublicThread(channel, binding, deliveryChannelId, this.client.user, requireHistory);
+      if (enrolledThread) assertPublicThread(channel, binding, deliveryChannelId, this.client.user);
     }
     catch (error) {
       const deliveryError = caughtError(error);

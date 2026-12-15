@@ -7,19 +7,19 @@ const { caughtReader, classifyDiscordRecoveryResponse } = require('./recovery-fe
 const HISTORY_LIMIT = 500;
 const PAGE_LIMIT = 100;
 
-class NoticeRetryDeferred extends Error {}
-
-class NoticeHistoryRateLimited extends Error {
-  constructor(cause, rateLimit) {
-    super('Discord notice history was rate limited', { cause });
-    this.status = 429;
-    this.retryAfterMs = rateLimit.retryAfterMs;
-    this.globalRateLimit = rateLimit.global || caughtReader(cause)('globalRateLimit') === true;
-  }
+function noticeLookupRateLimit(error) {
+  const read = caughtReader(error);
+  const { rateLimit } = classifyDiscordRecoveryResponse(error, read);
+  if (!rateLimit) return null;
+  return Object.assign(new Error('Discord notice lookup was rate limited', { cause: error }), {
+    status: 429,
+    retryAfterMs: rateLimit.retryAfterMs,
+    globalRateLimit: rateLimit.global || read('globalRateLimit') === true
+  });
 }
 
 function matchesNotice(item, lookup, authorId) {
-  if (item.author?.id !== authorId || item.content !== lookup.content) return false;
+  if (item.author?.id !== authorId || !lookup.contents.includes(item.content)) return false;
   if (item.nonce != null && item.nonce !== lookup.nonce) return false;
   if (lookup.sourceMessageId === null) return item.nonce != null;
   const replyTarget = item.message_reference?.message_id ?? item.reference?.messageId;
@@ -56,13 +56,7 @@ async function findNoticeInHistory(gateway, destination, lookup, signal, assertC
     signal.throwIfAborted();
     assertCurrent();
     const limit = Math.min(PAGE_LIMIT, HISTORY_LIMIT - searched);
-    let result;
-    try {
-      result = await fetchNoticePage(gateway, destination, before ? { limit, before } : { limit }, signal, onRateLimit);
-    } catch (error) {
-      if (classifyDiscordRecoveryResponse(error).accessRefusal) return null;
-      throw error;
-    }
+    const result = await fetchNoticePage(gateway, destination, before ? { limit, before } : { limit }, signal, onRateLimit);
     signal.throwIfAborted();
     assertCurrent();
     if (typeof result?.values !== 'function') throw new Error('Discord notice history response is unavailable');
@@ -89,4 +83,20 @@ async function findNoticeInHistory(gateway, destination, lookup, signal, assertC
   return null;
 }
 
-module.exports = { findNoticeInHistory, NoticeHistoryRateLimited, NoticeRetryDeferred };
+async function recoverNoticeFromHistory(gateway, destination, lookup, { signal, deadline, assertCurrent, waitForRecoveryOperation }) {
+  const history = new AbortController();
+  const historySignal = AbortSignal.any([signal, history.signal]);
+  let rateLimitResponse;
+  try {
+    return await waitForRecoveryOperation(
+      () => findNoticeInHistory(gateway, destination, lookup, historySignal, assertCurrent, error => { rateLimitResponse = error; }),
+      historySignal, deadline, () => history.abort()
+    );
+  } catch (error) {
+    const rateLimit = noticeLookupRateLimit(rateLimitResponse ?? error);
+    if (rateLimit) throw rateLimit;
+    return null;
+  }
+}
+
+module.exports = { recoverNoticeFromHistory, noticeLookupRateLimit };

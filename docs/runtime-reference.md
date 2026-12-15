@@ -1434,18 +1434,23 @@ get up to five tries with the same nonce. The failure reply and uncertain delive
 reuse their text. A deleted-thread parent notice uses the delivery evidence available when it
 posts, so a retry after a failed post can use newer wording. Once the Gateway saves a successful
 parent post, it neither edits nor repeats the notice. Before retrying a notice whose attempt has no
-saved outcome, the Gateway reads up to 500 recent messages in the destination within its existing
-network timeout. A match requires a message the Gateway posted since the attempt was saved with the
-exact notice text. A reply must name the original message or decision question in its reply reference.
-A deleted-thread parent notice has no reply reference and must carry its original, source-specific
-nonce. A different returned nonce rules out a match. The Gateway saves the matching ID as sent and
-posts with the original nonce if it finds no match or if Discord refuses history permission. A notice
-can appear twice if more than 500 newer messages put the first post outside the scan, or if the
-Gateway cannot read history for lack of permission. On earlier tries, other history failures and
-read deadlines leave the unresolved post for the next scheduled try. On the final try, they let
-the Gateway post with the existing nonce. If the Gateway stops or disconnects during that final
-read, the final try stays available after recovery. A first try or a retry after a saved POST
-outcome does not read history.
+saved outcome, the Gateway checks the destination where it would post. It reads up to 500 recent
+messages in five requests within the destination lookup deadline. First tries and retries after a
+saved outcome skip the check.
+
+A match requires the Gateway's author ID, a post at or after the unresolved attempt, and the exact
+notice text. A reply must reference the source message or decision question. A deleted-thread
+parent notice requires its source-specific nonce and the exact wording for that thread and a
+recorded delivery status. That wording can change as evidence arrives. Any returned nonce must match.
+
+| History result | What the Gateway does |
+| --- | --- |
+| Match | Save its ID as sent. If the save fails, read again on the next try. |
+| No match, refused access, error, or read deadline | Continue the same try with the original nonce and normal send checks. |
+| Discord rate limit from history or destination lookup | Follow the same wait and try accounting as a rate-limited post. |
+
+The normal destination and shutdown checks still apply. A stalled read can add up to the lookup
+timeout to the current try. A process that dies mid-try loses the try.
 
 When a history response omits a post Discord has already accepted, the retry sends a second POST.
 The existing nonce prevents a duplicate if the original post is from the last few minutes.
@@ -1464,8 +1469,7 @@ ends that notice and records the reason as a `stale` outcome.
 
 If Discord rate-limits a notice, the Gateway waits at least as long as Discord requested before
 posting to that destination again, or to any destination if Discord reports a global rate limit.
-The rate-limited request spends no try. A rate-limited history read uses the same wait, including
-on the final try. The Gateway checks history again after the wait.
+The rate-limited request spends no try, including on the final try.
 A process interruption
 after reserving a try can spend it if the Gateway cannot tell whether it posted. A reply may arrive
 roughly 25 hours after the first failed try. After the fifth unsuccessful try, the message stays in its

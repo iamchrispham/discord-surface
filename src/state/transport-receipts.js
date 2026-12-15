@@ -9,6 +9,7 @@ const NOTICE_ENDED = "json_extract(detail, '$.outcome') IN ('sent', 'stale')";
 const NOTICE_BINDING_CHANGED = 'the binding changed before the notice was posted';
 const ENDED_NOTICES_SHOWN = 50;
 const PARENT_NOTICE = "COALESCE(json_extract(detail, '$.parent'), 0)";
+const NOTICE_SCOPE = `discord_id=? AND id>? AND COALESCE(json_extract(detail, '$.holdId'), ?)=? AND ${PARENT_NOTICE}=?`;
 
 function receiptRetryRouteIsCurrent(message, attempt, check) {
   return check.current && attempt.generation === message.generation &&
@@ -73,9 +74,16 @@ function createTransportReceiptHandlers({
   }
 
   function noticeAttempt(state, messageId, receipts, holdId, parent) {
-    return state.db.prepare(`SELECT id, kind, detail, created_at FROM receipts WHERE discord_id=? AND kind IN (?, ?) AND id>?
-      AND COALESCE(json_extract(detail, '$.holdId'), ?)=? AND ${PARENT_NOTICE}=? ORDER BY id DESC LIMIT 1`)
-      .get(messageId, receipts.ATTEMPT, receipts.OUTCOME, holdId, holdId, holdId, Number(parent));
+    return state.db.prepare(`SELECT id, kind, detail FROM receipts WHERE ${NOTICE_SCOPE} AND kind IN (?, ?) ORDER BY id DESC LIMIT 1`)
+      .get(messageId, holdId, holdId, holdId, Number(parent), receipts.ATTEMPT, receipts.OUTCOME);
+  }
+
+  function unresolvedNoticeSince(state, messageId, receipts, holdId, parent) {
+    const scope = [messageId, holdId, holdId, holdId, Number(parent)];
+    return state.db.prepare(`SELECT created_at FROM receipts WHERE ${NOTICE_SCOPE} AND kind=? AND id>COALESCE((
+      SELECT MAX(id) FROM receipts WHERE ${NOTICE_SCOPE} AND kind=?
+    ), 0) ORDER BY id LIMIT 1`)
+      .get(...scope, receipts.ATTEMPT, ...scope, receipts.OUTCOME)?.created_at;
   }
 
   return {
@@ -241,10 +249,11 @@ function createTransportReceiptHandlers({
       if (dueAt > now) return { started: false, reason: 'notice-not-due', dueAt };
       const nonce = hold?.nonce ?? discordNonce(`not-submitted-notice:${messageId}${hold ? `:${hold.holdId}` : ''}`, parent ? 3 : kind.part);
       const nextDueAt = durable && tries < NOTICE_GAPS_MS.length ? now + NOTICE_GAPS_MS[tries] : 0;
-      const noticeHistory = latestDetail.noticeHistory ?? (latest?.kind === kind.receipts.ATTEMPT
-        ? { since: latest.created_at, nonce: latestDetail.nonce ?? nonce }
-        : undefined);
-      this.receipt(messageId, kind.receipts.ATTEMPT, { ...receiptDetail, ...scope, nonce, noticeHistory,
+      const noticeHistory = latest?.kind === kind.receipts.ATTEMPT ? {
+        since: unresolvedNoticeSince(this, messageId, kind.receipts, hold?.holdId ?? 0, parent),
+        nonce: latestDetail.nonce ?? nonce
+      } : undefined;
+      this.receipt(messageId, kind.receipts.ATTEMPT, { ...receiptDetail, ...scope, nonce,
         ...(durable ? { dueAt: nextDueAt } : {}) });
       const attemptId = durable ? this.db.prepare('SELECT last_insert_rowid() AS id').get().id : undefined;
       return { started: true, ...scope, nonce, try: tries + 1,
@@ -252,7 +261,7 @@ function createTransportReceiptHandlers({
     });
   },
 
-  authorizeNotSubmittedNoticeAttempt(messageId, detail, content) {
+  authorizeNotSubmittedNoticeAttempt(messageId, detail) {
     const { receipts, state } = noticeKind(detail);
     return this.transaction(() => {
       const parent = detail.parent === true;
@@ -262,13 +271,7 @@ function createTransportReceiptHandlers({
       if (parent ? !parentForDeletedDecision(this, message, MESSAGE_STATES) :
         message?.state !== state || !this.currentMessageBinding(message).current ||
         (detail.uncertain && uncertainNotices(this, messageId)[0]?.holdId !== detail.holdId)) return false;
-      if (detail.destination !== (parent ? message.channelId : receiptDestination(message))) return false;
-      if (content !== undefined) {
-        const noticeHistory = { since: latest.created_at, nonce: parseJson(latest.detail, {}).nonce, content };
-        this.db.prepare("UPDATE receipts SET detail=json_set(detail, '$.noticeHistory', json(?)) WHERE id=?")
-          .run(JSON.stringify(noticeHistory), latest.id);
-      }
-      return true;
+      return detail.destination === (parent ? message.channelId : receiptDestination(message));
     });
   },
 

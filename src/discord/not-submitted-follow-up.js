@@ -5,7 +5,6 @@ const { HANDOFF_NOT_RUN } = require('./recovery-handoff');
 const { caughtError, caughtReader, discordRateLimit } = require('./recovery-fetch');
 const { classifyTransportReceiptError } = require('./transport-receipts');
 const { createNoticeRetrySchedule } = require('./notice-retry-schedule');
-const { NoticeHistoryRateLimited, NoticeRetryDeferred } = require('./notice-history');
 const { deletedDecisionThread } = require('../state/decision-failure-notice');
 
 const NOTICE_REASON_LIMIT = 300;
@@ -163,6 +162,7 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
       `\`discord-surface recover --message-id ${message.id} --resolution hold_released\` to let later messages through while this delivery stays uncertain.\n` +
       `Check \x60discord-surface status --message-id ${message.id}\x60 for the current state.`;
     let sentToDiscord = false;
+    let foundInHistory = false;
     let recorded;
     try {
       const sent = await send(message, {
@@ -178,13 +178,11 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
       });
       const noticeMessageId = sent?.id || sent?.messageId;
       sentToDiscord = Boolean(noticeMessageId);
+      foundInHistory = sent?.foundInHistory === true;
       recorded = state.recordNotSubmittedNoticeOutcome(message.id, sentToDiscord ? 'sent' : 'unknown',
         { ...kind, ...(noticeMessageId ? { noticeMessageId } : { error: 'Discord did not return a notice message id' }) });
     } catch (error) {
-      if (error instanceof NoticeRetryDeferred) {
-        if (started.dueAt) schedule.arm(started.dueAt);
-        return false;
-      }
+      if (foundInHistory) throw error;
       const read = caughtReader(error);
       const rateLimit = durable && discordRateLimit(error, read);
       const skipped = durable && read('noticeSkipped') === true;
@@ -193,7 +191,6 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
       recorded = state.recordNotSubmittedNoticeOutcome(message.id, status, {
         ...kind, ...(rateLimit ? { retryAfterMs: rateLimit.retryAfterMs, globalRateLimit: read('globalRateLimit') === true } : {}),
         ...(skipped ? { skipped, deferredUntil: read('noticeDeferredUntil') } : {}),
-        ...(skipped || error instanceof NoticeHistoryRateLimited ? { noticeHistory: started.noticeHistory } : {}),
         ...(status === 'stale' ? { reason: detail } : {}),
         error: detail
       });

@@ -1139,8 +1139,8 @@ class DiscordGateway {
     return [];
   }
 
-  historyPermission(channel, { requireSend = false, requireHistory = true } = {}) {
-    return historyPermission(channel, this.client.user, requireSend, requireHistory);
+  historyPermission(channel, { requireSend = false } = {}) {
+    return historyPermission(channel, this.client.user, requireSend);
   }
 
   async recordBoundary(binding, channel, state, detail, gapFrom = null, gapTo = null, signal = null, deadline = null, expectedBoundary = undefined, expectedReadiness = undefined) {
