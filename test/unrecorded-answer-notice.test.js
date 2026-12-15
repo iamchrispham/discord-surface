@@ -442,6 +442,60 @@ test('repair during an in-flight post clears the reservation only after the repa
   assert.equal(noticeRow(f.state), undefined);
 });
 
+async function exhaustRepairPosts(t, gateway, events, ids, outcome) {
+  events.repaired = true;
+  events.send = () => {
+    if (outcome === 'unknown') throw new Error('connection lost after request');
+    throw Object.assign(new Error('repair post refused'), { status: 403 });
+  };
+  await advance(t, gateway, 1000, 60_000, 600_000, 3_600_000);
+  assert.equal(events.posts.length, ids.length * 5);
+  assert.ok(ids.every(id => noticeRow(gateway.state, id)), 'a remaining repair try retains its reservation');
+  await advance(t, gateway, 86_400_000);
+  assert.equal(events.posts.length, ids.length * 6);
+  assert.deepEqual(gateway.state.listOwedFailureNoticeIds({ messageIds: ids }), []);
+  for (const id of ids) {
+    const outcomes = gateway.state.db.prepare(
+      "SELECT detail FROM receipts WHERE discord_id=? AND kind='dispatch-failed-notice-outcome' ORDER BY id")
+      .all(id).map(row => JSON.parse(row.detail));
+    assert.deepEqual(outcomes.map(row => row.outcome), Array(5).fill(outcome));
+    assert.equal(failedStatus(gateway.state, id), undefined);
+  }
+}
+
+for (const outcome of ['rejected', 'unknown']) {
+  test(`repair post ${outcome} through the last try releases every reservation`, { timeout: 10000 }, async t => {
+    const f = setup(t);
+    const { events, start } = simulation(t, f);
+    const ids = [ID, '733000002', '733000003'];
+    for (const [index, id] of ids.entries()) attemptAtMinute(f, admit(f, id, `555${index + 1}`));
+    const gateway = start();
+    await pass(gateway);
+    await exhaustRepairPosts(t, gateway, events, ids, outcome);
+    assert.deepEqual(ids.filter(id => noticeRow(f.state, id)), [], 'last receipt removes the reservations');
+    await advance(t, gateway, START + 49 * 3_600_000 - Date.now());
+    await pass(gateway);
+    assert.deepEqual(ids.filter(id => noticeRow(f.state, id)), []);
+  });
+}
+
+test('the retirement sweep removes an exhausted repair reservation after a refused delete', { timeout: 10000 }, async t => {
+  const f = setup(t);
+  const { events, start } = simulation(t, f);
+  attemptAtMinute(f, admit(f));
+  const gateway = start();
+  await pass(gateway);
+  f.state.db.exec(`CREATE TRIGGER refuse_notice_cleanup BEFORE DELETE ON meta
+    WHEN old.key = '${NOTICE_KEY}${ID}'
+    BEGIN SELECT RAISE(FAIL, 'synthetic reservation delete refusal'); END;`);
+  await exhaustRepairPosts(t, gateway, events, [ID], 'rejected');
+  assert.ok(noticeRow(f.state));
+  f.state.db.exec('DROP TRIGGER refuse_notice_cleanup');
+  await advance(t, gateway, START + 49 * 3_600_000 - Date.now());
+  await pass(gateway);
+  assert.equal(noticeRow(f.state), undefined, 'the sweep removes an orphan left by failed cleanup');
+});
+
 test('the HTTP path sends no reply reference or mentions and records a confirmed post', { timeout: 30000 }, async t => {
   const f = setup(t);
   const { events, start } = simulation(t, f);
