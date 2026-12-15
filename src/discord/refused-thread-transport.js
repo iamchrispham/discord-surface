@@ -59,8 +59,8 @@ function createRefusedThreadTransport(gateway, binding, signal, assertCurrent, r
     const data = await get(Routes.channel(id));
     if (data.id !== id || data.type !== ChannelType.PublicThread || data.guild_id !== binding.guildId || data.parent_id !== binding.channelId) return null;
     assertCurrent();
-    const channel = updates?.threadChanged ? client.channels.cache.get(id) ?? null : client.channels._add(data);
-    if (!channel || (updates?.threadChanged ? channel.locked : data.thread_metadata?.locked)) return channel;
+    const channel = client.channels._add(data);
+    if (!channel || data.thread_metadata?.locked) return channel;
     const parent = await get(Routes.channel(binding.channelId));
     if (parent.id !== binding.channelId || parent.guild_id !== binding.guildId || parent.type !== ChannelType.GuildText) return null;
     const guild = await get(Routes.guild(binding.guildId));

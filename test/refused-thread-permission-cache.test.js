@@ -40,7 +40,8 @@ function installSdk(f, { cachedAllowed, freshAllowed }) {
     const route = new URL(url).pathname.replace(/^\/api\/v\d+/, '');
     requests.push(route);
     assert.ok(responses.has(route), `Unexpected Discord fixture route ${route}`);
-    const response = await responses.get(route);
+    const reply = responses.get(route);
+    const response = await (typeof reply === 'function' ? reply() : reply);
     return Response.json(response);
   } } });
   client.user = client.users._add(bot);
@@ -128,6 +129,50 @@ test('a refused return refreshes the SDK cache before the next three live messag
   assert.deepEqual(immediate, ['101', '102', '103']);
   assert.deepEqual(sdk.requests, routes);
 });
+
+for (const [type, action, cached] of [
+  ['THREAD_LIST_SYNC', 'ThreadListSync', false],
+  ['THREAD_CREATE', 'ThreadCreate', false],
+  ['THREAD_UPDATE', 'ChannelUpdate', true],
+  ['THREAD_DELETE', 'ThreadDelete', false]
+]) {
+  test(`a ${type} during lookup keeps the return's REST thread`, { timeout: 10000 }, async t => {
+    const { f, sdk } = await begin(t, { cachedAllowed: true });
+    const entered = Promise.withResolvers();
+    const lookup = Promise.withResolvers();
+    sdk.responses.set(routes[0], () => {
+      entered.resolve();
+      return lookup.promise;
+    });
+    const fresh = { ...threadData(), thread_metadata: { locked: false, archived: true } };
+    const freshRole = sdk.responses.get(routes[2]).roles.find(role => role.id === ROLE);
+    freshRole.permissions = String(ALL | PermissionFlagsBits.ManageMessages);
+    if (!cached) sdk.client.channels._remove(THREAD);
+    const before = f.calls.length;
+
+    t.mock.timers.tick(MINUTE);
+    await entered.promise;
+    const data = type === 'THREAD_LIST_SYNC'
+      ? { guild_id: GUILD, channel_ids: [PARENT], threads: [], members: [] }
+      : threadData(THREAD, true);
+    sdk.packet(type, data, action);
+    lookup.resolve(fresh);
+    await settle(f);
+    sdk.post('101');
+    await settle(f);
+
+    const actual = snapshot(f, sdk, before);
+    t.diagnostic(JSON.stringify(actual));
+    assert.deepEqual(actual, {
+      requests: ['/channels/2000', '/channels/1000', '/guilds/guild', '/guilds/guild/members/bot'],
+      history: [['history', '100']], enrollment: 'ready', rows: ['reply_unknown'], order: ['101'], logs: []
+    });
+    assert.equal(sdk.channel().archived, true);
+    assert.equal(sdk.channel().locked, false);
+    assert.equal(sdk.guild.roles.cache.get(ROLE).permissions.bitfield, ALL);
+    assert.equal(sdk.client.listenerCount('raw'), 0);
+  });
+}
 
 for (const { name, options, returnAt, post, expected } of [
   {

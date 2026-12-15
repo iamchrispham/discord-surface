@@ -42,7 +42,6 @@ function watchPermissionUpdates(client, binding, guild, threadId, signal) {
   client.on(Events.Raw, onPacket);
   signal.addEventListener('abort', () => client.off(Events.Raw, onPacket), { once: true });
   return {
-    get threadChanged() { return threadChanged; },
     get superseded() {
       const currentParent = guild.channels.cache.get(binding.channelId);
       return permissionsChanged || threadChanged || currentParent !== parent ||
