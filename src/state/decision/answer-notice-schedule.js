@@ -14,7 +14,7 @@ const { GLOBAL_WAIT_KEY, WAIT_PREFIX } = require('../notice-retries');
 const ANSWER_NOTICE_KIND = Object.freeze({ FIRST: 'unrecorded', ENDING: 'ended' });
 const noticeKey = (kind, id) => `${kind}:${id}`;
 
-function nextAnswerNoticeTry(state, now, available, offlineCheckAt, activeKeys) {
+function nextAnswerNoticeTry(state, now, available, checkHeldAt, activeKeys) {
   const rows = state.db.prepare(`
     WITH first_notices AS (
       SELECT substr(f.key, :failureOffset) AS id,
@@ -62,8 +62,8 @@ function nextAnswerNoticeTry(state, now, available, offlineCheckAt, activeKeys) 
     )
     SELECT kind, id, detail, due, NULL AS nextFuture FROM scheduled WHERE :available AND ready AND due <= :now
     UNION ALL
-    SELECT NULL, NULL, NULL, MIN(CASE WHEN NOT :available THEN :offlineCheckAt
-      WHEN ready THEN due END), MIN(CASE WHEN ready AND due > :now THEN due END)
+    SELECT NULL, NULL, NULL, MIN(CASE WHEN NOT :available OR NOT ready THEN :checkHeldAt ELSE due END),
+      MIN(CASE WHEN NOT :available OR NOT ready THEN :checkHeldAt WHEN due > :now THEN due END)
       FROM scheduled HAVING count(*) > 0`).all({
     failureOffset: DELETED_ANSWER_FAILURE_PREFIX.length + 1,
     failurePattern: DELETED_ANSWER_FAILURE_PREFIX + '*',
@@ -83,7 +83,7 @@ function nextAnswerNoticeTry(state, now, available, offlineCheckAt, activeKeys) 
     waitPrefix: WAIT_PREFIX,
     canonicalKind: DECISION_RECEIPT_KINDS.CANONICAL_IMPORT,
     activeKeys: JSON.stringify(activeKeys),
-    available: Number(available), now, offlineCheckAt
+    available: Number(available), now, checkHeldAt
   });
   if (!rows.length) return { dueAt: Infinity, nextFutureAt: Infinity, targets: [], owed: false };
   const { due, nextFuture } = rows.pop();

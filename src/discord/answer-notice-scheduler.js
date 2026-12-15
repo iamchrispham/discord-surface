@@ -89,8 +89,8 @@ function createAnswerNoticeScheduler(gateway, send, waitForRecoveryOperation) {
     const available = gateway.canSendDeliveryNotice();
     let schedule;
     try {
-      const offlineCheckAt = armedAt > now ? Math.min(armedAt, now + NOTICE_RETRY_GAP_MS) : now + NOTICE_RETRY_GAP_MS;
-      schedule = nextAnswerNoticeTry(gateway.state, now, available, offlineCheckAt, activeKeys);
+      const checkHeldAt = armedAt > now ? Math.min(armedAt, now + NOTICE_RETRY_GAP_MS) : now + NOTICE_RETRY_GAP_MS;
+      schedule = nextAnswerNoticeTry(gateway.state, now, available, checkHeldAt, activeKeys);
     } catch (error) {
       gateway.logger(`Answer notice schedule could not be read: ${decisionFailureText(error)}`);
       arm(now + NOTICE_RETRY_GAP_MS);

@@ -156,6 +156,29 @@ test('a first notice still owed after its binding recovers without a reconnect',
   assert.deepEqual(postKinds(events), ['first']);
 });
 
+test('readiness restored on another connection wakes the first notice within a minute', async t => {
+  const { state, events, parent, createGateway } = setup(t, diskPath());
+  const click = failedClick(state);
+  const gateway = createGateway();
+  const other = secondConnection(state);
+  t.after(() => other.close());
+  const binding = state.getBinding('channel');
+  events.lookup = async () => {
+    state.setBindingReadiness('channel', 'recovering', 'fixture pause', binding);
+    return parent;
+  };
+  send('first', gateway, click);
+  await idle(gateway);
+  assert.equal(stored(state, 'first').tries, 0);
+  assert.equal(other.setBindingReadiness('channel', 'ready', null, binding)?.readiness, 'ready');
+  events.lookup = null;
+  await tick(t, GAP - 1, gateway);
+  assert.deepEqual(postKinds(events), []);
+  await tick(t, 1, gateway);
+  assert.deepEqual(postKinds(events), ['first']);
+  assert.equal(events.posts[0].at, GAP);
+});
+
 for (const definite of [false, true]) {
   test(`five ${definite ? 'definite' : 'transient'} parent lookup failures preserve the ending notice budget`, async t => {
     const { state, events, createGateway } = setup(t);
@@ -372,11 +395,13 @@ for (const count of [1, 50, 500]) {
     assert.equal(passCost.waitReads, 0, 'no per-row reads expected for pending notices inside the same active wait');
   });
 }
-for (const scenario of ['offline with debt', 'offline with no debt', 'paused binding at due time', 'hour-long rate limit']) {
+for (const [scenario, expectedWakes] of Object.entries({
+  'offline with debt': 60, 'offline with no debt': 0, 'paused binding at due time': 60, 'hour-long rate limit': 1, 'idle': 0
+})) {
   test(`one hour of timer behavior ${scenario}`, async t => {
     const { state, events, createGateway } = setup(t);
     const gateway = createGateway();
-    const click = scenario === 'offline with no debt' ? null : failedClick(state);
+    const click = scenario === 'offline with no debt' || scenario === 'idle' ? null : failedClick(state);
     const timer = setTimeout;
     let wakes = 0;
     t.mock.method(globalThis, 'setTimeout', (callback, delay, ...args) => {
@@ -392,13 +417,15 @@ for (const scenario of ['offline with debt', 'offline with no debt', 'paused bin
       send('first', gateway, click);
       state.setBindingReadiness('channel', 'recovering');
       await idle(gateway);
-    } else {
+    } else if (click) {
       extendNoticeWait(state, 'channel', START + HOUR, START, true);
       send('first', gateway, click);
+    } else {
+      await gateway.startDecisionRecovery(undefined, null, true);
     }
     for (let i = 0; i < 60; i++) await tick(t, GAP, gateway);
     describe(t, { scenario, wakes, attempts: events.posts.map(post => post.at) });
-    assert.equal(wakes, scenario === 'offline with debt' ? 60 : scenario === 'hour-long rate limit' ? 1 : 0);
+    assert.equal(wakes, expectedWakes);
   });
 }
 
