@@ -1433,9 +1433,11 @@ recovery pass. The failure reply, uncertain delivery notice, and deleted-thread 
 get up to five tries with the same nonce. The failure reply and uncertain delivery notice also
 reuse their text. A deleted-thread parent notice uses the delivery evidence available when it
 posts, so a retry after a failed post can use newer wording. Once the Gateway saves a successful
-parent post, it neither edits nor repeats the notice. Before retrying a notice whose attempt has no
-saved outcome, the Gateway checks the destination where it would post. It reads up to 500 recent
-messages in five requests within the destination lookup deadline. First tries and retries after a
+parent post, it neither edits nor repeats the notice. When a retry is due and the previous attempt
+has no saved outcome, the Gateway checks the destination and reads up to 500 recent messages in
+five requests before reserving a try. The check has its own deadline and cancellation. Its time
+limit includes the destination lookup and uses the Gateway recovery timeout, which defaults to
+30 seconds and is capped there by `RECOVERY_LIMITS.timeoutMs`. First tries and retries after a
 saved outcome skip the check.
 
 A match requires the Gateway's author ID, a post at or after the unresolved attempt, and the exact
@@ -1445,17 +1447,16 @@ A deleted-thread parent notice requires its source-specific nonce and the exact 
 thread and a recorded delivery status. That wording can change as evidence arrives. Any returned
 nonce must match.
 
-| History result | What the Gateway does |
-| --- | --- |
-| Match | Save its ID as sent. If the save fails, read again on the next try. |
-| No match, refused access, error, or read deadline | Continue the same try with the original nonce and normal send checks. |
-| Discord rate limit from history or destination lookup | Follow the same wait and try accounting as a rate-limited post. |
+If the Gateway saves a match as sent with its original message ID, it skips the retry. A miss,
+access or lookup failure, rate limit, deadline, or unsuccessful save leaves the normal try to
+start. These results leave no receipt or retry wait. Any later due retry with an unresolved attempt
+checks history again. A stop or disconnect during the check cancels it and leaves the attempt as
+it was before the retry came due.
 
-The normal destination and shutdown checks still apply. A stalled read can add up to the lookup
-timeout to the current try. A process that dies mid-try loses the try.
-
-When a history response omits a post Discord has already accepted, the retry sends a second POST.
-The existing nonce prevents a duplicate if the original post is from the last few minutes.
+The check delays the start of the try and can also delay other notices to the same destination
+by up to its time limit. The try has its own destination lookup, deadline and rate-limit handling.
+Discord may rate-limit the POST after a rate-limited check. If the check cannot find or save a
+notice Discord already accepted, the Gateway can post it again after Discord's nonce window expires.
 These stored notices wait until the Gateway
 has started and the shard is connected. If startup fails, pending notices wait for the next start
 ([#692](https://github.com/iamchrispham/discord-surface/issues/692)).
