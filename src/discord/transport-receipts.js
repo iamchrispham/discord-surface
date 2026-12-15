@@ -82,6 +82,7 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
   let readingTarget = false;
   let rateLimitError;
   let content = receipt.content;
+  const sourceMessageId = receipt.decisionParent ? null : (receipt.reply?.messageReference ?? message.id);
   const beforeLookup = () => {
     notStopped();
     requestStarted = true;
@@ -156,7 +157,7 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
     if (receipt.noticeHistory) {
       validateDestination();
       authorizeNotice();
-      const lookup = { content, ...receipt.noticeHistory };
+      const lookup = { content, ...receipt.noticeHistory, sourceMessageId };
       let found;
       try {
         found = await waitForRecoveryOperation(
@@ -207,7 +208,7 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
           content, nonce: receipt.nonce, signal: controller.signal,
           timeoutMs: gateway.recoveryTimeoutMs, allowedMentions: { parse: [], replied_user: false },
           readErrorCode: receipt.decisionFailure && !receipt.decisionParent,
-          messageReference: receipt.decisionParent ? null : { message_id: receipt.reply?.messageReference ?? message.id, fail_if_not_exists: false }
+          messageReference: sourceMessageId === null ? null : { message_id: sourceMessageId, fail_if_not_exists: false }
         });
       }
     } else if (gateway.discordToken && gateway.client?.rest) {

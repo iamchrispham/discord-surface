@@ -1435,8 +1435,10 @@ reuse their text. A deleted-thread parent notice uses the delivery evidence avai
 posts, so a retry after a failed post can use newer wording. Once the Gateway saves a successful
 parent post, it neither edits nor repeats the notice. Before retrying a notice whose attempt has no
 saved outcome, the Gateway reads up to 500 recent messages in the destination within its existing
-network timeout. It looks for a message it posted since the attempt was saved, with the exact notice
-text or the same nonce if Discord returns it. A match records the message ID as sent. The Gateway
+network timeout. A match requires a message the Gateway posted since the attempt was saved with the
+exact notice text. A reply must name the original message or decision question in its reply reference.
+A deleted-thread parent notice has no reply reference and must carry its original, source-specific
+nonce. A different returned nonce rules out a match. The Gateway saves the matching ID as sent and
 posts with the original nonce if it finds no match or if Discord refuses history permission. A notice
 can appear twice if more than 500 newer messages put the first post outside the scan, or if the
 Gateway cannot read history for lack of permission. Other history failures leave the attempt for

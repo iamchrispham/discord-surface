@@ -9,6 +9,14 @@ const PAGE_LIMIT = 100;
 
 class NoticeRetryDeferred extends Error {}
 
+function matchesNotice(item, lookup, authorId) {
+  if (item.author?.id !== authorId || item.content !== lookup.content) return false;
+  if (item.nonce != null && item.nonce !== lookup.nonce) return false;
+  if (lookup.sourceMessageId === null) return item.nonce != null;
+  const replyTarget = item.message_reference?.message_id ?? item.reference?.messageId;
+  return replyTarget === lookup.sourceMessageId;
+}
+
 async function fetchNoticePage(gateway, destination, options, signal) {
   if (!gateway.discordToken || !gateway.client?.rest) {
     return gateway.fetchHistory(destination.channel, { ...options, cache: false, signal });
@@ -56,7 +64,7 @@ async function findNoticeInHistory(gateway, destination, lookup, signal, assertC
         reachedAttempt = true;
         continue;
       }
-      if (item.author?.id === authorId && (item.content === lookup.content || (lookup.nonce && item.nonce === lookup.nonce))) return item;
+      if (matchesNotice(item, lookup, authorId)) return item;
     }
     if (reachedAttempt || page.length < limit) return null;
     before = oldest;

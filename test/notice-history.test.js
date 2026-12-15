@@ -14,37 +14,46 @@ const START = 1_765_000_000_000;
 const BOT = 'bot';
 const THREAD = '12345';
 
-function setup(t, route = 'parent', failure = 'listener refused') {
+function setup(t, route = 'parent', failure = 'listener refused', sourceCount = 1) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: START });
   const f = fixture();
   const { state } = f;
   const decision = route === 'parent' || route === 'decision';
-  const id = decision ? 'interaction-1' : '200';
+  const sourceIds = Array.from({ length: sourceCount }, (_, index) => decision ? `interaction-${index + 1}` : String(200 + index));
+  const [id] = sourceIds;
   const destination = route === 'decision' ? THREAD : 'channel';
   if (decision) {
     const binding = state.getBinding('channel');
     state.enrollThread({ threadId: THREAD, parentChannelId: 'channel', guildId: 'guild', adoptionCutoff: '100' }, binding);
     state.markThreadBoundary(THREAD, 'ready');
-    const input = presentation(state, { channelId: THREAD, binding });
-    assert.equal(state.registerDecisionPresentation(input).created, true);
-    state.recordDecisionPresentationOutcome(input.presentationId, 'sent', 'question');
-    assert.equal(state.admitDecisionClick(click(state, { channelId: THREAD, messageId: 'question' })).accepted, true);
-    assert.equal(state.importDecisionWinner(id, materializedWinner()).accepted, true);
-  } else {
-    assert.equal(state.acceptDiscordMessage({ id, channelId: 'channel', guildId: 'guild', authorId: 'operator',
-      isBot: false, content: 'request' }).accepted, true);
   }
-  assert.equal(state.claimDispatch(id).claimed, true);
+  for (const [index, sourceId] of sourceIds.entries()) {
+    if (decision) {
+      const suffix = index + 1;
+      const question = index === 0 ? 'question' : `question-${suffix}`;
+      const input = presentation(state, { channelId: THREAD, presentationId: `presentation-${suffix}`,
+        requestId: `request-${suffix}`, qid: `qid-${suffix}` });
+      assert.equal(state.registerDecisionPresentation(input).created, true);
+      state.recordDecisionPresentationOutcome(input.presentationId, 'sent', question);
+      assert.equal(state.admitDecisionClick(click(state, { channelId: THREAD, messageId: question,
+        interactionId: sourceId, presentationId: input.presentationId })).accepted, true);
+      assert.equal(state.importDecisionWinner(sourceId, materializedWinner({ qid: input.qid })).accepted, true);
+    } else {
+      assert.equal(state.acceptDiscordMessage({ id: sourceId, channelId: 'channel', guildId: 'guild', authorId: 'operator',
+        isBot: false, content: 'request' }).accepted, true);
+    }
+    assert.equal(state.claimDispatch(sourceId).claimed, true);
+    if (route === 'uncertain') state.markUncertain(sourceId, new Error('no response'));
+    else if (route !== 'parent') state.markDispatchFailed(sourceId, new Error(failure));
+  }
   if (route === 'parent') state.retireDeletedThread(THREAD);
-  else if (route === 'uncertain') state.markUncertain(id, new Error('no response'));
-  else state.markDispatchFailed(id, new Error(failure));
 
   const posts = [];
   const reads = [];
   const history = [];
   const gateways = [];
   const reopened = [];
-  const h = { state, id, posts, reads, history, accepts: true, historyPermission: true };
+  const h = { state, id, sourceIds, posts, reads, history, accepts: true, historyPermission: true };
   const channel = channelId => ({ id: channelId, guildId: 'guild', parentId: channelId === THREAD ? 'channel' : null,
     type: channelId === THREAD ? ChannelType.PublicThread : ChannelType.GuildText,
     isThread: () => channelId === THREAD,
@@ -72,9 +81,10 @@ function setup(t, route = 'parent', failure = 'listener refused') {
     if (options.method === 'POST') {
       const post = JSON.parse(options.body);
       posts.push(post);
-      if (!h.accepts) throw new Error('simulated failure before acceptance');
+      if (!h.accepts || h.acceptPost?.(post) === false) throw new Error('simulated failure before acceptance');
       const id = SnowflakeUtil.generate({ timestamp: Date.now(), increment: posts.length }).toString();
-      history.unshift({ id, author: { id: BOT }, content: post.content });
+      history.unshift({ id, author: { id: BOT }, content: post.content,
+        ...(post.message_reference ? { message_reference: post.message_reference } : { nonce: post.nonce }) });
       return { ok: true, json: async () => ({ id }) };
     }
     const before = request.searchParams.get('before');
@@ -92,8 +102,8 @@ function setup(t, route = 'parent', failure = 'listener refused') {
     closeFixture(f);
   });
   const receipts = route === 'uncertain' ? 'uncertain-notice' : 'dispatch-failed-notice';
-  h.attempts = () => state.listReceiptsOfKind(`${receipts}-attempt`).map(row => JSON.parse(row.detail));
-  h.outcomes = () => state.listReceiptsOfKind(`${receipts}-outcome`).map(row => JSON.parse(row.detail));
+  h.attempts = sourceId => state.listReceiptsOfKind(`${receipts}-attempt`, undefined, sourceId).map(row => JSON.parse(row.detail));
+  h.outcomes = sourceId => state.listReceiptsOfKind(`${receipts}-outcome`, undefined, sourceId).map(row => JSON.parse(row.detail));
   h.loseFirstOutcome = async () => {
     const gateway = h.gateway();
     const loss = t.mock.method(state, 'recordNotSubmittedNoticeOutcome', () => { throw new Error('lost outcome write'); });
@@ -124,11 +134,39 @@ for (const route of ['parent', 'dispatch', 'uncertain', 'decision']) {
     assert.equal(h.reads.length, 1);
     assert.deepEqual(h.outcomes().map(row => [row.outcome, row.noticeMessageId]), [['sent', first.id]]);
   });
+
+  test(`${route} history cannot settle one source with another source's notice`, { timeout: 5000 }, async t => {
+    const h = setup(t, route, undefined, 2);
+    const [firstSource, secondSource] = h.sourceIds;
+    const gateway = h.gateway();
+    h.acceptPost = () => h.posts.length !== 1;
+    const loss = t.mock.method(h.state, 'recordNotSubmittedNoticeOutcome', () => { throw new Error('lost outcome write'); });
+    await reconcile(gateway);
+    loss.mock.restore();
+    await gateway.stop();
+    assert.equal(h.posts.length, 2);
+    assert.equal(h.posts[0].nonce, h.attempts(firstSource)[0].nonce);
+    const [second] = h.history;
+    if (route === 'uncertain') {
+      assert.notEqual(second.content, h.posts[0].content);
+      h.readStatus = read => {
+        if (h.reads.length === 1) read.snapshot = [{ ...second, content: h.posts[0].content }];
+      };
+    } else {
+      assert.equal(second.content, h.posts[0].content);
+    }
+    t.mock.timers.setTime(START + 2 * DAY);
+    await reconcile(h.reopen());
+    assert.equal(h.posts.length, 3);
+    assert.equal(h.posts[2].nonce, h.posts[0].nonce);
+    assert.deepEqual(h.outcomes(firstSource).map(row => row.noticeMessageId), [h.history[0].id]);
+    assert.deepEqual(h.outcomes(secondSource).map(row => row.noticeMessageId), [second.id]);
+  });
 }
 
-for (const candidate of ['never reached', 'other author', 'before attempt', 'outside 500', 'permission refused', 'edited', 'deleted', 'rewritten', 'saved time in future']) {
+for (const candidate of ['never reached', 'other author', 'before attempt', 'outside 500', 'permission refused', 'edited', 'deleted', 'rewritten', 'saved time in future', 'wrong nonce', 'missing parent nonce']) {
   test(`unresolved notice posts again when history is ${candidate}`, { timeout: 5000 }, async t => {
-    const h = candidate === 'rewritten' ? setup(t, 'dispatch', 'listener\0refused') : setup(t);
+    const h = candidate === 'rewritten' ? setup(t, 'dispatch', 'listener\0refused') : setup(t, candidate === 'wrong nonce' ? 'dispatch' : 'parent');
     h.accepts = candidate !== 'never reached';
     await h.loseFirstOutcome();
     h.accepts = true;
@@ -145,6 +183,8 @@ for (const candidate of ['never reached', 'other author', 'before attempt', 'out
       h.readStatus = () => 403;
     }
     if (candidate === 'edited') h.history[0].content += ' edited';
+    if (candidate === 'wrong nonce') h.history[0].nonce = 'another-notice';
+    if (candidate === 'missing parent nonce') delete h.history[0].nonce;
     if (candidate === 'rewritten') h.history[0].content = h.history[0].content.replace('\0', '\uFFFD');
     if (candidate === 'deleted') h.history.pop();
     if (candidate === 'saved time in future') {
@@ -173,12 +213,11 @@ test('saved outcome avoids history on both first send and the scheduled retry', 
   assert.deepEqual(h.outcomes().map(row => row.outcome), ['unknown', 'sent']);
 });
 
-test('legacy attempts use their saved time and a returned nonce identifies the original post', { timeout: 5000 }, async t => {
+test('legacy attempts use their saved time and a returned nonce identifies the original parent post', { timeout: 5000 }, async t => {
   const h = setup(t);
   await h.loseFirstOutcome();
   h.state.db.exec("UPDATE receipts SET detail=json_remove(detail, '$.noticeHistory') WHERE kind='dispatch-failed-notice-attempt'");
   const [first] = h.history;
-  first.content += ' edited';
   first.nonce = h.posts[0].nonce;
   await reconcile(h.reopen());
   assert.equal(h.posts.length, 1);
