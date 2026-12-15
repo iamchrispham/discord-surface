@@ -61,7 +61,8 @@ function storeRecoveryRequired(error, dbPath) {
   if (error instanceof StoreRecoveryRequiredError) return error;
   if (error?.code !== 'ERR_SQLITE_ERROR' || error?.errcode !== SQLITE_READONLY_ROLLBACK) return null;
   return new StoreRecoveryRequiredError(`the store could not be opened: ${storeRealPath(dbPath) ?? dbPath}-journal was left by `
-    + 'an interrupted write. Run `discord-surface status` on the same store to recover it', { cause: error });
+    + 'an interrupted write. Run `discord-surface status` on the same store to recover it '
+    + '(the store file must be writable)', { cause: error });
 }
 
 // With a deadline the first read runs inside it too, because SQLite reads -journal and -wal there, not in the open.

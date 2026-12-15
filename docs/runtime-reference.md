@@ -671,12 +671,15 @@ When SQLite needs to roll back a journal left by an interrupted write, a read-on
 such as `peer-result` or `courier-input` prints a line like this and exits 1.
 
 ```text
-discord-surface: the store could not be opened: /path/to/surface.sqlite-journal was left by an interrupted write. Run `discord-surface status` on the same store to recover it
+discord-surface: the store could not be opened: /path/to/surface.sqlite-journal was left by an interrupted write. Run `discord-surface status` on the same store to recover it (the store file must be writable)
 ```
 
 The read-only command leaves the store and its files as they were. Run
 `discord-surface status` with the same `--db` or `--state-dir` if you set one, then retry
 the read. Starting the Gateway on the same store also lets SQLite roll back the journal.
+The rollback writes to the store file, so while that file is read-only `status` fails with
+`discord-surface: state database is not usable: attempt to write a readonly database` and the
+journal stays. Make the store file writable, then run `status` again.
 `compact-store` opens the store for writing before its read-only checks, so SQLite rolls the
 journal back there first. While `compact-store` runs, `courier-input` reports
 `store maintenance is running` before it reads the store, as it does for any other store, and

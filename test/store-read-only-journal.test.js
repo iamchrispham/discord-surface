@@ -88,11 +88,13 @@ function cleanStore(t) {
 const holdMaintenance = db => fs.writeFileSync(`${db}.maintenance`,
   JSON.stringify({ pid: process.pid, start: processIdentity(process.pid) }));
 
+const journalLine = journal => `the store could not be opened: ${journal} was left by an interrupted write. `
+  + 'Run `discord-surface status` on the same store to recover it (the store file must be writable)';
+
 function assertJournalRefusal(result, journal) {
   assert.equal(result.status, 1, result.stderr);
   assert.equal(result.stdout, '');
-  assert.equal(result.stderr, `discord-surface: the store could not be opened: ${journal} was left by an interrupted write. `
-    + 'Run `discord-surface status` on the same store to recover it\n');
+  assert.equal(result.stderr, `discord-surface: ${journalLine(journal)}\n`);
 }
 
 test('peer-result names an interrupted write journal and leaves recovery to status', t => {
@@ -123,8 +125,7 @@ test('a read-only store open with a read deadline, as compact-store checks a sto
   const linked = `${dir}-link`;
   fs.symlinkSync(dir, linked);
   assert.throws(() => openStore(path.join(linked, 'surface.sqlite'), { readOnly: true,
-    readDeadline: { command: 'compact-store', timeoutMs: CHILD_SELF_EXIT_MS } }), { message: `the store could not be opened: `
-    + `${journal} was left by an interrupted write. Run \`discord-surface status\` on the same store to recover it` });
+    readDeadline: { command: 'compact-store', timeoutMs: CHILD_SELF_EXIT_MS } }), { message: journalLine(journal) });
   assert.deepEqual(contents(dir), before, 'the read-only open changed the store directory');
 });
 
@@ -137,6 +138,23 @@ test('courier-input reports the same journal in its child without changing store
 });
 
 // Each expected line other than the journal line is main's own message for the same case.
+test('with the store file read-only, the line says the repair needs it writable, and status fails as on main',
+  { skip: process.getuid?.() === 0 && 'root can write a read-only file' }, t => {
+    const { dir, db, journal } = interruptedStore(t);
+    fs.chmodSync(db, 0o400);
+    const args = ['peer-result', '--provider', 'codex', '--correlation-id', CORRELATION_ID];
+    const before = contents(dir);
+    assertJournalRefusal(cli(dir, ...args), journal);
+    assert.deepEqual(contents(dir), before, 'peer-result changed the store directory');
+
+    const repair = cli(dir, 'status');
+    assert.equal(repair.status, 1, repair.stderr);
+    assert.equal(repair.stdout, '');
+    assert.equal(repair.stderr, 'discord-surface: state database is not usable: attempt to write a readonly database\n');
+    assert.equal(fs.existsSync(journal), true);
+    assertJournalRefusal(cli(dir, ...args), journal);
+  });
+
 test('while store maintenance runs, each read-only command keeps main\'s order of checks', t => {
   const corrupt = cleanStore(t);
   fs.writeFileSync(corrupt.db, 'x'.repeat(8192));
