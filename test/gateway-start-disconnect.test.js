@@ -329,14 +329,13 @@ test('a reconnect with missing access leaves the binding held and refuses slash 
   assert.deepEqual(f.dispatches, []);
 });
 
-test('a repeated start joins the attempt, and a disconnected Gateway can stop without a ready', timeLimit, async t => {
+test('concurrent starts join, and a disconnected Gateway can stop without a ready', timeLimit, async t => {
   const f = setup(t);
   const login = f.client.login;
   f.client.login = async () => { await login(); drop(f.client); };
   const gateway = f.open();
   await Promise.all([gateway.start(f.secretFile), gateway.start(f.secretFile)]);
   assert.equal(f.state.getBinding(channelId).readiness, READINESS.RECOVERING);
-  await gateway.start(f.secretFile);
   assert.equal(f.logins(), 1);
   assert.equal(gateway.started, true);
   assert.equal(gateway.transportReady, false);
@@ -350,6 +349,52 @@ test('a repeated start joins the attempt, and a disconnected Gateway can stop wi
   assertStopped(gateway, f.client);
   assert.deepEqual(f.passes, []);
 });
+
+for (const close of ['a running reconnectable close', 'a running terminal close', 'a close during final setup']) {
+  test(`explicit start after ${close} matches a repeat on main`, timeLimit, async t => {
+    const f = setup(t);
+    const duringSetup = close === 'a close during final setup';
+    const gateway = f.open();
+    if (duringSetup) {
+      const poll = gateway.schedulePendingHandoffRecoveryPoll.bind(gateway);
+      const inject = t.mock.method(gateway, 'schedulePendingHandoffRecoveryPoll', () => {
+        inject.mock.restore();
+        drop(f.client);
+        return poll();
+      });
+    }
+    await gateway.start(f.secretFile);
+    const firstWatcher = gateway.acknowledgments;
+    t.after(() => firstWatcher.stop());
+    if (!duringSetup) {
+      if (close === 'a running terminal close') refuse(f.client);
+      else drop(f.client);
+    }
+    assert.equal(gateway.started, true);
+    assert.equal(gateway.transportReady, false);
+    assert.equal(f.state.getBinding(channelId).readiness, READINESS.RECOVERING);
+    assert.deepEqual(f.passes, ['startup']);
+
+    await gateway.start(f.secretFile);
+    assert.equal(f.logins(), 2);
+    assert.deepEqual(f.passes, ['startup', 'startup']);
+    const requestSequence = ['login', 'fetch-command', 'create-command', 'thread-scan', 'fetch-channel', 'intake'];
+    assert.deepEqual(f.calls, [...requestSequence, ...requestSequence]);
+    assert.deepEqual(f.writes, [
+      { kind: 'command', payload: 'cs', connected: false },
+      { kind: 'command', payload: 'cs', connected: false }
+    ]);
+    const binding = f.state.getBinding(channelId);
+    assert.deepEqual([binding.active, binding.generation, binding.readiness], [true, 1, READINESS.READY]);
+    const watermark = f.state.getIntakeWatermark(channelId);
+    assert.deepEqual([watermark.state, watermark.recovered_through_id], [READINESS.READY, '100']);
+    assert.equal(f.state.getBindingReadinessReceipt(channelId).detail, 'startup intake recovery in progress');
+    assert.deepEqual(f.state.db.prepare('SELECT * FROM messages').all(), []);
+    assert.equal(gateway.transportReady, true);
+    assert.deepEqual(f.logs, duringSetup ? ['Discord Gateway is up and waiting for the connection to be ready'] : []);
+    if (duringSetup) assert.equal(gateway.acknowledgments, firstWatcher);
+  });
+}
 
 test('no-close startup preserves the main request sequence, store and logs', timeLimit, async t => {
   const f = setup(t);

@@ -542,7 +542,9 @@ binding is recovering gets a private rejection and creates no queued request.
 If Discord reports that it will not reconnect during any startup step, `run` reports the
 close code and reason on stderr and exits nonzero. For example, code `4014` means disallowed
 intents. A login error still reports the reason returned by login.
-A stopped Gateway object refuses a second call to `start()`. Create a fresh object to start again.
+A call to `start()` while startup is pending joins that attempt. Calling `start()` again on a
+running Gateway after a close logs in again and runs startup recovery, including when its first
+start returned while disconnected. A stopped Gateway object refuses to start again.
 
 `status` prints the current state in full: `config`, `gateway`, `readiness`, `bindings` and
 `held`. Message and receipt history is a window, so the output does not grow with the store.

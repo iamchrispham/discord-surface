@@ -84,7 +84,6 @@ function createGatewayLifecycleHandlers({
       throw new Error('A stopped Discord Gateway cannot be started again. Create a new Gateway.');
     }
     if (this.startPromise) return this.startPromise;
-    if (this.started && !this.transportReady) return;
     const epoch = ++this.lifecycleEpoch;
     const close = Promise.withResolvers();
     const startup = { disconnectDetail: null, error: null, reject: close.reject };
@@ -142,7 +141,7 @@ function createGatewayLifecycleHandlers({
       this.resolveInteractionRecovery(this.transportReady);
       this.schedulePendingHandoffRecoveryPoll();
       ensureStarting('setup');
-      this.acknowledgments = watchAcknowledgments({
+      this.acknowledgments ??= watchAcknowledgments({
         state: this.state,
         send: (message, reaction) => this.sendAcknowledgment(message, reaction),
         deliver: this.deliverAcknowledgment,
