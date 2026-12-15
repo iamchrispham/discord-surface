@@ -358,6 +358,9 @@ test('stopped-Gateway recovery drives the real consumer retry once and holds the
   const gates = [];
   const direct = [];
   const courier = [];
+  const observingOriginal = deferred();
+  const retryDispatched = deferred();
+  const siblingDispatched = deferred();
   const consumer = createSurfaceConsumer({
     state: f.state,
     courierRoute: { routeId: f.route.routeId },
@@ -365,15 +368,18 @@ test('stopped-Gateway recovery drives the real consumer retry once and holds the
       codex: {
         async dispatchCourier(envelope) {
           courier.push(envelope.packet.id);
+          if (envelope.packet.id === 'request-2') siblingDispatched.resolve();
           return { status: COURIER_OUTCOMES.SUBMITTED };
         },
         async dispatch(message) {
           direct.push(message.id);
+          retryDispatched.resolve();
           return { status: COURIER_OUTCOMES.SUBMITTED };
         },
         async observe(message, _outcome, options) {
           const gate = deferred();
           gates.push({ id: message.id, signal: options.signal });
+          if (message.id === f.messageId) observingOriginal.resolve();
           if (options.signal.aborted) gate.resolve({ stopped: true });
           else options.signal.addEventListener('abort', () => gate.resolve({ stopped: true }), { once: true });
           return gate.promise;
@@ -386,7 +392,7 @@ test('stopped-Gateway recovery drives the real consumer retry once and holds the
   const started = [];
   try {
     started.push(consumer.processAccepted(f.state.getMessage(f.messageId)));
-    await turns();
+    await Promise.race([observingOriginal.promise, started[0]]);
     const attempt = f.state.getCourierAttempt(f.messageId);
     const sibling = f.state.acceptDiscordMessage({
       id: '9002',
@@ -415,7 +421,7 @@ test('stopped-Gateway recovery drives the real consumer retry once and holds the
       awaitExisting: false,
       continueUntilFinal: false
     }));
-    await turns();
+    await Promise.race([retryDispatched.promise, started[2]]);
     assert.deepEqual(direct, ['9000'], 'retired message retried exactly once');
     assert.equal(gates[0].signal.aborted, true, 'retired observer was not cancelled');
     assert.deepEqual(courier, ['request-1'], 'sibling dispatched before the retried message was acknowledged');
@@ -427,7 +433,7 @@ test('stopped-Gateway recovery drives the real consumer retry once and holds the
       generation: f.binding.generation
     });
     consumer.releaseAcknowledged(f.messageId);
-    await turns();
+    await Promise.race([siblingDispatched.promise, started[1]]);
     assert.deepEqual(courier, ['request-1', 'request-2'], 'sibling was not released by native acknowledgment');
   } finally {
     consumer.abortNativeWork();

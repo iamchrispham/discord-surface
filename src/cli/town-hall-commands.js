@@ -2,13 +2,13 @@
 
 const fs = require('node:fs');
 const { BindingError, StateCorruptError, MESSAGE_STATES, discordNonce } = require('../state');
-const { resolveAgentAddress, resolveDirectBinding } = require('../direct-post');
+const { resolveDirectBinding } = require('../direct-post');
 const { verifyAgentAddress, validAddress } = require('../agent-message');
 const { readSecret } = require('../discord');
 const { caughtError } = require('../discord/recovery-fetch');
 const { openRegularFile } = require('../direct-post-file');
 const { rebuildTownHallPlan } = require('../../dist/peer/town-hall-plan');
-const { deriveTownHallJournalKey } = require('../../dist/state/town-hall-journal/key');
+const { readTownHallSourceInTransaction, TOWN_HALL_SOURCE_ACTION } = require('../../dist/state/town-hall-journal/source-access');
 const { TownHallChildPosts } = require('../../dist/state/town-hall-journal/child-posts');
 const { readTownHallProgress, TOWN_HALL_PROGRESS } = require('../../dist/state/town-hall-journal/progress');
 const { runTownHallSend } = require('../town-hall-send');
@@ -76,7 +76,10 @@ function createTownHallCommands({ required, print, openState, assertOrdinaryPost
     const binding = resolveDirectBinding(state, { provider, channelId, nativeId, generation: Number(generation), ordinary });
     const threadId = args['agent-thread-id'];
     if (!threadId || threadId === binding.channelId) throw new Error('town-hall source must be an enrolled thread of the caller, not its parent channel');
-    return resolveAgentAddress(state, binding, required(args, 'agent-thread-id'));
+    if (required(args, 'agent-thread-id').length > 128) throw new BindingError('agent-thread-id must be a non-empty string');
+    const source = { guildId: binding.guildId, channelId: threadId, provider: binding.provider,
+      nativeId: binding.nativeId, generation: binding.generation };
+    return { source, parentChannelId: binding.channelId };
   }
 
   async function townHallCommand(command, args, dependencies = {}) {
@@ -91,9 +94,10 @@ function createTownHallCommands({ required, print, openState, assertOrdinaryPost
       broadcastId = required(args, 'broadcast-id');
       if (!/^[a-zA-Z0-9_-]{1,128}$/.test(broadcastId)) throw new Error('invalid town-hall broadcast id');
       ({ state } = openState(args));
-      const source = await resolveCaller(state, args, dependencies);
-      const key = deriveTownHallJournalKey(source, broadcastId);
-      broadcast = state.getTownHallBroadcast(key);
+      const { source, parentChannelId } = await resolveCaller(state, args, dependencies);
+      const action = command === 'town-hall-send' ? TOWN_HALL_SOURCE_ACTION.SEND : TOWN_HALL_SOURCE_ACTION.READ;
+      broadcast = state.transaction(() =>
+        readTownHallSourceInTransaction(journalDependencies, state, source, broadcastId, action, parentChannelId));
       if (command === 'town-hall-send') {
         const describesPlan = PLAN_FLAGS.some(flag => Object.hasOwn(args, flag));
         const deadlineAt = (!broadcast || describesPlan) ? deadlineFrom(args, required) : null;
@@ -129,7 +133,7 @@ function createTownHallCommands({ required, print, openState, assertOrdinaryPost
       }
       if (!broadcast) throw new Error('town-hall broadcast not found for this source');
       if (command === 'town-hall-withdraw') {
-        withdrawal = state.withdrawTownHallBroadcast(source, broadcastId);
+        withdrawal = state.withdrawTownHallBroadcast(source, broadcastId, parentChannelId);
         const progress = view();
         const byPacket = new Map(progress.recipients.map(row => [row.packetId, row]));
         const recipients = withdrawal.recipients.map(row => {

@@ -1,10 +1,14 @@
 import { ORDINARY_RECEIPT_KINDS } from '../../ordinary/constants';
 import { ADOPTION_REFUSAL_DETAILS, PERSISTENCE_REFUSAL_DETAILS } from '../../discord/history-access';
 import { DISCOVERED_THREAD_HISTORY_PENDING, THREAD_STATES, THREAD_DEACTIVATION_DETAILS, THREAD_RECEIPT_KINDS } from './contracts';
-import { clearHeldThread, clearHeldThreadsForParent } from './held-messages';
+import { clearHeldThread, clearHeldThreadsForParent, transferHeldThread, type HeldDrop } from './held-messages';
 import { endTownHallHoldsForBinding, endTownHallHoldsForThread, TOWN_HALL_HOLD_END } from '../town-hall-journal/held-children';
 import { currentThreadRefusal, endThreadRefusal, hasStagedRefusedMessages, recoveringThreadRefusal, REFUSAL_MESSAGE_DESTINATION, startRefusalReturn, writeThreadRefusal } from './refusals';
 import type { ThreadState, ThreadBinding, ThreadEnrollment, SqlRow, ThreadEnrollmentState, ThreadEnrollmentDependencies, ThreadEnrollmentHandlers } from './contracts';
+
+const { heldDropLog } = require('../../../src/state/thread-enrollment/held-message-disposition') as {
+  heldDropLog(drop: HeldDrop): string;
+};
 
 function enrollmentBoundaryMatches(existing: ThreadEnrollment | null, expected: ThreadEnrollment | null | undefined): boolean {
   if (expected === undefined) return true;
@@ -122,7 +126,8 @@ export function createThreadEnrollmentHandlers({
         ? adoptionCutoff
         : null;
       if (threadId === parentChannelId) throw new BindingError('thread must differ from its bound parent');
-      return state.transaction(() => {
+      const dropped: HeldDrop[] = [];
+      const enrollment = state.transaction(() => {
         const binding = state.getBinding(parentChannelId);
         if (!binding || !binding.active || binding.guildId !== guildId || !bindingMatchesExpected(binding, expectedBinding)) return null;
         if (state.getBinding(threadId)?.active) throw new BindingError('thread channel is already bound');
@@ -134,7 +139,7 @@ export function createThreadEnrollmentHandlers({
           // An active concurrent winner already committed its own qualified snapshot;
           // preserve it rather than overwriting adoption metadata.
           if (existing.active) {
-            clearHeldThread(state, threadId);
+            transferHeldThread(state, threadId, binding, dropped);
             return existing;
           }
         }
@@ -162,10 +167,12 @@ export function createThreadEnrollmentHandlers({
           threadId, parentChannelId, guildId, state: states.PENDING,
           adoptionCutoff: qualifiedCutoff
         });
-        clearHeldThread(state, threadId);
+        transferHeldThread(state, threadId, binding, dropped);
         endThreadRefusal(state, threadId, REFUSAL_MESSAGE_DESTINATION.RETIRED);
         return handlers.getThreadEnrollment(state, threadId);
       });
+      for (const drop of dropped) console.warn(heldDropLog(drop));
+      return enrollment;
     },
 
     getThreadEnrollment(state, threadId) {

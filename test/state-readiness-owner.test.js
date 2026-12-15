@@ -10,6 +10,7 @@ const READS = [
   'getConfig',
   'listBindings',
   'countMessagesByState',
+  'readMissingTranscripts',
   'listIntakeWatermarks',
   'listThreadEnrollments',
   'readTownHallHolds',
@@ -38,7 +39,10 @@ function makeReceiver({ config = {}, bindings = [], messages = [], watermarks = 
   const mark = name => { order.push(name); };
   return {
     order,
-    db: { prepare() { return { all() { mark('readTownHallHolds'); return []; } }; } },
+    db: { prepare() { return { all(prefix) {
+      mark(prefix === 'missing-transcript:*' ? 'readMissingTranscripts' : 'readTownHallHolds');
+      return [];
+    } }; } },
     getConfig() { mark('getConfig'); return config; },
     listBindings() { mark('listBindings'); return bindings; },
     countMessagesByState() {

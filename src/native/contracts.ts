@@ -5,6 +5,7 @@ import type { WatcherNotice } from '../watcher-notice';
 import type { DecisionResult } from '../state/decision';
 import type { ENVELOPE_TYPE } from '../state/courier-route/constants';
 import type { ReplyContext } from '../reply-context';
+import type { TranscriptBinding, TranscriptSearch } from './transcript-search';
 
 export type NativeStateExports = {
   MESSAGE_STATES: {
@@ -79,6 +80,7 @@ export interface NativeBinding {
 
 export interface CurrentBinding {
   current: boolean;
+  ready?: boolean;
   identity?: boolean;
   binding?: NativeBinding | null;
 }
@@ -110,6 +112,7 @@ export interface NativeState {
   recordNativeReply: (input: NativeReplyInput) => NativeReplyReceipt;
   setObserverCursor: (messageId: string, cursor: PersistedObserverCursor, marker?: string | null) => NativeMessage | null | undefined;
   currentMessageBinding?: (message: NativeMessage) => CurrentBinding | null | undefined;
+  hasCourierForwardClaim?: (messageId: string) => boolean;
 }
 
 export interface NativeReplyReceipt {
@@ -131,6 +134,7 @@ export const CLAUDE_DUPLICATE_SUPPRESSED_HEADER = 'x-discord-surface-duplicate-s
 export const CLAUDE_OFFER_TARGET_HEADER = 'x-discord-surface-offer-target';
 export const CLAUDE_OFFER_ADDRESS_REFUSED_HEADER = 'x-discord-surface-offer-address-refused';
 export const CLAUDE_OFFER_ADDRESS_REFUSED_STATUS = 409;
+export const CLAUDE_EVENT_MAX_LENGTH = 20000;
 
 export interface ClaudeOfferOptions {
   alreadyHandedTo?: string;
@@ -156,11 +160,14 @@ export interface DispatchOutcome {
 }
 
 export interface DispatchOptions {
+  transcriptSearch?: TranscriptSearch;
+  assertCurrent?: () => void;
   // A promise it returns settles once the cursor is stored. The message is not sent before then, nor at all if it rejects.
   onCursor?: (cursor: ObserverCursor) => unknown;
   signal?: AbortSignal;
   // Aborts only when the Gateway stops. A disconnect or a recovery pass ending leaves an app-server attempt to finish.
   stopSignal?: AbortSignal;
+  repeatOffer?: boolean;
 }
 
 export interface CourierDispatchEnvelope {
@@ -218,6 +225,8 @@ export type CodexRunResult =
   | { status: typeof DISPATCH_STATUSES.NOT_SUBMITTED | typeof DISPATCH_STATUSES.UNCERTAIN; error: Error; noAnswer?: boolean; refused?: boolean; stopped?: boolean };
 
 export interface ObserveCodexOptions {
+  transcriptSearch?: TranscriptSearch;
+  binding?: TranscriptBinding;
   marker?: string;
   timeoutMs?: number;
   root?: string;
