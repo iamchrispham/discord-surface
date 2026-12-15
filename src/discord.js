@@ -283,7 +283,7 @@ class DiscordGateway {
     this.state = state;
     this.stateDir = stateDir;
     this.logger = logger;
-    this.connectionReport = createConnectionReport(state.db, runtimeIdentity, logger);
+    this.connectionReport = createConnectionReport(state, runtimeIdentity, logger);
     this.onReady = typeof onReady === 'function' ? onReady : null;
     this.interactionFetch = interactionFetch;
     this.client = client || this.createClient();

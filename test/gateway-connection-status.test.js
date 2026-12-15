@@ -232,6 +232,6 @@ test('CLI Gateway output and process fallbacks use their existing owners', () =>
     .filter(line => /\b(?:gateway|connection|lastConnectionReport):/.test(line) && !line.includes('run({ gateway: getGateway'))
     .map(line => [file, line.trim()]));
   assert.deepEqual(outputs.filter(([file]) => file !== 'src/cli/gateway-process.js'), [
-    ['src/cli.js', 'print({ config, gateway: gatewayStatusWithConnectionReport(state.db, runtime), readiness, bindings, held, heldSessions,']
+    ['src/cli.js', 'print({ config, gateway: state.gatewayStatusWithConnectionReport(runtime), readiness, bindings, held, heldSessions,']
   ]);
 });

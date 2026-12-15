@@ -3,7 +3,8 @@
 const assert = require('node:assert/strict');
 const { DatabaseSync } = require('node:sqlite');
 const test = require('node:test');
-const { createConnectionReport, gatewayStatusWithConnectionReport } = require('../src/discord/connection-report');
+const { createConnectionReport } = require('../src/discord/connection-report');
+const { SurfaceState } = require('../src/state');
 
 const HOUR = 3_600_000;
 const START = Date.parse('2026-12-14T20:00:00Z');
@@ -11,6 +12,14 @@ const KEY = 'gateway.connection-report';
 const WRITER = { pid: 718, startedAt: '2026-12-14T19:00:00.000Z' };
 const RUNTIME = { state: 'running', ...WRITER, connection: 'unverified-live' };
 const SAVE_FAILURE = 'Discord Gateway connection report write failed: database is locked';
+
+function stateWithDatabase(db) {
+  return Object.assign(Object.create(SurfaceState.prototype), { db });
+}
+
+function gatewayStatusWithConnectionReport(db, runtime) {
+  return stateWithDatabase(db).gatewayStatusWithConnectionReport(runtime);
+}
 
 function fixture(t) {
   const db = new DatabaseSync(':memory:');
@@ -29,7 +38,7 @@ function fixture(t) {
     wallTime = wall;
     t.mock.timers.tick(elapsed);
   };
-  const report = createConnectionReport(db, WRITER, line => lines.push(line));
+  const report = createConnectionReport(stateWithDatabase(db), WRITER, line => lines.push(line));
   t.after(() => { if (db.isOpen) db.close(); });
   return { db, report, lines, advance };
 }
@@ -155,7 +164,7 @@ test('a stop removes only the report it last saved, and mismatched identities ar
   report.disconnect();
   saves.setLocked(false);
   const otherWriter = { ...WRITER, startedAt: '2026-12-14T19:20:00.000Z' };
-  const other = createConnectionReport(db, otherWriter, () => {});
+  const other = createConnectionReport(stateWithDatabase(db), otherWriter, () => {});
   other.ready();
   report.clear();
   advance(1_000);
