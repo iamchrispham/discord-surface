@@ -29,11 +29,10 @@ DiscordGateway.prototype.recoverInbound = function (signal, reason, ...args) {
     const { pid } = pathsFor({ 'state-dir': process.argv[4] });
     assert.ok(fs.existsSync(pid), 'run should publish its pid before recovery');
     if (mode === 'reconnectable') client.emit('shardReconnecting', 7);
-    else if (mode === 'reported') {
+    else {
       client.emit('shardDisconnect', {}, 0);
       client.emit('shardReady', 0);
     }
-    else client.emit('shardDisconnect', { code: 4014, reason: '' }, 7);
   }
   return recover.call(this, signal, reason, ...args);
 };

@@ -264,7 +264,6 @@ for (const phase of ['running', 'starting', 'stopping']) {
     }
     await start;
     await stop;
-    if (phase === 'starting') assert.equal(state.getBinding(source.channelId).readiness, READINESS.RECOVERING);
     await gateway.consumer.waitForNativeWork();
     await Promise.all([...gateway.inFlight]);
     const attempts = () => h.noticeRows(state, NOT_SUBMITTED_NOTICE_RECEIPTS.ATTEMPT).length;

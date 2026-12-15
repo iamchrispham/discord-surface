@@ -38,26 +38,27 @@ function run(t, mode) {
   return child;
 }
 
-test('run reports the terminal startup close and exits nonzero', { timeout: 25_000 }, t => {
-  const child = run(t, 'terminal');
-  assert.equal(child.status, 1);
-  assert.equal(child.stdout, '');
-  assert.equal(child.stderr.trim(), 'discord-surface: Discord refused Gateway startup (4014: disallowed intents)');
-});
+function logLines(child) {
+  return child.stderr.trim().split('\n').map(line =>
+    line.replace(/^discord-surface: \d{4}-\S+ /, 'discord-surface: '));
+}
 
 test('run stays up through a reconnectable startup close and recovers on ready', { timeout: 25_000 }, t => {
   const child = run(t, 'reconnectable');
   assert.equal(child.status, 0);
   assert.equal(child.stdout.trim(), 'recovered after disconnected startup');
-  assert.equal(child.stderr.trim(), 'discord-surface: Discord Gateway is up and waiting for the connection to be ready');
+  assert.deepEqual(logLines(child), [
+    'discord-surface: Discord Gateway ready',
+    'discord-surface: Discord Gateway disconnected',
+    'discord-surface: Discord Gateway ready'
+  ]);
 });
 
 test('run reports the startup disconnect once, exits nonzero and releases the bind lock', { timeout: 25_000 }, t => {
-  const child = run(t, 'reported');
+  const child = run(t, 'terminal');
   assert.equal(child.status, 1);
   assert.equal(child.stdout, '');
-  assert.deepEqual(child.stderr.trim().split('\n').map(line =>
-    line.replace(/^discord-surface: \d{4}-\S+ /, 'discord-surface: ')), [
+  assert.deepEqual(logLines(child), [
     'discord-surface: Discord Gateway ready',
     'discord-surface: Discord Gateway disconnected',
     'discord-surface: Discord Gateway ready',

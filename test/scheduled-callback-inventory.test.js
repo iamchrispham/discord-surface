@@ -268,7 +268,6 @@ const GUARDED_SITES = {
   'Discord shard disconnect': 'the reconnect that follows recovers every binding',
   'Discord shard ready': 'the connection report catches its own write and async recovery handles its own errors',
   'Discord shard reconnecting': 'the reconnect that follows recovers every binding',
-  'Discord startup close': 'rejects startup and leaves saved intake for the next start',
   'Discord thread create': 'an unenrolled thread is enrolled again by its next message, whose live path hands off',
   'Discord thread delete': 'an enrollment left active is retired by the next recovery read or reply lookup that finds the thread gone',
   'Discord thread enrollment retry': 'held messages stay in the retry list or Discord history until enrollment succeeds',
