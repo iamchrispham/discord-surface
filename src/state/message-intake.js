@@ -8,7 +8,7 @@ const { serializeReplyContext } = require('../reply-context');
 const { THREAD_STATES, THREAD_INTAKE_REASONS } = require('./thread-enrollment');
 const { intakeCutoffDecision } = require('./intake');
 const { heldMessageRejection, recordIntakeRejection } = require('./intake-rejection');
-const { currentThreadRefusal, isReturningRefusal } = require('../../dist/state/thread-enrollment/refusals');
+const { currentThreadRefusal, isReturningRefusal, recoveringThreadRefusal } = require('../../dist/state/thread-enrollment/refusals');
 const { hasStagedRefusedMessages, stageRefusedMessage } = require('./thread-enrollment/refused-messages');
 const { WATCHER_NOTICE_RECEIPTS, WATCHER_NOTICE_JOURNAL, WATCHER_NOTICE_AUTHORITY, WATCHER_NOTICE_PUBLICATION_SOURCE } = require('./watcher-notice');
 const { TOWN_HALL_CHILD_CONTRACT, decodeTownHallChild, townHallChildAgentRequest } = require('../town-hall-child');
@@ -19,6 +19,12 @@ const { TOWN_HALL_HOLD_END, endTownHallHold, getTownHallHold, getTownHallHoldFor
 // Discord types 0 (default) and 19 (reply). An absent type is a test double, since Discord sets it on every message.
 const ORDINARY_MESSAGE_TYPES = new Set([0, 19]);
 const isOrdinaryMessageType = type => type === undefined || type === null || ORDINARY_MESSAGE_TYPES.has(type);
+
+function ownsPendingRefusedMessages(state, enrollment, binding) {
+  return isReturningRefusal(state, enrollment.threadId) ||
+    hasStagedRefusedMessages(state, enrollment.threadId, binding.generation) ||
+    recoveringThreadRefusal(state, enrollment, binding);
+}
 
 function alreadyAcceptedAgentPacket(state, { id, source, target }, canonicalize = false) {
   return state.db.prepare(`SELECT 1 FROM receipts WHERE kind='agent-message'
@@ -63,7 +69,7 @@ function createMessageIntakeHandlers({
     if (!replayRefused && !townHallReplay && typeof authorityHint === 'string') this.recoverInterruptedOrdinaryHandoffIntake(authorityHint, expectedBinding);
     if (!replayRefused && !townHallReplay && coverageId && routeHint?.enrollment?.state === THREAD_STATES.PENDING) {
       const { binding, enrollment } = routeHint;
-      if (isReturningRefusal(this, enrollment.threadId) || hasStagedRefusedMessages(this, enrollment.threadId, binding.generation)) {
+      if (ownsPendingRefusedMessages(this, enrollment, binding)) {
         return this.transaction(() => {
           const route = this.getMessageRoute(event.channelId);
           if (!route?.enrollment || route.enrollment.state !== THREAD_STATES.PENDING ||
@@ -188,7 +194,7 @@ function createMessageIntakeHandlers({
         reason = enrollment.state === THREAD_STATES.GAP ? THREAD_INTAKE_REASONS.GAP : THREAD_INTAKE_REASONS.UNAVAILABLE;
       }
       if (!reason && coverageId === null && enrollment?.state === THREAD_STATES.PENDING &&
-          (isReturningRefusal(this, enrollment.threadId) || hasStagedRefusedMessages(this, enrollment.threadId, binding.generation))) {
+          ownsPendingRefusedMessages(this, enrollment, binding)) {
         reason = THREAD_INTAKE_REASONS.UNAVAILABLE;
       }
       if (reason === THREAD_INTAKE_REASONS.UNAVAILABLE && !handoffPaused && /^\d+$/.test(event.id) &&
