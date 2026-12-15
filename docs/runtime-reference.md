@@ -1264,10 +1264,24 @@ with one of these values:
 - `not_submitted` returns the message to the queue when evidence confirms it never arrived. The
   Gateway retries it in message ID order, even when a later uncertain message is holding its own
   successors. Messages delivered during a release have already gone ahead of the retry.
-  A received wake starts reconciliation immediately. If the wake is lost, the running Gateway
-  starts the approved resend on its next session check, within 60 seconds when the binding and
-  transport are ready, even when nothing else is queued. If the route is unready, the approval
-  stays queued for a later check or normal recovery. A stopped Gateway checks at startup.
+  A received wake starts reconciliation immediately. If the wake is lost, the acknowledgment
+  watcher finds the approval on its next successful receipt read and schedules a session check,
+  even when no other message is queued. With an idle watcher, a ready session and an available
+  transport, the first dispatch check is due about 1.05 seconds after the file notice
+  (`ACK_WATCH_SETTLE_MS` plus `HANDOFF_INITIAL_DELAY_MS`).
+
+  If the watcher is sending acknowledgments, it finishes that pass before reading again.
+  The next read is due after `ACK_WATCH_SETTLE_MS`, followed by the first session check.
+  After a failed watcher pass, a notice waits out the remaining drain backoff
+  (up to 60 seconds, `ACK_DRAIN_MAX_BACKOFF_MS`). A successful read ends that wait and
+  schedules the first session check. A subsequent failure starts another backoff.
+  Those waits can extend past a minute from approval.
+
+  If the session or transport is unready, the approval stays queued until a later session check
+  or ordinary recovery sees a ready route. The check interval doubles up to 60 seconds
+  (`HANDOFF_MAX_DELAY_MS`). Readiness has no deadline. A stopped Gateway checks at startup.
+  The resend check uses the pending reconciliation pass a received wake also runs.
+  The pass can send ready, authorized saved decisions from other sessions.
   Until dispatch starts, `status --message-id ID` shows `accepted`. When dispatch starts or the
   message leaves the queue, the Gateway stops checking that approval.
 - `hold_released` allows later messages through in order while the original delivery stays uncertain.
@@ -1285,7 +1299,9 @@ described under [A store file that is not a regular file](#a-store-file-that-is-
 The command saves the resolution before requesting a wake. The running Gateway must advertise
 `message-settlement-wake-v1` for the two settlement resolutions or `message-hold-release-wake-v1`
 for a release. `gatewayWake.requested` reports whether it sent the signal. A compatible Gateway
-rechecks waiting messages within 60 seconds or reads the resolution at startup if it was stopped.
+rechecks waiting messages on its session check or reads the resolution at startup if it was stopped.
+The acknowledgment watcher and session checks above determine the wait for an isolated
+`not_submitted` approval.
 An earlier Gateway keeps holding the uncertain message. Upgrade and restart that Gateway for a release
 to take effect. Restart a Gateway without settlement wake support after a `not_submitted` resolution
 to move waiting messages.
