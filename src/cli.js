@@ -401,7 +401,8 @@ function status(args) {
     const { listUnfinishedTownHalls } = require('../dist/state/town-hall-journal/progress');
     const { StateCorruptError, discordNonce } = require('./state');
     const townHallBroadcasts = listUnfinishedTownHalls({ StateCorruptError, BindingError, discordNonce }, state, MESSAGE_STATES, Date.now());
-    print({ config, gateway: gatewayProcessStatus(pathsFor(args)), readiness, bindings, held, heldSessions,
+    const runtime = gatewayProcessStatus(pathsFor(args));
+    print({ config, gateway: state.gatewayStatusWithConnectionReport(runtime), readiness, bindings, held, heldSessions,
       ...(releasedUncertain ? { releasedUncertain } : {}), endedFailureNotices,
       ...(failedDeletedDecisionAnswers ? { failedDeletedDecisionAnswers } : {}), window, messages, receipts, courierDeliveries,
       ...(townHallBroadcasts.length ? { townHallBroadcasts } : {}) });

@@ -25,7 +25,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     agentCredential = () => null, agentAttachmentFetch = globalThis.fetch,
     agentAttachmentTimeoutMs = RECOVERY_LIMITS.timeoutMs, agentBotId = () => null, readyForLiveIntake = null, courierRoute = null,
     onUnrecordedReply = null, onNotSubmitted = null, onUncertain = null, waitingForRefusalRetry = null,
-    onUnsettledHold = null, cancelUnsettledHold = null, onSettledPredecessor = null } = options;
+    onUnsettledHold = null, cancelUnsettledHold = null, onSettledPredecessor = null, canRecoverResends } = options;
   const transcriptSearch = observerOptions.transcriptSearch || new TranscriptSearch({
     onMissing: (key, fact) => writeMissingTranscript(state, key, fact), logger: observerOptions.logger
   });
@@ -33,7 +33,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
   const { issueTransportReceipt, launchTransportReceipt, waitForReceipts } = createTransportReceiptDelivery({
     state, sendTransportReceipt, trackReceipt, stopping: observeOptions.stopping
   });
-  const { abortNativeWork, enqueueOwnerWork, existingNativeWork, hasCurrentNativeAcknowledgment, holdOnReadFailure, refreshCourierCustodyBlock, refreshNativeWorkChannel, recheckOwnerHolds, releaseAcknowledged, releaseHandledWithoutPost, startNativeWork, waitForNativeWork, retryRetiredCourierWork } = createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold, cancelUnsettledHold, onSettledPredecessor, stopping: observeOptions.stopping });
+  const { abortNativeWork, enqueueOwnerWork, existingNativeWork, hasCurrentNativeAcknowledgment, holdOnReadFailure, observeResendApprovals, refreshCourierCustodyBlock, refreshNativeWorkChannel, recheckOwnerHolds, releaseAcknowledged, releaseHandledWithoutPost, startNativeWork, waitForNativeWork, retryRetiredCourierWork } = createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold, cancelUnsettledHold, onSettledPredecessor, canRecoverResends, stopping: observeOptions.stopping });
   const { serializeIntake, releaseIntake } = createIntakeSerialization({ recoveryKind, recoveryError });
   const deliverReply = createReplyDelivery({ state, sendReply, prepareReply, ACK_WAITING, MESSAGE_STATES, classifyReplyError, onUnrecordedReply });
 
@@ -44,6 +44,10 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
 
   function signingTokenFor(input) {
     return needsSigningToken(input) ? agentCredential() : null;
+  }
+
+  function threadParentId(message) {
+    return message.channel?.isThread?.() ? message.channel.parentId : null;
   }
 
   function rejectEnrolledChildBot(message, expectedBinding, ready, coverageId = null) {
@@ -452,6 +456,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
       const result = state.acceptDiscordMessage(input, {
         ready,
         expectedBinding,
+        threadParentId: threadParentId(message),
         agentToken: signingTokenFor(input)
       });
       if (!result.stale) onIntake?.(message, result);
@@ -483,6 +488,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
         ready: effectiveReady,
         coverageId,
         expectedBinding,
+        threadParentId: threadParentId(message),
         agentToken: signingTokenFor(input)
       });
     }, { signal, bypassBarrier });
@@ -557,7 +563,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
   }
 
   return { abortNativeWork, deliverReply, handleMessage, handleStoredMessage, intakeMessage, issueTransportReceipt, processAccepted,
-    refreshNativeWorkChannel, recheckOwnerHolds, releaseAcknowledged, releaseHandledWithoutPost, releaseIntake, resumeSubmitted,
+    observeResendApprovals, refreshNativeWorkChannel, recheckOwnerHolds, releaseAcknowledged, releaseHandledWithoutPost, releaseIntake, resumeSubmitted,
     retryTownHallChild, waitForNativeWork, waitForReceipts,
     clearMissingTranscripts: () => clearMissingTranscripts(state), stopTranscriptSearch: () => transcriptSearch.close() };
 }

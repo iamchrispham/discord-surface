@@ -1,4 +1,5 @@
 import { caughtReader, caughtText, discordRateLimit } from './discord/recovery-fetch';
+import { boundedSingleLineDisplay } from './hidden-characters';
 
 const CALLBACK_TYPE = 4;
 const DEFERRED_UPDATE_MESSAGE_CALLBACK_TYPE = 6;
@@ -9,6 +10,7 @@ const BOOLEAN_OPTION_TYPE = 5;
 const BUTTON_COMPONENT_TYPE = 2;
 const EPHEMERAL_MESSAGE_FLAG = 64;
 const DEFAULT_CALLBACK_TIMEOUT_MS = 2500;
+const TRANSPORT_FAILURE_REASON_LIMIT = 200;
 
 export const INTERACTION_OUTCOMES = Object.freeze({
   SENT: 'sent',
@@ -26,7 +28,7 @@ export function decisionTransportFailure(error: unknown): { outcome: unknown; re
   const limited = discordRateLimit(error, read);
   const reason = typeof status === 'number' && Number.isInteger(status) && status >= 400 && status <= 599
     ? `Discord HTTP ${status}`
-    : limited ? 'Discord rate limited the request' : caughtText(error, read).replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 200);
+    : limited ? 'Discord rate limited the request' : boundedSingleLineDisplay(caughtText(error, read), TRANSPORT_FAILURE_REASON_LIMIT);
   return { outcome: read('outcome') ?? (limited ? INTERACTION_OUTCOMES.RATE_LIMITED : undefined),
     reason: reason || 'Discord request failed without a reason' };
 }

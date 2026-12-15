@@ -108,12 +108,20 @@ function deletedAnswerReceived(threadId) {
   return `Discord thread ${threadId} was deleted. The answer was recorded as received.`;
 }
 
+function deletedDecisionNoticeText(threadId, delivery) {
+  return `Discord thread ${threadId} was deleted. ${delivery.sentence}`;
+}
+
+function deletedDecisionNoticeTexts(threadId) {
+  return Object.values(ANSWER_DELIVERY).map(delivery => deletedDecisionNoticeText(threadId, delivery));
+}
+
 function deletedDecisionStatus(state, message, states) {
   const delivery = deletedDecisionThread(state, message, states);
   if (!delivery) return null;
   const { threadId } = delivery;
-  const { outcome, sentence } = ANSWER_DELIVERY[delivery.outcome];
-  return { threadId, outcome, detail: `Discord thread ${threadId} was deleted. ${sentence}` };
+  const result = ANSWER_DELIVERY[delivery.outcome];
+  return { threadId, outcome: result.outcome, detail: deletedDecisionNoticeText(threadId, result) };
 }
 
 function assertDecisionAnswerRecoverable(state, message, states, BindingError) {
@@ -123,4 +131,4 @@ function assertDecisionAnswerRecoverable(state, message, states, BindingError) {
 
 module.exports = { HAND_OFF, LATE_DECISION_ACCEPT, retiredAnswerHandOff, deletedDecisionThread, parentForDeletedDecision,
   deletedEvidenceTarget, recordLateHandOff, recordLateDecisionAccept, deletedAnswerReceived, deletedDecisionStatus,
-  assertDecisionAnswerRecoverable, hasDispatchUncertainty };
+  assertDecisionAnswerRecoverable, hasDispatchUncertainty, deletedDecisionNoticeTexts };

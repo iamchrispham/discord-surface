@@ -51,3 +51,16 @@ test('run stays up through a reconnectable startup close and recovers on ready',
   assert.equal(child.stdout.trim(), 'recovered after disconnected startup');
   assert.equal(child.stderr.trim(), 'discord-surface: Discord Gateway is up and waiting for the connection to be ready');
 });
+
+test('run reports the startup disconnect once, exits nonzero and releases the bind lock', { timeout: 25_000 }, t => {
+  const child = run(t, 'reported');
+  assert.equal(child.status, 1);
+  assert.equal(child.stdout, '');
+  assert.deepEqual(child.stderr.trim().split('\n').map(line =>
+    line.replace(/^discord-surface: \d{4}-\S+ /, 'discord-surface: ')), [
+    'discord-surface: Discord Gateway ready',
+    'discord-surface: Discord Gateway disconnected',
+    'discord-surface: Discord Gateway ready',
+    'discord-surface: Discord disconnected during startup intake recovery'
+  ]);
+});

@@ -102,10 +102,11 @@ getWatcherNotice(messageId) {
     };
   },
 
-getMessage(messageId) {
+getMessage(messageId, selectRow) {
     let message;
     try {
-      message = rowMessage(this.db.prepare('SELECT * FROM messages WHERE discord_id=?').get(messageId));
+      const row = selectRow ? selectRow(this.db, messageId) : this.db.prepare('SELECT * FROM messages WHERE discord_id=?').get(messageId);
+      message = rowMessage(row);
       if (message) {
         message.replyParts = this.listReplyParts(messageId);
         const agentShaped = message.content.startsWith(AGENT_PREFIX) || message.content.startsWith(TOWN_HALL_CHILD_CONTRACT.PREFIX);

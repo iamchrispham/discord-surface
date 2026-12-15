@@ -257,14 +257,16 @@ const HANDOFF = 'hands stranded work to src/discord/recovery-handoff.js';
 // Each guarded callback, by label, either hands the durable work it can strand to the recovery hand-off or says why it strands none.
 const GUARDED_SITES = {
   'Claude startup recheck': 'only resolves the startup wait, and the start that awaits it reports its own errors',
+  'Discord Gateway disconnected report': 'records observation only and catches its own database write',
+  'Discord Gateway connection report retry': 'retries saving the in-memory observation without changing transport state',
   'Discord fence rate limit abort': 'cancels the owned wait and rejects the command request',
   'Discord fence rate limit wait': 'only resolves the wait for a confirmed Discord refusal',
   'Discord interaction': 'reads no database before its async work, which catches its own errors',
   'Discord message': `${HANDOFF}: the channel is caught up from history`,
   'Discord recovery deadline': 'only the deadline callback can throw, and the reply settle it calls hands off',
-  'Discord resume': 'reads no database before its async recovery, which catches its own errors',
+  'Discord resume': 'the connection report catches its own write and async recovery handles its own errors',
   'Discord shard disconnect': 'the reconnect that follows recovers every binding',
-  'Discord shard ready': 'reads no database before its async recovery, which catches its own errors',
+  'Discord shard ready': 'the connection report catches its own write and async recovery handles its own errors',
   'Discord shard reconnecting': 'the reconnect that follows recovers every binding',
   'Discord startup close': 'rejects startup and leaves saved intake for the next start',
   'Discord thread create': 'an unenrolled thread is enrolled again by its next message, whose live path hands off',
@@ -334,6 +336,9 @@ const HANDS_OFF = 'hands off';
 // around the callback does not see what such a catch swallows, so each one hands the work it ends to the recovery
 // hand-off or says why that work is not stranded.
 const LOGGED_CATCHES = {
+  'src/discord/connection-report.js': {
+    'Discord Gateway connection report write failed': 'failed saves retry the current observation and failed deletes leave a stale report'
+  },
   'src/discord/decision.ts': {
     'Decision click': 'the failed diagnostic write leaves the click on its own retry schedule',
     'Could not clear retired decision answer failures': 'the next recovery retries cleanup and status omits obsolete records'
@@ -347,13 +352,13 @@ const LOGGED_CATCHES = {
     'Could not read pending decision notices for deleted thread': 'the deletion is recorded and the notice scheduler retries the read',
     'Deferred ordinary handoff recovery failed': 'the pending handoff poll requeues its channels from the database',
     'Claude endpoint recovery failed': HANDS_OFF,
-    'thread enrollment for': 'no enrollment was written, and a later attempt can recover from the durable record or the in-memory hold'
+    'thread enrollment for': 'a later attempt can recover from the saved hold or eligible Discord history',
+    'thread enrollment for #2': 'a failed stop-time rejection leaves the saved hold for startup to decide again'
   },
   'src/discord/held-thread-enrollment.js': {
     'thread enrollment for': 'a failed discard leaves the record for a subsequent scan or live event to revalidate',
     'held thread cleanup for': 'a failed cleanup leaves that record for the next scan and continues checking the other threads',
-    'thread enrollment for #2': 'the read falls back to the live candidate or waiting list, and a subsequent scan can read the record again',
-    'thread enrollment for #3': 'the current attempt can keep the live message in memory and recover from Discord history'
+    'thread enrollment for #2': 'a failed save leaves the message for eligible Discord history'
   },
   'src/discord/lifecycle.js': {
     'Discord application command registration failed': 'registers the slash command and holds no custody'

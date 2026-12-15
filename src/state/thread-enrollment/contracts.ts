@@ -41,6 +41,7 @@ export const THREAD_RECEIPT_KINDS = Object.freeze({
   CHECKPOINT: 'thread-checkpoint',
   RECONCILED: 'thread-reconcile-requested',
   DELETED_OUTCOME: 'thread-deleted-outcome',
+  HELD_DROP: 'thread-held-drop',
   AUTO_ENROLLMENT_MARKER: 'thread-auto-enrollment-marker'
 } as const);
 

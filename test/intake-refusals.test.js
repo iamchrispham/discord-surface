@@ -8,7 +8,7 @@ const { FINAL_INTAKE_REFUSAL_REASONS } = require('../src/state/intake');
 const { THREAD_INTAKE_REASONS } = require('../src/state/thread-enrollment');
 const { TOWN_HALL_CHILD_INTAKE_REASON } = require('../src/state/town-hall-journal');
 const { WATCHER_NOTICE_RECEIPTS } = require('../src/state/watcher-notice');
-const { openStore } = require('./helpers/town-hall-receiving');
+const { GUILD, openStore } = require('./helpers/town-hall-receiving');
 
 const openReasons = [
   'handoff-intake-paused',
@@ -23,6 +23,52 @@ const openReasons = [
   'watcher-notice-duplicate',
   'agent-child-route-required'
 ];
+
+test('ordinary intake refusals keep their receipt format', t => {
+  const { state, dir } = openStore(t, 'ordinary-refusals');
+  state.bind({
+    channelId: '1000', guildId: GUILD, provider: 'codex',
+    nativeId: '9caa5d21-2169-429d-918b-5f08651b5dbd', workspace: dir
+  }, { intakeCutoff: '2010' });
+  const binding = state.getBinding('1000');
+  state.enrollThread({ parentChannelId: '1000', threadId: '2000', guildId: GUILD, adoptionCutoff: '2010' }, binding);
+  assert.equal(state.setThreadBaseline('2000', '2010', binding).active, true);
+  const previousReceipt = state.db.prepare('SELECT COALESCE(MAX(id), 0) AS id FROM receipts').get().id;
+  const cases = [
+    { id: '2301', authorId: 'bot', isBot: true },
+    { id: '2302', authorId: 'other' },
+    { id: '2303', content: '' },
+    { id: '2009' }
+  ];
+  for (const channelId of ['1000', '2000']) {
+    for (const fields of cases) {
+      const result = state.acceptDiscordMessage({
+        guildId: GUILD, channelId, authorId: '900', content: 'ordinary message', isBot: false, ...fields
+      });
+      assert.equal(result.accepted, false);
+    }
+  }
+
+  const receipts = state.db.prepare('SELECT * FROM receipts WHERE id > ? ORDER BY id').all(previousReceipt)
+    .map(row => {
+      assert.ok(Number.isInteger(row.id));
+      assert.ok(Number.isFinite(Date.parse(row.created_at)));
+      return { ...row, id: '<id>', created_at: '<timestamp>', detail: JSON.parse(row.detail) };
+    });
+  const expectedDetails = [
+    { discordId: '2301', channelId: '1000', reason: 'bot-source', ready: true },
+    { discordId: '2302', channelId: '1000', reason: 'unauthorized-sender', ready: true },
+    { discordId: '2303', channelId: '1000', reason: 'invalid-event', ready: true },
+    { discordId: '2009', channelId: '1000', reason: 'before-intake-cutoff', ready: true },
+    { discordId: '2301', channelId: '1000', deliveryChannelId: '2000', reason: 'bot-source', ready: true },
+    { discordId: '2302', channelId: '1000', deliveryChannelId: '2000', reason: 'unauthorized-sender', ready: true },
+    { discordId: '2303', channelId: '1000', deliveryChannelId: '2000', reason: 'invalid-event', ready: true },
+    { discordId: '2009', channelId: '1000', deliveryChannelId: '2000', reason: 'before-intake-cutoff', ready: true }
+  ];
+  assert.deepEqual(receipts, expectedDetails.map(detail => ({
+    id: '<id>', discord_id: null, kind: 'intake-rejected', detail, created_at: '<timestamp>'
+  })));
+});
 
 test('only settled refusal receipts count as intake evidence', t => {
   const { state } = openStore(t, 'intake-refusals');
