@@ -277,6 +277,7 @@ const GUARDED_SITES = {
   'deferred handoff recovery': 'reads no database before its caught async work, and the pending handoff poll requeues',
   'deleted decision answer recovery': 'rearms the unanswered clicks after a failed pass or leaves them for startup on stop',
   'delivery notice retry': 'rearms after a failed read and keeps notice debt in the store',
+  'answer notice retry': 'arms a fallback before resuming a due notice and keeps it if the resume fails',
   'intake boundary retry': `${HANDOFF}: the retry is scheduled again`,
   'legacy parent reconciliation': `${HANDOFF}: the queued channels stay queued until the read succeeds`,
   'live attachment gap recovery': `${HANDOFF}: the gap recovery runs again`,
@@ -352,8 +353,8 @@ const LOGGED_CATCHES = {
     'Could not clear retired decision answer failures': 'the next recovery retries cleanup and status omits obsolete records'
   },
   'src/discord/unrecorded-answer-notice.js': {
-    'Decision click': 'a reservation failure leaves the answer retry scheduled',
-    'Decision click #2': 'a failed settlement leaves its reservation in place to prevent a duplicate'
+    'Decision click': 'failed scans, claims and settlements keep their own retry, and a failed final read refunds the claim before retrying',
+    'Decision click #2': 'the sender handles both send outcomes and store failures before detaching'
   },
   'src/discord.js': {
     'message handling failed': HANDS_OFF,

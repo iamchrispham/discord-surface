@@ -860,7 +860,7 @@ class DiscordGateway {
       this.notSubmittedFollowUp.schedule.arm(Date.now());
       this.reconnectThreadDiscovery.wake();
     } else {
-      this.notSubmittedFollowUp.schedule.clear();
+      this.notSubmittedFollowUp.schedule.clear({ keepAnswers: !this.stopping });
       if (this.stopping) clearAnswerNoticeWaits(this);
     }
     if (!this.canSendDeliveryNotice()) {

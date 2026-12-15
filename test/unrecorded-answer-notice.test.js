@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
+const { DatabaseSync } = require('node:sqlite');
 const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
@@ -414,6 +415,358 @@ for (const kind of ['first', 'ending']) {
       await Promise.all([...gateway.inFlight]);
     }
     assert.deepEqual(events.posts.map(post => post.content), kind === 'first' ? [endingText('5551')] : []);
+  });
+}
+
+const RETRY_GAP = 60_000;
+const outcomeError = (status, info = {}) => Object.assign(new Error(`fixture HTTP ${status}`), { status, ...info });
+
+async function drainNotice(gateway) {
+  await Promise.all([...gateway.inFlight]);
+}
+
+const noticeExitCases = [
+  ['posted', async ({ gateway, send }) => {
+    send();
+    await drainNotice(gateway);
+    return { before: [0], terminal: 'posted', tries: 1 };
+  }],
+  ['unknown response', async ({ events, gateway, send }) => {
+    events.send = async () => ({});
+    send();
+    await drainNotice(gateway);
+    return { before: [0], terminal: 'unknown', tries: 1 };
+  }],
+  ['unknown POST error', async ({ events, gateway, send }) => {
+    events.send = async () => { throw new Error('fixture connection reset'); };
+    send();
+    await drainNotice(gateway);
+    return { before: [0], terminal: 'unknown', tries: 1 };
+  }],
+  ['definite POST refusal', async ({ events, gateway, send }) => {
+    events.send = async () => { throw outcomeError(403); };
+    send();
+    await drainNotice(gateway);
+    events.send = null;
+    return { before: [0], tries: 2 };
+  }],
+  ['fifth definite refusal', async ({ t, events, gateway, send, snapshot }) => {
+    events.send = async () => { throw outcomeError(403); };
+    send();
+    await drainNotice(gateway);
+    await advance(t, gateway, RETRY_GAP, RETRY_GAP, RETRY_GAP, RETRY_GAP);
+    assert.equal(snapshot()?.state, 'exhausted');
+    events.send = null;
+    return { before: [0, 60_000, 120_000, 180_000, 240_000], terminal: 'exhausted', tries: 5 };
+  }],
+  ...[false, true].flatMap(global => [
+    [`existing ${global ? 'global' : 'destination'} wait`, async ({ state, gateway, send, snapshot }) => {
+      extendNoticeWait(state, 'channel', START + 1000, START, global);
+      send();
+      await drainNotice(gateway);
+      assert.equal(snapshot()?.tries ?? 0, 0);
+      return { before: [], gap: 1000, tries: 1 };
+    }],
+    [`${global ? 'global' : 'destination'} limit from the POST`, async ({ state, events, gateway, send }) => {
+      events.send = async () => { throw outcomeError(429, { retry_after: 1, global }); };
+      send();
+      await drainNotice(gateway);
+      events.send = null;
+      assert.equal(noticeWait(state, global ? 'other' : 'channel'), START + 1000);
+      return { before: [0], gap: 1000, tries: 2 };
+    }]
+  ]),
+  ['shared wait appears just before the POST', async ({ state, parent, events, gateway, send }) => {
+    events.fetch = async () => {
+      extendNoticeWait(state, 'channel', START + 1000, START, true);
+      return parent;
+    };
+    send();
+    await drainNotice(gateway);
+    events.fetch = null;
+    return { before: [], gap: 1000, tries: 1 };
+  }],
+  ['lookup rejection', async ({ events, gateway, send }) => {
+    events.fetch = async () => { throw outcomeError(404); };
+    send();
+    await drainNotice(gateway);
+    events.fetch = null;
+    return { before: [], tries: 2 };
+  }],
+  ['parent cannot receive a notice', async ({ parent, events, gateway, send }) => {
+    events.fetch = async () => ({ ...parent, id: 'wrong-parent' });
+    send();
+    await drainNotice(gateway);
+    events.fetch = null;
+    return { before: [], tries: 2 };
+  }],
+  ['lookup deadline and abort drain', async ({ t, events, gateway, send }) => {
+    const entered = Promise.withResolvers();
+    const stopped = Promise.withResolvers();
+    events.fetch = (_, { signal }) => {
+      entered.resolve();
+      signal.addEventListener('abort', () => stopped.reject(signal.reason), { once: true });
+      return stopped.promise;
+    };
+    send();
+    await entered.promise;
+    await advance(t, gateway, gateway.recoveryTimeoutMs);
+    events.fetch = null;
+    return { before: [], tries: 2 };
+  }],
+  ['dispatch wait rejection before the POST', async ({ gateway, send }) => {
+    let calls = 0;
+    send((operation, ...args) => ++calls === 2
+      ? Promise.reject(new Error('fixture send dispatch failed'))
+      : waitForRecoveryOperation(operation, ...args));
+    await drainNotice(gateway);
+    return { before: [], tries: 2 };
+  }],
+  ['dispatch wait rejection after the POST starts', async ({ events, gateway, send }) => {
+    const entered = Promise.withResolvers();
+    const response = Promise.withResolvers();
+    events.send = () => { entered.resolve(); return response.promise; };
+    let calls = 0;
+    send((operation, ...args) => {
+      if (++calls === 1) return waitForRecoveryOperation(operation, ...args);
+      const posting = operation();
+      return entered.promise.then(() => {
+        response.resolve({ id: 'late' });
+        void posting;
+        throw new Error('fixture wait ended after dispatch');
+      });
+    });
+    await drainNotice(gateway);
+    return { before: [0], terminal: 'unknown', tries: 1 };
+  }],
+  ['locked store at entry', async ({ f, state, events, gateway, send }) => {
+    state.db.exec('PRAGMA journal_mode=PERSIST; PRAGMA busy_timeout=0');
+    const locker = new DatabaseSync(f.dbPath);
+    try {
+      locker.exec('BEGIN EXCLUSIVE');
+      send();
+      await drainNotice(gateway);
+    } finally {
+      if (locker.isTransaction) locker.exec('ROLLBACK');
+      locker.close();
+    }
+    assert.ok(events.logs.some(line => line.includes('database is locked')));
+    return { before: [], tries: 1 };
+  }],
+  ['locked final authorization', async ({ f, state, events, gateway, send }) => {
+    state.db.exec('PRAGMA journal_mode=PERSIST; PRAGMA busy_timeout=0');
+    const locker = new DatabaseSync(f.dbPath);
+    let calls = 0;
+    try {
+      send((operation, ...args) => waitForRecoveryOperation(async () => {
+        if (++calls !== 2) return operation();
+        locker.exec('BEGIN EXCLUSIVE');
+        try { return await operation(); } finally { locker.exec('ROLLBACK'); }
+      }, ...args));
+      await drainNotice(gateway);
+    } finally {
+      locker.close();
+    }
+    assert.ok(events.logs.some(line => line.includes('database is locked')));
+    return { before: [], tries: 1 };
+  }],
+  ['locked settlement of a confirmed POST', async ({ f, state, events, gateway, send, snapshot }) => {
+    state.db.exec('PRAGMA journal_mode=PERSIST; PRAGMA busy_timeout=0');
+    const locker = new DatabaseSync(f.dbPath);
+    events.send = () => { locker.exec('BEGIN EXCLUSIVE'); return { id: 'notice' }; };
+    try {
+      send();
+      await drainNotice(gateway);
+    } finally {
+      if (locker.isTransaction) locker.exec('ROLLBACK');
+      locker.close();
+    }
+    assert.ok(events.logs.some(line => line.includes('database is locked')));
+    assert.notEqual(snapshot()?.state, 'posted');
+    return { before: [0], terminal: 'posted', tries: 1 };
+  }],
+  ['locked settlement of a definite refusal', async ({ f, state, events, gateway, send }) => {
+    state.db.exec('PRAGMA journal_mode=PERSIST; PRAGMA busy_timeout=0');
+    const locker = new DatabaseSync(f.dbPath);
+    events.send = () => { locker.exec('BEGIN EXCLUSIVE'); throw outcomeError(403); };
+    try {
+      send();
+      await drainNotice(gateway);
+    } finally {
+      if (locker.isTransaction) locker.exec('ROLLBACK');
+      locker.close();
+    }
+    assert.ok(events.logs.some(line => line.includes('database is locked')));
+    events.send = null;
+    return { before: [0], tries: 2 };
+  }],
+  ['shared rate-limit write fails', async ({ state, events, gateway, send, snapshot }) => {
+    state.db.exec(`CREATE TEMP TRIGGER refuse_notice_wait BEFORE INSERT ON meta
+      WHEN NEW.key GLOB 'delivery-notice-rate-limit:*' BEGIN SELECT RAISE(ABORT, 'fixture wait refusal'); END;`);
+    events.send = async () => { throw outcomeError(429, { retry_after: 1, global: true }); };
+    send();
+    await drainNotice(gateway);
+    assert.ok(events.logs.some(line => line.includes('fixture wait refusal')));
+    assert.ok(['reserved', 'unknown'].includes(snapshot()?.state));
+    state.db.exec('DROP TRIGGER refuse_notice_wait');
+    events.send = null;
+    return { before: [0], gap: 1000, tries: 2 };
+  }],
+  ['Gateway cannot send at entry', async ({ gateway, send }) => {
+    gateway.setTransportReady(false);
+    send();
+    gateway.transportReady = true;
+    return { before: [], tries: 1 };
+  }],
+  ['Gateway cannot send at the due wake', async ({ t, state, gateway, send }) => {
+    extendNoticeWait(state, 'channel', START + 1000, START, false);
+    send();
+    gateway.setTransportReady(false);
+    await advance(t, gateway, 1000);
+    gateway.transportReady = true;
+    return { before: [], tries: 1 };
+  }],
+  ['connection changes during lookup', async ({ parent, events, gateway, send }) => {
+    events.fetch = async () => { gateway.connectionEpoch++; return parent; };
+    send();
+    await drainNotice(gateway);
+    events.fetch = null;
+    return { before: [], tries: 1 };
+  }],
+  ['recovery aborts before the POST', async ({ parent, events, gateway, send }) => {
+    const controller = new AbortController();
+    events.fetch = async () => { controller.abort(); return parent; };
+    send(waitForRecoveryOperation, controller.signal);
+    await drainNotice(gateway);
+    events.fetch = null;
+    return { before: [], tries: 1 };
+  }],
+  ['Gateway stops with a notice owed', async ({ state, gateway, send }) => {
+    extendNoticeWait(state, 'channel', START + 1000, START, false);
+    send();
+    await gateway.stop();
+    return { before: [], restart: true, tries: 1 };
+  }],
+  ['late global limit', async ({ t, state, events, gateway, send }) => {
+    const entered = Promise.withResolvers();
+    const response = Promise.withResolvers();
+    gateway.client.rest = {};
+    gateway.discordToken = 'fixture-token';
+    t.mock.method(globalThis, 'fetch', async (_url, request) => {
+      assert.equal(request.method, 'POST');
+      events.posts.push({ time: Date.now() - START, ...JSON.parse(request.body) });
+      if (events.posts.length > 1) return { ok: true, json: async () => ({ id: 'notice' }) };
+      entered.resolve();
+      return response.promise;
+    });
+    send();
+    await entered.promise;
+    t.mock.method(gateway, 'recoverTransport', async () => {
+      if (state.getBinding('channel')?.active) state.setBindingReadiness('channel', 'ready');
+      gateway.ready = true;
+      return { ready: true, state: 'ready' };
+    });
+    gateway.pauseConnection('test disconnect');
+    await gateway.onTransportReconnect('test reconnect');
+    t.mock.timers.tick(0);
+    await flush();
+    response.resolve({ ok: false, status: 429, json: async () => ({ retry_after: 1, global: true }) });
+    await Promise.all([...gateway.inFlight]);
+    assert.equal(noticeWait(state, 'different-channel'), START + 1000);
+    return { before: [0], gap: 1000, tries: 2 };
+  }],
+  ['locked store at the due wake', async ({ t, f, state, events, gateway, send }) => {
+    state.db.exec('PRAGMA journal_mode=PERSIST; PRAGMA busy_timeout=0');
+    extendNoticeWait(state, 'channel', START + 1000, START, false);
+    send();
+    const locker = new DatabaseSync(f.dbPath);
+    try {
+      locker.exec('BEGIN EXCLUSIVE');
+      await advance(t, gateway, 1000);
+    } finally {
+      if (locker.isTransaction) locker.exec('ROLLBACK');
+      locker.close();
+    }
+    assert.ok(events.logs.some(line => line.includes('database is locked')));
+    return { before: [], tries: 1 };
+  }]
+];
+
+for (const kind of ['first', 'ending']) {
+  for (const [exit, exercise] of noticeExitCases) {
+    test(`${kind} notice retry after ${exit}`, async t => {
+      const f = setup(t);
+      const { state } = f;
+      const { events, parent, start, boot } = simulation(t, f);
+      const answer = admit(f);
+      attemptAtMinute(f, answer);
+      if (kind === 'ending') state.unbind('channel');
+      const gateway = start();
+      const send = (wait = waitForRecoveryOperation, signal) => kind === 'first'
+        ? startUnrecordedAnswerNotice(gateway, answer.click, Date.now(), signal, wait)
+        : flushEndedAnswerNotices(gateway, wait, { signal });
+      const snapshot = () => kind === 'first' ? JSON.parse(noticeRow(state)?.value ?? 'null') : {
+        state: endedStatus(state)?.noticeStatus, tries: endedStatus(state)?.noticeTries
+      };
+      const { before, gap = RETRY_GAP, tries, terminal, restart } = await exercise({ t, f, state, parent, events, gateway, send, snapshot });
+      const expectedAt = Date.now() - START + gap;
+      await advance(t, gateway, gap - 1);
+      assert.deepEqual(events.posts.map(post => post.time), before);
+      await advance(t, gateway, 1);
+      await advance(t, gateway, 0);
+      if (restart) {
+        assert.deepEqual(events.posts.map(post => post.time), before);
+        assert.equal(snapshot()?.tries ?? 0, 0);
+        const restarted = await boot();
+        await pass(restarted);
+      }
+      assert.deepEqual(events.posts.map(post => post.time), terminal ? before : [...before, expectedAt]);
+      if (!terminal) assert.equal(events.posts.at(-1).content, kind === 'first' ? noticeText('5551') : endingText('5551'));
+      assert.equal(snapshot()?.state, terminal ?? 'posted');
+      assert.equal(snapshot()?.tries, tries);
+    });
+  }
+}
+
+for (const wait of ['none', 'destination', 'global']) {
+  test(`the shared timer keeps delivery at its original times with ${wait} wait`, async t => {
+    const f = setup(t);
+    const { state } = f;
+    const { start } = simulation(t, f);
+    const gateway = start();
+    const deliveryId = '733000002';
+    assert.equal(state.acceptDiscordMessage({ id: deliveryId, channelId: 'channel', guildId: 'guild',
+      authorId: 'operator', isBot: false, content: 'fixture delivery' }).accepted, true);
+    assert.equal(state.claimDispatch(deliveryId).claimed, true);
+    state.markDispatchFailed(deliveryId, new Error('fixture dispatch failure'));
+    const answer = admit(f);
+    attemptAtMinute(f, answer);
+    gateway.client.rest = {};
+    gateway.discordToken = 'fixture-token';
+    const delivery = [];
+    const notices = [];
+    t.mock.method(globalThis, 'fetch', async (_url, request) => {
+      if (request.method === 'GET') return { ok: true, json: async () => [] };
+      assert.equal(request.method, 'POST');
+      const { content } = JSON.parse(request.body);
+      if (content === noticeText('5551')) notices.push(Date.now() - START);
+      else {
+        delivery.push(Date.now() - START);
+        if (delivery.length === 1) return { ok: false, status: 500 };
+      }
+      return { ok: true, json: async () => ({ id: 'notice' }) };
+    });
+    const offset = wait === 'none' ? 0 : 1000;
+    if (offset) extendNoticeWait(state, 'channel', START + offset, START, wait === 'global');
+    gateway.notSubmittedFollowUp.schedule.arm(START);
+    startUnrecordedAnswerNotice(gateway, answer.click, START, undefined, waitForRecoveryOperation);
+    await advance(t, gateway, 0);
+    if (offset) await advance(t, gateway, offset);
+    await advance(t, gateway, 59_999);
+    assert.deepEqual(delivery, [offset]);
+    await advance(t, gateway, 1);
+    assert.deepEqual(delivery, [offset, offset + 60_000]);
+    assert.deepEqual(notices, [offset]);
   });
 }
 

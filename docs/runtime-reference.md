@@ -2010,11 +2010,15 @@ The `unbind` command can record and print the ending itself. The Gateway posts t
 the original parent channel at its next recovery pass, start or reconnect.
 
 The notice explains why the answer was dropped, even if the Gateway already posted a notice
-that it was still trying. The Gateway checks that recovery is still open immediately before
-sending the first notice. Failed ending notices get up to five tries, with one log line if
-all tries fail. If the Gateway exits during the parent lookup, the notice stays owed and the
-next start can try it again. An uncertain send ends the retries. Both notices retry when a
-shared destination or global rate-limit wait expires. Waiting uses no try.
+that it was still trying. Immediately before either notice posts, one database transaction
+checks the notice claim, the click's binding and whether the answer has been recorded.
+A confirmed or uncertain send ends the retries. A definite failure gets another try until it
+spends all five. A destination or global rate limit sets the next time even if its response
+arrives after a reconnect. Waiting for a limit or for the Gateway to be ready uses no try.
+A failed store read keeps a timed retry. If saving the result fails, the Gateway retries the
+save before it can try another post. The existing delivery notice timer handles those retries.
+Stopping the Gateway clears its timers. The next start revisits notices that are still owed.
+An exit during the ending notice's parent lookup leaves it owed.
 
 When recovery records the answer and removes the failure row, the log gives the duration and
 failure count. If removal fails, the answer stays recorded and both status commands omit the
