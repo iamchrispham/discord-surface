@@ -8,6 +8,13 @@ import { ENVELOPE_TYPE, PROMPT_PREFIX } from '../state/courier-route/constants';
 import type { CourierDispatchEnvelope, NativeMessage } from '../native';
 import { normalizeReplyContext } from '../reply-context';
 import { courierProgramInstructions } from './courier-program';
+import { offerAgeLine } from './offer-age';
+import { CLAUDE_EVENT_MAX_LENGTH } from './contracts';
+
+interface OfferContext {
+  repeatOffer?: boolean;
+  now?: () => number;
+}
 
 export function agentCompletionCommand(
   message: Pick<NativeMessage, 'id' | 'provider' | 'nativeId' | 'generation'>,
@@ -194,7 +201,8 @@ function noPostCompletionInstruction(
 export function codexPrompt(
   message: NativeMessage,
   acknowledgment: readonly string[] | null = null,
-  completion: readonly string[] | null | undefined = null
+  completion: readonly string[] | null | undefined = null,
+  { repeatOffer, now, maxLength = Infinity }: OfferContext & { maxLength?: number } = {}
 ): string {
   const marker = `[[discord-surface:${message.id}]]`;
   const isDecision = Boolean(message.decisionResult);
@@ -236,14 +244,20 @@ export function codexPrompt(
   if (acknowledgment) prompt.splice(prompt.indexOf(handlingInstruction), 0, `At pickup, acknowledge this exact message once with exact argv: ${JSON.stringify(acknowledgment)}. ACK means received, not completed. Then handle the request.`);
   const attachments = attachmentPrompt(message);
   if (attachments) prompt.push('', attachments);
+  const offerAge = offerAgeLine(message.id, repeatOffer, now);
+  if (offerAge && prompt.join('\n').length + 1 + offerAge.length <= maxLength) prompt.splice(2, 0, offerAge);
   return prompt.join('\n');
 }
 
-export function claudeEvent(message: NativeMessage, completion: readonly string[] | null | undefined = null): {
+export function claudeEvent(
+  message: NativeMessage, completion: readonly string[] | null | undefined = null,
+  { repeatOffer, now }: OfferContext = {}
+): {
   nativeId: string;
   messageId: string;
   generation: number;
   content: string;
+  offerAge?: string;
   attachments?: readonly Attachment[] | null;
   completion?: readonly string[];
   watcherNotice?: Pick<WatcherNotice, 'id' | 'armKey' | 'triggerKey' | 'source' | 'target'>;
@@ -290,6 +304,7 @@ export function claudeEvent(message: NativeMessage, completion: readonly string[
     messageId: string;
     generation: number;
     content: string;
+    offerAge?: string;
     attachments?: readonly Attachment[] | null;
     completion?: readonly string[];
     watcherNotice?: Pick<WatcherNotice, 'id' | 'armKey' | 'triggerKey' | 'source' | 'target'>;
@@ -304,6 +319,12 @@ export function claudeEvent(message: NativeMessage, completion: readonly string[
   if (message.watcherNotice) {
     const { id, armKey, triggerKey, source, target } = message.watcherNotice;
     event.watcherNotice = { id, armKey, triggerKey, source, target };
+  }
+  const offerAge = offerAgeLine(message.id, repeatOffer, now);
+  if (offerAge) {
+    content.splice(1, 0, offerAge);
+    const annotated = { ...event, content: content.join('\n'), offerAge };
+    if (JSON.stringify(annotated).length <= CLAUDE_EVENT_MAX_LENGTH) return annotated;
   }
   return event;
 }

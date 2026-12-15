@@ -33,6 +33,7 @@
     "src/native/claude-identity.ts",
     "src/native/errors.ts",
     "src/native/prompts.ts",
+    "src/native/offer-age.ts",
     "src/native/courier-program.ts",
     "src/reply-context.ts",
     "src/agent-message.ts",

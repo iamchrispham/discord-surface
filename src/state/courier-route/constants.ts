@@ -83,3 +83,4 @@ export const COURIER_RECOVERY_TRIGGERS = Object.freeze({
 
 export const ENVELOPE_TYPE = 'discord-surface:courier:v1' as const;
 export const PROMPT_PREFIX = 'discord-surface courier forwarding envelope v1' as const;
+export const COURIER_PROMPT_MAX_LENGTH = 100000;

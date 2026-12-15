@@ -1337,6 +1337,16 @@ listener instance that passed the check. A replacement that supports addressed o
 it. A replacement from an earlier release that lacks address support, including one that
 reports no instance identity, can accept it.
 
+The session sees a Gateway line with the Discord request time in UTC, the elapsed time,
+and whether the offer is a repeat. The Gateway adds it on every repeat and on a first
+offer more than 10 minutes after the request was sent, when the Discord ID supplies a
+time and the line fits the existing transport size limit. The time comes from the
+Discord ID. It is independent of when the Gateway recorded the request.
+
+There is no age limit. A request can still matter months later, and dropping it by
+age could lose it without anyone knowing. Check whether an older or repeated request
+still applies before acting. Ask the sender if that is unclear.
+
 Listeners that support repeat suppression remember the last 64 notification entries. They
 suppress a repeat for the same message and generation while they remember it. If that entry
 has been evicted, or the listener predates repeat suppression, the same message ID can appear

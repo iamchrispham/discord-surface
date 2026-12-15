@@ -67,6 +67,7 @@ export interface ClaudeChannelEvent {
   messageId: string;
   generation: number;
   content: string;
+  offerAge?: string;
   attachments?: unknown;
   completion?: readonly string[] | null;
 }
@@ -75,6 +76,7 @@ export interface ClaudeChannelNotification {
   method: 'notifications/claude/channel';
   params: {
     content: string;
+    offerAge?: string;
     meta: {
       messageId: string;
       generation: string;
