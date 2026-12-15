@@ -3,10 +3,12 @@ import { ANSWER_NOTICE_OUTCOMES, type AnswerNoticeOutcome } from './answer-notic
 import { answerIsRecorded } from './journal-reads';
 import type { DecisionStateStore } from './types';
 
-const PREFIX = 'ended-decision-answer:';
+export const ENDING_ANSWER_NOTICE_PREFIX = 'ended-decision-answer:';
+const PREFIX = ENDING_ANSWER_NOTICE_PREFIX;
 const REASON = 'binding replaced or removed';
-const MAX_TRIES = 5;
-const NOTICE = {
+export const ENDING_ANSWER_NOTICE_TRIES = 5;
+const MAX_TRIES = ENDING_ANSWER_NOTICE_TRIES;
+export const ENDING_ANSWER_NOTICE_STATE = {
   PENDING: 'pending',
   RESERVED: 'reserved',
   RETRYING: 'retrying',
@@ -14,6 +16,7 @@ const NOTICE = {
   UNKNOWN: ANSWER_NOTICE_OUTCOMES.UNKNOWN,
   EXHAUSTED: 'exhausted'
 } as const;
+const NOTICE = ENDING_ANSWER_NOTICE_STATE;
 
 interface EndingTarget {
   interactionId: string;
@@ -44,6 +47,10 @@ function readEnding(interactionId: string, value: unknown): Ending | null {
 function getEnding(state: DecisionStateStore, id: string): Ending | null {
   const [row] = state.db.prepare('SELECT value FROM meta WHERE key=?').all(PREFIX + id);
   return readEnding(id, row?.value);
+}
+
+export function hasEndedAnswer(state: DecisionStateStore, id: string): boolean {
+  return getEnding(state, id) !== null;
 }
 
 function endings(state: DecisionStateStore): Ending[] {
@@ -78,12 +85,6 @@ function noticeOwed(row: Ending, retry: boolean): boolean {
   return (row.notice === NOTICE.PENDING || (retry && row.notice === NOTICE.RETRYING)) && row.tries < MAX_TRIES;
 }
 
-export function listEndedAnswerNoticeTargets(state: DecisionStateStore, retry: boolean): (EndingTarget & { retryAt?: number })[] {
-  return endings(state).filter(row => noticeOwed(row, retry)).map(
-    ({ interactionId, threadId, parentChannelId, guildId, retryAt }) => ({ interactionId, threadId, parentChannelId, guildId, retryAt })
-  );
-}
-
 function update(state: DecisionStateStore, row: Ending): void {
   state.db.prepare('UPDATE meta SET value=? WHERE key=?').all(JSON.stringify(row), PREFIX + row.interactionId);
 }
@@ -114,6 +115,13 @@ export function recordEndedAnswerLookupFailure(state: DecisionStateStore, id: st
   return state.transaction(() => {
     const row = getDueEnding(state, id, now, retry);
     return row ? recordEndingFailure(state, { ...row, tries: row.tries + 1 }, retryAt) : null;
+  });
+}
+
+export function deferUnclaimedEndedAnswerNotice(state: DecisionStateStore, id: string, now: number, retryAt: number): void {
+  state.transaction(() => {
+    const row = getDueEnding(state, id, now, true);
+    if (row) update(state, { ...row, retryAt });
   });
 }
 

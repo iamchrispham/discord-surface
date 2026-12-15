@@ -60,8 +60,8 @@ const { createGatewayLifecycleHandlers } = require('./discord/lifecycle');
 const { guardListener, scheduleMicrotask, scheduleTimeout } = require('./scheduled-callback');
 const { HANDOFF_NOT_RUN, createRecoveryHandoff } = require('./discord/recovery-handoff');
 const { createDeletedAnswerRetry } = require('./discord/deleted-answer-retry');
-const { startUnrecordedAnswerNotice, flushEndedAnswerNotices } = require('./discord/unrecorded-answer-notice');
-const { drainAnswerNoticeWaits, rearmAnswerNoticeWaits, clearAnswerNoticeWaits } = require('./discord/answer-notice-waits');
+const { startAnswerNotice } = require('./discord/unrecorded-answer-notice');
+const { createAnswerNoticeScheduler } = require('./discord/answer-notice-scheduler');
 const { RECOVERY_POLICIES } = require('./discord/recovery-policy');
 const { createNotSubmittedFollowUp } = require('./discord/not-submitted-follow-up');
 const { readNoticeHistory } = require('./discord/notice-history');
@@ -453,6 +453,7 @@ class DiscordGateway {
         }
       }
     });
+    this.answerNotices = createAnswerNoticeScheduler(this, startAnswerNotice, waitForRecoveryOperation);
     this.notSubmittedFollowUp = createNotSubmittedFollowUp({
       state,
       recoveryHandoff: this.recoveryHandoff,
@@ -461,7 +462,6 @@ class DiscordGateway {
       deliver: message => this.consumer.processAccepted(message, null, { continueUntilFinal: true, awaitExisting: false, awaitDispatchOutcome: true }),
       stopping: () => this.stopping,
       canSendNotice: () => this.canSendDeliveryNotice(),
-      drainAnswerNoticeWaits: () => drainAnswerNoticeWaits(this),
       logger: line => this.logger(line),
       track: work => {
         this.inFlight.add(work);
@@ -471,7 +471,6 @@ class DiscordGateway {
     this.decisionConsumer = createDecisionConsumer({
       state,
       deletedAnswerRetry: this.deletedAnswerRetry,
-      notifyUnrecordedAnswer: (click, now, signal) => startUnrecordedAnswerNotice(this, click, now, signal, waitForRecoveryOperation),
       interactionFetch: this.interactionFetch,
       callbackTimeoutMs: this.interactionCallbackTimeoutMs,
       logger: line => this.logger(line),
@@ -856,15 +855,12 @@ class DiscordGateway {
     this.refusedThreadRecovery.transportChanged();
     this.townHallHoldRecovery.transportChanged();
     if (this.canSendDeliveryNotice()) {
-      if (!wasReady) {
-        flushEndedAnswerNotices(this, waitForRecoveryOperation, { retry: true });
-        rearmAnswerNoticeWaits(this);
-      }
+      if (!wasReady) this.answerNotices.refresh(true);
       this.notSubmittedFollowUp.schedule.arm(Date.now());
       this.reconnectThreadDiscovery.wake();
     } else {
-      this.notSubmittedFollowUp.schedule.clear({ keepAnswers: !this.stopping });
-      if (this.stopping) clearAnswerNoticeWaits(this);
+      this.notSubmittedFollowUp.schedule.clear();
+      this.answerNotices.refresh();
     }
     if (!this.canSendDeliveryNotice()) {
       for (const controller of this.noticeHistoryControllers) controller.abort();
@@ -2089,7 +2085,7 @@ class DiscordGateway {
       this.handOffDecisionRecovery(channelIds, error);
       return [];
     }).finally(() => {
-      flushEndedAnswerNotices(this, waitForRecoveryOperation, { signal: controller.signal });
+      this.answerNotices.refresh(true, controller.signal);
     });
     this.decisionRecoveryPromise = tracked;
     this.inFlight.add(tracked);

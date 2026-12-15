@@ -2,20 +2,24 @@ import { escapeCodePoint, isHiddenCodePoint } from '../../hidden-characters';
 import { caughtText } from '../../discord/recovery-fetch';
 import { activeBindingMatches, bindingIdentity, parseJson, validText, type BindingIdentity } from '../interaction/origin';
 import { ANSWER_NOTICE_OUTCOMES, type AnswerNoticeOutcome } from './answer-notice-outcome';
-import { recordEndedAnswerInTransaction } from './ended-answer-notice';
+import { hasEndedAnswer, recordEndedAnswerInTransaction } from './ended-answer-notice';
 import { answerIsRecorded, materializedAnswerExists } from './journal-reads';
 import { DECISION_RECEIPT_KINDS, type DecisionBinding, type DecisionClick, type DecisionRecoveryClicks, type DecisionStateStore, type RetiredDecisionAnswer } from './types';
 
-const PREFIX = 'deleted-decision-answer-failure:';
+export const DELETED_ANSWER_FAILURE_PREFIX = 'deleted-decision-answer-failure:';
+const PREFIX = DELETED_ANSWER_FAILURE_PREFIX;
 const HOUR = 3_600_000;
 const ERROR_LIMIT = 1000;
-const NOTICE_PREFIX = 'unrecorded-decision-answer-notice:';
+export const FIRST_ANSWER_NOTICE_PREFIX = 'unrecorded-decision-answer-notice:';
+const NOTICE_PREFIX = FIRST_ANSWER_NOTICE_PREFIX;
 export const UNRECORDED_ANSWER_NOTICE_DELAY_MS = 60_000;
-const NOTICE_TRIES = 5;
-const NOTICE_STATE = {
+export const FIRST_ANSWER_NOTICE_TRIES = 5;
+const NOTICE_TRIES = FIRST_ANSWER_NOTICE_TRIES;
+export const FIRST_ANSWER_NOTICE_STATE = {
   RESERVED: 'reserved', POSTED: ANSWER_NOTICE_OUTCOMES.POSTED, UNKNOWN: ANSWER_NOTICE_OUTCOMES.UNKNOWN,
   RETRYING: 'retrying', EXHAUSTED: 'exhausted'
 } as const;
+const NOTICE_STATE = FIRST_ANSWER_NOTICE_STATE;
 type NoticeState = typeof NOTICE_STATE[keyof typeof NOTICE_STATE];
 const UNREADABLE_NOTICE = 'unreadable';
 
@@ -126,7 +130,7 @@ function noticeBindingCurrent(state: DecisionStateStore, expected: BindingIdenti
   return binding?.readiness === 'ready' && activeBindingMatches(binding, expected);
 }
 
-export function reserveUnrecordedAnswerNotice(state: DecisionStateStore, click: DecisionClick, now: number): number | null {
+export function reserveUnrecordedAnswerNotice(state: DecisionStateStore, click: Pick<DecisionClick, 'interactionId' | 'binding'>, now: number): number | null {
   const id = click.interactionId;
   return state.transaction(() => {
     const [row] = state.db.prepare('SELECT value FROM meta WHERE key=?').all(PREFIX + id);
@@ -153,16 +157,18 @@ function activeNoticeAttempt(state: DecisionStateStore, id: string, attempt: num
 export function authorizeUnrecordedAnswerNotice(state: DecisionStateStore, id: string, attempt: number): boolean {
   return state.transaction(() => {
     const notice = activeNoticeAttempt(state, id, attempt);
-    return !!notice && noticeBindingCurrent(state, notice.binding) && !answerIsRecorded(state, id);
+    return !!notice && noticeBindingCurrent(state, notice.binding) &&
+      !hasEndedAnswer(state, id) && !answerIsRecorded(state, id);
   });
 }
 
-export function settleUnrecordedAnswerNotice(state: DecisionStateStore, id: string, attempt: number, outcome: AnswerNoticeOutcome): boolean {
+export function settleUnrecordedAnswerNotice(state: DecisionStateStore, id: string, attempt: number,
+  outcome: AnswerNoticeOutcome, skippedRetryAt?: number): boolean {
   return state.transaction(() => {
     const notice = activeNoticeAttempt(state, id, attempt);
     if (!notice) return false;
     if (outcome.kind === ANSWER_NOTICE_OUTCOMES.SKIPPED) {
-      writeNotice(state, id, { ...notice, tries: notice.tries - 1, state: NOTICE_STATE.RETRYING });
+      writeNotice(state, id, { ...notice, tries: notice.tries - 1, state: NOTICE_STATE.RETRYING, retryAt: skippedRetryAt });
       return false;
     }
     const exhausted = outcome.kind === ANSWER_NOTICE_OUTCOMES.NOT_SENT && notice.tries === NOTICE_TRIES;
@@ -245,6 +251,13 @@ export function recordDeletedAnswerFailure(state: DecisionStateStore, answer: Re
     };
     state.db.prepare('INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
       .all(key, JSON.stringify(failure));
+    if (old) {
+      const notice = readNotice(state, interactionId);
+      if (notice && notice !== UNREADABLE_NOTICE && notice.state === NOTICE_STATE.RETRYING && (notice.retryAt ?? 0) > now) {
+        // A later answer recovery can prompt a notice sooner. The shared rate limit still applies.
+        writeNotice(state, interactionId, { ...notice, retryAt: now });
+      }
+    }
     const event = old ? `still failing after ${duration(failure, now)}` : 'answer not recorded';
     return { owed: true, line: log ? `${identifies(failure)}: ${event}: ${lastError}` : null,
       firstFailedAt: failure.firstFailedAt };

@@ -66,7 +66,7 @@ function uncertainNoticeText(messageId) {
 }
 
 function createNotSubmittedFollowUp({
-  state, recoveryHandoff, send, readNoticeHistory, deliver, stopping, canSendNotice, track, drainAnswerNoticeWaits, logger = () => {}
+  state, recoveryHandoff, send, readNoticeHistory, deliver, stopping, canSendNotice, track, logger = () => {}
 }) {
   // One entry per message with a timed retry queued. A refusal on any path marks it, so the retry stands down, and a
   // later attempt with no answer starts a fresh entry. Memory only, as the queued retry is.
@@ -75,7 +75,7 @@ function createNotSubmittedFollowUp({
   const noticesInFlight = new Set();
   const destinationWork = new Map();
   const loggedUnreadableNoticeIds = new Set();
-  const schedule = createNoticeRetrySchedule({ drain: drainNotices, drainAnswers: drainAnswerNoticeWaits, logger, available: canSendNotice });
+  const schedule = createNoticeRetrySchedule({ drain: drainNotices, logger, available: canSendNotice });
 
   function readNoticeRows(read) {
     const unreadable = [];

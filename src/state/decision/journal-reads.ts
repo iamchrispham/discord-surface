@@ -10,8 +10,8 @@ function field(name: string): string {
   return `CASE WHEN json_valid(detail) THEN json_extract(detail, '$.${name}') END`;
 }
 
-export function materializedAnswerExists(id: string): string {
-  return `EXISTS (SELECT 1 FROM receipts WHERE kind=? AND CASE WHEN json_valid(detail)
+export function materializedAnswerExists(id: string, kind = '?'): string {
+  return `EXISTS (SELECT 1 FROM receipts WHERE kind=${kind} AND CASE WHEN json_valid(detail)
     THEN json_extract(detail,'$.materialized')=1 AND json_extract(detail,'$.interactionId')=${id} END)`;
 }
 

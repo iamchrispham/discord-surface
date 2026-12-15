@@ -5,11 +5,10 @@ const { scheduleTimeout } = require('../scheduled-callback');
 const NOTICE_RETRY_GAP_MS = 60_000;
 const MAX_DELAY_MS = 2_147_483_647;
 
-function createNoticeRetrySchedule({ drain, drainAnswers, logger, available }) {
+function createNoticeRetrySchedule({ drain, logger, available }) {
   let timer = null;
   let armedAt = Infinity;
   let deliveryAt = Infinity;
-  let answersAt = Infinity;
 
   function clearTimer() {
     if (timer !== null) clearTimeout(timer);
@@ -17,15 +16,13 @@ function createNoticeRetrySchedule({ drain, drainAnswers, logger, available }) {
     armedAt = Infinity;
   }
 
-  function clear({ keepAnswers = false } = {}) {
+  function clear() {
     clearTimer();
     deliveryAt = Infinity;
-    if (keepAnswers) schedule();
-    else answersAt = Infinity;
   }
 
   function schedule() {
-    const dueAt = Math.min(available() ? deliveryAt : Infinity, answersAt);
+    const dueAt = available() ? deliveryAt : Infinity;
     if (dueAt === armedAt) return;
     clearTimer();
     if (!Number.isFinite(dueAt)) return;
@@ -35,9 +32,7 @@ function createNoticeRetrySchedule({ drain, drainAnswers, logger, available }) {
       clearTimer();
       const now = Date.now();
       const deliveryDue = available() && deliveryAt <= now;
-      const answersDue = answersAt <= now;
       if (deliveryDue) deliveryAt = Infinity;
-      if (answersDue) answersAt = Infinity;
       schedule();
       let read = !deliveryDue;
       try {
@@ -45,7 +40,6 @@ function createNoticeRetrySchedule({ drain, drainAnswers, logger, available }) {
         read = true;
       } finally {
         if (!read) retryRead();
-        if (answersDue) drainAnswers?.();
       }
     }, Math.min(MAX_DELAY_MS, Math.max(0, dueAt - Date.now())), logger);
     pending.unref?.();
@@ -58,14 +52,9 @@ function createNoticeRetrySchedule({ drain, drainAnswers, logger, available }) {
     schedule();
   }
 
-  function armAnswers(dueAt) {
-    answersAt = dueAt;
-    schedule();
-  }
-
   const retryRead = () => arm(Date.now() + NOTICE_RETRY_GAP_MS);
 
-  return { arm, armAnswers, available, clear, retryRead };
+  return { arm, available, clear, retryRead };
 }
 
 module.exports = { createNoticeRetrySchedule, NOTICE_RETRY_GAP_MS };
