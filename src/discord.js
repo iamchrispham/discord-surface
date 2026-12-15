@@ -62,6 +62,7 @@ const { HANDOFF_NOT_RUN, createRecoveryHandoff } = require('./discord/recovery-h
 const { createDeletedAnswerRetry } = require('./discord/deleted-answer-retry');
 const { RECOVERY_POLICIES } = require('./discord/recovery-policy');
 const { createNotSubmittedFollowUp } = require('./discord/not-submitted-follow-up');
+const { readNoticeHistory } = require('./discord/notice-history');
 const { retryPendingThread } = require('./discord/pending-thread-retry');
 
 const requireInstalled = require;
@@ -260,6 +261,7 @@ const pendingReconciliation = createPendingReconciliationHandlers({ heldParentRe
 const transportRecovery = createTransportRecoveryHandlers({ READINESS, THREAD_STATES, RECOVERY_POLICIES, recoveryKind, createTransportRecoveryWaiter, RECOVERY_WAITER_DEADLINE_GRACE_MS });
 
 const { createOutboundDeliveryHandlers } = require('./discord/outbound-delivery');
+const { createConnectionReport } = require('./discord/connection-report');
 const outboundDeliveryHandlers = createOutboundDeliveryHandlers({ bindingIdentityMatches, recoveryKind, CODEX_VALIDATION_KINDS, classifyRecoveryFailure, isRetryableFetchBoundary, THREAD_STATES, recoveryFetch, assertPublicThread, storedChannelMatches, readDirectPostFileSnapshot, classifyReplyError, waitForAcknowledgment });
 
 const liveCheckpointHandlers = createLiveCheckpointHandlers({
@@ -277,10 +279,11 @@ const liveCheckpointHandlers = createLiveCheckpointHandlers({
 });
 
 class DiscordGateway {
-  constructor({ state, stateDir = path.dirname(state.dbPath), client, logger = () => {}, observeOptions = {}, providers, fetchHistory, recoveryOptions = {}, onReady = null, interactionFetch = globalThis.fetch, courierRoute = null } = {}) {
+  constructor({ state, stateDir = path.dirname(state.dbPath), client, logger = () => {}, observeOptions = {}, providers, fetchHistory, recoveryOptions = {}, onReady = null, interactionFetch = globalThis.fetch, courierRoute = null, runtimeIdentity } = {}) {
     this.state = state;
     this.stateDir = stateDir;
     this.logger = logger;
+    this.connectionReport = createConnectionReport(state, runtimeIdentity, logger);
     this.onReady = typeof onReady === 'function' ? onReady : null;
     this.interactionFetch = interactionFetch;
     this.client = client || this.createClient();
@@ -288,6 +291,7 @@ class DiscordGateway {
     this.acknowledgments = null;
     this.controllers = new Set();
     this.receiptControllers = new Set();
+    this.noticeHistoryControllers = new Set();
     this.inFlight = new Set();
     this.autoEnrollments = new Map();
     this.autoEnrollmentRetries = new Map();
@@ -433,7 +437,9 @@ class DiscordGateway {
       waitingForRefusalRetry: messageId => this.notSubmittedFollowUp.waitingForRefusalRetry(messageId),
       onUnsettledHold: (key, recheck, ...failure) => this.recoveryHandoff.retry(key, recheck, ...failure),
       cancelUnsettledHold: key => this.recoveryHandoff.cancel(key),
-      onSettledPredecessor: messageId => this.reconcilePending(undefined, { allowPaused: true, messageIds: [messageId] }),
+      onSettledPredecessor: (messageIds, { approvedResendsOnly = false } = {}) =>
+        this.reconcilePending(approvedResendsOnly ? null : undefined, { allowPaused: true, messageIds, approvedResendsOnly }),
+      canRecoverResends: () => this.started && this.transportReady,
       courierRoute: courierRoute || recoveryOptions.courierRoute || null,
       observeOptions: {
         ...observeOptions,
@@ -449,6 +455,7 @@ class DiscordGateway {
       state,
       recoveryHandoff: this.recoveryHandoff,
       send: (message, notice) => this.sendTransportReceipt(message, notice),
+      readNoticeHistory: (id, detail, content, source) => readNoticeHistory(this, id, detail, content, source, waitForRecoveryOperation),
       deliver: message => this.consumer.processAccepted(message, null, { continueUntilFinal: true, awaitExisting: false, awaitDispatchOutcome: true }),
       stopping: () => this.stopping,
       canSendNotice: () => this.canSendDeliveryNotice(),
@@ -845,10 +852,14 @@ class DiscordGateway {
       this.notSubmittedFollowUp.schedule.arm(Date.now());
       this.reconnectThreadDiscovery.wake();
     } else this.notSubmittedFollowUp.schedule.clear();
+    if (!this.canSendDeliveryNotice()) {
+      for (const controller of this.noticeHistoryControllers) controller.abort();
+    }
   }
 
   onTransportReconnect(reason, newSession = false) {
     if (!this.stopping && (this.starting || this.started)) {
+      this.connectionReport.ready();
       if (newSession && this.readyConnection !== null && this.readyConnection !== this.connectionEpoch) {
         this.reconnectThreadDiscovery.request(this.connectionEpoch);
       }
@@ -860,6 +871,7 @@ class DiscordGateway {
 
   pauseConnection(detail) {
     if (this.stopping) return;
+    if (this.starting || this.started) this.connectionReport.disconnect();
     this.ready = false;
     this.setTransportReady(false);
     const retiredConnection = { gateway: this, epoch: this.connectionEpoch };
@@ -1993,7 +2005,8 @@ class DiscordGateway {
     channelIds = null,
     messageIds = null,
     onClaudeHandover,
-    qualifiedThread = null
+    qualifiedThread = null,
+    approvedResendsOnly = false
   } = {}) {
     const lifecycleEpoch = this.lifecycleEpoch;
     const connectionEpoch = this.connectionEpoch;
@@ -2002,6 +2015,12 @@ class DiscordGateway {
       if (!this.isCurrentLifecycle(lifecycleEpoch) || connectionEpoch !== this.connectionEpoch) return HANDOFF_NOT_RUN;
     }
     if (!this.isCurrentLifecycle(lifecycleEpoch)) return HANDOFF_NOT_RUN;
+    if (approvedResendsOnly) {
+      if (!this.transportReady || !messageIds?.length) return HANDOFF_NOT_RUN;
+      const approved = new Set(this.state.undispatchedResendApprovals(messageIds).map(message => message.id));
+      messageIds = messageIds.filter(id => approved.has(id));
+      if (!messageIds.length) return HANDOFF_NOT_RUN;
+    }
     const cutoff = before === undefined ? new Date().toISOString() : before;
     const hasReadyBinding = this.state.listBindings().some(binding => {
       return binding.active && binding.readiness === READINESS.READY;

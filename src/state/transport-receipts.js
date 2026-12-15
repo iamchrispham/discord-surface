@@ -9,6 +9,7 @@ const NOTICE_ENDED = "json_extract(detail, '$.outcome') IN ('sent', 'stale')";
 const NOTICE_BINDING_CHANGED = 'the binding changed before the notice was posted';
 const ENDED_NOTICES_SHOWN = 50;
 const PARENT_NOTICE = "COALESCE(json_extract(detail, '$.parent'), 0)";
+const RECOVERED_NOTICE_REFUSED = Symbol('recovered notice refused');
 
 function receiptRetryRouteIsCurrent(message, attempt, check) {
   return check.current && attempt.generation === message.generation &&
@@ -19,6 +20,16 @@ const RECEIPT_WAIT_MAX_MS = 60 * 60 * 1000;
 const RECEIPT_WAIT_PREFIX = 'transport-receipt-rate-limit:';
 const rateLimitKey = channelId => RECEIPT_WAIT_PREFIX + channelId;
 const receiptDestination = message => message.deliveryChannelId || message.channelId;
+
+function withoutBusyWait(db, operation) {
+  const { timeout } = db.prepare('PRAGMA busy_timeout').get();
+  db.exec('PRAGMA busy_timeout = 0');
+  try {
+    return operation();
+  } finally {
+    db.exec(`PRAGMA busy_timeout = ${timeout}`);
+  }
+}
 
 function receiptRequestSkipped(outcome) {
   return outcome.requestSkipped === true || (outcome.lookupFailure === 'rate_limited' && !outcome.error) ||
@@ -78,7 +89,86 @@ function createTransportReceiptHandlers({
       .get(messageId, receipts.ATTEMPT, receipts.OUTCOME, holdId, holdId, holdId, Number(parent));
   }
 
+  function unresolvedNotice(state, messageId, detail) {
+    const kind = noticeKind(detail);
+    const holdId = detail.holdId ?? 0;
+    const parent = detail.parent === true;
+    const latest = noticeAttempt(state, messageId, kind.receipts, holdId, parent);
+    if (latest?.id !== detail.attemptId || latest?.kind !== kind.receipts.ATTEMPT) return null;
+    if (detail.failed && state.db.prepare(`SELECT 1 FROM receipts WHERE discord_id=? AND kind=? AND ${NOTICE_ENDED} LIMIT 1`)
+      .get(messageId, kind.receipts.OUTCOME)) return null;
+    const stored = state.getMessage(messageId);
+    if (parent ? !parentForDeletedDecision(state, stored, MESSAGE_STATES) :
+      stored?.state !== kind.state || !state.currentMessageBinding(stored).current ||
+      (detail.uncertain && uncertainNotices(state, messageId)[0]?.holdId !== holdId)) return null;
+    const destination = parent ? stored.channelId : receiptDestination(stored);
+    const attempt = parseJson(latest.detail, {});
+    if (destination !== detail.destination ||
+        Math.max(attempt.dueAt ?? 0, noticeWait(state, destination)) > Date.now()) return null;
+    return { attempt, receipts: kind.receipts, stored };
+  }
+
   return {
+  readFailureNoticeTarget(messageId) {
+    const { ATTEMPT, OUTCOME } = DISPATCH_FAILED_NOTICE_RECEIPTS;
+    const selection = `SELECT CASE WHEN kind=? THEN id END FROM receipts
+      WHERE discord_id=messages.discord_id AND kind IN (?, ?) AND ${PARENT_NOTICE}=? ORDER BY id DESC LIMIT 1`;
+    let localAttemptId;
+    let parentAttemptId;
+    const selectRow = (db, id) => {
+      const row = db.prepare(`SELECT messages.*, (${selection}) AS local_attempt_id, (${selection}) AS parent_attempt_id
+        FROM messages WHERE discord_id=?`).get(ATTEMPT, ATTEMPT, OUTCOME, 0, ATTEMPT, ATTEMPT, OUTCOME, 1, id);
+      if (!row) return null;
+      const { local_attempt_id, parent_attempt_id, ...message } = row;
+      localAttemptId = local_attempt_id;
+      parentAttemptId = parent_attempt_id;
+      return message;
+    };
+    const stored = this.getMessage(messageId, selectRow);
+    return { stored, localAttemptId, parentAttemptId };
+  },
+
+  readUnresolvedNotice(messageId, detail) {
+    return withoutBusyWait(this.db, () => {
+      const pending = unresolvedNotice(this, messageId, detail);
+      if (!pending) return null;
+      const { attempt, receipts, stored } = pending;
+      const holdId = detail.holdId ?? 0;
+      const parent = Number(detail.parent === true);
+      const tries = this.db.prepare(`SELECT COUNT(*) AS count FROM receipts a WHERE discord_id=? AND kind=?
+        AND id>? AND COALESCE(json_extract(detail, '$.holdId'), ?)=? AND ${PARENT_NOTICE}=? AND ${spentNoticeAttemptsSql('?')}`)
+        .get(messageId, receipts.ATTEMPT, holdId, holdId, holdId, parent, receipts.OUTCOME).count;
+      const kind = noticeKind(detail);
+      if (tries >= kind.tries) return null;
+      const since = this.db.prepare(`SELECT created_at FROM receipts WHERE discord_id=? AND kind=? AND id>?
+        AND COALESCE(json_extract(detail, '$.holdId'), ?)=? AND ${PARENT_NOTICE}=? AND id>COALESCE((
+          SELECT MAX(id) FROM receipts WHERE discord_id=? AND kind=? AND id>?
+            AND COALESCE(json_extract(detail, '$.holdId'), ?)=? AND ${PARENT_NOTICE}=?
+        ), 0) ORDER BY id LIMIT 1`)
+        .get(messageId, receipts.ATTEMPT, holdId, holdId, holdId, parent,
+          messageId, receipts.OUTCOME, holdId, holdId, holdId, parent)?.created_at;
+      const nonce = attempt.nonce ?? discordNonce(`not-submitted-notice:${messageId}${detail.uncertain ? `:${holdId}` : ''}`,
+        parent ? 3 : kind.part);
+      return { stored, since, nonce, try: tries };
+    });
+  },
+
+  recordRecoveredNotice(messageId, { attemptId, destination, ...detail }, noticeMessageId) {
+    try {
+      return withoutBusyWait(this.db, () => this.transaction(() => {
+        const pending = unresolvedNotice(this, messageId, { ...detail, attemptId, destination });
+        if (!pending) throw RECOVERED_NOTICE_REFUSED;
+        this.receipt(messageId, pending.receipts.OUTCOME, {
+          ...detail, attemptId, noticeMessageId, outcome: 'sent', dueAt: pending.attempt.dueAt ?? 0
+        });
+        return true;
+      }));
+    } catch (error) {
+      if (error === RECOVERED_NOTICE_REFUSED) return false;
+      throw error;
+    }
+  },
+
   getTransportReceipt(messageId, transport = null) {
     assertText(messageId, 'messageId', 128);
     const rows = this.db.prepare('SELECT kind, detail, created_at FROM receipts WHERE discord_id=? AND kind IN (?, ?) ORDER BY id')
@@ -344,8 +434,9 @@ function createTransportReceiptHandlers({
     });
   },
 
-  listUncertainHolds(messageId) {
-    return uncertainNotices(this, messageId).map(({ lastKind, nonce, ...hold }) => hold);
+  listUncertainHolds(messageId, includeAttempt = false) {
+    return uncertainNotices(this, messageId).map(({ lastKind, lastReceiptId, nonce, ...hold }) =>
+      includeAttempt && lastKind === UNCERTAIN_NOTICE_RECEIPTS.ATTEMPT ? { ...hold, attemptId: lastReceiptId } : hold);
   },
 
   // A message whose notice ended unposted leaves the status window, so status lists the newest such endings on their own.

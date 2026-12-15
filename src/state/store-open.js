@@ -3,13 +3,14 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { DatabaseSync, backup } = require('node:sqlite');
-const { StateCorruptError } = require('./errors');
+const { StateCorruptError, StoreRecoveryRequiredError } = require('./errors');
 const { withinStoreReadDeadline } = require('./store-read-deadline');
 
 // SQLite opens or reads each of these when it exists, and on a FIFO that open or read can wait for a writer without end.
 const STORE_FILE_SUFFIXES = Object.freeze(['', '-journal', '-wal']);
 // The first read runs before SurfaceState sets its busy_timeout, so it waits on another writer's lock as long.
 const BUSY_TIMEOUT_MS = 5000;
+const SQLITE_READONLY_ROLLBACK = 776;
 // SQLite follows at most this many links to the store's real name, and the kernel's realpath stops at a few dozen.
 const MAX_STORE_LINKS = 201;
 
@@ -54,6 +55,16 @@ function refuseNonRegularStoreFiles(dbPath) {
 // pathToFileURL resolves `..` as text, so SQLite opens the path the check named.
 const existingStoreUri = dbPath => `file://${dbPath.split('/').map(encodeURIComponent).join('/')}?mode=rw`;
 
+// A read-only connection may not roll back a journal left by an interrupted write, so that refusal names the journal.
+// Called by whoever makes a read-only connection's first read. Null for any other error.
+function storeRecoveryRequired(error, dbPath) {
+  if (error instanceof StoreRecoveryRequiredError) return error;
+  if (error?.code !== 'ERR_SQLITE_ERROR' || error?.errcode !== SQLITE_READONLY_ROLLBACK) return null;
+  return new StoreRecoveryRequiredError(`the store could not be opened: ${storeRealPath(dbPath) ?? dbPath}-journal was left by `
+    + 'an interrupted write. Run `discord-surface status` on the same store to recover it '
+    + '(the store file must be writable)', { cause: error });
+}
+
 // With a deadline the first read runs inside it too, because SQLite reads -journal and -wal there, not in the open.
 function openStore(dbPath, { readOnly = false, readDeadline = null, existingOnly = false } = {}) {
   refuseNonRegularStoreFiles(dbPath);
@@ -62,7 +73,7 @@ function openStore(dbPath, { readOnly = false, readDeadline = null, existingOnly
   return withinStoreReadDeadline(readDeadline.command, () => {
     const db = new DatabaseSync(filename, { readOnly, timeout: BUSY_TIMEOUT_MS });
     try { db.prepare('SELECT COUNT(*) FROM sqlite_master').get(); }
-    catch (error) { db.close(); throw error; }
+    catch (error) { db.close(); throw (readOnly && storeRecoveryRequired(error, dbPath)) || error; }
     return db;
   }, readDeadline.timeoutMs);
 }
@@ -78,4 +89,4 @@ function createCopyTarget(file) {
 const copyStore = (source, target) => backup(source, target);
 const vacuumStoreInto = (db, target) => db.prepare('VACUUM INTO ?').run(target);
 
-module.exports = { copyStore, createCopyTarget, openStore, refuseNonRegularStoreFiles, vacuumStoreInto };
+module.exports = { BUSY_TIMEOUT_MS, copyStore, createCopyTarget, openStore, refuseNonRegularStoreFiles, storeRecoveryRequired, vacuumStoreInto };
