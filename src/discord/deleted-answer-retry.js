@@ -1,6 +1,7 @@
 'use strict';
 
 const { scheduleTimeout } = require('../scheduled-callback');
+const { caughtError } = require('./recovery-fetch');
 const { HANDOFF_INITIAL_DELAY_MS, HANDOFF_MAX_DELAY_MS } = require('./recovery-handoff');
 
 function createDeletedAnswerRetry(run, logger, attempts, canSendNotice) {
@@ -41,7 +42,7 @@ function createDeletedAnswerRetry(run, logger, attempts, canSendNotice) {
       notice.due = work && notice.independent ? next.due : Math.max(next.due, Date.now() + delay);
     } catch (error) {
       notice.due = Date.now() + delay;
-      try { logger(`Deleted decision answer notice for ${id} could not be retried: ${error}`); } catch {}
+      try { logger(`Deleted decision answer notice for ${id} could not be retried: ${caughtError(error).message}`); } catch {}
     } finally {
       notice.sending = false;
       if (notices.get(id) === notice) schedule();
