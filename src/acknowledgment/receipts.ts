@@ -48,10 +48,10 @@ export function hasAcknowledgmentReceipt(state: AcknowledgmentState, messageId: 
     .get(messageId, ACK.RECEIVED));
 }
 
-export function receiptRowsAfter(state: AcknowledgmentState, receiptId: number, throughId: number): Array<{ id: number; discord_id: string; kind: string }> {
+export function receiptRowsAfter(state: AcknowledgmentState, receiptId: number, throughId: number, observedKind: string | null = null): Array<{ id: number; discord_id: string; kind: string }> {
   return state.db.prepare(`SELECT id, discord_id, kind FROM receipts
-    WHERE id>? AND id<=? AND kind IN (?, ?, ?, ?) ORDER BY id`).all<{ id: number; discord_id: string; kind: string }>(
-      receiptId, throughId, ACK.RECEIVED, ACK.OUTCOME, REPLY_READY_RECEIPTS.REPLY, REPLY_READY_RECEIPTS.BEFORE_SUBMIT
+    WHERE id>? AND id<=? AND kind IN (?, ?, ?, ?, ?) ORDER BY id`).all<{ id: number; discord_id: string; kind: string }>(
+      receiptId, throughId, ACK.RECEIVED, ACK.OUTCOME, REPLY_READY_RECEIPTS.REPLY, REPLY_READY_RECEIPTS.BEFORE_SUBMIT, observedKind
     );
 }
 
