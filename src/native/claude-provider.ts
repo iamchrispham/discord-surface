@@ -84,13 +84,13 @@ export class ClaudeProvider implements NativeProvider {
     this.completionFor = completionFor;
   }
 
-  async dispatch(message: NativeMessage, { alreadyHandedTo, offerTarget }: DispatchOptions & ClaudeOfferOptions = {}): Promise<DispatchOutcome> {
+  async dispatch(message: NativeMessage, { alreadyHandedTo, offerTarget, repeatOffer }: DispatchOptions & ClaudeOfferOptions = {}): Promise<DispatchOutcome> {
     try { validateNativeId(message.nativeId); } catch (error) {
       return { status: DISPATCH_STATUSES.NOT_SUBMITTED, error: asNativeError(error) };
     }
     if (!message.endpoint) return { status: DISPATCH_STATUSES.NOT_SUBMITTED, endpointUnavailable: true, error: new Error('Claude binding has no native channel endpoint') };
     try {
-      const event = claudeEvent(message, this.completionFor?.(message));
+      const event = claudeEvent(message, this.completionFor?.(message), { repeatOffer });
       const result = alreadyHandedTo || offerTarget !== undefined
         ? await this.post(message.endpoint, event, {
           ...(alreadyHandedTo ? { alreadyHandedTo } : {}),

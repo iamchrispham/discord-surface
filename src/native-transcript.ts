@@ -28,7 +28,12 @@ export interface ValidationOptions {
   deadline?: number;
 }
 
-type RawValidationOptions = ValidationOptions | AbortSignal | undefined;
+interface ScanOptions extends ValidationOptions {
+  complete?: boolean;
+  drainOnAbort?: boolean;
+}
+
+type RawValidationOptions = ScanOptions | AbortSignal | undefined;
 
 export interface CodexSessionIdentity {
   file: string;
@@ -69,11 +74,11 @@ function walk(dir: string, result: string[] = [], depth = 0): string[] {
   return result;
 }
 
-function normalizeValidationOptions(options: RawValidationOptions = {}): ValidationOptions {
+function normalizeValidationOptions(options: RawValidationOptions = {}): ScanOptions {
   if (options && 'aborted' in options && typeof options.aborted === 'boolean' && typeof options.addEventListener === 'function') {
     return { signal: options as AbortSignal };
   }
-  return (options || {}) as ValidationOptions;
+  return (options || {}) as ScanOptions;
 }
 
 function validationError(kind: RecoveryKind, message: string): Error & { recoveryKind: RecoveryKind } {
@@ -94,6 +99,7 @@ function assertValidationActive(rawOptions: RawValidationOptions = {}): void {
 
 async function readSessionHeaderAsync(file: string, rawOptions: RawValidationOptions = {}): Promise<string> {
   const options = normalizeValidationOptions(rawOptions);
+  const ioSignal = options.drainOnAbort ? undefined : options.signal;
   let handle: fs.promises.FileHandle | null = null;
   let closePromise: Promise<void> | null = null;
   const closeHandle = (): Promise<void> => {
@@ -102,13 +108,13 @@ async function readSessionHeaderAsync(file: string, rawOptions: RawValidationOpt
     return closePromise || Promise.resolve();
   };
   let onAbort: (() => void) | undefined;
-  const abortPromise: Promise<never> | null = options.signal ? new Promise((_, reject) => {
+  const abortPromise: Promise<never> | null = ioSignal ? new Promise((_, reject) => {
     onAbort = () => {
       closeHandle();
       reject(validationError(CODEX_VALIDATION_KINDS.STOPPED, 'Codex transcript validation was stopped'));
     };
-    if (options.signal?.aborted) onAbort();
-    else options.signal?.addEventListener('abort', onAbort, { once: true });
+    if (ioSignal.aborted) onAbort();
+    else ioSignal.addEventListener('abort', onAbort, { once: true });
   }) : null;
   const guarded = <T>(operation: Promise<T>): Promise<T> => abortPromise
     ? Promise.race([operation, abortPromise]) as Promise<T>
@@ -116,7 +122,7 @@ async function readSessionHeaderAsync(file: string, rawOptions: RawValidationOpt
   try {
     const opening = fs.promises.open(file, 'r');
     opening.then(candidate => {
-      if (options.signal?.aborted) candidate.close().catch(() => undefined);
+      if (ioSignal?.aborted) candidate.close().catch(() => undefined);
     }, () => undefined);
     handle = await guarded(opening);
     assertValidationActive(options);
@@ -147,9 +153,9 @@ async function readSessionHeaderAsync(file: string, rawOptions: RawValidationOpt
     }
     return Buffer.concat(parts).toString('utf8');
   } finally {
-    if (options.signal && onAbort) options.signal.removeEventListener('abort', onAbort);
+    if (onAbort) ioSignal?.removeEventListener('abort', onAbort);
     const closing = closeHandle();
-    if (!options.signal?.aborted) await closing;
+    if (!ioSignal?.aborted) await closing;
   }
 }
 
@@ -178,18 +184,41 @@ function openDirectoryWithDeadline(dir: string, deadline: number): Promise<fs.Di
   });
 }
 
-interface ScanOptions extends ValidationOptions {
-  complete?: boolean;
+function waitForDirectoryIO<T>(operation: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return operation;
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(validationError(CODEX_VALIDATION_KINDS.STOPPED, 'Codex transcript validation was stopped'));
+    if (signal.aborted) abort();
+    else signal.addEventListener('abort', abort, { once: true });
+    const detach = () => signal.removeEventListener('abort', abort);
+    operation.then(value => {
+      detach();
+      resolve(value);
+    }, error => {
+      detach();
+      reject(error);
+    });
+  });
 }
 
-async function closeDirectoryWithDeadline(handle: fs.Dir, options: ScanOptions | null): Promise<void> {
+async function openDirectoryWithAbort(dir: string, signal?: AbortSignal): Promise<fs.Dir> {
+  const opening = fs.promises.opendir(dir);
+  try {
+    return await waitForDirectoryIO(opening, signal);
+  } catch (error) {
+    opening.then(handle => handle.close(), () => undefined).catch(() => undefined);
+    throw error;
+  }
+}
+
+async function closeDirectoryWithDeadline(handle: fs.Dir, options: ScanOptions | null, signal?: AbortSignal): Promise<void> {
   const closing = Promise.resolve().then(() => handle.close());
   closing.catch(() => {
     if (options) options.complete = false;
   });
   try {
     if (options) await awaitWithDeadline(() => closing, options.deadline!);
-    else await closing;
+    else await waitForDirectoryIO(closing, signal);
   } catch {
     if (options) options.complete = false;
   }
@@ -197,20 +226,23 @@ async function closeDirectoryWithDeadline(handle: fs.Dir, options: ScanOptions |
 
 export async function* walkAsync(dir: string, depth = 0, rawOptions: RawValidationOptions = undefined): AsyncGenerator<string> {
   const scan: ScanOptions | null = rawOptions ? normalizeValidationOptions(rawOptions) : null;
+  const deadline = scan?.deadline;
+  const ioSignal = scan?.drainOnAbort ? undefined : scan?.signal;
   const limitReached = () => scan && scan.deadline !== undefined && Date.now() >= scan.deadline;
   if (scan) assertValidationActive(scan);
   if (depth > 5 || limitReached()) return;
   let handle: fs.Dir | undefined;
   try {
-    handle = scan
-      ? await openDirectoryWithDeadline(dir, scan.deadline!)
-      : await fs.promises.opendir(dir);
+    handle = deadline !== undefined
+      ? await openDirectoryWithDeadline(dir, deadline)
+      : await openDirectoryWithAbort(dir, ioSignal);
     for (;;) {
       if (scan) assertValidationActive(scan);
       if (limitReached()) return;
-      const entry = scan
-        ? await awaitWithDeadline(() => handle!.read(), scan.deadline!)
-        : await handle.read();
+      const entry = deadline !== undefined
+        ? await awaitWithDeadline(() => handle!.read(), deadline)
+        : await waitForDirectoryIO(handle.read(), ioSignal);
+      if (scan) assertValidationActive(scan);
       if (!entry) break;
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) yield* walkAsync(full, depth + 1, scan || undefined);
@@ -221,12 +253,31 @@ export async function* walkAsync(dir: string, depth = 0, rawOptions: RawValidati
     if (recoveryKind(error)) throw error;
     return;
   } finally {
-    if (handle) await closeDirectoryWithDeadline(handle, scan);
+    if (handle) await closeDirectoryWithDeadline(handle, deadline === undefined ? null : scan, ioSignal);
   }
 }
 
 function transcriptFilenameMatchesNativeId(file: string, nativeId: string): boolean {
   return path.basename(file).endsWith(`${nativeId}.jsonl`);
+}
+
+async function* sessionCandidates(nativeId: string, root: string, options: RawValidationOptions): AsyncGenerator<string> {
+  for await (const file of walkAsync(root, 0, options)) {
+    if (transcriptFilenameMatchesNativeId(file, nativeId)) yield file;
+  }
+}
+
+export async function findCodexSessionFileAsync(nativeId: string, root: string, signal: AbortSignal): Promise<string | null> {
+  // The caller retires observers immediately but reserves capacity until filesystem cleanup ends.
+  const options = { signal, drainOnAbort: true };
+  for await (const file of sessionCandidates(nativeId, root, options)) {
+    try {
+      if (matchesSessionHeader(await readSessionHeaderAsync(file, options), nativeId)) return file;
+    } catch {
+      assertValidationActive(signal);
+    }
+  }
+  return null;
 }
 
 const CODEX_SESSION_DISCOVERY_TIMEOUT_MS = 5000;
@@ -244,11 +295,8 @@ export async function readCodexSessionIdentityAsync(
   const matches: CodexSessionIdentity[] = [];
   const mismatches: MismatchedCodexSessionIdentity[] = [];
   let fileFailures = 0;
-  for await (const file of walkAsync(root, 0, options)) {
+  for await (const file of sessionCandidates(nativeId, root, options)) {
     assertValidationActive(options);
-    if (!file.includes(nativeId)) continue;
-    if (!transcriptFilenameMatchesNativeId(file, nativeId)) continue;
-    const filenameMatchesNativeId = transcriptFilenameMatchesNativeId(file, nativeId);
     const controller = new AbortController();
     const relayAbort = () => controller.abort();
     options.signal?.addEventListener('abort', relayAbort, { once: true });
@@ -267,13 +315,11 @@ export async function readCodexSessionIdentityAsync(
       const sessionId = typeof payload?.session_id === 'string' ? payload.session_id : null;
       const threadId = typeof payload?.id === 'string' ? payload.id : null;
       if (sessionId && threadId && sessionId !== threadId) {
-        if (filenameMatchesNativeId) {
-          mismatches.push({ mismatch: true, file, sessionId, threadId, workspace: typeof payload?.cwd === 'string' ? payload.cwd : null });
-        }
+        mismatches.push({ mismatch: true, file, sessionId, threadId, workspace: typeof payload?.cwd === 'string' ? payload.cwd : null });
         continue;
       }
       if ((sessionId || threadId) !== nativeId) {
-        if ((sessionId || threadId) && filenameMatchesNativeId) {
+        if (sessionId || threadId) {
           mismatches.push({ mismatch: true, file, sessionId, threadId, workspace: typeof payload?.cwd === 'string' ? payload.cwd : null });
         }
         continue;
@@ -332,18 +378,28 @@ function readSessionHeader(file: string): string {
   }
 }
 
+function matchesSessionHeader(header: string, nativeId: string): boolean {
+  const row = JSON.parse(header) as { type?: unknown; payload?: unknown };
+  if (row.type !== 'session_meta') return false;
+  const payload = row.payload && typeof row.payload === 'object' ? row.payload as Record<string, unknown> : {};
+  const sessionId = typeof payload.session_id === 'string' ? payload.session_id : null;
+  const threadId = typeof payload.id === 'string' ? payload.id : null;
+  return !(sessionId && threadId && sessionId !== threadId) && (sessionId || threadId) === nativeId;
+}
+
+export function matchesTranscriptFile(file: string, nativeId: string): boolean {
+  try {
+    return fs.lstatSync(file).isFile() && matchesSessionHeader(readSessionHeader(file), nativeId);
+  } catch {
+    return false;
+  }
+}
+
 export function findCodexSessionFile(nativeId: string, root = sessionRoot()): string | null {
   for (const file of walk(root)) {
-    if (!file.includes(nativeId)) continue;
     if (!transcriptFilenameMatchesNativeId(file, nativeId)) continue;
     try {
-      const row = JSON.parse(readSessionHeader(file)) as { type?: unknown; payload?: unknown };
-      if (row.type !== 'session_meta') continue;
-      const payload = row.payload && typeof row.payload === 'object' ? row.payload as Record<string, unknown> : {};
-      const sessionId = typeof payload.session_id === 'string' ? payload.session_id : null;
-      const threadId = typeof payload.id === 'string' ? payload.id : null;
-      if (sessionId && threadId && sessionId !== threadId) continue;
-      if ((sessionId || threadId) === nativeId) return file;
+      if (matchesSessionHeader(readSessionHeader(file), nativeId)) return file;
     } catch {}
   }
   return null;

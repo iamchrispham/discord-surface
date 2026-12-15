@@ -7,6 +7,7 @@ const { classifyTransportReceiptError } = require('./transport-receipts');
 const { createNoticeRetrySchedule } = require('./notice-retry-schedule');
 const { deletedDecisionThread } = require('../state/decision-failure-notice');
 const { FAILED_NOTICE_TRIES } = require('../state/notice-retries');
+const { TranscriptSearchTimeout } = require('../../dist/native/transcript-search');
 
 const NOTICE_REASON_LIMIT = 300;
 const SQLITE_BUSY = 5;
@@ -260,7 +261,8 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, readNoticeHi
 
   function noteNotSubmitted(message, outcome) {
     // Marked before any store read, so a read that throws cannot lose the refusal.
-    const queued = outcome.noAnswer !== true && queuedRetries.get(message.id);
+    const searchTimedOut = outcome.error instanceof TranscriptSearchTimeout;
+    const queued = !searchTimedOut && outcome.noAnswer !== true && queuedRetries.get(message.id);
     if (queued) queued.refused = true;
     const held = notSubmittedRow(state, message.id, outcome);
     if (stopping()) return;
@@ -270,7 +272,7 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, readNoticeHi
     }
     if (held?.state !== MESSAGE_STATES.ACCEPTED) return;
     // A listener refusal below its limit is tried again on the timer, with no notice until it ends the message.
-    if (outcome.retryRefusal === true) return queueRetry(message, outcome);
+    if (searchTimedOut || outcome.retryRefusal === true) return queueRetry(message, outcome);
     if (!FOLLOW_UP_PROVIDERS.includes(held.provider)) return;
     sendNotice(message, outcome);
     if (outcome.noAnswer === true) queueRetry(message, outcome);

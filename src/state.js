@@ -8,6 +8,7 @@ const createConductorCustodyHandlers = (...args) => require('./state/conductor-c
 const createMessageDispatchHandlers = (...args) => require('./state/message-dispatch').createMessageDispatchHandlers(...args);
 const createTransportReceiptHandlers = (...args) => require('./state/transport-receipts').createTransportReceiptHandlers(...args);
 const { createReadinessHandlers } = require('./state/readiness');
+const connectionReport = () => require('./state/connection-report');
 const { createStatusHistoryHandlers } = require('./state/status-history');
 const { OUT_OF_RANGE_ROWS, rowsListingOutOfRange } = require('./state/out-of-range-rows');
 const { createConfigurationHandlers } = require('./state/configuration');
@@ -18,7 +19,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { assertNoStoreMaintenance } = require('./state/maintenance-lock');
-const { BUSY_TIMEOUT_MS, openStore, refuseNonRegularStoreFiles } = require('./state/store-open');
+const { BUSY_TIMEOUT_MS, openStore, refuseNonRegularStoreFiles, storeRecoveryRequired } = require('./state/store-open');
 const { normalizeAttachments } = require('./attachments');
 const { deserializeReplyContext } = require('./reply-context');
 const { ORDINARY_RECEIPT_KINDS } = require('./ordinary/constants');
@@ -579,6 +580,9 @@ class SurfaceState {
       if (initializeFile) fs.chmodSync(dbPath, 0o600);
     } catch (error) {
       try { this.db?.close(); } catch {}
+      // A read-only open without a deadline makes its first read here, after the maintenance check.
+      const recovery = readOnly && storeRecoveryRequired(error, dbPath);
+      if (recovery) throw recovery;
       throw new StateCorruptError(`state database is not usable: ${error.message}`, { cause: error });
     }
     this.dbPath = dbPath;
@@ -905,8 +909,8 @@ class SurfaceState {
     return townHallJournalHandlers.expireTownHallHolds(this, holds);
   }
 
-  withdrawTownHallBroadcast(source, broadcastId) {
-    return townHallJournalHandlers.withdrawTownHallBroadcast(this, MESSAGE_STATES, source, broadcastId);
+  withdrawTownHallBroadcast(source, broadcastId, parentChannelId) {
+    return townHallJournalHandlers.withdrawTownHallBroadcast(this, MESSAGE_STATES, source, broadcastId, parentChannelId);
   }
 
   reserveTownHallPublication(...args) {
@@ -1563,6 +1567,8 @@ class SurfaceState {
     return directPostHandlers.excludeDirectPost(this, event);
   }
   recoveryCandidates(before = null) { return messageRecoveryHandlers.recoveryCandidates.apply(this, arguments); }
+
+  undispatchedResendApprovals(messageIds) { return messageRecoveryHandlers.undispatchedResendApprovals.apply(this, arguments); }
   reconcileAcceptedNotExecuted(input) { return messageRecoveryHandlers.reconcileAcceptedNotExecuted.apply(this, arguments); }
 
   reconcileUncertain(messageId, resolution) { return messageRecoveryHandlers.reconcileUncertain.apply(this, arguments); }
@@ -1614,6 +1620,14 @@ class SurfaceState {
   statusHistory() {
     return statusHistoryHandlers.statusHistory.apply(this, arguments);
   }
+
+  readConnectionReportValue() { return connectionReport().readConnectionReportValue.call(this); }
+
+  saveConnectionReport(report, writer, options) { return connectionReport().saveConnectionReport.call(this, report, writer, options); }
+
+  removeConnectionReport(value) { return connectionReport().removeConnectionReport.call(this, value); }
+
+  gatewayStatusWithConnectionReport(runtime) { return connectionReport().gatewayStatusWithConnectionReport.call(this, runtime); }
 
   listReceipts(unreadable) {
     return rowsListingOutOfRange(this.db, 'SELECT * FROM receipts ORDER BY id', [], unreadable, OUT_OF_RANGE_ROWS.RECEIPT);

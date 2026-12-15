@@ -41,17 +41,27 @@ if the handoff has ended. The startup scan uses the full recovery timeout and ca
 before normal recovery begins if Discord does not respond. A scan deadline in the log followed
 by a fast recovery pass is a reason to revisit that scan budget. For a thread older than the
 marker, an eligible live message starts enrollment at the earliest eligible held message.
-The Gateway saves one restart record per held thread before attempting enrollment. The record
-contains Discord IDs and the parent binding generation. If the Gateway stops before enrollment,
+The Gateway saves one restart record per held thread before attempting enrollment. It records
+up to 100 exact Discord message IDs and their binding generations, the same limit as the
+in-memory queue. Further arrivals extend an inclusive range for their receiving generation.
+The record holds up to 100 ranges and 15,666 UTF-8 bytes of JSON. If a new generation needs a
+range at capacity, the two oldest ranges merge with unknown provenance. The merged range
+is dropped after an unfenced change. A range applies its generation's outcome to every ID
+it covers, including messages that were missed on arrival. A dropped range leaves one
+receipt with its first and last IDs, and history skips messages covered by that receipt.
+Eligible overflow is read from thread history when enrollment succeeds. Repeated arrivals
+in the same generation update the range endpoints without growing the list.
+If the Gateway stops before enrollment,
 the next successful active-thread scan uses the record to read forward from the first eligible
 held message. A later live message also uses the saved boundary. Missing or archived threads can
 keep their records until they are found again or the store needs the slot. The Gateway discards
 records for confirmed deletions, disqualified threads, and unbound parents. It also discards
 unreadable records, including invalid JSON, invalid fields and empty thread IDs, and logs the
 record key without its contents. The current binding fence still excludes older messages.
-A binding change without a recorded fence discards the prior restart record, while a Gateway
-that keeps running can still deliver the message held in memory to the next session
-([#709](https://github.com/iamchrispham/discord-surface/issues/709)).
+A binding change without a recorded fence drops messages held under the previous generation
+while the Gateway runs. After a restart the same rule applies to messages with a saved hold.
+An older restart record with no generation cannot authorize delivery across an unfenced change.
+Older records that contain only the first and last held IDs can record a discarded range.
 
 Rebind and handoff post a short-lived Discord message as a fence. The command has 30 seconds
 from Discord login to read the channel, post the fence and check any required history.
@@ -70,8 +80,14 @@ For a thread waiting to enroll,
 messages posted after the fence belong to the new binding, including those posted before
 the change is saved. This applies to held messages, late arrivals and history. A legacy
 transition without a recorded fence uses the marker and the first eligible live message.
-The Gateway drops and logs each held message at or before the fence, including on a
-same-session rebind. The message stays in Discord and the operator can send it again. If
+The Gateway drops each held message at or before the fence, including on a same-session
+rebind. A drop leaves a log entry and a `thread-held-drop` receipt with the message, parent
+channel, thread, held and current generations, and reason. History recovery and
+repeated events use that receipt to exclude the message without recording another rejection.
+The Gateway reads the parent's held-drop receipts once per reconciliation. The existing
+parent and receipt-kind index excludes ordinary refusals from that lookup.
+The message stays in Discord, and the operator can send
+it again. The Gateway sends no notice to the thread. If
 eligible messages belong to a discoverable thread, the binding change wakes the Gateway and
 it reads that parent's active threads and their history without waiting for another Discord
 event. This covers reactivation after unbind and handoff, even if the Gateway never held the
@@ -178,19 +194,27 @@ missing from a resumed session's replay, the message can wait for the next listi
 Post another message to trigger enrollment, or restart the Gateway to list active threads again.
 The discovery marker still applies. If the thread is too old for discovery, resend the missed
 message after `thread-enroll` has made the route ready.
-An unbind on its own leaves
-the held messages without a destination. The Gateway names them when it next handles the
-list or stops.
+An unbind on its own leaves the held messages without a destination. The store records
+the drops and clears the saved holds. The receipts also keep the messages from reaching
+a later binding through memory or history.
 
 A thread holds at most 100 messages in memory. The Gateway logs messages past that limit and
-can read them from Discord history. The store holds at most 100 restart records. At capacity,
-a new thread's record replaces the one whose latest message has the oldest ID. The Gateway logs
-the evicted thread and its earliest message ID. The evicted thread can lose restart recovery.
-Updating a thread's existing record leaves the other records in place. If the write fails,
-the Gateway logs the failure and can still enroll while it runs. When 100 outstanding threads
-hold memory slots, it schedules a discovery scan for that parent.
-An older thread without a restart record can miss its first message if the Gateway stops before
-enrollment. Once enrollment commits, the thread's history cursor takes over and repeated Discord
+can read them from Discord history. The store holds at most 100 restart records. When a 101st
+thread needs a record, its record replaces the one whose latest message has the oldest ID.
+The Gateway logs the eviction or any failed save and keeps messages already held in memory
+with their original generation. Updating an existing record leaves the other records in place.
+When 100 outstanding threads hold memory slots, an additional thread's message schedules a
+discovery scan for that parent.
+
+After a restart, a message whose record was evicted or never saved follows the ordinary
+thread history rules. Its previous generation is unavailable unless a drop was already
+recorded. An older thread can miss the message if the later enrollment cutoff excludes it.
+Otherwise, the history read can deliver it to the successor after a binding change without
+a recorded fence, while a Gateway that kept running would drop it. No command makes such a
+change. This difference requires a restart, an evicted or failed save, and a binding change
+without a recorded fence. A recorded fence still limits history.
+
+Once enrollment commits, the thread's history cursor takes over and repeated Discord
 events for messages already taken in are deduplicated. Recovery after a restart depends on Discord
 history returning the held message. Threads created by anyone
 else or by a bot, private threads, forum posts, and threads under an unbound or inactive channel
@@ -515,8 +539,40 @@ write-ahead log that is not a regular file is refused before the child starts, a
 `status` includes a `gateway` process object. Its `state` is `running` only when the runtime PID
 file and the matching `ps` command identify this adapter and state directory. `stopped` means no
 PID file exists, `stale` means the recorded process is gone, and `unknown` means the PID file or
-owner identity cannot be verified. A `running` process reports `connection: unverified-live`. It
-does not claim a Discord connection.
+owner identity cannot be verified. A running process without a saved report still shows
+`connection: unverified-live`.
+
+Both `status` and `status --all` show `gateway.lastConnectionReport` when a valid report is
+saved. It contains the Gateway's last reported `state` (`connected` or `disconnected`) and
+`since` time in UTC. `stale: true` means the writer could not be verified as the running
+Gateway. This can happen after a crash or a restart. A clean stop removes its last report if
+it still owns the row and the store accepts the write. If the store refuses the removal, the
+Gateway still stops and status marks the retained report stale.
+
+The Gateway logs `<time> Discord Gateway disconnected` when it detects a lost connection
+and `<time> Discord Gateway ready` when it connects or resumes. During an outage it logs
+`<time> Discord Gateway still disconnected for <hours>h (since <time>)` at most once an
+hour. This works without bindings. If saving fails, the Gateway logs the first save failure for
+that state and retries after one second. After each retry fails, it doubles the wait up to one
+minute. A connection transition replaces the pending observation and saves immediately. If
+that save fails, its first retry waits one second.
+
+Before login, the Gateway reads the saved value as its baseline. An absent row counts as a
+successful read. If the store is locked at startup, the first save attempt or retry that can
+read it takes the baseline. Each successful save advances the baseline to the value just
+written. A retry or hourly refresh saves if the row still matches the baseline, is absent,
+or does not contain a valid report. A retry ends when it saves or finds a valid report that
+differs from the baseline. Stop or failed startup cancels pending saves and discards the
+baseline. Cleanup can remove only the value this Gateway last saved.
+
+When two Gateways share one store, a delayed first save can replace the other Gateway's report
+once if that report is the first value it can read.
+
+<!-- The full test run for this issue #718 revision is pending. -->
+
+If another process holds a write lock that prevents the store from opening, both status modes
+report `state database is not usable: database is locked`. Once the store can be read, both
+modes show the last successfully saved observation.
 
 If a Discord disconnect interrupts startup intake recovery and causes it to fail, `run` prints
 `Discord disconnected during startup intake recovery` on stderr and exits with a nonzero code.
@@ -553,6 +609,46 @@ and an error naming the column and its value. One unreadable decision receipt hi
 decision history is read as a whole. A receipt or resolved message older than the window needs
 `status --all`, which takes no value and prints every message, receipt and courier delivery. On a
 store that has run for months that is hundreds of megabytes, so redirect it to a file.
+
+The Gateway shares one asynchronous transcript search and retry schedule across messages
+waiting for the same Codex session and root. The first search starts immediately when a place
+is free. Each Gateway allows one pending search operation per folder and two across different
+folders. If either limit is reached, the search joins the line. When a read returns or throws
+and its handles close, the first queued search whose folder is free starts in the same turn.
+Waiting in line leaves the search count and retry schedule alone.
+
+After a miss the Gateway waits 250 ms, then doubles the wait after each miss up to 60 seconds.
+A found file, a changed root or a rebound session resets the schedule. When a search finds the
+file, it wakes every waiting observer immediately. When the last observer leaves or the session
+is rebound, its observer search retires and leaves the line. Pending filesystem work keeps its
+place until it returns and its handles close. The Gateway discards a retired search's result.
+Two unanswered folders can pause searches in other folders until one answers or the Gateway
+restarts.
+
+A dispatch that needs a search joins the same line. It has five seconds in total to wait for a
+place and run its own search for a fresh cursor. If the search finishes in time, the Gateway
+checks custody and stores the cursor before sending. If the deadline expires, the Gateway
+sends nothing and returns the message to `accepted`. The existing recovery retries it with a
+fresh cursor when it can read the folder. A late result cannot send the expired dispatch.
+
+After one minute without a transcript, `status` and `status --all`
+show it under `readiness.missingTranscripts`, with the provider, native ID, root, first missing
+time, search count, next search time and number of submitted messages waiting. The note appears
+even when a search is pending or in line. Once a note exists, a retry still in line or pending
+after five seconds updates it with the current search count, the relevant folder guidance and
+a next search time of `null`. A retry that returns sooner uses the usual note update.
+The Gateway stores one readiness record for the session and removes it when it finds the file or stops
+watching the session. If removal fails, it retries on the next search, within 60 seconds
+if no search is due, and at Gateway stop. Startup clears the saved records. If a second
+Gateway starts on the same store, the Gateway still watching a missing session restores
+its record at its next search.
+
+The note gives one of three actions.
+
+- **This session's folder is not answering.** Check that its root is reachable from the Gateway host.
+- **This session's search is paused because two other session folders are not answering.** Check the two named sessions' folders from the Gateway host. The Gateway retries automatically.
+- **Restore the original transcript.** If available, put it back at the listed root. If the session is gone, no recover command settles an already-submitted message.
+The Gateway retries automatically and restores the ordinary guidance when a search finishes without finding the file.
 
 When recovery cannot record an answer from a deleted thread, both `status` and `status --all`
 include it in `failedDeletedDecisionAnswers` while the click's original binding is active.
@@ -664,6 +760,28 @@ SIGKILL, so a shell reports exit status 137. `courier-input` prints
 `discord-surface: courier database read timed out after 15000 ms` and exits 1. Every other
 command opens the store read-write with no limit, the Gateway included, and can then wait until
 it is stopped. Ctrl-C or a signal to its process stops it, and the store is unchanged.
+
+### A journal left by an interrupted write
+
+When SQLite needs to roll back a journal left by an interrupted write, a read-only command
+such as `peer-result` or `courier-input` prints a line like this and exits 1. Only that case
+prints it: a store another process holds locked, a corrupt or unreadable store file, another
+schema version or a missing store keep their own messages.
+
+```text
+discord-surface: the store could not be opened: /path/to/surface.sqlite-journal was left by an interrupted write. Run `discord-surface status` on the same store to recover it (the store file must be writable)
+```
+
+The read-only command leaves the store and its files as they were. Run
+`discord-surface status` with the same `--db` or `--state-dir` if you set one, then retry
+the read. Starting the Gateway on the same store also lets SQLite roll back the journal.
+The rollback writes to the store file, so while that file is read-only `status` fails with
+`discord-surface: state database is not usable: attempt to write a readonly database` and the
+journal stays. Make the store file writable, then run `status` again.
+`compact-store` opens the store for writing before its read-only checks, so SQLite rolls the
+journal back there first. While `compact-store` runs, `courier-input` reports
+`store maintenance is running` before it reads the store, as it does for any other store, and
+`peer-result`, which reads the store before that check, can still print the journal line.
 
 ### Claude Channels configuration
 
@@ -1264,10 +1382,37 @@ with one of these values:
 - `not_submitted` returns the message to the queue when evidence confirms it never arrived. The
   Gateway retries it in message ID order, even when a later uncertain message is holding its own
   successors. Messages delivered during a release have already gone ahead of the retry.
-  If the wake is lost while later messages wait behind a hold, the running Gateway starts the
-  earlier resend on its next hold check, at most 60 seconds later. With the wake lost and nothing
-  else queued, the resend waits for the next reconciliation as before.
-  See [issue #730](https://github.com/iamchrispham/discord-surface/issues/730).
+  A received wake starts reconciliation immediately. If the wake is lost, the acknowledgment
+  watcher finds the approval on its next successful receipt read and schedules a session check,
+  even when no other message is queued. With an idle watcher, a ready session and an available
+  transport, the first dispatch check is due about 1.05 seconds after the file notice
+  (`ACK_WATCH_SETTLE_MS` plus `HANDOFF_INITIAL_DELAY_MS`).
+
+  If the watcher is sending acknowledgments, it finishes that pass before reading again.
+  After a successful pass with more work, the next read is due within `ACK_WATCH_SETTLE_MS`
+  of completion, sooner if a read was already scheduled. An acknowledgment with a pending
+  retry can also trigger a read when its saved `retryAt` comes due.
+
+  A failed receipt read or acknowledgment pass starts drain backoff at one second (`rearmMs`).
+  Consecutive failures double it up to 60 seconds (`ACK_DRAIN_MAX_BACKOFF_MS`). A timer or
+  file notice during that interval waits for the remaining backoff. A successful read finds
+  the approval and schedules the session check. A subsequent failure starts another backoff.
+
+  If the store folder watch reports an error, it closes and file notices can be missed.
+  Reattachment starts after one second (`rearmMs`). The delay doubles on each failure up to
+  60 seconds and resets on a notice from the current watch. Successful attachment schedules
+  a receipt read within `ACK_WATCH_SETTLE_MS`, subject to drain backoff. A failed setup also
+  schedules a receipt read after the current reattachment delay, subject to drain backoff.
+  A read already due sooner can find the approval first. Startup also schedules a receipt read.
+  These waits can extend past a minute from approval.
+
+  If the session or transport is unready, the approval stays queued until a later session check
+  or ordinary recovery sees a ready route. The check interval doubles up to 60 seconds
+  (`HANDOFF_MAX_DELAY_MS`). Readiness has no deadline. A stopped Gateway checks at startup.
+  The resend check uses the pending reconciliation pass a received wake also runs.
+  The pass can send ready, authorized saved decisions from other sessions.
+  Until dispatch starts, `status --message-id ID` shows `accepted`. When dispatch starts or the
+  message leaves the queue, the Gateway stops checking that approval.
 - `hold_released` allows later messages through in order while the original delivery stays uncertain.
   It does not resend the original. If the original never arrived, the session works on later
   messages without it. Only the operator can release the hold. A repeated release keeps its first
@@ -1283,7 +1428,9 @@ described under [A store file that is not a regular file](#a-store-file-that-is-
 The command saves the resolution before requesting a wake. The running Gateway must advertise
 `message-settlement-wake-v1` for the two settlement resolutions or `message-hold-release-wake-v1`
 for a release. `gatewayWake.requested` reports whether it sent the signal. A compatible Gateway
-rechecks waiting messages within 60 seconds or reads the resolution at startup if it was stopped.
+rechecks waiting messages on its session check or reads the resolution at startup if it was stopped.
+The acknowledgment watcher and session checks above determine the wait for an isolated
+`not_submitted` approval.
 An earlier Gateway keeps holding the uncertain message. Upgrade and restart that Gateway for a release
 to take effect. Restart a Gateway without settlement wake support after a `not_submitted` resolution
 to move waiting messages.
@@ -1336,6 +1483,20 @@ that reports an instance identity so the listener can pass the check. The offer 
 listener instance that passed the check. A replacement that supports addressed offers refuses
 it. A replacement from an earlier release that lacks address support, including one that
 reports no instance identity, can accept it.
+
+The session sees a Gateway line with the Discord request time in UTC, the elapsed time,
+and whether the offer is a repeat. The Gateway adds it on every repeat and on a first
+offer more than 10 minutes after the request was sent, when the Discord ID supplies a
+time and the line fits the existing transport size limit. The time comes from the
+Discord ID. It is independent of when the Gateway recorded the request.
+
+A file-based listener started from an earlier release does not show the age line.
+A session sees the line on eligible offers from the moment its file-based listener
+runs this release.
+
+There is no age limit. A request can still matter months later, and dropping it by
+age could lose it without anyone knowing. Check whether an older or repeated request
+still applies before acting. Ask the sender if that is unclear.
 
 Listeners that support repeat suppression remember the last 64 notification entries. They
 suppress a repeat for the same message and generation while they remember it. If that entry
@@ -2269,9 +2430,11 @@ content reuses custody. Changing the destination or content under that key is re
 must fit in one Discord message, including its signed address envelope. Oversized input fails
 before posting. The optional `--agent-presentation` flag accepts `legacy` (the default) or
 `attachment-v1`. Use `--agent-presentation attachment-v1` only when the receiver has opted into
-the attachment transport. Discord then receives a short readable preview and the exact signed
-packet as one `agent-message.tether` attachment. The native Discord rendering of that attachment
-still needs verification with a real Discord client before enabling the mode for a receiver.
+the attachment transport. Discord receives a single-line preview that shows hidden characters as
+Unicode escapes and turns whitespace such as tabs and line breaks into spaces. The excerpt is
+limited to 240 characters after escaping, with an ellipsis when truncated. Discord also receives
+the exact signed packet as one `agent-message.tether` attachment. The native Discord rendering of
+that attachment still needs verification with a real Discord client before enabling the mode for a receiver.
 Legacy JSON posting remains the release default and is used when the flag is omitted.
 
 `--agent-thread-id` selects one already enrolled public child under the supplied `--channel-id`
@@ -2364,6 +2527,19 @@ can read or update your broadcast, and 1 on refusal or failure.
 If progress cannot be read after a withdrawal is saved, the command still
 prints the saved withdrawal and its recipient results, then exits 1.
 
+If the source thread was deleted, the original sender can still use
+`town-hall-status` and `town-hall-withdraw` with the same caller flags, deleted
+thread ID and broadcast ID. The current binding must match the provider, session
+ID and generation saved with the broadcast. The deleted thread must belong to
+that binding's channel because the same session bound on another channel can
+derive the same broadcast key. Both commands return `sourceThreadDeleted: true`.
+
+`town-hall-send` stops after source deletion. An unposted child stays unposted.
+On the next intake or retry, a posted or held child is refused as `source-unbound`.
+An already accepted child can still reach its session unless withdrawn or expired.
+If an acknowledged child tries to send a result to the deleted thread, the result
+is recorded as `not_sent`.
+
 | Recipient state | Meaning |
 | --- | --- |
 | Planned | The saved plan names the recipient. Rerun the send to post the child, or withdraw the broadcast. |
@@ -2409,32 +2585,38 @@ supports town hall deadlines and withdrawal.
 
 `status` and `status --all` list unfinished broadcasts of any age under
 `townHallBroadcasts`, with recipient counts by state and whether a post needs
-`recover`. Before withdrawal or expiry, a broadcast stays listed until every
-recipient is completed or ended. After withdrawal or expiry, only an acknowledged
-recipient, a possibly delivered child, or a child whose post outcome is unknown
-keeps it listed. An unreadable broadcast is listed alongside the readable ones.
+`recover`. An entry for an active broadcast with a deleted source includes
+`sourceThreadDeleted: true` and `withdrawCommand: "town-hall-withdraw"`.
+Before withdrawal or expiry, a broadcast stays listed until every recipient is
+completed or ended. An unreadable broadcast is listed alongside the readable ones.
 
 The table shows whether the recipient keeps a broadcast listed when every other
 recipient is completed.
 
-| Recipient state | Active | Withdrawn | Expired |
-| --- | --- | --- | --- |
-| Planned | Yes | N/A | N/A |
-| Posted | Yes | N/A | N/A |
-| Not sent | Yes | N/A | N/A |
-| Outcome unknown | Yes | Yes | Yes |
-| Held | Yes | N/A | N/A |
-| Accepted | Yes | N/A | N/A |
-| Possibly delivered | Yes | Yes | Yes |
-| Submitted | Yes | No | No |
-| Acknowledged | Yes | Yes | Yes |
-| Completed | No | No | No |
-| Ended | No | No | No |
+| Recipient state | Live source, active | Live source, withdrawn | Live source, expired | Deleted source, active | Deleted source, withdrawn | Deleted source, expired |
+| --- | --- | --- | --- | --- | --- | --- |
+| Planned | Yes | N/A | N/A | Yes | N/A | N/A |
+| Posted | Yes | N/A | N/A | Yes | N/A | N/A |
+| Not sent | Yes | N/A | N/A | Yes | N/A | N/A |
+| Outcome unknown | Yes | Yes | Yes | Yes | Yes | Yes |
+| Held | Yes | N/A | N/A | Yes | N/A | N/A |
+| Accepted | Yes | N/A | N/A | Yes | N/A | N/A |
+| Possibly delivered | Yes | Yes | Yes | Yes | Yes | Yes |
+| Possibly delivered because the row is unreadable | Yes | No | No | Yes | No | No |
+| Submitted | Yes | No | No | Yes | No | No |
+| Acknowledged | Yes | Yes | Yes | Yes | No | No |
+| Completed | No | No | No | No | No | No |
+| Ended | No | No | No | No | No | No |
 
 In the N/A cases, `town-hall-status` shows the recipient as ended. Withdrawing
 a broadcast clears it from `status` if its only unfinished children are
 submitted. Those recipients can still acknowledge the instruction and send a
 result to the sender's session. `town-hall-status` still shows their progress.
+
+After withdrawal or expiry, an unreadable child or an acknowledged child with
+a deleted source can leave the aggregate list while its session is still working.
+`town-hall-status` still shows those recipients, and `status` and `status --all`
+still report unreadable message rows under `window.unreadable`.
 
 ### Town hall intake
 

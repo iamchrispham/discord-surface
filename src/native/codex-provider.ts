@@ -1,5 +1,5 @@
 import * as path from 'node:path';
-import { observeCodexReply, readInitialCursor } from './observation';
+import { observeCodexReply, readInitialCursorAsync } from './observation';
 import { asNativeError } from './errors';
 import { DISPATCH_STATUSES } from './contracts';
 import { runCodex } from './codex-queue';
@@ -20,6 +20,7 @@ import type {
 } from './contracts';
 import { codexHomeForSessionRoot, sessionRoot } from '../native-transcript';
 import { codexPrompt, courierForwardingPrompt } from './prompts';
+import { TranscriptSearchTimeout } from './transcript-search';
 
 const { validateNativeId } = require('../../src/state') as NativeStateExports;
 
@@ -56,7 +57,9 @@ export class CodexProvider implements NativeProvider {
     this.courierInputFor = courierInputFor;
   }
 
-  async dispatch(message: NativeMessage, { onCursor, stopSignal }: DispatchOptions = {}): Promise<DispatchOutcome> {
+  async dispatch(message: NativeMessage, {
+    onCursor, stopSignal, transcriptSearch, assertCurrent, repeatOffer
+  }: DispatchOptions = {}): Promise<DispatchOutcome> {
     // These checks fail the same way on every try, so they are refusals.
     try { validateNativeId(message.nativeId); } catch (error) {
       return { status: DISPATCH_STATUSES.NOT_SUBMITTED, error: asNativeError(error), refused: true };
@@ -66,15 +69,33 @@ export class CodexProvider implements NativeProvider {
     try { codexHome = codexHomeForSessionRoot(root); } catch (error) {
       return { status: DISPATCH_STATUSES.NOT_SUBMITTED, error: asNativeError(error), refused: true };
     }
-    const cursor = readInitialCursor(message.nativeId, root);
+    let cursor;
+    try {
+      cursor = await readInitialCursorAsync(message.nativeId, root, { transcriptSearch, signal: stopSignal, binding: message });
+    } catch (error) {
+      if (!(error instanceof TranscriptSearchTimeout)) throw error;
+      return { status: DISPATCH_STATUSES.NOT_SUBMITTED, error: asNativeError(error) };
+    }
+    if (stopSignal?.aborted) {
+      return { status: DISPATCH_STATUSES.NOT_SUBMITTED, error: new Error('Codex dispatch stopped before queue submission'), stopped: true };
+    }
+    if (!cursor) {
+      return { status: DISPATCH_STATUSES.NOT_SUBMITTED, error: new Error('Transcript search is busy') };
+    }
     // Codex has not run, so a cursor that could not be stored leaves the message to be sent again.
     try {
       const stored = onCursor?.(cursor);
-      if (stored instanceof Promise) await stored;
+      if (stored instanceof Promise) {
+        await stored;
+        assertCurrent?.();
+      }
     } catch (error) {
       return { status: DISPATCH_STATUSES.NOT_SUBMITTED, error: asNativeError(error) };
     }
-    const text = codexPrompt(message, this.acknowledgmentFor?.(message), this.completionFor?.(message));
+    if (stopSignal?.aborted) {
+      return { status: DISPATCH_STATUSES.NOT_SUBMITTED, error: new Error('Codex dispatch stopped before queue submission'), stopped: true };
+    }
+    const text = codexPrompt(message, this.acknowledgmentFor?.(message), this.completionFor?.(message), { repeatOffer });
     const result = await this.run(this.command, { threadId: message.nativeId, text }, {
       cwd: message.workspace,
       env: { ...process.env, CODEX_HOME: codexHome },
@@ -117,6 +138,7 @@ export class CodexProvider implements NativeProvider {
   observe(message: NativeMessage, outcome: ObserveOutcome, options: ObserveCodexOptions = {}): Promise<CodexObservation> {
     return observeCodexReply(message.nativeId, outcome.cursor || message.observerCursor, {
       ...options,
+      binding: message,
       marker: `[[discord-surface:${message.id}]]`,
       root: message.sessionRoot || this.root,
       resolveRoot: typeof options.resolveRoot === 'function' ? () => (options.resolveRoot as () => string | null | undefined)() || this.root : undefined

@@ -140,10 +140,11 @@ function createRuntimeLifecycle({ openState, pathsFor, SurfaceState, resolveCour
       if (stopping || !startupLock) return;
       const courierRoute = resolveCourierRoute(state, args);
       state.recoverAfterRestart();
-      writePid(paths.pid, config.guildId, paths.stateDir, paths.db, courierRoute?.routeId || null);
+      const runtimeIdentity = writePid(paths.pid, config.guildId, paths.stateDir, paths.db, courierRoute?.routeId || null);
       gateway = new DiscordGateway({
         state,
         stateDir: paths.stateDir,
+        runtimeIdentity,
         observeOptions: { timeoutMs: Number(args['reply-timeout-ms'] || 120000) },
         logger: message => process.stderr.write(`discord-surface: ${message}\n`),
         onReady: () => bindingWake.start(),
