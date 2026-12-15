@@ -97,7 +97,7 @@ export interface DecisionConsumerState {
   listDecisionAnswersFromRetiredThreads?(): DecisionClick[];
   decisionRecoveryWork?(channelIds: Set<string> | null, retiredOnly: boolean): DecisionRecoveryClicks;
   recordDeletedAnswerFailure?(answer: RetiredDecisionAnswer, error: unknown, now: number): DeletedAnswerFailureReport;
-  retireDeletedAnswerFailures?(): DeletedAnswerRetirement[];
+  retireDeletedAnswerFailures?(channelId?: string, onUnreadableNotice?: () => void): DeletedAnswerRetirement[];
 }
 
 export interface DecisionProjectionInput {
@@ -575,7 +575,8 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
       .map(click => ({ click, threadDeletedAt: click.updatedAt, presentation: state.getDecisionPresentation(click.presentationId) })) ?? [];
     if (!channelIds) retry?.retain(new Set(retired.map(({ click }) => click.interactionId)));
     try {
-      for (const retirement of state.retireDeletedAnswerFailures?.() ?? []) logRetirement(retirement);
+      const retirements = state.retireDeletedAnswerFailures?.(undefined, () => log('Some unrecorded answer notice reservations were unreadable')) ?? [];
+      for (const retirement of retirements) logRetirement(retirement);
     } catch (error) { log(`Could not clear retired decision answer failures: ${decisionFailureText(error)}`); }
     for (const item of retired) if (inScope(item.click)) await recoverRetired(item, signal);
     // The saved click stays pending, so the caller's hand-off runs the recovery again once every other click had its turn.

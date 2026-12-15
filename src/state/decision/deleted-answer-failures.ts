@@ -1,6 +1,6 @@
 import { escapeCodePoint, isHiddenCodePoint } from '../../hidden-characters';
 import { caughtText } from '../../discord/recovery-fetch';
-import { activeBindingMatches, bindingIdentity, type BindingIdentity } from '../interaction/origin';
+import { activeBindingMatches, bindingIdentity, parseJson, validText, type BindingIdentity } from '../interaction/origin';
 import { DECISION_RECEIPT_KINDS, type DecisionBinding, type DecisionClick, type DecisionStateStore, type RetiredDecisionAnswer } from './types';
 
 const PREFIX = 'deleted-decision-answer-failure:';
@@ -13,6 +13,7 @@ const NOTICE_STATE = {
   RESERVED: 'reserved', POSTED: 'posted', UNKNOWN: 'unknown', RETRYING: 'retrying', EXHAUSTED: 'exhausted'
 } as const;
 type NoticeState = typeof NOTICE_STATE[keyof typeof NOTICE_STATE];
+const UNREADABLE_NOTICE = 'unreadable';
 
 interface Notice {
   binding: BindingIdentity;
@@ -107,9 +108,24 @@ function answerIsRecorded(state: DecisionStateStore, id: string): boolean {
   return state.db.prepare(`SELECT 1 WHERE ${answered('?')}`).all(DECISION_RECEIPT_KINDS.CANONICAL_IMPORT, id).length > 0;
 }
 
-function readNotice(state: DecisionStateStore, id: string): Notice | null {
+function noticeFrom(value: unknown): Notice | typeof UNREADABLE_NOTICE {
+  const { binding, tries, attemptedAt, retryAt, state } = parseJson(value) as Partial<Notice>;
+  const optionalText = (text: unknown, max: number) => text == null || validText(text, max);
+  if (binding?.active !== true || !validText(binding.channelId) || !validText(binding.guildId) ||
+      !validText(binding.provider, 64) || !validText(binding.nativeId, 256) ||
+      !Number.isSafeInteger(binding.generation) || binding.generation < 1 ||
+      !optionalText(binding.sessionRoot, 4096) || !optionalText(binding.conductorId, 512) ||
+      !optionalText(binding.repoKey, 2048) || state === undefined || !Object.values(NOTICE_STATE).includes(state) ||
+      typeof tries !== 'number' || !Number.isInteger(tries) || tries < 0 || tries > NOTICE_TRIES ||
+      (tries === 0 && state !== NOTICE_STATE.RETRYING) ||
+      typeof attemptedAt !== 'number' || !Number.isFinite(attemptedAt) ||
+      (retryAt !== undefined && !Number.isFinite(retryAt))) return UNREADABLE_NOTICE;
+  return { binding, tries, attemptedAt, retryAt, state };
+}
+
+function readNotice(state: DecisionStateStore, id: string): Notice | typeof UNREADABLE_NOTICE | null {
   const [row] = state.db.prepare('SELECT value FROM meta WHERE key=?').all(NOTICE_PREFIX + id);
-  return row ? JSON.parse(String(row.value)) as Notice : null;
+  return row ? noticeFrom(row.value) : null;
 }
 
 function writeNotice(state: DecisionStateStore, id: string, notice: Notice): void {
@@ -130,6 +146,7 @@ export function reserveUnrecordedAnswerNotice(state: DecisionStateStore, click: 
     if (!failure || !Number.isFinite(now) || now - failure.firstFailedAt < UNRECORDED_ANSWER_NOTICE_DELAY_MS ||
         !noticeBindingCurrent(state, click.binding) || answerIsRecorded(state, id)) return null;
     const previous = readNotice(state, id);
+    if (previous === UNREADABLE_NOTICE) return null;
     if (previous && (previous.state !== NOTICE_STATE.RETRYING || previous.tries >= NOTICE_TRIES ||
         now <= previous.attemptedAt || now < (previous.retryAt ?? 0))) return null;
     const tries = (previous?.tries ?? 0) + 1;
@@ -141,7 +158,8 @@ export function reserveUnrecordedAnswerNotice(state: DecisionStateStore, click: 
 
 function activeNoticeAttempt(state: DecisionStateStore, id: string, attempt: number): Notice | null {
   const notice = readNotice(state, id);
-  return notice?.attemptedAt === attempt && notice.state === NOTICE_STATE.RESERVED ? notice : null;
+  return notice && notice !== UNREADABLE_NOTICE && notice.attemptedAt === attempt &&
+    notice.state === NOTICE_STATE.RESERVED ? notice : null;
 }
 
 export function authorizeUnrecordedAnswerNotice(state: DecisionStateStore, id: string, attempt: number): boolean {
@@ -246,30 +264,40 @@ export function listDeletedAnswerFailures(state: DecisionStateStore, bindings: D
       if (!failure || !activeBindingMatches(byChannel.get(failure.parentChannelId) ?? null, failure.binding)) return [];
       const { interactionId, threadId, parentChannelId, threadDeletedAt, firstFailedAt, failedTries, lastError } = failure;
       const notice = readNotice(state, interactionId);
-      const noticeStatus = notice?.state === NOTICE_STATE.RESERVED ? NOTICE_STATE.UNKNOWN : notice?.state;
+      let noticeStatus = notice === UNREADABLE_NOTICE ? notice : notice?.state;
+      if (noticeStatus === NOTICE_STATE.RESERVED) noticeStatus = NOTICE_STATE.UNKNOWN;
       return [{ interactionId, threadId, parentChannelId, threadDeletedAt,
         firstFailedAt: new Date(firstFailedAt).toISOString(), failedTries, lastError, ...(noticeStatus ? { noticeStatus } : {}) }];
     });
 }
 
-function retireUnrecordedAnswerNotices(state: NoticeRetirementStore, channelId?: string): void {
-  const rows = state.db.prepare('SELECT key FROM meta WHERE key GLOB ?').all<{ key: string }>(NOTICE_PREFIX + '*');
+function retireUnrecordedAnswerNotices(state: NoticeRetirementStore, channelId?: string, onUnreadable?: () => void): void {
+  const rows = state.db.prepare('SELECT key,value FROM meta WHERE key GLOB ?')
+    .all<{ key: string; value: unknown }>(NOTICE_PREFIX + '*');
   const failure = state.db.prepare('SELECT 1 FROM meta WHERE key=?');
   const candidates: string[] = [];
-  for (const { key } of rows) {
+  let unreadable = false;
+  for (const { key, value } of rows) {
     const id = key.slice(NOTICE_PREFIX.length);
-    const notice = readNotice(state, id);
-    if (!notice || (channelId !== undefined && notice.binding.channelId !== channelId)) continue;
-    const binding = state.getBinding(notice.binding.channelId);
-    if (!activeBindingMatches(binding, notice.binding)) clearUnrecordedAnswerNotice(state, id);
-    else if (!failure.all(PREFIX + id).length) candidates.push(id);
+    const notice = noticeFrom(value);
+    if (notice === UNREADABLE_NOTICE) unreadable = true;
+    else {
+      if (channelId !== undefined && notice.binding.channelId !== channelId) continue;
+      if (!activeBindingMatches(state.getBinding(notice.binding.channelId), notice.binding)) {
+        clearUnrecordedAnswerNotice(state, id);
+        continue;
+      }
+    }
+    if (!failure.all(PREFIX + id).length) candidates.push(id);
   }
+  if (unreadable) onUnreadable?.();
   if (!candidates.length) return;
   const owed = new Set(state.listOwedFailureNoticeIds({ messageIds: candidates }));
   for (const id of candidates) if (!owed.has(id)) clearUnrecordedAnswerNotice(state, id);
 }
 
-export function retireDeletedAnswerFailures(state: NoticeRetirementStore, channelId?: string): DeletedAnswerRetirement[] {
+export function retireDeletedAnswerFailures(state: NoticeRetirementStore, channelId?: string,
+  onUnreadableNotice?: () => void): DeletedAnswerRetirement[] {
   const hasFailures = state.db.prepare('SELECT 1 FROM meta WHERE key GLOB ? LIMIT 1').all(PREFIX + '*').length > 0;
   const retired = hasFailures ? state.transaction(() => {
     state.db.prepare(`DELETE FROM meta WHERE key GLOB ? AND ${answerRecorded}`)
@@ -288,6 +316,6 @@ export function retireDeletedAnswerFailures(state: NoticeRetirementStore, channe
     for (const { interactionId } of retired) logged.add(interactionId);
     unbindRetirements.set(state, logged);
   }
-  retireUnrecordedAnswerNotices(state, channelId);
+  retireUnrecordedAnswerNotices(state, channelId, onUnreadableNotice);
   return retired;
 }

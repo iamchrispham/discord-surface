@@ -1,6 +1,8 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+const path = require('node:path');
 const test = require('node:test');
 const { ChannelType } = require('discord.js');
 const { DiscordGateway } = require('../src/discord');
@@ -495,6 +497,48 @@ test('the retirement sweep removes an exhausted repair reservation after a refus
   await pass(gateway);
   assert.equal(noticeRow(f.state), undefined, 'the sweep removes an orphan left by failed cleanup');
 });
+
+for (const [label, value] of [
+  ['invalid JSON', '{bad'],
+  ['wrong JSON shape', JSON.stringify({ state: 'retrying', tries: 1, attemptedAt: START - 1000, binding: {} })],
+  ['an empty value', '']
+]) {
+  test(`unreadable reservation with ${label} preserves status and isolates the sweep`, { timeout: 10000 }, async t => {
+    const f = setup(t);
+    const { events, start } = simulation(t, f);
+    const active = admit(f);
+    attemptAtMinute(f, active);
+    const healthyId = '733000003';
+    attemptAtMinute(f, admit(f, healthyId, '5553'));
+    const expected = failedStatus(f.state);
+    const insert = f.state.db.prepare('INSERT INTO meta(key,value) VALUES(?,?)');
+    const orphanId = '733000002';
+    const healthyOrphanId = '733000004';
+    insert.run(NOTICE_KEY + ID, value);
+    insert.run(NOTICE_KEY + orphanId, value);
+    insert.run(NOTICE_KEY + healthyOrphanId,
+      JSON.stringify({ binding: active.click.binding, tries: 1, attemptedAt: START, state: 'posted' }));
+    for (const args of [[], ['--all']]) {
+      const display = spawnSync(process.execPath, [path.join(__dirname, '../src/cli.js'), 'status',
+        '--state-dir', f.dir, '--db', f.dbPath, ...args], { encoding: 'utf8' });
+      assert.equal(display.status, 0, display.stderr);
+      const rows = JSON.parse(display.stdout).failedDeletedDecisionAnswers;
+      assert.deepEqual(rows.find(row => row.interactionId === ID), { ...expected, noticeStatus: 'unreadable' });
+      assert.equal(rows.length, 2);
+    }
+    const gateway = start();
+    await pass(gateway);
+    assert.equal(noticeRow(f.state, orphanId), undefined);
+    assert.equal(noticeRow(f.state, healthyOrphanId), undefined);
+    assert.equal(noticeRow(f.state)?.value, value);
+    assert.deepEqual(events.posts.map(post => post.content), [noticeText('5553')]);
+    assert.equal(failedStatus(f.state).noticeStatus, 'unreadable');
+    assert.equal(failedStatus(f.state, healthyId).noticeStatus, 'posted');
+    const unreadableLogs = events.logs.filter(line => /reservations were unreadable/.test(line));
+    assert.equal(unreadableLogs.length, 1);
+    assert.equal(events.logs.some(line => line.includes('Could not clear retired decision answer failures')), false);
+  });
+}
 
 test('the HTTP path sends no reply reference or mentions and records a confirmed post', { timeout: 30000 }, async t => {
   const f = setup(t);

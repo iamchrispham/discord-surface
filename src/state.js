@@ -1231,8 +1231,8 @@ class SurfaceState {
     return require('../dist/state/decision/deleted-answer-failures').recordDeletedAnswerFailure(this, answer, error, now);
   }
 
-  retireDeletedAnswerFailures(channelId) {
-    return require('../dist/state/decision/deleted-answer-failures').retireDeletedAnswerFailures(this, channelId);
+  retireDeletedAnswerFailures(channelId, onUnreadableNotice) {
+    return require('../dist/state/decision/deleted-answer-failures').retireDeletedAnswerFailures(this, channelId, onUnreadableNotice);
   }
 
   getTransportReceipt(messageId, transport = null) { return transportReceiptHandlers.getTransportReceipt.apply(this, arguments); }
