@@ -1,3 +1,5 @@
 'use strict';
 
-module.exports = require('../../dist/state/agent-request-withdrawal.js');
+const { loadRuntimeBuild } = require('../runtime-build');
+
+module.exports = loadRuntimeBuild(require, __filename, '../../dist/state/agent-request-withdrawal.js');

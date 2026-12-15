@@ -90,6 +90,7 @@ test('fails closed when emitted channel resolution is absent', () => {
       path.resolve(__dirname, '../src/ordinary-bind/channel-resolution.js'),
       path.join(root, 'src', 'ordinary-bind', 'channel-resolution.js')
     );
+    fs.copyFileSync(path.resolve(__dirname, '../src/runtime-build.js'), path.join(root, 'src/runtime-build.js'));
     const result = spawnSync(process.execPath, ['-e', "require('./src/ordinary-bind/channel-resolution')"], {
       cwd: root,
       encoding: 'utf8',

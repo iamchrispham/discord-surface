@@ -2,10 +2,11 @@
 
 const fs = require('node:fs');
 const { spawnSync } = require('node:child_process');
+const { loadRuntimeBuild } = require('../runtime-build');
 
 const maintenanceLockPath = dbPath => `${dbPath}.maintenance`;
 
-const lockOwner = () => require('../../dist/claude/socket-ownership/lock-owner.js');
+const lockOwner = () => loadRuntimeBuild(require, __filename, '../../dist/claude/socket-ownership/lock-owner.js');
 
 const unreadableLock = (reason, directory = false) => ({ pid: null, start: null, unreadable: reason, directory });
 
