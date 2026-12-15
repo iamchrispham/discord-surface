@@ -10,6 +10,7 @@ export const REFUSAL_MAX_DELAY_MS = 60 * REFUSAL_MINUTE_MS;
 export const refusalDelay = (attempts: number): number =>
   Math.min(2 ** Math.min(attempts, 6) * REFUSAL_MINUTE_MS, REFUSAL_MAX_DELAY_MS);
 const REFUSAL_LIMIT = 10;
+export const REFUSAL_RETURN_DEADLINE_LIMIT = 10;
 
 export const REFUSAL_MESSAGE_DESTINATION = {
   RECOVERY: 'recovery',
@@ -39,6 +40,7 @@ export interface ThreadRefusal {
   lastTryAt: number | null;
   lastTryTick: number | null;
   attemptId: string | null;
+  returnDeadlineAttempts?: number;
   retryNotBefore?: RefusalPause;
 }
 
@@ -88,7 +90,9 @@ function readRow(store: Database, row: SqlRow | undefined): ThreadRefusal | null
       timestamp(record.attempts) && timestamp(record.refusedAt) && timestamp(record.refusedTick) && timestamp(record.nextTryAt) &&
       (record.lastTryAt === null || timestamp(record.lastTryAt)) &&
       (record.lastTryTick === null || timestamp(record.lastTryTick)) &&
-      (record.attemptId === null || typeof record.attemptId === 'string') && validPause(record.retryNotBefore)) return record;
+      (record.attemptId === null || typeof record.attemptId === 'string') &&
+      (record.returnDeadlineAttempts === undefined || timestamp(record.returnDeadlineAttempts)) &&
+      validPause(record.retryNotBefore)) return record;
   let outcome = 'Discarded';
   try { endThreadRefusal(store, row.key.slice(PREFIX.length), REFUSAL_MESSAGE_DESTINATION.RETIRED, row); }
   catch { outcome = 'Could not discard'; }
@@ -122,35 +126,53 @@ export function recoveringThreadRefusal(store: Database, enrollment: ThreadEnrol
   return record && matches(record, enrollment, binding, THREAD_STATES.PENDING) ? record : null;
 }
 
+export function hasRefusedReturnDeadline(store: Store, enrollment: ThreadEnrollment): boolean {
+  if (enrollment.state !== THREAD_STATES.PENDING) return false;
+  const binding = store.getBinding(enrollment.parentChannelId);
+  return Boolean(binding && recoveringThreadRefusal(store, enrollment, binding)?.returnDeadlineAttempts);
+}
+
 export function hasStagedRefusedMessages({ db }: Database, threadId: string, generation: number): boolean {
   return Boolean(db.prepare('SELECT 1 FROM meta WHERE key GLOB ? LIMIT 1')
     .get(`${REFUSED_MESSAGE_PREFIX}${threadId}:${generation}:*`));
 }
 
 export function hasThreadRefusals({ db }: Database): boolean {
-  return Boolean(db.prepare('SELECT 1 FROM meta WHERE key GLOB ? LIMIT 1').get(`${PREFIX}*`));
+  return Boolean(db.prepare(`SELECT 1 FROM meta JOIN thread_enrollments AS thread
+    ON thread.thread_id=substr(meta.key, ?)
+    WHERE meta.key GLOB ? AND thread.active=1 AND (
+      thread.state=? OR (thread.state=? AND json_valid(meta.value) AND
+        json_extract(meta.value, '$.returnDeadlineAttempts') BETWEEN 1 AND ?)
+    ) LIMIT 1`).get(PREFIX.length + 1, `${PREFIX}*`, THREAD_STATES.UNAVAILABLE, THREAD_STATES.PENDING,
+    REFUSAL_RETURN_DEADLINE_LIMIT - 1));
 }
 
 export function listThreadRefusals(store: Store, options: {
   checkReceipts?: boolean;
   enrollments?: ThreadEnrollment[];
   bindings?: ThreadBinding[];
-} = {}): ThreadRefusal[] {
+} = {}): (ThreadRefusal & { pendingReturn: boolean })[] {
   const rows = store.db.prepare('SELECT key, value FROM meta WHERE key GLOB ?').all(`${PREFIX}*`);
   if (!rows.length) return [];
   const enrollments = new Map((options.enrollments ?? store.listThreadEnrollments()).map(enrollment => [enrollment.threadId, enrollment]));
   const bindings = new Map((options.bindings ?? store.listBindings()).map(binding => [binding.channelId, binding]));
-  const records = rows.map(row => readRow(store, row)).filter(record => record &&
-    matches(record, enrollments.get(record.threadId) ?? null, bindings.get(record.parentChannelId) ?? null));
-  const current = records.filter(record => record !== null);
-  if (options.checkReceipts === false || !current.length) return current;
-  const oldest = current.reduce((id, record) => Math.min(id, record.boundaryReceiptId), Infinity);
+  const current = rows.flatMap(row => {
+    const record = readRow(store, row);
+    if (!record) return [];
+    const enrollment = enrollments.get(record.threadId) ?? null;
+    const binding = bindings.get(record.parentChannelId) ?? null;
+    const pendingReturn = Boolean(record.returnDeadlineAttempts) && matches(record, enrollment, binding, THREAD_STATES.PENDING);
+    return pendingReturn || matches(record, enrollment, binding) ? [{ ...record, pendingReturn }] : [];
+  });
+  if (options.checkReceipts === false) return current;
+  const oldest = current.reduce((id, record) => record.pendingReturn ? id : Math.min(id, record.boundaryReceiptId), Infinity);
+  if (oldest === Infinity) return current;
   const receipts = store.db.prepare(`SELECT CAST(id AS TEXT) AS receipt_id, json_extract(detail, '$.threadId') AS thread_id
     FROM receipts NOT INDEXED WHERE id > ? AND kind IN (?, ?) AND json_valid(detail) ORDER BY id`).all<{ receipt_id: string; thread_id: string }>(
     oldest, THREAD_RECEIPT_KINDS.BOUNDARY, THREAD_RECEIPT_KINDS.RECONCILED
   );
   const latest = new Map(receipts.map(receipt => [receipt.thread_id, BigInt(receipt.receipt_id)]));
-  return current.filter(record => (latest.get(record.threadId) ?? 0n) <= BigInt(record.boundaryReceiptId));
+  return current.filter(record => record.pendingReturn || (latest.get(record.threadId) ?? 0n) <= BigInt(record.boundaryReceiptId));
 }
 
 export function endThreadRefusal({ db }: Database, threadId: string, destination: RefusalMessageDestination,
@@ -188,7 +210,7 @@ export function writeThreadRefusal(store: Database, threadId: string, binding: T
     nextTryAt: previous?.nextTryAt ?? (now + REFUSAL_MINUTE_MS),
     attempts: previous?.attempts ?? 0, lastTryAt: previous?.lastTryAt ?? null,
     lastTryTick: previous?.lastTryTick ?? null, attemptId: previous?.attemptId ?? null,
-    retryNotBefore: previous?.retryNotBefore
+    returnDeadlineAttempts: previous?.returnDeadlineAttempts, retryNotBefore: previous?.retryNotBefore
   } satisfies ThreadRefusal);
 }
 
@@ -255,7 +277,10 @@ export function claimThreadRefusal(store: Store, threadId: string, now: number, 
     const enrollment = store.getThreadEnrollment(threadId);
     const binding = enrollment && store.getBinding(enrollment.parentChannelId);
     if (!enrollment || !binding || binding.readiness !== THREAD_STATES.READY) return null;
-    const record = currentThreadRefusal(store, enrollment, binding);
+    const pending = recoveringThreadRefusal(store, enrollment, binding);
+    const pendingAttempts = pending?.returnDeadlineAttempts ?? 0;
+    const record = pendingAttempts > 0 && pendingAttempts < REFUSAL_RETURN_DEADLINE_LIMIT
+      ? pending : currentThreadRefusal(store, enrollment, binding);
     if (!record) return null;
     const next = nextRefusalTry(record, now, triggered, tick);
     if (next > now) return { next };
@@ -274,6 +299,20 @@ export function claimThreadRefusal(store: Store, threadId: string, now: number, 
       ...record, attempts: record.attempts + 1, lastTryAt: now, lastTryTick: tick, nextTryAt: now + delay, attemptId: id
     } satisfies ThreadRefusal);
     return { id, enrollment, binding, previous: record, deadlineTick: tick + timeout };
+  });
+}
+
+export function recordRefusedReturnDeadline(store: Store, threadId: string, attemptId: string): ThreadRefusal | null {
+  return store.transaction(() => {
+    const enrollment = store.getThreadEnrollment(threadId);
+    const binding = enrollment && store.getBinding(enrollment.parentChannelId);
+    const record = enrollment && binding && recoveringThreadRefusal(store, enrollment, binding);
+    if (!record || record.attemptId !== attemptId) return null;
+    const attempts = record.returnDeadlineAttempts ?? 0;
+    if (attempts >= REFUSAL_RETURN_DEADLINE_LIMIT) return null;
+    const updated = { ...record, attemptId: null, returnDeadlineAttempts: attempts + 1 };
+    put(store, PREFIX + threadId, updated);
+    return updated;
   });
 }
 
@@ -304,7 +343,9 @@ export function finishThreadRefusal(store: Store, id: string, tick: number, refu
       const pause = { at: now + delay, tick: tick + delay, from: tick };
       const enrollment = store.getThreadEnrollment(previous.threadId);
       const binding = enrollment && store.getBinding(previous.parentChannelId);
-      if (enrollment && binding && currentThreadRefusal(store, enrollment, binding)?.attemptId === id) {
+      const record = enrollment && binding &&
+        (recoveringThreadRefusal(store, enrollment, binding) ?? currentThreadRefusal(store, enrollment, binding));
+      if (record && record.attemptId === id) {
         put(store, PREFIX + previous.threadId, { ...previous, retryNotBefore: pause });
       }
       if (global && pause.at > pauseUntil(currentBudget.globalPause, now, tick)) currentBudget.globalPause = pause;
