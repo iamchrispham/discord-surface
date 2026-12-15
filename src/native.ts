@@ -182,14 +182,16 @@ function providerMessageForBinding(state: NativeState, message: NativeMessage): 
   }
 }
 
-function checkedDispatchCursor(state: NativeState, message: NativeMessage, cursor: ObserverCursor): ObserverCursor {
+function assertCurrentCodexDispatch(state: NativeState, message: NativeMessage): void {
   if (message.provider === 'codex' && state.currentMessageBinding) {
     const check = state.currentMessageBinding(message);
-    if (!check?.current || (check.binding?.sessionRoot || null) !== (message.sessionRoot || null)) {
+    if (!check?.current || check.ready === false || (check.binding?.sessionRoot || null) !== (message.sessionRoot || null)) {
       throw new BindingError('Codex binding changed while preparing the transcript cursor');
     }
+    if (state.getMessage(message.id)?.state !== MESSAGE_STATES.DISPATCHING || state.hasCourierForwardClaim?.(message.id)) {
+      throw new BindingError('Codex dispatch custody changed while preparing the transcript cursor');
+    }
   }
-  return cursor;
 }
 
 function isDispatchOutcome(value: unknown): value is DispatchOutcome {
@@ -243,12 +245,21 @@ export async function dispatchAndObserve(
   let attempted = false;
   try {
     const dispatchMessage = providerMessageForBinding(state, message);
+    const assertCurrent = () => {
+      if (options.stopping?.() || options.stopSignal?.aborted) throw new BindingError('native dispatch stopped');
+      assertCurrentCodexDispatch(state, dispatchMessage);
+    };
+    const checkedCursor = (cursor: ObserverCursor) => {
+      if (message.provider === 'codex') assertCurrent();
+      return cursor;
+    };
     const dispatchOptions = {
       signal: options.signal,
       stopSignal: options.stopSignal,
       transcriptSearch: options.transcriptSearch,
+      assertCurrent,
       onCursor: (cursor: ObserverCursor) => untilStored(() => state.setObserverCursor(
-        message.id, checkedDispatchCursor(state, dispatchMessage, cursor), marker
+        message.id, checkedCursor(cursor), marker
       ), options)
     };
     if (options.dispatch) {

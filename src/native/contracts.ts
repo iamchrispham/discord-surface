@@ -80,6 +80,7 @@ export interface NativeBinding {
 
 export interface CurrentBinding {
   current: boolean;
+  ready?: boolean;
   identity?: boolean;
   binding?: NativeBinding | null;
 }
@@ -111,6 +112,7 @@ export interface NativeState {
   recordNativeReply: (input: NativeReplyInput) => NativeReplyReceipt;
   setObserverCursor: (messageId: string, cursor: PersistedObserverCursor, marker?: string | null) => NativeMessage | null | undefined;
   currentMessageBinding?: (message: NativeMessage) => CurrentBinding | null | undefined;
+  hasCourierForwardClaim?: (messageId: string) => boolean;
 }
 
 export interface NativeReplyReceipt {
@@ -158,6 +160,7 @@ export interface DispatchOutcome {
 
 export interface DispatchOptions {
   transcriptSearch?: TranscriptSearch;
+  assertCurrent?: () => void;
   // A promise it returns settles once the cursor is stored. The message is not sent before then, nor at all if it rejects.
   onCursor?: (cursor: ObserverCursor) => unknown;
   signal?: AbortSignal;

@@ -7,9 +7,11 @@ const path = require('node:path');
 const { EventEmitter } = require('node:events');
 const test = require('node:test');
 const { SurfaceState } = require('../src/state');
-const { DiscordGateway } = require('../src/discord');
+const { createSurfaceConsumer, DiscordGateway } = require('../src/discord');
 const { CodexProvider, dispatchAndObserve } = require('../src/native');
 const { recordNativeAcknowledgment } = require('../src/acknowledgment');
+const { TranscriptSearch } = require('../dist/native/transcript-search');
+const { fixture: courierFixture } = require('./courier-route-fixture');
 
 const ID = '11111111-1111-1111-1111-111111111111';
 const CHANNEL = '1000';
@@ -230,4 +232,171 @@ test('a binding change during cursor capture prevents a dispatch to the old root
   resolveOpen({ read: async () => null, close: async () => {} });
   assert.equal((await dispatch).status, 'not_submitted');
   assert.equal(sends, 0);
+});
+
+function heldSearch() {
+  let resolve;
+  const calls = [];
+  const search = new TranscriptSearch({ find: async (id, root, signal) => {
+    calls.push({ id, root, signal });
+    return new Promise(complete => { resolve = complete; });
+  } });
+  return { search, calls, finish: () => resolve(null) };
+}
+
+function dispatchFixture(t, kind, search) {
+  const { state, message, route, sessionRoot, sessionFile } = courierFixture(t);
+  fs.unlinkSync(sessionFile);
+  const sends = [];
+  const codex = new CodexProvider({
+    root: sessionRoot,
+    run: async () => {
+      sends.push(state.getMessage(message.id).observerCursor);
+      return { status: 'submitted' };
+    }
+  });
+  codex.observe = async () => ({ stopped: true });
+  codex.dispatchCourier = async envelope => {
+    sends.push(envelope.observerCursor);
+    return { status: 'submitted' };
+  };
+  const consumer = createSurfaceConsumer({
+    state,
+    providers: { codex },
+    courierRoute: kind === 'courier' ? { routeId: route.routeId } : null,
+    observeOptions: { transcriptSearch: search },
+    sendReply: async () => ({ id: 'reply' }),
+    sendTransportReceipt: async () => ({ id: 'receipt' })
+  });
+  t.after(async () => {
+    consumer.abortNativeWork();
+    await consumer.waitForNativeWork();
+    search.close();
+  });
+  return {
+    state, message, sessionRoot, sends, consumer,
+    run: () => consumer.processAccepted(message, undefined, { awaitDispatchOutcome: true })
+  };
+}
+
+for (const kind of ['direct', 'courier']) {
+  test(`${kind} dispatch sends with an empty cursor after one missing search`, { timeout: 3000 }, async t => {
+    const { search, calls, finish } = heldSearch();
+    const { sends, run } = dispatchFixture(t, kind, search);
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: START });
+    const pending = run();
+    await flush();
+    assert.equal(calls.length, 1);
+    assert.equal(sends.length, 0);
+    finish();
+    assert.equal((await pending).status, 'submitted');
+    assert.equal(calls.length, 1);
+    assert.equal(Date.now(), START);
+    assert.equal(sends.length, 1);
+    assert.equal(sends[0].file, null);
+    assert.equal(sends[0].offset, 0);
+  });
+
+  test(`${kind} dispatch preserves a native acknowledgment received during the search`, { timeout: 3000 }, async t => {
+    const { search, calls, finish } = heldSearch();
+    const { state, message, sends, run } = dispatchFixture(t, kind, search);
+    const pending = run();
+    await flush();
+    assert.equal(calls.length, 1);
+    recordNativeAcknowledgment(state, {
+      provider: 'codex', messageId: message.id, nativeId: message.nativeId, generation: message.generation
+    });
+    finish();
+    await pending;
+    assert.equal(state.getMessage(message.id).state, 'submitted');
+    assert.equal(sends.length, 0);
+    assert.equal(state.getCourierAttempt(message.id), null);
+  });
+
+  test(`${kind} stop during the search leaves the message unsent`, { timeout: 3000 }, async t => {
+    const { search, calls, finish } = heldSearch();
+    const { state, message, sends, consumer, run } = dispatchFixture(t, kind, search);
+    const pending = run();
+    await flush();
+    assert.equal(calls.length, 1);
+    consumer.abortNativeWork();
+    await pending;
+    assert.equal(calls[0].signal.aborted, true);
+    finish();
+    assert.equal(state.getMessage(message.id).state, 'accepted');
+    assert.equal(sends.length, 0);
+  });
+}
+
+test('courier root movement during the search leaves no attempt', { timeout: 3000 }, async t => {
+  const { search, calls, finish } = heldSearch();
+  const { state, message, sessionRoot, sends, run } = dispatchFixture(t, 'courier', search);
+  const pending = run();
+  await flush();
+  assert.equal(calls.length, 1);
+  state.db.prepare('UPDATE bindings SET session_root=? WHERE channel_id=?')
+    .run(path.join(sessionRoot, 'moved'), message.channelId);
+  finish();
+  assert.equal((await pending).status, 'not_submitted');
+  assert.equal(state.getCourierAttempt(message.id), null);
+  assert.equal(sends.length, 0);
+});
+
+test('courier checks the root again after a cursor write retries', { timeout: 3000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: START });
+  const { search, calls, finish } = heldSearch();
+  const { state, message, sessionRoot, sends, run } = dispatchFixture(t, 'courier', search);
+  const storeCursor = state.setObserverCursor.bind(state);
+  let writes = 0;
+  t.mock.method(state, 'setObserverCursor', (...args) => {
+    if (++writes === 1) throw new Error('store briefly unavailable');
+    const stored = storeCursor(...args);
+    queueMicrotask(() => {
+      state.db.prepare('UPDATE bindings SET session_root=? WHERE channel_id=?')
+        .run(path.join(sessionRoot, 'moved'), message.channelId);
+    });
+    return stored;
+  });
+  const pending = run();
+  await flush();
+  assert.equal(calls.length, 1);
+  finish();
+  await flush();
+  assert.equal(writes, 1);
+  t.mock.timers.tick(1000);
+  assert.equal((await pending).status, 'not_submitted');
+  assert.equal(writes, 2);
+  assert.equal(state.getCourierAttempt(message.id), null);
+  assert.equal(sends.length, 0);
+});
+
+test('Codex checks custody again after a pending cursor write', { timeout: 3000 }, async t => {
+  const { search, calls, finish } = heldSearch();
+  const { state, message, sessionRoot, sends } = dispatchFixture(t, 'direct', search);
+  let stored;
+  let assertions = 0;
+  const provider = new CodexProvider({
+    root: sessionRoot,
+    run: async () => { sends.push(message.id); return { status: 'submitted' }; }
+  });
+  const pending = provider.dispatch(message, {
+    transcriptSearch: search,
+    onCursor: () => new Promise(resolve => { stored = resolve; }),
+    assertCurrent: () => {
+      assertions++;
+      if (state.getMessage(message.id).state === 'submitted') throw new Error('the message already reached Codex');
+    }
+  });
+  await flush();
+  assert.equal(calls.length, 1);
+  finish();
+  await flush();
+  assert.equal(state.claimDispatch(message.id).claimed, true);
+  recordNativeAcknowledgment(state, {
+    provider: 'codex', messageId: message.id, nativeId: message.nativeId, generation: message.generation
+  });
+  stored();
+  assert.equal((await pending).status, 'not_submitted');
+  assert.equal(assertions, 1);
+  assert.deepEqual(sends, []);
 });

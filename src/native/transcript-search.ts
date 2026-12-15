@@ -1,5 +1,5 @@
 import * as path from 'node:path';
-import { findCodexSessionFileAsync } from '../native-transcript';
+import { findCodexSessionFileAsync, matchesTranscriptFile } from '../native-transcript';
 
 const { scheduleTimeout, guardListener } = require('../../src/scheduled-callback') as {
   scheduleTimeout: (label: string, callback: () => void, delay: number, logger?: (line: string) => void) => NodeJS.Timeout;
@@ -47,8 +47,16 @@ export interface TranscriptWatch {
   fileDisappeared(file: string): void;
 }
 
+interface DispatchFile {
+  nativeId: string;
+  root: string;
+  generation: number;
+  file: string | null;
+}
+
 export class TranscriptSearch {
   private readonly entries = new Map<string, Entry>();
+  private readonly dispatchFiles = new Map<string, DispatchFile>();
   private closed = false;
   private readonly report: (value: { key: string; fact: MissingTranscript | null }) => void;
 
@@ -67,7 +75,7 @@ export class TranscriptSearch {
 
   private readonly find: typeof findCodexSessionFileAsync;
 
-  private attach(nativeId: string, root: string, binding?: TranscriptBinding): { entry: Entry; lease: TranscriptWatch } {
+  private attach(nativeId: string, root: string, binding?: TranscriptBinding): { key: string; entry: Entry; lease: TranscriptWatch } {
     root = path.resolve(root);
     const key = JSON.stringify(['codex', nativeId, root]);
     let existing = this.entries.get(key);
@@ -88,6 +96,7 @@ export class TranscriptSearch {
     if (!this.closed) this.advance(key, entry);
     let released = false;
     return {
+      key,
       entry,
       lease: {
         get file() { return entry.file; },
@@ -113,21 +122,36 @@ export class TranscriptSearch {
 
   async probe(nativeId: string, root: string, signal?: AbortSignal, binding?: TranscriptBinding): Promise<string | null> {
     if (signal?.aborted || this.closed) return null;
-    const { entry, lease } = this.attach(nativeId, root, binding);
+    root = path.resolve(root);
+    let hint: DispatchFile | undefined;
+    if (binding) {
+      hint = this.dispatchFiles.get(binding.channelId);
+      if (!hint || hint.generation !== binding.generation || hint.nativeId !== nativeId || hint.root !== root) {
+        hint = { nativeId, root, generation: binding.generation, file: null };
+        this.dispatchFiles.set(binding.channelId, hint);
+      }
+      if (hint.file && matchesTranscriptFile(hint.file, nativeId)) return hint.file;
+      hint.file = null;
+    }
+    const { key, entry, lease } = this.attach(nativeId, root, binding);
+    if (entry.file && !matchesTranscriptFile(entry.file, nativeId)) lease.fileDisappeared(entry.file);
+    if (!entry.file && !entry.searching && entry.timer) this.startSearch(key, entry, false);
+    const { controller, searching } = entry;
+    const stop = signal && controller ? AbortSignal.any([signal, controller.signal]) : controller?.signal || signal;
     let removeAbortListener: (() => void) | undefined;
     try {
-      const aborted = signal && entry.searching
-        ? new Promise<void>(resolve => {
+      if (searching && stop && !stop.aborted) {
+        const aborted = new Promise<void>(resolve => {
           const onAbort = guardListener('transcript probe abort', () => resolve());
-          signal.addEventListener('abort', onAbort, { once: true });
-          removeAbortListener = () => signal.removeEventListener('abort', onAbort);
-          if (signal.aborted) onAbort(undefined);
-        })
-        : null;
-      while (entry.searching && !signal?.aborted && !this.closed) {
-        await (aborted ? Promise.race([entry.searching, aborted]) : entry.searching);
+          stop.addEventListener('abort', onAbort, { once: true });
+          removeAbortListener = () => stop.removeEventListener('abort', onAbort);
+        });
+        await Promise.race([searching, aborted]);
       }
-      return signal?.aborted ? null : lease.file;
+      if (stop?.aborted || this.closed) return null;
+      const file = lease.file;
+      if (hint) hint.file = file;
+      return file;
     } finally {
       removeAbortListener?.();
       lease.release();
@@ -157,6 +181,37 @@ export class TranscriptSearch {
     if (!entry.searching) this.entries.delete(key);
   }
 
+  private startSearch(key: string, entry: Entry, updateSchedule: boolean): void {
+    const controller = new AbortController();
+    entry.controller = controller;
+    entry.searches++;
+    entry.searching = Promise.resolve()
+      .then(() => this.find(entry.nativeId, entry.root, controller.signal))
+      .catch(() => null)
+      .then(file => {
+        entry.controller = undefined;
+        entry.searching = undefined;
+        if (this.closed || entry.watchers === 0) {
+          this.entries.delete(key);
+          return;
+        }
+        if (!controller.signal.aborted) {
+          entry.file = file;
+          if (file) {
+            if (entry.timer) clearTimeout(entry.timer);
+            entry.timer = undefined;
+            this.clearFact(key, entry);
+            return;
+          }
+          if (updateSchedule) {
+            entry.nextSearchAt = Date.now() + entry.delay;
+            entry.delay = Math.min(entry.delay * 2, MAX_RETRY_MS);
+          }
+        }
+        this.advance(key, entry, true);
+      });
+  }
+
   private advance(key: string, entry: Entry, updateFact = false): void {
     if (entry.timer || entry.searching || entry.file) return;
     const now = Date.now();
@@ -172,30 +227,7 @@ export class TranscriptSearch {
       });
     }
     if (now >= entry.nextSearchAt) {
-      const controller = new AbortController();
-      entry.controller = controller;
-      entry.searches++;
-      entry.searching = Promise.resolve()
-        .then(() => this.find(entry.nativeId, entry.root, controller.signal))
-        .catch(() => null)
-        .then(file => {
-          entry.controller = undefined;
-          entry.searching = undefined;
-          if (this.closed || entry.watchers === 0) {
-            this.entries.delete(key);
-            return;
-          }
-          if (!controller.signal.aborted) {
-            entry.file = file;
-            if (file) {
-              this.clearFact(key, entry);
-              return;
-            }
-            entry.nextSearchAt = Date.now() + entry.delay;
-            entry.delay = Math.min(entry.delay * 2, MAX_RETRY_MS);
-          }
-          this.advance(key, entry, true);
-        });
+      this.startSearch(key, entry, true);
       return;
     }
     const due = entry.reported ? entry.nextSearchAt : Math.min(reportAt, entry.nextSearchAt);
@@ -208,6 +240,7 @@ export class TranscriptSearch {
 
   close(): void {
     this.closed = true;
+    this.dispatchFiles.clear();
     for (const [key, entry] of this.entries) this.retire(key, entry);
   }
 }

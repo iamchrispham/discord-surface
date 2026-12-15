@@ -212,6 +212,7 @@ export async function* walkAsync(dir: string, depth = 0, rawOptions: RawValidati
       const entry = deadline !== undefined
         ? await awaitWithDeadline(() => handle!.read(), deadline)
         : await handle.read();
+      if (scan) assertValidationActive(scan);
       if (!entry) break;
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) yield* walkAsync(full, depth + 1, scan || undefined);
@@ -352,6 +353,14 @@ function matchesSessionHeader(header: string, nativeId: string): boolean {
   const sessionId = typeof payload.session_id === 'string' ? payload.session_id : null;
   const threadId = typeof payload.id === 'string' ? payload.id : null;
   return !(sessionId && threadId && sessionId !== threadId) && (sessionId || threadId) === nativeId;
+}
+
+export function matchesTranscriptFile(file: string, nativeId: string): boolean {
+  try {
+    return fs.lstatSync(file).isFile() && matchesSessionHeader(readSessionHeader(file), nativeId);
+  } catch {
+    return false;
+  }
 }
 
 export function findCodexSessionFile(nativeId: string, root = sessionRoot()): string | null {

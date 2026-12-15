@@ -91,11 +91,15 @@ test('one observer can leave a scan, and same-root rebound waits for the old sca
   assert.equal(calls[0].signal.aborted, false);
 
   const rebound = search.follow(ID, '/test/sessions', { ...old, generation: 2 });
-  const cursorProbe = search.probe(ID, '/test/sessions', undefined, { ...old, generation: 2 });
+  let probeResult;
+  const cursorProbe = search.probe(ID, '/test/sessions', undefined, { ...old, generation: 2 }).then(file => {
+    probeResult = file;
+  });
   const other = search.follow(OTHER_ID, '/test/sessions', { channelId: 'other', generation: 1 });
   const relocated = search.follow(ID, '/test/relocated', old);
   await flush();
   assert.equal(calls[0].signal.aborted, true);
+  assert.equal(probeResult, null);
   assert.deepEqual(calls.map(({ id, root }) => [id, root]), [
     [ID, '/test/sessions'], [OTHER_ID, '/test/sessions'], [ID, '/test/relocated']
   ]);
@@ -104,7 +108,9 @@ test('one observer can leave a scan, and same-root rebound waits for the old sca
   assert.equal(rebound.file, null);
   assert.equal(calls.length, 4);
   calls[3].resolve('/test/sessions/current.jsonl');
-  assert.equal(await cursorProbe, '/test/sessions/current.jsonl');
+  await cursorProbe;
+  await flush();
+  assert.equal(rebound.file, '/test/sessions/current.jsonl');
   for (const watch of watches.slice(1)) watch.release();
   rebound.release();
   other.release();
@@ -113,6 +119,62 @@ test('one observer can leave a scan, and same-root rebound waits for the old sca
     assert.equal(call.signal.aborted, true);
     call.resolve(null);
   }
+});
+
+test('a known dispatch file is revalidated before reusing its path', { timeout: 3000 }, async t => {
+  const root = fixture(t);
+  const file = writeSession(root, ID);
+  const binding = { channelId: 'channel', generation: 1 };
+  const search = new TranscriptSearch();
+  t.after(() => search.close());
+  const open = fs.promises.opendir;
+  let opens = 0;
+  t.mock.method(fs.promises, 'opendir', dir => {
+    if (dir === root) opens++;
+    return open(dir);
+  });
+  assert.equal(await search.probe(ID, root, undefined, binding), file);
+  assert.equal(await search.probe(ID, root, undefined, binding), file);
+  assert.equal(opens, 1);
+  fs.writeFileSync(file, JSON.stringify({ type: 'session_meta', payload: { id: OTHER_ID } }) + '\n');
+  assert.equal(await search.probe(ID, root, undefined, binding), null);
+  assert.equal(opens, 2);
+});
+
+test('a dispatch search during observer backoff leaves the next observer retry due', { timeout: 3000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000 });
+  const calls = [];
+  const search = new TranscriptSearch({ find: async () => { calls.push(Date.now()); return null; } });
+  t.after(() => search.close());
+  const watch = search.follow(ID, '/test/sessions');
+  await watch.firstSearch;
+  t.mock.timers.tick(200);
+  assert.equal(await search.probe(ID, '/test/sessions'), null);
+  assert.deepEqual(calls, [1_000, 1_200]);
+  t.mock.timers.tick(50);
+  await flush();
+  assert.deepEqual(calls, [1_000, 1_200, 1_250]);
+});
+
+test('entries arriving after a scan was aborted are left unread', { timeout: 3000 }, async t => {
+  const root = fixture(t);
+  const search = new TranscriptSearch();
+  let deliverEntry;
+  let inspected = 0;
+  let closed = 0;
+  t.mock.method(fs.promises, 'opendir', async () => ({
+    read: () => new Promise(resolve => { deliverEntry = resolve; }),
+    close: async () => { closed++; }
+  }));
+  const controller = new AbortController();
+  const pending = search.probe(ID, root, controller.signal);
+  await flush();
+  controller.abort();
+  assert.equal(await pending, null);
+  deliverEntry({ name: ID + '.jsonl', isDirectory: () => { inspected++; return false; }, isFile: () => true });
+  await flush();
+  assert.equal(inspected, 0);
+  assert.equal(closed, 1);
 });
 
 test('missing roots, unreadable or disappearing entries, and directory symlinks leave discovery usable', { timeout: 2000 }, async t => {
