@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
+const { createRequire } = require('node:module');
 const test = require('node:test');
 const { ChannelType } = require('discord.js');
 const { DiscordGateway } = require('../src/discord');
@@ -118,6 +119,38 @@ function assertStopped(gateway, client) {
 }
 
 const flush = () => new Promise(resolve => setImmediate(resolve));
+
+test('a reconnectable close inside shard login leaves startup pending until ready', timeLimit, async t => {
+  const f = setup(t);
+  const gateway = f.open();
+  const { WebSocketShard } = createRequire(require.resolve('discord.js'))('@discordjs/ws');
+  const shard = new WebSocketShard({}, 7);
+  const entered = Promise.withResolvers();
+  shard.internalConnect = async () => {
+    drop(f.client);
+    entered.resolve();
+  };
+  f.client.login = () => shard.connect();
+
+  let settled = false;
+  const starting = gateway.start(f.secretFile).finally(() => { settled = true; });
+  try {
+    await Promise.race([entered.promise, starting]);
+    await flush();
+    assert.equal(settled, false);
+    assert.equal(gateway.started, false);
+    assert.equal(gateway.transportReady, false);
+    assert.deepEqual(f.calls, []);
+    assert.deepEqual(f.passes, []);
+  } finally {
+    ready(f.client);
+    shard.emit('ready', {});
+    await starting;
+  }
+  await gateway.reconnectPromise;
+  assert.equal(gateway.transportReady, true);
+  assert.equal(f.state.getBinding(channelId).readiness, READINESS.READY);
+});
 
 function history(ids) {
   return async (_channel, { after }) => ids

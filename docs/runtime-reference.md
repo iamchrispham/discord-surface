@@ -518,11 +518,13 @@ PID file exists, `stale` means the recorded process is gone, and `unknown` means
 owner identity cannot be verified. A `running` process reports `connection: unverified-live`. It
 does not claim a Discord connection.
 
-If Discord will reconnect after a close during login, command registration, handoff recovery,
-thread discovery, intake recovery, or the remaining startup setup, the Gateway finishes starting.
-It logs `Discord Gateway is up and waiting for the connection to be ready` to stderr. The next
-ready or resume runs the same recovery as it does for an already running Gateway. If ready or
-resume already arrived during startup, recovery begins as startup finishes. Interrupted intake
+If Discord will reconnect after a close while its shard login is pending, login waits for ready
+and startup continues after login returns. After login, a reconnectable close during command
+registration, handoff recovery, thread discovery, intake recovery, or the remaining setup lets
+startup finish while disconnected. The Gateway logs
+`Discord Gateway is up and waiting for the connection to be ready` to stderr. The next ready or
+resume runs the same recovery as it does for an already running Gateway. If ready or resume
+already arrived during startup, recovery begins as startup finishes. Interrupted intake
 resumes from the saved coverage and message rows. Affected bindings show `recovering` until that
 pass confirms their readiness. Without a ready or resume, the process stays up and waits
 indefinitely. It sends no separate Discord message about the connection.
