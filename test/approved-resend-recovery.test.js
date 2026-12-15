@@ -135,16 +135,46 @@ test('a busy store retries on elapsed time and a withdrawn approval is not dispa
   assert.deepEqual(f.gateway.recoveryHandoff.keys(), []);
 });
 
-test('when the wake and owner check run in the same tick only one dispatch claims the approval', options, async t => {
-  const { f, wake, approve } = setup(t);
-  await startGateway(f);
-  obstruct(f, '101');
-  approve('101');
-  await f.gateway.acknowledgments.drain();
-  assert.equal(f.gateway.recoveryHandoff.keys().length, 1);
-  wake.request();
-  await tick(t, 1000);
-  await wake.wait();
-  assert.deepEqual(ids(f), ['101']);
-  assert.equal(f.state.listReceiptsOfKind('dispatching', undefined, '101').length, 2);
-});
+for (const order of ['wake first', 'owner check first', 'same tick']) {
+  test(`the wake and owner check dispatch and claim once (${order})`, options, async t => {
+    const { f, wake, approve } = setup(t);
+    await startGateway(f);
+    obstruct(f, '101');
+    const claims = () => f.state.listReceiptsOfKind('dispatching', undefined, '101').length;
+    const priorClaims = claims();
+    approve('101');
+    await f.gateway.acknowledgments.drain();
+    assert.equal(f.gateway.recoveryHandoff.keys().length, 1);
+    assert.deepEqual(ids(f), []);
+
+    if (order === 'wake first') {
+      wake.request();
+      await wake.wait();
+      assert.deepEqual(ids(f), ['101']);
+      await tick(t, HANDOFF_INITIAL_DELAY_MS);
+    } else if (order === 'owner check first') {
+      await tick(t, HANDOFF_INITIAL_DELAY_MS);
+      assert.deepEqual(ids(f), ['101']);
+      wake.request();
+      await wake.wait();
+      obstruct(f, '102');
+      approve('102');
+      await f.gateway.acknowledgments.drain();
+      await tick(t, HANDOFF_INITIAL_DELAY_MS);
+      await tick(t, HANDOFF_INITIAL_DELAY_MS * 2);
+      assert.equal(ids(f).filter(id => id === '102').length, 1);
+    } else {
+      const deadline = Date.now() + HANDOFF_INITIAL_DELAY_MS;
+      t.mock.timers.setTime(deadline);
+      wake.request();
+      await wake.wait();
+      assert.deepEqual(ids(f), ['101']);
+      await tick(t, 0);
+      assert.equal(Date.now(), deadline);
+    }
+
+    await tick(t, HANDOFF_INITIAL_DELAY_MS * 2);
+    assert.equal(claims() - priorClaims, 1);
+    assert.deepEqual(ids(f).filter(id => id === '101'), ['101']);
+  });
+}
