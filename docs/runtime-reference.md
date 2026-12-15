@@ -2240,9 +2240,11 @@ content reuses custody. Changing the destination or content under that key is re
 must fit in one Discord message, including its signed address envelope. Oversized input fails
 before posting. The optional `--agent-presentation` flag accepts `legacy` (the default) or
 `attachment-v1`. Use `--agent-presentation attachment-v1` only when the receiver has opted into
-the attachment transport. Discord then receives a short readable preview and the exact signed
-packet as one `agent-message.tether` attachment. The native Discord rendering of that attachment
-still needs verification with a real Discord client before enabling the mode for a receiver.
+the attachment transport. Discord receives a single-line preview that shows hidden characters as
+Unicode escapes and turns whitespace such as tabs and line breaks into spaces. The excerpt is
+limited to 240 characters after escaping, with an ellipsis when truncated. Discord also receives
+the exact signed packet as one `agent-message.tether` attachment. The native Discord rendering of
+that attachment still needs verification with a real Discord client before enabling the mode for a receiver.
 Legacy JSON posting remains the release default and is used when the flag is omitted.
 
 `--agent-thread-id` selects one already enrolled public child under the supplied `--channel-id`
