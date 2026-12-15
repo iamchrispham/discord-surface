@@ -210,6 +210,24 @@ test('a running Gateway restores its note at the next search after another Gatew
   }
 });
 
+test('finding a transcript in the same folder clears its note while another reply waits', { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: START });
+  const f = fixture(t);
+  const file = await watchReportedTranscript(t, f);
+  const [note] = f.state.getReadiness().missingTranscripts;
+  const key = `missing-transcript:${JSON.stringify(['codex', ID, note.root])}`;
+  writeRestoredTranscript(file);
+  fs.appendFileSync(file, JSON.stringify({ type: 'event_msg', payload: {
+    type: 'item_completed', item: { phase: 'final_answer', content: [{ type: 'Text', text: '[[discord-surface:200]]\nrestored reply' }] }
+  } }) + '\n');
+  t.mock.timers.tick(3_749);
+  for (let turn = 0; turn < 500 && !f.state.getMessage('200').replyText; turn++) await flush();
+  assert.equal(f.state.getMessage('200').replyText, 'restored reply');
+  assert.equal(f.state.getMessage('201').state, 'submitted');
+  assert.equal(f.state.db.prepare('SELECT value FROM meta WHERE key=?').get(key), undefined);
+  assert.equal((await cliReadiness(t, f.state, true)).missingTranscripts, undefined);
+});
+
 test('both status modes count pending messages, and disconnect and stop preserve message custody', { timeout: 5000 }, async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: START });
   const { state, root, gateway } = fixture(t);
