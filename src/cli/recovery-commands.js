@@ -139,7 +139,8 @@ function createRecoveryCommands({ required, openState, print, gatewayProcessStat
         const resolution = args.resolution === MESSAGE_RECOVERY_RESOLUTIONS.REPLY_SENT ? 'sent' : 'not_sent';
         print(state.reconcileReplyDelivery(required(args, 'message-id'), resolution, {
           partIndex: args['part-index'] === undefined ? null : Number(args['part-index']),
-          replyMessageId: args['reply-message-id']
+          replyMessageId: args['reply-message-id'],
+          typedMessageId: true
         }));
       } else if (mode === 'townHallRoom' || mode === 'townHallChild') {
         print(require('./town-hall-recovery').recoverTownHall(state, mode, args, required));

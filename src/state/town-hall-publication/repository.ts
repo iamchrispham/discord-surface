@@ -36,6 +36,7 @@ import {
   freezePublication,
   freezePublicationSet,
   groupEvents,
+  receiptKindFor,
   type AttemptGroup,
   type PlannedPublicationPart,
   type PublicationProjection,
@@ -395,6 +396,23 @@ export function readTownHallPublicationSetInTransaction(
   plan: TownHallBroadcastSnapshot['plan']
 ): TownHallPublicationSet {
   return publicationSetFrom(deps, state, journalKey, partPlanFor(deps, journalKey, plan));
+}
+
+export function hasOtherRoomPublicationMessageId(
+  db: TownHallPublicationReadStore['db'],
+  messageId: string,
+  own: { journalKey: string; postId: string; attemptId: string } | null
+): boolean {
+  return db.prepare(`SELECT 1 FROM receipts
+    WHERE (kind GLOB :legacy OR kind GLOB :parts) AND json_extract(detail, '$.messageId') = :messageId
+      AND (kind IS NOT :ownKind OR json_extract(detail, '$.attemptId') IS NOT :ownAttempt)
+    LIMIT 1`).all({
+    ':legacy': `${TOWN_HALL_PUBLICATION_RECEIPTS.PUBLICATION_PREFIX}*`,
+    ':parts': `${TOWN_HALL_PUBLICATION_RECEIPTS.PUBLICATION_PART_PREFIX}*`,
+    ':messageId': messageId,
+    ':ownKind': own ? receiptKindFor(own.journalKey, own.postId) : null,
+    ':ownAttempt': own?.attemptId ?? null
+  }).length > 0;
 }
 
 function publicationSetFrom(

@@ -121,8 +121,8 @@ test('publication part transitions keep one writer and decoder', () => {
   assert.ok(repositoryRecord);
   assertReceiptConsumerFiles(constantConsumers, PUBLICATION_RECEIPT_CONSUMER_ALLOWLIST);
   const unusedImportText = repositoryRecord.text.replace(
-    "TOWN_HALL_PUBLICATION_RECEIPTS.PUBLICATION_PART_PREFIX + key + ':'",
-    "'town-hall-publication-part/v1:' + key + ':'"
+    /TOWN_HALL_PUBLICATION_RECEIPTS\.([A-Z_]+)\b/g,
+    (_, field) => JSON.stringify(TOWN_HALL_PUBLICATION_RECEIPTS[field])
   );
   assert.notEqual(unusedImportText, repositoryRecord.text);
   const unusedImportRecord = {

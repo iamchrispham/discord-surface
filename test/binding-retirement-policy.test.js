@@ -275,7 +275,7 @@ test('D3 evidence matrix classifies each receipt history semantically', t => {
   seedOutcome(f.state, seed('unknown', { requestId: 'r-unknown', attemptId: 'a1' }), 'unknown');
   assert.equal(has('unknown'), true, 'unknown holds');
   assert.equal(f.state.hasUnresolvedOrdinaryPost('unknown'), true, 'compatibility alias delegates to the same classifier');
-  f.state.reconcileDirectPostOutcome('r-unknown', 'a1', 'sent', { reason: 'operator evidence', messageId: 'm1' });
+  f.state.reconcileDirectPostOutcome('r-unknown', 'a1', 'sent', { reason: 'operator evidence', messageId: '8001' });
   assert.equal(has('unknown'), false, 'qualified reconciliation releases the hold');
 
   seedAttempt(f.state, seed('retry', { requestId: 'r-retry', attemptId: 'old' }));
