@@ -12,7 +12,9 @@ const META_ACCESS = /\b(?:FROM|JOIN|INTO|UPDATE(?:\s+OR\s+\w+)?)\s+(?:main\s*\.\
 
 // Parameterized SQL can reach the report without spelling its key.
 const OTHER_META_ACCESSES = {
-  'state/decision/deleted-answer-failures.ts': 15,
+  'state/decision/answer-notice-schedule.js': 6,
+  'state/decision/deleted-answer-failures.ts': 16,
+  'state/decision/ended-answer-notice.ts': 5,
   'state/missing-transcripts.js': 4,
   'state/notice-retries.js': 3,
   'state/schema/creation.js': 1,

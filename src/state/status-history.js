@@ -55,6 +55,7 @@ function createStatusHistoryHandlers({
   function statusHistory({ all = false } = {}) {
     const { deletedDecisionStatus, LATE_DECISION_ACCEPT } = require('./decision-failure-notice');
     const { listDeletedAnswerFailures } = require('../../dist/state/decision/deleted-answer-failures');
+    const { listEndedAnswers } = require('../../dist/state/decision/ended-answer-notice');
     const unreadable = [];
     const owed = all ? null : owedWork(this, unreadable);
     const { messages, leftOut } = all ? { messages: this.readMessages(this.listMessageIds(), unreadable), leftOut: 0 }
@@ -79,10 +80,12 @@ function createStatusHistoryHandlers({
     const readiness = this.getReadiness(unreadable);
     const bindings = this.listBindings(unreadable);
     const failedDeletedDecisionAnswers = listDeletedAnswerFailures(this, bindings);
+    const endedDeletedDecisionAnswers = listEndedAnswers(this, all ? undefined : STATUS_WINDOW.NEWEST_RECEIPTS);
     const current = { config, readiness, bindings,
       held: [...notSubmitted, ...uncertain.filter(entry => !entry.holdReleasedAt)], heldSessions,
       ...(releasedUncertain.length ? { releasedUncertain } : {}), endedFailureNotices: this.listEndedFailureNotices(unreadable),
-      ...(failedDeletedDecisionAnswers.length ? { failedDeletedDecisionAnswers } : {}) };
+      ...(failedDeletedDecisionAnswers.length ? { failedDeletedDecisionAnswers } : {}),
+      ...(endedDeletedDecisionAnswers.length ? { endedDeletedDecisionAnswers } : {}) };
     // Totals are read after the rows, so a row written in between never shows more rows than the total.
     const messageTotal = Number(this.db.prepare('SELECT COUNT(*) AS count FROM messages').get().count);
     const receiptTotal = Number(this.db.prepare('SELECT COUNT(*) AS count FROM receipts WHERE kind<>?').get(LATE_DECISION_ACCEPT).count);

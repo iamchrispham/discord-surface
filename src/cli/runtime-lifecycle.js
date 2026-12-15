@@ -87,6 +87,7 @@ function createRuntimeLifecycle({ openState, pathsFor, SurfaceState, resolveCour
     };
     const request = () => {
       if (stopping()) return;
+      getGateway?.()?.answerNotices?.changed();
       ordinaryRequested = true;
       if (!transportReady() || reoffer.wait()) scan(getGateway?.());
       drainOrdinary();

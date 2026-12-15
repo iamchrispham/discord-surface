@@ -136,8 +136,13 @@ async function unbind(args, dependencies = {}) {
   let hadBodyFailure = false;
   try {
     binding = state.getBinding(channelId);
+    const requestRecovery = () => wake(paths, {
+      status: dependencies.gatewayProcessStatus || gatewayProcessStatus,
+      kill: dependencies.killProcess || process.kill
+    });
     if (!binding || !binding.active || !state.isOrdinaryBindingRecord(binding)) {
       const result = state.unbind(channelId, { expectedBinding: binding || undefined });
+      if (result) requestRecovery();
       output({ unbound: result });
       return { unbound: result };
     }
@@ -167,6 +172,7 @@ async function unbind(args, dependencies = {}) {
     const result = state.unbind(channelId, { expectedBinding: binding, intakeCutoff: fence.id });
     if (!result) throw new Error('ordinary binding changed before intake fence was committed');
     intakePaused = false;
+    requestRecovery();
     output({ unbound: result });
     return { unbound: result };
   } catch (error) {

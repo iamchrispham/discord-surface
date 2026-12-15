@@ -76,6 +76,7 @@ export function caughtReader(value: unknown): CaughtRead {
 
 interface DiscordRecoveryResponse {
   accessRefusal: boolean;
+  missingChannel: boolean;
   invalidRequest: boolean;
   refusedReason: ThreadRefusalReason | null;
   rateLimit: { retryAfterMs: number | null; global: boolean } | null;
@@ -93,6 +94,7 @@ export function classifyDiscordRecoveryResponse(error: unknown, read: CaughtRead
   let limited = false;
   let global = false;
   let deleted = false;
+  let notFound = false;
   let retryAfterMs: number | null = null;
   const cause = caughtReader(read('cause'));
   for (const fields of [read, cause, caughtReader(cause('cause'))]) {
@@ -101,6 +103,7 @@ export function classifyDiscordRecoveryResponse(error: unknown, read: CaughtRead
     const code = fields('code') ?? raw('code');
     const status = fields('status') ?? fields('statusCode') ?? response('status');
     deleted ||= code === DISCORD_UNKNOWN_CHANNEL;
+    notFound ||= status === 404;
     const missingAccess = code === 50001;
     const missingPermissions = code === 50013;
     accessRefusal ||= status === 403 || missingAccess || missingPermissions;
@@ -127,7 +130,7 @@ export function classifyDiscordRecoveryResponse(error: unknown, read: CaughtRead
     if (delays.length) retryAfterMs = Math.ceil(Math.max(retryAfterMs ?? 0, ...delays));
   }
   const rateLimit = limited && !deleted && !accessRefusal ? { retryAfterMs, global } : null;
-  return { accessRefusal, invalidRequest: invalidRequest || limited, refusedReason, rateLimit };
+  return { accessRefusal, missingChannel: deleted || notFound, invalidRequest: invalidRequest || limited, refusedReason, rateLimit };
 }
 
 export function discordRateLimit(error: unknown, read: CaughtRead = caughtReader(error)): { retryAfterMs: number | null } | null {

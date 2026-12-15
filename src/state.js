@@ -1228,11 +1228,21 @@ class SurfaceState {
   }
 
   recordDeletedAnswerFailure(answer, error, now) {
-    return require('../dist/state/decision/deleted-answer-failures').recordDeletedAnswerFailure(this, answer, error, now);
+    const result = require('../dist/state/decision/deleted-answer-failures').recordDeletedAnswerFailure(this, answer, error, now);
+    if (result.owed || result.retirement) require('./state/decision/answer-notice-events').answerNoticesChanged(this);
+    return result;
+  }
+
+  endDeletedAnswerRecovery(click, now) {
+    const retirement = require('../dist/state/decision/deleted-answer-failures').endDeletedAnswerRecovery(this, click, now);
+    if (retirement) require('./state/decision/answer-notice-events').answerNoticesChanged(this);
+    return retirement;
   }
 
   retireDeletedAnswerFailures(channelId, onUnreadableNotice) {
-    return require('../dist/state/decision/deleted-answer-failures').retireDeletedAnswerFailures(this, channelId, onUnreadableNotice);
+    const retirements = require('../dist/state/decision/deleted-answer-failures').retireDeletedAnswerFailures(this, channelId, onUnreadableNotice);
+    if (retirements.length) require('./state/decision/answer-notice-events').answerNoticesChanged(this);
+    return retirements;
   }
 
   getTransportReceipt(messageId, transport = null) { return transportReceiptHandlers.getTransportReceipt.apply(this, arguments); }

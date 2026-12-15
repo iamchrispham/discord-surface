@@ -7,6 +7,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { DatabaseSync } = require('node:sqlite');
 const { SurfaceState, MESSAGE_STATES, DECISION_RECEIPT_KINDS, DECISION_TRANSPORT_OUTCOMES, DECISION_WINNER_SOURCES } = require('../src/state');
+const { recordEndedAnswerInTransaction } = require('../dist/state/decision/ended-answer-notice');
 const { ACK, createAcknowledgmentDelivery, recordNativeAcknowledgment } = require('../src/acknowledgment');
 const { encodeAgentMessage } = require('../src/agent-message');
 const { TOKEN, createFixture, submitCourierAttempt } = require('./helpers/courier-public-recovery.cjs');
@@ -119,6 +120,29 @@ test('status --all prints the whole history and the same current state', t => {
     assert.deepEqual(current[key], full[key], key);
   }
 });
+
+for (const count of [1, 500]) {
+  test(`status windows ${count} saved answer endings and status --all keeps them all`, t => {
+    const ids = Array.from({ length: count }, (_, index) => String(10000 + count - index));
+    const { stateDir } = storeWith(t, ({ state }) => {
+      state.transaction(() => {
+        ids.forEach((interactionId, index) => recordEndedAnswerInTransaction(state, {
+          interactionId, threadId: '102', parentChannelId: CHANNEL, guildId: '100'
+        }, 1_765_000_000_000 + index));
+      });
+    });
+    const read = (...flags) => {
+      const result = status(stateDir, ...flags);
+      assert.equal(result.status, 0, result.stderr);
+      return JSON.parse(result.stdout);
+    };
+    const recent = read();
+    const all = read('--all');
+    assert.deepEqual(recent.endedDeletedDecisionAnswers.map(row => row.interactionId),
+      ids.slice(-recent.window.receipts.newest));
+    assert.deepEqual(all.endedDeletedDecisionAnswers.map(row => row.interactionId), ids);
+  });
+}
 
 test('status and message status show the held session and notice beyond the receipt window', t => {
   const { stateDir, owed } = owedStore(t, ({ state, message }) => {

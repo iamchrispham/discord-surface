@@ -65,7 +65,9 @@ function uncertainNoticeText(messageId) {
     `Check \x60discord-surface status --message-id ${messageId}\x60 for the current state.`;
 }
 
-function createNotSubmittedFollowUp({ state, recoveryHandoff, send, readNoticeHistory, deliver, stopping, canSendNotice, track, logger = () => {} }) {
+function createNotSubmittedFollowUp({
+  state, recoveryHandoff, send, readNoticeHistory, deliver, stopping, canSendNotice, track, logger = () => {}
+}) {
   // One entry per message with a timed retry queued. A refusal on any path marks it, so the retry stands down, and a
   // later attempt with no answer starts a fresh entry. Memory only, as the queued retry is.
   const queuedRetries = new Map();

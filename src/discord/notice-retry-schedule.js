@@ -2,31 +2,41 @@
 
 const { scheduleTimeout } = require('../scheduled-callback');
 
-const READ_RETRY_MS = 60_000;
+const NOTICE_RETRY_GAP_MS = 60_000;
 const MAX_DELAY_MS = 2_147_483_647;
 
 function createNoticeRetrySchedule({ drain, logger, available }) {
   let timer = null;
-  let deadline = null;
+  let armedAt = Infinity;
+  let deliveryAt = Infinity;
 
-  function clear() {
+  function clearTimer() {
     if (timer !== null) clearTimeout(timer);
     timer = null;
-    deadline = null;
+    armedAt = Infinity;
   }
 
-  function arm(dueAt) {
-    if (!available() || (deadline !== null && deadline <= dueAt)) return;
-    clear();
-    deadline = dueAt;
+  function clear() {
+    clearTimer();
+    deliveryAt = Infinity;
+  }
+
+  function schedule() {
+    const dueAt = available() ? deliveryAt : Infinity;
+    if (dueAt === armedAt) return;
+    clearTimer();
+    if (!Number.isFinite(dueAt)) return;
+    armedAt = dueAt;
     const pending = scheduleTimeout('delivery notice retry', () => {
       if (timer !== pending) return;
-      clear();
-      if (!available()) return;
-      if (Date.now() < dueAt) return arm(dueAt);
-      let read = false;
+      clearTimer();
+      const now = Date.now();
+      const deliveryDue = available() && deliveryAt <= now;
+      if (deliveryDue) deliveryAt = Infinity;
+      schedule();
+      let read = !deliveryDue;
       try {
-        drain();
+        if (deliveryDue) drain();
         read = true;
       } finally {
         if (!read) retryRead();
@@ -36,9 +46,15 @@ function createNoticeRetrySchedule({ drain, logger, available }) {
     timer = pending;
   }
 
-  const retryRead = () => arm(Date.now() + READ_RETRY_MS);
+  function arm(dueAt) {
+    if (!available() || dueAt >= deliveryAt) return;
+    deliveryAt = dueAt;
+    schedule();
+  }
+
+  const retryRead = () => arm(Date.now() + NOTICE_RETRY_GAP_MS);
 
   return { arm, available, clear, retryRead };
 }
 
-module.exports = { createNoticeRetrySchedule };
+module.exports = { createNoticeRetrySchedule, NOTICE_RETRY_GAP_MS };

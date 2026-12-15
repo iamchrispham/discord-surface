@@ -2,14 +2,17 @@
 
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
+const { DatabaseSync } = require('node:sqlite');
 const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 const { ChannelType, Client, Routes } = require('discord.js');
-const { DiscordGateway } = require('../src/discord');
+const { DiscordGateway, waitForRecoveryOperation } = require('../src/discord');
+const { flushEndedAnswerNotices, startUnrecordedAnswerNotice } = require('../src/discord/unrecorded-answer-notice');
 const canonical = require('../src/decision-canonical');
 const { encodeDecisionCustomId } = require('../src/discord-interaction');
 const { DISPATCH_FAILED_NOTICE_RECEIPTS, RECOVERY_LIMITS, SurfaceState } = require('../src/state');
+const { extendNoticeWait, noticeWait } = require('../src/state/notice-retries');
 const { fixture, closeFixture, canonicalRoute, presentation, click, materializedWinner } = require('./decision-state-fixture');
 
 const START = 1_765_000_000_000;
@@ -22,9 +25,10 @@ const BUTTON = 'private-button-label';
 const DELAYS = [1000, 2000, 4000, 8000, 16000, 32000];
 const successText = thread => `Discord thread ${thread} was deleted. The session did not receive your recorded answer.`;
 const noticeText = thread => `Discord thread ${thread} was deleted. Your answer has not been recorded yet. The Gateway will keep trying. The question stays open until your answer is recorded.`;
+const endingText = thread => `Discord thread ${thread} was deleted. Your answer could not be recorded and was dropped because the session that asked no longer holds this channel.`;
 
-function setup(t) {
-  const f = fixture();
+function setup(t, binding) {
+  const f = fixture({ binding });
   f.gateways = [];
   t.after(async () => {
     for (const gateway of f.gateways) await gateway.stop();
@@ -185,14 +189,14 @@ test('first eligible retry posts once with no private fields, restart preserves 
   admit(f);
   let gateway = start();
   await pass(gateway);
-  await advance(t, gateway, ...DELAYS.slice(0, -1), 29_000);
+  await advance(t, gateway, ...DELAYS.slice(0, -1), 28_999);
   assert.deepEqual(events.posts, []);
   assert.equal(noticeRow(f.state), undefined);
-  await advance(t, gateway, 3000);
+  await advance(t, gateway, 1, 3000);
   assert.deepEqual(events.attempts, [0, 1000, 3000, 7000, 15000, 31000, 63000]);
   assert.equal(events.posts.length, 1);
   const [notice] = events.posts;
-  assert.equal(notice.time, 63000);
+  assert.equal(notice.time, 60000);
   assert.equal(notice.content, noticeText('5551'));
   assert.equal(notice.content.includes(ANSWER), false);
   assert.equal(notice.content.includes(BUTTON), false);
@@ -321,7 +325,7 @@ test('missing and future first-failure time never qualify a notice early', { tim
   assert.deepEqual(events.posts.map(post => post.content), [noticeText('5552'), noticeText('5551')]);
 });
 
-test('retirement before or after a notice leaves the successor with no notice work', { timeout: 30000 }, async t => {
+test('retirement replaces first-notice work with a separate ending notice', { timeout: 30000 }, async t => {
   const f = setup(t);
   const { events, start } = simulation(t, f);
   attemptAtMinute(f, admit(f));
@@ -334,7 +338,7 @@ test('retirement before or after a notice leaves the successor with no notice wo
   assert.equal(noticeRow(f.state), undefined);
   assert.equal(noticeRow(f.state, secondId), undefined);
   await advance(t, gateway, ...DELAYS);
-  assert.deepEqual(events.posts.map(post => post.content), [noticeText('5551')]);
+  assert.deepEqual(events.posts.map(post => post.content), [noticeText('5551'), endingText('5551'), endingText('5552')]);
   assert.equal(failedStatus(f.state), undefined);
 });
 
@@ -348,13 +352,790 @@ test('a thread returned as the parent or a parent rebind during lookup cannot re
   assert.deepEqual(events.posts, []);
   assert.equal(failedStatus(f.state).noticeStatus, 'retrying');
   events.fetch = async () => {
+    events.fetch = null;
     rebind(f.state);
     return parent;
   };
   await advance(t, gateway, 1000);
+  await pass(gateway);
+  assert.deepEqual(events.posts.map(post => post.content), [endingText('5551')]);
+  assert.equal(noticeRow(f.state), undefined);
+});
+
+const endedStatus = (state, id = ID) => state.statusHistory().endedDeletedDecisionAnswers?.find(row => row.interactionId === id);
+
+for (const kind of ['first', 'ending']) {
+  test(`final ${kind} notice decision sees the other connection's committed change`, async t => {
+    const f = setup(t);
+    const { state } = f;
+    const { events, start } = simulation(t, f);
+    const answer = admit(f);
+    attemptAtMinute(f, answer);
+    if (kind === 'ending') state.unbind('channel');
+
+    const other = new SurfaceState(f.dbPath);
+    t.after(() => other.close());
+    const gateway = start();
+    let checkedParent = false;
+    let committed = false;
+    const commitChange = () => {
+      if (!checkedParent || committed) return;
+      if (kind === 'first') {
+        other.unbind('channel');
+        assert.ok(other.rebind(answer.click.binding).generation > answer.click.binding.generation);
+      } else {
+        other.receipt(null, 'decision-canonical-import', { interactionId: ID, materialized: true });
+      }
+      committed = true;
+    };
+    const permission = gateway.historyPermission.bind(gateway);
+    t.mock.method(gateway, 'historyPermission', (...args) => {
+      checkedParent = true;
+      return permission(...args);
+    });
+    const exec = state.db.exec.bind(state.db);
+    t.mock.method(state.db, 'exec', sql => {
+      if (sql === 'BEGIN IMMEDIATE') commitChange();
+      return exec(sql);
+    });
+
+    const sendEnding = () => flushEndedAnswerNotices(gateway, waitForRecoveryOperation);
+    if (kind === 'first') startUnrecordedAnswerNotice(gateway, answer.click, START, undefined, waitForRecoveryOperation);
+    else sendEnding();
+    await Promise.all([...gateway.inFlight]);
+    assert.equal(committed, true);
+    if (kind === 'first') {
+      assert.equal(endedStatus(state)?.noticeStatus, 'pending');
+      sendEnding();
+      await Promise.all([...gateway.inFlight]);
+    }
+    assert.deepEqual(events.posts.map(post => post.content), kind === 'first' ? [endingText('5551')] : []);
+  });
+}
+
+const RETRY_GAP = 60_000;
+const outcomeError = (status, info = {}) => Object.assign(new Error(`fixture HTTP ${status}`), { status, ...info });
+
+async function drainNotice(gateway) {
+  await Promise.all([...gateway.inFlight]);
+}
+
+const noticeExitCases = [
+  ['posted', async ({ gateway, send }) => {
+    send();
+    await drainNotice(gateway);
+    return { before: [0], terminal: 'posted', tries: 1 };
+  }],
+  ['unknown response', async ({ events, gateway, send }) => {
+    events.send = async () => ({});
+    send();
+    await drainNotice(gateway);
+    return { before: [0], terminal: 'unknown', tries: 1 };
+  }],
+  ['unknown POST error', async ({ events, gateway, send }) => {
+    events.send = async () => { throw new Error('fixture connection reset'); };
+    send();
+    await drainNotice(gateway);
+    return { before: [0], terminal: 'unknown', tries: 1 };
+  }],
+  ['definite POST refusal', async ({ events, gateway, send }) => {
+    events.send = async () => { throw outcomeError(403); };
+    send();
+    await drainNotice(gateway);
+    events.send = null;
+    return { before: [0], tries: 2 };
+  }],
+  ['fifth definite refusal', async ({ t, events, gateway, send, snapshot }) => {
+    events.send = async () => { throw outcomeError(403); };
+    send();
+    await drainNotice(gateway);
+    await advance(t, gateway, RETRY_GAP, RETRY_GAP, RETRY_GAP, RETRY_GAP);
+    assert.equal(snapshot()?.state, 'exhausted');
+    events.send = null;
+    return { before: [0, 60_000, 120_000, 180_000, 240_000], terminal: 'exhausted', tries: 5 };
+  }],
+  ...[false, true].flatMap(global => [
+    [`existing ${global ? 'global' : 'destination'} wait`, async ({ state, gateway, send, snapshot }) => {
+      extendNoticeWait(state, 'channel', START + 1000, START, global);
+      send();
+      await drainNotice(gateway);
+      assert.equal(snapshot()?.tries ?? 0, 0);
+      return { before: [], gap: 1000, tries: 1 };
+    }],
+    [`${global ? 'global' : 'destination'} limit from the POST`, async ({ state, events, gateway, send }) => {
+      events.send = async () => { throw outcomeError(429, { retry_after: 1, global }); };
+      send();
+      await drainNotice(gateway);
+      events.send = null;
+      assert.equal(noticeWait(state, global ? 'other' : 'channel'), START + 1000);
+      return { before: [0], gap: 1000, tries: 2 };
+    }]
+  ]),
+  ['shared wait appears just before the POST', async ({ state, parent, events, gateway, send }) => {
+    events.fetch = async () => {
+      extendNoticeWait(state, 'channel', START + 1000, START, true);
+      return parent;
+    };
+    send();
+    await drainNotice(gateway);
+    events.fetch = null;
+    return { before: [], gap: 1000, tries: 1 };
+  }],
+  ['lookup rejection', async ({ events, gateway, send }) => {
+    events.fetch = async () => { throw outcomeError(404); };
+    send();
+    await drainNotice(gateway);
+    events.fetch = null;
+    return { before: [], tries: 2 };
+  }],
+  ['parent cannot receive a notice', async ({ parent, events, gateway, send }) => {
+    events.fetch = async () => ({ ...parent, id: 'wrong-parent' });
+    send();
+    await drainNotice(gateway);
+    events.fetch = null;
+    return { before: [], tries: 2 };
+  }],
+  ['lookup deadline and abort drain', async ({ t, events, gateway, send, kind }) => {
+    const entered = Promise.withResolvers();
+    const stopped = Promise.withResolvers();
+    events.fetch = (_, { signal }) => {
+      entered.resolve();
+      signal.addEventListener('abort', () => stopped.reject(signal.reason), { once: true });
+      return stopped.promise;
+    };
+    send();
+    await entered.promise;
+    await advance(t, gateway, gateway.recoveryTimeoutMs);
+    events.fetch = null;
+    return { before: [], tries: kind === 'first' ? 2 : 1 };
+  }],
+  ['dispatch wait rejection before the POST', async ({ gateway, send }) => {
+    let calls = 0;
+    send((operation, ...args) => ++calls === 2
+      ? Promise.reject(new Error('fixture send dispatch failed'))
+      : waitForRecoveryOperation(operation, ...args));
+    await drainNotice(gateway);
+    return { before: [], tries: 2 };
+  }],
+  ['dispatch wait rejection after the POST starts', async ({ events, gateway, send }) => {
+    const entered = Promise.withResolvers();
+    const response = Promise.withResolvers();
+    events.send = () => { entered.resolve(); return response.promise; };
+    let calls = 0;
+    send((operation, ...args) => {
+      if (++calls === 1) return waitForRecoveryOperation(operation, ...args);
+      const posting = operation();
+      return entered.promise.then(() => {
+        response.resolve({ id: 'late' });
+        void posting;
+        throw new Error('fixture wait ended after dispatch');
+      });
+    });
+    await drainNotice(gateway);
+    return { before: [0], terminal: 'unknown', tries: 1 };
+  }],
+  ['locked store at entry', async ({ f, state, events, gateway, send }) => {
+    state.db.exec('PRAGMA journal_mode=PERSIST; PRAGMA busy_timeout=0');
+    const locker = new DatabaseSync(f.dbPath);
+    try {
+      locker.exec('BEGIN EXCLUSIVE');
+      send();
+      await drainNotice(gateway);
+    } finally {
+      if (locker.isTransaction) locker.exec('ROLLBACK');
+      locker.close();
+    }
+    assert.ok(events.logs.some(line => line.includes('database is locked')));
+    return { before: [], tries: 1 };
+  }],
+  ['locked final authorization', async ({ f, state, events, gateway, send }) => {
+    state.db.exec('PRAGMA journal_mode=PERSIST; PRAGMA busy_timeout=0');
+    const locker = new DatabaseSync(f.dbPath);
+    let calls = 0;
+    try {
+      send((operation, ...args) => waitForRecoveryOperation(async () => {
+        if (++calls !== 2) return operation();
+        locker.exec('BEGIN EXCLUSIVE');
+        try { return await operation(); } finally { locker.exec('ROLLBACK'); }
+      }, ...args));
+      await drainNotice(gateway);
+    } finally {
+      locker.close();
+    }
+    assert.ok(events.logs.some(line => line.includes('database is locked')));
+    return { before: [], tries: 1 };
+  }],
+  ['locked settlement of a confirmed POST', async ({ f, state, events, gateway, send, snapshot }) => {
+    state.db.exec('PRAGMA journal_mode=PERSIST; PRAGMA busy_timeout=0');
+    const locker = new DatabaseSync(f.dbPath);
+    events.send = () => { locker.exec('BEGIN EXCLUSIVE'); return { id: 'notice' }; };
+    try {
+      send();
+      await drainNotice(gateway);
+    } finally {
+      if (locker.isTransaction) locker.exec('ROLLBACK');
+      locker.close();
+    }
+    assert.ok(events.logs.some(line => line.includes('database is locked')));
+    assert.notEqual(snapshot()?.state, 'posted');
+    return { before: [0], terminal: 'posted', tries: 1 };
+  }],
+  ['locked settlement of a definite refusal', async ({ f, state, events, gateway, send }) => {
+    state.db.exec('PRAGMA journal_mode=PERSIST; PRAGMA busy_timeout=0');
+    const locker = new DatabaseSync(f.dbPath);
+    events.send = () => { locker.exec('BEGIN EXCLUSIVE'); throw outcomeError(403); };
+    try {
+      send();
+      await drainNotice(gateway);
+    } finally {
+      if (locker.isTransaction) locker.exec('ROLLBACK');
+      locker.close();
+    }
+    assert.ok(events.logs.some(line => line.includes('database is locked')));
+    events.send = null;
+    return { before: [0], tries: 2 };
+  }],
+  ['shared rate-limit write fails', async ({ state, events, gateway, send, snapshot }) => {
+    state.db.exec(`CREATE TEMP TRIGGER refuse_notice_wait BEFORE INSERT ON meta
+      WHEN NEW.key GLOB 'delivery-notice-rate-limit:*' BEGIN SELECT RAISE(ABORT, 'fixture wait refusal'); END;`);
+    events.send = async () => { throw outcomeError(429, { retry_after: 1, global: true }); };
+    send();
+    await drainNotice(gateway);
+    assert.ok(events.logs.some(line => line.includes('fixture wait refusal')));
+    assert.ok(['reserved', 'unknown'].includes(snapshot()?.state));
+    state.db.exec('DROP TRIGGER refuse_notice_wait');
+    events.send = null;
+    return { before: [0], gap: 1000, tries: 2 };
+  }],
+  ['Gateway cannot send at entry', async ({ gateway, send }) => {
+    gateway.setTransportReady(false);
+    send();
+    gateway.transportReady = true;
+    return { before: [], tries: 1 };
+  }],
+  ['Gateway cannot send at the due wake', async ({ t, state, gateway, send }) => {
+    extendNoticeWait(state, 'channel', START + 1000, START, false);
+    send();
+    gateway.setTransportReady(false);
+    await advance(t, gateway, 1000);
+    gateway.transportReady = true;
+    return { before: [], tries: 1 };
+  }],
+  ['connection changes during lookup', async ({ parent, events, gateway, send }) => {
+    events.fetch = async () => { gateway.connectionEpoch++; return parent; };
+    send();
+    await drainNotice(gateway);
+    events.fetch = null;
+    return { before: [], tries: 1 };
+  }],
+  ['recovery aborts before the POST', async ({ parent, events, gateway, send }) => {
+    const controller = new AbortController();
+    events.fetch = async () => { controller.abort(); return parent; };
+    send(waitForRecoveryOperation, controller.signal);
+    await drainNotice(gateway);
+    events.fetch = null;
+    return { before: [], tries: 1 };
+  }],
+  ['Gateway stops with a notice owed', async ({ state, gateway, send }) => {
+    extendNoticeWait(state, 'channel', START + 1000, START, false);
+    send();
+    await gateway.stop();
+    return { before: [], restart: true, tries: 1 };
+  }],
+  ['late global limit', async ({ t, state, events, gateway, send }) => {
+    const entered = Promise.withResolvers();
+    const response = Promise.withResolvers();
+    gateway.client.rest = {};
+    gateway.discordToken = 'fixture-token';
+    t.mock.method(globalThis, 'fetch', async (_url, request) => {
+      assert.equal(request.method, 'POST');
+      events.posts.push({ time: Date.now() - START, ...JSON.parse(request.body) });
+      if (events.posts.length > 1) return { ok: true, json: async () => ({ id: 'notice' }) };
+      entered.resolve();
+      return response.promise;
+    });
+    send();
+    await entered.promise;
+    t.mock.method(gateway, 'recoverTransport', async () => {
+      if (state.getBinding('channel')?.active) state.setBindingReadiness('channel', 'ready');
+      gateway.ready = true;
+      return { ready: true, state: 'ready' };
+    });
+    gateway.pauseConnection('test disconnect');
+    await gateway.onTransportReconnect('test reconnect');
+    t.mock.timers.tick(0);
+    await flush();
+    response.resolve({ ok: false, status: 429, json: async () => ({ retry_after: 1, global: true }) });
+    await Promise.all([...gateway.inFlight]);
+    assert.equal(noticeWait(state, 'different-channel'), START + 1000);
+    return { before: [0], gap: 1000, tries: 2 };
+  }],
+  ['locked store at the due wake', async ({ t, f, state, events, gateway, send }) => {
+    state.db.exec('PRAGMA journal_mode=PERSIST; PRAGMA busy_timeout=0');
+    extendNoticeWait(state, 'channel', START + 1000, START, false);
+    send();
+    const locker = new DatabaseSync(f.dbPath);
+    try {
+      locker.exec('BEGIN EXCLUSIVE');
+      await advance(t, gateway, 1000);
+    } finally {
+      if (locker.isTransaction) locker.exec('ROLLBACK');
+      locker.close();
+    }
+    assert.ok(events.logs.some(line => line.includes('database is locked')));
+    return { before: [], tries: 1 };
+  }]
+];
+
+for (const kind of ['first', 'ending']) {
+  const cases = noticeExitCases.flatMap(([exit, exercise]) => [
+    { exit, exercise, spent: 0 },
+    ...(exit === 'fifth definite refusal' ? [] : [{ exit, exercise, spent: 1 }])
+  ]);
+  for (const { exit, exercise, spent } of cases) {
+    test(`${kind} notice retry after ${exit}${spent ? ' with a prior refusal' : ''}`, async t => {
+      const f = setup(t);
+      const { state } = f;
+      const { events, parent, start, boot } = simulation(t, f);
+      const answer = admit(f);
+      attemptAtMinute(f, answer);
+      if (kind === 'ending') state.unbind('channel');
+      const gateway = start();
+      if (spent && kind === 'first') {
+        const { reserveUnrecordedAnswerNotice, settleUnrecordedAnswerNotice } = require('../dist/state/decision/deleted-answer-failures');
+        const attempt = reserveUnrecordedAnswerNotice(state, answer.click, START);
+        settleUnrecordedAnswerNotice(state, ID, attempt, { kind: 'not_sent', retryAt: START });
+        state.db.prepare('UPDATE meta SET value=json_set(value, \'$.attemptedAt\', ?) WHERE key=?')
+          .run(START - 1, NOTICE_KEY + ID);
+      }
+      if (spent && kind === 'ending') {
+        const { reserveEndedAnswerNotice, settleEndedAnswerNotice } = require('../dist/state/decision/ended-answer-notice');
+        const attempt = reserveEndedAnswerNotice(state, ID, START, true);
+        settleEndedAnswerNotice(state, ID, attempt, { kind: 'not_sent', retryAt: START });
+      }
+      const send = (wait = waitForRecoveryOperation, signal) => kind === 'first'
+        ? startUnrecordedAnswerNotice(gateway, answer.click, Date.now(), signal, wait)
+        : flushEndedAnswerNotices(gateway, wait, { signal });
+      const saved = () => kind === 'first' ? JSON.parse(noticeRow(state)?.value ?? 'null') : {
+        state: endedStatus(state)?.noticeStatus, tries: endedStatus(state)?.noticeTries
+      };
+      const snapshot = () => {
+        const notice = saved();
+        return notice && { ...notice, tries: notice.tries - spent };
+      };
+      const { before, gap = RETRY_GAP, tries, terminal, restart } = await exercise({ t, f, state, parent, events, gateway, send, snapshot, kind });
+      const expectedAt = Date.now() - START + gap;
+      await advance(t, gateway, gap - 1);
+      assert.deepEqual(events.posts.map(post => post.time), before);
+      await advance(t, gateway, 1);
+      await advance(t, gateway, 0);
+      if (restart) {
+        assert.deepEqual(events.posts.map(post => post.time), before);
+        assert.equal(snapshot()?.tries ?? 0, 0);
+        const restarted = await boot();
+        await pass(restarted);
+      }
+      assert.deepEqual(events.posts.map(post => post.time), terminal ? before : [...before, expectedAt]);
+      if (!terminal) assert.equal(events.posts.at(-1).content, kind === 'first' ? noticeText('5551') : endingText('5551'));
+      assert.equal(snapshot()?.state, terminal ?? 'posted');
+      assert.equal(snapshot()?.tries, tries);
+    });
+  }
+}
+
+for (const wait of ['none', 'destination', 'global']) {
+  test(`the shared timer keeps delivery at its original times with ${wait} wait`, async t => {
+    const f = setup(t);
+    const { state } = f;
+    const { start } = simulation(t, f);
+    const gateway = start();
+    const deliveryId = '733000002';
+    assert.equal(state.acceptDiscordMessage({ id: deliveryId, channelId: 'channel', guildId: 'guild',
+      authorId: 'operator', isBot: false, content: 'fixture delivery' }).accepted, true);
+    assert.equal(state.claimDispatch(deliveryId).claimed, true);
+    state.markDispatchFailed(deliveryId, new Error('fixture dispatch failure'));
+    const answer = admit(f);
+    attemptAtMinute(f, answer);
+    gateway.client.rest = {};
+    gateway.discordToken = 'fixture-token';
+    const delivery = [];
+    const notices = [];
+    t.mock.method(globalThis, 'fetch', async (_url, request) => {
+      if (request.method === 'GET') return { ok: true, json: async () => [] };
+      assert.equal(request.method, 'POST');
+      const { content } = JSON.parse(request.body);
+      if (content === noticeText('5551')) notices.push(Date.now() - START);
+      else {
+        delivery.push(Date.now() - START);
+        if (delivery.length === 1) return { ok: false, status: 500 };
+      }
+      return { ok: true, json: async () => ({ id: 'notice' }) };
+    });
+    const offset = wait === 'none' ? 0 : 1000;
+    if (offset) extendNoticeWait(state, 'channel', START + offset, START, wait === 'global');
+    gateway.notSubmittedFollowUp.schedule.arm(START);
+    startUnrecordedAnswerNotice(gateway, answer.click, START, undefined, waitForRecoveryOperation);
+    await advance(t, gateway, 0);
+    if (offset) await advance(t, gateway, offset);
+    await advance(t, gateway, 59_999);
+    assert.deepEqual(delivery, [offset]);
+    await advance(t, gateway, 1);
+    assert.deepEqual(delivery, [offset, offset + 60_000]);
+    assert.deepEqual(notices, [offset]);
+  });
+}
+
+for (const exitDuring of ['lookup', 'post']) {
+  test(`an exit during the ending notice ${exitDuring} preserves its send outcome on restart`, async t => {
+    const f = setup(t);
+    const { events, start, restart } = simulation(t, f);
+    admit(f);
+    rebind(f.state);
+    const offline = start();
+    offline.setTransportReady(false);
+    await pass(offline);
+    assert.equal(endedStatus(f.state)?.noticeStatus, 'pending');
+
+    const child = spawnSync(process.execPath, [
+      path.join(__dirname, 'ended-answer-notice-exit-fixture.js'), f.dbPath, exitDuring
+    ], { encoding: 'utf8' });
+    assert.equal(child.status, 0, child.stderr);
+    assert.equal(child.stdout, `exited during ${exitDuring}\n`);
+    const before = endedStatus(f.state);
+    const gateway = await restart(offline);
+    await pass(gateway);
+    gateway.pauseConnection('probe disconnect');
+    t.mock.method(gateway, 'recoverTransport', async () => ({ ready: true, state: 'ready' }));
+    await gateway.onTransportReconnect('probe reconnect');
+    await Promise.all([...gateway.inFlight]);
+
+    const posted = exitDuring === 'post';
+    assert.deepEqual({
+      posts: events.posts.map(({ content }) => content),
+      before: [before?.noticeStatus, before?.noticeTries],
+      after: [endedStatus(f.state)?.noticeStatus, endedStatus(f.state)?.noticeTries]
+    }, {
+      posts: posted ? [] : [endingText('5551')],
+      before: posted ? ['unknown', 1] : ['pending', 0],
+      after: posted ? ['unknown', 1] : ['posted', 1]
+    });
+  });
+}
+
+function unbindInChild(f) {
+  const cli = path.join(__dirname, '../src/cli.js');
+  const child = spawnSync(process.execPath, [
+    '-e', 'setTimeout(() => process.exit(124), 10000).unref(); require(process.argv[1]).main().catch(error => { console.error(error); process.exitCode = 1; });',
+    cli, 'unbind', '--channel-id', 'channel', '--state-dir', f.dir, '--db', f.dbPath
+  ], { encoding: 'utf8' });
+  assert.equal(child.status, 0, child.stderr);
+  assert.deepEqual(JSON.parse(child.stdout), { unbound: true });
+  return child.stderr;
+}
+
+test('a definite ending lookup failure settles without reserving a POST', async t => {
+  const f = setup(t);
+  const { events, start } = simulation(t, f);
+  admit(f);
+  rebind(f.state);
+  f.state.db.exec(`CREATE TEMP TRIGGER no_post_reservation BEFORE UPDATE ON meta
+    WHEN NEW.key GLOB 'ended-decision-answer:*' AND json_extract(NEW.value, '$.notice') = 'reserved'
+    BEGIN SELECT RAISE(ABORT, 'there is no POST to reserve'); END;`);
+  events.fetch = async () => { throw Object.assign(new Error('parent not found'), { status: 404 }); };
+  await pass(start());
+  assert.deepEqual(events.posts, []);
+  assert.equal(endedStatus(f.state)?.noticeStatus, 'retrying');
+  assert.equal(endedStatus(f.state)?.noticeTries, 1);
+});
+
+for (const boundary of ['parent lookup', 'send dispatch', 'final shared wait read']) {
+  test(`a separate CLI unbind during the ${boundary} suppresses the first notice`, async t => {
+    const f = setup(t);
+    const { state } = f;
+    const { events, parent, start } = simulation(t, f);
+    const answer = admit(f);
+    attemptAtMinute(f, answer);
+    const gateway = start();
+    let cliLog;
+    const unbind = () => { cliLog = unbindInChild(f); };
+    let waitForOperation = waitForRecoveryOperation;
+    if (boundary === 'parent lookup') {
+      events.fetch = async () => {
+        await flush();
+        unbind();
+        events.fetch = null;
+        return parent;
+      };
+    } else if (boundary === 'send dispatch') {
+      let operations = 0;
+      waitForOperation = (operation, ...args) => waitForRecoveryOperation(async () => {
+        if (++operations === 2) {
+          await flush();
+          unbind();
+        }
+        return operation();
+      }, ...args);
+    } else {
+      let checkedParent = false;
+      const permission = gateway.historyPermission.bind(gateway);
+      t.mock.method(gateway, 'historyPermission', (...args) => {
+        checkedParent = true;
+        return permission(...args);
+      });
+      const exec = state.db.exec.bind(state.db);
+      const probe = t.mock.method(state.db, 'exec', sql => {
+        if (checkedParent && sql === 'BEGIN IMMEDIATE') {
+          probe.mock.restore();
+          unbind();
+        }
+        return exec(sql);
+      });
+    }
+
+    startUnrecordedAnswerNotice(gateway, answer.click, START, undefined, waitForOperation);
+    await Promise.all([...gateway.inFlight]);
+    assert.match(cliLog, /recovery ended because its binding was replaced or removed/);
+    assert.equal(endedStatus(state)?.noticeStatus, 'pending');
+    const beforeEnding = events.posts.map(({ content }) => content);
+    await pass(gateway);
+    assert.deepEqual(beforeEnding, []);
+    assert.deepEqual(events.posts.map(({ content }) => content), [endingText('5551')]);
+  });
+}
+
+for (const transition of ['handoff', 'same-session rebind', 'other-session rebind', 'unbind']) {
+  for (const firstPosted of [false, true]) {
+    for (const restartBeforePost of [false, true]) {
+      test(`${transition}: ending posts once with first notice ${firstPosted ? 'posted' : 'absent'} and ${restartBeforePost ? 'a restart' : 'the Gateway running'}`,
+        { timeout: 30000 }, async t => {
+          const f = setup(t, transition === 'handoff' ? { conductorId: 'test-conductor', repoKey: 'repo:test' } : undefined);
+          const { events, start, restart } = simulation(t, f);
+          const answer = admit(f);
+          attemptAtMinute(f, answer, firstPosted ? START - 60_000 : START);
+          let gateway = start();
+          if (firstPosted) await pass(gateway);
+          const previous = f.state.getBinding('channel');
+          let cliLog = '';
+          if (transition === 'unbind') {
+            cliLog = unbindInChild(f);
+            assert.equal(endedStatus(f.state)?.noticeStatus, 'pending');
+            assert.deepEqual(f.state.listDecisionAnswersFromRetiredThreads(), []);
+            assert.match(cliLog, /recovery ended because its binding was replaced or removed/);
+          } else if (transition === 'handoff') {
+            f.state.handoffConductor({ ...previous, fromNativeId: previous.nativeId,
+              fromGeneration: previous.generation, nativeId: 'a1d31f50-4c23-4810-9f4b-0bc202c17547', handoffId: 'ending-handoff' });
+          } else if (transition === 'same-session rebind') {
+            f.state.rebind(previous);
+          } else {
+            rebind(f.state);
+          }
+          assert.deepEqual(events.posts.map(post => post.content), firstPosted ? [noticeText('5551')] : []);
+          if (restartBeforePost) gateway = await restart(gateway);
+          await pass(gateway);
+          for (let cycle = 0; cycle < 2; cycle++) {
+            gateway = await restart(gateway);
+            await pass(gateway);
+          }
+          assert.deepEqual(events.posts.map(post => post.content),
+            [...(firstPosted ? [noticeText('5551')] : []), endingText('5551')]);
+          assert.deepEqual(events.posts.at(-1).allowedMentions, { parse: [], repliedUser: false });
+          assert.equal(new Set(events.posts.map(post => post.nonce)).size, events.posts.length);
+          assert.equal(endedStatus(f.state)?.noticeStatus, 'posted');
+          assert.equal(endedStatus(f.state)?.noticeTries, 1);
+          assert.equal(failedStatus(f.state), undefined);
+          assert.equal(noticeRow(f.state), undefined);
+          assert.deepEqual(f.state.listDecisionAnswersFromRetiredThreads(), []);
+          assert.equal(f.state.getMessage(ID), null);
+          assert.equal([cliLog, ...events.logs].filter(line => line.includes('recovery ended because its binding')).length, 1);
+        });
+    }
+  }
+}
+
+test('a reserved first notice cannot post after its binding ends', { timeout: 30000 }, async t => {
+  const f = setup(t);
+  const { events, parent, start } = simulation(t, f);
+  attemptAtMinute(f, admit(f));
+  const gateway = start();
+  const held = Promise.withResolvers();
+  events.fetch = async () => {
+    events.fetch = null;
+    return held.promise;
+  };
+  await recover(gateway);
+  assert.equal(JSON.parse(noticeRow(f.state).value).state, 'reserved');
+  rebind(f.state);
+  held.resolve(parent);
+  await Promise.all([...gateway.inFlight]);
   assert.deepEqual(events.posts, []);
   await pass(gateway);
+  assert.deepEqual(events.posts.map(post => post.content), [endingText('5551')]);
   assert.equal(noticeRow(f.state), undefined);
+});
+
+test('an ending notice spends five tries across real Gateway start and reconnect entrypoints', { timeout: 30000 }, async t => {
+  const f = setup(t);
+  const { events, start, boot } = simulation(t, f);
+  admit(f);
+  rebind(f.state);
+  events.send = () => { throw Object.assign(new Error('denied'), { status: 403 }); };
+  const initial = start();
+  await pass(initial);
+  await pass(initial);
+  assert.equal(events.posts.length, 1);
+  await initial.stop();
+  t.mock.timers.tick(RETRY_GAP);
+  const gateway = await boot();
+  await Promise.all([...gateway.inFlight]);
+  assert.equal(events.posts.length, 2);
+  for (let cycle = 0; cycle < 4; cycle++) {
+    gateway.pauseConnection('test disconnect');
+    t.mock.timers.tick(RETRY_GAP);
+    await gateway.onTransportReconnect('resume');
+    await Promise.all([...gateway.inFlight]);
+    assert.equal(events.posts.length, Math.min(cycle + 3, 5));
+  }
+  assert.deepEqual(events.posts.map(post => post.content), Array(5).fill(endingText('5551')));
+  assert.equal(new Set(events.posts.map(post => post.nonce)).size, 1);
+  assert.equal(endedStatus(f.state)?.noticeStatus, 'exhausted');
+  assert.equal(endedStatus(f.state)?.noticeTries, 5);
+  assert.equal(events.logs.filter(line => line.includes('could not post the ended answer notice after five tries')).length, 1);
+});
+
+test('the second reconnect retries an ending while the previous lookup is still in flight', async t => {
+  const f = setup(t);
+  const { events, parent, start } = simulation(t, f);
+  admit(f);
+  rebind(f.state);
+  const gateway = start();
+  t.mock.method(gateway, 'recoverTransport', async () => ({ ready: true, state: 'ready' }));
+  events.send = () => { throw Object.assign(new Error('permission denied'), { status: 403 }); };
+  await pass(gateway);
+  assert.equal(endedStatus(f.state)?.noticeStatus, 'retrying');
+
+  const entered = Promise.withResolvers();
+  const lookup = Promise.withResolvers();
+  events.fetch = () => {
+    entered.resolve();
+    return lookup.promise;
+  };
+  gateway.pauseConnection('first disconnect');
+  t.mock.timers.tick(RETRY_GAP);
+  await gateway.onTransportReconnect('first reconnect');
+  await entered.promise;
+  const triesDuringLookup = endedStatus(f.state)?.noticeTries;
+
+  events.fetch = null;
+  events.send = null;
+  gateway.pauseConnection('second disconnect');
+  await gateway.onTransportReconnect('second reconnect');
+  lookup.resolve(parent);
+  await Promise.all([...gateway.inFlight]);
+
+  assert.equal(triesDuringLookup, 1);
+  assert.deepEqual({
+    posts: events.posts.map(({ content }) => content),
+    status: endedStatus(f.state)?.noticeStatus,
+    tries: endedStatus(f.state)?.noticeTries
+  }, { posts: [endingText('5551'), endingText('5551')], status: 'posted', tries: 2 });
+});
+
+test('an unknown ending write is not replayed after restart', { timeout: 30000 }, async t => {
+  const f = setup(t);
+  const { events, start, restart } = simulation(t, f);
+  admit(f);
+  rebind(f.state);
+  events.send = () => { throw new Error('connection reset after request'); };
+  let gateway = start();
+  await pass(gateway);
+  assert.equal(endedStatus(f.state)?.noticeStatus, 'unknown');
+  gateway = await restart(gateway);
+  await pass(gateway);
+  assert.deepEqual(events.posts.map(post => post.content), [endingText('5551')]);
+});
+
+test('the only ending posts when its shared wait expires without another recovery pass', async t => {
+  const f = setup(t);
+  const { events, start } = simulation(t, f);
+  admit(f);
+  rebind(f.state);
+  extendNoticeWait(f.state, 'channel', START + 1000, START, false);
+  const gateway = start();
+  await pass(gateway);
+  assert.deepEqual(f.state.listDecisionRecoveryClicks().retired, []);
+  assert.equal(endedStatus(f.state)?.noticeTries, 0);
+
+  await advance(t, gateway, 999);
+  assert.deepEqual(events.posts, []);
+  await advance(t, gateway, 1);
+  assert.deepEqual(events.posts.map(({ content, time }) => ({ content, time })), [
+    { content: endingText('5551'), time: 1000 }
+  ]);
+  assert.equal(endedStatus(f.state)?.noticeTries, 1);
+});
+
+test('a first notice waits out an extended shared limit without spending a try', async t => {
+  const f = setup(t);
+  const { events, start } = simulation(t, f);
+  const answer = admit(f);
+  attemptAtMinute(f, answer);
+  const gateway = start();
+  extendNoticeWait(f.state, 'channel', START + 1000, START, false);
+  startUnrecordedAnswerNotice(gateway, answer.click, START, undefined, waitForRecoveryOperation);
+  assert.equal(noticeRow(f.state), undefined);
+
+  extendNoticeWait(f.state, 'other-channel', START + 2000, START, true);
+  await advance(t, gateway, 1000);
+  assert.deepEqual(events.posts, []);
+  assert.equal(noticeRow(f.state), undefined);
+  await advance(t, gateway, 1000);
+  assert.deepEqual(events.posts.map(({ content, time }) => ({ content, time })), [
+    { content: noticeText('5551'), time: 2000 }
+  ]);
+});
+
+for (const global of [false, true]) {
+  test(`a shared ${global ? 'global' : 'destination'} wait spends neither answer notice's try`, { timeout: 30000 }, async t => {
+    const f = setup(t);
+    const { events, start } = simulation(t, f);
+    admit(f);
+    rebind(f.state);
+    const nextId = '733000002';
+    attemptAtMinute(f, admit(f, nextId, '5552'));
+    extendNoticeWait(f.state, global ? 'other-channel' : 'channel', START + 1000, START, global);
+    const gateway = start();
+    await pass(gateway);
+    assert.deepEqual(events.posts, []);
+    assert.equal(endedStatus(f.state)?.noticeTries, 0);
+    assert.equal(noticeRow(f.state, nextId), undefined);
+    await advance(t, gateway, 1000);
+    assert.deepEqual(events.posts.map(post => post.content).sort(), [endingText('5551'), noticeText('5552')].sort());
+  });
+}
+
+for (const first of [true, false]) {
+  test(`a ${first ? 'first' : 'ending'} answer notice shares a rate limit with other notice senders`, { timeout: 30000 }, async t => {
+    const f = setup(t);
+    const { events, start } = simulation(t, f);
+    const answer = admit(f);
+    if (first) attemptAtMinute(f, answer);
+    else rebind(f.state);
+    events.send = () => {
+      throw Object.assign(new Error('limited'), { status: 429, retryAfterMs: 4000, global: !first });
+    };
+    await pass(start());
+    assert.equal(noticeWait(f.state, 'channel'), START + 4000);
+    assert.equal(noticeWait(f.state, 'unrelated-destination'), first ? 0 : START + 4000);
+  });
+}
+
+test('the sender uses the shared notice outcome vocabulary', { timeout: 30000 }, () => {
+  const { ANSWER_NOTICE_OUTCOMES } = require('../dist/state/decision/answer-notice-outcome');
+  const source = fs.readFileSync(require.resolve('../src/discord/unrecorded-answer-notice'), 'utf8');
+  for (const [name, wire] of Object.entries(ANSWER_NOTICE_OUTCOMES)) {
+    assert.match(source, new RegExp(`\\bOUTCOME\\.${name}\\b`));
+    assert.doesNotMatch(source, new RegExp("['\"`]" + wire + "['\"`]"));
+  }
 });
 
 test('repair while the parent lookup is pending suppresses the outdated notice', { timeout: 30000 }, async t => {
