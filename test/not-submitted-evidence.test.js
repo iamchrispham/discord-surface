@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
+const { isDeepStrictEqual } = require('node:util');
 const { ChannelType } = require('discord.js');
 const { DiscordGateway } = require('../src/discord');
 const { SurfaceState, NATIVE_ACK_RECEIPT, COURIER_RECEIPT_KINDS } = require('../src/state');
@@ -203,6 +204,32 @@ test('a second not_submitted can count evidence for its own preceding claim', { 
   assert.deepEqual([result.recorded, result.refusal], [true, undefined]);
   assert.equal(f.state.claimDispatch(id).claimed, false);
   assert.equal(observedKind(f.state, claimKind).length, 2);
+});
+
+test('a dispatch at another generation cannot admit evidence from the current owner', { timeout: 10000 }, async t => {
+  const outcomes = [];
+  for (const kind of ['acknowledgment', 'reply']) {
+    const f = setup(t);
+    markFirstDispatchUncertain(f.state);
+    assert.equal((await recover(t, f)).state, 'accepted');
+    assert.equal(f.state.getMessage(id).generation, identity.generation);
+    const { changes } = f.state.db.prepare('UPDATE receipts SET detail=? WHERE discord_id=? AND kind=?')
+      .run(JSON.stringify({ generation: identity.generation + 1 }), id, claimKind);
+    assert.equal(changes, 1);
+
+    const snapshot = () => ({
+      message: f.state.getMessage(id),
+      receipts: f.state.listReceipts(),
+      replyParts: f.state.listReplyParts(id)
+    });
+    const before = snapshot();
+    const result = await sendEvidence(t, f, kind).catch(error => ({ refusal: error.message }));
+    outcomes.push({ ...result, unchanged: isDeepStrictEqual(snapshot(), before) });
+  }
+  assert.deepEqual(outcomes, [
+    { refusal: 'native acknowledgment is not accepted in state accepted', unchanged: true },
+    { refusal: 'reply is not accepted in state accepted', unchanged: true }
+  ]);
 });
 
 test('refusals keep their base errors, receipts and message state', { timeout: 10000 }, async t => {
