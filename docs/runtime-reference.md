@@ -197,13 +197,15 @@ a later binding through memory or history.
 
 A thread holds at most 100 messages in memory. The Gateway logs messages past that limit and
 can read them from Discord history. The store holds at most 100 restart records. At capacity,
-a new thread's record replaces the one whose latest message has the oldest ID. The Gateway logs
-the evicted thread and its earliest message ID. The evicted thread can lose restart recovery.
-Updating a thread's existing record leaves the other records in place. If the write fails,
-the Gateway logs the failure and can still enroll while it runs. When 100 outstanding threads
+a new thread's record replaces the one whose latest message has the oldest ID. The Gateway ends
+that thread's in-memory hold and logs the removal. Later enrollment reads eligible messages
+from Discord history, with or without a restart. Those messages lose their held-generation
+protection when a binding change records no fence. A recorded fence still limits history.
+Updating a thread's existing record leaves the other records in place. If a write fails,
+the Gateway logs it and leaves the unsaved message in Discord history. When 100 outstanding threads
 hold memory slots, it schedules a discovery scan for that parent.
-An older thread without a restart record can miss its first message if the Gateway stops before
-enrollment. Once enrollment commits, the thread's history cursor takes over and repeated Discord
+An older thread without a restart record can miss its first message if the eventual
+enrollment cutoff excludes it. Once enrollment commits, the thread's history cursor takes over and repeated Discord
 events for messages already taken in are deduplicated. Recovery after a restart depends on Discord
 history returning the held message. Threads created by anyone
 else or by a bot, private threads, forum posts, and threads under an unbound or inactive channel

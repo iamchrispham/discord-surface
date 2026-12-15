@@ -381,7 +381,7 @@ for (const ending of ['delete event', 'disqualification', 'unbind', 'explicit en
   });
 }
 
-test('a held-record write failure still leaves the live message in memory and logs the failure', OPTIONS, async t => {
+test('a held-record write failure leaves the message in history and logs the failure', OPTIONS, async t => {
   const f = setup(t);
   const [message] = setMessages(f, '2021');
   const first = f.reopen();
@@ -391,15 +391,16 @@ test('a held-record write failure still leaves the live message in memory and lo
   const restore = failChildLookup(f);
   first.gateway.boundMessage(message);
   await drain(first);
-  assert.equal(first.gateway.autoEnrollmentRetries.get(f.child.id)?.waiting[0]?.id, message.id);
+  assert.equal(first.gateway.autoEnrollmentRetries.has(f.child.id), false);
   assert.equal(readHeldThread(first.state, f.child.id), null);
   assert.ok(f.logs.some(line => line.includes('could not save held message 2021: simulated held write failure')));
   restore();
   const later = f.message('2030');
   f.histories.set(f.child.id, [message, later]);
+  first.state.db.exec('DROP TRIGGER refuse_held');
   first.gateway.boundMessage(later);
   await drain(first);
-  assert.deepEqual(f.dispatched.map(item => item.id).sort(), [message.id, later.id], f.logs.join('\n'));
+  assert.deepEqual(f.dispatched.map(item => item.id), [later.id], f.logs.join('\n'));
 });
 
 test('a scan that runs out of time before reaching the thread leaves the record for the next start', OPTIONS, async t => {
@@ -460,7 +461,7 @@ test('at capacity the new held thread recovers once after restart and evicts the
   assert.deepEqual(f.dispatched.map(item => item.id), [message.id]);
   assert.deepEqual(listHeldThreads(next.state).map(record => record.threadId).sort(), previous.filter(id => id !== '3001'));
   assert.deepEqual(f.logs.filter(line => line.includes('evicted held thread')),
-    ['thread enrollment for 2000: evicted held thread 3001 at the 100-record limit (earliest message 900)']);
+    ['thread enrollment for 2000: evicted held thread 3001 at the 100-record limit (earliest message 900). Its messages return through thread history.']);
 });
 
 test('updating a held thread at capacity preserves every record', OPTIONS, async t => {
@@ -492,7 +493,7 @@ test('a failed new hold rolls back the eviction and logs the write failure', OPT
   await drain(first);
   restore();
   assert.deepEqual(listHeldThreads(first.state).map(record => record.threadId).sort(), previous);
-  assert.equal(first.gateway.autoEnrollmentRetries.get(f.child.id)?.waiting[0]?.id, message.id);
+  assert.equal(first.gateway.autoEnrollmentRetries.has(f.child.id), false);
   assert.ok(f.logs.every(line => !line.includes('evicted held thread')));
   assert.ok(f.logs.some(line => line.includes('could not save held message 6000: simulated new held write failure')));
 });

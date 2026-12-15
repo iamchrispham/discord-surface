@@ -16,7 +16,10 @@ test('held message release and rejection have one route each', () => {
     'discord.js: for (const { message } of waiting) this.boundMessage(message, binding);'
   ]);
   const gateway = fs.readFileSync(path.join(source, 'discord.js'), 'utf8');
-  assert.match(gateway, /releaseHeldEnrollmentMessages\(thread, waiting\) \{\s+const \{ binding \} = reconcileHeldMessages\(this, thread\.id, thread\.parentId, waiting\);\s+for \(const \{ message \} of waiting\) this\.boundMessage\(message, binding\);/);
+  assert.match(gateway, /releaseHeldEnrollmentMessages\(thread, waiting\) \{\s+const \{ binding \} = reconcileHeldMessages\(this, thread\.id, thread\.parentId, waiting, \{ transferred: true \}\);\s+for \(const \{ message \} of waiting\) this\.boundMessage\(message, binding\);/);
+  assert.deepEqual(matches(/\.releaseHeldEnrollmentMessages\s*\(/), [
+    'discord.js: if (transferCutoff) this.releaseHeldEnrollmentMessages(thread, waiting);'
+  ]);
   assert.deepEqual(matches(/\.receipt\(null, INTAKE_REJECTED,/), [
     'state/intake-rejection.js: state.receipt(null, INTAKE_REJECTED, {'
   ]);

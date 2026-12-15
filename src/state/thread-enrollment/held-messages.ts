@@ -214,7 +214,8 @@ function oldestHeldThreadAtCapacity(state: Store, threadId: string): HeldThread 
   return records.reduce((oldest, record) => BigInt(record.latest) < BigInt(oldest.latest) ? record : oldest);
 }
 
-export function rememberHeldThread(state: ThreadEnrollmentState, threadId: string, binding: ThreadBinding, id: string): HeldThread | null {
+export function rememberHeldThread(state: ThreadEnrollmentState, threadId: string, binding: ThreadBinding, id: string):
+  { evicted: HeldThread | null } | null {
   if (!validId(id) || !validId(binding.channelId) || !validGeneration(binding.generation)) return null;
   return state.transaction(() => {
     const current = state.getBinding(binding.channelId);
@@ -228,12 +229,12 @@ export function rememberHeldThread(state: ThreadEnrollmentState, threadId: strin
       entry.generation === binding.generation && entry.throughId !== undefined &&
       BigInt(entry.id) <= BigInt(id) && BigInt(id) <= BigInt(entry.throughId)
     ));
-    if (duplicate && !previous?.compacted) return null;
+    if (duplicate && !previous?.compacted) return { evicted: null };
     const wasOverflowing = previous?.overflow ?? false;
     const overflow = duplicate ? wasOverflowing : appendHeldEntry(entries, { id, generation: binding.generation }, wasOverflowing);
     const evicted = held ? null : oldestHeldThreadAtCapacity(state, threadId);
     if (evicted) forgetHeldThread(state, evicted);
     writeHeldThread(state, threadId, binding.channelId, binding.generation, entries, overflow);
-    return evicted;
+    return { evicted };
   });
 }

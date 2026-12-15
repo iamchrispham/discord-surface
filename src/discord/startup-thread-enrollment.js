@@ -116,7 +116,7 @@ async function scanBoundParent(gateway, { binding, marker }, epoch, signal, dead
       }
       let cutoff;
       try {
-        const held = reconcileHeldMessages(gateway, thread.id, channelId, []);
+        const held = reconcileHeldMessages(gateway, thread.id, channelId);
         if (held.binding?.generation !== binding.generation) return;
         const trigger = held.trigger;
         cutoff = autoEnrollmentCutoff(thread.id, marker, trigger, transition);

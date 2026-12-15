@@ -583,7 +583,6 @@ class DiscordGateway {
         if (!retry) return;
         const route = this.state.getMessageRoute(thread.id);
         if (route?.enrollment && bindingIdentityMatches(current, route.binding)) {
-          this.releaseHeldEnrollmentMessages(thread, retry.waiting);
           this.autoEnrollmentRetries.delete(thread.id);
           return;
         }
@@ -879,7 +878,7 @@ class DiscordGateway {
     const attempt = this.autoEnrollments.get(thread.id);
     const waiting = attempt?.waiting ?? this.autoEnrollmentRetries.get(thread.id)?.waiting ?? [];
     const { binding, transition, trigger, rejected } = reconcileHeldMessages(this, thread.id, thread.parentId, waiting,
-      qualified ? message : null);
+      { message: qualified ? message : null });
     if (!attempt && !waiting.length) this.autoEnrollmentRetries.delete(thread.id);
     if (!binding?.active) return false;
     if (!qualified) {
@@ -888,9 +887,8 @@ class DiscordGateway {
     }
     if (pendingOnly && !waiting.length && !trigger) return false;
     if (rejected) return true;
-    if (message?.author?.id === operatorId && !message.author.bot && message.guildId === binding.guildId) {
-      saveHeldThread(this, thread.id, binding, message);
-    }
+    const operatorMessage = message?.author?.id === operatorId && !message.author.bot && message.guildId === binding.guildId;
+    const saved = operatorMessage && saveHeldThread(this, thread.id, binding, message);
     if (this.stopping) return Boolean(message);
     if (!attempt && !this.autoEnrollmentRetries.has(thread.id) &&
         this.autoEnrollments.size + this.autoEnrollmentRetries.size >= AUTO_ENROLLMENT_THREAD_LIMIT) {
@@ -900,7 +898,7 @@ class DiscordGateway {
       }
       return Boolean(message);
     }
-    if (message) this.holdForEnrollment(thread.id, waiting, message, binding);
+    if (saved) this.holdForEnrollment(thread.id, waiting, message, binding);
     if (attempt) return true;
     const marker = this.state.ensureAutoEnrollmentMarker(thread.parentId, this.autoEnrollmentSince);
     const selectCutoff = preserved => {
@@ -909,30 +907,34 @@ class DiscordGateway {
       return marker && autoEnrollmentCutoff(thread.id, marker, earliest, transition);
     };
     const cutoff = selectCutoff(trigger);
-    if (!cutoff) return false;
+    if (!cutoff) return operatorMessage;
     this.autoEnrollmentRetries.delete(thread.id);
     const controller = new AbortController();
     const pending = { waiting, controller };
     this.autoEnrollments.set(thread.id, pending);
     this.controllers.add(controller);
     const catchUp = () => this.catchUpLiveIntake({ channelId: thread.id });
+    let transferCutoff = null;
     // An expired attempt is aborted, so a fetch that settles late cannot write the enrollment after its held messages moved on.
     const work = waitForRecoveryOperation(() => enrollPublicThread(this.state, this.client, thread.parentId, thread.id,
       controller.signal, cutoff, { binding, operatorId, refreshAutomaticCutoff: () => {
         const current = reconcileHeldMessages(this, thread.id, thread.parentId, waiting);
-        return bindingIdentityMatches(binding, current.binding) ? selectCutoff(current.trigger) : null;
+        transferCutoff = bindingIdentityMatches(binding, current.binding) ? selectCutoff(current.trigger) : null;
+        return transferCutoff;
       } }),
       controller.signal, Date.now() + this.recoveryTimeoutMs, () => controller.abort())
       .then(() => {
         if (this.stopping || this.autoEnrollments.get(thread.id) !== pending) return;
-        this.releaseHeldEnrollmentMessages(thread, waiting);
+        if (transferCutoff) this.releaseHeldEnrollmentMessages(thread, waiting);
         this.autoEnrollments.delete(thread.id);
         return catchUp().catch(error => this.recoveryHandoff.retry(`live intake ${thread.id}`, catchUp, error));
       }).catch(error => {
         if (this.autoEnrollments.get(thread.id) !== pending) return;
         if (!this.stopping) {
           if (isDeletedChannelError(error)) {
-            this.retireDeletedThread(thread.id);
+            this.autoEnrollments.delete(thread.id);
+            if (waiting.length) this.autoEnrollmentRetries.set(thread.id, { thread, binding, waiting });
+            this.boundThreadDelete(thread);
             return;
           }
           if (error instanceof ThreadQualificationError && this.isCurrentBinding(binding)) {
@@ -958,7 +960,7 @@ class DiscordGateway {
   }
 
   releaseHeldEnrollmentMessages(thread, waiting) {
-    const { binding } = reconcileHeldMessages(this, thread.id, thread.parentId, waiting);
+    const { binding } = reconcileHeldMessages(this, thread.id, thread.parentId, waiting, { transferred: true });
     for (const { message } of waiting) this.boundMessage(message, binding);
   }
 
@@ -1018,6 +1020,7 @@ class DiscordGateway {
 
   retireDeletedThread(threadId) {
     if (typeof threadId !== 'string') return null;
+    const retired = this.state.retireDeletedThread(threadId);
     const attempt = this.autoEnrollments.get(threadId);
     const retry = this.autoEnrollmentRetries.get(threadId);
     this.autoEnrollments.delete(threadId);
@@ -1026,7 +1029,6 @@ class DiscordGateway {
     for (const { id } of attempt?.waiting ?? retry?.waiting ?? []) {
       this.logger(`thread enrollment for ${threadId}: released message ${id} because the thread was deleted`);
     }
-    const retired = this.state.retireDeletedThread(threadId);
     if (retired && !this.stopping) {
       try {
         for (const message of this.notSubmittedFollowUp.readFailureNotices({ deletedThreadId: threadId })) {

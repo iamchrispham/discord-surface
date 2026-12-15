@@ -6,10 +6,22 @@ const { caughtError } = require('./recovery-fetch');
 const { heldMessageRejection } = require('../state/intake-rejection');
 const { heldBindingFence, heldDropLog, heldMessageDisposition } = require('../state/thread-enrollment/held-message-disposition');
 
+function heldThreadWaiting(gateway, threadId) {
+  return gateway.autoEnrollments.get(threadId)?.waiting ?? gateway.autoEnrollmentRetries.get(threadId)?.waiting ?? [];
+}
+
+function endHeldThread(gateway, threadId) {
+  heldThreadWaiting(gateway, threadId).length = 0;
+  gateway.autoEnrollmentRetries.delete(threadId);
+}
+
 function discardHeldThread(gateway, threadId, parentChannelId) {
   try {
-    const record = readHeldThread(gateway.state, threadId);
-    if (record?.parentChannelId === parentChannelId) forgetHeldThread(gateway.state, record);
+    gateway.state.transaction(() => {
+      const record = readHeldThread(gateway.state, threadId);
+      if (record?.parentChannelId === parentChannelId) forgetHeldThread(gateway.state, record);
+    });
+    endHeldThread(gateway, threadId);
   } catch (error) {
     gateway.logger(`thread enrollment for ${threadId}: could not discard held message: ${caughtError(error).message}`);
   }
@@ -18,14 +30,15 @@ function discardHeldThread(gateway, threadId, parentChannelId) {
 function pruneHeldThreads(gateway) {
   for (const record of listHeldThreads(gateway.state)) {
     try {
-      reconcileHeldMessages(gateway, record.threadId, record.parentChannelId, []);
+      reconcileHeldMessages(gateway, record.threadId, record.parentChannelId);
     } catch (error) {
       gateway.logger(`held thread cleanup for ${record.threadId} failed: ${caughtError(error).message}`);
     }
   }
 }
 
-function reconcileHeldMessages(gateway, threadId, parentChannelId, waiting, message = null) {
+function reconcileHeldMessages(gateway, threadId, parentChannelId, waiting = heldThreadWaiting(gateway, threadId),
+  { message = null, transferred = false } = {}) {
   const { state } = gateway;
   const dropped = [];
   const result = state.transaction(() => {
@@ -33,8 +46,9 @@ function reconcileHeldMessages(gateway, threadId, parentChannelId, waiting, mess
     const transition = binding?.active ? state.getThreadBindingTransition(binding) : null;
     const fence = heldBindingFence(transition);
     const record = readHeldThread(state, threadId);
+    const ownsHold = record?.parentChannelId === parentChannelId;
     let trigger = null;
-    if (record?.parentChannelId === parentChannelId) {
+    if (ownsHold) {
       const eligible = settleHeldThread(state, record, binding, dropped);
       if (state.getBinding(threadId)?.active || state.getThreadEnrollment(threadId)) {
         const remaining = readHeldThread(state, threadId);
@@ -53,7 +67,7 @@ function reconcileHeldMessages(gateway, threadId, parentChannelId, waiting, mess
       if (drop) dropped.push(drop);
       return true;
     };
-    const eligible = waiting.filter(item => !rejects(item.id, item.binding.generation));
+    const eligible = ownsHold || transferred ? waiting.filter(item => !rejects(item.id, item.binding.generation)) : [];
     const rejected = Boolean(binding?.active && message && rejects(message.id, binding.generation));
     return { binding, transition, eligible, trigger, rejected };
   });
@@ -65,12 +79,17 @@ function reconcileHeldMessages(gateway, threadId, parentChannelId, waiting, mess
 
 function saveHeldThread(gateway, threadId, binding, message) {
   try {
-    const evicted = rememberHeldThread(gateway.state, threadId, binding, message.id);
-    if (evicted) {
-      gateway.logger(`thread enrollment for ${threadId}: evicted held thread ${evicted.threadId} at the ${HELD_THREAD_LIMIT}-record limit (earliest message ${evicted.earliest})`);
+    const saved = rememberHeldThread(gateway.state, threadId, binding, message.id);
+    if (!saved) return false;
+    if (saved.evicted) {
+      const { evicted } = saved;
+      endHeldThread(gateway, evicted.threadId);
+      gateway.logger(`thread enrollment for ${threadId}: evicted held thread ${evicted.threadId} at the ${HELD_THREAD_LIMIT}-record limit (earliest message ${evicted.earliest}). Its messages return through thread history.`);
     }
+    return true;
   } catch (error) {
     gateway.logger(`thread enrollment for ${threadId}: could not save held message ${message.id}: ${caughtError(error).message}`);
+    return false;
   }
 }
 
