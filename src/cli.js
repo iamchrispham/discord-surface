@@ -381,6 +381,7 @@ async function compactStoreCommand(args) {
 
 function status(args) {
   const { deletedDecisionStatus } = require('./state/decision-failure-notice');
+  const { gatewayStatusWithConnectionReport } = require('./discord/connection-report');
   if (Object.hasOwn(args, 'all') && args.all !== true) throw new Error('--all takes no value');
   const messageId = Object.hasOwn(args, 'message-id') ? required(args, 'message-id') : null;
   if (messageId && args.all) throw new Error('--message-id and --all cannot be used together');
@@ -401,7 +402,8 @@ function status(args) {
     const { listUnfinishedTownHalls } = require('../dist/state/town-hall-journal/progress');
     const { StateCorruptError, discordNonce } = require('./state');
     const townHallBroadcasts = listUnfinishedTownHalls({ StateCorruptError, BindingError, discordNonce }, state, MESSAGE_STATES, Date.now());
-    print({ config, gateway: gatewayProcessStatus(pathsFor(args)), readiness, bindings, held, heldSessions,
+    const runtime = gatewayProcessStatus(pathsFor(args));
+    print({ config, gateway: gatewayStatusWithConnectionReport(state.db, runtime), readiness, bindings, held, heldSessions,
       ...(releasedUncertain ? { releasedUncertain } : {}), endedFailureNotices,
       ...(failedDeletedDecisionAnswers ? { failedDeletedDecisionAnswers } : {}), window, messages, receipts, courierDeliveries,
       ...(townHallBroadcasts.length ? { townHallBroadcasts } : {}) });

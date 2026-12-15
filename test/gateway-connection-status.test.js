@@ -1,0 +1,205 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { execFileSync, spawn } = require('node:child_process');
+const { once } = require('node:events');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const test = require('node:test');
+const { SurfaceState, READINESS } = require('../src/state');
+
+const CLI = path.resolve(__dirname, '../src/cli.js');
+const PRELOAD = path.join(__dirname, 'helpers/gateway-connection-report-cli.cjs');
+const TIME_LIMIT = { timeout: 35_000 };
+const REPORT_KEY = 'gateway.connection-report';
+const PREFIX = ' Discord Gateway ';
+
+function makeStore(bindings) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-718-status-'));
+  const db = path.join(dir, 'surface.sqlite');
+  const state = new SurfaceState(db);
+  try {
+    const secretFile = path.join(dir, 'fixture.secret');
+    fs.writeFileSync(secretFile, 'DISCORD_TOKEN=fixture-token\n', { mode: 0o600 });
+    state.setConfig({ operatorId: '100', guildId: 'guild-1', secretFile });
+    for (let index = 0; index < bindings; index++) {
+      const channelId = String(1000 + index);
+      state.bind({ channelId, guildId: 'guild-1', provider: 'codex',
+        nativeId: `00000000-0000-4000-8000-00000000000${index}`, workspace: dir }, { intakeCutoff: '100' });
+      state.setIntakeBaseline(channelId, '100', 'fixture');
+      state.markIntakeBoundary(channelId, READINESS.READY);
+    }
+  } finally { state.close(); }
+  return { dir, db };
+}
+
+function launch(dir, mode, ...flags) {
+  return spawn(process.execPath, [CLI, mode, '--state-dir', dir, ...flags], {
+    env: { ...process.env, NODE_OPTIONS: `--require=${JSON.stringify(PRELOAD)}`, DISCORD_SURFACE_LOCK_HELD: '1' },
+    stdio: ['ignore', 'pipe', 'pipe', ...(mode === 'run' ? ['ipc'] : [])]
+  });
+}
+
+function processStart(pid) {
+  return execFileSync('/bin/ps', ['-p', String(pid), '-o', 'lstart='], { encoding: 'utf8' }).trim();
+}
+
+async function startFixture(t, bindings) {
+  const { dir, db } = makeStore(bindings);
+  const child = launch(dir, 'run');
+  const exited = once(child, 'exit');
+  const startsAt = processStart(child.pid);
+  let stderr = '';
+  child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+  child.stdout.resume();
+  t.after(async () => {
+    if (child.connected) child.send({ action: 'exit' });
+    await exited;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  async function receive() {
+    const reply = await Promise.race([
+      once(child, 'message').then(([message]) => message),
+      exited.then(result => assert.fail(`Gateway exited early: ${result.join(' ')} ${stderr}`))
+    ]);
+    assert.ifError(reply.error);
+    return reply;
+  }
+  assert.equal((await receive()).login, true);
+  return {
+    dir, db,
+    async send(request) {
+      const response = receive();
+      child.send(request);
+      return response;
+    },
+    async rejectLogin() {
+      child.send({ action: 'reject-login' });
+      assert.deepEqual(await exited, [1, null]);
+    },
+    async kill() {
+      assert.ok(startsAt);
+      assert.equal(processStart(child.pid), startsAt);
+      assert.equal(child.kill('SIGKILL'), true);
+      assert.deepEqual(await exited, [null, 'SIGKILL']);
+    }
+  };
+}
+
+async function status(dir, ...flags) {
+  const child = launch(dir, 'status', ...flags);
+  child.stderr.setEncoding('utf8');
+  child.stdout.setEncoding('utf8');
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', chunk => { stdout += chunk; });
+  child.stderr.on('data', chunk => { stderr += chunk; });
+  assert.deepEqual(await once(child, 'close'), [0, null], stderr);
+  return JSON.parse(stdout).gateway;
+}
+
+async function assertStatus(dir, processState, report) {
+  for (const flags of [[], ['--all']]) {
+    const gateway = await status(dir, ...flags);
+    assert.equal(gateway.state, processState);
+    assert.deepEqual(gateway.lastConnectionReport, report);
+    if (processState === 'running') assert.equal(gateway.connection, 'unverified-live');
+  }
+}
+
+function reportLines(snapshot) {
+  return snapshot.lines.filter(line => line.includes(PREFIX));
+}
+
+for (const bindings of [0, 1, 3]) {
+  test(`24 hours disconnected with ${bindings} bindings`, TIME_LIMIT, async t => {
+    const gateway = await startFixture(t, bindings);
+    const initial = await gateway.send({ action: 'ready' });
+    assert.deepEqual(reportLines(initial), [`${initial.time}${PREFIX}ready`]);
+    const duplicateReady = await gateway.send({ events: ['shardReady'] });
+    assert.deepEqual(reportLines(duplicateReady), reportLines(initial));
+    await assertStatus(gateway.dir, 'running', { state: 'connected', since: initial.time, stale: false });
+
+    const dropped = await gateway.send({ events: ['shardDisconnect', 'shardDisconnect', 'shardReconnecting'] });
+    assert.equal(dropped.timer, true);
+    assert.deepEqual(reportLines(dropped).slice(1), [`${dropped.time}${PREFIX}disconnected`]);
+    const disconnected = { state: 'disconnected', since: dropped.time, stale: false };
+    await assertStatus(gateway.dir, 'running', disconnected);
+
+    const later = await gateway.send({ action: 'advance', hours: 24 });
+    const repeats = reportLines(later).slice(2);
+    assert.equal(repeats.length, 24);
+    assert.deepEqual(repeats.map(line => line.match(/for (\d+)h/)[1]), Array.from({ length: 24 }, (_, i) => String(i + 1)));
+    await assertStatus(gateway.dir, 'running', disconnected);
+
+    const reconnected = await gateway.send({ events: ['shardReady', 'shardReady'] });
+    assert.deepEqual(reportLines(reconnected).slice(26), [`${reconnected.time}${PREFIX}ready`]);
+    assert.equal(reconnected.timer, false);
+    await assertStatus(gateway.dir, 'running', { state: 'connected', since: reconnected.time, stale: false });
+    const after = await gateway.send({ action: 'advance', hours: 1 });
+    assert.deepEqual(reportLines(after), reportLines(reconnected));
+  });
+}
+
+test('a disconnect during login survives login completion and a resume alone clears it', TIME_LIMIT, async t => {
+  const gateway = await startFixture(t, 0);
+  await assertStatus(gateway.dir, 'running', undefined);
+  const dropped = await gateway.send({ events: ['shardReconnecting'] });
+  const login = await gateway.send({ action: 'ready' });
+  assert.deepEqual(reportLines(login), [`${dropped.time}${PREFIX}disconnected`]);
+  await assertStatus(gateway.dir, 'running', { state: 'disconnected', since: dropped.time, stale: false });
+  const resume = await gateway.send({ events: ['shardResume', 'resume'] });
+  assert.deepEqual(reportLines(resume).slice(1), [`${resume.time}${PREFIX}ready`]);
+  assert.equal(resume.timer, false);
+  await assertStatus(gateway.dir, 'running', { state: 'connected', since: resume.time, stale: false });
+});
+
+test('failed login never creates a ready report', TIME_LIMIT, async t => {
+  const gateway = await startFixture(t, 0);
+  await assertStatus(gateway.dir, 'running', undefined);
+  await gateway.rejectLogin();
+  await assertStatus(gateway.dir, 'stopped', undefined);
+});
+
+test('clean stop cancels a disconnected repeat and removes the row', TIME_LIMIT, async t => {
+  const gateway = await startFixture(t, 0);
+  await gateway.send({ action: 'ready', events: ['shardDisconnect'] });
+  const stopped = await gateway.send({ action: 'stop' });
+  assert.equal(stopped.timer, false);
+  const after = await gateway.send({ action: 'advance', hours: 1, events: ['shardDisconnect'] });
+  assert.deepEqual(reportLines(after), reportLines(stopped));
+  await assertStatus(gateway.dir, 'running', undefined);
+});
+
+test('after SIGKILL both status modes show the stale observation from the dead Gateway', TIME_LIMIT, async t => {
+  const gateway = await startFixture(t, 0);
+  const dropped = await gateway.send({ action: 'ready', events: ['shardDisconnect'] });
+  await gateway.kill();
+  await assertStatus(gateway.dir, 'stale', { state: 'disconnected', since: dropped.time, stale: true });
+  fs.unlinkSync(path.join(gateway.dir, 'runtime.pid'));
+  await assertStatus(gateway.dir, 'stopped', { state: 'disconnected', since: dropped.time, stale: true });
+});
+
+test('status ignores a malformed report from its store', TIME_LIMIT, async t => {
+  const gateway = await startFixture(t, 0);
+  await gateway.send({ action: 'ready' });
+  const state = new SurfaceState(gateway.db);
+  try {
+    state.db.prepare('UPDATE meta SET value=? WHERE key=?').run('{malformed', REPORT_KEY);
+  } finally { state.close(); }
+  await assertStatus(gateway.dir, 'running', undefined);
+});
+
+test('CLI Gateway output and process fallbacks use their existing owners', () => {
+  const root = path.resolve(__dirname, '..');
+  const files = ['src/cli.js', ...['src/cli', 'src/ordinary-bind'].flatMap(dir =>
+    fs.readdirSync(path.join(root, dir), { recursive: true }).filter(file => /\.[jt]s$/.test(file))
+      .map(file => path.join(dir, file)))];
+  const outputs = files.flatMap(file => fs.readFileSync(path.join(root, file), 'utf8').split('\n')
+    .filter(line => /\b(?:gateway|connection|lastConnectionReport):/.test(line) && !line.includes('run({ gateway: getGateway'))
+    .map(line => [file, line.trim()]));
+  assert.deepEqual(outputs.filter(([file]) => file !== 'src/cli/gateway-process.js'), [
+    ['src/cli.js', 'print({ config, gateway: gatewayStatusWithConnectionReport(state.db, runtime), readiness, bindings, held, heldSessions,']
+  ]);
+});

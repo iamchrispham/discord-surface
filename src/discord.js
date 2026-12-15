@@ -261,6 +261,7 @@ const pendingReconciliation = createPendingReconciliationHandlers({ heldParentRe
 const transportRecovery = createTransportRecoveryHandlers({ READINESS, THREAD_STATES, RECOVERY_POLICIES, recoveryKind, createTransportRecoveryWaiter, RECOVERY_WAITER_DEADLINE_GRACE_MS });
 
 const { createOutboundDeliveryHandlers } = require('./discord/outbound-delivery');
+const { createConnectionReport } = require('./discord/connection-report');
 const outboundDeliveryHandlers = createOutboundDeliveryHandlers({ bindingIdentityMatches, recoveryKind, CODEX_VALIDATION_KINDS, classifyRecoveryFailure, isRetryableFetchBoundary, THREAD_STATES, recoveryFetch, assertPublicThread, storedChannelMatches, readDirectPostFileSnapshot, classifyReplyError, waitForAcknowledgment });
 
 const liveCheckpointHandlers = createLiveCheckpointHandlers({
@@ -278,10 +279,11 @@ const liveCheckpointHandlers = createLiveCheckpointHandlers({
 });
 
 class DiscordGateway {
-  constructor({ state, stateDir = path.dirname(state.dbPath), client, logger = () => {}, observeOptions = {}, providers, fetchHistory, recoveryOptions = {}, onReady = null, interactionFetch = globalThis.fetch, courierRoute = null } = {}) {
+  constructor({ state, stateDir = path.dirname(state.dbPath), client, logger = () => {}, observeOptions = {}, providers, fetchHistory, recoveryOptions = {}, onReady = null, interactionFetch = globalThis.fetch, courierRoute = null, runtimeIdentity } = {}) {
     this.state = state;
     this.stateDir = stateDir;
     this.logger = logger;
+    this.connectionReport = createConnectionReport(state.db, runtimeIdentity, logger);
     this.onReady = typeof onReady === 'function' ? onReady : null;
     this.interactionFetch = interactionFetch;
     this.client = client || this.createClient();
@@ -853,6 +855,7 @@ class DiscordGateway {
 
   onTransportReconnect(reason, newSession = false) {
     if (!this.stopping && (this.starting || this.started)) {
+      this.connectionReport.ready();
       if (newSession && this.readyConnection !== null && this.readyConnection !== this.connectionEpoch) {
         this.reconnectThreadDiscovery.request(this.connectionEpoch);
       }
@@ -864,6 +867,7 @@ class DiscordGateway {
 
   pauseConnection(detail) {
     if (this.stopping) return;
+    if (this.starting || this.started) this.connectionReport.disconnect();
     this.ready = false;
     this.setTransportReady(false);
     const retiredConnection = { gateway: this, epoch: this.connectionEpoch };

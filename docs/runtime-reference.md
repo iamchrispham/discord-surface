@@ -515,8 +515,19 @@ write-ahead log that is not a regular file is refused before the child starts, a
 `status` includes a `gateway` process object. Its `state` is `running` only when the runtime PID
 file and the matching `ps` command identify this adapter and state directory. `stopped` means no
 PID file exists, `stale` means the recorded process is gone, and `unknown` means the PID file or
-owner identity cannot be verified. A `running` process reports `connection: unverified-live`. It
-does not claim a Discord connection.
+owner identity cannot be verified. A running process without a saved report still shows
+`connection: unverified-live`.
+
+Both `status` and `status --all` show `gateway.lastConnectionReport` when a valid report is
+saved. It contains the Gateway's last reported `state` (`connected` or `disconnected`) and
+`since` time in UTC. `stale: true` means the writer could not be verified as the running
+Gateway. This can happen after a crash or a restart. A clean stop removes its own report.
+
+The Gateway logs `<time> Discord Gateway disconnected` when it detects a lost connection
+and `<time> Discord Gateway ready` when it connects or resumes. During an outage it logs
+`<time> Discord Gateway still disconnected for <hours>h (since <time>)` at most once an
+hour. This works without bindings. If saving fails, the Gateway logs the write error and
+continues. Status can show the previous saved observation until the next successful write.
 
 If a Discord disconnect interrupts startup intake recovery and causes it to fail, `run` prints
 `Discord disconnected during startup intake recovery` on stderr and exits with a nonzero code.
