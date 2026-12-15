@@ -22,10 +22,11 @@ function replyFileFor(directory, messageId, generation) {
   return path.join(path.resolve(directory), '.claude-monitor-replies', `${key}.txt`);
 }
 
-function payloadFileFor(directory, messageId, nativeId, generation, dbPath) {
+function payloadFileFor(directory, messageId, nativeId, generation, dbPath, offerAge) {
   const scope = dbPath ? path.resolve(dbPath) : path.resolve(directory);
   const key = crypto.createHash('sha256')
     .update(`${PAYLOAD_SCHEMA_VERSION}\0${scope}\0${messageId}\0${nativeId}\0${generation}\0${DISCORD_FORMATTING_NOTE}`)
+    .update(offerAge ? `\0${offerAge}` : '')
     .digest('hex')
     .slice(0, 32);
   return path.join(path.resolve(directory), '.cm-e', `${key}.json`);
@@ -95,10 +96,11 @@ function eventValues(event) {
   if (typeof messageId !== 'string' || !messageId || typeof nativeId !== 'string' || !nativeId || !Number.isInteger(generation) || generation < 1) {
     throw new Error('invalid Claude Monitor event metadata');
   }
-  return { content, messageId, nativeId, generation, attachments };
+  const offerAge = typeof event.params.offerAge === 'string' ? event.params.offerAge : '';
+  return { content, messageId, nativeId, generation, attachments, offerAge };
 }
 
-function monitorEvent({ content, messageId, nativeId, generation, attachments = [], completion = null, watcherNotice = null, agentKind = null, legacyParentRequest = false, stateDir, dbPath, cliPath, textFile }) {
+function monitorEvent({ content, offerAge, messageId, nativeId, generation, attachments = [], completion = null, watcherNotice = null, agentKind = null, legacyParentRequest = false, stateDir, dbPath, cliPath, textFile }) {
   const watcher = Boolean(watcherNotice);
   const agent = agentKind !== null;
   let instructions;
@@ -119,7 +121,7 @@ function monitorEvent({ content, messageId, nativeId, generation, attachments = 
     version: PAYLOAD_SCHEMA_VERSION,
     content,
     meta: { messageId, nativeId, generation: String(generation) },
-    instructions: `${instructions} ${formatting}`,
+    instructions: `${instructions} ${formatting}${offerAge ? `\n${offerAge}` : ''}`,
     acknowledgment: { command: acknowledgmentCommand({ id: messageId, nativeId, generation, provider: 'claude' }, dbPath, cliPath) },
     ...(watcher || agent ? {} : { reply: {
       messageId,
@@ -211,7 +213,7 @@ function createMonitorMcp({ state, stateDir, dbPath = path.join(path.resolve(sta
         throw new Error('Claude Monitor event has no accepted custody');
       }
       const textFile = replyFileFor(stateDir, values.messageId, values.generation);
-      const payloadPath = payloadFileFor(stateDir, values.messageId, values.nativeId, values.generation, dbPath);
+      const payloadPath = payloadFileFor(stateDir, values.messageId, values.nativeId, values.generation, dbPath, values.offerAge);
       const watcherNotice = message.watcherNotice
         ? {
             id: message.watcherNotice.id,

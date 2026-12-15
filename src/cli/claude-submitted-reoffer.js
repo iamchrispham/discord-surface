@@ -193,7 +193,7 @@ function createClaudeSubmittedReoffer({
       let result;
       try {
         result = await gateway.providers.claude.dispatch(message, {
-          alreadyHandedTo: sameWake || listenerInstanceId, offerTarget: listenerInstanceId
+          alreadyHandedTo: sameWake || listenerInstanceId, offerTarget: listenerInstanceId, repeatOffer: true
         });
       } catch (error) { block(error); }
 

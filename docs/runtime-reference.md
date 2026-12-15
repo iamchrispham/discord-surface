@@ -578,6 +578,46 @@ decision history is read as a whole. A receipt or resolved message older than th
 `status --all`, which takes no value and prints every message, receipt and courier delivery. On a
 store that has run for months that is hundreds of megabytes, so redirect it to a file.
 
+The Gateway shares one asynchronous transcript search and retry schedule across messages
+waiting for the same Codex session and root. The first search starts immediately when a place
+is free. Each Gateway allows one pending search operation per folder and two across different
+folders. If either limit is reached, the search joins the line. When a read returns or throws
+and its handles close, the first queued search whose folder is free starts in the same turn.
+Waiting in line leaves the search count and retry schedule alone.
+
+After a miss the Gateway waits 250 ms, then doubles the wait after each miss up to 60 seconds.
+A found file, a changed root or a rebound session resets the schedule. When a search finds the
+file, it wakes every waiting observer immediately. When the last observer leaves or the session
+is rebound, its observer search retires and leaves the line. Pending filesystem work keeps its
+place until it returns and its handles close. The Gateway discards a retired search's result.
+Two unanswered folders can pause searches in other folders until one answers or the Gateway
+restarts.
+
+A dispatch that needs a search joins the same line. It has five seconds in total to wait for a
+place and run its own search for a fresh cursor. If the search finishes in time, the Gateway
+checks custody and stores the cursor before sending. If the deadline expires, the Gateway
+sends nothing and returns the message to `accepted`. The existing recovery retries it with a
+fresh cursor when it can read the folder. A late result cannot send the expired dispatch.
+
+After one minute without a transcript, `status` and `status --all`
+show it under `readiness.missingTranscripts`, with the provider, native ID, root, first missing
+time, search count, next search time and number of submitted messages waiting. The note appears
+even when a search is pending or in line. Once a note exists, a retry still in line or pending
+after five seconds updates it with the current search count, the relevant folder guidance and
+a next search time of `null`. A retry that returns sooner uses the usual note update.
+The Gateway stores one readiness record for the session and removes it when it finds the file or stops
+watching the session. If removal fails, it retries on the next search, within 60 seconds
+if no search is due, and at Gateway stop. Startup clears the saved records. If a second
+Gateway starts on the same store, the Gateway still watching a missing session restores
+its record at its next search.
+
+The note gives one of three actions.
+
+- **This session's folder is not answering.** Check that its root is reachable from the Gateway host.
+- **This session's search is paused because two other session folders are not answering.** Check the two named sessions' folders from the Gateway host. The Gateway retries automatically.
+- **Restore the original transcript.** If available, put it back at the listed root. If the session is gone, no recover command settles an already-submitted message.
+The Gateway retries automatically and restores the ordinary guidance when a search finishes without finding the file.
+
 When recovery cannot record an answer from a deleted thread, both `status` and `status --all`
 include it in `failedDeletedDecisionAnswers` while the click's original binding is active.
 Both commands omit failure rows with no saved binding or that cannot be read. Recovery removes
@@ -1360,6 +1400,20 @@ that reports an instance identity so the listener can pass the check. The offer 
 listener instance that passed the check. A replacement that supports addressed offers refuses
 it. A replacement from an earlier release that lacks address support, including one that
 reports no instance identity, can accept it.
+
+The session sees a Gateway line with the Discord request time in UTC, the elapsed time,
+and whether the offer is a repeat. The Gateway adds it on every repeat and on a first
+offer more than 10 minutes after the request was sent, when the Discord ID supplies a
+time and the line fits the existing transport size limit. The time comes from the
+Discord ID. It is independent of when the Gateway recorded the request.
+
+A file-based listener started from an earlier release does not show the age line.
+A session sees the line on eligible offers from the moment its file-based listener
+runs this release.
+
+There is no age limit. A request can still matter months later, and dropping it by
+age could lose it without anyone knowing. Check whether an older or repeated request
+still applies before acting. Ask the sender if that is unclear.
 
 Listeners that support repeat suppression remember the last 64 notification entries. They
 suppress a repeat for the same message and generation while they remember it. If that entry
@@ -2264,9 +2318,11 @@ content reuses custody. Changing the destination or content under that key is re
 must fit in one Discord message, including its signed address envelope. Oversized input fails
 before posting. The optional `--agent-presentation` flag accepts `legacy` (the default) or
 `attachment-v1`. Use `--agent-presentation attachment-v1` only when the receiver has opted into
-the attachment transport. Discord then receives a short readable preview and the exact signed
-packet as one `agent-message.tether` attachment. The native Discord rendering of that attachment
-still needs verification with a real Discord client before enabling the mode for a receiver.
+the attachment transport. Discord receives a single-line preview that shows hidden characters as
+Unicode escapes and turns whitespace such as tabs and line breaks into spaces. The excerpt is
+limited to 240 characters after escaping, with an ellipsis when truncated. Discord also receives
+the exact signed packet as one `agent-message.tether` attachment. The native Discord rendering of
+that attachment still needs verification with a real Discord client before enabling the mode for a receiver.
 Legacy JSON posting remains the release default and is used when the flag is omitted.
 
 `--agent-thread-id` selects one already enrolled public child under the supplied `--channel-id`
@@ -2359,6 +2415,19 @@ can read or update your broadcast, and 1 on refusal or failure.
 If progress cannot be read after a withdrawal is saved, the command still
 prints the saved withdrawal and its recipient results, then exits 1.
 
+If the source thread was deleted, the original sender can still use
+`town-hall-status` and `town-hall-withdraw` with the same caller flags, deleted
+thread ID and broadcast ID. The current binding must match the provider, session
+ID and generation saved with the broadcast. The deleted thread must belong to
+that binding's channel because the same session bound on another channel can
+derive the same broadcast key. Both commands return `sourceThreadDeleted: true`.
+
+`town-hall-send` stops after source deletion. An unposted child stays unposted.
+On the next intake or retry, a posted or held child is refused as `source-unbound`.
+An already accepted child can still reach its session unless withdrawn or expired.
+If an acknowledged child tries to send a result to the deleted thread, the result
+is recorded as `not_sent`.
+
 | Recipient state | Meaning |
 | --- | --- |
 | Planned | The saved plan names the recipient. Rerun the send to post the child, or withdraw the broadcast. |
@@ -2404,32 +2473,38 @@ supports town hall deadlines and withdrawal.
 
 `status` and `status --all` list unfinished broadcasts of any age under
 `townHallBroadcasts`, with recipient counts by state and whether a post needs
-`recover`. Before withdrawal or expiry, a broadcast stays listed until every
-recipient is completed or ended. After withdrawal or expiry, only an acknowledged
-recipient, a possibly delivered child, or a child whose post outcome is unknown
-keeps it listed. An unreadable broadcast is listed alongside the readable ones.
+`recover`. An entry for an active broadcast with a deleted source includes
+`sourceThreadDeleted: true` and `withdrawCommand: "town-hall-withdraw"`.
+Before withdrawal or expiry, a broadcast stays listed until every recipient is
+completed or ended. An unreadable broadcast is listed alongside the readable ones.
 
 The table shows whether the recipient keeps a broadcast listed when every other
 recipient is completed.
 
-| Recipient state | Active | Withdrawn | Expired |
-| --- | --- | --- | --- |
-| Planned | Yes | N/A | N/A |
-| Posted | Yes | N/A | N/A |
-| Not sent | Yes | N/A | N/A |
-| Outcome unknown | Yes | Yes | Yes |
-| Held | Yes | N/A | N/A |
-| Accepted | Yes | N/A | N/A |
-| Possibly delivered | Yes | Yes | Yes |
-| Submitted | Yes | No | No |
-| Acknowledged | Yes | Yes | Yes |
-| Completed | No | No | No |
-| Ended | No | No | No |
+| Recipient state | Live source, active | Live source, withdrawn | Live source, expired | Deleted source, active | Deleted source, withdrawn | Deleted source, expired |
+| --- | --- | --- | --- | --- | --- | --- |
+| Planned | Yes | N/A | N/A | Yes | N/A | N/A |
+| Posted | Yes | N/A | N/A | Yes | N/A | N/A |
+| Not sent | Yes | N/A | N/A | Yes | N/A | N/A |
+| Outcome unknown | Yes | Yes | Yes | Yes | Yes | Yes |
+| Held | Yes | N/A | N/A | Yes | N/A | N/A |
+| Accepted | Yes | N/A | N/A | Yes | N/A | N/A |
+| Possibly delivered | Yes | Yes | Yes | Yes | Yes | Yes |
+| Possibly delivered because the row is unreadable | Yes | No | No | Yes | No | No |
+| Submitted | Yes | No | No | Yes | No | No |
+| Acknowledged | Yes | Yes | Yes | Yes | No | No |
+| Completed | No | No | No | No | No | No |
+| Ended | No | No | No | No | No | No |
 
 In the N/A cases, `town-hall-status` shows the recipient as ended. Withdrawing
 a broadcast clears it from `status` if its only unfinished children are
 submitted. Those recipients can still acknowledge the instruction and send a
 result to the sender's session. `town-hall-status` still shows their progress.
+
+After withdrawal or expiry, an unreadable child or an acknowledged child with
+a deleted source can leave the aggregate list while its session is still working.
+`town-hall-status` still shows those recipients, and `status` and `status --all`
+still report unreadable message rows under `window.unreadable`.
 
 ### Town hall intake
 
