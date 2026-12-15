@@ -5,7 +5,7 @@ const { HANDOFF_NOT_RUN } = require('./recovery-handoff');
 const { caughtError, caughtReader, discordRateLimit } = require('./recovery-fetch');
 const { classifyTransportReceiptError } = require('./transport-receipts');
 const { createNoticeRetrySchedule } = require('./notice-retry-schedule');
-const { NoticeRetryDeferred } = require('./notice-history');
+const { NoticeHistoryRateLimited, NoticeRetryDeferred } = require('./notice-history');
 const { deletedDecisionThread } = require('../state/decision-failure-notice');
 
 const NOTICE_REASON_LIMIT = 300;
@@ -192,7 +192,8 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
       const detail = reasonText(error).slice(0, 200);
       recorded = state.recordNotSubmittedNoticeOutcome(message.id, status, {
         ...kind, ...(rateLimit ? { retryAfterMs: rateLimit.retryAfterMs, globalRateLimit: read('globalRateLimit') === true } : {}),
-        ...(skipped ? { skipped, deferredUntil: read('noticeDeferredUntil'), noticeHistory: started.noticeHistory } : {}),
+        ...(skipped ? { skipped, deferredUntil: read('noticeDeferredUntil') } : {}),
+        ...(skipped || error instanceof NoticeHistoryRateLimited ? { noticeHistory: started.noticeHistory } : {}),
         ...(status === 'stale' ? { reason: detail } : {}),
         error: detail
       });

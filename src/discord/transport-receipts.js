@@ -3,8 +3,8 @@ const { MESSAGE_STATES, READINESS, TRANSPORT_RECEIPT_OUTCOMES } = require('../st
 const { deletedDecisionStatus, parentForDeletedDecision } = require('../state/decision-failure-notice');
 const { FAILED_NOTICE_TRIES, noticeWait } = require('../state/notice-retries');
 const { cancelResponseBody, discordResponseError, extendRetryAfter, sendDiscordMessage } = require('./http-transport');
-const { findNoticeInHistory, NoticeRetryDeferred } = require('./notice-history');
-const { caughtError, caughtReader, caughtText, discordRateLimit, isDeletedChannelError } = require('./recovery-fetch');
+const { findNoticeInHistory, NoticeHistoryRateLimited, NoticeRetryDeferred } = require('./notice-history');
+const { caughtError, caughtReader, caughtText, classifyDiscordRecoveryResponse, discordRateLimit, isDeletedChannelError } = require('./recovery-fetch');
 
 const preRequestFailures = new WeakMap();
 const BARE_RATE_LIMIT_WAIT_MS = 1_000;
@@ -161,13 +161,17 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
       const lookup = { content, ...receipt.noticeHistory, sourceMessageId };
       const historyDeadline = new AbortController();
       const historySignal = AbortSignal.any([controller.signal, historyDeadline.signal]);
+      let historyRateLimit;
       let found;
       try {
         found = await waitForRecoveryOperation(
-          () => findNoticeInHistory(gateway, message, lookup, historySignal, beforeLookup),
+          () => findNoticeInHistory(gateway, message, lookup, historySignal, beforeLookup, error => { historyRateLimit = error; }),
           historySignal, Date.now() + gateway.recoveryTimeoutMs, () => historyDeadline.abort()
         );
       } catch (error) {
+        const rejection = historyRateLimit ?? error;
+        const { rateLimit } = classifyDiscordRecoveryResponse(rejection);
+        if (rateLimit) throw new NoticeHistoryRateLimited(rejection, rateLimit);
         notStopped();
         if (!lastNoticeTry) throw new NoticeRetryDeferred('Discord notice history could not be read', { cause: error });
       }
@@ -251,7 +255,7 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
       () => controller.abort()
     );
   } catch (error) {
-    if (error instanceof NoticeRetryDeferred) throw error;
+    if (error instanceof NoticeRetryDeferred || error instanceof NoticeHistoryRateLimited) throw error;
     if (writeStarted && receipt.decisionFailure && !receipt.decisionParent &&
         gateway.isCurrentLifecycle(receiptEpoch) && isDeletedChannelError(error)) {
       gateway.markThreadDeliveryUnavailable(message, error);

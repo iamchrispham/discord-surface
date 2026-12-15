@@ -7,6 +7,7 @@ const test = require('node:test');
 const { ChannelType, PermissionFlagsBits, SnowflakeUtil } = require('discord.js');
 const { DiscordGateway } = require('../src/discord');
 const { SurfaceState } = require('../src/state');
+const { noticeWait } = require('../src/state/notice-retries');
 const { fixture, closeFixture, presentation, click, materializedWinner } = require('./decision-state-fixture');
 
 const DAY = 86_400_000;
@@ -54,6 +55,19 @@ function setup(t, route = 'parent', failure = 'listener refused', sourceCount = 
   const gateways = [];
   const reopened = [];
   const h = { state, id, sourceIds, posts, reads, history, accepts: true, historyPermission: true };
+  const destinations = new Set([destination]);
+  h.addFailedSource = (messageId, channelId) => {
+    if (!destinations.has(channelId)) {
+      state.bind({ channelId, guildId: 'guild', provider: 'codex',
+        nativeId: '0aabb10d-2169-429d-918b-5f08651b5dbd', workspace: f.dir }, { intakeCutoff: '100' });
+      state.setBindingReadiness(channelId, 'ready');
+      destinations.add(channelId);
+    }
+    assert.equal(state.acceptDiscordMessage({ id: messageId, channelId, guildId: 'guild', authorId: 'operator',
+      isBot: false, content: 'request' }).accepted, true);
+    assert.equal(state.claimDispatch(messageId).claimed, true);
+    state.markDispatchFailed(messageId, new Error(failure));
+  };
   const channel = channelId => ({ id: channelId, guildId: 'guild', parentId: channelId === THREAD ? 'channel' : null,
     type: channelId === THREAD ? ChannelType.PublicThread : ChannelType.GuildText,
     isThread: () => channelId === THREAD,
@@ -77,14 +91,16 @@ function setup(t, route = 'parent', failure = 'listener refused', sourceCount = 
   };
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     const request = new URL(url);
-    assert.equal(request.pathname, `/api/v10/channels/${destination}/messages`);
+    const channelId = request.pathname.split('/')[4];
+    assert.equal(request.pathname, `/api/v10/channels/${channelId}/messages`);
+    assert.ok(destinations.has(channelId));
     if (options.method === 'POST') {
       const post = JSON.parse(options.body);
       posts.push(post);
       if (!h.accepts || h.acceptPost?.(post) === false) throw new Error('simulated failure before acceptance');
       const id = SnowflakeUtil.generate({ timestamp: Date.now(), increment: posts.length }).toString();
       history.unshift({ id, author: { id: BOT }, content: post.content,
-        ...(post.message_reference ? { message_reference: post.message_reference } : { nonce: post.nonce }) });
+        channelId, ...(post.message_reference ? { message_reference: post.message_reference } : { nonce: post.nonce }) });
       return { ok: true, json: async () => ({ id }) };
     }
     const before = request.searchParams.get('before');
@@ -92,8 +108,9 @@ function setup(t, route = 'parent', failure = 'listener refused', sourceCount = 
     const read = { at: Date.now(), before, limit, signal: options.signal };
     reads.push(read);
     const status = await h.readStatus?.(read);
+    if (typeof status === 'object' && status !== null) return status;
     if (status) return { ok: false, status };
-    const entries = read.snapshot ?? history;
+    const entries = read.snapshot ?? history.filter(item => !item.channelId || item.channelId === channelId);
     return { ok: true, json: async () => entries.filter(item => !before || BigInt(item.id) < BigInt(before)).slice(0, limit) };
   });
   t.after(async () => {
@@ -317,6 +334,62 @@ test('stopping a final history read leaves the final try available after restart
   assert.equal(h.reads.length, 5);
   assert.deepEqual(h.outcomes().at(-1)?.noticeMessageId, original.id);
 });
+
+for (const scope of ['destination', 'global', 'deadline after headers']) {
+  test(`history 429 preserves the ${scope} wait and retries the unspent read`, { timeout: 5000 }, async t => {
+    const h = setup(t, 'dispatch');
+    await h.loseFirstOutcome();
+    const gateway = h.reopen();
+    const startedAt = Date.now();
+    const [original] = h.history;
+    if (scope === 'global') {
+      h.readStatus = () => 503;
+      for (const elapsed of [0, 600_000, 4_200_000]) {
+        t.mock.timers.setTime(startedAt + elapsed);
+        await reconcile(gateway);
+      }
+      t.mock.timers.setTime(startedAt + 4_200_000 + DAY);
+    }
+    const response = Promise.withResolvers();
+    h.readStatus = () => ({ ok: false, status: 429, headers: { 'retry-after': '2' }, json: () => {
+      response.resolve();
+      if (scope === 'deadline after headers') return new Promise(() => {});
+      return { retry_after: 7.25, global: scope === 'global' };
+    } });
+    const work = reconcile(gateway);
+    if (scope === 'deadline after headers') {
+      await Promise.race([response.promise, work]);
+      t.mock.timers.tick(1000);
+    }
+    await work;
+    const dueAt = Date.now() + (scope === 'deadline after headers' ? 2000 : 7250);
+    const tryNumber = scope === 'global' ? 5 : 2;
+    assert.equal(noticeWait(h.state, 'channel'), dueAt);
+    assert.equal(noticeWait(h.state, 'other'), scope === 'global' ? dueAt : 0);
+    assert.deepEqual(h.outcomes().map(row => [row.try, row.outcome, row.unspent]), [[tryNumber, 'rate_limited', true]]);
+    assert.equal(h.posts.length, 1);
+    const readsBeforeWait = h.reads.length;
+    await gateway.stop();
+    h.addFailedSource('201', 'channel');
+    h.addFailedSource('202', 'other');
+    h.readStatus = undefined;
+    t.mock.timers.setTime(dueAt - 1);
+    const restarted = h.reopen();
+    await reconcile(restarted);
+    assert.equal(h.reads.length, readsBeforeWait);
+    assert.equal(h.attempts('201').length, 0);
+    assert.equal(h.attempts('202').length, scope === 'global' ? 0 : 1);
+    t.mock.timers.setTime(dueAt);
+    await reconcile(restarted);
+    assert.equal(h.reads.length, readsBeforeWait + 1);
+    assert.deepEqual(h.outcomes(h.id).map(row => [row.try, row.outcome, row.noticeMessageId]), [
+      [tryNumber, 'rate_limited', undefined], [tryNumber, 'sent', original.id]
+    ]);
+    assert.equal(h.attempts('201').length, 1);
+    assert.equal(h.attempts('202').length, 1);
+    assert.equal(h.posts.length, 3);
+  });
+}
 
 for (const interruption of ['deadline', 'stop', 'channel deleted']) {
   test(`${interruption} leaves the lost outcome for the next history read`, { timeout: 5000 }, async t => {

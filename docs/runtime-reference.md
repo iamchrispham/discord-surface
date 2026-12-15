@@ -1464,7 +1464,9 @@ ends that notice and records the reason as a `stale` outcome.
 
 If Discord rate-limits a notice, the Gateway waits at least as long as Discord requested before
 posting to that destination again, or to any destination if Discord reports a global rate limit.
-The rate-limited request spends no try. A process interruption
+The rate-limited request spends no try. A rate-limited history read uses the same wait, including
+on the final try. The Gateway checks history again after the wait.
+A process interruption
 after reserving a try can spend it if the Gateway cannot tell whether it posted. A reply may arrive
 roughly 25 hours after the first failed try. After the fifth unsuccessful try, the message stays in its
 recorded state and no more notices are sent. `status` shows the hold or the failed message's
