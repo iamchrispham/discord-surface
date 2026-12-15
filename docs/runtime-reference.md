@@ -554,6 +554,20 @@ decision history is read as a whole. A receipt or resolved message older than th
 `status --all`, which takes no value and prints every message, receipt and courier delivery. On a
 store that has run for months that is hundreds of megabytes, so redirect it to a file.
 
+The Gateway shares one asynchronous transcript search and retry schedule across messages
+waiting for the same Codex session and root. It searches immediately, then waits 250 ms
+after a miss and doubles the wait after each miss up to 60 seconds. A found file, a changed
+root or a rebound session resets the schedule. At the ceiling, a file that returns can wait
+up to 60 seconds before the next search starts.
+
+After a transcript has been missing for more than a minute, `status` and `status --all`
+show it under `readiness.missingTranscripts`, with the provider, native ID, root, first missing
+time, search count, next search time and number of submitted messages waiting. The Gateway
+stores one readiness record for the session and removes it when it finds the file or stops
+watching the session. A restart clears the prior run's records and reports ongoing misses
+from the new run. Restore the original transcript at this root if available. If the session
+is gone, no recover command settles an already-submitted message.
+
 When recovery cannot record an answer from a deleted thread, both `status` and `status --all`
 include it in `failedDeletedDecisionAnswers` while the click's original binding is active.
 Both commands omit failure rows with no saved binding or that cannot be read. Recovery removes

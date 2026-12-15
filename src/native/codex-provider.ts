@@ -1,5 +1,5 @@
 import * as path from 'node:path';
-import { observeCodexReply, readInitialCursor } from './observation';
+import { observeCodexReply, readInitialCursorAsync } from './observation';
 import { asNativeError } from './errors';
 import { DISPATCH_STATUSES } from './contracts';
 import { runCodex } from './codex-queue';
@@ -56,7 +56,7 @@ export class CodexProvider implements NativeProvider {
     this.courierInputFor = courierInputFor;
   }
 
-  async dispatch(message: NativeMessage, { onCursor, stopSignal }: DispatchOptions = {}): Promise<DispatchOutcome> {
+  async dispatch(message: NativeMessage, { onCursor, stopSignal, transcriptSearch }: DispatchOptions = {}): Promise<DispatchOutcome> {
     // These checks fail the same way on every try, so they are refusals.
     try { validateNativeId(message.nativeId); } catch (error) {
       return { status: DISPATCH_STATUSES.NOT_SUBMITTED, error: asNativeError(error), refused: true };
@@ -66,7 +66,10 @@ export class CodexProvider implements NativeProvider {
     try { codexHome = codexHomeForSessionRoot(root); } catch (error) {
       return { status: DISPATCH_STATUSES.NOT_SUBMITTED, error: asNativeError(error), refused: true };
     }
-    const cursor = readInitialCursor(message.nativeId, root);
+    const cursor = await readInitialCursorAsync(message.nativeId, root, { transcriptSearch, signal: stopSignal, binding: message });
+    if (stopSignal?.aborted) {
+      return { status: DISPATCH_STATUSES.NOT_SUBMITTED, error: new Error('Codex dispatch stopped before queue submission'), stopped: true };
+    }
     // Codex has not run, so a cursor that could not be stored leaves the message to be sent again.
     try {
       const stored = onCursor?.(cursor);
@@ -117,6 +120,7 @@ export class CodexProvider implements NativeProvider {
   observe(message: NativeMessage, outcome: ObserveOutcome, options: ObserveCodexOptions = {}): Promise<CodexObservation> {
     return observeCodexReply(message.nativeId, outcome.cursor || message.observerCursor, {
       ...options,
+      binding: message,
       marker: `[[discord-surface:${message.id}]]`,
       root: message.sessionRoot || this.root,
       resolveRoot: typeof options.resolveRoot === 'function' ? () => (options.resolveRoot as () => string | null | undefined)() || this.root : undefined

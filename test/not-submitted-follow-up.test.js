@@ -825,7 +825,14 @@ for (const [step, ownerOf, method] of CALLS_BEFORE_DISPATCH) {
     await failOnce(h);
     await noticeSettled(h);
     const thrown = throwNext(ownerOf(h), method, 2);
-    await timerIdle(t, h);
+    for (const [index, gap] of [1000, 2000].entries()) {
+      t.mock.timers.tick(gap);
+      await until(() => thrown.length === index + 1 && h.gateway.recoveryHandoff.isPending(KEY), 'the failed retry to rearm');
+    }
+    t.mock.timers.tick(3999);
+    assert.equal(h.gateway.recoveryHandoff.isPending(KEY), true);
+    t.mock.timers.tick(1);
+    await until(() => submittedOrder(h.state).length === 1, 'the retry to submit without advancing the clock');
     assert.deepEqual([...thrown, ...times].map(at => at - START), [1000, 3000, 0, 7000]);
     assert.deepEqual(submittedOrder(h.state), ['200']);
   });
@@ -921,9 +928,11 @@ for (const [method, nth] of READS_AFTER_FIRST_NO_ANSWER) {
     await pause(50);
     assert.equal(thrown.length, 1);
     assert.equal(times.length, 1, `the later message went ahead of the held one after a throw ${thrown[0]}`);
+    t.mock.timers.tick(1000);
+    await until(() => times.length >= 2, 'the retry scheduled at one second');
+    assert.equal(times[1] - START, 1000);
     await advanceUntil(t, () => submittedOrder(h.state).length === 2, 'both deliveries');
     assert.deepEqual(submittedOrder(h.state), ['200', '201']);
-    assert.equal(times[1] - START, 1000);
     assert.deepEqual(h.notices().map(notice => notice.content), [RETRY_NOTICE]);
   });
 }

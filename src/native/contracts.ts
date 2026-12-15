@@ -5,6 +5,7 @@ import type { WatcherNotice } from '../watcher-notice';
 import type { DecisionResult } from '../state/decision';
 import type { ENVELOPE_TYPE } from '../state/courier-route/constants';
 import type { ReplyContext } from '../reply-context';
+import type { TranscriptBinding, TranscriptSearch } from './transcript-search';
 
 export type NativeStateExports = {
   MESSAGE_STATES: {
@@ -156,6 +157,7 @@ export interface DispatchOutcome {
 }
 
 export interface DispatchOptions {
+  transcriptSearch?: TranscriptSearch;
   // A promise it returns settles once the cursor is stored. The message is not sent before then, nor at all if it rejects.
   onCursor?: (cursor: ObserverCursor) => unknown;
   signal?: AbortSignal;
@@ -218,6 +220,8 @@ export type CodexRunResult =
   | { status: typeof DISPATCH_STATUSES.NOT_SUBMITTED | typeof DISPATCH_STATUSES.UNCERTAIN; error: Error; noAnswer?: boolean; refused?: boolean; stopped?: boolean };
 
 export interface ObserveCodexOptions {
+  transcriptSearch?: TranscriptSearch;
+  binding?: TranscriptBinding;
   marker?: string;
   timeoutMs?: number;
   root?: string;

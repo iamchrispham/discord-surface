@@ -182,6 +182,16 @@ function providerMessageForBinding(state: NativeState, message: NativeMessage): 
   }
 }
 
+function checkedDispatchCursor(state: NativeState, message: NativeMessage, cursor: ObserverCursor): ObserverCursor {
+  if (message.provider === 'codex' && state.currentMessageBinding) {
+    const check = state.currentMessageBinding(message);
+    if (!check?.current || (check.binding?.sessionRoot || null) !== (message.sessionRoot || null)) {
+      throw new BindingError('Codex binding changed while preparing the transcript cursor');
+    }
+  }
+  return cursor;
+}
+
 function isDispatchOutcome(value: unknown): value is DispatchOutcome {
   const status = value && typeof value === 'object' ? (value as { status?: unknown }).status : undefined;
   return typeof status === 'string' && (Object.values(DISPATCH_STATUSES) as readonly string[]).includes(status);
@@ -236,7 +246,10 @@ export async function dispatchAndObserve(
     const dispatchOptions = {
       signal: options.signal,
       stopSignal: options.stopSignal,
-      onCursor: (cursor: ObserverCursor) => untilStored(() => state.setObserverCursor(message.id, cursor, marker), options)
+      transcriptSearch: options.transcriptSearch,
+      onCursor: (cursor: ObserverCursor) => untilStored(() => state.setObserverCursor(
+        message.id, checkedDispatchCursor(state, dispatchMessage, cursor), marker
+      ), options)
     };
     if (options.dispatch) {
       outcome = await options.dispatch(dispatchMessage, provider, dispatchOptions);

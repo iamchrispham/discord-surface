@@ -3,11 +3,12 @@ import * as path from 'node:path';
 import { errorCode } from './errors';
 import { parseFinalAnswer, type FinalAnswer } from './final-answer';
 import { TRANSCRIPT_BLOCK_BYTES, readTranscriptBlock, findCodexSessionFile, sessionRoot } from '../native-transcript';
+import { defaultTranscriptSearch, type TranscriptBinding, type TranscriptWatch } from './transcript-search';
 import type { NativeStateExports, NativeState, PersistedObserverCursor, ObserverCursor, ObserveCodexOptions, CodexObservation, WaitForReplyOptions, WaitForReplyResult } from './contracts';
 
 const { MESSAGE_STATES } = require('../../src/state') as NativeStateExports;
 
-export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+export function sleep(ms: number, signal?: AbortSignal, wake?: Promise<void>): Promise<void> {
   if (signal?.aborted) return Promise.resolve();
   return new Promise<void>(resolve => {
     let settled = false;
@@ -22,6 +23,7 @@ export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
     const onAbort = () => finish();
     timer = setTimeout(finish, ms);
     signal?.addEventListener('abort', onAbort, { once: true });
+    wake?.then(finish, finish);
   });
 }
 
@@ -58,7 +60,9 @@ export async function observeCodexReply(
     signal,
     onCursor,
     continueUntilFinal = false,
-    isCurrent
+    isCurrent,
+    transcriptSearch = defaultTranscriptSearch,
+    binding
   }: ObserveCodexOptions = {}
 ): Promise<CodexObservation> {
   if (!marker) throw new Error('Codex observer requires a unique response marker');
@@ -83,80 +87,103 @@ export async function observeCodexReply(
       tailBytes = Buffer.alloc(0);
     }
   }
-  if (!file) file = findCodexSessionFile(nativeId, activeRoot as string);
+  let watch: TranscriptWatch | undefined;
   const currentCursor = () => ({ file, offset, since, tail: tailBytes.toString('utf8'), tailBytes: tailBytes.toString('base64') });
   const stopped = () => signal?.aborted || (isCurrent && !isCurrent());
-  while (continueUntilFinal || Date.now() - startedAt < timeoutMs) {
-    if (stopped()) return { stopped: true, cursor: currentCursor() };
-    const nextRoot = currentRoot();
-    if (nextRoot !== activeRoot) {
-      activeRoot = nextRoot;
-      file = null;
-      offset = 0;
-      tailBytes = Buffer.alloc(0);
-      since = initialSince;
-    }
-    if (!file) file = findCodexSessionFile(nativeId, activeRoot as string);
-    if (file) {
-      try {
-        const fd = fs.openSync(file, 'r');
-        let answer: FinalAnswer | null = null;
-        try {
-          const end = fs.fstatSync(fd).size;
-          const truncated = end < offset;
-          const nextSince = truncated ? startedAt : since;
-          let position = truncated ? 0 : offset;
-          const pending = truncated ? Buffer.alloc(0) : tailBytes;
-          let parts = pending.length ? [pending] : [];
-          // Hold only the unfinished record; still scan to snapshot EOF after a
-          // match so the returned offset and trailing bytes keep their semantics.
-          while (position < end) {
-            if (stopped()) return { stopped: true, cursor: currentCursor() };
-            const bytes = readTranscriptBlock(fd, position, Math.min(TRANSCRIPT_BLOCK_BYTES, end - position));
-            position += bytes.length;
-            let start = 0;
-            for (let newline = bytes.indexOf(0x0a); newline >= 0; newline = bytes.indexOf(0x0a, start)) {
-              if (!answer && (parts.length || newline > start)) {
-                const piece = bytes.subarray(start, newline);
-                const line = parts.length ? Buffer.concat([...parts, piece]) : piece;
-                try {
-                  const row = JSON.parse(line.toString('utf8'));
-                  if (!(Date.parse(row.timestamp || '') < nextSince)) answer = parseFinalAnswer(row, marker);
-                } catch {}
-              }
-              parts = [];
-              start = newline + 1;
-            }
-            // Own the suffix: do not retain a whole block via a small subarray.
-            if (start < bytes.length) parts.push(Buffer.from(bytes.subarray(start)));
-          }
-          if (stopped()) return { stopped: true, cursor: currentCursor() };
-          // Commit only a fully read snapshot. A failed read must not lose bytes.
-          offset = end;
-          tailBytes = parts.length === 1 ? parts[0] : Buffer.concat(parts);
-          since = nextSince;
-        } finally {
-          fs.closeSync(fd);
-        }
-        if (answer !== null) return { text: answer.text, parts: answer.parts, cursor: currentCursor() };
-        onCursor?.(currentCursor());
-      } catch (error) {
-        const code = errorCode(error);
-        if (code === 'ENOENT' || code === 'ENOTDIR') {
-          file = null;
-          offset = 0;
-          tailBytes = Buffer.alloc(0);
-        }
-        onCursor?.(currentCursor());
+  try {
+    while (continueUntilFinal || Date.now() - startedAt < timeoutMs) {
+      if (stopped()) return { stopped: true, cursor: currentCursor() };
+      const nextRoot = currentRoot();
+      if (nextRoot !== activeRoot) {
+        watch?.release();
+        watch = undefined;
+        activeRoot = nextRoot;
+        file = null;
+        offset = 0;
+        tailBytes = Buffer.alloc(0);
+        since = initialSince;
       }
+      let firstSearch: Promise<void> | undefined;
+      if (!file && activeRoot) {
+        if (!watch) {
+          watch = transcriptSearch.follow(nativeId, activeRoot, binding);
+          firstSearch = watch.firstSearch;
+        }
+        file = watch.file;
+      }
+      if (file) {
+        try {
+          const fd = fs.openSync(file, 'r');
+          let answer: FinalAnswer | null = null;
+          try {
+            const end = fs.fstatSync(fd).size;
+            const truncated = end < offset;
+            const nextSince = truncated ? startedAt : since;
+            let position = truncated ? 0 : offset;
+            const pending = truncated ? Buffer.alloc(0) : tailBytes;
+            let parts = pending.length ? [pending] : [];
+            // Hold only the unfinished record; still scan to snapshot EOF after a
+            // match so the returned offset and trailing bytes keep their semantics.
+            while (position < end) {
+              if (stopped()) return { stopped: true, cursor: currentCursor() };
+              const bytes = readTranscriptBlock(fd, position, Math.min(TRANSCRIPT_BLOCK_BYTES, end - position));
+              position += bytes.length;
+              let start = 0;
+              for (let newline = bytes.indexOf(0x0a); newline >= 0; newline = bytes.indexOf(0x0a, start)) {
+                if (!answer && (parts.length || newline > start)) {
+                  const piece = bytes.subarray(start, newline);
+                  const line = parts.length ? Buffer.concat([...parts, piece]) : piece;
+                  try {
+                    const row = JSON.parse(line.toString('utf8'));
+                    if (!(Date.parse(row.timestamp || '') < nextSince)) answer = parseFinalAnswer(row, marker);
+                  } catch {}
+                }
+                parts = [];
+                start = newline + 1;
+              }
+              // Own the suffix: do not retain a whole block via a small subarray.
+              if (start < bytes.length) parts.push(Buffer.from(bytes.subarray(start)));
+            }
+            if (stopped()) return { stopped: true, cursor: currentCursor() };
+            // Commit only a fully read snapshot. A failed read must not lose bytes.
+            offset = end;
+            tailBytes = parts.length === 1 ? parts[0] : Buffer.concat(parts);
+            since = nextSince;
+          } finally {
+            fs.closeSync(fd);
+          }
+          if (answer !== null) return { text: answer.text, parts: answer.parts, cursor: currentCursor() };
+          onCursor?.(currentCursor());
+        } catch (error) {
+          const code = errorCode(error);
+          if (code === 'ENOENT' || code === 'ENOTDIR') {
+            watch?.fileDisappeared(file);
+            file = null;
+            offset = 0;
+            tailBytes = Buffer.alloc(0);
+          }
+          onCursor?.(currentCursor());
+        }
+      }
+      await sleep(pollMs, signal, firstSearch);
     }
-    await sleep(pollMs, signal);
+    return { stopped: Boolean(signal?.aborted), cursor: currentCursor() };
+  } finally {
+    watch?.release();
   }
-  return { stopped: Boolean(signal?.aborted), cursor: currentCursor() };
 }
 
 export function readInitialCursor(nativeId: string, root = sessionRoot()): ObserverCursor {
-  const file = findCodexSessionFile(nativeId, root);
+  return cursorForFile(findCodexSessionFile(nativeId, root));
+}
+
+export async function readInitialCursorAsync(nativeId: string, root = sessionRoot(), {
+  transcriptSearch = defaultTranscriptSearch, signal, binding
+}: { transcriptSearch?: typeof defaultTranscriptSearch; signal?: AbortSignal; binding?: TranscriptBinding } = {}): Promise<ObserverCursor> {
+  return cursorForFile(await transcriptSearch.probe(nativeId, root, signal, binding));
+}
+
+function cursorForFile(file: string | null): ObserverCursor {
   if (!file) return { file: null, offset: 0, since: Date.now(), tail: '' };
   let offset = 0;
   let tailBytes: Buffer<ArrayBufferLike> = Buffer.alloc(0);

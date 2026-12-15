@@ -6,7 +6,10 @@ const { WATCHER_NOTICE_PREFIX } = require('../watcher-notice');
 const { TOWN_HALL_CHILD_CONTRACT } = require('../town-hall-child');
 const { AGENT_ATTACHMENT_FILENAME, normalizeAgentMessage } = require('../agent-attachment');
 const { ACK_WAITING, acknowledgmentCommand } = require('../acknowledgment');
-const { codexPrompt, dispatchAndObserve, agentCompletionCommand, isCodexWatcherNotice, watcherNoticeCompletionCommand, observeSubmitted, readInitialCursor, untilStored } = require('../native');
+const { codexPrompt, dispatchAndObserve, agentCompletionCommand, isCodexWatcherNotice, watcherNoticeCompletionCommand, observeSubmitted, untilStored } = require('../native');
+const { readInitialCursorAsync } = require('../../dist/native/observation');
+const { TranscriptSearch } = require('../../dist/native/transcript-search');
+const { clearMissingTranscripts, writeMissingTranscript } = require('../state/missing-transcripts');
 const { MESSAGE_STATES, READINESS, RECOVERY_LIMITS } = require('../state');
 const { COURIER_OUTCOME_REASONS, COURIER_OUTCOMES, COURIER_RESULT_STATUSES, isCourierOriginAllowed } = require('../state/courier-route');
 const { THREAD_STATES } = require('../state/thread-enrollment');
@@ -18,11 +21,15 @@ const { caughtError } = require('./recovery-fetch');
 const { notSubmittedRow } = require('./not-submitted-follow-up');
 
 function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDiscordIds, bindingIdentityMatches, eventToInput, classifyReplyError }) {
-  const { state, stateDir = path.dirname(state.dbPath), providers, sendReply, sendTransportReceipt, prepareReply, trackReceipt, observeOptions = {},
+  const { state, stateDir = path.dirname(state.dbPath), providers, sendReply, sendTransportReceipt, prepareReply, trackReceipt, observeOptions: observerOptions = {},
     agentCredential = () => null, agentAttachmentFetch = globalThis.fetch,
     agentAttachmentTimeoutMs = RECOVERY_LIMITS.timeoutMs, agentBotId = () => null, readyForLiveIntake = null, courierRoute = null,
     onUnrecordedReply = null, onNotSubmitted = null, onUncertain = null, waitingForRefusalRetry = null,
     onUnsettledHold = null, cancelUnsettledHold = null, onSettledPredecessor = null } = options;
+  const transcriptSearch = observerOptions.transcriptSearch || new TranscriptSearch({
+    onMissing: (key, fact) => writeMissingTranscript(state, key, fact), logger: observerOptions.logger
+  });
+  const observeOptions = { ...observerOptions, transcriptSearch };
   const { issueTransportReceipt, launchTransportReceipt, waitForReceipts } = createTransportReceiptDelivery({
     state, sendTransportReceipt, trackReceipt, stopping: observeOptions.stopping
   });
@@ -176,7 +183,12 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
 
   async function dispatchAtCourierBoundary(message, _parentProvider, dispatchOptions, selected) {
     const binding = state.currentMessageBinding(message)?.binding;
-    const observerCursor = readInitialCursor(message.nativeId, binding?.sessionRoot || undefined);
+    const observerCursor = await readInitialCursorAsync(message.nativeId, binding?.sessionRoot || undefined, {
+      transcriptSearch, signal: dispatchOptions.signal, binding: message
+    });
+    if (dispatchOptions.signal?.aborted) {
+      return { status: COURIER_OUTCOMES.NOT_SUBMITTED, error: courierDispatchError(COURIER_OUTCOMES.NOT_SUBMITTED) };
+    }
     const completion = message.watcherNotice
       ? watcherNoticeCompletionCommand(message, state.dbPath, undefined, stateDir)
       : message.agentMessage ? agentCompletionCommand(message, state.dbPath, undefined, stateDir) : null;
@@ -530,7 +542,8 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
 
   return { abortNativeWork, deliverReply, handleMessage, handleStoredMessage, intakeMessage, issueTransportReceipt, processAccepted,
     refreshNativeWorkChannel, recheckOwnerHolds, releaseAcknowledged, releaseHandledWithoutPost, releaseIntake, resumeSubmitted,
-    retryTownHallChild, waitForNativeWork, waitForReceipts };
+    retryTownHallChild, waitForNativeWork, waitForReceipts,
+    clearMissingTranscripts: () => clearMissingTranscripts(state), stopTranscriptSearch: () => transcriptSearch.close() };
 }
 
 module.exports = { createSurfaceConsumer };

@@ -1,0 +1,215 @@
+import * as path from 'node:path';
+import { findCodexSessionFileAsync } from '../native-transcript';
+
+const { scheduleTimeout, guardListener } = require('../../src/scheduled-callback') as {
+  scheduleTimeout: (label: string, callback: () => void, delay: number, logger?: (line: string) => void) => NodeJS.Timeout;
+  guardListener: <T>(label: string, callback: (value: T) => void, logger?: (line: string) => void) => (value: T) => void;
+};
+
+const FIRST_RETRY_MS = 250;
+const MAX_RETRY_MS = 60_000;
+const REPORT_AFTER_MS = 60_000;
+
+export interface MissingTranscript {
+  provider: 'codex';
+  nativeId: string;
+  root: string;
+  since: number;
+  searches: number;
+  nextSearchAt: number;
+}
+
+export interface TranscriptBinding {
+  channelId: string;
+  generation: number;
+}
+
+interface Entry {
+  nativeId: string;
+  root: string;
+  watchers: number;
+  bindings: Map<string, number>;
+  file: string | null;
+  since: number;
+  searches: number;
+  delay: number;
+  nextSearchAt: number;
+  reported: boolean;
+  timer?: NodeJS.Timeout;
+  controller?: AbortController;
+  searching?: Promise<void>;
+}
+
+export interface TranscriptWatch {
+  readonly file: string | null;
+  readonly firstSearch?: Promise<void>;
+  release(): void;
+  fileDisappeared(file: string): void;
+}
+
+export class TranscriptSearch {
+  private readonly entries = new Map<string, Entry>();
+  private closed = false;
+  private readonly report: (value: { key: string; fact: MissingTranscript | null }) => void;
+
+  constructor({
+    find = findCodexSessionFileAsync,
+    onMissing = () => {},
+    logger
+  }: {
+    find?: typeof findCodexSessionFileAsync;
+    onMissing?: (key: string, fact: MissingTranscript | null) => void;
+    logger?: (line: string) => void;
+  } = {}) {
+    this.find = find;
+    this.report = guardListener('missing transcript status', ({ key, fact }) => onMissing(key, fact), logger);
+  }
+
+  private readonly find: typeof findCodexSessionFileAsync;
+
+  private attach(nativeId: string, root: string, binding?: TranscriptBinding): { entry: Entry; lease: TranscriptWatch } {
+    root = path.resolve(root);
+    const key = JSON.stringify(['codex', nativeId, root]);
+    let existing = this.entries.get(key);
+    if (!existing) {
+      existing = {
+        nativeId, root, watchers: 0, bindings: new Map(), file: null, since: Date.now(), searches: 0,
+        delay: FIRST_RETRY_MS, nextSearchAt: 0, reported: false
+      };
+      if (!this.closed) this.entries.set(key, existing);
+    }
+    const entry = existing;
+    if (binding) {
+      const prior = entry.bindings.get(binding.channelId);
+      if (prior !== undefined && binding.generation > prior) this.reset(key, entry);
+      if (prior === undefined || binding.generation > prior) entry.bindings.set(binding.channelId, binding.generation);
+    }
+    entry.watchers++;
+    if (!this.closed) this.advance(key, entry);
+    let released = false;
+    return {
+      entry,
+      lease: {
+        get file() { return entry.file; },
+        firstSearch: entry.searching,
+        release: () => {
+          if (released) return;
+          released = true;
+          if (--entry.watchers === 0 && this.entries.get(key) === entry) this.retire(key, entry);
+        },
+        fileDisappeared: file => {
+          if (!released && !this.closed && entry.file === file) {
+            this.reset(key, entry);
+            this.advance(key, entry);
+          }
+        }
+      }
+    };
+  }
+
+  follow(nativeId: string, root: string, binding?: TranscriptBinding): TranscriptWatch {
+    return this.attach(nativeId, root, binding).lease;
+  }
+
+  async probe(nativeId: string, root: string, signal?: AbortSignal, binding?: TranscriptBinding): Promise<string | null> {
+    if (signal?.aborted || this.closed) return null;
+    const { entry, lease } = this.attach(nativeId, root, binding);
+    let removeAbortListener: (() => void) | undefined;
+    try {
+      const aborted = signal && entry.searching
+        ? new Promise<void>(resolve => {
+          const onAbort = guardListener('transcript probe abort', () => resolve());
+          signal.addEventListener('abort', onAbort, { once: true });
+          removeAbortListener = () => signal.removeEventListener('abort', onAbort);
+          if (signal.aborted) onAbort(undefined);
+        })
+        : null;
+      while (entry.searching && !signal?.aborted && !this.closed) {
+        await (aborted ? Promise.race([entry.searching, aborted]) : entry.searching);
+      }
+      return signal?.aborted ? null : lease.file;
+    } finally {
+      removeAbortListener?.();
+      lease.release();
+    }
+  }
+
+  private clearFact(key: string, entry: Entry): void {
+    if (entry.reported) this.report({ key, fact: null });
+    entry.reported = false;
+  }
+
+  private reset(key: string, entry: Entry): void {
+    if (entry.timer) clearTimeout(entry.timer);
+    entry.timer = undefined;
+    entry.controller?.abort();
+    entry.file = null;
+    entry.since = Date.now();
+    entry.searches = 0;
+    entry.delay = FIRST_RETRY_MS;
+    entry.nextSearchAt = 0;
+    this.clearFact(key, entry);
+  }
+
+  private retire(key: string, entry: Entry): void {
+    this.reset(key, entry);
+    entry.bindings.clear();
+    if (!entry.searching) this.entries.delete(key);
+  }
+
+  private advance(key: string, entry: Entry, updateFact = false): void {
+    if (entry.timer || entry.searching || entry.file) return;
+    const now = Date.now();
+    const reportAt = entry.since + REPORT_AFTER_MS + 1;
+    if (now >= reportAt && (!entry.reported || updateFact)) {
+      entry.reported = true;
+      this.report({
+        key,
+        fact: {
+          provider: 'codex', nativeId: entry.nativeId, root: entry.root, since: entry.since,
+          searches: entry.searches, nextSearchAt: entry.nextSearchAt
+        }
+      });
+    }
+    if (now >= entry.nextSearchAt) {
+      const controller = new AbortController();
+      entry.controller = controller;
+      entry.searches++;
+      entry.searching = Promise.resolve()
+        .then(() => this.find(entry.nativeId, entry.root, controller.signal))
+        .catch(() => null)
+        .then(file => {
+          entry.controller = undefined;
+          entry.searching = undefined;
+          if (this.closed || entry.watchers === 0) {
+            this.entries.delete(key);
+            return;
+          }
+          if (!controller.signal.aborted) {
+            entry.file = file;
+            if (file) {
+              this.clearFact(key, entry);
+              return;
+            }
+            entry.nextSearchAt = Date.now() + entry.delay;
+            entry.delay = Math.min(entry.delay * 2, MAX_RETRY_MS);
+          }
+          this.advance(key, entry, true);
+        });
+      return;
+    }
+    const due = entry.reported ? entry.nextSearchAt : Math.min(reportAt, entry.nextSearchAt);
+    entry.timer = scheduleTimeout('transcript search', () => {
+      entry.timer = undefined;
+      this.advance(key, entry);
+    }, due - now);
+    entry.timer.unref();
+  }
+
+  close(): void {
+    this.closed = true;
+    for (const [key, entry] of this.entries) this.retire(key, entry);
+  }
+}
+
+export const defaultTranscriptSearch = new TranscriptSearch();

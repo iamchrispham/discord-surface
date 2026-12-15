@@ -1,0 +1,171 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { performance } = require('node:perf_hooks');
+const { setTimeout: delay } = require('node:timers/promises');
+const test = require('node:test');
+const { TranscriptSearch } = require('../dist/native/transcript-search');
+const { observeCodexReply } = require('../src/native');
+
+const ID = '11111111-1111-1111-1111-111111111111';
+const OTHER_ID = '22222222-2222-2222-2222-222222222222';
+const flush = () => new Promise(resolve => setImmediate(resolve));
+
+function fixture(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-transcript-733-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  return root;
+}
+
+function writeSession(root, id) {
+  const file = path.join(root, `${id}.jsonl`);
+  fs.writeFileSync(file, JSON.stringify({ type: 'session_meta', payload: { id } }) + '\n');
+  return file;
+}
+
+test('a late transcript shares retries and is found at the next due time', { timeout: 2000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000 });
+  const calls = [];
+  let file = null;
+  const search = new TranscriptSearch({ find: async () => { calls.push(Date.now() - 1_000); return file; } });
+  t.after(() => search.close());
+  const step = async ms => { t.mock.timers.tick(ms); await flush(); };
+  const watch = search.follow(ID, '/test/sessions');
+  await flush();
+  await step(200);
+  file = '/test/sessions/late.jsonl';
+  await step(49);
+  assert.equal(watch.file, null);
+  await step(1);
+  assert.equal(watch.file, file);
+  assert.deepEqual(calls, [0, 250]);
+
+  watch.fileDisappeared(file);
+  file = null;
+  await flush();
+  for (const wait of [250, 500, 1_000, 2_000, 4_000, 8_000, 16_000, 32_000]) await step(wait);
+  const tries = calls.length;
+  await step(40_000);
+  file = '/test/sessions/returns.jsonl';
+  await step(19_999);
+  assert.equal(watch.file, null);
+  assert.equal(calls.length, tries);
+  await step(1);
+  assert.equal(watch.file, file);
+  assert.equal(calls.length, tries + 1);
+});
+
+test('an observer can read the first found file before its next poll', { timeout: 3000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000 });
+  const root = fixture(t);
+  const file = writeSession(root, ID);
+  fs.appendFileSync(file, JSON.stringify({ type: 'event_msg', payload: {
+    type: 'item_completed', item: { phase: 'final_answer', content: [{ type: 'Text', text: 'marker\nready' }] }
+  } }) + '\n');
+  const search = new TranscriptSearch({ find: async () => {
+    t.mock.timers.tick(20);
+    return file;
+  } });
+  t.after(() => search.close());
+  const pending = observeCodexReply(ID, null, {
+    marker: 'marker', root, transcriptSearch: search, timeoutMs: 50, pollMs: 250
+  });
+  await flush();
+  t.mock.timers.tick(250);
+  const outcome = await pending;
+  assert.equal(outcome.text, 'ready');
+});
+
+test('one observer can leave a scan, and same-root rebound waits for the old scan to retire', { timeout: 2000 }, async t => {
+  const calls = [];
+  const search = new TranscriptSearch({ find: (id, root, signal) => new Promise(resolve => calls.push({ id, root, signal, resolve })) });
+  t.after(() => search.close());
+  const old = { channelId: 'channel', generation: 1 };
+  const watches = Array.from({ length: 60 }, () => search.follow(ID, '/test/sessions', old));
+  await flush();
+  assert.equal(calls.length, 1);
+  watches[0].release();
+  assert.equal(calls[0].signal.aborted, false);
+
+  const rebound = search.follow(ID, '/test/sessions', { ...old, generation: 2 });
+  const cursorProbe = search.probe(ID, '/test/sessions', undefined, { ...old, generation: 2 });
+  const other = search.follow(OTHER_ID, '/test/sessions', { channelId: 'other', generation: 1 });
+  const relocated = search.follow(ID, '/test/relocated', old);
+  await flush();
+  assert.equal(calls[0].signal.aborted, true);
+  assert.deepEqual(calls.map(({ id, root }) => [id, root]), [
+    [ID, '/test/sessions'], [OTHER_ID, '/test/sessions'], [ID, '/test/relocated']
+  ]);
+  calls[0].resolve('/test/sessions/stale.jsonl');
+  await flush();
+  assert.equal(rebound.file, null);
+  assert.equal(calls.length, 4);
+  calls[3].resolve('/test/sessions/current.jsonl');
+  assert.equal(await cursorProbe, '/test/sessions/current.jsonl');
+  for (const watch of watches.slice(1)) watch.release();
+  rebound.release();
+  other.release();
+  relocated.release();
+  for (const call of calls.slice(1, 3)) {
+    assert.equal(call.signal.aborted, true);
+    call.resolve(null);
+  }
+});
+
+test('missing roots, unreadable or disappearing entries, and directory symlinks leave discovery usable', { timeout: 2000 }, async t => {
+  const root = fixture(t);
+  const search = new TranscriptSearch();
+  t.after(() => search.close());
+  assert.equal(await search.probe(ID, path.join(root, 'absent')), null);
+  fs.mkdirSync(path.join(root, 'unreadable'));
+  fs.mkdirSync(path.join(root, 'vanished'));
+  fs.symlinkSync(root, path.join(root, 'loop'));
+  const open = fs.promises.opendir;
+  const directories = [];
+  t.mock.method(fs.promises, 'opendir', async dir => {
+    directories.push(dir);
+    if (dir.endsWith('unreadable')) throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+    if (dir.endsWith('vanished')) throw Object.assign(new Error('directory moved'), { code: 'ENOENT' });
+    return open(dir);
+  });
+  assert.equal(await search.probe(ID, root), null);
+  assert.deepEqual(directories.sort(), [root, path.join(root, 'unreadable'), path.join(root, 'vanished')].sort());
+  assert.equal(await search.probe(OTHER_ID, root), null);
+  const file = writeSession(root, OTHER_ID);
+  assert.equal(await search.probe(OTHER_ID, root), file);
+});
+
+test('a 100,000-entry transcript search yields to a timer while the walk is active', { timeout: 5000 }, async t => {
+  const root = fixture(t);
+  const search = new TranscriptSearch();
+  t.after(() => search.close());
+  const count = 100_000;
+  let reads = 0;
+  let closeCount = 0;
+  let started;
+  const opened = new Promise(resolve => { started = resolve; });
+  t.mock.method(fs.promises, 'opendir', async dir => {
+    assert.equal(dir, root);
+    started();
+    return {
+      async read() {
+        if (reads === count) return null;
+        return { name: `transcript-${++reads}.jsonl`, isDirectory: () => false, isFile: () => true };
+      },
+      async close() { closeCount++; }
+    };
+  });
+  const pending = search.probe(ID, root);
+  await opened;
+  const before = performance.now();
+  await delay(1);
+  const elapsed = performance.now() - before;
+  assert.ok(reads > 0 && reads < count, `timer saw ${reads} of ${count} reads`);
+  assert.ok(elapsed <= 11, `1 ms timer took ${elapsed.toFixed(2)} ms`);
+  assert.equal(await pending, null);
+  assert.equal(reads, count);
+  assert.equal(closeCount, 1);
+});
