@@ -2142,6 +2142,7 @@ test('recovering an unanswered click in a deleted thread uses one complete journ
   const after = gateway(f);
   const read = t.mock.method(f.state.db, 'prepare');
   await after.gateway.startDecisionRecovery(signal(), new Set([THREAD]));
+  await Promise.all([...after.gateway.inFlight]);
   assert.equal(completeDecisionReads(read), 1, 'complete journal reads while importing the deleted answer');
   assert.equal(f.state.getMessage(id).decisionResult.answer, 'close');
   const previous = completeDecisionReads(read);
@@ -2492,6 +2493,7 @@ test('W1 thread deletion settles clicks in every answer state without replaying 
           if (channelId === THREAD) throw Object.assign(new Error('Discord thread deleted'), { code: 10003, status: 404 });
         } });
         await restarted.gateway.startDecisionRecovery(signal(), new Set([THREAD]));
+        await Promise.all([...restarted.gateway.inFlight]);
         assert.deepEqual({
           pending,
           fetches: restarted.fetched.filter(channelId => channelId === THREAD),
