@@ -166,7 +166,10 @@ export class TranscriptSearch {
   private reset(key: string, entry: Entry): void {
     if (entry.timer) clearTimeout(entry.timer);
     entry.timer = undefined;
-    entry.controller?.abort();
+    const controller = entry.controller;
+    entry.controller = undefined;
+    entry.searching = undefined;
+    controller?.abort();
     entry.file = null;
     entry.since = Date.now();
     entry.searches = 0;
@@ -178,35 +181,40 @@ export class TranscriptSearch {
   private retire(key: string, entry: Entry): void {
     this.reset(key, entry);
     entry.bindings.clear();
-    if (!entry.searching) this.entries.delete(key);
+    this.entries.delete(key);
   }
 
   private startSearch(key: string, entry: Entry, updateSchedule: boolean): void {
     const controller = new AbortController();
     entry.controller = controller;
     entry.searches++;
-    entry.searching = Promise.resolve()
-      .then(() => this.find(entry.nativeId, entry.root, controller.signal))
-      .catch(() => null)
+    const { nativeId, root } = entry;
+    const find = this.find;
+    let abort: () => void;
+    const result = new Promise<string | null>(resolve => {
+      abort = () => resolve(null);
+      controller.signal.addEventListener('abort', abort, { once: true });
+      Promise.resolve().then(() => {
+        if (controller.signal.aborted) return null;
+        return find(nativeId, root, controller.signal);
+      }).then(resolve, abort);
+    });
+    entry.searching = result
       .then(file => {
+        controller.signal.removeEventListener('abort', abort);
+        if (entry.controller !== controller) return;
         entry.controller = undefined;
         entry.searching = undefined;
-        if (this.closed || entry.watchers === 0) {
-          this.entries.delete(key);
+        entry.file = file;
+        if (file) {
+          if (entry.timer) clearTimeout(entry.timer);
+          entry.timer = undefined;
+          this.clearFact(key, entry);
           return;
         }
-        if (!controller.signal.aborted) {
-          entry.file = file;
-          if (file) {
-            if (entry.timer) clearTimeout(entry.timer);
-            entry.timer = undefined;
-            this.clearFact(key, entry);
-            return;
-          }
-          if (updateSchedule) {
-            entry.nextSearchAt = Date.now() + entry.delay;
-            entry.delay = Math.min(entry.delay * 2, MAX_RETRY_MS);
-          }
+        if (updateSchedule) {
+          entry.nextSearchAt = Date.now() + entry.delay;
+          entry.delay = Math.min(entry.delay * 2, MAX_RETRY_MS);
         }
         this.advance(key, entry, true);
       });

@@ -178,18 +178,45 @@ function openDirectoryWithDeadline(dir: string, deadline: number): Promise<fs.Di
   });
 }
 
+function waitForDirectoryIO<T>(operation: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return operation;
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(validationError(CODEX_VALIDATION_KINDS.STOPPED, 'Codex transcript validation was stopped'));
+    if (signal.aborted) abort();
+    else signal.addEventListener('abort', abort, { once: true });
+    const detach = () => signal.removeEventListener('abort', abort);
+    operation.then(value => {
+      detach();
+      resolve(value);
+    }, error => {
+      detach();
+      reject(error);
+    });
+  });
+}
+
+async function openDirectoryWithAbort(dir: string, signal?: AbortSignal): Promise<fs.Dir> {
+  const opening = fs.promises.opendir(dir);
+  try {
+    return await waitForDirectoryIO(opening, signal);
+  } catch (error) {
+    opening.then(handle => handle.close(), () => undefined).catch(() => undefined);
+    throw error;
+  }
+}
+
 interface ScanOptions extends ValidationOptions {
   complete?: boolean;
 }
 
-async function closeDirectoryWithDeadline(handle: fs.Dir, options: ScanOptions | null): Promise<void> {
+async function closeDirectoryWithDeadline(handle: fs.Dir, options: ScanOptions | null, signal?: AbortSignal): Promise<void> {
   const closing = Promise.resolve().then(() => handle.close());
   closing.catch(() => {
     if (options) options.complete = false;
   });
   try {
     if (options) await awaitWithDeadline(() => closing, options.deadline!);
-    else await closing;
+    else await waitForDirectoryIO(closing, signal);
   } catch {
     if (options) options.complete = false;
   }
@@ -205,13 +232,13 @@ export async function* walkAsync(dir: string, depth = 0, rawOptions: RawValidati
   try {
     handle = deadline !== undefined
       ? await openDirectoryWithDeadline(dir, deadline)
-      : await fs.promises.opendir(dir);
+      : await openDirectoryWithAbort(dir, scan?.signal);
     for (;;) {
       if (scan) assertValidationActive(scan);
       if (limitReached()) return;
       const entry = deadline !== undefined
         ? await awaitWithDeadline(() => handle!.read(), deadline)
-        : await handle.read();
+        : await waitForDirectoryIO(handle.read(), scan?.signal);
       if (scan) assertValidationActive(scan);
       if (!entry) break;
       const full = path.join(dir, entry.name);
@@ -223,7 +250,7 @@ export async function* walkAsync(dir: string, depth = 0, rawOptions: RawValidati
     if (recoveryKind(error)) throw error;
     return;
   } finally {
-    if (handle) await closeDirectoryWithDeadline(handle, deadline === undefined ? null : scan);
+    if (handle) await closeDirectoryWithDeadline(handle, deadline === undefined ? null : scan, scan?.signal);
   }
 }
 
