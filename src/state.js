@@ -8,6 +8,7 @@ const createConductorCustodyHandlers = (...args) => require('./state/conductor-c
 const createMessageDispatchHandlers = (...args) => require('./state/message-dispatch').createMessageDispatchHandlers(...args);
 const createTransportReceiptHandlers = (...args) => require('./state/transport-receipts').createTransportReceiptHandlers(...args);
 const { createReadinessHandlers } = require('./state/readiness');
+const connectionReport = () => require('./state/connection-report');
 const { createStatusHistoryHandlers } = require('./state/status-history');
 const { OUT_OF_RANGE_ROWS, rowsListingOutOfRange } = require('./state/out-of-range-rows');
 const { createConfigurationHandlers } = require('./state/configuration');
@@ -1613,6 +1614,14 @@ class SurfaceState {
   statusHistory() {
     return statusHistoryHandlers.statusHistory.apply(this, arguments);
   }
+
+  readConnectionReportValue() { return connectionReport().readConnectionReportValue.call(this); }
+
+  saveConnectionReport(report, writer, options) { return connectionReport().saveConnectionReport.call(this, report, writer, options); }
+
+  removeConnectionReport(value) { return connectionReport().removeConnectionReport.call(this, value); }
+
+  gatewayStatusWithConnectionReport(runtime) { return connectionReport().gatewayStatusWithConnectionReport.call(this, runtime); }
 
   listReceipts(unreadable) {
     return rowsListingOutOfRange(this.db, 'SELECT * FROM receipts ORDER BY id', [], unreadable, OUT_OF_RANGE_ROWS.RECEIPT);

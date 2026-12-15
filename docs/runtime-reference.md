@@ -539,8 +539,40 @@ write-ahead log that is not a regular file is refused before the child starts, a
 `status` includes a `gateway` process object. Its `state` is `running` only when the runtime PID
 file and the matching `ps` command identify this adapter and state directory. `stopped` means no
 PID file exists, `stale` means the recorded process is gone, and `unknown` means the PID file or
-owner identity cannot be verified. A `running` process reports `connection: unverified-live`. It
-does not claim a Discord connection.
+owner identity cannot be verified. A running process without a saved report still shows
+`connection: unverified-live`.
+
+Both `status` and `status --all` show `gateway.lastConnectionReport` when a valid report is
+saved. It contains the Gateway's last reported `state` (`connected` or `disconnected`) and
+`since` time in UTC. `stale: true` means the writer could not be verified as the running
+Gateway. This can happen after a crash or a restart. A clean stop removes its last report if
+it still owns the row and the store accepts the write. If the store refuses the removal, the
+Gateway still stops and status marks the retained report stale.
+
+The Gateway logs `<time> Discord Gateway disconnected` when it detects a lost connection
+and `<time> Discord Gateway ready` when it connects or resumes. During an outage it logs
+`<time> Discord Gateway still disconnected for <hours>h (since <time>)` at most once an
+hour. This works without bindings. If saving fails, the Gateway logs the first save failure for
+that state and retries after one second. After each retry fails, it doubles the wait up to one
+minute. A connection transition replaces the pending observation and saves immediately. If
+that save fails, its first retry waits one second.
+
+Before login, the Gateway reads the saved value as its baseline. An absent row counts as a
+successful read. If the store is locked at startup, the first save attempt or retry that can
+read it takes the baseline. Each successful save advances the baseline to the value just
+written. A retry or hourly refresh saves if the row still matches the baseline, is absent,
+or does not contain a valid report. A retry ends when it saves or finds a valid report that
+differs from the baseline. Stop or failed startup cancels pending saves and discards the
+baseline. Cleanup can remove only the value this Gateway last saved.
+
+When two Gateways share one store, a delayed first save can replace the other Gateway's report
+once if that report is the first value it can read.
+
+<!-- The full test run for this issue #718 revision is pending. -->
+
+If another process holds a write lock that prevents the store from opening, both status modes
+report `state database is not usable: database is locked`. Once the store can be read, both
+modes show the last successfully saved observation.
 
 If a Discord disconnect interrupts startup intake recovery and causes it to fail, `run` prints
 `Discord disconnected during startup intake recovery` on stderr and exits with a nonzero code.
