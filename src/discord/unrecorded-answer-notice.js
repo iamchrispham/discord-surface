@@ -1,12 +1,21 @@
 'use strict';
 
 const { createHash } = require('node:crypto');
+const { Client, Routes } = require('discord.js');
 const { sendDiscordMessage } = require('./http-transport');
 const { discordRateLimit } = require('./recovery-fetch');
 const { classifyTransportReceiptError } = require('./transport-receipts');
 const {
   authorizeUnrecordedAnswerNotice, decisionFailureText, reserveUnrecordedAnswerNotice, settleUnrecordedAnswerNotice
 } = require('../../dist/state/decision/deleted-answer-failures');
+
+async function fetchNoticeParent(client, id, signal) {
+  if (!(client instanceof Client)) return client.channels.fetch(id, { force: true, signal });
+  // Discord.js's channel manager drops the signal before calling REST.
+  const data = await client.rest.get(Routes.channel(id), { signal });
+  signal.throwIfAborted();
+  return client.channels._add(data);
+}
 
 function startUnrecordedAnswerNotice(gateway, click, now, signal, waitForRecoveryOperation) {
   if (signal?.aborted || !gateway.canSendDeliveryNotice()) return;
@@ -44,10 +53,16 @@ async function sendUnrecordedAnswerNotice(gateway, click, attempt, signal, waitF
   let requestStarted = false;
   let outcome = { kind: 'skipped' };
   try {
+    const lookupTimeout = new AbortController();
+    const lookupSignal = AbortSignal.any([signal, lookupTimeout.signal]);
+    let lookup;
     const parent = await waitForRecoveryOperation(() => {
       if (!available()) return null;
-      return gateway.client.channels.fetch(binding.channelId, { force: true });
-    }, signal, deadline());
+      lookup = fetchNoticeParent(gateway.client, binding.channelId, lookupSignal);
+      return lookup;
+    }, signal, deadline(), () => lookupTimeout.abort()).finally(async () => {
+      if (lookupSignal.aborted) await Promise.allSettled([lookup]);
+    });
     if (available()) {
       const permission = gateway.historyPermission(parent, { requireSend: true });
       if (parent?.id !== binding.channelId || parent.guildId !== binding.guildId || parent.isThread?.() !== false ||

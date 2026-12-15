@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
 const path = require('node:path');
 const test = require('node:test');
-const { ChannelType } = require('discord.js');
+const { ChannelType, Client, Routes } = require('discord.js');
 const { DiscordGateway } = require('../src/discord');
 const canonical = require('../src/decision-canonical');
 const { encodeDecisionCustomId } = require('../src/discord-interaction');
@@ -87,7 +87,7 @@ function simulation(t, f) {
       client: { user: { id: 'bot' }, application: { id: 'application' }, on() {}, off() {}, async destroy() {},
         channels: { async fetch(id, options) {
           events.fetches.push({ id, force: options?.force });
-          return events.fetch ? events.fetch(id) : parent;
+          return events.fetch ? events.fetch(id, options) : parent;
         } } }
     });
     gateway.started = gateway.ready = gateway.transportReady = true;
@@ -110,6 +110,13 @@ async function pass(gateway) {
 }
 
 const flush = () => new Promise(resolve => setImmediate(resolve));
+
+function holdLookup(events, hold) {
+  events.fetch = (_id, { signal } = {}) => {
+    signal?.addEventListener('abort', () => hold.reject(signal.reason), { once: true });
+    return hold.promise;
+  };
+}
 
 async function advance(t, gateway, ...delays) {
   for (const delay of delays) {
@@ -362,7 +369,7 @@ for (const stage of ['lookup', 'send']) {
     const other = '733000002';
     admit(f, other, '5552');
     const hold = Promise.withResolvers();
-    if (stage === 'lookup') events.fetch = () => hold.promise;
+    if (stage === 'lookup') holdLookup(events, hold);
     else events.send = () => hold.promise;
     const gateway = start();
     const first = recover(gateway);
@@ -383,7 +390,7 @@ for (const stage of ['lookup', 'send']) {
     const { events, parent, start } = simulation(t, f);
     attemptAtMinute(f, admit(f));
     const hold = Promise.withResolvers();
-    if (stage === 'lookup') events.fetch = () => hold.promise;
+    if (stage === 'lookup') holdLookup(events, hold);
     else events.send = () => hold.promise;
     const gateway = start();
     let recovered = false;
@@ -400,6 +407,56 @@ for (const stage of ['lookup', 'send']) {
     assert.equal(events.posts.length, stage === 'send' ? 1 : 0);
   });
 }
+
+test('Gateway stop aborts and drains the Discord REST lookup before restart can send once', { timeout: 5000 }, async t => {
+  const f = setup(t);
+  const { events, start, restart } = simulation(t, f);
+  attemptAtMinute(f, admit(f));
+  const gateway = start();
+  const client = new Client({ intents: [] });
+  gateway.client = client;
+  const started = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  let aborted = false;
+  let pending = false;
+  const get = t.mock.method(client.rest, 'get', async (route, { signal } = {}) => {
+    pending = true;
+    signal?.addEventListener('abort', () => { aborted = true; }, { once: true });
+    started.resolve(route);
+    try {
+      await finish.promise;
+      signal?.throwIfAborted();
+      return { id: 'channel', guild_id: 'guild', type: ChannelType.GuildText };
+    } finally {
+      pending = false;
+    }
+  });
+  const recovery = recover(gateway);
+  assert.equal(await started.promise, Routes.channel('channel'));
+  await recovery;
+  assert.equal(gateway.inFlight.size, 1);
+  let stopped = false;
+  const stop = gateway.stop().then(() => { stopped = true; });
+  await flush();
+  const beforeRelease = { aborted, pending, stopped };
+  finish.resolve();
+  await stop;
+  assert.deepEqual(beforeRelease, { aborted: true, pending: true, stopped: false });
+  assert.equal(pending, false);
+  assert.equal(gateway.inFlight.size, 0);
+  assert.equal(gateway.controllers.size, 0);
+  assert.equal(get.mock.callCount(), 1);
+  assert.deepEqual(events.posts, []);
+  assert.equal(JSON.parse(noticeRow(f.state).value).tries, 0);
+  assert.equal(failedStatus(f.state).noticeStatus, 'retrying');
+
+  t.mock.timers.tick(1000);
+  const restarted = await restart(gateway);
+  await pass(restarted);
+  await advance(t, restarted, 1000, 2000);
+  assert.equal(failedStatus(f.state).noticeStatus, 'posted');
+  assert.deepEqual(events.posts.map(post => post.content), [noticeText('5551')]);
+});
 
 test('Gateway stop after starting a notice leaves unknown and does not resend after restart', { timeout: 30000 }, async t => {
   const f = setup(t);

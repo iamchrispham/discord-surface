@@ -1939,7 +1939,10 @@ one notice for that click in the deleted thread's parent channel:
 
 The notice includes the thread ID and leaves out the answer, the button label and mentions.
 Parent lookup and posting run beside answer recovery, so every click keeps its retry schedule.
-Only one notice attempt per click can run at a time. Gateway stop cancels and waits for that work.
+Only one notice attempt per click can run at a time. On stop, the Gateway aborts the parent lookup
+and waits for it to end. A lookup interrupted before posting leaves the try available. If stop
+interrupts a send after the request starts, the Gateway waits for it to settle and saves an unknown
+outcome when delivery could not be confirmed.
 If the parent refuses it, the Gateway tries on later failed retries, up to five attempts total.
 An unknown post outcome ends those attempts because the notice may already be visible.
 An unreadable reservation also suppresses another post. Recovery logs unreadable reservations
