@@ -3,6 +3,7 @@
 const { guardListener, scheduleMicrotask } = require('../scheduled-callback');
 const { caughtError } = require('./recovery-fetch');
 const { HANDOFF_NOT_RUN } = require('./recovery-handoff');
+const { TranscriptSearchTimeout } = require('../../dist/native/transcript-search');
 const { nativeOwnerKey, ownerHoldCovers, ownerHoldKey, ownerHoldScope, ownerRouteKey,
   unreadyThreadHold } = require('../state/owner-hold');
 
@@ -351,7 +352,8 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
               );
               const stillAccepted = result?.status === DISPATCH_OUTCOMES.NOT_SUBMITTED &&
                 this.state.getMessage(message.id)?.state === 'accepted';
-              if (!stillAccepted || result.retryRefusal || !this.state.getMessageRoute(message.deliveryChannelId || message.channelId)?.ready) break;
+              if (!stillAccepted || result.retryRefusal || result.error instanceof TranscriptSearchTimeout ||
+                  !this.state.getMessageRoute(message.deliveryChannelId || message.channelId)?.ready) break;
             }
           } else if (message.state === 'submitted') {
             const current = this.state.getMessage(message.id);
