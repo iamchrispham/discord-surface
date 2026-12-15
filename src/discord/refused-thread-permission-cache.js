@@ -1,6 +1,6 @@
 'use strict';
 
-const { Events } = require('discord.js');
+const { Events, PermissionsBitField } = require('discord.js');
 
 function watchPermissionUpdates(client, binding, guild, threadId, signal) {
   const parent = guild.channels.cache.get(binding.channelId);
@@ -55,14 +55,25 @@ function cacheThreadPermissions(client, guild, parent, freshGuild, member, botId
   const roles = freshGuild.roles.filter(role => roleIds.has(role.id));
   // These GETs have no common revision. A missing role can mean the member and guild reads straddled a change.
   if (roles.length !== roleIds.size) return;
+  // SDK role and member patches clear metadata omitted from partial payloads.
   for (const role of roles) {
-    if (guild.roles.cache.has(role.id)) guild.roles._add({ id: role.id, permissions: role.permissions });
+    const cachedRole = guild.roles.cache.get(role.id);
+    if (cachedRole) cachedRole.permissions = new PermissionsBitField(BigInt(role.permissions)).freeze();
     else guild.roles._add(role);
   }
   guild.ownerId = freshGuild.owner_id;
-  guild.members._add({ user: { id: botId }, roles: member.roles });
-  const { id, type, guild_id, permission_overwrites } = parent;
-  client.channels._add({ id, type, guild_id, permission_overwrites }, guild);
+  const cachedMember = guild.members.cache.get(botId);
+  if (cachedMember) cachedMember._roles = member.roles;
+  else guild.members._add(member);
+
+  const cachedParent = client.channels.cache.get(parent.id);
+  if (cachedParent) {
+    const overwrites = cachedParent.permissionOverwrites;
+    overwrites.cache.clear();
+    for (const overwrite of parent.permission_overwrites) overwrites._add(overwrite);
+  } else {
+    client.channels._add(parent, guild);
+  }
 }
 
 module.exports = { watchPermissionUpdates, cacheThreadPermissions };

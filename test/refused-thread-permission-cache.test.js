@@ -12,6 +12,9 @@ const SIBLING = '2001';
 const GUILD = 'guild';
 const BOT = 'bot';
 const ROLE = '3000';
+const NEW_ROLE = '3001';
+const OTHER_GUILD = 'other-guild';
+const OTHER_ROLE = '4000';
 const MINUTE = 60_000;
 const ALL = PermissionFlagsBits.ViewChannel | PermissionFlagsBits.ReadMessageHistory |
   PermissionFlagsBits.SendMessagesInThreads | PermissionFlagsBits.SendMessages;
@@ -46,18 +49,27 @@ function installSdk(f, { cachedAllowed, freshAllowed }) {
   } } });
   client.user = client.users._add(bot);
   const guild = client.guilds._add({
-    id: GUILD, owner_id: 'owner', roles: [roleData(GUILD, 0n), roleData(ROLE, cachedAllowed ? ALL : 0n)]
+    id: GUILD, owner_id: 'owner', name: 'Bound guild',
+    roles: [roleData(GUILD, 0n), {
+      ...roleData(ROLE, cachedAllowed ? ALL : 0n), name: 'Surface bot', position: 3,
+      managed: true, tags: { bot_id: BOT }
+    }]
   });
-  guild.members._add({ user: bot, roles: cachedAllowed ? [ROLE] : [] });
-  client.channels._add(parentData(cachedAllowed ? [] : deny), guild);
+  guild.members._add({ user: bot, roles: cachedAllowed ? [ROLE] : [], nick: 'Surface',
+    joined_at: '2026-01-01T00:00:00.000Z', avatar_decoration_data: { asset: 'deco', sku_id: '9' } });
+  client.channels._add({ ...parentData(cachedAllowed ? [] : deny), name: 'Bound parent', topic: 'Work' }, guild);
   client.channels._add(threadData(), guild);
   client.channels._add(threadData(SIBLING), guild);
+  const otherGuild = client.guilds._add({
+    id: OTHER_GUILD, owner_id: 'other-owner', roles: [roleData(OTHER_GUILD, 0n), roleData(OTHER_ROLE, 0n)]
+  });
+  otherGuild.members._add({ user: bot, roles: [OTHER_ROLE], nick: 'Other bot' });
   client.on('messageCreate', f.gateway.boundMessage);
   client.on('threadDelete', f.gateway.boundThreadDelete);
   f.gateway.client = client;
   f.gateway.logger = line => logs.push(line);
   return {
-    client, guild, requests, logs, responses,
+    client, guild, otherGuild, requests, logs, responses,
     channel: (id = THREAD) => client.channels.cache.get(id),
     packet(type, data, action) {
       client.emit('raw', { t: type, d: data });
@@ -224,6 +236,89 @@ function holdHistory(t, f) {
 function canRead(f, sdk, channel = sdk.channel()) {
   assert.doesNotThrow(() => assertPublicThread(channel, f.state.getBinding(PARENT), channel.id, sdk.client.user));
 }
+
+function ownFields(value, ...excluded) {
+  const fields = Object.getOwnPropertyDescriptors(value);
+  for (const key of excluded) delete fields[key];
+  return fields;
+}
+
+test('a refresh preserves cached metadata and adds a new role from the full read', { timeout: 10000 }, async t => {
+  const { f, sdk } = await begin(t);
+  const { guild } = sdk;
+  const role = guild.roles.cache.get(ROLE);
+  const everyone = guild.roles.everyone;
+  const member = guild.members.me;
+  const parent = sdk.channel(PARENT);
+  const cachedRole = ownFields(role, 'permissions');
+  const cachedEveryone = ownFields(everyone, 'permissions');
+  const cachedMember = ownFields(member, '_roles');
+  const cachedGuild = ownFields(guild, 'ownerId');
+  const cachedParent = ownFields(parent, 'permissionOverwrites');
+  const newRoleData = { ...roleData(NEW_ROLE, PermissionFlagsBits.ManageMessages),
+    name: 'Extra role', position: 4, tags: { integration_id: '5000' } };
+  const expectedNewRole = ownFields(guild.roles._add(newRoleData, false), 'permissions');
+  const guildRead = sdk.responses.get(routes[2]);
+  guildRead.roles.push(newRoleData);
+  guildRead.owner_id = 'fresh-owner';
+  sdk.responses.get(routes[3]).roles.push(NEW_ROLE);
+  assert.equal(guild.roles.cache.has(NEW_ROLE), false);
+
+  await advance(t, f, MINUTE);
+  assert.equal(f.boundary(THREAD).state, 'ready');
+  assert.deepEqual(role.tags, { botId: BOT });
+  assert.equal(guild.roles.botRoleFor(BOT), role);
+  assert.deepEqual(member.avatarDecorationData, { asset: 'deco', skuId: '9' });
+  assert.deepEqual(ownFields(role, 'permissions'), cachedRole);
+  assert.deepEqual(ownFields(everyone, 'permissions'), cachedEveryone);
+  assert.deepEqual(ownFields(member, '_roles'), cachedMember);
+  assert.deepEqual(ownFields(guild, 'ownerId'), cachedGuild);
+  assert.deepEqual(ownFields(parent, 'permissionOverwrites'), cachedParent);
+  assert.equal(role.permissions.bitfield, ALL);
+  assert.deepEqual(member._roles, [ROLE, NEW_ROLE]);
+  assert.equal(guild.ownerId, 'fresh-owner');
+  assert.equal(parent.permissionOverwrites.cache.size, 0);
+  const newRole = guild.roles.cache.get(NEW_ROLE);
+  assert.equal(newRole.permissions.bitfield, PermissionFlagsBits.ManageMessages);
+  assert.deepEqual(ownFields(newRole, 'permissions'), expectedNewRole);
+});
+
+test('a refresh adds absent member and parent entries from the full reads', { timeout: 10000 }, async t => {
+  const { f, sdk } = await begin(t);
+  sdk.guild.members.cache.delete(BOT);
+  sdk.client.channels._remove(PARENT);
+  const parentRead = sdk.responses.get(routes[1]);
+  Object.assign(parentRead, { name: 'Fresh parent', topic: 'Fresh topic' });
+  const memberRead = sdk.responses.get(routes[3]);
+  Object.assign(memberRead, { nick: 'Fresh bot', avatar_decoration_data: { asset: 'deco', sku_id: '9' } });
+
+  await advance(t, f, MINUTE);
+
+  assert.equal(f.boundary(THREAD).state, 'ready');
+  assert.deepEqual(sdk.guild.members.me._roles, [ROLE]);
+  assert.equal(sdk.guild.members.me.nickname, 'Fresh bot');
+  assert.deepEqual(sdk.guild.members.me.avatarDecorationData, { asset: 'deco', skuId: '9' });
+  assert.equal(sdk.channel(PARENT).name, 'Fresh parent');
+  assert.equal(sdk.channel(PARENT).topic, 'Fresh topic');
+});
+
+test("the refresh leaves another guild's roles and bot membership alone", { timeout: 10000 }, async t => {
+  const { f, sdk } = await begin(t);
+  const { otherGuild } = sdk;
+  const roleFields = () => [...otherGuild.roles.cache].map(([id, role]) => [id, ownFields(role)]);
+  const roles = roleFields();
+  const member = otherGuild.members.me;
+  const cachedMember = ownFields(member);
+
+  await advance(t, f, MINUTE);
+
+  assert.equal(f.boundary(THREAD).state, 'ready');
+  assert.equal(sdk.guild.roles.cache.get(ROLE).permissions.bitfield, ALL);
+  assert.deepEqual(sdk.guild.members.me._roles, [ROLE]);
+  assert.deepEqual(roleFields(), roles);
+  assert.equal(otherGuild.members.me, member);
+  assert.deepEqual(ownFields(member), cachedMember);
+});
 
 test('a relevant permission event during history takes precedence over the REST allow', { timeout: 10000 }, async t => {
   const { f, sdk } = await begin(t, { cachedAllowed: true });
