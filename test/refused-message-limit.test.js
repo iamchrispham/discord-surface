@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { DatabaseSync } = require('node:sqlite');
 const test = require('node:test');
 const { fixture } = require('./helpers/intake-recovery-fixture');
 const { stageRefusedMessage } = require('../src/state/thread-enrollment/refused-messages');
@@ -69,6 +70,35 @@ async function returnThread(t, f) {
   t.mock.timers.tick(MINUTE);
   await Promise.all([...f.gateway.inFlight]);
   await f.gateway.consumer.waitForNativeWork();
+}
+
+async function measureSql(t, operation) {
+  const counts = { statements: 0, rowsRead: 0 };
+  const { prepare, exec } = DatabaseSync.prototype;
+  const prepared = t.mock.method(DatabaseSync.prototype, 'prepare', function (sql) {
+    const statement = prepare.call(this, sql);
+    for (const method of ['get', 'all', 'run']) {
+      const execute = statement[method];
+      statement[method] = (...args) => {
+        counts.statements += 1;
+        const result = execute.apply(statement, args);
+        if (method === 'get' && result !== undefined) counts.rowsRead += 1;
+        if (method === 'all') counts.rowsRead += result.length;
+        return result;
+      };
+    }
+    return statement;
+  });
+  const executed = t.mock.method(DatabaseSync.prototype, 'exec', function (sql) {
+    counts.statements += sql.split(';').filter(statement => statement.trim()).length;
+    return exec.call(this, sql);
+  });
+  try {
+    return { value: await operation(), counts };
+  } finally {
+    prepared.mock.restore();
+    executed.mock.restore();
+  }
 }
 
 test('a thread shares one cap across generations and a duplicate keeps its original copy', t => {
@@ -213,7 +243,7 @@ test('plain status and status --all show the same store and per-thread counts', 
   assert.deepEqual(output.map(status => status.readiness.keptRefusedMessages), [expected, expected]);
 });
 
-test('short refused copies fit the size and runtime budgets at 5000 rows', async t => {
+test('short refused copies fit the size and SQL work budgets at 5000 rows', async t => {
   const f = fixture(t);
   for (let i = 0; i < 5; i++) {
     const threadId = String(2100 + i);
@@ -224,19 +254,25 @@ test('short refused copies fit the size and runtime budgets at 5000 rows', async
     }
   }
   enroll(f, THREAD);
-  const time = performance.now();
-  const { logRefusedMessageLimit } = f.state.acceptDiscordMessage(event(1101, THREAD), { ready: false });
-  const intakeMs = performance.now() - time;
-  const start = performance.now();
-  await f.reopen();
-  await f.gateway.start(f.secret);
-  const startupMs = performance.now() - start;
+  const intake = await measureSql(t, () => f.state.acceptDiscordMessage(event(1101, THREAD), { ready: false }));
+  const startup = await measureSql(t, async () => {
+    await f.reopen();
+    await f.gateway.start(f.secret);
+  });
   const bytes = ['', '-wal'].reduce((total, suffix) => total + (fs.statSync(f.state.dbPath + suffix, { throwIfNoEntry: false })?.size ?? 0), 0);
-  t.diagnostic(`short copies: ${bytes} bytes, intake ${intakeMs.toFixed(2)} ms, reopen and start ${startupMs.toFixed(2)} ms`);
-  assert.equal(logRefusedMessageLimit, 'store');
+  assert.equal(intake.value.logRefusedMessageLimit, 'store');
   assert.equal(saved(f.state).length, 5000);
   assert.equal(f.state.db.prepare("SELECT COUNT(*) AS count FROM receipts WHERE kind='intake-rejected'").get().count, 5001);
   assert.ok(bytes <= 4 * 1024 * 1024, `${bytes} bytes`);
-  assert.ok(intakeMs <= 1000, `${intakeMs} ms for one intake`);
-  assert.ok(startupMs <= 2000, `${startupMs} ms to reopen and start`);
+  const threadIntake = await measureSql(t, () => f.state.acceptDiscordMessage(event(1101, '2100'), { ready: false }));
+  assert.equal(threadIntake.value.logRefusedMessageLimit, 'thread');
+  assert.equal(saved(f.state, '2100').length, 1000);
+  assert.equal(saved(f.state).length, 5000);
+  t.diagnostic(JSON.stringify({ bytes, storeIntake: intake.counts, threadIntake: threadIntake.counts, reopenAndStart: startup.counts }));
+  for (const { counts } of [intake, threadIntake]) {
+    assert.ok(counts.statements <= 26, `${counts.statements} statements for one intake`);
+    assert.ok(counts.rowsRead <= 14, `${counts.rowsRead} rows returned for one intake`);
+  }
+  assert.ok(startup.counts.statements <= 158, `${startup.counts.statements} statements for reopen and start`);
+  assert.ok(startup.counts.rowsRead <= 309, `${startup.counts.rowsRead} rows returned for reopen and start`);
 });

@@ -160,6 +160,11 @@ store. The largest measured normalized value with escaped content and maximal at
 metadata was 125,737 bytes, or about 126 MB per full thread and 629 MB per full store at that
 size, plus keys. SQLite pages, indexes and receipts also take space.
 
+With 5,000 ten-character copies and their intake receipts, the test store used 2,445,312
+bytes including the WAL. One intake at either cap ran 26 SQLite statements and returned
+14 result rows to the application. Reopening and starting ran 158 statements and returned
+309 result rows.
+
 A return clears the copies it processes, including messages that no longer qualify. An
 interrupted return or a history gap keeps the remaining copies for recovery. Discord reporting
 the thread deleted, an unbind, or a binding change discards the copies. A mismatched parent,
