@@ -1,6 +1,8 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
+const fs = require('node:fs');
 const test = require('node:test');
 const { recordNativeAcknowledgment } = require('../src/acknowledgment');
 const { HANDOFF_INITIAL_DELAY_MS, HANDOFF_MAX_DELAY_MS } = require('../src/discord/recovery-handoff');
@@ -10,6 +12,7 @@ const { SUCCESSOR } = require('./issue-thread-fixture');
 const { ids, obstruct, options, setup, startGateway, tick } = require('./resend-recovery-fixture');
 
 const WATCH_SETTLE_MS = 50;
+const WATCH_REARM_MS = 1000;
 const MAX_DRAIN_BACKOFF_MS = 60_000;
 const DOUBLING_DELAYS_MS = [1000, 2000, 4000, 8000, 16000, 32000];
 const OTHER_CHANNEL = '3000';
@@ -51,6 +54,45 @@ async function expectFirstResendAt(t, f, delay) {
   await tick(t, HANDOFF_MAX_DELAY_MS);
   assert.deepEqual(ids(f), ['101']);
 }
+
+test('a lost wake while the watch is down is found on reattachment', options, async t => {
+  for (const priorFailure of [false, true]) {
+    await t.test(priorFailure ? 'after a second failure' : 'after the first failure', options, async t => {
+      const { f, approve } = setup(t, { realWatch: true });
+      const watches = [];
+      t.mock.method(fs, 'watch', () => {
+        const watch = new EventEmitter();
+        watch.close = t.mock.fn();
+        watches.push(watch);
+        return watch;
+      });
+      await startGateway(f);
+      await tick(t, WATCH_SETTLE_MS);
+      obstruct(f, '101');
+
+      if (priorFailure) {
+        watches[0].emit('error', new Error('fixture watch failed'));
+        await tick(t, WATCH_REARM_MS);
+        await tick(t, WATCH_SETTLE_MS);
+        assert.equal(watches.length, 2);
+      }
+      const disconnected = watches.at(-1);
+      disconnected.emit('error', new Error('fixture watch failed'));
+      assert.equal(disconnected.close.mock.callCount(), 1);
+      approve('101');
+
+      const watchCount = watches.length;
+      const rearmDelay = priorFailure ? 2 * WATCH_REARM_MS : WATCH_REARM_MS;
+      await tick(t, rearmDelay - 1);
+      assert.equal(watches.length, watchCount);
+      assert.deepEqual(ids(f), []);
+      await tick(t, 1);
+      assert.equal(watches.length, watchCount + 1);
+      await tick(t, WATCH_SETTLE_MS);
+      await expectFirstResendAt(t, f, HANDOFF_INITIAL_DELAY_MS);
+    });
+  }
+});
 
 test('a lost wake waits for all three in-flight acknowledgment requests and then the owner check', options, async t => {
   const { f, approve, notice } = setup(t);

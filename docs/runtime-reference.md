@@ -1271,11 +1271,22 @@ with one of these values:
   (`ACK_WATCH_SETTLE_MS` plus `HANDOFF_INITIAL_DELAY_MS`).
 
   If the watcher is sending acknowledgments, it finishes that pass before reading again.
-  The next read is due after `ACK_WATCH_SETTLE_MS`, followed by the first session check.
-  After a failed watcher pass, a notice waits out the remaining drain backoff
-  (up to 60 seconds, `ACK_DRAIN_MAX_BACKOFF_MS`). A successful read ends that wait and
-  schedules the first session check. A subsequent failure starts another backoff.
-  Those waits can extend past a minute from approval.
+  After a successful pass with more work, the next read is due within `ACK_WATCH_SETTLE_MS`
+  of completion, sooner if a read was already scheduled. An acknowledgment with a pending
+  retry can also trigger a read when its saved `retryAt` comes due.
+
+  A failed receipt read or acknowledgment pass starts drain backoff at one second (`rearmMs`).
+  Consecutive failures double it up to 60 seconds (`ACK_DRAIN_MAX_BACKOFF_MS`). A timer or
+  file notice during that interval waits for the remaining backoff. A successful read finds
+  the approval and schedules the session check. A subsequent failure starts another backoff.
+
+  If the store folder watch reports an error, it closes and file notices can be missed.
+  Reattachment starts after one second (`rearmMs`). The delay doubles on each failure up to
+  60 seconds and resets on a notice from the current watch. Successful attachment schedules
+  a receipt read within `ACK_WATCH_SETTLE_MS`, subject to drain backoff. A failed setup also
+  schedules a receipt read after the current reattachment delay, subject to drain backoff.
+  A read already due sooner can find the approval first. Startup also schedules a receipt read.
+  These waits can extend past a minute from approval.
 
   If the session or transport is unready, the approval stays queued until a later session check
   or ordinary recovery sees a ready route. The check interval doubles up to 60 seconds
