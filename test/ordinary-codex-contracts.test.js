@@ -54,6 +54,7 @@ test('ordinary CommonJS facade exposes emitted code and fails closed when output
   try {
     fs.mkdirSync(path.join(root, 'src'));
     fs.copyFileSync(path.resolve(__dirname, '../src/ordinary-codex.js'), path.join(root, 'src/ordinary-codex.js'));
+    fs.copyFileSync(path.resolve(__dirname, '../src/runtime-build.js'), path.join(root, 'src/runtime-build.js'));
     const result = spawnSync(process.execPath, ['-e', "require('./src/ordinary-codex')"], { cwd: root, encoding: 'utf8' });
     assert.equal(result.status, 1);
     assert.match(result.stderr, /run npm run build before starting/);
