@@ -518,19 +518,21 @@ PID file exists, `stale` means the recorded process is gone, and `unknown` means
 owner identity cannot be verified. A `running` process reports `connection: unverified-live`. It
 does not claim a Discord connection.
 
-If Discord will reconnect after a close while its shard login is pending, login waits for ready
-and startup continues after login returns. After login, a reconnectable close during command
-registration, handoff recovery, thread discovery, intake recovery, or the remaining setup lets
-startup finish while disconnected. The Gateway logs
-`Discord Gateway is up and waiting for the connection to be ready` to stderr. The next ready or
-resume runs the same recovery as it does for an already running Gateway. If ready or resume
-already arrived during startup, recovery begins as startup finishes. Interrupted intake
-resumes from the saved coverage and message rows. Affected bindings show `recovering` until that
-pass confirms their readiness. Without a ready or resume, the process stays up and waits
-indefinitely. It sends no separate Discord message about the connection.
+When a reconnectable close interrupts startup intake, the Gateway finishes starting.
+The reconnect pass resumes from the saved history cursor and message rows.
 
-On startup without a close, a first ready during the final setup runs the usual reconnect
-recovery once the Gateway is marked started.
+| Startup step | What happens if Discord will reconnect |
+| --- | --- |
+| Shard login | The shard's login waits for ready before returning. |
+| Command registration, handoff recovery and thread discovery | Startup continues. A later ready or resume triggers the running Gateway's reconnect recovery. |
+| Intake recovery | An interrupted pass goes on to final setup. If ready or resume already arrived for the current connection, reconnect recovery begins as setup finishes. |
+| Final setup | The Gateway marks itself started and runs the remaining setup without awaiting between steps. A ready or resume that arrives after the Gateway marks itself started uses the running Gateway path. |
+
+Before a disconnected start succeeds, the Gateway checks for bindings still marked `ready`.
+It retries marking them `recovering` once and fails startup if the retry fails.
+If the Gateway finishes while the transport is down, it logs
+`Discord Gateway is up and waiting for the connection to be ready` to stderr.
+It waits for the connection to return without a startup deadline or a separate Discord message.
 
 HTTP writes follow the running Gateway's behavior. A saved reply, acknowledgment reaction, or
 interaction response can be sent while the event connection is down. Failure and uncertain
@@ -539,13 +541,15 @@ the Gateway attempts the initial response within the existing 2.5-second callbac
 and defers dispatch until recovery when necessary. A slash command received while its
 binding is recovering gets a private rejection and creates no queued request.
 
-If Discord reports that it will not reconnect before startup finishes, including during its
-final setup, `run` reports the close code and reason on stderr and exits nonzero.
-For example, code `4014` means disallowed intents. A login error still reports the reason
-returned by login.
+A terminal close reported before startup settles rejects it with the code from the shard event.
+For example, `run` reports `4014: disallowed intents` on stderr and exits nonzero.
+A direct login error still reports the reason returned by login. After startup settles, the
+running Gateway handles both kinds of close as usual.
+
 A call to `start()` while startup is pending joins that attempt. Calling `start()` again on a
-running Gateway after a close logs in again and runs startup recovery, including when its first
-start returned while disconnected. A stopped Gateway object refuses to start again.
+running Gateway after a close logs in again, runs startup recovery and starts an acknowledgment
+watcher, including when its first start returned while disconnected. A stopped Gateway object
+refuses to start again.
 
 `status` prints the current state in full: `config`, `gateway`, `readiness`, `bindings` and
 `held`. Message and receipt history is a window, so the output does not grow with the store.

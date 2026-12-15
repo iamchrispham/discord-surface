@@ -406,14 +406,17 @@ const connectionEvents = {
   resume: gateway => gateway.boundResume()
 };
 
-for (const { during, after } of [
+for (const { during, after, intakeInterrupted = false } of [
   { during: [] },
   { during: ['reconnecting', 'ready'] },
   { during: ['reconnecting', 'resume'] },
+  { during: ['reconnecting', 'ready'], intakeInterrupted: true },
+  { during: ['reconnecting', 'resume'], intakeInterrupted: true },
   { during: ['ready', 'reconnecting'], after: 'resume' },
   { during: ['resume', 'reconnecting'], after: 'ready' }
 ]) {
-  test(`startup notice readiness: ${during.join(', ') || 'no shard events'}${after ? `, then ${after} after start` : ''}`, async t => {
+  const timing = intakeInterrupted ? ' during intake' : '';
+  test(`startup notice readiness: ${during.join(', ') || 'no shard events'}${timing}${after ? `, then ${after} after start` : ''}`, async t => {
     const h = harness(t, {}, ['200']);
     makeNotice(h.state, '200');
     const gateway = h.gateway(h.state, { started: false });
@@ -425,35 +428,48 @@ for (const { during, after } of [
     };
     const secret = path.join(h.dir, 'discord.secret');
     fs.writeFileSync(secret, 'DISCORD_TOKEN=fixture-token\n', { mode: 0o600 });
-    gateway.registerApplicationCommand = async () => {
+    const deliverEvents = async () => {
       for (const event of during) await connectionEvents[event](gateway);
       await wake();
     };
+    gateway.registerApplicationCommand = intakeInterrupted ? async () => {} : deliverEvents;
     const connected = { ready: true, state: 'ready' };
-    let finishRecovery;
-    gateway.recoverTransport = async reason => reason === 'reconnect'
-      ? new Promise(resolve => { finishRecovery = resolve; })
-      : connected;
+    const reconnect = Promise.withResolvers();
+    let reconnectEntered = false;
+    gateway.recoverTransport = async reason => {
+      if (reason === 'reconnect') {
+        reconnectEntered = true;
+        return reconnect.promise;
+      }
+      if (!intakeInterrupted) return connected;
+      await deliverEvents();
+      return { ready: false, state: 'stopped' };
+    };
 
-    await gateway.start(secret);
-    assert.deepEqual(counts(), [0, 0], 'startup must finish before spending a try');
-    assert.equal(gateway.transportReady, during.length === 0);
-    if (after) {
-      await wake();
-      assert.deepEqual(counts(), [0, 0], 'the Gateway is still disconnected');
-      connectionEvents[after](gateway);
+    try {
+      await gateway.start(secret);
+      assert.deepEqual(counts(), [0, 0], 'startup must finish before spending a try');
+      const needsReconnect = Boolean(after) || intakeInterrupted;
+      assert.equal(gateway.transportReady, !needsReconnect);
+      if (after) {
+        await wake();
+        assert.deepEqual(counts(), [0, 0], 'the Gateway is still disconnected');
+        connectionEvents[after](gateway);
+      }
+      if (needsReconnect) {
+        const recovery = gateway.reconnectPromise;
+        await until(() => reconnectEntered, 'reconnect recovery to start');
+        await wake();
+        assert.deepEqual(counts(), [0, 0], 'reconnect recovery must finish before spending a try');
+        reconnect.resolve(connected);
+        await recovery;
+      }
+      t.mock.timers.tick(0);
+      await settleNotices(gateway);
+      assert.deepEqual(counts(), [1, 1], 'the ready Gateway must post exactly one notice without another shard event');
+    } finally {
+      reconnect.resolve(connected);
     }
-    if (during.length) {
-      const recovery = gateway.reconnectPromise;
-      await until(() => finishRecovery, 'reconnect recovery to start');
-      await wake();
-      assert.deepEqual(counts(), [0, 0], 'reconnect recovery must finish before spending a try');
-      finishRecovery(connected);
-      await recovery;
-    }
-    t.mock.timers.tick(0);
-    await settleNotices(gateway);
-    assert.deepEqual(counts(), [1, 1], 'the ready Gateway must post exactly one notice without another shard event');
   });
 }
 
