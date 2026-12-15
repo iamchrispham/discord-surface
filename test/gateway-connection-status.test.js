@@ -45,9 +45,10 @@ function processStart(pid) {
   return execFileSync('/bin/ps', ['-p', String(pid), '-o', 'lstart='], { encoding: 'utf8' }).trim();
 }
 
-async function startFixture(t, bindings) {
-  const { dir, db } = makeStore(bindings);
-  const child = launch(dir, 'run');
+async function startFixture(t, bindings, sharedDb) {
+  const { dir, db } = sharedDb === undefined ? makeStore(bindings)
+    : { dir: fs.mkdtempSync(path.join(os.tmpdir(), 'discord-718-status-')), db: sharedDb };
+  const child = launch(dir, 'run', '--db', db);
   const exited = once(child, 'exit');
   const startsAt = processStart(child.pid);
   let stderr = '';
@@ -99,9 +100,9 @@ async function status(dir, ...flags) {
   return JSON.parse(stdout).gateway;
 }
 
-async function assertStatus(dir, processState, report) {
+async function assertStatus(dir, processState, report, db) {
   for (const flags of [[], ['--all']]) {
-    const gateway = await status(dir, ...flags);
+    const gateway = await status(dir, ...flags, ...(db === undefined ? [] : ['--db', db]));
     assert.equal(gateway.state, processState);
     assert.deepEqual(gateway.lastConnectionReport, report);
     if (processState === 'running') assert.equal(gateway.connection, 'unverified-live');
@@ -129,6 +130,52 @@ test('both status modes show the dropped connection after its first save retry',
   assert.equal(retried.retry, false);
   assert.equal(retried.timer, true);
 });
+
+test('an older retry and hourly refresh preserve another Gateway report', TIME_LIMIT, async t => {
+  const first = await startFixture(t, 0);
+  const second = await startFixture(t, 0, first.db);
+  const at = Date.parse('2026-12-14T20:00:00.000Z');
+  const firstReady = await first.send({ action: 'ready', at });
+  const firstReport = { state: 'connected', since: firstReady.time, stale: false };
+  await assertStatus(first.dir, 'running', firstReport, first.db);
+  await assertStatus(second.dir, 'running', { ...firstReport, stale: true }, first.db);
+
+  const dropped = await first.send({ events: ['shardDisconnect'], savesBlocked: true, at: at + 100 });
+  assert.equal(dropped.retry, true);
+  const secondReady = await second.send({ action: 'ready', at: at + 200 });
+  const secondReport = { state: 'connected', since: secondReady.time, stale: false };
+  const expectedInFirst = { ...secondReport, stale: true };
+  const retried = await first.send({ action: 'advance-retry', ms: 1_000, savesBlocked: false });
+  await assertStatus(second.dir, 'running', secondReport, first.db);
+  await assertStatus(first.dir, 'running', expectedInFirst, first.db);
+  assert.equal(retried.retry, false);
+
+  const refreshed = await first.send({ action: 'advance', hours: 1 });
+  assert.match(reportLines(refreshed).at(-1), /still disconnected for 1h/);
+  await assertStatus(second.dir, 'running', secondReport, first.db);
+  await first.send({ action: 'stop' });
+  await assertStatus(second.dir, 'running', secondReport, first.db);
+});
+
+for (const previous of ['older', 'missing']) {
+  test(`a retry saves when the other Gateway report is ${previous}`, TIME_LIMIT, async t => {
+    const first = await startFixture(t, 0);
+    const second = await startFixture(t, 0, first.db);
+    const at = Date.parse('2026-12-14T20:00:00.000Z');
+    await second.send({ action: 'ready', at });
+    const dropped = await first.send({ events: ['shardDisconnect'], savesBlocked: true, at: at + 100 });
+    assert.equal(dropped.retry, true);
+    if (previous === 'missing') await second.send({ action: 'stop' });
+
+    const retried = await first.send({ action: 'advance-retry', ms: 1_000, savesBlocked: false });
+    assert.equal(retried.retry, false);
+    const firstReport = { state: 'disconnected', since: dropped.time, stale: false };
+    await assertStatus(first.dir, 'running', firstReport, first.db);
+    await assertStatus(second.dir, 'running', { ...firstReport, stale: true }, first.db);
+    await first.send({ action: 'stop' });
+    await assertStatus(first.dir, 'running', undefined, first.db);
+  });
+}
 
 for (const bindings of [0, 1, 3]) {
   test(`24 hours disconnected with ${bindings} bindings`, TIME_LIMIT, async t => {

@@ -7,26 +7,48 @@ function isTimestamp(value) {
   return typeof value === 'string' && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
 }
 
-function saveConnectionReport(report, writer) {
+function writeConnectionReport(db, report, writer) {
   const value = JSON.stringify({ ...report, writer });
-  this.db.prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
+  db.prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
     .run(REPORT_KEY, value);
   return value;
+}
+
+function isSameWriter(left, right) {
+  return left.pid === right.pid && left.startedAt === right.startedAt;
+}
+
+function saveConnectionReport(report, writer, { preserveNewer = false } = {}) {
+  if (!preserveNewer) return writeConnectionReport(this.db, report, writer);
+  return this.transaction(() => {
+    const current = readConnectionReport(this.db);
+    if (current && !isSameWriter(current.writer, writer) && Date.parse(current.since) >= Date.parse(report.since)) {
+      return undefined;
+    }
+    return writeConnectionReport(this.db, report, writer);
+  });
 }
 
 function removeConnectionReport(value) {
   this.db.prepare('DELETE FROM meta WHERE key=? AND value=?').run(REPORT_KEY, value);
 }
 
-function gatewayStatusWithConnectionReport(runtime) {
-  const row = this.db.prepare('SELECT value FROM meta WHERE key=?').get(REPORT_KEY);
-  if (!row) return runtime;
+function readConnectionReport(db) {
+  const row = db.prepare('SELECT value FROM meta WHERE key=?').get(REPORT_KEY);
+  if (!row) return undefined;
   let report;
-  try { report = JSON.parse(row.value); } catch { return runtime; }
+  try { report = JSON.parse(row.value); } catch { return undefined; }
   const { state, since, writer } = report || {};
   if (!Object.values(CONNECTION).includes(state) || !isTimestamp(since) ||
-      !Number.isSafeInteger(writer?.pid) || writer.pid <= 0 || !isTimestamp(writer.startedAt)) return runtime;
-  const stale = runtime.state !== 'running' || runtime.pid !== writer.pid || runtime.startedAt !== writer.startedAt;
+      !Number.isSafeInteger(writer?.pid) || writer.pid <= 0 || !isTimestamp(writer.startedAt)) return undefined;
+  return { state, since, writer };
+}
+
+function gatewayStatusWithConnectionReport(runtime) {
+  const report = readConnectionReport(this.db);
+  if (!report) return runtime;
+  const { state, since, writer } = report;
+  const stale = runtime.state !== 'running' || !isSameWriter(runtime, writer);
   return { ...runtime, lastConnectionReport: { state, since, stale } };
 }
 

@@ -92,8 +92,9 @@ if (process.argv[2] === 'run') {
   }
   require.cache[require.resolve('../../src/discord')].exports.DiscordGateway = SimulatedGateway;
 
-  process.on('message', async ({ action, events = [], hours, ms, savesBlocked }) => {
+  process.on('message', async ({ action, events = [], hours, ms, savesBlocked, at }) => {
     try {
+      if (at !== undefined) wall = at;
       if (savesBlocked !== undefined) refuseReportSave = savesBlocked;
       if (action === 'exit') {
         process.exit(0);
