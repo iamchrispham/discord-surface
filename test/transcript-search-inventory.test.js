@@ -13,6 +13,10 @@ const references = {
   findCodexSessionFile: { 'native-transcript.ts': 1, 'native/observation.ts': 2, 'native.ts': 2 },
   findCodexSessionFileAsync: { 'native-transcript.ts': 1, 'native/transcript-search.ts': 4 },
   readCodexSessionIdentity: { 'native-transcript.ts': 2, 'native.ts': 2 },
+  validateCodexSessionIdentity: {
+    'cli.js': 1, 'cli/native-completion-commands.js': 1, 'cli/ordinary-handoff.js': 1,
+    'native-transcript.ts': 1, 'native.ts': 2, 'ordinary-bind/codex.js': 1
+  },
   readInitialCursor: { 'native/observation.ts': 1, 'native.ts': 1 },
   sessionCandidates: { 'native-transcript.ts': 3 }
 };
