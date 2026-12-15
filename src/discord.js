@@ -62,6 +62,7 @@ const { HANDOFF_NOT_RUN, createRecoveryHandoff } = require('./discord/recovery-h
 const { createDeletedAnswerRetry } = require('./discord/deleted-answer-retry');
 const { RECOVERY_POLICIES } = require('./discord/recovery-policy');
 const { createNotSubmittedFollowUp } = require('./discord/not-submitted-follow-up');
+const { readNoticeHistory } = require('./discord/notice-history');
 const { retryPendingThread } = require('./discord/pending-thread-retry');
 
 const requireInstalled = require;
@@ -290,6 +291,7 @@ class DiscordGateway {
     this.acknowledgments = null;
     this.controllers = new Set();
     this.receiptControllers = new Set();
+    this.noticeHistoryControllers = new Set();
     this.inFlight = new Set();
     this.autoEnrollments = new Map();
     this.autoEnrollmentRetries = new Map();
@@ -453,6 +455,7 @@ class DiscordGateway {
       state,
       recoveryHandoff: this.recoveryHandoff,
       send: (message, notice) => this.sendTransportReceipt(message, notice),
+      readNoticeHistory: (id, detail, content, source) => readNoticeHistory(this, id, detail, content, source, waitForRecoveryOperation),
       deliver: message => this.consumer.processAccepted(message, null, { continueUntilFinal: true, awaitExisting: false, awaitDispatchOutcome: true }),
       stopping: () => this.stopping,
       canSendNotice: () => this.canSendDeliveryNotice(),
@@ -846,6 +849,9 @@ class DiscordGateway {
       this.notSubmittedFollowUp.schedule.arm(Date.now());
       this.reconnectThreadDiscovery.wake();
     } else this.notSubmittedFollowUp.schedule.clear();
+    if (!this.canSendDeliveryNotice()) {
+      for (const controller of this.noticeHistoryControllers) controller.abort();
+    }
   }
 
   onTransportReconnect(reason, newSession = false) {

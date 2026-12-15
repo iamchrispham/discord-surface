@@ -19,7 +19,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { assertNoStoreMaintenance } = require('./state/maintenance-lock');
-const { openStore, refuseNonRegularStoreFiles, storeRecoveryRequired } = require('./state/store-open');
+const { BUSY_TIMEOUT_MS, openStore, refuseNonRegularStoreFiles, storeRecoveryRequired } = require('./state/store-open');
 const { normalizeAttachments } = require('./attachments');
 const { deserializeReplyContext } = require('./reply-context');
 const { ORDINARY_RECEIPT_KINDS } = require('./ordinary/constants');
@@ -568,7 +568,7 @@ class SurfaceState {
       this.db = openStore(dbPath, { readOnly, existingOnly, readDeadline: options.readDeadline });
       // Checked after the open so compaction's open-file scan sees any opener that passed this check.
       assertNoStoreMaintenance(dbPath);
-      this.db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
+      this.db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}; PRAGMA foreign_keys = ON;`);
       if (existed) {
         // A current-schema open writes only its caller's rows beside a live Gateway, so it skips the index check: a rebuild would hold the write lock and a refusal would block the recovery or courier write it exists for.
         if (!readOnly && !requireCurrentSchema) this.migrateSchema();
@@ -1246,6 +1246,12 @@ class SurfaceState {
   pruneExpiredTransportReceiptWaits() { return transportReceiptHandlers.pruneExpiredTransportReceiptWaits.call(this); }
 
   beginNotSubmittedNotice(messageId, detail) { return transportReceiptHandlers.beginNotSubmittedNotice.apply(this, arguments); }
+
+  readFailureNoticeTarget(messageId) { return transportReceiptHandlers.readFailureNoticeTarget.apply(this, arguments); }
+
+  readUnresolvedNotice(messageId, detail) { return transportReceiptHandlers.readUnresolvedNotice.apply(this, arguments); }
+
+  recordRecoveredNotice(messageId, detail, noticeMessageId) { return transportReceiptHandlers.recordRecoveredNotice.apply(this, arguments); }
 
   recordNotSubmittedNoticeOutcome(messageId, outcome, detail = {}) { return transportReceiptHandlers.recordNotSubmittedNoticeOutcome.apply(this, arguments); }
 

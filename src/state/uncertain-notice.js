@@ -13,7 +13,7 @@ function readUncertainNotices(state, { messageState, claimKind, messageId }) {
       COALESCE((SELECT MAX(r.id) FROM receipts r WHERE r.discord_id=m.discord_id AND r.kind=?), 0) AS holdId
     FROM messages m WHERE m.state=? ${messageId === undefined ? '' : 'AND m.discord_id=?'}
   )
-  SELECT h.*, r.kind AS lastKind, json_extract(r.detail, '$.outcome') AS lastOutcome,
+  SELECT h.*, r.kind AS lastKind, r.id AS lastReceiptId, json_extract(r.detail, '$.outcome') AS lastOutcome,
     (SELECT created_at FROM receipts WHERE kind=? AND discord_id=h.messageId ORDER BY id DESC LIMIT 1) AS holdReleasedAt,
     (SELECT COUNT(*) FROM receipts a WHERE a.discord_id=h.messageId AND a.kind=? AND a.id>h.holdId
       AND ${spentNoticeAttemptsSql('?')}) AS noticeAttempts,
