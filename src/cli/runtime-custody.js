@@ -25,17 +25,19 @@ function writePid(pidFile, guildId, stateDir, db, courierRouteId = null) {
   if (typeof courierRouteId === 'string' && courierRouteId.length > 0) {
     capabilities.push(GATEWAY_CAPABILITIES.codexWatcherNoticeIngress);
   }
+  const identity = { pid: process.pid, startedAt: new Date().toISOString() };
   fs.writeFileSync(pidFile, JSON.stringify({
-    pid: process.pid,
+    pid: identity.pid,
     guildId,
     stateDir,
     db,
     command: 'run',
     courierRouteId,
-    startedAt: new Date().toISOString(),
+    startedAt: identity.startedAt,
     capabilities
   }), { mode: 0o600 });
   fs.chmodSync(pidFile, 0o600);
+  return identity;
 }
 
 function acquireHeldLock(lockPath) {

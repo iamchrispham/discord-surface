@@ -257,14 +257,16 @@ const HANDOFF = 'hands stranded work to src/discord/recovery-handoff.js';
 // Each guarded callback, by label, either hands the durable work it can strand to the recovery hand-off or says why it strands none.
 const GUARDED_SITES = {
   'Claude startup recheck': 'only resolves the startup wait, and the start that awaits it reports its own errors',
+  'Discord Gateway disconnected report': 'records observation only and catches its own database write',
+  'Discord Gateway connection report retry': 'retries saving the in-memory observation without changing transport state',
   'Discord fence rate limit abort': 'cancels the owned wait and rejects the command request',
   'Discord fence rate limit wait': 'only resolves the wait for a confirmed Discord refusal',
   'Discord interaction': 'reads no database before its async work, which catches its own errors',
   'Discord message': `${HANDOFF}: the channel is caught up from history`,
   'Discord recovery deadline': 'only the deadline callback can throw, and the reply settle it calls hands off',
-  'Discord resume': 'reads no database before its async recovery, which catches its own errors',
+  'Discord resume': 'the connection report catches its own write and async recovery handles its own errors',
   'Discord shard disconnect': 'the reconnect that follows recovers every binding',
-  'Discord shard ready': 'reads no database before its async recovery, which catches its own errors',
+  'Discord shard ready': 'the connection report catches its own write and async recovery handles its own errors',
   'Discord shard reconnecting': 'the reconnect that follows recovers every binding',
   'Discord thread create': 'an unenrolled thread is enrolled again by its next message, whose live path hands off',
   'Discord thread delete': 'an enrollment left active is retired by the next recovery read or reply lookup that finds the thread gone',
@@ -333,6 +335,9 @@ const HANDS_OFF = 'hands off';
 // around the callback does not see what such a catch swallows, so each one hands the work it ends to the recovery
 // hand-off or says why that work is not stranded.
 const LOGGED_CATCHES = {
+  'src/discord/connection-report.js': {
+    'Discord Gateway connection report write failed': 'failed saves retry the current observation and failed deletes leave a stale report'
+  },
   'src/discord/decision.ts': {
     'Decision click': 'the failed diagnostic write leaves the click on its own retry schedule',
     'Could not clear retired decision answer failures': 'the next recovery retries cleanup and status omits obsolete records'

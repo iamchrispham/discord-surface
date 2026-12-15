@@ -15,7 +15,7 @@ const OWNER_RELATIVE = path.join('src', 'state', 'message-recovery.js');
 
 const FACTORY_NAME = 'createMessageRecoveryHandlers';
 const BINDING_NAME = 'messageRecoveryHandlers';
-const HANDLER_NAMES = ['recoverAfterRestart', 'recoveryCandidates', 'reconcileAcceptedNotExecuted', 'reconcileUncertain'];
+const HANDLER_NAMES = ['recoverAfterRestart', 'recoveryCandidates', 'undispatchedResendApprovals', 'reconcileAcceptedNotExecuted', 'reconcileUncertain'];
 const DEPENDENCIES = [
   'boardRefreshHandlers',
   'topicPublicationHandlers',
@@ -246,7 +246,7 @@ test('message recovery handler ownership', () => {
   assert.deepEqual(returnedHandlers.map(method => method.name.text), HANDLER_NAMES,
     `${FACTORY_NAME} return must list exactly the owned handlers in order`);
   assert.deepEqual(returned.properties.map(property => property.name && property.name.text), HANDLER_NAMES,
-    `${FACTORY_NAME} return object must contain only the three handler properties`);
+    `${FACTORY_NAME} return object must contain only the owned handler properties`);
   for (const handler of returnedHandlers) {
     const nested = handler.body ? methodImplementationsNamed(handler.body, new Set(HANDLER_NAMES)) : [];
     assert.equal(nested.length, 0,
@@ -265,6 +265,7 @@ test('message recovery handler ownership', () => {
     'SurfaceState must contain exactly the owned wrappers in order');
   assertWrapper(wrapperMethod(stateClass, 'recoverAfterRestart'), 'recoverAfterRestart', ['ownerAlive'], stateSource);
   assertWrapper(wrapperMethod(stateClass, 'recoveryCandidates'), 'recoveryCandidates', ['before'], stateSource);
+  assertWrapper(wrapperMethod(stateClass, 'undispatchedResendApprovals'), 'undispatchedResendApprovals', ['messageIds'], stateSource);
   assertWrapper(wrapperMethod(stateClass, 'reconcileUncertain'), 'reconcileUncertain', ['messageId', 'resolution'], stateSource);
 
   // (f) census every git-tracked src .js/.ts file (plus the untracked-in-progress

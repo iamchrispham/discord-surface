@@ -3,6 +3,7 @@ const { guardListener, scheduleMicrotask } = require('../scheduled-callback');
 const { caughtError } = require('./recovery-fetch');
 const { HANDOFF_NOT_RUN } = require('./recovery-handoff');
 const { COURIER_RECEIPT_KINDS } = require('../../dist/state/courier-route/constants');
+const { createResendApprovals } = require('./resend-approvals');
 const { OWNER_BLOCKING_STATES, hasCurrentNativeAcknowledgment: hasCurrentAck, isDiscordId,
   nativeOwnerKey: ownerKeyOf, ownerHoldScope, ownerHoldCovers, unreadyThreadHold } = require('../state/owner-hold');
 
@@ -18,12 +19,13 @@ const ownerReadRetryKey = ownerKey => `owner hold ${ownerKey}`;
 
 // Bounded rechecks require onUnsettledHold. Without it, a failed commit recheck waits for the next commit.
 function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null, cancelUnsettledHold = null,
-  onSettledPredecessor = null, stopping = () => false }) {
+  onSettledPredecessor = null, canRecoverResends = () => false, stopping = () => false }) {
   const nativeWork = new Map();
   const ownerQueues = new Map();
   const queuedNativeWork = new Map();
   const waitingOwners = new Map();
   const ownerRechecks = new Map();
+  const resendApprovals = createResendApprovals(state);
   let unsubscribeCommits;
   let commitRecheckQueued = false;
   let queueSequence = 0;
@@ -181,8 +183,10 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
   }
 
   function pruneOwnerRecheck(ownerKey) {
+    const resends = resendApprovals.current(ownerKey);
     const queue = ownerQueues.get(ownerKey);
     if (!queue) {
+      if (resends.length) return true;
       cancelOwnerRecheck(ownerKey);
       return false;
     }
@@ -206,6 +210,7 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
     if (queue.entries.length || queue.active?.settleFailed) return true;
     if (!queue.active && !queue.blockedMessageId) ownerQueues.delete(ownerKey);
     stopWatchingOwner(ownerKey);
+    if (resends.length) return true;
     cancelOwnerRecheck(ownerKey);
     return false;
   }
@@ -219,6 +224,23 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
 
   function pruneOwnerRechecks() {
     for (const ownerKey of ownerRechecks.keys()) ownerNeedsRecheck(ownerKey);
+  }
+
+  function observeResendApprovals(messageIds) {
+    if (stopping()) return;
+    resendApprovals.observe(messageIds);
+    for (const ownerKey of resendApprovals.keys()) {
+      if (ownerNeedsRecheck(ownerKey)) scheduleOwnerRecheck(ownerKey);
+    }
+  }
+
+  function recheckApprovedResends(ownerKey) {
+    if (!canRecoverResends() || !onSettledPredecessor) return;
+    const ready = resendApprovals.current(ownerKey)
+      .filter(({ message, binding }) => binding.ready && !nativeWork.has(message.id))
+      .map(({ message }) => message)
+      .sort(compareRecoveryCandidates);
+    if (ready.length) return onSettledPredecessor(ready.map(message => message.id), { approvedResendsOnly: true });
   }
 
   function recheckSettledPredecessor(ownerKey, waiting, message) {
@@ -236,7 +258,7 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
     waiting.recovery = true;
     return Promise.resolve().then(() => {
       if (stopping() || waitingOwners.get(ownerKey) !== waiting) return;
-      return onSettledPredecessor(messageId);
+      return onSettledPredecessor([messageId]);
     }).finally(() => { waiting.recovery = false; });
   }
 
@@ -336,7 +358,8 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
       if (waiting && !result && !ownerRechecks.get(ownerKey)?.readFailed) {
         result = recheckEarlierResend(ownerKey);
       }
-      if (waitingOwners.has(ownerKey)) scheduleOwnerRecheck(ownerKey);
+      if (!result || result === HANDOFF_NOT_RUN) result = recheckApprovedResends(ownerKey) ?? result;
+      if (waitingOwners.has(ownerKey) || resendApprovals.has(ownerKey)) scheduleOwnerRecheck(ownerKey);
       return result;
     } catch (cause) {
       if (!ownerNeedsRecheck(ownerKey)) return HANDOFF_NOT_RUN;
@@ -721,6 +744,7 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
   }
 
   function abortNativeWork() {
+    resendApprovals.clear();
     for (const ownerKey of ownerRechecks.keys()) cancelOwnerRecheck(ownerKey);
     ownerRechecks.clear();
     for (const ownerKey of waitingOwners.keys()) stopWatchingOwner(ownerKey);
@@ -764,6 +788,7 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
     existingNativeWork,
     hasCurrentNativeAcknowledgment,
     holdOnReadFailure,
+    observeResendApprovals,
     refreshCourierCustodyBlock,
     refreshNativeWorkChannel,
     recheckOwnerHolds,

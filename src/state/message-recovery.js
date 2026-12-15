@@ -120,6 +120,21 @@ function createMessageRecoveryHandlers({
       : this.db.prepare(`SELECT discord_id FROM messages WHERE state IN (?, ?, ?) ORDER BY created_at, rowid`).all(...states);
     return this.readMessages(rows.map(row => row.discord_id), unreadable);
   },
+  undispatchedResendApprovals(messageIds = null) {
+    if (messageIds?.length === 0) return [];
+    const scope = messageIds === null ? '' : 'AND approval.discord_id IN (SELECT value FROM json_each(?))';
+    // Courier retirement uses the same kind with attempt evidence in the detail.
+    const rows = this.db.prepare(`
+      SELECT DISTINCT approval.discord_id
+      FROM receipts approval JOIN messages message ON message.discord_id=approval.discord_id
+      WHERE approval.kind=? AND approval.detail='{}' AND message.state=? ${scope}
+        AND NOT EXISTS (
+          SELECT 1 FROM receipts claim WHERE claim.discord_id=approval.discord_id AND claim.kind=? AND claim.id>approval.id
+        )
+    `).all(COURIER_RECEIPT_KINDS.RECONCILED_NOT_SUBMITTED, MESSAGE_STATES.ACCEPTED,
+      ...(messageIds === null ? [] : [JSON.stringify(messageIds)]), DISPATCH_CLAIM_RECEIPT);
+    return this.readMessages(rows.map(row => row.discord_id));
+  },
   reconcileAcceptedNotExecuted({ messageId, nativeId, generation, evidenceScope }) {
     if (typeof evidenceScope !== 'string' || !evidenceScope.trim() || evidenceScope.length > 2048 || evidenceScope.includes('\0')) {
       throw new BindingError('not_executed requires a nonempty evidence scope of at most 2048 characters');

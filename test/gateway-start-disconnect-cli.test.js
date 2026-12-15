@@ -37,5 +37,11 @@ test('run reports the startup disconnect once, exits nonzero and releases the bi
   assert.equal(lock.stdout, 'acquired');
   assert.equal(pidPresent, false);
   t.diagnostic(JSON.stringify({ lockReacquired: true }));
-  assert.equal(child.stderr.trim(), 'discord-surface: Discord disconnected during startup intake recovery');
+  assert.deepEqual(child.stderr.trim().split('\n').map(line =>
+    line.replace(/^discord-surface: \d{4}-\S+ /, 'discord-surface: ')), [
+    'discord-surface: Discord Gateway ready',
+    'discord-surface: Discord Gateway disconnected',
+    'discord-surface: Discord Gateway ready',
+    'discord-surface: Discord disconnected during startup intake recovery'
+  ]);
 });
