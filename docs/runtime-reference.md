@@ -195,9 +195,15 @@ A try refused at the thread lookup makes one request. A fresh lock answer ends t
 that lookup, and a live message already known to be in a locked thread starts no request. With
 access to the thread, the Gateway checks the parent, server roles and bot membership before
 reading history. A successful one-page return makes five requests. A longer return can use all
-ten history pages in the usual recovery bound. Delivery after the return uses the permissions
-just checked. If the read cannot establish complete coverage,
-the thread shows a gap and follows the existing gap recovery procedure.
+ten history pages in the usual recovery bound. Before marking the thread ready, a successful
+return refreshes the cached permissions used by live messages. The next qualifying live message
+can be delivered immediately. A Discord permission update or a parent lookup that changes the
+cache during the return takes precedence over the return's reads. If the cache still denies
+access, the Gateway keeps the message for recovery. The first retry is about a minute later.
+Later messages can be delayed while the cache still denies access. A permission update or a
+successful refresh ends that delay.
+If the read cannot establish complete coverage, the thread shows a gap and follows the existing
+gap recovery procedure.
 
 A thread that predates the discovery marker needs a held-message record or an eligible live message
 to enroll. If the Gateway misses the event on a connection that never drops, or the event is
