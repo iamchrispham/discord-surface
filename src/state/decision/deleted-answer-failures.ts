@@ -191,14 +191,11 @@ export function clearSettledUnrecordedAnswerNotice(state: NoticeRetirementStore,
   }
 }
 
-function retireIfBindingChanged(state: DecisionStateStore, key: string, failure: Failure | null,
-  binding: DecisionBinding | null, now: number): { retirement: DeletedAnswerRetirement | null } | null {
-  if (activeBindingMatches(binding, failure?.binding)) return null;
-  const removed = state.db.prepare('DELETE FROM meta WHERE key=? RETURNING 1').all(key).length > 0;
-  if (!removed) return null;
-  const retirement = failure?.binding && validText(failure.binding.guildId)
-    ? endAnswerInTransaction(state, failure.interactionId, failure.threadId, failure.binding, now) : null;
-  return { retirement };
+function clearStaleFailure(state: DecisionStateStore, key: string, failure: Failure | null,
+  binding: DecisionBinding | null): void {
+  if (!activeBindingMatches(binding, failure?.binding)) {
+    state.db.prepare('DELETE FROM meta WHERE key=?').all(key);
+  }
 }
 
 function endAnswerInTransaction(state: DecisionStateStore, interactionId: string, threadId: string,
@@ -319,19 +316,25 @@ export function retireDeletedAnswerFailures(state: NoticeRetirementStore, channe
     const parent = `CASE WHEN json_valid(value) THEN json_extract(value,'$.parentChannelId') END`;
     const channel = channelId === undefined ? '' : `AND ${parent}=?`;
     const now = Date.now();
-    const retired = state.db.prepare(`SELECT key, value, ${parent} AS parent FROM meta WHERE key GLOB ? ${channel}`)
-      .all<{ key: string; value: unknown; parent: unknown }>(PREFIX + '*', ...(channelId === undefined ? [] : [channelId])).flatMap(row => {
-        const binding = typeof row.parent === 'string' ? state.getBinding(row.parent) : null;
-        const retirement = retireIfBindingChanged(state, row.key, failureFrom(row.value), binding, now)?.retirement;
-        return retirement ? [retirement] : [];
-      });
-    if (channelId !== undefined && state.db.prepare('SELECT 1 FROM receipts WHERE kind=? LIMIT 1')
+    const rows = state.db.prepare(`SELECT key, value, ${parent} AS parent FROM meta WHERE key GLOB ? ${channel}`)
+      .all<{ key: string; value: unknown; parent: unknown }>(PREFIX + '*', ...(channelId === undefined ? [] : [channelId]));
+    const retired: DeletedAnswerRetirement[] = [];
+    const failures = new Map(rows.map(row => [row.key, row]));
+    if (state.db.prepare('SELECT 1 FROM receipts WHERE kind=? LIMIT 1')
       .all(DECISION_RECEIPT_KINDS.THREAD_RETIREMENT).length) {
       for (const { click } of state.listDecisionRecoveryClicks().retired) {
-        if (click.binding.channelId !== channelId) continue;
+        const key = PREFIX + click.interactionId;
+        if (channelId === undefined ? !failures.has(key) : click.binding.channelId !== channelId) continue;
         const retirement = endStaleClickInTransaction(state, click, now);
-        if (retirement) retired.push(retirement);
+        if (retirement) {
+          retired.push(retirement);
+          failures.delete(key);
+        }
       }
+    }
+    for (const { key, value, parent } of failures.values()) {
+      const binding = typeof parent === 'string' ? state.getBinding(parent) : null;
+      clearStaleFailure(state, key, failureFrom(value), binding);
     }
     return retired;
   }) : [];
