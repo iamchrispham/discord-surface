@@ -14,10 +14,12 @@ const PLANNER_OWNER = 'src/peer/town-hall-plan.ts';
 const WATCHER_OWNER = 'src/watcher-notice.ts';
 const CHILD_OWNER = 'src/town-hall-child.ts';
 const COURIER_ROUTE_OWNER = 'src/state/courier-route/route.ts';
+const TOWN_HALL_SOURCE_OWNER = 'src/state/town-hall-journal/source-access.ts';
 const SELF_REFUSAL_CONSUMER_INVENTORY = Object.freeze([
   Object.freeze({ file: AGENT_OWNER, functionName: 'validateAgentMessage' }),
   Object.freeze({ file: PLANNER_OWNER, functionName: 'rebuildTownHallPlan' }),
   Object.freeze({ file: COURIER_ROUTE_OWNER, functionName: 'routeInput' }),
+  Object.freeze({ file: TOWN_HALL_SOURCE_OWNER, functionName: 'sameSourceSession' }),
   Object.freeze({ file: CHILD_OWNER, functionName: 'snapshotPacket' })
 ]);
 
@@ -392,10 +394,12 @@ test('self-refusal is delegated to one shared sameAgentSession owner in current 
   const agentSource = sources.find(candidate => candidate.file === AGENT_OWNER).sourceFile;
   const plannerSource = sources.find(candidate => candidate.file === PLANNER_OWNER).sourceFile;
   const childSource = sources.find(candidate => candidate.file === CHILD_OWNER).sourceFile;
+  const townHallSource = sources.find(candidate => candidate.file === TOWN_HALL_SOURCE_OWNER).sourceFile;
 
   // (a) Every current consumer routes its self refusal through the owner.
   assertDelegatedSelfRefusal(agentSource, 'validateAgentMessage');
   assertDelegatedSelfRefusal(childSource, 'snapshotPacket');
+  assertDelegatedSelfRefusal(townHallSource, 'sameSourceSession');
   assertDelegatedSelfRefusal(plannerSource, 'rebuildTownHallPlan',
     { forbiddenIdentifiers: ['sourceIdentity'] });
 

@@ -19,7 +19,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { assertNoStoreMaintenance } = require('./state/maintenance-lock');
-const { openStore, refuseNonRegularStoreFiles } = require('./state/store-open');
+const { openStore, refuseNonRegularStoreFiles, storeRecoveryRequired } = require('./state/store-open');
 const { normalizeAttachments } = require('./attachments');
 const { deserializeReplyContext } = require('./reply-context');
 const { ORDINARY_RECEIPT_KINDS } = require('./ordinary/constants');
@@ -580,6 +580,9 @@ class SurfaceState {
       if (initializeFile) fs.chmodSync(dbPath, 0o600);
     } catch (error) {
       try { this.db?.close(); } catch {}
+      // A read-only open without a deadline makes its first read here, after the maintenance check.
+      const recovery = readOnly && storeRecoveryRequired(error, dbPath);
+      if (recovery) throw recovery;
       throw new StateCorruptError(`state database is not usable: ${error.message}`, { cause: error });
     }
     this.dbPath = dbPath;
@@ -906,8 +909,8 @@ class SurfaceState {
     return townHallJournalHandlers.expireTownHallHolds(this, holds);
   }
 
-  withdrawTownHallBroadcast(source, broadcastId) {
-    return townHallJournalHandlers.withdrawTownHallBroadcast(this, MESSAGE_STATES, source, broadcastId);
+  withdrawTownHallBroadcast(source, broadcastId, parentChannelId) {
+    return townHallJournalHandlers.withdrawTownHallBroadcast(this, MESSAGE_STATES, source, broadcastId, parentChannelId);
   }
 
   reserveTownHallPublication(...args) {

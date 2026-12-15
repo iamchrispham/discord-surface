@@ -5,10 +5,81 @@ const { createHash } = require('node:crypto');
 const { EventEmitter } = require('node:events');
 const { PassThrough } = require('node:stream');
 const test = require('node:test');
+const { KINDS } = require('../src/agent-message');
+const { agentMessagePreview } = require('../src/agent-presentation');
+const { decisionTransportFailure } = require('../src/discord-interaction');
 const { runBoundedSpark } = require('../src/liaison-process');
 const { moduleChangedError, moduleLoadError } = require('../dist/decision-canonical/module-loader');
 const { processFailureReason } = require('../dist/decision-canonical/process');
 const { planTownHallRoomParts } = require('../dist/peer/town-hall-room-parts');
+
+const inlineExamples = [
+  ['\r\n', ' ', ' '],
+  ['\t', ' ', ' '],
+  ['\v\f', ' ', ' '],
+  ['\u0000', '\\u0000', '\\u0000'],
+  ['\u007f', '\\u007f', '\\u007f'],
+  ['\u009b', '\\u009b', '\\u009b'],
+  ['\u200b', '\\u200b', '\\u200b'],
+  ['\u202e', '\\u202e', '\\u202e'],
+  ['\u2028', ' ', '\\u2028'],
+  ['\u2029', ' ', '\\u2029'],
+  ['\u00a0', ' ', '\u00a0'],
+  ['\ufeff', '\\ufeff', '\\ufeff'],
+  ['\u{e0001}', '\\udb40\\udc01', '\\udb40\\udc01'],
+];
+
+const previewPrefix = 'Agent request from codex to claude: ';
+function preview(text) {
+  return agentMessagePreview({ kind: KINDS.REQUEST, source: { provider: 'codex' }, target: { provider: 'claude' }, text });
+}
+
+test('attachment previews escape hidden characters and preserve inline whitespace handling', () => {
+  assert.deepEqual(
+    [...inlineExamples.map(([input]) => preview('a' + input + 'b')), preview('\ufeff\u200b\u202e')],
+    [...inlineExamples.map(([, expected]) => previewPrefix + 'a' + expected + 'b'), previewPrefix + '\\ufeff\\u200b\\u202e'],
+  );
+});
+
+test('decision transport reasons distinguish invisible characters and preserve error classification', () => {
+  const errors = inlineExamples.map(([input]) => new Error('a' + input + 'b'));
+  assert.deepEqual(errors.map(error => decisionTransportFailure(error).reason),
+    inlineExamples.map(([, , expected]) => 'a' + expected + 'b'));
+  assert.equal(decisionTransportFailure({ message: '\ufeff\u2028' }).reason, '\\ufeff\\u2028');
+  assert.equal(decisionTransportFailure({ message: 'ab' }).reason, 'ab');
+  assert.equal(decisionTransportFailure({ message: 'a\u200bb' }).reason, 'a\\u200bb');
+  assert.equal(decisionTransportFailure({ message: ' \t\n ' }).reason, 'Discord request failed without a reason');
+  assert.equal(decisionTransportFailure(new Error()).reason, 'Error');
+  assert.deepEqual(decisionTransportFailure({ status: 403, outcome: 'rejected', message: '\u200b' }),
+    { outcome: 'rejected', reason: 'Discord HTTP 403' });
+  assert.deepEqual(decisionTransportFailure({ code: 429, message: '\u200b' }),
+    { outcome: 'rate_limited', reason: 'Discord rate limited the request' });
+});
+
+test('the preview limit applies after escaping and keeps escape tokens and code points whole', () => {
+  const cases = [
+    [234, '\u200b', '\\u200b'],
+    [233, '\u200bmore', '\\u200b…'],
+    [234, '\u200bmore', '…'],
+    [238, '😀more', '…'],
+    [230, '\u{e0001}more', '…'],
+  ];
+  assert.deepEqual(cases.map(([length, rest]) => preview('a'.repeat(length) + rest)),
+    cases.map(([length, , rest]) => previewPrefix + 'a'.repeat(length) + rest));
+  assert.equal(preview('\u202e'.repeat(100_000)), previewPrefix + '\\u202e'.repeat(39) + '…');
+});
+
+test('the transport reason limit applies after escaping and never splits a code point', () => {
+  const cases = [
+    [194, '\u200bmore', '\\u200b'],
+    [195, '\u200bmore', ''],
+    [199, '😀more', ''],
+    [190, '\u{e0001}more', ''],
+  ];
+  assert.deepEqual(cases.map(([length, rest]) => decisionTransportFailure({ message: 'a'.repeat(length) + rest }).reason),
+    cases.map(([length, , rest]) => 'a'.repeat(length) + rest));
+  assert.equal(decisionTransportFailure({ message: '\u202e'.repeat(100_000) }).reason, '\\u202e'.repeat(33));
+});
 
 const examples = [
   ['JSON control', '\t', '\\t', ''],

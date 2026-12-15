@@ -109,10 +109,17 @@ test('held enrollment threads share a bound across active and failed attempts', 
   });
   f.gateway.boundMessage(messages[0]);
   await settle(f.gateway);
+  const oldestThreadId = messages[0].channelId;
+  const waiting = f.gateway.autoEnrollmentRetries.get(oldestThreadId).waiting;
+  assert.equal(waiting[0].id, messages[0].id);
   for (const message of messages.slice(1)) f.gateway.boundMessage(message);
   assert.equal(f.gateway.autoEnrollments.size + f.gateway.autoEnrollmentRetries.size, 100);
+  assert.deepEqual(waiting.map(item => item.id), [messages[0].id]);
+  assert.equal(f.gateway.autoEnrollmentRetries.has(oldestThreadId), true);
   assert.ok(f.logs.some(line => line.includes(messages.at(-1).id) && line.includes('is not held')));
+  assert.equal(f.logs.filter(line => line.includes(`evicted held thread ${oldestThreadId} `)).length, 1);
   await settle(f.gateway);
+  assert.equal(f.gateway.autoEnrollmentRetries.has(messages.at(-1).channelId), false);
   f.listeners.get('threadDelete')(messages[0].channel);
   f.gateway.boundMessage(messages.at(-1));
   await settle(f.gateway);
@@ -349,7 +356,7 @@ test('a legacy transition without a cutoff drops nothing from discoverable histo
   assertTakenIn(f, [old.id, newer.id], [old.id, newer.id]);
 });
 
-test('replay refuses a route replaced after its enrollment transaction', OPTIONS, async t => {
+test('a post-fence held message reaches a route replaced after its enrollment transaction', OPTIONS, async t => {
   const f = setup(t);
   const held = f.message(31);
   const enroll = f.state.enrollThread.bind(f.state);
@@ -361,8 +368,9 @@ test('replay refuses a route replaced after its enrollment transaction', OPTIONS
   f.gateway.boundMessage(held);
   await settle(f.gateway);
   assert.equal(f.state.getBinding(f.parent.id).nativeId, SUCCESSOR);
-  assert.equal(f.state.getMessage(held.id), null, 'a retired attempt must not submit its held message to the replacement');
-  assert.ok(f.logs.some(line => line.includes(held.id) && line.includes('binding changed')));
+  assert.equal(f.state.getMessage(held.id)?.nativeId, SUCCESSOR);
+  assert.equal(f.state.getMessage(held.id)?.generation, 2);
+  assert.ok(f.logs.every(line => !line.includes(`discarded message ${held.id}`)));
 });
 
 test('an in-flight thread event without a parent is recovered from qualified history', OPTIONS, async t => {

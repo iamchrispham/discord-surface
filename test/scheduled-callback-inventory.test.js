@@ -144,7 +144,7 @@ const UNGUARDED_LISTENERS = {
   'src/discord/refused-thread-recovery.js': [['abort:stop'], 'only aborts the scoped history request'],
   'src/discord/reply-context-fetch.js': [['abort:inline', 'abort:relayAbort'], 'only abort or resolve degraded'],
   'src/liaison-process.js': [['abort:abortHandler', 'data:onOutput', 'error:inline', 'exit:inline'], 'child process plumbing only settles or copies a bounded stdout prefix'],
-  'src/native-transcript.ts': [['abort:onAbort', 'abort:relayAbort'], 'close the file handle and reject, or abort the scan'],
+  'src/native-transcript.ts': [['abort:abort', 'abort:onAbort', 'abort:relayAbort'], 'close the file handle and reject, or abort the scan'],
   'src/native/claude-identity.ts': [['abort:onAbort', 'close:onRequestClose', 'connect:onConnect', 'data:inline', 'end:inline', 'error:inline', 'error:inline',
     'error:onError'], 'identity probe only settles'],
   'src/native/claude-provider.ts': [['data:inline', 'end:inline', 'error:onError', 'error:onError', 'timeout:inline'], 'HTTP request and response callbacks only settle'],
@@ -280,6 +280,14 @@ const GUARDED_SITES = {
   'live attachment gap recovery': `${HANDOFF}: the gap recovery runs again`,
   'live checkpoint retry': 'its catch schedules the retry again',
   'monitor dedupe cleanup': 'prunes an in-memory map, and the next interval retries',
+  'missing transcript cleanup': 'retries only advisory deletes and leaves submitted messages in custody',
+  'missing transcript report': 'writes an advisory note independently of filesystem progress and leaves message custody with the observer',
+  'missing transcript status': 'reports an advisory record and leaves message custody with the observer',
+  'pending transcript report': 'refreshes an advisory note during a pending search without changing message custody',
+  'dispatch transcript deadline': 'ends cursor capture before native delivery can start',
+  'transcript probe abort': 'settles the cursor read and leaves any other observers attached',
+  'transcript search': 'checks for a transcript without changing message custody',
+  'transcript search abort': 'settles the retired search without publishing a result',
   'owner predecessor commit': `${HANDOFF}: the scheduled recheck still owns every waiting queue`,
   'owner predecessor recheck': `${HANDOFF}: a failed read keeps the predecessor and its waiting entries intact`,
   'pending handoff recovery poll': 'schedules the next poll before it reads',
@@ -343,13 +351,13 @@ const LOGGED_CATCHES = {
     'Could not read pending decision notices for deleted thread': 'the deletion is recorded and the notice scheduler retries the read',
     'Deferred ordinary handoff recovery failed': 'the pending handoff poll requeues its channels from the database',
     'Claude endpoint recovery failed': HANDS_OFF,
-    'thread enrollment for': 'no enrollment was written, and a later attempt can recover from the durable record or the in-memory hold'
+    'thread enrollment for': 'a later attempt can recover from the saved hold or eligible Discord history',
+    'thread enrollment for #2': 'a failed stop-time rejection leaves the saved hold for startup to decide again'
   },
   'src/discord/held-thread-enrollment.js': {
     'thread enrollment for': 'a failed discard leaves the record for a subsequent scan or live event to revalidate',
     'held thread cleanup for': 'a failed cleanup leaves that record for the next scan and continues checking the other threads',
-    'thread enrollment for #2': 'the read falls back to the live candidate or waiting list, and a subsequent scan can read the record again',
-    'thread enrollment for #3': 'the current attempt can keep the live message in memory and recover from Discord history'
+    'thread enrollment for #2': 'a failed save leaves the message for eligible Discord history'
   },
   'src/discord/lifecycle.js': {
     'Discord application command registration failed': 'registers the slash command and holds no custody'

@@ -1,10 +1,10 @@
 import { validAddress } from '../../agent-message';
-import { PEER_DESTINATION_STATES, peerDestinationState } from '../../peer/resolution';
 import type { TownHallAddress } from '../../peer/town-hall-plan';
 import { hasTownHallWithdrawal, townHallDeliveryRefusal } from './delivery-policy';
 import { endTownHallHold, listTownHallHolds, TOWN_HALL_HOLD_END, TOWN_HALL_HOLD_RECEIPT } from './held-children';
-import { deriveTownHallJournalKey } from './key';
 import { readTownHallBroadcastInTransaction } from './repository';
+import { readTownHallSourceInTransaction, TOWN_HALL_SOURCE_ACTION, TOWN_HALL_WITHDRAW_SOURCE_REQUIRED,
+  type TownHallSourceStore } from './source-access';
 import {
   TOWN_HALL_CHILD_REFUSALS, TOWN_HALL_JOURNAL_RECEIPTS,
   type TownHallDeliveryEnd, type TownHallJournalDependencies, type TownHallJournalStateStore
@@ -118,17 +118,16 @@ function withdrawalEndings(state: DeliveryStore, packetIds: string[]) {
 }
 
 export function withdrawTownHallBroadcast(
-  deps: TownHallJournalDependencies, state: DeliveryStore, states: MessageStates, source: TownHallAddress, id: string
+  deps: TownHallJournalDependencies, state: DeliveryStore & TownHallSourceStore, states: MessageStates, source: TownHallAddress,
+  id: string, parentChannelId?: string
 ) {
   if (!validAddress(source) || typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(id)) {
     throw new deps.BindingError('invalid town-hall withdrawal identity');
   }
-  const key = deriveTownHallJournalKey(source, id);
   return state.transaction(() => {
-    const broadcast = readTownHallBroadcastInTransaction(deps, state, key);
-    if (!broadcast || peerDestinationState(state, broadcast.plan.source, null, null, true) === PEER_DESTINATION_STATES.UNBOUND) {
-      throw new deps.BindingError('town-hall withdrawal requires the current broadcast source');
-    }
+    const broadcast = readTownHallSourceInTransaction(deps, state, source, id, TOWN_HALL_SOURCE_ACTION.WITHDRAW, parentChannelId);
+    if (!broadcast) throw new deps.BindingError(TOWN_HALL_WITHDRAW_SOURCE_REQUIRED);
+    const key = broadcast.journalKey;
     const recorded = !hasTownHallWithdrawal(state, key);
     const now = Date.now();
     if (recorded) state.receipt(null, TOWN_HALL_JOURNAL_RECEIPTS.WITHDRAWAL_PREFIX + key,
