@@ -1454,9 +1454,10 @@ when the history check saves a receipt. Any later due retry with an unresolved a
 checks history again. A stop or disconnect during the check cancels it and leaves the attempt as
 it was before the retry came due.
 
-The initial notice lookup waits on a busy SQLite store at most once, up to `BUSY_TIMEOUT_MS`
-(5,000 ms). If the store is still locked, the existing notice retry path waits for another chance
-to read it. The history check's later store read and save use a zero busy timeout.
+On a busy SQLite store, the initial notice lookup waits as it does on main, up to the store's
+timeout for each statement, and the history read adds no busy wait. If the store is still locked,
+the existing notice retry path waits for another chance to read it. The history check's later
+store read and save use a zero busy timeout.
 
 Notices wait behind earlier work queued for the same destination. Each earlier unresolved notice
 can add up to one history check's time limit to that wait. A notice with an unresolved attempt can
