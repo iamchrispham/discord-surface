@@ -518,15 +518,25 @@ PID file exists, `stale` means the recorded process is gone, and `unknown` means
 owner identity cannot be verified. A `running` process reports `connection: unverified-live`. It
 does not claim a Discord connection.
 
-If a Discord disconnect interrupts startup intake recovery and causes it to fail, `run` prints
-`Discord disconnected during startup intake recovery` on stderr and exits with a nonzero code.
-A supervisor configured to restart on failure starts it again. Without one, start the Gateway
-again manually. The failed recovery sends no owed notices, replies, or reactions. A later start
-resumes that work from the same store and sends each owed item once. A start can return while
-Discord is still disconnected. A saved reply and an acknowledgment reaction can be sent before
-the connection is ready. A failure notice is sent once the connection is ready.
-When Discord closes the connection during login with a specific reason such as
-`Used disallowed intents`, startup reports that reason so you know what to fix.
+If Discord will reconnect after a close during login, command registration, handoff recovery,
+thread discovery, intake recovery, or the remaining startup setup, the Gateway finishes starting.
+It logs `Discord Gateway is up and waiting for the connection to be ready` to stderr. The next
+ready or resume runs the same recovery as it does for an already running Gateway. If ready or
+resume already arrived during startup, recovery begins as startup finishes. Interrupted intake
+resumes from the saved coverage and message rows. Affected bindings show `recovering` until that
+pass confirms their readiness. Without a ready or resume, the process stays up and waits
+indefinitely. It sends no separate Discord message about the connection.
+
+HTTP writes follow the running Gateway's behavior. A saved reply, acknowledgment reaction, or
+interaction response can be sent while the event connection is down. Failure and uncertain
+delivery notices wait for transport readiness. For a slash command admitted before the close,
+the Gateway attempts the initial response within the existing 2.5-second callback budget
+and defers dispatch until recovery when necessary. A slash command received while its
+binding is recovering gets a private rejection and creates no queued request.
+
+If Discord reports that it will not reconnect during any startup step, `run` reports the
+close code and reason on stderr and exits nonzero. For example, code `4014` means disallowed
+intents. A login error still reports the reason returned by login.
 A stopped Gateway object refuses a second call to `start()`. Create a fresh object to start again.
 
 `status` prints the current state in full: `config`, `gateway`, `readiness`, `bindings` and

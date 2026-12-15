@@ -23,14 +23,75 @@ function createGatewayLifecycleHandlers({
   LIVE_CHECKPOINT_RETRY_INITIAL_DELAY_MS
 }) {
   const stoppedGateways = new WeakSet();
+  const startingGateways = new WeakMap();
+
+  function validateStartupRecovery(recovery) {
+    const unresolvedBindings = this.state.listBindings().filter(binding => binding.active && binding.readiness !== READINESS.READY);
+    const unresolvedThreadEnrollments = this.state.listThreadEnrollments().filter(enrollment =>
+      enrollment.active && enrollment.state !== THREAD_STATES.READY
+    );
+    const aggregateRecoveryReady = recovery.ready && unresolvedThreadEnrollments.length === 0;
+    const aggregateRecoveryState = aggregateRecoveryReady
+      ? recovery.state
+      : unresolvedThreadEnrollments[0]?.state || recovery.state;
+    const hasEndpointUnavailableBinding = !aggregateRecoveryReady && ['gap', 'unavailable'].includes(recovery.state) &&
+      unresolvedBindings.length > 0 && unresolvedBindings.every(binding => {
+        const watermark = this.state.getIntakeWatermark(binding.channelId);
+        return watermark?.state === READINESS.UNAVAILABLE &&
+          typeof watermark.detail === 'string' && (
+            isNativeProofRetryBoundary(watermark.state, watermark.detail) ||
+            watermark.detail.startsWith(CLAUDE_ENDPOINT_UNAVAILABLE_PREFIX) ||
+            watermark.detail.startsWith('Codex transcript proof unavailable before event write:')
+          );
+      }) && unresolvedThreadEnrollments.every(enrollment => this.isPreAdoptionRetryableThread(enrollment.threadId));
+    const hasPersistedRecoveryHolds = !aggregateRecoveryReady && recovery.state !== 'stopped' &&
+      (unresolvedBindings.length > 0 || unresolvedThreadEnrollments.length > 0) &&
+      unresolvedBindings.every(binding => {
+        const watermark = this.state.getIntakeWatermark(binding.channelId);
+        return watermark && [READINESS.PENDING, READINESS.GAP, READINESS.UNAVAILABLE].includes(watermark.state) &&
+          binding.readiness === watermark.state;
+      }) &&
+      unresolvedThreadEnrollments.every(enrollment =>
+        [THREAD_STATES.PENDING, THREAD_STATES.GAP, THREAD_STATES.UNAVAILABLE].includes(enrollment.state));
+    if (!aggregateRecoveryReady && !hasEndpointUnavailableBinding && !hasPersistedRecoveryHolds) {
+      throw new Error(`Discord intake recovery is ${aggregateRecoveryState}`);
+    }
+    if (hasEndpointUnavailableBinding) this.ready = true;
+  }
+
   return {
+    noteStartupDisconnect(gateway, detail, terminalClose) {
+      const startup = startingGateways.get(gateway);
+      if (!startup || startup.error) return;
+      startup.disconnectDetail = detail;
+      if (!terminalClose) return;
+      const { GatewayCloseCodes } = require('discord.js');
+      const closeCode = terminalClose.code;
+      const name = typeof closeCode === 'number' ? GatewayCloseCodes[closeCode] : undefined;
+      const reason = name?.replace(/([A-Z])([A-Z][a-z])/g, '$1 $2').replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase() ||
+        'unrecoverable Gateway close';
+      const code = closeCode === undefined ? '' : `${closeCode}: `;
+      startup.error = recoveryError(STARTUP_DISCONNECT, `Discord refused Gateway startup (${code}${reason})`);
+      startup.error.closeCode = closeCode;
+      startup.reject(startup.error);
+    },
     async start(secretFile) {
     if (this.stopping) throw new Error('Discord gateway is stopping');
     if (stoppedGateways.has(this)) {
       throw new Error('A stopped Discord Gateway cannot be started again. Create a new Gateway.');
     }
     if (this.startPromise) return this.startPromise;
+    if (this.started && !this.transportReady) return;
     const epoch = ++this.lifecycleEpoch;
+    const close = Promise.withResolvers();
+    const startup = { disconnectDetail: null, error: null, reject: close.reject };
+    startingGateways.set(this, startup);
+    const ensureStarting = step => {
+      if (startup.error) throw startup.error;
+      if (!this.isCurrentLifecycle(epoch)) {
+        throw recoveryError(CODEX_VALIDATION_KINDS.STOPPED, `Discord startup was stopped during ${step}`);
+      }
+    };
     this.ready = false;
     this.starting = true;
     this.started = false;
@@ -39,70 +100,45 @@ function createGatewayLifecycleHandlers({
     this.notSubmittedFollowUp.resetUnreadableNoticeLog();
     const loginConnection = this.connectionEpoch;
     this.createInteractionRecoveryBarrier();
-    const startPromise = (async () => {
+    const work = Promise.resolve().then(async () => {
+      ensureStarting('login');
       this.consumer.clearMissingTranscripts();
       this.state.pruneExpiredTransportReceiptWaits();
       const token = readSecret(secretFile);
       this.discordToken = token;
       await this.client.login(token);
-      if (!this.isCurrentLifecycle(epoch)) throw recoveryError(CODEX_VALIDATION_KINDS.STOPPED, 'Discord startup was stopped during login');
+      ensureStarting('login');
       if (loginConnection === this.connectionEpoch) this.readyConnection = loginConnection;
       try {
         await this.registerApplicationCommand();
       } catch (error) {
+        ensureStarting('application command registration');
         this.logger(`Discord application command registration failed: ${caughtError(error).message}`);
       }
+      ensureStarting('application command registration');
       this.autoEnrollmentSince = discordIdAt(Date.now());
       const boundParents = [];
       for (const binding of this.state.listBindings().filter(binding => binding.active)) {
         const handoff = this.state.recoverInterruptedOrdinaryHandoffIntake?.(binding.channelId, binding);
+        ensureStarting('handoff recovery');
         const marker = this.state.ensureAutoEnrollmentMarker(binding.channelId, this.autoEnrollmentSince);
         if (marker && !handoff?.deferred) boundParents.push({ binding, marker });
       }
       await scanStartupThreads(this, boundParents, epoch, waitForRecoveryOperation);
-      const recoveryConnection = this.connectionEpoch;
-      const recovery = await this.recoverTransport('startup', epoch);
-      if (!this.isCurrentLifecycle(epoch)) throw recoveryError(CODEX_VALIDATION_KINDS.STOPPED, 'Discord startup was stopped during recovery');
-      const unresolvedBindings = this.state.listBindings().filter(binding => binding.active && binding.readiness !== READINESS.READY);
-      const unresolvedThreadEnrollments = this.state.listThreadEnrollments().filter(enrollment =>
-        enrollment.active && enrollment.state !== THREAD_STATES.READY
-      );
-      const aggregateRecoveryReady = recovery.ready && unresolvedThreadEnrollments.length === 0;
-      const aggregateRecoveryState = aggregateRecoveryReady
-        ? recovery.state
-        : unresolvedThreadEnrollments[0]?.state || recovery.state;
-      const hasEndpointUnavailableBinding = !aggregateRecoveryReady && ['gap', 'unavailable'].includes(recovery.state) &&
-        unresolvedBindings.length > 0 && unresolvedBindings.every(binding => {
-          const watermark = this.state.getIntakeWatermark(binding.channelId);
-          return watermark?.state === READINESS.UNAVAILABLE &&
-            typeof watermark.detail === 'string' && (
-              isNativeProofRetryBoundary(watermark.state, watermark.detail) ||
-              watermark.detail.startsWith(CLAUDE_ENDPOINT_UNAVAILABLE_PREFIX) ||
-              watermark.detail.startsWith('Codex transcript proof unavailable before event write:')
-            );
-        }) && unresolvedThreadEnrollments.every(enrollment => this.isPreAdoptionRetryableThread(enrollment.threadId));
-      const hasPersistedRecoveryHolds = !aggregateRecoveryReady && recovery.state !== 'stopped' &&
-        (unresolvedBindings.length > 0 || unresolvedThreadEnrollments.length > 0) &&
-        unresolvedBindings.every(binding => {
-          const watermark = this.state.getIntakeWatermark(binding.channelId);
-          return watermark && [READINESS.PENDING, READINESS.GAP, READINESS.UNAVAILABLE].includes(watermark.state) &&
-            binding.readiness === watermark.state;
-        }) &&
-        unresolvedThreadEnrollments.every(enrollment =>
-          [THREAD_STATES.PENDING, THREAD_STATES.GAP, THREAD_STATES.UNAVAILABLE].includes(enrollment.state));
-      if (!aggregateRecoveryReady && !hasEndpointUnavailableBinding && !hasPersistedRecoveryHolds) {
-        if (recovery.state === 'stopped' && recoveryConnection !== this.connectionEpoch) {
-          throw recoveryError(STARTUP_DISCONNECT, 'Discord disconnected during startup intake recovery');
-        }
-        throw new Error(`Discord intake recovery is ${aggregateRecoveryState}`);
+      ensureStarting('thread scan');
+      let recovery = null;
+      if (startup.disconnectDetail === null) {
+        recovery = await this.recoverTransport('startup', epoch);
       }
-      if (hasEndpointUnavailableBinding) this.ready = true;
+      ensureStarting('recovery');
+      if (startup.disconnectDetail === null) validateStartupRecovery.call(this, recovery);
       this.started = true;
-      this.setTransportReady(this.readyConnection === this.connectionEpoch);
-      if (recovery.error) this.handOffFailedRecovery('startup', epoch);
+      this.setTransportReady(startup.disconnectDetail === null && this.readyConnection === this.connectionEpoch);
+      if (startup.disconnectDetail === null && recovery?.error) this.handOffFailedRecovery('startup', epoch);
       this.flushLegacyParentReconciliation();
       this.resolveInteractionRecovery(this.transportReady);
       this.schedulePendingHandoffRecoveryPoll();
+      ensureStarting('setup');
       this.acknowledgments = watchAcknowledgments({
         state: this.state,
         send: (message, reaction) => this.sendAcknowledgment(message, reaction),
@@ -121,7 +157,23 @@ function createGatewayLifecycleHandlers({
         },
         logger: this.logger
       });
-    })();
+    });
+    const startPromise = Promise.race([work, close.promise]).then(() => {
+      ensureStarting('setup');
+      const disconnected = startup.disconnectDetail !== null;
+      if (disconnected) {
+        // A failed disconnect mark or a later startup write can leave a binding ready on the retired connection.
+        for (const binding of this.state.listBindings()) {
+          if (!binding.active || binding.readiness !== READINESS.READY) continue;
+          this.state.setBindingReadiness(binding.channelId, READINESS.RECOVERING, startup.disconnectDetail, binding);
+        }
+        this.logger('Discord Gateway is up and waiting for the connection to be ready');
+      }
+      ensureStarting('setup');
+      startingGateways.delete(this);
+      this.starting = false;
+      if (disconnected && this.readyConnection === this.connectionEpoch) this.beginReconnectRecovery('startup reconnect');
+    });
     this.startPromise = startPromise;
     try { return await startPromise; }
     catch (error) {
@@ -129,6 +181,7 @@ function createGatewayLifecycleHandlers({
       throw error;
     }
     finally {
+      startingGateways.delete(this);
       if (this.startPromise === startPromise) this.startPromise = null;
       this.starting = false;
       if (!this.started) this.readyConnection = null;

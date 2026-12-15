@@ -240,7 +240,7 @@ for (const phase of ['running', 'starting', 'stopping']) {
 
     if (phase === 'starting') {
       gateway.registerApplicationCommand = async () => {
-        gateway.boundDisconnect({}, 1006);
+        gateway.boundReconnecting(0);
         await restoreRoutes();
         state.acceptDiscordMessage({ id: source.id, channelId: source.channelId, guildId: source.guildId,
           authorId: source.author.id, isBot: false, content: source.content }, { ready: true });
@@ -264,6 +264,7 @@ for (const phase of ['running', 'starting', 'stopping']) {
     }
     await start;
     await stop;
+    if (phase === 'starting') assert.equal(state.getBinding(source.channelId).readiness, READINESS.RECOVERING);
     await gateway.consumer.waitForNativeWork();
     await Promise.all([...gateway.inFlight]);
     const attempts = () => h.noticeRows(state, NOT_SUBMITTED_NOTICE_RECEIPTS.ATTEMPT).length;

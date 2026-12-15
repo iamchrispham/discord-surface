@@ -8,7 +8,7 @@ const test = require('node:test');
 const { CLI_PATH, CODEX_ID, fixture, lockfRun } = require('./surface-fixtures');
 const { READINESS } = require('../src/state');
 
-test('run reports the startup disconnect once, exits nonzero and releases the bind lock', { timeout: 25_000 }, t => {
+function run(t, mode) {
   const { dir, state } = fixture();
   const { secretFile } = state.requireConfig();
   fs.writeFileSync(secretFile, 'DISCORD_TOKEN=fixture-token\n', { mode: 0o600 });
@@ -21,7 +21,7 @@ test('run reports the startup disconnect once, exits nonzero and releases the bi
 
   const preloader = path.join(__dirname, 'helpers', 'start-disconnect-cli.cjs');
   const child = spawnSync(process.execPath, ['--require', preloader, CLI_PATH, 'run', '--state-dir', dir], {
-    encoding: 'utf8', env: { ...process.env, DISCORD_SURFACE_LOCK_HELD: '1' }
+    encoding: 'utf8', env: { ...process.env, DISCORD_SURFACE_LOCK_HELD: '1', GATEWAY_START_CLOSE_FIXTURE: mode }
   });
   const bindLock = path.join(dir, 'runtime-bind.lock');
   const pidPresent = fs.existsSync(path.join(dir, 'runtime.pid'));
@@ -29,13 +29,25 @@ test('run reports the startup disconnect once, exits nonzero and releases the bi
     pidFile: pidPresent, bindLockFile: fs.existsSync(bindLock) }));
   assert.ifError(child.error);
   assert.equal(child.signal, null);
-  assert.equal(child.status, 1);
-  assert.equal(child.stdout, '');
   assert.ok(fs.existsSync(bindLock));
   const lock = lockfRun(bindLock, 'process.stdout.write("acquired")');
   assert.equal(lock.status, 0, lock.stderr);
   assert.equal(lock.stdout, 'acquired');
   assert.equal(pidPresent, false);
   t.diagnostic(JSON.stringify({ lockReacquired: true }));
-  assert.equal(child.stderr.trim(), 'discord-surface: Discord disconnected during startup intake recovery');
+  return child;
+}
+
+test('run reports the terminal startup close and exits nonzero', { timeout: 25_000 }, t => {
+  const child = run(t, 'terminal');
+  assert.equal(child.status, 1);
+  assert.equal(child.stdout, '');
+  assert.equal(child.stderr.trim(), 'discord-surface: Discord refused Gateway startup (4014: disallowed intents)');
+});
+
+test('run stays up through a reconnectable startup close and recovers on ready', { timeout: 25_000 }, t => {
+  const child = run(t, 'reconnectable');
+  assert.equal(child.status, 0);
+  assert.equal(child.stdout.trim(), 'recovered after disconnected startup');
+  assert.equal(child.stderr.trim(), 'discord-surface: Discord Gateway is up and waiting for the connection to be ready');
 });

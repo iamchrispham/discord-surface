@@ -401,7 +401,6 @@ test('stop cancels a due notice and does not spend another try', async t => {
 });
 
 const connectionEvents = {
-  disconnect: gateway => gateway.boundDisconnect({}, 1006),
   reconnecting: gateway => gateway.boundReconnecting(0),
   ready: gateway => gateway.boundShardReady(0),
   resume: gateway => gateway.boundResume()
@@ -409,9 +408,9 @@ const connectionEvents = {
 
 for (const { during, after } of [
   { during: [] },
-  { during: ['disconnect', 'ready'] },
+  { during: ['reconnecting', 'ready'] },
   { during: ['reconnecting', 'resume'] },
-  { during: ['ready', 'disconnect'], after: 'resume' },
+  { during: ['ready', 'reconnecting'], after: 'resume' },
   { during: ['resume', 'reconnecting'], after: 'ready' }
 ]) {
   test(`startup notice readiness: ${during.join(', ') || 'no shard events'}${after ? `, then ${after} after start` : ''}`, async t => {
@@ -430,21 +429,26 @@ for (const { during, after } of [
       for (const event of during) await connectionEvents[event](gateway);
       await wake();
     };
-    gateway.recoverTransport = async () => ({ ready: true, state: 'ready' });
+    const connected = { ready: true, state: 'ready' };
+    let finishRecovery;
+    gateway.recoverTransport = async reason => reason === 'reconnect'
+      ? new Promise(resolve => { finishRecovery = resolve; })
+      : connected;
 
     await gateway.start(secret);
     assert.deepEqual(counts(), [0, 0], 'startup must finish before spending a try');
-    assert.equal(gateway.transportReady, !after);
+    assert.equal(gateway.transportReady, during.length === 0);
     if (after) {
       await wake();
       assert.deepEqual(counts(), [0, 0], 'the Gateway is still disconnected');
-      let finishRecovery;
-      gateway.recoverTransport = () => new Promise(resolve => { finishRecovery = resolve; });
-      const recovery = connectionEvents[after](gateway);
+      connectionEvents[after](gateway);
+    }
+    if (during.length) {
+      const recovery = gateway.reconnectPromise;
       await until(() => finishRecovery, 'reconnect recovery to start');
       await wake();
       assert.deepEqual(counts(), [0, 0], 'reconnect recovery must finish before spending a try');
-      finishRecovery({ ready: true, state: 'ready' });
+      finishRecovery(connected);
       await recovery;
     }
     t.mock.timers.tick(0);

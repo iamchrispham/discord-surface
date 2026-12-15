@@ -567,7 +567,8 @@ class DiscordGateway {
       return this.onTransportReconnect('resume');
     }, log);
     this.boundDisconnect = guardListener('Discord shard disconnect',
-      (_error, code) => this.pauseConnection(`Discord shard disconnected${code === undefined ? '' : ` (${code})`}`), log);
+      (event, shardId) => this.pauseConnection(
+        `Discord shard disconnected${shardId === undefined ? '' : ` (${shardId})`}`, event ?? {}), log);
     this.boundReconnecting = guardListener('Discord shard reconnecting',
       shardId => this.pauseConnection(`Discord shard reconnecting${shardId === undefined ? '' : ` (${shardId})`}`), log);
     this.boundShardReady = guardListener('Discord shard ready', shardId => {
@@ -858,12 +859,13 @@ class DiscordGateway {
       }
       this.readyConnection = this.connectionEpoch;
     }
-    if (this.started) return this.beginReconnectRecovery(reason);
+    if (this.started && !this.starting) return this.beginReconnectRecovery(reason);
     return Promise.resolve({ ready: false, state: this.starting ? 'starting' : 'stopped' });
   }
 
-  pauseConnection(detail) {
+  pauseConnection(detail, terminalClose = null) {
     if (this.stopping) return;
+    gatewayLifecycleHandlers.noteStartupDisconnect(this, detail, terminalClose);
     this.ready = false;
     this.setTransportReady(false);
     const retiredConnection = { gateway: this, epoch: this.connectionEpoch };
