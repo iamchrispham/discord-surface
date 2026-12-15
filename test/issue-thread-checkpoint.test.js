@@ -11,6 +11,7 @@ const { enrollPublicThread, recoverThread, AdoptionRefusalError, ADOPTION_REFUSA
 const { GATEWAY_CAPABILITIES, gatewayProcessStatus, main, pathsFor, threadEnroll } = require('../src/cli');
 const { recordNativeAcknowledgment } = require('../src/acknowledgment');
 const { startReconciliationLookup } = require('../dist/discord/reconciliation-lookups');
+const { HANDOFF_INITIAL_DELAY_MS } = require('../src/discord/recovery-handoff');
 const { fixture, NATIVE, SUCCESSOR } = require('./issue-thread-fixture');
 test('old enrolled receipt cannot finish under a new direct binding', { timeout: 5000 }, async t => {
   const f = fixture(t); f.ready('100');
@@ -71,6 +72,7 @@ test('checkpoint deadline before recursive fetch retains a bounded recovery wake
 
 test('bounded child checkpoint retains a retry for an unseen tail', { timeout: 5000 }, async t => {
   const f = fixture(t); f.ready('100');
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
   f.gateway.historyPageLimit = 2;
   f.gateway.historyMaxMessages = 1;
   f.gateway.liveCheckpointThreshold = 1;
@@ -94,10 +96,8 @@ test('bounded child checkpoint retains a retry for an unseen tail', { timeout: 5
   assert.equal(f.state.getThreadEnrollment(f.child.id).recoveredThroughId, '101');
   assert.ok(f.gateway.liveCheckpointRetryTimer);
 
-  for (let attempt = 0; attempt < 100 && f.state.getMessage('102')?.state !== MESSAGE_STATES.REPLIED; attempt += 1) {
-    if (f.gateway.liveCheckpointPromise) await f.gateway.liveCheckpointPromise;
-    await new Promise(resolve => setTimeout(resolve, 10));
-  }
+  t.mock.timers.tick(10);
+  await f.gateway.liveCheckpointPromise;
   await f.gateway.consumer.waitForNativeWork();
   assert.equal(f.state.getThreadEnrollment(f.child.id).recoveredThroughId, '102');
   assert.equal(f.state.getMessage('102').state, MESSAGE_STATES.REPLIED);
@@ -134,6 +134,7 @@ test('bounded child checkpoint does not complete a short page before its tail', 
 
 async function pendingScenario(t, secondDeadline) {
   const f = fixture(t);
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
   let checkpointStarts = 0;
   const checkpointEntries = [];
   const originalBegin = f.gateway.beginLiveCheckpoint.bind(f.gateway);
@@ -166,17 +167,25 @@ async function pendingScenario(t, secondDeadline) {
   f.histories.set(slowParent.id, []);
   f.state.bind({ channelId: slowParent.id, guildId: 'guild', provider: 'codex', nativeId: SUCCESSOR, workspace: f.dir }, { intakeCutoff: '100' });
   const fetch = f.client.channels.fetch;
+  const expireFetch = () => {
+    t.mock.timers.tick(f.gateway.recoveryTimeoutMs);
+    return new Promise(() => {});
+  };
   let slowParentCalls = 0;
   let slowChildCalls = 0;
   f.client.channels.fetch = async id => {
-    if (id === slowParent.id) { slowParentCalls++; await new Promise(resolve => setTimeout(resolve, 60)); }
-    if (secondDeadline && id === slowChild.id && slowChildCalls++ === 0) await new Promise(resolve => setTimeout(resolve, 60));
+    if (id === slowParent.id && slowParentCalls++ === 0) return expireFetch();
+    if (secondDeadline && id === slowChild.id && slowChildCalls++ === 0) return expireFetch();
     return fetch(id);
   };
   await f.gateway.recoverTransport('reconnect');
   const firstRetry = f.gateway.liveCheckpointPromise;
-  if (firstRetry) await firstRetry;
-  await new Promise(resolve => setTimeout(resolve, 120));
+  await firstRetry;
+  await f.gateway.liveCheckpointPromise;
+  t.mock.timers.tick(HANDOFF_INITIAL_DELAY_MS);
+  await f.gateway.recoveryPromise;
+  await f.gateway.recoveryFollowupPromise;
+  await f.gateway.liveCheckpointPromise;
   await f.gateway.consumer.waitForReceipts();
   await f.gateway.consumer.waitForNativeWork();
   const snapshot = {
@@ -190,9 +199,11 @@ async function pendingScenario(t, secondDeadline) {
     heldCount: f.gateway.liveIntakeCounts.get(f.child.id)
   };
   assert.equal(capped, null, 'checkpoint recursion exceeded fixed 64-entry observation cap');
-  assert.equal(snapshot.childState, THREAD_STATES.READY);
+  assert.equal(snapshot.childState, THREAD_STATES.READY, JSON.stringify(snapshot));
   assert.equal(snapshot.messageState, MESSAGE_STATES.REPLIED);
   assert.deepEqual(snapshot.dispatched, ['101']);
+  assert.ok(slowParentCalls > 0, 'the parent fetch must consume the shared deadline');
+  if (secondDeadline) assert.ok(slowChildCalls > 0, 'the earlier child fetch must consume the retry deadline');
 }
 
 test('untouched pending child resumes after one shared deadline without arrival', { timeout: 3000 }, async t => {
