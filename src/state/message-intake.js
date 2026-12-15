@@ -7,6 +7,7 @@ const { normalizeAttachments } = require('../attachments');
 const { serializeReplyContext } = require('../reply-context');
 const { THREAD_STATES, THREAD_INTAKE_REASONS } = require('./thread-enrollment');
 const { intakeCutoffDecision } = require('./intake');
+const { heldMessageRejection, recordIntakeRejection } = require('./intake-rejection');
 const { currentThreadRefusal, isReturningRefusal } = require('../../dist/state/thread-enrollment/refusals');
 const { hasStagedRefusedMessages, stageRefusedMessage } = require('./thread-enrollment/refused-messages');
 const { WATCHER_NOTICE_RECEIPTS, WATCHER_NOTICE_JOURNAL, WATCHER_NOTICE_AUTHORITY, WATCHER_NOTICE_PUBLICATION_SOURCE } = require('./watcher-notice');
@@ -67,6 +68,8 @@ function createMessageIntakeHandlers({
           const route = this.getMessageRoute(event.channelId);
           if (!route?.enrollment || route.enrollment.state !== THREAD_STATES.PENDING ||
               !bindingMatchesExpected(route.binding, expectedBinding)) return { stale: true };
+          const heldRejection = heldMessageRejection(this, route.binding.channelId, event.channelId, event.id);
+          if (heldRejection) return this.reject(heldRejection);
           stageRefusedMessage(this, route.enrollment, route.binding, event);
           return { accepted: false };
         });
@@ -154,6 +157,10 @@ function createMessageIntakeHandlers({
       const cutoffReason = intakeCutoffDecision(event.id, intakeCutoff, compareDiscordIds);
       if (enrollment) this.noteThreadMessage(enrollment.threadId, event.id, false, coverageId);
       else this.upsertIntakeWatermark(event, ready, coverageId);
+      if (enrollment && !event.isBot) {
+        const heldRejection = heldMessageRejection(this, authorityChannelId, event.channelId, event.id);
+        if (heldRejection) return this.reject(heldRejection);
+      }
       let agent = null;
       let invalidAgent = false;
       let notice = null;
@@ -282,9 +289,8 @@ function createMessageIntakeHandlers({
         return this.reject('agent-request-withdrawn');
       }
       if (cutoffReason && !townHallReplayMatches) {
-        this.receipt(null, 'intake-rejected', {
-          discordId: event.id, channelId: authorityChannelId,
-          ...(enrollment ? { deliveryChannelId: event.channelId } : {}),
+        recordIntakeRejection(this, {
+          id: event.id, channelId: authorityChannelId, deliveryChannelId: enrollment ? event.channelId : null,
           reason: cutoffReason, ready
         });
         return this.reject(cutoffReason);

@@ -349,7 +349,7 @@ test('a legacy transition without a cutoff drops nothing from discoverable histo
   assertTakenIn(f, [old.id, newer.id], [old.id, newer.id]);
 });
 
-test('replay refuses a route replaced after its enrollment transaction', OPTIONS, async t => {
+test('a post-fence held message reaches a route replaced after its enrollment transaction', OPTIONS, async t => {
   const f = setup(t);
   const held = f.message(31);
   const enroll = f.state.enrollThread.bind(f.state);
@@ -361,8 +361,9 @@ test('replay refuses a route replaced after its enrollment transaction', OPTIONS
   f.gateway.boundMessage(held);
   await settle(f.gateway);
   assert.equal(f.state.getBinding(f.parent.id).nativeId, SUCCESSOR);
-  assert.equal(f.state.getMessage(held.id), null, 'a retired attempt must not submit its held message to the replacement');
-  assert.ok(f.logs.some(line => line.includes(held.id) && line.includes('binding changed')));
+  assert.equal(f.state.getMessage(held.id)?.nativeId, SUCCESSOR);
+  assert.equal(f.state.getMessage(held.id)?.generation, 2);
+  assert.ok(f.logs.every(line => !line.includes(`discarded message ${held.id}`)));
 });
 
 test('an in-flight thread event without a parent is recovered from qualified history', OPTIONS, async t => {

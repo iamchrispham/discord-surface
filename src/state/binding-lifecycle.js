@@ -4,6 +4,8 @@ const path = require('node:path');
 const { READINESS_RECEIPT_KIND, isExactReadinessRepeat, newestFenceReceipt } = require('./readiness-receipts');
 const { OUT_OF_RANGE_ROWS, rowsListingOutOfRange } = require('./out-of-range-rows');
 const { endTownHallHoldsForBinding, TOWN_HALL_HOLD_END } = require('../../dist/state/town-hall-journal/held-children');
+const { listHeldThreads, settleHeldThread } = require('../../dist/state/thread-enrollment/held-messages');
+const { heldDropLog } = require('./thread-enrollment/held-message-disposition');
 
 function createBindingLifecycleHandlers({
   ADOPTION_REFUSAL_DETAILS,
@@ -209,12 +211,16 @@ function createBindingLifecycleHandlers({
       if (this.hasUnresolved(channelId) || this.hasUnresolvedBindingPost(channelId)) {
         throw new UnresolvedWorkError('cannot unbind while work is unresolved');
       }
-      return this.transaction(() => {
+      const dropped = [];
+      const result = this.transaction(() => {
         const current = this.getBinding(channelId);
         const expected = expectedBinding === undefined ? binding : expectedBinding;
         if (!bindingMatchesExpected(current, expected)) throw new StaleGenerationError('unbind source identity is stale');
         if (this.hasUnresolved(channelId) || this.hasUnresolvedBindingPost(channelId)) {
           throw new UnresolvedWorkError('cannot unbind while work is unresolved');
+        }
+        for (const record of listHeldThreads(this)) {
+          if (record.parentChannelId === channelId) settleHeldThread(this, record, { ...current, active: false }, dropped);
         }
         if (!current.active) {
           threadEnrollmentHandlers.deactivateThreadEnrollments(this, channelId, current);
@@ -234,6 +240,8 @@ function createBindingLifecycleHandlers({
         });
         return true;
       });
+      for (const drop of dropped) console.warn(heldDropLog(drop));
+      return result;
     }
 
   function getBinding(channelId) {

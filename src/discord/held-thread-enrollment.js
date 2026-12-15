@@ -1,9 +1,10 @@
 'use strict';
 
-const { forgetHeldThread, listHeldThreads, readHeldThread, rememberHeldThread, HELD_THREAD_LIMIT } =
+const { forgetHeldThread, listHeldThreads, readHeldThread, recordHeldDrop, rememberHeldThread, settleHeldThread, HELD_THREAD_LIMIT } =
   require('../../dist/state/thread-enrollment/held-messages');
 const { caughtError } = require('./recovery-fetch');
-const { autoEnrollmentBindingCutoff, isAfterAutoEnrollmentCutoff } = require('./thread-enrollment');
+const { heldMessageRejection } = require('../state/intake-rejection');
+const { heldBindingFence, heldDropLog, heldMessageDisposition } = require('../state/thread-enrollment/held-message-disposition');
 
 function discardHeldThread(gateway, threadId, parentChannelId) {
   try {
@@ -17,42 +18,49 @@ function discardHeldThread(gateway, threadId, parentChannelId) {
 function pruneHeldThreads(gateway) {
   for (const record of listHeldThreads(gateway.state)) {
     try {
-      const parent = gateway.state.getBinding(record.parentChannelId);
-      if (!parent?.active || gateway.state.getBinding(record.threadId)?.active ||
-          gateway.state.getThreadEnrollment(record.threadId)) {
-        forgetHeldThread(gateway.state, record);
-        if (!parent?.active) gateway.logRetiredEnrollmentMessage(record.threadId, record.earliest);
-      }
+      reconcileHeldMessages(gateway, record.threadId, record.parentChannelId, []);
     } catch (error) {
       gateway.logger(`held thread cleanup for ${record.threadId} failed: ${caughtError(error).message}`);
     }
   }
 }
 
-function heldThreadTrigger(gateway, threadId, binding, transition, candidate = null, alreadyRetired = new Set()) {
-  try {
-    const record = readHeldThread(gateway.state, threadId);
-    if (record?.parentChannelId !== binding.channelId || record.generation > binding.generation) return candidate;
-    const fence = autoEnrollmentBindingCutoff(transition);
-    const unfencedTransition = record.generation !== binding.generation && fence === '0';
-    const reportRetired = () => {
-      if (alreadyRetired.has(record.earliest)) return;
-      gateway.logRetiredEnrollmentMessage(threadId, record.earliest);
-      alreadyRetired.add(record.earliest);
-    };
-    if (unfencedTransition || !isAfterAutoEnrollmentCutoff(record.latest, fence)) {
-      forgetHeldThread(gateway.state, record);
-      reportRetired();
-      return candidate;
+function reconcileHeldMessages(gateway, threadId, parentChannelId, waiting, message = null) {
+  const { state } = gateway;
+  const dropped = [];
+  const result = state.transaction(() => {
+    const binding = state.getBinding(parentChannelId);
+    const transition = binding?.active ? state.getThreadBindingTransition(binding) : null;
+    const fence = heldBindingFence(transition);
+    const record = readHeldThread(state, threadId);
+    let trigger = null;
+    if (record?.parentChannelId === parentChannelId) {
+      const eligible = settleHeldThread(state, record, binding, dropped);
+      if (state.getBinding(threadId)?.active || state.getThreadEnrollment(threadId)) {
+        const remaining = readHeldThread(state, threadId);
+        if (remaining) forgetHeldThread(state, remaining);
+      } else {
+        for (const { id } of eligible) {
+          if (trigger === null || BigInt(id) < BigInt(trigger)) trigger = id;
+        }
+      }
     }
-    const eligible = isAfterAutoEnrollmentCutoff(record.earliest, fence);
-    if (!eligible) reportRetired();
-    const trigger = eligible ? record.earliest : (BigInt(fence) + 1n).toString();
-    return candidate && BigInt(candidate) < BigInt(trigger) ? candidate : trigger;
-  } catch (error) {
-    gateway.logger(`thread enrollment for ${threadId}: could not read held message: ${caughtError(error).message}`);
-    return candidate;
-  }
+    const rejects = (id, generation) => {
+      if (heldMessageRejection(state, parentChannelId, threadId, id)) return true;
+      const reason = heldMessageDisposition(id, generation, binding, fence);
+      if (!reason) return false;
+      const drop = recordHeldDrop(state, threadId, parentChannelId, binding, { id, generation }, reason);
+      if (drop) dropped.push(drop);
+      return true;
+    };
+    const eligible = waiting.filter(item => !rejects(item.id, item.binding.generation));
+    const rejected = Boolean(binding?.active && message && rejects(message.id, binding.generation));
+    return { binding, transition, eligible, trigger, rejected };
+  });
+  for (const drop of dropped) gateway.logger(heldDropLog(drop));
+  waiting.length = 0;
+  for (const item of result.eligible) waiting.push(item);
+  return result;
 }
 
 function saveHeldThread(gateway, threadId, binding, message) {
@@ -66,4 +74,4 @@ function saveHeldThread(gateway, threadId, binding, message) {
   }
 }
 
-module.exports = { discardHeldThread, heldThreadTrigger, pruneHeldThreads, saveHeldThread };
+module.exports = { discardHeldThread, pruneHeldThreads, reconcileHeldMessages, saveHeldThread };

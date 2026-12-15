@@ -338,13 +338,13 @@ const LOGGED_CATCHES = {
     'Could not read pending decision notices for deleted thread': 'the deletion is recorded and the notice scheduler retries the read',
     'Deferred ordinary handoff recovery failed': 'the pending handoff poll requeues its channels from the database',
     'Claude endpoint recovery failed': HANDS_OFF,
-    'thread enrollment for': 'no enrollment was written, and a later attempt can recover from the durable record or the in-memory hold'
+    'thread enrollment for': 'a later attempt can recover from the durable record or the in-memory hold',
+    'thread enrollment for #2': 'a failed stop-time rejection leaves the saved hold for startup to decide again'
   },
   'src/discord/held-thread-enrollment.js': {
     'thread enrollment for': 'a failed discard leaves the record for a subsequent scan or live event to revalidate',
     'held thread cleanup for': 'a failed cleanup leaves that record for the next scan and continues checking the other threads',
-    'thread enrollment for #2': 'the read falls back to the live candidate or waiting list, and a subsequent scan can read the record again',
-    'thread enrollment for #3': 'the current attempt can keep the live message in memory and recover from Discord history'
+    'thread enrollment for #2': 'the current attempt can keep the live message in memory and recover from Discord history'
   },
   'src/discord/lifecycle.js': {
     'Discord application command registration failed': 'registers the slash command and holds no custody'

@@ -20,8 +20,8 @@ const { BindingError, DISPATCH_OUTCOMES, MESSAGE_STATES, READINESS, RECOVERY_LIM
 const { CLAUDE_ENDPOINT_UNAVAILABLE_PREFIX } = require('./ordinary/constants');
 const { conductorMarkerMatches } = require('./topic');
 const { openRegularFile, readDirectPostFileSnapshot } = require('./direct-post-file');
-const { assertPublicThread, autoEnrollmentBindingCutoff, autoEnrollmentCutoff, discordIdAt, enrollPublicThread, historyPermission, isAfterAutoEnrollmentCutoff, isAutoEnrollableThread, isConfirmedThreadMismatch, recoverThread, ThreadQualificationError, threadRefusalReason } = require('./discord/thread-enrollment');
-const { discardHeldThread, heldThreadTrigger, saveHeldThread } = require('./discord/held-thread-enrollment');
+const { assertPublicThread, autoEnrollmentCutoff, discordIdAt, enrollPublicThread, historyPermission, isAfterAutoEnrollmentCutoff, isAutoEnrollableThread, isConfirmedThreadMismatch, recoverThread, ThreadQualificationError, threadRefusalReason } = require('./discord/thread-enrollment');
+const { discardHeldThread, reconcileHeldMessages, saveHeldThread } = require('./discord/held-thread-enrollment');
 const {
   caughtError,
   caughtField,
@@ -486,10 +486,7 @@ class DiscordGateway {
       }
       route = this.state.getMessageRoute(message?.channelId);
       const binding = route?.binding;
-      if (heldBinding && !bindingIdentityMatches(heldBinding, binding)) {
-        this.logRetiredEnrollmentMessage(message.channelId, message.id);
-        return;
-      }
+      if (heldBinding && !bindingIdentityMatches(heldBinding, binding)) return;
       let canWakeRefusal = true;
       if (route?.enrollment && !(route.enrollment.state === THREAD_STATES.PENDING && this.refusedThreadRecovery.returning(route.deliveryChannelId))) {
         try { assertPublicThread(message.channel, binding, route.deliveryChannelId, this.client.user); }
@@ -587,10 +584,8 @@ class DiscordGateway {
         if (!retry) return;
         const route = this.state.getMessageRoute(thread.id);
         if (route?.enrollment && bindingIdentityMatches(current, route.binding)) {
+          this.releaseHeldEnrollmentMessages(thread, retry.waiting);
           this.autoEnrollmentRetries.delete(thread.id);
-          const cutoff = autoEnrollmentBindingCutoff(this.state.getThreadBindingTransition(current));
-          this.pruneRetiredEnrollmentMessages(thread.id, retry.waiting, current, cutoff);
-          for (const { message } of retry.waiting) this.boundMessage(message, current);
           return;
         }
         if (current.generation !== binding.generation) this.autoEnrollThread(thread, null, true);
@@ -879,25 +874,21 @@ class DiscordGateway {
 
   autoEnrollThread(thread, message = null, pendingOnly = false) {
     if (this.stopping || typeof thread?.parentId !== 'string') return false;
-    const binding = this.state.getBinding(thread.parentId);
+    const parent = this.state.getBinding(thread.parentId);
+    const operatorId = parent?.active ? this.state.requireConfig().operatorId : null;
+    const qualified = isAutoEnrollableThread(this.state, thread, operatorId);
     const attempt = this.autoEnrollments.get(thread.id);
     const waiting = attempt?.waiting ?? this.autoEnrollmentRetries.get(thread.id)?.waiting ?? [];
-    const transition = binding?.active ? this.state.getThreadBindingTransition(binding) : null;
-    const bindingCutoff = autoEnrollmentBindingCutoff(transition);
-    const retired = this.pruneRetiredEnrollmentMessages(thread.id, waiting, binding, bindingCutoff);
+    const { binding, transition, trigger, rejected } = reconcileHeldMessages(this, thread.id, thread.parentId, waiting,
+      qualified ? message : null);
     if (!attempt && !waiting.length) this.autoEnrollmentRetries.delete(thread.id);
     if (!binding?.active) return false;
-    const { operatorId } = this.state.requireConfig();
-    if (!isAutoEnrollableThread(this.state, thread, operatorId)) {
+    if (!qualified) {
       discardHeldThread(this, thread.id, binding.channelId);
       return false;
     }
-    const currentTrigger = heldThreadTrigger(this, thread.id, binding, transition, null, retired);
-    if (pendingOnly && !waiting.length && !currentTrigger) return false;
-    if (message && !isAfterAutoEnrollmentCutoff(message.id, bindingCutoff)) {
-      if (!retired.has(message.id)) this.logRetiredEnrollmentMessage(thread.id, message.id);
-      return true;
-    }
+    if (pendingOnly && !waiting.length && !trigger) return false;
+    if (rejected) return true;
     if (message?.author?.id === operatorId && !message.author.bot && message.guildId === binding.guildId) {
       saveHeldThread(this, thread.id, binding, message);
     }
@@ -916,10 +907,9 @@ class DiscordGateway {
     const selectCutoff = preserved => {
       const earliest = waiting.reduce((first, pending) =>
         first === null || compareDiscordIds(pending.id, first) < 0 ? pending.id : first, preserved);
-      return marker && autoEnrollmentCutoff(thread.id, marker,
-        heldThreadTrigger(this, thread.id, binding, transition, earliest, retired), transition);
+      return marker && autoEnrollmentCutoff(thread.id, marker, earliest, transition);
     };
-    const cutoff = selectCutoff(currentTrigger);
+    const cutoff = selectCutoff(trigger);
     if (!cutoff) return false;
     this.autoEnrollmentRetries.delete(thread.id);
     const controller = new AbortController();
@@ -929,14 +919,17 @@ class DiscordGateway {
     const catchUp = () => this.catchUpLiveIntake({ channelId: thread.id });
     // An expired attempt is aborted, so a fetch that settles late cannot write the enrollment after its held messages moved on.
     const work = waitForRecoveryOperation(() => enrollPublicThread(this.state, this.client, thread.parentId, thread.id,
-      controller.signal, cutoff, { binding, operatorId, refreshAutomaticCutoff: () => selectCutoff(currentTrigger) }),
+      controller.signal, cutoff, { binding, operatorId, refreshAutomaticCutoff: () => {
+        const current = reconcileHeldMessages(this, thread.id, thread.parentId, waiting);
+        return bindingIdentityMatches(binding, current.binding) ? selectCutoff(current.trigger) : null;
+      } }),
       controller.signal, Date.now() + this.recoveryTimeoutMs, () => controller.abort())
       .then(() => {
         if (this.stopping || this.autoEnrollments.get(thread.id) !== pending) return;
+        this.releaseHeldEnrollmentMessages(thread, waiting);
         this.autoEnrollments.delete(thread.id);
-        for (const pending of waiting) this.boundMessage(pending.message, binding);
         return catchUp().catch(error => this.recoveryHandoff.retry(`live intake ${thread.id}`, catchUp, error));
-      }, error => {
+      }).catch(error => {
         if (this.autoEnrollments.get(thread.id) !== pending) return;
         if (!this.stopping) {
           if (isDeletedChannelError(error)) {
@@ -965,26 +958,19 @@ class DiscordGateway {
     else this.logger(`thread enrollment for ${threadId} holds ${AUTO_ENROLLMENT_HELD_LIMIT} messages, so message ${message.id} is not held; it is read from the thread's history after an enrollment succeeds`);
   }
 
-  pruneRetiredEnrollmentMessages(threadId, held, binding, bindingCutoff) {
-    const retired = new Set();
-    let kept = 0;
-    for (const pending of held) {
-      if (binding?.active && isAfterAutoEnrollmentCutoff(pending.id, bindingCutoff)) held[kept++] = pending;
-      else {
-        this.logRetiredEnrollmentMessage(threadId, pending.id);
-        retired.add(pending.id);
-      }
-    }
-    held.length = kept;
-    return retired;
+  releaseHeldEnrollmentMessages(thread, waiting) {
+    const { binding } = reconcileHeldMessages(this, thread.id, thread.parentId, waiting);
+    for (const { message } of waiting) this.boundMessage(message, binding);
   }
 
   discardStoppedEnrollmentMessages() {
     const release = (threadId, held) => {
       if (!held.length) return;
-      const binding = this.state.getBinding(held[0].binding.channelId);
-      const cutoff = autoEnrollmentBindingCutoff(binding?.active ? this.state.getThreadBindingTransition(binding) : null);
-      this.pruneRetiredEnrollmentMessages(threadId, held, binding, cutoff);
+      try { reconcileHeldMessages(this, threadId, held[0].binding.channelId, held); }
+      catch (error) {
+        this.logger(`thread enrollment for ${threadId}: could not retire held messages at stop: ${caughtError(error).message}`);
+        return;
+      }
       for (const { id } of held) {
         this.logger(`thread enrollment for ${threadId}: released message ${id} from memory at stop; it remains in Discord history`);
       }
@@ -993,10 +979,6 @@ class DiscordGateway {
     for (const [threadId, { waiting }] of this.autoEnrollmentRetries) release(threadId, waiting);
     this.autoEnrollments.clear();
     this.autoEnrollmentRetries.clear();
-  }
-
-  logRetiredEnrollmentMessage(threadId, messageId) {
-    this.logger(`thread enrollment for ${threadId}: discarded message ${messageId} because the parent binding changed`);
   }
 
   retryChangedEnrollments() {

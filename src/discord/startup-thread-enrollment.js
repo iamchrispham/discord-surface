@@ -1,7 +1,7 @@
 'use strict';
 
 const { caughtError, discordRateLimit } = require('./recovery-fetch');
-const { discardHeldThread, heldThreadTrigger, pruneHeldThreads } = require('./held-thread-enrollment');
+const { discardHeldThread, pruneHeldThreads, reconcileHeldMessages } = require('./held-thread-enrollment');
 const {
   assertPublicThreadMetadata, autoEnrollmentBindingCutoff, autoEnrollmentCutoff, enrollPublicThread,
   isAutoEnrollableThread, ThreadQualificationError
@@ -116,7 +116,9 @@ async function scanBoundParent(gateway, { binding, marker }, epoch, signal, dead
       }
       let cutoff;
       try {
-        const trigger = heldThreadTrigger(gateway, thread.id, binding, transition);
+        const held = reconcileHeldMessages(gateway, thread.id, channelId, []);
+        if (held.binding?.generation !== binding.generation) return;
+        const trigger = held.trigger;
         cutoff = autoEnrollmentCutoff(thread.id, marker, trigger, transition);
         if (!cutoff) continue;
         if (!parent) {

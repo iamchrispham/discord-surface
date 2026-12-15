@@ -42,16 +42,17 @@ before normal recovery begins if Discord does not respond. A scan deadline in th
 by a fast recovery pass is a reason to revisit that scan budget. For a thread older than the
 marker, an eligible live message starts enrollment at the earliest eligible held message.
 The Gateway saves one restart record per held thread before attempting enrollment. The record
-contains Discord IDs and the parent binding generation. If the Gateway stops before enrollment,
+contains the Discord ID and binding generation of each held operator message. If the Gateway stops before enrollment,
 the next successful active-thread scan uses the record to read forward from the first eligible
 held message. A later live message also uses the saved boundary. Missing or archived threads can
 keep their records until they are found again or the store needs the slot. The Gateway discards
 records for confirmed deletions, disqualified threads, and unbound parents. It also discards
 unreadable records, including invalid JSON, invalid fields and empty thread IDs, and logs the
 record key without its contents. The current binding fence still excludes older messages.
-A binding change without a recorded fence discards the prior restart record, while a Gateway
-that keeps running can still deliver the message held in memory to the next session
-([#709](https://github.com/iamchrispham/discord-surface/issues/709)).
+A binding change without a recorded fence drops messages held under the previous generation,
+including after a Gateway restart. An older restart record with no generation cannot authorize
+delivery across an unfenced change. Older records that contain only the first and last held
+IDs can record a discarded range.
 
 Rebind and handoff post a short-lived Discord message as a fence. The command has 30 seconds
 from Discord login to read the channel, post the fence and check any required history.
@@ -70,8 +71,11 @@ For a thread waiting to enroll,
 messages posted after the fence belong to the new binding, including those posted before
 the change is saved. This applies to held messages, late arrivals and history. A legacy
 transition without a recorded fence uses the marker and the first eligible live message.
-The Gateway drops and logs each held message at or before the fence, including on a
-same-session rebind. The message stays in Discord and the operator can send it again. If
+The Gateway drops each held message at or before the fence, including on a same-session
+rebind. A drop leaves a log entry and an `intake-rejected` receipt with the message, parent
+channel, thread, held and current generations, and reason. History recovery uses the
+receipt to exclude that message. The message stays in Discord, and the operator can send
+it again. The Gateway sends no notice to the thread. If
 eligible messages belong to a discoverable thread, the binding change wakes the Gateway and
 it reads that parent's active threads and their history without waiting for another Discord
 event. This covers reactivation after unbind and handoff, even if the Gateway never held the
@@ -178,9 +182,9 @@ missing from a resumed session's replay, the message can wait for the next listi
 Post another message to trigger enrollment, or restart the Gateway to list active threads again.
 The discovery marker still applies. If the thread is too old for discovery, resend the missed
 message after `thread-enroll` has made the route ready.
-An unbind on its own leaves
-the held messages without a destination. The Gateway names them when it next handles the
-list or stops.
+An unbind on its own leaves the held messages without a destination. The store records
+the drops and clears the saved holds. The receipts also keep the messages from reaching
+a later binding through memory or history.
 
 A thread holds at most 100 messages in memory. The Gateway logs messages past that limit and
 can read them from Discord history. The store holds at most 100 restart records. At capacity,
