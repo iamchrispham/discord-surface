@@ -21,8 +21,8 @@ function isSameWriter(left, right) {
 function saveConnectionReport(report, writer, condition) {
   if (condition === undefined) return writeConnectionReport(this.db, report, writer);
   return this.transaction(() => {
-    const current = readConnectionReportRow(this.db);
-    if (current && current.value !== condition.expectedValue) return undefined;
+    const current = readConnectionReportValue.call(this);
+    if (current !== condition.expectedValue && parseConnectionReport(current)) return undefined;
     return writeConnectionReport(this.db, report, writer);
   });
 }
@@ -39,11 +39,10 @@ function readConnectionReportValue() {
   return readConnectionReportRow(this.db)?.value ?? null;
 }
 
-function readConnectionReport(db) {
-  const row = readConnectionReportRow(db);
-  if (!row) return undefined;
+function parseConnectionReport(value) {
+  if (value === null) return undefined;
   let report;
-  try { report = JSON.parse(row.value); } catch { return undefined; }
+  try { report = JSON.parse(value); } catch { return undefined; }
   const { state, since, writer } = report || {};
   if (!Object.values(CONNECTION).includes(state) || !isTimestamp(since) ||
       !Number.isSafeInteger(writer?.pid) || writer.pid <= 0 || !isTimestamp(writer.startedAt)) return undefined;
@@ -51,7 +50,7 @@ function readConnectionReport(db) {
 }
 
 function gatewayStatusWithConnectionReport(runtime) {
-  const report = readConnectionReport(this.db);
+  const report = parseConnectionReport(readConnectionReportValue.call(this));
   if (!report) return runtime;
   const { state, since, writer } = report;
   const stale = runtime.state !== 'running' || !isSameWriter(runtime, writer);

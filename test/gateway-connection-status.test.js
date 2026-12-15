@@ -180,6 +180,42 @@ test('a first retry uses the first readable value when startup and the first sav
   await assertStatus(second.dir, 'running', { state: 'disconnected', since: dropped.time, stale: false }, first.db);
 });
 
+for (const [name, corrupt] of [
+  ['an invalid timestamp', report => JSON.stringify({ ...report, since: 'invalid' })],
+  ['invalid JSON', () => '{malformed'],
+  ['a missing writer', ({ state, since }) => JSON.stringify({ state, since })],
+  ['a valid foreign report', null]
+]) {
+  test(`a locked first ready retries with ${name} in the store`, TIME_LIMIT, async t => {
+    const predecessor = await startFixture(t, 0);
+    await predecessor.send({ action: 'ready', events: ['shardDisconnect'], at: FIRST_EVENT_TIME - 2_000 });
+    const gateway = await startFixture(t, 0, predecessor.db);
+    await gateway.send({ action: 'fail-busy-immediately' });
+    const lock = new DatabaseSync(gateway.db);
+    let ready;
+    try {
+      lock.exec('BEGIN IMMEDIATE');
+      ready = await gateway.send({ events: ['shardReady'], at: FIRST_EVENT_TIME });
+      assert.equal(ready.retry, true);
+      assert.match(ready.lines.at(-1), /connection report write failed: database is locked/);
+      if (corrupt) {
+        const { value } = lock.prepare('SELECT value FROM meta WHERE key=?').get(REPORT_KEY);
+        lock.prepare('UPDATE meta SET value=? WHERE key=?').run(corrupt(JSON.parse(value)), REPORT_KEY);
+      }
+      lock.exec('COMMIT');
+    } finally { lock.close(); }
+
+    const foreign = corrupt ? undefined : await predecessor.send({
+      events: ['shardReady'], at: FIRST_EVENT_TIME + 100
+    });
+    const expected = { state: 'connected', since: foreign?.time ?? ready.time, stale: Boolean(foreign) };
+    const retried = await gateway.send({ action: 'advance-retry', ms: 1_000 });
+    assert.equal(retried.retry, false);
+    await assertStatus(gateway.dir, 'running', expected, gateway.db);
+    if (foreign) await assertStatus(predecessor.dir, 'running', { ...expected, stale: false }, gateway.db);
+  });
+}
+
 test('a first retry keeps a row written after an empty startup read, and stop leaves it in place', TIME_LIMIT, async t => {
   const first = await startFixture(t, 0);
   const second = await startFixture(t, 0, first.db);

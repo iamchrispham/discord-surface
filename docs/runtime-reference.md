@@ -536,10 +536,10 @@ that save fails, its first retry waits one second.
 Before login, the Gateway reads the saved value as its baseline. An absent row counts as a
 successful read. If the store is locked at startup, the first save attempt or retry that can
 read it takes the baseline. Each successful save advances the baseline to the value just
-written. A retry or hourly refresh saves if the row still matches the baseline or is absent.
-A retry ends when it saves or finds that the row has changed. Stop or failed startup cancels
-pending saves and discards the baseline. Cleanup can remove only the value this Gateway last
-saved.
+written. A retry or hourly refresh saves if the row still matches the baseline, is absent,
+or does not contain a valid report. A retry ends when it saves or finds a valid report that
+differs from the baseline. Stop or failed startup cancels pending saves and discards the
+baseline. Cleanup can remove only the value this Gateway last saved.
 
 When two Gateways share one store, a delayed first save can replace the other Gateway's report
 once if that report is the first value it can read.
