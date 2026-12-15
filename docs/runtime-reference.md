@@ -729,6 +729,28 @@ SIGKILL, so a shell reports exit status 137. `courier-input` prints
 command opens the store read-write with no limit, the Gateway included, and can then wait until
 it is stopped. Ctrl-C or a signal to its process stops it, and the store is unchanged.
 
+### A journal left by an interrupted write
+
+When SQLite needs to roll back a journal left by an interrupted write, a read-only command
+such as `peer-result` or `courier-input` prints a line like this and exits 1. Only that case
+prints it: a store another process holds locked, a corrupt or unreadable store file, another
+schema version or a missing store keep their own messages.
+
+```text
+discord-surface: the store could not be opened: /path/to/surface.sqlite-journal was left by an interrupted write. Run `discord-surface status` on the same store to recover it (the store file must be writable)
+```
+
+The read-only command leaves the store and its files as they were. Run
+`discord-surface status` with the same `--db` or `--state-dir` if you set one, then retry
+the read. Starting the Gateway on the same store also lets SQLite roll back the journal.
+The rollback writes to the store file, so while that file is read-only `status` fails with
+`discord-surface: state database is not usable: attempt to write a readonly database` and the
+journal stays. Make the store file writable, then run `status` again.
+`compact-store` opens the store for writing before its read-only checks, so SQLite rolls the
+journal back there first. While `compact-store` runs, `courier-input` reports
+`store maintenance is running` before it reads the store, as it does for any other store, and
+`peer-result`, which reads the store before that check, can still print the journal line.
+
 ### Claude Channels configuration
 
 Claude Channels require opt-in when the native Claude session launches. `claude-channel` is a
