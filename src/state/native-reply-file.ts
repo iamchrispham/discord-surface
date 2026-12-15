@@ -154,6 +154,7 @@ export function createNativeReplyFileHandlers(deps: NativeReplyFileDependencies)
     provider: AgentProvider; messageId: string; nativeId: string; generation: number;
     stateDir: string; sourcePath: unknown; caption: string;
   }): any {
+    const { acceptsLateNativeEvidence } = require('./not-submitted-evidence') as typeof import('./not-submitted-evidence');
     const { provider, messageId, nativeId, generation, stateDir, sourcePath, caption } = input;
     deps.assertProvider(provider);
     deps.assertText(messageId, 'messageId', 128);
@@ -183,9 +184,11 @@ export function createNativeReplyFileHandlers(deps: NativeReplyFileDependencies)
       if (existing?.phase === NATIVE_REPLY_FILE_PHASES.ADMITTED) return existing;
       throw new deps.BindingError('reply is already recorded without file custody');
     }
-    if (![deps.MESSAGE_STATES.SUBMITTED, deps.MESSAGE_STATES.DISPATCHING, deps.MESSAGE_STATES.UNCERTAIN].includes(message.state)) {
-      throw new deps.BindingError(`reply is not accepted in state ${message.state}`);
-    }
+    const assertReplyState = (candidate: typeof message) => {
+      if (![deps.MESSAGE_STATES.SUBMITTED, deps.MESSAGE_STATES.DISPATCHING, deps.MESSAGE_STATES.UNCERTAIN].includes(candidate.state) &&
+          !acceptsLateNativeEvidence(state, candidate)) throw new deps.BindingError(`reply is not accepted in state ${candidate.state}`);
+    };
+    assertReplyState(message);
     if (existing?.phase === NATIVE_REPLY_FILE_PHASES.ADMITTED) return existing;
     if (existing?.phase === NATIVE_REPLY_FILE_PHASES.PREPARING && existing.reservesCapacity !== false) {
       throw new deps.BindingError(`native reply file preparation is already in progress: ${existing.preparationId}`);
@@ -215,9 +218,7 @@ export function createNativeReplyFileHandlers(deps: NativeReplyFileDependencies)
         throw new deps.StaleGenerationError('native reply is stale');
       }
       if (!currentCheck.current) throw new deps.AuthorizationError('native reply authorization is no longer valid');
-      if (![deps.MESSAGE_STATES.SUBMITTED, deps.MESSAGE_STATES.DISPATCHING, deps.MESSAGE_STATES.UNCERTAIN].includes(currentMessage.state)) {
-        throw new deps.BindingError(`reply is not accepted in state ${currentMessage.state}`);
-      }
+      assertReplyState(currentMessage);
     };
     releaseSentFilePreparations(state);
     const capacityRefusalId = state.transaction(() => {

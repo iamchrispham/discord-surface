@@ -1,5 +1,6 @@
 export const {
   AuthorizationError,
+  DISPATCH_CLAIM_RECEIPT,
   MESSAGE_STATES,
   NATIVE_ACK_RECEIPT,
   StaleGenerationError,
@@ -7,6 +8,7 @@ export const {
   validateNativeId
 } = require('../../src/state') as {
   AuthorizationError: typeof Error;
+  DISPATCH_CLAIM_RECEIPT: 'dispatching';
   MESSAGE_STATES: {
     ACCEPTED: 'accepted';
     DISPATCHING: 'dispatching';

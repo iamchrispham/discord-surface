@@ -1580,24 +1580,22 @@ async function sendDeletedAnswerEvidence(t, f, id, evidence, nativeId = NATIVE_I
   return cliResult(t, f, ...args);
 }
 
-test('696 evidence refused before deletion after not_submitted leaves delivery unknown', { timeout: 30000 }, async t => {
-  const refusals = [
-    ['acknowledgment', 'native acknowledgment is not accepted in state accepted'],
-    ['reply', 'reply is not accepted in state accepted']
-  ];
-  for (const [evidence, message] of refusals) {
+test('734 evidence before deletion after not_submitted confirms delivery', { timeout: 30000 }, async t => {
+  for (const evidence of ['acknowledgment', 'reply']) {
     await t.test(evidence, async t => {
-      const id = 'refused-before-deletion';
+      const id = 'answered-before-deletion';
       const { f, g } = await claimThreadAnswer(t, id);
       f.state.markUncertain(id, 'lost dispatch response');
       await cliResult(t, f, 'recover', '--message-id', id, '--resolution', 'not_submitted');
-      const refusal = await sendDeletedAnswerEvidence(t, f, id, evidence).then(() => null, error => error.message);
+      const result = await sendDeletedAnswerEvidence(t, f, id, evidence).catch(error => ({ refusal: error.message }));
 
       g.gateway.boundThreadDelete({ id: THREAD });
       await Promise.all([...g.gateway.inFlight]);
       const status = await cliResult(t, f, 'status', '--message-id', id);
-      assert.deepEqual([refusal, status.answerDelivery?.outcome, f.state.getDecisionClick(id).nativeReturn.outcome],
-        [message, 'unknown', 'unknown']);
+      assert.deepEqual([result.recorded, result.refusal, status.answerDelivery?.outcome, f.state.getDecisionClick(id).nativeReturn.outcome],
+        [true, undefined, 'delivered', 'submitted']);
+      assert.deepEqual(g.dispatches, []);
+      assert.deepEqual(g.notices.map(({ content }) => content), [deliveryDetail('delivered')]);
     });
   }
 });
