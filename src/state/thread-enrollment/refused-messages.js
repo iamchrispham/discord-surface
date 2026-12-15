@@ -26,6 +26,17 @@ function refusedMessageStatus({ db }) {
   return { threads, total: threads.reduce((total, thread) => total + thread.count, 0), limits: REFUSED_MESSAGE_LIMITS };
 }
 
+function latestUnkeptRefusedMessage({ db }, threadId, parentChannelId, after, boundaryReceiptId) {
+  const cursor = after ?? '0';
+  return db.prepare(`SELECT json_extract(detail, '$.discordId') AS discordId FROM receipts NOT INDEXED
+    WHERE id > ? AND kind='intake-rejected' AND json_valid(detail)
+    AND json_extract(detail, '$.channelId')=? AND json_extract(detail, '$.deliveryChannelId')=?
+    AND json_type(detail, '$.refusedMessageLimit')='text'
+    AND (length(discordId), discordId) > (length(?), ?)
+    ORDER BY length(discordId) DESC, discordId DESC LIMIT 1`)
+    .get(boundaryReceiptId, parentChannelId, threadId, cursor, cursor)?.discordId ?? null;
+}
+
 function keptMessage(row, threadId, generation) {
   const id = row.key.slice(prefix(threadId, generation).length);
   let event;
@@ -74,4 +85,4 @@ function finishRefusedMessages(state, threadId, binding, agentToken, through, fi
   return finished;
 }
 
-module.exports = { stageRefusedMessage, hasStagedRefusedMessages, finishRefusedMessages, refusedMessageStatus };
+module.exports = { stageRefusedMessage, hasStagedRefusedMessages, finishRefusedMessages, refusedMessageStatus, latestUnkeptRefusedMessage };

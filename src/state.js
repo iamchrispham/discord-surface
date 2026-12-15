@@ -57,7 +57,7 @@ const {
 } = require('./state/thread-enrollment');
 const { threadBindingTransition } = require('./state/thread-enrollment/binding-transition');
 const { currentThreadRefusal, isReturningRefusal, refusalTick } = require('../dist/state/thread-enrollment/refusals');
-const { finishRefusedMessages, hasStagedRefusedMessages } = require('./state/thread-enrollment/refused-messages');
+const { finishRefusedMessages, hasStagedRefusedMessages, latestUnkeptRefusedMessage } = require('./state/thread-enrollment/refused-messages');
 const {
   createIntakeHandlers,
   intakeBoundaryMatches,
@@ -1098,6 +1098,10 @@ class SurfaceState {
 
   hasStagedRefusedMessages(threadId, generation) {
     return hasStagedRefusedMessages(this, threadId, generation);
+  }
+
+  latestUnkeptRefusedMessage(threadId, parentChannelId, after, boundaryReceiptId) {
+    return latestUnkeptRefusedMessage(this, threadId, parentChannelId, after, boundaryReceiptId);
   }
 
   finishRefusedMessages(threadId, binding, agentToken, through, finish, historyOverflow) {

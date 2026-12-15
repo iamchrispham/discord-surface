@@ -89,6 +89,7 @@ function createRefusedThreadRecovery(gateway, wait) {
     };
     const attemptState = {
       id: claim.id,
+      boundaryReceiptId: claim.previous.boundaryReceiptId,
       ownsRefusal: owned,
       reconciled: false,
       recordError: (error, response) => {
