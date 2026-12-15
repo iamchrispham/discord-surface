@@ -1453,6 +1453,16 @@ with one of these values:
 - `not_submitted` returns the message to the queue when evidence confirms it never arrived. The
   Gateway retries it in message ID order, even when a later uncertain message is holding its own
   successors. Messages delivered during a release have already gone ahead of the retry.
+  If the original session acknowledges or replies at the same binding generation before the
+  retry is claimed, the Gateway cancels the retry. While the thread is available, an acknowledgment
+  puts the message back in `submitted` and a reply enters `reply_ready` for normal delivery.
+  `status --message-id ID` shows `lateNativeEvidence` with `resolution: "not_submitted"` and
+  `evidence: "acknowledgment"` or `"reply"`. For a decision answer, the field reflects evidence
+  recorded while the thread exists or evidence that changes the hand-off after deletion. If the
+  first dispatch result already marked the hand-off submitted, a later acknowledgment or
+  reply after deletion writes no receipt. The field stays absent, the answer reads delivered,
+  and the click hand-off reads submitted. Once the retry is claimed, incoming evidence follows the
+  normal dispatch rules.
   A received wake starts reconciliation immediately. If the wake is lost, the acknowledgment
   watcher finds the approval on its next successful receipt read and schedules a session check,
   even when no other message is queued. With an idle watcher, a ready session and an available
@@ -2420,9 +2430,9 @@ the separate `answerDelivery` outcome. Each names the deleted thread and says on
 A native accept, acknowledgment, or reply can confirm delivery for any button answer that the
 Gateway dispatched, even if recovery or a refusal changed its state before deletion. Evidence is
 tied to the original session and binding generation across process restarts. An acknowledgment or
-reply also requires that the parent binding still authorizes that session. An acknowledgment or
-reply refused before deletion while the answer awaits resend after `recover --resolution not_submitted`
-does not count as evidence after deletion ([#734](https://github.com/iamchrispham/discord-surface/issues/734)).
+reply also requires that the parent binding still authorizes that session. A matching acknowledgment
+or reply received after `recover --resolution not_submitted` and before the retry is claimed
+also confirms delivery if the thread is later deleted.
 An answer still waiting for its first dispatch at deletion stays not delivered. A late acknowledgment
 or reply reports that the answer was recorded as received. The reply text never goes to Discord
 after deletion. Message recovery commands with `--resolution` refuse a deleted-thread answer and
@@ -2442,14 +2452,23 @@ provider and native ID are matching JSON text values and its generation is a mat
 | Accept during retirement, before the deletion write | Delivered | Submitted |
 | Accept, acknowledgment, or reply after the deletion write | Delivered | Submitted |
 | Accept, acknowledgment, or reply after the deletion write and a store reopen | Delivered | Submitted |
-| Accept after `recover --resolution not_submitted` and before deletion | Delivered | Submitted |
+| Accept, acknowledgment, or reply after `recover --resolution not_submitted` and before both deletion and a retry claim | Delivered | Submitted |
 | Accept, acknowledgment, or reply after `recover --resolution not_submitted` and deletion | Delivered | Submitted |
 | Accept, acknowledgment, or reply after `recover --resolution hold_released` and deletion | Delivered | Submitted |
 
-On a live thread, recovery and resend still follow the operator's resolution. The extra receipt
-shifts later receipt IDs for the same message by one, and a notice nonce derived from one of those
-IDs changes. The number and text of notices and Discord calls stay the same. Older releases can
-read stores that contain the receipt without a schema upgrade.
+After `not_submitted` and before a retry claim, an acknowledgment moves a decision answer to
+`submitted` and a reply moves it to `reply_ready` if the thread still exists. Deletion then moves
+the answer to `reply_failed`. If deletion happens first, the answer enters `reply_failed` at
+deletion and stays there when the session acknowledges or replies. `status --message-id ID` shows
+`lateNativeEvidence` for an acknowledgment or reply recorded while the thread exists or one that
+changes the hand-off after deletion. If the first dispatch result already marked the hand-off
+submitted, a later acknowledgment or reply after deletion writes no receipt and the
+field stays absent. The answer still shows an `answerDelivery` outcome of `delivered` and the click
+hand-off reads `submitted`.
+
+The `decision-answer-late-accepted` receipt shifts later receipt IDs for the same message by one,
+and a notice nonce derived from one of those IDs changes. Older releases can read stores that
+contain the receipt without a schema upgrade.
 
 For a deleted thread, confirmed delivery takes precedence. Without confirmation, a dispatch that
 became uncertain remains unknown even if a refusal arrives later. An answer that never left the

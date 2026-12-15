@@ -47,9 +47,10 @@ function createReplyLifecycleHandlers({ assertProvider, assertText, assertUuid, 
           if (!existing) this.receipt(messageId, NATIVE_ACK_RECEIPT, { provider, nativeId, generation, source: 'native-reply' });
         };
         ensureNativeReplyAcknowledgment();
-        if (message.state === MESSAGE_STATES.UNCERTAIN) {
+        const { acceptsLateNativeEvidence } = require('../../dist/state/not-submitted-evidence');
+        if (message.state === MESSAGE_STATES.UNCERTAIN || acceptsLateNativeEvidence(this, message)) {
           this.db.prepare('UPDATE messages SET state=?, error=NULL, updated_at=? WHERE discord_id=? AND state=?')
-            .run(MESSAGE_STATES.SUBMITTED, now(), messageId, MESSAGE_STATES.UNCERTAIN);
+            .run(MESSAGE_STATES.SUBMITTED, now(), messageId, message.state);
           message = this.getMessage(messageId);
         }
         if (message.state === MESSAGE_STATES.REPLY_READY || message.state === MESSAGE_STATES.REPLIED) {

@@ -169,6 +169,7 @@
     "src/state/decision/journal-reads.ts",
     "src/state/decision/reducer.ts",
     "src/state/decision/types.ts",
+    "src/state/not-submitted-evidence.ts",
     "src/state/town-hall-journal/index.ts",
     "src/state/town-hall-journal/types.ts",
     "src/state/town-hall-journal/key.ts",
