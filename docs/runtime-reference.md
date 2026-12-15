@@ -1429,9 +1429,12 @@ with one of these values:
   retry is claimed, the Gateway cancels the retry. While the thread is available, an acknowledgment
   puts the message back in `submitted` and a reply enters `reply_ready` for normal delivery.
   `status --message-id ID` shows `lateNativeEvidence` with `resolution: "not_submitted"` and
-  `evidence: "acknowledgment"` or `"reply"`, including for a decision answer whose thread was
-  deleted before or after that evidence arrived. Once the retry is claimed, incoming evidence
-  follows the normal dispatch rules.
+  `evidence: "acknowledgment"` or `"reply"`. For a decision answer, the field reflects evidence
+  recorded while the thread exists or evidence that changes the hand-off after deletion. If the
+  first dispatch result already marked the hand-off submitted, a later acknowledgment or
+  reply after deletion writes no receipt. The field stays absent, the answer reads delivered,
+  and the click hand-off reads submitted. Once the retry is claimed, incoming evidence follows the
+  normal dispatch rules.
   A received wake starts reconciliation immediately. If the wake is lost, the acknowledgment
   watcher finds the approval on its next successful receipt read and schedules a session check,
   even when no other message is queued. With an idle watcher, a ready session and an available
@@ -2398,9 +2401,12 @@ provider and native ID are matching JSON text values and its generation is a mat
 After `not_submitted` and before a retry claim, an acknowledgment moves a decision answer to
 `submitted` and a reply moves it to `reply_ready` if the thread still exists. Deletion then moves
 the answer to `reply_failed`. If deletion happens first, the answer enters `reply_failed` at
-deletion and stays there when the session acknowledges or replies. In both orders,
-`status --message-id ID` shows `lateNativeEvidence` and an `answerDelivery` outcome of `delivered`,
-and the click hand-off reads `submitted`.
+deletion and stays there when the session acknowledges or replies. `status --message-id ID` shows
+`lateNativeEvidence` for an acknowledgment or reply recorded while the thread exists or one that
+changes the hand-off after deletion. If the first dispatch result already marked the hand-off
+submitted, a later acknowledgment or reply after deletion writes no receipt and the
+field stays absent. The answer still shows an `answerDelivery` outcome of `delivered` and the click
+hand-off reads `submitted`.
 
 The `decision-answer-late-accepted` receipt shifts later receipt IDs for the same message by one,
 and a notice nonce derived from one of those IDs changes. Older releases can read stores that
