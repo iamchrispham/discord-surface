@@ -655,6 +655,38 @@ test('courier root movement during the search leaves no attempt', { timeout: 300
   assert.equal(sends.length, 0);
 });
 
+for (const { name, change, current, ready } of [
+  {
+    name: 'authorization',
+    change: state => state.setConfig({ guildId: '101' }),
+    current: false,
+    ready: true
+  },
+  {
+    name: 'readiness',
+    change: (state, message) => state.markThreadBoundary(message.deliveryChannelId, 'unavailable', 'permissions lost'),
+    current: true,
+    ready: false
+  }
+]) {
+  test(`direct dispatch re-checks ${name} after its cursor read`, { timeout: 3000 }, async t => {
+    const { search, calls, finish } = heldSearch();
+    const { state, message, sends, run } = dispatchFixture(t, 'direct', search);
+    const pending = run();
+    await flush();
+    assert.equal(calls.length, 1);
+    assert.equal(state.getMessage(message.id).state, 'dispatching');
+    change(state, message);
+    const check = state.currentMessageBinding(message);
+    assert.equal(check.current, current);
+    assert.equal(check.ready, ready);
+    finish();
+    await pending;
+    assert.deepEqual(sends, []);
+    assert.equal(state.getMessage(message.id).observerCursor, null);
+  });
+}
+
 test('courier checks the root again after a cursor write retries', { timeout: 3000 }, async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: START });
   const { search, calls, finish } = heldSearch();
