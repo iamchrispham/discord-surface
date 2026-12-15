@@ -156,6 +156,31 @@ test('a first notice still owed after its binding recovers without a reconnect',
   assert.deepEqual(postKinds(events), ['first']);
 });
 
+for (const definite of [false, true]) {
+  test(`five ${definite ? 'definite' : 'transient'} parent lookup failures preserve the ending notice budget`, async t => {
+    const { state, events, createGateway } = setup(t);
+    const click = failedClick(state);
+    state.unbind('channel');
+    const gateway = createGateway();
+    const failures = definite ? Array.from({ length: 5 }, () => ({ status: 404 })) : [
+      { status: 503 }, { code: 'ECONNRESET' }, { recoveryKind: 'deadline' }, { cause: { code: 'ETIMEDOUT' } }, {}
+    ];
+    events.lookup = () => { throw Object.assign(new Error('parent lookup failed'), failures[events.fetches.length - 1]); };
+    send('ending', gateway, click);
+    await idle(gateway);
+    for (let i = 0; i < 4; i++) await tick(t, GAP, gateway);
+    assert.equal(events.fetches.length, 5);
+    assert.equal(events.posts.length, 0);
+    assert.equal(stored(state, 'ending').tries, definite ? 5 : 0);
+    events.lookup = null;
+    await tick(t, GAP, gateway);
+    assert.deepEqual(postKinds(events), definite ? [] : ['ending']);
+    assert.equal(stored(state, 'ending').notice, definite ? 'exhausted' : 'posted');
+    assert.equal(stored(state, 'ending').tries, definite ? 5 : 1);
+    assert.equal(events.logs.filter(line => line.includes('after five tries')).length, definite ? 1 : 0);
+  });
+}
+
 for (const kind of ['first', 'ending']) {
   test(`${kind} retries an unsaved result after the scratch store recovers`, async t => {
     const { state, events, parent, createGateway } = setup(t, diskPath());

@@ -495,7 +495,7 @@ const noticeExitCases = [
     events.fetch = null;
     return { before: [], tries: 2 };
   }],
-  ['lookup deadline and abort drain', async ({ t, events, gateway, send }) => {
+  ['lookup deadline and abort drain', async ({ t, events, gateway, send, kind }) => {
     const entered = Promise.withResolvers();
     const stopped = Promise.withResolvers();
     events.fetch = (_, { signal }) => {
@@ -507,7 +507,7 @@ const noticeExitCases = [
     await entered.promise;
     await advance(t, gateway, gateway.recoveryTimeoutMs);
     events.fetch = null;
-    return { before: [], tries: 2 };
+    return { before: [], tries: kind === 'first' ? 2 : 1 };
   }],
   ['dispatch wait rejection before the POST', async ({ gateway, send }) => {
     let calls = 0;
@@ -723,7 +723,7 @@ for (const kind of ['first', 'ending']) {
         const notice = saved();
         return notice && { ...notice, tries: notice.tries - spent };
       };
-      const { before, gap = RETRY_GAP, tries, terminal, restart } = await exercise({ t, f, state, parent, events, gateway, send, snapshot });
+      const { before, gap = RETRY_GAP, tries, terminal, restart } = await exercise({ t, f, state, parent, events, gateway, send, snapshot, kind });
       const expectedAt = Date.now() - START + gap;
       await advance(t, gateway, gap - 1);
       assert.deepEqual(events.posts.map(post => post.time), before);

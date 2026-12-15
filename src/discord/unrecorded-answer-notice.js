@@ -59,6 +59,7 @@ async function sendAnswerNotice(gateway, target, signal, waitForRecoveryOperatio
   const deadline = () => Date.now() + recoveryTimeoutMs;
   let attempt;
   let requestStarted = false;
+  let chargeUnclaimedEnding = false;
   let rateLimit;
   let skippedRetryAt;
   let outcome = { kind: OUTCOME.SKIPPED };
@@ -90,8 +91,9 @@ async function sendAnswerNotice(gateway, target, signal, waitForRecoveryOperatio
     });
     if (!available()) return;
     const permission = gateway.historyPermission(parent, { requireSend: true });
-    if (parent?.id !== parentChannelId || parent.guildId !== guildId || parent.isThread?.() !== false ||
-        !permission.known || !permission.allowed) {
+    const originalParent = parent?.id === parentChannelId && parent.guildId === guildId && parent.isThread?.() === false;
+    chargeUnclaimedEnding = parent != null && (!originalParent || permission.known);
+    if (!originalParent || !permission.known || !permission.allowed) {
       throw new Error('The original parent channel is not available for a decision notice');
     }
     const detail = first
@@ -118,7 +120,8 @@ async function sendAnswerNotice(gateway, target, signal, waitForRecoveryOperatio
     outcome = await (direct ? post() : waitForRecoveryOperation(post, signal, deadline()));
   } catch (error) {
     const classified = classifyTransportReceiptError(error);
-    const limit = classifyDiscordRecoveryResponse(error).rateLimit;
+    const { accessRefusal, missingChannel, rateLimit: limit } = classifyDiscordRecoveryResponse(error);
+    chargeUnclaimedEnding ||= accessRefusal || missingChannel;
     const now = Date.now();
     const retryAt = limit
       ? Math.min(Number.MAX_SAFE_INTEGER, now + (limit.retryAfterMs ?? BARE_RATE_LIMIT_WAIT_MS))
@@ -141,7 +144,9 @@ async function sendAnswerNotice(gateway, target, signal, waitForRecoveryOperatio
         let exhausted;
         if (first) exhausted = settleUnrecordedAnswerNotice(state, interactionId, attempt, outcome, skippedRetryAt);
         else if (attempt != null) exhausted = settleEndedAnswerNotice(state, interactionId, attempt, outcome);
-        else if (skippedRetryAt !== undefined) deferUnclaimedEndedAnswerNotice(state, interactionId, Date.now(), skippedRetryAt);
+        else if (skippedRetryAt !== undefined || !chargeUnclaimedEnding) {
+          deferUnclaimedEndedAnswerNotice(state, interactionId, Date.now(), skippedRetryAt ?? outcome.retryAt);
+        }
         else exhausted = recordEndedAnswerLookupFailure(state, interactionId, Date.now(), true, outcome.retryAt);
         if (exhausted) gateway.logger(`Decision click ${interactionId} in deleted thread ${threadId}: could not post the ${kind} answer notice after five tries`);
       }, describeFailure, outcome.retryAt);
