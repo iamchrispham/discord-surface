@@ -10,18 +10,12 @@ function heldThreadWaiting(gateway, threadId) {
   return gateway.autoEnrollments.get(threadId)?.waiting ?? gateway.autoEnrollmentRetries.get(threadId)?.waiting ?? [];
 }
 
-function endHeldThread(gateway, threadId) {
-  heldThreadWaiting(gateway, threadId).length = 0;
-  gateway.autoEnrollmentRetries.delete(threadId);
-}
-
 function discardHeldThread(gateway, threadId, parentChannelId) {
   try {
     gateway.state.transaction(() => {
       const record = readHeldThread(gateway.state, threadId);
       if (record?.parentChannelId === parentChannelId) forgetHeldThread(gateway.state, record);
     });
-    endHeldThread(gateway, threadId);
   } catch (error) {
     gateway.logger(`thread enrollment for ${threadId}: could not discard held message: ${caughtError(error).message}`);
   }
@@ -38,7 +32,7 @@ function pruneHeldThreads(gateway) {
 }
 
 function reconcileHeldMessages(gateway, threadId, parentChannelId, waiting = heldThreadWaiting(gateway, threadId),
-  { message = null, transferred = false } = {}) {
+  { message = null, transferred = false, stopping = false } = {}) {
   const { state } = gateway;
   const dropped = [];
   const result = state.transaction(() => {
@@ -47,10 +41,12 @@ function reconcileHeldMessages(gateway, threadId, parentChannelId, waiting = hel
     const fence = heldBindingFence(transition);
     const record = readHeldThread(state, threadId);
     const ownsHold = record?.parentChannelId === parentChannelId;
+    const enrolled = (ownsHold || waiting.length) &&
+      (state.getBinding(threadId)?.active || state.getThreadEnrollment(threadId));
     let trigger = null;
     if (ownsHold) {
       const eligible = settleHeldThread(state, record, binding, dropped);
-      if (state.getBinding(threadId)?.active || state.getThreadEnrollment(threadId)) {
+      if (enrolled) {
         const remaining = readHeldThread(state, threadId);
         if (remaining) forgetHeldThread(state, remaining);
       } else {
@@ -59,15 +55,17 @@ function reconcileHeldMessages(gateway, threadId, parentChannelId, waiting = hel
         }
       }
     }
-    const rejects = (id, generation) => {
+    const rejects = (id, generation, fromMemory = false) => {
       if (heldMessageRejection(state, parentChannelId, threadId, id)) return true;
+      if (fromMemory && stopping) return false;
       const reason = heldMessageDisposition(id, generation, binding, fence);
       if (!reason) return false;
       const drop = recordHeldDrop(state, threadId, parentChannelId, binding, { id, generation }, reason);
       if (drop) dropped.push(drop);
       return true;
     };
-    const eligible = ownsHold || transferred ? waiting.filter(item => !rejects(item.id, item.binding.generation)) : [];
+    const eligible = !enrolled || transferred
+      ? waiting.filter(item => !rejects(item.id, item.binding.generation, true)) : [];
     const rejected = Boolean(binding?.active && message && rejects(message.id, binding.generation));
     return { binding, transition, eligible, trigger, rejected };
   });
@@ -80,16 +78,12 @@ function reconcileHeldMessages(gateway, threadId, parentChannelId, waiting = hel
 function saveHeldThread(gateway, threadId, binding, message) {
   try {
     const saved = rememberHeldThread(gateway.state, threadId, binding, message.id);
-    if (!saved) return false;
-    if (saved.evicted) {
+    if (saved?.evicted) {
       const { evicted } = saved;
-      endHeldThread(gateway, evicted.threadId);
-      gateway.logger(`thread enrollment for ${threadId}: evicted held thread ${evicted.threadId} at the ${HELD_THREAD_LIMIT}-record limit (earliest message ${evicted.earliest}). Its messages return through thread history.`);
+      gateway.logger(`thread enrollment for ${threadId}: evicted held thread ${evicted.threadId} at the ${HELD_THREAD_LIMIT}-record limit (earliest message ${evicted.earliest}). A restart will not know this hold.`);
     }
-    return true;
   } catch (error) {
     gateway.logger(`thread enrollment for ${threadId}: could not save held message ${message.id}: ${caughtError(error).message}`);
-    return false;
   }
 }
 

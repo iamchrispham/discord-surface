@@ -888,7 +888,7 @@ class DiscordGateway {
     if (pendingOnly && !waiting.length && !trigger) return false;
     if (rejected) return true;
     const operatorMessage = message?.author?.id === operatorId && !message.author.bot && message.guildId === binding.guildId;
-    const saved = operatorMessage && saveHeldThread(this, thread.id, binding, message);
+    if (operatorMessage) saveHeldThread(this, thread.id, binding, message);
     if (this.stopping) return Boolean(message);
     if (!attempt && !this.autoEnrollmentRetries.has(thread.id) &&
         this.autoEnrollments.size + this.autoEnrollmentRetries.size >= AUTO_ENROLLMENT_THREAD_LIMIT) {
@@ -898,7 +898,7 @@ class DiscordGateway {
       }
       return Boolean(message);
     }
-    if (saved) this.holdForEnrollment(thread.id, waiting, message, binding);
+    if (operatorMessage) this.holdForEnrollment(thread.id, waiting, message, binding);
     if (attempt) return true;
     const marker = this.state.ensureAutoEnrollmentMarker(thread.parentId, this.autoEnrollmentSince);
     const selectCutoff = preserved => {
@@ -967,7 +967,7 @@ class DiscordGateway {
   discardStoppedEnrollmentMessages() {
     const release = (threadId, held) => {
       if (!held.length) return;
-      try { reconcileHeldMessages(this, threadId, held[0].binding.channelId, held); }
+      try { reconcileHeldMessages(this, threadId, held[0].binding.channelId, held, { stopping: true }); }
       catch (error) {
         this.logger(`thread enrollment for ${threadId}: could not retire held messages at stop: ${caughtError(error).message}`);
         return;

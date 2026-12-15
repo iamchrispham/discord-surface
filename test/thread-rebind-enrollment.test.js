@@ -114,9 +114,14 @@ test('held enrollment threads share a bound across active and failed attempts', 
   assert.equal(waiting[0].id, messages[0].id);
   for (const message of messages.slice(1)) f.gateway.boundMessage(message);
   assert.equal(f.gateway.autoEnrollments.size + f.gateway.autoEnrollmentRetries.size, 100);
-  assert.deepEqual(waiting, []);
-  assert.equal(f.gateway.autoEnrollmentRetries.has(oldestThreadId), false);
+  assert.deepEqual(waiting.map(item => item.id), [messages[0].id]);
+  assert.equal(f.gateway.autoEnrollmentRetries.has(oldestThreadId), true);
+  assert.ok(f.logs.some(line => line.includes(messages.at(-1).id) && line.includes('is not held')));
   assert.equal(f.logs.filter(line => line.includes(`evicted held thread ${oldestThreadId} `)).length, 1);
+  await settle(f.gateway);
+  assert.equal(f.gateway.autoEnrollmentRetries.has(messages.at(-1).channelId), false);
+  f.listeners.get('threadDelete')(messages[0].channel);
+  f.gateway.boundMessage(messages.at(-1));
   await settle(f.gateway);
   assert.equal(f.gateway.autoEnrollmentRetries.has(messages.at(-1).channelId), true);
 });

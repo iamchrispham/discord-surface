@@ -20,7 +20,7 @@ function fillThreadLimit(f) {
 
 for (const change of ['none', 'unfenced', 'fenced']) {
   for (const restart of [false, true]) {
-    test(`a hold ended at the thread limit with ${change} binding change and restart=${restart}`, OPTIONS, async t => {
+    test(`an evicted record with ${change} binding change and restart=${restart}`, OPTIONS, async t => {
       const f = setup(t);
       f.setActive([]);
       let live = f.reopen();
@@ -52,16 +52,18 @@ for (const change of ['none', 'unfenced', 'fenced']) {
       f.histories.set(f.child.id, [trigger, held, later]);
       intake(f, change === 'fenced' ? later : trigger);
       await drain(live);
-      const expected = change === 'fenced' ? [later] : [trigger, held, later];
+      const drop = !restart && change !== 'none';
+      const expected = change === 'fenced' ? [later] : drop ? [trigger, later] : [trigger, held, later];
       assert.deepEqual(f.dispatched.map(row => [row.id, row.nativeId]),
         expected.map(message => [message.id, binding.nativeId]), f.logs.join('\n'));
-      assert.deepEqual(heldReceipts(live, f.child.id), []);
-      assert.deepEqual(retainedInMemory, []);
+      assert.deepEqual(heldReceipts(live, f.child.id).map(row => [row.discordId, row.reason]),
+        drop ? [[held.id, change === 'fenced' ? 'before-intake-cutoff' : 'held-binding-generation-changed']] : []);
+      assert.deepEqual(retainedInMemory, [held.id]);
     });
   }
 }
 
-test('an evicted in-flight hold cannot supply the enrollment cutoff', OPTIONS, async t => {
+test('an in-flight hold supplies the enrollment cutoff after eviction', OPTIONS, async t => {
   const f = setup(t);
   f.setActive([]);
   const live = f.reopen();
@@ -85,14 +87,82 @@ test('an evicted in-flight hold cannot supply the enrollment cutoff', OPTIONS, a
   assert.equal(readHeldThread(live.state, f.child.id), null);
   finish.resolve();
   await drain(live);
-  assert.equal(live.state.getThreadEnrollment(f.child.id), null);
-  assert.deepEqual(waiting, []);
-  assert.deepEqual(f.dispatched, []);
+  assert.ok(live.state.getThreadEnrollment(f.child.id));
+  assert.deepEqual(waiting.map(item => item.id), [old.id]);
+  assert.deepEqual(f.dispatched.map(item => item.id), [old.id]);
 });
+
+for (const loss of ['eviction', 'failed save']) {
+  for (const marker of ['2010', '1990']) {
+    for (const [change, order] of [
+      ['unchanged', 'live'],
+      ['unfenced', 'live'],
+      ['unchanged', 'restart-before-change'],
+      ['unfenced', 'restart-before-change'],
+      ['unfenced', 'change-before-restart']
+    ]) {
+      test(`missing record by ${loss}, marker ${marker}, ${change}, ${order}`, OPTIONS, async t => {
+        const f = setup(t, {}, {}, marker);
+        f.setActive([]);
+        let live = f.reopen();
+        await live.start();
+        const [held, wake, later] = (loss === 'eviction' ? ['3001', '4001', '4002'] : ['2021', '2030', '2031'])
+          .map(id => f.message(id));
+        const restore = failChildLookup(f);
+        if (loss === 'failed save') {
+          live.state.db.exec(`CREATE TEMP TRIGGER refuse_held_save BEFORE INSERT ON meta
+            WHEN NEW.key = 'held-thread:2000' BEGIN SELECT RAISE(FAIL, 'simulated hold write failure'); END`);
+        }
+        intake(f, held);
+        await drain(live);
+        if (loss === 'eviction') {
+          fillThreadLimit(f);
+          await drain(live);
+        } else {
+          live.state.db.exec('DROP TRIGGER refuse_held_save');
+          assert.ok(f.logs.some(line => line.includes('simulated hold write failure')));
+        }
+        assert.equal(readHeldThread(live.state, f.child.id), null);
+        assert.equal(live.state.getThreadEnrollment(f.child.id), null);
+        restore();
+
+        if (order === 'restart-before-change') await live.gateway.stop();
+        let binding = live.state.getBinding(f.parent.id);
+        const heldGeneration = binding.generation;
+        if (change === 'unfenced') {
+          binding = live.state.rebind({ ...binding, nativeId: SUCCESSOR }, { intakeCutoff: null });
+          assert.equal(binding.generation, heldGeneration + 1);
+          assert.equal(live.state.getThreadBindingTransition(binding)?.intakeCutoff ?? null, null);
+          live.state.ensureAutoEnrollmentMarker(f.parent.id, marker);
+        }
+        if (order === 'change-before-restart') await live.gateway.stop();
+        if (order !== 'live') {
+          live = f.reopen();
+          await live.start();
+        }
+
+        f.histories.set(f.child.id, [held, wake, later]);
+        intake(f, wake);
+        await drain(live);
+        const dropped = change === 'unfenced' && order === 'live';
+        const includesHeld = !dropped && (order === 'live' || marker === '1990');
+        const deliveries = f.dispatched.map(row => [row.id, row.generation]);
+        const receipts = heldReceipts(live, f.child.id).map(row =>
+          [row.discordId, row.reason, row.heldGeneration, row.generation]);
+        assert.deepEqual(deliveries,
+          (includesHeld ? [held, wake, later] : [wake, later]).map(message => [message.id, binding.generation]),
+          f.logs.filter(line => line.includes(f.child.id)).join('\n'));
+        assert.deepEqual(receipts, dropped ?
+          [[held.id, 'held-binding-generation-changed', heldGeneration, binding.generation]] : []);
+        if (order !== 'live') t.diagnostic(JSON.stringify({ deliveries, receipts }));
+      });
+    }
+  }
+}
 
 for (const ending of ['unreadable record', 'disqualification', 'parent clear']) {
   for (const restart of [false, true]) {
-    test(`${ending} returns a former hold to history with restart=${restart}`, OPTIONS, async t => {
+    test(`${ending} leaves only live generation evidence with restart=${restart}`, OPTIONS, async t => {
       const f = setup(t);
       f.setActive([]);
       const old = f.message('2021');
@@ -119,8 +189,8 @@ for (const ending of ['unreadable record', 'disqualification', 'parent clear']) 
       intake(f, trigger);
       await drain(live);
       assert.deepEqual(f.dispatched.map(message => [message.id, message.nativeId]),
-        [[trigger.id, SUCCESSOR], [old.id, SUCCESSOR]]);
-      assert.deepEqual(heldReceipts(live, f.child.id), []);
+        restart ? [[trigger.id, SUCCESSOR], [old.id, SUCCESSOR]] : [[trigger.id, SUCCESSOR]]);
+      assert.deepEqual(heldReceipts(live, f.child.id).map(row => row.discordId), restart ? [] : [old.id]);
     });
   }
 }

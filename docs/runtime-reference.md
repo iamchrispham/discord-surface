@@ -58,10 +58,10 @@ keep their records until they are found again or the store needs the slot. The G
 records for confirmed deletions, disqualified threads, and unbound parents. It also discards
 unreadable records, including invalid JSON, invalid fields and empty thread IDs, and logs the
 record key without its contents. The current binding fence still excludes older messages.
-A binding change without a recorded fence drops messages held under the previous generation,
-including after a Gateway restart. An older restart record with no generation cannot authorize
-delivery across an unfenced change. Older records that contain only the first and last held
-IDs can record a discarded range.
+A binding change without a recorded fence drops messages held under the previous generation
+while the Gateway runs. After a restart the same rule applies to messages with a saved hold.
+An older restart record with no generation cannot authorize delivery across an unfenced change.
+Older records that contain only the first and last held IDs can record a discarded range.
 
 Rebind and handoff post a short-lived Discord message as a fence. The command has 30 seconds
 from Discord login to read the channel, post the fence and check any required history.
@@ -197,16 +197,22 @@ the drops and clears the saved holds. The receipts also keep the messages from r
 a later binding through memory or history.
 
 A thread holds at most 100 messages in memory. The Gateway logs messages past that limit and
-can read them from Discord history. The store holds at most 100 restart records. At capacity,
-a new thread's record replaces the one whose latest message has the oldest ID. The Gateway ends
-that thread's in-memory hold and logs the removal. Later enrollment reads eligible messages
-from Discord history, with or without a restart. Those messages lose their held-generation
-protection when a binding change records no fence. A recorded fence still limits history.
-Updating a thread's existing record leaves the other records in place. If a write fails,
-the Gateway logs it and leaves the unsaved message in Discord history. When 100 outstanding threads
-hold memory slots, it schedules a discovery scan for that parent.
-An older thread without a restart record can miss its first message if the eventual
-enrollment cutoff excludes it. Once enrollment commits, the thread's history cursor takes over and repeated Discord
+can read them from Discord history. The store holds at most 100 restart records. When a 101st
+thread needs a record, its record replaces the one whose latest message has the oldest ID.
+The Gateway logs the eviction or any failed save and keeps messages already held in memory
+with their original generation. Updating an existing record leaves the other records in place.
+When 100 outstanding threads hold memory slots, an additional thread's message schedules a
+discovery scan for that parent.
+
+After a restart, a message whose record was evicted or never saved follows the ordinary
+thread history rules. Its previous generation is unavailable unless a drop was already
+recorded. An older thread can miss the message if the later enrollment cutoff excludes it.
+Otherwise, the history read can deliver it to the successor after a binding change without
+a recorded fence, while a Gateway that kept running would drop it. No command makes such a
+change. This difference requires a restart, an evicted or failed save, and a binding change
+without a recorded fence. A recorded fence still limits history.
+
+Once enrollment commits, the thread's history cursor takes over and repeated Discord
 events for messages already taken in are deduplicated. Recovery after a restart depends on Discord
 history returning the held message. Threads created by anyone
 else or by a bot, private threads, forum posts, and threads under an unbound or inactive channel
