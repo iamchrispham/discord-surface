@@ -96,22 +96,38 @@ test('two bindings failing on the same poll each log their wake failure', t => {
   ]);
 });
 
+// Walk explicit invocations in the timer and its inline guards. The walk cannot see
+// calls hidden in helpers or getters, or tell whether a branch executes at runtime.
 test('every external job in the poll has its own guard', () => {
   const file = ts.createSourceFile('poll.js', `class Gateway { ${schedulePoll} }`, ts.ScriptTarget.Latest, true);
   const method = file.statements[0].members[0];
   const timer = method.body.statements.find(statement => ts.isVariableStatement(statement))
     .declarationList.declarations[0].initializer;
+  const localCalls = new Set(['this.schedulePendingHandoffRecoveryPoll', 'Array.isArray', 'pendingHandoffChannels.add']);
   const unguarded = [];
-  function visit(node) {
+  const invalidGuards = [];
+  function visit(node, jobs) {
     if (ts.isCallExpression(node)) {
       const callee = node.expression;
-      if (ts.isCallExpression(callee) && callee.expression.getText() === 'guardListener') return;
-      if (!['this.schedulePendingHandoffRecoveryPoll', 'Array.isArray'].includes(callee.getText())) {
-        unguarded.push(callee.getText());
+      if (ts.isCallExpression(callee) && callee.expression.getText() === 'guardListener') {
+        const [label, callback] = callee.arguments;
+        assert.equal(jobs, unguarded, 'jobs must not share an enclosing guard');
+        assert.ok(callback && ts.isArrowFunction(callback), 'expected an inline guarded job');
+        const guardedJobs = [];
+        visit(callback, guardedJobs);
+        if (guardedJobs.length !== 1) invalidGuards.push({ label: label.getText(), jobs: guardedJobs });
+        for (const argument of [label, ...callee.arguments.slice(2), ...node.arguments]) visit(argument, jobs);
+        return;
       }
+      if (!localCalls.has(callee.getText())) jobs.push(callee.getText());
+    } else if (ts.isNewExpression(node) && node.expression.getText() !== 'Set') {
+      jobs.push(`new ${node.expression.getText()}`);
+    } else if (ts.isTaggedTemplateExpression(node)) {
+      jobs.push(node.tag.getText());
     }
-    ts.forEachChild(node, visit);
+    ts.forEachChild(node, child => visit(child, jobs));
   }
-  visit(timer.arguments[1]);
+  visit(timer.arguments[1], unguarded);
   assert.deepEqual(unguarded, []);
+  assert.deepEqual(invalidGuards, []);
 });
