@@ -560,7 +560,11 @@ after a miss and doubles the wait after each miss up to 60 seconds. A found file
 root or a rebound session resets the schedule. At the ceiling, a miss schedules the next
 search 60 seconds later. When a search finds the file, it wakes every waiting observer immediately.
 When the last observer leaves or the session is rebound, any pending search retires at once.
-A new observer can start a search immediately. The retired read's eventual result is discarded.
+A retired search may still have a filesystem request pending. Each Gateway has two places
+for transcript searches, and a retired search holds its place until the request returns and
+any open handles close. A folder can be searched immediately when a place is free. When
+retired searches hold both places, observers wait for the next scheduled retry with a free
+place. The Gateway discards results from retired searches.
 
 After a transcript has been missing for more than a minute, `status` and `status --all`
 show it under `readiness.missingTranscripts`, with the provider, native ID, root, first missing
@@ -571,6 +575,11 @@ if no search is due, and at Gateway stop. Startup clears the saved records. If a
 Gateway starts on the same store, the Gateway still watching a missing session restores
 its record at its next search. Restore the original transcript at this root if available.
 If the session is gone, no recover command settles an already-submitted message.
+
+When both places are held by retired searches, a blocked search appears in both status
+commands with a note that a session folder is not answering. Its search count only increases
+when a search runs. Check that the session folders are reachable from the Gateway host.
+The Gateway retries automatically and restores the ordinary guidance when the search resumes.
 
 When recovery cannot record an answer from a deleted thread, both `status` and `status --all`
 include it in `failedDeletedDecisionAnswers` while the click's original binding is active.

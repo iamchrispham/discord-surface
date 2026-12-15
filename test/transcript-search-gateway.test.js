@@ -257,6 +257,66 @@ test('both status modes count pending messages, and disconnect and stop preserve
   assert.equal(state.countMessagesByState().submitted, 2);
 });
 
+test('both status modes show a folder held at the search cap until its next search', { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: START });
+  const { dir, state, root, gateway } = fixture(t);
+  const second = path.join(dir, 'second');
+  const third = path.join(dir, 'third');
+  fs.mkdirSync(second);
+  fs.mkdirSync(third);
+  const pending = new Map();
+  const calls = [];
+  const open = fs.promises.opendir;
+  t.mock.method(fs.promises, 'opendir', dir => {
+    if (dir === root || dir === second) return new Promise(resolve => pending.set(dir, resolve));
+    if (dir === third) {
+      calls.push(Date.now());
+      return { read: async () => null, close: async () => {} };
+    }
+    return open(dir);
+  });
+
+  seedSubmitted(state, 2);
+  await gateway.reconcilePending(undefined, { allowPaused: true, readyOnly: true });
+  await flush();
+  const move = state.db.prepare('UPDATE bindings SET session_root=? WHERE channel_id=?');
+  for (const nextRoot of [second, third]) {
+    move.run(nextRoot, CHANNEL);
+    t.mock.timers.tick(250);
+    await flush();
+  }
+  assert.equal(pending.size, 2);
+  assert.deepEqual(calls, []);
+
+  for (const all of [false, true]) {
+    const [held] = (await cliReadiness(t, state, all)).missingTranscripts ?? [];
+    assert.equal(held?.root, third);
+    assert.equal(held.searches, 0);
+    assert.equal(held.submitted, 2);
+    assert.match(held.action, /session folder is not answering/i);
+    assert.match(held.action, /reachable from the Gateway host/i);
+  }
+  await simulateFirstMinute(t);
+  const [stillHeld] = (await cliReadiness(t, state, false)).missingTranscripts;
+  assert.equal(stillHeld.searches, 0);
+  assert.deepEqual(calls, []);
+
+  pending.get(root)({ close: async () => {} });
+  await flush();
+  const due = Date.parse(stillHeld.nextSearchAt);
+  t.mock.timers.tick(due - Date.now() - 1);
+  await flush();
+  assert.deepEqual(calls, []);
+  t.mock.timers.tick(1);
+  await flush();
+  assert.deepEqual(calls, [due]);
+  for (const all of [false, true]) {
+    const [ordinary] = (await cliReadiness(t, state, all)).missingTranscripts;
+    assert.equal(ordinary.searches, 1);
+    assert.match(ordinary.action, /^Restore the original transcript/);
+  }
+});
+
 test('startup retires a saved fact for a now healthy session', { timeout: 5000 }, async t => {
   const { state, root, gateway, secretFile } = fixture(t);
   seedSubmitted(state, 1);

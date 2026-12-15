@@ -136,15 +136,19 @@ test('one observer can leave a shared scan, and same-root rebound replaces it im
   await flush();
   assert.equal(calls[0].signal.aborted, true);
   assert.deepEqual(calls.map(({ id, root }) => [id, root]), [
-    [ID, '/test/sessions'], [ID, '/test/sessions'], [OTHER_ID, '/test/sessions'], [ID, '/test/relocated']
+    [ID, '/test/sessions'], [ID, '/test/sessions']
   ]);
   calls[0].resolve('/test/sessions/stale.jsonl');
   await flush();
   assert.equal(rebound.file, null);
-  assert.equal(calls.length, 4);
+  assert.deepEqual(calls.map(({ id, root }) => [id, root]), [
+    [ID, '/test/sessions'], [ID, '/test/sessions'], [OTHER_ID, '/test/sessions']
+  ]);
   calls[1].resolve('/test/sessions/current.jsonl');
   assert.equal(await cursorProbe, '/test/sessions/current.jsonl');
   await flush();
+  assert.equal(calls.length, 4);
+  assert.equal(calls[3].root, '/test/relocated');
   assert.equal(rebound.file, '/test/sessions/current.jsonl');
   for (const watch of watches.slice(1)) watch.release();
   rebound.release();
@@ -154,6 +158,72 @@ test('one observer can leave a shared scan, and same-root rebound replaces it im
     assert.equal(call.signal.aborted, true);
     call.resolve(null);
   }
+});
+
+test('retired filesystem requests leave at most two opens pending across three folders', { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 0 });
+  const search = new TranscriptSearch();
+  t.after(() => search.close());
+  const [first, second, third, healthy] = Array.from({ length: 4 }, () => fixture(t));
+  const thirdId = '33333333-3333-3333-3333-333333333333';
+  const healthyId = '44444444-4444-4444-4444-444444444444';
+  const healthyFile = writeSession(healthy, healthyId);
+  const blocked = new Set([first, second, third]);
+  const pending = new Map();
+  const requests = [];
+  const open = fs.promises.opendir;
+  t.mock.method(fs.promises, 'opendir', dir => {
+    if (!blocked.has(dir)) return open(dir);
+    requests.push({ dir, time: Date.now() });
+    return new Promise(resolve => {
+      pending.set(dir, () => {
+        pending.delete(dir);
+        resolve({
+          read: async () => assert.fail('retired search read a late handle'),
+          close: async () => {}
+        });
+      });
+    });
+  });
+  const retire = async (id, root) => {
+    const watch = search.follow(id, root);
+    await flush();
+    watch.release();
+    await watch.firstSearch;
+  };
+
+  await retire(ID, first);
+  const ready = search.follow(healthyId, healthy);
+  await ready.firstSearch;
+  assert.equal(ready.file, healthyFile);
+  assert.equal(Date.now(), 0);
+  ready.release();
+  await retire(OTHER_ID, second);
+
+  const waiting = [search.follow(thirdId, third), search.follow(thirdId, third)];
+  const sameFolder = search.follow(ID, first);
+  await flush();
+  for (let elapsed = 0; elapsed < 600_000; elapsed += 250) {
+    t.mock.timers.tick(250);
+    await flush();
+  }
+  assert.equal(requests.length, 2, 'only two directory opens can remain pending');
+  assert.deepEqual(requests, [{ dir: first, time: 0 }, { dir: second, time: 0 }]);
+  assert.equal(pending.size, 2);
+  assert.ok(waiting.every(watch => watch.file === null));
+  sameFolder.release();
+
+  pending.get(first)();
+  await flush();
+  assert.equal(pending.size, 1);
+  t.mock.timers.tick(3_749);
+  await flush();
+  assert.equal(requests.length, 2);
+  t.mock.timers.tick(1);
+  await flush();
+  assert.deepEqual(requests.at(-1), { dir: third, time: 603_750 });
+  assert.equal(pending.size, 2);
+  for (const watch of waiting) watch.release();
 });
 
 test('a hung directory open leaves no live scan and a successor finds the restored file immediately', { timeout: 3000 }, async t => {
@@ -178,6 +248,10 @@ test('a hung directory open leaves no live scan and a successor finds the restor
     }, { timers: 0, leases: 0, liveScans: 0 });
     assert.equal(entries.length, 0);
     await watch.firstSearch;
+    if (count < 4) {
+      pendingOpens[count - 1]({ close: async () => {} });
+      await flush();
+    }
   }
 
   const file = writeSession(root, ID);
@@ -186,7 +260,7 @@ test('a hung directory open leaves no live scan and a successor finds the restor
   await restored.firstSearch;
   assert.equal(restored.file, file);
   let lateCloses = 0;
-  pendingOpens[0]({
+  pendingOpens.at(-1)({
     read: async () => assert.fail('retired search read a late directory handle'),
     close: async () => { lateCloses++; }
   });
@@ -251,6 +325,42 @@ test('entries arriving after a scan was aborted are left unread', { timeout: 300
   await flush();
   assert.equal(inspected, 0);
   assert.equal(closed, 1);
+});
+
+test('a retired read keeps its place until its directory handle closes', { timeout: 3000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 0 });
+  const search = new TranscriptSearch();
+  t.after(() => search.close());
+  const [first, second, waiting] = Array.from({ length: 3 }, () => fixture(t));
+  const firstRead = Promise.withResolvers();
+  const firstClose = Promise.withResolvers();
+  const secondOpen = Promise.withResolvers();
+  const opens = [];
+  t.mock.method(fs.promises, 'opendir', dir => {
+    opens.push(dir);
+    if (dir === first) return { read: () => firstRead.promise, close: () => firstClose.promise };
+    if (dir === second) return secondOpen.promise;
+    return { read: async () => null, close: async () => {} };
+  });
+  for (const root of [first, second]) {
+    const watch = search.follow(ID, root);
+    await flush();
+    watch.release();
+    await watch.firstSearch;
+  }
+  const watch = search.follow(ID, waiting);
+  firstRead.resolve(null);
+  await flush();
+  t.mock.timers.tick(250);
+  await flush();
+  assert.deepEqual(opens, [first, second]);
+
+  firstClose.resolve();
+  await flush();
+  t.mock.timers.tick(500);
+  await flush();
+  assert.deepEqual(opens, [first, second, waiting]);
+  watch.release();
 });
 
 test('missing roots, unreadable or disappearing entries, and directory symlinks leave discovery usable', { timeout: 2000 }, async t => {

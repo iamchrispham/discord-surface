@@ -1,5 +1,6 @@
 import * as path from 'node:path';
 import { findCodexSessionFileAsync, matchesTranscriptFile } from '../native-transcript';
+import { TranscriptSearchCapacity } from './transcript-search-capacity';
 
 const { scheduleTimeout, guardListener } = require('../../src/scheduled-callback') as {
   scheduleTimeout: (label: string, callback: () => void, delay: number, logger?: (line: string) => void) => NodeJS.Timeout;
@@ -17,6 +18,7 @@ export interface MissingTranscript {
   since: number;
   searches: number;
   nextSearchAt: number;
+  heldBack?: true;
 }
 
 export interface TranscriptBinding {
@@ -36,6 +38,7 @@ interface Entry {
   delay: number;
   nextSearchAt: number;
   reported: boolean;
+  heldBack?: true;
   timer?: NodeJS.Timeout;
   controller?: AbortController;
   searching?: Promise<void>;
@@ -60,6 +63,7 @@ export class TranscriptSearch {
   private readonly entries = new Map<string, Entry>();
   private readonly dispatchFiles = new Map<string, DispatchFile>();
   private readonly pendingFactRemovals = new Set<string>();
+  private readonly capacity = new TranscriptSearchCapacity();
   private factRemovalTimer?: NodeJS.Timeout;
   private closed = false;
   private readonly report: (value: { key: string; fact: MissingTranscript | null }) => boolean | undefined;
@@ -175,6 +179,16 @@ export class TranscriptSearch {
     this.removeFact(key);
   }
 
+  private publishFact(key: string, entry: Entry): void {
+    this.forgetFactRemoval(key);
+    entry.reported = true;
+    const { nativeId, root, since, searches, nextSearchAt, heldBack } = entry;
+    this.report({
+      key,
+      fact: { provider: 'codex', nativeId, root, since, searches, nextSearchAt, ...(heldBack && { heldBack }) }
+    });
+  }
+
   private removeFact(key: string): void {
     if (this.report({ key, fact: null })) {
       this.forgetFactRemoval(key);
@@ -203,12 +217,16 @@ export class TranscriptSearch {
     const controller = entry.controller;
     entry.controller = undefined;
     entry.searching = undefined;
-    controller?.abort();
+    if (controller) {
+      controller.abort();
+      this.capacity.notify();
+    }
     entry.file = null;
     entry.since = Date.now();
     entry.searches = 0;
     entry.delay = FIRST_RETRY_MS;
     entry.nextSearchAt = 0;
+    entry.heldBack = undefined;
     this.clearFact(key, entry);
   }
 
@@ -223,17 +241,20 @@ export class TranscriptSearch {
     if (this.pendingFactRemovals.has(key)) this.removeFact(key);
     const controller = new AbortController();
     entry.controller = controller;
-    entry.searches++;
     const { nativeId, root } = entry;
     const find = this.find;
     let abort: () => void;
-    const result = new Promise<string | null>(resolve => {
+    const result = new Promise<string | null | undefined>(resolve => {
       abort = () => resolve(null);
       controller.signal.addEventListener('abort', abort, { once: true });
-      Promise.resolve().then(() => {
-        if (controller.signal.aborted) return null;
+      Promise.resolve().then(() => this.capacity.run(controller.signal, () => {
+        entry.searches++;
+        if (entry.heldBack) {
+          entry.heldBack = undefined;
+          this.publishFact(key, entry);
+        }
         return find(nativeId, root, controller.signal);
-      }).then(resolve, abort);
+      })).then(resolve, abort);
     });
     entry.searching = result
       .then(file => {
@@ -241,7 +262,7 @@ export class TranscriptSearch {
         if (entry.controller !== controller) return;
         entry.controller = undefined;
         entry.searching = undefined;
-        entry.file = file;
+        entry.file = file ?? null;
         if (file) {
           if (entry.timer) clearTimeout(entry.timer);
           entry.timer = undefined;
@@ -253,7 +274,11 @@ export class TranscriptSearch {
           entry.nextSearchAt = Date.now() + entry.delay;
           entry.delay = Math.min(entry.delay * 2, MAX_RETRY_MS);
         }
-        this.advance(key, entry, true);
+        if (file === undefined) {
+          entry.heldBack = true;
+          this.publishFact(key, entry);
+        }
+        this.advance(key, entry, file !== undefined);
       });
   }
 
@@ -261,17 +286,7 @@ export class TranscriptSearch {
     if (entry.timer || entry.searching || entry.file) return;
     const now = Date.now();
     const reportAt = entry.since + REPORT_AFTER_MS + 1;
-    if (now >= reportAt && (!entry.reported || updateFact)) {
-      this.forgetFactRemoval(key);
-      entry.reported = true;
-      this.report({
-        key,
-        fact: {
-          provider: 'codex', nativeId: entry.nativeId, root: entry.root, since: entry.since,
-          searches: entry.searches, nextSearchAt: entry.nextSearchAt
-        }
-      });
-    }
+    if (now >= reportAt && (!entry.reported || updateFact)) this.publishFact(key, entry);
     if (now >= entry.nextSearchAt) {
       this.startSearch(key, entry, true);
       return;

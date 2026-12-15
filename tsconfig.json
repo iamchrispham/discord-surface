@@ -29,6 +29,7 @@
     "src/native/claude-provider.ts",
     "src/native/observation.ts",
     "src/native/transcript-search.ts",
+    "src/native/transcript-search-capacity.ts",
     "src/native/final-answer.ts",
     "src/native/contracts.ts",
     "src/native/claude-identity.ts",

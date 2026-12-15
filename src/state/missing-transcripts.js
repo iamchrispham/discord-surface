@@ -4,6 +4,7 @@ const path = require('node:path');
 
 const PREFIX = 'missing-transcript:';
 const ADVICE = 'Restore the original transcript at this root if available, since no recover command settles an already-submitted message from a lost session.';
+const HELD_BACK_ADVICE = 'A session folder is not answering. Check that the folder is reachable from the Gateway host. The Gateway will retry automatically.';
 
 function writeMissingTranscript(state, key, fact) {
   if (!state.db) return;
@@ -27,7 +28,7 @@ function listMissingTranscripts(state, bindings, submittedState, unreadable) {
   return rows.flatMap(row => {
     try {
       const fact = JSON.parse(row.value);
-      const { provider, nativeId, root, since, searches, nextSearchAt } = fact;
+      const { provider, nativeId, root, since, searches, nextSearchAt, heldBack } = fact;
       const matching = activeBindings.filter(binding => binding.provider === provider &&
         binding.nativeId === nativeId && (!binding.sessionRoot || path.resolve(binding.sessionRoot) === root));
       const submitted = matching.reduce((count, binding) => count +
@@ -36,7 +37,7 @@ function listMissingTranscripts(state, bindings, submittedState, unreadable) {
       return [{
         provider, nativeId, root, searches, submitted,
         since: new Date(since).toISOString(), nextSearchAt: new Date(nextSearchAt).toISOString(),
-        action: ADVICE
+        action: heldBack === true ? HELD_BACK_ADVICE : ADVICE
       }];
     } catch (error) {
       const { caughtError } = require('../discord/recovery-fetch');

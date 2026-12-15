@@ -28,7 +28,12 @@ export interface ValidationOptions {
   deadline?: number;
 }
 
-type RawValidationOptions = ValidationOptions | AbortSignal | undefined;
+interface ScanOptions extends ValidationOptions {
+  complete?: boolean;
+  drainOnAbort?: boolean;
+}
+
+type RawValidationOptions = ScanOptions | AbortSignal | undefined;
 
 export interface CodexSessionIdentity {
   file: string;
@@ -69,11 +74,11 @@ function walk(dir: string, result: string[] = [], depth = 0): string[] {
   return result;
 }
 
-function normalizeValidationOptions(options: RawValidationOptions = {}): ValidationOptions {
+function normalizeValidationOptions(options: RawValidationOptions = {}): ScanOptions {
   if (options && 'aborted' in options && typeof options.aborted === 'boolean' && typeof options.addEventListener === 'function') {
     return { signal: options as AbortSignal };
   }
-  return (options || {}) as ValidationOptions;
+  return (options || {}) as ScanOptions;
 }
 
 function validationError(kind: RecoveryKind, message: string): Error & { recoveryKind: RecoveryKind } {
@@ -94,6 +99,7 @@ function assertValidationActive(rawOptions: RawValidationOptions = {}): void {
 
 async function readSessionHeaderAsync(file: string, rawOptions: RawValidationOptions = {}): Promise<string> {
   const options = normalizeValidationOptions(rawOptions);
+  const ioSignal = options.drainOnAbort ? undefined : options.signal;
   let handle: fs.promises.FileHandle | null = null;
   let closePromise: Promise<void> | null = null;
   const closeHandle = (): Promise<void> => {
@@ -102,13 +108,13 @@ async function readSessionHeaderAsync(file: string, rawOptions: RawValidationOpt
     return closePromise || Promise.resolve();
   };
   let onAbort: (() => void) | undefined;
-  const abortPromise: Promise<never> | null = options.signal ? new Promise((_, reject) => {
+  const abortPromise: Promise<never> | null = ioSignal ? new Promise((_, reject) => {
     onAbort = () => {
       closeHandle();
       reject(validationError(CODEX_VALIDATION_KINDS.STOPPED, 'Codex transcript validation was stopped'));
     };
-    if (options.signal?.aborted) onAbort();
-    else options.signal?.addEventListener('abort', onAbort, { once: true });
+    if (ioSignal.aborted) onAbort();
+    else ioSignal.addEventListener('abort', onAbort, { once: true });
   }) : null;
   const guarded = <T>(operation: Promise<T>): Promise<T> => abortPromise
     ? Promise.race([operation, abortPromise]) as Promise<T>
@@ -116,7 +122,7 @@ async function readSessionHeaderAsync(file: string, rawOptions: RawValidationOpt
   try {
     const opening = fs.promises.open(file, 'r');
     opening.then(candidate => {
-      if (options.signal?.aborted) candidate.close().catch(() => undefined);
+      if (ioSignal?.aborted) candidate.close().catch(() => undefined);
     }, () => undefined);
     handle = await guarded(opening);
     assertValidationActive(options);
@@ -147,9 +153,9 @@ async function readSessionHeaderAsync(file: string, rawOptions: RawValidationOpt
     }
     return Buffer.concat(parts).toString('utf8');
   } finally {
-    if (options.signal && onAbort) options.signal.removeEventListener('abort', onAbort);
+    if (onAbort) ioSignal?.removeEventListener('abort', onAbort);
     const closing = closeHandle();
-    if (!options.signal?.aborted) await closing;
+    if (!ioSignal?.aborted) await closing;
   }
 }
 
@@ -205,10 +211,6 @@ async function openDirectoryWithAbort(dir: string, signal?: AbortSignal): Promis
   }
 }
 
-interface ScanOptions extends ValidationOptions {
-  complete?: boolean;
-}
-
 async function closeDirectoryWithDeadline(handle: fs.Dir, options: ScanOptions | null, signal?: AbortSignal): Promise<void> {
   const closing = Promise.resolve().then(() => handle.close());
   closing.catch(() => {
@@ -225,6 +227,7 @@ async function closeDirectoryWithDeadline(handle: fs.Dir, options: ScanOptions |
 export async function* walkAsync(dir: string, depth = 0, rawOptions: RawValidationOptions = undefined): AsyncGenerator<string> {
   const scan: ScanOptions | null = rawOptions ? normalizeValidationOptions(rawOptions) : null;
   const deadline = scan?.deadline;
+  const ioSignal = scan?.drainOnAbort ? undefined : scan?.signal;
   const limitReached = () => scan && scan.deadline !== undefined && Date.now() >= scan.deadline;
   if (scan) assertValidationActive(scan);
   if (depth > 5 || limitReached()) return;
@@ -232,13 +235,13 @@ export async function* walkAsync(dir: string, depth = 0, rawOptions: RawValidati
   try {
     handle = deadline !== undefined
       ? await openDirectoryWithDeadline(dir, deadline)
-      : await openDirectoryWithAbort(dir, scan?.signal);
+      : await openDirectoryWithAbort(dir, ioSignal);
     for (;;) {
       if (scan) assertValidationActive(scan);
       if (limitReached()) return;
       const entry = deadline !== undefined
         ? await awaitWithDeadline(() => handle!.read(), deadline)
-        : await waitForDirectoryIO(handle.read(), scan?.signal);
+        : await waitForDirectoryIO(handle.read(), ioSignal);
       if (scan) assertValidationActive(scan);
       if (!entry) break;
       const full = path.join(dir, entry.name);
@@ -250,7 +253,7 @@ export async function* walkAsync(dir: string, depth = 0, rawOptions: RawValidati
     if (recoveryKind(error)) throw error;
     return;
   } finally {
-    if (handle) await closeDirectoryWithDeadline(handle, deadline === undefined ? null : scan, scan?.signal);
+    if (handle) await closeDirectoryWithDeadline(handle, deadline === undefined ? null : scan, ioSignal);
   }
 }
 
@@ -265,9 +268,11 @@ async function* sessionCandidates(nativeId: string, root: string, options: RawVa
 }
 
 export async function findCodexSessionFileAsync(nativeId: string, root: string, signal: AbortSignal): Promise<string | null> {
-  for await (const file of sessionCandidates(nativeId, root, { signal })) {
+  // The caller retires observers immediately but reserves capacity until filesystem cleanup ends.
+  const options = { signal, drainOnAbort: true };
+  for await (const file of sessionCandidates(nativeId, root, options)) {
     try {
-      if (matchesSessionHeader(await readSessionHeaderAsync(file, { signal }), nativeId)) return file;
+      if (matchesSessionHeader(await readSessionHeaderAsync(file, options), nativeId)) return file;
     } catch {
       assertValidationActive(signal);
     }
