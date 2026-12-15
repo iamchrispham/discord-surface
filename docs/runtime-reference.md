@@ -82,8 +82,9 @@ the change is saved. This applies to held messages, late arrivals and history. A
 transition without a recorded fence uses the marker and the first eligible live message.
 The Gateway drops each held message at or before the fence, including on a same-session
 rebind. A drop leaves a log entry and an `intake-rejected` receipt with the message, parent
-channel, thread, held and current generations, and reason. History recovery uses the
-receipt to exclude that message. The message stays in Discord, and the operator can send
+channel, thread, held and current generations, and reason. History recovery and
+repeated events use that receipt to exclude the message without recording another rejection.
+The message stays in Discord, and the operator can send
 it again. The Gateway sends no notice to the thread. If
 eligible messages belong to a discoverable thread, the binding change wakes the Gateway and
 it reads that parent's active threads and their history without waiting for another Discord
