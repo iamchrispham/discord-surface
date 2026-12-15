@@ -8,7 +8,7 @@ const { AGENT_ATTACHMENT_FILENAME, normalizeAgentMessage } = require('../agent-a
 const { ACK_WAITING, acknowledgmentCommand } = require('../acknowledgment');
 const { codexPrompt, dispatchAndObserve, agentCompletionCommand, isCodexWatcherNotice, watcherNoticeCompletionCommand, observeSubmitted, untilStored } = require('../native');
 const { readInitialCursorAsync } = require('../../dist/native/observation');
-const { TranscriptSearch } = require('../../dist/native/transcript-search');
+const { TranscriptSearch, TranscriptSearchTimeout } = require('../../dist/native/transcript-search');
 const { clearMissingTranscripts, writeMissingTranscript } = require('../state/missing-transcripts');
 const { MESSAGE_STATES, READINESS, RECOVERY_LIMITS } = require('../state');
 const { COURIER_OUTCOME_REASONS, COURIER_OUTCOMES, COURIER_RESULT_STATUSES, courierPromptLimit, isCourierOriginAllowed } = require('../state/courier-route');
@@ -139,7 +139,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
       ownerEntry.dispatchBlocked = true;
     } finally {
       // A refusal must reach the follow-up even when these reads throw, or the queued timed retry sends it again.
-      if (outcome.attempted) {
+      if (outcome.attempted || outcome.error instanceof TranscriptSearchTimeout) {
         try { onNotSubmitted?.(message, outcome); } catch {}
       }
     }
@@ -183,9 +183,15 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
 
   async function dispatchAtCourierBoundary(message, _parentProvider, dispatchOptions, selected) {
     const binding = state.currentMessageBinding(message)?.binding;
-    const observerCursor = await readInitialCursorAsync(message.nativeId, binding?.sessionRoot || undefined, {
-      transcriptSearch, signal: dispatchOptions.signal, binding: message
-    });
+    let observerCursor;
+    try {
+      observerCursor = await readInitialCursorAsync(message.nativeId, binding?.sessionRoot || undefined, {
+        transcriptSearch, signal: dispatchOptions.signal, binding: message
+      });
+    } catch (error) {
+      if (!(error instanceof TranscriptSearchTimeout)) throw error;
+      return notStoredBeforeAttempt(error);
+    }
     if (dispatchOptions.signal?.aborted) {
       return { status: COURIER_OUTCOMES.NOT_SUBMITTED, error: courierDispatchError(COURIER_OUTCOMES.NOT_SUBMITTED) };
     }

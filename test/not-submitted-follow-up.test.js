@@ -1331,7 +1331,13 @@ for (const [label, failing, failedAt, releasedAt] of [
     const thrown = failSettleReads(h.state, failing);
     answer();
     await until(() => h.state.getMessage('200').state === MESSAGE_STATES.REPLIED, 'the first reply');
-    await advanceSeconds(t, 600);
+    await until(() => thrown.length === 1, 'the first failed settle read');
+    for (const expected of failedAt.slice(1)) {
+      t.mock.timers.tick(START + expected - Date.now());
+      await until(() => thrown.at(-1) === expected, `the failed settle read at ${expected} ms`);
+    }
+    t.mock.timers.tick(START + releasedAt - Date.now());
+    await until(() => submittedOrder(h.state).includes('201'), 'the sibling submission after release');
     assert.deepEqual(thrown, failedAt);
     assert.deepEqual(submittedOrder(h.state), ['200', '201']);
     assert.equal(times[1] - START, releasedAt);

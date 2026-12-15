@@ -11,6 +11,13 @@ const FIRST_RETRY_MS = 250;
 const MAX_RETRY_MS = 60_000;
 const REPORT_AFTER_MS = 60_000;
 const REFRESH_PENDING_AFTER_MS = 5_000;
+const DISPATCH_SEARCH_TIMEOUT_MS = 5_000;
+
+export class TranscriptSearchTimeout extends Error {
+  constructor() {
+    super('Transcript search did not finish within five seconds');
+  }
+}
 
 export interface MissingTranscript {
   provider: 'codex';
@@ -170,7 +177,12 @@ export class TranscriptSearch {
       hint.file = null;
     }
     const { key, entry, lease } = this.attach(nativeId, root, binding, false);
-    const signals = [this.lifetime.signal, entry.generationLifetime.signal];
+    const deadline = new AbortController();
+    const timer = scheduleTimeout('dispatch transcript deadline', () => {
+      deadline.abort(new TranscriptSearchTimeout());
+    }, DISPATCH_SEARCH_TIMEOUT_MS);
+    timer.unref();
+    const signals = [this.lifetime.signal, entry.generationLifetime.signal, deadline.signal];
     if (signal) signals.push(signal);
     const stop = AbortSignal.any(signals);
     let removeAbortListener: (() => void) | undefined;
@@ -180,6 +192,7 @@ export class TranscriptSearch {
         let leaveLine: (() => void) | undefined;
         const onAbort = guardListener('transcript probe abort', () => {
           leaveLine?.();
+          if (deadline.signal.aborted) return reject(deadline.signal.reason);
           resolve(!leaveLine && signal?.aborted && !this.closed ? null : undefined);
         });
         stop.addEventListener('abort', onAbort, { once: true });
@@ -200,6 +213,7 @@ export class TranscriptSearch {
       if (hint && file !== undefined) hint.file = file;
       return file;
     } finally {
+      clearTimeout(timer);
       removeAbortListener?.();
       lease.release();
     }

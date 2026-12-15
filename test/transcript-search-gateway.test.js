@@ -546,7 +546,7 @@ function heldSearch() {
   return { search, calls, finish: () => resolve(null) };
 }
 
-function dispatchFixture(t, kind, search) {
+function dispatchFixture(t, kind, search, { recover = false } = {}) {
   const { state, message, route, sessionRoot, sessionFile } = courierFixture(t);
   fs.unlinkSync(sessionFile);
   const sends = [];
@@ -558,25 +558,32 @@ function dispatchFixture(t, kind, search) {
     }
   });
   codex.observe = async () => ({ stopped: true });
-  codex.dispatchCourier = async envelope => {
-    sends.push(envelope.observerCursor);
-    return { status: 'submitted' };
-  };
-  const consumer = createSurfaceConsumer({
+  if (!recover) {
+    codex.dispatchCourier = async envelope => {
+      sends.push(envelope.observerCursor);
+      return { status: 'submitted' };
+    };
+  }
+  const options = {
     state,
     providers: { codex },
     courierRoute: kind === 'courier' ? { routeId: route.routeId } : null,
     observeOptions: { transcriptSearch: search },
     sendReply: async () => ({ id: 'reply' }),
     sendTransportReceipt: async () => ({ id: 'receipt' })
-  });
+  };
+  const gateway = recover ? new DiscordGateway({ ...options, client: {
+    user: { id: 'bot' }, on() {}, off() {}, async destroy() {}
+  } }) : null;
+  const consumer = gateway?.consumer || createSurfaceConsumer(options);
   t.after(async () => {
     consumer.abortNativeWork();
     await consumer.waitForNativeWork();
-    search.close();
+    if (gateway) await gateway.stop();
+    else search.close();
   });
   return {
-    state, message, sessionRoot, sessionFile, sends, consumer, codex, route,
+    state, message, sessionRoot, sessionFile, sends, consumer, codex, route, gateway,
     run: () => consumer.processAccepted(message, undefined, { awaitDispatchOutcome: true })
   };
 }
@@ -620,11 +627,12 @@ for (const kind of ['direct', 'courier']) {
   });
 
   test(`${kind} dispatch uses a fresh search even when the earlier scan finds a transcript`, { timeout: 5000 }, async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: START });
     const first = Promise.withResolvers();
     const second = Promise.withResolvers();
     const calls = [];
     const search = new TranscriptSearch({ find: async () => {
-      calls.push(calls.length);
+      calls.push(Date.now() - START);
       if (calls.length === 1) return first.promise;
       if (calls.length === 2) return second.promise;
       assert.fail('unexpected search');
@@ -634,10 +642,11 @@ for (const kind of ['direct', 'courier']) {
     await flush();
     const dispatch = run();
     writeRestoredTranscript(sessionFile);
+    t.mock.timers.tick(2_000);
     first.resolve(sessionFile);
     await watch.firstSearch;
     await flush();
-    assert.equal(calls.length, 2);
+    assert.deepEqual(calls, [0, 2_000]);
     assert.deepEqual(sends, []);
     assert.equal(watch.file, sessionFile);
     const replacement = path.join(sessionRoot, `replacement-${message.nativeId}.jsonl`);
@@ -648,6 +657,58 @@ for (const kind of ['direct', 'courier']) {
     assert.equal(state.getMessage(message.id).observerCursor.file, replacement);
     assert.equal(sends[0].offset, fs.statSync(replacement).size);
     watch.release();
+  });
+
+  test(`${kind} dispatch returns to accepted after five seconds and recovery sends once`, { timeout: 3000 }, async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: START });
+    const first = Promise.withResolvers();
+    const reads = [];
+    let restoredFile = null;
+    const search = new TranscriptSearch({ find: () => {
+      reads.push(Date.now() - START);
+      return reads.length === 1 ? first.promise : Promise.resolve(restoredFile);
+    } });
+    const { state, message, sessionRoot, sessionFile, sends, run, gateway } = dispatchFixture(t, kind, search, { recover: true });
+    const watch = search.follow(message.nativeId, sessionRoot);
+    await flush();
+    const schedule = t.mock.method(globalThis, 'setTimeout');
+    const cancel = t.mock.method(globalThis, 'clearTimeout');
+    const pending = run();
+    await flush();
+    assert.equal(state.getMessage(message.id).state, 'dispatching');
+    t.mock.timers.tick(4_999);
+    await flush();
+    assert.equal(state.getMessage(message.id).state, 'dispatching');
+    t.mock.timers.tick(1);
+    await flush();
+    assert.equal(state.getMessage(message.id).state, 'accepted');
+    assert.equal((await pending).status, 'not_submitted');
+    const deadlines = schedule.mock.calls.filter(call => call.arguments[1] === 5_000);
+    assert.equal(deadlines.length, 1);
+    assert.ok(cancel.mock.calls.some(call => call.arguments[0] === deadlines[0].result));
+    assert.equal(state.getMessage(message.id).observerCursor, null);
+    assert.equal(state.getCourierAttempt(message.id), null);
+    assert.deepEqual(sends, []);
+    assert.deepEqual(reads, [0]);
+    assert.equal(search.capacity.waiters.size, 0);
+
+    writeRestoredTranscript(sessionFile);
+    restoredFile = sessionFile;
+    watch.release();
+    first.resolve(null);
+    await flush();
+    assert.deepEqual(sends, []);
+    t.mock.timers.tick(1_000);
+    await gateway.recoveryHandoff.idle();
+    const stored = state.getMessage(message.id);
+    assert.equal(stored.state, 'submitted');
+    assert.equal(stored.observerCursor.file, sessionFile);
+    assert.equal(stored.observerCursor.offset, fs.statSync(sessionFile).size);
+    assert.deepEqual(reads, [0, 6_000]);
+    assert.deepEqual(sends, [stored.observerCursor]);
+    t.mock.timers.tick(60_000);
+    await flush();
+    assert.equal(sends.length, 1);
   });
 
   test(`${kind} dispatch waits on an unanswered folder without keeping the event loop alive`, { timeout: 5000 }, async t => {
@@ -723,6 +784,40 @@ for (const kind of ['direct', 'courier']) {
     assert.equal(sends.length, 0);
   });
 }
+
+test('dispatch spends one five-second budget across the line and its own read', { timeout: 3000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: START });
+  const first = Promise.withResolvers();
+  const late = Promise.withResolvers();
+  const reads = [];
+  const search = new TranscriptSearch({ find: (_id, _root, signal) => {
+    reads.push(signal);
+    return reads.length === 1 ? first.promise : late.promise;
+  } });
+  const { state, message, sessionRoot, sessionFile, sends, run } = dispatchFixture(t, 'direct', search);
+  const watch = search.follow(message.nativeId, sessionRoot);
+  await flush();
+  const pending = run();
+  await flush();
+  t.mock.timers.tick(2_000);
+  watch.release();
+  first.resolve(null);
+  await flush();
+  assert.equal(reads.length, 2);
+  t.mock.timers.tick(2_999);
+  await flush();
+  assert.equal(state.getMessage(message.id).state, 'dispatching');
+  t.mock.timers.tick(1);
+  assert.equal((await pending).status, 'not_submitted');
+  assert.equal(state.getMessage(message.id).state, 'accepted');
+  assert.equal(reads[1].aborted, true);
+  assert.equal(search.capacity.pending.size, 1);
+  writeRestoredTranscript(sessionFile);
+  late.resolve(sessionFile);
+  await flush();
+  assert.equal(search.capacity.pending.size, 0);
+  assert.deepEqual(sends, []);
+});
 
 test('courier root movement during the search leaves no attempt', { timeout: 3000 }, async t => {
   const { search, calls, finish } = heldSearch();

@@ -20,6 +20,7 @@ import type {
 } from './contracts';
 import { codexHomeForSessionRoot, sessionRoot } from '../native-transcript';
 import { codexPrompt, courierForwardingPrompt } from './prompts';
+import { TranscriptSearchTimeout } from './transcript-search';
 
 const { validateNativeId } = require('../../src/state') as NativeStateExports;
 
@@ -68,7 +69,13 @@ export class CodexProvider implements NativeProvider {
     try { codexHome = codexHomeForSessionRoot(root); } catch (error) {
       return { status: DISPATCH_STATUSES.NOT_SUBMITTED, error: asNativeError(error), refused: true };
     }
-    const cursor = await readInitialCursorAsync(message.nativeId, root, { transcriptSearch, signal: stopSignal, binding: message });
+    let cursor;
+    try {
+      cursor = await readInitialCursorAsync(message.nativeId, root, { transcriptSearch, signal: stopSignal, binding: message });
+    } catch (error) {
+      if (!(error instanceof TranscriptSearchTimeout)) throw error;
+      return { status: DISPATCH_STATUSES.NOT_SUBMITTED, error: asNativeError(error) };
+    }
     if (stopSignal?.aborted) {
       return { status: DISPATCH_STATUSES.NOT_SUBMITTED, error: new Error('Codex dispatch stopped before queue submission'), stopped: true };
     }

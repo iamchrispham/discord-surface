@@ -282,6 +282,7 @@ const GUARDED_SITES = {
   'missing transcript report': 'writes an advisory note independently of filesystem progress and leaves message custody with the observer',
   'missing transcript status': 'reports an advisory record and leaves message custody with the observer',
   'pending transcript report': 'refreshes an advisory note during a pending search without changing message custody',
+  'dispatch transcript deadline': 'ends cursor capture before native delivery can start',
   'transcript probe abort': 'settles the cursor read and leaves any other observers attached',
   'transcript search': 'checks for a transcript without changing message custody',
   'transcript search abort': 'settles the retired search without publishing a result',

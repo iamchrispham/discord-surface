@@ -567,8 +567,13 @@ file, it wakes every waiting observer immediately. When the last observer leaves
 is rebound, its observer search retires and leaves the line. Pending filesystem work keeps its
 place until it returns and its handles close. The Gateway discards a retired search's result.
 Two unanswered folders can pause searches in other folders until one answers or the Gateway
-restarts. A dispatch that needs a search joins the same line and reads a fresh cursor from its
-own search.
+restarts.
+
+A dispatch that needs a search joins the same line. It has five seconds in total to wait for a
+place and run its own search for a fresh cursor. If the search finishes in time, the Gateway
+checks custody and stores the cursor before sending. If the deadline expires, the Gateway
+sends nothing and returns the message to `accepted`. The existing recovery retries it with a
+fresh cursor when it can read the folder. A late result cannot send the expired dispatch.
 
 After one minute without a transcript, `status` and `status --all`
 show it under `readiness.missingTranscripts`, with the provider, native ID, root, first missing
