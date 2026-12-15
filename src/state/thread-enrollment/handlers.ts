@@ -373,7 +373,9 @@ export function createThreadEnrollmentHandlers({
         const nextRefusalReason = boundaryState === states.UNAVAILABLE && !confirmedMismatch
           ? refusalReason ?? savedRefusal?.reason : null;
         if (nextRefusalReason) {
-          writeThreadRefusal(state, threadId, binding, boundedDetail, nextRefusalReason, Date.parse(timestamp), savedRefusal);
+          const returnDeadlineAttempts = refusalReason ? undefined : savedRefusal?.returnDeadlineAttempts;
+          writeThreadRefusal(state, threadId, binding, boundedDetail, nextRefusalReason, Date.parse(timestamp), savedRefusal,
+            returnDeadlineAttempts);
         } else if (boundaryState !== states.PENDING) {
           const destination = confirmedMismatch ? REFUSAL_MESSAGE_DESTINATION.RETIRED : REFUSAL_MESSAGE_DESTINATION.RECOVERY;
           const removed = endThreadRefusal(state, threadId, destination);

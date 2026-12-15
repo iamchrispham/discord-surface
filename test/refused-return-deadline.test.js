@@ -13,6 +13,7 @@ const DEADLINE = 30_000;
 const options = { timeout: 10_000 };
 const denied = () => Object.assign(new Error('Missing Access'), { status: 403, code: 50001 });
 const limited = () => Object.assign(new Error('Rate limited'), { status: 429, rawError: { retry_after: 30 } });
+const serverError = () => Object.assign(new Error('Internal Server Error'), { status: 500 });
 
 async function settle(f) {
   await Promise.all([...f.gateway.inFlight]);
@@ -94,7 +95,10 @@ test('a timed out return dispatches kept, history and pending live messages in o
   f.channels.get(THREAD).locked = false;
   post(f, '102');
   post(f, '103');
+  const startedAt = record(f).nextTryAt;
   await expireReturn(t, f, '103');
+  const expiredAt = Date.now();
+  assert.equal(expiredAt - startedAt, DEADLINE);
   post(f, '104', { live: true, history: false });
   await settle(f);
   assert.deepEqual(f.dispatched, []);
@@ -103,6 +107,8 @@ test('a timed out return dispatches kept, history and pending live messages in o
   await advance(t, f, due - Date.now() - 1);
   assert.equal(f.boundary(THREAD).state, 'pending');
   await advance(t, f, 1);
+  assert.equal(Date.now() - startedAt, 2 * MINUTE);
+  assert.equal(Date.now() - expiredAt, 90_000);
   assert.equal(f.boundary(THREAD).state, 'ready');
   assert.deepEqual(f.dispatched.map(message => message.id), ['101', '102', '103', '104']);
   assert.equal(record(f), null);
@@ -252,6 +258,68 @@ test('a new refusal after ten deadlines gets its own return retries', options, a
   assert.equal(f.boundary(THREAD).state, 'ready');
   assert.deepEqual(f.dispatched.map(message => message.id), ['101']);
   assert.equal(record(f), null);
+});
+
+test('a server error on a pending return keeps its three deadlines', options, async t => {
+  const { f } = await begin(t);
+  post(f, '101');
+  for (let attempt = 0; attempt < 3; attempt++) await expireReturn(t, f);
+  const saved = record(f);
+  assert.equal(saved.returnDeadlineAttempts, 3);
+
+  f.fail({ kind: 'history', id: THREAD, error: serverError() });
+  await advance(t, f, saved.nextTryAt - Date.now());
+  assert.equal(f.boundary(THREAD).state, 'unavailable');
+  const failed = record(f);
+  assert.equal(failed.reason, saved.reason);
+  assert.equal(failed.refusedAt, saved.refusedAt);
+  assert.equal(failed.returnDeadlineAttempts, 3);
+});
+
+test('a failed reconnect after ten deadlines allows one more return before stopping', options, async t => {
+  const { f } = await begin(t);
+  post(f, '101');
+  for (let attempt = 0; attempt < 10; attempt++) await expireReturn(t, f);
+  assert.equal(record(f).returnDeadlineAttempts, 10);
+
+  f.fail({ kind: 'history', id: THREAD, error: serverError() });
+  await f.gateway.beginReconnectRecovery('test reconnect server error');
+  await advance(t, f, 0);
+  assert.equal(f.boundary(THREAD).state, 'unavailable');
+  f.fail(null);
+
+  let furtherTries = 0;
+  do {
+    await expireReturn(t, f);
+    furtherTries++;
+  } while (record(f).returnDeadlineAttempts < 10 && furtherTries < 10);
+  assert.equal(furtherTries, 1);
+  assert.equal(record(f).returnDeadlineAttempts, 10);
+  assert.equal(f.boundary(THREAD).state, 'pending');
+  const requests = f.calls.length;
+  await advance(t, f, 6 * 60 * MINUTE);
+  assert.equal(f.calls.length - requests, 0);
+});
+
+test('deadlines alternating with server errors stop after ten deadlines', options, async t => {
+  const { f } = await begin(t);
+  post(f, '101');
+  let deadlines = 0;
+  while (deadlines < 14) {
+    await expireReturn(t, f);
+    deadlines++;
+    if (record(f).returnDeadlineAttempts >= 10) break;
+
+    f.fail({ kind: 'history', id: THREAD, error: serverError() });
+    await advance(t, f, record(f).nextTryAt - Date.now());
+    assert.equal(f.boundary(THREAD).state, 'unavailable');
+    f.fail(null);
+  }
+  assert.equal(deadlines, 10);
+  assert.equal(f.boundary(THREAD).state, 'pending');
+  const requests = f.calls.length;
+  await advance(t, f, 6 * 60 * MINUTE);
+  assert.equal(f.calls.length - requests, 0);
 });
 
 for (const stage of ['lookup', 'history']) {
