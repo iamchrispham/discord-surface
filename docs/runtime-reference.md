@@ -557,16 +557,20 @@ store that has run for months that is hundreds of megabytes, so redirect it to a
 The Gateway shares one asynchronous transcript search and retry schedule across messages
 waiting for the same Codex session and root. It searches immediately, then waits 250 ms
 after a miss and doubles the wait after each miss up to 60 seconds. A found file, a changed
-root or a rebound session resets the schedule. At the ceiling, a file that returns can wait
-up to 60 seconds before the next search starts.
+root or a rebound session resets the schedule. At the ceiling, a miss schedules the next
+search 60 seconds later. When a search finds the file, it wakes every waiting observer immediately.
+When the last observer leaves or the session is rebound, any pending search retires at once.
+A new observer can start a search immediately. The retired read's eventual result is discarded.
 
 After a transcript has been missing for more than a minute, `status` and `status --all`
 show it under `readiness.missingTranscripts`, with the provider, native ID, root, first missing
 time, search count, next search time and number of submitted messages waiting. The Gateway
 stores one readiness record for the session and removes it when it finds the file or stops
-watching the session. A restart clears the prior run's records and reports ongoing misses
-from the new run. Restore the original transcript at this root if available. If the session
-is gone, no recover command settles an already-submitted message.
+watching the session. If removal fails, it retries on the next search, within 60 seconds
+if no search is due, and at Gateway stop. Startup clears the saved records. If a second
+Gateway starts on the same store, the Gateway still watching a missing session restores
+its record at its next search. Restore the original transcript at this root if available.
+If the session is gone, no recover command settles an already-submitted message.
 
 When recovery cannot record an answer from a deleted thread, both `status` and `status --all`
 include it in `failedDeletedDecisionAnswers` while the click's original binding is active.
