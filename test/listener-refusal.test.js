@@ -65,8 +65,13 @@ function harness(t, answers, held = ['200', '201'], noticeStatus = () => 200) {
   state.markIntakeBoundary(CHANNEL, 'ready');
   const posted = [];
   const notices = [];
+  const noticeHistoryReads = [];
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (url, request) => {
+    if (request.method === 'GET') {
+      noticeHistoryReads.push(new URL(url).pathname);
+      return { ok: true, status: 200, json: async () => [] };
+    }
     if (request.method !== 'POST') return { ok: true, status: 204 };
     notices.push({ channelId: String(url).split('/channels/')[1].split('/')[0], ...JSON.parse(request.body) });
     const status = await noticeStatus(notices.length, request);
@@ -94,7 +99,7 @@ function harness(t, answers, held = ['200', '201'], noticeStatus = () => 200) {
   const client = { user: { id: 'bot-1' }, rest: {}, channels: { fetch: async id => channelFor(id) }, on() {}, off() {},
     async login() {}, async destroy() {} };
   const h = {
-    db, state, notices, dir,
+    db, state, notices, noticeHistoryReads, dir,
     posted: id => posted.filter(([messageId]) => messageId === id).map(([, at]) => at),
     gateway(current = state, { started = true } = {}) {
       const gateway = new DiscordGateway({ state: current, client, providers: { claude: provider } });
@@ -549,6 +554,7 @@ test('restart retries a hold notice reserved before the previous Gateway stopped
   await h.pass(gateway);
   await h.pass(gateway);
   assert.deepEqual(h.notices.map(notice => notice.nonce), ['previous-release-nonce']);
+  assert.deepEqual(h.noticeHistoryReads, [`/api/v10/channels/${CHANNEL}/messages`]);
   assert.deepEqual([h.posted('200'), h.posted('201')], [[], []]);
 });
 

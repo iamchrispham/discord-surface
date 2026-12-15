@@ -3,6 +3,7 @@ const { MESSAGE_STATES, READINESS, TRANSPORT_RECEIPT_OUTCOMES } = require('../st
 const { deletedDecisionStatus, parentForDeletedDecision } = require('../state/decision-failure-notice');
 const { noticeWait } = require('../state/notice-retries');
 const { cancelResponseBody, discordResponseError, extendRetryAfter, sendDiscordMessage } = require('./http-transport');
+const { findNoticeInHistory, NoticeRetryDeferred } = require('./notice-history');
 const { caughtError, caughtReader, caughtText, discordRateLimit, isDeletedChannelError } = require('./recovery-fetch');
 
 const preRequestFailures = new WeakMap();
@@ -85,7 +86,7 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
     notStopped();
     requestStarted = true;
   };
-  const beforeRequest = () => {
+  const validateDestination = () => {
     notStopped();
     if (receipt.uncertain) {
       const [hold] = gateway.state.listUncertainHolds(message.id);
@@ -111,7 +112,16 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
         });
       }
     }
+  };
+  const authorizeNotice = (wireContent) => {
+    if (receipt.noticeAttempt && !gateway.state.authorizeNotSubmittedNoticeAttempt(message.id, receipt.noticeAttempt, wireContent)) {
+      throw new NoticeRetryDeferred('Discord notice attempt no longer owns the destination');
+    }
+  };
+  const beforeRequest = () => {
+    validateDestination();
     if (receiptRetry) assertReceiptThreadOpen(message.channel);
+    authorizeNotice(content);
     writeStarted = true;
   };
   try {
@@ -126,13 +136,14 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
         beforeLookup();
         const channel = await waitForRecoveryOperation(() => gateway.client.channels.fetch(parent.channelId, { force: true }),
           controller.signal, lookupDeadline, () => controller.abort());
-        const permission = gateway.historyPermission(channel, { requireSend: true });
+        const permission = gateway.historyPermission(channel, { requireSend: true, requireHistory: !receipt.noticeHistory });
         if (channel?.id !== parent.channelId || channel.guildId !== parent.guildId || channel.isThread?.() !== false ||
             !permission.known || !permission.allowed) throw new Error('The original parent channel is not available for a decision notice');
         message = { ...message, channelId: parent.channelId, channel };
       } else {
         message = await waitForRecoveryOperation(
-          () => gateway.threadDeliveryMessage(message, { receiptRetry, verifyThread: receipt.decisionFailure, beforeLookup, receiptEpoch }),
+          () => gateway.threadDeliveryMessage(message, { receiptRetry, verifyThread: receipt.decisionFailure, beforeLookup, receiptEpoch,
+            requireHistory: !receipt.noticeHistory }),
           controller.signal,
           lookupDeadline,
           () => controller.abort()
@@ -141,6 +152,25 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
       }
       readingTarget = false;
       notStopped();
+    }
+    if (receipt.noticeHistory) {
+      validateDestination();
+      authorizeNotice();
+      const lookup = { content, ...receipt.noticeHistory };
+      let found;
+      try {
+        found = await waitForRecoveryOperation(
+          () => findNoticeInHistory(gateway, message, lookup, controller.signal, beforeLookup),
+          controller.signal, Date.now() + gateway.recoveryTimeoutMs, () => controller.abort()
+        );
+      } catch (error) {
+        throw new NoticeRetryDeferred('Discord notice history could not be read', { cause: error });
+      }
+      if (found) {
+        validateDestination();
+        authorizeNotice();
+        return found;
+      }
     }
     // discord.js channel.send drops the signal and uses the shared REST retry queue.
     if (gateway.discordToken && gateway.client?.rest && typeof globalThis.fetch === 'function') {
@@ -216,17 +246,23 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
       () => controller.abort()
     );
   } catch (error) {
+    if (error instanceof NoticeRetryDeferred) throw error;
     if (writeStarted && receipt.decisionFailure && !receipt.decisionParent &&
         gateway.isCurrentLifecycle(receiptEpoch) && isDeletedChannelError(error)) {
       gateway.markThreadDeliveryUnavailable(message, error);
     }
     if (writeStarted) throw rateLimitError ?? error;
+    if (receipt.noticeHistory && (controller.signal.aborted || !gateway.isCurrentLifecycle(receiptEpoch) ||
+        (receipt.canSendNotice && (!receipt.canSendNotice() || connectionEpoch !== gateway.connectionEpoch)))) {
+      throw new NoticeRetryDeferred('Discord notice retry was interrupted', { cause: error });
+    }
     if (receipt.canSendNotice && (!receipt.canSendNotice() || connectionEpoch !== gateway.connectionEpoch)) {
       throw Object.assign(new Error('Discord notice paused before request'), { outcome: 'not_sent', noticeSkipped: true });
     }
     if (receipt.decisionParent && readingTarget && isDeletedChannelError(error)) {
       throw Object.assign(new Error(caughtText(error), { cause: error }), { outcome: 'stale' });
     }
+    if (receipt.noticeHistory && readingTarget) throw new NoticeRetryDeferred('Discord notice destination could not be read', { cause: error });
     const failure = recordPreRequestFailure(receipt, error, { readingTarget, receiptRetry, requestStarted });
     if (!failure.outcome) failure.outcome = 'not_sent';
     throw failure;

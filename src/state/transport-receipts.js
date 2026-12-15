@@ -73,7 +73,7 @@ function createTransportReceiptHandlers({
   }
 
   function noticeAttempt(state, messageId, receipts, holdId, parent) {
-    return state.db.prepare(`SELECT id, kind, detail FROM receipts WHERE discord_id=? AND kind IN (?, ?) AND id>?
+    return state.db.prepare(`SELECT id, kind, detail, created_at FROM receipts WHERE discord_id=? AND kind IN (?, ?) AND id>?
       AND COALESCE(json_extract(detail, '$.holdId'), ?)=? AND ${PARENT_NOTICE}=? ORDER BY id DESC LIMIT 1`)
       .get(messageId, receipts.ATTEMPT, receipts.OUTCOME, holdId, holdId, holdId, Number(parent));
   }
@@ -235,14 +235,40 @@ function createTransportReceiptHandlers({
         return { started: false, reason: 'notice-destination-changed' };
       }
       const latest = durable && noticeAttempt(this, messageId, kind.receipts, hold?.holdId ?? 0, parent);
+      const latestDetail = parseJson(latest?.detail, {});
       const now = Date.now();
-      const dueAt = durable ? Math.max(parseJson(latest?.detail, {}).dueAt ?? 0, noticeWait(this, destination)) : 0;
+      const dueAt = durable ? Math.max(latestDetail.dueAt ?? 0, noticeWait(this, destination)) : 0;
       if (dueAt > now) return { started: false, reason: 'notice-not-due', dueAt };
       const nonce = hold?.nonce ?? discordNonce(`not-submitted-notice:${messageId}${hold ? `:${hold.holdId}` : ''}`, parent ? 3 : kind.part);
       const nextDueAt = durable && tries < NOTICE_GAPS_MS.length ? now + NOTICE_GAPS_MS[tries] : 0;
-      this.receipt(messageId, kind.receipts.ATTEMPT, { ...receiptDetail, ...scope, nonce, ...(durable ? { dueAt: nextDueAt } : {}) });
+      const noticeHistory = latest?.kind === kind.receipts.ATTEMPT
+        ? latestDetail.noticeHistory ?? { since: latest.created_at, nonce: latestDetail.nonce ?? nonce }
+        : undefined;
+      this.receipt(messageId, kind.receipts.ATTEMPT, { ...receiptDetail, ...scope, nonce, noticeHistory,
+        ...(durable ? { dueAt: nextDueAt } : {}) });
       const attemptId = durable ? this.db.prepare('SELECT last_insert_rowid() AS id').get().id : undefined;
-      return { started: true, ...scope, nonce, try: tries + 1, ...(durable ? { attemptId, dueAt: nextDueAt, destination } : {}) };
+      return { started: true, ...scope, nonce, try: tries + 1,
+        ...(durable ? { attemptId, dueAt: nextDueAt, destination, noticeHistory } : {}) };
+    });
+  },
+
+  authorizeNotSubmittedNoticeAttempt(messageId, detail, content) {
+    const { receipts, state } = noticeKind(detail);
+    return this.transaction(() => {
+      const parent = detail.parent === true;
+      const latest = noticeAttempt(this, messageId, receipts, detail.holdId ?? 0, parent);
+      if (!latest || latest.id !== detail.attemptId || latest.kind !== receipts.ATTEMPT) return false;
+      const message = this.getMessage(messageId);
+      if (parent ? !parentForDeletedDecision(this, message, MESSAGE_STATES) :
+        message?.state !== state || !this.currentMessageBinding(message).current ||
+        (detail.uncertain && uncertainNotices(this, messageId)[0]?.holdId !== detail.holdId)) return false;
+      if (detail.destination !== (parent ? message.channelId : receiptDestination(message))) return false;
+      if (content !== undefined) {
+        const noticeHistory = { since: latest.created_at, nonce: parseJson(latest.detail, {}).nonce, content };
+        this.db.prepare("UPDATE receipts SET detail=json_set(detail, '$.noticeHistory', json(?)) WHERE id=?")
+          .run(JSON.stringify(noticeHistory), latest.id);
+      }
+      return true;
     });
   },
 

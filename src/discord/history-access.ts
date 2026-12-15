@@ -6,13 +6,13 @@ export interface HistoryPermissionChannel {
   locked?: boolean;
 }
 
-export function historyPermission(channel: HistoryPermissionChannel, user: unknown, requireSend = false) {
+export function historyPermission(channel: HistoryPermissionChannel, user: unknown, requireSend = false, requireHistory = true) {
   if (!user || typeof channel?.permissionsFor !== 'function') return { known: false, allowed: false };
   try {
     const { PermissionFlagsBits } = discord();
     const permissions = channel.permissionsFor(user);
     if (!permissions || typeof permissions.has !== 'function') return { known: false, allowed: false };
-    const history = permissions.has(PermissionFlagsBits.ViewChannel) && permissions.has(PermissionFlagsBits.ReadMessageHistory);
+    const history = permissions.has(PermissionFlagsBits.ViewChannel) && (!requireHistory || permissions.has(PermissionFlagsBits.ReadMessageHistory));
     if (!requireSend) return { known: true, allowed: history };
     const thread = channel.isThread?.() === true;
     const send = permissions.has(thread ? PermissionFlagsBits.SendMessagesInThreads : PermissionFlagsBits.SendMessages);

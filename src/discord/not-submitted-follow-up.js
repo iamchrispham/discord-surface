@@ -5,6 +5,7 @@ const { HANDOFF_NOT_RUN } = require('./recovery-handoff');
 const { caughtError, caughtReader, discordRateLimit } = require('./recovery-fetch');
 const { classifyTransportReceiptError } = require('./transport-receipts');
 const { createNoticeRetrySchedule } = require('./notice-retry-schedule');
+const { NoticeRetryDeferred } = require('./notice-history');
 const { deletedDecisionThread } = require('../state/decision-failure-notice');
 
 const NOTICE_REASON_LIMIT = 300;
@@ -170,7 +171,7 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
         reaction: null,
         ...(failed && decision ? { decisionFailure: true, decisionParent: started.parent === true } : {}),
         ...(uncertain ? { uncertain: true, holdId: started.holdId } : {}),
-        ...(durable ? { canSendNotice: schedule.available } : {}),
+        ...(durable ? { canSendNotice: schedule.available, noticeAttempt: kind, noticeHistory: started.noticeHistory } : {}),
         allowedMentions: { parse: [], repliedUser: false },
         // An answer's id is the click's, which is no message, so its reply goes under the question.
         reply: { messageReference: decision?.questionMessageId ?? message.id, failIfNotExists: false }
@@ -180,6 +181,10 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
       recorded = state.recordNotSubmittedNoticeOutcome(message.id, sentToDiscord ? 'sent' : 'unknown',
         { ...kind, ...(noticeMessageId ? { noticeMessageId } : { error: 'Discord did not return a notice message id' }) });
     } catch (error) {
+      if (error instanceof NoticeRetryDeferred) {
+        if (started.dueAt) schedule.arm(started.dueAt);
+        return false;
+      }
       const read = caughtReader(error);
       const rateLimit = durable && discordRateLimit(error, read);
       const skipped = durable && read('noticeSkipped') === true;
@@ -197,7 +202,6 @@ function createNotSubmittedFollowUp({ state, recoveryHandoff, send, deliver, sto
     return failed && decision && !started.parent && !sentToDiscord;
   }
 
-  // The stored reason gives the same text as the first try, so with the same nonce a post that already landed shows once.
   function resendFailureNotice(message) {
     if (stopping() || !FAILURE_NOTICE_PROVIDERS.includes(message?.provider)) return;
     sendNotice(message, { error: new Error(message.error || 'unknown error') }, { failed: true, decision: message.decisionResult });

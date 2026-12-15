@@ -1,0 +1,302 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const test = require('node:test');
+const { ChannelType, PermissionFlagsBits, SnowflakeUtil } = require('discord.js');
+const { DiscordGateway } = require('../src/discord');
+const { SurfaceState } = require('../src/state');
+const { fixture, closeFixture, presentation, click, materializedWinner } = require('./decision-state-fixture');
+
+const DAY = 86_400_000;
+const START = 1_765_000_000_000;
+const BOT = 'bot';
+const THREAD = '12345';
+
+function setup(t, route = 'parent', failure = 'listener refused') {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: START });
+  const f = fixture();
+  const { state } = f;
+  const decision = route === 'parent' || route === 'decision';
+  const id = decision ? 'interaction-1' : '200';
+  const destination = route === 'decision' ? THREAD : 'channel';
+  if (decision) {
+    const binding = state.getBinding('channel');
+    state.enrollThread({ threadId: THREAD, parentChannelId: 'channel', guildId: 'guild', adoptionCutoff: '100' }, binding);
+    state.markThreadBoundary(THREAD, 'ready');
+    const input = presentation(state, { channelId: THREAD, binding });
+    assert.equal(state.registerDecisionPresentation(input).created, true);
+    state.recordDecisionPresentationOutcome(input.presentationId, 'sent', 'question');
+    assert.equal(state.admitDecisionClick(click(state, { channelId: THREAD, messageId: 'question' })).accepted, true);
+    assert.equal(state.importDecisionWinner(id, materializedWinner()).accepted, true);
+  } else {
+    assert.equal(state.acceptDiscordMessage({ id, channelId: 'channel', guildId: 'guild', authorId: 'operator',
+      isBot: false, content: 'request' }).accepted, true);
+  }
+  assert.equal(state.claimDispatch(id).claimed, true);
+  if (route === 'parent') state.retireDeletedThread(THREAD);
+  else if (route === 'uncertain') state.markUncertain(id, new Error('no response'));
+  else state.markDispatchFailed(id, new Error(failure));
+
+  const posts = [];
+  const reads = [];
+  const history = [];
+  const gateways = [];
+  const reopened = [];
+  const h = { state, id, posts, reads, history, accepts: true, historyPermission: true };
+  const channel = channelId => ({ id: channelId, guildId: 'guild', parentId: channelId === THREAD ? 'channel' : null,
+    type: channelId === THREAD ? ChannelType.PublicThread : ChannelType.GuildText,
+    isThread: () => channelId === THREAD,
+    permissionsFor: () => ({ has: bit => h.historyPermission || bit !== PermissionFlagsBits.ReadMessageHistory }) });
+  h.gateway = (store = state) => {
+    const gateway = new DiscordGateway({ state: store, providers: {}, recoveryOptions: { timeoutMs: 1000 }, client: {
+      user: { id: BOT }, rest: {}, on() {}, off() {}, async destroy() {}, channels: { async fetch(id) {
+        if (h.lookupError) throw h.lookupError;
+        return channel(id);
+      } }
+    } });
+    gateway.discordToken = 'test-token';
+    gateway.started = gateway.ready = gateway.transportReady = true;
+    gateways.push(gateway);
+    return gateway;
+  };
+  h.reopen = () => {
+    const store = new SurfaceState(f.dbPath);
+    reopened.push(store);
+    return h.gateway(store);
+  };
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    const request = new URL(url);
+    assert.equal(request.pathname, `/api/v10/channels/${destination}/messages`);
+    if (options.method === 'POST') {
+      const post = JSON.parse(options.body);
+      posts.push(post);
+      if (!h.accepts) throw new Error('simulated failure before acceptance');
+      const id = SnowflakeUtil.generate({ timestamp: Date.now(), increment: posts.length }).toString();
+      history.unshift({ id, author: { id: BOT }, content: post.content });
+      return { ok: true, json: async () => ({ id }) };
+    }
+    const before = request.searchParams.get('before');
+    const limit = Number(request.searchParams.get('limit'));
+    const read = { at: Date.now(), before, limit, signal: options.signal };
+    reads.push(read);
+    const status = await h.readStatus?.(read);
+    if (status) return { ok: false, status };
+    const entries = read.snapshot ?? history;
+    return { ok: true, json: async () => entries.filter(item => !before || BigInt(item.id) < BigInt(before)).slice(0, limit) };
+  });
+  t.after(async () => {
+    for (const gateway of gateways) await gateway.stop();
+    for (const store of reopened) store.close();
+    closeFixture(f);
+  });
+  const receipts = route === 'uncertain' ? 'uncertain-notice' : 'dispatch-failed-notice';
+  h.attempts = () => state.listReceiptsOfKind(`${receipts}-attempt`).map(row => JSON.parse(row.detail));
+  h.outcomes = () => state.listReceiptsOfKind(`${receipts}-outcome`).map(row => JSON.parse(row.detail));
+  h.loseFirstOutcome = async () => {
+    const gateway = h.gateway();
+    const loss = t.mock.method(state, 'recordNotSubmittedNoticeOutcome', () => { throw new Error('lost outcome write'); });
+    await reconcile(gateway);
+    loss.mock.restore();
+    assert.equal(posts.length, 1);
+    assert.equal(reads.length, 0);
+    assert.deepEqual(h.outcomes(), []);
+    await gateway.stop();
+    t.mock.timers.setTime(START + 2 * DAY);
+  };
+  return h;
+}
+
+async function reconcile(gateway) {
+  await gateway.reconcilePending();
+  await Promise.all([...gateway.inFlight]);
+}
+
+for (const route of ['parent', 'dispatch', 'uncertain', 'decision']) {
+  test(`${route} notice finds the accepted post after a two-day restart`, { timeout: 5000 }, async t => {
+    const h = setup(t, route);
+    await h.loseFirstOutcome();
+    const [first] = h.history;
+    if (route === 'parent') h.state.markSubmitted(h.id);
+    await reconcile(h.reopen());
+    assert.equal(h.posts.length, 1);
+    assert.equal(h.reads.length, 1);
+    assert.deepEqual(h.outcomes().map(row => [row.outcome, row.noticeMessageId]), [['sent', first.id]]);
+  });
+}
+
+for (const candidate of ['never reached', 'other author', 'before attempt', 'outside 500', 'permission refused', 'edited', 'deleted', 'rewritten', 'saved time in future']) {
+  test(`unresolved notice posts again when history is ${candidate}`, { timeout: 5000 }, async t => {
+    const h = candidate === 'rewritten' ? setup(t, 'dispatch', 'listener\0refused') : setup(t);
+    h.accepts = candidate !== 'never reached';
+    await h.loseFirstOutcome();
+    h.accepts = true;
+    if (candidate === 'other author') h.history[0].author.id = 'other';
+    if (candidate === 'before attempt') h.history[0].id = SnowflakeUtil.generate({ timestamp: START - 1 }).toString();
+    if (candidate === 'outside 500') {
+      const noise = Array.from({ length: 500 }, (_, i) => ({
+        id: SnowflakeUtil.generate({ timestamp: START + 600 - i }).toString(), author: { id: 'other' }, content: 'noise'
+      }));
+      h.history.unshift(...noise);
+    }
+    if (candidate === 'permission refused') {
+      h.historyPermission = false;
+      h.readStatus = () => 403;
+    }
+    if (candidate === 'edited') h.history[0].content += ' edited';
+    if (candidate === 'rewritten') h.history[0].content = h.history[0].content.replace('\0', '\uFFFD');
+    if (candidate === 'deleted') h.history.pop();
+    if (candidate === 'saved time in future') {
+      h.state.db.prepare("UPDATE receipts SET detail=json_set(detail, '$.noticeHistory.since', ?) WHERE kind='dispatch-failed-notice-attempt'")
+        .run(new Date(START + 3 * DAY).toISOString());
+    }
+    await reconcile(h.reopen());
+    assert.equal(h.posts.length, 2);
+    assert.equal(h.reads.length, candidate === 'outside 500' ? 5 : 1);
+    assert.deepEqual(h.outcomes().map(row => [row.outcome, row.noticeMessageId]), [['sent', h.history[0].id]]);
+  });
+}
+
+test('saved outcome avoids history on both first send and the scheduled retry', { timeout: 5000 }, async t => {
+  const h = setup(t);
+  const gateway = h.gateway();
+  h.accepts = false;
+  await reconcile(gateway);
+  assert.deepEqual(h.outcomes().map(row => row.outcome), ['unknown']);
+  h.accepts = true;
+  t.mock.timers.setTime(START + 2 * DAY);
+  await reconcile(gateway);
+  await reconcile(gateway);
+  assert.equal(h.posts.length, 2);
+  assert.deepEqual(h.reads, []);
+  assert.deepEqual(h.outcomes().map(row => row.outcome), ['unknown', 'sent']);
+});
+
+test('legacy attempts use their saved time and a returned nonce identifies the original post', { timeout: 5000 }, async t => {
+  const h = setup(t);
+  await h.loseFirstOutcome();
+  h.state.db.exec("UPDATE receipts SET detail=json_remove(detail, '$.noticeHistory') WHERE kind='dispatch-failed-notice-attempt'");
+  const [first] = h.history;
+  first.content += ' edited';
+  first.nonce = h.posts[0].nonce;
+  await reconcile(h.reopen());
+  assert.equal(h.posts.length, 1);
+  assert.deepEqual(h.outcomes().map(row => row.noticeMessageId), [first.id]);
+});
+
+test('failed history tries run on the existing schedule and stop at five attempts', { timeout: 5000 }, async t => {
+  const h = setup(t);
+  await h.loseFirstOutcome();
+  h.readStatus = () => 503;
+  const gateway = h.reopen();
+  await reconcile(gateway);
+  for (const gap of [600_000, 3_600_000, DAY]) {
+    const reads = h.reads.length;
+    t.mock.timers.tick(gap - 1);
+    await Promise.all([...gateway.inFlight]);
+    assert.equal(h.reads.length, reads);
+    t.mock.timers.tick(1);
+    await Promise.all([...gateway.inFlight]);
+    assert.equal(h.reads.length, reads + 1);
+  }
+  t.mock.timers.tick(2 * DAY);
+  await reconcile(gateway);
+  assert.equal(h.posts.length, 1);
+  assert.equal(h.reads.length, 4);
+  assert.deepEqual(h.outcomes(), []);
+  assert.equal(h.attempts().length, 5);
+});
+
+for (const interruption of ['deadline', 'stop', 'channel deleted']) {
+  test(`${interruption} leaves the lost outcome for the next history read`, { timeout: 5000 }, async t => {
+    const h = setup(t);
+    await h.loseFirstOutcome();
+    const entered = Promise.withResolvers();
+    h.readStatus = ({ signal }) => {
+      entered.resolve(signal);
+      if (interruption === 'channel deleted') return 404;
+      return new Promise(resolve => signal.addEventListener('abort', () => resolve(503), { once: true }));
+    };
+    const gateway = h.reopen();
+    const work = reconcile(gateway);
+    const signal = await entered.promise;
+    if (interruption === 'deadline') t.mock.timers.tick(1000);
+    if (interruption === 'stop') await gateway.stop();
+    await work;
+    if (interruption !== 'channel deleted') assert.equal(signal.aborted, true);
+    assert.equal(h.posts.length, 1);
+    assert.deepEqual(h.outcomes(), []);
+    h.readStatus = undefined;
+    const [first] = h.history;
+    if (interruption === 'channel deleted') h.lookupError = Object.assign(new Error('Unknown Channel'), { code: 10003, status: 404 });
+    t.mock.timers.setTime(START + 3 * DAY);
+    await reconcile(h.reopen());
+    assert.equal(h.posts.length, 1);
+    assert.deepEqual(h.outcomes().map(row => [row.outcome, row.noticeMessageId]),
+      interruption === 'channel deleted' ? [['stale', undefined]] : [['sent', first.id]]);
+  });
+}
+
+test('another Gateway respects the reservation across a backward clock step', { timeout: 5000 }, async t => {
+  const h = setup(t);
+  await h.loseFirstOutcome();
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  h.readStatus = () => {
+    if (h.reads.length === 1) { entered.resolve(); return release.promise; }
+  };
+  const first = reconcile(h.reopen());
+  await entered.promise;
+  t.mock.timers.setTime(START + 2 * DAY - 1);
+  await reconcile(h.reopen());
+  release.resolve();
+  await first;
+  assert.equal(h.posts.length, 1);
+  assert.equal(h.reads.length, 1);
+  assert.deepEqual(h.outcomes().map(row => row.noticeMessageId), [h.history[0].id]);
+});
+
+test('an original acceptance that becomes visible while history is in flight settles the attempt', { timeout: 5000 }, async t => {
+  const h = setup(t);
+  await h.loseFirstOutcome();
+  const first = h.history.pop();
+  h.readStatus = () => { h.history.push(first); };
+  await reconcile(h.reopen());
+  assert.equal(h.posts.length, 1);
+  assert.deepEqual(h.outcomes().map(row => row.noticeMessageId), [first.id]);
+});
+
+test('a superseded Gateway cannot post after its history response', { timeout: 5000 }, async t => {
+  const h = setup(t);
+  h.accepts = false;
+  await h.loseFirstOutcome();
+  h.accepts = true;
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  h.readStatus = read => {
+    read.snapshot = [];
+    if (h.reads.length === 1) { entered.resolve(); return release.promise; }
+  };
+  const first = reconcile(h.reopen());
+  await entered.promise;
+  t.mock.timers.setTime(START + 2 * DAY + 600_000);
+  await reconcile(h.reopen());
+  release.resolve();
+  await first;
+  assert.equal(h.reads.length, 2);
+  assert.equal(h.posts.length, 2);
+  assert.deepEqual(h.outcomes().map(row => row.noticeMessageId), [h.history[0].id]);
+});
+
+test('all durable notice reservations use the reconciled sender', () => {
+  const root = path.join(__dirname, '..', 'src');
+  const callers = fs.readdirSync(root, { recursive: true, withFileTypes: true })
+    .filter(file => file.isFile() && /\.[jt]s$/.test(file.name))
+    .flatMap(file => {
+      const location = path.join(file.parentPath, file.name);
+      const source = fs.readFileSync(location, 'utf8');
+      return Array.from(source.matchAll(/\.beginNotSubmittedNotice\(/g), () => path.relative(root, location));
+    });
+  assert.deepEqual(callers, ['discord/not-submitted-follow-up.js']);
+});

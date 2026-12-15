@@ -1433,9 +1433,15 @@ recovery pass. The failure reply, uncertain delivery notice, and deleted-thread 
 get up to five tries with the same nonce. The failure reply and uncertain delivery notice also
 reuse their text. A deleted-thread parent notice uses the delivery evidence available when it
 posts, so a retry after a failed post can use newer wording. Once the Gateway saves a successful
-parent post, it neither edits nor repeats the notice. If Discord accepted the post and the Gateway
-stopped before saving that outcome, a retry after Discord's nonce window can post the notice again.
-[#723](https://github.com/iamchrispham/discord-surface/issues/723) tracks this case.
+parent post, it neither edits nor repeats the notice. Before retrying a notice whose attempt has no
+saved outcome, the Gateway reads up to 500 recent messages in the destination within its existing
+network timeout. It looks for a message it posted since the attempt was saved, with the exact notice
+text or the same nonce if Discord returns it. A match records the message ID as sent. The Gateway
+posts with the original nonce if it finds no match or if Discord refuses history permission. A notice
+can appear twice if more than 500 newer messages put the first post outside the scan, or if the
+Gateway cannot read history for lack of permission. Other history failures leave the attempt for
+the next scheduled try, up to the existing limit. A first try or a retry after a saved outcome
+does not read history.
 These stored notices wait until the Gateway
 has started and the shard is connected. If startup fails, pending notices wait for the next start
 ([#692](https://github.com/iamchrispham/discord-surface/issues/692)).
@@ -1453,8 +1459,7 @@ If Discord rate-limits a notice, the Gateway waits at least as long as Discord r
 posting to that destination again, or to any destination if Discord reports a global rate limit.
 The rate-limited request spends no try. A process interruption
 after reserving a try can spend it if the Gateway cannot tell whether it posted. A reply may arrive
-roughly 25 hours after the first failed try, or appear twice if the first response was lost and
-Discord's nonce window has expired. After the fifth unsuccessful try, the message stays in its
+roughly 25 hours after the first failed try. After the fifth unsuccessful try, the message stays in its
 recorded state and no more notices are sent. `status` shows the hold or the failed message's
 `dispatch-failed-notice-outcome` receipts. A refusal that arrives while the Gateway stops does not end the message: it stays
 `accepted`, and the next start tries it again. Any other attempt that is not
