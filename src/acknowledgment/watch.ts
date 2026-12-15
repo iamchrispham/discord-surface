@@ -22,7 +22,7 @@ import { createAcknowledgmentDelivery, expireUnwindowedRetry } from './delivery'
 const MAX_TIMER_MS = 2 ** 31 - 1;
 
 export function watchAcknowledgments({ state, send, deliver = createAcknowledgmentDelivery({ state, send }), onAcknowledged = null,
-  logger = () => {}, watchFactory = fs.watch, rearmMs = 1000 }: AcknowledgmentWatchOptions): AcknowledgmentWatch {
+  receiptObserver, logger = () => {}, watchFactory = fs.watch, rearmMs = 1000 }: AcknowledgmentWatchOptions): AcknowledgmentWatch {
   let closed = false;
   let timer: NodeJS.Timeout | null = null;
   let timerDueAt: number | null = null;
@@ -80,20 +80,26 @@ export function watchAcknowledgments({ state, send, deliver = createAcknowledgme
       wakeOnly.add(messageId);
     }
     for (const row of latestAcknowledgmentOutcomes(state)) trackRetry(row.discord_id, parseReceiptDetail(row.detail));
+    receiptObserver?.notify(null);
     receiptCursor = watermark;
     return { ids, wakeOnly };
   }
 
   function incrementalPending(now: number): { ids: string[]; wakeOnly: Set<string> } {
     const watermark = latestReceiptId(state);
-    const rows = receiptRowsAfter(state, receiptCursor as number, watermark);
+    const rows = receiptRowsAfter(state, receiptCursor as number, watermark, receiptObserver?.kind);
     const ids = [];
     const wakeOnly = new Set<string>();
     const queued = new Set<string>();
     const seen = new Set();
     const ready = new Set<string>();
+    const observed = new Set<string>();
     for (const row of rows) {
       if (!row.discord_id) continue;
+      if (row.kind === receiptObserver?.kind) {
+        observed.add(row.discord_id);
+        continue;
+      }
       if (row.kind === REPLY_READY_RECEIPTS.REPLY || row.kind === REPLY_READY_RECEIPTS.BEFORE_SUBMIT) {
         ready.add(row.discord_id);
       }
@@ -130,6 +136,7 @@ export function watchAcknowledgments({ state, send, deliver = createAcknowledgme
         queued.add(messageId);
       }
     }
+    receiptObserver?.notify([...observed]);
     receiptCursor = watermark;
     return { ids, wakeOnly };
   }

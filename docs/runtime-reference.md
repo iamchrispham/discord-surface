@@ -1264,10 +1264,12 @@ with one of these values:
 - `not_submitted` returns the message to the queue when evidence confirms it never arrived. The
   Gateway retries it in message ID order, even when a later uncertain message is holding its own
   successors. Messages delivered during a release have already gone ahead of the retry.
-  If the wake is lost while later messages wait behind a hold, the running Gateway starts the
-  earlier resend on its next hold check, at most 60 seconds later. With the wake lost and nothing
-  else queued, the resend waits for the next reconciliation as before.
-  See [issue #730](https://github.com/iamchrispham/discord-surface/issues/730).
+  A received wake starts reconciliation immediately. If the wake is lost, the running Gateway
+  starts the approved resend on its next session check, within 60 seconds when the binding and
+  transport are ready, even when nothing else is queued. If the route is unready, the approval
+  stays queued for a later check or normal recovery. A stopped Gateway checks at startup.
+  Until dispatch starts, `status --message-id ID` shows `accepted`. When dispatch starts or the
+  message leaves the queue, the Gateway stops checking that approval.
 - `hold_released` allows later messages through in order while the original delivery stays uncertain.
   It does not resend the original. If the original never arrived, the session works on later
   messages without it. Only the operator can release the hold. A repeated release keeps its first
