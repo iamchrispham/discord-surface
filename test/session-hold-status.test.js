@@ -80,7 +80,7 @@ for (const count of [2, 3, 10]) {
   });
 }
 
-test('status modes preserve the main output for a store with a thread hold and no uncertainty', async t => {
+test('status modes preserve the main hold output and show empty refused-message counts', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-01-01T00:00:00Z') });
   const f = fixture(t, {}, { workspace: '/status-fixture' });
   f.state.setConfig({ operatorId: 'operator', guildId: 'guild', secretFile: '/status-fixture/unused.secret' });
@@ -96,7 +96,12 @@ test('status modes preserve the main output for a store with a thread hold and n
     [['--all'], '8bfbbf2927312dd7afe688a5414495f168c65fa353fd8d1a5ce61bd4f96bc9b4']
   ]) {
     const output = await statusText(t, f, ...flags);
-    assert.equal(createHash('sha256').update(output).digest('hex'), expected, `status ${flags.join(' ')} output changed`);
+    const rendered = JSON.parse(output);
+    assert.equal(output, `${JSON.stringify(rendered, null, 2)}\n`);
+    assert.deepEqual(rendered.readiness.keptRefusedMessages, { threads: [], total: 0, limits: { thread: 1000, store: 5000 } });
+    delete rendered.readiness.keptRefusedMessages;
+    const legacy = `${JSON.stringify(rendered, null, 2)}\n`;
+    assert.equal(createHash('sha256').update(legacy).digest('hex'), expected, `status ${flags.join(' ')} hold output changed`);
   }
 });
 

@@ -41,6 +41,7 @@ test('missing emitted output fails clearly without a JavaScript fallback', () =>
   try {
     fs.mkdirSync(path.join(root, 'src'));
     fs.copyFileSync(path.resolve(__dirname, '../src/topic.js'), path.join(root, 'src/topic.js'));
+    fs.copyFileSync(path.resolve(__dirname, '../src/runtime-build.js'), path.join(root, 'src/runtime-build.js'));
     const result = spawnSync(process.execPath, ['-e', "require('./src/topic')"], { cwd: root, encoding: 'utf8' });
     assert.equal(result.status, 1);
     assert.match(result.stderr, /run npm run build before starting/);

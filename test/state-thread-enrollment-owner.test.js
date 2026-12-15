@@ -166,6 +166,9 @@ test('refusal metadata keys and writes stay in their owners', () => {
     const sites = [];
     function scan(node) {
       if (namespace.test(literalText(node) ?? '')) sites.push('refusal key');
+      if (ts.isIdentifier(node) && node.text === 'REFUSED_MESSAGE_PREFIX') {
+        assert.ok([owner, held].includes(file), `refused message prefix used outside its owners in ${file}`);
+      }
       if (ts.isCallExpression(node) && [owner, held].includes(file) && /\.(?:prepare|exec)$/.test(node.expression.getText(tree)) &&
           /\b(?:INSERT(?: OR \w+)? INTO|UPDATE|DELETE FROM)\s+meta\b/i.test(
             literalText(node.arguments[0]) ?? node.arguments[0]?.getText(tree) ?? '')) {

@@ -10,6 +10,7 @@ import {
 } from './constants';
 import type { MessageState } from './constants';
 import { DECISION_NATIVE_OUTCOMES } from '../state/decision/types';
+import { acceptsLateNativeEvidence } from '../state/not-submitted-evidence';
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object';
@@ -86,13 +87,14 @@ export function recordNativeAcknowledgment(
     if (!state.currentMessageBinding(message)?.current) throw new Error('native acknowledgment owner or generation is stale');
     const duplicate = state.db.prepare('SELECT id FROM receipts WHERE discord_id=? AND kind=? LIMIT 1').get(messageId, ACK.RECEIVED);
     if (duplicate) return { recorded: false, duplicate: true, messageId };
+    const lateEvidence = acceptsLateNativeEvidence(state, message);
     if (!([MESSAGE_STATES.DISPATCHING, MESSAGE_STATES.SUBMITTED, MESSAGE_STATES.REPLY_READY,
       MESSAGE_STATES.REPLYING, MESSAGE_STATES.REPLY_FAILED, MESSAGE_STATES.REPLY_UNKNOWN,
-      MESSAGE_STATES.REPLIED, MESSAGE_STATES.UNCERTAIN] as readonly MessageState[]).includes(message.state)) {
+      MESSAGE_STATES.REPLIED, MESSAGE_STATES.UNCERTAIN] as readonly MessageState[]).includes(message.state) && !lateEvidence) {
       throw new Error(`native acknowledgment is not accepted in state ${message.state}`);
     }
     state.receipt(messageId, ACK.RECEIVED, { provider, nativeId, generation, source: 'explicit-native-ack' });
-    if (([MESSAGE_STATES.DISPATCHING, MESSAGE_STATES.UNCERTAIN] as readonly MessageState[]).includes(message.state)) {
+    if (message.state === MESSAGE_STATES.DISPATCHING || message.state === MESSAGE_STATES.UNCERTAIN || lateEvidence) {
       state.db.prepare('UPDATE messages SET state=?, error=NULL, updated_at=? WHERE discord_id=? AND state=?')
         .run(MESSAGE_STATES.SUBMITTED, new Date().toISOString(), messageId, message.state);
       state.receipt(messageId, 'dispatch-already-acknowledged', {
