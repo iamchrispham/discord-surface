@@ -1,7 +1,7 @@
 'use strict';
 
 const { ORDINARY_RECEIPT_KINDS } = require('../../ordinary/constants');
-const { THREAD_RECEIPT_KINDS } = require('../thread-enrollment');
+const { THREAD_RECEIPT_KINDS } = require('../../../dist/state/thread-enrollment/contracts');
 
 function threadBindingTransition(db, binding) {
   const transition = db.prepare(`SELECT json_extract(detail, '$.intakeCutoff') AS intakeCutoff

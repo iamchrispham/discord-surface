@@ -10,9 +10,16 @@ const ts = require('typescript');
 // Reads regex literals and static RegExp patterns. Constructor aliases, Reflect.construct, .source reads, and runtime-computed patterns are out of scope.
 const category = /^(?:(?:gc|General_Category)=)?(?:Cf|Format|Zl|Line_Separator|Zp|Paragraph_Separator)$|^Bidi_Control$/;
 const guardedCharacter = /[\p{Cf}\p{Zl}\p{Zp}]/u;
+const controlCategory = /^(?:(?:gc|General_Category)=)?(?:Cc|Control|cntrl)$/;
+const nonLayoutControl = /[^\P{Cc}\t-\r]/u;
+const controlEscapes = new Map([
+  ['\\0', 0], ['\\t', 9], ['\\n', 10], ['\\v', 11], ['\\f', 12], ['\\r', 13],
+]);
 
-function codePoint(token) {
-  if (/^\\(?:u[\da-f]{4}|u\{[\da-f]{1,6}\}|x[\da-f]{2})$/i.test(token)) {
+function codePoint(token, inClass, legacy) {
+  if (controlEscapes.has(token)) return controlEscapes.get(token);
+  if (legacy && token.startsWith('\\u{')) return undefined;
+  if (/^\\(?:u[\da-f]{4}|u\{[\da-f]+\}|x[\da-f]{2})$/i.test(token)) {
     return Number.parseInt(token.slice(2).replace(/[{}]/g, ''), 16);
   }
   if (/^\\u[\da-f]{4}\\u[\da-f]{4}$/i.test(token)) {
@@ -21,8 +28,13 @@ function codePoint(token) {
       Number.parseInt(token.slice(8), 16),
     ).codePointAt(0);
   }
+  if (/^\\c[A-Za-z]$/.test(token) || (legacy && inClass && /^\\c[0-9_]$/.test(token))) {
+    return token.charCodeAt(2) % 32;
+  }
+  if (inClass && token === '\\b') return 8;
   if (!token.startsWith('\\')) return token.codePointAt(0);
-  if (guardedCharacter.test(token.slice(1))) return token.codePointAt(1);
+  const escaped = token.slice(1);
+  if (guardedCharacter.test(escaped) || (legacy && /^\p{Cc}$/u.test(escaped))) return escaped.codePointAt(0);
   return undefined;
 }
 
@@ -54,11 +66,11 @@ function legacyOctalTokens(tokens) {
   });
 }
 
-function containsGuardedCharacter(pattern, flags) {
+function containsGuardedCharacter(pattern, flags, { property = category, character = guardedCharacter } = {}) {
   const unicodeSets = flags?.includes('v');
-  const tokens = pattern.match(/\\[pP]\{[^}]+\}|\\u[dD][89aAbB][\da-fA-F]{2}\\u[dD][c-fC-F][\da-fA-F]{2}|\\u\{[\da-fA-F]+\}|\\u[\da-fA-F]{4}|\\x[\da-fA-F]{2}|\\[0-9]+|\\[\s\S]|./gsu) ?? [];
-  const legacyOctal = flags !== undefined && !/[uv]/.test(flags);
-  const members = legacyOctal && tokens.some(token => /^\\[0-7]/.test(token)) ? legacyOctalTokens(tokens) : tokens;
+  const tokens = pattern.match(/\\[pP]\{[^}]+\}|\\u[dD][89aAbB][\da-fA-F]{2}\\u[dD][c-fC-F][\da-fA-F]{2}|\\u\{[\da-fA-F]+\}|\\u[\da-fA-F]{4}|\\x[\da-fA-F]{2}|\\c[A-Za-z0-9_]|\\[0-9]+|\\[\s\S]|./gsu) ?? [];
+  const legacy = flags !== undefined && !/[uv]/.test(flags);
+  const members = legacy && tokens.some(token => /^\\[0-7]/.test(token)) ? legacyOctalTokens(tokens) : tokens;
   let depth = 0;
   for (let index = 0; index < members.length; index += 1) {
     const token = members[index];
@@ -71,17 +83,17 @@ function containsGuardedCharacter(pattern, flags) {
       index += 1;
       continue;
     }
-    // Flagless property escapes are flagged because they would match literal text.
-    if (/^\\[pP]\{/.test(token) && category.test(token.slice(3, -1))) return true;
-    const first = codePoint(token);
+    // The format inventory also forbids property spelling without Unicode mode.
+    if (/^\\[pP]\{/.test(token) && property.test(token.slice(3, -1)) && (!legacy || property === category)) return true;
+    const first = codePoint(token, depth > 0, legacy);
     if (first === undefined) continue;
     const end = members[index + 2];
     const rangeEnd = depth > 0 && members[index + 1] === '-' && end !== undefined && end !== ']' &&
         !(unicodeSets && (end === '[' || end === '-'))
-      ? codePoint(end)
+      ? codePoint(end, true, legacy)
       : undefined;
     for (let point = first; point <= Math.min(rangeEnd ?? first, 0x10ffff); point += 1) {
-      if (guardedCharacter.test(String.fromCodePoint(point))) return true;
+      if (character.test(String.fromCodePoint(point))) return true;
     }
     if (rangeEnd !== undefined) index += 2;
   }
@@ -162,6 +174,37 @@ function staticString(node, checker, parents = new Set()) {
   return undefined;
 }
 
+function staticPattern(expression, checker, visited = new Set()) {
+  if (!expression || visited.has(expression)) return undefined;
+  const node = unwrapParentheses(expression);
+  if (ts.isRegularExpressionLiteral(node)) {
+    const literal = node.getText();
+    const end = literal.lastIndexOf('/');
+    return { pattern: literal.slice(1, end), flags: literal.slice(end + 1) };
+  }
+  if ((ts.isNewExpression(node) || ts.isCallExpression(node)) && namedCallee(node.expression).name === 'RegExp') {
+    const pattern = staticString(node.arguments?.[0], checker);
+    if (pattern === undefined) return undefined;
+    return { pattern, flags: node.arguments?.[1] ? staticString(node.arguments[1], checker) : '' };
+  }
+  if (ts.isIdentifier(node)) {
+    const declaration = checker.getSymbolAtLocation(node)?.valueDeclaration;
+    if (declaration && ts.isVariableDeclaration(declaration) && declaration.parent.flags & ts.NodeFlags.Const) {
+      return staticPattern(declaration.initializer, checker, new Set(visited).add(expression));
+    }
+  }
+  return undefined;
+}
+
+function replacesControls(node, checker) {
+  if (!ts.isCallExpression(node)) return false;
+  const { name, receiver } = namedCallee(node.expression);
+  if (!receiver || (name !== 'replace' && name !== 'replaceAll')) return false;
+  const regex = staticPattern(node.arguments[0], checker);
+  return regex && !containsGuardedCharacter(regex.pattern, regex.flags) &&
+    containsGuardedCharacter(regex.pattern, regex.flags, { property: controlCategory, character: nonLayoutControl });
+}
+
 function findViolations(root) {
   const owner = path.join(root, 'hidden-characters.ts');
   const files = fs.readdirSync(root, { recursive: true, withFileTypes: true })
@@ -175,19 +218,9 @@ function findViolations(root) {
   const violations = [];
   for (const file of program.getSourceFiles()) {
     function visit(node) {
-      let pattern;
-      let flags;
-      if (ts.isRegularExpressionLiteral(node)) {
-        const literal = node.getText(file);
-        const end = literal.lastIndexOf('/');
-        pattern = literal.slice(1, end);
-        flags = literal.slice(end + 1);
-      } else if ((ts.isNewExpression(node) || ts.isCallExpression(node)) &&
-          namedCallee(node.expression).name === 'RegExp') {
-        pattern = staticString(node.arguments?.[0], checker);
-        flags = node.arguments?.[1] ? staticString(node.arguments[1], checker) : '';
-      }
-      if (pattern !== undefined && containsGuardedCharacter(pattern, flags)) {
+      const regex = ts.isRegularExpressionLiteral(node) || ts.isNewExpression(node) || ts.isCallExpression(node)
+        ? staticPattern(node, checker) : undefined;
+      if ((regex && containsGuardedCharacter(regex.pattern, regex.flags)) || replacesControls(node, checker)) {
         const { line } = file.getLineAndCharacterOfPosition(node.getStart(file));
         violations.push(path.relative(root, file.fileName) + ':' + (line + 1));
       }
@@ -236,5 +269,37 @@ test('the inventory reports static guarded patterns and raw characters in non-co
 
   const expected = fixtures.filter(([, , reported]) => reported).map(([name]) => name + '.cjs:1');
   expected.push('raw.txt:2');
+  assert.deepEqual(findViolations(root).sort(), expected.sort());
+});
+
+test('the inventory reports control replacements and accepts refusal and layout patterns', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hidden-control-replacement-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fixtures = [
+    ['preview', "text => text.replace(/[\\u0000-\\u001f\\u007f]/gu, ' ')", true],
+    ['reason', "text => text.replace(/[\\x80-\\x9f]+/g, '')", true],
+    ['constant', "const pattern = /\\p{Cc}/gu; text.replaceAll((pattern), ' ')", true],
+    ['constructor', "text => text['replace'](new RegExp('\\\\p{Control}', 'gu'), '')", true],
+    ['nul', "text => text.replace(/\\0/gu, '')", true],
+    ['nul-class', "text => text.replace(/[\\0]/gv, '')", true],
+    ['control-letter', "text => text.replace(/\\cA/gu, '')", true],
+    ['control-digit', "text => text.replace(/[\\c1]/g, '')", true],
+    ['control-underscore', "text => text.replace(/[\\c_]/g, '')", true],
+    ['control-range', "text => text.replace(/[\\0-\\t]/u, '')", true],
+    ['padded-code-point', "text => text.replace(/[\\u{0000001}]/v, '')", true],
+    ['legacy-braced-escape', "text => text.replace(/\\u{1}/, '')", false],
+    ['legacy-control-identity', "text => text.replace(/\\c1/, '')", false],
+    ['legacy-escaped-literal', "text => text.replace(/[" + String.fromCharCode(92, 31) + "]/, '')", true],
+    ['legacy-property-identity', "text => text.replace(/\\p{Cc}/, '')", false],
+    ['backspace', "text => text.replace(/[\\b]/gu, '')", true],
+    ['refusal', 'text => /[\\u0000-\\u001f\\u007f]/u.test(text)', false],
+    ['property-refusal', 'text => /\\p{Cc}/u.test(text)', false],
+    ['layout', "text => text.replace(/[\\r\\n]+$/u, '')", false],
+    ['layout-letter-range', "text => text.replace(/[\\t-\\r]/v, ' ')", false],
+    ['layout-range', "text => text.replace(/[\\x09-\\x0d]+/g, ' ')", false],
+    ['word-boundary', "text => text.replace(/\\b/gu, '')", false],
+  ];
+  for (const [name, source] of fixtures) fs.writeFileSync(path.join(root, name + '.cjs'), source);
+  const expected = fixtures.filter(([, , reported]) => reported).map(([name]) => name + '.cjs:1');
   assert.deepEqual(findViolations(root).sort(), expected.sort());
 });

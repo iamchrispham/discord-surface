@@ -7,6 +7,7 @@ const { normalizeAttachments } = require('../attachments');
 const { serializeReplyContext } = require('../reply-context');
 const { THREAD_STATES, THREAD_INTAKE_REASONS } = require('./thread-enrollment');
 const { intakeCutoffDecision } = require('./intake');
+const { heldMessageRejection, recordIntakeRejection } = require('./intake-rejection');
 const { currentThreadRefusal, isReturningRefusal } = require('../../dist/state/thread-enrollment/refusals');
 const { hasStagedRefusedMessages, stageRefusedMessage } = require('./thread-enrollment/refused-messages');
 const { WATCHER_NOTICE_RECEIPTS, WATCHER_NOTICE_JOURNAL, WATCHER_NOTICE_AUTHORITY, WATCHER_NOTICE_PUBLICATION_SOURCE } = require('./watcher-notice');
@@ -51,7 +52,7 @@ function createMessageIntakeHandlers({
 }) {
   return {
     acceptDiscordMessage(event, { ready = true, coverageId = null, expectedBinding = null, agentToken = null,
-      replayRefused = false, townHallReplay = null, machineId } = {}) {
+      replayRefused = false, townHallReplay = null, machineId, threadParentId = null } = {}) {
     const config = this.requireConfig();
     const transact = operation => replayRefused ? operation() : this.transaction(operation);
     if (coverageId !== null) assertText(coverageId, 'coverageId', 128);
@@ -67,6 +68,8 @@ function createMessageIntakeHandlers({
           const route = this.getMessageRoute(event.channelId);
           if (!route?.enrollment || route.enrollment.state !== THREAD_STATES.PENDING ||
               !bindingMatchesExpected(route.binding, expectedBinding)) return { stale: true };
+          const heldRejection = heldMessageRejection(this, route.binding.channelId, event.channelId, event.id);
+          if (heldRejection) return this.reject(heldRejection);
           stageRefusedMessage(this, route.enrollment, route.binding, event);
           return { accepted: false };
         });
@@ -74,47 +77,18 @@ function createMessageIntakeHandlers({
     }
     let attachments;
     try { attachments = normalizeAttachments(event?.attachments); } catch { attachments = null; }
-    const validEvent = event && [event.id, event.guildId, event.channelId, event.authorId].every(value => typeof value === 'string' && value.length > 0) &&
+    const hasReceiptIdentity = event && [event.id, event.guildId, event.channelId].every(value => typeof value === 'string' && value.length > 0);
+    if (!hasReceiptIdentity) return this.reject('invalid-event');
+    const validEvent = typeof event.authorId === 'string' && event.authorId.length > 0 &&
       typeof event.content === 'string' && event.content.length <= 10000 && attachments !== null && (event.content.length > 0 || attachments.length > 0);
-    if (!validEvent) {
-      if (event && [event.id, event.guildId, event.channelId].every(value => typeof value === 'string' && value.length > 0)) {
-        const result = transact(() => {
-          const route = this.getMessageRoute(event.channelId);
-          const binding = route?.binding || this.getBinding(event.channelId);
-          const enrollment = route?.enrollment || null;
-          const authorityChannelId = binding?.channelId || event.channelId;
-          if (!bindingMatchesExpected(binding, expectedBinding)) return { accepted: false, stale: true, reason: 'stale-binding' };
-          if (this.ordinaryHandoffPauses.has(authorityChannelId) || this.getIntakeWatermark(authorityChannelId)?.detail === INTAKE_BOUNDARY_DETAILS.ORDINARY_HANDOFF) {
-            if (enrollment) this.noteThreadMessage(enrollment.threadId, event.id, false);
-            else this.upsertIntakeWatermark(event, false, null);
-            this.receipt(null, 'intake-rejected', {
-              discordId: event.id, channelId: authorityChannelId,
-              ...(enrollment ? { deliveryChannelId: event.channelId } : {}),
-              reason: 'handoff-intake-paused', ready
-            });
-            return this.reject('handoff-intake-paused');
-          }
-          if (enrollment) this.noteThreadMessage(enrollment.threadId, event.id, false, coverageId);
-          else this.upsertIntakeWatermark(event, ready, coverageId);
-          this.receipt(null, 'intake-rejected', {
-            discordId: event.id, channelId: authorityChannelId,
-            ...(enrollment ? { deliveryChannelId: event.channelId } : {}),
-            reason: 'invalid-event', ready
-          });
-          return null;
-        });
-        if (result?.stale) return result;
-      }
-      return this.reject('invalid-event');
-    }
-    const isWatcherNotice = Boolean(event.isBot && event.content.startsWith(WATCHER_NOTICE_PREFIX));
-    const directPost = isWatcherNotice ? false : this.excludeDirectPost(event);
+    const isWatcherNotice = Boolean(validEvent && event.isBot && event.content.startsWith(WATCHER_NOTICE_PREFIX));
+    const directPost = validEvent && !isWatcherNotice && this.excludeDirectPost(event);
     return transact(() => {
       const route = this.getMessageRoute(event.channelId);
       const binding = route?.binding || this.getBinding(event.channelId);
       const enrollment = route?.enrollment || null;
       const authorityChannelId = binding?.channelId || event.channelId;
-      if (townHallReplay) {
+      if (validEvent && townHallReplay) {
         if (event !== townHallReplay.record.event || !ownsTownHallHold(this, townHallReplay)) return { accepted: false, stale: true };
         const ending = replayRouteEnding(this, townHallReplay, route);
         if (ending) {
@@ -131,29 +105,48 @@ function createMessageIntakeHandlers({
       if (!bindingMatchesExpected(binding, expectedBinding)) return { accepted: false, stale: true, reason: 'stale-binding' };
       const handoffPaused = this.ordinaryHandoffPauses.has(authorityChannelId) ||
         this.getIntakeWatermark(authorityChannelId)?.detail === INTAKE_BOUNDARY_DETAILS.ORDINARY_HANDOFF;
-      if (handoffPaused && !enrollment) {
-        this.upsertIntakeWatermark(event, false, null);
+      const heldParentId = enrollment?.parentChannelId || threadParentId ||
+        (!route && this.getThreadEnrollment(event.channelId)?.parentChannelId);
+      if (heldParentId) {
+        const heldRejection = heldMessageRejection(this, heldParentId, event.channelId, event.id);
+        if (heldRejection) {
+          if (enrollment) this.noteThreadMessage(enrollment.threadId, event.id, false, handoffPaused ? null : coverageId);
+          return this.reject(heldRejection);
+        }
+      }
+      if (handoffPaused && (!enrollment || !validEvent)) {
+        if (enrollment) this.noteThreadMessage(enrollment.threadId, event.id, false);
+        else this.upsertIntakeWatermark(event, false, null);
         this.receipt(null, 'intake-rejected', {
           discordId: event.id, channelId: authorityChannelId,
           ...(enrollment ? { deliveryChannelId: event.channelId } : {}),
           reason: 'handoff-intake-paused', ready
         });
-        return this.reject('handoff-intake-paused');
+        return this.reject(validEvent ? 'handoff-intake-paused' : 'invalid-event');
       }
       if (handoffPaused) {
         ready = false;
         coverageId = null;
       }
       const parentCutoff = route?.handoffCutoffId || null;
-      let intakeCutoff = enrollment
-        ? enrollment.recoveredThroughId
-        : this.getIntakeWatermark(authorityChannelId)?.recovered_through_id || null;
-      if (enrollment && parentCutoff && (!intakeCutoff || compareDiscordIds(intakeCutoff, parentCutoff) < 0)) {
-        intakeCutoff = parentCutoff;
+      let intakeCutoff = null;
+      if (validEvent) {
+        intakeCutoff = enrollment ? enrollment.recoveredThroughId : this.getIntakeWatermark(authorityChannelId)?.recovered_through_id || null;
+        if (enrollment && parentCutoff && (!intakeCutoff || compareDiscordIds(intakeCutoff, parentCutoff) < 0)) {
+          intakeCutoff = parentCutoff;
+        }
       }
-      const cutoffReason = intakeCutoffDecision(event.id, intakeCutoff, compareDiscordIds);
       if (enrollment) this.noteThreadMessage(enrollment.threadId, event.id, false, coverageId);
       else this.upsertIntakeWatermark(event, ready, coverageId);
+      if (!validEvent) {
+        this.receipt(null, 'intake-rejected', {
+          discordId: event.id, channelId: authorityChannelId,
+          ...(enrollment ? { deliveryChannelId: event.channelId } : {}),
+          reason: 'invalid-event', ready
+        });
+        return this.reject('invalid-event');
+      }
+      const cutoffReason = intakeCutoffDecision(event.id, intakeCutoff, compareDiscordIds);
       let agent = null;
       let invalidAgent = false;
       let notice = null;
@@ -282,9 +275,8 @@ function createMessageIntakeHandlers({
         return this.reject('agent-request-withdrawn');
       }
       if (cutoffReason && !townHallReplayMatches) {
-        this.receipt(null, 'intake-rejected', {
-          discordId: event.id, channelId: authorityChannelId,
-          ...(enrollment ? { deliveryChannelId: event.channelId } : {}),
+        recordIntakeRejection(this, {
+          id: event.id, channelId: authorityChannelId, deliveryChannelId: enrollment ? event.channelId : null,
           reason: cutoffReason, ready
         });
         return this.reject(cutoffReason);

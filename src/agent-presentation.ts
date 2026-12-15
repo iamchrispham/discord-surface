@@ -1,5 +1,6 @@
 import { KINDS } from './agent-message';
 import type { AgentMessage } from './agent-message';
+import { boundedSingleLineDisplay } from './hidden-characters';
 
 export const AGENT_PRESENTATIONS = Object.freeze({
   LEGACY: 'legacy',
@@ -10,16 +11,8 @@ export type AgentPresentation = typeof AGENT_PRESENTATIONS[keyof typeof AGENT_PR
 
 const PREVIEW_EXCERPT_LIMIT = 240;
 
-function previewExcerpt(text: string): string {
-  const normalized = text
-    .replace(/[\u0000-\u001f\u007f]/gu, ' ')
-    .replace(/\s+/gu, ' ')
-    .trim();
-  if (normalized.length <= PREVIEW_EXCERPT_LIMIT) return normalized;
-  return `${normalized.slice(0, PREVIEW_EXCERPT_LIMIT - 1).trimEnd()}…`;
-}
-
 export function agentMessagePreview(packet: AgentMessage): string {
   const label = packet.kind === KINDS.RESULT ? 'Agent result' : 'Agent request';
-  return `${label} from ${packet.source.provider} to ${packet.target.provider}: ${previewExcerpt(packet.text)}`;
+  const excerpt = boundedSingleLineDisplay(packet.text, PREVIEW_EXCERPT_LIMIT, { collapseWhitespace: true, ellipsis: '…' });
+  return `${label} from ${packet.source.provider} to ${packet.target.provider}: ${excerpt}`;
 }

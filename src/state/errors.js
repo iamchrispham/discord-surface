@@ -1,5 +1,6 @@
 'use strict';
 
 class StateCorruptError extends Error {}
+class StoreRecoveryRequiredError extends StateCorruptError {}
 
-module.exports = { StateCorruptError };
+module.exports = { StateCorruptError, StoreRecoveryRequiredError };
