@@ -338,7 +338,7 @@ const messageDispatchHandlers = createMessageDispatchHandlers({ BindingError, St
 const transportReceiptHandlers = createTransportReceiptHandlers({
   assertText, BindingError, MESSAGE_STATES, INTERACTION_TRANSPORT, READINESS, bindingMatchesExpected,
   parseJson, TRANSPORT_RECEIPT_ATTEMPT, TRANSPORT_RECEIPT_OUTCOME, TRANSPORT_RECEIPT_OUTCOMES, NOT_SUBMITTED_NOTICE_RECEIPTS,
-  DISPATCH_FAILED_NOTICE_RECEIPTS, DISPATCH_CLAIM_RECEIPT, NATIVE_ACK_RECEIPT, discordNonce
+  DISPATCH_FAILED_NOTICE_RECEIPTS, DISPATCH_CLAIM_RECEIPT, NATIVE_ACK_RECEIPT, RECOVERY_LIMITS, discordNonce
 });
 
 function assertText(value, name, max = 512) {
@@ -1244,6 +1244,8 @@ class SurfaceState {
   recordTransportReceiptOutcome(messageId, outcome, detail = {}, transport = null) { return transportReceiptHandlers.recordTransportReceiptOutcome.apply(this, arguments); }
 
   pruneExpiredTransportReceiptWaits() { return transportReceiptHandlers.pruneExpiredTransportReceiptWaits.call(this); }
+
+  startFailureNoticeRun() { return transportReceiptHandlers.startFailureNoticeRun.call(this); }
 
   beginNotSubmittedNotice(messageId, detail) { return transportReceiptHandlers.beginNotSubmittedNotice.apply(this, arguments); }
 

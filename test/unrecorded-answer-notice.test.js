@@ -2,13 +2,14 @@
 
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 const { ChannelType, Client, Routes } = require('discord.js');
 const { DiscordGateway } = require('../src/discord');
 const canonical = require('../src/decision-canonical');
 const { encodeDecisionCustomId } = require('../src/discord-interaction');
-const { SurfaceState } = require('../src/state');
+const { DISPATCH_FAILED_NOTICE_RECEIPTS, RECOVERY_LIMITS, SurfaceState } = require('../src/state');
 const { fixture, closeFixture, canonicalRoute, presentation, click, materializedWinner } = require('./decision-state-fixture');
 
 const START = 1_765_000_000_000;
@@ -78,20 +79,36 @@ function simulation(t, f) {
       return { id: 'notice' };
     }
   };
-  const start = () => {
+  const createGateway = () => {
     const gateway = new DiscordGateway({ state: f.state, providers: {}, logger: line => events.logs.push(line),
       interactionFetch: async (_url, options) => {
         events.callbacks.push(JSON.parse(options.body));
         return { ok: true, status: 204, body: { async cancel() {} } };
       },
-      client: { user: { id: 'bot' }, application: { id: 'application' }, on() {}, off() {}, async destroy() {},
+      client: { user: { id: 'bot' }, application: { id: 'application' }, on() {}, off() {}, async login() {}, async destroy() {},
         channels: { async fetch(id, options) {
           events.fetches.push({ id, force: options?.force });
           return events.fetch ? events.fetch(id, options) : parent;
         } } }
     });
-    gateway.started = gateway.ready = gateway.transportReady = true;
     f.gateways.push(gateway);
+    return gateway;
+  };
+  const start = () => {
+    const gateway = createGateway();
+    gateway.started = gateway.ready = gateway.transportReady = true;
+    return gateway;
+  };
+  const boot = async () => {
+    const gateway = createGateway();
+    const secret = path.join(f.dir, 'discord.secret');
+    fs.writeFileSync(secret, 'DISCORD_TOKEN=fixture-token\n', { mode: 0o600 });
+    t.mock.method(gateway, 'registerApplicationCommand', async () => {});
+    t.mock.method(gateway, 'recoverTransport', async () => {
+      gateway.ready = true;
+      return { ready: true, state: 'ready' };
+    });
+    await gateway.start(secret);
     return gateway;
   };
   const restart = async gateway => {
@@ -100,7 +117,7 @@ function simulation(t, f) {
     f.state = new SurfaceState(f.dbPath);
     return start();
   };
-  return { events, parent, start, restart };
+  return { events, parent, start, restart, boot };
 }
 
 const recover = gateway => gateway.startDecisionRecovery(undefined, null, true);
@@ -538,11 +555,11 @@ for (const outcome of ['rejected', 'unknown']) {
   });
 }
 
-test('the sweep keeps a reservation through a held and refunded fifth repair try', { timeout: 10000 }, async t => {
+async function prepareFifthRepair(t) {
   const f = setup(t);
-  const { events, start } = simulation(t, f);
+  const { events, boot } = simulation(t, f);
   attemptAtMinute(f, admit(f));
-  const gateway = start();
+  const gateway = await boot();
   await pass(gateway);
   events.repaired = true;
   events.send = () => { throw Object.assign(new Error('repair post refused'), { status: 403 }); };
@@ -550,8 +567,12 @@ test('the sweep keeps a reservation through a held and refunded fifth repair try
   assert.equal(events.posts.length, 5);
   const reservation = noticeRow(f.state);
   assert.ok(reservation);
-
   t.mock.timers.setTime(Date.now() + 86_400_000);
+  return { f, events, boot, gateway, reservation };
+}
+
+test('the sweep keeps a reservation through a held and refunded fifth repair try', { timeout: 10000 }, async t => {
+  const { f, events, gateway, reservation } = await prepareFifthRepair(t);
   const attempt = f.state.beginNotSubmittedNotice(ID, { failed: true, parentOnly: true });
   assert.equal(attempt.started, true);
   assert.equal(attempt.try, 5);
@@ -575,6 +596,43 @@ test('the sweep keeps a reservation through a held and refunded fifth repair try
   assert.equal(noticeRow(f.state), undefined);
   assert.deepEqual(events.posts.map(post => post.content), [noticeText('5551'), ...Array(5).fill(successText('5551'))]);
 });
+
+for (const restart of [true, false]) {
+  test(`the sweep clears an unrecorded fifth repair outcome ${restart ? 'after Gateway start' : 'at the post deadline'}`,
+    { timeout: 10000 }, async t => {
+      const { f, events, boot, gateway, reservation } = await prepareFifthRepair(t);
+      const { OUTCOME } = DISPATCH_FAILED_NOTICE_RECEIPTS;
+      f.state.db.exec(`CREATE TRIGGER refuse_final_notice_outcome BEFORE INSERT ON receipts
+        WHEN NEW.kind = '${OUTCOME}' BEGIN SELECT RAISE(ABORT, 'fixture outcome write refused'); END;`);
+      events.send = () => ({ id: 'accepted-fifth' });
+      gateway.notSubmittedFollowUp.resendFailureNotice(f.state.getMessage(ID));
+      await Promise.all([...gateway.inFlight]);
+      f.state.db.exec('DROP TRIGGER refuse_final_notice_outcome');
+
+      const { parentAttemptId } = f.state.readFailureNoticeTarget(ID);
+      assert.ok(parentAttemptId, 'the accepted attempt has no saved outcome');
+      assert.deepEqual(f.state.listOwedFailureNoticeIds({ messageIds: [ID] }), []);
+      assert.equal(f.state.readUnresolvedNotice(ID, { failed: true, parent: true,
+        attemptId: parentAttemptId, destination: 'channel' }), null);
+      assert.equal(failedStatus(f.state), undefined);
+      let sweepingGateway = gateway;
+      if (restart) {
+        await gateway.stop();
+        f.state.close();
+        f.state = new SurfaceState(f.dbPath);
+        sweepingGateway = await boot();
+      } else {
+        t.mock.timers.setTime(Date.now() + 2 * RECOVERY_LIMITS.timeoutMs - 1);
+        await pass(gateway);
+        assert.deepEqual(noticeRow(f.state), reservation, 'lookup and send can still be within their deadlines');
+        t.mock.timers.setTime(Date.now() + 1);
+      }
+      await pass(sweepingGateway);
+      assert.equal(noticeRow(f.state), undefined, 'the ended try cannot keep the reservation');
+      await pass(sweepingGateway);
+      assert.deepEqual(events.posts.map(post => post.content), [noticeText('5551'), ...Array(5).fill(successText('5551'))]);
+    });
+}
 
 test('the retirement sweep removes an exhausted repair reservation after a refused delete', { timeout: 10000 }, async t => {
   const f = setup(t);

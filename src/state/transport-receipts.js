@@ -62,8 +62,12 @@ function activeReceiptWait(state, message, now = Date.now()) {
 function createTransportReceiptHandlers({
   assertText, BindingError, MESSAGE_STATES, INTERACTION_TRANSPORT, READINESS, bindingMatchesExpected,
   parseJson, TRANSPORT_RECEIPT_ATTEMPT, TRANSPORT_RECEIPT_OUTCOME, TRANSPORT_RECEIPT_OUTCOMES, NOT_SUBMITTED_NOTICE_RECEIPTS,
-  DISPATCH_FAILED_NOTICE_RECEIPTS, DISPATCH_CLAIM_RECEIPT, NATIVE_ACK_RECEIPT, discordNonce
+  DISPATCH_FAILED_NOTICE_RECEIPTS, DISPATCH_CLAIM_RECEIPT, NATIVE_ACK_RECEIPT, RECOVERY_LIMITS, discordNonce
 }) {
+  const gatewayStartReceiptIds = new WeakMap();
+  // The parent lookup and the send each have their own recovery deadline.
+  const PARENT_NOTICE_ATTEMPT_LIMIT_MS = 2 * RECOVERY_LIMITS.timeoutMs;
+
   function transportReceiptNonce(messageId) {
     return discordNonce(`transport:${messageId}`, 0);
   }
@@ -378,9 +382,16 @@ function createTransportReceiptHandlers({
     });
   },
 
+  startFailureNoticeRun() {
+    const { id } = this.db.prepare('SELECT COALESCE(MAX(id), 0) AS id FROM receipts').get();
+    gatewayStartReceiptIds.set(this, id);
+  },
+
   // Refused messages whose failure notice is owed: none recorded sent or ended, and tries left. Never their dispatch.
   listOwedFailureNoticeIds({ channelIds = null, messageIds = null, deletedThreadId = null, includeUnsettledParent = false } = {}) {
     const { ATTEMPT, OUTCOME } = DISPATCH_FAILED_NOTICE_RECEIPTS;
+    const gatewayStartReceiptId = includeUnsettledParent ? gatewayStartReceiptIds.get(this) ?? null : null;
+    const attemptCutoff = gatewayStartReceiptId === null ? null : new Date(Date.now() - PARENT_NOTICE_ATTEMPT_LIMIT_MS).toISOString();
     return this.db.prepare(`WITH candidates AS (
       SELECT m.discord_id, m.state, m.created_at, m.rowid,
         (t.thread_id IS NOT NULL AND (SELECT json_extract(r.detail, '$.source') FROM receipts r
@@ -397,12 +408,13 @@ function createTransportReceiptHandlers({
         AND NOT EXISTS (SELECT 1 FROM receipts WHERE discord_id=m.discord_id AND kind=? AND ${NOTICE_ENDED})
         AND ((SELECT COUNT(*) FROM receipts a WHERE discord_id=m.discord_id AND kind=? AND ${PARENT_NOTICE}=COALESCE(m.parent, 0)
           AND ${spentNoticeAttemptsSql('?')}) < ?
-          OR (:includeUnsettledParent AND m.parent=1 AND (SELECT kind FROM receipts WHERE discord_id=m.discord_id
-            AND kind IN (?, ?) AND ${PARENT_NOTICE}=1 ORDER BY id DESC LIMIT 1)=?))
+          OR (:gatewayStartReceiptId IS NOT NULL AND m.parent=1 AND (
+            SELECT kind=? AND id>:gatewayStartReceiptId AND created_at>:attemptCutoff FROM receipts
+            WHERE discord_id=m.discord_id AND kind IN (?, ?) AND ${PARENT_NOTICE}=1 ORDER BY id DESC LIMIT 1)))
     )
     SELECT discord_id FROM owed WHERE parent=1 OR :threadId IS NULL ORDER BY created_at, rowid`)
       .all({ threadId: deletedThreadId, channels: channelIds && JSON.stringify(channelIds),
-        messages: messageIds && JSON.stringify(messageIds), includeUnsettledParent: Number(includeUnsettledParent) },
+        messages: messageIds && JSON.stringify(messageIds), gatewayStartReceiptId, attemptCutoff },
         INTERACTION_ORIGIN, INTERACTION_SOURCES.DECISION_COMPONENT, THREAD_DEACTIVATION_DETAILS.DELETED,
         MESSAGE_STATES.DISPATCH_FAILED, MESSAGE_STATES.REPLY_FAILED, MESSAGE_STATES.DISPATCH_FAILED,
         THREAD_RECEIPT_KINDS.DELETED_OUTCOME, OUTCOME, ATTEMPT, OUTCOME, FAILED_NOTICE_TRIES, ATTEMPT, OUTCOME, ATTEMPT)

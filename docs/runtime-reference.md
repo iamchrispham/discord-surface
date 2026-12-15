@@ -1988,8 +1988,10 @@ Use `status` to find the error and restore access to the original question or an
 Recovery retries the saved click. When the answer is recorded, the existing parent notice
 reports whether the session received it. The earlier reservation is cleared when the later notice
 is sent or its last try settles without a send confirmation, including an unknown final outcome.
-An in-flight try or a skipped try returned to the retry budget keeps the reservation. The existing
-later notice can still retry an unknown outcome while it has tries left.
+A try without a saved outcome keeps the reservation for up to 60 seconds from its attempt
+receipt, allowing 30 seconds each for parent lookup and sending. After that limit or a Gateway
+start, the sweep treats the try as ended. A skipped try returned to the retry budget keeps the
+reservation. The later notice can still retry an unknown outcome while it has tries left.
 
 Recovery stops when it records the answer or when the click's original binding is removed or
 replaced by an unbind, rebind or handoff. Once that binding ends, answer admission refuses the

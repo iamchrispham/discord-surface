@@ -10,13 +10,13 @@ const STATE_PATH = require.resolve('../src/state.js');
 const OWNER_PATH = path.join(path.dirname(STATE_PATH), 'state', 'transport-receipts.js');
 
 const METHODS = ['getTransportReceipt', 'beginTransportReceipt', 'authorizeTransportReceipt', 'recordTransportReceiptOutcome',
-  'beginNotSubmittedNotice', 'recordNotSubmittedNoticeOutcome', 'listHeldNotSubmitted', 'listOwedFailureNoticeIds', 'listOwedFailureNotices',
+  'startFailureNoticeRun', 'beginNotSubmittedNotice', 'recordNotSubmittedNoticeOutcome', 'listHeldNotSubmitted', 'listOwedFailureNoticeIds', 'listOwedFailureNotices',
   'listOwedUncertainNotices', 'listUncertainHolds', 'closeSettledNoticeRetries',
   'listEndedFailureNotices'];
 const DEPENDENCIES = [
   'assertText', 'BindingError', 'MESSAGE_STATES', 'INTERACTION_TRANSPORT', 'READINESS', 'bindingMatchesExpected',
   'parseJson', 'TRANSPORT_RECEIPT_ATTEMPT', 'TRANSPORT_RECEIPT_OUTCOME', 'TRANSPORT_RECEIPT_OUTCOMES', 'NOT_SUBMITTED_NOTICE_RECEIPTS',
-  'DISPATCH_FAILED_NOTICE_RECEIPTS', 'DISPATCH_CLAIM_RECEIPT', 'NATIVE_ACK_RECEIPT', 'discordNonce'
+  'DISPATCH_FAILED_NOTICE_RECEIPTS', 'DISPATCH_CLAIM_RECEIPT', 'NATIVE_ACK_RECEIPT', 'RECOVERY_LIMITS', 'discordNonce'
 ];
 const OWNER_STATES = ['preloaded', 'absent'];
 
@@ -172,6 +172,9 @@ test('not-submitted notice and held reads', () => {
     withSentinelOwner(ownerState, ({ calls, returns, receiver }) => {
       const messageId = 'message-id';
       const detail = { retrying: true };
+      assert.equal(receiver.startFailureNoticeRun(), returns.startFailureNoticeRun);
+      assertOnlyCall(calls, 'startFailureNoticeRun', receiver, []);
+      calls.length = 0;
       assert.equal(receiver.beginNotSubmittedNotice(messageId, detail), returns.beginNotSubmittedNotice);
       assertOnlyCall(calls, 'beginNotSubmittedNotice', receiver, [messageId, detail]);
       calls.length = 0;
