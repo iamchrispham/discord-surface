@@ -151,7 +151,6 @@ const UNGUARDED_LISTENERS = {
   'src/native/codex-queue.ts': [['abort:onAbort', 'close:inline', 'data:inline', 'data:inline', 'end:inline', 'error:inline', 'error:inline'],
     'app server pipe plumbing only signals the child and settles'],
   'src/native/observation.ts': [['abort:onAbort'], 'sleep only resolves'],
-  'src/native/transcript-search.ts': [['abort:abort'], 'settles the retired search without publishing a result'],
   'src/peer/caller.js': [['abort:onAbort'], 'only settles the request'],
   'src/peer/server.js': [['=onclose:inline', 'SIGINT:onSignal', 'SIGTERM:onSignal'], 'peer server process: abort and async close']
 };
@@ -282,8 +281,10 @@ const GUARDED_SITES = {
   'missing transcript cleanup': 'retries only advisory deletes and leaves submitted messages in custody',
   'missing transcript report': 'writes an advisory note independently of filesystem progress and leaves message custody with the observer',
   'missing transcript status': 'reports an advisory record and leaves message custody with the observer',
+  'transcript folder released': 'lets dispatch check admission again while keeping the cursor unwritten',
   'transcript probe abort': 'settles the cursor read and leaves any other observers attached',
   'transcript search': 'checks for a transcript without changing message custody',
+  'transcript search abort': 'settles the retired search without publishing a result',
   'owner predecessor commit': `${HANDOFF}: the scheduled recheck still owns every waiting queue`,
   'owner predecessor recheck': `${HANDOFF}: a failed read keeps the predecessor and its waiting entries intact`,
   'pending handoff recovery poll': 'schedules the next poll before it reads',

@@ -499,50 +499,98 @@ function dispatchFixture(t, kind, search) {
 }
 
 for (const kind of ['direct', 'courier']) {
-  test(`${kind} dispatch leaves a message accepted while its folder is busy and recovery sends it`, { timeout: 5000 }, async t => {
+  test(`${kind} dispatch records a restored transcript after an earlier scan missed it`, { timeout: 5000 }, async t => {
     const search = new TranscriptSearch();
-    const { state, message, sessionRoot, sessionFile, sends, codex, route, run } = dispatchFixture(t, kind, search);
+    const { state, message, sessionRoot, sessionFile, sends, run } = dispatchFixture(t, kind, search);
     const open = fs.promises.opendir;
-    const firstOpen = Promise.withResolvers();
+    const firstClose = Promise.withResolvers();
+    const missedFolder = Promise.withResolvers();
     let opens = 0;
-    t.mock.method(fs.promises, 'opendir', dir => dir === sessionRoot && ++opens === 1 ? firstOpen.promise : open(dir));
+    t.mock.method(fs.promises, 'opendir', async dir => {
+      if (dir !== sessionRoot || ++opens !== 1) return open(dir);
+      return {
+        read: async () => null,
+        close: () => {
+          missedFolder.resolve();
+          return firstClose.promise;
+        }
+      };
+    });
+    const watch = search.follow(message.nativeId, sessionRoot);
+    await missedFolder.promise;
+    writeRestoredTranscript(sessionFile);
+    const dispatch = run();
+    await flush();
+    assert.equal(opens, 1);
+    assert.deepEqual(sends, []);
+    firstClose.resolve();
+
+    await dispatch;
+    const { observerCursor, state: messageState } = state.getMessage(message.id);
+    assert.equal(observerCursor?.file, sessionFile);
+    assert.equal(observerCursor.offset, fs.statSync(sessionFile).size);
+    assert.equal(messageState, 'submitted');
+    assert.equal(opens, 2);
+    assert.equal(sends.length, 1);
+    assert.deepEqual(sends[0], observerCursor);
+    watch.release();
+  });
+
+  test(`${kind} dispatch uses a fresh search even when the earlier scan finds a transcript`, { timeout: 5000 }, async t => {
+    const first = Promise.withResolvers();
+    const second = Promise.withResolvers();
+    const calls = [];
+    const search = new TranscriptSearch({ find: async () => {
+      calls.push(calls.length);
+      if (calls.length === 1) return first.promise;
+      if (calls.length === 2) return second.promise;
+      assert.fail('unexpected search');
+    } });
+    const { state, message, sessionRoot, sessionFile, sends, run } = dispatchFixture(t, kind, search);
     const watch = search.follow(message.nativeId, sessionRoot);
     await flush();
     const dispatch = run();
-    await new Promise(resolve => setTimeout(resolve, 1));
-    assert.equal(opens, 1);
+    writeRestoredTranscript(sessionFile);
+    first.resolve(sessionFile);
+    await watch.firstSearch;
+    await flush();
+    assert.equal(calls.length, 2);
     assert.deepEqual(sends, []);
-    assert.equal((await dispatch).status, 'not_submitted');
-    assert.equal(state.getMessage(message.id).state, 'accepted');
+    assert.equal(watch.file, sessionFile);
+    const replacement = path.join(sessionRoot, `replacement-${message.nativeId}.jsonl`);
+    fs.copyFileSync(sessionFile, replacement);
+    fs.appendFileSync(replacement, '\n');
+    second.resolve(replacement);
+    await dispatch;
+    assert.equal(state.getMessage(message.id).observerCursor.file, replacement);
+    assert.equal(sends[0].offset, fs.statSync(replacement).size);
+    watch.release();
+  });
+
+  test(`${kind} dispatch waits on an unanswered folder without keeping the event loop alive`, { timeout: 5000 }, async t => {
+    const { search, calls } = heldSearch();
+    const { state, message, sessionRoot, sends, consumer, run } = dispatchFixture(t, kind, search);
+    const watch = search.follow(message.nativeId, sessionRoot);
+    await flush();
+    const activeTimeouts = () => process.getActiveResourcesInfo().filter(type => type === 'Timeout').length;
+    const priorTimeouts = activeTimeouts();
+    let settled = false;
+    const dispatch = run().then(result => {
+      settled = true;
+      return result;
+    });
+    await flush();
+    assert.equal(settled, false);
+    assert.equal(calls.length, 1);
+    assert.equal(activeTimeouts(), priorTimeouts);
     assert.equal(state.getMessage(message.id).observerCursor, null);
     assert.equal(state.getCourierAttempt(message.id), null);
-
-    writeRestoredTranscript(sessionFile);
-    firstOpen.resolve(await open(sessionRoot));
-    await watch.firstSearch;
+    assert.deepEqual(sends, []);
+    consumer.abortNativeWork();
+    assert.equal((await dispatch).status, 'not_submitted');
+    assert.equal(state.getMessage(message.id).state, 'accepted');
+    assert.equal(calls[0].signal.aborted, false);
     watch.release();
-
-    const client = new EventEmitter();
-    client.user = { id: 'bot' };
-    client.destroy = async () => {};
-    client.channels = { fetch: async id => ({
-      id, guildId: message.guildId, parentId: message.channelId,
-      type: require('discord.js').ChannelType.PublicThread, permissionsFor: () => ({ has: () => true })
-    }) };
-    const gateway = new DiscordGateway({
-      client, state, providers: { codex }, observeOptions: { transcriptSearch: search },
-      courierRoute: kind === 'courier' ? route : null
-    });
-    try {
-      await gateway.reconcilePending(undefined, { allowPaused: true, readyOnly: true, messageIds: [message.id] });
-      for (let turn = 0; turn < 500 && state.getMessage(message.id).state === 'dispatching'; turn++) await flush();
-      assert.equal(state.getMessage(message.id).state, 'submitted');
-      assert.equal(sends.length, 1);
-      assert.equal(sends[0].file, sessionFile);
-      assert.equal(sends[0].offset, fs.statSync(sessionFile).size);
-    } finally {
-      await gateway.stop();
-    }
   });
 
   test(`${kind} dispatch sends with an empty cursor after one missing search`, { timeout: 3000 }, async t => {

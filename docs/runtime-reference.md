@@ -564,8 +564,10 @@ When the last observer leaves or the session is rebound, its search retires imme
 pending filesystem work keeps its place until it returns and its handles close. The Gateway
 discards a retired search's result. Two folders that never answer pause searches for all other
 folders until one answers or the Gateway restarts. Observers try again on the same schedule.
-A dispatch that cannot read its cursor because a search place is busy leaves the message
-accepted for the next recovery pass.
+A dispatch waits for a pending search in its folder to finish before starting its own search.
+It takes the cursor from that fresh search. While its folder remains unanswered, it sends
+nothing. If both places are held by other folders, it leaves the message accepted for the
+next recovery pass.
 
 After one minute without a transcript, `status` and `status --all`
 show it under `readiness.missingTranscripts`, with the provider, native ID, root, first missing

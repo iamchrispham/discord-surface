@@ -139,21 +139,17 @@ test('one observer can leave a shared scan, and same-root rebound replaces it af
   assert.deepEqual(calls.map(({ id, root }) => [id, root]), [
     [ID, '/test/sessions'], [ID, '/test/relocated']
   ]);
-  assert.equal(await cursorProbe, undefined);
   calls[0].resolve('/test/sessions/stale.jsonl');
   await flush();
   assert.equal(rebound.file, null);
-  assert.equal(calls.length, 2);
-  t.mock.timers.tick(250);
-  await flush();
   assert.deepEqual(calls.map(({ id, root }) => [id, root]), [
     [ID, '/test/sessions'], [ID, '/test/relocated'], [ID, '/test/sessions']
   ]);
   calls[2].resolve('/test/sessions/current.jsonl');
-  await flush();
+  assert.equal(await cursorProbe, '/test/sessions/current.jsonl');
   assert.equal(rebound.file, '/test/sessions/current.jsonl');
   assert.equal(other.file, null);
-  t.mock.timers.tick(500);
+  t.mock.timers.tick(750);
   await flush();
   assert.equal(calls[3].id, OTHER_ID);
   for (const watch of watches.slice(1)) watch.release();
@@ -390,6 +386,32 @@ test('a dispatch search during observer backoff leaves the next observer retry d
   t.mock.timers.tick(50);
   await flush();
   assert.deepEqual(calls, [1_000, 1_200, 1_250]);
+});
+
+test('dispatches waiting for one folder each read it and owner close releases the remaining wait', { timeout: 3000 }, async t => {
+  const root = fixture(t);
+  const file = writeSession(root, ID);
+  const calls = [];
+  const search = new TranscriptSearch({ find: (_id, _root, signal) => new Promise(resolve => calls.push({ resolve, signal })) });
+  t.after(() => search.close());
+  const watch = search.follow(ID, root);
+  await flush();
+  const first = search.probe(ID, root);
+  const second = search.probe(ID, root);
+  const third = search.probe(ID, root);
+  calls[0].resolve(null);
+  await flush();
+  assert.equal(calls.length, 2);
+  calls[1].resolve(file);
+  assert.equal(await first, file);
+  await flush();
+  assert.equal(calls.length, 3);
+  search.close();
+  assert.deepEqual(await Promise.all([second, third]), [undefined, undefined]);
+  assert.equal(calls[2].signal.aborted, true);
+  assert.equal(calls.length, 3);
+  calls[2].resolve(null);
+  watch.release();
 });
 
 test('entries arriving after a scan was aborted are left unread', { timeout: 3000 }, async t => {
