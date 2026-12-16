@@ -1,4 +1,4 @@
-const { scheduleImmediate } = require('../scheduled-callback');
+const { guardListener, scheduleImmediate } = require('../scheduled-callback');
 const { caughtError, caughtText } = require('./recovery-fetch');
 const { HANDOFF_NOT_RUN } = require('./recovery-handoff');
 const { readMessageForWork } = require('../state/unreadable-message');
@@ -167,7 +167,9 @@ function createLiveAttachmentRecoveryHandlers({ BindingError, recoveryKind, bind
       // A gap under a later binding gets its own retry: the earlier binding's rerun clears nothing it does not own.
       const key = `live attachment gap ${intakeChannelId} ${binding.nativeId}:${binding.generation}`;
       Promise.resolve(this.recoveryHandoff.attempt(key, recoverGap)).catch(recoveryError => {
-        this.logger(`live attachment recovery failed: ${caughtError(recoveryError).message}`);
+        guardListener('live attachment gap recovery diagnostic', () => {
+          this.logger(`live attachment recovery failed: ${caughtError(recoveryError).message}`);
+        }, this.logger)();
         this.recoveryHandoff.retry(key, recoverGap);
       });
     }, this.logger);

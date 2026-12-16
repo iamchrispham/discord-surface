@@ -18,6 +18,10 @@ import {
 } from './receipts';
 import { createAcknowledgmentDelivery, expireUnwindowedRetry } from './delivery';
 
+const { guardListener } = require('../../src/scheduled-callback') as {
+  guardListener: <T>(label: string, callback: (value: T) => void, logger: (line: string) => void) => (value: T) => void;
+};
+
 // Node runs a setTimeout longer than this after 1 ms.
 const MAX_TIMER_MS = 2 ** 31 - 1;
 const ACK_WATCH_SETTLE_MS = 50;
@@ -214,6 +218,9 @@ export function watchAcknowledgments({ state, send, deliver = createAcknowledgme
   let watcher: fs.FSWatcher | null = null;
   let retry: NodeJS.Timeout | null = null;
   let retryDelay = rearmMs;
+  const reportWatchFailure = guardListener('native acknowledgment watch error', (error: unknown) => {
+    logger(`native acknowledgment watch failed: ${String(property(error, 'message'))}`);
+  }, logger);
   function arm(): void {
     if (closed) return;
     try {
@@ -227,7 +234,7 @@ export function watchAcknowledgments({ state, send, deliver = createAcknowledgme
         if (watcher !== next) return;
         watcher = null;
         try { next.close(); } catch {}
-        logger(`native acknowledgment watch failed: ${error.message}`);
+        reportWatchFailure(error);
         if (!closed && !retry) {
           retry = setTimeout(() => { retry = null; arm(); }, retryDelay);
           retryDelay = Math.min(retryDelay * 2, 60000);
@@ -235,7 +242,7 @@ export function watchAcknowledgments({ state, send, deliver = createAcknowledgme
       });
       schedule();
     } catch (error: unknown) {
-      logger(`native acknowledgment watch failed: ${String(property(error, 'message'))}`);
+      reportWatchFailure(error);
       if (!closed && !retry) {
         schedule(retryDelay);
         retry = setTimeout(() => { retry = null; arm(); }, retryDelay);

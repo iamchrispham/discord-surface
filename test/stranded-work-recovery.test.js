@@ -329,8 +329,14 @@ test('a reconnect recovery whose reconciliation fails runs again and dispatches 
   assert.deepEqual(f.dispatched.map(message => message.id), ['101'], lines.join('\n'));
 });
 
-test('a thread message held behind a custody recovery that rejects is recovered by the hand-off and dispatched', { timeout: 30_000 }, async t => {
+async function checkThreadCustodyRetry(t, loggerThrows) {
   const { f, lines } = await startedFixture(t);
+  if (loggerThrows) {
+    f.gateway.logger = line => {
+      lines.push(line);
+      if (line.startsWith('Discord accepted custody recovery retry failed:')) throw new Error('injected diagnostic failure');
+    };
+  }
   const message = f.message('102', '2000');
   f.history.set('2000', [message]);
   assert.equal(f.state.acceptDiscordMessage({ ...message, authorId: 'operator', isBot: false }).accepted, true);
@@ -355,10 +361,19 @@ test('a thread message held behind a custody recovery that rejects is recovered 
   await runHandoff(t, f.gateway);
   assert.equal(await flushUntil(() => f.dispatched.length > 0), true, lines.join('\n'));
   assert.deepEqual(f.dispatched.map(message => message.id), ['102']);
-});
+}
 
-test('a live attachment gap recovery whose transport pass rejects runs again and releases the channel', { timeout: 30_000 }, async t => {
+test('a thread message held behind a custody recovery that rejects is recovered by the hand-off and dispatched', { timeout: 30_000 }, t => checkThreadCustodyRetry(t, false));
+test('a thread message held behind a custody recovery that rejects is recovered by the hand-off and dispatched when reporting throws', { timeout: 30_000 }, t => checkThreadCustodyRetry(t, true));
+
+async function checkAttachmentGapRetry(t, loggerThrows) {
   const { f, lines } = await startedFixture(t);
+  if (loggerThrows) {
+    f.gateway.logger = line => {
+      lines.push(line);
+      if (line.startsWith('live attachment recovery failed:')) throw new Error('injected diagnostic failure');
+    };
+  }
   const message = f.message('101', '1000');
   f.history.set('1000', [message]);
   failOnce(f.gateway, 'recoverTransport', reason => reason === 'live-attachment-gap');
@@ -371,7 +386,10 @@ test('a live attachment gap recovery whose transport pass rejects runs again and
   await runHandoff(t, f.gateway);
   assert.equal(f.gateway.attachmentIntakeBlockedChannels.has('1000'), false, lines.join('\n'));
   assert.ok(f.state.getMessage('101'));
-});
+}
+
+test('a live attachment gap recovery whose transport pass rejects runs again and releases the channel', { timeout: 30_000 }, t => checkAttachmentGapRetry(t, false));
+test('a live attachment gap recovery whose transport pass rejects runs again and releases the channel when reporting throws', { timeout: 30_000 }, t => checkAttachmentGapRetry(t, true));
 
 test('a live message whose attachment gap is recorded is left to the gap recovery and not caught up as well', { timeout: 30_000 }, async t => {
   const { f, lines } = await startedFixture(t);

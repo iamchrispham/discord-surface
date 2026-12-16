@@ -1,6 +1,6 @@
 'use strict';
 
-const { scheduleTimeout } = require('../scheduled-callback');
+const { guardListener, scheduleTimeout } = require('../scheduled-callback');
 const { CONNECTION } = require('../state/connection-report');
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -22,8 +22,12 @@ function createConnectionReport(store, writer, logger) {
       return true;
     }
     catch (error) {
-      const { caughtError } = require('./recovery-fetch');
-      if (logFailure) logger(`Discord Gateway connection report write failed: ${caughtError(error).message}`);
+      if (logFailure) {
+        guardListener('Discord Gateway connection report write diagnostic', () => {
+          const { caughtError } = require('./recovery-fetch');
+          logger(`Discord Gateway connection report write failed: ${caughtError(error).message}`);
+        }, logger)();
+      }
       return false;
     }
   }
@@ -70,9 +74,11 @@ function createConnectionReport(store, writer, logger) {
 
   function scheduleRepeat(disconnectedAt) {
     repeat = scheduleTimeout('Discord Gateway disconnected report', () => {
-      const hours = Math.floor((performance.now() - disconnectedAt) / HOUR_MS);
-      logger(`${new Date().toISOString()} Discord Gateway still disconnected for ${hours}h (since ${report.since})`);
-      save(true);
+      guardListener('Discord Gateway disconnected report log', () => {
+        const hours = Math.floor((performance.now() - disconnectedAt) / HOUR_MS);
+        logger(`${new Date().toISOString()} Discord Gateway still disconnected for ${hours}h (since ${report.since})`);
+      }, logger)();
+      guardListener('Discord Gateway disconnected report save', () => save(true), logger)();
       scheduleRepeat(disconnectedAt);
     }, HOUR_MS, logger);
     repeat.unref();
@@ -85,7 +91,7 @@ function createConnectionReport(store, writer, logger) {
     cancelRetry();
     saveFailureLogged = false;
     report = { state, since: new Date().toISOString() };
-    logger(`${report.since} Discord Gateway ${detail}`);
+    guardListener('Discord Gateway connection transition log', () => logger(`${report.since} Discord Gateway ${detail}`), logger)();
     save();
     if (state === CONNECTION.DISCONNECTED) scheduleRepeat(observedAt);
   }

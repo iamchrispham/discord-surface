@@ -4,6 +4,7 @@ const { MESSAGE_STATES, PROVIDERS } = require('../state');
 const { HANDOFF_NOT_RUN } = require('./recovery-handoff');
 const { caughtError, caughtReader, discordRateLimit } = require('./recovery-fetch');
 const { classifyTransportReceiptError } = require('./transport-receipts');
+const { guardListener } = require('../scheduled-callback');
 const { createNoticeRetrySchedule } = require('./notice-retry-schedule');
 const { deletedDecisionThread } = require('../state/decision-failure-notice');
 const { FAILED_NOTICE_TRIES } = require('../state/notice-retries');
@@ -99,8 +100,22 @@ function createNotSubmittedFollowUp({
 
   function drainNotices() {
     state.closeSettledNoticeRetries();
-    for (const message of readFailureNotices()) resendFailureNotice(message);
-    for (const message of readUncertainNotices()) noteUncertain(message);
+    const failed = guardListener('delivery notice retry failure read', readFailureNotices, logger)();
+    for (const message of failed ?? []) {
+      const attempted = guardListener(`delivery notice retry failure ${message.id}`, () => {
+        resendFailureNotice(message);
+        return true;
+      }, logger)();
+      if (!attempted) schedule.retryRead();
+    }
+    const uncertain = guardListener('delivery notice retry uncertain read', readUncertainNotices, logger)();
+    for (const message of uncertain ?? []) {
+      const attempted = guardListener(`delivery notice retry uncertain ${message.id}`, () => {
+        noteUncertain(message);
+        return true;
+      }, logger)();
+      if (!attempted) schedule.retryRead();
+    }
   }
 
   function sendNotice(message, outcome, { failed = false, uncertain = false, decision = null, parentOnly = false } = {}) {

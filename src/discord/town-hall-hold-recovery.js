@@ -1,6 +1,6 @@
 'use strict';
 
-const { scheduleTimeout } = require('../scheduled-callback');
+const { guardListener, scheduleTimeout } = require('../scheduled-callback');
 const { caughtError } = require('./recovery-fetch');
 const { HANDOFF_NOT_RUN } = require('./recovery-handoff');
 const { REFUSAL_MINUTE_MS } = require('../../dist/state/thread-enrollment/refusals');
@@ -69,12 +69,16 @@ function createTownHallHoldRecovery(gateway) {
           const result = gateway.consumer.retryTownHallChild(saved, machineId);
           if (result.accepted) accepted.push(result.message);
         } catch (error) {
-          gateway.logger(`Town hall hold retry failed for ${saved.record.messageId}: ${caughtError(error).message}`);
+          guardListener(`town hall hold retry diagnostic ${saved.record.messageId}`, () => {
+            gateway.logger(`Town hall hold retry failed for ${saved.record.messageId}: ${caughtError(error).message}`);
+          }, gateway.logger)();
           try { state.transaction(() => postponeTownHallHold(state, saved, Date.now())); }
           catch (retryError) {
             if (startup) startup.retryWriteFailed = true;
             else retryWriteFailed = true;
-            gateway.logger(`Could not reschedule town hall hold ${saved.record.messageId}: ${caughtError(retryError).message}`);
+            guardListener(`town hall hold reschedule diagnostic ${saved.record.messageId}`, () => {
+              gateway.logger(`Could not reschedule town hall hold ${saved.record.messageId}: ${caughtError(retryError).message}`);
+            }, gateway.logger)();
           }
         }
       }

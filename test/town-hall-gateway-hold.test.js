@@ -366,7 +366,7 @@ function failHoldRetry(t, gateway, messageId) {
   });
 }
 
-test('a failed reschedule in the first batch waits a minute after startup drains', { timeout: 10000 }, async t => {
+async function checkStartupReschedule(t, loggerThrows) {
   enableClock(t);
   const store = openStore(t, 'startup-write-refused');
   const ids = keepStartupBatch(store, 41);
@@ -376,6 +376,14 @@ test('a failed reschedule in the first batch waits a minute after startup drains
   assert.ok(listTownHallHolds(store.state).every(({ record }) => !record.startupTried));
   refuseHoldWrites(store.state, due);
   const f = receiver(t, store);
+  if (loggerThrows) {
+    f.gateway.logger = line => {
+      f.logs.push(line);
+      if (/^(Town hall hold retry failed for|Could not reschedule town hall hold)/.test(line)) {
+        throw new Error('injected diagnostic failure');
+      }
+    };
+  }
   const attempts = failHoldRetry(t, f.gateway, due);
 
   await start(t, f);
@@ -400,7 +408,10 @@ test('a failed reschedule in the first batch waits a minute after startup drains
   await settle(t, f.gateway, 1);
   assert.equal(attemptedIds(attempts)[ids.length], due);
   assert.equal(attemptedIds(attempts).filter(id => id === due).length, 2);
-});
+}
+
+test('a failed reschedule in the first batch waits a minute after startup drains', { timeout: 10000 }, t => checkStartupReschedule(t, false));
+test('a failed reschedule in the first batch waits a minute after startup drains when reporting throws', { timeout: 10000 }, t => checkStartupReschedule(t, true));
 
 for (const phase of ['in the last startup batch', 'after startup']) {
   test(`a failed reschedule ${phase} waits a minute`, { timeout: 10000 }, async t => {
