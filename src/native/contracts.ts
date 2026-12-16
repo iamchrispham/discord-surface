@@ -238,6 +238,7 @@ interface SubmittedObservationOptions {
 
 export interface ObserveCodexOptions extends SubmittedObservationOptions {
   transcriptSearch?: TranscriptSearch;
+  logger?: (line: string) => void;
   binding?: TranscriptBinding;
   marker?: string;
   timeoutMs?: number;

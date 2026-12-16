@@ -104,6 +104,10 @@ const { MESSAGE_STATES, PROVIDERS, AuthorizationError, BindingError, StaleGenera
 const { readStoreVersion } = require('../src/state/read-version') as {
   readStoreVersion: (db: NativeState['db']) => symbol | undefined;
 };
+const { MESSAGE_SET_ASIDE, readMessageForWork } = require('../src/state/unreadable-message') as {
+  MESSAGE_SET_ASIDE: string;
+  readMessageForWork: (state: NativeState, id: string, options: { logger?: ObserveCodexOptions['logger'] }) => { setAside?: boolean };
+};
 const { HANDOFF_INITIAL_DELAY_MS, HANDOFF_MAX_DELAY_MS } = require('../src/discord/recovery-handoff') as {
   HANDOFF_INITIAL_DELAY_MS: number;
   HANDOFF_MAX_DELAY_MS: number;
@@ -178,35 +182,42 @@ export async function observeSubmitted(
     };
   };
   try {
-    reply = await provider.observe(providerMessageForBinding(state, message), outcome, {
-      ...options,
-      isCurrent: () => isCurrent(),
-      resolveRoot: () => readOwner().check?.binding?.sessionRoot || undefined,
-      readSubmitted,
-      onCursor: cursor => { observedCursor = cursor; }
-    });
-  } catch (caught) {
-    const error = caughtError(caught);
-    state.markObservationUnavailable(message.id, error);
-    return { status: state.getMessage(message.id)?.state || message.state, message: state.getMessage(message.id), error };
-  } finally { watched?.close(); }
-  if (reply && typeof reply.text === 'string') {
     try {
-      const nativeReply: NativeReplyInput = { provider: message.provider, messageId: message.id, nativeId: message.nativeId, generation: message.generation, text: reply.text };
-      if (reply.parts) nativeReply.parts = reply.parts;
-      state.recordNativeReply(nativeReply);
-      const cursor = reply.cursor || observedCursor;
-      if (cursor) state.setObserverCursor(message.id, cursor, marker);
-    } catch (error) {
-      return { status: 'stale-reply', message: state.getMessage(message.id), error: caughtError(error) };
+      reply = await provider.observe(providerMessageForBinding(state, message), outcome, {
+        ...options,
+        isCurrent: () => isCurrent(),
+        resolveRoot: () => readOwner().check?.binding?.sessionRoot || undefined,
+        readSubmitted,
+        onCursor: cursor => { observedCursor = cursor; }
+      });
+    } catch (caught) {
+      const error = caughtError(caught);
+      state.markObservationUnavailable(message.id, error);
+      return { status: state.getMessage(message.id)?.state || message.state, message: state.getMessage(message.id), error };
     }
-  } else if (reply?.cursor || observedCursor) {
-    const cursor = reply?.cursor || observedCursor;
-    if (cursor) state.setObserverCursor(message.id, cursor, marker);
-  } else if (!reply?.stopped) {
-    state.markObservationUnavailable(message.id, 'native reply was not observed before the bounded window');
-  }
-  return { status: state.getMessage(message.id)?.state || message.state, message: state.getMessage(message.id) };
+    if (reply && typeof reply.text === 'string') {
+      try {
+        const nativeReply: NativeReplyInput = { provider: message.provider, messageId: message.id, nativeId: message.nativeId, generation: message.generation, text: reply.text };
+        if (reply.parts) nativeReply.parts = reply.parts;
+        state.recordNativeReply(nativeReply);
+        const cursor = reply.cursor || observedCursor;
+        if (cursor) state.setObserverCursor(message.id, cursor, marker);
+      } catch (error) {
+        return { status: 'stale-reply', message: state.getMessage(message.id), error: caughtError(error) };
+      }
+    } else if (reply?.cursor || observedCursor) {
+      const cursor = reply?.cursor || observedCursor;
+      if (cursor) state.setObserverCursor(message.id, cursor, marker);
+    } else if (!reply?.stopped) {
+      state.markObservationUnavailable(message.id, 'native reply was not observed before the bounded window');
+    }
+    return { status: state.getMessage(message.id)?.state || message.state, message: state.getMessage(message.id) };
+  } catch (error) {
+    if (error instanceof StateCorruptError && readMessageForWork(state, message.id, { logger: options.logger }).setAside) {
+      return { status: MESSAGE_SET_ASIDE, message: null };
+    }
+    throw error;
+  } finally { watched?.close(); }
 }
 
 function providerMessageForBinding(state: NativeState, message: NativeMessage): NativeMessage {
