@@ -1,4 +1,4 @@
-import { SnowflakeUtil } from 'discord.js';
+import { discordSnowflakeTimestamp } from '../../discord-snowflake';
 import { escapeCodePoint, isHiddenCodePoint } from '../../hidden-characters';
 import { caughtText } from '../../discord/recovery-fetch';
 import { activeBindingMatches, bindingIdentity, parseJson, validText, type BindingIdentity } from '../interaction/origin';
@@ -71,10 +71,9 @@ export interface DeletedAnswerFailureReport {
 }
 
 export function decisionAnswerWindowEnded(id: string, at: number): boolean {
-  if (!/^[1-9]\d{6,19}$/.test(id) || !Number.isFinite(at)) return false;
-  const snowflake = BigInt(id);
-  if (snowflake < (1n << 22n) || snowflake > (1n << 64n) - 1n) return false;
-  return at - SnowflakeUtil.timestampFrom(snowflake) >= DECISION_ANSWER_WINDOW_MS;
+  if (!Number.isFinite(at)) return false;
+  const clickedAt = discordSnowflakeTimestamp(id);
+  return clickedAt !== null && at - clickedAt >= DECISION_ANSWER_WINDOW_MS;
 }
 
 function failureFrom(value: unknown): Failure | null {
