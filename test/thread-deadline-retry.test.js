@@ -90,9 +90,9 @@ test('ten timed deadlines use the refusal cadence, then leave the thread held wi
   assert.equal(readCount(), 11);
   assert.equal(retries()[0].attempts, 10);
   assert.equal(retries()[0].nextTryAt, null);
-  assert.equal(retries()[0].recoverCommand, 'recover --intake-channel-id 2000');
+  assert.equal(retries()[0].recoverCommand, 'discord-surface recover --intake-channel-id 2000');
   assert.equal(logs.filter(line => line.startsWith('Thread 2000 recovery deadline')).length, 10);
-  assert.ok(logs.includes('Thread 2000 recovery deadline (10/10). Automatic retries ended. Run recover --intake-channel-id 2000.'));
+  assert.ok(logs.includes('Thread 2000 recovery deadline (10/10). Automatic retries ended. Run discord-surface recover --intake-channel-id 2000'));
 });
 
 test('a due thread defers while another recovery runs, without using a try', async t => {
@@ -214,7 +214,7 @@ test('runtime status accepts only the retry snapshot for a live, matching bindin
   const binding = f.state.getBinding('1000');
   f.state.markThreadBoundary(THREAD, 'unavailable', 'Discord recovery deadline: fixture', null, null, binding);
   const stopped = { threadId: THREAD, attempts: 10, nextTryAt: null, retriesExhausted: true,
-    recoverCommand: 'recover --intake-channel-id 2000' };
+    recoverCommand: 'discord-surface recover --intake-channel-id 2000' };
   const row = { ...stopped, parentChannelId: binding.channelId, generation: binding.generation };
   const project = () => threadDeadlineStatus(JSON.parse(fs.readFileSync(pidFile)), f.state.getReadiness(), [binding]);
   publishThreadDeadlineRetries(pidFile, { ...runtime, pid: 456 }, [row]);
@@ -411,7 +411,7 @@ test('every deadline try ending assigns the next read or completes delivery', as
       assert.deepEqual(schedule(), [[1, new Date(Date.parse(first) + 2 * MINUTE).toISOString()]]);
       await spendDeadlines(t, retries, 9);
       assert.deepEqual(schedule(), [[10, null]]);
-      assert.equal(retries()[0].recoverCommand, `recover --intake-channel-id ${THREAD}`);
+      assert.equal(retries()[0].recoverCommand, `discord-surface recover --intake-channel-id ${THREAD}`);
       const exhaustedReads = reads();
       await advance(t, 2 * 60 * MINUTE);
       assert.equal(reads(), exhaustedReads);

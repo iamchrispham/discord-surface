@@ -1518,12 +1518,17 @@ retry is due, the Gateway waits the same interval again without using a try.
 `status` and `status --all` show the number of timed-out retries and the next scheduled time
 under `readiness.threadDeadlineRetries` while the Gateway is running. After ten timed-out
 retries, the thread stays unavailable and both status and the log show
-`recover --intake-channel-id <thread-id>`. Use the command with the Gateway's state directory.
+`discord-surface recover --intake-channel-id <thread-id>`. Status includes any
+`--state-dir` and `--db` flags used to select the store. When using the command from the log,
+add the Gateway's store flags if it uses a custom store.
 If a restart, reconnect, or explicit recovery meets another deadline, the count starts at
 zero and the first retry is due one minute later. A new deadline during delivery also
-starts a fresh schedule. Other retryable failures and delivery passes that fail while the
-thread stays ready go to the normal recovery follow-up. The deadline schedule ends when
-the thread recovers, is deleted or refused, loses its binding, or when the Gateway stops.
+starts a fresh schedule. The timed retry hands retryable network failures and failed delivery
+to the normal recovery follow-up. If that follow-up's own delivery lookup records another
+HTTP 503, queued messages wait for the next message in the thread or the next reconnect.
+See [#800](https://github.com/iamchrispham/discord-surface/issues/800). The deadline schedule
+ends when the thread recovers, is deleted or refused, loses its binding, or the Gateway
+disconnects or stops.
 A genuine coverage gap, including a page or message bound, remains held for explicit
 reconciliation. Deadline exhaustion records retryable unavailability instead of claiming missing
 history. Recovery resumes from confirmed coverage. A later startup, reconnect, attach, or explicit

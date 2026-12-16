@@ -9,6 +9,7 @@ const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const test = require('node:test');
 const { SurfaceState, READINESS } = require('../src/state');
+const { publishThreadDeadlineRetries } = require('../src/cli/thread-deadline-status');
 
 const CLI = path.resolve(__dirname, '../src/cli.js');
 const PRELOAD = path.join(__dirname, 'helpers/gateway-connection-report-cli.cjs');
@@ -131,6 +132,27 @@ test('both status modes read the running Gateway thread deadline schedule', TIME
   }
   await gateway.send({ action: 'stop' });
   assert.equal((await statusReport(gateway.dir)).readiness.threadDeadlineRetries, undefined);
+});
+
+test('both status modes print the exhausted thread recovery command with the selected store flags', TIME_LIMIT, async t => {
+  const gateway = await startFixture(t, 1);
+  await gateway.send({ action: 'ready' });
+  await gateway.send({ action: 'thread-deadline' });
+  const pidFile = path.join(gateway.dir, 'runtime.pid');
+  const runtime = JSON.parse(fs.readFileSync(pidFile, 'utf8'));
+  const [retry] = runtime.threadDeadlineRetries;
+  publishThreadDeadlineRetries(pidFile, runtime, [{
+    ...retry, attempts: 10, nextTryAt: null, retriesExhausted: true,
+    recoverCommand: 'recover --intake-channel-id 2000'
+  }]);
+  const command = 'discord-surface recover --intake-channel-id 2000';
+  for (const flags of [[], ['--all']]) {
+    const report = await statusReport(gateway.dir, ...flags);
+    assert.equal(report.readiness.threadDeadlineRetries[0].recoverCommand, `${command} --state-dir='${gateway.dir}'`);
+    const explicitDb = await statusReport(gateway.dir, ...flags, '--db', gateway.db);
+    assert.equal(explicitDb.readiness.threadDeadlineRetries[0].recoverCommand,
+      `${command} --state-dir='${gateway.dir}' --db='${gateway.db}'`);
+  }
 });
 
 test('both status modes show the dropped connection after its first save retry', TIME_LIMIT, async t => {

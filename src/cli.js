@@ -434,7 +434,7 @@ function status(args) {
     const townHallBroadcasts = listUnfinishedTownHalls({ StateCorruptError, BindingError, discordNonce }, state, MESSAGE_STATES, Date.now());
     const { threadDeadlineStatus } = require('./cli/thread-deadline-status');
     const { threadDeadlineRetries, ...runtime } = gatewayProcessStatus(pathsFor(args), { includeThreadDeadlineRetries: true });
-    const retries = threadDeadlineStatus({ ...runtime, threadDeadlineRetries }, baseReadiness, bindings);
+    const retries = threadDeadlineStatus({ ...runtime, threadDeadlineRetries }, baseReadiness, bindings, storeFlags);
     const readiness = retries.length ? { ...baseReadiness, threadDeadlineRetries: retries } : baseReadiness;
     print({ config, gateway: state.gatewayStatusWithConnectionReport(runtime), readiness, bindings, held, heldSessions,
       ...(releasedUncertain ? { releasedUncertain } : {}), endedFailureNotices,

@@ -13,6 +13,10 @@ function isThreadDeadline(enrollment) {
     enrollment.detail?.startsWith(RECOVERY_DEADLINE_MARKER_PREFIX);
 }
 
+function threadRecoveryCommand(threadId) {
+  return `discord-surface recover --intake-channel-id ${threadId}`;
+}
+
 function createThreadDeadlineRetry(gateway, wait, report) {
   const { state } = gateway;
   const entries = new Map();
@@ -26,7 +30,7 @@ function createThreadDeadlineRetry(gateway, wait, report) {
       attempts: entry.attempts, nextTryAt: entry.running || entry.attempts === REFUSAL_RETURN_DEADLINE_LIMIT
         ? null : new Date(entry.due).toISOString(),
       ...(entry.attempts === REFUSAL_RETURN_DEADLINE_LIMIT ? {
-        retriesExhausted: true, recoverCommand: `recover --intake-channel-id ${threadId}`
+        retriesExhausted: true, recoverCommand: threadRecoveryCommand(threadId)
       } : {})
     })));
   }
@@ -53,7 +57,7 @@ function createThreadDeadlineRetry(gateway, wait, report) {
         entry.due = startedAt + refusalDelay(entry.attempts);
         const count = `${entry.attempts}/${REFUSAL_RETURN_DEADLINE_LIMIT}`;
         const next = entry.attempts === REFUSAL_RETURN_DEADLINE_LIMIT
-          ? `Automatic retries ended. Run recover --intake-channel-id ${id}.`
+          ? `Automatic retries ended. Run ${threadRecoveryCommand(id)}`
           : `Next try at ${new Date(entry.due).toISOString()}.`;
         log(`Thread ${id} recovery deadline (${count}). ${next}`);
       }
@@ -192,4 +196,4 @@ function createThreadDeadlineRetry(gateway, wait, report) {
   return { observe, foreground, transportChanged, owns: enrollment => entries.has(enrollment.threadId) && isThreadDeadline(enrollment) };
 }
 
-module.exports = { createThreadDeadlineRetry, isThreadDeadline };
+module.exports = { createThreadDeadlineRetry, isThreadDeadline, threadRecoveryCommand };
