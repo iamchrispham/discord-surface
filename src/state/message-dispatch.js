@@ -2,6 +2,7 @@ const { HAND_OFF, retiredAnswerHandOff, deletedDecisionThread, recordLateHandOff
   hasDispatchUncertainty } = require('./decision-failure-notice');
 const { listOwedDecisionAnswerIds } = require('../../dist/state/decision/deleted-answer-failures');
 const { owesDeletedAnswer } = require('../../dist/state/decision/reducer');
+const { MESSAGE_SET_ASIDE, readMessageForWork, logSetAsideMessage } = require('./unreadable-message');
 
 function createMessageDispatchHandlers({
   BindingError, StaleGenerationError, AuthorizationError, MESSAGE_STATES, READINESS,
@@ -102,10 +103,11 @@ function createMessageDispatchHandlers({
     }
   },
 
-  claimDispatch(messageId) {
+  claimDispatch(messageId, logger) {
     try {
-      return this.transaction(() => {
-        const message = this.getMessage(messageId);
+      const claim = this.transaction(() => {
+        const { message, setAside, newSetAside } = readMessageForWork(this, messageId);
+        if (setAside) return { claimed: false, message, reason: MESSAGE_SET_ASIDE, newSetAside };
         if (!message) throw new BindingError('message is unknown');
         if (message.state !== MESSAGE_STATES.ACCEPTED) return { claimed: false, message };
         const check = this.currentMessageBinding(message);
@@ -143,6 +145,8 @@ function createMessageDispatchHandlers({
         this.receipt(messageId, DISPATCH_CLAIM_RECEIPT, { generation: message.generation });
         return { claimed: true, message: this.getMessage(messageId) };
       });
+      logSetAsideMessage(claim, logger);
+      return claim;
     } catch (error) {
       if (error instanceof StaleGenerationError) this.auditReceipt(messageId, 'dispatch-stale', {});
       throw error;

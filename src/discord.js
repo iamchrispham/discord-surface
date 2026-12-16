@@ -49,6 +49,7 @@ const {
   storeReconciliationSnapshot
 } = require('../dist/discord/reconciliation-lookups.js');
 const { THREAD_STATES, THREAD_INTAKE_REASONS } = require('./state/thread-enrollment');
+const { readMessageForWork } = require('./state/unreadable-message');
 const { isDiscoveredThreadHistoryPending } = require('../dist/state/thread-enrollment/contracts.js');
 const { heldParentRequestIds, legacyParentReconciliationChannel } = require('./state/legacy-agent-request-route');
 const { parseComponentInteraction, parseCsInteraction, sendInteractionCallback, upsertGuildCsCommand } = require('./discord-interaction');
@@ -56,7 +57,7 @@ const { createDecisionConsumer, createDeletedAnswerAttempts } = require('./disco
 const { sendDiscordMessage, fetchDiscordChannel } = require('./discord/http-transport');
 const { sendGatewayTransportReceipt } = require('./discord/transport-receipts');
 const { createSurfaceConsumer: createSurfaceConsumerImpl } = require('./discord/surface-consumer');
-const { createGatewayLifecycleHandlers } = require('./discord/lifecycle');
+const { createGatewayLifecycleHandlers, handleShardDisconnect, hasStartupFinalClose } = require('./discord/lifecycle');
 const { guardListener, scheduleMicrotask, scheduleTimeout } = require('./scheduled-callback');
 const { HANDOFF_NOT_RUN, createRecoveryHandoff } = require('./discord/recovery-handoff');
 const { createDeletedAnswerRetry } = require('./discord/deleted-answer-retry');
@@ -281,12 +282,13 @@ const liveCheckpointHandlers = createLiveCheckpointHandlers({
 });
 
 class DiscordGateway {
-  constructor({ state, stateDir = path.dirname(state.dbPath), client, logger = () => {}, observeOptions = {}, providers, fetchHistory, recoveryOptions = {}, onReady = null, interactionFetch = globalThis.fetch, courierRoute = null, runtimeIdentity } = {}) {
+  constructor({ state, stateDir = path.dirname(state.dbPath), client, logger = () => {}, observeOptions = {}, providers, fetchHistory, recoveryOptions = {}, onReady = null, onFinalClose = null, interactionFetch = globalThis.fetch, courierRoute = null, runtimeIdentity } = {}) {
     this.state = state;
     this.stateDir = stateDir;
     this.logger = logger;
     this.connectionReport = createConnectionReport(state, runtimeIdentity, logger);
     this.onReady = typeof onReady === 'function' ? onReady : null;
+    this.onFinalClose = onFinalClose;
     this.interactionFetch = interactionFetch;
     this.client = client || this.createClient();
     this.discordToken = null;
@@ -590,10 +592,8 @@ class DiscordGateway {
     this.boundResume = guardListener('Discord resume', () => {
       return this.onTransportReconnect('resume');
     }, log);
-    this.boundDisconnect = guardListener('Discord shard disconnect', (_error, code) => {
-      if (this.starting && !this.started) this.terminalIntakeDisconnect = true;
-      this.pauseConnection(`Discord shard disconnected${code === undefined ? '' : ` (${code})`}`);
-    }, log);
+    this.boundDisconnect = guardListener('Discord shard disconnect',
+      (closeEvent, shardId) => handleShardDisconnect.call(this, closeEvent, shardId), log);
     this.boundReconnecting = guardListener('Discord shard reconnecting',
       shardId => this.pauseConnection(`Discord shard reconnecting${shardId === undefined ? '' : ` (${shardId})`}`), log);
     this.boundShardReady = guardListener('Discord shard ready', shardId => {
@@ -883,6 +883,7 @@ class DiscordGateway {
   }
 
   onTransportReconnect(reason, newSession = false) {
+    if (hasStartupFinalClose(this)) return Promise.resolve({ ready: false, state: 'starting' });
     if (!this.stopping && (this.starting || this.started)) {
       this.connectionReport.ready();
       if (newSession && this.readyConnection !== null && this.readyConnection !== this.connectionEpoch) {
@@ -1096,7 +1097,7 @@ class DiscordGateway {
   // Startup marks a reply it cannot account for as unknown, which releases the owner's later messages.
   unrecordedReplySettlement(messageId, reason) {
     return () => {
-      const current = this.state.getMessage(messageId);
+      const { message: current } = readMessageForWork(this.state, messageId, { logger: this.logger });
       if (current?.state !== MESSAGE_STATES.REPLYING) return current;
       return this.state.markReplyFailure(messageId, new Error(reason), true);
     };

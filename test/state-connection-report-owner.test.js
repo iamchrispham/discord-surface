@@ -26,7 +26,8 @@ const OTHER_META_ACCESSES = {
   'state/thread-enrollment/refused-messages.js': 5,
   'state/town-hall-journal/held-children.ts': 10,
   'state/town-hall-journal/machine-tag.ts': 3,
-  'state/transport-receipts.js': 5
+  'state/transport-receipts.js': 5,
+  'state/unreadable-message.js': 4
 };
 
 test('only the state companion owns the Gateway connection report row', () => {
