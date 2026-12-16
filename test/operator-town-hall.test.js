@@ -331,6 +331,66 @@ test('a saved copy row releases the channel even if its journal still says poste
   assert.deepEqual(f.dispatched.map(row => row.id), [copyId, later.id]);
 });
 
+test('a channel hold expires after one hour and wakes the owner queue once', FIXTURE, async t => {
+  const f = fixture(t);
+  const { channelId, generation } = f.binding('201');
+  await f.ready();
+  const started = Promise.withResolvers();
+  const response = Promise.withResolvers();
+  f.setPostBehavior(({ channelId: destination, complete }) => {
+    if (destination === ROOM) return complete();
+    started.resolve();
+    return response.promise;
+  });
+  const createdAt = Date.now();
+  const original = f.message({ id: f.idAt(createdAt) });
+  f.client.emit('messageCreate', original);
+  try {
+    await started.promise;
+    const later = { id: f.idAt(createdAt), channelId, generation };
+    const recheck = t.mock.method(f.gateway.consumer, 'recheckOwnerHolds');
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: createdAt + 60 * 60 * 1000 - 1 });
+    assert.equal(f.gateway.operatorTownHall.holdsDispatch(later), true);
+    assert.equal(recheck.mock.callCount(), 0);
+
+    t.mock.timers.tick(1);
+    assert.equal(f.plan(original.id).recipients[0].stage, 'sending');
+    assert.equal(f.gateway.operatorTownHall.holdsDispatch(later), false, 'hold at the one-hour deadline');
+    assert.equal(recheck.mock.callCount(), 1);
+    t.mock.timers.tick(60 * 60 * 1000);
+    assert.equal(recheck.mock.callCount(), 1);
+  } finally {
+    t.mock.timers.reset();
+    response.resolve({ ok: false, status: 403 });
+  }
+  await f.idle();
+});
+
+test('a channel hold does not apply to another binding generation', FIXTURE, async t => {
+  const f = fixture(t);
+  const { channelId, generation } = f.binding('201');
+  await f.ready();
+  const started = Promise.withResolvers();
+  const response = Promise.withResolvers();
+  f.setPostBehavior(({ channelId: destination, complete }) => {
+    if (destination === ROOM) return complete();
+    started.resolve();
+    return response.promise;
+  });
+  const original = f.message();
+  f.client.emit('messageCreate', original);
+  try {
+    await started.promise;
+    const later = { id: f.idAt(Date.now()), channelId, generation };
+    assert.equal(f.gateway.operatorTownHall.holdsDispatch(later), true);
+    assert.equal(f.gateway.operatorTownHall.holdsDispatch({ ...later, generation: generation + 1 }), false,
+      'hold for a different generation of the same channel');
+  } finally {
+    response.resolve({ ok: false, status: 403 });
+  }
+  await f.idle();
+});
+
 test('a hung copy releases later live messages in order when the attempt ends', FIXTURE, async t => {
   const f = fixture(t, { timeoutMs: 80 });
   f.binding('201');
