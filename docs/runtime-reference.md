@@ -2775,6 +2775,11 @@ The bot replies under the original with the delivery count and the reason for
 each missed conductor. A conductor that was unready when the message arrived
 needs a fresh message.
 
+Copies reach their sessions before later messages in the same channel, `recover`
+refuses the IDs of copies and delivery replies, and forwarded, edited, unreadable,
+oversized, or expired messages get one reply explaining why they were skipped,
+with rate-limited posts retried within the original message's first hour.
+
 At startup and reconnect, the Gateway reads messages from the room after its
 saved position. It delivers messages younger than an hour and reports older
 messages as undelivered. History starts when the room is configured. A second
