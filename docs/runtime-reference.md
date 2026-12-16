@@ -2529,6 +2529,11 @@ shown on the question at once, and only its hand-off to the session waits. Until
 and the unsent answer holds only later messages in that thread. Once the
 thread is ready the answer is delivered once, by the decision recovery that runs with the
 reconciliation or by the pass that delivers held messages, and that hand-off settles the click.
+The Gateway gives route checking, settlement and verification 30 seconds total per attempt.
+If that expires, `status` reports the failed try and the existing retry schedule takes over.
+An interrupted store process may still finish settlement. A retry reads the saved winner.
+The Discord edit gets its own 30 seconds after recording. If it expires, the edit outcome is
+unknown and an edit already sent may still appear. The native hand-off keeps its own delivery rules.
 The click records delivery when the session acknowledges or replies, when restart recovery finds
 proof the session took the answer, or when an operator runs `recover --resolution submitted`.
 An interrupted reply post can still be `reply_unknown` even though the session took the answer.

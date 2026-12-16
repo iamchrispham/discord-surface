@@ -54,7 +54,8 @@ async function setup(t, { peer = false, hold = false } = {}) {
       return { id: 'fixture-post' };
     }
   };
-  const gateway = new DiscordGateway({ state, providers: {}, logger: () => {}, client: {
+  const gateway = new DiscordGateway({ state, providers: {}, logger: () => {},
+    recoveryOptions: { decisionAttemptTimeoutMs: hold ? HOUR + 1_000 : undefined }, client: {
     user: { id: 'bot' }, on() {}, off() {}, async destroy() {},
     channels: { async fetch() { return parent; } }
   } });

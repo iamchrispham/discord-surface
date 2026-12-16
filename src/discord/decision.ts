@@ -114,6 +114,8 @@ export interface DecisionConsumerOptions {
   state: DecisionConsumerState;
   interactionFetch?: InteractionFetch;
   callbackTimeoutMs?: number;
+  decisionAttemptTimeoutMs?: number;
+  waitForDecisionOperation?<T>(work: () => Promise<T>, timeoutMs: number, abort: () => void, timeoutError: Error): Promise<T>;
   waitForDispatch?: (channelId: string, signal?: AbortSignal) => Promise<boolean>;
   processAccepted?: (message: DecisionMessage, signal?: AbortSignal, options?: Record<string, unknown>) => Promise<unknown>;
   onReplyFailed?: (message: DecisionMessage) => void;
@@ -281,14 +283,26 @@ export function parseDecisionComponent(input: unknown, expectedApplicationId: st
   return parseComponentInteraction(input, expectedApplicationId);
 }
 
+const DECISION_ATTEMPT_TIMEOUT_MS = 30_000;
+
 export function createDecisionConsumer(options: DecisionConsumerOptions) {
   const state = options.state;
   const interactionFetch = options.interactionFetch;
   const callbackTimeoutMs = options.callbackTimeoutMs;
+  const attemptTimeoutMs = options.decisionAttemptTimeoutMs ?? DECISION_ATTEMPT_TIMEOUT_MS;
+  const attemptSeconds = attemptTimeoutMs / 1000;
   const resolveRoute = options.resolveRoute || resolveCanonicalRoute;
   const runCanonical = options.runCanonical || runCanonicalOperation;
   const now = options.now || (() => Date.now());
   const retry = options.deletedAnswerRetry;
+
+  function withDecisionDeadline<T>(signal: AbortSignal | undefined, timeout: Error,
+    work: (phaseSignal?: AbortSignal) => Promise<T>): Promise<T> {
+    if (!options.waitForDecisionOperation) return work(signal);
+    const controller = new AbortController();
+    const phaseSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+    return options.waitForDecisionOperation(() => work(phaseSignal), attemptTimeoutMs, () => controller.abort(), timeout);
+  }
 
   function log(line: string): void {
     try { options.logger?.(line); } catch {}
@@ -319,7 +333,7 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
     }
     let current = click;
     const unfinished = (failure?: string) => ({ click: current, failure });
-    if (current.canonical?.materialized && current.canonical.source !== DECISION_WINNER_SOURCES.CLAIM) return { click: current };
+    if (signal?.aborted) return unfinished();
     const route = await routeFor(presentation, signal);
     if (attemptEnded()) return unfinished();
     if (!route) return unfinished('The answer store route does not match the saved route. Restore the saved route.');
@@ -376,13 +390,18 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
   }
 
   async function project(click: DecisionClick, presentation: DecisionPresentation, signal?: AbortSignal): Promise<void> {
-    if (click.projectionOutcome || !click.canonical?.materialized || !click.canonical.answer) return;
-    if (typeof options.project !== 'function') {
+    const answer = click.canonical?.answer;
+    if (click.projectionOutcome || !click.canonical?.materialized || !answer) return;
+    const projectMessage = options.project;
+    if (typeof projectMessage !== 'function') {
       state.recordDecisionProjectionOutcome(click.interactionId, DECISION_TRANSPORT_OUTCOMES.NOT_SENT, 'Discord decision edit is unavailable');
       return;
     }
     try {
-      await options.project({ click, presentation, answer: click.canonical.answer }, signal);
+      const timeout = Object.assign(new Error(`The question message edit did not finish within ${attemptSeconds} seconds and may still appear.`),
+        { outcome: DECISION_TRANSPORT_OUTCOMES.UNKNOWN });
+      await withDecisionDeadline(signal, timeout,
+        phaseSignal => projectMessage.call(options, { click, presentation, answer }, phaseSignal));
       state.recordDecisionProjectionOutcome(click.interactionId, DECISION_TRANSPORT_OUTCOMES.SENT);
     } catch (error) {
       const failure = decisionTransportFailure(error);
@@ -440,7 +459,12 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
     try {
       current = state.getDecisionClick(click.interactionId) || click;
       if (signal?.aborted) return { ...invalidResult(DECISION_REASONS.CANONICAL_RESULT_CONFLICT), click: current };
-      ({ click: current, failure, recordedFailureLine } = await settleAndRead(current, presentation, signal));
+      if (!current.canonical?.materialized || current.canonical.source === DECISION_WINNER_SOURCES.CLAIM) {
+        const pending = current;
+        const timeout = new Error(`The answer store did not respond within ${attemptSeconds} seconds. The answer will be retried.`);
+        ({ click: current, failure, recordedFailureLine } = await withDecisionDeadline(signal, timeout,
+          phaseSignal => settleAndRead(pending, presentation, phaseSignal)));
+      }
     } catch (error) {
       if (!owesDeletedAnswer(current)) throw error;
       const reason = error instanceof QuestionModuleChangedError

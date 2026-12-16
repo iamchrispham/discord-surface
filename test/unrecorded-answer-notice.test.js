@@ -60,7 +60,7 @@ function admit(f, id = ID, thread = '5551', { live = false, deleteNow = true } =
 const noticeRow = (state, id = ID) => state.db.prepare('SELECT value FROM meta WHERE key=?').get(NOTICE_KEY + id);
 const failedStatus = (state, id = ID) => state.statusHistory().failedDeletedDecisionAnswers?.find(row => row.interactionId === id);
 
-function simulation(t, f) {
+function simulation(t, f, decisionAttemptTimeoutMs) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: START });
   const events = { fetches: [], posts: [], callbacks: [], logs: [], attempts: [], repaired: false };
   t.mock.method(canonical, 'resolveCanonicalRoute', async ({ executable, stateRoot, environment, signal }) => {
@@ -86,6 +86,7 @@ function simulation(t, f) {
   };
   const createGateway = () => {
     const gateway = new DiscordGateway({ state: f.state, providers: {}, logger: line => events.logs.push(line),
+      recoveryOptions: { decisionAttemptTimeoutMs },
       interactionFetch: async (_url, options) => {
         events.callbacks.push(JSON.parse(options.body));
         return { ok: true, status: 204, body: { async cancel() {} } };
@@ -218,7 +219,7 @@ test('first eligible retry posts once with no private fields, restart preserves 
 
 async function heldRetryNotice(t, restarted) {
   const f = setup(t);
-  const { events, start, restart, parent } = simulation(t, f);
+  const { events, start, restart, parent } = simulation(t, f, 60_000);
   admit(f);
   let gateway = start();
   await pass(gateway);
@@ -1317,6 +1318,7 @@ test('Gateway stop aborts and drains the Discord REST lookup before restart can 
   const recovery = recover(gateway);
   assert.equal(await started.promise, Routes.channel('channel'));
   await recovery;
+  await flush();
   assert.equal(gateway.inFlight.size, 1);
   let stopped = false;
   const stop = gateway.stop().then(() => { stopped = true; });
