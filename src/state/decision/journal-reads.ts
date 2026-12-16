@@ -32,6 +32,12 @@ export function hasDecisionJournalLookup(kind: string): boolean {
   return lookupKinds.has(kind);
 }
 
+export function decisionJournalLookupsOwed(): string {
+  const kinds = [...lookupKinds].map(kind => `'${kind}'`).join(', ');
+  return `EXISTS (SELECT 1 FROM receipts WHERE kind IN (${kinds}) AND discord_id IS NULL
+    AND id > COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key='${LOOKUP.cursor}'), 0))`;
+}
+
 function lookupValue(key: string, alias: string): string {
   return `(SELECT value FROM meta ${alias} WHERE key=${key})`;
 }

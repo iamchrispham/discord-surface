@@ -12,7 +12,7 @@ function createSchemaMigration({ SCHEMA_VERSION, StateCorruptError, parseJson, c
   }
 
   // What the stored version does not promise. Every writable open of an existing store ends here.
-  function ensureCurrentShape(state, rebuilt) {
+  function ensureCurrentShape(state, rebuilt, decisionLookupsOwed) {
     const bindings = state.tableColumns('bindings');
     if (!bindings.has('session_root')) state.db.exec('ALTER TABLE bindings ADD COLUMN session_root TEXT');
     state.db.exec(`
@@ -47,22 +47,24 @@ function createSchemaMigration({ SCHEMA_VERSION, StateCorruptError, parseJson, c
     state.ensureThreadEnrollmentSchema(rebuilt);
     state.ensureNativeReplyFileSchema();
     state.ensureDirectPostIndexes(rebuilt);
-    require('../../../dist/state/decision/journal-reads').catchUpDecisionJournalLookups(state);
+    if (decisionLookupsOwed) require('../../../dist/state/decision/journal-reads').catchUpDecisionJournalLookups(state);
   }
 
   return {
     migrateSchema(schema11Runs = 0) {
     underWriteLock(this, rebuilt => {
-      const version = this.db.prepare("SELECT value FROM meta WHERE key='schema'").get();
+      const { decisionJournalLookupsOwed } = require('../../../dist/state/decision/journal-reads');
+      const version = this.db.prepare(`SELECT value, ${decisionJournalLookupsOwed()} AS decisionLookupsOwed
+        FROM meta WHERE key='schema'`).get();
       if (!version) throw new StateCorruptError('state schema metadata is missing');
       if (version.value !== '1.1' && version.value !== '1.2' && version.value !== '1.3' && version.value !== '1.4' && version.value !== '1.5' && version.value !== '1.6' && version.value !== '1.7' && version.value !== SCHEMA_VERSION) {
         throw new StateCorruptError(`unsupported state schema ${version.value}`);
       }
       if (version.value === SCHEMA_VERSION) {
-        ensureCurrentShape(this, rebuilt);
+        ensureCurrentShape(this, rebuilt, version.decisionLookupsOwed);
         return;
       }
-      const currentShape = () => underWriteLock(this, checked => ensureCurrentShape(this, checked));
+      const currentShape = () => underWriteLock(this, checked => ensureCurrentShape(this, checked, true));
       if (version.value === '1.7') {
         this.ensureNativeReplyFileSchema();
         this.db.prepare("UPDATE meta SET value=? WHERE key='schema'").run(SCHEMA_VERSION);
