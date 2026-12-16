@@ -259,6 +259,7 @@ const HANDOFF = 'hands stranded work to src/discord/recovery-handoff.js';
 // Each guarded callback, by label, either hands the durable work it can strand to the recovery hand-off or says why it strands none.
 const GUARDED_SITES = {
   'Claude startup recheck': 'only resolves the startup wait, and the start that awaits it reports its own errors',
+  'Discord Gateway bot user ID save': 'a failed metadata write leaves message custody intact and can retry on the next connection',
   'Discord Gateway disconnected report': 'records observation only and catches its own database write',
   'Discord Gateway connection report retry': 'retries saving the in-memory observation without changing transport state',
   'Discord fence rate limit abort': 'cancels the owned wait and rejects the command request',
