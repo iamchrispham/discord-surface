@@ -1,7 +1,7 @@
 'use strict';
 
 const { OUT_OF_RANGE_ROWS, rowsListingOutOfRange } = require('./out-of-range-rows');
-const { listSetAsideMessages } = require('./unreadable-message');
+const { setAsideStatus } = require('./unreadable-message');
 
 const STATUS_WINDOW = Object.freeze({ NEWEST_MESSAGES: 50, NEWEST_RECEIPTS: 200, OLDEST_OWED_MESSAGES: 200 });
 
@@ -82,9 +82,8 @@ function createStatusHistoryHandlers({
     const bindings = this.listBindings(unreadable);
     const failedDeletedDecisionAnswers = listDeletedAnswerFailures(this, bindings);
     const endedDeletedDecisionAnswers = listEndedAnswers(this, all ? undefined : STATUS_WINDOW.NEWEST_RECEIPTS);
-    const setAsideMessages = listSetAsideMessages(this);
     const current = { config, readiness, bindings,
-      setAsideMessages: { count: setAsideMessages.length, messages: setAsideMessages },
+      ...setAsideStatus(this),
       held: [...notSubmitted, ...uncertain.filter(entry => !entry.holdReleasedAt)], heldSessions,
       ...(releasedUncertain.length ? { releasedUncertain } : {}), endedFailureNotices: this.listEndedFailureNotices(unreadable),
       ...(failedDeletedDecisionAnswers.length ? { failedDeletedDecisionAnswers } : {}),

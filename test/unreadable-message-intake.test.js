@@ -114,7 +114,14 @@ test('ordinary reoffers create one record and log until the stored row can be re
     assert.match(report.setAsideMessages.messages[0].reason, /message attachments are invalid/);
   }
   f.state.db.prepare("UPDATE messages SET attachments='[]' WHERE discord_id=?").run(event.id);
-  assert.equal((await status(t, f.dir)).setAsideMessages.count, 1);
+  const dataVersion = f.state.db.prepare('PRAGMA data_version');
+  const beforeStatus = dataVersion.get();
+  const reports = [await status(t, f.dir), await status(t, f.dir, '--all')];
+  assert.deepEqual(dataVersion.get(), beforeStatus);
+  assert.deepEqual(listSetAsideMessages(f.state), expected);
+  assert.deepEqual(reports.map(({ setAsideMessages, setAsideMessageBindings }) =>
+    [setAsideMessages.count, setAsideMessages.messages, setAsideMessageBindings]),
+  [[0, [], undefined], [0, [], undefined]]);
   f.gateway.boundMessage(event);
   await drain(f.gateway);
   await f.gateway.reconcilePending(undefined, { readyOnly: true });
