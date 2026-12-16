@@ -3,7 +3,7 @@
 const { guardListener, scheduleMicrotask } = require('../scheduled-callback');
 const { caughtError } = require('./recovery-fetch');
 const { HANDOFF_NOT_RUN } = require('./recovery-handoff');
-const { MESSAGE_SET_ASIDE, readMessageForWork } = require('../state/unreadable-message');
+const { MESSAGE_SET_ASIDE, readMessageForWork, clearRepairedMessages } = require('../state/unreadable-message');
 const { TranscriptSearchTimeout } = require('../../dist/native/transcript-search');
 const { nativeOwnerKey, ownerHoldCovers, ownerHoldKey, ownerHoldScope, ownerRouteKey,
   unreadyThreadHold } = require('../state/owner-hold');
@@ -45,9 +45,10 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
         if (threadDecision || allowed(message)) notices.resendFailureNotice(message);
       }
       for (const message of notices.readUncertainNotices().filter(inScope)) notices.noteUncertain(message);
-      const candidates = this.state.recoveryCandidates(before).filter(allowed);
+      const candidates = this.state.recoveryCandidates(before);
+      if (!signal?.aborted) clearRepairedMessages(this.state, candidates.filter(inScope), this.logger);
       const retryOrder = messageIds ? new Map(messageIds.map((messageId, index) => [messageId, index])) : null;
-      const ordered = candidates.sort((a, b) => {
+      const ordered = candidates.filter(allowed).sort((a, b) => {
         if (retryOrder) return retryOrder.get(a.id) - retryOrder.get(b.id);
         return a.createdAt.localeCompare(b.createdAt);
       });

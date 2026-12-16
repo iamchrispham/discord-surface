@@ -429,7 +429,7 @@ function status(args) {
         ...uncertainty, ...(answerDelivery ? { answerDelivery } : {}) });
     }
     const { config, readiness: baseReadiness, bindings, held, heldSessions, releasedUncertain, endedFailureNotices,
-      failedDeletedDecisionAnswers, endedDeletedDecisionAnswers, setAsideMessages, window, messages, receipts, courierDeliveries } = state.statusHistory({ all: args.all === true });
+      failedDeletedDecisionAnswers, endedDeletedDecisionAnswers, setAsideMessages, setAsideMessageBindings, window, messages, receipts, courierDeliveries } = state.statusHistory({ all: args.all === true });
     if (storeFlags && baseReadiness.refusedThreads) {
       for (const thread of baseReadiness.refusedThreads) thread.recoverCommand += storeFlags;
     }
@@ -443,7 +443,8 @@ function status(args) {
     print({ config, gateway: state.gatewayStatusWithConnectionReport(runtime), readiness, bindings, held, heldSessions,
       ...(releasedUncertain ? { releasedUncertain } : {}), endedFailureNotices,
       ...(failedDeletedDecisionAnswers ? { failedDeletedDecisionAnswers } : {}),
-      ...(endedDeletedDecisionAnswers ? { endedDeletedDecisionAnswers } : {}), setAsideMessages, window, messages, receipts, courierDeliveries,
+      ...(endedDeletedDecisionAnswers ? { endedDeletedDecisionAnswers } : {}), setAsideMessages,
+      ...(setAsideMessageBindings ? { setAsideMessageBindings } : {}), window, messages, receipts, courierDeliveries,
       ...(townHallBroadcasts.length ? { townHallBroadcasts } : {}) });
   }
   finally { state.close(); }

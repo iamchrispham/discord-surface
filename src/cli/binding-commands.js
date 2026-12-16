@@ -142,10 +142,10 @@ async function unbind(args, dependencies = {}) {
       kill: dependencies.killProcess || process.kill
     });
     if (!binding || !binding.active || !state.isOrdinaryBindingRecord(binding)) {
-      const result = state.unbind(channelId, { expectedBinding: binding || undefined });
-      if (result) requestRecovery();
-      output({ unbound: result });
-      return { unbound: result };
+      const report = state.unbindWithReport(channelId, { expectedBinding: binding || undefined });
+      if (report.unbound) requestRecovery();
+      output(report);
+      return report;
     }
     const config = state.requireConfig();
     fenceCommand = createFenceCommand('ordinary unbind', 'unbind', { requireInstalled: install, readSecret: read });
@@ -170,12 +170,12 @@ async function unbind(args, dependencies = {}) {
     intakePaused = true;
     const fence = await fenceCommand.post(channel);
     await assertOrdinaryIntakeRange(channel, state, binding, recoveredThrough, fence.id, 'ordinary unbind', fenceCommand.readCoverage);
-    const result = state.unbind(channelId, { expectedBinding: binding, intakeCutoff: fence.id });
-    if (!result) throw new Error('ordinary binding changed before intake fence was committed');
+    const report = state.unbindWithReport(channelId, { expectedBinding: binding, intakeCutoff: fence.id });
+    if (!report.unbound) throw new Error('ordinary binding changed before intake fence was committed');
     intakePaused = false;
     requestRecovery();
-    output({ unbound: result });
-    return { unbound: result };
+    output(report);
+    return report;
   } catch (error) {
     hadBodyFailure = true;
     throw error;
