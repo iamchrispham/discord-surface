@@ -2,6 +2,7 @@ export { observeCodexReply, readInitialCursor, waitForReply } from './native/obs
 export { readClaudeSessionIdentity, validateClaudeSessionIdentity, probeUnixSocket, probeClaudeChannel } from './native/claude-identity';
 import { DISPATCH_STATUSES } from './native/contracts';
 import { sleep } from './native/observation';
+import { watchSubmittedRow } from './native/observation-reads';
 import { caughtError, caughtMessage } from './discord/recovery-fetch';
 import type {
   NativeStateExports,
@@ -131,19 +132,32 @@ export async function observeSubmitted(
   let snapshot: ReturnType<typeof loadOwner>;
   function loadOwner(version?: symbol) {
     const currentMessage = state.getMessage(message.id);
-    const check = currentMessage && state.currentMessageBinding?.(currentMessage);
-    return { version, currentMessage, check };
+    let checked = false;
+    let check: ReturnType<NonNullable<NativeState['currentMessageBinding']>>;
+    return {
+      version,
+      currentMessage,
+      get check() {
+        if (!checked) {
+          check = currentMessage && state.currentMessageBinding?.(currentMessage);
+          checked = true;
+        }
+        return check;
+      }
+    };
   }
-  const readOwner = () => {
-    let version;
-    try { version = readStoreVersion(state.db); } catch {}
+  const readOwner = (observedVersion?: symbol) => {
+    let version = observedVersion;
+    if (version === undefined) {
+      try { version = readStoreVersion(state.db); } catch {}
+    }
     if (version !== undefined && snapshot?.version === version) return snapshot;
     snapshot = loadOwner(version);
     return snapshot;
   };
-  const isCurrent = () => {
+  const isCurrent = (version?: symbol) => {
     try {
-      const { currentMessage, check } = readOwner();
+      const { currentMessage, check } = readOwner(version);
       if (!currentMessage || currentMessage.state !== MESSAGE_STATES.SUBMITTED) return false;
       if (!check) return false;
       return check.current && currentMessage.provider === message.provider && currentMessage.nativeId === message.nativeId && currentMessage.generation === message.generation;
@@ -151,18 +165,31 @@ export async function observeSubmitted(
       return false;
     }
   };
+  let watched: ReturnType<typeof watchSubmittedRow>;
+  const readSubmitted = async () => {
+    watched ??= watchSubmittedRow(state, message.id, options.signal);
+    const row = await watched?.read();
+    if (!row) return undefined;
+    return {
+      submitted: row.submitted,
+      readMessage: () => readOwner(row.version).currentMessage,
+      isCurrent: () => isCurrent(row.version),
+      resolveRoot: () => readOwner(row.version).check?.binding?.sessionRoot || undefined
+    };
+  };
   try {
     reply = await provider.observe(providerMessageForBinding(state, message), outcome, {
       ...options,
-      isCurrent,
+      isCurrent: () => isCurrent(),
       resolveRoot: () => readOwner().check?.binding?.sessionRoot || undefined,
+      readSubmitted,
       onCursor: cursor => { observedCursor = cursor; }
     });
   } catch (caught) {
     const error = caughtError(caught);
     state.markObservationUnavailable(message.id, error);
     return { status: state.getMessage(message.id)?.state || message.state, message: state.getMessage(message.id), error };
-  }
+  } finally { watched?.close(); }
   if (reply && typeof reply.text === 'string') {
     try {
       const nativeReply: NativeReplyInput = { provider: message.provider, messageId: message.id, nativeId: message.nativeId, generation: message.generation, text: reply.text };

@@ -9,8 +9,9 @@ const { DatabaseSync } = require('node:sqlite');
 const test = require('node:test');
 const { REACTION, recordNativeAcknowledgment } = require('../src/acknowledgment');
 const { DiscordGateway } = require('../src/discord');
-const { observeSubmitted } = require('../src/native');
-const { channelId, createIdleStore, EPOCH, nativeId } = require('./helpers/idle-gateway-store');
+const { ClaudeProvider, CodexProvider, observeSubmitted, waitForReply } = require('../src/native');
+const { createRuntimeLifecycle } = require('../src/cli/runtime-lifecycle');
+const { channelId, createIdleStore, EPOCH, nativeId, seedLiveWaitingShape } = require('./helpers/idle-gateway-store');
 const { idleGatewayOptions } = require('./helpers/idle-gateway-client');
 
 const MINUTE = 60_000;
@@ -45,6 +46,7 @@ function countSql(t, db) {
 async function start(t, shape, transport = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-760-idle-'));
   const { state, secretFile } = createIdleStore(dir, shape);
+  const live = shape.liveWaiting ? seedLiveWaitingShape(state, dir) : null;
   let storeChanged;
   t.mock.method(fs, 'watch', (_dir, listener) => {
     const watcher = new EventEmitter();
@@ -67,9 +69,35 @@ async function start(t, shape, transport = {}) {
     throw new Error('Unexpected simulated transport call');
   });
   const { channel, client, options } = idleGatewayOptions({ ...transport, state });
+  const observers = new Map();
+  if (live) {
+    const codex = new CodexProvider({ root: dir, run: async () => assert.fail('unexpected native process') });
+    const claude = new ClaudeProvider({ waitForReply: (id, options) => waitForReply(state, id, options),
+      post: async () => assert.fail('unexpected native socket') });
+    for (const [name, provider] of Object.entries({ codex, claude })) {
+      const observe = provider.observe.bind(provider);
+      t.mock.method(provider, 'observe', (...args) => {
+        observers.set(name, (observers.get(name) ?? 0) + 1);
+        return observe(...args);
+      });
+      t.mock.method(provider, 'dispatch', transport.dispatch);
+    }
+    options.providers = { codex, claude };
+    options.recoveryOptions.ordinaryNativePreflight = async binding => live.bindingStatus(Number(binding.channelId) - 1000) === 'ready';
+    for (let index = 0; index < 12; index++) {
+      const messageId = String(10000 + index);
+      recordNativeAcknowledgment(state, { provider: 'claude', messageId, nativeId: nativeId(7), generation: 1 });
+      state.receipt(messageId, 'native-ack-reaction', { outcome: 'sent' });
+    }
+    state.recoverAfterRestart();
+  }
   const gateway = new DiscordGateway(options);
+  const wake = live && createRuntimeLifecycle({}).createBindingWakeController({ getGateway: () => gateway,
+    isReady: () => gateway.ready, isTransportReady: () => gateway.transportReady, isStopping: () => gateway.stopping,
+    probeClaudeChannel: async () => null });
   t.after(async () => {
     try {
+      await wake?.stop();
       await gateway.stop();
       assert.deepEqual(unexpected, []);
     } finally {
@@ -78,6 +106,12 @@ async function start(t, shape, transport = {}) {
     }
   });
   await gateway.start(secretFile);
+  if (live) {
+    live.keepReadiness();
+    await gateway.reconcilePending(new Date().toISOString(), { allowPaused: true, readyOnly: true });
+    wake.start();
+    await wake.wait();
+  }
   if (shape.pendingBinding) {
     state.transaction(() => {
       const binding = state.db.prepare('UPDATE bindings SET readiness=? WHERE channel_id=?');
@@ -93,7 +127,7 @@ async function start(t, shape, transport = {}) {
   await flush();
   sql.reset();
   timers.fired = 0;
-  return { state, gateway, channel, client, storeChanged, sql, timers };
+  return { state, gateway, channel, client, storeChanged, sql, timers, live, observers };
 }
 
 const total = counts => [...counts.values()].reduce((sum, n) => sum + n, 0);
@@ -220,4 +254,72 @@ test('live intake and dispatch, first retry, acknowledgment and reply retain the
   assert.deepEqual(times.reply, [[1150, 'Synthetic answer']]);
   assert.equal(state.getMessage(id).state, 'replied');
   t.diagnostic(JSON.stringify(times));
+});
+
+test('startup batches reads for the full waiting shape and a week-old transcript answer keeps its delivery time', async t => {
+  const now = () => Date.now() - EPOCH;
+  const times = { dispatch: [], ack: [], reply: [] };
+  const target = '10063';
+  const { state, live, observers, sql, storeChanged } = await start(t, { scale: 0, liveWaiting: true }, {
+    async dispatch(message) {
+      times.dispatch.push([now(), message.id]);
+      return { status: 'not_submitted', noAnswer: true, error: new Error('Synthetic owner did not answer') };
+    },
+    async fetch(url, request) {
+      if (request.method === 'PUT' && decodeURIComponent(url).includes(REACTION.ACKNOWLEDGED)) times.ack.push(now());
+      return { ok: true, status: 200, json: async () => ({ id: '888888' }) };
+    },
+    send(_channel, payload) { times.reply.push([now(), payload.content]); }
+  });
+  const recovery = state.recoveryCandidates();
+  const pending = recovery.filter(message => message.state === 'submitted');
+  assert.equal(pending.length, 68);
+  assert.equal(pending.filter(message => Date.parse(message.createdAt) < EPOCH - 7 * 86_400_000).length, 67);
+  assert.equal(pending.filter(message => message.nativeId === nativeId(7)).length, 60);
+  assert.equal(pending.filter(message => state.currentMessageBinding(message).ready).length, 8);
+  assert.deepEqual(Object.fromEntries(observers), { claude: 14, codex: 3 });
+  assert.equal(recovery.filter(message => message.state === 'accepted').length, 3);
+  const advance = async ms => {
+    t.mock.timers.tick(ms);
+    await flush();
+    await flush();
+  };
+  await advance(150);
+  const batchPrepares = [...sql.preparations].filter(([statement]) => statement.startsWith('WITH stamp AS'))
+    .reduce((count, [, prepares]) => count + prepares, 0);
+  sql.reset();
+  for (let index = 0; index < 30; index++) await advance(25);
+  const idle = { executions: total(sql.executions), prepares: total(sql.preparations),
+    bySql: Object.fromEntries(sql.executions) };
+
+  fs.appendFileSync(live.file(10), JSON.stringify({ timestamp: new Date().toISOString(), type: 'response_item',
+    payload: { type: 'message', phase: 'final_answer', content: [{ type: 'output_text', text: `[[discord-surface:${target}]]\nSynthetic late answer` }] } }) + '\n');
+  await advance(249);
+  assert.deepEqual(times.reply, []);
+  await advance(1);
+  assert.deepEqual(times.reply, [[1250, 'Synthetic late answer']]);
+  storeChanged();
+  await advance(49);
+  assert.deepEqual(times.ack, []);
+  await advance(1);
+  assert.deepEqual(times.ack, [1300]);
+  assert.equal(state.getMessage(target).state, 'replied');
+
+  await advance(50);
+  await advance(50);
+  const claudeTarget = '10060';
+  state.recordNativeReply({ provider: 'claude', messageId: claudeTarget, nativeId: nativeId(0), generation: 1,
+    text: 'Synthetic late store answer' });
+  await advance(99);
+  assert.equal(times.reply.length, 1, JSON.stringify(times));
+  await advance(1);
+  assert.deepEqual(times.reply, [[1250, 'Synthetic late answer'], [1500, 'Synthetic late store answer']]);
+  storeChanged();
+  await advance(50);
+  assert.deepEqual(times.ack, [1300, 1550]);
+  assert.equal(state.getMessage(claudeTarget).state, 'replied');
+  t.diagnostic(JSON.stringify({ idle, times }));
+  assert.ok(idle.executions <= 20, `expected at most 20 idle executions, received ${idle.executions}`);
+  assert.equal(batchPrepares, 1, 'prepare one shared submitted read');
+  assert.ok(idle.prepares <= 1, `expected at most one idle preparation, received ${idle.prepares}`);
 });

@@ -291,6 +291,7 @@ const GUARDED_SITES = {
   'dispatch transcript deadline': 'ends cursor capture before native delivery can start',
   'transcript probe abort': 'settles the cursor read and leaves any other observers attached',
   'transcript search': 'checks for a transcript without changing message custody',
+  'submitted observation read': 'settles every waiting observer and falls back to its live reads on failure',
   'transcript search abort': 'settles the retired search without publishing a result',
   'owner predecessor commit': `${HANDOFF}: the scheduled recheck still owns every waiting queue`,
   'owner predecessor recheck': `${HANDOFF}: a failed read keeps the predecessor and its waiting entries intact`,

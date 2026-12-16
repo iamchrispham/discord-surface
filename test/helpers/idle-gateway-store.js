@@ -76,6 +76,42 @@ function seedReceipts(db, scale) {
   }
 }
 
+function seedLiveWaitingShape(state, dir) {
+  const old = new Date(EPOCH - 8 * 86_400_000).toISOString();
+  const oldest = new Date(EPOCH - 65 * 86_400_000).toISOString();
+  const submittedOwners = [...Array(60).fill(7), 0, 0, 0, 10, 10, 11, 11, 12];
+  const bindingStatus = i => i === 14 ? 'pending' : [7, 8, 9, 15].includes(i) ? 'unavailable' : 'ready';
+  const provider = i => i < 10 ? 'claude' : 'codex';
+  const endpoint = i => i < 10 ? path.join(dir, `${i}.sock`) : null;
+  const file = i => path.join(dir, `rollout-${nativeId(i)}.jsonl`);
+  const setReadiness = state.db.prepare('UPDATE bindings SET readiness=? WHERE channel_id=? AND readiness<>?');
+  const setWatermark = state.db.prepare('UPDATE intake_watermarks SET state=? WHERE channel_id=? AND state<>?');
+  const keepReadiness = () => state.transaction(() => {
+    for (let i = 0; i < 16; i++) {
+      const status = bindingStatus(i);
+      setReadiness.run(status, channelId(i), status);
+      setWatermark.run(status, channelId(i), status);
+    }
+  });
+  state.transaction(() => {
+    const binding = state.db.prepare('UPDATE bindings SET provider=?, endpoint=?, active=? WHERE channel_id=?');
+    for (let i = 0; i < 18; i++) binding.run(provider(i), endpoint(i), Number(i < 16), channelId(i));
+    const message = state.db.prepare(`UPDATE messages SET channel_id=?, delivery_channel_id=?, native_id=?,
+      provider=?, endpoint=?, created_at=?, updated_at=?, observer_cursor=? WHERE discord_id=?`);
+    for (const [position, owner] of [...submittedOwners, 1, 8, 9].entries()) {
+      const timestamp = position === 67 ? TIMESTAMP : position === 68 ? oldest : old;
+      const cursor = [10, 11].includes(owner) ? JSON.stringify({ file: file(owner), offset: 0, since: EPOCH, tail: '' }) : null;
+      message.run(channelId(owner), channelId(owner), nativeId(owner), provider(owner), endpoint(owner),
+        timestamp, timestamp, cursor, String(10000 + position));
+    }
+  });
+  keepReadiness();
+  for (const index of [10, 11]) {
+    fs.writeFileSync(file(index), JSON.stringify({ timestamp: old, type: 'session_meta', payload: { id: nativeId(index), cwd: dir } }) + '\n');
+  }
+  return { bindingStatus, keepReadiness, file };
+}
+
 function createIdleStore(dir, { waiting = true, scale = 1, empty = false, history = true } = {}) {
   const state = new SurfaceState(path.join(dir, '760-idle.sqlite'), { machineIdReader: () => 'fake-machine' });
   try {
@@ -96,4 +132,4 @@ function createIdleStore(dir, { waiting = true, scale = 1, empty = false, histor
   }
 }
 
-module.exports = { EPOCH, channelId, createIdleStore, nativeId };
+module.exports = { EPOCH, channelId, createIdleStore, nativeId, seedLiveWaitingShape };

@@ -225,7 +225,18 @@ export type CodexRunResult =
   | { status: typeof DISPATCH_STATUSES.SUBMITTED }
   | { status: typeof DISPATCH_STATUSES.NOT_SUBMITTED | typeof DISPATCH_STATUSES.UNCERTAIN; error: Error; noAnswer?: boolean; refused?: boolean; stopped?: boolean };
 
-export interface ObserveCodexOptions {
+export interface SubmittedObservation {
+  submitted: boolean;
+  readMessage: () => NativeMessage | null | undefined;
+  isCurrent: () => boolean;
+  resolveRoot: () => string | undefined;
+}
+
+interface SubmittedObservationOptions {
+  readSubmitted?: () => Promise<SubmittedObservation | undefined>;
+}
+
+export interface ObserveCodexOptions extends SubmittedObservationOptions {
   transcriptSearch?: TranscriptSearch;
   binding?: TranscriptBinding;
   marker?: string;
@@ -246,7 +257,7 @@ export interface CodexObservation {
   cursor: ObserverCursor;
 }
 
-export interface WaitForReplyOptions {
+export interface WaitForReplyOptions extends SubmittedObservationOptions {
   timeoutMs?: number;
   pollMs?: number;
   signal?: AbortSignal;

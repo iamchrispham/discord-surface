@@ -656,3 +656,27 @@ test('missing cursor file retains cutoff while reading a replacement transcript'
   assert.equal(result.text, 'recovered');
   assert.equal(result.cursor.since, since);
 });
+
+test('a root moved after the submitted read cannot supply a reply from the old file', async t => {
+  const original = fixture(t);
+  const replacement = fixture(t);
+  fs.appendFileSync(replacement.file, finalRow('reply from current root'));
+  let currentRoot = original.root;
+  const result = await observe(original.file, cursorAt(original.file), {
+    isCurrent: () => true,
+    resolveRoot: () => currentRoot,
+    readSubmitted: async () => {
+      currentRoot = replacement.root;
+      fs.appendFileSync(original.file, finalRow('reply from retired root'));
+      return { submitted: true, isCurrent: () => true, resolveRoot: () => original.root };
+    },
+    transcriptSearch: {
+      follow(_nativeId, root) {
+        assert.equal(root, replacement.root);
+        return { file: replacement.file, release() {} };
+      }
+    }
+  });
+  assert.equal(result.text, 'reply from current root');
+  assert.equal(result.cursor.file, replacement.file);
+});
