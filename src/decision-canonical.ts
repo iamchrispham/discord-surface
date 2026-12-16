@@ -46,24 +46,14 @@ export {
   CanonicalRouteError
 } from './decision-canonical/contracts';
 import { executeFile, processFailureReason } from './decision-canonical/process';
-import { MODULE_LOADER_SCRIPT, moduleChangedError, moduleLoadError } from './decision-canonical/module-loader';
-import * as os from 'node:os';
+import {
+  defaultCanonicalCli, MODULE_LOADER_SCRIPT, moduleChangedError, moduleLoadError, PACKAGED_QUESTION_MODULE
+} from './decision-canonical/module-loader';
 import * as path from 'node:path';
 
 const RESOLVER_SENTINEL = 'resolve-canonical-paths';
 const DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024;
 const selectedModules = new WeakMap<CanonicalRoute, string>();
-
-function defaultCanonicalCli(environment: NodeJS.ProcessEnv): string {
-  return path.join(
-    environment.HOME || os.userInfo().homedir,
-    '.claude',
-    'skills',
-    'phone-notify',
-    'scripts',
-    'tg-canonical.mjs',
-  );
-}
 
 const RESOLVER_SCRIPT = `${MODULE_LOADER_SCRIPT}
 const [, executable, stateRootArg, environmentJson] = process.argv.slice(1);
@@ -370,10 +360,11 @@ export async function resolveCanonicalRoute(
 ): Promise<CanonicalRoute> {
   const environment = copyEnvironment(options.environment);
   const executable = path.resolve(options.executable ?? defaultCanonicalCli(environment));
+  const stateRoot = options.stateRoot ?? (executable === PACKAGED_QUESTION_MODULE ? options.adapterStateDir : undefined);
   const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
   const initial = await resolveOwnerPaths(
     executable,
-    options.stateRoot,
+    stateRoot,
     environment,
     options.signal,
     maxOutputBytes,

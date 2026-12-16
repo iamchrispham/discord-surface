@@ -5,6 +5,7 @@ const { MESSAGE_STATES, PROVIDERS } = require('../state');
 const { scheduleTimeout } = require('../scheduled-callback');
 const { HANDOFF_INITIAL_DELAY_MS, HANDOFF_MAX_DELAY_MS } = require('../discord/recovery-handoff');
 const { compactReofferAttempt } = require('../state/store-compaction');
+const { readStoreVersion } = require('../state/read-version');
 const { LISTENER_CAPABILITIES } = require('../../dist/claude/listener-capabilities');
 
 const REOFFER_RECEIPT_KINDS = Object.freeze({
@@ -96,8 +97,7 @@ function sameBinding(current, expected) {
     current.endpoint === expected.endpoint && current.workspace === expected.workspace;
 }
 
-function submittedCandidate(state, messageId) {
-  const message = state.getMessage(messageId);
+function submittedCandidate(state, message) {
   if (message?.state !== MESSAGE_STATES.SUBMITTED || message.provider !== PROVIDERS.CLAUDE ||
       state.hasNativeAcknowledgment(message)) return null;
   const route = state.currentMessageBinding(message);
@@ -119,6 +119,7 @@ function createClaudeSubmittedReoffer({
   let pending;
   let running;
   let stopped = false;
+  let candidateSnapshot;
 
   const stopping = context => stopped || context.isStopping?.();
 
@@ -153,6 +154,25 @@ function createClaudeSubmittedReoffer({
     } catch { return null; }
   }
 
+  function candidatesByChannel(state) {
+    let version;
+    try { version = readStoreVersion(state.db); } catch {}
+    if (version !== undefined && candidateSnapshot?.state === state && candidateSnapshot.version === version) {
+      return candidateSnapshot.byChannel;
+    }
+    candidateSnapshot = undefined;
+    const byChannel = new Map();
+    for (const row of state.recoveryCandidates()) {
+      const current = submittedCandidate(state, row);
+      if (!current) continue;
+      const channel = current.route.binding.channelId;
+      if (!byChannel.has(channel)) byChannel.set(channel, []);
+      byChannel.get(channel).push(row.id);
+    }
+    if (version !== undefined) candidateSnapshot = { state, version, byChannel };
+    return byChannel;
+  }
+
   async function sweep(context) {
     let due = Infinity;
     let blocked = false;
@@ -166,7 +186,7 @@ function createClaudeSubmittedReoffer({
     async function offer(binding, messageId, { listenerInstanceId, honorsOfferAddress }) {
       const evidence = offerEvidence(state, { ...binding, id: messageId }, listenerInstanceId, clockId, bootWall);
       if (!evidence) return;
-      const candidate = submittedCandidate(state, messageId);
+      const candidate = submittedCandidate(state, state.getMessage(messageId));
       if (!candidate || stopRequested()) return;
       const { message, route } = candidate;
       const original = verifiedInstanceId(state.submittedListenerInstanceId(message));
@@ -232,15 +252,7 @@ function createClaudeSubmittedReoffer({
         saveOutcome = undefined;
       }
       if (!state || typeof state.listBindings !== 'function' || typeof gateway?.providers?.claude?.dispatch !== 'function') return;
-      const byChannel = new Map();
-      for (const row of state.recoveryCandidates()) {
-        if (row.state !== MESSAGE_STATES.SUBMITTED || row.provider !== PROVIDERS.CLAUDE) continue;
-        const current = submittedCandidate(state, row.id);
-        if (!current) continue;
-        const channel = current.route.binding.channelId;
-        if (!byChannel.has(channel)) byChannel.set(channel, []);
-        byChannel.get(channel).push(row.id);
-      }
+      const byChannel = candidatesByChannel(state);
       if (!byChannel.size) return;
       for (const binding of state.listBindings()) {
         if (stopRequested()) return;
@@ -297,6 +309,7 @@ function createClaudeSubmittedReoffer({
   function stop() {
     stopped = true;
     pending = undefined;
+    candidateSnapshot = undefined;
     clearTimer();
     return running;
   }

@@ -109,10 +109,17 @@ function matches(record: ThreadRefusal, enrollment: ThreadEnrollment | null, bin
 }
 
 function superseded({ db }: Database, record: ThreadRefusal): boolean {
-  return Boolean(db.prepare(`SELECT 1 FROM receipts NOT INDEXED WHERE id > ? AND kind IN (?, ?)
-    AND json_valid(detail) AND json_extract(detail, '$.threadId') = ? LIMIT 1`).get(
-    record.boundaryReceiptId, THREAD_RECEIPT_KINDS.BOUNDARY, THREAD_RECEIPT_KINDS.RECONCILED, record.threadId
-  ));
+  const kinds = [THREAD_RECEIPT_KINDS.BOUNDARY, THREAD_RECEIPT_KINDS.RECONCILED];
+  // Boundary and reconcile writers have no message ID, so the first arm can seek past the refusal.
+  return Boolean(db.prepare(`
+    SELECT 1 FROM receipts INDEXED BY acknowledgment_receipt_idx
+    WHERE kind IN (?, ?) AND discord_id IS NULL AND id > ?
+      AND CASE WHEN json_valid(detail) THEN json_extract(detail, '$.threadId') = ? END
+    UNION ALL
+    SELECT 1 FROM receipts INDEXED BY acknowledgment_receipt_idx
+    WHERE kind IN (?, ?) AND discord_id IS NOT NULL AND id > ?
+      AND CASE WHEN json_valid(detail) THEN json_extract(detail, '$.threadId') = ? END
+    LIMIT 1`).get(...kinds, record.boundaryReceiptId, record.threadId, ...kinds, record.boundaryReceiptId, record.threadId));
 }
 
 export function currentThreadRefusal(store: Database, enrollment: ThreadEnrollment, binding: ThreadBinding): ThreadRefusal | null {

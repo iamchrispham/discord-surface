@@ -8,6 +8,39 @@ Commands use a built source checkout. For a package installation, substitute its
 installed CLI path for `src/cli.js`. Keep the release and state directory consistent across
 callers. IDs and generations in examples must come from the active binding.
 
+## Idle Gateway work
+
+With a steady connection and no work due, the Gateway's 100 ms recovery timer runs one
+prepared SQLite change check per tick. One additional query per minute checks for held
+town hall messages. An injected hour with no active native observers recorded 36,000
+callbacks, 36,060 executions and 60 preparations. Before discovery reads were cached,
+that hour executed and prepared 108,060 statements with an empty store and 144,060
+with a pending binding.
+
+The change check detects writes from the Gateway and other store connections. A change
+refreshes discovery reads on the next poll. Binding enumeration grows with the number of
+bindings. Ordinary handoff discovery grows with the number of `ordinary-handoff` receipts
+it examines, and refused-thread discovery grows with the number of refusal keys.
+Pending bindings also need an ordinary identity lookup when the store changes. The
+periodic change check does not walk these tables.
+
+At startup, submitted messages can still need native observation even when their binding
+is unavailable. On a scratch store with 68 submitted and 3 accepted messages, 17 active
+observers ran at 250 ms intervals. They accounted for 54,222 of 61,331 SQLite executions
+in 65 seconds on main. Each Claude observer repeatedly loaded the message and its reply
+context before checking custody. Each Codex observer reloaded custody to check the
+transcript root and ownership.
+
+Observers due in the same event-loop turn now share a prepared query. It checks the store
+version and reads the waiting rows together when the store changes. A missing transcript
+still checks its root in the same wake so an old search retires promptly. Re-offer discovery
+also reuses candidates until the store changes. The same simulation fell from 944 to 38 SQL
+executions per second. With a failing delivery retried during startup backoff, the comparison
+went from 955 to 99. The observer cadence, acknowledgment watch, and
+delivery and retry deadlines stay in place. Transcript searches, changed custody,
+acknowledgment drains, and work due for delivery still add reads. These counts describe
+the simulation. CPU use depends on the host, the work due, and the store's contents.
+
 ## Issue and ticket threads
 
 Create a public Discord thread under an already bound text channel, then enroll its exact ID:
@@ -149,6 +182,14 @@ for five full threads. An arrival past either limit leaves an `intake-rejected` 
 `refusedMessageLimit` set to `thread` or `store`. The Gateway logs the first limit hit during
 each refusal. A later return can still deliver that arrival from Discord history. If Discord
 deletes it first, the receipt is the remaining trace.
+
+Refused-thread intake writes one `intake-rejected` receipt per rejected arrival, including
+repeats and arrivals past the kept-message limit, except when the message was already
+dropped from the kept copies or its stored row is set aside as unreadable.
+Return, retirement and unbind clear kept copies as described below. The adapter has no command
+or automatic rule to remove these receipts. In a scratch store, 1,000 short-message overflow
+receipts with 18-digit message IDs added about 280 KB of SQLite pages, including indexes and
+excluding the WAL.
 
 Once an automatic return takes up a thread or another return sets it pending, the Gateway
 keeps fetched history and qualifying live arrivals for replay in ID order, including live
@@ -401,6 +442,13 @@ When you have evidence Discord created no message for the uncertain part, use
 `recover --message-id ORIGINAL_MESSAGE_ID --resolution reply_not_sent` to queue the reply for
 delivery again. Deletion recovery retires replies owed to a deleted thread. If you have no
 delivery evidence, ask the operator to check Discord before retrying the close.
+
+When recovery asks for a posted message ID for a reply, direct post, or town hall post, give
+the ID of the message the bot sent. Once the Gateway has connected, the store can refuse IDs
+that it already holds as inbound messages from someone else. A town hall message from the
+same bot can also appear in the recipient's intake and still qualify. A store without a usable
+saved bot ID keeps the previous checks. The next connection with a different bot updates the
+saved identity. An ID absent from intake still needs the usual recovery evidence.
 
 The bot needs the Create Public Threads permission on the bound channel to open a ticket thread
 and Manage Threads to archive one. Without Create Public Threads, `thread-open` exits with an
@@ -2421,21 +2469,27 @@ stable namespace and request ID for each question:
 ```sh
 node src/cli.js decision-present \
   --state-dir "$HOME/.config/discord-surface" \
-  --request-file /absolute/path/to/question.json \
-  --canonical-cli /absolute/path/to/tg-canonical.mjs \
-  --canonical-state-root /absolute/path/to/canonical-state
+  --request-file /absolute/path/to/question.json
 ```
 
 `provider` is `codex` or `claude`. Ordinary callers must run from the bound native session. The
-producer uses the canonical CLI's `register` operation and exported path resolver. The Gateway
-consumer uses exact `settle` and generation-bound `read` through that same owner. That CLI
-remains the answer authority. The adapter does not create a separate answer store. If
-`--canonical-cli` is omitted, it uses `~/.claude/skills/phone-notify/scripts/tg-canonical.mjs`.
+producer uses the selected question module's `register` operation and exported path resolver.
+The Gateway uses `settle` and generation-bound `read` through the module and root saved with
+the presentation. Installing a separate module later affects new questions only.
 
-The question module is maintained separately and is not published with this package. If it is
-missing, is not a regular file, cannot be read or loaded, or lacks its `resolveStateRoot` or
+The package includes a question module. A new question uses `--canonical-cli /path/to/question.mjs`
+when supplied, then `~/.claude/skills/phone-notify/scripts/tg-canonical.mjs` if present, then
+the packaged module. The packaged module stores questions and answers in private
+`decision-questions/` folders under `--canonical-state-root` when supplied, under
+`~/.config/discord-surface` when `--canonical-cli` points to the packaged module through a
+symbolic link, and under `--state-dir` otherwise. Its unanswered questions expire after 24 hours.
+An answer already saved can still be read after expiry. A pending question saves the full path
+to its module, so keep the previous package version at that path until its pending questions
+have ended, 24 hours by default.
+
+If the selected module is missing, is not a regular file, cannot be read or loaded, or lacks its `resolveStateRoot` or
 `canonicalPathsFor` function, `decision-present` exits with status 1 before it registers or posts
-anything. The one-line error names the path, the reason, the default install path and
+anything. The one-line error names the path, the reason, the packaged option and
 `--canonical-cli`. Module paths escape control characters, format characters, and line and
 paragraph separators. Error details taken from the question command's stderr remove those
 characters before truncation. If the module file changes while the question is being prepared, the command

@@ -15,6 +15,7 @@ const OTHER_META_ACCESSES = {
   'state/decision/answer-notice-schedule.js': 6,
   'state/decision/deleted-answer-failures.ts': 20,
   'state/decision/ended-answer-notice.ts': 5,
+  'state/gateway-bot-user-id.ts': 2,
   'state/missing-transcripts.js': 4,
   'state/notice-retries.js': 3,
   'state/schema/creation.js': 1,
