@@ -116,20 +116,30 @@ function assertAnswerOpen(expiresAt) {
   if (Date.now() >= expiresAt) throw new QuestionError('QUESTION_EXPIRED', 'question has expired');
 }
 
+function syncDirectory(directory) {
+  const fd = fs.openSync(directory, 'r');
+  try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+}
+
 function publishRecord(stateDir, destination, record, expiresAt = Infinity) {
   const parent = path.dirname(destination);
   privateDirectory(stateDir);
   privateDirectory(parent);
   const staged = fs.mkdtempSync(path.join(parent, '.pending-'));
   try {
-    fs.writeFileSync(path.join(staged, 'record.json'), JSON.stringify(record), { mode: 0o600, flag: 'wx' });
+    fs.writeFileSync(path.join(staged, 'record.json'), JSON.stringify(record), { mode: 0o600, flag: 'wx', flush: true });
+    syncDirectory(staged);
     assertAnswerOpen(expiresAt);
     // A rename can publish the complete record, but cannot replace another writer's nonempty directory.
-    fs.renameSync(staged, destination);
-    return true;
-  } catch (error) {
-    if (error.code === 'EEXIST' || error.code === 'ENOTEMPTY') return false;
-    throw error;
+    let created = true;
+    try {
+      fs.renameSync(staged, destination);
+    } catch (error) {
+      if (error.code !== 'EEXIST' && error.code !== 'ENOTEMPTY') throw error;
+      created = false;
+    }
+    syncDirectory(parent);
+    return created;
   } finally {
     fs.rmSync(staged, { recursive: true, force: true });
   }
@@ -162,6 +172,7 @@ function register(flags, paths) {
   const directory = path.join(paths.questionDir, `${qid}-${question_generation}`);
   const question = { qid, question_generation, namespace, request_id, target, head, text, menu, ttl, expires_at };
   let saved = questionRecord(directory, qid, question_generation);
+  if (saved) syncDirectory(paths.questionDir);
   const created = !saved && publishRecord(paths.stateDir, directory, question);
   saved ??= created ? question : questionRecord(directory, qid, question_generation);
   if (!saved) throw new QuestionError('MISSING_QUESTION', 'question record disappeared during registration');
@@ -212,6 +223,8 @@ function answer(operation, flags, paths) {
     const created = publishRecord(paths.stateDir, directory, proposed, question.expires_at);
     saved = created ? proposed : answerRecord(directory, question);
     if (!saved) throw new QuestionError('MISSING_ANSWER', 'answer record disappeared during settlement');
+  } else {
+    syncDirectory(paths.answerDir);
   }
   return {
     ...reference, target, selected, outcome: saved.answer === selected ? 'won' : 'lost',
