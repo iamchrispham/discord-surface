@@ -1,12 +1,13 @@
 'use strict';
 
 const {
-  DELETED_ANSWER_FAILURE_PREFIX, FIRST_ANSWER_NOTICE_PREFIX, FIRST_ANSWER_NOTICE_STATE,
+  DELETED_ANSWER_FAILURE_PREFIX, FIRST_ANSWER_NOTICE_PREFIX, FIRST_ANSWER_NOTICE_STATE, decisionAnswerWindowEnded,
   FIRST_ANSWER_NOTICE_TRIES, UNRECORDED_ANSWER_NOTICE_DELAY_MS, isReadableFirstAnswerNotice
 } = require('../../../dist/state/decision/deleted-answer-failures');
 const {
   ENDING_ANSWER_NOTICE_PREFIX, ENDING_ANSWER_NOTICE_STATE, ENDING_ANSWER_NOTICE_TRIES, isReadableEndingAnswerNotice
 } = require('../../../dist/state/decision/ended-answer-notice');
+const { DECISION_ANSWER_EXPIRY_REASON } = require('../../../dist/state/decision/ended-answer-notice');
 const { recordedAnswerIds, recordedQuestionAnswers } = require('../../../dist/state/decision/journal-reads');
 const { GLOBAL_WAIT_KEY, WAIT_PREFIX } = require('../notice-retries');
 
@@ -18,7 +19,8 @@ function nextAnswerNoticeTry(state, now, available, checkHeldAt, activeKeys) {
   const { db } = state;
   if (!registeredReaders.has(db)) {
     db.function('first_answer_notice_readable', { deterministic: true, directOnly: true },
-      (failure, hasPrevious, previous) => Number(isReadableFirstAnswerNotice(failure, Boolean(hasPrevious), previous)));
+      (id, now, failure, hasPrevious, previous) => Number(!decisionAnswerWindowEnded(id, now) &&
+        isReadableFirstAnswerNotice(failure, Boolean(hasPrevious), previous)));
     db.function('ending_answer_notice_readable', { deterministic: true, directOnly: true },
       (id, ending) => Number(isReadableEndingAnswerNotice(id, ending)));
     registeredReaders.add(db);
@@ -54,7 +56,7 @@ function nextAnswerNoticeTry(state, now, available, checkHeldAt, activeKeys) {
         AND (previousKey IS NULL OR (json_extract(previous, '$.state') = :firstRetrying
           AND json_extract(previous, '$.tries') BETWEEN 0 AND :firstMax - 1
           AND json_type(previous, '$.attemptedAt') IN ('integer', 'real')))
-        AND first_answer_notice_readable(failure, previousKey IS NOT NULL, previous)
+        AND first_answer_notice_readable(f.id, :now, failure, previousKey IS NOT NULL, previous)
       UNION ALL
       SELECT :endingKind, id, ending, 1, COALESCE(json_extract(ending, '$.retryAt'), 0)
       FROM ending_notices
@@ -104,8 +106,9 @@ function nextAnswerNoticeTry(state, now, available, checkHeldAt, activeKeys) {
     nextFutureAt: nextFuture ?? Infinity,
     owed: true,
     targets: rows.map(({ id, kind, detail }) => {
-      const { threadId, parentChannelId, guildId, binding, threadDeletedAt } = JSON.parse(detail);
+      const { threadId, parentChannelId, guildId, binding, threadDeletedAt, reason } = JSON.parse(detail);
       return { kind, interactionId: id, threadId, parentChannelId, guildId: guildId ?? binding?.guildId, binding,
+        ...(kind === ANSWER_NOTICE_KIND.ENDING && reason === DECISION_ANSWER_EXPIRY_REASON ? { reason } : {}),
         ...(threadDeletedAt === null ? { threadDeletedAt } : {}) };
     })
   };

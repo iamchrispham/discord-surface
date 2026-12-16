@@ -13,7 +13,8 @@ const {
   authorizeUnrecordedAnswerNotice, decisionFailureLocation, decisionFailureText, reserveUnrecordedAnswerNotice, settleUnrecordedAnswerNotice
 } = require('../../dist/state/decision/deleted-answer-failures');
 const {
-  deferUnclaimedEndedAnswerNotice, recordEndedAnswerLookupFailure, reserveEndedAnswerNotice, settleEndedAnswerNotice
+  DECISION_ANSWER_EXPIRY_REASON, deferUnclaimedEndedAnswerNotice, recordEndedAnswerLookupFailure,
+  reserveEndedAnswerNotice, settleEndedAnswerNotice
 } = require('../../dist/state/decision/ended-answer-notice');
 
 const BARE_RATE_LIMIT_WAIT_MS = 1_000;
@@ -109,9 +110,9 @@ async function sendAnswerNotice(gateway, target, signal, waitForRecoveryOperatio
       throw new Error(live ? 'The original question channel is not available for a decision notice'
         : 'The original parent channel is not available for a decision notice');
     }
-    const detail = first
-      ? 'Your answer has not been recorded yet. The Gateway will keep trying. The question stays open until your answer is recorded.'
-      : 'Your answer could not be recorded and was dropped because the session that asked no longer holds this channel.';
+    let detail = 'Your answer could not be recorded and was dropped because the session that asked no longer holds this channel.';
+    if (first) detail = 'Your answer has not been recorded yet. The Gateway will keep trying. The question stays open until your answer is recorded.';
+    if (target.reason === DECISION_ANSWER_EXPIRY_REASON) detail = 'Your answer could not be recorded. Ask the question again to submit a new answer.';
     const content = live ? detail : `Discord thread ${threadId} was deleted. ${detail}`;
     const nonce = 'ds-' + createHash('sha256').update(`${kind}-answer:${interactionId}`).digest('base64url').slice(0, 21);
     const direct = gateway.discordToken && gateway.client?.rest;

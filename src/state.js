@@ -1192,6 +1192,10 @@ class SurfaceState {
     return decisionHandlers.getClick(this, interactionId);
   }
 
+  hasEndedDecisionAnswer(interactionId) {
+    return require('../dist/state/decision/ended-answer-notice').hasEndedAnswer(this, interactionId);
+  }
+
   decisionAnswerFailureWasSuperseded(interactionId) {
     return require('../dist/state/decision/deleted-answer-failures').decisionAnswerFailureWasSuperseded(this, interactionId);
   }
@@ -1248,8 +1252,14 @@ class SurfaceState {
     return retirement;
   }
 
-  retireDeletedAnswerFailures(channelId, onUnreadableNotice) {
-    const retirements = require('../dist/state/decision/deleted-answer-failures').retireDeletedAnswerFailures(this, channelId, onUnreadableNotice);
+  endExpiredDecisionAnswer(click, now) {
+    const retirement = require('../dist/state/decision/deleted-answer-failures').endExpiredDecisionAnswer(this, click, now);
+    if (retirement) require('./state/decision/answer-notice-events').answerNoticesChanged(this);
+    return retirement;
+  }
+
+  retireDeletedAnswerFailures(channelId, onUnreadableNotice, inFlight) {
+    const retirements = require('../dist/state/decision/deleted-answer-failures').retireDeletedAnswerFailures(this, channelId, onUnreadableNotice, inFlight);
     if (retirements.length) require('./state/decision/answer-notice-events').answerNoticesChanged(this);
     return retirements;
   }

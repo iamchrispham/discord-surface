@@ -395,6 +395,33 @@ function sqlMeter(t, state) {
   return { reset, take: () => ({ ...metric }) };
 }
 
+test('one retired click reads the same number of rows with one or 500 settled endings', async t => {
+  const rows = [];
+  for (const size of [1, 500]) {
+    await t.test(`${size} settled endings`, async t => {
+      const { state, createGateway } = setup(t);
+      const owed = failedClick(state);
+      state.setBindingReadiness(TARGET.parentChannelId, 'recovering');
+      const gateway = createGateway();
+      const insert = state.db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)');
+      state.transaction(() => {
+        for (let count = 0; count < size; count++) {
+          const interactionId = `779-settled-${count}`;
+          insert.run(ENDING + interactionId, JSON.stringify({ ...TARGET, interactionId, notice: 'posted', tries: 1, endedAt: START }));
+        }
+      });
+      assert.deepEqual(state.listDecisionRecoveryClicks().retired.map(item => item.click.interactionId), [owed.interactionId]);
+      const meter = sqlMeter(t, state);
+      await gateway.startDecisionRecovery(undefined, null, true);
+      await idle(gateway);
+      rows.push(meter.take().rows);
+    });
+  }
+  t.diagnostic(JSON.stringify({ endings: [1, 500], rows }));
+  assert.ok(rows[0] > 0);
+  assert.equal(rows[1], rows[0]);
+});
+
 for (const count of [1, 50, 500]) {
   test(`start, recovery pass and a single due wake with ${count} settled endings`, async t => {
     const { state, events, createGateway } = setup(t);

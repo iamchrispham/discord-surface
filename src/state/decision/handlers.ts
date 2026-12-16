@@ -54,7 +54,7 @@ import {
 } from './reducer';
 import { clearRecordedDecisionFailure, decisionAnswerFailureWasSuperseded, markDecisionFailureThreadDeleted,
   ongoingDecisionAnswerIds } from './deleted-answer-failures';
-import { endedAnswerIds } from './ended-answer-notice';
+import { endedAnswerIds, hasEndedAnswer } from './ended-answer-notice';
 
 const DELETED_THREAD_PROJECTION_REASON = 'Discord thread was deleted before the button edit could be confirmed';
 
@@ -124,7 +124,8 @@ function admitClickInTransaction(
       accepted: false,
       duplicate: true,
       continuing: PENDING_STATES.has(existing.state) &&
-        (!owesDeletedAnswer(existing) || !decisionAnswerFailureWasSuperseded(state, existing.interactionId)),
+        (!owesDeletedAnswer(existing) || (!hasEndedAnswer(state, existing.interactionId) &&
+          !decisionAnswerFailureWasSuperseded(state, existing.interactionId))),
       click: mutableClickOutput(existing)
     };
   }

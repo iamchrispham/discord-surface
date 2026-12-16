@@ -113,10 +113,11 @@ function recoveryError(kind, detail) {
   return error;
 }
 
-function waitForRecoveryOperation(operation, signal, deadline, onDeadline = null) {
+function waitForRecoveryOperation(operation, signal, deadline, onDeadline = null, timeoutError = null) {
   if (signal?.aborted) return Promise.reject(recoveryError(CODEX_VALIDATION_KINDS.STOPPED, 'Discord recovery was stopped'));
+  const expired = () => timeoutError ?? recoveryError(CODEX_VALIDATION_KINDS.DEADLINE, 'Discord recovery deadline exceeded');
   const remaining = deadline - Date.now();
-  if (remaining <= 0) return Promise.reject(recoveryError(CODEX_VALIDATION_KINDS.DEADLINE, 'Discord recovery deadline exceeded'));
+  if (remaining <= 0) return Promise.reject(expired());
   return new Promise((resolve, reject) => {
     let settled = false;
     let timer;
@@ -133,7 +134,7 @@ function waitForRecoveryOperation(operation, signal, deadline, onDeadline = null
     const onAbort = () => finish(reject, recoveryError(CODEX_VALIDATION_KINDS.STOPPED, 'Discord recovery was stopped'));
     timer = scheduleTimeout('Discord recovery deadline', () => {
       // Settled first, so an onDeadline that aborts this wait's own signal cannot report a stop.
-      finish(reject, recoveryError(CODEX_VALIDATION_KINDS.DEADLINE, 'Discord recovery deadline exceeded'));
+      finish(reject, expired());
       onDeadline?.();
     }, remaining);
     signal?.addEventListener('abort', onAbort, { once: true });
@@ -500,6 +501,9 @@ class DiscordGateway {
       deletedAnswerRetry: this.deletedAnswerRetry,
       interactionFetch: this.interactionFetch,
       callbackTimeoutMs: this.interactionCallbackTimeoutMs,
+      decisionAttemptTimeoutMs: recoveryOptions.decisionAttemptTimeoutMs,
+      waitForDecisionOperation: (work, timeoutMs, abort, timeoutError) =>
+        waitForRecoveryOperation(work, undefined, Date.now() + timeoutMs, abort, timeoutError),
       logger: line => this.logger(line),
       waitForDispatch: (channelId, signal) => this.waitForInteractionDispatch({ channelId }, signal),
       processAccepted: (message, signal, options) => this.consumer.processAccepted(message, signal, options),
@@ -701,13 +705,17 @@ class DiscordGateway {
   }
 
   async projectDecisionMessage({ click, answer }, signal) {
-    if (signal?.aborted || this.stopping) throw Object.assign(new Error('decision projection stopped'), { outcome: 'not_sent' });
+    const assertActive = () => {
+      if (signal?.aborted || this.stopping) throw Object.assign(new Error('decision projection stopped'), { outcome: 'not_sent' });
+    };
+    assertActive();
     const channel = await this.client.channels?.fetch?.(click.channelId);
+    assertActive();
     const message = await channel?.messages?.fetch?.(click.messageId);
     if (!message || typeof message.edit !== 'function') {
       throw Object.assign(new Error('decision question message cannot be edited'), { outcome: 'not_sent' });
     }
-    if (signal?.aborted || this.stopping) throw Object.assign(new Error('decision projection stopped'), { outcome: 'not_sent' });
+    assertActive();
     const stored = this.state.getMessage(click.interactionId);
     if (stored) {
       this.state.assertMessageCurrent(click.interactionId, 'decision-projection');
