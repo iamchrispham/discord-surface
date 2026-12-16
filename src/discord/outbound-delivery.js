@@ -25,7 +25,7 @@ async function fetchReplyChannel(client, channelId) {
 
 function createOutboundDeliveryHandlers({ bindingIdentityMatches, classifyRecoveryFailure, isRetryableFetchBoundary, recoveryFetch, assertPublicThread, storedChannelMatches, readDirectPostFileSnapshot, classifyReplyError, waitForAcknowledgment }) {
   return {
-    markThreadDeliveryUnavailable(message, error) {
+    markThreadDeliveryUnavailable(message, error, deliveryLookup = false) {
     if (discordRateLimit(error)) return;
     const stored = this.state.getMessage(message.id);
     if (!stored?.deliveryChannelId || stored.deliveryChannelId === stored.channelId) return;
@@ -42,8 +42,9 @@ function createOutboundDeliveryHandlers({ bindingIdentityMatches, classifyRecove
     const refusal = threadRefusalReason(error);
     const retryableBoundary = isRetryableFetchBoundary(enrollment.state, enrollment.detail);
     if (['gap', 'unavailable'].includes(enrollment.state) && !retryableBoundary) return;
-    this.markThreadBoundary(stored.deliveryChannelId, refusal ? 'unavailable' : failedDeliveryLookupState(enrollment, detail),
+    const updated = this.markThreadBoundary(stored.deliveryChannelId, refusal ? 'unavailable' : failedDeliveryLookupState(enrollment, detail),
       detail, null, null, binding, undefined, undefined, enrollment, refusal, undefined, false, isConfirmedThreadMismatch(error));
+    if (deliveryLookup && !refusal) this.threadDeadlineRetry?.observeDeliveryFailure(updated);
   },
     async threadDeliveryMessage(message, { receiptRetry = false, verifyThread = false, beforeLookup, receiptEpoch } = {}) {
     const stored = this.state.getMessage(message.id);
@@ -72,7 +73,7 @@ function createOutboundDeliveryHandlers({ bindingIdentityMatches, classifyRecove
     catch (error) {
       const deliveryError = caughtError(error);
       if (!receiptRetry && (receiptEpoch === undefined || this.isCurrentLifecycle(receiptEpoch))) {
-        this.markThreadDeliveryUnavailable(stored, error);
+        this.markThreadDeliveryUnavailable(stored, error, true);
       }
       deliveryError.outcome = 'not_sent';
       throw deliveryError;

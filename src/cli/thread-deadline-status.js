@@ -3,7 +3,7 @@
 const fs = require('node:fs');
 const { randomUUID } = require('node:crypto');
 const { isInterruptedRetryBoundary } = require('../discord/recovery-fetch');
-const { isThreadDeadline, threadRecoveryCommand } = require('../discord/thread-deadline-retry');
+const { isRetryableThreadDelivery, threadRecoveryCommand } = require('../discord/thread-deadline-retry');
 
 function publishThreadDeadlineRetries(pidFile, identity, retries) {
   const runtime = JSON.parse(fs.readFileSync(pidFile, 'utf8'));
@@ -29,7 +29,7 @@ function threadDeadlineStatus(runtime, readiness, bindings, storeFlags = '') {
     const enrollment = enrollments.get(row?.threadId);
     if (!enrollment?.active || enrollment.parentChannelId !== row.parentChannelId || !generations.has(row.parentChannelId) ||
         generations.get(row.parentChannelId) !== row.generation || refused.has(row.threadId) ||
-        !(isThreadDeadline(enrollment) || isInterruptedRetryBoundary(enrollment))) return [];
+        !(isRetryableThreadDelivery(enrollment) || isInterruptedRetryBoundary(enrollment))) return [];
     const { threadId, attempts, nextTryAt, retriesExhausted } = row;
     return [{
       threadId, attempts, nextTryAt,

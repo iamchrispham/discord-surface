@@ -6,6 +6,7 @@ import {
   caughtField,
   failedThreadLookupState,
   isDeletedChannelError,
+  isRetryableFetchBoundary,
   isRetryableThreadBoundary,
   recoveryFetch,
   recoveryKind,
@@ -141,7 +142,10 @@ export function isAutoEnrollableThread(state: Pick<ThreadStateOwner, 'getBinding
 interface HistoryMessage { id: string; [key: string]: unknown }
 interface ThreadGateway {
   state: ThreadStateOwner;
-  threadDeadlineRetry?: { foreground(enrollment: ThreadEnrollment, signal: AbortSignal): void };
+  threadDeadlineRetry?: {
+    foreground(enrollment: ThreadEnrollment, signal: AbortSignal): void;
+    ownsDelivery(id: string, enrollment: ThreadEnrollment): boolean;
+  };
   logger?: (line: string) => void;
   retireDeletedThread?: (id: string) => ThreadEnrollment | null;
   client: { user: unknown; channels: { fetch(id: string): Promise<ThreadChannel | null> } };
@@ -168,6 +172,8 @@ type WaitOperation = <T>(operation: () => Promise<T>, signal: AbortSignal, deadl
 interface ThreadDeadlineAttempt {
   channel: ThreadChannel | null;
   deadlineReached: boolean;
+  delivery: boolean;
+  deliveryFailed: boolean;
 }
 const compareIds = (a: string, b: string) => BigInt(a) < BigInt(b) ? -1 : BigInt(a) > BigInt(b) ? 1 : 0;
 
@@ -239,6 +245,7 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
   if (!currentEnrollment?.active) return false;
   enrollment = currentEnrollment;
   if (!deadlineAttempt && !refusalAttempt && !signal.aborted && gateway.isCurrentLifecycle(epoch)) {
+    if (gateway.threadDeadlineRetry?.ownsDelivery(enrollment.threadId, enrollment)) return false;
     gateway.threadDeadlineRetry?.foreground(enrollment, signal);
   }
   const parent = gateway.state.getMessageRoute(enrollment.parentChannelId);
@@ -551,8 +558,13 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
       } else if (discoveryHistory && (!channelResolved || fetchingHistory || deadlineReached)) {
         boundary(THREAD_STATES.PENDING, `${DISCOVERED_THREAD_HISTORY_PENDING}: ${detail}`, after);
       } else {
-        const updated = boundary(failedThreadLookupState(currentEnrollment, detail), detail, after);
-        if (deadlineAttempt && deadlineReached) deadlineAttempt.deadlineReached = updated?.state === THREAD_STATES.UNAVAILABLE;
+        const deliveryFailed = deadlineAttempt?.delivery && isRetryableFetchBoundary(THREAD_STATES.UNAVAILABLE, detail);
+        const updated = boundary(deliveryFailed ? THREAD_STATES.UNAVAILABLE : failedThreadLookupState(currentEnrollment, detail),
+          detail, after);
+        if (deadlineAttempt && updated?.state === THREAD_STATES.UNAVAILABLE) {
+          deadlineAttempt.deadlineReached = deadlineReached;
+          deadlineAttempt.deliveryFailed = Boolean(deliveryFailed);
+        }
       }
     }
     return false;

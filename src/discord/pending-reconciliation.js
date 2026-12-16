@@ -34,6 +34,9 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
       const isHeldDurable = message => message.state === 'submitted' || message.state === 'reply_ready';
       const inScope = message => (!selectedMessages || selectedMessages.has(message.id)) &&
         (!selectedChannels || selectedChannels.has(message.channelId) || selectedChannels.has(message.deliveryChannelId));
+      const ownedDelivery = message => message.deliveryChannelId && message.deliveryChannelId !== message.channelId &&
+        message.deliveryChannelId !== qualifiedThread?.channel?.id &&
+        this.threadDeadlineRetry?.ownsDelivery(message.deliveryChannelId);
       const allowed = message => inScope(message) &&
         (!readyOnly || this.state.getMessageRoute(message.deliveryChannelId || message.channelId)?.ready ||
           isHeldDurable(message));
@@ -76,7 +79,7 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
           const immediateIds = [];
           for (const messageId of retryMessageIds) {
             const { message, setAside } = readWorkMessage(messageId);
-            if (setAside) continue;
+            if (setAside || (message && ownedDelivery(message))) continue;
             const thread = message && unreadyThreadHold(this.state, message);
             if (!thread) { immediateIds.push(messageId); continue; }
             const ids = threadRetries.get(thread.threadId) || [];
@@ -177,6 +180,7 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
       for (let candidateIndex = 0; candidateIndex < ordered.length; candidateIndex += 1) {
         const message = ordered[candidateIndex];
         if (signal?.aborted) return this.state.recoveryCandidates(before).filter(allowed);
+        if (ownedDelivery(message)) continue;
         if (blockedOwners.has(nativeOwnerKey(message)) || blockedOwners.has(ownerRouteKey(message))) continue;
         const threadHold = unreadyThreadHold(this.state, message);
         if (threadHold?.adopted) {
@@ -248,7 +252,7 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
             releaseLookupWaiter?.();
             return this.state.recoveryCandidates(before).filter(allowed);
           }
-          if (channelFetchStarted || waiterAttached) this.markThreadDeliveryUnavailable(message, error);
+          if (channelFetchStarted || waiterAttached) this.markThreadDeliveryUnavailable(message, error, true);
           const scope = block(message);
           if (recoveryKind(error) === CODEX_VALIDATION_KINDS.DEADLINE && waiterAttached) {
             lookupAbandoned = true;
@@ -273,7 +277,7 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
           }
           if (!channelFetchStarted) {
             if (!waiterAttached) continue;
-            queueReconciliationRetry([message.id, ...deferredRetryMessageIds]);
+            if (!ownedDelivery(message)) queueReconciliationRetry([message.id, ...deferredRetryMessageIds]);
           }
           this.state.markObservationUnavailable(message.id, caughtError(error));
           continue;
