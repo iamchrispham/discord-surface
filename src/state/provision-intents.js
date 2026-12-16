@@ -43,6 +43,13 @@ function createProvisionIntentHandlers({ assertProvider, assertUuid, assertCondu
       });
     },
 
+    clearRefusedProvisionIntent(surface, intent) {
+      surface.db.prepare(`DELETE FROM provision_intents
+        WHERE provider=? AND native_id=? AND conductor_id IS ?
+          AND state='pending' AND channel_id IS NULL AND created_at=? AND updated_at=?`)
+        .run(intent.provider, intent.native_id, intent.conductor_id, intent.created_at, intent.updated_at);
+    },
+
     completeProvisionIntent(surface, provider, nativeId, channelId, conductorId = null) {
       assertProvider(provider);
       assertUuid(nativeId);

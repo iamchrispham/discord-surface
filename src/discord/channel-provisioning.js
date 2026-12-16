@@ -227,15 +227,24 @@ async function planProvisionedChannel({ guild, provider, nativeId, categoryId, t
   const sameName = [...(fetchedChannels?.values?.() ?? channels)].filter(channel =>
     channel.type === type && channel.parentId === categoryId && channel.name === storedName);
   if (sameName.length) {
-    const choices = sameName.map(channel => ({ channel, refusal: channelRefusal?.(channel.id) }));
-    const existingChannels = choices.map(({ channel, refusal }) => refusal
-      ? `#${channel.name} (${channel.id}) cannot be bound by this request`
-      : `#${channel.name} (--channel-id ${channel.id})`).join(', ');
-    const action = choices.some(({ refusal }) => !refusal)
+    const choices = sameName.map(channel => ({
+      channel,
+      refusal: channelRefusal?.(channel.id),
+      occupiedTopic: !isEmptyTopic(channel) && channel.topic !== marker
+    }));
+    const existingChannels = choices.map(({ channel, refusal, occupiedTopic }) => {
+      if (refusal) return `#${channel.name} (${channel.id}) cannot be bound by this request`;
+      if (occupiedTopic) return `#${channel.name} (${channel.id}) has a nonempty topic`;
+      return `#${channel.name} (--channel-id ${channel.id})`;
+    }).join(', ');
+    const action = choices.some(({ refusal, occupiedTopic }) => !refusal && !occupiedTopic)
       ? 'Rerun with a listed --channel-id or pick another channel.'
       : 'Pick another channel.';
+    const topicAdvice = choices.some(({ refusal, occupiedTopic }) => !refusal && occupiedTopic)
+      ? ' For a channel listed with a nonempty topic, clear its topic or choose another name.'
+      : '';
     const rename = allowCreate ? ' To create a channel, rerun with a different --task-name.' : '';
-    throw new Error(`A text channel with that name already exists: ${existingChannels}. ${action}${rename}`);
+    throw new Error(`A text channel with that name already exists: ${existingChannels}. ${action}${topicAdvice}${rename}`);
   }
   if (!allowCreate) throw unresolvedProvisionIntent();
   const createOptions = {
@@ -270,4 +279,4 @@ async function ensureProvisionedChannel(options) {
   return applyProvisionedChannel(options.guild, await planProvisionedChannel(options), options.assertAdoptionOwner);
 }
 
-module.exports = { provisionMarker, conductorMarker, legacyAdoptionTopic, validateLegacyMetadata, migrateLegacyTopic, adoptEmptyTopicChannel, ensureProvisionedChannel, planProvisionedChannel, applyProvisionedChannel, unresolvedProvisionIntent };
+module.exports = { provisionMarker, conductorMarker, legacyAdoptionTopic, validateLegacyMetadata, migrateLegacyTopic, adoptEmptyTopicChannel, ensureProvisionedChannel, planProvisionedChannel, applyProvisionedChannel, unresolvedProvisionIntent, topicPatchOutcome };

@@ -213,10 +213,12 @@ test('explicit selection reuses a matching marker without rewriting it', async t
 });
 
 test('provision keeps the binding inactive if the topic response does not confirm the marker', async t => {
-  const { printed, channels, provision } = fixture(t, [{}], { confirmTopic: false });
+  const { printed, channels, provision, provisionRecords, readBinding } = fixture(t, [{}], { confirmTopic: false });
   await assert.rejects(provision({ 'channel-id': CHANNEL }), /did not confirm the requested channel topic/);
   assert.equal(channels.get(CHANNEL).topic, null);
   assert.deepEqual(printed, []);
+  assert.equal(readBinding(), null);
+  assert.equal(provisionRecords().intents[0].state, 'pending');
 });
 
 test('explicit empty-topic adoption refuses another active owner before writing', async t => {
@@ -341,6 +343,52 @@ test('a history refusal leaves an empty-topic channel eligible for retry after a
   assert.equal(f.readBinding().nativeId, NATIVE);
 });
 
+test('a refused topic write leaves the same adoption retryable after permission is restored', async t => {
+  const f = fixture(t, [{}]);
+  const channel = f.channels.get(CHANNEL);
+  const setTopic = channel.setTopic;
+  const denied = Object.assign(new Error('Missing Permissions'), { status: 403, code: 50013 });
+  channel.setTopic = async () => { throw denied; };
+  const flags = { 'channel-id': CHANNEL };
+  await assert.rejects(f.provision(flags), error => error === denied);
+  assert.equal(channel.topic, null);
+  assert.equal(f.readBinding(), null);
+  assert.deepEqual(f.printed, []);
+  const afterRefusal = f.provisionRecords().intents;
+
+  channel.setTopic = setTopic;
+  await f.provision(flags);
+  assert.deepEqual(afterRefusal, []);
+  assert.deepEqual(f.creates, []);
+  assert.deepEqual(f.topicWrites, [{ id: CHANNEL, topic: MARKER }]);
+  assert.deepEqual(f.posts, []);
+  assert.equal(f.provisionRecords().intents[0].state, 'resolved');
+  assert.equal(f.acceptMessage(CHANNEL).accepted, true);
+});
+
+test('a same-name channel with an occupied topic gives an adoption prerequisite', async t => {
+  const topic = 'Existing release instructions';
+  const f = fixture(t, [{ topic }, { id: OTHER_CHANNEL }]);
+  await assert.rejects(f.provision(), error => {
+    assert.match(error.message, new RegExp(`#release-notes \\(${CHANNEL}\\)`));
+    assert.doesNotMatch(error.message, new RegExp(`--channel-id ${CHANNEL}`));
+    assert.match(error.message, /clear its topic or choose another name/i);
+    assert.match(error.message, new RegExp(`--channel-id ${OTHER_CHANNEL}`));
+    return true;
+  });
+  assert.deepEqual(f.creates, []);
+  assert.deepEqual(f.topicWrites, []);
+  assert.deepEqual(f.printed, []);
+  assert.deepEqual(f.provisionRecords(), { intents: [], receipts: [] });
+  assert.equal(f.channels.get(CHANNEL).topic, topic);
+
+  f.channels.get(CHANNEL).topic = '';
+  await f.provision({ 'channel-id': CHANNEL });
+  assert.deepEqual(f.topicWrites, [{ id: CHANNEL, topic: MARKER }]);
+  assert.deepEqual(f.posts, []);
+  assert.equal(f.acceptMessage(CHANNEL).accepted, true);
+});
+
 test('a channel with an intake record from another guild refuses adoption before writing', async t => {
   const f = fixture(t, [{}], { priorGuild: 'prior-guild' });
   await assert.rejects(f.provision({ 'channel-id': CHANNEL }), error => {
@@ -425,5 +473,27 @@ for (const unbind of [false, true]) {
     assert.equal(f.acceptMessage(recoveryId).accepted, true);
     assert.equal(f.readBinding(OTHER_CHANNEL), null);
     assert.deepEqual(f.topicWrites, []);
+  });
+}
+
+for (const explicit of [false, true]) {
+  test(`an inactive binding refuses ${explicit ? 'its own explicit ID' : 'bare provision'} with a working rebind step`, async t => {
+    const f = fixture(t, [{ topic: MARKER }], { initialBinding: {}, unbind: true });
+    const flags = explicit ? { 'channel-id': CHANNEL } : {};
+    const refusal = await f.provision(flags).then(() => null, error => error);
+    assert.deepEqual(f.printed, []);
+    assert.deepEqual(f.creates, []);
+    assert.deepEqual(f.topicWrites, []);
+    assert.deepEqual(f.posts, []);
+    assert.deepEqual(f.provisionRecords(), { intents: [], receipts: [] });
+    assert.deepEqual(f.readBinding(), f.seededBinding);
+    const recoveryId = /Run rebind with --channel-id (\d+)/i.exec(refusal?.message)?.[1];
+    assert.equal(recoveryId, CHANNEL);
+
+    f.channels.get(recoveryId).send = async () => ({ id: '123456789012345699', async delete() {} });
+    await f.rebind(recoveryId);
+    await f.provision({ 'channel-id': recoveryId });
+    assert.equal(f.printed.at(-1).binding.active, true);
+    assert.equal(f.acceptMessage(recoveryId).accepted, true);
   });
 }

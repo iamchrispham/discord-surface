@@ -1632,6 +1632,10 @@ class SurfaceState {
     return provisionIntentHandlers.beginProvisionIntent(this, ...arguments);
   }
 
+  clearRefusedProvisionIntent(intent) {
+    return provisionIntentHandlers.clearRefusedProvisionIntent(this, intent);
+  }
+
   completeProvisionIntent(provider, nativeId, channelId, conductorId = null) {
     return provisionIntentHandlers.completeProvisionIntent(this, ...arguments);
   }

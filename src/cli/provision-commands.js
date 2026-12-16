@@ -4,7 +4,7 @@ const { spawnSync } = require('node:child_process');
 const { BindingError, PROVIDERS, validateNativeId } = require('../state');
 const { requireInstalled, readSecret } = require('../discord');
 const { staticConductorMarker } = require('../topic');
-const { validateLegacyMetadata, migrateLegacyTopic, adoptEmptyTopicChannel, planProvisionedChannel, applyProvisionedChannel, unresolvedProvisionIntent } = require('../discord/channel-provisioning');
+const { validateLegacyMetadata, migrateLegacyTopic, adoptEmptyTopicChannel, planProvisionedChannel, applyProvisionedChannel, unresolvedProvisionIntent, topicPatchOutcome } = require('../discord/channel-provisioning');
 const { ADOPTION_REFUSAL_DETAILS, readAdoptionCutoff } = require('../discord/history-access');
 const { caughtError } = require('../discord/recovery-fetch');
 const { completeCommandCleanup } = require('./command-cleanup');
@@ -60,12 +60,12 @@ async function provisionInternal(args) {
       if (!matchesProvisionIdentity(existingBinding, identity)) {
         throw new Error('existing conductor binding does not match requested identity; use explicit handoff for a successor');
       }
+      const channelFlag = `--channel-id ${existingBinding.channelId}`;
+      if (!existingBinding.active) {
+        throw new BindingError(`native session has an earlier binding that is inactive. Run rebind with ${channelFlag} and the existing binding identity, then retry provision with that ID.`);
+      }
       if (args['channel-id'] && args['channel-id'] !== existingBinding.channelId) {
-        const channelFlag = `--channel-id ${existingBinding.channelId}`;
-        const remedy = existingBinding.active
-          ? `Rerun with ${channelFlag}.`
-          : `Run rebind with ${channelFlag} and the existing binding identity, then retry provision with that ID.`;
-        throw new BindingError(`native session has an earlier binding on another channel. ${remedy}`);
+        throw new BindingError(`native session has an earlier binding on another channel. Rerun with ${channelFlag}.`);
       }
       const marker = staticConductorMarker({ provider, conductorId, repoKey });
       const { Client, GatewayIntentBits } = requireInstalled('discord.js');
@@ -75,7 +75,7 @@ async function provisionInternal(args) {
       const guild = await client.guilds.fetch(config.guildId);
       let boundChannel = await guild.channels.fetch(existingBinding.channelId);
       let adopted = false;
-      if (existingBinding.active && !migrate && args['channel-id'] === existingBinding.channelId && boundChannel?.parentId === categoryId) {
+      if (!migrate && args['channel-id'] === existingBinding.channelId && boundChannel?.parentId === categoryId) {
         const updatedChannel = await adoptEmptyTopicChannel(boundChannel, marker, channelId => {
           const owner = state.getBinding(channelId);
           if (!owner?.active || !matchesProvisionIdentity(owner, identity)) {
@@ -154,7 +154,15 @@ async function provisionInternal(args) {
     }
     const intent = state.beginProvisionIntent({ ...bindingBase, marker, taskName });
     if (plan.created && !intent.fresh) throw unresolvedProvisionIntent();
-    const result = await applyProvisionedChannel(guild, plan);
+    let result;
+    try {
+      result = await applyProvisionedChannel(guild, plan);
+    } catch (error) {
+      if (plan.needsTopic && intent.fresh && topicPatchOutcome(error) === 'rejected') {
+        state.clearRefusedProvisionIntent(intent);
+      }
+      throw error;
+    }
     // A newly created channel can only supply a qualified cutoff after Discord returns its ID.
     if (result.created) intakeCutoff = await readAdoptionCutoff(result.channel, result.channel.id, client.user);
     const binding = state.bind({ ...bindingBase, channelId: result.channel.id, generation }, { intakeCutoff, intakeCutoffDetail: 'provisioned binding adoption cutoff' });
