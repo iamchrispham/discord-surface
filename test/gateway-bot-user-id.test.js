@@ -5,7 +5,9 @@ const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { DatabaseSync } = require('node:sqlite');
 const test = require('node:test');
+const { setImmediate: nextTurn } = require('node:timers/promises');
 const { DiscordGateway } = require('../src/discord');
 const { SurfaceState } = require('../src/state');
 
@@ -51,19 +53,21 @@ test('a connected Gateway saves its bot ID once and preserves it for offline rec
   client.user = { id: FIRST_BOT };
   login.resolve();
   await started;
+  await nextTurn();
   assert.equal(read(KEY), FIRST_BOT);
   assert.deepEqual(savedIds(), [FIRST_BOT]);
 
   client.emit('shardReconnecting');
   client.emit('shardResume');
   await gateway.reconnectPromise;
+  await nextTurn();
   assert.deepEqual(savedIds(), [FIRST_BOT]);
 
   await gateway.stop();
   const restartedClient = new EventEmitter();
   restartedClient.login = async () => { restartedClient.user = { id: NEXT_BOT }; };
   const restarted = new DiscordGateway({ state, client: restartedClient });
-  try { await restarted.start(secretFile); }
+  try { await restarted.start(secretFile); await nextTurn(); }
   finally { await restarted.stop(); }
   assert.deepEqual(savedIds(), [FIRST_BOT, NEXT_BOT]);
   assert.equal(read('schema'), schema);
@@ -91,6 +95,7 @@ test('a ready event saves the bot ID when login did not expose it yet', async t 
   client.user = { id: FIRST_BOT };
   client.emit('shardReady');
   await gateway.reconnectPromise;
+  await nextTurn();
   assert.equal(read(KEY), FIRST_BOT);
 });
 
@@ -102,6 +107,91 @@ test('a refused bot ID write leaves the Gateway available and logs the failed wr
 
   await gateway.start(secretFile);
   assert.equal(gateway.transportReady, true);
+  await nextTurn();
   assert.equal(read(KEY), undefined);
   assert.ok(logs.some(line => line.includes('fixture write refused')));
+});
+
+test('shard readiness can save an ID even if login later rejects', async t => {
+  const { client, gateway, secretFile, read } = fixture(t);
+  client.user = { id: FIRST_BOT };
+  client.login = async () => {
+    client.emit('shardReady');
+    throw new Error('fixture login failed after readiness');
+  };
+  await assert.rejects(gateway.start(secretFile), /fixture login failed after readiness/);
+  assert.equal(read(KEY), FIRST_BOT);
+});
+
+function traceBotIdUpserts(t, state, gateway) {
+  const prepare = state.db.prepare.bind(state.db);
+  const attempts = [];
+  t.mock.method(state.db, 'prepare', sql => {
+    const statement = prepare(sql);
+    if (/^INSERT INTO meta\(key, value\)/.test(sql)) {
+      const run = statement.run.bind(statement);
+      statement.run = (key, ...args) => {
+        if (key === KEY) attempts.push({
+          ready: gateway.transportReady,
+          timeout: prepare('PRAGMA busy_timeout').get().timeout
+        });
+        return run(key, ...args);
+      };
+    }
+    return statement;
+  });
+  return attempts;
+}
+
+function startWithWriter(t, botId) {
+  const f = fixture(t);
+  f.state.db.prepare('INSERT INTO meta(key,value) VALUES (?, ?)').run(KEY, FIRST_BOT);
+  f.state.db.exec('PRAGMA busy_timeout = 20');
+  const attempts = traceBotIdUpserts(t, f.state, f.gateway);
+  const login = Promise.withResolvers();
+  f.client.user = { id: botId };
+  f.client.login = () => login.promise;
+  const writer = new DatabaseSync(f.dbPath);
+  const started = f.gateway.start(f.secretFile);
+  writer.exec('BEGIN IMMEDIATE');
+  f.client.emit('shardReady', 0);
+  login.resolve();
+  return { ...f, attempts, writer, started };
+}
+
+test('the saved bot ID takes no write lock at shard readiness', async t => {
+  const { attempts, gateway, writer, started, read, logs } = startWithWriter(t, FIRST_BOT);
+  try {
+    await started;
+    assert.equal(gateway.transportReady, true);
+    await nextTurn();
+    assert.deepEqual(attempts, []);
+    assert.equal(read(KEY), FIRST_BOT);
+    assert.equal(logs.filter(line => line.includes('bot user ID write failed')).length, 0);
+  } finally {
+    writer.close();
+  }
+});
+
+test('a changed ID tries after transport readiness and retries on the next connection', async t => {
+  const { attempts, client, gateway, writer, started, state, read, logs } = startWithWriter(t, NEXT_BOT);
+  try {
+    await started;
+    assert.equal(gateway.transportReady, true);
+    assert.deepEqual(attempts, []);
+    await nextTurn();
+    assert.deepEqual(attempts, [{ ready: true, timeout: 0 }]);
+    assert.equal(state.db.prepare('PRAGMA busy_timeout').get().timeout, 20);
+    assert.equal(read(KEY), FIRST_BOT);
+    assert.equal(logs.filter(line => line.includes('bot user ID write failed')).length, 1);
+  } finally {
+    writer.close();
+  }
+
+  client.emit('shardReconnecting', 0);
+  client.emit('shardReady', 0);
+  await gateway.reconnectPromise;
+  await nextTurn();
+  assert.deepEqual(attempts, [{ ready: true, timeout: 0 }, { ready: true, timeout: 0 }]);
+  assert.equal(read(KEY), NEXT_BOT);
 });

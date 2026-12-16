@@ -13,8 +13,15 @@ export function readGatewayBotUserId(db: DirectPostDatabase): string | undefined
   return isBotUserId(value) ? value : undefined;
 }
 
-export function saveGatewayBotUserId(db: Pick<DatabaseSync, 'prepare'>, userId: unknown): void {
+export function saveGatewayBotUserId(db: DatabaseSync, userId: unknown): void {
   if (!isBotUserId(userId)) return;
-  db.prepare(`INSERT INTO meta(key, value) VALUES (?, ?)
-    ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE meta.value IS NOT excluded.value`).run(KEY, userId);
+  const timeout = Number(db.prepare('PRAGMA busy_timeout').get()?.timeout);
+  db.exec('PRAGMA busy_timeout = 0');
+  try {
+    if (readGatewayBotUserId(db) === userId) return;
+    db.prepare(`INSERT INTO meta(key, value) VALUES (?, ?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE meta.value IS NOT excluded.value`).run(KEY, userId);
+  } finally {
+    db.exec(`PRAGMA busy_timeout = ${timeout}`);
+  }
 }
