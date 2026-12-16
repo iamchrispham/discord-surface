@@ -149,13 +149,11 @@ test('bundled registration refuses a state path where it cannot create its folde
   assert.equal(fs.readFileSync(stateRoot, 'utf8'), 'existing data');
 });
 
-async function observedSettlement(stateRoot, question, fault = '', selected = 'keep') {
-  const trace = path.join(stateRoot, 'flush-trace-779');
+async function observedPublication(stateRoot, args, fault = '', traceRoot = stateRoot) {
+  const trace = path.join(traceRoot, 'flush-trace-779');
   const result = await executeFile(process.execPath, [
     '--require', path.join(__dirname, 'helpers', 'packaged-question-flush.cjs'),
-    bundled, 'settle', '--state-root', stateRoot, '--qid', question.qid,
-    '--generation', question.question_generation, '--target', question.target,
-    '--selected', selected, '--provenance', 'discord:click'
+    bundled, ...args, '--state-root', stateRoot
   ], { ...process.env, HOME: stateRoot, QUESTION_FLUSH_TRACE: trace, QUESTION_FLUSH_FAULT: fault },
   AbortSignal.timeout(5000), 4096);
   const calls = fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').trim().split('\n') : [];
@@ -163,11 +161,18 @@ async function observedSettlement(stateRoot, question, fault = '', selected = 'k
   return { ...result, payload: JSON.parse(result.stdout), calls: [...calls, 'return'] };
 }
 
+function observedSettlement(stateRoot, question, fault = '', selected = 'keep') {
+  return observedPublication(stateRoot, ['settle', '--qid', question.qid,
+    '--generation', question.question_generation, '--target', question.target,
+    '--selected', selected, '--provenance', 'discord:click'], fault);
+}
+
 const publication = ['write', 'flush:file', 'flush:stage', 'rename', 'flush:parent', 'return'];
 
 test('bundled settlement flushes the record and both directories before reporting a winner', async t => {
   const { route, stateRoot } = await setup(t);
   const question = await register(route);
+  fs.mkdirSync(route.paths.answerDir, { mode: 0o700 });
   const saved = await observedSettlement(stateRoot, question);
   assert.equal(saved.exitCode, 0, saved.stderr);
   assert.equal(saved.payload.outcome, 'won');
@@ -178,6 +183,7 @@ for (const fault of ['file', 'stage', 'parent']) {
   test(`bundled settlement can retry after a ${fault} flush error`, async t => {
     const { route, stateRoot } = await setup(t);
     const question = await register(route);
+    fs.mkdirSync(route.paths.answerDir, { mode: 0o700 });
     const failed = await observedSettlement(stateRoot, question, fault);
     assert.equal(failed.payload.error?.code, 'QUESTION_STORAGE_ERROR');
     assert.equal(failed.exitCode, 1);
@@ -192,3 +198,18 @@ for (const fault of ['file', 'stage', 'parent']) {
     assert.equal((await read(route, question)).answer.answer, 'keep');
   });
 }
+
+test('first registration and settlement flush the ancestors that name the new directories', async t => {
+  const { route, stateRoot } = await setup(t);
+  const home = path.dirname(stateRoot);
+  const question = await observedPublication(stateRoot, ['register', '--namespace', request.namespace,
+    '--request-id', request.requestId, '--target', request.target, '--head', request.head,
+    '--question', request.question, '--menu', '["keep","drop"]'], '', home);
+  assert.equal(question.exitCode, 0, question.stderr);
+  assert.deepEqual(question.calls, ['flush:decision-questions', 'flush:override', `flush:${path.basename(home)}`,
+    ...publication]);
+  const answer = await observedSettlement(stateRoot, question.payload);
+  assert.equal(answer.exitCode, 0, answer.stderr);
+  assert.deepEqual(answer.calls, ['flush:decision-questions', ...publication]);
+  assert.equal((await read(route, question.payload)).answer.answer, 'keep');
+});

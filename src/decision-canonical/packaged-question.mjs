@@ -105,11 +105,12 @@ function readRecord(directory) {
 }
 
 function privateDirectory(directory) {
-  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const firstCreated = fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   const entry = fs.lstatSync(directory);
   if (!entry.isDirectory() || (entry.mode & 0o077)) {
     throw new QuestionError('UNSAFE_DIRECTORY', 'question storage requires a private directory');
   }
+  return firstCreated;
 }
 
 function assertAnswerOpen(expiresAt) {
@@ -123,8 +124,17 @@ function syncDirectory(directory) {
 
 function publishRecord(stateDir, destination, record, expiresAt = Infinity) {
   const parent = path.dirname(destination);
-  privateDirectory(stateDir);
-  privateDirectory(parent);
+  const createdState = privateDirectory(stateDir);
+  const createdParent = privateDirectory(parent);
+  const firstCreated = createdState ?? createdParent;
+  if (firstCreated) {
+    // Flush the path to the parent before a later retry can find a published record.
+    const top = path.dirname(firstCreated);
+    for (let directory = path.dirname(parent); ; directory = path.dirname(directory)) {
+      syncDirectory(directory);
+      if (directory === top) break;
+    }
+  }
   const staged = fs.mkdtempSync(path.join(parent, '.pending-'));
   try {
     fs.writeFileSync(path.join(staged, 'record.json'), JSON.stringify(record), { mode: 0o600, flag: 'wx', flush: true });

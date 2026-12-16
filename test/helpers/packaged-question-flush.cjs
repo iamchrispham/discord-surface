@@ -30,7 +30,8 @@ fs.renameSync = (...args) => {
 };
 fs.fsyncSync = fd => {
   const file = path.basename(paths.get(fd));
-  const label = file === 'record.json' ? 'file' : file.startsWith('.pending-') ? 'stage' : 'parent';
+  const label = file === 'record.json' ? 'file' : file.startsWith('.pending-') ? 'stage' :
+    ['questions', 'answers'].includes(file) ? 'parent' : file;
   record(`flush:${label}`);
   if (label === process.env.QUESTION_FLUSH_FAULT) {
     throw Object.assign(new Error('fixture flush failed'), { code: 'EIO' });
