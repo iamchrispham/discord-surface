@@ -6,6 +6,7 @@ const { createTransportRecoveryHandlers } = require('./discord/transport-recover
 const { createRefusedThreadRecovery } = require('./discord/refused-thread-recovery');
 const { createThreadDeadlineRetry } = require('./discord/thread-deadline-retry');
 const { createTownHallHoldRecovery } = require('./discord/town-hall-hold-recovery');
+const { createOperatorTownHall } = require('./discord/operator-town-hall');
 const { discoverPendingThreads, needsThreadDiscovery, skipThreadDiscovery } = require('./discord/startup-thread-enrollment');
 const { createReconnectThreadDiscovery } = require('./discord/reconnect-thread-discovery');
 const path = require('node:path');
@@ -371,6 +372,7 @@ class DiscordGateway {
       if (this.isCurrentLifecycle(epoch)) await this.startDecisionRecovery(undefined, null, true);
     }, line => this.logger(line), this.deletedAnswerAttempts);
     this.townHallHoldRecovery = createTownHallHoldRecovery(this);
+    this.operatorTownHall = createOperatorTownHall(this, eventToInput);
     this.reconnectThreadDiscovery = createReconnectThreadDiscovery(this, waitForRecoveryOperation);
     this.transportReady = false;
     this.interactionRecoveryPromise = null;
@@ -504,6 +506,7 @@ class DiscordGateway {
     const log = line => this.logger(line);
     const intakeLiveMessage = (message, heldBinding) => {
       if (this.stopping) return;
+      if (!heldBinding && this.operatorTownHall.accept(message)) return;
       let handoffRecovery = null;
       let route = this.state.getMessageRoute(message?.channelId);
       if (!heldBinding) {
