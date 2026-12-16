@@ -4,8 +4,46 @@ const { caughtError } = require('./recovery-fetch');
 const { discordIdAt } = require('./thread-enrollment');
 const { scanStartupThreads } = require('./startup-thread-enrollment');
 const { COURIER_RECEIPT_KINDS } = require('../../dist/state/courier-route/constants');
+const { escapeHiddenCharacters } = require('../../dist/hidden-characters');
 
 const STARTUP_DISCONNECT = 'startup-disconnect';
+const startupFinalCloses = new WeakMap();
+
+class GatewayFinalCloseError extends Error {}
+
+function hasStartupFinalClose(gateway) {
+  return startupFinalCloses.has(gateway);
+}
+
+function displayCloseReason(reason) {
+  if (typeof reason !== 'string') return '';
+  let display = '';
+  for (const character of reason) {
+    const escaped = escapeHiddenCharacters(character);
+    if (display.length + escaped.length > 200) break;
+    display += escaped;
+  }
+  return display;
+}
+
+function handleShardDisconnect(closeEvent, shardId) {
+  if (this.stopping) return;
+  const starting = this.starting;
+  if (starting && hasStartupFinalClose(this)) return;
+  const notifyRunning = !starting && this.started && this.onFinalClose;
+  const code = closeEvent?.code ?? 'unknown';
+  const shard = shardId === undefined ? '' : `, shard ${shardId}`;
+  const reason = displayCloseReason(closeEvent?.reason);
+  const detail = `(close code ${code}${shard})${reason ? `: ${reason}` : ''}`;
+  const error = new GatewayFinalCloseError(`Discord Gateway cannot reconnect ${detail}`);
+  if (starting) startupFinalCloses.set(this, error);
+  try {
+    this.pauseConnection(`Discord shard disconnected ${detail}`);
+  } finally {
+    if (notifyRunning) this.onFinalClose(error);
+    if (starting || notifyRunning) this.logger(`Discord shard disconnected ${detail}`);
+  }
+}
 
 function createGatewayLifecycleHandlers({
   readSecret,
@@ -24,8 +62,8 @@ function createGatewayLifecycleHandlers({
   LIVE_CHECKPOINT_RETRY_INITIAL_DELAY_MS
 }) {
   const stoppedGateways = new WeakSet();
-  return {
-    async start(secretFile) {
+
+  function startGateway(secretFile) {
     if (this.stopping) throw new Error('Discord gateway is stopping');
     if (stoppedGateways.has(this)) {
       throw new Error('A stopped Discord Gateway cannot be started again. Create a new Gateway.');
@@ -40,7 +78,12 @@ function createGatewayLifecycleHandlers({
     this.notSubmittedFollowUp.resetUnreadableNoticeLog();
     const loginConnection = this.connectionEpoch;
     this.createInteractionRecoveryBarrier();
-    const startPromise = (async () => {
+    let loggedIn = false;
+    const checkFinalClose = () => {
+      const error = startupFinalCloses.get(this);
+      if (error) throw error;
+    };
+    const startWork = (async () => {
       this.connectionReport.start();
       this.consumer.clearMissingTranscripts();
       this.state.startFailureNoticeRun();
@@ -49,6 +92,8 @@ function createGatewayLifecycleHandlers({
       this.discordToken = token;
       await this.client.login(token);
       if (!this.isCurrentLifecycle(epoch)) throw recoveryError(CODEX_VALIDATION_KINDS.STOPPED, 'Discord startup was stopped during login');
+      loggedIn = true;
+      checkFinalClose();
       if (loginConnection === this.connectionEpoch) {
         this.readyConnection = loginConnection;
         this.recordConnectionReady();
@@ -58,18 +103,27 @@ function createGatewayLifecycleHandlers({
       } catch (error) {
         this.logger(`Discord application command registration failed: ${caughtError(error).message}`);
       }
+      checkFinalClose();
       this.autoEnrollmentSince = discordIdAt(Date.now());
       const boundParents = [];
       for (const binding of this.state.listBindings().filter(binding => binding.active)) {
         const handoff = this.state.recoverInterruptedOrdinaryHandoffIntake?.(binding.channelId, binding);
         const marker = this.state.ensureAutoEnrollmentMarker(binding.channelId, this.autoEnrollmentSince);
         if (marker && !handoff?.deferred) boundParents.push({ binding, marker });
+        checkFinalClose();
       }
       await scanStartupThreads(this, boundParents, epoch, waitForRecoveryOperation);
+      checkFinalClose();
       const recoveryConnection = this.connectionEpoch;
-      this.terminalIntakeDisconnect = false;
       const recovery = await this.recoverTransport('startup', epoch);
       if (!this.isCurrentLifecycle(epoch)) throw recoveryError(CODEX_VALIDATION_KINDS.STOPPED, 'Discord startup was stopped during recovery');
+      const reconnectableIntake = recovery.state === 'stopped' && recoveryConnection !== this.connectionEpoch;
+      const finalClose = startupFinalCloses.get(this);
+      if (finalClose && reconnectableIntake) {
+        finalClose.recoveryKind = STARTUP_DISCONNECT;
+        finalClose.message = `Discord disconnected during startup intake recovery. ${finalClose.message}`;
+      }
+      checkFinalClose();
       const unresolvedBindings = this.state.listBindings().filter(binding => binding.active && binding.readiness !== READINESS.READY);
       const unresolvedThreadEnrollments = this.state.listThreadEnrollments().filter(enrollment =>
         enrollment.active && enrollment.state !== THREAD_STATES.READY
@@ -97,12 +151,7 @@ function createGatewayLifecycleHandlers({
         }) &&
         unresolvedThreadEnrollments.every(enrollment =>
           [THREAD_STATES.PENDING, THREAD_STATES.GAP, THREAD_STATES.UNAVAILABLE].includes(enrollment.state));
-      const intakeDisconnected = recovery.state === 'stopped' && recoveryConnection !== this.connectionEpoch;
-      const reconnectableIntake = intakeDisconnected && !this.terminalIntakeDisconnect;
       if (!reconnectableIntake && !aggregateRecoveryReady && !hasEndpointUnavailableBinding && !hasPersistedRecoveryHolds) {
-        if (intakeDisconnected) {
-          throw recoveryError(STARTUP_DISCONNECT, 'Discord disconnected during startup intake recovery');
-        }
         throw new Error(`Discord intake recovery is ${aggregateRecoveryState}`);
       }
       if (hasEndpointUnavailableBinding) this.ready = true;
@@ -147,27 +196,40 @@ function createGatewayLifecycleHandlers({
         },
         logger: this.logger
       });
+      checkFinalClose();
       if (reconnectableIntake && this.readyConnection === this.connectionEpoch && this.reconnectPromise === reconnectBeforeSetup) {
         this.beginReconnectRecovery('startup');
       }
     })();
+    const startPromise = (async () => {
+      try {
+        await startWork;
+        checkFinalClose();
+      } catch (error) {
+        this.started = false;
+        if (loggedIn) checkFinalClose();
+        throw error;
+      } finally {
+        startupFinalCloses.delete(this);
+        if (this.startPromise === startPromise) this.startPromise = null;
+        this.starting = false;
+        if (!this.started) this.readyConnection = null;
+        if (!this.started) this.ready = false;
+        if (!this.started) this.setTransportReady(false);
+        if (!this.started) this.resolveInteractionRecovery(false);
+        if (!this.started) this.discordToken = null;
+        if (!this.started && !this.stopping) this.connectionReport.clear();
+      }
+    })();
     this.startPromise = startPromise;
-    try { return await startPromise; }
-    catch (error) {
-      this.started = false;
-      throw error;
-    }
-    finally {
-      if (this.startPromise === startPromise) this.startPromise = null;
-      this.starting = false;
-      if (!this.started) this.readyConnection = null;
-      if (!this.started) this.ready = false;
-      if (!this.started) this.setTransportReady(false);
-      if (!this.started) this.resolveInteractionRecovery(false);
-      if (!this.started) this.discordToken = null;
-      if (!this.started && !this.stopping) this.connectionReport.clear();
-    }
-  },
+    return startPromise;
+  }
+
+  return {
+    start(secretFile) {
+      try { return startGateway.call(this, secretFile); }
+      catch (error) { return Promise.reject(error); }
+    },
     async stop() {
     if (this.stopPromise) return this.stopPromise;
     stoppedGateways.add(this);
@@ -256,4 +318,4 @@ function createGatewayLifecycleHandlers({
   };
 }
 
-module.exports = { createGatewayLifecycleHandlers };
+module.exports = { createGatewayLifecycleHandlers, GatewayFinalCloseError, handleShardDisconnect, hasStartupFinalClose };

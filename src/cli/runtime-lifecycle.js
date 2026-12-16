@@ -3,6 +3,8 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { DiscordGateway, RECOVERY_POLICIES } = require('../discord');
+const { GatewayFinalCloseError, hasStartupFinalClose } = require('../discord/lifecycle');
+const { caughtError } = require('../discord/recovery-fetch');
 const { createClaudeSubmittedReoffer } = require('./claude-submitted-reoffer');
 
 // Owns the long-running Gateway runtime lifecycle: transport wake/recovery, the
@@ -113,28 +115,43 @@ function createRuntimeLifecycle({ openState, pathsFor, SurfaceState, resolveCour
     let gateway;
     let gatewayReady = false;
     let stopping = false;
+    let stopPromise;
+    let finalClose;
     let startupLock = null;
+    const closed = Promise.withResolvers();
     const bindingWake = createBindingWakeController({
       getGateway: () => gateway,
       isReady: () => gatewayReady && gateway?.ready === true,
       isTransportReady: () => gatewayReady && gateway?.transportReady === true,
       isStopping: () => stopping
     });
-    const stop = async () => {
-      if (stopping) return;
+    const stop = () => {
+      if (stopPromise) return stopPromise;
       stopping = true;
-      const pendingBindingWake = bindingWake.stop();
-      try { await gateway?.stop(); } finally {
-        await pendingBindingWake;
-        await startupLock?.release();
-        startupLock = null;
-        try { fs.unlinkSync(paths.pid); } catch {}
-        process.removeListener('SIGUSR2', bindingWake.request);
-        state.close();
-      }
+      stopPromise = (async () => {
+        const pendingBindingWake = bindingWake.stop();
+        try { await gateway?.stop(); } finally {
+          try {
+            await pendingBindingWake;
+          } finally {
+            try { await startupLock?.release(); } finally {
+              startupLock = null;
+              try { fs.unlinkSync(paths.pid); } catch {}
+              process.removeListener('SIGUSR2', bindingWake.request);
+              state.close();
+            }
+          }
+        }
+      })();
+      return stopPromise;
     };
-    process.once('SIGINT', () => stop().then(() => process.exit(0)));
-    process.once('SIGTERM', () => stop().then(() => process.exit(0)));
+    const stopAfterFinalClose = error => stop().then(() => error, cause =>
+      new GatewayFinalCloseError(`${error.message}. Gateway stop failed: ${caughtError(cause).message}`, { cause }));
+    const stopOnSignal = () => {
+      if (!stopping && !hasStartupFinalClose(gateway)) stop().then(() => process.exit(0), closed.resolve);
+    };
+    process.once('SIGINT', () => stopOnSignal());
+    process.once('SIGTERM', () => stopOnSignal());
     process.on('SIGUSR2', bindingWake.request);
     try {
       startupLock = await acquireHeldLockUntilAvailable(paths.bindLock, () => stopping);
@@ -149,22 +166,32 @@ function createRuntimeLifecycle({ openState, pathsFor, SurfaceState, resolveCour
         observeOptions: { timeoutMs: Number(args['reply-timeout-ms'] || 120000) },
         logger: message => process.stderr.write(`discord-surface: ${message}\n`),
         onReady: () => bindingWake.start(),
+        onFinalClose: error => {
+          if (stopping) return;
+          finalClose = error;
+          closed.resolve(stopAfterFinalClose(error));
+        },
         courierRoute
       });
       await gateway.start(config.secretFile);
       const recoveryCutoff = new Date().toISOString();
       // Ready-only reconciliation still drains durable submitted and reply-ready custody.
       await gateway.reconcilePending(recoveryCutoff, { allowPaused: true, readyOnly: true });
-      gatewayReady = true;
-      bindingWake.start();
+      if (!stopping) {
+        gatewayReady = true;
+        bindingWake.start();
+      }
     } catch (error) {
-      await stop();
-      throw error;
+      if (!finalClose) {
+        if (error instanceof GatewayFinalCloseError) throw await stopAfterFinalClose(error);
+        await stop();
+        throw error;
+      }
     } finally {
       await startupLock?.release();
       startupLock = null;
     }
-    await new Promise(() => {});
+    throw await closed.promise;
   }
 
   function start(args, dependencies = {}) {

@@ -28,6 +28,7 @@
     "src/native/codex-queue.ts",
     "src/native/claude-provider.ts",
     "src/native/observation.ts",
+    "src/native/observation-reads.ts",
     "src/native/transcript-search.ts",
     "src/native/transcript-search-capacity.ts",
     "src/native/final-answer.ts",
