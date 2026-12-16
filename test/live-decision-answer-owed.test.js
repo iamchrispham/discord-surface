@@ -16,6 +16,7 @@ const THREAD = '76901';
 const PARENT = 'channel';
 const ID = '76902';
 const OTHER_ID = '76903';
+const SUCCESSOR = '4b33471e-79f2-481c-8c1c-eb233f7193bf';
 const FAILURE_KEY = 'deleted-decision-answer-failure:' + ID;
 const NOTICE_KEY = 'unrecorded-decision-answer-notice:' + ID;
 const { CANONICAL_OPERATIONS: OPS, CANONICAL_RUN_STATUSES: RUN } = canonical;
@@ -356,3 +357,61 @@ test('a second recorded click also ends owed work in a deleted thread', async t 
     { failed: undefined, posts: [], attempts: attemptsAtRecording });
   assert.deepEqual(state.listDecisionAnswersFromRetiredThreads(), []);
 });
+
+const bindingChanges = {
+  'rebind to the same session': (state, binding) => state.rebind(binding, { intakeCutoff: '200' }),
+  'rebind to a different session': (state, binding) => state.rebind({ ...binding, nativeId: SUCCESSOR }, { intakeCutoff: '200' }),
+  unbind: state => state.unbind(PARENT, { intakeCutoff: '200' }),
+  handoff: (state, binding) => state.handoffConductor({
+    ...binding, fromNativeId: binding.nativeId, fromGeneration: binding.generation,
+    nativeId: SUCCESSOR, handoffId: 'handoff-769', intakeCutoff: '200'
+  })
+};
+
+for (const [name, change] of Object.entries(bindingChanges)) {
+  for (const firstNotice of [false, true]) {
+    test(`${name} ends an owed click ${firstNotice ? 'after' : 'before'} its first notice`, async t => {
+      const s = setup(t, { initialFailure: 'route',
+        ...(name === 'handoff' ? { binding: { conductorId: 'conductor-769', repoKey: 'repo-769' } } : {}) });
+      const event = s.register();
+      let gateway = s.start();
+      await gateway.handleInteraction(event);
+      if (firstNotice) await tick(t, gateway, 60_000);
+      assert.deepEqual(s.events.posts.map(post => post.content), firstNotice ? [notice] : []);
+      assert.equal(row(s.f.state).interactionId, ID);
+      const attempts = [...s.events.attempts];
+      const binding = s.f.state.getBinding(PARENT);
+      assert.doesNotThrow(() => change(s.f.state, binding));
+      if (name === 'unbind') assert.equal(s.f.state.getBinding(PARENT).active, false);
+      else {
+        assert.equal(s.f.state.getBinding(PARENT).generation, binding.generation + 1);
+        s.f.state.setBindingReadiness(PARENT, 'ready');
+      }
+
+      if (firstNotice) {
+        await gateway.startDecisionRecovery();
+        await drain(gateway);
+      }
+      await gateway.stop();
+      s.f.state.close();
+      s.f.state = new SurfaceState(s.f.dbPath);
+      gateway = s.start();
+      await gateway.startDecisionRecovery();
+      await drain(gateway);
+      await tick(t, gateway, 120_000);
+      await gateway.startDecisionRecovery();
+      await drain(gateway);
+
+      const history = s.f.state.statusHistory({ all: true });
+      assert.deepEqual(history.endedDeletedDecisionAnswers?.map(entry => [entry.interactionId, entry.noticeStatus]), [[ID, 'posted']]);
+      assert.equal(history.failedDeletedDecisionAnswers, undefined);
+      assert.deepEqual(s.f.state.listDecisionPendingWork(), []);
+      assert.deepEqual(s.events.attempts, attempts);
+      assert.deepEqual(s.events.writes, []);
+      assert.deepEqual(s.events.dispatches, []);
+      const ending = 'Your answer could not be recorded and was dropped because the session that asked no longer holds this channel.';
+      assert.deepEqual(s.events.posts.map(post => [post.id, post.content]),
+        firstNotice ? [[THREAD, notice], [THREAD, ending]] : [[THREAD, ending]]);
+    });
+  }
+}

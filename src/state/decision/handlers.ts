@@ -211,12 +211,18 @@ function recordRetiredClick(state: DecisionStateStore, click: DecisionClick): vo
   markDecisionFailureThreadDeleted(state, click.interactionId);
 }
 
+function ongoingAnswerIds(state: DecisionStateStore, clicks: DecisionClick[]): Set<string> {
+  const unanswered = unansweredQuestionClickIds(state, clicks.filter(owesDeletedAnswer).map(click => click.interactionId));
+  if (unanswered.size) {
+    for (const id of endedAnswerIds(state)) unanswered.delete(id);
+  }
+  return unanswered;
+}
+
 function retiredThreadAnswers(state: DecisionStateStore, { retired, presentations }: Snapshot): RetiredDecisionAnswer[] {
   if (!retired.size) return [];
-  const ended = endedAnswerIds(state);
-  const candidates = [...retired].filter(([click]) => owesDeletedAnswer(click) && !ended.has(click.interactionId));
-  const unanswered = unansweredQuestionClickIds(state, candidates.map(([click]) => click.interactionId));
-  return candidates.filter(([click]) => unanswered.has(click.interactionId))
+  const ongoing = ongoingAnswerIds(state, [...retired.keys()]);
+  return [...retired].filter(([click]) => ongoing.has(click.interactionId))
     .map(([click, threadDeletedAt]) => {
       const presentation = presentations.get(click.presentationId);
       return { click: mutableClickOutput(click), threadDeletedAt,
@@ -226,8 +232,8 @@ function retiredThreadAnswers(state: DecisionStateStore, { retired, presentation
 
 function pendingWork(state: DecisionStateStore, { clicks }: Snapshot): DecisionClick[] {
   const pending = [...clicks.values()].filter(click => PENDING_STATES.has(click.state));
-  const unanswered = unansweredQuestionClickIds(state, pending.filter(owesDeletedAnswer).map(click => click.interactionId));
-  return pending.filter(click => !owesDeletedAnswer(click) || unanswered.has(click.interactionId)).map(mutableClickOutput);
+  const ongoing = ongoingAnswerIds(state, pending);
+  return pending.filter(click => !owesDeletedAnswer(click) || ongoing.has(click.interactionId)).map(mutableClickOutput);
 }
 
 function queueNativeReturnInTransaction(state: DecisionStateStore, interactionId: string): DecisionTransitionResult {

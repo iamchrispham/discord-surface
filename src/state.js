@@ -979,9 +979,12 @@ class SurfaceState {
     return this.hasPendingDecisionClick(channelId);
   }
 
-  // A click made in a thread counts against the binding that owns the thread.
   hasPendingDecisionClick(channelId) {
-    return this.listDecisionPendingWork().some(click => click.binding.channelId === channelId && !this.getMessage(click.interactionId)?.decisionResult);
+    const pending = this.listDecisionPendingWork().filter(click => click.binding.channelId === channelId);
+    if (!pending.length) return false;
+    const { listOwedDecisionAnswerIds } = require('../dist/state/decision/deleted-answer-failures');
+    const owed = listOwedDecisionAnswerIds(this);
+    return pending.some(click => !owed.has(click.interactionId) && !this.getMessage(click.interactionId)?.decisionResult);
   }
 
   hasDispatching(channelId) {

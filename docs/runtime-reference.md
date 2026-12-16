@@ -729,9 +729,13 @@ Each entry gives the interaction ID, the question channel as `threadId`, its bin
 is null until a thread is deleted. Hidden characters in errors are escaped, and long errors
 are shortened. After a notice attempt, `noticeStatus` shows
 `posted`, `retrying`, `exhausted` or `unknown`. An unreadable notice reservation shows
-`unreadable` while the failed click remains visible. The click does not block rebind or unbind.
+`unreadable` while the failed click remains visible. An owed click does not block a rebind,
+unbind, or handoff. When any click records the answer to the same question, other owed
+clicks for that question stop retrying and disappear from the failed list without a notice.
 
-After recovery records that a binding was replaced or removed, `status` lists the newest
+When the binding is replaced or removed, the owed click stops retrying. The Gateway posts
+one ending notice where the question appeared, or in the original parent if the thread was
+deleted. After recovery records the ending, `status` lists the newest
 200 endings under `endedDeletedDecisionAnswers` with their reason, ending time, notice status
 and try count. `status --all` includes every saved ending.
 An `unknown` notice may have been posted. An `exhausted` notice used all five tries without posting.
