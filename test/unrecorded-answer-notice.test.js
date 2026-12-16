@@ -8,6 +8,7 @@ const path = require('node:path');
 const test = require('node:test');
 const { ChannelType, Client, Routes } = require('discord.js');
 const { DiscordGateway, waitForRecoveryOperation } = require('../src/discord');
+const { discordIdAt } = require('../src/discord/thread-enrollment');
 const { flushEndedAnswerNotices, startUnrecordedAnswerNotice } = require('../src/discord/unrecorded-answer-notice');
 const canonical = require('../src/decision-canonical');
 const { encodeDecisionCustomId } = require('../src/discord-interaction');
@@ -15,8 +16,12 @@ const { DISPATCH_FAILED_NOTICE_RECEIPTS, RECOVERY_LIMITS, SurfaceState } = requi
 const { extendNoticeWait, noticeWait } = require('../src/state/notice-retries');
 const { fixture, closeFixture, canonicalRoute, presentation, click, materializedWinner } = require('./decision-state-fixture');
 
-const START = 1_765_000_000_000;
-const ID = '733000001';
+const START = Date.now();
+const CLICK_AT = START - 60_000;
+const ID = discordIdAt(CLICK_AT);
+const SECOND_ID = discordIdAt(CLICK_AT + 1);
+const THIRD_ID = discordIdAt(CLICK_AT + 2);
+const FOURTH_ID = discordIdAt(CLICK_AT + 3);
 const FAILURE_KEY = 'deleted-decision-answer-failure:';
 const NOTICE_KEY = 'unrecorded-decision-answer-notice:';
 const { CANONICAL_OPERATIONS: OPS, CANONICAL_RUN_STATUSES: RUN } = canonical;
@@ -365,7 +370,7 @@ test('an ambiguous transport error or a reservation interrupted before posting i
   const f = setup(t);
   const { events, start, restart } = simulation(t, f);
   const first = admit(f);
-  const secondId = '733000002';
+  const secondId = SECOND_ID;
   const second = admit(f, secondId, '5552');
   attemptAtMinute(f, first);
   attemptAtMinute(f, second);
@@ -386,8 +391,8 @@ test('separate clicks in one thread and under one parent each get one notice', {
   const f = setup(t);
   const { events, start } = simulation(t, f);
   admit(f, ID, '5551', { deleteNow: false });
-  admit(f, '733000002', '5551');
-  admit(f, '733000003', '5552');
+  admit(f, SECOND_ID, '5551');
+  admit(f, THIRD_ID, '5552');
   const gateway = start();
   await pass(gateway);
   await advance(t, gateway, ...DELAYS, 60000);
@@ -399,7 +404,7 @@ test('missing and future first-failure time never qualify a notice early', { tim
   const f = setup(t);
   const { events, start } = simulation(t, f);
   attemptAtMinute(f, admit(f), START + 30_000);
-  const secondId = '733000002';
+  const secondId = SECOND_ID;
   attemptAtMinute(f, admit(f, secondId, '5552'));
   f.state.db.prepare("UPDATE meta SET value=json_remove(value, '$.firstFailedAt') WHERE key=?").run(FAILURE_KEY + secondId);
   const gateway = start();
@@ -418,7 +423,7 @@ test('retirement replaces first-notice work with a separate ending notice', { ti
   const gateway = start();
   await pass(gateway);
   assert.ok(noticeRow(f.state));
-  const secondId = '733000002';
+  const secondId = SECOND_ID;
   attemptAtMinute(f, admit(f, secondId, '5552'), START);
   f.state.unbind('channel');
   assert.equal(noticeRow(f.state), undefined);
@@ -835,7 +840,7 @@ for (const wait of ['none', 'destination', 'global']) {
     const { state } = f;
     const { start } = simulation(t, f);
     const gateway = start();
-    const deliveryId = '733000002';
+    const deliveryId = SECOND_ID;
     assert.equal(state.acceptDiscordMessage({ id: deliveryId, channelId: 'channel', guildId: 'guild',
       authorId: 'operator', isBot: false, content: 'fixture delivery' }).accepted, true);
     assert.equal(state.claimDispatch(deliveryId).claimed, true);
@@ -1186,7 +1191,7 @@ for (const global of [false, true]) {
     const { events, start } = simulation(t, f);
     admit(f);
     rebind(f.state);
-    const nextId = '733000002';
+    const nextId = SECOND_ID;
     attemptAtMinute(f, admit(f, nextId, '5552'));
     extendNoticeWait(f.state, global ? 'other-channel' : 'channel', START + 1000, START, global);
     const gateway = start();
@@ -1250,7 +1255,7 @@ for (const stage of ['lookup', 'send']) {
     const f = setup(t);
     const { events, start } = simulation(t, f);
     attemptAtMinute(f, admit(f));
-    const other = '733000002';
+    const other = SECOND_ID;
     admit(f, other, '5552');
     const hold = Promise.withResolvers();
     if (stage === 'lookup') holdLookup(events, hold);
@@ -1411,7 +1416,7 @@ for (const outcome of ['rejected', 'unknown']) {
   test(`repair post ${outcome} through the last try releases every reservation`, { timeout: 10000 }, async t => {
     const f = setup(t);
     const { events, start } = simulation(t, f);
-    const ids = [ID, '733000002', '733000003'];
+    const ids = [ID, SECOND_ID, THIRD_ID];
     for (const [index, id] of ids.entries()) attemptAtMinute(f, admit(f, id, `555${index + 1}`));
     const gateway = start();
     await pass(gateway);
@@ -1529,12 +1534,12 @@ for (const [label, value] of [
     const { events, start } = simulation(t, f);
     const active = admit(f);
     attemptAtMinute(f, active);
-    const healthyId = '733000003';
+    const healthyId = THIRD_ID;
     attemptAtMinute(f, admit(f, healthyId, '5553'));
     const expected = failedStatus(f.state);
     const insert = f.state.db.prepare('INSERT INTO meta(key,value) VALUES(?,?)');
-    const orphanId = '733000002';
-    const healthyOrphanId = '733000004';
+    const orphanId = SECOND_ID;
+    const healthyOrphanId = FOURTH_ID;
     insert.run(NOTICE_KEY + ID, value);
     insert.run(NOTICE_KEY + orphanId, value);
     insert.run(NOTICE_KEY + healthyOrphanId,

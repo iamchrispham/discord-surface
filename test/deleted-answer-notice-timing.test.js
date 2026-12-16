@@ -4,12 +4,13 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const { ChannelType } = require('discord.js');
 const { DiscordGateway } = require('../src/discord');
+const { discordIdAt } = require('../src/discord/thread-enrollment');
 const canonical = require('../src/decision-canonical');
 const { fixture, closeFixture, canonicalRoute, presentation, click } = require('./decision-state-fixture');
 
 const START = 1_765_000_000_000;
-const SLOW = '733000001';
-const PEER = '733000002';
+const SLOW = discordIdAt(START);
+const PEER = discordIdAt(START + 1);
 const MINUTE = 60_000;
 const HOUR = 3_600_000;
 

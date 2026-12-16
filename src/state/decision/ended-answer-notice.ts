@@ -10,6 +10,7 @@ const { noticeWait } = require('../../../src/state/notice-retries') as {
 export const ENDING_ANSWER_NOTICE_PREFIX = 'ended-decision-answer:';
 const PREFIX = ENDING_ANSWER_NOTICE_PREFIX;
 const REASON = 'binding replaced or removed';
+export const DECISION_ANSWER_EXPIRY_REASON = 'click reached 24 hours without a recorded answer';
 export const ENDING_ANSWER_NOTICE_TRIES = 5;
 const MAX_TRIES = ENDING_ANSWER_NOTICE_TRIES;
 export const ENDING_ANSWER_NOTICE_STATE = {
@@ -18,6 +19,7 @@ export const ENDING_ANSWER_NOTICE_STATE = {
   RETRYING: 'retrying',
   POSTED: ANSWER_NOTICE_OUTCOMES.POSTED,
   UNKNOWN: ANSWER_NOTICE_OUTCOMES.UNKNOWN,
+  SUPPRESSED: 'suppressed',
   EXHAUSTED: 'exhausted'
 } as const;
 const NOTICE = ENDING_ANSWER_NOTICE_STATE;
@@ -28,6 +30,7 @@ interface EndingTarget {
   parentChannelId: string;
   guildId: string;
   threadDeletedAt?: null;
+  reason?: typeof DECISION_ANSWER_EXPIRY_REASON;
 }
 
 interface Ending extends EndingTarget {
@@ -76,8 +79,8 @@ export function endedAnswerIds(state: DecisionStateStore, ids: Set<string>): Set
     .all<{ id: string }>(JSON.stringify([...ids]), PREFIX).map(row => row.id));
 }
 
-export function recordEndedAnswerInTransaction(state: DecisionStateStore, target: EndingTarget, now: number): boolean {
-  const row: Ending = { ...target, endedAt: now, notice: NOTICE.PENDING, tries: 0 };
+export function recordEndedAnswerInTransaction(state: DecisionStateStore, target: EndingTarget, now: number, notify = true): boolean {
+  const row: Ending = { ...target, endedAt: now, notice: notify ? NOTICE.PENDING : NOTICE.SUPPRESSED, tries: 0 };
   return state.db.prepare('INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING RETURNING key')
     .all(PREFIX + target.interactionId, JSON.stringify(row)).length === 1;
 }
@@ -85,8 +88,9 @@ export function recordEndedAnswerInTransaction(state: DecisionStateStore, target
 export function listEndedAnswers(state: DecisionStateStore, limit?: number) {
   const rows = endings(state).sort((left, right) => left.endedAt - right.endedAt);
   const visible = limit === undefined ? rows : rows.slice(Math.max(0, rows.length - limit));
-  return visible.map(({ interactionId, threadId, parentChannelId, endedAt, notice, tries }) => ({
-    interactionId, threadId, parentChannelId, endedAt: new Date(endedAt).toISOString(), reason: REASON,
+  return visible.map(({ interactionId, threadId, parentChannelId, endedAt, notice, tries, reason }) => ({
+    interactionId, threadId, parentChannelId, endedAt: new Date(endedAt).toISOString(),
+    reason: reason === DECISION_ANSWER_EXPIRY_REASON ? reason : REASON,
     noticeStatus: notice === NOTICE.RESERVED ? NOTICE.UNKNOWN : notice, noticeTries: tries
   }));
 }

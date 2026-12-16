@@ -102,6 +102,7 @@ export function createDeletedAnswerAttempts(lifecycle: AttemptLifecycle) {
     retain(ids: Set<string>) {
       for (const id of waiting.keys()) if (!ids.has(id)) waiting.delete(id);
     },
+    forget(id: string) { waiting.delete(id); },
     abort() {
       stopped = true;
       waiting.clear();
