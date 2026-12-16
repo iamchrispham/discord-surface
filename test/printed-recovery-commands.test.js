@@ -8,6 +8,7 @@ const { threadDeadlineStatus } = require('../src/cli/thread-deadline-status');
 const { createDecisionConsumer } = require('../src/discord/decision');
 const { createNotSubmittedFollowUp } = require('../src/discord/not-submitted-follow-up');
 const { RECOVERY_DEADLINE_MARKER_PREFIX } = require('../src/discord/recovery-fetch');
+const { MESSAGE_STATES } = require('../src/state');
 const { fixture } = require('./issue-thread-fixture');
 const { createFixture, markSubmitted, submitCourierAttempt } = require('./helpers/courier-public-recovery.cjs');
 
@@ -37,6 +38,12 @@ function statusCommands(value) {
 
 function quotedCommands(text) {
   return Array.from(text.matchAll(/`([^`]+)`/g), match => match[1]);
+}
+
+function acceptMessage(f, id, channelId = f.parent.id) {
+  const accepted = f.state.acceptDiscordMessage({ id, channelId, guildId: 'guild',
+    authorId: 'operator', content: 'question', isBot: false }, { ready: true });
+  assert.equal(accepted.accepted, true);
 }
 
 test('status prints a complete courier hold command and refused-thread command', async t => {
@@ -76,6 +83,67 @@ test('message status prints the resend command with its original store flags', a
   assert.deepEqual(statusCommands(JSON.parse(output)), [
     `discord-surface recover --message-id ${id} --resolution resend_refused --dispatch-number 2 --state-dir='${f.dir}' --db='${db}'`
   ]);
+});
+
+test('status prints a complete command for an uncertain session hold', async t => {
+  const f = fixture(t);
+  const id = '101';
+  acceptMessage(f, id);
+  assert.equal(f.state.claimDispatch(id).claimed, true);
+  f.state.markUncertain(id, new Error('transport did not confirm'));
+
+  const output = await cliOutput(t, 'status', '--state-dir', f.dir);
+  assert.deepEqual(statusCommands(JSON.parse(output)), [
+    `discord-surface recover --message-id ${id} --resolution <submitted|not_submitted|hold_released>`
+  ]);
+});
+
+test('status prints a complete command for a dispatch that was not submitted', async t => {
+  const f = fixture(t);
+  const id = '101';
+  acceptMessage(f, id);
+  assert.equal(f.state.claimDispatch(id).claimed, true);
+  f.state.markNotSubmitted(id, new Error('dispatch was interrupted'));
+
+  const output = await cliOutput(t, 'status', '--state-dir', f.dir);
+  assert.deepEqual(statusCommands(JSON.parse(output)), [
+    `discord-surface recover --intake-channel-id ${f.parent.id}`
+  ]);
+});
+
+test('status prints a complete hold command for a gapped or unavailable thread', async t => {
+  const f = fixture(t);
+  f.ready();
+  acceptMessage(f, '101', f.child.id);
+
+  for (const boundary of ['gap', 'unavailable']) {
+    f.state.markThreadBoundary(f.child.id, boundary, 'fixture hold');
+    const output = await cliOutput(t, 'status', '--state-dir', f.dir);
+    assert.deepEqual(statusCommands(JSON.parse(output).heldSessions), [
+      `discord-surface recover --intake-channel-id ${f.child.id}`
+    ]);
+  }
+});
+
+test('status names the full command for showing omitted history', async t => {
+  const f = fixture(t);
+  const markReplied = f.state.db.prepare('UPDATE messages SET state=? WHERE discord_id=?');
+  for (let index = 0; index < 251; index++) {
+    const id = String(1000 + index);
+    acceptMessage(f, id);
+    if (index < 201) {
+      assert.equal(f.state.claimDispatch(id).claimed, true);
+      f.state.markSubmitted(id);
+      const { provider, nativeId, generation } = f.state.getMessage(id);
+      assert.equal(recordNativeAcknowledgment(f.state, { messageId: id, provider, nativeId, generation }).recorded, true);
+    }
+    markReplied.run(MESSAGE_STATES.REPLIED, id);
+  }
+
+  const output = await cliOutput(t, 'status', '--state-dir', f.dir);
+  assert.equal(JSON.parse(output).window.leftOut, '1 owed message left out, discord-surface status --all shows them');
+  const all = await cliOutput(t, 'status', '--all', '--state-dir', f.dir);
+  assert.equal(JSON.parse(all).window.leftOut, undefined);
 });
 
 test('status projects the exhausted thread retry command with its store flags', () => {
