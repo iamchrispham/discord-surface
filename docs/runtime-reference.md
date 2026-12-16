@@ -2083,8 +2083,9 @@ startup's recovery owns the work. A click saved while a decision recovery for it
 already running gets its own run on the hand-off once that recovery ends.
 
 An admitted click gets a retry when its answer cannot be recorded, including refusals and errors.
-Each owed answer has its own backoff on the shared clock. After a failure, the delay starts at
-1 second and doubles to 60 seconds. The failure count survives a Gateway restart. A due try that
+Each owed answer has its own backoff on the shared clock. For refusals and errors alike, the
+retry delay is 1 second twice if the thread stays live and once if it is already deleted, then
+doubles after each failure up to 60 seconds. The failure count survives a Gateway restart. A due try that
 throws still counts if the clock moves backward during the try. A binding read error during the
 retry wait leaves the count unchanged. The log names the click and thread on first failure,
 once an hour while it keeps failing, and on the first change of error in an hour. Attempts for
