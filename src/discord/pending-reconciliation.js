@@ -17,6 +17,7 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
       const passLifecycle = this.lifecycleEpoch;
       const passConnectionEpoch = this.connectionEpoch;
       const reconciliationConnection = { gateway: this, epoch: passConnectionEpoch };
+      const retainNativeObservation = qualifiedThread?.retainNativeObservation === true;
       const selectedChannels = channelIds ? new Set(channelIds) : null;
       const selectedMessages = messageIds ? new Set(messageIds) : null;
       if (selectedChannels && selectedMessages) {
@@ -158,7 +159,7 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
         if (message.state !== 'submitted') continue;
         const storedMessage = storedMessageFor(message);
         try {
-          const admitted = this.consumer.resumeSubmitted(storedMessage, signal, {
+          const admitted = this.consumer.resumeSubmitted(storedMessage, retainNativeObservation ? undefined : signal, {
             continueUntilFinal: true,
             deferReply: () => {
               const deferred = !canDeliverSettledReply(message, storedMessage);
@@ -355,7 +356,7 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
               recoveryOperationStarted = false;
               result = await waitForRecoveryOperation(
                 () => startRecoveryOperation(() => this.consumer.handleStoredMessage(storedMessage, signal, {
-                  continueUntilFinal: true, handoff: true, awaitDispatchOutcome: true, onClaudeHandover
+                  continueUntilFinal: true, handoff: true, awaitDispatchOutcome: true, onClaudeHandover, retainNativeObservation
                 })),
                 signal,
                 deadline

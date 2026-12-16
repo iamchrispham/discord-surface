@@ -319,7 +319,8 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     return { selected, repeatOffer: retiredCourierAttempt && courierAttempt.outcome?.outcome === COURIER_OUTCOMES.SUBMITTED };
   }
 
-  function startAccepted(message, signal, { continueUntilFinal = true, awaitExisting = true, handoff = false, awaitDispatchOutcome = false, onClaudeHandover } = {}) {
+  function startAccepted(message, signal, { continueUntilFinal = true, awaitExisting = true, handoff = false,
+    awaitDispatchOutcome = false, onClaudeHandover, retainNativeObservation = false } = {}) {
     if (waitingForRefusalRetry?.(message.id)) {
       return Promise.resolve({ status: COURIER_OUTCOMES.NOT_SUBMITTED, retryRefusal: true });
     }
@@ -364,7 +365,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
       if (ownerEntry.dispatchBlocked) settleNative();
       const work = ownerEntry.dispatchBlocked
         ? Promise.resolve({ status: COURIER_OUTCOMES.NOT_SUBMITTED, message: readWorkMessage(message.id).message })
-        : startNativeWork(message, signal, async (taskSignal, stopSignal) => {
+        : startNativeWork(message, signal, async (taskSignal, stopSignal, releasePassSignal) => {
         let result;
         const pickupDeadline = selected
           ? createCourierPickupDeadline(state, message.id, taskSignal, observeOptions.timeoutMs)
@@ -381,6 +382,8 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
             repeatOffer,
             ...(dispatchOverride ? { dispatch: dispatchOverride } : {}),
             onSubmitted: (submitted, listenerInstanceId) => {
+              // Native shutdown still owns cancellation after submission.
+              if (retainNativeObservation) releasePassSignal();
               if (listenerInstanceId) onClaudeHandover?.(message.id, listenerInstanceId);
               settleHandoff?.({ status: 'observing', message: submitted });
               pickupDeadline?.arm();
@@ -404,6 +407,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
           }
           if (['uncertain', 'not_submitted', 'native-already-acknowledged'].includes(result.status) &&
             promoted?.state === MESSAGE_STATES.SUBMITTED) {
+            if (retainNativeObservation) releasePassSignal();
             result = await observeSubmitted(state, promoted, providers[promoted.provider], {
               ...observeOptions,
               signal: taskSignal,
@@ -508,9 +512,12 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     return intake;
   }
 
-  async function handleStoredMessage(message, signal, { continueUntilFinal = false, handoff = false, awaitDispatchOutcome = false, onClaudeHandover } = {}) {
+  async function handleStoredMessage(message, signal, { continueUntilFinal = false, handoff = false,
+    awaitDispatchOutcome = false, onClaudeHandover, retainNativeObservation = false } = {}) {
     if (!state.isInteractionMessage?.(message.id)) launchTransportReceipt(message);
-    return processAccepted(message, signal, { continueUntilFinal, awaitExisting: false, handoff, awaitDispatchOutcome, onClaudeHandover });
+    return processAccepted(message, signal, {
+      continueUntilFinal, awaitExisting: false, handoff, awaitDispatchOutcome, onClaudeHandover, retainNativeObservation
+    });
   }
 
   function retryTownHallChild(townHallReplay, machineId) {

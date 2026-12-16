@@ -125,7 +125,7 @@ function createThreadDeadlineRetry(gateway, wait, report) {
   }
 
   function observeDeliveryFailure(enrollment) {
-    if (isRetryableThreadDelivery(enrollment) && !isThreadDeadline(enrollment)) observe(enrollment, null, true);
+    if (isRetryableThreadDelivery(enrollment)) observe(enrollment, null, true);
   }
 
   function foreground(enrollment, signal) {
@@ -164,7 +164,7 @@ function createThreadDeadlineRetry(gateway, wait, report) {
       if (!ownsThread(entry, current)) return finish(tryEnd.closed);
       if (current.state === THREAD_STATES.READY) {
         try {
-          const qualifiedThread = { channel: attempt.channel, binding: entry.binding };
+          const qualifiedThread = { channel: attempt.channel, binding: entry.binding, retainNativeObservation: true };
           if (entry.delivery) {
             await gateway._reconcilePending(new Date().toISOString(), controller.signal, true, [id], null, undefined, qualifiedThread);
           } else {
