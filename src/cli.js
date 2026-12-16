@@ -426,8 +426,8 @@ function status(args) {
     }
     const { config, readiness: baseReadiness, bindings, held, heldSessions, releasedUncertain, endedFailureNotices,
       failedDeletedDecisionAnswers, endedDeletedDecisionAnswers, setAsideMessages, window, messages, receipts, courierDeliveries } = state.statusHistory({ all: args.all === true });
-    if (storeFlags && readiness.refusedThreads) {
-      for (const thread of readiness.refusedThreads) thread.recoverCommand += storeFlags;
+    if (storeFlags && baseReadiness.refusedThreads) {
+      for (const thread of baseReadiness.refusedThreads) thread.recoverCommand += storeFlags;
     }
     const { listUnfinishedTownHalls } = require('../dist/state/town-hall-journal/progress');
     const { StateCorruptError, discordNonce } = require('./state');
