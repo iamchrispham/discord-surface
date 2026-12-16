@@ -897,7 +897,7 @@ class DiscordGateway {
     return this.started && this.transportReady && !this.stopping;
   }
 
-  setTransportReady(ready) {
+  setTransportReady(ready, config) {
     const wasReady = this.canSendDeliveryNotice();
     this.transportReady = ready;
     if (!ready) this.operatorTownHall.pause();
@@ -912,7 +912,7 @@ class DiscordGateway {
     if (this.canSendDeliveryNotice()) {
       if (!wasReady) {
         this.answerNotices.refresh(true);
-        this.operatorTownHall.resume();
+        this.operatorTownHall.resume(config);
       }
       this.notSubmittedFollowUp.schedule.arm(Date.now());
       this.reconnectThreadDiscovery.wake();

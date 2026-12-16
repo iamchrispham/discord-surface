@@ -531,9 +531,9 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
     if (gateway.canSendDeliveryNotice()) return recover();
   }
 
-  function resume() {
+  function resume(config) {
     try {
-      const active = position(state, state.getConfig?.() ?? {});
+      const active = position(state, config ?? state.getConfig?.() ?? {});
       if (!active) return;
       if (active.activation === unreadActivation) gateway.recoveryHandoff.retry(HISTORY_JOB, retryHistory);
       else resumeRecords();
@@ -542,17 +542,18 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
     }
   }
 
-  function recover() {
+  function recover(config) {
+    if (gateway.stopping) return;
     if (historyJob) {
       if (!historyJob.controller.signal.aborted) return historyJob.work;
       const { connectionEpoch } = gateway;
       return historyJob.work.then(() => {
-        if (!gateway.stopping && connectionEpoch === gateway.connectionEpoch) return recover();
+        if (!gateway.stopping && connectionEpoch === gateway.connectionEpoch) return recover(config);
       });
     }
     let active;
     try {
-      active = position(state, state.getConfig?.() ?? {});
+      active = position(state, config ?? state.getConfig?.() ?? {});
       if (active) {
         unreadActivation = active.activation;
         for (const { key, value } of listTownHallMeta(state, RECORD_PREFIX)) trackCopies(key, JSON.parse(value));
