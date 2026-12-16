@@ -731,13 +731,17 @@ class SurfaceState {
   }
 
   unbind(channelId, options) {
-    const unbound = bindingLifecycleHandlers.unbind.call(this, channelId, options);
+    return this.unbindWithReport(channelId, options).unbound;
+  }
+
+  unbindWithReport(channelId, options) {
+    const report = bindingLifecycleHandlers.unbind.call(this, channelId, options);
     try {
       for (const { line } of this.retireDeletedAnswerFailures(channelId)) process.stderr.write(`discord-surface: ${line}\n`);
     } catch {
       process.stderr.write(`discord-surface: could not clear retired decision answer failures for ${channelId}\n`);
     }
-    return unbound;
+    return report;
   }
 
   getBinding(channelId) {
@@ -974,25 +978,21 @@ class SurfaceState {
 
   assertConductorOwnerFree(provider, conductorId, channelId = null) { return bindingLifecycleHandlers.assertConductorOwnerFree.apply(this, arguments); }
 
-  hasUnresolved(channelId, { releaseBinding = false } = {}) {
+  unreadableAcceptedMessageIds(channelId) {
+    return require('./state/unreadable-message').unreadableAcceptedMessages(this, channelId, MESSAGE_STATES.ACCEPTED);
+  }
+
+  hasUnresolved(channelId, setAsideMessageIds = []) {
     const states = [...ACTIVE_STATES];
-    const excluded = releaseBinding
-      ? require('./state/unreadable-message').unreadableAcceptedMessages(this, channelId, MESSAGE_STATES.ACCEPTED)
-      : [];
-    const exception = excluded.length ? 'AND NOT EXISTS (SELECT 1 FROM json_each(?) WHERE value=messages.discord_id)' : '';
+    const exception = setAsideMessageIds.length ? 'AND NOT EXISTS (SELECT 1 FROM json_each(?) WHERE value=messages.discord_id)' : '';
     const row = this.db.prepare(`SELECT 1 FROM messages WHERE channel_id=? AND state IN (${states.map(() => '?').join(',')}) ${exception} LIMIT 1`)
-      .get(channelId, ...states, ...(excluded.length ? [JSON.stringify(excluded)] : []));
+      .get(channelId, ...states, ...(setAsideMessageIds.length ? [JSON.stringify(setAsideMessageIds)] : []));
     if (row) return true;
     return this.hasPendingDecisionClick(channelId);
   }
 
-  bindingSetAsideSummary(channelId) {
-    const count = require('./state/unreadable-message').countSetAsideMessagesForBinding(this, channelId);
-    return count ? { setAsideMessageCount: count } : {};
-  }
-
-  endSetAsideMessagesForBinding(binding) {
-    require('./state/unreadable-message').endSetAsideMessagesForBinding(this, binding, MESSAGE_STATES.ACCEPTED);
+  endSetAsideMessagesForBinding(binding, messageIds) {
+    return require('./state/unreadable-message').endSetAsideMessagesForBinding(this, binding, messageIds);
   }
 
   hasPendingDecisionClick(channelId) {

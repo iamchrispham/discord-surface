@@ -69,20 +69,16 @@ function unreadableAcceptedMessages(state, channelId, acceptedState) {
   return ids.filter(id => !readable.has(id));
 }
 
-function endSetAsideMessagesForBinding(state, binding, acceptedState) {
-  const { channelId, provider, nativeId, generation } = binding;
-  const rows = setAsideRows(state, channelId, acceptedState)
-    .filter(row => row.provider === provider && row.nativeId === nativeId && row.generation === BigInt(generation));
-  if (!rows.length) return;
-  const readable = new Set(state.readMessages(rows.map(row => row.messageId)).map(message => message.id));
+function endSetAsideMessagesForBinding(state, { nativeId, generation }, messageIds) {
+  if (!messageIds.length) return {};
   const update = state.db.prepare("UPDATE meta SET value=json_set(value, '$.resolution', ?) WHERE key=?");
-  for (const { messageId } of rows) {
-    if (readable.has(messageId)) continue;
+  for (const messageId of messageIds) {
     state.recordAcceptedNotExecuted(messageId, {
       nativeId, generation, evidenceScope: 'binding released while the message was set aside'
     });
     update.run(ENDED, PREFIX + messageId);
   }
+  return { setAsideMessageCount: messageIds.length };
 }
 
 function setAsideStatus(state) {
@@ -101,10 +97,6 @@ function setAsideStatus(state) {
     }));
   return { setAsideMessages: { count: messages.length, messages },
     ...(bindings.length ? { setAsideMessageBindings: bindings } : {}) };
-}
-
-function countSetAsideMessagesForBinding(state, channelId) {
-  return setAsideRows(state, channelId).length;
 }
 
 function clearSetAsideRecord(state, messageId) {
@@ -135,4 +127,4 @@ function logSetAsideMessage(result, logger) {
 }
 
 module.exports = { MESSAGE_SET_ASIDE, readMessageForWork, listSetAsideMessages, logSetAsideMessage,
-  unreadableAcceptedMessages, endSetAsideMessagesForBinding, setAsideStatus, countSetAsideMessagesForBinding, clearRepairedMessages };
+  unreadableAcceptedMessages, endSetAsideMessagesForBinding, setAsideStatus, clearRepairedMessages };

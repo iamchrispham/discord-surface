@@ -58,11 +58,11 @@ function createConductorHandoff({ required, openState, print, pathsFor, category
         handoffFence = await fenceCommand.post(channel);
         enrollmentProof = await conductorEnrollmentProof(channel, client, state, current, handoffFence.id, fenceCommand.readCoverage);
       }
-      const binding = state.handoffConductor({ channelId, provider, conductorId, repoKey, fromNativeId, fromGeneration, nativeId, workspace, endpoint, handoffId,
+      const { setAsideMessageCount, ...binding } = state.handoffConductor({ channelId, provider, conductorId, repoKey, fromNativeId, fromGeneration, nativeId, workspace, endpoint, handoffId,
         intakeCutoff: handoffFence?.id || null, enrollmentProof });
       requestGatewayRecovery(paths);
       print({ handedOff: true, conductorId, repoKey, channelId, url: `https://discord.com/channels/${config.guildId}/${channelId}`, binding,
-        readiness: binding.readiness, ...state.bindingSetAsideSummary(channelId) });
+        readiness: binding.readiness, ...(setAsideMessageCount ? { setAsideMessageCount } : {}) });
     } catch (error) {
       hadBodyFailure = true;
       throw error;
@@ -131,10 +131,10 @@ function createConductorHandoff({ required, openState, print, pathsFor, category
       if (!intakeCutoff && !state.findConductorHandoff(handoffId)) {
         throw new Error('conductor handoff requires a Discord fence; run handoff --from-lock again');
       }
-      const binding = state.handoffConductor({ channelId, provider, conductorId, repoKey, fromNativeId, fromGeneration, nativeId, workspace, endpoint, handoffId, intakeCutoff, enrollmentProof, carryAcceptedHuman });
+      const { setAsideMessageCount, ...binding } = state.handoffConductor({ channelId, provider, conductorId, repoKey, fromNativeId, fromGeneration, nativeId, workspace, endpoint, handoffId, intakeCutoff, enrollmentProof, carryAcceptedHuman });
       requestGatewayRecovery(paths);
       print({ handedOff: true, reused: false, conductorId, repoKey, channelId, handoffId, url: `https://discord.com/channels/${config.guildId}/${channelId}`, binding,
-        readiness: binding.readiness, ...state.bindingSetAsideSummary(channelId) });
+        readiness: binding.readiness, ...(setAsideMessageCount ? { setAsideMessageCount } : {}) });
     } finally { state.close(); }
   }
 

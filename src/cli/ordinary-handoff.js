@@ -95,7 +95,7 @@ function createOrdinaryHandoff({ required, openState, requestGatewayRecovery, pr
         });
         output({ handedOff: true, ordinary: true, channelId, handoffId,
           url: `https://discord.com/channels/${config.guildId}/${channelId}`, binding,
-          readiness: binding.readiness, gatewayWake, ...state.bindingSetAsideSummary(channelId) });
+          readiness: binding.readiness, gatewayWake });
         return { binding, gatewayWake, handoffReconciled: Boolean(binding.handoffReconciled) };
       }
       const nativeProof = await validate(nativeId, workspace, validationRoot);
@@ -129,7 +129,7 @@ function createOrdinaryHandoff({ required, openState, requestGatewayRecovery, pr
       }
       const handoffFence = await fenceCommand.post(channel);
       if (current.active) enrollmentProof = await assertHandoffIntakeCoverage(channel, client, state, current, handoffFence.id, 'ordinary handoff', fenceCommand.readCoverage);
-      const binding = state.handoffOrdinary({
+      const { setAsideMessageCount, ...binding } = state.handoffOrdinary({
         channelId, provider, fromNativeId, fromGeneration, nativeId, workspace,
         sessionRoot: validationRoot, handoffId, intakeCutoff: handoffFence.id,
         enrollmentProof,
@@ -145,7 +145,7 @@ function createOrdinaryHandoff({ required, openState, requestGatewayRecovery, pr
       });
       output({ handedOff: true, ordinary: true, channelId, handoffId,
         url: `https://discord.com/channels/${config.guildId}/${channelId}`, binding,
-        readiness: binding.readiness, gatewayWake, ...state.bindingSetAsideSummary(channelId) });
+        readiness: binding.readiness, gatewayWake, ...(setAsideMessageCount ? { setAsideMessageCount } : {}) });
       return { binding, gatewayWake, handoffReconciled: Boolean(binding.handoffReconciled) };
     } catch (error) {
       hadBodyFailure = true;

@@ -211,7 +211,7 @@ function createBindingLifecycleHandlers({
       if (expectedBinding !== undefined && !bindingMatchesExpected(binding, expectedBinding)) {
         throw new StaleGenerationError('unbind source identity is stale');
       }
-      if (this.hasUnresolved(channelId, { releaseBinding: true }) || this.hasUnresolvedBindingPost(channelId)) {
+      if (this.hasUnresolved(channelId, this.unreadableAcceptedMessageIds(channelId)) || this.hasUnresolvedBindingPost(channelId)) {
         throw new UnresolvedWorkError('cannot unbind while work is unresolved');
       }
       const dropped = [];
@@ -219,7 +219,8 @@ function createBindingLifecycleHandlers({
         const current = this.getBinding(channelId);
         const expected = expectedBinding === undefined ? binding : expectedBinding;
         if (!bindingMatchesExpected(current, expected)) throw new StaleGenerationError('unbind source identity is stale');
-        if (this.hasUnresolved(channelId, { releaseBinding: true }) || this.hasUnresolvedBindingPost(channelId)) {
+        const setAsideMessageIds = this.unreadableAcceptedMessageIds(channelId);
+        if (this.hasUnresolved(channelId, setAsideMessageIds) || this.hasUnresolvedBindingPost(channelId)) {
           throw new UnresolvedWorkError('cannot unbind while work is unresolved');
         }
         for (const record of listHeldThreads(this)) {
@@ -227,7 +228,7 @@ function createBindingLifecycleHandlers({
         }
         if (!current.active) {
           threadEnrollmentHandlers.deactivateThreadEnrollments(this, channelId, current);
-          return true;
+          return { unbound: true };
         }
         this.assertLegacyMigrationSafe(channelId);
         if (intakeCutoff !== null) {
@@ -236,13 +237,13 @@ function createBindingLifecycleHandlers({
             .run(now(), channelId);
         }
         threadEnrollmentHandlers.deactivateThreadEnrollments(this, channelId, current);
-        this.endSetAsideMessagesForBinding(current);
+        const disposition = this.endSetAsideMessagesForBinding(current, setAsideMessageIds);
         this.db.prepare('UPDATE bindings SET active=0, updated_at=? WHERE channel_id=?').run(now(), channelId);
         this.receipt(null, 'unbound', {
           channelId, generation: current.generation,
           intakeCutoff: intakeCutoff || undefined
         });
-        return true;
+        return { unbound: true, ...disposition };
       });
       for (const drop of dropped) console.warn(heldDropLog(drop));
       return result;
@@ -352,15 +353,19 @@ function createBindingLifecycleHandlers({
     const custodySnapshot = carryAcceptedHuman === true
       ? conductorCustodyHandlers.snapshotEligibleCustody(this, custodyRequest)
       : null;
-    if (carryAcceptedHuman !== true && (this.hasUnresolved(channelId, { releaseBinding: true }) || this.hasUnresolvedBindingPost(channelId))) {
+    if (!custodySnapshot && (this.hasUnresolved(channelId, this.unreadableAcceptedMessageIds(channelId)) || this.hasUnresolvedBindingPost(channelId))) {
       throw new UnresolvedWorkError('cannot handoff while work is unresolved');
     }
     this.assertNativeOwnerFree(provider, nativeId, channelId);
     return this.transaction(() => {
       const current = this.getBinding(channelId);
       if (!bindingMatchesExpected(current, existing)) throw new StaleGenerationError('handoff source identity is stale');
-      if (carryAcceptedHuman !== true && (this.hasUnresolved(channelId, { releaseBinding: true }) || this.hasUnresolvedBindingPost(channelId))) {
-        throw new UnresolvedWorkError('cannot handoff while work is unresolved');
+      let setAsideMessageIds;
+      if (!custodySnapshot) {
+        setAsideMessageIds = this.unreadableAcceptedMessageIds(channelId);
+        if (this.hasUnresolved(channelId, setAsideMessageIds) || this.hasUnresolvedBindingPost(channelId)) {
+          throw new UnresolvedWorkError('cannot handoff while work is unresolved');
+        }
       }
       if (this._hasActiveThreadEnrollments(channelId) && intakeCutoff === null) {
         throw new BindingError('active thread enrollments require an observed intake cutoff');
@@ -377,14 +382,14 @@ function createBindingLifecycleHandlers({
         .run(input.nativeId, input.workspace, input.sessionRoot, input.endpoint, READINESS.PENDING, generation, updatedAt, channelId, provider, conductorId, fromGeneration, fromNativeId);
       endTownHallHoldsForBinding(this, current, TOWN_HALL_HOLD_END.HANDOFF);
       if (custodySnapshot) {
-        conductorCustodyHandlers.verifySnapshotAndTransfer(this, custodySnapshot, custodyRequest, updatedAt);
+        setAsideMessageIds = conductorCustodyHandlers.verifySnapshotAndTransfer(this, custodySnapshot, custodyRequest, updatedAt);
       }
-      this.endSetAsideMessagesForBinding(current);
+      const disposition = this.endSetAsideMessagesForBinding(current, setAsideMessageIds);
       this.receipt(null, 'conductor-handoff', {
         channelId, conductorId, repoKey, provider, handoffId,
         fromNativeId, fromGeneration, nativeId: input.nativeId, generation, intakeCutoff: intakeCutoff || undefined
       });
-      return this.getBinding(channelId);
+      return { ...this.getBinding(channelId), ...disposition };
     });
   }
 

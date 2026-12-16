@@ -1,7 +1,6 @@
 'use strict';
 
 const { LATE_DECISION_ACCEPT } = require('./decision-failure-notice');
-const { unreadableAcceptedMessages } = require('./unreadable-message');
 
 // Issue132 conductor-custody companion. Owns accepted-human custody eligibility,
 // deterministic snapshot construction, snapshot-vs-live comparison, and transfer
@@ -63,11 +62,13 @@ function createConductorCustodyHandlers({
   // Same query shape for both the snapshot and the in-transaction re-read. Every
   // value is a bound parameter; nothing is string-interpolated.
   function readChannelEvidence(state, channelId) {
-    const setAside = unreadableAcceptedMessages(state, channelId, MESSAGE_STATES.ACCEPTED);
+    const setAside = state.unreadableAcceptedMessageIds(channelId);
+    const messages = state.db.prepare(`SELECT * FROM messages WHERE channel_id=?
+      AND NOT EXISTS (SELECT 1 FROM json_each(?) WHERE value=messages.discord_id) ORDER BY rowid`);
+    // An ended message can still have a generation outside JavaScript's safe integer range.
+    messages.setReadBigInts(true);
     return {
-      messages: state.db.prepare(`SELECT * FROM messages WHERE channel_id=?
-        AND NOT EXISTS (SELECT 1 FROM json_each(?) WHERE value=messages.discord_id) ORDER BY rowid`)
-        .all(channelId, JSON.stringify(setAside)),
+      messages: messages.all(channelId, JSON.stringify(setAside)),
       receipts: state.db.prepare(`SELECT r.* FROM receipts r
         JOIN messages m ON m.discord_id=r.discord_id
         WHERE m.channel_id=? AND r.kind<>? ORDER BY r.id`).all(channelId, LATE_DECISION_ACCEPT),
@@ -94,7 +95,7 @@ function createConductorCustodyHandlers({
 
   function serializeEvidence(evidence) {
     return {
-      messages: JSON.stringify(evidence.messages),
+      messages: JSON.stringify(evidence.messages, (_, value) => typeof value === 'bigint' ? JSON.rawJSON(value.toString()) : value),
       receipts: JSON.stringify(evidence.receipts),
       replyParts: JSON.stringify(evidence.replyParts),
       enrollments: JSON.stringify(evidence.enrollments.map(projectEnrollment)),
@@ -279,7 +280,8 @@ function createConductorCustodyHandlers({
       throw new StaleGenerationError('conductor custody transfer target changed');
     }
     assertChannelCustodySettled(state, request);
-    const live = serializeEvidence(readChannelEvidence(state, request.channelId));
+    const evidence = readChannelEvidence(state, request.channelId);
+    const live = serializeEvidence(evidence);
     for (const key of EVIDENCE_KEYS) {
       if (live[key] !== snapshot.serialized[key]) refuse();
     }
@@ -296,7 +298,7 @@ function createConductorCustodyHandlers({
       // order, inside the one existing handoffConductor transaction.
       state.receipt(candidate.discordId, TRANSFER_RECEIPT_KIND, transferDetail(request, candidate, snapshot));
     }
-    return snapshot.candidates.length;
+    return evidence.setAside;
   }
 
   function transferDetail(request, candidate, snapshot) {
