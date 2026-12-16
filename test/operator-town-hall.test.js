@@ -10,6 +10,7 @@ const { DiscordGateway } = require('../src/discord');
 const { SurfaceState, READINESS } = require('../src/state');
 const { recordNativeAcknowledgment } = require('../src/acknowledgment');
 const { discordIdAt } = require('../src/discord/thread-enrollment');
+const { staticConductorMarker } = require('../src/topic');
 const { codexPrompt, claudeEvent } = require('../dist/native/prompts');
 
 const GUILD = '1';
@@ -19,7 +20,7 @@ const BOT = '888888888888888888';
 const ATTACHMENT = { url: 'https://example.test/note.txt', filename: 'note.txt', contentType: 'text/plain', size: 23 };
 const FIXTURE = Object.freeze({ timeout: 5000 });
 
-function fixture(t, { configured = true } = {}) {
+function fixture(t, { configured = true, realRecovery = false, timeoutMs } = {}) {
   t.mock.method(globalThis, 'fetch', async () => assert.fail('live transport is disabled'));
   const dir = mkdtempSync(path.join(tmpdir(), 'discord-804-gateway-'));
   const secretFile = path.join(dir, 'secret');
@@ -40,8 +41,10 @@ function fixture(t, { configured = true } = {}) {
   let client;
   let suffix = 0n;
   let postBehavior = null;
+  let historyGate = null;
   const idAt = time => (BigInt(discordIdAt(time)) + ++suffix).toString();
   const channel = id => ({ id, guildId: GUILD, type: 0, isThread: () => false,
+    topic: id === ROOM ? '' : staticConductorMarker({ provider: 'codex', conductorId: `conductor-${id}`, repoKey: `owner/repo-${id}` }),
     permissionsFor: () => ({ has: () => true }),
     async send(payload) {
       nativeReplies.push({ channelId: id, payload });
@@ -62,6 +65,7 @@ function fixture(t, { configured = true } = {}) {
       nativeId: `12345678-1234-4234-8234-${channelId.padStart(12, '0')}`, workspace: dir,
       ...(conductor ? { conductorId: `conductor-${channelId}`, repoKey: `owner/repo-${channelId}` } : {}) },
     { intakeCutoff: '0' });
+    if (realRecovery) state.setIntakeBaseline(channelId, '0', 'covered fixture history');
     state.markIntakeBoundary(channelId, readiness);
     return created;
   }
@@ -84,6 +88,7 @@ function fixture(t, { configured = true } = {}) {
       return postBehavior ? postBehavior({ channelId, payload, posted, complete, signal: request.signal }) : complete();
     };
     gateway = new DiscordGateway({ state, client, logger: line => logs.push(line), interactionFetch: fetch,
+      recoveryOptions: { timeoutMs, ordinaryNativePreflight: async () => true },
       providers: { codex: {
         async dispatch(message) { dispatched.push(message); return { status: 'submitted' }; },
         async observe(message) {
@@ -93,6 +98,8 @@ function fixture(t, { configured = true } = {}) {
         }
       } },
       async fetchHistory(channel, options) {
+        const barrier = historyGate?.(channel);
+        if (barrier) await barrier;
         reads.push({ channelId: channel.id, options });
         return (messages.get(channel.id) || []).filter(event => (!options.before || BigInt(event.id) < BigInt(options.before)) &&
           (!options.after || BigInt(event.id) > BigInt(options.after)))
@@ -102,14 +109,16 @@ function fixture(t, { configured = true } = {}) {
     gateway.registerApplicationCommand = async () => {};
     gateway.sendTransportReceipt = async () => {};
     gateway.prepareReply = () => {};
-    gateway.reconcilePending = async () => [];
-    gateway.recoverTransport = async () => {
-      for (const binding of state.listBindings()) {
-        if (binding.readiness === READINESS.RECOVERING) state.markIntakeBoundary(binding.channelId, READINESS.READY);
-      }
-      gateway.ready = true;
-      return { ready: true, state: READINESS.READY };
-    };
+    if (!realRecovery) {
+      gateway.reconcilePending = async () => [];
+      gateway.recoverTransport = async () => {
+        for (const binding of state.listBindings()) {
+          if (binding.readiness === READINESS.RECOVERING) state.markIntakeBoundary(binding.channelId, READINESS.READY);
+        }
+        gateway.ready = true;
+        return { ready: true, state: READINESS.READY };
+      };
+    }
     clients.push(gateway);
     return gateway;
   }
@@ -138,9 +147,120 @@ function fixture(t, { configured = true } = {}) {
     }
   });
   return { message, idAt, history, binding, ready, idle, plan, restart, roomPosition, posts, reads, dispatched, nativeReplies, logs,
+    setHistoryGate: gate => { historyGate = gate; },
     setPostBehavior: behavior => { postBehavior = behavior; },
     get state() { return state; }, get gateway() { return gateway; }, get client() { return client; } };
 }
+
+test('later live messages are durable while a copy is planned or its echo and answer are pending', FIXTURE, async t => {
+  const f = fixture(t);
+  f.binding('201');
+  f.binding('202');
+  f.binding('203', { conductor: false });
+  await f.ready();
+  const firstStarted = Promise.withResolvers();
+  const firstResponse = Promise.withResolvers();
+  const answerStarted = Promise.withResolvers();
+  const answerResponse = Promise.withResolvers();
+  f.setPostBehavior(({ channelId, complete }) => {
+    if (channelId === '201') {
+      firstStarted.resolve(complete);
+      return firstResponse.promise;
+    }
+    if (channelId === ROOM) {
+      answerStarted.resolve(complete);
+      return answerResponse.promise;
+    }
+    return complete();
+  });
+  const original = f.message({ content: 'earlier Town Hall message' });
+  f.client.emit('messageCreate', original);
+  const finishCopy = await firstStarted.promise;
+  const later = ['201', '202', '202', '203'].map(channelId => f.message({ channelId }));
+  for (const message of later) f.client.emit('messageCreate', message);
+  let beforeCopy;
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    for (const message of later) assert.ok(f.state.getMessage(message.id), `durable ${message.id}`);
+    beforeCopy = f.dispatched.map(row => row.id);
+  } finally {
+    firstResponse.resolve(finishCopy());
+  }
+  const finishAnswer = await answerStarted.promise;
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(beforeCopy, [later[3].id]);
+    for (const channelId of ['201', '202']) {
+      const copy = f.posts.find(post => post.channelId === channelId).posted;
+      assert.deepEqual(f.dispatched.filter(row => row.channelId === channelId).map(row => row.id),
+        [copy.id, ...later.filter(message => message.channelId === channelId).map(message => message.id)]);
+    }
+  } finally {
+    answerResponse.resolve(finishAnswer());
+  }
+  await f.idle();
+});
+
+test('reconnect history keeps a direct message behind an earlier copy without a row', FIXTURE, async t => {
+  const f = fixture(t, { realRecovery: true });
+  f.binding('201');
+  await f.ready();
+  await f.idle();
+  assert.equal(f.state.getBinding('201').readiness, READINESS.READY);
+  const copyAccepted = Promise.withResolvers();
+  f.setPostBehavior(({ channelId, posted, complete, signal }) => {
+    if (channelId === ROOM) return complete();
+    complete({ echo: false });
+    copyAccepted.resolve(posted);
+    return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+  });
+  const original = f.history(f.message());
+  f.client.emit('messageCreate', original);
+  const copy = await copyAccepted.promise;
+  f.client.emit('shardReconnecting', 0);
+  await f.idle();
+  assert.equal(f.plan(original.id).recipients[0].stage, 'sending');
+  const later = f.history(f.message({ channelId: '201' }));
+  f.setPostBehavior(null);
+  const roomHistory = Promise.withResolvers();
+  f.setHistoryGate(channel => channel.id === ROOM ? roomHistory.promise : undefined);
+  let beforeCopy;
+  try {
+    f.client.emit('shardResume', 0);
+    await f.gateway.reconnectPromise;
+    assert.ok(f.state.getMessage(later.id));
+    beforeCopy = f.dispatched.map(row => row.id);
+  } finally {
+    roomHistory.resolve();
+  }
+  await f.idle();
+  assert.deepEqual(beforeCopy, []);
+  assert.deepEqual(f.dispatched.map(row => row.id), [copy.id, later.id]);
+});
+
+test('a hung copy releases later live messages in order when the attempt ends', FIXTURE, async t => {
+  const f = fixture(t, { timeoutMs: 80 });
+  f.binding('201');
+  await f.ready();
+  const started = Promise.withResolvers();
+  f.setPostBehavior(({ channelId, complete, signal }) => {
+    if (channelId === ROOM) return complete();
+    started.resolve();
+    return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+  });
+  const original = f.message();
+  f.client.emit('messageCreate', original);
+  await started.promise;
+  const later = [f.message({ channelId: '201' }), f.message({ channelId: '201' })];
+  for (const message of later) f.client.emit('messageCreate', message);
+  await new Promise(resolve => setImmediate(resolve));
+  const beforeEnd = f.dispatched.map(row => row.id);
+  assert.ok(later.every(message => f.state.getMessage(message.id)));
+  await f.idle();
+  assert.equal(f.plan(original.id).recipients[0].stage, 'outcome unknown');
+  assert.deepEqual(beforeEnd, []);
+  assert.deepEqual(f.dispatched.map(row => row.id), later.map(message => message.id));
+});
 
 test('live operator fan-out admits full content once under each posted copy ID', FIXTURE, async t => {
   const f = fixture(t);

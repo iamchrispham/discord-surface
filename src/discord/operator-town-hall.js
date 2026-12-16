@@ -3,6 +3,7 @@
 const { createHash } = require('node:crypto');
 const { setTimeout: waitFor } = require('node:timers/promises');
 const { normalizeAttachments } = require('../attachments');
+const { scheduleTimeout } = require('../scheduled-callback');
 const { TOWN_HALL_POSITION_KEY } = require('../state/configuration');
 const { discordIdAt } = require('./thread-enrollment');
 const { caughtField, discordRateLimit } = require('./recovery-fetch');
@@ -148,10 +149,58 @@ function report(record, cachedChannel) {
 function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, waitForRecoveryOperation, readyBinding }) {
   const { state } = gateway;
   const jobs = new Map();
+  const pendingCopies = new Set();
+  let wakeTimer;
+  let wakeAt = Infinity;
   let historyJob;
 
+  function trackCopies(key, record) {
+    if (record.recipients.some(copy => PENDING.has(copy.stage))) pendingCopies.add(key);
+    else pendingCopies.delete(key);
+    if (!pendingCopies.size) clearWake();
+  }
+
+  function reserveRecord(input, activation) {
+    const key = reserve(state, input, activation, Date.now(), readyBinding);
+    if (key) trackCopies(key, read(state, key));
+    return key;
+  }
+
+  function clearWake() {
+    clearTimeout(wakeTimer);
+    wakeTimer = undefined;
+    wakeAt = Infinity;
+  }
+
+  function holdsDispatch(message) {
+    if (!pendingCopies.size || !SNOWFLAKE.test(message.id ?? '')) return false;
+    const orderId = message.operatorTownHall?.messageId || message.id;
+    const destination = message.deliveryChannelId || message.channelId;
+    const activation = position(state)?.activation;
+    const now = Date.now();
+    let deadline = Infinity;
+    for (const key of pendingCopies) {
+      const record = read(state, key);
+      const expires = record.createdAt + HOUR_MS;
+      if (record.activation !== activation || expires <= now || BigInt(record.id) >= BigInt(orderId)) continue;
+      if (record.recipients.some(copy => copy.channelId === destination && copy.generation === message.generation &&
+          PENDING.has(copy.stage) && gateway.isCurrentBinding(copy))) deadline = Math.min(deadline, expires);
+    }
+    if (deadline === Infinity) return false;
+    if (deadline < wakeAt) {
+      clearWake();
+      wakeAt = deadline;
+      wakeTimer = scheduleTimeout('operator Town Hall order deadline', () => {
+        clearWake();
+        gateway.consumer.recheckOwnerHolds();
+      }, deadline - now, gateway.logger);
+      wakeTimer.unref();
+    }
+    return true;
+  }
+
   function change(key, index, stage, update) {
-    return state.transaction(() => {
+    const record = state.transaction(() => {
       const record = read(state, key);
       const attempt = index === null ? record.reply : record.recipients[index];
       if (attempt.stage !== stage) return false;
@@ -160,8 +209,10 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
       if (update.stage === STAGE.SENDING) write(state, NONCE_PREFIX + attempt.nonce, receipt);
       if (update.messageId) write(state, OPERATOR_TOWN_HALL_POST_PREFIX + update.messageId, receipt);
       write(state, key, record);
-      return true;
+      return record;
     });
+    if (record) trackCopies(key, record);
+    return Boolean(record);
   }
 
   function observeEcho(message) {
@@ -234,7 +285,8 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
       let result;
       try {
         result = await sendDiscordMessage({
-          token: gateway.discordToken, fetchImpl: gateway.interactionFetch, signal, timeoutMs: gateway.recoveryTimeoutMs,
+          token: gateway.discordToken, fetchImpl: gateway.interactionFetch, signal,
+          timeoutMs: index === null ? gateway.recoveryTimeoutMs : Math.min(gateway.recoveryTimeoutMs, deadline - now),
           channelId: attempt.channelId, nonce: attempt.nonce, ...payload
         });
       } catch (error) {
@@ -402,7 +454,7 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
         if (BigInt(raw.id) <= floor) continue;
         const event = { ...raw, guildId: raw.guildId ?? channel.guildId, channelId: raw.channelId ?? channel.id, channel };
         const input = originalInput(event, active, eventToInput);
-        if (input) reserve(state, input, active.activation, Date.now(), readyBinding);
+        if (input) reserveRecord(input, active.activation);
       }
       before = page[0]?.id;
       if (page.length < limit || BigInt(before) <= floor) {
@@ -424,7 +476,12 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
   function recover(config) {
     if (!gateway.canSendDeliveryNotice()) return;
     let active;
-    try { active = position(state, config ?? state.getConfig?.() ?? {}); }
+    try {
+      active = position(state, config ?? state.getConfig?.() ?? {});
+      if (active && !historyJob) {
+        for (const { key, value } of listTownHallMeta(state, RECORD_PREFIX)) trackCopies(key, JSON.parse(value));
+      }
+    }
     catch (error) {
       gateway.recoveryHandoff.retry(HISTORY_JOB, recover, error);
       return;
@@ -461,18 +518,19 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
     if (message.channel?.isThread?.() && state.getThreadEnrollment(message.channelId)?.active) return false;
     const input = originalInput(message, active, eventToInput);
     if (input && gateway.canSendDeliveryNotice()) {
-      const key = reserve(state, input, active.activation, Date.now(), readyBinding);
+      const key = reserveRecord(input, active.activation);
       if (key) queue(key);
     }
     return true;
   }
 
   function pause() {
+    clearWake();
     historyJob?.controller.abort();
     for (const job of jobs.values()) job.controller.abort();
   }
 
-  return { accept, observeEcho, pause, recover };
+  return { accept, holdsDispatch, observeEcho, pause, recover };
 }
 
 module.exports = { createOperatorTownHall, operatorTownHallSource };

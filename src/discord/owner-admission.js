@@ -17,9 +17,10 @@ function sameQueueBinding(left, right) {
 }
 
 const ownerReadRetryKey = ownerKey => `owner hold ${ownerKey}`;
+const dispatchOrderId = message => message.operatorTownHall?.messageId ?? message.id;
 
 // Bounded rechecks require onUnsettledHold. Without it, a failed commit recheck waits for the next commit.
-function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null, cancelUnsettledHold = null,
+function createOwnerAdmission({ state, compareDiscordIds, holdsDispatch = null, onUnsettledHold = null, cancelUnsettledHold = null,
   onSettledPredecessor = null, canRecoverResends = () => false, stopping = () => false, logger }) {
   const nativeWork = new Map();
   const ownerQueues = new Map();
@@ -35,8 +36,8 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
   const getWorkMessage = messageId => readWorkMessage(messageId).message;
 
   function compareRecoveryCandidates(left, right) {
-    if (sameNativeOwner(left, right) && isDiscordId(left.id) && isDiscordId(right.id)) {
-      const byDiscordId = compareDiscordIds(left.id, right.id);
+    if (sameNativeOwner(left, right) && isDiscordId(dispatchOrderId(left)) && isDiscordId(dispatchOrderId(right))) {
+      const byDiscordId = compareDiscordIds(dispatchOrderId(left), dispatchOrderId(right));
       if (byDiscordId !== 0) return byDiscordId;
     }
     return left.createdAt.localeCompare(right.createdAt);
@@ -149,8 +150,8 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
     if (currentIndex < 0) return null;
     let earlier = null;
     for (const [candidateIndex, candidate] of messages.entries()) {
-      const precedes = isDiscordId(candidate.id) && isDiscordId(message.id)
-        ? compareDiscordIds(candidate.id, message.id) < 0
+      const precedes = isDiscordId(dispatchOrderId(candidate)) && isDiscordId(dispatchOrderId(message))
+        ? compareDiscordIds(dispatchOrderId(candidate), dispatchOrderId(message)) < 0
         : candidateIndex < currentIndex;
       if (!precedes || !isDurableBlocker(candidate, message)) continue;
       const scope = ownerHoldScope(state, candidate);
@@ -582,6 +583,10 @@ function createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold = null
         }
         if (unreadyThreadHold(state, current)) {
           cancelQueuedEntry(entry, current, 'binding-not-ready');
+          continue;
+        }
+        if (current.state === MESSAGE_STATES.ACCEPTED && holdsDispatch?.(current)) {
+          blocker ??= current;
           continue;
         }
         // Recovery can own an earlier durable row before it has an entry in this queue.

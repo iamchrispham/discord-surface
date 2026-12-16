@@ -451,6 +451,7 @@ class DiscordGateway {
       agentCredential: () => this.discordToken,
       agentBotId: () => this.client.user?.id || null,
       observeOperatorTownHallEcho: message => this.operatorTownHall.observeEcho(message),
+      holdsDispatch: message => this.operatorTownHall.holdsDispatch(message),
       agentAttachmentFetch: recoveryOptions.agentAttachmentFetch,
       agentAttachmentTimeoutMs: this.recoveryTimeoutMs,
       readyForLiveIntake: () => this.ready,
