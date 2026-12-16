@@ -25,6 +25,56 @@ function bindingTrace(f, messageId) {
   ]);
 }
 
+function ordinaryHandoff(f, intakeCutoff) {
+  const proof = { file: path.join(f.dir, 'successor.jsonl'), sessionId: SUCCESSOR, threadId: SUCCESSOR,
+    workspace: f.dir, sessionRoot: f.dir };
+  return f.state.handoffOrdinary({ channelId: f.parent.id, provider: 'codex', fromNativeId: NATIVE,
+    fromGeneration: 1, nativeId: SUCCESSOR, workspace: f.dir, sessionRoot: f.dir, handoffId: 'ordinary-handoff',
+    intakeCutoff, identity: { sessionId: SUCCESSOR, threadId: SUCCESSOR }, nativeProof: proof });
+}
+
+async function assertEndedAfterRepair(f, id, originalReason) {
+  f.state.db.prepare("UPDATE messages SET attachments='[]' WHERE discord_id=?").run(id);
+  const message = f.state.getMessage(id);
+  const receipts = f.state.db.prepare("SELECT detail FROM receipts WHERE discord_id=? AND kind='accepted-not-executed'").all(id);
+  assert.deepEqual({
+    state: message.state,
+    generation: message.generation,
+    dispositions: receipts.map(({ detail }) => {
+      const { nativeId, generation, evidenceScope } = JSON.parse(detail);
+      return { nativeId, generation, hasReason: Boolean(evidenceScope) };
+    })
+  }, {
+    state: 'rejected',
+    generation: 1,
+    dispositions: [{ nativeId: NATIVE, generation: 1, hasReason: true }]
+  });
+
+  const binding = f.state.getBinding(f.parent.id);
+  if (f.state.isOrdinaryBinding(binding)) {
+    f.state.recordOrdinaryPreflight(binding, { file: path.join(f.dir, 'proof.jsonl'),
+      sessionId: binding.nativeId, threadId: binding.nativeId, workspace: f.dir });
+  }
+  f.state.setBindingReadiness(f.parent.id, 'ready');
+  f.gateway.ready = true;
+  const offer = await f.gateway.consumer.intakeMessage(f.message(id, f.parent));
+  assert.equal(offer.accepted, false);
+  for (let run = 0; run < 2; run++) {
+    await f.gateway.reconcilePending(undefined, { messageIds: [id], readyOnly: true });
+  }
+  await f.gateway.consumer.waitForNativeWork();
+  await f.gateway.consumer.waitForReceipts();
+  assert.deepEqual(f.dispatched, []);
+  assert.equal(f.state.unbind(f.parent.id), true);
+  for (const all of [false, true]) {
+    const report = f.state.statusHistory({ all });
+    assert.equal(report.setAsideMessages.count, 1);
+    const [{ messageId, reason, resolution }] = report.setAsideMessages.messages;
+    assert.deepEqual({ messageId, reason, resolution }, { messageId: id, reason: originalReason, resolution: 'not_executed' });
+  }
+  bindingTrace(f, id);
+}
+
 test('unbind reports the set-aside count and leaves the thread message with its original binding', options, async t => {
   const f = fixture(t);
   f.ready('2000');
@@ -40,12 +90,25 @@ test('unbind reports the set-aside count and leaves the thread message with its 
   bindingTrace(f, '2001');
 });
 
+test('unbind ends the message before an ordinary successor adopts the channel', options, async t => {
+  const f = fixture(t, {}, {}, { ordinary: true });
+  await intake({ ...f, message: id => f.message(id, f.parent) }, '1001');
+  const [{ reason }] = f.state.statusHistory().setAsideMessages.messages;
+  assert.ok(reason);
+  assert.equal(f.state.unbind(f.parent.id), true);
+  assert.equal(f.state.db.prepare("SELECT state FROM messages WHERE discord_id='1001'").get().state, 'rejected');
+  assert.equal(ordinaryHandoff(f, '1000').generation, 2);
+  await assertEndedAfterRepair(f, '1001', reason);
+});
+
 for (const carryAcceptedHuman of [false, true]) {
   test(`conductor handoff preserves the predecessor trace with carry ${carryAcceptedHuman}`, options, async t => {
     const f = fixture(t, {}, { conductorId: 'conductor', repoKey: 'org/repo' });
     f.gateway.ready = true;
     f.state.setBindingReadiness(f.parent.id, 'ready');
     await intake({ ...f, message: id => f.message(id, f.parent) }, '1001');
+    const [{ reason }] = f.state.statusHistory().setAsideMessages.messages;
+    assert.ok(reason);
     const args = { provider: 'codex', 'conductor-id': 'conductor', 'repo-key': 'org/repo', 'channel-id': f.parent.id,
       'from-native-id': NATIVE, 'from-generation': '1', 'native-id': SUCCESSOR, workspace: f.dir,
       'handoff-id': 'test-handoff', 'intake-cutoff': '1003' };
@@ -69,6 +132,7 @@ for (const carryAcceptedHuman of [false, true]) {
     assert.deepEqual(reports.map(report => [report.handedOff, report.setAsideMessageCount]), [[true, 1], [true, 1]]);
     assert.equal(f.state.getBinding(f.parent.id).nativeId, SUCCESSOR);
     bindingTrace(f, '1001');
+    await assertEndedAfterRepair(f, '1001', reason);
   });
 }
 
@@ -83,13 +147,24 @@ test('a repaired accepted row holds the binding even before its marker is cleare
 
 test('ordinary handoff leaves a set-aside row with its predecessor', options, async t => {
   const f = fixture(t, {}, {}, { ordinary: true });
+  await intake({ ...f, message: id => f.message(id, f.parent) }, '1001');
+  const [{ reason }] = f.state.statusHistory().setAsideMessages.messages;
+  assert.ok(reason);
+  const transferred = ordinaryHandoff(f, '1000');
+  assert.equal(transferred.nativeId, SUCCESSOR);
+  await assertEndedAfterRepair(f, '1001', reason);
+});
+
+test('a failed end record rolls back binding release and leaves the message repairable', options, async t => {
+  const f = fixture(t);
   f.ready('2000');
   await intake(f, '2001');
-  const proof = { file: path.join(f.dir, 'successor.jsonl'), sessionId: SUCCESSOR, threadId: SUCCESSOR,
-    workspace: f.dir, sessionRoot: f.dir };
-  const transferred = f.state.handoffOrdinary({ channelId: f.parent.id, provider: 'codex', fromNativeId: NATIVE,
-    fromGeneration: 1, nativeId: SUCCESSOR, workspace: f.dir, sessionRoot: f.dir, handoffId: 'ordinary-handoff',
-    intakeCutoff: '2002', identity: { sessionId: SUCCESSOR, threadId: SUCCESSOR }, nativeProof: proof });
-  assert.equal(transferred.nativeId, SUCCESSOR);
-  bindingTrace(f, '2001');
+  f.state.db.exec(`CREATE TRIGGER refuse_disposition BEFORE INSERT ON receipts
+    WHEN NEW.kind='accepted-not-executed' BEGIN SELECT RAISE(ABORT, 'fixture refuses disposition'); END`);
+  assert.throws(() => f.state.unbind(f.parent.id), /fixture refuses disposition/);
+  assert.equal(f.state.getBinding(f.parent.id).active, true);
+  assert.equal(f.state.statusHistory().setAsideMessages.messages[0].resolution, undefined);
+  f.state.db.prepare("UPDATE messages SET attachments='[]' WHERE discord_id='2001'").run();
+  assert.equal(f.state.getMessage('2001').state, 'accepted');
+  assert.throws(() => f.state.unbind(f.parent.id), /work is unresolved/);
 });

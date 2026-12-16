@@ -542,6 +542,7 @@ const bindingLifecycleHandlers = createBindingLifecycleHandlers({
 
 const { assertDecisionAnswerRecoverable, LATE_DECISION_ACCEPT } = require('./state/decision-failure-notice');
 const { MESSAGE_RECOVERY_RESOLUTIONS } = require('./state/message-recovery-resolutions');
+const { NOT_EXECUTED_RECEIPT, recordAcceptedNotExecuted } = require('./state/accepted-message-disposition');
 const messageRecoveryHandlers = createMessageRecoveryHandlers({
   boardRefreshHandlers, topicPublicationHandlers, decisionHandlers, courierRouteHandlers, MESSAGE_STATES, COURIER_OUTCOMES,
   COURIER_RECEIPT_KINDS, TRANSPORT_RECEIPT_OUTCOME, TRANSPORT_RECEIPT_ATTEMPT, INTERACTION_TRANSPORT, INTERACTION_ORIGIN,
@@ -988,6 +989,10 @@ class SurfaceState {
   bindingSetAsideSummary(channelId) {
     const count = require('./state/unreadable-message').countSetAsideMessagesForBinding(this, channelId);
     return count ? { setAsideMessageCount: count } : {};
+  }
+
+  endSetAsideMessagesForBinding(binding) {
+    require('./state/unreadable-message').endSetAsideMessagesForBinding(this, binding, MESSAGE_STATES.ACCEPTED);
   }
 
   hasPendingDecisionClick(channelId) {
@@ -1626,6 +1631,12 @@ class SurfaceState {
 
   undispatchedResendApprovals(messageIds) { return messageRecoveryHandlers.undispatchedResendApprovals.apply(this, arguments); }
   reconcileAcceptedNotExecuted(input) { return messageRecoveryHandlers.reconcileAcceptedNotExecuted.apply(this, arguments); }
+
+  findAcceptedNotExecutedReceipt(receipts) { return receipts.find(row => row.kind === NOT_EXECUTED_RECEIPT); }
+
+  recordAcceptedNotExecuted(messageId, detail) {
+    recordAcceptedNotExecuted(this, messageId, detail, { MESSAGE_STATES, now });
+  }
 
   reconcileUncertain(messageId, resolution) { return messageRecoveryHandlers.reconcileUncertain.apply(this, arguments); }
 

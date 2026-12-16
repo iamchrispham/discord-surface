@@ -121,6 +121,7 @@ export interface OrdinaryBindingState {
   isOrdinaryBinding(binding: OrdinaryBindingRecord | null): binding is OrdinaryBindingRecord;
   transaction<T>(operation: () => T): T;
   hasUnresolved(channelId: string, options?: { releaseBinding: boolean }): boolean;
+  endSetAsideMessagesForBinding(binding: OrdinaryBindingRecord): void;
   hasUnresolvedBindingPost(channelId: string): boolean;
   hasUnresolvedOrdinaryPost?(channelId: string): boolean;
   listThreadEnrollments(parentChannelId?: string | null): ThreadEnrollment[];

@@ -1,10 +1,12 @@
 'use strict';
 
 const { StateCorruptError } = require('./errors');
+const { MESSAGE_RECOVERY_RESOLUTIONS } = require('./message-recovery-resolutions');
 
 const PREFIX = 'unreadable-message:';
 const REASON_LIMIT = 256;
 const MESSAGE_SET_ASIDE = 'stored-message-unreadable';
+const ENDED = MESSAGE_RECOVERY_RESOLUTIONS.NOT_EXECUTED;
 
 function readMessageForWork(state, messageId, { offeredChannelId, logger } = {}) {
   const key = PREFIX + messageId;
@@ -67,12 +69,28 @@ function unreadableAcceptedMessages(state, channelId, acceptedState) {
   return ids.filter(id => !readable.has(id));
 }
 
+function endSetAsideMessagesForBinding(state, binding, acceptedState) {
+  const { channelId, provider, nativeId, generation } = binding;
+  const rows = setAsideRows(state, channelId, acceptedState)
+    .filter(row => row.provider === provider && row.nativeId === nativeId && row.generation === BigInt(generation));
+  if (!rows.length) return;
+  const readable = new Set(state.readMessages(rows.map(row => row.messageId)).map(message => message.id));
+  const update = state.db.prepare("UPDATE meta SET value=json_set(value, '$.resolution', ?) WHERE key=?");
+  for (const { messageId } of rows) {
+    if (readable.has(messageId)) continue;
+    state.recordAcceptedNotExecuted(messageId, {
+      nativeId, generation, evidenceScope: 'binding released while the message was set aside'
+    });
+    update.run(ENDED, PREFIX + messageId);
+  }
+}
+
 function setAsideStatus(state) {
-  const records = setAsideRows(state);
-  const ids = records.flatMap(({ messageId }) => messageId === null ? [] : [messageId]);
+  const records = setAsideRows(state).map(row => ({ ...row, record: JSON.parse(row.value) }));
+  const ids = records.filter(row => row.messageId !== null && row.record.resolution !== ENDED).map(row => row.messageId);
   const readable = new Set(state.readMessages(ids).map(message => message.id));
   const rows = records.filter(({ messageId }) => !readable.has(messageId));
-  const messages = rows.map(({ value }) => JSON.parse(value));
+  const messages = rows.map(({ record }) => record);
   const bindings = rows.filter(row => row.messageId !== null)
     .map(({ messageId, channelId, provider, nativeId, generation }) => ({
       messageId,
@@ -90,7 +108,9 @@ function countSetAsideMessagesForBinding(state, channelId) {
 }
 
 function clearSetAsideRecord(state, messageId) {
-  return state.db.prepare('DELETE FROM meta WHERE key=?').run(PREFIX + messageId).changes > 0;
+  return state.db.prepare(`DELETE FROM meta WHERE key=?
+    AND (CASE WHEN json_valid(value) THEN json_extract(value, '$.resolution') END) IS NOT ?`)
+    .run(PREFIX + messageId, ENDED).changes > 0;
 }
 
 function clearRepairedMessages(state, readableMessages, logger) {
@@ -115,4 +135,4 @@ function logSetAsideMessage(result, logger) {
 }
 
 module.exports = { MESSAGE_SET_ASIDE, readMessageForWork, listSetAsideMessages, logSetAsideMessage,
-  unreadableAcceptedMessages, setAsideStatus, countSetAsideMessagesForBinding, clearRepairedMessages };
+  unreadableAcceptedMessages, endSetAsideMessagesForBinding, setAsideStatus, countSetAsideMessagesForBinding, clearRepairedMessages };

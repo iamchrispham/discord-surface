@@ -350,6 +350,7 @@ export function createOrdinaryBindingHandlers(
             .run(input.nativeId, input.workspace, input.sessionRoot, READINESS.PENDING, generation, updatedAt, channelId,
               PROVIDERS.CODEX, fromGeneration, fromNativeId, existing.active ? 1 : 0);
           endTownHallHoldsForBinding(state, current, TOWN_HALL_HOLD_END.HANDOFF);
+          state.endSetAsideMessagesForBinding(current);
           state.db.prepare("UPDATE intake_watermarks SET state='pending', detail=?, gap_from=NULL, gap_to=NULL, updated_at=? WHERE channel_id=?")
             .run('ordinary handoff; intake recovery reopened', updatedAt, channelId);
           state.receipt(null, ORDINARY_RECEIPT_KINDS.HANDOFF, {

@@ -236,6 +236,7 @@ function createBindingLifecycleHandlers({
             .run(now(), channelId);
         }
         threadEnrollmentHandlers.deactivateThreadEnrollments(this, channelId, current);
+        this.endSetAsideMessagesForBinding(current);
         this.db.prepare('UPDATE bindings SET active=0, updated_at=? WHERE channel_id=?').run(now(), channelId);
         this.receipt(null, 'unbound', {
           channelId, generation: current.generation,
@@ -378,6 +379,7 @@ function createBindingLifecycleHandlers({
       if (custodySnapshot) {
         conductorCustodyHandlers.verifySnapshotAndTransfer(this, custodySnapshot, custodyRequest, updatedAt);
       }
+      this.endSetAsideMessagesForBinding(current);
       this.receipt(null, 'conductor-handoff', {
         channelId, conductorId, repoKey, provider, handoffId,
         fromNativeId, fromGeneration, nativeId: input.nativeId, generation, intakeCutoff: intakeCutoff || undefined
