@@ -2523,6 +2523,7 @@ the packaged module. The packaged module stores questions and answers in private
 `decision-questions/` folders under `--canonical-state-root` when supplied, under
 `~/.config/discord-surface` when `--canonical-cli` points to the packaged module through a
 symbolic link, and under `--state-dir` otherwise. Its unanswered questions expire after 24 hours.
+The packaged store flushes each record and its containing directories before reporting it saved.
 An answer already saved can still be read after expiry. A pending question saves the full path
 to its module, so keep the previous package version at that path until its pending questions
 have ended, 24 hours by default.
@@ -2570,7 +2571,9 @@ thread is ready the answer is delivered once, by the decision recovery that runs
 reconciliation or by the pass that delivers held messages, and that hand-off settles the click.
 The Gateway gives route checking, settlement and verification 30 seconds total per attempt.
 If that expires, `status` reports the failed try and the existing retry schedule takes over.
-An interrupted store process may still finish settlement. A retry reads the saved winner.
+An answer the store accepted but did not confirm within those 30 seconds counts as not recorded.
+The Gateway sends SIGTERM on abort and SIGKILL if the same child is still running five seconds
+later. The child can finish settlement before it exits. A retry reads the saved winner.
 The Discord edit gets its own 30 seconds after recording. If it expires, the edit outcome is
 unknown and an edit already sent may still appear. The native hand-off keeps its own delivery rules.
 The click records delivery when the session acknowledges or replies, when restart recovery finds
