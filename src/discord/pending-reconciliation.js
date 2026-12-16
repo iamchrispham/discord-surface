@@ -21,12 +21,6 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
       const continueDelivery = qualifiedThread?.continueDelivery === true;
       let previousDelivery = qualifiedThread?.previousDelivery;
       const onDeliveryDeadline = qualifiedThread?.onDeliveryDeadline;
-      const recordDeliveryUnavailable = (messageId, error) => {
-        if (onDeliveryDeadline && recoveryKind(error) === CODEX_VALIDATION_KINDS.DEADLINE &&
-            getWorkMessage(messageId)?.state === MESSAGE_STATES.ACCEPTED &&
-            !this.state.hasMessageDispatchClaim(messageId)) return;
-        this.state.markObservationUnavailable(messageId, caughtError(error));
-      };
       const qualifiedThreadId = qualifiedThread?.threadId ?? qualifiedThread?.channel?.id;
       const selectedChannels = channelIds ? new Set(channelIds) : null;
       const selectedMessages = messageIds ? new Set(messageIds) : null;
@@ -294,7 +288,7 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
             if (!waiterAttached) continue;
             if (!ownedDelivery(message)) queueReconciliationRetry([message.id, ...deferredRetryMessageIds]);
           }
-          recordDeliveryUnavailable(message.id, error);
+          this.state.markObservationUnavailable(message.id, caughtError(error));
           continue;
         }
         if (!channel) {
@@ -420,7 +414,7 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
             }
           }
           block(message);
-          recordDeliveryUnavailable(message.id, error);
+          this.state.markObservationUnavailable(message.id, caughtError(error));
           continue;
         }
       }

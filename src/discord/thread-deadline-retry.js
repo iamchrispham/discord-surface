@@ -104,14 +104,14 @@ function createThreadDeadlineRetry(gateway, wait, report) {
     return true;
   }
 
-  function watchDelivery(id, entry, deadline) {
+  function watchDelivery(id, entry, deadline, signal) {
     const finished = Promise.withResolvers();
     const work = { ended: false, finished: finished.promise };
     entry.deliveryWork = work;
     return guardListener('thread retry delivery completion', () => {
       finished.resolve();
       if (entries.get(id) !== entry || entry.deliveryWork !== work) return;
-      if (Date.now() < deadline) {
+      if (!signal.aborted && Date.now() < deadline) {
         entry.deliveryWork = null;
         return;
       }
@@ -206,7 +206,7 @@ function createThreadDeadlineRetry(gateway, wait, report) {
         let remaining;
         try {
           const qualifiedThread = { threadId: id, channel: attempt.channel, binding: entry.binding,
-            watchDelivery: deadline => watchDelivery(id, entry, deadline),
+            watchDelivery: deadline => watchDelivery(id, entry, deadline, controller.signal),
             continueDelivery: deliveryPending, previousDelivery: deliveryPending ? entry.deliveryWork?.finished : undefined,
             retainNativeObservation: true, onDeliveryDeadline: () => { deliveryTimedOut = true; } };
           remaining = await gateway._reconcilePending(new Date().toISOString(), controller.signal, true, [id], null, undefined, qualifiedThread);
