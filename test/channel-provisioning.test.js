@@ -487,7 +487,7 @@ for (const explicit of [false, true]) {
     assert.deepEqual(f.posts, []);
     assert.deepEqual(f.provisionRecords(), { intents: [], receipts: [] });
     assert.deepEqual(f.readBinding(), f.seededBinding);
-    const recoveryId = /Run rebind with --channel-id (\d+)/i.exec(refusal?.message)?.[1];
+    const recoveryId = /Run discord-surface rebind with --channel-id (\d+).*retry discord-surface provision/i.exec(refusal?.message)?.[1];
     assert.equal(recoveryId, CHANNEL);
 
     f.channels.get(recoveryId).send = async () => ({ id: '123456789012345699', async delete() {} });

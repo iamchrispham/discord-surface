@@ -17,6 +17,7 @@ const nonCommands = [
   'src/cli/conductor-handoff.js handoff channel does not match the static conductor address',
   'src/cli/ordinary-handoff.js handoff channel does not match the ordinary binding',
   'src/discord/channel-provisioning.js provision marker exists under the wrong category',
+  'src/discord/channel-provisioning.js provision intent is unresolved. Rerun without --channel-id to find the matching provision marker, then use the reported --channel-id.',
   'src/discord/channel-provisioning.js provision intent is unresolved and has no reconciled Discord channel; use explicit --channel-id adoption before retrying',
   'src/discord/operator-town-hall.js post could not be sent',
   'src/native/prompts.ts agent-send --agent-presentation',
