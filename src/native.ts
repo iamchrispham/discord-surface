@@ -227,7 +227,7 @@ export async function dispatchAndObserve(
     : stored;
   let claimed: DispatchClaim;
   try {
-    const claim = logRefused(untilStored(() => state.claimDispatch(messageId), options));
+    const claim = logRefused(untilStored(() => state.claimDispatch(messageId, options.logger), options));
     claimed = claim instanceof Promise ? await claim : claim;
   } catch (error) {
     return reportOutcome({ status: 'rejected', message: state.getMessage(messageId), error: caughtError(error) });

@@ -89,7 +89,7 @@ interface ThreadStateOwner {
   holdsRefusedThread?(enrollment: ThreadEnrollment, binding: ThreadBinding): boolean;
   hasStagedRefusedMessages?(id: string, generation: number): boolean;
   finishRefusedMessages?(id: string, binding: ThreadBinding, agentToken: string | null, through: string | null,
-    finish: (through: string | null) => boolean): boolean;
+    finish: (through: string | null) => boolean, logger?: (line: string) => void): boolean;
   checkpointThread(id: string, coverage: string, binding: ThreadBinding, expectedEnrollment?: ThreadEnrollment | null): ThreadEnrollment | null;
   hasIntakeEvidence(id: string): boolean;
   retireDeletedThread(id: string): ThreadEnrollment | null;
@@ -141,6 +141,7 @@ export function isAutoEnrollableThread(state: Pick<ThreadStateOwner, 'getBinding
 interface HistoryMessage { id: string; [key: string]: unknown }
 interface ThreadGateway {
   state: ThreadStateOwner;
+  logger?: (line: string) => void;
   retireDeletedThread?: (id: string) => ThreadEnrollment | null;
   client: { user: unknown; channels: { fetch(id: string): Promise<ThreadChannel | null> } };
   recoveryTimeoutMs: number;
@@ -444,7 +445,7 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
           }
           return boundary(THREAD_STATES.READY, 'Thread history recovered', null, covered ?? after,
             startingLastSeenId, null, true)?.state === THREAD_STATES.READY;
-        });
+        }, line => gateway.logger?.(line));
     }
     if (!complete) {
       if (checkpointOnly) {

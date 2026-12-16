@@ -44,8 +44,9 @@ function keptMessage(row, threadId, generation) {
     event: event?.id === id && event.channelId === threadId ? event : null };
 }
 
-function finishRefusedMessages(state, threadId, binding, agentToken, through, finish) {
+function finishRefusedMessages(state, threadId, binding, agentToken, through, finish, logger) {
   const unreadable = [];
+  const setAside = [];
   const finished = state.transaction(() => {
     const route = state.getMessageRoute(threadId);
     if (!route?.enrollment || route.enrollment.state !== 'pending' ||
@@ -65,6 +66,7 @@ function finishRefusedMessages(state, threadId, binding, agentToken, through, fi
           ready: false, coverageId: event.id, expectedBinding: binding, agentToken, replayRefused: true
         });
         if (result.stale) throw new Error('Refused thread binding changed during history commit');
+        if (result.newSetAside) setAside.push(result);
       }
       if (id !== null && (covered === null || id > covered)) covered = id;
       state.db.prepare('DELETE FROM meta WHERE key=?').run(key);
@@ -74,6 +76,8 @@ function finishRefusedMessages(state, threadId, binding, agentToken, through, fi
     return finish(through ?? (covered !== null && (!cursor || covered > BigInt(cursor)) ? String(covered) : cursor));
   });
   for (const key of unreadable) console.warn(`Skipped unreadable kept message for thread ${threadId} at key ${key}`);
+  const { logSetAsideMessage } = require('../unreadable-message');
+  for (const result of setAside) logSetAsideMessage(result, logger);
   return finished;
 }
 

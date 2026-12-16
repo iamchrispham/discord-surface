@@ -1,6 +1,7 @@
 const { scheduleImmediate } = require('../scheduled-callback');
 const { caughtError, caughtText } = require('./recovery-fetch');
 const { HANDOFF_NOT_RUN } = require('./recovery-handoff');
+const { readMessageForWork } = require('../state/unreadable-message');
 
 function createLiveAttachmentRecoveryHandlers({ BindingError, recoveryKind, bindingIdentityMatches, AGENT_ATTACHMENT_RECOVERY_KINDS, CODEX_VALIDATION_KINDS, READINESS, THREAD_STATES }) {
   return {
@@ -144,7 +145,8 @@ function createLiveAttachmentRecoveryHandlers({ BindingError, recoveryKind, bind
         }
         // Transport recovery reports a failed pass as a result, so rethrow it for the hand-off to run the recovery again.
         if (recovery.error) throw recovery.error;
-        if (!this.state.getMessage(message.id)) {
+        const stored = readMessageForWork(this.state, message.id, { logger: this.logger });
+        if (!stored.message && !stored.setAside) {
           const retry = await this.retryPendingLiveAttachment(intakeChannelId);
           if (!retry.attempted) return HANDOFF_NOT_RUN;
         } else {
@@ -187,7 +189,8 @@ function createLiveAttachmentRecoveryHandlers({ BindingError, recoveryKind, bind
       }
       if (this.attachmentIntakeRetryPendingChannels.has(blockedChannelId)) {
         const pending = this.attachmentIntakeRetryMessages.get(blockedChannelId);
-        if (pending && this.state.getMessage(pending.message.id)) {
+        const stored = pending && readMessageForWork(this.state, pending.message.id, { logger: this.logger });
+        if (stored?.message || stored?.setAside) {
           this.attachmentIntakeRetryPendingChannels.delete(blockedChannelId);
           this.attachmentIntakeRetryMessages.delete(blockedChannelId);
         } else {
