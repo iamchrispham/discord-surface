@@ -474,8 +474,9 @@ async function decisionPresent(args, dependencies = {}) {
       "Its schema version is not this release's. Run decision-present from the release that runs this store's Gateway, or start this release's Gateway once to migrate an older store."]
   ]);
   let state;
+  let paths;
   try {
-    ({ state } = openState(args, { requireCurrentSchema: true }));
+    ({ state, paths } = openState(args, { requireCurrentSchema: true }));
   } catch (error) {
     const nextStep = error instanceof StateCorruptError && storeNextSteps.get(error.message);
     if (nextStep) throw new StateCorruptError(`${error.message}. ${nextStep}`, { cause: error });
@@ -492,6 +493,7 @@ async function decisionPresent(args, dependencies = {}) {
       canonical: {
         ...(args['canonical-cli'] ? { executable: required(args, 'canonical-cli') } : {}),
         ...(args['canonical-state-root'] ? { stateRoot: required(args, 'canonical-state-root') } : {}),
+        adapterStateDir: paths.stateDir,
         environment: dependencies.environment || process.env
       },
       fetchImpl: dependencies.fetchImpl,
