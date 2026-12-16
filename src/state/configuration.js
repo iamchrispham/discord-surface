@@ -2,6 +2,12 @@
 
 const { randomUUID } = require('node:crypto');
 
+const DECISION_RESEARCH_BUTTON = Object.freeze({ ON: 'on', OFF: 'off' });
+
+function effectiveDecisionResearchButton(config) {
+  return config.decisionResearchButton ?? DECISION_RESEARCH_BUTTON.ON;
+}
+
 function loadTownHallMeta() {
   return require('../../dist/state/town-hall-journal/held-children');
 }
@@ -11,7 +17,7 @@ function assertNotTownHall(state, channelId, BindingError) {
   if (room?.value === channelId) throw new BindingError('channel is configured as the town hall');
 }
 
-function createConfigurationHandlers({ assertText, BindingError }) { function setConfig(values) {
+function createConfigurationHandlers({ assertText, BindingError }) { function setConfig(values, { initializeDecisionResearchButton = false } = {}) {
     const allowed = ['operatorId', 'guildId', 'secretFile', 'codexCategoryId', 'claudeCategoryId'];
     const current = this.getConfig();
     const merged = { ...current };
@@ -23,11 +29,16 @@ function createConfigurationHandlers({ assertText, BindingError }) { function se
       if (!merged[key]) throw new BindingError(`surface is not configured: missing ${key}`);
     }
     const townHall = values.townHallChannelId;
+    const researchButton = values.decisionResearchButton;
+    if (researchButton !== undefined && !Object.values(DECISION_RESEARCH_BUTTON).includes(researchButton)) {
+      throw new BindingError('--decision-research-button must be on or off');
+    }
     if (townHall !== undefined && townHall !== 'none' && (typeof townHall !== 'string' || !/^\d{1,20}$/.test(townHall))) {
       throw new BindingError('town hall channel ID must be a Discord channel ID or none');
     }
     return this.transaction(() => {
-      const previous = current.townHallChannelId || townHall !== undefined ? this.getConfig() : current;
+      const readCurrentConfig = current.townHallChannelId || townHall !== undefined || initializeDecisionResearchButton;
+      const previous = readCurrentConfig ? this.getConfig() : current;
       if (townHall === 'none') delete merged.townHallChannelId;
       else if (townHall !== undefined) merged.townHallChannelId = townHall;
       else if (previous.townHallChannelId) merged.townHallChannelId = previous.townHallChannelId;
@@ -37,6 +48,11 @@ function createConfigurationHandlers({ assertText, BindingError }) { function se
         throw new BindingError('town hall channel is already bound to a session');
       }
       const stmt = this.db.prepare('INSERT INTO config(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value');
+      const firstConfigure = initializeDecisionResearchButton && Object.keys(previous).length === 0;
+      const newResearchButton = researchButton ?? (firstConfigure ? DECISION_RESEARCH_BUTTON.OFF : undefined);
+      if (newResearchButton !== undefined) stmt.run('decisionResearchButton', newResearchButton);
+      const savedResearchButton = newResearchButton ?? previous.decisionResearchButton;
+      if (savedResearchButton !== undefined) merged.decisionResearchButton = savedResearchButton;
       for (const [key, value] of Object.entries(merged)) if (allowed.includes(key)) stmt.run(key, value);
       if (channelId && (channelId !== previous.townHallChannelId || previous.guildId !== merged.guildId ||
           previous.operatorId !== merged.operatorId)) {
@@ -66,6 +82,8 @@ function requireConfig() {
   } return { setConfig, getConfig, requireConfig }; }
 
 module.exports = {
+  DECISION_RESEARCH_BUTTON,
+  effectiveDecisionResearchButton,
   createConfigurationHandlers,
   get TOWN_HALL_POSITION_KEY() { return loadTownHallMeta().TOWN_HALL_POSITION_KEY; },
   assertNotTownHall

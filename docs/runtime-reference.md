@@ -2676,8 +2676,16 @@ A refused second presentation says whether the earlier buttons were posted. A re
 buttons were not sent cannot be presented again under the same request ID, because its
 presentation keeps the outcome of its one send.
 
+The first `configure` on a fresh store turns off the extra `research` button. Stores configured
+before this setting keep the button. Pass `--decision-research-button on` or
+`--decision-research-button off` with the usual `configure` flags to change it. Later runs of
+`configure` keep the setting unless you pass the flag. `status` shows the saved value in
+`config.decisionResearchButton`. On an existing setup, an absent field means the extra button
+is on. An explicit `research` entry in a request keeps its place and wording at either setting.
+Previously presented questions keep their original menu.
+
 The request must be a regular JSON file of at most 64 KiB. The complete canonical menu,
-including any research option added by its owner, must fit one Discord message and no more than
+including any extra research button, must fit one Discord message and no more than
 25 buttons. Answer keys and consequences are not truncated. Question identity and question
 generation are owner-assigned and are not accepted in the request file. The numeric binding
 generation is separate.
