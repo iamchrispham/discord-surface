@@ -719,13 +719,15 @@ The note gives one of three actions.
 - **Restore the original transcript.** If available, put it back at the listed root. If the session is gone, no recover command settles an already-submitted message.
 The Gateway retries automatically and restores the ordinary guidance when a search finishes without finding the file.
 
-When recovery cannot record an answer from a deleted thread, both `status` and `status --all`
-include it in `failedDeletedDecisionAnswers` while the click's original binding is active.
+When a button answer cannot be recorded, both `status` and `status --all` include it in
+`failedDeletedDecisionAnswers` while the click's original binding is active. The list covers
+questions in channels, live threads and deleted threads.
 Both commands omit failure rows with no saved binding or that cannot be read. Recovery removes
 those rows without logging that the binding ended.
-Each entry gives the interaction, thread and parent channel IDs, the deletion time, the first
-failure time, the failed try count and the last error. Hidden characters in errors are escaped,
-and long errors are shortened. Once a parent notice is attempted, `noticeStatus` shows
+Each entry gives the interaction ID, the question channel as `threadId`, its binding channel as
+`parentChannelId`, the first failure time, the failed try count and the last error. `threadDeletedAt`
+is null until a thread is deleted. Hidden characters in errors are escaped, and long errors
+are shortened. After a notice attempt, `noticeStatus` shows
 `posted`, `retrying`, `exhausted` or `unknown`. An unreadable notice reservation shows
 `unreadable` while the failed click remains visible. The click does not block rebind or unbind.
 
@@ -2002,7 +2004,8 @@ a run that fails after more than a minute also starts it over. Stop drops the qu
 startup's recovery owns the work. A click saved while a decision recovery for its channel is
 already running gets its own run on the hand-off once that recovery ends.
 
-Each click in a deleted thread has its own retry clock. After a failure, the delay starts at
+An admitted click gets a retry when its answer cannot be recorded, including refusals and errors.
+Each owed answer has its own backoff on the shared clock. After a failure, the delay starts at
 1 second and doubles to 60 seconds. The failure count survives a Gateway restart. A due try that
 throws still counts if the clock moves backward during the try. A binding read error during the
 retry wait leaves the count unchanged. The log names the click and thread on first failure,
@@ -2014,20 +2017,21 @@ A waiting click keeps its due time and can run when the earlier attempt ends. Th
 starts when a failed attempt ends. Gateway stop aborts and waits for attempts in flight, including
 steps that finish after receiving the abort.
 
-The first notice is due one minute after the first failed answer attempt. The answer notice
-schedule can send it to the deleted thread's parent while an answer attempt is still in flight.
-If the Gateway is offline, the notice stays pending until it can send:
+The first notice is due one minute after the first failed answer attempt if the answer is still
+unrecorded. The schedule sends it where the question was posted. For a deleted thread it sends
+to the original parent channel and adds the deletion to the notice. The notice can go out while
+an answer attempt is still in flight. If the Gateway is offline, the notice stays pending:
 
-> Discord thread X was deleted. Your answer has not been recorded yet. The Gateway will keep
-> trying. The question stays open until your answer is recorded.
+> Your answer has not been recorded yet. The Gateway will keep trying. The question stays open
+> until your answer is recorded.
 
-The notice includes the thread ID and leaves out the answer, the button label and mentions.
-Parent lookup and posting run beside answer recovery, so every click keeps its retry schedule.
+The deleted-thread notice includes the thread ID. All notices omit the answer, the button label
+and mentions. Channel lookup and posting run alongside answer recovery.
 Only one notice attempt per click can run at a time. On stop, the Gateway aborts the parent lookup
 and waits for it to end. A lookup interrupted before posting leaves the try available. If stop
 interrupts a send after the request starts, the Gateway waits for it to settle and saves an unknown
 outcome when delivery could not be confirmed.
-If the parent refuses it, the schedule can try again up to a total of five attempts.
+If Discord confirms it was not sent, the schedule can try again up to a total of five attempts.
 An unknown post outcome ends those attempts because the notice may already be visible.
 An unreadable reservation also suppresses another post. Recovery logs unreadable reservations
 at most once per pass and continues with other clicks.

@@ -52,7 +52,7 @@ import {
   text,
   winnerSource
 } from './reducer';
-import { clearRecordedDecisionFailure } from './deleted-answer-failures';
+import { clearRecordedDecisionFailure, markDecisionFailureThreadDeleted } from './deleted-answer-failures';
 import { endedAnswerIds } from './ended-answer-notice';
 
 const DELETED_THREAD_PROJECTION_REASON = 'Discord thread was deleted before the button edit could be confirmed';
@@ -206,6 +206,7 @@ function recordRetiredClick(state: DecisionStateStore, click: DecisionClick): vo
   writeProjectionOutcome(state, click, DECISION_TRANSPORT_OUTCOMES.UNKNOWN,
     DELETED_THREAD_PROJECTION_REASON, true);
   append(state, DECISION_RECEIPT_KINDS.THREAD_RETIREMENT, { interactionId: click.interactionId });
+  markDecisionFailureThreadDeleted(state, click.interactionId);
 }
 
 function retiredThreadAnswers(state: DecisionStateStore, { retired, presentations }: Snapshot): RetiredDecisionAnswer[] {
@@ -499,7 +500,7 @@ export function createDecisionHandlers(): DecisionHandlers {
           const native = queueNativeReturnInTransaction(state, id);
           if (!native.accepted && !native.duplicate) throw new DecisionError('materialized winner native return admission failed');
         }
-        const recordedFailureLine = result.materialized && click.state === DECISION_STATES.TERMINAL
+        const recordedFailureLine = result.materialized
           && clearRecordedDecisionFailure(state, id);
         return { accepted: true, click: mutableClickOutput(clickFor(state, id) as MutableClick),
           ...(recordedFailureLine ? { recordedFailureLine } : {}) };

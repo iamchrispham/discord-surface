@@ -1,5 +1,7 @@
 const { HAND_OFF, retiredAnswerHandOff, deletedDecisionThread, recordLateHandOff, recordLateDecisionAccept, deletedAnswerReceived,
   hasDispatchUncertainty } = require('./decision-failure-notice');
+const { listOwedDecisionAnswerIds } = require('../../dist/state/decision/deleted-answer-failures');
+const { owesDeletedAnswer } = require('../../dist/state/decision/reducer');
 
 function createMessageDispatchHandlers({
   BindingError, StaleGenerationError, AuthorizationError, MESSAGE_STATES, READINESS,
@@ -241,13 +243,20 @@ function createMessageDispatchHandlers({
     }
   },
 
-  decisionRecoveryWork(channelIds, retiredOnly = false) {
+  decisionRecoveryWork(channelIds, retiredOnly = false, retryHas) {
     // Hold the write lock while applying answer evidence against the shared journal snapshot.
     return this.transaction(() => {
       const unreadable = [];
       const { pending, retired } = this.listDecisionRecoveryClicks();
-      if (retiredOnly) return { pending: [], retired };
+      const candidates = pending.filter(owesDeletedAnswer);
+      const ids = candidates.length ? listOwedDecisionAnswerIds(this) : null;
+      const owed = ids ? candidates.filter(click => ids.has(click.interactionId) || retryHas?.(click.interactionId)).map(click => ({
+        click, threadDeletedAt: null, presentation: this.getDecisionPresentation(click.presentationId)
+      })) : [];
+      if (retiredOnly) return { pending: [], retired, owed };
+      const owedIds = new Set(owed.map(({ click }) => click.interactionId));
       const remaining = pending.filter(click => {
+        if (owedIds.has(click.interactionId)) return false;
         if (channelIds && !channelIds.has(click.channelId) && !channelIds.has(click.binding.channelId)) return false;
         if (!click.nativeReturn) return true;
         const binding = this.getBinding(click.binding.channelId);
@@ -257,7 +266,7 @@ function createMessageDispatchHandlers({
         settleAnswerHandOff(this, message, message.state, { click, reportUnreadable: false });
         return !click.projectionOutcome;
       });
-      return { pending: remaining, retired };
+      return { pending: remaining, retired, owed };
     });
   },
 

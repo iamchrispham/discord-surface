@@ -50,6 +50,7 @@ function createDeletedAnswerRetry(run, logger, attempts) {
   }
 
   return {
+    has(id) { return waiting.has(id); },
     ready(id) { return !waiting.has(id) || waiting.get(id).due <= Date.now(); },
     defer(id) {
       if (!waiting.has(id)) waiting.set(id, { due: Date.now(), delay: 0 });

@@ -1,0 +1,290 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
+const test = require('node:test');
+const { ChannelType } = require('discord.js');
+const canonical = require('../src/decision-canonical');
+const { DiscordGateway } = require('../src/discord');
+const { encodeDecisionCustomId } = require('../src/discord-interaction');
+const { SurfaceState } = require('../src/state');
+const { fixture, closeFixture, canonicalRoute, presentation } = require('./decision-state-fixture');
+
+const START = 1_765_000_000_000;
+const HOUR = 3_600_000;
+const THREAD = '76901';
+const PARENT = 'channel';
+const ID = '76902';
+const FAILURE_KEY = 'deleted-decision-answer-failure:' + ID;
+const NOTICE_KEY = 'unrecorded-decision-answer-notice:' + ID;
+const { CANONICAL_OPERATIONS: OPS, CANONICAL_RUN_STATUSES: RUN } = canonical;
+const good = payload => ({ status: RUN.COMPLETE, payload: { ok: true, ...payload } });
+const refused = { status: RUN.COMPLETE, payload: { ok: false } };
+
+function setup(t, { channel = THREAD, initialFailure = null } = {}) {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: START });
+  const f = fixture();
+  const events = { attempts: [], callbacks: [], posts: [], logs: [], projected: [] };
+  let failure = initialFailure;
+  let heldLookup;
+  const gateways = [];
+  t.after(async () => {
+    heldLookup?.resolve();
+    for (const gateway of gateways) await gateway.stop();
+    closeFixture(f);
+  });
+
+  t.mock.method(canonical, 'resolveCanonicalRoute', async ({ executable, stateRoot, environment }) => {
+    events.attempts.push(Date.now() - START);
+    if (failure === 'throw') throw new Error('simulated answer store error');
+    const telegramRoot = environment.TELEGRAM_ROOT;
+    return { replay: { executable, stateRoot, telegramRoot: failure === 'route' ? telegramRoot + '/moved' : telegramRoot, environment } };
+  });
+  t.mock.method(canonical, 'runCanonicalOperation', async (_route, op, input) => {
+    if (op === OPS.SETTLE) {
+      if (failure === 'settle') return refused;
+      if (failure === 'claim') return good({ winner: { source: 'claim', materialized: false },
+        canonical_reference: { qid: input.qid, question_generation: input.generation, evidence_name: 'claim.json' } });
+      return good({});
+    }
+    if (failure === 'read') return refused;
+    const record = { qid: input.qid, question_generation: input.generation, target: 'run:769', answer: 'approve' };
+    return good({ ...record, answer: failure === 'invalid' ? {} : record, operation: OPS.READ,
+      evidence_name: 'answer.json', source: 'current' });
+  });
+
+  function start() {
+    const state = f.state;
+    const imported = state.importDecisionWinner.bind(state);
+    t.mock.method(state, 'importDecisionWinner', (id, result) => {
+      if (failure === 'claim' && !result.materialized || failure === 'import' && result.materialized) {
+        return { accepted: false, reason: 'simulated write refusal', click: state.getDecisionClick(id) };
+      }
+      return imported(id, result);
+    });
+    const client = Object.assign(new EventEmitter(), {
+      user: { id: 'bot' }, application: { id: 'application' }, async destroy() {},
+      channels: { async fetch(id) {
+        if (id === THREAD && heldLookup) {
+          heldLookup.started.resolve();
+          await heldLookup.promise;
+        }
+        const isThread = id === THREAD;
+        if (!isThread && id !== PARENT) throw new Error('unexpected fixture channel');
+        return {
+          id, guildId: 'guild', parentId: isThread ? PARENT : null,
+          type: isThread ? ChannelType.PublicThread : ChannelType.GuildText,
+          isThread: () => isThread, permissionsFor: () => ({ has: () => true }),
+          async send(payload) {
+            events.posts.push({ id, at: Date.now() - START, content: payload.content });
+            return { id: 'notice-769' };
+          }
+        };
+      } }
+    });
+    const gateway = new DiscordGateway({ state, client, providers: {}, logger: line => events.logs.push(line),
+      interactionFetch: async (_url, { body }) => {
+        events.callbacks.push(JSON.parse(body));
+        return { ok: true, status: 204, body: { async cancel() {} } };
+      }
+    });
+    t.mock.method(gateway, 'projectDecisionMessage', async ({ click }) => { events.projected.push(click.interactionId); });
+    gateway.started = gateway.ready = gateway.transportReady = true;
+    gateways.push(gateway);
+    return gateway;
+  }
+
+  function register() {
+    if (channel !== PARENT) {
+      f.state.enrollThread({ threadId: channel, parentChannelId: PARENT, guildId: 'guild', adoptionCutoff: '100' },
+        f.state.getBinding(PARENT));
+    }
+    const p = presentation(f.state, { channelId: channel, qid: 'question-769', target: 'run:769',
+      canonicalRoute: canonicalRoute(f.dir, '769'), content: 'Synthetic question' });
+    assert.equal(f.state.registerDecisionPresentation(p).created, true);
+    f.state.recordDecisionPresentationOutcome(p.presentationId, 'sent', 'message-769');
+    return { type: 3, id: ID, applicationId: 'application', guildId: 'guild', channelId: channel,
+      token: 'simulated-token', user: { id: 'operator' }, message: { id: 'message-769' }, componentType: 2,
+      customId: encodeDecisionCustomId(p.presentationId, 0), createdTimestamp: START };
+  }
+
+  return { f, events, start, register, repair() { failure = null; }, holdThreadLookup() {
+    heldLookup = { ...Promise.withResolvers(), started: Promise.withResolvers() };
+    return heldLookup;
+  } };
+}
+
+const turn = () => new Promise(resolve => setImmediate(resolve));
+async function drain(gateway) {
+  await turn();
+  await gateway.decisionRecoveryPromise;
+  await Promise.all([...gateway.inFlight]);
+  await turn();
+}
+async function tick(t, gateway, ms) {
+  t.mock.timers.tick(ms);
+  await drain(gateway);
+}
+
+const row = (state, key = FAILURE_KEY) => JSON.parse(state.db.prepare('SELECT value FROM meta WHERE key=?').get(key)?.value ?? 'null');
+const entered = events => events.logs.filter(line => line.includes('answer not recorded:'));
+const notice = 'Your answer has not been recorded yet. The Gateway will keep trying. The question stays open until your answer is recorded.';
+
+async function status(t, f, ...args) {
+  const saved = process.argv;
+  const output = [];
+  const stdout = t.mock.method(process.stdout, 'write', chunk => { output.push(String(chunk)); return true; });
+  try {
+    process.argv = [...saved.slice(0, 2), 'status', '--state-dir', f.dir, '--db', f.dbPath, ...args];
+    await require('../src/cli').main();
+    return JSON.parse(output.join('')).failedDeletedDecisionAnswers;
+  } finally {
+    process.argv = saved;
+    stdout.mock.restore();
+  }
+}
+
+for (const [name, error] of [
+  ['route', 'route does not match'],
+  ['settle', 'refused settlement'],
+  ['claim', 'Could not save the answer claim'],
+  ['read', 'did not return a valid answer'],
+  ['invalid', 'returned an invalid answer'],
+  ['import', 'Could not save the answer ('],
+  ['throw', 'simulated answer store error']
+]) {
+  test('live thread keeps and repairs ' + name, async t => {
+    const s = setup(t, { initialFailure: name });
+    const event = s.register();
+    const gateway = s.start();
+    await gateway.startDecisionRecovery();
+    gateway.client.emit('interactionCreate', event);
+    await drain(gateway);
+    assert.equal(row(s.f.state)?.failedTries, 1, 'admitted click is kept as owed');
+    assert.equal(entered(s.events).length, 1);
+    assert.ok(entered(s.events)[0].includes(error), entered(s.events)[0]);
+    assert.deepEqual(s.events.callbacks, [{ type: 6 }]);
+    assert.deepEqual(gateway.recoveryHandoff.keys(), []);
+    for (const args of [[], ['--all']]) {
+      const [failure] = (await status(t, s.f, ...args)) ?? [];
+      assert.equal(failure?.interactionId, ID);
+      assert.deepEqual([failure.threadId, failure.threadDeletedAt, failure.failedTries], [THREAD, null, 1]);
+    }
+    await tick(t, gateway, 999);
+    assert.deepEqual(s.events.attempts, [0]);
+    s.repair();
+    await tick(t, gateway, 1);
+    assert.deepEqual(s.events.attempts, [0, 1000]);
+    assert.equal(s.f.state.getDecisionClick(ID).canonical?.answer, 'approve');
+    assert.equal(row(s.f.state), null);
+    assert.equal(await status(t, s.f), undefined);
+    assert.equal(entered(s.events).length, 1);
+    assert.deepEqual(s.events.projected, [ID]);
+    await tick(t, gateway, 60_000);
+    assert.deepEqual(s.events.attempts, [0, 1000]);
+    assert.deepEqual(s.events.posts, []);
+    assert.equal(row(s.f.state, NOTICE_KEY), null);
+  });
+}
+
+for (const channel of [THREAD, PARENT]) {
+  test('one notice after a minute in ' + channel, async t => {
+    const s = setup(t, { channel, initialFailure: 'route' });
+    const event = s.register();
+    const gateway = s.start();
+    await gateway.startDecisionRecovery();
+    await gateway.handleInteraction(event);
+    for (const delay of [1000, 2000, 4000, 8000, 16000, 29000 - 1]) await tick(t, gateway, delay);
+    assert.deepEqual(s.events.posts, []);
+    await tick(t, gateway, 1);
+    assert.deepEqual(s.events.posts, [{ id: channel, at: 60_000, content: notice }]);
+    await tick(t, gateway, 3000);
+    await tick(t, gateway, HOUR);
+    assert.equal(s.events.posts.length, 1);
+    assert.equal(row(s.f.state, NOTICE_KEY)?.state, 'posted');
+  });
+}
+
+test('a deletion during notice lookup keeps the same debt and sends only to the original parent', async t => {
+  const s = setup(t, { initialFailure: 'route' });
+  const event = s.register();
+  const gateway = s.start();
+  await gateway.startDecisionRecovery();
+  await gateway.handleInteraction(event);
+  assert.equal(row(s.f.state)?.firstFailedAt, START);
+  const lookup = s.holdThreadLookup();
+  t.mock.timers.tick(60_000);
+  await lookup.started.promise;
+  gateway.retireDeletedThread(THREAD);
+  assert.equal(row(s.f.state).firstFailedAt, START);
+  assert.notEqual(row(s.f.state).threadDeletedAt, null);
+  lookup.resolve();
+  await drain(gateway);
+  await tick(t, gateway, 1000);
+  assert.deepEqual(s.events.posts.map(({ id, content }) => [id, content]),
+    [[PARENT, 'Discord thread ' + THREAD + ' was deleted. ' + notice]]);
+});
+
+test('restart keeps the first failure time and the same minute notice', async t => {
+  const s = setup(t, { initialFailure: 'route' });
+  const event = s.register();
+  const gateway = s.start();
+  await gateway.startDecisionRecovery();
+  await gateway.handleInteraction(event);
+  assert.equal(row(s.f.state)?.firstFailedAt, START);
+  await tick(t, gateway, 30_000);
+  await gateway.stop();
+  s.f.state.close();
+  s.f.state = new SurfaceState(s.f.dbPath);
+  const replacement = s.start();
+  await replacement.startDecisionRecovery();
+  await drain(replacement);
+  assert.equal(row(s.f.state).firstFailedAt, START);
+  await tick(t, replacement, 29_999);
+  assert.deepEqual(s.events.posts, []);
+  await tick(t, replacement, 1);
+  assert.deepEqual(s.events.posts, [{ id: THREAD, at: 60_000, content: notice }]);
+});
+
+test('an immediate answer needs no failed row, failure log, retry, or notice', async t => {
+  const s = setup(t);
+  const event = s.register();
+  const gateway = s.start();
+  await gateway.startDecisionRecovery();
+  await gateway.handleInteraction(event);
+  assert.equal(s.f.state.getDecisionClick(ID).canonical?.answer, 'approve');
+  assert.deepEqual(s.events.callbacks, [{ type: 6 }]);
+  assert.deepEqual(s.events.projected, [ID]);
+  assert.equal(row(s.f.state), null);
+  assert.deepEqual(entered(s.events), []);
+  await tick(t, gateway, HOUR);
+  assert.deepEqual(s.events.attempts, [0]);
+  assert.deepEqual(s.events.posts, []);
+});
+
+test('idle hour counts SQL and timer firings with no owed answers', async t => {
+  const s = setup(t);
+  let sql = 0;
+  let timers = 0;
+  const { db } = s.f.state;
+  const prepare = db.prepare.bind(db);
+  const exec = db.exec.bind(db);
+  t.mock.method(db, 'prepare', query => new Proxy(prepare(query), {
+    get(statement, method) {
+      if (!['all', 'get', 'run'].includes(method)) return Reflect.get(statement, method);
+      return (...args) => { sql++; return statement[method](...args); };
+    }
+  }));
+  t.mock.method(db, 'exec', query => { sql++; return exec(query); });
+  const set = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (run, delay, ...args) =>
+    set((...input) => { timers++; return run(...input); }, delay, ...args));
+  const gateway = s.start();
+  await gateway.startDecisionRecovery();
+  await drain(gateway);
+  sql = 0;
+  timers = 0;
+  await tick(t, gateway, HOUR);
+  t.diagnostic(JSON.stringify({ idleHour: { sql, timers } }));
+  assert.deepEqual({ sql, timers }, { sql: 0, timers: 0 });
+});

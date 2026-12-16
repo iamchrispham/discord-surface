@@ -4,7 +4,7 @@ import { activeBindingMatches, bindingIdentity, parseJson, validText, type Bindi
 import { ANSWER_NOTICE_OUTCOMES, type AnswerNoticeOutcome } from './answer-notice-outcome';
 import { hasEndedAnswer, recordEndedAnswerInTransaction } from './ended-answer-notice';
 import { answerIsRecorded, materializedAnswerExists } from './journal-reads';
-import { DECISION_RECEIPT_KINDS, type DecisionBinding, type DecisionClick, type DecisionRecoveryClicks, type DecisionStateStore, type RetiredDecisionAnswer } from './types';
+import { DECISION_RECEIPT_KINDS, type DecisionAnswerAttempt, type DecisionBinding, type DecisionClick, type DecisionRecoveryClicks, type DecisionStateStore } from './types';
 
 const { noticeWait } = require('../../../src/state/notice-retries') as {
   noticeWait(state: DecisionStateStore, destination: string): number;
@@ -36,6 +36,7 @@ interface Notice {
 }
 
 type NoticeRetirementStore = DecisionStateStore & {
+  getDecisionClick(id: string): DecisionClick | null;
   listOwedFailureNoticeIds(options: { messageIds: string[]; includeUnsettledParent: true }): string[];
   listDecisionRecoveryClicks(): DecisionRecoveryClicks;
 };
@@ -45,7 +46,7 @@ interface Failure {
   threadId: string;
   parentChannelId: string;
   binding?: BindingIdentity;
-  threadDeletedAt: string;
+  threadDeletedAt: string | null;
   firstFailedAt: number;
   failedTries: number;
   lastError: string;
@@ -71,7 +72,7 @@ function failureFrom(value: unknown): Failure | null {
   try {
     const row = JSON.parse(value);
     if (typeof row?.interactionId !== 'string' || typeof row.threadId !== 'string' ||
-      typeof row.parentChannelId !== 'string' || typeof row.threadDeletedAt !== 'string' ||
+      typeof row.parentChannelId !== 'string' || (row.threadDeletedAt !== null && typeof row.threadDeletedAt !== 'string') ||
       (row.binding !== undefined && row.binding?.channelId !== row.parentChannelId) ||
       !Number.isFinite(row.firstFailedAt) || Math.abs(row.firstFailedAt) > 8.64e15 ||
       !Number.isSafeInteger(row.failedTries) || row.failedTries < 1 || typeof row.lastError !== 'string' ||
@@ -91,12 +92,13 @@ export function decisionFailureText(error: unknown): string {
   return displayed || 'Unknown error';
 }
 
-function identifies(failure: Pick<Failure, 'interactionId' | 'threadId'>): string {
-  return `Decision click ${failure.interactionId} in deleted thread ${failure.threadId}`;
+export function decisionFailureLocation(failure: Pick<Failure, 'threadId' | 'parentChannelId'> & { threadDeletedAt?: string | null }): string {
+  if (failure.threadDeletedAt !== null) return `deleted thread ${failure.threadId}`;
+  return failure.threadId === failure.parentChannelId ? `channel ${failure.threadId}` : `thread ${failure.threadId}`;
 }
 
-function deletedAnswerRetirement(interactionId: string, threadId: string): DeletedAnswerRetirement {
-  return { interactionId, line: `${identifies({ interactionId, threadId })}: recovery ended because its binding was replaced or removed` };
+function identifies(failure: Pick<Failure, 'interactionId' | 'threadId' | 'parentChannelId' | 'threadDeletedAt'>): string {
+  return `Decision click ${failure.interactionId} in ${decisionFailureLocation(failure)}`;
 }
 
 function duration(failure: Failure, now: number): string {
@@ -162,11 +164,13 @@ function activeNoticeAttempt(state: DecisionStateStore, id: string, attempt: num
     notice.state === NOTICE_STATE.RESERVED ? notice : null;
 }
 
-export function authorizeUnrecordedAnswerNotice(state: DecisionStateStore, id: string, attempt: number): boolean {
+export function authorizeUnrecordedAnswerNotice(state: DecisionStateStore, id: string, attempt: number, liveDestination?: boolean): boolean {
   return state.transaction(() => {
     const notice = activeNoticeAttempt(state, id, attempt);
     return !!notice && noticeBindingCurrent(state, notice.binding) &&
-      !hasEndedAnswer(state, id) && !answerIsRecorded(state, id) && noticeWait(state, notice.binding.channelId) <= Date.now();
+      !hasEndedAnswer(state, id) && !answerIsRecorded(state, id) &&
+      (liveDestination === undefined || (readFailure(state, id)?.threadDeletedAt === null) === liveDestination) &&
+      noticeWait(state, notice.binding.channelId) <= Date.now();
   });
 }
 
@@ -208,28 +212,56 @@ function clearStaleFailure(state: DecisionStateStore, key: string, failure: Fail
   }
 }
 
-function endAnswerInTransaction(state: DecisionStateStore, interactionId: string, threadId: string,
-  binding: BindingIdentity, now: number): DeletedAnswerRetirement | null {
+function endAnswerInTransaction(state: DecisionStateStore, click: DecisionClick, threadDeletedAt: string | null,
+  now: number): DeletedAnswerRetirement | null {
+  const { interactionId, channelId: threadId, binding } = click;
+  const target = { interactionId, threadId, parentChannelId: binding.channelId, guildId: binding.guildId,
+    ...(threadDeletedAt === null ? { threadDeletedAt } : {}) };
   const inserted = recordEndedAnswerInTransaction(state,
-    { interactionId, threadId, parentChannelId: binding.channelId, guildId: binding.guildId }, now);
+    target, now);
   state.db.prepare('DELETE FROM meta WHERE key=?').all(PREFIX + interactionId);
   clearUnrecordedAnswerNotice(state, interactionId);
-  return inserted ? deletedAnswerRetirement(interactionId, threadId) : null;
+  return inserted ? { interactionId, line: `${identifies({ ...target, threadDeletedAt })}: recovery ended because its binding was replaced or removed` } : null;
 }
 
-function endStaleClickInTransaction(state: DecisionStateStore, click: DecisionClick, now: number): DeletedAnswerRetirement | null {
+function endStaleClickInTransaction(state: DecisionStateStore, click: DecisionClick, now: number,
+  threadDeletedAt = retiredAt(state, click.interactionId)): DeletedAnswerRetirement | null {
   if (activeBindingMatches(state.getBinding(click.binding.channelId), click.binding) ||
       answerIsRecorded(state, click.interactionId)) return null;
-  return endAnswerInTransaction(state, click.interactionId, click.channelId, click.binding, now);
+  return endAnswerInTransaction(state, click, threadDeletedAt, now);
 }
 
 export function endDeletedAnswerRecovery(state: DecisionStateStore, click: DecisionClick, now: number): DeletedAnswerRetirement | null {
   return state.transaction(() => endStaleClickInTransaction(state, click, now));
 }
 
-export function recordDeletedAnswerFailure(state: DecisionStateStore, answer: RetiredDecisionAnswer, error: unknown,
+function retiredAt(state: DecisionStateStore, id: string): string | null {
+  const [row] = state.db.prepare(`SELECT created_at FROM receipts WHERE kind=?
+    AND CASE WHEN json_valid(detail) THEN json_extract(detail,'$.interactionId')=? END
+    ORDER BY id DESC LIMIT 1`).all<{ created_at: string }>(DECISION_RECEIPT_KINDS.THREAD_RETIREMENT, id);
+  return row?.created_at ?? null;
+}
+
+function readFailure(state: DecisionStateStore, id: string): Failure | null {
+  const [row] = state.db.prepare('SELECT value FROM meta WHERE key=?').all(PREFIX + id);
+  return failureFrom(row?.value);
+}
+
+export function markDecisionFailureThreadDeleted(state: DecisionStateStore, id: string): void {
+  const failure = readFailure(state, id);
+  if (failure?.threadDeletedAt !== null) return;
+  state.db.prepare('UPDATE meta SET value=? WHERE key=?')
+    .all(JSON.stringify({ ...failure, threadDeletedAt: retiredAt(state, id) }), PREFIX + id);
+}
+
+export function listOwedDecisionAnswerIds(state: DecisionStateStore): Set<string> {
+  return new Set(state.db.prepare('SELECT substr(key, ?) AS id FROM meta WHERE key GLOB ?')
+    .all<{ id: string }>(PREFIX.length + 1, PREFIX + '*').map(row => row.id));
+}
+
+export function recordDeletedAnswerFailure(state: DecisionStateStore, answer: DecisionAnswerAttempt, error: unknown,
   now: number): DeletedAnswerFailureReport {
-  const { click, threadDeletedAt } = answer;
+  const { click } = answer;
   const { interactionId, channelId: threadId } = click;
   const parentChannelId = click.binding.channelId;
   const key = PREFIX + interactionId;
@@ -238,11 +270,12 @@ export function recordDeletedAnswerFailure(state: DecisionStateStore, answer: Re
     if (answerIsRecorded(state, interactionId)) {
       return { owed: false, line: null };
     }
-    const [row] = state.db.prepare('SELECT value FROM meta WHERE key=?').all(key);
-    const saved = failureFrom(row?.value);
+    const saved = readFailure(state, interactionId);
+    const threadDeletedAt = answer.threadDeletedAt ?? saved?.threadDeletedAt ??
+      (threadId !== parentChannelId ? retiredAt(state, interactionId) : null);
     const binding = state.getBinding(parentChannelId);
     if (!activeBindingMatches(binding, click.binding)) {
-      const retirement = endAnswerInTransaction(state, interactionId, threadId, click.binding, now);
+      const retirement = endAnswerInTransaction(state, click, threadDeletedAt, now);
       return { owed: false, line: null, bindingEnded: true, retirement };
     }
     const old = activeBindingMatches(binding, saved?.binding) ? saved : null;
@@ -339,10 +372,10 @@ export function retireDeletedAnswerFailures(state: NoticeRetirementStore, channe
     const failures = new Map(rows.map(row => [row.key, row]));
     if (state.db.prepare('SELECT 1 FROM receipts WHERE kind=? LIMIT 1')
       .all(DECISION_RECEIPT_KINDS.THREAD_RETIREMENT).length) {
-      for (const { click } of state.listDecisionRecoveryClicks().retired) {
+      for (const { click, threadDeletedAt } of state.listDecisionRecoveryClicks().retired) {
         const key = PREFIX + click.interactionId;
         if (channelId === undefined ? !failures.has(key) : click.binding.channelId !== channelId) continue;
-        const retirement = endStaleClickInTransaction(state, click, now);
+        const retirement = endStaleClickInTransaction(state, click, now, threadDeletedAt);
         if (retirement) {
           retired.push(retirement);
           failures.delete(key);
@@ -351,7 +384,16 @@ export function retireDeletedAnswerFailures(state: NoticeRetirementStore, channe
     }
     for (const { key, value, parent } of failures.values()) {
       const binding = typeof parent === 'string' ? state.getBinding(parent) : null;
-      clearStaleFailure(state, key, failureFrom(value), binding);
+      const failure = failureFrom(value);
+      if (failure?.threadDeletedAt === null && !activeBindingMatches(binding, failure.binding)) {
+        const click = state.getDecisionClick(failure.interactionId);
+        const retirement = click && endStaleClickInTransaction(state, click, now, null);
+        if (retirement) {
+          retired.push(retirement);
+          continue;
+        }
+      }
+      clearStaleFailure(state, key, failure, binding);
     }
     return retired;
   }) : [];

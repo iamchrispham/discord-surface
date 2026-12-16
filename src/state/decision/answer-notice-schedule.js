@@ -103,8 +103,9 @@ function nextAnswerNoticeTry(state, now, available, checkHeldAt, activeKeys) {
     nextFutureAt: nextFuture ?? Infinity,
     owed: true,
     targets: rows.map(({ id, kind, detail }) => {
-      const { threadId, parentChannelId, guildId, binding } = JSON.parse(detail);
-      return { kind, interactionId: id, threadId, parentChannelId, guildId: guildId ?? binding?.guildId, binding };
+      const { threadId, parentChannelId, guildId, binding, threadDeletedAt } = JSON.parse(detail);
+      return { kind, interactionId: id, threadId, parentChannelId, guildId: guildId ?? binding?.guildId, binding,
+        ...(threadDeletedAt === null ? { threadDeletedAt } : {}) };
     })
   };
 }

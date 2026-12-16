@@ -27,6 +27,7 @@ interface EndingTarget {
   threadId: string;
   parentChannelId: string;
   guildId: string;
+  threadDeletedAt?: null;
 }
 
 interface Ending extends EndingTarget {

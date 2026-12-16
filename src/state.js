@@ -1326,7 +1326,7 @@ class SurfaceState {
   settleDeletedDecisionEvidenceInTransaction(message, outcome, source) { return messageDispatchHandlers.settleDeletedDecisionEvidenceInTransaction.call(this, message, outcome, source); }
   deletedDecisionEvidenceTarget(message) { return require('./state/decision-failure-notice').deletedEvidenceTarget(this, message, MESSAGE_STATES); }
 
-  decisionRecoveryWork(channelIds, retiredOnly) { return messageDispatchHandlers.decisionRecoveryWork.call(this, channelIds, retiredOnly); }
+  decisionRecoveryWork(channelIds, retiredOnly, retryHas) { return messageDispatchHandlers.decisionRecoveryWork.call(this, channelIds, retiredOnly, retryHas); }
 
   countListenerRefusals(messageId, status) { return messageDispatchHandlers.countListenerRefusals.apply(this, arguments); }
 
