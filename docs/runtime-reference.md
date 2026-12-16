@@ -8,6 +8,39 @@ Commands use a built source checkout. For a package installation, substitute its
 installed CLI path for `src/cli.js`. Keep the release and state directory consistent across
 callers. IDs and generations in examples must come from the active binding.
 
+## Idle Gateway work
+
+With a steady connection and no work due, the Gateway's 100 ms recovery timer runs one
+prepared SQLite change check per tick. One additional query per minute checks for held
+town hall messages. An injected hour with no active native observers recorded 36,000
+callbacks, 36,060 executions and 60 preparations. Before discovery reads were cached,
+that hour executed and prepared 108,060 statements with an empty store and 144,060
+with a pending binding.
+
+The change check detects writes from the Gateway and other store connections. A change
+refreshes discovery reads on the next poll. Binding enumeration grows with the number of
+bindings. Ordinary handoff discovery grows with the number of `ordinary-handoff` receipts
+it examines, and refused-thread discovery grows with the number of refusal keys.
+Pending bindings also need an ordinary identity lookup when the store changes. The
+periodic change check does not walk these tables.
+
+At startup, submitted messages can still need native observation even when their binding
+is unavailable. On a scratch store with 68 submitted and 3 accepted messages, 17 active
+observers ran at 250 ms intervals. They accounted for 54,222 of 61,331 SQLite executions
+in 65 seconds on main. Each Claude observer repeatedly loaded the message and its reply
+context before checking custody. Each Codex observer reloaded custody to check the
+transcript root and ownership.
+
+Observers due in the same event-loop turn now share a prepared query. It checks the store
+version and reads the waiting rows together when the store changes. A missing transcript
+still checks its root in the same wake so an old search retires promptly. Re-offer discovery
+also reuses candidates until the store changes. The same simulation fell from 944 to 38 SQL
+executions per second. With a failing delivery retried during startup backoff, the comparison
+went from 955 to 99. The observer cadence, acknowledgment watch, and
+delivery and retry deadlines stay in place. Transcript searches, changed custody,
+acknowledgment drains, and work due for delivery still add reads. These counts describe
+the simulation. CPU use depends on the host, the work due, and the store's contents.
+
 ## Issue and ticket threads
 
 Create a public Discord thread under an already bound text channel, then enroll its exact ID:
@@ -149,6 +182,14 @@ for five full threads. An arrival past either limit leaves an `intake-rejected` 
 `refusedMessageLimit` set to `thread` or `store`. The Gateway logs the first limit hit during
 each refusal. A later return can still deliver that arrival from Discord history. If Discord
 deletes it first, the receipt is the remaining trace.
+
+Refused-thread intake writes one `intake-rejected` receipt per rejected arrival, including
+repeats and arrivals past the kept-message limit, except when the message was already
+dropped from the kept copies or its stored row is set aside as unreadable.
+Return, retirement and unbind clear kept copies as described below. The adapter has no command
+or automatic rule to remove these receipts. In a scratch store, 1,000 short-message overflow
+receipts with 18-digit message IDs added about 280 KB of SQLite pages, including indexes and
+excluding the WAL.
 
 Once an automatic return takes up a thread or another return sets it pending, the Gateway
 keeps fetched history and qualifying live arrivals for replay in ID order, including live
@@ -401,6 +442,13 @@ When you have evidence Discord created no message for the uncertain part, use
 `recover --message-id ORIGINAL_MESSAGE_ID --resolution reply_not_sent` to queue the reply for
 delivery again. Deletion recovery retires replies owed to a deleted thread. If you have no
 delivery evidence, ask the operator to check Discord before retrying the close.
+
+When recovery asks for a posted message ID for a reply, direct post, or town hall post, give
+the ID of the message the bot sent. Once the Gateway has connected, the store can refuse IDs
+that it already holds as inbound messages from someone else. A town hall message from the
+same bot can also appear in the recipient's intake and still qualify. A store without a usable
+saved bot ID keeps the previous checks. The next connection with a different bot updates the
+saved identity. An ID absent from intake still needs the usual recovery evidence.
 
 The bot needs the Create Public Threads permission on the bound channel to open a ticket thread
 and Manage Threads to archive one. Without Create Public Threads, `thread-open` exits with an
@@ -745,17 +793,23 @@ The note gives one of three actions.
 - **Restore the original transcript.** If available, put it back at the listed root. If the session is gone, no recover command settles an already-submitted message.
 The Gateway retries automatically and restores the ordinary guidance when a search finishes without finding the file.
 
-When recovery cannot record an answer from a deleted thread, both `status` and `status --all`
-include it in `failedDeletedDecisionAnswers` while the click's original binding is active.
+When a button answer cannot be recorded, both `status` and `status --all` include it in
+`failedDeletedDecisionAnswers` while the click's original binding is active. The list covers
+questions in channels, live threads and deleted threads.
 Both commands omit failure rows with no saved binding or that cannot be read. Recovery removes
 those rows without logging that the binding ended.
-Each entry gives the interaction, thread and parent channel IDs, the deletion time, the first
-failure time, the failed try count and the last error. Hidden characters in errors are escaped,
-and long errors are shortened. Once a parent notice is attempted, `noticeStatus` shows
+Each entry gives the interaction ID, the question channel as `threadId`, its binding channel as
+`parentChannelId`, the first failure time, the failed try count and the last error. `threadDeletedAt`
+is null until a thread is deleted. Hidden characters in errors are escaped, and long errors
+are shortened. After a notice attempt, `noticeStatus` shows
 `posted`, `retrying`, `exhausted` or `unknown`. An unreadable notice reservation shows
-`unreadable` while the failed click remains visible. The click does not block rebind or unbind.
+`unreadable` while the failed click remains visible. An owed click does not block a rebind,
+unbind, or handoff. When any click records the answer to the same question, other owed
+clicks for that question stop retrying and disappear from the failed list without a notice.
 
-After recovery records that a binding was replaced or removed, `status` lists the newest
+When the binding is replaced or removed, the owed click stops retrying. The Gateway posts
+one ending notice where the question appeared, or in the original parent if the thread was
+deleted. After recovery records the ending, `status` lists the newest
 200 endings under `endedDeletedDecisionAnswers` with their reason, ending time, notice status
 and try count. `status --all` includes every saved ending.
 An `unknown` notice may have been posted. An `exhausted` notice used all five tries without posting.
@@ -1509,6 +1563,24 @@ with one of these values:
   reply after deletion writes no receipt. The field stays absent, the answer reads delivered,
   and the click hand-off reads submitted. Once the retry is claimed, incoming evidence follows the
   normal dispatch rules.
+
+  If the session acknowledges the message and the later dispatch is refused, the message stays
+  `submitted`. The refusal keeps its dispatch number and reason in a receipt and appears once in
+  the log. `status --message-id ID` shows both facts in `latestDispatchRefusal`. The Gateway
+  waits for explicit approval before sending the message again.
+
+  To send it again, run the `resendCommand` from status:
+  `discord-surface recover --message-id ID --resolution resend_refused --dispatch-number N`.
+  The session may already have acted on the message. The command approves one more write under
+  the current binding. A confirmed pre-write failure keeps the approval and follows the normal
+  retry schedule. A write or an unknown outcome spends it. A process exit after a claim spends it
+  unless the store already recorded that nothing was written. A later definite refusal needs a
+  new approval. The numbered refusal stays in receipt history. A reply cancels the pending
+  approval and appears as `lateNativeEvidence`. A retired binding removes the resend action.
+  A newer dispatch hides the old refusal from `latestDispatchRefusal` unless the store records
+  that the newer dispatch failed before writing.
+  The printed resend and intake recovery commands carry any `--state-dir` and `--db` flags
+  passed to `status`, quoted for the shell.
   A received wake starts reconciliation immediately. If the wake is lost, the acknowledgment
   watcher finds the approval on its next successful receipt read and schedules a session check,
   even when no other message is queued. With an idle watcher, a ready session and an available
@@ -2043,8 +2115,10 @@ a run that fails after more than a minute also starts it over. Stop drops the qu
 startup's recovery owns the work. A click saved while a decision recovery for its channel is
 already running gets its own run on the hand-off once that recovery ends.
 
-Each click in a deleted thread has its own retry clock. After a failure, the delay starts at
-1 second and doubles to 60 seconds. The failure count survives a Gateway restart. A due try that
+An admitted click gets a retry when its answer cannot be recorded, including refusals and errors.
+Each owed answer has its own backoff on the shared clock. For refusals and errors alike, the
+retry delay is 1 second twice if the thread stays live and once if it is already deleted, then
+doubles after each failure up to 60 seconds. The failure count survives a Gateway restart. A due try that
 throws still counts if the clock moves backward during the try. A binding read error during the
 retry wait leaves the count unchanged. The log names the click and thread on first failure,
 once an hour while it keeps failing, and on the first change of error in an hour. Attempts for
@@ -2055,20 +2129,21 @@ A waiting click keeps its due time and can run when the earlier attempt ends. Th
 starts when a failed attempt ends. Gateway stop aborts and waits for attempts in flight, including
 steps that finish after receiving the abort.
 
-The first notice is due one minute after the first failed answer attempt. The answer notice
-schedule can send it to the deleted thread's parent while an answer attempt is still in flight.
-If the Gateway is offline, the notice stays pending until it can send:
+The first notice is due one minute after the first failed answer attempt if the answer is still
+unrecorded. The schedule sends it where the question was posted. For a deleted thread it sends
+to the original parent channel and adds the deletion to the notice. The notice can go out while
+an answer attempt is still in flight. If the Gateway is offline, the notice stays pending:
 
-> Discord thread X was deleted. Your answer has not been recorded yet. The Gateway will keep
-> trying. The question stays open until your answer is recorded.
+> Your answer has not been recorded yet. The Gateway will keep trying. The question stays open
+> until your answer is recorded.
 
-The notice includes the thread ID and leaves out the answer, the button label and mentions.
-Parent lookup and posting run beside answer recovery, so every click keeps its retry schedule.
+The deleted-thread notice includes the thread ID. All notices omit the answer, the button label
+and mentions. Channel lookup and posting run alongside answer recovery.
 Only one notice attempt per click can run at a time. On stop, the Gateway aborts the parent lookup
 and waits for it to end. A lookup interrupted before posting leaves the try available. If stop
 interrupts a send after the request starts, the Gateway waits for it to settle and saves an unknown
 outcome when delivery could not be confirmed.
-If the parent refuses it, the schedule can try again up to a total of five attempts.
+If Discord confirms it was not sent, the schedule can try again up to a total of five attempts.
 An unknown post outcome ends those attempts because the notice may already be visible.
 An unreadable reservation also suppresses another post. Recovery logs unreadable reservations
 at most once per pass and continues with other clicks.
@@ -2428,21 +2503,27 @@ stable namespace and request ID for each question:
 ```sh
 node src/cli.js decision-present \
   --state-dir "$HOME/.config/discord-surface" \
-  --request-file /absolute/path/to/question.json \
-  --canonical-cli /absolute/path/to/tg-canonical.mjs \
-  --canonical-state-root /absolute/path/to/canonical-state
+  --request-file /absolute/path/to/question.json
 ```
 
 `provider` is `codex` or `claude`. Ordinary callers must run from the bound native session. The
-producer uses the canonical CLI's `register` operation and exported path resolver. The Gateway
-consumer uses exact `settle` and generation-bound `read` through that same owner. That CLI
-remains the answer authority. The adapter does not create a separate answer store. If
-`--canonical-cli` is omitted, it uses `~/.claude/skills/phone-notify/scripts/tg-canonical.mjs`.
+producer uses the selected question module's `register` operation and exported path resolver.
+The Gateway uses `settle` and generation-bound `read` through the module and root saved with
+the presentation. Installing a separate module later affects new questions only.
 
-The question module is maintained separately and is not published with this package. If it is
-missing, is not a regular file, cannot be read or loaded, or lacks its `resolveStateRoot` or
+The package includes a question module. A new question uses `--canonical-cli /path/to/question.mjs`
+when supplied, then `~/.claude/skills/phone-notify/scripts/tg-canonical.mjs` if present, then
+the packaged module. The packaged module stores questions and answers in private
+`decision-questions/` folders under `--canonical-state-root` when supplied, under
+`~/.config/discord-surface` when `--canonical-cli` points to the packaged module through a
+symbolic link, and under `--state-dir` otherwise. Its unanswered questions expire after 24 hours.
+An answer already saved can still be read after expiry. A pending question saves the full path
+to its module, so keep the previous package version at that path until its pending questions
+have ended, 24 hours by default.
+
+If the selected module is missing, is not a regular file, cannot be read or loaded, or lacks its `resolveStateRoot` or
 `canonicalPathsFor` function, `decision-present` exits with status 1 before it registers or posts
-anything. The one-line error names the path, the reason, the default install path and
+anything. The one-line error names the path, the reason, the packaged option and
 `--canonical-cli`. Module paths escape control characters, format characters, and line and
 paragraph separators. Error details taken from the question command's stderr remove those
 characters before truncation. If the module file changes while the question is being prepared, the command

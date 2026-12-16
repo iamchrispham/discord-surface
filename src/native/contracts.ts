@@ -89,6 +89,14 @@ export interface DispatchClaim {
   claimed?: boolean;
   message?: NativeMessage | null;
   reason?: string;
+  claimReceiptId?: number;
+  refusedDispatchResend?: true;
+}
+
+interface DispatchRefusal {
+  claimReceiptId: number;
+  logger?: (line: string) => void;
+  unwrittenResend?: true;
 }
 
 export interface NativeReplyInput {
@@ -101,11 +109,12 @@ export interface NativeReplyInput {
 }
 
 export interface NativeState {
+  db?: object | null;
   getMessage: (messageId: string) => NativeMessage | null | undefined;
   claimDispatch: (messageId: string, logger?: (line: string) => void) => DispatchClaim;
   markSubmitted: (messageId: string, cursor?: PersistedObserverCursor | null, marker?: string | null, listenerInstanceId?: string) => NativeMessage | null | undefined;
-  markNotSubmitted: (messageId: string, error?: unknown) => NativeMessage | null | undefined;
-  markDispatchFailed: (messageId: string, error?: unknown) => NativeMessage | null | undefined;
+  markNotSubmitted: (messageId: string, error?: unknown, refusal?: DispatchRefusal) => NativeMessage | null | undefined;
+  markDispatchFailed: (messageId: string, error?: unknown, refusal?: DispatchRefusal) => NativeMessage | null | undefined;
   countListenerRefusals?: (messageId: string, status: number) => number;
   markUncertain: (messageId: string, error?: unknown) => NativeMessage | null | undefined;
   markObservationUnavailable: (messageId: string, detail?: unknown) => NativeMessage | null | undefined;
@@ -152,6 +161,8 @@ export interface DispatchOutcome {
   noAnswer?: boolean;
   // Set only for a parsed error reply to the Gateway's own request, or its checks before the app server starts.
   refused?: boolean;
+  // Some refusals are permanent even though the message was never written.
+  beforeWrite?: true;
   // A listener's refusal: the message is tried again on a timer and ends at `limit` refusals of this status's kind,
   // this one included.
   refusal?: { status: number; limit: number };
@@ -222,10 +233,22 @@ export interface CodexRunOptions {
 
 export type CodexRunResult =
   | { status: typeof DISPATCH_STATUSES.SUBMITTED }
-  | { status: typeof DISPATCH_STATUSES.NOT_SUBMITTED | typeof DISPATCH_STATUSES.UNCERTAIN; error: Error; noAnswer?: boolean; refused?: boolean; stopped?: boolean };
+  | { status: typeof DISPATCH_STATUSES.NOT_SUBMITTED | typeof DISPATCH_STATUSES.UNCERTAIN; error: Error; noAnswer?: boolean; refused?: boolean; beforeWrite?: true; stopped?: boolean };
 
-export interface ObserveCodexOptions {
+export interface SubmittedObservation {
+  submitted: boolean;
+  readMessage: () => NativeMessage | null | undefined;
+  isCurrent: () => boolean;
+  resolveRoot: () => string | undefined;
+}
+
+interface SubmittedObservationOptions {
+  readSubmitted?: () => Promise<SubmittedObservation | undefined>;
+}
+
+export interface ObserveCodexOptions extends SubmittedObservationOptions {
   transcriptSearch?: TranscriptSearch;
+  logger?: (line: string) => void;
   binding?: TranscriptBinding;
   marker?: string;
   timeoutMs?: number;
@@ -245,7 +268,7 @@ export interface CodexObservation {
   cursor: ObserverCursor;
 }
 
-export interface WaitForReplyOptions {
+export interface WaitForReplyOptions extends SubmittedObservationOptions {
   timeoutMs?: number;
   pollMs?: number;
   signal?: AbortSignal;

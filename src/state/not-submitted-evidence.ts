@@ -5,12 +5,19 @@ import { DECISION_NATIVE_OUTCOMES } from './decision/types';
 
 type ReceiptReader = Pick<AcknowledgmentState, 'db'>;
 
+export const UNWRITTEN_RESEND_CLAIM = `EXISTS (
+  SELECT 1 FROM receipts outcome WHERE outcome.discord_id=claim.discord_id
+    AND outcome.kind='dispatch-not-submitted' AND outcome.id>claim.id
+    AND CASE WHEN json_valid(outcome.detail) THEN json_extract(outcome.detail, '$.unwrittenResendClaimId')=claim.id END
+)`;
+
 // Courier retirement shares the resolution kind but includes its attempt identity.
 const UNRETRIED_RESOLUTION = `WITH unretried_resolution AS (
   SELECT resolution.id FROM (
     SELECT id, detail FROM receipts WHERE discord_id=:messageId AND kind=:resolution ORDER BY id DESC LIMIT 1
   ) resolution JOIN (
-    SELECT id, detail FROM receipts WHERE discord_id=:messageId AND kind=:claim ORDER BY id DESC LIMIT 1
+    SELECT id, detail FROM receipts claim WHERE discord_id=:messageId AND kind=:claim
+      AND NOT ${UNWRITTEN_RESEND_CLAIM} ORDER BY id DESC LIMIT 1
   ) claim ON claim.id < resolution.id
   WHERE resolution.detail='{}' AND CASE WHEN json_valid(claim.detail) THEN
     json_type(claim.detail, '$.generation')='integer' AND json_extract(claim.detail, '$.generation')=:generation END
@@ -29,9 +36,11 @@ export function acceptsLateNativeEvidence(state: ReceiptReader, message: Acknowl
 
 export function readLateNativeEvidence(state: ReceiptReader, message: AcknowledgmentMessage) {
   return state.db.prepare(`${UNRETRIED_RESOLUTION}
-    SELECT CASE WHEN EXISTS (SELECT 1 FROM receipts WHERE discord_id=:messageId AND kind=:reply AND id>resolution.id
+    SELECT 'reply' AS evidence FROM unretried_resolution resolution
+    WHERE EXISTS (SELECT 1 FROM receipts WHERE discord_id=:messageId AND kind=:reply AND id>resolution.id
       AND CASE WHEN json_valid(detail) THEN json_extract(detail, '$.generation')=:generation END)
-      THEN 'reply' ELSE 'acknowledgment' END AS evidence
+    UNION ALL
+    SELECT 'acknowledgment' AS evidence
     FROM unretried_resolution resolution
     WHERE EXISTS (SELECT 1 FROM receipts WHERE discord_id=:messageId AND kind=:ack AND id>resolution.id
       AND CASE WHEN json_valid(detail) THEN json_extract(detail, '$.provider')=:provider

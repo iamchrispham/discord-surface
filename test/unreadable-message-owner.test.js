@@ -38,7 +38,9 @@ test('strict message reads are inventoried before they can enter a shared proces
     'discord/surface-consumer.js': 1,
     'discord/transport-receipts.js': 4,
     'liaison.js': 2,
-    'native.ts': 11,
+    // Root and custody checks share the strict read in loadOwner.
+    // The shared SQL reads only submitted IDs and does not decode stored messages.
+    'native.ts': 10,
     'native/observation.ts': 1,
     'peer/result.js': 1,
     'state.js': 1,
@@ -49,7 +51,7 @@ test('strict message reads are inventoried before they can enter a shared proces
     'state/courier-route/input.ts': 1,
     'state/courier-route/recovery.ts': 6,
     'state/interaction.ts': 3,
-    'state/message-dispatch.js': 16,
+    'state/message-dispatch.js': 18,
     'state/message-intake.js': 1,
     'state/message-read.js': 2,
     'state/message-recovery.js': 4,

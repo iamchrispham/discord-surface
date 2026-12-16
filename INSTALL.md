@@ -65,11 +65,13 @@ These commands can be entered separately from the repository root. Stop on the f
 
 The successor handoff tests use the lock fixture bundled with the checkout. Decision tests use a separate fixture, with the installed-module contract checks reporting a skip when that module is absent.
 
-### Decision presentation prerequisite
+### Decision presentation
 
-`decision-present` requires a configured store and the question module (`tg-canonical.mjs`). The question module is maintained separately and is not published with this package, see [issue #705](https://github.com/iamchrispham/discord-surface/issues/705). Everything except presenting a decision and answering its buttons works without it. After an upgrade, start the current release to migrate an older store before presenting a question. Install the module at `~/.claude/skills/phone-notify/scripts/tg-canonical.mjs` or pass `--canonical-cli /path/to/tg-canonical.mjs` to use another installation. If the module is unavailable, the command exits with status 1, names the path it tried and how to configure it, and leaves the question unregistered and unposted. The error gives only a short reason such as `module could not be loaded`. To see the module's own error, import it with Node directly: `node --input-type=module -e "await import('/path/to/tg-canonical.mjs')"`.
+`decision-present` works with a configured store and the question module included in the package. After an upgrade, start the current release to migrate an older store before presenting a question.
 
-The Gateway can start without the module. If a click needs an unavailable module, the gateway keeps the click pending for recovery using the path saved with the original presentation.
+For a new question, the command uses the module named by `--canonical-cli /path/to/question.mjs`, then the separate installation at `~/.claude/skills/phone-notify/scripts/tg-canonical.mjs` if present, then the packaged module. The packaged module keeps its files in `decision-questions/` under the adapter state directory. Pass `--canonical-state-root /path/to/state` to put that folder under another root.
+
+If the selected module is unavailable, the command exits with status 1 and names the path to restore or override. The Gateway keeps clicks pending if their saved module is unavailable. Installing a separate module later applies to new questions, and existing buttons keep using the module and root saved with their presentation.
 
 On a test failure, stop before packaging or installing. Save the failing test names and redacted output with the release commit, OS and Node version so the failure can be reproduced. For exit 98, use the admission and supervisor recovery steps above.
 

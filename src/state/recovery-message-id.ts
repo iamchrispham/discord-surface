@@ -1,5 +1,6 @@
 import type { DirectPostDatabase } from './direct-post/contracts';
 import { DECISION_RECEIPT_KINDS } from './decision/types';
+import { readGatewayBotUserId } from './gateway-bot-user-id';
 import { TOWN_HALL_CHILD_POST_RECEIPTS } from './town-hall-journal/child-posts';
 import { hasOtherRoomPublicationMessageId } from './town-hall-publication/repository';
 
@@ -61,5 +62,10 @@ export function assertRecoveryMessageId(
 
   if (conflicts.length || hasOtherRoomPublicationMessageId(db, messageId, room)) {
     throw new BindingError('Discord message id already belongs to another post in this store');
+  }
+
+  const botUserId = readGatewayBotUserId(db);
+  if (botUserId && db.prepare('SELECT 1 FROM messages WHERE discord_id = ? AND author_id IS NOT ?').all(messageId, botUserId).length) {
+    throw new BindingError('This Discord message was written by someone else. Give the id of the post the bot sent.');
   }
 }

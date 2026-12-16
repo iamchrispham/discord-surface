@@ -16,6 +16,8 @@ const CLI = path.resolve(__dirname, '../src/cli.js');
 const CHILD_DEADLINE = 'data:text/javascript,setTimeout(() => process.exit(124), 15000).unref()';
 const FORM = /requires a Discord message id/;
 const CONFLICT = /already belongs to another post/;
+const FOREIGN = /Give the id of the post the bot sent/;
+const BOT_KEY = 'gateway.bot-user-id';
 
 function recover(state, flags) {
   const db = state.db.location();
@@ -106,6 +108,84 @@ async function checkRefusals(state, withId) {
 const replyFlags = (original, part) => id => ['--message-id', original, '--resolution', 'reply_sent',
   '--part-index', String(part), '--reply-message-id', id];
 
+async function unknownTownHallPost(f, mode, { second = false } = {}) {
+  const lostChannel = mode === 'room' ? ROOM.channelId : f.target.channelId;
+  const discord = transport(call => {
+    if (call.channelId === lostChannel) throw new Error('lost response');
+  }, second ? 7500 : 7000);
+  const { result } = second
+    ? await f.run('town-hall-send', [...f.plan, '--no-deadline'], discord,
+      [...f.base.slice(0, -1), 'second-broadcast'])
+    : await f.send(discord);
+  const post = mode === 'room' ? result.room.parts[0] : result.recipients[0];
+  return {
+    withId: id => post.recover.sent.map(value => value === '<message-id>' ? id : value),
+    lostPost: discord.calls.find(call => call.channelId === lostChannel)
+  };
+}
+
+async function recoveryWithInboundChild(t, mode) {
+  const f = townHallFixture(t);
+  const child = await unknownTownHallPost(f, 'child');
+  acceptChild(f.state, child.lostPost, f.target);
+  const childId = child.lostPost.id;
+  assert.equal(f.state.getMessage(childId).authorId, '901');
+  accept(f.state, '6101', SOURCE.guildId, SOURCE.channelId, townHallRoute.operatorId);
+  accept(f.state, '6102', SOURCE.guildId, SOURCE.channelId, townHallRoute.operatorId);
+  f.state.db.prepare('UPDATE messages SET author_id=? WHERE discord_id=?').run('902', '6102');
+
+  let withId;
+  let resultKey = 'messageId';
+  switch (mode) {
+    case 'reply':
+      reply(f.state, '6103', townHallRoute);
+      f.state.markReplyFailure('6103', 'lost reply', true, 0);
+      withId = replyFlags('6103', 0);
+      resultKey = 'replyMessageId';
+      break;
+    case 'direct post':
+      ({ withId } = await unknownDirectPost({ ...f, nativeId: SOURCE.nativeId }, 'foreign-id-case'));
+      break;
+    case 'room':
+      ({ withId } = await unknownTownHallPost(f, 'room', { second: true }));
+      break;
+    case 'child':
+      ({ withId } = child);
+      break;
+    default:
+      throw new Error(`unexpected recovery mode: ${mode}`);
+  }
+  return { state: f.state, withId, resultKey, childId };
+}
+
+for (const mode of ['reply', 'direct post', 'room', 'child']) {
+  test(`${mode} recovery refuses foreign authors and accepts the bot's inbound child`, async t => {
+    const { state, withId, resultKey, childId } = await recoveryWithInboundChild(t, mode);
+    state.db.prepare('INSERT INTO meta(key, value) VALUES (?, ?)').run(BOT_KEY, '901');
+    await refused(state, withId('6101'), FOREIGN);
+    await refused(state, withId('6102'), FOREIGN);
+    assert.equal((await settled(state, withId(childId)))[resultKey], childId);
+  });
+
+  test(`${mode} recovery keeps accepting an inbound ID when the store has no bot identity`, async t => {
+    const { state, withId, resultKey } = await recoveryWithInboundChild(t, mode);
+    assert.equal((await settled(state, withId('6101')))[resultKey], '6101');
+  });
+
+  test(`${mode} recovery keeps accepting an ID absent from intake with a saved bot identity`, async t => {
+    const { state, withId, resultKey } = await recoveryWithInboundChild(t, mode);
+    state.db.prepare('INSERT INTO meta(key, value) VALUES (?, ?)').run(BOT_KEY, '901');
+    assert.equal(state.getMessage('6200'), null);
+    assert.equal((await settled(state, withId('6200')))[resultKey], '6200');
+  });
+}
+
+test('an unreadable bot identity behaves like an absent row', async t => {
+  const { state, withId, resultKey } = await recoveryWithInboundChild(t, 'reply');
+  state.db.prepare('INSERT INTO meta(key, value) VALUES (?, ?)').run(BOT_KEY, '901\n');
+  assert.equal((await settled(state, withId('6101')))[resultKey], '6101');
+});
+
 test('recover checks each reply part before replacing unknown custody', { timeout: 45_000 }, async t => {
   const f = directFixture(t);
   ready(f);
@@ -187,7 +267,8 @@ test('every CLI message ID flag has an explicit recovery or lookup classificatio
     'claude-reply --message-id', 'courier-input --message-id', 'native-ack --message-id',
     'native-reply --message-id', 'native-reply-file-cleanup --message-id', 'status --message-id',
     'watcher-consume --message-id', 'recover:accepted --message-id', 'recover:board --board-message-id',
-    'recover:courier --courier-message-id', 'recover:message --message-id', 'recover:reply --message-id'
+    'recover:courier --courier-message-id', 'recover:message --message-id',
+    'recover:refusedDispatch --message-id', 'recover:reply --message-id'
   ];
   const reference = ['post', 'ordinary-post', 'ordinary-claude-post', 'claude-post', 'agent-send']
     .map(command => `${command} --in-reply-to`);

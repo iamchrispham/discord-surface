@@ -50,6 +50,7 @@ function createDeletedAnswerRetry(run, logger, attempts) {
   }
 
   return {
+    has(id) { return waiting.has(id); },
     ready(id) { return !waiting.has(id) || waiting.get(id).due <= Date.now(); },
     defer(id) {
       if (!waiting.has(id)) waiting.set(id, { due: Date.now(), delay: 0 });
@@ -64,10 +65,14 @@ function createDeletedAnswerRetry(run, logger, attempts) {
         schedule();
       };
     },
-    failed(id) {
+    failed(id, live) {
       const previous = waiting.get(id);
-      const delay = previous?.delay ? Math.min(previous.delay * 2, HANDOFF_MAX_DELAY_MS) : HANDOFF_INITIAL_DELAY_MS;
-      waiting.set(id, { due: Date.now() + delay, delay });
+      const repeatsInitialDelay = live && previous?.firstLiveRetry;
+      const delay = previous?.delay && !repeatsInitialDelay
+        ? Math.min(previous.delay * 2, HANDOFF_MAX_DELAY_MS)
+        : HANDOFF_INITIAL_DELAY_MS;
+      // The live interaction and its first recovery on the old hand-off each waited one second.
+      waiting.set(id, { due: Date.now() + delay, delay, firstLiveRetry: live && !previous?.delay });
       schedule();
     },
     forget(id) {

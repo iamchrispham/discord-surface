@@ -59,7 +59,7 @@ const { sendDiscordMessage, fetchDiscordChannel } = require('./discord/http-tran
 const { sendGatewayTransportReceipt } = require('./discord/transport-receipts');
 const { createSurfaceConsumer: createSurfaceConsumerImpl } = require('./discord/surface-consumer');
 const { createGatewayLifecycleHandlers, handleShardDisconnect, hasStartupFinalClose } = require('./discord/lifecycle');
-const { guardListener, scheduleMicrotask, scheduleTimeout } = require('./scheduled-callback');
+const { guardListener, safeLogger, scheduleImmediate, scheduleMicrotask, scheduleTimeout } = require('./scheduled-callback');
 const { HANDOFF_NOT_RUN, createRecoveryHandoff } = require('./discord/recovery-handoff');
 const { createDeletedAnswerRetry } = require('./discord/deleted-answer-retry');
 const { startAnswerNotice } = require('./discord/unrecorded-answer-notice');
@@ -68,6 +68,8 @@ const { RECOVERY_POLICIES } = require('./discord/recovery-policy');
 const { createNotSubmittedFollowUp } = require('./discord/not-submitted-follow-up');
 const { readNoticeHistory } = require('./discord/notice-history');
 const { retryPendingThread } = require('./discord/pending-thread-retry');
+const { readPendingHandoffChannels, readBindings, readOrdinaryBinding } = require('./discord/recovery-poll-reads');
+const { readStoreVersion } = require('./state/read-version');
 
 const requireInstalled = require;
 const DEFERRED_HANDOFF_RECOVERY_INITIAL_DELAY_MS = 100;
@@ -286,8 +288,8 @@ class DiscordGateway {
   constructor({ state, stateDir = path.dirname(state.dbPath), client, logger = () => {}, observeOptions = {}, providers, fetchHistory, recoveryOptions = {}, onReady = null, onFinalClose = null, interactionFetch = globalThis.fetch, courierRoute = null, runtimeIdentity, onThreadDeadlineRetries } = {}) {
     this.state = state;
     this.stateDir = stateDir;
-    this.logger = logger;
-    this.connectionReport = createConnectionReport(state, runtimeIdentity, logger);
+    this.logger = safeLogger(logger);
+    this.connectionReport = createConnectionReport(state, runtimeIdentity, this.logger);
     this.onReady = typeof onReady === 'function' ? onReady : null;
     this.onFinalClose = onFinalClose;
     this.interactionFetch = interactionFetch;
@@ -313,6 +315,7 @@ class DiscordGateway {
     this.lifecycleEpoch = 0;
     this.connectionEpoch = 0;
     this.readyConnection = null;
+    this.observedBotUserId = null;
     this.recoveryController = null;
     this.recoveryPromise = null;
     this.decisionRecoveryPromise = null;
@@ -360,7 +363,7 @@ class DiscordGateway {
       },
       defer: id => this.deletedAnswerRetry.defer(id),
       begin: id => this.deletedAnswerRetry.begin(id),
-      onError: (id, error) => this.logger(`Deleted decision answer recovery for ${id} failed: ${caughtError(error).message}`)
+      onError: (click, error) => this.handOffDecisionRecovery(new Set([click.channelId]), error)
     });
     this.deletedAnswerRetry = createDeletedAnswerRetry(async () => {
       const epoch = this.lifecycleEpoch;
@@ -505,7 +508,9 @@ class DiscordGateway {
       let route = this.state.getMessageRoute(message?.channelId);
       if (!heldBinding) {
         const authorityId = message?.channel?.parentId || message?.channelId;
-        this.wakeThreadDiscovery(route?.binding ?? (typeof authorityId === 'string' && this.state.getBinding(authorityId)));
+        guardListener('Discord message discovery', () => {
+          this.wakeThreadDiscovery(route?.binding ?? (typeof authorityId === 'string' && this.state.getBinding(authorityId)));
+        }, log)();
       }
       if (!heldBinding && !route && this.autoEnrollThread(message?.channel, message)) return;
       const authorityId = route?.binding.channelId || message?.channelId;
@@ -530,11 +535,13 @@ class DiscordGateway {
           canWakeRefusal = false;
         }
       }
-      if (handoffRecovery?.deferred) this.scheduleDeferredHandoffRecovery(authorityId);
-      else if (!handoffRecovery && binding?.active && binding.readiness === READINESS.PENDING &&
-        this.state.isOrdinaryBinding?.(binding)) {
-        this.scheduleDeferredHandoffRecovery(authorityId, { pendingGeneration: true });
-      }
+      guardListener('Discord message handoff scheduling', () => {
+        if (handoffRecovery?.deferred) this.scheduleDeferredHandoffRecovery(authorityId);
+        else if (!handoffRecovery && binding?.active && binding.readiness === READINESS.PENDING &&
+          this.state.isOrdinaryBinding?.(binding)) {
+          this.scheduleDeferredHandoffRecovery(authorityId, { pendingGeneration: true });
+        }
+      }, log)();
       const bindingReady = binding?.readiness === READINESS.READY && (!route?.enrollment || route.enrollment.state === THREAD_STATES.READY);
       const readyLive = this.ready && bindingReady;
       const heldReady = !this.ready && bindingReady;
@@ -547,7 +554,9 @@ class DiscordGateway {
             this.logger(`Refused thread ${message.channelId} reached the ${intake.logRefusedMessageLimit} limit for kept messages.`);
           }
           if (canWakeRefusal && intake?.reason === THREAD_INTAKE_REASONS.UNAVAILABLE && route?.enrollment &&
-              isAfterAutoEnrollmentCutoff(message.id, route.handoffCutoffId || '0')) this.refusedThreadRecovery.nudge(route.deliveryChannelId);
+              isAfterAutoEnrollmentCutoff(message.id, route.handoffCutoffId || '0')) {
+            guardListener('Discord message refusal wake', () => this.refusedThreadRecovery.nudge(route.deliveryChannelId), log)();
+          }
           if (heldReady && !intake?.stale) this.noteLiveIntake(message);
           return intake;
         }))
@@ -603,7 +612,9 @@ class DiscordGateway {
     }, log);
     this.boundThreadCreate = guardListener('Discord thread create', (thread, newlyCreated) => {
       if (newlyCreated === true) {
-        if (typeof thread?.parentId === 'string') this.wakeThreadDiscovery(this.state.getBinding(thread.parentId));
+        if (typeof thread?.parentId === 'string') {
+          guardListener('Discord thread create discovery', () => this.wakeThreadDiscovery(this.state.getBinding(thread.parentId)), log)();
+        }
         this.autoEnrollThread(thread);
       }
     }, log);
@@ -871,6 +882,11 @@ class DiscordGateway {
     const wasReady = this.canSendDeliveryNotice();
     this.transportReady = ready;
     this.threadDeadlineRetry.transportChanged();
+    const identity = this.observedBotUserId;
+    if (ready && identity && !identity.scheduled && !identity.attempted) {
+      identity.scheduled = true;
+      scheduleImmediate('Discord Gateway bot user ID save', () => this.saveObservedBotUserId(identity), this.logger);
+    }
     this.refusedThreadRecovery.transportChanged();
     this.townHallHoldRecovery.transportChanged();
     if (this.canSendDeliveryNotice()) {
@@ -879,7 +895,7 @@ class DiscordGateway {
       this.reconnectThreadDiscovery.wake();
     } else {
       this.notSubmittedFollowUp.schedule.clear();
-      this.answerNotices.refresh();
+      guardListener('Discord transport pause answer notices', () => this.answerNotices.refresh(), this.logger)();
     }
     if (!this.canSendDeliveryNotice()) {
       for (const controller of this.noticeHistoryControllers) controller.abort();
@@ -889,9 +905,9 @@ class DiscordGateway {
   onTransportReconnect(reason, newSession = false) {
     if (hasStartupFinalClose(this)) return Promise.resolve({ ready: false, state: 'starting' });
     if (!this.stopping && (this.starting || this.started)) {
-      this.connectionReport.ready();
+      guardListener('Discord reconnect readiness report', () => this.recordConnectionReady(), this.logger)();
       if (newSession && this.readyConnection !== null && this.readyConnection !== this.connectionEpoch) {
-        this.reconnectThreadDiscovery.request(this.connectionEpoch);
+        guardListener('Discord reconnect discovery request', () => this.reconnectThreadDiscovery.request(this.connectionEpoch), this.logger)();
       }
       this.readyConnection = this.connectionEpoch;
     }
@@ -899,9 +915,30 @@ class DiscordGateway {
     return Promise.resolve({ ready: false, state: this.starting ? 'starting' : 'stopped' });
   }
 
+  recordConnectionReady() {
+    this.connectionReport.ready();
+    const botUserId = this.client.user?.id;
+    if (!botUserId) return;
+    const { connectionEpoch, lifecycleEpoch } = this;
+    const previous = this.observedBotUserId;
+    if (previous?.botUserId === botUserId && previous.connectionEpoch === connectionEpoch &&
+        previous.lifecycleEpoch === lifecycleEpoch) return;
+    this.observedBotUserId = { botUserId, connectionEpoch, lifecycleEpoch, scheduled: false, attempted: false };
+  }
+
+  saveObservedBotUserId(identity = this.observedBotUserId) {
+    if (!identity || identity !== this.observedBotUserId || identity.attempted ||
+        identity.connectionEpoch !== this.connectionEpoch || !this.isCurrentLifecycle(identity.lifecycleEpoch)) return;
+    identity.attempted = true;
+    try { this.state.saveGatewayBotUserId(identity.botUserId); }
+    catch (error) { this.logger(`Discord Gateway bot user ID write failed: ${caughtError(error).message}`); }
+  }
+
   pauseConnection(detail) {
     if (this.stopping) return;
-    if (this.starting || this.started) this.connectionReport.disconnect();
+    if (this.starting || this.started) {
+      guardListener('Discord shard disconnect report', () => this.connectionReport.disconnect(), this.logger)();
+    }
     this.ready = false;
     this.setTransportReady(false);
     const retiredConnection = { gateway: this, epoch: this.connectionEpoch };
@@ -1075,7 +1112,9 @@ class DiscordGateway {
     if (retired && !this.stopping) {
       try {
         for (const message of this.notSubmittedFollowUp.readFailureNotices({ deletedThreadId: threadId })) {
-          if (message.decisionResult) this.notSubmittedFollowUp.resendFailureNotice(message);
+          if (message.decisionResult) {
+            guardListener(`Discord thread delete notice ${message.id}`, () => this.notSubmittedFollowUp.resendFailureNotice(message), this.logger)();
+          }
         }
       } catch (error) {
         this.logger(`Could not read pending decision notices for deleted thread ${threadId}: ${caughtError(error).message}`);
@@ -1271,7 +1310,7 @@ class DiscordGateway {
         requeue(pendingChannels, true);
         return;
       }
-      Promise.resolve().then(async () => {
+      return Promise.resolve().then(async () => {
         if (this.stopping) return;
         if (this.recoveryPromise) {
           requeue(deferredChannels);
@@ -1281,30 +1320,32 @@ class DiscordGateway {
         const recoverableChannels = new Set();
         const reconcileOnlyChannels = new Set();
         for (const channelId of new Set([...deferredChannels, ...pendingChannels])) {
-          const binding = this.state.getBinding(channelId);
-          const recovery = this.state.recoverInterruptedOrdinaryHandoffIntake?.(channelId, binding);
-          const liveHandoffFence = this.state.ordinaryHandoffPauses?.has(channelId);
-          if (recovery?.deferred) {
-            this.deferredHandoffRecoveryChannels.add(channelId);
-          } else if (recovery && binding?.active) {
-            recoverableChannels.add(channelId);
-          } else if (liveHandoffFence) {
-            continue;
-          } else if (binding?.active && this.state.isOrdinaryBinding?.(binding) &&
-            [READINESS.PENDING, READINESS.RECOVERING].includes(binding.readiness)) {
-            recoverableChannels.add(channelId);
-          } else if (binding?.active && binding.readiness === READINESS.READY) {
-            reconcileOnlyChannels.add(channelId);
-          }
+          guardListener(`deferred handoff recovery read ${channelId}`, () => {
+            const binding = this.state.getBinding(channelId);
+            const recovery = this.state.recoverInterruptedOrdinaryHandoffIntake?.(channelId, binding);
+            const liveHandoffFence = this.state.ordinaryHandoffPauses?.has(channelId);
+            if (recovery?.deferred) {
+              this.deferredHandoffRecoveryChannels.add(channelId);
+            } else if (recovery && binding?.active) {
+              recoverableChannels.add(channelId);
+            } else if (liveHandoffFence) {
+              return;
+            } else if (binding?.active && this.state.isOrdinaryBinding?.(binding) &&
+              [READINESS.PENDING, READINESS.RECOVERING].includes(binding.readiness)) {
+              recoverableChannels.add(channelId);
+            } else if (binding?.active && binding.readiness === READINESS.READY) {
+              reconcileOnlyChannels.add(channelId);
+            }
+          }, this.logger)();
         }
-        if (recoverableChannels.size) {
-          for (const channelId of recoverableChannels) {
+        for (const channelId of recoverableChannels) {
+          await guardListener(`deferred handoff recovery channel ${channelId}`, async () => {
             const channelIds = new Set([channelId]);
             const recovery = await this.recoverTransport('ordinary-handoff', this.lifecycleEpoch, channelIds);
             if (recovery.error) this.handOffFailedRecovery('ordinary-handoff', this.lifecycleEpoch, channelIds);
             if (recovery.ready) await this.reconcilePending(undefined, { channelIds });
             else if (this.ready) await this.reconcilePending(undefined, { readyOnly: true, channelIds });
-          }
+          }, this.logger)();
         }
         if (reconcileOnlyChannels.size) {
           await this.reconcilePending(undefined, {
@@ -1339,17 +1380,18 @@ class DiscordGateway {
       if (this.stopping || !this.started) return;
       // Re-arm before the reads so a failed read does not end the poll.
       this.schedulePendingHandoffRecoveryPoll();
-      guardListener('refused thread discovery', () => this.refusedThreadRecovery.discover(), this.logger)();
+      const version = guardListener('recovery poll store version', () => readStoreVersion(this.state.db), this.logger)();
+      guardListener('refused thread discovery', () => this.refusedThreadRecovery.discover(version), this.logger)();
       guardListener('town hall hold discovery', () => this.townHallHoldRecovery.discover(), this.logger)();
       const pendingChannels = guardListener('pending handoff channel read',
-        () => this.state.listPendingOrdinaryHandoffChannels?.(), this.logger)();
+        () => readPendingHandoffChannels(this.state, version), this.logger)();
       const pendingHandoffChannels = new Set(Array.isArray(pendingChannels) ? pendingChannels : []);
-      const bindings = guardListener('pending handoff binding list', () => this.state.listBindings?.(), this.logger)();
+      const bindings = guardListener('pending handoff binding list', () => readBindings(this.state, version), this.logger)();
       for (const binding of Array.isArray(bindings) ? bindings : []) {
         guardListener(`thread discovery wake ${binding.channelId}`, () => this.wakeThreadDiscovery(binding), this.logger)();
         guardListener(`pending handoff binding check ${binding.channelId}`, () => {
           if (!binding.active || binding.readiness !== READINESS.PENDING) return;
-          const ordinary = this.state.isOrdinaryBinding?.(binding);
+          const ordinary = readOrdinaryBinding(binding, version, this.state);
           if (ordinary === true) pendingHandoffChannels.add(binding.channelId);
           return ordinary;
         }, this.logger)();
