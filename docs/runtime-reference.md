@@ -662,20 +662,36 @@ Transport readiness stays down until recovery for the new connection completes. 
 arrived during startup, the Gateway begins that recovery at the end of setup. Otherwise, the next
 ready or resume starts it. The reconnect pass resumes from the saved history cursor and message rows.
 
+Binding `ready` describes intake that caught up through its saved cursor. Use
+`status` or `status --all` and `gateway.lastConnectionReport` to check the transport. A binding
+can be `ready` after a disconnected start or a refused readiness write. The next ready or resume
+still runs catch-up from the saved cursor before live dispatch resumes.
+
+If Discord reports a final close to a running Gateway, `run` performs the same ordered cleanup
+as a signal stop and exits nonzero. The log and the exit error identify the close code and shard
+and include up to 200 characters of the event's reason, with control characters escaped.
+A close during an ongoing signal stop leaves the
+successful stop's exit code at zero. The ordered stop has no overall deadline.
+
+During startup, the Gateway keeps the first final close while the current step settles. `run`
+reports the code, shard and reason through failed-start cleanup and exits nonzero. A ready
+event or a later signal does not replace the retained failure.
+
 | Startup step | What happens if Discord will not reconnect |
 | --- | --- |
-| Shard login | The close event itself leaves the login result to discord.js. A login rejection still fails startup. With a reconnectable close, the shard's login waits for ready. |
-| Command registration, handoff recovery and thread discovery | The close event does not fail startup. If the remaining steps succeed, the Gateway stays up without a connection. |
-| Intake recovery | A terminal close that interrupts the pass makes `run` print `Discord disconnected during startup intake recovery` to stderr and exit nonzero. |
-| Final setup | Startup finishes. The running Gateway handles the close. |
+| Shard login | A rejected login keeps its original error. If login fulfills after a final close, startup fails with the retained close. With a reconnectable close, the shard's login waits for ready. |
+| Command registration | Startup fails when registration settles. |
+| Handoff recovery | Startup fails at the handoff boundary. |
+| Thread discovery | Startup fails when discovery settles. |
+| Intake recovery | The close interrupts recovery. The error still identifies startup intake recovery and includes the close details. |
+| Final setup | Startup rejects before it reports success. Failed-start cleanup removes any watcher started during setup. |
 
 When a close interrupts intake, the bindings the Gateway marked stay `recovering` until the next
 recovery. If the store refuses a readiness update at disconnect, the Gateway logs the failure
-and continues. See [issue #761](https://github.com/iamchrispham/discord-surface/issues/761) for
-follow-up on terminal-close handling and refused readiness updates.
+and continues. The connection report tracks the disconnect separately.
 
-HTTP writes follow the running Gateway's behavior. A saved reply, acknowledgment reaction, or
-interaction response can be sent while the event connection is down. Failure and uncertain
+During a reconnectable outage, a saved reply, acknowledgment reaction, or interaction response
+can be sent while the event connection is down. Failure and uncertain
 delivery notices wait for transport readiness. For a slash command admitted before the close,
 the Gateway attempts the initial response within the existing 2.5-second callback budget
 and defers dispatch until recovery when necessary. A slash command received while its
@@ -711,6 +727,16 @@ and an error naming the column and its value. One unreadable decision receipt hi
 decision history is read as a whole. A receipt or resolved message older than the window needs
 `status --all`, which takes no value and prints every message, receipt and courier delivery. On a
 store that has run for months that is hundreds of megabytes, so redirect it to a file.
+
+When the Gateway is offered a message whose stored row it cannot read, it sets that message
+aside and continues taking in later messages. It leaves the stored message untouched and logs
+the set-aside once. Both status modes show the complete `setAsideMessages` list and its `count`.
+Each entry gives the message ID, its Discord channel or thread ID, the first 256 characters of
+the read error, and when the record was made. A readable offer of that same message clears the
+record and follows normal intake and duplicate handling. The store keeps one record per
+unreadable message through restarts, binding changes, Discord deletions and compaction until
+such an offer. If the stored row loses its ID, the record still blocks taking in a replacement
+from Discord. The record can outlive the message's place in the normal status history window.
 
 The Gateway shares one asynchronous transcript search and retry schedule across messages
 waiting for the same Codex session and root. The first search starts immediately when a place

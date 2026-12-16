@@ -19,6 +19,7 @@ const { optionalReplyContext } = require('./reply-context-fetch');
 const { createReplyDelivery } = require('./reply-delivery');
 const { caughtError } = require('./recovery-fetch');
 const { notSubmittedRow } = require('./not-submitted-follow-up');
+const { MESSAGE_SET_ASIDE, readMessageForWork, logSetAsideMessage } = require('../state/unreadable-message');
 
 function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDiscordIds, bindingIdentityMatches, eventToInput, classifyReplyError }) {
   const { state, stateDir = path.dirname(state.dbPath), providers, sendReply, sendTransportReceipt, prepareReply, trackReceipt, observeOptions: observerOptions = {},
@@ -30,10 +31,11 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     onMissing: (key, fact) => writeMissingTranscript(state, key, fact), logger: observerOptions.logger
   });
   const observeOptions = { ...observerOptions, transcriptSearch };
+  const readWorkMessage = messageId => readMessageForWork(state, messageId, { logger: observeOptions.logger });
   const { issueTransportReceipt, launchTransportReceipt, waitForReceipts } = createTransportReceiptDelivery({
     state, sendTransportReceipt, trackReceipt, stopping: observeOptions.stopping
   });
-  const { abortNativeWork, enqueueOwnerWork, existingNativeWork, hasCurrentNativeAcknowledgment, holdOnReadFailure, observeResendApprovals, refreshCourierCustodyBlock, refreshNativeWorkChannel, recheckOwnerHolds, releaseAcknowledged, releaseHandledWithoutPost, startNativeWork, waitForNativeWork, retryRetiredCourierWork } = createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold, cancelUnsettledHold, onSettledPredecessor, canRecoverResends, stopping: observeOptions.stopping });
+  const { abortNativeWork, enqueueOwnerWork, existingNativeWork, hasCurrentNativeAcknowledgment, holdOnReadFailure, observeResendApprovals, refreshCourierCustodyBlock, refreshNativeWorkChannel, recheckOwnerHolds, releaseAcknowledged, releaseHandledWithoutPost, startNativeWork, waitForNativeWork, retryRetiredCourierWork } = createOwnerAdmission({ state, compareDiscordIds, onUnsettledHold, cancelUnsettledHold, onSettledPredecessor, canRecoverResends, stopping: observeOptions.stopping, logger: observeOptions.logger });
   const { serializeIntake, releaseIntake } = createIntakeSerialization({ recoveryKind, recoveryError });
   const deliverReply = createReplyDelivery({ state, sendReply, prepareReply, ACK_WAITING, MESSAGE_STATES, classifyReplyError, onUnrecordedReply });
 
@@ -66,7 +68,9 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     const input = eventToInput(message);
     if (!message?.author?.bot || !Array.isArray(input.attachments) || input.attachments.length !== 1 ||
       input.attachments[0]?.filename !== AGENT_ATTACHMENT_FILENAME) return null;
-    const stored = state.getMessage(message.id);
+    const result = readWorkMessage(message.id);
+    if (result.setAside) return input;
+    const stored = result.message;
     if (!stored) return null;
     return { ...input, content: stored.content, attachments: stored.attachments };
   }
@@ -358,7 +362,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
       refreshCourierCustodyBlock(message.id, ownerEntry, true);
       if (ownerEntry.dispatchBlocked) settleNative();
       const work = ownerEntry.dispatchBlocked
-        ? Promise.resolve({ status: COURIER_OUTCOMES.NOT_SUBMITTED, message: state.getMessage(message.id) })
+        ? Promise.resolve({ status: COURIER_OUTCOMES.NOT_SUBMITTED, message: readWorkMessage(message.id).message })
         : startNativeWork(message, signal, async (taskSignal, stopSignal) => {
         let result;
         const pickupDeadline = selected
@@ -367,7 +371,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
         try {
           refreshCourierCustodyBlock(message.id, ownerEntry, true);
           if (ownerEntry.dispatchBlocked) {
-            return { status: COURIER_OUTCOMES.NOT_SUBMITTED, message: state.getMessage(message.id) };
+            return { status: COURIER_OUTCOMES.NOT_SUBMITTED, message: readWorkMessage(message.id).message };
           }
           result = await dispatchParent(message, ownerEntry, refreshDispatchBlock, {
             signal: pickupDeadline?.signal || taskSignal,
@@ -385,14 +389,15 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
             if (isCodexWatcherNotice(message)) {
               result = {
                 status: COURIER_OUTCOMES.NOT_SUBMITTED,
-                message: state.getMessage(message.id),
+                message: readWorkMessage(message.id).message,
                 error: new Error('Codex watcher notice requires a matching courier route')
               };
             } else {
               result = await dispatchParent(message, ownerEntry, refreshDispatchBlock, { signal: taskSignal, stopSignal, continueUntilFinal, repeatOffer: true });
             }
           }
-          const promoted = state.getMessage(message.id);
+          const { message: promoted, setAside } = readWorkMessage(message.id);
+          if (setAside) return { status: MESSAGE_SET_ASIDE, message: null };
           if (promoted?.state === MESSAGE_STATES.REPLY_READY && result.message?.state !== MESSAGE_STATES.REPLY_READY) {
             result = { ...result, message: promoted };
           }
@@ -434,11 +439,16 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     }
   }
 
+  function reportIntake(intake) {
+    logSetAsideMessage(intake, observeOptions.logger);
+    return intake;
+  }
+
   async function handleMessage(message, signal, expectedBinding = null, onIntake = null, bypassBarrier = false) {
     const childBotRejection = rejectEnrolledChildBot(message, expectedBinding, true);
     if (childBotRejection) {
       if (!childBotRejection.stale) onIntake?.(message, childBotRejection);
-      return childBotRejection;
+      return reportIntake(childBotRejection);
     }
     const intake = await serializeIntake(message, async () => {
       const input = storedAttachmentInput(message) || await normalizeSurfaceMessage(message, {
@@ -453,12 +463,12 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
       const ready = readyForLive && (!expectedBinding || (
         currentBinding?.readiness === READINESS.READY && bindingIdentityMatches(expectedBinding, currentBinding)
       ));
-      const result = state.acceptDiscordMessage(input, {
+      const result = reportIntake(state.acceptDiscordMessage(input, {
         ready,
         expectedBinding,
         threadParentId: threadParentId(message),
         agentToken: signingTokenFor(input)
-      });
+      }));
       if (!result.stale) onIntake?.(message, result);
       return ready ? result : { ...result, held: true };
     }, { signal, bypassBarrier });
@@ -470,7 +480,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
 
   async function intakeMessage(message, ready = false, coverageId = null, expectedBinding = null, emitReceipt = false, signal = null, deadline = null, bypassBarrier = false) {
     const childBotRejection = rejectEnrolledChildBot(message, expectedBinding, ready, coverageId);
-    if (childBotRejection) return childBotRejection;
+    if (childBotRejection) return reportIntake(childBotRejection);
     const intake = await serializeIntake(message, async () => {
       const input = storedAttachmentInput(message) || await normalizeSurfaceMessage(message, {
           fetchImpl: agentAttachmentFetch,
@@ -484,13 +494,13 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
       const effectiveReady = !bypassBarrier && expectedBinding
         ? currentBinding?.readiness === READINESS.READY
         : ready;
-      return state.acceptDiscordMessage(input, {
+      return reportIntake(state.acceptDiscordMessage(input, {
         ready: effectiveReady,
         coverageId,
         expectedBinding,
         threadParentId: threadParentId(message),
         agentToken: signingTokenFor(input)
-      });
+      }));
     }, { signal, bypassBarrier });
     if (emitReceipt) launchIntakeReceipt(message, intake);
     return intake;
@@ -503,7 +513,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
 
   function retryTownHallChild(townHallReplay, machineId) {
     const input = townHallReplay.record.event;
-    return state.acceptDiscordMessage(input, { agentToken: signingTokenFor(input), townHallReplay, machineId });
+    return reportIntake(state.acceptDiscordMessage(input, { agentToken: signingTokenFor(input), townHallReplay, machineId }));
   }
 
   function resumeSubmitted(message, signal, { awaitExisting = false, continueUntilFinal = false, deferReply = false } = {}) {
@@ -541,7 +551,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
             if (isCodexWatcherNotice(message)) {
               result = {
                 status: COURIER_OUTCOMES.NOT_SUBMITTED,
-                message: state.getMessage(message.id),
+                message: readWorkMessage(message.id).message,
                 error: new Error('Codex watcher notice requires a matching courier route')
               };
             } else {
@@ -555,7 +565,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
         const holdReply = typeof deferReply === 'function' ? deferReply() : deferReply;
         return holdReply ? result : deliverReply(message, result, taskSignal);
       }, settleNative);
-      if (continueUntilFinal) return Promise.resolve({ status: 'observing', message: state.getMessage(message.id) });
+      if (continueUntilFinal) return Promise.resolve({ status: 'observing', message: readWorkMessage(message.id).message });
       return work;
     }, awaitExisting, continueUntilFinal);
     releaseAcknowledged(message.id);

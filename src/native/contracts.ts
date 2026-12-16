@@ -103,7 +103,7 @@ export interface NativeReplyInput {
 export interface NativeState {
   db?: object | null;
   getMessage: (messageId: string) => NativeMessage | null | undefined;
-  claimDispatch: (messageId: string) => DispatchClaim;
+  claimDispatch: (messageId: string, logger?: (line: string) => void) => DispatchClaim;
   markSubmitted: (messageId: string, cursor?: PersistedObserverCursor | null, marker?: string | null, listenerInstanceId?: string) => NativeMessage | null | undefined;
   markNotSubmitted: (messageId: string, error?: unknown) => NativeMessage | null | undefined;
   markDispatchFailed: (messageId: string, error?: unknown) => NativeMessage | null | undefined;

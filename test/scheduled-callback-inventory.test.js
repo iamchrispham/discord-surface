@@ -267,7 +267,7 @@ const GUARDED_SITES = {
   'Discord message': `${HANDOFF}: the channel is caught up from history`,
   'Discord recovery deadline': 'only the deadline callback can throw, and the reply settle it calls hands off',
   'Discord resume': 'the connection report catches its own write and async recovery handles its own errors',
-  'Discord shard disconnect': 'the reconnect that follows recovers every binding',
+  'Discord shard disconnect': 'the running command stops even if pausing intake throws, and its next start recovers from durable custody',
   'Discord shard ready': 'the connection report catches its own write and async recovery handles its own errors',
   'Discord shard reconnecting': 'the reconnect that follows recovers every binding',
   'Discord thread create': 'an unenrolled thread is enrolled again by its next message, whose live path hands off',

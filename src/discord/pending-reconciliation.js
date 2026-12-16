@@ -3,6 +3,7 @@
 const { guardListener, scheduleMicrotask } = require('../scheduled-callback');
 const { caughtError } = require('./recovery-fetch');
 const { HANDOFF_NOT_RUN } = require('./recovery-handoff');
+const { MESSAGE_SET_ASIDE, readMessageForWork } = require('../state/unreadable-message');
 const { TranscriptSearchTimeout } = require('../../dist/native/transcript-search');
 const { nativeOwnerKey, ownerHoldCovers, ownerHoldKey, ownerHoldScope, ownerRouteKey,
   unreadyThreadHold } = require('../state/owner-hold');
@@ -10,6 +11,8 @@ const { nativeOwnerKey, ownerHoldCovers, ownerHoldKey, ownerHoldScope, ownerRout
 function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STATES, CODEX_VALIDATION_KINDS, recoveryKind, waitForRecoveryOperation, startReconciliationLookup, recoveryFetch, attachReconciliationWaiter, storeReconciliationSnapshot, hasReconciliationLookup, assertPublicThread, storedChannelMatches, conductorMarkerMatchesTopic, DISPATCH_OUTCOMES }) {
   return {
     async reconcilePending(before, signal, readyOnly = false, channelIds = null, messageIds = null, onClaudeHandover, qualifiedThread = null) {
+      const readWorkMessage = messageId => readMessageForWork(this.state, messageId, { logger: this.logger });
+      const getWorkMessage = messageId => readWorkMessage(messageId).message;
       const deadline = Date.now() + this.recoveryTimeoutMs;
       const passLifecycle = this.lifecycleEpoch;
       const passConnectionEpoch = this.connectionEpoch;
@@ -50,7 +53,9 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
       });
       const blockedOwners = new Set();
       const block = message => {
-        const current = this.state.getMessage(message.id) || message;
+        const stored = readWorkMessage(message.id);
+        if (stored.setAside) return null;
+        const current = stored.message || message;
         const scope = ownerHoldScope(this.state, current);
         if (scope) blockedOwners.add(ownerHoldKey(scope));
         return scope;
@@ -70,7 +75,8 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
           const threadRetries = new Map();
           const immediateIds = [];
           for (const messageId of retryMessageIds) {
-            const message = this.state.getMessage(messageId);
+            const { message, setAside } = readWorkMessage(messageId);
+            if (setAside) continue;
             const thread = message && unreadyThreadHold(this.state, message);
             if (!thread) { immediateIds.push(messageId); continue; }
             const ids = threadRetries.get(thread.threadId) || [];
@@ -154,7 +160,7 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
             deferReply: () => {
               const deferred = !canDeliverSettledReply(message, storedMessage);
               if (deferred && !storedMessage.channel &&
-                this.state.getMessage(message.id)?.state === MESSAGE_STATES.REPLY_READY) queueReconciliationRetry([message.id]);
+                getWorkMessage(message.id)?.state === MESSAGE_STATES.REPLY_READY) queueReconciliationRetry([message.id]);
               return deferred;
             }
           });
@@ -164,7 +170,7 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
           if (admitted && typeof admitted.catch === 'function') admitted.catch(() => {});
         } catch (error) {
           if (recoveryKind(error) === CODEX_VALIDATION_KINDS.STOPPED) break;
-          this.state.markObservationUnavailable(message.id, caughtError(error));
+          if (!readWorkMessage(message.id).setAside) this.state.markObservationUnavailable(message.id, caughtError(error));
         }
       }
       // F14 phase 2: the existing bounded channel fetch / reply reconciliation.
@@ -351,12 +357,12 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
                 deadline
               );
               const stillAccepted = result?.status === DISPATCH_OUTCOMES.NOT_SUBMITTED &&
-                this.state.getMessage(message.id)?.state === 'accepted';
+                getWorkMessage(message.id)?.state === 'accepted';
               if (!stillAccepted || result.retryRefusal || result.error instanceof TranscriptSearchTimeout ||
                   !this.state.getMessageRoute(message.deliveryChannelId || message.channelId)?.ready) break;
             }
           } else if (message.state === 'submitted') {
-            const current = this.state.getMessage(message.id);
+            const current = getWorkMessage(message.id);
             if (current?.state === 'reply_ready') {
               this.state.recoverNativeReplyAcknowledgment(message.id);
               recoveryOperationStarted = false;
@@ -367,13 +373,15 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
             recoveryOperationStarted = false;
             result = await deliverReplyWithinRecovery(storedMessage, { status: message.state, message });
           }
+          if (result?.status === MESSAGE_SET_ASIDE) continue;
           if (result === DISPATCH_OUTCOMES.NOT_SUBMITTED || result?.status === DISPATCH_OUTCOMES.NOT_SUBMITTED) {
             block(message);
           }
         } catch (error) {
           if (recoveryKind(error) === CODEX_VALIDATION_KINDS.STOPPED) return this.state.recoveryCandidates(before).filter(allowed);
+          const { message: current, setAside } = readWorkMessage(message.id);
+          if (setAside) continue;
           if (recoveryKind(error) === CODEX_VALIDATION_KINDS.DEADLINE) {
-            const current = this.state.getMessage(message.id);
             if (!recoveryOperationStarted || current?.state === 'reply_ready') {
               // The preflight check or reply preparation skipped delivery, so retain custody for a fresh pass.
               queueReconciliationRetry([message.id]);
