@@ -391,6 +391,14 @@ function isTransientNetworkError(error: unknown): error is TransientNetworkError
   return error instanceof Error && !hasTransportControlMetadata(error) && TRANSIENT_NETWORK_CODES.has((error as Partial<TransientNetworkError>).code);
 }
 
+export function isDiscordTransportFailure(error: unknown): boolean {
+  try {
+    return Boolean(supportedTransportCause(error, isStructuredDnsError) ?? supportedTransportCause(error, isTransientNetworkError));
+  } catch {
+    return false;
+  }
+}
+
 function supportedTransportCause<T extends Error>(error: unknown, matches: (value: unknown) => value is T): T | null {
   if (hasTransportControlMetadata(error)) return null;
   if (matches(error)) return error;

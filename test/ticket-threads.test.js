@@ -605,6 +605,53 @@ test('#659 round 3 F1 a code-less 404 after reopen sends no add', async t => {
   });
 });
 
+for (const [failure, readError] of [
+  ['server error', Object.assign(new Error('Internal Server Error'), { status: 500 })],
+  ['rate limit', Object.assign(new Error('RateLimitError[/channels/:id/thread-members/:id]'), { name: 'RateLimitError' })],
+  ['timeout', Object.assign(new Error('Membership request timed out'), { name: 'TimeoutError' })],
+  ['network error', new TypeError('fetch failed', { cause: Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }) })]
+]) {
+  test(`#784 sends the add after a ${failure} reading membership after reopen`, async t => {
+    const { f, args, thread } = await archivedFixture(t);
+    const fetch = f.memberApi.fetch;
+    f.memberApi.fetch = async (...params) => {
+      if (f.memberChecks.length === 2) throw readError;
+      return fetch(...params);
+    };
+    const printed = [];
+
+    const opened = await threadOpen(args, { ...f.deps, print: result => printed.push(result) });
+
+    assert.deepEqual(f.memberAdds, [{ threadId: thread.id, userId: 'operator' }]);
+    assert.deepEqual(printed, [opened]);
+    assert.equal(opened.operatorMembership.status, 'add-sent');
+    assert.equal(opened.operatorMembership.reopen, 'confirmed');
+    assert.match(opened.operatorMembership.reason, /membership before the add is unknown/i);
+  });
+}
+
+test('#784 reports both failures when the membership read after reopen and the add fail', async t => {
+  const { f, args, thread } = await archivedFixture(t);
+  const fetch = f.memberApi.fetch;
+  f.memberApi.fetch = async (...params) => {
+    if (f.memberChecks.length === 2) throw Object.assign(new Error('Membership read unavailable'), { status: 503 });
+    return fetch(...params);
+  };
+  const requests = [];
+  f.memberApi.add = async (threadId, userId) => {
+    requests.push({ threadId, userId });
+    throw Object.assign(new Error('Missing Access'), { status: 403 });
+  };
+
+  const opened = await threadOpen(args, f.deps);
+
+  assert.deepEqual(requests, [{ threadId: thread.id, userId: 'operator' }]);
+  assert.equal(f.threadMembers.get(thread.id).has('operator'), false);
+  assert.equal(opened.operatorMembership.status, OPERATOR_MEMBERSHIP.NOT_ADDED);
+  assert.equal(opened.operatorMembership.reopen, 'confirmed');
+  assert.match(opened.operatorMembership.reason, /Membership read unavailable.*add failed.*Missing Access/i);
+});
+
 test('#659 F1 an archived lookup refusal and an add refusal after reopen print different outcomes', async t => {
   const { f, args, thread } = await archivedFixture(t);
   const printed = [];

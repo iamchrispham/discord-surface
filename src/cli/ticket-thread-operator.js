@@ -1,8 +1,12 @@
 const { waitForRecoveryOperation } = require('../discord');
-const { caughtMessage, caughtReader } = require('../discord/recovery-fetch');
+const {
+  caughtMessage, caughtReader, classifyDiscordRecoveryResponse, isDiscordTransportFailure
+} = require('../discord/recovery-fetch');
 
 const DISCORD_UNKNOWN_MEMBER = 10007;
-const OPERATOR_MEMBERSHIP = Object.freeze({ ADDED: 'added', ALREADY_MEMBER: 'already-member', NOT_ADDED: 'not-added' });
+const OPERATOR_MEMBERSHIP = Object.freeze({
+  ADDED: 'added', ADD_SENT: 'add-sent', ALREADY_MEMBER: 'already-member', NOT_ADDED: 'not-added'
+});
 const REOPEN = Object.freeze({ NOT_ATTEMPTED: 'not-attempted', CONFIRMED: 'confirmed', UNKNOWN: 'unknown' });
 const REQUEST = Object.freeze({ MEMBER: 'member-read', THREAD: 'thread-read', REOPEN: 'reopen', ADD: 'add' });
 const REQUEST_OUTCOME = Object.freeze({
@@ -23,10 +27,20 @@ async function isOperatorMember(thread, operatorId) {
   }
 }
 
+function isPassingMembershipReadFailure(error, read) {
+  const { invalidRequest, missingChannel, rateLimit } = classifyDiscordRecoveryResponse(error, read);
+  if (missingChannel || (invalidRequest && !rateLimit)) return false;
+  if (rateLimit) return true;
+  const status = read('status') ?? read('statusCode') ?? caughtReader(read('response'))('status');
+  if (typeof status === 'number') return status >= 500 && status < 600;
+  return isDiscordTransportFailure(error) || ['AbortError', 'TimeoutError'].includes(read('name'));
+}
+
 async function addTicketThreadOperator(client, thread, operatorId, { PermissionFlagsBits }, { signal, deadline, assertBound }) {
   let reopen = REOPEN.NOT_ATTEMPTED;
   let request;
   let localDeadline;
+  let membershipReadFailure;
   const result = (status, reason) => reason === undefined ? { status, reopen } : { status, reopen, reason };
   const notAdded = reason => result(OPERATOR_MEMBERSHIP.NOT_ADDED, reason);
   const assertCurrent = nextWrite => {
@@ -66,11 +80,21 @@ async function addTicketThreadOperator(client, thread, operatorId, { PermissionF
         }
         thread = reopened;
         request = REQUEST.MEMBER;
-        if (await isOperatorMember(thread, operatorId)) return result(OPERATOR_MEMBERSHIP.ALREADY_MEMBER);
+        try {
+          if (await isOperatorMember(thread, operatorId)) return result(OPERATOR_MEMBERSHIP.ALREADY_MEMBER);
+        } catch (error) {
+          const read = caughtReader(error);
+          if (!isPassingMembershipReadFailure(error, read)) throw error;
+          membershipReadFailure = `Could not check operator membership (${caughtMessage(error, read)}).`;
+        }
       }
       assertCurrent('add');
       request = REQUEST.ADD;
       await thread.members.add(operatorId);
+      if (membershipReadFailure) {
+        return result(OPERATOR_MEMBERSHIP.ADD_SENT,
+          `${membershipReadFailure} Discord confirmed the add request. Membership before the add is unknown.`);
+      }
       return result(OPERATOR_MEMBERSHIP.ADDED);
     }, signal, deadline);
   } catch (error) {
@@ -80,7 +104,8 @@ async function addTicketThreadOperator(client, thread, operatorId, { PermissionF
 
     if (signal.aborted) {
       if (request === REQUEST.ADD) {
-        throw new Error(`${caughtMessage(error)}. The add request was sent, and ${REQUEST_OUTCOME[REQUEST.ADD]}.${reopenDetail}`,
+        const priorRead = membershipReadFailure ? `${membershipReadFailure} ` : '';
+        throw new Error(`${priorRead}${caughtMessage(error)}. The add request was sent, and ${REQUEST_OUTCOME[REQUEST.ADD]}.${reopenDetail}`,
           { cause: error });
       }
       const unsent = reopen === REOPEN.NOT_ATTEMPTED ? 'reopen or add' : 'add';
@@ -99,6 +124,11 @@ async function addTicketThreadOperator(client, thread, operatorId, { PermissionF
     if (request === undefined) return notAdded(`${message}. No membership request was sent.`);
     if (request === REQUEST.MEMBER && status === 404) {
       return notAdded(`Discord returned ${message}, so ${REQUEST_OUTCOME[request]}. Open the ticket again to check.`);
+    }
+    if (membershipReadFailure && request === REQUEST.ADD) {
+      const uncertain = typeof status !== 'number' || (status >= 500 && status < 600);
+      const outcome = uncertain ? ` As a result, ${REQUEST_OUTCOME[REQUEST.ADD]}.` : '';
+      return notAdded(`${membershipReadFailure} The add failed (${message}).${outcome}`);
     }
     if (typeof status === 'number' && !(status >= 500 && status < 600)) return notAdded(message);
     const detail = typeof status === 'number' ? 'Discord returned a server error' : 'No answer from Discord';

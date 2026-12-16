@@ -369,15 +369,18 @@ thread is recorded and enrolled the command adds the operator as a member. It fi
 whether the operator already is one, so a repeat open adds nobody twice. The command posts nothing
 itself. Discord writes one notice in the thread for the add, and intake refuses it like any other
 bot message, so it never reaches the session. The printed result carries `operatorMembership`,
-whose `status` is `added`, `already-member` or `not-added`, with a `reason` for `not-added`. Its
+whose `status` is `added`, `add-sent`, `already-member` or `not-added`. The `reason` for
+`add-sent` explains that Discord confirmed the add request and membership before it is unknown.
+The `reason` for `not-added` explains what prevented a confirmed add. Its
 `reopen` is `not-attempted`, `confirmed` when Discord reports the thread active, or `unknown`
 when a reopen was attempted without that confirmation. An add failure keeps the thread recorded
 and enrolled. The next open checks again before attempting another add.
 
 To bring a ticket thread opened earlier into line, open its ticket again. If the thread is
 archived and Discord confirms the operator is missing, the command reopens it, checks membership
-again and adds the operator if they are still missing. An archived thread stays archived when
-the operator is already a member or membership cannot be checked. An open typically comes just
+again and adds the operator if they are still missing or the second read fails temporarily.
+If Discord refuses the second read, the command sends no add. An archived thread stays archived when
+the operator is already a member or the first membership read fails. An open typically comes just
 before a post that would reactivate the thread, so the operator can join before that first post.
 Reopening moves the ticket out of the archived list and keeps it active even if the add fails or
 the session stops before posting. It stays active until archived again. A successful repair
