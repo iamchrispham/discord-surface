@@ -1,5 +1,3 @@
-const NOT_EXECUTED_RECEIPT = 'accepted-not-executed';
-
 function createMessageRecoveryHandlers({
   boardRefreshHandlers, topicPublicationHandlers, decisionHandlers, courierRouteHandlers, MESSAGE_STATES, COURIER_OUTCOMES,
   COURIER_RECEIPT_KINDS, TRANSPORT_RECEIPT_OUTCOME, TRANSPORT_RECEIPT_ATTEMPT, INTERACTION_TRANSPORT, INTERACTION_ORIGIN,
@@ -150,7 +148,7 @@ function createMessageRecoveryHandlers({
       assertDecisionAnswerRecoverable(this, message, MESSAGE_STATES, BindingError);
       const receipts = this.db.prepare('SELECT id, kind, detail, created_at FROM receipts WHERE discord_id=? AND kind<>? ORDER BY id')
         .all(messageId, LATE_DECISION_ACCEPT);
-      const previous = receipts.find(row => row.kind === NOT_EXECUTED_RECEIPT);
+      const previous = this.findAcceptedNotExecutedReceipt(receipts);
       if (previous) {
         const detail = parseJson(previous.detail, {});
         if (message.state !== MESSAGE_STATES.REJECTED || detail.nativeId !== nativeId ||
@@ -174,9 +172,7 @@ function createMessageRecoveryHandlers({
           receipts.some(receipt => !UNATTEMPTED_RECEIPTS.has(receipt.kind) && !refusedAttempt(receipt))) {
         throw new BindingError('not_executed refuses attempted or ambiguous custody');
       }
-      this.db.prepare('UPDATE messages SET state=?, updated_at=? WHERE discord_id=? AND state=?')
-        .run(MESSAGE_STATES.REJECTED, now(), messageId, MESSAGE_STATES.ACCEPTED);
-      this.receipt(messageId, NOT_EXECUTED_RECEIPT, {
+      this.recordAcceptedNotExecuted(messageId, {
         nativeId, generation, evidenceScope,
         ...(refused ? { listenerRefusals: refused.refusals.map(receipt => ({
           receiptId: Number(receipt.id), error: parseJson(receipt.detail, {}).error, at: receipt.created_at

@@ -542,6 +542,7 @@ const bindingLifecycleHandlers = createBindingLifecycleHandlers({
 
 const { assertDecisionAnswerRecoverable, LATE_DECISION_ACCEPT } = require('./state/decision-failure-notice');
 const { MESSAGE_RECOVERY_RESOLUTIONS } = require('./state/message-recovery-resolutions');
+const { NOT_EXECUTED_RECEIPT, recordAcceptedNotExecuted } = require('./state/accepted-message-disposition');
 const messageRecoveryHandlers = createMessageRecoveryHandlers({
   boardRefreshHandlers, topicPublicationHandlers, decisionHandlers, courierRouteHandlers, MESSAGE_STATES, COURIER_OUTCOMES,
   COURIER_RECEIPT_KINDS, TRANSPORT_RECEIPT_OUTCOME, TRANSPORT_RECEIPT_ATTEMPT, INTERACTION_TRANSPORT, INTERACTION_ORIGIN,
@@ -730,13 +731,17 @@ class SurfaceState {
   }
 
   unbind(channelId, options) {
-    const unbound = bindingLifecycleHandlers.unbind.call(this, channelId, options);
+    return this.unbindWithReport(channelId, options).unbound;
+  }
+
+  unbindWithReport(channelId, options) {
+    const report = bindingLifecycleHandlers.unbind.call(this, channelId, options);
     try {
       for (const { line } of this.retireDeletedAnswerFailures(channelId)) process.stderr.write(`discord-surface: ${line}\n`);
     } catch {
       process.stderr.write(`discord-surface: could not clear retired decision answer failures for ${channelId}\n`);
     }
-    return unbound;
+    return report;
   }
 
   getBinding(channelId) {
@@ -973,12 +978,21 @@ class SurfaceState {
 
   assertConductorOwnerFree(provider, conductorId, channelId = null) { return bindingLifecycleHandlers.assertConductorOwnerFree.apply(this, arguments); }
 
-  hasUnresolved(channelId) {
+  unreadableAcceptedMessageIds(channelId) {
+    return require('./state/unreadable-message').unreadableAcceptedMessages(this, channelId, MESSAGE_STATES.ACCEPTED);
+  }
+
+  hasUnresolved(channelId, setAsideMessageIds = []) {
     const states = [...ACTIVE_STATES];
-    const row = this.db.prepare(`SELECT 1 FROM messages WHERE channel_id=? AND state IN (${states.map(() => '?').join(',')}) LIMIT 1`)
-      .get(channelId, ...states);
+    const exception = setAsideMessageIds.length ? 'AND NOT EXISTS (SELECT 1 FROM json_each(?) WHERE value=messages.discord_id)' : '';
+    const row = this.db.prepare(`SELECT 1 FROM messages WHERE channel_id=? AND state IN (${states.map(() => '?').join(',')}) ${exception} LIMIT 1`)
+      .get(channelId, ...states, ...(setAsideMessageIds.length ? [JSON.stringify(setAsideMessageIds)] : []));
     if (row) return true;
     return this.hasPendingDecisionClick(channelId);
+  }
+
+  endSetAsideMessagesForBinding(binding, messageIds) {
+    return require('./state/unreadable-message').endSetAsideMessagesForBinding(this, binding, messageIds);
   }
 
   hasPendingDecisionClick(channelId) {
@@ -1617,6 +1631,12 @@ class SurfaceState {
 
   undispatchedResendApprovals(messageIds) { return messageRecoveryHandlers.undispatchedResendApprovals.apply(this, arguments); }
   reconcileAcceptedNotExecuted(input) { return messageRecoveryHandlers.reconcileAcceptedNotExecuted.apply(this, arguments); }
+
+  findAcceptedNotExecutedReceipt(receipts) { return receipts.find(row => row.kind === NOT_EXECUTED_RECEIPT); }
+
+  recordAcceptedNotExecuted(messageId, detail) {
+    recordAcceptedNotExecuted(this, messageId, detail, { MESSAGE_STATES, now });
+  }
 
   reconcileUncertain(messageId, resolution) { return messageRecoveryHandlers.reconcileUncertain.apply(this, arguments); }
 
