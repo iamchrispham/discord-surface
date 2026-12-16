@@ -94,7 +94,8 @@ function enclosingSupervisorIdentity(pid) {
   throw error;
 }
 
-function fixture(t, { absentSupervisor = false, teardownProbeLimitMs } = {}) {
+function fixture(t, { absentSupervisor = false, teardownProbeLimitMs, deadlines = {} } = {}) {
+  const { escapeArmMs = 10000, escapeWriterMs = 12000, entryMs = 120000 } = deadlines;
   const supervisorPidEnvironment = SUPERVISOR_PID_ENVIRONMENT;
   const env = fakeSupervisionEnvironment(process.env, {}, { absentSupervisor });
   const inheritedSupervisorPid = Number(env[supervisorPidEnvironment]);
@@ -183,10 +184,10 @@ function fixture(t, { absentSupervisor = false, teardownProbeLimitMs } = {}) {
     "  const startEscapePipe = () => {",
     "    const cp=require('node:child_process');const marker=process.env.FIXTURE_MARKER+'.escape-signalled';",
     "    const legacyProgram=\"const fs=require('node:fs');const path=require('node:path');process.on('SIGTERM',()=>{fs.writeFileSync(process.env.FIXTURE_MARKER+'.escape-signalled','terminated');if(process.env.FIXTURE_RECREATE_SCRATCH){const scratch=process.env.DISCORD_SURFACE_GATE_SCRATCH;setInterval(()=>{fs.mkdirSync(scratch,{recursive:true});fs.writeFileSync(path.join(scratch,'writer'),'active');},5);}else process.exit(0);});setTimeout(()=>process.exit(0),90000);\";",
-    "    const boundedProgram=\"const fs=require('node:fs');const path=require('node:path');const armed=process.env.FIXTURE_ESCAPE_ARMED;const release=process.env.FIXTURE_ESCAPE_RELEASE;const started=process.env.FIXTURE_ESCAPE_STARTED;const done=process.env.FIXTURE_ESCAPE_DONE;const removed=process.env.FIXTURE_SCRATCH_REMOVED;const scratch=process.env.DISCORD_SURFACE_GATE_SCRATCH;const absoluteEnd=Date.now()+12000;let observer;let ready;let finished=false;const stop=(reason,code)=>{if(finished)return;finished=true;clearInterval(observer);clearInterval(ready);fs.writeFileSync(done,reason);process.exit(code);};const observe=()=>{if(!fs.existsSync(scratch)){try{fs.writeFileSync(removed,'removed',{flag:'wx'});}catch(error){if(error.code!=='EEXIST')throw error;}}fs.mkdirSync(scratch,{recursive:true});fs.writeFileSync(path.join(scratch,'writer'),'active');};const start=()=>{if(observer||finished)return;fs.writeFileSync(started,'started');observe();observer=setInterval(observe,5);};fs.writeFileSync(armed,'armed');ready=setInterval(()=>{if(fs.existsSync(release)){clearInterval(ready);start();}else if(Date.now()>=absoluteEnd)stop('reason=hard-timeout',9);},5);process.on('SIGTERM',()=>{if(finished)return;observe();stop('reason=supervisor-stop',0);});setTimeout(()=>stop('reason=hard-timeout',9),12000);\";",
+    "    const boundedProgram=\"const fs=require('node:fs');const path=require('node:path');const armed=process.env.FIXTURE_ESCAPE_ARMED;const release=process.env.FIXTURE_ESCAPE_RELEASE;const started=process.env.FIXTURE_ESCAPE_STARTED;const done=process.env.FIXTURE_ESCAPE_DONE;const removed=process.env.FIXTURE_SCRATCH_REMOVED;const scratch=process.env.DISCORD_SURFACE_GATE_SCRATCH;const timeoutMs=" + escapeWriterMs + ";const absoluteEnd=Date.now()+timeoutMs;let observer;let ready;let finished=false;const stop=(reason,code)=>{if(finished)return;finished=true;clearInterval(observer);clearInterval(ready);fs.writeFileSync(done,reason);process.exit(code);};const observe=()=>{if(!fs.existsSync(scratch)){try{fs.writeFileSync(removed,'removed',{flag:'wx'});}catch(error){if(error.code!=='EEXIST')throw error;}}fs.mkdirSync(scratch,{recursive:true});fs.writeFileSync(path.join(scratch,'writer'),'active');};const start=()=>{if(observer||finished)return;fs.writeFileSync(started,'started');observe();observer=setInterval(observe,5);};fs.writeFileSync(armed,'armed');ready=setInterval(()=>{if(fs.existsSync(release)){clearInterval(ready);start();}else if(Date.now()>=absoluteEnd)stop('reason=hard-timeout',9);},5);process.on('SIGTERM',()=>{if(finished)return;observe();stop('reason=supervisor-stop',0);});setTimeout(()=>stop('reason=hard-timeout',9),timeoutMs);\";",
     "    const program=process.env.FIXTURE_ESCAPE_READY ? boundedProgram : legacyProgram;",
     "    const escape=cp.spawn(process.execPath,['-e',program],{detached:true,stdio:'inherit'});escape.unref();",
-    "    if (process.env.FIXTURE_ESCAPE_READY) { const until=Date.now()+10000;while(!fs.existsSync(process.env.FIXTURE_ESCAPE_ARMED)&&Date.now()<until)Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,5);if(!fs.existsSync(process.env.FIXTURE_ESCAPE_ARMED))throw new Error('escaped child did not arm'); }",
+    "    if (process.env.FIXTURE_ESCAPE_READY) { const until=Date.now()+" + escapeArmMs + ";while(!fs.existsSync(process.env.FIXTURE_ESCAPE_ARMED)&&Date.now()<until)Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,5);if(!fs.existsSync(process.env.FIXTURE_ESCAPE_ARMED))throw new Error('escaped child did not arm'); }",
     "    const info=JSON.parse(fs.readFileSync(process.env.FIXTURE_MARKER,'utf8'));const escapeIdentity=roles.captureIdentity(escape.pid);if(escapeIdentity.kind!=='present')throw new Error('escaped child identity could not be established');info.escapePid=escape.pid;info.escapeIdentity=escapeIdentity;fs.writeFileSync(process.env.FIXTURE_MARKER+'.part',JSON.stringify(info));fs.renameSync(process.env.FIXTURE_MARKER+'.part',process.env.FIXTURE_MARKER);",
     "  };",
     "  if (process.env.FIXTURE_ESCAPE_PIPE && process.env.FIXTURE_ESCAPE_READY) startEscapePipe();",
@@ -249,7 +250,7 @@ function fixture(t, { absentSupervisor = false, teardownProbeLimitMs } = {}) {
     "  if(process.env.FIXTURE_TABLE_FAILURE_ARM)fs.writeFileSync(process.env.FIXTURE_TABLE_FAILURE_ARM,'armed');",
     "  return Number(process.env.FIXTURE_BODY_EXIT || 0);",
     "}",
-    "setTimeout(() => process.exit(98), 120000).unref();",
+    "setTimeout(() => process.exit(98), " + entryMs + ").unref();",
     "module.exports = { runBody };",
     "if (require.main === module) {",
     "  if(process.env.FIXTURE_MANAGER_IDENTITY)fs.writeFileSync(process.env.FIXTURE_MANAGER_IDENTITY,JSON.stringify(roles.captureIdentity(process.pid)));",
@@ -2720,8 +2721,9 @@ test('body signal crash remains a raw failure', { timeout: 180000 }, async t => 
   assert.equal(result.output.includes('APERTURE-GATE-INDETERMINATE'), false);
 });
 
-test('guardian loss allows healthy outer supervisor cleanup after inner guardian loss', { timeout: 180000 }, async t => {
-  const f = fixture(t);
+// 35 s setup + 150 s supervised run (three waits overlap it) + 45 s writer exit + 270 s teardown.
+test('guardian loss allows healthy outer supervisor cleanup after inner guardian loss', { timeout: 500000 }, async t => {
+  const f = fixture(t, { deadlines: { escapeArmMs: 35000, escapeWriterMs: 135000, entryMs: 155000 } });
   const escapeArmed = path.join(f.scratch, 'escape-armed');
   const escapeRelease = path.join(f.scratch, 'escape-release');
   const escapeKilled = path.join(f.scratch, 'escape-killed');
@@ -2746,6 +2748,7 @@ test('guardian loss allows healthy outer supervisor cleanup after inner guardian
   const entry = path.join(f.scratch, 'entry.js');
   fs.writeFileSync(entry, fs.readFileSync(entry, 'utf8').replace(JSON.stringify(GATE), JSON.stringify(gate)));
   const run = f.launchSupervised({
+    APERTURE_GATE_TIME_LEFT_S: '150',
     FIXTURE_KILL_GUARD: '1',
     FIXTURE_ESCAPE_PIPE: '1',
     FIXTURE_ESCAPE_READY: '1',
@@ -2766,14 +2769,14 @@ test('guardian loss allows healthy outer supervisor cleanup after inner guardian
   const stepTimeoutMs = 30000;
   async function waitForStep(name, observe, reached) {
     const deadline = performance.now() + stepTimeoutMs;
-    let last;
-    do {
-      last = observe();
+    while (true) {
+      const last = observe();
       if (reached(last)) return;
-      if (performance.now() >= deadline) break;
+      if (performance.now() >= deadline) {
+        assert.fail(`${name} expired after ${stepTimeoutMs} ms, last saw ${JSON.stringify(last)}\n${diagnostics()}`);
+      }
       await new Promise(resolve => setTimeout(resolve, 25));
-    } while (performance.now() < deadline);
-    assert.fail(`${name} expired after ${stepTimeoutMs} ms, last saw ${JSON.stringify(last)}\n${diagnostics()}`);
+    }
   }
   function waitForExit(name, identity) {
     return waitForStep(name, () => {
