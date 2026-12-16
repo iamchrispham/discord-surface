@@ -2777,7 +2777,35 @@ refused before sending. Terminal sent/unknown recovery still accepts its origina
 identity without resending. Legacy result compatibility uses the latest outcome per attempt,
 excludes preflight receipts, and matches the exact original child or its signed parent.
 
-### Send a town hall instruction
+### Type an operator message in Town Hall
+
+Set the room with `configure --town-hall-channel-id CHANNEL_ID` alongside the
+usual configuration flags. Choose an unbound text channel in the configured
+server. `status` shows the selection as `config.townHallChannelId`. Use
+`--town-hall-channel-id none` to clear it.
+
+When the configured operator types in that room, each ready conductor on this
+machine gets a copy in its own channel, with a link to the original. The
+session receives the full text and attachments and answers in its own channel.
+The bot replies under the original with the delivery count and the reason for
+each missed conductor. A conductor that was unready when the message arrived
+needs a fresh message.
+
+The Gateway saves later messages in each conductor's channel and holds them until
+its copy reaches the inbox or its delivery window ends. A late Gateway echo can
+deliver an unknown copy to its original binding while the same Town Hall is
+active, with no second post or change to an answer already sent. The `recover`
+command refuses IDs of originals, copies, and delivery replies. Town Hall posts
+share Discord's saved waits and retry within the original message's first hour.
+Forwarded, edited, unreadable, oversized, or expired messages get one reply
+explaining why they were skipped.
+
+At startup and reconnect, the Gateway reads messages from the room after its
+saved position. It delivers messages younger than an hour and reports older
+messages as undelivered. History starts when the room is configured. A second
+machine with its own store does not receive these messages.
+
+### Send a town hall instruction from a session
 
 `town-hall-send`, `town-hall-status` and `town-hall-withdraw` take the same
 caller flags as `agent-send`: `--provider`, `--channel-id` (the binding's

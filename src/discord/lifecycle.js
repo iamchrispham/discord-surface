@@ -98,8 +98,10 @@ function createGatewayLifecycleHandlers({
         this.readyConnection = loginConnection;
         this.recordConnectionReady();
       }
+      let startupConfig;
       try {
-        await this.registerApplicationCommand();
+        startupConfig = this.state.requireConfig();
+        await this.registerApplicationCommand(startupConfig.guildId);
       } catch (error) {
         this.logger(`Discord application command registration failed: ${caughtError(error).message}`);
       }
@@ -115,7 +117,12 @@ function createGatewayLifecycleHandlers({
       await scanStartupThreads(this, boundParents, epoch, waitForRecoveryOperation);
       checkFinalClose();
       const recoveryConnection = this.connectionEpoch;
-      const recovery = await this.recoverTransport('startup', epoch);
+      const townHallRead = this.operatorTownHall.recover(startupConfig);
+      if (townHallRead) await townHallRead;
+      let recovery = { ready: false, state: 'stopped' };
+      if (!townHallRead || recoveryConnection === this.connectionEpoch) {
+        recovery = await this.recoverTransport('startup', epoch);
+      }
       if (!this.isCurrentLifecycle(epoch)) throw recoveryError(CODEX_VALIDATION_KINDS.STOPPED, 'Discord startup was stopped during recovery');
       const reconnectableIntake = recovery.state === 'stopped' && recoveryConnection !== this.connectionEpoch;
       const finalClose = startupFinalCloses.get(this);
@@ -157,7 +164,7 @@ function createGatewayLifecycleHandlers({
       if (hasEndpointUnavailableBinding) this.ready = true;
       const reconnectBeforeSetup = this.reconnectPromise;
       this.started = true;
-      this.setTransportReady(!reconnectableIntake && this.readyConnection === this.connectionEpoch);
+      this.setTransportReady(!reconnectableIntake && this.readyConnection === this.connectionEpoch, startupConfig);
       if (recovery.error) this.handOffFailedRecovery('startup', epoch);
       this.flushLegacyParentReconciliation();
       this.resolveInteractionRecovery(this.transportReady);
@@ -300,6 +307,7 @@ function createGatewayLifecycleHandlers({
       await this.consumer.waitForReceipts();
       await acknowledgmentStop;
       this.client.off?.('messageCreate', this.boundMessage);
+      this.client.off?.('messageUpdate', this.boundMessageUpdate);
       this.client.off?.('threadCreate', this.boundThreadCreate);
       this.client.off?.('threadDelete', this.boundThreadDelete);
       this.client.off?.('interactionCreate', this.boundInteraction);

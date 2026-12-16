@@ -8,6 +8,7 @@ import type {
   OrdinaryBindingDependencies,
   OrdinaryBindingHandlers
 } from './ordinary-binding/contracts';
+const { assertNotTownHall } = require('../../src/state/configuration');
 export type {
   OrdinaryBindingSqlStatement,
   OrdinaryBindingDatabase,
@@ -312,6 +313,7 @@ export function createOrdinaryBindingHandlers(
       }
       try {
         const handoffResult = state.transaction(() => {
+          assertNotTownHall(state, channelId, BindingError);
           const current = state.getBinding(channelId);
           if (!bindingMatchesExpected(current, existing)) throw new StaleGenerationError('ordinary handoff source identity is stale');
           if (!current || current.provider !== PROVIDERS.CODEX || current.conductorId || current.repoKey ||

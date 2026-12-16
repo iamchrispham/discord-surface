@@ -6,6 +6,8 @@ const { writeFileSync } = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 const { COMMAND_FLAGS, RECOVER_FLAGS } = require('../src/cli/flag-policy');
+const { createOperatorTownHall } = require('../src/discord/operator-town-hall');
+const { discordIdAt } = require('../src/discord/thread-enrollment');
 const { READINESS } = require('../src/state');
 const { runDirectPost } = require('../src/direct-post');
 const { fixture: directFixture, response } = require('./direct-post-fixture');
@@ -158,6 +160,48 @@ async function recoveryWithInboundChild(t, mode) {
   return { state: f.state, withId, resultKey, childId };
 }
 
+async function observeLateTownHallPosts(state, kind) {
+  state.setConfig({ townHallChannelId: ROOM.channelId });
+  const copyChannel = '206';
+  const binding = state.bind({ ...SOURCE, channelId: copyChannel, nativeId: '66666666-6666-4666-8666-666666666666',
+    workspace: state.getBinding(SOURCE.channelId).workspace, conductorId: 'town-hall-test', repoKey: 'repo:town-hall-test' },
+  { intakeCutoff: '0' });
+  state.setBindingReadiness(copyChannel, READINESS.READY, 'fixture ready', binding);
+  const bot = { id: '901', bot: true };
+  const original = { ...ROOM, id: (BigInt(discordIdAt(Date.now())) + 1n).toString(), author: { id: '900' }, content: 'Town Hall note' };
+  const posts = [];
+  const gateway = {
+    state, connectionEpoch: 0, readyConnection: 0, inFlight: new Set(),
+    client: { user: bot, channels: { fetch: async id => ({ ...ROOM, id }) } },
+    canSendDeliveryNotice: () => true, recoveryTimeoutMs: 1000, historyMaxPages: 1, historyPageLimit: 1,
+    isCurrentBinding: copy => state.getBinding(copy.channelId)?.generation === copy.generation,
+    historyMessages: messages => messages,
+    fetchHistory: async () => []
+  };
+  const townHall = createOperatorTownHall(gateway, {
+    readyBinding: READINESS.READY, eventToInput: () => ({ attachments: [] }),
+    waitForRecoveryOperation: operation => operation(),
+    async sendDiscordMessage({ channelId, nonce }) {
+      posts.push({ channelId, nonce, id: (BigInt(original.id) + BigInt(posts.length + 1)).toString(),
+        guildId: ROOM.guildId, author: bot });
+      throw new Error('POST response lost');
+    }
+  });
+  assert.equal(townHall.accept(original), true);
+  await Promise.all(gateway.inFlight);
+  const record = () => JSON.parse(state.db.prepare('SELECT value FROM meta WHERE key=?')
+    .get(`operator-town-hall:original:${original.id}`).value);
+  const before = record();
+  assert.equal(before.reply.stage, 'outcome unknown');
+  assert.equal(before.recipients.find(copy => copy.channelId === copyChannel).stage, 'outcome unknown');
+  state.rebind({ ...binding, nativeId: '99999999-9999-4999-8999-999999999999' });
+  const post = posts.find(post => post.channelId === (kind === 'answer' ? ROOM.channelId : copyChannel));
+  assert.equal(townHall.observeEcho(post), true);
+  assert.equal(state.getMessage(post.id), null);
+  assert.deepEqual(record(), before);
+  return post.id;
+}
+
 for (const mode of ['reply', 'direct post', 'room', 'child']) {
   test(`${mode} recovery refuses foreign authors and accepts the bot's inbound child`, async t => {
     const { state, withId, resultKey, childId } = await recoveryWithInboundChild(t, mode);
@@ -177,6 +221,37 @@ for (const mode of ['reply', 'direct post', 'room', 'child']) {
     state.db.prepare('INSERT INTO meta(key, value) VALUES (?, ?)').run(BOT_KEY, '901');
     assert.equal(state.getMessage('6200'), null);
     assert.equal((await settled(state, withId('6200')))[resultKey], '6200');
+  });
+
+  for (const [kind, index] of [['answer', null], ['copy', 0]]) {
+    test(`${mode} recovery refuses the operator Town Hall ${kind} ID`, async t => {
+      const { state, withId } = await recoveryWithInboundChild(t, mode);
+      state.db.prepare('INSERT INTO meta(key, value) VALUES (?, ?)').run('operator-town-hall:post:6200', JSON.stringify({
+        key: 'operator-town-hall:original:6210', index, guildId: SOURCE.guildId,
+        channelId: index === null ? ROOM.channelId : SOURCE.channelId, botId: '901'
+      }));
+      await refused(state, withId('6200'), FOREIGN);
+      if (mode === 'reply') assert.equal(state.getMessage('6103').state, 'reply_unknown');
+    });
+  }
+
+  for (const kind of ['answer', 'old-generation copy']) {
+    test(`${mode} recovery refuses an observed late Town Hall ${kind} ID`, async t => {
+      const { state, withId } = await recoveryWithInboundChild(t, mode);
+      const postId = await observeLateTownHallPosts(state, kind);
+      await refused(state, withId(postId), FOREIGN);
+      if (mode === 'reply') assert.equal(state.getMessage('6103').state, 'reply_unknown');
+    });
+  }
+
+  test(`${mode} recovery refuses a saved operator Town Hall original`, async t => {
+    const { state, withId } = await recoveryWithInboundChild(t, mode);
+    state.db.prepare('INSERT INTO meta(key, value) VALUES (?, ?)').run('operator-town-hall:original:6200', JSON.stringify({
+      id: '6200', authorId: townHallRoute.operatorId, guildId: SOURCE.guildId, channelId: ROOM.channelId
+    }));
+    assert.equal(state.getMessage('6200'), null);
+    await refused(state, withId('6200'), FOREIGN);
+    if (mode === 'reply') assert.equal(state.getMessage('6103').state, 'reply_unknown');
   });
 }
 
