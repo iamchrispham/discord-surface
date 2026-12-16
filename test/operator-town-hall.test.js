@@ -311,6 +311,84 @@ test('one outcome reply lists admissions, unavailable conductors, refused posts,
   assert.equal(f.posts.filter(post => post.channelId === '204').length, 1);
 });
 
+test('a 429 on a copy and its answer waits and retries each with the same nonce', FIXTURE, async t => {
+  const f = fixture(t);
+  f.binding('201');
+  await f.ready();
+  const attempts = new Map();
+  const retryMs = 25;
+  f.setPostBehavior(({ channelId, complete }) => {
+    const previous = attempts.get(channelId);
+    if (!previous) {
+      attempts.set(channelId, [Date.now()]);
+      return { ok: false, status: 429, json: async () => ({ retry_after: retryMs / 1000 }) };
+    }
+    previous.push(Date.now());
+    return complete();
+  });
+  const original = f.message();
+  f.client.emit('messageCreate', original);
+  await f.idle();
+  assert.deepEqual(f.posts.map(post => post.channelId), ['201', '201', ROOM, ROOM]);
+  for (const channelId of ['201', ROOM]) {
+    const [first, second] = f.posts.filter(post => post.channelId === channelId);
+    assert.equal(first.payload.nonce, second.payload.nonce);
+    const [limitedAt, retriedAt] = attempts.get(channelId);
+    assert.ok(retriedAt >= limitedAt + retryMs);
+  }
+  assert.deepEqual(f.dispatched.map(row => row.id), [f.posts[1].posted.id]);
+  assert.equal(f.plan(original.id).reply.messageId, f.posts[3].posted.id);
+  assert.match(f.posts[3].payload.content, /Delivered to 1 of 1/);
+});
+
+test('a saved 429 retry survives stop and restart', FIXTURE, async t => {
+  const f = fixture(t);
+  f.binding('201');
+  await f.ready();
+  let sawRateLimit;
+  const rateLimited = new Promise(resolve => { sawRateLimit = resolve; });
+  let retriedAt;
+  f.setPostBehavior(({ channelId, complete }) => {
+    if (channelId !== '201') return complete();
+    if (f.posts.length === 1) {
+      return { ok: false, status: 429, json: async () => {
+        setImmediate(sawRateLimit);
+        return { retry_after: 0.25 };
+      } };
+    }
+    retriedAt = Date.now();
+    return complete();
+  });
+  const original = f.message();
+  f.client.emit('messageCreate', original);
+  await rateLimited;
+  const held = f.plan(original.id).recipients[0];
+  assert.equal(held.stage, 'planned');
+  assert.equal(typeof held.retryAt, 'number');
+  await f.gateway.stop();
+  assert.equal(f.posts.length, 1);
+  await f.restart();
+  await f.idle();
+  assert.ok(retriedAt >= held.retryAt);
+  assert.equal(f.posts[1].payload.nonce, held.nonce);
+  assert.equal(f.plan(original.id).recipients[0].stage, 'admitted');
+  assert.equal(f.plan(original.id).reply.stage, 'sent');
+});
+
+test('a retry beyond the hour is reported as rate limited and never sent early', FIXTURE, async t => {
+  const f = fixture(t);
+  f.binding('201');
+  await f.ready();
+  f.setPostBehavior(({ channelId, complete }) => channelId === ROOM ? complete() :
+    { ok: false, status: 429, json: async () => ({ retry_after: 3600 }) });
+  f.client.emit('messageCreate', f.message());
+  await f.idle();
+  assert.deepEqual(f.posts.map(post => post.channelId), ['201', ROOM]);
+  assert.match(f.posts[1].payload.content, /rate limit/i);
+  assert.doesNotMatch(f.posts[1].payload.content, /channel refused/);
+  assert.deepEqual(f.dispatched, []);
+});
+
 for (const echo of [false, true]) {
   test(`restart keeps a stopped copy ${echo ? 'admitted from its echo' : 'by matching its nonce'} and posts the remaining copy`, FIXTURE, async t => {
     const f = fixture(t);
