@@ -4,10 +4,12 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const { recordNativeAcknowledgment } = require('../src/acknowledgment');
 const { main } = require('../src/cli');
+const { createFenceCommand } = require('../src/cli/handoff-fence-command');
 const { threadDeadlineStatus } = require('../src/cli/thread-deadline-status');
 const { createDecisionConsumer } = require('../src/discord/decision');
 const { createNotSubmittedFollowUp } = require('../src/discord/not-submitted-follow-up');
 const { RECOVERY_DEADLINE_MARKER_PREFIX } = require('../src/discord/recovery-fetch');
+const { ordinaryBindingDecision } = require('../src/ordinary-codex');
 const { MESSAGE_STATES } = require('../src/state');
 const { fixture } = require('./issue-thread-fixture');
 const { createFixture, markSubmitted, submitCourierAttempt } = require('./helpers/courier-public-recovery.cjs');
@@ -214,4 +216,23 @@ test('every recover help example includes the program name', async t => {
   const examples = help.split('\n').map(line => line.trim()).filter(line => /^(?:\S+ )?recover --/.test(line));
   assert.equal(examples.length, 4);
   for (const example of examples) assert.match(example, /^discord-surface recover --/);
+});
+
+test('ordinary takeover advice prints the entire handoff command', () => {
+  const binding = { provider: 'codex', channelId: '1000', guildId: '100', nativeId: 'prior',
+    workspace: '/work', generation: 3, active: true };
+  const request = { ...binding, nativeId: 'next' };
+  assert.throws(() => ordinaryBindingDecision(binding, request, true), {
+    message: 'channel is already bound to another owner; run discord-surface handoff --ordinary --provider codex ' +
+      '--channel-id 1000 --from-native-id prior --from-generation 3 --native-id next --workspace /work --handoff-id <unique-id>'
+  });
+});
+
+test('a refused fence post prints the whole retry command', async () => {
+  const fence = createFenceCommand('ordinary handoff', 'handoff --ordinary', {
+    requireInstalled: () => ({ Client: class {}, GatewayIntentBits: { Guilds: 1 } })
+  });
+  await assert.rejects(() => fence.post({ send: async () => { throw new Error('no send permission'); } }), {
+    message: 'ordinary handoff could not post a Discord fence: no send permission. Run discord-surface handoff --ordinary again.'
+  });
 });

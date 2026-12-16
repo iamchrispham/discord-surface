@@ -350,7 +350,7 @@ test('explicit ordinary handoff fences remote messages through its ownership com
   assert.equal(rejected.wasDeleted(), true);
 
   const denied = await invokeCase('100', { denyPost: true });
-  assert.match(denied.error?.message || '', /missing send permission.*Run handoff --ordinary again/);
+  assert.match(denied.error?.message || '', /missing send permission.*Run discord-surface handoff --ordinary again/);
   assert.equal(denied.snapshot.binding.nativeId, CODEX);
   assert.equal(denied.snapshot.binding.generation, 1);
   assert.equal(denied.snapshot.binding.readiness, READINESS.READY);

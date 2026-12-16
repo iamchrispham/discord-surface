@@ -1,5 +1,7 @@
 import * as path from 'node:path';
 
+const { printedCommand } = require('../src/cli/printed-command') as { printedCommand(command: string): string };
+
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export type OrdinaryProvider = 'codex' | 'claude';
@@ -169,7 +171,7 @@ export function ordinaryBindingDecision(
     throw new Error('channel is already bound to another owner; Claude owner replacement requires an explicit supported handoff');
   }
   const handoffCommand = [
-    'handoff --ordinary --provider codex',
+    printedCommand('handoff --ordinary --provider codex'),
     `--channel-id ${request.channelId}`,
     `--from-native-id ${existing.nativeId}`,
     `--from-generation ${existing.generation}`,

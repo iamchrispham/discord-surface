@@ -15,6 +15,7 @@ import { TOWN_HALL_CHILD_REFUSALS, TOWN_HALL_JOURNAL_RECEIPTS, type TownHallBroa
 const { FINAL_INTAKE_REFUSAL_REASONS } = require('../../../src/state/intake') as {
   FINAL_INTAKE_REFUSAL_REASONS: readonly string[];
 };
+const { printedCommand } = require('../../../src/cli/printed-command') as { printedCommand(command: string): string };
 
 export const TOWN_HALL_PROGRESS = {
   PLANNED: 'planned', POSTED: 'posted', NOT_SENT: 'not sent', UNKNOWN: 'outcome unknown', HELD: 'held',
@@ -48,7 +49,7 @@ type ProgressRow = {
 };
 type BroadcastSummary = { broadcastId: string; source: TownHallBroadcastSnapshot['plan']['source'];
   deadlineAt: number | null; counts: Record<string, number>; needsRecovery: boolean;
-  sourceThreadDeleted?: true; withdrawCommand?: 'town-hall-withdraw' }
+  sourceThreadDeleted?: true; withdrawCommand?: string }
   | { journalKey: string; state: 'unreadable'; error: string };
 
 type Recoverable = { attemptId: string | null; nonce: string };
@@ -255,7 +256,7 @@ export function listUnfinishedTownHalls(deps: TownHallJournalDependencies, state
       for (const recipient of recipients) counts[recipient.state] += 1;
       const needsRecovery = room.parts.some(part => part.recover) || recipients.some(recipient => recipient.recover);
       return [{ broadcastId, source, deadlineAt, counts, needsRecovery,
-        ...(sourceThreadDeleted ? { sourceThreadDeleted: true, ...(!stopped ? { withdrawCommand: 'town-hall-withdraw' } : {}) } : {}) }];
+        ...(sourceThreadDeleted ? { sourceThreadDeleted: true, ...(!stopped ? { withdrawCommand: printedCommand('town-hall-withdraw') } : {}) } : {}) }];
     } catch (error) {
       const failure: unknown = caughtError(error);
       if (!(failure instanceof deps.StateCorruptError || failure instanceof deps.BindingError ||

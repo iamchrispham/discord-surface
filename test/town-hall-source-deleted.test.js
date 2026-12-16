@@ -52,7 +52,7 @@ test('the original source still reads and withdraws exactly once after deletion,
   for (const flags of [[], ['--all']]) {
     const [entry] = f.cli('status', flags).result.townHallBroadcasts;
     assert.equal(entry.sourceThreadDeleted, true);
-    assert.equal(entry.withdrawCommand, 'town-hall-withdraw');
+    assert.equal(entry.withdrawCommand, 'discord-surface town-hall-withdraw');
   }
   const withdrawn = f.cli('town-hall-withdraw', f.base);
   assert.equal(withdrawn.exit, 0, withdrawn.result?.stopped);
