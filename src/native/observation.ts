@@ -4,7 +4,7 @@ import { errorCode } from './errors';
 import { parseFinalAnswer, type FinalAnswer } from './final-answer';
 import { TRANSCRIPT_BLOCK_BYTES, readTranscriptBlock, findCodexSessionFile, sessionRoot } from '../native-transcript';
 import { defaultTranscriptSearch, type TranscriptBinding, type TranscriptWatch } from './transcript-search';
-import type { NativeStateExports, NativeState, PersistedObserverCursor, ObserverCursor, ObserveCodexOptions, CodexObservation, WaitForReplyOptions, WaitForReplyResult } from './contracts';
+import type { NativeStateExports, NativeState, PersistedObserverCursor, ObserverCursor, ObserveCodexOptions, CodexObservation, SubmittedObservation, WaitForReplyOptions, WaitForReplyResult } from './contracts';
 
 const { MESSAGE_STATES } = require('../../src/state') as NativeStateExports;
 
@@ -63,6 +63,7 @@ export async function observeCodexReply(
     onCursor,
     continueUntilFinal = false,
     isCurrent,
+    readSubmitted,
     transcriptSearch = defaultTranscriptSearch,
     binding
   }: ObserveCodexOptions = {}
@@ -75,9 +76,9 @@ export async function observeCodexReply(
   const initialSince = since;
   const normalizeRoot = (value: string | null | undefined): string | null => typeof value === 'string' && value.length > 0 ? path.resolve(value) : null;
   const staticRoot = normalizeRoot(root);
-  const currentRoot = () => {
-    if (typeof resolveRoot !== 'function') return staticRoot;
-    try { return normalizeRoot(resolveRoot()) || staticRoot; } catch { return staticRoot; }
+  const currentRoot = (readRoot = resolveRoot) => {
+    if (typeof readRoot !== 'function') return staticRoot;
+    try { return normalizeRoot(readRoot()) || staticRoot; } catch { return staticRoot; }
   };
   let activeRoot = currentRoot();
   let file = cursor?.file || null;
@@ -92,10 +93,14 @@ export async function observeCodexReply(
   let watch: TranscriptWatch | undefined;
   const currentCursor = () => ({ file, offset, since, tail: tailBytes.toString('utf8'), tailBytes: tailBytes.toString('base64') });
   const stopped = () => signal?.aborted || (isCurrent && !isCurrent());
+  let observation: SubmittedObservation | undefined;
   try {
     while (continueUntilFinal || Date.now() - startedAt < timeoutMs) {
-      if (stopped()) return { stopped: true, cursor: currentCursor() };
-      const nextRoot = currentRoot();
+      if (signal?.aborted || (observation ? !observation.submitted || !observation.isCurrent() : stopped())) {
+        return { stopped: true, cursor: currentCursor() };
+      }
+      const observedRoot = observation?.resolveRoot;
+      const nextRoot = currentRoot(observedRoot && (() => observedRoot() ?? resolveRoot?.()));
       if (nextRoot !== activeRoot) {
         watch?.release();
         watch = undefined;
@@ -115,6 +120,10 @@ export async function observeCodexReply(
           let answer: FinalAnswer | null = null;
           try {
             const end = fs.fstatSync(fd).size;
+            if (observation && end !== offset && currentRoot() !== activeRoot) {
+              observation = undefined;
+              continue;
+            }
             const truncated = end < offset;
             const nextSince = truncated ? startedAt : since;
             let position = truncated ? 0 : offset;
@@ -142,7 +151,7 @@ export async function observeCodexReply(
               // Own the suffix: do not retain a whole block via a small subarray.
               if (start < bytes.length) parts.push(Buffer.from(bytes.subarray(start)));
             }
-            if (stopped()) return { stopped: true, cursor: currentCursor() };
+            if ((end !== offset || !observation) && stopped()) return { stopped: true, cursor: currentCursor() };
             // Commit only a fully read snapshot. A failed read must not lose bytes.
             offset = end;
             tailBytes = parts.length === 1 ? parts[0] : Buffer.concat(parts);
@@ -164,6 +173,9 @@ export async function observeCodexReply(
         }
       }
       await sleep(pollMs, signal, file ? undefined : watch?.onFileFound);
+      // Retire a moved search root in the same wake as native file discovery.
+      observation = file && !signal?.aborted && readSubmitted && (continueUntilFinal || Date.now() - startedAt < timeoutMs)
+        ? await readSubmitted() : undefined;
     }
     return { stopped: Boolean(signal?.aborted), cursor: currentCursor() };
   } finally {
@@ -199,17 +211,23 @@ function cursorForFile(file: string | null): ObserverCursor {
   return { file, offset, since: Date.now(), tail: tailBytes.toString('utf8'), tailBytes: tailBytes.toString('base64') };
 }
 
-export async function waitForReply(state: NativeState, messageId: string, { timeoutMs = 120000, pollMs = 250, signal, continueUntilFinal = false, isCurrent }: WaitForReplyOptions = {}): Promise<WaitForReplyResult | null> {
+export async function waitForReply(state: NativeState, messageId: string, { timeoutMs = 120000, pollMs = 250, signal, continueUntilFinal = false, isCurrent, readSubmitted }: WaitForReplyOptions = {}): Promise<WaitForReplyResult | null> {
   const startedAt = Date.now();
+  let observation: SubmittedObservation | undefined;
   while (continueUntilFinal || Date.now() - startedAt < timeoutMs) {
     if (signal?.aborted) return { stopped: true };
-    const message = state.getMessage(messageId);
+    const snapshot = observation?.submitted ? observation : undefined;
+    const message = snapshot ? snapshot.readMessage() : state.getMessage(messageId);
     if (!message) return null;
     if (message.state === MESSAGE_STATES.REPLY_READY || message.state === MESSAGE_STATES.REPLIED) return { text: message.replyText };
     if (message.state === MESSAGE_STATES.AGENT_HANDLED_WITHOUT_POST) return { stopped: true };
-    if (isCurrent && !isCurrent()) return { stopped: true };
+    const current = snapshot?.isCurrent || isCurrent;
+    if (current && !current()) return { stopped: true };
     if (message.state === MESSAGE_STATES.UNCERTAIN || message.state === MESSAGE_STATES.REPLY_UNKNOWN) return null;
     await sleep(pollMs, signal);
+    if (!signal?.aborted && readSubmitted && (continueUntilFinal || Date.now() - startedAt < timeoutMs)) {
+      observation = await readSubmitted();
+    }
   }
   return null;
 }

@@ -21,6 +21,7 @@ function createRefusedThreadRecovery(gateway, wait) {
   let wakeRequested = false;
   let rest = null;
   let unsavedDeadline = null;
+  let emptyVersion;
   const online = () => gateway.started && gateway.transportReady && !gateway.stopping;
 
   function clearTimer() {
@@ -56,6 +57,7 @@ function createRefusedThreadRecovery(gateway, wait) {
   }
 
   function transportChanged() {
+    emptyVersion = undefined;
     if (online()) arm(Date.now());
     else {
       clearTimer();
@@ -67,8 +69,15 @@ function createRefusedThreadRecovery(gateway, wait) {
     }
   }
 
-  function discover() {
-    if (online() && !running && timer === null && (unsavedDeadline || hasThreadRefusals(state))) arm(Date.now());
+  function discover(version) {
+    if (!online() || running || timer !== null) return;
+    if (unsavedDeadline) {
+      arm(Date.now());
+      return;
+    }
+    if (version !== undefined && version === emptyVersion) return;
+    if (hasThreadRefusals(state)) arm(Date.now());
+    else emptyVersion = version;
   }
 
   function saveDeadline() {
