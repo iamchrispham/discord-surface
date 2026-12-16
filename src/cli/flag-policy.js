@@ -27,6 +27,7 @@ const RECOVER_FLAGS = Object.freeze({
   directPost: ['direct-post-request-id', 'direct-post-attempt-id', 'direct-post-message-id', 'direct-post-nonce',
     'resolution', 'evidence-scope'],
   message: ['message-id', 'resolution'],
+  refusedDispatch: ['message-id', 'resolution', 'dispatch-number'],
   accepted: ['message-id', 'resolution', 'native-id', 'generation', 'evidence-scope'],
   courier: ['courier-message-id', 'courier-attempt-id'],
   townHallRoom: [...TOWN_HALL_RECOVER_FLAGS, 'town-hall-part-id'],
@@ -51,6 +52,7 @@ function recoverMode(args = {}) {
   if (args['message-id'] && [MESSAGE_RECOVERY_RESOLUTIONS.REPLY_SENT, MESSAGE_RECOVERY_RESOLUTIONS.REPLY_NOT_SENT].includes(args.resolution)) return 'reply';
   if (args['direct-post-request-id']) return 'directPost';
   if (args['message-id'] && args.resolution === MESSAGE_RECOVERY_RESOLUTIONS.NOT_EXECUTED) return 'accepted';
+  if (args['message-id'] && args.resolution === MESSAGE_RECOVERY_RESOLUTIONS.RESEND_REFUSED) return 'refusedDispatch';
   if (args['message-id'] && args.resolution) return 'message';
   return 'restart';
 }

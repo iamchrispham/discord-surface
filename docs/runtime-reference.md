@@ -1548,6 +1548,24 @@ with one of these values:
   reply after deletion writes no receipt. The field stays absent, the answer reads delivered,
   and the click hand-off reads submitted. Once the retry is claimed, incoming evidence follows the
   normal dispatch rules.
+
+  If the session acknowledges the message and the later dispatch is refused, the message stays
+  `submitted`. The refusal keeps its dispatch number and reason in a receipt and appears once in
+  the log. `status --message-id ID` shows both facts in `latestDispatchRefusal`. The Gateway
+  waits for explicit approval before sending the message again.
+
+  To send it again, run the `resendCommand` from status:
+  `discord-surface recover --message-id ID --resolution resend_refused --dispatch-number N`.
+  The session may already have acted on the message. The command approves one more write under
+  the current binding. A confirmed pre-write failure keeps the approval and follows the normal
+  retry schedule. A write or an unknown outcome spends it. A process exit after a claim spends it
+  unless the store already recorded that nothing was written. A later definite refusal needs a
+  new approval. The numbered refusal stays in receipt history. A reply cancels the pending
+  approval and appears as `lateNativeEvidence`. A retired binding removes the resend action.
+  A newer dispatch hides the old refusal from `latestDispatchRefusal` unless the store records
+  that the newer dispatch failed before writing.
+  The printed resend and intake recovery commands carry any `--state-dir` and `--db` flags
+  passed to `status`, quoted for the shell.
   A received wake starts reconciliation immediately. If the wake is lost, the acknowledgment
   watcher finds the approval on its next successful receipt read and schedules a session check,
   even when no other message is queued. With an idle watcher, a ready session and an available

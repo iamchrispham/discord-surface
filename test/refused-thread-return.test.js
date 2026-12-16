@@ -96,7 +96,7 @@ test('the running Gateway recovers a quiet thread at its stored minute after a 5
   const since = new Date().toISOString();
   assert.equal(f.boundary(THREAD).state, 'unavailable');
   assert.deepEqual(status(f), [{ threadId: THREAD, reason: 'missing-access', refusedAt: since, attempts: 0,
-    nextTryAt: new Date(Date.now() + MINUTE).toISOString(), recoverCommand: 'recover --intake-channel-id 2000' }]);
+    nextTryAt: new Date(Date.now() + MINUTE).toISOString(), recoverCommand: 'discord-surface recover --intake-channel-id 2000' }]);
   post(f, '101');
   post(f, '102');
   const requests = f.calls.length;

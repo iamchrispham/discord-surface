@@ -1,12 +1,13 @@
 const { HAND_OFF, retiredAnswerHandOff, deletedDecisionThread, recordLateHandOff, recordLateDecisionAccept, deletedAnswerReceived,
-  hasDispatchUncertainty } = require('./decision-failure-notice');
+  hasDispatchUncertainty, assertDecisionAnswerRecoverable } = require('./decision-failure-notice');
 const { listOwedDecisionAnswerIds } = require('../../dist/state/decision/deleted-answer-failures');
 const { owesDeletedAnswer } = require('../../dist/state/decision/reducer');
 const { MESSAGE_SET_ASIDE, readMessageForWork, logSetAsideMessage } = require('./unreadable-message');
+const { latestDispatchRefusal, recordDispatchRefusal, hasRefusedDispatchResendApproval } = require('./acknowledged-dispatch-refusal');
 
 function createMessageDispatchHandlers({
   BindingError, StaleGenerationError, AuthorizationError, MESSAGE_STATES, READINESS,
-  NATIVE_ACK_RECEIPT, DISPATCH_CLAIM_RECEIPT, LISTENER_REFUSAL_PREFIX, parseJson, safeDetail, now, legacyAgentRequestRoute,
+  NATIVE_ACK_RECEIPT, DISPATCH_CLAIM_RECEIPT, RECONCILED_NOT_SUBMITTED, LISTENER_REFUSAL_PREFIX, parseJson, safeDetail, now, legacyAgentRequestRoute,
   recordAnswerHandOff, recordRetiredDecisionClick, townHallJournalHandlers
 }) {
   const HANDED_OVER = [MESSAGE_STATES.SUBMITTED, MESSAGE_STATES.REPLY_READY, MESSAGE_STATES.REPLYING,
@@ -51,6 +52,29 @@ function createMessageDispatchHandlers({
       .get(message.id, NATIVE_ACK_RECEIPT);
     const identity = parseJson(row?.detail, null);
     return Boolean(identity && identity.provider === message.provider && identity.nativeId === message.nativeId && identity.generation === message.generation);
+  },
+
+  latestAcknowledgedDispatchRefusal(message) {
+    return latestDispatchRefusal(this, message, DISPATCH_CLAIM_RECEIPT, parseJson);
+  },
+
+  approveRefusedDispatchResend(messageId, dispatchNumber) {
+    return this.transaction(() => {
+      const message = this.getMessage(messageId);
+      if (!message) throw new BindingError('message is unknown');
+      assertDecisionAnswerRecoverable(this, message, MESSAGE_STATES, BindingError);
+      const refusal = this.latestAcknowledgedDispatchRefusal(message);
+      if (message.state !== MESSAGE_STATES.SUBMITTED || !refusal || refusal.dispatchNumber !== dispatchNumber) {
+        throw new BindingError('resend_refused requires a submitted message and its latest refused dispatch number');
+      }
+      if (!this.currentMessageBinding(message).current || this.hasCourierForwardClaim(messageId)) {
+        throw new BindingError('resend_refused requires the current binding without a courier forwarding claim');
+      }
+      this.db.prepare('UPDATE messages SET state=?, error=NULL, updated_at=? WHERE discord_id=? AND state=?')
+        .run(MESSAGE_STATES.ACCEPTED, now(), messageId, MESSAGE_STATES.SUBMITTED);
+      this.receipt(messageId, RECONCILED_NOT_SUBMITTED, {});
+      return this.getMessage(messageId);
+    });
   },
 
   submittedListenerInstanceId(message) {
@@ -116,7 +140,10 @@ function createMessageDispatchHandlers({
           this.receipt(messageId, 'dispatch-rejected-auth', { generation: message.generation });
           return { claimed: false, message, reason: 'authorization-revoked' };
         }
-        if (this.hasNativeAcknowledgment(message)) {
+        const acknowledged = this.hasNativeAcknowledgment(message);
+        const refusedDispatchResend = acknowledged &&
+          hasRefusedDispatchResendApproval(this, message, DISPATCH_CLAIM_RECEIPT, RECONCILED_NOT_SUBMITTED, parseJson);
+        if (acknowledged && !refusedDispatchResend) {
           this.db.prepare('UPDATE messages SET state=?, error=NULL, updated_at=? WHERE discord_id=? AND state=?')
             .run(MESSAGE_STATES.SUBMITTED, now(), messageId, MESSAGE_STATES.ACCEPTED);
           this.receipt(messageId, 'dispatch-already-acknowledged', { generation: message.generation });
@@ -143,7 +170,9 @@ function createMessageDispatchHandlers({
         this.db.prepare('UPDATE messages SET state=?, updated_at=? WHERE discord_id=? AND state=?')
           .run(MESSAGE_STATES.DISPATCHING, now(), messageId, MESSAGE_STATES.ACCEPTED);
         this.receipt(messageId, DISPATCH_CLAIM_RECEIPT, { generation: message.generation });
-        return { claimed: true, message: this.getMessage(messageId) };
+        const { id: claimReceiptId } = this.db.prepare('SELECT last_insert_rowid() AS id').get();
+        return { claimed: true, message: this.getMessage(messageId), claimReceiptId,
+          ...(refusedDispatchResend ? { refusedDispatchResend: true } : {}) };
       });
       logSetAsideMessage(claim, logger);
       return claim;
@@ -211,12 +240,12 @@ function createMessageDispatchHandlers({
     return this.transition(messageId, MESSAGE_STATES.DISPATCHING, MESSAGE_STATES.UNCERTAIN, 'dispatch-uncertain', error);
   },
 
-  markNotSubmitted(messageId, error) {
-    return this.transition(messageId, MESSAGE_STATES.DISPATCHING, MESSAGE_STATES.ACCEPTED, 'dispatch-not-submitted', error);
+  markNotSubmitted(messageId, error, refusal) {
+    return this.transition(messageId, MESSAGE_STATES.DISPATCHING, MESSAGE_STATES.ACCEPTED, 'dispatch-not-submitted', error, refusal);
   },
 
-  markDispatchFailed(messageId, error) {
-    return this.transition(messageId, MESSAGE_STATES.DISPATCHING, MESSAGE_STATES.DISPATCH_FAILED, 'dispatch-failed', error);
+  markDispatchFailed(messageId, error, refusal) {
+    return this.transition(messageId, MESSAGE_STATES.DISPATCHING, MESSAGE_STATES.DISPATCH_FAILED, 'dispatch-failed', error, refusal);
   },
 
   settleDeletedDecisionEvidenceInTransaction(message, outcome, source) {
@@ -285,10 +314,14 @@ function createMessageDispatchHandlers({
       .get(messageId, `${LISTENER_REFUSAL_PREFIX}4%`, `${LISTENER_REFUSAL_PREFIX}409`, Number(status) === 409 ? 1 : 0, DISPATCH_CLAIM_RECEIPT).count);
   },
 
-  transition(messageId, expected, next, kind, error) {
-    return this.transaction(() => {
+  transition(messageId, expected, next, kind, error, refusal) {
+    let recordedRefusal;
+    const result = this.transaction(() => {
       const message = this.getMessage(messageId);
       if (!message) throw new BindingError('message is unknown');
+      if (refusal && !refusal.unwrittenResend && this.hasNativeAcknowledgment(message)) {
+        recordedRefusal = recordDispatchRefusal(this, message, refusal.claimReceiptId, error, DISPATCH_CLAIM_RECEIPT, parseJson);
+      }
       if (message.state !== expected) {
         const refused = expected === MESSAGE_STATES.DISPATCHING && [MESSAGE_STATES.ACCEPTED, MESSAGE_STATES.DISPATCH_FAILED].includes(next);
         if (!refused || !this.settleDeletedDecisionEvidenceInTransaction(message, HAND_OFF.REJECTED, kind)) {
@@ -298,6 +331,13 @@ function createMessageDispatchHandlers({
       }
       let transitionNext = next;
       let transitionKind = kind;
+      let unwrittenResendClaimId;
+      if (refusal?.unwrittenResend) {
+        const claim = this.db.prepare('SELECT id FROM receipts WHERE discord_id=? AND kind=? ORDER BY id DESC LIMIT 1')
+          .get(messageId, DISPATCH_CLAIM_RECEIPT);
+        if (claim?.id !== refusal.claimReceiptId) return message;
+        if (!this.hasCourierForwardClaim(messageId)) unwrittenResendClaimId = claim.id;
+      }
       if (transitionNext === MESSAGE_STATES.ACCEPTED && this.hasCourierForwardClaim(messageId)) {
         transitionNext = MESSAGE_STATES.UNCERTAIN;
         transitionKind = 'dispatch-uncertain-after-forward-claim';
@@ -308,7 +348,8 @@ function createMessageDispatchHandlers({
         transitionNext = MESSAGE_STATES.UNCERTAIN;
         transitionKind = 'dispatch-refused-after-uncertain';
       }
-      if ([MESSAGE_STATES.ACCEPTED, MESSAGE_STATES.UNCERTAIN, MESSAGE_STATES.DISPATCH_FAILED].includes(transitionNext) && this.hasNativeAcknowledgment(message)) {
+      if (!unwrittenResendClaimId &&
+          [MESSAGE_STATES.ACCEPTED, MESSAGE_STATES.UNCERTAIN, MESSAGE_STATES.DISPATCH_FAILED].includes(transitionNext) && this.hasNativeAcknowledgment(message)) {
         this.db.prepare('UPDATE messages SET state=?, error=NULL, updated_at=? WHERE discord_id=? AND state=?')
           .run(MESSAGE_STATES.SUBMITTED, now(), messageId, expected);
         this.receipt(messageId, 'dispatch-already-acknowledged', { generation: message.generation });
@@ -318,11 +359,19 @@ function createMessageDispatchHandlers({
       const errorText = error ? require('../discord/recovery-fetch').caughtText(error) : null;
       this.db.prepare('UPDATE messages SET state=?, error=?, updated_at=? WHERE discord_id=? AND state=?')
         .run(transitionNext, errorText?.slice(0, 1000) ?? null, now(), messageId, expected);
-      this.receipt(messageId, transitionKind, { error: errorText?.slice(0, 200) });
+      this.receipt(messageId, transitionKind, { error: errorText?.slice(0, 200),
+        ...(unwrittenResendClaimId ? { unwrittenResendClaimId } : {}) });
       settleAnswerHandOff(this, message, transitionNext);
       if (transitionNext === MESSAGE_STATES.ACCEPTED) this.retireStoppedCourierAttempt(messageId);
       return this.getMessage(messageId);
     });
+    if (recordedRefusal) {
+      try {
+        const reason = recordedRefusal.reason.replace(/[\r\n]+/g, ' ');
+        refusal.logger?.(`dispatch ${recordedRefusal.dispatchNumber} of message ${messageId} refused after acknowledgment: ${reason}`);
+      } catch {}
+    }
+    return result;
   }
   };
 }

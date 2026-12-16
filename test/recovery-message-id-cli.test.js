@@ -267,7 +267,8 @@ test('every CLI message ID flag has an explicit recovery or lookup classificatio
     'claude-reply --message-id', 'courier-input --message-id', 'native-ack --message-id',
     'native-reply --message-id', 'native-reply-file-cleanup --message-id', 'status --message-id',
     'watcher-consume --message-id', 'recover:accepted --message-id', 'recover:board --board-message-id',
-    'recover:courier --courier-message-id', 'recover:message --message-id', 'recover:reply --message-id'
+    'recover:courier --courier-message-id', 'recover:message --message-id',
+    'recover:refusedDispatch --message-id', 'recover:reply --message-id'
   ];
   const reference = ['post', 'ordinary-post', 'ordinary-claude-post', 'claude-post', 'agent-send']
     .map(command => `${command} --in-reply-to`);
