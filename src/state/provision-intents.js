@@ -1,7 +1,13 @@
 'use strict';
 
+function readProvisionIntent(surface, { provider, nativeId, conductorId }) {
+  const conductorIntent = conductorId && surface.db.prepare('SELECT * FROM provision_intents WHERE provider=? AND conductor_id=?').get(provider, conductorId);
+  return conductorIntent || surface.db.prepare('SELECT * FROM provision_intents WHERE provider=? AND native_id=?').get(provider, nativeId);
+}
+
 function createProvisionIntentHandlers({ assertProvider, assertUuid, assertConductorId, assertRepoKey, assertText, assertEndpoint, BindingError, now }) {
   return {
+    readProvisionIntent,
     beginProvisionIntent(surface, intent) {
       const provider = assertProvider(intent.provider);
       const nativeId = assertUuid(intent.nativeId);
@@ -12,15 +18,9 @@ function createProvisionIntentHandlers({ assertProvider, assertUuid, assertCondu
       const endpoint = intent.endpoint == null ? null : assertEndpoint(intent.endpoint);
       const taskName = intent.taskName == null ? null : assertText(intent.taskName, 'taskName', 90);
       return surface.transaction(() => {
-        const existing = conductorId
-          ? surface.db.prepare('SELECT * FROM provision_intents WHERE provider=? AND conductor_id=?').get(provider, conductorId)
-          : surface.db.prepare('SELECT * FROM provision_intents WHERE provider=? AND native_id=?').get(provider, nativeId);
-        const legacy = conductorId && !existing
-          ? surface.db.prepare('SELECT * FROM provision_intents WHERE provider=? AND native_id=?').get(provider, nativeId)
-          : null;
-        let adopted = existing || legacy;
-        if (legacy && !legacy.conductor_id) {
-          const sameLegacy = legacy.guild_id === intent.guildId && legacy.category_id === intent.categoryId && legacy.workspace === intent.workspace && legacy.endpoint === endpoint;
+        let adopted = readProvisionIntent(surface, { provider, nativeId, conductorId });
+        if (adopted && conductorId && !adopted.conductor_id) {
+          const sameLegacy = adopted.guild_id === intent.guildId && adopted.category_id === intent.categoryId && adopted.workspace === intent.workspace && adopted.endpoint === endpoint;
           if (!sameLegacy) throw new BindingError('legacy provision intent does not match the requested identity');
           surface.db.prepare('UPDATE provision_intents SET conductor_id=?, repo_key=?, marker=?, task_name=?, updated_at=? WHERE provider=? AND native_id=?')
             .run(conductorId, repoKey, intent.marker, taskName, now(), provider, nativeId);
@@ -41,6 +41,13 @@ function createProvisionIntentHandlers({ assertProvider, assertUuid, assertCondu
           : surface.db.prepare('SELECT * FROM provision_intents WHERE provider=? AND native_id=?').get(provider, nativeId);
         return { ...row, fresh: true };
       });
+    },
+
+    clearRefusedProvisionIntent(surface, intent) {
+      surface.db.prepare(`DELETE FROM provision_intents
+        WHERE provider=? AND native_id=? AND conductor_id IS ?
+          AND state='pending' AND channel_id IS NULL AND created_at=? AND updated_at=?`)
+        .run(intent.provider, intent.native_id, intent.conductor_id, intent.created_at, intent.updated_at);
     },
 
     completeProvisionIntent(surface, provider, nativeId, channelId, conductorId = null) {
