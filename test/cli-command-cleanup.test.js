@@ -25,7 +25,7 @@ async function invokeProvisionInternal({ configError, loginError, destroy = 'suc
   const printed = [];
   let constructed = 0;
   let closed = false;
-  const binding = { provider: 'codex', nativeId: NATIVE_ID, conductorId: 'fixture-conductor', repoKey: 'fixture-repo', workspace: path.resolve(dir), endpoint: null, channelId: 'fixture-channel', generation: 1 };
+  const binding = { provider: 'codex', nativeId: NATIVE_ID, conductorId: 'fixture-conductor', repoKey: 'fixture-repo', workspace: path.resolve(dir), endpoint: null, channelId: 'fixture-channel', generation: 1, active: true };
   const channel = { topic: MARKER, parentId: CONFIG.codexCategoryId };
   const guild = { channels: { fetch: async () => channel } };
   const logins = [];

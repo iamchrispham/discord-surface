@@ -3,6 +3,7 @@
 const path = require('node:path');
 const { READINESS_RECEIPT_KIND, isExactReadinessRepeat, newestFenceReceipt } = require('./readiness-receipts');
 const { assertNotTownHall } = require('./configuration');
+const { assertIntakeGuild } = require('./intake');
 const { OUT_OF_RANGE_ROWS, rowsListingOutOfRange } = require('./out-of-range-rows');
 const { endTownHallHoldsForBinding, TOWN_HALL_HOLD_END } = require('../../dist/state/town-hall-journal/held-children');
 const { listHeldThreads, settleHeldThread } = require('../../dist/state/thread-enrollment/held-messages');
@@ -35,8 +36,8 @@ function createBindingLifecycleHandlers({
   safeDetail,
   threadEnrollmentHandlers
 }) {
-  function bindingInput(binding, existing = null) {
-      const channelId = assertText(binding.channelId, 'channelId', 128);
+  function bindingInput(binding, existing = null, beforeCreate = false) {
+      const channelId = beforeCreate ? null : assertText(binding.channelId, 'channelId', 128);
       const guildId = binding.guildId == null && existing ? existing.guildId : assertText(binding.guildId, 'guildId', 128);
       const provider = assertProvider(binding.provider);
       const nativeId = assertUuid(binding.nativeId);
@@ -62,43 +63,53 @@ function createBindingLifecycleHandlers({
       return { channelId, guildId, provider, nativeId, workspace, sessionRoot, endpoint, categoryId, conductorId, repoKey, readiness, generation };
     }
 
-  function bind(binding, options = {}) {
-      const ordinaryIdentity = binding.ordinaryIdentity || null;
-      const intakeCutoff = options.intakeCutoff ?? null;
-      const intakeCutoffDetail = options.intakeCutoffDetail || null;
-      const beforeMutation = options.beforeMutation;
-      const input = this.bindingInput(binding);
+  function prepareBinding(binding, { beforeCreate = false, intakeCutoff, preflight = false }) {
+      const { ordinaryIdentity } = binding;
+      const input = bindingInput.call(this, binding, null, beforeCreate);
       if (ordinaryIdentity) {
         if (input.conductorId || input.repoKey) throw new BindingError(`ordinary ${input.provider} bindings cannot carry conductor identity`);
         assertOrdinaryIdentity(input.provider, ordinaryIdentity);
         assertOrdinaryNativeIdentity(input.provider, input.nativeId, ordinaryIdentity);
       }
-      const existing = this.getBinding(input.channelId);
-      if (existing) throw new BindingError('channel is already bound; use rebind after work drains');
-      if (this.db.prepare('SELECT 1 FROM thread_enrollments WHERE thread_id=? AND active=1').get(input.channelId)) {
-        throw new BindingError('thread channel is already enrolled');
-      }
-      this.assertNativeOwnerFree(input.provider, input.nativeId);
-      this.assertConductorOwnerFree(input.provider, input.conductorId);
-      // A genuinely fresh public binding must acquire an explicit permission-qualified
-      // history boundary before its active row is inserted. Reuse/identity-conflict
-      // diagnoses above run first; this gates only the fresh activation below.
-      if (!qualifiedCoverageId(intakeCutoff)) throw persistenceRefusal(BindingError, ADOPTION_REFUSAL_DETAILS.PARENT_CUTOFF);
-      const createdAt = now();
-      return this.transaction(() => {
-        assertNotTownHall(this, input.channelId, BindingError);
-        if (this.getBinding(input.channelId)) throw new BindingError('channel is already bound; use rebind after work drains');
+      if (!beforeCreate) {
+        if (this.getBinding(input.channelId)) {
+          throw new BindingError(preflight ? 'channel already has a local binding' : 'channel is already bound; use rebind after work drains');
+        }
         if (this.db.prepare('SELECT 1 FROM thread_enrollments WHERE thread_id=? AND active=1').get(input.channelId)) {
           throw new BindingError('thread channel is already enrolled');
         }
-        this.assertNativeOwnerFree(input.provider, input.nativeId);
-        if (!qualifiedCoverageId(intakeCutoff)) throw persistenceRefusal(BindingError, ADOPTION_REFUSAL_DETAILS.PARENT_CUTOFF);
-        const generationRow = input.conductorId
-          ? this.db.prepare('SELECT COALESCE(MAX(generation), 0) + 1 AS next FROM bindings WHERE provider=? AND conductor_id=?').get(input.provider, input.conductorId)
-          : this.db.prepare('SELECT COALESCE(MAX(generation), 0) + 1 AS next FROM bindings WHERE channel_id=?').get(input.channelId);
-        const nextGeneration = Number(generationRow.next);
-        const generation = input.generation == null ? nextGeneration : input.generation;
-        if (generation < nextGeneration) throw new BindingError('binding generation would move backwards');
+      }
+      this.assertNativeOwnerFree(input.provider, input.nativeId);
+      this.assertConductorOwnerFree(input.provider, input.conductorId);
+      if (intakeCutoff !== undefined && !qualifiedCoverageId(intakeCutoff)) {
+        throw persistenceRefusal(BindingError, ADOPTION_REFUSAL_DETAILS.PARENT_CUTOFF);
+      }
+      if (!beforeCreate) {
+        assertNotTownHall(this, input.channelId, BindingError);
+        assertIntakeGuild(this.getIntakeWatermark(input.channelId), null, input.guildId, BindingError);
+      }
+      const generationRow = input.conductorId
+        ? this.db.prepare('SELECT COALESCE(MAX(generation), 0) + 1 AS next FROM bindings WHERE provider=? AND conductor_id=?').get(input.provider, input.conductorId)
+        : this.db.prepare('SELECT COALESCE(MAX(generation), 0) + 1 AS next FROM bindings WHERE channel_id=?').get(input.channelId);
+      const nextGeneration = Number(generationRow.next);
+      const generation = input.generation == null ? nextGeneration : input.generation;
+      if (generation < nextGeneration) throw new BindingError('binding generation would move backwards');
+      return { input, generation };
+    }
+
+  function assertBindEligible(binding, options = {}) {
+      prepareBinding.call(this, binding, { ...options, preflight: true });
+    }
+
+  function bind(binding, options = {}) {
+      const { ordinaryIdentity } = binding;
+      const intakeCutoff = options.intakeCutoff ?? null;
+      const intakeCutoffDetail = options.intakeCutoffDetail || null;
+      const beforeMutation = options.beforeMutation;
+      prepareBinding.call(this, binding, { intakeCutoff });
+      const createdAt = now();
+      return this.transaction(() => {
+        const { input, generation } = prepareBinding.call(this, binding, { intakeCutoff });
         if (typeof beforeMutation === 'function') beforeMutation();
         this.db.prepare(`INSERT INTO bindings(channel_id, guild_id, provider, native_id, workspace, session_root, endpoint, category_id, conductor_id, repo_key, readiness, generation, active, updated_at)
           VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`).run(input.channelId, input.guildId, input.provider, input.nativeId, input.workspace, input.sessionRoot, input.endpoint, input.categoryId, input.conductorId, input.repoKey, input.readiness, generation, createdAt);
@@ -404,7 +415,7 @@ function createBindingLifecycleHandlers({
     if (row && row.channel_id !== channelId) throw new BindingError('conductor identity is already bound to another channel for this provider');
   }
 
-  return { bindingInput, bind, rebind, unbind, getBinding, listBindings, findNativeBinding, findConductorBinding, setBindingReadiness, findConductorHandoff, hasUnboundReceipt, handoffConductor, assertNativeOwnerFree, assertConductorOwnerFree };
+  return { bindingInput, assertBindEligible, bind, rebind, unbind, getBinding, listBindings, findNativeBinding, findConductorBinding, setBindingReadiness, findConductorHandoff, hasUnboundReceipt, handoffConductor, assertNativeOwnerFree, assertConductorOwnerFree };
 }
 
 module.exports = { createBindingLifecycleHandlers };
