@@ -67,6 +67,8 @@ const { RECOVERY_POLICIES } = require('./discord/recovery-policy');
 const { createNotSubmittedFollowUp } = require('./discord/not-submitted-follow-up');
 const { readNoticeHistory } = require('./discord/notice-history');
 const { retryPendingThread } = require('./discord/pending-thread-retry');
+const { readPendingHandoffChannels, readBindings, readOrdinaryBinding } = require('./discord/recovery-poll-reads');
+const { readStoreVersion } = require('./state/read-version');
 
 const requireInstalled = require;
 const DEFERRED_HANDOFF_RECOVERY_INITIAL_DELAY_MS = 100;
@@ -1335,17 +1337,18 @@ class DiscordGateway {
       if (this.stopping || !this.started) return;
       // Re-arm before the reads so a failed read does not end the poll.
       this.schedulePendingHandoffRecoveryPoll();
-      guardListener('refused thread discovery', () => this.refusedThreadRecovery.discover(), this.logger)();
+      const version = guardListener('recovery poll store version', () => readStoreVersion(this.state.db), this.logger)();
+      guardListener('refused thread discovery', () => this.refusedThreadRecovery.discover(version), this.logger)();
       guardListener('town hall hold discovery', () => this.townHallHoldRecovery.discover(), this.logger)();
       const pendingChannels = guardListener('pending handoff channel read',
-        () => this.state.listPendingOrdinaryHandoffChannels?.(), this.logger)();
+        () => readPendingHandoffChannels(this.state, version), this.logger)();
       const pendingHandoffChannels = new Set(Array.isArray(pendingChannels) ? pendingChannels : []);
-      const bindings = guardListener('pending handoff binding list', () => this.state.listBindings?.(), this.logger)();
+      const bindings = guardListener('pending handoff binding list', () => readBindings(this.state, version), this.logger)();
       for (const binding of Array.isArray(bindings) ? bindings : []) {
         guardListener(`thread discovery wake ${binding.channelId}`, () => this.wakeThreadDiscovery(binding), this.logger)();
         guardListener(`pending handoff binding check ${binding.channelId}`, () => {
           if (!binding.active || binding.readiness !== READINESS.PENDING) return;
-          const ordinary = this.state.isOrdinaryBinding?.(binding);
+          const ordinary = readOrdinaryBinding(binding, version, this.state);
           if (ordinary === true) pendingHandoffChannels.add(binding.channelId);
           return ordinary;
         }, this.logger)();

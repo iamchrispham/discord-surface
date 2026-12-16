@@ -8,6 +8,39 @@ Commands use a built source checkout. For a package installation, substitute its
 installed CLI path for `src/cli.js`. Keep the release and state directory consistent across
 callers. IDs and generations in examples must come from the active binding.
 
+## Idle Gateway work
+
+With a steady connection and no work due, the Gateway's 100 ms recovery timer runs one
+prepared SQLite change check per tick. One additional query per minute checks for held
+town hall messages. An injected hour with no active native observers recorded 36,000
+callbacks, 36,060 executions and 60 preparations. Before discovery reads were cached,
+that hour executed and prepared 108,060 statements with an empty store and 144,060
+with a pending binding.
+
+The change check detects writes from the Gateway and other store connections. A change
+refreshes discovery reads on the next poll. Binding enumeration grows with the number of
+bindings. Ordinary handoff discovery grows with the number of `ordinary-handoff` receipts
+it examines, and refused-thread discovery grows with the number of refusal keys.
+Pending bindings also need an ordinary identity lookup when the store changes. The
+periodic change check does not walk these tables.
+
+At startup, submitted messages can still need native observation even when their binding
+is unavailable. On a scratch store with 68 submitted and 3 accepted messages, 17 active
+observers ran at 250 ms intervals. They accounted for 54,222 of 61,331 SQLite executions
+in 65 seconds on main. Each Claude observer repeatedly loaded the message and its reply
+context before checking custody. Each Codex observer reloaded custody to check the
+transcript root and ownership.
+
+Observers due in the same event-loop turn now share a prepared query. It checks the store
+version and reads the waiting rows together when the store changes. A missing transcript
+still checks its root in the same wake so an old search retires promptly. Re-offer discovery
+also reuses candidates until the store changes. The same simulation fell from 944 to 38 SQL
+executions per second. With a failing delivery retried during startup backoff, the comparison
+went from 955 to 99. The observer cadence, acknowledgment watch, and
+delivery and retry deadlines stay in place. Transcript searches, changed custody,
+acknowledgment drains, and work due for delivery still add reads. These counts describe
+the simulation. CPU use depends on the host, the work due, and the store's contents.
+
 ## Issue and ticket threads
 
 Create a public Discord thread under an already bound text channel, then enroll its exact ID:
