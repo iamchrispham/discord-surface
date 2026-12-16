@@ -178,6 +178,18 @@ for (const mode of ['reply', 'direct post', 'room', 'child']) {
     assert.equal(state.getMessage('6200'), null);
     assert.equal((await settled(state, withId('6200')))[resultKey], '6200');
   });
+
+  for (const [kind, index] of [['answer', null], ['copy', 0]]) {
+    test(`${mode} recovery refuses the operator Town Hall ${kind} ID`, async t => {
+      const { state, withId } = await recoveryWithInboundChild(t, mode);
+      state.db.prepare('INSERT INTO meta(key, value) VALUES (?, ?)').run('operator-town-hall:post:6200', JSON.stringify({
+        key: 'operator-town-hall:original:6210', index, guildId: SOURCE.guildId,
+        channelId: index === null ? ROOM.channelId : SOURCE.channelId, botId: '901'
+      }));
+      await refused(state, withId('6200'), FOREIGN);
+      if (mode === 'reply') assert.equal(state.getMessage('6103').state, 'reply_unknown');
+    });
+  }
 }
 
 test('an unreadable bot identity behaves like an absent row', async t => {

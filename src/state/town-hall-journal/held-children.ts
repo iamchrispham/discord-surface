@@ -1,8 +1,9 @@
 import { REFUSAL_MINUTE_MS, refusalDelay } from '../thread-enrollment/refusals';
-import { TOWN_HALL_CHILD_REFUSALS, TOWN_HALL_CLEARABLE_REFUSALS, type TownHallChildRefusal, type TownHallJournalDatabase } from './types';
+import { TOWN_HALL_CHILD_REFUSALS, TOWN_HALL_CLEARABLE_REFUSALS, type SqlStatement, type TownHallChildRefusal, type TownHallJournalDatabase } from './types';
 
 const PREFIX = 'town-hall-held-child:';
 export const OPERATOR_TOWN_HALL_PREFIX = 'operator-town-hall:';
+export const OPERATOR_TOWN_HALL_POST_PREFIX = OPERATOR_TOWN_HALL_PREFIX + 'post:';
 const FORMAT = 1;
 export const TOWN_HALL_CHANNEL_HOLD_LIMIT = 20;
 export const TOWN_HALL_STORE_HOLD_LIMIT = 100;
@@ -56,7 +57,7 @@ export function listTownHallMeta(store: Pick<Store, 'db'>, prefix: string) {
     .all<{ key: string; value: string }>(`${prefix}*`);
 }
 
-export function readTownHallMeta(store: Pick<Store, 'db'>, key: string) {
+export function readTownHallMeta(store: { db: { prepare(sql: string): Pick<SqlStatement, 'all'> } }, key: string) {
   assertTownHallKey(key);
   return store.db.prepare('SELECT value FROM meta WHERE key=?').all<{ value: string }>(key)[0];
 }

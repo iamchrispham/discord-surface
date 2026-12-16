@@ -2,6 +2,7 @@ import type { DirectPostDatabase } from './direct-post/contracts';
 import { DECISION_RECEIPT_KINDS } from './decision/types';
 import { readGatewayBotUserId } from './gateway-bot-user-id';
 import { TOWN_HALL_CHILD_POST_RECEIPTS } from './town-hall-journal/child-posts';
+import { OPERATOR_TOWN_HALL_POST_PREFIX, readTownHallMeta } from './town-hall-journal/held-children';
 import { hasOtherRoomPublicationMessageId } from './town-hall-publication/repository';
 
 type RecoveredPost =
@@ -11,6 +12,7 @@ type RecoveredPost =
 
 const MAX_DISCORD_MESSAGE_ID = 18446744073709551615n;
 const DISCORD_MESSAGE_ID = /^[1-9][0-9]{0,19}(?![\s\S])/;
+const FOREIGN_POST = 'This Discord message was written by someone else. Give the id of the post the bot sent.';
 
 export function assertRecoveryMessageId(
   db: DirectPostDatabase,
@@ -20,6 +22,9 @@ export function assertRecoveryMessageId(
 ): asserts messageId is string {
   if (typeof messageId !== 'string' || !DISCORD_MESSAGE_ID.test(messageId) || BigInt(messageId) > MAX_DISCORD_MESSAGE_ID) {
     throw new BindingError('Recovery requires a Discord message id of 1 to 20 digits, with no leading zero, at most 18446744073709551615');
+  }
+  if (readTownHallMeta({ db }, OPERATOR_TOWN_HALL_POST_PREFIX + messageId)) {
+    throw new BindingError(FOREIGN_POST);
   }
 
   const replyId = post.kind === 'reply' ? post.messageId : null;
@@ -66,6 +71,6 @@ export function assertRecoveryMessageId(
 
   const botUserId = readGatewayBotUserId(db);
   if (botUserId && db.prepare('SELECT 1 FROM messages WHERE discord_id = ? AND author_id IS NOT ?').all(messageId, botUserId).length) {
-    throw new BindingError('This Discord message was written by someone else. Give the id of the post the bot sent.');
+    throw new BindingError(FOREIGN_POST);
   }
 }

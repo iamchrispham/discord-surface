@@ -7,12 +7,11 @@ const { discordIdAt } = require('./thread-enrollment');
 const { caughtField } = require('./recovery-fetch');
 const { fetchNoticePage } = require('./notice-history');
 const { readMessageForWork } = require('../state/unreadable-message');
-const { OPERATOR_TOWN_HALL_PREFIX, listTownHallMeta, readTownHallMeta, writeTownHallMeta } =
+const { OPERATOR_TOWN_HALL_PREFIX, OPERATOR_TOWN_HALL_POST_PREFIX, listTownHallMeta, readTownHallMeta, writeTownHallMeta } =
   require('../../dist/state/town-hall-journal/held-children');
 
 const HOUR_MS = 60 * 60 * 1000;
 const RECORD_PREFIX = OPERATOR_TOWN_HALL_PREFIX + 'original:';
-const POST_PREFIX = OPERATOR_TOWN_HALL_PREFIX + 'post:';
 const NONCE_PREFIX = OPERATOR_TOWN_HALL_PREFIX + 'nonce:';
 const MESSAGE_LIMIT = 2000;
 const HISTORY_JOB = 'operator town hall history';
@@ -90,7 +89,7 @@ function reserve(state, input, activation, now, readiness) {
 }
 
 function operatorTownHallSource(state, event, expectedBinding) {
-  const receipt = read(state, POST_PREFIX + event.id);
+  const receipt = read(state, OPERATOR_TOWN_HALL_POST_PREFIX + event.id);
   if (!receipt || receipt.index === null || receipt.channelId !== event.channelId || receipt.guildId !== event.guildId) return null;
   const record = read(state, receipt.key);
   const copy = record?.recipients[receipt.index];
@@ -140,7 +139,7 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
       Object.assign(attempt, update);
       const receipt = { key, index, guildId: record.guildId, channelId: attempt.channelId, botId: attempt.botId };
       if (update.stage === STAGE.SENDING) write(state, NONCE_PREFIX + attempt.nonce, receipt);
-      if (update.messageId) write(state, POST_PREFIX + update.messageId, receipt);
+      if (update.messageId) write(state, OPERATOR_TOWN_HALL_POST_PREFIX + update.messageId, receipt);
       write(state, key, record);
       return true;
     });
@@ -149,7 +148,7 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
   function observeEcho(message) {
     if (!message?.author?.bot || message.author.id !== gateway.client.user?.id || message.webhookId != null ||
         !SNOWFLAKE.test(message.id ?? '')) return false;
-    const receipt = read(state, POST_PREFIX + message.id) ??
+    const receipt = read(state, OPERATOR_TOWN_HALL_POST_PREFIX + message.id) ??
       (message.nonce == null ? null : read(state, NONCE_PREFIX + String(message.nonce)));
     if (!receipt || receipt.botId !== message.author.id || receipt.guildId !== message.guildId ||
         receipt.channelId !== message.channelId) return false;
