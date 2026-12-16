@@ -126,6 +126,8 @@ export interface DecisionConsumerOptions {
   deletedAnswerRetry?: {
     has?(interactionId: string): boolean;
     ready(interactionId: string): boolean;
+    paused(interactionId: string): void;
+    bindingReady(interactionId: string): void;
     failed(interactionId: string, live: boolean): void;
     forget(interactionId: string): void;
     retain(ids: Set<string>): void;
@@ -560,7 +562,12 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
         retry?.forget(id);
         return Boolean(retirement);
       }
-      if (!due || !bindingInput(binding)) return false;
+      if (!bindingInput(binding)) {
+        if (due) retry?.paused(id);
+        return false;
+      }
+      retry?.bindingReady(id);
+      if (!due) return false;
       current = state.getDecisionClick(id);
       if (!current || !owesDeletedAnswer(current) || state.decisionAnswerFailureWasSuperseded?.(id)) {
         retry?.forget(id);

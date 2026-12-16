@@ -60,10 +60,24 @@ function createDeletedAnswerRetry(run, logger, attempts) {
       const item = waiting.get(id);
       schedule();
       return recheck => {
-        if (recheck) waiting.set(id, { due: Date.now(), delay: waiting.get(id)?.delay ?? 0 });
-        else deferUnattempted(id, item);
+        if (recheck) {
+          const { delay = 0, pauseDelay } = waiting.get(id) ?? {};
+          waiting.set(id, { due: Date.now(), delay, pauseDelay });
+        } else deferUnattempted(id, item);
         schedule();
       };
+    },
+    paused(id) {
+      const previous = waiting.get(id) ?? { delay: 0 };
+      const pauseDelay = previous.pauseDelay
+        ? Math.min(previous.pauseDelay * 2, HANDOFF_MAX_DELAY_MS)
+        : HANDOFF_INITIAL_DELAY_MS;
+      waiting.set(id, { ...previous, due: Date.now() + pauseDelay, pauseDelay });
+      schedule();
+    },
+    bindingReady(id) {
+      const item = waiting.get(id);
+      if (item) delete item.pauseDelay;
     },
     failed(id, live) {
       const previous = waiting.get(id);
