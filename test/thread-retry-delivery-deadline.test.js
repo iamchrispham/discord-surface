@@ -29,8 +29,8 @@ async function startWithRecoveryDeadline(f, advance) {
 }
 
 for (const route of ['delivery 503', 'startup deadline']) {
-  for (const late of ['answer', 'submission']) {
-    test(`${route} keeps both messages when the first ${late} misses the pass deadline`, { timeout: 8000 }, async t => {
+  for (const late of ['answer', 'submission', 'answer after the fallback', 'failed reply']) {
+    test(`${route} sends the waiting message after ${late} ends the first delivery`, { timeout: 8000 }, async t => {
       t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
       const advance = async ms => {
         t.mock.timers.tick(ms);
@@ -41,8 +41,19 @@ for (const route of ['delivery 503', 'startup deadline']) {
       const entered = Promise.withResolvers();
       const release = Promise.withResolvers();
       const provider = f.gateway.providers.codex;
+      const firstState = late === 'failed reply' ? 'reply_failed' : 'replied';
+      const channel = f.channels.get(THREAD);
+      const send = channel.send;
+      if (late === 'failed reply') {
+        channel.send = options => {
+          if (options.content === 'answer 101') throw Object.assign(new Error('reply rejected'), { status: 400 });
+          return send(options);
+        };
+      }
+      let firstStateWhenSecondDispatched;
       provider.dispatch = async message => {
         f.dispatched.push(message);
+        if (message.id === IDS[1]) firstStateWhenSecondDispatched = f.state.getMessage(IDS[0]).state;
         if (message.id === IDS[0] && late === 'submission') {
           entered.resolve();
           await release.promise;
@@ -50,7 +61,7 @@ for (const route of ['delivery 503', 'startup deadline']) {
         return { status: 'submitted' };
       };
       provider.observe = async (message, _outcome, { signal }) => {
-        if (message.id === IDS[0] && late === 'answer') {
+        if (message.id === IDS[0] && late !== 'submission') {
           entered.resolve();
           await release.promise;
         }
@@ -77,6 +88,7 @@ for (const route of ['delivery 503', 'startup deadline']) {
       assert.equal(retries.length, 1);
 
       let pendingAfterDeadline;
+      let endingAt;
       try {
         await advance(Date.parse(retries[0].nextTryAt) - Date.now());
         await entered.promise;
@@ -84,12 +96,31 @@ for (const route of ['delivery 503', 'startup deadline']) {
         await advance(f.gateway.recoveryTimeoutMs + 1);
         await Promise.all([...f.gateway.inFlight]);
         pendingAfterDeadline = retries.map(row => ({ threadId: row.threadId, scheduled: Date.parse(row.nextTryAt) > Date.now() }));
+        if (late === 'answer after the fallback') {
+          const fallback = Date.parse(retries[0].nextTryAt);
+          const lookups = () => f.calls.filter(call => call.kind === 'channel' && call.id === THREAD).length;
+          const before = lookups();
+          await advance(fallback - Date.now() - 1);
+          assert.equal(lookups(), before, 'no early pass while the first answer is held');
+          await advance(1);
+          assert.ok(lookups() > before, 'the fallback pass runs without a completion event');
+          assert.deepEqual(f.dispatched.map(message => message.id), [IDS[0]]);
+          await advance(f.gateway.recoveryTimeoutMs + 1);
+          await Promise.all([...f.gateway.inFlight]);
+          assert.ok(Date.parse(retries[0].nextTryAt) > Date.now() + 1000, 'fallback has another slot');
+        }
+        endingAt = Date.now();
       } finally {
         release.resolve();
       }
 
       await f.gateway.consumer.waitForNativeWork();
       const firstBeforeNextTry = f.state.getMessage(IDS[0]).state;
+      await advance(999);
+      await Promise.all([...f.gateway.inFlight]);
+      assert.deepEqual(f.dispatched.map(message => message.id), IDS, 'waiting dispatch within one second of the first delivery ending');
+      assert.ok(Date.now() - endingAt < 1000);
+      assert.equal(firstStateWhenSecondDispatched, firstState);
       for (let minute = 0; minute < 5; minute += 1) await advance(MINUTE);
       await Promise.all([...f.gateway.inFlight]);
       await f.gateway.consumer.waitForNativeWork();
@@ -102,9 +133,9 @@ for (const route of ['delivery 503', 'startup deadline']) {
         remaining: retries
       }, {
         dispatched: IDS,
-        replies: ['answer 101', 'answer 102'],
-        states: ['replied', 'replied'],
-        firstBeforeNextTry: 'replied',
+        replies: late === 'failed reply' ? ['answer 102'] : ['answer 101', 'answer 102'],
+        states: [firstState, 'replied'],
+        firstBeforeNextTry: firstState,
         pendingAfterDeadline: [{ threadId: THREAD, scheduled: true }],
         remaining: []
       });

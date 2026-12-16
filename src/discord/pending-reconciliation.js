@@ -364,6 +364,7 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
               const onNativeWorkStart = onDeliveryDeadline && (release => {
                 if (Date.now() >= deadline) release();
                 else releasePassSignal = release;
+                return qualifiedThread.watchDelivery?.(deadline);
               });
               result = await waitForRecoveryOperation(
                 () => startRecoveryOperation(() => this.consumer.handleStoredMessage(storedMessage, signal, {

@@ -98,6 +98,30 @@ function createThreadDeadlineRetry(gateway, wait, report) {
     return entry.deliveryPending && enrollment.state === THREAD_STATES.READY;
   }
 
+  function expediteDelivery(entry) {
+    if (entry.running || !entry.deliveryPending || !entry.deliveryWork?.ended) return false;
+    entry.deliveryWork = null;
+    entry.due = Math.min(entry.due, Date.now());
+    return true;
+  }
+
+  function watchDelivery(id, entry, deadline) {
+    const work = { ended: false };
+    entry.deliveryWork = work;
+    return guardListener('thread retry delivery completion', () => {
+      if (entries.get(id) !== entry || entry.deliveryWork !== work) return;
+      if (Date.now() < deadline) {
+        entry.deliveryWork = null;
+        return;
+      }
+      work.ended = true;
+      if (expediteDelivery(entry)) {
+        arm();
+        publish();
+      }
+    }, log);
+  }
+
   function ownsDelivery(id, enrollment) {
     const entry = entries.get(id);
     if (!entry) return false;
@@ -178,6 +202,7 @@ function createThreadDeadlineRetry(gateway, wait, report) {
         let remaining;
         try {
           const qualifiedThread = { threadId: id, channel: attempt.channel, binding: entry.binding,
+            watchDelivery: deadline => watchDelivery(id, entry, deadline),
             retainNativeObservation: true, onDeliveryDeadline: () => { deliveryTimedOut = true; } };
           remaining = await gateway._reconcilePending(new Date().toISOString(), controller.signal, true, [id], null, undefined, qualifiedThread);
         } catch (error) {
@@ -210,6 +235,7 @@ function createThreadDeadlineRetry(gateway, wait, report) {
     } finally {
       controller.abort();
       entry.running = null;
+      expediteDelivery(entry);
     }
   }, log);
 

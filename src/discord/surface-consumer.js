@@ -354,6 +354,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
       }) : null;
       handoffPromise?.catch(() => {});
       let nativeSettled = false;
+      let onNativeWorkEnd;
       const refreshDispatchBlock = () => {
         refreshCourierCustodyBlock(message.id, ownerEntry);
       };
@@ -367,7 +368,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
       const work = ownerEntry.dispatchBlocked
         ? Promise.resolve({ status: COURIER_OUTCOMES.NOT_SUBMITTED, message: readWorkMessage(message.id).message })
         : startNativeWork(message, signal, async (taskSignal, stopSignal, releasePassSignal) => {
-        onNativeWorkStart?.(releasePassSignal);
+        onNativeWorkEnd = onNativeWorkStart?.(releasePassSignal);
         let result;
         const pickupDeadline = selected
           ? createCourierPickupDeadline(state, message.id, taskSignal, observeOptions.timeoutMs)
@@ -426,10 +427,12 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
         result => {
           settleHandoff?.(result);
           settleDispatchOutcome?.(result);
+          onNativeWorkEnd?.();
         },
         error => {
           rejectHandoff?.(error);
           rejectDispatchOutcome?.(error);
+          onNativeWorkEnd?.();
         }
       );
       if (awaitDispatchOutcome) return dispatchOutcomePromise;
