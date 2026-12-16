@@ -14,3 +14,22 @@ An **owner** is the timed entry for one thread and binding generation. The **cou
 | Queued messages | Dispatch and reply once, in order | Keep accepted custody after the tenth failure | Keep each waiting successor accepted until a live try or valid retirement | Keep IDs and order, advance without waiting a minute once the destination is available | No dispatch from stopped lookup; late result cannot duplicate it | Preserve accepted and submitted rows for ordinary startup recovery | Release only after unresolved custody is settled and keep old and new generations separate | Do not submit or reply on the deleted route | Do not submit or reply on the refused route | Persist and post the late acknowledgment's answer once | Send each waiting message once and in order |
 
 A real reconnect exercises pass abort without shutting down native work. The abort column also checks an old lookup settling after the reconnect. Deletion is exercised before dispatch and while an observer is active. Late submission is exercised after reconnect and after the delivery deadline. A failed reply after the fallback lets waiting successors advance. Gateway stop refers to process lifecycle, even when transport was still ready.
+
+## Reply completion by predecessor origin and part count
+
+Run each row on all three retry routes, once with the first send released before the pass expires and once after. The fixture uses the Discord SDK's per-channel request queue with simulated HTTP responses.
+
+| Where the predecessor started | Reply parts | Before the deadline | After the deadline |
+| --- | --- | --- | --- |
+| Live in the timed pass | One | Keep successors accepted while the send is pending | Keep the fallback and wake successors as soon as the send settles |
+| Live in the timed pass | Several | Post every part before starting a successor | Keep the fallback and wake after the last part settles |
+| Submitted before the timed pass | One | Join the existing work and keep successors accepted while it sends | Keep the fallback and wake when the existing send settles |
+| Submitted before the timed pass | Several | Join the existing work and post every part first | Keep the fallback and wake after the existing work posts its last part |
+| Resumed from the store | One | Observe once and keep successors accepted while the send is pending | Keep the fallback and wake when the resumed work finishes its send |
+| Resumed from the store | Several | Observe once and post every part before starting a successor | Keep the fallback and wake when the resumed work posts its last part |
+
+Each scenario checks the same six state rows above. The pass retains one owner while successors wait, spends no failure on the delivery wait, adds no timeout record for that wait, and posts each reply once. A pass that expires leaves the active delivery in the existing native work map. When the full delivery settles, the thread's next attempt runs within 999 simulated milliseconds, ahead of the fallback.
+
+The part count and predecessor origin affect an active reply turn. Lookups that fail before any reply turn still use the failure and custody rows above.
+
+Each route also starts a multipart send before the timed pass opens, so the walk covers work already in the `replying` state when reconciliation selects its candidates.

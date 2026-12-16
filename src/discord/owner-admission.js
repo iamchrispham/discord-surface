@@ -6,7 +6,7 @@ const { COURIER_RECEIPT_KINDS } = require('../../dist/state/courier-route/consta
 const { createResendApprovals } = require('./resend-approvals');
 const { MESSAGE_SET_ASIDE, readMessageForWork } = require('../state/unreadable-message');
 const { OWNER_BLOCKING_STATES, hasCurrentNativeAcknowledgment: hasCurrentAck, isDiscordId,
-  nativeOwnerKey: ownerKeyOf, ownerHoldScope, ownerHoldCovers, unreadyThreadHold } = require('../state/owner-hold');
+  deliveryRouteId, nativeOwnerKey: ownerKeyOf, ownerHoldScope, ownerHoldCovers, unreadyThreadHold } = require('../state/owner-hold');
 
 function sameNativeOwner(left, right) {
   return left.provider === right.provider && left.nativeId === right.nativeId;
@@ -632,6 +632,17 @@ function createOwnerAdmission({ state, compareDiscordIds, holdsDispatch = null, 
     return awaitExisting ? queued.promise : Promise.resolve({ status: 'observing', message: getWorkMessage(message.id) });
   }
 
+  function activeDeliveryPredecessors(message) {
+    const work = [];
+    for (const [id, active] of nativeWork) {
+      if (id === message.id || active.message.channelId !== deliveryRouteId(message)) continue;
+      const earlier = getWorkMessage(id);
+      if (earlier && sameQueueBinding(earlier, message) && deliveryRouteId(earlier) === deliveryRouteId(message) &&
+          compareRecoveryCandidates(earlier, message) < 0) work.push(active.promise);
+    }
+    return work;
+  }
+
   function enqueueOwnerWork(message, signal, starter, awaitExisting = true, returnWhenQueued = false) {
     const existing = existingNativeWork(message, awaitExisting);
     if (existing) return existing;
@@ -795,6 +806,7 @@ function createOwnerAdmission({ state, compareDiscordIds, holdsDispatch = null, 
   }
 
   return {
+    activeDeliveryPredecessors,
     abortNativeWork,
     enqueueOwnerWork,
     existingNativeWork,

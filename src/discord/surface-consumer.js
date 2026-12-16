@@ -36,7 +36,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
   const { issueTransportReceipt, launchTransportReceipt, waitForReceipts } = createTransportReceiptDelivery({
     state, sendTransportReceipt, trackReceipt, stopping: observeOptions.stopping
   });
-  const { abortNativeWork, enqueueOwnerWork, existingNativeWork, hasCurrentNativeAcknowledgment, holdOnReadFailure, observeResendApprovals, refreshCourierCustodyBlock, refreshNativeWorkChannel, recheckOwnerHolds, releaseAcknowledged, releaseHandledWithoutPost, startNativeWork, waitForNativeWork, retryRetiredCourierWork } = createOwnerAdmission({ state, compareDiscordIds, holdsDispatch, onUnsettledHold, cancelUnsettledHold, onSettledPredecessor, canRecoverResends, stopping: observeOptions.stopping, logger: observeOptions.logger });
+  const { activeDeliveryPredecessors, abortNativeWork, enqueueOwnerWork, existingNativeWork, hasCurrentNativeAcknowledgment, holdOnReadFailure, observeResendApprovals, refreshCourierCustodyBlock, refreshNativeWorkChannel, recheckOwnerHolds, releaseAcknowledged, releaseHandledWithoutPost, startNativeWork, waitForNativeWork, retryRetiredCourierWork } = createOwnerAdmission({ state, compareDiscordIds, holdsDispatch, onUnsettledHold, cancelUnsettledHold, onSettledPredecessor, canRecoverResends, stopping: observeOptions.stopping, logger: observeOptions.logger });
   const { serializeIntake, releaseIntake } = createIntakeSerialization({ recoveryKind, recoveryError });
   const deliverReply = createReplyDelivery({ state, sendReply, prepareReply, ACK_WAITING, MESSAGE_STATES, classifyReplyError, onUnrecordedReply });
 
@@ -535,9 +535,11 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     return reportIntake(state.acceptDiscordMessage(input, { agentToken: signingTokenFor(input), townHallReplay, machineId }));
   }
 
-  function resumeSubmitted(message, signal, { awaitExisting = false, continueUntilFinal = false, deferReply = false } = {}) {
+  function resumeSubmitted(message, signal, { awaitExisting = false, awaitDelivery = false, continueUntilFinal = false, deferReply = false } = {}) {
     if (!state.isInteractionMessage?.(message.id)) launchTransportReceipt(message);
-    const existing = existingNativeWork(message, awaitExisting);
+    const waitForExisting = awaitExisting || awaitDelivery;
+    const returnWhenObserving = continueUntilFinal && !awaitDelivery;
+    const existing = existingNativeWork(message, waitForExisting);
     if (existing) {
       releaseAcknowledged(message.id);
       return existing;
@@ -584,14 +586,19 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
         const holdReply = typeof deferReply === 'function' ? deferReply() : deferReply;
         return holdReply ? result : deliverReply(message, result, taskSignal);
       }, settleNative);
-      if (continueUntilFinal) return Promise.resolve({ status: 'observing', message: readWorkMessage(message.id).message });
+      if (returnWhenObserving) return Promise.resolve({ status: 'observing', message: readWorkMessage(message.id).message });
       return work;
-    }, awaitExisting, continueUntilFinal);
+    }, waitForExisting, returnWhenObserving);
     releaseAcknowledged(message.id);
     return work;
   }
 
-  return { abortNativeWork, deliverReply, handleMessage, handleStoredMessage, intakeMessage, issueTransportReceipt, processAccepted,
+  function deliverRetainedReply(message, result) {
+    return existingNativeWork(message, true) ||
+      startNativeWork(message, undefined, signal => deliverReply(message, result, signal));
+  }
+
+  return { activeDeliveryPredecessors, abortNativeWork, deliverReply, deliverRetainedReply, handleMessage, handleStoredMessage, intakeMessage, issueTransportReceipt, processAccepted,
     observeResendApprovals, refreshNativeWorkChannel, recheckOwnerHolds, releaseAcknowledged, releaseHandledWithoutPost, releaseIntake, resumeSubmitted,
     retryTownHallChild, waitForNativeWork, waitForReceipts,
     clearMissingTranscripts: () => clearMissingTranscripts(state), stopTranscriptSearch: () => transcriptSearch.close() };

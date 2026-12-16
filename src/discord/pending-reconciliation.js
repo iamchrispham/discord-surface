@@ -21,6 +21,7 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
       const continueDelivery = qualifiedThread?.continueDelivery === true;
       let previousDelivery = qualifiedThread?.previousDelivery;
       const onDeliveryDeadline = qualifiedThread?.onDeliveryDeadline;
+      const timedDelivery = typeof onDeliveryDeadline === 'function';
       const qualifiedThreadId = qualifiedThread?.threadId ?? qualifiedThread?.channel?.id;
       const selectedChannels = channelIds ? new Set(channelIds) : null;
       const selectedMessages = messageIds ? new Set(messageIds) : null;
@@ -337,14 +338,27 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
           continue;
         }
         let recoveryOperationStarted = false;
+        let waitingForRetainedWork = false;
         try {
           const startRecoveryOperation = operation => {
             recoveryOperationStarted = true;
             return operation();
           };
+          const waitForRetainedWork = start => {
+            waitingForRetainedWork = true;
+            return waitForRecoveryOperation(() => {
+              const work = start();
+              const finished = qualifiedThread.watchDelivery(deadline);
+              work.then(finished, finished);
+              return work;
+            }, signal, deadline);
+          };
           const settleReplyDeadline = () => this.recoveryHandoff.attempt(`reply ${message.id}`,
             this.unrecordedReplySettlement(message.id, 'Discord recovery deadline exceeded while delivering reply'));
           const deliverReplyWithinRecovery = (replyMessage, replyResult) => {
+            if (timedDelivery) {
+              return waitForRetainedWork(() => this.consumer.deliverRetainedReply(replyMessage, replyResult));
+            }
             const deliveryController = new AbortController();
             const settle = () => {
               deliveryController.abort();
@@ -360,35 +374,57 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
               settle
             ).finally(() => signal?.removeEventListener('abort', relayAbort));
           };
-          if (message.state === 'accepted') {
+          if (timedDelivery) {
             if (previousDelivery) {
+              waitingForRetainedWork = true;
               await waitForRecoveryOperation(() => previousDelivery, signal, deadline);
               previousDelivery = null;
+              waitingForRetainedWork = false;
             }
+            const predecessors = this.consumer.activeDeliveryPredecessors(message);
+            if (predecessors.length) {
+              await waitForRetainedWork(() => Promise.allSettled(predecessors));
+              waitingForRetainedWork = false;
+            }
+          }
+          const waitForReply = continueDelivery || (timedDelivery && candidateIndex + 1 < ordered.length);
+          if (message.state === 'accepted') {
             for (let attempt = 0; attempt < 2; attempt += 1) {
               recoveryOperationStarted = false;
               let releasePassSignal;
               const onNativeWorkStart = onDeliveryDeadline && (release => {
+                waitingForRetainedWork = Boolean(waitForReply);
                 if (Date.now() >= deadline) release();
                 else releasePassSignal = release;
                 return qualifiedThread.watchDelivery?.(deadline);
               });
               result = await waitForRecoveryOperation(
                 () => startRecoveryOperation(() => this.consumer.handleStoredMessage(storedMessage, signal, {
-                  continueUntilFinal: true, handoff: !continueDelivery, awaitDispatchOutcome: !continueDelivery, onClaudeHandover,
+                  continueUntilFinal: true, handoff: !waitForReply, awaitDispatchOutcome: !waitForReply, onClaudeHandover,
                   retainNativeObservation, onNativeWorkStart
                 })),
                 signal,
                 deadline,
                 () => releasePassSignal?.()
               );
+              waitingForRetainedWork = false;
               const stillAccepted = result?.status === DISPATCH_OUTCOMES.NOT_SUBMITTED &&
                 getWorkMessage(message.id)?.state === 'accepted';
               if (!stillAccepted || result.retryRefusal || result.error instanceof TranscriptSearchTimeout ||
                   !this.state.getMessageRoute(message.deliveryChannelId || message.channelId)?.ready) break;
             }
           } else if (message.state === 'submitted') {
-            const current = getWorkMessage(message.id);
+            let current = getWorkMessage(message.id);
+            if (timedDelivery && current?.state === MESSAGE_STATES.SUBMITTED) {
+              const resume = () => this.consumer.resumeSubmitted(storedMessage, undefined, {
+                awaitDelivery: waitForReply,
+                continueUntilFinal: true,
+                deferReply: () => !canDeliverSettledReply(message, storedMessage)
+              });
+              if (waitForReply) await waitForRetainedWork(resume);
+              else resume()?.catch(() => {});
+              current = getWorkMessage(message.id);
+            }
             if (current?.state === 'reply_ready') {
               this.state.recoverNativeReplyAcknowledgment(message.id);
               recoveryOperationStarted = false;
@@ -408,8 +444,10 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
           const { message: current, setAside } = readWorkMessage(message.id);
           if (setAside) continue;
           if (recoveryKind(error) === CODEX_VALIDATION_KINDS.DEADLINE) {
-            if (onDeliveryDeadline) onDeliveryDeadline();
-            else if (!recoveryOperationStarted || current?.state === 'reply_ready') {
+            if (onDeliveryDeadline) {
+              onDeliveryDeadline();
+              if (waitingForRetainedWork) return this.state.recoveryCandidates(before).filter(allowed);
+            } else if (!recoveryOperationStarted || current?.state === 'reply_ready') {
               // The preflight check or reply preparation skipped delivery, so retain custody for a fresh pass.
               queueReconciliationRetry([message.id]);
             }

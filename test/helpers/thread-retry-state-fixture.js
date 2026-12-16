@@ -17,7 +17,7 @@ function gate() {
   return { started: started.promise, enter: started.resolve, wait: held.promise, release: held.resolve };
 }
 
-async function stateTableFixture(t, route, messageIds = IDS) {
+async function stateTableFixture(t, route, messageIds = IDS, { predecessor, firstText } = {}) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
   let retries = [];
   const f = fixture(t, { onThreadDeadlineRetries: rows => { retries = rows; } });
@@ -86,7 +86,8 @@ async function stateTableFixture(t, route, messageIds = IDS) {
       await answer.wait;
     }
     observation.ended = true;
-    return signal.aborted ? { stopped: true } : { text: `answer ${input.id}` };
+    const text = input.id === messageIds[0] && firstText ? firstText : `answer ${input.id}`;
+    return signal.aborted ? { stopped: true } : { text };
   };
 
   const owner = () => retries.map(row => [row.threadId, row.parentChannelId, row.generation]);
@@ -112,10 +113,9 @@ async function stateTableFixture(t, route, messageIds = IDS) {
   };
 
   async function enterBoundary() {
-    if (!startup) {
-      await f.gateway.start(f.secret);
-      for (const id of messageIds) await accept(id, THREAD);
-    }
+    if (!startup) await f.gateway.start(f.secret);
+    if (!startup || predecessor) for (const id of messageIds) await accept(id, THREAD);
+    if (predecessor) await predecessor({ f, first: messageIds[0], holdAnswer });
     f.history.get(THREAD).push(...messageIds.map(id => message(id, THREAD)));
     if (route === ROUTES[0]) {
       f.fail({ id: THREAD, kind: 'channel', status: 503 });

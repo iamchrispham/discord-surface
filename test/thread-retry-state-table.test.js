@@ -4,6 +4,8 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const { stateTableFixture, PARENT, THREAD, OTHER, IDS, MINUTE, IMMEDIATE, ROUTES } =
   require('./helpers/thread-retry-state-fixture');
+const { exerciseReplyTurn, replyOrigins, replyLengths, replyTimings } =
+  require('./helpers/thread-retry-reply-turn');
 
 const accepted = ['accepted', 'accepted', 'accepted'];
 const pending = ['submitted', 'accepted', 'accepted'];
@@ -428,6 +430,16 @@ test('thread retry state table', async t => {
           await exercise(cellTest, await stateTableFixture(cellTest, route, messageIds));
         });
       }
+      for (const origin of replyOrigins) {
+        for (const length of replyLengths) {
+          for (const timing of replyTimings) {
+            await routeTest.test(`reply turn: ${origin}, ${length}, ${timing}`, { timeout: 8000 },
+              cellTest => exerciseReplyTurn(cellTest, route, origin, length, timing, cells));
+          }
+        }
+      }
+      await routeTest.test('reply turn: several parts, first send began before retry', { timeout: 8000 },
+        cellTest => exerciseReplyTurn(cellTest, route, 'already submitted', 'several parts', 'send began before retry', cells));
     });
   }
 });
