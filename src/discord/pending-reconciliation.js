@@ -18,6 +18,8 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
       const passConnectionEpoch = this.connectionEpoch;
       const reconciliationConnection = { gateway: this, epoch: passConnectionEpoch };
       const retainNativeObservation = qualifiedThread?.retainNativeObservation === true;
+      const onDeliveryDeadline = qualifiedThread?.onDeliveryDeadline;
+      const qualifiedThreadId = qualifiedThread?.threadId ?? qualifiedThread?.channel?.id;
       const selectedChannels = channelIds ? new Set(channelIds) : null;
       const selectedMessages = messageIds ? new Set(messageIds) : null;
       if (selectedChannels && selectedMessages) {
@@ -36,7 +38,7 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
       const inScope = message => (!selectedMessages || selectedMessages.has(message.id)) &&
         (!selectedChannels || selectedChannels.has(message.channelId) || selectedChannels.has(message.deliveryChannelId));
       const ownedDelivery = message => message.deliveryChannelId && message.deliveryChannelId !== message.channelId &&
-        message.deliveryChannelId !== qualifiedThread?.channel?.id &&
+        message.deliveryChannelId !== qualifiedThreadId &&
         this.threadDeadlineRetry?.ownsDelivery(message.deliveryChannelId);
       const allowed = message => inScope(message) &&
         (!readyOnly || this.state.getMessageRoute(message.deliveryChannelId || message.channelId)?.ready ||
@@ -255,7 +257,11 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
           }
           if (channelFetchStarted || waiterAttached) this.markThreadDeliveryUnavailable(message, error, true);
           const scope = block(message);
-          if (recoveryKind(error) === CODEX_VALIDATION_KINDS.DEADLINE && waiterAttached) {
+          const lookupTimedOut = recoveryKind(error) === CODEX_VALIDATION_KINDS.DEADLINE;
+          if (lookupTimedOut && onDeliveryDeadline) {
+            onDeliveryDeadline();
+            releaseLookupWaiter?.();
+          } else if (lookupTimedOut && waiterAttached) {
             lookupAbandoned = true;
             // Rotate unrelated candidates ahead of the retry, but keep undispatched
             // custody for this native owner in its original order. A destination
@@ -354,12 +360,19 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
           if (message.state === 'accepted') {
             for (let attempt = 0; attempt < 2; attempt += 1) {
               recoveryOperationStarted = false;
+              let releasePassSignal;
+              const onNativeWorkStart = onDeliveryDeadline && (release => {
+                if (Date.now() >= deadline) release();
+                else releasePassSignal = release;
+              });
               result = await waitForRecoveryOperation(
                 () => startRecoveryOperation(() => this.consumer.handleStoredMessage(storedMessage, signal, {
-                  continueUntilFinal: true, handoff: true, awaitDispatchOutcome: true, onClaudeHandover, retainNativeObservation
+                  continueUntilFinal: true, handoff: true, awaitDispatchOutcome: true, onClaudeHandover,
+                  retainNativeObservation, onNativeWorkStart
                 })),
                 signal,
-                deadline
+                deadline,
+                () => releasePassSignal?.()
               );
               const stillAccepted = result?.status === DISPATCH_OUTCOMES.NOT_SUBMITTED &&
                 getWorkMessage(message.id)?.state === 'accepted';
@@ -387,7 +400,8 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
           const { message: current, setAside } = readWorkMessage(message.id);
           if (setAside) continue;
           if (recoveryKind(error) === CODEX_VALIDATION_KINDS.DEADLINE) {
-            if (!recoveryOperationStarted || current?.state === 'reply_ready') {
+            if (onDeliveryDeadline) onDeliveryDeadline();
+            else if (!recoveryOperationStarted || current?.state === 'reply_ready') {
               // The preflight check or reply preparation skipped delivery, so retain custody for a fresh pass.
               queueReconciliationRetry([message.id]);
             }

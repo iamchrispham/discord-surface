@@ -320,12 +320,13 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
   }
 
   function startAccepted(message, signal, { continueUntilFinal = true, awaitExisting = true, handoff = false,
-    awaitDispatchOutcome = false, onClaudeHandover, retainNativeObservation = false } = {}) {
+    awaitDispatchOutcome = false, onClaudeHandover, retainNativeObservation = false, onNativeWorkStart } = {}) {
     if (waitingForRefusalRetry?.(message.id)) {
       return Promise.resolve({ status: COURIER_OUTCOMES.NOT_SUBMITTED, retryRefusal: true });
     }
     const existing = existingNativeWork(message, awaitExisting);
     if (existing) return existing;
+    const returnWhenQueued = handoff && !onNativeWorkStart;
     return enqueueOwnerWork(message, signal, (onNativeSettled, ownerEntry) => {
       const durable = ownerEntry.queueMessage;
       const { selected, repeatOffer } = holdOnReadFailure(ownerEntry, () => acceptedDelivery(durable), true);
@@ -366,6 +367,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
       const work = ownerEntry.dispatchBlocked
         ? Promise.resolve({ status: COURIER_OUTCOMES.NOT_SUBMITTED, message: readWorkMessage(message.id).message })
         : startNativeWork(message, signal, async (taskSignal, stopSignal, releasePassSignal) => {
+        onNativeWorkStart?.(releasePassSignal);
         let result;
         const pickupDeadline = selected
           ? createCourierPickupDeadline(state, message.id, taskSignal, observeOptions.timeoutMs)
@@ -433,7 +435,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
       if (awaitDispatchOutcome) return dispatchOutcomePromise;
       if (!handoff) return work;
       return handoffPromise;
-    }, awaitExisting, handoff);
+    }, awaitExisting, returnWhenQueued);
   }
 
   function launchIntakeReceipt(message, intake) {
@@ -513,10 +515,10 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
   }
 
   async function handleStoredMessage(message, signal, { continueUntilFinal = false, handoff = false,
-    awaitDispatchOutcome = false, onClaudeHandover, retainNativeObservation = false } = {}) {
+    awaitDispatchOutcome = false, onClaudeHandover, retainNativeObservation = false, onNativeWorkStart } = {}) {
     if (!state.isInteractionMessage?.(message.id)) launchTransportReceipt(message);
     return processAccepted(message, signal, {
-      continueUntilFinal, awaitExisting: false, handoff, awaitDispatchOutcome, onClaudeHandover, retainNativeObservation
+      continueUntilFinal, awaitExisting: false, handoff, awaitDispatchOutcome, onClaudeHandover, retainNativeObservation, onNativeWorkStart
     });
   }
 
