@@ -9,6 +9,8 @@ const { listHeldThreads, settleHeldThread } = require('../../dist/state/thread-e
 const { heldDropLog } = require('./thread-enrollment/held-message-disposition');
 const { printedCommand } = require('../cli/printed-command');
 
+const DUPLICATE_BIND_MESSAGE = `channel is already bound; use ${printedCommand('rebind')} after work drains`;
+
 function createBindingLifecycleHandlers({
   ADOPTION_REFUSAL_DETAILS,
   BindingError,
@@ -75,7 +77,7 @@ function createBindingLifecycleHandlers({
         assertOrdinaryNativeIdentity(input.provider, input.nativeId, ordinaryIdentity);
       }
       const existing = this.getBinding(input.channelId);
-      if (existing) throw new BindingError('channel is already bound; use rebind after work drains');
+      if (existing) throw new BindingError(DUPLICATE_BIND_MESSAGE);
       if (this.db.prepare('SELECT 1 FROM thread_enrollments WHERE thread_id=? AND active=1').get(input.channelId)) {
         throw new BindingError('thread channel is already enrolled');
       }
@@ -88,7 +90,7 @@ function createBindingLifecycleHandlers({
       const createdAt = now();
       return this.transaction(() => {
         assertNotTownHall(this, input.channelId, BindingError);
-        if (this.getBinding(input.channelId)) throw new BindingError('channel is already bound; use rebind after work drains');
+        if (this.getBinding(input.channelId)) throw new BindingError(DUPLICATE_BIND_MESSAGE);
         if (this.db.prepare('SELECT 1 FROM thread_enrollments WHERE thread_id=? AND active=1').get(input.channelId)) {
           throw new BindingError('thread channel is already enrolled');
         }

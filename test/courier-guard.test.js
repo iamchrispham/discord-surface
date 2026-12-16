@@ -396,6 +396,8 @@ test('public hook startup blocks when its module or runtime build is missing', t
   assert.match(result.stderr, /Cannot find module/);
   fs.copyFileSync(path.join(path.dirname(CLI), 'courier-guard.js'), path.join(isolated, 'courier-guard.js'));
   fs.copyFileSync(path.join(path.dirname(CLI), 'state.js'), path.join(isolated, 'state.js'));
+  fs.mkdirSync(path.join(isolated, 'cli'));
+  fs.copyFileSync(path.join(path.dirname(CLI), 'cli', 'printed-command.js'), path.join(isolated, 'cli', 'printed-command.js'));
   fs.mkdirSync(path.join(isolated, 'state'));
   fs.copyFileSync(path.join(path.dirname(CLI), 'state', 'readiness.js'), path.join(isolated, 'state', 'readiness.js'));
   fs.copyFileSync(path.join(path.dirname(CLI), 'state', 'status-history.js'), path.join(isolated, 'state', 'status-history.js'));

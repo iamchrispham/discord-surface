@@ -10,8 +10,8 @@ const { createDecisionConsumer } = require('../src/discord/decision');
 const { createNotSubmittedFollowUp } = require('../src/discord/not-submitted-follow-up');
 const { RECOVERY_DEADLINE_MARKER_PREFIX } = require('../src/discord/recovery-fetch');
 const { ordinaryBindingDecision } = require('../src/ordinary-codex');
-const { MESSAGE_STATES } = require('../src/state');
-const { fixture } = require('./issue-thread-fixture');
+const { BindingError, MESSAGE_STATES, SurfaceState } = require('../src/state');
+const { fixture, SUCCESSOR } = require('./issue-thread-fixture');
 const { createFixture, markSubmitted, submitCourierAttempt } = require('./helpers/courier-public-recovery.cjs');
 
 async function cliOutput(t, ...args) {
@@ -226,6 +226,41 @@ test('ordinary takeover advice prints the entire handoff command', () => {
     message: 'channel is already bound to another owner; run discord-surface handoff --ordinary --provider codex ' +
       '--channel-id 1000 --from-native-id prior --from-generation 3 --native-id next --workspace /work --handoff-id <unique-id>'
   });
+});
+
+test('a duplicate bind caught before the transaction prints the program name', t => {
+  const { state, parent, dir } = fixture(t);
+  const input = { channelId: parent.id, guildId: 'guild', provider: 'codex', nativeId: SUCCESSOR, workspace: dir };
+  const transact = t.mock.method(state, 'transaction');
+
+  assert.throws(() => state.bind(input, { intakeCutoff: '0' }), {
+    constructor: BindingError,
+    message: 'channel is already bound; use discord-surface rebind after work drains'
+  });
+  assert.equal(transact.mock.callCount(), 0);
+});
+
+test('a competing bind caught inside the transaction prints the program name', t => {
+  const { state, dir } = fixture(t);
+  const input = { channelId: '3000', guildId: 'guild', provider: 'codex', nativeId: SUCCESSOR, workspace: dir };
+  const options = { intakeCutoff: '0' };
+  const competitor = new SurfaceState(state.dbPath);
+  const transaction = state.transaction.bind(state);
+  const transact = t.mock.method(state, 'transaction', operation => {
+    competitor.bind(input, options);
+    return transaction(operation);
+  });
+
+  try {
+    assert.throws(() => state.bind(input, options), {
+      constructor: BindingError,
+      message: 'channel is already bound; use discord-surface rebind after work drains'
+    });
+    assert.equal(transact.mock.callCount(), 1);
+    assert.equal(competitor.getBinding(input.channelId).nativeId, SUCCESSOR);
+  } finally {
+    competitor.close();
+  }
 });
 
 test('a refused fence post prints the whole retry command', async () => {
