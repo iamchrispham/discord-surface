@@ -5,6 +5,7 @@ const PREFIX = 'town-hall-held-child:';
 export const OPERATOR_TOWN_HALL_PREFIX = 'operator-town-hall:';
 export const OPERATOR_TOWN_HALL_ORIGINAL_PREFIX = OPERATOR_TOWN_HALL_PREFIX + 'original:';
 export const OPERATOR_TOWN_HALL_POST_PREFIX = OPERATOR_TOWN_HALL_PREFIX + 'post:';
+export const TOWN_HALL_POSITION_KEY = OPERATOR_TOWN_HALL_PREFIX + 'position';
 const FORMAT = 1;
 export const TOWN_HALL_CHANNEL_HOLD_LIMIT = 20;
 export const TOWN_HALL_STORE_HOLD_LIMIT = 100;

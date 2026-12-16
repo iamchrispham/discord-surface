@@ -1,9 +1,10 @@
 'use strict';
 
 const { randomUUID } = require('node:crypto');
-const { OPERATOR_TOWN_HALL_PREFIX, readTownHallMeta, writeTownHallMeta, deleteTownHallMeta } =
-  require('../../dist/state/town-hall-journal/held-children');
-const TOWN_HALL_POSITION_KEY = OPERATOR_TOWN_HALL_PREFIX + 'position';
+
+function loadTownHallMeta() {
+  return require('../../dist/state/town-hall-journal/held-children');
+}
 
 function assertNotTownHall(state, channelId, BindingError) {
   const room = state.db.prepare("SELECT value FROM config WHERE key='townHallChannelId'").get();
@@ -39,10 +40,12 @@ function createConfigurationHandlers({ assertText, BindingError }) { function se
       for (const [key, value] of Object.entries(merged)) if (allowed.includes(key)) stmt.run(key, value);
       if (channelId && (channelId !== previous.townHallChannelId || previous.guildId !== merged.guildId ||
           previous.operatorId !== merged.operatorId)) {
+        const { TOWN_HALL_POSITION_KEY, readTownHallMeta, writeTownHallMeta } = loadTownHallMeta();
         stmt.run('townHallChannelId', channelId);
         writeTownHallMeta(this, TOWN_HALL_POSITION_KEY, { activation: randomUUID(), channelId, guildId: merged.guildId,
           operatorId: merged.operatorId, startedAt: Date.now(), after: null }, readTownHallMeta(this, TOWN_HALL_POSITION_KEY)?.value);
       } else if (!channelId && previous.townHallChannelId) {
+        const { TOWN_HALL_POSITION_KEY, deleteTownHallMeta } = loadTownHallMeta();
         this.db.prepare("DELETE FROM config WHERE key='townHallChannelId'").run();
         deleteTownHallMeta(this, TOWN_HALL_POSITION_KEY);
       }
@@ -60,4 +63,10 @@ function requireConfig() {
       if (!config[key]) throw new BindingError(`surface is not configured: missing ${key}`);
     }
     return config;
-  } return { setConfig, getConfig, requireConfig }; } module.exports = { createConfigurationHandlers, TOWN_HALL_POSITION_KEY, assertNotTownHall };
+  } return { setConfig, getConfig, requireConfig }; }
+
+module.exports = {
+  createConfigurationHandlers,
+  get TOWN_HALL_POSITION_KEY() { return loadTownHallMeta().TOWN_HALL_POSITION_KEY; },
+  assertNotTownHall
+};
