@@ -3,7 +3,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { DiscordGateway, RECOVERY_POLICIES } = require('../discord');
-const { GatewayFinalCloseError } = require('../discord/lifecycle');
+const { GatewayFinalCloseError, hasStartupFinalClose } = require('../discord/lifecycle');
 const { caughtError } = require('../discord/recovery-fetch');
 const { createClaudeSubmittedReoffer } = require('./claude-submitted-reoffer');
 
@@ -145,8 +145,10 @@ function createRuntimeLifecycle({ openState, pathsFor, SurfaceState, resolveCour
       })();
       return stopPromise;
     };
+    const stopAfterFinalClose = error => stop().then(() => error, cause =>
+      new GatewayFinalCloseError(`${error.message}. Gateway stop failed: ${caughtError(cause).message}`, { cause }));
     const stopOnSignal = () => {
-      if (!stopping) stop().then(() => process.exit(0), closed.resolve);
+      if (!stopping && !hasStartupFinalClose(gateway)) stop().then(() => process.exit(0), closed.resolve);
     };
     process.once('SIGINT', () => stopOnSignal());
     process.once('SIGTERM', () => stopOnSignal());
@@ -167,8 +169,7 @@ function createRuntimeLifecycle({ openState, pathsFor, SurfaceState, resolveCour
         onFinalClose: error => {
           if (stopping) return;
           finalClose = error;
-          closed.resolve(stop().then(() => error, cause =>
-            new GatewayFinalCloseError(`${error.message}. Gateway stop failed: ${caughtError(cause).message}`, { cause })));
+          closed.resolve(stopAfterFinalClose(error));
         },
         courierRoute
       });
@@ -182,6 +183,7 @@ function createRuntimeLifecycle({ openState, pathsFor, SurfaceState, resolveCour
       }
     } catch (error) {
       if (!finalClose) {
+        if (error instanceof GatewayFinalCloseError) throw await stopAfterFinalClose(error);
         await stop();
         throw error;
       }

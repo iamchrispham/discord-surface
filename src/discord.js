@@ -56,7 +56,7 @@ const { createDecisionConsumer, createDeletedAnswerAttempts } = require('./disco
 const { sendDiscordMessage, fetchDiscordChannel } = require('./discord/http-transport');
 const { sendGatewayTransportReceipt } = require('./discord/transport-receipts');
 const { createSurfaceConsumer: createSurfaceConsumerImpl } = require('./discord/surface-consumer');
-const { createGatewayLifecycleHandlers, handleShardDisconnect } = require('./discord/lifecycle');
+const { createGatewayLifecycleHandlers, handleShardDisconnect, hasStartupFinalClose } = require('./discord/lifecycle');
 const { guardListener, scheduleMicrotask, scheduleTimeout } = require('./scheduled-callback');
 const { HANDOFF_NOT_RUN, createRecoveryHandoff } = require('./discord/recovery-handoff');
 const { createDeletedAnswerRetry } = require('./discord/deleted-answer-retry');
@@ -889,7 +889,7 @@ class DiscordGateway {
       }
       this.readyConnection = this.connectionEpoch;
     }
-    if (this.started) return this.beginReconnectRecovery(reason);
+    if (this.started && !hasStartupFinalClose(this)) return this.beginReconnectRecovery(reason);
     return Promise.resolve({ ready: false, state: this.starting ? 'starting' : 'stopped' });
   }
 

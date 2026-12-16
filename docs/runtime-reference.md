@@ -636,15 +636,22 @@ still runs catch-up from the saved cursor before live dispatch resumes.
 
 If Discord reports a final close to a running Gateway, `run` performs the same ordered cleanup
 as a signal stop and exits nonzero. The log and the exit error identify the close code and shard
-and include the event's reason if present. A close during an ongoing signal stop leaves the
+and include up to 200 characters of the event's reason, with control characters escaped.
+A close during an ongoing signal stop leaves the
 successful stop's exit code at zero. The ordered stop has no overall deadline.
+
+During startup, the Gateway keeps the first final close while the current step settles. `run`
+reports the code, shard and reason through failed-start cleanup and exits nonzero. A ready
+event or a later signal does not replace the retained failure.
 
 | Startup step | What happens if Discord will not reconnect |
 | --- | --- |
-| Shard login | The close event itself leaves the login result to discord.js. A login rejection still fails startup. With a reconnectable close, the shard's login waits for ready. |
-| Command registration, handoff recovery and thread discovery | The close event does not fail startup. If the remaining steps succeed, the Gateway stays up without a connection. |
-| Intake recovery | A terminal close that interrupts the pass makes `run` print `Discord disconnected during startup intake recovery` to stderr and exit nonzero. |
-| Final setup | Startup finishes with the transport paused. |
+| Shard login | A rejected login keeps its original error. If login fulfills after a final close, startup fails with the retained close. With a reconnectable close, the shard's login waits for ready. |
+| Command registration | Startup fails when registration settles. |
+| Handoff recovery | Startup fails at the handoff boundary. |
+| Thread discovery | Startup fails when discovery settles. |
+| Intake recovery | The close interrupts recovery. The error still identifies startup intake recovery and includes the close details. |
+| Final setup | Startup rejects before it reports success. Failed-start cleanup removes any watcher started during setup. |
 
 When a close interrupts intake, the bindings the Gateway marked stay `recovering` until the next
 recovery. If the store refuses a readiness update at disconnect, the Gateway logs the failure

@@ -22,6 +22,8 @@ const drop = client => client.emit('shardReconnecting', 7);
 const ready = client => client.emit('shardReady', 7);
 const resume = client => client.emit('shardResume', 7);
 const refuse = client => client.emit('shardDisconnect', { code: 4014, reason: '' }, 7);
+const startupCloseMessage = 'Discord Gateway cannot reconnect (close code 4014, shard 7)';
+const intakeCloseMessage = `Discord disconnected during startup intake recovery. ${startupCloseMessage}`;
 const slash = id => interaction(id, false, { channelId, guildId: 'guild-1', user: { id: 'operator-1' } });
 
 test.beforeEach(t => t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-15T08:00:00Z') }));
@@ -212,19 +214,25 @@ test('a ready binding after disconnected startup catches up at the next shard re
 });
 
 for (const stage of ['login', 'command registration', 'handoff recovery', 'thread scan', 'intake', 'setup']) {
-  test(`terminal close during ${stage} follows the existing startup outcome`, timeLimit, async t => {
+  test(`terminal close during ${stage} fails startup and preserves intake custody`, timeLimit, async t => {
     const f = setup(t);
     const gateway = injectAt(stage, f, () => refuse(f.client));
-    if (stage === 'intake') {
-      await assert.rejects(gateway.start(f.secretFile), {
-        recoveryKind: 'startup-disconnect',
-        message: 'Discord disconnected during startup intake recovery'
-      });
-    } else {
-      await gateway.start(f.secretFile);
-    }
-    assert.equal(gateway.started, stage !== 'intake');
-    assert.equal(gateway.transportReady, false);
+    const outcome = await gateway.start(f.secretFile).then(
+      () => 'resolved', error => ({ message: error.message, kind: error.recoveryKind })
+    );
+    assert.deepEqual(outcome, stage === 'intake'
+      ? { message: intakeCloseMessage, kind: 'startup-disconnect' }
+      : { message: startupCloseMessage, kind: undefined });
+    await gateway.stop();
+    assertStopped(gateway, f.client);
+    assert.equal(gateway.startPromise, null);
+    assert.deepEqual(f.passes, ['intake', 'setup'].includes(stage) ? ['startup'] : []);
+    const binding = f.state.getBinding(channelId);
+    assert.deepEqual([binding.active, binding.generation, binding.nativeId, binding.readiness],
+      [true, 1, CODEX_ID, READINESS.RECOVERING]);
+    assert.equal(f.state.getIntakeWatermark(channelId).recovered_through_id, '100');
+    assert.deepEqual(f.state.db.prepare('SELECT * FROM messages').all(), []);
+    assert.deepEqual(f.dispatches, []);
   });
 
   test(`recoverable close during ${stage} pauses startup until a ready`, timeLimit, async t => {
@@ -250,20 +258,22 @@ for (const stage of ['login', 'command registration', 'handoff recovery', 'threa
   });
 }
 
-test('terminal close after a reconnectable intake interruption still rejects startup', timeLimit, async t => {
+test('the first final close survives a reconnectable intake interruption and a ready event', timeLimit, async t => {
   const f = setup(t);
   const gateway = injectAt('intake', f, () => {
     drop(f.client);
     refuse(f.client);
+    f.client.emit('shardDisconnect', { code: 4004, reason: 'second close' }, 8);
     ready(f.client);
   });
   await assert.rejects(gateway.start(f.secretFile), {
     recoveryKind: 'startup-disconnect',
-    message: 'Discord disconnected during startup intake recovery'
+    message: intakeCloseMessage
   });
   assert.deepEqual(f.passes, ['startup']);
   assert.equal(gateway.started, false);
   assert.equal(gateway.transportReady, false);
+  assert.match(f.state.getBindingReadinessReceipt(channelId).detail, /close code 4014, shard 7/);
 });
 
 for (const order of ['ready during intake', 'ready after start', 'ready then close in the same tick']) {
@@ -952,7 +962,7 @@ for (const closeTiming of ['while stopping', 'just before stopping']) {
   });
 }
 
-test('a terminal close in final setup leaves the watcher owned by the completed start', timeLimit, async t => {
+test('a late final close rejects setup and does not taint the next start or leak its watcher', timeLimit, async t => {
   const f = setup(t);
   const gateway = f.open();
   const handles = new Set();
@@ -965,17 +975,21 @@ test('a terminal close in final setup leaves the watcher owned by the completed 
     }
     return handle;
   });
-  queueAfterPoll(t, gateway, 1, () => refuse(f.client));
+  queueAfterPoll(t, gateway, 1, () => {
+    refuse(f.client);
+    ready(f.client);
+  });
   const result = await gateway.start(f.secretFile).then(() => 'resolved', error => error.message);
   const firstWatcher = gateway.acknowledgments;
   try {
     const afterFirst = handles.size;
+    assert.deepEqual(f.passes, ['startup']);
     await gateway.start(f.secretFile);
     await flush();
     const afterRepeat = handles.size;
     await gateway.stop();
     await flush();
-    assert.deepEqual([result, afterFirst, afterRepeat, handles.size], ['resolved', 1, 1, 0]);
+    assert.deepEqual([result, afterFirst, afterRepeat, handles.size], [startupCloseMessage, 1, 1, 0]);
   } finally {
     await firstWatcher?.stop();
   }

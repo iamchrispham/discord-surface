@@ -63,6 +63,10 @@ test('run stays up through a reconnectable startup close and recovers on ready',
   ]);
 });
 
+const finalLog = 'discord-surface: Discord shard disconnected (close code 4014, shard 7): Disallowed intents';
+const finalError = 'discord-surface: Discord Gateway cannot reconnect (close code 4014, shard 7): Disallowed intents';
+const destroyed = 'client destroyed after listeners were removed';
+
 test('run reports the startup disconnect once, exits nonzero and releases the bind lock', { timeout: 25_000 }, t => {
   const child = run(t, 'terminal');
   assert.equal(child.status, 1);
@@ -70,14 +74,30 @@ test('run reports the startup disconnect once, exits nonzero and releases the bi
   assert.deepEqual(logLines(child), [
     'discord-surface: Discord Gateway ready',
     'discord-surface: Discord Gateway disconnected',
+    finalLog,
     'discord-surface: Discord Gateway ready',
-    'discord-surface: Discord disconnected during startup intake recovery'
+    `discord-surface: Discord disconnected during startup intake recovery. ${finalError.replace('discord-surface: ', '')}`
   ]);
 });
 
-const finalLog = 'discord-surface: Discord shard disconnected (close code 4014, shard 7): Disallowed intents';
-const finalError = 'discord-surface: Discord Gateway cannot reconnect (close code 4014, shard 7): Disallowed intents';
-const destroyed = 'client destroyed after listeners were removed';
+for (const [mode, scenario, suffix] of [
+  ['registration-signal', 'a later signal', ''],
+  ['registration-stop-error', 'a failing cleanup', '. Gateway stop failed: simulated destroy failure']
+]) {
+  test(`a final close during registration keeps exit 1 through ${scenario}`, { timeout: 25_000 }, t => {
+    const child = run(t, mode);
+    const reason = `Blocked\\u000a${'x'.repeat(187)}`;
+    const detail = `(close code 4014, shard 7): ${reason}`;
+    assert.equal(child.status, 1, child.stderr);
+    assert.equal(child.stdout.trim(), destroyed);
+    assert.deepEqual(logLines(child), [
+      'discord-surface: Discord Gateway ready',
+      'discord-surface: Discord Gateway disconnected',
+      `discord-surface: Discord shard disconnected ${detail}`,
+      `discord-surface: Discord Gateway cannot reconnect ${detail}${suffix}`
+    ]);
+  });
+}
 
 test('a running final close exits 1 after ordered stop and keeps the first close through later events', { timeout: 25_000 }, t => {
   const child = run(t, 'running-final');
