@@ -125,7 +125,7 @@ export interface DecisionConsumerOptions {
   deletedAnswerRetry?: {
     has?(interactionId: string): boolean;
     ready(interactionId: string): boolean;
-    failed(interactionId: string): void;
+    failed(interactionId: string, live: boolean): void;
     forget(interactionId: string): void;
     retain(ids: Set<string>): void;
   };
@@ -403,6 +403,7 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
     if (signal?.aborted) return false;
     const { click, threadDeletedAt } = answer;
     const id = click.interactionId;
+    const live = threadDeletedAt === null;
     try {
       const report = state.recordDeletedAnswerFailure?.(answer, failure, now());
       if (report?.line) log(report.line);
@@ -412,14 +413,14 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
         return Boolean(report.retirement);
       }
       if (report?.owed) {
-        retry?.failed(id);
+        retry?.failed(id, live);
         return true;
       }
     } catch (error) {
       const location = decisionFailureLocation({ threadId: click.channelId, parentChannelId: click.binding.channelId, threadDeletedAt });
       log(`Decision click ${id} in ${location}: could not save its failed try: ${decisionFailureText(error)}`);
     }
-    retry?.failed(id);
+    retry?.failed(id, live);
     return false;
   }
 

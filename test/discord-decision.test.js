@@ -689,9 +689,9 @@ test('a click whose settle keeps failing uses capped backoff and is logged once'
   t.mock.timers.reset();
 
   const gaps = settle.settles.slice(1).map((at, index) => at - settle.settles[index]);
-  assert.deepEqual(gaps.slice(0, 6), [2000, 2000, 4000, 8000, 16000, 32000]);
-  assert.deepEqual(new Set(gaps.slice(6)), new Set([60000]));
-  assert.equal(settle.settles.length, 35);
+  assert.deepEqual(gaps.slice(0, 7), [2000, 1000, 2000, 4000, 8000, 16000, 32000]);
+  assert.deepEqual(new Set(gaps.slice(7)), new Set([60000]));
+  assert.equal(settle.settles.length, 36);
   assert.equal(f.state.listDecisionPendingWork().length, 1);
   const clickLines = lines.filter(line => line.includes('answer not recorded:'));
   assert.deepEqual(clickLines, [
