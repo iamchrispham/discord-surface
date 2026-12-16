@@ -2775,10 +2775,14 @@ The bot replies under the original with the delivery count and the reason for
 each missed conductor. A conductor that was unready when the message arrived
 needs a fresh message.
 
-Copies reach their sessions before later messages in the same channel, `recover`
-refuses the IDs of copies and delivery replies, and forwarded, edited, unreadable,
-oversized, or expired messages get one reply explaining why they were skipped,
-with rate-limited posts retried within the original message's first hour.
+The Gateway saves later messages in each conductor's channel and holds them until
+its copy reaches the inbox or its delivery window ends. A late Gateway echo can
+deliver an unknown copy to its original binding while the same Town Hall is
+active, with no second post or change to an answer already sent. The `recover`
+command refuses IDs of originals, copies, and delivery replies. Town Hall posts
+share Discord's saved waits and retry within the original message's first hour.
+Forwarded, edited, unreadable, oversized, or expired messages get one reply
+explaining why they were skipped.
 
 At startup and reconnect, the Gateway reads messages from the room after its
 saved position. It delivers messages younger than an hour and reports older
