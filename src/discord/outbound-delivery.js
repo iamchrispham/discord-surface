@@ -42,8 +42,11 @@ function createOutboundDeliveryHandlers({ bindingIdentityMatches, classifyRecove
     const refusal = threadRefusalReason(error);
     const retryableBoundary = isRetryableFetchBoundary(enrollment.state, enrollment.detail);
     if (['gap', 'unavailable'].includes(enrollment.state) && !retryableBoundary) return;
-    this.markThreadBoundary(stored.deliveryChannelId, refusal ? 'unavailable' : failedDeliveryLookupState(enrollment, detail),
+    const boundary = this.markThreadBoundary(stored.deliveryChannelId, refusal ? 'unavailable' : failedDeliveryLookupState(enrollment, detail),
       detail, null, null, binding, undefined, undefined, enrollment, refusal, undefined, false, isConfirmedThreadMismatch(error));
+    if (!refusal && boundary?.active && isRetryableFetchBoundary(boundary.state, boundary.detail)) {
+      return { boundary, binding, error: new Error(boundary.detail) };
+    }
   },
     async threadDeliveryMessage(message, { receiptRetry = false, verifyThread = false, beforeLookup, receiptEpoch } = {}) {
     const stored = this.state.getMessage(message.id);

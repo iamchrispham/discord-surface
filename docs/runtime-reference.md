@@ -1467,8 +1467,10 @@ retries, the thread stays unavailable and both status and the log show
 `recover --intake-channel-id <thread-id>`. Use the command with the Gateway's state directory.
 If a restart, reconnect, or explicit recovery meets another deadline, the count starts at
 zero and the first retry is due one minute later. A new deadline during delivery also
-starts a fresh schedule. Other retryable failures and delivery passes that fail while the
-thread stays ready go to the normal recovery follow-up. The deadline schedule ends when
+starts a fresh schedule. Other retryable recovery failures go to the normal recovery
+follow-up, including an HTTP 503 recorded during a delivery pass. A follow-up that already
+owns the thread retries on its existing schedule. A timed try also hands off delivery if a
+store read fails after the thread becomes ready. The deadline schedule ends when
 the thread recovers, is deleted or refused, loses its binding, or when the Gateway stops.
 A genuine coverage gap, including a page or message bound, remains held for explicit
 reconciliation. Deadline exhaustion records retryable unavailability instead of claiming missing

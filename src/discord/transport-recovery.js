@@ -4,8 +4,27 @@ const { caughtError, isRetryableFetchBoundary } = require('./recovery-fetch');
 const { HANDOFF_NOT_RUN } = require('./recovery-handoff');
 const { needsThreadDiscovery } = require('./startup-thread-enrollment');
 
+const threadRecoveryReason = 'thread recovery';
+const followUpKey = (reason, scope, policy) => `${reason} follow-up ${scope ? scope.join(' ') : policy}`;
+
 function createTransportRecoveryHandlers({ READINESS, THREAD_STATES, RECOVERY_POLICIES, recoveryKind, createTransportRecoveryWaiter, RECOVERY_WAITER_DEADLINE_GRACE_MS }) {
   return {
+  handOffDeliveryFailures(failures, lifecycleEpoch, recoveryScope) {
+    let ownedFailure;
+    for (const { boundary, binding, error } of failures) {
+      if (!this.isCurrentBinding(binding) || this.threadDeadlineRetry.owns(boundary)) continue;
+      if (recoveryScope === null || recoveryScope?.includes(boundary.threadId) || recoveryScope?.includes(binding.channelId)) {
+        ownedFailure ??= error;
+      } else {
+        const scope = [boundary.threadId];
+        if (!this.recoveryHandoff.isRetrying(followUpKey(threadRecoveryReason, scope))) {
+          this.handOffFailedRecovery(threadRecoveryReason, lifecycleEpoch, scope, undefined, error);
+        }
+      }
+    }
+    return ownedFailure;
+  },
+
   // A failed pass resolves with an error instead of rejecting, so its caller hands it here. The hand-off runs the same
   // pass again, since one that threw can leave routes it never read marked ready, until a pass reports no error.
   handOffFailedRecovery(reason, lifecycleEpoch, channelIds = null, recoveryPolicy = RECOVERY_POLICIES.FULL, ...failure) {
@@ -16,10 +35,10 @@ function createTransportRecoveryHandlers({ READINESS, THREAD_STATES, RECOVERY_PO
       const recovery = await this.recoverTransport(`${reason} follow-up`, lifecycleEpoch, scope, null, { recoveryPolicy });
       if (recovery.state === 'stopped') return HANDOFF_NOT_RUN;
       // Routes this pass recovered are dispatched now, not once every other route has recovered.
-      await this.reconcilePending(undefined, { allowPaused: true, readyOnly: true, channelIds: scope });
+      await this.reconcilePending(undefined, { allowPaused: true, readyOnly: true, channelIds: scope, recoveryScope: scope });
       if (recovery.error) throw recovery.error;
     };
-    this.recoveryHandoff.retry(`${reason} follow-up ${scope ? scope.join(' ') : recoveryPolicy}`, rerun, ...failure);
+    this.recoveryHandoff.retry(followUpKey(reason, scope, recoveryPolicy), rerun, ...failure);
   },
 
 
