@@ -587,6 +587,10 @@ class DiscordGateway {
     // A dropped live message is in Discord history, so the hand-off catches the channel up the way startup does.
     this.boundMessage = guardListener('Discord message', (message, heldBinding) => this.recoveryHandoff.attempt(`live intake ${message?.channelId}`,
       () => intakeLiveMessage(message, heldBinding), () => this.catchUpLiveIntake(message)), log);
+    this.boundMessageUpdate = guardListener('Discord Town Hall edit', (_previous, message) => {
+      if (this.stopping || message?.editedTimestamp == null) return;
+      return this.recoveryHandoff.attempt(`town hall edit ${message.id}`, () => this.operatorTownHall.accept(message));
+    }, log);
     this.boundInteraction = guardListener('Discord interaction', interaction => {
       if (this.stopping) return;
       const controller = new AbortController();
@@ -638,6 +642,7 @@ class DiscordGateway {
       }, log);
     this.boundThreadDelete = guardListener('Discord thread delete', thread => { this.retireDeletedThread(thread?.id); }, log);
     this.client.on('messageCreate', this.boundMessage);
+    this.client.on?.('messageUpdate', this.boundMessageUpdate);
     this.client.on?.('threadCreate', this.boundThreadCreate);
     this.client.on?.('threadDelete', this.boundThreadDelete);
     this.client.on?.('interactionCreate', this.boundInteraction);

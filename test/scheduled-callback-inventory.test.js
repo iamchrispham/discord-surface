@@ -266,6 +266,7 @@ const GUARDED_SITES = {
   'Discord fence rate limit wait': 'only resolves the wait for a confirmed Discord refusal',
   'Discord interaction': 'reads no database before its async work, which catches its own errors',
   'Discord message': `${HANDOFF}: the channel is caught up from history`,
+  'Discord Town Hall edit': `${HANDOFF}: the edit can be reserved again by message ID`,
   'Discord recovery deadline': 'only the deadline callback can throw, and the reply settle it calls hands off',
   'thread deadline retry': 'moves each due entry forward before starting independent reads',
   'thread deadline retry work': 'a failed read leaves the entry queued for its next scheduled check',

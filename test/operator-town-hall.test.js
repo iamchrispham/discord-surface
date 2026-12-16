@@ -204,7 +204,7 @@ for (const echo of ['before REST', 'after REST', 'absent']) {
   });
 }
 
-test('only original messages by the configured operator enter the town hall journal', FIXTURE, async t => {
+test('foreign and system messages stay silent in the town hall', FIXTURE, async t => {
   const f = fixture(t);
   await f.ready();
   const invalid = [
@@ -212,19 +212,71 @@ test('only original messages by the configured operator enter the town hall jour
     f.message({ author: { id: OPERATOR, bot: true } }),
     f.message({ guildId: '2' }),
     f.message({ webhookId: '300' }),
-    f.message({ reference: { type: 1 } }),
     f.message({ channel: { isThread: () => true } }),
     f.message({ type: 7 })
   ];
   for (const event of invalid) f.client.emit('messageCreate', event);
-  const edit = f.message({ editedTimestamp: Date.now() });
-  f.client.emit('messageCreate', edit);
   const updated = f.message();
   f.client.emit('messageUpdate', updated, updated);
   await f.idle();
-  for (const event of [...invalid, edit, updated]) assert.equal(f.plan(event.id), null);
+  for (const event of [...invalid, updated]) assert.equal(f.plan(event.id), null);
   assert.deepEqual(f.posts, []);
   assert.equal(f.state.listReceiptsOfKind('intake-rejected').length, 0);
+});
+
+test('authorized messages that cannot be copied get one reason under each original', FIXTURE, async t => {
+  const f = fixture(t);
+  f.binding('201');
+  await f.ready();
+  const failures = [
+    [f.message({ reference: { type: 1 }, messageSnapshots: [{}] }), /forwarded/i],
+    [f.message({ editedTimestamp: Date.now() }), /edited/i],
+    [f.message({ attachments: [{ ...ATTACHMENT, url: '' }] }), /attachment/i],
+    [f.message({ content: 'a'.repeat(10001) }), /too long/i]
+  ];
+  for (const [message] of failures) {
+    f.history(message);
+    f.client.emit('messageCreate', message);
+    f.client.emit('messageCreate', message);
+  }
+  const edited = f.message({ editedTimestamp: Date.now() });
+  failures.push([edited, /edited/i]);
+  f.history(edited);
+  f.client.emit('messageUpdate', null, edited);
+  await f.idle();
+  for (const [message, reason] of failures) {
+    const replies = f.posts.filter(post => post.payload.message_reference?.message_id === message.id);
+    assert.equal(replies.length, 1, `expected a reply for ${reason}`);
+    assert.match(replies[0].payload.content, reason);
+    assert.equal(replies[0].channelId, ROOM);
+  }
+  assert.deepEqual(f.dispatched, []);
+  await f.restart();
+  await f.idle();
+  assert.equal(f.posts.length, failures.length);
+});
+
+test('restart reconciles a refused original’s accepted answer without sending it twice', FIXTURE, async t => {
+  const f = fixture(t);
+  await f.ready();
+  let requestStarted;
+  const started = new Promise(resolve => { requestStarted = resolve; });
+  f.setPostBehavior(({ complete, signal }) => {
+    complete({ echo: false });
+    requestStarted();
+    return new Promise((resolve, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    });
+  });
+  const forwarded = f.history(f.message({ reference: { type: 1 } }));
+  f.client.emit('messageCreate', forwarded);
+  assert.equal(await Promise.race([started.then(() => true), f.idle().then(() => false)]), true);
+  await f.gateway.stop();
+  f.setPostBehavior(null);
+  await f.restart();
+  await f.idle();
+  assert.equal(f.posts.length, 1);
+  assert.equal(f.plan(forwarded.id).reply.stage, 'sent');
 });
 
 test('one outcome reply lists admissions, unavailable conductors, refused posts, and unknown outcomes', FIXTURE, async t => {

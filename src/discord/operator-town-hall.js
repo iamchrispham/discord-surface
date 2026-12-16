@@ -14,7 +14,15 @@ const HOUR_MS = 60 * 60 * 1000;
 const RECORD_PREFIX = OPERATOR_TOWN_HALL_PREFIX + 'original:';
 const NONCE_PREFIX = OPERATOR_TOWN_HALL_PREFIX + 'nonce:';
 const MESSAGE_LIMIT = 2000;
+const ORIGINAL_LIMIT = 10000;
 const HISTORY_JOB = 'operator town hall history';
+const ORIGINAL_REFUSAL = Object.freeze({
+  FORWARDED: 'This message was forwarded. Send the text and attachments in a new message.',
+  EDITED: 'This message was edited. Send the revision in a new message.',
+  ATTACHMENT: 'An attachment could not be read. Attach it again in a new message.',
+  TOO_LONG: `This message is too long. Send up to ${ORIGINAL_LIMIT.toLocaleString('en-US')} characters in a new message.`,
+  EMPTY: 'This message has no text or attachments to deliver. Send them in a new message.'
+});
 const STAGE = Object.freeze({
   PLANNED: 'planned',
   SENDING: 'sending',
@@ -52,17 +60,22 @@ function position(state, config = state.getConfig()) {
 function originalInput(message, active, eventToInput) {
   if (!SNOWFLAKE.test(message?.id ?? '') || message.channelId !== active.channelId || message.guildId !== active.guildId ||
       message.author?.id !== active.operatorId || message.author.bot || message.webhookId != null ||
-      message.channel?.isThread?.() || message.editedTimestamp != null || message.reference?.type === 1 ||
-      message.messageSnapshots?.size || message.messageSnapshots?.length ||
+      message.channel?.isThread?.() ||
       (message.type != null && message.type !== 0 && message.type !== 19)) return null;
   const createdAt = Number((BigInt(message.id) >> 22n) + 1420070400000n);
   if (createdAt < active.startedAt) return null;
-  const event = eventToInput(message);
+  const original = { id: message.id, authorId: message.author.id, guildId: message.guildId, channelId: message.channelId, createdAt };
+  if (message.reference?.type === 1 || message.messageSnapshots?.size || message.messageSnapshots?.length) {
+    return { ...original, refusal: ORIGINAL_REFUSAL.FORWARDED };
+  }
+  if (message.editedTimestamp != null) return { ...original, refusal: ORIGINAL_REFUSAL.EDITED };
+  const content = message.content;
+  if (typeof content === 'string' && content.length > ORIGINAL_LIMIT) return { ...original, refusal: ORIGINAL_REFUSAL.TOO_LONG };
   let attachments;
-  try { attachments = normalizeAttachments(event.attachments); } catch { return null; }
-  if (typeof event.content !== 'string' || event.content.length > 10000 || (!event.content && !attachments.length)) return null;
-  return { id: event.id, authorId: event.authorId, guildId: event.guildId, channelId: event.channelId,
-    content: event.content, attachments, createdAt };
+  try { attachments = normalizeAttachments(eventToInput(message).attachments); }
+  catch { return { ...original, refusal: ORIGINAL_REFUSAL.ATTACHMENT }; }
+  if (typeof content !== 'string' || (!content && !attachments.length)) return { ...original, refusal: ORIGINAL_REFUSAL.EMPTY };
+  return { ...original, content, attachments };
 }
 
 function reserve(state, input, activation, now, readiness) {
@@ -71,7 +84,7 @@ function reserve(state, input, activation, now, readiness) {
     const key = RECORD_PREFIX + input.id;
     if (read(state, key)) return key;
     const expired = now - input.createdAt >= HOUR_MS;
-    const recipients = expired ? [] : state.listBindings()
+    const recipients = expired || input.refusal ? [] : state.listBindings()
       .filter(binding => binding.active && binding.conductorId && binding.guildId === input.guildId)
       .map(binding => ({
         channelId: binding.channelId, guildId: binding.guildId, provider: binding.provider, nativeId: binding.nativeId,
@@ -108,6 +121,7 @@ function copyText(record) {
 
 function report(record, cachedChannel) {
   if (record.expired) return { content: 'Not delivered. This Town Hall message is at least one hour old.' };
+  if (record.refusal) return { content: `Not delivered. ${record.refusal}` };
   const admitted = record.recipients.filter(copy => copy.stage === STAGE.ADMITTED);
   const missed = record.recipients.filter(copy => copy.stage !== STAGE.ADMITTED);
   const count = `Delivered to ${admitted.length} of ${record.recipients.length} conductors' inboxes.`;
