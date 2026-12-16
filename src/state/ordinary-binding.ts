@@ -302,7 +302,7 @@ export function createOrdinaryBindingHandlers(
       if (!existing.active && !state.hasUnboundReceipt(channelId, fromGeneration)) {
         throw new BindingError('ordinary handoff tombstone has no matching unbind receipt');
       }
-      if (state.hasUnresolved(channelId) || state.hasUnresolvedBindingPost(channelId)) {
+      if (state.hasUnresolved(channelId, { releaseBinding: true }) || state.hasUnresolvedBindingPost(channelId)) {
         throw new UnresolvedWorkError('cannot handoff while work is unresolved');
       }
       state.assertNativeOwnerFree(PROVIDERS.CODEX, nativeId, channelId);
@@ -321,7 +321,7 @@ export function createOrdinaryBindingHandlers(
           if (!current.active && !state.hasUnboundReceipt(channelId, fromGeneration)) {
             throw new BindingError('ordinary handoff tombstone has no matching unbind receipt');
           }
-          if (state.hasUnresolved(channelId) || state.hasUnresolvedBindingPost(channelId)) {
+          if (state.hasUnresolved(channelId, { releaseBinding: true }) || state.hasUnresolvedBindingPost(channelId)) {
             throw new UnresolvedWorkError('cannot handoff while work is unresolved');
           }
           state.assertNativeOwnerFree(PROVIDERS.CODEX, nativeId, channelId);

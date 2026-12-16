@@ -45,9 +45,45 @@ function readMessageForWork(state, messageId, { offeredChannelId, logger } = {})
   return { message };
 }
 
+function setAsideRows(state, channelId = null, messageState = null) {
+  const select = state.db.prepare(`SELECT record.value, message.discord_id AS messageId, message.channel_id AS channelId,
+      message.provider, message.native_id AS nativeId, message.generation
+    FROM meta record LEFT JOIN messages message ON message.discord_id=substr(record.key, ?)
+    WHERE record.key GLOB ? AND json_valid(record.value)
+      AND (? IS NULL OR message.channel_id=?) AND (? IS NULL OR message.state=?)
+    ORDER BY record.key`);
+  select.setReadBigInts(true);
+  return select.all(PREFIX.length + 1, PREFIX + '*', channelId, channelId, messageState, messageState);
+}
+
 function listSetAsideMessages(state) {
-  return state.db.prepare('SELECT value FROM meta WHERE key GLOB ? AND json_valid(value) ORDER BY key')
-    .all(PREFIX + '*').map(({ value }) => JSON.parse(value));
+  return setAsideRows(state).map(({ value }) => JSON.parse(value));
+}
+
+function unreadableAcceptedMessages(state, channelId, acceptedState) {
+  const ids = setAsideRows(state, channelId, acceptedState).map(row => row.messageId);
+  if (!ids.length) return [];
+  const readable = new Set(state.readMessages(ids).map(message => message.id));
+  return ids.filter(id => !readable.has(id));
+}
+
+function setAsideStatus(state) {
+  const rows = setAsideRows(state);
+  const messages = rows.map(({ value }) => JSON.parse(value));
+  const bindings = rows.filter(row => row.messageId !== null)
+    .map(({ messageId, channelId, provider, nativeId, generation }) => ({
+      messageId,
+      channelId: typeof channelId === 'string' ? channelId : null,
+      provider: typeof provider === 'string' ? provider : null,
+      nativeId: typeof nativeId === 'string' ? nativeId : null,
+      generation: typeof generation === 'bigint' && Number.isSafeInteger(Number(generation)) ? Number(generation) : null
+    }));
+  return { setAsideMessages: { count: messages.length, messages },
+    ...(bindings.length ? { setAsideMessageBindings: bindings } : {}) };
+}
+
+function countSetAsideMessagesForBinding(state, channelId) {
+  return setAsideRows(state, channelId).length;
 }
 
 function logSetAsideMessage(result, logger) {
@@ -58,4 +94,5 @@ function logSetAsideMessage(result, logger) {
   } catch {}
 }
 
-module.exports = { MESSAGE_SET_ASIDE, readMessageForWork, listSetAsideMessages, logSetAsideMessage };
+module.exports = { MESSAGE_SET_ASIDE, readMessageForWork, listSetAsideMessages, logSetAsideMessage,
+  unreadableAcceptedMessages, setAsideStatus, countSetAsideMessagesForBinding };

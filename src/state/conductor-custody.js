@@ -1,6 +1,7 @@
 'use strict';
 
 const { LATE_DECISION_ACCEPT } = require('./decision-failure-notice');
+const { unreadableAcceptedMessages } = require('./unreadable-message');
 
 // Issue132 conductor-custody companion. Owns accepted-human custody eligibility,
 // deterministic snapshot construction, snapshot-vs-live comparison, and transfer
@@ -36,7 +37,7 @@ const TRANSPORT_RECEIPT_KINDS = new Set([
   CUSTODY_RECEIPT_KINDS.TRANSPORT_OUTCOME
 ]);
 
-const EVIDENCE_KEYS = Object.freeze(['messages', 'receipts', 'replyParts', 'enrollments', 'publications']);
+const EVIDENCE_KEYS = Object.freeze(['messages', 'receipts', 'replyParts', 'enrollments', 'publications', 'setAside']);
 
 function parseStrict(detail) {
   if (typeof detail !== 'string') return null;
@@ -62,8 +63,11 @@ function createConductorCustodyHandlers({
   // Same query shape for both the snapshot and the in-transaction re-read. Every
   // value is a bound parameter; nothing is string-interpolated.
   function readChannelEvidence(state, channelId) {
+    const setAside = unreadableAcceptedMessages(state, channelId, MESSAGE_STATES.ACCEPTED);
     return {
-      messages: state.db.prepare('SELECT * FROM messages WHERE channel_id=? ORDER BY rowid').all(channelId),
+      messages: state.db.prepare(`SELECT * FROM messages WHERE channel_id=?
+        AND NOT EXISTS (SELECT 1 FROM json_each(?) WHERE value=messages.discord_id) ORDER BY rowid`)
+        .all(channelId, JSON.stringify(setAside)),
       receipts: state.db.prepare(`SELECT r.* FROM receipts r
         JOIN messages m ON m.discord_id=r.discord_id
         WHERE m.channel_id=? AND r.kind<>? ORDER BY r.id`).all(channelId, LATE_DECISION_ACCEPT),
@@ -71,7 +75,8 @@ function createConductorCustodyHandlers({
         JOIN messages m ON m.discord_id=p.discord_id
         WHERE m.channel_id=? ORDER BY p.discord_id, p.part_index`).all(channelId),
       enrollments: state.db.prepare('SELECT * FROM thread_enrollments WHERE parent_channel_id=? ORDER BY thread_id').all(channelId),
-      publications: state.db.prepare('SELECT * FROM topic_publications WHERE channel_id=? ORDER BY request_id').all(channelId)
+      publications: state.db.prepare('SELECT * FROM topic_publications WHERE channel_id=? ORDER BY request_id').all(channelId),
+      setAside
     };
   }
 
@@ -93,7 +98,8 @@ function createConductorCustodyHandlers({
       receipts: JSON.stringify(evidence.receipts),
       replyParts: JSON.stringify(evidence.replyParts),
       enrollments: JSON.stringify(evidence.enrollments.map(projectEnrollment)),
-      publications: JSON.stringify(evidence.publications)
+      publications: JSON.stringify(evidence.publications),
+      setAside: JSON.stringify(evidence.setAside)
     };
   }
 

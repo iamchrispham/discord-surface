@@ -95,7 +95,7 @@ function createOrdinaryHandoff({ required, openState, requestGatewayRecovery, pr
         });
         output({ handedOff: true, ordinary: true, channelId, handoffId,
           url: `https://discord.com/channels/${config.guildId}/${channelId}`, binding,
-          readiness: binding.readiness, gatewayWake });
+          readiness: binding.readiness, gatewayWake, ...state.bindingSetAsideSummary(channelId) });
         return { binding, gatewayWake, handoffReconciled: Boolean(binding.handoffReconciled) };
       }
       const nativeProof = await validate(nativeId, workspace, validationRoot);
@@ -145,7 +145,7 @@ function createOrdinaryHandoff({ required, openState, requestGatewayRecovery, pr
       });
       output({ handedOff: true, ordinary: true, channelId, handoffId,
         url: `https://discord.com/channels/${config.guildId}/${channelId}`, binding,
-        readiness: binding.readiness, gatewayWake });
+        readiness: binding.readiness, gatewayWake, ...state.bindingSetAsideSummary(channelId) });
       return { binding, gatewayWake, handoffReconciled: Boolean(binding.handoffReconciled) };
     } catch (error) {
       hadBodyFailure = true;

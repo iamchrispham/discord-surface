@@ -61,7 +61,8 @@ function createConductorHandoff({ required, openState, print, pathsFor, category
       const binding = state.handoffConductor({ channelId, provider, conductorId, repoKey, fromNativeId, fromGeneration, nativeId, workspace, endpoint, handoffId,
         intakeCutoff: handoffFence?.id || null, enrollmentProof });
       requestGatewayRecovery(paths);
-      print({ handedOff: true, conductorId, repoKey, channelId, url: `https://discord.com/channels/${config.guildId}/${channelId}`, binding, readiness: binding.readiness });
+      print({ handedOff: true, conductorId, repoKey, channelId, url: `https://discord.com/channels/${config.guildId}/${channelId}`, binding,
+        readiness: binding.readiness, ...state.bindingSetAsideSummary(channelId) });
     } catch (error) {
       hadBodyFailure = true;
       throw error;
@@ -132,7 +133,8 @@ function createConductorHandoff({ required, openState, print, pathsFor, category
       }
       const binding = state.handoffConductor({ channelId, provider, conductorId, repoKey, fromNativeId, fromGeneration, nativeId, workspace, endpoint, handoffId, intakeCutoff, enrollmentProof, carryAcceptedHuman });
       requestGatewayRecovery(paths);
-      print({ handedOff: true, reused: false, conductorId, repoKey, channelId, handoffId, url: `https://discord.com/channels/${config.guildId}/${channelId}`, binding, readiness: binding.readiness });
+      print({ handedOff: true, reused: false, conductorId, repoKey, channelId, handoffId, url: `https://discord.com/channels/${config.guildId}/${channelId}`, binding,
+        readiness: binding.readiness, ...state.bindingSetAsideSummary(channelId) });
     } finally { state.close(); }
   }
 

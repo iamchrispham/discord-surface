@@ -143,8 +143,9 @@ async function unbind(args, dependencies = {}) {
     if (!binding || !binding.active || !state.isOrdinaryBindingRecord(binding)) {
       const result = state.unbind(channelId, { expectedBinding: binding || undefined });
       if (result) requestRecovery();
-      output({ unbound: result });
-      return { unbound: result };
+      const report = { unbound: result, ...state.bindingSetAsideSummary(channelId) };
+      output(report);
+      return report;
     }
     const config = state.requireConfig();
     fenceCommand = createFenceCommand('ordinary unbind', 'unbind', { requireInstalled: install, readSecret: read });
@@ -173,8 +174,9 @@ async function unbind(args, dependencies = {}) {
     if (!result) throw new Error('ordinary binding changed before intake fence was committed');
     intakePaused = false;
     requestRecovery();
-    output({ unbound: result });
-    return { unbound: result };
+    const report = { unbound: result, ...state.bindingSetAsideSummary(channelId) };
+    output(report);
+    return report;
   } catch (error) {
     hadBodyFailure = true;
     throw error;

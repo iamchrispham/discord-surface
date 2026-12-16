@@ -973,12 +973,21 @@ class SurfaceState {
 
   assertConductorOwnerFree(provider, conductorId, channelId = null) { return bindingLifecycleHandlers.assertConductorOwnerFree.apply(this, arguments); }
 
-  hasUnresolved(channelId) {
+  hasUnresolved(channelId, { releaseBinding = false } = {}) {
     const states = [...ACTIVE_STATES];
-    const row = this.db.prepare(`SELECT 1 FROM messages WHERE channel_id=? AND state IN (${states.map(() => '?').join(',')}) LIMIT 1`)
-      .get(channelId, ...states);
+    const excluded = releaseBinding
+      ? require('./state/unreadable-message').unreadableAcceptedMessages(this, channelId, MESSAGE_STATES.ACCEPTED)
+      : [];
+    const exception = excluded.length ? 'AND NOT EXISTS (SELECT 1 FROM json_each(?) WHERE value=messages.discord_id)' : '';
+    const row = this.db.prepare(`SELECT 1 FROM messages WHERE channel_id=? AND state IN (${states.map(() => '?').join(',')}) ${exception} LIMIT 1`)
+      .get(channelId, ...states, ...(excluded.length ? [JSON.stringify(excluded)] : []));
     if (row) return true;
     return this.hasPendingDecisionClick(channelId);
+  }
+
+  bindingSetAsideSummary(channelId) {
+    const count = require('./state/unreadable-message').countSetAsideMessagesForBinding(this, channelId);
+    return count ? { setAsideMessageCount: count } : {};
   }
 
   hasPendingDecisionClick(channelId) {

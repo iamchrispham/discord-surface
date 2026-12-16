@@ -208,7 +208,7 @@ function createBindingLifecycleHandlers({
       if (expectedBinding !== undefined && !bindingMatchesExpected(binding, expectedBinding)) {
         throw new StaleGenerationError('unbind source identity is stale');
       }
-      if (this.hasUnresolved(channelId) || this.hasUnresolvedBindingPost(channelId)) {
+      if (this.hasUnresolved(channelId, { releaseBinding: true }) || this.hasUnresolvedBindingPost(channelId)) {
         throw new UnresolvedWorkError('cannot unbind while work is unresolved');
       }
       const dropped = [];
@@ -216,7 +216,7 @@ function createBindingLifecycleHandlers({
         const current = this.getBinding(channelId);
         const expected = expectedBinding === undefined ? binding : expectedBinding;
         if (!bindingMatchesExpected(current, expected)) throw new StaleGenerationError('unbind source identity is stale');
-        if (this.hasUnresolved(channelId) || this.hasUnresolvedBindingPost(channelId)) {
+        if (this.hasUnresolved(channelId, { releaseBinding: true }) || this.hasUnresolvedBindingPost(channelId)) {
           throw new UnresolvedWorkError('cannot unbind while work is unresolved');
         }
         for (const record of listHeldThreads(this)) {
@@ -348,14 +348,14 @@ function createBindingLifecycleHandlers({
     const custodySnapshot = carryAcceptedHuman === true
       ? conductorCustodyHandlers.snapshotEligibleCustody(this, custodyRequest)
       : null;
-    if (carryAcceptedHuman !== true && (this.hasUnresolved(channelId) || this.hasUnresolvedBindingPost(channelId))) {
+    if (carryAcceptedHuman !== true && (this.hasUnresolved(channelId, { releaseBinding: true }) || this.hasUnresolvedBindingPost(channelId))) {
       throw new UnresolvedWorkError('cannot handoff while work is unresolved');
     }
     this.assertNativeOwnerFree(provider, nativeId, channelId);
     return this.transaction(() => {
       const current = this.getBinding(channelId);
       if (!bindingMatchesExpected(current, existing)) throw new StaleGenerationError('handoff source identity is stale');
-      if (carryAcceptedHuman !== true && (this.hasUnresolved(channelId) || this.hasUnresolvedBindingPost(channelId))) {
+      if (carryAcceptedHuman !== true && (this.hasUnresolved(channelId, { releaseBinding: true }) || this.hasUnresolvedBindingPost(channelId))) {
         throw new UnresolvedWorkError('cannot handoff while work is unresolved');
       }
       if (this._hasActiveThreadEnrollments(channelId) && intakeCutoff === null) {
