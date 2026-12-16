@@ -293,6 +293,7 @@ export async function dispatchAndObserve(
   const marker = `[[discord-surface:${message.id}]]`;
   let outcome: unknown;
   let attempted = false;
+  let usedCustomDispatch = false;
   try {
     const dispatchMessage = providerMessageForBinding(state, message);
     const assertCurrent = () => {
@@ -314,6 +315,7 @@ export async function dispatchAndObserve(
       ), options)
     };
     if (options.dispatch) {
+      usedCustomDispatch = true;
       outcome = await options.dispatch(dispatchMessage, provider, dispatchOptions);
     } else if (isCodexWatcherNotice(dispatchMessage)) {
       outcome = {
@@ -336,7 +338,7 @@ export async function dispatchAndObserve(
     const counted = outcome.refusal !== undefined;
     const refused = outcome.refused === true || (outcome.refusal !== undefined && refusalsExhausted(state, message.id, outcome.refusal));
     const unwrittenResend = claimed.refusedDispatchResend && (outcome.beforeWrite === true ||
-      (!options.dispatch && outcome.refused !== true && !counted && outcome.offerAddressRefused !== true));
+      (!usedCustomDispatch && outcome.refused !== true && !counted && outcome.offerAddressRefused !== true));
     const failed = attempted && refused && !unwrittenResend && options.stopping?.() !== true;
     const refusal = claimed.claimReceiptId !== undefined && (unwrittenResend || (attempted && (outcome.refused === true || counted)))
       ? { claimReceiptId: claimed.claimReceiptId, logger: options.logger, ...(unwrittenResend ? { unwrittenResend } : {}) }

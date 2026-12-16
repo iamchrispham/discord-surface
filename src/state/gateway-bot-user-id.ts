@@ -1,5 +1,12 @@
-import type { DatabaseSync } from 'node:sqlite';
-import type { DirectPostDatabase } from './direct-post/contracts';
+import type { DirectPostDatabase, SqlRow, SqlStatement } from './direct-post/contracts';
+
+interface GatewayBotUserIdDatabase extends DirectPostDatabase {
+  exec(sql: string): void;
+  prepare(sql: string): SqlStatement & {
+    get(): SqlRow | undefined;
+    run(key: string, value: string): void;
+  };
+}
 
 const KEY = 'gateway.bot-user-id';
 
@@ -13,7 +20,7 @@ export function readGatewayBotUserId(db: DirectPostDatabase): string | undefined
   return isBotUserId(value) ? value : undefined;
 }
 
-export function saveGatewayBotUserId(db: DatabaseSync, userId: unknown): void {
+export function saveGatewayBotUserId(db: GatewayBotUserIdDatabase, userId: unknown): void {
   if (!isBotUserId(userId)) return;
   const timeout = Number(db.prepare('PRAGMA busy_timeout').get()?.timeout);
   db.exec('PRAGMA busy_timeout = 0');
