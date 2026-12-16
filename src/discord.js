@@ -885,7 +885,7 @@ class DiscordGateway {
 
   onTransportReconnect(reason, newSession = false) {
     if (!this.stopping && (this.starting || this.started)) {
-      this.connectionReport.ready();
+      this.recordConnectionReady();
       if (newSession && this.readyConnection !== null && this.readyConnection !== this.connectionEpoch) {
         this.reconnectThreadDiscovery.request(this.connectionEpoch);
       }
@@ -893,6 +893,15 @@ class DiscordGateway {
     }
     if (this.started) return this.beginReconnectRecovery(reason);
     return Promise.resolve({ ready: false, state: this.starting ? 'starting' : 'stopped' });
+  }
+
+  recordConnectionReady() {
+    const botUserId = this.client.user?.id;
+    if (botUserId) {
+      try { this.state.saveGatewayBotUserId(botUserId); }
+      catch (error) { this.logger(`Discord Gateway bot user ID write failed: ${caughtError(error).message}`); }
+    }
+    this.connectionReport.ready();
   }
 
   pauseConnection(detail) {

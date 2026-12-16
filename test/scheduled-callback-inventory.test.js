@@ -403,6 +403,7 @@ const LOGGED_CATCHES = {
     'live attachment gap recovery failed': 'the live message catch around it then hands the channel off',
     'interaction handling failed': HANDS_OFF,
     'Discord interaction rejection callback failed': 'the rejection reply is ephemeral and holds no custody',
+    'Discord Gateway bot user ID write failed': 'the failed metadata write leaves message custody intact and the next ready event can save the ID',
     'Discord disconnect readiness update failed': 'the reconnect that follows marks every binding recovering itself',
     'Could not read pending decision notices for deleted thread': 'the deletion is recorded and the notice scheduler retries the read',
     'Deferred ordinary handoff recovery failed': 'the pending handoff poll requeues its channels from the database',

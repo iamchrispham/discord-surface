@@ -402,6 +402,13 @@ When you have evidence Discord created no message for the uncertain part, use
 delivery again. Deletion recovery retires replies owed to a deleted thread. If you have no
 delivery evidence, ask the operator to check Discord before retrying the close.
 
+When recovery asks for a posted message ID for a reply, direct post, or town hall post, give
+the ID of the message the bot sent. Once the Gateway has connected, the store can refuse IDs
+that it already holds as inbound messages from someone else. A town hall message from the
+same bot can also appear in the recipient's intake and still qualify. A store without a usable
+saved bot ID keeps the previous checks. The next connection with a different bot updates the
+saved identity. An ID absent from intake still needs the usual recovery evidence.
+
 The bot needs the Create Public Threads permission on the bound channel to open a ticket thread
 and Manage Threads to archive one. Without Create Public Threads, `thread-open` exits with an
 error naming the permission and creates nothing. Without Manage Threads, `thread-archive` exits

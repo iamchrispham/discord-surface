@@ -51,7 +51,7 @@ function createGatewayLifecycleHandlers({
       if (!this.isCurrentLifecycle(epoch)) throw recoveryError(CODEX_VALIDATION_KINDS.STOPPED, 'Discord startup was stopped during login');
       if (loginConnection === this.connectionEpoch) {
         this.readyConnection = loginConnection;
-        this.connectionReport.ready();
+        this.recordConnectionReady();
       }
       try {
         await this.registerApplicationCommand();

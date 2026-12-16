@@ -1653,6 +1653,10 @@ class SurfaceState {
 
   gatewayStatusWithConnectionReport(runtime) { return connectionReport().gatewayStatusWithConnectionReport.call(this, runtime); }
 
+  saveGatewayBotUserId(userId) {
+    require('../dist/state/gateway-bot-user-id').saveGatewayBotUserId(this.db, userId);
+  }
+
   listReceipts(unreadable) {
     return rowsListingOutOfRange(this.db, 'SELECT * FROM receipts ORDER BY id', [], unreadable, OUT_OF_RANGE_ROWS.RECEIPT);
   }
