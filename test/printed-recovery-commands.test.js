@@ -1,9 +1,10 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const path = require('node:path');
 const test = require('node:test');
 const { recordNativeAcknowledgment } = require('../src/acknowledgment');
-const { main } = require('../src/cli');
+const { main, parseArgs, pathsFor } = require('../src/cli');
 const { createFenceCommand } = require('../src/cli/handoff-fence-command');
 const { threadDeadlineStatus } = require('../src/cli/thread-deadline-status');
 const { createDecisionConsumer } = require('../src/discord/decision');
@@ -60,7 +61,7 @@ test('status prints a complete courier hold command and refused-thread command',
   for (const flags of [[], ['--all']]) {
     const output = await cliOutput(t, 'status', ...flags, '--state-dir', f.dir);
     assert.deepEqual(statusCommands(JSON.parse(output)).sort(), [
-      `discord-surface recover --courier-message-id ${f.messageId} --courier-attempt-id ${attempt.attemptId}`,
+      `discord-surface recover --courier-message-id ${f.messageId} --courier-attempt-id ${attempt.attemptId} --state-dir='${f.dir}'`,
       `discord-surface recover --intake-channel-id ${thread} --state-dir='${f.dir}'`
     ]);
   }
@@ -96,8 +97,41 @@ test('status prints a complete command for an uncertain session hold', async t =
 
   const output = await cliOutput(t, 'status', '--state-dir', f.dir);
   assert.deepEqual(statusCommands(JSON.parse(output)), [
-    `discord-surface recover --message-id ${id} --resolution <submitted|not_submitted|hold_released>`
+    `discord-surface recover --message-id ${id} --resolution <submitted|not_submitted|hold_released> --state-dir='${f.dir}'`
   ]);
+});
+
+test('following a held-session command releases only the selected store', async t => {
+  const selected = fixture(t);
+  const defaultStore = fixture(t);
+  const id = '101';
+  for (const f of [selected, defaultStore]) {
+    acceptMessage(f, id);
+    assert.equal(f.state.claimDispatch(id).claimed, true);
+    f.state.markUncertain(id, new Error('transport did not confirm'));
+  }
+  const previous = process.env.DISCORD_SURFACE_DIR;
+  process.env.DISCORD_SURFACE_DIR = defaultStore.dir;
+  t.after(() => {
+    if (previous === undefined) delete process.env.DISCORD_SURFACE_DIR;
+    else process.env.DISCORD_SURFACE_DIR = previous;
+  });
+  const selectedDir = path.join(selected.dir, 'other state dir');
+  const selectedDb = selected.state.dbPath;
+  const output = await cliOutput(t, 'status', '--state-dir', selectedDir, '--db', selectedDb);
+  const [command] = statusCommands(JSON.parse(output).heldSessions);
+  const words = command.replace('<submitted|not_submitted|hold_released>', 'hold_released')
+    .match(/--[\w-]+='[^']*'|\S+/g).map(word => word.replace(/='([^']*)'$/, '=$1'));
+  assert.equal(words.shift(), 'discord-surface');
+  const routed = pathsFor(parseArgs(words).args);
+  assert.ok([selectedDb, defaultStore.state.dbPath].includes(routed.db));
+  assert.ok([selectedDir, defaultStore.dir].includes(routed.stateDir));
+
+  const release = JSON.parse(await cliOutput(t, ...words));
+  assert.equal(release.gatewayWake.requested, false);
+  const isReleased = f => Boolean(f.state.listUncertainHolds(id)[0].holdReleasedAt);
+  assert.deepEqual({ selected: isReleased(selected), default: isReleased(defaultStore) },
+    { selected: true, default: false });
 });
 
 test('status prints a complete command for a dispatch that was not submitted', async t => {
@@ -109,7 +143,7 @@ test('status prints a complete command for a dispatch that was not submitted', a
 
   const output = await cliOutput(t, 'status', '--state-dir', f.dir);
   assert.deepEqual(statusCommands(JSON.parse(output)), [
-    `discord-surface recover --intake-channel-id ${f.parent.id}`
+    `discord-surface recover --intake-channel-id ${f.parent.id} --state-dir='${f.dir}'`
   ]);
 });
 
@@ -122,7 +156,7 @@ test('status prints a complete hold command for a gapped or unavailable thread',
     f.state.markThreadBoundary(f.child.id, boundary, 'fixture hold');
     const output = await cliOutput(t, 'status', '--state-dir', f.dir);
     assert.deepEqual(statusCommands(JSON.parse(output).heldSessions), [
-      `discord-surface recover --intake-channel-id ${f.child.id}`
+      `discord-surface recover --intake-channel-id ${f.child.id} --state-dir='${f.dir}'`
     ]);
   }
 });
@@ -216,6 +250,12 @@ test('every recover help example includes the program name', async t => {
   const examples = help.split('\n').map(line => line.trim()).filter(line => /^(?:\S+ )?recover --/.test(line));
   assert.equal(examples.length, 4);
   for (const example of examples) assert.match(example, /^discord-surface recover --/);
+});
+
+test('incomplete manual liaison preview names the full command', async t => {
+  await assert.rejects(cliOutput(t, 'liaison'), {
+    message: 'usage: discord-surface liaison draft --receipt-id RECEIPT_ID'
+  });
 });
 
 test('ordinary takeover advice prints the entire handoff command', () => {

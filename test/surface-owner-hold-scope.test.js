@@ -100,7 +100,8 @@ test('pending, unavailable and gapped thread custody lets its parent and sibling
       provider: 'codex', nativeId: f.state.getBinding(f.parent.id).nativeId, generation: 1, messageId: '101',
       channelId: f.parent.id, deliveryChannelId: f.child.id, reason: 'thread_not_ready', threadState: boundary,
       since: f.state.getMessage('101').createdAt,
-      endsWith: boundary === 'pending' ? 'automatic' : `discord-surface recover --intake-channel-id ${f.child.id}`, waiting: 1
+      endsWith: boundary === 'pending' ? 'automatic' :
+        `discord-surface recover --intake-channel-id ${f.child.id} --state-dir='${f.dir}' --db='${f.state.dbPath}'`, waiting: 1
     }]);
   }
   assert.deepEqual(sent(f), ['103', '104', '105', '106', '107', '108']);
@@ -178,7 +179,8 @@ test('status reports a submitted predecessor until current acknowledgment, then 
   f.state.markNotSubmitted('102', new Error('run again after recovery'));
   const printed = await status(t, f);
   assert.deepEqual(printed.heldSessions.map(({ reason, messageId, waiting, endsWith }) =>
-    [reason, messageId, waiting, endsWith]), [['not_submitted', '102', 0, 'discord-surface recover --intake-channel-id 2000']]);
+    [reason, messageId, waiting, endsWith]), [['not_submitted', '102', 0,
+    `discord-surface recover --intake-channel-id 2000 --state-dir='${f.dir}' --db='${f.state.dbPath}'`]]);
   assert.equal(printed.held[0].messageId, '102');
 });
 

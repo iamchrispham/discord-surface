@@ -2,6 +2,7 @@
 
 const { setTimeout: delay } = require('node:timers/promises');
 const { MESSAGE_STATES } = require('../state');
+const { printedCommand } = require('./printed-command');
 
 const DELIVERY_WAIT_MS = 5000;
 const DELIVERY_POLL_MS = 100;
@@ -38,7 +39,7 @@ function refuseAfterDeliveryWait(delivery, waited) {
     ? ' The uncertain reply stays in reply_unknown until a late Discord receipt or evidence-backed recover. If you have no delivery evidence, ask the operator.'
     : '';
   return refuseClose(CLOSE_REFUSAL.DELIVERY_PENDING,
-    `${owed} The close was not confirmed and the thread may be open.${recovery} Retry thread-archive after delivery settles.`,
+    `${owed} The close was not confirmed and the thread may be open.${recovery} Retry ${printedCommand('thread-archive')} after delivery settles.`,
     delivery, waited);
 }
 

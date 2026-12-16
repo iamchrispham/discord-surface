@@ -110,7 +110,7 @@ test('R1/R2 an in-flight thread post is reported and holds archive until a later
     assert.equal(result.archived, null);
     assert.deepEqual(result.delivery, { waited: false, replies: [], postPending: true });
     assert.equal(result.reason, 'delivery_pending');
-    assert.match(result.message, /post is still pending.*Retry thread-archive/);
+    assert.match(result.message, /post is still pending.*The close was not confirmed.*Retry discord-surface thread-archive after delivery settles\./);
     assert.deepEqual(f.printed, [result]);
     assert.deepEqual(f.effects, []);
   } finally {

@@ -57,6 +57,10 @@ async function status(t, f) {
   return heldSessions;
 }
 
+function storeFlags(f) {
+  return ` --state-dir='${f.dir}' --db='${f.state.dbPath}'`;
+}
+
 for (const count of [2, 3, 10]) {
   test(`status reports each of ${count} held threads with its own waiting count`, async t => {
     const f = fixture(t);
@@ -72,7 +76,7 @@ for (const count of [2, 3, 10]) {
         provider: blocker.provider, nativeId: blocker.nativeId, generation: blocker.generation,
         messageId: blocker.id, channelId: f.parent.id, deliveryChannelId: threadId,
         reason: 'thread_not_ready', threadState: boundary, since: blocker.createdAt,
-        endsWith: boundary === 'pending' ? 'automatic' : `discord-surface recover --intake-channel-id ${threadId}`,
+        endsWith: boundary === 'pending' ? 'automatic' : `discord-surface recover --intake-channel-id ${threadId}${storeFlags(f)}`,
         waiting: index + 1
       });
     }
@@ -104,7 +108,7 @@ test('status modes preserve the main hold output and show empty refused-message 
     delete rendered.setAsideMessages;
     const hold = rendered.heldSessions[0];
     const recover = `recover --intake-channel-id ${f.child.id}`;
-    assert.equal(hold.endsWith, `discord-surface ${recover}`);
+    assert.equal(hold.endsWith, `discord-surface ${recover}${storeFlags(f)}`);
     hold.endsWith = recover;
     const legacy = `${JSON.stringify(rendered, null, 2)}\n`;
     assert.equal(createHash('sha256').update(legacy).digest('hex'), expected, `status ${flags.join(' ')} hold output changed`);
@@ -129,13 +133,13 @@ test('status shows thread and session holds without counting a mixed-scope waite
       provider: thread.provider, nativeId: thread.nativeId, generation: thread.generation,
       messageId: '101', channelId: f.parent.id, deliveryChannelId: threadId,
       reason: 'thread_not_ready', threadState: 'gap', since: thread.createdAt,
-      endsWith: 'discord-surface recover --intake-channel-id 2000', waiting: 1
+      endsWith: `discord-surface recover --intake-channel-id 2000${storeFlags(f)}`, waiting: 1
     },
     {
       provider: uncertain.provider, nativeId: uncertain.nativeId, generation: uncertain.generation,
       messageId: '103', channelId: f.parent.id, deliveryChannelId: f.parent.id,
       reason: 'uncertain_delivery', since: uncertain.updatedAt,
-      endsWith: 'discord-surface recover --message-id 103 --resolution <submitted|not_submitted|hold_released>', waiting: 2
+      endsWith: `discord-surface recover --message-id 103 --resolution <submitted|not_submitted|hold_released>${storeFlags(f)}`, waiting: 2
     }
   ]);
 });

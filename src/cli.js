@@ -433,6 +433,11 @@ function status(args) {
     if (storeFlags && baseReadiness.refusedThreads) {
       for (const thread of baseReadiness.refusedThreads) thread.recoverCommand += storeFlags;
     }
+    if (storeFlags) {
+      for (const hold of heldSessions) {
+        if (hold.endsWith !== 'automatic') hold.endsWith += storeFlags;
+      }
+    }
     const { listUnfinishedTownHalls } = require('../dist/state/town-hall-journal/progress');
     const { StateCorruptError, discordNonce } = require('./state');
     const townHallBroadcasts = listUnfinishedTownHalls({ StateCorruptError, BindingError, discordNonce }, state, MESSAGE_STATES, Date.now());
@@ -505,7 +510,7 @@ async function decisionPresent(args, dependencies = {}) {
       `Set up the surface with ${printedCommand('configure --state-dir <dir>')} as INSTALL.md shows, or pass the --state-dir the Gateway uses.`],
     // One refusal covers a store older and newer than this release.
     ['state database is not usable: unsupported state schema',
-      "Its schema version is not this release's. Run decision-present from the release that runs this store's Gateway, or start this release's Gateway once to migrate an older store."]
+      `Its schema version is not this release's. Run ${printedCommand('decision-present')} from the release that runs this store's Gateway, or start this release's Gateway once to migrate an older store.`]
   ]);
   let state;
   let paths;
@@ -644,7 +649,7 @@ async function main() {
       } finally { state.close(); }
     }
     case 'liaison':
-      if (subcommand !== 'draft') throw new Error('usage: liaison draft --receipt-id RECEIPT_ID');
+      if (subcommand !== 'draft') throw new Error(`usage: ${printedCommand('liaison draft --receipt-id RECEIPT_ID')}`);
       return liaisonDraft(args);
     default: throw new Error(`usage: ${PUBLIC_COMMANDS.replaceAll('\n', ' ')}`);
   }
