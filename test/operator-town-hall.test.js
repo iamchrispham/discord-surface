@@ -9,6 +9,7 @@ const path = require('node:path');
 const { DiscordGateway } = require('../src/discord');
 const { SurfaceState, READINESS } = require('../src/state');
 const { recordNativeAcknowledgment } = require('../src/acknowledgment');
+const { noticeWait } = require('../src/state/notice-retries');
 const { discordIdAt } = require('../src/discord/thread-enrollment');
 const { staticConductorMarker } = require('../src/topic');
 const { codexPrompt, claudeEvent } = require('../dist/native/prompts');
@@ -530,15 +531,75 @@ test('a saved 429 retry survives stop and restart', FIXTURE, async t => {
   await rateLimited;
   const held = f.plan(original.id).recipients[0];
   assert.equal(held.stage, 'planned');
-  assert.equal(typeof held.retryAt, 'number');
+  const retryAt = noticeWait(f.state, '201');
+  assert.ok(retryAt > Date.now());
   await f.gateway.stop();
   assert.equal(f.posts.length, 1);
   await f.restart();
   await f.idle();
-  assert.ok(retriedAt >= held.retryAt);
+  assert.ok(retriedAt >= retryAt);
   assert.equal(f.posts[1].payload.nonce, held.nonce);
   assert.equal(f.plan(original.id).recipients[0].stage, 'admitted');
   assert.equal(f.plan(original.id).reply.stage, 'sent');
+});
+
+for (const restart of [false, true]) {
+  test(`one global 429 holds eight copies and replies ${restart ? 'across restart' : 'on the live Gateway'}`, FIXTURE, async t => {
+    const f = fixture(t);
+    for (let channel = 201; channel <= 208; channel++) f.binding(String(channel));
+    await f.ready();
+    const limited = Promise.withResolvers();
+    const calls = [];
+    f.setPostBehavior(({ channelId, payload, complete }) => {
+      calls.push({ channelId, nonce: payload.nonce, at: Date.now() });
+      if (calls.length !== 1) return complete();
+      return { ok: false, status: 429, json: async () => {
+        setImmediate(limited.resolve);
+        return { retry_after: 0.25, global: true };
+      } };
+    });
+    const original = f.history(f.message());
+    const refused = f.history(f.message({ reference: { type: 1 } }));
+    f.client.emit('messageCreate', original);
+    f.client.emit('messageCreate', refused);
+    await limited.promise;
+    const earliest = calls[0].at + 250;
+    const beforeRestart = calls.length;
+    const saved = noticeWait(f.state, ROOM);
+    if (restart) {
+      assert.ok(Date.now() < earliest, 'restart begins during the reported 250 ms wait');
+      await f.restart();
+    }
+    await f.idle();
+    assert.equal(beforeRestart, 1, JSON.stringify(calls));
+    assert.ok(saved >= earliest, `expected shared wait >= ${earliest}, received ${saved}`);
+    assert.equal(calls.length, 11);
+    assert.ok(calls.slice(1).every(call => call.at >= saved), JSON.stringify({ saved, calls }));
+    assert.equal(calls.filter(call => call.nonce === calls[0].nonce).length, 2);
+    assert.equal(f.dispatched.length, 8);
+    for (const id of [original.id, refused.id]) {
+      assert.equal(f.posts.filter(post => post.payload.message_reference?.message_id === id).length, 1);
+    }
+  });
+}
+
+test('a channel 429 leaves other copy destinations eligible during its wait', FIXTURE, async t => {
+  const f = fixture(t);
+  f.binding('201');
+  f.binding('202');
+  await f.ready();
+  const calls = [];
+  f.setPostBehavior(({ channelId, complete }) => {
+    calls.push({ channelId, at: Date.now() });
+    if (calls.length === 1) return { ok: false, status: 429, json: async () => ({ retry_after: 0.25 }) };
+    return complete();
+  });
+  f.client.emit('messageCreate', f.message());
+  await f.idle();
+  assert.deepEqual(calls.map(call => call.channelId), ['201', '202', '201', ROOM]);
+  const saved = noticeWait(f.state, '201');
+  assert.ok(calls[1].at < saved && calls[2].at >= saved, JSON.stringify({ saved, calls }));
+  assert.equal(noticeWait(f.state, '202'), 0);
 });
 
 test('a retry beyond the hour is reported as rate limited and never sent early', FIXTURE, async t => {

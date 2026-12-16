@@ -259,6 +259,7 @@ const HANDOFF = 'hands stranded work to src/discord/recovery-handoff.js';
 // A caught failure no longer restarts the process, so the recovery a restart ran no longer comes on its own.
 // Each guarded callback, by label, either hands the durable work it can strand to the recovery hand-off or says why it strands none.
 const GUARDED_SITES = {
+  'operator Town Hall order deadline': 'the owner queue rechecks durable messages when the copy window ends',
   'Claude startup recheck': 'only resolves the startup wait, and the start that awaits it reports its own errors',
   'Discord Gateway bot user ID save': 'a failed metadata write leaves message custody intact and can retry on the next connection',
   'Discord Gateway disconnected report': 'records observation only and catches its own database write',

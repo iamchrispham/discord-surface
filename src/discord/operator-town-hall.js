@@ -5,8 +5,9 @@ const { setTimeout: waitFor } = require('node:timers/promises');
 const { normalizeAttachments } = require('../attachments');
 const { scheduleTimeout } = require('../scheduled-callback');
 const { TOWN_HALL_POSITION_KEY } = require('../state/configuration');
+const { extendNoticeWait, noticeWait } = require('../state/notice-retries');
 const { discordIdAt } = require('./thread-enrollment');
-const { caughtField, discordRateLimit } = require('./recovery-fetch');
+const { caughtField, classifyDiscordRecoveryResponse } = require('./recovery-fetch');
 const { fetchNoticePage } = require('./notice-history');
 const { readMessageForWork } = require('../state/unreadable-message');
 const { OPERATOR_TOWN_HALL_PREFIX, OPERATOR_TOWN_HALL_ORIGINAL_PREFIX: RECORD_PREFIX, OPERATOR_TOWN_HALL_POST_PREFIX,
@@ -150,6 +151,7 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
   const { state } = gateway;
   const jobs = new Map();
   const pendingCopies = new Set();
+  let postQueue = Promise.resolve();
   let wakeTimer;
   let wakeAt = Infinity;
   let historyJob;
@@ -199,10 +201,11 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
     return true;
   }
 
-  function change(key, index, stage, update) {
+  function change(key, index, stage, update, wait = null) {
     const record = state.transaction(() => {
       const record = read(state, key);
       const attempt = index === null ? record.reply : record.recipients[index];
+      if (wait) extendNoticeWait(state, attempt.channelId, wait.dueAt, wait.now, wait.global);
       if (attempt.stage !== stage) return false;
       Object.assign(attempt, update);
       const receipt = { key, index, guildId: record.guildId, channelId: attempt.channelId, botId: attempt.botId };
@@ -270,52 +273,64 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
     return null;
   }
 
-  async function postPlanned(key, index, record, attempt, payload, signal) {
+  async function attemptPost(key, index, record, attempt, payload, signal, waited) {
+    if (signal.aborted || position(state)?.activation !== record.activation) return 0;
+    const botId = gateway.client.user?.id;
+    if (!botId) return 0;
     const deadline = record.createdAt + HOUR_MS;
-    let retryAt = attempt.retryAt;
-    while (!signal.aborted && position(state)?.activation === record.activation) {
-      const botId = gateway.client.user?.id;
-      if (!botId) return;
-      const now = Date.now();
-      if (retryAt != null && Math.max(now, retryAt) >= deadline) {
-        change(key, index, STAGE.PLANNED, { stage: STAGE.RATE_LIMITED });
-        return;
+    const now = Date.now();
+    const retryAt = Math.max(attempt.retryAt ?? 0, noticeWait(state, attempt.channelId));
+    if ((retryAt > now && retryAt >= deadline) || (waited && now >= deadline)) {
+      change(key, index, STAGE.PLANNED, { stage: STAGE.RATE_LIMITED });
+      return 0;
+    }
+    if (index !== null && (now >= deadline || !readyRecipient(attempt))) {
+      change(key, index, STAGE.PLANNED, { stage: now >= deadline ? STAGE.EXPIRED : STAGE.NOT_READY });
+      return 0;
+    }
+    if (retryAt > now) return retryAt;
+    const body = payload();
+    if (!change(key, index, STAGE.PLANNED, { stage: STAGE.SENDING, botId, startedAt: now })) return 0;
+    let result;
+    try {
+      result = await sendDiscordMessage({
+        token: gateway.discordToken, fetchImpl: gateway.interactionFetch, signal,
+        timeoutMs: index === null ? gateway.recoveryTimeoutMs : Math.min(gateway.recoveryTimeoutMs, deadline - now),
+        channelId: attempt.channelId, nonce: attempt.nonce, ...body
+      });
+    } catch (error) {
+      const { rateLimit } = classifyDiscordRecoveryResponse(error);
+      if (rateLimit) {
+        const now = Date.now();
+        const dueAt = Math.min(Number.MAX_SAFE_INTEGER, now + (rateLimit.retryAfterMs ?? BARE_RATE_LIMIT_WAIT_MS));
+        const global = rateLimit.global || caughtField(error, 'globalRateLimit') === true;
+        return change(key, index, STAGE.SENDING, { stage: STAGE.PLANNED }, { now, dueAt, global }) ? dueAt : 0;
       }
-      if (index !== null && (now >= deadline || !readyRecipient(attempt))) {
-        change(key, index, STAGE.PLANNED, { stage: now >= deadline ? STAGE.EXPIRED : STAGE.NOT_READY });
-        return;
+      if (caughtField(error, 'outcome') === 'not_sent') {
+        const status = caughtField(error, 'status');
+        let stage = STAGE.NOT_SENT;
+        if ([400, 401, 403, 404].includes(status)) stage = STAGE.REFUSED;
+        else if (signal.aborted) stage = STAGE.PLANNED;
+        change(key, index, STAGE.SENDING, { stage });
       }
-      if (retryAt > now) {
-        try { await waitFor(retryAt - now, undefined, { signal }); }
-        catch (error) { if (!signal.aborted) throw error; }
-        continue;
-      }
-      if (!change(key, index, STAGE.PLANNED, { stage: STAGE.SENDING, botId, startedAt: now })) return;
-      let result;
-      try {
-        result = await sendDiscordMessage({
-          token: gateway.discordToken, fetchImpl: gateway.interactionFetch, signal,
-          timeoutMs: index === null ? gateway.recoveryTimeoutMs : Math.min(gateway.recoveryTimeoutMs, deadline - now),
-          channelId: attempt.channelId, nonce: attempt.nonce, ...payload
-        });
-      } catch (error) {
-        const rateLimit = discordRateLimit(error);
-        if (rateLimit) {
-          retryAt = Date.now() + (rateLimit.retryAfterMs ?? BARE_RATE_LIMIT_WAIT_MS);
-          if (!change(key, index, STAGE.SENDING, { stage: STAGE.PLANNED, retryAt })) return;
-          continue;
-        }
-        const outcome = caughtField(error, 'outcome');
-        if (outcome === 'not_sent') {
-          const status = caughtField(error, 'status');
-          let stage = STAGE.NOT_SENT;
-          if ([400, 401, 403, 404].includes(status)) stage = STAGE.REFUSED;
-          else if (signal.aborted) stage = STAGE.PLANNED;
-          change(key, index, STAGE.SENDING, { stage });
-        }
-      }
-      if (result && SNOWFLAKE.test(result.id ?? '')) confirmPost(key, index, result.id);
-      return;
+    }
+    if (result && SNOWFLAKE.test(result.id ?? '')) confirmPost(key, index, result.id);
+    return 0;
+  }
+
+  async function postPlanned(key, index, record, attempt, payload, signal) {
+    let waited = attempt.retryAt != null;
+    while (!signal.aborted) {
+      const request = postQueue.then(() => attemptPost(key, index, record, attempt, payload, signal, waited));
+      postQueue = request.catch(() => {});
+      const dueAt = await request;
+      if (!dueAt) return;
+      waited = true;
+      if (dueAt >= record.createdAt + HOUR_MS) continue;
+      const delay = dueAt - Date.now();
+      if (delay <= 0) continue;
+      try { await waitFor(delay, undefined, { signal }); }
+      catch (error) { if (!signal.aborted) throw error; }
     }
   }
 
@@ -380,21 +395,24 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
     if (result.accepted) deliver(result.message);
   }
 
+  async function drainCopy(key, index, record, copy, signal) {
+    if (signal.aborted || !PENDING.has(copy.stage)) return;
+    if (position(state)?.activation !== record.activation) {
+      change(key, index, copy.stage, { stage: STAGE.RETIRED });
+      return;
+    }
+    if (copy.stage !== STAGE.POSTED) await publish(key, index, record, copy, () => ({ content: copyText(record) }), signal);
+    if (signal.aborted) return;
+    const saved = read(state, key).recipients[index];
+    if (saved.stage === STAGE.POSTED) project(key, index, record, saved);
+  }
+
   async function drainRecord(key, signal) {
     const record = read(state, key);
     if (!record) return;
-    for (const [index, copy] of record.recipients.entries()) {
-      if (signal.aborted) return;
-      if (!PENDING.has(copy.stage)) continue;
-      if (position(state)?.activation !== record.activation) {
-        change(key, index, copy.stage, { stage: STAGE.RETIRED });
-        continue;
-      }
-      if (copy.stage !== STAGE.POSTED) await publish(key, index, record, copy, { content: copyText(record) }, signal);
-      if (signal.aborted) return;
-      const saved = read(state, key).recipients[index];
-      if (saved.stage === STAGE.POSTED) project(key, index, record, saved);
-    }
+    const copies = await Promise.allSettled(record.recipients.map((copy, index) => drainCopy(key, index, record, copy, signal)));
+    const failed = copies.find(result => result.status === 'rejected');
+    if (failed) throw failed.reason;
     if (signal.aborted) return;
     const current = read(state, key);
     if (!PENDING.has(current.reply.stage) || current.recipients.some(copy => PENDING.has(copy.stage))) return;
@@ -402,11 +420,11 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
       change(key, null, current.reply.stage, { stage: STAGE.RETIRED });
       return;
     }
-    await publish(key, null, current, current.reply, {
-      ...report(current, id => gateway.client.channels.cache?.get(id)),
+    await publish(key, null, current, current.reply, () => ({
+      ...report(read(state, key), id => gateway.client.channels.cache?.get(id)),
       messageReference: { type: 0, message_id: record.id, channel_id: record.channelId, guild_id: record.guildId,
         fail_if_not_exists: true }
-    }, signal);
+    }), signal);
   }
 
   function run(key) {
