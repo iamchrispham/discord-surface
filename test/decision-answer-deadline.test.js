@@ -1,8 +1,10 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
 const { EventEmitter } = require('node:events');
-const { existsSync, readFileSync, writeFileSync } = require('node:fs');
+const { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
+const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { setTimeout: wait } = require('node:timers/promises');
 const test = require('node:test');
@@ -10,6 +12,7 @@ const canonical = require('../src/decision-canonical');
 const { DiscordGateway } = require('../src/discord');
 const { encodeDecisionCustomId } = require('../src/discord-interaction');
 const { fixture, closeFixture, presentation } = require('./decision-state-fixture');
+const { executeFile } = require('../dist/decision-canonical/process');
 
 const START = 1_765_000_000_000;
 const ID = '77901';
@@ -23,6 +26,36 @@ async function until(read, label) {
   while (!read() && performance.now() < expiry) await wait(5);
   assert.ok(read(), label);
 }
+
+test('three aborted store calls retire children that ignore SIGTERM', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'discord-stubborn-779-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const script = join(__dirname, 'helpers', 'decision-stubborn-child.cjs');
+  const pids = [];
+  const alive = () => {
+    const result = spawnSync('/bin/ps', ['-p', pids.join(','), '-o', 'pid='], { encoding: 'utf8' });
+    assert.ifError(result.error);
+    assert.ok(result.status === 0 || result.status === 1, result.stderr);
+    return result.stdout.trim().split(/\s+/).filter(Boolean).length;
+  };
+  const counts = [];
+  for (const grace of [100, 100, undefined]) {
+    const marker = join(dir, String(pids.length));
+    const controller = new AbortController();
+    const result = executeFile(process.execPath, [script, marker], process.env, controller.signal, 4096, undefined, grace);
+    await until(() => existsSync(marker) && readFileSync(marker, 'utf8').length > 0, 'child installed its SIGTERM handler');
+    pids.push(Number(readFileSync(marker, 'utf8')));
+    controller.abort();
+    assert.equal((await result).error?.code, 'ABORT_ERR');
+    await until(() => existsSync(marker + '.term'), 'SIGTERM reached the child');
+    counts.push(alive());
+    if (grace !== undefined) await wait(250);
+  }
+  await wait(6000);
+  const remaining = alive();
+  assert.deepEqual({ overlappingTries: counts.filter(count => count > 1), remaining },
+    { overlappingTries: [], remaining: 0 });
+});
 
 function setup(t, { timeout, lookup, fetchMessage, edit, dispatch, route, cleanup } = {}) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: START });
