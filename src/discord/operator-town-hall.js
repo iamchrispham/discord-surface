@@ -155,6 +155,11 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
         receipt.channelId !== message.channelId) return false;
     change(receipt.key, receipt.index, STAGE.SENDING,
       { stage: receipt.index === null ? STAGE.SENT : STAGE.POSTED, messageId: message.id });
+    if (receipt.index !== null && gateway.canSendDeliveryNotice()) {
+      const record = read(state, receipt.key);
+      const copy = record.recipients[receipt.index];
+      if (copy.stage === STAGE.POSTED && copy.messageId === message.id) project(receipt.key, receipt.index, record, copy);
+    }
     return true;
   }
 

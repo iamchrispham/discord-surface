@@ -178,6 +178,32 @@ test('live operator fan-out admits full content once under each posted copy ID',
     [['201', 'admitted'], ['202', 'admitted'], ['203', 'not ready']]);
 });
 
+for (const echo of ['before REST', 'after REST', 'absent']) {
+  test(`a copy is admitted once in channel order with an echo ${echo}`, FIXTURE, async t => {
+    const f = fixture(t);
+    f.binding('201');
+    await f.ready();
+    let direct;
+    f.setPostBehavior(({ channelId, complete }) => {
+      if (channelId !== '201') return complete();
+      const response = complete({ echo: echo === 'before REST' });
+      if (echo === 'before REST') {
+        direct = f.message({ channelId, content: 'later direct message' });
+        f.client.emit('messageCreate', direct);
+        return new Promise(resolve => setImmediate(() => resolve(response)));
+      }
+      return response;
+    });
+    f.client.emit('messageCreate', f.message({ content: 'town hall copy' }));
+    await f.idle();
+    const copy = f.posts.find(post => post.channelId === '201').posted;
+    if (echo === 'after REST') f.client.emit('messageCreate', copy);
+    await f.idle();
+    assert.deepEqual(f.dispatched.map(row => row.id), direct ? [copy.id, direct.id] : [copy.id]);
+    assert.ok(f.state.getMessage(copy.id).operatorTownHall);
+  });
+}
+
 test('only original messages by the configured operator enter the town hall journal', FIXTURE, async t => {
   const f = fixture(t);
   await f.ready();
@@ -234,7 +260,7 @@ test('one outcome reply lists admissions, unavailable conductors, refused posts,
 });
 
 for (const echo of [false, true]) {
-  test(`restart resumes a stopped copy ${echo ? 'with its saved post ID' : 'by matching its nonce'} and posts the remaining copy`, FIXTURE, async t => {
+  test(`restart keeps a stopped copy ${echo ? 'admitted from its echo' : 'by matching its nonce'} and posts the remaining copy`, FIXTURE, async t => {
     const f = fixture(t);
     f.binding('201');
     f.binding('202');
@@ -253,7 +279,7 @@ for (const echo of [false, true]) {
     f.client.emit('messageCreate', original);
     await atRequest;
     await f.gateway.stop();
-    assert.deepEqual(f.plan(original.id).recipients.map(copy => copy.stage), [echo ? 'posted' : 'sending', 'planned']);
+    assert.deepEqual(f.plan(original.id).recipients.map(copy => copy.stage), [echo ? 'admitted' : 'sending', 'planned']);
     f.setPostBehavior(null);
     await f.restart();
     await f.idle();
