@@ -1,12 +1,14 @@
 'use strict';
 
 const { StateCorruptError } = require('./errors');
+const { NOT_EXECUTED_RECEIPT } = require('./accepted-message-disposition');
 const { MESSAGE_RECOVERY_RESOLUTIONS } = require('./message-recovery-resolutions');
 
 const PREFIX = 'unreadable-message:';
 const REASON_LIMIT = 256;
 const MESSAGE_SET_ASIDE = 'stored-message-unreadable';
 const ENDED = MESSAGE_RECOVERY_RESOLUTIONS.NOT_EXECUTED;
+const RELEASE_EVIDENCE = 'binding released while the message was set aside';
 
 function readMessageForWork(state, messageId, { offeredChannelId, logger } = {}) {
   const key = PREFIX + messageId;
@@ -74,7 +76,7 @@ function endSetAsideMessagesForBinding(state, { nativeId, generation }, messageI
   const update = state.db.prepare("UPDATE meta SET value=json_set(value, '$.resolution', ?) WHERE key=?");
   for (const messageId of messageIds) {
     state.recordAcceptedNotExecuted(messageId, {
-      nativeId, generation, evidenceScope: 'binding released while the message was set aside'
+      nativeId, generation, evidenceScope: RELEASE_EVIDENCE
     });
     update.run(ENDED, PREFIX + messageId);
   }
@@ -87,14 +89,24 @@ function setAsideStatus(state) {
   const readable = new Set(state.readMessages(ids).map(message => message.id));
   const rows = records.filter(({ messageId }) => !readable.has(messageId));
   const messages = rows.map(({ record }) => record);
+  const releaseReceipt = state.db.prepare(`SELECT detail FROM receipts
+    WHERE kind=? AND discord_id=?
+      AND CASE WHEN json_valid(detail) THEN json_extract(detail, '$.evidenceScope') END=?
+    ORDER BY id LIMIT 1`);
   const bindings = rows.filter(row => row.messageId !== null)
-    .map(({ messageId, channelId, provider, nativeId, generation }) => ({
-      messageId,
-      channelId: typeof channelId === 'string' ? channelId : null,
-      provider: typeof provider === 'string' ? provider : null,
-      nativeId: typeof nativeId === 'string' ? nativeId : null,
-      generation: typeof generation === 'bigint' && Number.isSafeInteger(Number(generation)) ? Number(generation) : null
-    }));
+    .map(({ messageId, channelId, provider, nativeId, generation, record }) => {
+      const stored = { nativeId, generation: typeof generation === 'bigint' ? Number(generation) : null };
+      const binding = record.resolution === ENDED
+        ? JSON.parse(releaseReceipt.get(NOT_EXECUTED_RECEIPT, messageId, RELEASE_EVIDENCE)?.detail ?? '{}')
+        : stored;
+      return {
+        messageId,
+        channelId: typeof channelId === 'string' ? channelId : null,
+        provider: typeof provider === 'string' ? provider : null,
+        nativeId: typeof binding.nativeId === 'string' ? binding.nativeId : null,
+        generation: Number.isSafeInteger(binding.generation) ? binding.generation : null
+      };
+    });
   return { setAsideMessages: { count: messages.length, messages },
     ...(bindings.length ? { setAsideMessageBindings: bindings } : {}) };
 }
