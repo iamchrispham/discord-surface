@@ -301,7 +301,8 @@ function configure(args) {
       guildId: required(args, 'guild-id'),
       secretFile,
       codexCategoryId: args['codex-category-id'],
-      claudeCategoryId: args['claude-category-id']
+      claudeCategoryId: args['claude-category-id'],
+      townHallChannelId: args['town-hall-channel-id']
     }));
   } finally { state.close(); }
 }

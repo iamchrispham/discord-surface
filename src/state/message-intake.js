@@ -72,7 +72,7 @@ function createMessageIntakeHandlers({
 }) {
   return {
     acceptDiscordMessage(event, { ready = true, coverageId = null, expectedBinding = null, agentToken = null,
-      replayRefused = false, townHallReplay = null, machineId, threadParentId = null } = {}) {
+      replayRefused = false, townHallReplay = null, machineId, threadParentId = null, operatorTownHall = false } = {}) {
     const config = this.requireConfig();
     const transact = operation => replayRefused ? operation() : this.transaction(operation);
     if (coverageId !== null) assertText(coverageId, 'coverageId', 128);
@@ -80,7 +80,7 @@ function createMessageIntakeHandlers({
       ? this.getMessageRoute(event.channelId)
       : null;
     const authorityHint = routeHint?.binding?.channelId || event?.channelId;
-    if (!replayRefused && !townHallReplay && typeof authorityHint === 'string') this.recoverInterruptedOrdinaryHandoffIntake(authorityHint, expectedBinding);
+    if (!replayRefused && !townHallReplay && !operatorTownHall && typeof authorityHint === 'string') this.recoverInterruptedOrdinaryHandoffIntake(authorityHint, expectedBinding);
     if (!replayRefused && !townHallReplay && coverageId && routeHint?.enrollment?.state === THREAD_STATES.PENDING) {
       const { binding, enrollment } = routeHint;
       if (ownsPendingRefusedMessages(this, enrollment, binding)) {
@@ -125,6 +125,14 @@ function createMessageIntakeHandlers({
       if (!bindingMatchesExpected(binding, expectedBinding)) return { accepted: false, stale: true, reason: 'stale-binding' };
       const handoffPaused = this.ordinaryHandoffPauses.has(authorityChannelId) ||
         this.getIntakeWatermark(authorityChannelId)?.detail === INTAKE_BOUNDARY_DETAILS.ORDINARY_HANDOFF;
+      let townHallSource;
+      if (operatorTownHall) {
+        const { operatorTownHallSource } = require('../discord/operator-town-hall');
+        townHallSource = operatorTownHallSource(this, event, expectedBinding);
+        if (!townHallSource || handoffPaused || enrollment || binding?.readiness !== THREAD_STATES.READY) {
+          return { accepted: false, stale: true };
+        }
+      }
       const heldParentId = enrollment?.parentChannelId || threadParentId ||
         (!route && this.getThreadEnrollment(event.channelId)?.parentChannelId);
       if (heldParentId) {
@@ -150,14 +158,14 @@ function createMessageIntakeHandlers({
       }
       const parentCutoff = route?.handoffCutoffId || null;
       let intakeCutoff = null;
-      if (validEvent) {
+      if (validEvent && !operatorTownHall) {
         intakeCutoff = enrollment ? enrollment.recoveredThroughId : this.getIntakeWatermark(authorityChannelId)?.recovered_through_id || null;
         if (enrollment && parentCutoff && (!intakeCutoff || compareDiscordIds(intakeCutoff, parentCutoff) < 0)) {
           intakeCutoff = parentCutoff;
         }
       }
       if (enrollment) this.noteThreadMessage(enrollment.threadId, event.id, false, coverageId);
-      else this.upsertIntakeWatermark(event, ready, coverageId);
+      else if (!operatorTownHall) this.upsertIntakeWatermark(event, ready, coverageId);
       if (!validEvent) {
         this.receipt(null, 'intake-rejected', {
           discordId: event.id, channelId: authorityChannelId,
@@ -397,7 +405,7 @@ function createMessageIntakeHandlers({
         binding.workspace, binding.endpoint, binding.conductorId, binding.repoKey, binding.generation, MESSAGE_STATES.ACCEPTED, timestamp, timestamp
       );
       if (enrollment) this.noteThreadMessage(enrollment.threadId, event.id, true);
-      else {
+      else if (!operatorTownHall) {
         const watermark = this.getIntakeWatermark(authorityChannelId);
         if (!watermark?.last_accepted_id || compareDiscordIds(watermark.last_accepted_id, event.id) < 0) {
           this.db.prepare('UPDATE intake_watermarks SET last_accepted_id=?, updated_at=? WHERE channel_id=?')
@@ -427,6 +435,7 @@ function createMessageIntakeHandlers({
         ...(enrollment ? { deliveryChannelId: event.channelId } : {}),
         conductorId: binding.conductorId, generation: binding.generation,
         ...(!event.isBot && !agent && !notice ? acceptedReplyContext(event) : {}),
+        ...(townHallSource ? { operatorTownHall: townHallSource } : {}),
         readiness: ready && (!enrollment || enrollment.state === THREAD_STATES.READY) ? 'ready' : 'pending'
       });
       if (!ready || (enrollment && enrollment.state !== THREAD_STATES.READY)) {

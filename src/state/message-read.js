@@ -78,6 +78,11 @@ function hydrateReplyContext(state, message) {
   if (detail.channelId !== message.channelId) return;
   const replyContext = deserializeReplyContext(detail.replyContext);
   if (replyContext) message.replyContext = replyContext;
+  const townHall = detail.operatorTownHall;
+  if (typeof townHall?.channelId === 'string' && /^\d+$/.test(townHall.channelId) &&
+      typeof townHall.messageId === 'string' && /^\d+$/.test(townHall.messageId)) {
+    message.operatorTownHall = { channelId: townHall.channelId, messageId: townHall.messageId };
+  }
 }
 
   return {

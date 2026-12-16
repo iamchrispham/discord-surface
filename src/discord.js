@@ -6,6 +6,7 @@ const { createTransportRecoveryHandlers } = require('./discord/transport-recover
 const { createRefusedThreadRecovery } = require('./discord/refused-thread-recovery');
 const { createThreadDeadlineRetry } = require('./discord/thread-deadline-retry');
 const { createTownHallHoldRecovery } = require('./discord/town-hall-hold-recovery');
+const { createOperatorTownHall } = require('./discord/operator-town-hall');
 const { discoverPendingThreads, needsThreadDiscovery, skipThreadDiscovery } = require('./discord/startup-thread-enrollment');
 const { createReconnectThreadDiscovery } = require('./discord/reconnect-thread-discovery');
 const path = require('node:path');
@@ -372,6 +373,8 @@ class DiscordGateway {
       if (this.isCurrentLifecycle(epoch)) await this.startDecisionRecovery(undefined, null, true);
     }, line => this.logger(line), this.deletedAnswerAttempts);
     this.townHallHoldRecovery = createTownHallHoldRecovery(this);
+    this.operatorTownHall = createOperatorTownHall(this, { eventToInput, sendDiscordMessage, waitForRecoveryOperation,
+      readyBinding: READINESS.READY });
     this.reconnectThreadDiscovery = createReconnectThreadDiscovery(this, waitForRecoveryOperation);
     this.transportReady = false;
     this.interactionRecoveryPromise = null;
@@ -448,6 +451,8 @@ class DiscordGateway {
       providers: this.providers,
       agentCredential: () => this.discordToken,
       agentBotId: () => this.client.user?.id || null,
+      observeOperatorTownHallEcho: message => this.operatorTownHall.observeEcho(message),
+      holdsDispatch: message => this.operatorTownHall.holdsDispatch(message),
       agentAttachmentFetch: recoveryOptions.agentAttachmentFetch,
       agentAttachmentTimeoutMs: this.recoveryTimeoutMs,
       readyForLiveIntake: () => this.ready,
@@ -508,6 +513,7 @@ class DiscordGateway {
     const log = line => this.logger(line);
     const intakeLiveMessage = (message, heldBinding) => {
       if (this.stopping) return;
+      if (!heldBinding && this.operatorTownHall.accept(message)) return;
       let handoffRecovery = null;
       let route = this.state.getMessageRoute(message?.channelId);
       if (!heldBinding) {
@@ -586,6 +592,10 @@ class DiscordGateway {
     // A dropped live message is in Discord history, so the hand-off catches the channel up the way startup does.
     this.boundMessage = guardListener('Discord message', (message, heldBinding) => this.recoveryHandoff.attempt(`live intake ${message?.channelId}`,
       () => intakeLiveMessage(message, heldBinding), () => this.catchUpLiveIntake(message)), log);
+    this.boundMessageUpdate = guardListener('Discord Town Hall edit', (_previous, message) => {
+      if (this.stopping || message?.editedTimestamp == null) return;
+      return this.recoveryHandoff.attempt(`town hall edit ${message.id}`, () => this.operatorTownHall.accept(message));
+    }, log);
     this.boundInteraction = guardListener('Discord interaction', interaction => {
       if (this.stopping) return;
       const controller = new AbortController();
@@ -637,6 +647,7 @@ class DiscordGateway {
       }, log);
     this.boundThreadDelete = guardListener('Discord thread delete', thread => { this.retireDeletedThread(thread?.id); }, log);
     this.client.on('messageCreate', this.boundMessage);
+    this.client.on?.('messageUpdate', this.boundMessageUpdate);
     this.client.on?.('threadCreate', this.boundThreadCreate);
     this.client.on?.('threadDelete', this.boundThreadDelete);
     this.client.on?.('interactionCreate', this.boundInteraction);
@@ -784,8 +795,8 @@ class DiscordGateway {
     return this.state.getBinding(message.channelId)?.readiness === READINESS.READY;
   }
 
-  async registerApplicationCommand() {
-    return upsertGuildCsCommand(this.client.application?.commands, this.state.requireConfig().guildId);
+  async registerApplicationCommand(guildId = this.state.requireConfig().guildId) {
+    return upsertGuildCsCommand(this.client.application?.commands, guildId);
   }
 
   queueLegacyParentReconciliation(parentChannelId, threadId = null) {
@@ -886,9 +897,10 @@ class DiscordGateway {
     return this.started && this.transportReady && !this.stopping;
   }
 
-  setTransportReady(ready) {
+  setTransportReady(ready, config) {
     const wasReady = this.canSendDeliveryNotice();
     this.transportReady = ready;
+    if (!ready) this.operatorTownHall.pause();
     this.threadDeadlineRetry.transportChanged();
     const identity = this.observedBotUserId;
     if (ready && identity && !identity.scheduled && !identity.attempted) {
@@ -898,7 +910,10 @@ class DiscordGateway {
     this.refusedThreadRecovery.transportChanged();
     this.townHallHoldRecovery.transportChanged();
     if (this.canSendDeliveryNotice()) {
-      if (!wasReady) this.answerNotices.refresh(true);
+      if (!wasReady) {
+        this.answerNotices.refresh(true);
+        this.operatorTownHall.resume(config);
+      }
       this.notSubmittedFollowUp.schedule.arm(Date.now());
       this.reconnectThreadDiscovery.wake();
     } else {
@@ -1132,6 +1147,7 @@ class DiscordGateway {
   }
 
   async catchUpLiveIntake(message, { recoveryPolicy } = {}) {
+    if (this.operatorTownHall.accept(message)) return;
     const route = this.state.getMessageRoute(message?.channelId);
     if (!route?.binding.active) return HANDOFF_NOT_RUN;
     const channelIds = [...new Set([route.binding.channelId, message.channelId])];
@@ -1156,6 +1172,7 @@ class DiscordGateway {
 
   beginReconnectRecovery(reason) {
     if (this.stopping) return Promise.resolve({ ready: false, state: 'stopped' });
+    this.pauseLiveDispatch();
     this.setTransportReady(false);
     this.createInteractionRecoveryBarrier();
     const connectionEpoch = this.connectionEpoch;
@@ -1166,6 +1183,11 @@ class DiscordGateway {
       await previousRecovery?.catch(() => {});
       await previousCheckpoint?.catch(() => {});
       if (this.stopping || connectionEpoch !== this.connectionEpoch) return { ready: false, state: 'stopped' };
+      const townHallRead = this.operatorTownHall.recover();
+      if (townHallRead) {
+        await townHallRead;
+        if (this.stopping || connectionEpoch !== this.connectionEpoch) return { ready: false, state: 'stopped' };
+      }
       const result = await this.recoverTransport('reconnect', lifecycleEpoch);
       if (this.isCurrentLifecycle(lifecycleEpoch) && !this.stopping && connectionEpoch === this.connectionEpoch && result.state !== 'stopped') {
         this.setTransportReady(true);
