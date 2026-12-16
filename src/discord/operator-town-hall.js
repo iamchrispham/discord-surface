@@ -176,7 +176,7 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
 
   function holdsDispatch(message) {
     if (!pendingCopies.size || !SNOWFLAKE.test(message.id ?? '')) return false;
-    const orderId = message.operatorTownHall?.messageId || message.id;
+    const orderId = BigInt(message.operatorTownHall?.messageId || message.id);
     const destination = message.deliveryChannelId || message.channelId;
     const activation = position(state)?.activation;
     const now = Date.now();
@@ -184,9 +184,11 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
     for (const key of pendingCopies) {
       const record = read(state, key);
       const expires = record.createdAt + HOUR_MS;
-      if (record.activation !== activation || expires <= now || BigInt(record.id) >= BigInt(orderId)) continue;
-      if (record.recipients.some(copy => copy.channelId === destination && copy.generation === message.generation &&
-          PENDING.has(copy.stage) && gateway.isCurrentBinding(copy))) deadline = Math.min(deadline, expires);
+      if (record.activation !== activation || expires <= now || BigInt(record.id) >= orderId) continue;
+      const copy = record.recipients.find(copy => copy.channelId === destination && copy.generation === message.generation);
+      if (!copy || !PENDING.has(copy.stage) || !gateway.isCurrentBinding(copy)) continue;
+      if (copy.stage === STAGE.POSTED && copy.messageId && state.getMessageRowId(copy.messageId)) continue;
+      deadline = Math.min(deadline, expires);
     }
     if (deadline === Infinity) return false;
     if (deadline < wakeAt) {
@@ -280,7 +282,8 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
     const deadline = record.createdAt + HOUR_MS;
     const now = Date.now();
     const retryAt = Math.max(attempt.retryAt ?? 0, noticeWait(state, attempt.channelId));
-    if ((retryAt > now && retryAt >= deadline) || (waited && now >= deadline)) {
+    const firstExpiryAnswer = index === null && record.expired && attempt.startedAt == null;
+    if (!firstExpiryAnswer && ((retryAt > now && retryAt >= deadline) || (waited && now >= deadline))) {
       change(key, index, STAGE.PLANNED, { stage: STAGE.RATE_LIMITED });
       return 0;
     }
@@ -304,7 +307,9 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
         const now = Date.now();
         const dueAt = Math.min(Number.MAX_SAFE_INTEGER, now + (rateLimit.retryAfterMs ?? BARE_RATE_LIMIT_WAIT_MS));
         const global = rateLimit.global || caughtField(error, 'globalRateLimit') === true;
-        return change(key, index, STAGE.SENDING, { stage: STAGE.PLANNED }, { now, dueAt, global }) ? dueAt : 0;
+        const stage = dueAt >= deadline ? STAGE.RATE_LIMITED : STAGE.PLANNED;
+        const saved = change(key, index, STAGE.SENDING, { stage }, { now, dueAt, global });
+        return saved && stage === STAGE.PLANNED ? dueAt : 0;
       }
       if (caughtField(error, 'outcome') === 'not_sent') {
         const status = caughtField(error, 'status');
@@ -326,8 +331,7 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
       const dueAt = await request;
       if (!dueAt) return;
       waited = true;
-      if (dueAt >= record.createdAt + HOUR_MS) continue;
-      const delay = dueAt - Date.now();
+      const delay = Math.min(dueAt - Date.now(), 2_147_483_647);
       if (delay <= 0) continue;
       try { await waitFor(delay, undefined, { signal }); }
       catch (error) { if (!signal.aborted) throw error; }

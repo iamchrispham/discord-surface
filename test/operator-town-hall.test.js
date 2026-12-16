@@ -9,7 +9,7 @@ const path = require('node:path');
 const { DiscordGateway } = require('../src/discord');
 const { SurfaceState, READINESS } = require('../src/state');
 const { recordNativeAcknowledgment } = require('../src/acknowledgment');
-const { noticeWait } = require('../src/state/notice-retries');
+const { extendNoticeWait, noticeWait } = require('../src/state/notice-retries');
 const { discordIdAt } = require('../src/discord/thread-enrollment');
 const { staticConductorMarker } = require('../src/topic');
 const { codexPrompt, claudeEvent } = require('../dist/native/prompts');
@@ -237,6 +237,36 @@ test('reconnect history keeps a direct message behind an earlier copy without a 
   await f.idle();
   assert.deepEqual(beforeCopy, []);
   assert.deepEqual(f.dispatched.map(row => row.id), [copy.id, later.id]);
+});
+
+test('a saved copy row releases the channel even if its journal still says posted', FIXTURE, async t => {
+  const f = fixture(t);
+  f.binding('201');
+  await f.ready();
+  const original = f.history(f.message());
+  f.client.emit('messageCreate', original);
+  await f.idle();
+  const plan = f.plan(original.id);
+  const copyId = plan.recipients[0].messageId;
+  assert.ok(f.state.getMessage(copyId));
+  plan.recipients[0].stage = 'posted';
+  f.state.db.prepare('UPDATE meta SET value=? WHERE key=?').run(JSON.stringify(plan), `operator-town-hall:original:${original.id}`);
+
+  const roomHistory = Promise.withResolvers();
+  f.setHistoryGate(channel => channel.id === ROOM ? roomHistory.promise : undefined);
+  const later = f.message({ channelId: '201' });
+  let beforeScan;
+  try {
+    await f.restart();
+    f.client.emit('messageCreate', later);
+    await new Promise(resolve => setImmediate(resolve));
+    beforeScan = f.dispatched.map(row => row.id);
+  } finally {
+    roomHistory.resolve();
+  }
+  await f.idle();
+  assert.deepEqual(beforeScan, [copyId, later.id]);
+  assert.deepEqual(f.dispatched.map(row => row.id), [copyId, later.id]);
 });
 
 test('a hung copy releases later live messages in order when the attempt ends', FIXTURE, async t => {
@@ -600,6 +630,32 @@ test('a channel 429 leaves other copy destinations eligible during its wait', FI
   const saved = noticeWait(f.state, '201');
   assert.ok(calls[1].at < saved && calls[2].at >= saved, JSON.stringify({ saved, calls }));
   assert.equal(noticeWait(f.state, '202'), 0);
+});
+
+test('a first expiry answer waits for a shared limit and gets one attempt', FIXTURE, async t => {
+  const f = fixture(t);
+  const now = Date.now();
+  const dueAt = now + 150;
+  const active = { ...f.roomPosition(), startedAt: now - 2 * 60 * 60 * 1000 };
+  f.state.db.prepare("UPDATE meta SET value=? WHERE key='operator-town-hall:position'").run(JSON.stringify(active));
+  const originals = [f.history(f.message({ id: f.idAt(now - 70 * 60 * 1000) })),
+    f.history(f.message({ id: f.idAt(now - 65 * 60 * 1000) }))];
+  extendNoticeWait(f.state, '201', dueAt, now, true);
+  const calls = [];
+  f.setPostBehavior(({ payload, complete }) => {
+    calls.push(Date.now());
+    return payload.message_reference.message_id === originals[0].id
+      ? complete()
+      : { ok: false, status: 429, json: async () => ({ retry_after: 0.25 }) };
+  });
+  await f.ready();
+  await f.idle();
+  assert.equal(calls.length, 2);
+  assert.ok(calls.every(at => at >= dueAt));
+  const answer = f.posts.find(post => post.payload.message_reference.message_id === originals[0].id);
+  assert.match(answer.payload.content, /at least one hour old/);
+  assert.deepEqual(originals.map(original => f.plan(original.id).reply.stage),
+    ['sent', 'Discord rate limit exceeded the delivery window']);
 });
 
 test('a retry beyond the hour is reported as rate limited and never sent early', FIXTURE, async t => {
