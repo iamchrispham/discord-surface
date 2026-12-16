@@ -18,7 +18,15 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
       const passConnectionEpoch = this.connectionEpoch;
       const reconciliationConnection = { gateway: this, epoch: passConnectionEpoch };
       const retainNativeObservation = qualifiedThread?.retainNativeObservation === true;
+      const continueDelivery = qualifiedThread?.continueDelivery === true;
+      let previousDelivery = qualifiedThread?.previousDelivery;
       const onDeliveryDeadline = qualifiedThread?.onDeliveryDeadline;
+      const recordDeliveryUnavailable = (messageId, error) => {
+        if (onDeliveryDeadline && recoveryKind(error) === CODEX_VALIDATION_KINDS.DEADLINE &&
+            getWorkMessage(messageId)?.state === MESSAGE_STATES.ACCEPTED &&
+            !this.state.hasMessageDispatchClaim(messageId)) return;
+        this.state.markObservationUnavailable(messageId, caughtError(error));
+      };
       const qualifiedThreadId = qualifiedThread?.threadId ?? qualifiedThread?.channel?.id;
       const selectedChannels = channelIds ? new Set(channelIds) : null;
       const selectedMessages = messageIds ? new Set(messageIds) : null;
@@ -286,7 +294,7 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
             if (!waiterAttached) continue;
             if (!ownedDelivery(message)) queueReconciliationRetry([message.id, ...deferredRetryMessageIds]);
           }
-          this.state.markObservationUnavailable(message.id, caughtError(error));
+          recordDeliveryUnavailable(message.id, error);
           continue;
         }
         if (!channel) {
@@ -358,6 +366,10 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
             ).finally(() => signal?.removeEventListener('abort', relayAbort));
           };
           if (message.state === 'accepted') {
+            if (previousDelivery) {
+              await waitForRecoveryOperation(() => previousDelivery, signal, deadline);
+              previousDelivery = null;
+            }
             for (let attempt = 0; attempt < 2; attempt += 1) {
               recoveryOperationStarted = false;
               let releasePassSignal;
@@ -368,7 +380,7 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
               });
               result = await waitForRecoveryOperation(
                 () => startRecoveryOperation(() => this.consumer.handleStoredMessage(storedMessage, signal, {
-                  continueUntilFinal: true, handoff: true, awaitDispatchOutcome: true, onClaudeHandover,
+                  continueUntilFinal: true, handoff: !continueDelivery, awaitDispatchOutcome: !continueDelivery, onClaudeHandover,
                   retainNativeObservation, onNativeWorkStart
                 })),
                 signal,
@@ -408,7 +420,7 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
             }
           }
           block(message);
-          this.state.markObservationUnavailable(message.id, caughtError(error));
+          recordDeliveryUnavailable(message.id, error);
           continue;
         }
       }

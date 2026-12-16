@@ -100,15 +100,16 @@ function createThreadDeadlineRetry(gateway, wait, report) {
 
   function expediteDelivery(entry) {
     if (entry.running || !entry.deliveryPending || !entry.deliveryWork?.ended) return false;
-    entry.deliveryWork = null;
     entry.due = Math.min(entry.due, Date.now());
     return true;
   }
 
   function watchDelivery(id, entry, deadline) {
-    const work = { ended: false };
+    const finished = Promise.withResolvers();
+    const work = { ended: false, finished: finished.promise };
     entry.deliveryWork = work;
     return guardListener('thread retry delivery completion', () => {
+      finished.resolve();
       if (entries.get(id) !== entry || entry.deliveryWork !== work) return;
       if (Date.now() < deadline) {
         entry.deliveryWork = null;
@@ -176,8 +177,10 @@ function createThreadDeadlineRetry(gateway, wait, report) {
     if (!deliveryPending && !retryBoundary(enrollment, entry.delivery) && !isInterruptedRetryBoundary(enrollment)) {
       return finishTry(id, entry, tryEnd.closed);
     }
-    if (gateway.recoveryPromise || gateway.recoveryFollowupPromise || gateway.liveCheckpointPromise ||
-        gateway.reconnectPromise || !state.getMessageRoute(enrollment.parentChannelId)?.ready) {
+    const completionWake = deliveryPending && entry.deliveryWork?.ended;
+    const generalRecovery = gateway.recoveryPromise || gateway.recoveryFollowupPromise ||
+      gateway.liveCheckpointPromise || gateway.reconnectPromise;
+    if ((!completionWake && generalRecovery) || !state.getMessageRoute(enrollment.parentChannelId)?.ready) {
       return finishTry(id, entry, tryEnd.defer);
     }
 
@@ -198,11 +201,13 @@ function createThreadDeadlineRetry(gateway, wait, report) {
       let current = state.getThreadEnrollment(id);
       if (!ownsThread(entry, current)) return finish(tryEnd.closed);
       if (current.state === THREAD_STATES.READY) {
+        if (completionWake) entry.deliveryWork = null;
         let deliveryTimedOut = false;
         let remaining;
         try {
           const qualifiedThread = { threadId: id, channel: attempt.channel, binding: entry.binding,
             watchDelivery: deadline => watchDelivery(id, entry, deadline),
+            continueDelivery: deliveryPending, previousDelivery: deliveryPending ? entry.deliveryWork?.finished : undefined,
             retainNativeObservation: true, onDeliveryDeadline: () => { deliveryTimedOut = true; } };
           remaining = await gateway._reconcilePending(new Date().toISOString(), controller.signal, true, [id], null, undefined, qualifiedThread);
         } catch (error) {
