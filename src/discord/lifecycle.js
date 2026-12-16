@@ -96,7 +96,7 @@ function createGatewayLifecycleHandlers({
       checkFinalClose();
       if (loginConnection === this.connectionEpoch) {
         this.readyConnection = loginConnection;
-        this.connectionReport.ready();
+        this.recordConnectionReady();
       }
       try {
         await this.registerApplicationCommand();
@@ -218,7 +218,11 @@ function createGatewayLifecycleHandlers({
         if (!this.started) this.setTransportReady(false);
         if (!this.started) this.resolveInteractionRecovery(false);
         if (!this.started) this.discordToken = null;
-        if (!this.started && !this.stopping) this.connectionReport.clear();
+        if (!this.started && !this.stopping) {
+          // A shard may authenticate before login rejects.
+          this.saveObservedBotUserId();
+          this.connectionReport.clear();
+        }
       }
     })();
     this.startPromise = startPromise;
@@ -233,6 +237,7 @@ function createGatewayLifecycleHandlers({
     async stop() {
     if (this.stopPromise) return this.stopPromise;
     stoppedGateways.add(this);
+    if (this.observedBotUserId?.scheduled) this.saveObservedBotUserId();
     this.lifecycleEpoch += 1;
     this.connectionEpoch += 1;
     this.readyConnection = null;

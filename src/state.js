@@ -980,9 +980,12 @@ class SurfaceState {
     return this.hasPendingDecisionClick(channelId);
   }
 
-  // A click made in a thread counts against the binding that owns the thread.
   hasPendingDecisionClick(channelId) {
-    return this.listDecisionPendingWork().some(click => click.binding.channelId === channelId && !this.getMessage(click.interactionId)?.decisionResult);
+    const pending = this.listDecisionPendingWork().filter(click => click.binding.channelId === channelId);
+    if (!pending.length) return false;
+    const { listOwedDecisionAnswerIds } = require('../dist/state/decision/deleted-answer-failures');
+    const owed = listOwedDecisionAnswerIds(this, pending.map(click => click.interactionId));
+    return pending.some(click => !owed.has(click.interactionId) && !this.getMessage(click.interactionId)?.decisionResult);
   }
 
   hasDispatching(channelId) {
@@ -1188,6 +1191,10 @@ class SurfaceState {
     return decisionHandlers.getClick(this, interactionId);
   }
 
+  decisionAnswerFailureWasSuperseded(interactionId) {
+    return require('../dist/state/decision/deleted-answer-failures').decisionAnswerFailureWasSuperseded(this, interactionId);
+  }
+
   beginDecisionCallback(interactionId) {
     return decisionHandlers.beginCallback(this, interactionId);
   }
@@ -1331,7 +1338,7 @@ class SurfaceState {
   settleDeletedDecisionEvidenceInTransaction(message, outcome, source) { return messageDispatchHandlers.settleDeletedDecisionEvidenceInTransaction.call(this, message, outcome, source); }
   deletedDecisionEvidenceTarget(message) { return require('./state/decision-failure-notice').deletedEvidenceTarget(this, message, MESSAGE_STATES); }
 
-  decisionRecoveryWork(channelIds, retiredOnly) { return messageDispatchHandlers.decisionRecoveryWork.call(this, channelIds, retiredOnly); }
+  decisionRecoveryWork(channelIds, retiredOnly, retryHas) { return messageDispatchHandlers.decisionRecoveryWork.call(this, channelIds, retiredOnly, retryHas); }
 
   countListenerRefusals(messageId, status) { return messageDispatchHandlers.countListenerRefusals.apply(this, arguments); }
 
@@ -1657,6 +1664,10 @@ class SurfaceState {
   removeConnectionReport(value) { return connectionReport().removeConnectionReport.call(this, value); }
 
   gatewayStatusWithConnectionReport(runtime) { return connectionReport().gatewayStatusWithConnectionReport.call(this, runtime); }
+
+  saveGatewayBotUserId(userId) {
+    require('../dist/state/gateway-bot-user-id').saveGatewayBotUserId(this.db, userId);
+  }
 
   listReceipts(unreadable) {
     return rowsListingOutOfRange(this.db, 'SELECT * FROM receipts ORDER BY id', [], unreadable, OUT_OF_RANGE_ROWS.RECEIPT);

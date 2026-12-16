@@ -1,5 +1,7 @@
 const { HAND_OFF, retiredAnswerHandOff, deletedDecisionThread, recordLateHandOff, recordLateDecisionAccept, deletedAnswerReceived,
   hasDispatchUncertainty, assertDecisionAnswerRecoverable } = require('./decision-failure-notice');
+const { listOwedDecisionAnswerIds } = require('../../dist/state/decision/deleted-answer-failures');
+const { owesDeletedAnswer } = require('../../dist/state/decision/reducer');
 const { MESSAGE_SET_ASIDE, readMessageForWork, logSetAsideMessage } = require('./unreadable-message');
 const { latestDispatchRefusal, recordDispatchRefusal, hasRefusedDispatchResendApproval } = require('./acknowledged-dispatch-refusal');
 
@@ -274,13 +276,20 @@ function createMessageDispatchHandlers({
     }
   },
 
-  decisionRecoveryWork(channelIds, retiredOnly = false) {
+  decisionRecoveryWork(channelIds, retiredOnly = false, retryHas) {
     // Hold the write lock while applying answer evidence against the shared journal snapshot.
     return this.transaction(() => {
       const unreadable = [];
       const { pending, retired } = this.listDecisionRecoveryClicks();
-      if (retiredOnly) return { pending: [], retired };
+      const candidates = pending.filter(owesDeletedAnswer);
+      const ids = candidates.length ? listOwedDecisionAnswerIds(this, candidates.map(click => click.interactionId)) : null;
+      const owed = ids ? candidates.filter(click => ids.has(click.interactionId) || retryHas?.(click.interactionId)).map(click => ({
+        click, threadDeletedAt: null, presentation: this.getDecisionPresentation(click.presentationId)
+      })) : [];
+      if (retiredOnly) return { pending: [], retired, owed };
+      const owedIds = new Set(owed.map(({ click }) => click.interactionId));
       const remaining = pending.filter(click => {
+        if (owedIds.has(click.interactionId)) return false;
         if (channelIds && !channelIds.has(click.channelId) && !channelIds.has(click.binding.channelId)) return false;
         if (!click.nativeReturn) return true;
         const binding = this.getBinding(click.binding.channelId);
@@ -290,7 +299,7 @@ function createMessageDispatchHandlers({
         settleAnswerHandOff(this, message, message.state, { click, reportUnreadable: false });
         return !click.projectionOutcome;
       });
-      return { pending: remaining, retired };
+      return { pending: remaining, retired, owed };
     });
   },
 
