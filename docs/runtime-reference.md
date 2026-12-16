@@ -2576,8 +2576,9 @@ The Gateway sends SIGTERM on abort. While the Gateway is running, it sends SIGKI
 child is still running five seconds later. A Gateway stop does not wait for that kill. A child
 that ignores SIGTERM can finish its write after the Gateway stops, and the next start reads
 the saved winner.
-An unrecorded click stops retrying at the first recovery check at or after 24 hours from the
-click, including clicks in deleted threads. `status` shows that recovery ended. If the first
+At the first recovery check at or after 24 hours from the click, the Gateway gives the store
+30 seconds to find a saved answer, delivers it if found, and otherwise ends recovery, including
+for clicks in deleted threads. `status` shows that recovery ended. If the first
 try failed within those 24 hours, the Gateway sends one ending notice asking for the question
 to be asked again. A click first found owed after the window ends silently, even if an earlier
 Gateway already posted a notice. A deleted thread's ending notice goes to its parent channel.

@@ -1192,6 +1192,10 @@ class SurfaceState {
     return decisionHandlers.getClick(this, interactionId);
   }
 
+  hasEndedDecisionAnswer(interactionId) {
+    return require('../dist/state/decision/ended-answer-notice').hasEndedAnswer(this, interactionId);
+  }
+
   decisionAnswerFailureWasSuperseded(interactionId) {
     return require('../dist/state/decision/deleted-answer-failures').decisionAnswerFailureWasSuperseded(this, interactionId);
   }

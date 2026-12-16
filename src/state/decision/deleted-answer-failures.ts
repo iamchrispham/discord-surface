@@ -456,8 +456,9 @@ export function retireDeletedAnswerFailures(state: NoticeRetirementStore, channe
       const binding = typeof parent === 'string' ? state.getBinding(parent) : null;
       const failure = failureFrom(value);
       const id = key.slice(PREFIX.length);
+      // Clicks with a readable journal must go through the Gateway's final store read.
       if (failure?.interactionId === id && binding && activeBindingMatches(binding, failure.binding) &&
-          decisionAnswerWindowEnded(id, now) && !inFlight?.(id)) {
+          decisionAnswerWindowEnded(id, now) && !inFlight?.(id) && !state.getDecisionClick(id)) {
         const retirement = endAnswerInTransaction(state, { interactionId: id, channelId: failure.threadId, binding },
           failure.threadDeletedAt, now, failure);
         if (retirement) retired.push(retirement);
