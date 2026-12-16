@@ -25,6 +25,7 @@ const { createProvisionCommands } = require('./cli/provision-commands');
 const { completeCommandCleanup } = require('./cli/command-cleanup');
 const { createNativeCompletionCommands } = require('./cli/native-completion-commands');
 const { createRecoveryCommands } = require('./cli/recovery-commands');
+const { printedCommand } = require('./cli/printed-command');
 const { createBoardRefreshCommands } = require('./cli/board-refresh-commands');
 const { createWatcherCommands } = require('./cli/watcher-commands');
 const { createBindingCommands } = require('./cli/binding-commands');
@@ -235,15 +236,15 @@ const WATCHER_CONSUME_USAGE = `Usage: discord-surface watcher-consume --message-
 Consumes an acknowledged watcher notice without posting a Discord reply.
 `;
 
-const RECOVER_USAGE = `Usage: discord-surface recover [options]
+const RECOVER_USAGE = `Usage: ${printedCommand('recover [options]')}
 
 Guarded parent intake recovery:
-  recover --intake-channel-id <parent-id> --intake-expectation-file <absolute-private-json>
+  ${printedCommand('recover --intake-channel-id <parent-id> --intake-expectation-file <absolute-private-json>')}
 
 Records pending reconciliation for the exact unavailable parent and DNS error in the expectation.
 
 Reviewed, never-dispatched custody:
-  recover --message-id <id> --resolution not_executed \
+  ${printedCommand('recover --message-id <id> --resolution not_executed')} \
     --native-id <original UUID> --generation <original generation> \
     --evidence-scope <why the instruction must not execute>
 
@@ -251,14 +252,14 @@ Records a rejected disposition while preserving the original message and receipt
 Refuses attempted or ambiguous native custody. This is not an execution acknowledgment.
 
 Explicit resend after an acknowledged message's latest dispatch was refused:
-  recover --message-id <id> --resolution resend_refused --dispatch-number <n>
+  ${printedCommand('recover --message-id <id> --resolution resend_refused --dispatch-number <n>')}
 
 Allows one more write of the same message. A confirmed pre-write failure retries on the
 normal schedule. An unknown outcome spends the approval. The session may already have
 acted on the message. Copy the command from status to keep any --state-dir and --db flags.
 
 Courier recovery:
-  recover --courier-message-id <id> --courier-attempt-id <id>
+  ${printedCommand('recover --courier-message-id <id> --courier-attempt-id <id>')}
 
 Explicitly retires one queue-admitted courier attempt whose queue submission was
 recorded but that was never forwarding-claimed and never natively acknowledged.
@@ -416,7 +417,7 @@ function status(args) {
       const latestDispatchRefusal = refusal && {
         dispatchNumber: refusal.dispatchNumber, reason: refusal.reason, acknowledged: true,
         ...(canResend ? {
-          resendCommand: `discord-surface recover --message-id ${messageId} --resolution ${MESSAGE_RECOVERY_RESOLUTIONS.RESEND_REFUSED} --dispatch-number ${refusal.dispatchNumber}${storeFlags}`
+          resendCommand: printedCommand(`recover --message-id ${messageId} --resolution ${MESSAGE_RECOVERY_RESOLUTIONS.RESEND_REFUSED} --dispatch-number ${refusal.dispatchNumber}${storeFlags}`)
         } : {})
       };
       const uncertainty = held?.holdReleasedAt ? { holdReleasedAt: held.holdReleasedAt, uncertainNotice: held } : held && { held };

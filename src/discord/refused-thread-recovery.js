@@ -1,6 +1,7 @@
 'use strict';
 
 const { scheduleTimeout } = require('../scheduled-callback');
+const { printedCommand } = require('../cli/printed-command');
 const { classifyDiscordRecoveryResponse, recoveryKind } = require('./recovery-fetch');
 const { recoverThread } = require('./thread-enrollment');
 const { createRefusedThreadRest, createRefusedThreadTransport } = require('./refused-thread-transport');
@@ -88,7 +89,8 @@ function createRefusedThreadRecovery(gateway, wait) {
     if (!record) return;
     const tries = `${record.returnDeadlineAttempts}/${REFUSAL_RETURN_DEADLINE_LIMIT}`;
     if (record.returnDeadlineAttempts >= REFUSAL_RETURN_DEADLINE_LIMIT) {
-      gateway.logger(`Refused thread ${threadId} return deadline (${tries}). Automatic retries ended. Run recover --intake-channel-id ${threadId}.`);
+      const command = printedCommand(`recover --intake-channel-id ${threadId}`);
+      gateway.logger(`Refused thread ${threadId} return deadline (${tries}). Automatic retries ended. Run ${command}.`);
       return;
     }
     const now = Date.now();

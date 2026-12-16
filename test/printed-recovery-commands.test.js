@@ -1,0 +1,149 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const test = require('node:test');
+const { recordNativeAcknowledgment } = require('../src/acknowledgment');
+const { main } = require('../src/cli');
+const { threadDeadlineStatus } = require('../src/cli/thread-deadline-status');
+const { createDecisionConsumer } = require('../src/discord/decision');
+const { createNotSubmittedFollowUp } = require('../src/discord/not-submitted-follow-up');
+const { RECOVERY_DEADLINE_MARKER_PREFIX } = require('../src/discord/recovery-fetch');
+const { fixture } = require('./issue-thread-fixture');
+const { createFixture, markSubmitted, submitCourierAttempt } = require('./helpers/courier-public-recovery.cjs');
+
+async function cliOutput(t, ...args) {
+  const argv = process.argv;
+  let output = '';
+  const stdout = t.mock.method(process.stdout, 'write', chunk => { output += chunk; return true; });
+  try {
+    process.argv = [...argv.slice(0, 2), ...args];
+    await main();
+    return output;
+  } finally {
+    process.argv = argv;
+    stdout.mock.restore();
+  }
+}
+
+function statusCommands(value) {
+  if (Array.isArray(value)) return value.flatMap(statusCommands);
+  if (value === null || typeof value !== 'object') return [];
+  return Object.entries(value).flatMap(([key, field]) => {
+    const commandField = key.endsWith('Command') || key === 'endsWith';
+    if (commandField && typeof field === 'string' && field !== 'automatic') return [field];
+    return statusCommands(field);
+  });
+}
+
+function quotedCommands(text) {
+  return Array.from(text.matchAll(/`([^`]+)`/g), match => match[1]);
+}
+
+test('status prints a complete courier hold command and refused-thread command', async t => {
+  const f = createFixture(t);
+  const { attempt } = submitCourierAttempt(f);
+  markSubmitted(f);
+  assert.equal(f.state.recoverCourierAttempt(f.messageId, attempt.attemptId).retired, true);
+  const thread = '2000';
+  f.state.markThreadBoundary(thread, 'unavailable', 'Missing Access', null, null, f.binding,
+    undefined, undefined, f.state.getThreadEnrollment(thread), 'missing-access');
+
+  for (const flags of [[], ['--all']]) {
+    const output = await cliOutput(t, 'status', ...flags, '--state-dir', f.dir);
+    assert.deepEqual(statusCommands(JSON.parse(output)).sort(), [
+      `discord-surface recover --courier-message-id ${f.messageId} --courier-attempt-id ${attempt.attemptId}`,
+      `discord-surface recover --intake-channel-id ${thread} --state-dir='${f.dir}'`
+    ]);
+  }
+});
+
+test('message status prints the resend command with its original store flags', async t => {
+  const f = fixture(t);
+  const id = '101';
+  const accepted = f.state.acceptDiscordMessage({ id, channelId: f.parent.id, guildId: 'guild',
+    authorId: 'operator', content: 'question', isBot: false }, { ready: true });
+  assert.equal(accepted.accepted, true);
+  assert.equal(f.state.claimDispatch(id).claimed, true);
+  f.state.markNotSubmitted(id, new Error('first attempt was not submitted'));
+  const { claimed, claimReceiptId, message } = f.state.claimDispatch(id);
+  assert.equal(claimed, true);
+  const { provider, nativeId, generation } = message;
+  assert.equal(recordNativeAcknowledgment(f.state, { messageId: id, provider, nativeId, generation }).recorded, true);
+  f.state.markNotSubmitted(id, new Error('second attempt was refused'), { claimReceiptId });
+
+  const db = f.state.dbPath;
+  const output = await cliOutput(t, 'status', '--message-id', id, '--state-dir', f.dir, '--db', db);
+  assert.deepEqual(statusCommands(JSON.parse(output)), [
+    `discord-surface recover --message-id ${id} --resolution resend_refused --dispatch-number 2 --state-dir='${f.dir}' --db='${db}'`
+  ]);
+});
+
+test('status projects the exhausted thread retry command with its store flags', () => {
+  const threadId = '2000';
+  const parentChannelId = '1000';
+  const generation = 1;
+  const retries = threadDeadlineStatus({ state: 'running', threadDeadlineRetries: [
+    { threadId, parentChannelId, generation, attempts: 10, nextTryAt: null, retriesExhausted: true }
+  ] }, { threadEnrollments: [
+    { threadId, parentChannelId, active: true, state: 'unavailable', detail: `${RECOVERY_DEADLINE_MARKER_PREFIX}fixture timeout` }
+  ] }, [{ channelId: parentChannelId, active: true, generation }], " --state-dir='/tmp/fixture'");
+  assert.deepEqual(statusCommands(retries), [`discord-surface recover --intake-channel-id ${threadId} --state-dir='/tmp/fixture'`]);
+});
+
+test('all shell commands in an uncertain-delivery notice name the program', async t => {
+  const f = fixture(t);
+  const id = '101';
+  const accepted = f.state.acceptDiscordMessage({ id, channelId: f.parent.id, guildId: 'guild',
+    authorId: 'operator', content: 'question', isBot: false }, { ready: true });
+  assert.equal(accepted.accepted, true);
+  assert.equal(f.state.claimDispatch(id).claimed, true);
+  f.state.markUncertain(id, new Error('transport did not confirm'));
+
+  const posts = [];
+  const work = [];
+  const followUp = createNotSubmittedFollowUp({ state: f.state, stopping: () => false, canSendNotice: () => true,
+    track: pending => work.push(pending), send: async (_message, { content }) => {
+      posts.push(content);
+      return { id: '102' };
+    } });
+  try {
+    followUp.noteUncertain(f.state.getMessage(id));
+    await Promise.all(work);
+    assert.deepEqual(posts.flatMap(quotedCommands), [
+      `discord-surface recover --message-id ${id} --resolution submitted`,
+      `discord-surface recover --message-id ${id} --resolution not_submitted`,
+      `discord-surface recover --message-id ${id} --resolution hold_released`,
+      `discord-surface status --message-id ${id}`
+    ]);
+  } finally {
+    followUp.schedule.clear();
+  }
+});
+
+test('both refused decision replies print a complete recovery command', async () => {
+  for (const [state, reason] of [['gap', 'thread-gap'], ['unavailable', 'thread-unavailable']]) {
+    const thread = '2000';
+    const replies = [];
+    const consumer = createDecisionConsumer({
+      state: {
+        getDecisionPresentation: () => ({ keys: ['yes'] }),
+        getMessageRoute: () => ({ binding: { active: true, readiness: 'ready', provider: 'codex' }, enrollment: { state } })
+      },
+      interactionFetch: async (_url, request) => {
+        replies.push(JSON.parse(request.body).data.content);
+        return { ok: true, status: 200, json: async () => ({ resource: { message: { id: '102' } } }) };
+      }
+    });
+
+    const reply = await consumer.handleParsed({ id: '101', channelId: thread, token: 'fixture', customId: 'd:question:0' });
+    assert.equal(reply.reason, reason);
+    assert.deepEqual(replies.flatMap(quotedCommands), [`discord-surface recover --intake-channel-id ${thread}`]);
+  }
+});
+
+test('every recover help example includes the program name', async t => {
+  const help = await cliOutput(t, 'recover', '--help');
+  const examples = help.split('\n').map(line => line.trim()).filter(line => /^(?:\S+ )?recover --/.test(line));
+  assert.equal(examples.length, 4);
+  for (const example of examples) assert.match(example, /^discord-surface recover --/);
+});

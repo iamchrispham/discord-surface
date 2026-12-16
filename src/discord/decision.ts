@@ -47,6 +47,7 @@ export { createDeletedAnswerAttempts } from './deleted-answer-attempts';
 const { MESSAGE_STATES } = require('../../src/state') as {
   MESSAGE_STATES: Readonly<{ ACCEPTED: string; REPLY_FAILED: string }>;
 };
+const { printedCommand } = require('../../src/cli/printed-command') as { printedCommand(command: string): string };
 
 export interface DecisionMessage {
   id: string;
@@ -186,7 +187,7 @@ function threadClickRefusal(enrollment: ThreadEnrollment | null | undefined): De
 }
 
 function threadRefusalReply(reason: DecisionReason, threadId: string): string {
-  const recover = `\`recover --intake-channel-id ${threadId}\``;
+  const recover = `\`${printedCommand(`recover --intake-channel-id ${threadId}`)}\``;
   return reason === DECISION_REASONS.THREAD_GAP
     ? `Not recorded: this thread's history has a gap. Recover it with ${recover}, then click again.`
     : `Not recorded: this thread is locked or out of reach. Unlock it or restore access, recover it with ${recover}, then click again.`;
