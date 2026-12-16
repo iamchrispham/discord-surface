@@ -70,7 +70,9 @@ function fixture(t) {
       async delete() { forbidden.push(`delete ${id}`); throw new Error('deleting is forbidden'); },
       members: {
         fetch(options) { memberChecks.push({ threadId: id, ...options }); return memberApi.fetch(id, options.member); },
-        add: userId => memberApi.add(id, userId)
+        add: userId => client.rest.options.makeRequest(
+          `https://fixture.invalid${discordJs.Routes.threadMembers(id, userId)}`, { method: 'PUT' }
+        )
       },
       messages: { async fetch(options) {
         if (typeof options === 'string') return { react: async () => {} };
@@ -106,6 +108,11 @@ function fixture(t) {
   const deleted = new Set();
   const unknownChannel = () => Object.assign(new Error('Unknown Channel'), { name: 'DiscordAPIError[10003]', status: 404, code: 10003 });
   const client = { user: { id: 'bot' }, on() {}, off() {}, async destroy() {},
+    rest: { options: { async makeRequest(url) {
+      const [, , threadId, , userId] = new URL(url).pathname.split('/');
+      await memberApi.add(threadId, userId);
+      return new Response(null, { status: 204 });
+    } } },
     channels: { async fetch(id) { if (deleted.has(id)) throw unknownChannel(); return channels.get(id) || null; } } };
   const onLogin = [];
   class Client {

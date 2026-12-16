@@ -36,11 +36,44 @@ function isPassingMembershipReadFailure(error, read) {
   return isDiscordTransportFailure(error) || ['AbortError', 'TimeoutError'].includes(read('name'));
 }
 
-async function addTicketThreadOperator(client, thread, operatorId, { PermissionFlagsBits }, { signal, deadline, assertBound }) {
+async function addOperatorWithAuthority(client, thread, operatorId, route, attempt, signal, assertBound, deadline) {
+  const { options } = client.rest;
+  const makeRequest = options.makeRequest;
+  // The SDK's retry wait ignores cancellation. Keep the guard until the PUT settles.
+  options.makeRequest = async (url, init) => {
+    if (init.method !== 'PUT' || !new URL(url).pathname.endsWith(route)) {
+      return makeRequest.call(options, url, init);
+    }
+    try {
+      if (signal.aborted) throw new Error('Ticket thread open stopped');
+      assertBound();
+      if (Date.now() >= deadline) throw new Error('Ticket thread open deadline exceeded');
+    } catch (error) {
+      attempt.stopReason = caughtMessage(error);
+      throw error;
+    }
+    attempt.dispatched = true;
+    const priorMayHaveApplied = attempt.mayHaveApplied;
+    attempt.mayHaveApplied = true;
+    const requestSignal = init.signal ? AbortSignal.any([init.signal, signal]) : signal;
+    const response = await makeRequest.call(options, url, { ...init, signal: requestSignal });
+    if (response.status === 429) attempt.mayHaveApplied = priorMayHaveApplied;
+    return response;
+  };
+  try {
+    await thread.members.add(operatorId);
+  } finally {
+    options.makeRequest = makeRequest;
+  }
+}
+
+async function addTicketThreadOperator(client, thread, operatorId, { PermissionFlagsBits, Routes }, { signal, deadline, assertBound }) {
   let reopen = REOPEN.NOT_ATTEMPTED;
   let request;
   let localDeadline;
   let membershipReadFailure;
+  let addDeadline;
+  const add = { dispatched: false, mayHaveApplied: false, stopReason: undefined };
   const result = (status, reason) => reason === undefined ? { status, reopen } : { status, reopen, reason };
   const notAdded = reason => result(OPERATOR_MEMBERSHIP.NOT_ADDED, reason);
   const assertCurrent = nextWrite => {
@@ -95,20 +128,34 @@ async function addTicketThreadOperator(client, thread, operatorId, { PermissionF
         thread = reopened;
         if (await checkMembership()) return result(OPERATOR_MEMBERSHIP.ALREADY_MEMBER);
       }
-      assertCurrent('add');
       request = REQUEST.ADD;
-      await thread.members.add(operatorId);
+      assertCurrent('add');
+      addDeadline = new AbortController();
+      await addOperatorWithAuthority(client, thread, operatorId, Routes.threadMembers(thread.id, operatorId), add,
+        AbortSignal.any([signal, addDeadline.signal]), assertBound, deadline);
       if (membershipReadFailure) {
         return result(OPERATOR_MEMBERSHIP.ADD_SENT,
           `${membershipReadFailure.reason} Discord confirmed the add request. Membership before the add is unknown.`);
       }
       return result(OPERATOR_MEMBERSHIP.ADDED);
-    }, signal, deadline);
+    }, signal, deadline, () => addDeadline?.abort());
   } catch (error) {
     let reopenDetail = '';
     if (reopen === REOPEN.CONFIRMED) reopenDetail = ' The thread was reopened.';
     if (reopen === REOPEN.UNKNOWN) reopenDetail = ' The thread may have been reopened.';
 
+    if (request === REQUEST.ADD) {
+      const priorRead = membershipReadFailure ? `${membershipReadFailure.reason} ` : '';
+      const stopReason = add.stopReason ?? (signal.aborted ? 'Ticket thread open stopped' : undefined);
+      if (!add.mayHaveApplied && (stopReason || Date.now() >= deadline)) {
+        const reason = stopReason ?? 'Ticket thread open deadline exceeded';
+        const unsent = add.dispatched ? 'The next add request was not sent.' : 'No add request was sent.';
+        return notAdded(`${priorRead}${reason}. ${unsent}${reopenDetail}`);
+      }
+      if (add.stopReason) {
+        return notAdded(`${priorRead}${add.stopReason}. The next add request was not sent, and ${REQUEST_OUTCOME[REQUEST.ADD]}.${reopenDetail}`);
+      }
+    }
     if (signal.aborted) {
       if (request === REQUEST.ADD) {
         const priorRead = membershipReadFailure ? `${membershipReadFailure.reason} ` : '';
@@ -121,6 +168,9 @@ async function addTicketThreadOperator(client, thread, operatorId, { PermissionF
     try {
       assertBound();
     } catch (bindingError) {
+      if (request === REQUEST.ADD && !add.dispatched) {
+        throw new Error(`${caughtMessage(bindingError)}. No add request was sent.${reopenDetail}`, { cause: bindingError });
+      }
       if (reopen === REOPEN.NOT_ATTEMPTED) throw bindingError;
       throw new Error(`${caughtMessage(bindingError)}.${reopenDetail}`, { cause: bindingError });
     }
