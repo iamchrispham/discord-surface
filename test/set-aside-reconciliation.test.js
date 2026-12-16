@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const { fixture } = require('./issue-thread-fixture');
+const { listSetAsideMessages } = require('../src/state/unreadable-message');
 
 test('a reconciliation pass clears only the repaired rows it sees and logs each clearance once', { timeout: 3000 }, async t => {
   const f = fixture(t);
@@ -20,7 +21,7 @@ test('a reconciliation pass clears only the repaired rows it sees and logs each 
   for (let run = 0; run < 2; run++) {
     await f.gateway.reconcilePending(undefined, { messageIds: ['2001', '2002'], readyOnly: true });
   }
-  assert.deepEqual(f.state.statusHistory().setAsideMessages.messages.map(message => message.messageId), ['2002', '2003']);
+  assert.deepEqual(listSetAsideMessages(f.state).map(message => message.messageId), ['2002', '2003']);
   assert.deepEqual(logs.filter(line => line.startsWith('Cleared set-aside message')), [
     'Cleared set-aside message 2001 in channel 2000: stored row is readable'
   ]);

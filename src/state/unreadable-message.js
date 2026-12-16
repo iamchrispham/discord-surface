@@ -68,7 +68,10 @@ function unreadableAcceptedMessages(state, channelId, acceptedState) {
 }
 
 function setAsideStatus(state) {
-  const rows = setAsideRows(state);
+  const records = setAsideRows(state);
+  const ids = records.flatMap(({ messageId }) => messageId === null ? [] : [messageId]);
+  const readable = new Set(state.readMessages(ids).map(message => message.id));
+  const rows = records.filter(({ messageId }) => !readable.has(messageId));
   const messages = rows.map(({ value }) => JSON.parse(value));
   const bindings = rows.filter(row => row.messageId !== null)
     .map(({ messageId, channelId, provider, nativeId, generation }) => ({
