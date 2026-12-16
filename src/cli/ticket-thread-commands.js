@@ -116,7 +116,8 @@ async function threadOpen(args, dependencies = {}) {
       recordTicketThreadOpened(state, binding, { ticket, threadId: opened.threadId, created: false });
     }
     const operatorMembership = await addTicketThreadOperator(client, opened.thread, config.operatorId, discord, {
-      signal: controller.signal, deadline, assertBound: () => assertStillBound(state, binding)
+      signal: controller.signal, deadline, assertBound: () => assertStillBound(state, binding),
+      onAddRetryDeadline: dependencies.onAddRetryDeadline
     });
     const result = { ticket, threadId: opened.threadId, parentChannelId: binding.channelId, created: opened.created,
       enrollment: opened.enrollment, gatewayWake, operatorMembership };
