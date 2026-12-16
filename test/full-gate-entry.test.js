@@ -2730,6 +2730,7 @@ test('guardian loss allows healthy outer supervisor cleanup after inner guardian
   const scratchRemoved = path.join(f.scratch, 'scratch-removed');
   const monitorBarrier = path.join(f.scratch, 'monitor-barrier');
   const custodyPath = f.marker + '.guard-custody';
+  const guardianExit = path.join(f.scratch, 'guardian-exit');
   const scripts = path.join(f.scratch, 'copied-gate', 'scripts');
   fs.mkdirSync(path.join(scripts, 'full-gate'), { recursive: true });
   for (const name of ['full-gate.js', 'full-gate-worker.js', 'full-gate-watchdog.js']) fs.copyFileSync(path.join(PROJECT, 'scripts', name), path.join(scripts, name));
@@ -2739,7 +2740,9 @@ test('guardian loss allows healthy outer supervisor cleanup after inner guardian
   const guardianSource = fs.readFileSync(guardian, 'utf8');
   const monitorPoint = 'async function monitorDescendants() {';
   assert.equal(guardianSource.split(monitorPoint).length, 2);
-  fs.writeFileSync(guardian, guardianSource.replace(monitorPoint, monitorPoint + "\n  if (process.env.FIXTURE_MONITOR_BARRIER && !fs.existsSync(process.env.FIXTURE_MONITOR_BARRIER)) return;"));
+  fs.writeFileSync(guardian, guardianSource.replace(monitorPoint, monitorPoint +
+    `\n  if (fs.existsSync(${JSON.stringify(guardianExit)})) process.exit(137);` +
+    '\n  if (!fs.existsSync(process.env.FIXTURE_MONITOR_BARRIER)) return;'));
   const entry = path.join(f.scratch, 'entry.js');
   fs.writeFileSync(entry, fs.readFileSync(entry, 'utf8').replace(JSON.stringify(GATE), JSON.stringify(gate)));
   const run = f.launchSupervised({
@@ -2758,21 +2761,42 @@ test('guardian loss allows healthy outer supervisor cleanup after inner guardian
   });
   let custody;
   let result;
-  const actionDeadline = Date.now() + 10000;
   const diagnostics = () => 'output=' + (result?.output || '') + '\nfixture scratch=' + f.scratch + '\ncustody=' + JSON.stringify(custody);
-  while (Date.now() < actionDeadline) {
-    try { custody = JSON.parse(fs.readFileSync(custodyPath, 'utf8')); } catch {}
-    if (fs.existsSync(escapeArmed) && custody?.state === 'prepared') break;
-    await new Promise(resolve => setTimeout(resolve, 10));
+  // Allow two of the identity fixture's 15 s subprocess budgets for each step.
+  const stepTimeoutMs = 30000;
+  async function waitForStep(name, observe, reached) {
+    const deadline = performance.now() + stepTimeoutMs;
+    let last;
+    do {
+      last = observe();
+      if (reached(last)) return;
+      if (performance.now() >= deadline) break;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    } while (performance.now() < deadline);
+    assert.fail(`${name} expired after ${stepTimeoutMs} ms, last saw ${JSON.stringify(last)}\n${diagnostics()}`);
   }
+  function waitForExit(name, identity) {
+    return waitForStep(name, () => {
+      const observed = roleFixture.captureIdentity(identity?.pid);
+      if (roleFixture.identityGone(identity, observed)) return { state: 'gone', observed };
+      const state = roleFixture.sameProcessIdentity(identity, observed) ? 'alive' : 'unreadable';
+      return { state, expected: identity, observed };
+    }, value => value.state === 'gone');
+  }
+  await waitForStep('guardian custody and escape armed', () => {
+    let readError;
+    try { custody = JSON.parse(fs.readFileSync(custodyPath, 'utf8')); }
+    catch (error) { custody = undefined; readError = error.code || error.name; }
+    return { armed: fs.existsSync(escapeArmed), custody: custody?.state, readError };
+  }, value => value.armed && value.custody === 'prepared');
   assert.equal(fs.existsSync(escapeArmed), true, diagnostics());
   assert.equal(custody?.state, 'prepared', diagnostics());
   assert.equal(custody?.guardian?.kind, 'present', diagnostics());
   fs.writeFileSync(escapeRelease, 'release');
-  while (!fs.existsSync(escapeStarted) && Date.now() < actionDeadline) await new Promise(resolve => setTimeout(resolve, 10));
+  await waitForStep('escaped writer start', () => fs.existsSync(escapeStarted) ? 'started' : 'marker missing', value => value === 'started');
   assert.equal(fs.existsSync(escapeStarted), true, diagnostics());
-  assert.equal(roleFixture.signalOwned(custody.guardian, 'SIGKILL'), true, diagnostics());
-  assert.equal(await waitForIdentityGone(custody.guardian, actionDeadline), true, diagnostics());
+  fs.writeFileSync(guardianExit, 'exit');
+  await waitForExit('guardian exit', custody.guardian);
   custody.state = 'signaled';
   fs.writeFileSync(custodyPath, JSON.stringify(custody));
   fs.writeFileSync(escapeKilled, 'guardian-signalled');
@@ -2787,7 +2811,7 @@ test('guardian loss allows healthy outer supervisor cleanup after inner guardian
   assert.equal(fs.existsSync(escapeStarted), true, diagnostics());
   assert.equal(fs.existsSync(escapeDone), true, diagnostics());
   assert.ok(ESCAPE_COMPLETION_RECORDS.includes(fs.readFileSync(escapeDone, 'utf8')), diagnostics());
-  assert.equal(await waitForIdentityGone(body.escapeIdentity, actionDeadline), true, diagnostics());
+  await waitForExit('escaped writer exit', body.escapeIdentity);
   assert.notEqual(body.scratch, f.scratch, diagnostics());
   assert.match(path.basename(body.scratch), process.platform === 'darwin' ? /^dsg-darwin-/ : /^discord-gate-/, diagnostics());
   assert.equal(fs.existsSync(body.scratch), false, diagnostics());
@@ -3012,21 +3036,18 @@ function slowScanner(f, mode, extra = {}) {
   const python = path.join(f.scratch, 'slow-scan-python');
   const log = path.join(f.scratch, 'scan-log');
   const arm = path.join(f.scratch, 'scan-arm');
-  // A shell that execs python3 keeps the scanner pid the watchdog spawned. The jump mode prints a
-  // canned table so the late result does not depend on how fast a real scan runs.
+  // An exec keeps the scanner pid the watchdog spawned.
   fs.writeFileSync(python, [
     '#!/bin/sh',
     SCAN_LOG_FUNCTION,
-    'table=; group=; self=; next=',
+    'table=',
     'for arg in "$@"; do',
-    '  case "$next" in g) group=$arg; next=s ;; s) self=$arg; next=x ;; esac',
-    '  [ "$arg" = --table ] && { table=1; next=g; }',
+    '  [ "$arg" = --table ] && table=1',
     'done',
     '[ -n "$table" ] || exec python3 "$@"',
     'if [ ! -e "$FIXTURE_SCAN_ARM" ] || [ -e "$FIXTURE_SCAN_ARM.claimed" ]; then log table; exec python3 "$@"; fi',
     'echo $$ > "$FIXTURE_SCAN_ARM.claimed"; log stall',
     'case "$FIXTURE_SCAN_MODE" in',
-    '  jump) : > "$FIXTURE_CLOCK_JUMP"; printf \'%s 1 %s ?\\n\' "$self" "$group"; exit 0 ;;',
     "  linger) trap 'log term; /bin/sleep 0.5; log exit; exit 0' TERM ;;",
     "  *) trap 'log term; cancelled=1' TERM ;;",
     'esac',
@@ -3082,12 +3103,6 @@ test('a shortened declaration is read whole through either locator', t => {
     { message: /^the shortened declaration is not the head of its one-line record at / });
 });
 const LATE_MONITOR_LINE = /APERTURE-GATE-INDETERMINATE reason=interrupted: process-table scan did not complete in time \(monitor\) observed=/;
-// Ends a hanging body the late table did not stop. Counted from arming the scan, so a slow gate start cannot use it up.
-const LATE_TABLE_STOP_MS = 30000;
-// The run also ends at this limit from the test's start, and the test timeout adds time for the stopped run to report.
-const LATE_TABLE_RUN_LIMIT_MS = 60000;
-// Over ten times the 1.2 s a stopped run took to report on an idle machine.
-const LATE_TABLE_REPORT_MS = 15000;
 
 test('a slow process-table scan that recovers inside the window keeps the run verdict', { skip: process.platform !== 'darwin', timeout: 60000 }, async t => {
   const f = fixture(t);
@@ -3113,28 +3128,18 @@ test('a slow process-table scan that recovers inside the window keeps the run ve
     'no attempt started before the slow scanner closed');
 });
 
-test('a process table that completes after the window ended stops the run', { skip: process.platform !== 'darwin', timeout: LATE_TABLE_RUN_LIMIT_MS + LATE_TABLE_REPORT_MS }, async t => {
-  const runLimitAt = Date.now() + LATE_TABLE_RUN_LIMIT_MS;
+test('a process table that completes after the window ended stops the run', { skip: process.platform !== 'darwin', timeout: 150000 }, async t => {
   const f = fixture(t);
-  const jump = path.join(f.scratch, 'clock-jump');
   const gate = patchedGate(f, 'const monotonicNow = () => performance.now();',
-    'const monotonicNow = () => performance.now() + (fs.existsSync(' + JSON.stringify(jump) + ') ? 7000 : 0);');
-  const scan = slowScanner(f, 'jump', { FIXTURE_CLOCK_JUMP: jump });
-  const run = f.launchSupervised({ ...scan.env, FIXTURE_GATE_MODULE: gate, FIXTURE_HANG: '1' });
-  let stoppedBy = null;
-  const stopAfter = (milliseconds, limit) => setTimeout(() => {
-    stoppedBy = limit;
-    run.child.kill('SIGTERM');
-  }, milliseconds).unref();
-  const runLimit = stopAfter(runLimitAt - Date.now(), `at its ${LATE_TABLE_RUN_LIMIT_MS} ms limit`);
-  await run.requireReady();
-  await settledOr(run, () => scan.events().some(event => event.event === 'table'));
-  fs.writeFileSync(scan.arm, 'arm');
-  const cancel = stopAfter(LATE_TABLE_STOP_MS, `${LATE_TABLE_STOP_MS} ms after arming the scan`);
+    'let tableClock = 0;\nconst monotonicNow = () => tableClock;');
+  const watchdog = path.join(path.dirname(gate), 'full-gate-watchdog.js');
+  const source = fs.readFileSync(watchdog, 'utf8');
+  const completed = '    if (!snapshot) return scanFailed(phase, \'monitor\');';
+  assert.equal(source.split(completed).length, 2);
+  // Expire the observation window at the first successful result from the real scanner.
+  fs.writeFileSync(watchdog, source.replace(completed, completed + '\n    tableClock += PROCESS_TABLE_WINDOW_MS;'));
+  const run = f.launchSupervised({ FIXTURE_GATE_MODULE: gate, FIXTURE_HANG: '1' });
   const result = await run.done;
-  clearTimeout(cancel);
-  clearTimeout(runLimit);
-  assert.equal(stoppedBy, null, `the test stopped the run ${stoppedBy}\n${result.output}`);
   assert.equal(result.code, 98, result.output);
   assert.match(result.output, LATE_MONITOR_LINE);
   const stop = observedDiagnostic(result.output).watchdogStop;
