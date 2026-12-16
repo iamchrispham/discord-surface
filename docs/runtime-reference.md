@@ -2523,6 +2523,7 @@ the packaged module. The packaged module stores questions and answers in private
 `decision-questions/` folders under `--canonical-state-root` when supplied, under
 `~/.config/discord-surface` when `--canonical-cli` points to the packaged module through a
 symbolic link, and under `--state-dir` otherwise. Its unanswered questions expire after 24 hours.
+The packaged store flushes each record and its containing directories before reporting it saved.
 An answer already saved can still be read after expiry. A pending question saves the full path
 to its module, so keep the previous package version at that path until its pending questions
 have ended, 24 hours by default.
@@ -2568,6 +2569,21 @@ shown on the question at once, and only its hand-off to the session waits. Until
 and the unsent answer holds only later messages in that thread. Once the
 thread is ready the answer is delivered once, by the decision recovery that runs with the
 reconciliation or by the pass that delivers held messages, and that hand-off settles the click.
+The Gateway gives route checking, settlement and verification 30 seconds total per attempt.
+If that expires, `status` reports the failed try and the existing retry schedule takes over.
+An answer the store accepted but did not confirm within those 30 seconds counts as not recorded.
+The Gateway sends SIGTERM on abort. While the Gateway is running, it sends SIGKILL if the same
+child is still running five seconds later. A Gateway stop does not wait for that kill. A child
+that ignores SIGTERM can finish its write after the Gateway stops, and the next start reads
+the saved winner.
+At the first recovery check at or after 24 hours from the click, the Gateway gives the store
+30 seconds to find a saved answer, delivers it if found, and otherwise ends recovery, including
+for clicks in deleted threads. `status` shows that recovery ended. If the first
+try failed within those 24 hours, the Gateway sends one ending notice asking for the question
+to be asked again. A click first found owed after the window ends silently, even if an earlier
+Gateway already posted a notice. A deleted thread's ending notice goes to its parent channel.
+The Discord edit gets its own 30 seconds after recording. If it expires, the edit outcome is
+unknown and an edit already sent may still appear. The native hand-off keeps its own delivery rules.
 The click records delivery when the session acknowledges or replies, when restart recovery finds
 proof the session took the answer, or when an operator runs `recover --resolution submitted`.
 An interrupted reply post can still be `reply_unknown` even though the session took the answer.

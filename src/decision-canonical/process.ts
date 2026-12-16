@@ -1,8 +1,10 @@
-import { execFile } from 'node:child_process';
+import { execFile, type ChildProcess } from 'node:child_process';
+import { addAbortListener } from 'node:events';
 import { stripHiddenCharacters } from '../hidden-characters';
 import { CANONICAL_ERROR_CODES, type CanonicalProcessError, type ProcessExecution } from './contracts';
 
 const PRINTABLE_ERROR_CODES = new Set<unknown>(Object.values(CANONICAL_ERROR_CODES));
+const ABORT_KILL_GRACE_MS = 5_000;
 
 export function processFailureReason(
   operation: string,
@@ -54,6 +56,23 @@ export function processError(error: unknown): CanonicalProcessError | null {
   return { code, message };
 }
 
+function retireAbortedChild(child: ChildProcess, signal: AbortSignal, graceMs: number): void {
+  if (child.pid === undefined) return;
+  let timer: NodeJS.Timeout | undefined;
+  const onAbort = () => {
+    timer = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    }, graceMs).unref();
+  };
+  const subscription = signal.aborted ? undefined : addAbortListener(signal, onAbort);
+  // execFile can report abort before the OS child exits.
+  child.once('exit', () => {
+    subscription?.[Symbol.dispose]();
+    clearTimeout(timer);
+  });
+  if (signal.aborted) onAbort();
+}
+
 export function executeFile(
   file: string,
   args: readonly string[],
@@ -61,6 +80,7 @@ export function executeFile(
   signal: AbortSignal | undefined,
   maxOutputBytes: number,
   input?: string,
+  abortKillGraceMs = ABORT_KILL_GRACE_MS,
 ): Promise<ProcessExecution> {
   return new Promise((resolve) => {
     try {
@@ -92,6 +112,7 @@ export function executeFile(
           });
         },
       );
+      if (signal) retireAbortedChild(child, signal, abortKillGraceMs);
       if (input !== undefined) {
         // A child that exits before reading closes the pipe; its exit status, not EPIPE, is the outcome.
         child.stdin?.on('error', () => {});

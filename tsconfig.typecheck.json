@@ -61,6 +61,7 @@
     "src/discord/handoff-fence.ts",
     "src/discord/decision.ts",
     "src/discord-interaction.ts",
+    "src/discord-snowflake.ts",
     "src/state/interaction.ts",
     "src/state/interaction/constants.ts",
     "src/state/interaction/contracts.ts",

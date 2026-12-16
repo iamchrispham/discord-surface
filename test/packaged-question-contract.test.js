@@ -6,6 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const { resolveCanonicalRoute, runCanonicalOperation } = require('../src/decision-canonical');
+const { executeFile } = require('../dist/decision-canonical/process');
 
 const bundled = path.resolve(__dirname, '../src/decision-canonical/packaged-question.mjs');
 const candidate = process.env.DISCORD_SURFACE_TEST_QUESTION_MODULE || bundled;
@@ -146,4 +147,69 @@ test('bundled registration refuses a state path where it cannot create its folde
   fs.writeFileSync(stateRoot, 'existing data');
   refused(await runCanonicalOperation(route, 'register', request));
   assert.equal(fs.readFileSync(stateRoot, 'utf8'), 'existing data');
+});
+
+async function observedPublication(stateRoot, args, fault = '', traceRoot = stateRoot) {
+  const trace = path.join(traceRoot, 'flush-trace-779');
+  const result = await executeFile(process.execPath, [
+    '--require', path.join(__dirname, 'helpers', 'packaged-question-flush.cjs'),
+    bundled, ...args, '--state-root', stateRoot
+  ], { ...process.env, HOME: stateRoot, QUESTION_FLUSH_TRACE: trace, QUESTION_FLUSH_FAULT: fault },
+  AbortSignal.timeout(5000), 4096);
+  const calls = fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').trim().split('\n') : [];
+  fs.rmSync(trace, { force: true });
+  return { ...result, payload: JSON.parse(result.stdout), calls: [...calls, 'return'] };
+}
+
+function observedSettlement(stateRoot, question, fault = '', selected = 'keep') {
+  return observedPublication(stateRoot, ['settle', '--qid', question.qid,
+    '--generation', question.question_generation, '--target', question.target,
+    '--selected', selected, '--provenance', 'discord:click'], fault);
+}
+
+const publication = ['write', 'flush:file', 'flush:stage', 'rename', 'flush:parent', 'return'];
+
+test('bundled settlement flushes the record and both directories before reporting a winner', async t => {
+  const { route, stateRoot } = await setup(t);
+  const question = await register(route);
+  fs.mkdirSync(route.paths.answerDir, { mode: 0o700 });
+  const saved = await observedSettlement(stateRoot, question);
+  assert.equal(saved.exitCode, 0, saved.stderr);
+  assert.equal(saved.payload.outcome, 'won');
+  assert.deepEqual(saved.calls, publication);
+});
+
+for (const fault of ['file', 'stage', 'parent']) {
+  test(`bundled settlement can retry after a ${fault} flush error`, async t => {
+    const { route, stateRoot } = await setup(t);
+    const question = await register(route);
+    fs.mkdirSync(route.paths.answerDir, { mode: 0o700 });
+    const failed = await observedSettlement(stateRoot, question, fault);
+    assert.equal(failed.payload.error?.code, 'QUESTION_STORAGE_ERROR');
+    assert.equal(failed.exitCode, 1);
+    assert.deepEqual(failed.calls, [...publication.slice(0, publication.indexOf(`flush:${fault}`) + 1), 'return']);
+    const published = fault === 'parent';
+    const key = `${question.qid}-${question.question_generation}`;
+    assert.equal(fs.existsSync(path.join(route.paths.answerDir, key)), published);
+    const retried = await observedSettlement(stateRoot, question, '', published ? 'drop' : 'keep');
+    assert.equal(retried.exitCode, 0, retried.stderr);
+    assert.equal(retried.payload.outcome, published ? 'lost' : 'won');
+    assert.deepEqual(retried.calls, published ? ['flush:parent', 'return'] : publication);
+    assert.equal((await read(route, question)).answer.answer, 'keep');
+  });
+}
+
+test('first registration and settlement flush the ancestors that name the new directories', async t => {
+  const { route, stateRoot } = await setup(t);
+  const home = path.dirname(stateRoot);
+  const question = await observedPublication(stateRoot, ['register', '--namespace', request.namespace,
+    '--request-id', request.requestId, '--target', request.target, '--head', request.head,
+    '--question', request.question, '--menu', '["keep","drop"]'], '', home);
+  assert.equal(question.exitCode, 0, question.stderr);
+  assert.deepEqual(question.calls, ['flush:decision-questions', 'flush:override', `flush:${path.basename(home)}`,
+    ...publication]);
+  const answer = await observedSettlement(stateRoot, question.payload);
+  assert.equal(answer.exitCode, 0, answer.stderr);
+  assert.deepEqual(answer.calls, ['flush:decision-questions', ...publication]);
+  assert.equal((await read(route, question.payload)).answer.answer, 'keep');
 });

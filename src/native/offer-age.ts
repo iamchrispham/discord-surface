@@ -1,5 +1,5 @@
-const DISCORD_EPOCH_MS = 1420070400000;
-const MAX_SNOWFLAKE = (1n << 64n) - 1n;
+import { discordSnowflakeTimestamp } from '../discord-snowflake';
+
 const MINUTE_MS = 60_000;
 const HOUR_MS = 60 * MINUTE_MS;
 const DAY_MS = 24 * HOUR_MS;
@@ -21,10 +21,8 @@ function elapsedText(ageMs: number): string {
 }
 
 export function offerAgeLine(id: string, repeatOffer = false, now: () => number = Date.now): string | null {
-  if (typeof id !== 'string' || !/^[1-9]\d{0,19}$/.test(id)) return null;
-  const snowflake = BigInt(id);
-  if (snowflake > MAX_SNOWFLAKE || (snowflake >> 22n) === 0n) return null;
-  const sentAt = DISCORD_EPOCH_MS + Number(snowflake >> 22n);
+  const sentAt = discordSnowflakeTimestamp(id);
+  if (sentAt === null) return null;
   const ageMs = now() - sentAt;
   if (!Number.isFinite(ageMs) || (!repeatOffer && ageMs <= 10 * MINUTE_MS)) return null;
   const offer = repeatOffer ? 'repeat offer' : 'first offer';
