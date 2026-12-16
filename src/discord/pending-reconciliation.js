@@ -10,13 +10,9 @@ const { nativeOwnerKey, ownerHoldCovers, ownerHoldKey, ownerHoldScope, ownerRout
 
 function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STATES, CODEX_VALIDATION_KINDS, recoveryKind, waitForRecoveryOperation, startReconciliationLookup, recoveryFetch, attachReconciliationWaiter, storeReconciliationSnapshot, hasReconciliationLookup, assertPublicThread, storedChannelMatches, conductorMarkerMatchesTopic, DISPATCH_OUTCOMES }) {
   return {
-    async reconcilePending(before, signal, readyOnly = false, channelIds = null, messageIds = null, onClaudeHandover, qualifiedThread = null, reportDeliveryFailure) {
+    async reconcilePending(before, signal, readyOnly = false, channelIds = null, messageIds = null, onClaudeHandover, qualifiedThread = null) {
       const readWorkMessage = messageId => readMessageForWork(this.state, messageId, { logger: this.logger });
       const getWorkMessage = messageId => readWorkMessage(messageId).message;
-      const markDeliveryUnavailable = (message, error) => {
-        const failure = this.markThreadDeliveryUnavailable(message, error);
-        if (failure) reportDeliveryFailure?.(failure);
-      };
       const deadline = Date.now() + this.recoveryTimeoutMs;
       const passLifecycle = this.lifecycleEpoch;
       const passConnectionEpoch = this.connectionEpoch;
@@ -252,7 +248,7 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
             releaseLookupWaiter?.();
             return this.state.recoveryCandidates(before).filter(allowed);
           }
-          if (channelFetchStarted || waiterAttached) markDeliveryUnavailable(message, error);
+          if (channelFetchStarted || waiterAttached) this.markThreadDeliveryUnavailable(message, error);
           const scope = block(message);
           if (recoveryKind(error) === CODEX_VALIDATION_KINDS.DEADLINE && waiterAttached) {
             lookupAbandoned = true;
@@ -284,7 +280,7 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
         }
         if (!channel) {
           const error = new Error('Discord channel is unavailable during recovery');
-          markDeliveryUnavailable(message, error);
+          this.markThreadDeliveryUnavailable(message, error);
           block(message);
           this.state.markObservationUnavailable(message.id, error);
           continue;
@@ -292,7 +288,7 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
         if (message.deliveryChannelId && message.deliveryChannelId !== message.channelId) {
           try { assertPublicThread(channel, this.state.getBinding(message.channelId), message.deliveryChannelId, this.client.user); }
           catch (error) {
-            markDeliveryUnavailable(message, error);
+            this.markThreadDeliveryUnavailable(message, error);
             block(message);
             continue;
           }

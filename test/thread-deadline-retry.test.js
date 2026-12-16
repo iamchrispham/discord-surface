@@ -9,6 +9,7 @@ const { GATEWAY_CAPABILITIES } = require('../src/cli');
 const { createRecoveryCommands } = require('../src/cli/recovery-commands');
 const { createRuntimeLifecycle } = require('../src/cli/runtime-lifecycle');
 const { HANDOFF_INITIAL_DELAY_MS } = require('../src/discord/recovery-handoff');
+const { recoveryFetch } = require('../src/discord/recovery-fetch');
 const { publishThreadDeadlineRetries, threadDeadlineStatus } = require('../src/cli/thread-deadline-status');
 const { fixture } = require('./helpers/intake-recovery-fixture');
 
@@ -343,23 +344,19 @@ test('every deadline try ending assigns the next read or completes delivery', as
       f.gateway.fetchHistory = readHistory;
       const reconcile = f.gateway._reconcilePending;
       const pending = kind === 'pending';
+      const failure = kind === 'deadline'
+        ? Object.assign(new Error('delivery lookup timed out'), { recoveryKind: 'deadline' })
+        : await recoveryFetch(async () => { throw Object.assign(new Error('lookup failed'), { status: 503 }); }).catch(error => error);
       let recorded = false;
       t.mock.method(f.gateway, '_reconcilePending', async function (...args) {
         if (recorded || !args[3]?.includes(THREAD)) return reconcile.apply(this, args);
         recorded = true;
-        if (kind === 'HTTP 503') {
-          f.fail({ id: THREAD, kind: 'channel', status: 503 });
-          args[6] = null;
-          try { return await reconcile.apply(this, args); }
-          finally { f.fail(null); }
-        }
         if (pending) {
           f.state.markThreadBoundary(THREAD, 'pending', 'fixture coverage changed', null, null, f.state.getBinding(PARENT));
         } else {
           const message = f.state.getMessage(MESSAGES[0]);
           assert.ok(message);
-          f.gateway.markThreadDeliveryUnavailable(message,
-            Object.assign(new Error('delivery lookup timed out'), { recoveryKind: 'deadline' }));
+          f.gateway.markThreadDeliveryUnavailable(message, failure);
         }
         return [];
       });

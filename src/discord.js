@@ -2044,8 +2044,7 @@ class DiscordGateway {
     messageIds = null,
     onClaudeHandover,
     qualifiedThread = null,
-    approvedResendsOnly = false,
-    recoveryScope
+    approvedResendsOnly = false
   } = {}) {
     const lifecycleEpoch = this.lifecycleEpoch;
     const connectionEpoch = this.connectionEpoch;
@@ -2067,7 +2066,6 @@ class DiscordGateway {
     if (!this.ready && !allowPaused && !hasReadyBinding) throw new Error('Discord gateway is not ready for recovery');
     this.recoveryController = new AbortController();
     const controller = this.recoveryController;
-    const deliveryFailures = new Map();
     this.recoveryPromise = this._reconcilePending(
       cutoff,
       controller.signal,
@@ -2075,23 +2073,14 @@ class DiscordGateway {
       channelIds,
       messageIds,
       onClaudeHandover,
-      qualifiedThread,
-      failure => deliveryFailures.set(failure.boundary.threadId, failure)
+      qualifiedThread
     );
-    let ownedFailure;
-    let candidates;
-    try { candidates = await this.recoveryPromise; }
+    try { return await this.recoveryPromise; }
     finally {
       this.recoveryPromise = null;
       this.recoveryController = null;
-      if (deliveryFailures.size && !controller.signal.aborted && this.transportReady &&
-          this.isCurrentLifecycle(lifecycleEpoch) && connectionEpoch === this.connectionEpoch) {
-        ownedFailure = transportRecovery.handOffDeliveryFailures.call(this, deliveryFailures.values(), lifecycleEpoch, recoveryScope);
-      }
       this.scheduleHeldLiveCheckpoints();
     }
-    if (ownedFailure) throw ownedFailure;
-    return candidates;
   }
 
   _reconcilePending(before, signal, ...args) { return pendingReconciliation.reconcilePending.apply(this, arguments); }
