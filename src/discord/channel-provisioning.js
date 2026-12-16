@@ -158,7 +158,8 @@ async function ensureProvisionedChannel({ guild, provider, nativeId, categoryId,
   if (typeof conductorId !== 'string' || !conductorId || typeof repoKey !== 'string' || !repoKey) throw new Error('conductor identity is required for channel provisioning');
   if (typeof categoryId !== 'string' || !categoryId) throw new Error('categoryId is required');
   const marker = conductorMarker({ provider, nativeId, conductorId, repoKey, generation, readiness });
-  if (typeof guild.channels?.fetch === 'function') await guild.channels.fetch();
+  const type = requireInstalled('discord.js').ChannelType.GuildText;
+  const fetchedChannels = await guild.channels?.fetch?.();
   const channels = guild.channels?.cache ? [...guild.channels.cache.values()] : [];
   let adopted = false;
   let marked;
@@ -166,11 +167,17 @@ async function ensureProvisionedChannel({ guild, provider, nativeId, categoryId,
     const channel = typeof guild.channels.fetch === 'function' ? await guild.channels.fetch(channelId) : channels.find(item => item.id === channelId);
     if (!channel) throw new Error('requested adoption channel was not found');
     if (channel.parentId !== categoryId) throw new Error('requested adoption channel is outside the configured vendor category');
+    if (channel.topic == null || channel.topic === '') {
+      if (channel.type !== type) throw new Error('requested adoption channel must be a guild text channel');
+      const updatedChannel = await channel.setTopic(marker, 'Bind an explicitly selected native Discord surface');
+      if (updatedChannel?.topic !== marker) throw new Error('Discord did not confirm the requested channel topic');
+      return { channel: updatedChannel, created: false, adopted: true, marker };
+    }
     if (channel.topic !== marker) {
       const legacy = parseLegacyConductorMarker(channel.topic);
       const v2Match = legacy && conductorMarkerMatches(channel.topic, { provider, nativeId, conductorId, repoKey, generation: legacy.generation });
       const legacyMatch = legacyAdoptionTopic(channel.topic, provider, nativeId);
-      if (!v2Match && !legacyMatch) throw new Error('requested adoption channel metadata does not match the native identity');
+      if (!v2Match && !legacyMatch) throw new Error('requested adoption channel metadata does not match the native identity. Clear its topic or pick another channel.');
       if (!allowLegacy) throw new Error('legacy channel topic requires explicit --migrate-legacy-topic --channel-id');
       adopted = legacyMatch;
       return { channel, created: false, adopted, legacy: true, legacyMetadata: legacy || { version: 'v1', provider, nativeId, generation: null }, marker: channel.topic };
@@ -187,11 +194,18 @@ async function ensureProvisionedChannel({ guild, provider, nativeId, categoryId,
   if (legacyMarkers[0] && legacyMarkers[0].parentId !== categoryId) throw new Error('legacy provision marker exists under the wrong category');
   if (existing) throw new Error('existing static conductor marker requires explicit --channel-id adoption');
   if (legacyMarkers[0]) throw new Error('existing legacy conductor marker requires explicit --channel-id adoption');
-  if (!allowCreate) throw new Error('provision intent is unresolved and has no reconciled Discord channel; use explicit --channel-id adoption before retrying');
-  const type = requireInstalled('discord.js').ChannelType.GuildText;
   const presentationName = typeof taskName === 'string' && taskName ? taskName : `${provider}-${nativeId.slice(0, 8)}`;
+  const name = presentationName.slice(0, 100);
+  const storedName = name.toLowerCase().replaceAll(' ', '-');
+  const sameName = [...(fetchedChannels?.values?.() ?? channels)].filter(channel =>
+    channel.type === type && channel.parentId === categoryId && channel.name === storedName);
+  if (sameName.length) {
+    const existingChannels = sameName.map(channel => `#${channel.name} (--channel-id ${channel.id})`).join(', ');
+    throw new Error(`A text channel with that name already exists: ${existingChannels}. Rerun the same provision command with the --channel-id for the channel you want to bind.`);
+  }
+  if (!allowCreate) throw new Error('provision intent is unresolved and has no reconciled Discord channel; use explicit --channel-id adoption before retrying');
   const channel = await guild.channels.create({
-    name: presentationName.slice(0, 100),
+    name,
     type,
     parent: categoryId,
     topic: marker,

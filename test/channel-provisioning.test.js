@@ -1,0 +1,165 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const test = require('node:test');
+const { ChannelType, GatewayIntentBits } = require('discord.js');
+const discord = require('../src/discord');
+const { SurfaceState } = require('../src/state');
+const { conductorMarker } = require('../src/discord/channel-provisioning');
+
+const CATEGORY = 'codex-category';
+const GUILD = 'test-guild';
+const CHANNEL = '123456789012345678';
+const NATIVE = '9caa5d21-2169-429d-918b-5f08651b5dbd';
+const MARKER = conductorMarker({ provider: 'codex', nativeId: NATIVE, conductorId: 'test-conductor', repoKey: 'repo:test' });
+
+function fixture(t, initialChannels = [], { confirmTopic = true } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-787-provision-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const db = path.join(dir, 'surface.sqlite');
+  const state = new SurfaceState(db);
+  state.setConfig({ operatorId: 'operator', guildId: GUILD, secretFile: path.join(dir, 'unused'), codexCategoryId: CATEGORY });
+  state.close();
+
+  const creates = [];
+  const topicWrites = [];
+  const posts = [];
+  const printed = [];
+  const channels = new Map();
+  function channel(fields) {
+    return {
+      id: CHANNEL,
+      parentId: CATEGORY,
+      type: ChannelType.GuildText,
+      name: 'release-notes',
+      topic: null,
+      permissionsFor: () => ({ has: () => true }),
+      messages: { fetch: async () => [] },
+      async send(message) { posts.push(message); },
+      async setTopic(topic) {
+        topicWrites.push({ id: this.id, topic });
+        const updated = { ...this, topic: confirmTopic ? topic : this.topic };
+        channels.set(this.id, updated);
+        return updated;
+      },
+      ...fields
+    };
+  }
+  for (const fields of initialChannels) {
+    const existing = channel(fields);
+    channels.set(existing.id, existing);
+  }
+  const guild = { channels: {
+    cache: channels,
+    async fetch(id) { return id ? channels.get(id) : new Map(channels); },
+    async create(options) {
+      creates.push(options);
+      const created = channel({ id: '987654321098765432', parentId: options.parent, name: options.name, topic: options.topic });
+      channels.set(created.id, created);
+      return created;
+    }
+  } };
+
+  class FakeClient {
+    user = { id: 'test-bot' };
+    guilds = { fetch: async () => guild };
+    async login() {}
+    async destroy() {}
+  }
+  const commandPath = require.resolve('../src/cli/provision-commands');
+  const useClient = t.mock.method(discord, 'requireInstalled', () => ({ Client: FakeClient, GatewayIntentBits }));
+  const readToken = t.mock.method(discord, 'readSecret', () => 'fixture-token');
+  let createProvisionCommands;
+  try {
+    ({ createProvisionCommands } = require(commandPath));
+  } finally {
+    delete require.cache[commandPath];
+    readToken.mock.restore();
+    useClient.mock.restore();
+  }
+
+  const { provisionInternal } = createProvisionCommands({
+    required: (args, key) => args[key],
+    openState: () => ({ state: new SurfaceState(db) }),
+    print: result => printed.push(result)
+  });
+  const provision = flags => provisionInternal({
+    provider: 'codex', 'native-id': NATIVE, 'conductor-id': 'test-conductor', 'repo-key': 'repo:test',
+    workspace: dir, 'task-name': 'Release Notes', ...flags
+  });
+  return { creates, topicWrites, posts, printed, channels, provision };
+}
+
+test('provision refuses a same-category name and tells the operator how to bind it', async t => {
+  const { creates, topicWrites, printed, provision } = fixture(t, [{}]);
+  const remedy = new RegExp(`#release-notes.*--channel-id ${CHANNEL}`);
+  await assert.rejects(provision(), remedy);
+  await assert.rejects(provision(), remedy);
+  assert.deepEqual(creates, []);
+  assert.deepEqual(topicWrites, []);
+  assert.deepEqual(printed, []);
+});
+
+test('provision still creates with the same name in another category or on a voice channel', async t => {
+  const { creates, printed, posts, provision } = fixture(t, [
+    { parentId: 'other-category' },
+    { id: '222222222222222222', type: ChannelType.GuildVoice }
+  ]);
+  await provision();
+  assert.equal(creates.length, 1);
+  assert.equal(creates[0].parent, CATEGORY);
+  assert.equal(creates[0].topic, MARKER);
+  assert.equal(printed[0].created, true);
+  assert.equal(printed[0].bound, true);
+  assert.deepEqual(posts, []);
+});
+
+test('explicit retry marks and binds an empty-topic channel without posting', async t => {
+  const { creates, topicWrites, posts, printed, provision } = fixture(t, [{ topic: '' }]);
+  await assert.rejects(provision(), /already exists/);
+  await provision({ 'channel-id': CHANNEL });
+  await provision();
+  assert.deepEqual(creates, []);
+  assert.deepEqual(topicWrites, [{ id: CHANNEL, topic: MARKER }]);
+  assert.equal(printed[0].created, false);
+  assert.equal(printed[0].adopted, true);
+  assert.equal(printed[0].marker, MARKER);
+  assert.equal(printed[0].binding.channelId, CHANNEL);
+  assert.equal(printed[1].binding.channelId, CHANNEL);
+  assert.deepEqual(posts, []);
+});
+
+test('explicit selection refuses an occupied topic and an empty non-text channel', async t => {
+  const occupied = 'Existing release instructions';
+  const other = '222222222222222222';
+  const { creates, topicWrites, printed, channels, provision } = fixture(t, [
+    { topic: occupied }, { id: other, type: ChannelType.GuildForum }
+  ]);
+  await assert.rejects(provision({ 'channel-id': CHANNEL }), /clear its topic or pick another channel/i);
+  await assert.rejects(provision({ 'channel-id': other }), /must be a guild text channel/);
+  assert.equal(channels.get(CHANNEL).topic, occupied);
+  assert.deepEqual(creates, []);
+  assert.deepEqual(topicWrites, []);
+  assert.deepEqual(printed, []);
+});
+
+test('explicit selection reuses a matching marker without rewriting it', async t => {
+  const { creates, topicWrites, posts, printed, provision } = fixture(t, [{ topic: MARKER }]);
+  await provision({ 'channel-id': CHANNEL });
+  assert.deepEqual(creates, []);
+  assert.deepEqual(topicWrites, []);
+  assert.equal(printed[0].binding.channelId, CHANNEL);
+  assert.equal(printed[0].created, false);
+  assert.equal(printed[0].adopted, false);
+  assert.deepEqual(posts, []);
+});
+
+test('provision keeps the binding inactive if the topic response does not confirm the marker', async t => {
+  const { printed, channels, provision } = fixture(t, [{}], { confirmTopic: false });
+  await assert.rejects(provision({ 'channel-id': CHANNEL }), /did not confirm the requested channel topic/);
+  assert.equal(channels.get(CHANNEL).topic, null);
+  assert.deepEqual(printed, []);
+});
