@@ -335,8 +335,15 @@ export async function dispatchAndObserve(
     // A stopping Gateway sends no notice, so a refusal then leaves the message for the next start to try.
     const counted = outcome.refusal !== undefined;
     const refused = outcome.refused === true || (outcome.refusal !== undefined && refusalsExhausted(state, message.id, outcome.refusal));
-    const failed = attempted && refused && options.stopping?.() !== true;
-    const stored = logRefused(untilStored(() => failed ? state.markDispatchFailed(message.id, error) : state.markNotSubmitted(message.id, error), options));
+    const unwrittenResend = claimed.refusedDispatchResend && (outcome.beforeWrite === true ||
+      (!options.dispatch && outcome.refused !== true && !counted && outcome.offerAddressRefused !== true));
+    const failed = attempted && refused && !unwrittenResend && options.stopping?.() !== true;
+    const refusal = claimed.claimReceiptId !== undefined && (unwrittenResend || (attempted && (outcome.refused === true || counted)))
+      ? { claimReceiptId: claimed.claimReceiptId, logger: options.logger, ...(unwrittenResend ? { unwrittenResend } : {}) }
+      : undefined;
+    const stored = logRefused(failed
+      ? untilStored(() => state.markDispatchFailed(message.id, error, refusal), options)
+      : untilStored(() => state.markNotSubmitted(message.id, error, refusal), options));
     const marked = stored instanceof Promise ? await stored : stored;
     return reportOutcome({
       status: DISPATCH_STATUSES.NOT_SUBMITTED,

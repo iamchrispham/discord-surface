@@ -250,6 +250,13 @@ Reviewed, never-dispatched custody:
 Records a rejected disposition while preserving the original message and receipts.
 Refuses attempted or ambiguous native custody. This is not an execution acknowledgment.
 
+Explicit resend after an acknowledged message's latest dispatch was refused:
+  recover --message-id <id> --resolution resend_refused --dispatch-number <n>
+
+Allows one more write of the same message. A confirmed pre-write failure retries on the
+normal schedule. An unknown outcome spends the approval. The session may already have
+acted on the message. Copy the command from status to keep any --state-dir and --db flags.
+
 Courier recovery:
   recover --courier-message-id <id> --courier-attempt-id <id>
 
@@ -380,11 +387,17 @@ async function compactStoreCommand(args) {
   print(await compactStore({ dbPath: paths.db, swap: args.swap === true, gatewayStatus: () => gatewayProcessStatus(paths) }));
 }
 
+function statusStoreFlags(args) {
+  return ['state-dir', 'db'].filter(flag => typeof args[flag] === 'string')
+    .map(flag => ` --${flag}='${args[flag].replaceAll("'", "'\\''")}'`).join('');
+}
+
 function status(args) {
   const { deletedDecisionStatus } = require('./state/decision-failure-notice');
   if (Object.hasOwn(args, 'all') && args.all !== true) throw new Error('--all takes no value');
   const messageId = Object.hasOwn(args, 'message-id') ? required(args, 'message-id') : null;
   if (messageId && args.all) throw new Error('--message-id and --all cannot be used together');
+  const storeFlags = statusStoreFlags(args);
   const { state } = openState(args);
   try {
     if (messageId) {
@@ -396,13 +409,26 @@ function status(args) {
       const { readLateNativeEvidence } = require('../dist/state/not-submitted-evidence');
       const { MESSAGE_RECOVERY_RESOLUTIONS } = require('./state/message-recovery-resolutions');
       const evidence = readLateNativeEvidence(state, message);
+      const refusal = state.latestAcknowledgedDispatchRefusal(message);
+      const canResend = refusal && messageState === MESSAGE_STATES.SUBMITTED && !answerDelivery &&
+        state.currentMessageBinding(message).current && !state.hasCourierForwardClaim(messageId);
+      const latestDispatchRefusal = refusal && {
+        dispatchNumber: refusal.dispatchNumber, reason: refusal.reason, acknowledged: true,
+        ...(canResend ? {
+          resendCommand: `discord-surface recover --message-id ${messageId} --resolution ${MESSAGE_RECOVERY_RESOLUTIONS.RESEND_REFUSED} --dispatch-number ${refusal.dispatchNumber}${storeFlags}`
+        } : {})
+      };
       const uncertainty = held?.holdReleasedAt ? { holdReleasedAt: held.holdReleasedAt, uncertainNotice: held } : held && { held };
       return print({ messageId, state: messageState, delivered: messageState === MESSAGE_STATES.REPLIED && Boolean(replyMessageId), replyMessageId,
         ...(evidence ? { lateNativeEvidence: { resolution: MESSAGE_RECOVERY_RESOLUTIONS.NOT_SUBMITTED, evidence } } : {}),
+        ...(latestDispatchRefusal ? { latestDispatchRefusal } : {}),
         ...uncertainty, ...(answerDelivery ? { answerDelivery } : {}) });
     }
     const { config, readiness, bindings, held, heldSessions, releasedUncertain, endedFailureNotices,
       failedDeletedDecisionAnswers, endedDeletedDecisionAnswers, setAsideMessages, window, messages, receipts, courierDeliveries } = state.statusHistory({ all: args.all === true });
+    if (storeFlags && readiness.refusedThreads) {
+      for (const thread of readiness.refusedThreads) thread.recoverCommand += storeFlags;
+    }
     const { listUnfinishedTownHalls } = require('../dist/state/town-hall-journal/progress');
     const { StateCorruptError, discordNonce } = require('./state');
     const townHallBroadcasts = listUnfinishedTownHalls({ StateCorruptError, BindingError, discordNonce }, state, MESSAGE_STATES, Date.now());
@@ -474,8 +500,9 @@ async function decisionPresent(args, dependencies = {}) {
       "Its schema version is not this release's. Run decision-present from the release that runs this store's Gateway, or start this release's Gateway once to migrate an older store."]
   ]);
   let state;
+  let paths;
   try {
-    ({ state } = openState(args, { requireCurrentSchema: true }));
+    ({ state, paths } = openState(args, { requireCurrentSchema: true }));
   } catch (error) {
     const nextStep = error instanceof StateCorruptError && storeNextSteps.get(error.message);
     if (nextStep) throw new StateCorruptError(`${error.message}. ${nextStep}`, { cause: error });
@@ -492,6 +519,7 @@ async function decisionPresent(args, dependencies = {}) {
       canonical: {
         ...(args['canonical-cli'] ? { executable: required(args, 'canonical-cli') } : {}),
         ...(args['canonical-state-root'] ? { stateRoot: required(args, 'canonical-state-root') } : {}),
+        adapterStateDir: paths.stateDir,
         environment: dependencies.environment || process.env
       },
       fetchImpl: dependencies.fetchImpl,

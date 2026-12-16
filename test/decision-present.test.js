@@ -168,8 +168,9 @@ for (const [name, prepare, expected] of [
     await assert.rejects(presentDecision(lookupArgs(f, { ...f.canonical, executable })), error => {
       assert.ok(error.message.includes(executable), error.message);
       assert.ok(error.message.includes(expected), error.message);
-      assert.match(error.message, /Install the question module separately/);
-      assert.match(error.message, /~\/\.claude\/skills\/phone-notify\/scripts\/tg-canonical\.mjs/);
+      assert.match(error.message, /The package includes a question module for decision-present/);
+      assert.match(error.message, /Restore the selected file/);
+      assert.match(error.message, /decision-questions\/.*--canonical-state-root/);
       assert.match(error.message, /--canonical-cli/);
       assert.doesNotMatch(error.message, /private module error/);
       return true;

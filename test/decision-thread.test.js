@@ -1404,6 +1404,7 @@ test('696 every message recovery resolution preserves each deleted answer outcom
     [HOLD_RELEASE.resolution]: [],
     failed: [],
     not_executed: ['--native-id', NATIVE_ID, '--generation', '1', '--evidence-scope', 'fixture'],
+    resend_refused: ['--dispatch-number', '2'],
     reply_sent: ['--part-index', '0', '--reply-message-id', '12345'],
     reply_not_sent: []
   };

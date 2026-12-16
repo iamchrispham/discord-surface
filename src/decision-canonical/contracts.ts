@@ -71,6 +71,7 @@ export interface CanonicalRoute {
 export interface CanonicalRouteOptions {
   readonly executable?: string;
   readonly stateRoot?: string;
+  readonly adapterStateDir?: string;
   readonly environment?: NodeJS.ProcessEnv;
   readonly signal?: AbortSignal;
   readonly maxOutputBytes?: number;
