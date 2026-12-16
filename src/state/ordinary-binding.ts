@@ -303,7 +303,7 @@ export function createOrdinaryBindingHandlers(
       if (!existing.active && !state.hasUnboundReceipt(channelId, fromGeneration)) {
         throw new BindingError('ordinary handoff tombstone has no matching unbind receipt');
       }
-      if (state.hasUnresolved(channelId) || state.hasUnresolvedBindingPost(channelId)) {
+      if (state.hasUnresolved(channelId, state.unreadableAcceptedMessageIds(channelId)) || state.hasUnresolvedBindingPost(channelId)) {
         throw new UnresolvedWorkError('cannot handoff while work is unresolved');
       }
       state.assertNativeOwnerFree(PROVIDERS.CODEX, nativeId, channelId);
@@ -323,7 +323,8 @@ export function createOrdinaryBindingHandlers(
           if (!current.active && !state.hasUnboundReceipt(channelId, fromGeneration)) {
             throw new BindingError('ordinary handoff tombstone has no matching unbind receipt');
           }
-          if (state.hasUnresolved(channelId) || state.hasUnresolvedBindingPost(channelId)) {
+          const setAsideMessageIds = state.unreadableAcceptedMessageIds(channelId);
+          if (state.hasUnresolved(channelId, setAsideMessageIds) || state.hasUnresolvedBindingPost(channelId)) {
             throw new UnresolvedWorkError('cannot handoff while work is unresolved');
           }
           state.assertNativeOwnerFree(PROVIDERS.CODEX, nativeId, channelId);
@@ -350,6 +351,7 @@ export function createOrdinaryBindingHandlers(
             .run(input.nativeId, input.workspace, input.sessionRoot, READINESS.PENDING, generation, updatedAt, channelId,
               PROVIDERS.CODEX, fromGeneration, fromNativeId, existing.active ? 1 : 0);
           endTownHallHoldsForBinding(state, current, TOWN_HALL_HOLD_END.HANDOFF);
+          const disposition = state.endSetAsideMessagesForBinding(current, setAsideMessageIds);
           state.db.prepare("UPDATE intake_watermarks SET state='pending', detail=?, gap_from=NULL, gap_to=NULL, updated_at=? WHERE channel_id=?")
             .run('ordinary handoff; intake recovery reopened', updatedAt, channelId);
           state.receipt(null, ORDINARY_RECEIPT_KINDS.HANDOFF, {
@@ -363,7 +365,8 @@ export function createOrdinaryBindingHandlers(
             workspace: input.workspace, generation, sessionRoot: input.sessionRoot,
             sessionId: identity.sessionId, threadId: identity.threadId
           });
-          return state.getBinding(channelId);
+          const binding = state.getBinding(channelId);
+          return binding && { ...binding, ...disposition };
         });
         state.ordinaryHandoffPauses.delete(channelId);
         state.ordinaryHandoffPauseSnapshots?.delete(channelId);

@@ -36,7 +36,7 @@ const TRANSPORT_RECEIPT_KINDS = new Set([
   CUSTODY_RECEIPT_KINDS.TRANSPORT_OUTCOME
 ]);
 
-const EVIDENCE_KEYS = Object.freeze(['messages', 'receipts', 'replyParts', 'enrollments', 'publications']);
+const EVIDENCE_KEYS = Object.freeze(['messages', 'receipts', 'replyParts', 'enrollments', 'publications', 'setAside']);
 
 function parseStrict(detail) {
   if (typeof detail !== 'string') return null;
@@ -62,8 +62,13 @@ function createConductorCustodyHandlers({
   // Same query shape for both the snapshot and the in-transaction re-read. Every
   // value is a bound parameter; nothing is string-interpolated.
   function readChannelEvidence(state, channelId) {
+    const setAside = state.unreadableAcceptedMessageIds(channelId);
+    const messages = state.db.prepare(`SELECT * FROM messages WHERE channel_id=?
+      AND NOT EXISTS (SELECT 1 FROM json_each(?) WHERE value=messages.discord_id) ORDER BY rowid`);
+    // An ended message can still have a generation outside JavaScript's safe integer range.
+    messages.setReadBigInts(true);
     return {
-      messages: state.db.prepare('SELECT * FROM messages WHERE channel_id=? ORDER BY rowid').all(channelId),
+      messages: messages.all(channelId, JSON.stringify(setAside)),
       receipts: state.db.prepare(`SELECT r.* FROM receipts r
         JOIN messages m ON m.discord_id=r.discord_id
         WHERE m.channel_id=? AND r.kind<>? ORDER BY r.id`).all(channelId, LATE_DECISION_ACCEPT),
@@ -71,7 +76,8 @@ function createConductorCustodyHandlers({
         JOIN messages m ON m.discord_id=p.discord_id
         WHERE m.channel_id=? ORDER BY p.discord_id, p.part_index`).all(channelId),
       enrollments: state.db.prepare('SELECT * FROM thread_enrollments WHERE parent_channel_id=? ORDER BY thread_id').all(channelId),
-      publications: state.db.prepare('SELECT * FROM topic_publications WHERE channel_id=? ORDER BY request_id').all(channelId)
+      publications: state.db.prepare('SELECT * FROM topic_publications WHERE channel_id=? ORDER BY request_id').all(channelId),
+      setAside
     };
   }
 
@@ -89,11 +95,12 @@ function createConductorCustodyHandlers({
 
   function serializeEvidence(evidence) {
     return {
-      messages: JSON.stringify(evidence.messages),
+      messages: JSON.stringify(evidence.messages, (_, value) => typeof value === 'bigint' ? JSON.rawJSON(value.toString()) : value),
       receipts: JSON.stringify(evidence.receipts),
       replyParts: JSON.stringify(evidence.replyParts),
       enrollments: JSON.stringify(evidence.enrollments.map(projectEnrollment)),
-      publications: JSON.stringify(evidence.publications)
+      publications: JSON.stringify(evidence.publications),
+      setAside: JSON.stringify(evidence.setAside)
     };
   }
 
@@ -273,7 +280,8 @@ function createConductorCustodyHandlers({
       throw new StaleGenerationError('conductor custody transfer target changed');
     }
     assertChannelCustodySettled(state, request);
-    const live = serializeEvidence(readChannelEvidence(state, request.channelId));
+    const evidence = readChannelEvidence(state, request.channelId);
+    const live = serializeEvidence(evidence);
     for (const key of EVIDENCE_KEYS) {
       if (live[key] !== snapshot.serialized[key]) refuse();
     }
@@ -290,7 +298,7 @@ function createConductorCustodyHandlers({
       // order, inside the one existing handoffConductor transaction.
       state.receipt(candidate.discordId, TRANSFER_RECEIPT_KIND, transferDetail(request, candidate, snapshot));
     }
-    return snapshot.candidates.length;
+    return evidence.setAside;
   }
 
   function transferDetail(request, candidate, snapshot) {

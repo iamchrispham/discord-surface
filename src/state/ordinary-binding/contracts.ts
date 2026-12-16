@@ -120,7 +120,9 @@ export interface OrdinaryBindingState {
   isOrdinaryBindingRecord(binding: OrdinaryBindingRecord | null): binding is OrdinaryBindingRecord;
   isOrdinaryBinding(binding: OrdinaryBindingRecord | null): binding is OrdinaryBindingRecord;
   transaction<T>(operation: () => T): T;
-  hasUnresolved(channelId: string): boolean;
+  unreadableAcceptedMessageIds(channelId: string): string[];
+  hasUnresolved(channelId: string, setAsideMessageIds?: string[]): boolean;
+  endSetAsideMessagesForBinding(binding: OrdinaryBindingRecord, messageIds: string[]): { setAsideMessageCount?: number };
   hasUnresolvedBindingPost(channelId: string): boolean;
   hasUnresolvedOrdinaryPost?(channelId: string): boolean;
   listThreadEnrollments(parentChannelId?: string | null): ThreadEnrollment[];
@@ -179,6 +181,7 @@ export interface OrdinaryHandoffInput {
 
 export interface OrdinaryHandoffResult extends OrdinaryBindingRecord {
   handoffReconciled?: boolean;
+  setAsideMessageCount?: number;
 }
 
 export interface OrdinaryBindingHandlers {
