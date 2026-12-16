@@ -350,6 +350,52 @@ for (const fault of [undefined, 'failure notices']) {
   });
 }
 
+test('settled notice cleanup retries without delaying either notice', async t => {
+  const tick = clock(t);
+  const failed = { id: '100', channelId: '10', provider: 'codex' };
+  const uncertain = { id: '200', channelId: '20', provider: 'codex' };
+  const owed = new Map([[failed.id, failed], [uncertain.id, uncertain]]);
+  const cleanupTimes = [];
+  const sent = [];
+  const work = [];
+  const logs = [];
+  const followUp = createNotSubmittedFollowUp({
+    state: {
+      closeSettledNoticeRetries() {
+        cleanupTimes.push(Date.now());
+        if (cleanupTimes.length === 1) failure();
+      },
+      listOwedFailureNotices: () => owed.has(failed.id) ? [failed] : [],
+      listOwedUncertainNotices: () => owed.has(uncertain.id) ? [uncertain] : [],
+      listUncertainHolds: () => [{ holdId: 'hold' }],
+      getMessage: id => owed.get(id),
+      beginNotSubmittedNotice: (id, { holdId }) => ({ started: true, nonce: id, holdId }),
+      recordNotSubmittedNoticeOutcome(id, status) {
+        if (status === 'sent') owed.delete(id);
+      }
+    },
+    canSendNotice: () => true, stopping: () => false,
+    track: promise => work.push(promise), logger: line => logs.push(line),
+    async send(message, { uncertain: isUncertain }) {
+      sent.push([message.id, Boolean(isUncertain), Date.now()]);
+      return { id: `notice-${message.id}` };
+    }
+  });
+  t.after(() => followUp.schedule.clear());
+
+  followUp.schedule.arm(1);
+  tick(1);
+  await Promise.all(work);
+  assert.deepEqual(sent, [['100', false, 1], ['200', true, 1]]);
+  assert.equal(owed.size, 0);
+  tick(59_999);
+  assert.deepEqual(cleanupTimes, [1]);
+  tick(1);
+  assert.deepEqual(cleanupTimes, [1, 60_001]);
+  assert.equal(sent.length, 2);
+  assert.deepEqual(logs, ['delivery notice retry cleanup callback failed: injected failure']);
+});
+
 test('answer notice retry remains armed after a failed read', t => {
   const tick = clock(t);
   const trace = jobs();

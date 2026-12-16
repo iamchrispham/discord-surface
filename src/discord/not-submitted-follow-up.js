@@ -99,7 +99,11 @@ function createNotSubmittedFollowUp({
   const readUncertainNotices = () => readNoticeRows(unreadable => state.listOwedUncertainNotices(unreadable));
 
   function drainNotices() {
-    state.closeSettledNoticeRetries();
+    const cleaned = guardListener('delivery notice retry cleanup', () => {
+      state.closeSettledNoticeRetries();
+      return true;
+    }, logger)();
+    if (!cleaned) schedule.retryRead();
     const failed = guardListener('delivery notice retry failure read', readFailureNotices, logger)();
     for (const message of failed ?? []) {
       const attempted = guardListener(`delivery notice retry failure ${message.id}`, () => {

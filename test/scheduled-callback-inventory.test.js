@@ -325,6 +325,7 @@ const GUARDED_SITES = {
   'Discord thread delete notice ${message.id}': 'a failed resend leaves its durable notice owed',
   'deferred handoff recovery read ${channelId}': 'the pending handoff poll can rediscover this channel',
   'deferred handoff recovery channel ${channelId}': 'the pending handoff poll and recovery hand-off retain their retry roles',
+  'delivery notice retry cleanup': 'the existing retry runs cleanup again while both notice reads still run',
   'delivery notice retry failure read': 'the failed read already armed its retry',
   'delivery notice retry uncertain read': 'the failed read already armed its retry',
   'delivery notice retry failure ${message.id}': 'the retry re-reads the failed notice debt',
