@@ -1,6 +1,6 @@
 'use strict';
 
-const { scheduleTimeout } = require('../scheduled-callback');
+const { guardListener, scheduleTimeout } = require('../scheduled-callback');
 const { caughtError } = require('./recovery-fetch');
 const { retryPendingThread } = require('./pending-thread-retry');
 const { hasRefusedReturnDeadline } = require('../../dist/state/thread-enrollment/refusals');
@@ -19,7 +19,7 @@ function createLiveCheckpointHandlers({
   recoverThread
 }) {
   return {
-    beginLiveCheckpoint(triggeredCounts = new Map(), { allowPendingRecovery = true } = {}) {
+    beginLiveCheckpoint(triggeredCounts = new Map(), { allowPendingRecovery = true, failedRetryCounts } = {}) {
         if (this.liveCheckpointPromise || this.stopping || this.recoveryPromise) return;
         const controller = new AbortController();
         const epoch = this.lifecycleEpoch;
@@ -100,6 +100,11 @@ function createLiveCheckpointHandlers({
             } catch (error) {
               // A read failed after this pass took the counts, so they go to the retry instead of being dropped.
               const held = new Map([...triggeredCounts].filter(([channelId]) => !advancedChannels.has(channelId)));
+              for (const channelId of failedRetryCounts?.keys() ?? []) {
+                if (this.liveCheckpointRetryChannels?.has(channelId)) continue;
+                const count = this.liveIntakeCounts.get(channelId) || 0;
+                if (count >= this.liveCheckpointThreshold) held.set(channelId, count);
+              }
               for (const [channelId, count] of [...deferredCounts, ...immediateCounts]) held.set(channelId, Math.max(held.get(channelId) || 0, count));
               this.scheduleLiveCheckpointRetry(held);
               throw error;
@@ -130,22 +135,24 @@ function createLiveCheckpointHandlers({
           this.liveCheckpointRetryChannels = null;
           if (this.stopping || this.recoveryPromise || this.liveCheckpointPromise) return;
           const retryCounts = new Map();
-          try {
-            for (const channelId of channels) {
-              if (!this.state.getMessageRoute(channelId)?.binding.active) continue;
-              if (this.isPreAdoptionRetryableThread(channelId)) continue;
-              const count = this.liveIntakeCounts.get(channelId) || 0;
-              if (count < this.liveCheckpointThreshold) continue;
+          const failedCounts = new Map();
+          for (const channelId of channels) {
+            const eligible = guardListener(`live checkpoint retry channel ${channelId}`, () =>
+              Boolean(this.state.getMessageRoute(channelId)?.binding.active) && !this.isPreAdoptionRetryableThread(channelId), this.logger)();
+            if (eligible === false) continue;
+            const count = this.liveIntakeCounts.get(channelId) || 0;
+            if (eligible === undefined) failedCounts.set(channelId, count);
+            else if (count >= this.liveCheckpointThreshold) {
               retryCounts.set(channelId, count);
               this.liveIntakeCounts.set(channelId, 0);
             }
-          } catch (error) {
-            // A failed read keeps these channels on the retry instead of dropping them.
-            this.scheduleLiveCheckpointRetry(new Map([...channels].map(channelId =>
-              [channelId, retryCounts.get(channelId) ?? this.liveIntakeCounts.get(channelId) ?? 0])));
-            throw error;
           }
-          if (retryCounts.size) this.beginLiveCheckpoint(retryCounts, { allowPendingRecovery: false });
+          if (failedCounts.size) this.scheduleLiveCheckpointRetry(failedCounts);
+          if (retryCounts.size) {
+            const options = { allowPendingRecovery: false };
+            if (failedCounts.size) options.failedRetryCounts = failedCounts;
+            this.beginLiveCheckpoint(retryCounts, options);
+          }
         }, retryDelay, this.logger);
         timer.unref?.();
         this.liveCheckpointRetryTimer = timer;

@@ -42,7 +42,7 @@ function createGatewayProcessInspection(cliFilename) {
     } catch { return false; }
   }
 
-  function gatewayProcessStatus(paths) {
+  function gatewayProcessStatus(paths, { includeThreadDeadlineRetries = false } = {}) {
     if (!fs.existsSync(paths.pid)) {
       return { state: 'stopped', pid: null, connection: 'unavailable', reason: 'pid-file-missing' };
     }
@@ -87,7 +87,9 @@ function createGatewayProcessInspection(cliFilename) {
       db: value.db,
       courierRouteId: typeof value.courierRouteId === 'string' ? value.courierRouteId : null,
       startedAt: value.startedAt,
-      capabilities: Array.isArray(value.capabilities) ? value.capabilities : []
+      capabilities: Array.isArray(value.capabilities) ? value.capabilities : [],
+      ...(includeThreadDeadlineRetries && Array.isArray(value.threadDeadlineRetries)
+        ? { threadDeadlineRetries: value.threadDeadlineRetries } : {})
     };
   }
 

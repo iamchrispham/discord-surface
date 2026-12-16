@@ -332,6 +332,7 @@ const messageIntakeHandlers = createMessageIntakeHandlers({
 });
 
 const messageDispatchHandlers = createMessageDispatchHandlers({ BindingError, StaleGenerationError, AuthorizationError, MESSAGE_STATES, READINESS, NATIVE_ACK_RECEIPT, DISPATCH_CLAIM_RECEIPT, LISTENER_REFUSAL_PREFIX, parseJson, safeDetail, now, legacyAgentRequestRoute,
+  RECONCILED_NOT_SUBMITTED: COURIER_RECEIPT_KINDS.RECONCILED_NOT_SUBMITTED,
   townHallJournalHandlers,
   recordAnswerHandOff: decisionHandlers.recordAnswerHandOff, recordRetiredDecisionClick: decisionHandlers.recordRetiredClick });
 
@@ -771,7 +772,8 @@ class SurfaceState {
   }
 
   _notifyThreadBoundaryTransition(previous, updated) {
-    if (previous && updated && previous.state !== updated.state) {
+    if (previous && updated && (previous.state !== updated.state ||
+      (updated.state === THREAD_STATES.UNAVAILABLE && previous.detail !== updated.detail))) {
       try { this.threadBoundaryObserver?.(previous, updated); } catch {}
     }
   }
@@ -1303,6 +1305,10 @@ class SurfaceState {
   currentMessageBinding(message) { return messageDispatchHandlers.currentMessageBinding.apply(this, arguments); }
 
   hasNativeAcknowledgment(message) { return messageDispatchHandlers.hasNativeAcknowledgment.apply(this, arguments); }
+
+  latestAcknowledgedDispatchRefusal(message) { return messageDispatchHandlers.latestAcknowledgedDispatchRefusal.apply(this, arguments); }
+
+  approveRefusedDispatchResend(messageId, dispatchNumber) { return messageDispatchHandlers.approveRefusedDispatchResend.apply(this, arguments); }
 
   hasMessageDispatchClaim(messageId) {
     return Boolean(this.db.prepare('SELECT 1 FROM receipts WHERE kind=? AND discord_id=? LIMIT 1')

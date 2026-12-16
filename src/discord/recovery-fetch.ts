@@ -1,5 +1,4 @@
-import { THREAD_STATES, type ThreadEnrollment, type ThreadState } from '../state/thread-enrollment';
-import { THREAD_REFUSAL_REASONS, type ThreadRefusalReason } from '../state/thread-enrollment/contracts';
+import { THREAD_STATES, THREAD_REFUSAL_REASONS, type ThreadEnrollment, type ThreadState, type ThreadRefusalReason } from '../state/thread-enrollment/contracts';
 
 const RETRYABLE_FETCH_PREFIX = 'Discord HTTP 503 during recovery: ';
 export const RECOVERY_DNS_MARKER_PREFIX = 'Discord DNS failure during recovery: ';
@@ -29,6 +28,7 @@ const LEGACY_DEADLINE_DETAILS = {
 
 export const RECOVERY_DEADLINE_MARKER_PREFIX = 'Discord recovery deadline: ';
 export const RECOVERY_RETRY_PENDING_PREFIX = 'Discord recovery retry pending: ';
+const RETRY_DEADLINE_SOURCE = 'recovery deadline';
 
 interface IntakeBoundaryLike {
   state?: string;
@@ -264,13 +264,17 @@ export function retryPendingBoundaryDetail(reason: string, boundary: RetryBounda
   if (boundary.detail?.startsWith(RECOVERY_DNS_MARKER_PREFIX)) source = 'DNS failure';
   else if (boundary.detail?.startsWith(RECOVERY_NETWORK_MARKER_PREFIX) || isLegacyNetworkBoundary(boundary)) source = 'network failure';
   else if (boundary.state === 'gap' && isLegacyDeadlineDetail(boundary.detail)) source = 'legacy recovery timeout';
-  else if (boundary.detail?.startsWith(RECOVERY_DEADLINE_MARKER_PREFIX)) source = 'recovery deadline';
+  else if (boundary.detail?.startsWith(RECOVERY_DEADLINE_MARKER_PREFIX)) source = RETRY_DEADLINE_SOURCE;
   return `${RECOVERY_RETRY_PENDING_PREFIX}${reason} after ${source}`;
 }
 
 export function isInterruptedRetryBoundary(boundary: RetryBoundaryLike | null | undefined): boolean {
   return boundary?.state === THREAD_STATES.PENDING &&
     boundary.detail?.startsWith(RECOVERY_RETRY_PENDING_PREFIX) === true;
+}
+
+export function isInterruptedDeadlineRetryBoundary(boundary: RetryBoundaryLike): boolean {
+  return isInterruptedRetryBoundary(boundary) && boundary.detail?.endsWith(` after ${RETRY_DEADLINE_SOURCE}`) === true;
 }
 
 // DNS failures stay unavailable at both lookup sites; the deadline split between them is deliberate.

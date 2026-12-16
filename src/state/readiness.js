@@ -25,7 +25,7 @@ function createReadinessHandlers({ parseJson, THREAD_STATES, MESSAGE_STATES, REC
         threadId: record.threadId, reason: record.reason, refusedAt: new Date(record.refusedAt).toISOString(),
         attempts: record.attempts, nextTryAt: exhausted ? null :
           new Date(Math.max(globalPause, nextRefusalTry(record, now, false, tick))).toISOString(),
-        recoverCommand: `recover --intake-channel-id ${record.threadId}`,
+        recoverCommand: `discord-surface recover --intake-channel-id ${record.threadId}`,
         ...(record.pendingReturn ? { returnDeadlineAttempts: record.returnDeadlineAttempts, returnRetriesExhausted: exhausted } : {})
       };
     });

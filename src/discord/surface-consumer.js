@@ -175,7 +175,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
   // Nothing is sent before the attempt is begun, so a cursor or begin write that never lands ends it not submitted,
   // and the store's error is the reason the message keeps.
   function notStoredBeforeAttempt(error) {
-    return { status: COURIER_OUTCOMES.NOT_SUBMITTED, error: caughtError(error) };
+    return { status: COURIER_OUTCOMES.NOT_SUBMITTED, error: caughtError(error), beforeWrite: true };
   }
 
   // A cursor stored at once returns at once, so a run whose store works keeps its timing.
@@ -223,7 +223,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
       if (unstored instanceof Promise) unstored = await unstored;
       if (unstored) return unstored;
       if (dispatchOptions.signal?.aborted) {
-        return { status: COURIER_OUTCOMES.NOT_SUBMITTED, error: courierDispatchError(COURIER_OUTCOMES.NOT_SUBMITTED) };
+        return notStoredBeforeAttempt(courierDispatchError(COURIER_OUTCOMES.NOT_SUBMITTED));
       }
     }
     let claimed;
@@ -334,7 +334,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
       } else if (isCodexWatcherNotice(durable)) {
         dispatchOverride = async () => ({
           status: COURIER_OUTCOMES.NOT_SUBMITTED,
-          error: new Error('Codex watcher notice requires a matching courier route')
+          error: new Error('Codex watcher notice requires a matching courier route'), beforeWrite: true
         });
       }
       let settleHandoff;

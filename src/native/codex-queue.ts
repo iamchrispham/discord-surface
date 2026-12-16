@@ -34,8 +34,9 @@ function stoppedBeforeWrite(message: string): CodexRunResult {
 }
 
 // A parsed error reply to our own request id: the server answered and queued nothing.
-function refused(method: string, error: RpcError): CodexRunResult {
-  return { status: DISPATCH_STATUSES.NOT_SUBMITTED, error: new Error(`Codex ${method} failed (${String(error.code)}): ${String(error.message)}`), refused: true };
+function refused(method: 'initialize' | 'thread/queue/add', error: RpcError): CodexRunResult {
+  return { status: DISPATCH_STATUSES.NOT_SUBMITTED, error: new Error(`Codex ${method} failed (${String(error.code)}): ${String(error.message)}`),
+    refused: true, ...(method === 'initialize' ? { beforeWrite: true } : {}) };
 }
 
 function signalGroup(pid: number | undefined, signal: NodeJS.Signals): void {

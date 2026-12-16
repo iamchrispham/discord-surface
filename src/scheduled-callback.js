@@ -4,6 +4,16 @@
 // callback that can reach the database runs behind this guard.
 const REPORT_INTERVAL_MS = 60_000;
 const reports = new WeakMap();
+const safeLoggers = new WeakSet();
+
+function safeLogger(logger) {
+  if (safeLoggers.has(logger)) return logger;
+  const log = line => {
+    try { logger(line); } catch {}
+  };
+  safeLoggers.add(log);
+  return log;
+}
 
 function defaultLogger(line) {
   process.stderr.write(`discord-surface: ${line}\n`);
@@ -64,4 +74,4 @@ function scheduleMicrotask(label, callback, logger) {
   queueMicrotask(guard(label, callback, logger));
 }
 
-module.exports = { REPORT_INTERVAL_MS, guardListener: guard, scheduleImmediate, scheduleInterval, scheduleMicrotask, scheduleTimeout };
+module.exports = { REPORT_INTERVAL_MS, guardListener: guard, safeLogger, scheduleImmediate, scheduleInterval, scheduleMicrotask, scheduleTimeout };

@@ -376,22 +376,25 @@ test('reopening the store halfway through a wait keeps the deadline and nonce', 
   assert.deepEqual(h.notices.map(notice => notice.nonce), Array(2).fill(h.notices[0].nonce));
 });
 
-test('a transient store error in the idle callback leaves notice work scheduled', async t => {
-  const h = harness(t, {}, ['200'], attempt => attempt === 1 ? 403 : 200);
-  makeNotice(h.state, '200');
+test('a failed notice read leaves its own retry scheduled while the other notice can post', async t => {
+  const h = harness(t, {}, ['200', '201'], () => Date.now() === START ? 403 : 200);
+  makeNotice(h.state, '200', true);
+  makeNotice(h.state, '201');
   const gateway = h.gateway();
   const lines = [];
   gateway.logger = line => lines.push(line);
   await h.pass(gateway);
+  assert.deepEqual([h.notices.length, h.failureNotices().length], [2, 1]);
   const read = h.state.listOwedFailureNotices;
   h.state.listOwedFailureNotices = () => { throw new Error('fixture store read failed'); };
   t.mock.timers.tick(60_000);
+  await settleNotices(gateway);
   assert.match(lines.join('\n'), /fixture store read failed/);
-  assert.equal(h.notices.length, 1);
+  assert.deepEqual([h.notices.length, h.failureNotices().length], [3, 1]);
   h.state.listOwedFailureNotices = read;
   t.mock.timers.tick(60_000);
   await settleNotices(gateway);
-  assert.equal(h.notices.length, 2);
+  assert.deepEqual([h.notices.length, h.failureNotices().length], [4, 2]);
 });
 
 test('stop cancels a due notice and does not spend another try', async t => {

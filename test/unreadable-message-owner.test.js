@@ -51,7 +51,7 @@ test('strict message reads are inventoried before they can enter a shared proces
     'state/courier-route/input.ts': 1,
     'state/courier-route/recovery.ts': 6,
     'state/interaction.ts': 3,
-    'state/message-dispatch.js': 16,
+    'state/message-dispatch.js': 18,
     'state/message-intake.js': 1,
     'state/message-read.js': 2,
     'state/message-recovery.js': 4,

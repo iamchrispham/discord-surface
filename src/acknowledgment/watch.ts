@@ -18,13 +18,18 @@ import {
 } from './receipts';
 import { createAcknowledgmentDelivery, expireUnwindowedRetry } from './delivery';
 
+const { safeLogger } = require('../../src/scheduled-callback') as {
+  safeLogger: (logger: (line: string) => void) => (line: string) => void;
+};
+
 // Node runs a setTimeout longer than this after 1 ms.
 const MAX_TIMER_MS = 2 ** 31 - 1;
 const ACK_WATCH_SETTLE_MS = 50;
 const ACK_DRAIN_MAX_BACKOFF_MS = 60_000;
 
 export function watchAcknowledgments({ state, send, deliver = createAcknowledgmentDelivery({ state, send }), onAcknowledged = null,
-  receiptObserver, logger = () => {}, watchFactory = fs.watch, rearmMs = 1000 }: AcknowledgmentWatchOptions): AcknowledgmentWatch {
+  receiptObserver, logger: log = () => {}, watchFactory = fs.watch, rearmMs = 1000 }: AcknowledgmentWatchOptions): AcknowledgmentWatch {
+  const logger = safeLogger(log);
   let closed = false;
   let timer: NodeJS.Timeout | null = null;
   let timerDueAt: number | null = null;
