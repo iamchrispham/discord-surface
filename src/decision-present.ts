@@ -25,8 +25,14 @@ export interface DecisionRequest extends CanonicalRegisterInput {
   generation: number;
 }
 
+interface ProducerConfig {
+  guildId: string;
+  operatorId: string;
+  decisionResearchButton?: string;
+}
+
 interface ProducerState {
-  requireConfig(): { guildId: string; operatorId: string };
+  requireConfig(): ProducerConfig;
   getBinding(channelId: string): DecisionBinding | null;
   getThreadEnrollment(threadId: string): { parentChannelId: string; guildId: string; active: boolean } | null;
   isOrdinaryBindingRecord(binding: DecisionBinding): boolean;
@@ -57,6 +63,10 @@ const { resolveDirectBinding } = require('../src/direct-post') as {
 const { discordNonce, READINESS } = require('../src/state') as {
   discordNonce(value: string, part: number): string;
   READINESS: Readonly<{ READY: Readiness }>;
+};
+const { DECISION_RESEARCH_BUTTON, effectiveDecisionResearchButton } = require('../src/state/configuration') as {
+  DECISION_RESEARCH_BUTTON: Readonly<{ OFF: string }>;
+  effectiveDecisionResearchButton(config: ProducerConfig): string;
 };
 const { sendDiscordMessage } = require('../src/discord') as { sendDiscordMessage(options: MessageOptions): Promise<{ id: string }> };
 const { probeClaudeChannel } = require('../src/native') as {
@@ -143,14 +153,16 @@ function decisionContent(question: string, answers: readonly DecisionAnswer[]): 
 }
 
 // Mirrors the canonical register's menu shaping so the length check can run before registration spends the request id.
-function registeredContent(request: DecisionRequest): string {
+function registeredContent(request: DecisionRequest, includeResearch: boolean): string {
   const answers = (request.menu as readonly (string | CanonicalMenuItem)[]).map((item): DecisionAnswer => {
     const raw = typeof item === 'string' ? item : item.consequence ? `${item.key}=${item.consequence}` : item.key;
     const separator = raw.indexOf('=');
     if (separator === -1) return { key: raw.toLowerCase() };
     return { key: raw.slice(0, separator).toLowerCase(), consequence: raw.slice(separator + 1) || undefined };
   });
-  if (!answers.some(answer => answer.key === CANONICAL_RESEARCH_ANSWER.key)) answers.push(CANONICAL_RESEARCH_ANSWER);
+  if (includeResearch && !answers.some(answer => answer.key === CANONICAL_RESEARCH_ANSWER.key)) {
+    answers.push(CANONICAL_RESEARCH_ANSWER);
+  }
   return decisionContent(request.question, answers);
 }
 
@@ -240,7 +252,8 @@ async function presentDecisionImpl({ state, request: raw, token, canonical = {},
   listenerCapabilities?: ListenerCapabilitiesReader;
 }): Promise<DecisionPresentation> {
   const request = parseDecisionRequest(raw);
-  const mention = operatorMention(state.requireConfig().operatorId);
+  const config = state.requireConfig();
+  const mention = operatorMention(config.operatorId);
   const candidate = state.getBinding(request.channelId);
   if (!candidate) throw new DecisionError('decision binding is unavailable');
   const ordinary = state.isOrdinaryBindingRecord(candidate);
@@ -265,14 +278,18 @@ async function presentDecisionImpl({ state, request: raw, token, canonical = {},
     environment: { ...canonical.environment, TELEGRAM_ROOT: savedRoute.telegramRoot }
   } : canonical;
   const route = await resolveCanonicalRoute({ ...selected, signal });
-  if (previous === null) assertMentionFits(mention, registeredContent(request));
+  const includeResearch = previous
+    ? previous.keys.includes(CANONICAL_RESEARCH_ANSWER.key)
+    : effectiveDecisionResearchButton(config) !== DECISION_RESEARCH_BUTTON.OFF;
+  if (previous === null) assertMentionFits(mention, registeredContent(request, includeResearch));
   // An answer from a thread is stored in a shape only listeners that name the capability can read. A saved
   // presentation posts nothing new, so only a first presentation asks.
   if (previous === null && request.threadId !== undefined && request.provider === PROVIDERS.CLAUDE &&
     !(await listenerCapabilities(binding, signal)).includes(LISTENER_CAPABILITIES.threadDecisionAnswer)) {
     throw new DecisionError(THREAD_ANSWER_REFUSAL);
   }
-  const registration = await runCanonicalOperation(route, CANONICAL_OPERATIONS.REGISTER, request, { ...selected, signal });
+  const registration = await runCanonicalOperation(route, CANONICAL_OPERATIONS.REGISTER,
+    { ...request, noResearch: !includeResearch }, { ...selected, signal });
   if (registration.status !== CANONICAL_RUN_STATUSES.COMPLETE || registration.payload?.ok !== true) {
     throw new DecisionError(`canonical registration incomplete: ${refusalReason(registration)}`);
   }
