@@ -2,6 +2,7 @@ import { REFUSAL_MINUTE_MS, refusalDelay } from '../thread-enrollment/refusals';
 import { TOWN_HALL_CHILD_REFUSALS, TOWN_HALL_CLEARABLE_REFUSALS, type TownHallChildRefusal, type TownHallJournalDatabase } from './types';
 
 const PREFIX = 'town-hall-held-child:';
+export const OPERATOR_TOWN_HALL_PREFIX = 'operator-town-hall:';
 const FORMAT = 1;
 export const TOWN_HALL_CHANNEL_HOLD_LIMIT = 20;
 export const TOWN_HALL_STORE_HOLD_LIMIT = 100;
@@ -42,6 +43,38 @@ type HoldRecord = Identity & {
 };
 type SavedHold = { key: string; value: string; record: HoldRecord };
 
+function assertTownHallKey(key: string): void {
+  if (!key.startsWith(PREFIX) && !key.startsWith(OPERATOR_TOWN_HALL_PREFIX)) {
+    throw new Error('metadata key is outside the Town Hall journal');
+  }
+}
+
+export function listTownHallMeta(store: Pick<Store, 'db'>, prefix: string) {
+  assertTownHallKey(prefix);
+  if (/[?*\[\]]/.test(prefix)) throw new Error('Town Hall metadata prefix contains a wildcard');
+  return store.db.prepare('SELECT key, value FROM meta WHERE key GLOB ? ORDER BY key')
+    .all<{ key: string; value: string }>(`${prefix}*`);
+}
+
+export function readTownHallMeta(store: Pick<Store, 'db'>, key: string) {
+  assertTownHallKey(key);
+  return store.db.prepare('SELECT value FROM meta WHERE key=?').all<{ value: string }>(key)[0];
+}
+
+export function writeTownHallMeta(store: Pick<Store, 'db'>, key: string, value: unknown, expected?: string): void {
+  assertTownHallKey(key);
+  if (expected === undefined) {
+    store.db.prepare('INSERT INTO meta(key, value) VALUES (?, ?)').run(key, JSON.stringify(value));
+  } else {
+    store.db.prepare('UPDATE meta SET value=? WHERE key=? AND value=?').run(JSON.stringify(value), key, expected);
+  }
+}
+
+export function deleteTownHallMeta(store: Pick<Store, 'db'>, key: string): void {
+  assertTownHallKey(key);
+  store.db.prepare('DELETE FROM meta WHERE key=?').run(key);
+}
+
 const channelPrefix = (channelId: string) => `${PREFIX}${channelId}:`;
 const keyFor = ({ channelId, generation, childId }: Pick<Identity, 'channelId' | 'generation' | 'childId'>) =>
   `${channelPrefix(channelId)}${generation}:${childId}`;
@@ -71,7 +104,7 @@ function parseHold(key: string, value: unknown): SavedHold | null {
 }
 
 export function listTownHallHolds(store: Store, onUnreadable?: (key: string) => void): SavedHold[] {
-  return store.db.prepare('SELECT key, value FROM meta WHERE key GLOB ? ORDER BY key').all(`${PREFIX}*`).flatMap(row => {
+  return listTownHallMeta(store, PREFIX).flatMap(row => {
     const key = String(row.key);
     const saved = parseHold(key, row.value);
     if (saved) return [saved];
@@ -86,7 +119,7 @@ export function hasTownHallHolds(store: Store): boolean {
 
 export function getTownHallHold(store: Store, identity: Pick<Identity, 'channelId' | 'generation' | 'childId'>) {
   const key = keyFor(identity);
-  const row = store.db.prepare('SELECT value FROM meta WHERE key=?').all(key)[0];
+  const row = readTownHallMeta(store, key);
   return row ? (parseHold(key, row.value) ?? { key, record: null }) : null;
 }
 
@@ -142,7 +175,7 @@ export function keepTownHallChild(store: Store, identity: Identity, cause: HoldC
   }
   const record: HoldRecord = { ...identity, version: FORMAT, cause, firstRefusedAt: now,
     nextTryAt: nextHoldTry(now, refusalDelay(0), deadlineAt, true), attempts: 0, startupTried: false, event, journalKey, deadlineAt };
-  store.db.prepare('INSERT INTO meta(key, value) VALUES (?, ?)').run(key, JSON.stringify(record));
+  writeTownHallMeta(store, key, record);
   return 'held';
 }
 
@@ -152,12 +185,12 @@ export function postponeTownHallHold(store: Store, saved: SavedHold, now: number
     ? { ...record, cause, startupTried: true }
     : { ...record, cause, attempts: record.attempts + 1, startupTried: false,
       nextTryAt: nextHoldTry(now, refusalDelay(record.attempts + 1), record.deadlineAt ?? null, false) };
-  store.db.prepare('UPDATE meta SET value=? WHERE key=? AND value=?').run(JSON.stringify(next), saved.key, saved.value);
+  writeTownHallMeta(store, saved.key, next, saved.value);
 }
 
 export function endTownHallHold(store: Store, saved: SavedHold, ending: HoldEnd, cause: string = saved.record.cause) {
   if (!ownsTownHallHold(store, saved)) return;
-  store.db.prepare('DELETE FROM meta WHERE key=?').run(saved.key);
+  deleteTownHallMeta(store, saved.key);
   recordEnding(store, saved.record, ending, cause);
 }
 

@@ -10,7 +10,6 @@ import type { ThreadState, ThreadBinding, ThreadEnrollment, SqlRow, ThreadEnroll
 const { heldDropLog } = require('../../../src/state/thread-enrollment/held-message-disposition') as {
   heldDropLog(drop: HeldDrop): string;
 };
-const { assertNotTownHall } = require('../../../src/state/configuration');
 
 function enrollmentBoundaryMatches(existing: ThreadEnrollment | null, expected: ThreadEnrollment | null | undefined): boolean {
   if (expected === undefined) return true;
@@ -130,7 +129,6 @@ export function createThreadEnrollmentHandlers({
       if (threadId === parentChannelId) throw new BindingError('thread must differ from its bound parent');
       const dropped: HeldDrop[] = [];
       const enrollment = state.transaction(() => {
-        assertNotTownHall(state, threadId, BindingError);
         const binding = state.getBinding(parentChannelId);
         if (!binding || !binding.active || binding.guildId !== guildId || !bindingMatchesExpected(binding, expectedBinding)) return null;
         if (state.getBinding(threadId)?.active) throw new BindingError('thread channel is already bound');

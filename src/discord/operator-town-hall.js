@@ -5,11 +5,15 @@ const { normalizeAttachments } = require('../attachments');
 const { TOWN_HALL_POSITION_KEY } = require('../state/configuration');
 const { discordIdAt } = require('./thread-enrollment');
 const { caughtField } = require('./recovery-fetch');
+const { fetchNoticePage } = require('./notice-history');
+const { readMessageForWork } = require('../state/unreadable-message');
+const { OPERATOR_TOWN_HALL_PREFIX, listTownHallMeta, readTownHallMeta, writeTownHallMeta } =
+  require('../../dist/state/town-hall-journal/held-children');
 
 const HOUR_MS = 60 * 60 * 1000;
-const RECORD_PREFIX = 'operator-town-hall:original:';
-const POST_PREFIX = 'operator-town-hall:post:';
-const NONCE_PREFIX = 'operator-town-hall:nonce:';
+const RECORD_PREFIX = OPERATOR_TOWN_HALL_PREFIX + 'original:';
+const POST_PREFIX = OPERATOR_TOWN_HALL_PREFIX + 'post:';
+const NONCE_PREFIX = OPERATOR_TOWN_HALL_PREFIX + 'nonce:';
 const MESSAGE_LIMIT = 2000;
 const HISTORY_JOB = 'operator town hall history';
 const STAGE = Object.freeze({
@@ -27,13 +31,12 @@ const PENDING = new Set([STAGE.PLANNED, STAGE.SENDING, STAGE.POSTED]);
 const SNOWFLAKE = /^\d{1,20}$/;
 
 function read(state, key) {
-  const row = state.db.prepare('SELECT value FROM meta WHERE key=?').get(key);
+  const row = readTownHallMeta(state, key);
   return row ? JSON.parse(row.value) : null;
 }
 
 function write(state, key, value) {
-  state.db.prepare('INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
-    .run(key, JSON.stringify(value));
+  writeTownHallMeta(state, key, value, readTownHallMeta(state, key)?.value);
 }
 
 function nonce(id, destination) {
@@ -163,13 +166,16 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
     let before;
     for (let i = 0; i < gateway.historyMaxPages; i++) {
       const page = gateway.historyMessages(await waitForRecoveryOperation(() =>
-        gateway.fetchHistory(channel, { limit: gateway.historyPageLimit, before, signal, cache: false }), signal, deadline));
+        fetchNoticePage(gateway, channel, { limit: gateway.historyPageLimit, ...(before ? { before } : {}) }, signal), signal, deadline));
       const ids = page.map(message => message.id);
       if (ids.some(id => !SNOWFLAKE.test(id ?? '') || (before && BigInt(id) >= BigInt(before)))) return null;
-      const found = page.find(message => message.author?.id === attempt.botId && message.webhookId == null &&
-        (message.channelId == null || message.channelId === attempt.channelId) &&
-        (message.guildId == null || message.guildId === record.guildId) &&
-        message.nonce != null && String(message.nonce) === attempt.nonce);
+      const found = page.find(message => {
+        const channelId = message.channelId ?? message.channel_id;
+        const guildId = message.guildId ?? message.guild_id;
+        return message.author?.id === attempt.botId && (message.webhookId ?? message.webhook_id) == null &&
+          (channelId == null || channelId === attempt.channelId) && (guildId == null || guildId === record.guildId) &&
+          message.nonce != null && String(message.nonce) === attempt.nonce;
+      });
       if (found) return found.id;
       if (page.length < gateway.historyPageLimit) return null;
       before = ids.reduce((lowest, id) => BigInt(id) < BigInt(lowest) ? id : lowest);
@@ -235,7 +241,11 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
       return;
     }
     const id = copy.messageId;
-    const previous = state.getMessage(id);
+    const { message: previous, setAside } = readMessageForWork(state, id, { logger: gateway.logger });
+    if (setAside) {
+      change(key, index, STAGE.POSTED, { stage: STAGE.UNKNOWN });
+      return;
+    }
     if (previous?.operatorTownHall?.messageId === record.id && previous.channelId === copy.channelId) {
       change(key, index, STAGE.POSTED, { stage: STAGE.ADMITTED });
       deliver(previous);
@@ -327,7 +337,7 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
     for (let i = 0; i < gateway.historyMaxPages && remaining > 0; i++) {
       const limit = Math.min(gateway.historyPageLimit, remaining);
       const response = await waitForRecoveryOperation(() =>
-        gateway.fetchHistory(channel, { limit, ...(before ? { before } : {}), signal, cache: false }), signal, deadline);
+        fetchNoticePage(gateway, channel, { limit, ...(before ? { before } : {}) }, signal, { useClientHistory: true }), signal, deadline);
       if (signal.aborted || position(state)?.activation !== active.activation) return false;
       if (typeof response?.values !== 'function') throw new Error('Town Hall history was unavailable');
       const page = gateway.historyMessages(response);
@@ -354,20 +364,26 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
   }
 
   function resumeRecords() {
-    const rows = state.db.prepare(`SELECT key FROM meta WHERE key GLOB ?
-      AND json_extract(value, '$.reply.stage') IN (?, ?) ORDER BY key`).all(RECORD_PREFIX + '*', STAGE.PLANNED, STAGE.SENDING);
-    for (const row of rows) queue(row.key);
+    for (const { key, value } of listTownHallMeta(state, RECORD_PREFIX)) {
+      if (PENDING.has(JSON.parse(value).reply.stage)) queue(key);
+    }
   }
 
   function recover() {
     if (!gateway.canSendDeliveryNotice()) return;
+    let active;
+    try { active = position(state, state.getConfig?.() || {}); }
+    catch (error) {
+      gateway.recoveryHandoff.retry(HISTORY_JOB, recover, error);
+      return;
+    }
+    if (!active) return;
     if (historyJob) return historyJob.controller.signal.aborted
       ? historyJob.work.then(recover, recover) : historyJob.work;
     const controller = new AbortController();
     const { signal } = controller;
     const work = Promise.resolve().then(async () => {
-      const active = position(state, state.getConfig?.() || {});
-      if (!active || signal.aborted) return;
+      if (signal.aborted) return;
       try {
         if (await scanHistory(active, signal)) gateway.recoveryHandoff.retry(HISTORY_JOB, recover);
       } finally {
@@ -388,6 +404,7 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
     if (observeEcho(message)) return true;
     const active = position(state, state.getConfig?.() || {});
     if (!active || message?.channelId !== active.channelId) return false;
+    if (message.channel?.isThread?.() && state.getThreadEnrollment(message.channelId)?.active) return false;
     const input = originalInput(message, active, eventToInput);
     if (input && gateway.canSendDeliveryNotice()) {
       const key = reserve(state, input, active.activation, Date.now(), readyBinding);

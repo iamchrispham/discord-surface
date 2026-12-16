@@ -1,7 +1,9 @@
 'use strict';
 
 const { randomUUID } = require('node:crypto');
-const TOWN_HALL_POSITION_KEY = 'operator-town-hall:position';
+const { OPERATOR_TOWN_HALL_PREFIX, readTownHallMeta, writeTownHallMeta, deleteTownHallMeta } =
+  require('../../dist/state/town-hall-journal/held-children');
+const TOWN_HALL_POSITION_KEY = OPERATOR_TOWN_HALL_PREFIX + 'position';
 
 function assertNotTownHall(state, channelId, BindingError) {
   const room = state.db.prepare("SELECT value FROM config WHERE key='townHallChannelId'").get();
@@ -38,12 +40,11 @@ function createConfigurationHandlers({ assertText, BindingError }) { function se
       if (channelId && (channelId !== previous.townHallChannelId || previous.guildId !== merged.guildId ||
           previous.operatorId !== merged.operatorId)) {
         stmt.run('townHallChannelId', channelId);
-        this.db.prepare('INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
-          .run(TOWN_HALL_POSITION_KEY, JSON.stringify({ activation: randomUUID(), channelId, guildId: merged.guildId,
-            operatorId: merged.operatorId, startedAt: Date.now(), after: null }));
+        writeTownHallMeta(this, TOWN_HALL_POSITION_KEY, { activation: randomUUID(), channelId, guildId: merged.guildId,
+          operatorId: merged.operatorId, startedAt: Date.now(), after: null }, readTownHallMeta(this, TOWN_HALL_POSITION_KEY)?.value);
       } else if (!channelId && previous.townHallChannelId) {
         this.db.prepare("DELETE FROM config WHERE key='townHallChannelId'").run();
-        this.db.prepare('DELETE FROM meta WHERE key=?').run(TOWN_HALL_POSITION_KEY);
+        deleteTownHallMeta(this, TOWN_HALL_POSITION_KEY);
       }
       this.receipt(null, 'configured', { guildId: merged.guildId, operatorId: merged.operatorId });
       return merged;

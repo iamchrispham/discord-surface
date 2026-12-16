@@ -18,8 +18,8 @@ function matchesNotice(item, lookup, authorId) {
   return replyTarget === lookup.sourceMessageId;
 }
 
-async function fetchNoticePage(gateway, channel, options, signal) {
-  if (!gateway.discordToken || !gateway.client?.rest) {
+async function fetchNoticePage(gateway, channel, options, signal, { useClientHistory = false } = {}) {
+  if (useClientHistory || !gateway.discordToken || !gateway.client?.rest) {
     return gateway.fetchHistory(channel, { ...options, cache: false, signal });
   }
   const query = new URLSearchParams(options);
@@ -131,4 +131,4 @@ async function readNoticeHistory(gateway, messageId, detail, content, sourceMess
   return !current();
 }
 
-module.exports = { readNoticeHistory };
+module.exports = { fetchNoticePage, readNoticeHistory };
