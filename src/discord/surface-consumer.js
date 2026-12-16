@@ -190,7 +190,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     return stored instanceof Promise ? stored.then(() => null, notStoredBeforeAttempt) : null;
   }
 
-  async function dispatchAtCourierBoundary(message, _parentProvider, dispatchOptions, selected) {
+  async function dispatchAtCourierBoundary(message, _parentProvider, dispatchOptions, selected, onProviderDispatch) {
     const binding = state.currentMessageBinding(message)?.binding;
     let observerCursor;
     try {
@@ -287,6 +287,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     }
     let dispatched;
     try {
+      onProviderDispatch?.();
       dispatched = await provider.dispatchCourier(authorized.envelope, { signal: dispatchOptions.signal });
     } catch (error) {
       dispatched = { status: COURIER_OUTCOMES.UNCERTAIN, error: caughtError(error) };
@@ -330,16 +331,6 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     return enqueueOwnerWork(message, signal, (onNativeSettled, ownerEntry) => {
       const durable = ownerEntry.queueMessage;
       const { selected, repeatOffer } = holdOnReadFailure(ownerEntry, () => acceptedDelivery(durable), true);
-      let dispatchOverride = null;
-      if (selected) {
-        dispatchOverride = (dispatchMessage, parentProvider, dispatchOptions) =>
-          dispatchAtCourierBoundary(dispatchMessage, parentProvider, dispatchOptions, selected);
-      } else if (isCodexWatcherNotice(durable)) {
-        dispatchOverride = async () => ({
-          status: COURIER_OUTCOMES.NOT_SUBMITTED,
-          error: new Error('Codex watcher notice requires a matching courier route'), beforeWrite: true
-        });
-      }
       let settleHandoff;
       let rejectHandoff;
       let settleDispatchOutcome;
@@ -369,6 +360,17 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
         ? Promise.resolve({ status: COURIER_OUTCOMES.NOT_SUBMITTED, message: readWorkMessage(message.id).message })
         : startNativeWork(message, signal, async (taskSignal, stopSignal, releasePassSignal) => {
         onNativeWorkEnd = onNativeWorkStart?.(releasePassSignal);
+        const onProviderDispatch = retainNativeObservation ? releasePassSignal : undefined;
+        let dispatch;
+        if (selected) {
+          dispatch = (draft, provider, options) =>
+            dispatchAtCourierBoundary(draft, provider, options, selected, onProviderDispatch);
+        } else if (isCodexWatcherNotice(durable)) {
+          dispatch = async () => ({
+            status: COURIER_OUTCOMES.NOT_SUBMITTED,
+            error: new Error('Codex watcher notice requires a matching courier route'), beforeWrite: true
+          });
+        }
         let result;
         const pickupDeadline = selected
           ? createCourierPickupDeadline(state, message.id, taskSignal, observeOptions.timeoutMs)
@@ -383,7 +385,8 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
             stopSignal,
             continueUntilFinal,
             repeatOffer,
-            ...(dispatchOverride ? { dispatch: dispatchOverride } : {}),
+            onProviderDispatch,
+            ...(dispatch ? { dispatch } : {}),
             onSubmitted: (submitted, listenerInstanceId) => {
               // Native shutdown still owns cancellation after submission.
               if (retainNativeObservation) releasePassSignal();
@@ -400,7 +403,9 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
                 error: new Error('Codex watcher notice requires a matching courier route')
               };
             } else {
-              result = await dispatchParent(message, ownerEntry, refreshDispatchBlock, { signal: taskSignal, stopSignal, continueUntilFinal, repeatOffer: true });
+              result = await dispatchParent(message, ownerEntry, refreshDispatchBlock, {
+                signal: taskSignal, stopSignal, continueUntilFinal, repeatOffer: true, onProviderDispatch
+              });
             }
           }
           const { message: promoted, setAside } = readWorkMessage(message.id);

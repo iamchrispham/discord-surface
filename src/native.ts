@@ -257,6 +257,7 @@ export async function dispatchAndObserve(
     repeatOffer?: boolean;
     stopping?: () => boolean;
     dispatch?: (message: NativeMessage, provider: NativeProvider, options: DispatchOptions) => Promise<DispatchOutcome>;
+    onProviderDispatch?: () => void;
     onDispatchOutcome?: (outcome: unknown) => void;
     onNativeUnavailable?: (message: NativeMessage, error: unknown, outcome: DispatchOutcome) => void;
     onSubmitted?: (message: NativeMessage | null | undefined, listenerInstanceId?: string) => void;
@@ -324,6 +325,7 @@ export async function dispatchAndObserve(
       };
     } else {
       attempted = true;
+      options.onProviderDispatch?.();
       outcome = await provider.dispatch(dispatchMessage, dispatchOptions);
     }
   } catch (caught) {

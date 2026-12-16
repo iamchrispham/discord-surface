@@ -201,7 +201,6 @@ function createThreadDeadlineRetry(gateway, wait, report) {
       let current = state.getThreadEnrollment(id);
       if (!ownsThread(entry, current)) return finish(tryEnd.closed);
       if (current.state === THREAD_STATES.READY) {
-        if (completionWake) entry.deliveryWork = null;
         let deliveryTimedOut = false;
         let remaining;
         try {
