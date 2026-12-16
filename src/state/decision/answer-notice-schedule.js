@@ -7,7 +7,7 @@ const {
 const {
   ENDING_ANSWER_NOTICE_PREFIX, ENDING_ANSWER_NOTICE_STATE, ENDING_ANSWER_NOTICE_TRIES, isReadableEndingAnswerNotice
 } = require('../../../dist/state/decision/ended-answer-notice');
-const { recordedQuestionAnswerExists } = require('../../../dist/state/decision/journal-reads');
+const { recordedAnswerIds, recordedQuestionAnswers } = require('../../../dist/state/decision/journal-reads');
 const { GLOBAL_WAIT_KEY, WAIT_PREFIX } = require('../notice-retries');
 
 const ANSWER_NOTICE_KIND = Object.freeze({ FIRST: 'unrecorded', ENDING: 'ended' });
@@ -35,7 +35,7 @@ function nextAnswerNoticeTry(state, now, available, checkHeldAt, activeKeys) {
     ), ending_notices AS (
       SELECT substr(key, :endingOffset) AS id, CASE WHEN json_valid(value) THEN value END AS ending
       FROM meta WHERE key GLOB :endingPattern
-    ), candidates AS (
+    ), notice_candidates AS (
       SELECT :firstKind AS kind, f.id, failure AS detail, b.readiness = 'ready' AS ready,
         MAX(json_extract(failure, '$.firstFailedAt') + :firstDelay,
           COALESCE(json_extract(previous, '$.retryAt'), 0),
@@ -61,14 +61,17 @@ function nextAnswerNoticeTry(state, now, available, checkHeldAt, activeKeys) {
       WHERE json_extract(ending, '$.notice') IN (:endingPending, :endingRetrying)
         AND json_extract(ending, '$.tries') BETWEEN 0 AND :endingMax - 1
         AND ending_answer_notice_readable(id, ending)
-    ), scheduled AS MATERIALIZED (
+    ), candidates AS MATERIALIZED (
+      SELECT * FROM notice_candidates c
+      WHERE NOT EXISTS (SELECT 1 FROM json_each(:activeKeys) WHERE value = c.kind || ':' || c.id)
+    ), ${recordedQuestionAnswers('SELECT DISTINCT id FROM candidates')},
+    scheduled AS MATERIALIZED (
       SELECT c.kind, c.id, c.detail, c.ready, MAX(c.ownDue,
         COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key = :globalWait), 0),
         COALESCE((SELECT CAST(value AS INTEGER) FROM meta
           WHERE key = :waitPrefix || json_extract(c.detail, '$.parentChannelId')), 0)) AS due
       FROM candidates c
-      WHERE NOT ${recordedQuestionAnswerExists('c.id')}
-        AND NOT EXISTS (SELECT 1 FROM json_each(:activeKeys) WHERE value = c.kind || ':' || c.id)
+      WHERE c.id NOT IN (${recordedAnswerIds})
     )
     SELECT kind, id, detail, due, NULL AS nextFuture FROM scheduled WHERE :available AND ready AND due <= :now
     UNION ALL

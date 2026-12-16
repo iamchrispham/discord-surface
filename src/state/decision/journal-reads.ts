@@ -10,91 +10,58 @@ function field(name: string): string {
   return `CASE WHEN json_valid(detail) THEN json_extract(detail, '$.${name}') END`;
 }
 
-export function materializedAnswerExists(id: string): string {
-  return `EXISTS (SELECT 1 FROM meta answer_by_click WHERE key='${LOOKUP.answer}' || ${id})`;
+function textField(name: string): string {
+  return `CASE WHEN json_valid(detail) THEN
+    CASE WHEN json_type(detail, '$.${name}')='text' THEN json_extract(detail, '$.${name}') END END`;
 }
 
-const LOOKUP = {
-  click: 'decision-journal:click:',
-  presentation: 'decision-journal:presentation:',
-  occurrence: 'decision-journal:answered:',
-  answer: 'decision-journal:answer:',
-  retirement: 'decision-journal:retired:',
-  cursor: 'decision-journal:cursor'
-} as const;
+const interaction = textField('interactionId');
+const presentation = textField('presentationId');
+const questionFields = ['$.qid', '$.questionGeneration', '$.target'];
+const occurrence = `CASE WHEN json_valid(detail) THEN
+  json_array(${questionFields.map(path => `json_extract(detail, '${path}')`).join(', ')}) END`;
+const isQuestion = `CASE WHEN json_valid(detail) THEN
+  ${questionFields.map(path => `json_type(detail, '${path}')='text'`).join(' AND ')} END`;
+const materialized = `${field('materialized')}=1`;
 
-const lookupKinds = new Set<string>([
-  DECISION_RECEIPT_KINDS.CLICK, DECISION_RECEIPT_KINDS.PRESENTATION,
-  DECISION_RECEIPT_KINDS.CANONICAL_IMPORT, DECISION_RECEIPT_KINDS.THREAD_RETIREMENT
-]);
-
-export function hasDecisionJournalLookup(kind: string): boolean {
-  return lookupKinds.has(kind);
+export function recordedQuestionAnswers(candidateIds: string): string {
+  const { CLICK, PRESENTATION, CANONICAL_IMPORT } = DECISION_RECEIPT_KINDS;
+  return `answer_candidates AS MATERIALIZED (${candidateIds}),
+    answer_clicks AS MATERIALIZED (
+      SELECT ${interaction} AS interactionId, ${presentation} AS presentationId
+      FROM receipts WHERE kind='${CLICK}'
+        AND EXISTS (SELECT 1 FROM answer_candidates)
+        AND ${interaction} IN (SELECT id FROM answer_candidates)
+        AND ${presentation} IS NOT NULL
+      GROUP BY interactionId HAVING MAX(receipts.id) IS NOT NULL
+    ), answer_questions AS MATERIALIZED (
+      SELECT ${presentation} AS presentationId, ${occurrence} AS occurrence
+      FROM receipts WHERE kind='${PRESENTATION}'
+        AND EXISTS (SELECT 1 FROM answer_clicks)
+        AND ${presentation} IN (SELECT presentationId FROM answer_clicks)
+        AND ${isQuestion}
+      GROUP BY presentationId HAVING MAX(receipts.id) IS NOT NULL
+    ), matching_answers AS MATERIALIZED (
+      SELECT ${interaction} AS interactionId, ${occurrence} AS occurrence
+      FROM receipts WHERE kind='${CANONICAL_IMPORT}'
+        AND EXISTS (SELECT 1 FROM answer_candidates)
+        AND ${materialized}
+        AND (${interaction} IN (SELECT id FROM answer_candidates)
+          OR ${occurrence} IN (SELECT occurrence FROM answer_questions))
+    ), recorded_answers AS (
+      SELECT c.id, COALESCE(c.id IN (SELECT interactionId FROM matching_answers), 0) AS own,
+        COALESCE(q.occurrence IN (SELECT occurrence FROM matching_answers), 0) AS sibling
+      FROM answer_candidates c
+      LEFT JOIN answer_clicks k ON k.interactionId=c.id
+      LEFT JOIN answer_questions q ON q.presentationId=k.presentationId
+    )`;
 }
 
-export function decisionJournalLookupsOwed(): string {
-  const kinds = [...lookupKinds].map(kind => `'${kind}'`).join(', ');
-  return `EXISTS (SELECT 1 FROM receipts WHERE kind IN (${kinds}) AND discord_id IS NULL
-    AND id > COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key='${LOOKUP.cursor}'), 0))`;
-}
-
-function lookupValue(key: string, alias: string): string {
-  return `(SELECT value FROM meta ${alias} WHERE key=${key})`;
-}
-
-export function writeDecisionJournalLookup(state: DecisionStateStore, kind: string, raw: string, createdAt: string): void {
-  const detail = JSON.parse(raw);
-  if (!detail || typeof detail !== 'object') return;
-  const { interactionId, presentationId, qid, questionGeneration, target } = detail;
-  const occurrence = [qid, questionGeneration, target].every(value => typeof value === 'string')
-    ? JSON.stringify([qid, questionGeneration, target]) : null;
-  const put = (key: string, value: string) => state.db.prepare(`INSERT INTO meta(key,value) VALUES(?,?)
-    ON CONFLICT(key) DO UPDATE SET value=excluded.value`).all(key, value);
-  switch (kind) {
-    case DECISION_RECEIPT_KINDS.CLICK:
-      if (typeof interactionId === 'string' && typeof presentationId === 'string') put(LOOKUP.click + interactionId, presentationId);
-      break;
-    case DECISION_RECEIPT_KINDS.PRESENTATION:
-      if (typeof presentationId === 'string' && occurrence !== null) put(LOOKUP.presentation + presentationId, occurrence);
-      break;
-    case DECISION_RECEIPT_KINDS.CANONICAL_IMPORT:
-      if (detail.materialized !== true && detail.materialized !== 1) break;
-      if (typeof interactionId === 'string') put(LOOKUP.answer + interactionId, '1');
-      if (occurrence !== null) put(LOOKUP.occurrence + occurrence, '1');
-      break;
-    case DECISION_RECEIPT_KINDS.THREAD_RETIREMENT:
-      if (typeof interactionId === 'string') put(LOOKUP.retirement + interactionId, createdAt);
-      break;
-  }
-}
-
-export function catchUpDecisionJournalLookups(state: DecisionStateStore): void {
-  // Old receipts have no keyed lookup fields, so the writable open projects only the journal tail.
-  const [cursor] = state.db.prepare('SELECT value FROM meta WHERE key=?').all<{ value: string }>(LOOKUP.cursor);
-  const [tail] = state.db.prepare('SELECT CAST(MAX(id) AS TEXT) AS id FROM receipts').all<{ id: string | null }>();
-  if (!tail?.id || tail.id === cursor?.value) return;
-  const rows = state.db.prepare(`SELECT kind, detail, created_at FROM receipts NOT INDEXED
-    WHERE id > CAST(? AS INTEGER) AND id <= CAST(? AS INTEGER) AND kind IN (${[...lookupKinds].map(() => '?').join(', ')})
-      AND json_valid(detail) ORDER BY id`).all<JournalRow>(cursor?.value ?? '0', tail.id, ...lookupKinds);
-  for (const row of rows) writeDecisionJournalLookup(state, row.kind, row.detail, row.created_at);
-  state.db.prepare(`INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`)
-    .all(LOOKUP.cursor, tail.id);
-}
-
-export function decisionThreadRetiredAt(state: DecisionStateStore, id: string): string | null {
-  const [row] = state.db.prepare('SELECT value FROM meta WHERE key=?').all<{ value: string }>(LOOKUP.retirement + id);
-  return row?.value ?? null;
-}
-
-export function recordedQuestionAnswerExists(id: string): string {
-  const presentation = lookupValue(`'${LOOKUP.click}' || ${id}`, 'click_lookup');
-  const occurrence = lookupValue(`'${LOOKUP.presentation}' || ${presentation}`, 'presentation_lookup');
-  return `(${materializedAnswerExists(id)} OR EXISTS (SELECT 1 FROM meta answer_by_question WHERE key='${LOOKUP.occurrence}' || ${occurrence}))`;
-}
+export const recordedAnswerIds = 'SELECT id FROM recorded_answers WHERE own OR sibling';
 
 export function questionAnswerIsRecorded(state: DecisionStateStore, id: string): boolean {
-  return state.db.prepare(`SELECT 1 WHERE ${recordedQuestionAnswerExists(':interactionId')}`)
-    .all({ interactionId: id }).length > 0;
+  return state.db.prepare(`WITH ${recordedQuestionAnswers('SELECT ? AS id')} ${recordedAnswerIds}`)
+    .all(id).length > 0;
 }
 
 function selectClicks(scope: Exclude<DecisionJournalScope, { presentationId: string }>): [string, string[]] {

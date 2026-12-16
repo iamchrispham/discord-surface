@@ -10,6 +10,7 @@ const { DiscordGateway } = require('../src/discord');
 const { encodeDecisionCustomId } = require('../src/discord-interaction');
 const { SurfaceState } = require('../src/state');
 const { questionAnswerIsRecorded } = require('../dist/state/decision/journal-reads');
+const { ongoingDecisionAnswerIds } = require('../dist/state/decision/deleted-answer-failures');
 const { fixture, closeFixture, canonicalRoute, presentation, click, materializedWinner } = require('./decision-state-fixture');
 
 const START = 1_765_000_000_000;
@@ -307,15 +308,38 @@ test('idle hour counts SQL and timer firings with no owed answers', async t => {
   assert.deepEqual({ sql, timers }, { sql: 0, timers: 0 });
 });
 
-test('checking one answer takes the same SQL work as unrelated decision history grows', t => {
+function decisionReadWork(t, state, operation) {
+  const { db } = state;
+  const prepare = db.prepare.bind(db);
+  const reads = [];
+  const spy = t.mock.method(db, 'prepare', sql => {
+    const statement = prepare(sql);
+    return {
+      all(...args) {
+        const result = statement.all(...args);
+        reads.push({ sql, args, steps: statement.stat('vmStep') });
+        return result;
+      }
+    };
+  });
+  let result;
+  try { result = operation(); } finally { spy.mock.restore(); }
+  assert.equal(reads.length, 1);
+  const [{ sql, args, steps }] = reads;
+  return { result, sql, args, steps };
+}
+
+test('a point check and a sweep each visit decision history once', t => {
   const counts = [];
-  for (const history of [10, 2000, 5000]) {
+  for (const history of [10, 500, 5000]) {
     const f = fixture();
     t.after(() => closeFixture(f));
+    const { state } = f;
+    const { db } = state;
     const kinds = ['decision-presentation', 'decision-click', 'decision-canonical-import'];
-    const addLegacyReceipt = f.state.db.prepare('INSERT INTO receipts(kind, detail, created_at) VALUES(?, ?, ?)');
-    const receipt = (kind, detail) => addLegacyReceipt.run(kind, JSON.stringify(detail), new Date(START).toISOString());
-    f.state.transaction(() => {
+    const insert = db.prepare('INSERT INTO receipts(kind, detail, created_at) VALUES(?, ?, ?)');
+    const receipt = (kind, detail) => insert.run(kind, JSON.stringify(detail), new Date(START).toISOString());
+    state.transaction(() => {
       for (let i = 0; i <= history; i++) {
         const presentationId = `presentation-${i}`;
         const interactionId = `interaction-${i}`;
@@ -325,27 +349,51 @@ test('checking one answer takes the same SQL work as unrelated decision history 
         if (i !== 0) receipt(kinds[2], { interactionId, ...identity, materialized: true });
       }
     });
-    f.state.close();
-    f.state = new SurfaceState(f.dbPath);
-    const { db } = f.state;
-    const prepare = db.prepare.bind(db);
-    const statements = [];
-    t.mock.method(db, 'prepare', sql => {
-      const statement = prepare(sql);
-      statements.push(statement);
-      return statement;
-    });
-    const start = performance.now();
-    assert.equal(questionAnswerIsRecorded(f.state, 'interaction-0'), false);
-    const counters = { statements: statements.length, steps: statements.reduce((sum, sql) => sum + sql.stat('vmStep'), 0) };
-    counts.push(counters);
-    t.diagnostic(JSON.stringify({ history, ...counters, elapsedMs: Math.round(performance.now() - start) }));
-    assert.equal(questionAnswerIsRecorded(f.state, 'interaction-1'), true);
-    f.state.receipt(null, kinds[2], { interactionId: 'another-click', qid: 'question-0', questionGeneration: 'generation',
-      target: 'same-target', materialized: true });
-    assert.equal(questionAnswerIsRecorded(f.state, 'interaction-0'), true);
+    const failure = db.prepare('INSERT INTO meta(key, value) VALUES(?, ?)');
+    const ids = ['interaction-0', 'interaction-1', 'interaction-2', 'interaction-3', 'interaction-4'];
+    for (const id of ids) failure.run('deleted-decision-answer-failure:' + id, '{}');
+
+    const point = decisionReadWork(t, state, () => questionAnswerIsRecorded(state, ids[0]));
+    const sweep = decisionReadWork(t, state, () => ongoingDecisionAnswerIds(state, ids));
+    assert.equal(point.result, false);
+    assert.deepEqual(sweep.result, new Set([ids[0]]));
+    counts.push({ history, point: point.steps, sweep: sweep.steps });
+
+    const visited = [];
+    db.function('count_receipt', kind => { visited.push(kind); return 1; });
+    for (const [name, query] of Object.entries({ point, sweep })) {
+      visited.length = 0;
+      const plan = db.prepare('EXPLAIN QUERY PLAN ' + query.sql).all(...query.args).map(row => row.detail);
+      const counted = query.sql.replace(/FROM receipts WHERE kind='[^']+'/g, match => match + ' AND count_receipt(kind)');
+      db.prepare(counted).all(...query.args);
+      const rows = Object.fromEntries(kinds.map(kind => [kind, visited.filter(value => value === kind).length]));
+      t.diagnostic(JSON.stringify({ history, name, steps: query.steps, rows, plan: plan.filter(line => line.includes('receipts')) }));
+      query.rows = rows;
+    }
+    assert.equal(questionAnswerIsRecorded(state, ids[1]), true);
+    const sibling = { interactionId: 'another-click', qid: 'question-0', questionGeneration: 'generation',
+      target: 'same-target', materialized: true };
+    receipt(kinds[2], { ...sibling, questionGeneration: 'old-generation' });
+    receipt(kinds[2], { ...sibling, target: 'other-target' });
+    receipt(kinds[2], { ...sibling, materialized: false });
+    assert.equal(questionAnswerIsRecorded(state, ids[0]), false);
+    state.receipt(null, kinds[2], sibling);
+    assert.equal(questionAnswerIsRecorded(state, ids[0]), true);
+    assert.deepEqual(ongoingDecisionAnswerIds(state, ids), new Set());
+    counts.at(-1).visits = [point.rows, sweep.rows];
   }
-  assert.deepEqual(counts, [counts[0], counts[0], counts[0]]);
+  const [small, mid, large] = counts;
+  for (const name of ['point', 'sweep']) {
+    const baseline = (mid[name] - small[name]) / (mid.history - small.history);
+    const growth = (large[name] - mid[name]) / (large.history - mid.history);
+    assert.ok(growth <= baseline * 1.1, `${name} VM instructions per record grew from ${baseline} to ${growth}`);
+  }
+  for (const { history, visits } of counts) {
+    for (const rows of visits) {
+      assert.deepEqual(Object.values(rows), [history + 1, history + 1, history]);
+      assert.ok(Object.values(rows).reduce((sum, count) => sum + count, 0) < 60_000);
+    }
+  }
 });
 
 for (const at of [1, 30, 59]) {

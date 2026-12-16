@@ -1684,21 +1684,7 @@ class SurfaceState {
   }
 
   receipt(discordId, kind, detail) {
-    const { hasDecisionJournalLookup, writeDecisionJournalLookup } = require('../dist/state/decision/journal-reads');
-    const raw = safeDetail(detail);
-    const createdAt = now();
-    const write = () => this.db.prepare('INSERT INTO receipts(discord_id, kind, detail, created_at) VALUES(?, ?, ?, ?)')
-      .run(discordId, kind, raw, createdAt);
-    if (!hasDecisionJournalLookup(kind)) {
-      write();
-      return;
-    }
-    const writeDecisionReceipt = () => {
-      write();
-      writeDecisionJournalLookup(this, kind, raw, createdAt);
-    };
-    if (this.db.isTransaction) writeDecisionReceipt();
-    else this.transaction(writeDecisionReceipt);
+    this.db.prepare('INSERT INTO receipts(discord_id, kind, detail, created_at) VALUES(?, ?, ?, ?)').run(discordId, kind, safeDetail(detail), now());
   }
 
   auditReceipt(discordId, kind, detail) {

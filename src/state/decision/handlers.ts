@@ -219,9 +219,7 @@ function ongoingAnswerIds(state: DecisionStateStore, clicks: DecisionClick[]): S
   return ongoing;
 }
 
-function retiredThreadAnswers(state: DecisionStateStore, { retired, presentations }: Snapshot): RetiredDecisionAnswer[] {
-  if (!retired.size) return [];
-  const ongoing = ongoingAnswerIds(state, [...retired.keys()]);
+function retiredThreadAnswers({ retired, presentations }: Snapshot, ongoing: Set<string>): RetiredDecisionAnswer[] {
   return [...retired].filter(([click]) => ongoing.has(click.interactionId))
     .map(([click, threadDeletedAt]) => {
       const presentation = presentations.get(click.presentationId);
@@ -230,10 +228,12 @@ function retiredThreadAnswers(state: DecisionStateStore, { retired, presentation
     });
 }
 
-function pendingWork(state: DecisionStateStore, { clicks }: Snapshot): DecisionClick[] {
-  const pending = [...clicks.values()].filter(click => PENDING_STATES.has(click.state));
-  const ongoing = ongoingAnswerIds(state, pending);
-  return pending.filter(click => !owesDeletedAnswer(click) || ongoing.has(click.interactionId)).map(mutableClickOutput);
+function pendingClicks({ clicks }: Snapshot): DecisionClick[] {
+  return [...clicks.values()].filter(click => PENDING_STATES.has(click.state));
+}
+
+function pendingWork(clicks: DecisionClick[], ongoing: Set<string>): DecisionClick[] {
+  return clicks.filter(click => !owesDeletedAnswer(click) || ongoing.has(click.interactionId)).map(mutableClickOutput);
 }
 
 function queueNativeReturnInTransaction(state: DecisionStateStore, interactionId: string): DecisionTransitionResult {
@@ -567,12 +567,15 @@ export function createDecisionHandlers(): DecisionHandlers {
     recordRetiredClick,
 
     retiredThreadAnswers(state) {
-      return retiredThreadAnswers(state, snapshot(state)).map(({ click }) => click);
+      const current = snapshot(state);
+      return retiredThreadAnswers(current, ongoingAnswerIds(state, [...current.retired.keys()])).map(({ click }) => click);
     },
 
     recoveryClicks(state) {
       const current = snapshot(state);
-      return { pending: pendingWork(state, current), retired: retiredThreadAnswers(state, current) };
+      const pending = pendingClicks(current);
+      const ongoing = ongoingAnswerIds(state, [...pending, ...current.retired.keys()]);
+      return { pending: pendingWork(pending, ongoing), retired: retiredThreadAnswers(current, ongoing) };
     },
 
     recordAnswerHandOff(state, interactionId, outcome, { click, reportUnreadable = true, requireClickEvidence = false, deletedThread = false } = {}) {
@@ -607,7 +610,8 @@ export function createDecisionHandlers(): DecisionHandlers {
     },
 
     pendingWork(state) {
-      return pendingWork(state, snapshot(state));
+      const pending = pendingClicks(snapshot(state));
+      return pendingWork(pending, ongoingAnswerIds(state, pending));
     }
   };
 }
