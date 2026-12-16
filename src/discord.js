@@ -58,7 +58,7 @@ const { sendDiscordMessage, fetchDiscordChannel } = require('./discord/http-tran
 const { sendGatewayTransportReceipt } = require('./discord/transport-receipts');
 const { createSurfaceConsumer: createSurfaceConsumerImpl } = require('./discord/surface-consumer');
 const { createGatewayLifecycleHandlers, handleShardDisconnect, hasStartupFinalClose } = require('./discord/lifecycle');
-const { guardListener, scheduleMicrotask, scheduleTimeout } = require('./scheduled-callback');
+const { guardListener, scheduleImmediate, scheduleMicrotask, scheduleTimeout } = require('./scheduled-callback');
 const { HANDOFF_NOT_RUN, createRecoveryHandoff } = require('./discord/recovery-handoff');
 const { createDeletedAnswerRetry } = require('./discord/deleted-answer-retry');
 const { startAnswerNotice } = require('./discord/unrecorded-answer-notice');
@@ -314,6 +314,7 @@ class DiscordGateway {
     this.lifecycleEpoch = 0;
     this.connectionEpoch = 0;
     this.readyConnection = null;
+    this.observedBotUserId = null;
     this.recoveryController = null;
     this.recoveryPromise = null;
     this.decisionRecoveryPromise = null;
@@ -869,6 +870,11 @@ class DiscordGateway {
   setTransportReady(ready) {
     const wasReady = this.canSendDeliveryNotice();
     this.transportReady = ready;
+    const identity = this.observedBotUserId;
+    if (ready && identity && !identity.scheduled && !identity.attempted) {
+      identity.scheduled = true;
+      scheduleImmediate('Discord Gateway bot user ID save', () => this.saveObservedBotUserId(identity), this.logger);
+    }
     this.refusedThreadRecovery.transportChanged();
     this.townHallHoldRecovery.transportChanged();
     if (this.canSendDeliveryNotice()) {
@@ -887,7 +893,7 @@ class DiscordGateway {
   onTransportReconnect(reason, newSession = false) {
     if (hasStartupFinalClose(this)) return Promise.resolve({ ready: false, state: 'starting' });
     if (!this.stopping && (this.starting || this.started)) {
-      this.connectionReport.ready();
+      this.recordConnectionReady();
       if (newSession && this.readyConnection !== null && this.readyConnection !== this.connectionEpoch) {
         this.reconnectThreadDiscovery.request(this.connectionEpoch);
       }
@@ -895,6 +901,25 @@ class DiscordGateway {
     }
     if (this.started) return this.beginReconnectRecovery(reason);
     return Promise.resolve({ ready: false, state: this.starting ? 'starting' : 'stopped' });
+  }
+
+  recordConnectionReady() {
+    this.connectionReport.ready();
+    const botUserId = this.client.user?.id;
+    if (!botUserId) return;
+    const { connectionEpoch, lifecycleEpoch } = this;
+    const previous = this.observedBotUserId;
+    if (previous?.botUserId === botUserId && previous.connectionEpoch === connectionEpoch &&
+        previous.lifecycleEpoch === lifecycleEpoch) return;
+    this.observedBotUserId = { botUserId, connectionEpoch, lifecycleEpoch, scheduled: false, attempted: false };
+  }
+
+  saveObservedBotUserId(identity = this.observedBotUserId) {
+    if (!identity || identity !== this.observedBotUserId || identity.attempted ||
+        identity.connectionEpoch !== this.connectionEpoch || !this.isCurrentLifecycle(identity.lifecycleEpoch)) return;
+    identity.attempted = true;
+    try { this.state.saveGatewayBotUserId(identity.botUserId); }
+    catch (error) { this.logger(`Discord Gateway bot user ID write failed: ${caughtError(error).message}`); }
   }
 
   pauseConnection(detail) {

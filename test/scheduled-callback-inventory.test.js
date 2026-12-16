@@ -259,6 +259,7 @@ const HANDOFF = 'hands stranded work to src/discord/recovery-handoff.js';
 // Each guarded callback, by label, either hands the durable work it can strand to the recovery hand-off or says why it strands none.
 const GUARDED_SITES = {
   'Claude startup recheck': 'only resolves the startup wait, and the start that awaits it reports its own errors',
+  'Discord Gateway bot user ID save': 'a failed metadata write leaves message custody intact and can retry on the next connection',
   'Discord Gateway disconnected report': 'records observation only and catches its own database write',
   'Discord Gateway connection report retry': 'retries saving the in-memory observation without changing transport state',
   'Discord fence rate limit abort': 'cancels the owned wait and rejects the command request',
@@ -405,6 +406,7 @@ const LOGGED_CATCHES = {
     'live attachment gap recovery failed': 'the live message catch around it then hands the channel off',
     'interaction handling failed': HANDS_OFF,
     'Discord interaction rejection callback failed': 'the rejection reply is ephemeral and holds no custody',
+    'Discord Gateway bot user ID write failed': 'the failed metadata write leaves message custody intact and the next ready event can save the ID',
     'Discord disconnect readiness update failed': 'the reconnect that follows marks every binding recovering itself',
     'Could not read pending decision notices for deleted thread': 'the deletion is recorded and the notice scheduler retries the read',
     'Deferred ordinary handoff recovery failed': 'the pending handoff poll requeues its channels from the database',
