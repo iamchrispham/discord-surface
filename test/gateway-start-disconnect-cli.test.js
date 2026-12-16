@@ -75,7 +75,6 @@ test('run reports the startup disconnect once, exits nonzero and releases the bi
     'discord-surface: Discord Gateway ready',
     'discord-surface: Discord Gateway disconnected',
     finalLog,
-    'discord-surface: Discord Gateway ready',
     `discord-surface: Discord disconnected during startup intake recovery. ${finalError.replace('discord-surface: ', '')}`
   ]);
 });

@@ -882,6 +882,7 @@ class DiscordGateway {
   }
 
   onTransportReconnect(reason, newSession = false) {
+    if (hasStartupFinalClose(this)) return Promise.resolve({ ready: false, state: 'starting' });
     if (!this.stopping && (this.starting || this.started)) {
       this.connectionReport.ready();
       if (newSession && this.readyConnection !== null && this.readyConnection !== this.connectionEpoch) {
@@ -889,7 +890,7 @@ class DiscordGateway {
       }
       this.readyConnection = this.connectionEpoch;
     }
-    if (this.started && !hasStartupFinalClose(this)) return this.beginReconnectRecovery(reason);
+    if (this.started) return this.beginReconnectRecovery(reason);
     return Promise.resolve({ ready: false, state: this.starting ? 'starting' : 'stopped' });
   }
 

@@ -1,14 +1,14 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { EventEmitter } = require('node:events');
+const { EventEmitter, once } = require('node:events');
 const fs = require('node:fs');
 const { createRequire } = require('node:module');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const test = require('node:test');
 const { setTimeout: delay } = require('node:timers/promises');
-const { ChannelType } = require('discord.js');
+const { ChannelType, Client, GatewayIntentBits } = require('discord.js');
 const { DiscordGateway } = require('../src/discord');
 const { DISPATCH_FAILED_NOTICE_RECEIPTS, MESSAGE_STATES, READINESS } = require('../src/state');
 const { interaction, callbackOutcome } = require('./cs-interaction-fixture');
@@ -29,7 +29,7 @@ const slash = id => interaction(id, false, { channelId, guildId: 'guild-1', user
 test.beforeEach(t => t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-15T08:00:00Z') }));
 
 function setup(t) {
-  const { dir, state } = fixture();
+  const { dir, db, state } = fixture();
   const { secretFile } = state.requireConfig();
   fs.writeFileSync(secretFile, 'DISCORD_TOKEN=fixture-token\n', { mode: 0o600 });
   state.bind({ channelId, guildId: 'guild-1', provider: 'codex', nativeId: CODEX_ID, workspace: dir }, { intakeCutoff: '100' });
@@ -113,7 +113,7 @@ function setup(t) {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
-  return { client, open, state, secretFile, calls, writes, dispatches, logs, passes, seedOwedWork, logins: () => logins };
+  return { client, db, open, state, secretFile, calls, writes, dispatches, logs, passes, seedOwedWork, logins: () => logins };
 }
 
 function assertStopped(gateway, client) {
@@ -212,6 +212,79 @@ test('a ready binding after disconnected startup catches up at the next shard re
   assert.equal(gateway.transportReady, true);
   assert.equal(status()?.state, 'connected');
 });
+
+function guildReadyFixture() {
+  const client = new Client({ intents: [GatewayIntentBits.Guilds], waitGuildTimeout: 60 });
+  const adapter = new EventEmitter();
+  adapter.options = { token: 'fixture-token' };
+  adapter.fetchGatewayInformation = async () => ({
+    url: 'wss://invalid.example', shards: 1, session_start_limit: { total: 1, remaining: 1 }
+  });
+  adapter.getShardCount = async () => 1;
+  adapter.getShardIds = async () => [7];
+  adapter.connect = async () => {
+    adapter.emit('ready', { data: { guilds: [{ id: '111' }, { id: '222' }] }, shardId: 7 });
+    client.ws.shards.get(7).gotGuild('111');
+  };
+  adapter.destroy = async () => {};
+  client.ws._ws = adapter;
+  client.ws.attachEvents();
+  return { client, adapter };
+}
+
+for (const event of ['ready', 'resume']) {
+  test(`late ${event} after a final close during registration leaves the Gateway disconnected`, timeLimit, async t => {
+    const f = setup(t);
+    const { client, adapter } = event === 'ready' ? guildReadyFixture() : { client: f.client };
+    const entered = Promise.withResolvers();
+    const registration = Promise.withResolvers();
+    client.application = { commands: {
+      fetch() { entered.resolve(); return registration.promise; },
+      async create() { return { id: 'fixture-command' }; }
+    } };
+    const writer = { pid: process.pid, startedAt: new Date().toISOString() };
+    const gateway = f.open(history(['101']), { client, runtimeIdentity: writer });
+    const requestDiscovery = t.mock.method(gateway.reconnectThreadDiscovery, 'request');
+    const reader = new DatabaseSync(f.db, { readOnly: true });
+    const status = () => f.state.gatewayStatusWithConnectionReport({ state: 'running', ...writer }).lastConnectionReport;
+    const saved = () => JSON.parse(reader.prepare('SELECT value FROM meta WHERE key = ?').get('gateway.connection-report').value);
+    const failure = assert.rejects(gateway.start(f.secretFile), { message: /close code 4014, shard 7\)/ });
+
+    try {
+      await Promise.race([entered.promise, failure.then(() => assert.fail('startup settled before registration'))]);
+      const delayedReady = adapter && once(client, 'shardReady', { signal: AbortSignal.timeout(4000) });
+      if (adapter) {
+        assert.ok(client.ws.shards.get(7).readyTimeout);
+        adapter.emit('closed', { code: 4014, shardId: 7 });
+      } else {
+        refuse(client);
+      }
+      assert.equal(status().state, 'disconnected');
+      assert.equal(saved().state, 'disconnected');
+
+      const afterEvents = [];
+      if (delayedReady) {
+        const [readyShard] = await delayedReady;
+        assert.equal(readyShard, 7);
+        afterEvents.push(['shardReady', status().state, saved().state]);
+      } else {
+        for (const name of ['shardResume', 'resume']) {
+          client.emit(name, 7);
+          afterEvents.push([name, status().state, saved().state]);
+        }
+      }
+      assert.deepEqual(afterEvents, afterEvents.map(([name]) => [name, 'disconnected', 'disconnected']));
+      assert.equal(requestDiscovery.mock.callCount(), 0);
+      assert.equal(gateway.transportReady, false);
+    } finally {
+      registration.resolve([]);
+      reader.close();
+      await failure;
+    }
+    assert.deepEqual(f.passes, []);
+    assert.deepEqual(f.dispatches, []);
+  });
+}
 
 for (const stage of ['login', 'command registration', 'handoff recovery', 'thread scan', 'intake', 'setup']) {
   test(`terminal close during ${stage} fails startup and preserves intake custody`, timeLimit, async t => {
