@@ -1,6 +1,6 @@
 'use strict';
 
-const { scheduleTimeout } = require('../scheduled-callback');
+const { guardListener, scheduleTimeout } = require('../scheduled-callback');
 const { CONNECTION } = require('../state/connection-report');
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -72,7 +72,7 @@ function createConnectionReport(store, writer, logger) {
     repeat = scheduleTimeout('Discord Gateway disconnected report', () => {
       const hours = Math.floor((performance.now() - disconnectedAt) / HOUR_MS);
       logger(`${new Date().toISOString()} Discord Gateway still disconnected for ${hours}h (since ${report.since})`);
-      save(true);
+      guardListener('Discord Gateway disconnected report save', () => save(true), logger)();
       scheduleRepeat(disconnectedAt);
     }, HOUR_MS, logger);
     repeat.unref();
