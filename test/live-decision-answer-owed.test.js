@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
+const { DatabaseSync } = require('node:sqlite');
 const test = require('node:test');
 const { ChannelType } = require('discord.js');
 const canonical = require('../src/decision-canonical');
@@ -414,4 +415,55 @@ for (const [name, change] of Object.entries(bindingChanges)) {
         firstNotice ? [[THREAD, notice], [THREAD, ending]] : [[THREAD, ending]]);
     });
   }
+}
+
+for (const failure of ['projection bookkeeping', 'native hand-off']) {
+  test(`a throw in ${failure} after recording returns to delivery recovery`, async t => {
+    const s = setup(t, { initialFailure: 'throw' });
+    const event = s.register();
+    const gateway = s.start();
+    const { state } = s.f;
+    const failedAttempts = t.mock.method(state, 'recordDeletedAnswerFailure');
+    const failedAt = [];
+    const lock = failure === 'projection bookkeeping' ? new DatabaseSync(s.f.dbPath) : null;
+    if (lock) {
+      state.db.exec('PRAGMA busy_timeout=0');
+      t.mock.method(gateway, 'projectDecisionMessage', async () => {
+        if (failedAt.length) return;
+        lock.exec('BEGIN IMMEDIATE');
+        failedAt.push(Date.now() - START);
+      });
+    } else {
+      const processAccepted = gateway.consumer.processAccepted.bind(gateway.consumer);
+      t.mock.method(gateway.consumer, 'processAccepted', async (...args) => {
+        if (failedAt.length) return processAccepted(...args);
+        failedAt.push(Date.now() - START);
+        throw new Error('simulated native hand-off error');
+      });
+    }
+
+    try {
+      gateway.boundInteraction(event);
+      await drain(gateway);
+      s.repair();
+      await tick(t, gateway, 1000);
+      assert.deepEqual(failedAt, [1000]);
+      assert.equal(state.getDecisionClick(ID).canonical?.answer, 'approve');
+      assert.equal(state.getMessage(ID).state, 'accepted');
+      assert.deepEqual(s.events.dispatches, []);
+    } finally {
+      if (lock?.isTransaction) lock.exec('ROLLBACK');
+      lock?.close();
+    }
+
+    for (let second = 2; second <= 121; second++) await tick(t, gateway, 1000);
+    const postRecordingFailures = failedAttempts.mock.calls.filter(call => call.arguments[2] > START).length;
+    t.diagnostic(JSON.stringify({ failedAt, deliveryAt: s.events.dispatches.map(([, ms]) => ms), postRecordingFailures }));
+    assert.deepEqual({ delivery: s.events.dispatches, postRecordingFailures },
+      { delivery: [[ID, 2000]], postRecordingFailures: 0 });
+    assert.deepEqual(s.events.writes, ['approve']);
+    assert.equal(state.getDecisionClick(ID).nativeReturn?.outcome, 'submitted');
+    assert.equal(row(state), null);
+    assert.deepEqual(s.events.posts, []);
+  });
 }

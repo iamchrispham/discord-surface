@@ -310,15 +310,17 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
     return routeMatchesSaved(route, saved) ? route : null;
   }
 
-  async function settleAndRead(click: DecisionClick, presentation: DecisionPresentation, signal?: AbortSignal): Promise<string | null> {
+  async function settleAndRead(click: DecisionClick, presentation: DecisionPresentation, signal?: AbortSignal):
+  Promise<{ click: DecisionClick; failure?: string; recordedFailureLine?: string }> {
     function attemptEnded() {
       return signal?.aborted || !activeBindingMatches(state.getBinding(click.binding.channelId), click.binding);
     }
     let current = click;
-    if (current.canonical?.materialized && current.canonical.source !== DECISION_WINNER_SOURCES.CLAIM) return null;
+    const unfinished = (failure?: string) => ({ click: current, failure });
+    if (current.canonical?.materialized && current.canonical.source !== DECISION_WINNER_SOURCES.CLAIM) return { click: current };
     const route = await routeFor(presentation, signal);
-    if (attemptEnded()) return null;
-    if (!route) return 'The answer store route does not match the saved route. Restore the saved route.';
+    if (attemptEnded()) return unfinished();
+    if (!route) return unfinished('The answer store route does not match the saved route. Restore the saved route.');
     if (!current.canonical || current.canonical.source === DECISION_WINNER_SOURCES.CLAIM) {
       const settle = await runCanonical(route, CANONICAL_OPERATIONS.SETTLE, {
         qid: presentation.qid,
@@ -327,10 +329,10 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
         selected: current.selectedKey,
         provenance: `discord:${current.interactionId}`
       }, { signal, environment: route.replay.environment });
-      if (attemptEnded()) return null;
+      if (attemptEnded()) return unfinished();
       if (settle.status === CANONICAL_RUN_STATUSES.UNKNOWN) throw settle.error ?? new Error('canonical settle failed');
       if (settle.status !== CANONICAL_RUN_STATUSES.COMPLETE || settle.payload?.ok !== true) {
-        return 'The answer store refused settlement. Check that the saved question can accept this answer.';
+        return unfinished('The answer store refused settlement. Check that the saved question can accept this answer.');
       }
       const winner = canonicalWinner(settle.payload);
       const reference = canonicalReference(settle.payload.canonical_reference, presentation.qid, presentation.questionGeneration);
@@ -343,7 +345,7 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
           materialized: false,
           reference
         });
-        if (!claim.accepted && !claim.duplicate) return `Could not save the answer claim (${claim.reason}). Check the saved question identity.`;
+        if (!claim.accepted && !claim.duplicate) return unfinished(`Could not save the answer claim (${claim.reason}). Check the saved question identity.`);
         current = state.getDecisionClick(current.interactionId) || current;
       }
     }
@@ -351,13 +353,13 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
       qid: presentation.qid,
       generation: presentation.questionGeneration
     }, { signal, environment: route.replay.environment });
-    if (attemptEnded()) return null;
+    if (attemptEnded()) return unfinished();
     if (read.status === CANONICAL_RUN_STATUSES.UNKNOWN) throw read.error ?? new Error('canonical read failed');
     if (read.status !== CANONICAL_RUN_STATUSES.COMPLETE || read.payload?.ok !== true) {
-      return 'The answer store did not return a valid answer. Check its record for the saved question.';
+      return unfinished('The answer store did not return a valid answer. Check its record for the saved question.');
     }
     const winner = validatedRead(read.payload, presentation);
-    if (!winner) return 'The answer store returned an invalid answer. Check its record for the saved question and generation.';
+    if (!winner) return unfinished('The answer store returned an invalid answer. Check its record for the saved question and generation.');
     const imported = state.importDecisionWinner(current.interactionId, {
       qid: presentation.qid,
       questionGeneration: presentation.questionGeneration,
@@ -367,9 +369,8 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
       reference: winner.reference,
       answer: winner.answer
     });
-    if (!imported.accepted && !imported.duplicate) return `Could not save the answer (${imported.reason}). Check the saved question identity.`;
-    if (imported.recordedFailureLine) log(imported.recordedFailureLine);
-    return null;
+    if (!imported.accepted && !imported.duplicate) return unfinished(`Could not save the answer (${imported.reason}). Check the saved question identity.`);
+    return { click: imported.click ?? current, recordedFailureLine: imported.recordedFailureLine };
   }
 
   async function project(click: DecisionClick, presentation: DecisionPresentation, signal?: AbortSignal): Promise<void> {
@@ -428,17 +429,18 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
   async function continueClick(answer: DecisionAnswerAttempt, signal?: AbortSignal): Promise<DecisionConsumerResult> {
     const { click, presentation } = answer;
     if (!presentation) {
-      recordFailedAnswer(answer, 'The saved presentation is missing. Check the decision journal.', signal);
+      if (owesDeletedAnswer(click)) recordFailedAnswer(answer, 'The saved presentation is missing. Check the decision journal.', signal);
       return invalidResult(DECISION_REASONS.UNKNOWN_PRESENTATION);
     }
     let current = click;
-    let failure: string | null;
+    let failure: string | undefined;
+    let recordedFailureLine: string | undefined;
     try {
       current = state.getDecisionClick(click.interactionId) || click;
       if (signal?.aborted) return { ...invalidResult(DECISION_REASONS.CANONICAL_RESULT_CONFLICT), click: current };
-      failure = await settleAndRead(current, presentation, signal);
-      current = state.getDecisionClick(click.interactionId) || current;
+      ({ click: current, failure, recordedFailureLine } = await settleAndRead(current, presentation, signal));
     } catch (error) {
+      if (!owesDeletedAnswer(current)) throw error;
       const reason = error instanceof QuestionModuleChangedError
         ? `Question module at ${error.displayedPath} changed while processing the click. The click is kept and will be retried automatically.`
         : caughtError(error);
@@ -454,6 +456,7 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
       return { ...invalidResult(DECISION_REASONS.CANONICAL_RESULT_CONFLICT), click: current };
     }
     retry?.forget(click.interactionId);
+    if (recordedFailureLine) log(recordedFailureLine);
     await project(current, presentation, signal);
     current = state.getDecisionClick(click.interactionId) || current;
     // The answer is recorded and shown first, and only its hand-off waits for the click's own thread to be ready.
@@ -469,6 +472,7 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
     try {
       presentation = state.getDecisionPresentation(click.presentationId);
     } catch (error) {
+      if (!owesDeletedAnswer(click)) throw error;
       recordFailedAnswer({ click, threadDeletedAt: null, presentation: null }, caughtError(error), signal);
       return { ...invalidResult(DECISION_REASONS.UNKNOWN_PRESENTATION), click };
     }
@@ -547,6 +551,7 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
     const { click } = answer;
     const id = click.interactionId;
     if (signal?.aborted) return false;
+    let current: DecisionClick | null;
     try {
       const binding = state.getBinding(click.binding.channelId);
       if (!activeBindingMatches(binding, click.binding)) {
@@ -556,17 +561,17 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
         return Boolean(retirement);
       }
       if (!due || !bindingInput(binding)) return false;
-      const current = state.getDecisionClick(id);
+      current = state.getDecisionClick(id);
       if (!current || !owesDeletedAnswer(current) || state.isDecisionQuestionAnswered?.(id)) {
         retry?.forget(id);
         return false;
       }
-      await continueClick({ ...answer, click: current }, signal);
-      return true;
     } catch (error) {
       if (!due) return false;
       return recordFailedAnswer(answer, caughtError(error), signal);
     }
+    await continueClick({ ...answer, click: current }, signal);
+    return true;
   }
 
   async function recover(signal?: AbortSignal, channelIds: Set<string> | null = null, retiredOnly = false): Promise<DecisionClick[]> {

@@ -356,7 +356,7 @@ class DiscordGateway {
       },
       defer: id => this.deletedAnswerRetry.defer(id),
       begin: id => this.deletedAnswerRetry.begin(id),
-      onError: (id, error) => this.logger(`Deleted decision answer recovery for ${id} failed: ${caughtError(error).message}`)
+      onError: (click, error) => this.handOffDecisionRecovery(new Set([click.channelId]), error)
     });
     this.deletedAnswerRetry = createDeletedAnswerRetry(async () => {
       const epoch = this.lifecycleEpoch;

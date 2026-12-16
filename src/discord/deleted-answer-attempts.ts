@@ -1,5 +1,5 @@
 import { sameOccurrence } from '../state/decision/reducer';
-import type { DecisionAnswerAttempt, DecisionPresentation } from '../state/decision/types';
+import type { DecisionAnswerAttempt, DecisionClick, DecisionPresentation } from '../state/decision/types';
 
 type Question = Pick<DecisionPresentation, 'qid' | 'questionGeneration' | 'target'>;
 
@@ -7,7 +7,7 @@ interface AttemptLifecycle {
   track(controller: AbortController, signal: AbortSignal, work: Promise<unknown>): (changed: boolean) => void;
   defer(id: string): void;
   begin(id: string): (recheck: boolean) => void;
-  onError(id: string, error: unknown): void;
+  onError(click: DecisionClick, error: unknown): void;
 }
 
 export function createDeletedAnswerAttempts(lifecycle: AttemptLifecycle) {
@@ -94,7 +94,7 @@ export function createDeletedAnswerAttempts(lifecycle: AttemptLifecycle) {
         try {
           return await run(attemptSignal);
         } catch (error) {
-          if (!attemptSignal.aborted) lifecycle.onError(id, error);
+          if (!attemptSignal.aborted) lifecycle.onError(click, error);
           return false;
         }
       }, changed => changed).catch(() => {});
