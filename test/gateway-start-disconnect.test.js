@@ -979,7 +979,10 @@ test('a late final close rejects setup and does not taint the next start or leak
     refuse(f.client);
     ready(f.client);
   });
-  const result = await gateway.start(f.secretFile).then(() => 'resolved', error => error.message);
+  const outcome = promise => promise.then(() => 'resolved', error => error.message);
+  const starting = outcome(gateway.start(f.secretFile));
+  const joining = outcome(gateway.start(f.secretFile));
+  const [result, joined] = await Promise.all([starting, joining]);
   const firstWatcher = gateway.acknowledgments;
   try {
     const afterFirst = handles.size;
@@ -989,7 +992,8 @@ test('a late final close rejects setup and does not taint the next start or leak
     const afterRepeat = handles.size;
     await gateway.stop();
     await flush();
-    assert.deepEqual([result, afterFirst, afterRepeat, handles.size], [startupCloseMessage, 1, 1, 0]);
+    assert.deepEqual([result, joined, afterFirst, afterRepeat, handles.size],
+      [startupCloseMessage, startupCloseMessage, 1, 1, 0]);
   } finally {
     await firstWatcher?.stop();
   }

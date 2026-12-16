@@ -62,8 +62,8 @@ function createGatewayLifecycleHandlers({
   LIVE_CHECKPOINT_RETRY_INITIAL_DELAY_MS
 }) {
   const stoppedGateways = new WeakSet();
-  return {
-    async start(secretFile) {
+
+  function startGateway(secretFile) {
     if (this.stopping) throw new Error('Discord gateway is stopping');
     if (stoppedGateways.has(this)) {
       throw new Error('A stopped Discord Gateway cannot be started again. Create a new Gateway.');
@@ -83,7 +83,7 @@ function createGatewayLifecycleHandlers({
       const error = startupFinalCloses.get(this);
       if (error) throw error;
     };
-    const startPromise = (async () => {
+    const startWork = (async () => {
       this.connectionReport.start();
       this.consumer.clearMissingTranscripts();
       this.state.startFailureNoticeRun();
@@ -201,28 +201,35 @@ function createGatewayLifecycleHandlers({
         this.beginReconnectRecovery('startup');
       }
     })();
+    const startPromise = (async () => {
+      try {
+        await startWork;
+        checkFinalClose();
+      } catch (error) {
+        this.started = false;
+        if (loggedIn) checkFinalClose();
+        throw error;
+      } finally {
+        startupFinalCloses.delete(this);
+        if (this.startPromise === startPromise) this.startPromise = null;
+        this.starting = false;
+        if (!this.started) this.readyConnection = null;
+        if (!this.started) this.ready = false;
+        if (!this.started) this.setTransportReady(false);
+        if (!this.started) this.resolveInteractionRecovery(false);
+        if (!this.started) this.discordToken = null;
+        if (!this.started && !this.stopping) this.connectionReport.clear();
+      }
+    })();
     this.startPromise = startPromise;
-    try {
-      await startPromise;
-      checkFinalClose();
-    }
-    catch (error) {
-      this.started = false;
-      if (loggedIn) checkFinalClose();
-      throw error;
-    }
-    finally {
-      startupFinalCloses.delete(this);
-      if (this.startPromise === startPromise) this.startPromise = null;
-      this.starting = false;
-      if (!this.started) this.readyConnection = null;
-      if (!this.started) this.ready = false;
-      if (!this.started) this.setTransportReady(false);
-      if (!this.started) this.resolveInteractionRecovery(false);
-      if (!this.started) this.discordToken = null;
-      if (!this.started && !this.stopping) this.connectionReport.clear();
-    }
-  },
+    return startPromise;
+  }
+
+  return {
+    start(secretFile) {
+      try { return startGateway.call(this, secretFile); }
+      catch (error) { return Promise.reject(error); }
+    },
     async stop() {
     if (this.stopPromise) return this.stopPromise;
     stoppedGateways.add(this);
