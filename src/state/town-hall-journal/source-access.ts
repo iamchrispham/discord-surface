@@ -5,6 +5,8 @@ import { deriveTownHallJournalKey } from './key';
 import { readTownHallBroadcastInTransaction } from './repository';
 import type { TownHallJournalDependencies, TownHallJournalStateStore } from './types';
 
+const { printedCommand } = require('../../../src/cli/printed-command') as { printedCommand(command: string): string };
+
 type Enrollment = Pick<ThreadEnrollment, 'parentChannelId' | 'guildId' | 'active' | 'detail'>;
 type EnrollmentReader = { getThreadEnrollment(threadId: string): Enrollment | null };
 export type TownHallSourceStore = TownHallJournalStateStore & EnrollmentReader & {
@@ -16,7 +18,7 @@ type SourceAction = typeof TOWN_HALL_SOURCE_ACTION[keyof typeof TOWN_HALL_SOURCE
 
 export const TOWN_HALL_WITHDRAW_SOURCE_REQUIRED = 'town-hall withdrawal requires the current broadcast source';
 export const TOWN_HALL_SOURCE_DELETED_MESSAGE =
-  'The town hall source thread was deleted. Use town-hall-status or town-hall-withdraw with the broadcast ID.';
+  `The town hall source thread was deleted. Use ${printedCommand('town-hall-status')} or ${printedCommand('town-hall-withdraw')} with the broadcast ID.`;
 
 function isDeletedEnrollment(enrollment: Enrollment | null, source: TownHallAddress): boolean {
   return enrollment?.guildId === source.guildId && !enrollment.active && enrollment.detail === THREAD_DEACTIVATION_DETAILS.DELETED;

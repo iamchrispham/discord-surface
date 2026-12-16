@@ -39,7 +39,8 @@ test('the original source still reads and withdraws exactly once after deletion,
   const resend = transport();
   const refusal = await f.run('town-hall-send', [], resend);
   assert.equal(refusal.exit, 1);
-  assert.match(refusal.result.stopped, /source thread was deleted.*town-hall-status.*town-hall-withdraw/);
+  assert.equal(refusal.result.stopped,
+    'The town hall source thread was deleted. Use discord-surface town-hall-status or discord-surface town-hall-withdraw with the broadcast ID.');
   assert.deepEqual(resend.calls, []);
   assert.equal(f.cli('town-hall-status', callerFlags(f, { 'agent-thread-id': '110' })).result.stopped,
     'town-hall broadcast not found for this source');

@@ -272,7 +272,7 @@ test('public CLI refuses a missing or empty store with a next step and creates n
   for (const db of [path.join(f.dir, 'absent', 'surface.sqlite'), empty]) {
     const before = fs.readdirSync(f.dir);
     await assert.rejects(decisionPresent({ db, 'request-file': file }, refusedStoreDependencies), {
-      message: 'state database is missing. Set up the surface with configure --state-dir <dir> as INSTALL.md shows, or pass the --state-dir the Gateway uses.'
+      message: 'state database is missing. Set up the surface with discord-surface configure --state-dir <dir> as INSTALL.md shows, or pass the --state-dir the Gateway uses.'
     });
     assert.deepEqual(fs.readdirSync(f.dir), before);
     assert.equal(fs.statSync(empty).size, 0);

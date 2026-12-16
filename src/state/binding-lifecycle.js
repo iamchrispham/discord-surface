@@ -7,6 +7,7 @@ const { OUT_OF_RANGE_ROWS, rowsListingOutOfRange } = require('./out-of-range-row
 const { endTownHallHoldsForBinding, TOWN_HALL_HOLD_END } = require('../../dist/state/town-hall-journal/held-children');
 const { listHeldThreads, settleHeldThread } = require('../../dist/state/thread-enrollment/held-messages');
 const { heldDropLog } = require('./thread-enrollment/held-message-disposition');
+const { printedCommand } = require('../cli/printed-command');
 
 function createBindingLifecycleHandlers({
   ADOPTION_REFUSAL_DETAILS,
@@ -132,7 +133,9 @@ function createBindingLifecycleHandlers({
       }
       const existing = this.getBinding(channelId);
       if (!existing) throw new BindingError('channel is not bound');
-      if (!bindingMatchesExpected(existing, expectedBinding)) throw new StaleGenerationError('rebind source changed while posting the Discord fence; run rebind again');
+      if (!bindingMatchesExpected(existing, expectedBinding)) {
+        throw new StaleGenerationError(`rebind source changed while posting the Discord fence; run ${printedCommand('rebind')} again`);
+      }
       if (this.hasUnresolved(channelId)) throw new UnresolvedWorkError('cannot rebind while work drains');
       if (this._hasActiveThreadEnrollments(channelId) && intakeCutoff === null) {
         throw new BindingError('active thread enrollments require an observed intake cutoff');

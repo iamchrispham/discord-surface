@@ -501,7 +501,7 @@ async function decisionPresent(args, dependencies = {}) {
   const request = readDecisionRequest(required(args, 'request-file'));
   const storeNextSteps = new Map([
     ['state database is missing',
-      'Set up the surface with configure --state-dir <dir> as INSTALL.md shows, or pass the --state-dir the Gateway uses.'],
+      `Set up the surface with ${printedCommand('configure --state-dir <dir>')} as INSTALL.md shows, or pass the --state-dir the Gateway uses.`],
     // One refusal covers a store older and newer than this release.
     ['state database is not usable: unsupported state schema',
       "Its schema version is not this release's. Run decision-present from the release that runs this store's Gateway, or start this release's Gateway once to migrate an older store."]
