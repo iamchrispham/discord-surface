@@ -90,7 +90,7 @@ async function startFixture(t, bindings, sharedDb, initialReadBlocked) {
   };
 }
 
-async function status(dir, ...flags) {
+async function statusReport(dir, ...flags) {
   const child = launch(dir, 'status', flags);
   child.stderr.setEncoding('utf8');
   child.stdout.setEncoding('utf8');
@@ -99,7 +99,11 @@ async function status(dir, ...flags) {
   child.stdout.on('data', chunk => { stdout += chunk; });
   child.stderr.on('data', chunk => { stderr += chunk; });
   assert.deepEqual(await once(child, 'close'), [0, null], stderr);
-  return JSON.parse(stdout).gateway;
+  return JSON.parse(stdout);
+}
+
+async function status(dir, ...flags) {
+  return (await statusReport(dir, ...flags)).gateway;
 }
 
 async function assertStatus(dir, processState, report, db) {
@@ -114,6 +118,20 @@ async function assertStatus(dir, processState, report, db) {
 function reportLines(snapshot) {
   return snapshot.lines.filter(line => line.includes(PREFIX));
 }
+
+test('both status modes read the running Gateway thread deadline schedule', TIME_LIMIT, async t => {
+  const gateway = await startFixture(t, 1);
+  await gateway.send({ action: 'ready' });
+  const observation = await gateway.send({ action: 'thread-deadline' });
+  const expected = [{ threadId: '2000', attempts: 0, nextTryAt: new Date(Date.parse(observation.time) + 60_000).toISOString() }];
+  for (const flags of [[], ['--all']]) {
+    const report = await statusReport(gateway.dir, ...flags);
+    assert.equal(report.gateway.state, 'running');
+    assert.deepEqual(report.readiness.threadDeadlineRetries, expected);
+  }
+  await gateway.send({ action: 'stop' });
+  assert.equal((await statusReport(gateway.dir)).readiness.threadDeadlineRetries, undefined);
+});
 
 test('both status modes show the dropped connection after its first save retry', TIME_LIMIT, async t => {
   const gateway = await startFixture(t, 0);

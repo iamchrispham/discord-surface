@@ -4,6 +4,7 @@ const { createPendingReconciliationHandlers } = require('./discord/pending-recon
 const { createTransportRecoveryWaiter } = require('./discord/transport-recovery-waiter');
 const { createTransportRecoveryHandlers } = require('./discord/transport-recovery');
 const { createRefusedThreadRecovery } = require('./discord/refused-thread-recovery');
+const { createThreadDeadlineRetry } = require('./discord/thread-deadline-retry');
 const { createTownHallHoldRecovery } = require('./discord/town-hall-hold-recovery');
 const { discoverPendingThreads, needsThreadDiscovery, skipThreadDiscovery } = require('./discord/startup-thread-enrollment');
 const { createReconnectThreadDiscovery } = require('./discord/reconnect-thread-discovery');
@@ -282,7 +283,7 @@ const liveCheckpointHandlers = createLiveCheckpointHandlers({
 });
 
 class DiscordGateway {
-  constructor({ state, stateDir = path.dirname(state.dbPath), client, logger = () => {}, observeOptions = {}, providers, fetchHistory, recoveryOptions = {}, onReady = null, onFinalClose = null, interactionFetch = globalThis.fetch, courierRoute = null, runtimeIdentity } = {}) {
+  constructor({ state, stateDir = path.dirname(state.dbPath), client, logger = () => {}, observeOptions = {}, providers, fetchHistory, recoveryOptions = {}, onReady = null, onFinalClose = null, interactionFetch = globalThis.fetch, courierRoute = null, runtimeIdentity, onThreadDeadlineRetries } = {}) {
     this.state = state;
     this.stateDir = stateDir;
     this.logger = logger;
@@ -346,6 +347,7 @@ class DiscordGateway {
     this.deferredHandoffRecoveryDelayMs = DEFERRED_HANDOFF_RECOVERY_INITIAL_DELAY_MS;
     this.recoveryHandoff = createRecoveryHandoff({ logger: line => this.logger(line), active: () => !this.stopping });
     this.refusedThreadRecovery = createRefusedThreadRecovery(this, waitForRecoveryOperation);
+    this.threadDeadlineRetry = createThreadDeadlineRetry(this, waitForRecoveryOperation, onThreadDeadlineRetries);
     this.deletedAnswerAttempts = createDeletedAnswerAttempts({
       track: (controller, signal, work) => {
         this.controllers.add(controller);
@@ -821,6 +823,7 @@ class DiscordGateway {
   }
 
   noteThreadBoundaryTransition(previous, updated) {
+    this.threadDeadlineRetry.observe(updated);
     if (updated?.state === THREAD_STATES.UNAVAILABLE && (previous?.state !== updated.state || previous?.detail !== updated.detail)) {
       this.refusedThreadRecovery.refresh();
     }
@@ -867,6 +870,7 @@ class DiscordGateway {
   setTransportReady(ready) {
     const wasReady = this.canSendDeliveryNotice();
     this.transportReady = ready;
+    this.threadDeadlineRetry.transportChanged();
     this.refusedThreadRecovery.transportChanged();
     this.townHallHoldRecovery.transportChanged();
     if (this.canSendDeliveryNotice()) {
@@ -1997,6 +2001,7 @@ class DiscordGateway {
     const recordUnrecoveredEnrollment = enrollment => {
       const currentEnrollment = this.state.getThreadEnrollment(enrollment.threadId);
       if (currentEnrollment?.active && [THREAD_STATES.GAP, THREAD_STATES.UNAVAILABLE].includes(currentEnrollment.state)) {
+        this.threadDeadlineRetry.observe(currentEnrollment);
         failure ||= { ready: false, state: currentEnrollment.state };
       } else if (currentEnrollment?.active && currentEnrollment.state === THREAD_STATES.PENDING && !this.isPreAdoptionRetryableThread(enrollment.threadId)) {
         if (!isDiscoveredThreadHistoryPending(currentEnrollment)) {

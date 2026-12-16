@@ -401,12 +401,15 @@ function status(args) {
         ...(evidence ? { lateNativeEvidence: { resolution: MESSAGE_RECOVERY_RESOLUTIONS.NOT_SUBMITTED, evidence } } : {}),
         ...uncertainty, ...(answerDelivery ? { answerDelivery } : {}) });
     }
-    const { config, readiness, bindings, held, heldSessions, releasedUncertain, endedFailureNotices,
+    const { config, readiness: baseReadiness, bindings, held, heldSessions, releasedUncertain, endedFailureNotices,
       failedDeletedDecisionAnswers, endedDeletedDecisionAnswers, setAsideMessages, window, messages, receipts, courierDeliveries } = state.statusHistory({ all: args.all === true });
     const { listUnfinishedTownHalls } = require('../dist/state/town-hall-journal/progress');
     const { StateCorruptError, discordNonce } = require('./state');
     const townHallBroadcasts = listUnfinishedTownHalls({ StateCorruptError, BindingError, discordNonce }, state, MESSAGE_STATES, Date.now());
-    const runtime = gatewayProcessStatus(pathsFor(args));
+    const { threadDeadlineStatus } = require('./cli/thread-deadline-status');
+    const { threadDeadlineRetries, ...runtime } = gatewayProcessStatus(pathsFor(args), { includeThreadDeadlineRetries: true });
+    const retries = threadDeadlineStatus({ ...runtime, threadDeadlineRetries }, baseReadiness, bindings);
+    const readiness = retries.length ? { ...baseReadiness, threadDeadlineRetries: retries } : baseReadiness;
     print({ config, gateway: state.gatewayStatusWithConnectionReport(runtime), readiness, bindings, held, heldSessions,
       ...(releasedUncertain ? { releasedUncertain } : {}), endedFailureNotices,
       ...(failedDeletedDecisionAnswers ? { failedDeletedDecisionAnswers } : {}),

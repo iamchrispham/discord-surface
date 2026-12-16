@@ -6,6 +6,7 @@ const { DiscordGateway, RECOVERY_POLICIES } = require('../discord');
 const { GatewayFinalCloseError, hasStartupFinalClose } = require('../discord/lifecycle');
 const { caughtError } = require('../discord/recovery-fetch');
 const { createClaudeSubmittedReoffer } = require('./claude-submitted-reoffer');
+const { publishThreadDeadlineRetries } = require('./thread-deadline-status');
 
 // Owns the long-running Gateway runtime lifecycle: transport wake/recovery, the
 // foreground run loop, and the start/stop process contract.
@@ -163,6 +164,10 @@ function createRuntimeLifecycle({ openState, pathsFor, SurfaceState, resolveCour
         state,
         stateDir: paths.stateDir,
         runtimeIdentity,
+        onThreadDeadlineRetries: retries => {
+          try { publishThreadDeadlineRetries(paths.pid, runtimeIdentity, retries); }
+          catch (error) { process.stderr.write(`discord-surface: thread deadline status update failed: ${caughtError(error).message}\n`); }
+        },
         observeOptions: { timeoutMs: Number(args['reply-timeout-ms'] || 120000) },
         logger: message => process.stderr.write(`discord-surface: ${message}\n`),
         onReady: () => bindingWake.start(),

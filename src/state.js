@@ -771,7 +771,8 @@ class SurfaceState {
   }
 
   _notifyThreadBoundaryTransition(previous, updated) {
-    if (previous && updated && previous.state !== updated.state) {
+    if (previous && updated && (previous.state !== updated.state ||
+      (updated.state === THREAD_STATES.UNAVAILABLE && previous.detail !== updated.detail))) {
       try { this.threadBoundaryObserver?.(previous, updated); } catch {}
     }
   }
