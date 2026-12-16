@@ -1,7 +1,6 @@
 'use strict';
 
 const { StateCorruptError } = require('./errors');
-const { caughtMessage } = require('../discord/recovery-fetch');
 
 const PREFIX = 'unreadable-message:';
 const REASON_LIMIT = 256;
@@ -30,6 +29,7 @@ function readMessageForWork(state, messageId, { offeredChannelId, logger } = {})
       FROM messages WHERE discord_id=?`).get(messageId);
     if (!row) throw error;
     if (offeredChannelId && row.channelId !== offeredChannelId) return { message: null, setAside: true };
+    const { caughtMessage } = require('../discord/recovery-fetch');
     const record = { messageId, channelId: row.channelId, reason: caughtMessage(error).slice(0, REASON_LIMIT),
       recordedAt: new Date().toISOString() };
     const { changes } = state.db.prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING')
