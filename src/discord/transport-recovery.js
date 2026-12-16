@@ -85,7 +85,8 @@ function createTransportRecoveryHandlers({ READINESS, THREAD_STATES, RECOVERY_PO
         .map(binding => this.state.getIntakeWatermark(binding.channelId))
         .find(boundary => boundary?.state !== READINESS.READY && heldByRead(boundary));
       const enrollment = watermark ? null : this.state.listThreadEnrollments()
-        .find(item => item.active && inScope(item.threadId) && item.state !== THREAD_STATES.READY && heldByRead(item));
+        .find(item => item.active && inScope(item.threadId) && item.state !== THREAD_STATES.READY &&
+          heldByRead(item) && !this.threadDeadlineRetry?.owns(item));
       const held = watermark || enrollment;
       return held ? new Error(held.detail) : null;
     };

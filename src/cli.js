@@ -424,15 +424,18 @@ function status(args) {
         ...(latestDispatchRefusal ? { latestDispatchRefusal } : {}),
         ...uncertainty, ...(answerDelivery ? { answerDelivery } : {}) });
     }
-    const { config, readiness, bindings, held, heldSessions, releasedUncertain, endedFailureNotices,
+    const { config, readiness: baseReadiness, bindings, held, heldSessions, releasedUncertain, endedFailureNotices,
       failedDeletedDecisionAnswers, endedDeletedDecisionAnswers, setAsideMessages, window, messages, receipts, courierDeliveries } = state.statusHistory({ all: args.all === true });
-    if (storeFlags && readiness.refusedThreads) {
-      for (const thread of readiness.refusedThreads) thread.recoverCommand += storeFlags;
+    if (storeFlags && baseReadiness.refusedThreads) {
+      for (const thread of baseReadiness.refusedThreads) thread.recoverCommand += storeFlags;
     }
     const { listUnfinishedTownHalls } = require('../dist/state/town-hall-journal/progress');
     const { StateCorruptError, discordNonce } = require('./state');
     const townHallBroadcasts = listUnfinishedTownHalls({ StateCorruptError, BindingError, discordNonce }, state, MESSAGE_STATES, Date.now());
-    const runtime = gatewayProcessStatus(pathsFor(args));
+    const { threadDeadlineStatus } = require('./cli/thread-deadline-status');
+    const { threadDeadlineRetries, ...runtime } = gatewayProcessStatus(pathsFor(args), { includeThreadDeadlineRetries: true });
+    const retries = threadDeadlineStatus({ ...runtime, threadDeadlineRetries }, baseReadiness, bindings, storeFlags);
+    const readiness = retries.length ? { ...baseReadiness, threadDeadlineRetries: retries } : baseReadiness;
     print({ config, gateway: state.gatewayStatusWithConnectionReport(runtime), readiness, bindings, held, heldSessions,
       ...(releasedUncertain ? { releasedUncertain } : {}), endedFailureNotices,
       ...(failedDeletedDecisionAnswers ? { failedDeletedDecisionAnswers } : {}),

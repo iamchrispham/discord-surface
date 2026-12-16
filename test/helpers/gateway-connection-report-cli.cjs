@@ -117,7 +117,11 @@ if (process.argv[2] === 'run') {
           timer?.callback();
         }
       } else if (action === 'advance-retry') advanceRetry(ms);
-      else if (action === 'fail-busy-immediately') gateway.state.db.exec('PRAGMA busy_timeout = 0');
+      else if (action === 'thread-deadline') {
+        const binding = gateway.state.getBinding('1000');
+        gateway.state.enrollThread({ threadId: '2000', parentChannelId: '1000', guildId: 'guild-1', adoptionCutoff: '100' }, binding);
+        gateway.state.markThreadBoundary('2000', 'unavailable', 'Discord recovery deadline: fixture', null, null, binding);
+      } else if (action === 'fail-busy-immediately') gateway.state.db.exec('PRAGMA busy_timeout = 0');
       else if (action === 'stop') await gateway.stop();
       for (const event of events) client.emit(event, 0);
       process.send({ lines: lines.slice(), timer: !!hourly, retry: !!retry, time: new Date().toISOString() });

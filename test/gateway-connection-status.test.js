@@ -9,6 +9,7 @@ const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const test = require('node:test');
 const { SurfaceState, READINESS } = require('../src/state');
+const { publishThreadDeadlineRetries } = require('../src/cli/thread-deadline-status');
 
 const CLI = path.resolve(__dirname, '../src/cli.js');
 const PRELOAD = path.join(__dirname, 'helpers/gateway-connection-report-cli.cjs');
@@ -90,7 +91,7 @@ async function startFixture(t, bindings, sharedDb, initialReadBlocked) {
   };
 }
 
-async function status(dir, ...flags) {
+async function statusReport(dir, ...flags) {
   const child = launch(dir, 'status', flags);
   child.stderr.setEncoding('utf8');
   child.stdout.setEncoding('utf8');
@@ -99,7 +100,11 @@ async function status(dir, ...flags) {
   child.stdout.on('data', chunk => { stdout += chunk; });
   child.stderr.on('data', chunk => { stderr += chunk; });
   assert.deepEqual(await once(child, 'close'), [0, null], stderr);
-  return JSON.parse(stdout).gateway;
+  return JSON.parse(stdout);
+}
+
+async function status(dir, ...flags) {
+  return (await statusReport(dir, ...flags)).gateway;
 }
 
 async function assertStatus(dir, processState, report, db) {
@@ -114,6 +119,41 @@ async function assertStatus(dir, processState, report, db) {
 function reportLines(snapshot) {
   return snapshot.lines.filter(line => line.includes(PREFIX));
 }
+
+test('both status modes read the running Gateway thread deadline schedule', TIME_LIMIT, async t => {
+  const gateway = await startFixture(t, 1);
+  await gateway.send({ action: 'ready' });
+  const observation = await gateway.send({ action: 'thread-deadline' });
+  const expected = [{ threadId: '2000', attempts: 0, nextTryAt: new Date(Date.parse(observation.time) + 60_000).toISOString() }];
+  for (const flags of [[], ['--all']]) {
+    const report = await statusReport(gateway.dir, ...flags);
+    assert.equal(report.gateway.state, 'running');
+    assert.deepEqual(report.readiness.threadDeadlineRetries, expected);
+  }
+  await gateway.send({ action: 'stop' });
+  assert.equal((await statusReport(gateway.dir)).readiness.threadDeadlineRetries, undefined);
+});
+
+test('both status modes print the exhausted thread recovery command with the selected store flags', TIME_LIMIT, async t => {
+  const gateway = await startFixture(t, 1);
+  await gateway.send({ action: 'ready' });
+  await gateway.send({ action: 'thread-deadline' });
+  const pidFile = path.join(gateway.dir, 'runtime.pid');
+  const runtime = JSON.parse(fs.readFileSync(pidFile, 'utf8'));
+  const [retry] = runtime.threadDeadlineRetries;
+  publishThreadDeadlineRetries(pidFile, runtime, [{
+    ...retry, attempts: 10, nextTryAt: null, retriesExhausted: true,
+    recoverCommand: 'recover --intake-channel-id 2000'
+  }]);
+  const command = 'discord-surface recover --intake-channel-id 2000';
+  for (const flags of [[], ['--all']]) {
+    const report = await statusReport(gateway.dir, ...flags);
+    assert.equal(report.readiness.threadDeadlineRetries[0].recoverCommand, `${command} --state-dir='${gateway.dir}'`);
+    const explicitDb = await statusReport(gateway.dir, ...flags, '--db', gateway.db);
+    assert.equal(explicitDb.readiness.threadDeadlineRetries[0].recoverCommand,
+      `${command} --state-dir='${gateway.dir}' --db='${gateway.db}'`);
+  }
+});
 
 test('both status modes show the dropped connection after its first save retry', TIME_LIMIT, async t => {
   const gateway = await startFixture(t, 0);

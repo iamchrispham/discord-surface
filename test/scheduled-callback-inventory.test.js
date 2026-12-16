@@ -267,6 +267,8 @@ const GUARDED_SITES = {
   'Discord interaction': 'reads no database before its async work, which catches its own errors',
   'Discord message': `${HANDOFF}: the channel is caught up from history`,
   'Discord recovery deadline': 'only the deadline callback can throw, and the reply settle it calls hands off',
+  'thread deadline retry': 'moves each due entry forward before starting independent reads',
+  'thread deadline retry work': 'a failed read leaves the entry queued for its next scheduled check',
   'Discord resume': 'the connection report catches its own write and async recovery handles its own errors',
   'Discord shard disconnect': 'the running command stops even if pausing intake throws, and its next start recovers from durable custody',
   'Discord shard ready': 'the connection report catches its own write and async recovery handles its own errors',

@@ -1506,13 +1506,34 @@ channel and other threads continue, so a later message in another route can reac
 first. Messages in the same route retain their order. A message being sent, awaiting a current
 native acknowledgment, uncertain, or posting its reply can hold the whole session. The queue
 can advance when the predecessor runs, receives a current acknowledgment, settles, or leaves
-the session's custody. A pending thread can recover on its own. For an unavailable thread or
-a coverage gap, use `recover --intake-channel-id` with the thread ID. A message seen live and
-in history keeps one delivery record.
+the session's custody. A pending thread can recover on its own. A message seen live and in history
+keeps one delivery record.
+
+When a Discord recovery deadline leaves an enrolled thread unavailable, its first automatic
+retry is due one minute later. Each retry reads that thread and its history, with its own
+30-second deadline. After a timed-out retry starts, the next is due 2, 4, 8, 16, or 32 minutes
+later, then an hour later for each remaining retry. If another recovery owns the work when a
+retry is due, the Gateway waits the same interval again without using a try.
+
+`status` and `status --all` show the number of timed-out retries and the next scheduled time
+under `readiness.threadDeadlineRetries` while the Gateway is running. After ten timed-out
+retries, the thread stays unavailable and both status and the log show
+`discord-surface recover --intake-channel-id <thread-id>`. Status includes any
+`--state-dir` and `--db` flags used to select the store. When using the command from the log,
+add the Gateway's store flags if it uses a custom store.
+If a restart, reconnect, or explicit recovery meets another deadline, the count starts at
+zero and the first retry is due one minute later. A new deadline during delivery also
+starts a fresh schedule. The timed retry hands retryable network failures and failed delivery
+to the normal recovery follow-up. If that follow-up's own delivery lookup records another
+HTTP 503, queued messages wait for the next reconnect. A later message in the thread leaves
+them queued.
+See [#800](https://github.com/iamchrispham/discord-surface/issues/800). The deadline schedule
+ends when the thread recovers, is deleted or refused, loses its binding, or the Gateway
+disconnects or stops.
 A genuine coverage gap, including a page or message bound, remains held for explicit
 reconciliation. Deadline exhaustion records retryable unavailability instead of claiming missing
-history. A later startup, reconnect, attach, or explicit recovery rechecks the boundary within
-the existing deadline and resumes from confirmed coverage. HTTP 503 remains retryable. HTTP 403,
+history. Recovery resumes from confirmed coverage. A later startup, reconnect, attach, or explicit
+recovery also rechecks an unavailable boundary. HTTP 503 remains retryable. HTTP 403,
 unclassified failures, and explicit gaps do not gain automatic retry permission. The native
 output cursor is separate from this inbound Discord watermark.
 
