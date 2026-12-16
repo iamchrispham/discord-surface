@@ -85,7 +85,7 @@ function originalInput(message, active, eventToInput) {
   return { ...original, content, attachments };
 }
 
-function reserve(state, input, activation, now, readiness) {
+function reserve(state, input, activation, now, readyBinding, deferReadiness) {
   return state.transaction(() => {
     if (position(state)?.activation !== activation) return null;
     const key = RECORD_PREFIX + input.id;
@@ -98,7 +98,7 @@ function reserve(state, input, activation, now, readiness) {
         conductorId: binding.conductorId, generation: binding.generation, repoKey: binding.repoKey,
         sessionRoot: binding.sessionRoot, active: true,
         nonce: nonce(input.id, binding.channelId),
-        stage: binding.readiness === readiness ? STAGE.PLANNED : STAGE.NOT_READY
+        stage: deferReadiness || binding.readiness === readyBinding ? STAGE.PLANNED : STAGE.NOT_READY
       }));
     write(state, key, {
       ...input, activation, expired, recipients,
@@ -155,6 +155,7 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
   let wakeTimer;
   let wakeAt = Infinity;
   let historyJob;
+  let unreadActivation;
 
   function trackCopies(key, record) {
     if (record.recipients.some(copy => PENDING.has(copy.stage))) pendingCopies.add(key);
@@ -163,7 +164,7 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
   }
 
   function reserveRecord(input, activation) {
-    const key = reserve(state, input, activation, Date.now(), readyBinding);
+    const key = reserve(state, input, activation, Date.now(), readyBinding, !gateway.canSendDeliveryNotice());
     if (key) trackCopies(key, read(state, key));
     return key;
   }
@@ -179,6 +180,7 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
     const orderId = BigInt(message.operatorTownHall?.messageId || message.id);
     const destination = message.deliveryChannelId || message.channelId;
     const activation = position(state)?.activation;
+    if (unreadActivation && unreadActivation === activation) return false;
     const now = Date.now();
     let deadline = Infinity;
     for (const key of pendingCopies) {
@@ -245,7 +247,9 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
     if (index !== null && gateway.canSendDeliveryNotice()) {
       const record = read(state, key);
       const copy = record.recipients[index];
-      if (copy.stage === STAGE.POSTED && copy.messageId === id) project(key, index, record, copy);
+      if (copy.stage === STAGE.POSTED && copy.messageId === id && unreadActivation !== record.activation) {
+        project(key, index, record, copy);
+      }
     }
   }
 
@@ -433,6 +437,7 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
 
   function run(key) {
     if (!gateway.canSendDeliveryNotice()) return;
+    if (unreadActivation && unreadActivation === position(state)?.activation) return;
     const existing = jobs.get(key);
     if (existing) return existing.controller.signal.aborted ? existing.work.then(() => run(key), () => run(key)) : existing.work;
     const controller = new AbortController();
@@ -458,13 +463,7 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
     });
   }
 
-  async function scanHistory(active, signal) {
-    const deadline = Date.now() + gateway.recoveryTimeoutMs;
-    const channel = await waitForRecoveryOperation(
-      () => gateway.client.channels.fetch(active.channelId, { force: true }), signal, deadline);
-    if (channel?.id !== active.channelId || channel.guildId !== active.guildId || channel.isThread?.()) {
-      throw new Error('configured Town Hall channel could not be read');
-    }
+  async function scanHistory(active, channel, signal, deadline) {
     const floor = BigInt(active.after ?? (BigInt(discordIdAt(active.startedAt)) - 1n));
     let before = active.scan?.before;
     let through = active.scan?.through ?? active.after;
@@ -490,12 +489,36 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
       before = page[0]?.id;
       if (page.length < limit || BigInt(before) <= floor) {
         const after = through && BigInt(through) > floor ? through : active.after;
-        return checkpoint(active, { after, scan: null }) && Boolean(active.scan);
+        return checkpoint(active, { after, scan: null });
       }
       if (!checkpoint(active, { scan: { before, through } })) return false;
       remaining -= page.length;
     }
-    return true;
+    return false;
+  }
+
+  async function readHistory(active, signal) {
+    const deadline = Date.now() + gateway.recoveryTimeoutMs;
+    const channel = await waitForRecoveryOperation(
+      () => gateway.client.channels.fetch(active.channelId, { force: true }), signal, deadline);
+    if (channel?.id !== active.channelId || channel.guildId !== active.guildId || channel.isThread?.()) {
+      throw new Error('configured Town Hall channel could not be read');
+    }
+    // A saved backward cursor covers an earlier snapshot. Read the head again after finishing it.
+    let resuming = Boolean(active.scan);
+    const { activation } = active;
+    do {
+      const complete = await scanHistory(active, channel, signal, deadline);
+      active = position(state);
+      if (signal.aborted || active?.activation !== activation) return;
+      if (complete && !resuming) {
+        unreadActivation = undefined;
+        if (gateway.canSendDeliveryNotice()) resumeRecords();
+        return;
+      }
+      if (complete) resuming = false;
+    } while (Date.now() < deadline);
+    throw new Error('Town Hall history recovery deadline exceeded');
   }
 
   function resumeRecords() {
@@ -504,35 +527,48 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
     }
   }
 
-  function recover(config) {
-    if (!gateway.canSendDeliveryNotice()) return;
+  function retryHistory() {
+    if (gateway.canSendDeliveryNotice()) return recover();
+  }
+
+  function resume() {
+    try {
+      const active = position(state, state.getConfig?.() ?? {});
+      if (!active) return;
+      if (active.activation === unreadActivation) gateway.recoveryHandoff.retry(HISTORY_JOB, retryHistory);
+      else resumeRecords();
+    } catch (error) {
+      gateway.recoveryHandoff.retry(HISTORY_JOB, retryHistory, error);
+    }
+  }
+
+  function recover() {
+    if (historyJob) {
+      if (!historyJob.controller.signal.aborted) return historyJob.work;
+      const { connectionEpoch } = gateway;
+      return historyJob.work.then(() => {
+        if (!gateway.stopping && connectionEpoch === gateway.connectionEpoch) return recover();
+      });
+    }
     let active;
     try {
-      active = position(state, config ?? state.getConfig?.() ?? {});
-      if (active && !historyJob) {
+      active = position(state, state.getConfig?.() ?? {});
+      if (active) {
+        unreadActivation = active.activation;
         for (const { key, value } of listTownHallMeta(state, RECORD_PREFIX)) trackCopies(key, JSON.parse(value));
       }
     }
     catch (error) {
-      gateway.recoveryHandoff.retry(HISTORY_JOB, recover, error);
+      gateway.recoveryHandoff.retry(HISTORY_JOB, retryHistory, error);
       return;
     }
     if (!active) return;
-    if (historyJob) {
-      const retry = () => recover();
-      return historyJob.controller.signal.aborted ? historyJob.work.then(retry, retry) : historyJob.work;
-    }
     const controller = new AbortController();
     const { signal } = controller;
-    const work = Promise.resolve().then(async () => {
-      if (signal.aborted) return;
-      try {
-        if (await scanHistory(active, signal)) gateway.recoveryHandoff.retry(HISTORY_JOB, recover);
-      } finally {
-        if (!signal.aborted && gateway.canSendDeliveryNotice()) resumeRecords();
-      }
+    const work = Promise.resolve().then(() => {
+      if (!signal.aborted) return readHistory(active, signal);
     }).catch(error => {
-      if (!signal.aborted) gateway.recoveryHandoff.retry(HISTORY_JOB, recover, error);
+      if (!signal.aborted) gateway.recoveryHandoff.retry(HISTORY_JOB, retryHistory, error);
     }).finally(() => {
       historyJob = null;
       gateway.inFlight.delete(work);
@@ -548,7 +584,7 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
     if (!active || message?.channelId !== active.channelId) return false;
     if (message.channel?.isThread?.() && state.getThreadEnrollment(message.channelId)?.active) return false;
     const input = originalInput(message, active, eventToInput);
-    if (input && gateway.canSendDeliveryNotice()) {
+    if (input && gateway.readyConnection === gateway.connectionEpoch) {
       const key = reserveRecord(input, active.activation);
       if (key) queue(key);
     }
@@ -561,7 +597,7 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
     for (const job of jobs.values()) job.controller.abort();
   }
 
-  return { accept, holdsDispatch, observeEcho, pause, recover };
+  return { accept, holdsDispatch, observeEcho, pause, recover, resume };
 }
 
 module.exports = { createOperatorTownHall, operatorTownHallSource };

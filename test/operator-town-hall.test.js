@@ -21,7 +21,7 @@ const BOT = '888888888888888888';
 const ATTACHMENT = { url: 'https://example.test/note.txt', filename: 'note.txt', contentType: 'text/plain', size: 23 };
 const FIXTURE = Object.freeze({ timeout: 5000 });
 
-function fixture(t, { configured = true, realRecovery = false, timeoutMs } = {}) {
+function fixture(t, { configured = true, realRecovery = false, ...recoveryOptions } = {}) {
   t.mock.method(globalThis, 'fetch', async () => assert.fail('live transport is disabled'));
   const dir = mkdtempSync(path.join(tmpdir(), 'discord-804-gateway-'));
   const secretFile = path.join(dir, 'secret');
@@ -89,7 +89,7 @@ function fixture(t, { configured = true, realRecovery = false, timeoutMs } = {})
       return postBehavior ? postBehavior({ channelId, payload, posted, complete, signal: request.signal }) : complete();
     };
     gateway = new DiscordGateway({ state, client, logger: line => logs.push(line), interactionFetch: fetch,
-      recoveryOptions: { timeoutMs, ordinaryNativePreflight: async () => true },
+      recoveryOptions: { ...recoveryOptions, ordinaryNativePreflight: async () => true },
       providers: { codex: {
         async dispatch(message) { dispatched.push(message); return { status: 'submitted' }; },
         async observe(message) {
@@ -99,7 +99,7 @@ function fixture(t, { configured = true, realRecovery = false, timeoutMs } = {})
         }
       } },
       async fetchHistory(channel, options) {
-        const barrier = historyGate?.(channel);
+        const barrier = historyGate?.(channel, options);
         if (barrier) await barrier;
         reads.push({ channelId: channel.id, options });
         return (messages.get(channel.id) || []).filter(event => (!options.before || BigInt(event.id) < BigInt(options.before)) &&
@@ -224,19 +224,89 @@ test('reconnect history keeps a direct message behind an earlier copy without a 
   const later = f.history(f.message({ channelId: '201' }));
   f.setPostBehavior(null);
   const roomHistory = Promise.withResolvers();
-  f.setHistoryGate(channel => channel.id === ROOM ? roomHistory.promise : undefined);
+  const roomRead = Promise.withResolvers();
+  f.setHistoryGate(channel => {
+    if (channel.id !== ROOM) return;
+    roomRead.resolve();
+    return roomHistory.promise;
+  });
   let beforeCopy;
   try {
     f.client.emit('shardResume', 0);
-    await f.gateway.reconnectPromise;
-    assert.ok(f.state.getMessage(later.id));
+    await roomRead.promise;
     beforeCopy = f.dispatched.map(row => row.id);
   } finally {
     roomHistory.resolve();
   }
+  await f.gateway.reconnectPromise;
   await f.idle();
+  assert.ok(f.state.getMessage(later.id));
   assert.deepEqual(beforeCopy, []);
   assert.deepEqual(f.dispatched.map(row => row.id), [copy.id, later.id]);
+});
+
+for (const reconnect of [false, true]) {
+  test(`${reconnect ? 'reconnect' : 'startup'} reserves unseen Town Hall history before conductor catch-up`, FIXTURE, async t => {
+    const f = fixture(t, { realRecovery: true });
+    f.binding('201');
+    if (reconnect) {
+      await f.ready();
+      await f.idle();
+      f.reads.length = 0;
+      f.client.emit('shardReconnecting', 0);
+    }
+    const older = f.history(f.message({ content: 'older Town Hall' }));
+    const later = f.history(f.message({ channelId: '201', content: 'later direct' }));
+    if (reconnect) {
+      f.client.emit('shardResume', 0);
+      await f.gateway.reconnectPromise;
+    } else {
+      await f.ready();
+      await f.gateway.reconcilePending();
+    }
+    await f.idle();
+    assert.deepEqual({ firstRead: f.reads[0].channelId, delivered: f.dispatched.map(row => row.operatorTownHall?.messageId || row.id) },
+      { firstRead: ROOM, delivered: [older.id, later.id] });
+  });
+}
+
+test('a one-message budget never publishes the newest page of Town Hall history early', FIXTURE, async t => {
+  const f = fixture(t, { maxMessages: 1 });
+  f.binding('201');
+  const older = f.history(f.message({ content: 'older Town Hall' }));
+  const newer = f.history(f.message({ content: 'newer Town Hall' }));
+  const postsBeforeFloor = [];
+  f.setPostBehavior(({ channelId, complete }) => {
+    if (channelId === '201' && f.roomPosition().after !== newer.id) postsBeforeFloor.push(channelId);
+    return complete();
+  });
+  await f.ready();
+  await f.idle();
+  assert.deepEqual({ postsBeforeFloor, delivered: f.dispatched.map(row => row.operatorTownHall.messageId) },
+    { postsBeforeFloor: [], delivered: [older.id, newer.id] });
+  assert.deepEqual(f.reads.filter(read => read.channelId === ROOM).map(read => read.options.before), [undefined, newer.id, older.id]);
+});
+
+test('a timed-out Town Hall scan releases conductor catch-up and leaves partial history unposted', FIXTURE, async t => {
+  const f = fixture(t, { realRecovery: true, pageLimit: 1, timeoutMs: 100 });
+  f.binding('201');
+  await f.ready();
+  await f.idle();
+  f.client.emit('shardReconnecting', 0);
+  f.history(f.message({ content: 'unseen older Town Hall' }));
+  const newer = f.history(f.message({ content: 'seen newer Town Hall' }));
+  const later = f.history(f.message({ channelId: '201', content: 'later direct' }));
+  const blocked = Promise.withResolvers();
+  f.setHistoryGate((channel, options) => channel.id === ROOM && options.before ? blocked.promise : undefined);
+  try {
+    f.client.emit('shardResume', 0);
+    await f.gateway.reconnectPromise;
+    await f.idle();
+    assert.deepEqual({ dispatched: f.dispatched.map(row => row.id), posted: f.posts.map(post => post.channelId),
+      checkpoint: f.roomPosition().scan?.before }, { dispatched: [later.id], posted: [], checkpoint: newer.id });
+  } finally {
+    blocked.resolve();
+  }
 });
 
 test('a saved copy row releases the channel even if its journal still says posted', FIXTURE, async t => {
@@ -252,20 +322,12 @@ test('a saved copy row releases the channel even if its journal still says poste
   plan.recipients[0].stage = 'posted';
   f.state.db.prepare('UPDATE meta SET value=? WHERE key=?').run(JSON.stringify(plan), `operator-town-hall:original:${original.id}`);
 
-  const roomHistory = Promise.withResolvers();
-  f.setHistoryGate(channel => channel.id === ROOM ? roomHistory.promise : undefined);
   const later = f.message({ channelId: '201' });
-  let beforeScan;
-  try {
-    await f.restart();
-    f.client.emit('messageCreate', later);
-    await new Promise(resolve => setImmediate(resolve));
-    beforeScan = f.dispatched.map(row => row.id);
-  } finally {
-    roomHistory.resolve();
-  }
+  f.client.emit('messageCreate', original);
+  assert.equal(f.gateway.operatorTownHall.holdsDispatch({ id: later.id, channelId: later.channelId,
+    generation: f.state.getBinding('201').generation }), false);
+  f.client.emit('messageCreate', later);
   await f.idle();
-  assert.deepEqual(beforeScan, [copyId, later.id]);
   assert.deepEqual(f.dispatched.map(row => row.id), [copyId, later.id]);
 });
 

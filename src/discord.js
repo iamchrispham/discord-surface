@@ -897,7 +897,7 @@ class DiscordGateway {
     return this.started && this.transportReady && !this.stopping;
   }
 
-  setTransportReady(ready, config) {
+  setTransportReady(ready) {
     const wasReady = this.canSendDeliveryNotice();
     this.transportReady = ready;
     if (!ready) this.operatorTownHall.pause();
@@ -912,7 +912,7 @@ class DiscordGateway {
     if (this.canSendDeliveryNotice()) {
       if (!wasReady) {
         this.answerNotices.refresh(true);
-        this.operatorTownHall.recover(config);
+        this.operatorTownHall.resume();
       }
       this.notSubmittedFollowUp.schedule.arm(Date.now());
       this.reconnectThreadDiscovery.wake();
@@ -1172,6 +1172,7 @@ class DiscordGateway {
 
   beginReconnectRecovery(reason) {
     if (this.stopping) return Promise.resolve({ ready: false, state: 'stopped' });
+    this.pauseLiveDispatch();
     this.setTransportReady(false);
     this.createInteractionRecoveryBarrier();
     const connectionEpoch = this.connectionEpoch;
@@ -1182,7 +1183,7 @@ class DiscordGateway {
       await previousRecovery?.catch(() => {});
       await previousCheckpoint?.catch(() => {});
       if (this.stopping || connectionEpoch !== this.connectionEpoch) return { ready: false, state: 'stopped' };
-      const result = await this.recoverTransport('reconnect', lifecycleEpoch);
+      const result = await this.recoverConnectedTransport('reconnect', lifecycleEpoch, connectionEpoch);
       if (this.isCurrentLifecycle(lifecycleEpoch) && !this.stopping && connectionEpoch === this.connectionEpoch && result.state !== 'stopped') {
         this.setTransportReady(true);
         if (result.ready) await this.reconcilePending();
@@ -2100,6 +2101,15 @@ class DiscordGateway {
   }
 
   recoverTransport(reason, ...args) { return transportRecovery.recoverTransport.apply(this, arguments); }
+
+  async recoverConnectedTransport(reason, lifecycleEpoch, connectionEpoch) {
+    const townHallRead = this.operatorTownHall.recover();
+    if (townHallRead) await townHallRead;
+    if (!this.isCurrentLifecycle(lifecycleEpoch) || connectionEpoch !== this.connectionEpoch) {
+      return { ready: false, state: 'stopped' };
+    }
+    return this.recoverTransport(reason, lifecycleEpoch);
+  }
 
   handOffFailedRecovery(reason, ...args) { return transportRecovery.handOffFailedRecovery.apply(this, arguments); }
 

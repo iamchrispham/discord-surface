@@ -98,9 +98,8 @@ function createGatewayLifecycleHandlers({
         this.readyConnection = loginConnection;
         this.recordConnectionReady();
       }
-      let startupConfig;
       try {
-        startupConfig = this.state.requireConfig();
+        const startupConfig = this.state.requireConfig();
         await this.registerApplicationCommand(startupConfig.guildId);
       } catch (error) {
         this.logger(`Discord application command registration failed: ${caughtError(error).message}`);
@@ -117,7 +116,7 @@ function createGatewayLifecycleHandlers({
       await scanStartupThreads(this, boundParents, epoch, waitForRecoveryOperation);
       checkFinalClose();
       const recoveryConnection = this.connectionEpoch;
-      const recovery = await this.recoverTransport('startup', epoch);
+      const recovery = await this.recoverConnectedTransport('startup', epoch, recoveryConnection);
       if (!this.isCurrentLifecycle(epoch)) throw recoveryError(CODEX_VALIDATION_KINDS.STOPPED, 'Discord startup was stopped during recovery');
       const reconnectableIntake = recovery.state === 'stopped' && recoveryConnection !== this.connectionEpoch;
       const finalClose = startupFinalCloses.get(this);
@@ -159,7 +158,7 @@ function createGatewayLifecycleHandlers({
       if (hasEndpointUnavailableBinding) this.ready = true;
       const reconnectBeforeSetup = this.reconnectPromise;
       this.started = true;
-      this.setTransportReady(!reconnectableIntake && this.readyConnection === this.connectionEpoch, startupConfig);
+      this.setTransportReady(!reconnectableIntake && this.readyConnection === this.connectionEpoch);
       if (recovery.error) this.handOffFailedRecovery('startup', epoch);
       this.flushLegacyParentReconciliation();
       this.resolveInteractionRecovery(this.transportReady);
