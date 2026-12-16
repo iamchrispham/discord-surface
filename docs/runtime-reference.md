@@ -150,6 +150,13 @@ for five full threads. An arrival past either limit leaves an `intake-rejected` 
 each refusal. A later return can still deliver that arrival from Discord history. If Discord
 deletes it first, the receipt is the remaining trace.
 
+A message that reaches intake while its thread is refused writes one `intake-rejected`
+receipt even when the kept-message limit prevents saving a copy. These receipts grow by
+one per arrival, including repeat arrivals. Return, retirement and unbind clear kept
+copies as described below. The adapter has no command or automatic rule to remove these
+receipts. In a scratch store, 1,000 short-message overflow receipts with 18-digit
+message IDs added about 280 KB of SQLite pages, including indexes and excluding the WAL.
+
 Once an automatic return takes up a thread or another return sets it pending, the Gateway
 keeps fetched history and qualifying live arrivals for replay in ID order, including live
 copies that Discord deletes. Failed returns can each leave more kept messages, and a thread
