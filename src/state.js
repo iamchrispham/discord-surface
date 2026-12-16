@@ -1187,6 +1187,10 @@ class SurfaceState {
     return decisionHandlers.getClick(this, interactionId);
   }
 
+  isDecisionQuestionAnswered(interactionId) {
+    return require('../dist/state/decision/journal-reads').questionAnswerIsRecorded(this, interactionId);
+  }
+
   beginDecisionCallback(interactionId) {
     return decisionHandlers.beginCallback(this, interactionId);
   }

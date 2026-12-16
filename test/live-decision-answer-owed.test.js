@@ -8,24 +8,26 @@ const canonical = require('../src/decision-canonical');
 const { DiscordGateway } = require('../src/discord');
 const { encodeDecisionCustomId } = require('../src/discord-interaction');
 const { SurfaceState } = require('../src/state');
-const { fixture, closeFixture, canonicalRoute, presentation } = require('./decision-state-fixture');
+const { fixture, closeFixture, canonicalRoute, presentation, click, materializedWinner } = require('./decision-state-fixture');
 
 const START = 1_765_000_000_000;
 const HOUR = 3_600_000;
 const THREAD = '76901';
 const PARENT = 'channel';
 const ID = '76902';
+const OTHER_ID = '76903';
 const FAILURE_KEY = 'deleted-decision-answer-failure:' + ID;
 const NOTICE_KEY = 'unrecorded-decision-answer-notice:' + ID;
 const { CANONICAL_OPERATIONS: OPS, CANONICAL_RUN_STATUSES: RUN } = canonical;
 const good = payload => ({ status: RUN.COMPLETE, payload: { ok: true, ...payload } });
 const refused = { status: RUN.COMPLETE, payload: { ok: false } };
 
-function setup(t, { channel = THREAD, initialFailure = null } = {}) {
+function setup(t, { channel = THREAD, initialFailure = null, binding } = {}) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: START });
-  const f = fixture();
-  const events = { attempts: [], callbacks: [], posts: [], logs: [], projected: [] };
+  const f = fixture({ binding });
+  const events = { attempts: [], callbacks: [], posts: [], logs: [], projected: [], writes: [], dispatches: [] };
   let failure = initialFailure;
+  let winner;
   let heldLookup;
   const gateways = [];
   t.after(async () => {
@@ -45,10 +47,14 @@ function setup(t, { channel = THREAD, initialFailure = null } = {}) {
       if (failure === 'settle') return refused;
       if (failure === 'claim') return good({ winner: { source: 'claim', materialized: false },
         canonical_reference: { qid: input.qid, question_generation: input.generation, evidence_name: 'claim.json' } });
+      if (winner === undefined) {
+        winner = input.selected;
+        events.writes.push(winner);
+      }
       return good({});
     }
     if (failure === 'read') return refused;
-    const record = { qid: input.qid, question_generation: input.generation, target: 'run:769', answer: 'approve' };
+    const record = { qid: input.qid, question_generation: input.generation, target: 'run:769', answer: winner };
     return good({ ...record, answer: failure === 'invalid' ? {} : record, operation: OPS.READ,
       evidence_name: 'answer.json', source: 'current' });
   });
@@ -82,7 +88,10 @@ function setup(t, { channel = THREAD, initialFailure = null } = {}) {
         };
       } }
     });
-    const gateway = new DiscordGateway({ state, client, providers: {}, logger: line => events.logs.push(line),
+    const gateway = new DiscordGateway({ state, client, providers: { codex: { async dispatch(message) {
+      events.dispatches.push([message.id, Date.now() - START]);
+      return { status: 'submitted' };
+    } } }, logger: line => events.logs.push(line),
       interactionFetch: async (_url, { body }) => {
         events.callbacks.push(JSON.parse(body));
         return { ok: true, status: 204, body: { async cancel() {} } };
@@ -98,6 +107,7 @@ function setup(t, { channel = THREAD, initialFailure = null } = {}) {
     if (channel !== PARENT) {
       f.state.enrollThread({ threadId: channel, parentChannelId: PARENT, guildId: 'guild', adoptionCutoff: '100' },
         f.state.getBinding(PARENT));
+      f.state.markThreadBoundary(channel, 'ready');
     }
     const p = presentation(f.state, { channelId: channel, qid: 'question-769', target: 'run:769',
       canonicalRoute: canonicalRoute(f.dir, '769'), content: 'Synthetic question' });
@@ -129,6 +139,10 @@ async function tick(t, gateway, ms) {
 const row = (state, key = FAILURE_KEY) => JSON.parse(state.db.prepare('SELECT value FROM meta WHERE key=?').get(key)?.value ?? 'null');
 const entered = events => events.logs.filter(line => line.includes('answer not recorded:'));
 const notice = 'Your answer has not been recorded yet. The Gateway will keep trying. The question stays open until your answer is recorded.';
+
+function secondClick(event, button) {
+  return { ...event, id: OTHER_ID, customId: encodeDecisionCustomId('presentation-1', button) };
+}
 
 async function status(t, f, ...args) {
   const saved = process.argv;
@@ -287,4 +301,58 @@ test('idle hour counts SQL and timer firings with no owed answers', async t => {
   await tick(t, gateway, HOUR);
   t.diagnostic(JSON.stringify({ idleHour: { sql, timers } }));
   assert.deepEqual({ sql, timers }, { sql: 0, timers: 0 });
+});
+
+for (const at of [1, 30, 59]) {
+  for (const button of [0, 1]) {
+    test(`a second click at ${at}s on button ${button} ends the owed click silently`, async t => {
+      const s = setup(t, { initialFailure: 'route' });
+      const event = s.register();
+      const gateway = s.start();
+      await gateway.handleInteraction(event);
+      for (let second = 1; second <= at; second++) await tick(t, gateway, 1000);
+      assert.equal(row(s.f.state).interactionId, ID);
+      s.repair();
+      await gateway.handleInteraction(secondClick(event, button));
+      const attemptsAtRecording = [...s.events.attempts];
+      const failed = await status(t, s.f);
+      const failedAll = await status(t, s.f, '--all');
+      for (let second = at + 1; second <= 125; second++) await tick(t, gateway, 1000);
+      await gateway.handleInteraction(event);
+      assert.deepEqual({ posts: s.events.posts, failed, failedAll, attempts: s.events.attempts },
+        { posts: [], failed: undefined, failedAll: undefined, attempts: attemptsAtRecording });
+      assert.deepEqual(s.events.writes, [button === 0 ? 'approve' : 'decline']);
+      assert.deepEqual(s.events.dispatches, [[OTHER_ID, at * 1000]]);
+      assert.equal(s.f.state.getDecisionClick(ID).canonical, null);
+      assert.equal(s.f.state.listDecisionPendingWork().length, 0);
+    });
+  }
+}
+
+test('a second recorded click also ends owed work in a deleted thread', async t => {
+  const s = setup(t, { initialFailure: 'route' });
+  s.register();
+  const { state } = s.f;
+  for (const id of [ID, OTHER_ID]) {
+    assert.equal(state.admitDecisionClickAndBeginCallback(click(state, {
+      interactionId: id, channelId: THREAD, messageId: 'message-769'
+    })).accepted, true);
+    state.recordDecisionCallbackOutcome(id, 'sent');
+  }
+  state.retireDeletedThread(THREAD);
+  const gateway = s.start();
+  await gateway.startDecisionRecovery();
+  await drain(gateway);
+  for (let second = 1; second <= 59; second++) await tick(t, gateway, 1000);
+  assert.equal(row(state).interactionId, ID);
+  assert.equal(state.importDecisionWinner(OTHER_ID, materializedWinner({
+    qid: 'question-769', target: 'run:769', answer: 'approve'
+  })).accepted, true);
+  const attemptsAtRecording = [...s.events.attempts];
+  const failed = await status(t, s.f);
+  for (let second = 60; second <= 65; second++) await tick(t, gateway, 1000);
+  t.diagnostic(JSON.stringify({ failed, posts: s.events.posts, attemptsAfterRecording: s.events.attempts.slice(attemptsAtRecording.length) }));
+  assert.deepEqual({ failed, posts: s.events.posts, attempts: s.events.attempts },
+    { failed: undefined, posts: [], attempts: attemptsAtRecording });
+  assert.deepEqual(state.listDecisionAnswersFromRetiredThreads(), []);
 });

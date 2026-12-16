@@ -54,6 +54,7 @@ import {
 } from './reducer';
 import { clearRecordedDecisionFailure, markDecisionFailureThreadDeleted } from './deleted-answer-failures';
 import { endedAnswerIds } from './ended-answer-notice';
+import { questionAnswerIsRecorded, unansweredQuestionClickIds } from './journal-reads';
 
 const DELETED_THREAD_PROJECTION_REASON = 'Discord thread was deleted before the button edit could be confirmed';
 
@@ -122,7 +123,8 @@ function admitClickInTransaction(
     return {
       accepted: false,
       duplicate: true,
-      continuing: PENDING_STATES.has(existing.state),
+      continuing: PENDING_STATES.has(existing.state) &&
+        (!owesDeletedAnswer(existing) || !questionAnswerIsRecorded(state, existing.interactionId)),
       click: mutableClickOutput(existing)
     };
   }
@@ -212,7 +214,9 @@ function recordRetiredClick(state: DecisionStateStore, click: DecisionClick): vo
 function retiredThreadAnswers(state: DecisionStateStore, { retired, presentations }: Snapshot): RetiredDecisionAnswer[] {
   if (!retired.size) return [];
   const ended = endedAnswerIds(state);
-  return [...retired].filter(([click]) => owesDeletedAnswer(click) && !ended.has(click.interactionId))
+  const candidates = [...retired].filter(([click]) => owesDeletedAnswer(click) && !ended.has(click.interactionId));
+  const unanswered = unansweredQuestionClickIds(state, candidates.map(([click]) => click.interactionId));
+  return candidates.filter(([click]) => unanswered.has(click.interactionId))
     .map(([click, threadDeletedAt]) => {
       const presentation = presentations.get(click.presentationId);
       return { click: mutableClickOutput(click), threadDeletedAt,
@@ -220,8 +224,10 @@ function retiredThreadAnswers(state: DecisionStateStore, { retired, presentation
     });
 }
 
-function pendingWork({ clicks }: Snapshot): DecisionClick[] {
-  return [...clicks.values()].filter(click => PENDING_STATES.has(click.state)).map(mutableClickOutput);
+function pendingWork(state: DecisionStateStore, { clicks }: Snapshot): DecisionClick[] {
+  const pending = [...clicks.values()].filter(click => PENDING_STATES.has(click.state));
+  const unanswered = unansweredQuestionClickIds(state, pending.filter(owesDeletedAnswer).map(click => click.interactionId));
+  return pending.filter(click => !owesDeletedAnswer(click) || unanswered.has(click.interactionId)).map(mutableClickOutput);
 }
 
 function queueNativeReturnInTransaction(state: DecisionStateStore, interactionId: string): DecisionTransitionResult {
@@ -560,7 +566,7 @@ export function createDecisionHandlers(): DecisionHandlers {
 
     recoveryClicks(state) {
       const current = snapshot(state);
-      return { pending: pendingWork(current), retired: retiredThreadAnswers(state, current) };
+      return { pending: pendingWork(state, current), retired: retiredThreadAnswers(state, current) };
     },
 
     recordAnswerHandOff(state, interactionId, outcome, { click, reportUnreadable = true, requireClickEvidence = false, deletedThread = false } = {}) {
@@ -595,7 +601,7 @@ export function createDecisionHandlers(): DecisionHandlers {
     },
 
     pendingWork(state) {
-      return pendingWork(snapshot(state));
+      return pendingWork(state, snapshot(state));
     }
   };
 }

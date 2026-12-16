@@ -1,6 +1,6 @@
 import { parseJson, validText } from '../interaction/origin';
 import { ANSWER_NOTICE_OUTCOMES, type AnswerNoticeOutcome } from './answer-notice-outcome';
-import { answerIsRecorded } from './journal-reads';
+import { questionAnswerIsRecorded } from './journal-reads';
 import type { DecisionStateStore } from './types';
 
 const { noticeWait } = require('../../../src/state/notice-retries') as {
@@ -100,7 +100,7 @@ function update(state: DecisionStateStore, row: Ending): void {
 
 function getDueEnding(state: DecisionStateStore, id: string, now: number, retry: boolean): Ending | null {
   const row = getEnding(state, id);
-  return row && noticeOwed(row, retry) && now >= (row.retryAt ?? 0) && !answerIsRecorded(state, id) ? row : null;
+  return row && noticeOwed(row, retry) && now >= (row.retryAt ?? 0) && !questionAnswerIsRecorded(state, id) ? row : null;
 }
 
 export function reserveEndedAnswerNotice(state: DecisionStateStore, id: string, now: number, retry: boolean): number | null {

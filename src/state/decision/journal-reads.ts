@@ -7,7 +7,12 @@ const kinds = Object.values(DECISION_RECEIPT_KINDS);
 const placeholders = kinds.map(() => '?').join(', ');
 
 function field(name: string): string {
-  return `CASE WHEN json_valid(detail) THEN json_extract(detail, '$.${name}') END`;
+  return fieldOf('', name);
+}
+
+function fieldOf(alias: string, name: string): string {
+  const detail = alias ? `${alias}.detail` : 'detail';
+  return `CASE WHEN json_valid(${detail}) THEN json_extract(${detail}, '$.${name}') END`;
 }
 
 export function materializedAnswerExists(id: string, kind = '?'): string {
@@ -18,6 +23,38 @@ export function materializedAnswerExists(id: string, kind = '?'): string {
 export function answerIsRecorded(state: DecisionStateStore, id: string): boolean {
   return state.db.prepare(`SELECT 1 WHERE ${materializedAnswerExists('?')}`)
     .all(DECISION_RECEIPT_KINDS.CANONICAL_IMPORT, id).length > 0;
+}
+
+export const RECORDED_QUESTION_KINDS = {
+  canonicalKind: DECISION_RECEIPT_KINDS.CANONICAL_IMPORT,
+  clickKind: DECISION_RECEIPT_KINDS.CLICK,
+  presentationKind: DECISION_RECEIPT_KINDS.PRESENTATION
+};
+
+export function recordedQuestionAnswerExists(id: string): string {
+  return `(${materializedAnswerExists(id, ':canonicalKind')} OR EXISTS (
+    SELECT 1 FROM receipts click
+    JOIN receipts question ON question.kind=:presentationKind
+      AND ${fieldOf('question', 'presentationId')}=${fieldOf('click', 'presentationId')}
+    JOIN receipts answer ON answer.kind=:canonicalKind AND ${fieldOf('answer', 'materialized')}=1
+      AND ${fieldOf('answer', 'qid')}=${fieldOf('question', 'qid')}
+      AND ${fieldOf('answer', 'questionGeneration')}=${fieldOf('question', 'questionGeneration')}
+      AND ${fieldOf('answer', 'target')}=${fieldOf('question', 'target')}
+    WHERE click.kind=:clickKind AND ${fieldOf('click', 'interactionId')}=${id}
+  ))`;
+}
+
+export function questionAnswerIsRecorded(state: DecisionStateStore, id: string): boolean {
+  return state.db.prepare(`SELECT 1 WHERE ${recordedQuestionAnswerExists(':interactionId')}`)
+    .all({ ...RECORDED_QUESTION_KINDS, interactionId: id }).length > 0;
+}
+
+export function unansweredQuestionClickIds(state: DecisionStateStore, ids: string[]): Set<string> {
+  if (!ids.length) return new Set();
+  const rows = state.db.prepare(`SELECT ids.value AS id FROM json_each(:ids) ids
+    WHERE NOT ${recordedQuestionAnswerExists('ids.value')}`)
+    .all<{ id: string }>({ ...RECORDED_QUESTION_KINDS, ids: JSON.stringify(ids) });
+  return new Set(rows.map(row => row.id));
 }
 
 function selectClicks(scope: Exclude<DecisionJournalScope, { presentationId: string }>): [string, string[]] {

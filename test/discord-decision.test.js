@@ -699,7 +699,7 @@ test('a click whose settle keeps failing uses capped backoff and is logged once'
   ]);
 });
 
-test('a resumed click whose question was answered meanwhile takes that answer and is not applied twice', { timeout: 30000 }, async t => {
+test('a failed click on an already recorded question leaves no owed answer', { timeout: 30000 }, async t => {
   const f = await fixture(t);
   const lines = [];
   f.gateway.logger = line => lines.push(line);
@@ -715,7 +715,7 @@ test('a resumed click whose question was answered meanwhile takes that answer an
   assert.equal(f.dispatches.length, 1, lines.join('\n'));
   assert.equal(decisionMessages(f.state).length, 1);
   const answers = ['answering-click', 'late-click'].map(id => f.state.getDecisionClick(id).canonical?.answer);
-  assert.deepEqual(answers, ['hold', 'hold']);
+  assert.deepEqual(answers, ['hold', undefined]);
   assert.deepEqual(f.state.listDecisionPendingWork(), []);
 });
 

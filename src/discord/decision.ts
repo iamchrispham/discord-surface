@@ -85,6 +85,7 @@ export interface DecisionConsumerState {
     click: DecisionClick | null;
   };
   getDecisionClick(interactionId: string): DecisionClick | null;
+  isDecisionQuestionAnswered?(interactionId: string): boolean;
   recordDecisionCallbackOutcome(interactionId: string, outcome: DecisionTransportOutcome): unknown;
   importDecisionWinner(interactionId: string, result: DecisionCanonicalResult): {
     accepted: boolean;
@@ -556,7 +557,7 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
       }
       if (!due || !bindingInput(binding)) return false;
       const current = state.getDecisionClick(id);
-      if (!current || !owesDeletedAnswer(current)) {
+      if (!current || !owesDeletedAnswer(current) || state.isDecisionQuestionAnswered?.(id)) {
         retry?.forget(id);
         return false;
       }

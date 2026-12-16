@@ -3,7 +3,7 @@ import { caughtText } from '../../discord/recovery-fetch';
 import { activeBindingMatches, bindingIdentity, parseJson, validText, type BindingIdentity } from '../interaction/origin';
 import { ANSWER_NOTICE_OUTCOMES, type AnswerNoticeOutcome } from './answer-notice-outcome';
 import { hasEndedAnswer, recordEndedAnswerInTransaction } from './ended-answer-notice';
-import { answerIsRecorded, materializedAnswerExists } from './journal-reads';
+import { questionAnswerIsRecorded, recordedQuestionAnswerExists, RECORDED_QUESTION_KINDS } from './journal-reads';
 import { DECISION_RECEIPT_KINDS, type DecisionAnswerAttempt, type DecisionBinding, type DecisionClick, type DecisionRecoveryClicks, type DecisionStateStore } from './types';
 
 const { noticeWait } = require('../../../src/state/notice-retries') as {
@@ -146,7 +146,7 @@ export function reserveUnrecordedAnswerNotice(state: DecisionStateStore, click: 
     const [row] = state.db.prepare('SELECT value FROM meta WHERE key=?').all(PREFIX + id);
     const failure = failureFrom(row?.value);
     if (!failure || !Number.isFinite(now) || now - failure.firstFailedAt < UNRECORDED_ANSWER_NOTICE_DELAY_MS ||
-        !noticeBindingCurrent(state, click.binding) || answerIsRecorded(state, id)) return null;
+        !noticeBindingCurrent(state, click.binding) || questionAnswerIsRecorded(state, id)) return null;
     const previous = readNotice(state, id);
     if (previous === UNREADABLE_NOTICE) return null;
     if (previous && (previous.state !== NOTICE_STATE.RETRYING || previous.tries >= NOTICE_TRIES ||
@@ -168,7 +168,7 @@ export function authorizeUnrecordedAnswerNotice(state: DecisionStateStore, id: s
   return state.transaction(() => {
     const notice = activeNoticeAttempt(state, id, attempt);
     return !!notice && noticeBindingCurrent(state, notice.binding) &&
-      !hasEndedAnswer(state, id) && !answerIsRecorded(state, id) &&
+      !hasEndedAnswer(state, id) && !questionAnswerIsRecorded(state, id) &&
       (liveDestination === undefined || (readFailure(state, id)?.threadDeletedAt === null) === liveDestination) &&
       noticeWait(state, notice.binding.channelId) <= Date.now();
   });
@@ -227,7 +227,7 @@ function endAnswerInTransaction(state: DecisionStateStore, click: DecisionClick,
 function endStaleClickInTransaction(state: DecisionStateStore, click: DecisionClick, now: number,
   threadDeletedAt = retiredAt(state, click.interactionId)): DeletedAnswerRetirement | null {
   if (activeBindingMatches(state.getBinding(click.binding.channelId), click.binding) ||
-      answerIsRecorded(state, click.interactionId)) return null;
+      questionAnswerIsRecorded(state, click.interactionId)) return null;
   return endAnswerInTransaction(state, click, threadDeletedAt, now);
 }
 
@@ -267,7 +267,7 @@ export function recordDeletedAnswerFailure(state: DecisionStateStore, answer: De
   const key = PREFIX + interactionId;
   const lastError = decisionFailureText(error);
   return state.transaction(() => {
-    if (answerIsRecorded(state, interactionId)) {
+    if (questionAnswerIsRecorded(state, interactionId)) {
       return { owed: false, line: null };
     }
     const saved = readFailure(state, interactionId);
@@ -315,12 +315,13 @@ export function clearRecordedDecisionFailure(state: DecisionStateStore, interact
   }
 }
 
-const answerRecorded = materializedAnswerExists('substr(meta.key, ?)');
+const answerRecorded = recordedQuestionAnswerExists('substr(meta.key, :failureOffset)');
+const failureQuery = { ...RECORDED_QUESTION_KINDS, failureOffset: PREFIX.length + 1, failures: PREFIX + '*' };
 
 export function listDeletedAnswerFailures(state: DecisionStateStore, bindings: DecisionBinding[]) {
   const byChannel = new Map(bindings.map(binding => [binding.channelId, binding]));
-  return state.db.prepare(`SELECT value FROM meta WHERE key GLOB ? AND NOT ${answerRecorded} ORDER BY key`)
-    .all(PREFIX + '*', DECISION_RECEIPT_KINDS.CANONICAL_IMPORT, PREFIX.length + 1).flatMap(row => {
+  return state.db.prepare(`SELECT value FROM meta WHERE key GLOB :failures AND NOT ${answerRecorded} ORDER BY key`)
+    .all(failureQuery).flatMap(row => {
       const failure = failureFrom(row.value);
       if (!failure || !activeBindingMatches(byChannel.get(failure.parentChannelId) ?? null, failure.binding)) return [];
       const { interactionId, threadId, parentChannelId, threadDeletedAt, firstFailedAt, failedTries, lastError } = failure;
@@ -361,8 +362,7 @@ export function retireDeletedAnswerFailures(state: NoticeRetirementStore, channe
   onUnreadableNotice?: () => void): DeletedAnswerRetirement[] {
   const hasFailures = state.db.prepare('SELECT 1 FROM meta WHERE key GLOB ? LIMIT 1').all(PREFIX + '*').length > 0;
   const retired = hasFailures || channelId !== undefined ? state.transaction(() => {
-    state.db.prepare(`DELETE FROM meta WHERE key GLOB ? AND ${answerRecorded}`)
-      .all(PREFIX + '*', DECISION_RECEIPT_KINDS.CANONICAL_IMPORT, PREFIX.length + 1);
+    state.db.prepare(`DELETE FROM meta WHERE key GLOB :failures AND ${answerRecorded}`).all(failureQuery);
     const parent = `CASE WHEN json_valid(value) THEN json_extract(value,'$.parentChannelId') END`;
     const channel = channelId === undefined ? '' : `AND ${parent}=?`;
     const now = Date.now();
