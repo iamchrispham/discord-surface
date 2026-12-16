@@ -100,6 +100,9 @@ export {
 };
 
 const { MESSAGE_STATES, PROVIDERS, AuthorizationError, BindingError, StaleGenerationError, StateCorruptError } = require('../src/state') as NativeStateExports;
+const { readStoreVersion } = require('../src/state/read-version') as {
+  readStoreVersion: (db: NativeState['db']) => symbol | undefined;
+};
 const { HANDOFF_INITIAL_DELAY_MS, HANDOFF_MAX_DELAY_MS } = require('../src/discord/recovery-handoff') as {
   HANDOFF_INITIAL_DELAY_MS: number;
   HANDOFF_MAX_DELAY_MS: number;
@@ -125,11 +128,23 @@ export async function observeSubmitted(
   const outcome: ObserveOutcome = { cursor: message.observerCursor };
   let observedCursor: ObserverCursor | null = null;
   let reply: ProviderObservation | null = null;
+  let snapshot: ReturnType<typeof loadOwner>;
+  function loadOwner(version?: symbol) {
+    const currentMessage = state.getMessage(message.id);
+    const check = currentMessage && state.currentMessageBinding?.(currentMessage);
+    return { version, currentMessage, check };
+  }
+  const readOwner = () => {
+    let version;
+    try { version = readStoreVersion(state.db); } catch {}
+    if (version !== undefined && snapshot?.version === version) return snapshot;
+    snapshot = loadOwner(version);
+    return snapshot;
+  };
   const isCurrent = () => {
     try {
-      const currentMessage = state.getMessage(message.id);
+      const { currentMessage, check } = readOwner();
       if (!currentMessage || currentMessage.state !== MESSAGE_STATES.SUBMITTED) return false;
-      const check = state.currentMessageBinding?.(currentMessage);
       if (!check) return false;
       return check.current && currentMessage.provider === message.provider && currentMessage.nativeId === message.nativeId && currentMessage.generation === message.generation;
     } catch {
@@ -140,11 +155,7 @@ export async function observeSubmitted(
     reply = await provider.observe(providerMessageForBinding(state, message), outcome, {
       ...options,
       isCurrent,
-      resolveRoot: () => {
-        const currentMessage = state.getMessage(message.id);
-        if (!currentMessage) return undefined;
-        return state.currentMessageBinding?.(currentMessage)?.binding?.sessionRoot || undefined;
-      },
+      resolveRoot: () => readOwner().check?.binding?.sessionRoot || undefined,
       onCursor: cursor => { observedCursor = cursor; }
     });
   } catch (caught) {

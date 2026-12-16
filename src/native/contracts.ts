@@ -101,6 +101,7 @@ export interface NativeReplyInput {
 }
 
 export interface NativeState {
+  db?: object | null;
   getMessage: (messageId: string) => NativeMessage | null | undefined;
   claimDispatch: (messageId: string) => DispatchClaim;
   markSubmitted: (messageId: string, cursor?: PersistedObserverCursor | null, marker?: string | null, listenerInstanceId?: string) => NativeMessage | null | undefined;

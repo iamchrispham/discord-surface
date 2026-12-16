@@ -8,6 +8,31 @@ Commands use a built source checkout. For a package installation, substitute its
 installed CLI path for `src/cli.js`. Keep the release and state directory consistent across
 callers. IDs and generations in examples must come from the active binding.
 
+## Idle Gateway work
+
+With a steady connection and no work due, the Gateway's 100 ms recovery timer fires about
+600 times per minute. Each firing runs one prepared SQLite change check on the existing
+connection. One additional query per minute checks for held town hall messages. An injected
+hour recorded 36,000 callbacks, 36,060 SQL executions and 60 statement preparations after
+startup, both with an empty store and with 68 submitted messages, 3 accepted messages
+and one pending binding at rest. The previous polling loop executed and prepared 108,060
+statements with an empty store and 144,060 with the pending binding.
+
+The change check detects writes from the Gateway and other store connections. A change
+refreshes discovery reads on the next poll. Binding enumeration grows with the number of
+bindings. Ordinary handoff discovery grows with the number of `ordinary-handoff` receipts
+it examines, and refused-thread discovery grows with the number of refusal keys.
+Pending bindings also need an ordinary identity lookup when the store changes. The
+periodic change check does not walk these tables.
+
+Delivery, acknowledgment and retry work adds callbacks and reads when work is due. The
+acknowledgment watcher drains on a store file event or a scheduled retry. Transcript search
+work depends on the sessions being observed and the files under their transcript roots.
+A waiting observer checks for store changes while it looks for the transcript. When the
+store changes, it reads the message and binding again to check custody and the transcript root.
+These counts describe a simulated Gateway with a scratch store. CPU use depends on the
+host, the work due and the store's contents.
+
 ## Issue and ticket threads
 
 Create a public Discord thread under an already bound text channel, then enroll its exact ID:
