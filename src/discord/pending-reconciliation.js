@@ -109,9 +109,7 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
               };
               try { await recoverThread(); }
               catch (error) {
-                guardListener(`reply reconciliation retry diagnostic ${threadId}`, () => {
-                  this.logger(`Discord accepted custody recovery retry failed: ${caughtError(error).message}`);
-                }, this.logger)();
+                this.logger(`Discord accepted custody recovery retry failed: ${caughtError(error).message}`);
                 this.recoveryHandoff.retry(`accepted custody recovery ${threadId} / ${ids.join(' ')}`, recoverThread);
               }
             }

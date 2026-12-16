@@ -2,13 +2,19 @@
 
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const test = require('node:test');
 const { watchAcknowledgments } = require('../dist/acknowledgment/watch');
 const { DiscordGateway } = require('../src/discord');
 const { createAnswerNoticeScheduler } = require('../src/discord/answer-notice-scheduler');
 const { createConnectionReport } = require('../src/discord/connection-report');
 const { createNotSubmittedFollowUp } = require('../src/discord/not-submitted-follow-up');
+const { guardListener } = require('../src/scheduled-callback');
 const { READINESS } = require('../src/state');
+const { idleGatewayOptions } = require('./helpers/idle-gateway-client');
+const { createIdleStore, EPOCH } = require('./helpers/idle-gateway-store');
 
 const failure = () => { throw new Error('injected failure'); };
 const hour = 3_600_000;
@@ -24,7 +30,6 @@ function jobs(fault) {
       return result;
     },
     logger(line) {
-      if (fault instanceof RegExp && fault.test(line)) failure();
       logs.push(line);
     }
   };
@@ -43,6 +48,57 @@ function clock(t) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 0 });
   return ms => t.mock.timers.tick(ms);
 }
+
+test('a throwing logger preserves Gateway startup, live dispatch and timers', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: EPOCH });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-777-callback-jobs-'));
+  const { state, secretFile } = createIdleStore(dir, { scale: 0, history: false });
+  const attemptedLogs = [];
+  const dispatched = [];
+  const { channel, client, options } = idleGatewayOptions({
+    state,
+    logger(line) { attemptedLogs.push(line); failure(); },
+    async dispatch(message) { dispatched.push(message.id); return { status: 'submitted' }; }
+  });
+  const gateway = new DiscordGateway(options);
+  gateway.registerApplicationCommand = async () => failure();
+  t.after(async () => {
+    try { await gateway.stop(); }
+    finally {
+      state.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await gateway.start(secretFile);
+  assert.equal(gateway.ready, true);
+  assert.ok(gateway.acknowledgments);
+  const initialPoll = gateway.pendingHandoffRecoveryPollTimer;
+  assert.ok(initialPoll);
+
+  gateway.wakeThreadDiscovery = failure;
+  const id = '200000';
+  client.emit('messageCreate', {
+    id, guildId: 'guild', channelId: '1000', channel: channel('1000'),
+    author: { id: 'operator', bot: false }, content: 'Synthetic live input'
+  });
+  await Promise.all(gateway.inFlight);
+  await gateway.consumer.waitForNativeWork();
+  assert.equal(state.getMessage(id)?.state, 'submitted');
+  assert.deepEqual(dispatched, [id]);
+  assert.ok(attemptedLogs.some(line => line.endsWith('Discord Gateway ready')));
+  assert.ok(attemptedLogs.some(line => line.includes('Discord application command registration failed')));
+  assert.ok(attemptedLogs.some(line => line.includes('Discord message discovery callback failed')));
+
+  t.mock.timers.tick(100);
+  assert.ok(gateway.pendingHandoffRecoveryPollTimer);
+  assert.notEqual(gateway.pendingHandoffRecoveryPollTimer, initialPoll);
+});
+
+test('a listener reports failure safely even with a raw throwing logger', async () => {
+  assert.doesNotThrow(guardListener('sync probe', failure, failure));
+  await assert.doesNotReject(guardListener('async probe', async () => failure(), failure));
+});
 
 for (const fault of [undefined, 'parent lookup']) {
   test(`thread create enrolls after discovery lookup (${fault ?? 'success order'})`, () => {
@@ -74,31 +130,6 @@ for (const fault of [undefined, 'discovery', 'handoff arm']) {
   });
 }
 
-for (const event of ['messageCreate', 'interactionCreate']) {
-  for (const fault of [undefined, /handling failed:/]) {
-    test(`${event} hands failed work back after reporting (${fault ?? 'success order'})`, async () => {
-      const trace = jobs(fault);
-      const binding = { channelId: '100', active: true, readiness: READINESS.READY };
-      const { gateway, client } = gatewayWith({ getMessageRoute: () => ({ binding }) }, line => {
-        if (/^\w+ handling failed:/.test(line)) trace.job('report');
-        trace.logger(line);
-      });
-      gateway.wakeThreadDiscovery = () => {};
-      const handle = async () => { trace.job('handle'); failure(); };
-      gateway.consumer.handleMessage = handle;
-      gateway.handleInteraction = handle;
-      gateway.recoveryHandoff.retry = () => trace.job('retry');
-      const name = event === 'messageCreate' ? 'boundMessage' : 'boundInteraction';
-      const listener = gateway[name];
-      // Drain the tracked work before asserting, so cleanup also runs after a failed job.
-      client.emit(event, { id: '1000', channelId: '100' });
-      await Promise.allSettled(gateway.inFlight);
-      assert.equal(client.listeners(event)[0], listener);
-      assert.deepEqual(trace.calls, ['handle', 'report', 'retry']);
-    });
-  }
-}
-
 for (const [event, fault] of [['resume', 'report'], ['shardReady', 'discovery'], ['shardReady', undefined]]) {
   test(`${event} still starts reconnect recovery (${fault ?? 'success order'})`, () => {
     const trace = jobs(fault);
@@ -115,16 +146,13 @@ for (const [event, fault] of [['resume', 'report'], ['shardReady', 'discovery'],
   });
 }
 
-for (const [event, fault] of [['shardDisconnect', 'report'], ['shardReconnecting', /^Discord disconnect readiness update failed/],
+for (const [event, fault] of [['shardDisconnect', 'report'], ['shardReconnecting', 'mark 100'],
   ['shardReconnecting', 'notice refresh'], ['shardReconnecting', undefined]]) {
   test(`${event} completes the pause (${fault ?? 'success order'})`, () => {
     const trace = jobs(fault);
     const { gateway, client } = gatewayWith({
       listBindings: () => trace.job('bindings', [{ channelId: '100', active: true }, { channelId: '200', active: true }]),
-      setBindingReadiness(id) {
-        trace.job(`mark ${id}`);
-        if (fault instanceof RegExp && id === '100') failure();
-      }
+      setBindingReadiness: id => trace.job(`mark ${id}`)
     }, trace.logger, { onFinalClose: () => trace.job('final close') });
     gateway.connectionReport.disconnect = () => trace.job('report');
     gateway.answerNotices.refresh = () => trace.job('notice refresh');
@@ -139,7 +167,7 @@ for (const [event, fault] of [['shardDisconnect', 'report'], ['shardReconnecting
   });
 }
 
-for (const fault of [undefined, 'resend 100', /^thread enrollment/]) {
+for (const fault of [undefined, 'resend 100']) {
   test(`thread deletion retires the route before all parent notices (${fault ?? 'success order'})`, () => {
     const trace = jobs(fault);
     const { gateway, client } = gatewayWith({ retireDeletedThread: () => trace.job('retire', {}) }, trace.logger);
@@ -229,59 +257,78 @@ test('a failed checkpoint read stays queued when its retry expires during a heal
   assert.deepEqual(passes, [[['200', 3]], [['100', 2]]]);
 });
 
-for (const fault of [undefined, /still disconnected/, /connection report write failed/]) {
-  test(`the hourly report keeps its save and next hour (${fault ?? 'success order'})`, t => {
-    const tick = clock(t);
-    const trace = jobs(fault);
-    let busy = false;
-    const report = createConnectionReport({
-      readConnectionReportValue: () => 'baseline',
-      saveConnectionReport() { trace.job('save'); if (busy) failure(); }
-    }, {}, line => {
-      if (line.includes('still disconnected')) trace.job('hourly log');
-      trace.logger(line);
-    });
-    report.disconnect();
-    busy = fault?.source === 'connection report write failed';
-    tick(hour);
-    assert.deepEqual(trace.calls, ['save', 'hourly log', 'save']);
-    busy = false;
-    tick(1000);
-    if (fault?.source === 'connection report write failed') assert.equal(trace.calls.at(-1), 'save');
-    tick(hour - 1000);
-    assert.equal(trace.calls.filter(call => call === 'hourly log').length, 2);
-    report.clear();
-    tick(hour);
-    assert.equal(trace.calls.filter(call => call === 'hourly log').length, 2);
+test('a failed hourly save retries and leaves the next report armed', t => {
+  const tick = clock(t);
+  const trace = jobs();
+  let busy = false;
+  const report = createConnectionReport({
+    readConnectionReportValue: () => 'baseline',
+    saveConnectionReport() { trace.job('save'); if (busy) failure(); }
+  }, {}, line => {
+    if (line.includes('still disconnected')) trace.job('hourly log');
+    trace.logger(line);
   });
-}
+  report.disconnect();
+  busy = true;
+  tick(hour);
+  assert.deepEqual(trace.calls, ['save', 'hourly log', 'save']);
+  busy = false;
+  tick(1000);
+  assert.deepEqual(trace.calls, ['save', 'hourly log', 'save', 'save']);
+  tick(hour - 1000);
+  assert.deepEqual(trace.calls.slice(-2), ['hourly log', 'save']);
+  report.clear();
+  tick(hour);
+  assert.equal(trace.calls.filter(call => call === 'hourly log').length, 2);
+});
 
-for (const fault of [undefined, /native acknowledgment watch failed/]) {
-  test(`watcher error closes the old watcher and always re-arms (${fault ?? 'success order'})`, async t => {
-    const tick = clock(t);
-    const trace = jobs(fault);
-    const watchers = [];
-    const watcher = watchAcknowledgments({
-      state: { dbPath: '/synthetic/callback-jobs.sqlite', db: null },
-      logger: line => { if (line.startsWith('native acknowledgment watch failed')) trace.job('log'); trace.logger(line); },
-      rearmMs: 1,
-      watchFactory() {
-        trace.job('watch');
-        const instance = new EventEmitter();
-        instance.close = () => trace.job('close');
-        watchers.push(instance);
-        return instance;
-      }
-    });
-    try {
-      try { watchers[0].emit('error', new Error('watch was lost')); } catch { trace.calls.push('escaped'); }
-      tick(1);
-      assert.deepEqual(trace.calls, ['watch', 'close', 'log', 'watch']);
-    } finally {
-      await watcher.stop();
+test('an hourly save that cannot arm its write retry still leaves another hourly save', t => {
+  const tick = clock(t);
+  const schedule = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (callback, delay) => {
+    if (delay === 1000) failure();
+    return schedule(callback, delay);
+  });
+  let saves = 0;
+  const report = createConnectionReport({
+    readConnectionReportValue: () => 'baseline',
+    saveConnectionReport() { if (++saves === 2) failure(); }
+  }, {}, () => {});
+  try {
+    report.disconnect();
+    tick(hour);
+    assert.equal(saves, 2);
+    tick(hour);
+    assert.equal(saves, 3);
+  } finally {
+    report.clear();
+  }
+});
+
+test('the acknowledgment watcher re-arms when its own logger throws', async t => {
+  const tick = clock(t);
+  const trace = jobs();
+  const watchers = [];
+  const watcher = watchAcknowledgments({
+    state: { dbPath: '/synthetic/callback-jobs.sqlite', db: null },
+    logger() { trace.job('log'); failure(); },
+    rearmMs: 1,
+    watchFactory() {
+      trace.job('watch');
+      const instance = new EventEmitter();
+      instance.close = () => trace.job('close');
+      watchers.push(instance);
+      return instance;
     }
   });
-}
+  try {
+    watchers[0].emit('error', new Error('watch was lost'));
+    tick(1);
+    assert.deepEqual(trace.calls, ['watch', 'close', 'log', 'watch']);
+  } finally {
+    await watcher.stop();
+  }
+});
 
 for (const fault of [undefined, 'failure notices']) {
   test(`delivery notice timer reads both kinds of debt (${fault ?? 'success order'})`, t => {
@@ -303,22 +350,20 @@ for (const fault of [undefined, 'failure notices']) {
   });
 }
 
-for (const fault of [undefined, /Answer notice schedule could not be read/]) {
-  test(`answer notice retry remains armed after a failed read (${fault ?? 'success order'})`, t => {
-    const tick = clock(t);
-    const trace = jobs(fault);
-    let reads = 0;
-    const gateway = {
-      started: true, canSendDeliveryNotice: () => true, logger: trace.logger,
-      state: { db: { function() {}, prepare() {
-        trace.job('read');
-        if (++reads === 1) failure();
-        return { all: () => [] };
-      } } }
-    };
-    const notices = createAnswerNoticeScheduler(gateway);
-    try { notices.refresh(); } catch { trace.calls.push('escaped'); }
-    tick(60_000);
-    assert.deepEqual(trace.calls, ['read', 'read']);
-  });
-}
+test('answer notice retry remains armed after a failed read', t => {
+  const tick = clock(t);
+  const trace = jobs();
+  let reads = 0;
+  const gateway = {
+    started: true, canSendDeliveryNotice: () => true, logger: trace.logger,
+    state: { db: { function() {}, prepare() {
+      trace.job('read');
+      if (++reads === 1) failure();
+      return { all: () => [] };
+    } } }
+  };
+  const notices = createAnswerNoticeScheduler(gateway);
+  notices.refresh();
+  tick(60_000);
+  assert.deepEqual(trace.calls, ['read', 'read']);
+});

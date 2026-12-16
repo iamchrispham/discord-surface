@@ -58,7 +58,7 @@ const { sendDiscordMessage, fetchDiscordChannel } = require('./discord/http-tran
 const { sendGatewayTransportReceipt } = require('./discord/transport-receipts');
 const { createSurfaceConsumer: createSurfaceConsumerImpl } = require('./discord/surface-consumer');
 const { createGatewayLifecycleHandlers, handleShardDisconnect, hasStartupFinalClose } = require('./discord/lifecycle');
-const { guardListener, scheduleImmediate, scheduleMicrotask, scheduleTimeout } = require('./scheduled-callback');
+const { guardListener, safeLogger, scheduleImmediate, scheduleMicrotask, scheduleTimeout } = require('./scheduled-callback');
 const { HANDOFF_NOT_RUN, createRecoveryHandoff } = require('./discord/recovery-handoff');
 const { createDeletedAnswerRetry } = require('./discord/deleted-answer-retry');
 const { startAnswerNotice } = require('./discord/unrecorded-answer-notice');
@@ -287,8 +287,8 @@ class DiscordGateway {
   constructor({ state, stateDir = path.dirname(state.dbPath), client, logger = () => {}, observeOptions = {}, providers, fetchHistory, recoveryOptions = {}, onReady = null, onFinalClose = null, interactionFetch = globalThis.fetch, courierRoute = null, runtimeIdentity } = {}) {
     this.state = state;
     this.stateDir = stateDir;
-    this.logger = logger;
-    this.connectionReport = createConnectionReport(state, runtimeIdentity, logger);
+    this.logger = safeLogger(logger);
+    this.connectionReport = createConnectionReport(state, runtimeIdentity, this.logger);
     this.onReady = typeof onReady === 'function' ? onReady : null;
     this.onFinalClose = onFinalClose;
     this.interactionFetch = interactionFetch;
@@ -549,9 +549,7 @@ class DiscordGateway {
         ? this.consumer.handleMessage(message, controller.signal, binding, () => this.noteLiveIntake(message))
         : this.consumer.intakeMessage(message, bindingReady, null, binding, true, controller.signal).then(intake => {
           if (intake?.logRefusedMessageLimit) {
-            guardListener('Discord message refusal limit report', () => {
-              this.logger(`Refused thread ${message.channelId} reached the ${intake.logRefusedMessageLimit} limit for kept messages.`);
-            }, log)();
+            this.logger(`Refused thread ${message.channelId} reached the ${intake.logRefusedMessageLimit} limit for kept messages.`);
           }
           if (canWakeRefusal && intake?.reason === THREAD_INTAKE_REASONS.UNAVAILABLE && route?.enrollment &&
               isAfterAutoEnrollmentCutoff(message.id, route.handoffCutoffId || '0')) {
@@ -567,12 +565,10 @@ class DiscordGateway {
               await this.recordLiveAttachmentGap(message, binding, error, controller.signal);
               gapRecorded = true;
             } catch (recoveryError) {
-              guardListener('Discord message attachment failure report', () => {
-                this.logger(`live attachment gap recovery failed: ${caughtError(recoveryError).message}`);
-              }, log)();
+              this.logger(`live attachment gap recovery failed: ${caughtError(recoveryError).message}`);
             }
           }
-          guardListener('Discord message failure report', () => this.logger(`message handling failed: ${caughtError(error).message}`), log)();
+          this.logger(`message handling failed: ${caughtError(error).message}`);
           if (!gapRecorded) this.recoveryHandoff.retry(`live intake ${message?.channelId}`, () => this.catchUpLiveIntake(message));
         })
         .finally(() => {
@@ -590,9 +586,7 @@ class DiscordGateway {
       this.controllers.add(controller);
       const work = this.handleInteraction(interaction, controller.signal)
         .catch(error => {
-          guardListener('Discord interaction failure report', () => {
-            this.logger(`interaction handling failed: ${caughtError(error).message}`);
-          }, log)();
+          this.logger(`interaction handling failed: ${caughtError(error).message}`);
           // Accepted custody and an admitted click are both picked up by a reconciliation scoped to this interaction.
           this.recoveryHandoff.retry(`interaction ${interaction?.id}`, () => this.reconcilePending(undefined, {
             readyOnly: true,
@@ -949,10 +943,8 @@ class DiscordGateway {
     this.recoveryController?.abort();
     this.liveCheckpointController?.abort();
     for (const binding of this.state.listBindings().filter(item => item.active)) {
-      guardListener(`Discord shard disconnect binding ${binding.channelId}`, () => {
-        try { this.state.setBindingReadiness(binding.channelId, READINESS.RECOVERING, detail, binding); }
-        catch (error) { this.logger(`Discord disconnect readiness update failed: ${caughtError(error).message}`); }
-      }, this.logger)();
+      try { this.state.setBindingReadiness(binding.channelId, READINESS.RECOVERING, detail, binding); }
+      catch (error) { this.logger(`Discord disconnect readiness update failed: ${caughtError(error).message}`); }
     }
   }
 
@@ -1110,9 +1102,7 @@ class DiscordGateway {
     this.autoEnrollmentRetries.delete(threadId);
     attempt?.controller.abort();
     for (const { id } of attempt?.waiting ?? retry?.waiting ?? []) {
-      guardListener('Discord thread delete release report', () => {
-        this.logger(`thread enrollment for ${threadId}: released message ${id} because the thread was deleted`);
-      }, this.logger)();
+      this.logger(`thread enrollment for ${threadId}: released message ${id} because the thread was deleted`);
     }
     const retired = this.state.retireDeletedThread(threadId);
     if (retired && !this.stopping) {

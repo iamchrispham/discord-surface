@@ -1,6 +1,6 @@
 'use strict';
 
-const { guardListener, scheduleMicrotask, scheduleTimeout } = require('../scheduled-callback');
+const { scheduleMicrotask, scheduleTimeout } = require('../scheduled-callback');
 const { nextAnswerNoticeTry, noticeKey } = require('../state/decision/answer-notice-schedule');
 const { observeAnswerNoticeChanges } = require('../state/decision/answer-notice-events');
 const { decisionFailureText } = require('../../dist/state/decision/deleted-answer-failures');
@@ -52,9 +52,7 @@ function createAnswerNoticeScheduler(gateway, send, waitForRecoveryOperation) {
         const now = Date.now();
         const gap = now + NOTICE_RETRY_GAP_MS;
         retryAt = Math.min(retryAt, deadline > now ? Math.min(gap, deadline) : gap);
-        guardListener(`answer notice retry save ${key}`, () => {
-          gateway.logger(`Decision click ${describe}: ${decisionFailureText(error)}`);
-        }, gateway.logger)();
+        gateway.logger(`Decision click ${describe}: ${decisionFailureText(error)}`);
       }
     }
     storeRetryAt = Number.isFinite(retryAt) ? retryAt : 0;
@@ -101,9 +99,7 @@ function createAnswerNoticeScheduler(gateway, send, waitForRecoveryOperation) {
       const checkHeldAt = armedAt > now ? Math.min(armedAt, now + NOTICE_RETRY_GAP_MS) : now + NOTICE_RETRY_GAP_MS;
       schedule = nextAnswerNoticeTry(gateway.state, now, available, checkHeldAt, activeKeys);
     } catch (error) {
-      guardListener('answer notice retry read diagnostic', () => {
-        gateway.logger(`Answer notice schedule could not be read: ${decisionFailureText(error)}`);
-      }, gateway.logger)();
+      gateway.logger(`Answer notice schedule could not be read: ${decisionFailureText(error)}`);
       arm(now + NOTICE_RETRY_GAP_MS);
       return;
     }

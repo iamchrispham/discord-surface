@@ -22,12 +22,8 @@ function createConnectionReport(store, writer, logger) {
       return true;
     }
     catch (error) {
-      if (logFailure) {
-        guardListener('Discord Gateway connection report write diagnostic', () => {
-          const { caughtError } = require('./recovery-fetch');
-          logger(`Discord Gateway connection report write failed: ${caughtError(error).message}`);
-        }, logger)();
-      }
+      const { caughtError } = require('./recovery-fetch');
+      if (logFailure) logger(`Discord Gateway connection report write failed: ${caughtError(error).message}`);
       return false;
     }
   }
@@ -74,10 +70,8 @@ function createConnectionReport(store, writer, logger) {
 
   function scheduleRepeat(disconnectedAt) {
     repeat = scheduleTimeout('Discord Gateway disconnected report', () => {
-      guardListener('Discord Gateway disconnected report log', () => {
-        const hours = Math.floor((performance.now() - disconnectedAt) / HOUR_MS);
-        logger(`${new Date().toISOString()} Discord Gateway still disconnected for ${hours}h (since ${report.since})`);
-      }, logger)();
+      const hours = Math.floor((performance.now() - disconnectedAt) / HOUR_MS);
+      logger(`${new Date().toISOString()} Discord Gateway still disconnected for ${hours}h (since ${report.since})`);
       guardListener('Discord Gateway disconnected report save', () => save(true), logger)();
       scheduleRepeat(disconnectedAt);
     }, HOUR_MS, logger);
@@ -91,7 +85,7 @@ function createConnectionReport(store, writer, logger) {
     cancelRetry();
     saveFailureLogged = false;
     report = { state, since: new Date().toISOString() };
-    guardListener('Discord Gateway connection transition log', () => logger(`${report.since} Discord Gateway ${detail}`), logger)();
+    logger(`${report.since} Discord Gateway ${detail}`);
     save();
     if (state === CONNECTION.DISCONNECTED) scheduleRepeat(observedAt);
   }
