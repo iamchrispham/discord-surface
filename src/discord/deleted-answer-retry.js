@@ -77,7 +77,10 @@ function createDeletedAnswerRetry(run, logger, attempts) {
     },
     bindingReady(id) {
       const item = waiting.get(id);
-      if (item) delete item.pauseDelay;
+      if (!item?.pauseDelay) return false;
+      delete item.pauseDelay;
+      item.due = Math.min(item.due, Date.now());
+      return true;
     },
     failed(id, live) {
       const previous = waiting.get(id);
