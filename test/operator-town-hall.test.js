@@ -19,6 +19,7 @@ const ATTACHMENT = { url: 'https://example.test/note.txt', filename: 'note.txt',
 const FIXTURE = Object.freeze({ timeout: 5000 });
 
 function fixture(t, { configured = true } = {}) {
+  t.mock.method(globalThis, 'fetch', async () => assert.fail('live transport is disabled'));
   const dir = mkdtempSync(path.join(tmpdir(), 'discord-804-gateway-'));
   const secretFile = path.join(dir, 'secret');
   writeFileSync(secretFile, 'DISCORD_TOKEN=fixture-token\n', { mode: 0o600 });
@@ -178,4 +179,36 @@ test('only original messages by the configured operator enter the town hall jour
   for (const event of [...invalid, edit, updated]) assert.equal(f.plan(event.id), null);
   assert.deepEqual(f.posts, []);
   assert.equal(f.state.listReceiptsOfKind('intake-rejected').length, 0);
+});
+
+test('one outcome reply lists admissions, unavailable conductors, refused posts, and unknown outcomes', FIXTURE, async t => {
+  const f = fixture(t);
+  f.binding('201');
+  f.binding('202', { state: READINESS.PENDING });
+  f.binding('203');
+  f.binding('204');
+  await f.ready();
+  f.setPostBehavior(({ channelId, complete }) => {
+    if (channelId === '203') return { ok: false, status: 403 };
+    if (channelId === '204') throw new Error('connection failed after send');
+    return complete();
+  });
+  const original = f.message();
+  f.client.emit('messageCreate', original);
+  f.client.emit('messageCreate', original);
+  await f.idle();
+  const replies = f.posts.filter(post => post.channelId === ROOM);
+  assert.equal(replies.length, 1);
+  assert.equal(replies[0].payload.message_reference.message_id, original.id);
+  assert.equal(replies[0].payload.message_reference.fail_if_not_exists, true);
+  const summary = replies[0].payload.content;
+  assert.match(summary, /Delivered to 1 of 4 conductors/);
+  assert.match(summary, /Delivered: <#201>/);
+  assert.match(summary, /<#202>: not ready/);
+  assert.match(summary, /<#203>: channel refused the post/);
+  assert.match(summary, /<#204>: outcome unknown/);
+  f.client.emit('messageCreate', original);
+  await f.idle();
+  assert.equal(f.posts.filter(post => post.channelId === ROOM).length, 1);
+  assert.equal(f.posts.filter(post => post.channelId === '204').length, 1);
 });

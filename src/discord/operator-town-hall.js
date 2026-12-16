@@ -103,6 +103,26 @@ function copyText(record) {
   return header + record.content.slice(0, limit - 1).replace(/[\uD800-\uDBFF]$/, '') + '…';
 }
 
+function report(record, cachedChannel) {
+  if (record.expired) return { content: 'Not delivered. This Town Hall message is at least one hour old.' };
+  const admitted = record.recipients.filter(copy => copy.stage === STAGE.ADMITTED);
+  const missed = record.recipients.filter(copy => copy.stage !== STAGE.ADMITTED);
+  const count = `Delivered to ${admitted.length} of ${record.recipients.length} conductors' inboxes.`;
+  const lines = label => [
+    count,
+    ...(admitted.length ? [`Delivered: ${admitted.map(label).join(', ')}`] : []),
+    ...(missed.length ? ['Not delivered:', ...missed.map(copy => `- ${label(copy)}: ${copy.stage}`)] : [])
+  ];
+  const content = lines(copy => `<#${copy.channelId}>`).join('\n');
+  if (content.length <= MESSAGE_LIMIT) return { content };
+  const label = copy => {
+    const name = (cachedChannel(copy.channelId)?.name || copy.conductorId).replace(/[\r\n[\]\\]/g, ' ');
+    return `[${name}](https://discord.com/channels/${record.guildId}/${copy.channelId})`;
+  };
+  return { content: `${count} See the attached delivery report.`,
+    fileAttachments: [{ filename: 'town-hall-delivery.md', bytes: Buffer.from(lines(label).join('\n')) }] };
+}
+
 function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, waitForRecoveryOperation, readyBinding }) {
   const { state } = gateway;
   const jobs = new Map();
@@ -248,6 +268,18 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
       const saved = read(state, key).recipients[index];
       if (saved.stage === STAGE.POSTED) project(key, index, record, saved);
     }
+    if (signal.aborted) return;
+    const current = read(state, key);
+    if (!PENDING.has(current.reply.stage) || current.recipients.some(copy => PENDING.has(copy.stage))) return;
+    if (position(state)?.activation !== record.activation) {
+      change(key, null, current.reply.stage, { stage: STAGE.RETIRED });
+      return;
+    }
+    await publish(key, null, current, current.reply, {
+      ...report(current, id => gateway.client.channels.cache?.get(id)),
+      messageReference: { type: 0, message_id: record.id, channel_id: record.channelId, guild_id: record.guildId,
+        fail_if_not_exists: true }
+    }, signal);
   }
 
   function run(key) {
