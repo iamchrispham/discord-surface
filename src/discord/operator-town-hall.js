@@ -4,9 +4,13 @@ const { createHash } = require('node:crypto');
 const { normalizeAttachments } = require('../attachments');
 const { TOWN_HALL_POSITION_KEY } = require('../state/configuration');
 const { discordIdAt } = require('./thread-enrollment');
+const { caughtField } = require('./recovery-fetch');
 
 const HOUR_MS = 60 * 60 * 1000;
 const RECORD_PREFIX = 'operator-town-hall:original:';
+const POST_PREFIX = 'operator-town-hall:post:';
+const NONCE_PREFIX = 'operator-town-hall:nonce:';
+const MESSAGE_LIMIT = 2000;
 const STAGE = Object.freeze({
   PLANNED: 'planned',
   SENDING: 'sending',
@@ -58,7 +62,7 @@ function originalInput(message, active, eventToInput) {
     content: event.content, attachments, createdAt };
 }
 
-function reserve(state, input, activation, now) {
+function reserve(state, input, activation, now, readiness) {
   return state.transaction(() => {
     if (position(state)?.activation !== activation) return null;
     const key = RECORD_PREFIX + input.id;
@@ -67,10 +71,11 @@ function reserve(state, input, activation, now) {
     const recipients = expired ? [] : state.listBindings()
       .filter(binding => binding.active && binding.conductorId && binding.guildId === input.guildId)
       .map(binding => ({
-        channelId: binding.channelId, provider: binding.provider, nativeId: binding.nativeId,
-        conductorId: binding.conductorId, generation: binding.generation,
+        channelId: binding.channelId, guildId: binding.guildId, provider: binding.provider, nativeId: binding.nativeId,
+        conductorId: binding.conductorId, generation: binding.generation, repoKey: binding.repoKey,
+        sessionRoot: binding.sessionRoot, active: true,
         nonce: nonce(input.id, binding.channelId),
-        stage: binding.readiness === 'ready' ? STAGE.PLANNED : STAGE.NOT_READY
+        stage: binding.readiness === readiness ? STAGE.PLANNED : STAGE.NOT_READY
       }));
     write(state, key, {
       ...input, activation, expired, recipients,
@@ -80,18 +85,201 @@ function reserve(state, input, activation, now) {
   });
 }
 
-function createOperatorTownHall(gateway, eventToInput) {
-  const { state } = gateway;
+function operatorTownHallSource(state, event, expectedBinding) {
+  const receipt = read(state, POST_PREFIX + event.id);
+  if (!receipt || receipt.index === null || receipt.channelId !== event.channelId || receipt.guildId !== event.guildId) return null;
+  const record = read(state, receipt.key);
+  const copy = record?.recipients[receipt.index];
+  if (copy?.stage !== STAGE.POSTED || copy.messageId !== event.id ||
+      copy.nativeId !== expectedBinding?.nativeId || copy.generation !== expectedBinding?.generation ||
+      record.authorId !== event.authorId || position(state)?.activation !== record.activation) return null;
+  return { channelId: record.channelId, messageId: record.id };
+}
 
-  function accept(message) {
-    const active = position(state, state.getConfig?.() || {});
-    if (!active || message?.channelId !== active.channelId) return false;
-    const input = originalInput(message, active, eventToInput);
-    if (input && gateway.canSendDeliveryNotice()) reserve(state, input, active.activation, Date.now());
+function copyText(record) {
+  const header = `From Town Hall <#${record.channelId}> · https://discord.com/channels/${record.guildId}/${record.channelId}/${record.id}\n\n`;
+  const limit = MESSAGE_LIMIT - header.length;
+  if (record.content.length <= limit) return header + (record.content || '(attachments only)');
+  return header + record.content.slice(0, limit - 1).replace(/[\uD800-\uDBFF]$/, '') + '…';
+}
+
+function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, waitForRecoveryOperation, readyBinding }) {
+  const { state } = gateway;
+  const jobs = new Map();
+
+  function change(key, index, stage, update) {
+    return state.transaction(() => {
+      const record = read(state, key);
+      const attempt = index === null ? record.reply : record.recipients[index];
+      if (attempt.stage !== stage) return false;
+      Object.assign(attempt, update);
+      const receipt = { key, index, guildId: record.guildId, channelId: attempt.channelId, botId: attempt.botId };
+      if (update.stage === STAGE.SENDING) write(state, NONCE_PREFIX + attempt.nonce, receipt);
+      if (update.messageId) write(state, POST_PREFIX + update.messageId, receipt);
+      write(state, key, record);
+      return true;
+    });
+  }
+
+  function observeEcho(message) {
+    if (!message?.author?.bot || message.author.id !== gateway.client.user?.id || message.webhookId != null ||
+        !SNOWFLAKE.test(message.id ?? '')) return false;
+    const receipt = read(state, POST_PREFIX + message.id) ??
+      (message.nonce == null ? null : read(state, NONCE_PREFIX + String(message.nonce)));
+    if (!receipt || receipt.botId !== message.author.id || receipt.guildId !== message.guildId ||
+        receipt.channelId !== message.channelId) return false;
+    change(receipt.key, receipt.index, STAGE.SENDING,
+      { stage: receipt.index === null ? STAGE.SENT : STAGE.POSTED, messageId: message.id });
     return true;
   }
 
-  return { accept };
+  async function findPost(record, attempt, signal) {
+    const deadline = Date.now() + gateway.recoveryTimeoutMs;
+    const channel = await waitForRecoveryOperation(
+      () => gateway.client.channels.fetch(attempt.channelId, { force: true }), signal, deadline);
+    if (channel?.id !== attempt.channelId || channel.guildId !== record.guildId) return null;
+    let before;
+    for (let i = 0; i < gateway.historyMaxPages; i++) {
+      const page = gateway.historyMessages(await waitForRecoveryOperation(() =>
+        gateway.fetchHistory(channel, { limit: gateway.historyPageLimit, before, signal, cache: false }), signal, deadline));
+      const ids = page.map(message => message.id);
+      if (ids.some(id => !SNOWFLAKE.test(id ?? '') || (before && BigInt(id) >= BigInt(before)))) return null;
+      const found = page.find(message => message.author?.id === attempt.botId && message.webhookId == null &&
+        message.nonce != null && String(message.nonce) === attempt.nonce);
+      if (found) return found.id;
+      if (page.length < gateway.historyPageLimit) return null;
+      before = ids.reduce((lowest, id) => BigInt(id) < BigInt(lowest) ? id : lowest);
+      if (BigInt(before) < BigInt(discordIdAt(attempt.startedAt))) return null;
+    }
+    return null;
+  }
+
+  async function publish(key, index, record, attempt, payload, signal) {
+    const postedStage = index === null ? STAGE.SENT : STAGE.POSTED;
+    if (attempt.stage === STAGE.PLANNED) {
+      const botId = gateway.client.user?.id;
+      if (!botId || signal.aborted || position(state)?.activation !== record.activation) return;
+      if (!change(key, index, STAGE.PLANNED, { stage: STAGE.SENDING, botId, startedAt: Date.now() })) return;
+      let result;
+      try {
+        result = await sendDiscordMessage({
+          token: gateway.discordToken, fetchImpl: gateway.interactionFetch, signal, timeoutMs: gateway.recoveryTimeoutMs,
+          channelId: attempt.channelId, nonce: attempt.nonce, ...payload
+        });
+      } catch (error) {
+        const outcome = caughtField(error, 'outcome');
+        if (outcome === 'not_sent' && signal.aborted) change(key, index, STAGE.SENDING, { stage: STAGE.PLANNED });
+        else if (outcome === 'not_sent' || outcome === 'rate_limited') change(key, index, STAGE.SENDING, { stage: STAGE.REFUSED });
+      }
+      if (result && SNOWFLAKE.test(result.id ?? '')) {
+        change(key, index, STAGE.SENDING, { stage: postedStage, messageId: result.id });
+      }
+    }
+    if (signal.aborted || position(state)?.activation !== record.activation) return;
+    const current = read(state, key);
+    const pending = index === null ? current.reply : current.recipients[index];
+    if (pending.stage !== STAGE.SENDING) return;
+    let id;
+    try { id = await findPost(record, pending, signal); }
+    catch { if (signal.aborted) return; }
+    if (signal.aborted) return;
+    change(key, index, STAGE.SENDING, id ? { stage: postedStage, messageId: id } : { stage: STAGE.UNKNOWN });
+  }
+
+  function readyRecipient(copy) {
+    return gateway.isCurrentBinding(copy) && state.getBinding(copy.channelId).readiness === readyBinding;
+  }
+
+  function deliver(message) {
+    const controller = new AbortController();
+    gateway.controllers.add(controller);
+    const work = Promise.resolve().then(() => {
+      if (!gateway.canSendDeliveryNotice()) return;
+      return gateway.consumer.handleStoredMessage(message, controller.signal, { continueUntilFinal: true });
+    }).catch(error => gateway.recoveryHandoff.retry(`town hall delivery ${message.id}`,
+      () => gateway.reconcilePending(undefined, { readyOnly: true, messageIds: [message.id], channelIds: [message.channelId] }), error))
+      .finally(() => {
+        gateway.controllers.delete(controller);
+        gateway.inFlight.delete(work);
+      });
+    gateway.inFlight.add(work);
+  }
+
+  function project(key, index, record, copy) {
+    if (position(state)?.activation !== record.activation) {
+      change(key, index, STAGE.POSTED, { stage: STAGE.RETIRED });
+      return;
+    }
+    const id = copy.messageId;
+    const previous = state.getMessage(id);
+    if (previous?.operatorTownHall?.messageId === record.id && previous.channelId === copy.channelId) {
+      change(key, index, STAGE.POSTED, { stage: STAGE.ADMITTED });
+      deliver(previous);
+      return;
+    }
+    if (!readyRecipient(copy)) {
+      change(key, index, STAGE.POSTED, { stage: STAGE.NOT_READY });
+      return;
+    }
+    const result = state.acceptDiscordMessage({
+      id, channelId: copy.channelId, guildId: record.guildId, authorId: record.authorId,
+      isBot: false, content: record.content, attachments: record.attachments
+    }, { ready: true, expectedBinding: copy, operatorTownHall: true });
+    change(key, index, STAGE.POSTED, { stage: result.accepted ? STAGE.ADMITTED : STAGE.NOT_READY });
+    if (result.accepted) deliver(result.message);
+  }
+
+  async function drainRecord(key, signal) {
+    const record = read(state, key);
+    if (!record) return;
+    for (const [index, copy] of record.recipients.entries()) {
+      if (signal.aborted) return;
+      if (!PENDING.has(copy.stage)) continue;
+      if (position(state)?.activation !== record.activation) {
+        change(key, index, copy.stage, { stage: STAGE.RETIRED });
+        continue;
+      }
+      if (copy.stage === STAGE.PLANNED && !readyRecipient(copy)) {
+        change(key, index, STAGE.PLANNED, { stage: STAGE.NOT_READY });
+        continue;
+      }
+      if (copy.stage !== STAGE.POSTED) await publish(key, index, record, copy, { content: copyText(record) }, signal);
+      if (signal.aborted) return;
+      const saved = read(state, key).recipients[index];
+      if (saved.stage === STAGE.POSTED) project(key, index, record, saved);
+    }
+  }
+
+  function run(key) {
+    if (jobs.has(key)) return jobs.get(key).work;
+    if (!gateway.canSendDeliveryNotice()) return;
+    const controller = new AbortController();
+    const work = Promise.resolve().then(() => drainRecord(key, controller.signal)).finally(() => {
+      jobs.delete(key);
+      gateway.inFlight.delete(work);
+    });
+    jobs.set(key, { controller, work });
+    gateway.inFlight.add(work);
+    return work;
+  }
+
+  function accept(message) {
+    if (observeEcho(message)) return true;
+    const active = position(state, state.getConfig?.() || {});
+    if (!active || message?.channelId !== active.channelId) return false;
+    const input = originalInput(message, active, eventToInput);
+    if (input && gateway.canSendDeliveryNotice()) {
+      const key = reserve(state, input, active.activation, Date.now(), readyBinding);
+      if (key) run(key)?.catch(error => gateway.recoveryHandoff.retry(key, () => run(key), error));
+    }
+    return true;
+  }
+
+  function pause() {
+    for (const job of jobs.values()) job.controller.abort();
+  }
+
+  return { accept, observeEcho, pause };
 }
 
-module.exports = { createOperatorTownHall };
+module.exports = { createOperatorTownHall, operatorTownHallSource };

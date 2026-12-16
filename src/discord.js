@@ -372,7 +372,8 @@ class DiscordGateway {
       if (this.isCurrentLifecycle(epoch)) await this.startDecisionRecovery(undefined, null, true);
     }, line => this.logger(line), this.deletedAnswerAttempts);
     this.townHallHoldRecovery = createTownHallHoldRecovery(this);
-    this.operatorTownHall = createOperatorTownHall(this, eventToInput);
+    this.operatorTownHall = createOperatorTownHall(this, { eventToInput, sendDiscordMessage, waitForRecoveryOperation,
+      readyBinding: READINESS.READY });
     this.reconnectThreadDiscovery = createReconnectThreadDiscovery(this, waitForRecoveryOperation);
     this.transportReady = false;
     this.interactionRecoveryPromise = null;
@@ -449,6 +450,7 @@ class DiscordGateway {
       providers: this.providers,
       agentCredential: () => this.discordToken,
       agentBotId: () => this.client.user?.id || null,
+      observeOperatorTownHallEcho: message => this.operatorTownHall.observeEcho(message),
       agentAttachmentFetch: recoveryOptions.agentAttachmentFetch,
       agentAttachmentTimeoutMs: this.recoveryTimeoutMs,
       readyForLiveIntake: () => this.ready,
@@ -884,6 +886,7 @@ class DiscordGateway {
   setTransportReady(ready) {
     const wasReady = this.canSendDeliveryNotice();
     this.transportReady = ready;
+    if (!ready) this.operatorTownHall.pause();
     this.threadDeadlineRetry.transportChanged();
     const identity = this.observedBotUserId;
     if (ready && identity && !identity.scheduled && !identity.attempted) {
