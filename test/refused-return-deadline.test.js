@@ -233,7 +233,7 @@ test('ten deadlines survive reopening the store and leave a visible pending thre
         assert.equal(row.returnDeadlineAttempts, 1);
         assert.equal(row.returnRetriesExhausted, false);
         assert.equal(row.nextTryAt, new Date(record(f).nextTryAt).toISOString());
-        assert.equal(row.recoverCommand, 'recover --intake-channel-id 2000');
+        assert.equal(row.recoverCommand, `recover --intake-channel-id 2000 --state-dir='${dirname(f.secret)}'`);
       }
     }
     if (index === 8) {
@@ -259,7 +259,7 @@ test('ten deadlines survive reopening the store and leave a visible pending thre
     assert.equal(row.returnDeadlineAttempts, 10);
     assert.equal(row.returnRetriesExhausted, true);
     assert.equal(row.nextTryAt, null);
-    assert.equal(row.recoverCommand, 'recover --intake-channel-id 2000');
+    assert.equal(row.recoverCommand, `recover --intake-channel-id 2000 --state-dir='${dirname(f.secret)}'`);
   }
   assert.equal(logs.filter(line => line.includes('return deadline')).length, 10);
   assert.match(logs.at(-1), /Automatic retries ended.*recover --intake-channel-id 2000/);

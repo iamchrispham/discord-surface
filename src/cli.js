@@ -253,7 +253,9 @@ Refuses attempted or ambiguous native custody. This is not an execution acknowle
 Explicit resend after an acknowledged message's latest dispatch was refused:
   recover --message-id <id> --resolution resend_refused --dispatch-number <n>
 
-Queues one more dispatch of the same message. The session may already have acted on it.
+Allows one more write of the same message. A confirmed pre-write failure retries on the
+normal schedule. An unknown outcome spends the approval. The session may already have
+acted on the message. Copy the command from status to keep any --state-dir and --db flags.
 
 Courier recovery:
   recover --courier-message-id <id> --courier-attempt-id <id>
@@ -385,11 +387,17 @@ async function compactStoreCommand(args) {
   print(await compactStore({ dbPath: paths.db, swap: args.swap === true, gatewayStatus: () => gatewayProcessStatus(paths) }));
 }
 
+function statusStoreFlags(args) {
+  return ['state-dir', 'db'].filter(flag => typeof args[flag] === 'string')
+    .map(flag => ` --${flag}='${args[flag].replaceAll("'", "'\\''")}'`).join('');
+}
+
 function status(args) {
   const { deletedDecisionStatus } = require('./state/decision-failure-notice');
   if (Object.hasOwn(args, 'all') && args.all !== true) throw new Error('--all takes no value');
   const messageId = Object.hasOwn(args, 'message-id') ? required(args, 'message-id') : null;
   if (messageId && args.all) throw new Error('--message-id and --all cannot be used together');
+  const storeFlags = statusStoreFlags(args);
   const { state } = openState(args);
   try {
     if (messageId) {
@@ -407,7 +415,7 @@ function status(args) {
       const latestDispatchRefusal = refusal && {
         dispatchNumber: refusal.dispatchNumber, reason: refusal.reason, acknowledged: true,
         ...(canResend ? {
-          resendCommand: `discord-surface recover --message-id ${messageId} --resolution ${MESSAGE_RECOVERY_RESOLUTIONS.RESEND_REFUSED} --dispatch-number ${refusal.dispatchNumber}`
+          resendCommand: `discord-surface recover --message-id ${messageId} --resolution ${MESSAGE_RECOVERY_RESOLUTIONS.RESEND_REFUSED} --dispatch-number ${refusal.dispatchNumber}${storeFlags}`
         } : {})
       };
       const uncertainty = held?.holdReleasedAt ? { holdReleasedAt: held.holdReleasedAt, uncertainNotice: held } : held && { held };
@@ -418,6 +426,9 @@ function status(args) {
     }
     const { config, readiness, bindings, held, heldSessions, releasedUncertain, endedFailureNotices,
       failedDeletedDecisionAnswers, endedDeletedDecisionAnswers, setAsideMessages, window, messages, receipts, courierDeliveries } = state.statusHistory({ all: args.all === true });
+    if (storeFlags && readiness.refusedThreads) {
+      for (const thread of readiness.refusedThreads) thread.recoverCommand += storeFlags;
+    }
     const { listUnfinishedTownHalls } = require('../dist/state/town-hall-journal/progress');
     const { StateCorruptError, discordNonce } = require('./state');
     const townHallBroadcasts = listUnfinishedTownHalls({ StateCorruptError, BindingError, discordNonce }, state, MESSAGE_STATES, Date.now());

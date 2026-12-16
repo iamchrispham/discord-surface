@@ -1502,10 +1502,16 @@ with one of these values:
 
   To send it again, run the `resendCommand` from status:
   `discord-surface recover --message-id ID --resolution resend_refused --dispatch-number N`.
-  The session may already have acted on the message. The command queues one more dispatch under
-  the current binding and the numbered refusal stays in receipt history. A reply or a retired
-  binding removes the resend action. A newer dispatch removes the old refusal from
-  `latestDispatchRefusal`.
+  The session may already have acted on the message. The command approves one more write under
+  the current binding. A confirmed pre-write failure keeps the approval and follows the normal
+  retry schedule. A write or an unknown outcome spends it. A process exit after a claim spends it
+  unless the store already recorded that nothing was written. A later definite refusal needs a
+  new approval. The numbered refusal stays in receipt history. A reply cancels the pending
+  approval and appears as `lateNativeEvidence`. A retired binding removes the resend action.
+  A newer dispatch hides the old refusal from `latestDispatchRefusal` unless the store records
+  that the newer dispatch failed before writing.
+  The printed resend and intake recovery commands carry any `--state-dir` and `--db` flags
+  passed to `status`, quoted for the shell.
   A received wake starts reconciliation immediately. If the wake is lost, the acknowledgment
   watcher finds the approval on its next successful receipt read and schedules a session check,
   even when no other message is queued. With an idle watcher, a ready session and an available

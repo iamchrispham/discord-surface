@@ -3,9 +3,11 @@
 const RECEIPT_KIND = 'dispatch-refused-after-acknowledgment';
 
 function latestDispatchRefusal(state, message, claimKind, parseJson) {
+  const { UNWRITTEN_RESEND_CLAIM } = require('../../dist/state/not-submitted-evidence');
   const row = state.db.prepare(`SELECT id, detail FROM receipts
     WHERE discord_id=? AND kind=? AND id > (
-      SELECT MAX(id) FROM receipts WHERE discord_id=? AND kind=?
+      SELECT id FROM receipts claim WHERE discord_id=? AND kind=?
+        AND NOT ${UNWRITTEN_RESEND_CLAIM} ORDER BY id DESC LIMIT 1
     ) ORDER BY id DESC LIMIT 1`).get(message.id, RECEIPT_KIND, message.id, claimKind);
   const detail = parseJson(row?.detail, null);
   if (detail?.generation !== message.generation || !Number.isSafeInteger(detail.dispatchNumber) ||
