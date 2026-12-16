@@ -1,6 +1,6 @@
 import { parseJson, validText } from '../interaction/origin';
 import { ANSWER_NOTICE_OUTCOMES, type AnswerNoticeOutcome } from './answer-notice-outcome';
-import { answerIsRecorded } from './journal-reads';
+import { questionAnswerIsRecorded } from './journal-reads';
 import type { DecisionStateStore } from './types';
 
 const { noticeWait } = require('../../../src/state/notice-retries') as {
@@ -27,6 +27,7 @@ interface EndingTarget {
   threadId: string;
   parentChannelId: string;
   guildId: string;
+  threadDeletedAt?: null;
 }
 
 interface Ending extends EndingTarget {
@@ -69,9 +70,10 @@ function endings(state: DecisionStateStore): Ending[] {
     });
 }
 
-export function endedAnswerIds(state: DecisionStateStore): Set<string> {
-  return new Set(state.db.prepare('SELECT substr(key, ?) AS id FROM meta WHERE key GLOB ?')
-    .all<{ id: string }>(PREFIX.length + 1, PREFIX + '*').map(row => row.id));
+export function endedAnswerIds(state: DecisionStateStore, ids: Set<string>): Set<string> {
+  return new Set(state.db.prepare(`SELECT ids.value AS id FROM json_each(?) ids
+    WHERE EXISTS (SELECT 1 FROM meta WHERE key=? || ids.value)`)
+    .all<{ id: string }>(JSON.stringify([...ids]), PREFIX).map(row => row.id));
 }
 
 export function recordEndedAnswerInTransaction(state: DecisionStateStore, target: EndingTarget, now: number): boolean {
@@ -99,7 +101,7 @@ function update(state: DecisionStateStore, row: Ending): void {
 
 function getDueEnding(state: DecisionStateStore, id: string, now: number, retry: boolean): Ending | null {
   const row = getEnding(state, id);
-  return row && noticeOwed(row, retry) && now >= (row.retryAt ?? 0) && !answerIsRecorded(state, id) ? row : null;
+  return row && noticeOwed(row, retry) && now >= (row.retryAt ?? 0) && !questionAnswerIsRecorded(state, id) ? row : null;
 }
 
 export function reserveEndedAnswerNotice(state: DecisionStateStore, id: string, now: number, retry: boolean): number | null {

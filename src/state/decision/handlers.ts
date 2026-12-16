@@ -52,7 +52,8 @@ import {
   text,
   winnerSource
 } from './reducer';
-import { clearRecordedDecisionFailure } from './deleted-answer-failures';
+import { clearRecordedDecisionFailure, decisionAnswerFailureWasSuperseded, markDecisionFailureThreadDeleted,
+  ongoingDecisionAnswerIds } from './deleted-answer-failures';
 import { endedAnswerIds } from './ended-answer-notice';
 
 const DELETED_THREAD_PROJECTION_REASON = 'Discord thread was deleted before the button edit could be confirmed';
@@ -122,7 +123,8 @@ function admitClickInTransaction(
     return {
       accepted: false,
       duplicate: true,
-      continuing: PENDING_STATES.has(existing.state),
+      continuing: PENDING_STATES.has(existing.state) &&
+        (!owesDeletedAnswer(existing) || !decisionAnswerFailureWasSuperseded(state, existing.interactionId)),
       click: mutableClickOutput(existing)
     };
   }
@@ -206,12 +208,19 @@ function recordRetiredClick(state: DecisionStateStore, click: DecisionClick): vo
   writeProjectionOutcome(state, click, DECISION_TRANSPORT_OUTCOMES.UNKNOWN,
     DELETED_THREAD_PROJECTION_REASON, true);
   append(state, DECISION_RECEIPT_KINDS.THREAD_RETIREMENT, { interactionId: click.interactionId });
+  markDecisionFailureThreadDeleted(state, click.interactionId);
 }
 
-function retiredThreadAnswers(state: DecisionStateStore, { retired, presentations }: Snapshot): RetiredDecisionAnswer[] {
-  if (!retired.size) return [];
-  const ended = endedAnswerIds(state);
-  return [...retired].filter(([click]) => owesDeletedAnswer(click) && !ended.has(click.interactionId))
+function ongoingAnswerIds(state: DecisionStateStore, clicks: DecisionClick[]): Set<string> {
+  const ongoing = ongoingDecisionAnswerIds(state, clicks.filter(owesDeletedAnswer).map(click => click.interactionId));
+  if (ongoing.size) {
+    for (const id of endedAnswerIds(state, ongoing)) ongoing.delete(id);
+  }
+  return ongoing;
+}
+
+function retiredThreadAnswers({ retired, presentations }: Snapshot, ongoing: Set<string>): RetiredDecisionAnswer[] {
+  return [...retired].filter(([click]) => ongoing.has(click.interactionId))
     .map(([click, threadDeletedAt]) => {
       const presentation = presentations.get(click.presentationId);
       return { click: mutableClickOutput(click), threadDeletedAt,
@@ -219,8 +228,12 @@ function retiredThreadAnswers(state: DecisionStateStore, { retired, presentation
     });
 }
 
-function pendingWork({ clicks }: Snapshot): DecisionClick[] {
-  return [...clicks.values()].filter(click => PENDING_STATES.has(click.state)).map(mutableClickOutput);
+function pendingClicks({ clicks }: Snapshot): DecisionClick[] {
+  return [...clicks.values()].filter(click => PENDING_STATES.has(click.state));
+}
+
+function pendingWork(clicks: DecisionClick[], ongoing: Set<string>): DecisionClick[] {
+  return clicks.filter(click => !owesDeletedAnswer(click) || ongoing.has(click.interactionId)).map(mutableClickOutput);
 }
 
 function queueNativeReturnInTransaction(state: DecisionStateStore, interactionId: string): DecisionTransitionResult {
@@ -499,7 +512,7 @@ export function createDecisionHandlers(): DecisionHandlers {
           const native = queueNativeReturnInTransaction(state, id);
           if (!native.accepted && !native.duplicate) throw new DecisionError('materialized winner native return admission failed');
         }
-        const recordedFailureLine = result.materialized && click.state === DECISION_STATES.TERMINAL
+        const recordedFailureLine = result.materialized
           && clearRecordedDecisionFailure(state, id);
         return { accepted: true, click: mutableClickOutput(clickFor(state, id) as MutableClick),
           ...(recordedFailureLine ? { recordedFailureLine } : {}) };
@@ -554,12 +567,15 @@ export function createDecisionHandlers(): DecisionHandlers {
     recordRetiredClick,
 
     retiredThreadAnswers(state) {
-      return retiredThreadAnswers(state, snapshot(state)).map(({ click }) => click);
+      const current = snapshot(state);
+      return retiredThreadAnswers(current, ongoingAnswerIds(state, [...current.retired.keys()])).map(({ click }) => click);
     },
 
     recoveryClicks(state) {
       const current = snapshot(state);
-      return { pending: pendingWork(current), retired: retiredThreadAnswers(state, current) };
+      const pending = pendingClicks(current);
+      const ongoing = ongoingAnswerIds(state, [...pending, ...current.retired.keys()]);
+      return { pending: pendingWork(pending, ongoing), retired: retiredThreadAnswers(current, ongoing) };
     },
 
     recordAnswerHandOff(state, interactionId, outcome, { click, reportUnreadable = true, requireClickEvidence = false, deletedThread = false } = {}) {
@@ -594,7 +610,8 @@ export function createDecisionHandlers(): DecisionHandlers {
     },
 
     pendingWork(state) {
-      return pendingWork(snapshot(state));
+      const pending = pendingClicks(snapshot(state));
+      return pendingWork(pending, ongoingAnswerIds(state, pending));
     }
   };
 }

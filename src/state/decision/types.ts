@@ -325,15 +325,20 @@ export interface DecisionTransitionResult {
   recordedFailureLine?: string;
 }
 
-export interface RetiredDecisionAnswer {
+export interface DecisionAnswerAttempt {
   click: DecisionClick;
-  threadDeletedAt: string;
+  threadDeletedAt: string | null;
   presentation: DecisionPresentation | null;
+}
+
+export interface RetiredDecisionAnswer extends DecisionAnswerAttempt {
+  threadDeletedAt: string;
 }
 
 export interface DecisionRecoveryClicks {
   pending: DecisionClick[];
   retired: RetiredDecisionAnswer[];
+  owed?: DecisionAnswerAttempt[];
 }
 
 export interface DecisionHandlers {

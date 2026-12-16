@@ -296,21 +296,49 @@ test('repair inside the minute and an unready binding keep main requests, rows a
   assert.equal(noticeRow(f.state), undefined);
 });
 
-test('a live-thread answer refusal only ends the callback spinner', { timeout: 30000 }, async t => {
+test('a refused live-thread answer is owed, retried at one second and noticed once at one minute', { timeout: 30000 }, async t => {
   const f = setup(t);
-  const { events, start } = simulation(t, f);
+  const { events, parent, start } = simulation(t, f);
   const p = admit(f, ID, '5551', { live: true });
+  const threadPosts = [];
+  events.fetch = async id => id === '5551' ? {
+    id, guildId: 'guild', parentId: 'channel', type: ChannelType.PublicThread, isThread: () => true,
+    permissionsFor: () => ({ has: () => true }),
+    async send(payload) {
+      threadPosts.push({ time: Date.now() - START, content: payload.content });
+      return { id: 'notice' };
+    }
+  } : parent;
+  const failureLogs = () => events.logs.filter(line => line.includes('answer not recorded'));
   const gateway = start();
   await gateway.handleInteraction({ type: 3, id: ID, applicationId: 'application', guildId: 'guild', channelId: '5551',
     token: 'simulated-token', user: { id: 'operator' }, message: { id: `message-${ID}` }, componentType: 2,
     customId: encodeDecisionCustomId(p.presentationId, 0), createdTimestamp: START });
-  await advance(t, gateway, 60_000);
   assert.deepEqual(events.callbacks, [{ type: 6 }]);
+  assert.deepEqual(threadPosts, []);
+  assert.equal(failedStatus(f.state)?.failedTries, 1, 'the live click is kept as owed');
+  assert.equal(failedStatus(f.state).threadId, '5551');
+  assert.equal(failureLogs().length, 1);
+
+  await advance(t, gateway, 999);
+  assert.deepEqual(events.attempts, [0]);
+  await advance(t, gateway, 1);
+  assert.deepEqual(events.attempts, [0, 1000]);
+  await advance(t, gateway, 1000);
+  assert.deepEqual(events.attempts, [0, 1000, 2000]);
+  await advance(t, gateway, 2000, 4000, 8000, 16000, 27_999);
   assert.deepEqual(events.fetches, []);
-  assert.deepEqual(events.posts, []);
-  assert.equal(failedStatus(f.state), undefined);
+  assert.deepEqual(threadPosts, []);
   assert.equal(noticeRow(f.state), undefined);
-  assert.equal(events.logs.some(line => line.includes('answer not recorded')), false);
+
+  await advance(t, gateway, 1, 4000);
+  assert.deepEqual(events.fetches, [{ id: '5551', force: true }]);
+  assert.deepEqual(events.posts, []);
+  assert.deepEqual(threadPosts, [{ time: 60_000,
+    content: 'Your answer has not been recorded yet. The Gateway will keep trying. The question stays open until your answer is recorded.' }]);
+  assert.equal(JSON.parse(noticeRow(f.state).value).state, 'posted');
+  assert.equal(failedStatus(f.state).noticeStatus, 'posted');
+  assert.equal(failureLogs().length, 1);
 });
 
 test('definite refusal spends five later retries, including rate limiting, then logs once', { timeout: 30000 }, async t => {
