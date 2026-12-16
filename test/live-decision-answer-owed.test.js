@@ -310,7 +310,7 @@ for (const at of [1, 30, 59]) {
     test(`a second click at ${at}s on button ${button} ends the owed click silently`, async t => {
       const s = setup(t, { initialFailure: 'route' });
       const event = s.register();
-      const gateway = s.start();
+      let gateway = s.start();
       await gateway.handleInteraction(event);
       for (let second = 1; second <= at; second++) await tick(t, gateway, 1000);
       assert.equal(row(s.f.state).interactionId, ID);
@@ -320,6 +320,12 @@ for (const at of [1, 30, 59]) {
       const failed = await status(t, s.f);
       const failedAll = await status(t, s.f, '--all');
       for (let second = at + 1; second <= 125; second++) await tick(t, gateway, 1000);
+      await gateway.stop();
+      s.f.state.close();
+      s.f.state = new SurfaceState(s.f.dbPath);
+      gateway = s.start();
+      await gateway.startDecisionRecovery();
+      await drain(gateway);
       await gateway.handleInteraction(event);
       assert.deepEqual({ posts: s.events.posts, failed, failedAll, attempts: s.events.attempts },
         { posts: [], failed: undefined, failedAll: undefined, attempts: attemptsAtRecording });

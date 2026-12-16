@@ -3,7 +3,7 @@ import { caughtText } from '../../discord/recovery-fetch';
 import { activeBindingMatches, bindingIdentity, parseJson, validText, type BindingIdentity } from '../interaction/origin';
 import { ANSWER_NOTICE_OUTCOMES, type AnswerNoticeOutcome } from './answer-notice-outcome';
 import { hasEndedAnswer, recordEndedAnswerInTransaction } from './ended-answer-notice';
-import { questionAnswerIsRecorded, recordedQuestionAnswerExists, RECORDED_QUESTION_KINDS } from './journal-reads';
+import { materializedAnswerExists, questionAnswerIsRecorded, recordedQuestionAnswerExists, RECORDED_QUESTION_KINDS } from './journal-reads';
 import { DECISION_RECEIPT_KINDS, type DecisionAnswerAttempt, type DecisionBinding, type DecisionClick, type DecisionRecoveryClicks, type DecisionStateStore } from './types';
 
 const { noticeWait } = require('../../../src/state/notice-retries') as {
@@ -259,6 +259,24 @@ export function listOwedDecisionAnswerIds(state: DecisionStateStore): Set<string
     .all<{ id: string }>(PREFIX.length + 1, PREFIX + '*').map(row => row.id));
 }
 
+function supersededFailure(id: string): string {
+  return `(EXISTS (SELECT 1 FROM meta WHERE key=:failurePrefix || ${id}) AND ${recordedQuestionAnswerExists(id)})`;
+}
+
+const supersededQuery = { ...RECORDED_QUESTION_KINDS, failurePrefix: PREFIX };
+
+export function decisionAnswerFailureWasSuperseded(state: DecisionStateStore, id: string): boolean {
+  return state.db.prepare(`SELECT 1 WHERE ${supersededFailure(':interactionId')}`)
+    .all({ ...supersededQuery, interactionId: id }).length > 0;
+}
+
+export function ongoingDecisionAnswerIds(state: DecisionStateStore, ids: string[]): Set<string> {
+  if (!ids.length) return new Set();
+  const rows = state.db.prepare(`SELECT ids.value AS id FROM json_each(:ids) ids WHERE NOT ${supersededFailure('ids.value')}`)
+    .all<{ id: string }>({ ...supersededQuery, ids: JSON.stringify(ids) });
+  return new Set(rows.map(row => row.id));
+}
+
 export function recordDeletedAnswerFailure(state: DecisionStateStore, answer: DecisionAnswerAttempt, error: unknown,
   now: number): DeletedAnswerFailureReport {
   const { click } = answer;
@@ -336,7 +354,7 @@ export function listDeletedAnswerFailures(state: DecisionStateStore, bindings: D
 function retireUnrecordedAnswerNotices(state: NoticeRetirementStore, channelId?: string, onUnreadable?: () => void): void {
   const rows = state.db.prepare('SELECT key,value FROM meta WHERE key GLOB ?')
     .all<{ key: string; value: unknown }>(NOTICE_PREFIX + '*');
-  const failure = state.db.prepare('SELECT 1 FROM meta WHERE key=?');
+  const failure = state.db.prepare(`SELECT 1 FROM meta WHERE key=:key AND NOT ${recordedQuestionAnswerExists(':interactionId')}`);
   const candidates: string[] = [];
   let unreadable = false;
   for (const { key, value } of rows) {
@@ -350,7 +368,7 @@ function retireUnrecordedAnswerNotices(state: NoticeRetirementStore, channelId?:
         continue;
       }
     }
-    if (!failure.all(PREFIX + id).length) candidates.push(id);
+    if (!failure.all({ ...RECORDED_QUESTION_KINDS, key: PREFIX + id, interactionId: id }).length) candidates.push(id);
   }
   if (unreadable) onUnreadable?.();
   if (!candidates.length) return;
@@ -362,12 +380,16 @@ export function retireDeletedAnswerFailures(state: NoticeRetirementStore, channe
   onUnreadableNotice?: () => void): DeletedAnswerRetirement[] {
   const hasFailures = state.db.prepare('SELECT 1 FROM meta WHERE key GLOB ? LIMIT 1').all(PREFIX + '*').length > 0;
   const retired = hasFailures || channelId !== undefined ? state.transaction(() => {
-    state.db.prepare(`DELETE FROM meta WHERE key GLOB :failures AND ${answerRecorded}`).all(failureQuery);
+    // A sibling's winner ends debt, but the failure row still distinguishes a retry from a click's first attempt.
+    const ownAnswer = materializedAnswerExists('substr(meta.key, :failureOffset)', ':canonicalKind');
+    const { failures: failurePattern, failureOffset, canonicalKind } = failureQuery;
+    state.db.prepare(`DELETE FROM meta WHERE key GLOB :failures AND ${ownAnswer}`).all({ failures: failurePattern, failureOffset, canonicalKind });
     const parent = `CASE WHEN json_valid(value) THEN json_extract(value,'$.parentChannelId') END`;
-    const channel = channelId === undefined ? '' : `AND ${parent}=?`;
+    const channel = channelId === undefined ? '' : `AND ${parent}=:channelId`;
     const now = Date.now();
-    const rows = state.db.prepare(`SELECT key, value, ${parent} AS parent FROM meta WHERE key GLOB ? ${channel}`)
-      .all<{ key: string; value: unknown; parent: unknown }>(PREFIX + '*', ...(channelId === undefined ? [] : [channelId]));
+    const rows = state.db.prepare(`SELECT key, value, ${parent} AS parent FROM meta
+      WHERE key GLOB :failures AND NOT ${answerRecorded} ${channel}`)
+      .all<{ key: string; value: unknown; parent: unknown }>({ ...failureQuery, ...(channelId === undefined ? {} : { channelId }) });
     const retired: DeletedAnswerRetirement[] = [];
     const failures = new Map(rows.map(row => [row.key, row]));
     if (state.db.prepare('SELECT 1 FROM receipts WHERE kind=? LIMIT 1')

@@ -1190,8 +1190,8 @@ class SurfaceState {
     return decisionHandlers.getClick(this, interactionId);
   }
 
-  isDecisionQuestionAnswered(interactionId) {
-    return require('../dist/state/decision/journal-reads').questionAnswerIsRecorded(this, interactionId);
+  decisionAnswerFailureWasSuperseded(interactionId) {
+    return require('../dist/state/decision/deleted-answer-failures').decisionAnswerFailureWasSuperseded(this, interactionId);
   }
 
   beginDecisionCallback(interactionId) {

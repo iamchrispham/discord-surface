@@ -712,10 +712,13 @@ test('a failed click on an already recorded question leaves no owed answer', { t
   await Promise.allSettled([...f.gateway.inFlight]);
   await runAnswerRetry(t, f.gateway);
 
+  assert.equal(f.state.getDecisionClick('late-click').canonical, null);
+  assert.equal(f.state.statusHistory().failedDeletedDecisionAnswers, undefined);
+  await f.gateway.startDecisionRecovery();
   assert.equal(f.dispatches.length, 1, lines.join('\n'));
   assert.equal(decisionMessages(f.state).length, 1);
   const answers = ['answering-click', 'late-click'].map(id => f.state.getDecisionClick(id).canonical?.answer);
-  assert.deepEqual(answers, ['hold', undefined]);
+  assert.deepEqual(answers, ['hold', 'hold']);
   assert.deepEqual(f.state.listDecisionPendingWork(), []);
 });
 

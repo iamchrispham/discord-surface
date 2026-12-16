@@ -52,9 +52,9 @@ import {
   text,
   winnerSource
 } from './reducer';
-import { clearRecordedDecisionFailure, markDecisionFailureThreadDeleted } from './deleted-answer-failures';
+import { clearRecordedDecisionFailure, decisionAnswerFailureWasSuperseded, markDecisionFailureThreadDeleted,
+  ongoingDecisionAnswerIds } from './deleted-answer-failures';
 import { endedAnswerIds } from './ended-answer-notice';
-import { questionAnswerIsRecorded, unansweredQuestionClickIds } from './journal-reads';
 
 const DELETED_THREAD_PROJECTION_REASON = 'Discord thread was deleted before the button edit could be confirmed';
 
@@ -124,7 +124,7 @@ function admitClickInTransaction(
       accepted: false,
       duplicate: true,
       continuing: PENDING_STATES.has(existing.state) &&
-        (!owesDeletedAnswer(existing) || !questionAnswerIsRecorded(state, existing.interactionId)),
+        (!owesDeletedAnswer(existing) || !decisionAnswerFailureWasSuperseded(state, existing.interactionId)),
       click: mutableClickOutput(existing)
     };
   }
@@ -212,11 +212,11 @@ function recordRetiredClick(state: DecisionStateStore, click: DecisionClick): vo
 }
 
 function ongoingAnswerIds(state: DecisionStateStore, clicks: DecisionClick[]): Set<string> {
-  const unanswered = unansweredQuestionClickIds(state, clicks.filter(owesDeletedAnswer).map(click => click.interactionId));
-  if (unanswered.size) {
-    for (const id of endedAnswerIds(state)) unanswered.delete(id);
+  const ongoing = ongoingDecisionAnswerIds(state, clicks.filter(owesDeletedAnswer).map(click => click.interactionId));
+  if (ongoing.size) {
+    for (const id of endedAnswerIds(state)) ongoing.delete(id);
   }
-  return unanswered;
+  return ongoing;
 }
 
 function retiredThreadAnswers(state: DecisionStateStore, { retired, presentations }: Snapshot): RetiredDecisionAnswer[] {

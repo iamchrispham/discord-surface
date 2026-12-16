@@ -15,7 +15,7 @@ function fieldOf(alias: string, name: string): string {
   return `CASE WHEN json_valid(${detail}) THEN json_extract(${detail}, '$.${name}') END`;
 }
 
-function materializedAnswerExists(id: string, kind: string): string {
+export function materializedAnswerExists(id: string, kind: string): string {
   return `EXISTS (SELECT 1 FROM receipts WHERE kind=${kind} AND CASE WHEN json_valid(detail)
     THEN json_extract(detail,'$.materialized')=1 AND json_extract(detail,'$.interactionId')=${id} END)`;
 }
@@ -42,14 +42,6 @@ export function recordedQuestionAnswerExists(id: string): string {
 export function questionAnswerIsRecorded(state: DecisionStateStore, id: string): boolean {
   return state.db.prepare(`SELECT 1 WHERE ${recordedQuestionAnswerExists(':interactionId')}`)
     .all({ ...RECORDED_QUESTION_KINDS, interactionId: id }).length > 0;
-}
-
-export function unansweredQuestionClickIds(state: DecisionStateStore, ids: string[]): Set<string> {
-  if (!ids.length) return new Set();
-  const rows = state.db.prepare(`SELECT ids.value AS id FROM json_each(:ids) ids
-    WHERE NOT ${recordedQuestionAnswerExists('ids.value')}`)
-    .all<{ id: string }>({ ...RECORDED_QUESTION_KINDS, ids: JSON.stringify(ids) });
-  return new Set(rows.map(row => row.id));
 }
 
 function selectClicks(scope: Exclude<DecisionJournalScope, { presentationId: string }>): [string, string[]] {
