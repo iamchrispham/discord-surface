@@ -44,6 +44,7 @@ async function addOperatorWithAuthority(client, thread, operatorId, route, attem
     if (init.method !== 'PUT' || !new URL(url).pathname.endsWith(route)) {
       return makeRequest.call(options, url, init);
     }
+    attempt.awaitingRetry = false;
     try {
       if (signal.aborted) throw new Error('Ticket thread open stopped');
       assertBound();
@@ -57,23 +58,29 @@ async function addOperatorWithAuthority(client, thread, operatorId, route, attem
     attempt.mayHaveApplied = true;
     const requestSignal = init.signal ? AbortSignal.any([init.signal, signal]) : signal;
     const response = await makeRequest.call(options, url, { ...init, signal: requestSignal });
-    if (response.status === 429) attempt.mayHaveApplied = priorMayHaveApplied;
+    if (response.status === 429) {
+      attempt.mayHaveApplied = priorMayHaveApplied;
+      attempt.awaitingRetry = true;
+    }
     return response;
   };
   try {
     await thread.members.add(operatorId);
   } finally {
+    attempt.awaitingRetry = false;
     options.makeRequest = makeRequest;
   }
 }
 
-async function addTicketThreadOperator(client, thread, operatorId, { PermissionFlagsBits, Routes }, { signal, deadline, assertBound }) {
+async function addTicketThreadOperator(client, thread, operatorId, { PermissionFlagsBits, Routes }, {
+  signal, deadline, assertBound, onAddRetryDeadline
+}) {
   let reopen = REOPEN.NOT_ATTEMPTED;
   let request;
   let localDeadline;
   let membershipReadFailure;
   let addDeadline;
-  const add = { dispatched: false, mayHaveApplied: false, stopReason: undefined };
+  const add = { dispatched: false, mayHaveApplied: false, stopReason: undefined, awaitingRetry: false };
   const result = (status, reason) => reason === undefined ? { status, reopen } : { status, reopen, reason };
   const notAdded = reason => result(OPERATOR_MEMBERSHIP.NOT_ADDED, reason);
   const assertCurrent = nextWrite => {
@@ -138,7 +145,10 @@ async function addTicketThreadOperator(client, thread, operatorId, { PermissionF
           `${membershipReadFailure.reason} Discord confirmed the add request. Membership before the add is unknown.`);
       }
       return result(OPERATOR_MEMBERSHIP.ADDED);
-    }, signal, deadline, () => addDeadline?.abort());
+    }, signal, deadline, () => {
+      addDeadline?.abort();
+      if (add.awaitingRetry) onAddRetryDeadline?.();
+    });
   } catch (error) {
     let reopenDetail = '';
     if (reopen === REOPEN.CONFIRMED) reopenDetail = ' The thread was reopened.';
