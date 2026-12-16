@@ -2461,21 +2461,27 @@ stable namespace and request ID for each question:
 ```sh
 node src/cli.js decision-present \
   --state-dir "$HOME/.config/discord-surface" \
-  --request-file /absolute/path/to/question.json \
-  --canonical-cli /absolute/path/to/tg-canonical.mjs \
-  --canonical-state-root /absolute/path/to/canonical-state
+  --request-file /absolute/path/to/question.json
 ```
 
 `provider` is `codex` or `claude`. Ordinary callers must run from the bound native session. The
-producer uses the canonical CLI's `register` operation and exported path resolver. The Gateway
-consumer uses exact `settle` and generation-bound `read` through that same owner. That CLI
-remains the answer authority. The adapter does not create a separate answer store. If
-`--canonical-cli` is omitted, it uses `~/.claude/skills/phone-notify/scripts/tg-canonical.mjs`.
+producer uses the selected question module's `register` operation and exported path resolver.
+The Gateway uses `settle` and generation-bound `read` through the module and root saved with
+the presentation. Installing a separate module later affects new questions only.
 
-The question module is maintained separately and is not published with this package. If it is
-missing, is not a regular file, cannot be read or loaded, or lacks its `resolveStateRoot` or
+The package includes a question module. A new question uses `--canonical-cli /path/to/question.mjs`
+when supplied, then `~/.claude/skills/phone-notify/scripts/tg-canonical.mjs` if present, then
+the packaged module. The packaged module stores questions and answers in private
+`decision-questions/` folders under `--canonical-state-root` when supplied, under
+`~/.config/discord-surface` when `--canonical-cli` points to the packaged module through a
+symbolic link, and under `--state-dir` otherwise. Its unanswered questions expire after 24 hours.
+An answer already saved can still be read after expiry. A pending question saves the full path
+to its module, so keep the previous package version at that path until its pending questions
+have ended, 24 hours by default.
+
+If the selected module is missing, is not a regular file, cannot be read or loaded, or lacks its `resolveStateRoot` or
 `canonicalPathsFor` function, `decision-present` exits with status 1 before it registers or posts
-anything. The one-line error names the path, the reason, the default install path and
+anything. The one-line error names the path, the reason, the packaged option and
 `--canonical-cli`. Module paths escape control characters, format characters, and line and
 paragraph separators. Error details taken from the question command's stderr remove those
 characters before truncation. If the module file changes while the question is being prepared, the command

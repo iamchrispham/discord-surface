@@ -176,7 +176,7 @@ function presentationPayload(request: DecisionRequest, raw: unknown, mention: Op
   const consequences = payload.consequences === undefined ? {} : record(payload.consequences);
   if (Object.keys(consequences).some(key => !keys.includes(key))) throw new DecisionError('canonical consequence has no answer key');
   const content = decisionContent(request.question, keys.map(key => ({
-    key, consequence: consequences[key] === undefined ? undefined : text(consequences[key], 'canonical consequence', 2000)
+    key, consequence: Object.hasOwn(consequences, key) ? text(consequences[key], 'canonical consequence', 2000) : undefined
   })));
   if (enforceMentionLimit) assertMentionFits(mention, content);
   const components: ButtonRow[] = [];

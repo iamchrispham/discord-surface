@@ -1,7 +1,22 @@
+import { lstatSync } from 'node:fs';
+import { userInfo } from 'node:os';
+import * as path from 'node:path';
 import { escapeHiddenCharacters } from '../hidden-characters';
 import { CanonicalRouteError } from './contracts';
 
-const DEFAULT_MODULE = '~/.claude/skills/phone-notify/scripts/tg-canonical.mjs';
+const SEPARATE_MODULE = '.claude/skills/phone-notify/scripts/tg-canonical.mjs';
+export const PACKAGED_QUESTION_MODULE = path.resolve(__dirname, '../../src/decision-canonical/packaged-question.mjs');
+
+export function defaultCanonicalCli(environment: NodeJS.ProcessEnv): string {
+  const separate = path.resolve(environment.HOME || userInfo().homedir, SEPARATE_MODULE);
+  try {
+    return lstatSync(separate, { throwIfNoEntry: false }) ? separate : PACKAGED_QUESTION_MODULE;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOTDIR') return PACKAGED_QUESTION_MODULE;
+    return separate;
+  }
+}
+
 const FAILURE_PREFIX = 'DISCORD_SURFACE_QUESTION_MODULE:';
 const FAILURE = {
   MISSING: 'file not found',
@@ -71,7 +86,7 @@ export function moduleLoadError(executable: string, stderr: string): CanonicalRo
   if (!reason) return null;
   if (reason === FAILURE.CHANGED) return moduleChangedError(executable);
   return new CanonicalRouteError(
-    `Question module unavailable at ${displayModulePath(executable)} (${reason}). Install the question module separately at ${DEFAULT_MODULE}, or pass --canonical-cli /path/to/tg-canonical.mjs to decision-present.`,
+    `Question module unavailable at ${displayModulePath(executable)} (${reason}). The package includes a question module for decision-present. Its records go in decision-questions/ under the adapter state directory or --canonical-state-root. Restore the selected file, or pass --canonical-cli /path/to/question.mjs to use a compatible module.`,
   );
 }
 
