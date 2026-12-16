@@ -492,6 +492,29 @@ test('restart reconciles a refused original’s accepted answer without sending 
   assert.equal(f.plan(forwarded.id).reply.stage, 'sent');
 });
 
+test('reconnect indexes a late answer seen only in Town Hall history', FIXTURE, async t => {
+  const f = fixture(t);
+  await f.ready();
+  f.setPostBehavior(() => { throw new Error('answer response lost'); });
+  const original = f.history(f.message());
+  f.client.emit('messageCreate', original);
+  await f.idle();
+  const answer = f.posts[0].posted;
+  const observed = () => Boolean(f.state.db.prepare('SELECT 1 FROM meta WHERE key=?')
+    .get(`operator-town-hall:post:${answer.id}`));
+  assert.equal(f.plan(original.id).reply.stage, 'outcome unknown');
+  f.client.emit('messageCreate', { ...answer, author: { id: '999', bot: true } });
+  assert.equal(observed(), false);
+
+  f.client.emit('shardReconnecting', 0);
+  f.history(answer);
+  f.client.emit('shardResume', 0);
+  await f.gateway.reconnectPromise;
+  await f.idle();
+  assert.deepEqual({ observed: observed(), stage: f.plan(original.id).reply.stage, posts: f.posts.length },
+    { observed: true, stage: 'outcome unknown', posts: 1 });
+});
+
 test('one outcome reply lists admissions, unavailable conductors, refused posts, and unknown outcomes', FIXTURE, async t => {
   const f = fixture(t);
   f.binding('201');

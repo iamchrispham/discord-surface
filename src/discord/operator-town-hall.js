@@ -210,11 +210,11 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
       const record = read(state, key);
       const attempt = index === null ? record.reply : record.recipients[index];
       if (wait) extendNoticeWait(state, attempt.channelId, wait.dueAt, wait.now, wait.global);
+      const receipt = { key, index, guildId: record.guildId, channelId: attempt.channelId, botId: update.botId ?? attempt.botId };
+      if (update.messageId) write(state, OPERATOR_TOWN_HALL_POST_PREFIX + update.messageId, receipt);
       if (attempt.stage !== stage) return false;
       Object.assign(attempt, update);
-      const receipt = { key, index, guildId: record.guildId, channelId: attempt.channelId, botId: attempt.botId };
       if (update.stage === STAGE.SENDING) write(state, NONCE_PREFIX + attempt.nonce, receipt);
-      if (update.messageId) write(state, OPERATOR_TOWN_HALL_POST_PREFIX + update.messageId, receipt);
       write(state, key, record);
       return record;
     });
@@ -481,8 +481,8 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
       const newest = page.at(-1)?.id;
       if (newest && (!through || BigInt(newest) > BigInt(through))) through = newest;
       for (const raw of page) {
-        if (BigInt(raw.id) <= floor) continue;
         const event = { ...raw, guildId: raw.guildId ?? channel.guildId, channelId: raw.channelId ?? channel.id, channel };
+        if (observeEcho(event) || BigInt(raw.id) <= floor) continue;
         const input = originalInput(event, active, eventToInput);
         if (input) reserveRecord(input, active.activation);
       }

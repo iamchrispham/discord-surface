@@ -1183,7 +1183,12 @@ class DiscordGateway {
       await previousRecovery?.catch(() => {});
       await previousCheckpoint?.catch(() => {});
       if (this.stopping || connectionEpoch !== this.connectionEpoch) return { ready: false, state: 'stopped' };
-      const result = await this.recoverConnectedTransport('reconnect', lifecycleEpoch, connectionEpoch);
+      const townHallRead = this.operatorTownHall.recover();
+      if (townHallRead) {
+        await townHallRead;
+        if (this.stopping || connectionEpoch !== this.connectionEpoch) return { ready: false, state: 'stopped' };
+      }
+      const result = await this.recoverTransport('reconnect', lifecycleEpoch);
       if (this.isCurrentLifecycle(lifecycleEpoch) && !this.stopping && connectionEpoch === this.connectionEpoch && result.state !== 'stopped') {
         this.setTransportReady(true);
         if (result.ready) await this.reconcilePending();
@@ -2101,15 +2106,6 @@ class DiscordGateway {
   }
 
   recoverTransport(reason, ...args) { return transportRecovery.recoverTransport.apply(this, arguments); }
-
-  async recoverConnectedTransport(reason, lifecycleEpoch, connectionEpoch) {
-    const townHallRead = this.operatorTownHall.recover();
-    if (townHallRead) await townHallRead;
-    if (!this.isCurrentLifecycle(lifecycleEpoch) || connectionEpoch !== this.connectionEpoch) {
-      return { ready: false, state: 'stopped' };
-    }
-    return this.recoverTransport(reason, lifecycleEpoch);
-  }
 
   handOffFailedRecovery(reason, ...args) { return transportRecovery.handOffFailedRecovery.apply(this, arguments); }
 

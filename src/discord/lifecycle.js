@@ -116,7 +116,12 @@ function createGatewayLifecycleHandlers({
       await scanStartupThreads(this, boundParents, epoch, waitForRecoveryOperation);
       checkFinalClose();
       const recoveryConnection = this.connectionEpoch;
-      const recovery = await this.recoverConnectedTransport('startup', epoch, recoveryConnection);
+      const townHallRead = this.operatorTownHall.recover();
+      if (townHallRead) await townHallRead;
+      let recovery = { ready: false, state: 'stopped' };
+      if (this.isCurrentLifecycle(epoch) && recoveryConnection === this.connectionEpoch) {
+        recovery = await this.recoverTransport('startup', epoch);
+      }
       if (!this.isCurrentLifecycle(epoch)) throw recoveryError(CODEX_VALIDATION_KINDS.STOPPED, 'Discord startup was stopped during recovery');
       const reconnectableIntake = recovery.state === 'stopped' && recoveryConnection !== this.connectionEpoch;
       const finalClose = startupFinalCloses.get(this);
