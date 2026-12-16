@@ -1,5 +1,6 @@
 import { ORDINARY_RECEIPT_KINDS } from '../../ordinary/constants';
 import { ADOPTION_REFUSAL_DETAILS, PERSISTENCE_REFUSAL_DETAILS } from '../../discord/history-access';
+import { isInterruptedDeadlineRetryBoundary } from '../../discord/recovery-fetch';
 import { DISCOVERED_THREAD_HISTORY_PENDING, THREAD_STATES, THREAD_DEACTIVATION_DETAILS, THREAD_RECEIPT_KINDS } from './contracts';
 import { clearHeldThread, clearHeldThreadsForParent, transferHeldThread, type HeldDrop } from './held-messages';
 import { endTownHallHoldsForBinding, endTownHallHoldsForThread, TOWN_HALL_HOLD_END } from '../town-hall-journal/held-children';
@@ -420,7 +421,8 @@ export function createThreadEnrollmentHandlers({
         const refusal = existing.state === states.UNAVAILABLE ? currentThreadRefusal(state, existing, binding) : null;
         if (refusalAttemptId !== undefined && refusal?.attemptId !== refusalAttemptId) return null;
         if (refusalAttemptId !== undefined && !startRefusalReturn(state, refusalAttemptId)) return null;
-        if (existing.state !== states.GAP && existing.state !== states.UNAVAILABLE) return existing;
+        const explicitRetry = expectedBinding === null && isInterruptedDeadlineRetryBoundary(existing);
+        if (existing.state !== states.GAP && existing.state !== states.UNAVAILABLE && !explicitRetry) return existing;
         const timestamp = now();
         state.db.prepare('UPDATE thread_enrollments SET state=?, detail=NULL, gap_from=NULL, gap_to=NULL, updated_at=? WHERE thread_id=? AND parent_channel_id=? AND active=1')
           .run(states.PENDING, timestamp, threadId, existing.parentChannelId);

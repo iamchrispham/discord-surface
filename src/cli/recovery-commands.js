@@ -174,14 +174,22 @@ function createRecoveryCommands({ required, openState, print, gatewayProcessStat
           ...(live ? { expectedPid: runtime.pid } : {}), requiredCapability
         });
         print({ messageId: result.message.id, state: result.message.state, duplicate: result.duplicate, gatewayWake });
-      } else if (mode === 'message') {
-        const message = state.reconcileUncertain(required(args, 'message-id'), args.resolution);
+      } else if (mode === 'message' || mode === 'refusedDispatch') {
+        const messageId = required(args, 'message-id');
+        const message = mode === 'refusedDispatch'
+          ? state.approveRefusedDispatchResend(messageId, Number(required(args, 'dispatch-number')))
+          : state.reconcileUncertain(messageId, args.resolution);
         if (releasingHold && message.duplicate) return print({ ...message, detail: 'This hold was already released.' });
         const requiredCapability = releasingHold ? GATEWAY_CAPABILITIES.messageHoldReleaseWake : GATEWAY_CAPABILITIES.messageSettlementWake;
         const wake = requestGatewayRecovery(paths, { requiredCapability });
         if (releasingHold) {
           const gatewayWake = wake.requested ? wake : { ...wake,
             detail: 'A Gateway that supports hold release rechecks within 60 seconds or on startup. Upgrade and restart an earlier Gateway to apply the release.' };
+          return print({ ...message, gatewayWake });
+        }
+        if (mode === 'refusedDispatch') {
+          const gatewayWake = wake.requested ? wake : { ...wake,
+            detail: 'A stopped Gateway reads this resend approval at startup. Restart a running Gateway that lacks message settlement wake support.' };
           return print({ ...message, gatewayWake });
         }
         const gatewayWake = wake.requested ? wake : { ...wake,

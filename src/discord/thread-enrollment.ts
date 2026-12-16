@@ -141,6 +141,7 @@ export function isAutoEnrollableThread(state: Pick<ThreadStateOwner, 'getBinding
 interface HistoryMessage { id: string; [key: string]: unknown }
 interface ThreadGateway {
   state: ThreadStateOwner;
+  threadDeadlineRetry?: { foreground(enrollment: ThreadEnrollment, signal: AbortSignal): void };
   logger?: (line: string) => void;
   retireDeletedThread?: (id: string) => ThreadEnrollment | null;
   client: { user: unknown; channels: { fetch(id: string): Promise<ThreadChannel | null> } };
@@ -164,6 +165,10 @@ interface ThreadGateway {
 }
 
 type WaitOperation = <T>(operation: () => Promise<T>, signal: AbortSignal, deadline: number) => Promise<T>;
+interface ThreadDeadlineAttempt {
+  channel: ThreadChannel | null;
+  deadlineReached: boolean;
+}
 const compareIds = (a: string, b: string) => BigInt(a) < BigInt(b) ? -1 : BigInt(a) > BigInt(b) ? 1 : 0;
 
 interface RefusalAttempt {
@@ -229,10 +234,13 @@ export async function enrollPublicThread(state: ThreadStateOwner, client: Thread
 
 export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEnrollment, signal: AbortSignal,
   epoch: number, wait: WaitOperation, checkpointOnly = false, deadline = Date.now() + gateway.recoveryTimeoutMs,
-  closingRetry = false, refusalAttempt?: RefusalAttempt): Promise<boolean> {
+  closingRetry = false, refusalAttempt?: RefusalAttempt, deadlineAttempt?: ThreadDeadlineAttempt): Promise<boolean> {
   const currentEnrollment = gateway.state.getThreadEnrollment(enrollment.threadId);
   if (!currentEnrollment?.active) return false;
   enrollment = currentEnrollment;
+  if (!deadlineAttempt && !refusalAttempt && !signal.aborted && gateway.isCurrentLifecycle(epoch)) {
+    gateway.threadDeadlineRetry?.foreground(enrollment, signal);
+  }
   const parent = gateway.state.getMessageRoute(enrollment.parentChannelId);
   if (!parent?.ready) return false;
   const binding = parent.binding;
@@ -314,6 +322,7 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
     channelResolved = true;
     if (!current()) return false;
     assertPublicThread(channel, binding, enrollment.threadId, gateway.client.user);
+    if (deadlineAttempt) deadlineAttempt.channel = channel;
     if (!gateway.fetchHistoryInjected && typeof channel.messages?.fetch !== 'function') throw new Error('Thread history fetch is unavailable');
     const readHistory = async (options: { limit: number; after?: string; signal: AbortSignal }) => {
       fetchingHistory = true;
@@ -471,7 +480,7 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
     if (liveCustodyAhead) {
       if (liveEnrollment.state !== THREAD_STATES.PENDING && liveEnrollment.state !== THREAD_STATES.READY) return false;
       // Custody accepted during the close is still in Discord history, so re-read it once under the same deadline.
-      if (!closingRetry) return recoverThread(gateway, liveEnrollment, signal, epoch, wait, false, deadline, true, refusalAttempt);
+      if (!closingRetry) return recoverThread(gateway, liveEnrollment, signal, epoch, wait, false, deadline, true, refusalAttempt, deadlineAttempt);
       gateway.state.markThreadBoundary(
         enrollment.threadId,
         THREAD_STATES.GAP,
@@ -518,14 +527,14 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
           const pending = boundary(THREAD_STATES.PENDING, detail, null);
           if (!pending) return false;
         }
-        if (retryableHold && gateway.recoverTransport) {
+        if (retryableHold && gateway.recoverTransport && !deadlineAttempt) {
           handOffFailure(gateway.recoverTransport('thread history recovery deadline retry', epoch, threadIds));
         }
         return false;
       }
       if (kind === 'stale') {
         const currentEnrollment = gateway.state.getThreadEnrollment(enrollment.threadId);
-        if (isRetryableThreadBoundary(currentEnrollment) && gateway.recoverTransport) {
+        if (!deadlineAttempt && isRetryableThreadBoundary(currentEnrollment) && gateway.recoverTransport) {
           handOffFailure(gateway.recoverTransport('thread boundary retry', epoch, threadIds, deadline));
         }
         return false;
@@ -542,7 +551,8 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
       } else if (discoveryHistory && (!channelResolved || fetchingHistory || deadlineReached)) {
         boundary(THREAD_STATES.PENDING, `${DISCOVERED_THREAD_HISTORY_PENDING}: ${detail}`, after);
       } else {
-        boundary(failedThreadLookupState(currentEnrollment, detail), detail, after);
+        const updated = boundary(failedThreadLookupState(currentEnrollment, detail), detail, after);
+        if (deadlineAttempt && deadlineReached) deadlineAttempt.deadlineReached = updated?.state === THREAD_STATES.UNAVAILABLE;
       }
     }
     return false;

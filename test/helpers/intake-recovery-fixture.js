@@ -7,7 +7,7 @@ const { SurfaceState } = require('../../src/state');
 const { DiscordGateway } = require('../../src/discord');
 const { recordNativeAcknowledgment } = require('../../src/acknowledgment');
 
-function fixture(t, { adoptThread = true, refusalTick } = {}) {
+function fixture(t, { adoptThread = true, refusalTick, onThreadDeadlineRetries } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'intake-recovery-'));
   const db = path.join(dir, 'surface.sqlite');
   let state = new SurfaceState(db, { refusalTick });
@@ -54,7 +54,7 @@ function fixture(t, { adoptThread = true, refusalTick } = {}) {
   const client = { user: { id: 'bot' }, on() {}, off() {}, async login() {}, async destroy() {},
     channels: { async fetch(id) { check('channel', id); return channels.get(id); } }
   };
-  const options = { client, fetchHistory: async (channel, options) => {
+  const options = { client, onThreadDeadlineRetries, fetchHistory: async (channel, options) => {
     check('history', channel.id, options.after);
     return history.get(channel.id).filter(m => !options.after || BigInt(m.id) > BigInt(options.after)).slice(0, options.limit);
   }, recoveryOptions: { pageLimit: 1 }, providers: { codex: {
