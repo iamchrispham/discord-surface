@@ -431,6 +431,52 @@ test('one outcome reply lists admissions, unavailable conductors, refused posts,
   assert.equal(f.posts.filter(post => post.channelId === '204').length, 1);
 });
 
+for (const mode of ['live', 'reconnect history', 'replacement binding']) {
+  test(`an unknown copy's late echo respects its original custody (${mode})`, FIXTURE, async t => {
+    const f = fixture(t, { realRecovery: mode === 'reconnect history' });
+    const binding = f.binding('201');
+    await f.ready();
+    await f.idle();
+    f.setPostBehavior(({ channelId, complete }) => {
+      if (channelId === ROOM) return complete();
+      throw new Error('response lost after the copy was posted');
+    });
+    const original = f.history(f.message({ content: 'original text', attachments: [ATTACHMENT] }));
+    f.client.emit('messageCreate', original);
+    await f.idle();
+    const [copy, answer] = f.posts;
+    assert.equal(f.plan(original.id).recipients[0].stage, 'outcome unknown');
+    assert.match(answer.payload.content, /outcome unknown/);
+    assert.equal(f.state.getMessage(copy.posted.id), null);
+    if (mode === 'replacement binding') {
+      f.state.rebind({ ...binding, nativeId: '12345678-1234-4234-8234-999999999999' });
+      f.state.markIntakeBoundary('201', READINESS.READY);
+    }
+    if (mode === 'reconnect history') {
+      f.client.emit('shardReconnecting', 0);
+      f.history(copy.posted);
+      f.client.emit('shardResume', 0);
+      await f.gateway.reconnectPromise;
+    } else {
+      f.client.emit('messageCreate', copy.posted);
+      f.client.emit('messageCreate', copy.posted);
+    }
+    await f.idle();
+    assert.deepEqual(f.posts, [copy, answer]);
+    const row = f.state.getMessage(copy.posted.id);
+    if (mode === 'replacement binding') {
+      assert.equal(row, null);
+      assert.deepEqual(f.dispatched, []);
+      assert.equal(f.plan(original.id).recipients[0].stage, 'outcome unknown');
+    } else {
+      assert.equal(row?.operatorTownHall?.messageId, original.id);
+      assert.deepEqual(row.attachments, [ATTACHMENT]);
+      assert.deepEqual(f.dispatched.map(message => message.id), [copy.posted.id]);
+      assert.equal(f.plan(original.id).recipients[0].stage, 'admitted');
+    }
+  });
+}
+
 test('a 429 on a copy and its answer waits and retries each with the same nonce', FIXTURE, async t => {
   const f = fixture(t);
   f.binding('201');

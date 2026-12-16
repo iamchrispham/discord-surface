@@ -222,12 +222,21 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
       (message.nonce == null ? null : read(state, NONCE_PREFIX + String(message.nonce)));
     if (!receipt || receipt.botId !== message.author.id || receipt.guildId !== message.guildId ||
         receipt.channelId !== message.channelId) return false;
-    confirmPost(receipt.key, receipt.index, message.id);
+    confirmPost(receipt.key, receipt.index, message.id, { echo: true });
     return true;
   }
 
-  function confirmPost(key, index, id) {
-    change(key, index, STAGE.SENDING, { stage: index === null ? STAGE.SENT : STAGE.POSTED, messageId: id });
+  function confirmPost(key, index, id, { echo = false } = {}) {
+    const update = { stage: index === null ? STAGE.SENT : STAGE.POSTED, messageId: id };
+    const confirmed = change(key, index, STAGE.SENDING, update);
+    if (!confirmed && echo && index !== null) {
+      const record = read(state, key);
+      const copy = record.recipients[index];
+      if (copy.stage === STAGE.UNKNOWN && (!copy.messageId || copy.messageId === id) &&
+          gateway.isCurrentBinding(copy) && position(state)?.activation === record.activation) {
+        change(key, index, STAGE.UNKNOWN, update);
+      }
+    }
     if (index !== null && gateway.canSendDeliveryNotice()) {
       const record = read(state, key);
       const copy = record.recipients[index];
@@ -469,7 +478,7 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
 
   function resumeRecords() {
     for (const { key, value } of listTownHallMeta(state, RECORD_PREFIX)) {
-      if (PENDING.has(JSON.parse(value).reply.stage)) queue(key);
+      if (pendingCopies.has(key) || PENDING.has(JSON.parse(value).reply.stage)) queue(key);
     }
   }
 
