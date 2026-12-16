@@ -79,6 +79,7 @@ function setup(t, { channel = THREAD, initialFailure = null, binding } = {}) {
           await heldLookup.promise;
         }
         const isThread = id === THREAD;
+        if (isThread && events.threadLookupError) throw events.threadLookupError;
         if (!isThread && id !== PARENT) throw new Error('unexpected fixture channel');
         return {
           id, guildId: 'guild', parentId: isThread ? PARENT : null,
@@ -463,6 +464,45 @@ for (const [name, change] of Object.entries(bindingChanges)) {
         firstNotice ? [[THREAD, notice], [THREAD, ending]] : [[THREAD, ending]]);
     });
   }
+}
+
+for (const timing of ['before posting', 'after one failed try', 'across restart', 'still live']) {
+  test(`ending notice when the thread is ${timing === 'still live' ? timing : 'deleted ' + timing}`, async t => {
+    const s = setup(t, { initialFailure: 'route' });
+    let gateway = s.start();
+    const event = s.register();
+    await gateway.handleInteraction(event);
+    const afterFailedTry = timing === 'after one failed try';
+    const live = timing === 'still live';
+    const lookupError = (status, code) => Object.assign(new Error('thread lookup refused'), { status, code });
+    const ended = () => s.f.state.statusHistory({ all: true }).endedDeletedDecisionAnswers?.[0];
+    if (afterFailedTry) s.events.threadLookupError = lookupError(403, 50001);
+    s.f.state.unbind(PARENT);
+    if (afterFailedTry) {
+      await gateway.startDecisionRecovery();
+      await drain(gateway);
+      assert.deepEqual([ended()?.noticeStatus, ended()?.noticeTries], ['retrying', 1]);
+      assert.deepEqual(s.events.posts, []);
+    }
+    if (timing === 'across restart') {
+      await gateway.stop();
+      assert.deepEqual([ended()?.noticeStatus, ended()?.noticeTries], ['pending', 0]);
+      s.f.state.close();
+      s.f.state = new SurfaceState(s.f.dbPath);
+      gateway = s.start();
+    }
+    if (!live) s.events.threadLookupError = lookupError(404, 10003);
+    await gateway.startDecisionRecovery();
+    await drain(gateway);
+    if (afterFailedTry) await tick(t, gateway, 60_000);
+    await tick(t, gateway, 120_000);
+    await gateway.startDecisionRecovery();
+    await drain(gateway);
+    const ending = 'Your answer could not be recorded and was dropped because the session that asked no longer holds this channel.';
+    assert.deepEqual(s.events.posts.map(({ id, content }) => [id, content]), [live
+      ? [THREAD, ending] : [PARENT, `Discord thread ${THREAD} was deleted. ${ending}`]]);
+    assert.deepEqual([ended()?.noticeStatus, ended()?.noticeTries], ['posted', afterFailedTry ? 2 : 1]);
+  });
 }
 
 for (const failure of ['projection bookkeeping', 'native hand-off']) {

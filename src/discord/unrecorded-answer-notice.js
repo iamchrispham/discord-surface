@@ -54,9 +54,8 @@ async function sendAnswerNotice(gateway, target, signal, waitForRecoveryOperatio
   const { state, recoveryTimeoutMs, connectionEpoch } = gateway;
   const { kind, interactionId, threadId, parentChannelId, guildId, threadDeletedAt } = target;
   const first = kind === ANSWER_NOTICE_KIND.FIRST;
-  const live = threadDeletedAt === null;
-  const channelId = live ? threadId : parentChannelId;
-  const thread = live && threadId !== parentChannelId;
+  let live = threadDeletedAt === null;
+  let channelId = live ? threadId : parentChannelId;
   const location = decisionFailureLocation(target);
   const describeFailure = `${interactionId} in ${location}: could not save its ${kind} answer notice`;
   const available = () => !signal.aborted && gateway.canSendDeliveryNotice() && gateway.connectionEpoch === connectionEpoch;
@@ -88,12 +87,20 @@ async function sendAnswerNotice(gateway, target, signal, waitForRecoveryOperatio
     let lookup;
     const channel = await waitForRecoveryOperation(() => {
       if (!available()) return null;
-      lookup = fetchNoticeChannel(gateway.client, channelId, lookupSignal);
+      lookup = fetchNoticeChannel(gateway.client, channelId, lookupSignal).catch(error => {
+        const { missingChannel, accessRefusal, rateLimit } = classifyDiscordRecoveryResponse(error);
+        if (first || !live || channelId === parentChannelId || !missingChannel || accessRefusal || rateLimit) throw error;
+        if (lookupSignal.aborted || !available()) return null;
+        live = false;
+        channelId = parentChannelId;
+        return fetchNoticeChannel(gateway.client, channelId, lookupSignal);
+      });
       return lookup;
     }, signal, deadline(), () => lookupTimeout.abort()).finally(async () => {
       if (lookupSignal.aborted) await Promise.allSettled([lookup]);
     });
     if (!available()) return;
+    const thread = live && channelId !== parentChannelId;
     const permission = gateway.historyPermission(channel, { requireSend: true });
     const originalChannel = channel?.id === channelId && channel.guildId === guildId &&
       channel.isThread?.() === thread && (!thread || channel.parentId === parentChannelId);
