@@ -369,17 +369,19 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
     }
   }
 
-  function recover() {
+  function recover(config) {
     if (!gateway.canSendDeliveryNotice()) return;
     let active;
-    try { active = position(state, state.getConfig?.() || {}); }
+    try { active = position(state, config ?? state.getConfig?.() ?? {}); }
     catch (error) {
       gateway.recoveryHandoff.retry(HISTORY_JOB, recover, error);
       return;
     }
     if (!active) return;
-    if (historyJob) return historyJob.controller.signal.aborted
-      ? historyJob.work.then(recover, recover) : historyJob.work;
+    if (historyJob) {
+      const retry = () => recover();
+      return historyJob.controller.signal.aborted ? historyJob.work.then(retry, retry) : historyJob.work;
+    }
     const controller = new AbortController();
     const { signal } = controller;
     const work = Promise.resolve().then(async () => {

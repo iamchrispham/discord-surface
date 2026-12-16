@@ -98,8 +98,10 @@ function createGatewayLifecycleHandlers({
         this.readyConnection = loginConnection;
         this.recordConnectionReady();
       }
+      let startupConfig;
       try {
-        await this.registerApplicationCommand();
+        startupConfig = this.state.requireConfig();
+        await this.registerApplicationCommand(startupConfig.guildId);
       } catch (error) {
         this.logger(`Discord application command registration failed: ${caughtError(error).message}`);
       }
@@ -157,7 +159,7 @@ function createGatewayLifecycleHandlers({
       if (hasEndpointUnavailableBinding) this.ready = true;
       const reconnectBeforeSetup = this.reconnectPromise;
       this.started = true;
-      this.setTransportReady(!reconnectableIntake && this.readyConnection === this.connectionEpoch);
+      this.setTransportReady(!reconnectableIntake && this.readyConnection === this.connectionEpoch, startupConfig);
       if (recovery.error) this.handOffFailedRecovery('startup', epoch);
       this.flushLegacyParentReconciliation();
       this.resolveInteractionRecovery(this.transportReady);

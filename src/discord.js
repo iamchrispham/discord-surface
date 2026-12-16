@@ -781,8 +781,8 @@ class DiscordGateway {
     return this.state.getBinding(message.channelId)?.readiness === READINESS.READY;
   }
 
-  async registerApplicationCommand() {
-    return upsertGuildCsCommand(this.client.application?.commands, this.state.requireConfig().guildId);
+  async registerApplicationCommand(guildId = this.state.requireConfig().guildId) {
+    return upsertGuildCsCommand(this.client.application?.commands, guildId);
   }
 
   queueLegacyParentReconciliation(parentChannelId, threadId = null) {
@@ -883,7 +883,7 @@ class DiscordGateway {
     return this.started && this.transportReady && !this.stopping;
   }
 
-  setTransportReady(ready) {
+  setTransportReady(ready, config) {
     const wasReady = this.canSendDeliveryNotice();
     this.transportReady = ready;
     if (!ready) this.operatorTownHall.pause();
@@ -898,7 +898,7 @@ class DiscordGateway {
     if (this.canSendDeliveryNotice()) {
       if (!wasReady) {
         this.answerNotices.refresh(true);
-        this.operatorTownHall.recover();
+        this.operatorTownHall.recover(config);
       }
       this.notSubmittedFollowUp.schedule.arm(Date.now());
       this.reconnectThreadDiscovery.wake();
