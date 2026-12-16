@@ -101,6 +101,7 @@ export interface NativeReplyInput {
 }
 
 export interface NativeState {
+  db?: object | null;
   getMessage: (messageId: string) => NativeMessage | null | undefined;
   claimDispatch: (messageId: string, logger?: (line: string) => void) => DispatchClaim;
   markSubmitted: (messageId: string, cursor?: PersistedObserverCursor | null, marker?: string | null, listenerInstanceId?: string) => NativeMessage | null | undefined;
@@ -224,8 +225,20 @@ export type CodexRunResult =
   | { status: typeof DISPATCH_STATUSES.SUBMITTED }
   | { status: typeof DISPATCH_STATUSES.NOT_SUBMITTED | typeof DISPATCH_STATUSES.UNCERTAIN; error: Error; noAnswer?: boolean; refused?: boolean; stopped?: boolean };
 
-export interface ObserveCodexOptions {
+export interface SubmittedObservation {
+  submitted: boolean;
+  readMessage: () => NativeMessage | null | undefined;
+  isCurrent: () => boolean;
+  resolveRoot: () => string | undefined;
+}
+
+interface SubmittedObservationOptions {
+  readSubmitted?: () => Promise<SubmittedObservation | undefined>;
+}
+
+export interface ObserveCodexOptions extends SubmittedObservationOptions {
   transcriptSearch?: TranscriptSearch;
+  logger?: (line: string) => void;
   binding?: TranscriptBinding;
   marker?: string;
   timeoutMs?: number;
@@ -245,7 +258,7 @@ export interface CodexObservation {
   cursor: ObserverCursor;
 }
 
-export interface WaitForReplyOptions {
+export interface WaitForReplyOptions extends SubmittedObservationOptions {
   timeoutMs?: number;
   pollMs?: number;
   signal?: AbortSignal;

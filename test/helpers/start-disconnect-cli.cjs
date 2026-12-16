@@ -22,20 +22,37 @@ DiscordGateway.prototype.createClient = () => client;
 globalThis.fetch = async () => assert.fail('unexpected Discord request');
 
 const mode = process.env.GATEWAY_START_CLOSE_FIXTURE;
+const close = () => client.emit('shardDisconnect', { code: 4014, reason: 'Disallowed intents' }, 7);
 const recover = DiscordGateway.prototype.recoverInbound;
 DiscordGateway.prototype.recoverInbound = function (signal, reason, ...args) {
-  if (reason === 'startup') {
+  if (reason === 'startup' && (mode === 'reconnectable' || mode === 'terminal')) {
     const { pathsFor } = require('../../src/cli');
     const { pid } = pathsFor({ 'state-dir': process.argv[4] });
     assert.ok(fs.existsSync(pid), 'run should publish its pid before recovery');
     if (mode === 'reconnectable') client.emit('shardReconnecting', 7);
     else {
-      client.emit('shardDisconnect', {}, 0);
-      client.emit('shardReady', 0);
+      close();
+      client.emit('shardReady', 7);
     }
   }
   return recover.call(this, signal, reason, ...args);
 };
+
+if (mode.startsWith('registration-')) {
+  client.application = { commands: {
+    async fetch() {
+      client.emit('shardDisconnect', { code: 4014, reason: `Blocked\n${'x'.repeat(300)}` }, 7);
+      if (mode === 'registration-signal') process.emit('SIGTERM');
+      return [];
+    },
+    async create(command) { return { ...command, id: 'fixture-command' }; }
+  } };
+  client.destroy = async () => {
+    assert.deepEqual(client.eventNames(), []);
+    process.stdout.write('client destroyed after listeners were removed\n');
+    if (mode === 'registration-stop-error') throw new Error('simulated destroy failure');
+  };
+}
 
 if (mode === 'reconnectable') {
   const reconcile = DiscordGateway.prototype.reconcilePending;
@@ -78,6 +95,39 @@ if (mode === 'reconnectable') {
       } catch (error) {
         process.stderr.write(`${error.stack}\n`);
         process.exit(2);
+      }
+    });
+    return result;
+  };
+}
+
+if (mode.startsWith('running-')) {
+  const reconcile = DiscordGateway.prototype.reconcilePending;
+  client.destroy = async () => {
+    assert.equal(client.listenerCount('shardDisconnect'), 0);
+    client.emit('shardDisconnect', { code: 1000, reason: 'destroy' }, 7);
+    process.stdout.write('client destroyed after listeners were removed\n');
+    if (mode === 'running-stop-error') {
+      setInterval(() => {}, 1000);
+      throw new Error('simulated destroy failure');
+    }
+  };
+  let scheduled = false;
+  DiscordGateway.prototype.reconcilePending = async function (...args) {
+    const result = await reconcile.apply(this, args);
+    if (scheduled) return result;
+    scheduled = true;
+    setImmediate(() => {
+      assert.ok(this.started && !this.starting);
+      if (mode === 'running-signal') {
+        process.once('SIGTERM', close);
+        process.send('running');
+        return;
+      }
+      close();
+      if (mode === 'running-final') {
+        client.emit('shardDisconnect', { code: 4004, reason: 'Authentication failed' }, 8);
+        process.emit('SIGINT');
       }
     });
     return result;

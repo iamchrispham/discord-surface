@@ -8,6 +8,39 @@ Commands use a built source checkout. For a package installation, substitute its
 installed CLI path for `src/cli.js`. Keep the release and state directory consistent across
 callers. IDs and generations in examples must come from the active binding.
 
+## Idle Gateway work
+
+With a steady connection and no work due, the Gateway's 100 ms recovery timer runs one
+prepared SQLite change check per tick. One additional query per minute checks for held
+town hall messages. An injected hour with no active native observers recorded 36,000
+callbacks, 36,060 executions and 60 preparations. Before discovery reads were cached,
+that hour executed and prepared 108,060 statements with an empty store and 144,060
+with a pending binding.
+
+The change check detects writes from the Gateway and other store connections. A change
+refreshes discovery reads on the next poll. Binding enumeration grows with the number of
+bindings. Ordinary handoff discovery grows with the number of `ordinary-handoff` receipts
+it examines, and refused-thread discovery grows with the number of refusal keys.
+Pending bindings also need an ordinary identity lookup when the store changes. The
+periodic change check does not walk these tables.
+
+At startup, submitted messages can still need native observation even when their binding
+is unavailable. On a scratch store with 68 submitted and 3 accepted messages, 17 active
+observers ran at 250 ms intervals. They accounted for 54,222 of 61,331 SQLite executions
+in 65 seconds on main. Each Claude observer repeatedly loaded the message and its reply
+context before checking custody. Each Codex observer reloaded custody to check the
+transcript root and ownership.
+
+Observers due in the same event-loop turn now share a prepared query. It checks the store
+version and reads the waiting rows together when the store changes. A missing transcript
+still checks its root in the same wake so an old search retires promptly. Re-offer discovery
+also reuses candidates until the store changes. The same simulation fell from 944 to 38 SQL
+executions per second. With a failing delivery retried during startup backoff, the comparison
+went from 955 to 99. The observer cadence, acknowledgment watch, and
+delivery and retry deadlines stay in place. Transcript searches, changed custody,
+acknowledgment drains, and work due for delivery still add reads. These counts describe
+the simulation. CPU use depends on the host, the work due, and the store's contents.
+
 ## Issue and ticket threads
 
 Create a public Discord thread under an already bound text channel, then enroll its exact ID:
@@ -636,20 +669,36 @@ Transport readiness stays down until recovery for the new connection completes. 
 arrived during startup, the Gateway begins that recovery at the end of setup. Otherwise, the next
 ready or resume starts it. The reconnect pass resumes from the saved history cursor and message rows.
 
+Binding `ready` describes intake that caught up through its saved cursor. Use
+`status` or `status --all` and `gateway.lastConnectionReport` to check the transport. A binding
+can be `ready` after a disconnected start or a refused readiness write. The next ready or resume
+still runs catch-up from the saved cursor before live dispatch resumes.
+
+If Discord reports a final close to a running Gateway, `run` performs the same ordered cleanup
+as a signal stop and exits nonzero. The log and the exit error identify the close code and shard
+and include up to 200 characters of the event's reason, with control characters escaped.
+A close during an ongoing signal stop leaves the
+successful stop's exit code at zero. The ordered stop has no overall deadline.
+
+During startup, the Gateway keeps the first final close while the current step settles. `run`
+reports the code, shard and reason through failed-start cleanup and exits nonzero. A ready
+event or a later signal does not replace the retained failure.
+
 | Startup step | What happens if Discord will not reconnect |
 | --- | --- |
-| Shard login | The close event itself leaves the login result to discord.js. A login rejection still fails startup. With a reconnectable close, the shard's login waits for ready. |
-| Command registration, handoff recovery and thread discovery | The close event does not fail startup. If the remaining steps succeed, the Gateway stays up without a connection. |
-| Intake recovery | A terminal close that interrupts the pass makes `run` print `Discord disconnected during startup intake recovery` to stderr and exit nonzero. |
-| Final setup | Startup finishes. The running Gateway handles the close. |
+| Shard login | A rejected login keeps its original error. If login fulfills after a final close, startup fails with the retained close. With a reconnectable close, the shard's login waits for ready. |
+| Command registration | Startup fails when registration settles. |
+| Handoff recovery | Startup fails at the handoff boundary. |
+| Thread discovery | Startup fails when discovery settles. |
+| Intake recovery | The close interrupts recovery. The error still identifies startup intake recovery and includes the close details. |
+| Final setup | Startup rejects before it reports success. Failed-start cleanup removes any watcher started during setup. |
 
 When a close interrupts intake, the bindings the Gateway marked stay `recovering` until the next
 recovery. If the store refuses a readiness update at disconnect, the Gateway logs the failure
-and continues. See [issue #761](https://github.com/iamchrispham/discord-surface/issues/761) for
-follow-up on terminal-close handling and refused readiness updates.
+and continues. The connection report tracks the disconnect separately.
 
-HTTP writes follow the running Gateway's behavior. A saved reply, acknowledgment reaction, or
-interaction response can be sent while the event connection is down. Failure and uncertain
+During a reconnectable outage, a saved reply, acknowledgment reaction, or interaction response
+can be sent while the event connection is down. Failure and uncertain
 delivery notices wait for transport readiness. For a slash command admitted before the close,
 the Gateway attempts the initial response within the existing 2.5-second callback budget
 and defers dispatch until recovery when necessary. A slash command received while its
