@@ -40,7 +40,7 @@ function readMessageForWork(state, messageId, { offeredChannelId, logger } = {})
   }
   if (missingSetAside) return { message: null, setAside: true };
   if (offeredChannelId && message?.deliveryChannelId === offeredChannelId) {
-    state.db.prepare('DELETE FROM meta WHERE key=?').run(key);
+    clearSetAsideRecord(state, messageId);
   }
   return { message };
 }
@@ -86,6 +86,23 @@ function countSetAsideMessagesForBinding(state, channelId) {
   return setAsideRows(state, channelId).length;
 }
 
+function clearSetAsideRecord(state, messageId) {
+  return state.db.prepare('DELETE FROM meta WHERE key=?').run(PREFIX + messageId).changes > 0;
+}
+
+function clearRepairedMessages(state, readableMessages, logger) {
+  if (!readableMessages.length) return;
+  const readableIds = new Set(readableMessages.map(message => message.id));
+  for (const { messageId, channelId } of listSetAsideMessages(state)) {
+    if (!readableIds.has(messageId)) continue;
+    const cleared = state.transaction(() =>
+      state.readMessages([messageId]).length > 0 && clearSetAsideRecord(state, messageId));
+    if (cleared) {
+      try { logger?.(`Cleared set-aside message ${messageId} in channel ${channelId}: stored row is readable`); } catch {}
+    }
+  }
+}
+
 function logSetAsideMessage(result, logger) {
   const record = result?.newSetAside;
   if (!record) return;
@@ -95,4 +112,4 @@ function logSetAsideMessage(result, logger) {
 }
 
 module.exports = { MESSAGE_SET_ASIDE, readMessageForWork, listSetAsideMessages, logSetAsideMessage,
-  unreadableAcceptedMessages, setAsideStatus, countSetAsideMessagesForBinding };
+  unreadableAcceptedMessages, setAsideStatus, countSetAsideMessagesForBinding, clearRepairedMessages };
