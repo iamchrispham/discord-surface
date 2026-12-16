@@ -118,7 +118,10 @@ test('shared deadline does not permanently hold an unattempted binding', async (
   await runSharedBudget(true);
 });
 
-test('attempted before-binding lookup retries rotate behind unattempted routes', { timeout: 5000 }, async () => {
+test('attempted before-binding lookup retries rotate behind unattempted routes', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const recoveryTimeoutMs = 1000;
+  const deadline = Date.now() + recoveryTimeoutMs;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'native-proof-lookup-rotation-'));
   const root = path.join(dir, 'sessions');
   const ids = ['88888888-8888-4888-8888-888888888888', '99999999-9999-4999-8999-999999999999'];
@@ -136,7 +139,7 @@ test('attempted before-binding lookup retries rotate behind unattempted routes',
         { sessionId: ids[i], threadId: ids[i] }, '100');
       state.setIntakeBaseline(channels[i], '100', 'fixture baseline');
       state.markIntakeBoundary(channels[i], 'unavailable',
-        nativeProofDeadlineDetail(NATIVE_PROOF_PHASES.BEFORE_BINDING, Date.now() + 1000),
+        nativeProofDeadlineDetail(NATIVE_PROOF_PHASES.BEFORE_BINDING, deadline),
         '100', null, state.getBinding(channels[i]));
     }
     const lookups = [];
@@ -163,7 +166,7 @@ test('attempted before-binding lookup retries rotate behind unattempted routes',
       fetchHistory: async () => [],
       providers: { codex: { async dispatch() { throw new Error('lookup rotation fixture must not dispatch'); } } },
       recoveryOptions: {
-        timeoutMs: 1000,
+        timeoutMs: recoveryTimeoutMs,
         ordinaryNativePreflight: async (binding, options) => {
           preflights.push(binding.channelId);
           return validateCodexSessionIdentityAsync(binding.nativeId, binding.workspace, root, options);
@@ -172,7 +175,7 @@ test('attempted before-binding lookup retries rotate behind unattempted routes',
     });
 
     const first = await gateway.recoverInbound(new AbortController().signal, 'reconnect', gateway.lifecycleEpoch,
-      ['1000'], Date.now() + 1000);
+      ['1000'], deadline);
     assert.equal(first.ready, false);
     assert.equal(isNativeProofBeforeBindingBoundary(
       state.getIntakeWatermark('1000').state, state.getIntakeWatermark('1000').detail), false);
@@ -181,8 +184,8 @@ test('attempted before-binding lookup retries rotate behind unattempted routes',
       state.getIntakeWatermark('2000').state, state.getIntakeWatermark('2000').detail), true);
 
     const second = await gateway.recoverInbound(new AbortController().signal, 'reconnect', gateway.lifecycleEpoch,
-      null, Date.now() + 1000);
-    assert.equal(second.ready, true);
+      null, deadline);
+    assert.equal(second.ready, true, JSON.stringify({ second, lookups, preflights }));
     assert.deepEqual(lookups, ['1000', '2000', '1000']);
     assert.deepEqual(preflights, ['2000', '1000']);
   } finally {
