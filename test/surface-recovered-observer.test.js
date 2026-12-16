@@ -1,5 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 // Client creation loads the SDK before recovery in the real Gateway.
 require('discord.js');
 const { SurfaceState, MESSAGE_STATES } = require('../src/state');
@@ -68,7 +69,8 @@ test('simulated: submitted recovery transfers custody to one live observer witho
   state.close();
 });
 
-test('simulated: accepted recovery transfers submitted custody without blocking on the final', async () => {
+test('simulated: accepted recovery transfers submitted custody without blocking on the final', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
   const { dir, db, state: initial } = fixture();
   let state = initial;
   state.bind({ channelId: 'channel-codex', guildId: 'guild-1', provider: 'codex', nativeId: CODEX_ID, workspace: dir }, { intakeCutoff: '100' });
@@ -79,7 +81,7 @@ test('simulated: accepted recovery transfers submitted custody without blocking 
   const reactions = [];
   let dispatches = 0;
   let observations = 0;
-  let release;
+  const final = Promise.withResolvers();
   const channel = {
     messages: { fetch: async () => ({ react: async reaction => { reactions.push(reaction); } }) },
     async send(payload) {
@@ -102,27 +104,29 @@ test('simulated: accepted recovery transfers submitted custody without blocking 
         async observe(_message, _outcome, options) {
           observations += 1;
           options.onCursor({ file: '/tmp/accepted-recovery.jsonl', offset: 12 });
-          return new Promise(resolve => { release = resolve; });
+          return final.promise;
         }
       }
     }
   });
+  t.after(async () => {
+    final.resolve({ text: 'answer after recovery' });
+    await gateway.stop();
+    state.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
   gateway.ready = true;
-  const started = performance.now();
   await gateway.reconcilePending(new Date(Date.now() + 1).toISOString());
-  assert.ok(performance.now() - started < 250);
   assert.equal(dispatches, 1);
   assert.equal(observations, 1);
   assert.equal(state.getMessage('103').state, MESSAGE_STATES.SUBMITTED);
   assert.equal(sends.filter(payload => String(payload.content).startsWith('Receipt:')).length, 0);
   assert.deepEqual(reactions, ['📥']);
-  release({ text: 'answer after recovery' });
-  for (let attempt = 0; attempt < 100 && state.getMessage('103').state !== MESSAGE_STATES.REPLIED; attempt += 1) await new Promise(resolve => setTimeout(resolve, 1));
+  final.resolve({ text: 'answer after recovery' });
+  await gateway.consumer.waitForNativeWork();
   assert.equal(state.getMessage('103').state, MESSAGE_STATES.REPLIED);
   assert.equal(sends.filter(payload => payload.content === 'answer after recovery').length, 1);
   assert.equal(state.getMessage('103').observerCursor.offset, 12);
-  await gateway.stop();
-  state.close();
 });
 
 test('simulated: recovered observer drains next accepted message for same native owner', async () => {
