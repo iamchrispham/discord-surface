@@ -89,6 +89,12 @@ export interface DispatchClaim {
   claimed?: boolean;
   message?: NativeMessage | null;
   reason?: string;
+  claimReceiptId?: number;
+}
+
+interface DispatchRefusal {
+  claimReceiptId: number;
+  logger?: (line: string) => void;
 }
 
 export interface NativeReplyInput {
@@ -104,8 +110,8 @@ export interface NativeState {
   getMessage: (messageId: string) => NativeMessage | null | undefined;
   claimDispatch: (messageId: string, logger?: (line: string) => void) => DispatchClaim;
   markSubmitted: (messageId: string, cursor?: PersistedObserverCursor | null, marker?: string | null, listenerInstanceId?: string) => NativeMessage | null | undefined;
-  markNotSubmitted: (messageId: string, error?: unknown) => NativeMessage | null | undefined;
-  markDispatchFailed: (messageId: string, error?: unknown) => NativeMessage | null | undefined;
+  markNotSubmitted: (messageId: string, error?: unknown, refusal?: DispatchRefusal) => NativeMessage | null | undefined;
+  markDispatchFailed: (messageId: string, error?: unknown, refusal?: DispatchRefusal) => NativeMessage | null | undefined;
   countListenerRefusals?: (messageId: string, status: number) => number;
   markUncertain: (messageId: string, error?: unknown) => NativeMessage | null | undefined;
   markObservationUnavailable: (messageId: string, detail?: unknown) => NativeMessage | null | undefined;

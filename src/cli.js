@@ -250,6 +250,11 @@ Reviewed, never-dispatched custody:
 Records a rejected disposition while preserving the original message and receipts.
 Refuses attempted or ambiguous native custody. This is not an execution acknowledgment.
 
+Explicit resend after an acknowledged message's latest dispatch was refused:
+  recover --message-id <id> --resolution resend_refused --dispatch-number <n>
+
+Queues one more dispatch of the same message. The session may already have acted on it.
+
 Courier recovery:
   recover --courier-message-id <id> --courier-attempt-id <id>
 
@@ -396,9 +401,19 @@ function status(args) {
       const { readLateNativeEvidence } = require('../dist/state/not-submitted-evidence');
       const { MESSAGE_RECOVERY_RESOLUTIONS } = require('./state/message-recovery-resolutions');
       const evidence = readLateNativeEvidence(state, message);
+      const refusal = state.latestAcknowledgedDispatchRefusal(message);
+      const canResend = refusal && messageState === MESSAGE_STATES.SUBMITTED && !answerDelivery &&
+        state.currentMessageBinding(message).current && !state.hasCourierForwardClaim(messageId);
+      const latestDispatchRefusal = refusal && {
+        dispatchNumber: refusal.dispatchNumber, reason: refusal.reason, acknowledged: true,
+        ...(canResend ? {
+          resendCommand: `discord-surface recover --message-id ${messageId} --resolution ${MESSAGE_RECOVERY_RESOLUTIONS.RESEND_REFUSED} --dispatch-number ${refusal.dispatchNumber}`
+        } : {})
+      };
       const uncertainty = held?.holdReleasedAt ? { holdReleasedAt: held.holdReleasedAt, uncertainNotice: held } : held && { held };
       return print({ messageId, state: messageState, delivered: messageState === MESSAGE_STATES.REPLIED && Boolean(replyMessageId), replyMessageId,
         ...(evidence ? { lateNativeEvidence: { resolution: MESSAGE_RECOVERY_RESOLUTIONS.NOT_SUBMITTED, evidence } } : {}),
+        ...(latestDispatchRefusal ? { latestDispatchRefusal } : {}),
         ...uncertainty, ...(answerDelivery ? { answerDelivery } : {}) });
     }
     const { config, readiness, bindings, held, heldSessions, releasedUncertain, endedFailureNotices,

@@ -287,7 +287,11 @@ export async function dispatchAndObserve(
     const counted = outcome.refusal !== undefined;
     const refused = outcome.refused === true || (outcome.refusal !== undefined && refusalsExhausted(state, message.id, outcome.refusal));
     const failed = attempted && refused && options.stopping?.() !== true;
-    const stored = logRefused(untilStored(() => failed ? state.markDispatchFailed(message.id, error) : state.markNotSubmitted(message.id, error), options));
+    const refusal = attempted && (outcome.refused === true || counted) && claimed.claimReceiptId !== undefined
+      ? { claimReceiptId: claimed.claimReceiptId, logger: options.logger } : undefined;
+    const stored = logRefused(failed
+      ? untilStored(() => state.markDispatchFailed(message.id, error, refusal), options)
+      : untilStored(() => state.markNotSubmitted(message.id, error, refusal), options));
     const marked = stored instanceof Promise ? await stored : stored;
     return reportOutcome({
       status: DISPATCH_STATUSES.NOT_SUBMITTED,
