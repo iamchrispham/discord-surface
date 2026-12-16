@@ -676,6 +676,10 @@ class SurfaceState {
     return bindingLifecycleHandlers.bindingInput.call(this, binding, existing);
   }
 
+  assertBindEligible(binding, options) {
+    return bindingLifecycleHandlers.assertBindEligible.call(this, binding, options);
+  }
+
   bind(binding, options = {}) {
     return bindingLifecycleHandlers.bind.call(this, binding, options);
   }
@@ -1619,6 +1623,10 @@ class SurfaceState {
   reconcileAcceptedNotExecuted(input) { return messageRecoveryHandlers.reconcileAcceptedNotExecuted.apply(this, arguments); }
 
   reconcileUncertain(messageId, resolution) { return messageRecoveryHandlers.reconcileUncertain.apply(this, arguments); }
+
+  readProvisionIntent(identity) {
+    return provisionIntentHandlers.readProvisionIntent(this, identity);
+  }
 
   beginProvisionIntent(intent) {
     return provisionIntentHandlers.beginProvisionIntent(this, ...arguments);

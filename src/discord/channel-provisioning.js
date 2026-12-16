@@ -152,17 +152,25 @@ async function migrateLegacyTopic({ state, channel, binding, token, request = pa
   }
 }
 
-async function adoptEmptyTopicChannel(channel, marker, assertAdoptionOwner) {
-  if (channel.topic != null && channel.topic !== '') return null;
+function isEmptyTopic(channel) {
+  return channel.topic == null || channel.topic === '';
+}
+
+function assertTextAdoptionChannel(channel) {
   const type = requireInstalled('discord.js').ChannelType.GuildText;
-  if (channel.type !== type) throw new Error('requested adoption channel must be a guild text channel');
+  if (channel.type !== type) throw new Error('requested adoption channel must be a guild text channel. Pick another channel.');
+}
+
+async function adoptEmptyTopicChannel(channel, marker, assertAdoptionOwner) {
+  if (!isEmptyTopic(channel)) return null;
+  assertTextAdoptionChannel(channel);
   assertAdoptionOwner?.(channel.id);
   const updatedChannel = await channel.setTopic(marker, 'Bind an explicitly selected native Discord surface');
   if (updatedChannel?.topic !== marker) throw new Error('Discord did not confirm the requested channel topic');
   return updatedChannel;
 }
 
-async function ensureProvisionedChannel({ guild, provider, nativeId, categoryId, taskName, conductorId, repoKey, generation = 1, readiness = READINESS.PENDING, channelId = null, allowCreate = true, allowLegacy = false, assertAdoptionOwner }) {
+async function planProvisionedChannel({ guild, provider, nativeId, categoryId, taskName, conductorId, repoKey, generation = 1, readiness = READINESS.PENDING, channelId = null, allowCreate = true, allowLegacy = false, channelRefusal }) {
   if (provider !== PROVIDERS.CODEX && provider !== PROVIDERS.CLAUDE) throw new Error('unsupported provider');
   validateNativeId(nativeId);
   if (typeof conductorId !== 'string' || !conductorId || typeof repoKey !== 'string' || !repoKey) throw new Error('conductor identity is required for channel provisioning');
@@ -170,26 +178,27 @@ async function ensureProvisionedChannel({ guild, provider, nativeId, categoryId,
   const marker = conductorMarker({ provider, nativeId, conductorId, repoKey, generation, readiness });
   const fetchedChannels = await guild.channels?.fetch?.();
   const channels = guild.channels?.cache ? [...guild.channels.cache.values()] : [];
-  let adopted = false;
-  let marked;
   if (channelId) {
     const channel = typeof guild.channels.fetch === 'function' ? await guild.channels.fetch(channelId) : channels.find(item => item.id === channelId);
-    if (!channel) throw new Error('requested adoption channel was not found');
-    if (channel.parentId !== categoryId) throw new Error('requested adoption channel is outside the configured vendor category');
-    const updatedChannel = await adoptEmptyTopicChannel(channel, marker, assertAdoptionOwner);
-    if (updatedChannel) return { channel: updatedChannel, created: false, adopted: true, marker };
+    if (!channel) throw new Error('requested adoption channel was not found. Pick another channel.');
+    if (channel.parentId !== categoryId) throw new Error('requested adoption channel is outside the configured vendor category. Pick another channel.');
+    const refusal = channelRefusal?.(channel.id);
+    if (refusal) throw refusal;
+    if (isEmptyTopic(channel)) {
+      assertTextAdoptionChannel(channel);
+      return { channel, created: false, adopted: true, marker, needsTopic: true };
+    }
     if (channel.topic !== marker) {
       const legacy = parseLegacyConductorMarker(channel.topic);
       const v2Match = legacy && conductorMarkerMatches(channel.topic, { provider, nativeId, conductorId, repoKey, generation: legacy.generation });
       const legacyMatch = legacyAdoptionTopic(channel.topic, provider, nativeId);
       if (!v2Match && !legacyMatch) throw new Error('requested adoption channel metadata does not match the native identity. Clear its topic or pick another channel.');
       if (!allowLegacy) throw new Error('legacy channel topic requires explicit --migrate-legacy-topic --channel-id');
-      adopted = legacyMatch;
-      return { channel, created: false, adopted, legacy: true, legacyMetadata: legacy || { version: 'v1', provider, nativeId, generation: null }, marker: channel.topic };
+      return { channel, created: false, adopted: legacyMatch, legacy: true, legacyMetadata: legacy || { version: 'v1', provider, nativeId, generation: null }, marker: channel.topic };
     }
-    return { channel, created: false, adopted, marker };
+    return { channel, created: false, adopted: false, marker };
   }
-  marked = channels.filter(channel => channel.topic === marker);
+  const marked = channels.filter(channel => channel.topic === marker);
   if (marked.length > 1) throw new Error('duplicate provision markers require reconciliation');
   const existingMarker = marked[0];
   if (existingMarker && existingMarker.parentId !== categoryId) throw new Error('provision marker exists under the wrong category');
@@ -197,8 +206,14 @@ async function ensureProvisionedChannel({ guild, provider, nativeId, categoryId,
   const legacyMarkers = channels.filter(channel => legacyMarkerMatches(channel.topic, { provider, nativeId, conductorId, repoKey }));
   if (legacyMarkers.length > 1) throw new Error('duplicate legacy provision markers require explicit reconciliation');
   if (legacyMarkers[0] && legacyMarkers[0].parentId !== categoryId) throw new Error('legacy provision marker exists under the wrong category');
-  if (existing) throw new Error('existing static conductor marker requires explicit --channel-id adoption');
-  if (legacyMarkers[0]) throw new Error('existing legacy conductor marker requires explicit --channel-id adoption');
+  const markedChannel = existing || legacyMarkers[0];
+  if (markedChannel) {
+    const refusal = channelRefusal?.(markedChannel.id);
+    if (refusal) throw refusal;
+    const kind = existing ? 'static' : 'legacy';
+    const migration = existing ? '' : ' --migrate-legacy-topic';
+    throw new Error(`existing ${kind} conductor marker requires explicit --channel-id adoption. Rerun with --channel-id ${markedChannel.id}${migration}.`);
+  }
   const presentationName = typeof taskName === 'string' && taskName ? taskName : `${provider}-${nativeId.slice(0, 8)}`;
   const name = presentationName.slice(0, 100);
   const type = requireInstalled('discord.js').ChannelType.GuildText;
@@ -206,18 +221,44 @@ async function ensureProvisionedChannel({ guild, provider, nativeId, categoryId,
   const sameName = [...(fetchedChannels?.values?.() ?? channels)].filter(channel =>
     channel.type === type && channel.parentId === categoryId && channel.name === storedName);
   if (sameName.length) {
-    const existingChannels = sameName.map(channel => `#${channel.name} (--channel-id ${channel.id})`).join(', ');
-    throw new Error(`A text channel with that name already exists: ${existingChannels}. Rerun the same provision command with the --channel-id for the channel you want to bind.`);
+    const choices = sameName.map(channel => ({ channel, refusal: channelRefusal?.(channel.id) }));
+    const existingChannels = choices.map(({ channel, refusal }) => refusal
+      ? `#${channel.name} (${channel.id}) cannot be bound by this request`
+      : `#${channel.name} (--channel-id ${channel.id})`).join(', ');
+    const action = choices.some(({ refusal }) => !refusal)
+      ? 'Rerun with a listed --channel-id or pick another channel.'
+      : 'Pick another channel.';
+    const rename = allowCreate ? ' To create a channel, rerun with a different --task-name.' : '';
+    throw new Error(`A text channel with that name already exists: ${existingChannels}. ${action}${rename}`);
   }
-  if (!allowCreate) throw new Error('provision intent is unresolved and has no reconciled Discord channel; use explicit --channel-id adoption before retrying');
-  const channel = await guild.channels.create({
+  if (!allowCreate) throw unresolvedProvisionIntent();
+  const createOptions = {
     name,
     type,
     parent: categoryId,
     topic: marker,
     reason: 'Create an explicitly bound native Discord surface'
-  });
-  return { channel, created: true, adopted: false, marker };
+  };
+  return { createOptions, created: true, adopted: false, marker };
 }
 
-module.exports = { provisionMarker, conductorMarker, legacyAdoptionTopic, validateLegacyMetadata, migrateLegacyTopic, adoptEmptyTopicChannel, ensureProvisionedChannel };
+function unresolvedProvisionIntent() {
+  return new Error('provision intent is unresolved and has no reconciled Discord channel; use explicit --channel-id adoption before retrying');
+}
+
+async function applyProvisionedChannel(guild, plan, assertAdoptionOwner) {
+  const { createOptions, needsTopic, ...result } = plan;
+  if (createOptions) return { ...result, channel: await guild.channels.create(createOptions) };
+  if (needsTopic) {
+    const channel = await adoptEmptyTopicChannel(result.channel, result.marker, assertAdoptionOwner);
+    if (!channel) throw new Error('requested adoption channel topic changed. Rerun with its --channel-id to check it again.');
+    return { ...result, channel };
+  }
+  return result;
+}
+
+async function ensureProvisionedChannel(options) {
+  return applyProvisionedChannel(options.guild, await planProvisionedChannel(options), options.assertAdoptionOwner);
+}
+
+module.exports = { provisionMarker, conductorMarker, legacyAdoptionTopic, validateLegacyMetadata, migrateLegacyTopic, adoptEmptyTopicChannel, ensureProvisionedChannel, planProvisionedChannel, applyProvisionedChannel, unresolvedProvisionIntent };

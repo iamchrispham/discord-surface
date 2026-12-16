@@ -13,22 +13,30 @@ const { conductorMarker } = require('../src/discord/channel-provisioning');
 const CATEGORY = 'codex-category';
 const GUILD = 'test-guild';
 const CHANNEL = '123456789012345678';
+const OTHER_CHANNEL = '222222222222222222';
 const NATIVE = '9caa5d21-2169-429d-918b-5f08651b5dbd';
+const OTHER_NATIVE = '901e0408-891d-48cc-a995-e96111b37c98';
 const MARKER = conductorMarker({ provider: 'codex', nativeId: NATIVE, conductorId: 'test-conductor', repoKey: 'repo:test' });
+const OTHER_OWNER = { nativeId: OTHER_NATIVE, conductorId: 'other-conductor' };
 
-function fixture(t, initialChannels = [], { confirmTopic = true, initialBinding = null } = {}) {
+function fixture(t, initialChannels = [], { confirmTopic = true, initialBinding = null, unbind = false, townHallChannelId, priorGuild, loseCreateReply = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-787-provision-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const db = path.join(dir, 'surface.sqlite');
   const state = new SurfaceState(db);
   let seededBinding;
   try {
-    state.setConfig({ operatorId: 'operator', guildId: GUILD, secretFile: path.join(dir, 'unused'), codexCategoryId: CATEGORY });
+    state.setConfig({ operatorId: 'operator', guildId: GUILD, secretFile: path.join(dir, 'unused'), codexCategoryId: CATEGORY, townHallChannelId });
+    if (priorGuild) state.setIntakeCutoff(CHANNEL, priorGuild, '0', 'prior guild');
     if (initialBinding) {
       seededBinding = state.bind({
         channelId: CHANNEL, guildId: GUILD, provider: 'codex', nativeId: NATIVE, workspace: dir,
         categoryId: CATEGORY, conductorId: 'test-conductor', repoKey: 'repo:test', ...initialBinding
       }, { intakeCutoff: '0' });
+      if (unbind) {
+        state.unbind(seededBinding.channelId);
+        seededBinding = state.getBinding(seededBinding.channelId);
+      }
     }
   } finally {
     state.close();
@@ -69,6 +77,7 @@ function fixture(t, initialChannels = [], { confirmTopic = true, initialBinding 
       creates.push(options);
       const created = channel({ id: '987654321098765432', parentId: options.parent, name: options.name, topic: options.topic });
       channels.set(created.id, created);
+      if (loseCreateReply) throw new Error('Discord create response lost');
       return created;
     }
   } };
@@ -100,15 +109,26 @@ function fixture(t, initialChannels = [], { confirmTopic = true, initialBinding 
     provider: 'codex', 'native-id': NATIVE, 'conductor-id': 'test-conductor', 'repo-key': 'repo:test',
     workspace: dir, 'task-name': 'Release Notes', ...flags
   });
-  function readBinding() {
+  function readBinding(id = CHANNEL) {
     const store = new SurfaceState(db);
     try {
-      return store.getBinding(CHANNEL);
+      return store.getBinding(id);
     } finally {
       store.close();
     }
   }
-  return { creates, topicWrites, posts, printed, channels, provision, seededBinding, readBinding };
+  function provisionRecords() {
+    const store = new SurfaceState(db);
+    try {
+      return {
+        intents: store.db.prepare('SELECT * FROM provision_intents').all(),
+        receipts: store.db.prepare("SELECT * FROM receipts WHERE kind = 'provision-intent'").all()
+      };
+    } finally {
+      store.close();
+    }
+  }
+  return { creates, topicWrites, posts, printed, channels, provision, seededBinding, readBinding, provisionRecords };
 }
 
 test('provision refuses a same-category name and tells the operator how to bind it', async t => {
@@ -184,10 +204,10 @@ test('provision keeps the binding inactive if the topic response does not confir
 
 test('explicit empty-topic adoption refuses another active owner before writing', async t => {
   const { creates, topicWrites, posts, channels, provision, seededBinding, readBinding } = fixture(t, [{}], {
-    initialBinding: { nativeId: '901e0408-891d-48cc-a995-e96111b37c98', conductorId: 'other-conductor' }
+    initialBinding: OTHER_OWNER
   });
   await assert.rejects(provision({ 'channel-id': CHANNEL }), {
-    constructor: BindingError, message: 'channel is already bound; use rebind after work drains'
+    constructor: BindingError, message: /channel already has a local binding.*cannot be bound.*pick another channel/i
   });
   assert.deepEqual(topicWrites, []);
   assert.equal(channels.get(CHANNEL).topic, null);
@@ -208,4 +228,122 @@ test('explicit empty-topic retry by the same binding restores the marker', async
   assert.equal(printed[0].adopted, true);
   assert.deepEqual(printed[0].binding, seededBinding);
   assert.deepEqual(readBinding(), seededBinding);
+});
+
+test('a retained inactive channel binding refuses adoption before a Discord write', async t => {
+  const f = fixture(t, [{}], { initialBinding: OTHER_OWNER, unbind: true });
+  await assert.rejects(f.provision({ 'channel-id': CHANNEL }), error => {
+    assert.deepEqual(f.topicWrites, []);
+    assert.match(error.message, /channel already has a local binding.*cannot be bound.*pick another channel/i);
+    return true;
+  });
+  assert.deepEqual(f.creates, []);
+  assert.deepEqual(f.posts, []);
+  assert.deepEqual(f.readBinding(), f.seededBinding);
+});
+
+test('a retained native binding elsewhere refuses both adoption and create before Discord writes', async t => {
+  const f = fixture(t, [{}], { initialBinding: { channelId: OTHER_CHANNEL, conductorId: 'other-conductor' }, unbind: true });
+  for (const flags of [{ 'channel-id': CHANNEL }, { 'task-name': 'A new channel' }]) {
+    await assert.rejects(f.provision(flags), error => {
+      assert.deepEqual(f.topicWrites, []);
+      assert.deepEqual(f.creates, []);
+      assert.match(error.message, /native session.*earlier binding.*cannot be bound.*pick another native session/i);
+      return true;
+    });
+  }
+  assert.deepEqual(f.posts, []);
+  assert.deepEqual(f.readBinding(OTHER_CHANNEL), f.seededBinding);
+  assert.equal(f.readBinding(), null);
+  await f.provision({ 'channel-id': CHANNEL, 'native-id': OTHER_NATIVE });
+  assert.deepEqual(f.topicWrites, [{ id: CHANNEL, topic: MARKER }]);
+  assert.equal(f.readBinding().nativeId, OTHER_NATIVE);
+  assert.deepEqual(f.readBinding(OTHER_CHANNEL), f.seededBinding);
+});
+
+test('the town hall channel refuses adoption before a Discord write', async t => {
+  const f = fixture(t, [{}], { townHallChannelId: CHANNEL });
+  await assert.rejects(f.provision({ 'channel-id': CHANNEL }), error => {
+    assert.deepEqual(f.topicWrites, []);
+    assert.match(error.message, /town hall.*cannot be bound.*pick another channel/i);
+    return true;
+  });
+  assert.deepEqual(f.creates, []);
+  assert.deepEqual(f.posts, []);
+  assert.equal(f.readBinding(), null);
+});
+
+test('a same-name channel with a retained binding directs the operator to a channel they can use', async t => {
+  const f = fixture(t, [{ topic: 'Earlier session' }, { id: OTHER_CHANNEL, name: 'manual' }], {
+    initialBinding: OTHER_OWNER, unbind: true
+  });
+  await assert.rejects(f.provision(), /#release-notes.*cannot be bound.*pick another channel/i);
+  await assert.rejects(f.provision({ 'channel-id': CHANNEL }), /cannot be bound.*pick another channel/i);
+  assert.deepEqual(f.creates, []);
+  assert.deepEqual(f.topicWrites, []);
+  assert.deepEqual(f.posts, []);
+  assert.equal(f.channels.get(CHANNEL).topic, 'Earlier session');
+  await f.provision({ 'channel-id': OTHER_CHANNEL });
+  assert.deepEqual(f.topicWrites, [{ id: OTHER_CHANNEL, topic: MARKER }]);
+  assert.equal(f.readBinding(OTHER_CHANNEL).nativeId, NATIVE);
+  assert.deepEqual(f.readBinding(), f.seededBinding);
+});
+
+test('a same-name refusal leaves no intent or receipt and a renamed retry creates and binds', async t => {
+  const f = fixture(t, [{}]);
+  await assert.rejects(f.provision(), /#release-notes.*--channel-id/);
+  assert.deepEqual(f.creates, []);
+  assert.deepEqual(f.topicWrites, []);
+  assert.deepEqual(f.provisionRecords(), { intents: [], receipts: [] });
+  await f.provision({ 'task-name': 'Engineering Notes' });
+  assert.deepEqual(f.creates.map(({ name }) => name), ['Engineering Notes']);
+  assert.equal(f.printed[0].binding.nativeId, NATIVE);
+  assert.equal(f.provisionRecords().intents[0].state, 'resolved');
+  assert.deepEqual(f.posts, []);
+});
+
+test('clearing the topic of an eligible channel lets the same explicit selection bind', async t => {
+  const f = fixture(t, [{ topic: 'Hand-written topic' }]);
+  await assert.rejects(f.provision({ 'channel-id': CHANNEL }), /clear its topic or pick another channel/i);
+  assert.deepEqual(f.creates, []);
+  assert.deepEqual(f.topicWrites, []);
+  f.channels.get(CHANNEL).topic = '';
+  await f.provision({ 'channel-id': CHANNEL });
+  assert.deepEqual(f.topicWrites, [{ id: CHANNEL, topic: MARKER }]);
+  assert.equal(f.readBinding().nativeId, NATIVE);
+});
+
+test('a history refusal leaves an empty-topic channel eligible for retry after access is restored', async t => {
+  const f = fixture(t, [{ permissionsFor: () => ({ has: () => false }) }]);
+  await assert.rejects(f.provision({ 'channel-id': CHANNEL }), /requires view and history permissions/);
+  assert.deepEqual(f.topicWrites, []);
+  assert.deepEqual(f.creates, []);
+  assert.deepEqual(f.provisionRecords(), { intents: [], receipts: [] });
+  f.channels.get(CHANNEL).permissionsFor = () => ({ has: () => true });
+  await f.provision({ 'channel-id': CHANNEL });
+  assert.equal(f.readBinding().nativeId, NATIVE);
+});
+
+test('a channel with an intake record from another guild refuses adoption before writing', async t => {
+  const f = fixture(t, [{}], { priorGuild: 'prior-guild' });
+  await assert.rejects(f.provision({ 'channel-id': CHANNEL }), error => {
+    assert.deepEqual(f.topicWrites, []);
+    assert.match(error.message, /intake channel belongs to another guild.*pick another channel/i);
+    return true;
+  });
+  assert.deepEqual(f.creates, []);
+  assert.equal(f.readBinding(), null);
+});
+
+test('a lost Discord create response preserves the intent and explicit recovery binds the created channel', async t => {
+  const f = fixture(t, [], { loseCreateReply: true });
+  await assert.rejects(f.provision(), /Discord create response lost/);
+  assert.equal(f.provisionRecords().intents[0].state, 'pending');
+  await assert.rejects(f.provision({ 'task-name': 'Try another name' }), /rerun with --channel-id 987654321098765432/i);
+  const [channelId] = f.channels.keys();
+  await f.provision({ 'channel-id': channelId });
+  assert.equal(f.readBinding(channelId).nativeId, NATIVE);
+  assert.equal(f.provisionRecords().intents[0].state, 'resolved');
+  assert.equal(f.creates.length, 1);
+  assert.deepEqual(f.topicWrites, []);
 });

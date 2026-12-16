@@ -26,6 +26,10 @@ function qualifiedCoverageId(value) {
   return typeof value === 'string' && value.length <= 128 && /^\d+$/.test(value) ? value : null;
 }
 
+function assertIntakeGuild(watermark, binding, guildId, BindingError) {
+  const knownGuildId = watermark?.guild_id || binding?.guildId;
+  if (knownGuildId && knownGuildId !== guildId) throw new BindingError('intake channel belongs to another guild');
+}
 
 function pauseOrdinaryHandoffIntake(state, channelId, expectedBinding, pendingState, detail) {
   const binding = state.getBinding(channelId);
@@ -270,8 +274,7 @@ function createIntakeHandlers({ BindingError, READINESS, assertText, bindingMatc
         ? binding !== null
         : !bindingMatchesExpected(binding, expectedBinding))) return null;
       const existing = state.getIntakeWatermark(channelId);
-      const knownGuildId = existing?.guild_id || binding?.guildId;
-      if (knownGuildId && knownGuildId !== guildId) throw new BindingError('intake channel belongs to another guild');
+      assertIntakeGuild(existing, binding, guildId, BindingError);
       const retainedLastSeen = existing?.last_seen_id && compareDiscordIds(existing.last_seen_id, lastSeenId) > 0
         ? existing.last_seen_id
         : lastSeenId;
@@ -462,5 +465,6 @@ module.exports = {
   restoreOrdinaryHandoffIntake,
   recoverInterruptedOrdinaryHandoffIntake,
   persistenceRefusal,
+  assertIntakeGuild,
   qualifiedCoverageId
 };
