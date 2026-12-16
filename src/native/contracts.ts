@@ -72,6 +72,7 @@ export interface NativeMessage {
   replyText?: string | null;
   observerCursor?: PersistedObserverCursor | null;
   replyContext?: ReplyContext | null;
+  operatorTownHall?: { channelId: string; messageId: string };
 }
 
 export interface NativeBinding {
