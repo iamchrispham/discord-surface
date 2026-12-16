@@ -4,6 +4,7 @@ const { enrollPublicThread } = require('../discord/thread-enrollment');
 const { isDeletedChannelError } = require('../discord/recovery-fetch');
 const { resolveDirectBinding } = require('../direct-post');
 const { GATEWAY_CAPABILITIES } = require('../ordinary-bind/constants');
+const { scheduleTimeout } = require('../scheduled-callback');
 const { completeCommandCleanup } = require('./command-cleanup');
 const { archiveAfterDelivery } = require('./ticket-thread-archive');
 const { OPERATOR_MEMBERSHIP, addTicketThreadOperator } = require('./ticket-thread-operator');
@@ -12,6 +13,21 @@ const {
   readTicketThreadDelivery, recordTicketThreadArchived,
   recordTicketThreadOpened, releaseTicketOpen
 } = require('../state/ticket-threads');
+
+// Leave half of the one-second exit margin for output to drain.
+const RETRY_DEADLINE_CLOSE_BUDGET_MS = 500;
+
+async function waitForClientClose(closing, deadline) {
+  let timer;
+  const expiry = new Promise(resolve => {
+    timer = scheduleTimeout('ticket thread close deadline', resolve, Math.max(0, deadline - Date.now()));
+  });
+  try {
+    await Promise.race([closing, expiry]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 // The ticket is also the thread name, and Discord trims names and caps them at 100 characters.
 function ticketName(value) {
@@ -85,11 +101,13 @@ async function openOnDiscord({ state, client, binding, ticket, recorded, discord
 
 async function threadOpen(args, dependencies = {}) {
   const { paths, state } = openState(args);
+  const { onAddRetryDeadline } = dependencies;
   const install = dependencies.requireInstalled || requireInstalled;
   const controller = new AbortController();
   const stop = () => controller.abort();
   let client;
   let claim = null;
+  let closeDeadline;
   const pending = { createUnresolved: false };
   let hadBodyFailure = false;
   process.once('SIGINT', stop);
@@ -117,7 +135,10 @@ async function threadOpen(args, dependencies = {}) {
     }
     const operatorMembership = await addTicketThreadOperator(client, opened.thread, config.operatorId, discord, {
       signal: controller.signal, deadline, assertBound: () => assertStillBound(state, binding),
-      onAddRetryDeadline: dependencies.onAddRetryDeadline
+      onAddRetryDeadline: onAddRetryDeadline && (() => {
+        closeDeadline = deadline + RETRY_DEADLINE_CLOSE_BUDGET_MS;
+        onAddRetryDeadline();
+      })
     });
     const result = { ticket, threadId: opened.threadId, parentChannelId: binding.channelId, created: opened.created,
       enrollment: opened.enrollment, gatewayWake, operatorMembership };
@@ -127,14 +148,22 @@ async function threadOpen(args, dependencies = {}) {
     hadBodyFailure = true;
     throw error;
   } finally {
+    const closeAfterStore = closeDeadline !== undefined;
+    const storeCleanup = [
+      // A create with no known outcome keeps the ticket locked until this process is gone, and the next open adopts.
+      () => claim && !pending.createUnresolved && releaseTicketOpen(state, claim),
+      () => state.close()
+    ];
     await completeCommandCleanup([
       () => controller.abort(),
       () => process.off('SIGINT', stop),
       () => process.off('SIGTERM', stop),
-      () => client?.destroy(),
-      // A create with no known outcome keeps the ticket locked until this process is gone, and the next open adopts.
-      () => claim && !pending.createUnresolved && releaseTicketOpen(state, claim),
-      () => state.close()
+      ...(closeAfterStore ? storeCleanup : []),
+      () => {
+        const closing = client?.destroy();
+        return closeAfterStore ? waitForClientClose(closing, closeDeadline) : closing;
+      },
+      ...(closeAfterStore ? [] : storeCleanup)
     ], hadBodyFailure);
   }
 }
