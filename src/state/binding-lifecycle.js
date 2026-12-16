@@ -85,6 +85,7 @@ function createBindingLifecycleHandlers({
       if (!qualifiedCoverageId(intakeCutoff)) throw persistenceRefusal(BindingError, ADOPTION_REFUSAL_DETAILS.PARENT_CUTOFF);
       const createdAt = now();
       return this.transaction(() => {
+        if (this.getConfig().townHallChannelId === input.channelId) throw new BindingError('channel is configured as the town hall');
         if (this.getBinding(input.channelId)) throw new BindingError('channel is already bound; use rebind after work drains');
         if (this.db.prepare('SELECT 1 FROM thread_enrollments WHERE thread_id=? AND active=1').get(input.channelId)) {
           throw new BindingError('thread channel is already enrolled');
@@ -159,6 +160,7 @@ function createBindingLifecycleHandlers({
       if (existing.conductorId && existing.provider !== input.provider) throw new BindingError('conductor provider changes require an explicit handoff');
       const generation = existing.generation + 1;
       return this.transaction(() => {
+        if (this.getConfig().townHallChannelId === channelId) throw new BindingError('channel is configured as the town hall');
         if (this.db.prepare('SELECT 1 FROM thread_enrollments WHERE thread_id=? AND active=1').get(channelId)) {
           throw new BindingError('thread channel is already enrolled');
         }
