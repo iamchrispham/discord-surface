@@ -152,13 +152,22 @@ async function migrateLegacyTopic({ state, channel, binding, token, request = pa
   }
 }
 
-async function ensureProvisionedChannel({ guild, provider, nativeId, categoryId, taskName, conductorId, repoKey, generation = 1, readiness = READINESS.PENDING, channelId = null, allowCreate = true, allowLegacy = false }) {
+async function adoptEmptyTopicChannel(channel, marker, assertAdoptionOwner) {
+  if (channel.topic != null && channel.topic !== '') return null;
+  const type = requireInstalled('discord.js').ChannelType.GuildText;
+  if (channel.type !== type) throw new Error('requested adoption channel must be a guild text channel');
+  assertAdoptionOwner?.(channel.id);
+  const updatedChannel = await channel.setTopic(marker, 'Bind an explicitly selected native Discord surface');
+  if (updatedChannel?.topic !== marker) throw new Error('Discord did not confirm the requested channel topic');
+  return updatedChannel;
+}
+
+async function ensureProvisionedChannel({ guild, provider, nativeId, categoryId, taskName, conductorId, repoKey, generation = 1, readiness = READINESS.PENDING, channelId = null, allowCreate = true, allowLegacy = false, assertAdoptionOwner }) {
   if (provider !== PROVIDERS.CODEX && provider !== PROVIDERS.CLAUDE) throw new Error('unsupported provider');
   validateNativeId(nativeId);
   if (typeof conductorId !== 'string' || !conductorId || typeof repoKey !== 'string' || !repoKey) throw new Error('conductor identity is required for channel provisioning');
   if (typeof categoryId !== 'string' || !categoryId) throw new Error('categoryId is required');
   const marker = conductorMarker({ provider, nativeId, conductorId, repoKey, generation, readiness });
-  const type = requireInstalled('discord.js').ChannelType.GuildText;
   const fetchedChannels = await guild.channels?.fetch?.();
   const channels = guild.channels?.cache ? [...guild.channels.cache.values()] : [];
   let adopted = false;
@@ -167,12 +176,8 @@ async function ensureProvisionedChannel({ guild, provider, nativeId, categoryId,
     const channel = typeof guild.channels.fetch === 'function' ? await guild.channels.fetch(channelId) : channels.find(item => item.id === channelId);
     if (!channel) throw new Error('requested adoption channel was not found');
     if (channel.parentId !== categoryId) throw new Error('requested adoption channel is outside the configured vendor category');
-    if (channel.topic == null || channel.topic === '') {
-      if (channel.type !== type) throw new Error('requested adoption channel must be a guild text channel');
-      const updatedChannel = await channel.setTopic(marker, 'Bind an explicitly selected native Discord surface');
-      if (updatedChannel?.topic !== marker) throw new Error('Discord did not confirm the requested channel topic');
-      return { channel: updatedChannel, created: false, adopted: true, marker };
-    }
+    const updatedChannel = await adoptEmptyTopicChannel(channel, marker, assertAdoptionOwner);
+    if (updatedChannel) return { channel: updatedChannel, created: false, adopted: true, marker };
     if (channel.topic !== marker) {
       const legacy = parseLegacyConductorMarker(channel.topic);
       const v2Match = legacy && conductorMarkerMatches(channel.topic, { provider, nativeId, conductorId, repoKey, generation: legacy.generation });
@@ -196,6 +201,7 @@ async function ensureProvisionedChannel({ guild, provider, nativeId, categoryId,
   if (legacyMarkers[0]) throw new Error('existing legacy conductor marker requires explicit --channel-id adoption');
   const presentationName = typeof taskName === 'string' && taskName ? taskName : `${provider}-${nativeId.slice(0, 8)}`;
   const name = presentationName.slice(0, 100);
+  const type = requireInstalled('discord.js').ChannelType.GuildText;
   const storedName = name.toLowerCase().replaceAll(' ', '-');
   const sameName = [...(fetchedChannels?.values?.() ?? channels)].filter(channel =>
     channel.type === type && channel.parentId === categoryId && channel.name === storedName);
@@ -214,4 +220,4 @@ async function ensureProvisionedChannel({ guild, provider, nativeId, categoryId,
   return { channel, created: true, adopted: false, marker };
 }
 
-module.exports = { provisionMarker, conductorMarker, legacyAdoptionTopic, validateLegacyMetadata, migrateLegacyTopic, ensureProvisionedChannel };
+module.exports = { provisionMarker, conductorMarker, legacyAdoptionTopic, validateLegacyMetadata, migrateLegacyTopic, adoptEmptyTopicChannel, ensureProvisionedChannel };

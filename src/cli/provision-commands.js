@@ -1,12 +1,17 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-const { PROVIDERS, validateNativeId } = require('../state');
+const { BindingError, PROVIDERS, validateNativeId } = require('../state');
 const { requireInstalled, readSecret } = require('../discord');
 const { staticConductorMarker } = require('../topic');
-const { validateLegacyMetadata, migrateLegacyTopic, ensureProvisionedChannel } = require('../discord/channel-provisioning');
+const { validateLegacyMetadata, migrateLegacyTopic, adoptEmptyTopicChannel, ensureProvisionedChannel } = require('../discord/channel-provisioning');
 const { readAdoptionCutoff } = require('../discord/history-access');
 const { completeCommandCleanup } = require('./command-cleanup');
+
+function matchesProvisionIdentity(binding, { provider, nativeId, conductorId, repoKey, workspace, endpoint }) {
+  return binding.provider === provider && binding.nativeId === nativeId && binding.conductorId === conductorId &&
+    binding.repoKey === repoKey && binding.workspace === workspace && binding.endpoint === (endpoint || null);
+}
 
 function createProvisionCommands({ required, openState, pathsFor, print, cliPath }) {
 function migrationRequested(args) {
@@ -33,6 +38,7 @@ async function provisionInternal(args) {
   if (provider === PROVIDERS.CLAUDE && !args.endpoint) throw new Error('Claude provisioning requires --endpoint');
   const workspace = path.resolve(required(args, 'workspace'));
   const endpoint = args.endpoint ? path.resolve(args.endpoint) : undefined;
+  const identity = { provider, nativeId, conductorId, repoKey, workspace, endpoint };
   const { state } = openState(args);
   let client;
   let hadBodyFailure = false;
@@ -42,8 +48,15 @@ async function provisionInternal(args) {
     const taskName = args['task-name'];
     if (taskName !== undefined && (typeof taskName !== 'string' || !taskName || taskName.length > 100)) throw new Error('--task-name must be 1 to 100 characters');
     const existingBinding = state.findConductorBinding(conductorId, provider);
+    const assertAdoptionOwner = channelId => {
+      const owner = state.getBinding(channelId);
+      if (owner?.active && (!matchesProvisionIdentity(owner, identity) ||
+        (existingBinding && owner.generation !== existingBinding.generation))) {
+        throw new BindingError('channel is already bound; use rebind after work drains');
+      }
+    };
     if (existingBinding) {
-      if (existingBinding.repoKey !== repoKey || existingBinding.nativeId !== nativeId || existingBinding.workspace !== workspace || existingBinding.endpoint !== (endpoint || null)) {
+      if (!matchesProvisionIdentity(existingBinding, identity)) {
         throw new Error('existing conductor binding does not match requested identity; use explicit handoff for a successor');
       }
       if (migrate && args['channel-id'] !== existingBinding.channelId) throw new Error('--channel-id must identify the locally bound conductor channel');
@@ -53,7 +66,15 @@ async function provisionInternal(args) {
       const token = readSecret(config.secretFile);
       await client.login(token);
       const guild = await client.guilds.fetch(config.guildId);
-      const boundChannel = await guild.channels.fetch(existingBinding.channelId);
+      let boundChannel = await guild.channels.fetch(existingBinding.channelId);
+      let adopted = false;
+      if (existingBinding.active && !migrate && args['channel-id'] === existingBinding.channelId && boundChannel?.parentId === categoryId) {
+        const updatedChannel = await adoptEmptyTopicChannel(boundChannel, marker, assertAdoptionOwner);
+        if (updatedChannel) {
+          boundChannel = updatedChannel;
+          adopted = true;
+        }
+      }
       const markerMatches = boundChannel && boundChannel.topic === marker;
       let legacyMetadata = null;
       if (boundChannel && !markerMatches) {
@@ -71,7 +92,7 @@ async function provisionInternal(args) {
         state.assertLegacyMigrationSafe(existingBinding.channelId);
         await migrateLegacyTopic({ state, channel: boundChannel, binding: existingBinding, token });
       }
-      print({ created: false, adopted: false, legacy: Boolean(legacyMetadata), migrated: Boolean(legacyMetadata), bound: true, marker: boundChannel.topic, conductorId, repoKey, channelId: existingBinding.channelId, url: `https://discord.com/channels/${config.guildId}/${existingBinding.channelId}`, binding: state.getBinding(existingBinding.channelId) });
+      print({ created: false, adopted, legacy: Boolean(legacyMetadata), migrated: Boolean(legacyMetadata), bound: true, marker: boundChannel.topic, conductorId, repoKey, channelId: existingBinding.channelId, url: `https://discord.com/channels/${config.guildId}/${existingBinding.channelId}`, binding: state.getBinding(existingBinding.channelId) });
       return;
     }
     const marker = staticConductorMarker({ provider, conductorId, repoKey });
@@ -81,7 +102,7 @@ async function provisionInternal(args) {
     const token = readSecret(config.secretFile);
     await client.login(token);
     const guild = await client.guilds.fetch(config.guildId);
-    const result = await ensureProvisionedChannel({ guild, provider, nativeId, categoryId, taskName, conductorId, repoKey, channelId: args['channel-id'] || intent.channel_id, allowCreate: intent.fresh, allowLegacy: migrate });
+    const result = await ensureProvisionedChannel({ guild, provider, nativeId, categoryId, taskName, conductorId, repoKey, channelId: args['channel-id'] || intent.channel_id, allowCreate: intent.fresh, allowLegacy: migrate, assertAdoptionOwner });
     let legacyMetadata = null;
     if (result.legacy) {
       if (!migrate) throw new Error('legacy channel topic requires explicit --migrate-legacy-topic --channel-id');
@@ -90,7 +111,7 @@ async function provisionInternal(args) {
     }
     const existingNativeBinding = state.findNativeBinding(nativeId, provider);
     if (existingNativeBinding) {
-      if (!existingNativeBinding.active || existingNativeBinding.provider !== provider || existingNativeBinding.workspace !== workspace || existingNativeBinding.endpoint !== (endpoint || null) || existingNativeBinding.conductorId !== conductorId || existingNativeBinding.repoKey !== repoKey) {
+      if (!existingNativeBinding.active || !matchesProvisionIdentity(existingNativeBinding, identity)) {
         throw new Error('existing native binding does not match requested provision identity');
       }
       if (existingNativeBinding.channelId !== result.channel.id) {

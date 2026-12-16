@@ -7,7 +7,7 @@ const path = require('node:path');
 const test = require('node:test');
 const { ChannelType, GatewayIntentBits } = require('discord.js');
 const discord = require('../src/discord');
-const { SurfaceState } = require('../src/state');
+const { BindingError, SurfaceState } = require('../src/state');
 const { conductorMarker } = require('../src/discord/channel-provisioning');
 
 const CATEGORY = 'codex-category';
@@ -16,13 +16,23 @@ const CHANNEL = '123456789012345678';
 const NATIVE = '9caa5d21-2169-429d-918b-5f08651b5dbd';
 const MARKER = conductorMarker({ provider: 'codex', nativeId: NATIVE, conductorId: 'test-conductor', repoKey: 'repo:test' });
 
-function fixture(t, initialChannels = [], { confirmTopic = true } = {}) {
+function fixture(t, initialChannels = [], { confirmTopic = true, initialBinding = null } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-787-provision-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const db = path.join(dir, 'surface.sqlite');
   const state = new SurfaceState(db);
-  state.setConfig({ operatorId: 'operator', guildId: GUILD, secretFile: path.join(dir, 'unused'), codexCategoryId: CATEGORY });
-  state.close();
+  let seededBinding;
+  try {
+    state.setConfig({ operatorId: 'operator', guildId: GUILD, secretFile: path.join(dir, 'unused'), codexCategoryId: CATEGORY });
+    if (initialBinding) {
+      seededBinding = state.bind({
+        channelId: CHANNEL, guildId: GUILD, provider: 'codex', nativeId: NATIVE, workspace: dir,
+        categoryId: CATEGORY, conductorId: 'test-conductor', repoKey: 'repo:test', ...initialBinding
+      }, { intakeCutoff: '0' });
+    }
+  } finally {
+    state.close();
+  }
 
   const creates = [];
   const topicWrites = [];
@@ -90,7 +100,15 @@ function fixture(t, initialChannels = [], { confirmTopic = true } = {}) {
     provider: 'codex', 'native-id': NATIVE, 'conductor-id': 'test-conductor', 'repo-key': 'repo:test',
     workspace: dir, 'task-name': 'Release Notes', ...flags
   });
-  return { creates, topicWrites, posts, printed, channels, provision };
+  function readBinding() {
+    const store = new SurfaceState(db);
+    try {
+      return store.getBinding(CHANNEL);
+    } finally {
+      store.close();
+    }
+  }
+  return { creates, topicWrites, posts, printed, channels, provision, seededBinding, readBinding };
 }
 
 test('provision refuses a same-category name and tells the operator how to bind it', async t => {
@@ -162,4 +180,32 @@ test('provision keeps the binding inactive if the topic response does not confir
   await assert.rejects(provision({ 'channel-id': CHANNEL }), /did not confirm the requested channel topic/);
   assert.equal(channels.get(CHANNEL).topic, null);
   assert.deepEqual(printed, []);
+});
+
+test('explicit empty-topic adoption refuses another active owner before writing', async t => {
+  const { creates, topicWrites, posts, channels, provision, seededBinding, readBinding } = fixture(t, [{}], {
+    initialBinding: { nativeId: '901e0408-891d-48cc-a995-e96111b37c98', conductorId: 'other-conductor' }
+  });
+  await assert.rejects(provision({ 'channel-id': CHANNEL }), {
+    constructor: BindingError, message: 'channel is already bound; use rebind after work drains'
+  });
+  assert.deepEqual(topicWrites, []);
+  assert.equal(channels.get(CHANNEL).topic, null);
+  assert.deepEqual(creates, []);
+  assert.deepEqual(posts, []);
+  assert.deepEqual(readBinding(), seededBinding);
+});
+
+test('explicit empty-topic retry by the same binding restores the marker', async t => {
+  const { creates, topicWrites, posts, printed, provision, seededBinding, readBinding } = fixture(t, [{}], {
+    initialBinding: { generation: 3 }
+  });
+  await provision({ 'channel-id': CHANNEL });
+  assert.deepEqual(topicWrites, [{ id: CHANNEL, topic: MARKER }]);
+  assert.deepEqual(creates, []);
+  assert.deepEqual(posts, []);
+  assert.equal(printed[0].marker, MARKER);
+  assert.equal(printed[0].adopted, true);
+  assert.deepEqual(printed[0].binding, seededBinding);
+  assert.deepEqual(readBinding(), seededBinding);
 });
