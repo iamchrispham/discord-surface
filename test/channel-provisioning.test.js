@@ -476,6 +476,15 @@ for (const unbind of [false, true]) {
   });
 }
 
+test('provision points a changed conductor identity to the handoff command', async t => {
+  const f = fixture(t, [{ topic: MARKER }], { initialBinding: {} });
+  await assert.rejects(f.provision({ 'native-id': OTHER_NATIVE }), {
+    message: 'existing conductor binding does not match requested identity; use explicit discord-surface handoff for a successor'
+  });
+  assert.deepEqual(f.readBinding(), f.seededBinding);
+  assert.deepEqual([...f.creates, ...f.topicWrites, ...f.posts, ...f.printed], []);
+});
+
 for (const explicit of [false, true]) {
   test(`an inactive binding refuses ${explicit ? 'its own explicit ID' : 'bare provision'} with a working rebind step`, async t => {
     const f = fixture(t, [{ topic: MARKER }], { initialBinding: {}, unbind: true });

@@ -26,7 +26,7 @@ function refuseClose(reason, message, { replies, postPending }, waited) {
 function refuseAfterDeliveryWait(delivery, waited) {
   if (!hasPendingDelivery(delivery)) {
     return refuseClose(CLOSE_REFUSAL.DELIVERY_CHANGED,
-      'Delivery changed during the close. The thread may be open again. Retry thread-archive after checking the thread.',
+      `Delivery changed during the close. The thread may be open again. Retry ${printedCommand('thread-archive')} after checking the thread.`,
       delivery, waited);
   }
 
@@ -36,7 +36,7 @@ function refuseAfterDeliveryWait(delivery, waited) {
     postPending && 'A post is still pending.'
   ].filter(Boolean).join(' ');
   const recovery = replies.some(reply => reply.state === MESSAGE_STATES.REPLY_UNKNOWN)
-    ? ' The uncertain reply stays in reply_unknown until a late Discord receipt or evidence-backed recover. If you have no delivery evidence, ask the operator.'
+    ? ` The uncertain reply stays in reply_unknown until a late Discord receipt or evidence-backed ${printedCommand('recover')}. If you have no delivery evidence, ask the operator.`
     : '';
   return refuseClose(CLOSE_REFUSAL.DELIVERY_PENDING,
     `${owed} The close was not confirmed and the thread may be open.${recovery} Retry ${printedCommand('thread-archive')} after delivery settles.`,
@@ -64,7 +64,7 @@ async function archiveAfterDelivery({ readDelivery, fetchThread, setArchived, si
       if (settled(before, delivery)) {
         if (thread.archived !== true) {
           return refuseClose(CLOSE_REFUSAL.THREAD_NOT_ARCHIVED,
-            'Discord reported the thread open after the archive request. Retry thread-archive after checking the thread.',
+            `Discord reported the thread open after the archive request. Retry ${printedCommand('thread-archive')} after checking the thread.`,
             delivery, waited);
         }
         return { archived: true, alreadyArchived: !attemptedArchive, delivery: { waited, replies: [], postPending: false } };

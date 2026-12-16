@@ -3,6 +3,7 @@ const { READINESS } = require('../state');
 const { requireInstalled, readSecret } = require('../discord');
 const { caughtError, recoveryKind } = require('../discord/recovery-fetch');
 const { createFenceCommand } = require('../cli/handoff-fence-command');
+const { printedCommand } = require('../cli/printed-command');
 const { readAdoptionCutoff } = require('../discord/history-access');
 const {
   createOrdinaryCodexRequestFromEnvironment,
@@ -136,7 +137,7 @@ async function ordinaryBind(args, dependencies = {}) {
     const discordChannel = fetchedChannelObjects.find(candidate => candidate?.id === channel.id);
     const existing = state.getBinding(channel.id);
     if (existing && state.isOrdinaryBindingRecord(existing) && invocation.sessionId !== existing.nativeId) {
-      throw new Error('channel is already bound to another owner; use explicit handoff');
+      throw new Error(`channel is already bound to another owner; use explicit ${printedCommand('handoff --ordinary')}`);
     }
     let validationRoot = sessionRoot ?? existing?.sessionRoot ?? (dependencies.codexSessionRoot || codexSessionRoot)(environment);
     if (!sessionRoot) {

@@ -9,6 +9,7 @@ import type {
   OrdinaryBindingHandlers
 } from './ordinary-binding/contracts';
 const { assertNotTownHall } = require('../../src/state/configuration');
+const { printedCommand } = require('../../src/cli/printed-command') as { printedCommand(command: string): string };
 export type {
   OrdinaryBindingSqlStatement,
   OrdinaryBindingDatabase,
@@ -151,7 +152,7 @@ export function createOrdinaryBindingHandlers(
         identity.sessionId === existing.nativeId && identity.threadId === existing.nativeId && verifiedRootRelocation;
       if (existing.guildId !== binding.guildId || existing.provider !== PROVIDERS.CODEX ||
         !sameOwner) {
-        throw new BindingError('ordinary binding owner changed; use explicit handoff');
+        throw new BindingError(`ordinary binding owner changed; use explicit ${printedCommand('handoff --ordinary')}`);
       }
       if (existing.active && sessionRootMatches) {
         throw new BindingError('ordinary binding tombstone is unavailable for reuse');

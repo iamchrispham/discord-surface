@@ -564,13 +564,13 @@ async function main() {
       if (process.env.DISCORD_SURFACE_ORDINARY_BIND_LOCK_HELD !== '1') return ordinaryBindCommand(args);
       return ordinaryBind(args);
     case 'ordinary-bind-run':
-      if (process.env.DISCORD_SURFACE_ORDINARY_BIND_LOCK_HELD !== '1') throw new Error('ordinary-bind-run is internal; use ordinary-bind');
+      if (process.env.DISCORD_SURFACE_ORDINARY_BIND_LOCK_HELD !== '1') throw new Error(`ordinary-bind-run is internal; use ${printedCommand('ordinary-bind')}`);
       return ordinaryBind(args);
     case 'ordinary-claude-bind':
       if (process.env.DISCORD_SURFACE_ORDINARY_CLAUDE_BIND_LOCK_HELD !== '1') return ordinaryClaudeBindCommand(args);
       return ordinaryClaudeBind(args);
     case 'ordinary-claude-bind-run':
-      if (process.env.DISCORD_SURFACE_ORDINARY_CLAUDE_BIND_LOCK_HELD !== '1') throw new Error('ordinary-claude-bind-run is internal; use ordinary-claude-bind');
+      if (process.env.DISCORD_SURFACE_ORDINARY_CLAUDE_BIND_LOCK_HELD !== '1') throw new Error(`ordinary-claude-bind-run is internal; use ${printedCommand('ordinary-claude-bind')}`);
       return ordinaryClaudeBind(args);
     case 'rebind': return bind(args, true);
     case 'unbind': return unbind(args);
@@ -580,16 +580,16 @@ async function main() {
     case 'board-refresh': return boardRefresh(args);
     case 'provision': return provision(args);
     case 'provision-run':
-      if (process.env.DISCORD_SURFACE_PROVISION_LOCK_HELD !== '1') throw new Error('provision-run is internal; use provision so the singleton lock is held');
+      if (process.env.DISCORD_SURFACE_PROVISION_LOCK_HELD !== '1') throw new Error(`provision-run is internal; use ${printedCommand('provision')} so the singleton lock is held`);
       return provisionInternal(args);
     case 'handoff': return handoff(args);
     case 'handoff-local': return localHandoff(args);
     case 'handoff-run':
-      if (process.env.DISCORD_SURFACE_PROVISION_LOCK_HELD !== '1') throw new Error('handoff-run is internal; use handoff so the singleton lock is held');
+      if (process.env.DISCORD_SURFACE_PROVISION_LOCK_HELD !== '1') throw new Error(`handoff-run is internal; use ${printedCommand('handoff')} so the singleton lock is held`);
       return handoffInternal(args);
     case 'start': return start(args);
     case 'run':
-      if (process.env.DISCORD_SURFACE_LOCK_HELD !== '1') throw new Error('run is internal; use start so the singleton lock is held');
+      if (process.env.DISCORD_SURFACE_LOCK_HELD !== '1') throw new Error(`run is internal; use ${printedCommand('start')} so the singleton lock is held`);
       return runRuntime(args);
     case 'stop': return stop(args);
     case 'claude-channel': return claudeChannel(args);

@@ -165,7 +165,8 @@ export function ordinaryBindingDecision(
   const conductorOwned = Boolean(existing.conductorId || existing.repoKey);
   if (!ordinaryMarker || conductorOwned) {
     const owner = conductorOwned ? 'a conductor' : 'an incompatible owner';
-    throw new Error(`channel is already bound to ${owner}; drain and unbind the existing binding before retrying ordinary-bind`);
+    const bindCommand = request.provider === 'claude' ? 'ordinary-claude-bind' : 'ordinary-bind';
+    throw new Error(`channel is already bound to ${owner}. Drain the existing binding and run ${printedCommand('unbind')} before retrying ${printedCommand(bindCommand)}`);
   }
   if (request.provider === 'claude') {
     throw new Error('channel is already bound to another owner; Claude owner replacement requires an explicit supported handoff');

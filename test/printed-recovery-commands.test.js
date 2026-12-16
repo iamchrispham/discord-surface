@@ -10,9 +10,10 @@ const { threadDeadlineStatus } = require('../src/cli/thread-deadline-status');
 const { createDecisionConsumer } = require('../src/discord/decision');
 const { createNotSubmittedFollowUp } = require('../src/discord/not-submitted-follow-up');
 const { RECOVERY_DEADLINE_MARKER_PREFIX } = require('../src/discord/recovery-fetch');
+const { ordinaryBind } = require('../src/ordinary-bind/codex');
 const { ordinaryBindingDecision } = require('../src/ordinary-codex');
 const { BindingError, MESSAGE_STATES, SurfaceState } = require('../src/state');
-const { fixture, SUCCESSOR } = require('./issue-thread-fixture');
+const { fixture, NATIVE, SUCCESSOR } = require('./issue-thread-fixture');
 const { createFixture, markSubmitted, submitCourierAttempt } = require('./helpers/courier-public-recovery.cjs');
 
 async function cliOutput(t, ...args) {
@@ -257,6 +258,81 @@ test('incomplete manual liaison preview names the full command', async t => {
     message: 'usage: discord-surface liaison draft --receipt-id RECEIPT_ID'
   });
 });
+
+const internalCommands = [
+  ['ordinary-bind-run', 'DISCORD_SURFACE_ORDINARY_BIND_LOCK_HELD', 'ordinary-bind', ''],
+  ['ordinary-claude-bind-run', 'DISCORD_SURFACE_ORDINARY_CLAUDE_BIND_LOCK_HELD', 'ordinary-claude-bind', ''],
+  ['provision-run', 'DISCORD_SURFACE_PROVISION_LOCK_HELD', 'provision', ' so the singleton lock is held'],
+  ['handoff-run', 'DISCORD_SURFACE_PROVISION_LOCK_HELD', 'handoff', ' so the singleton lock is held'],
+  ['run', 'DISCORD_SURFACE_LOCK_HELD', 'start', ' so the singleton lock is held'],
+  ['handoff-local', 'DISCORD_SURFACE_HANDOFF_GATE_HELD', 'handoff --from-lock', '']
+];
+
+function setEnvironment(t, name, value) {
+  const previous = process.env[name];
+  if (value === undefined) delete process.env[name];
+  else process.env[name] = value;
+  t.after(() => {
+    if (previous === undefined) delete process.env[name];
+    else process.env[name] = previous;
+  });
+}
+
+for (const [internal, lock, publicCommand, reason] of internalCommands) {
+  test(`${internal} names the public command when called outside the lock`, async t => {
+    const f = fixture(t);
+    setEnvironment(t, lock, undefined);
+    await assert.rejects(cliOutput(t, internal, '--state-dir', f.dir), {
+      message: `${internal} is internal; use discord-surface ${publicCommand}${reason}`
+    });
+  });
+}
+
+test('local handoff without a fence names the lock-gated command', async t => {
+  const f = fixture(t, {}, { conductorId: 'fixture-conductor', repoKey: 'fixture-repo' });
+  setEnvironment(t, 'DISCORD_SURFACE_HANDOFF_GATE_HELD', '1');
+  await assert.rejects(cliOutput(t, 'handoff-local', '--state-dir', f.dir, '--provider', 'codex',
+    '--conductor-id', 'fixture-conductor', '--repo-key', 'fixture-repo', '--channel-id', f.parent.id,
+    '--from-native-id', NATIVE, '--from-generation', '1', '--native-id', SUCCESSOR,
+    '--workspace', f.dir, '--handoff-id', 'new-handoff'), {
+    message: 'conductor handoff requires a Discord fence; run discord-surface handoff --from-lock again'
+  });
+});
+
+test('a different ordinary Codex caller gets the takeover command', async t => {
+  const f = fixture(t, {}, {}, { ordinary: true });
+  class Client {
+    async login() {}
+    async destroy() {}
+    guilds = { fetch: async () => ({
+      channels: { fetch: async () => ({ ...f.parent, isTextBased: () => true }) }
+    }) };
+  }
+  await assert.rejects(ordinaryBind({ 'state-dir': f.dir, 'channel-id': f.parent.id }, {
+    environment: { CODEX_SESSION_ID: SUCCESSOR, CODEX_THREAD_ID: SUCCESSOR, PWD: f.dir },
+    requireInstalled: () => ({ Client, GatewayIntentBits: { Guilds: 1 } }),
+    readSecret: () => 'fixture-token'
+  }), { message: 'channel is already bound to another owner; use explicit discord-surface handoff --ordinary' });
+});
+
+test('ordinary Codex tombstone owner mismatch names the takeover command', t => {
+  const f = fixture(t, {}, {}, { ordinary: true });
+  const binding = f.state.getBinding(f.parent.id);
+  f.state.unbind(f.parent.id);
+  assert.throws(() => f.state.rebindOrdinary({ ...binding, nativeId: SUCCESSOR }, {
+    sessionId: SUCCESSOR, threadId: SUCCESSOR
+  }), { message: 'ordinary binding owner changed; use explicit discord-surface handoff --ordinary' });
+});
+
+for (const [provider, bindCommand] of [['codex', 'ordinary-bind'], ['claude', 'ordinary-claude-bind']]) {
+  test(`an occupied channel names unbind and the ${provider} bind command`, () => {
+    const request = { provider, channelId: '1000', guildId: 'guild', nativeId: SUCCESSOR, workspace: '/work' };
+    const binding = { ...request, conductorId: 'fixture-conductor', nativeId: NATIVE, active: true };
+    assert.throws(() => ordinaryBindingDecision(binding, request), {
+      message: `channel is already bound to a conductor. Drain the existing binding and run discord-surface unbind before retrying discord-surface ${bindCommand}`
+    });
+  });
+}
 
 test('ordinary takeover advice prints the entire handoff command', () => {
   const binding = { provider: 'codex', channelId: '1000', guildId: '100', nativeId: 'prior',

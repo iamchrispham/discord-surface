@@ -59,7 +59,7 @@ async function provisionInternal(args) {
     const existingBinding = state.findConductorBinding(conductorId, provider);
     if (existingBinding) {
       if (!matchesProvisionIdentity(existingBinding, identity)) {
-        throw new Error('existing conductor binding does not match requested identity; use explicit handoff for a successor');
+        throw new Error(`existing conductor binding does not match requested identity; use explicit ${printedCommand('handoff')} for a successor`);
       }
       const channelFlag = `--channel-id ${existingBinding.channelId}`;
       if (!existingBinding.active) {

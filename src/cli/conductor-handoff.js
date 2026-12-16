@@ -9,6 +9,7 @@ const { createFenceCommand } = require('./handoff-fence-command');
 const { parseLegacyConductorMarker, staticConductorMarker } = require('../topic');
 const { legacyAdoptionTopic } = require('../discord/channel-provisioning');
 const { completeCommandCleanup } = require('./command-cleanup');
+const { printedCommand } = require('./printed-command');
 
 function createConductorHandoff({ required, openState, print, pathsFor, categoryFor, ordinaryHandoffInternal, requestGatewayRecovery, cliPath }) {
   async function handoffInternal(args, dependencies = {}) {
@@ -97,7 +98,7 @@ function createConductorHandoff({ required, openState, print, pathsFor, category
   }
 
   function localHandoff(args) {
-    if (process.env.DISCORD_SURFACE_HANDOFF_GATE_HELD !== '1') throw new Error('handoff-local is internal; use handoff --from-lock');
+    if (process.env.DISCORD_SURFACE_HANDOFF_GATE_HELD !== '1') throw new Error(`handoff-local is internal; use ${printedCommand('handoff --from-lock')}`);
     const provider = required(args, 'provider');
     const conductorId = required(args, 'conductor-id');
     const repoKey = required(args, 'repo-key');
@@ -129,7 +130,7 @@ function createConductorHandoff({ required, openState, print, pathsFor, category
       }
       const carryAcceptedHuman = process.env.DISCORD_SURFACE_HANDOFF_CARRY_ACCEPTED_HUMAN === '1';
       if (!intakeCutoff && !state.findConductorHandoff(handoffId)) {
-        throw new Error('conductor handoff requires a Discord fence; run handoff --from-lock again');
+        throw new Error(`conductor handoff requires a Discord fence; run ${printedCommand('handoff --from-lock')} again`);
       }
       const { setAsideMessageCount, ...binding } = state.handoffConductor({ channelId, provider, conductorId, repoKey, fromNativeId, fromGeneration, nativeId, workspace, endpoint, handoffId, intakeCutoff, enrollmentProof, carryAcceptedHuman });
       requestGatewayRecovery(paths);

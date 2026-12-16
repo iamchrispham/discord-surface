@@ -136,7 +136,7 @@ test('R2 a still-owed reply is named and work elsewhere under the parent does no
   assert.deepEqual(unknown.delivery.replies, [{ messageId: '600', state: MESSAGE_STATES.REPLY_UNKNOWN }]);
   assert.equal(unknown.archived, null);
   assert.equal(unknown.reason, 'delivery_pending');
-  assert.match(unknown.message, /reply_unknown.*late Discord receipt.*recover.*evidence.*ask the operator/);
+  assert.match(unknown.message, /reply_unknown.*late Discord receipt or evidence-backed discord-surface recover\..*evidence.*ask the operator/);
   assert.equal((await replyStatus(t, f, '600')).state, MESSAGE_STATES.REPLY_UNKNOWN);
   assert.deepEqual(f.effects, []);
   const ready = f.state.reconcileReplyDelivery(message.id, 'not_sent');
@@ -171,7 +171,7 @@ test('R2 explains a reply that reopens the thread after the delivery wait expire
   assert.deepEqual(f.effects, ['archive', 'reply']);
   assert.deepEqual(result.delivery, { waited: false, replies: [], postPending: false });
   assert.equal(result.reason, 'delivery_changed');
-  assert.match(result.message, /Delivery changed during the close.*thread may be open.*Retry thread-archive/);
+  assert.equal(result.message, 'Delivery changed during the close. The thread may be open again. Retry discord-surface thread-archive after checking the thread.');
   assert.deepEqual(f.printed, [result]);
 });
 
@@ -202,7 +202,7 @@ test('R1 refuses a close when an in-flight paused intake receipt reopens the thr
     assert.equal(f.thread.archived, false);
     assert.equal(result.archived, null);
     assert.equal(result.reason, 'thread_not_archived');
-    assert.match(result.message, /Discord reported the thread open.*Retry thread-archive/);
+    assert.equal(result.message, 'Discord reported the thread open after the archive request. Retry discord-surface thread-archive after checking the thread.');
     assert.deepEqual(result.delivery, { waited: false, replies: [], postPending: false });
     assert.deepEqual(f.effects, ['archive', 'receipt']);
     assert.deepEqual(f.fetches, [{ force: true }, { force: true }]);
