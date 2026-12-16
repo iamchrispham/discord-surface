@@ -983,7 +983,7 @@ class SurfaceState {
     const pending = this.listDecisionPendingWork().filter(click => click.binding.channelId === channelId);
     if (!pending.length) return false;
     const { listOwedDecisionAnswerIds } = require('../dist/state/decision/deleted-answer-failures');
-    const owed = listOwedDecisionAnswerIds(this);
+    const owed = listOwedDecisionAnswerIds(this, pending.map(click => click.interactionId));
     return pending.some(click => !owed.has(click.interactionId) && !this.getMessage(click.interactionId)?.decisionResult);
   }
 
@@ -1684,7 +1684,21 @@ class SurfaceState {
   }
 
   receipt(discordId, kind, detail) {
-    this.db.prepare('INSERT INTO receipts(discord_id, kind, detail, created_at) VALUES(?, ?, ?, ?)').run(discordId, kind, safeDetail(detail), now());
+    const { hasDecisionJournalLookup, writeDecisionJournalLookup } = require('../dist/state/decision/journal-reads');
+    const raw = safeDetail(detail);
+    const createdAt = now();
+    const write = () => this.db.prepare('INSERT INTO receipts(discord_id, kind, detail, created_at) VALUES(?, ?, ?, ?)')
+      .run(discordId, kind, raw, createdAt);
+    if (!hasDecisionJournalLookup(kind)) {
+      write();
+      return;
+    }
+    const writeDecisionReceipt = () => {
+      write();
+      writeDecisionJournalLookup(this, kind, raw, createdAt);
+    };
+    if (this.db.isTransaction) writeDecisionReceipt();
+    else this.transaction(writeDecisionReceipt);
   }
 
   auditReceipt(discordId, kind, detail) {

@@ -214,7 +214,7 @@ function recordRetiredClick(state: DecisionStateStore, click: DecisionClick): vo
 function ongoingAnswerIds(state: DecisionStateStore, clicks: DecisionClick[]): Set<string> {
   const ongoing = ongoingDecisionAnswerIds(state, clicks.filter(owesDeletedAnswer).map(click => click.interactionId));
   if (ongoing.size) {
-    for (const id of endedAnswerIds(state)) ongoing.delete(id);
+    for (const id of endedAnswerIds(state, ongoing)) ongoing.delete(id);
   }
   return ongoing;
 }

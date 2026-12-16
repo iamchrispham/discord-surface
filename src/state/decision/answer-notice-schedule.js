@@ -7,7 +7,7 @@ const {
 const {
   ENDING_ANSWER_NOTICE_PREFIX, ENDING_ANSWER_NOTICE_STATE, ENDING_ANSWER_NOTICE_TRIES, isReadableEndingAnswerNotice
 } = require('../../../dist/state/decision/ended-answer-notice');
-const { recordedQuestionAnswerExists, RECORDED_QUESTION_KINDS } = require('../../../dist/state/decision/journal-reads');
+const { recordedQuestionAnswerExists } = require('../../../dist/state/decision/journal-reads');
 const { GLOBAL_WAIT_KEY, WAIT_PREFIX } = require('../notice-retries');
 
 const ANSWER_NOTICE_KIND = Object.freeze({ FIRST: 'unrecorded', ENDING: 'ended' });
@@ -91,7 +91,6 @@ function nextAnswerNoticeTry(state, now, available, checkHeldAt, activeKeys) {
     endingMax: ENDING_ANSWER_NOTICE_TRIES,
     globalWait: GLOBAL_WAIT_KEY,
     waitPrefix: WAIT_PREFIX,
-    ...RECORDED_QUESTION_KINDS,
     activeKeys: JSON.stringify(activeKeys),
     available: Number(available), now, checkHeldAt
   });

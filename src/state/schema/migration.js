@@ -47,6 +47,7 @@ function createSchemaMigration({ SCHEMA_VERSION, StateCorruptError, parseJson, c
     state.ensureThreadEnrollmentSchema(rebuilt);
     state.ensureNativeReplyFileSchema();
     state.ensureDirectPostIndexes(rebuilt);
+    require('../../../dist/state/decision/journal-reads').catchUpDecisionJournalLookups(state);
   }
 
   return {

@@ -70,9 +70,10 @@ function endings(state: DecisionStateStore): Ending[] {
     });
 }
 
-export function endedAnswerIds(state: DecisionStateStore): Set<string> {
-  return new Set(state.db.prepare('SELECT substr(key, ?) AS id FROM meta WHERE key GLOB ?')
-    .all<{ id: string }>(PREFIX.length + 1, PREFIX + '*').map(row => row.id));
+export function endedAnswerIds(state: DecisionStateStore, ids: Set<string>): Set<string> {
+  return new Set(state.db.prepare(`SELECT ids.value AS id FROM json_each(?) ids
+    WHERE EXISTS (SELECT 1 FROM meta WHERE key=? || ids.value)`)
+    .all<{ id: string }>(JSON.stringify([...ids]), PREFIX).map(row => row.id));
 }
 
 export function recordEndedAnswerInTransaction(state: DecisionStateStore, target: EndingTarget, now: number): boolean {

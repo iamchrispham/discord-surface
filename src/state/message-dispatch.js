@@ -253,7 +253,7 @@ function createMessageDispatchHandlers({
       const unreadable = [];
       const { pending, retired } = this.listDecisionRecoveryClicks();
       const candidates = pending.filter(owesDeletedAnswer);
-      const ids = candidates.length ? listOwedDecisionAnswerIds(this) : null;
+      const ids = candidates.length ? listOwedDecisionAnswerIds(this, candidates.map(click => click.interactionId)) : null;
       const owed = ids ? candidates.filter(click => ids.has(click.interactionId) || retryHas?.(click.interactionId)).map(click => ({
         click, threadDeletedAt: null, presentation: this.getDecisionPresentation(click.presentationId)
       })) : [];

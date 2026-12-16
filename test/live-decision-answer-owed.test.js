@@ -9,6 +9,7 @@ const canonical = require('../src/decision-canonical');
 const { DiscordGateway } = require('../src/discord');
 const { encodeDecisionCustomId } = require('../src/discord-interaction');
 const { SurfaceState } = require('../src/state');
+const { questionAnswerIsRecorded } = require('../dist/state/decision/journal-reads');
 const { fixture, closeFixture, canonicalRoute, presentation, click, materializedWinner } = require('./decision-state-fixture');
 
 const START = 1_765_000_000_000;
@@ -303,6 +304,47 @@ test('idle hour counts SQL and timer firings with no owed answers', async t => {
   await tick(t, gateway, HOUR);
   t.diagnostic(JSON.stringify({ idleHour: { sql, timers } }));
   assert.deepEqual({ sql, timers }, { sql: 0, timers: 0 });
+});
+
+test('checking one answer takes the same SQL work as unrelated decision history grows', t => {
+  const counts = [];
+  for (const history of [10, 2000, 5000]) {
+    const f = fixture();
+    t.after(() => closeFixture(f));
+    const kinds = ['decision-presentation', 'decision-click', 'decision-canonical-import'];
+    const addLegacyReceipt = f.state.db.prepare('INSERT INTO receipts(kind, detail, created_at) VALUES(?, ?, ?)');
+    const receipt = (kind, detail) => addLegacyReceipt.run(kind, JSON.stringify(detail), new Date(START).toISOString());
+    f.state.transaction(() => {
+      for (let i = 0; i <= history; i++) {
+        const presentationId = `presentation-${i}`;
+        const interactionId = `interaction-${i}`;
+        const identity = { qid: `question-${i}`, questionGeneration: 'generation', target: 'same-target' };
+        receipt(kinds[0], { presentationId, ...identity });
+        receipt(kinds[1], { presentationId, interactionId });
+        if (i !== 0) receipt(kinds[2], { interactionId, ...identity, materialized: true });
+      }
+    });
+    f.state.close();
+    f.state = new SurfaceState(f.dbPath);
+    const { db } = f.state;
+    const prepare = db.prepare.bind(db);
+    const statements = [];
+    t.mock.method(db, 'prepare', sql => {
+      const statement = prepare(sql);
+      statements.push(statement);
+      return statement;
+    });
+    const start = performance.now();
+    assert.equal(questionAnswerIsRecorded(f.state, 'interaction-0'), false);
+    const counters = { statements: statements.length, steps: statements.reduce((sum, sql) => sum + sql.stat('vmStep'), 0) };
+    counts.push(counters);
+    t.diagnostic(JSON.stringify({ history, ...counters, elapsedMs: Math.round(performance.now() - start) }));
+    assert.equal(questionAnswerIsRecorded(f.state, 'interaction-1'), true);
+    f.state.receipt(null, kinds[2], { interactionId: 'another-click', qid: 'question-0', questionGeneration: 'generation',
+      target: 'same-target', materialized: true });
+    assert.equal(questionAnswerIsRecorded(f.state, 'interaction-0'), true);
+  }
+  assert.deepEqual(counts, [counts[0], counts[0], counts[0]]);
 });
 
 for (const at of [1, 30, 59]) {

@@ -7,41 +7,88 @@ const kinds = Object.values(DECISION_RECEIPT_KINDS);
 const placeholders = kinds.map(() => '?').join(', ');
 
 function field(name: string): string {
-  return fieldOf('', name);
+  return `CASE WHEN json_valid(detail) THEN json_extract(detail, '$.${name}') END`;
 }
 
-function fieldOf(alias: string, name: string): string {
-  const detail = alias ? `${alias}.detail` : 'detail';
-  return `CASE WHEN json_valid(${detail}) THEN json_extract(${detail}, '$.${name}') END`;
+export function materializedAnswerExists(id: string): string {
+  return `EXISTS (SELECT 1 FROM meta answer_by_click WHERE key='${LOOKUP.answer}' || ${id})`;
 }
 
-export function materializedAnswerExists(id: string, kind: string): string {
-  return `EXISTS (SELECT 1 FROM receipts WHERE kind=${kind} AND CASE WHEN json_valid(detail)
-    THEN json_extract(detail,'$.materialized')=1 AND json_extract(detail,'$.interactionId')=${id} END)`;
+const LOOKUP = {
+  click: 'decision-journal:click:',
+  presentation: 'decision-journal:presentation:',
+  occurrence: 'decision-journal:answered:',
+  answer: 'decision-journal:answer:',
+  retirement: 'decision-journal:retired:',
+  cursor: 'decision-journal:cursor'
+} as const;
+
+const lookupKinds = new Set<string>([
+  DECISION_RECEIPT_KINDS.CLICK, DECISION_RECEIPT_KINDS.PRESENTATION,
+  DECISION_RECEIPT_KINDS.CANONICAL_IMPORT, DECISION_RECEIPT_KINDS.THREAD_RETIREMENT
+]);
+
+export function hasDecisionJournalLookup(kind: string): boolean {
+  return lookupKinds.has(kind);
 }
 
-export const RECORDED_QUESTION_KINDS = {
-  canonicalKind: DECISION_RECEIPT_KINDS.CANONICAL_IMPORT,
-  clickKind: DECISION_RECEIPT_KINDS.CLICK,
-  presentationKind: DECISION_RECEIPT_KINDS.PRESENTATION
-};
+function lookupValue(key: string, alias: string): string {
+  return `(SELECT value FROM meta ${alias} WHERE key=${key})`;
+}
+
+export function writeDecisionJournalLookup(state: DecisionStateStore, kind: string, raw: string, createdAt: string): void {
+  const detail = JSON.parse(raw);
+  if (!detail || typeof detail !== 'object') return;
+  const { interactionId, presentationId, qid, questionGeneration, target } = detail;
+  const occurrence = [qid, questionGeneration, target].every(value => typeof value === 'string')
+    ? JSON.stringify([qid, questionGeneration, target]) : null;
+  const put = (key: string, value: string) => state.db.prepare(`INSERT INTO meta(key,value) VALUES(?,?)
+    ON CONFLICT(key) DO UPDATE SET value=excluded.value`).all(key, value);
+  switch (kind) {
+    case DECISION_RECEIPT_KINDS.CLICK:
+      if (typeof interactionId === 'string' && typeof presentationId === 'string') put(LOOKUP.click + interactionId, presentationId);
+      break;
+    case DECISION_RECEIPT_KINDS.PRESENTATION:
+      if (typeof presentationId === 'string' && occurrence !== null) put(LOOKUP.presentation + presentationId, occurrence);
+      break;
+    case DECISION_RECEIPT_KINDS.CANONICAL_IMPORT:
+      if (detail.materialized !== true && detail.materialized !== 1) break;
+      if (typeof interactionId === 'string') put(LOOKUP.answer + interactionId, '1');
+      if (occurrence !== null) put(LOOKUP.occurrence + occurrence, '1');
+      break;
+    case DECISION_RECEIPT_KINDS.THREAD_RETIREMENT:
+      if (typeof interactionId === 'string') put(LOOKUP.retirement + interactionId, createdAt);
+      break;
+  }
+}
+
+export function catchUpDecisionJournalLookups(state: DecisionStateStore): void {
+  // Old receipts have no keyed lookup fields, so the writable open projects only the journal tail.
+  const [cursor] = state.db.prepare('SELECT value FROM meta WHERE key=?').all<{ value: string }>(LOOKUP.cursor);
+  const [tail] = state.db.prepare('SELECT CAST(MAX(id) AS TEXT) AS id FROM receipts').all<{ id: string | null }>();
+  if (!tail?.id || tail.id === cursor?.value) return;
+  const rows = state.db.prepare(`SELECT kind, detail, created_at FROM receipts NOT INDEXED
+    WHERE id > CAST(? AS INTEGER) AND id <= CAST(? AS INTEGER) AND kind IN (${[...lookupKinds].map(() => '?').join(', ')})
+      AND json_valid(detail) ORDER BY id`).all<JournalRow>(cursor?.value ?? '0', tail.id, ...lookupKinds);
+  for (const row of rows) writeDecisionJournalLookup(state, row.kind, row.detail, row.created_at);
+  state.db.prepare(`INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`)
+    .all(LOOKUP.cursor, tail.id);
+}
+
+export function decisionThreadRetiredAt(state: DecisionStateStore, id: string): string | null {
+  const [row] = state.db.prepare('SELECT value FROM meta WHERE key=?').all<{ value: string }>(LOOKUP.retirement + id);
+  return row?.value ?? null;
+}
 
 export function recordedQuestionAnswerExists(id: string): string {
-  return `(${materializedAnswerExists(id, ':canonicalKind')} OR EXISTS (
-    SELECT 1 FROM receipts click
-    JOIN receipts question ON question.kind=:presentationKind
-      AND ${fieldOf('question', 'presentationId')}=${fieldOf('click', 'presentationId')}
-    JOIN receipts answer ON answer.kind=:canonicalKind AND ${fieldOf('answer', 'materialized')}=1
-      AND ${fieldOf('answer', 'qid')}=${fieldOf('question', 'qid')}
-      AND ${fieldOf('answer', 'questionGeneration')}=${fieldOf('question', 'questionGeneration')}
-      AND ${fieldOf('answer', 'target')}=${fieldOf('question', 'target')}
-    WHERE click.kind=:clickKind AND ${fieldOf('click', 'interactionId')}=${id}
-  ))`;
+  const presentation = lookupValue(`'${LOOKUP.click}' || ${id}`, 'click_lookup');
+  const occurrence = lookupValue(`'${LOOKUP.presentation}' || ${presentation}`, 'presentation_lookup');
+  return `(${materializedAnswerExists(id)} OR EXISTS (SELECT 1 FROM meta answer_by_question WHERE key='${LOOKUP.occurrence}' || ${occurrence}))`;
 }
 
 export function questionAnswerIsRecorded(state: DecisionStateStore, id: string): boolean {
   return state.db.prepare(`SELECT 1 WHERE ${recordedQuestionAnswerExists(':interactionId')}`)
-    .all({ ...RECORDED_QUESTION_KINDS, interactionId: id }).length > 0;
+    .all({ interactionId: id }).length > 0;
 }
 
 function selectClicks(scope: Exclude<DecisionJournalScope, { presentationId: string }>): [string, string[]] {
