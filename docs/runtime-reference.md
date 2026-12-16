@@ -2472,9 +2472,12 @@ the presentation. Installing a separate module later affects new questions only.
 The package includes a question module. A new question uses `--canonical-cli /path/to/question.mjs`
 when supplied, then `~/.claude/skills/phone-notify/scripts/tg-canonical.mjs` if present, then
 the packaged module. The packaged module stores questions and answers in private
-`decision-questions/` folders under `--state-dir`, or under `--canonical-state-root` when
-supplied. Its unanswered questions expire after 24 hours. An answer already saved can still
-be read after expiry.
+`decision-questions/` folders under `--canonical-state-root` when supplied, under
+`~/.config/discord-surface` when `--canonical-cli` points to the packaged module through a
+symbolic link, and under `--state-dir` otherwise. Its unanswered questions expire after 24 hours.
+An answer already saved can still be read after expiry. A pending question saves the full path
+to its module, so keep the previous package version at that path until its pending questions
+have ended, 24 hours by default.
 
 If the selected module is missing, is not a regular file, cannot be read or loaded, or lacks its `resolveStateRoot` or
 `canonicalPathsFor` function, `decision-present` exits with status 1 before it registers or posts
