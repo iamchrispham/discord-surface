@@ -2572,8 +2572,15 @@ reconciliation or by the pass that delivers held messages, and that hand-off set
 The Gateway gives route checking, settlement and verification 30 seconds total per attempt.
 If that expires, `status` reports the failed try and the existing retry schedule takes over.
 An answer the store accepted but did not confirm within those 30 seconds counts as not recorded.
-The Gateway sends SIGTERM on abort and SIGKILL if the same child is still running five seconds
-later. The child can finish settlement before it exits. A retry reads the saved winner.
+The Gateway sends SIGTERM on abort. While the Gateway is running, it sends SIGKILL if the same
+child is still running five seconds later. A Gateway stop does not wait for that kill. A child
+that ignores SIGTERM can finish its write after the Gateway stops, and the next start reads
+the saved winner.
+An unrecorded click stops retrying at the first recovery check at or after 24 hours from the
+click, including clicks in deleted threads. `status` shows that recovery ended. If the first
+try failed within those 24 hours, the Gateway sends one ending notice asking for the question
+to be asked again. A click first found owed after the window ends silently, even if an earlier
+Gateway already posted a notice. A deleted thread's ending notice goes to its parent channel.
 The Discord edit gets its own 30 seconds after recording. If it expires, the edit outcome is
 unknown and an edit already sent may still appear. The native hand-off keeps its own delivery rules.
 The click records delivery when the session acknowledges or replies, when restart recovery finds
