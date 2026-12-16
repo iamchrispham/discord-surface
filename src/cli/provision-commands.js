@@ -15,8 +15,9 @@ function matchesProvisionIdentity(binding, { provider, nativeId, conductorId, re
 }
 
 function assertUnusedProvisionSession(state, { provider, nativeId }) {
-  if (state.findNativeBinding(nativeId, provider)) {
-    throw new BindingError('native session has an earlier binding and cannot be bound by this request. Pick another native session.');
+  const earlierBinding = state.findNativeBinding(nativeId, provider);
+  if (earlierBinding) {
+    throw new BindingError(`native session has an earlier binding on channel ${earlierBinding.channelId} and cannot be bound by this request. Pick another native session.`);
   }
 }
 
@@ -59,7 +60,13 @@ async function provisionInternal(args) {
       if (!matchesProvisionIdentity(existingBinding, identity)) {
         throw new Error('existing conductor binding does not match requested identity; use explicit handoff for a successor');
       }
-      if (migrate && args['channel-id'] !== existingBinding.channelId) throw new Error('--channel-id must identify the locally bound conductor channel');
+      if (args['channel-id'] && args['channel-id'] !== existingBinding.channelId) {
+        const channelFlag = `--channel-id ${existingBinding.channelId}`;
+        const remedy = existingBinding.active
+          ? `Rerun with ${channelFlag}.`
+          : `Run rebind with ${channelFlag} and the existing binding identity, then retry provision with that ID.`;
+        throw new BindingError(`native session has an earlier binding on another channel. ${remedy}`);
+      }
       const marker = staticConductorMarker({ provider, conductorId, repoKey });
       const { Client, GatewayIntentBits } = requireInstalled('discord.js');
       client = new Client({ intents: [GatewayIntentBits.Guilds] });
@@ -121,7 +128,7 @@ async function provisionInternal(args) {
     const plan = await planProvisionedChannel({
       guild, provider, nativeId, categoryId, taskName, conductorId, repoKey,
       channelId: args['channel-id'] || previousIntent?.channel_id,
-      allowCreate: !previousIntent, allowLegacy: migrate, channelRefusal
+      allowCreate: !previousIntent, pendingCreate: previousIntent?.state === 'pending', allowLegacy: migrate, channelRefusal
     });
     let legacyMetadata = null;
     if (plan.legacy) {

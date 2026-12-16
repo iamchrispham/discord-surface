@@ -170,7 +170,7 @@ async function adoptEmptyTopicChannel(channel, marker, assertAdoptionOwner) {
   return updatedChannel;
 }
 
-async function planProvisionedChannel({ guild, provider, nativeId, categoryId, taskName, conductorId, repoKey, generation = 1, readiness = READINESS.PENDING, channelId = null, allowCreate = true, allowLegacy = false, channelRefusal }) {
+async function planProvisionedChannel({ guild, provider, nativeId, categoryId, taskName, conductorId, repoKey, generation = 1, readiness = READINESS.PENDING, channelId = null, allowCreate = true, pendingCreate = false, allowLegacy = false, channelRefusal }) {
   if (provider !== PROVIDERS.CODEX && provider !== PROVIDERS.CLAUDE) throw new Error('unsupported provider');
   validateNativeId(nativeId);
   if (typeof conductorId !== 'string' || !conductorId || typeof repoKey !== 'string' || !repoKey) throw new Error('conductor identity is required for channel provisioning');
@@ -182,9 +182,11 @@ async function planProvisionedChannel({ guild, provider, nativeId, categoryId, t
     const channel = typeof guild.channels.fetch === 'function' ? await guild.channels.fetch(channelId) : channels.find(item => item.id === channelId);
     if (!channel) throw new Error('requested adoption channel was not found. Pick another channel.');
     if (channel.parentId !== categoryId) throw new Error('requested adoption channel is outside the configured vendor category. Pick another channel.');
+    const emptyTopic = isEmptyTopic(channel);
+    if (pendingCreate && emptyTopic) throw unresolvedProvisionIntent({ discoverMarker: true });
     const refusal = channelRefusal?.(channel.id);
     if (refusal) throw refusal;
-    if (isEmptyTopic(channel)) {
+    if (emptyTopic) {
       assertTextAdoptionChannel(channel);
       return { channel, created: false, adopted: true, marker, needsTopic: true };
     }
@@ -192,7 +194,10 @@ async function planProvisionedChannel({ guild, provider, nativeId, categoryId, t
       const legacy = parseLegacyConductorMarker(channel.topic);
       const v2Match = legacy && conductorMarkerMatches(channel.topic, { provider, nativeId, conductorId, repoKey, generation: legacy.generation });
       const legacyMatch = legacyAdoptionTopic(channel.topic, provider, nativeId);
-      if (!v2Match && !legacyMatch) throw new Error('requested adoption channel metadata does not match the native identity. Clear its topic or pick another channel.');
+      if (!v2Match && !legacyMatch) {
+        if (pendingCreate) throw unresolvedProvisionIntent({ discoverMarker: true });
+        throw new Error('requested adoption channel metadata does not match the native identity. Clear its topic or pick another channel.');
+      }
       if (!allowLegacy) throw new Error('legacy channel topic requires explicit --migrate-legacy-topic --channel-id');
       return { channel, created: false, adopted: legacyMatch, legacy: true, legacyMetadata: legacy || { version: 'v1', provider, nativeId, generation: null }, marker: channel.topic };
     }
@@ -214,6 +219,7 @@ async function planProvisionedChannel({ guild, provider, nativeId, categoryId, t
     const migration = existing ? '' : ' --migrate-legacy-topic';
     throw new Error(`existing ${kind} conductor marker requires explicit --channel-id adoption. Rerun with --channel-id ${markedChannel.id}${migration}.`);
   }
+  if (pendingCreate) throw unresolvedProvisionIntent();
   const presentationName = typeof taskName === 'string' && taskName ? taskName : `${provider}-${nativeId.slice(0, 8)}`;
   const name = presentationName.slice(0, 100);
   const type = requireInstalled('discord.js').ChannelType.GuildText;
@@ -242,7 +248,10 @@ async function planProvisionedChannel({ guild, provider, nativeId, categoryId, t
   return { createOptions, created: true, adopted: false, marker };
 }
 
-function unresolvedProvisionIntent() {
+function unresolvedProvisionIntent({ discoverMarker = false } = {}) {
+  if (discoverMarker) {
+    return new Error('provision intent is unresolved. Rerun without --channel-id to find the matching provision marker, then use the reported --channel-id.');
+  }
   return new Error('provision intent is unresolved and has no reconciled Discord channel; use explicit --channel-id adoption before retrying');
 }
 

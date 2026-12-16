@@ -89,26 +89,34 @@ function fixture(t, initialChannels = [], { confirmTopic = true, initialBinding 
     async destroy() {}
   }
   const commandPath = require.resolve('../src/cli/provision-commands');
+  const bindingCommandPath = require.resolve('../src/cli/binding-commands');
   const useClient = t.mock.method(discord, 'requireInstalled', () => ({ Client: FakeClient, GatewayIntentBits }));
   const readToken = t.mock.method(discord, 'readSecret', () => 'fixture-token');
   let createProvisionCommands;
+  let createBindingCommands;
   try {
     ({ createProvisionCommands } = require(commandPath));
+    ({ createBindingCommands } = require(bindingCommandPath));
   } finally {
     delete require.cache[commandPath];
+    delete require.cache[bindingCommandPath];
     readToken.mock.restore();
     useClient.mock.restore();
   }
 
-  const { provisionInternal } = createProvisionCommands({
+  const dependencies = {
     required: (args, key) => args[key],
     openState: () => ({ state: new SurfaceState(db) }),
     print: result => printed.push(result)
-  });
-  const provision = flags => provisionInternal({
+  };
+  const { provisionInternal } = createProvisionCommands(dependencies);
+  const { bind } = createBindingCommands({ ...dependencies, requestGatewayRecovery() {} });
+  const flagsFor = flags => ({
     provider: 'codex', 'native-id': NATIVE, 'conductor-id': 'test-conductor', 'repo-key': 'repo:test',
     workspace: dir, 'task-name': 'Release Notes', ...flags
   });
+  const provision = flags => provisionInternal(flagsFor(flags));
+  const rebind = channelId => bind(flagsFor({ 'channel-id': channelId, 'guild-id': GUILD, 'category-id': CATEGORY }), true);
   function readBinding(id = CHANNEL) {
     const store = new SurfaceState(db);
     try {
@@ -128,7 +136,16 @@ function fixture(t, initialChannels = [], { confirmTopic = true, initialBinding 
       store.close();
     }
   }
-  return { creates, topicWrites, posts, printed, channels, provision, seededBinding, readBinding, provisionRecords };
+  function acceptMessage(channelId) {
+    const store = new SurfaceState(db);
+    try {
+      return store.acceptDiscordMessage({ id: '987654321098765499', guildId: GUILD, channelId,
+        authorId: 'operator', isBot: false, content: 'fixture message' });
+    } finally {
+      store.close();
+    }
+  }
+  return { creates, topicWrites, posts, printed, channels, provision, rebind, seededBinding, readBinding, provisionRecords, acceptMessage };
 }
 
 test('provision refuses a same-category name and tells the operator how to bind it', async t => {
@@ -347,3 +364,66 @@ test('a lost Discord create response preserves the intent and explicit recovery 
   assert.equal(f.creates.length, 1);
   assert.deepEqual(f.topicWrites, []);
 });
+
+test('a pending create refuses an unrelated empty channel and directs recovery to the created channel', async t => {
+  const f = fixture(t, [{ id: OTHER_CHANNEL, name: 'manual' }, { name: 'earlier' }], {
+    loseCreateReply: true, initialBinding: OTHER_OWNER
+  });
+  await assert.rejects(f.provision(), /Discord create response lost/);
+  const before = f.provisionRecords();
+  assert.equal(before.intents[0].state, 'pending');
+
+  for (const channelId of [OTHER_CHANNEL, CHANNEL]) {
+    const refusal = await f.provision({ 'channel-id': channelId }).then(() => null, error => error);
+    assert.deepEqual(f.topicWrites, []);
+    assert.deepEqual(f.posts, []);
+    assert.equal(f.creates.length, 1);
+    assert.deepEqual(f.provisionRecords(), before);
+    assert.equal(f.readBinding(OTHER_CHANNEL), null);
+    assert.deepEqual(f.readBinding(), f.seededBinding);
+    assert.deepEqual(f.printed, []);
+    assert.match(refusal?.message, /unresolved.*rerun without --channel-id/i);
+  }
+
+  let recoveryId;
+  await assert.rejects(f.provision(), error => {
+    recoveryId = /Rerun with --channel-id (\d+)/.exec(error.message)?.[1];
+    return Boolean(recoveryId);
+  });
+  assert.equal(f.channels.get(recoveryId)?.topic, MARKER);
+  await f.provision({ 'channel-id': recoveryId });
+  assert.equal(f.provisionRecords().intents[0].channel_id, recoveryId);
+  assert.equal(f.provisionRecords().intents[0].state, 'resolved');
+  assert.equal(f.acceptMessage(recoveryId).accepted, true);
+  assert.equal(f.creates.length, 1);
+  assert.deepEqual(f.topicWrites, []);
+});
+
+for (const unbind of [false, true]) {
+  test(`an earlier ${unbind ? 'inactive' : 'active'} binding refuses a different explicit channel`, async t => {
+    const f = fixture(t, [{ topic: MARKER }, { id: OTHER_CHANNEL, name: 'manual' }], { initialBinding: {}, unbind });
+    const refusal = await f.provision({ 'channel-id': OTHER_CHANNEL }).then(() => null, error => error);
+    assert.deepEqual(f.topicWrites, []);
+    assert.deepEqual(f.creates, []);
+    assert.deepEqual(f.posts, []);
+    assert.deepEqual(f.printed, []);
+    assert.deepEqual(f.provisionRecords(), { intents: [], receipts: [] });
+    assert.deepEqual(f.readBinding(), f.seededBinding);
+    assert.equal(f.readBinding(OTHER_CHANNEL), null);
+    assert.match(refusal?.message, /earlier binding/i);
+    const recoveryId = /--channel-id (\d+)/.exec(refusal.message)?.[1];
+    assert.equal(recoveryId, CHANNEL);
+
+    if (unbind) {
+      assert.match(refusal.message, /\brebind\b/i);
+      f.channels.get(recoveryId).send = async () => ({ id: '123456789012345699', async delete() {} });
+      await f.rebind(recoveryId);
+    }
+    await f.provision({ 'channel-id': recoveryId });
+    assert.equal(f.printed.at(-1).channelId, recoveryId);
+    assert.equal(f.readBinding(recoveryId).active, true);
+    assert.equal(f.acceptMessage(recoveryId).accepted, true);
+    assert.equal(f.readBinding(OTHER_CHANNEL), null);
+    assert.deepEqual(f.topicWrites, []);
+  });
+}
