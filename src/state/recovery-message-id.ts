@@ -2,7 +2,7 @@ import type { DirectPostDatabase } from './direct-post/contracts';
 import { DECISION_RECEIPT_KINDS } from './decision/types';
 import { readGatewayBotUserId } from './gateway-bot-user-id';
 import { TOWN_HALL_CHILD_POST_RECEIPTS } from './town-hall-journal/child-posts';
-import { OPERATOR_TOWN_HALL_POST_PREFIX, readTownHallMeta } from './town-hall-journal/held-children';
+import { OPERATOR_TOWN_HALL_ORIGINAL_PREFIX, OPERATOR_TOWN_HALL_POST_PREFIX, readTownHallMeta } from './town-hall-journal/held-children';
 import { hasOtherRoomPublicationMessageId } from './town-hall-publication/repository';
 
 type RecoveredPost =
@@ -23,7 +23,8 @@ export function assertRecoveryMessageId(
   if (typeof messageId !== 'string' || !DISCORD_MESSAGE_ID.test(messageId) || BigInt(messageId) > MAX_DISCORD_MESSAGE_ID) {
     throw new BindingError('Recovery requires a Discord message id of 1 to 20 digits, with no leading zero, at most 18446744073709551615');
   }
-  if (readTownHallMeta({ db }, OPERATOR_TOWN_HALL_POST_PREFIX + messageId)) {
+  if (readTownHallMeta({ db }, OPERATOR_TOWN_HALL_POST_PREFIX + messageId) ||
+      readTownHallMeta({ db }, OPERATOR_TOWN_HALL_ORIGINAL_PREFIX + messageId)) {
     throw new BindingError(FOREIGN_POST);
   }
 

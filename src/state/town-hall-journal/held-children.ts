@@ -3,6 +3,7 @@ import { TOWN_HALL_CHILD_REFUSALS, TOWN_HALL_CLEARABLE_REFUSALS, type SqlStateme
 
 const PREFIX = 'town-hall-held-child:';
 export const OPERATOR_TOWN_HALL_PREFIX = 'operator-town-hall:';
+export const OPERATOR_TOWN_HALL_ORIGINAL_PREFIX = OPERATOR_TOWN_HALL_PREFIX + 'original:';
 export const OPERATOR_TOWN_HALL_POST_PREFIX = OPERATOR_TOWN_HALL_PREFIX + 'post:';
 const FORMAT = 1;
 export const TOWN_HALL_CHANNEL_HOLD_LIMIT = 20;

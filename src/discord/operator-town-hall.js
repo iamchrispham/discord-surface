@@ -9,12 +9,12 @@ const { discordIdAt } = require('./thread-enrollment');
 const { caughtField, discordRateLimit } = require('./recovery-fetch');
 const { fetchNoticePage } = require('./notice-history');
 const { readMessageForWork } = require('../state/unreadable-message');
-const { OPERATOR_TOWN_HALL_PREFIX, OPERATOR_TOWN_HALL_POST_PREFIX, listTownHallMeta, readTownHallMeta, writeTownHallMeta } =
+const { OPERATOR_TOWN_HALL_PREFIX, OPERATOR_TOWN_HALL_ORIGINAL_PREFIX: RECORD_PREFIX, OPERATOR_TOWN_HALL_POST_PREFIX,
+  listTownHallMeta, readTownHallMeta, writeTownHallMeta } =
   require('../../dist/state/town-hall-journal/held-children');
 
 const HOUR_MS = 60 * 60 * 1000;
 const BARE_RATE_LIMIT_WAIT_MS = 1000;
-const RECORD_PREFIX = OPERATOR_TOWN_HALL_PREFIX + 'original:';
 const NONCE_PREFIX = OPERATOR_TOWN_HALL_PREFIX + 'nonce:';
 const MESSAGE_LIMIT = 2000;
 const ORIGINAL_LIMIT = 10000;

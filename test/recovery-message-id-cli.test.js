@@ -190,6 +190,16 @@ for (const mode of ['reply', 'direct post', 'room', 'child']) {
       if (mode === 'reply') assert.equal(state.getMessage('6103').state, 'reply_unknown');
     });
   }
+
+  test(`${mode} recovery refuses a saved operator Town Hall original`, async t => {
+    const { state, withId } = await recoveryWithInboundChild(t, mode);
+    state.db.prepare('INSERT INTO meta(key, value) VALUES (?, ?)').run('operator-town-hall:original:6200', JSON.stringify({
+      id: '6200', authorId: townHallRoute.operatorId, guildId: SOURCE.guildId, channelId: ROOM.channelId
+    }));
+    assert.equal(state.getMessage('6200'), null);
+    await refused(state, withId('6200'), FOREIGN);
+    if (mode === 'reply') assert.equal(state.getMessage('6103').state, 'reply_unknown');
+  });
 }
 
 test('an unreadable bot identity behaves like an absent row', async t => {
