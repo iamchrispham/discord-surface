@@ -554,7 +554,8 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
     return { handled: true, accepted: true, click: state.getDecisionClick(id) || current, canonical: current.canonical, message: safeMessage(state, id), native: nativeResult };
   }
 
-  async function continuePending(click: DecisionClick, signal?: AbortSignal, ready = true): Promise<DecisionConsumerResult> {
+  async function continuePending(click: DecisionClick, signal?: AbortSignal, ready = true,
+    startDueExpiry = false): Promise<DecisionConsumerResult> {
     let presentation: DecisionPresentation | null = null;
     let presentationFailure: Error | undefined;
     try {
@@ -573,10 +574,17 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
       }
       if (canExpire(click, at) || (ready && retry?.ready(click.interactionId) !== false)) return continueClick(attempt, attemptSignal);
     };
-    const result = options.deletedAnswerAttempts
-      ? await options.deletedAnswerAttempts.run(attempt, signal, run)
-      : await run(signal);
-    return result ?? { handled: true, accepted: true, click, message: safeMessage(state, click.interactionId) };
+    const attempts = options.deletedAnswerAttempts;
+    if (!startDueExpiry || !attempts) {
+      const result = attempts ? await attempts.run(attempt, signal, run) : await run(signal);
+      if (result) return result;
+    } else if (!attempts.skipInFlight(click.interactionId)) {
+      attempts.start(attempt, signal, async attemptSignal => {
+        await run(attemptSignal);
+        return !attemptSignal.aborted;
+      });
+    }
+    return { handled: true, accepted: true, click, message: safeMessage(state, click.interactionId) };
   }
 
   async function handleParsed(parsed: ParsedComponentInteraction, signal?: AbortSignal): Promise<DecisionConsumerResult> {
@@ -708,12 +716,13 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
     for (const pendingClick of work) {
       if (signal?.aborted) { remaining.push(pendingClick); continue; }
       const ready = Boolean(bindingInput(state.getBinding(pendingClick.binding.channelId)));
-      if (!ready && (attempts?.inFlight(pendingClick.interactionId) || !canExpire(pendingClick, now()))) {
+      const expiryDue = canExpire(pendingClick, now());
+      if (!ready && (attempts?.inFlight(pendingClick.interactionId) || !expiryDue)) {
         remaining.push(pendingClick);
         continue;
       }
       try {
-        const result = await continuePending(pendingClick, signal, ready);
+        const result = await continuePending(pendingClick, signal, ready, expiryDue);
         if (result.click && PENDING_STATES.has(result.click.state)) {
           remaining.push(result.click);
         }

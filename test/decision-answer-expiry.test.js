@@ -52,7 +52,7 @@ function setup(t, now = START, channelId = THREAD) {
     }
     assert.equal(op, OPS.READ);
     events.reads.push({ qid: input.qid, at: Date.now() });
-    await beforeRead();
+    await beforeRead(input.qid);
     return { status: RUN.COMPLETE, payload: { ok: true, ...record, answer: saved.has(input.qid) ? record : {},
       operation: OPS.READ, evidence_name: 'answer.json', source: 'current' } };
   });
@@ -334,6 +334,74 @@ test('a silent store gets 30 seconds and cannot import an answer after expiry', 
   assert.deepEqual(s.events.notices, []);
   assert.deepEqual(s.events.attempts, []);
   assert.deepEqual(s.events.reads, [{ qid: QID, at: START + 25 * HOUR }]);
+});
+
+test('a hung final read leaves a younger click its remaining 20 seconds', async t => {
+  const cutoff = START + DAY;
+  const s = setup(t, START + HOUR);
+  const older = s.admit();
+  const youngerQid = 'younger-question';
+  const question = s.registerQuestion(youngerQid, 'younger-presentation', 'younger-message');
+  const younger = s.admit(START + 20_000, 0, question);
+  seedFailure(s, younger);
+  s.reopen();
+  t.mock.timers.setTime(cutoff);
+  const hung = Promise.withResolvers();
+  s.beforeRead(qid => {
+    if (qid === QID) return hung.promise;
+    if (s.events.attempts.length) s.repair(youngerQid);
+  });
+  const gateway = s.gateway();
+  void gateway.startDecisionRecovery();
+  await turn();
+  const initialReads = [...s.events.reads];
+  t.mock.timers.tick(30_000);
+  await drain(gateway);
+  await pass(gateway);
+
+  assert.deepEqual({
+    initialReads,
+    answer: s.state.getDecisionClick(younger).canonical?.answer ?? null,
+    handoffs: s.events.handoffs,
+    notices: s.events.notices
+  }, {
+    initialReads: [{ qid: QID, at: cutoff }, { qid: youngerQid, at: cutoff }],
+    answer: 'approve', handoffs: [younger], notices: []
+  });
+  assert.deepEqual(s.events.attempts, [cutoff]);
+  assertEnded(s, [older]);
+});
+
+test('two hung final reads for different questions end together at 30 seconds', async t => {
+  const cutoff = START + DAY;
+  const s = setup(t, cutoff);
+  const otherQid = 'other-question';
+  const other = s.registerQuestion(otherQid, 'other-presentation', 'other-message');
+  const ids = [s.admit(), s.admit(START, 1, other)];
+  const hung = Promise.withResolvers();
+  s.beforeRead(() => hung.promise);
+  const gateway = s.gateway();
+  void gateway.startDecisionRecovery();
+  await turn();
+  void gateway.startDecisionRecovery();
+  await turn();
+
+  t.mock.timers.tick(29_999);
+  await turn();
+  const early = s.state.statusHistory().endedDeletedDecisionAnswers ?? [];
+  t.mock.timers.tick(1);
+  await turn();
+  const atDeadline = s.state.statusHistory().endedDeletedDecisionAnswers;
+  t.mock.timers.tick(30_000);
+  await drain(gateway);
+
+  assert.deepEqual(early, []);
+  assert.deepEqual(atDeadline?.map(row => [row.interactionId, row.endedAt]).sort(),
+    ids.map(id => [id, new Date(cutoff + 30_000).toISOString()]));
+  assertEnded(s, ids);
+  assert.deepEqual(s.events.reads, [{ qid: QID, at: cutoff }, { qid: otherQid, at: cutoff }]);
+  assert.deepEqual(s.events.attempts, []);
+  assert.deepEqual(s.events.notices, []);
 });
 
 test('one of four old clicks with a saved answer is delivered without a notice', async t => {
