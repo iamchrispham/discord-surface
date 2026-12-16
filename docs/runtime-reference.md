@@ -1465,9 +1465,11 @@ retry is due, the Gateway waits the same interval again without using a try.
 under `readiness.threadDeadlineRetries` while the Gateway is running. After ten timed-out
 retries, the thread stays unavailable and both status and the log show
 `recover --intake-channel-id <thread-id>`. Use the command with the Gateway's state directory.
-The count starts fresh on restart, reconnect or explicit recovery. Retries end when the thread
-recovers, is deleted or refused, loses its binding, or when the Gateway stops. A coverage gap
-still requires explicit recovery.
+If a restart, reconnect, or explicit recovery meets another deadline, the count starts at
+zero and the first retry is due one minute later. A new deadline during delivery also
+starts a fresh schedule. Other retryable failures and delivery passes that fail while the
+thread stays ready go to the normal recovery follow-up. The deadline schedule ends when
+the thread recovers, is deleted or refused, loses its binding, or when the Gateway stops.
 A genuine coverage gap, including a page or message bound, remains held for explicit
 reconciliation. Deadline exhaustion records retryable unavailability instead of claiming missing
 history. Recovery resumes from confirmed coverage. A later startup, reconnect, attach, or explicit

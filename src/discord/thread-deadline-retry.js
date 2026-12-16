@@ -44,27 +44,60 @@ function createThreadDeadlineRetry(gateway, wait, report) {
     timer.unref();
   }
 
-  function remove(id) {
-    entries.get(id)?.running?.abort();
+  const tryEnd = {
+    defer: { keep: true },
+    deadline: {
+      keep: true,
+      settle(id, entry, startedAt) {
+        entry.attempts += 1;
+        entry.due = startedAt + refusalDelay(entry.attempts);
+        const count = `${entry.attempts}/${REFUSAL_RETURN_DEADLINE_LIMIT}`;
+        const next = entry.attempts === REFUSAL_RETURN_DEADLINE_LIMIT
+          ? `Automatic retries ended. Run recover --intake-channel-id ${id}.`
+          : `Next try at ${new Date(entry.due).toISOString()}.`;
+        log(`Thread ${id} recovery deadline (${count}). ${next}`);
+      }
+    },
+    handOff: {
+      settle(id, _entry, _startedAt, epoch, error) {
+        gateway.handOffFailedRecovery('thread recovery', epoch, [id], undefined, error);
+      }
+    },
+    pending: { settle: id => retryPendingThread(gateway, id) },
+    closed: {}
+  };
+
+  function finishTry(id, entry, outcome, startedAt, epoch, error) {
+    if (!entry || entries.get(id) !== entry) return;
+    outcome.settle?.(id, entry, startedAt, epoch, error);
+    if (outcome.keep) return;
     entries.delete(id);
+    entry.running?.abort();
   }
 
   function eligible(enrollment, binding) {
     return isThreadDeadline(enrollment) && binding?.active && !state.holdsRefusedThread(enrollment, binding);
   }
 
-  function observe(enrollment) {
+  function ownsThread(entry, enrollment) {
+    return enrollment?.active && enrollment.parentChannelId === entry.binding.channelId &&
+      gateway.isCurrentBinding(entry.binding) && !state.holdsRefusedThread(enrollment, entry.binding);
+  }
+
+  function observe(enrollment, previous) {
     if (!enrollment || gateway.stopping || (!gateway.starting && !gateway.started)) return;
     const id = enrollment.threadId;
     const entry = entries.get(id);
     const binding = isThreadDeadline(enrollment) && state.getBinding(enrollment.parentChannelId);
     if (eligible(enrollment, binding)) {
-      if (entry && gateway.isCurrentBinding(entry.binding)) return;
-      remove(id);
+      if (entry && ownsThread(entry, enrollment) && previous?.state !== THREAD_STATES.READY) return;
+      finishTry(id, entry, tryEnd.closed);
       entries.set(id, { binding, attempts: 0, due: Date.now() + REFUSAL_MINUTE_MS });
-    } else if (entry && !(enrollment.active && isInterruptedRetryBoundary(enrollment))) {
-      if (enrollment.state === THREAD_STATES.READY && entry.running && !entry.running.signal.aborted) return;
-      remove(id);
+    } else if (entry) {
+      // The running try still owes delivery or a hand-off after its boundary write.
+      if (ownsThread(entry, enrollment) &&
+          (isInterruptedRetryBoundary(enrollment) || (entry.running && !entry.running.signal.aborted))) return;
+      finishTry(id, entry, tryEnd.closed);
     } else return;
     arm();
     publish();
@@ -73,8 +106,8 @@ function createThreadDeadlineRetry(gateway, wait, report) {
   function foreground(enrollment, signal) {
     const entry = entries.get(enrollment.threadId);
     if (!entry || entry.running?.signal === signal) return;
-    if (enrollment.state === THREAD_STATES.PENDING && !isInterruptedRetryBoundary(enrollment)) {
-      remove(enrollment.threadId);
+    if (!ownsThread(entry, enrollment) || (enrollment.state === THREAD_STATES.PENDING && !isInterruptedRetryBoundary(enrollment))) {
+      finishTry(enrollment.threadId, entry, tryEnd.closed);
       arm();
       publish();
     } else entry.running?.abort();
@@ -82,53 +115,51 @@ function createThreadDeadlineRetry(gateway, wait, report) {
 
   const run = guardListener('thread deadline retry work', async (id, entry, startedAt) => {
     const enrollment = state.getThreadEnrollment(id);
-    if (!gateway.isCurrentBinding(entry.binding) || enrollment?.parentChannelId !== entry.binding.channelId) {
-      remove(id);
-      return;
-    }
-    const interrupted = enrollment?.active && isInterruptedRetryBoundary(enrollment) &&
-      !state.holdsRefusedThread(enrollment, entry.binding);
-    if (!eligible(enrollment, entry.binding) && !interrupted) {
-      remove(id);
-      return;
+    if (!ownsThread(entry, enrollment) || (!isThreadDeadline(enrollment) && !isInterruptedRetryBoundary(enrollment))) {
+      return finishTry(id, entry, tryEnd.closed);
     }
     if (gateway.recoveryPromise || gateway.recoveryFollowupPromise || gateway.liveCheckpointPromise ||
-        gateway.reconnectPromise || !state.getMessageRoute(enrollment.parentChannelId)?.ready) return;
+        gateway.reconnectPromise || !state.getMessageRoute(enrollment.parentChannelId)?.ready) {
+      return finishTry(id, entry, tryEnd.defer);
+    }
 
     const controller = new AbortController();
     entry.running = controller;
     publish();
     const attempt = { channel: null, deadlineReached: false };
     const epoch = gateway.lifecycleEpoch;
+    const stillRunning = () => entries.get(id) === entry && !controller.signal.aborted &&
+      online() && gateway.isCurrentLifecycle(epoch);
+    const finish = (outcome, error) => finishTry(id, entry, outcome, startedAt, epoch, error);
     try {
-      const ready = await recoverThread(gateway, enrollment, controller.signal, epoch,
+      await recoverThread(gateway, enrollment, controller.signal, epoch,
         wait, false, startedAt + gateway.recoveryTimeoutMs, false, undefined, attempt);
-      if (controller.signal.aborted || entries.get(id) !== entry || !online()) return;
-      if (!gateway.isCurrentBinding(entry.binding)) {
-        entries.delete(id);
-        return;
+      if (!stillRunning()) return finish(tryEnd.defer);
+      let current = state.getThreadEnrollment(id);
+      if (!ownsThread(entry, current)) return finish(tryEnd.closed);
+      if (current.state === THREAD_STATES.READY) {
+        try {
+          await gateway.reconcilePending(undefined, { allowPaused: true, readyOnly: true, channelIds: [id],
+            qualifiedThread: { channel: attempt.channel, binding: entry.binding } });
+        } catch (error) {
+          if (!stillRunning()) return finish(tryEnd.defer);
+          return finish(gateway.isCurrentBinding(entry.binding) ? tryEnd.handOff : tryEnd.closed, error);
+        }
+        if (!stillRunning()) return finish(tryEnd.defer);
+        current = state.getThreadEnrollment(id);
+        if (!ownsThread(entry, current) || current.state === THREAD_STATES.READY) return finish(tryEnd.closed);
       }
-      if (ready) {
-        entries.delete(id);
-        await gateway.reconcilePending(undefined, { allowPaused: true, readyOnly: true, channelIds: [id],
-          qualifiedThread: { channel: attempt.channel, binding: entry.binding } });
-        return;
+      if (isThreadDeadline(current)) return finish(attempt.deadlineReached ? tryEnd.deadline : tryEnd.defer);
+      if (isInterruptedRetryBoundary(current)) return finish(tryEnd.defer);
+      const fetchState = current.state === THREAD_STATES.PENDING ? THREAD_STATES.UNAVAILABLE : current.state;
+      if (isRetryableFetchBoundary(fetchState, current.detail)) {
+        return finish(tryEnd.handOff, new Error(current.detail));
       }
-      const current = state.getThreadEnrollment(id);
-      if (!attempt.deadlineReached || !eligible(current, entry.binding)) {
-        entries.delete(id);
-        if (!isThreadDeadline(current) && isRetryableFetchBoundary(current?.state, current?.detail)) {
-          gateway.handOffFailedRecovery('thread recovery', epoch, [id], undefined, new Error(current.detail));
-        } else retryPendingThread(gateway, id);
-        return;
-      }
-      entry.attempts += 1;
-      entry.due = startedAt + refusalDelay(entry.attempts);
-      const count = `${entry.attempts}/${REFUSAL_RETURN_DEADLINE_LIMIT}`;
-      const next = entry.attempts === REFUSAL_RETURN_DEADLINE_LIMIT
-        ? `Automatic retries ended. Run recover --intake-channel-id ${id}.`
-        : `Next try at ${new Date(entry.due).toISOString()}.`;
-      log(`Thread ${id} recovery deadline (${count}). ${next}`);
+      // Explicit recovery cleared the pending detail and owns the next read through the wake.
+      return finish(current.state === THREAD_STATES.PENDING && current.detail ? tryEnd.pending : tryEnd.closed);
+    } catch (error) {
+      finish(tryEnd.defer);
+      throw error;
     } finally {
       controller.abort();
       entry.running = null;
@@ -152,7 +183,7 @@ function createThreadDeadlineRetry(gateway, wait, report) {
 
   function transportChanged() {
     if (!online() && (gateway.started || !gateway.starting || gateway.stopping)) {
-      for (const id of entries.keys()) remove(id);
+      for (const [id, entry] of entries) finishTry(id, entry, tryEnd.closed);
       publish();
     }
     arm();

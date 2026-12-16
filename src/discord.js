@@ -823,7 +823,7 @@ class DiscordGateway {
   }
 
   noteThreadBoundaryTransition(previous, updated) {
-    this.threadDeadlineRetry.observe(updated);
+    this.threadDeadlineRetry.observe(updated, previous);
     if (updated?.state === THREAD_STATES.UNAVAILABLE && (previous?.state !== updated.state || previous?.detail !== updated.detail)) {
       this.refusedThreadRecovery.refresh();
     }
