@@ -3,6 +3,11 @@
 const { randomUUID } = require('node:crypto');
 const TOWN_HALL_POSITION_KEY = 'operator-town-hall:position';
 
+function assertNotTownHall(state, channelId, BindingError) {
+  const room = state.db.prepare("SELECT value FROM config WHERE key='townHallChannelId'").get();
+  if (room?.value === channelId) throw new BindingError('channel is configured as the town hall');
+}
+
 function createConfigurationHandlers({ assertText, BindingError }) { function setConfig(values) {
     const allowed = ['operatorId', 'guildId', 'secretFile', 'codexCategoryId', 'claudeCategoryId'];
     const current = this.getConfig();
@@ -54,4 +59,4 @@ function requireConfig() {
       if (!config[key]) throw new BindingError(`surface is not configured: missing ${key}`);
     }
     return config;
-  } return { setConfig, getConfig, requireConfig }; } module.exports = { createConfigurationHandlers, TOWN_HALL_POSITION_KEY };
+  } return { setConfig, getConfig, requireConfig }; } module.exports = { createConfigurationHandlers, TOWN_HALL_POSITION_KEY, assertNotTownHall };

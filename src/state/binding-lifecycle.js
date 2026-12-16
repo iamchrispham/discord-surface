@@ -2,6 +2,7 @@
 
 const path = require('node:path');
 const { READINESS_RECEIPT_KIND, isExactReadinessRepeat, newestFenceReceipt } = require('./readiness-receipts');
+const { assertNotTownHall } = require('./configuration');
 const { OUT_OF_RANGE_ROWS, rowsListingOutOfRange } = require('./out-of-range-rows');
 const { endTownHallHoldsForBinding, TOWN_HALL_HOLD_END } = require('../../dist/state/town-hall-journal/held-children');
 const { listHeldThreads, settleHeldThread } = require('../../dist/state/thread-enrollment/held-messages');
@@ -85,7 +86,7 @@ function createBindingLifecycleHandlers({
       if (!qualifiedCoverageId(intakeCutoff)) throw persistenceRefusal(BindingError, ADOPTION_REFUSAL_DETAILS.PARENT_CUTOFF);
       const createdAt = now();
       return this.transaction(() => {
-        if (this.getConfig().townHallChannelId === input.channelId) throw new BindingError('channel is configured as the town hall');
+        assertNotTownHall(this, input.channelId, BindingError);
         if (this.getBinding(input.channelId)) throw new BindingError('channel is already bound; use rebind after work drains');
         if (this.db.prepare('SELECT 1 FROM thread_enrollments WHERE thread_id=? AND active=1').get(input.channelId)) {
           throw new BindingError('thread channel is already enrolled');
@@ -160,7 +161,7 @@ function createBindingLifecycleHandlers({
       if (existing.conductorId && existing.provider !== input.provider) throw new BindingError('conductor provider changes require an explicit handoff');
       const generation = existing.generation + 1;
       return this.transaction(() => {
-        if (this.getConfig().townHallChannelId === channelId) throw new BindingError('channel is configured as the town hall');
+        assertNotTownHall(this, channelId, BindingError);
         if (this.db.prepare('SELECT 1 FROM thread_enrollments WHERE thread_id=? AND active=1').get(channelId)) {
           throw new BindingError('thread channel is already enrolled');
         }

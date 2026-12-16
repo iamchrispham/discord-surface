@@ -896,7 +896,10 @@ class DiscordGateway {
     this.refusedThreadRecovery.transportChanged();
     this.townHallHoldRecovery.transportChanged();
     if (this.canSendDeliveryNotice()) {
-      if (!wasReady) this.answerNotices.refresh(true);
+      if (!wasReady) {
+        this.answerNotices.refresh(true);
+        this.operatorTownHall.recover();
+      }
       this.notSubmittedFollowUp.schedule.arm(Date.now());
       this.reconnectThreadDiscovery.wake();
     } else {
@@ -1130,6 +1133,7 @@ class DiscordGateway {
   }
 
   async catchUpLiveIntake(message, { recoveryPolicy } = {}) {
+    if (this.operatorTownHall.accept(message)) return;
     const route = this.state.getMessageRoute(message?.channelId);
     if (!route?.binding.active) return HANDOFF_NOT_RUN;
     const channelIds = [...new Set([route.binding.channelId, message.channelId])];
