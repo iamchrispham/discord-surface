@@ -51,16 +51,30 @@ async function addTicketThreadOperator(client, thread, operatorId, { PermissionF
       throw new Error(localDeadline);
     }
   };
+  const checkMembership = async () => {
+    request = REQUEST.MEMBER;
+    try {
+      return await isOperatorMember(thread, operatorId);
+    } catch (error) {
+      const read = caughtReader(error);
+      if (!isPassingMembershipReadFailure(error, read)) throw error;
+      membershipReadFailure = { cause: error, reason: `Could not check operator membership (${caughtMessage(error, read)}).` };
+      return undefined;
+    }
+  };
 
   try {
     return await waitForRecoveryOperation(async () => {
-      request = REQUEST.MEMBER;
-      if (await isOperatorMember(thread, operatorId)) return result(OPERATOR_MEMBERSHIP.ALREADY_MEMBER);
+      if (await checkMembership()) return result(OPERATOR_MEMBERSHIP.ALREADY_MEMBER);
 
       signal.throwIfAborted();
       request = REQUEST.THREAD;
       thread = await client.channels.fetch(thread.id, { force: true });
       if (!thread) return notAdded('Discord did not return the ticket thread. Open the ticket again to check.');
+      if (membershipReadFailure && thread.archived !== false) {
+        request = REQUEST.MEMBER;
+        throw membershipReadFailure.cause;
+      }
       const permissions = thread.permissionsFor?.(client.user);
       if (!permissions?.has(PermissionFlagsBits.SendMessagesInThreads)) {
         return notAdded('Adding the operator to the thread requires the Send Messages in Threads permission');
@@ -79,21 +93,14 @@ async function addTicketThreadOperator(client, thread, operatorId, { PermissionF
           return notAdded('Discord did not confirm the thread reopened. The thread may or may not be active. Open the ticket again to check.');
         }
         thread = reopened;
-        request = REQUEST.MEMBER;
-        try {
-          if (await isOperatorMember(thread, operatorId)) return result(OPERATOR_MEMBERSHIP.ALREADY_MEMBER);
-        } catch (error) {
-          const read = caughtReader(error);
-          if (!isPassingMembershipReadFailure(error, read)) throw error;
-          membershipReadFailure = `Could not check operator membership (${caughtMessage(error, read)}).`;
-        }
+        if (await checkMembership()) return result(OPERATOR_MEMBERSHIP.ALREADY_MEMBER);
       }
       assertCurrent('add');
       request = REQUEST.ADD;
       await thread.members.add(operatorId);
       if (membershipReadFailure) {
         return result(OPERATOR_MEMBERSHIP.ADD_SENT,
-          `${membershipReadFailure} Discord confirmed the add request. Membership before the add is unknown.`);
+          `${membershipReadFailure.reason} Discord confirmed the add request. Membership before the add is unknown.`);
       }
       return result(OPERATOR_MEMBERSHIP.ADDED);
     }, signal, deadline);
@@ -104,7 +111,7 @@ async function addTicketThreadOperator(client, thread, operatorId, { PermissionF
 
     if (signal.aborted) {
       if (request === REQUEST.ADD) {
-        const priorRead = membershipReadFailure ? `${membershipReadFailure} ` : '';
+        const priorRead = membershipReadFailure ? `${membershipReadFailure.reason} ` : '';
         throw new Error(`${priorRead}${caughtMessage(error)}. The add request was sent, and ${REQUEST_OUTCOME[REQUEST.ADD]}.${reopenDetail}`,
           { cause: error });
       }
@@ -128,7 +135,7 @@ async function addTicketThreadOperator(client, thread, operatorId, { PermissionF
     if (membershipReadFailure && request === REQUEST.ADD) {
       const uncertain = typeof status !== 'number' || (status >= 500 && status < 600);
       const outcome = uncertain ? ` As a result, ${REQUEST_OUTCOME[REQUEST.ADD]}.` : '';
-      return notAdded(`${membershipReadFailure} The add failed (${message}).${outcome}`);
+      return notAdded(`${membershipReadFailure.reason} The add failed (${message}).${outcome}`);
     }
     if (typeof status === 'number' && !(status >= 500 && status < 600)) return notAdded(message);
     const detail = typeof status === 'number' ? 'Discord returned a server error' : 'No answer from Discord';

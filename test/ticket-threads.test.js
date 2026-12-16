@@ -475,9 +475,12 @@ test('M3 opening the ticket again asks Discord and adds the operator only when t
 
 test('M4 an add that cannot happen leaves the thread created, recorded and enrolled, and the result says why', async t => {
   const f = fixture(t);
-  const assertOpenedWithout = (opened, ticket, reason) => {
+  const assertRecorded = (opened, ticket) => {
     assert.equal(f.state.getThreadEnrollment(opened.threadId).active, true);
     assert.equal(findTicketThread(f.state, '1000', ticket).threadId, opened.threadId);
+  };
+  const assertOpenedWithout = (opened, ticket, reason) => {
+    assertRecorded(opened, ticket);
     assert.equal(opened.operatorMembership.status, OPERATOR_MEMBERSHIP.NOT_ADDED);
     assert.match(opened.operatorMembership.reason, reason);
   };
@@ -491,13 +494,81 @@ test('M4 an add that cannot happen leaves the thread created, recorded and enrol
   const fetch = f.memberApi.fetch;
   f.memberApi.fetch = async () => { throw Object.assign(new Error('Internal Server Error'), { status: 500 }); };
   const unanswered = await threadOpen(f.args({ ticket: 'MOB-665' }), f.deps);
-  assertOpenedWithout(unanswered, 'MOB-665', /Internal Server Error/);
+  assertRecorded(unanswered, 'MOB-665');
+  assert.deepEqual(f.memberAdds, [{ threadId: unanswered.threadId, userId: 'operator' }]);
+  assert.equal(unanswered.operatorMembership.status, OPERATOR_MEMBERSHIP.ADD_SENT);
+  assert.equal(unanswered.operatorMembership.reopen, 'not-attempted');
+  assert.match(unanswered.operatorMembership.reason, /Internal Server Error.*Membership before the add is unknown/);
   f.memberApi.fetch = fetch;
-  assert.equal(f.memberAdds.length, 0, 'a check that failed is not read as "not a member"');
 
   f.grants.threadSend = false;
   assertOpenedWithout(await threadOpen(f.args({ ticket: 'MOB-664' }), f.deps), 'MOB-664', /Send Messages in Threads/);
-  assert.equal(f.memberAdds.length, 0);
+  assert.deepEqual(f.memberAdds, [{ threadId: unanswered.threadId, userId: 'operator' }]);
+});
+
+test('#784 a first 503 on an active thread sends the add without reopening', async t => {
+  const f = fixture(t);
+  const thread = f.makeThread('4901', '1000', 'T-784');
+  f.memberApi.fetch = async () => { throw Object.assign(new Error('Membership read unavailable'), { status: 503 }); };
+
+  const opened = await threadOpen(f.args({ ticket: 'T-784' }), f.deps);
+
+  assert.equal(opened.threadId, thread.id);
+  assert.deepEqual(f.memberAdds, [{ threadId: thread.id, userId: 'operator' }]);
+  assert.deepEqual(f.archives, []);
+  assert.equal(opened.operatorMembership.status, OPERATOR_MEMBERSHIP.ADD_SENT);
+  assert.equal(opened.operatorMembership.reopen, 'not-attempted');
+  assert.match(opened.operatorMembership.reason, /Membership read unavailable.*Membership before the add is unknown/);
+});
+
+test('#784 a first 403 on an active thread sends no add', async t => {
+  const f = fixture(t);
+  f.memberApi.fetch = async () => { throw Object.assign(new Error('Missing Access'), { status: 403 }); };
+
+  const opened = await threadOpen(f.args({ ticket: 'T-784' }), f.deps);
+
+  assert.deepEqual(f.memberAdds, []);
+  assert.deepEqual(f.archives, []);
+  assert.deepEqual(opened.operatorMembership, {
+    status: OPERATOR_MEMBERSHIP.NOT_ADDED, reopen: 'not-attempted', reason: 'Missing Access'
+  });
+});
+
+test('#784 a first read failure sends no write if the refreshed thread is archived', async t => {
+  const f = fixture(t);
+  const thread = f.makeThread('4901', '1000', 'T-784');
+  f.memberApi.fetch = async () => { throw Object.assign(new Error('Membership read unavailable'), { status: 503 }); };
+  const fetchChannel = f.client.channels.fetch;
+  f.client.channels.fetch = async (id, options) => {
+    if (id === thread.id && options?.force && f.memberChecks.length === 1) thread.archived = true;
+    return fetchChannel(id, options);
+  };
+
+  const opened = await threadOpen(f.args({ ticket: 'T-784' }), f.deps);
+
+  assert.equal(thread.archived, true);
+  assert.deepEqual(f.archives, []);
+  assert.deepEqual(f.memberAdds, []);
+  assert.equal(opened.operatorMembership.status, OPERATOR_MEMBERSHIP.NOT_ADDED);
+  assert.equal(opened.operatorMembership.reopen, 'not-attempted');
+});
+
+test('#784 reports both failures when the first active read and the add fail', async t => {
+  const f = fixture(t);
+  f.memberApi.fetch = async () => { throw Object.assign(new Error('Membership read unavailable'), { status: 503 }); };
+  const requests = [];
+  f.memberApi.add = async (threadId, userId) => {
+    requests.push({ threadId, userId });
+    throw Object.assign(new Error('Missing Access'), { status: 403 });
+  };
+
+  const opened = await threadOpen(f.args({ ticket: 'T-784' }), f.deps);
+
+  assert.deepEqual(requests, [{ threadId: opened.threadId, userId: 'operator' }]);
+  assert.equal(f.threadMembers.has(opened.threadId), false);
+  assert.equal(opened.operatorMembership.status, OPERATOR_MEMBERSHIP.NOT_ADDED);
+  assert.equal(opened.operatorMembership.reopen, 'not-attempted');
+  assert.match(opened.operatorMembership.reason, /Membership read unavailable.*add failed.*Missing Access/i);
 });
 
 test('M4 an add whose answer is lost says the operator may be a member, and the next open finds the member', async t => {

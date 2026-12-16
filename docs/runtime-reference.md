@@ -366,7 +366,9 @@ bound channel.
 
 Discord lists a thread in a person's channel list only when they are a member of it, so once the
 thread is recorded and enrolled the command adds the operator as a member. It first asks Discord
-whether the operator already is one, so a repeat open adds nobody twice. The command posts nothing
+whether the operator already is one and skips the add when Discord confirms membership.
+If the first read fails temporarily and the thread is active, the command sends the add.
+If Discord refuses the read, the command sends no add. The command posts nothing
 itself. Discord writes one notice in the thread for the add, and intake refuses it like any other
 bot message, so it never reaches the session. The printed result carries `operatorMembership`,
 whose `status` is `added`, `add-sent`, `already-member` or `not-added`. The `reason` for
@@ -380,7 +382,8 @@ To bring a ticket thread opened earlier into line, open its ticket again. If the
 archived and Discord confirms the operator is missing, the command reopens it, checks membership
 again and adds the operator if they are still missing or the second read fails temporarily.
 If Discord refuses the second read, the command sends no add. An archived thread stays archived when
-the operator is already a member or the first membership read fails. An open typically comes just
+the operator is already a member or the first membership read fails. If that first read fails,
+the operator is not added until the ticket is opened again. An open typically comes just
 before a post that would reactivate the thread, so the operator can join before that first post.
 Reopening moves the ticket out of the archived list and keeps it active even if the add fails or
 the session stops before posting. It stays active until archived again. A successful repair
