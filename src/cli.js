@@ -402,7 +402,7 @@ function status(args) {
         ...uncertainty, ...(answerDelivery ? { answerDelivery } : {}) });
     }
     const { config, readiness, bindings, held, heldSessions, releasedUncertain, endedFailureNotices,
-      failedDeletedDecisionAnswers, endedDeletedDecisionAnswers, window, messages, receipts, courierDeliveries } = state.statusHistory({ all: args.all === true });
+      failedDeletedDecisionAnswers, endedDeletedDecisionAnswers, setAsideMessages, window, messages, receipts, courierDeliveries } = state.statusHistory({ all: args.all === true });
     const { listUnfinishedTownHalls } = require('../dist/state/town-hall-journal/progress');
     const { StateCorruptError, discordNonce } = require('./state');
     const townHallBroadcasts = listUnfinishedTownHalls({ StateCorruptError, BindingError, discordNonce }, state, MESSAGE_STATES, Date.now());
@@ -410,7 +410,7 @@ function status(args) {
     print({ config, gateway: state.gatewayStatusWithConnectionReport(runtime), readiness, bindings, held, heldSessions,
       ...(releasedUncertain ? { releasedUncertain } : {}), endedFailureNotices,
       ...(failedDeletedDecisionAnswers ? { failedDeletedDecisionAnswers } : {}),
-      ...(endedDeletedDecisionAnswers ? { endedDeletedDecisionAnswers } : {}), window, messages, receipts, courierDeliveries,
+      ...(endedDeletedDecisionAnswers ? { endedDeletedDecisionAnswers } : {}), setAsideMessages, window, messages, receipts, courierDeliveries,
       ...(townHallBroadcasts.length ? { townHallBroadcasts } : {}) });
   }
   finally { state.close(); }
