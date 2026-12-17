@@ -21,26 +21,33 @@ const COURIER_HISTORY = Object.freeze({
   CLAIMED: { status: COURIER_DELIVERY_STATUSES.FORWARD_CLAIMED },
   RETIRED_NO_DIRECT: { status: COURIER_DELIVERY_STATUSES.RETIRED, direct: 'none' },
   RETIRED_DIRECT_UNDER_WAY: { status: COURIER_DELIVERY_STATUSES.RETIRED, direct: 'under way' },
+  RETIRED_DIRECT_UNKNOWN: { status: COURIER_DELIVERY_STATUSES.RETIRED, direct: 'unknown' },
   RETIRED_DIRECT_WRITTEN: { status: COURIER_DELIVERY_STATUSES.RETIRED, direct: 'written' },
   RETIRED_DIRECT_NOT_WRITTEN: { status: COURIER_DELIVERY_STATUSES.RETIRED, direct: 'not written' }
 });
 
 function* combinations() {
   for (const state of Object.values(S)) for (const bindingCurrent of BOTH) for (const acknowledged of BOTH)
-    for (const parentReady of BOTH) for (const routeReady of BOTH) for (const failedWrite of BOTH)
+    for (const parentReady of BOTH) for (const routeReady of BOTH) for (const listedNotSubmitted of BOTH)
       for (const behind of BOTH) for (const courier of Object.keys(COURIER_HISTORY)) {
-        yield { state, bindingCurrent, acknowledged, parentReady, routeReady, failedWrite, behind, courier };
+        yield { state, bindingCurrent, acknowledged, parentReady, routeReady, listedNotSubmitted, behind, courier };
       }
 }
 
 // Why the store can never hold a combination, or null when it can.
 function impossible(row) {
-  const { direct } = COURIER_HISTORY[row.courier];
+  const { status, direct } = COURIER_HISTORY[row.courier];
   if (row.routeReady && !row.parentReady) return 'a route reads ready only while its parent binding is ready';
+  if (row.behind && row.state !== S.ACCEPTED) return 'the walk counts a delivery behind earlier work only while accepted';
+  if (row.listedNotSubmitted && row.state !== S.ACCEPTED) return 'the walk lists not_submitted only for an accepted delivery';
+  if (row.state === S.ACCEPTED && status && !row.listedNotSubmitted) {
+    return 'the walk lists an accepted delivery with a courier attempt as not_submitted';
+  }
   if (direct === 'under way' && row.state !== S.DISPATCHING) return 'a direct write under way is the dispatching state';
+  if (direct === 'unknown' && row.state !== S.UNCERTAIN) return 'a direct write with no answer is the uncertain state';
   if (direct === 'written' && !AFTER_A_WRITE.includes(row.state)) return 'a recorded direct write leaves submitted or a later state';
-  if (direct === 'not written' && row.state !== S.DISPATCH_FAILED && !(row.state === S.ACCEPTED && row.failedWrite)) {
-    return 'an unwritten direct dispatch leaves accepted with its not-submitted record, or dispatch_failed';
+  if (direct === 'not written' && ![S.ACCEPTED, S.DISPATCH_FAILED, S.UNCERTAIN].includes(row.state)) {
+    return 'a direct dispatch that did not write leaves accepted, dispatch_failed, or uncertain after an unknown write';
   }
   if (direct === 'none' && ![S.ACCEPTED, S.REJECTED, S.DISPATCH_FAILED].includes(row.state)) {
     return 'retirement returns the message to accepted, and only a dispatch or a rejection moves it on';
@@ -63,7 +70,7 @@ function storeFor(row) {
 }
 
 function wordFor(row) {
-  const hold = { reason: row.failedWrite ? 'not_submitted' : null, behind: row.behind };
+  const hold = { reason: row.listedNotSubmitted ? 'not_submitted' : null, behind: row.behind };
   return deliveryWaitFor(deliveryWaitFacts(storeFor(row), { id: '30301', state: row.state }, hold));
 }
 
@@ -88,6 +95,8 @@ function invariantFailures(row, word) {
   check(7, !row.acknowledged || word !== DELIVERY_WAIT.NOT_WRITTEN);
   check(8, word !== DELIVERY_WAIT.HELD_BEHIND_EARLIER_WORK || (row.state === S.ACCEPTED && row.behind));
   check(9, word === null || Object.values(DELIVERY_WAIT).includes(word));
+  check(10, !(row.state === S.ACCEPTED && row.listedNotSubmitted && !row.acknowledged && !claimed && !readinessRefused) ||
+    word === DELIVERY_WAIT.NOT_WRITTEN);
   return failures;
 }
 
@@ -95,9 +104,11 @@ test('every real combination of delivery state and stored fact gives a word that
   const broken = [];
   const reached = new Set();
   const byReason = new Map();
+  let total = 0;
   let real = 0;
   let impossibleCount = 0;
   for (const row of combinations()) {
+    total++;
     const reason = impossible(row);
     if (reason) {
       impossibleCount++;
@@ -113,16 +124,18 @@ test('every real combination of delivery state and stored fact gives a word that
   assert.deepEqual(broken.slice(0, 5), [], `${broken.length} combinations break an invariant`);
   assert.deepEqual([...reached].filter(Boolean).sort(), Object.values(DELIVERY_WAIT).sort());
   const page = fs.readFileSync(TABLE, 'utf8');
-  assert.ok(page.includes(`${real} real combinations`) && page.includes(`${impossibleCount} impossible`),
-    `the table page states ${real} real and ${impossibleCount} impossible combinations`);
+  assert.ok(page.includes(`${total} in all`) && page.includes(`${real} real combinations`) &&
+    page.includes(`${impossibleCount} impossible`),
+    `the table page states ${total} in all, ${real} real and ${impossibleCount} impossible combinations`);
   const listed = page.split('## Impossible combinations')[1].split('\n## ')[0].match(/\| (\d+) \|$/gm)
     .map(cell => Number(cell.slice(2, -2)));
-  assert.deepEqual(listed.sort((a, b) => a - b), [...byReason.values()].sort((a, b) => a - b));
+  assert.deepEqual(listed.sort((a, b) => a - b), [...byReason.values()].sort((a, b) => a - b),
+    JSON.stringify([...byReason]));
 });
 
 test('a direct write after a retired courier attempt reads waiting_for_pickup', () => {
   const row = { state: S.SUBMITTED, bindingCurrent: true, acknowledged: false, parentReady: true, routeReady: true,
-    failedWrite: false, behind: false, courier: 'RETIRED_DIRECT_WRITTEN' };
+    listedNotSubmitted: false, behind: false, courier: 'RETIRED_DIRECT_WRITTEN' };
   assert.equal(impossible(row), null);
   assert.equal(wordFor(row), DELIVERY_WAIT.WAITING_FOR_PICKUP);
 });
