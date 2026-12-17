@@ -14,8 +14,9 @@ const { ClaudeProvider, waitForReply } = require('../src/native');
 const { ClaudeChannel } = require('../src/claude-channel');
 const { ADVERTISED_LISTENER_CAPABILITIES } = require('../dist/claude/listener-capabilities');
 const { recordNativeAcknowledgment } = require('../src/acknowledgment');
-const { main } = require('../src/cli');
+const { main, openState } = require('../src/cli');
 const { REOFFER_RECEIPT_KINDS } = require('../src/cli/claude-submitted-reoffer');
+const { createPeerService } = require('../src/peer/service');
 const { createPickupOverdueReply } = require('../src/discord/pickup-overdue-reply');
 const { beginPickupOverdueReply, recordPickupOverdueReplyOutcome } = require('../src/state/pickup-overdue');
 
@@ -334,4 +335,101 @@ test('status prints the overdue ending without store flags', async t => {
   }
   const [hold] = JSON.parse(chunks[0]).heldSessions;
   assert.deepEqual([hold.reason, hold.endsWith], ['pickup_overdue', 'pickup_or_session_reply']);
+});
+
+const PEER_SOURCE = '33333333-3333-4333-8333-333333333333';
+const PEER_KEY = 'pickup-overdue-99';
+const REQUEST = '30301';
+const EARLIER = '30300';
+const TOKEN = 'scratch-signing-key';
+
+function bindWithThread(state, dir, provider, nativeId, channelId, threadId) {
+  state.bind({ guildId: '100', channelId, provider, nativeId, workspace: dir,
+    ...(provider === 'claude' ? { endpoint: path.join(dir, 'unused.sock') } : { sessionRoot: path.join(dir, 'sessions') }),
+    conductorId: `${provider}-conductor`, repoKey: `github.com/example/${provider}` }, { intakeCutoff: '100' });
+  state.markIntakeBoundary(channelId, 'ready', 'history covered');
+  const binding = state.setBindingReadiness(channelId, 'ready', 'ready', state.getBinding(channelId));
+  state.enrollThread({ threadId, parentChannelId: channelId, guildId: '100', adoptionCutoff: '100' }, binding);
+  state.setThreadBaseline(threadId, '100', binding);
+  state.markThreadBoundary(threadId, 'ready', 'ready', null, null, binding);
+}
+
+// A request another session sent with peer_send to a listener session's thread, and the reply owner checking that store.
+async function peerFixture(t, { earlier = false } = {}) {
+  t.mock.timers.enable({ apis: ['Date'], now: START });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pickup-overdue-99-peer-'));
+  const { state } = openState({ 'state-dir': dir, db: path.join(dir, 'state.sqlite') }, { machineIdReader: () => 'pickup-overdue-99' });
+  t.after(() => {
+    state.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  state.setConfig({ guildId: '100', operatorId: '900', secretFile: path.join(dir, 'unused') });
+  bindWithThread(state, dir, 'codex', PEER_SOURCE, '101', '102');
+  bindWithThread(state, dir, 'claude', NATIVE_ID, '201', '202');
+  const submit = id => {
+    assert.equal(state.claimDispatch(id).claimed, true);
+    state.markSubmitted(id, null, null, LISTENER);
+  };
+  if (earlier) {
+    assert.equal(state.acceptDiscordMessage({ id: EARLIER, guildId: '100', channelId: '201', authorId: '900', isBot: false,
+      content: 'earlier operator request' }, { ready: true }).accepted, true);
+    submit(EARLIER);
+  }
+  let wire;
+  const fetchImpl = async (_url, init) => {
+    if (init.method === 'GET') return Response.json({ id: '202', guild_id: '100' });
+    wire = await init.body.get('files[0]').text();
+    return Response.json({ id: REQUEST });
+  };
+  const peer = createPeerService({ state, stateDir: dir, provider: 'codex', token: TOKEN, fetchImpl,
+    callerDependencies: { environment: { CODEX_THREAD_ID: PEER_SOURCE } } });
+  assert.equal((await peer.send({ peer: { conductorId: 'claude-conductor' }, dedupe_key: PEER_KEY,
+    text: 'Which release contains the change?' })).status, 'sent');
+  const accepted = state.acceptDiscordMessage({ id: REQUEST, guildId: '100', channelId: '202', authorId: '901', isBot: true,
+    content: wire }, { agentToken: TOKEN });
+  assert.equal(accepted.accepted, true, JSON.stringify(accepted));
+  if (!earlier) submit(REQUEST);
+  const posted = [];
+  const work = [];
+  const owner = createPickupOverdueReply({ state, canSend: () => true, track: promise => work.push(promise),
+    async send(message) { posted.push(message.id); return { id: `reply-${message.id}` }; } });
+  const hold = id => state.statusHistory().heldSessions.find(row => row.messageId === id)?.reason ?? null;
+  return {
+    posted,
+    async at(seconds) {
+      t.mock.timers.setTime(START + seconds * 1000);
+      owner.check();
+      await Promise.all(work);
+      const [delivery] = (await peer.result(PEER_KEY)).deliveries;
+      const earlierWait = earlier ? state.deliveryWait(state.getMessage(EARLIER)) : undefined;
+      return { age: delivery.ageSeconds, word: delivery.waitReason, hold: hold(REQUEST),
+        ...(earlier ? { earlierWord: earlierWait, earlierHold: hold(EARLIER) } : {}) };
+    }
+  };
+}
+
+test('a peer request to a listener session reads waiting_for_pickup with its age past 300 s, and never gets the reply', async t => {
+  const f = await peerFixture(t);
+  const seen = [];
+  for (const seconds of [299, 301, 450, 599, 1800]) seen.push(await f.at(seconds));
+  assert.deepEqual(seen, [
+    { age: 299, word: 'waiting_for_pickup', hold: 'sent_not_acknowledged' },
+    { age: 301, word: 'waiting_for_pickup', hold: 'pickup_overdue' },
+    { age: 450, word: 'waiting_for_pickup', hold: 'pickup_overdue' },
+    { age: 599, word: 'waiting_for_pickup', hold: 'pickup_overdue' },
+    { age: 1800, word: 'waiting_for_pickup', hold: 'pickup_overdue' }
+  ]);
+  assert.deepEqual(f.posted, [], 'a request from another session never gets the reply');
+});
+
+test('a peer request behind an overdue operator message reads held_behind_earlier_work before and after its reply', async t => {
+  const f = await peerFixture(t, { earlier: true });
+  const seen = [];
+  for (const seconds of [299, 301, 1800]) seen.push({ ...await f.at(seconds), posted: [...f.posted] });
+  const waiting = { word: 'held_behind_earlier_work', hold: null, earlierWord: 'waiting_for_pickup' };
+  assert.deepEqual(seen, [
+    { age: 299, ...waiting, earlierHold: 'sent_not_acknowledged', posted: [] },
+    { age: 301, ...waiting, earlierHold: 'pickup_overdue', posted: [EARLIER] },
+    { age: 1800, ...waiting, earlierHold: 'pickup_overdue', posted: [EARLIER] }
+  ]);
 });
