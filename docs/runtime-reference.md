@@ -3076,22 +3076,28 @@ Each delivery of the caller's own request in `peer_result` has two more fields. 
 the number of seconds since the target's adapter accepted the delivery. `waitReason` says why the
 target session has not picked it up yet. It is `null` once the session has acknowledged or
 completed the delivery, and for a delivery that ended without pickup, such as `dispatch_failed`,
-whose `state` already says how it ended. Otherwise it is one of three words:
+whose `state` already says how it ended. Otherwise it is one of five words. Each comes from the
+same rule that fills `heldSessions` in `status` on the target's machine, so the two cannot
+disagree, and each names the row `status` shows for the same delivery:
 
 - `waiting_for_pickup`: the adapter wrote the request to the session, and the session has not
-  acknowledged it yet.
+  acknowledged it yet. `status` lists it as `sent_not_acknowledged`.
 - `held_behind_earlier_work`: the adapter is holding the request until the session finishes
-  earlier work it was given. The sender is not told what that work is or how much there is.
-- `not_written`: the adapter has no confirmed write of the request to the session. A write failed
-  before it reached the session, the outcome of a write is unknown, the route is not ready, or
-  the write has not started yet.
+  earlier work it was given. `status` counts it in the earlier hold's `waiting`. The sender is not
+  told what that work is or how much there is.
+- `not_written`: the request is known not to have been written to the session. A write failed
+  before it reached the session, which `status` lists as `not_submitted`, or the write has not
+  started yet and `status` lists nothing for it.
+- `write_unknown`: the adapter tried to write the request and does not know whether the write
+  reached the session. `status` lists it as `uncertain_delivery`, or under `releasedUncertain`
+  once an operator released that hold. The session may or may not have the request, so check with
+  the session before sending it again.
+- `route_not_ready`: the request waits because the route to the target session is not ready.
+  `status` lists it as `thread_not_ready`.
 
-The word comes from the same rule that fills `heldSessions` in `status` on the target's machine,
-so the two cannot disagree. `waiting_for_pickup` is a delivery listed there as
-`sent_not_acknowledged`. `held_behind_earlier_work` is one counted in another hold's `waiting`.
-`not_written` is one listed as `not_submitted`, `uncertain_delivery` or `thread_not_ready`, or an
-unfinished one that no hold covers, such as a write that has not started. That `status` says
-which, and how the hold ends. A result coming back to the caller carries neither field.
+A request that has a hold of its own reads that hold's word, even when it also waits behind
+earlier work. `status` on the target's machine says how each hold ends. A result coming back to
+the caller carries neither field.
 
 The adapter cannot know that a session dropped a request it had already queued. Such a request
 keeps reading `waiting_for_pickup` while its age grows, the same as one the session has not reached

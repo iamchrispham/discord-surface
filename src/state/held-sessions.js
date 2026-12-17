@@ -18,17 +18,25 @@ const HOLD_REASON = Object.freeze({
 const DELIVERY_WAIT = Object.freeze({
   WAITING_FOR_PICKUP: 'waiting_for_pickup',
   HELD_BEHIND_EARLIER_WORK: 'held_behind_earlier_work',
-  NOT_WRITTEN: 'not_written'
+  NOT_WRITTEN: 'not_written',
+  WRITE_UNKNOWN: 'write_unknown',
+  ROUTE_NOT_READY: 'route_not_ready'
 });
 
-// Only a confirmed write waits for pickup, so an unknown write or an unready route reads as not written.
+// A reply in progress means the session already took the message, so it waits for nothing.
 const DELIVERY_WAIT_FOR_HOLD = Object.freeze({
   [HOLD_REASON.SENT]: DELIVERY_WAIT.WAITING_FOR_PICKUP,
   [HOLD_REASON.NOT_SUBMITTED]: DELIVERY_WAIT.NOT_WRITTEN,
-  [HOLD_REASON.UNCERTAIN]: DELIVERY_WAIT.NOT_WRITTEN,
-  [HOLD_REASON.THREAD]: DELIVERY_WAIT.NOT_WRITTEN,
+  [HOLD_REASON.UNCERTAIN]: DELIVERY_WAIT.WRITE_UNKNOWN,
+  [HOLD_REASON.THREAD]: DELIVERY_WAIT.ROUTE_NOT_READY,
   [HOLD_REASON.REPLYING]: null
 });
+
+// An uncertain row whose hold was released leaves the list, but its write is still unknown.
+function unlistedDeliveryWait(message, behind) {
+  if (behind) return DELIVERY_WAIT.HELD_BEHIND_EARLIER_WORK;
+  return message.state === MESSAGE_STATES.UNCERTAIN ? DELIVERY_WAIT.WRITE_UNKNOWN : DELIVERY_WAIT.NOT_WRITTEN;
+}
 
 function holdDetails(state, message, notSubmitted) {
   const { id, state: phase, updatedAt } = message;
@@ -86,7 +94,7 @@ function walkHeldSessions(state, messages, notSubmitted, decoded, compareDiscord
       const behind = Boolean(predecessor) && message.state === MESSAGE_STATES.ACCEPTED;
       if (behind) predecessor.waiting++;
       if (!hold || (hold.reason === HOLD_REASON.THREAD && threadHold)) {
-        deliveryWaits.set(message.id, behind ? DELIVERY_WAIT.HELD_BEHIND_EARLIER_WORK : DELIVERY_WAIT.NOT_WRITTEN);
+        deliveryWaits.set(message.id, unlistedDeliveryWait(message, behind));
         continue;
       }
       deliveryWaits.set(message.id, DELIVERY_WAIT_FOR_HOLD[hold.reason]);

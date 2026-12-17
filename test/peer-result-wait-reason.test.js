@@ -26,10 +26,14 @@ const REQUEST_TEXT = 'Which release contains the change?';
 const TOKEN = 'scratch-signing-key';
 const MINUTES = [1, 10, 30];
 
-// Four ways a request sits without pickup, and two controls that were picked up.
+// The ways a request sits without pickup, and two controls that were picked up.
 const MODES = Object.freeze({
-  BUSY: 'busy', LOST: 'lost', HELD: 'held', UNWRITTEN: 'unwritten', PICKED_UP: 'picked-up', COMPLETED: 'completed'
+  BUSY: 'busy', LOST: 'lost', HELD: 'held', UNWRITTEN: 'unwritten', WRITE_UNKNOWN: 'write-unknown',
+  WRITE_UNKNOWN_RELEASED: 'write-unknown-released', ROUTE_NOT_READY: 'route-not-ready',
+  PICKED_UP: 'picked-up', COMPLETED: 'completed'
 });
+const BEHIND_EARLIER_WORK = [MODES.HELD, MODES.ROUTE_NOT_READY];
+const UNKNOWN_WRITE = [MODES.WRITE_UNKNOWN, MODES.WRITE_UNKNOWN_RELEASED];
 
 function bind(state, dir, provider, nativeId, channelId, threadId) {
   state.bind({ guildId: '100', channelId, provider, nativeId, workspace: dir,
@@ -101,6 +105,9 @@ async function scenario(mode, clock) {
         if (mode === MODES.UNWRITTEN && id === REQUEST_ID) {
           return { status: 'not_submitted', beforeWrite: true, error: new Error('queue unavailable before write') };
         }
+        if (UNKNOWN_WRITE.includes(mode) && id === REQUEST_ID) {
+          return { status: 'uncertain', error: new Error('queue add gave no answer') };
+        }
         if (mode !== MODES.LOST || id !== REQUEST_ID) pending.push(id);
         return { status: 'submitted' };
       }
@@ -132,7 +139,7 @@ async function scenario(mode, clock) {
       await yieldIO();
     };
     const submitted = id => state.getMessage(id)?.state === 'submitted';
-    if (mode === MODES.HELD) {
+    if (BEHIND_EARLIER_WORK.includes(mode)) {
       await intake({ id: EARLIER_ID, channelId: '201', guildId: '100', author: { id: '900', bot: false }, type: 0,
         content: EARLIER_TEXT });
       await waitFor(() => submitted(EARLIER_ID), 'earlier work submitted');
@@ -143,7 +150,10 @@ async function scenario(mode, clock) {
     assert.equal(send.status, 'sent');
     await intake(event);
     if (mode === MODES.UNWRITTEN) await work.at(-1);
-    else if (mode !== MODES.HELD) await waitFor(() => submitted(REQUEST_ID), 'request submitted');
+    else if (UNKNOWN_WRITE.includes(mode)) await waitFor(() => state.getMessage(REQUEST_ID).state === 'uncertain', 'request uncertain');
+    else if (!BEHIND_EARLIER_WORK.includes(mode)) await waitFor(() => submitted(REQUEST_ID), 'request submitted');
+    if (mode === MODES.WRITE_UNKNOWN_RELEASED) state.reconcileUncertain(REQUEST_ID, 'hold_released');
+    if (mode === MODES.ROUTE_NOT_READY) state.markThreadBoundary('202', 'gap', 'route lost its history');
     if (!inTurn) {
       assert.deepEqual(pending, [REQUEST_ID]);
       const ack = recordNativeAcknowledgment(state, { provider: 'codex', messageId: REQUEST_ID,
@@ -207,6 +217,12 @@ const CASES = [
     status: { reason: null, waitingBehind: 1 } },
   { mode: MODES.UNWRITTEN, state: 'accepted', picked: false, waitReason: 'not_written',
     status: { reason: 'not_submitted', waitingBehind: 0 } },
+  { mode: MODES.WRITE_UNKNOWN, state: 'uncertain', picked: false, waitReason: 'write_unknown',
+    status: { reason: 'uncertain_delivery', waitingBehind: 0 } },
+  { mode: MODES.WRITE_UNKNOWN_RELEASED, state: 'uncertain', picked: false, waitReason: 'write_unknown',
+    status: { reason: null, waitingBehind: 0 } },
+  { mode: MODES.ROUTE_NOT_READY, state: 'accepted', picked: false, waitReason: 'route_not_ready',
+    status: { reason: 'thread_not_ready', waitingBehind: 1 } },
   { mode: MODES.PICKED_UP, state: 'submitted', picked: true, waitReason: null,
     status: { reason: null, waitingBehind: 0 } },
   { mode: MODES.COMPLETED, state: 'agent_handled_without_post', picked: true, completed: true, waitReason: null,
@@ -247,7 +263,9 @@ test('a held request tells the sender nothing about the earlier work it waits be
   }
 });
 
-test('the wait vocabulary is the three words the reference page defines', () => {
+test('the wait vocabulary is the five words the reference page defines', () => {
   const { DELIVERY_WAIT } = require('../src/state/held-sessions');
-  assert.deepEqual(Object.values(DELIVERY_WAIT).sort(), ['held_behind_earlier_work', 'not_written', 'waiting_for_pickup']);
+  assert.deepEqual(Object.values(DELIVERY_WAIT).sort(), [
+    'held_behind_earlier_work', 'not_written', 'route_not_ready', 'waiting_for_pickup', 'write_unknown'
+  ]);
 });
