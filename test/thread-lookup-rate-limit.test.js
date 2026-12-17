@@ -139,11 +139,24 @@ function installClient(f, waiting, answers, { cacheParent = true,
 }
 
 // Small steps keep the library's own timers close to real pacing, since a timer's continuation reads the clock after the tick.
-async function walkUntil(t, until, stepMs = 250) {
+async function walkUntil(t, until, stepMs = 250, onStep = () => {}) {
   while (Date.now() < until) {
     t.mock.timers.tick(Math.min(stepMs, until - Date.now()));
     for (let i = 0; i < 4; i += 1) await new Promise(resolve => setImmediate(resolve));
+    onStep();
   }
+}
+
+// Every hand-off key that names the thread: each one asked for, and each one the hand-off holds when sampled, since a
+// key queued through attempt() never passes through retry().
+function threadHandOffs(t, handoff) {
+  const asked = t.mock.method(handoff, 'retry');
+  const held = new Set();
+  return {
+    sample: () => { for (const key of handoff.keys()) held.add(String(key)); },
+    keys: () => [...new Set([...asked.mock.calls.map(({ arguments: [key] }) => String(key)), ...held])]
+      .filter(key => key.split(' ').includes(THREAD))
+  };
 }
 
 test('a 429 that keeps coming makes no thread request after the try ends, and the timed retry keeps its schedule', { timeout: 120_000 }, async t => {
@@ -201,8 +214,6 @@ test('a 429 with no Retry-After makes no thread request after its try ends', { t
   assert.equal(rest.after(THREAD_LOOKUP).length, 0);
 });
 
-const HAND_OFF = `thread enrollment ${THREAD}`;
-
 for (const [route, hold] of [['delivery', holdThreadOnDelivery503], ['start-up', holdThreadOnStartDeadline]]) {
   for (const limits of [2, 3, 10]) {
     test(`${limits} HTTP 429s then the thread on the ${route} route keep the thread with the timed retry and reply once to each message in order`,
@@ -211,14 +222,15 @@ for (const [route, hold] of [['delivery', holdThreadOnDelivery503], ['start-up',
         const rest = installClient(f, tryRunning, { [THREAD_LOOKUP]: n => (n < limits ? limited(1) : Response.json(threadData)) },
           { client: f.gateway.createClient() });
         const lookups = t.mock.method(f.gateway.client.rest, 'get');
-        const handOffs = t.mock.method(f.gateway.recoveryHandoff, 'retry');
-        await walkUntil(t, heldAt + MINUTE + f.gateway.recoveryTimeoutMs);
+        const handOffs = threadHandOffs(t, f.gateway.recoveryHandoff);
+        await walkUntil(t, heldAt + MINUTE + f.gateway.recoveryTimeoutMs, 250, handOffs.sample);
         await f.gateway.consumer.waitForNativeWork();
-        await walkUntil(t, heldAt + 12 * MINUTE);
+        handOffs.sample();
+        await walkUntil(t, heldAt + 12 * MINUTE, 250, handOffs.sample);
         const threadLookups = lookups.mock.calls.filter(({ arguments: [path] }) => path === Routes.channel(THREAD)).length;
         const threadRequests = rest.of(THREAD_LOOKUP).length;
         t.diagnostic(`${route} route, ${limits} 429s: ${tries()} tries, ${threadLookups} lookups, ${threadRequests} thread requests`);
-        assert.deepEqual(handOffs.mock.calls.map(({ arguments: [key] }) => key).filter(key => key === HAND_OFF), []);
+        assert.deepEqual(handOffs.keys(), []);
         assert.deepEqual(rest.replies(), ['101', '102'].map(id => f.state.getMessage(id).replyNonce));
         assert.ok(threadLookups <= tries(), `${threadLookups} lookups in ${tries()} tries`);
         assert.ok(threadRequests > limits && threadRequests <= limits + threadLookups,
@@ -237,12 +249,15 @@ test('the Gateway built without an injected client waits out a 429 on a thread l
   const gateway = new DiscordGateway({ state: f.state });
   try {
     const { rejectOnRateLimit, makeRequest } = gateway.client.rest.options;
+    // An id of real length, so the library files this route's rate limits under `/channels/:id` as it does on Discord.
+    const id = '130000000000000001';
+    const lookupRoute = `GET ${Routes.channel(id)}`;
     const rest = installClient({ gateway }, () => false,
-      { [THREAD_LOOKUP]: n => (n < 2 ? limited(1) : Response.json(threadData)) }, { client: gateway.client });
-    const lookup = gateway.client.channels.fetch(THREAD).then(channel => channel?.id, error => error);
+      { [lookupRoute]: n => (n < 2 ? limited(1) : Response.json({ ...threadData, id })) }, { client: gateway.client });
+    const lookup = gateway.client.channels.fetch(id).then(channel => channel?.id, error => error);
     await walkUntil(t, Date.now() + 10_000);
-    assert.equal(await Promise.race([lookup, 'still waiting']), THREAD);
-    assert.equal(rest.of(THREAD_LOOKUP).length, 3);
+    assert.equal(await Promise.race([lookup, 'still waiting']), id);
+    assert.equal(rest.of(lookupRoute).length, 3);
     assert.equal(rejectOnRateLimit, DefaultRestOptions.rejectOnRateLimit, 'no route rejects on a rate limit');
     // The lookup above ran on a stubbed transport, so only the library's own transport shows none wraps it to throw on a 429.
     assert.equal(makeRequest, DefaultRestOptions.makeRequest, 'requests go through the library transport, unwrapped');
