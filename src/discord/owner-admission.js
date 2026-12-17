@@ -1,4 +1,4 @@
-const { MESSAGE_STATES, READINESS } = require('../state');
+const { DISPATCH_CLAIM_RECEIPT, MESSAGE_STATES, READINESS } = require('../state');
 const { guardListener, scheduleMicrotask } = require('../scheduled-callback');
 const { caughtError } = require('./recovery-fetch');
 const { HANDOFF_NOT_RUN } = require('./recovery-handoff');
@@ -268,13 +268,19 @@ function createOwnerAdmission({ state, compareDiscordIds, holdsDispatch = null, 
     }).finally(() => { waiting.recovery = false; });
   }
 
+  // A resend or retirement is spent once a dispatch claim follows it: the parent's own outcome then decides any retry.
+  function unspentResend(messageId) {
+    const latestId = kind => state.listReceiptsOfKind(kind, undefined, messageId).at(-1)?.id ?? 0;
+    const resend = latestId(COURIER_RECEIPT_KINDS.RECONCILED_NOT_SUBMITTED);
+    return resend > 0 && resend > latestId(DISPATCH_CLAIM_RECEIPT);
+  }
+
   function recheckEarlierResend(ownerKey) {
     const waiting = waitingOwners.get(ownerKey);
     const head = ownerQueues.get(ownerKey)?.entries[0]?.queueMessage;
     if (!head || !waiting || waiting.recovery || !onSettledPredecessor) return;
     const message = blockingEarlierOwnerMessage(head, { earliest: true })?.message;
-    if (message?.state !== MESSAGE_STATES.ACCEPTED || nativeWork.has(message.id) ||
-      !state.listReceiptsOfKind(COURIER_RECEIPT_KINDS.RECONCILED_NOT_SUBMITTED, undefined, message.id).length ||
+    if (message?.state !== MESSAGE_STATES.ACCEPTED || nativeWork.has(message.id) || !unspentResend(message.id) ||
       state.awaitsExplicitCourierRecovery?.(message)) return;
     const binding = state.currentMessageBinding(message);
     if (!binding.current || !binding.ready || hasCurrentNativeAcknowledgment(message)) return;

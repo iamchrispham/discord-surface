@@ -8,7 +8,7 @@ const { performance } = require('node:perf_hooks');
 const { setImmediate: turn } = require('node:timers/promises');
 const { ChannelType } = require('discord.js');
 const { recordNativeAcknowledgment } = require('../src/acknowledgment');
-const { recoverCourier } = require('../src/cli');
+const { createBindingWakeController, recoverCourier } = require('../src/cli');
 const { createSurfaceConsumer, DiscordGateway } = require('../src/discord');
 const { CodexProvider, runCodex } = require('../src/native');
 const { COURIER_OUTCOMES, COURIER_RECEIPT_KINDS, MESSAGE_STATES, SurfaceState } = require('../src/state');
@@ -358,22 +358,28 @@ test('after a retirement, a lasting parent launch failure is not tried again on 
 const refusedAtInitialize = () => ({ status: COURIER_OUTCOMES.NOT_SUBMITTED, refused: true, beforeWrite: true,
   error: new Error(INITIALIZE_REFUSED) });
 
-function threadChannel(posts = []) {
+// Every call reaching the simulated Discord client is recorded in `calls`, whichever path makes it.
+function threadChannel(calls = []) {
   return {
     id: '2000', type: ChannelType.PublicThread, guildId: '100', isThread: () => true, parentId: '1000',
-    permissionsFor: () => ({ has: () => true }), messages: { fetch: async () => ({ react: async () => {} }) },
-    send: async payload => { posts.push(payload.content); return { id: `post-${posts.length}` }; }
+    permissionsFor: () => ({ has: () => true }),
+    messages: { fetch: async id => { calls.push(['message fetch', id]); return { react: async () => { calls.push(['react', id]); } }; } },
+    send: async payload => { calls.push(['send', payload.content]); return { id: `post-${calls.length}` }; }
   };
 }
 
 // A Gateway over the watcher fixture whose courier refuses its first request at initialize and queues every later one.
-function watcherGateway(t, f, { lookups = [], fetchHistory = async () => [] } = {}) {
-  const courier = [];
-  const parent = [];
-  const channel = threadChannel();
+// `shared` carries the call records across a restart, and `failLookups` makes a channel lookup throw.
+function watcherGateway(t, f, { fetchHistory = async () => [], shared = { courier: [], parent: [], calls: [], failLookups: false } } = {}) {
+  const { courier, parent, calls } = shared;
+  const channel = threadChannel(calls);
   const gateway = new DiscordGateway({
     state: f.state, stateDir: f.dir, courierRoute: { routeId: f.route.routeId }, fetchHistory,
-    client: { user: { id: '1234' }, channels: { fetch: async key => { lookups.push(key); return channel; } }, on() {}, off() {}, async destroy() {} },
+    client: { user: { id: '1234' }, on() {}, off() {}, async destroy() {}, channels: { fetch: async key => {
+      calls.push(['channel lookup', key]);
+      if (shared.failLookups) throw new Error('lookup unavailable');
+      return channel;
+    } } },
     providers: { codex: {
       dispatchCourier: async envelope => {
         courier.push(envelope.messageId);
@@ -392,19 +398,18 @@ function watcherGateway(t, f, { lookups = [], fetchHistory = async () => [] } = 
       await gateway.consumer.waitForReceipts();
     }
   };
-  return { gateway, courier, parent, channel, settle };
+  return { gateway, courier, parent, calls, channel, settle };
 }
 
 const dispatchClaims = (state, id) => state.listReceiptsOfKind('dispatching', undefined, id).length;
 const courierCommand = (id, attemptId) => `discord-surface recover --courier-message-id ${id} --courier-attempt-id ${attemptId}`;
 
-test('a retired watcher notice held for explicit recovery takes no new claim or lookup while a later message waits, and its recovery opens one successor',
+test('a retired watcher notice held for explicit recovery makes no claim and no client call while a later message waits, and its recovery opens one successor',
   { timeout: 10_000 }, async t => {
     t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
     const { f, message } = createWatcherFixture(t);
     const id = message.id;
-    const lookups = [];
-    const { gateway, courier, parent, settle } = watcherGateway(t, f, { lookups });
+    const { gateway, courier, parent, calls, settle } = watcherGateway(t, f);
     try {
       await gateway.consumer.processAccepted(message, undefined, { continueUntilFinal: false, awaitDispatchOutcome: true });
       await settle();
@@ -414,13 +419,12 @@ test('a retired watcher notice held for explicit recovery takes no new claim or 
         t.mock.timers.tick(seconds * 1000);
         await settle();
       }
-      const first = f.state.getCourierAttempt(id).attempt.attemptId;
-      assert.deepEqual({ claims: dispatchClaims(f.state, id), lookups: lookups.length, courier, later: f.state.getMessage('9021').state },
-        { claims: 1, lookups: 0, courier: [id], later: MESSAGE_STATES.ACCEPTED });
-      assert.equal(f.state.statusHistory().heldSessions.find(row => row.messageId === id).endsWith, courierCommand(id, first));
       await gateway.reconcilePending();
       await settle();
-      assert.deepEqual({ claims: dispatchClaims(f.state, id), courier }, { claims: 1, courier: [id] }, 'a recovery pass dispatched the held notice');
+      const first = f.state.getCourierAttempt(id).attempt.attemptId;
+      assert.deepEqual({ claims: dispatchClaims(f.state, id), calls, courier, later: f.state.getMessage('9021').state },
+        { claims: 1, calls: [], courier: [id], later: MESSAGE_STATES.ACCEPTED });
+      assert.equal(f.state.statusHistory().heldSessions.find(row => row.messageId === id).endsWith, courierCommand(id, first));
 
       f.state.recoverCourierAttempt(id, first);
       await gateway.consumer.processAccepted(f.state.getMessage(id), undefined, { continueUntilFinal: false, awaitDispatchOutcome: true });
@@ -552,3 +556,149 @@ test('a store read that fails right after the retirement leaves the caller with 
   }
   assert.deepEqual({ parentCalls, replies }, { parentCalls: ['9010'], replies: ['9010'] });
 });
+
+test('a held watcher notice makes no client call through a restart, a reconnect and a wake, and its recovery then delivers both messages',
+  { timeout: 10_000 }, async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+    const { f, message } = createWatcherFixture(t);
+    const id = message.id;
+    const shared = { courier: [], parent: [], calls: [], failLookups: false };
+    let harness = watcherGateway(t, f, { shared });
+    const held = () => ({ claims: dispatchClaims(f.state, id), calls: shared.calls, error: f.state.getMessage(id).error,
+      thread: f.state.getThreadEnrollment('2000').state, unavailable: f.state.listReceiptsOfKind('recovery-unavailable', undefined, id).length });
+    const expected = { claims: 1, calls: [], error: 'courier dispatch not_submitted', thread: 'ready', unavailable: 0 };
+    try {
+      await harness.gateway.consumer.processAccepted(message, undefined, { continueUntilFinal: false, awaitDispatchOutcome: true });
+      await harness.settle();
+      harness.gateway.consumer.processAccepted(humanMessage(f, '9021', 'later')).catch(() => {});
+      await harness.settle();
+      shared.failLookups = true;
+      assert.deepEqual(held(), expected);
+
+      await harness.gateway.stop();
+      f.state.close();
+      f.replaceState(new SurfaceState(f.dbPath));
+      f.state.recoverAfterRestart();
+      harness = watcherGateway(t, f, { shared });
+      await harness.gateway.reconcilePending(undefined, { allowPaused: true, readyOnly: true, launchRelease: true });
+      await harness.settle();
+      assert.deepEqual(held(), expected, 'restart');
+
+      harness.gateway.consumer.processAccepted(f.state.getMessage('9021')).catch(() => {});
+      await harness.settle();
+      harness.gateway.recoverTransport = async () => ({ state: 'ready', ready: true });
+      assert.equal((await harness.gateway.beginReconnectRecovery('fixture reconnect')).ready, true);
+      await harness.settle();
+      assert.deepEqual(held(), expected, 'reconnect');
+
+      const wake = createBindingWakeController({ getGateway: () => harness.gateway, isReady: () => harness.gateway.ready,
+        isTransportReady: () => harness.gateway.transportReady });
+      try {
+        wake.request();
+        await wake.wait();
+      } finally {
+        await wake.stop();
+      }
+      await harness.settle();
+      assert.deepEqual(held(), expected, 'wake');
+      assert.equal(f.state.getMessage('9021').state, MESSAGE_STATES.ACCEPTED);
+
+      shared.failLookups = false;
+      const first = f.state.getCourierAttempt(id).attempt.attemptId;
+      f.state.recoverCourierAttempt(id, first);
+      await harness.gateway.consumer.processAccepted(f.state.getMessage(id), undefined, { continueUntilFinal: false, awaitDispatchOutcome: true });
+      for (let n = 0; n < 12; n++) await turn();
+      assert.equal(f.state.getCourierAttempt(id).attempt.predecessorAttemptId, first);
+      assert.equal(dispatchClaims(f.state, id), 2);
+      recordNativeAcknowledgment(f.state, { provider: 'codex', messageId: id, nativeId: PARENT_NATIVE, generation: f.binding.generation });
+      harness.gateway.consumer.releaseAcknowledged(id);
+      for (let n = 0; n < 24 && shared.courier.length < 3; n++) await turn();
+      assert.deepEqual({ courier: shared.courier, parent: shared.parent }, { courier: [id, id, '9021'], parent: [] });
+    } finally {
+      await harness.gateway.stop();
+      t.mock.timers.reset();
+    }
+  });
+
+// One message accepted behind a retired courier attempt, and a later one waiting in the same session.
+async function recheckAfterRetirement(t, { prepare, parentOutcome }) {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const f = fixture(t, { includeInitialAgent: false });
+  const first = humanMessage(f, '9010', 'first');
+  const later = humanMessage(f, '9011', 'later');
+  const parentCalls = [];
+  const channel = { id: '1000', guildId: '100', isThread: () => false, type: ChannelType.GuildText, permissionsFor: () => ({ has: () => true }),
+    messages: { fetch: async () => ({ react: async () => {} }) }, send: async () => ({ id: 'post' }) };
+  const gateway = new DiscordGateway({
+    state: f.state, stateDir: f.dir, courierRoute: { routeId: f.route.routeId }, fetchHistory: async () => [],
+    client: { user: { id: '1234' }, on() {}, off() {}, async destroy() {}, channels: { fetch: async () => channel } },
+    providers: { codex: {
+      dispatchCourier: async () => ({ status: COURIER_OUTCOMES.NOT_SUBMITTED, error: new Error('Codex app server sent an oversized line') }),
+      dispatch: async message => { parentCalls.push(message.id); return parentOutcome(); },
+      observe: async () => ({ stopped: true })
+    } }
+  });
+  gateway.ready = gateway.started = gateway.transportReady = true;
+  const settle = async () => {
+    for (let n = 0; n < 12; n++) {
+      await turn();
+      await gateway.recoveryPromise;
+      await gateway.consumer.waitForNativeWork();
+      await gateway.consumer.waitForReceipts();
+    }
+  };
+  try {
+    await prepare({ f, gateway, first, channel, settle });
+    gateway.consumer.processAccepted({ ...later, channel }).catch(() => {});
+    await settle();
+    for (const seconds of [1, 2, 4, 8, 16, 32, 60, 60, 60]) {
+      t.mock.timers.tick(seconds * 1000);
+      await settle();
+    }
+    return { parentCalls, f };
+  } finally {
+    await gateway.stop();
+    t.mock.timers.reset();
+  }
+}
+
+test('a parent attempt that fails after a retirement is not tried again by the checks of a later message', { timeout: 8_000 }, async t => {
+  const { parentCalls, f } = await recheckAfterRetirement(t, {
+    parentOutcome: () => ({ status: COURIER_OUTCOMES.NOT_SUBMITTED, error: new Error('Codex app server sent an oversized line') }),
+    prepare: async ({ gateway, first, channel, settle }) => {
+      await gateway.consumer.processAccepted({ ...first, channel }, null, { awaitDispatchOutcome: true });
+      await settle();
+    }
+  });
+  assert.deepEqual(parentCalls, ['9010']);
+  assert.equal(f.state.getMessage('9010').state, MESSAGE_STATES.ACCEPTED);
+});
+
+for (const [label, retire] of [
+  ['a stop before the queue request', (f, claim) => {
+    f.state.recordCourierOutcome('9010', claim.attempt.attemptId, COURIER_OUTCOMES.NOT_SUBMITTED,
+      { reason: COURIER_OUTCOME_REASONS.STOPPED_BEFORE_QUEUE_SUBMISSION });
+    f.state.markNotSubmitted('9010', new Error('courier dispatch not_submitted'));
+  }],
+  ['the pickup deadline', (f, claim) => {
+    f.state.recordCourierOutcome('9010', claim.attempt.attemptId, COURIER_OUTCOMES.SUBMITTED);
+    f.state.markSubmitted('9010');
+    f.state.recoverCourierAttempt('9010', claim.attempt.attemptId, COURIER_RECOVERY_TRIGGERS.PICKUP_DEADLINE);
+  }]
+]) {
+  test(`a retirement by ${label} that no dispatch has followed still gets its one parent dispatch from the checks of a later message`,
+    { timeout: 8_000 }, async t => {
+      const { parentCalls, f } = await recheckAfterRetirement(t, {
+        parentOutcome: () => ({ status: COURIER_OUTCOMES.SUBMITTED }),
+        prepare: async ({ f: fx, first }) => {
+          assert.equal(fx.state.claimDispatch('9010').claimed, true);
+          const claim = fx.state.beginCourierAttempt('9010', preparedInput(fx, first));
+          retire(fx, claim);
+          assert.equal(fx.state.getMessage('9010').state, MESSAGE_STATES.ACCEPTED);
+          assert.equal(retirementReceipts(fx.state, '9010').length, 1);
+        }
+      });
+      assert.deepEqual(parentCalls, ['9010']);
+      assert.equal(f.state.getMessage('9010').state, MESSAGE_STATES.SUBMITTED);
+    });
+}
