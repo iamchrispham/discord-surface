@@ -1,4 +1,5 @@
 const { createLiveCheckpointHandlers } = require('./discord/live-checkpoint');
+const { READINESS_CAUSES } = require('./state/readiness-receipts');
 const { createLiveAttachmentRecoveryHandlers } = require('./discord/live-attachment-recovery');
 const { createPendingReconciliationHandlers } = require('./discord/pending-reconciliation');
 const { createTransportRecoveryWaiter } = require('./discord/transport-recovery-waiter');
@@ -567,7 +568,9 @@ class DiscordGateway {
               isAfterAutoEnrollmentCutoff(message.id, route.handoffCutoffId || '0')) {
             guardListener('Discord message refusal wake', () => this.refusedThreadRecovery.nudge(route.deliveryChannelId), log)();
           }
-          if (heldReady && !intake?.stale) this.noteLiveIntake(message);
+          if (intake?.stale) return intake;
+          const heldParent = !route?.enrollment && this.state.canCheckpointHeldBinding?.(binding);
+          if (heldReady || heldParent) this.noteLiveIntake(message);
           return intake;
         }))
         .catch(async error => {
@@ -1456,7 +1459,9 @@ class DiscordGateway {
     if (message?.provider === 'codex' && outcome?.appServerStartFailed === true) {
       const { current, binding } = this.state.currentMessageBinding(message);
       if (current && binding.readiness === READINESS.READY) {
-        this.state.setBindingReadiness(binding.channelId, READINESS.UNAVAILABLE, caughtText(error), binding);
+        this.state.setBindingReadiness(binding.channelId, READINESS.UNAVAILABLE, caughtText(error), binding, {
+          cause: READINESS_CAUSES.CODEX_APP_SERVER_START_FAILED
+        });
       }
       return;
     }

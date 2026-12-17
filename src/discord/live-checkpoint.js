@@ -162,7 +162,7 @@ function createLiveCheckpointHandlers({
         const deadline = Date.now() + this.recoveryTimeoutMs;
         const triggeredChannels = triggeredCounts instanceof Map ? new Set(triggeredCounts.keys()) : new Set();
         const bindings = this.state.listBindings().filter(binding => binding.active
-          && binding.readiness === READINESS.READY
+          && (binding.readiness === READINESS.READY || (binding.provider === 'codex' && binding.readiness === READINESS.UNAVAILABLE))
           && (!triggeredChannels.size || triggeredChannels.has(binding.channelId)));
         const advancedChannels = new Set();
         for (const binding of bindings) {
@@ -172,6 +172,8 @@ function createLiveCheckpointHandlers({
           if (typeof this.client?.channels?.fetch !== 'function') continue;
           let channel;
           try {
+            const held = binding.readiness !== READINESS.READY;
+            if (held && !this.state.canCheckpointHeldBinding?.(binding, watermark)) continue;
             channel = await waitForRecoveryOperation(() => this.client.channels.fetch(binding.channelId), signal, deadline);
             if (!channel || typeof channel.messages?.fetch !== 'function') continue;
             const permission = this.historyPermission(channel, { requireSend: this.state.isOrdinaryBinding?.(binding) });
@@ -211,6 +213,7 @@ function createLiveCheckpointHandlers({
               if (page.length < this.historyPageLimit) { complete = true; break; }
             }
             if (!complete || !after) continue;
+            if (held && !this.state.canCheckpointHeldBinding(this.state.getBinding(binding.channelId))) continue;
             const checkpointed = this.state.checkpointIntake(binding.channelId, after, binding);
             if (checkpointed?.recovered_through_id && compareDiscordIds(checkpointed.recovered_through_id, watermark.recovered_through_id) > 0) {
               advancedChannels.add(binding.channelId);

@@ -1043,6 +1043,10 @@ class SurfaceState {
     return intakeHandlers.getIntakeWatermark(this, channelId);
   }
 
+  canCheckpointHeldBinding(binding, watermark) {
+    return intakeHandlers.canCheckpointHeldBinding(this, binding, watermark);
+  }
+
   hasIntakeEvidence(discordId) {
     return intakeHandlers.hasIntakeEvidence(this, discordId);
   }

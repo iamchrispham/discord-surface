@@ -118,8 +118,7 @@ for (const [code, fix, commandPath] of permanentErrors) {
     assert.match(held.error, fix);
     assert.ok(held.heldSince);
     const notices = h.notices.filter(text => text.startsWith('A delivery attempt'));
-    assert.equal(notices.length, 1);
-    assert.match(notices[0], /Restart the Gateway after fixing the cause/);
+    assert.deepEqual(notices, []);
   });
 }
 
@@ -145,6 +144,7 @@ test('an early exit leaves the binding ready and the timed retry delivers', asyn
   await h.deliver(gateway, '101');
   assert.equal(h.state.getBinding(CHANNEL).readiness, READINESS.READY);
   assert.equal(gateway.recoveryHandoff.isPending(RETRY_KEY), true);
+  assert.equal(h.notices.filter(text => text.includes('The Gateway will retry it on its own.')).length, 1);
 
   h.installFixtureApp('ok');
   t.mock.timers.tick(1000);
