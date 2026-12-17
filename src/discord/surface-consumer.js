@@ -27,7 +27,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     agentAttachmentTimeoutMs = RECOVERY_LIMITS.timeoutMs, agentBotId = () => null, readyForLiveIntake = null, courierRoute = null,
     observeOperatorTownHallEcho = null, holdsDispatch = null,
     onUnrecordedReply = null, onNotSubmitted = null, onUncertain = null, waitingForRefusalRetry = null,
-    onUnsettledHold = null, cancelUnsettledHold = null, onSettledPredecessor = null, canRecoverResends, mayRetryOnTimer } = options;
+    onUnsettledHold = null, cancelUnsettledHold = null, onSettledPredecessor = null, canRecoverResends, heldAfterLaunchFailure = null } = options;
   const transcriptSearch = observerOptions.transcriptSearch || new TranscriptSearch({
     onMissing: (key, fact) => writeMissingTranscript(state, key, fact), logger: observerOptions.logger
   });
@@ -36,9 +36,10 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
   const { issueTransportReceipt, launchTransportReceipt, waitForReceipts } = createTransportReceiptDelivery({
     state, sendTransportReceipt, trackReceipt, stopping: observeOptions.stopping
   });
-  const { activeDeliveryPredecessors, abortNativeWork, enqueueOwnerWork, existingNativeWork, hasCurrentNativeAcknowledgment, holdOnReadFailure, observeResendApprovals, refreshCourierCustodyBlock, refreshNativeWorkChannel, recheckOwnerHolds, releaseAcknowledged, releaseHandledWithoutPost, startNativeWork, waitForNativeWork, retryRetiredCourierWork } = createOwnerAdmission({ state, compareDiscordIds, holdsDispatch, onUnsettledHold, cancelUnsettledHold, onSettledPredecessor, canRecoverResends, mayRetryOnTimer, stopping: observeOptions.stopping, logger: observeOptions.logger });
+  const { activeDeliveryPredecessors, abortNativeWork, enqueueOwnerWork, existingNativeWork, hasCurrentNativeAcknowledgment, holdOnReadFailure, observeResendApprovals, refreshCourierCustodyBlock, refreshNativeWorkChannel, recheckOwnerHolds, releaseAcknowledged, releaseHandledWithoutPost, startNativeWork, waitForNativeWork, retryRetiredCourierWork } = createOwnerAdmission({ state, compareDiscordIds, holdsDispatch, onUnsettledHold, cancelUnsettledHold, onSettledPredecessor, canRecoverResends, stopping: observeOptions.stopping, logger: observeOptions.logger });
   const { serializeIntake, releaseIntake } = createIntakeSerialization({ recoveryKind, recoveryError });
-  const deliverReply = createReplyDelivery({ state, sendReply, prepareReply, ACK_WAITING, MESSAGE_STATES, classifyReplyError, onUnrecordedReply });
+  const deliverReply = createReplyDelivery({ state, sendReply, prepareReply, ACK_WAITING, MESSAGE_STATES, classifyReplyError, onUnrecordedReply,
+    stopping: observeOptions.stopping });
 
   function needsSigningToken({ isBot, content }) {
     return isBot && typeof content === 'string' && [AGENT_PREFIX, WATCHER_NOTICE_PREFIX, TOWN_HALL_CHILD_CONTRACT.PREFIX]
@@ -310,6 +311,15 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     return retryRetiredCourierWork(message, signal, options, startAccepted);
   }
 
+  // A trigger's pass hands down one release, a set of the messages it started. With none, a held message is refused.
+  function launchReleased(messageId, launchRelease) {
+    const held = heldAfterLaunchFailure?.(messageId) === true;
+    if (!launchRelease) return !held;
+    if (held && launchRelease.has(messageId)) return false;
+    launchRelease.add(messageId);
+    return true;
+  }
+
   function acceptedDelivery(durable) {
     const courierAttempt = state.getCourierAttempt?.(durable.id);
     const retiredCourierAttempt = Boolean(courierAttempt &&
@@ -321,12 +331,15 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
   }
 
   function startAccepted(message, signal, { continueUntilFinal = true, awaitExisting = true, handoff = false,
-    awaitDispatchOutcome = false, onClaudeHandover, retainNativeObservation = false, onNativeWorkStart } = {}) {
+    awaitDispatchOutcome = false, onClaudeHandover, retainNativeObservation = false, onNativeWorkStart, launchRelease = null } = {}) {
     if (waitingForRefusalRetry?.(message.id)) {
       return Promise.resolve({ status: COURIER_OUTCOMES.NOT_SUBMITTED, retryRefusal: true });
     }
     const existing = existingNativeWork(message, awaitExisting);
     if (existing) return existing;
+    if (!launchReleased(message.id, launchRelease)) {
+      return Promise.resolve({ status: COURIER_OUTCOMES.NOT_SUBMITTED, heldAfterLaunchFailure: true });
+    }
     const returnWhenQueued = handoff && !onNativeWorkStart;
     return enqueueOwnerWork(message, signal, (onNativeSettled, ownerEntry) => {
       const durable = ownerEntry.queueMessage;
@@ -523,10 +536,11 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
   }
 
   async function handleStoredMessage(message, signal, { continueUntilFinal = false, handoff = false,
-    awaitDispatchOutcome = false, onClaudeHandover, retainNativeObservation = false, onNativeWorkStart } = {}) {
+    awaitDispatchOutcome = false, onClaudeHandover, retainNativeObservation = false, onNativeWorkStart, launchRelease = null } = {}) {
     if (!state.isInteractionMessage?.(message.id)) launchTransportReceipt(message);
     return processAccepted(message, signal, {
-      continueUntilFinal, awaitExisting: false, handoff, awaitDispatchOutcome, onClaudeHandover, retainNativeObservation, onNativeWorkStart
+      continueUntilFinal, awaitExisting: false, handoff, awaitDispatchOutcome, onClaudeHandover, retainNativeObservation, onNativeWorkStart,
+      launchRelease
     });
   }
 
@@ -598,9 +612,9 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
       startNativeWork(message, undefined, signal => deliverReply(message, result, signal));
   }
 
-  return { activeDeliveryPredecessors, abortNativeWork, deliverReply, deliverRetainedReply, handleMessage, handleStoredMessage, intakeMessage, issueTransportReceipt, processAccepted,
+  return { activeDeliveryPredecessors, abortNativeWork, deliverReply, deliverRetainedReply, handleMessage, handleStoredMessage, intakeMessage, issueTransportReceipt, launchReleased, processAccepted,
     observeResendApprovals, refreshNativeWorkChannel, recheckOwnerHolds, releaseAcknowledged, releaseHandledWithoutPost, releaseIntake, resumeSubmitted,
-    retryTownHallChild, waitForNativeWork, waitForReceipts,
+    replyRouteBusy: deliverReply.routeBusy, retryTownHallChild, waitForNativeWork, waitForReceipts,
     clearMissingTranscripts: () => clearMissingTranscripts(state), stopTranscriptSearch: () => transcriptSearch.close() };
 }
 

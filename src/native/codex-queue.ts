@@ -66,16 +66,23 @@ function signalGroup(pid: number | undefined, signal: NodeJS.Signals): void {
 }
 
 export function runCodex(command: string, submission: CodexQueueSubmission, options: CodexRunOptions = {}): Promise<CodexRunResult> {
-  return new Promise<CodexRunResult>(resolve => {
+  return new Promise<CodexRunResult>((resolve, reject) => {
     if (options.signal?.aborted) return resolve(stoppedBeforeWrite('Codex queue stopped before the app server started'));
+    // A launch that fails before a child exists is a result only for a caller that reports lasting failures, and an error for any other.
+    const launchFailed = (error: unknown) => options.reportLastingSpawnFailure
+      ? resolve(lastingSpawnFailure(error) || notSubmitted(error, true))
+      : reject(error);
     let child;
     try {
       child = spawn(command, APP_SERVER_ARGS, { cwd: options.cwd, env: options.env || process.env, detached: true });
     } catch (error) {
       // Some launch errors are thrown before spawn returns a child.
-      const result = options.reportLastingSpawnFailure && lastingSpawnFailure(error);
-      if (result) return resolve(result);
-      throw error;
+      return launchFailed(error);
+    }
+    // Out of descriptors, Node returns a child with no pipes and reports the error on the next tick.
+    if (!child.stdin) {
+      child.once('error', launchFailed);
+      return;
     }
     const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     // Once the queue request is on stdin, only a reply can say whether it was queued.

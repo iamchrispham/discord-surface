@@ -140,7 +140,7 @@ setTimeout(() => process.exit(99), 15000);
   const reconcile = events().find(event => event.phase === 'reconcile-call');
   assert.equal(events().some(event => event.phase === 'channel-fetch'), false,
     `${mode} startup reconciliation must not fetch the held route`);
-  assert.deepEqual(reconcile?.options, { allowPaused: true, readyOnly: true });
+  assert.deepEqual(reconcile?.options, { allowPaused: true, readyOnly: true, launchRelease: true });
   const persisted = new SurfaceState(db);
   try {
     assert.equal(persisted.getMessage('102').state, 'accepted');

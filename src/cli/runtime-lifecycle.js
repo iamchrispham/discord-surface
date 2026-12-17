@@ -51,9 +51,9 @@ function createRuntimeLifecycle({ openState, pathsFor, SurfaceState, resolveCour
             }
             if (!stopping() && transportReady()) {
               if (isReady?.() && recovery?.ready) {
-                await gateway.reconcilePending(undefined, deliveryOptions);
+                await gateway.reconcilePending(undefined, { ...deliveryOptions, launchRelease: true });
               } else if (isReady?.() || ['gap', 'unavailable'].includes(recovery?.state)) {
-                await gateway.reconcilePending(undefined, { ...deliveryOptions, allowPaused: true, readyOnly: true });
+                await gateway.reconcilePending(undefined, { ...deliveryOptions, allowPaused: true, readyOnly: true, launchRelease: true });
               }
               if (!stopping() && transportReady()) {
                 scan(gateway, { handedOver });
@@ -181,7 +181,7 @@ function createRuntimeLifecycle({ openState, pathsFor, SurfaceState, resolveCour
       await gateway.start(config.secretFile);
       const recoveryCutoff = new Date().toISOString();
       // Ready-only reconciliation still drains durable submitted and reply-ready custody.
-      await gateway.reconcilePending(recoveryCutoff, { allowPaused: true, readyOnly: true });
+      await gateway.reconcilePending(recoveryCutoff, { allowPaused: true, readyOnly: true, launchRelease: true });
       if (!stopping) {
         gatewayReady = true;
         bindingWake.start();

@@ -419,7 +419,7 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
     }
   }
 
-  async function native(click: DecisionClick, signal?: AbortSignal): Promise<unknown> {
+  async function native(click: DecisionClick, signal?: AbortSignal, launchRelease?: Set<string> | null): Promise<unknown> {
     const message = safeMessage(state, click.interactionId);
     if (message?.state === MESSAGE_STATES.REPLY_FAILED) {
       if (!signal?.aborted) options.onReplyFailed?.(message);
@@ -429,7 +429,7 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
       (click.nativeReturn?.outcome === DECISION_NATIVE_OUTCOMES.NOT_SUBMITTED && message.state !== MESSAGE_STATES.ACCEPTED) ||
       click.nativeReturn?.outcome === DECISION_NATIVE_OUTCOMES.REJECTED) return message;
     // The message transitions that end the hand-off write the click's outcome, whichever pass delivered the answer.
-    return options.processAccepted(message, signal, { continueUntilFinal: false, awaitDispatchOutcome: true });
+    return options.processAccepted(message, signal, { continueUntilFinal: false, awaitDispatchOutcome: true, ...(launchRelease ? { launchRelease } : {}) });
   }
 
   function forgetAnswerRetry(id: string) {
@@ -495,7 +495,8 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
     return false;
   }
 
-  async function continueClick(answer: DecisionAnswerAttempt, signal?: AbortSignal): Promise<DecisionConsumerResult> {
+  async function continueClick(answer: DecisionAnswerAttempt, signal?: AbortSignal,
+    launchRelease?: Set<string> | null): Promise<DecisionConsumerResult> {
     const { click, presentation } = answer;
     if (!presentation) {
       const at = now();
@@ -537,11 +538,11 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
       }
       return { ...invalidResult(DECISION_REASONS.CANONICAL_RESULT_CONFLICT), click: current };
     }
-    return finishRecordedAnswer(current, presentation, recordedFailureLine, signal);
+    return finishRecordedAnswer(current, presentation, recordedFailureLine, signal, launchRelease);
   }
 
   async function finishRecordedAnswer(current: DecisionClick, presentation: DecisionPresentation,
-    recordedFailureLine?: string, signal?: AbortSignal): Promise<DecisionConsumerResult> {
+    recordedFailureLine?: string, signal?: AbortSignal, launchRelease?: Set<string> | null): Promise<DecisionConsumerResult> {
     const id = current.interactionId;
     retry?.forget(id);
     if (recordedFailureLine) log(recordedFailureLine);
@@ -551,12 +552,12 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
     if (state.getMessageRoute(current.channelId)?.ready === false) {
       return { handled: true, accepted: true, click: current, canonical: current.canonical, message: safeMessage(state, id) };
     }
-    const nativeResult = await native(current, signal);
+    const nativeResult = await native(current, signal, launchRelease);
     return { handled: true, accepted: true, click: state.getDecisionClick(id) || current, canonical: current.canonical, message: safeMessage(state, id), native: nativeResult };
   }
 
   async function continuePending(click: DecisionClick, signal?: AbortSignal, ready = true,
-    startDueExpiry = false): Promise<DecisionConsumerResult> {
+    startDueExpiry = false, launchRelease?: Set<string> | null): Promise<DecisionConsumerResult> {
     let presentation: DecisionPresentation | null = null;
     let presentationFailure: Error | undefined;
     try {
@@ -573,7 +574,7 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
         recordFailedAnswer(attempt, presentationFailure, at, attemptSignal);
         return { ...invalidResult(DECISION_REASONS.UNKNOWN_PRESENTATION), click };
       }
-      if (canExpire(click, at) || (ready && retry?.ready(click.interactionId) !== false)) return continueClick(attempt, attemptSignal);
+      if (canExpire(click, at) || (ready && retry?.ready(click.interactionId) !== false)) return continueClick(attempt, attemptSignal, launchRelease);
     };
     const attempts = options.deletedAnswerAttempts;
     if (!startDueExpiry || !attempts) {
@@ -649,7 +650,8 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
     return parsed ? handleParsed(parsed, signal) : null;
   }
 
-  async function recoverOwed(answer: DecisionAnswerAttempt, signal: AbortSignal | undefined, due: boolean): Promise<boolean> {
+  async function recoverOwed(answer: DecisionAnswerAttempt, signal: AbortSignal | undefined, due: boolean,
+    launchRelease?: Set<string> | null): Promise<boolean> {
     const { click } = answer;
     const id = click.interactionId;
     if (signal?.aborted) return false;
@@ -674,7 +676,7 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
       const resumed = retry?.bindingReady(id);
       const attempts = options.deletedAnswerAttempts;
       if (!due && resumed && attempts) {
-        attempts.start(answer, signal, attemptSignal => recoverOwed(answer, attemptSignal, true));
+        attempts.start(answer, signal, attemptSignal => recoverOwed(answer, attemptSignal, true, launchRelease));
         return false;
       }
       due = due || resumed === true;
@@ -693,11 +695,12 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
       }
       return recordFailedAnswer(answer, caughtError(error), failedAt, signal);
     }
-    await continueClick({ ...answer, click: current }, signal);
+    await continueClick({ ...answer, click: current }, signal, launchRelease);
     return true;
   }
 
-  async function recover(signal?: AbortSignal, channelIds: Set<string> | null = null, retiredOnly = false): Promise<DecisionClick[]> {
+  async function recover(signal?: AbortSignal, channelIds: Set<string> | null = null, retiredOnly = false,
+    launchRelease: Set<string> | null = null): Promise<DecisionClick[]> {
     if (signal?.aborted) return [];
     const recovery = state.decisionRecoveryWork?.(channelIds, retiredOnly, retry?.has);
     const inScope = (click: DecisionClick) => !channelIds || channelIds.has(click.channelId) || channelIds.has(click.binding.channelId);
@@ -723,7 +726,7 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
         continue;
       }
       try {
-        const result = await continuePending(pendingClick, signal, ready, expiryDue);
+        const result = await continuePending(pendingClick, signal, ready, expiryDue, launchRelease);
         if (result.click && PENDING_STATES.has(result.click.state)) {
           remaining.push(result.click);
         }
@@ -749,8 +752,8 @@ export function createDecisionConsumer(options: DecisionConsumerOptions) {
       if (!inScope(item.click) || attempts?.skipInFlight(id)) continue;
       const due = retry?.ready(id) !== false;
       if (attempts && (due || canExpire(item.click, now()))) {
-        attempts.start(item, signal, attemptSignal => recoverOwed(item, attemptSignal, due));
-      } else await recoverOwed(item, signal, due);
+        attempts.start(item, signal, attemptSignal => recoverOwed(item, attemptSignal, due, launchRelease));
+      } else await recoverOwed(item, signal, due, launchRelease);
     }
     // The saved click stays pending, so the caller's hand-off runs the recovery again once every other click had its turn.
     if (failed) throw failure;
