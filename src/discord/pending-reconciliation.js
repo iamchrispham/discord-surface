@@ -10,7 +10,7 @@ const { nativeOwnerKey, ownerHoldCovers, ownerHoldKey, ownerHoldScope, ownerRout
 
 function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STATES, CODEX_VALIDATION_KINDS, recoveryKind, waitForRecoveryOperation, startReconciliationLookup, recoveryFetch, attachReconciliationWaiter, storeReconciliationSnapshot, hasReconciliationLookup, assertPublicThread, storedChannelMatches, conductorMarkerMatchesTopic, DISPATCH_OUTCOMES }) {
   return {
-    async reconcilePending(before, signal, readyOnly = false, channelIds = null, messageIds = null, onClaudeHandover, qualifiedThread = null) {
+    async reconcilePending(before, signal, readyOnly = false, channelIds = null, messageIds = null, onClaudeHandover, qualifiedThread = null, launchRelease = null) {
       const readWorkMessage = messageId => readMessageForWork(this.state, messageId, { logger: this.logger });
       const getWorkMessage = messageId => readWorkMessage(messageId).message;
       const deadline = Date.now() + this.recoveryTimeoutMs;
@@ -46,7 +46,7 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
       const allowed = message => inScope(message) &&
         (!readyOnly || this.state.getMessageRoute(message.deliveryChannelId || message.channelId)?.ready ||
           isHeldDurable(message));
-      this.startDecisionRecovery(signal, selectedChannels);
+      this.startDecisionRecovery(signal, selectedChannels, false, launchRelease);
       const noticeScope = { channelIds: selectedChannels && [...selectedChannels], messageIds: selectedMessages && [...selectedMessages] };
       const notices = this.notSubmittedFollowUp;
       for (const message of notices.readFailureNotices(noticeScope)) {
@@ -418,7 +418,7 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
               result = await waitForRecoveryOperation(
                 () => startRecoveryOperation(() => this.consumer.handleStoredMessage(storedMessage, signal, {
                   continueUntilFinal: true, handoff: !waitForReply, awaitDispatchOutcome: !waitForReply, onClaudeHandover,
-                  retainNativeObservation, onNativeWorkStart
+                  retainNativeObservation, onNativeWorkStart, launchRelease
                 })),
                 signal,
                 deadline,

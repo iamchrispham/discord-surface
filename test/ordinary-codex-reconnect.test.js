@@ -136,7 +136,7 @@ test('Gateway reconnect notifies binding wakes after partial recovery', async t 
   assert.equal(result.ready, false);
   assert.equal(gateway.transportReady, true);
   assert.deepEqual(calls, ['reconcile', 'ready']);
-  assert.deepEqual(reconciliation, [undefined, { allowPaused: true, readyOnly: true }]);
+  assert.deepEqual(reconciliation, [undefined, { allowPaused: true, readyOnly: true, launchRelease: true }]);
   await gateway.stop();
 });
 

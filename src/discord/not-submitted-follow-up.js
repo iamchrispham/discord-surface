@@ -74,9 +74,8 @@ function createNotSubmittedFollowUp({
   // later attempt with no answer starts a fresh entry. Memory only, as the queued retry is.
   const queuedRetries = new Map();
   const retryKey = messageId => `not-submitted ${messageId}`;
-  // A lasting launch failure repeats until someone fixes it, so the timed retry and the resend rechecks skip such a message.
+  // A lasting launch failure repeats until someone fixes it, so such a message waits for a trigger to release it.
   const lastingFailures = new Set();
-  const mayRetryOnTimer = messageId => !lastingFailures.has(messageId);
   const noticesInFlight = new Set();
   const destinationWork = new Map();
   const loggedUnreadableNoticeIds = new Set();
@@ -288,12 +287,12 @@ function createNotSubmittedFollowUp({
   function noteNotSubmitted(message, outcome) {
     // Marked before any store read, so a read that throws cannot lose the refusal.
     const searchTimedOut = outcome.error instanceof TranscriptSearchTimeout;
-    if (outcome.appServerStartFailed === true) lastingFailures.add(message.id);
-    else lastingFailures.delete(message.id);
-    if (!mayRetryOnTimer(message.id)) {
+    const lasting = outcome.appServerStartFailed === true;
+    if (lasting) {
+      lastingFailures.add(message.id);
       queuedRetries.delete(message.id);
       recoveryHandoff.cancel(retryKey(message.id));
-    }
+    } else lastingFailures.delete(message.id);
     const queued = !searchTimedOut && outcome.noAnswer !== true && queuedRetries.get(message.id);
     if (queued) queued.refused = true;
     const held = notSubmittedRow(state, message.id, outcome);
@@ -302,16 +301,15 @@ function createNotSubmittedFollowUp({
       if (FAILURE_NOTICE_PROVIDERS.includes(held.provider)) sendNotice(message, outcome, { failed: true, decision: held.decisionResult });
       return;
     }
-    if (held?.state !== MESSAGE_STATES.ACCEPTED) return;
+    if (held?.state !== MESSAGE_STATES.ACCEPTED || lasting) return;
     // A listener refusal below its limit is tried again on the timer, with no notice until it ends the message.
     if (searchTimedOut || outcome.retryRefusal === true) return queueRetry(message, outcome);
-    if (!mayRetryOnTimer(message.id) || !FOLLOW_UP_PROVIDERS.includes(held.provider)) return;
+    if (!FOLLOW_UP_PROVIDERS.includes(held.provider)) return;
     sendNotice(message, outcome);
     if (outcome.noAnswer === true) queueRetry(message, outcome);
   }
 
   function queueRetry(message, outcome) {
-    if (!mayRetryOnTimer(message.id)) return;
     queuedRetries.set(message.id, { refused: false, refusalWait: outcome.retryRefusal === true });
     recoveryHandoff.retry(retryKey(message.id), () => retryHeld(message.id), outcome.error);
   }
@@ -320,7 +318,7 @@ function createNotSubmittedFollowUp({
     recoveryHandoff.isPending(retryKey(messageId));
 
   return {
-    mayRetryOnTimer, noteNotSubmitted, noteUncertain, readFailureNotices, readUncertainNotices, resendFailureNotice, waitingForRefusalRetry, schedule,
+    heldAfterLaunchFailure: messageId => lastingFailures.has(messageId), noteNotSubmitted, noteUncertain, readFailureNotices, readUncertainNotices, resendFailureNotice, waitingForRefusalRetry, schedule,
     resetUnreadableNoticeLog: () => loggedUnreadableNoticeIds.clear()
   };
 }
