@@ -229,7 +229,11 @@ function createMessageDispatchHandlers({
     return this.transaction(() => {
       const message = this.getMessage(messageId);
       if (!message || ![MESSAGE_STATES.ACCEPTED, MESSAGE_STATES.SUBMITTED, MESSAGE_STATES.REPLY_READY].includes(message.state)) return message;
-      if (message.state === MESSAGE_STATES.ACCEPTED && !this.hasMessageDispatchClaim(messageId)) return message;
+      if (message.state === MESSAGE_STATES.ACCEPTED) {
+        const attempts = this.db.prepare('SELECT kind, detail FROM receipts WHERE discord_id=? AND kind IN (?, ?)')
+          .all(messageId, DISPATCH_CLAIM_RECEIPT, 'dispatch-not-submitted');
+        if (!attempts.some(receipt => receipt.kind === DISPATCH_CLAIM_RECEIPT) || this.listenerRefusals(attempts)) return message;
+      }
       const error = String(detail?.message || detail || 'native observation unavailable').slice(0, 1000);
       this.db.prepare('UPDATE messages SET error=?, updated_at=? WHERE discord_id=?').run(error, now(), messageId);
       this.receipt(messageId, 'recovery-unavailable', { error: error.slice(0, 200) });

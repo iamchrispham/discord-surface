@@ -5,12 +5,6 @@ function createMessageRecoveryHandlers({
   assertDecisionAnswerRecoverable, MESSAGE_RECOVERY_RESOLUTIONS, LATE_DECISION_ACCEPT,
   holdReleaseResolution, releaseUncertainHold
 }) {
-  // A listener's refusal is certain the session did not get the message, so attempts that all ended refused leave it unexecuted.
-  function listenerRefusals(receipts) {
-    const refusals = receipts.filter(receipt => receipt.kind === 'dispatch-not-submitted' && isListenerRefusalText(parseJson(receipt.detail, {}).error));
-    const claims = receipts.filter(receipt => receipt.kind === DISPATCH_CLAIM_RECEIPT);
-    return refusals.length > 0 && claims.length === refusals.length ? { claims, refusals } : null;
-  }
   const UNATTEMPTED_RECEIPTS = new Set([
     'accepted', 'agent-message', 'watcher-notice', 'watcher-notice-publication',
     'transport-receipt-attempt', 'transport-receipt-outcome', INTERACTION_ORIGIN,
@@ -164,7 +158,7 @@ function createMessageRecoveryHandlers({
         reply_message_id, reply_next_part, error FROM messages WHERE discord_id=?`).get(messageId);
       const hasReply = row.reply_text !== null || row.reply_nonce !== null || row.reply_message_id !== null || row.reply_next_part !== 0;
       const hasParts = this.db.prepare('SELECT 1 FROM reply_parts WHERE discord_id=? LIMIT 1').get(messageId);
-      const refused = listenerRefusals(receipts);
+      const refused = this.listenerRefusals(receipts);
       const refusedAttempt = receipt => Boolean(refused && (refused.claims.includes(receipt) || refused.refusals.includes(receipt)));
       const errorExplained = row.error === null || Boolean(refused && isListenerRefusalText(row.error));
       if (row.observer_cursor !== null || row.observer_marker !== null || !errorExplained || hasReply || hasParts ||
