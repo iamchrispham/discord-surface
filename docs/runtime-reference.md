@@ -1788,14 +1788,15 @@ instead, and the message waits for the listener to attach again, as described un
 [Ordinary Claude session binding](#ordinary-claude-session-binding).
 
 If the Codex app server cannot start and the operating system reports `ENOENT`, `EACCES`, or
-`ENOTDIR`, the Gateway sends no reply. A plain message is then not tried again by the timed retry
-described below, nor by the session's rechecks of an earlier held message or an approved resend,
-even after `recover --resolution not_submitted` or a courier fallback. A held answer to a decision
-can still be tried again by the recovery of decisions, and is tried twice on a reconnect (issue
-#825). The binding's readiness still does not change. The message stays `accepted` and later
+`ENOTDIR`, the Gateway sends no reply and holds the message. A held message, whether a plain
+message or an answer to a decision, is tried again only when one of these events releases it: the
+recovery pass of a reconnect, the recovery pass of a Gateway start, or a wake that a command such
+as `recover` sends to a running Gateway. Each event allows one attempt for the message. No timer tries it: not the timed retry described below, not the session's rechecks
+of an earlier held message or an approved resend, and not a recovery pass that another session's
+timers run. The binding's readiness still does not change. The message stays `accepted` and later
 messages for the session wait behind it. The `held` entry in `status` shows the cause, how to fix
-it, and when the message first waited. A reconnect or a restart starts a recovery pass that tries a
-plain message once more. Fix the cause and restart the Gateway to resume delivery in order.
+it, and when the message first waited. Fix the cause, then restart the Gateway or run a command
+that wakes it, to resume delivery in order.
 
 Other Codex app-server attempts that do not reach submission can get one reply on the message,
 with mentions disabled and recorded in the store so a restart never posts it twice. The Gateway
