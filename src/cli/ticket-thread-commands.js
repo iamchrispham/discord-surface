@@ -5,6 +5,7 @@ const { isDeletedChannelError } = require('../discord/recovery-fetch');
 const { resolveDirectBinding } = require('../direct-post');
 const { GATEWAY_CAPABILITIES } = require('../ordinary-bind/constants');
 const { completeCommandCleanup } = require('./command-cleanup');
+const { printedStoreFlags } = require('./printed-command');
 const { archiveAfterDelivery } = require('./ticket-thread-archive');
 const { OPERATOR_MEMBERSHIP, addTicketThreadOperator } = require('./ticket-thread-operator');
 const {
@@ -163,6 +164,7 @@ async function threadArchive(args, dependencies = {}) {
     const outcome = await archiveAfterDelivery({
       signal: controller.signal,
       deliveryWaitMs: dependencies.deliveryWaitMs,
+      storeFlags: printedStoreFlags(args),
       readDelivery: () => {
         assertStillBound(state, binding);
         return readTicketThreadDelivery(state, binding, threadId);

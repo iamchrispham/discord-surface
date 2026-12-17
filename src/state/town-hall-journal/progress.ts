@@ -8,14 +8,13 @@ import type { TownHallPublication } from '../town-hall-publication/types';
 import { CHILD_POST, TownHallChildPosts, type ChildPostStore } from './child-posts';
 import { townHallDeliveryRefusal } from './delivery-policy';
 import { listTownHallHolds, TOWN_HALL_HOLD_END, TOWN_HALL_HOLD_RECEIPT } from './held-children';
-import { isTownHallSourceDeleted } from './source-access';
+import { deletedSourceWithdrawalCommand, isTownHallSourceDeleted, type TownHallSourceStore } from './source-access';
 import { TOWN_HALL_CHILD_REFUSALS, TOWN_HALL_JOURNAL_RECEIPTS, type TownHallBroadcastRecipient,
   type TownHallBroadcastSnapshot, type TownHallJournalDependencies } from './types';
 
 const { FINAL_INTAKE_REFUSAL_REASONS } = require('../../../src/state/intake') as {
   FINAL_INTAKE_REFUSAL_REASONS: readonly string[];
 };
-const { printedCommand } = require('../../../src/cli/printed-command') as { printedCommand(command: string): string };
 
 export const TOWN_HALL_PROGRESS = {
   PLANNED: 'planned', POSTED: 'posted', NOT_SENT: 'not sent', UNKNOWN: 'outcome unknown', HELD: 'held',
@@ -241,7 +240,8 @@ function keepsBroadcastListed(recipient: ProgressRow, stopped: boolean, sourceTh
     (state === TOWN_HALL_PROGRESS.ACKNOWLEDGED && !sourceThreadDeleted);
 }
 
-export function listUnfinishedTownHalls(deps: TownHallJournalDependencies, state: ProgressStore, states: MessageStates, now: number) {
+export function listUnfinishedTownHalls(deps: TownHallJournalDependencies, state: ProgressStore & TownHallSourceStore,
+  states: MessageStates, now: number, storeFlags = '') {
   const prefix = TOWN_HALL_JOURNAL_RECEIPTS.MANIFEST_PREFIX;
   return state.db.prepare('SELECT DISTINCT kind FROM receipts WHERE kind GLOB ? ORDER BY kind').all(`${prefix}*`).flatMap<BroadcastSummary>(row => {
     const journalKey = String(row.kind).slice(prefix.length);
@@ -255,8 +255,10 @@ export function listUnfinishedTownHalls(deps: TownHallJournalDependencies, state
       const counts = Object.fromEntries(Object.values(TOWN_HALL_PROGRESS).map(status => [status, 0]));
       for (const recipient of recipients) counts[recipient.state] += 1;
       const needsRecovery = room.parts.some(part => part.recover) || recipients.some(recipient => recipient.recover);
+      const withdrawCommand = sourceThreadDeleted && !stopped
+        ? deletedSourceWithdrawalCommand(state, source, broadcastId, storeFlags) : undefined;
       return [{ broadcastId, source, deadlineAt, counts, needsRecovery,
-        ...(sourceThreadDeleted ? { sourceThreadDeleted: true, ...(!stopped ? { withdrawCommand: printedCommand('town-hall-withdraw') } : {}) } : {}) }];
+        ...(sourceThreadDeleted ? { sourceThreadDeleted: true } : {}), ...(withdrawCommand ? { withdrawCommand } : {}) }];
     } catch (error) {
       const failure: unknown = caughtError(error);
       if (!(failure instanceof deps.StateCorruptError || failure instanceof deps.BindingError ||

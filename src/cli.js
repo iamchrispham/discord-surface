@@ -25,7 +25,7 @@ const { createProvisionCommands } = require('./cli/provision-commands');
 const { completeCommandCleanup } = require('./cli/command-cleanup');
 const { createNativeCompletionCommands } = require('./cli/native-completion-commands');
 const { createRecoveryCommands } = require('./cli/recovery-commands');
-const { printedCommand } = require('./cli/printed-command');
+const { printedCommand, printedStoreFlags } = require('./cli/printed-command');
 const { createBoardRefreshCommands } = require('./cli/board-refresh-commands');
 const { createWatcherCommands } = require('./cli/watcher-commands');
 const { createBindingCommands } = require('./cli/binding-commands');
@@ -391,17 +391,12 @@ async function compactStoreCommand(args) {
   print(await compactStore({ dbPath: paths.db, swap: args.swap === true, gatewayStatus: () => gatewayProcessStatus(paths) }));
 }
 
-function statusStoreFlags(args) {
-  return ['state-dir', 'db'].filter(flag => typeof args[flag] === 'string')
-    .map(flag => ` --${flag}='${args[flag].replaceAll("'", "'\\''")}'`).join('');
-}
-
 function status(args) {
   const { deletedDecisionStatus } = require('./state/decision-failure-notice');
   if (Object.hasOwn(args, 'all') && args.all !== true) throw new Error('--all takes no value');
   const messageId = Object.hasOwn(args, 'message-id') ? required(args, 'message-id') : null;
   if (messageId && args.all) throw new Error('--message-id and --all cannot be used together');
-  const storeFlags = statusStoreFlags(args);
+  const storeFlags = printedStoreFlags(args);
   const { state } = openState(args);
   try {
     if (messageId) {
@@ -429,7 +424,8 @@ function status(args) {
         ...uncertainty, ...(answerDelivery ? { answerDelivery } : {}) });
     }
     const { config, readiness: baseReadiness, bindings, held, heldSessions, releasedUncertain, endedFailureNotices,
-      failedDeletedDecisionAnswers, endedDeletedDecisionAnswers, setAsideMessages, setAsideMessageBindings, window, messages, receipts, courierDeliveries } = state.statusHistory({ all: args.all === true });
+      failedDeletedDecisionAnswers, endedDeletedDecisionAnswers, setAsideMessages, setAsideMessageBindings, window, messages, receipts, courierDeliveries } =
+      state.statusHistory({ all: args.all === true, storeFlags });
     if (storeFlags && baseReadiness.refusedThreads) {
       for (const thread of baseReadiness.refusedThreads) thread.recoverCommand += storeFlags;
     }
@@ -440,7 +436,7 @@ function status(args) {
     }
     const { listUnfinishedTownHalls } = require('../dist/state/town-hall-journal/progress');
     const { StateCorruptError, discordNonce } = require('./state');
-    const townHallBroadcasts = listUnfinishedTownHalls({ StateCorruptError, BindingError, discordNonce }, state, MESSAGE_STATES, Date.now());
+    const townHallBroadcasts = listUnfinishedTownHalls({ StateCorruptError, BindingError, discordNonce }, state, MESSAGE_STATES, Date.now(), storeFlags);
     const { threadDeadlineStatus } = require('./cli/thread-deadline-status');
     const { threadDeadlineRetries, ...runtime } = gatewayProcessStatus(pathsFor(args), { includeThreadDeadlineRetries: true });
     const retries = threadDeadlineStatus({ ...runtime, threadDeadlineRetries }, baseReadiness, bindings, storeFlags);

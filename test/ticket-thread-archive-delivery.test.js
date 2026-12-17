@@ -10,6 +10,7 @@ const { createTransportReceiptDelivery } = require('../src/discord/transport-rec
 const { MESSAGE_STATES, READINESS } = require('../src/state');
 const { findTicketThreadById, recordTicketThreadOpened, TICKET_THREAD_RECEIPT_KINDS } = require('../src/state/ticket-threads');
 const { agentFixture, response } = require('./direct-post-fixture');
+const { runPrintedCommand } = require('./helpers/printed-cli-command.cjs');
 
 function fixture(t, archived = false) {
   const f = agentFixture(t);
@@ -132,14 +133,32 @@ test('R2 a still-owed reply is named and work elsewhere under the parent does no
   assert.deepEqual(f.effects, []);
   f.state.beginReply(message.id);
   f.state.markReplyFailure(message.id, new Error('Discord receipt lost'), true, 0);
+  assert.equal(f.state.acceptDiscordMessage({ id: '602', channelId: f.binding.channelId, guildId: f.binding.guildId,
+    authorId: '900', isBot: false, content: 'Unrelated dispatch' }).accepted, true);
+  assert.equal(f.state.claimDispatch('602').claimed, true);
   const unknown = await f.archive({ deliveryWaitMs: 0 });
   assert.deepEqual(unknown.delivery.replies, [{ messageId: '600', state: MESSAGE_STATES.REPLY_UNKNOWN }]);
   assert.equal(unknown.archived, null);
   assert.equal(unknown.reason, 'delivery_pending');
-  assert.match(unknown.message, /reply_unknown.*late Discord receipt or evidence-backed discord-surface recover\..*evidence.*ask the operator/);
+  assert.match(unknown.message, /reply_unknown.*late Discord receipt/);
   assert.equal((await replyStatus(t, f, '600')).state, MESSAGE_STATES.REPLY_UNKNOWN);
   assert.deepEqual(f.effects, []);
-  const ready = f.state.reconcileReplyDelivery(message.id, 'not_sent');
+  const unrelated = () => ['601', '602'].map(id => f.state.getMessage(id));
+  const otherReceipts = () => f.state.db.prepare("SELECT * FROM receipts WHERE discord_id IS NOT '600' ORDER BY id").all();
+  const before = unrelated();
+  const receipts = otherReceipts();
+  const command = /\x60(discord-surface recover[^\x60]+)\x60/.exec(unknown.message)?.[1] ??
+    /\bevidence-backed (discord-surface recover)\./.exec(unknown.message)?.[1];
+  const replay = runPrintedCommand(command, f.dir);
+  assert.equal(f.state.getMessage('602').state, MESSAGE_STATES.DISPATCHING);
+  assert.deepEqual(unrelated(), before);
+  assert.deepEqual(otherReceipts(), receipts);
+  assert.equal(replay.exit, 0, replay.error);
+  assert.equal(replay.output.id, message.id);
+  assert.match(unknown.message, /If you confirm Discord did not post any uncertain part of a reply/);
+  assert.match(unknown.message, /Otherwise, ask the operator/);
+  const ready = f.state.getMessage(message.id);
+  assert.equal(ready.state, MESSAGE_STATES.REPLY_READY);
   await f.reply(ready);
   assert.equal((await f.archive({ deliveryWaitMs: 0 })).archived, true);
 });

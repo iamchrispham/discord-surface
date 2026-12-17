@@ -53,7 +53,7 @@ function createStatusHistoryHandlers({
     });
   }
 
-  function statusHistory({ all = false } = {}) {
+  function statusHistory({ all = false, storeFlags = '' } = {}) {
     const { printedCommand } = require('../cli/printed-command');
     const { deletedDecisionStatus, LATE_DECISION_ACCEPT } = require('./decision-failure-notice');
     const { listDeletedAnswerFailures } = require('../../dist/state/decision/deleted-answer-failures');
@@ -100,7 +100,7 @@ function createStatusHistoryHandlers({
         messages: { newest: newest(STATUS_WINDOW.NEWEST_MESSAGES), shown: messages.length, total: messageTotal },
         receipts: { newest: newest(STATUS_WINDOW.NEWEST_RECEIPTS), shown: receipts.length, total: receiptTotal },
         ...(unreadable.length ? { unreadable } : {}),
-        ...(leftOut ? { leftOut: `${leftOut} owed message${plural} left out, ${printedCommand('status --all')} shows them` } : {})
+        ...(leftOut ? { leftOut: `${leftOut} owed message${plural} left out, ${printedCommand(`status --all${storeFlags}`)} shows them` } : {})
       },
       messages: messages.map(message => {
         const answerDelivery = deletedDecisionStatus(this, message, MESSAGE_STATES);

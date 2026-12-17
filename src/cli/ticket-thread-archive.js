@@ -2,7 +2,8 @@
 
 const { setTimeout: delay } = require('node:timers/promises');
 const { MESSAGE_STATES } = require('../state');
-const { printedCommand } = require('./printed-command');
+const { MESSAGE_RECOVERY_RESOLUTIONS } = require('../state/message-recovery-resolutions');
+const { printedCommand, printedFlag } = require('./printed-command');
 
 const DELIVERY_WAIT_MS = 5000;
 const DELIVERY_POLL_MS = 100;
@@ -23,7 +24,7 @@ function refuseClose(reason, message, { replies, postPending }, waited) {
   return { archived: null, reason, message, delivery: { waited, replies, postPending } };
 }
 
-function refuseAfterDeliveryWait(delivery, waited) {
+function refuseAfterDeliveryWait(delivery, waited, storeFlags) {
   if (!hasPendingDelivery(delivery)) {
     return refuseClose(CLOSE_REFUSAL.DELIVERY_CHANGED,
       `Delivery changed during the close. The thread may be open again. Retry ${printedCommand('thread-archive')} after checking the thread.`,
@@ -35,15 +36,21 @@ function refuseAfterDeliveryWait(delivery, waited) {
     replies.length > 0 && (replies.length === 1 ? 'A reply is still pending.' : 'Replies are still pending.'),
     postPending && 'A post is still pending.'
   ].filter(Boolean).join(' ');
-  const recovery = replies.some(reply => reply.state === MESSAGE_STATES.REPLY_UNKNOWN)
-    ? ` The uncertain reply stays in reply_unknown until a late Discord receipt or evidence-backed ${printedCommand('recover')}. If you have no delivery evidence, ask the operator.`
+  const retryCommands = replies.filter(reply => reply.state === MESSAGE_STATES.REPLY_UNKNOWN)
+    .map(({ messageId }) => printedCommand(
+      `recover ${printedFlag('message-id', messageId)} --resolution ${MESSAGE_RECOVERY_RESOLUTIONS.REPLY_NOT_SENT}${storeFlags}`));
+  const recovery = retryCommands.length
+    ? ' An uncertain reply stays in reply_unknown until a late Discord receipt or evidence-backed recovery. ' +
+      'If you confirm Discord did not post any uncertain part of a reply, queue that reply for delivery with the matching command: ' +
+      retryCommands.map(command => `\`${command}\``).join(', ') + '. Otherwise, ask the operator.'
     : '';
+  const retry = recovery ? 'Retry the archive' : `Retry ${printedCommand('thread-archive')}`;
   return refuseClose(CLOSE_REFUSAL.DELIVERY_PENDING,
-    `${owed} The close was not confirmed and the thread may be open.${recovery} Retry ${printedCommand('thread-archive')} after delivery settles.`,
+    `${owed} The close was not confirmed and the thread may be open.${recovery} ${retry} after delivery settles.`,
     delivery, waited);
 }
 
-async function archiveAfterDelivery({ readDelivery, fetchThread, setArchived, signal, deliveryWaitMs = DELIVERY_WAIT_MS }) {
+async function archiveAfterDelivery({ readDelivery, fetchThread, setArchived, signal, deliveryWaitMs = DELIVERY_WAIT_MS, storeFlags = '' }) {
   const deadline = performance.now() + deliveryWaitMs;
   let before = readDelivery();
   let thread = await fetchThread();
@@ -73,7 +80,7 @@ async function archiveAfterDelivery({ readDelivery, fetchThread, setArchived, si
     do {
       const remaining = deadline - performance.now();
       if (remaining <= 0) {
-        return refuseAfterDeliveryWait(delivery, waited);
+        return refuseAfterDeliveryWait(delivery, waited, storeFlags);
       }
       waited = true;
       await delay(Math.min(remaining, DELIVERY_POLL_MS), undefined, { signal });

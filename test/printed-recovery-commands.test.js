@@ -15,6 +15,7 @@ const { ordinaryBindingDecision } = require('../src/ordinary-codex');
 const { BindingError, MESSAGE_STATES, SurfaceState } = require('../src/state');
 const { fixture, NATIVE, SUCCESSOR } = require('./issue-thread-fixture');
 const { createFixture, markSubmitted, submitCourierAttempt } = require('./helpers/courier-public-recovery.cjs');
+const { runPrintedCommand } = require('./helpers/printed-cli-command.cjs');
 
 async function cliOutput(t, ...args) {
   const argv = process.argv;
@@ -177,10 +178,15 @@ test('status names the full command for showing omitted history', async t => {
     markReplied.run(MESSAGE_STATES.REPLIED, id);
   }
 
-  const output = await cliOutput(t, 'status', '--state-dir', f.dir);
-  assert.equal(JSON.parse(output).window.leftOut, '1 owed message left out, discord-surface status --all shows them');
-  const all = await cliOutput(t, 'status', '--all', '--state-dir', f.dir);
-  assert.equal(JSON.parse(all).window.leftOut, undefined);
+  const fallback = fixture(t);
+  acceptMessage(fallback, '9000');
+  const stateDir = path.join(f.dir, "selected store's runtime");
+  const output = JSON.parse(await cliOutput(t, 'status', '--state-dir', stateDir, '--db', f.state.dbPath));
+  const [, command] = /^1 owed message left out, (.+) shows them$/.exec(output.window.leftOut);
+  const all = runPrintedCommand(command, fallback.dir);
+  assert.equal(all.exit, 0, all.error);
+  assert.deepEqual(all.output.messages.map(message => message.id), f.state.listMessageIds());
+  assert.equal(all.output.window.leftOut, undefined);
 });
 
 test('status projects the exhausted thread retry command with its store flags', () => {

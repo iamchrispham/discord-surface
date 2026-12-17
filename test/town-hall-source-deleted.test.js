@@ -13,6 +13,7 @@ const { listTownHallHolds } = require('../dist/state/town-hall-journal/held-chil
 const { enrollChild } = require('./agent-message-fixtures');
 const { ROOM, SOURCE, TARGET, TOKEN, bindReady, childEvent } = require('./helpers/town-hall-receiving');
 const { acceptChild, fixture, pickUpChild, refused, submitChild, transport } = require('./helpers/town-hall-sending');
+const { runPrintedCommand } = require('./helpers/printed-cli-command.cjs');
 
 const SOURCE_REFUSED = 'agent thread is not actively enrolled under the source binding';
 const OTHER_NATIVE = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
@@ -39,8 +40,6 @@ test('the original source still reads and withdraws exactly once after deletion,
   const resend = transport();
   const refusal = await f.run('town-hall-send', [], resend);
   assert.equal(refusal.exit, 1);
-  assert.equal(refusal.result.stopped,
-    'The town hall source thread was deleted. Use discord-surface town-hall-status or discord-surface town-hall-withdraw with the broadcast ID.');
   assert.deepEqual(resend.calls, []);
   assert.equal(f.cli('town-hall-status', callerFlags(f, { 'agent-thread-id': '110' })).result.stopped,
     'town-hall broadcast not found for this source');
@@ -50,20 +49,23 @@ test('the original source still reads and withdraws exactly once after deletion,
   const intake = f.state.acceptDiscordMessage(childEvent(first.id, f.target, packet), { agentToken: TOKEN });
   assert.equal(intake.reason, 'town-hall-child-refused');
   assert.equal(f.cli('town-hall-status', f.base).result.recipients[0].cause, 'source-unbound');
-  for (const flags of [[], ['--all']]) {
+  const withdrawalCommands = [[], ['--all']].map(flags => {
     const [entry] = f.cli('status', flags).result.townHallBroadcasts;
     assert.equal(entry.sourceThreadDeleted, true);
-    assert.equal(entry.withdrawCommand, 'discord-surface town-hall-withdraw');
-  }
-  const withdrawn = f.cli('town-hall-withdraw', f.base);
-  assert.equal(withdrawn.exit, 0, withdrawn.result?.stopped);
-  assert.equal(withdrawn.result.sourceThreadDeleted, true);
-  assert.equal(withdrawn.result.withdrawal.recorded, true);
-  assert.deepEqual(withdrawn.result.withdrawal.recipients.map(row => row.disposition), ['stopped', 'stopped']);
+    return entry.withdrawCommand;
+  });
+  assert.equal(withdrawalCommands[0], withdrawalCommands[1]);
+  const { exit, output: withdrawn, error } = runPrintedCommand(withdrawalCommands[0], f.store.dir + '/unused-default');
+  assert.equal(exit, 0, withdrawn?.stopped ?? error);
+  assert.equal(refusal.result.stopped,
+    'The town hall source thread was deleted. Check the status report before withdrawing the broadcast.');
+  assert.equal(withdrawn.sourceThreadDeleted, true);
+  assert.equal(withdrawn.withdrawal.recorded, true);
+  assert.deepEqual(withdrawn.withdrawal.recipients.map(row => row.disposition), ['stopped', 'stopped']);
   const receipts = f.state.listReceipts();
   const repeated = f.cli('town-hall-withdraw', f.base);
   assert.equal(repeated.exit, 0);
-  assert.deepEqual(repeated.result, { ...withdrawn.result, withdrawal: { ...withdrawn.result.withdrawal, recorded: false } });
+  assert.deepEqual(repeated.result, { ...withdrawn, withdrawal: { ...withdrawn.withdrawal, recorded: false } });
   assert.deepEqual(f.state.listReceipts(), receipts);
 });
 
@@ -104,6 +106,9 @@ for (const [name, change, expected] of [
     assert.equal(result.stopped, expected);
     assert.deepEqual(discord.calls, []);
     assert.deepEqual(f.state.listReceipts(), receipts);
+    const threadId = flags[flags.indexOf('--agent-thread-id') + 1];
+    const summary = f.cli('status').result.townHallBroadcasts?.find(entry => entry.source?.channelId === threadId);
+    assert.equal(summary?.withdrawCommand, undefined);
   });
 }
 
