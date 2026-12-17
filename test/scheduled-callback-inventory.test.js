@@ -317,6 +317,7 @@ const GUARDED_SITES = {
   'refused thread return': 're-arms after a read or write fails and keeps the durable refusal schedule',
   'town hall hold discovery': 'a failed discovery leaves retained children available and allows the handoff read in the same poll',
   'town hall hold retry': 're-arms after a failed pass and leaves retained children available to the next pass',
+  'ticket thread close deadline': 'only resolves the close wait after claim release and store cleanup have run',
   'refused thread request deadline': 'only aborts the scoped history request',
   'reply delivery abort': `${HANDOFF}: the reply is settled the way a restart settles it`,
   'reply reconciliation retry': `${HANDOFF}: the batch stays queued until its reads succeed`,
