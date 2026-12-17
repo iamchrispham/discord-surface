@@ -135,9 +135,10 @@ async function until(condition, timeoutMs) {
   return condition();
 }
 
-async function startedFixture(t) {
+async function startedFixture(t, { timedDeliveryOwner = true } = {}) {
   const { fixture } = require('./helpers/intake-recovery-fixture');
   const f = fixture(t);
+  if (!timedDeliveryOwner) f.gateway.threadDeadlineRetry.observeDeliveryFailure = () => {};
   await f.gateway.start(f.secret);
   const lines = [];
   f.gateway.logger = line => lines.push(line);
@@ -330,7 +331,7 @@ test('a reconnect recovery whose reconciliation fails runs again and dispatches 
 });
 
 test('a thread message held behind a custody recovery that rejects is recovered by the hand-off and dispatched', { timeout: 30_000 }, async t => {
-  const { f, lines } = await startedFixture(t);
+  const { f, lines } = await startedFixture(t, { timedDeliveryOwner: false });
   const message = f.message('102', '2000');
   f.history.set('2000', [message]);
   assert.equal(f.state.acceptDiscordMessage({ ...message, authorId: 'operator', isBot: false }).accepted, true);
@@ -594,7 +595,7 @@ test('an ordinary binding wake whose history read gets a 503 runs again and disp
 });
 
 test('a thread message held behind a custody recovery whose read gets a 503 is recovered by the hand-off and dispatched', { timeout: 30_000 }, async t => {
-  const { f, lines } = await startedFixture(t);
+  const { f, lines } = await startedFixture(t, { timedDeliveryOwner: false });
   acceptThreadMessage(f);
   // The thread lookup outlives the pass deadline, and its late answer queues the message for a custody retry.
   let answerLookup = null;

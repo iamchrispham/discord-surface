@@ -2080,6 +2080,7 @@ class DiscordGateway {
     }
     const recordUnrecoveredEnrollment = enrollment => {
       const currentEnrollment = this.state.getThreadEnrollment(enrollment.threadId);
+      if (currentEnrollment && this.threadDeadlineRetry.ownsDelivery(enrollment.threadId, currentEnrollment)) return;
       if (currentEnrollment?.active && [THREAD_STATES.GAP, THREAD_STATES.UNAVAILABLE].includes(currentEnrollment.state)) {
         this.threadDeadlineRetry.observe(currentEnrollment);
         failure ||= { ready: false, state: currentEnrollment.state };

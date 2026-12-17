@@ -1,6 +1,7 @@
 'use strict';
 
 const { guardListener, scheduleTimeout } = require('../scheduled-callback');
+const { MESSAGE_STATES } = require('../state');
 const { THREAD_STATES } = require('../state/thread-enrollment');
 const { RECOVERY_DEADLINE_MARKER_PREFIX, isInterruptedRetryBoundary, isRetryableFetchBoundary } = require('./recovery-fetch');
 const { recoverThread } = require('./thread-enrollment');
@@ -11,6 +12,10 @@ const { REFUSAL_MINUTE_MS, REFUSAL_RETURN_DEADLINE_LIMIT, refusalDelay } =
 function isThreadDeadline(enrollment) {
   return enrollment?.active && enrollment.state === THREAD_STATES.UNAVAILABLE &&
     enrollment.detail?.startsWith(RECOVERY_DEADLINE_MARKER_PREFIX);
+}
+
+function isRetryableThreadDelivery(enrollment) {
+  return enrollment?.active && isRetryableFetchBoundary(enrollment.state, enrollment.detail);
 }
 
 function threadRecoveryCommand(threadId) {
@@ -59,7 +64,8 @@ function createThreadDeadlineRetry(gateway, wait, report) {
         const next = entry.attempts === REFUSAL_RETURN_DEADLINE_LIMIT
           ? `Automatic retries ended. Run ${threadRecoveryCommand(id)}`
           : `Next try at ${new Date(entry.due).toISOString()}.`;
-        log(`Thread ${id} recovery deadline (${count}). ${next}`);
+        const reason = entry.delivery ? 'retryable delivery failure' : 'recovery deadline';
+        log(`Thread ${id} ${reason} (${count}). ${next}`);
       }
     },
     handOff: {
@@ -79,8 +85,8 @@ function createThreadDeadlineRetry(gateway, wait, report) {
     entry.running?.abort();
   }
 
-  function eligible(enrollment, binding) {
-    return isThreadDeadline(enrollment) && binding?.active && !state.holdsRefusedThread(enrollment, binding);
+  function retryBoundary(enrollment, delivery) {
+    return isThreadDeadline(enrollment) || (delivery && isRetryableThreadDelivery(enrollment));
   }
 
   function ownsThread(entry, enrollment) {
@@ -88,23 +94,70 @@ function createThreadDeadlineRetry(gateway, wait, report) {
       gateway.isCurrentBinding(entry.binding) && !state.holdsRefusedThread(enrollment, entry.binding);
   }
 
-  function observe(enrollment, previous) {
+  function owesDelivery(entry, enrollment) {
+    return entry.deliveryPending && enrollment.state === THREAD_STATES.READY;
+  }
+
+  function expediteDelivery(entry) {
+    if (entry.running || !entry.deliveryPending || !entry.deliveryWork?.ended) return false;
+    entry.due = Math.min(entry.due, Date.now());
+    return true;
+  }
+
+  function watchDelivery(id, entry, deadline, signal) {
+    const finished = Promise.withResolvers();
+    const work = { ended: false, finished: finished.promise };
+    entry.deliveryWork = work;
+    return guardListener('thread retry delivery completion', () => {
+      finished.resolve();
+      if (entries.get(id) !== entry || entry.deliveryWork !== work) return;
+      if (!signal.aborted && Date.now() < deadline) {
+        entry.deliveryWork = null;
+        return;
+      }
+      work.ended = true;
+      if (expediteDelivery(entry)) {
+        arm();
+        publish();
+      }
+    }, log);
+  }
+
+  function ownsDelivery(id, enrollment) {
+    const entry = entries.get(id);
+    if (!entry) return false;
+    const current = enrollment ?? state.getThreadEnrollment(id);
+    return ownsThread(entry, current) && (owesDelivery(entry, current) ||
+      (current.state === THREAD_STATES.READY && entry.running && !entry.running.signal.aborted) ||
+      (entry.delivery && (retryBoundary(current, true) || isInterruptedRetryBoundary(current))));
+  }
+
+  function observe(enrollment, previous, delivery = false) {
     if (!enrollment || gateway.stopping || (!gateway.starting && !gateway.started)) return;
     const id = enrollment.threadId;
     const entry = entries.get(id);
-    const binding = isThreadDeadline(enrollment) && state.getBinding(enrollment.parentChannelId);
-    if (eligible(enrollment, binding)) {
-      if (entry && ownsThread(entry, enrollment) && previous?.state !== THREAD_STATES.READY) return;
+    const boundary = retryBoundary(enrollment, delivery || entry?.delivery);
+    const binding = boundary && state.getBinding(enrollment.parentChannelId);
+    if (binding?.active && !state.holdsRefusedThread(enrollment, binding)) {
+      if (entry && ownsThread(entry, enrollment) && (delivery || entry.delivery || previous?.state !== THREAD_STATES.READY)) {
+        entry.delivery ||= delivery;
+        return;
+      }
       finishTry(id, entry, tryEnd.closed);
-      entries.set(id, { binding, attempts: 0, due: Date.now() + REFUSAL_MINUTE_MS });
+      entries.set(id, { binding, delivery, attempts: 0, due: Date.now() + REFUSAL_MINUTE_MS });
     } else if (entry) {
       // The running try still owes delivery or a hand-off after its boundary write.
       if (ownsThread(entry, enrollment) &&
-          (isInterruptedRetryBoundary(enrollment) || (entry.running && !entry.running.signal.aborted))) return;
+          (owesDelivery(entry, enrollment) || isInterruptedRetryBoundary(enrollment) ||
+            (entry.running && !entry.running.signal.aborted))) return;
       finishTry(id, entry, tryEnd.closed);
     } else return;
     arm();
     publish();
+  }
+
+  function observeDeliveryFailure(enrollment) {
+    if (isRetryableThreadDelivery(enrollment)) observe(enrollment, null, true);
   }
 
   function foreground(enrollment, signal) {
@@ -119,40 +172,59 @@ function createThreadDeadlineRetry(gateway, wait, report) {
 
   const run = guardListener('thread deadline retry work', async (id, entry, startedAt) => {
     const enrollment = state.getThreadEnrollment(id);
-    if (!ownsThread(entry, enrollment) || (!isThreadDeadline(enrollment) && !isInterruptedRetryBoundary(enrollment))) {
+    if (!ownsThread(entry, enrollment)) return finishTry(id, entry, tryEnd.closed);
+    const deliveryPending = owesDelivery(entry, enrollment);
+    if (!deliveryPending && !retryBoundary(enrollment, entry.delivery) && !isInterruptedRetryBoundary(enrollment)) {
       return finishTry(id, entry, tryEnd.closed);
     }
-    if (gateway.recoveryPromise || gateway.recoveryFollowupPromise || gateway.liveCheckpointPromise ||
-        gateway.reconnectPromise || !state.getMessageRoute(enrollment.parentChannelId)?.ready) {
+    const completionWake = deliveryPending && entry.deliveryWork?.ended;
+    const generalRecovery = gateway.recoveryPromise || gateway.recoveryFollowupPromise ||
+      gateway.liveCheckpointPromise || gateway.reconnectPromise;
+    if ((!completionWake && generalRecovery) || !state.getMessageRoute(enrollment.parentChannelId)?.ready) {
       return finishTry(id, entry, tryEnd.defer);
     }
 
     const controller = new AbortController();
     entry.running = controller;
     publish();
-    const attempt = { channel: null, deadlineReached: false };
+    const attempt = { channel: null, deadlineReached: false, delivery: entry.delivery, deliveryFailed: false };
     const epoch = gateway.lifecycleEpoch;
     const stillRunning = () => entries.get(id) === entry && !controller.signal.aborted &&
       online() && gateway.isCurrentLifecycle(epoch);
     const finish = (outcome, error) => finishTry(id, entry, outcome, startedAt, epoch, error);
     try {
-      await recoverThread(gateway, enrollment, controller.signal, epoch,
-        wait, false, startedAt + gateway.recoveryTimeoutMs, false, undefined, attempt);
+      if (!deliveryPending) {
+        await recoverThread(gateway, enrollment, controller.signal, epoch,
+          wait, false, startedAt + gateway.recoveryTimeoutMs, false, undefined, attempt);
+      }
       if (!stillRunning()) return finish(tryEnd.defer);
       let current = state.getThreadEnrollment(id);
       if (!ownsThread(entry, current)) return finish(tryEnd.closed);
       if (current.state === THREAD_STATES.READY) {
+        let deliveryTimedOut = false;
+        let remaining;
         try {
-          await gateway.reconcilePending(undefined, { allowPaused: true, readyOnly: true, channelIds: [id],
-            qualifiedThread: { channel: attempt.channel, binding: entry.binding } });
+          const qualifiedThread = { threadId: id, channel: attempt.channel, binding: entry.binding,
+            watchDelivery: deadline => watchDelivery(id, entry, deadline, controller.signal),
+            continueDelivery: deliveryPending, previousDelivery: deliveryPending ? entry.deliveryWork?.finished : undefined,
+            retainNativeObservation: true, onDeliveryDeadline: () => { deliveryTimedOut = true; } };
+          remaining = await gateway._reconcilePending(new Date().toISOString(), controller.signal, true, [id], null, undefined, qualifiedThread);
         } catch (error) {
           if (!stillRunning()) return finish(tryEnd.defer);
+          if (ownsDelivery(id) && isRetryableThreadDelivery(state.getThreadEnrollment(id))) return finish(tryEnd.deadline);
           return finish(gateway.isCurrentBinding(entry.binding) ? tryEnd.handOff : tryEnd.closed, error);
         }
         if (!stillRunning()) return finish(tryEnd.defer);
         current = state.getThreadEnrollment(id);
-        if (!ownsThread(entry, current) || current.state === THREAD_STATES.READY) return finish(tryEnd.closed);
+        if (!ownsThread(entry, current)) return finish(tryEnd.closed);
+        if (current.state === THREAD_STATES.READY) {
+          entry.deliveryPending = deliveryTimedOut && remaining.some(message => message.state !== MESSAGE_STATES.SUBMITTED);
+          return finish(entry.deliveryPending ? tryEnd.defer : tryEnd.closed);
+        }
+        entry.deliveryPending = false;
+        if (entry.delivery && isRetryableThreadDelivery(current)) return finish(tryEnd.deadline);
       }
+      if (entry.delivery && retryBoundary(current, true)) return finish(attempt.deliveryFailed ? tryEnd.deadline : tryEnd.defer);
       if (isThreadDeadline(current)) return finish(attempt.deadlineReached ? tryEnd.deadline : tryEnd.defer);
       if (isInterruptedRetryBoundary(current)) return finish(tryEnd.defer);
       const fetchState = current.state === THREAD_STATES.PENDING ? THREAD_STATES.UNAVAILABLE : current.state;
@@ -167,6 +239,7 @@ function createThreadDeadlineRetry(gateway, wait, report) {
     } finally {
       controller.abort();
       entry.running = null;
+      expediteDelivery(entry);
     }
   }, log);
 
@@ -187,13 +260,18 @@ function createThreadDeadlineRetry(gateway, wait, report) {
 
   function transportChanged() {
     if (!online() && (gateway.started || !gateway.starting || gateway.stopping)) {
-      for (const [id, entry] of entries) finishTry(id, entry, tryEnd.closed);
+      for (const [id, entry] of entries) {
+        if ((entry.delivery || entry.deliveryPending) && gateway.started && !gateway.stopping) entry.running?.abort();
+        else finishTry(id, entry, tryEnd.closed);
+      }
       publish();
     }
     arm();
   }
 
-  return { observe, foreground, transportChanged, owns: enrollment => entries.has(enrollment.threadId) && isThreadDeadline(enrollment) };
+  return { observe, observeDeliveryFailure, foreground, transportChanged, ownsDelivery,
+    owns: enrollment => (entries.has(enrollment.threadId) && isThreadDeadline(enrollment)) ||
+      ownsDelivery(enrollment.threadId, enrollment) };
 }
 
-module.exports = { createThreadDeadlineRetry, isThreadDeadline, threadRecoveryCommand };
+module.exports = { createThreadDeadlineRetry, isThreadDeadline, isRetryableThreadDelivery, threadRecoveryCommand };
