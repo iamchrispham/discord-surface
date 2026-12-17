@@ -161,9 +161,8 @@ test('drain expiry declares every counted peer and the step still pending', asyn
     const detail = gateDeclineDetail('owned writer completion is unknown', { watchdogStop, other: 'x'.repeat(1024) });
     assert.equal(noVerdict(REASONS.CLEANUP, detail, null, fd), NO_VERDICT);
   } finally { fs.closeSync(fd); }
-  const line = fs.readFileSync(report, 'utf8').trim();
-  assert.match(line, /^APERTURE-GATE-INDETERMINATE reason=cleanup: watchdog drain deadline expired before cleanup was confirmed/);
-  assert.ok(line.includes('pending=group-peers run=' + run + ' last counted=' + JSON.stringify(expected)));
+  assert.equal(fs.readFileSync(report, 'utf8'), '\nAPERTURE-GATE-INDETERMINATE reason=cleanup: owned writer completion is unknown'
+    + ' watchdog drain deadline expired before cleanup was confirmed, pending=group-peers run=' + run + ' last counted=' + JSON.stringify(expected) + '\n');
 });
 
 test('a manager deadline before the first drain observation reports unknown processes', async () => {
@@ -220,6 +219,12 @@ test('the manager writes the watchdog drain deadline report after the body exits
   const [{ fd, line }] = declaration;
   const processes = [...live, escaped].map(({ state, ...fields }) => fields);
   assert.equal(fd, 2);
-  assert.ok(line.startsWith('\nAPERTURE-GATE-INDETERMINATE reason=cleanup: watchdog drain deadline expired before cleanup was confirmed'), line);
-  assert.ok(line.includes('pending=group-peers run=' + worker + '@' + gate.deadline + ' last counted=' + JSON.stringify(processes)), line);
+  const report = ' watchdog drain deadline expired before cleanup was confirmed, pending=group-peers run=' + worker + '@' + gate.deadline
+    + ' last counted=' + JSON.stringify(processes) + '\n';
+  assert.ok(line.endsWith(report), line);
+  const before = line.slice(0, -report.length);
+  assert.match(before, /^\nAPERTURE-GATE-INDETERMINATE reason=cleanup: owned writer completion is unknown; scratch custody retained observed=\{/);
+  const observed = JSON.parse(before.slice(before.indexOf(' observed=') + ' observed='.length));
+  assert.equal(observed.watchdogStop.event, 'deadline');
+  assert.equal('drain' in observed.watchdogStop, false, 'the observed record keeps the shape it had before the drain report');
 });
