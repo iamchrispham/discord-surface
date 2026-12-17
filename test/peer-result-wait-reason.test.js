@@ -1,0 +1,253 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { setImmediate: yieldIO } = require('node:timers/promises');
+const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
+const { InMemoryTransport } = require('@modelcontextprotocol/sdk/inMemory.js');
+const { createPeerMcp } = require('../src/peer/server');
+const { createPeerService } = require('../src/peer/service');
+const { openState } = require('../src/cli');
+const { createSurfaceConsumer } = require('../src/discord');
+const { CodexProvider } = require('../src/native');
+const { watchAcknowledgments, recordNativeAcknowledgment, acknowledgmentCommand } = require('../src/acknowledgment');
+
+const START = Date.parse('2026-10-09T12:57:44Z');
+const SOURCE = '11111111-1111-4111-8111-111111111111';
+const TARGET = '22222222-2222-4222-8222-222222222222';
+const KEY = 'wait-reason-request';
+const REQUEST_ID = '30301';
+const EARLIER_ID = '30300';
+const EARLIER_TEXT = 'Earlier request from the operator, private wording';
+const REQUEST_TEXT = 'Which release contains the change?';
+const TOKEN = 'scratch-signing-key';
+const MINUTES = [1, 10, 30];
+
+// Four ways a request sits without pickup, and two controls that were picked up.
+const MODES = Object.freeze({
+  BUSY: 'busy', LOST: 'lost', HELD: 'held', UNWRITTEN: 'unwritten', PICKED_UP: 'picked-up', COMPLETED: 'completed'
+});
+
+function bind(state, dir, provider, nativeId, channelId, threadId) {
+  state.bind({ guildId: '100', channelId, provider, nativeId, workspace: dir,
+    ...(provider === 'claude' ? { endpoint: path.join(dir, 'unused.sock') } : { sessionRoot: path.join(dir, 'sessions') }),
+    conductorId: `${provider}-conductor`, repoKey: `github.com/example/${provider}` }, { intakeCutoff: '100' });
+  state.markIntakeBoundary(channelId, 'ready', 'history covered');
+  const binding = state.setBindingReadiness(channelId, 'ready', 'ready', state.getBinding(channelId));
+  state.enrollThread({ threadId, parentChannelId: channelId, guildId: '100', adoptionCutoff: '100' }, binding);
+  state.setThreadBaseline(threadId, '100', binding);
+  state.markThreadBoundary(threadId, 'ready', 'ready', null, null, binding);
+  return binding;
+}
+
+function heldStatus(state) {
+  const { heldSessions } = state.statusHistory();
+  const own = heldSessions.find(hold => hold.messageId === REQUEST_ID);
+  const ahead = heldSessions.filter(hold => hold.messageId !== REQUEST_ID);
+  return { reason: own?.reason ?? null, waitingBehind: ahead.reduce((count, hold) => count + hold.waiting, 0) };
+}
+
+async function scenario(mode, clock) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'peer-wait-reason-'));
+  const db = path.join(dir, 'state.sqlite');
+  const { state } = openState({ 'state-dir': dir, db }, { machineIdReader: () => 'wait-reason-machine' });
+  const sessionRoot = path.join(dir, 'sessions');
+  const transcript = path.join(sessionRoot, `rollout-${TARGET}.jsonl`);
+  const trace = (type, payload) => fs.appendFileSync(transcript,
+    `${JSON.stringify({ timestamp: new Date().toISOString(), type, payload })}\n`);
+  const pending = [];
+  const work = [];
+  const life = new AbortController();
+  const inTurn = ![MODES.PICKED_UP, MODES.COMPLETED].includes(mode);
+  const observations = {};
+  let api, client, consumer, watcher, failure;
+  try {
+    fs.mkdirSync(sessionRoot);
+    trace('session_meta', { id: TARGET, cwd: dir });
+    if (inTurn) trace('event_msg', { type: 'task_started', turn_id: 'other' });
+    state.setConfig({ guildId: '100', operatorId: '900', secretFile: path.join(dir, 'unused') });
+    bind(state, dir, 'claude', SOURCE, '101', '102');
+    const binding = bind(state, dir, 'codex', TARGET, '201', '202');
+    let event, packet;
+    const fetchImpl = async (url, init) => {
+      if (init.method === 'GET') return Response.json({ id: '202', guild_id: '100' });
+      const payload = JSON.parse(init.body.get('payload_json'));
+      const file = init.body.get('files[0]');
+      packet = Buffer.from(await file.arrayBuffer());
+      event = { id: REQUEST_ID, guildId: '100', channelId: '202', type: 0,
+        author: { id: '901', bot: true }, channel: { parentId: '201', isThread: () => true },
+        content: payload.content, nonce: payload.nonce, attachments: [{ name: file.name, size: packet.length,
+          contentType: file.type, url: `https://cdn.discordapp.com/attachments/202/${REQUEST_ID}/agent-message.tether` }] };
+      return Response.json({ id: REQUEST_ID });
+    };
+    api = createPeerMcp(createPeerService({ state, stateDir: dir, provider: 'claude', token: TOKEN, fetchImpl,
+      callerDependencies: { resolveClaudeCaller: async () => ({ sessionId: SOURCE, harness: 'claude-code' }) } }));
+    client = new Client({ name: 'wait-reason', version: '1' });
+    const [serverSide, clientSide] = InMemoryTransport.createLinkedPair();
+    await api.connect(serverSide);
+    await client.connect(clientSide);
+    const call = async (name, args) => {
+      const response = await client.callTool({ name, arguments: args });
+      assert.ok(!response.isError, response.content[0].text);
+      return JSON.parse(response.content[0].text);
+    };
+    const provider = new CodexProvider({ root: sessionRoot,
+      acknowledgmentFor: message => acknowledgmentCommand(message, db),
+      run: async (_command, submission) => {
+        const id = submission.text.match(/Message ID: (\d+)\./)[1];
+        if (mode === MODES.UNWRITTEN && id === REQUEST_ID) {
+          return { status: 'not_submitted', beforeWrite: true, error: new Error('queue unavailable before write') };
+        }
+        if (mode !== MODES.LOST || id !== REQUEST_ID) pending.push(id);
+        return { status: 'submitted' };
+      }
+    });
+    consumer = createSurfaceConsumer({ state, stateDir: dir, providers: { codex: provider },
+      agentCredential: () => TOKEN, agentBotId: () => '901',
+      agentAttachmentFetch: async () => new Response(packet),
+      sendTransportReceipt: async message => ({ messageId: message.id }), sendReply: async () => assert.fail('unexpected reply'),
+      observeOptions: { logger: () => {} } });
+    watcher = watchAcknowledgments({ state, send: async message => ({ targetMessageId: message.id }),
+      onAcknowledged: id => consumer.releaseAcknowledged(id), logger: () => {} });
+    await watcher.drain();
+    const waitFor = async (check, label) => {
+      const end = performance.now() + 5000;
+      while (!check()) {
+        if (failure) throw failure;
+        if (performance.now() > end) throw new Error(`${label}: ${JSON.stringify(state.statusHistory().messages)}`);
+        await yieldIO();
+      }
+    };
+    const intake = async message => {
+      let received;
+      const job = consumer.handleMessage(message, life.signal, binding, (_event, result) => { received = result; });
+      work.push(job);
+      job.catch(error => { failure = error; });
+      await waitFor(() => received, 'no intake');
+      assert.equal(received.accepted, true, JSON.stringify(received));
+      await consumer.waitForReceipts();
+      await yieldIO();
+    };
+    const submitted = id => state.getMessage(id)?.state === 'submitted';
+    if (mode === MODES.HELD) {
+      await intake({ id: EARLIER_ID, channelId: '201', guildId: '100', author: { id: '900', bot: false }, type: 0,
+        content: EARLIER_TEXT });
+      await waitFor(() => submitted(EARLIER_ID), 'earlier work submitted');
+    }
+    const textFile = path.join(dir, 'request.txt');
+    fs.writeFileSync(textFile, REQUEST_TEXT);
+    const send = await call('peer_send', { peer: { conductorId: 'codex-conductor' }, text_file: textFile, dedupe_key: KEY });
+    assert.equal(send.status, 'sent');
+    await intake(event);
+    if (mode === MODES.UNWRITTEN) await work.at(-1);
+    else if (mode !== MODES.HELD) await waitFor(() => submitted(REQUEST_ID), 'request submitted');
+    if (!inTurn) {
+      assert.deepEqual(pending, [REQUEST_ID]);
+      const ack = recordNativeAcknowledgment(state, { provider: 'codex', messageId: REQUEST_ID,
+        nativeId: TARGET, generation: binding.generation });
+      assert.equal(ack.recorded, true);
+      await watcher.drain();
+      await yieldIO();
+    }
+    if (mode === MODES.COMPLETED) {
+      const recipient = createPeerService({ state, stateDir: dir, provider: 'codex', token: TOKEN,
+        callerDependencies: { environment: { CODEX_THREAD_ID: TARGET } },
+        fetchImpl: async (url, init) => Response.json(init.method === 'GET'
+          ? { id: url.split('/').at(-1), guild_id: '100' } : { id: '30302' }) });
+      const reply = await recipient.send({ reply_to: KEY, text: 'The next release.', dedupe_key: 'wait-reason-result' });
+      assert.equal(reply.status, 'sent');
+      state.completeAgentHandledWithoutPost({ provider: 'codex', nativeId: TARGET, generation: binding.generation,
+        messageId: REQUEST_ID });
+    }
+    for (let minute = 1; minute <= MINUTES.at(-1); minute++) {
+      clock.tick(60000);
+      await yieldIO();
+      await yieldIO();
+      if (!MINUTES.includes(minute)) continue;
+      if (failure) throw failure;
+      await watcher.drain();
+      await consumer.waitForReceipts();
+      await yieldIO();
+      const result = await call('peer_result', { correlation_id: KEY });
+      assert.equal(result.deliveries.length, 1);
+      observations[minute] = { result, status: heldStatus(state) };
+    }
+    return observations;
+  } finally {
+    life.abort();
+    consumer?.abortNativeWork();
+    await watcher?.stop();
+    await Promise.allSettled(work);
+    await consumer?.waitForNativeWork();
+    await consumer?.waitForReceipts();
+    consumer?.stopTranscriptSearch();
+    await client?.close();
+    await api?.close();
+    state.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function run(t, mode) {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: START });
+  try { return await scenario(mode, t.mock.timers); }
+  finally { t.mock.timers.reset(); }
+}
+
+// The adapter cannot see a queued request get lost, so a dropped one reads like a waiting one: only its age grows.
+const CASES = [
+  { mode: MODES.BUSY, state: 'submitted', picked: false, waitReason: 'waiting_for_pickup',
+    status: { reason: 'sent_not_acknowledged', waitingBehind: 0 } },
+  { mode: MODES.LOST, state: 'submitted', picked: false, waitReason: 'waiting_for_pickup',
+    status: { reason: 'sent_not_acknowledged', waitingBehind: 0 } },
+  { mode: MODES.HELD, state: 'accepted', picked: false, waitReason: 'held_behind_earlier_work',
+    status: { reason: null, waitingBehind: 1 } },
+  { mode: MODES.UNWRITTEN, state: 'accepted', picked: false, waitReason: 'not_written',
+    status: { reason: 'not_submitted', waitingBehind: 0 } },
+  { mode: MODES.PICKED_UP, state: 'submitted', picked: true, waitReason: null,
+    status: { reason: null, waitingBehind: 0 } },
+  { mode: MODES.COMPLETED, state: 'agent_handled_without_post', picked: true, completed: true, waitReason: null,
+    status: { reason: null, waitingBehind: 0 } }
+];
+
+for (const expected of CASES) {
+  test(`peer_result gives a ${expected.mode} request its age and the wait status gives it`, async t => {
+    const observations = await run(t, expected.mode);
+    for (const minute of MINUTES) {
+      const { result, status } = observations[minute];
+      const [delivery] = result.deliveries;
+      assert.equal(delivery.messageId, REQUEST_ID);
+      assert.deepEqual({
+        state: delivery.state, nativeAcknowledged: delivery.nativeAcknowledged, completed: delivery.completed,
+        ageSeconds: delivery.ageSeconds, waitReason: delivery.waitReason
+      }, {
+        state: expected.state, nativeAcknowledged: expected.picked, completed: expected.completed === true,
+        ageSeconds: minute * 60, waitReason: expected.waitReason
+      }, `${expected.mode} at ${minute} minutes`);
+      assert.deepEqual(status, expected.status, `${expected.mode} status at ${minute} minutes`);
+    }
+  });
+}
+
+test('a held request tells the sender nothing about the earlier work it waits behind', async t => {
+  const observations = await run(t, MODES.HELD);
+  for (const minute of MINUTES) {
+    const { result } = observations[minute];
+    const text = JSON.stringify(result);
+    assert.equal(result.deliveries[0].waitReason, 'held_behind_earlier_work');
+    assert.deepEqual(Object.keys(result.deliveries[0]).sort(), [
+      'ageSeconds', 'completed', 'completionReceiptId', 'messageId', 'nativeAcknowledged', 'state', 'waitReason'
+    ]);
+    assert.equal(text.includes(EARLIER_ID), false, text);
+    assert.equal(text.includes(EARLIER_TEXT), false, text);
+    assert.equal(text.includes('"waiting"'), false, text);
+  }
+});
+
+test('the wait vocabulary is the three words the reference page defines', () => {
+  const { DELIVERY_WAIT } = require('../src/state/held-sessions');
+  assert.deepEqual(Object.values(DELIVERY_WAIT).sort(), ['held_behind_earlier_work', 'not_written', 'waiting_for_pickup']);
+});

@@ -110,7 +110,17 @@ function createStatusHistoryHandlers({
       courierDeliveries
     };
   }
-  return { statusHistory };
+
+  // Holds are per native session, so that session's unfinished rows give the same answer status gives.
+  function deliveryWait(message) {
+    const { OWNER_BLOCKING_STATES } = require('./owner-hold');
+    const { walkHeldSessions } = require('./held-sessions');
+    const messages = this.listMessagesInStates(OWNER_BLOCKING_STATES, message.id, message);
+    const { deliveryWaits } = walkHeldSessions(this, messages, this.listHeldNotSubmitted(), (messageId, read) =>
+      decoded([], { read: 'session hold', messageId }, read), compareDiscordIds);
+    return deliveryWaits.get(message.id) ?? null;
+  }
+  return { statusHistory, deliveryWait };
 }
 
 module.exports = { STATUS_WINDOW, createStatusHistoryHandlers };

@@ -14,6 +14,22 @@ const HOLD_REASON = Object.freeze({
   THREAD: 'thread_not_ready'
 });
 
+// Why a delivery has no pickup yet, as a peer sender reads it. Never names or counts the other work.
+const DELIVERY_WAIT = Object.freeze({
+  WAITING_FOR_PICKUP: 'waiting_for_pickup',
+  HELD_BEHIND_EARLIER_WORK: 'held_behind_earlier_work',
+  NOT_WRITTEN: 'not_written'
+});
+
+// Only a confirmed write waits for pickup, so an unknown write or an unready route reads as not written.
+const DELIVERY_WAIT_FOR_HOLD = Object.freeze({
+  [HOLD_REASON.SENT]: DELIVERY_WAIT.WAITING_FOR_PICKUP,
+  [HOLD_REASON.NOT_SUBMITTED]: DELIVERY_WAIT.NOT_WRITTEN,
+  [HOLD_REASON.UNCERTAIN]: DELIVERY_WAIT.NOT_WRITTEN,
+  [HOLD_REASON.THREAD]: DELIVERY_WAIT.NOT_WRITTEN,
+  [HOLD_REASON.REPLYING]: null
+});
+
 function holdDetails(state, message, notSubmitted) {
   const { id, state: phase, updatedAt } = message;
   if (phase === MESSAGE_STATES.UNCERTAIN) {
@@ -39,7 +55,8 @@ function holdDetails(state, message, notSubmitted) {
 }
 
 // Status already loads the unresolved rows. Do not read completed history to count the queue behind a hold.
-function listHeldSessions(state, messages, notSubmitted, decoded, compareDiscordIds) {
+// The same pass gives each unfinished message its delivery wait, so status and a peer sender cannot disagree.
+function walkHeldSessions(state, messages, notSubmitted, decoded, compareDiscordIds) {
   const heldByMessage = new Map(notSubmitted.map(hold => [hold.messageId, hold]));
   const sessions = new Map();
   for (const message of messages) {
@@ -55,6 +72,7 @@ function listHeldSessions(state, messages, notSubmitted, decoded, compareDiscord
     sessions.set(key, rows);
   }
   const result = [];
+  const deliveryWaits = new Map();
   for (const rows of sessions.values()) {
     const precedes = (a, b) => isDiscordId(a.id) && isDiscordId(b.id)
       ? compareDiscordIds(a.id, b.id) : a.createdAt.localeCompare(b.createdAt);
@@ -65,8 +83,13 @@ function listHeldSessions(state, messages, notSubmitted, decoded, compareDiscord
       const deliveryChannelId = deliveryRouteId(message);
       const threadHold = threadHolds.get(deliveryChannelId);
       const predecessor = sessionHold || threadHold;
-      if (predecessor && message.state === MESSAGE_STATES.ACCEPTED) predecessor.waiting++;
-      if (!hold || (hold.reason === HOLD_REASON.THREAD && threadHold)) continue;
+      const behind = Boolean(predecessor) && message.state === MESSAGE_STATES.ACCEPTED;
+      if (behind) predecessor.waiting++;
+      if (!hold || (hold.reason === HOLD_REASON.THREAD && threadHold)) {
+        deliveryWaits.set(message.id, behind ? DELIVERY_WAIT.HELD_BEHIND_EARLIER_WORK : DELIVERY_WAIT.NOT_WRITTEN);
+        continue;
+      }
+      deliveryWaits.set(message.id, DELIVERY_WAIT_FOR_HOLD[hold.reason]);
       const entry = {
         provider: message.provider, nativeId: message.nativeId, generation: message.generation,
         messageId: message.id, channelId: message.channelId, deliveryChannelId, ...hold, waiting: 0
@@ -76,7 +99,11 @@ function listHeldSessions(state, messages, notSubmitted, decoded, compareDiscord
       else sessionHold ??= entry;
     }
   }
-  return result;
+  return { heldSessions: result, deliveryWaits };
 }
 
-module.exports = { listHeldSessions };
+function listHeldSessions(...args) {
+  return walkHeldSessions(...args).heldSessions;
+}
+
+module.exports = { DELIVERY_WAIT, listHeldSessions, walkHeldSessions };

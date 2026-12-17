@@ -87,9 +87,15 @@ function deliveryEvidence(state, messageId, packet) {
       detail.nativeId === packet.target.nativeId && detail.provider === packet.target.provider &&
       detail.generation === packet.target.generation && sameAddress(detail.source, packet.source) && sameAddress(detail.target, packet.target);
   });
-  return { messageId, state: message.state, nativeAcknowledged: state.hasNativeAcknowledgment(message),
+  return { message, evidence: { messageId, state: message.state, nativeAcknowledged: state.hasNativeAcknowledgment(message),
     completed: message.state === MESSAGE_STATES.AGENT_HANDLED_WITHOUT_POST && Boolean(completion),
-    completionReceiptId: completion?.id ?? null };
+    completionReceiptId: completion?.id ?? null } };
+}
+
+// A result's pickup belongs to the caller's own session, so only the caller's own requests carry a wait.
+function withDeliveryWait(state, message, evidence) {
+  return { ...evidence, ageSeconds: Math.floor((Date.now() - Date.parse(message.createdAt)) / 1000),
+    waitReason: state.deliveryWait(message) };
 }
 
 function inspectPeerResult(state, source, correlationId) {
@@ -122,9 +128,10 @@ function inspectPeerResult(state, source, correlationId) {
     const candidate = state.getAgentMessage(discordId)?.packet;
     if (!candidate) continue;
     validateAgentMessage(candidate);
-    const evidence = deliveryEvidence(state, discordId, candidate);
-    if (!evidence) continue;
-    if (packetMatchesRecordedIdentity(candidate, records)) deliveries.push(evidence);
+    const found = deliveryEvidence(state, discordId, candidate);
+    if (!found) continue;
+    const { message, evidence } = found;
+    if (packetMatchesRecordedIdentity(candidate, records)) deliveries.push(withDeliveryWait(state, message, evidence));
     else if (packet.kind === KINDS.REQUEST && (candidate.kind === KINDS.RESULT && candidate.replyTo === packet.id &&
       sameAddress(candidate.source, packet.target) && sameAddress(candidate.target, packet.source) ||
       ((packet.routingVersion === undefined || canonicalRecord.legacyAgentPacket?.kind === KINDS.REQUEST) &&

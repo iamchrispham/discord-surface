@@ -1707,6 +1707,10 @@ class SurfaceState {
     return statusHistoryHandlers.statusHistory.apply(this, arguments);
   }
 
+  deliveryWait(message) {
+    return statusHistoryHandlers.deliveryWait.call(this, message);
+  }
+
   readConnectionReportValue() { return connectionReport().readConnectionReportValue.call(this); }
 
   saveConnectionReport(report, writer, options) { return connectionReport().saveConnectionReport.call(this, report, writer, options); }

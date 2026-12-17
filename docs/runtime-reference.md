@@ -3052,7 +3052,8 @@ is the request packet ID.
 - `peer_result({correlation_id})` inspects this caller's outbound correlation.
 Transport outcome, native delivery, acknowledgment and terminal completion are separate fields.
 Received result text does not imply native consumption. Reading this tool never acknowledges or
-completes custody.
+completes custody. Each delivery of the caller's request also carries `ageSeconds` and
+`waitReason`, described under [How long a peer request has waited, and why](#how-long-a-peer-request-has-waited-and-why).
 - `post({role, text_file, dedupe_key, ...})` selects an existing operation.
 `announce` posts to the caller's bound parent. `board` additionally requires `message_id` and
 uses the existing board-update provenance checks, including a conductor binding. `child`
@@ -3068,6 +3069,33 @@ Keep the same dedupe key and content after an uncertain outcome. A changed owner
 is not permission to replay. These tools do not establish CLI active-turn steering or repair
 native pickup. Installation, current-source tests, and an actual native correlated round trip
 remain separate qualification steps.
+
+### How long a peer request has waited, and why
+
+Each delivery of the caller's own request in `peer_result` has two more fields. `ageSeconds` is
+the number of seconds since the target's adapter accepted the delivery. `waitReason` says why the
+target session has not picked it up yet. It is `null` once the session has acknowledged or
+completed the delivery, and for a delivery that ended without pickup, such as `dispatch_failed`,
+whose `state` already says how it ended. Otherwise it is one of three words:
+
+- `waiting_for_pickup`: the adapter wrote the request to the session, and the session has not
+  acknowledged it yet.
+- `held_behind_earlier_work`: the adapter is holding the request until the session finishes
+  earlier work it was given. The sender is not told what that work is or how much there is.
+- `not_written`: the adapter has no confirmed write of the request to the session. A write failed
+  before it reached the session, the outcome of a write is unknown, the route is not ready, or
+  the write has not started yet.
+
+The word comes from the same rule that fills `heldSessions` in `status` on the target's machine,
+so the two cannot disagree. `waiting_for_pickup` is a delivery listed there as
+`sent_not_acknowledged`. `held_behind_earlier_work` is one counted in another hold's `waiting`.
+`not_written` is one listed as `not_submitted`, `uncertain_delivery` or `thread_not_ready`, or an
+unfinished one that no hold covers, such as a write that has not started. That `status` says
+which, and how the hold ends. A result coming back to the caller carries neither field.
+
+The adapter cannot know that a session dropped a request it had already queued. Such a request
+keeps reading `waiting_for_pickup` while its age grows, the same as one the session has not reached
+yet. A long wait with no pickup is the sign to ask again.
 
 ### Peer result inspection from a native shell
 
