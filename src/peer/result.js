@@ -92,10 +92,15 @@ function deliveryEvidence(state, messageId, packet) {
     completionReceiptId: completion?.id ?? null } };
 }
 
+// A clock that stepped back reads as just accepted, and a date the store cannot parse gives no age.
+function ageSeconds(createdAt) {
+  const acceptedAt = Date.parse(createdAt);
+  return Number.isFinite(acceptedAt) ? Math.max(0, Math.floor((Date.now() - acceptedAt) / 1000)) : null;
+}
+
 // A result's pickup belongs to the caller's own session, so only the caller's own requests carry a wait.
 function withDeliveryWait(state, message, evidence) {
-  return { ...evidence, ageSeconds: Math.floor((Date.now() - Date.parse(message.createdAt)) / 1000),
-    waitReason: state.deliveryWait(message) };
+  return { ...evidence, ageSeconds: ageSeconds(message.createdAt), waitReason: state.deliveryWait(message) };
 }
 
 function inspectPeerResult(state, source, correlationId) {

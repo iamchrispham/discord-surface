@@ -1338,6 +1338,8 @@ class SurfaceState {
 
   approveRefusedDispatchResend(messageId, dispatchNumber) { return messageDispatchHandlers.approveRefusedDispatchResend.apply(this, arguments); }
 
+  dispatchRouteNotReady(check) { return messageDispatchHandlers.dispatchRouteNotReady(check); }
+
   hasMessageDispatchClaim(messageId) {
     return Boolean(this.db.prepare('SELECT 1 FROM receipts WHERE kind=? AND discord_id=? LIMIT 1')
       .get(DISPATCH_CLAIM_RECEIPT, messageId));

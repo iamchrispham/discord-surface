@@ -14,30 +14,6 @@ const HOLD_REASON = Object.freeze({
   THREAD: 'thread_not_ready'
 });
 
-// Why a delivery has no pickup yet, as a peer sender reads it. Never names or counts the other work.
-const DELIVERY_WAIT = Object.freeze({
-  WAITING_FOR_PICKUP: 'waiting_for_pickup',
-  HELD_BEHIND_EARLIER_WORK: 'held_behind_earlier_work',
-  NOT_WRITTEN: 'not_written',
-  WRITE_UNKNOWN: 'write_unknown',
-  ROUTE_NOT_READY: 'route_not_ready'
-});
-
-// A reply in progress means the session already took the message, so it waits for nothing.
-const DELIVERY_WAIT_FOR_HOLD = Object.freeze({
-  [HOLD_REASON.SENT]: DELIVERY_WAIT.WAITING_FOR_PICKUP,
-  [HOLD_REASON.NOT_SUBMITTED]: DELIVERY_WAIT.NOT_WRITTEN,
-  [HOLD_REASON.UNCERTAIN]: DELIVERY_WAIT.WRITE_UNKNOWN,
-  [HOLD_REASON.THREAD]: DELIVERY_WAIT.ROUTE_NOT_READY,
-  [HOLD_REASON.REPLYING]: null
-});
-
-// An uncertain row whose hold was released leaves the list, but its write is still unknown.
-function unlistedDeliveryWait(message, behind) {
-  if (behind) return DELIVERY_WAIT.HELD_BEHIND_EARLIER_WORK;
-  return message.state === MESSAGE_STATES.UNCERTAIN ? DELIVERY_WAIT.WRITE_UNKNOWN : DELIVERY_WAIT.NOT_WRITTEN;
-}
-
 function holdDetails(state, message, notSubmitted) {
   const { id, state: phase, updatedAt } = message;
   if (phase === MESSAGE_STATES.UNCERTAIN) {
@@ -63,7 +39,7 @@ function holdDetails(state, message, notSubmitted) {
 }
 
 // Status already loads the unresolved rows. Do not read completed history to count the queue behind a hold.
-// The same pass gives each unfinished message its delivery wait, so status and a peer sender cannot disagree.
+// The same pass gives a peer sender the facts status shows: a hold of its own, or waiting behind another.
 function walkHeldSessions(state, messages, notSubmitted, decoded, compareDiscordIds) {
   const heldByMessage = new Map(notSubmitted.map(hold => [hold.messageId, hold]));
   const sessions = new Map();
@@ -80,7 +56,7 @@ function walkHeldSessions(state, messages, notSubmitted, decoded, compareDiscord
     sessions.set(key, rows);
   }
   const result = [];
-  const deliveryWaits = new Map();
+  const deliveryHolds = new Map();
   for (const rows of sessions.values()) {
     const precedes = (a, b) => isDiscordId(a.id) && isDiscordId(b.id)
       ? compareDiscordIds(a.id, b.id) : a.createdAt.localeCompare(b.createdAt);
@@ -93,11 +69,9 @@ function walkHeldSessions(state, messages, notSubmitted, decoded, compareDiscord
       const predecessor = sessionHold || threadHold;
       const behind = Boolean(predecessor) && message.state === MESSAGE_STATES.ACCEPTED;
       if (behind) predecessor.waiting++;
-      if (!hold || (hold.reason === HOLD_REASON.THREAD && threadHold)) {
-        deliveryWaits.set(message.id, unlistedDeliveryWait(message, behind));
-        continue;
-      }
-      deliveryWaits.set(message.id, DELIVERY_WAIT_FOR_HOLD[hold.reason]);
+      const listed = Boolean(hold) && !(hold.reason === HOLD_REASON.THREAD && threadHold);
+      deliveryHolds.set(message.id, { reason: listed ? hold.reason : null, behind });
+      if (!listed) continue;
       const entry = {
         provider: message.provider, nativeId: message.nativeId, generation: message.generation,
         messageId: message.id, channelId: message.channelId, deliveryChannelId, ...hold, waiting: 0
@@ -107,11 +81,11 @@ function walkHeldSessions(state, messages, notSubmitted, decoded, compareDiscord
       else sessionHold ??= entry;
     }
   }
-  return { heldSessions: result, deliveryWaits };
+  return { heldSessions: result, deliveryHolds };
 }
 
 function listHeldSessions(...args) {
   return walkHeldSessions(...args).heldSessions;
 }
 
-module.exports = { DELIVERY_WAIT, listHeldSessions, walkHeldSessions };
+module.exports = { HOLD_REASON, listHeldSessions, walkHeldSessions };

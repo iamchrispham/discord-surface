@@ -3073,31 +3073,34 @@ remain separate qualification steps.
 ### How long a peer request has waited, and why
 
 Each delivery of the caller's own request in `peer_result` has two more fields. `ageSeconds` is
-the number of seconds since the target's adapter accepted the delivery. `waitReason` says why the
-target session has not picked it up yet. It is `null` once the session has acknowledged or
-completed the delivery, and for a delivery that ended without pickup, such as `dispatch_failed`,
-whose `state` already says how it ended. Otherwise it is one of five words. Each comes from the
-same rule that fills `heldSessions` in `status` on the target's machine, so the two cannot
-disagree, and each names the row `status` shows for the same delivery:
+the number of seconds since the target's adapter accepted the delivery. It is never negative: a
+clock that stepped back reads `0`. It is `null` when the stored acceptance time cannot be read.
 
-- `waiting_for_pickup`: the adapter wrote the request to the session, and the session has not
-  acknowledged it yet. `status` lists it as `sent_not_acknowledged`.
+`waitReason` says why the target session has not picked the request up yet. It is `null` once the
+session has acknowledged the delivery under its current binding or completed it, and for a
+delivery that ended without pickup, such as `dispatch_failed`, whose `state` already says how it
+ended. Otherwise it is one of five words:
+
+- `waiting_for_pickup`: the store records the write to the session as done, and the session has
+  not acknowledged it yet. `status` lists it as `sent_not_acknowledged`.
 - `held_behind_earlier_work`: the adapter is holding the request until the session finishes
   earlier work it was given. `status` counts it in the earlier hold's `waiting`. The sender is not
   told what that work is or how much there is.
-- `not_written`: the request is known not to have been written to the session. A write failed
-  before it reached the session, which `status` lists as `not_submitted`, or the write has not
-  started yet and `status` lists nothing for it.
-- `write_unknown`: the adapter tried to write the request and does not know whether the write
-  reached the session. `status` lists it as `uncertain_delivery`, or under `releasedUncertain`
-  once an operator released that hold. The session may or may not have the request, so check with
-  the session before sending it again.
-- `route_not_ready`: the request waits because the route to the target session is not ready.
-  `status` lists it as `thread_not_ready`.
+- `not_written`: the request was not written to the session and nothing acknowledged it. A write
+  failed before it reached the session, a courier queued it but has not forwarded it, or the write
+  has not started yet.
+- `write_unknown`: a write is under way, or one was tried and the adapter does not know whether it
+  reached the session, or a courier began forwarding it. `status` lists an unknown write as
+  `uncertain_delivery`, or under `releasedUncertain` once an operator released that hold. The
+  session may or may not have the request, so check with the session before sending it again.
+- `route_not_ready`: the request waits because a dispatch would be refused for readiness, whether
+  the target's thread or its parent channel is not ready. The target is then also unreachable in
+  `peer_list`.
 
-A request that has a hold of its own reads that hold's word, even when it also waits behind
-earlier work. `status` on the target's machine says how each hold ends. A result coming back to
-the caller carries neither field.
+The word is decided by one rule from the facts that decide whether the request may be dispatched.
+A request with a hold of its own reads that hold's word, even when it also waits behind earlier
+work. A request the session acknowledged never reads `not_written`. `status` on the target's
+machine says how each hold ends. A result coming back to the caller carries neither field.
 
 The adapter cannot know that a session dropped a request it had already queued. Such a request
 keeps reading `waiting_for_pickup` while its age grows, the same as one the session has not reached

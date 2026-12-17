@@ -12,8 +12,9 @@ const { createPeerMcp } = require('../src/peer/server');
 const { createPeerService } = require('../src/peer/service');
 const { openState } = require('../src/cli');
 const { createSurfaceConsumer } = require('../src/discord');
-const { CodexProvider } = require('../src/native');
+const { CodexProvider, codexPrompt, dispatchAndObserve } = require('../src/native');
 const { watchAcknowledgments, recordNativeAcknowledgment, acknowledgmentCommand } = require('../src/acknowledgment');
+const { COURIER_OUTCOMES, READINESS } = require('../src/state');
 
 const START = Date.parse('2026-10-09T12:57:44Z');
 const SOURCE = '11111111-1111-4111-8111-111111111111';
@@ -263,8 +264,126 @@ test('a held request tells the sender nothing about the earlier work it waits be
   }
 });
 
+// A store with the request accepted on the target's ready thread and no native work running, for states the
+// consumer does not stop in on its own.
+async function acceptedRequest(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'peer-wait-reason-'));
+  const db = path.join(dir, 'state.sqlite');
+  const opened = [];
+  t.after(() => {
+    for (const store of opened) store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const open = options => {
+    const { state } = openState({ 'state-dir': dir, db }, { machineIdReader: () => 'wait-reason-machine', ...options });
+    opened.push(state);
+    return state;
+  };
+  const state = open();
+  state.setConfig({ guildId: '100', operatorId: '900', secretFile: path.join(dir, 'unused') });
+  bind(state, dir, 'claude', SOURCE, '101', '102');
+  const binding = bind(state, dir, 'codex', TARGET, '201', '202');
+  let wire;
+  const fetchImpl = async (_url, init) => {
+    if (init.method === 'GET') return Response.json({ id: '202', guild_id: '100' });
+    wire = await init.body.get('files[0]').text();
+    return Response.json({ id: REQUEST_ID });
+  };
+  const context = { stateDir: dir, provider: 'claude', token: TOKEN, fetchImpl,
+    callerDependencies: { resolveClaudeCaller: async () => ({ sessionId: SOURCE, harness: 'claude-code' }) } };
+  const send = await createPeerService({ ...context, state }).send({ peer: { conductorId: 'codex-conductor' },
+    dedupe_key: KEY, text: REQUEST_TEXT });
+  assert.equal(send.status, 'sent');
+  const accepted = state.acceptDiscordMessage({ id: REQUEST_ID, guildId: '100', channelId: '202', authorId: '901',
+    isBot: true, content: wire }, { agentToken: TOKEN });
+  assert.equal(accepted.accepted, true, JSON.stringify(accepted));
+  const delivery = async (store = state) => (await createPeerService({ ...context, state: store }).result(KEY)).deliveries[0];
+  const owner = { provider: 'codex', nativeId: TARGET, generation: binding.generation, messageId: REQUEST_ID };
+  return { state, dir, open, delivery, owner };
+}
+
+test('a request whose write is still under way reads write_unknown, never waiting_for_pickup', async t => {
+  const { state, dir, open, delivery } = await acceptedRequest(t);
+  const reader = open({ readOnly: true, requireCurrentSchema: true });
+  const searching = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const provider = new CodexProvider({ root: path.join(dir, 'sessions'),
+    run: async () => assert.fail('the queue write must not start without a cursor') });
+  const work = dispatchAndObserve(state, REQUEST_ID, { codex: provider }, {
+    stopSignal: new AbortController().signal,
+    transcriptSearch: { async probe() { searching.resolve(); await release.promise; return undefined; } }
+  });
+  let during;
+  try {
+    await searching.promise;
+    during = await delivery(reader);
+  } finally {
+    release.resolve();
+    await work;
+  }
+  assert.equal(during.state, 'dispatching');
+  assert.equal(during.waitReason, 'write_unknown');
+  const after = await delivery(reader);
+  assert.deepEqual([after.state, after.waitReason], ['accepted', 'not_written']);
+});
+
+test('a courier attempt reads not_written until a forward is claimed, then write_unknown', async t => {
+  const { state, dir, delivery } = await acceptedRequest(t);
+  const courier = '33333333-3333-4333-8333-333333333333';
+  const sessionRoot = path.join(dir, 'sessions');
+  fs.mkdirSync(sessionRoot);
+  state.registerCourierRoute({ routeId: 'wait-route', routeGeneration: 1, guildId: '100', parentChannelId: '201',
+    deliveryChannelId: '202', target: state.getAgentMessage(REQUEST_ID).packet.target,
+    courier: { provider: 'codex', nativeId: courier, workspace: dir, sessionRoot, recipientThreadId: TARGET } });
+  assert.equal(state.claimDispatch(REQUEST_ID).claimed, true);
+  const prompt = codexPrompt(state.getMessage(REQUEST_ID));
+  const claim = state.beginCourierAttempt(REQUEST_ID, { routeId: 'wait-route', prompt });
+  assert.equal(claim.accepted, true, claim.status);
+  state.recordCourierOutcome(REQUEST_ID, claim.attempt.attemptId, COURIER_OUTCOMES.SUBMITTED);
+  state.markSubmitted(REQUEST_ID);
+  const queued = await delivery();
+  assert.deepEqual([queued.state, queued.waitReason], ['submitted', 'not_written']);
+  state.claimCourierForward('wait-route', { session_id: courier, cwd: dir, transcript_path: path.join(sessionRoot, `${courier}.jsonl`),
+    hook_event_name: 'PreToolUse', tool_name: 'mcp__codex_app__send_message_to_thread', tool_input: { threadId: TARGET, prompt } });
+  const forwarding = await delivery();
+  assert.deepEqual([forwarding.state, forwarding.waitReason], ['submitted', 'write_unknown']);
+});
+
+test('a request refused because the parent route is recovering reads route_not_ready', async t => {
+  const { state, delivery } = await acceptedRequest(t);
+  state.setBindingReadiness('201', READINESS.RECOVERING, 'intake recovery in progress', state.getBinding('201'));
+  assert.equal(state.getMessageRoute('202').enrollment.state, 'ready');
+  assert.equal(state.claimDispatch(REQUEST_ID).reason, 'binding-not-ready');
+  const refused = await delivery();
+  assert.deepEqual([refused.state, refused.waitReason], ['accepted', 'route_not_ready']);
+});
+
+test('a request the session acknowledged does not read not_written after a refused retry and a resend approval', async t => {
+  const { state, delivery, owner } = await acceptedRequest(t);
+  assert.equal(state.claimDispatch(REQUEST_ID).claimed, true);
+  state.markUncertain(REQUEST_ID, new Error('queue add gave no answer'));
+  state.reconcileUncertain(REQUEST_ID, 'not_submitted');
+  const retry = state.claimDispatch(REQUEST_ID);
+  assert.equal(retry.claimed, true);
+  recordNativeAcknowledgment(state, owner);
+  state.markDispatchFailed(REQUEST_ID, new Error('queue refused'), { claimReceiptId: retry.claimReceiptId });
+  state.approveRefusedDispatchResend(REQUEST_ID, 2);
+  const resend = await delivery();
+  assert.deepEqual([resend.state, resend.nativeAcknowledged, resend.waitReason], ['accepted', true, null]);
+});
+
+test('the age is never negative, and a date the store cannot read gives no age', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: START });
+  const { state, delivery } = await acceptedRequest(t);
+  const setAcceptedAt = value => state.db.prepare('UPDATE messages SET created_at=? WHERE discord_id=?').run(value, REQUEST_ID);
+  setAcceptedAt(new Date(START + 1500).toISOString());
+  assert.equal((await delivery()).ageSeconds, 0);
+  setAcceptedAt('not a date');
+  assert.equal((await delivery()).ageSeconds, null);
+});
+
 test('the wait vocabulary is the five words the reference page defines', () => {
-  const { DELIVERY_WAIT } = require('../src/state/held-sessions');
+  const { DELIVERY_WAIT } = require('../src/state/delivery-wait');
   assert.deepEqual(Object.values(DELIVERY_WAIT).sort(), [
     'held_behind_earlier_work', 'not_written', 'route_not_ready', 'waiting_for_pickup', 'write_unknown'
   ]);
