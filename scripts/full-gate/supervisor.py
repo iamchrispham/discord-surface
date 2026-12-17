@@ -293,6 +293,15 @@ def _join_detail(*details):
     return result
 
 
+def _prior_reason(reason, detail):
+    # Clean-up outranks an earlier cause, and the line still names that cause.
+    # Branches that tests run on their own, with only builtins in scope, spell the same text inline.
+    if reason and reason != "cleanup":
+        return "prior reason=" + reason
+    carried = re.search(r"prior reason=[a-z-]+", detail or "")
+    return carried.group(0) if carried else None
+
+
 def select_terminal_outcome(result, reason, detail, output_complete, retirement_complete, candidate,
                             output_failure=None, retirement_failure=None):
     if not retirement_complete:
@@ -1202,7 +1211,8 @@ class TerminalOutput:
         try:
             if self.deadline is None or clock_now() < self.deadline:
                 # Where stdout stopped is unknown after a publication error, so the line starts its own.
-                line = b"\n" + _declaration_line("cleanup", self._failure_detail("gate publication failed: " + str(error)))
+                detail = _join_detail("gate publication failed: " + str(error), _prior_reason(self.reason, self.detail))
+                line = b"\n" + _declaration_line("cleanup", self._failure_detail(detail))
                 try:
                     self.before_window(self.stage_recovery, line[1:])
                 except Exception:
@@ -1635,7 +1645,7 @@ def run_supervised(root, command, environment, started, receipt, interrupted):
             detail = "gate scratch retained because descendant drainage is unverified"
             terminal.fail_retirement(detail)
             terminal.fail_output("gate output remains live because descendant drainage is unverified")
-            return no_verdict("cleanup", detail)
+            return no_verdict("cleanup", _join_detail(detail, _prior_reason(failure, failure_detail)))
         if not output_staged:
             output_staged = True
             output_result = NO_VERDICT if failure is not None or reason is not None or (code is not None and code < 0) else result
@@ -1650,13 +1660,13 @@ def run_supervised(root, command, environment, started, receipt, interrupted):
             if not clock_now() < deadline:
                 detail = "gate scratch retirement exceeded the caller deadline; allocation retained"
                 terminal.fail_retirement(detail, processes_retired=True)
-                return no_verdict("cleanup", detail)
+                return no_verdict("cleanup", _join_detail(detail, _prior_reason(failure, failure_detail)))
             try:
                 terminal.remove_scratch(scratch, deadline)
             except OSError as error:
                 detail = "gate scratch removal failed: " + str(error)
                 terminal.fail_retirement(detail, processes_retired=not isinstance(error, ScratchRemoverUncertain))
-                return no_verdict("cleanup", detail)
+                return no_verdict("cleanup", _join_detail(detail, _prior_reason(failure, failure_detail)))
             scratch = None
         if failure is not None:
             return no_verdict(failure, failure_detail or failure)
@@ -1688,7 +1698,8 @@ def run_supervised(root, command, environment, started, receipt, interrupted):
         if reason:
             writers_drained = stop_owned_processes(process, deadline)
             if not writers_drained:
-                reason, detail = "cleanup", "supervised process tree did not stop before the caller deadline"
+                reason, detail = "cleanup", _join_detail(
+                    "supervised process tree did not stop before the caller deadline", _prior_reason(reason, detail))
         else:
             result = process.wait()
             writers_drained = wait_for_owned_children(run_deadline)
@@ -1723,6 +1734,7 @@ def run_supervised(root, command, environment, started, receipt, interrupted):
                     if stdout_cursor["offset"] < stdout_size:
                         stdout_cursor["retain_output"] = True
 
+        cause, cause_detail = reason, detail
         try:
             after = capture_snapshot(root, environment, "after", deadline, interrupted, stop_deadline=deadline)
         except SnapshotCleanupError as error:
@@ -1743,6 +1755,8 @@ def run_supervised(root, command, environment, started, receipt, interrupted):
         else:
             if before["snapshot"] != after["snapshot"] and reason is None:
                 reason, detail = "stale", "source changed during supervised gate execution"
+        if verifier_cleanup_failed:
+            detail = _join_detail(detail, _prior_reason(cause, cause_detail))
 
         if reason:
             return finish(failure=reason, failure_detail=detail)
@@ -1754,12 +1768,14 @@ def run_supervised(root, command, environment, started, receipt, interrupted):
             else:
                 writers_drained = wait_for_owned_children(deadline)
             if not writers_drained:
-                return finish(failure="cleanup", failure_detail="supervised process tree did not stop before the caller deadline")
+                return finish(failure="cleanup", failure_detail=_join_detail(
+                    "supervised process tree did not stop before the caller deadline", _prior_reason(reason, detail)))
         try:
             capture_snapshot(root, environment, "after", deadline, interrupted, stop_deadline=deadline)
         except SnapshotCleanupError as snapshot_error:
             verifier_cleanup_failed = True
-            return finish(failure="cleanup", failure_detail=str(snapshot_error))
+            return finish(failure="cleanup", failure_detail=str(snapshot_error)
+                          + ("; prior reason=" + reason if reason and reason != "cleanup" else ""))
         except Exception:
             return finish(failure="stale", failure_detail="unable to verify source after setup failure")
         return finish(failure="setup", failure_detail="full gate command could not start: " + str(error))
@@ -2107,6 +2123,7 @@ def _darwin_cleanup(owner, launchctl, service, identity, deadline, status_path=N
         if identity is None:
             return False
         signalled = False
+        exited = False
         while True:
             if (state and state["phase"] == "retired" and state["sequence"] == sequence
                     and state["sealed"] is True and state["quiescent"] is True):
@@ -2123,7 +2140,12 @@ def _darwin_cleanup(owner, launchctl, service, identity, deadline, status_path=N
                 return False
             current = owner.identity_if_present(int(identity["pid"]))
             if current is None or not owner.same_process(identity, current):
-                return False
+                if exited:
+                    return False
+                # The guardian publishes its retired record before it exits, so a gone guardian's record is read once more.
+                exited = True
+                state = _read_job_state(status_path, owner, token, identity)
+                continue
             if not clock_now() < deadline:
                 return False
             if not signalled:
@@ -2387,7 +2409,8 @@ def run_darwin_supervised(root, command, environment, started, receipt, interrup
         if isinstance(after_failure, dict):
             cause = after_failure.get("reason", "setup")
             if cause == "cleanup" or reason is None:
-                reason, detail = cause, str(after_failure.get("detail", "source verification failed"))
+                prior = "; prior reason=" + reason if reason and reason != "cleanup" else ""
+                reason, detail = cause, str(after_failure.get("detail", "source verification failed")) + prior
         elif not isinstance(after, dict) or "snapshot" not in after:
             if reason is None:
                 reason, detail = "stale", "source-after-unavailable: completed comparison data missing"
@@ -2398,19 +2421,25 @@ def run_darwin_supervised(root, command, environment, started, receipt, interrup
             result_code=NO_VERDICT if reason else result_code, reason=reason, detail=detail)
         state, output_offset = _wait_job_phase(status_path, owner, identity, nonce, ("retired",), sequence,
             deadline, interrupted, stdout_path, output_cursor)
+        prior = "prior reason=" + reason if reason and reason != "cleanup" else None
+        if reason == "cleanup" and detail and "prior reason=" in detail:
+            prior = detail[detail.rindex("prior reason="):]
         if (state is None or state["phase"] != "retired" or state["sequence"] != sequence
                 or state["sealed"] is not True or state["quiescent"] is not True):
-            reason, detail = "cleanup", "guardian retains unresolved cleanup ownership"
+            reason, detail = "cleanup", _join_detail("guardian retains unresolved cleanup ownership", prior)
         elif state.get("code") == NO_VERDICT and state.get("reason") and (state["reason"] == "cleanup" or reason is None):
-            reason, detail = state["reason"], str(state.get("detail") or state["reason"])
+            reason, detail = state["reason"], _join_detail(str(state.get("detail") or state["reason"]), prior)
         elif state.get("code") == NO_VERDICT and result_code != NO_VERDICT and reason is None:
             reason, detail = "cleanup", "guardian reported cleanup uncertainty"
         released = _darwin_cleanup(owner, launchctl, service, identity, deadline, status_path, identity_verified,
             token=nonce, sequence=sequence, terminal_state=retirement)
         if retirement.get("code") == NO_VERDICT and retirement.get("reason") and (retirement["reason"] == "cleanup" or reason is None):
-            reason, detail = retirement["reason"], str(retirement.get("detail") or retirement["reason"])
+            if reason and reason != "cleanup":
+                prior = "prior reason=" + reason
+            reason, detail = retirement["reason"], _join_detail(str(retirement.get("detail") or retirement["reason"]), prior)
         if not released:
-            detail = (detail + "; " if reason == "cleanup" and detail else "") + "guardian or allocation remains owned; evidence retained"
+            detail = _join_detail((detail + "; " if reason == "cleanup" and detail else "") + "guardian or allocation remains owned; evidence retained",
+                                  "prior reason=" + reason if reason and reason != "cleanup" else None)
             reason = "cleanup"
             terminal.fail_retirement("guardian or platform allocation remains under active custody")
         else:
@@ -2448,8 +2477,9 @@ def run_darwin_supervised(root, command, environment, started, receipt, interrup
             try:
                 fallback_window = clock_now() < deadline - SNAPSHOT_STOP_RESERVE_SECONDS
             except OSError as clock_error:
-                reason = "cleanup" if owned_service else reason
                 detail += "; source-after-unavailable: " + str(clock_error)
+                if owned_service and reason != "cleanup":
+                    reason, detail = "cleanup", detail + "; prior reason=" + reason
         if fallback_window:
             try:
                 state = _read_job_state(status_path, owner, nonce, identity)
@@ -2463,7 +2493,8 @@ def run_darwin_supervised(root, command, environment, started, receipt, interrup
                         fallback_available = True
                         failure = state.get("after_failure")
                         if isinstance(failure, dict) and failure.get("reason") == "cleanup":
-                            reason, detail = "cleanup", str(failure.get("detail", "source verifier cleanup uncertain"))
+                            prior = "; prior reason=" + reason if reason != "cleanup" else ""
+                            reason, detail = "cleanup", str(failure.get("detail", "source verifier cleanup uncertain")) + prior
                         sequence += 1
                         _write_job_request(ack_path, nonce, owner, identity, sequence, "retire", interrupted,
                             result_code=NO_VERDICT, reason=reason, detail=detail)
@@ -2476,13 +2507,14 @@ def run_darwin_supervised(root, command, environment, started, receipt, interrup
                 owned_service = False
                 terminal.release_process()
             else:
+                detail += "; guardian/allocation custody retained" + ("; prior reason=" + reason if reason != "cleanup" else "")
                 reason = "cleanup"
-                detail += "; guardian/allocation custody retained"
                 terminal.fail_retirement("guardian/allocation custody retained at " + str(scratch))
                 stage_outputs()
         if retirement.get("reason") == "cleanup":
+            detail = (str(retirement.get("detail") or "guardian reported cleanup uncertainty") + "; " + detail
+                      + ("; prior reason=" + reason if reason != "cleanup" else ""))
             reason = "cleanup"
-            detail = str(retirement.get("detail") or "guardian reported cleanup uncertainty") + "; " + detail
         if not owned_service and retirement.get("sealed") is True and retirement.get("quiescent") is True:
             relay_complete = False
             try:

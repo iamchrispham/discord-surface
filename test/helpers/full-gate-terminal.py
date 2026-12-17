@@ -1960,8 +1960,10 @@ class StuckReader:
 
 def cancelled_run(platform="linux", signals=(), drain_at=None, exit_at=None, retire_seconds=2.0, stop_ok=True,
                   scratch_seconds=0.0, stdout=b"OUT\n", stderr=b"ERR\n", after_body=False, code=0, terminal=None,
-                  scratch_error=None, scratch_uncertain=False, receipt_error=None, receipt_seconds=0.0):
+                  scratch_error=None, scratch_uncertain=False, receipt_error=None, receipt_seconds=0.0,
+                  admitted=False, guardian=None):
     scope, accepted, created, clock = public_scope(platform=platform, terminal=terminal)
+    source_cleanup = scope["_darwin_cleanup"]
     reader = StuckReader()
     handlers = {}
     deadlines = {}
@@ -2043,7 +2045,7 @@ def cancelled_run(platform="linux", signals=(), drain_at=None, exit_at=None, ret
         return types.SimpleNamespace(returncode=0, stdout="", stderr="")
 
     def readiness(path, owner, identity, token, phases, sequence, deadline, interrupted, *rest):
-        if after_body and phases == ("ready",):
+        if (after_body or admitted) and phases == ("ready",):
             return {"phase": "ready", "clock_contract": "fixture-clock", "identity": {"pid": 77}}, 0
         if after_body and phases == ("body-quiescent",):
             return {"phase": "body-quiescent", "body_quiescent": True, "body_code": 0}, 0
@@ -2055,7 +2057,7 @@ def cancelled_run(platform="linux", signals=(), drain_at=None, exit_at=None, ret
 
     def service_state(*args):
         services.append(args)
-        if len(services) == 1:
+        if len(services) == 1 or guardian is not None and "bootout" in guardian.events:
             return {"present": False}
         return {"present": True, "pid": 77, "state": "running"}
 
@@ -2077,8 +2079,11 @@ def cancelled_run(platform="linux", signals=(), drain_at=None, exit_at=None, ret
         load_darwin_owner=lambda: types.SimpleNamespace(
             CLOCK_CONTRACT="fixture-clock", require_clock_contract=lambda contract: None,
             same_process=lambda reported, identity: True, task_counts=lambda coalition: (1, 0),
-            joined_identity=lambda pid: {"pid": pid, "coalition_id": "guardian" if pid == 77 else "private"}),
+            joined_identity=lambda pid: {"pid": pid, "coalition_id": "guardian" if pid == 77 else "private"},
+            **(guardian.owner() if guardian is not None else {})),
     )
+    if guardian is not None:
+        scope.update(_darwin_cleanup=source_cleanup, _read_job_state=guardian.read, _bootout=guardian.bootout)
     try:
         code = scope["run"](["--", "not-executed"])
         delivered = (bytes(drained) + reader.drain()).lstrip(b"x")
@@ -2143,6 +2148,97 @@ def cancel_window(platform):
     require_returned_at(run, 20.0, "cancellation with unproven retirement")
     require(_STOPPED not in run.stderr, "unproven retirement opened a delivery window")
     require_undelivered_named(run.stderr, b"cleanup", "cancellation with unproven retirement")
+
+
+class ExitingGuardian:
+    # Alive at the supervisor's first presence check, then it publishes `record` and exits before the next one.
+    def __init__(self, record):
+        self.record, self.lookups, self.exited, self.events = record, 0, False, []
+
+    def read(self, path, owner, token, identity=None):
+        if not self.exited or self.record == "running":
+            return {"phase": "command", "state": "running", "sequence": 1, "sealed": False, "quiescent": False,
+                    "body_quiescent": False, "identity": {"pid": 77}}
+        if self.record == "missing":
+            return None
+        if self.record == "unreadable":
+            raise ValueError("guardian state lifecycle fields are invalid")
+        return {"phase": "retired", "state": "finished", "sequence": 2, "sealed": True, "quiescent": True,
+                "body_quiescent": False, "code": 98, "reason": "interrupted",
+                "detail": "caller cancellation sealed body dispatch", "identity": {"pid": 77}}
+
+    def present(self, pid):
+        self.lookups += 1
+        self.exited = self.lookups > 1
+        return None if self.exited else {"pid": pid, "coalition_id": "guardian"}
+
+    def signal(self, identity, number, deadline=None):
+        self.events.append("signal")
+        return True
+
+    def drain(self, resource, deadline, preserve=None, allow_reaped=False):
+        self.events.append("drain")
+        return True
+
+    def bootout(self, launchctl, service, deadline):
+        self.events.append("bootout")
+        return True
+
+    def owner(self):
+        return {"CapabilityError": OSError, "identity_if_present": self.present,
+                "signal_identity": self.signal, "drain": self.drain}
+
+
+def full_declaration(run):
+    at = run.stdout.find(_GATE_TOKEN)
+    if at >= 0:
+        line = run.stdout[at:].split(b"\n", 1)[0]
+        if b"...; full declaration at " in line:
+            return Path(line.rpartition(b"...; full declaration at ")[2].decode()).read_bytes()
+        return line
+    line = run.stderr.removeprefix(b"\n")
+    prefix = next((p for p in (_UNDELIVERED, _STOPPED) if line.startswith(p)), None)
+    require(prefix is not None, "no declaration was delivered or named: " + repr(run.stderr[:200]))
+    return Path(line[len(prefix):-1].decode().partition("; ")[0].removeprefix("declaration retained at ")).read_bytes()
+
+
+def guardian_exit(record):
+    # Interrupted during admission while the guardian runs the body, as on December 17.
+    guardian = ExitingGuardian(record)
+    run = cancelled_run("darwin", signals=[(1.0, 15)], admitted=True, guardian=guardian)
+    try:
+        declaration = full_declaration(run)
+        if record == "retired":
+            require(declaration.startswith(_GATE_TOKEN + b" reason=interrupted: ") and b"custody" not in declaration,
+                    "a guardian that retired before it exited was not taken as a confirmed end: " + repr(declaration[:240]))
+            require(run.scratch_left == [] and "bootout" in guardian.events,
+                    "a confirmed end kept its scratch or left the job loaded: " + repr((run.scratch_left, guardian.events)))
+        else:
+            require(declaration.startswith(_GATE_TOKEN + b" reason=cleanup: ")
+                    and b"guardian/allocation custody retained" in declaration,
+                    record + " guardian record did not end as clean-up: " + repr(declaration[:240]))
+            require(run.scratch_left and "bootout" not in guardian.events,
+                    record + " guardian record released custody: " + repr(guardian.events))
+            require(b"prior reason=interrupted" in declaration,
+                    record + " clean-up line dropped the interruption: " + repr(declaration[:400]))
+    finally:
+        for path in run.scratch_left:
+            shutil.rmtree(path, ignore_errors=True)
+
+
+def prior_reason(case):
+    if case == "linux-undrained":
+        run = cancelled_run(signals=[(1.0, 15)], stop_ok=False)
+    else:
+        require(case == "publication-fallback", "unknown prior-reason case")
+        run = cancelled_run(terminal=failing_publish, signals=[(1.0, 15)], drain_at=5.0)
+    try:
+        declaration = full_declaration(run)
+        require(declaration.startswith(_GATE_TOKEN + b" reason=cleanup: ") and b"prior reason=interrupted" in declaration,
+                case + " clean-up line dropped the interruption: " + repr(declaration[:400]))
+    finally:
+        for path in run.scratch_left:
+            shutil.rmtree(path, ignore_errors=True)
 
 
 def slow_staging(base):
@@ -2660,6 +2756,10 @@ with tempfile.TemporaryDirectory(prefix="gate-terminal-unit-") as root:
             public_finalizers(scenario.removeprefix("finalizer-"))
         elif scenario.startswith("cancel-window-"):
             cancel_window(scenario.removeprefix("cancel-window-"))
+        elif scenario.startswith("guardian-exit-"):
+            guardian_exit(scenario.removeprefix("guardian-exit-"))
+        elif scenario.startswith("prior-reason-"):
+            prior_reason(scenario.removeprefix("prior-reason-"))
         elif scenario == "cancel-second-signal":
             cancel_second_signal()
         elif scenario == "cancel-after-window":

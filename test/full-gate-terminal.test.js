@@ -24,6 +24,8 @@ for (const scenario of [
   'public-fallback-error', 'public-fallback-partial', 'public-fallback-blocked', 'public-fallback-expired',
   'public-run-exception', 'public-mid-run-exception',
   'cancel-window-linux', 'cancel-window-darwin', 'cancel-second-signal', 'cancel-real-signals', 'declaration-size',
+  'guardian-exit-retired', 'guardian-exit-running', 'guardian-exit-missing', 'guardian-exit-unreadable',
+  'prior-reason-linux-undrained', 'prior-reason-publication-fallback',
   'cancel-during-declaration', 'cancel-after-window', 'cancel-scratch-failure', 'promoted-declaration-size',
   'cancel-during-staging', 'cancel-during-fallback-staging', 'cancel-slow-scratch-removal', 'cancel-group-signal'
 ]) {
