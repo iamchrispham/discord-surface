@@ -469,6 +469,7 @@ class DiscordGateway {
       onSettledPredecessor: (messageIds, { approvedResendsOnly = false } = {}) =>
         this.reconcilePending(approvedResendsOnly ? null : undefined, { allowPaused: true, messageIds, approvedResendsOnly }),
       canRecoverResends: () => this.started && this.transportReady,
+      mayRetryOnTimer: messageId => this.notSubmittedFollowUp.mayRetryOnTimer(messageId),
       courierRoute: courierRoute || recoveryOptions.courierRoute || null,
       observeOptions: {
         ...observeOptions,
