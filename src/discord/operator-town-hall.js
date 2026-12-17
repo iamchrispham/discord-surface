@@ -3,6 +3,7 @@
 const { createHash } = require('node:crypto');
 const { setTimeout: waitFor } = require('node:timers/promises');
 const { normalizeAttachments } = require('../attachments');
+const { isForwardedMessage } = require('../forwarded-message');
 const { scheduleTimeout } = require('../scheduled-callback');
 const { TOWN_HALL_POSITION_KEY } = require('../state/configuration');
 const { extendNoticeWait, noticeWait } = require('../state/notice-retries');
@@ -72,7 +73,7 @@ function originalInput(message, active, eventToInput) {
   const createdAt = Number((BigInt(message.id) >> 22n) + 1420070400000n);
   if (createdAt < active.startedAt) return null;
   const original = { id: message.id, authorId: message.author.id, guildId: message.guildId, channelId: message.channelId, createdAt };
-  if (message.reference?.type === 1 || message.messageSnapshots?.size || message.messageSnapshots?.length) {
+  if (isForwardedMessage(message)) {
     return { ...original, refusal: ORIGINAL_REFUSAL.FORWARDED };
   }
   if (message.editedTimestamp != null) return { ...original, refusal: ORIGINAL_REFUSAL.EDITED };

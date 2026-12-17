@@ -5,6 +5,7 @@ const { AGENT_ROUTING_VERSION } = require('./agent-routing');
 const { WATCHER_NOTICE_PREFIX, decodeWatcherNotice, sameWatcherNotice } = require('../watcher-notice');
 const { normalizeAttachments } = require('../attachments');
 const { serializeReplyContext } = require('../reply-context');
+const { hasForwardedMaterial, normalizeForwardedMessage, serializeForwardedMessage } = require('../forwarded-message');
 const { THREAD_STATES, THREAD_INTAKE_REASONS, THREAD_RECEIPT_KINDS } = require('./thread-enrollment');
 const { intakeCutoffDecision } = require('./intake');
 const { MESSAGE_SET_ASIDE, readMessageForWork } = require('./unreadable-message');
@@ -97,10 +98,13 @@ function createMessageIntakeHandlers({
     }
     let attachments;
     try { attachments = normalizeAttachments(event?.attachments); } catch { attachments = null; }
+    let forwarded;
+    try { forwarded = normalizeForwardedMessage(event?.forwarded); } catch { forwarded = undefined; }
     const hasReceiptIdentity = event && [event.id, event.guildId, event.channelId].every(value => typeof value === 'string' && value.length > 0);
     if (!hasReceiptIdentity) return this.reject('invalid-event');
-    const validEvent = typeof event.authorId === 'string' && event.authorId.length > 0 &&
-      typeof event.content === 'string' && event.content.length <= 10000 && attachments !== null && (event.content.length > 0 || attachments.length > 0);
+    const withinLimits = typeof event.content === 'string' && event.content.length <= 10000 && attachments !== null && forwarded !== undefined;
+    const hasMaterial = withinLimits && (event.content.length > 0 || attachments.length > 0 || hasForwardedMaterial(forwarded));
+    const validEvent = typeof event.authorId === 'string' && event.authorId.length > 0 && hasMaterial;
     const isWatcherNotice = Boolean(validEvent && event.isBot && event.content.startsWith(WATCHER_NOTICE_PREFIX));
     const directPost = validEvent && !isWatcherNotice && this.excludeDirectPost(event);
     return transact(() => {
@@ -205,7 +209,7 @@ function createMessageIntakeHandlers({
       }
       const signed = Boolean(agent || notice || townHall);
       let reason = invalidAgent || invalidNotice || invalidTownHall ? 'invalid-event' : null;
-      if (typeof event.content !== 'string' || event.content.length > 10000 || attachments === null || (event.content.length === 0 && attachments?.length === 0)) reason = 'invalid-event';
+      if (!hasMaterial) reason = 'invalid-event';
       else if (!isOrdinaryMessageType(event.type)) reason = 'system-message';
       else if (enrollment && event.isBot && !signed) reason = 'bot-source';
       else if (!signed && directPost) reason = 'automatic-publication';
@@ -434,7 +438,7 @@ function createMessageIntakeHandlers({
         channelId: authorityChannelId,
         ...(enrollment ? { deliveryChannelId: event.channelId } : {}),
         conductorId: binding.conductorId, generation: binding.generation,
-        ...(!event.isBot && !agent && !notice ? acceptedReplyContext(event) : {}),
+        ...(!event.isBot && !agent && !notice ? { ...acceptedReplyContext(event), ...acceptedForwarded(forwarded) } : {}),
         ...(townHallSource ? { operatorTownHall: townHallSource } : {}),
         readiness: ready && (!enrollment || enrollment.state === THREAD_STATES.READY) ? 'ready' : 'pending'
       });
@@ -464,6 +468,11 @@ function townHallCustody(child) {
 function acceptedReplyContext(event) {
   const serialized = serializeReplyContext(event?.replyContext);
   return serialized === null ? {} : { replyContext: serialized };
+}
+
+function acceptedForwarded(forwarded) {
+  const serialized = serializeForwardedMessage(forwarded);
+  return serialized === null ? {} : { forwarded: serialized };
 }
 
 module.exports = { createMessageIntakeHandlers };

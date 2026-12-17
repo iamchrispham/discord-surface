@@ -5,6 +5,7 @@ import type { WatcherNotice } from '../watcher-notice';
 import type { DecisionResult } from '../state/decision';
 import type { ENVELOPE_TYPE } from '../state/courier-route/constants';
 import type { ReplyContext } from '../reply-context';
+import type { ForwardedMessage } from '../forwarded-message';
 import type { TranscriptBinding, TranscriptSearch } from './transcript-search';
 
 export type NativeStateExports = {
@@ -72,6 +73,7 @@ export interface NativeMessage {
   replyText?: string | null;
   observerCursor?: PersistedObserverCursor | null;
   replyContext?: ReplyContext | null;
+  forwarded?: ForwardedMessage | null;
   operatorTownHall?: { channelId: string; messageId: string };
 }
 

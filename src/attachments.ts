@@ -5,6 +5,21 @@ export interface Attachment {
   size: number;
 }
 
+// Anything but a collection or an array passes through, so normalizeAttachments refuses it.
+export function discordAttachmentInputs(value: unknown): unknown {
+  let attachments = value;
+  if (attachments === undefined || attachments === null) attachments = [];
+  else if (!Array.isArray(attachments) && typeof (attachments as { values?: unknown }).values === 'function') {
+    try { attachments = [...(attachments as { values(): Iterable<unknown> }).values()]; } catch {}
+  }
+  if (!Array.isArray(attachments)) return attachments;
+  return attachments.map(attachment => {
+    if (!attachment || typeof attachment !== 'object') return attachment;
+    const record = attachment as Record<string, unknown>;
+    return { url: record.url, filename: record.filename ?? record.name, contentType: record.contentType ?? null, size: record.size };
+  });
+}
+
 export function normalizeAttachments(value: unknown): Attachment[] {
   if (value === undefined || value === null) return [];
   if (!Array.isArray(value)) throw new TypeError('attachments must be an array');
