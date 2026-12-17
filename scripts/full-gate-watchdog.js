@@ -406,10 +406,13 @@ async function rememberEscapedDescendants(rows, phase) {
   if (currentObservation(phase)) lastCompleteTable = monotonicNow();
   return freshEscapes;
 }
+function liveEscapedCandidates(rows) {
+  const livePids = new Set(rows.filter(row => !row.state.startsWith('Z')).map(row => row.pid));
+  return [...escapedDescendants].filter(([pid]) => livePids.has(pid));
+}
 async function hasLiveEscapedDescendants(rows, phase, freshEscapes) {
   if (!currentObservation(phase)) return true;
-  const livePids = new Set(rows.filter(row => !row.state.startsWith('Z')).map(row => row.pid));
-  const candidates = [...escapedDescendants].filter(([pid]) => livePids.has(pid));
+  const candidates = liveEscapedCandidates(rows);
   if (phase.kind === 'drain') recordDrainEscapes(rows, candidates);
   if (candidates.some(([pid, identity]) => identity === null || freshEscapes.has(pid))) return true;
   if (candidates.length === 0) return false;
@@ -553,9 +556,11 @@ let drainProcesses = null;
 function recordDrainProcesses(rows) {
   drainProcesses = rows.map(({ pid, parent, pgid, startTime }) => ({ pid, parent, pgid, startTime }));
 }
-function recordDrainEscapes(rows, candidates) {
+function recordDrainEscapes(rows, candidates, peers = []) {
   const pids = new Set(candidates.map(([pid]) => pid));
-  recordDrainProcesses(rows.filter(row => pids.has(row.pid) && !row.state.startsWith('Z')));
+  for (const peer of peers) pids.delete(peer.pid);
+  const escapes = rows.filter(row => pids.has(row.pid) && !row.state.startsWith('Z'));
+  recordDrainProcesses([...peers, ...escapes]);
 }
 function scheduleDrainCheck(generation) {
   if (stopping || completionSent || !draining || generation !== observationGeneration) return;
@@ -595,11 +600,12 @@ async function check() {
     const freshEscapes = await rememberEscapedDescendants(table.rows, phase);
     const peers = table.rows.filter(row => row.pgid === group && ![process.pid, group, table.scannerPid].includes(row.pid) && !row.state.startsWith('Z'));
     drainStep = DRAIN_STEPS.GROUP_PEERS;
-    recordDrainProcesses(peers);
     if (peers.length) {
+      recordDrainEscapes(table.rows, liveEscapedCandidates(table.rows), peers);
       drainRecheckRequested = true;
       return;
     }
+    recordDrainProcesses(peers);
     drainStep = DRAIN_STEPS.ESCAPED_DESCENDANTS;
     const liveEscapes = await hasLiveEscapedDescendants(table.rows, phase, freshEscapes);
     if (stopping || phase.generation !== observationGeneration) return;
