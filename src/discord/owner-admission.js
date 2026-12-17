@@ -21,7 +21,7 @@ const dispatchOrderId = message => message.operatorTownHall?.messageId ?? messag
 
 // Bounded rechecks require onUnsettledHold. Without it, a failed commit recheck waits for the next commit.
 function createOwnerAdmission({ state, compareDiscordIds, holdsDispatch = null, onUnsettledHold = null, cancelUnsettledHold = null,
-  onSettledPredecessor = null, canRecoverResends = () => false, stopping = () => false, logger }) {
+  onSettledPredecessor = null, canRecoverResends = () => false, mayRetryOnTimer = () => true, stopping = () => false, logger }) {
   const nativeWork = new Map();
   const ownerQueues = new Map();
   const queuedNativeWork = new Map();
@@ -242,7 +242,7 @@ function createOwnerAdmission({ state, compareDiscordIds, holdsDispatch = null, 
   function recheckApprovedResends(ownerKey) {
     if (!canRecoverResends() || !onSettledPredecessor) return;
     const ready = resendApprovals.current(ownerKey)
-      .filter(({ message, binding }) => binding.ready && !nativeWork.has(message.id))
+      .filter(({ message, binding }) => binding.ready && !nativeWork.has(message.id) && mayRetryOnTimer(message.id))
       .map(({ message }) => message)
       .sort(compareRecoveryCandidates);
     if (ready.length) return onSettledPredecessor(ready.map(message => message.id), { approvedResendsOnly: true });
@@ -251,7 +251,7 @@ function createOwnerAdmission({ state, compareDiscordIds, holdsDispatch = null, 
   function recheckSettledPredecessor(ownerKey, waiting, message) {
     const { messageId } = waiting;
     if (!waiting.uncertain || waiting.recovery || waitingOwners.get(ownerKey) !== waiting ||
-      nativeWork.has(messageId) || !onSettledPredecessor) return;
+      nativeWork.has(messageId) || !onSettledPredecessor || !mayRetryOnTimer(messageId)) return;
     const current = message ?? getWorkMessage(messageId);
     if (!current || !sameQueueBinding(current, waiting.uncertain) ||
       ![MESSAGE_STATES.ACCEPTED, MESSAGE_STATES.SUBMITTED].includes(current.state) ||
@@ -272,7 +272,7 @@ function createOwnerAdmission({ state, compareDiscordIds, holdsDispatch = null, 
     const head = ownerQueues.get(ownerKey)?.entries[0]?.queueMessage;
     if (!head || !waiting || waiting.recovery || !onSettledPredecessor) return;
     const message = blockingEarlierOwnerMessage(head, { earliest: true })?.message;
-    if (message?.state !== MESSAGE_STATES.ACCEPTED || nativeWork.has(message.id) ||
+    if (message?.state !== MESSAGE_STATES.ACCEPTED || nativeWork.has(message.id) || !mayRetryOnTimer(message.id) ||
       !state.listReceiptsOfKind(COURIER_RECEIPT_KINDS.RECONCILED_NOT_SUBMITTED, undefined, message.id).length) return;
     const binding = state.currentMessageBinding(message);
     if (!binding.current || !binding.ready || hasCurrentNativeAcknowledgment(message)) return;

@@ -1343,6 +1343,13 @@ class SurfaceState {
       .get(DISPATCH_CLAIM_RECEIPT, messageId));
   }
 
+  // A listener's refusal is certain the session did not get the message, so attempts that all ended refused leave it unexecuted.
+  listenerRefusals(receipts) {
+    const refusals = receipts.filter(receipt => receipt.kind === 'dispatch-not-submitted' && isListenerRefusalText(parseJson(receipt.detail, {})?.error));
+    const claims = receipts.filter(receipt => receipt.kind === DISPATCH_CLAIM_RECEIPT);
+    return refusals.length > 0 && claims.length === refusals.length ? { claims, refusals } : null;
+  }
+
   recoverNativeReplyAcknowledgment(messageId) { return messageDispatchHandlers.recoverNativeReplyAcknowledgment.apply(this, arguments); }
 
   assertMessageCurrent(messageId, phase) { return messageDispatchHandlers.assertMessageCurrent.apply(this, arguments); }
