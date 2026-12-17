@@ -1165,8 +1165,8 @@ test('Darwin final stdout relay preserves evidence and the source snapshot reser
     "tree = ast.parse(Path(sys.argv[1]).read_text(encoding=\"utf-8\"))",
     "relay = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == \"_stream_stdout\")",
     "writer = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == \"_write_job_output\")",
-    "terminal_nodes = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name in {\"_join_detail\", \"split_terminal_output\", \"select_terminal_outcome\", \"_write_job_output\", \"_emit_job_stderr\", \"_record_verdict_range\", \"_stream_stdout\", \"no_verdict\", \"TerminalOutput\", \"_rewrite_gate_token\", \"_token_prefix_length\", \"_declaration_line\", \"_has_gate_token\"}]",
-    "assert {n.name for n in terminal_nodes} == {\"_join_detail\", \"split_terminal_output\", \"select_terminal_outcome\", \"_write_job_output\", \"_emit_job_stderr\", \"_record_verdict_range\", \"_stream_stdout\", \"no_verdict\", \"TerminalOutput\", \"_rewrite_gate_token\", \"_token_prefix_length\", \"_declaration_line\", \"_has_gate_token\"}",
+    "terminal_nodes = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name in {\"_join_detail\", \"_keep_first_cause\", \"split_terminal_output\", \"select_terminal_outcome\", \"_write_job_output\", \"_emit_job_stderr\", \"_record_verdict_range\", \"_stream_stdout\", \"no_verdict\", \"TerminalOutput\", \"_rewrite_gate_token\", \"_token_prefix_length\", \"_declaration_line\", \"_has_gate_token\"}]",
+    "assert {n.name for n in terminal_nodes} == {\"_join_detail\", \"_keep_first_cause\", \"split_terminal_output\", \"select_terminal_outcome\", \"_write_job_output\", \"_emit_job_stderr\", \"_record_verdict_range\", \"_stream_stdout\", \"no_verdict\", \"TerminalOutput\", \"_rewrite_gate_token\", \"_token_prefix_length\", \"_declaration_line\", \"_has_gate_token\"}",
     "token_nodes = [n for n in tree.body if isinstance(n, ast.Assign) and [t.id for t in n.targets if isinstance(t, ast.Name)] in ([\"_GATE_TOKEN\"], [\"_RELAYED_TOKEN\"], [\"_TERMINAL_MARKER\"])]",
     "assert len(token_nodes) == 3",
     "error_classes = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name in {\"SnapshotCleanupError\", \"InvalidGateBudget\", \"JobRequestCancelled\", \"ScratchRemoverUncertain\"}]",
@@ -1897,7 +1897,7 @@ test('unreadable required supervisor stderr selects bounded uncertainty', { time
     'retirement_wire = []',
     'module._write_job_output = lambda descriptor, payload, deadline=None, logical_state=None, interrupted=None: (retirement_wire.append(bytes(payload)) or len(payload))',
     'retirement_code = retirement.publish(0)',
-    'retirement_wire_cleanup = any(b"reason=cleanup:" in payload for payload in retirement_wire)',
+    'retirement_wire_first_cause = any(b"reason=timeout:" in payload for payload in retirement_wire)',
     'retirement_wire_failure = any(b"retirement incomplete" in payload for payload in retirement_wire)',
     'module._write_job_output = lambda descriptor, payload, deadline=None, logical_state=None, interrupted=None: 0',
     'candidate = module.TerminalOutput()',
@@ -1908,7 +1908,7 @@ test('unreadable required supervisor stderr selects bounded uncertainty', { time
     'candidate_saved = pathlib.Path(candidate_path).read_bytes().decode() if candidate_path and pathlib.Path(candidate_path).exists() else ""',
     'module._write_job_output = writer',
     'if candidate_path: pathlib.Path(candidate_path).unlink(missing_ok=True)',
-    'print(json.dumps({"staged": staged, "code": code, "wire": b"".join(wire).decode("utf-8", "replace"), "reason": terminal.reason, "retain": cursor["retain_output"], "source_exists": pathlib.Path(sys.argv[2]).exists(), "precedence_code": precedence_code, "precedence_reason": precedence.reason, "precedence_detail": precedence.detail, "precedence_output_failure": precedence.output_failure, "retirement_code": retirement_code, "retirement_reason": retirement.reason, "retirement_detail": retirement.detail, "retirement_wire_cleanup": retirement_wire_cleanup, "retirement_wire_failure": retirement_wire_failure, "candidate_code": candidate_code, "candidate_saved": candidate_saved}))'
+    'print(json.dumps({"staged": staged, "code": code, "wire": b"".join(wire).decode("utf-8", "replace"), "reason": terminal.reason, "retain": cursor["retain_output"], "source_exists": pathlib.Path(sys.argv[2]).exists(), "precedence_code": precedence_code, "precedence_reason": precedence.reason, "precedence_detail": precedence.detail, "precedence_output_failure": precedence.output_failure, "retirement_code": retirement_code, "retirement_reason": retirement.reason, "retirement_detail": retirement.detail, "retirement_wire_first_cause": retirement_wire_first_cause, "retirement_wire_failure": retirement_wire_failure, "candidate_code": candidate_code, "candidate_saved": candidate_saved}))'
   ].join('\n');
   const result = spawnSync('python3', ['-I', '-B', '-c', script, SUPERVISOR_SCRIPT, stderrPath, stdoutPath], {
     encoding: 'utf8', timeout: 10000
@@ -1929,7 +1929,7 @@ test('unreadable required supervisor stderr selects bounded uncertainty', { time
   assert.equal(outcome.retirement_code, 98);
   assert.equal(outcome.retirement_reason, 'timeout');
   assert.equal(outcome.retirement_detail, 'outer deadline');
-  assert.equal(outcome.retirement_wire_cleanup, true);
+  assert.equal(outcome.retirement_wire_first_cause, true);
   assert.equal(outcome.retirement_wire_failure, true);
   assert.equal(outcome.candidate_code, 98);
   assert.match(outcome.candidate_saved, /^APERTURE-GATE-INDETERMINATE reason=capacity: candidate\n$/);
@@ -2888,7 +2888,8 @@ test('watchdog holds admission through cleanup after worker loss', { skip: proce
   const markers = firstResult.output.match(/^APERTURE-GATE-INDETERMINATE reason=.*$/gm) || [];
   assert.equal(markers.length, 1, firstResult.output);
   const [marker] = markers;
-  const retained = marker.startsWith('APERTURE-GATE-INDETERMINATE reason=cleanup:');
+  // A drainage fault after a timeout keeps the timeout as the reason and names the fault in the detail.
+  const retained = marker.startsWith('APERTURE-GATE-INDETERMINATE reason=cleanup:') || marker.includes('descendant drainage is unverified');
   if (retained) {
     assert.match(marker, /unverified|unknown|cannot|could not|not verified|not proven|did not prove/i);
     assert.match(marker, /descendant|drain/i);
@@ -4420,6 +4421,7 @@ def snapshot_callers():
         for prior in (None,'interrupted','timeout','stale'):
             error=OSError('owned verifier cleanup unknown')
             namespace=dict(error=error,snapshot_error=error,reason=prior,detail='prior',no_verdict=lambda reason,detail:(98,reason,detail))
+            declarations(supervisor,{'_join_detail','_keep_first_cause'},namespace)
             def finish(code=None,*,failure=None,detail=None,failure_detail=None):
                 if failure is not None:
                     return namespace['no_verdict'](failure,detail or failure_detail or failure)
@@ -4432,11 +4434,16 @@ def snapshot_callers():
             body=copy.deepcopy(handler.body)
             returns=any(isinstance(n,ast.Return) for stmt in body for n in ast.walk(stmt))
             if not returns:body.append(ast.Return(value=ast.Tuple(elts=[ast.Name(id='reason',ctx=ast.Load()),ast.Name(id='detail',ctx=ast.Load())],ctx=ast.Load())))
+            # The handler's own function sets reason and detail before the snapshot runs.
+            body=ast.parse('reason=globals()["reason"]\ndetail=globals()["detail"]').body+body
             fn=ast.FunctionDef(name='classify',args=ast.arguments(posonlyargs=[],args=[],vararg=None,kwonlyargs=[],kw_defaults=[],kwarg=None,defaults=[]),body=body,decorator_list=[],returns=None,type_comment=None)
             program=ast.fix_missing_locations(ast.Module(body=[fn],type_ignores=[]))
             exec(compile(program,'<actual snapshot cleanup handler>','exec'),namespace)
             outcome=namespace['classify']()
-            assert outcome[1 if returns else 0]=='cleanup'
+            why,text=outcome[1:] if returns else outcome
+            # Before execution no cause exists. After it, an earlier cause stays and the clean-up finding joins it.
+            assert why==(prior or 'cleanup' if phase=='after' else 'cleanup'),(function,phase,prior,outcome)
+            assert 'owned verifier cleanup unknown' in text,(function,phase,prior,outcome)
     assert sorted(found)==['run_darwin_supervised']+['run_supervised']*3
     guardian_tree=ast.parse(runner);guardian_parents={child:node for node in ast.walk(guardian_tree) for child in ast.iter_child_nodes(node)}
     shared=[node for node in ast.walk(guardian_tree) if isinstance(node,ast.Call) and isinstance(node.func,ast.Attribute) and node.func.attr=='capture_snapshot']
@@ -5992,7 +5999,7 @@ def terminal_owner(write=None,io_os=None,open_fn=None):
     namespace=dict(os=io_os,sys=types.SimpleNamespace(stdout=types.SimpleNamespace(fileno=lambda:11),stderr=types.SimpleNamespace(fileno=lambda:12)),
         tempfile=tempfile,_TERMINAL_MARKER=b'APERTURE-GATE-INDETERMINATE reason=',_OUTPUT_CHUNK_SIZE=65536,NO_VERDICT=98,_write_job_output=write,writes=writes,
         clock_now=lambda:0,open=open_fn,bytearray=bytearray)
-    declarations(SUPERVISOR,{'_join_detail','split_terminal_output','select_terminal_outcome','TerminalOutput','_rewrite_gate_token','_token_prefix_length','_declaration_line'},namespace)
+    declarations(SUPERVISOR,{'_join_detail','_keep_first_cause','split_terminal_output','select_terminal_outcome','TerminalOutput','_rewrite_gate_token','_token_prefix_length','_declaration_line'},namespace)
     owner=namespace['TerminalOutput']()
     namespace['_ACTIVE_TERMINAL_OUTPUT']=owner
     return namespace,owner
@@ -6340,6 +6347,7 @@ for mode in ('never-seal','state-error','drain-unknown'):
     case('parent retains unknown custodian/evidence on '+mode,lambda mode=mode:cleanup_case(mode))
 
 def actual_function(name,body,namespace):
+    if '_keep_first_cause' not in namespace:declarations(SUPERVISOR,{'_join_detail','_keep_first_cause'},namespace)
     assigned={n.id for stmt in body for n in ast.walk(stmt) if isinstance(n,ast.Name) and isinstance(n.ctx,ast.Store)}
     namespace['__fixture_initials']={name:namespace[name] for name in assigned if name in namespace}
     initial=[ast.Assign(targets=[ast.Name(id=name,ctx=ast.Store())],value=ast.Subscript(value=ast.Name(id='__fixture_initials',ctx=ast.Load()),slice=ast.Constant(name),ctx=ast.Load())) for name in sorted(namespace['__fixture_initials'])]
@@ -6368,7 +6376,7 @@ case('ordinary result requires real normal comparison data',lambda:require(compa
 case('Source change cannot return ordinary result',lambda:require(comparison({'after':{'snapshot':'new'}})[0]==98,'changed Source passed'))
 case('real equal comparison can preserve body result',lambda:require(comparison({'after':{'snapshot':'old'}})==(0,[]),'equal Source refused'))
 case('relay reason survives ordinary after failure',lambda:require(comparison({'after_failure':{'reason':'stale','detail':'unavailable'}},'timeout')[1][0][0]=='timeout','relay reason lost'))
-case('actual cleanup failure overrides earlier relay reason',lambda:require(comparison({'after_failure':{'reason':'cleanup','detail':'owned verifier'}},'timeout')[1][0][0]=='cleanup','cleanup priority lost'))
+case('actual cleanup failure keeps the earlier relay reason',lambda:require(comparison({'after_failure':{'reason':'cleanup','detail':'owned verifier'}},'timeout')[1]==[('timeout','prior; owned verifier')],'first cause or clean-up finding lost'))
 
 flush=next(n for n in main.body if isinstance(n,ast.While) and any(isinstance(c,ast.Call) and isinstance(c.func,ast.Name) and c.func.id=='_stream_stdout' for c in ast.walk(n)))
 flush_index=main.body.index(flush)
@@ -6445,17 +6453,19 @@ def terminal_projection(body=98,prior=None,terminal_reason='cleanup',exceptional
         body_nodes=copy.deepcopy(main.body[index:])
     body_nodes=ast.parse("output_required = False\noutput_staged = None").body+[copy.deepcopy(stage_outputs)]+body_nodes
     code=actual_function('actual_terminal',body_nodes,ns)()
-    expected='cleanup' if terminal_reason=='cleanup' or cleanup_reason=='cleanup' else prior or terminal_reason
+    expected=prior or terminal_reason or cleanup_reason
     if expected:
         if code!=98 or len(verdicts)!=1 or verdicts[0][0]!=expected:
             raise CleanupProjectionMismatch('verified terminal reason lost: '+repr((body,prior,terminal_reason,exceptional,code,verdicts)))
+        if prior and 'cleanup' in (terminal_reason,cleanup_reason):
+            require('prior detail' in verdicts[0][1] and 'verified terminal' in verdicts[0][1],'clean-up finding not added to the first cause: '+repr(verdicts))
         assert emits in ([],[True])
     else:
         assert code==body and verdicts==[] and emits in ([],[True])
     return code,verdicts
 for prior in (None,'stale','timeout'):
     for body in (0,98):
-        case('actual normal terminal cleanup overrides '+repr((body,prior)),lambda body=body,prior=prior:terminal_projection(body,prior))
+        case('actual normal terminal cleanup keeps the first cause '+repr((body,prior)),lambda body=body,prior=prior:terminal_projection(body,prior))
 case('raw98 without authenticated reason remains marker-free',lambda:terminal_projection(98,None,None))
 case('authenticated interrupted98 cannot restore body0',lambda:terminal_projection(0,None,'interrupted'))
 def unconfirmed_normal_cleanup(body):
@@ -6492,7 +6502,7 @@ def unconfirmed_normal_cleanup(body):
             except OSError:pass
 for body in (0,17):
     case('unconfirmed normal cleanup refuses body '+str(body)+' and keeps the allocation',lambda body=body:unconfirmed_normal_cleanup(body))
-case('exception cleanup owner exposes verified terminal refusal',lambda:terminal_projection(98,'setup',None,True,cleanup_reason='cleanup'))
+case('exception cleanup owner adds verified terminal refusal to the first cause',lambda:terminal_projection(98,'setup',None,True,cleanup_reason='cleanup'))
 def old_terminal_control():
     guard='state.get("code") == NO_VERDICT and state.get("reason") and (state["reason"] == "cleanup" or reason is None)'
     require(SUPERVISOR.count(guard)==1,'terminal predicate no longer unique')
@@ -6924,7 +6934,7 @@ def persistent_outer_clock_failure():
     initial=ast.parse('output_required = False\noutput_staged = None').body+[copy.deepcopy(stage_outputs)]
     assert actual_function('outer_clock_fault',initial+setup+copy.deepcopy(main.handlers[0].body),ns)()==98
     assert clocks and not productive and len(cleanups)==1 and not removed
-    assert len(verdicts)==1 and verdicts[0][0]=='cleanup'
+    assert len(verdicts)==1 and verdicts[0][0]=='setup'
     assert 'persistent fixture clock unavailable' in verdicts[0][1] and 'custody retained' in verdicts[0][1]
 case('persistent outer clock failure publishes no fallback and retains custody98',persistent_outer_clock_failure)
 

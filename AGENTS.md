@@ -52,7 +52,9 @@ migration is not authorization to redesign delivery or change persisted formats.
   `APERTURE-GATE-INDETERMINATE` line means no verdict. The `setup` and
   `queue-missing` reasons require admission setup recovery. The `cleanup` reason
   requires inspecting and cleaning the gate's owned process group or scratch
-  directory. `capacity` means reschedule later with the same ticket so admission
+  directory. A clean-up fault found after another reason does not replace it:
+  what clean-up found is added to the detail and needs the same inspection.
+  `capacity` means reschedule later with the same ticket so admission
   retains the queue arrival. `interrupted`, `stale` and `timeout` do not establish
   a pass or a test failure. Exit 98 without the line also means no verdict, with
   the reason unknown. It is never a pass and never a test failure, even when the
