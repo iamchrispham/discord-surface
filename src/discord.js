@@ -375,7 +375,7 @@ class DiscordGateway {
     this.fetchHistoryInjected = typeof fetchHistory === 'function';
     this.fetchHistory = fetchHistory
       ? async (channel, options) => captureHistoryPage(await fetchHistory(channel, options))
-      : readHistoryPage;
+      : (channel, options) => readHistoryPage(channel, options, () => channel.messages?.fetch(options));
     this.rawForwards = createRawForwards();
     this.historyPageLimit = Math.min(RECOVERY_LIMITS.pageSize, Math.max(1, Number(recoveryOptions.pageLimit || RECOVERY_LIMITS.pageSize)));
     this.historyMaxPages = Math.min(RECOVERY_LIMITS.maxPages, Math.max(1, Number(recoveryOptions.maxPages || RECOVERY_LIMITS.maxPages)));

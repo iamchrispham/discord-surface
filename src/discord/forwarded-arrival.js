@@ -36,10 +36,10 @@ function captureHistoryPage(page) {
 
 // The library request, read here so each forward is copied from Discord's answer before the library merges a
 // snapshot with a cached source message, which a source row in the same page rewrites.
-async function readHistoryPage(channel, options) {
+async function readHistoryPage(channel, options, libraryRead) {
   const messages = channel?.messages;
   const rest = channel?.client?.rest;
-  if (typeof messages?._add !== 'function' || typeof rest?.get !== 'function') return captureHistoryPage(await messages?.fetch(options));
+  if (typeof messages?._add !== 'function' || typeof rest?.get !== 'function') return captureHistoryPage(await libraryRead());
   const { cache, ...apiOptions } = options;
   const rows = await rest.get(Routes.channelMessages(channel.id), { query: makeURLSearchParams(apiOptions) });
   return rows.reduce((page, row) => {
