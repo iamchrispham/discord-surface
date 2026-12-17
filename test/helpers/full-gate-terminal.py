@@ -1961,7 +1961,7 @@ class StuckReader:
 def cancelled_run(platform="linux", signals=(), drain_at=None, exit_at=None, retire_seconds=2.0, stop_ok=True,
                   scratch_seconds=0.0, stdout=b"OUT\n", stderr=b"ERR\n", after_body=False, code=0, terminal=None,
                   scratch_error=None, scratch_uncertain=False, receipt_error=None, receipt_seconds=0.0,
-                  admitted=False, guardian=None):
+                  admitted=False, guardian=None, states=None):
     scope, accepted, created, clock = public_scope(platform=platform, terminal=terminal)
     source_cleanup = scope["_darwin_cleanup"]
     reader = StuckReader()
@@ -2045,6 +2045,8 @@ def cancelled_run(platform="linux", signals=(), drain_at=None, exit_at=None, ret
         return types.SimpleNamespace(returncode=0, stdout="", stderr="")
 
     def readiness(path, owner, identity, token, phases, sequence, deadline, interrupted, *rest):
+        if states is not None and phases[0] in states:
+            return dict(states[phases[0]], sequence=sequence), 0
         if (after_body or admitted) and phases == ("ready",):
             return {"phase": "ready", "clock_contract": "fixture-clock", "identity": {"pid": 77}}, 0
         if after_body and phases == ("body-quiescent",):
@@ -2152,8 +2154,9 @@ def cancel_window(platform):
 
 class ExitingGuardian:
     # Alive at the supervisor's first presence check, then it publishes `record` and exits before the next one.
-    def __init__(self, record):
-        self.record, self.lookups, self.exited, self.events = record, 0, False, []
+    def __init__(self, record, sequence=2, drain_ok=True):
+        self.record, self.sequence, self.drain_ok = record, sequence, drain_ok
+        self.lookups, self.exited, self.events = 0, False, []
 
     def read(self, path, owner, token, identity=None):
         if not self.exited or self.record == "running":
@@ -2163,7 +2166,7 @@ class ExitingGuardian:
             return None
         if self.record == "unreadable":
             raise ValueError("guardian state lifecycle fields are invalid")
-        return {"phase": "retired", "state": "finished", "sequence": 2, "sealed": True, "quiescent": True,
+        return {"phase": "retired", "state": "finished", "sequence": self.sequence, "sealed": True, "quiescent": True,
                 "body_quiescent": False, "code": 98, "reason": "interrupted",
                 "detail": "caller cancellation sealed body dispatch", "identity": {"pid": 77}}
 
@@ -2178,7 +2181,7 @@ class ExitingGuardian:
 
     def drain(self, resource, deadline, preserve=None, allow_reaped=False):
         self.events.append("drain")
-        return True
+        return self.drain_ok
 
     def bootout(self, launchctl, service, deadline):
         self.events.append("bootout")
@@ -2221,6 +2224,44 @@ def guardian_exit(record):
                     record + " guardian record released custody: " + repr(guardian.events))
             require(b"prior reason=interrupted" in declaration,
                     record + " clean-up line dropped the interruption: " + repr(declaration[:400]))
+    finally:
+        for path in run.scratch_left:
+            shutil.rmtree(path, ignore_errors=True)
+
+
+_COMPARED = {"phase": "normal-after-complete", "after": {"snapshot": "same"}, "after_failure": None}
+
+
+def after_run_wait(case):
+    # The body has exited and its output is relayed by 0.5 s, so a signal at 1 s lands in a wait after the run.
+    guardian = None
+    if case == "check-cancelled-released":
+        guardian = ExitingGuardian("retired", sequence=3)
+        run = cancelled_run("darwin", signals=[(1.0, 15)], drain_at=0.5, after_body=True, guardian=guardian)
+        reason, found = b"interrupted", ()
+    elif case == "check-cancelled-drain-refused":
+        guardian = ExitingGuardian("retired", sequence=3, drain_ok=False)
+        run = cancelled_run("darwin", signals=[(1.0, 15)], drain_at=0.5, after_body=True, guardian=guardian)
+        reason, found = b"cleanup", (b"guardian/allocation custody retained", b"prior reason=interrupted")
+    elif case == "check-unexpected-state":
+        run = cancelled_run("darwin", drain_at=0.5, after_body=True,
+                            states={"normal-after-complete": {"phase": "failed", "sealed": True}})
+        reason, found = b"setup", (b"did not complete normal verification",)
+    else:
+        require(case == "retirement-cancelled-guardian-lost", "unknown after-run wait case")
+        guardian = ExitingGuardian("missing", sequence=3)
+        run = cancelled_run("darwin", signals=[(1.0, 15)], drain_at=0.5, after_body=True, guardian=guardian,
+                            states={"normal-after-complete": _COMPARED})
+        reason, found = b"cleanup", (b"guardian retains unresolved cleanup ownership", b"prior reason=interrupted")
+    try:
+        declaration = full_declaration(run)
+        require(run.code == 98 and declaration.startswith(_GATE_TOKEN + b" reason=" + reason + b": "),
+                case + " declared " + repr(declaration[:240]))
+        require(all(text in declaration for text in found), case + " dropped a finding: " + repr(declaration[:400]))
+        released = reason != b"cleanup"
+        require(released == (run.scratch_left == []), case + " scratch custody was wrong: " + repr(run.scratch_left))
+        require(guardian is None or released == ("bootout" in guardian.events),
+                case + " job release was wrong: " + repr(guardian.events if guardian else None))
     finally:
         for path in run.scratch_left:
             shutil.rmtree(path, ignore_errors=True)
@@ -2758,6 +2799,8 @@ with tempfile.TemporaryDirectory(prefix="gate-terminal-unit-") as root:
             cancel_window(scenario.removeprefix("cancel-window-"))
         elif scenario.startswith("guardian-exit-"):
             guardian_exit(scenario.removeprefix("guardian-exit-"))
+        elif scenario.startswith("after-run-"):
+            after_run_wait(scenario.removeprefix("after-run-"))
         elif scenario.startswith("prior-reason-"):
             prior_reason(scenario.removeprefix("prior-reason-"))
         elif scenario == "cancel-second-signal":

@@ -2402,6 +2402,8 @@ def run_darwin_supervised(root, command, environment, started, receipt, interrup
         _write_job_request(ack_path, nonce, owner, identity, sequence, "normal-after", interrupted)
         state, output_offset = _wait_job_phase(status_path, owner, identity, nonce, ("normal-after-complete",), sequence,
             deadline, interrupted, stdout_path, output_cursor)
+        if state is None and reason is None:
+            reason = "interrupted" if interrupted.is_set() else "timeout"
         if state is None or state.get("phase") != "normal-after-complete":
             raise OSError("source-after-unavailable: guardian did not complete normal verification")
         after_failure = state.get("after_failure")
@@ -2421,6 +2423,8 @@ def run_darwin_supervised(root, command, environment, started, receipt, interrup
             result_code=NO_VERDICT if reason else result_code, reason=reason, detail=detail)
         state, output_offset = _wait_job_phase(status_path, owner, identity, nonce, ("retired",), sequence,
             deadline, interrupted, stdout_path, output_cursor)
+        if state is None and reason is None:
+            reason = "interrupted" if interrupted.is_set() else "timeout"
         prior = "prior reason=" + reason if reason and reason != "cleanup" else None
         if reason == "cleanup" and detail and "prior reason=" in detail:
             prior = detail[detail.rindex("prior reason="):]

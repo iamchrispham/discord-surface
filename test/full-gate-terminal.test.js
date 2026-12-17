@@ -26,6 +26,8 @@ for (const scenario of [
   'cancel-window-linux', 'cancel-window-darwin', 'cancel-second-signal', 'cancel-real-signals', 'declaration-size',
   'guardian-exit-retired', 'guardian-exit-running', 'guardian-exit-missing', 'guardian-exit-unreadable',
   'prior-reason-linux-undrained', 'prior-reason-publication-fallback',
+  'after-run-check-cancelled-released', 'after-run-check-cancelled-drain-refused', 'after-run-check-unexpected-state',
+  'after-run-retirement-cancelled-guardian-lost',
   'cancel-during-declaration', 'cancel-after-window', 'cancel-scratch-failure', 'promoted-declaration-size',
   'cancel-during-staging', 'cancel-during-fallback-staging', 'cancel-slow-scratch-removal', 'cancel-group-signal'
 ]) {
