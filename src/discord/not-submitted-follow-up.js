@@ -74,7 +74,7 @@ function createNotSubmittedFollowUp({
   // later attempt with no answer starts a fresh entry. Memory only, as the queued retry is.
   const queuedRetries = new Map();
   const retryKey = messageId => `not-submitted ${messageId}`;
-  // A lasting launch failure repeats until someone fixes it, so no timer tries a message whose last attempt hit one.
+  // A lasting launch failure repeats until someone fixes it, so the timed retry and the resend rechecks skip such a message.
   const lastingFailures = new Set();
   const mayRetryOnTimer = messageId => !lastingFailures.has(messageId);
   const noticesInFlight = new Set();
