@@ -2,7 +2,8 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { ChannelType, Client, PermissionFlagsBits, Routes } = require('discord.js');
+const { ChannelType, Client, DefaultRestOptions, PermissionFlagsBits, Routes } = require('discord.js');
+const { DiscordGateway } = require('../src/discord');
 const { fixture } = require('./helpers/intake-recovery-fixture');
 
 const PARENT = '1000';
@@ -32,33 +33,74 @@ const limited = retryAfterS => new Response(JSON.stringify({ message: 'You are b
 const limitedWithoutHeader = () => new Response(JSON.stringify({ message: 'You are being rate limited.', global: false }),
   { status: 429, headers: { 'content-type': 'application/json' } });
 
-async function holdThreadOnDelivery503(t) {
+function timedRetryFixture(t) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_800_000_000_000 });
   t.mock.method(globalThis, 'fetch', async () => assert.fail('unexpected network request'));
   let rows = [];
-  const f = fixture(t, { onThreadDeadlineRetries: value => { rows = value; } });
+  let tries = 0;
+  // A row's nextTryAt is null only while its try runs (exhausted rows carry retriesExhausted).
+  const running = list => list.some(row => row.threadId === THREAD && row.nextTryAt === null && !row.retriesExhausted);
+  const f = fixture(t, { onThreadDeadlineRetries: value => {
+    if (running(value) && !running(rows)) tries += 1;
+    rows = value;
+  } });
   f.enableDelivery();
+  return { f, schedule: () => rows.map(({ attempts, nextTryAt }) => [attempts, nextTryAt]),
+    tryRunning: () => running(rows), tries: () => tries };
+}
+
+async function holdThreadOnDelivery503(t, ids = ['101']) {
+  const { f, ...retry } = timedRetryFixture(t);
   await f.gateway.start(f.secret);
-  const message = { ...f.message('101', THREAD), authorId: 'operator', isBot: false, attachments: [] };
-  assert.equal(f.state.acceptDiscordMessage(message, { expectedBinding: f.state.getBinding(PARENT) }).accepted, true);
-  f.history.get(THREAD).push(message);
+  for (const id of ids) {
+    const message = { ...f.message(id, THREAD), authorId: 'operator', isBot: false, attachments: [] };
+    assert.equal(f.state.acceptDiscordMessage(message, { expectedBinding: f.state.getBinding(PARENT) }).accepted, true);
+    f.history.get(THREAD).push(message);
+  }
   f.fail({ id: THREAD, kind: 'channel', status: 503 });
   await f.gateway.reconcilePending(undefined, { allowPaused: true, readyOnly: true, channelIds: [THREAD] });
   f.fail(null);
   const heldAt = Date.now();
-  const schedule = () => rows.map(({ attempts, nextTryAt }) => [attempts, nextTryAt]);
-  assert.deepEqual(schedule(), [[0, new Date(heldAt + MINUTE).toISOString()]]);
-  // A row's nextTryAt is null only while its try runs (exhausted rows carry retriesExhausted).
-  const tryRunning = () => rows.some(row => row.threadId === THREAD && row.nextTryAt === null && !row.retriesExhausted);
-  return { f, heldAt, schedule, tryRunning };
+  assert.deepEqual(retry.schedule(), [[0, new Date(heldAt + MINUTE).toISOString()]]);
+  return { f, heldAt, ...retry };
+}
+
+// The start-up read of the thread outlives its deadline, so the timed retry holds the thread from start.
+async function holdThreadOnStartDeadline(t, ids = ['101']) {
+  const { f, ...retry } = timedRetryFixture(t);
+  f.history.get(THREAD).push(...ids.map(id => f.message(id, THREAD)));
+  const fetchHistory = f.gateway.fetchHistory;
+  const entered = Promise.withResolvers();
+  const held = Promise.withResolvers();
+  f.gateway.fetchHistory = (channel, options) => {
+    if (channel.id !== THREAD) return fetchHistory(channel, options);
+    entered.resolve();
+    return held.promise;
+  };
+  const startup = f.gateway.start(f.secret);
+  try {
+    await Promise.race([entered.promise, startup.then(() => assert.fail('start-up did not read the thread'))]);
+    t.mock.timers.tick(f.gateway.recoveryTimeoutMs);
+    await new Promise(resolve => setImmediate(resolve));
+    await startup;
+  } finally {
+    f.gateway.fetchHistory = fetchHistory;
+    held.resolve([]);
+  }
+  assert.match(f.boundary(THREAD).detail, /^Discord recovery deadline:/);
+  const heldAt = Date.now();
+  assert.deepEqual(retry.schedule(), [[0, new Date(heldAt + MINUTE).toISOString()]]);
+  return { f, heldAt, ...retry };
 }
 
 // A real discord.js client whose REST answers through a stubbed makeRequest. Threads are not cached, so their lookups go to REST.
-function installClient(f, waiting, answers, { cacheParent = true } = {}) {
+// A `client` built elsewhere keeps its REST options, and only its transport is replaced.
+function installClient(f, waiting, answers, { cacheParent = true,
+  client = new Client({ intents: [], rest: { hashSweepInterval: 0, handlerSweepInterval: 0 } }) } = {}) {
   const requests = [];
   const refused = [];
   const answered = new Map();
-  const client = new Client({ intents: [], rest: { api: 'https://fixture.invalid', hashSweepInterval: 0, handlerSweepInterval: 0,
+  Object.assign(client.rest.options, { api: 'https://fixture.invalid',
     async makeRequest(url, init) {
       const request = `${init.method} ${new URL(url).pathname.replace(/^\/v\d+/, '')}`;
       // undici refuses an already aborted signal before it writes the request.
@@ -66,7 +108,7 @@ function installClient(f, waiting, answers, { cacheParent = true } = {}) {
         refused.push(request);
         throw init.signal.reason;
       }
-      requests.push({ request, at: Date.now(), duringWait: waiting() });
+      requests.push({ request, at: Date.now(), duringWait: waiting(), body: init.body });
       if (answers[request]) {
         const count = answered.get(request) ?? 0;
         answered.set(request, count + 1);
@@ -75,7 +117,7 @@ function installClient(f, waiting, answers, { cacheParent = true } = {}) {
       assert.equal(request, THREAD_POST, `Unexpected Discord fixture request ${request}`);
       return Response.json({ id: `${900 + requests.length}`, channel_id: THREAD, type: 0, content: 'reply', author: botUser,
         attachments: [], embeds: [], mentions: [], timestamp: new Date().toISOString() });
-    } } });
+    } });
   client.rest.setToken('fixture');
   client.user = client.users._add(botUser);
   const guild = client.guilds._add({ id: GUILD, owner_id: 'owner', name: 'Bound guild',
@@ -87,6 +129,9 @@ function installClient(f, waiting, answers, { cacheParent = true } = {}) {
   return {
     requests,
     refused,
+    of,
+    // Each posted reply's nonce, which the store keeps per message, in the order the replies reached Discord.
+    replies: () => of(THREAD_POST).map(({ body }) => JSON.parse(body).nonce),
     cacheThread: () => client.channels._add(threadData, guild),
     during: request => of(request).filter(({ duringWait }) => duringWait),
     after: request => of(request).filter(({ duringWait }) => !duringWait)
@@ -154,6 +199,56 @@ test('a 429 with no Retry-After makes no thread request after its try ends', { t
   assert.ok(firstTry > 0);
   assert.equal(rest.during(THREAD_LOOKUP).length, firstTry);
   assert.equal(rest.after(THREAD_LOOKUP).length, 0);
+});
+
+const HAND_OFF = `thread enrollment ${THREAD}`;
+
+for (const [route, hold] of [['delivery', holdThreadOnDelivery503], ['start-up', holdThreadOnStartDeadline]]) {
+  for (const limits of [2, 3, 10]) {
+    test(`${limits} HTTP 429s then the thread on the ${route} route keep the thread with the timed retry and reply once to each message in order`,
+      { timeout: 120_000 }, async t => {
+        const { f, heldAt, schedule, tryRunning, tries } = await hold(t, ['101', '102']);
+        const rest = installClient(f, tryRunning, { [THREAD_LOOKUP]: n => (n < limits ? limited(1) : Response.json(threadData)) },
+          { client: f.gateway.createClient() });
+        const lookups = t.mock.method(f.gateway.client.rest, 'get');
+        const handOffs = t.mock.method(f.gateway.recoveryHandoff, 'retry');
+        await walkUntil(t, heldAt + MINUTE + f.gateway.recoveryTimeoutMs);
+        await f.gateway.consumer.waitForNativeWork();
+        await walkUntil(t, heldAt + 12 * MINUTE);
+        const threadLookups = lookups.mock.calls.filter(({ arguments: [path] }) => path === Routes.channel(THREAD)).length;
+        const threadRequests = rest.of(THREAD_LOOKUP).length;
+        t.diagnostic(`${route} route, ${limits} 429s: ${tries()} tries, ${threadLookups} lookups, ${threadRequests} thread requests`);
+        assert.deepEqual(handOffs.mock.calls.map(({ arguments: [key] }) => key).filter(key => key === HAND_OFF), []);
+        assert.deepEqual(rest.replies(), ['101', '102'].map(id => f.state.getMessage(id).replyNonce));
+        assert.ok(threadLookups <= tries(), `${threadLookups} lookups in ${tries()} tries`);
+        assert.ok(threadRequests > limits && threadRequests <= limits + threadLookups,
+          `${threadRequests} thread requests for ${limits} 429s and ${threadLookups} lookups`);
+        assert.equal(f.boundary(THREAD).state, 'ready');
+        assert.deepEqual(schedule(), []);
+      });
+  }
+}
+
+test('the Gateway built without an injected client waits out a 429 on a thread lookup instead of throwing', { timeout: 120_000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_800_000_000_000 });
+  t.mock.method(globalThis, 'fetch', async () => assert.fail('unexpected network request'));
+  const f = fixture(t);
+  // The runtime passes no client either, so the Gateway builds its own.
+  const gateway = new DiscordGateway({ state: f.state });
+  try {
+    const { rejectOnRateLimit, makeRequest } = gateway.client.rest.options;
+    const rest = installClient({ gateway }, () => false,
+      { [THREAD_LOOKUP]: n => (n < 2 ? limited(1) : Response.json(threadData)) }, { client: gateway.client });
+    const lookup = gateway.client.channels.fetch(THREAD).then(channel => channel?.id, error => error);
+    await walkUntil(t, Date.now() + 10_000);
+    assert.equal(await Promise.race([lookup, 'still waiting']), THREAD);
+    assert.equal(rest.of(THREAD_LOOKUP).length, 3);
+    assert.equal(rejectOnRateLimit, DefaultRestOptions.rejectOnRateLimit, 'no route rejects on a rate limit');
+    // The lookup above ran on a stubbed transport, so only the library's own transport shows none wraps it to throw on a 429.
+    assert.equal(makeRequest, DefaultRestOptions.makeRequest, 'requests go through the library transport, unwrapped');
+  } finally {
+    await gateway.stop();
+  }
 });
 
 async function startAutoEnrollment(t) {
