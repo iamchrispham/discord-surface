@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { asNativeError } from './errors';
+import { asNativeError, errorCode } from './errors';
 import { DISPATCH_STATUSES } from './contracts';
 import type { CodexQueueSubmission, CodexRunOptions, CodexRunResult } from './contracts';
 
@@ -29,6 +29,27 @@ function notSubmitted(error: unknown, noAnswer = false): CodexRunResult {
   return { status: DISPATCH_STATUSES.NOT_SUBMITTED, error: asNativeError(error), ...(noAnswer ? { noAnswer } : {}) };
 }
 
+function lastingSpawnFailure(error: unknown): CodexRunResult | undefined {
+  const code = errorCode(error);
+  let fix;
+  switch (code) {
+    case 'ENOENT':
+      fix = 'Make the executable available on the Gateway PATH and check that its interpreter and the session workspace exist';
+      break;
+    case 'EACCES':
+      fix = 'Give the Gateway permission to run the executable and access the session workspace';
+      break;
+    case 'ENOTDIR':
+      fix = 'Correct the executable or workspace path so its parent components are directories';
+      break;
+    default:
+      return;
+  }
+  const cause = asNativeError(error);
+  const detail = Object.assign(new Error(`${cause.message}. ${fix}.`, { cause }), { code });
+  return { status: DISPATCH_STATUSES.NOT_SUBMITTED, error: detail, noAnswer: true, appServerStartFailed: true };
+}
+
 function stoppedBeforeWrite(message: string): CodexRunResult {
   return { status: DISPATCH_STATUSES.NOT_SUBMITTED, error: new Error(message), stopped: true };
 }
@@ -47,7 +68,15 @@ function signalGroup(pid: number | undefined, signal: NodeJS.Signals): void {
 export function runCodex(command: string, submission: CodexQueueSubmission, options: CodexRunOptions = {}): Promise<CodexRunResult> {
   return new Promise<CodexRunResult>(resolve => {
     if (options.signal?.aborted) return resolve(stoppedBeforeWrite('Codex queue stopped before the app server started'));
-    const child = spawn(command, APP_SERVER_ARGS, { cwd: options.cwd, env: options.env || process.env, detached: true });
+    let child;
+    try {
+      child = spawn(command, APP_SERVER_ARGS, { cwd: options.cwd, env: options.env || process.env, detached: true });
+    } catch (error) {
+      // Some launch errors are thrown before spawn returns a child.
+      const result = options.reportLastingSpawnFailure && lastingSpawnFailure(error);
+      if (result) return resolve(result);
+      throw error;
+    }
     const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     // Once the queue request is on stdin, only a reply can say whether it was queued.
     let written = false;
@@ -63,7 +92,7 @@ export function runCodex(command: string, submission: CodexQueueSubmission, opti
       clearTimeout(deadline);
       options.signal?.removeEventListener('abort', onAbort);
       child.stdin.end();
-      if (!closed) {
+      if (!closed && child.pid !== undefined) {
         if (stop) signalGroup(child.pid, stop);
         killTimer = setTimeout(() => signalGroup(child.pid, 'SIGKILL'), EXIT_GRACE_MS);
         killTimer.unref();
@@ -100,7 +129,11 @@ export function runCodex(command: string, submission: CodexQueueSubmission, opti
       }
     };
 
-    child.once('error', error => fail(error, true));
+    child.once('error', error => {
+      const result = options.reportLastingSpawnFailure && child.pid === undefined && lastingSpawnFailure(error);
+      if (result) settle(result, null);
+      else fail(error, true);
+    });
     // After close the group id may be reused, so no signal goes out after it.
     child.once('close', () => { closed = true; clearTimeout(killTimer); });
     child.stdin.on('error', error => fail(error, true));

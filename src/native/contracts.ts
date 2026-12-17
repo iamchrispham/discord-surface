@@ -160,6 +160,7 @@ export interface DispatchOutcome {
   offerAddressRefused?: true;
   endpointUnavailable?: boolean;
   noAnswer?: boolean;
+  appServerStartFailed?: true;
   // Set only for a parsed error reply to the Gateway's own request, or its checks before the app server starts.
   refused?: boolean;
   // Some refusals are permanent even though the message was never written.
@@ -230,11 +231,12 @@ export interface CodexRunOptions {
   env?: NodeJS.ProcessEnv;
   signal?: AbortSignal;
   timeoutMs?: number;
+  reportLastingSpawnFailure?: true;
 }
 
 export type CodexRunResult =
   | { status: typeof DISPATCH_STATUSES.SUBMITTED }
-  | { status: typeof DISPATCH_STATUSES.NOT_SUBMITTED | typeof DISPATCH_STATUSES.UNCERTAIN; error: Error; noAnswer?: boolean; refused?: boolean; beforeWrite?: true; stopped?: boolean };
+  | { status: typeof DISPATCH_STATUSES.NOT_SUBMITTED | typeof DISPATCH_STATUSES.UNCERTAIN; error: Error; noAnswer?: boolean; appServerStartFailed?: true; refused?: boolean; beforeWrite?: true; stopped?: boolean };
 
 export interface SubmittedObservation {
   submitted: boolean;
@@ -353,6 +355,7 @@ export interface DispatchReport {
   // Set only when the provider's own dispatch produced a not_submitted outcome, never for a hold or a stand-in.
   attempted?: boolean;
   noAnswer?: boolean;
+  appServerStartFailed?: true;
   // A listener refusal below its limit, which the follow-up tries again on a timer.
   retryRefusal?: boolean;
 }
