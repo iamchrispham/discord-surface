@@ -2,28 +2,24 @@
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const path = require('node:path');
 const test = require('node:test');
+// Taken before any test mocks timers, so the operating-system test below waits in real time.
+const { setTimeout: realDelay } = require('node:timers/promises');
 const { HANDOFF_INITIAL_DELAY_MS, HANDOFF_MAX_DELAY_MS } = require('../src/discord/recovery-handoff');
 const { MESSAGE_STATES, READINESS } = require('../src/state');
 const { ids, obstruct, options, setup, startGateway, tick } = require('./resend-recovery-fixture');
 
+const OS_NOTICE_BOUND_MS = 60_000;
+
 test('a separate SQLite writer approves a resend without a wake or a successor', options, async t => {
-  const { f, wake, approve } = setup(t, { realWatch: true });
-  const watch = fs.watch;
-  let storeEvent;
-  t.mock.method(fs, 'watch', function (directory, listener) {
-    return watch(directory, (event, name) => {
-      listener(event, name);
-      if (!name || String(name).startsWith(path.basename(f.state.dbPath))) storeEvent?.();
-    });
-  });
+  const { f, wake, approve, notice } = setup(t);
   await startGateway(f);
   obstruct(f, '101');
   await f.gateway.acknowledgments.drain();
-  const changed = new Promise(resolve => { storeEvent = resolve; });
+  // The startup read runs first, so only the store notice can schedule the read that finds the approval.
+  await tick(t, 50);
   approve('101');
-  await changed;
+  notice();
   await tick(t, 50);
   await tick(t, HANDOFF_INITIAL_DELAY_MS - 1);
   assert.deepEqual(ids(f), []);
@@ -34,6 +30,42 @@ test('a separate SQLite writer approves a resend without a wake or a successor',
   wake.request();
   await wake.wait();
   for (let check = 0; check < 9; check++) await tick(t, HANDOFF_MAX_DELAY_MS);
+  assert.deepEqual(ids(f), ['101']);
+});
+
+test('the operating system reports a separate writer to the store folder watch', { timeout: 2 * OS_NOTICE_BOUND_MS }, async t => {
+  const { f, approve } = setup(t, { realWatch: true });
+  const watch = fs.watch;
+  const reported = [];
+  let heard;
+  t.mock.method(fs, 'watch', (directory, listener) => watch(directory, (event, name) => {
+    listener(event, name);
+    reported.push(String(name));
+    heard?.(true);
+  }));
+  await startGateway(f);
+  obstruct(f, '101');
+  await f.gateway.acknowledgments.drain();
+  await tick(t, 50);
+  assert.deepEqual(f.gateway.recoveryHandoff.keys(), []);
+  approve('101');
+  const deadline = performance.now() + OS_NOTICE_BOUND_MS;
+  let touches = 0;
+  while (!f.gateway.recoveryHandoff.keys().length) {
+    assert.ok(performance.now() < deadline, `the Gateway did not find the approval within ${OS_NOTICE_BOUND_MS} ms. `
+      + `File events the operating system delivered for the store folder: ${[...new Set(reported)].join(', ') || 'none'}. `
+      + 'With none, suspect the operating system file-event service (fseventsd on macOS), not the Gateway.');
+    const event = new Promise(resolve => { heard = resolve; });
+    if (await Promise.race([event, realDelay(1000, false, { ref: false })])) await tick(t, 50);
+    else {
+      // The operating system can drop an event outright, so each quiet second gets a fresh store-file change.
+      const at = (performance.timeOrigin + performance.now()) / 1000;
+      fs.utimesSync(f.state.dbPath, at, at);
+      touches++;
+    }
+  }
+  t.diagnostic(`store file touched ${touches} times before the Gateway noticed`);
+  await tick(t, HANDOFF_INITIAL_DELAY_MS);
   assert.deepEqual(ids(f), ['101']);
 });
 
