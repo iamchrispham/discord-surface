@@ -7,6 +7,7 @@ const path = require('node:path');
 const test = require('node:test');
 const discord = require('discord.js');
 const { threadOpen } = require('../src/cli');
+const { addTicketThreadOperator } = require('../src/cli/ticket-thread-operator');
 const { SurfaceState, RECOVERY_LIMITS } = require('../src/state');
 const { recordTicketThreadOpened } = require('../src/state/ticket-threads');
 
@@ -146,5 +147,87 @@ for (const [read, label, success] of [[404, 'confirmed absence', 'added'], [503,
     assert.deepEqual(writes, [{ bound: true, destroyed: false }, { bound: true, destroyed: false }]);
     assert.equal(cause, undefined);
     assert.equal(membership.status, success);
+  });
+}
+
+// Node can run a timer while Date.now() still reads up to a millisecond before its due time.
+async function addAtDeadline(t, readStatus, firstPut, { earlyMs = 0, stop = false } = {}) {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
+  const mockedNow = Date.now;
+  let early = 0;
+  t.mock.method(Date, 'now', () => mockedNow() - early);
+  const dispatched = Promise.withResolvers();
+  let put;
+  const rest = new discord.REST({
+    api: 'https://fixture.invalid', offset: 0, hashSweepInterval: 0, handlerSweepInterval: 0,
+    timeout: RECOVERY_LIMITS.timeoutMs * 2,
+    async makeRequest(url, { method, signal }) {
+      if (method === 'GET') {
+        if (readStatus === 404) return Response.json({ code: 10007, message: 'Unknown Member' }, { status: 404 });
+        return new Response(null, { status: 503, statusText: 'Service Unavailable' });
+      }
+      dispatched.resolve();
+      if (firstPut === 'rate-limited') {
+        return new Response(null, { status: 429, headers: { 'Retry-After': String(RECOVERY_LIMITS.timeoutMs / 1000 + 1) } });
+      }
+      return new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+    }
+  });
+  rest.setToken('fixture-token');
+  const thread = {
+    id: THREAD, archived: false, permissionsFor: () => ({ has: () => true }),
+    members: { fetch: () => rest.get(MEMBER_ROUTE), add() { put = rest.put(MEMBER_ROUTE); return put; } }
+  };
+  const client = { user: { id: BOT }, rest, channels: { fetch: async () => thread } };
+  const controller = new AbortController();
+  const outcome = addTicketThreadOperator(client, thread, OPERATOR, discord, {
+    signal: controller.signal, deadline: Date.now() + RECOVERY_LIMITS.timeoutMs, assertBound() {}
+  }).then(membership => ({ membership }), cause => ({ cause }));
+  await Promise.race([dispatched.promise, outcome]);
+  await new Promise(resolve => setImmediate(resolve));
+  if (stop) controller.abort();
+  else {
+    early = earlyMs;
+    t.mock.timers.tick(RECOVERY_LIMITS.timeoutMs);
+  }
+  const result = await outcome;
+  early = 0;
+  t.mock.timers.tick(RECOVERY_LIMITS.timeoutMs + 1000);
+  await Promise.allSettled([put]);
+  return result;
+}
+
+for (const [read, label] of [[404, 'confirmed absence'], [503, 'unreadable membership']]) {
+  const priorRead = read === 503 ? 'Could not check operator membership (Service Unavailable). ' : '';
+  const unknown = read === 404
+    ? 'No answer from Discord (Discord recovery deadline exceeded), so the operator may or may not be a member. Open the ticket again to check.'
+    : `${priorRead}The add failed (Discord recovery deadline exceeded). As a result, the operator may or may not be a member.`;
+  for (const [timing, earlyMs] of [['one millisecond early', 1], ['on time', 0], ['one millisecond late', -1]]) {
+    test(`#824 ${label}: a deadline timer ${timing} during a 429 wait reports the add as not sent`, { timeout: 4000 }, async t => {
+      const { membership, cause } = await addAtDeadline(t, read, 'rate-limited', { earlyMs });
+      assert.equal(cause, undefined, cause?.stack);
+      assert.deepEqual(membership, { status: 'not-added', reopen: 'not-attempted',
+        reason: `${priorRead}Ticket thread open deadline exceeded. The next add request was not sent.` });
+    });
+
+    test(`#824 ${label}: a deadline timer ${timing} with the add unanswered reports membership as unknown`, { timeout: 4000 }, async t => {
+      const { membership, cause } = await addAtDeadline(t, read, 'unanswered', { earlyMs });
+      assert.equal(cause, undefined, cause?.stack);
+      assert.deepEqual(membership, { status: 'not-added', reopen: 'not-attempted', reason: unknown });
+    });
+  }
+
+  test(`#824 ${label}: a stop during a 429 wait reports the stop`, { timeout: 4000 }, async t => {
+    const { membership, cause } = await addAtDeadline(t, read, 'rate-limited', { stop: true });
+    assert.equal(cause, undefined, cause?.stack);
+    assert.deepEqual(membership, { status: 'not-added', reopen: 'not-attempted',
+      reason: `${priorRead}Ticket thread open stopped. The next add request was not sent.` });
+  });
+
+  test(`#824 ${label}: a stop with the add unanswered says the add was sent`, { timeout: 4000 }, async t => {
+    const { membership, cause } = await addAtDeadline(t, read, 'unanswered', { stop: true });
+    assert.equal(membership, undefined);
+    assert.equal(cause?.message,
+      `${priorRead}Discord recovery was stopped. The add request was sent, and the operator may or may not be a member.`);
   });
 }
