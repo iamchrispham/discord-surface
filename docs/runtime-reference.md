@@ -3082,7 +3082,8 @@ delivery that ended without pickup, such as `dispatch_failed`, whose `state` alr
 ended. Otherwise it is one of five words:
 
 - `waiting_for_pickup`: the store records the write to the session as done, and the session has
-  not acknowledged it yet. `status` lists it as `sent_not_acknowledged`.
+  not acknowledged it yet. `status` lists it as `sent_not_acknowledged`. A courier attempt that was
+  retired before the request was written directly does not change this.
 - `held_behind_earlier_work`: the adapter is holding the request until the session finishes
   earlier work it was given. `status` counts it in the earlier hold's `waiting`. The sender is not
   told what that work is or how much there is.

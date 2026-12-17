@@ -1,21 +1,31 @@
 # Delivery wait table for issue 303
 
-`peer_result` gives each delivery of the caller's own request a `waitReason`. One rule decides it, `deliveryWaitFor` in `src/state/delivery-wait.js`, from the facts below. `test/delivery-wait-table.test.js` walks every combination of these facts, 3072 in all, and checks the invariants at the end of this page on each one. A fact or message state added later joins the walk, and a word it makes false fails the test.
+`peer_result` gives each delivery of the caller's own request a `waitReason`. One rule decides it, `deliveryWaitFor` in `src/state/delivery-wait.js`, from facts the store keeps. `test/delivery-wait-table.test.js` walks every combination of the stored facts below, 5376 in all: 2328 real combinations and 3048 impossible ones. It checks the invariants at the end of this page on each real combination. Impossible combinations are skipped and not counted as covered. A fact or message state added later joins the walk, and a word it makes false fails the test.
 
-## Facts and where they come from
+## Stored facts
 
-| Fact | Values | Source |
+| Fact | Values | Where the store keeps it |
 | --- | --- | --- |
 | Message state | every `MESSAGE_STATES` value | the message row |
 | Binding | current, moved | `currentMessageBinding(message).current` |
-| Acknowledged | yes, no | `hasNativeAcknowledgment(message)`; with a current binding it is a current acknowledgment, otherwise a stale one |
-| Parent route ready | yes, no | the binding's readiness, read by `dispatchRouteNotReady`, the check `claimDispatch` refuses `binding-not-ready` with |
-| Delivery route ready | yes, no | the route's readiness, read by the same check |
-| Not submitted | yes, no | `status` lists the delivery as `not_submitted`: a write that failed before it reached the session, or a courier attempt |
+| Acknowledged | yes, no | the native acknowledgment receipt for the message's generation |
+| Parent channel ready | yes, no | the binding's readiness |
+| Route ready | yes, no | the delivery route's readiness from `getMessageRoute` |
+| Failed write recorded | yes, no | a not-submitted receipt, which `status` lists as `not_submitted` |
 | Behind earlier work | yes, no | `status` counts the delivery in an earlier hold's `waiting` |
-| Courier | none, queued, claimed, retired | the latest attempt's courier delivery status: `queued_unforwarded`, `forward_claimed`, `retired` or `guard_refused` |
+| Courier history | none; queued; forward claimed; retired, then a direct dispatch that is none, under way, written or not written | the latest courier attempt's delivery status, and the message state for the direct dispatch after a retired attempt |
 
-A dispatch is refused for readiness only while the binding is current, as `claimDispatch` checks authorization first. A write under way is the `dispatching` state: `claimDispatch` sets it before the provider writes, and the outcome moves it on.
+A write under way is the `dispatching` state: `claimDispatch` sets it before the provider writes. A dispatch is refused for readiness only while the binding is current, because `claimDispatch` checks authorization first. A retired courier attempt returns the message to `accepted`, so a later `submitted` state records a later direct write.
+
+## Impossible combinations
+
+| Reason | Combinations |
+| --- | --- |
+| A route reads ready only while its parent binding is ready (`routeReady` in `src/state/thread-enrollment/handlers.ts`) | 1344 |
+| Retired with no direct dispatch: retirement returns the message to `accepted`, and only a dispatch or a rejection moves it on, so the state is `accepted`, `rejected` or `dispatch_failed` | 432 |
+| Retired, then a direct write under way: that is the `dispatching` state | 528 |
+| Retired, then a direct write recorded: the message is `submitted` or in a state only a write reaches | 240 |
+| Retired, then a direct dispatch that did not write: the message is `accepted` with its not-submitted record, or `dispatch_failed` | 504 |
 
 ## Rule, first match wins
 
@@ -24,23 +34,27 @@ A dispatch is refused for readiness only while the binding is current, as `claim
 | state is not `accepted`, `dispatching`, `uncertain` or `submitted` | `null` |
 | acknowledged under the current binding | `null` |
 | courier forward claimed, or state `uncertain` or `dispatching` | `write_unknown` |
-| state `submitted`, no courier step | `waiting_for_pickup` |
-| state `submitted`, courier queued or retired, not acknowledged | `not_written` |
-| state `submitted`, courier queued or retired, acknowledged under a binding that moved | `write_unknown` |
+| state `submitted`, no courier attempt queued and unforwarded | `waiting_for_pickup` |
+| state `submitted`, courier attempt queued and unforwarded, not acknowledged | `not_written` |
+| state `submitted`, courier attempt queued and unforwarded, acknowledged under a binding that moved | `write_unknown` |
 | state `accepted`, acknowledged under a binding that moved | `write_unknown` |
 | state `accepted`, dispatch refused for readiness | `route_not_ready` |
-| state `accepted`, listed as not submitted | `not_written` |
+| state `accepted`, failed write recorded | `not_written` |
 | state `accepted`, behind earlier work | `held_behind_earlier_work` |
 | state `accepted`, otherwise | `not_written` |
 
-## Invariants checked on every combination
+A retired or guard-refused courier attempt is not a fact of the rule: it says nothing about a write made after it, so the message state decides.
 
-1. `waiting_for_pickup` only for a write the store records as done: state `submitted` with no courier step pending.
-2. `not_written` only when no write may have happened and nothing acknowledged the request.
-3. For an `accepted` request not acknowledged under the current binding and with no claimed courier forward, `route_not_ready` exactly when a dispatch would be refused for readiness, whichever route caused it. `claimDispatch` refuses a claimed forward before it reads readiness, so that request reads `write_unknown`. No other state reads `route_not_ready`.
-4. An unknown write, a write under way and a claimed courier forward read `write_unknown`, unless the request was picked up or ended.
-5. A courier attempt not yet forwarded reads `not_written` while nothing acknowledged the request.
-6. No word exactly when the request was picked up (acknowledged under the current binding) or ended.
-7. A request the session acknowledged never reads `not_written`.
+## Invariants checked on every real combination
+
+Each one reads the stored facts, not the rule's own fact reader.
+
+1. State `submitted`, not acknowledged under the current binding, and no courier attempt queued or claimed, reads `waiting_for_pickup`, and only that combination does. A retired courier attempt does not change this.
+2. `not_written` only for a request nothing acknowledged, with no claimed courier forward, that is `accepted`, or `submitted` with its courier attempt queued and unforwarded.
+3. For an `accepted` request not acknowledged under the current binding and with no claimed courier forward, `route_not_ready` exactly when a dispatch would be refused for readiness: the binding is current and the parent channel or the route is not ready. `claimDispatch` refuses a claimed forward before it reads readiness. No other state reads `route_not_ready`.
+4. State `dispatching` or `uncertain`, or a claimed courier forward, reads `write_unknown` unless the request was picked up or ended.
+5. State `submitted` with its courier attempt queued and unforwarded, and nothing acknowledged, reads `not_written`.
+6. No word exactly when the state is not `accepted`, `dispatching`, `uncertain` or `submitted`, or the request was acknowledged under the current binding.
+7. A request with an acknowledgment never reads `not_written`.
 8. `held_behind_earlier_work` only for an `accepted` request behind earlier work.
-9. Every word is one of the five in `DELIVERY_WAIT`, and the walk reaches all five.
+9. Every word is one of the five in `DELIVERY_WAIT`, and the real combinations reach all five.

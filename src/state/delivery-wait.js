@@ -15,14 +15,12 @@ const DELIVERY_WAIT = Object.freeze({
 
 const ACKNOWLEDGMENT = Object.freeze({ NONE: 'none', CURRENT: 'current', STALE: 'stale' });
 
-const COURIER = Object.freeze({ NONE: 'none', QUEUED: 'queued', CLAIMED: 'claimed', RETIRED: 'retired' });
+const COURIER = Object.freeze({ NONE: 'none', QUEUED: 'queued', CLAIMED: 'claimed' });
 
-// A guard refusal ends the attempt before the host call, so the request was not forwarded, as with a retirement.
+// Only an attempt still in flight counts. A retired or guard-refused attempt says nothing about a later direct write.
 const COURIER_FOR_STATUS = Object.freeze({
   [COURIER_DELIVERY_STATUSES.QUEUED_UNFORWARDED]: COURIER.QUEUED,
-  [COURIER_DELIVERY_STATUSES.FORWARD_CLAIMED]: COURIER.CLAIMED,
-  [COURIER_DELIVERY_STATUSES.RETIRED]: COURIER.RETIRED,
-  [COURIER_DELIVERY_STATUSES.GUARD_REFUSED]: COURIER.RETIRED
+  [COURIER_DELIVERY_STATUSES.FORWARD_CLAIMED]: COURIER.CLAIMED
 });
 
 const UNFINISHED_STATES = Object.freeze([MESSAGE_STATES.ACCEPTED, MESSAGE_STATES.DISPATCHING,
@@ -35,7 +33,7 @@ function deliveryWaitFor({ state, acknowledgment, courier, readinessRefused, not
     return DELIVERY_WAIT.WRITE_UNKNOWN;
   }
   if (state === MESSAGE_STATES.SUBMITTED) {
-    if (courier === COURIER.NONE) return DELIVERY_WAIT.WAITING_FOR_PICKUP;
+    if (courier !== COURIER.QUEUED) return DELIVERY_WAIT.WAITING_FOR_PICKUP;
     return acknowledgment === ACKNOWLEDGMENT.NONE ? DELIVERY_WAIT.NOT_WRITTEN : DELIVERY_WAIT.WRITE_UNKNOWN;
   }
   if (acknowledgment === ACKNOWLEDGMENT.STALE) return DELIVERY_WAIT.WRITE_UNKNOWN;

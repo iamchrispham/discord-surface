@@ -349,6 +349,78 @@ test('a courier attempt reads not_written until a forward is claimed, then write
   assert.deepEqual([forwarding.state, forwarding.waitReason], ['submitted', 'write_unknown']);
 });
 
+for (const retirement of ['the courier pickup deadline', 'an explicit retirement']) {
+  test(`a direct write after ${retirement} reads waiting_for_pickup at 120 s and 1,800 s`, async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: START });
+    const { state, dir, delivery, owner } = await acceptedRequest(t);
+    const courier = '33333333-3333-4333-8333-333333333333';
+    const sessionRoot = path.join(dir, 'sessions');
+    fs.mkdirSync(sessionRoot, { recursive: true });
+    fs.writeFileSync(path.join(sessionRoot, `${TARGET}.jsonl`), [
+      { type: 'session_meta', payload: { id: TARGET, session_id: TARGET, cwd: dir } },
+      { type: 'event_msg', payload: { type: 'task_started', turn_id: 'busy' } }
+    ].map(line => `${JSON.stringify(line)}\n`).join(''));
+    state.registerCourierRoute({ routeId: 'wait-route', routeGeneration: 1, guildId: '100', parentChannelId: '201',
+      deliveryChannelId: '202', target: state.getAgentMessage(REQUEST_ID).packet.target,
+      courier: { provider: 'codex', nativeId: courier, workspace: dir, sessionRoot, recipientThreadId: TARGET } });
+    const writes = [];
+    const observeUntilStopped = async (_message, _outcome, { signal }) => new Promise(resolve => {
+      if (signal.aborted) resolve({ stopped: true });
+      else signal.addEventListener('abort', () => resolve({ stopped: true }), { once: true });
+    });
+    const consumerFor = () => createSurfaceConsumer({ state, stateDir: dir, courierRoute: { routeId: 'wait-route' },
+      providers: { codex: {
+        async dispatchCourier() { writes.push('courier'); return { status: 'submitted' }; },
+        async dispatch() { writes.push('direct'); return { status: 'submitted' }; },
+        observe: observeUntilStopped } },
+      sendReply: async () => assert.fail('unexpected reply'), sendTransportReceipt: async () => ({ id: 'local' }),
+      observeOptions: { logger: () => {} } });
+    const written = async count => {
+      const end = performance.now() + 5000;
+      while (writes.length < count || state.getMessage(REQUEST_ID).state !== 'submitted') {
+        if (performance.now() > end) throw new Error(JSON.stringify([writes, state.getMessage(REQUEST_ID).state]));
+        await yieldIO();
+      }
+    };
+    const jobs = [];
+    let consumer = consumerFor();
+    const stop = async () => {
+      consumer.abortNativeWork();
+      await consumer.waitForNativeWork();
+      consumer.stopTranscriptSearch();
+    };
+    const read = async () => {
+      const result = await delivery();
+      const hold = state.statusHistory().heldSessions.find(row => row.messageId === REQUEST_ID);
+      return [result.ageSeconds, result.waitReason, hold?.reason ?? null];
+    };
+    try {
+      jobs.push(consumer.processAccepted(state.getMessage(REQUEST_ID)));
+      await written(1);
+      assert.deepEqual(await read(), [0, 'not_written', 'sent_not_acknowledged']);
+      if (retirement === 'an explicit retirement') {
+        await stop();
+        consumer = consumerFor();
+        state.recoverCourierAttempt(REQUEST_ID, state.getCourierAttempt(REQUEST_ID).attempt.attemptId);
+        jobs.push(consumer.processAccepted(state.getMessage(REQUEST_ID)));
+        await written(2);
+      }
+      t.mock.timers.tick(120000);
+      await written(2);
+      assert.deepEqual(writes, ['courier', 'direct']);
+      assert.equal(state.getCourierDeliveryStatus(REQUEST_ID).at(-1).status, 'retired');
+      assert.deepEqual(await read(), [120, 'waiting_for_pickup', 'sent_not_acknowledged']);
+      t.mock.timers.tick(28 * 60000);
+      assert.deepEqual(await read(), [1800, 'waiting_for_pickup', 'sent_not_acknowledged']);
+      recordNativeAcknowledgment(state, owner);
+      assert.equal((await delivery()).waitReason, null);
+    } finally {
+      await stop();
+      await Promise.allSettled(jobs);
+    }
+  });
+}
+
 test('a request refused because the parent route is recovering reads route_not_ready', async t => {
   const { state, delivery } = await acceptedRequest(t);
   state.setBindingReadiness('201', READINESS.RECOVERING, 'intake recovery in progress', state.getBinding('201'));
