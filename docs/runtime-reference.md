@@ -1481,9 +1481,11 @@ watcher notice and a message to a session reached through a queue get none. Noth
 the event is not offered again, later messages keep waiting in order, and the binding stays ready.
 
 The Gateway records the attempt before it posts, in the same transaction that finds no pickup, so
-a message picked up before that never gets the reply and a restart never posts a second one. It
-checks for a pickup again just before the request and posts nothing if one has landed. A post
-with an unknown outcome is never tried again. A post that was not sent or that Discord refused
+a message picked up before that never gets the reply and a restart never posts a second one. Just
+before the request, after any thread lookup, it asks the same rule again. A pickup, a newer offer
+or the end of the 10 minutes in the meantime stops the post. The stopped try is saved as not sent
+and counts as one of the five, and after a newer offer the reply is still posted when the new 5
+minutes pass. A post with an unknown outcome is never tried again. A post that was not sent or that Discord refused
 is tried again a minute later while the message can still get the reply, at most five tries in
 all. A read of the store that fails while the Gateway checks a message is tried again a minute
 later. The check runs with the acknowledgment watch and adds no timer. When the Gateway hands a

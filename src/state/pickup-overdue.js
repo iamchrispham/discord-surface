@@ -66,6 +66,13 @@ function writtenByOperator(state, message) {
   return !state.isInteractionMessage(message.id) && !state.getAgentMessage(message.id) && !state.getWatcherNotice(message.id);
 }
 
+// The send gate asks this right before the request: a pickup, a newer offer or the end of the ten minutes stops the post.
+function pickupOverdueReplyDue(state, messageId, now = Date.now()) {
+  if (pickedUp(state, messageId)) return false;
+  const clock = offerClock(state, messageId, now);
+  return Boolean(clock && !clock.ended && now >= clock.dueAt);
+}
+
 function pickupOverdueSince(state, message, now = Date.now()) {
   if (!listenerHold(message) || pickedUp(state, message.id)) return null;
   const clock = offerClock(state, message.id, now);
@@ -123,5 +130,5 @@ function recordPickupOverdueReplyOutcome(state, messageId, attemptId, outcome, d
 
 module.exports = {
   PICKUP_OVERDUE_MS, PICKUP_OVERDUE_RECEIPTS,
-  beginPickupOverdueReply, listPickupOverdueCandidates, pickedUp, pickupOverdueSince, recordPickupOverdueReplyOutcome
+  beginPickupOverdueReply, listPickupOverdueCandidates, pickupOverdueReplyDue, pickupOverdueSince, recordPickupOverdueReplyOutcome
 };

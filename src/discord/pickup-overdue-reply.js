@@ -5,7 +5,7 @@ const { caughtReader, caughtText } = require('./recovery-fetch');
 const { classifyTransportReceiptError } = require('./transport-receipts');
 const { NOTICE_RETRY_GAP_MS } = require('./notice-retry-schedule');
 const {
-  PICKUP_OVERDUE_MS, beginPickupOverdueReply, listPickupOverdueCandidates, pickedUp, recordPickupOverdueReplyOutcome
+  PICKUP_OVERDUE_MS, beginPickupOverdueReply, listPickupOverdueCandidates, pickupOverdueReplyDue, recordPickupOverdueReplyOutcome
 } = require('../state/pickup-overdue');
 
 function pickupOverdueReplyText(messageId) {
@@ -28,8 +28,8 @@ function createPickupOverdueReply({ state, send, canSend, track, logger = () => 
         content: pickupOverdueReplyText(messageId),
         nonce: started.nonce,
         reaction: null,
-        // Read again just before the request, so a pickup after the decision still stops the post.
-        canSendNotice: () => canSend() && !pickedUp(state, messageId),
+        // Asked again just before the request, after any thread lookup. A stopped try is saved as not sent.
+        canSendNotice: () => canSend() && pickupOverdueReplyDue(state, messageId),
         allowedMentions: { parse: [], repliedUser: true },
         reply: { messageReference: messageId, failIfNotExists: false }
       });

@@ -427,6 +427,93 @@ test('an offer to a new listener whose outcome was never saved restarts the cloc
   assert.deepEqual(owner.posts, [['301', 590]]);
 });
 
+// A message in an enrolled thread, posted through the Gateway's own transport, whose thread lookup the test holds open.
+function slowThreadLookup(t) {
+  const f = storeFixture(t);
+  const { state } = f;
+  const binding = state.getBinding('101');
+  state.enrollThread({ threadId: '202', parentChannelId: '101', guildId: '100', adoptionCutoff: '100' }, binding);
+  state.setThreadBaseline('202', '100', binding);
+  state.markThreadBoundary('202', 'ready', 'ready', null, null, binding);
+  assert.equal(state.acceptDiscordMessage({ id: '301', guildId: '100', channelId: '202', authorId: '900', isBot: false,
+    content: 'in a thread' }).accepted, true);
+  assert.equal(state.claimDispatch('301').claimed, true);
+  state.markSubmitted('301', null, null, LISTENER);
+  const thread = { id: '202', type: ChannelType.PublicThread, guildId: '100', parentId: '101', isThread: () => true,
+    permissionsFor: () => ({ has: () => true }) };
+  let lookup = async () => thread;
+  const client = { on() {}, off() {}, async destroy() {}, user: { id: '901' }, rest: {}, channels: { fetch: () => lookup() } };
+  const posts = [];
+  t.mock.method(globalThis, 'fetch', async (_url, request) => {
+    posts.push([(Date.now() - START) / 1000, JSON.parse(request.body).message_reference.message_id]);
+    return okResponse('880');
+  });
+  const gateway = new DiscordGateway({ state, stateDir: f.dir, client, providers: {}, logger: () => {} });
+  gateway.discordToken = 'offline-fixture-only';
+  gateway.started = gateway.ready = gateway.transportReady = true;
+  t.after(() => gateway.stop());
+  const check = async () => {
+    gateway.pickupOverdueReply.check();
+    await Promise.all([...gateway.inFlight]);
+  };
+  return {
+    state, posts, check,
+    at: seconds => t.mock.timers.setTime(START + seconds * 1000),
+    // Starts a check whose thread lookup waits until `release`, after `during` ran.
+    async checkWithSlowLookup(during) {
+      const started = Promise.withResolvers();
+      const release = Promise.withResolvers();
+      lookup = () => {
+        started.resolve();
+        return release.promise;
+      };
+      const pending = check();
+      await started.promise;
+      during();
+      release.resolve(thread);
+      await pending;
+      lookup = async () => thread;
+    }
+  };
+}
+
+test('an offer to a new listener during a slow thread lookup posts nothing then, and one reply 300 s after that offer', async t => {
+  const f = slowThreadLookup(t);
+  f.at(300);
+  await f.checkWithSlowLookup(() => {
+    f.at(301);
+    offerToNewListener(f.state, '301', 'submitted');
+  });
+  assert.deepEqual(f.posts, []);
+  for (const seconds of [360, 600, 601, 660, 1200]) {
+    f.at(seconds);
+    await f.check();
+  }
+  assert.deepEqual(f.posts, [[601, '301']]);
+});
+
+test('a try that starts at 599 s and waits 3 s for its thread lookup posts nothing', async t => {
+  const f = slowThreadLookup(t);
+  f.at(599);
+  await f.checkWithSlowLookup(() => f.at(602));
+  for (const seconds of [660, 1200]) {
+    f.at(seconds);
+    await f.check();
+  }
+  assert.deepEqual(f.posts, []);
+});
+
+test('a pickup during a slow thread lookup still stops the post', async t => {
+  const f = slowThreadLookup(t);
+  f.at(300);
+  await f.checkWithSlowLookup(() => {
+    recordNativeAcknowledgment(f.state, { provider: 'claude', nativeId: NATIVE_ID, generation: 1, messageId: '301' });
+  });
+  f.at(360);
+  await f.check();
+  assert.deepEqual(f.posts, []);
+});
+
 test('a read that fails while the author is checked is tried again at the next check', async t => {
   const f = storeFixture(t);
   f.submitted('301');
