@@ -5,7 +5,9 @@ import {
   COURIER_RECEIPT_KINDS,
   COURIER_RECOVERY_REASONS,
   COURIER_RECOVERY_SOURCES,
-  COURIER_RECOVERY_TRIGGERS
+  COURIER_RECOVERY_TRIGGERS,
+  COURIER_RESULT_STATUSES,
+  courierAuthorizationReason
 } from './constants';
 import { hasCourierForwardClaim, hasRetiredCourierAttempt } from './forward';
 import { isConfirmedCourierGuardRefusal } from './guard-refusal';
@@ -79,13 +81,29 @@ function needsRetryConfirmation(state: RecoveryState, message: CourierMessage, a
     !retiredByRecovery(state, message.id, Number(attempt.attempt.receiptId), attempt.attempt.attemptId, COURIER_RECOVERY_TRIGGERS.EXPLICIT));
 }
 
-// A stop before the queue request was written proves the courier never got the message. A dispatch claimed after the
-// attempt began may have reached the parent session.
-function stoppedBeforeQueueSubmission(deps: CourierDependencies, state: RecoveryState, messageId: string, attempt: CourierAttemptRecord): boolean {
+const QUEUE_BOUNDARY_REASONS: ReadonlySet<unknown> = new Set([
+  COURIER_OUTCOME_REASONS.STOPPED_BEFORE_QUEUE_SUBMISSION,
+  COURIER_OUTCOME_REASONS.ENDED_BEFORE_QUEUE_SUBMISSION,
+  COURIER_OUTCOME_REASONS.QUEUE_SUBMISSION_REFUSED,
+  COURIER_OUTCOME_REASONS.NO_QUEUE_BOUNDARY,
+  ...[COURIER_RESULT_STATUSES.STALE, COURIER_RESULT_STATUSES.HELD, COURIER_RESULT_STATUSES.CONFLICT].map(courierAuthorizationReason)
+]);
+
+// A dispatch claimed after the attempt began may have reached the parent session.
+function notSubmittedSinceAttempt(deps: CourierDependencies, state: RecoveryState, messageId: string, attempt: CourierAttemptRecord): boolean {
   return attempt.outcome?.outcome === COURIER_OUTCOMES.NOT_SUBMITTED &&
-    attempt.outcome.reason === COURIER_OUTCOME_REASONS.STOPPED_BEFORE_QUEUE_SUBMISSION &&
     !state.db.prepare('SELECT 1 FROM receipts WHERE kind=? AND discord_id=? AND id>? LIMIT 1')
       .get(deps.DISPATCH_CLAIM_RECEIPT, messageId, Number(attempt.attempt.receiptId));
+}
+
+function endedAtQueueBoundary(deps: CourierDependencies, state: RecoveryState, messageId: string, attempt: CourierAttemptRecord): boolean {
+  return QUEUE_BOUNDARY_REASONS.has(attempt.outcome?.reason) && notSubmittedSinceAttempt(deps, state, messageId, attempt);
+}
+
+// Outcomes recorded before reasons were stored. Only explicit recovery frees them.
+function unreasonedNotSubmitted(deps: CourierDependencies, state: RecoveryState, messageId: string, attempt: CourierAttemptRecord): boolean {
+  return attempt.outcome?.reason == null && attempt.outcome?.guardReason == null &&
+    notSubmittedSinceAttempt(deps, state, messageId, attempt);
 }
 
 function parentIdentityMatches(message: CourierMessage, attempt: CourierAttemptRecord): boolean {
@@ -123,15 +141,15 @@ function recoveryReason(
   // Issue196: a submitted message with a submitted outcome is the original
   // eligible case. A guard-refused attempt already left accepted custody, so the
   // accepted message plus confirmed pre-host guard evidence is an added eligible
-  // case, and so is an accepted message whose attempt stopped before its queue
-  // write. Anything else remains an explicit not_submitted refusal.
+  // case, and so is an accepted message whose attempt ended at the queue boundary
+  // or carries no reason at all. Malformed guard evidence stays refused.
   const submittedCustody = attempt.outcome?.outcome === COURIER_OUTCOMES.SUBMITTED &&
     message.state === deps.MESSAGE_STATES.SUBMITTED;
-  const guardRefusedCustody = message.state === deps.MESSAGE_STATES.ACCEPTED &&
-    isConfirmedCourierGuardRefusal(attempt.outcome);
-  const stoppedCustody = message.state === deps.MESSAGE_STATES.ACCEPTED &&
-    stoppedBeforeQueueSubmission(deps, state, message.id, attempt);
-  if (!submittedCustody && !guardRefusedCustody && !stoppedCustody) return COURIER_RECOVERY_REASONS.NOT_SUBMITTED;
+  const acceptedCustody = message.state === deps.MESSAGE_STATES.ACCEPTED;
+  const guardRefusedCustody = acceptedCustody && isConfirmedCourierGuardRefusal(attempt.outcome);
+  const notSubmittedCustody = acceptedCustody && (endedAtQueueBoundary(deps, state, message.id, attempt) ||
+    unreasonedNotSubmitted(deps, state, message.id, attempt));
+  if (!submittedCustody && !guardRefusedCustody && !notSubmittedCustody) return COURIER_RECOVERY_REASONS.NOT_SUBMITTED;
   return COURIER_RECOVERY_REASONS.ELIGIBLE;
 }
 
@@ -228,9 +246,12 @@ function writeRetirement(state: RecoveryState, message: CourierMessage, latest: 
 export function retireStoppedCourierAttempt(deps: CourierDependencies, state: RecoveryState, messageId: string): void {
   const message = state.getMessage(messageId);
   const latest = state.getCourierAttempt(messageId);
-  if (!message || !latest || !stoppedBeforeQueueSubmission(deps, state, messageId, latest) ||
+  if (!message || !latest || !endedAtQueueBoundary(deps, state, messageId, latest) ||
       recoveryReason(deps, state, message, latest, latest.attempt.attemptId) !== COURIER_RECOVERY_REASONS.ELIGIBLE) return;
-  writeRetirement(state, message, latest, COURIER_RECOVERY_TRIGGERS.STOPPED_BEFORE_QUEUE_SUBMISSION);
+  const stopped = latest.outcome?.reason === COURIER_OUTCOME_REASONS.STOPPED_BEFORE_QUEUE_SUBMISSION;
+  writeRetirement(state, message, latest, stopped
+    ? COURIER_RECOVERY_TRIGGERS.STOPPED_BEFORE_QUEUE_SUBMISSION
+    : COURIER_RECOVERY_TRIGGERS.NOT_SUBMITTED_AT_QUEUE_BOUNDARY);
 }
 
 export function getCourierDeliveryStatus(

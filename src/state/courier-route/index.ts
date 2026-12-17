@@ -21,7 +21,8 @@ import {
   COURIER_ROUTE_STATES,
   COURIER_SOURCE_KINDS,
   ENVELOPE_TYPE,
-  PROMPT_PREFIX
+  PROMPT_PREFIX,
+  courierAuthorizationReason
 } from './constants';
 import { courierPromptLimit, createEnvelope } from './envelope';
 import { isConfirmedCourierGuardRefusal, isCourierGuardRefusalReason } from './guard-refusal';
@@ -68,6 +69,7 @@ export {
   ENVELOPE_TYPE,
   PROMPT_PREFIX,
   canonicalWorkspace,
+  courierAuthorizationReason,
   courierPromptLimit,
   createEnvelope,
   isConfirmedCourierGuardRefusal,

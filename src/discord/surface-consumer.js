@@ -11,7 +11,8 @@ const { readInitialCursorAsync } = require('../../dist/native/observation');
 const { TranscriptSearch, TranscriptSearchTimeout } = require('../../dist/native/transcript-search');
 const { clearMissingTranscripts, writeMissingTranscript } = require('../state/missing-transcripts');
 const { MESSAGE_STATES, READINESS, RECOVERY_LIMITS } = require('../state');
-const { COURIER_OUTCOME_REASONS, COURIER_OUTCOMES, COURIER_RESULT_STATUSES, courierPromptLimit, isCourierOriginAllowed } = require('../state/courier-route');
+const { COURIER_OUTCOME_REASONS, COURIER_OUTCOMES, COURIER_RESULT_STATUSES, courierAuthorizationReason, courierPromptLimit,
+  isCourierOriginAllowed } = require('../state/courier-route');
 const { THREAD_STATES } = require('../state/thread-enrollment');
 const { createTransportReceiptDelivery } = require('./transport-receipts');
 const { createOwnerAdmission } = require('./owner-admission');
@@ -178,6 +179,13 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     return new Error(`courier dispatch ${status}`);
   }
 
+  // A courier not-submitted result ends before the queue request is written, except a refusal of that request itself.
+  function notSubmittedReason(dispatched) {
+    if (dispatched?.stopped === true) return COURIER_OUTCOME_REASONS.STOPPED_BEFORE_QUEUE_SUBMISSION;
+    if (dispatched?.refused === true && dispatched.beforeWrite !== true) return COURIER_OUTCOME_REASONS.QUEUE_SUBMISSION_REFUSED;
+    return COURIER_OUTCOME_REASONS.ENDED_BEFORE_QUEUE_SUBMISSION;
+  }
+
   // Nothing is sent before the attempt is begun, so a cursor or begin write that never lands ends it not submitted,
   // and the store's error is the reason the message keeps.
   function notStoredBeforeAttempt(error) {
@@ -279,14 +287,14 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
         ? COURIER_OUTCOMES.NOT_SUBMITTED
         : COURIER_OUTCOMES.UNCERTAIN;
       await untilStored(() => state.recordCourierOutcome(message.id, claimed.attempt.attemptId, status, {
-        reason: `courier authorization ${authorized.status}`
+        reason: courierAuthorizationReason(authorized.status)
       }), dispatchOptions);
       return { status, error: courierDispatchError(authorized.status) };
     }
     const provider = providers[authorized.route.courier.provider];
     if (!provider || typeof provider.dispatchCourier !== 'function') {
       await untilStored(() => state.recordCourierOutcome(message.id, claimed.attempt.attemptId, COURIER_OUTCOMES.NOT_SUBMITTED, {
-        reason: 'courier provider has no fixed queue boundary'
+        reason: COURIER_OUTCOME_REASONS.NO_QUEUE_BOUNDARY
       }), dispatchOptions);
       return { status: COURIER_OUTCOMES.NOT_SUBMITTED, error: courierDispatchError(COURIER_OUTCOMES.NOT_SUBMITTED) };
     }
@@ -299,9 +307,8 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     }
     const status = courierDispatchStatus(dispatched);
     await untilStored(() => state.authorizeCourierAttempt(message.id, claimed.attempt.attemptId, input), dispatchOptions);
-    const stopped = status === COURIER_OUTCOMES.NOT_SUBMITTED && dispatched?.stopped === true;
     const recorded = await untilStored(() => state.recordCourierOutcome(message.id, claimed.attempt.attemptId, status, {
-      ...(stopped ? { reason: COURIER_OUTCOME_REASONS.STOPPED_BEFORE_QUEUE_SUBMISSION } : {}),
+      ...(status === COURIER_OUTCOMES.NOT_SUBMITTED ? { reason: notSubmittedReason(dispatched) } : {}),
       ...(dispatched?.error ? { error: String(dispatched.error.message || dispatched.error).slice(0, 200) } : {})
     }), dispatchOptions);
     const savedStatus = recorded.outcome?.outcome || status;
@@ -313,6 +320,18 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
 
   function processAccepted(message, signal, options) {
     return retryRetiredCourierWork(message, signal, options, startAccepted);
+  }
+
+  // An unreadable store leaves the message for the next pass.
+  function retiredForParent(message, outcome) {
+    if (outcome?.status !== COURIER_OUTCOMES.NOT_SUBMITTED || isCodexWatcherNotice(message)) return false;
+    try {
+      const latest = state.getCourierAttempt(message.id);
+      return Boolean(latest && state.hasRetiredCourierAttempt(message.id, latest.attempt.receiptId) &&
+        state.getMessage(message.id)?.state === MESSAGE_STATES.ACCEPTED);
+    } catch {
+      return false;
+    }
   }
 
   // A trigger's pass hands down one release, a set of the messages it started. With none, a held message is refused.
@@ -397,6 +416,14 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
           if (ownerEntry.dispatchBlocked) {
             return { status: COURIER_OUTCOMES.NOT_SUBMITTED, message: readWorkMessage(message.id).message };
           }
+          const onSubmitted = (submitted, listenerInstanceId) => {
+            // Native shutdown still owns cancellation after submission.
+            if (retainNativeObservation) releasePassSignal();
+            if (listenerInstanceId) onClaudeHandover?.(message.id, listenerInstanceId);
+            settleHandoff?.({ status: 'observing', message: submitted });
+            pickupDeadline?.arm();
+          };
+          const settleOutcome = outcome => settleDispatchOutcome?.(outcome);
           result = await dispatchParent(message, ownerEntry, refreshDispatchBlock, {
             signal: pickupDeadline?.signal || taskSignal,
             stopSignal,
@@ -404,14 +431,11 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
             repeatOffer,
             onProviderDispatch,
             ...(dispatch ? { dispatch } : {}),
-            onSubmitted: (submitted, listenerInstanceId) => {
-              // Native shutdown still owns cancellation after submission.
-              if (retainNativeObservation) releasePassSignal();
-              if (listenerInstanceId) onClaudeHandover?.(message.id, listenerInstanceId);
-              settleHandoff?.({ status: 'observing', message: submitted });
-              pickupDeadline?.arm();
-            }
-          }, outcome => settleDispatchOutcome?.(outcome));
+            onSubmitted
+          }, outcome => {
+            // The sender hears the parent's outcome, not the retired courier attempt's.
+            if (!selected || !retiredForParent(message, outcome)) settleOutcome(outcome);
+          });
           if (await pickupDeadline?.shouldDispatchParent()) {
             if (isCodexWatcherNotice(message)) {
               result = {
@@ -424,6 +448,12 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
                 signal: taskSignal, stopSignal, continueUntilFinal, repeatOffer: true, onProviderDispatch
               });
             }
+          } else if (selected && !taskSignal.aborted && retiredForParent(message, result)) {
+            // The courier never queued it, so no repeat offer. The parent's outcome holds the session again if needed.
+            ownerEntry.dispatchBlocked = false;
+            result = await dispatchParent(message, ownerEntry, refreshDispatchBlock, {
+              signal: taskSignal, stopSignal, continueUntilFinal, onProviderDispatch, onSubmitted
+            }, settleOutcome);
           }
           const { message: promoted, setAside } = readWorkMessage(message.id);
           if (setAside) return { status: MESSAGE_SET_ASIDE, message: null };
