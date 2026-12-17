@@ -59,6 +59,8 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
       const retryOrder = messageIds ? new Map(messageIds.map((messageId, index) => [messageId, index])) : null;
       const ordered = candidates.filter(allowed).sort((a, b) => {
         if (retryOrder) return retryOrder.get(a.id) - retryOrder.get(b.id);
+        // A timed pass waits on each message in turn, so it must reach them in the order the owner dispatches them.
+        if (timedDelivery) return this.consumer.compareRecoveryCandidates(a, b);
         return a.createdAt.localeCompare(b.createdAt);
       });
       const blockedOwners = new Set();

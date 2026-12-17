@@ -807,6 +807,7 @@ function createOwnerAdmission({ state, compareDiscordIds, holdsDispatch = null, 
 
   return {
     activeDeliveryPredecessors,
+    compareRecoveryCandidates,
     abortNativeWork,
     enqueueOwnerWork,
     existingNativeWork,

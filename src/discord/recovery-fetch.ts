@@ -273,10 +273,6 @@ export function isInterruptedRetryBoundary(boundary: RetryBoundaryLike | null | 
     boundary.detail?.startsWith(RECOVERY_RETRY_PENDING_PREFIX) === true;
 }
 
-export function isInterruptedDeadlineRetryBoundary(boundary: RetryBoundaryLike): boolean {
-  return isInterruptedRetryBoundary(boundary) && boundary.detail?.endsWith(` after ${RETRY_DEADLINE_SOURCE}`) === true;
-}
-
 // DNS failures stay unavailable at both lookup sites; the deadline split between them is deliberate.
 export function failedThreadLookupState(enrollment: Pick<ThreadEnrollment, 'adoptedAt'>, detail: unknown): ThreadState {
   return !enrollment.adoptedAt && isRetryableHttp503Boundary(THREAD_STATES.UNAVAILABLE, detail)

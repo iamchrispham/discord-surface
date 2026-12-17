@@ -64,6 +64,7 @@ function createThreadDeadlineRetry(gateway, wait, report) {
       settle(id, entry, startedAt, _epoch, rateLimit) {
         entry.attempts += 1;
         entry.due = startedAt + refusalDelay(entry.attempts);
+        entry.rateLimitWait = Boolean(rateLimit) && entry.attempts < REFUSAL_RETURN_DEADLINE_LIMIT;
         let reason = entry.delivery ? 'retryable delivery failure' : 'recovery deadline';
         if (rateLimit) {
           reason = 'rate limit';
@@ -137,7 +138,8 @@ function createThreadDeadlineRetry(gateway, wait, report) {
     const current = enrollment ?? state.getThreadEnrollment(id);
     return ownsThread(entry, current) && (owesDelivery(entry, current) ||
       (current.state === THREAD_STATES.READY && entry.running && !entry.running.signal.aborted) ||
-      (entry.delivery && (retryBoundary(current, true) || isInterruptedRetryBoundary(current))));
+      // A wait a repeated 429 named holds the thread on either route.
+      ((entry.delivery || entry.rateLimitWait) && (retryBoundary(current, true) || isInterruptedRetryBoundary(current))));
   }
 
   function observe(enrollment, previous, delivery = false) {

@@ -6,6 +6,8 @@ const { stateTableFixture, PARENT, THREAD, OTHER, IDS, MINUTE, IMMEDIATE, ROUTES
   require('./helpers/thread-retry-state-fixture');
 const { exerciseReplyTurn, replyOrigins, replyLengths, replyTimings } =
   require('./helpers/thread-retry-reply-turn');
+const { STATES: RATE_LIMIT_STATES, EVENTS: RATE_LIMIT_EVENTS, exerciseRateLimitCell } =
+  require('./helpers/thread-retry-rate-limit-cells');
 
 const accepted = ['accepted', 'accepted', 'accepted'];
 const pending = ['submitted', 'accepted', 'accepted'];
@@ -16,8 +18,8 @@ const texts = IDS.map(id => `answer ${id}`);
 const command = `discord-surface recover --intake-channel-id ${THREAD}`;
 const cadence = [1, 2, 4, 8, 16, 32, 60, 60, 60, 60];
 
-function cells(t, checks) {
-  assert.deepEqual(Object.keys(checks), ['owner', 'count', 'wake', 'observer', 'timeout record', 'queued messages']);
+function cells(t, checks, rows = ['owner', 'count', 'wake', 'observer', 'timeout record', 'queued messages']) {
+  assert.deepEqual(Object.keys(checks), rows);
   const errors = [];
   for (const [name, [actual, expected]] of Object.entries(checks)) {
     try {
@@ -440,6 +442,19 @@ test('thread retry state table', async t => {
       }
       await routeTest.test('reply turn: several parts, first send began before retry', { timeout: 8000 },
         cellTest => exerciseReplyTurn(cellTest, route, 'already submitted', 'several parts', 'send began before retry', cells));
+    });
+  }
+});
+
+test('thread retry rate limit table', async t => {
+  for (const route of ROUTES) {
+    await t.test(route, async routeTest => {
+      for (const state of Object.keys(RATE_LIMIT_STATES)) {
+        for (const event of Object.keys(RATE_LIMIT_EVENTS)) {
+          await routeTest.test(`${state}: ${event}`, { timeout: 8000 },
+            cellTest => exerciseRateLimitCell(cellTest, route, state, event, cells));
+        }
+      }
     });
   }
 });

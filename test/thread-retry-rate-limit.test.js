@@ -165,11 +165,14 @@ for (const [route, options] of [['delivery 503'], ['startup deadline'], ['startu
   });
 }
 
-test('a rate limit after a spent deadline is a first rate limit again', async t => {
-  const f = await hold(t, 'startup deadline');
-  rateLimitLookups(f, 1);
-  await f.advance(f.at(1) - Date.now());
-  assert.deepEqual(f.schedule(), [[0, f.iso(2)]]);
+// The route's own failure at the try two minutes in: a history deadline at start-up, a 503 on delivery.
+async function spendRouteFailure(f, route) {
+  if (route === 'delivery 503') {
+    f.fail({ id: THREAD, kind: 'channel', status: 503 });
+    await f.advance(f.at(2) - Date.now());
+    f.fail(null);
+    return;
+  }
   const fetchHistory = f.gateway.fetchHistory;
   const held = Promise.withResolvers();
   f.gateway.fetchHistory = (channel, options) => channel.id === THREAD ? held.promise : fetchHistory(channel, options);
@@ -178,9 +181,17 @@ test('a rate limit after a spent deadline is a first rate limit again', async t 
   f.tick(f.gateway.recoveryTimeoutMs);
   await flush();
   await Promise.all([...f.gateway.inFlight]);
-  assert.deepEqual(f.schedule(), [[1, f.iso(4)]]);
   f.gateway.fetchHistory = fetchHistory;
   held.resolve([]);
+}
+
+for (const route of Object.keys(ROUTES)) test(`a rate limit after a spent ${route} is a first rate limit again`, async t => {
+  const f = await hold(t, route);
+  rateLimitLookups(f, 1);
+  await f.advance(f.at(1) - Date.now());
+  assert.deepEqual(f.schedule(), [[0, f.iso(2)]]);
+  await spendRouteFailure(f, route);
+  assert.deepEqual(f.schedule(), [[1, f.iso(4)]]);
   rateLimitLookups(f, 2);
   await f.advance(f.at(4) - Date.now());
   assert.deepEqual(f.schedule(), [[1, f.iso(6)]]);
@@ -191,8 +202,8 @@ test('a rate limit after a spent deadline is a first rate limit again', async t 
   assert.deepEqual(f.dispatched.map(message => message.id), ['101']);
 });
 
-test('a repeated 429 naming a wait past the timer limit waits the longest delay the timer holds', async t => {
-  const f = await hold(t, 'startup deadline');
+for (const route of Object.keys(ROUTES)) test(`a repeated 429 after a ${route} naming a wait past the timer limit waits the longest delay the timer holds`, async t => {
+  const f = await hold(t, route);
   rateLimitLookups(f, 2, { rawError: { retry_after: 1e13 } });
   await f.advance(f.at(1) - Date.now());
   await f.advance(f.at(2) - Date.now());
@@ -202,8 +213,8 @@ test('a repeated 429 naming a wait past the timer limit waits the longest delay 
   assert.equal(f.lookups(), before);
 });
 
-test('a repeated 429 waits for the time it names when that is later than the schedule', async t => {
-  const f = await hold(t, 'startup deadline');
+for (const route of Object.keys(ROUTES)) test(`a repeated 429 after a ${route} waits for the time it names when that is later than the schedule`, async t => {
+  const f = await hold(t, route);
   rateLimitLookups(f, 2, { rawError: { message: 'You are being rate limited.', retry_after: 300 } });
   await f.advance(f.at(1) - Date.now());
   assert.deepEqual(f.schedule(), [[0, f.iso(2)]], 'a first 429 keeps its unspent minute, as before');
