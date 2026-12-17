@@ -1,0 +1,35 @@
+# Thread retry state table for issue 800
+
+The same state table applies to a delivery HTTP 503, a delivery destination lookup deadline, and a #764 startup history deadline once the retry owns delivery. Before delivery, #764 keeps its existing startup history recovery rules. A retry failure below is a committed failure eligible on that route. Repeated raw 429s (#811) and dispatch evidence after a confirmed 409 (#815) have separate contracts.
+
+An **owner** is the timed entry for one thread and binding generation. The **count** is the number of eligible failures, not interrupted reads or late completions. A **wake** is the finished predecessor's permission to advance this thread immediately. The **observer** belongs to native work once submission starts and stops with the Gateway or loss of message custody. The **timeout record** is the recovery-unavailable diagnostic, not an enrollment marker or dispatch claim. **Queued messages** refers to durable message state and native dispatch order.
+
+| State | Success | Failure | Timeout | Reconnect | Abort | Gateway stop | Unbind | Deletion | Refusal | Late submission | Late answer |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Owner | Release when no queued work needs a retry | Same generation owns each eligible failure | Retain for eligible lookup or remaining waiting messages | Retain delivery owner during interrupted reads or while work is owed | Cancel the pass and keep its owned delivery | Retire the in-memory entry | Retire old binding, including after replacement | Retire without reporting recovery | Retire without reporting recovery | Keep sole native work owner and timed owner for successors | Only current entry can advance its successors |
+| Count | No failure charged | Increment once, stop at ten, publish manual command | Eligible lookup or history deadline charges once, delivery wait does not | Preserve the spent budget | Interrupted try spends nothing | No in-memory count survives stop | End old budget with the binding | End budget | End budget | Acknowledgment spends nothing | Completion spends nothing |
+| Wake | No leftover wake after delivery drains | Keep scheduled fallback while failure persists | Keep fallback if predecessor has not finished | Carry an ended wake through a stopped destination lookup | Keep the predecessor notification when its pass is stopped | Cancel wake and fallback | Fence old wake from replacement | Cancel wake and fallback | Cancel wake and fallback | Keep fallback until that native work ends | Wake its successors immediately, even with unrelated recovery outstanding |
+| Observer | Successful pass can retire while a submitted answer is observed | Failed lookup starts none | Keep active observation or started submission; no observer for unsubmitted successors | Keep live submission and answer observation across reconnect | Keep native work already started; waiting messages do not start under aborted pass | Cancel active observation and prevent queued starts | No old work may post to a replacement | No old work may post to a deleted thread | No retry starts observation for the refused thread | Start observation live even if the old pass has ended | Post one answer and release observation |
+| Timeout record | No false record | No record from a failed lookup for an undispatched message | No record for an undispatched successor; leave in-flight dispatch claim intact | Do not create a record just because transport disconnected | Do not create a record on a stopped lookup | Do not create a record for queued work | Never-dispatched accepted work can retire as not executed | Preserve custody without adding a timeout record | Preserve custody without adding a timeout record | Keep dispatch evidence without manufacturing a timeout record | Keep waiting successors free of false records |
+| Queued messages | Dispatch and reply once, in order | Keep accepted custody after the tenth failure | Keep each waiting successor accepted until a live try or valid retirement | Keep IDs and order, advance without waiting a minute once the destination is available | No dispatch from stopped lookup; late result cannot duplicate it | Preserve accepted and submitted rows for ordinary startup recovery | Release only after unresolved custody is settled and keep old and new generations separate | Do not submit or reply on the deleted route | Do not submit or reply on the refused route | Persist and post the late acknowledgment's answer once | Send each waiting message once and in order |
+
+A real reconnect exercises pass abort without shutting down native work. The abort column also checks an old lookup settling after the reconnect. Deletion is exercised before dispatch and while an observer is active. Late submission is exercised after reconnect and after the delivery deadline. A failed reply after the fallback lets waiting successors advance. Gateway stop refers to process lifecycle, even when transport was still ready.
+
+## Reply completion by predecessor origin and part count
+
+Run each row on all three retry routes, once with the first send released before the pass expires and once after. The fixture uses the Discord SDK's per-channel request queue with simulated HTTP responses.
+
+| Where the predecessor started | Reply parts | Before the deadline | After the deadline |
+| --- | --- | --- | --- |
+| Live in the timed pass | One | Keep successors accepted while the send is pending | Keep the fallback and wake successors as soon as the send settles |
+| Live in the timed pass | Several | Post every part before starting a successor | Keep the fallback and wake after the last part settles |
+| Submitted before the timed pass | One | Join the existing work and keep successors accepted while it sends | Keep the fallback and wake when the existing send settles |
+| Submitted before the timed pass | Several | Join the existing work and post every part first | Keep the fallback and wake after the existing work posts its last part |
+| Resumed from the store | One | Observe once and keep successors accepted while the send is pending | Keep the fallback and wake when the resumed work finishes its send |
+| Resumed from the store | Several | Observe once and post every part before starting a successor | Keep the fallback and wake when the resumed work posts its last part |
+
+Each scenario checks the same six state rows above. The pass retains one owner while successors wait, spends no failure on the delivery wait, adds no timeout record for that wait, and posts each reply once. A pass that expires leaves the active delivery in the existing native work map. When the full delivery settles, the thread's next attempt runs within 999 simulated milliseconds, ahead of the fallback.
+
+The part count and predecessor origin affect an active reply turn. Lookups that fail before any reply turn still use the failure and custody rows above.
+
+Each route also starts a multipart send before the timed pass opens, so the walk covers work already in the `replying` state when reconciliation selects its candidates.
