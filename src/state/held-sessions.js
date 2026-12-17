@@ -4,15 +4,19 @@ const { MESSAGE_STATES, READINESS } = require('../state');
 const { OWNER_BLOCKING_STATES, deliveryRouteId, hasCurrentNativeAcknowledgment, isDiscordId, nativeOwnerKey,
   ownerHoldScope, unreadyThreadHold } = require('./owner-hold');
 const { HOLD_RELEASE } = require('./uncertain-hold-release');
+const { pickupOverdueSince } = require('./pickup-overdue');
 const { printedCommand } = require('../cli/printed-command');
 
 const HOLD_REASON = Object.freeze({
   UNCERTAIN: 'uncertain_delivery',
   NOT_SUBMITTED: 'not_submitted',
   SENT: 'sent_not_acknowledged',
+  PICKUP_OVERDUE: 'pickup_overdue',
   REPLYING: 'replying',
   THREAD: 'thread_not_ready'
 });
+// Endings that are not recovery commands.
+const HOLD_ENDINGS = Object.freeze({ AUTOMATIC: 'automatic', PICKUP_OR_REPLY: 'pickup_or_session_reply' });
 
 function holdDetails(state, message, notSubmitted) {
   const { id, state: phase, updatedAt } = message;
@@ -23,9 +27,11 @@ function holdDetails(state, message, notSubmitted) {
   }
   const routeId = deliveryRouteId(message);
   if (phase === MESSAGE_STATES.DISPATCHING || phase === MESSAGE_STATES.SUBMITTED) {
-    return { reason: HOLD_REASON.SENT, since: updatedAt, endsWith: 'automatic' };
+    const offeredAt = pickupOverdueSince(state, message);
+    if (offeredAt) return { reason: HOLD_REASON.PICKUP_OVERDUE, since: offeredAt, endsWith: HOLD_ENDINGS.PICKUP_OR_REPLY };
+    return { reason: HOLD_REASON.SENT, since: updatedAt, endsWith: HOLD_ENDINGS.AUTOMATIC };
   }
-  if (phase === MESSAGE_STATES.REPLYING) return { reason: HOLD_REASON.REPLYING, since: updatedAt, endsWith: 'automatic' };
+  if (phase === MESSAGE_STATES.REPLYING) return { reason: HOLD_REASON.REPLYING, since: updatedAt, endsWith: HOLD_ENDINGS.AUTOMATIC };
   if (notSubmitted) return { reason: HOLD_REASON.NOT_SUBMITTED, since: notSubmitted.heldSince,
     endsWith: printedCommand(`recover --intake-channel-id ${routeId}`) };
   const courier = state.getCourierAttempt(id);
@@ -35,7 +41,7 @@ function holdDetails(state, message, notSubmitted) {
   if (!thread) return null;
   return { reason: HOLD_REASON.THREAD, threadState: thread.state, since: message.createdAt,
     endsWith: thread.state === READINESS.GAP || thread.state === READINESS.UNAVAILABLE
-      ? printedCommand(`recover --intake-channel-id ${routeId}`) : 'automatic' };
+      ? printedCommand(`recover --intake-channel-id ${routeId}`) : HOLD_ENDINGS.AUTOMATIC };
 }
 
 // Status already loads the unresolved rows. Do not read completed history to count the queue behind a hold.
@@ -79,4 +85,4 @@ function listHeldSessions(state, messages, notSubmitted, decoded, compareDiscord
   return result;
 }
 
-module.exports = { listHeldSessions };
+module.exports = { HOLD_ENDINGS, listHeldSessions };

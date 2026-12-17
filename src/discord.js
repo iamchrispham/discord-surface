@@ -67,6 +67,7 @@ const { startAnswerNotice } = require('./discord/unrecorded-answer-notice');
 const { createAnswerNoticeScheduler } = require('./discord/answer-notice-scheduler');
 const { RECOVERY_POLICIES } = require('./discord/recovery-policy');
 const { createNotSubmittedFollowUp } = require('./discord/not-submitted-follow-up');
+const { createPickupOverdueReply } = require('./discord/pickup-overdue-reply');
 const { readNoticeHistory } = require('./discord/notice-history');
 const { retryPendingThread } = require('./discord/pending-thread-retry');
 const { readPendingHandoffChannels, readBindings, readOrdinaryBinding } = require('./discord/recovery-poll-reads');
@@ -496,6 +497,16 @@ class DiscordGateway {
         this.inFlight.add(work);
         work.finally(() => this.inFlight.delete(work));
       }
+    });
+    this.pickupOverdueReply = createPickupOverdueReply({
+      state,
+      send: (message, notice) => this.sendTransportReceipt(message, notice),
+      canSend: () => this.canSendDeliveryNotice(),
+      track: work => {
+        this.inFlight.add(work);
+        work.finally(() => this.inFlight.delete(work));
+      },
+      logger: line => this.logger(line)
     });
     this.decisionConsumer = createDecisionConsumer({
       state,

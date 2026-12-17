@@ -83,6 +83,8 @@ export interface AcknowledgmentWatchOptions {
   deliver?: AcknowledgmentDelivery;
   onAcknowledged?: ((messageId: string) => unknown | Promise<unknown>) | null;
   receiptObserver?: { kind: string; notify: (messageIds: string[] | null) => void };
+  // Runs on every drain and returns when it is next due, or null. It must not throw.
+  checkOverdue?: ((now: number) => number | null) | null;
   logger?: (message: string) => void;
   watchFactory?: typeof fs.watch;
   rearmMs?: number;

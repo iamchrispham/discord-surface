@@ -1461,6 +1461,29 @@ the message changed owner, and `unknown` otherwise. An `unknown` row with `retry
 another attempt. One with `terminal: true` was given up. It carries a `reason` when the 60 second
 window ran out, and that reason names a rate limit when a 429 caused it.
 
+A message to a session reached through a listener (a Claude Channels or Monitor session) that has
+no recorded pickup 5 minutes after its latest offer to the listener gets one reply from the
+Gateway. The reply is posted on the message and mentions its sender:
+
+> The Gateway had no pickup confirmation 5 minutes after the listener accepted this message. Later messages wait while this delivery holds the session. Do not send it again. Ask the session in its terminal to look up Discord message `ID` and pick it up only if it has not already started working on it. 👀 means pickup was confirmed.
+
+The latest offer is the accepted dispatch, or a later offer to a new listener instance that may
+have reached it, so a new listener instance starts the 5 minutes again. Only a message the
+operator wrote gets the reply. A button click or slash command, a message from another session, a
+watcher notice and a message to a session reached through a queue get none. Nothing else changes:
+the event is not offered again, later messages keep waiting in order, and the binding stays ready.
+
+The Gateway records the attempt before it posts, in the same transaction that finds no pickup, so
+a message picked up before that never gets the reply and a restart never posts a second one. It
+checks for a pickup again just before the request and posts nothing if one has landed. A post
+with an unknown outcome is never tried again. A post that was not sent or that Discord refused
+is tried again a minute later, but only while the latest offer is less than 10 minutes old. A
+message whose latest offer is already 10 minutes old when the Gateway first checks it, such as
+one held while the Gateway was stopped, gets no reply and shows as overdue in `status` only. The
+check runs with the acknowledgment watch and adds no timer. Each attempt and its outcome are
+`pickup-overdue-reply-attempt` and `pickup-overdue-reply-outcome` rows in the `receipts` that
+`status` prints.
+
 Ordinary Discord attachments are retained as validated URL metadata with the message, including
 filename, MIME type, and size. They are not downloaded or archived. The explicit
 `agent-message.tether` transport is the exception: with `--agent-presentation attachment-v1`,
@@ -1663,6 +1686,10 @@ includes the measurement command.
 first blocker on each unready thread. Each entry gives the message and route, reason, waiting
 age, number of later messages it holds, and recovery command or `automatic`. A waiting message
 is counted once. For an unsent thread message, waiting age starts when the message was accepted.
+A message to a listener session that has had no pickup for 5 minutes after its latest offer has
+the reason `pickup_overdue` in place of `sent_not_acknowledged`. Its waiting age starts at that
+offer, and its `endsWith` is `pickup_or_session_reply`: the session's pickup or its reply ends the
+hold, and nothing ends it by itself.
 The `held` list includes notice details for messages still held. `releasedUncertain` groups the
 messages whose holds were released, with their `holdReleasedAt` timestamps. `status --message-id ID`
 also shows that timestamp while the message is uncertain. When a store read fails, the Gateway logs

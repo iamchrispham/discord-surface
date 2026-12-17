@@ -28,11 +28,12 @@ const ACK_WATCH_SETTLE_MS = 50;
 const ACK_DRAIN_MAX_BACKOFF_MS = 60_000;
 
 export function watchAcknowledgments({ state, send, deliver = createAcknowledgmentDelivery({ state, send }), onAcknowledged = null,
-  receiptObserver, logger: log = () => {}, watchFactory = fs.watch, rearmMs = 1000 }: AcknowledgmentWatchOptions): AcknowledgmentWatch {
+  receiptObserver, checkOverdue = null, logger: log = () => {}, watchFactory = fs.watch, rearmMs = 1000 }: AcknowledgmentWatchOptions): AcknowledgmentWatch {
   const logger = safeLogger(log);
   let closed = false;
   let timer: NodeJS.Timeout | null = null;
   let timerDueAt: number | null = null;
+  let overdueAt: number | null = null;
   let running: Promise<void> | null = null;
   let dirty = false;
   let receiptCursor: number | null = null;
@@ -154,6 +155,7 @@ export function watchAcknowledgments({ state, send, deliver = createAcknowledgme
     let failed = false;
     running = (async () => {
       const now = Date.now();
+      if (checkOverdue) overdueAt = checkOverdue(now);
       const pending = receiptCursor === null ? initialPending(now) : incrementalPending(now);
       const batch = new Map(pending.ids.map(id => [id, pending.wakeOnly.has(id)]));
       for (const [id, wakeOnly] of unfinished) {
@@ -196,8 +198,8 @@ export function watchAcknowledgments({ state, send, deliver = createAcknowledgme
       running = null;
       if (dirty || failed) { dirty = false; schedule(); }
       else {
-        const retryAt = nextRetryAt();
-        if (retryAt !== null) schedule(Math.max(0, retryAt - Date.now()));
+        const due = [nextRetryAt(), overdueAt].filter((at): at is number => at !== null);
+        if (due.length) schedule(Math.max(0, Math.min(...due) - Date.now()));
       }
     }
   }
