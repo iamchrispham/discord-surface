@@ -1782,15 +1782,22 @@ changes local execution readiness.
 
 If the native owner is unavailable before submission, the message stays `accepted` with a
 `dispatch-not-submitted` receipt and no execution-success reply. Only a Codex app-server delivery
-gets the reply and the timed retry described here, and a Codex binding's readiness does not
-change. A Claude delivery whose endpoint is not listening marks an ordinary binding unavailable
-instead, and the message waits for the listener to attach again, as described under
+gets the reply and the timed retry described here. A Claude delivery whose endpoint is not
+listening marks an ordinary binding unavailable instead, and the message waits for the listener
+to attach again, as described under
 [Ordinary Claude session binding](#ordinary-claude-session-binding). For a Codex delivery, the
 first such attempt gets one reply on the message, with mentions disabled and recorded in the store
 so that a restart never posts it twice. The Gateway attempts this reply even when the shard is
 disconnected because it uses Discord's REST API. Recovery never reissues this reply, and the
-Gateway skips it during shutdown. When the app server failed to start, exited or reached its
-limit before replying, the reply reads `A delivery attempt for this message got no answer:
+Gateway skips it during shutdown. If the app server cannot start and the operating system reports
+`ENOENT`, `EACCES`, or `ENOTDIR`, the Gateway stops the timed retry and marks the current binding
+`unavailable`. The `held` entry in `status` shows the cause, how to fix it, and when the message
+first waited. If the Gateway hasn't already sent a notice for the message, it replies with the
+same cause and asks the sender to restart the Gateway after fixing it. The message stays
+`accepted`, and later messages for the session wait behind it. Fix the cause and restart the
+Gateway to resume delivery in order.
+When the app server otherwise fails to start, exits, or reaches its timeout before replying,
+the reply reads `A delivery attempt for this message got no answer:
 <error>. The Gateway will retry it on its own.`, and the recovery hand-off tries the message again under the key `not-submitted
 <message ID>`. Each retry that again gets no answer queues the next one. The retries end when an
 attempt is submitted, refused or uncertain, whether the timer or another path such as a recovery

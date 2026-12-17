@@ -99,7 +99,8 @@ export class CodexProvider implements NativeProvider {
     const result = await this.run(this.command, { threadId: message.nativeId, text }, {
       cwd: message.workspace,
       env: { ...process.env, CODEX_HOME: codexHome },
-      signal: stopSignal
+      signal: stopSignal,
+      reportLastingSpawnFailure: true
     });
     return { ...result, cursor };
   }

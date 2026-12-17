@@ -28,8 +28,11 @@ function reasonText(error) {
 }
 
 // Copy that stays true however the later attempts end and names no cause beyond the error itself.
-function notSubmittedNoticeText(error, retrying) {
+function notSubmittedNoticeText(error, retrying, appServerStartFailed = false) {
   const reason = reasonText(error);
+  if (appServerStartFailed) {
+    return `A delivery attempt for this message did not go through: ${reason}. The message is held until delivery resumes. Restart the Gateway after fixing the cause.`;
+  }
   return retrying
     ? `A delivery attempt for this message got no answer: ${reason}. The Gateway will retry it on its own.`
     : `A delivery attempt for this message did not go through: ${reason}. It will be tried again when the Gateway restarts or its connection recovers.`;
@@ -125,7 +128,7 @@ function createNotSubmittedFollowUp({
   function sendNotice(message, outcome, { failed = false, uncertain = false, decision = null, parentOnly = false } = {}) {
     const durable = failed || uncertain;
     if (durable && !schedule.available()) return;
-    const retrying = outcome.noAnswer === true;
+    const retrying = outcome.noAnswer === true && outcome.appServerStartFailed !== true;
     let attempt = { retrying };
     if (failed) attempt = { failed, ...(parentOnly ? { parentOnly } : {}) };
     let noticeKey;
@@ -211,7 +214,7 @@ function createNotSubmittedFollowUp({
     if (failed) kind = { failed, try: started.try, ...(started.parent ? { parent: true } : {}) };
     if (uncertain) kind = { uncertain, holdId: started.holdId, try: started.try };
     if (durable) Object.assign(kind, { attemptId: started.attemptId, destination: started.destination });
-    let content = notSubmittedNoticeText(outcome.error, retrying);
+    let content = notSubmittedNoticeText(outcome.error, retrying, outcome.appServerStartFailed === true);
     if (failed) content = decision ? decisionFailedNoticeText(decision, outcome.error, message.provider) : dispatchFailedNoticeText(outcome.error);
     if (uncertain) content = uncertainNoticeText(message.id);
     let sentToDiscord = false;
@@ -283,6 +286,11 @@ function createNotSubmittedFollowUp({
   function noteNotSubmitted(message, outcome) {
     // Marked before any store read, so a read that throws cannot lose the refusal.
     const searchTimedOut = outcome.error instanceof TranscriptSearchTimeout;
+    const appServerStartFailed = outcome.appServerStartFailed === true;
+    if (appServerStartFailed) {
+      queuedRetries.delete(message.id);
+      recoveryHandoff.cancel(retryKey(message.id));
+    }
     const queued = !searchTimedOut && outcome.noAnswer !== true && queuedRetries.get(message.id);
     if (queued) queued.refused = true;
     const held = notSubmittedRow(state, message.id, outcome);
@@ -296,7 +304,7 @@ function createNotSubmittedFollowUp({
     if (searchTimedOut || outcome.retryRefusal === true) return queueRetry(message, outcome);
     if (!FOLLOW_UP_PROVIDERS.includes(held.provider)) return;
     sendNotice(message, outcome);
-    if (outcome.noAnswer === true) queueRetry(message, outcome);
+    if (outcome.noAnswer === true && !appServerStartFailed) queueRetry(message, outcome);
   }
 
   function queueRetry(message, outcome) {

@@ -1452,7 +1452,15 @@ class DiscordGateway {
   }
 
   handleNativeUnavailable(message, error, outcome) {
-    if (message?.provider !== 'claude' || outcome?.endpointUnavailable !== true || this.stopping) return;
+    if (this.stopping) return;
+    if (message?.provider === 'codex' && outcome?.appServerStartFailed === true) {
+      const { current, binding } = this.state.currentMessageBinding(message);
+      if (current && binding.readiness === READINESS.READY) {
+        this.state.setBindingReadiness(binding.channelId, READINESS.UNAVAILABLE, caughtText(error), binding);
+      }
+      return;
+    }
+    if (message?.provider !== 'claude' || outcome?.endpointUnavailable !== true) return;
     const binding = this.state.getBinding(message.channelId);
     if (!binding || !binding.active || binding.provider !== 'claude' || binding.nativeId !== message.nativeId ||
       binding.generation !== message.generation || binding.workspace !== message.workspace || binding.endpoint !== message.endpoint ||
