@@ -418,6 +418,9 @@ test('a retired watcher notice held for explicit recovery takes no new claim or 
       assert.deepEqual({ claims: dispatchClaims(f.state, id), lookups: lookups.length, courier, later: f.state.getMessage('9021').state },
         { claims: 1, lookups: 0, courier: [id], later: MESSAGE_STATES.ACCEPTED });
       assert.equal(f.state.statusHistory().heldSessions.find(row => row.messageId === id).endsWith, courierCommand(id, first));
+      await gateway.reconcilePending();
+      await settle();
+      assert.deepEqual({ claims: dispatchClaims(f.state, id), courier }, { claims: 1, courier: [id] }, 'a recovery pass dispatched the held notice');
 
       f.state.recoverCourierAttempt(id, first);
       await gateway.consumer.processAccepted(f.state.getMessage(id), undefined, { continueUntilFinal: false, awaitDispatchOutcome: true });
