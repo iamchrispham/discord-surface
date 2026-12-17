@@ -631,6 +631,35 @@ schema. The guard never creates, migrates or repairs it. A claim survives restar
 host-call outcome and cannot be retried. It neither acknowledges the message nor completes its
 reply obligation. Installing this command does not trust a project hook or activate a route.
 
+A courier attempt that ends without queuing the message is recorded as not submitted with the
+reason it ended: `courier dispatch stopped before queue submission`, `courier dispatch ended before
+queue submission` (the courier's app server failed to start, timed out or refused at `initialize`
+before the queue request was written, or the courier's own checks stopped it first), `courier queue
+submission refused`, `courier authorization stale`, `courier authorization held`, `courier
+authorization conflict`, or `courier provider has no fixed queue boundary`. The attempt is retired
+as the message returns to `accepted`. A retired attempt can never get a forwarding claim, so the
+message cannot arrive twice. A running Gateway then delivers the message through the parent session
+in the same piece of work, after the parent's current turn. When the Gateway stopped first, the next
+start retires the attempt and delivers it the same way. The sender sees the parent session's
+outcome, not the courier attempt's. If the cause repeats on the parent route, that route's own rules
+apply: a launch that fails for good holds the message, an attempt with no answer gets the timed
+retry, and a refusal ends the message with one notice. A signed watcher notice is retired the same
+way and then waits for explicit courier recovery, which opens a new courier attempt. A guard refusal
+also waits for explicit recovery. An `uncertain` attempt is never retired or replayed automatically.
+
+A not-submitted courier attempt recorded by an older release carries no reason, so it is not retired
+automatically and holds its session. Free it with:
+
+```sh
+node src/cli.js recover --state-dir "$HOME/.config/discord-surface" \
+  --courier-message-id DISCORD_MESSAGE_ID --courier-attempt-id ATTEMPT_ID
+```
+
+The command retires the attempt only while the message is `accepted` under its current binding,
+with no native acknowledgment, no forwarding claim and no dispatch claimed after the attempt. It
+refuses a guard record without its complete marker. The Gateway then delivers the message through
+the parent session.
+
 The courier's forwarding prompt has it run `courier-input`, which prints the exact persisted input
 of its attempt. The command reads the store in a child process. When that read has not finished
 after 15 seconds, the command kills the child, prints
@@ -1915,8 +1944,8 @@ submitted, such as one ended by an oversized line from the app server, gets the 
 attempt for this message did not go through: <error>. It will be tried again when the Gateway
 restarts or its connection recovers.`, and the message waits for the next recovery pass. On a courier route, a delivery the courier makes itself
 gets neither the reply nor the timed retry, because the courier's own recovery owns it. When the
-courier does not pick the message up in time and the Gateway delivers it to the parent session
-instead, that delivery gets both, in a running Gateway and when a recovery pass resumes the
+courier does not pick the message up in time, or its attempt was not submitted, and the Gateway
+delivers it to the parent session instead, that delivery gets both, in a running Gateway and when a recovery pass resumes the
 message after a restart. `status` lists under
 `held` every message that had a not-submitted attempt and is still `accepted` or is being
 dispatched again, for any provider or route and including one whose binding has since been

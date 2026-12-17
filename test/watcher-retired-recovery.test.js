@@ -478,8 +478,8 @@ test('explicit recovery reopens a signed successor interrupted before queue subm
   generic.f.state.recordCourierOutcome(generic.message.id, genericSuccessor.attempt.attemptId, COURIER_OUTCOMES.NOT_SUBMITTED, {
     reason: 'courier provider has no fixed queue boundary'
   });
-  assert.throws(() => generic.f.state.recoverCourierAttempt(generic.message.id, genericSuccessor.attempt.attemptId),
-    /courier recovery refused: not_submitted/);
+  assert.equal(generic.f.state.recoverCourierAttempt(generic.message.id, genericSuccessor.attempt.attemptId).retired, true);
+  assert.equal(duplicateBegin(generic.f, generic.message).attempt.predecessorAttemptId, genericSuccessor.attempt.attemptId);
 });
 
 test('a watcher notice stopped before queue submission is retired as it returns to accepted and still waits for explicit recovery', { timeout: 5000 }, t => {

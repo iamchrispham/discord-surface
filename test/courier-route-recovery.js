@@ -177,7 +177,7 @@ test('guard refusal wins over a later queue return without observing or replayin
   }
 });
 
-test('recovered definite non-submission retains custody without resend', async t => {
+test('definite non-submission retires the one courier attempt and the parent delivers once', async t => {
   const f = fixture(t);
   const courierCalls = [];
   const parentCalls = [];
@@ -186,23 +186,21 @@ test('recovered definite non-submission retains custody without resend', async t
 
   const consumer = consumerFor(f, { courierCalls, parentCalls, replies, dispatchCourier });
   const first = await consumer.processAccepted(f.message);
-  assert.equal(first.status, COURIER_OUTCOMES.NOT_SUBMITTED);
-  assert.equal(f.state.getMessage(f.message.id).state, MESSAGE_STATES.ACCEPTED);
+  assert.equal(first.message.state, MESSAGE_STATES.REPLIED);
 
   f.state.close();
   const reopened = new SurfaceState(f.dbPath);
   f.replaceState(reopened);
   const recoveredConsumer = consumerFor(f, { courierCalls, parentCalls, replies, dispatchCourier });
-  const recovered = await recoveredConsumer.handleStoredMessage(reopened.getMessage(f.message.id), new AbortController().signal);
+  await recoveredConsumer.handleStoredMessage(reopened.getMessage(f.message.id), new AbortController().signal);
   await recoveredConsumer.waitForReceipts();
 
-  assert.equal(recovered.status, COURIER_OUTCOMES.NOT_SUBMITTED);
-  assert.equal(reopened.getMessage(f.message.id).state, MESSAGE_STATES.ACCEPTED);
+  assert.equal(reopened.getMessage(f.message.id).state, MESSAGE_STATES.REPLIED);
   assert.equal(courierCalls.length, 1);
   assert.equal(reopened.listReceipts().filter(row => row.kind === 'courier-attempt').length, 1);
   assert.equal(reopened.getCourierAttempt(f.message.id).outcome.outcome, COURIER_OUTCOMES.NOT_SUBMITTED);
-  assert.equal(parentCalls.length, 0);
-  assert.equal(replies.length, 0);
+  assert.equal(parentCalls.length, 1);
+  assert.equal(replies.length, 1);
 });
 
 test('restart preserves a durable submitted courier outcome for observation', t => {

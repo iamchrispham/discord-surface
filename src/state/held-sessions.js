@@ -32,10 +32,13 @@ function holdDetails(state, message, notSubmitted) {
     return { reason: HOLD_REASON.SENT, since: updatedAt, endsWith: HOLD_ENDINGS.AUTOMATIC };
   }
   if (phase === MESSAGE_STATES.REPLYING) return { reason: HOLD_REASON.REPLYING, since: updatedAt, endsWith: HOLD_ENDINGS.AUTOMATIC };
-  if (notSubmitted) return { reason: HOLD_REASON.NOT_SUBMITTED, since: notSubmitted.heldSince,
-    endsWith: printedCommand(`recover --intake-channel-id ${routeId}`) };
   const courier = state.getCourierAttempt(id);
-  if (courier) return { reason: HOLD_REASON.NOT_SUBMITTED, since: courier.attempt.createdAt,
+  // Only courier recovery frees a hold the courier attempt still owns, while the Gateway runs or after a restart.
+  const courierHold = courier && (!state.hasRetiredCourierAttempt(id, courier.attempt.receiptId) ||
+    state.awaitsExplicitCourierRecovery(message));
+  if (notSubmitted && !courierHold) return { reason: HOLD_REASON.NOT_SUBMITTED, since: notSubmitted.heldSince,
+    endsWith: printedCommand(`recover --intake-channel-id ${routeId}`) };
+  if (courier) return { reason: HOLD_REASON.NOT_SUBMITTED, since: notSubmitted?.heldSince ?? courier.attempt.createdAt,
     endsWith: printedCommand(`recover --courier-message-id ${id} --courier-attempt-id ${courier.attempt.attemptId}`) };
   const thread = unreadyThreadHold(state, message);
   if (!thread) return null;
