@@ -142,6 +142,23 @@ for (const [failure, lookupError] of Object.entries(LOOKUP_FAILURES)) {
   });
 }
 
+test('a stored dispatch record that is not an object counts as an unknown outcome', { timeout: 8000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const f = fixture(t);
+  await f.gateway.start(f.secret);
+  accept(f);
+  assert.equal(f.state.claimDispatch(id).claimed, true);
+  f.state.markNotSubmitted(id, new Error(REFUSED));
+  const damaged = f.state.db.prepare("UPDATE receipts SET detail='null' WHERE discord_id=? AND kind='dispatch-not-submitted'").run(id);
+  assert.equal(damaged.changes, 1);
+  await failedLookup(t, f, '503');
+  assert.deepEqual({ ...diagnostic(f), ...retireAndUnbind(f) }, {
+    error: LOOKUP_FAILURES[503], records: 1,
+    retirement: 'not_executed refuses attempted or ambiguous custody',
+    unbound: 'cannot unbind while work is unresolved'
+  });
+});
+
 test('a refused message is delivered once when the listener later accepts it', { timeout: 8000 }, async t => {
   let retries = [];
   const f = await dispatchThenFailLookup(t, refusingListener(), '503', { onThreadDeadlineRetries: rows => { retries = rows; } });
