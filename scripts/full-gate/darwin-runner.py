@@ -76,12 +76,6 @@ def retirement_result(value, body_code):
 
 
 def finish(spec, identity, sequence, code, reason, detail, *, body_code=None):
-    def with_finding(finding):
-        # The record keeps the detail its request carried, so the supervisor can keep its first cause.
-        if detail and finding in detail:
-            return detail
-        return (detail + "; " if detail else "") + finding
-
     # A cancelled controller publishes stop before signalling its guardian.
     try:
         if DARWIN.clock_now() < float(spec["deadline"]):
@@ -114,13 +108,13 @@ def finish(spec, identity, sequence, code, reason, detail, *, body_code=None):
         pass
     if not drained:
         code, reason = 98, "cleanup"
-        detail = with_finding("owned descendants remain unresolved")
+        detail = detail or "owned descendants remain unresolved"
     holding_published = False
     while True:
         known = quiescent(identity)
         if not known:
             code, reason = 98, "cleanup"
-            detail = with_finding("owned descendants remain unresolved")
+            detail = detail or "owned descendants remain unresolved"
         payload = {"state": "finished" if known else "cleanup-failed",
             "phase": "retired" if known else "cleanup-hold", "sequence": sequence,
             "identity": identity, "sealed": True, "quiescent": known,
@@ -132,8 +126,7 @@ def finish(spec, identity, sequence, code, reason, detail, *, body_code=None):
                 holding_published = not known
             published = True
         except OSError as error:
-            code, reason = 98, "cleanup"
-            detail = with_finding("guardian state publication failed: " + str(error))
+            code, reason, detail = 98, "cleanup", "guardian state publication failed: " + str(error)
         if known and published:
             return code
         # Conditional lifetime proposal: kernel observation only after the deadline.

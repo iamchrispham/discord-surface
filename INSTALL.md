@@ -21,9 +21,7 @@ defaults are 7200 and 3600 seconds. Both wait and execution must fit the caller.
 Exit 98 with one `APERTURE-GATE-INDETERMINATE` line means no verdict. The
 `setup` and `queue-missing` reasons require admission setup repair before retry.
 The `cleanup` reason requires the gate's owned process group or scratch directory
-to be inspected and cleaned before retry. A clean-up fault found after another
-reason does not replace it: what clean-up found is added to the detail and needs
-the same inspection. `capacity` means reschedule later with
+to be inspected and cleaned before retry. `capacity` means reschedule later with
 the same ticket so admission retains the queue arrival. `interrupted`, `stale`
 and `timeout` do not establish a package or test pass. Exit 98 without the line
 also means no verdict, with the reason unknown. It is never a pass and never a

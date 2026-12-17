@@ -375,8 +375,7 @@ for the line.
 - `setup` or `queue-missing`: repair admission before retrying.
 - `capacity`: reschedule with the same ticket to keep your place in the queue.
 - `cleanup`: inspect and clean the gate's owned process group or scratch directory
-  before retrying. A clean-up fault found after another reason does not replace it:
-  what clean-up found is added to the detail and needs the same inspection.
+  before retrying.
 - `interrupted`, `stale` or `timeout`: fix the reported cause before rescheduling.
 
 Packaging checks use an isolated installation and do not start the Gateway.

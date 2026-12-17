@@ -107,11 +107,10 @@ def reason_order():
                 owner.fail_retirement("required receipt removal failed")
             require(owner.publish(0) == 98, "uncertainty returned a result")
             marker = bytes(accepted[11])
-            require(b"reason=timeout:" in marker, "a later fault replaced the first cause")
+            expected = b"cleanup" if retirement else b"timeout"
+            require(b"reason=" + expected + b":" in marker, "arrival order changed precedence")
             require(b"primary timeout" in marker and b"required stderr unavailable" in marker,
                     "primary diagnostic or output uncertainty was lost")
-            require(not retirement or b"required receipt removal failed" in marker,
-                    "the clean-up finding was not added to the detail")
             require(marker.count(b"APERTURE-GATE-INDETERMINATE") == 1, "multiple publications")
             for path in owner.evidence_paths:
                 require(Path(path).exists() and str(path).encode() in marker, "retained evidence unnamed")
@@ -331,7 +330,7 @@ def public_finalizers(mode):
                 and declarations(marker, bytes(accepted[12])) == [marker[:-1]],
                 "handler restoration changed the published declaration: " + repr(marker[:160]))
     else:
-        require(code == 98 and b"reason=timeout:" in marker, "a finalizer fault replaced the first cause")
+        require(code == 98 and b"reason=cleanup:" in marker, "required finalizer lost cleanup precedence")
         require(b"primary timeout" in marker and mode.encode() in marker, "finalizer diagnostic lost")
 
 
@@ -1961,8 +1960,7 @@ class StuckReader:
 
 def cancelled_run(platform="linux", signals=(), drain_at=None, exit_at=None, retire_seconds=2.0, stop_ok=True,
                   scratch_seconds=0.0, stdout=b"OUT\n", stderr=b"ERR\n", after_body=False, code=0, terminal=None,
-                  scratch_error=None, scratch_uncertain=False, receipt_error=None, receipt_seconds=0.0,
-                  states=None, retire_reason="interrupted"):
+                  scratch_error=None, scratch_uncertain=False, receipt_error=None, receipt_seconds=0.0):
     scope, accepted, created, clock = public_scope(platform=platform, terminal=terminal)
     reader = StuckReader()
     handlers = {}
@@ -1997,8 +1995,8 @@ def cancelled_run(platform="linux", signals=(), drain_at=None, exit_at=None, ret
         deadlines["stop"] = args[1] if platform == "linux" else args[4]
         advance(retire_seconds / 2)
         advance(retire_seconds / 2)
-        if kwargs.get("terminal_state") is not None and retire_reason is not None:
-            kwargs["terminal_state"].update(sealed=True, quiescent=True, code=98, reason=retire_reason)
+        if kwargs.get("terminal_state") is not None:
+            kwargs["terminal_state"].update(sealed=True, quiescent=True, code=98, reason="interrupted")
         return stop_ok
 
     def remove(path, deadline):
@@ -2045,9 +2043,6 @@ def cancelled_run(platform="linux", signals=(), drain_at=None, exit_at=None, ret
         return types.SimpleNamespace(returncode=0, stdout="", stderr="")
 
     def readiness(path, owner, identity, token, phases, sequence, deadline, interrupted, *rest):
-        # A phase missing from states is never confirmed, so the wait ends only at a signal or the deadline.
-        if states is not None and phases[0] in states:
-            return dict(states[phases[0]], sequence=sequence), 0
         if after_body and phases == ("ready",):
             return {"phase": "ready", "clock_contract": "fixture-clock", "identity": {"pid": 77}}, 0
         if after_body and phases == ("body-quiescent",):
@@ -2147,47 +2142,7 @@ def cancel_window(platform):
     run = cancelled_run(signals=[(1.0, 15)], stop_ok=False)
     require_returned_at(run, 20.0, "cancellation with unproven retirement")
     require(_STOPPED not in run.stderr, "unproven retirement opened a delivery window")
-    require_undelivered_named(run.stderr, b"interrupted", "cancellation with unproven retirement")
-    require(b"supervised process tree did not stop" in full_declaration(run),
-            "cancellation with unproven retirement dropped the clean-up finding")
-
-
-def full_declaration(run):
-    at = run.stdout.find(_GATE_TOKEN)
-    if at >= 0:
-        line = run.stdout[at:].split(b"\n", 1)[0]
-        if b"...; full declaration at " in line:
-            return Path(line.rpartition(b"...; full declaration at ")[2].decode()).read_bytes()
-        return line
-    line = run.stderr.removeprefix(b"\n")
-    require(line.startswith(_UNDELIVERED), "no declaration was delivered or named: " + repr(run.stderr[:200]))
-    return Path(line[len(_UNDELIVERED):-1].decode().partition("; ")[0].removeprefix("declaration retained at ")).read_bytes()
-
-
-_ADMITTED = {"phase": "ready", "clock_contract": "fixture-clock", "identity": {"pid": 77}}
-
-
-def first_cause(case):
-    # The guardian is ready, the body never confirms that it is quiet, and custody is never released.
-    if case == "interrupted-cleanup":
-        run = cancelled_run("darwin", signals=[(1.0, 15)], stop_ok=False, states={"ready": _ADMITTED})
-        reason, found = b"interrupted", (b"body did not establish quiescence before relay", b"guardian/allocation custody retained")
-    elif case == "timeout-cleanup":
-        run = cancelled_run("darwin", stop_ok=False, retire_reason=None, states={"ready": _ADMITTED})
-        reason, found = b"timeout", (b"body did not establish quiescence before relay", b"guardian/allocation custody retained")
-    else:
-        require(case == "cleanup-alone", "unknown first-cause case")
-        run = cancelled_run("darwin", stop_ok=False, retire_reason=None, drain_at=0.5, states={
-            "ready": _ADMITTED,
-            "body-quiescent": {"phase": "body-quiescent", "body_quiescent": True, "body_code": 0},
-            "normal-after-complete": {"phase": "normal-after-complete", "after": {"snapshot": "same"}, "after_failure": None},
-            "retired": {"phase": "retired", "sealed": True, "quiescent": True, "code": 0},
-        })
-        reason, found = b"cleanup", (b"guardian or allocation remains owned",)
-    declaration = full_declaration(run)
-    require(run.code == 98 and declaration.startswith(_GATE_TOKEN + b" reason=" + reason + b": "),
-            case + " declared " + repr(declaration[:200]))
-    require(all(text in declaration for text in found), case + " dropped a finding: " + repr(declaration[:400]))
+    require_undelivered_named(run.stderr, b"cleanup", "cancellation with unproven retirement")
 
 
 def slow_staging(base):
@@ -2232,15 +2187,14 @@ def require_fallback_kept(run, expected, label):
             label + " did not name what it kept on one stderr line: " + repr(run.stderr[:200]))
     record = stopped[len(_STOPPED):-1].decode().partition("; ")[0].removeprefix("declaration retained at ")
     declaration = Path(record).read_bytes()
-    require(declaration.startswith(_GATE_TOKEN + b" reason=interrupted: ") and b"injected publication failure" in declaration,
+    require(declaration.startswith(_GATE_TOKEN + b" reason=cleanup: ") and b"injected publication failure" in declaration,
             label + " retained record does not hold the fallback declaration: " + repr(declaration[:160]))
 
 
 def require_fallback_delivered(run, expected, label):
     require_returned_at(run, expected, label)
     line = run.stdout.removeprefix(b"\n")
-    require(line.startswith(_GATE_TOKEN + b" reason=interrupted: ")
-            and b"gate publication failed: injected publication failure" in line
+    require(line.startswith(_GATE_TOKEN + b" reason=cleanup: gate publication failed: injected publication failure")
             and line.count(b"\n") == 1 and line.endswith(b"\n") and len(run.stdout) <= 512,
             label + " did not deliver only its fallback declaration: " + repr(run.stdout[:160]))
 
@@ -2307,7 +2261,7 @@ def cancel_during_fallback_staging():
     run = cancelled_run(signals=[(1.0, 15)], drain_at=5.0, terminal=slow_fallback)
     require_returned_at(run, 9.0, label)
     line = run.stdout.removeprefix(b"\n")
-    require(line.startswith(_GATE_TOKEN + b" reason=interrupted: ") and line.count(b"\n") == 1 and len(run.stdout) <= 512,
+    require(line.startswith(_GATE_TOKEN + b" reason=cleanup: ") and line.count(b"\n") == 1 and len(run.stdout) <= 512,
             label + " did not deliver its shortened fallback line: " + repr(run.stdout[:160]))
     record = line[:-1].rpartition(b"...; full declaration at ")[2].decode()
     require(failure.encode() in Path(record).read_bytes(), label + " retained record does not hold the fallback line")
@@ -2334,12 +2288,12 @@ def cancel_scratch_failure():
         require_returned_at(runs[-1], 4.0, "second signal after a failed scratch removal")
         runs.append(cancelled_run(signals=[(1.0, 15)], receipt_error="injected receipt removal failure"))
         require_returned_at(runs[-1], 8.0, "cancellation with a failed receipt removal")
-        # A remover that was reaped but failed proves retirement, and the line keeps the interruption and names the failure.
+        # A remover that was reaped but failed proves retirement, and the line carries the cleanup reason.
         runs.append(cancelled_run(signals=[(1.0, 15)], scratch_error=failure, drain_at=2.0))
         run = runs[-1]
         require_returned_at(run, 3.0, "a failed scratch removal with a reader")
-        require(run.stdout.startswith(_GATE_TOKEN + b" reason=interrupted: ") and run.stdout.count(b"\n") == 1,
-                "a failed scratch removal did not deliver its line: " + repr(run.stdout[:160]))
+        require(run.stdout.startswith(_GATE_TOKEN + b" reason=cleanup: ") and run.stdout.count(b"\n") == 1,
+                "a failed scratch removal did not deliver its cleanup line: " + repr(run.stdout[:160]))
         line = run.stdout[:-1]
         if b"...; full declaration at " in line:
             line = Path(line.rpartition(b"...; full declaration at ")[2].decode()).read_bytes()
@@ -2706,8 +2660,6 @@ with tempfile.TemporaryDirectory(prefix="gate-terminal-unit-") as root:
             public_finalizers(scenario.removeprefix("finalizer-"))
         elif scenario.startswith("cancel-window-"):
             cancel_window(scenario.removeprefix("cancel-window-"))
-        elif scenario.startswith("first-cause-"):
-            first_cause(scenario.removeprefix("first-cause-"))
         elif scenario == "cancel-second-signal":
             cancel_second_signal()
         elif scenario == "cancel-after-window":
