@@ -27,7 +27,14 @@ function createMessageDispatchHandlers({
     }
   }
 
+  // The parent binding or the delivery route is not ready; a sender's wait word reads the same refusal.
+  function dispatchRouteNotReady(check) {
+    return check.binding.readiness !== READINESS.READY || !check.ready;
+  }
+
   return {
+    dispatchRouteNotReady,
+
     currentMessageBinding(message) {
     const config = this.requireConfig();
     const deliveryChannelId = message.deliveryChannelId || message.channelId;
@@ -157,7 +164,7 @@ function createMessageDispatchHandlers({
           const reason = townHallJournalHandlers.stopTownHallDispatch(this, MESSAGE_STATES, messageId);
           if (reason) return { claimed: false, message: this.getMessage(messageId), reason };
         }
-        if (check.binding.readiness !== READINESS.READY || !check.ready) {
+        if (dispatchRouteNotReady(check)) {
           this.receipt(messageId, 'dispatch-held-not-ready', {
             readiness: check.binding.readiness,
             ...(check.enrollment ? { threadState: check.enrollment.state } : {}),

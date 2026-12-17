@@ -469,7 +469,7 @@ class DiscordGateway {
       onSettledPredecessor: (messageIds, { approvedResendsOnly = false } = {}) =>
         this.reconcilePending(approvedResendsOnly ? null : undefined, { allowPaused: true, messageIds, approvedResendsOnly }),
       canRecoverResends: () => this.started && this.transportReady,
-      mayRetryOnTimer: messageId => this.notSubmittedFollowUp.mayRetryOnTimer(messageId),
+      heldAfterLaunchFailure: messageId => this.notSubmittedFollowUp.heldAfterLaunchFailure(messageId),
       courierRoute: courierRoute || recoveryOptions.courierRoute || null,
       observeOptions: {
         ...observeOptions,
@@ -1171,7 +1171,7 @@ class DiscordGateway {
     };
   }
 
-  beginReconnectRecovery(reason) {
+  beginReconnectRecovery(reason, launchRelease = true) {
     if (this.stopping) return Promise.resolve({ ready: false, state: 'stopped' });
     this.pauseLiveDispatch();
     this.setTransportReady(false);
@@ -1192,8 +1192,8 @@ class DiscordGateway {
       const result = await this.recoverTransport('reconnect', lifecycleEpoch);
       if (this.isCurrentLifecycle(lifecycleEpoch) && !this.stopping && connectionEpoch === this.connectionEpoch && result.state !== 'stopped') {
         this.setTransportReady(true);
-        if (result.ready) await this.reconcilePending();
-        else await this.reconcilePending(undefined, { allowPaused: true, readyOnly: true });
+        if (result.ready) await this.reconcilePending(undefined, { launchRelease });
+        else await this.reconcilePending(undefined, { allowPaused: true, readyOnly: true, launchRelease });
         if (!this.stopping && connectionEpoch === this.connectionEpoch) this.onReady?.();
         if (result.error) this.handOffFailedRecovery('reconnect', lifecycleEpoch);
       }
@@ -1202,7 +1202,7 @@ class DiscordGateway {
       // A later disconnect or stop moves the connection epoch, and the recovery that connection starts owns the work.
       this.recoveryHandoff.retry(`reconnect recovery ${connectionEpoch}`, () => {
         if (connectionEpoch !== this.connectionEpoch) return HANDOFF_NOT_RUN;
-        return this.beginReconnectRecovery(reason).then(result => result.state === 'stopped' ? HANDOFF_NOT_RUN : result);
+        return this.beginReconnectRecovery(reason, false).then(result => result.state === 'stopped' ? HANDOFF_NOT_RUN : result);
       }, error);
       return { ready: false, state: recoveryKind(error) || 'unavailable', error: caughtError(error) };
     });
@@ -2118,7 +2118,8 @@ class DiscordGateway {
     messageIds = null,
     onClaudeHandover,
     qualifiedThread = null,
-    approvedResendsOnly = false
+    approvedResendsOnly = false,
+    launchRelease = false
   } = {}) {
     const lifecycleEpoch = this.lifecycleEpoch;
     const connectionEpoch = this.connectionEpoch;
@@ -2147,7 +2148,8 @@ class DiscordGateway {
       channelIds,
       messageIds,
       onClaudeHandover,
-      qualifiedThread
+      qualifiedThread,
+      launchRelease ? new Set() : null
     );
     try { return await this.recoveryPromise; }
     finally {
@@ -2159,7 +2161,7 @@ class DiscordGateway {
 
   _reconcilePending(before, signal, ...args) { return pendingReconciliation.reconcilePending.apply(this, arguments); }
 
-  startDecisionRecovery(signal, channelIds = null, retiredOnly = false) {
+  startDecisionRecovery(signal, channelIds = null, retiredOnly = false, launchRelease = null) {
     if (this.stopping || !this.decisionConsumer) return this.decisionRecoveryPromise;
     if (this.decisionRecoveryPromise) {
       // A recovery running for other channels leaves these clicks pending, so they get their own run after it.
@@ -2172,7 +2174,7 @@ class DiscordGateway {
     const recoverySignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
     this.decisionRecoveryController = controller;
     this.decisionRecoveryScope = retiredOnly ? new Set() : channelIds ? new Set(channelIds) : null;
-    const work = Promise.resolve().then(() => this.decisionConsumer.recover(recoverySignal, channelIds, retiredOnly));
+    const work = Promise.resolve().then(() => this.decisionConsumer.recover(recoverySignal, channelIds, retiredOnly, launchRelease));
     const tracked = work.catch(error => {
       if (retiredOnly) throw error;
       this.handOffDecisionRecovery(channelIds, error);

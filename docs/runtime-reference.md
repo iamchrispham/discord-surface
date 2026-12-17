@@ -1788,14 +1788,15 @@ instead, and the message waits for the listener to attach again, as described un
 [Ordinary Claude session binding](#ordinary-claude-session-binding).
 
 If the Codex app server cannot start and the operating system reports `ENOENT`, `EACCES`, or
-`ENOTDIR`, the Gateway sends no reply. A plain message is then not tried again by the timed retry
-described below, nor by the session's rechecks of an earlier held message or an approved resend,
-even after `recover --resolution not_submitted` or a courier fallback. A held answer to a decision
-can still be tried again by the recovery of decisions, and is tried twice on a reconnect (issue
-#825). The binding's readiness still does not change. The message stays `accepted` and later
+`ENOTDIR`, the Gateway sends no reply and holds the message. A held message, whether a plain
+message or an answer to a decision, is tried again only when one of these events releases it: the
+recovery pass of a reconnect, the recovery pass of a Gateway start, or a wake that a command such
+as `recover` sends to a running Gateway. Each event allows one attempt for the message. No timer tries it: not the timed retry described below, not the session's rechecks
+of an earlier held message or an approved resend, and not a recovery pass that another session's
+timers run. The binding's readiness still does not change. The message stays `accepted` and later
 messages for the session wait behind it. The `held` entry in `status` shows the cause, how to fix
-it, and when the message first waited. A reconnect or a restart starts a recovery pass that tries a
-plain message once more. Fix the cause and restart the Gateway to resume delivery in order.
+it, and when the message first waited. Fix the cause, then restart the Gateway or run a command
+that wakes it, to resume delivery in order.
 
 Other Codex app-server attempts that do not reach submission can get one reply on the message,
 with mentions disabled and recorded in the store so a restart never posts it twice. The Gateway
@@ -3052,7 +3053,8 @@ is the request packet ID.
 - `peer_result({correlation_id})` inspects this caller's outbound correlation.
 Transport outcome, native delivery, acknowledgment and terminal completion are separate fields.
 Received result text does not imply native consumption. Reading this tool never acknowledges or
-completes custody.
+completes custody. Each delivery of the caller's request also carries `ageSeconds` and
+`waitReason`, described under [How long a peer request has waited, and why](#how-long-a-peer-request-has-waited-and-why).
 - `post({role, text_file, dedupe_key, ...})` selects an existing operation.
 `announce` posts to the caller's bound parent. `board` additionally requires `message_id` and
 uses the existing board-update provenance checks, including a conductor binding. `child`
@@ -3068,6 +3070,43 @@ Keep the same dedupe key and content after an uncertain outcome. A changed owner
 is not permission to replay. These tools do not establish CLI active-turn steering or repair
 native pickup. Installation, current-source tests, and an actual native correlated round trip
 remain separate qualification steps.
+
+### How long a peer request has waited, and why
+
+Each delivery of the caller's own request in `peer_result` has two more fields. `ageSeconds` is
+the number of seconds since the target's adapter accepted the delivery. It is never negative: a
+clock that stepped back reads `0`. It is `null` when the stored acceptance time cannot be read.
+
+`waitReason` says why the target session has not picked the request up yet. It is `null` once the
+session has acknowledged the delivery under its current binding or completed it, and for a
+delivery that ended without pickup, such as `dispatch_failed`, whose `state` already says how it
+ended. Otherwise it is one of five words:
+
+- `waiting_for_pickup`: the store records the write to the session as done, and the session has
+  not acknowledged it yet. `status` lists it as `sent_not_acknowledged`. A courier attempt that was
+  retired before the request was written directly does not change this.
+- `held_behind_earlier_work`: the adapter is holding the request until the session finishes
+  earlier work it was given. `status` counts it in the earlier hold's `waiting`. The sender is not
+  told what that work is or how much there is.
+- `not_written`: the request was not written to the session and nothing acknowledged it. A write
+  failed before it reached the session, a courier queued it but has not forwarded it, or the write
+  has not started yet.
+- `write_unknown`: a write is under way, or one was tried and the adapter does not know whether it
+  reached the session, or a courier began forwarding it. `status` lists an unknown write as
+  `uncertain_delivery`, or under `releasedUncertain` once an operator released that hold. The
+  session may or may not have the request, so check with the session before sending it again.
+- `route_not_ready`: the request waits because a dispatch would be refused for readiness, whether
+  the target's thread or its parent channel is not ready. The target is then also unreachable in
+  `peer_list`.
+
+The word is decided by one rule from the facts that decide whether the request may be dispatched.
+A request with a hold of its own reads that hold's word, even when it also waits behind earlier
+work. A request the session acknowledged never reads `not_written`. `status` on the target's
+machine says how each hold ends. A result coming back to the caller carries neither field.
+
+The adapter cannot know that a session dropped a request it had already queued. Such a request
+keeps reading `waiting_for_pickup` while its age grows, the same as one the session has not reached
+yet. A long wait with no pickup is the sign to ask again.
 
 ### Peer result inspection from a native shell
 
