@@ -1781,17 +1781,19 @@ reconciliation is complete. The `recover --topic-channel-id` path is legacy-only
 changes local execution readiness.
 
 If the native owner is unavailable before submission, the message stays `accepted` with a
-`dispatch-not-submitted` receipt and no execution-success reply. A Claude delivery whose endpoint is not
-listening marks an ordinary binding unavailable instead, and the message waits for the listener
-to attach again, as described under
-[Ordinary Claude session binding](#ordinary-claude-session-binding). If the Codex app server
-cannot start and the operating system reports
-`ENOENT`, `EACCES`, or `ENOTDIR`, the Gateway stops the timed retry and marks the current binding
-`unavailable`. The `held` entry in `status` shows the cause, how to fix it, and when the message
-first waited. The Gateway sends no reply for this failure. The message stays `accepted`,
-later messages for the session wait behind it, and live Discord history checkpoints continue
-to advance as the Gateway records intake. Fix the cause and restart the Gateway to resume
-delivery in order.
+`dispatch-not-submitted` receipt and no execution-success reply. Only a Codex app-server delivery
+gets the reply and the timed retry described here, and a Codex binding's readiness does not
+change. A Claude delivery whose endpoint is not listening marks an ordinary binding unavailable
+instead, and the message waits for the listener to attach again, as described under
+[Ordinary Claude session binding](#ordinary-claude-session-binding).
+
+If the Codex app server cannot start and the operating system reports `ENOENT`, `EACCES`, or
+`ENOTDIR`, the Gateway sends no reply and stops the timed retry for that message. The binding's
+readiness still does not change. The message stays `accepted` and later messages for the session
+wait behind it. The `held` entry in `status` shows the cause, how to fix it, and when the message
+first waited. The Gateway tries the message again only when a recovery pass starts for the
+session, such as after a reconnect or a restart, never on a timer. Fix the cause and restart the
+Gateway to resume delivery in order.
 
 Other Codex app-server attempts that do not reach submission can get one reply on the message,
 with mentions disabled and recorded in the store so a restart never posts it twice. The Gateway

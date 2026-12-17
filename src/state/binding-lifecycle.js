@@ -288,7 +288,7 @@ function createBindingLifecycleHandlers({
     return rowBinding(this.db.prepare('SELECT * FROM bindings WHERE conductor_id=? AND provider=? ORDER BY active DESC, generation DESC LIMIT 1').get(conductorId, provider));
   }
 
-  function setBindingReadiness(channelId, readiness, detail = null, expectedBinding = null, { cause } = {}) {
+  function setBindingReadiness(channelId, readiness, detail = null, expectedBinding = null) {
     assertText(channelId, 'channelId', 128);
     if (!Object.values(READINESS).includes(readiness)) throw new BindingError('invalid binding readiness');
     return this.transaction(() => {
@@ -302,7 +302,7 @@ function createBindingLifecycleHandlers({
       this.db.prepare('UPDATE bindings SET readiness=?, updated_at=? WHERE channel_id=?').run(readiness, now(), channelId);
       const receiptDetail = { channelId, conductorId: binding.conductorId,
         guildId: binding.guildId, provider: binding.provider, nativeId: binding.nativeId,
-        generation: binding.generation, readiness, detail: detail || undefined, cause };
+        generation: binding.generation, readiness, detail: detail || undefined };
       const receipt = { kind: READINESS_RECEIPT_KIND, detail: safeDetail(receiptDetail), discord_id: null };
       if (!isExactReadinessRepeat(newestFenceReceipt(this.db, channelId), receipt)) {
         this.receipt(null, READINESS_RECEIPT_KIND, receiptDetail);

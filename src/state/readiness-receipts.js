@@ -3,7 +3,6 @@
 const { READINESS_REPEAT_FENCE_KINDS } = require('./agent-completion');
 
 const READINESS_RECEIPT_KIND = 'binding-readiness';
-const READINESS_CAUSES = Object.freeze({ CODEX_APP_SERVER_START_FAILED: 'codex-app-server-start-failed' });
 const FENCE_KIND_SQL = READINESS_REPEAT_FENCE_KINDS.map(kind => `'${kind}'`).join(', ');
 
 // A binding-readiness row equal to the channel's previous fence-ordered row moves no readiness fence answer.
@@ -44,4 +43,4 @@ function exactReadinessRepeats(db) {
   return { repeats, positions };
 }
 
-module.exports = { READINESS_RECEIPT_KIND, READINESS_CAUSES, isExactReadinessRepeat, newestFenceReceipt, exactReadinessRepeats };
+module.exports = { READINESS_RECEIPT_KIND, isExactReadinessRepeat, newestFenceReceipt, exactReadinessRepeats };

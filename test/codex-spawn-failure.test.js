@@ -70,6 +70,18 @@ function setup(t) {
     history.push(input);
     return gateway.consumer.handleMessage(input, undefined, state.getBinding(CHANNEL));
   };
+  // A message behind a held one waits for it, so only its intake is awaited.
+  const accept = async (gateway, id) => {
+    deliver(gateway, id).catch(() => {});
+    for (let turn = 0; turn < 200 && gateway.state.getMessage(id)?.state !== MESSAGE_STATES.ACCEPTED; turn++) await nextTurn();
+    assert.equal(gateway.state.getMessage(id)?.state, MESSAGE_STATES.ACCEPTED);
+  };
+  const advance = async ms => {
+    for (let elapsed = 0; elapsed < ms; elapsed += 10_000) {
+      t.mock.timers.tick(10_000);
+      for (let turn = 0; turn < 20; turn++) await nextTurn();
+    }
+  };
   const status = () => {
     const deadline = path.join(dir, '550-status-deadline.cjs');
     fs.writeFileSync(deadline, 'setTimeout(() => process.exit(124), 15000).unref();');
@@ -80,7 +92,7 @@ function setup(t) {
     assert.equal(proc.status, 0, proc.stderr);
     return JSON.parse(proc.stdout);
   };
-  return { state, dir, db, root, stores, attempts, notices, command, installFixtureApp, createGateway, deliver, status, secretFile };
+  return { state, dir, db, root, stores, attempts, notices, command, installFixtureApp, createGateway, deliver, accept, advance, status, secretFile };
 }
 
 const permanentErrors = [
@@ -100,19 +112,22 @@ for (const [code, fix, commandPath] of permanentErrors) {
     const h = setup(t);
     const gateway = h.createGateway(h.state, commandPath(h));
     await gateway.start(h.secretFile);
+    const bindingStatus = () => h.status().bindings.find(binding => binding.channelId === CHANNEL);
+    const bindingBefore = bindingStatus();
     await h.deliver(gateway, '101');
     assert.equal(h.state.getMessage('101').state, MESSAGE_STATES.ACCEPTED);
     await Promise.all([...gateway.inFlight]);
 
     assert.equal(gateway.recoveryHandoff.isPending(RETRY_KEY), false,
       `${code} must not arm the delivery retry: ${h.state.getMessage('101').error}`);
-    t.mock.timers.tick(60_000);
-    await h.deliver(gateway, '102');
-    await gateway.consumer.waitForNativeWork();
+    await h.advance(10 * 60_000);
+    assert.deepEqual(h.attempts, ['101']);
+    await h.accept(gateway, '102');
+    await h.advance(10 * 60_000);
     assert.deepEqual(h.attempts, ['101']);
     assert.deepEqual(['101', '102'].map(id => h.state.getMessage(id).state), [MESSAGE_STATES.ACCEPTED, MESSAGE_STATES.ACCEPTED]);
     const status = h.status();
-    assert.equal(status.bindings.find(binding => binding.channelId === CHANNEL).readiness, READINESS.UNAVAILABLE);
+    assert.deepEqual(status.bindings.find(binding => binding.channelId === CHANNEL), bindingBefore);
     const held = status.held.find(message => message.messageId === '101');
     assert.match(held.error, new RegExp(code));
     assert.match(held.error, fix);
@@ -176,8 +191,8 @@ test('a working Gateway restart submits both held messages once in intake order'
   const gateway = h.createGateway(h.state);
   await gateway.start(h.secretFile);
   await h.deliver(gateway, '101');
-  assert.equal(h.state.getBinding(CHANNEL).readiness, READINESS.UNAVAILABLE);
-  await h.deliver(gateway, '102');
+  assert.equal(h.state.getBinding(CHANNEL).readiness, READINESS.READY);
+  await h.accept(gateway, '102');
   await gateway.stop();
 
   h.installFixtureApp('ok');

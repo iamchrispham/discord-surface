@@ -1,6 +1,5 @@
 const crypto = require('node:crypto');
 const { PERSISTENCE_REFUSAL_DETAILS } = require('../discord/history-access');
-const { READINESS_CAUSES } = require('./readiness-receipts');
 const { TOWN_HALL_CHILD_INTAKE_REASON } = require('../../dist/state/town-hall-journal/types');
 
 const FINAL_INTAKE_REFUSAL_REASONS = Object.freeze([
@@ -209,18 +208,7 @@ function assertGuardedRecoveryTime(proof) {
 }
 
 function createIntakeHandlers({ BindingError, READINESS, assertText, bindingMatchesExpected, compareDiscordIds, now }) {
-  function canCheckpointHeldBinding(surface, binding, watermark) {
-    if (!binding?.active || binding.provider !== 'codex' || binding.readiness !== READINESS.UNAVAILABLE) return false;
-    const boundary = watermark === undefined ? surface.getIntakeWatermark(binding.channelId) : watermark;
-    if (boundary?.state !== READINESS.READY || !boundary.recovered_through_id ||
-        boundary.guild_id !== binding.guildId || !intakePauseAllowsUpdate(surface, binding.channelId)) return false;
-    const receipt = surface.getBindingReadinessReceipt(binding.channelId);
-    return receipt?.cause === READINESS_CAUSES.CODEX_APP_SERVER_START_FAILED &&
-      ['guildId', 'provider', 'nativeId', 'generation', 'conductorId', 'readiness'].every(key => receipt[key] === binding[key]);
-  }
-
   return {
-    canCheckpointHeldBinding,
     hasIntakeEvidence(state, discordId) {
       assertText(discordId, 'discordId', 128);
       const row = state.db.prepare(`SELECT 1 FROM messages message WHERE message.discord_id=?
@@ -406,11 +394,7 @@ function createIntakeHandlers({ BindingError, READINESS, assertText, bindingMatc
       const recoveredThrough = confirmedCoverageId && (!existing?.recovered_through_id || compareDiscordIds(existing.recovered_through_id, confirmedCoverageId) < 0)
         ? confirmedCoverageId
         : existing?.recovered_through_id || (verifiedEmptyCoverage ? '0' : null);
-      const binding = ready ? null : surface.getBinding(event.channelId);
-      const preserveReady = binding?.guildId === event.guildId && canCheckpointHeldBinding(surface, binding, existing);
-      const pending = qualifyingEmptyCoverage || (!ready && !preserveReady);
-      let state = pending ? READINESS.PENDING : READINESS.READY;
-      if (existing?.state === READINESS.GAP || existing?.state === READINESS.UNAVAILABLE) state = existing.state;
+      const state = existing?.state === READINESS.GAP ? 'gap' : existing?.state === READINESS.UNAVAILABLE ? 'unavailable' : qualifyingEmptyCoverage || !ready ? READINESS.PENDING : READINESS.READY;
       if (existing) {
         surface.db.prepare('UPDATE intake_watermarks SET guild_id=?, last_seen_id=?, recovered_through_id=?, state=?, updated_at=? WHERE channel_id=?')
           .run(event.guildId, lastSeen, recoveredThrough, state, now(), event.channelId);
@@ -418,9 +402,9 @@ function createIntakeHandlers({ BindingError, READINESS, assertText, bindingMatc
         surface.db.prepare('INSERT INTO intake_watermarks(channel_id, guild_id, last_seen_id, recovered_through_id, state, updated_at) VALUES(?, ?, ?, ?, ?, ?)')
           .run(event.channelId, event.guildId, lastSeen, recoveredThrough, state, now());
       }
-      if (pending) {
-        const currentBinding = binding || surface.getBinding(event.channelId);
-        if (currentBinding?.active && currentBinding.guildId === event.guildId) {
+      if (!ready || qualifyingEmptyCoverage) {
+        const binding = surface.getBinding(event.channelId);
+        if (binding?.active && binding.guildId === event.guildId) {
           const readiness = qualifyingEmptyCoverage ? READINESS.PENDING : READINESS.RECOVERING;
           const updated = surface.db.prepare('UPDATE bindings SET readiness=?, updated_at=? WHERE channel_id=? AND active=1 AND readiness=?')
             .run(readiness, now(), event.channelId, READINESS.READY);
