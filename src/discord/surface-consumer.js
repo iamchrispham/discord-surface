@@ -328,7 +328,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     try {
       const latest = state.getCourierAttempt(message.id);
       return Boolean(latest && state.hasRetiredCourierAttempt(message.id, latest.attempt.receiptId) &&
-        state.getMessage(message.id)?.state === MESSAGE_STATES.ACCEPTED);
+        readWorkMessage(message.id).message?.state === MESSAGE_STATES.ACCEPTED);
     } catch {
       return false;
     }
