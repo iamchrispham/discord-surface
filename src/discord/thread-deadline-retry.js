@@ -10,6 +10,9 @@ const { retryPendingThread } = require('./pending-thread-retry');
 const { REFUSAL_MINUTE_MS, REFUSAL_RETURN_DEADLINE_LIMIT, refusalDelay } =
   require('../../dist/state/thread-enrollment/refusals');
 
+// The longest delay setTimeout holds; a longer one fires at once.
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
+
 function isThreadDeadline(enrollment) {
   return enrollment?.active && enrollment.state === THREAD_STATES.UNAVAILABLE &&
     enrollment.detail?.startsWith(RECOVERY_DEADLINE_MARKER_PREFIX);
@@ -58,14 +61,18 @@ function createThreadDeadlineRetry(gateway, wait, report) {
     defer: { keep: true },
     deadline: {
       keep: true,
-      settle(id, entry, startedAt) {
+      settle(id, entry, startedAt, _epoch, rateLimit) {
         entry.attempts += 1;
         entry.due = startedAt + refusalDelay(entry.attempts);
+        let reason = entry.delivery ? 'retryable delivery failure' : 'recovery deadline';
+        if (rateLimit) {
+          reason = 'rate limit';
+          entry.due = Math.max(entry.due, Date.now() + Math.min(rateLimit.retryAfterMs ?? 0, MAX_TIMER_DELAY_MS));
+        }
         const count = `${entry.attempts}/${REFUSAL_RETURN_DEADLINE_LIMIT}`;
         const next = entry.attempts === REFUSAL_RETURN_DEADLINE_LIMIT
           ? `Automatic retries ended. Run ${threadRecoveryCommand(id)}`
           : `Next try at ${new Date(entry.due).toISOString()}.`;
-        const reason = entry.delivery ? 'retryable delivery failure' : 'recovery deadline';
         log(`Thread ${id} ${reason} (${count}). ${next}`);
       }
     },
@@ -188,7 +195,7 @@ function createThreadDeadlineRetry(gateway, wait, report) {
     const controller = new AbortController();
     entry.running = controller;
     publish();
-    const attempt = { channel: null, deadlineReached: false, delivery: entry.delivery, deliveryFailed: false };
+    const attempt = { channel: null, deadlineReached: false, delivery: entry.delivery, deliveryFailed: false, rateLimit: null };
     const epoch = gateway.lifecycleEpoch;
     const stillRunning = () => entries.get(id) === entry && !controller.signal.aborted &&
       online() && gateway.isCurrentLifecycle(epoch);
@@ -199,6 +206,8 @@ function createThreadDeadlineRetry(gateway, wait, report) {
           wait, false, startedAt + gateway.recoveryTimeoutMs, false, undefined, attempt);
       }
       if (!stillRunning()) return finish(tryEnd.defer);
+      const repeatedRateLimit = Boolean(attempt.rateLimit && entry.rateLimited);
+      entry.rateLimited = Boolean(attempt.rateLimit);
       let current = state.getThreadEnrollment(id);
       if (!ownsThread(entry, current)) return finish(tryEnd.closed);
       if (current.state === THREAD_STATES.READY) {
@@ -227,7 +236,8 @@ function createThreadDeadlineRetry(gateway, wait, report) {
       }
       if (entry.delivery && retryBoundary(current, true)) return finish(attempt.deliveryFailed ? tryEnd.deadline : tryEnd.defer);
       if (isThreadDeadline(current)) return finish(attempt.deadlineReached ? tryEnd.deadline : tryEnd.defer);
-      if (isInterruptedRetryBoundary(current)) return finish(tryEnd.defer);
+      // A first rate limit keeps its unspent try; a repeated one spends a try.
+      if (isInterruptedRetryBoundary(current)) return finish(repeatedRateLimit ? tryEnd.deadline : tryEnd.defer, attempt.rateLimit);
       const fetchState = current.state === THREAD_STATES.PENDING ? THREAD_STATES.UNAVAILABLE : current.state;
       if (isRetryableFetchBoundary(fetchState, current.detail)) {
         return finish(tryEnd.handOff, new Error(current.detail));

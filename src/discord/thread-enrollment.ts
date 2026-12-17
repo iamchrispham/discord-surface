@@ -175,6 +175,7 @@ interface ThreadDeadlineAttempt {
   deadlineReached: boolean;
   delivery: boolean;
   deliveryFailed: boolean;
+  rateLimit?: { retryAfterMs: number | null } | null;
 }
 const compareIds = (a: string, b: string) => BigInt(a) < BigInt(b) ? -1 : BigInt(a) > BigInt(b) ? 1 : 0;
 
@@ -513,8 +514,10 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
     refusalAttempt?.recordError(error, response);
     if (!current()) return false;
     if ((!channelResolved || refusalAttempt) && response.rateLimit) {
-      if (!retryableHold && keepsRetryMarker(enrollment)) {
-        boundary(THREAD_STATES.PENDING, recoveryInProgress, null);
+      // The timed retry keeps a rate-limited thread, so its retry marker must survive the try.
+      if (deadlineAttempt) {
+        deadlineAttempt.rateLimit = response.rateLimit;
+        if (!retryableHold) boundary(THREAD_STATES.PENDING, retryPendingBoundaryDetail('thread history recovery', enrollment), null);
       }
       return false;
     }
