@@ -21,8 +21,9 @@ const QUEUED = 'queued before the parts';
 const reachedReply = (state, id) => ['reply_ready', 'replying', 'replied'].includes(state.getMessage(id)?.state);
 
 // Simulated Discord HTTP through the SDK's own per-channel request queue. The first part's response is held until
-// released, so is the second answer's with `holdAnswer`, and a part listed in `failing` is refused with a 400.
-function heldTransport(channel, { failing = [], holdAnswer = false } = {}) {
+// released, so is the second answer's with `holdAnswer`, and a part listed in `failing` is refused with a 400. In
+// `failWith`, a status answers that item with it, and `timeout` leaves it unanswered until the SDK's request deadline.
+function heldTransport(channel, { failing = [], holdAnswer = false, failWith = {}, timeoutMs } = {}) {
   const firstSent = Promise.withResolvers();
   const releaseFirst = Promise.withResolvers();
   const releaseAnswer = Promise.withResolvers();
@@ -31,6 +32,7 @@ function heldTransport(channel, { failing = [], holdAnswer = false } = {}) {
   const rest = new REST({
     api: 'https://fixture.invalid',
     retries: 0,
+    ...(timeoutMs ? { timeout: timeoutMs } : {}),
     async makeRequest(url, request) {
       assert.equal(new URL(url).hostname, 'fixture.invalid');
       const item = label(JSON.parse(request.body).content);
@@ -40,6 +42,10 @@ function heldTransport(channel, { failing = [], holdAnswer = false } = {}) {
         await releaseFirst.promise;
       }
       if (item === 'answer 102' && holdAnswer) await releaseAnswer.promise;
+      if (failWith[item] === 'timeout') {
+        await new Promise((_resolve, reject) => request.signal.addEventListener('abort', () => reject(request.signal.reason), { once: true }));
+      }
+      if (typeof failWith[item] === 'number') return Response.json({ message: 'Service Unavailable', code: 0 }, { status: failWith[item] });
       if (failing.includes(item)) return Response.json({ message: 'Invalid Form Body', code: 50035 }, { status: 400 });
       posted.push(item);
       return Response.json({ id: String(500 + requests.length) });
@@ -309,6 +315,25 @@ async function within(ms, predicate) {
   while (!predicate() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 5));
 }
 
+// Another store handle records the agent's answer, as a native completion does, and the acknowledgment watcher then
+// hands the ready reply to recovery.
+async function storeReply(f, id, text) {
+  await waitForCondition(() => f.state.getMessage(id)?.state === 'submitted', 3000);
+  const binding = f.state.getBinding('1000');
+  const writer = new SurfaceState(f.state.dbPath);
+  try { writer.recordNativeReply({ provider: 'codex', nativeId: binding.nativeId, generation: binding.generation, messageId: id, text }); }
+  finally { writer.close(); }
+  await f.gateway.acknowledgments.drain();
+}
+
+function watchUnhandledRejections(t) {
+  const reasons = [];
+  const note = reason => reasons.push(reason);
+  process.on('unhandledRejection', note);
+  t.after(() => process.off('unhandledRejection', note));
+  return reasons;
+}
+
 // 102 waits behind 101's held first part, and the acknowledgment watcher starts recovery for 102 as well. A disconnect
 // or the recovery deadline while 102 posts must leave it to its own delivery.
 for (const [route, channelId] of [['thread', '2000'], ['channel', '1000']]) {
@@ -364,25 +389,17 @@ async function otherRouteScenario(t, channelId, otherId, { storedSecond = false 
   const stored = new Set(storedSecond ? ['102', '103'] : ['103']);
   f.gateway.providers.codex.observe = async message => stored.has(message.id)
     ? observing.promise : { text: message.id === '101' ? LONG : 'answer 102' };
-  const storeReply = async (id, text) => {
-    await waitForCondition(() => f.state.getMessage(id)?.state === 'submitted', 3000);
-    const binding = f.state.getBinding('1000');
-    const writer = new SurfaceState(f.state.dbPath);
-    try { writer.recordNativeReply({ provider: 'codex', nativeId: binding.nativeId, generation: binding.generation, messageId: id, text }); }
-    finally { writer.close(); }
-    await f.gateway.acknowledgments.drain();
-  };
   let held;
   try {
     f.gateway.boundMessage(f.message('101', channelId));
     await transport.firstSent;
     f.gateway.boundMessage(f.message('102', channelId));
-    if (storedSecond) await storeReply('102', 'answer 102');
+    if (storedSecond) await storeReply(f, '102', 'answer 102');
     await waitForCondition(() => f.state.getMessage('102')?.state === 'reply_ready', 3000);
     await f.gateway.acknowledgments.drain();
     await nextTurn();
     f.gateway.boundMessage(f.message('103', otherId));
-    await storeReply('103', 'stored answer 103');
+    await storeReply(f, '103', 'stored answer 103');
     await within(2000, () => other.posted.length > 0);
     held = { first: [...transport.requests], other: [...other.posted] };
   } finally {
@@ -407,3 +424,123 @@ for (const [route, channelId, otherId] of [['thread', '2000', '1000'], ['channel
     });
   }
 }
+
+// On one route, 101's first part is held, 102 is ready behind it and 103 behind 102, and 102's send fails. With `stored`,
+// 102's reply is stored, so recovery starts its delivery outside the pass. A later full recovery pass runs at the end.
+async function failedSendScenario(t, { failure, stored, beforeRelease = () => {} }) {
+  const f = fixture(t);
+  await f.gateway.start(f.secret);
+  f.enableDelivery();
+  const logs = [];
+  f.gateway.logger = line => logs.push(line);
+  const unhandled = watchUnhandledRejections(t);
+  const transport = heldTransport(f.channels.get('1000'),
+    { failWith: { 'answer 102': failure }, timeoutMs: failure === 'timeout' ? 100 : undefined });
+  const observing = Promise.withResolvers();
+  f.gateway.providers.codex.observe = async message => stored && message.id === '102'
+    ? observing.promise : { text: message.id === '101' ? LONG : `answer ${message.id}` };
+  const replyState = id => f.state.getMessage(id)?.state;
+  try {
+    f.gateway.boundMessage(f.message('101', '1000'));
+    await transport.firstSent;
+    f.gateway.boundMessage(f.message('102', '1000'));
+    if (stored) await storeReply(f, '102', 'answer 102');
+    await waitForCondition(() => replyState('102') === 'reply_ready', 3000);
+    await f.gateway.acknowledgments.drain();
+    await nextTurn();
+    await within(2000, () => !f.gateway.recoveryPromise);
+    f.gateway.boundMessage(f.message('103', '1000'));
+    await waitForCondition(() => replyState('103') === 'reply_ready', 3000);
+    beforeRelease(f);
+    transport.releaseFirst();
+    await within(3000, () => replyState('103') === 'replied');
+  } finally {
+    transport.releaseFirst();
+    observing.resolve({ stopped: true });
+  }
+  await f.gateway.consumer.waitForNativeWork();
+  await Promise.allSettled([...f.gateway.inFlight]);
+  await f.gateway.recoveryHandoff.idle();
+  await f.gateway.reconcilePending(undefined, { allowPaused: true, readyOnly: true });
+  await Promise.allSettled([...f.gateway.inFlight]);
+  return { f, transport, logs, unhandled, replyState };
+}
+
+for (const failure of [503, 'timeout']) {
+  for (const stored of [false, true]) {
+    const start = stored ? 'recovery starts outside the pass' : 'the live path starts';
+    test(`a reply ${start} whose send gets ${failure === 'timeout' ? 'no answer before the request deadline' : 'a 503'} is recorded unknown, releases the reply behind it and is not sent again`, { timeout: 8000 }, async t => {
+      const { transport, unhandled, replyState } = await failedSendScenario(t, { failure, stored });
+      assert.equal(replyState('102'), 'reply_unknown');
+      assert.deepEqual(transport.posted, ['101.1', '101.2', 'answer 103']);
+      assert.equal(transport.requests.filter(item => item === 'answer 102').length, 1);
+      assert.equal(replyState('103'), 'replied');
+      assert.deepEqual(unhandled, []);
+    });
+  }
+}
+
+test('a reply recovery starts outside the pass whose failed send cannot be recorded goes to the recovery hand-off', { timeout: 8000 }, async t => {
+  const { transport, logs, unhandled, replyState } = await failedSendScenario(t, {
+    failure: 503,
+    stored: true,
+    beforeRelease: f => {
+      const recordFailure = f.state.markReplyFailure.bind(f.state);
+      let refused = false;
+      t.mock.method(f.state, 'markReplyFailure', (id, ...rest) => {
+        if (id !== '102' || refused) return recordFailure(id, ...rest);
+        refused = true;
+        throw new Error('database is locked');
+      });
+    }
+  });
+  assert.deepEqual(unhandled, []);
+  assert.deepEqual(logs.filter(line => line.includes('queued reply 102')).map(line => line.replace(/ after .*/, '')), [
+    'recovery hand-off for queued reply 102 failed: database is locked',
+    'recovery hand-off for queued reply 102 recovered'
+  ]);
+  assert.equal(replyState('102'), 'reply_unknown');
+  assert.equal(transport.requests.filter(item => item === 'answer 102').length, 1);
+  assert.deepEqual(transport.posted, ['101.1', '101.2', 'answer 103']);
+  assert.equal(replyState('103'), 'replied');
+});
+
+test('a reply recovery started outside the pass that is waiting at gateway stop posts nothing, then posts once after restart', { timeout: 8000 }, async t => {
+  const f = fixture(t);
+  await f.gateway.start(f.secret);
+  f.enableDelivery();
+  const unhandled = watchUnhandledRejections(t);
+  const transport = heldTransport(f.channels.get('1000'));
+  const observing = Promise.withResolvers();
+  f.gateway.providers.codex.observe = async message => message.id === '102'
+    ? observing.promise : { text: message.id === '101' ? LONG : 'answer 102' };
+  let afterStop;
+  try {
+    f.gateway.boundMessage(f.message('101', '1000'));
+    await transport.firstSent;
+    f.gateway.boundMessage(f.message('102', '1000'));
+    await storeReply(f, '102', 'answer 102');
+    await waitForCondition(() => f.state.getMessage('102')?.state === 'reply_ready', 3000);
+    await nextTurn();
+    await within(2000, () => !f.gateway.recoveryPromise);
+    const requested = transport.requests.length;
+    observing.resolve({ stopped: true });
+    const stopping = f.gateway.stop();
+    await nextTurn();
+    transport.releaseFirst();
+    await stopping;
+    afterStop = transport.requests.slice(requested);
+  } finally {
+    transport.releaseFirst();
+    observing.resolve({ stopped: true });
+  }
+  await f.reopen();
+  await f.gateway.start(f.secret);
+  await within(3000, () => f.state.getMessage('102')?.state === 'replied');
+  await f.gateway.consumer.waitForNativeWork();
+  await Promise.allSettled([...f.gateway.inFlight]);
+  assert.deepEqual(afterStop, []);
+  assert.equal(transport.requests.filter(item => item === 'answer 102').length, 1);
+  assert.equal(f.state.getMessage('102').state, 'replied');
+  assert.deepEqual(unhandled, []);
+});
