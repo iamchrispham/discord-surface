@@ -39,15 +39,22 @@ async function setup(t, { outcome = 'ENOENT', otherResend = null, mockTimers = t
   fs.mkdirSync(root, { recursive: true });
   const runs = [];
   const history = [];
+  const posts = [];
   const onOther = new Set();
   const lookupDelays = new Map();
+  const lookupFailures = new Map();
   const channels = new Map();
+  let heldOutcome = outcome;
+  let heldObservation = null;
   for (const id of [PARENT, OTHER]) {
     channels.set(id, {
       id, guildId: GUILD, topic: '', isThread: () => false, type: ChannelType.GuildText,
       permissionsFor: () => historyPermissions(),
       messages: { fetch: async () => ({ react: async () => {}, edit: async () => ({}) }) },
-      async send() { return { id: `reply-${id}` }; }
+      async send(payload) {
+        posts.push([id, payload?.content]);
+        return { id: `reply-${id}-${posts.length}` };
+      }
     });
     state.bind({ channelId: id, guildId: GUILD, provider: 'codex', nativeId: id === PARENT ? CODEX_ID : SUCCESSOR_ID, workspace: dir },
       { intakeCutoff: '100' });
@@ -67,8 +74,9 @@ async function setup(t, { outcome = 'ENOENT', otherResend = null, mockTimers = t
       return { status: 'not_submitted', error: new Error('Codex app server closed before replying'), noAnswer: true };
     }
     if (otherResend === 'failing' && onOther.has(id)) return runCodex(file, submission, options);
-    if (id !== HELD || outcome === 'healthy') return { status: 'submitted' };
-    if (outcome === 'passing') return { status: 'not_submitted', error: new Error('Codex app server closed before replying'), noAnswer: true };
+    if (id !== HELD || heldOutcome === 'healthy') return { status: 'submitted' };
+    if (heldOutcome === 'passing') return { status: 'not_submitted', error: new Error('Codex app server closed before replying'), noAnswer: true };
+    if (heldOutcome === 'uncertain') return { status: 'uncertain', error: new Error('fixture lost the confirmation') };
     // The command does not exist, so the real launch reports ENOENT and starts nothing.
     return runCodex(file, submission, options);
   } });
@@ -78,6 +86,11 @@ async function setup(t, { outcome = 'ENOENT', otherResend = null, mockTimers = t
       const wait = lookupDelays.get(id);
       // A real delay: the mocked clock does not move by itself.
       if (wait) await realDelay(wait);
+      const failures = lookupFailures.get(id) ?? 0;
+      if (failures) {
+        lookupFailures.set(id, failures - 1);
+        throw new Error('fixture channel lookup failure');
+      }
       return channels.get(id);
     } }
   };
@@ -87,7 +100,10 @@ async function setup(t, { outcome = 'ENOENT', otherResend = null, mockTimers = t
     providers: { codex: {
       dispatch: provider.dispatch.bind(provider),
       dispatchCourier: async () => ({ status: 'submitted' }),
-      observe: async () => ({ text: 'fixture answer' })
+      observe: async message => {
+        if (message?.id === HELD && heldObservation) return heldObservation();
+        return { text: 'fixture answer' };
+      }
     } },
     fetchHistory: async (source, { after, limit }) =>
       history.filter(message => message.channelId === source.id && BigInt(message.id) > BigInt(after ?? 0)).slice(0, limit),
@@ -186,8 +202,10 @@ async function setup(t, { outcome = 'ENOENT', otherResend = null, mockTimers = t
   const runsOf = id => runs.filter(run => run === id).length;
   const failedAttempts = id => state.listReceiptsOfKind('dispatch-not-submitted', undefined, id).length;
   const slowLookup = (channelId, ms) => lookupDelays.set(channelId, ms);
-  return { get gateway() { return gateway; }, state, settle, offer, saveAnswer, requestWake, recover, reconnect, restart, tick,
-    tenMinutes, runsOf, failedAttempts, slowLookup, start: () => gateway.start(secretFile) };
+  return { get gateway() { return gateway; }, state, db, settle, offer, saveAnswer, requestWake, recover, reconnect, restart, tick,
+    tenMinutes, runsOf, failedAttempts, slowLookup, start: () => gateway.start(secretFile),
+    posts, setHeldOutcome: value => { heldOutcome = value; }, observeHeld: fn => { heldObservation = fn; },
+    failLookups: (channelId, count) => lookupFailures.set(channelId, count) };
 }
 
 test('a held answer to a decision is not tried again while another session\'s approved resend keeps failing', async t => {
@@ -479,3 +497,76 @@ test('a reconnect whose recovery throws is run again by a timer that carries no 
   await h.reconnect();
   assert.equal(h.runsOf(HELD), 3);
 });
+
+// The cause is repaired and a wake starts the held message, but its reply is not observed during the launch.
+async function startHeldWithoutReply(h) {
+  await holdFirstAttempt(h, 'plain message');
+  h.setHeldOutcome('healthy');
+  h.observeHeld(async () => { throw new Error('fixture observation unavailable'); });
+  await h.requestWake();
+  h.observeHeld(null);
+  assert.equal(h.runsOf(HELD), 2);
+  assert.equal(h.state.getMessage(HELD).state, MESSAGE_STATES.SUBMITTED);
+}
+
+test('a held message started by a wake gets its reply from the pass its acknowledgment starts', async t => {
+  const { recordNativeAcknowledgment } = require('../src/acknowledgment');
+  const h = await setup(t);
+  await startHeldWithoutReply(h);
+  const { generation } = h.state.getBinding(PARENT);
+  recordNativeAcknowledgment(h.state, { provider: 'codex', messageId: HELD, nativeId: CODEX_ID, generation });
+  h.state.recordNativeReply({ provider: 'codex', messageId: HELD, nativeId: CODEX_ID, generation, text: 'fixture answer' });
+  await h.gateway.acknowledgments.drain();
+  await h.settle();
+  assert.equal(h.state.getMessage(HELD).state, MESSAGE_STATES.REPLIED);
+  assert.equal(h.runsOf(HELD), 2);
+});
+
+test('a held message started by a wake gets its reply from the retry of a reply that could not be posted yet', async t => {
+  const h = await setup(t);
+  await startHeldWithoutReply(h);
+  // The pass observes the reply, but its lookup of the channel fails, so the reply waits for the pass's own retry.
+  h.failLookups(PARENT, 1);
+  await h.gateway.reconcilePending(undefined, { allowPaused: true, readyOnly: true });
+  await h.settle();
+  assert.equal(h.state.getMessage(HELD).state, MESSAGE_STATES.REPLIED);
+  assert.equal(h.runsOf(HELD), 2);
+});
+
+const exitsFromWaiting = {
+  'an uncertain launch': async h => {
+    h.setHeldOutcome('uncertain');
+    await h.requestWake();
+    assert.equal(h.state.getMessage(HELD).state, MESSAGE_STATES.UNCERTAIN);
+  },
+  'a launch that fails for a passing reason': async h => {
+    h.setHeldOutcome('passing');
+    await h.requestWake();
+    assert.equal(h.state.getMessage(HELD).state, MESSAGE_STATES.ACCEPTED);
+  },
+  // Another writer ends it not run, the way an unreadable row is set aside, here from a second connection to the store.
+  'another writer ending it not run': async h => {
+    const store = new SurfaceState(h.db);
+    try { store.recordAcceptedNotExecuted(HELD, { reason: 'fixture' }); } finally { store.close(); }
+    assert.equal(h.state.getMessage(HELD).state, 'rejected');
+  }
+};
+for (const [name, leave] of Object.entries(exitsFromWaiting)) {
+  test(`a held message that leaves the wait by ${name} is no longer held`, async t => {
+    const h = await setup(t);
+    await holdFirstAttempt(h, 'plain message');
+    const g = h.gateway;
+    assert.equal(g.consumer.launchReleased(HELD), false);
+    await leave(h);
+    const startDecisionRecovery = g.startDecisionRecovery.bind(g);
+    let decisionRecoveries = 0;
+    g.startDecisionRecovery = (...args) => {
+      decisionRecoveries += 1;
+      return startDecisionRecovery(...args);
+    };
+    assert.equal(g.consumer.launchReleased(HELD), true);
+    await g.reconcilePending(undefined, { allowPaused: true, readyOnly: true, messageIds: [HELD] });
+    await h.settle();
+    assert.equal(decisionRecoveries, 1, 'a pass for the message runs');
+  });
+}
