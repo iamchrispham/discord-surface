@@ -24,7 +24,7 @@ const COURIER_NATIVE = '33333333-3333-3333-3333-333333333333';
 const RECIPIENT_THREAD = PARENT_NATIVE;
 const WRONG_RECIPIENT_THREAD = '44444444-4444-4444-4444-444444444444';
 
-function fixture(t, { packetKind = KINDS.REQUEST, includeInitialAgent = true } = {}) {
+function fixture(t, { packetKind = KINDS.REQUEST, includeInitialAgent = true, courierWorkspace } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-courier-route-'));
   const sessionRoot = path.join(dir, 'sessions');
   fs.mkdirSync(sessionRoot, { recursive: true });
@@ -67,7 +67,7 @@ function fixture(t, { packetKind = KINDS.REQUEST, includeInitialAgent = true } =
     courier: {
       provider: 'codex',
       nativeId: COURIER_NATIVE,
-      workspace: dir,
+      workspace: courierWorkspace ? path.join(dir, courierWorkspace) : dir,
       sessionRoot,
       recipientThreadId: RECIPIENT_THREAD,
       hostId: 'host-local'
