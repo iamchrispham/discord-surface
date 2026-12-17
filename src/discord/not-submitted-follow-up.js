@@ -76,6 +76,20 @@ function createNotSubmittedFollowUp({
   const retryKey = messageId => `not-submitted ${messageId}`;
   // A lasting launch failure repeats until someone fixes it, so such a message waits for a trigger to release it.
   const lastingFailures = new Set();
+
+  // Held only while the row is still accepted: a mark an unreported exit left is dropped here. An unreadable row stays held.
+  function heldAfterLaunchFailure(messageId) {
+    if (!lastingFailures.has(messageId)) return false;
+    let current;
+    try {
+      current = state.getMessage(messageId);
+    } catch {
+      return true;
+    }
+    if (current?.state === MESSAGE_STATES.ACCEPTED) return true;
+    lastingFailures.delete(messageId);
+    return false;
+  }
   const noticesInFlight = new Set();
   const destinationWork = new Map();
   const loggedUnreadableNoticeIds = new Set();
@@ -296,6 +310,7 @@ function createNotSubmittedFollowUp({
     const queued = !searchTimedOut && outcome.noAnswer !== true && queuedRetries.get(message.id);
     if (queued) queued.refused = true;
     const held = notSubmittedRow(state, message.id, outcome);
+    if (held && held.state !== MESSAGE_STATES.ACCEPTED) lastingFailures.delete(message.id);
     if (stopping()) return;
     if (held?.state === MESSAGE_STATES.DISPATCH_FAILED) {
       if (FAILURE_NOTICE_PROVIDERS.includes(held.provider)) sendNotice(message, outcome, { failed: true, decision: held.decisionResult });
@@ -318,7 +333,7 @@ function createNotSubmittedFollowUp({
     recoveryHandoff.isPending(retryKey(messageId));
 
   return {
-    heldAfterLaunchFailure: messageId => lastingFailures.has(messageId), noteNotSubmitted, noteUncertain, readFailureNotices, readUncertainNotices, resendFailureNotice, waitingForRefusalRetry, schedule,
+    heldAfterLaunchFailure, noteLaunched: messageId => lastingFailures.delete(messageId), noteNotSubmitted, noteUncertain, readFailureNotices, readUncertainNotices, resendFailureNotice, waitingForRefusalRetry, schedule,
     resetUnreadableNoticeLog: () => loggedUnreadableNoticeIds.clear()
   };
 }

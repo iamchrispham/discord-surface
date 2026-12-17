@@ -27,7 +27,8 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     agentAttachmentTimeoutMs = RECOVERY_LIMITS.timeoutMs, agentBotId = () => null, readyForLiveIntake = null, courierRoute = null,
     observeOperatorTownHallEcho = null, holdsDispatch = null,
     onUnrecordedReply = null, onNotSubmitted = null, onUncertain = null, waitingForRefusalRetry = null,
-    onUnsettledHold = null, cancelUnsettledHold = null, onSettledPredecessor = null, canRecoverResends, heldAfterLaunchFailure = null } = options;
+    onUnsettledHold = null, cancelUnsettledHold = null, onSettledPredecessor = null, canRecoverResends, heldAfterLaunchFailure = null,
+    onLaunched = null } = options;
   const transcriptSearch = observerOptions.transcriptSearch || new TranscriptSearch({
     onMissing: (key, fact) => writeMissingTranscript(state, key, fact), logger: observerOptions.logger
   });
@@ -162,6 +163,9 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
       ...observeOptions,
       ...options,
       onDispatchOutcome: outcome => {
+        if (outcome?.status === COURIER_OUTCOMES.SUBMITTED) {
+          try { onLaunched?.(message.id); } catch {}
+        }
         blockOnNotSubmitted(message, outcome, ownerEntry);
         if (outcome.message?.state === MESSAGE_STATES.UNCERTAIN) onUncertain?.(message);
         refreshDispatchBlock();
