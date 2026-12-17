@@ -353,7 +353,11 @@ export async function dispatchAndObserve(
       status: DISPATCH_STATUSES.NOT_SUBMITTED,
       message: marked,
       error,
-      ...(attempted ? { attempted, noAnswer: outcome.noAnswer === true, ...(counted && !failed ? { retryRefusal: true } : {}) } : {})
+      ...(attempted ? {
+        attempted, noAnswer: outcome.noAnswer === true,
+        ...(outcome.appServerStartFailed === true ? { appServerStartFailed: true } : {}),
+        ...(counted && !failed ? { retryRefusal: true } : {})
+      } : {})
     });
   }
   if (outcome.status === DISPATCH_STATUSES.UNCERTAIN) return markUncertain(error);

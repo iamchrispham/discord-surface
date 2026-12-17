@@ -1785,17 +1785,29 @@ If the native owner is unavailable before submission, the message stays `accepte
 gets the reply and the timed retry described here, and a Codex binding's readiness does not
 change. A Claude delivery whose endpoint is not listening marks an ordinary binding unavailable
 instead, and the message waits for the listener to attach again, as described under
-[Ordinary Claude session binding](#ordinary-claude-session-binding). For a Codex delivery, the
-first such attempt gets one reply on the message, with mentions disabled and recorded in the store
-so that a restart never posts it twice. The Gateway attempts this reply even when the shard is
-disconnected because it uses Discord's REST API. Recovery never reissues this reply, and the
-Gateway skips it during shutdown. When the app server failed to start, exited or reached its
-limit before replying, the reply reads `A delivery attempt for this message got no answer:
+[Ordinary Claude session binding](#ordinary-claude-session-binding).
+
+If the Codex app server cannot start and the operating system reports `ENOENT`, `EACCES`, or
+`ENOTDIR`, the Gateway sends no reply. A plain message is then not tried again by the timed retry
+described below, nor by the session's rechecks of an earlier held message or an approved resend,
+even after `recover --resolution not_submitted` or a courier fallback. A held answer to a decision
+can still be tried again by the recovery of decisions, and is tried twice on a reconnect (issue
+#825). The binding's readiness still does not change. The message stays `accepted` and later
+messages for the session wait behind it. The `held` entry in `status` shows the cause, how to fix
+it, and when the message first waited. A reconnect or a restart starts a recovery pass that tries a
+plain message once more. Fix the cause and restart the Gateway to resume delivery in order.
+
+Other Codex app-server attempts that do not reach submission can get one reply on the message,
+with mentions disabled and recorded in the store so a restart never posts it twice. The Gateway
+attempts this reply even when the shard is disconnected because it uses Discord's REST API.
+Recovery never reissues this reply, and the Gateway skips it during shutdown. When the app server
+otherwise fails to start, exits, or reaches its timeout before replying,
+the reply reads `A delivery attempt for this message got no answer:
 <error>. The Gateway will retry it on its own.`, and the recovery hand-off tries the message again under the key `not-submitted
 <message ID>`. Each retry that again gets no answer queues the next one. The retries end when an
-attempt is submitted, refused or uncertain, whether the timer or another path such as a recovery
-pass made it, when the message is no longer `accepted`, when its binding is released, replaced or
-not ready, or when the Gateway stops. A later attempt that again gets no answer starts them over.
+attempt is submitted, refused, uncertain or stopped by one of the launch errors above, whether the
+timer or another path such as a recovery pass made it, when the message is no longer `accepted`,
+when its binding is released, replaced or not ready, or when the Gateway stops. A later attempt that again gets no answer starts them over.
 A message whose
 binding is not ready waits for the next recovery pass, and an uncertain one is never retried.
 A refusal ends the message `dispatch_failed` and gets its own reply, `This message was not
