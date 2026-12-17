@@ -8,6 +8,7 @@ const { fixture } = require('./helpers/intake-recovery-fixture');
 const { stateTableFixture, THREAD, ROUTES } = require('./helpers/thread-retry-state-fixture');
 const { CODEX_ID, fixture: surfaceFixture, discordMessage, waitForCondition } = require('./surface-fixtures');
 const { createSurfaceConsumer } = require('../src/discord');
+const { SurfaceState } = require('../src/state');
 const { recordNativeAcknowledgment } = require('../src/acknowledgment');
 const { splitReply } = require('../src/reply-text');
 
@@ -20,10 +21,11 @@ const QUEUED = 'queued before the parts';
 const reachedReply = (state, id) => ['reply_ready', 'replying', 'replied'].includes(state.getMessage(id)?.state);
 
 // Simulated Discord HTTP through the SDK's own per-channel request queue. The first part's response is held until
-// released, and a part listed in `failing` is refused with a 400.
-function heldTransport(channel, { failing = [] } = {}) {
+// released, so is the second answer's with `holdAnswer`, and a part listed in `failing` is refused with a 400.
+function heldTransport(channel, { failing = [], holdAnswer = false } = {}) {
   const firstSent = Promise.withResolvers();
   const releaseFirst = Promise.withResolvers();
+  const releaseAnswer = Promise.withResolvers();
   const requests = [];
   const posted = [];
   const rest = new REST({
@@ -37,13 +39,17 @@ function heldTransport(channel, { failing = [] } = {}) {
         firstSent.resolve();
         await releaseFirst.promise;
       }
+      if (item === 'answer 102' && holdAnswer) await releaseAnswer.promise;
       if (failing.includes(item)) return Response.json({ message: 'Invalid Form Body', code: 50035 }, { status: 400 });
       posted.push(item);
       return Response.json({ id: String(500 + requests.length) });
     }
   }).setToken('fixture');
   channel.send = body => rest.post(Routes.channelMessages(channel.id.padStart(18, '1')), { body });
-  return { requests, posted, firstSent: firstSent.promise, releaseFirst: () => releaseFirst.resolve() };
+  return {
+    requests, posted, firstSent: firstSent.promise,
+    releaseFirst: () => releaseFirst.resolve(), releaseAnswer: () => releaseAnswer.resolve()
+  };
 }
 
 // 102 reaches its reply while 101's first part is still unanswered, then the part is answered.
@@ -266,3 +272,138 @@ test('a waiting reply stopped before the reply ahead ends posts nothing and stay
   assert.deepEqual(sends, ['101.1']);
   assert.equal(state.getMessage('102').state, 'reply_ready');
 });
+
+const startAgain = (state, consumer, signal = new AbortController().signal) => consumer.deliverReply(
+  discordMessage({ id: '102', channelId: 'channel-codex' }), { status: 'reply_ready', message: state.getMessage('102') }, signal);
+
+test('a second start of a waiting reply leaves it to the delivery that queued it', { timeout: 8000 }, async t => {
+  const { state, consumer, sends, first, second, releaseFirstPart } = await acknowledgedSuccessor(t);
+  const again = await Promise.race([startAgain(state, consumer), nextTurn().then(() => 'still waiting')]);
+  releaseFirstPart();
+  await Promise.all([first, second]);
+  assert.equal(again.message?.state, 'reply_ready');
+  assert.deepEqual(sends, ['101.1', '101.2', 'answer 102']);
+  assert.equal(state.getMessage('102').state, 'replied');
+});
+
+test('a waiting reply whose delivery was stopped is posted by the next start, after the reply ahead', { timeout: 8000 }, async t => {
+  const { state, consumer, sends, first, second, releaseFirstPart } = await acknowledgedSuccessor(t);
+  consumer.abortNativeWork();
+  const takeover = startAgain(state, consumer);
+  releaseFirstPart();
+  await Promise.all([first, second, takeover]);
+  assert.deepEqual(sends, ['101.1', 'answer 102']);
+  assert.equal(state.getMessage('102').state, 'replied');
+});
+
+const replyOutcomes = (state, id) => state.db.prepare("SELECT kind FROM receipts WHERE discord_id=? AND kind LIKE 'reply-%' ORDER BY id")
+  .all(id).map(row => row.kind);
+
+async function turnsUntil(predicate) {
+  for (let turn = 0; turn < 200 && !predicate(); turn += 1) await nextTurn();
+  assert.ok(predicate(), 'the expected state was not reached');
+}
+
+async function within(ms, predicate) {
+  const deadline = Date.now() + ms;
+  while (!predicate() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 5));
+}
+
+// 102 waits behind 101's held first part, and the acknowledgment watcher starts recovery for 102 as well. A disconnect
+// or the recovery deadline while 102 posts must leave it to its own delivery.
+for (const [route, channelId] of [['thread', '2000'], ['channel', '1000']]) {
+  for (const stop of ['disconnect', 'recovery deadline']) {
+    test(`${route}: a waiting reply has one deliverer, so a ${stop} while it posts records no unknown outcome`, { timeout: 8000 }, async t => {
+      const f = fixture(t);
+      await f.gateway.start(f.secret);
+      f.enableDelivery();
+      const transport = heldTransport(f.channels.get(channelId), { holdAnswer: true });
+      f.gateway.providers.codex.observe = async message => ({ text: message.id === '101' ? LONG : 'answer 102' });
+      const replyState = () => f.state.getMessage('102')?.state;
+      if (stop === 'recovery deadline') t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+      let whilePosting;
+      try {
+        f.gateway.boundMessage(f.message('101', channelId));
+        await turnsUntil(() => transport.requests.includes('101.1'));
+        f.gateway.boundMessage(f.message('102', channelId));
+        await turnsUntil(() => replyState() === 'reply_ready');
+        await f.gateway.acknowledgments.drain();
+        await nextTurn();
+        transport.releaseFirst();
+        await turnsUntil(() => transport.requests.includes('answer 102'));
+        assert.equal(replyState(), 'replying');
+        if (stop === 'disconnect') f.gateway.pauseConnection('fixture disconnect');
+        else t.mock.timers.tick(f.gateway.recoveryTimeoutMs + 10);
+        await nextTurn();
+        whilePosting = replyState();
+      } finally {
+        transport.releaseFirst();
+        transport.releaseAnswer();
+        if (stop === 'recovery deadline') t.mock.timers.reset();
+      }
+      await f.gateway.consumer.waitForNativeWork();
+      await Promise.allSettled([...f.gateway.inFlight]);
+      assert.equal(whilePosting, 'replying');
+      assert.equal(replyState(), 'replied');
+      assert.equal(replyOutcomes(f.state, '102').includes('reply-unknown'), false);
+      assert.deepEqual(transport.posted, ['101.1', '101.2', 'answer 102']);
+    });
+  }
+}
+
+// 101's first part is held on one route while 102 waits behind it, and a reply stored for 103 on the other route is
+// picked up by the acknowledgment watcher. With `storedSecond`, 102's reply is stored too, so recovery is the one
+// delivering it.
+async function otherRouteScenario(t, channelId, otherId, { storedSecond = false } = {}) {
+  const f = fixture(t);
+  await f.gateway.start(f.secret);
+  f.enableDelivery();
+  const transport = heldTransport(f.channels.get(channelId));
+  const other = heldTransport(f.channels.get(otherId));
+  const observing = Promise.withResolvers();
+  const stored = new Set(storedSecond ? ['102', '103'] : ['103']);
+  f.gateway.providers.codex.observe = async message => stored.has(message.id)
+    ? observing.promise : { text: message.id === '101' ? LONG : 'answer 102' };
+  const storeReply = async (id, text) => {
+    await waitForCondition(() => f.state.getMessage(id)?.state === 'submitted', 3000);
+    const binding = f.state.getBinding('1000');
+    const writer = new SurfaceState(f.state.dbPath);
+    try { writer.recordNativeReply({ provider: 'codex', nativeId: binding.nativeId, generation: binding.generation, messageId: id, text }); }
+    finally { writer.close(); }
+    await f.gateway.acknowledgments.drain();
+  };
+  let held;
+  try {
+    f.gateway.boundMessage(f.message('101', channelId));
+    await transport.firstSent;
+    f.gateway.boundMessage(f.message('102', channelId));
+    if (storedSecond) await storeReply('102', 'answer 102');
+    await waitForCondition(() => f.state.getMessage('102')?.state === 'reply_ready', 3000);
+    await f.gateway.acknowledgments.drain();
+    await nextTurn();
+    f.gateway.boundMessage(f.message('103', otherId));
+    await storeReply('103', 'stored answer 103');
+    await within(2000, () => other.posted.length > 0);
+    held = { first: [...transport.requests], other: [...other.posted] };
+  } finally {
+    transport.releaseFirst();
+    observing.resolve({ stopped: true });
+  }
+  await f.gateway.consumer.waitForNativeWork();
+  await Promise.allSettled([...f.gateway.inFlight]);
+  await within(3000, () => ['101', '102', '103'].every(id => f.state.getMessage(id)?.state === 'replied'));
+  return { f, transport, other, held };
+}
+
+for (const [route, channelId, otherId] of [['thread', '2000', '1000'], ['channel', '1000', '2000']]) {
+  for (const storedSecond of [false, true]) {
+    const waiting = storedSecond ? 'recovery\'s own reply waits behind the parts' : 'a second start of the waiting reply is left alone';
+    test(`${route}: a stored reply on the other route posts during the parts while ${waiting}`, { timeout: 8000 }, async t => {
+      const { f, transport, other, held } = await otherRouteScenario(t, channelId, otherId, { storedSecond });
+      assert.deepEqual(held, { first: ['101.1'], other: ['stored answer 103'] });
+      assert.deepEqual(transport.posted, ['101.1', '101.2', 'answer 102']);
+      assert.deepEqual(other.posted, ['stored answer 103']);
+      assert.deepEqual(['101', '102', '103'].map(id => f.state.getMessage(id).state), ['replied', 'replied', 'replied']);
+    });
+  }
+}
