@@ -612,7 +612,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
       startNativeWork(message, undefined, signal => deliverReply(message, result, signal));
   }
 
-  return { activeDeliveryPredecessors, abortNativeWork, deliverReply, deliverRetainedReply, handleMessage, handleStoredMessage, intakeMessage, issueTransportReceipt, processAccepted,
+  return { activeDeliveryPredecessors, abortNativeWork, deliverReply, deliverRetainedReply, handleMessage, handleStoredMessage, intakeMessage, issueTransportReceipt, launchReleased, processAccepted,
     observeResendApprovals, refreshNativeWorkChannel, recheckOwnerHolds, releaseAcknowledged, releaseHandledWithoutPost, releaseIntake, resumeSubmitted,
     replyRouteBusy: deliverReply.routeBusy, retryTownHallChild, waitForNativeWork, waitForReceipts,
     clearMissingTranscripts: () => clearMissingTranscripts(state), stopTranscriptSearch: () => transcriptSearch.close() };

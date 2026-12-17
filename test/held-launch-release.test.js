@@ -27,7 +27,8 @@ const STAGGERED_TEN_MINUTES = [750, 250, 1750, 250, 3750, 250, 7750, 250, 15750,
 // Message 101 on the parent session meets the chosen launch outcome. Every other message is submitted, except 111 on
 // the other session with otherResend: its first try loses the confirmation. With 'failing', every later try exits
 // before replying and the session's later messages cannot start either; with 'once', its later tries are submitted.
-async function setup(t, { outcome = 'ENOENT', otherResend = null, mockTimers = true } = {}) {
+// With heldFirstUncertain, 101's first try loses the confirmation. Every try of an earlyExit message exits before replying.
+async function setup(t, { outcome = 'ENOENT', otherResend = null, mockTimers = true, heldFirstUncertain = false, earlyExit = [] } = {}) {
   if (mockTimers) t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
   const { state, dir, db } = fixture();
   const stores = [state];
@@ -56,6 +57,10 @@ async function setup(t, { outcome = 'ENOENT', otherResend = null, mockTimers = t
   const provider = new CodexProvider({ command: app, root, run: (file, submission, options) => {
     const id = submission.text.match(/\[\[discord-surface:(\d+)\]\]/)[1];
     runs.push(id);
+    if (earlyExit.includes(id)) return { status: 'not_submitted', error: new Error('Codex app server closed before replying'), noAnswer: true };
+    if (heldFirstUncertain && id === HELD && runs.filter(run => run === id).length === 1) {
+      return { status: 'uncertain', error: new Error('fixture lost the confirmation') };
+    }
     if (otherResend && id === '111') {
       if (runs.filter(run => run === id).length === 1) return { status: 'uncertain', error: new Error('fixture lost the confirmation') };
       if (otherResend === 'once') return { status: 'submitted' };
@@ -68,7 +73,7 @@ async function setup(t, { outcome = 'ENOENT', otherResend = null, mockTimers = t
     return runCodex(file, submission, options);
   } });
   const client = {
-    user: { id: 'fixture-bot' }, on() {}, off() {}, async login() {}, async destroy() {},
+    application: { id: 'application' }, user: { id: 'fixture-bot' }, on() {}, off() {}, async login() {}, async destroy() {},
     channels: { fetch: async id => {
       const wait = lookupDelays.get(id);
       // A real delay: the mocked clock does not move by itself.
@@ -78,6 +83,7 @@ async function setup(t, { outcome = 'ENOENT', otherResend = null, mockTimers = t
   };
   const gatewayOptions = {
     state, stateDir: dir, logger: () => {}, client,
+    interactionFetch: async () => ({ ok: true, status: 204, body: { async cancel() {} } }),
     providers: { codex: {
       dispatch: provider.dispatch.bind(provider),
       dispatchCourier: async () => ({ status: 'submitted' }),
@@ -120,9 +126,9 @@ async function setup(t, { outcome = 'ENOENT', otherResend = null, mockTimers = t
     assert.ok(state.hasIntakeEvidence(id));
     await settle();
   }
-  // A recorded answer to a decision on the parent session, whose hand-off to the session is still owed.
-  function saveAnswer(id = HELD) {
-    const route = { guildId: GUILD, channelId: PARENT, binding: state.getBinding(PARENT) };
+  // A recorded answer to a decision, whose hand-off to the session is still owed.
+  function saveAnswer(id = HELD, channelId = PARENT) {
+    const route = { guildId: GUILD, channelId, binding: state.getBinding(channelId) };
     assert.equal(state.registerDecisionPresentation(presentation(state, route)).created, true);
     state.recordDecisionPresentationOutcome('presentation-1', 'sent', '100');
     assert.equal(state.admitDecisionClick(click(state, { ...route, interactionId: id, messageId: '100', actorId: 'operator-1' })).accepted, true);
@@ -362,4 +368,114 @@ test('only a trigger passes a release toward an attempt', () => {
     'src/discord/surface-consumer.js': 1,
     'src/discord/decision.ts': 1
   }, 'a caller that is not a trigger passes no release; a new trigger is added here with its reason');
+});
+
+// 101 on the parent session: its first try loses the confirmation, the operator approves the resend, and the wake's
+// attempt meets ENOENT. 102 then waits behind it, so the session's timer rechecks the held resend.
+async function holdApprovedResend(h) {
+  await h.start();
+  await h.offer(HELD);
+  await h.recover(HELD);
+  await h.offer('102');
+  assert.match(h.state.getMessage(HELD).error, /ENOENT/);
+  assert.equal(h.runsOf(HELD), 2);
+}
+
+test('a pass started only for a held resend tries no other session\'s answer: 15 failed tries in ten minutes, as on main', async t => {
+  const canonical = require('../src/decision-canonical');
+  const { encodeDecisionCustomId } = require('../src/discord-interaction');
+  const { canonicalRoute } = require('./decision-state-fixture');
+  let question;
+  t.mock.method(canonical, 'resolveCanonicalRoute', async ({ executable, stateRoot, environment }) =>
+    ({ replay: { executable, stateRoot, telegramRoot: environment.TELEGRAM_ROOT, environment } }));
+  t.mock.method(canonical, 'runCanonicalOperation', async (_route, operation, input) => {
+    if (operation === canonical.CANONICAL_OPERATIONS.SETTLE) return { status: 'complete', payload: { ok: true } };
+    const record = { qid: input.qid, question_generation: input.generation, target: question.target, answer: 'approve' };
+    return { status: 'complete', payload: { ok: true, ...record, operation: canonical.CANONICAL_OPERATIONS.READ, source: 'current',
+      evidence_name: 'answer.json', answer: record } };
+  });
+  const h = await setup(t, { heldFirstUncertain: true, earlyExit: ['111'] });
+  await holdApprovedResend(h);
+  const g = h.gateway;
+  question = presentation(h.state, { channelId: OTHER, binding: h.state.getBinding(OTHER), guildId: GUILD,
+    canonicalRoute: canonicalRoute(path.dirname(h.state.dbPath), '825'), content: 'Which option?' });
+  g.projectDecisionMessage = async () => {};
+  assert.equal(h.state.registerDecisionPresentation(question).created, true);
+  h.state.recordDecisionPresentationOutcome(question.presentationId, 'sent', '110');
+  await h.tick(250);
+  // The other session's button answer, whose every launch exits before the app server replies.
+  const result = await g.handleInteraction({ type: 3, id: '111', applicationId: 'application', guildId: GUILD, channelId: OTHER,
+    token: 'fixture', user: { id: 'operator-1' }, message: { id: '110' }, componentType: 2,
+    customId: encodeDecisionCustomId(question.presentationId, 0), createdTimestamp: Date.now() }, new AbortController().signal);
+  await h.settle();
+  assert.equal(result.accepted, true);
+  for (const gap of STAGGERED_TEN_MINUTES) await h.tick(gap);
+  t.diagnostic(JSON.stringify({ answerFailures: h.failedAttempts('111'), answerRuns: h.runsOf('111'), heldRuns: h.runsOf(HELD) }));
+  assert.equal(h.runsOf(HELD), 2);
+  assert.equal(h.failedAttempts('111'), 15);
+});
+
+test('with real timers, a pass started only for a held resend tries no other session\'s answer', async t => {
+  const h = await setup(t, { mockTimers: false, heldFirstUncertain: true, earlyExit: ['111'] });
+  await holdApprovedResend(h);
+  await realDelay(400);
+  h.saveAnswer('111', OTHER);
+  await h.gateway.startDecisionRecovery();
+  await h.settle();
+  await realDelay(1800);
+  await h.settle();
+  t.diagnostic(JSON.stringify({ answerFailures: h.failedAttempts('111'), heldRuns: h.runsOf(HELD) }));
+  // The answer's own first try and its timed retry a second later.
+  assert.equal(h.failedAttempts('111'), 2);
+  assert.equal(h.runsOf(HELD), 2);
+});
+
+test('a pass with no release does nothing for held messages alone, and runs as before when one is not held', async t => {
+  const h = await setup(t);
+  await holdFirstAttempt(h, 'plain message');
+  const g = h.gateway;
+  assert.equal(h.state.acceptDiscordMessage({ id: '112', guildId: GUILD, channelId: OTHER, authorId: 'operator-1', isBot: false,
+    content: 'test 112', attachments: [] }, { ready: true }).accepted, true);
+  const startDecisionRecovery = g.startDecisionRecovery.bind(g);
+  let decisionRecoveries = 0;
+  g.startDecisionRecovery = (...args) => {
+    decisionRecoveries += 1;
+    return startDecisionRecovery(...args);
+  };
+  await g.reconcilePending(undefined, { allowPaused: true, messageIds: [HELD] });
+  await h.settle();
+  assert.equal(decisionRecoveries, 0, 'a pass for held messages alone starts no recovery of decisions');
+  assert.deepEqual([HELD, '112'].map(h.runsOf), [1, 0]);
+  await g.reconcilePending(undefined, { allowPaused: true, messageIds: [HELD, '112'] });
+  await h.settle();
+  assert.equal(decisionRecoveries, 1);
+  assert.deepEqual([HELD, '112'].map(h.runsOf), [1, 1]);
+  assert.notEqual(h.state.getMessage('112').state, MESSAGE_STATES.ACCEPTED);
+  assert.equal(h.state.getMessage(HELD).state, MESSAGE_STATES.ACCEPTED);
+});
+
+test('a reconnect whose recovery throws is run again by a timer that carries no release', async t => {
+  const h = await setup(t);
+  await holdFirstAttempt(h, 'plain message');
+  const g = h.gateway;
+  const beginReconnectRecovery = g.beginReconnectRecovery.bind(g);
+  let reconnectRuns = 0;
+  g.beginReconnectRecovery = (...args) => {
+    reconnectRuns += 1;
+    return beginReconnectRecovery(...args);
+  };
+  let failOnce = true;
+  g.onReady = () => {
+    if (!failOnce) return;
+    failOnce = false;
+    throw new Error('fixture failure after the reconnect pass');
+  };
+  await h.reconnect();
+  assert.equal(h.runsOf(HELD), 2, 'the reconnect releases one attempt before its recovery throws');
+  await h.tick(1000);
+  assert.equal(reconnectRuns, 2, 'the hand-off ran the reconnect recovery again');
+  assert.equal(g.transportReady, true);
+  assert.equal(h.runsOf(HELD), 2, 'the run the timer starts carries no release');
+  await h.reconnect();
+  assert.equal(h.runsOf(HELD), 3);
 });
