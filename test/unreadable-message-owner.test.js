@@ -31,7 +31,8 @@ test('strict message reads are inventoried before they can enter a shared proces
     'discord/courier-pickup-deadline.js': 1,
     'discord/decision.ts': 1,
     'discord/lifecycle.js': 1,
-    'discord/not-submitted-follow-up.js': 3,
+    // The launch hold reads only the row's state, and a row it cannot read stays held.
+    'discord/not-submitted-follow-up.js': 4,
     'discord/outbound-delivery.js': 3,
     'discord/owner-admission.js': 1,
     'discord/reply-delivery.js': 6,
