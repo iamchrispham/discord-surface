@@ -73,9 +73,7 @@ export function runCodex(command: string, submission: CodexQueueSubmission, opti
       child = spawn(command, APP_SERVER_ARGS, { cwd: options.cwd, env: options.env || process.env, detached: true });
     } catch (error) {
       // Some launch errors are thrown before spawn returns a child.
-      const result = options.reportLastingSpawnFailure && lastingSpawnFailure(error);
-      if (result) return resolve(result);
-      throw error;
+      return resolve((options.reportLastingSpawnFailure && lastingSpawnFailure(error)) || notSubmitted(error, true));
     }
     const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     // Once the queue request is on stdin, only a reply can say whether it was queued.
@@ -91,7 +89,7 @@ export function runCodex(command: string, submission: CodexQueueSubmission, opti
       outcome = result;
       clearTimeout(deadline);
       options.signal?.removeEventListener('abort', onAbort);
-      child.stdin.end();
+      child.stdin?.end();
       if (!closed && child.pid !== undefined) {
         if (stop) signalGroup(child.pid, stop);
         killTimer = setTimeout(() => signalGroup(child.pid, 'SIGKILL'), EXIT_GRACE_MS);
@@ -136,6 +134,8 @@ export function runCodex(command: string, submission: CodexQueueSubmission, opti
     });
     // After close the group id may be reused, so no signal goes out after it.
     child.once('close', () => { closed = true; clearTimeout(killTimer); });
+    // Out of descriptors, Node returns a child with no pipes and reports the error on the next tick.
+    if (!child.stdin) return;
     child.stdin.on('error', error => fail(error, true));
     child.stderr.setEncoding('utf8');
     child.stderr.on('data', (chunk: string) => {
