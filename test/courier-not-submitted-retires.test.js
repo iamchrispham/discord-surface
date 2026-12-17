@@ -5,12 +5,17 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { performance } = require('node:perf_hooks');
+const { setImmediate: turn } = require('node:timers/promises');
+const { ChannelType } = require('discord.js');
+const { recordNativeAcknowledgment } = require('../src/acknowledgment');
 const { recoverCourier } = require('../src/cli');
 const { createSurfaceConsumer, DiscordGateway } = require('../src/discord');
 const { CodexProvider, runCodex } = require('../src/native');
 const { COURIER_OUTCOMES, COURIER_RECEIPT_KINDS, MESSAGE_STATES, SurfaceState } = require('../src/state');
 const { COURIER_OUTCOME_REASONS, COURIER_RECOVERY_TRIGGERS } = require('../src/state/courier-route');
-const { COURIER_NATIVE, RECIPIENT_THREAD, consumerFor, fixture, humanMessage, preparedInput } = require('./courier-route-fixture');
+const { createWatcherNotice, encodeWatcherNotice } = require('../src/watcher-notice');
+const { COURIER_NATIVE, PARENT_NATIVE, RECIPIENT_THREAD, TOKEN, consumerFor, fixture, humanMessage, preparedInput } =
+  require('./courier-route-fixture');
 const { CHILD_SELF_EXIT_MS, CHILD_TEST_TIMEOUT_MS } = require('./child-process-limits');
 const { createWatcherFixture, retirementReceipts } = require('./helpers/watcher-retired-recovery.cjs');
 
@@ -319,4 +324,228 @@ test('when the cause repeats on the parent route, a refusal at initialize ends t
   assert.equal(f.state.getMessage('9010').state, MESSAGE_STATES.DISPATCH_FAILED);
   assert.equal(sends[0], `This message was not delivered: ${INITIALIZE_REFUSED}. It will not be tried again. Send it again to retry.`);
   assert.deepEqual(parentCalls, ['9010']);
+});
+
+test('after a retirement, a lasting parent launch failure is not tried again on an ordinary pass and each release makes one attempt',
+  { timeout: 5_000 }, async t => {
+    const f = fixture(t, { includeInitialAgent: false });
+    humanMessage(f, '9010', 'first');
+    const lasting = () => ({ status: COURIER_OUTCOMES.NOT_SUBMITTED, noAnswer: true, appServerStartFailed: true,
+      error: Object.assign(new Error('spawn codex ENOENT'), { code: 'ENOENT' }) });
+    const answers = [lasting, lasting, () => ({ status: COURIER_OUTCOMES.SUBMITTED })];
+    const { gateway, parentCalls, live } = gatewayWithParent(t, f, () => answers.shift()());
+    const settle = async () => {
+      for (let n = 0; n < 6; n++) {
+        await turn();
+        await gateway.consumer.waitForNativeWork();
+        await gateway.consumer.waitForReceipts();
+      }
+    };
+    await gateway.consumer.processAccepted(live('9010'), null, { awaitDispatchOutcome: true });
+    await settle();
+    await gateway.reconcilePending(null, { messageIds: ['9010'] });
+    await settle();
+    assert.deepEqual(parentCalls, ['9010'], 'an ordinary pass tried the held launch again');
+    await gateway.reconcilePending(null, { launchRelease: true });
+    await settle();
+    assert.deepEqual(parentCalls, ['9010', '9010']);
+    await gateway.reconcilePending(null, { launchRelease: true });
+    await settle();
+    assert.deepEqual(parentCalls, ['9010', '9010', '9010']);
+    assert.equal(f.state.getMessage('9010').state, MESSAGE_STATES.REPLIED);
+  });
+
+const refusedAtInitialize = () => ({ status: COURIER_OUTCOMES.NOT_SUBMITTED, refused: true, beforeWrite: true,
+  error: new Error(INITIALIZE_REFUSED) });
+
+function threadChannel(posts = []) {
+  return {
+    id: '2000', type: ChannelType.PublicThread, guildId: '100', isThread: () => true, parentId: '1000',
+    permissionsFor: () => ({ has: () => true }), messages: { fetch: async () => ({ react: async () => {} }) },
+    send: async payload => { posts.push(payload.content); return { id: `post-${posts.length}` }; }
+  };
+}
+
+// A Gateway over the watcher fixture whose courier refuses its first request at initialize and queues every later one.
+function watcherGateway(t, f, { lookups = [], fetchHistory = async () => [] } = {}) {
+  const courier = [];
+  const parent = [];
+  const channel = threadChannel();
+  const gateway = new DiscordGateway({
+    state: f.state, stateDir: f.dir, courierRoute: { routeId: f.route.routeId }, fetchHistory,
+    client: { user: { id: '1234' }, channels: { fetch: async key => { lookups.push(key); return channel; } }, on() {}, off() {}, async destroy() {} },
+    providers: { codex: {
+      dispatchCourier: async envelope => {
+        courier.push(envelope.messageId);
+        return courier.length === 1 ? refusedAtInitialize() : { status: COURIER_OUTCOMES.SUBMITTED };
+      },
+      dispatch: async message => { parent.push(message.id); return { status: COURIER_OUTCOMES.SUBMITTED }; },
+      observe: async () => ({ stopped: true })
+    } }
+  });
+  gateway.ready = gateway.started = gateway.transportReady = true;
+  const settle = async () => {
+    for (let n = 0; n < 12; n++) {
+      await turn();
+      await gateway.recoveryPromise;
+      await gateway.consumer.waitForNativeWork();
+      await gateway.consumer.waitForReceipts();
+    }
+  };
+  return { gateway, courier, parent, channel, settle };
+}
+
+const dispatchClaims = (state, id) => state.listReceiptsOfKind('dispatching', undefined, id).length;
+const courierCommand = (id, attemptId) => `discord-surface recover --courier-message-id ${id} --courier-attempt-id ${attemptId}`;
+
+test('a retired watcher notice held for explicit recovery takes no new claim or lookup while a later message waits, and its recovery opens one successor',
+  { timeout: 10_000 }, async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+    const { f, message } = createWatcherFixture(t);
+    const id = message.id;
+    const lookups = [];
+    const { gateway, courier, parent, settle } = watcherGateway(t, f, { lookups });
+    try {
+      await gateway.consumer.processAccepted(message, undefined, { continueUntilFinal: false, awaitDispatchOutcome: true });
+      await settle();
+      gateway.consumer.processAccepted(humanMessage(f, '9021', 'later')).catch(() => {});
+      await settle();
+      for (const seconds of [1, 2, 4, 8, 16, 32, 60, 60, 60]) {
+        t.mock.timers.tick(seconds * 1000);
+        await settle();
+      }
+      const first = f.state.getCourierAttempt(id).attempt.attemptId;
+      assert.deepEqual({ claims: dispatchClaims(f.state, id), lookups: lookups.length, courier, later: f.state.getMessage('9021').state },
+        { claims: 1, lookups: 0, courier: [id], later: MESSAGE_STATES.ACCEPTED });
+      assert.equal(f.state.statusHistory().heldSessions.find(row => row.messageId === id).endsWith, courierCommand(id, first));
+
+      f.state.recoverCourierAttempt(id, first);
+      await gateway.consumer.processAccepted(f.state.getMessage(id), undefined, { continueUntilFinal: false, awaitDispatchOutcome: true });
+      // The successor's pickup deadline holds its work open on the mocked clock, so only turns pass here.
+      for (let n = 0; n < 12; n++) await turn();
+      assert.equal(f.state.getCourierAttempt(id).attempt.predecessorAttemptId, first);
+      assert.deepEqual({ claims: dispatchClaims(f.state, id), courier }, { claims: 2, courier: [id, id] });
+
+      recordNativeAcknowledgment(f.state, { provider: 'codex', messageId: id, nativeId: PARENT_NATIVE, generation: f.binding.generation });
+      gateway.consumer.releaseAcknowledged(id);
+      for (let n = 0; n < 24 && courier.length < 3; n++) await turn();
+      assert.deepEqual(courier, [id, id, '9021']);
+      assert.deepEqual(parent, []);
+    } finally {
+      await gateway.stop();
+      t.mock.timers.reset();
+    }
+  });
+
+test('a signed watcher notice from the Gateway listener that the courier refuses at initialize records one claim and its real cause',
+  { timeout: 6_000 }, async t => {
+    const f = fixture(t, { includeInitialAgent: false });
+    f.state.setBindingReadiness('1000', 'ready');
+    const armKey = 'listener-613';
+    f.state.armWatcherNotice({ armKey, parentChannelId: '1000', childChannelId: '2000', provider: 'codex', nativeId: PARENT_NATIVE,
+      generation: f.binding.generation, caller: { harness: 'codex', sessionId: PARENT_NATIVE, threadId: PARENT_NATIVE } });
+    const packet = createWatcherNotice({ armKey, triggerKey: 'trigger-613', source: { ...f.route.target, channelId: '1000' },
+      target: f.route.target, text: 'done' });
+    const event = { id: '9010', guildId: '100', channelId: '2000', type: 0, author: { id: 'watcher-bot', bot: true },
+      channel: threadChannel(), content: encodeWatcherNotice(packet, TOKEN), attachments: [] };
+    const { gateway, courier, parent } = watcherGateway(t, f, { fetchHistory: async () => [event] });
+    gateway.discordToken = TOKEN;
+    try {
+      gateway.boundMessage(event);
+      await Promise.allSettled([...gateway.inFlight]);
+      await gateway.consumer.waitForNativeWork();
+      await gateway.consumer.waitForReceipts();
+      await turn();
+      const stored = f.state.getMessage('9010');
+      const { attempt, outcome } = f.state.getCourierAttempt('9010');
+      assert.ok(stored.watcherNotice);
+      assert.deepEqual({ state: stored.state, claims: dispatchClaims(f.state, '9010'), error: stored.error, cause: outcome.error, courier, parent },
+        { state: MESSAGE_STATES.ACCEPTED, claims: 1, error: 'courier dispatch not_submitted', cause: INITIALIZE_REFUSED,
+          courier: ['9010'], parent: [] });
+      assert.equal(f.state.statusHistory().heldSessions.find(row => row.messageId === '9010').endsWith,
+        courierCommand('9010', attempt.attemptId));
+    } finally {
+      await gateway.stop();
+    }
+  });
+
+function heldRecord(t, restart) {
+  const f = fixture(t, { includeInitialAgent: false });
+  const message = humanMessage(f, '9010', 'older record');
+  assert.equal(f.state.claimDispatch('9010').claimed, true);
+  const claim = f.state.beginCourierAttempt('9010', preparedInput(f, message));
+  f.state.recordCourierOutcome('9010', claim.attempt.attemptId, COURIER_OUTCOMES.NOT_SUBMITTED);
+  if (restart) {
+    f.state.close();
+    f.replaceState(new SurfaceState(f.dbPath));
+    f.state.recoverAfterRestart();
+  } else {
+    f.state.markNotSubmitted('9010', new Error('courier dispatch not_submitted'));
+  }
+  return { f, attemptId: claim.attempt.attemptId };
+}
+
+for (const restart of [false, true]) {
+  test(`status names the courier recovery command for a message its unretired courier attempt holds, ${restart ? 'after a restart' : 'while the Gateway runs'}`,
+    t => {
+      const { f, attemptId } = heldRecord(t, restart);
+      const hold = f.state.statusHistory().heldSessions.find(row => row.messageId === '9010');
+      assert.deepEqual({ reason: hold.reason, endsWith: hold.endsWith }, { reason: 'not_submitted', endsWith: courierCommand('9010', attemptId) });
+    });
+}
+
+test('status keeps the route command for a retired courier attempt whose parent attempt then failed', t => {
+  const f = fixture(t, { includeInitialAgent: false });
+  const message = humanMessage(f, '9010', 'retired then parent failed');
+  assert.equal(f.state.claimDispatch('9010').claimed, true);
+  const claim = f.state.beginCourierAttempt('9010', preparedInput(f, message));
+  f.state.recordCourierOutcome('9010', claim.attempt.attemptId, COURIER_OUTCOMES.NOT_SUBMITTED,
+    { reason: COURIER_OUTCOME_REASONS.ENDED_BEFORE_QUEUE_SUBMISSION });
+  f.state.markNotSubmitted('9010', new Error('courier dispatch not_submitted'));
+  assert.equal(f.state.claimDispatch('9010').claimed, true);
+  f.state.markNotSubmitted('9010', new Error('Codex app server did not reply within 30000 ms'));
+  const hold = f.state.statusHistory().heldSessions.find(row => row.messageId === '9010');
+  assert.deepEqual({ reason: hold.reason, endsWith: hold.endsWith }, { reason: 'not_submitted', endsWith: 'discord-surface recover --intake-channel-id 1000' });
+});
+
+test('a record with a guard reason and a boundary reason is neither retired automatically nor recovered explicitly', t => {
+  const f = fixture(t, { includeInitialAgent: false });
+  const message = humanMessage(f, '9010', 'mixed record');
+  assert.equal(f.state.claimDispatch('9010').claimed, true);
+  const claim = f.state.beginCourierAttempt('9010', preparedInput(f, message));
+  f.state.recordCourierOutcome('9010', claim.attempt.attemptId, COURIER_OUTCOMES.NOT_SUBMITTED, {
+    reason: COURIER_OUTCOME_REASONS.QUEUE_SUBMISSION_REFUSED, guardReason: 'courier forwarding authorization held'
+  });
+  f.state.markNotSubmitted('9010', new Error('courier dispatch not_submitted'));
+  assert.deepEqual(retirementReceipts(f.state, '9010'), []);
+  assert.throws(() => f.state.recoverCourierAttempt('9010', claim.attempt.attemptId), /courier recovery refused: not_submitted/);
+});
+
+test('a store read that fails right after the retirement leaves the caller with the outcome of the work it awaited', { timeout: 5_000 }, async t => {
+  const f = fixture(t, { includeInitialAgent: false });
+  humanMessage(f, '9010', 'one');
+  const parentCalls = [];
+  const replies = [];
+  const gateway = gatewayFor(t, f, async () => ({ status: COURIER_OUTCOMES.NOT_SUBMITTED, error: new Error('courier unavailable') }),
+    { parentCalls, replies });
+  const read = f.state.getCourierAttempt.bind(f.state);
+  let failed = false;
+  f.state.getCourierAttempt = (...args) => {
+    if (!failed && retirementReceipts(f.state, '9010').length && f.state.getMessage('9010').state === MESSAGE_STATES.ACCEPTED) {
+      failed = true;
+      throw new Error('transient read');
+    }
+    return read(...args);
+  };
+  const outcome = await gateway.processAccepted(f.state.getMessage('9010'), null, { awaitDispatchOutcome: true });
+  await gateway.waitForNativeWork();
+  f.state.getCourierAttempt = read;
+  assert.equal(failed, true);
+  const delivered = f.state.getMessage('9010').state === MESSAGE_STATES.REPLIED;
+  assert.equal(outcome.status, delivered ? COURIER_OUTCOMES.SUBMITTED : COURIER_OUTCOMES.NOT_SUBMITTED);
+  if (!delivered) {
+    await gateway.processAccepted(f.state.getMessage('9010'));
+    await until(replied(f, ['9010']), 'the next pass to deliver', 3_000);
+  }
+  assert.deepEqual({ parentCalls, replies }, { parentCalls: ['9010'], replies: ['9010'] });
 });

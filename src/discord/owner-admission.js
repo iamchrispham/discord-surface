@@ -58,7 +58,8 @@ function createOwnerAdmission({ state, compareDiscordIds, holdsDispatch = null, 
     return Boolean(latest && latest.state === MESSAGE_STATES.ACCEPTED &&
       !hasCurrentNativeAcknowledgment(latest) && attempt &&
       (state.hasCourierForwardClaim?.(messageId) ||
-        !state.hasRetiredCourierAttempt?.(messageId, attempt.attempt.receiptId)));
+        !state.hasRetiredCourierAttempt?.(messageId, attempt.attempt.receiptId) ||
+        state.awaitsExplicitCourierRecovery?.(latest)));
   }
 
   function retiredCourierCustodyHeld(messageId) {
@@ -273,7 +274,8 @@ function createOwnerAdmission({ state, compareDiscordIds, holdsDispatch = null, 
     if (!head || !waiting || waiting.recovery || !onSettledPredecessor) return;
     const message = blockingEarlierOwnerMessage(head, { earliest: true })?.message;
     if (message?.state !== MESSAGE_STATES.ACCEPTED || nativeWork.has(message.id) ||
-      !state.listReceiptsOfKind(COURIER_RECEIPT_KINDS.RECONCILED_NOT_SUBMITTED, undefined, message.id).length) return;
+      !state.listReceiptsOfKind(COURIER_RECEIPT_KINDS.RECONCILED_NOT_SUBMITTED, undefined, message.id).length ||
+      state.awaitsExplicitCourierRecovery?.(message)) return;
     const binding = state.currentMessageBinding(message);
     if (!binding.current || !binding.ready || hasCurrentNativeAcknowledgment(message)) return;
     return recoverWaitingPredecessor(ownerKey, waiting, message.id);

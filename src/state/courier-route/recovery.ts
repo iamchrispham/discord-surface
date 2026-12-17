@@ -81,6 +81,14 @@ function needsRetryConfirmation(state: RecoveryState, message: CourierMessage, a
     !retiredByRecovery(state, message.id, Number(attempt.attempt.receiptId), attempt.attempt.attemptId, COURIER_RECOVERY_TRIGGERS.EXPLICIT));
 }
 
+// Takes the stored message: the event a listener receives does not carry the watcher notice.
+export function awaitsExplicitCourierRecovery(state: RecoveryState, message: CourierMessage | null | undefined): boolean {
+  const latest = message?.watcherNotice ? state.getCourierAttempt(message.id) : null;
+  return Boolean(latest && message &&
+    retiredByRecovery(state, message.id, Number(latest.attempt.receiptId), latest.attempt.attemptId) &&
+    needsRetryConfirmation(state, message, latest));
+}
+
 const QUEUE_BOUNDARY_REASONS: ReadonlySet<unknown> = new Set([
   COURIER_OUTCOME_REASONS.STOPPED_BEFORE_QUEUE_SUBMISSION,
   COURIER_OUTCOME_REASONS.ENDED_BEFORE_QUEUE_SUBMISSION,
@@ -96,8 +104,10 @@ function notSubmittedSinceAttempt(deps: CourierDependencies, state: RecoveryStat
       .get(deps.DISPATCH_CLAIM_RECEIPT, messageId, Number(attempt.attempt.receiptId));
 }
 
+// Guard evidence is judged by the guard classifier alone, so a boundary reason beside it is malformed.
 function endedAtQueueBoundary(deps: CourierDependencies, state: RecoveryState, messageId: string, attempt: CourierAttemptRecord): boolean {
-  return QUEUE_BOUNDARY_REASONS.has(attempt.outcome?.reason) && notSubmittedSinceAttempt(deps, state, messageId, attempt);
+  return QUEUE_BOUNDARY_REASONS.has(attempt.outcome?.reason) && attempt.outcome?.guardReason == null &&
+    notSubmittedSinceAttempt(deps, state, messageId, attempt);
 }
 
 // Outcomes recorded before reasons were stored. Only explicit recovery frees them.

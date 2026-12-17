@@ -896,6 +896,10 @@ class SurfaceState {
     return courierRouteHandlers.retireStoppedCourierAttempt(this, ...args);
   }
 
+  awaitsExplicitCourierRecovery(message) {
+    return courierRouteHandlers.awaitsExplicitCourierRecovery(this, message);
+  }
+
   getCourierDeliveryStatus(...args) {
     return courierRouteHandlers.getCourierDeliveryStatus(this, ...args);
   }

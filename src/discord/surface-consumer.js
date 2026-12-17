@@ -322,13 +322,14 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     return retryRetiredCourierWork(message, signal, options, startAccepted);
   }
 
-  // An unreadable store leaves the message for the next pass.
-  function retiredForParent(message, outcome) {
-    if (outcome?.status !== COURIER_OUTCOMES.NOT_SUBMITTED || isCodexWatcherNotice(message)) return false;
+  // `stored` is the queued row, since a listener's event does not carry the watcher notice. An unreadable store leaves the
+  // message for the next pass.
+  function retiredForParent(stored, outcome) {
+    if (outcome?.status !== COURIER_OUTCOMES.NOT_SUBMITTED || isCodexWatcherNotice(stored)) return false;
     try {
-      const latest = state.getCourierAttempt(message.id);
-      return Boolean(latest && state.hasRetiredCourierAttempt(message.id, latest.attempt.receiptId) &&
-        readWorkMessage(message.id).message?.state === MESSAGE_STATES.ACCEPTED);
+      const latest = state.getCourierAttempt(stored.id);
+      return Boolean(latest && state.hasRetiredCourierAttempt(stored.id, latest.attempt.receiptId) &&
+        readWorkMessage(stored.id).message?.state === MESSAGE_STATES.ACCEPTED);
     } catch {
       return false;
     }
@@ -433,11 +434,12 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
             ...(dispatch ? { dispatch } : {}),
             onSubmitted
           }, outcome => {
-            // The sender hears the parent's outcome, not the retired courier attempt's.
-            if (!selected || !retiredForParent(message, outcome)) settleOutcome(outcome);
+            // The work's own end reports a courier attempt not submitted, so a caller hears the parent's outcome when it
+            // delivers, and no store read here can report otherwise.
+            if (!selected || outcome?.status !== COURIER_OUTCOMES.NOT_SUBMITTED || isCodexWatcherNotice(durable)) settleOutcome(outcome);
           });
           if (await pickupDeadline?.shouldDispatchParent()) {
-            if (isCodexWatcherNotice(message)) {
+            if (isCodexWatcherNotice(durable)) {
               result = {
                 status: COURIER_OUTCOMES.NOT_SUBMITTED,
                 message: readWorkMessage(message.id).message,
@@ -448,7 +450,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
                 signal: taskSignal, stopSignal, continueUntilFinal, repeatOffer: true, onProviderDispatch
               });
             }
-          } else if (selected && !taskSignal.aborted && retiredForParent(message, result)) {
+          } else if (selected && !taskSignal.aborted && retiredForParent(durable, result)) {
             // The courier never queued it, so no repeat offer. The parent's outcome holds the session again if needed.
             ownerEntry.dispatchBlocked = false;
             result = await dispatchParent(message, ownerEntry, refreshDispatchBlock, {
@@ -617,7 +619,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
             continueUntilFinal
           });
           if (await pickupDeadline?.shouldDispatchParent()) {
-            if (isCodexWatcherNotice(message)) {
+            if (isCodexWatcherNotice(ownerEntry.queueMessage)) {
               result = {
                 status: COURIER_OUTCOMES.NOT_SUBMITTED,
                 message: readWorkMessage(message.id).message,
