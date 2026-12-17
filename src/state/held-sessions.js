@@ -45,7 +45,8 @@ function holdDetails(state, message, notSubmitted) {
 }
 
 // Status already loads the unresolved rows. Do not read completed history to count the queue behind a hold.
-function listHeldSessions(state, messages, notSubmitted, decoded, compareDiscordIds) {
+// The same pass gives a peer sender the facts status shows: a hold of its own, or waiting behind another.
+function walkHeldSessions(state, messages, notSubmitted, decoded, compareDiscordIds) {
   const heldByMessage = new Map(notSubmitted.map(hold => [hold.messageId, hold]));
   const sessions = new Map();
   for (const message of messages) {
@@ -61,6 +62,7 @@ function listHeldSessions(state, messages, notSubmitted, decoded, compareDiscord
     sessions.set(key, rows);
   }
   const result = [];
+  const deliveryHolds = new Map();
   for (const rows of sessions.values()) {
     const precedes = (a, b) => isDiscordId(a.id) && isDiscordId(b.id)
       ? compareDiscordIds(a.id, b.id) : a.createdAt.localeCompare(b.createdAt);
@@ -71,8 +73,11 @@ function listHeldSessions(state, messages, notSubmitted, decoded, compareDiscord
       const deliveryChannelId = deliveryRouteId(message);
       const threadHold = threadHolds.get(deliveryChannelId);
       const predecessor = sessionHold || threadHold;
-      if (predecessor && message.state === MESSAGE_STATES.ACCEPTED) predecessor.waiting++;
-      if (!hold || (hold.reason === HOLD_REASON.THREAD && threadHold)) continue;
+      const behind = Boolean(predecessor) && message.state === MESSAGE_STATES.ACCEPTED;
+      if (behind) predecessor.waiting++;
+      const listed = Boolean(hold) && !(hold.reason === HOLD_REASON.THREAD && threadHold);
+      deliveryHolds.set(message.id, { reason: listed ? hold.reason : null, behind });
+      if (!listed) continue;
       const entry = {
         provider: message.provider, nativeId: message.nativeId, generation: message.generation,
         messageId: message.id, channelId: message.channelId, deliveryChannelId, ...hold, waiting: 0
@@ -82,7 +87,11 @@ function listHeldSessions(state, messages, notSubmitted, decoded, compareDiscord
       else sessionHold ??= entry;
     }
   }
-  return result;
+  return { heldSessions: result, deliveryHolds };
 }
 
-module.exports = { HOLD_ENDINGS, listHeldSessions };
+function listHeldSessions(...args) {
+  return walkHeldSessions(...args).heldSessions;
+}
+
+module.exports = { HOLD_ENDINGS, HOLD_REASON, listHeldSessions, walkHeldSessions };
