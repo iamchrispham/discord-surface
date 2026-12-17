@@ -18,15 +18,11 @@ const FORWARDED_CONTENT_MAX_LENGTH = 10000;
 const FORWARD_REFERENCE_TYPE = 1;
 const SNOWFLAKE = /^[0-9]{1,20}$/;
 
-// Counted as a Claude event carries it, quoted twice, so escape-dense text cannot push the event past the listener's
-// limit. Plain text keeps its own length.
-const quotedLength = (text: string): number => JSON.stringify(JSON.stringify(text)).length - 6;
-
 type Fields = Record<string, unknown>;
 
 const isRecord = (value: unknown): value is Fields => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 
-function snapshotList(value: unknown): unknown[] {
+function valuesOf(value: unknown): unknown[] {
   if (Array.isArray(value)) return value;
   if (isRecord(value) && typeof value.values === 'function') {
     try { return [...(value as { values(): Iterable<unknown> }).values()]; } catch { return []; }
@@ -37,7 +33,7 @@ function snapshotList(value: unknown): unknown[] {
 export function isForwardedMessage(message: unknown): boolean {
   if (!isRecord(message)) return false;
   const reference = message.reference;
-  return (isRecord(reference) && reference.type === FORWARD_REFERENCE_TYPE) || snapshotList(message.messageSnapshots).length > 0;
+  return (isRecord(reference) && reference.type === FORWARD_REFERENCE_TYPE) || valuesOf(message.messageSnapshots).length > 0;
 }
 
 function material(messageId: unknown, channelId: unknown, guildId: unknown, content: unknown, attachments: unknown,
@@ -58,7 +54,7 @@ export function forwardedFromDiscordMessage(message: unknown): Fields | undefine
   if (!isForwardedMessage(message)) return undefined;
   const { reference, messageSnapshots } = message as Fields;
   const source = isRecord(reference) ? reference : {};
-  const snapshots = snapshotList(messageSnapshots);
+  const snapshots = valuesOf(messageSnapshots);
   const first = isRecord(snapshots[0]) ? snapshots[0] : {};
   return material(source.messageId, source.channelId, source.guildId, first.content,
     discordAttachmentInputs(first.attachments), snapshots.length);
@@ -99,6 +95,12 @@ export function captureForwarded(message: unknown, fromRaw?: Fields): Fields | u
   return copy;
 }
 
+// A history page, as the library returns it, before its messages wait behind one another's intake.
+export function captureForwardedPage<Page>(page: Page): Page {
+  for (const message of valuesOf(page)) captureForwarded(message);
+  return page;
+}
+
 function sourceId(value: unknown, name: string): string | null {
   if (value === undefined || value === null) return null;
   if (typeof value !== 'string' || !SNOWFLAKE.test(value)) throw new TypeError(`forwarded ${name} is invalid`);
@@ -109,7 +111,7 @@ function sourceId(value: unknown, name: string): string | null {
 export function normalizeForwardedMessage(value: unknown): ForwardedMessage | null {
   if (value === undefined || value === null) return null;
   if (!isRecord(value)) throw new TypeError('forwarded message must be an object');
-  if (typeof value.content !== 'string' || quotedLength(value.content) > FORWARDED_CONTENT_MAX_LENGTH) {
+  if (typeof value.content !== 'string' || value.content.length > FORWARDED_CONTENT_MAX_LENGTH) {
     throw new TypeError('forwarded content is invalid');
   }
   const omitted = value.omittedSnapshots ?? 0;

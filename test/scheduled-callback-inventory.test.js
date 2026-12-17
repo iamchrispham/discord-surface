@@ -327,7 +327,6 @@ const GUARDED_SITES = {
   'Discord message discovery': 'the next discovery poll can wake the parent while live intake continues',
   'Discord message handoff scheduling': 'the durable pending handoff remains visible to the poll',
   'Discord message refusal wake': 'discovery can wake the saved refusal again',
-  'Discord raw packet': 'a forward whose packet copy failed is copied from its message when the message listener runs',
   'Discord reconnect readiness report': 'the ready epoch and reconnect recovery proceed independently',
   'Discord reconnect discovery request': 'generation discovery can still run on the poll',
   'Discord shard disconnect report': 'transport pausing and final-close handling proceed independently',

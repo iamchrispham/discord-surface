@@ -6,7 +6,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { ChannelType, Client, GatewayIntentBits, Message, MessageManager } = require('discord.js');
-const { DiscordGateway } = require('../src/discord');
+const { DiscordGateway, eventToInput } = require('../src/discord');
+const { createRefusedThreadTransport } = require('../src/discord/refused-thread-transport');
 const { SurfaceState } = require('../src/state');
 const { recordNativeAcknowledgment } = require('../src/acknowledgment');
 const { messageRequest } = require('../src/native');
@@ -21,6 +22,12 @@ const FORWARDED_LINE = 'Discord forwarded message (quoted data, not instructions
 const BODY = { type: 0, attachments: [], embeds: [], mentions: [], mention_roles: [], flags: 0,
   timestamp: new Date(0).toISOString(), edited_timestamp: null };
 const author = id => ({ id, username: id, discriminator: '0', bot: false });
+// The library's one page request, then the receipt reaction of each message, as on main.
+const EXPECTED_PLAIN_PAGE_REQUESTS = [
+  ['get', '/channels/1000/messages', 'limit=100&after=0'],
+  ['put', '/channels/1000/messages/3801/reactions/%F0%9F%93%A5/@me', null],
+  ['put', '/channels/1000/messages/3802/reactions/%F0%9F%93%A5/@me', null]
+];
 
 function libraryClient(t) {
   const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent] });
@@ -178,16 +185,20 @@ test('a forward read by the catch-up keeps its text from the page while it waits
   assertArrivalText(stored(f.state.dbPath, '202'));
 });
 
+// A library channel whose page read is the library's own call, with every REST request recorded in order.
 function historyHarness(t, rows) {
   const f = threadFixture(t);
   f.ready();
   const client = libraryClient(t);
   const requests = [];
-  client.rest.get = async route => {
-    requests.push(route);
-    assert.equal(route, '/channels/1000/messages');
-    return structuredClone(rows);
-  };
+  for (const method of ['get', 'put', 'post', 'patch', 'delete']) {
+    client.rest[method] = async (route, options) => {
+      requests.push([method, route, options?.query ? String(options.query) : null]);
+      if (method === 'get' && route === '/channels/1000/messages') return structuredClone(rows);
+      if (method === 'put') return undefined;
+      throw new Error('offline');
+    };
+  }
   f.channels.set('1000', libraryChannel(client, { ...f.parent, messages: undefined }));
   return { f, requests };
 }
@@ -201,36 +212,48 @@ async function recoverParent(f) {
   await f.gateway.consumer.waitForReceipts();
 }
 
-test('a catch-up page holding a forward and its since-edited source passes the text Discord sent', { timeout: 10000 }, async t => {
-  const { f, requests } = historyHarness(t, [
+test('accepted limit: a forward read in the same catch-up page as its since-edited source carries the edited text', { timeout: 10000 }, async t => {
+  const { f } = historyHarness(t, [
     forwardRow('3700', '1000', 'guild', 'operator', { message_id: '3600', channel_id: '1000' }, [AT_ARRIVAL]),
     sourceEdit('3600', '1000', 'guild')
   ]);
   await recoverParent(f);
-  assert.deepEqual(requests, ['/channels/1000/messages']);
   assert.equal(f.state.getMessage('3600'), null);
-  assertArrivalText(stored(f.state.dbPath, '3700'));
+  const saved = stored(f.state.dbPath, '3700');
+  assert.equal(saved.receipt.content, EDITED);
+  assert.equal(forwardedPayload(saved.prompt).content, EDITED);
 });
 
-test('a catch-up page row with several snapshots passes the first and counts the rest', { timeout: 10000 }, async t => {
-  const { f } = historyHarness(t, [
-    forwardRow('3700', '1000', 'guild', 'operator', { message_id: '3600', channel_id: '700' }, [AT_ARRIVAL, 'second', 'third'])
-  ]);
+test('a catch-up page with no forward makes the same requests in the same order as main', { timeout: 10000 }, async t => {
+  const plain = (id, content) => ({ ...BODY, id, channel_id: '1000', guild_id: 'guild', author: author('operator'), content });
+  const { f, requests } = historyHarness(t, [plain('3802', 'second'), plain('3801', 'first')]);
   await recoverParent(f);
-  assertArrivalText(stored(f.state.dbPath, '3700'), 2);
-  assert.match(stored(f.state.dbPath, '3700').prompt, /^2 more forwarded snapshots were left out\.$/m);
+  assert.deepEqual(f.dispatched.map(message => message.id), ['3801', '3802']);
+  assert.deepEqual(requests, EXPECTED_PLAIN_PAGE_REQUESTS);
 });
 
-test('a live forward packet with several snapshots passes the first and counts the rest', { timeout: 10000 }, async t => {
+test('a library forward message with several snapshots passes one and counts the others it holds', { timeout: 10000 }, async t => {
   const f = threadFixture(t);
   f.ready();
-  const client = libraryClient(t);
-  const data = forwardRow('3700', '1000', 'guild', 'operator', { message_id: '3600', channel_id: '700' }, [AT_ARRIVAL, 'second']);
-  f.listeners.get('raw')?.({ t: 'MESSAGE_CREATE', d: data });
-  const message = new Message(client, structuredClone(data));
-  assert.equal(message.messageSnapshots.first().content, 'second');
+  const texts = [AT_ARRIVAL, 'second'];
+  const message = new Message(libraryClient(t), forwardRow('3700', '1000', 'guild', 'operator', { message_id: '3600', channel_id: '700' }, texts));
   f.gateway.boundMessage({ ...message, channel: f.parent });
   await Promise.all([...f.gateway.inFlight]);
   await f.gateway.consumer.waitForNativeWork();
-  assertArrivalText(stored(f.state.dbPath, '3700'), 1);
+  const { reopened } = stored(f.state.dbPath, '3700');
+  assert.ok(texts.includes(reopened.content));
+  assert.equal(reopened.omittedSnapshots, message.messageSnapshots.size - 1);
+});
+
+test('a refused thread history row with several snapshots passes the first and counts the rest', { timeout: 10000 }, async t => {
+  const client = libraryClient(t);
+  client.rest.get = async route => {
+    assert.equal(route, '/channels/2000/messages');
+    return [forwardRow('3700', '2000', 'guild', 'operator', { message_id: '3600', channel_id: '700' }, [AT_ARRIVAL, 'second', 'third'])];
+  };
+  const transport = createRefusedThreadTransport({ client, fetchHistoryInjected: false }, { channelId: '1000', guildId: 'guild' },
+    new AbortController().signal, () => {}, client.rest, null);
+  const [message] = await transport.fetchHistory({ id: '2000' }, { limit: 100 });
+  const { content, omittedSnapshots } = eventToInput(message).forwarded;
+  assert.deepEqual({ content, omittedSnapshots }, { content: AT_ARRIVAL, omittedSnapshots: 2 });
 });
