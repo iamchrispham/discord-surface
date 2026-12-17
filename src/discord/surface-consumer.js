@@ -36,7 +36,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
   const { issueTransportReceipt, launchTransportReceipt, waitForReceipts } = createTransportReceiptDelivery({
     state, sendTransportReceipt, trackReceipt, stopping: observeOptions.stopping
   });
-  const { abortNativeWork, enqueueOwnerWork, existingNativeWork, hasCurrentNativeAcknowledgment, holdOnReadFailure, observeResendApprovals, refreshCourierCustodyBlock, refreshNativeWorkChannel, recheckOwnerHolds, releaseAcknowledged, releaseHandledWithoutPost, startNativeWork, waitForNativeWork, retryRetiredCourierWork } = createOwnerAdmission({ state, compareDiscordIds, holdsDispatch, onUnsettledHold, cancelUnsettledHold, onSettledPredecessor, canRecoverResends, stopping: observeOptions.stopping, logger: observeOptions.logger });
+  const { activeDeliveryPredecessors, abortNativeWork, enqueueOwnerWork, existingNativeWork, hasCurrentNativeAcknowledgment, holdOnReadFailure, observeResendApprovals, refreshCourierCustodyBlock, refreshNativeWorkChannel, recheckOwnerHolds, releaseAcknowledged, releaseHandledWithoutPost, startNativeWork, waitForNativeWork, retryRetiredCourierWork } = createOwnerAdmission({ state, compareDiscordIds, holdsDispatch, onUnsettledHold, cancelUnsettledHold, onSettledPredecessor, canRecoverResends, stopping: observeOptions.stopping, logger: observeOptions.logger });
   const { serializeIntake, releaseIntake } = createIntakeSerialization({ recoveryKind, recoveryError });
   const deliverReply = createReplyDelivery({ state, sendReply, prepareReply, ACK_WAITING, MESSAGE_STATES, classifyReplyError, onUnrecordedReply });
 
@@ -190,7 +190,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     return stored instanceof Promise ? stored.then(() => null, notStoredBeforeAttempt) : null;
   }
 
-  async function dispatchAtCourierBoundary(message, _parentProvider, dispatchOptions, selected) {
+  async function dispatchAtCourierBoundary(message, _parentProvider, dispatchOptions, selected, onProviderDispatch) {
     const binding = state.currentMessageBinding(message)?.binding;
     let observerCursor;
     try {
@@ -287,6 +287,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     }
     let dispatched;
     try {
+      onProviderDispatch?.();
       dispatched = await provider.dispatchCourier(authorized.envelope, { signal: dispatchOptions.signal });
     } catch (error) {
       dispatched = { status: COURIER_OUTCOMES.UNCERTAIN, error: caughtError(error) };
@@ -319,25 +320,17 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     return { selected, repeatOffer: retiredCourierAttempt && courierAttempt.outcome?.outcome === COURIER_OUTCOMES.SUBMITTED };
   }
 
-  function startAccepted(message, signal, { continueUntilFinal = true, awaitExisting = true, handoff = false, awaitDispatchOutcome = false, onClaudeHandover } = {}) {
+  function startAccepted(message, signal, { continueUntilFinal = true, awaitExisting = true, handoff = false,
+    awaitDispatchOutcome = false, onClaudeHandover, retainNativeObservation = false, onNativeWorkStart } = {}) {
     if (waitingForRefusalRetry?.(message.id)) {
       return Promise.resolve({ status: COURIER_OUTCOMES.NOT_SUBMITTED, retryRefusal: true });
     }
     const existing = existingNativeWork(message, awaitExisting);
     if (existing) return existing;
+    const returnWhenQueued = handoff && !onNativeWorkStart;
     return enqueueOwnerWork(message, signal, (onNativeSettled, ownerEntry) => {
       const durable = ownerEntry.queueMessage;
       const { selected, repeatOffer } = holdOnReadFailure(ownerEntry, () => acceptedDelivery(durable), true);
-      let dispatchOverride = null;
-      if (selected) {
-        dispatchOverride = (dispatchMessage, parentProvider, dispatchOptions) =>
-          dispatchAtCourierBoundary(dispatchMessage, parentProvider, dispatchOptions, selected);
-      } else if (isCodexWatcherNotice(durable)) {
-        dispatchOverride = async () => ({
-          status: COURIER_OUTCOMES.NOT_SUBMITTED,
-          error: new Error('Codex watcher notice requires a matching courier route'), beforeWrite: true
-        });
-      }
       let settleHandoff;
       let rejectHandoff;
       let settleDispatchOutcome;
@@ -352,6 +345,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
       }) : null;
       handoffPromise?.catch(() => {});
       let nativeSettled = false;
+      let onNativeWorkEnd;
       const refreshDispatchBlock = () => {
         refreshCourierCustodyBlock(message.id, ownerEntry);
       };
@@ -364,7 +358,19 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
       if (ownerEntry.dispatchBlocked) settleNative();
       const work = ownerEntry.dispatchBlocked
         ? Promise.resolve({ status: COURIER_OUTCOMES.NOT_SUBMITTED, message: readWorkMessage(message.id).message })
-        : startNativeWork(message, signal, async (taskSignal, stopSignal) => {
+        : startNativeWork(message, signal, async (taskSignal, stopSignal, releasePassSignal) => {
+        onNativeWorkEnd = onNativeWorkStart?.(releasePassSignal);
+        const onProviderDispatch = retainNativeObservation ? releasePassSignal : undefined;
+        let dispatch;
+        if (selected) {
+          dispatch = (draft, provider, options) =>
+            dispatchAtCourierBoundary(draft, provider, options, selected, onProviderDispatch);
+        } else if (isCodexWatcherNotice(durable)) {
+          dispatch = async () => ({
+            status: COURIER_OUTCOMES.NOT_SUBMITTED,
+            error: new Error('Codex watcher notice requires a matching courier route'), beforeWrite: true
+          });
+        }
         let result;
         const pickupDeadline = selected
           ? createCourierPickupDeadline(state, message.id, taskSignal, observeOptions.timeoutMs)
@@ -379,8 +385,11 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
             stopSignal,
             continueUntilFinal,
             repeatOffer,
-            ...(dispatchOverride ? { dispatch: dispatchOverride } : {}),
+            onProviderDispatch,
+            ...(dispatch ? { dispatch } : {}),
             onSubmitted: (submitted, listenerInstanceId) => {
+              // Native shutdown still owns cancellation after submission.
+              if (retainNativeObservation) releasePassSignal();
               if (listenerInstanceId) onClaudeHandover?.(message.id, listenerInstanceId);
               settleHandoff?.({ status: 'observing', message: submitted });
               pickupDeadline?.arm();
@@ -394,7 +403,9 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
                 error: new Error('Codex watcher notice requires a matching courier route')
               };
             } else {
-              result = await dispatchParent(message, ownerEntry, refreshDispatchBlock, { signal: taskSignal, stopSignal, continueUntilFinal, repeatOffer: true });
+              result = await dispatchParent(message, ownerEntry, refreshDispatchBlock, {
+                signal: taskSignal, stopSignal, continueUntilFinal, repeatOffer: true, onProviderDispatch
+              });
             }
           }
           const { message: promoted, setAside } = readWorkMessage(message.id);
@@ -404,6 +415,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
           }
           if (['uncertain', 'not_submitted', 'native-already-acknowledged'].includes(result.status) &&
             promoted?.state === MESSAGE_STATES.SUBMITTED) {
+            if (retainNativeObservation) releasePassSignal();
             result = await observeSubmitted(state, promoted, providers[promoted.provider], {
               ...observeOptions,
               signal: taskSignal,
@@ -420,16 +432,18 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
         result => {
           settleHandoff?.(result);
           settleDispatchOutcome?.(result);
+          onNativeWorkEnd?.();
         },
         error => {
           rejectHandoff?.(error);
           rejectDispatchOutcome?.(error);
+          onNativeWorkEnd?.();
         }
       );
       if (awaitDispatchOutcome) return dispatchOutcomePromise;
       if (!handoff) return work;
       return handoffPromise;
-    }, awaitExisting, handoff);
+    }, awaitExisting, returnWhenQueued);
   }
 
   function launchIntakeReceipt(message, intake) {
@@ -508,9 +522,12 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     return intake;
   }
 
-  async function handleStoredMessage(message, signal, { continueUntilFinal = false, handoff = false, awaitDispatchOutcome = false, onClaudeHandover } = {}) {
+  async function handleStoredMessage(message, signal, { continueUntilFinal = false, handoff = false,
+    awaitDispatchOutcome = false, onClaudeHandover, retainNativeObservation = false, onNativeWorkStart } = {}) {
     if (!state.isInteractionMessage?.(message.id)) launchTransportReceipt(message);
-    return processAccepted(message, signal, { continueUntilFinal, awaitExisting: false, handoff, awaitDispatchOutcome, onClaudeHandover });
+    return processAccepted(message, signal, {
+      continueUntilFinal, awaitExisting: false, handoff, awaitDispatchOutcome, onClaudeHandover, retainNativeObservation, onNativeWorkStart
+    });
   }
 
   function retryTownHallChild(townHallReplay, machineId) {
@@ -518,9 +535,11 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     return reportIntake(state.acceptDiscordMessage(input, { agentToken: signingTokenFor(input), townHallReplay, machineId }));
   }
 
-  function resumeSubmitted(message, signal, { awaitExisting = false, continueUntilFinal = false, deferReply = false } = {}) {
+  function resumeSubmitted(message, signal, { awaitExisting = false, awaitDelivery = false, continueUntilFinal = false, deferReply = false } = {}) {
     if (!state.isInteractionMessage?.(message.id)) launchTransportReceipt(message);
-    const existing = existingNativeWork(message, awaitExisting);
+    const waitForExisting = awaitExisting || awaitDelivery;
+    const returnWhenObserving = continueUntilFinal && !awaitDelivery;
+    const existing = existingNativeWork(message, waitForExisting);
     if (existing) {
       releaseAcknowledged(message.id);
       return existing;
@@ -567,14 +586,19 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
         const holdReply = typeof deferReply === 'function' ? deferReply() : deferReply;
         return holdReply ? result : deliverReply(message, result, taskSignal);
       }, settleNative);
-      if (continueUntilFinal) return Promise.resolve({ status: 'observing', message: readWorkMessage(message.id).message });
+      if (returnWhenObserving) return Promise.resolve({ status: 'observing', message: readWorkMessage(message.id).message });
       return work;
-    }, awaitExisting, continueUntilFinal);
+    }, waitForExisting, returnWhenObserving);
     releaseAcknowledged(message.id);
     return work;
   }
 
-  return { abortNativeWork, deliverReply, handleMessage, handleStoredMessage, intakeMessage, issueTransportReceipt, processAccepted,
+  function deliverRetainedReply(message, result) {
+    return existingNativeWork(message, true) ||
+      startNativeWork(message, undefined, signal => deliverReply(message, result, signal));
+  }
+
+  return { activeDeliveryPredecessors, abortNativeWork, deliverReply, deliverRetainedReply, handleMessage, handleStoredMessage, intakeMessage, issueTransportReceipt, processAccepted,
     observeResendApprovals, refreshNativeWorkChannel, recheckOwnerHolds, releaseAcknowledged, releaseHandledWithoutPost, releaseIntake, resumeSubmitted,
     retryTownHallChild, waitForNativeWork, waitForReceipts,
     clearMissingTranscripts: () => clearMissingTranscripts(state), stopTranscriptSearch: () => transcriptSearch.close() };

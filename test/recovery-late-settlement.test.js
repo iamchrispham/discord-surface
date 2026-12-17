@@ -117,8 +117,11 @@ for (const nextAttempt of ['in flight', 'replied']) {
       await pass;
     });
     assert.equal(handOffs, 1, 'an attempt that reached its deadline starts no second attempt in the same pass');
-    assert.ok(receiptKinds(f, '101').includes('recovery-unavailable'), 'the pass recorded its deadline');
-    assert.equal(f.state.getMessage('101').state, 'accepted');
+    assert.equal(f.state.hasMessageDispatchClaim('101'), false);
+    assert.equal(receiptKinds(f, '101').includes('recovery-unavailable'), false);
+    const waiting = f.state.getMessage('101');
+    assert.equal(waiting.state, 'accepted');
+    assert.equal(waiting.error, null);
 
     await reconcile(f);
     assert.equal(handOffs, 2);
