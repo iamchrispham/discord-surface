@@ -514,6 +514,19 @@ test('a pickup during a slow thread lookup still stops the post', async t => {
   assert.deepEqual(f.posts, []);
 });
 
+test('a hand-over gives a listener message its deadline and a queue or picked-up message none', t => {
+  const f = storeFixture(t);
+  f.submitted('301');
+  f.submitted('302', '201');
+  f.submitted('303');
+  recordNativeAcknowledgment(f.state, { provider: 'claude', nativeId: NATIVE_ID, generation: 1, messageId: '303' });
+  const deadlines = [];
+  const owner = createPickupOverdueReply({ state: f.state, canSend: () => true, track: () => {}, send: assert.fail,
+    wakeBy: at => deadlines.push([(at - START) / 1000]) });
+  for (const id of ['301', '302', '303']) owner.noteHandOver(id);
+  assert.deepEqual(deadlines, [[300]]);
+});
+
 test('a read that fails while the author is checked is tried again at the next check', async t => {
   const f = storeFixture(t);
   f.submitted('301');
