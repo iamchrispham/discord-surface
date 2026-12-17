@@ -544,3 +544,88 @@ test('a reply recovery started outside the pass that is waiting at gateway stop 
   assert.equal(f.state.getMessage('102').state, 'replied');
   assert.deepEqual(unhandled, []);
 });
+
+// On one route, 101's first part is held and 102 waits behind it. With `holdIntake`, a live quoted message holds channel
+// 1000's intake on its context lookup while catch-up or a reconnect reads it from history, so the stop waits for that
+// recovery before it aborts deliveries. 101's first part is answered after the stop begins, then the gateway restarts.
+async function stopScenario(t, channelId, { stored, reconnect = false, holdIntake = true }) {
+  const f = fixture(t, { guildId: '4000' });
+  await f.gateway.start(f.secret);
+  f.enableDelivery();
+  const unhandled = watchUnhandledRejections(t);
+  const transport = heldTransport(f.channels.get(channelId));
+  const observing = Promise.withResolvers();
+  const context = Promise.withResolvers();
+  f.gateway.providers.codex.observe = async message => stored && message.id === '102'
+    ? observing.promise : { text: message.id === '101' ? LONG : `answer ${message.id}` };
+  let lookup = false;
+  let historyRead = false;
+  let pass;
+  let stop;
+  try {
+    f.gateway.boundMessage(f.message('101', channelId));
+    await transport.firstSent;
+    f.gateway.boundMessage(f.message('102', channelId));
+    if (stored) await storeReply(f, '102', 'answer 102');
+    await waitForCondition(() => f.state.getMessage('102')?.state === 'reply_ready', 3000);
+    await f.gateway.acknowledgments.drain();
+    await nextTurn();
+    await within(2000, () => !f.gateway.recoveryPromise);
+    const quoted = { ...f.message('103', '1000'), reference: { messageId: '101' },
+      client: { rest: { get: async () => { lookup = true; return context.promise; } } } };
+    if (holdIntake) {
+      f.gateway.boundMessage(quoted);
+      await waitForCondition(() => lookup, 3000);
+    }
+    f.history.get('1000').push(quoted);
+    const fetchHistory = f.gateway.fetchHistory.bind(f.gateway);
+    f.gateway.fetchHistory = async (channel, options) => {
+      if (channel.id === '1000') historyRead = true;
+      return fetchHistory(channel, options);
+    };
+    if (reconnect) {
+      f.gateway.pauseConnection('fixture disconnect');
+      pass = f.gateway.beginReconnectRecovery('fixture reconnect');
+    } else pass = f.gateway.catchUpLiveIntake(quoted);
+    await waitForCondition(() => historyRead, 3000);
+    stop = f.gateway.stop();
+    await new Promise(resolve => setTimeout(resolve, 100));
+    transport.releaseFirst();
+    await within(1000, () => f.state.getMessage('101')?.state !== 'replying');
+    await within(200, () => transport.requests.includes('answer 102'));
+  } finally {
+    transport.releaseFirst();
+    context.resolve(null);
+    observing.resolve({ stopped: true });
+    await pass?.catch(() => {});
+    await stop;
+  }
+  const afterStop = { requests: [...transport.requests], state: f.state.getMessage('102').state };
+  await f.reopen();
+  await f.gateway.start(f.secret);
+  await within(3000, () => f.state.getMessage('102')?.state === 'replied');
+  await f.gateway.consumer.waitForNativeWork();
+  await Promise.allSettled([...f.gateway.inFlight]);
+  return { f, transport, afterStop, unhandled };
+}
+
+function assertStopLeftWaitingReply({ f, transport, afterStop, unhandled }, holdIntake) {
+  assert.equal(afterStop.state, 'reply_ready');
+  assert.deepEqual(afterStop.requests, holdIntake ? ['101.1', '101.2'] : ['101.1']);
+  assert.equal(transport.requests.filter(item => item === 'answer 102').length, 1);
+  assert.equal(f.state.getMessage('102').state, 'replied');
+  assert.deepEqual(unhandled, []);
+}
+
+for (const [route, channelId] of [['thread', '2000'], ['channel', '1000']]) {
+  for (const stored of [false, true]) {
+    test(`${route}: a ${stored ? 'stored' : 'live'} reply waiting its turn when the gateway stops during live intake catch-up does not start, and posts once after restart`, { timeout: 8000 }, async t => {
+      assertStopLeftWaitingReply(await stopScenario(t, channelId, { stored }), true);
+    });
+  }
+  for (const holdIntake of [true, false]) {
+    test(`${route}: a stored reply waiting its turn when the gateway stops during a reconnect${holdIntake ? ' with live intake pending' : ''} does not start, and posts once after restart`, { timeout: 8000 }, async t => {
+      assertStopLeftWaitingReply(await stopScenario(t, channelId, { stored: true, reconnect: true, holdIntake }), holdIntake);
+    });
+  }
+}

@@ -1,7 +1,8 @@
 const { caughtError } = require('./recovery-fetch');
 const { deliveryRouteId } = require('../state/owner-hold');
 
-function createReplyDelivery({ state, sendReply, prepareReply, ACK_WAITING, MESSAGE_STATES, classifyReplyError, onUnrecordedReply }) {
+function createReplyDelivery({ state, sendReply, prepareReply, ACK_WAITING, MESSAGE_STATES, classifyReplyError, onUnrecordedReply,
+  stopping = () => false }) {
   const replyTurns = new Map();
   const replyOwners = new Map();
 
@@ -41,8 +42,9 @@ function createReplyDelivery({ state, sendReply, prepareReply, ACK_WAITING, MESS
     const turn = takeReplyTurn(result.message, signal);
     try {
       if (turn.ahead) await turn.ahead;
-      // An owned reply is its owner's to post. One stopped during preparation or while it waited stays ready for recovery.
-      if (turn.owned || signal?.aborted && (prepareReply || turn.ahead)) {
+      // An owned reply is its owner's to post. Once the gateway is stopping, or when this delivery was stopped during
+      // preparation or the wait, a reply that has not begun posts nothing and stays ready for the next start.
+      if (turn.owned || stopping() || signal?.aborted && (prepareReply || turn.ahead)) {
         return { ...result, message: state.getMessage(result.message.id) };
       }
       return await postReply(message, result, signal);
