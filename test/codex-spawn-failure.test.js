@@ -1,60 +1,21 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const childProcess = require('node:child_process');
-const { spawnSync } = childProcess;
+const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 const { setImmediate: nextTurn } = require('node:timers/promises');
-const { getSystemErrorMap } = require('node:util');
 const { DiscordGateway } = require('../src/discord');
 const { CodexProvider, runCodex } = require('../src/native');
 const { MESSAGE_STATES, READINESS, SurfaceState } = require('../src/state');
 const { CODEX_ID, SUCCESSOR_ID, fixture, discordMessage, historyPermissions } = require('./surface-fixtures');
+const { processEscapes, refusedBySystem, replaceNextAppServerSpawn, thrownBySpawn } = require('./helpers/app-server-launch.cjs');
 
 const CHANNEL = 'channel-codex';
 const OTHER_CHANNEL = 'channel-codex-other';
 const RETRY_KEY = 'not-submitted 101';
 const STUB = path.join(__dirname, 'helpers', 'fake-codex-app-server.cjs');
-
-const uvErrno = code => [...getSystemErrorMap()].find(([, [name]]) => name === code)[0];
-
-const thrownBySpawn = code => () => {
-  throw Object.assign(new Error(`spawn ${code}`), { code, errno: uvErrno(code), syscall: 'spawn' });
-};
-
-// Node's own launch code around a system call that answers with this code: no pid, no pipes, the error on the next tick.
-const refusedBySystem = code => (file, args) => {
-  const child = new childProcess.ChildProcess();
-  const { onexit } = child._handle;
-  child._handle = { spawn: () => uvErrno(code), close() {}, onexit };
-  child.spawn({ file, args: [file, ...args], stdio: 'pipe' });
-  return child;
-};
-
-function replaceNextAppServerSpawn(t, command, launch) {
-  const spawn = childProcess.spawn;
-  let replaced = false;
-  t.mock.method(childProcess, 'spawn', (file, ...rest) => {
-    if (replaced || file !== command) return spawn(file, ...rest);
-    replaced = true;
-    return launch(file, ...rest);
-  });
-}
-
-// Whatever reaches the process instead of a caller.
-function processEscapes(t) {
-  const reached = [];
-  const record = error => reached.push(String(error?.stack ?? error));
-  process.on('uncaughtExceptionMonitor', record);
-  process.on('unhandledRejection', record);
-  t.after(() => {
-    process.off('uncaughtExceptionMonitor', record);
-    process.off('unhandledRejection', record);
-  });
-  return reached;
-}
 
 async function waitFor(condition) {
   const deadline = performance.now() + 15_000;
