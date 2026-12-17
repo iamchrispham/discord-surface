@@ -1,6 +1,21 @@
 const { caughtError } = require('./recovery-fetch');
+const { deliveryRouteId } = require('../state/owner-hold');
 
 function createReplyDelivery({ state, sendReply, prepareReply, ACK_WAITING, MESSAGE_STATES, classifyReplyError, onUnrecordedReply }) {
+  const replyTurns = new Map();
+
+  // Replies on one route post one at a time, in the order they asked, so none lands between another's parts. A wait
+  // lasts only as long as the deliveries ahead, which end within their own deadlines.
+  function takeReplyTurn(message) {
+    const routeId = deliveryRouteId(message);
+    const ahead = replyTurns.get(routeId);
+    const done = Promise.withResolvers();
+    const last = ahead ? ahead.then(() => done.promise) : done.promise;
+    replyTurns.set(routeId, last);
+    last.then(() => { if (replyTurns.get(routeId) === last) replyTurns.delete(routeId); });
+    return { ahead, release: done.resolve };
+  }
+
   async function deliverReply(message, result, signal) {
     if (result.message?.state !== 'reply_ready') return result;
     if (prepareReply) {
@@ -10,8 +25,18 @@ function createReplyDelivery({ state, sendReply, prepareReply, ACK_WAITING, MESS
         if (prepared === ACK_WAITING) return { ...result, message: state.getMessage(result.message.id) };
       }
       catch (error) { return { ...result, message: state.getMessage(result.message.id), error: caughtError(error) }; }
-      if (signal?.aborted) return { ...result, message: state.getMessage(result.message.id) };
     }
+    const turn = takeReplyTurn(result.message);
+    try {
+      if (turn.ahead) await turn.ahead;
+      // A reply stopped during preparation or while it waited has posted nothing, so it stays ready for recovery.
+      if (signal?.aborted && (prepareReply || turn.ahead)) return { ...result, message: state.getMessage(result.message.id) };
+      return await postReply(message, result, signal);
+    } finally {
+      turn.release();
+    }
+  }
+  async function postReply(message, result, signal) {
     let ready;
     try {
       ready = state.beginReply(result.message.id);
