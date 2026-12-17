@@ -470,6 +470,7 @@ class DiscordGateway {
         this.reconcilePending(approvedResendsOnly ? null : undefined, { allowPaused: true, messageIds, approvedResendsOnly }),
       canRecoverResends: () => this.started && this.transportReady,
       heldAfterLaunchFailure: messageId => this.notSubmittedFollowUp.heldAfterLaunchFailure(messageId),
+      onLaunched: messageId => this.notSubmittedFollowUp.noteLaunched(messageId),
       courierRoute: courierRoute || recoveryOptions.courierRoute || null,
       observeOptions: {
         ...observeOptions,
