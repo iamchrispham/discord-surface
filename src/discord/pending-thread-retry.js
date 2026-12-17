@@ -21,7 +21,8 @@ function pendingThreadDetail(state, enrollment) {
 
 // A pre-adoption retry has its own hand-off, and a gap or unavailable thread waits for the operator.
 function retryPendingThread(gateway, threadId) {
-  if (!isRetryablePendingThread(gateway.state, gateway.state.getThreadEnrollment(threadId))) return;
+  const current = gateway.state.getThreadEnrollment(threadId);
+  if (gateway.threadDeadlineRetry?.ownsDelivery(threadId, current) || !isRetryablePendingThread(gateway.state, current)) return;
   const deliver = enrollment => gateway.reconcilePending(undefined, {
     allowPaused: true, readyOnly: true, channelIds: [enrollment.parentChannelId, threadId]
   });
@@ -29,6 +30,7 @@ function retryPendingThread(gateway, threadId) {
     // While transport is down, the reconnect pass owns the work and hands the thread back here if it stays pending.
     if (gateway.stopping || (gateway.started && !gateway.transportReady)) return HANDOFF_NOT_RUN;
     const enrollment = gateway.state.getThreadEnrollment(threadId);
+    if (gateway.threadDeadlineRetry?.ownsDelivery(threadId, enrollment)) return HANDOFF_NOT_RUN;
     // A thread a failed run left ready still owes that run's delivery.
     if (enrollment?.active && enrollment.state === THREAD_STATES.READY) {
       await deliver(enrollment);
