@@ -10,6 +10,7 @@ import { normalizeReplyContext } from '../reply-context';
 import { courierProgramInstructions } from './courier-program';
 import { offerAgeLine } from './offer-age';
 import { CLAUDE_EVENT_MAX_LENGTH } from './contracts';
+const { printedCommand } = require('../../src/cli/printed-command') as { printedCommand(command: string): string };
 
 interface OfferContext {
   repeatOffer?: boolean;
@@ -132,8 +133,8 @@ function agentResultInstruction(message: NativeMessage, completion: readonly str
   const presentation = message.agentPresentation === AGENT_PRESENTATIONS.ATTACHMENT
     ? AGENT_PRESENTATIONS.ATTACHMENT
     : AGENT_PRESENTATIONS.LEGACY;
-  const replyCommand = `agent-send --agent-presentation ${presentation} --agent-reply-to ${agent.id}`;
-  if (!completion) return `Return one correlated result with ${replyCommand}, then run agent-complete. Keep the request open if sending fails.`;
+  const replyCommand = printedCommand(`agent-send --agent-presentation ${presentation} --agent-reply-to ${agent.id}`);
+  if (!completion) return `Return one correlated result with ${replyCommand}, then run ${printedCommand('agent-complete')}. Keep the request open if sending fails.`;
   const flag = (name: string): string | undefined => {
     const index = completion.indexOf(name);
     return index < 0 ? undefined : completion[index + 1];

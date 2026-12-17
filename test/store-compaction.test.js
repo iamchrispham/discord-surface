@@ -414,4 +414,5 @@ test('a swap whose directory sync fails reports it done but not yet durable, nam
   assert.ok(swapped.stderr.includes(`kept at ${path.join(stateDir, backup)}`), swapped.stderr);
   assert.match(swapped.stderr, /done but not yet durable/);
   assert.match(swapped.stderr, /do not run the swap again/i);
+  assert.match(swapped.stderr, /check with discord-surface status after the next restart/);
 });

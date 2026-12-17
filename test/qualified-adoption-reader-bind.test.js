@@ -204,7 +204,9 @@ test('generic bind rejects an existing channel before Discord adoption I/O', { t
       process.argv = ['node', 'cli.js', 'bind', '--state-dir', dir, '--channel-id', '500', '--guild-id', 'guild',
         '--provider', 'codex', '--native-id', '22222222-2222-4222-8222-222222222222', '--workspace', dir,
         '--conductor-id', 'replacement', '--repo-key', 'repo:replacement'];
-      await assert.rejects(() => main(), /channel is already bound/);
+      await assert.rejects(() => main(), {
+        message: 'channel is already bound; use discord-surface rebind after work drains'
+      });
     } finally {
       process.argv = argv;
     }

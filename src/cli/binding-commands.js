@@ -8,6 +8,7 @@ const { createFenceCommand } = require('./handoff-fence-command');
 const { resolveExistingChannel } = require('../ordinary-codex');
 const { GATEWAY_CAPABILITIES } = require('../ordinary-bind/constants');
 const { completeCommandCleanup } = require('./command-cleanup');
+const { printedCommand } = require('./printed-command');
 
 function createBindingCommands({ required, openState, print, requestGatewayRecovery, gatewayProcessStatus }) {
 function bindingArgs(args) {
@@ -33,7 +34,7 @@ async function bind(args, rebind = false) {
   try {
     const input = bindingArgs(args);
     if (!rebind && state.getBinding(input.channelId)) {
-      throw new BindingError('channel is already bound; use rebind after work drains');
+      throw new BindingError(`channel is already bound; use ${printedCommand('rebind')} after work drains`);
     }
     const current = rebind ? state.getBinding(input.channelId) : null;
     if (rebind && !current) throw new BindingError('channel is not bound');

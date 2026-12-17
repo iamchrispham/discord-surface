@@ -82,13 +82,13 @@ test('a rate-limited Undici body is retired before the retry', options, async t 
 test('a rate limit longer than the time remaining is refused immediately', options, async t => {
   const { requested, post } = setup(t, [rateLimit(1)]);
   t.mock.timers.tick(RECOVERY_LIMITS.timeoutMs - 999);
-  await assert.rejects(post, /rate limit.*(1000 ms|1 second).*Run rebind again/i);
+  await assert.rejects(post, /rate limit.*(1000 ms|1 second).*Run discord-surface rebind again/i);
   assert.deepEqual(requested, [RECOVERY_LIMITS.timeoutMs - 999]);
 });
 
 test('a second rate limit on a fence post is refused immediately', options, async t => {
   const { requested, post } = setup(t, [rateLimit(1), rateLimit(2)]);
-  const result = assert.rejects(post, /rate limit.*(2000 ms|2 seconds).*Run rebind again/i);
+  const result = assert.rejects(post, /rate limit.*(2000 ms|2 seconds).*Run discord-surface rebind again/i);
   result.catch(() => {});
   await yieldTurn();
   t.mock.timers.tick(1000);
@@ -118,9 +118,9 @@ test('a delayed timer cannot send a retry after the fence deadline', options, as
 });
 
 for (const [fault, reason] of [
-  [json(500, {}), /500.*Run rebind again/],
-  [json(502, {}), /502.*Run rebind again/],
-  [Object.assign(new Error(''), { code: 'ECONNRESET' }), /ECONNRESET.*Run rebind again/]
+  [json(500, {}), /500.*Run discord-surface rebind again/],
+  [json(502, {}), /502.*Run discord-surface rebind again/],
+  [Object.assign(new Error(''), { code: 'ECONNRESET' }), /ECONNRESET.*Run discord-surface rebind again/]
 ]) {
   test(`a fence refusal names ${fault.status || fault.code}`, options, async t => {
     const { requested, post } = setup(t, [fault]);

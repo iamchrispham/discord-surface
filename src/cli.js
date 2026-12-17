@@ -25,6 +25,7 @@ const { createProvisionCommands } = require('./cli/provision-commands');
 const { completeCommandCleanup } = require('./cli/command-cleanup');
 const { createNativeCompletionCommands } = require('./cli/native-completion-commands');
 const { createRecoveryCommands } = require('./cli/recovery-commands');
+const { printedCommand, printedStoreFlags } = require('./cli/printed-command');
 const { createBoardRefreshCommands } = require('./cli/board-refresh-commands');
 const { createWatcherCommands } = require('./cli/watcher-commands');
 const { createBindingCommands } = require('./cli/binding-commands');
@@ -235,15 +236,15 @@ const WATCHER_CONSUME_USAGE = `Usage: discord-surface watcher-consume --message-
 Consumes an acknowledged watcher notice without posting a Discord reply.
 `;
 
-const RECOVER_USAGE = `Usage: discord-surface recover [options]
+const RECOVER_USAGE = `Usage: ${printedCommand('recover [options]')}
 
 Guarded parent intake recovery:
-  recover --intake-channel-id <parent-id> --intake-expectation-file <absolute-private-json>
+  ${printedCommand('recover --intake-channel-id <parent-id> --intake-expectation-file <absolute-private-json>')}
 
 Records pending reconciliation for the exact unavailable parent and DNS error in the expectation.
 
 Reviewed, never-dispatched custody:
-  recover --message-id <id> --resolution not_executed \
+  ${printedCommand('recover --message-id <id> --resolution not_executed')} \
     --native-id <original UUID> --generation <original generation> \
     --evidence-scope <why the instruction must not execute>
 
@@ -251,14 +252,14 @@ Records a rejected disposition while preserving the original message and receipt
 Refuses attempted or ambiguous native custody. This is not an execution acknowledgment.
 
 Explicit resend after an acknowledged message's latest dispatch was refused:
-  recover --message-id <id> --resolution resend_refused --dispatch-number <n>
+  ${printedCommand('recover --message-id <id> --resolution resend_refused --dispatch-number <n>')}
 
 Allows one more write of the same message. A confirmed pre-write failure retries on the
 normal schedule. An unknown outcome spends the approval. The session may already have
 acted on the message. Copy the command from status to keep any --state-dir and --db flags.
 
 Courier recovery:
-  recover --courier-message-id <id> --courier-attempt-id <id>
+  ${printedCommand('recover --courier-message-id <id> --courier-attempt-id <id>')}
 
 Explicitly retires one queue-admitted courier attempt whose queue submission was
 recorded but that was never forwarding-claimed and never natively acknowledged.
@@ -390,17 +391,12 @@ async function compactStoreCommand(args) {
   print(await compactStore({ dbPath: paths.db, swap: args.swap === true, gatewayStatus: () => gatewayProcessStatus(paths) }));
 }
 
-function statusStoreFlags(args) {
-  return ['state-dir', 'db'].filter(flag => typeof args[flag] === 'string')
-    .map(flag => ` --${flag}='${args[flag].replaceAll("'", "'\\''")}'`).join('');
-}
-
 function status(args) {
   const { deletedDecisionStatus } = require('./state/decision-failure-notice');
   if (Object.hasOwn(args, 'all') && args.all !== true) throw new Error('--all takes no value');
   const messageId = Object.hasOwn(args, 'message-id') ? required(args, 'message-id') : null;
   if (messageId && args.all) throw new Error('--message-id and --all cannot be used together');
-  const storeFlags = statusStoreFlags(args);
+  const storeFlags = printedStoreFlags(args);
   const { state } = openState(args);
   try {
     if (messageId) {
@@ -418,7 +414,7 @@ function status(args) {
       const latestDispatchRefusal = refusal && {
         dispatchNumber: refusal.dispatchNumber, reason: refusal.reason, acknowledged: true,
         ...(canResend ? {
-          resendCommand: `discord-surface recover --message-id ${messageId} --resolution ${MESSAGE_RECOVERY_RESOLUTIONS.RESEND_REFUSED} --dispatch-number ${refusal.dispatchNumber}${storeFlags}`
+          resendCommand: printedCommand(`recover --message-id ${messageId} --resolution ${MESSAGE_RECOVERY_RESOLUTIONS.RESEND_REFUSED} --dispatch-number ${refusal.dispatchNumber}${storeFlags}`)
         } : {})
       };
       const uncertainty = held?.holdReleasedAt ? { holdReleasedAt: held.holdReleasedAt, uncertainNotice: held } : held && { held };
@@ -428,13 +424,19 @@ function status(args) {
         ...uncertainty, ...(answerDelivery ? { answerDelivery } : {}) });
     }
     const { config, readiness: baseReadiness, bindings, held, heldSessions, releasedUncertain, endedFailureNotices,
-      failedDeletedDecisionAnswers, endedDeletedDecisionAnswers, setAsideMessages, setAsideMessageBindings, window, messages, receipts, courierDeliveries } = state.statusHistory({ all: args.all === true });
+      failedDeletedDecisionAnswers, endedDeletedDecisionAnswers, setAsideMessages, setAsideMessageBindings, window, messages, receipts, courierDeliveries } =
+      state.statusHistory({ all: args.all === true, storeFlags });
     if (storeFlags && baseReadiness.refusedThreads) {
       for (const thread of baseReadiness.refusedThreads) thread.recoverCommand += storeFlags;
     }
+    if (storeFlags) {
+      for (const hold of heldSessions) {
+        if (hold.endsWith !== 'automatic') hold.endsWith += storeFlags;
+      }
+    }
     const { listUnfinishedTownHalls } = require('../dist/state/town-hall-journal/progress');
     const { StateCorruptError, discordNonce } = require('./state');
-    const townHallBroadcasts = listUnfinishedTownHalls({ StateCorruptError, BindingError, discordNonce }, state, MESSAGE_STATES, Date.now());
+    const townHallBroadcasts = listUnfinishedTownHalls({ StateCorruptError, BindingError, discordNonce }, state, MESSAGE_STATES, Date.now(), storeFlags);
     const { threadDeadlineStatus } = require('./cli/thread-deadline-status');
     const { threadDeadlineRetries, ...runtime } = gatewayProcessStatus(pathsFor(args), { includeThreadDeadlineRetries: true });
     const retries = threadDeadlineStatus({ ...runtime, threadDeadlineRetries }, baseReadiness, bindings, storeFlags);
@@ -501,10 +503,10 @@ async function decisionPresent(args, dependencies = {}) {
   const request = readDecisionRequest(required(args, 'request-file'));
   const storeNextSteps = new Map([
     ['state database is missing',
-      'Set up the surface with configure --state-dir <dir> as INSTALL.md shows, or pass the --state-dir the Gateway uses.'],
+      `Set up the surface with ${printedCommand('configure --state-dir <dir>')} as INSTALL.md shows, or pass the --state-dir the Gateway uses.`],
     // One refusal covers a store older and newer than this release.
     ['state database is not usable: unsupported state schema',
-      "Its schema version is not this release's. Run decision-present from the release that runs this store's Gateway, or start this release's Gateway once to migrate an older store."]
+      `Its schema version is not this release's. Run ${printedCommand('decision-present')} from the release that runs this store's Gateway, or start this release's Gateway once to migrate an older store.`]
   ]);
   let state;
   let paths;
@@ -560,13 +562,13 @@ async function main() {
       if (process.env.DISCORD_SURFACE_ORDINARY_BIND_LOCK_HELD !== '1') return ordinaryBindCommand(args);
       return ordinaryBind(args);
     case 'ordinary-bind-run':
-      if (process.env.DISCORD_SURFACE_ORDINARY_BIND_LOCK_HELD !== '1') throw new Error('ordinary-bind-run is internal; use ordinary-bind');
+      if (process.env.DISCORD_SURFACE_ORDINARY_BIND_LOCK_HELD !== '1') throw new Error(`ordinary-bind-run is internal; use ${printedCommand('ordinary-bind')}`);
       return ordinaryBind(args);
     case 'ordinary-claude-bind':
       if (process.env.DISCORD_SURFACE_ORDINARY_CLAUDE_BIND_LOCK_HELD !== '1') return ordinaryClaudeBindCommand(args);
       return ordinaryClaudeBind(args);
     case 'ordinary-claude-bind-run':
-      if (process.env.DISCORD_SURFACE_ORDINARY_CLAUDE_BIND_LOCK_HELD !== '1') throw new Error('ordinary-claude-bind-run is internal; use ordinary-claude-bind');
+      if (process.env.DISCORD_SURFACE_ORDINARY_CLAUDE_BIND_LOCK_HELD !== '1') throw new Error(`ordinary-claude-bind-run is internal; use ${printedCommand('ordinary-claude-bind')}`);
       return ordinaryClaudeBind(args);
     case 'rebind': return bind(args, true);
     case 'unbind': return unbind(args);
@@ -576,16 +578,16 @@ async function main() {
     case 'board-refresh': return boardRefresh(args);
     case 'provision': return provision(args);
     case 'provision-run':
-      if (process.env.DISCORD_SURFACE_PROVISION_LOCK_HELD !== '1') throw new Error('provision-run is internal; use provision so the singleton lock is held');
+      if (process.env.DISCORD_SURFACE_PROVISION_LOCK_HELD !== '1') throw new Error(`provision-run is internal; use ${printedCommand('provision')} so the singleton lock is held`);
       return provisionInternal(args);
     case 'handoff': return handoff(args);
     case 'handoff-local': return localHandoff(args);
     case 'handoff-run':
-      if (process.env.DISCORD_SURFACE_PROVISION_LOCK_HELD !== '1') throw new Error('handoff-run is internal; use handoff so the singleton lock is held');
+      if (process.env.DISCORD_SURFACE_PROVISION_LOCK_HELD !== '1') throw new Error(`handoff-run is internal; use ${printedCommand('handoff')} so the singleton lock is held`);
       return handoffInternal(args);
     case 'start': return start(args);
     case 'run':
-      if (process.env.DISCORD_SURFACE_LOCK_HELD !== '1') throw new Error('run is internal; use start so the singleton lock is held');
+      if (process.env.DISCORD_SURFACE_LOCK_HELD !== '1') throw new Error(`run is internal; use ${printedCommand('start')} so the singleton lock is held`);
       return runRuntime(args);
     case 'stop': return stop(args);
     case 'claude-channel': return claudeChannel(args);
@@ -645,7 +647,7 @@ async function main() {
       } finally { state.close(); }
     }
     case 'liaison':
-      if (subcommand !== 'draft') throw new Error('usage: liaison draft --receipt-id RECEIPT_ID');
+      if (subcommand !== 'draft') throw new Error(`usage: ${printedCommand('liaison draft --receipt-id RECEIPT_ID')}`);
       return liaisonDraft(args);
     default: throw new Error(`usage: ${PUBLIC_COMMANDS.replaceAll('\n', ' ')}`);
   }

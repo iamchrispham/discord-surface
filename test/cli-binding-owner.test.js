@@ -30,7 +30,8 @@ const REQUIRES = [
   { specifier: './handoff-fence-command', names: ['createFenceCommand'] },
   { specifier: '../ordinary-codex', names: ['resolveExistingChannel'] },
   { specifier: '../ordinary-bind/constants', names: ['GATEWAY_CAPABILITIES'] },
-  { specifier: './command-cleanup', names: ['completeCommandCleanup'] }
+  { specifier: './command-cleanup', names: ['completeCommandCleanup'] },
+  { specifier: './printed-command', names: ['printedCommand'] }
 ];
 
 function parseText(file, text) {

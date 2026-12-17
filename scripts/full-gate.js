@@ -79,7 +79,31 @@ function watchdogStopObservation(value) {
   };
   // gap is ms since the last complete table, one number because the diagnostic is bounded at 1 KiB.
   if (Object.values(SCAN_STOP_EVENTS).includes(value.event) && Number.isSafeInteger(value.gap) && value.gap >= 0) observation.gap = value.gap;
+  const drain = value.drain;
+  if (drain && /^[a-z-]{1,32}$/.test(drain.step) && /^\d+@\d+$/.test(drain.run)) {
+    const processes = Array.isArray(drain.processes) ? drain.processes.filter(row => row
+      && Number.isSafeInteger(row.pid) && row.pid > 1
+      && Number.isSafeInteger(row.parent) && row.parent >= 0
+      && Number.isSafeInteger(row.pgid) && row.pgid > 0
+    ).map(({ pid, parent, pgid, startTime }) => ({
+      pid, parent, pgid,
+      startTime: typeof startTime === 'string' && /^[A-Za-z0-9: ]{1,32}$/.test(startTime) ? startTime : null
+    })) : null;
+    observation.drain = { step: drain.step, run: drain.run, processes };
+  }
   return observation;
+}
+function gateDeclineDetail(detail, observed) {
+  const drain = observed.watchdogStop?.drain;
+  if (drain) {
+    const { drain: _drain, ...watchdogStop } = observed.watchdogStop;
+    observed = { ...observed, watchdogStop };
+    const processes = drain.processes === null ? 'unknown (no completed process observation)' : JSON.stringify(drain.processes);
+    detail = 'watchdog drain deadline expired before cleanup was confirmed, pending=' + drain.step
+      + ' run=' + drain.run + ' last counted=' + processes + '. ' + detail;
+  }
+  const suffix = ' observed=' + JSON.stringify(observed);
+  return Buffer.byteLength(suffix, 'utf8') <= 1024 ? detail + suffix : detail;
 }
 function lateScanDetail(observed) {
   const stop = observed.firstStop?.event === 'watchdog-stop' ? observed.watchdogStop : null;
@@ -432,10 +456,7 @@ async function runFullGate(root, label, entry, args) {
     if (!declined) {
       declined = true;
       let diagnostic = detail;
-      try {
-        const suffix = ' observed=' + JSON.stringify(observed);
-        if (Buffer.byteLength(suffix, 'utf8') <= 1024) diagnostic = String(detail) + suffix;
-      } catch {}
+      try { diagnostic = gateDeclineDetail(detail, observed); } catch {}
       noVerdict(reason, diagnostic, scratch, reason === REASONS.TIMEOUT ? 1 : 2, sentinelSecret);
     }
     return NO_VERDICT;
@@ -818,4 +839,4 @@ async function runFullGate(root, label, entry, args) {
   return bodyResult;
 }
 
-module.exports = { WORKER_STOP_EVENTS, workerStopObservation, WATCHDOG_STOP_EVENTS, SCAN_STOP_EVENTS, gateSyscallObservation, watchdogStopObservation, canFinish, releaseScratch, noVerdict, REASONS, runFullGate, SCRATCH_ROOT, NO_VERDICT_SECRET, NO_VERDICT, MESSAGES, CUSTODY, revision, relay, groupPeers, nodeOptionTokens, supervisorSnapshot, SUPERVISOR };
+module.exports = { WORKER_STOP_EVENTS, workerStopObservation, WATCHDOG_STOP_EVENTS, SCAN_STOP_EVENTS, gateSyscallObservation, watchdogStopObservation, gateDeclineDetail, canFinish, releaseScratch, noVerdict, REASONS, runFullGate, SCRATCH_ROOT, NO_VERDICT_SECRET, NO_VERDICT, MESSAGES, CUSTODY, revision, relay, groupPeers, nodeOptionTokens, supervisorSnapshot, SUPERVISOR };
