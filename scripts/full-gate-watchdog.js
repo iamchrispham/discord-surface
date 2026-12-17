@@ -4,7 +4,7 @@ const { spawn } = require('node:child_process');
 const { createWatchdogCollector, COLLECTOR_CHECKPOINTS, COLLECTOR_CHECKPOINT_PREFIX, COLLECTOR_FAILURE_ORIGINS } = require('./full-gate/watchdog-collector');
 const fs = require('node:fs');
 const { MESSAGES, CUSTODY, WATCHDOG_STOP_EVENTS, SCAN_STOP_EVENTS, gateSyscallObservation, watchdogStopObservation, REASONS, NO_VERDICT, canFinish, NO_VERDICT_SECRET } = require('./full-gate');
-const [deadline, callerDeadline, leader, entry, ...args] = process.argv.slice(2);
+const [deadline, callerDeadline, leader] = process.argv.slice(2);
 const group = Number(leader);
 const PROCESS_MONITOR_INTERVAL_MS = 1000;
 const PROCESS_OBSERVATION_CAP_MS = 1000;
@@ -17,6 +17,14 @@ const OBSERVATION_PHASE_BOUNDS = Object.freeze({
   SIGTERM: 'cleanup',
   SIGKILL: 'cleanup',
   orphan: 'cleanup'
+});
+const DRAIN_STEPS = Object.freeze({
+  PREVIOUS_SCAN: 'previous-scan',
+  CUSTODY_ACK: 'custody-ack',
+  PROCESS_TABLE: 'process-table',
+  GROUP_PEERS: 'group-peers',
+  ESCAPED_DESCENDANTS: 'escaped-descendants',
+  CLEANUP_CONFIRMATION: 'cleanup-confirmation'
 });
 const DARWIN_PROCESS_IDENTITY_FLAGS = Object.freeze(['-I', '-S', '-B']);
 const DARWIN_IDENTITY = /^darwin:[1-9]\d*:\d{1,6}:[1-9]\d*:[1-9]\d*$/;
@@ -328,17 +336,20 @@ function sameProcessIdentity(expected, actual) {
 async function readProcessTable(phase) {
   processTableObservation = lastTableExit = null;
   const nativeMonitor = process.platform === 'darwin' && phase.kind === 'monitor';
+  const drain = phase.kind === 'drain';
   phase.nativeMonitor = nativeMonitor;
   // An identity read belongs to the table before it, so a stop never reports one from an earlier attempt.
   identityObservation = null;
+  if (drain) drainStep = DRAIN_STEPS.CUSTODY_ACK;
   if (!await holdCustody(phase)) return null;
+  if (drain) drainStep = DRAIN_STEPS.PROCESS_TABLE;
   const unresolvedScope = new Set([...escapedDescendants].filter(([, identity]) => identity === null).map(([pid]) => pid));
   const command = nativeMonitor ? process.env.PYTHON || 'python3' : 'ps';
   const args = nativeMonitor
     ? [...DARWIN_PROCESS_IDENTITY_FLAGS, '-c', DARWIN_PROCESS_IDENTITY_SCRIPT, '--table', String(group), String(process.pid),
       ...[...unresolvedScope].map(String)]
-    : ['-A', '-o', 'pid=,ppid=,pgid=,stat='];
-  const result = await collector.run(phase, command, args, { ...process.env, LC_ALL: 'C' });
+    : ['-A', '-o', drain ? 'pid=,ppid=,pgid=,stat=,lstart=' : 'pid=,ppid=,pgid=,stat='];
+  const result = await collector.run(phase, command, args, { ...process.env, LC_ALL: 'C', ...(drain && { TZ: 'UTC0' }) });
   lastTableExit = phase.childExit;
   if (result.status !== 0 && !SCAN_TIMEOUT_ORIGINS.has(result.failureOrigin)) phase.failed = true;
   try {
@@ -347,11 +358,11 @@ async function readProcessTable(phase) {
   if (result.status !== 0 || !currentObservation(phase)) return null;
   const identities = new Map();
   const rows = result.stdout.split('\n').map(line => {
-    const match = line.trim().match(nativeMonitor
-      ? /^(\d+)\s+(\d+)\s+(\d+)\s+(\S+)(?:\s+(\S+))?$/
-      : /^(\d+)\s+(\d+)\s+(\d+)\s+(\S+)$/);
+    const match = line.trim().match(/^(\d+)\s+(\d+)\s+(\d+)\s+(\S+)(?:\s+(.+))?$/);
+    if (match?.[5] && !drain && (!nativeMonitor || /\s/.test(match[5]))) return null;
     if (!match) return null;
     const row = { pid: Number(match[1]), parent: Number(match[2]), pgid: Number(match[3]), state: match[4] };
+    if (drain) row.startTime = match[5] ?? null;
     const rememberedUnresolved = unresolvedScope.has(row.pid) && escapedDescendants.get(row.pid) === null;
     if (nativeMonitor && row.pid !== process.pid && row.pid !== result.pid && (row.pgid !== group || rememberedUnresolved) && !row.state.startsWith('Z')
         && DARWIN_IDENTITY.test(match[5] || '')) identities.set(row.pid, match[5]);
@@ -399,10 +410,13 @@ async function hasLiveEscapedDescendants(rows, phase, freshEscapes) {
   if (!currentObservation(phase)) return true;
   const livePids = new Set(rows.filter(row => !row.state.startsWith('Z')).map(row => row.pid));
   const candidates = [...escapedDescendants].filter(([pid]) => livePids.has(pid));
+  if (phase.kind === 'drain') recordDrainEscapes(rows, candidates);
   if (candidates.some(([pid, identity]) => identity === null || freshEscapes.has(pid))) return true;
   if (candidates.length === 0) return false;
   const observed = await readProcessIdentities(candidates.map(([pid]) => pid), phase);
   if (!currentObservation(phase)) return true;
+  if (phase.kind === 'drain') recordDrainEscapes(rows, candidates.filter(([pid, expected]) =>
+    !observed.has(pid) || sameProcessIdentity(expected, observed.get(pid))));
   for (const [pid, expected] of candidates) {
     if (!observed.has(pid) || sameProcessIdentity(expected, observed.get(pid))) return true;
     escapedDescendants.delete(pid);
@@ -443,7 +457,16 @@ async function completeCleanup() {
   await collector.whenClosed();
   if (completionSent || stopping) return;
   const completionDeadline = observationDeadline('drain');
-  if (completionDeadline === null || Date.now() >= completionDeadline) return process.exit(NO_VERDICT);
+  if (completionDeadline === null) return process.exit(NO_VERDICT);
+  if (Date.now() >= completionDeadline) {
+    try {
+      if (process.connected) {
+        return process.send({ kind: MESSAGES.STOP, observation: stopObservationReport(WATCHDOG_STOP_EVENTS.CHECK_DEADLINE, null, false, true) },
+          () => process.exit(NO_VERDICT));
+      }
+    } catch {}
+    return process.exit(NO_VERDICT);
+  }
   completionSent = true;
   clearTimeout(drainRecheckTimer);
   drainRecheckTimer = undefined;
@@ -485,7 +508,17 @@ async function finishStop() {
     process.exit(NO_VERDICT);
   }, 50);
 }
-function stop(event, error, late = false) {
+function stopObservationReport(event, error, late, drainExpired) {
+  const gap = late ? Math.round(monotonicNow() - lastCompleteTable) : undefined;
+  // A cancelled scanner can exit after its attempt was reported; its exit is known only now.
+  const lastTable = processTableObservation && { ...processTableObservation,
+    status: processTableObservation.status ?? lastTableExit?.code ?? null, signal: processTableObservation.signal ?? lastTableExit?.signal ?? null };
+  const drain = draining && !completionSent && drainExpired
+    ? { step: drainStep, run: group + '@' + deadline, processes: drainProcesses }
+    : undefined;
+  return watchdogStopObservation({ event, errorCode: error?.code, lastTable, lastIdentity: identityObservation, gap, drain });
+}
+function stop(event, error, late = false, parentDeadline = false) {
   if (stopping) return;
   stopping = true;
   clearTimeout(drainRecheckTimer);
@@ -495,11 +528,9 @@ function stop(event, error, late = false) {
   ++observationGeneration;
   boundaryPending = false;
   let observation;
-  const gap = late ? Math.round(monotonicNow() - lastCompleteTable) : undefined;
-  // A cancelled scanner can exit after its attempt was reported; its exit is known only now.
-  const lastTable = processTableObservation && { ...processTableObservation,
-    status: processTableObservation.status ?? lastTableExit?.code ?? null, signal: processTableObservation.signal ?? lastTableExit?.signal ?? null };
-  try { observation = watchdogStopObservation({ event, errorCode: error?.code, lastTable, lastIdentity: identityObservation, gap }); } catch {}
+  const drainExpired = parentDeadline || event === WATCHDOG_STOP_EVENTS.TIMER || event === WATCHDOG_STOP_EVENTS.CHECK_DEADLINE
+    || (late && event === WATCHDOG_STOP_EVENTS.DRAIN_TABLE);
+  try { observation = stopObservationReport(event, error, late, drainExpired); } catch {}
   clearInterval(processMonitor);
   process.on('SIGTERM', () => {});
   collector.cancel();
@@ -517,6 +548,15 @@ function stop(event, error, late = false) {
 let drainRecheckTimer;
 let drainCheckInFlight = false;
 let drainRecheckRequested = false;
+let drainStep = DRAIN_STEPS.PREVIOUS_SCAN;
+let drainProcesses = null;
+function recordDrainProcesses(rows) {
+  drainProcesses = rows.map(({ pid, parent, pgid, startTime }) => ({ pid, parent, pgid, startTime }));
+}
+function recordDrainEscapes(rows, candidates) {
+  const pids = new Set(candidates.map(([pid]) => pid));
+  recordDrainProcesses(rows.filter(row => pids.has(row.pid) && !row.state.startsWith('Z')));
+}
 function scheduleDrainCheck(generation) {
   if (stopping || completionSent || !draining || generation !== observationGeneration) return;
   if (drainCheckInFlight) {
@@ -544,6 +584,7 @@ async function check() {
   let phase;
   const limit = endOfRunDeadline();
   try {
+    drainStep = DRAIN_STEPS.PREVIOUS_SCAN;
     phase = await freshObservation('drain', limit);
     if (stopping) return;
     if (!phase) return endOfRunMissed(limit, REFUSED_START_MARGIN_MS) ? stopLate('drain') : stop(WATCHDOG_STOP_EVENTS.DRAIN_TABLE);
@@ -553,10 +594,13 @@ async function check() {
     if (endOfRunMissed(limit)) return stopLate('drain');
     const freshEscapes = await rememberEscapedDescendants(table.rows, phase);
     const peers = table.rows.filter(row => row.pgid === group && ![process.pid, group, table.scannerPid].includes(row.pid) && !row.state.startsWith('Z'));
+    drainStep = DRAIN_STEPS.GROUP_PEERS;
+    recordDrainProcesses(peers);
     if (peers.length) {
       drainRecheckRequested = true;
       return;
     }
+    drainStep = DRAIN_STEPS.ESCAPED_DESCENDANTS;
     const liveEscapes = await hasLiveEscapedDescendants(table.rows, phase, freshEscapes);
     if (stopping || phase.generation !== observationGeneration) return;
     if (!currentObservation(phase)) return scanFailed(phase, 'drain', WATCHDOG_STOP_EVENTS.DRAIN_ESCAPES);
@@ -566,6 +610,7 @@ async function check() {
     }
     finishObservation(phase);
     phase = undefined;
+    drainStep = DRAIN_STEPS.CLEANUP_CONFIRMATION;
     await completeCleanup();
   } catch (error) { stop(WATCHDOG_STOP_EVENTS.DRAIN_TABLE, error); }
   finally {
@@ -616,7 +661,10 @@ process.on('message', message => {
     if (!body) watchProcessTable();
     check();
   }
-  if (message.kind === MESSAGES.STOP) { orphan ||= Boolean(message.orphan); stop(WATCHDOG_STOP_EVENTS.PARENT_STOP); }
+  if (message.kind === MESSAGES.STOP) {
+    orphan ||= Boolean(message.orphan);
+    stop(WATCHDOG_STOP_EVENTS.PARENT_STOP, undefined, false, message.reason === REASONS.TIMEOUT);
+  }
 });
 process.on('disconnect', () => { orphan = true; custodyWait?.finish(true); stop(WATCHDOG_STOP_EVENTS.PARENT_DISCONNECT); });
 process.on('SIGTERM', () => stop(WATCHDOG_STOP_EVENTS.SIGTERM));
