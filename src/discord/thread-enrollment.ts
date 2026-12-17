@@ -178,6 +178,16 @@ interface ThreadDeadlineAttempt {
 }
 const compareIds = (a: string, b: string) => BigInt(a) < BigInt(b) ? -1 : BigInt(a) > BigInt(b) ? 1 : 0;
 
+// Discord.js's channel manager drops a request signal, so a cache miss reads REST directly to stay abortable.
+async function lookupChannel(client: ThreadGateway['client'], id: string, signal?: AbortSignal): Promise<ThreadChannel | null> {
+  const { Client, Routes } = discord();
+  if (!(client instanceof Client)) return client.channels.fetch(id);
+  const cached = client.channels.cache.get(id);
+  if (cached && !cached.partial) return cached as unknown as ThreadChannel;
+  const data = await client.rest.get(Routes.channel(id), { signal });
+  return (client.channels as unknown as { _add(data: unknown): ThreadChannel | null })._add(data);
+}
+
 interface RefusalAttempt {
   id: string;
   fetchChannel(id: string): Promise<ThreadChannel | null>;
@@ -211,11 +221,11 @@ export async function enrollPublicThread(state: ThreadStateOwner, client: Thread
   let adoptionCutoff: string | null = null;
   if (!existing?.active) {
     const { ChannelType } = discord();
-    const parent = snapshot?.parent ?? await client.channels.fetch(parentId);
+    const parent = snapshot?.parent ?? await lookupChannel(client, parentId, signal);
     if (parent?.type !== ChannelType.GuildText || parent.guildId !== binding.guildId) {
       throw new Error('Thread parent must be the bound public text channel');
     }
-    const thread = snapshot?.thread ?? await client.channels.fetch(threadId);
+    const thread = snapshot?.thread ?? await lookupChannel(client, threadId, signal);
     if (!thread && snapshot?.operatorId) throw new Error('Automatic thread enrollment could not resolve the thread');
     assertPublicThread(thread, binding, threadId, client.user);
     if (snapshot?.operatorId && thread.ownerId !== snapshot.operatorId) {
@@ -317,6 +327,8 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
     return true;
   };
   try {
+    // Once the wait gives up, nobody reads this lookup, so its request stops too.
+    const lookup = new AbortController();
     const channel = await wait(() => {
       if (!current()) throw stale();
       if (!checkpointOnly && !refusalAttempt) {
@@ -327,8 +339,9 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
         if (!pending) throw stale();
       }
       recoveryAttempted = true;
-      return recoveryFetch(() => refusalAttempt ? refusalAttempt.fetchChannel(enrollment.threadId) : gateway.client.channels.fetch(enrollment.threadId));
-    }, signal, deadline);
+      return recoveryFetch(() => refusalAttempt ? refusalAttempt.fetchChannel(enrollment.threadId)
+        : lookupChannel(gateway.client, enrollment.threadId, lookup.signal));
+    }, signal, deadline).finally(() => lookup.abort());
     channelResolved = true;
     if (!current()) return false;
     assertPublicThread(channel, binding, enrollment.threadId, gateway.client.user);
