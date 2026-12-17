@@ -1,5 +1,7 @@
 import * as path from 'node:path';
 
+const { printedCommand } = require('../src/cli/printed-command') as { printedCommand(command: string): string };
+
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export type OrdinaryProvider = 'codex' | 'claude';
@@ -163,13 +165,14 @@ export function ordinaryBindingDecision(
   const conductorOwned = Boolean(existing.conductorId || existing.repoKey);
   if (!ordinaryMarker || conductorOwned) {
     const owner = conductorOwned ? 'a conductor' : 'an incompatible owner';
-    throw new Error(`channel is already bound to ${owner}; drain and unbind the existing binding before retrying ordinary-bind`);
+    const bindCommand = request.provider === 'claude' ? 'ordinary-claude-bind' : 'ordinary-bind';
+    throw new Error(`channel is already bound to ${owner}. Drain the existing binding and run ${printedCommand('unbind')} before retrying ${printedCommand(bindCommand)}`);
   }
   if (request.provider === 'claude') {
     throw new Error('channel is already bound to another owner; Claude owner replacement requires an explicit supported handoff');
   }
   const handoffCommand = [
-    'handoff --ordinary --provider codex',
+    printedCommand('handoff --ordinary --provider codex'),
     `--channel-id ${request.channelId}`,
     `--from-native-id ${existing.nativeId}`,
     `--from-generation ${existing.generation}`,

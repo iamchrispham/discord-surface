@@ -114,7 +114,7 @@ for (const [route, calls] of Object.entries(cases)) {
       assert.equal(printed.length, 1);
       assert.match(warnings.join(''), /fence.*150.*may still be/i);
     } else {
-      assert.match(observed.error.message, new RegExp(`(?:deadline|timed out).*Run ${route} again`, 'i'));
+      assert.match(observed.error.message, new RegExp(`(?:deadline|timed out).*Run discord-surface ${route} again`, 'i'));
       assert.deepEqual(binding, before);
       assert.deepEqual(f.state.getBinding(channel.id), before, 'a late answer cannot authorize a transition');
       assert.deepEqual(f.state.getIntakeWatermark(channel.id), watermark);

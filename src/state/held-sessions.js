@@ -4,6 +4,7 @@ const { MESSAGE_STATES, READINESS } = require('../state');
 const { OWNER_BLOCKING_STATES, deliveryRouteId, hasCurrentNativeAcknowledgment, isDiscordId, nativeOwnerKey,
   ownerHoldScope, unreadyThreadHold } = require('./owner-hold');
 const { HOLD_RELEASE } = require('./uncertain-hold-release');
+const { printedCommand } = require('../cli/printed-command');
 
 const HOLD_REASON = Object.freeze({
   UNCERTAIN: 'uncertain_delivery',
@@ -18,7 +19,7 @@ function holdDetails(state, message, notSubmitted) {
   if (phase === MESSAGE_STATES.UNCERTAIN) {
     if (!ownerHoldScope(state, message)) return null;
     return { reason: HOLD_REASON.UNCERTAIN, since: updatedAt,
-      endsWith: `recover --message-id ${id} --resolution <submitted|not_submitted|${HOLD_RELEASE.resolution}>` };
+      endsWith: printedCommand(`recover --message-id ${id} --resolution <submitted|not_submitted|${HOLD_RELEASE.resolution}>`) };
   }
   const routeId = deliveryRouteId(message);
   if (phase === MESSAGE_STATES.DISPATCHING || phase === MESSAGE_STATES.SUBMITTED) {
@@ -26,15 +27,15 @@ function holdDetails(state, message, notSubmitted) {
   }
   if (phase === MESSAGE_STATES.REPLYING) return { reason: HOLD_REASON.REPLYING, since: updatedAt, endsWith: 'automatic' };
   if (notSubmitted) return { reason: HOLD_REASON.NOT_SUBMITTED, since: notSubmitted.heldSince,
-    endsWith: `recover --intake-channel-id ${routeId}` };
+    endsWith: printedCommand(`recover --intake-channel-id ${routeId}`) };
   const courier = state.getCourierAttempt(id);
   if (courier) return { reason: HOLD_REASON.NOT_SUBMITTED, since: courier.attempt.createdAt,
-    endsWith: `recover --courier-message-id ${id} --courier-attempt-id ${courier.attempt.attemptId}` };
+    endsWith: printedCommand(`recover --courier-message-id ${id} --courier-attempt-id ${courier.attempt.attemptId}`) };
   const thread = unreadyThreadHold(state, message);
   if (!thread) return null;
   return { reason: HOLD_REASON.THREAD, threadState: thread.state, since: message.createdAt,
     endsWith: thread.state === READINESS.GAP || thread.state === READINESS.UNAVAILABLE
-      ? `recover --intake-channel-id ${routeId}` : 'automatic' };
+      ? printedCommand(`recover --intake-channel-id ${routeId}`) : 'automatic' };
 }
 
 // Status already loads the unresolved rows. Do not read completed history to count the queue behind a hold.

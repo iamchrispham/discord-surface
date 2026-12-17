@@ -1,6 +1,7 @@
 'use strict';
 
 const { guardListener, scheduleTimeout } = require('../scheduled-callback');
+const { printedCommand } = require('../cli/printed-command');
 const { MESSAGE_STATES } = require('../state');
 const { THREAD_STATES } = require('../state/thread-enrollment');
 const { RECOVERY_DEADLINE_MARKER_PREFIX, isInterruptedRetryBoundary, isRetryableFetchBoundary } = require('./recovery-fetch');
@@ -19,7 +20,7 @@ function isRetryableThreadDelivery(enrollment) {
 }
 
 function threadRecoveryCommand(threadId) {
-  return `discord-surface recover --intake-channel-id ${threadId}`;
+  return printedCommand(`recover --intake-channel-id ${threadId}`);
 }
 
 function createThreadDeadlineRetry(gateway, wait, report) {

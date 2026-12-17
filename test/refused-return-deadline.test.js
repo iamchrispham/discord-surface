@@ -263,6 +263,7 @@ test('ten deadlines survive reopening the store and leave a visible pending thre
   }
   assert.equal(logs.filter(line => line.includes('return deadline')).length, 10);
   assert.match(logs.at(-1), /Automatic retries ended.*recover --intake-channel-id 2000/);
+  assert.ok(logs.at(-1).endsWith('Run discord-surface recover --intake-channel-id 2000.'), logs.at(-1));
   await f.gateway.checkpointHealthyIntake(new AbortController().signal, f.gateway.lifecycleEpoch, new Map([[THREAD, 1]]));
   assert.equal(f.calls.length, requests);
 });
