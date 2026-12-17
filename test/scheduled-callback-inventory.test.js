@@ -464,6 +464,11 @@ const LOGGED_CATCHES = {
     'Discord reply reconciliation retry failed': HANDS_OFF,
     'Discord accepted custody recovery retry failed': HANDS_OFF
   },
+  'src/discord/pickup-overdue-reply.js': {
+    'Pickup overdue reply outcome for': 'the attempt stays unsettled, which counts as an unknown outcome: never posted again, and status still shows the hold',
+    'Pickup overdue check failed': 'the check asks the acknowledgment watch to run it again one retry gap later',
+    'Pickup overdue check for': 'the check asks the acknowledgment watch to run it again one retry gap later'
+  },
   'src/discord/startup-thread-enrollment.js': {
     'startup held thread cleanup failed': 'the records remain guarded by the current route and are checked again at the next startup',
     'Discord thread discovery enrollment for': 'the shared scan returns retryable failures to its caller',

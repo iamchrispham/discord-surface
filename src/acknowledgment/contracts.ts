@@ -70,6 +70,8 @@ export interface AcknowledgmentWaitStopped {
 
 export interface AcknowledgmentWatch {
   drain(): Promise<void>;
+  // Makes the existing timer fire no later than `at`, and does nothing else.
+  wakeBy(at: number): void;
   stop(): Promise<void>;
 }
 
@@ -83,6 +85,8 @@ export interface AcknowledgmentWatchOptions {
   deliver?: AcknowledgmentDelivery;
   onAcknowledged?: ((messageId: string) => unknown | Promise<unknown>) | null;
   receiptObserver?: { kind: string; notify: (messageIds: string[] | null) => void };
+  // Runs on every drain and returns when it is next due, or null. It must not throw.
+  checkOverdue?: ((now: number) => number | null) | null;
   logger?: (message: string) => void;
   watchFactory?: typeof fs.watch;
   rearmMs?: number;

@@ -67,6 +67,7 @@ const { startAnswerNotice } = require('./discord/unrecorded-answer-notice');
 const { createAnswerNoticeScheduler } = require('./discord/answer-notice-scheduler');
 const { RECOVERY_POLICIES } = require('./discord/recovery-policy');
 const { createNotSubmittedFollowUp } = require('./discord/not-submitted-follow-up');
+const { createPickupOverdueReply } = require('./discord/pickup-overdue-reply');
 const { readNoticeHistory } = require('./discord/notice-history');
 const { retryPendingThread } = require('./discord/pending-thread-retry');
 const { readPendingHandoffChannels, readBindings, readOrdinaryBinding } = require('./discord/recovery-poll-reads');
@@ -470,7 +471,10 @@ class DiscordGateway {
         this.reconcilePending(approvedResendsOnly ? null : undefined, { allowPaused: true, messageIds, approvedResendsOnly }),
       canRecoverResends: () => this.started && this.transportReady,
       heldAfterLaunchFailure: messageId => this.notSubmittedFollowUp.heldAfterLaunchFailure(messageId),
-      onLaunched: messageId => this.notSubmittedFollowUp.noteLaunched(messageId),
+      onLaunched: messageId => {
+        this.notSubmittedFollowUp.noteLaunched(messageId);
+        this.pickupOverdueReply.noteHandOver(messageId);
+      },
       courierRoute: courierRoute || recoveryOptions.courierRoute || null,
       observeOptions: {
         ...observeOptions,
@@ -496,6 +500,17 @@ class DiscordGateway {
         this.inFlight.add(work);
         work.finally(() => this.inFlight.delete(work));
       }
+    });
+    this.pickupOverdueReply = createPickupOverdueReply({
+      state,
+      send: (message, notice) => this.sendTransportReceipt(message, notice),
+      canSend: () => this.canSendDeliveryNotice(),
+      track: work => {
+        this.inFlight.add(work);
+        work.finally(() => this.inFlight.delete(work));
+      },
+      wakeBy: at => this.acknowledgments?.wakeBy(at),
+      logger: line => this.logger(line)
     });
     this.decisionConsumer = createDecisionConsumer({
       state,

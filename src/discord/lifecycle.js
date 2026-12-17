@@ -175,6 +175,7 @@ function createGatewayLifecycleHandlers({
         const watcher = watchAcknowledgments(options);
         return {
           drain: watcher.drain,
+          wakeBy: watcher.wakeBy,
           async stop() {
             try { await watcher.stop(); }
             finally { await draining; }
@@ -189,6 +190,7 @@ function createGatewayLifecycleHandlers({
           kind: COURIER_RECEIPT_KINDS.RECONCILED_NOT_SUBMITTED,
           notify: messageIds => this.consumer.observeResendApprovals(messageIds)
         },
+        checkOverdue: now => this.pickupOverdueReply.check(now),
         onAcknowledged: messageId => {
           if (this.stopping) return null;
           const message = this.state.getMessage(messageId);
