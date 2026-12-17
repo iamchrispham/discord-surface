@@ -471,7 +471,11 @@ class DiscordGateway {
         this.reconcilePending(approvedResendsOnly ? null : undefined, { allowPaused: true, messageIds, approvedResendsOnly }),
       canRecoverResends: () => this.started && this.transportReady,
       heldAfterLaunchFailure: messageId => this.notSubmittedFollowUp.heldAfterLaunchFailure(messageId),
-      onLaunched: messageId => this.notSubmittedFollowUp.noteLaunched(messageId),
+      onLaunched: messageId => {
+        this.notSubmittedFollowUp.noteLaunched(messageId);
+        // A hand-over starts a reply clock, and the store directory need not tell the pickup watch about it.
+        this.acknowledgments?.drain();
+      },
       courierRoute: courierRoute || recoveryOptions.courierRoute || null,
       observeOptions: {
         ...observeOptions,

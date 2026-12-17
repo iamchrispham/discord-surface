@@ -5,8 +5,7 @@ const { caughtReader, caughtText } = require('./recovery-fetch');
 const { classifyTransportReceiptError } = require('./transport-receipts');
 const { NOTICE_RETRY_GAP_MS } = require('./notice-retry-schedule');
 const {
-  PICKUP_OVERDUE_MS, PICKUP_REPLY_WINDOW_MS,
-  beginPickupOverdueReply, listPickupOverdueCandidates, pickedUp, recordPickupOverdueReplyOutcome
+  PICKUP_OVERDUE_MS, beginPickupOverdueReply, listPickupOverdueCandidates, pickedUp, recordPickupOverdueReplyOutcome
 } = require('../state/pickup-overdue');
 
 function pickupOverdueReplyText(messageId) {
@@ -58,17 +57,17 @@ function createPickupOverdueReply({ state, send, canSend, track, logger = () => 
     let next = Infinity;
     let candidates;
     try {
-      candidates = listPickupOverdueCandidates(state);
+      candidates = listPickupOverdueCandidates(state, now);
     } catch (error) {
       logger(`Pickup overdue check failed: ${caughtText(error)}`);
       return now + NOTICE_RETRY_GAP_MS;
     }
     const current = new Set(candidates.map(candidate => candidate.id));
     for (const id of refused) if (!current.has(id)) refused.delete(id);
-    for (const { id, offeredAt } of candidates) {
-      if (refused.has(id) || !(now - offeredAt < PICKUP_REPLY_WINDOW_MS)) continue;
-      if (now < offeredAt + PICKUP_OVERDUE_MS) {
-        next = Math.min(next, offeredAt + PICKUP_OVERDUE_MS);
+    for (const { id, clock } of candidates) {
+      if (refused.has(id)) continue;
+      if (now < clock.dueAt) {
+        next = Math.min(next, clock.dueAt);
         continue;
       }
       // A post is checked again one gap later, when a retry its outcome allows is due, without waiting for a store write.

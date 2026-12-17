@@ -1467,9 +1467,16 @@ Gateway. The reply is posted on the message and mentions its sender:
 
 > The Gateway had no pickup confirmation 5 minutes after the listener accepted this message. Later messages wait while this delivery holds the session. Do not send it again. Ask the session in its terminal to look up Discord message `ID` and pick it up only if it has not already started working on it. 👀 means pickup was confirmed.
 
-The latest offer is the accepted dispatch, or a later offer to a new listener instance that may
-have reached it, so a new listener instance starts the 5 minutes again. Only a message the
-operator wrote gets the reply. A button click or slash command, a message from another session, a
+An offer is the accepted dispatch, or a later offer to a new listener instance that may have
+reached it: every such offer except one whose saved outcome says nothing was written, so an offer
+whose outcome was never saved because the Gateway stopped counts. The 5 minutes run from the
+latest offer, so a new listener instance starts them again. Once a message has gone 10 minutes
+after an offer with no pickup and no reply posted, it never gets the reply, whatever is offered
+to it later. The Gateway reads this from the stored offers in time order: a gap of 10 minutes or
+more between one offer and the next, or between the latest offer and now, ends it. So messages
+from before this reply existed, a message held while the Gateway was stopped for 10 minutes and a
+run of failed posts stay quiet when a new listener attaches, and `status` still shows them
+overdue. Only a message the operator wrote gets the reply. A button click or slash command, a message from another session, a
 watcher notice and a message to a session reached through a queue get none. Nothing else changes:
 the event is not offered again, later messages keep waiting in order, and the binding stays ready.
 
@@ -1477,10 +1484,12 @@ The Gateway records the attempt before it posts, in the same transaction that fi
 a message picked up before that never gets the reply and a restart never posts a second one. It
 checks for a pickup again just before the request and posts nothing if one has landed. A post
 with an unknown outcome is never tried again. A post that was not sent or that Discord refused
-is tried again a minute later, but only while the latest offer is less than 10 minutes old. A
-message whose latest offer is already 10 minutes old when the Gateway first checks it, such as
-one held while the Gateway was stopped, gets no reply and shows as overdue in `status` only. The
-check runs with the acknowledgment watch and adds no timer. Each attempt and its outcome are
+is tried again a minute later while the message can still get the reply, at most five tries in
+all. A read of the store that fails while the Gateway checks a message is tried again a minute
+later. The check runs with the acknowledgment watch and adds no timer. When the Gateway hands a
+message to a listener it asks the watch to check at once, so the 5 minutes are timed from then.
+An offer made to a new listener reaches the watch the way a pickup does, through a change in the
+store's directory. Each attempt and its outcome are
 `pickup-overdue-reply-attempt` and `pickup-overdue-reply-outcome` rows in the `receipts` that
 `status` prints.
 

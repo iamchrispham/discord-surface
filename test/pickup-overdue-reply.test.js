@@ -37,7 +37,8 @@ const replyText = id => 'The Gateway had no pickup confirmation 5 minutes after 
 const okResponse = id => ({ ok: true, status: 200, json: async () => ({ id }) });
 
 // A listener that accepts every event in memory and a session that never picks it up unless the test acknowledges it.
-async function gatewayFixture(t, { seed, startAt = 0, respond = () => okResponse(`reply-${Date.now()}`) } = {}) {
+// `quiet` leaves the pickup watch to its own timer and store events: no test step drains it.
+async function gatewayFixture(t, { seed, startAt = 0, quiet = false, respond = () => okResponse(`reply-${Date.now()}`) } = {}) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: START });
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pickup-overdue-99-'));
   const state = new SurfaceState(path.join(dir, 'surface.sqlite'));
@@ -92,7 +93,7 @@ async function gatewayFixture(t, { seed, startAt = 0, respond = () => okResponse
   const settle = async () => {
     for (let index = 0; index < 4; index++) await flush();
     await gateway.consumer.waitForReceipts();
-    await gateway.acknowledgments?.drain();
+    if (!quiet) await gateway.acknowledgments?.drain();
     for (let index = 0; index < 4; index++) await flush();
   };
   async function advance(seconds) {
@@ -165,6 +166,16 @@ test('a listener session with no pickup 300 seconds after the offer gets one rep
     assert.deepEqual([f.state.getMessage(FIRST).state, f.state.getMessage(SECOND).state], ['submitted', 'accepted']);
     assert.equal(f.state.currentMessageBinding(f.state.getMessage(FIRST)).ready, true, 'readiness unchanged');
   });
+
+test('a message the Gateway hands to the listener gets the reply at 300 s with nothing else happening', { timeout: 60000 }, async t => {
+  const f = await gatewayFixture(t, { quiet: true });
+  await f.advance(3);
+  await f.send(FIRST);
+  await f.advance(302);
+  assert.deepEqual(f.replies(), []);
+  await f.advance(320);
+  assert.deepEqual({ events: f.events, at: f.replies().map(reply => Math.floor(reply.at)) }, { events: [FIRST], at: [303] });
+});
 
 test('a pickup within 300 seconds gets no reply and the later message is dispatched as before', { timeout: 60000 }, async t => {
   const f = await gatewayFixture(t);
@@ -314,6 +325,121 @@ test('a pickup that lands before the request stops the post at the send gate', a
   f.elapse(RETRY_GAP / 1000);
   assert.equal(owner.check(), null);
   assert.deepEqual({ posted, tries: work.length }, { posted: [], tries: 1 });
+});
+
+const NEW_LISTENER = '22222222-2222-4222-8222-222222222222';
+const refused = () => { throw Object.assign(new Error('Missing Access'), { outcome: 'not_sent' }); };
+
+// The reply owner over one store, with the clock set per check. `restart` drops everything the owner holds in memory.
+function replyOwner(t, state, respond = () => ({ id: 'reply' })) {
+  const posts = [];
+  const work = [];
+  const logs = [];
+  const create = () => createPickupOverdueReply({ state, canSend: () => true, track: promise => work.push(promise),
+    logger: line => logs.push(line),
+    async send(message) {
+      posts.push([message.id, (Date.now() - START) / 1000]);
+      return respond();
+    } });
+  let owner = create();
+  return {
+    posts, logs,
+    restart() { owner = create(); },
+    async checkAt(seconds) {
+      t.mock.timers.setTime(START + seconds * 1000);
+      const due = owner.check();
+      await Promise.all(work);
+      return due === null ? null : (due - START) / 1000;
+    }
+  };
+}
+
+function offerToNewListener(state, id, outcome) {
+  const detail = { nativeId: NATIVE_ID, generation: 1, listenerInstanceId: NEW_LISTENER };
+  state.receipt(id, REOFFER_RECEIPT_KINDS.ATTEMPT, detail);
+  if (outcome) state.receipt(id, REOFFER_RECEIPT_KINDS.OUTCOME, { ...detail, outcome, recipientListenerInstanceId: NEW_LISTENER });
+}
+
+for (const [label, age] of [['an hour', 3600], ['a day', 86400], ['90 days', 90 * 86400]]) {
+  test(`a message offered ${label} ago gets no reply after an offer to a new listener, also after a restart`, async t => {
+    const f = storeFixture(t);
+    const ids = ['301', '302', '303'];
+    for (const id of ids) f.submitted(id);
+    const owner = replyOwner(t, f.state);
+    assert.equal(await owner.checkAt(age), null);
+    t.mock.timers.setTime(START + (age + 5) * 1000);
+    offerToNewListener(f.state, '301', 'submitted');
+    offerToNewListener(f.state, '302', 'uncertain');
+    offerToNewListener(f.state, '303', null);
+    for (const after of [300, 600, 1200]) await owner.checkAt(age + 5 + after);
+    owner.restart();
+    await owner.checkAt(age + 5 + 1500);
+    const holds = f.state.statusHistory().heldSessions.map(hold => [hold.messageId, hold.reason]);
+    assert.deepEqual({ posts: owner.posts, holds }, { posts: [], holds: ids.map(id => [id, 'pickup_overdue']) });
+  });
+}
+
+test('a fresh message whose listener is replaced at 120 s gets one reply at 420 s', async t => {
+  const f = storeFixture(t);
+  f.submitted('301');
+  const owner = replyOwner(t, f.state);
+  assert.equal(await owner.checkAt(0), 300);
+  t.mock.timers.setTime(START + 120_000);
+  offerToNewListener(f.state, '301', 'submitted');
+  assert.equal(await owner.checkAt(300), 420);
+  for (const seconds of [420, 480, 1200]) await owner.checkAt(seconds);
+  assert.deepEqual(owner.posts, [['301', 420]]);
+});
+
+test('a message whose Gateway was down from 60 s to 1,200 s gets no reply after an offer to a new listener', async t => {
+  const f = storeFixture(t);
+  f.submitted('301');
+  const owner = replyOwner(t, f.state);
+  assert.equal(await owner.checkAt(60), 300);
+  t.mock.timers.setTime(START + 1_200_000);
+  offerToNewListener(f.state, '301', 'submitted');
+  owner.restart();
+  for (const seconds of [1200, 1500, 1800]) await owner.checkAt(seconds);
+  assert.deepEqual(owner.posts, []);
+});
+
+for (const replacedAt of [550, 700]) {
+  test(`five refused posts and a new listener at ${replacedAt} s start no further try`, async t => {
+    const f = storeFixture(t);
+    f.submitted('301');
+    const owner = replyOwner(t, f.state, refused);
+    for (const seconds of [300, 360, 420, 480, 540]) await owner.checkAt(seconds);
+    t.mock.timers.setTime(START + replacedAt * 1000);
+    offerToNewListener(f.state, '301', 'submitted');
+    for (const seconds of [replacedAt + 300, replacedAt + 360, replacedAt + 600]) await owner.checkAt(seconds);
+    assert.deepEqual(owner.posts.map(([, at]) => at), [300, 360, 420, 480, 540]);
+  });
+}
+
+test('an offer to a new listener whose outcome was never saved restarts the clock', async t => {
+  const f = storeFixture(t);
+  f.submitted('301');
+  t.mock.timers.setTime(START + 290_000);
+  offerToNewListener(f.state, '301', null);
+  const owner = replyOwner(t, f.state);
+  assert.equal(await owner.checkAt(300), 590);
+  await owner.checkAt(590);
+  assert.deepEqual(owner.posts, [['301', 590]]);
+});
+
+test('a read that fails while the author is checked is tried again at the next check', async t => {
+  const f = storeFixture(t);
+  f.submitted('301');
+  const read = f.state.isInteractionMessage.bind(f.state);
+  let failures = 1;
+  t.mock.method(f.state, 'isInteractionMessage', id => {
+    if (failures-- > 0) throw new Error('database is locked');
+    return read(id);
+  });
+  const owner = replyOwner(t, f.state);
+  assert.equal(await owner.checkAt(300), 360);
+  await owner.checkAt(360);
+  assert.deepEqual({ posts: owner.posts, logged: owner.logs.length }, { posts: [['301', 360]], logged: 1 });
 });
 
 test('status prints the overdue ending without store flags', async t => {
