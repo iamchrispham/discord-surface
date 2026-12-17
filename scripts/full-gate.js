@@ -98,12 +98,14 @@ function gateDeclineDetail(detail, observed) {
   if (drain) {
     const { drain: _drain, ...watchdogStop } = observed.watchdogStop;
     observed = { ...observed, watchdogStop };
-    const processes = drain.processes === null ? 'unknown (no completed process observation)' : JSON.stringify(drain.processes);
-    detail = 'watchdog drain deadline expired before cleanup was confirmed, pending=' + drain.step
-      + ' run=' + drain.run + ' last counted=' + processes + '. ' + detail;
   }
   const suffix = ' observed=' + JSON.stringify(observed);
-  return Buffer.byteLength(suffix, 'utf8') <= 1024 ? detail + suffix : detail;
+  const line = Buffer.byteLength(suffix, 'utf8') <= 1024 ? detail + suffix : detail;
+  if (!drain) return line;
+  // Readers match the line as it was before the drain report, so the report only ever follows it.
+  const processes = drain.processes === null ? 'unknown (no completed process observation)' : JSON.stringify(drain.processes);
+  return line + ' watchdog drain deadline expired before cleanup was confirmed, pending=' + drain.step
+    + ' run=' + drain.run + ' last counted=' + processes;
 }
 function lateScanDetail(observed) {
   const stop = observed.firstStop?.event === 'watchdog-stop' ? observed.watchdogStop : null;
