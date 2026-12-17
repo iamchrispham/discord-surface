@@ -544,6 +544,8 @@ async function decisionPresent(args, dependencies = {}) {
   }
 }
 
+let notifyAddRetryDeadline;
+
 async function main() {
   const { command, subcommand, args } = parseArgs(process.argv.slice(2));
   if (command === 'help' || args.help === true) return printUsage(command === 'help' ? subcommand : command);
@@ -625,7 +627,7 @@ async function main() {
     case 'watcher-consume': return watcherConsume(args);
     case 'decision-present': return decisionPresent(args);
     case 'thread-enroll': return threadEnroll(args);
-    case 'thread-open': return threadOpen(args);
+    case 'thread-open': return threadOpen(args, { onAddRetryDeadline: notifyAddRetryDeadline });
     case 'thread-archive': {
       const result = await threadArchive(args);
       if (!result.archived) process.exitCode = 1;
@@ -654,10 +656,16 @@ async function main() {
 module.exports = { agentComplete, agentSend, agentWithdraw, attachOrdinaryListener, bindingArgs, boardRefresh, claudeChannel, claudeMonitor, claudeReply, conductorMarker, createBindingWakeController, decisionPresent, detachOrdinaryListener, directPost, directPostFileCleanup, ensureProvisionedChannel, GATEWAY_CAPABILITIES, gatewayProcessStatus, handoffInternal, liaisonDraft, main, migrateLegacyTopic, nativeReply, NATIVE_PROOF_STATUSES, ordinaryBind, ordinaryClaudeBind, ordinaryBindingArgs, ordinaryHandoffInternal, openState, parseArgs, pathsFor, provisionMarker, recoverCourier, requestGatewayRecovery, resolveCourierRoute, resolveCurrentClaudeCaller, servedOrdinaryBinding, start, threadArchive, threadEnroll, threadOpen, unbind, watcherArm, watcherConsume, watcherSend };
 
 if (require.main === module) {
-  main().catch(error => {
+  let stoppedAddRetry = false;
+  notifyAddRetryDeadline = () => { stoppedAddRetry = true; };
+  const exitAfterOutput = () => process.stdout.write('', () => process.exit());
+  main().then(() => {
+    if (stoppedAddRetry) exitAfterOutput();
+  }, error => {
     process.exitCode = 1;
     const line = `discord-surface: ${error.message}\n`;
-    if (error instanceof GatewayFinalCloseError) process.stderr.write(line, () => process.exit(1));
+    if (stoppedAddRetry) process.stderr.write(line, exitAfterOutput);
+    else if (error instanceof GatewayFinalCloseError) process.stderr.write(line, () => process.exit(1));
     else process.stderr.write(line);
   });
 }
