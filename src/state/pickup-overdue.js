@@ -66,6 +66,14 @@ function writtenByOperator(state, message) {
   return !state.isInteractionMessage(message.id) && !state.getAgentMessage(message.id) && !state.getWatcherNotice(message.id);
 }
 
+// When the check is next due for a message just handed over, or null when it cannot get the reply. Reads only.
+function pickupOverdueDueAt(state, messageId, now = Date.now()) {
+  const row = state.db.prepare('SELECT state, provider FROM messages WHERE discord_id=?').get(messageId);
+  if (!listenerHold(row) || pickedUp(state, messageId)) return null;
+  const clock = offerClock(state, messageId, now);
+  return clock && !clock.ended ? clock.dueAt : null;
+}
+
 // The send gate asks this right before the request: a pickup, a newer offer or the end of the ten minutes stops the post.
 function pickupOverdueReplyDue(state, messageId, now = Date.now()) {
   if (pickedUp(state, messageId)) return false;
@@ -130,5 +138,6 @@ function recordPickupOverdueReplyOutcome(state, messageId, attemptId, outcome, d
 
 module.exports = {
   PICKUP_OVERDUE_MS, PICKUP_OVERDUE_RECEIPTS,
-  beginPickupOverdueReply, listPickupOverdueCandidates, pickupOverdueReplyDue, pickupOverdueSince, recordPickupOverdueReplyOutcome
+  beginPickupOverdueReply, listPickupOverdueCandidates, pickupOverdueDueAt, pickupOverdueReplyDue, pickupOverdueSince,
+  recordPickupOverdueReplyOutcome
 };

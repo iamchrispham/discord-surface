@@ -175,6 +175,7 @@ function createGatewayLifecycleHandlers({
         const watcher = watchAcknowledgments(options);
         return {
           drain: watcher.drain,
+          wakeBy: watcher.wakeBy,
           async stop() {
             try { await watcher.stop(); }
             finally { await draining; }

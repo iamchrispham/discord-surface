@@ -473,8 +473,7 @@ class DiscordGateway {
       heldAfterLaunchFailure: messageId => this.notSubmittedFollowUp.heldAfterLaunchFailure(messageId),
       onLaunched: messageId => {
         this.notSubmittedFollowUp.noteLaunched(messageId);
-        // A hand-over starts a reply clock, and the store directory need not tell the pickup watch about it.
-        this.acknowledgments?.drain();
+        this.pickupOverdueReply.noteHandOver(messageId);
       },
       courierRoute: courierRoute || recoveryOptions.courierRoute || null,
       observeOptions: {
@@ -510,6 +509,7 @@ class DiscordGateway {
         this.inFlight.add(work);
         work.finally(() => this.inFlight.delete(work));
       },
+      wakeBy: at => this.acknowledgments?.wakeBy(at),
       logger: line => this.logger(line)
     });
     this.decisionConsumer = createDecisionConsumer({

@@ -5,7 +5,8 @@ const { caughtReader, caughtText } = require('./recovery-fetch');
 const { classifyTransportReceiptError } = require('./transport-receipts');
 const { NOTICE_RETRY_GAP_MS } = require('./notice-retry-schedule');
 const {
-  PICKUP_OVERDUE_MS, beginPickupOverdueReply, listPickupOverdueCandidates, pickupOverdueReplyDue, recordPickupOverdueReplyOutcome
+  PICKUP_OVERDUE_MS, beginPickupOverdueReply, listPickupOverdueCandidates, pickupOverdueDueAt, pickupOverdueReplyDue,
+  recordPickupOverdueReplyOutcome
 } = require('../state/pickup-overdue');
 
 function pickupOverdueReplyText(messageId) {
@@ -15,10 +16,22 @@ function pickupOverdueReplyText(messageId) {
     `${REACTION.ACKNOWLEDGED} means pickup was confirmed.`;
 }
 
-function createPickupOverdueReply({ state, send, canSend, track, logger = () => {} }) {
+function createPickupOverdueReply({ state, send, canSend, track, wakeBy = () => {}, logger = () => {} }) {
   // A message refused without a due time stays refused while it is a candidate, so its transaction is not opened again.
   const refused = new Set();
   const posting = new Set();
+
+  // A hand-over only tells the pickup watch when this message's check is due. A store that cannot be read gets the full
+  // five minutes from now, the latest the offer can have been made.
+  function noteHandOver(messageId) {
+    let dueAt;
+    try {
+      dueAt = pickupOverdueDueAt(state, messageId);
+    } catch {
+      dueAt = Date.now() + PICKUP_OVERDUE_MS;
+    }
+    if (dueAt !== null) wakeBy(dueAt);
+  }
 
   async function post(messageId, started) {
     let outcome = 'unknown';
@@ -91,7 +104,7 @@ function createPickupOverdueReply({ state, send, canSend, track, logger = () => 
     return Number.isFinite(next) ? next : null;
   }
 
-  return { check };
+  return { check, noteHandOver };
 }
 
 module.exports = { createPickupOverdueReply, pickupOverdueReplyText };

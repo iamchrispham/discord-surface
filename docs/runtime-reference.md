@@ -1489,7 +1489,8 @@ minutes pass. A post with an unknown outcome is never tried again. A post that w
 is tried again a minute later while the message can still get the reply, at most five tries in
 all. A read of the store that fails while the Gateway checks a message is tried again a minute
 later. The check runs with the acknowledgment watch and adds no timer. When the Gateway hands a
-message to a listener it asks the watch to check at once, so the 5 minutes are timed from then.
+message to a listener session, it only tells the watch when that message's 5 minutes end, so the
+watch's existing timer fires no later than then, and it does nothing else at that moment.
 An offer made to a new listener reaches the watch the way a pickup does, through a change in the
 store's directory. Each attempt and its outcome are
 `pickup-overdue-reply-attempt` and `pickup-overdue-reply-outcome` rows in the `receipts` that

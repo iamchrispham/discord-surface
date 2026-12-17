@@ -70,6 +70,8 @@ export interface AcknowledgmentWaitStopped {
 
 export interface AcknowledgmentWatch {
   drain(): Promise<void>;
+  // Makes the existing timer fire no later than `at`, and does nothing else.
+  wakeBy(at: number): void;
   stop(): Promise<void>;
 }
 

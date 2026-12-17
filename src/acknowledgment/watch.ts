@@ -254,6 +254,9 @@ export function watchAcknowledgments({ state, send, deliver = createAcknowledgme
   schedule();
   return {
     drain,
+    wakeBy(at: number) {
+      if (Number.isFinite(at)) schedule(Math.max(0, at - Date.now()));
+    },
     async stop() {
       closed = true;
       watcher?.close();
