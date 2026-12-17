@@ -22,7 +22,8 @@ const { BindingError, DISPATCH_OUTCOMES, MESSAGE_STATES, READINESS, RECOVERY_LIM
 const { CLAUDE_ENDPOINT_UNAVAILABLE_PREFIX } = require('./ordinary/constants');
 const { conductorMarkerMatches } = require('./topic');
 const { discordAttachmentInputs } = require('./attachments');
-const { forwardedFromDiscordMessage } = require('./forwarded-message');
+const { captureForwarded } = require('./forwarded-message');
+const { captureHistoryPage, createRawForwards, readHistoryPage } = require('./discord/forwarded-arrival');
 const { openRegularFile, readDirectPostFileSnapshot } = require('./direct-post-file');
 const { assertPublicThread, autoEnrollmentCutoff, discordIdAt, enrollPublicThread, historyPermission, isAfterAutoEnrollmentCutoff, isAutoEnrollableThread, isConfirmedThreadMismatch, recoverThread, ThreadQualificationError, threadRefusalReason } = require('./discord/thread-enrollment');
 const { discardHeldThread, reconcileHeldMessages, saveHeldThread, HELD_MESSAGE_LIMIT } = require('./discord/held-thread-enrollment');
@@ -220,7 +221,7 @@ function readSecret(secretFile) {
 }
 
 function eventToInput(message) {
-  const forwarded = forwardedFromDiscordMessage(message);
+  const forwarded = captureForwarded(message);
   return {
     id: message.id,
     type: message.type,
@@ -371,7 +372,10 @@ class DiscordGateway {
     this.interactionRecoveryPromise = null;
     this.interactionRecoveryResolve = null;
     this.fetchHistoryInjected = typeof fetchHistory === 'function';
-    this.fetchHistory = fetchHistory || ((channel, options) => channel.messages?.fetch(options));
+    this.fetchHistory = fetchHistory
+      ? async (channel, options) => captureHistoryPage(await fetchHistory(channel, options))
+      : readHistoryPage;
+    this.rawForwards = createRawForwards();
     this.historyPageLimit = Math.min(RECOVERY_LIMITS.pageSize, Math.max(1, Number(recoveryOptions.pageLimit || RECOVERY_LIMITS.pageSize)));
     this.historyMaxPages = Math.min(RECOVERY_LIMITS.maxPages, Math.max(1, Number(recoveryOptions.maxPages || RECOVERY_LIMITS.maxPages)));
     this.historyMaxMessages = Math.min(RECOVERY_LIMITS.maxMessages, Math.max(1, Number(recoveryOptions.maxMessages || RECOVERY_LIMITS.maxMessages)));
@@ -583,8 +587,12 @@ class DiscordGateway {
       work.finally(() => this.inFlight.delete(work));
     };
     // A dropped live message is in Discord history, so the hand-off catches the channel up the way startup does.
-    this.boundMessage = guardListener('Discord message', (message, heldBinding) => this.recoveryHandoff.attempt(`live intake ${message?.channelId}`,
-      () => intakeLiveMessage(message, heldBinding), () => this.catchUpLiveIntake(message)), log);
+    this.boundMessage = guardListener('Discord message', (message, heldBinding) => {
+      captureForwarded(message, this.rawForwards.take(message?.id));
+      return this.recoveryHandoff.attempt(`live intake ${message?.channelId}`,
+        () => intakeLiveMessage(message, heldBinding), () => this.catchUpLiveIntake(message));
+    }, log);
+    this.boundRaw = guardListener('Discord raw packet', packet => this.rawForwards.keep(packet), log);
     this.boundMessageUpdate = guardListener('Discord Town Hall edit', (_previous, message) => {
       if (this.stopping || message?.editedTimestamp == null) return;
       return this.recoveryHandoff.attempt(`town hall edit ${message.id}`, () => this.operatorTownHall.accept(message));
@@ -639,6 +647,7 @@ class DiscordGateway {
         if (current.generation !== binding.generation) this.autoEnrollThread(thread, null, true);
       }, log);
     this.boundThreadDelete = guardListener('Discord thread delete', thread => { this.retireDeletedThread(thread?.id); }, log);
+    this.client.on?.('raw', this.boundRaw);
     this.client.on('messageCreate', this.boundMessage);
     this.client.on?.('messageUpdate', this.boundMessageUpdate);
     this.client.on?.('threadCreate', this.boundThreadCreate);

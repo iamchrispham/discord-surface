@@ -18,6 +18,10 @@ const FORWARDED_CONTENT_MAX_LENGTH = 10000;
 const FORWARD_REFERENCE_TYPE = 1;
 const SNOWFLAKE = /^[0-9]{1,20}$/;
 
+// Counted as a Claude event carries it, quoted twice, so escape-dense text cannot push the event past the listener's
+// limit. Plain text keeps its own length.
+const quotedLength = (text: string): number => JSON.stringify(JSON.stringify(text)).length - 6;
+
 type Fields = Record<string, unknown>;
 
 const isRecord = (value: unknown): value is Fields => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -36,22 +40,63 @@ export function isForwardedMessage(message: unknown): boolean {
   return (isRecord(reference) && reference.type === FORWARD_REFERENCE_TYPE) || snapshotList(message.messageSnapshots).length > 0;
 }
 
-// The library keeps one snapshot per forward. A list of several passes on the first and counts the rest.
+function material(messageId: unknown, channelId: unknown, guildId: unknown, content: unknown, attachments: unknown,
+  snapshots: number): Fields {
+  const id = (value: unknown) => typeof value === 'string' ? value : null;
+  return {
+    messageId: id(messageId),
+    channelId: id(channelId),
+    guildId: id(guildId),
+    content: typeof content === 'string' ? content : '',
+    attachments,
+    omittedSnapshots: Math.max(0, snapshots - 1)
+  };
+}
+
+// A list of several snapshots passes on the first and counts the rest.
 export function forwardedFromDiscordMessage(message: unknown): Fields | undefined {
   if (!isForwardedMessage(message)) return undefined;
   const { reference, messageSnapshots } = message as Fields;
   const source = isRecord(reference) ? reference : {};
   const snapshots = snapshotList(messageSnapshots);
   const first = isRecord(snapshots[0]) ? snapshots[0] : {};
-  const id = (value: unknown) => typeof value === 'string' ? value : null;
-  return {
-    messageId: id(source.messageId),
-    channelId: id(source.channelId),
-    guildId: id(source.guildId),
-    content: typeof first.content === 'string' ? first.content : '',
-    attachments: discordAttachmentInputs(first.attachments),
-    omittedSnapshots: Math.max(0, snapshots.length - 1)
-  };
+  return material(source.messageId, source.channelId, source.guildId, first.content,
+    discordAttachmentInputs(first.attachments), snapshots.length);
+}
+
+function rawAttachmentInputs(value: unknown): unknown {
+  if (!Array.isArray(value)) return value ?? [];
+  return value.map(attachment => isRecord(attachment)
+    ? { url: attachment.url, filename: attachment.filename, contentType: attachment.content_type ?? null, size: attachment.size }
+    : attachment);
+}
+
+// Discord's own payload, which the library collapses to the last of several snapshots and can merge with a cached
+// source message.
+export function forwardedFromRawMessage(data: unknown): Fields | undefined {
+  if (!isRecord(data)) return undefined;
+  const reference = isRecord(data.message_reference) ? data.message_reference : {};
+  const snapshots = Array.isArray(data.message_snapshots) ? data.message_snapshots : [];
+  if (reference.type !== FORWARD_REFERENCE_TYPE && snapshots.length === 0) return undefined;
+  const first = isRecord(snapshots[0]) && isRecord(snapshots[0].message) ? snapshots[0].message : {};
+  return material(reference.message_id, reference.channel_id, reference.guild_id, first.content,
+    rawAttachmentInputs(first.attachments), snapshots.length);
+}
+
+const ARRIVAL_COPY: unique symbol = Symbol('forwarded material at arrival');
+type Carrier = Fields & { [ARRIVAL_COPY]?: Fields };
+
+// The library shares a snapshot with its cache of the source message, and an edit of the source rewrites it, so the
+// material is copied once when the message arrives. The copy rides on the object, spreads included, and the first wins.
+export function captureForwarded(message: unknown, fromRaw?: Fields): Fields | undefined {
+  if (!isRecord(message)) return undefined;
+  const carrier = message as Carrier;
+  if (Object.prototype.hasOwnProperty.call(carrier, ARRIVAL_COPY)) return carrier[ARRIVAL_COPY];
+  const copy = fromRaw ?? forwardedFromDiscordMessage(message);
+  if (copy) {
+    try { carrier[ARRIVAL_COPY] = copy; } catch {}
+  }
+  return copy;
 }
 
 function sourceId(value: unknown, name: string): string | null {
@@ -64,7 +109,7 @@ function sourceId(value: unknown, name: string): string | null {
 export function normalizeForwardedMessage(value: unknown): ForwardedMessage | null {
   if (value === undefined || value === null) return null;
   if (!isRecord(value)) throw new TypeError('forwarded message must be an object');
-  if (typeof value.content !== 'string' || value.content.length > FORWARDED_CONTENT_MAX_LENGTH) {
+  if (typeof value.content !== 'string' || quotedLength(value.content) > FORWARDED_CONTENT_MAX_LENGTH) {
     throw new TypeError('forwarded content is invalid');
   }
   const omitted = value.omittedSnapshots ?? 0;

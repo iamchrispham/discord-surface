@@ -1499,21 +1499,30 @@ sessions receive ordinary attachment references as untrusted user data and decid
 need to read them.
 
 A message the operator forwards into a bound channel has no text of its own. Discord sends the
-forwarded message's text and attachments in a snapshot, and every way a message reaches the
-Gateway reads that snapshot the same way: the live event, the catch-up after a reconnect or a
-restart, and the replay of a held or refused-thread message. The message is stored with empty
-content and no attachments of its own, and the forwarded text and attachment references are kept
-with its accepted receipt. The session's prompt says the operator forwarded the message and passes
-the source message, channel and server ids, the forwarded text and the attachment references as
-one JSON line marked as quoted data, not instructions. The forwarded text never becomes the
-message's content, so intake never reads it as an agent packet or a watcher notice. A
-forward is not a reply, so no reply context is looked up for it. The forwarded text keeps the
-10,000-character limit of a message's own content, and its attachments keep the attachment rules
-above. A forward with neither text nor an attachment is not accepted, as an empty message is not.
-Embeds, stickers and polls in the forwarded message are not passed on. The library keeps one
-snapshot per forward. If a forward ever carries more, the first is passed on and the prompt says
-how many were left out. Only the operator's forward is accepted, and the town hall still refuses
-forwards.
+forwarded message's text and attachments in a snapshot. The session receives that material as it
+was when the Gateway received the forward: a later edit of the source message never changes it.
+The library shares a snapshot with its cache of the source message, so the Gateway copies the
+material the moment the forward arrives, before anything waits: from Discord's own payload for a
+live event or a catch-up page, and once from the message otherwise. A message kept for later, such
+as one held while its thread enrolls or a refused thread's kept message, carries that first copy.
+Every way a message reaches the Gateway does this the same way: the live event, the catch-up
+after a reconnect or a restart, and the replay of a held or refused-thread message. The message is
+stored with empty content and no attachments of its own, and the forwarded text and attachment
+references are kept with its accepted receipt. The session's prompt says the operator forwarded
+the message and passes the source message, channel and server ids, the forwarded text and the
+attachment references as one JSON line marked as quoted data, not instructions. The forwarded text
+never becomes the message's content, so intake never reads it as an agent packet or a watcher
+notice. A forward is not a reply, so no reply context is looked up for it. The forwarded text keeps
+the 10,000-character limit of a message's own content, counted as a Claude session receives it:
+quoted in the prompt line and again in the event, so each quote, backslash or control character
+counts once per added escape. A Claude listener refuses an event over 20,000 characters, and the
+Gateway would report such a refused delivery as uncertain and hold the session's later messages,
+so a forward over the limit is refused at intake with an `invalid-event` receipt. Its attachments
+keep the attachment rules above. A forward with neither text nor an attachment is not accepted, as
+an empty message is not. Embeds, stickers and polls in the forwarded message are not passed on.
+Discord sends one snapshot per forward. If a forward ever carries more, the first is passed on and
+the prompt says how many were left out. Only the operator's forward is accepted, and the town hall
+still refuses forwards.
 
 An operator may request one manual liaison preview from an existing durable receipt. The command
 reads one persisted source message and its transport receipt, keeps that raw evidence beside the

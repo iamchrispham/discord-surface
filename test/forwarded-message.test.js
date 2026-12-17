@@ -9,6 +9,7 @@ const { eventToInput, waitForRecoveryOperation } = require('../src/discord');
 const { recoverThread } = require('../src/discord/thread-enrollment');
 const { PREFIX: AGENT_PREFIX } = require('../src/agent-message');
 const { WATCHER_NOTICE_PREFIX } = require('../src/watcher-notice');
+const { CLAUDE_EVENT_MAX_LENGTH } = require('../dist/native/contracts');
 const { fixture } = require('./issue-thread-fixture');
 const { fixture: storeFixture, cleanup, consumerFor, gm } = require('./reply-context-fixture');
 
@@ -201,6 +202,25 @@ test('forwarded material keeps the message limits', async t => {
   assert.equal(badAttachment.reason, 'invalid-event');
   assert.equal(state.getMessage('1002'), null);
   assert.equal(state.getMessage('1003'), null);
+});
+
+test('forwarded text dense in escapes is refused before a Claude listener would refuse its event', async t => {
+  const { dir, state } = storeFixture();
+  t.after(() => cleanup(state, dir));
+  const consumer = consumerFor(state);
+  const forward = (id, content) => ({ ...gm({ id, content: '' }), reference: { type: 1, messageId: '990', channelId: '700', guildId: '100' },
+    messageSnapshots: [{ content, attachments: [] }] });
+  const tenThousand = await consumer.handleMessage(forward('1001', '\\'.repeat(10000)));
+  const overLimit = await consumer.handleMessage(forward('1002', '\\'.repeat(2501)));
+  await consumer.handleMessage(forward('1003', '\\'.repeat(2500)));
+  await consumer.handleMessage(forward('1004', 'x'.repeat(10000)));
+  assert.equal(tenThousand.reason, 'invalid-event');
+  assert.equal(overLimit.reason, 'invalid-event');
+  const rejection = state.db.prepare("SELECT detail FROM receipts WHERE kind='intake-rejected' AND json_extract(detail, '$.discordId')='1001'").get();
+  assert.equal(JSON.parse(rejection.detail).reason, 'invalid-event');
+  for (const id of ['1003', '1004']) {
+    assert.ok(JSON.stringify(claudeEvent(state.getMessage(id))).length <= CLAUDE_EVENT_MAX_LENGTH, `message ${id} would not fit a Claude event`);
+  }
 });
 
 test('only the first snapshot is passed on and the rest are named as left out', async t => {

@@ -306,6 +306,7 @@ function createGatewayLifecycleHandlers({
       await this.consumer.waitForNativeWork();
       await this.consumer.waitForReceipts();
       await acknowledgmentStop;
+      this.client.off?.('raw', this.boundRaw);
       this.client.off?.('messageCreate', this.boundMessage);
       this.client.off?.('messageUpdate', this.boundMessageUpdate);
       this.client.off?.('threadCreate', this.boundThreadCreate);
