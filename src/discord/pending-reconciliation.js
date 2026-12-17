@@ -155,6 +155,18 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
         const permission = this.historyPermission(storedMessage.channel, { requireSend: true });
         return permission.known && permission.allowed;
       };
+      // Tracked like live work, so stop aborts it and waits for it.
+      const queueReplyBehindRoute = (replyMessage, replyResult) => {
+        const controller = new AbortController();
+        this.controllers.add(controller);
+        const rerun = () => this.reconcilePending(undefined,
+          { allowPaused: true, readyOnly: true, channelIds: [replyMessage.channelId], messageIds: [replyMessage.id] });
+        const work = this.consumer.deliverReply(replyMessage, replyResult, controller.signal)
+          .catch(error => this.recoveryHandoff.retry(`queued reply ${replyMessage.id}`, rerun, error))
+          .finally(() => this.controllers.delete(controller));
+        this.inFlight.add(work);
+        work.finally(() => this.inFlight.delete(work));
+      };
       // F14 phase 1: admit every eligible submitted native observation up front through
       // the existing per-owner queue ordering/deduplication/cancellation, WITHOUT
       // spending the network deadline and WITHOUT waiting for native completion.
@@ -358,6 +370,11 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
           const deliverReplyWithinRecovery = (replyMessage, replyResult) => {
             if (timedDelivery) {
               return waitForRetainedWork(() => this.consumer.deliverRetainedReply(replyMessage, replyResult));
+            }
+            // A reply behind another on its route waits outside the pass, so replies on other routes never wait for it.
+            if (this.consumer.replyRouteBusy(replyMessage)) {
+              queueReplyBehindRoute(replyMessage, replyResult);
+              return replyResult;
             }
             const deliveryController = new AbortController();
             const settle = () => {

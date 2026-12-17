@@ -7,16 +7,17 @@ const { SurfaceState } = require('../../src/state');
 const { DiscordGateway } = require('../../src/discord');
 const { recordNativeAcknowledgment } = require('../../src/acknowledgment');
 
-function fixture(t, { adoptThread = true, refusalTick, onThreadDeadlineRetries } = {}) {
+// A numeric `guildId` lets a quoted message's context lookup run, which skips a guild that is not a Discord ID.
+function fixture(t, { adoptThread = true, refusalTick, onThreadDeadlineRetries, guildId = 'guild' } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'intake-recovery-'));
   const db = path.join(dir, 'surface.sqlite');
   let state = new SurfaceState(db, { refusalTick });
-  state.setConfig({ operatorId: 'operator', guildId: 'guild', secretFile: path.join(dir, 'unused') });
-  state.bind({ channelId: '1000', guildId: 'guild', provider: 'codex',
+  state.setConfig({ operatorId: 'operator', guildId, secretFile: path.join(dir, 'unused') });
+  state.bind({ channelId: '1000', guildId, provider: 'codex',
     nativeId: '11111111-1111-1111-1111-111111111111', workspace: dir }, { intakeCutoff: '100' });
   state.setIntakeBaseline('1000', '100', 'fixture');
   state.markIntakeBoundary('1000', 'ready');
-  state.enrollThread({ threadId: '2000', parentChannelId: '1000', guildId: 'guild', adoptionCutoff: '100' }, state.getBinding('1000'));
+  state.enrollThread({ threadId: '2000', parentChannelId: '1000', guildId, adoptionCutoff: '100' }, state.getBinding('1000'));
   if (adoptThread) {
     state.setThreadBaseline('2000', '100', state.getBinding('1000'));
     state.markThreadBoundary('2000', 'ready');
@@ -38,7 +39,7 @@ function fixture(t, { adoptThread = true, refusalTick, onThreadDeadlineRetries }
   const calls = [];
   const history = new Map([['1000', []], ['2000', []]]);
   const channels = new Map(['1000', '2000'].map(id => [id, {
-    id, guildId: 'guild', type: id === '1000' ? ChannelType.GuildText : ChannelType.PublicThread,
+    id, guildId, type: id === '1000' ? ChannelType.GuildText : ChannelType.PublicThread,
     parentId: id === '2000' ? '1000' : null, isThread: () => id === '2000',
     permissionsFor: () => ({ has: () => true }),
     async send(options) { replies.push({ channelId: id, ...options }); return { id: `reply-${replies.length}` }; },
@@ -76,7 +77,7 @@ function fixture(t, { adoptThread = true, refusalTick, onThreadDeadlineRetries }
     recover(signal = new AbortController().signal) { return gateway.recoverInbound(signal, 'restart'); },
     boundary(id) { return id === '1000' ? state.getIntakeWatermark(id) : state.getThreadEnrollment(id); },
     cursor(id) { return id === '1000' ? state.getIntakeWatermark(id).recovered_through_id : state.getThreadEnrollment(id).recoveredThroughId; },
-    message(id, channelId) { return { id, channelId, guildId: 'guild', content: 'fresh work', author: { id: 'operator', bot: false }, channel: channels.get(channelId) }; }
+    message(id, channelId) { return { id, channelId, guildId, content: 'fresh work', author: { id: 'operator', bot: false }, channel: channels.get(channelId) }; }
   };
 }
 

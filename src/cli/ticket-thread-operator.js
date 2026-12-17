@@ -1,4 +1,5 @@
 const { waitForRecoveryOperation } = require('../discord');
+const { CODEX_VALIDATION_KINDS } = require('../native');
 const {
   caughtMessage, caughtReader, classifyDiscordRecoveryResponse, isDiscordTransportFailure
 } = require('../discord/recovery-fetch');
@@ -150,6 +151,7 @@ async function addTicketThreadOperator(client, thread, operatorId, { PermissionF
       if (add.awaitingRetry) onAddRetryDeadline?.();
     });
   } catch (error) {
+    const read = caughtReader(error);
     let reopenDetail = '';
     if (reopen === REOPEN.CONFIRMED) reopenDetail = ' The thread was reopened.';
     if (reopen === REOPEN.UNKNOWN) reopenDetail = ' The thread may have been reopened.';
@@ -157,7 +159,8 @@ async function addTicketThreadOperator(client, thread, operatorId, { PermissionF
     if (request === REQUEST.ADD) {
       const priorRead = membershipReadFailure ? `${membershipReadFailure.reason} ` : '';
       const stopReason = add.stopReason ?? (signal.aborted ? 'Ticket thread open stopped' : undefined);
-      if (!add.mayHaveApplied && (stopReason || Date.now() >= deadline)) {
+      // The deadline timer can fire just before Date.now() reaches the deadline, so trust the rejection's kind.
+      if (!add.mayHaveApplied && (stopReason || read('recoveryKind') === CODEX_VALIDATION_KINDS.DEADLINE)) {
         const reason = stopReason ?? 'Ticket thread open deadline exceeded';
         const unsent = add.dispatched ? 'The next add request was not sent.' : 'No add request was sent.';
         return notAdded(`${priorRead}${reason}. ${unsent}${reopenDetail}`);
@@ -185,7 +188,6 @@ async function addTicketThreadOperator(client, thread, operatorId, { PermissionF
       throw new Error(`${caughtMessage(bindingError)}.${reopenDetail}`, { cause: bindingError });
     }
     if (localDeadline) return notAdded(localDeadline);
-    const read = caughtReader(error);
     const status = read('status');
     const message = caughtMessage(error, read);
     if (request === undefined) return notAdded(`${message}. No membership request was sent.`);
