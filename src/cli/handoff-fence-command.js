@@ -4,8 +4,10 @@ const { RECOVERY_LIMITS } = require('../state');
 const { createHandoffFence, fenceFailureReason } = require('../discord/handoff-fence');
 const { caughtField } = require('../discord/recovery-fetch');
 const { installFenceRequest } = require('./handoff-fence-rest');
+const { printedCommand } = require('./printed-command');
 
-function createFenceCommand(operation, retryCommand, { requireInstalled: install = requireInstalled, readSecret: read = readSecret } = {}) {
+function createFenceCommand(operation, command, { requireInstalled: install = requireInstalled, readSecret: read = readSecret } = {}) {
+  const retryCommand = printedCommand(command);
   const timeout = RECOVERY_LIMITS.timeoutMs;
   const { Client, GatewayIntentBits } = install('discord.js');
   const client = new Client({

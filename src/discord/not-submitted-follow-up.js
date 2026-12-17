@@ -1,6 +1,7 @@
 'use strict';
 
 const { MESSAGE_STATES, PROVIDERS } = require('../state');
+const { printedCommand } = require('../cli/printed-command');
 const { HANDOFF_NOT_RUN } = require('./recovery-handoff');
 const { caughtError, caughtReader, discordRateLimit } = require('./recovery-fetch');
 const { classifyTransportReceiptError } = require('./transport-receipts');
@@ -59,11 +60,11 @@ function notSubmittedRow(state, messageId, outcome) {
 
 function uncertainNoticeText(messageId) {
   return 'This message may or may not have reached the session. Later messages wait while this delivery holds the session.\n' +
-    `\`discord-surface recover --message-id ${messageId} --resolution submitted\` if the session shows it received the message.\n` +
-    `\`discord-surface recover --message-id ${messageId} --resolution not_submitted\` to resend only if you can confirm it never reached the session. ` +
+    `\`${printedCommand(`recover --message-id ${messageId} --resolution submitted`)}\` if the session shows it received the message.\n` +
+    `\`${printedCommand(`recover --message-id ${messageId} --resolution not_submitted`)}\` to resend only if you can confirm it never reached the session. ` +
     'A wrong choice can deliver it twice.\n' +
-    `\`discord-surface recover --message-id ${messageId} --resolution hold_released\` to let later messages through while this delivery stays uncertain.\n` +
-    `Check \x60discord-surface status --message-id ${messageId}\x60 for the current state.`;
+    `\`${printedCommand(`recover --message-id ${messageId} --resolution hold_released`)}\` to let later messages through while this delivery stays uncertain.\n` +
+    `Check \`${printedCommand(`status --message-id ${messageId}`)}\` for the current state.`;
 }
 
 function createNotSubmittedFollowUp({

@@ -8,6 +8,7 @@ const { validateLegacyMetadata, migrateLegacyTopic, adoptEmptyTopicChannel, plan
 const { ADOPTION_REFUSAL_DETAILS, readAdoptionCutoff } = require('../discord/history-access');
 const { caughtError } = require('../discord/recovery-fetch');
 const { completeCommandCleanup } = require('./command-cleanup');
+const { printedCommand } = require('./printed-command');
 
 function matchesProvisionIdentity(binding, { provider, nativeId, conductorId, repoKey, workspace, endpoint }) {
   return binding.provider === provider && binding.nativeId === nativeId && binding.conductorId === conductorId &&
@@ -58,11 +59,11 @@ async function provisionInternal(args) {
     const existingBinding = state.findConductorBinding(conductorId, provider);
     if (existingBinding) {
       if (!matchesProvisionIdentity(existingBinding, identity)) {
-        throw new Error('existing conductor binding does not match requested identity; use explicit handoff for a successor');
+        throw new Error(`existing conductor binding does not match requested identity; use explicit ${printedCommand('handoff')} for a successor`);
       }
       const channelFlag = `--channel-id ${existingBinding.channelId}`;
       if (!existingBinding.active) {
-        throw new BindingError(`native session has an earlier binding that is inactive. Run rebind with ${channelFlag} and the existing binding identity, then retry provision with that ID.`);
+        throw new BindingError(`native session has an earlier binding that is inactive. Run ${printedCommand('rebind')} with ${channelFlag} and the existing binding identity, then retry ${printedCommand('provision')} with that ID.`);
       }
       if (args['channel-id'] && args['channel-id'] !== existingBinding.channelId) {
         throw new BindingError(`native session has an earlier binding on another channel. Rerun with ${channelFlag}.`);

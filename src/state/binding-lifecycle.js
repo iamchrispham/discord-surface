@@ -8,6 +8,9 @@ const { OUT_OF_RANGE_ROWS, rowsListingOutOfRange } = require('./out-of-range-row
 const { endTownHallHoldsForBinding, TOWN_HALL_HOLD_END } = require('../../dist/state/town-hall-journal/held-children');
 const { listHeldThreads, settleHeldThread } = require('../../dist/state/thread-enrollment/held-messages');
 const { heldDropLog } = require('./thread-enrollment/held-message-disposition');
+const { printedCommand } = require('../cli/printed-command');
+
+const DUPLICATE_BIND_MESSAGE = `channel is already bound; use ${printedCommand('rebind')} after work drains`;
 
 function createBindingLifecycleHandlers({
   ADOPTION_REFUSAL_DETAILS,
@@ -73,7 +76,7 @@ function createBindingLifecycleHandlers({
       }
       if (!beforeCreate) {
         if (this.getBinding(input.channelId)) {
-          throw new BindingError(preflight ? 'channel already has a local binding' : 'channel is already bound; use rebind after work drains');
+          throw new BindingError(preflight ? 'channel already has a local binding' : DUPLICATE_BIND_MESSAGE);
         }
         if (this.db.prepare('SELECT 1 FROM thread_enrollments WHERE thread_id=? AND active=1').get(input.channelId)) {
           throw new BindingError('thread channel is already enrolled');
@@ -143,7 +146,9 @@ function createBindingLifecycleHandlers({
       }
       const existing = this.getBinding(channelId);
       if (!existing) throw new BindingError('channel is not bound');
-      if (!bindingMatchesExpected(existing, expectedBinding)) throw new StaleGenerationError('rebind source changed while posting the Discord fence; run rebind again');
+      if (!bindingMatchesExpected(existing, expectedBinding)) {
+        throw new StaleGenerationError(`rebind source changed while posting the Discord fence; run ${printedCommand('rebind')} again`);
+      }
       if (this.hasUnresolved(channelId)) throw new UnresolvedWorkError('cannot rebind while work drains');
       if (this._hasActiveThreadEnrollments(channelId) && intakeCutoff === null) {
         throw new BindingError('active thread enrollments require an observed intake cutoff');

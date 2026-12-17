@@ -1,5 +1,7 @@
 'use strict';
 
+const { printedCommand } = require('../cli/printed-command');
+
 function createReadinessHandlers({ parseJson, THREAD_STATES, MESSAGE_STATES, RECOVERY_LIMITS }) {
   function getReadiness(unreadable) {
     const { listMissingTranscripts } = require('./missing-transcripts');
@@ -25,7 +27,7 @@ function createReadinessHandlers({ parseJson, THREAD_STATES, MESSAGE_STATES, REC
         threadId: record.threadId, reason: record.reason, refusedAt: new Date(record.refusedAt).toISOString(),
         attempts: record.attempts, nextTryAt: exhausted ? null :
           new Date(Math.max(globalPause, nextRefusalTry(record, now, false, tick))).toISOString(),
-        recoverCommand: `discord-surface recover --intake-channel-id ${record.threadId}`,
+        recoverCommand: printedCommand(`recover --intake-channel-id ${record.threadId}`),
         ...(record.pendingReturn ? { returnDeadlineAttempts: record.returnDeadlineAttempts, returnRetriesExhausted: exhausted } : {})
       };
     });

@@ -256,7 +256,7 @@ test('public CLI tightens the folder on a schema refusal and preserves the store
     fs.chmodSync(f.dir, 0o755);
     const before = { files: fs.readdirSync(f.dir), store: fs.readFileSync(f.db) };
     await assert.rejects(decisionPresent({ db: f.db, 'request-file': file }, refusedStoreDependencies), {
-      message: "state database is not usable: unsupported state schema. Its schema version is not this release's. Run decision-present from the release that runs this store's Gateway, or start this release's Gateway once to migrate an older store."
+      message: "state database is not usable: unsupported state schema. Its schema version is not this release's. Run discord-surface decision-present from the release that runs this store's Gateway, or start this release's Gateway once to migrate an older store."
     });
     assert.deepEqual({ files: fs.readdirSync(f.dir), store: fs.readFileSync(f.db) }, before);
     assert.equal(fs.statSync(f.dir).mode & 0o777, 0o700);
@@ -272,7 +272,7 @@ test('public CLI refuses a missing or empty store with a next step and creates n
   for (const db of [path.join(f.dir, 'absent', 'surface.sqlite'), empty]) {
     const before = fs.readdirSync(f.dir);
     await assert.rejects(decisionPresent({ db, 'request-file': file }, refusedStoreDependencies), {
-      message: 'state database is missing. Set up the surface with configure --state-dir <dir> as INSTALL.md shows, or pass the --state-dir the Gateway uses.'
+      message: 'state database is missing. Set up the surface with discord-surface configure --state-dir <dir> as INSTALL.md shows, or pass the --state-dir the Gateway uses.'
     });
     assert.deepEqual(fs.readdirSync(f.dir), before);
     assert.equal(fs.statSync(empty).size, 0);

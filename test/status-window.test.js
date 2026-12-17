@@ -476,7 +476,7 @@ test('status prints the oldest 200 owed messages and says how many it left out',
   const { messageIds } = storeRows(dbPath);
   const output = windowed(stateDir);
   assert.deepEqual(output.messages.map(message => message.id), [...owed.slice(0, 200), ...messageIds.slice(-50)]);
-  assert.equal(output.window.leftOut, '5 owed messages left out, status --all shows them');
+  assert.equal(output.window.leftOut, `5 owed messages left out, discord-surface status --all --state-dir='${stateDir}' shows them`);
   const all = status(stateDir, '--all');
   assert.equal(all.status, 0, all.stderr);
   assert.deepEqual(JSON.parse(all.stdout).messages.map(message => message.id), messageIds);

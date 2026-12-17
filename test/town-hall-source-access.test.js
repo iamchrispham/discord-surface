@@ -24,7 +24,8 @@ test('the source owner authorizes a saved broadcast for its live or deleted enro
   state.retireDeletedThread(source.channelId);
   assert.equal(read(TOWN_HALL_SOURCE_ACTION.READ).journalKey, broadcast.journalKey);
   assert.equal(read(TOWN_HALL_SOURCE_ACTION.WITHDRAW).journalKey, broadcast.journalKey);
-  assert.throws(() => read(TOWN_HALL_SOURCE_ACTION.SEND), /source thread was deleted.*town-hall-status.*town-hall-withdraw/);
+  assert.throws(() => read(TOWN_HALL_SOURCE_ACTION.SEND), error => error instanceof BindingError &&
+    /source thread was deleted.*status report before withdrawing the broadcast/.test(error.message));
 });
 
 test('broadcast readers use the source owner or an enumerated internal route', () => {

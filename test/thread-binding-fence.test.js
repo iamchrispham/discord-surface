@@ -133,7 +133,7 @@ for (const route of ['rebind', 'handoff', 'handoff from lock']) {
     const binding = f.state.getBinding(f.parent.id);
     const receipts = () => f.state.db.prepare('SELECT * FROM receipts ORDER BY id').all();
     const before = receipts();
-    await assert.rejects(() => transitions[route](f), /missing send permission.*Run (rebind|handoff)/);
+    await assert.rejects(() => transitions[route](f), /missing send permission.*Run discord-surface (rebind|handoff)/);
     assert.deepEqual(f.state.getBinding(f.parent.id), binding);
     assert.deepEqual(receipts(), before);
     assert.deepEqual(f.calls, ['login', 'post', 'destroy']);
@@ -158,7 +158,7 @@ test('rebind refuses to use a posted fence against a changed source generation',
     const current = state.getBinding(parent.id);
     state.rebind(current, { intakeCutoff: idAt(31) });
   } });
-  await assert.rejects(() => transitions.rebind(f), /rebind source changed.*run rebind again/);
+  await assert.rejects(() => transitions.rebind(f), /rebind source changed.*run discord-surface rebind again/);
   assert.equal(f.state.getBinding(f.parent.id).generation, 2);
   assert.equal(f.state.getBinding(f.parent.id).nativeId, NATIVE);
   assert.deepEqual(f.calls, ['login', 'post', 'delete', 'destroy']);
