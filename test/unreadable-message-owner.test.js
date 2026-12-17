@@ -57,6 +57,8 @@ test('strict message reads are inventoried before they can enter a shared proces
     'state/message-read.js': 2,
     'state/message-recovery.js': 4,
     'state/native-reply-file.ts': 2,
+    // The pickup overdue check logs a row it cannot read and goes on to the next message.
+    'state/pickup-overdue.js': 1,
     'state/reply-lifecycle.js': 15,
     'state/transport-receipts.js': 6,
     'state/unreadable-message.js': 1,

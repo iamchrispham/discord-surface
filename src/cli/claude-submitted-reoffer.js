@@ -317,4 +317,4 @@ function createClaudeSubmittedReoffer({
   return { run, stop, wait: () => running };
 }
 
-module.exports = { createClaudeSubmittedReoffer, REOFFER_RECEIPT_KINDS };
+module.exports = { createClaudeSubmittedReoffer, REOFFER_OUTCOMES: OUTCOMES, REOFFER_RECEIPT_KINDS };

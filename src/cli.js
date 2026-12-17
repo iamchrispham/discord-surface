@@ -430,8 +430,9 @@ function status(args) {
       for (const thread of baseReadiness.refusedThreads) thread.recoverCommand += storeFlags;
     }
     if (storeFlags) {
+      const { HOLD_ENDINGS } = require('./state/held-sessions');
       for (const hold of heldSessions) {
-        if (hold.endsWith !== 'automatic') hold.endsWith += storeFlags;
+        if (!Object.values(HOLD_ENDINGS).includes(hold.endsWith)) hold.endsWith += storeFlags;
       }
     }
     const { listUnfinishedTownHalls } = require('../dist/state/town-hall-journal/progress');
