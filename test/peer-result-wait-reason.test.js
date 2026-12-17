@@ -15,6 +15,8 @@ const { createSurfaceConsumer } = require('../src/discord');
 const { CodexProvider, codexPrompt, dispatchAndObserve } = require('../src/native');
 const { watchAcknowledgments, recordNativeAcknowledgment, acknowledgmentCommand } = require('../src/acknowledgment');
 const { COURIER_OUTCOMES, READINESS } = require('../src/state');
+const { COURIER_OUTCOME_REASONS } = require('../src/state/courier-route');
+const { createWatcherFixture } = require('./helpers/watcher-retired-recovery.cjs');
 
 const START = Date.parse('2026-10-09T12:57:44Z');
 const SOURCE = '11111111-1111-4111-8111-111111111111';
@@ -349,9 +351,10 @@ test('a courier attempt reads not_written until a forward is claimed, then write
   assert.deepEqual([forwarding.state, forwarding.waitReason], ['submitted', 'write_unknown']);
 });
 
-// The request with a courier route to the target, and a consumer whose courier queues it and whose direct dispatch
-// answers with `directOutcome`, so the courier attempt retires at its pickup deadline or when told to.
-async function courierFallback(t, directOutcome) {
+// The request with a courier route to the target, and a consumer whose courier answers with `courierOutcome` and whose
+// direct dispatch answers with `directOutcome`, so the courier attempt retires at its pickup deadline, when told to, or
+// when the courier did not queue it.
+async function courierFallback(t, directOutcome, courierOutcome = () => ({ status: 'submitted' })) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: START });
   const fixture = await acceptedRequest(t);
   const { state, dir, delivery } = fixture;
@@ -372,7 +375,7 @@ async function courierFallback(t, directOutcome) {
   });
   const consumerFor = () => createSurfaceConsumer({ state, stateDir: dir, courierRoute: { routeId: 'wait-route' },
     providers: { codex: {
-      async dispatchCourier() { writes.push('courier'); return { status: 'submitted' }; },
+      async dispatchCourier() { writes.push('courier'); return courierOutcome(); },
       async dispatch() { writes.push('direct'); return directOutcome(); },
       observe: observeUntilStopped } },
     sendReply: async () => assert.fail('unexpected reply'), sendTransportReceipt: async () => ({ id: 'local' }),
@@ -483,6 +486,121 @@ test('a refused retry after a reconciled unknown write, following a retired cour
   assert.equal(state.getCourierDeliveryStatus(REQUEST_ID).at(-1).status, 'retired');
   assert.deepEqual(await read(), ['uncertain', 'write_unknown', 'uncertain_delivery']);
 });
+
+const INITIALIZE_REFUSED = () => ({ status: 'not_submitted', refused: true, beforeWrite: true,
+  error: new Error('Codex initialize failed (-32600): initialize refused') });
+
+// A courier attempt that ended at the queue boundary, settled through the store's own transitions.
+function boundaryAttempt(state, dir, outcomeDetail) {
+  const courier = '33333333-3333-4333-8333-333333333333';
+  const sessionRoot = path.join(dir, 'sessions');
+  fs.mkdirSync(sessionRoot, { recursive: true });
+  state.registerCourierRoute({ routeId: 'wait-route', routeGeneration: 1, guildId: '100', parentChannelId: '201',
+    deliveryChannelId: '202', target: state.getAgentMessage(REQUEST_ID).packet.target,
+    courier: { provider: 'codex', nativeId: courier, workspace: dir, sessionRoot, recipientThreadId: TARGET } });
+  assert.equal(state.claimDispatch(REQUEST_ID).claimed, true);
+  const claim = state.beginCourierAttempt(REQUEST_ID, { routeId: 'wait-route', prompt: codexPrompt(state.getMessage(REQUEST_ID)) });
+  assert.equal(claim.accepted, true, claim.status);
+  state.recordCourierOutcome(REQUEST_ID, claim.attempt.attemptId, COURIER_OUTCOMES.NOT_SUBMITTED, outcomeDetail);
+  state.markNotSubmitted(REQUEST_ID, new Error('courier dispatch not_submitted'));
+  return claim.attempt.attemptId;
+}
+
+async function stepRead(state, delivery) {
+  const result = await delivery();
+  const hold = state.statusHistory().heldSessions.find(row => row.messageId === REQUEST_ID);
+  return [result.state, result.waitReason, hold?.reason ?? null, state.getCourierDeliveryStatus(REQUEST_ID).at(-1).status];
+}
+
+test('a courier attempt retired at the queue boundary reads not_written until the parent writes', async t => {
+  const { state, dir, delivery } = await acceptedRequest(t);
+  boundaryAttempt(state, dir, { reason: COURIER_OUTCOME_REASONS.ENDED_BEFORE_QUEUE_SUBMISSION });
+  assert.deepEqual(await stepRead(state, delivery), ['accepted', 'not_written', 'not_submitted', 'retired']);
+  assert.equal(state.claimDispatch(REQUEST_ID).claimed, true);
+  assert.deepEqual(await stepRead(state, delivery), ['dispatching', 'write_unknown', 'sent_not_acknowledged', 'retired']);
+  state.markSubmitted(REQUEST_ID);
+  assert.deepEqual(await stepRead(state, delivery), ['submitted', 'waiting_for_pickup', 'sent_not_acknowledged', 'retired']);
+});
+
+test('the parent write after a courier attempt not submitted reads write_unknown under way, then waiting_for_pickup at 120 s and 1,800 s',
+  async t => {
+    const written = Promise.withResolvers();
+    const f = await courierFallback(t, () => written.promise.then(() => ({ status: 'submitted' })), INITIALIZE_REFUSED);
+    try {
+      f.start();
+      await f.reached(2, 'dispatching');
+      assert.equal(f.state.getCourierDeliveryStatus(REQUEST_ID).at(-1).status, 'retired');
+      assert.deepEqual(await f.read(), [0, 'write_unknown', 'sent_not_acknowledged']);
+      written.resolve();
+      await f.reached(2, 'submitted');
+      t.mock.timers.tick(120000);
+      assert.deepEqual(await f.read(), [120, 'waiting_for_pickup', 'sent_not_acknowledged']);
+      t.mock.timers.tick(28 * 60000);
+      assert.deepEqual(await f.read(), [1800, 'waiting_for_pickup', 'sent_not_acknowledged']);
+      assert.deepEqual(f.writes, ['courier', 'direct']);
+      recordNativeAcknowledgment(f.state, f.owner);
+      assert.equal((await f.delivery()).waitReason, null);
+    } finally {
+      written.resolve();
+      await f.stop();
+      await Promise.allSettled(f.jobs);
+    }
+  });
+
+test('the parent write with no answer after a courier attempt not submitted reads write_unknown at 120 s and 1,800 s', async t => {
+  const f = await courierFallback(t, () => ({ status: 'uncertain', error: new Error('queue add gave no answer') }), INITIALIZE_REFUSED);
+  try {
+    f.start();
+    await f.reached(2, 'uncertain');
+    assert.equal(f.state.getCourierDeliveryStatus(REQUEST_ID).at(-1).status, 'retired');
+    t.mock.timers.tick(120000);
+    assert.deepEqual(await f.read(), [120, 'write_unknown', 'uncertain_delivery']);
+    t.mock.timers.tick(28 * 60000);
+    assert.deepEqual(await f.read(), [1800, 'write_unknown', 'uncertain_delivery']);
+    assert.deepEqual(f.writes, ['courier', 'direct']);
+  } finally {
+    await f.stop();
+    await Promise.allSettled(f.jobs);
+  }
+});
+
+test('a watcher notice retired at the queue boundary and held for explicit recovery reads not_written', async t => {
+  const { f, message } = createWatcherFixture(t);
+  const consumer = createSurfaceConsumer({ state: f.state, stateDir: f.dir, courierRoute: { routeId: f.route.routeId },
+    providers: { codex: {
+      dispatchCourier: async () => INITIALIZE_REFUSED(),
+      dispatch: async () => ({ status: 'submitted' }),
+      observe: async () => ({ stopped: true }) } },
+    sendReply: async () => assert.fail('unexpected reply'), sendTransportReceipt: async () => ({ id: 'local' }),
+    observeOptions: { logger: () => {} } });
+  t.after(async () => {
+    consumer.abortNativeWork();
+    await consumer.waitForNativeWork();
+    consumer.stopTranscriptSearch();
+  });
+  await consumer.processAccepted(f.state.getMessage(message.id), null, { continueUntilFinal: false, awaitDispatchOutcome: true });
+  const read = () => {
+    const stored = f.state.getMessage(message.id);
+    const hold = f.state.statusHistory().heldSessions.find(row => row.messageId === message.id);
+    return [stored.state, f.state.deliveryWait(stored), hold?.reason ?? null, f.state.getCourierDeliveryStatus(message.id).at(-1).status];
+  };
+  assert.deepEqual(read(), ['accepted', 'not_written', 'not_submitted', 'retired']);
+  f.state.recoverCourierAttempt(message.id, f.state.getCourierAttempt(message.id).attempt.attemptId);
+  assert.deepEqual(read(), ['accepted', 'not_written', 'not_submitted', 'retired']);
+});
+
+test('an older courier record with no reason reads not_written before and after explicit recovery, then follows the parent write',
+  async t => {
+    const { state, dir, delivery } = await acceptedRequest(t);
+    const attemptId = boundaryAttempt(state, dir, {});
+    assert.deepEqual(await stepRead(state, delivery), ['accepted', 'not_written', 'not_submitted', 'not_applicable']);
+    state.recoverCourierAttempt(REQUEST_ID, attemptId);
+    assert.deepEqual(await stepRead(state, delivery), ['accepted', 'not_written', 'not_submitted', 'retired']);
+    assert.equal(state.claimDispatch(REQUEST_ID).claimed, true);
+    assert.deepEqual(await stepRead(state, delivery), ['dispatching', 'write_unknown', 'sent_not_acknowledged', 'retired']);
+    state.markSubmitted(REQUEST_ID);
+    assert.deepEqual(await stepRead(state, delivery), ['submitted', 'waiting_for_pickup', 'sent_not_acknowledged', 'retired']);
+  });
 
 test('a request with a failed write of its own reads not_written while it also waits behind earlier work', async t => {
   const { state, delivery } = await acceptedRequest(t);

@@ -53,7 +53,8 @@ export function retiredCourierPredecessor(
     if (detail.source !== COURIER_RECOVERY_SOURCES.COURIER_RECOVERY || detail.attemptId !== attempt.attemptId) return null;
     if (detail.trigger === COURIER_RECOVERY_TRIGGERS.EXPLICIT) explicit = true;
     else if (detail.trigger != null && detail.trigger !== COURIER_RECOVERY_TRIGGERS.PICKUP_DEADLINE &&
-      detail.trigger !== COURIER_RECOVERY_TRIGGERS.STOPPED_BEFORE_QUEUE_SUBMISSION) return null;
+      detail.trigger !== COURIER_RECOVERY_TRIGGERS.STOPPED_BEFORE_QUEUE_SUBMISSION &&
+      detail.trigger !== COURIER_RECOVERY_TRIGGERS.NOT_SUBMITTED_AT_QUEUE_BOUNDARY) return null;
   }
   return explicit ? attempt.attemptId : null;
 }

@@ -21,13 +21,15 @@ import {
   COURIER_ROUTE_STATES,
   COURIER_SOURCE_KINDS,
   ENVELOPE_TYPE,
-  PROMPT_PREFIX
+  PROMPT_PREFIX,
+  courierAuthorizationReason
 } from './constants';
 import { courierPromptLimit, createEnvelope } from './envelope';
 import { isConfirmedCourierGuardRefusal, isCourierGuardRefusalReason } from './guard-refusal';
-import { getCourierDeliveryStatus, recoverCourierAttempt, retireStoppedCourierAttempt } from './recovery';
+import { awaitsExplicitCourierRecovery, getCourierDeliveryStatus, recoverCourierAttempt, retireStoppedCourierAttempt } from './recovery';
+import type { RecoveryState } from './recovery';
 import { getRoute, isCourierOriginAllowed, listRoutes, registerRoute, revokeRoute } from './route';
-import type { CourierDependencies, CourierState } from './types';
+import type { CourierDependencies, CourierMessage, CourierState } from './types';
 
 export function createCourierRouteHandlers(deps: CourierDependencies) {
   const attempts = createCourierAttemptHandlers(deps);
@@ -46,6 +48,8 @@ export function createCourierRouteHandlers(deps: CourierDependencies) {
     recoverCourierAttemptsAfterRestart: attempts.recoverCourierAttemptsAfterRestart,
     recoverCourierAttempt: recoverCourierAttempt.bind(null, deps),
     retireStoppedCourierAttempt: retireStoppedCourierAttempt.bind(null, deps),
+    awaitsExplicitCourierRecovery: (state: CourierState, message: CourierMessage | null | undefined) =>
+      awaitsExplicitCourierRecovery(state as RecoveryState, message),
     getCourierDeliveryStatus: getCourierDeliveryStatus.bind(null, deps),
     registerCourierRoute: (state: CourierState, input: unknown) => registerRoute(deps, state, input),
     revokeCourierRoute: (state: CourierState, routeId: string, reason: string | null = null) => revokeRoute(deps, state, routeId, reason),
@@ -68,6 +72,7 @@ export {
   ENVELOPE_TYPE,
   PROMPT_PREFIX,
   canonicalWorkspace,
+  courierAuthorizationReason,
   courierPromptLimit,
   createEnvelope,
   isConfirmedCourierGuardRefusal,

@@ -32,8 +32,15 @@ export const COURIER_OUTCOMES = Object.freeze({
 // persisted evidence: do not reword or reformat.
 export const COURIER_OUTCOME_REASONS = Object.freeze({
   GUARD_REFUSED_BEFORE_HOST_CALL: 'courier guard refused before host call',
-  STOPPED_BEFORE_QUEUE_SUBMISSION: 'courier dispatch stopped before queue submission'
+  STOPPED_BEFORE_QUEUE_SUBMISSION: 'courier dispatch stopped before queue submission',
+  ENDED_BEFORE_QUEUE_SUBMISSION: 'courier dispatch ended before queue submission',
+  QUEUE_SUBMISSION_REFUSED: 'courier queue submission refused',
+  NO_QUEUE_BOUNDARY: 'courier provider has no fixed queue boundary'
 } as const);
+
+export function courierAuthorizationReason(status: string): string {
+  return `courier authorization ${status}`;
+}
 
 export const COURIER_RESULT_STATUSES = Object.freeze({
   CLAIMED: 'claimed',
@@ -78,7 +85,8 @@ export const COURIER_RECOVERY_SOURCES = Object.freeze({
 export const COURIER_RECOVERY_TRIGGERS = Object.freeze({
   EXPLICIT: 'explicit',
   PICKUP_DEADLINE: 'pickup-deadline',
-  STOPPED_BEFORE_QUEUE_SUBMISSION: 'stopped-before-queue-submission'
+  STOPPED_BEFORE_QUEUE_SUBMISSION: 'stopped-before-queue-submission',
+  NOT_SUBMITTED_AT_QUEUE_BOUNDARY: 'not-submitted-at-queue-boundary'
 } as const);
 
 export const ENVELOPE_TYPE = 'discord-surface:courier:v1' as const;

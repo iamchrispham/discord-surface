@@ -252,13 +252,6 @@ test('incomplete or unqualified guard outcomes remain refused', t => {
         });
       }
     })),
-    {
-      name: 'NOT_SUBMITTED with no reason',
-      custody: 'accepted',
-      prepare(f, claim) {
-        f.state.recordCourierOutcome(f.messageId, claim.attempt.attemptId, COURIER_OUTCOMES.NOT_SUBMITTED);
-      }
-    },
     { name: 'unknown/no outcome', prepare() {} },
     {
       name: 'nonaccepted guard evidence',
@@ -295,18 +288,19 @@ test('incomplete or unqualified guard outcomes remain refused', t => {
   }
 });
 
-function stoppedBeforeQueue(t) {
+function stoppedBeforeQueue(t, detail = { reason: COURIER_OUTCOME_REASONS.STOPPED_BEFORE_QUEUE_SUBMISSION }) {
   const f = createFixture(t);
   const claim = submitCourierAttempt(f, { outcome: null });
-  f.state.recordCourierOutcome(f.messageId, claim.attempt.attemptId, COURIER_OUTCOMES.NOT_SUBMITTED, {
-    reason: COURIER_OUTCOME_REASONS.STOPPED_BEFORE_QUEUE_SUBMISSION
-  });
+  f.state.recordCourierOutcome(f.messageId, claim.attempt.attemptId, COURIER_OUTCOMES.NOT_SUBMITTED, detail);
   f.state.db.prepare('UPDATE messages SET state=? WHERE discord_id=?').run('accepted', f.messageId);
   return { f, claim };
 }
 
-test('generic NOT_SUBMITTED stopped before queue submission projects eligible and retires once', t => {
-  const { f, claim } = stoppedBeforeQueue(t);
+for (const [label, detail] of [
+  ['stopped before queue submission', undefined],
+  ['with no reason, as recorded before reasons were stored', {}]
+]) test(`generic NOT_SUBMITTED ${label} projects eligible and retires once`, t => {
+  const { f, claim } = stoppedBeforeQueue(t, detail);
   const before = rowsFor(f.state, 'SELECT * FROM receipts ORDER BY id');
   assert.deepEqual(f.state.getCourierDeliveryStatus(f.messageId), [{
     messageId: f.messageId,

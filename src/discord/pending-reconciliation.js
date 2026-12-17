@@ -205,6 +205,11 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
         if (signal?.aborted) return this.state.recoveryCandidates(before).filter(allowed);
         if (ownedDelivery(message)) continue;
         if (blockedOwners.has(nativeOwnerKey(message)) || blockedOwners.has(ownerRouteKey(message))) continue;
+        // No lookup and no write for a notice held for explicit recovery: its session stays blocked behind it.
+        if (message.state === MESSAGE_STATES.ACCEPTED && this.state.awaitsExplicitCourierRecovery(message)) {
+          block(message);
+          continue;
+        }
         const threadHold = unreadyThreadHold(this.state, message);
         if (threadHold?.adopted) {
           blockedOwners.add(ownerHoldKey({ ownerKey: nativeOwnerKey(message), threadId: threadHold.threadId }));
