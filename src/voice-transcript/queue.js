@@ -44,31 +44,36 @@ function createVoiceTranscriber({ state, rest, controllers, track, stopping, quo
   async function run(job) {
     const controller = new AbortController();
     controllers.add(controller);
-    // The result is saved at the deadline, and the job itself ends once its program has exited.
+    let folder = null;
+    let result = null;
+    let reachDeadline;
+    const deadline = new Promise(resolve => { reachDeadline = resolve; });
+    // At the deadline a job with no result yet is out of time, saved then, though it ends only once its program has
+    // exited. A job holding a text stops waiting for its quote's first try and saves the text.
     const timer = scheduleTimeout('voice transcription deadline', () => {
+      reachDeadline();
+      if (result) return;
       controller.abort(OUT_OF_TIME);
       finish(job, { result: VOICE_RESULTS.OUT_OF_TIME });
     }, Math.max(0, job.deadlineAt - Date.now()), logger);
-    let folder = null;
-    let result = null;
     try {
       if (!state.speechEngine) throw new Error('no speech engine is set up');
       const audio = job.taken ? await readAudioAgain(rest(), job, controller.signal) : job.audio;
       controller.signal.throwIfAborted();
-      folder =fs.mkdtempSync(path.join(os.tmpdir(), 'discord-surface-voice-'));
+      folder = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-surface-voice-'));
       await downloadVoiceAudio(audio, path.join(folder, 'voice.ogg'), { signal: controller.signal });
       result = await transcribeFile(state.speechEngine, folder, controller.signal);
     } catch (error) {
       result = { result: VOICE_RESULTS.FAILED, cause: errorText(error) };
     } finally {
-      clearTimeout(timer);
       if (folder) fs.rmSync(folder, { recursive: true, force: true });
     }
     try {
-      if (!controller.signal.aborted && result.result === VOICE_RESULTS.TEXT) await quote(job, result.text);
+      if (!controller.signal.aborted && result.result === VOICE_RESULTS.TEXT) await Promise.race([quote(job, result.text), deadline]);
     } catch (error) {
       logger(`Voice message ${job.id} quote was not started: ${errorText(error)}`);
     } finally {
+      clearTimeout(timer);
       controllers.delete(controller);
     }
     if (!controller.signal.aborted) finish(job, result);

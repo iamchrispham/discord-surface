@@ -264,7 +264,7 @@ const HANDOFF = 'hands stranded work to src/discord/recovery-handoff.js';
 // Each guarded callback, by label, either hands the durable work it can strand to the recovery hand-off or says why it strands none.
 const GUARDED_SITES = {
   'operator Town Hall order deadline': 'the owner queue rechecks durable messages when the copy window ends',
-  'voice transcription deadline': 'aborts its own job and saves the result out of time, a write the next check repeats if it fails',
+  'voice transcription deadline': 'saves out of time and aborts its own job, or ends its wait for a quote; a note left with no result is queued by the next check',
   'voice program kill grace': 'only signals its own child that has not exited',
   'Claude startup recheck': 'only resolves the startup wait, and the start that awaits it reports its own errors',
   'Discord Gateway bot user ID save': 'a failed metadata write leaves message custody intact and can retry on the next connection',
