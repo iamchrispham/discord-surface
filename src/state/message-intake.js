@@ -329,7 +329,7 @@ function createMessageIntakeHandlers({
         return this.reject(cutoffReason);
       }
       let voiceMessage = voiceMessageRecord(event, attachments, this.speechEngine);
-      const refusedBefore = voiceMessage && !voiceMessage.noTranscript && earlierVoiceRefusal(this, authorityChannelId, event.id);
+      const refusedBefore = voiceMessage && earlierVoiceRefusal(this, authorityChannelId, event.id);
       if (refusedBefore) voiceMessage = { ...voiceMessage, noTranscript: refusedBefore };
       if (voiceMessage?.noTranscript) {
         this.receipt(null, 'intake-rejected', {
