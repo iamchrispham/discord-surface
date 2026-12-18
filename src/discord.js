@@ -1999,7 +1999,7 @@ class DiscordGateway {
           if (after) options.after = after;
           const page = this.historyMessages(await waitForRecoveryOperation(() => recoveryFetch(() => this.fetchHistory(channel, options)), signal, deadline));
           const forwardReads = this.readForwardedPage(page, signal);
-          if (forwardReads) await waitForRecoveryOperation(() => recoveryFetch(() => forwardReads), signal, deadline);
+          if (forwardReads) await waitForRecoveryOperation(() => forwardReads, signal, deadline);
           if (!currentRecovery()) throw recoveryError('stale', 'Discord recovery binding changed during history fetch');
           const fetchedBoundary = this.state.getIntakeWatermark(binding.channelId);
           if (fetchedBoundary?.state === READINESS.GAP || fetchedBoundary?.state === READINESS.UNAVAILABLE) {

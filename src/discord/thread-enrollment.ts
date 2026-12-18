@@ -359,7 +359,7 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
         throw new Error('Thread history result is unavailable');
       }
       const forwardReads = gateway.readForwardedPage(result, options.signal);
-      if (forwardReads) await wait(() => recoveryFetch(() => forwardReads), signal, deadline);
+      if (forwardReads) await wait(() => forwardReads, signal, deadline);
       fetchingHistory = false;
       return gateway.historyMessages(result);
     };

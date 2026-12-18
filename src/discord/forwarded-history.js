@@ -2,6 +2,7 @@
 
 const { Routes } = require('discord.js');
 const { captureForwarded, forwardedFromDiscordMessage, forwardedFromRawMessage, uncopiedForwards } = require('../forwarded-message');
+const { recoveryFetch } = require('./recovery-fetch');
 
 // The library merges every forward of one cached source message into a single snapshot while it builds a history page,
 // so each forward of the page is read once from Discord. A read that fails or answers for another message fails the
@@ -26,7 +27,7 @@ async function readEach(reads, signal) {
   for (const { message, rest } of reads) {
     let answer;
     try {
-      answer = await rest.get(Routes.channelMessage(message.channelId, message.id), { signal });
+      answer = await recoveryFetch(() => rest.get(Routes.channelMessage(message.channelId, message.id), { signal }));
     } catch (error) {
       if (error?.status !== 404) throw error;
       // Deleted since the page was read: nothing left to pass on, so intake refuses it as empty and the page goes on.

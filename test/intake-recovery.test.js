@@ -343,6 +343,7 @@ test('recovery fetch inventory stays covered by parent, child and delivery lifec
   }
   assert.deepEqual(consumers, {
     'discord.js': 2,
+    'discord/forwarded-history.js': 1,
     'discord/outbound-delivery.js': 1,
     'discord/pending-reconciliation.js': 1,
     'discord/thread-enrollment.ts': 2
