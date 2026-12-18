@@ -5,7 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const discordJs = require('discord.js');
 const { ChannelType, MessageType, PermissionFlagsBits } = discordJs;
-const { SurfaceState, READINESS } = require('../src/state');
+const { SurfaceState, READINESS, RECOVERY_LIMITS } = require('../src/state');
 const { THREAD_STATES } = require('../src/state/thread-enrollment');
 const { DiscordGateway, waitForRecoveryOperation } = require('../src/discord');
 const { recoverThread } = require('../src/discord/thread-enrollment');
@@ -826,6 +826,40 @@ test('#659 F1 a reopen that outlasts the deadline cannot start another request',
   assert.equal(f.memberChecks.length, 1);
   assert.deepEqual(f.memberAdds, []);
 });
+
+// Node can run a timer while Date.now() still reads a millisecond before its due time, and also run it late.
+for (const [timing, skew] of [['one millisecond early', 1], ['one millisecond late', -1]]) {
+  test(`#854 a reopen answered after a deadline timer ${timing} sends no membership read and no add`, { timeout: 5000 }, async t => {
+    const { f, args, thread } = await archivedFixture(t);
+    const setArchived = thread.setArchived;
+    const entered = Promise.withResolvers();
+    const answer = Promise.withResolvers();
+    thread.setArchived = async archived => {
+      await setArchived(archived);
+      entered.resolve();
+      await answer.promise;
+      return thread;
+    };
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    const mockedNow = Date.now;
+    let behind = 0;
+    t.mock.method(Date, 'now', () => mockedNow() - behind);
+    const pending = threadOpen(args, f.deps);
+    assert.equal(await Promise.race([entered.promise.then(() => 'PATCH'), pending.then(result => result.operatorMembership)]), 'PATCH');
+    behind = skew;
+    t.mock.timers.tick(RECOVERY_LIMITS.timeoutMs);
+    // The reopen answer arrives on a later turn, while the clock still reads the same millisecond.
+    await new Promise(resolve => setImmediate(resolve));
+    answer.resolve();
+    const opened = await pending;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(opened.operatorMembership, { status: 'not-added', reopen: 'unknown',
+      reason: 'No answer from Discord (Discord recovery deadline exceeded), so the thread may or may not be active. Open the ticket again to check.' });
+    assert.deepEqual(f.archives, [{ threadId: thread.id, archived: false }]);
+    assert.equal(f.memberChecks.length, 1);
+    assert.deepEqual(f.memberAdds, []);
+  });
+}
 
 test('#659 F2 a fresh active and unlocked thread skips the reopen and its permission check', async t => {
   const { f, args, thread } = await archivedFixture(t);

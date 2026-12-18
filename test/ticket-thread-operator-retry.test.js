@@ -231,3 +231,84 @@ for (const [read, label] of [[404, 'confirmed absence'], [503, 'unreadable membe
       `${priorRead}Discord recovery was stopped. The add request was sent, and the operator may or may not be a member.`);
   });
 }
+
+// The write in flight at the deadline is answered 503 on a later turn, so the SDK sends its retry through the guard at once.
+async function retryAfterDeadline(t, write, skew) {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
+  const mockedNow = Date.now;
+  let behind = 0;
+  t.mock.method(Date, 'now', () => mockedNow() - behind);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ticket-operator-854-'));
+  const state = new SurfaceState(path.join(dir, 'surface.sqlite'));
+  state.setConfig({ operatorId: OPERATOR, guildId: GUILD, secretFile: path.join(dir, 'unused.secret') });
+  state.bind({ channelId: CHANNEL, guildId: GUILD, provider: 'codex', nativeId: NATIVE, workspace: dir,
+    conductorId: 'conductor', repoKey: 'repo' }, { intakeCutoff: '0' });
+  const binding = state.getBinding(CHANNEL);
+  recordTicketThreadOpened(state, binding, { ticket: TICKET, threadId: THREAD, created: true });
+  t.after(() => { state.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+
+  const requests = [];
+  const sent = Promise.withResolvers();
+  const answer = Promise.withResolvers();
+  const rest = new discord.REST({
+    api: 'https://fixture.invalid', offset: 0, hashSweepInterval: 0, handlerSweepInterval: 0, timeout: RECOVERY_LIMITS.timeoutMs * 2,
+    async makeRequest(url, { method }) {
+      requests.push(`${method} ${new URL(url).pathname.replace('/v10', '')}`);
+      if (method === 'GET') return Response.json({ code: 10007, message: 'Unknown Member' }, { status: 404 });
+      if (method === write && requests.filter(request => request.startsWith(write)).length === 1) {
+        sent.resolve();
+        return answer.promise;
+      }
+      return method === 'PATCH' ? Response.json({ id: THREAD }) : new Response(null, { status: 204 });
+    }
+  });
+  const thread = {
+    id: THREAD, guildId: GUILD, parentId: CHANNEL, type: discord.ChannelType.PublicThread,
+    archived: write === 'PATCH', locked: false, isThread: () => true, permissionsFor: () => ({ has: () => true }),
+    async setArchived(archived) {
+      await rest.patch(discord.Routes.channel(THREAD), { body: { archived } });
+      thread.archived = archived;
+      return thread;
+    },
+    members: { fetch: () => rest.get(MEMBER_ROUTE), add: () => rest.put(MEMBER_ROUTE) }
+  };
+  class Client {
+    user = { id: BOT };
+    rest = rest;
+    channels = { async fetch(id) {
+      return id === THREAD ? thread : { id, guildId: GUILD, type: discord.ChannelType.GuildText };
+    } };
+    login() { rest.setToken('fixture-token'); }
+    destroy() { rest.setToken(null); }
+  }
+  const finished = threadOpen({ db: state.dbPath, 'state-dir': dir, 'channel-id': CHANNEL,
+    'native-id': NATIVE, generation: String(binding.generation), ticket: TICKET }, {
+    requireInstalled: () => ({ ...discord, Client }),
+    readSecret: () => 'fixture-token',
+    requestGatewayRecovery: () => null,
+    print() {}
+  }).then(value => ({ membership: value.operatorMembership }), cause => ({ cause }));
+  await Promise.race([sent.promise, finished]);
+  await new Promise(resolve => setImmediate(resolve));
+  behind = skew;
+  t.mock.timers.tick(RECOVERY_LIMITS.timeoutMs);
+  // The 503 arrives on a later turn, while the clock still reads the same millisecond.
+  await new Promise(resolve => setImmediate(resolve));
+  answer.resolve(new Response(null, { status: 503, statusText: 'Service Unavailable' }));
+  const result = await finished;
+  await new Promise(resolve => setImmediate(resolve));
+  return { ...result, requests };
+}
+
+for (const [write, outcome] of [['PATCH', 'the thread may or may not be active'], ['PUT', 'the operator may or may not be a member']]) {
+  for (const [timing, skew] of [['one millisecond early', 1], ['one millisecond late', -1]]) {
+    test(`#854 a ${write} answered 503 after a deadline timer ${timing} is not retried`, { timeout: 4000 }, async t => {
+      const { membership, cause, requests } = await retryAfterDeadline(t, write, skew);
+      assert.equal(cause, undefined, cause?.stack);
+      assert.deepEqual(membership, { status: 'not-added', reopen: write === 'PATCH' ? 'unknown' : 'not-attempted',
+        reason: `No answer from Discord (Discord recovery deadline exceeded), so ${outcome}. Open the ticket again to check.` });
+      const member = `GET ${MEMBER_ROUTE}`;
+      assert.deepEqual(requests, write === 'PATCH' ? [member, `PATCH ${discord.Routes.channel(THREAD)}`] : [member, `PUT ${MEMBER_ROUTE}`]);
+    });
+  }
+}
