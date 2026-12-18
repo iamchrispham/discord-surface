@@ -12,6 +12,7 @@ const { SUCCESSOR } = require('./issue-thread-fixture');
 const { ids, obstruct, options, setup, startGateway, tick } = require('./resend-recovery-fixture');
 
 const WATCH_SETTLE_MS = 50;
+const POLL_MS = 100;
 const WATCH_REARM_MS = 1000;
 const MAX_DRAIN_BACKOFF_MS = 60_000;
 const DOUBLING_DELAYS_MS = [1000, 2000, 4000, 8000, 16000, 32000];
@@ -55,7 +56,7 @@ async function expectFirstResendAt(t, f, delay) {
   assert.deepEqual(ids(f), ['101']);
 }
 
-test('a lost wake while the watch is down is found on reattachment', options, async t => {
+test('a lost wake while the watch is down is found by the poll, and the watch attaches again on schedule', options, async t => {
   for (const priorFailure of [false, true]) {
     await t.test(priorFailure ? 'after a second failure' : 'after the first failure', options, async t => {
       const { f, approve } = setup(t, { realWatch: true });
@@ -67,7 +68,10 @@ test('a lost wake while the watch is down is found on reattachment', options, as
         return watch;
       });
       await startGateway(f);
+      const started = Date.now();
       await tick(t, WATCH_SETTLE_MS);
+      // The poll's first turn only records the store version, so the approval comes after it.
+      await tick(t, POLL_MS - WATCH_SETTLE_MS);
       obstruct(f, '101');
 
       if (priorFailure) {
@@ -83,13 +87,26 @@ test('a lost wake while the watch is down is found on reattachment', options, as
 
       const watchCount = watches.length;
       const rearmDelay = priorFailure ? 2 * WATCH_REARM_MS : WATCH_REARM_MS;
-      await tick(t, rearmDelay - 1);
-      assert.equal(watches.length, watchCount);
-      assert.deepEqual(ids(f), []);
-      await tick(t, 1);
-      assert.equal(watches.length, watchCount + 1);
-      await tick(t, WATCH_SETTLE_MS);
-      await expectFirstResendAt(t, f, HANDOFF_INITIAL_DELAY_MS);
+      const nextPollTurn = POLL_MS - (Date.now() - started) % POLL_MS;
+      const resendDue = nextPollTurn + HANDOFF_INITIAL_DELAY_MS;
+      // A simulated tick runs its callbacks at its end time, so the clock stops at the poll's turn first.
+      await tick(t, nextPollTurn);
+      // The poll and the reattachment keep separate clocks, so each is checked at its own time.
+      const checks = [
+        [rearmDelay - 1, () => assert.equal(watches.length, watchCount)],
+        [rearmDelay, () => assert.equal(watches.length, watchCount + 1)],
+        [resendDue - 1, () => assert.deepEqual(ids(f), [])],
+        [resendDue, () => assert.deepEqual(ids(f), ['101'])]
+      ].sort(([a], [b]) => a - b);
+      let elapsed = nextPollTurn;
+      for (const [at, check] of checks) {
+        await tick(t, at - elapsed);
+        elapsed = at;
+        check();
+      }
+      assert.equal(f.state.getMessage('101').state, MESSAGE_STATES.REPLIED);
+      await tick(t, HANDOFF_MAX_DELAY_MS);
+      assert.deepEqual(ids(f), ['101']);
     });
   }
 });

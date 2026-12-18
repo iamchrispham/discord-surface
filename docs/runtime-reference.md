@@ -1690,8 +1690,10 @@ with one of these values:
   60 seconds and resets on a notice from the current watch. Successful attachment schedules
   a receipt read within `ACK_WATCH_SETTLE_MS`, subject to drain backoff. A failed setup also
   schedules a receipt read after the current reattachment delay, subject to drain backoff.
-  A read already due sooner can find the approval first. Startup also schedules a receipt read.
-  These waits can extend past a minute from approval.
+  An approval written by another process while the watch is closed does not wait for
+  reattachment: the recovery poll wakes the watcher at its next turn, as described above.
+  Startup also schedules a receipt read. Drain backoff can still hold the read for up to a
+  minute from approval.
 
   If the session or transport is unready, the approval stays queued until a later session check
   or ordinary recovery sees a ready route. The check interval doubles up to 60 seconds

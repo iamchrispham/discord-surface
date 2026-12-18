@@ -331,6 +331,32 @@ test('stop during a poll turn that woke the pickup watch leaves no timer, read o
   }, { wakes: 1, scheduled: 0, fired: 0, executions: 0, requests: 0 });
 });
 
+test('after a failed receipt read the poll\'s wake waits for the watch\'s backoff to end', async t => {
+  const { state, gateway, storeChanged } = await start(t, { scale: 0, history: false });
+  const wakeBy = t.mock.method(gateway.acknowledgments, 'wakeBy');
+  const check = gateway.pickupOverdueReply.check;
+  const drains = [];
+  // Each drain asks for the overdue check first, so its calls mark when the watch looked.
+  t.mock.method(gateway.pickupOverdueReply, 'check', now => {
+    drains.push(now - EPOCH);
+    if (drains.length === 1) throw new Error('fixture store busy');
+    return check(now);
+  });
+  storeChanged();
+  t.mock.timers.tick(50);
+  await settle();
+  commitElsewhere(state, "INSERT INTO meta VALUES ('845-note', 'another process')");
+  t.mock.timers.tick(50);
+  await settle();
+  const wakes = wakeBy.mock.calls.map(call => call.arguments[0] - EPOCH);
+  t.mock.timers.tick(949);
+  await settle();
+  const beforeBackoffEnds = [...drains];
+  t.mock.timers.tick(1);
+  await settle();
+  assert.deepEqual({ wakes, beforeBackoffEnds, drains }, { wakes: [200], beforeBackoffEnds: [150], drains: [150, 1150] });
+});
+
 test('the first poll after a second start records the store version and wakes nothing', async t => {
   const { state, gateway, secretFile } = await start(t, { scale: 0, history: false });
   commitElsewhere(state, "INSERT INTO meta VALUES ('845-note', 'another process')");
