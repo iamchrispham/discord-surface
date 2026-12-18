@@ -2,6 +2,7 @@ const { RECOVERY_LIMITS } = require('../state');
 const { readSecret, requireInstalled, waitForRecoveryOperation } = require('../discord');
 const { enrollPublicThread } = require('../discord/thread-enrollment');
 const { isDeletedChannelError } = require('../discord/recovery-fetch');
+const { withRateLimitWait } = require('../discord/rate-limit-wait');
 const { resolveDirectBinding } = require('../direct-post');
 const { GATEWAY_CAPABILITIES } = require('../ordinary-bind/constants');
 const { scheduleTimeout } = require('../scheduled-callback');
@@ -120,7 +121,7 @@ async function threadOpen(args, dependencies = {}) {
     const recorded = findTicketThread(state, binding.channelId, ticket);
     const wasActive = Boolean(recorded && state.getThreadEnrollment(recorded.threadId)?.active);
     const discord = install('discord.js');
-    client = new discord.Client({ intents: [discord.GatewayIntentBits.Guilds], rest: { timeout: RECOVERY_LIMITS.timeoutMs } });
+    client = withRateLimitWait(new discord.Client({ intents: [discord.GatewayIntentBits.Guilds], rest: { timeout: RECOVERY_LIMITS.timeoutMs } }));
     const deadline = Date.now() + RECOVERY_LIMITS.timeoutMs;
     const config = state.requireConfig();
     await waitForRecoveryOperation(() => client.login((dependencies.readSecret || readSecret)(config.secretFile)), controller.signal, deadline, stop);
@@ -187,7 +188,7 @@ async function threadArchive(args, dependencies = {}) {
       throw new Error('Thread was not opened by this session and binding generation, so open the ticket again to take it over');
     }
     const discord = install('discord.js');
-    client = new discord.Client({ intents: [discord.GatewayIntentBits.Guilds], rest: { timeout: RECOVERY_LIMITS.timeoutMs } });
+    client = withRateLimitWait(new discord.Client({ intents: [discord.GatewayIntentBits.Guilds], rest: { timeout: RECOVERY_LIMITS.timeoutMs } }));
     const deadline = Date.now() + RECOVERY_LIMITS.timeoutMs;
     const config = state.requireConfig();
     await waitForRecoveryOperation(() => client.login((dependencies.readSecret || readSecret)(config.secretFile)), controller.signal, deadline, stop);

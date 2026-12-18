@@ -1452,6 +1452,15 @@ separate direct verification.
 
 ## Delivery and recovery
 
+A Discord rate limit that names no wait does not make a request repeat at once. When Discord
+answers HTTP 429 with no usable `Retry-After` header (missing, zero or not a number), the request
+waits the number of seconds in the body's `retry_after` when that is a positive number, and
+5 seconds when it is not, then is asked again. Only the first 64 KiB of the body is read for
+this, so a larger body counts as naming no number. A 429 with a usable header waits what the
+header says. This holds for the Gateway's client and for the clients of the binding,
+provisioning and ticket thread commands. The handoff fence and the automatic return of refused
+threads give up on any rate limit and keep their own handling.
+
 Accepted input is durable before a Discord handler returns. After authorized intake commits, a
 ready binding gets one receipt reaction on the source message. A binding that is unavailable
 when the receipt is prepared gets one reply: `Receipt: saved. Delivery was paused when this

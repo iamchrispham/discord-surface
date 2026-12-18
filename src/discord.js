@@ -9,6 +9,7 @@ const { createTownHallHoldRecovery } = require('./discord/town-hall-hold-recover
 const { createOperatorTownHall } = require('./discord/operator-town-hall');
 const { discoverPendingThreads, needsThreadDiscovery, skipThreadDiscovery } = require('./discord/startup-thread-enrollment');
 const { createReconnectThreadDiscovery } = require('./discord/reconnect-thread-discovery');
+const { withRateLimitWait } = require('./discord/rate-limit-wait');
 const path = require('node:path');
 const {
   AGENT_ATTACHMENT_RECOVERY_KINDS,
@@ -879,7 +880,7 @@ class DiscordGateway {
 
   createClient() {
     const { Client, GatewayIntentBits } = requireInstalled('discord.js');
-    return new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent] });
+    return withRateLimitWait(new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent] }));
   }
 
   markThreadDeliveryUnavailable(message, error) { return outboundDeliveryHandlers.markThreadDeliveryUnavailable.apply(this, arguments); }

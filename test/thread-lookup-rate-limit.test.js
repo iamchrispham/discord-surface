@@ -3,7 +3,9 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const { ChannelType, Client, DefaultRestOptions, PermissionFlagsBits, Routes } = require('discord.js');
+const { MockAgent } = require('undici');
 const { DiscordGateway } = require('../src/discord');
+const { wrappedTransport } = require('../src/discord/rate-limit-wait');
 const { fixture } = require('./helpers/intake-recovery-fixture');
 
 const PARENT = '1000';
@@ -138,6 +140,19 @@ function installClient(f, waiting, answers, { cacheParent = true,
   };
 }
 
+// A 429 from an undici mock beneath the library's own request function, sent through `makeRequest` as the library calls it.
+async function limitedThrough(makeRequest, headers) {
+  const agent = new MockAgent();
+  agent.disableNetConnect();
+  agent.get('https://fixture.invalid').intercept({ path: '/limited', method: 'GET' })
+    .reply(429, { message: 'You are being rate limited.', global: false }, { headers: { 'content-type': 'application/json', ...headers } });
+  try {
+    return await makeRequest('https://fixture.invalid/limited', { method: 'GET', dispatcher: agent });
+  } finally {
+    await agent.close();
+  }
+}
+
 // Small steps keep the library's own timers close to real pacing, since a timer's continuation reads the clock after the tick.
 async function walkUntil(t, until, stepMs = 250, onStep = () => {}) {
   while (Date.now() < until) {
@@ -259,8 +274,11 @@ test('the Gateway built without an injected client waits out a 429 on a thread l
     assert.equal(await Promise.race([lookup, 'still waiting']), id);
     assert.equal(rest.of(lookupRoute).length, 3);
     assert.equal(rejectOnRateLimit, DefaultRestOptions.rejectOnRateLimit, 'no route rejects on a rate limit');
-    // The lookup above ran on a stubbed transport, so only the library's own transport shows none wraps it to throw on a 429.
-    assert.equal(makeRequest, DefaultRestOptions.makeRequest, 'requests go through the library transport, unwrapped');
+    // The lookup above ran on a stubbed transport, so the transport the Gateway built must be the one known wrapper, answering a 429 driven beneath it.
+    assert.equal(wrappedTransport(makeRequest), DefaultRestOptions.makeRequest, 'requests go through the rate limit wait around the library transport');
+    for (const headers of [{}, { 'retry-after': '1' }]) {
+      assert.equal((await limitedThrough(makeRequest, headers)).status, 429, 'a 429 through the Gateway transport is answered, not thrown');
+    }
   } finally {
     await gateway.stop();
   }
