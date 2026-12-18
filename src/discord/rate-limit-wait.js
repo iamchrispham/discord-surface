@@ -1,10 +1,16 @@
 'use strict';
 
+const { AsyncLocalStorage } = require('node:async_hooks');
+
 // The REST library waits only what Retry-After names, so a 429 without a usable one would be asked again at once.
 const UNNAMED_WAIT_SECONDS = 5;
 const MAX_BODY_BYTES = 64 * 1024;
 const transports = new WeakMap();
+const requestSignals = new AsyncLocalStorage();
 const positive = value => Number.isFinite(value) && value > 0;
+
+// discord.js drops a request signal, so the transport reads the signal of the library call that made the request.
+const withRequestSignal = (signal, call) => (signal ? requestSignals.run(signal, call) : call());
 
 async function readBounded(body) {
   const chunks = [];
@@ -45,6 +51,11 @@ function withRateLimitWait(client) {
   const makeRequest = options?.makeRequest;
   if (typeof makeRequest !== 'function') return client;
   options.makeRequest = async function rateLimitWaitTransport(url, init) {
+    const signal = requestSignals.getStore();
+    if (signal) {
+      signal.throwIfAborted();
+      init = { ...init, signal: init?.signal ? AbortSignal.any([init.signal, signal]) : signal };
+    }
     const response = await makeRequest.call(this, url, init);
     if (response?.status !== 429 || positive(Number(response.headers.get('Retry-After')))) return response;
     return nameTheWait(response, init?.signal);
@@ -55,4 +66,4 @@ function withRateLimitWait(client) {
 
 const wrappedTransport = makeRequest => transports.get(makeRequest);
 
-module.exports = { withRateLimitWait, wrappedTransport };
+module.exports = { withRateLimitWait, withRequestSignal, wrappedTransport };

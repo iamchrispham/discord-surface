@@ -4,6 +4,7 @@ const { ChannelType, SnowflakeUtil } = require('discord.js');
 const { deletedDecisionNoticeTexts } = require('../state/decision-failure-notice');
 const { cancelResponseBody, fetchDiscordChannel } = require('./http-transport');
 const { assertPublicThread, assertPublicThreadMetadata } = require('./thread-enrollment');
+const { withRequestSignal } = require('./rate-limit-wait');
 
 const HISTORY_LIMIT = 500;
 const PAGE_LIMIT = 100;
@@ -20,7 +21,7 @@ function matchesNotice(item, lookup, authorId) {
 
 async function fetchNoticePage(gateway, channel, options, signal, { useClientHistory = false } = {}) {
   if (useClientHistory || !gateway.discordToken || !gateway.client?.rest) {
-    return gateway.fetchHistory(channel, { ...options, cache: false, signal });
+    return withRequestSignal(signal, () => gateway.fetchHistory(channel, { ...options, cache: false, signal }));
   }
   const query = new URLSearchParams(options);
   const response = await globalThis.fetch(`https://discord.com/api/v10/channels/${encodeURIComponent(channel.id)}/messages?${query}`, {
@@ -83,7 +84,7 @@ async function noticeHistoryChannel(gateway, stored, detail, signal, deadline) {
     return { id: body.id };
   }
 
-  const channel = await gateway.client.channels.fetch(detail.destination, { force: true });
+  const channel = await withRequestSignal(signal, () => gateway.client.channels.fetch(detail.destination, { force: true }));
   if (channel?.id !== detail.destination || channel.guildId !== stored.guildId) return null;
   if (threaded) {
     assertPublicThread(channel, { channelId: stored.channelId, guildId: stored.guildId }, detail.destination, gateway.client.user);
