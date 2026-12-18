@@ -1586,15 +1586,17 @@ refuses forwards.
 A voice message is a message Discord marks with its voice message flag, with exactly one audio
 attachment and no text. The file name never decides it. No session can listen to one, so a voice
 message the operator sends directly, in a bound channel, one of its threads or Town Hall, is not
-handed to a session and holds no later message. Intake refuses it with the reason `voice-message`.
-One that replies to another message is refused without reading that message from Discord. Town Hall
-copies it to no session and posts no delivery report for it, and records the same refusal, marked
-`townHall`. The `intake-rejected` row keeps the duration in seconds, the size and why there is no
-transcript, `no-speech-engine` while no speech engine is set up. The refusal is final, so the live
-checkpoint and the hand-off fence count the message as taken in. The Gateway then replies to the
+handed to a session and holds no later message. In a bound channel or thread, intake refuses it
+with the reason `voice-message`. One that replies to another message is refused without reading that
+message from Discord. The
+`intake-rejected` row keeps the duration in seconds, the size and why there is no transcript,
+`no-speech-engine` while no speech engine is set up. The refusal is final, so the live checkpoint and
+the hand-off fence count the message as taken in. Town Hall copies a voice message to no session and
+posts no delivery report for it. It saves the same facts in a `voice-message-town-hall` receipt
+instead, since Town Hall is not an intake channel. The Gateway then replies to the
 message once, in its channel, thread or Town Hall, with mentions off: "The Gateway could not turn
 this voice message into text because no speech engine is set up on this machine. Please send it as
-text." The reply runs on the acknowledgment watch, which the refusal's store write wakes, and keeps
+text." The reply runs on the acknowledgment watch, which the record's store write wakes, and keeps
 the pickup overdue reply's rules. The attempt is saved before the post. An unknown outcome, such as
 a server error, is never retried. A post that was refused (a 400, 401, 403 or 404, saved as
 `not_sent`), rate limited (`rate_limited`) or not started (`not_sent`) is tried again 60 seconds

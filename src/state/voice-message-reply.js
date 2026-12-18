@@ -8,6 +8,7 @@ const { INTAKE_REJECTED } = require('./intake-rejection');
 const VOICE_REPLY_WINDOW_MS = 10 * 60_000;
 const VOICE_REPLY_TRIES = 5;
 const VOICE_REPLY_RECEIPTS = Object.freeze({
+  TOWN_HALL: 'voice-message-town-hall',
   ATTEMPT: 'voice-message-reply-attempt',
   OUTCOME: 'voice-message-reply-outcome'
 });
@@ -18,13 +19,14 @@ function detailOf(row) {
   try { return JSON.parse(row.detail); } catch { return null; }
 }
 
-// Voice refusals saved after the cursor and inside the window, with the newest receipt id as the next cursor. The first
-// read, with no cursor, is the only one that scans the whole table.
+// Voice refusals, intake's and Town Hall's, saved after the cursor and inside the window, with the newest receipt id as the
+// next cursor. The first read, with no cursor, is the only one that scans the whole table.
 function readVoiceRefusals(state, after, now = Date.now()) {
   const latest = Number(state.db.prepare('SELECT MAX(id) AS latest FROM receipts').get().latest ?? 0);
-  const refusals = state.db.prepare(`SELECT detail, created_at FROM receipts WHERE id>? AND id<=? AND kind='intake-rejected'
-    AND json_valid(detail) AND json_extract(detail, '$.reason')=? AND created_at>? ORDER BY id`)
-    .all(after ?? 0, latest, VOICE_MESSAGE_INTAKE_REASON, new Date(now - VOICE_REPLY_WINDOW_MS).toISOString())
+  const refusals = state.db.prepare(`SELECT detail, created_at FROM receipts WHERE id>? AND id<=? AND kind IN (?, ?)
+    AND json_valid(detail) AND (kind=? OR json_extract(detail, '$.reason')=?) AND created_at>? ORDER BY id`)
+    .all(after ?? 0, latest, INTAKE_REJECTED, VOICE_REPLY_RECEIPTS.TOWN_HALL, VOICE_REPLY_RECEIPTS.TOWN_HALL,
+      VOICE_MESSAGE_INTAKE_REASON, new Date(now - VOICE_REPLY_WINDOW_MS).toISOString())
     .map(row => ({ ...detailOf(row), refusedAt: Date.parse(row.created_at) }))
     .filter(refusal => typeof refusal.discordId === 'string' && typeof refusal.channelId === 'string');
   return { latest, refusals };
@@ -39,11 +41,9 @@ function notPosted(receipt) {
   return receipt.kind === VOICE_REPLY_RECEIPTS.OUTCOME && NOT_POSTED_OUTCOMES.includes(detailOf(receipt)?.outcome);
 }
 
-// Town Hall is not a bound channel, so its reading of a voice message is recorded here, in the shape intake records.
+// Town Hall is not an intake channel, so its voice message gets its own record with the facts intake keeps.
 function recordTownHallVoiceMessage(state, { id, channelId, voiceMessage }) {
-  state.receipt(null, INTAKE_REJECTED, {
-    discordId: id, channelId, reason: VOICE_MESSAGE_INTAKE_REASON, ready: true, townHall: true, voiceMessage
-  });
+  state.receipt(null, VOICE_REPLY_RECEIPTS.TOWN_HALL, { discordId: id, channelId, townHall: true, voiceMessage });
 }
 
 // The reply is about the note, not a session: any active binding of its channel may post it, and Town Hall while it stays

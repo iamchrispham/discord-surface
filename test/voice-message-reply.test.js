@@ -390,7 +390,9 @@ test('a Town Hall voice message read from history and then seen live and after a
   await f.advance(1300);
   assert.deepEqual([f.offered(), copies(f).length], [[], 0], 'the voice note was copied to a session');
   assert.deepEqual(roomPosts(f, id).map(post => post.body.content), [REPLY_TEXT]);
-  assert.ok(f.refusals(id).length >= 2, 'history and the live event each recorded the voice note');
+  const records = f.state.db.prepare(`SELECT COUNT(*) AS count FROM receipts WHERE kind='voice-message-town-hall'
+    AND json_extract(detail, '$.discordId')=?`).get(id).count;
+  assert.ok(records >= 2, 'history and the live event each recorded the voice note');
 });
 
 test('a text message and an uploaded audio file in Town Hall are copied and reported as on main', { timeout: 60000 }, async t => {
