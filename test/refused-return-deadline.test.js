@@ -384,7 +384,7 @@ test('a failed reconnect after ten deadlines allows one more return before stopp
   for (let attempt = 0; attempt < 10; attempt++) await expireReturn(t, f);
   assert.equal(record(f).returnDeadlineAttempts, 10);
 
-  f.fail({ kind: 'history', id: THREAD, error: serverError() });
+  f.fail({ kind: 'history', id: THREAD, error: new Error('Discord read failed') });
   await f.gateway.beginReconnectRecovery('test reconnect server error');
   await advance(t, f, 0);
   assert.equal(f.boundary(THREAD).state, 'unavailable');
@@ -402,6 +402,28 @@ test('a failed reconnect after ten deadlines allows one more return before stopp
   await advance(t, f, 6 * 60 * MINUTE);
   assert.equal(f.calls.length - requests, 0);
 });
+
+for (const status of [500, 503]) {
+  test(`a reconnect after ten deadlines whose thread read gets a ${status} is read again later and delivers once`, options, async t => {
+    const { f } = await begin(t);
+    post(f, '101');
+    for (let attempt = 0; attempt < 10; attempt++) await expireReturn(t, f);
+    f.fail({ kind: 'history', id: THREAD, error: Object.assign(new Error('Server Error'), { status }) });
+    await f.gateway.beginReconnectRecovery('test reconnect server error');
+    await advance(t, f, 0);
+    assert.equal(f.boundary(THREAD).state, 'unavailable');
+    f.fail(null);
+    const threadReads = () => f.calls.filter(call => call.id === THREAD).length;
+    const reads = threadReads();
+    await advance(t, f, record(f).nextTryAt - Date.now());
+    assert.deepEqual([threadReads(), f.boundary(THREAD).state, f.dispatched.length], [reads, 'unavailable', 0]);
+    await advance(t, f, 6 * 60 * MINUTE);
+    assert.ok(threadReads() > reads);
+    assert.deepEqual([f.boundary(THREAD).state, record(f)], ['ready', null]);
+    await advance(t, f, 6 * 60 * MINUTE);
+    assert.deepEqual(f.dispatched.map(message => message.id), ['101']);
+  });
+}
 
 test('deadlines alternating with server errors stop after ten deadlines', options, async t => {
   const { f } = await begin(t);
