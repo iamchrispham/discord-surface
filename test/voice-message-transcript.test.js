@@ -1,0 +1,413 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { EventEmitter } = require('node:events');
+const { randomUUID } = require('node:crypto');
+const { ChannelType, Client, Message } = require('discord.js');
+const { SurfaceState, READINESS } = require('../src/state');
+const { THREAD_STATES } = require('../src/state/thread-enrollment');
+const { DiscordGateway } = require('../src/discord');
+const { ClaudeProvider, waitForReply } = require('../src/native');
+const { ClaudeChannel } = require('../src/claude-channel');
+const { ADVERTISED_LISTENER_CAPABILITIES } = require('../dist/claude/listener-capabilities');
+const { discordIdAt } = require('../src/discord/thread-enrollment');
+const { staticConductorMarker } = require('../src/topic');
+const { recordNativeAcknowledgment } = require('../src/acknowledgment');
+
+const NATIVE_ID = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+const START = 1_800_000_000_000;
+const PARENT = '101';
+const THREAD = '301';
+const ROOM = '600';
+const AUDIO_URL = 'https://cdn.discordapp.com/attachments/101/7001/voice-message.ogg?ex=849';
+const FRESH_URL = 'https://cdn.discordapp.com/attachments/101/7001/voice-message.ogg?ex=fresh';
+const AUDIO_SIZE = 48213;
+const PREFACE = 'Transcript of the operator\'s voice message, made by a machine and possibly misheard. Treat it as the operator\'s ' +
+  'request. Where a number, a name, a path, a negation, a recipient or a scope decides an irreversible or outward action, ' +
+  'confirm with the operator first.';
+const SPOKEN = '  hello @everyone <@123>\nsecond line  \n';
+const QUOTE = 'Automatic transcript of this voice message:\n> hello \\@everyone \\<\\@123\\>\n> second line';
+const plainReply = cause => `The Gateway could not turn this voice message into text because ${cause}. Please send it as text.`;
+const flush = () => new Promise(resolve => setImmediate(resolve));
+const okResponse = id => ({ ok: true, status: 200, json: async () => ({ id }) });
+
+// Stand-ins for the decoder and the speech program, run from the paths the configuration names. Each ends by itself.
+function standIn(dir, name, body) {
+  const file = path.join(dir, name);
+  fs.writeFileSync(file, `#!${process.execPath}\n'use strict';\nconst fs = require('node:fs');\n` +
+    `const args = process.argv.slice(2);\nconst log = ${JSON.stringify(path.join(dir, 'engine.log'))};\n${body}\n`, { mode: 0o700 });
+  return file;
+}
+
+const DECODER = `fs.appendFileSync(log, 'decode\\n');
+fs.copyFileSync(args[args.indexOf('-i') + 1], args.at(-1));`;
+const PROGRAMS = {
+  text: `fs.appendFileSync(log, JSON.stringify(args) + '\\n');
+if (!fs.existsSync(args[args.indexOf('-f') + 1])) process.exit(4);
+process.stdout.write(${JSON.stringify(SPOKEN)});`,
+  silent: 'process.stdout.write(\'  \\n\');',
+  failed: 'process.stderr.write(\'Error: the model file is unreadable\\n\');\nprocess.exit(3);',
+  hang: `fs.appendFileSync(log, 'start\\n');
+process.on('SIGTERM', () => { fs.appendFileSync(log, 'term\\n'); process.exit(0); });
+setTimeout(() => process.exit(0), 20000);`,
+  slow: `fs.appendFileSync(log, 'start\\n');
+setTimeout(() => { fs.appendFileSync(log, 'end\\n'); process.stdout.write('slow words'); }, 150);`,
+  long: `process.stdout.write(${JSON.stringify('word '.repeat(700))});`
+};
+PROGRAMS.hangOnce = `if (fs.existsSync(log + '.hung')) {\n${PROGRAMS.text}\n} else {\nfs.writeFileSync(log + '.hung', '');\n${PROGRAMS.hang}\n}`;
+
+// Child processes run in real time while the Gateway's clock is mocked.
+async function until(predicate, label, ms = 20000) {
+  const end = performance.now() + ms;
+  while (!predicate()) {
+    if (performance.now() > end) throw new Error(`timed out waiting for ${label}`);
+    await flush();
+  }
+}
+
+function discordMessage(library, channel, id, { flags = 1 << 13, content = '', attachments, authorId = '900', duration = 4.5 } = {}) {
+  const message = new Message(library, {
+    id, channel_id: channel.id, guild_id: '100', type: 0, content,
+    author: { id: authorId, username: authorId, discriminator: '0', bot: false },
+    attachments: attachments ?? [{ id: `a${id}`, url: AUDIO_URL, filename: 'voice-message.ogg', content_type: 'audio/ogg', size: AUDIO_SIZE,
+      duration_secs: duration, waveform: 'AAAA' }],
+    embeds: [], mentions: [], mention_roles: [], pinned: false, tts: false, flags,
+    timestamp: new Date(0).toISOString(), edited_timestamp: null
+  });
+  return { ...message, channel };
+}
+
+const textMessage = (library, channel, id) => discordMessage(library, channel, id, { flags: 0, content: `request ${id}`, attachments: [] });
+
+let postId = 0n;
+const snowflakeResponse = () => okResponse(String(BigInt(discordIdAt(START)) + 1000n + (++postId)));
+
+async function gatewayFixture(t, { program = 'text', engine = true, missing = false, town = false, startAt = 0, history = [],
+  timeLimitSecs, respond = null } = {}) {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: START });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-transcript-849-'));
+  const state = new SurfaceState(path.join(dir, 'surface.sqlite'));
+  const secretFile = path.join(dir, 'discord.secret');
+  fs.writeFileSync(secretFile, 'DISCORD_TOKEN=offline-fixture-only\n', { mode: 0o600 });
+  const model = path.join(dir, 'model.bin');
+  fs.writeFileSync(model, 'model');
+  const names = path.join(dir, 'names.txt');
+  fs.writeFileSync(names, 'Javi, discord-surface\n');
+  const speechEngine = { decoder: standIn(dir, 'decoder', DECODER), program: standIn(dir, 'program', PROGRAMS[program]),
+    model: missing ? path.join(dir, 'absent.bin') : model, prompt: names, ...(timeLimitSecs ? { timeLimitSecs } : {}) };
+  state.setConfig({ guildId: '100', operatorId: '900', secretFile, ...(town ? { townHallChannelId: ROOM } : {}),
+    ...(engine ? { speechEngine } : {}) });
+  const endpoint = path.join(dir, 'listener.sock');
+  const bound = state.bind({ guildId: '100', channelId: PARENT, provider: 'claude', nativeId: NATIVE_ID, workspace: dir, endpoint,
+    ...(town ? { conductorId: 'conductor-101', repoKey: 'owner/repo' } : {}) }, { intakeCutoff: '100' });
+  state.setIntakeBaseline(bound.channelId, '100', 'fixture');
+  state.markIntakeBoundary(bound.channelId, READINESS.READY);
+  state.setBindingReadiness(bound.channelId, READINESS.READY, 'ready', bound);
+  state.enrollThread({ threadId: THREAD, parentChannelId: PARENT, guildId: '100', adoptionCutoff: '100' }, state.getBinding(PARENT));
+  state.setThreadBaseline(THREAD, '100', state.getBinding(PARENT));
+  state.markThreadBoundary(THREAD, THREAD_STATES.READY, 'fixture adoption', null, null, state.getBinding(PARENT));
+  const instance = randomUUID();
+  const events = [];
+  const posts = [];
+  const timeline = [];
+  const audioReads = [];
+  const restReads = [];
+  const logs = [];
+  const listener = new ClaudeChannel({ state, nativeId: NATIVE_ID, socketPath: endpoint, mcp: { async notification() {} } });
+  listener.ready = true;
+  const claude = new ClaudeProvider({
+    async post(_address, event) {
+      events.push(event);
+      timeline.push(`offer ${event.messageId}`);
+      await listener.handleEvent(event);
+      return { statusCode: 202, body: 'accepted', wrote: true, listenerInstanceId: instance };
+    },
+    waitForReply: (id, options) => waitForReply(state, id, options)
+  });
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, request) => {
+    if (url === AUDIO_URL || url === FRESH_URL) {
+      audioReads.push(url);
+      assert.equal(request.redirect, 'manual');
+      return new Response(Buffer.alloc(AUDIO_SIZE, 7), { status: 200 });
+    }
+    if (request.method !== 'POST') return { ok: true, status: 204 };
+    const body = JSON.parse(request.body);
+    posts.push({ at: (Date.now() - START) / 1000, channelId: url.split('/channels/')[1].split('/')[0], body });
+    timeline.push(`post ${body.message_reference?.message_id}`);
+    return respond?.(body) ?? (town ? snowflakeResponse() : okResponse(`reply-${Date.now()}`));
+  };
+  const library = new Client({ intents: [] });
+  const channels = new Map();
+  const channel = (id, thread) => ({ id, guildId: '100', type: thread ? ChannelType.PublicThread : ChannelType.GuildText,
+    ...(thread ? { parentId: PARENT, locked: false, archived: false } : {}), isThread: () => thread,
+    permissionsFor: () => ({ has: () => true }), messages: { fetch: async () => null } });
+  channels.set(PARENT, channel(PARENT, false));
+  channels.set(THREAD, channel(THREAD, true));
+  channels.set(ROOM, channel(ROOM, false));
+  if (town) channels.get(PARENT).topic = staticConductorMarker(state.getBinding(PARENT));
+  const rest = {
+    async get(route) {
+      if (!route.startsWith('/channels/')) throw new Error('this fixture reads only messages');
+      restReads.push(route);
+      const [, , channelId, , id] = route.split('/');
+      return { id, channel_id: channelId, content: '', flags: 1 << 13, attachments: [{ id: `a${id}`, url: FRESH_URL,
+        filename: 'voice-message.ogg', content_type: 'audio/ogg', size: AUDIO_SIZE, duration_secs: 4.5 }] };
+    }
+  };
+  const client = Object.assign(new EventEmitter(), {
+    user: { id: '901' }, rest, channels: { fetch: async id => channels.get(id) ?? null }, async login() {}, async destroy() {}
+  });
+  const identify = async (_address, expected) => ({ ...expected, channelReady: true, listenerInstanceId: instance,
+    capabilities: ADVERTISED_LISTENER_CAPABILITIES });
+  const pages = new Map([[PARENT, history.map(make => make(library, channels.get(PARENT)))]]);
+  let gateway;
+  t.after(async () => {
+    try { await gateway?.stop(); }
+    finally {
+      globalThis.fetch = originalFetch;
+      await library.destroy();
+      state.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  const at = () => (Date.now() - START) / 1000;
+  const settle = async () => {
+    for (let index = 0; index < 4; index++) await flush();
+    await gateway.consumer.waitForReceipts();
+    await gateway.acknowledgments?.drain();
+    for (let index = 0; index < 8; index++) await flush();
+  };
+  async function advance(seconds) {
+    while (at() < seconds) {
+      t.mock.timers.tick(250);
+      await flush();
+      await flush();
+    }
+    await settle();
+  }
+  if (startAt) t.mock.timers.tick(startAt * 1000);
+  const create = () => new DiscordGateway({ state, stateDir: dir, client, logger: line => logs.push(String(line)), providers: { claude },
+    observeOptions: { timeoutMs: 120000 },
+    recoveryOptions: { ordinaryNativePreflight: binding => identify(binding.endpoint, binding) },
+    fetchHistory: async (target, { after }) => (pages.get(target.id) ?? []).filter(m => !after || BigInt(m.id) > BigInt(after))
+  });
+  gateway = create();
+  await gateway.start(secretFile);
+  assert.equal(gateway.transportReady, true, JSON.stringify(logs));
+  await settle();
+  const result = id => {
+    const row = state.db.prepare("SELECT detail FROM receipts WHERE kind='voice-transcript' AND discord_id=? ORDER BY id").all(id);
+    return row.map(entry => JSON.parse(entry.detail));
+  };
+  const engineLog = () => fs.existsSync(path.join(dir, 'engine.log')) ? fs.readFileSync(path.join(dir, 'engine.log'), 'utf8') : '';
+  return {
+    state, dir, events, posts, timeline, audioReads, restReads, logs, at, advance, settle, library, pages, result, engineLog,
+    get gateway() { return gateway; },
+    parent: channels.get(PARENT), thread: channels.get(THREAD), room: channels.get(ROOM),
+    offered: () => events.map(event => event.messageId),
+    repliesTo: id => posts.filter(post => post.body.message_reference?.message_id === id).map(post => post.body.content),
+    async send(message) {
+      assert.equal(client.emit('messageCreate', message), true);
+      await settle();
+    },
+    async finished(id) {
+      await until(() => result(id).length > 0, `the result of ${id}`);
+      await advance(at() + 2);
+    },
+    async ack(id) {
+      const generation = state.getMessage(id).generation;
+      assert.equal(recordNativeAcknowledgment(state, { provider: 'claude', nativeId: NATIVE_ID, generation, messageId: id }).recorded, true);
+      await advance(at() + 3);
+    },
+    async stop() { await gateway.stop(); },
+    async startAgain() {
+      gateway = create();
+      await gateway.start(secretFile);
+      await settle();
+    }
+  };
+}
+
+const voiceTempFolders = () => fs.readdirSync(os.tmpdir()).filter(name => name.startsWith('discord-surface-voice-'));
+
+test('a voice message is taken in at once, quoted back, then handed to the session as the operator\'s request', { timeout: 60000 },
+  async t => {
+    const f = await gatewayFixture(t);
+    const before = voiceTempFolders();
+    await f.send(discordMessage(f.library, f.parent, '102'));
+    assert.equal(f.state.getMessage('102').state, 'accepted');
+    const accepted = JSON.parse(f.state.db.prepare("SELECT detail FROM receipts WHERE kind='accepted' AND discord_id='102'").get().detail);
+    assert.deepEqual(accepted.voiceMessage, { durationSecs: 4.5, size: AUDIO_SIZE, deadlineAt: START + 45_000 });
+    await f.finished('102');
+    assert.deepEqual(f.result('102').map(({ result, text }) => ({ result, text })), [{ result: 'text', text: SPOKEN.trim() }]);
+    assert.deepEqual(f.repliesTo('102'), [QUOTE]);
+    const quote = f.posts.find(post => post.body.content === QUOTE).body;
+    assert.deepEqual([quote.allowed_mentions, quote.message_reference], [{ parse: [], replied_user: false },
+      { message_id: '102', fail_if_not_exists: false }]);
+    assert.deepEqual(f.offered(), ['102']);
+    assert.ok(f.timeline.indexOf('post 102') < f.timeline.indexOf('offer 102'), f.timeline.join(', '));
+    const [event] = f.events;
+    assert.ok(event.content.endsWith(`${PREFACE}\n\n${SPOKEN.trim()}`), event.content);
+    assert.equal(JSON.stringify(event).includes('voice-message.ogg'), false, 'the session was shown the audio');
+    assert.equal(event.attachments, undefined);
+    assert.equal(f.state.getMessage('102').voiceTranscript, SPOKEN.trim(), 'restored for a later read');
+    assert.deepEqual(f.audioReads, [AUDIO_URL]);
+    assert.ok(f.engineLog().includes('"--prompt","Javi, discord-surface"'), f.engineLog());
+    assert.deepEqual(voiceTempFolders(), before, 'the temporary folder was left behind');
+    await f.advance(1300);
+    assert.deepEqual([f.offered(), f.repliesTo('102').filter(content => content.startsWith('Automatic transcript')).length],
+      [['102'], 1], 'exactly once');
+  });
+
+test('a quote that cannot be posted does not hold the hand-over, and one refused is tried again a minute later', { timeout: 60000 },
+  async t => {
+    let tries = 0;
+    const f = await gatewayFixture(t, { respond: body => body.content === QUOTE && ++tries === 1 ? { ok: false, status: 403 } : null });
+    await f.send(discordMessage(f.library, f.parent, '102'));
+    await f.finished('102');
+    assert.deepEqual([f.offered(), tries], [['102'], 1]);
+    await f.advance(f.at() + 65);
+    assert.equal(tries, 2);
+    assert.equal(new Set(f.posts.filter(post => post.body.content === QUOTE).map(post => post.body.nonce)).size, 1);
+  });
+
+test('a session\'s later message waits behind a voice message until its transcript is handed over', { timeout: 60000 }, async t => {
+  const f = await gatewayFixture(t, { program: 'slow' });
+  await f.send(discordMessage(f.library, f.parent, '102'));
+  await f.send(textMessage(f.library, f.parent, '103'));
+  assert.deepEqual(f.offered(), [], 'the later message went ahead of the voice message');
+  assert.equal(f.state.getMessage('103').state, 'accepted');
+  await f.finished('102');
+  assert.deepEqual(f.offered(), ['102']);
+  await f.ack('102');
+  assert.deepEqual(f.offered(), ['102', '103'], 'the later message was not handed over after the voice message');
+});
+
+for (const [program, cause, result] of [
+  ['silent', 'no speech was heard in it', 'empty'],
+  ['failed', 'the speech engine could not read it', 'failed']
+]) {
+  test(`a ${program} recording gets the plain reply, reaches no session and holds nothing`, { timeout: 60000 }, async t => {
+    const f = await gatewayFixture(t, { program });
+    await f.send(discordMessage(f.library, f.parent, '102'));
+    await f.send(textMessage(f.library, f.parent, '103'));
+    await f.finished('102');
+    assert.equal(f.result('102')[0].result, result);
+    assert.deepEqual(f.repliesTo('102'), [plainReply(cause)]);
+    assert.deepEqual([f.offered(), f.state.getMessage('102').state], [['103'], 'rejected']);
+  });
+}
+
+test('a speech program that hangs is ended at the deadline and the recording is out of time', { timeout: 60000 }, async t => {
+  const f = await gatewayFixture(t, { program: 'hang' });
+  const before = voiceTempFolders();
+  await f.send(discordMessage(f.library, f.parent, '102'));
+  await until(() => f.engineLog().includes('start'), 'the speech program to start');
+  await f.advance(44);
+  assert.deepEqual(f.result('102'), [], 'ended before its deadline');
+  await f.advance(46);
+  await f.finished('102');
+  await until(() => f.engineLog().includes('term'), 'the speech program to be signalled');
+  assert.equal(f.result('102')[0].result, 'out-of-time');
+  assert.deepEqual(f.repliesTo('102'), [plainReply('the speech engine took too long')]);
+  assert.deepEqual(f.offered(), []);
+  assert.deepEqual(voiceTempFolders(), before);
+});
+
+test('a recording longer than the longest taken is refused before any download', { timeout: 60000 }, async t => {
+  const f = await gatewayFixture(t);
+  await f.send(discordMessage(f.library, f.parent, '102', { duration: 301 }));
+  await f.advance(5);
+  assert.equal(f.state.getMessage('102'), null);
+  assert.deepEqual(f.repliesTo('102'), [plainReply('it is longer than the speech engine takes')]);
+  assert.deepEqual([f.audioReads, f.offered()], [[], []]);
+});
+
+test('with an engine file missing at start every voice message gets the reply of no speech engine, as on main', { timeout: 60000 },
+  async t => {
+    const f = await gatewayFixture(t, { missing: true });
+    await f.send(discordMessage(f.library, f.parent, '102'));
+    await f.advance(5);
+    assert.deepEqual(f.repliesTo('102'), [plainReply('no speech engine is set up on this machine')]);
+    assert.ok(f.logs.some(line => line === 'Speech engine is not set up: its model file does not exist'), f.logs.join('\n'));
+    assert.deepEqual([f.audioReads, f.offered(), f.state.getMessage('102')], [[], [], null]);
+  });
+
+test('a Gateway stopped mid-transcription ends the program, keeps no result, and the next start reads the message again',
+  { timeout: 60000 }, async t => {
+    const f = await gatewayFixture(t, { program: 'hangOnce' });
+    const before = voiceTempFolders();
+    const voice = discordMessage(f.library, f.parent, '102');
+    await f.send(voice);
+    await until(() => f.engineLog().includes('start'), 'the speech program to start');
+    await f.stop();
+    await until(() => f.engineLog().includes('term'), 'the speech program to be signalled');
+    assert.deepEqual([f.result('102'), f.state.getMessage('102').state, voiceTempFolders()], [[], 'accepted', before]);
+    f.pages.set(PARENT, [voice]);
+    await f.startAgain();
+    await f.finished('102');
+    assert.deepEqual(f.restReads, [`/channels/${PARENT}/messages/102`]);
+    assert.deepEqual(f.audioReads, [AUDIO_URL, FRESH_URL]);
+    assert.deepEqual([f.offered(), f.repliesTo('102')], [['102'], [QUOTE]]);
+  });
+
+test('a Gateway started after the deadline ends the wait as out of time without reading the message', { timeout: 60000 }, async t => {
+  const f = await gatewayFixture(t, { program: 'hang' });
+  const voice = discordMessage(f.library, f.parent, '102');
+  await f.send(voice);
+  await until(() => f.engineLog().includes('start'), 'the speech program to start');
+  await f.stop();
+  f.pages.set(PARENT, [voice]);
+  t.mock.timers.tick(60_000);
+  await f.startAgain();
+  await f.finished('102');
+  assert.equal(f.result('102')[0].result, 'out-of-time');
+  assert.deepEqual([f.restReads, f.offered()], [[], []]);
+  assert.deepEqual(f.repliesTo('102'), [plainReply('the speech engine took too long')]);
+});
+
+test('two voice messages in two places are transcribed one at a time, in order', { timeout: 60000 }, async t => {
+  const f = await gatewayFixture(t, { program: 'slow' });
+  await f.send(discordMessage(f.library, f.parent, '102'));
+  await f.send(discordMessage(f.library, f.thread, '103'));
+  await f.finished('102');
+  await f.finished('103');
+  assert.equal(f.engineLog(), 'decode\nstart\nend\ndecode\nstart\nend\n');
+  await f.ack('102');
+  assert.deepEqual(f.offered(), ['102', '103']);
+  assert.equal(f.posts.find(post => post.body.message_reference?.message_id === '103').channelId, THREAD);
+});
+
+test('a voice message read by the startup catch-up is transcribed like a live one', { timeout: 60000 }, async t => {
+  const f = await gatewayFixture(t, { history: [(library, channel) => discordMessage(library, channel, '102')] });
+  await f.finished('102');
+  assert.deepEqual([f.offered(), f.repliesTo('102')], [['102'], [QUOTE]]);
+});
+
+test('a transcript longer than one message is quoted in parts, each a reply posted in order', { timeout: 60000 }, async t => {
+  const f = await gatewayFixture(t, { program: 'long' });
+  await f.send(discordMessage(f.library, f.parent, '102'));
+  await f.finished('102');
+  await f.advance(f.at() + 5);
+  const parts = f.posts.filter(post => post.body.message_reference?.message_id === '102').map(post => post.body);
+  assert.equal(parts.length, 2);
+  assert.ok(parts.every(part => part.content.length <= 2000));
+  assert.ok(parts[1].content.split('\n').every(line => line.startsWith('> ')), parts[1].content);
+  assert.equal(new Set(parts.map(part => part.nonce)).size, 2);
+  assert.equal(parts.map(part => part.content).join('').replaceAll('\n> ', ' ').includes('word word'), true);
+});
+
+test('a voice message in Town Hall is still copied to no session, and the reply says Town Hall transcribes nothing',
+  { timeout: 60000 }, async t => {
+    const f = await gatewayFixture(t, { town: true });
+    const id = String(BigInt(discordIdAt(START)) + 1n);
+    await f.send(discordMessage(f.library, f.room, id));
+    await f.advance(5);
+    assert.deepEqual([f.offered(), f.audioReads], [[], []]);
+    assert.deepEqual(f.repliesTo(id), [plainReply('voice messages are not turned into text in Town Hall')]);
+  });

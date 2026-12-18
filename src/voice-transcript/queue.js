@@ -1,0 +1,106 @@
+'use strict';
+
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { Routes } = require('discord.js');
+const { MESSAGE_STATES } = require('../state');
+const { scheduleTimeout } = require('../scheduled-callback');
+const { voiceMessageFromRawMessage } = require('../voice-message');
+const { VOICE_RESULTS } = require('./types');
+const { pendingVoiceMessages, recordVoiceTranscript } = require('./store');
+const { downloadVoiceAudio } = require('./download');
+const { transcribeFile } = require('./run');
+
+const CHECK_RETRY_MS = 60_000;
+const OUT_OF_TIME = Symbol('voice transcription deadline');
+const errorText = error => String(error?.message ?? error).slice(0, 200);
+
+// A stored audio link is signed and expires, so a recording taken in before this Gateway started is read again by id.
+async function readAudioAgain(rest, job, signal) {
+  const raw = await rest.get(Routes.channelMessage(job.deliveryChannelId, job.id), { signal });
+  const attachment = raw?.id === job.id && voiceMessageFromRawMessage(raw) ? raw.attachments[0] : null;
+  if (!attachment) throw new Error('Discord did not return the voice message again');
+  return { url: attachment.url, size: attachment.size };
+}
+
+// One recording at a time for the whole Gateway, in arrival order. Each message's absolute deadline covers its wait,
+// the download and both programs, and a stop ends the job with no result, so the message stays waiting.
+function createVoiceTranscriber({ state, rest, controllers, track, stopping, onResult, logger = () => {} }) {
+  const queued = new Map();
+  let active = null;
+  let firstCheck = true;
+
+  function finish(job, result) {
+    let saved = false;
+    try { saved = recordVoiceTranscript(state, job.id, result, MESSAGE_STATES.ACCEPTED); }
+    catch (error) { logger(`Voice message ${job.id} result was not saved: ${errorText(error)}`); }
+    if (saved) onResult(job);
+  }
+
+  async function run(job) {
+    const controller = new AbortController();
+    controllers.add(controller);
+    const timer = scheduleTimeout('voice transcription deadline', () => controller.abort(OUT_OF_TIME),
+      Math.max(0, job.deadlineAt - Date.now()), logger);
+    let folder = null;
+    let result = null;
+    try {
+      if (!state.speechEngine) throw new Error('no speech engine is set up');
+      const audio = job.taken ? await readAudioAgain(rest(), job, controller.signal) : job.audio;
+      folder = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-surface-voice-'));
+      await downloadVoiceAudio(audio, path.join(folder, 'voice.ogg'), { signal: controller.signal });
+      result = await transcribeFile(state.speechEngine, folder, controller.signal);
+    } catch (error) {
+      result = { result: VOICE_RESULTS.FAILED, cause: errorText(error) };
+    } finally {
+      clearTimeout(timer);
+      controllers.delete(controller);
+      if (folder) fs.rmSync(folder, { recursive: true, force: true });
+    }
+    if (controller.signal.reason === OUT_OF_TIME) finish(job, { result: VOICE_RESULTS.OUT_OF_TIME });
+    else if (!controller.signal.aborted) finish(job, result);
+  }
+
+  function pump() {
+    if (active || stopping()) return;
+    const [job] = queued.values();
+    if (!job) return;
+    queued.delete(job.id);
+    active = job;
+    const work = run(job).catch(error => logger(`Voice message ${job.id} transcription failed: ${errorText(error)}`))
+      .finally(() => {
+        active = null;
+        pump();
+      });
+    track(work);
+  }
+
+  // Returns when the next check is due: the earliest deadline of a recording still waiting its turn.
+  function check(now = Date.now()) {
+    let pending;
+    try { pending = pendingVoiceMessages(state, MESSAGE_STATES.ACCEPTED); }
+    catch (error) {
+      logger(`Voice message check failed: ${errorText(error)}`);
+      return now + CHECK_RETRY_MS;
+    }
+    for (const message of pending) {
+      if (!queued.has(message.id) && active?.id !== message.id) queued.set(message.id, { ...message, taken: firstCheck });
+    }
+    firstCheck = false;
+    let next = Infinity;
+    for (const job of [...queued.values()]) {
+      if (now < job.deadlineAt) next = Math.min(next, job.deadlineAt);
+      else {
+        queued.delete(job.id);
+        finish(job, { result: VOICE_RESULTS.OUT_OF_TIME });
+      }
+    }
+    pump();
+    return Number.isFinite(next) ? next : null;
+  }
+
+  return { check };
+}
+
+module.exports = { createVoiceTranscriber };

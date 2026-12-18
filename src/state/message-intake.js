@@ -327,8 +327,8 @@ function createMessageIntakeHandlers({
         });
         return this.reject(cutoffReason);
       }
-      const voiceMessage = voiceMessageRecord(event, attachments);
-      if (voiceMessage) {
+      const voiceMessage = voiceMessageRecord(event, attachments, this.speechEngine);
+      if (voiceMessage?.noTranscript) {
         this.receipt(null, 'intake-rejected', {
           discordId: event.id, channelId: authorityChannelId,
           ...(enrollment ? { deliveryChannelId: event.channelId } : {}),
@@ -449,6 +449,7 @@ function createMessageIntakeHandlers({
         ...(enrollment ? { deliveryChannelId: event.channelId } : {}),
         conductorId: binding.conductorId, generation: binding.generation,
         ...(!event.isBot && !agent && !notice ? { ...acceptedReplyContext(event), ...acceptedForwarded(forwarded) } : {}),
+        ...(voiceMessage ? { voiceMessage: { ...voiceMessage, deadlineAt: Date.now() + this.speechEngine.timeLimitSecs * 1000 } } : {}),
         ...(townHallSource ? { operatorTownHall: townHallSource } : {}),
         readiness: ready && (!enrollment || enrollment.state === THREAD_STATES.READY) ? 'ready' : 'pending'
       });

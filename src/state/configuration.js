@@ -1,6 +1,7 @@
 'use strict';
 
 const { randomUUID } = require('node:crypto');
+const { speechEngineSection } = require('../voice-transcript/engine');
 
 const DECISION_RESEARCH_BUTTON = Object.freeze({ ON: 'on', OFF: 'off' });
 
@@ -36,7 +37,15 @@ function createConfigurationHandlers({ assertText, BindingError }) { function se
     if (townHall !== undefined && townHall !== 'none' && (typeof townHall !== 'string' || !/^\d{1,20}$/.test(townHall))) {
       throw new BindingError('town hall channel ID must be a Discord channel ID or none');
     }
+    const speechEngine = values.speechEngine === undefined || values.speechEngine === 'none'
+      ? values.speechEngine
+      : speechEngineSection(values.speechEngine, BindingError);
     return this.transaction(() => {
+      if (speechEngine === 'none') this.db.prepare("DELETE FROM config WHERE key='speechEngine'").run();
+      else if (speechEngine !== undefined) {
+        this.db.prepare("INSERT INTO config(key, value) VALUES('speechEngine', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+          .run(speechEngine);
+      }
       const readCurrentConfig = current.townHallChannelId || townHall !== undefined || initializeDecisionResearchButton;
       const previous = readCurrentConfig ? this.getConfig() : current;
       if (townHall === 'none') delete merged.townHallChannelId;
@@ -66,6 +75,8 @@ function createConfigurationHandlers({ assertText, BindingError }) { function se
         deleteTownHallMeta(this, TOWN_HALL_POSITION_KEY);
       }
       this.receipt(null, 'configured', { guildId: merged.guildId, operatorId: merged.operatorId });
+      if (speechEngine === 'none') delete merged.speechEngine;
+      else if (speechEngine !== undefined) merged.speechEngine = speechEngine;
       return merged;
     });
   }

@@ -4,6 +4,8 @@ const { listOwedDecisionAnswerIds } = require('../../dist/state/decision/deleted
 const { owesDeletedAnswer } = require('../../dist/state/decision/reducer');
 const { MESSAGE_SET_ASIDE, readMessageForWork, logSetAsideMessage } = require('./unreadable-message');
 const { latestDispatchRefusal, recordDispatchRefusal, hasRefusedDispatchResendApproval } = require('./acknowledged-dispatch-refusal');
+const { awaitsVoiceTranscript } = require('../voice-transcript/store');
+const { VOICE_TRANSCRIPT_PENDING } = require('../voice-transcript/types');
 
 function createMessageDispatchHandlers({
   BindingError, StaleGenerationError, AuthorizationError, MESSAGE_STATES, READINESS,
@@ -141,6 +143,7 @@ function createMessageDispatchHandlers({
         if (setAside) return { claimed: false, message, reason: MESSAGE_SET_ASIDE, newSetAside };
         if (!message) throw new BindingError('message is unknown');
         if (message.state !== MESSAGE_STATES.ACCEPTED) return { claimed: false, message };
+        if (awaitsVoiceTranscript(message)) return { claimed: false, message, reason: VOICE_TRANSCRIPT_PENDING };
         const check = this.currentMessageBinding(message);
         if (!check.identity) throw new StaleGenerationError('message binding generation is stale');
         if (!check.current) {

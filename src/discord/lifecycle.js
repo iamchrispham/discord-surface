@@ -5,6 +5,7 @@ const { discordIdAt } = require('./thread-enrollment');
 const { scanStartupThreads } = require('./startup-thread-enrollment');
 const { COURIER_RECEIPT_KINDS } = require('../../dist/state/courier-route/constants');
 const { escapeHiddenCharacters } = require('../../dist/hidden-characters');
+const { readySpeechEngine } = require('../voice-transcript/engine');
 
 const STARTUP_DISCONNECT = 'startup-disconnect';
 const startupFinalCloses = new WeakMap();
@@ -88,6 +89,7 @@ function createGatewayLifecycleHandlers({
       this.consumer.clearMissingTranscripts();
       this.state.startFailureNoticeRun();
       this.state.pruneExpiredTransportReceiptWaits();
+      this.state.speechEngine = readySpeechEngine(this.state.getConfig().speechEngine, this.logger);
       const token = readSecret(secretFile);
       this.discordToken = token;
       await this.client.login(token);
@@ -192,7 +194,8 @@ function createGatewayLifecycleHandlers({
           notify: messageIds => this.consumer.observeResendApprovals(messageIds)
         },
         checkOverdue: now => {
-          const due = [this.pickupOverdueReply.check(now), this.voiceMessageReply.check(now)].filter(at => at !== null);
+          const due = [this.pickupOverdueReply.check(now), this.voiceTranscriber.check(now), this.voiceMessageReply.check(now)]
+            .filter(at => at !== null);
           return due.length ? Math.min(...due) : null;
         },
         onAcknowledged: messageId => {

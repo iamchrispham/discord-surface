@@ -75,6 +75,8 @@ export interface NativeMessage {
   replyContext?: ReplyContext | null;
   forwarded?: ForwardedMessage | null;
   operatorTownHall?: { channelId: string; messageId: string };
+  voiceMessage?: unknown;
+  voiceTranscript?: string;
 }
 
 export interface NativeBinding {
