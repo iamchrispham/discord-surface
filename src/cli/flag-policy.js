@@ -62,7 +62,8 @@ function recoverMode(args = {}) {
 // closed in validateFlags so a future dispatch case cannot silently pass.
 const COMMAND_FLAGS = Object.freeze({
   configure: ['operator-id', 'guild-id', 'secret-file', 'codex-category-id', 'claude-category-id', 'town-hall-channel-id', 'decision-research-button',
-    'speech-engine', 'speech-decoder', 'speech-program', 'speech-model', 'speech-prompt-file', 'speech-time-limit', 'speech-max-seconds'],
+    'speech-engine', 'speech-decoder', 'speech-program', 'speech-model', 'speech-prompt-file', 'speech-vad-model', 'speech-time-limit',
+    'speech-max-seconds'],
   bind: ['channel-id', 'guild-id', 'provider', 'native-id', 'workspace', 'endpoint', 'category-id', 'conductor-id', 'repo-key'],
   rebind: ['channel-id', 'guild-id', 'provider', 'native-id', 'workspace', 'endpoint', 'category-id', 'conductor-id', 'repo-key'],
   'ordinary-bind': ['channel', 'channel-id', 'workspace', 'session-root', 'native-id'],

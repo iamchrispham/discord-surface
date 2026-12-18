@@ -4,7 +4,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const SPEECH_ENGINE_DEFAULTS = Object.freeze({ timeLimitSecs: 45, maxRecordingSecs: 300 });
-const PATHS = Object.freeze({ decoder: 'speech-decoder', program: 'speech-program', model: 'speech-model', prompt: 'speech-prompt-file' });
+const PATHS = Object.freeze({ decoder: 'speech-decoder', program: 'speech-program', model: 'speech-model', prompt: 'speech-prompt-file',
+  vadModel: 'speech-vad-model' });
+const OPTIONAL = Object.freeze(['prompt', 'vadModel']);
 const SECONDS = Object.freeze({ timeLimitSecs: 'speech-time-limit', maxRecordingSecs: 'speech-max-seconds' });
 
 // The configure flags as a section to save: undefined when none is given, 'none' to remove the section.
@@ -23,7 +25,7 @@ function speechEngineFlags(args) {
 function speechEngineSection(values, BindingError) {
   const section = { ...SPEECH_ENGINE_DEFAULTS };
   for (const key of Object.keys(PATHS)) {
-    if (key === 'prompt' && values[key] === undefined) continue;
+    if (OPTIONAL.includes(key) && values[key] === undefined) continue;
     if (typeof values[key] !== 'string' || !path.isAbsolute(values[key]) || values[key].length > 4096) {
       throw new BindingError(`--${PATHS[key]} must name a file by its absolute path`);
     }
@@ -48,7 +50,7 @@ function readySpeechEngine(saved, logger = () => {}) {
   if (!saved) return null;
   let section;
   try { section = JSON.parse(saved); } catch { section = null; }
-  const missing = Object.keys(PATHS).find(key => (key !== 'prompt' || section?.prompt) && !isFile(section?.[key]));
+  const missing = Object.keys(PATHS).find(key => (!OPTIONAL.includes(key) || section?.[key]) && !isFile(section?.[key]));
   if (missing) {
     logger(`Speech engine is not set up: its ${PATHS[missing].replace('speech-', '')} file does not exist`);
     return null;
