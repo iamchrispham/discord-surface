@@ -307,6 +307,7 @@ const GUARDED_SITES = {
   'owner predecessor recheck': `${HANDOFF}: a failed read keeps the predecessor and its waiting entries intact`,
   'pending handoff recovery poll': 'schedules the next poll before it reads',
   'recovery poll store version': 'a failed version probe leaves the poll using live reads',
+  'pickup watch store change wake': 'a failed wake keeps the last version, so the next poll wakes the watch again',
   'pending handoff channel read': 'the next poll retries a failed read of durable handoff rows',
   'pending handoff binding list': 'the next poll retries a failed binding read, and known handoff channels can still be scheduled',
   'thread discovery wake ${binding.channelId}': 'the next poll rechecks discovery for the binding',

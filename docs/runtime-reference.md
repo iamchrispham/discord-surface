@@ -18,7 +18,10 @@ that hour executed and prepared 108,060 statements with an empty store and 144,0
 with a pending binding.
 
 The change check detects writes from the Gateway and other store connections. A change
-refreshes discovery reads on the next poll. Binding enumeration grows with the number of
+refreshes discovery reads on the next poll. A write from another connection also wakes the
+acknowledgment watcher to read receipts, so a pickup or an approval written by another
+process is found without the store folder event. With nothing new to find, that read runs
+four statements and sends and writes nothing. Binding enumeration grows with the number of
 bindings. Ordinary handoff discovery grows with the number of `ordinary-handoff` receipts
 it examines, and refused-thread discovery grows with the number of refusal keys.
 Pending bindings also need an ordinary identity lookup when the store changes. The
@@ -1662,6 +1665,15 @@ with one of these values:
   even when no other message is queued. With an idle watcher, a ready session and an available
   transport, the first dispatch check is due about 1.05 seconds after the file notice
   (`ACK_WATCH_SETTLE_MS` plus `HANDOFF_INITIAL_DELAY_MS`).
+
+  The watcher learns of a change made by another process in two ways. The operating system
+  reports a change in the store folder, and the Gateway's 100 ms recovery poll sees that another
+  store connection has committed (SQLite `data_version`). When the folder event is late or
+  never arrives, the poll wakes the watcher for a receipt read within 100 ms of the commit, so
+  the first dispatch check is due about 1.1 seconds after the approval. When the event arrives
+  as well, the watcher can read twice for one change, and the second read sends and writes
+  nothing. The Gateway's own writes do not wake it. A commit in the first 100 ms after startup,
+  after the startup receipt read, is found only by the folder event or by a later commit.
 
   If the watcher is sending acknowledgments, it finishes that pass before reading again.
   After a successful pass with more work, the next read is due within `ACK_WATCH_SETTLE_MS`
