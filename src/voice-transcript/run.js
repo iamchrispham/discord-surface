@@ -11,7 +11,7 @@ const OUTPUT_MAX_BYTES = 1024 * 1024;
 const PROMPT_MAX_BYTES = 4096;
 const KILL_GRACE_MS = 5000;
 const ENVIRONMENT_KEYS = ['PATH', 'HOME', 'TMPDIR', 'TMP', 'TEMP', 'LANG', 'LC_ALL', 'LC_CTYPE', 'LC_MESSAGES'];
-// Markers such as [BLANK_AUDIO] or (silence) stand for sounds, not words.
+// Output made only of markers such as [BLANK_AUDIO] or (silence) is silence. A text with words keeps them all.
 const NON_SPEECH = /\[[^\]\n]*\]|\([^)\n]*\)/g;
 
 function promptArgs(file) {
@@ -56,9 +56,8 @@ async function transcribeFile(engine, folder, signal) {
   await runChild('the decoder', engine.decoder,
     ['-nostdin', '-hide_banner', '-loglevel', 'error', '-i', audio, '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le', wav], signal);
   const args = ['-m', engine.model, '-f', wav, '-nt', '-np', '-sns', ...promptArgs(engine.prompt)];
-  const text = (await runChild('the speech program', engine.program, args, signal)).split('\n')
-    .map(line => line.replace(NON_SPEECH, ' ').replace(/\s+/g, ' ').trim()).filter(Boolean).join('\n');
-  return text ? { result: VOICE_RESULTS.TEXT, text } : { result: VOICE_RESULTS.EMPTY };
+  const text = (await runChild('the speech program', engine.program, args, signal)).trim();
+  return text.replace(NON_SPEECH, '').trim() ? { result: VOICE_RESULTS.TEXT, text } : { result: VOICE_RESULTS.EMPTY };
 }
 
 module.exports = { transcribeFile };
