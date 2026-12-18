@@ -1593,7 +1593,9 @@ message from Discord. The
 `no-speech-engine` while no speech engine is set up. The refusal is final, so the live checkpoint and
 the hand-off fence count the message as taken in. Town Hall copies a voice message to no session and
 posts no delivery report for it. It saves the same facts in a `voice-message-town-hall` receipt
-instead, since Town Hall is not an intake channel. The Gateway then replies to the
+instead, since Town Hall is not an intake channel. A Town Hall message Town Hall already took in
+before this release is finished the way its saved record says, as before, even a voice message. The
+Gateway then replies to the
 message once, in its channel, thread or Town Hall, with mentions off: "The Gateway could not turn
 this voice message into text because no speech engine is set up on this machine. Please send it as
 text." The reply runs on the acknowledgment watch, which the record's store write wakes, and keeps

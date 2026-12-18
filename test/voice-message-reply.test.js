@@ -411,6 +411,58 @@ test('a text message and an uploaded audio file in Town Hall are copied and repo
     'the uploaded audio file is handed over with its link');
 });
 
+// A release that did not recognise voice messages handled this note as an uploaded audio file with the same id.
+const unrecognised = (f, id) => discordMessage(f.library, f.room, id, { flags: 0 });
+const townHallRecords = f => f.state.db.prepare("SELECT key, value FROM meta WHERE key LIKE 'operator-town-hall:original:%' ORDER BY key").all();
+const messageRows = f => f.state.db.prepare('SELECT discord_id, attachments FROM messages ORDER BY discord_id').all();
+const townHallVoiceRecords = f => f.state.db.prepare("SELECT COUNT(*) AS count FROM receipts WHERE kind='voice-message-town-hall'").get().count;
+
+async function restartWithRoomHistory(f, id) {
+  f.pages.set(ROOM, [discordMessage(f.library, f.room, id)]);
+  await f.restart();
+  // Short of the five minutes after which the pickup overdue reply would post under the copy.
+  await f.advance(f.at() + 60);
+}
+
+test('a Town Hall message delivered before this release gets nothing more when the history scan meets it as a voice note',
+  { timeout: 60000 }, async t => {
+    const f = await gatewayFixture(t, { town: true });
+    const id = roomId(1);
+    await f.send(unrecognised(f, id));
+    await f.advance(5);
+    assert.match(roomPosts(f, id).map(post => post.body.content).join('\n'), /^Delivered to 1 of 1 conductors' inboxes\./);
+    const before = { posts: f.posts.length, rows: messageRows(f), records: townHallRecords(f) };
+    await restartWithRoomHistory(f, id);
+    assert.deepEqual(f.posts.slice(before.posts).map(post => [post.channelId, post.body.content]), []);
+    assert.deepEqual({ rows: messageRows(f), records: townHallRecords(f) }, { rows: before.rows, records: before.records });
+    assert.equal(townHallVoiceRecords(f), 0);
+  });
+
+test('a Town Hall plan saved before this release is finished as on main when the history scan meets it as a voice note',
+  { timeout: 60000 }, async t => {
+    const f = await gatewayFixture(t, { town: true });
+    const id = roomId(1);
+    f.gateway.setTransportReady(false);
+    await f.send(unrecognised(f, id));
+    assert.deepEqual(JSON.parse(townHallRecords(f)[0].value).recipients.map(copy => copy.stage), ['planned']);
+    await restartWithRoomHistory(f, id);
+    assert.equal(copies(f).length, 1);
+    assert.match(roomPosts(f, id).map(post => post.body.content).join('\n'), /^Delivered to 1 of 1 conductors' inboxes\./);
+    assert.deepEqual(messageRows(f).map(row => JSON.parse(row.attachments).map(attachment => attachment.url)), [[AUDIO_URL]]);
+    assert.deepEqual([f.voiceReplies(), townHallVoiceRecords(f)], [[], 0]);
+  });
+
+test('a fresh Town Hall voice message seen live and then by the history scan after a restart gets one reply', { timeout: 60000 }, async t => {
+  const f = await gatewayFixture(t, { town: true });
+  const id = roomId(1);
+  await f.send(discordMessage(f.library, f.room, id));
+  await f.advance(5);
+  await restartWithRoomHistory(f, id);
+  assert.deepEqual([f.offered(), copies(f).length, townHallRecords(f).length], [[], 0, 0]);
+  assert.deepEqual(roomPosts(f, id).map(post => post.body.content), [REPLY_TEXT]);
+  assert.ok(townHallVoiceRecords(f) >= 2, 'the history scan met the voice note again');
+});
+
 const replyTo = (message, get) => ({ ...message, type: 19, reference: { channelId: PARENT, guildId: '100', messageId: '101', type: 0 },
   client: { rest: { get } } });
 

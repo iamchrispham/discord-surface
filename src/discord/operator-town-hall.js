@@ -172,7 +172,8 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
   }
 
   function reserveRecord(input, activation) {
-    if (input.voiceMessage) {
+    // A message Town Hall already has a record of is finished the way that record says, voice message or not.
+    if (input.voiceMessage && !read(state, RECORD_PREFIX + input.id)) {
       recordTownHallVoiceMessage(state, input);
       return null;
     }
