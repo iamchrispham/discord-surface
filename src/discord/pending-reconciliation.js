@@ -369,7 +369,7 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
             waitingForRetainedWork = true;
             return waitForRecoveryOperation(() => {
               const work = start();
-              const finished = qualifiedThread.watchDelivery(deadline);
+              const finished = qualifiedThread.watchDelivery();
               work.then(finished, finished);
               return work;
             }, signal, deadline);
@@ -418,11 +418,12 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
             for (let attempt = 0; attempt < 2; attempt += 1) {
               recoveryOperationStarted = false;
               let releasePassSignal;
+              let deadlineFired = false;
               const onNativeWorkStart = onDeliveryDeadline && (release => {
                 waitingForRetainedWork = Boolean(waitForReply);
-                if (Date.now() >= deadline) release();
+                if (deadlineFired) release();
                 else releasePassSignal = release;
-                return qualifiedThread.watchDelivery?.(deadline);
+                return qualifiedThread.watchDelivery?.();
               });
               result = await waitForRecoveryOperation(
                 () => startRecoveryOperation(() => this.consumer.handleStoredMessage(storedMessage, signal, {
@@ -431,7 +432,10 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
                 })),
                 signal,
                 deadline,
-                () => releasePassSignal?.()
+                () => {
+                  deadlineFired = true;
+                  releasePassSignal?.();
+                }
               );
               waitingForRetainedWork = false;
               const stillAccepted = result?.status === DISPATCH_OUTCOMES.NOT_SUBMITTED &&
