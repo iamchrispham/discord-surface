@@ -161,7 +161,7 @@ Commands open the store with checks that cost the same on any store. SQLite's fu
 node src/cli.js verify-store --state-dir "$HOME/.config/discord-surface"
 ```
 
-Pass `--db <path>` instead to check a backup copy. The command opens the store read-only and changes nothing, but the Gateway cannot commit a write until it ends, so a button click waits that long. Its time grows with the store: about 0.8 seconds on a 620 MB test store. It exits 0 and prints `"integrityCheck": "ok"` and `"foreignKeyCheck": "ok"` for a sound store. For a damaged one it exits 1 and prints `discord-surface: state database is not usable: state integrity check failed` or `state foreign key check failed`. The Gateway also refuses to start on such a store, before it writes anything.
+Pass `--db <path>` instead to check a backup copy. The command opens the store read-only and changes nothing, but the Gateway cannot commit a write while it scans, so a button click that arrives then waits for the scan. That wait grows with the store: about 0.7 seconds on a 620 MB test store. It exits 0 and prints `"integrityCheck": "ok"` and `"foreignKeyCheck": "ok"` for a sound store. For a damaged one it exits 1 with a line that starts `discord-surface: state database is not usable:` and names the failed check, `state integrity check failed` or `state foreign key check failed`, or gives SQLite's own error, such as `database disk image is malformed`, when a damaged page stops the scan itself. The Gateway also refuses to start on such a store, before it writes anything.
 
 ## Gateway log files
 

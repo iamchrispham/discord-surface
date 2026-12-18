@@ -74,6 +74,23 @@ function cli(args, env = {}) {
     { cwd: ROOT, env: { ...ENV, NODE_OPTIONS: '', ...env }, encoding: 'utf8', timeout: 30000, killSignal: 'SIGKILL' });
 }
 
+// The public command. Both processes it runs, `start` and the runtime it launches, log their scans and stop before Discord.
+function start({ dir }) {
+  const scans = path.join(dir, 'scans.log');
+  const marker = path.join(dir, 'client-marker');
+  const preloads = [PRELOAD, path.join(__dirname, 'helpers', 'store-scan-log.cjs')].map(file => `--require=${JSON.stringify(file)}`).join(' ');
+  const result = spawnSync(process.execPath, [CLI, 'start', '--state-dir', dir], { cwd: ROOT, encoding: 'utf8', timeout: 30000, killSignal: 'SIGKILL',
+    env: { ...ENV, NODE_OPTIONS: preloads, TMPDIR: dir, DISCORD_SURFACE_TEST_SCAN_LOG: scans, DISCORD_SURFACE_TEST_CLIENT_MARKER: marker } });
+  const scanned = fs.existsSync(scans) ? fs.readFileSync(scans, 'utf8').trim().split('\n').map(line => line.replace(/^\d+ /, '')) : [];
+  return { ...result, scanned, reachedDiscord: fs.existsSync(marker) };
+}
+
+const receiptCount = db => {
+  const raw = new DatabaseSync(db, { readOnly: true });
+  try { return raw.prepare('SELECT COUNT(*) AS count FROM receipts').get().count; } finally { raw.close(); }
+};
+const olderVersion = ({ db }) => write(db, "UPDATE meta SET value='1.7' WHERE key='schema'");
+
 function statementsRun(open) {
   const { prototype } = DatabaseSync;
   const { prepare, exec } = prototype;
@@ -118,8 +135,45 @@ test('the Gateway refuses a store with a damaged index at start, before it write
   assert.deepEqual(listing(fixture.dir), files, 'the refused start left a pid file, a lock or another file');
 });
 
+test('the public start refuses a damaged store before it writes anything, also when the store needs a version step', t => {
+  const cases = [
+    ['a damaged index', 'integrity', damageIndex],
+    ['a receipt naming a missing message', 'foreign key', withOrphanReceipt],
+    ['a damaged index and an older schema version', 'integrity', fixture => { olderVersion(fixture); damageIndex(fixture); }]
+  ];
+  for (const [name, check, damage] of cases) {
+    const fixture = store(t);
+    withPendingBackfill(fixture);
+    damage(fixture);
+    const bytes = sha256(fixture.db);
+    const receipts = receiptCount(fixture.db);
+    const result = start(fixture);
+    assert.equal(result.stderr, NOT_USABLE(check), name);
+    assert.notEqual(result.status, 0, name);
+    assert.equal(sha256(fixture.db), bytes, `${name}: the refused start wrote to the store`);
+    assert.equal(receiptCount(fixture.db), receipts, name);
+    assert.equal(result.reachedDiscord, false, `${name}: the refused start took a step toward Discord`);
+  }
+});
+
+test('the public start scans a sound store once and starts as before, also when it steps the schema version', t => {
+  for (const [name, prepare] of [['current version', () => {}], ['older version', olderVersion]]) {
+    const fixture = store(t);
+    withPendingBackfill(fixture);
+    prepare(fixture);
+    const result = start(fixture);
+    assert.match(result.stderr, /the fixture stops before Discord/, name);
+    assert.equal(result.reachedDiscord, true, name);
+    assert.deepEqual(result.scanned, ['PRAGMA integrity_check', 'PRAGMA foreign_key_check'], `${name}: scans of one start`);
+    assert.equal(fs.existsSync(path.join(fixture.dir, 'runtime.pid')), false, name);
+    const reopened = new SurfaceState(fixture.db, { readOnly: true });
+    try {
+      assert.equal(reopened.db.prepare("SELECT value FROM meta WHERE key='schema'").get().value, '1.8', name);
+    } finally { reopened.close(); }
+  }
+});
+
 test('a migration to the current schema version refuses a damaged store before it changes anything, and checks a sound one once', t => {
-  const olderVersion = ({ db }) => write(db, "UPDATE meta SET value='1.7' WHERE key='schema'");
   const damaged = store(t);
   olderVersion(damaged);
   damageIndex(damaged);
@@ -138,6 +192,8 @@ test('a migration to the current schema version refuses a damaged store before i
 
 test('verify-store exits 0 on a sound store, and 1 naming the check a damaged store fails, and changes neither', t => {
   const sound = store(t);
+  // A writable open would fill this in, so the bytes below also show the store was opened read-only.
+  withPendingBackfill(sound);
   const bytes = sha256(sound.db);
   const passed = cli(['verify-store', '--state-dir', sound.dir]);
   assert.equal(passed.status, 0, passed.stderr);

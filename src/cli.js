@@ -590,7 +590,7 @@ async function main() {
     case 'start': return start(args);
     case 'run':
       if (process.env.DISCORD_SURFACE_LOCK_HELD !== '1') throw new Error(`run is internal; use ${printedCommand('start')} so the singleton lock is held`);
-      return runRuntime(args);
+      return runRuntime(args, { storeChecked: process.env.DISCORD_SURFACE_STORE_CHECKED === '1' });
     case 'stop': return stop(args);
     case 'claude-channel': return claudeChannel(args);
     case 'claude-monitor': return claudeMonitor(args);
