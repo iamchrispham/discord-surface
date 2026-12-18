@@ -74,20 +74,19 @@ async function measure({ engine, clips = [], say = SAY, tmpdir = os.tmpdir(), si
     const runs = [{ run: 'first', ...(await transcribe(speech[0])) }];
     for (const clip of speech) runs.push({ run: 'warm', ...(await transcribe(clip)) });
     let names = null;
-    if (engine.prompt && named.length) {
+    if (engine.prompt) {
       names = [];
       for (const clip of named) {
         names.push({ clip: clip.label, withNames: (await transcribe(clip)).text, withoutNames: (await transcribe(clip, null)).text });
       }
     }
-    const silent = { label: 'silence', file: path.join(folder, 'silence.ogg') };
-    await encode(['-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=mono', '-t', String(SILENCE_SECONDS)], silent.file);
-    const { audioSecs, text } = await transcribe(silent);
     const runner = fs.mkdtempSync(path.join(folder, 'runner-'));
-    fs.copyFileSync(silent.file, path.join(runner, 'voice.ogg'));
-    const { result } = await run.transcribeFile(engine, runner, signal);
+    await encode(['-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=mono', '-t', String(SILENCE_SECONDS)], path.join(runner, 'voice.ogg'));
+    // One run gives both the text and the Gateway's reading of it, since the program can answer silence differently each time.
+    const { result, text } = await run.transcribeFile(engine, runner, signal);
     return { platform: `${process.platform} ${os.arch()}`, model: path.basename(engine.model),
-      audio: generated ? 'generated with the system voice' : 'clips given with --clip', runs, names, silence: { audioSecs, text, result } };
+      audio: generated ? 'generated with the system voice' : 'clips given with --clip', runs, names,
+      silence: { audioSecs: SILENCE_SECONDS, text, result } };
   } finally {
     fs.rmSync(folder, { recursive: true, force: true });
   }
@@ -102,13 +101,14 @@ function formatReport(report) {
       `speech program ${seconds(item.speechSecs)}`);
   }
   if (!report.names) lines.push('names: not compared, since no --speech-prompt-file was given');
+  else if (!report.names.length) lines.push('names: not compared, since the names file holds no names');
   for (const item of report.names ?? []) {
     lines.push(`${item.clip}, with the names file: ${JSON.stringify(item.withNames)}`,
       `${item.clip}, without the names file: ${JSON.stringify(item.withoutNames)}`);
   }
   const { silence } = report;
-  lines.push(`silence, ${seconds(silence.audioSecs)}: the speech program printed ${JSON.stringify(silence.text)}, ` +
-    `which the Gateway reads as ${VERDICTS[silence.result] ?? silence.result}`);
+  const output = silence.text === undefined ? 'the output' : `the output ${JSON.stringify(silence.text)}`;
+  lines.push(`silence, ${seconds(silence.audioSecs)}: the Gateway reads ${output} as ${VERDICTS[silence.result] ?? silence.result}`);
   return lines.join('\n');
 }
 
