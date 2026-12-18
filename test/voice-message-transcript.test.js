@@ -689,3 +689,88 @@ test('a Gateway stopped just before the deadline saves nothing while its program
     assert.deepEqual([f.result('102').map(saved => saved.result), f.offered(), f.repliesTo('102')],
       [['out-of-time'], [], [plainReply('the speech engine took too long')]]);
   });
+
+const { VOICE_TRANSCRIPT_MAX_SERIALIZED, CLAUDE_EVENT_MAX_LENGTH } = require('../dist/native/contracts.js');
+const { parseBody } = require('../dist/claude-channel.js');
+const QUOTED_LINE = 'he said "yes" and then "no"';
+const linesUpTo = limit => {
+  const lines = [QUOTED_LINE];
+  while (JSON.stringify([...lines, QUOTED_LINE].join('\n')).length <= limit) lines.push(QUOTED_LINE);
+  return lines.join('\n');
+};
+const NEAR_LIMIT = linesUpTo(VOICE_TRANSCRIPT_MAX_SERIALIZED);
+PROGRAMS.nearLimit = `process.stdout.write(${JSON.stringify(NEAR_LIMIT)});`;
+PROGRAMS.overLimit = `process.stdout.write(${JSON.stringify(`${NEAR_LIMIT}\n${QUOTED_LINE}`)});`;
+
+// The listener's own body reader, fed the serialized event the way its socket would deliver it.
+function listenerAccepts(event) {
+  const request = Object.assign(new EventEmitter(), { setEncoding() {}, destroy(error) { request.emit('error', error); } });
+  const parsed = parseBody(request);
+  request.emit('data', JSON.stringify(event));
+  request.emit('end');
+  return parsed.then(() => true, () => false);
+}
+
+test('a transcript too long to hand over whole gets the plain reply that names length, no quote and no hand-over',
+  { timeout: 60000 }, async t => {
+    const f = await gatewayFixture(t, { program: 'overLimit' });
+    await f.send(discordMessage(f.library, f.parent, '102'));
+    await f.finished('102');
+    await f.advance(f.at() + 5);
+    assert.deepEqual([f.result('102').map(saved => saved.result), f.offered(), f.repliesTo('102')],
+      [['too-long'], [], [plainReply('it is longer than the speech engine takes')]]);
+  });
+
+test('a transcript just under the bound, full of quotes and line breaks, is handed over and passes the listener limit',
+  { timeout: 60000 }, async t => {
+    assert.ok(JSON.stringify(NEAR_LIMIT).length > VOICE_TRANSCRIPT_MAX_SERIALIZED - QUOTED_LINE.length - 10);
+    const f = await gatewayFixture(t, { program: 'nearLimit' });
+    await f.send(discordMessage(f.library, f.parent, '102'));
+    await f.finished('102');
+    assert.deepEqual([f.result('102')[0].text, f.offered()], [NEAR_LIMIT, ['102']]);
+    assert.ok(JSON.stringify(f.events[0]).length <= CLAUDE_EVENT_MAX_LENGTH);
+    assert.equal(await listenerAccepts(f.events[0]), true);
+    assert.equal(await listenerAccepts({ ...f.events[0], content: `${f.events[0].content}${'x'.repeat(5000)}` }), false,
+      'the listener check does not bite');
+  });
+
+// A store that refuses the save of a finished text: once, or every time.
+function failTextSaves(f, times) {
+  const save = f.state.receipt;
+  let left = times;
+  f.state.receipt = function (id, kind, detail) {
+    if (kind === 'voice-transcript' && detail?.result === 'text' && left-- > 0) throw new Error('database is locked');
+    return save.call(this, id, kind, detail);
+  };
+}
+
+test('a transcript finished at 44 seconds whose first save fails is saved by the next try and handed over once',
+  { timeout: 60000 }, async t => {
+    const f = await gatewayFixture(t, { program: 'waitGo' });
+    failTextSaves(f, 1);
+    await f.send(discordMessage(f.library, f.parent, '102'));
+    await until(() => f.engineLog().includes('start'), 'the speech program to start');
+    await f.advance(44);
+    f.go();
+    await until(() => f.logs.some(line => line.includes('result was not saved')), 'the failed save');
+    assert.deepEqual(f.result('102'), []);
+    await f.advance(45.5);
+    await f.send(textMessage(f.library, f.parent, '103'));
+    await f.advance(50);
+    await f.finished('102');
+    assert.deepEqual([f.result('102').map(saved => saved.result), f.offered(), f.repliesTo('102'), f.engineLog().match(/start/g).length],
+      [['text'], ['102'], [QUOTE], 1]);
+  });
+
+test('a finished transcript whose saves all fail is logged, and the deadline ends the note as before', { timeout: 60000 }, async t => {
+  const f = await gatewayFixture(t);
+  failTextSaves(f, Infinity);
+  await f.send(discordMessage(f.library, f.parent, '102'));
+  await until(() => f.logs.some(line => line.includes('result was not saved')), 'the failed save');
+  await f.advance(f.at() + 5);
+  assert.ok(f.logs.filter(line => line.includes('result was not saved')).length >= 3);
+  await f.advance(60);
+  await f.finished('102');
+  // As on the head: the note's one reply was its quote, so the end as out of time posts nothing more.
+  assert.deepEqual([f.result('102').map(saved => saved.result), f.offered(), f.repliesTo('102')], [['out-of-time'], [], [QUOTE]]);
+});
