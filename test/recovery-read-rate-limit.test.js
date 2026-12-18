@@ -49,7 +49,7 @@ function restClient(waiting, answers, { cacheParent }) {
     const count = requests.filter(item => item.request === request).length;
     requests.push({ request, search, at: Date.now(), duringWait: waiting() });
     assert.ok(answers[request], `Unexpected Discord fixture request ${request}`);
-    return answers[request](count);
+    return answers[request](count, init);
   };
   withRateLimitWait(client);
   client.rest.setToken('fixture');
@@ -134,3 +134,37 @@ test('an intake channel lookup and history read that answer inside the wait make
     assert.deepEqual(settled, { ready: true, state: 'ready', at: 4000 });
     assert.equal(boundary.state, 'ready');
   });
+
+test('a Town Hall history page still on the wire when its wait gives up is aborted and asked for no more', { timeout: 120_000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_800_000_000_000 });
+  t.mock.method(globalThis, 'fetch', async () => assert.fail('unexpected network request'));
+  const room = '5000';
+  const f = fixture(t);
+  f.state.setConfig({ townHallChannelId: room });
+  let settled = false;
+  let aborted = 0;
+  const history = `GET ${Routes.channelMessages(room)}`;
+  const rest = restClient(() => !settled, {
+    [`GET ${Routes.channel(room)}`]: () => Response.json({ ...parentData, id: room }),
+    [history]: (_count, init) => new Promise((resolve, reject) => {
+      const answer = setTimeout(() => resolve(Response.json([])), 1500);
+      init.signal.addEventListener('abort', () => {
+        aborted += 1;
+        clearTimeout(answer);
+        reject(init.signal.reason);
+      }, { once: true });
+    })
+  }, { cacheParent: false });
+  const gateway = new DiscordGateway({ state: f.state, client: rest.client, recoveryOptions: { timeoutMs: 1000 } });
+  try {
+    const startedAt = Date.now();
+    const work = gateway.operatorTownHall.recover().finally(() => { settled = true; });
+    await walkUntil(t, startedAt + 1750, 50);
+    await work;
+    assert.equal(rest.during(history).length, 1);
+    assert.equal(aborted, 1, 'the transport saw the abort');
+    assert.deepEqual(rest.after(history).map(({ at }) => at - startedAt), []);
+  } finally {
+    await gateway.stop();
+  }
+});

@@ -728,9 +728,9 @@ class DiscordGateway {
       if (signal?.aborted || this.stopping) throw Object.assign(new Error('decision projection stopped'), { outcome: 'not_sent' });
     };
     assertActive();
-    const channel = await withRequestSignal(signal, () => this.client.channels?.fetch?.(click.channelId));
+    const channel = await this.client.channels?.fetch?.(click.channelId);
     assertActive();
-    const message = await withRequestSignal(signal, () => channel?.messages?.fetch?.(click.messageId));
+    const message = await channel?.messages?.fetch?.(click.messageId);
     if (!message || typeof message.edit !== 'function') {
       throw Object.assign(new Error('decision question message cannot be edited'), { outcome: 'not_sent' });
     }

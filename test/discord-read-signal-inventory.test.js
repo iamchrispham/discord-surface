@@ -9,45 +9,56 @@ const ts = require('typescript');
 const ROOT = path.resolve(__dirname, '..');
 const SRC = path.join(ROOT, 'src');
 const HANDED = 'handed';
-const REST_SIGNAL = 'rest-signal';
+const SIGNAL = 'signal';
 const NONE = 'none';
-const MANAGERS = new Set(['channels', 'messages', 'members', 'threads', 'guilds']);
-const MANAGER_READS = new Set(['fetch', 'fetchActive', 'fetchArchived']);
+const WAITS = new Set(['waitForRecoveryOperation', 'wait']);
 
-// Every Discord read called under src, in source order. A `handed` read runs inside withRequestSignal, so the transport
-// aborts it when its wait gives up. A `rest-signal` read hands REST a signal itself. A `none` read is not awaited under a
-// wait that gives up, or is left running on purpose.
+// Every call under src that can make a Discord GET, by call form and not by receiver name, in source order. A `handed`
+// call runs inside withRequestSignal, so the transport aborts it when its wait gives up. A `signal` call passes a signal
+// itself. A `none` call is not awaited under a wait that gives up, has its own deadline transport, or is left running on
+// purpose.
 const SITES = {
-  // The fence client's own transport refuses every request after its deadline.
+  'src/agent-attachment.ts': [SIGNAL, NONE],
+  'src/board-refresh.ts': [SIGNAL, SIGNAL, SIGNAL],
+  // The command fence client's own transport refuses every request after its deadline.
   'src/cli/binding-commands.js': [NONE, NONE, NONE, NONE, NONE, NONE],
   'src/cli/conductor-handoff.js': [NONE, NONE, NONE, NONE],
   'src/cli/ordinary-handoff.js': [NONE, NONE],
   'src/cli/provision-commands.js': [NONE, NONE, NONE],
+  'src/cli/ticket-thread-archive.js': [NONE, NONE, NONE],
   'src/cli/ticket-thread-commands.js': [HANDED, HANDED, HANDED, HANDED],
   // Its outcome handling reads state the operation keeps writing after the wait gives up.
   'src/cli/ticket-thread-operator.js': [NONE, NONE],
-  'src/discord/channel-provisioning.js': [NONE, NONE],
-  // Started before its wait, with the history read's signal.
-  'src/discord/forwarded-history.js': [REST_SIGNAL],
+  'src/direct-post/delivery-identity.ts': [SIGNAL],
+  'src/discord/board-refresh.ts': [SIGNAL],
+  'src/discord/channel-provisioning.js': [SIGNAL, NONE, NONE],
+  'src/discord/forwarded-history.js': [SIGNAL],
+  'src/discord/handoff-fence.ts': [NONE, NONE, NONE],
   'src/discord/history-access.ts': [HANDED],
+  'src/discord/http-transport.js': [NONE, SIGNAL],
   'src/discord/live-checkpoint.js': [HANDED, HANDED],
-  'src/discord/notice-history.js': [HANDED, HANDED],
-  'src/discord/operator-town-hall.js': [HANDED, HANDED],
-  // Reply delivery, and the reply-channel lookup whose late failure is recorded on purpose.
-  'src/discord/outbound-delivery.js': [NONE, NONE, NONE],
+  'src/discord/notice-history.js': [HANDED, SIGNAL, SIGNAL, SIGNAL, HANDED],
+  'src/discord/operator-town-hall.js': [HANDED, SIGNAL, SIGNAL, HANDED],
+  // Reply delivery and its reply-channel lookup keep running past their deadline on purpose.
+  'src/discord/outbound-delivery.js': [NONE, NONE, NONE, NONE],
   // The reconciliation lookup keeps a late answer on purpose.
   'src/discord/pending-reconciliation.js': [NONE],
-  'src/discord/refused-thread-transport.js': [REST_SIGNAL, NONE, NONE],
-  'src/discord/reply-context-fetch.js': [REST_SIGNAL],
-  'src/discord/startup-thread-enrollment.js': [REST_SIGNAL, HANDED],
-  'src/discord/thread-enrollment.ts': [NONE, REST_SIGNAL, NONE, HANDED],
-  // The target read starts before its wait exists.
-  'src/discord/transport-receipts.js': [HANDED, NONE, NONE],
-  'src/discord/unrecorded-answer-notice.js': [NONE, REST_SIGNAL],
-  'src/discord.js': [NONE, HANDED, HANDED, HANDED, HANDED],
+  'src/discord/recovery-fetch.ts': [NONE],
+  'src/discord/refused-thread-recovery.js': [NONE],
+  'src/discord/refused-thread-transport.js': [SIGNAL, SIGNAL, NONE, NONE],
+  'src/discord/reply-context-fetch.js': [SIGNAL],
+  'src/discord/startup-thread-enrollment.js': [SIGNAL, HANDED],
+  'src/discord/thread-enrollment.ts': [NONE, SIGNAL, NONE, NONE, HANDED],
+  // The reaction target read starts before its wait exists.
+  'src/discord/transport-receipts.js': [HANDED, SIGNAL, NONE, NONE],
+  'src/discord/unrecorded-answer-notice.js': [SIGNAL, SIGNAL, SIGNAL, SIGNAL],
+  'src/discord-interaction.ts': [NONE, SIGNAL],
+  // A stop during a projection read is reported by the stop check after it, so those reads finish.
+  'src/discord.js': [NONE, NONE, NONE, HANDED, HANDED],
   'src/ordinary-bind/channel-resolution.ts': [NONE, NONE],
   'src/ordinary-bind/codex.js': [NONE, NONE, NONE],
-  'src/ordinary-bind/index.js': [NONE]
+  'src/ordinary-bind/index.js': [NONE],
+  'src/peer/server.js': [SIGNAL]
 };
 
 function sourceFiles(directory) {
@@ -58,54 +69,68 @@ function sourceFiles(directory) {
   });
 }
 
+const unwrap = node => (ts.isNonNullExpression(node) || ts.isParenthesizedExpression(node) ? unwrap(node.expression) : node);
 const lastName = node => {
+  node = unwrap(node);
   if (ts.isPropertyAccessExpression(node)) return node.name.text;
-  if (ts.isIdentifier(node)) return node.text;
-  return null;
+  return ts.isIdentifier(node) ? node.text : null;
 };
 
+// Any fetch or fetchX call, a bare global fetch, and a REST get by its receiver or by a route argument.
 function isRead(call) {
-  const callee = call.expression;
-  if (!ts.isPropertyAccessExpression(callee)) return false;
-  const method = callee.name.text;
-  const receiver = lastName(callee.expression);
-  return method === 'fetchHistory' || (method === 'get' && receiver === 'rest') ||
-    (MANAGER_READS.has(method) && MANAGERS.has(receiver));
+  const callee = unwrap(call.expression);
+  const name = lastName(callee);
+  if (/^fetch(?:[A-Z]|$)/.test(name ?? '')) return true;
+  if (name !== 'get' || !ts.isPropertyAccessExpression(callee)) return false;
+  return /rest$/i.test(lastName(callee.expression) ?? '') || /^Routes\./.test(call.arguments[0]?.getText() ?? '');
 }
 
-function insideHandOff(node, source) {
-  for (let parent = node.parent; parent; parent = parent.parent) {
-    if (ts.isCallExpression(parent) && parent.expression.getText(source) === 'withRequestSignal') return true;
-  }
-  return false;
-}
+const enclosing = (node, test) => {
+  for (let parent = node.parent; parent; parent = parent.parent) if (test(parent)) return parent;
+  return null;
+};
+const isCallTo = names => node => ts.isCallExpression(node) && names.has(unwrap(node.expression).getText());
+const handsSignal = call => call.arguments.some(argument => /signal/i.test(argument.getText()));
 
-function passesRestSignal(call) {
-  const options = call.arguments[1];
-  return lastName(call.expression.expression) === 'rest' && Boolean(options) && ts.isObjectLiteralExpression(options) &&
-    options.properties.some(property => property.name && property.name.getText() === 'signal');
-}
-
-function readSites(file) {
+function scan(file) {
   const kind = file.endsWith('.ts') ? ts.ScriptKind.TS : ts.ScriptKind.JS;
   const source = ts.createSourceFile(file, fs.readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true, kind);
   const sites = [];
+  const strays = [];
   const visit = node => {
     if (ts.isCallExpression(node) && isRead(node)) {
-      if (insideHandOff(node, source)) sites.push(HANDED);
-      else sites.push(passesRestSignal(node) ? REST_SIGNAL : NONE);
+      if (enclosing(node, isCallTo(new Set(['withRequestSignal'])))) sites.push(HANDED);
+      else sites.push(handsSignal(node) ? SIGNAL : NONE);
+    }
+    // A wait operation that names its wait's signal must hand that signal, and only that one, to every read inside it.
+    if (isCallTo(WAITS)(node) && node.arguments[0] && ts.isFunctionLike(node.arguments[0])) {
+      const own = node.arguments[0].parameters[0]?.name.getText();
+      const handOffs = [];
+      const collect = child => {
+        if (isCallTo(new Set(['withRequestSignal']))(child)) handOffs.push(child.arguments[0].getText());
+        ts.forEachChild(child, collect);
+      };
+      collect(node.arguments[0].body);
+      const used = own && new RegExp(`\\b${own}\\b`).test(node.arguments[0].body.getText());
+      if ((own && !used) || handOffs.some(signal => signal !== own)) {
+        strays.push(`${path.relative(ROOT, file)}:${source.getLineAndCharacterOfPosition(node.getStart()).line + 1}`);
+      }
     }
     ts.forEachChild(node, visit);
   };
   visit(source);
-  return sites;
+  return { sites, strays };
 }
 
-test('every Discord read under src says whether it takes the signal of the wait it runs under', () => {
+test('every call under src that can make a Discord GET says whether it takes the signal of its wait', () => {
   const found = {};
   for (const file of sourceFiles(SRC)) {
-    const sites = readSites(file);
+    const { sites } = scan(file);
     if (sites.length) found[path.relative(ROOT, file)] = sites;
   }
   assert.deepEqual(found, SITES);
+});
+
+test('a wait operation hands its own signal to the reads inside it', () => {
+  assert.deepEqual(sourceFiles(SRC).flatMap(file => scan(file).strays), []);
 });
