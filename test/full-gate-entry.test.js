@@ -146,6 +146,7 @@ function fixture(t, { absentSupervisor = false, teardownProbeLimitMs, deadlines 
     "if (process.env.FIXTURE_CHANGE) fs.writeFileSync(process.env.FIXTURE_CHANGE, 'changed');",
     "if (process.env.FIXTURE_MOVE_TARGET_WAIT) require('node:child_process').spawnSync('git',['-C',process.env.FIXTURE_ROOT,'update-ref','-d','refs/remotes/origin/main']);",
     "if (process.env.FIXTURE_SWITCH_BRANCH) require('node:child_process').spawnSync('git',['-C',process.env.FIXTURE_ROOT,'switch','-c',process.env.FIXTURE_SWITCH_BRANCH]);",
+    "if (process.env.FIXTURE_MOVE_REF_WAIT) { const [ref, commit] = process.env.FIXTURE_MOVE_REF_WAIT.split('='); if (require('node:child_process').spawnSync('git',['-C',process.env.FIXTURE_ROOT,'update-ref',ref,commit]).status !== 0) process.exit(4); }",
     "if (process.env.FIXTURE_ADMISSION_SIGNAL) process.kill(process.pid, process.env.FIXTURE_ADMISSION_SIGNAL);",
     "if (process.env.FIXTURE_HOLD_ADMISSION) {",
     "  const args=process.argv.slice(2);const gateRoles=roles.rolesFromAdmission(args);const admission=roles.captureIdentity(process.pid);if(!gateRoles||admission.kind!=='present')process.exit(4);const holder=gateRoles.worker;const guardian=gateRoles.guardian;",
@@ -200,6 +201,7 @@ function fixture(t, { absentSupervisor = false, teardownProbeLimitMs, deadlines 
     "    return 98;",
     "  }",
     "  if (process.env.FIXTURE_MOVE_TARGET_BODY) require('node:child_process').spawnSync('git',['-C',process.env.FIXTURE_ROOT,'update-ref','-d','refs/remotes/origin/main']);",
+    "  if (process.env.FIXTURE_MOVE_REF_BODY) { const [ref, commit] = process.env.FIXTURE_MOVE_REF_BODY.split('='); if (require('node:child_process').spawnSync('git',['-C',process.env.FIXTURE_ROOT,'update-ref',ref,commit]).status !== 0) throw new Error('ref move failed'); }",
     "  if (process.env.FIXTURE_STDERR_FRAGMENT) process.stderr.write('checking');",
     "  if (process.env.FIXTURE_STDOUT_BYTES) process.stdout.write('x'.repeat(Number(process.env.FIXTURE_STDOUT_BYTES)));",
     "  if (process.env.FIXTURE_STDERR_BYTES) {",
@@ -3586,6 +3588,77 @@ test('source movement during execution still invalidates proof', { timeout: 1800
   assert.equal(result.code, 98, result.output);
   assert.match(result.output, /reason=stale/);
 });
+
+// origin/main starts on a commit that is not the head, so a printed head cannot pass for the target.
+function targetApart(f) {
+  const read = args => {
+    const result = spawnSync('git', ['-C', f.root, ...args], { encoding: 'utf8', env: f.env });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  const commit = message => read(['-c', 'user.name=Gate fixture', '-c', 'user.email=fixture@example.invalid', 'commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', message]);
+  const started = read(['rev-parse', 'HEAD']);
+  const target = commit('target');
+  const next = commit('next');
+  read(['update-ref', 'refs/remotes/origin/main', target]);
+  assert.equal(new Set([started, target, next]).size, 3);
+  return { started, target, next, read };
+}
+
+test('supervised run keeps its verdict when origin/main moves during the body', { timeout: 180000 }, async t => {
+  const f = fixture(t);
+  const { started, target, next, read } = targetApart(f);
+  const result = await f.launchSupervised({ FIXTURE_MOVE_REF_BODY: 'refs/remotes/origin/main=' + next }).done;
+  assert.equal(result.code, 0, result.output);
+  assert.equal(result.output.includes('APERTURE-GATE-INDETERMINATE'), false, result.output);
+  const line = result.output.match(/FULL_GATE_SOURCE=(\{[^\n]*\})/);
+  assert.ok(line, result.output);
+  const recorded = JSON.parse(line[1]);
+  assert.deepEqual([recorded.head, recorded.target], [started, target]);
+  assert.equal(read(['rev-parse', 'refs/remotes/origin/main']), next);
+});
+
+test('supervised run still ends stale when origin/main moves during admission', { timeout: 180000 }, async t => {
+  const f = fixture(t);
+  const { next } = targetApart(f);
+  const result = await f.launchSupervised({ FIXTURE_MOVE_REF_WAIT: 'refs/remotes/origin/main=' + next }).done;
+  assert.equal(result.code, 98, result.output);
+  assert.match(result.output, /APERTURE-GATE-INDETERMINATE reason=stale/);
+  assert.equal(fs.existsSync(f.marker), false);
+});
+
+for (const admission of [3, 4]) {
+  test('supervised run refused by admission exit ' + admission + ' reports the refusal after origin/main moves while queued', { timeout: 180000 }, async t => {
+    const f = fixture(t);
+    const { next } = targetApart(f);
+    const result = await f.launchSupervised({ FIXTURE_MOVE_REF_WAIT: 'refs/remotes/origin/main=' + next, FIXTURE_ADMISSION_EXIT: String(admission) }).done;
+    assert.equal(result.code, admission === 3 ? 98 : 4, result.output);
+    if (admission === 3) assert.match(result.output, /APERTURE-GATE-INDETERMINATE reason=capacity: not admitted; nothing ran/);
+    else assert.equal(result.output.includes('APERTURE-GATE-INDETERMINATE'), false, result.output);
+    assert.equal(fs.existsSync(f.marker), false);
+  });
+}
+
+test('supervised run refused by admission exit 3 still ends stale when its head moves while queued', { timeout: 180000 }, async t => {
+  const f = fixture(t);
+  const { next } = targetApart(f);
+  const result = await f.launchSupervised({ FIXTURE_MOVE_REF_WAIT: 'refs/heads/main=' + next, FIXTURE_ADMISSION_EXIT: '3' }).done;
+  assert.equal(result.code, 98, result.output);
+  assert.match(result.output, /APERTURE-GATE-INDETERMINATE reason=stale: source changed during supervised gate execution/);
+  assert.equal(fs.existsSync(f.marker), false);
+});
+
+for (const change of ['head', 'tree']) {
+  test('supervised run still ends stale when its ' + change + ' changes during the body', { timeout: 180000 }, async t => {
+    const f = fixture(t);
+    const { next } = targetApart(f);
+    const extra = change === 'head' ? { FIXTURE_MOVE_REF_BODY: 'refs/heads/main=' + next } : { FIXTURE_CHANGE_BODY: '1' };
+    const result = await f.launchSupervised(extra).done;
+    assert.equal(result.code, 98, result.output);
+    assert.match(result.output, /APERTURE-GATE-INDETERMINATE reason=stale/);
+    assert.equal(fs.existsSync(f.marker), true);
+  });
+}
 
 
 test('archive tickets use the archive root and its source digest', { timeout: 180000 }, async t => {
