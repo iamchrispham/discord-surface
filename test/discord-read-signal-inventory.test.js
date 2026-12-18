@@ -59,8 +59,8 @@ const SITES = {
   'src/discord/reply-context-fetch.js': [SIGNAL],
   'src/discord/startup-thread-enrollment.js': [SIGNAL, HANDED],
   'src/discord/thread-enrollment.ts': [NONE, SIGNAL, NONE, NONE, HANDED],
-  // The reaction target read starts before its wait exists.
-  'src/discord/transport-receipts.js': [HANDED, WRITE, NONE, NONE],
+  // The fallback sender reads its reaction target under no wait.
+  'src/discord/transport-receipts.js': [HANDED, WRITE, HANDED, NONE],
   'src/discord/unrecorded-answer-notice.js': [SIGNAL, SIGNAL, SIGNAL, SIGNAL],
   'src/discord-interaction.ts': [NONE, WRITE],
   // A stop during a projection read is reported by the stop check after it, so those reads finish.

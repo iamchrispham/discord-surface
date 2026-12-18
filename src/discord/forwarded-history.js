@@ -7,8 +7,8 @@ const { recoveryFetch } = require('./recovery-fetch');
 // The library merges every forward of one cached source message into a single snapshot while it builds a history page,
 // so each forward of the page is read once from Discord. A read that fails or answers for another message fails the
 // page, which the catch-up handles as any failed history read. A page with nothing to read returns null at once, so
-// it keeps the history read's own timing.
-function readForwardedPage(page, signal) {
+// it keeps the history read's own timing. Otherwise the page's wait starts the reads with the signal it aborts on giving up.
+function readForwardedPage(page) {
   const reads = [];
   for (const message of uncopiedForwards(page)) {
     const rest = message.client?.rest;
@@ -16,11 +16,7 @@ function readForwardedPage(page, signal) {
     if (typeof rest?.get === 'function') reads.push({ message, rest });
     else captureForwarded(message);
   }
-  if (!reads.length) return null;
-  const reading = readEach(reads, signal);
-  // A wait that refuses at once, stopped or out of time, never takes this promise, so its rejection is held here.
-  reading.catch(() => {});
-  return reading;
+  return reads.length ? signal => readEach(reads, signal) : null;
 }
 
 async function readEach(reads, signal) {

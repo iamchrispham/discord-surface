@@ -165,7 +165,7 @@ interface ThreadGateway {
   handOffFailedRecovery(reason: string, epoch: number, channelIds: Set<string>, recoveryPolicy?: RecoveryPolicy, ...failure: unknown[]): void;
   fetchHistory(channel: ThreadChannel, options: { limit: number; after?: string; signal: AbortSignal }): Promise<unknown>;
   historyMessages(value: unknown): HistoryMessage[];
-  readForwardedPage(page: unknown, signal: AbortSignal): Promise<unknown> | null;
+  readForwardedPage(page: unknown): ((signal?: AbortSignal) => Promise<unknown>) | null;
   normalizeFetchedMessage(message: HistoryMessage, channel: ThreadChannel): unknown;
   consumer: {
     intakeMessage(message: unknown, ready: boolean, coverage: string | null, binding: ThreadBinding,
@@ -362,8 +362,8 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
         fetchingHistory = false;
         throw new Error('Thread history result is unavailable');
       }
-      const forwardReads = gateway.readForwardedPage(result, options.signal);
-      if (forwardReads) await wait(() => forwardReads, signal, deadline);
+      const readForwards = gateway.readForwardedPage(result);
+      if (readForwards) await wait(readForwards, signal, deadline);
       fetchingHistory = false;
       return gateway.historyMessages(result);
     };

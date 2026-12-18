@@ -1259,8 +1259,8 @@ class DiscordGateway {
     };
   }
 
-  readForwardedPage(page, signal) {
-    return readForwardedPage(page, signal);
+  readForwardedPage(page) {
+    return readForwardedPage(page);
   }
 
   historyMessages(result) {
@@ -2030,8 +2030,8 @@ class DiscordGateway {
           if (after) options.after = after;
           const page = this.historyMessages(await waitForRecoveryOperation(
             waitSignal => recoveryFetch(() => withRequestSignal(waitSignal, () => this.fetchHistory(channel, options))), signal, deadline));
-          const forwardReads = this.readForwardedPage(page, signal);
-          if (forwardReads) await waitForRecoveryOperation(() => forwardReads, signal, deadline);
+          const readForwards = this.readForwardedPage(page);
+          if (readForwards) await waitForRecoveryOperation(readForwards, signal, deadline);
           if (!currentRecovery()) throw recoveryError('stale', 'Discord recovery binding changed during history fetch');
           const fetchedBoundary = this.state.getIntakeWatermark(binding.channelId);
           if (fetchedBoundary?.state === READINESS.GAP || fetchedBoundary?.state === READINESS.UNAVAILABLE) {
