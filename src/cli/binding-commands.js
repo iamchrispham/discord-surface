@@ -3,6 +3,7 @@ const { BindingError, READINESS, RECOVERY_LIMITS } = require('../state');
 const { readSecret, requireInstalled, waitForRecoveryOperation } = require('../discord');
 const { enrollPublicThread } = require('../discord/thread-enrollment');
 const { readAdoptionCutoff } = require('../discord/history-access');
+const { withRateLimitWait } = require('../discord/rate-limit-wait');
 const { assertOrdinaryIntakeRange, assertHandoffIntakeCoverage } = require('../discord/handoff-fence');
 const { createFenceCommand } = require('./handoff-fence-command');
 const { resolveExistingChannel } = require('../ordinary-codex');
@@ -60,7 +61,7 @@ async function bind(args, rebind = false) {
       const config = state.requireConfig();
       if (config.guildId !== input.guildId) throw new Error('binding channel is outside the configured guild');
       const { Client, GatewayIntentBits } = requireInstalled('discord.js');
-      client = new Client({ intents: [GatewayIntentBits.Guilds] });
+      client = withRateLimitWait(new Client({ intents: [GatewayIntentBits.Guilds] }));
       await client.login(readSecret(config.secretFile));
       const guild = await client.guilds.fetch(input.guildId);
       const channel = await guild.channels.fetch(input.channelId);
@@ -98,7 +99,7 @@ async function threadEnroll(args, dependencies = {}) {
     const config = state.requireConfig();
     if (state.getBinding(parentId)?.guildId !== config.guildId) throw new Error('Thread parent is outside the configured guild');
     const { Client, GatewayIntentBits } = install('discord.js');
-    client = new Client({ intents: [GatewayIntentBits.Guilds], rest: { timeout: RECOVERY_LIMITS.timeoutMs } });
+    client = withRateLimitWait(new Client({ intents: [GatewayIntentBits.Guilds], rest: { timeout: RECOVERY_LIMITS.timeoutMs } }));
     const deadline = Date.now() + RECOVERY_LIMITS.timeoutMs;
     await waitForRecoveryOperation(() => client.login((dependencies.readSecret || readSecret)(config.secretFile)), controller.signal, deadline, stop);
     const enrollment = await waitForRecoveryOperation(() => enrollPublicThread(state, client, parentId, threadId, controller.signal), controller.signal, deadline, stop);

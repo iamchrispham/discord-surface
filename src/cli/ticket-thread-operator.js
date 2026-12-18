@@ -37,19 +37,20 @@ function isPassingMembershipReadFailure(error, read) {
   return isDiscordTransportFailure(error) || ['AbortError', 'TimeoutError'].includes(read('name'));
 }
 
-async function addOperatorWithAuthority(client, thread, operatorId, route, attempt, signal, assertBound, deadline) {
-  const { options } = client.rest;
-  const makeRequest = options.makeRequest;
-  // The SDK's retry wait ignores cancellation. Keep the guard until the PUT settles.
+async function sendWithAuthority(client, { method, route, signal, assertBound, deadline, action = 'open', attempt = {} }, send) {
+  const options = client.rest?.options;
+  const makeRequest = options?.makeRequest;
+  if (typeof makeRequest !== 'function') return send();
+  // The SDK's retry wait ignores cancellation. Keep the guard until the write settles.
   options.makeRequest = async (url, init) => {
-    if (init.method !== 'PUT' || !new URL(url).pathname.endsWith(route)) {
+    if (init.method !== method || !new URL(url).pathname.endsWith(route)) {
       return makeRequest.call(options, url, init);
     }
     attempt.awaitingRetry = false;
     try {
-      if (signal.aborted) throw new Error('Ticket thread open stopped');
+      if (signal.aborted) throw new Error(`Ticket thread ${action} stopped`);
       assertBound();
-      if (Date.now() >= deadline) throw new Error('Ticket thread open deadline exceeded');
+      if (Date.now() >= deadline) throw new Error(`Ticket thread ${action} deadline exceeded`);
     } catch (error) {
       attempt.stopReason = caughtMessage(error);
       throw error;
@@ -66,7 +67,7 @@ async function addOperatorWithAuthority(client, thread, operatorId, route, attem
     return response;
   };
   try {
-    await thread.members.add(operatorId);
+    return await send();
   } finally {
     attempt.awaitingRetry = false;
     options.makeRequest = makeRequest;
@@ -127,7 +128,8 @@ async function addTicketThreadOperator(client, thread, operatorId, { PermissionF
         assertCurrent('reopen');
         request = REQUEST.REOPEN;
         reopen = REOPEN.UNKNOWN;
-        const reopened = await thread.setArchived(false, 'Reopen ticket for operator membership');
+        const reopened = await sendWithAuthority(client, { method: 'PATCH', route: Routes.channel(thread.id), signal, assertBound, deadline },
+          () => thread.setArchived(false, 'Reopen ticket for operator membership'));
         if (reopened?.archived === false) reopen = REOPEN.CONFIRMED;
         assertCurrent('add');
         if (reopen !== REOPEN.CONFIRMED) {
@@ -139,8 +141,8 @@ async function addTicketThreadOperator(client, thread, operatorId, { PermissionF
       request = REQUEST.ADD;
       assertCurrent('add');
       addDeadline = new AbortController();
-      await addOperatorWithAuthority(client, thread, operatorId, Routes.threadMembers(thread.id, operatorId), add,
-        AbortSignal.any([signal, addDeadline.signal]), assertBound, deadline);
+      await sendWithAuthority(client, { method: 'PUT', route: Routes.threadMembers(thread.id, operatorId), attempt: add,
+        signal: AbortSignal.any([signal, addDeadline.signal]), assertBound, deadline }, () => thread.members.add(operatorId));
       if (membershipReadFailure) {
         return result(OPERATOR_MEMBERSHIP.ADD_SENT,
           `${membershipReadFailure.reason} Discord confirmed the add request. Membership before the add is unknown.`);
@@ -205,4 +207,4 @@ async function addTicketThreadOperator(client, thread, operatorId, { PermissionF
   }
 }
 
-module.exports = { OPERATOR_MEMBERSHIP, addTicketThreadOperator };
+module.exports = { OPERATOR_MEMBERSHIP, addTicketThreadOperator, sendWithAuthority };

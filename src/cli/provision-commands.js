@@ -7,6 +7,7 @@ const { staticConductorMarker } = require('../topic');
 const { validateLegacyMetadata, migrateLegacyTopic, adoptEmptyTopicChannel, planProvisionedChannel, applyProvisionedChannel, unresolvedProvisionIntent, topicPatchOutcome } = require('../discord/channel-provisioning');
 const { ADOPTION_REFUSAL_DETAILS, readAdoptionCutoff } = require('../discord/history-access');
 const { caughtError } = require('../discord/recovery-fetch');
+const { withRateLimitWait } = require('../discord/rate-limit-wait');
 const { completeCommandCleanup } = require('./command-cleanup');
 const { printedCommand } = require('./printed-command');
 
@@ -70,7 +71,7 @@ async function provisionInternal(args) {
       }
       const marker = staticConductorMarker({ provider, conductorId, repoKey });
       const { Client, GatewayIntentBits } = requireInstalled('discord.js');
-      client = new Client({ intents: [GatewayIntentBits.Guilds] });
+      client = withRateLimitWait(new Client({ intents: [GatewayIntentBits.Guilds] }));
       const token = readSecret(config.secretFile);
       await client.login(token);
       const guild = await client.guilds.fetch(config.guildId);
@@ -122,7 +123,7 @@ async function provisionInternal(args) {
       return null;
     }
     const { Client, GatewayIntentBits } = requireInstalled('discord.js');
-    client = new Client({ intents: [GatewayIntentBits.Guilds] });
+    client = withRateLimitWait(new Client({ intents: [GatewayIntentBits.Guilds] }));
     const token = readSecret(config.secretFile);
     await client.login(token);
     const guild = await client.guilds.fetch(config.guildId);
