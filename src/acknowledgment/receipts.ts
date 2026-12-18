@@ -162,7 +162,7 @@ export function unknownAcknowledgmentAttempts(state: AcknowledgmentState, messag
     .all<{ detail: unknown }>(messageId, ACK.OUTCOME)
     .reduce((count, row) => {
       const detail = parseReceiptDetail(row.detail);
-      return count + (isRecord(detail) && detail.outcome === ACK_OUTCOMES.UNKNOWN ? 1 : 0);
+      return count + (isRecord(detail) && detail.outcome === ACK_OUTCOMES.UNKNOWN && detail.held !== true ? 1 : 0);
     }, 0);
 }
 

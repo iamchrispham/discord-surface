@@ -59,6 +59,25 @@ function activeReceiptWait(state, message, now = Date.now()) {
   return null;
 }
 
+function extendReceiptWait(state, destination, until, now) {
+  pruneExpiredReceiptWaits(state, now);
+  const bounded = Math.min(until, now + RECEIPT_WAIT_MAX_MS);
+  if (bounded > now && bounded > (activeReceiptWait(state, { channelId: destination }, now) ?? 0)) {
+    state.db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run(rateLimitKey(destination), String(bounded));
+  }
+  return bounded;
+}
+
+// Discord limits reactions per channel and globally. A notice wait with no destination reads the global wait alone.
+function reactionHold(state, channelId, now = Date.now()) {
+  return Math.max(activeReceiptWait(state, { channelId }, now) ?? 0, noticeWait(state, null));
+}
+
+function holdReactions(state, channelId, until, global, now = Date.now()) {
+  if (global) extendNoticeWait(state, null, Math.min(until, now + RECEIPT_WAIT_MAX_MS), now, true);
+  else extendReceiptWait(state, channelId, until, now);
+}
+
 function createTransportReceiptHandlers({
   assertText, BindingError, MESSAGE_STATES, INTERACTION_TRANSPORT, READINESS, bindingMatchesExpected,
   parseJson, TRANSPORT_RECEIPT_ATTEMPT, TRANSPORT_RECEIPT_OUTCOME, TRANSPORT_RECEIPT_OUTCOMES, NOT_SUBMITTED_NOTICE_RECEIPTS,
@@ -271,14 +290,7 @@ function createTransportReceiptHandlers({
       if (transport === null && (next.retryable === true || Number.isSafeInteger(next.rateLimitedUntil))) {
         const message = this.getMessage(messageId);
         if (message && Number.isSafeInteger(next.rateLimitedUntil)) {
-          const now = Date.now();
-          pruneExpiredReceiptWaits(this, now);
-          next.rateLimitedUntil = Math.min(next.rateLimitedUntil, now + RECEIPT_WAIT_MAX_MS);
-          const existingWait = activeReceiptWait(this, message, now);
-          if (next.rateLimitedUntil > now && next.rateLimitedUntil > (existingWait ?? 0)) {
-            this.db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)')
-              .run(rateLimitKey(receiptDestination(message)), String(next.rateLimitedUntil));
-          }
+          next.rateLimitedUntil = extendReceiptWait(this, receiptDestination(message), next.rateLimitedUntil, Date.now());
         }
         if (receiptRetrySpent(record.attempt, next) || !message || message.state === MESSAGE_STATES.REJECTED ||
             !receiptRetryRouteIsCurrent(message, record.attempt, this.currentMessageBinding(message))) {
@@ -474,4 +486,4 @@ function createTransportReceiptHandlers({
   };
 }
 
-module.exports = { createTransportReceiptHandlers, FAILED_NOTICE_TRIES };
+module.exports = { createTransportReceiptHandlers, FAILED_NOTICE_TRIES, holdReactions, reactionHold };
