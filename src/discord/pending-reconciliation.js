@@ -5,7 +5,6 @@ const { caughtError } = require('./recovery-fetch');
 const { HANDOFF_NOT_RUN } = require('./recovery-handoff');
 const { MESSAGE_SET_ASIDE, readMessageForWork, clearRepairedMessages } = require('../state/unreadable-message');
 const { TranscriptSearchTimeout } = require('../../dist/native/transcript-search');
-const { awaitsVoiceTranscript } = require('../voice-transcript/store');
 const { nativeOwnerKey, ownerHoldCovers, ownerHoldKey, ownerHoldScope, ownerRouteKey,
   unreadyThreadHold } = require('../state/owner-hold');
 
@@ -206,10 +205,8 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
         if (signal?.aborted) return this.state.recoveryCandidates(before).filter(allowed);
         if (ownedDelivery(message)) continue;
         if (blockedOwners.has(nativeOwnerKey(message)) || blockedOwners.has(ownerRouteKey(message))) continue;
-        // No lookup and no write for a notice held for explicit recovery or a voice message still waiting for its
-        // transcript: its session stays blocked behind it, and the pass never waits on a transcription.
-        if (message.state === MESSAGE_STATES.ACCEPTED &&
-            (this.state.awaitsExplicitCourierRecovery(message) || awaitsVoiceTranscript(message))) {
+        // No lookup and no write for a notice held for explicit recovery: its session stays blocked behind it.
+        if (message.state === MESSAGE_STATES.ACCEPTED && this.state.awaitsExplicitCourierRecovery(message)) {
           block(message);
           continue;
         }

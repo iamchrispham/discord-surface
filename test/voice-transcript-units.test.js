@@ -48,12 +48,14 @@ test('the quote escapes what could ping, render or leave the quote, and quotes e
 
 test('a voice message has exactly one final result, and a late one is discarded', t => {
   const { state } = scratchState(t);
-  assert.equal(state.acceptDiscordMessage(voiceEvent('102')).accepted, true);
+  for (const id of ['102', '103']) assert.equal(state.acceptDiscordMessage(voiceEvent(id)).accepted, true);
   assert.equal(recordVoiceTranscript(state, '102', { result: 'out-of-time' }, 'accepted'), true);
   assert.equal(recordVoiceTranscript(state, '102', { result: 'text', text: 'late words' }, 'accepted'), false);
-  assert.equal(readVoiceTranscript(state, '102').result, 'out-of-time');
-  assert.equal(state.getMessage('102').state, 'rejected');
+  assert.deepEqual([readVoiceTranscript(state, '102').result, state.getMessage('102').state], ['out-of-time', 'rejected']);
   assert.equal(state.getMessage('102').voiceTranscript, undefined);
+  assert.equal(recordVoiceTranscript(state, '103', { result: 'text', text: 'first words' }, 'accepted'), true);
+  assert.equal(recordVoiceTranscript(state, '103', { result: 'out-of-time' }, 'accepted'), false);
+  assert.deepEqual([state.getMessage('103').state, state.getMessage('103').voiceTranscript], ['accepted', 'first words']);
 });
 
 test('a waiting voice message is never claimed for a session, and a transcribed one is', t => {
