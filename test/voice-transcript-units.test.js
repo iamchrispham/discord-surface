@@ -88,6 +88,18 @@ test('the session is shown the transcript with its warning and never the audio, 
   assert.ok(prompts.codexPrompt(ordinary).includes('voice-message.ogg'), 'an ordinary attachment is still shown');
 });
 
+test('a first configure that names a speech engine leaves the research button off, as any first configure does', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-units-849-'));
+  const state = new SurfaceState(path.join(dir, 'surface.sqlite'));
+  t.after(() => {
+    state.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  state.setConfig({ guildId: '100', operatorId: '900', secretFile: path.join(dir, 'secret'),
+    speechEngine: { decoder: '/d', program: '/p', model: '/m' } }, { initializeDecisionResearchButton: true });
+  assert.deepEqual([state.getConfig().decisionResearchButton, JSON.parse(state.getConfig().speechEngine).decoder], ['off', '/d']);
+});
+
 test('the speech engine section is checked, saved with its defaults, shown by status and removed with none', t => {
   const { state, dir } = scratchState(t);
   assert.deepEqual(JSON.parse(state.getConfig().speechEngine), { timeLimitSecs: 45, maxRecordingSecs: 300,

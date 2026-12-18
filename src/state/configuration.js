@@ -40,13 +40,13 @@ function createConfigurationHandlers({ assertText, BindingError }) { function se
       ? values.speechEngine
       : require('../voice-transcript/engine').speechEngineSection(values.speechEngine, BindingError);
     return this.transaction(() => {
+      const readCurrentConfig = current.townHallChannelId || townHall !== undefined || initializeDecisionResearchButton;
+      const previous = readCurrentConfig ? this.getConfig() : current;
       if (speechEngine === 'none') this.db.prepare("DELETE FROM config WHERE key='speechEngine'").run();
       else if (speechEngine !== undefined) {
         this.db.prepare("INSERT INTO config(key, value) VALUES('speechEngine', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
           .run(speechEngine);
       }
-      const readCurrentConfig = current.townHallChannelId || townHall !== undefined || initializeDecisionResearchButton;
-      const previous = readCurrentConfig ? this.getConfig() : current;
       if (townHall === 'none') delete merged.townHallChannelId;
       else if (townHall !== undefined) merged.townHallChannelId = townHall;
       else if (previous.townHallChannelId) merged.townHallChannelId = previous.townHallChannelId;
