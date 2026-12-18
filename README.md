@@ -197,9 +197,9 @@ node src/cli.js compact-store --state-dir "$HOME/.config/discord-surface"
 
 The command copies the store and removes each readiness receipt that repeats the previous
 receipt for its channel exactly. The first receipt of each run stays. It writes a compacted
-copy and checks it: the SQLite integrity check, the same readiness answers for every agent
-result and every receipt position, unchanged receipt ids and id counter, and an open by this
-release. It then prints the sizes and leaves the store unchanged. Add `--swap` to replace the
+copy and checks it: the SQLite integrity and foreign key checks, the same readiness answers for
+every agent result and every receipt position, unchanged receipt ids and id counter, and an open
+by this release. It then prints the sizes and leaves the store unchanged. Add `--swap` to replace the
 store with the checked copy. The original stays beside it as
 `surface.sqlite.before-compact-<time>`.
 

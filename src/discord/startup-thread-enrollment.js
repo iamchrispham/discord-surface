@@ -2,6 +2,7 @@
 
 const { caughtError, discordRateLimit } = require('./recovery-fetch');
 const { discardHeldThread, pruneHeldThreads, reconcileHeldMessages } = require('./held-thread-enrollment');
+const { withRequestSignal } = require('./rate-limit-wait');
 const {
   assertPublicThreadMetadata, autoEnrollmentBindingCutoff, autoEnrollmentCutoff, enrollPublicThread,
   isAutoEnrollableThread, ThreadQualificationError
@@ -82,7 +83,8 @@ async function scanBoundParent(gateway, { binding, marker }, epoch, signal, dead
     }
     const { ChannelType } = require('discord.js');
     const readParent = async () => {
-      const parent = await wait(() => gateway.client.channels.fetch(channelId, { force: true }), signal, deadline);
+      const parent = await wait(
+        waitSignal => withRequestSignal(waitSignal, () => gateway.client.channels.fetch(channelId, { force: true })), signal, deadline);
       if (!current()) return null;
       if (parent?.type !== ChannelType.GuildText || parent.id !== channelId || parent.guildId !== guildId) {
         throw new Error(`Discord thread discovery could not resolve bound text channel ${channelId}`);

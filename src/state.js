@@ -562,18 +562,22 @@ class SurfaceState {
     this.refusalTick = options.refusalTick || refusalTick;
     const existingOnly = options.existingOnly === true;
     const requireCurrentSchema = existingOnly || options.requireCurrentSchema;
+    // Only the Gateway's own open and verify-store ask: the scan holds off every writer for a time that grows with the store.
+    const fullCheck = options.fullCheck === true;
     const initializeFile = !readOnly && !existingOnly;
     if ((requireCurrentSchema || readOnly) && !existed) throw new StateCorruptError('state database is missing');
     if (initializeFile) ensurePrivateDir(path.dirname(dbPath));
     try {
-      // A deadline covers only the open and its first read: the schema check after it reads the whole store, and its time grows with the store.
+      // A deadline covers only the open and its first read: a full check after it reads the whole store, and its time grows with the store.
       this.db = openStore(dbPath, { readOnly, existingOnly, readDeadline: options.readDeadline });
       // Checked after the open so compaction's open-file scan sees any opener that passed this check.
       assertNoStoreMaintenance(dbPath);
-      this.db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}; PRAGMA foreign_keys = ON;`);
+      this.db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}; PRAGMA foreign_keys = ON; PRAGMA cell_size_check = ON;`);
       if (existed) {
+        // Before the migration step, which can write a delivery backfill with no schema change to make.
+        if (fullCheck) this.assertStoreIntegrity();
         // A current-schema open writes only its caller's rows beside a live Gateway, so it skips the index check: a rebuild would hold the write lock and a refusal would block the recovery or courier write it exists for.
-        if (!readOnly && !requireCurrentSchema) this.migrateSchema();
+        if (!readOnly && !requireCurrentSchema) this.migrateSchema(0, fullCheck);
         this.assertSchema();
       } else {
         this.createSchema();
@@ -632,6 +636,8 @@ class SurfaceState {
   assertForeignKey(table, from, target, to) { return schemaHandlers.assertForeignKey.apply(this, arguments); }
 
   assertSchema() { return schemaHandlers.assertSchema.apply(this, arguments); }
+
+  assertStoreIntegrity() { return schemaHandlers.assertStoreIntegrity.apply(this, arguments); }
 
   transaction(fn) {
     this.db.exec('BEGIN IMMEDIATE');

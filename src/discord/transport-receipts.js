@@ -4,6 +4,7 @@ const { deletedDecisionStatus, parentForDeletedDecision } = require('../state/de
 const { noticeWait } = require('../state/notice-retries');
 const { cancelResponseBody, discordResponseError, extendRetryAfter, sendDiscordMessage } = require('./http-transport');
 const { caughtError, caughtReader, caughtText, discordRateLimit, isDeletedChannelError } = require('./recovery-fetch');
+const { withRequestSignal } = require('./rate-limit-wait');
 
 const preRequestFailures = new WeakMap();
 const BARE_RATE_LIMIT_WAIT_MS = 1_000;
@@ -124,7 +125,8 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
         const parent = parentForDeletedDecision(gateway.state, stored, MESSAGE_STATES);
         if (!parent) throw Object.assign(new Error('The original parent binding changed before lookup'), { outcome: 'stale' });
         beforeLookup();
-        const channel = await waitForRecoveryOperation(() => gateway.client.channels.fetch(parent.channelId, { force: true }),
+        const channel = await waitForRecoveryOperation(
+          waitSignal => withRequestSignal(waitSignal, () => gateway.client.channels.fetch(parent.channelId, { force: true })),
           controller.signal, lookupDeadline, () => controller.abort());
         const permission = gateway.historyPermission(channel, { requireSend: true });
         if (channel?.id !== parent.channelId || channel.guildId !== parent.guildId || channel.isThread?.() !== false ||

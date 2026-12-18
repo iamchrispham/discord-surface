@@ -110,8 +110,9 @@ function createRuntimeLifecycle({ openState, pathsFor, SurfaceState, resolveCour
     return { request, start, wait, stop };
   }
 
-  async function runRuntime(args) {
-    const { paths, state } = openState(args);
+  async function runRuntime(args, { storeChecked = false } = {}) {
+    // Before anything is written and before recovery, unless `start` already scanned for this start: no ordinary open scans the whole store.
+    const { paths, state } = openState(args, { fullCheck: !storeChecked });
     const config = state.requireConfig();
     let gateway;
     let gatewayReady = false;
@@ -202,7 +203,8 @@ function createRuntimeLifecycle({ openState, pathsFor, SurfaceState, resolveCour
   function start(args, dependencies = {}) {
     const { stateDir, lock } = pathsFor(args);
     fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-    const state = new SurfaceState(pathsFor(args).db);
+    // This open's migration step is a start's first write, so the scan for the whole start runs here, before it.
+    const state = new SurfaceState(pathsFor(args).db, { fullCheck: true });
     let config;
     let courierRoute;
     try {
@@ -218,7 +220,7 @@ function createRuntimeLifecycle({ openState, pathsFor, SurfaceState, resolveCour
       ...(courierRoute ? [`--courier-route-id=${courierRoute.routeId}`] : [])];
     const result = (dependencies.spawnSync || spawnSync)('lockf', ['-t', '0', '-k', guildLock, 'lockf', '-t', '0', '-k', lock, ...runArgs], {
       stdio: 'inherit',
-      env: { ...process.env, DISCORD_SURFACE_LOCK_HELD: '1' }
+      env: { ...process.env, DISCORD_SURFACE_LOCK_HELD: '1', DISCORD_SURFACE_STORE_CHECKED: '1' }
     });
     if (result.error) throw result.error;
     process.exitCode = result.status ?? 1;

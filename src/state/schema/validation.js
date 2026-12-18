@@ -84,9 +84,9 @@ function createSchemaValidation({ SCHEMA_VERSION, StateCorruptError }) {
     this.assertForeignKey('thread_enrollments', 'parent_channel_id', 'bindings', 'channel_id');
     this.assertForeignKey('reply_parts', 'discord_id', 'messages', 'discord_id');
     this.assertForeignKey('receipts', 'discord_id', 'messages', 'discord_id');
-    const integrity = this.db.prepare('PRAGMA integrity_check').all();
-    if (integrity.some(row => Object.values(row)[0] !== 'ok')) throw new StateCorruptError('state integrity check failed');
-    if (this.db.prepare('PRAGMA foreign_key_check').all().length) throw new StateCorruptError('state foreign key check failed');
+    // The table that decides where a message goes stays small, so this check costs the same on any store.
+    const bindings = this.db.prepare('PRAGMA integrity_check(bindings)').all();
+    if (bindings.some(row => Object.values(row)[0] !== 'ok')) throw new StateCorruptError('state bindings integrity check failed');
     const index = this.db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name='bindings_native_id_unique'").get();
     if (!index?.sql || !/\(provider\s*,\s*native_id\)/i.test(index.sql) || !/WHERE\s+active\s*=\s*1/i.test(index.sql)) throw new StateCorruptError('native binding uniqueness guard is missing');
     const conductorIndex = this.db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name='bindings_conductor_unique'").get();
@@ -102,6 +102,13 @@ function createSchemaValidation({ SCHEMA_VERSION, StateCorruptError }) {
     if (!threadTable?.sql || !/CHECK\s*\(state\s+IN\s*\('pending',\s*'ready',\s*'gap',\s*'unavailable'\)\)/i.test(threadTable.sql)) {
       throw new StateCorruptError('thread enrollment state constraints are missing');
     }
+  },
+
+    // Both read the whole store, holding off every writer meanwhile, so only an open that asks for them runs them.
+    assertStoreIntegrity() {
+    const integrity = this.db.prepare('PRAGMA integrity_check').all();
+    if (integrity.some(row => Object.values(row)[0] !== 'ok')) throw new StateCorruptError('state integrity check failed');
+    if (this.db.prepare('PRAGMA foreign_key_check').all().length) throw new StateCorruptError('state foreign key check failed');
   }
   };
 }

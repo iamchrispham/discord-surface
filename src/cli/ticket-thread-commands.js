@@ -2,7 +2,7 @@ const { RECOVERY_LIMITS } = require('../state');
 const { readSecret, requireInstalled, waitForRecoveryOperation } = require('../discord');
 const { enrollPublicThread } = require('../discord/thread-enrollment');
 const { isDeletedChannelError } = require('../discord/recovery-fetch');
-const { withRateLimitWait } = require('../discord/rate-limit-wait');
+const { withRateLimitWait, withRequestSignal } = require('../discord/rate-limit-wait');
 const { resolveDirectBinding } = require('../direct-post');
 const { GATEWAY_CAPABILITIES } = require('../ordinary-bind/constants');
 const { scheduleTimeout } = require('../scheduled-callback');
@@ -56,7 +56,7 @@ async function openOnDiscord({ state, client, binding, ticket, recorded, discord
   if (recorded) {
     try {
       // A thread deleted while the Gateway was stopped still has an active enrollment, so ask Discord.
-      const thread = await client.channels.fetch(recorded.threadId);
+      const thread = await withRequestSignal(signal, () => client.channels.fetch(recorded.threadId));
       // A recorded thread that was never enrolled was made for this ticket, so it is read from its creation.
       const cutoff = state.getThreadEnrollment(recorded.threadId) ? null : recorded.threadId;
       assertStillBound(state, binding);
@@ -67,7 +67,7 @@ async function openOnDiscord({ state, client, binding, ticket, recorded, discord
     }
   }
   const { ChannelType, PermissionFlagsBits, ThreadAutoArchiveDuration } = discord;
-  const parent = await client.channels.fetch(binding.channelId);
+  const parent = await withRequestSignal(signal, () => client.channels.fetch(binding.channelId));
   if (parent?.type !== ChannelType.GuildText || parent.guildId !== binding.guildId) {
     throw new Error('Ticket threads open only under the bound text channel');
   }
@@ -75,7 +75,7 @@ async function openOnDiscord({ state, client, binding, ticket, recorded, discord
     throw new Error('Opening a ticket thread requires the Create Public Threads permission on the bound channel');
   }
   // An open interrupted after Discord created the thread left it unrecorded, so adopt it rather than make a second one.
-  const active = await parent.threads.fetchActive();
+  const active = await withRequestSignal(signal, () => parent.threads.fetchActive());
   const orphan = [...active.threads.values()]
     .filter(thread => thread.type === ChannelType.PublicThread && thread.parentId === parent.id && thread.name === ticket &&
       thread.ownerId === client.user?.id)
@@ -202,7 +202,8 @@ async function threadArchive(args, dependencies = {}) {
         return readTicketThreadDelivery(state, binding, threadId);
       },
       fetchThread: async () => {
-        const thread = await waitForRecoveryOperation(() => client.channels.fetch(threadId, { force: true }), controller.signal, deadline, stop);
+        const thread = await waitForRecoveryOperation(waitSignal => withRequestSignal(waitSignal, () => client.channels.fetch(threadId, { force: true })),
+          controller.signal, deadline, stop);
         if (thread?.id !== threadId || thread.type !== discord.ChannelType.PublicThread ||
             thread.parentId !== binding.channelId || thread.guildId !== binding.guildId) {
           throw new Error('Thread must be a public thread under the bound channel');

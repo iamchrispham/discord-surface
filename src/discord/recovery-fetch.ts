@@ -1,6 +1,6 @@
 import { THREAD_STATES, THREAD_REFUSAL_REASONS, type ThreadEnrollment, type ThreadState, type ThreadRefusalReason } from '../state/thread-enrollment/contracts';
 
-const RETRYABLE_FETCH_PREFIX = 'Discord HTTP 503 during recovery: ';
+const RETRYABLE_FETCH_DETAIL = /^Discord HTTP (5\d\d) during recovery: /;
 export const RECOVERY_DNS_MARKER_PREFIX = 'Discord DNS failure during recovery: ';
 export const RECOVERY_NETWORK_MARKER_PREFIX = 'Discord network failure during recovery: ';
 const TRANSIENT_NETWORK_CODES: ReadonlySet<unknown> = new Set([
@@ -214,7 +214,7 @@ function isLegacyNetworkBoundary(boundary: RetryBoundaryLike): boolean {
 }
 
 export function isRetryableHttp503Boundary(state: string, detail: unknown): boolean {
-  return state === 'unavailable' && typeof detail === 'string' && detail.startsWith(RETRYABLE_FETCH_PREFIX);
+  return state === 'unavailable' && typeof detail === 'string' && RETRYABLE_FETCH_DETAIL.test(detail);
 }
 
 function isLegacyDeadlineDetail(detail: string | null | undefined): boolean {
@@ -260,7 +260,7 @@ export function isLegacyPreBaselineDeadlineBoundary(boundary: IntakeBoundaryLike
 
 export function retryPendingBoundaryDetail(reason: string, boundary: RetryBoundaryLike): string {
   if (typeof boundary.detail === 'string' && boundary.detail.startsWith(RECOVERY_RETRY_PENDING_PREFIX)) return boundary.detail;
-  let source = 'HTTP 503';
+  let source = `HTTP ${boundary.detail?.match(RETRYABLE_FETCH_DETAIL)?.[1] ?? 503}`;
   if (boundary.detail?.startsWith(RECOVERY_DNS_MARKER_PREFIX)) source = 'DNS failure';
   else if (boundary.detail?.startsWith(RECOVERY_NETWORK_MARKER_PREFIX) || isLegacyNetworkBoundary(boundary)) source = 'network failure';
   else if (boundary.state === 'gap' && isLegacyDeadlineDetail(boundary.detail)) source = 'legacy recovery timeout';
@@ -345,8 +345,10 @@ export async function recoveryFetch<T>(fetch: () => Promise<T>): Promise<T> {
 // A getter or a revoked Proxy can throw on these reads; such a value is wrapped, because every caller reads it next.
 function recoveryFetchFailure(error: unknown): unknown {
   try {
-    if (!hasRecoveryControlMetadata(error) && error && typeof error === 'object' && 'status' in error && error.status === 503) {
-      return new Error(`${RETRYABLE_FETCH_PREFIX}${error instanceof Error ? error.message : 'Service Unavailable'}`, { cause: error });
+    const status = !hasRecoveryControlMetadata(error) && error && typeof error === 'object' && 'status' in error ? error.status : null;
+    if (typeof status === 'number' && Number.isInteger(status) && status >= 500 && status < 600) {
+      const fallback = status === 503 ? 'Service Unavailable' : 'Server Error';
+      return new Error(`Discord HTTP ${status} during recovery: ${error instanceof Error ? error.message : fallback}`, { cause: error });
     }
     const dnsCause = supportedTransportCause(error, isStructuredDnsError);
     if (dnsCause) {
