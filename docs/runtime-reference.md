@@ -1699,9 +1699,10 @@ next recording starts and a Gateway stop returns only once the program has exite
 accepted before the Gateway started is read again from Discord once by id for a fresh link, since a
 stored link expires, unless its deadline has passed; that read and the download take the job's signal.
 One final result is saved per message, in a `voice-transcript` receipt: `text` with the text, `empty`
-for silence, only whitespace or only markers in square brackets or parentheses such as
-`[BLANK_AUDIO]`, `failed` with a short cause, or `out-of-time`, saved at the deadline itself when no
-text is in hand then. A text with words is kept whole, its markers included. A text whose JSON form is
+for output with no letter and no digit in any script once markers in square brackets or parentheses
+such as `[BLANK_AUDIO]` are taken out (silence, whitespace, markers alone or a lone `.`), `failed`
+with a short cause, or `out-of-time`, saved at the deadline itself when no text is in hand then. A
+text with a letter or a digit is kept whole, its markers and punctuation included. A text whose JSON form is
 over 16,000 characters is `too-long` instead: the session listener takes at most 20,000 for a whole
 event, the smallest limit of any hand-over, and a text cut short could lose its last condition. It gets
 the plain reply that names length, no quote and no hand-over. A result that comes after one was saved

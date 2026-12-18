@@ -12,8 +12,10 @@ const OUTPUT_MAX_BYTES = 1024 * 1024;
 const PROMPT_MAX_BYTES = 4096;
 const KILL_GRACE_MS = 5000;
 const ENVIRONMENT_KEYS = ['PATH', 'HOME', 'TMPDIR', 'TMP', 'TEMP', 'LANG', 'LC_ALL', 'LC_CTYPE', 'LC_MESSAGES'];
-// Output made only of markers such as [BLANK_AUDIO] or (silence) is silence. A text with words keeps them all.
+// Output with no letter or digit in any script, once markers such as [BLANK_AUDIO] or (silence) are taken out, is
+// silence. A text with words keeps them all.
 const NON_SPEECH = /\[[^\]\n]*\]|\([^)\n]*\)/g;
+const SPEECH = /[\p{L}\p{N}]/u;
 
 function promptArgs(file) {
   if (!file) return [];
@@ -58,7 +60,7 @@ async function transcribeFile(engine, folder, signal) {
     ['-nostdin', '-hide_banner', '-loglevel', 'error', '-i', audio, '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le', wav], signal);
   const args = ['-m', engine.model, '-f', wav, '-nt', '-np', '-sns', ...promptArgs(engine.prompt)];
   const text = (await runChild('the speech program', engine.program, args, signal)).trim();
-  if (!text.replace(NON_SPEECH, '').trim()) return { result: VOICE_RESULTS.EMPTY };
+  if (!SPEECH.test(text.replace(NON_SPEECH, ''))) return { result: VOICE_RESULTS.EMPTY };
   // A request cut short can lose its last condition, so a text the session cannot be handed whole is not handed over.
   return JSON.stringify(text).length > VOICE_TRANSCRIPT_MAX_SERIALIZED ? { result: VOICE_RESULTS.TOO_LONG } : { result: VOICE_RESULTS.TEXT, text };
 }

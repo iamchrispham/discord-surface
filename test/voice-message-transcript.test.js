@@ -562,6 +562,23 @@ for (const [program, text] of [
   });
 }
 
+for (const [output, text] of [
+  ['.', null], ['...', null], [' . ', null], ['?!', null], ['[BLANK_AUDIO] .', null],
+  ['Ok.', 'Ok.'], ['7', '7'], ['No.', 'No.'], ['Привет.', 'Привет.'], ['こんにちは', 'こんにちは']
+]) {
+  PROGRAMS[`print ${output}`] = `process.stdout.write(${JSON.stringify(` ${output}\n`)});`;
+  test(`speech program output ${JSON.stringify(output)} with ${text ? 'a letter or digit is a text kept whole' : 'no letter or digit is silence'}`,
+    { timeout: 60000 }, async t => {
+      const f = await gatewayFixture(t, { program: `print ${output}` });
+      await f.send(discordMessage(f.library, f.parent, '102'));
+      await f.finished('102');
+      assert.deepEqual(f.result('102').map(saved => saved.text ?? saved.result), [text ?? 'empty']);
+      assert.deepEqual(f.repliesTo('102'), [text ? `Automatic transcript of this voice message:\n> ${text}` : plainReply('no speech was heard in it')]);
+      assert.deepEqual(f.offered(), text ? ['102'] : []);
+      if (text) assert.ok(f.events[0].content.endsWith(`\n\n${text}`), f.events[0].content);
+    });
+}
+
 test('a program that ignores the first signal ends its job only when it exits, while the result is saved at the deadline',
   { timeout: 60000 }, async t => {
     const f = await gatewayFixture(t, { program: 'stubbornOnce' });
