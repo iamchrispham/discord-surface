@@ -60,8 +60,10 @@ async function extendRetryAfter(response, error) {
 
 async function sendDiscordMessage({ token, channelId, content, nonce, signal, timeoutMs = RECOVERY_LIMITS.timeoutMs,
   fetchImpl = globalThis.fetch, messageReference = null, allowedMentions = { parse: [] }, agentAttachment = null, fileAttachments = null,
-  components = null, readErrorCode = false, onRateLimit = null }) {
+  components = null, readErrorCode = false, onRateLimit: rateLimitCallback = null }) {
   if (typeof fetchImpl !== 'function') throw Object.assign(new Error('Discord message fetch is unavailable'), { outcome: 'not_sent' });
+  // A callback that throws must not replace the 429 or stop its body being read and cancelled.
+  const onRateLimit = rateLimitCallback && ((error, response) => { try { rateLimitCallback(error, response); } catch {} });
   if (signal?.aborted) throw Object.assign(new Error('Discord message send stopped before request'), { outcome: 'not_sent' });
   if (agentAttachment !== null && (!Buffer.isBuffer(agentAttachment) || agentAttachment.length === 0 || agentAttachment.length > AGENT_ATTACHMENT_MAX_BYTES)) {
     throw Object.assign(new Error('agent attachment is outside the bounded wire limit'), { outcome: 'not_sent' });
