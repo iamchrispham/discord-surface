@@ -15,6 +15,8 @@ const { downloadVoiceAudio } = require('./download');
 const { transcribeFile } = require('./run');
 
 const CHECK_RETRY_MS = 60_000;
+const SAVE_TRIES = 3;
+const SAVE_RETRY_MS = 2000;
 const OUT_OF_TIME = Symbol('voice transcription deadline');
 const errorText = error => caughtText(error).slice(0, 200);
 
@@ -31,13 +33,24 @@ async function readAudioAgain(rest, job, signal) {
 // text is saved only once the first try of every part of its quote has ended, so the quote comes before the hand-over.
 function createVoiceTranscriber({ state, rest, controllers, track, stopping, quote, onResult, logger = () => {} }) {
   const queued = new Map();
+  const saving = new Set();
   let active = null;
   let firstCheck = true;
 
-  function finish(job, result) {
+  // A save that fails, as when another process holds the store past its busy wait, is tried again a few times while
+  // the next check leaves the note alone. After the last try the next check finds the note with no result.
+  function finish(job, result, tries = 1) {
     let saved = false;
     try { saved = recordVoiceTranscript(state, job.id, result, MESSAGE_STATES.ACCEPTED); }
-    catch (error) { logger(`Voice message ${job.id} result was not saved: ${errorText(error)}`); }
+    catch (error) {
+      logger(`Voice message ${job.id} result was not saved: ${errorText(error)}`);
+      if (tries < SAVE_TRIES && !stopping()) {
+        saving.add(job.id);
+        scheduleTimeout('voice result save retry', () => finish(job, result, tries + 1), SAVE_RETRY_MS, logger).unref?.();
+        return;
+      }
+    }
+    saving.delete(job.id);
     if (saved) onResult(job);
   }
 
@@ -102,7 +115,9 @@ function createVoiceTranscriber({ state, rest, controllers, track, stopping, quo
       return now + CHECK_RETRY_MS;
     }
     for (const message of pending) {
-      if (!queued.has(message.id) && active?.id !== message.id) queued.set(message.id, { ...message, taken: firstCheck });
+      if (!queued.has(message.id) && active?.id !== message.id && !saving.has(message.id)) {
+        queued.set(message.id, { ...message, taken: firstCheck });
+      }
     }
     firstCheck = false;
     let next = Infinity;

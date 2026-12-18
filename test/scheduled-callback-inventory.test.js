@@ -266,6 +266,7 @@ const GUARDED_SITES = {
   'operator Town Hall order deadline': 'the owner queue rechecks durable messages when the copy window ends',
   'voice transcription deadline': 'saves out of time and aborts its own job, or ends its wait for a quote; a note left with no result is queued by the next check',
   'voice program kill grace': 'only signals its own child that has not exited',
+  'voice result save retry': 'tries one save of a finished result again; after the last try the next check finds the note with no result',
   'Claude startup recheck': 'only resolves the startup wait, and the start that awaits it reports its own errors',
   'Discord Gateway bot user ID save': 'a failed metadata write leaves message custody intact and can retry on the next connection',
   'Discord Gateway disconnected report': 'records observation only and catches its own database write',
