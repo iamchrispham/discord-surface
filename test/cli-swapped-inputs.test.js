@@ -326,6 +326,8 @@ const PATH_FLAG_READS = {
   'request-file': { tests: [[SELF, 'a decision request swapped for a FIFO before its open is refused without waiting for a writer']] },
   'secret-file': { tests: [[SELF, 'a Discord secret file swapped for a FIFO after its check is refused without waiting for a writer']] },
   'session-file': { tests: [[SELF, PROOF_READER_TEST]] },
+  'speech-prompt-file': { tests: [['test/voice-message-transcript.test.js',
+    'a speech prompt file swapped for a FIFO fails the recording without waiting for a writer']] },
   'target-file': { tests: [[SELF, 'agent-send refuses a target file swapped for a FIFO after its check without waiting for a writer']] },
   'text-file': {
     tests: [

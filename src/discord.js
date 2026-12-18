@@ -74,6 +74,8 @@ const { RECOVERY_POLICIES } = require('./discord/recovery-policy');
 const { createNotSubmittedFollowUp } = require('./discord/not-submitted-follow-up');
 const { createPickupOverdueReply } = require('./discord/pickup-overdue-reply');
 const { createVoiceMessageReply } = require('./discord/voice-message-reply');
+const { createVoiceTranscriber } = require('./voice-transcript/queue');
+const { VOICE_RESULTS } = require('./voice-transcript/types');
 const { readNoticeHistory } = require('./discord/notice-history');
 const { retryPendingThread } = require('./discord/pending-thread-retry');
 const { readPendingHandoffChannels, readBindings, readOrdinaryBinding } = require('./discord/recovery-poll-reads');
@@ -520,6 +522,27 @@ class DiscordGateway {
       send: (message, notice) => this.sendTransportReceipt(message, notice),
       canSend: () => this.canSendDeliveryNotice(),
       track: work => {
+        this.inFlight.add(work);
+        work.finally(() => this.inFlight.delete(work));
+      },
+      logger: line => this.logger(line)
+    });
+    this.voiceTranscriber = createVoiceTranscriber({
+      state,
+      rest: () => this.client.rest,
+      controllers: this.controllers,
+      track: work => {
+        this.inFlight.add(work);
+        work.finally(() => this.inFlight.delete(work));
+      },
+      stopping: () => this.stopping,
+      quote: (job, text) => this.voiceMessageReply.postFirst({ discordId: job.id, channelId: job.channelId,
+        deliveryChannelId: job.deliveryChannelId, result: VOICE_RESULTS.TEXT, text, refusedAt: Date.now() }),
+      // The plain reply is started before the pass that hands the message over or lets later ones go.
+      onResult: ({ channelId }) => {
+        this.voiceMessageReply.check(Date.now());
+        const pass = () => this.reconcilePending(undefined, { allowPaused: true, readyOnly: true, channelIds: [channelId] });
+        const work = pass().catch(error => this.recoveryHandoff.retry(`voice message pass ${channelId}`, pass, error));
         this.inFlight.add(work);
         work.finally(() => this.inFlight.delete(work));
       },
