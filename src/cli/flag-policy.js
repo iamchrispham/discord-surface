@@ -71,6 +71,7 @@ const COMMAND_FLAGS = Object.freeze({
   unbind: ['channel-id'],
   status: ['all', 'message-id'],
   'compact-store': ['swap'],
+  'verify-store': [],
   mcp: ['provider'],
   'peer-result': ['provider', 'correlation-id'],
   recover: RECOVER_FLAGS.restart,
