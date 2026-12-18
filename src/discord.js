@@ -24,6 +24,7 @@ const { CLAUDE_ENDPOINT_UNAVAILABLE_PREFIX } = require('./ordinary/constants');
 const { conductorMarkerMatches } = require('./topic');
 const { discordAttachmentInputs } = require('./attachments');
 const { captureForwarded } = require('./forwarded-message');
+const { voiceMessageFromDiscordMessage } = require('./voice-message');
 const { readForwardedPage } = require('./discord/forwarded-history');
 const { openRegularFile, readDirectPostFileSnapshot } = require('./direct-post-file');
 const { assertPublicThread, autoEnrollmentCutoff, discordIdAt, enrollPublicThread, historyPermission, isAfterAutoEnrollmentCutoff, isAutoEnrollableThread, isConfirmedThreadMismatch, recoverThread, ThreadQualificationError, threadRefusalReason } = require('./discord/thread-enrollment');
@@ -72,6 +73,7 @@ const { createAnswerNoticeScheduler } = require('./discord/answer-notice-schedul
 const { RECOVERY_POLICIES } = require('./discord/recovery-policy');
 const { createNotSubmittedFollowUp } = require('./discord/not-submitted-follow-up');
 const { createPickupOverdueReply } = require('./discord/pickup-overdue-reply');
+const { createVoiceMessageReply } = require('./discord/voice-message-reply');
 const { readNoticeHistory } = require('./discord/notice-history');
 const { retryPendingThread } = require('./discord/pending-thread-retry');
 const { readPendingHandoffChannels, readBindings, readOrdinaryBinding } = require('./discord/recovery-poll-reads');
@@ -224,6 +226,7 @@ function readSecret(secretFile) {
 
 function eventToInput(message) {
   const forwarded = captureForwarded(message);
+  const voiceMessage = voiceMessageFromDiscordMessage(message);
   return {
     id: message.id,
     type: message.type,
@@ -234,7 +237,8 @@ function eventToInput(message) {
     content: message.content,
     attachments: discordAttachmentInputs(message.attachments),
     nonce: message.nonce == null ? null : String(message.nonce),
-    ...(forwarded ? { forwarded } : {})
+    ...(forwarded ? { forwarded } : {}),
+    ...(voiceMessage ? { voiceMessage } : {})
   };
 }
 
@@ -503,6 +507,16 @@ class DiscordGateway {
         work.finally(() => this.inFlight.delete(work));
       },
       wakeBy: at => this.acknowledgments?.wakeBy(at),
+      logger: line => this.logger(line)
+    });
+    this.voiceMessageReply = createVoiceMessageReply({
+      state,
+      send: (message, notice) => this.sendTransportReceipt(message, notice),
+      canSend: () => this.canSendDeliveryNotice(),
+      track: work => {
+        this.inFlight.add(work);
+        work.finally(() => this.inFlight.delete(work));
+      },
       logger: line => this.logger(line)
     });
     this.decisionConsumer = createDecisionConsumer({
