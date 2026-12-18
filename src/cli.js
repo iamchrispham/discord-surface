@@ -589,9 +589,13 @@ async function main() {
       if (process.env.DISCORD_SURFACE_PROVISION_LOCK_HELD !== '1') throw new Error(`handoff-run is internal; use ${printedCommand('handoff')} so the singleton lock is held`);
       return handoffInternal(args);
     case 'start': return start(args);
-    case 'run':
+    case 'run': {
       if (process.env.DISCORD_SURFACE_LOCK_HELD !== '1') throw new Error(`run is internal; use ${printedCommand('start')} so the singleton lock is held`);
-      return runRuntime(args, { storeChecked: process.env.DISCORD_SURFACE_STORE_CHECKED === '1' });
+      const storeChecked = process.env.DISCORD_SURFACE_STORE_CHECKED === '1';
+      // Read once: nothing the runtime starts may inherit it.
+      delete process.env.DISCORD_SURFACE_STORE_CHECKED;
+      return runRuntime(args, { storeChecked });
+    }
     case 'stop': return stop(args);
     case 'claude-channel': return claudeChannel(args);
     case 'claude-monitor': return claudeMonitor(args);
