@@ -1701,8 +1701,12 @@ stored link expires, unless its deadline has passed; that read and the download 
 One final result is saved per message, in a `voice-transcript` receipt: `text` with the text, `empty`
 for silence, only whitespace or only markers in square brackets or parentheses such as
 `[BLANK_AUDIO]`, `failed` with a short cause, or `out-of-time`, saved at the deadline itself when no
-text is in hand then. A text with words is kept whole, its markers included. A result that comes after
-one was saved is discarded. A stop saves no result, so the message stays waiting.
+text is in hand then. A text with words is kept whole, its markers included. A text whose JSON form is
+over 16,000 characters is `too-long` instead: the session listener takes at most 20,000 for a whole
+event, the smallest limit of any hand-over, and a text cut short could lose its last condition. It gets
+the plain reply that names length, no quote and no hand-over. A result that comes after one was saved
+is discarded. A save that fails is tried twice more, two seconds apart, while the check leaves the note
+alone. A stop saves no result, so the message stays waiting.
 
 `claimDispatch` hands a voice message to a session only once its result is `text`; until then the
 message stays `accepted` and holds its owner's later messages as any accepted message does. Any other
