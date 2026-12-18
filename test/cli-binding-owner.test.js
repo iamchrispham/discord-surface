@@ -26,6 +26,7 @@ const REQUIRES = [
   { specifier: '../discord', names: ['readSecret', 'requireInstalled', 'waitForRecoveryOperation'] },
   { specifier: '../discord/thread-enrollment', names: ['enrollPublicThread'] },
   { specifier: '../discord/history-access', names: ['readAdoptionCutoff'] },
+  { specifier: '../discord/rate-limit-wait', names: ['withRateLimitWait'] },
   { specifier: '../discord/handoff-fence', names: ['assertOrdinaryIntakeRange', 'assertHandoffIntakeCoverage'] },
   { specifier: './handoff-fence-command', names: ['createFenceCommand'] },
   { specifier: '../ordinary-codex', names: ['resolveExistingChannel'] },
