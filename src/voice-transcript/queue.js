@@ -49,10 +49,10 @@ function createVoiceTranscriber({ state, rest, controllers, track, stopping, quo
     let reachDeadline;
     const deadline = new Promise(resolve => { reachDeadline = resolve; });
     // At the deadline a job with no result yet is out of time, saved then, though it ends only once its program has
-    // exited. A job holding a text stops waiting for its quote's first try and saves the text.
+    // exited. A job holding a text stops waiting for its quote's first try and saves the text. One a stop ended saves nothing.
     const timer = scheduleTimeout('voice transcription deadline', () => {
       reachDeadline();
-      if (result) return;
+      if (result || controller.signal.aborted) return;
       controller.abort(OUT_OF_TIME);
       finish(job, { result: VOICE_RESULTS.OUT_OF_TIME });
     }, Math.max(0, job.deadlineAt - Date.now()), logger);

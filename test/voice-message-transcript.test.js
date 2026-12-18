@@ -666,3 +666,26 @@ test('a text ready while Discord cannot be reached is handed over at once and it
     await f.advance(f.at() + 65);
     assert.deepEqual([f.offered(), f.repliesTo('102')], [['102'], [QUOTE]]);
   });
+
+test('a Gateway stopped just before the deadline saves nothing while its program exits, and the next start records out of time',
+  { timeout: 60000 }, async t => {
+    const f = await gatewayFixture(t, { program: 'stubbornOnce' });
+    const voice = discordMessage(f.library, f.parent, '102');
+    await f.send(voice);
+    await until(() => f.engineLog().includes('start'), 'the speech program to start');
+    await f.advance(44);
+    const stopping = f.stop();
+    await until(() => f.engineLog().includes('term'), 'the speech program to be signalled');
+    while (f.at() < 46) {
+      t.mock.timers.tick(250);
+      await flush();
+    }
+    await stopping;
+    assert.deepEqual(f.result('102'), [], 'a result was saved during the shutdown');
+    f.pages.set(PARENT, [voice]);
+    await f.startAgain();
+    await f.finished('102');
+    await f.advance(f.at() + 5);
+    assert.deepEqual([f.result('102').map(saved => saved.result), f.offered(), f.repliesTo('102')],
+      [['out-of-time'], [], [plainReply('the speech engine took too long')]]);
+  });
