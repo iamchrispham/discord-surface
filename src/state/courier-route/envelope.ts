@@ -9,6 +9,9 @@ import type {
   CourierRoute,
   CourierSource
 } from './types';
+const { sessionAttachments } = require('../../../src/voice-message') as {
+  sessionAttachments<T>(message: { attachments?: readonly T[] | null }): readonly T[];
+};
 
 export class CourierPromptLimitError extends Error {}
 
@@ -48,7 +51,7 @@ function sourceFor(message: CourierMessage): CourierSource {
     authorId: message.authorId || '',
     isBot: false,
     content: message.content,
-    attachments: [...(message.attachments || [])]
+    attachments: [...sessionAttachments(message)]
   };
 }
 

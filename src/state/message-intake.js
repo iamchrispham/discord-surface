@@ -7,6 +7,7 @@ const { normalizeAttachments } = require('../attachments');
 const { serializeReplyContext } = require('../reply-context');
 const { hasForwardedMaterial, normalizeForwardedMessage, serializeForwardedMessage } = require('../forwarded-message');
 const { voiceMessageRecord } = require('../voice-message');
+const { earlierVoiceRefusal } = require('../voice-transcript/store');
 const { THREAD_STATES, THREAD_INTAKE_REASONS, THREAD_RECEIPT_KINDS } = require('./thread-enrollment');
 const { intakeCutoffDecision } = require('./intake');
 const { MESSAGE_SET_ASIDE, readMessageForWork } = require('./unreadable-message');
@@ -327,8 +328,10 @@ function createMessageIntakeHandlers({
         });
         return this.reject(cutoffReason);
       }
-      const voiceMessage = voiceMessageRecord(event, attachments);
-      if (voiceMessage) {
+      let voiceMessage = voiceMessageRecord(event, attachments, this.speechEngine);
+      const refusedBefore = voiceMessage && earlierVoiceRefusal(this, authorityChannelId, event.id);
+      if (refusedBefore) voiceMessage = { ...voiceMessage, noTranscript: refusedBefore };
+      if (voiceMessage?.noTranscript) {
         this.receipt(null, 'intake-rejected', {
           discordId: event.id, channelId: authorityChannelId,
           ...(enrollment ? { deliveryChannelId: event.channelId } : {}),
@@ -449,6 +452,7 @@ function createMessageIntakeHandlers({
         ...(enrollment ? { deliveryChannelId: event.channelId } : {}),
         conductorId: binding.conductorId, generation: binding.generation,
         ...(!event.isBot && !agent && !notice ? { ...acceptedReplyContext(event), ...acceptedForwarded(forwarded) } : {}),
+        ...(voiceMessage ? { voiceMessage: { ...voiceMessage, deadlineAt: Date.now() + this.speechEngine.timeLimitSecs * 1000 } } : {}),
         ...(townHallSource ? { operatorTownHall: townHallSource } : {}),
         readiness: ready && (!enrollment || enrollment.state === THREAD_STATES.READY) ? 'ready' : 'pending'
       });

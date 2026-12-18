@@ -1,7 +1,8 @@
 'use strict';
 
 const { discordNonce } = require('../state');
-const { VOICE_MESSAGE_INTAKE_REASON } = require('../voice-message');
+const { VOICE_MESSAGE_INTAKE_REASON, VOICE_NO_TRANSCRIPT } = require('../voice-message');
+const { VOICE_TRANSCRIPT_RECEIPT } = require('../voice-transcript/types');
 const { INTAKE_REJECTED } = require('./intake-rejection');
 
 // Five tries a minute apart inside ten minutes of the refusal, the pickup overdue reply's bounds.
@@ -19,13 +20,13 @@ function detailOf(row) {
   try { return JSON.parse(row.detail); } catch { return null; }
 }
 
-// Voice refusals, intake's and Town Hall's, saved after the cursor and inside the window, with the newest receipt id as the
-// next cursor. The first read, with no cursor, is the only one that scans the whole table.
+// Voice refusals, intake's and Town Hall's, and final transcription results, saved after the cursor and inside the window,
+// with the newest receipt id as the next cursor. The first read, with no cursor, is the only one that scans the whole table.
 function readVoiceRefusals(state, after, now = Date.now()) {
   const latest = Number(state.db.prepare('SELECT MAX(id) AS latest FROM receipts').get().latest ?? 0);
-  const refusals = state.db.prepare(`SELECT detail, created_at FROM receipts WHERE id>? AND id<=? AND kind IN (?, ?)
-    AND json_valid(detail) AND (kind=? OR json_extract(detail, '$.reason')=?) AND created_at>? ORDER BY id`)
-    .all(after ?? 0, latest, INTAKE_REJECTED, VOICE_REPLY_RECEIPTS.TOWN_HALL, VOICE_REPLY_RECEIPTS.TOWN_HALL,
+  const refusals = state.db.prepare(`SELECT detail, created_at FROM receipts WHERE id>? AND id<=? AND kind IN (?, ?, ?)
+    AND json_valid(detail) AND (kind<>? OR json_extract(detail, '$.reason')=?) AND created_at>? ORDER BY id`)
+    .all(after ?? 0, latest, INTAKE_REJECTED, VOICE_REPLY_RECEIPTS.TOWN_HALL, VOICE_TRANSCRIPT_RECEIPT, INTAKE_REJECTED,
       VOICE_MESSAGE_INTAKE_REASON, new Date(now - VOICE_REPLY_WINDOW_MS).toISOString())
     .map(row => ({ ...detailOf(row), refusedAt: Date.parse(row.created_at) }))
     .filter(refusal => typeof refusal.discordId === 'string' && typeof refusal.channelId === 'string');
@@ -41,9 +42,13 @@ function notPosted(receipt) {
   return receipt.kind === VOICE_REPLY_RECEIPTS.OUTCOME && NOT_POSTED_OUTCOMES.includes(detailOf(receipt)?.outcome);
 }
 
-// Town Hall is not an intake channel, so its voice message gets its own record with the facts intake keeps.
+const posted = receipt => receipt.kind === VOICE_REPLY_RECEIPTS.OUTCOME && detailOf(receipt)?.outcome === 'sent';
+
+// Town Hall is not an intake channel, so its voice message gets its own record with the facts intake keeps. Town Hall
+// transcribes nothing, which the reply says when a speech engine is set up.
 function recordTownHallVoiceMessage(state, { id, channelId, voiceMessage }) {
-  state.receipt(null, VOICE_REPLY_RECEIPTS.TOWN_HALL, { discordId: id, channelId, townHall: true, voiceMessage });
+  state.receipt(null, VOICE_REPLY_RECEIPTS.TOWN_HALL, { discordId: id, channelId, townHall: true,
+    voiceMessage: state.speechEngine ? { ...voiceMessage, noTranscript: VOICE_NO_TRANSCRIPT.TOWN_HALL } : voiceMessage });
 }
 
 // The reply is about the note, not a session: any active binding of its channel may post it, and Town Hall while it stays
@@ -53,23 +58,27 @@ function voiceReplyOwed(state, refusal) {
   return Boolean(state.getBinding(refusal.channelId)?.active);
 }
 
-// The earlier tries are read in the transaction that saves the attempt, and the attempt is saved before any post.
-function beginVoiceMessageReply(state, refusal, { now = Date.now(), retryGapMs }) {
+// The earlier tries are read in the transaction that saves the attempt, and the attempt is saved before any post. A reply
+// in several parts posts them in order, one nonce each, and five failed tries end it.
+function beginVoiceMessageReply(state, refusal, { now = Date.now(), retryGapMs, parts = 1 }) {
   return state.transaction(() => {
     if (now - refusal.refusedAt >= VOICE_REPLY_WINDOW_MS || !voiceReplyOwed(state, refusal)) return { started: false };
     const replies = replyReceipts(state, refusal.discordId);
     const previous = replies.at(-1);
-    if (previous && !notPosted(previous)) return { started: false };
-    if (replies.filter(receipt => receipt.kind === VOICE_REPLY_RECEIPTS.ATTEMPT).length >= VOICE_REPLY_TRIES) return { started: false };
-    const retryAt = previous ? Date.parse(previous.created_at) + retryGapMs : now;
+    const part = replies.filter(posted).length;
+    if (part >= parts || (previous && !notPosted(previous) && !posted(previous))) return { started: false };
+    if (replies.filter(receipt => receipt.kind === VOICE_REPLY_RECEIPTS.ATTEMPT).length - part >= VOICE_REPLY_TRIES) {
+      return { started: false };
+    }
+    const retryAt = previous && notPosted(previous) ? Date.parse(previous.created_at) + retryGapMs : now;
     if (now < retryAt) return { started: false, dueAt: retryAt };
-    const nonce = discordNonce(`voice-message:${refusal.discordId}`);
+    const nonce = discordNonce(`voice-message:${refusal.discordId}${part ? `:${part}` : ''}`);
     state.receipt(null, VOICE_REPLY_RECEIPTS.ATTEMPT, {
       discordId: refusal.discordId, channelId: refusal.channelId,
-      ...(refusal.deliveryChannelId ? { deliveryChannelId: refusal.deliveryChannelId } : {}), nonce
+      ...(refusal.deliveryChannelId ? { deliveryChannelId: refusal.deliveryChannelId } : {}), nonce, ...(part ? { part } : {})
     });
     const attemptId = Number(state.db.prepare('SELECT last_insert_rowid() AS id').get().id);
-    return { started: true, attemptId, nonce };
+    return { started: true, attemptId, nonce, part };
   });
 }
 

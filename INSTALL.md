@@ -102,6 +102,29 @@ node /absolute-prefix/node_modules/discord-surface/src/cli.js configure \
 
 The secret file contains `DISCORD_TOKEN=...`. Provision it securely, never echo it or include it in a transcript. The placeholders above must come from the intended deployment, not from an example host.
 
+### Voice messages (optional speech engine)
+
+Without a speech engine, a voice message the operator sends gets a short reply asking for text, and no session receives it. To have voice messages turned into text on this machine, install two programs and one model file, then name them in the configuration:
+
+- a decoder: `ffmpeg`, which turns Discord's Ogg Opus recording into 16 kHz mono WAV;
+- a speech program: `whisper-cli` from whisper.cpp (on macOS, `brew install ffmpeg whisper-cpp`);
+- a whisper.cpp model file, for example `ggml-large-v3-turbo.bin` (about 1.6 GB), downloaded from the whisper.cpp model list.
+
+```sh
+node /absolute-prefix/node_modules/discord-surface/src/cli.js configure \
+  --state-dir "$HOME/.config/discord-surface" \
+  --guild-id DISCORD_GUILD_ID --operator-id DISCORD_USER_ID --secret-file /absolute/path/to/discord.env \
+  --speech-decoder /absolute/path/to/ffmpeg --speech-program /absolute/path/to/whisper-cli \
+  --speech-model /absolute/path/to/ggml-large-v3-turbo.bin \
+  --speech-prompt-file /absolute/path/to/names.txt
+```
+
+`--speech-prompt-file` is optional: a short text file of names and terms that are hard to hear, handed to the speech program as its prompt (its first 4096 bytes are read for each recording). `--speech-time-limit SECONDS` (default 45) covers the wait behind another recording, the download, both programs and the wait for the first try of the quote, and a text ready inside the limit stops waiting for the quote when it passes. Saving the result comes after that: a save that fails because the store is busy is tried three times, two seconds apart, so a text can be saved a few seconds past the limit. If every try fails the result is dropped, and past the limit the note is then recorded as out of time. `--speech-max-seconds SECONDS` (default 300) is the longest recording taken, and a recording whose text is too long to hand to the session whole gets the plain reply instead of a quote. `--speech-engine none` removes the section. `status` shows the saved section under `config.speechEngine`.
+
+The Gateway checks the three paths (and the prompt file, when named) when it starts. If one is missing, it logs `Speech engine is not set up: its <name> file does not exist` and answers every voice message as if no engine were set up. Restart the Gateway after changing the section.
+
+Recordings are read from Discord's own file hosts into a private temporary folder that is removed after each recording. They are never sent anywhere else. The text they become does leave the machine: it is posted in Discord as the quote and handed to the session, and so to the model that answers it. Measure the engine on the host before relying on it: names and numbers in the operator's voice, a silent clip, and how long a typical note takes against the time limit.
+
 ## Attach the existing native owner
 
 Use the provider-specific ordinary-session sections in [README.md](README.md). Run binding commands inside the existing session's own native command context. Do not manufacture caller environment variables.
