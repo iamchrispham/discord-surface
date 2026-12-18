@@ -14,7 +14,9 @@ function speechEngineFlags(args) {
   if (args['speech-engine'] === 'none') return 'none';
   if (![...Object.values(PATHS), ...Object.values(SECONDS)].some(flag => args[flag] !== undefined)) return undefined;
   const section = {};
-  for (const [key, flag] of Object.entries(PATHS)) if (typeof args[flag] === 'string') section[key] = path.resolve(args[flag]);
+  for (const [key, flag] of Object.entries(PATHS)) {
+    if (args[flag] !== undefined) section[key] = typeof args[flag] === 'string' && args[flag] !== '' ? path.resolve(args[flag]) : null;
+  }
   for (const [key, flag] of Object.entries(SECONDS)) {
     if (args[flag] !== undefined) section[key] = typeof args[flag] === 'string' && args[flag] !== '' ? Number(args[flag]) : NaN;
   }
