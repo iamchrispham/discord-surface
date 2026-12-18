@@ -60,7 +60,7 @@ async function extendRetryAfter(response, error) {
 
 async function sendDiscordMessage({ token, channelId, content, nonce, signal, timeoutMs = RECOVERY_LIMITS.timeoutMs,
   fetchImpl = globalThis.fetch, messageReference = null, allowedMentions = { parse: [] }, agentAttachment = null, fileAttachments = null,
-  components = null, readErrorCode = false }) {
+  components = null, readErrorCode = false, onRateLimit = null }) {
   if (typeof fetchImpl !== 'function') throw Object.assign(new Error('Discord message fetch is unavailable'), { outcome: 'not_sent' });
   if (signal?.aborted) throw Object.assign(new Error('Discord message send stopped before request'), { outcome: 'not_sent' });
   if (agentAttachment !== null && (!Buffer.isBuffer(agentAttachment) || agentAttachment.length === 0 || agentAttachment.length > AGENT_ATTACHMENT_MAX_BYTES)) {
@@ -128,6 +128,7 @@ async function sendDiscordMessage({ token, channelId, content, nonce, signal, ti
       const error = discordResponseError(response, 'Discord direct post request rejected');
       if (error.status === 429) {
         rateLimitError = error;
+        onRateLimit?.(error, response);
         await extendRetryAfter(response, error);
       } else {
         error.outcome = [400, 401, 403, 404].includes(error.status) ? 'not_sent' : 'unknown';

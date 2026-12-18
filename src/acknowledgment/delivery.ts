@@ -134,6 +134,12 @@ export function createAcknowledgmentDelivery({ state, send }: { state: Acknowled
           outcome(id, ACK_OUTCOMES.STALE, { error: failureText(error).slice(0, 200) });
           return;
         }
+        const heldUntil = property(error, 'heldUntil');
+        if (typeof heldUntil === 'number') {
+          const held = { error: failureText(error).slice(0, 200), held: true, firstAttemptAt, retryAfterMs: Math.max(0, heldUntil - Date.now()) };
+          outcome(id, ACK_OUTCOMES.UNKNOWN, pastRetryWindow(firstAttemptAt, heldUntil) ? { ...held, ...expired(true) } : { ...held, retryAt: heldUntil });
+          return;
+        }
         const status = acknowledgmentFailureStatus(error);
         const detail: Record<string, unknown> = { error: failureText(error).slice(0, 200) };
         if (status !== null) detail.status = status;
