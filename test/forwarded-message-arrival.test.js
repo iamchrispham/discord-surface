@@ -185,43 +185,82 @@ test('a forward read by the catch-up keeps its text from the page while it waits
   assertArrivalText(stored(f.state.dbPath, '202'));
 });
 
-// A library channel whose page read is the library's own call, with every REST request recorded in order.
-function historyHarness(t, rows) {
+// A library channel whose page read is the library's own call. A single-message read answers with Discord's own row
+// unless `answers` replaces it, and every REST request is recorded in order.
+function historyHarness(t, rows, answers = new Map()) {
   const f = threadFixture(t);
   f.ready();
   const client = libraryClient(t);
   const requests = [];
+  const page = { rows };
   for (const method of ['get', 'put', 'post', 'patch', 'delete']) {
     client.rest[method] = async (route, options) => {
       requests.push([method, route, options?.query ? String(options.query) : null]);
-      if (method === 'get' && route === '/channels/1000/messages') return structuredClone(rows);
       if (method === 'put') return undefined;
+      if (method === 'get' && route === '/channels/1000/messages') return structuredClone(page.rows);
+      const single = method === 'get' && /^\/channels\/1000\/messages\/(\d+)$/.exec(route);
+      if (single && answers.has(single[1])) return answers.get(single[1])(options);
+      const row = single && page.rows.find(candidate => candidate.id === single[1]);
+      if (row) return structuredClone(row);
       throw new Error('offline');
     };
   }
   f.channels.set('1000', libraryChannel(client, { ...f.parent, messages: undefined }));
-  return { f, requests };
+  return { f, client, requests, page };
 }
 
 async function recoverParent(f) {
   const recovery = await f.gateway.recoverTransport('reconnect', f.gateway.lifecycleEpoch, ['1000']);
-  assert.equal(recovery.ready, true);
   await Promise.all([...f.gateway.inFlight]);
   await f.gateway.reconcilePending(new Date().toISOString(), { allowPaused: true, readyOnly: true });
   await f.gateway.consumer.waitForNativeWork();
   await f.gateway.consumer.waitForReceipts();
+  return recovery;
 }
 
-test('accepted limit: a forward read in the same catch-up page as its since-edited source carries the edited text', { timeout: 10000 }, async t => {
+const singleReads = requests => requests.filter(([method, route]) => method === 'get' && /^\/channels\/1000\/messages\/\d+$/.test(route));
+const SOURCE = { message_id: '3600', channel_id: '700', guild_id: '8000' };
+const DRAFT_ATTACHMENT = { id: '491', filename: 'withdrawn.png', size: 1024, content_type: 'image/png', url: 'https://example.test/withdrawn.png' };
+
+test('two forwards of two revisions of one cached source in one catch-up page each carry their own revision', { timeout: 10000 }, async t => {
+  const draft = forwardRow('3700', '1000', 'guild', 'operator', SOURCE, ['withdrawn draft']);
+  draft.message_snapshots[0].message.attachments = [DRAFT_ATTACHMENT];
+  const final = forwardRow('3701', '1000', 'guild', 'operator', SOURCE, ['final text']);
+  final.message_snapshots[0].message.edited_timestamp = new Date(60000).toISOString();
+  const { f, client, requests } = historyHarness(t, [final, draft]);
+  libraryChannel(client, { id: '700', guildId: '8000' });
+  assert.equal((await recoverParent(f)).ready, true);
+  const draftSaved = stored(f.state.dbPath, '3700');
+  const finalSaved = stored(f.state.dbPath, '3701');
+  for (const saved of [draftSaved.receipt, draftSaved.reopened, forwardedPayload(draftSaved.prompt)]) {
+    assert.equal(saved.content, 'withdrawn draft');
+    assert.deepEqual(saved.attachments.map(attachment => attachment.filename), ['withdrawn.png']);
+  }
+  for (const saved of [finalSaved.receipt, finalSaved.reopened, forwardedPayload(finalSaved.prompt)]) {
+    assert.equal(saved.content, 'final text');
+    assert.deepEqual(saved.attachments, []);
+  }
+  assert.equal(singleReads(requests).length, 2);
+});
+
+test('a forward read in the same catch-up page as its since-edited source carries the forwarded text', { timeout: 10000 }, async t => {
   const { f } = historyHarness(t, [
     forwardRow('3700', '1000', 'guild', 'operator', { message_id: '3600', channel_id: '1000' }, [AT_ARRIVAL]),
     sourceEdit('3600', '1000', 'guild')
   ]);
-  await recoverParent(f);
+  assert.equal((await recoverParent(f)).ready, true);
   assert.equal(f.state.getMessage('3600'), null);
-  const saved = stored(f.state.dbPath, '3700');
-  assert.equal(saved.receipt.content, EDITED);
-  assert.equal(forwardedPayload(saved.prompt).content, EDITED);
+  assertArrivalText(stored(f.state.dbPath, '3700'));
+});
+
+test('a catch-up page makes one extra request per forward and none without one', { timeout: 10000 }, async t => {
+  const plain = { ...BODY, id: '3699', channel_id: '1000', guild_id: 'guild', author: author('operator'), content: 'plain' };
+  const forwards = ['3700', '3701', '3702'].map(id => forwardRow(id, '1000', 'guild', 'operator', SOURCE, [`text ${id}`]));
+  const { f, requests } = historyHarness(t, [plain, ...forwards]);
+  assert.equal((await recoverParent(f)).ready, true);
+  assert.deepEqual(singleReads(requests).map(([, route]) => route),
+    ['/channels/1000/messages/3700', '/channels/1000/messages/3701', '/channels/1000/messages/3702']);
+  assert.deepEqual(f.dispatched.map(message => message.id), ['3699', '3700', '3701', '3702']);
 });
 
 test('a catch-up page with no forward makes the same requests in the same order as main', { timeout: 10000 }, async t => {
@@ -230,6 +269,70 @@ test('a catch-up page with no forward makes the same requests in the same order 
   await recoverParent(f);
   assert.deepEqual(f.dispatched.map(message => message.id), ['3801', '3802']);
   assert.deepEqual(requests, EXPECTED_PLAIN_PAGE_REQUESTS);
+});
+
+test('a catch-up forward whose own read fails in a way the catch-up retries is delivered once on the retry', { timeout: 10000 }, async t => {
+  const forward = forwardRow('3700', '1000', 'guild', 'operator', SOURCE, [AT_ARRIVAL]);
+  const answers = new Map([['3700', () => { throw Object.assign(new Error('Service Unavailable'), { status: 503 }); }]]);
+  const { f, requests } = historyHarness(t, [forward], answers);
+  assert.equal((await recoverParent(f)).ready, false);
+  assert.equal(f.state.getMessage('3700'), null);
+  assert.deepEqual(f.dispatched, []);
+  answers.clear();
+  assert.equal((await recoverParent(f)).ready, true);
+  assert.deepEqual(f.dispatched.map(message => message.id), ['3700']);
+  assert.equal(singleReads(requests).length, 2);
+  assertArrivalText(stored(f.state.dbPath, '3700'));
+});
+
+for (const [name, answer] of [
+  ['fails with a server error', () => { throw Object.assign(new Error('Internal Server Error'), { status: 500 }); }],
+  ['answers for another message', () => forwardRow('3999', '1000', 'guild', 'operator', SOURCE, ['other text'])],
+  ['answers with a message that is no forward', () => ({ ...BODY, id: '3700', channel_id: '1000', guild_id: 'guild', author: author('operator'), content: 'plain' })]
+]) {
+  test(`a catch-up forward whose own read ${name} fails the page and is not delivered`, { timeout: 10000 }, async t => {
+    const forward = forwardRow('3700', '1000', 'guild', 'operator', SOURCE, [AT_ARRIVAL]);
+    const { f } = historyHarness(t, [forward], new Map([['3700', answer]]));
+    const recovery = await recoverParent(f);
+    assert.deepEqual({ ready: recovery.ready, state: recovery.state }, { ready: false, state: 'unavailable' });
+    assert.equal(f.state.getMessage('3700'), null);
+    assert.deepEqual(f.dispatched, []);
+    assert.equal(f.state.getIntakeWatermark('1000').state, 'unavailable');
+  });
+}
+
+test('stopping during a catch-up forward read aborts that read and delivers nothing', { timeout: 10000 }, async t => {
+  const forward = forwardRow('3700', '1000', 'guild', 'operator', SOURCE, [AT_ARRIVAL]);
+  const reading = Promise.withResolvers();
+  let aborted = false;
+  const hang = options => new Promise((_resolve, reject) => {
+    options.signal.addEventListener('abort', () => {
+      aborted = true;
+      reject(Object.assign(new Error('The operation was aborted'), { name: 'AbortError' }));
+    }, { once: true });
+    reading.resolve();
+  });
+  const { f } = historyHarness(t, [forward], new Map([['3700', hang]]));
+  const recovering = f.gateway.recoverTransport('reconnect', f.gateway.lifecycleEpoch, ['1000']);
+  await reading.promise;
+  await f.gateway.stop();
+  assert.equal((await recovering).state, 'stopped');
+  assert.equal(aborted, true);
+  assert.equal(f.state.getMessage('3700'), null);
+  assert.deepEqual(f.dispatched, []);
+});
+
+test('a catch-up forward deleted before its own read is refused as empty and the rest of the page is delivered', { timeout: 10000 }, async t => {
+  const plain = { ...BODY, id: '3701', channel_id: '1000', guild_id: 'guild', author: author('operator'), content: 'after the forward' };
+  const forward = forwardRow('3700', '1000', 'guild', 'operator', SOURCE, [AT_ARRIVAL]);
+  const deleted = () => { throw Object.assign(new Error('Unknown Message'), { status: 404, code: 10008 }); };
+  const { f, requests } = historyHarness(t, [forward, plain], new Map([['3700', deleted]]));
+  assert.equal((await recoverParent(f)).ready, true);
+  assert.equal(f.state.getMessage('3700'), null);
+  const rejection = f.state.db.prepare("SELECT detail FROM receipts WHERE kind='intake-rejected' AND json_extract(detail, '$.discordId')='3700'").get();
+  assert.equal(JSON.parse(rejection.detail).reason, 'invalid-event');
+  assert.deepEqual(f.dispatched.map(message => message.id), ['3701']);
+  assert.equal(singleReads(requests).length, 1);
 });
 
 test('a library forward message with several snapshots passes one and counts the others it holds', { timeout: 10000 }, async t => {

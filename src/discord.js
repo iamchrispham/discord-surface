@@ -22,7 +22,8 @@ const { BindingError, DISPATCH_OUTCOMES, MESSAGE_STATES, READINESS, RECOVERY_LIM
 const { CLAUDE_ENDPOINT_UNAVAILABLE_PREFIX } = require('./ordinary/constants');
 const { conductorMarkerMatches } = require('./topic');
 const { discordAttachmentInputs } = require('./attachments');
-const { captureForwarded, captureForwardedPage } = require('./forwarded-message');
+const { captureForwarded } = require('./forwarded-message');
+const { readForwardedPage } = require('./discord/forwarded-history');
 const { openRegularFile, readDirectPostFileSnapshot } = require('./direct-post-file');
 const { assertPublicThread, autoEnrollmentCutoff, discordIdAt, enrollPublicThread, historyPermission, isAfterAutoEnrollmentCutoff, isAutoEnrollableThread, isConfirmedThreadMismatch, recoverThread, ThreadQualificationError, threadRefusalReason } = require('./discord/thread-enrollment');
 const { discardHeldThread, reconcileHeldMessages, saveHeldThread, HELD_MESSAGE_LIMIT } = require('./discord/held-thread-enrollment');
@@ -372,8 +373,7 @@ class DiscordGateway {
     this.interactionRecoveryPromise = null;
     this.interactionRecoveryResolve = null;
     this.fetchHistoryInjected = typeof fetchHistory === 'function';
-    const readHistory = fetchHistory || ((channel, options) => channel.messages?.fetch(options));
-    this.fetchHistory = async (channel, options) => captureForwardedPage(await readHistory(channel, options));
+    this.fetchHistory = fetchHistory || ((channel, options) => channel.messages?.fetch(options));
     this.historyPageLimit = Math.min(RECOVERY_LIMITS.pageSize, Math.max(1, Number(recoveryOptions.pageLimit || RECOVERY_LIMITS.pageSize)));
     this.historyMaxPages = Math.min(RECOVERY_LIMITS.maxPages, Math.max(1, Number(recoveryOptions.maxPages || RECOVERY_LIMITS.maxPages)));
     this.historyMaxMessages = Math.min(RECOVERY_LIMITS.maxMessages, Math.max(1, Number(recoveryOptions.maxMessages || RECOVERY_LIMITS.maxMessages)));
@@ -1238,6 +1238,10 @@ class DiscordGateway {
     };
   }
 
+  readForwardedPage(page, signal) {
+    return readForwardedPage(page, signal);
+  }
+
   historyMessages(result) {
     if (!result) return [];
     if (Array.isArray(result)) return result;
@@ -1993,7 +1997,8 @@ class DiscordGateway {
           if (signal.aborted || !this.isCurrentLifecycle(lifecycleEpoch)) return { ready: false, state: 'stopped' };
           const options = { limit: this.historyPageLimit, signal };
           if (after) options.after = after;
-          const page = this.historyMessages(await waitForRecoveryOperation(() => recoveryFetch(() => this.fetchHistory(channel, options)), signal, deadline));
+          const page = this.historyMessages(await waitForRecoveryOperation(() => recoveryFetch(async () =>
+            this.readForwardedPage(await this.fetchHistory(channel, options), signal)), signal, deadline));
           if (!currentRecovery()) throw recoveryError('stale', 'Discord recovery binding changed during history fetch');
           const fetchedBoundary = this.state.getIntakeWatermark(binding.channelId);
           if (fetchedBoundary?.state === READINESS.GAP || fetchedBoundary?.state === READINESS.UNAVAILABLE) {

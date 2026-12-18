@@ -95,10 +95,12 @@ export function captureForwarded(message: unknown, fromRaw?: Fields): Fields | u
   return copy;
 }
 
-// A history page, as the library returns it, before its messages wait behind one another's intake.
-export function captureForwardedPage<Page>(page: Page): Page {
-  for (const message of valuesOf(page)) captureForwarded(message);
-  return page;
+export function hasForwardedCopy(message: unknown): boolean {
+  return isRecord(message) && Object.prototype.hasOwnProperty.call(message, ARRIVAL_COPY);
+}
+
+export function uncopiedForwards(page: unknown): unknown[] {
+  return valuesOf(page).filter(message => isForwardedMessage(message) && !hasForwardedCopy(message));
 }
 
 function sourceId(value: unknown, name: string): string | null {
