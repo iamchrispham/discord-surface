@@ -1705,21 +1705,26 @@ text is in hand then. A text with words is kept whole, its markers included. A t
 over 16,000 characters is `too-long` instead: the session listener takes at most 20,000 for a whole
 event, the smallest limit of any hand-over, and a text cut short could lose its last condition. It gets
 the plain reply that names length, no quote and no hand-over. A result that comes after one was saved
-is discarded. A save that fails is tried twice more, two seconds apart, while the check leaves the note
-alone. A stop saves no result, so the message stays waiting.
+is discarded. A save that fails, as when another process holds the store past its five-second busy
+wait, is tried twice more, two seconds apart, while the check leaves the note alone, so a result can be
+saved a few seconds after the deadline. If every try fails the result is dropped: before the deadline
+the next check runs the programs again, and after it the next check records `out-of-time`, so the note
+is rejected though its text was made in time and its quote may already be posted, and a note whose one
+reply was its quote gets no further reply. A stop saves no result, so the message stays waiting.
 
 `claimDispatch` hands a voice message to a session only once its result is `text`; until then the
 message stays `accepted` and holds its owner's later messages as any accepted message does. Any other
 result ends the message as `rejected` with an `accepted-not-executed` receipt, so it holds nothing,
 and the plain reply above names the cause: no speech was heard, the speech engine could not read it,
-or it took too long. A `text` result is quoted back first: the Gateway replies to the voice message
+it took too long, or it is longer than the speech engine takes. A `text` result is quoted back first: the Gateway replies to the voice message
 with a line saying it is an automatic transcript, then the text with every line quoted and the
 characters that could ping, render or leave the quote escaped, split into as many messages as it needs.
 The quote keeps the plain reply's attempt and outcome receipts and retry rules, one nonce per part.
 The parts are tried in order, and the `text` result, which lets the hand-over run, is saved once the
-first try of each part has ended or at the first part that is not posted, and never later than the
-deadline: a text ready inside the limit is saved then, whatever its quote's post is doing, and is
-never out of time. The hand-over never waits for a retry. A part that was not posted is tried again
+first try of each part has ended or at the first part that is not posted, or when the deadline
+passes, whichever comes first: a text ready inside the limit stops waiting for its quote's post then
+and is not recorded as out of time, unless every try to save it fails as described above. The
+hand-over never waits for a retry. A part that was not posted is tried again
 by the plain reply's rules. When no try can be made because Discord cannot be reached, the note is
 handed over at once and the quote follows when the connection returns. A post whose outcome is unknown,
 because Discord did not answer, is not sent again, so a quote can stay incomplete. The session is shown the text under "Transcript of the operator's voice message,
