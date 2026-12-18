@@ -6,7 +6,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { ChannelType, Client, GatewayIntentBits, Message, MessageManager } = require('discord.js');
-const { DiscordGateway, eventToInput } = require('../src/discord');
+const { DiscordGateway, eventToInput, waitForRecoveryOperation } = require('../src/discord');
+const { recoverThread } = require('../src/discord/thread-enrollment');
 const { createRefusedThreadTransport } = require('../src/discord/refused-thread-transport');
 const { SurfaceState } = require('../src/state');
 const { recordNativeAcknowledgment } = require('../src/acknowledgment');
@@ -241,6 +242,29 @@ test('two forwards of two revisions of one cached source in one catch-up page ea
     assert.deepEqual(saved.attachments, []);
   }
   assert.equal(singleReads(requests).length, 2);
+});
+
+test('a thread catch-up page reads each forward from Discord too', { timeout: 10000 }, async t => {
+  const f = threadFixture(t);
+  f.ready();
+  const client = libraryClient(t);
+  const draft = forwardRow('3700', '2000', 'guild', 'operator', SOURCE, ['withdrawn draft']);
+  const final = forwardRow('3701', '2000', 'guild', 'operator', SOURCE, ['final text']);
+  client.rest.get = async route => {
+    if (route === '/channels/2000/messages') return structuredClone([final, draft]);
+    const single = /^\/channels\/2000\/messages\/(\d+)$/.exec(route);
+    const row = single && [final, draft].find(candidate => candidate.id === single[1]);
+    if (row) return structuredClone(row);
+    throw new Error('offline');
+  };
+  client.rest.put = async () => undefined;
+  libraryChannel(client, { id: '700', guildId: '8000' });
+  f.channels.set(f.child.id, libraryChannel(client, { ...f.child, messages: undefined }));
+  const recovered = await recoverThread(f.gateway, f.state.getThreadEnrollment(f.child.id), new AbortController().signal,
+    f.gateway.lifecycleEpoch, waitForRecoveryOperation);
+  assert.equal(recovered, true);
+  assert.equal(stored(f.state.dbPath, '3700').reopened.content, 'withdrawn draft');
+  assert.equal(stored(f.state.dbPath, '3701').reopened.content, 'final text');
 });
 
 test('a forward read in the same catch-up page as its since-edited source carries the forwarded text', { timeout: 10000 }, async t => {
