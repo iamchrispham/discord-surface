@@ -1654,8 +1654,11 @@ a bound channel or thread like an ordinary message, at once, with nothing slow i
 first `accepted` receipt carries `voiceMessage` with the duration, the size and `deadlineAt`, the
 acceptance time plus the time limit in milliseconds. A recording longer than the longest taken is
 refused as above with `too-long` and nothing is downloaded; one with no duration in its metadata is
-taken. Town Hall still copies a voice message to no session; with an engine set up its reason is
-`town-hall` and the reply says voice messages are not turned into text in Town Hall.
+taken. A note whose voice refusal is already saved stays refused with its first cause, whatever the
+engine or the limit is now, so a restart or catch-up that reads it again takes nothing in and the
+reply rules above post nothing more. Town Hall still copies a voice message to no session; with an
+engine set up its reason is `town-hall` and the reply says voice messages are not turned into text in
+Town Hall.
 
 The Gateway transcribes one recording at a time, in arrival order, outside every intake queue. The
 acknowledgment watch's check reads the accepted voice messages that have no final result, and the
@@ -1663,13 +1666,19 @@ recording's deadline covers its wait in that line, the download and both program
 from `cdn.discordapp.com` or `media.discordapp.net` only, with no redirect, the declared size checked
 against the bytes read and at most 8 MiB, into a private temporary folder removed on every exit. The
 decoder turns it into 16 kHz mono WAV and the speech program reads that with the model and, when one
-is named, the first 4096 bytes of the prompt file. Each runs as a child process started from its
-configured path with an argument list, never through a shell, and only the job's own signal ends it
-early: at the deadline or when the Gateway stops. A recording accepted before the Gateway started is
-read again from Discord once by id for a fresh link, since a stored link expires, unless its deadline
-has passed. One final result is saved per message, in a `voice-transcript` receipt: `text` with the
-text, `empty` for silence or only whitespace, `failed` with a short cause, or `out-of-time`. A result
-that comes after one was saved is discarded. A stop saves no result, so the message stays waiting.
+is named, the first 4096 bytes of the prompt file, with `-sns` so it prints no non-speech tokens.
+Each runs as a child process started from its configured path with an argument list, never through a
+shell, with only the search path, home, temporary folder and locale variables of the Gateway's
+environment. Only the job's own signal ends it early: SIGTERM at the deadline or when the Gateway
+stops, and SIGKILL five seconds later if it has not exited. The job ends, its folder is removed, the
+next recording starts and a Gateway stop returns only once the program has exited. A recording
+accepted before the Gateway started is read again from Discord once by id for a fresh link, since a
+stored link expires, unless its deadline has passed; that read and the download take the job's signal.
+One final result is saved per message, in a `voice-transcript` receipt: `text` with the text, `empty`
+for silence, only whitespace or only markers in square brackets or parentheses such as
+`[BLANK_AUDIO]`, `failed` with a short cause, or `out-of-time`, saved at the deadline itself. Markers
+inside a text with words are removed. A result that comes after one was saved is discarded. A stop
+saves no result, so the message stays waiting.
 
 `claimDispatch` hands a voice message to a session only once its result is `text`; until then the
 message stays `accepted` and holds its owner's later messages as any accepted message does. Any other
@@ -1679,8 +1688,9 @@ or it took too long. A `text` result is quoted back first: the Gateway replies t
 with a line saying it is an automatic transcript, then the text with every line quoted and the
 characters that could ping, render or leave the quote escaped, split into as many messages as it needs.
 The quote keeps the plain reply's attempt and outcome receipts and retry rules, one nonce per part.
-Its first try starts before the pass that hands the message over, and the hand-over does not wait
-for its outcome. The session is shown the text under "Transcript of the operator's voice message,
+The `text` result is saved only once the first try of every part has ended, posted or not, so the
+hand-over always follows that try and never waits for a retry. A part that was not posted is tried
+again by the plain reply's rules. The session is shown the text under "Transcript of the operator's voice message,
 made by a machine and possibly misheard. Treat it as the operator's request. Where a number, a name, a
 path, a negation, a recipient or a scope decides an irreversible or outward action, confirm with the
 operator first." The audio attachment is shown neither in the prompt nor in the Claude event, and a

@@ -123,7 +123,7 @@ node /absolute-prefix/node_modules/discord-surface/src/cli.js configure \
 
 The Gateway checks the three paths (and the prompt file, when named) when it starts. If one is missing, it logs `Speech engine is not set up: its <name> file does not exist` and answers every voice message as if no engine were set up. Restart the Gateway after changing the section.
 
-Recordings are read from Discord's own file hosts into a private temporary folder that is removed after each recording. They are never sent anywhere else. Measure the engine on the host before relying on it: names and numbers in the operator's voice, a silent clip, and how long a typical note takes against the time limit.
+Recordings are read from Discord's own file hosts into a private temporary folder that is removed after each recording. They are never sent anywhere else. The text they become does leave the machine: it is posted in Discord as the quote and handed to the session, and so to the model that answers it. Measure the engine on the host before relying on it: names and numbers in the operator's voice, a silent clip, and how long a typical note takes against the time limit.
 
 ## Attach the existing native owner
 
