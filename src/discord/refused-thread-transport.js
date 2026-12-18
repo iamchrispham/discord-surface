@@ -3,10 +3,12 @@
 const { ChannelType, Client, Message, PermissionFlagsBits, PermissionsBitField, RateLimitError, REST, Routes } = require('discord.js');
 const { watchPermissionUpdates, cacheThreadPermissions } = require('./refused-thread-permission-cache');
 const { captureForwarded, forwardedFromRawMessage } = require('../forwarded-message');
+const { wrappedTransport } = require('./rate-limit-wait');
 
 function createRefusedThreadRest(gateway) {
   if (!(gateway.client instanceof Client)) return null;
-  const { makeRequest, ...options } = gateway.client.rest.options;
+  const { makeRequest: gatewayTransport, ...options } = gateway.client.rest.options;
+  const makeRequest = wrappedTransport(gatewayTransport) ?? gatewayTransport;
   return new REST({ ...options, rejectOnRateLimit: () => true, retries: 0,
     async makeRequest(url, init) {
       const response = await makeRequest(url, init);
