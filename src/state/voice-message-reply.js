@@ -1,0 +1,87 @@
+'use strict';
+
+const { discordNonce } = require('../state');
+const { VOICE_MESSAGE_INTAKE_REASON } = require('../voice-message');
+const { INTAKE_REJECTED } = require('./intake-rejection');
+
+// Five tries a minute apart inside ten minutes of the refusal, the pickup overdue reply's bounds.
+const VOICE_REPLY_WINDOW_MS = 10 * 60_000;
+const VOICE_REPLY_TRIES = 5;
+const VOICE_REPLY_RECEIPTS = Object.freeze({
+  TOWN_HALL: 'voice-message-town-hall',
+  ATTEMPT: 'voice-message-reply-attempt',
+  OUTCOME: 'voice-message-reply-outcome'
+});
+// Only these outcomes prove the reply was not posted, so only they allow another try.
+const NOT_POSTED_OUTCOMES = Object.freeze(['not_sent', 'rejected', 'rate_limited']);
+
+function detailOf(row) {
+  try { return JSON.parse(row.detail); } catch { return null; }
+}
+
+// Voice refusals, intake's and Town Hall's, saved after the cursor and inside the window, with the newest receipt id as the
+// next cursor. The first read, with no cursor, is the only one that scans the whole table.
+function readVoiceRefusals(state, after, now = Date.now()) {
+  const latest = Number(state.db.prepare('SELECT MAX(id) AS latest FROM receipts').get().latest ?? 0);
+  const refusals = state.db.prepare(`SELECT detail, created_at FROM receipts WHERE id>? AND id<=? AND kind IN (?, ?)
+    AND json_valid(detail) AND (kind=? OR json_extract(detail, '$.reason')=?) AND created_at>? ORDER BY id`)
+    .all(after ?? 0, latest, INTAKE_REJECTED, VOICE_REPLY_RECEIPTS.TOWN_HALL, VOICE_REPLY_RECEIPTS.TOWN_HALL,
+      VOICE_MESSAGE_INTAKE_REASON, new Date(now - VOICE_REPLY_WINDOW_MS).toISOString())
+    .map(row => ({ ...detailOf(row), refusedAt: Date.parse(row.created_at) }))
+    .filter(refusal => typeof refusal.discordId === 'string' && typeof refusal.channelId === 'string');
+  return { latest, refusals };
+}
+
+function replyReceipts(state, discordId) {
+  return state.db.prepare(`SELECT id, kind, detail, created_at FROM receipts WHERE kind IN (?, ?) AND json_valid(detail)
+    AND json_extract(detail, '$.discordId')=? ORDER BY id`).all(VOICE_REPLY_RECEIPTS.ATTEMPT, VOICE_REPLY_RECEIPTS.OUTCOME, discordId);
+}
+
+function notPosted(receipt) {
+  return receipt.kind === VOICE_REPLY_RECEIPTS.OUTCOME && NOT_POSTED_OUTCOMES.includes(detailOf(receipt)?.outcome);
+}
+
+// Town Hall is not an intake channel, so its voice message gets its own record with the facts intake keeps.
+function recordTownHallVoiceMessage(state, { id, channelId, voiceMessage }) {
+  state.receipt(null, VOICE_REPLY_RECEIPTS.TOWN_HALL, { discordId: id, channelId, townHall: true, voiceMessage });
+}
+
+// The reply is about the note, not a session: any active binding of its channel may post it, and Town Hall while it stays
+// the configured Town Hall channel.
+function voiceReplyOwed(state, refusal) {
+  if (refusal.townHall === true) return state.getConfig()?.townHallChannelId === refusal.channelId;
+  return Boolean(state.getBinding(refusal.channelId)?.active);
+}
+
+// The earlier tries are read in the transaction that saves the attempt, and the attempt is saved before any post.
+function beginVoiceMessageReply(state, refusal, { now = Date.now(), retryGapMs }) {
+  return state.transaction(() => {
+    if (now - refusal.refusedAt >= VOICE_REPLY_WINDOW_MS || !voiceReplyOwed(state, refusal)) return { started: false };
+    const replies = replyReceipts(state, refusal.discordId);
+    const previous = replies.at(-1);
+    if (previous && !notPosted(previous)) return { started: false };
+    if (replies.filter(receipt => receipt.kind === VOICE_REPLY_RECEIPTS.ATTEMPT).length >= VOICE_REPLY_TRIES) return { started: false };
+    const retryAt = previous ? Date.parse(previous.created_at) + retryGapMs : now;
+    if (now < retryAt) return { started: false, dueAt: retryAt };
+    const nonce = discordNonce(`voice-message:${refusal.discordId}`);
+    state.receipt(null, VOICE_REPLY_RECEIPTS.ATTEMPT, {
+      discordId: refusal.discordId, channelId: refusal.channelId,
+      ...(refusal.deliveryChannelId ? { deliveryChannelId: refusal.deliveryChannelId } : {}), nonce
+    });
+    const attemptId = Number(state.db.prepare('SELECT last_insert_rowid() AS id').get().id);
+    return { started: true, attemptId, nonce };
+  });
+}
+
+function recordVoiceMessageReplyOutcome(state, discordId, attemptId, outcome, detail = {}) {
+  return state.transaction(() => {
+    if (Number(replyReceipts(state, discordId).at(-1)?.id) !== attemptId) return false;
+    state.receipt(null, VOICE_REPLY_RECEIPTS.OUTCOME, { ...detail, discordId, attemptId, outcome });
+    return true;
+  });
+}
+
+module.exports = {
+  VOICE_REPLY_RECEIPTS, beginVoiceMessageReply, readVoiceRefusals, recordTownHallVoiceMessage, recordVoiceMessageReplyOutcome,
+  voiceReplyOwed
+};

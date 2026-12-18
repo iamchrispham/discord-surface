@@ -418,9 +418,10 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
             for (let attempt = 0; attempt < 2; attempt += 1) {
               recoveryOperationStarted = false;
               let releasePassSignal;
+              let deadlineFired = false;
               const onNativeWorkStart = onDeliveryDeadline && (release => {
                 waitingForRetainedWork = Boolean(waitForReply);
-                if (Date.now() >= deadline) release();
+                if (deadlineFired || Date.now() >= deadline) release();
                 else releasePassSignal = release;
                 return qualifiedThread.watchDelivery?.(deadline);
               });
@@ -431,7 +432,10 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
                 })),
                 signal,
                 deadline,
-                () => releasePassSignal?.()
+                () => {
+                  deadlineFired = true;
+                  releasePassSignal?.();
+                }
               );
               waitingForRetainedWork = false;
               const stillAccepted = result?.status === DISPATCH_OUTCOMES.NOT_SUBMITTED &&
