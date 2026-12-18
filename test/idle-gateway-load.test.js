@@ -18,6 +18,7 @@ const { idleGatewayOptions } = require('./helpers/idle-gateway-client');
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const POLL = 100;
+const WATCH_SETTLE = 50;
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
 function countSql(t, db) {
@@ -184,8 +185,8 @@ function commitElsewhere(state, sql) {
   }
 }
 
-// A message the session took, and its pickup recorded through a second connection, as a listener's process records it.
-async function pickedUpElsewhere(t) {
+// A message the session took, whose pickup is recorded through a second connection, as a listener's process records it.
+async function submitted(t) {
   const requests = [];
   const started = await start(t, { scale: 0, history: false }, {
     dispatch: async () => ({ status: 'submitted' }),
@@ -202,41 +203,60 @@ async function pickedUpElsewhere(t) {
   await flush();
   await gateway.consumer.waitForNativeWork();
   assert.equal(state.getMessage(PICKUP).state, 'submitted');
-  const listener = new SurfaceState(state.dbPath, { machineIdReader: () => 'fake-machine' });
-  try {
-    recordNativeAcknowledgment(listener, { provider: 'codex', messageId: PICKUP, nativeId: nativeId(9), generation: 1 });
-  } finally {
-    listener.close();
-  }
+  const pickUp = () => {
+    const listener = new SurfaceState(state.dbPath, { machineIdReader: () => 'fake-machine' });
+    try {
+      recordNativeAcknowledgment(listener, { provider: 'codex', messageId: PICKUP, nativeId: nativeId(9), generation: 1 });
+    } finally {
+      listener.close();
+    }
+  };
   const acks = () => requests.filter(([, method, url]) => method === 'PUT' && url.includes(REACTION.ACKNOWLEDGED))
     .map(([at]) => at);
-  return { ...started, requests, acks };
+  return { ...started, requests, acks, pickUp };
 }
 
 async function settle() {
   for (let turn = 0; turn < 6; turn++) await flush();
 }
 
-test('a pickup recorded by another connection is acknowledged on the next poll with no folder event', async t => {
-  const { acks } = await pickedUpElsewhere(t);
-  t.mock.timers.tick(POLL - 1);
+test('a pickup recorded by another connection is acknowledged one settle time after the next poll with no folder event', async t => {
+  const { acks, pickUp } = await submitted(t);
+  pickUp();
+  t.mock.timers.tick(POLL);
   await settle();
-  const beforePoll = acks();
+  t.mock.timers.tick(WATCH_SETTLE - 1);
+  await settle();
+  const beforeLook = acks();
   t.mock.timers.tick(1);
   await settle();
-  const atPoll = acks();
+  const atLook = acks();
   for (let elapsed = 0; elapsed < HOUR; elapsed += MINUTE) {
     t.mock.timers.tick(MINUTE);
     await settle();
   }
-  assert.deepEqual({ beforePoll, atPoll, afterAnHour: acks() }, { beforePoll: [], atPoll: [200], afterAnHour: [200] });
+  assert.deepEqual({ beforeLook, atLook, afterAnHour: acks() }, { beforeLook: [], atLook: [250], afterAnHour: [250] });
+});
+
+test('a pickup and its folder event just before a poll turn get the reaction one settle time after the event, as on main', async t => {
+  const { acks, pickUp, storeChanged } = await submitted(t);
+  t.mock.timers.tick(95);
+  await settle();
+  pickUp();
+  storeChanged();
+  for (let elapsed = 0; elapsed < 100; elapsed += 5) {
+    t.mock.timers.tick(5);
+    await settle();
+  }
+  assert.deepEqual(acks(), [245]);
 });
 
 // Recorded from 9b3cd5f0, where only the folder event wakes the pickup watch.
 const MAIN_PICKUP_WITH_EVENT = { acks: [150], requests: 1, writes: 3 };
 
 test('a pickup recorded by another connection with a folder event as well is acknowledged as on main', async t => {
-  const { acks, requests, state, storeChanged } = await pickedUpElsewhere(t);
+  const { acks, requests, state, storeChanged, pickUp } = await submitted(t);
+  pickUp();
   const before = { requests: requests.length, writes: ownWrites(state) };
   storeChanged();
   for (let elapsed = 0; elapsed < 1000; elapsed += 10) {
@@ -262,6 +282,8 @@ test('the poll\'s second look at an unrelated commit with a folder event sends n
   const firstLook = looks(sql);
   sql.reset();
   t.mock.timers.tick(30);
+  await settle();
+  t.mock.timers.tick(WATCH_SETTLE);
   await settle();
   const secondLook = { looks: looks(sql), executions: total(sql.executions) };
   t.diagnostic(JSON.stringify({ secondLook: Object.fromEntries(sql.executions) }));
@@ -333,7 +355,12 @@ test('stop during a poll turn that woke the pickup watch leaves no timer, read o
 
 test('after a failed receipt read the poll\'s wake waits for the watch\'s backoff to end', async t => {
   const { state, gateway, storeChanged } = await start(t, { scale: 0, history: false });
-  const wakeBy = t.mock.method(gateway.acknowledgments, 'wakeBy');
+  const wakeBy = gateway.acknowledgments.wakeBy;
+  const wakes = [];
+  t.mock.method(gateway.acknowledgments, 'wakeBy', (...args) => {
+    wakes.push(Date.now() - EPOCH);
+    return wakeBy(...args);
+  });
   const check = gateway.pickupOverdueReply.check;
   const drains = [];
   // Each drain asks for the overdue check first, so its calls mark when the watch looked.
@@ -348,7 +375,6 @@ test('after a failed receipt read the poll\'s wake waits for the watch\'s backof
   commitElsewhere(state, "INSERT INTO meta VALUES ('845-note', 'another process')");
   t.mock.timers.tick(50);
   await settle();
-  const wakes = wakeBy.mock.calls.map(call => call.arguments[0] - EPOCH);
   t.mock.timers.tick(949);
   await settle();
   const beforeBackoffEnds = [...drains];

@@ -127,7 +127,7 @@ function startStorePoll(t) {
       if (readFails) throw new Error('injected version read failure');
       return own;
     } },
-    acknowledgments: { wakeBy: at => wakes.push(at) }
+    acknowledgments: { wakeBy: () => wakes.push(Date.now()) }
   });
   gateway.schedulePendingHandoffRecoveryPoll();
   return {

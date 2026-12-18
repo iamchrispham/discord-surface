@@ -41,7 +41,9 @@ test('a resend another connection approves is dispatched with no folder event an
   // The start-up read and the poll's first look both run before the approval.
   await tick(t, 100);
   approve('101');
+  // One poll turn, the watch's settle time, then the first owner check.
   await tick(t, 100);
+  await tick(t, 50);
   await tick(t, HANDOFF_INITIAL_DELAY_MS);
   const soon = ids(f);
   for (let minute = 0; minute < 60; minute++) await tick(t, 60_000);

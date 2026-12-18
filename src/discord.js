@@ -1457,7 +1457,7 @@ class DiscordGateway {
   wakePickupWatchOnStoreChange() {
     const external = lastExternalStoreVersion(this.state.db);
     if (this.pickupWatchStoreVersion !== undefined && external !== this.pickupWatchStoreVersion) {
-      this.acknowledgments?.wakeBy(Date.now());
+      this.acknowledgments?.wakeBy();
     }
     this.pickupWatchStoreVersion = external;
   }

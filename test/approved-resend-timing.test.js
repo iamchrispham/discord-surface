@@ -88,9 +88,10 @@ test('a lost wake while the watch is down is found by the poll, and the watch at
       const watchCount = watches.length;
       const rearmDelay = priorFailure ? 2 * WATCH_REARM_MS : WATCH_REARM_MS;
       const nextPollTurn = POLL_MS - (Date.now() - started) % POLL_MS;
-      const resendDue = nextPollTurn + HANDOFF_INITIAL_DELAY_MS;
-      // A simulated tick runs its callbacks at its end time, so the clock stops at the poll's turn first.
+      const resendDue = nextPollTurn + WATCH_SETTLE_MS + HANDOFF_INITIAL_DELAY_MS;
+      // A simulated tick runs its callbacks at its end time, so the clock stops at the poll's turn and the look first.
       await tick(t, nextPollTurn);
+      await tick(t, WATCH_SETTLE_MS);
       // The poll and the reattachment keep separate clocks, so each is checked at its own time.
       const checks = [
         [rearmDelay - 1, () => assert.equal(watches.length, watchCount)],
@@ -98,7 +99,7 @@ test('a lost wake while the watch is down is found by the poll, and the watch at
         [resendDue - 1, () => assert.deepEqual(ids(f), [])],
         [resendDue, () => assert.deepEqual(ids(f), ['101'])]
       ].sort(([a], [b]) => a - b);
-      let elapsed = nextPollTurn;
+      let elapsed = nextPollTurn + WATCH_SETTLE_MS;
       for (const [at, check] of checks) {
         await tick(t, at - elapsed);
         elapsed = at;
