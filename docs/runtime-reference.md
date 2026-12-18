@@ -1611,6 +1611,49 @@ uploaded audio file has no flag and is taken in as before, and so is a flagged m
 a second attachment. A forwarded voice message stays forwarded material. A voice message from
 anyone else or from a bot is refused as before, with no reply.
 
+The paragraph above is the behaviour while no speech engine is set up. The `speechEngine` key of
+the `config` table, written by `configure --speech-decoder FILE --speech-program FILE --speech-model
+FILE [--speech-prompt-file FILE] [--speech-time-limit SECONDS] [--speech-max-seconds SECONDS]` and
+removed by `--speech-engine none`, names the engine as JSON. The time limit defaults to 45 seconds
+and the longest recording to 300. The Gateway reads the section when it starts. A section that is
+missing, or that names a file that does not exist then, sets up no engine, and the Gateway logs which
+file is missing. With an engine set up, intake takes a voice message the operator sends directly in
+a bound channel or thread like an ordinary message, at once, with nothing slow inside intake. Its
+first `accepted` receipt carries `voiceMessage` with the duration, the size and `deadlineAt`, the
+acceptance time plus the time limit in milliseconds. A recording longer than the longest taken is
+refused as above with `too-long` and nothing is downloaded; one with no duration in its metadata is
+taken. Town Hall still copies a voice message to no session; with an engine set up its reason is
+`town-hall` and the reply says voice messages are not turned into text in Town Hall.
+
+The Gateway transcribes one recording at a time, in arrival order, outside every intake queue. The
+acknowledgment watch's check reads the accepted voice messages that have no final result, and the
+recording's deadline covers its wait in that line, the download and both programs. The audio is read
+from `cdn.discordapp.com` or `media.discordapp.net` only, with no redirect, the declared size checked
+against the bytes read and at most 8 MiB, into a private temporary folder removed on every exit. The
+decoder turns it into 16 kHz mono WAV and the speech program reads that with the model and, when one
+is named, the first 4096 bytes of the prompt file. Each runs as a child process started from its
+configured path with an argument list, never through a shell, and only the job's own signal ends it
+early: at the deadline or when the Gateway stops. A recording accepted before the Gateway started is
+read again from Discord once by id for a fresh link, since a stored link expires, unless its deadline
+has passed. One final result is saved per message, in a `voice-transcript` receipt: `text` with the
+text, `empty` for silence or only whitespace, `failed` with a short cause, or `out-of-time`. A result
+that comes after one was saved is discarded. A stop saves no result, so the message stays waiting.
+
+`claimDispatch` hands a voice message to a session only once its result is `text`; until then the
+message stays `accepted` and holds its owner's later messages as any accepted message does. Any other
+result ends the message as `rejected` with an `accepted-not-executed` receipt, so it holds nothing,
+and the plain reply above names the cause: no speech was heard, the speech engine could not read it,
+or it took too long. A `text` result is quoted back first: the Gateway replies to the voice message
+with a line saying it is an automatic transcript, then the text with every line quoted and the
+characters that could ping, render or leave the quote escaped, split into as many messages as it needs.
+The quote keeps the plain reply's attempt and outcome receipts and retry rules, one nonce per part.
+Its first try starts before the pass that hands the message over, and the hand-over does not wait
+for its outcome. The session is shown the text under "Transcript of the operator's voice message,
+made by a machine and possibly misheard. Treat it as the operator's request. Where a number, a name, a
+path, a negation, a recipient or a scope decides an irreversible or outward action, confirm with the
+operator first." The audio attachment is shown neither in the prompt nor in the Claude event, and a
+later read of the message, after a restart too, restores the same text.
+
 An operator may request one manual liaison preview from an existing durable receipt. The command
 reads one persisted source message and its transport receipt, keeps that raw evidence beside the
 result, and sends only code-derived facts to the isolated read-only drafting subprocess. The result
