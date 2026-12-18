@@ -34,14 +34,11 @@ function createVoiceMessageReply({ state, send, canSend, track, logger = () => {
   const due = new Map();
   const posting = new Set();
 
-  async function post(entry, started) {
-    const { refusal, parts } = entry;
+  async function postPart(refusal, content, started) {
     const id = refusal.discordId;
-    let outcome = 'unknown';
-    let detail = { error: 'Discord did not return a reply message id' };
     try {
       const sent = await send({ id, channelId: refusal.deliveryChannelId || refusal.channelId }, {
-        content: parts[started.part ?? 0],
+        content,
         nonce: started.nonce,
         reaction: null,
         canSendNotice: () => canSend() && voiceReplyOwed(state, refusal),
@@ -49,24 +46,40 @@ function createVoiceMessageReply({ state, send, canSend, track, logger = () => {
         reply: { messageReference: id, failIfNotExists: false }
       });
       const replyMessageId = sent?.id || sent?.messageId;
-      if (replyMessageId) {
-        outcome = 'sent';
-        detail = { replyMessageId };
-      }
+      return replyMessageId ? { outcome: 'sent', detail: { replyMessageId } }
+        : { outcome: 'unknown', detail: { error: 'Discord did not return a reply message id' } };
     } catch (error) {
       const read = caughtReader(error);
-      outcome = classifyTransportReceiptError(error, read);
-      detail = { error: caughtText(error, read).slice(0, 200) };
+      return { outcome: classifyTransportReceiptError(error, read), detail: { error: caughtText(error, read).slice(0, 200) } };
     }
+  }
+
+  // Posts the parts in order and stops at the first one that was not posted, which a later check tries again.
+  async function post({ refusal, parts }, started) {
+    const id = refusal.discordId;
     try {
-      // The saved outcome wakes the watch, whose next check posts the next part.
-      if (recordVoiceMessageReplyOutcome(state, id, started.attemptId, outcome, detail) && outcome === 'sent' &&
-          (started.part ?? 0) + 1 < parts.length) entry.at = 0;
+      for (let next = started; next.started;) {
+        const { outcome, detail } = await postPart(refusal, parts[next.part ?? 0], next);
+        if (!recordVoiceMessageReplyOutcome(state, id, next.attemptId, outcome, detail) || outcome !== 'sent') break;
+        next = beginVoiceMessageReply(state, refusal, { now: Date.now(), retryGapMs: NOTICE_RETRY_GAP_MS, parts: parts.length });
+      }
     } catch (error) {
       logger(`Voice message reply outcome for ${id} was not saved: ${caughtText(error)}`);
     } finally {
       posting.delete(id);
     }
+  }
+
+  // The first try of every part of a quote, which the note's hand-over waits for. Later tries come from the check.
+  function postFirst(refusal) {
+    const parts = replyParts(refusal);
+    if (!canSend() || posting.has(refusal.discordId)) return Promise.resolve();
+    const started = beginVoiceMessageReply(state, refusal, { now: Date.now(), retryGapMs: NOTICE_RETRY_GAP_MS, parts: parts.length });
+    if (!started.started) return Promise.resolve();
+    posting.add(refusal.discordId);
+    const work = post({ refusal, parts }, started);
+    track(work);
+    return work;
   }
 
   // Returns when the next check is due, or null when no refusal can still get the reply.
@@ -109,7 +122,7 @@ function createVoiceMessageReply({ state, send, canSend, track, logger = () => {
     return Number.isFinite(next) ? next : null;
   }
 
-  return { check };
+  return { check, postFirst };
 }
 
 module.exports = { createVoiceMessageReply, voiceMessageReplyText };

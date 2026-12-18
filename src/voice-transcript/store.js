@@ -13,6 +13,14 @@ function readVoiceTranscript(state, messageId) {
   return row ? parsed(row.detail) : null;
 }
 
+// A note refused before stays refused with its first cause: the operator was told to send it as text.
+function earlierVoiceRefusal(state, channelId, discordId) {
+  return state.db.prepare(`SELECT json_extract(detail, '$.voiceMessage.noTranscript') AS cause FROM receipts
+    WHERE json_extract(detail, '$.channelId')=? AND kind='intake-rejected' AND json_valid(detail)
+      AND json_extract(detail, '$.discordId')=? AND json_extract(detail, '$.reason')='voice-message' ORDER BY id LIMIT 1`)
+    .get(channelId, discordId)?.cause ?? null;
+}
+
 // A voice message taken in for transcription is handed to a session only once its final result is a text.
 function awaitsVoiceTranscript(message) {
   return Boolean(message?.voiceMessage) && typeof message.voiceTranscript !== 'string';
@@ -55,4 +63,4 @@ function recordVoiceTranscript(state, messageId, result, acceptedState) {
   });
 }
 
-module.exports = { awaitsVoiceTranscript, hydrateVoiceMessage, pendingVoiceMessages, readVoiceTranscript, recordVoiceTranscript };
+module.exports = { awaitsVoiceTranscript, earlierVoiceRefusal, hydrateVoiceMessage, pendingVoiceMessages, readVoiceTranscript, recordVoiceTranscript };

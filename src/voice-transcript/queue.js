@@ -7,6 +7,7 @@ const { Routes } = require('discord.js');
 const { MESSAGE_STATES } = require('../state');
 const { scheduleTimeout } = require('../scheduled-callback');
 const { caughtText } = require('../discord/recovery-fetch');
+const { withRequestSignal } = require('../discord/rate-limit-wait');
 const { voiceMessageFromRawMessage } = require('../voice-message');
 const { VOICE_RESULTS } = require('./types');
 const { pendingVoiceMessages, recordVoiceTranscript } = require('./store');
@@ -19,15 +20,16 @@ const errorText = error => caughtText(error).slice(0, 200);
 
 // A stored audio link is signed and expires, so a recording taken in before this Gateway started is read again by id.
 async function readAudioAgain(rest, job, signal) {
-  const raw = await rest.get(Routes.channelMessage(job.deliveryChannelId, job.id), { signal });
+  const raw = await withRequestSignal(signal, () => rest.get(Routes.channelMessage(job.deliveryChannelId, job.id)));
   const attachment = raw?.id === job.id && voiceMessageFromRawMessage(raw) ? raw.attachments[0] : null;
   if (!attachment) throw new Error('Discord did not return the voice message again');
   return { url: attachment.url, size: attachment.size };
 }
 
 // One recording at a time for the whole Gateway, in arrival order. Each message's absolute deadline covers its wait,
-// the download and both programs, and a stop ends the job with no result, so the message stays waiting.
-function createVoiceTranscriber({ state, rest, controllers, track, stopping, onResult, logger = () => {} }) {
+// the read, the download and both programs, and a stop ends the job with no result, so the message stays waiting. A
+// text is saved only once the first try of every part of its quote has ended, so the quote comes before the hand-over.
+function createVoiceTranscriber({ state, rest, controllers, track, stopping, quote, onResult, logger = () => {} }) {
   const queued = new Map();
   let active = null;
   let firstCheck = true;
@@ -42,25 +44,34 @@ function createVoiceTranscriber({ state, rest, controllers, track, stopping, onR
   async function run(job) {
     const controller = new AbortController();
     controllers.add(controller);
-    const timer = scheduleTimeout('voice transcription deadline', () => controller.abort(OUT_OF_TIME),
-      Math.max(0, job.deadlineAt - Date.now()), logger);
+    // The result is saved at the deadline, and the job itself ends once its program has exited.
+    const timer = scheduleTimeout('voice transcription deadline', () => {
+      controller.abort(OUT_OF_TIME);
+      finish(job, { result: VOICE_RESULTS.OUT_OF_TIME });
+    }, Math.max(0, job.deadlineAt - Date.now()), logger);
     let folder = null;
     let result = null;
     try {
       if (!state.speechEngine) throw new Error('no speech engine is set up');
       const audio = job.taken ? await readAudioAgain(rest(), job, controller.signal) : job.audio;
-      folder = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-surface-voice-'));
+      controller.signal.throwIfAborted();
+      folder =fs.mkdtempSync(path.join(os.tmpdir(), 'discord-surface-voice-'));
       await downloadVoiceAudio(audio, path.join(folder, 'voice.ogg'), { signal: controller.signal });
       result = await transcribeFile(state.speechEngine, folder, controller.signal);
     } catch (error) {
       result = { result: VOICE_RESULTS.FAILED, cause: errorText(error) };
     } finally {
       clearTimeout(timer);
-      controllers.delete(controller);
       if (folder) fs.rmSync(folder, { recursive: true, force: true });
     }
-    if (controller.signal.reason === OUT_OF_TIME) finish(job, { result: VOICE_RESULTS.OUT_OF_TIME });
-    else if (!controller.signal.aborted) finish(job, result);
+    try {
+      if (!controller.signal.aborted && result.result === VOICE_RESULTS.TEXT) await quote(job, result.text);
+    } catch (error) {
+      logger(`Voice message ${job.id} quote was not started: ${errorText(error)}`);
+    } finally {
+      controllers.delete(controller);
+    }
+    if (!controller.signal.aborted) finish(job, result);
   }
 
   function pump() {

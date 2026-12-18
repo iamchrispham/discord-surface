@@ -75,6 +75,7 @@ const { createNotSubmittedFollowUp } = require('./discord/not-submitted-follow-u
 const { createPickupOverdueReply } = require('./discord/pickup-overdue-reply');
 const { createVoiceMessageReply } = require('./discord/voice-message-reply');
 const { createVoiceTranscriber } = require('./voice-transcript/queue');
+const { VOICE_RESULTS } = require('./voice-transcript/types');
 const { readNoticeHistory } = require('./discord/notice-history');
 const { retryPendingThread } = require('./discord/pending-thread-retry');
 const { readPendingHandoffChannels, readBindings, readOrdinaryBinding } = require('./discord/recovery-poll-reads');
@@ -535,7 +536,9 @@ class DiscordGateway {
         work.finally(() => this.inFlight.delete(work));
       },
       stopping: () => this.stopping,
-      // The quote or the plain reply is started before the pass that hands the message over or lets later ones go.
+      quote: (job, text) => this.voiceMessageReply.postFirst({ discordId: job.id, channelId: job.channelId,
+        deliveryChannelId: job.deliveryChannelId, result: VOICE_RESULTS.TEXT, text, refusedAt: Date.now() }),
+      // The plain reply is started before the pass that hands the message over or lets later ones go.
       onResult: ({ channelId }) => {
         this.voiceMessageReply.check(Date.now());
         const pass = () => this.reconcilePending(undefined, { allowPaused: true, readyOnly: true, channelIds: [channelId] });

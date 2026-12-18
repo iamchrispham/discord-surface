@@ -158,7 +158,8 @@ const UNGUARDED_LISTENERS = {
     'app server pipe plumbing only signals the child and settles'],
   'src/native/observation.ts': [['abort:onAbort'], 'sleep only resolves'],
   'src/peer/caller.js': [['abort:onAbort'], 'only settles the request'],
-  'src/peer/server.js': [['=onclose:inline', 'SIGINT:onSignal', 'SIGTERM:onSignal'], 'peer server process: abort and async close']
+  'src/peer/server.js': [['=onclose:inline', 'SIGINT:onSignal', 'SIGTERM:onSignal'], 'peer server process: abort and async close'],
+  'src/voice-transcript/run.js': [['abort:stop'], 'only signals its own child that has not exited']
 };
 
 function isGuardCall(node) {
@@ -263,7 +264,8 @@ const HANDOFF = 'hands stranded work to src/discord/recovery-handoff.js';
 // Each guarded callback, by label, either hands the durable work it can strand to the recovery hand-off or says why it strands none.
 const GUARDED_SITES = {
   'operator Town Hall order deadline': 'the owner queue rechecks durable messages when the copy window ends',
-  'voice transcription deadline': 'only aborts its own job, which then saves the result out of time',
+  'voice transcription deadline': 'aborts its own job and saves the result out of time, a write the next check repeats if it fails',
+  'voice program kill grace': 'only signals its own child that has not exited',
   'Claude startup recheck': 'only resolves the startup wait, and the start that awaits it reports its own errors',
   'Discord Gateway bot user ID save': 'a failed metadata write leaves message custody intact and can retry on the next connection',
   'Discord Gateway disconnected report': 'records observation only and catches its own database write',

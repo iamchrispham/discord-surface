@@ -7,6 +7,7 @@ const { normalizeAttachments } = require('../attachments');
 const { serializeReplyContext } = require('../reply-context');
 const { hasForwardedMaterial, normalizeForwardedMessage, serializeForwardedMessage } = require('../forwarded-message');
 const { voiceMessageRecord } = require('../voice-message');
+const { earlierVoiceRefusal } = require('../voice-transcript/store');
 const { THREAD_STATES, THREAD_INTAKE_REASONS, THREAD_RECEIPT_KINDS } = require('./thread-enrollment');
 const { intakeCutoffDecision } = require('./intake');
 const { MESSAGE_SET_ASIDE, readMessageForWork } = require('./unreadable-message');
@@ -327,7 +328,9 @@ function createMessageIntakeHandlers({
         });
         return this.reject(cutoffReason);
       }
-      const voiceMessage = voiceMessageRecord(event, attachments, this.speechEngine);
+      let voiceMessage = voiceMessageRecord(event, attachments, this.speechEngine);
+      const refusedBefore = voiceMessage && !voiceMessage.noTranscript && earlierVoiceRefusal(this, authorityChannelId, event.id);
+      if (refusedBefore) voiceMessage = { ...voiceMessage, noTranscript: refusedBefore };
       if (voiceMessage?.noTranscript) {
         this.receipt(null, 'intake-rejected', {
           discordId: event.id, channelId: authorityChannelId,
