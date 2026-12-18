@@ -10,6 +10,7 @@ const { extendNoticeWait, noticeWait } = require('../state/notice-retries');
 const { discordIdAt } = require('./thread-enrollment');
 const { caughtField, classifyDiscordRecoveryResponse } = require('./recovery-fetch');
 const { fetchNoticePage } = require('./notice-history');
+const { withRequestSignal } = require('./rate-limit-wait');
 const { readMessageForWork } = require('../state/unreadable-message');
 const { OPERATOR_TOWN_HALL_PREFIX, OPERATOR_TOWN_HALL_ORIGINAL_PREFIX: RECORD_PREFIX, OPERATOR_TOWN_HALL_POST_PREFIX,
   listTownHallMeta, readTownHallMeta, writeTownHallMeta } =
@@ -257,12 +258,12 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
   async function findPost(record, attempt, signal) {
     const deadline = Date.now() + gateway.recoveryTimeoutMs;
     const channel = await waitForRecoveryOperation(
-      () => gateway.client.channels.fetch(attempt.channelId, { force: true }), signal, deadline);
+      waitSignal => withRequestSignal(waitSignal, () => gateway.client.channels.fetch(attempt.channelId, { force: true })), signal, deadline);
     if (channel?.id !== attempt.channelId || channel.guildId !== record.guildId) return null;
     let before;
     for (let i = 0; i < gateway.historyMaxPages; i++) {
-      const page = gateway.historyMessages(await waitForRecoveryOperation(() =>
-        fetchNoticePage(gateway, channel, { limit: gateway.historyPageLimit, ...(before ? { before } : {}) }, signal), signal, deadline));
+      const page = gateway.historyMessages(await waitForRecoveryOperation(waitSignal =>
+        fetchNoticePage(gateway, channel, { limit: gateway.historyPageLimit, ...(before ? { before } : {}) }, waitSignal), signal, deadline));
       const ids = page.map(message => message.id);
       if (ids.some(id => !SNOWFLAKE.test(id ?? '') || (before && BigInt(id) >= BigInt(before)))) return null;
       const found = page.find(message => {
@@ -471,8 +472,8 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
     let remaining = gateway.historyMaxMessages;
     for (let i = 0; i < gateway.historyMaxPages && remaining > 0; i++) {
       const limit = Math.min(gateway.historyPageLimit, remaining);
-      const response = await waitForRecoveryOperation(() =>
-        fetchNoticePage(gateway, channel, { limit, ...(before ? { before } : {}) }, signal, { useClientHistory: true }), signal, deadline);
+      const response = await waitForRecoveryOperation(waitSignal =>
+        fetchNoticePage(gateway, channel, { limit, ...(before ? { before } : {}) }, waitSignal, { useClientHistory: true }), signal, deadline);
       if (signal.aborted || position(state)?.activation !== active.activation) return false;
       if (typeof response?.values !== 'function') throw new Error('Town Hall history was unavailable');
       const page = gateway.historyMessages(response);
@@ -501,7 +502,7 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
   async function readHistory(active, signal) {
     const deadline = Date.now() + gateway.recoveryTimeoutMs;
     const channel = await waitForRecoveryOperation(
-      () => gateway.client.channels.fetch(active.channelId, { force: true }), signal, deadline);
+      waitSignal => withRequestSignal(waitSignal, () => gateway.client.channels.fetch(active.channelId, { force: true })), signal, deadline);
     if (channel?.id !== active.channelId || channel.guildId !== active.guildId || channel.isThread?.()) {
       throw new Error('configured Town Hall channel could not be read');
     }

@@ -1,4 +1,7 @@
 const discord = () => require('discord.js') as typeof import('discord.js');
+const { withRequestSignal } = require('../../src/discord/rate-limit-wait') as {
+  withRequestSignal<T>(signal: AbortSignal | null | undefined, call: () => T): T;
+};
 
 export interface HistoryPermissionChannel {
   permissionsFor?: (user: unknown) => { has: (permission: bigint) => boolean } | null;
@@ -85,7 +88,7 @@ export async function readAdoptionCutoff(
   if (!channel.messages || typeof channel.messages.fetch !== 'function') throw refusal(ADOPTION_REFUSAL_DETAILS.READER);
   let collection: unknown;
   try {
-    collection = await channel.messages.fetch({ limit: 1 }, { signal });
+    collection = await withRequestSignal(signal, () => channel.messages?.fetch({ limit: 1 }, { signal }));
   } catch (error) {
     if (signal?.aborted) throw refusal(ADOPTION_REFUSAL_DETAILS.STOPPED);
     throw error;
