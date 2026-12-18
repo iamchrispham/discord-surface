@@ -102,7 +102,7 @@ for (const [name, answer, count, waitMs] of [
 ]) {
   test(`a thread lookup 429 with ${name}`, { timeout: 120_000 }, async t => {
     const { lookups, gaps, tryMs } = await lookupTry(t, answer);
-    t.diagnostic(`${lookups.length} thread requests inside one ${tryMs} ms try, gaps ${JSON.stringify(gaps)}`);
+    t.diagnostic(`${lookups.length} thread requests inside one ${tryMs} ms try, first gaps ${JSON.stringify(gaps.slice(0, 5))}`);
     assert.equal(lookups.length, count);
     assert.ok(gaps.every(gap => gap >= waitMs && gap < waitMs + 1000), JSON.stringify(gaps));
   });
@@ -118,7 +118,7 @@ async function besideMain(t, answer, options) {
 }
 
 test('a thread lookup 429 with a usable header waits what the header says, as on main', { timeout: 240_000 }, async t => {
-  const { main, built } = await besideMain(t, () => limited({ message: 'limited', retry_after: 1 }, { 'retry-after': '1' }));
+  const { main, built } = await besideMain(t, () => limited({ message: 'limited', retry_after: 3 }, { 'retry-after': '1' }));
   t.diagnostic(`Retry-After 1: ${built.lookups.length} thread requests inside one try, ${main.lookups.length} on main`);
   assert.deepEqual(built.lookups.map(({ at }) => at), main.lookups.map(({ at }) => at));
   assert.ok(built.gaps.length > 0 && built.gaps.every(gap => gap >= 1000 && gap < 2000));
