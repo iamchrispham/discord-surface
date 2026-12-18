@@ -1646,8 +1646,9 @@ If a restart, reconnect, or explicit recovery meets another deadline, the count 
 zero and the first retry is due one minute later. A new deadline during delivery also
 starts a fresh schedule. The timed retry hands retryable network failures and failed delivery
 to the normal recovery follow-up. If that follow-up's own delivery lookup records another
-server error (HTTP 500 to 599), queued messages wait for the next reconnect. A later message in
-the thread leaves them queued.
+server error (HTTP 500 to 599), the thread goes back to the timed retry, whose first try one
+minute later reads the thread and delivers the queued messages. A later message in the thread
+does not deliver them sooner.
 See [#800](https://github.com/iamchrispham/discord-surface/issues/800). The deadline schedule
 ends when the thread recovers, is deleted or refused, loses its binding, or the Gateway
 disconnects or stops.

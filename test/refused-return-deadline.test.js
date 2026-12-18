@@ -404,7 +404,7 @@ test('a failed reconnect after ten deadlines allows one more return before stopp
 });
 
 for (const status of [500, 503]) {
-  test(`a reconnect after ten deadlines whose thread read gets a ${status} is read again later and delivers once`, options, async t => {
+  test(`a reconnect after ten deadlines whose thread read gets a ${status} returns the thread at its next try and delivers once`, options, async t => {
     const { f } = await begin(t);
     post(f, '101');
     for (let attempt = 0; attempt < 10; attempt++) await expireReturn(t, f);
@@ -415,11 +415,12 @@ for (const status of [500, 503]) {
     f.fail(null);
     const threadReads = () => f.calls.filter(call => call.id === THREAD).length;
     const reads = threadReads();
-    await advance(t, f, record(f).nextTryAt - Date.now());
+    const due = record(f).nextTryAt;
+    while (Date.now() + MINUTE < due) await advance(t, f, MINUTE);
     assert.deepEqual([threadReads(), f.boundary(THREAD).state, f.dispatched.length], [reads, 'unavailable', 0]);
-    await advance(t, f, 6 * 60 * MINUTE);
+    await advance(t, f, MINUTE);
     assert.ok(threadReads() > reads);
-    assert.deepEqual([f.boundary(THREAD).state, record(f)], ['ready', null]);
+    assert.deepEqual([f.boundary(THREAD).state, record(f), f.dispatched.map(message => message.id)], ['ready', null, ['101']]);
     await advance(t, f, 6 * 60 * MINUTE);
     assert.deepEqual(f.dispatched.map(message => message.id), ['101']);
   });
