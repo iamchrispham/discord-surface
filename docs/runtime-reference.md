@@ -1461,8 +1461,8 @@ header says. This holds for the Gateway's client and for the clients of the bind
 provisioning and ticket thread commands. Two clients keep their own handling, as before. The
 handoff fence asks once more after a wait that the header or the body names, if it fits before
 the fence deadline, and makes one request when no wait is named. The automatic return of refused
-threads makes one request on any 429 and tries again after the named wait, or after one minute
-when none is named. A ticket thread create, archive or reopen checks the binding and the command
+threads makes one request on any 429, and the thread then stays away for the named wait and never
+less than one minute. A ticket thread create, archive or reopen checks the binding and the command
 deadline again before each retry, and sends nothing once either has changed or passed.
 
 Accepted input is durable before a Discord handler returns. After authorized intake commits, a
