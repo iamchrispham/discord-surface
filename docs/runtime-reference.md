@@ -1541,16 +1541,24 @@ another attempt. One with `terminal: true` was given up. It carries a `reason` w
 window ran out, and that reason names a rate limit when a 429 caused it.
 
 Discord counts a channel's reactions apart from its messages, so a 429 on any reaction, a 👀 or a
-receipt reaction, holds every later reaction to that channel, and nothing else, until its
-`retry_after` has passed. The hold is stored when the 429's headers arrive and extended when its
-body names a longer wait. A global 429 on a reaction, a receipt or a notice holds every reaction
-and every receipt on every channel, and notices wait it out too. Both holds are stored, capped at one hour
+receipt reaction, holds every later reaction to that channel until its wait has passed. The 👀
+and a text receipt do not hold each other. A receipt reaction is still held by its destination's
+receipt wait, as before, as well as by the reaction wait and the global wait. A global 429 on a
+reaction, a receipt or a notice holds every reaction and every receipt on every channel, and
+notices wait it out too. Each hold is stored when the 429's headers arrive and is counted from
+that moment: `Retry-After` or the body's `retry_after`, whichever is longer, else
+`X-RateLimit-Reset-After`, else one second. A body read later can only lengthen the hold or mark
+it global, never restart it. The hold is global when `X-RateLimit-Global` is `true`,
+`X-RateLimit-Scope` is `global`, or the body says `global`. Holds are stored, capped at one hour
 like receipt waits, so they survive a restart. A 👀 that comes due during a hold is tried when the
 hold ends, and waiting is not an attempt: its row carries `held: true` and a `retryAt` at the end
 of the hold, or it is given up the same way when the hold ends past the 60 second window. A
-receipt that comes due during a hold records `not_sent` with `requestSkipped: true` and keeps its
-retry. It is sent when its message is next replayed, as a receipt held by its destination's own
-wait is, and not when the hold ends.
+receipt that comes due during a hold, checked again just before its request after any thread
+lookup, records `not_sent` with `requestSkipped: true` and keeps its retry. It is sent when its
+message is next replayed, as a receipt held by its destination's own wait is, and not when the
+hold ends. Not covered: a not-submitted notice that gets a single try does not wait for the
+global hold, and the channel and thread lookups made before a receipt can still meet a global
+limit.
 
 A message to a session reached through a listener (a Claude Channels or Monitor session) that has
 no recorded pickup 5 minutes after its latest offer to the listener gets one reply from the

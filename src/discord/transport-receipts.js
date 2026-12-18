@@ -2,7 +2,7 @@ const { REACTION } = require('../acknowledgment');
 const { MESSAGE_STATES, READINESS, TRANSPORT_RECEIPT_OUTCOMES } = require('../state');
 const { deletedDecisionStatus, parentForDeletedDecision } = require('../state/decision-failure-notice');
 const { noticeWait } = require('../state/notice-retries');
-const { holdReactions, reactionHold } = require('../state/transport-receipts');
+const { activeGlobalWait, holdReactions, reactionHold } = require('../state/transport-receipts');
 const { cancelResponseBody, discordResponseError, extendRetryAfter, sendDiscordMessage } = require('./http-transport');
 const { caughtError, caughtReader, caughtText, classifyDiscordRecoveryResponse, discordRateLimit,
   isDeletedChannelError } = require('./recovery-fetch');
@@ -57,12 +57,14 @@ function classifyTransportReceiptError(error, read = caughtReader(error)) {
   return 'unknown';
 }
 
-function holdAfterRateLimit(state, channelId, error) {
+// Counted from `at`, when the 429's headers arrived, so a body read later can only lengthen the hold, never restart it.
+function holdAfterRateLimit(state, channelId, error, at = Date.now()) {
   const read = caughtReader(error);
   const limit = classifyDiscordRecoveryResponse(error, read).rateLimit;
   if (!limit) return;
   try {
-    holdReactions(state, channelId, Date.now() + (limit.retryAfterMs ?? BARE_RATE_LIMIT_WAIT_MS),
+    const resetAfterMs = Math.ceil(Number(read('headers')?.get?.('x-ratelimit-reset-after') || NaN) * 1000);
+    holdReactions(state, channelId, at + (limit.retryAfterMs ?? (resetAfterMs > 0 ? resetAfterMs : BARE_RATE_LIMIT_WAIT_MS)),
       limit.global || read('globalRateLimit') === true);
   } catch {} // A hold the store cannot save leaves each sender its own record of the 429.
 }
@@ -95,19 +97,27 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
   let rateLimitError;
   let reactionChannelId;
   let held = false;
+  let limitedAt;
   let content = receipt.content;
+  const holdFromHeaders = (error, headers) => {
+    limitedAt = Date.now();
+    holdAfterRateLimit(gateway.state, receipt.reaction ? reactionChannelId : null, Object.assign(error, { headers }), limitedAt);
+  };
   const beforeLookup = () => {
     notStopped();
     requestStarted = true;
   };
   const beforeRequest = () => {
     notStopped();
+    let heldUntil = 0;
     if (receipt.reaction) {
       reactionChannelId = message.channelId || message.channel?.id;
-      const heldUntil = reactionHold(gateway.state, reactionChannelId);
-      held = heldUntil > Date.now();
-      if (held) throw Object.assign(new Error('Discord reaction waits out a rate limit'), { outcome: 'not_sent', heldUntil });
+      heldUntil = reactionHold(gateway.state, reactionChannelId);
+    } else if (receipt.savedReceipt) {
+      heldUntil = activeGlobalWait(gateway.state) ?? 0;
     }
+    held = heldUntil > Date.now();
+    if (held) throw Object.assign(new Error('Discord request waits out a rate limit'), { outcome: 'not_sent', heldUntil });
     if (receipt.uncertain) {
       const [hold] = gateway.state.listUncertainHolds(message.id);
       if (!hold || hold.holdId !== receipt.holdId) {
@@ -183,9 +193,8 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
           if (!response?.ok) {
             const error = discordResponseError(response, 'Discord acknowledgment request rejected');
             if (error.status === 429) {
-              rateLimitError = Object.assign(error, { headers: response.headers });
-              // Held from the headers at once, since the body can arrive late or never. The catch extends it from the body.
-              holdAfterRateLimit(gateway.state, reactionChannelId, error);
+              rateLimitError = error;
+              holdFromHeaders(error, response.headers);
               await extendRetryAfter(response, error);
             }
             await cancelResponseBody(response);
@@ -201,7 +210,8 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
           content, nonce: receipt.nonce, signal: controller.signal,
           timeoutMs: gateway.recoveryTimeoutMs, allowedMentions: { parse: [], replied_user: receipt.allowedMentions?.repliedUser === true },
           readErrorCode: receipt.decisionFailure && !receipt.decisionParent,
-          messageReference: receipt.decisionParent ? null : { message_id: receipt.reply?.messageReference ?? message.id, fail_if_not_exists: false }
+          messageReference: receipt.decisionParent ? null : { message_id: receipt.reply?.messageReference ?? message.id, fail_if_not_exists: false },
+          onRateLimit: (error, response) => holdFromHeaders(error, response?.headers)
         });
       }
     } else if (gateway.discordToken && gateway.client?.rest) {
@@ -245,7 +255,7 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
       gateway.markThreadDeliveryUnavailable(message, error);
     }
     if (writeStarted) {
-      holdAfterRateLimit(gateway.state, receipt.reaction ? reactionChannelId : null, rateLimitError ?? error);
+      holdAfterRateLimit(gateway.state, receipt.reaction ? reactionChannelId : null, rateLimitError ?? error, limitedAt);
       throw rateLimitError ?? error;
     }
     if (receipt.canSendNotice && (!receipt.canSendNotice() || connectionEpoch !== gateway.connectionEpoch)) {
@@ -291,7 +301,8 @@ function createTransportReceiptDelivery({ state, sendTransportReceipt, trackRece
       nonce: authorized.nonce,
       enforceNonce: true,
       allowedMentions: { parse: [], repliedUser: false },
-      reply: { messageReference: message.id, failIfNotExists: false }
+      reply: { messageReference: message.id, failIfNotExists: false },
+      savedReceipt: true
     };
     const sender = sendTransportReceipt || (async (source, receipt) => {
       if (!receipt.reaction) return source.channel?.send(receipt);

@@ -494,4 +494,4 @@ function createTransportReceiptHandlers({
   };
 }
 
-module.exports = { createTransportReceiptHandlers, FAILED_NOTICE_TRIES, holdReactions, reactionHold };
+module.exports = { activeGlobalWait, createTransportReceiptHandlers, FAILED_NOTICE_TRIES, holdReactions, reactionHold };

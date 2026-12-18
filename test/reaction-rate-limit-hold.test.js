@@ -7,7 +7,7 @@ const test = require('node:test');
 const { DiscordGateway } = require('../src/discord');
 const { ACK, recordNativeAcknowledgment, watchAcknowledgments } = require('../src/acknowledgment');
 const { SurfaceState } = require('../src/state');
-const { noticeWait } = require('../src/state/notice-retries');
+const { extendNoticeWait, noticeWait } = require('../src/state/notice-retries');
 const { fixture: threadFixture } = require('./issue-thread-fixture');
 const { CLAUDE_ID, CODEX_ID, bindBoth, fixture } = require('./surface-fixtures');
 
@@ -39,8 +39,13 @@ function simulatedDiscord(t) {
     }
     sim.limited.push(request);
     const named = global && !planned.scopeOnly;
-    const headers = new Headers({ 'retry-after': String(wait / 1000), 'x-ratelimit-scope': global ? 'global' : 'user', ...(named ? { 'x-ratelimit-global': 'true' } : {}) });
-    const body = { message: 'You are being rate limited.', retry_after: (planned.bodyWait ?? wait) / 1000, global: named };
+    const headers = new Headers(planned.headers ??
+      { 'retry-after': String(wait / 1000), 'x-ratelimit-scope': global ? 'global' : 'user', ...(named ? { 'x-ratelimit-global': 'true' } : {}) });
+    const body = planned.body ?? { message: 'You are being rate limited.', retry_after: (planned.bodyWait ?? wait) / 1000, global: named };
+    if (planned.bodyGate) {
+      return { ok: false, status: 429, headers, body: { cancel: async () => {} },
+        json: async () => { planned.bodyRead.resolve(); await planned.bodyGate.promise; return body; } };
+    }
     if (!planned.stallBody) return new Response(JSON.stringify(body), { status: 429, headers });
     return { ok: false, status: 429, headers, body: { cancel: async () => {} }, json: () => { planned.stallBody.resolve(); return new Promise(() => {}); } };
   });
@@ -360,6 +365,88 @@ test('a text receipt global 429 holds the next reaction until the wait ends', as
   assert.deepEqual([latestPickup(state, '1902').outcome, counts(sim)], ['sent', { requests: 2, limited: 1 }]);
 });
 
+// The body arrives 100 ms after the headers, naming a shorter wait or a longer one.
+for (const [wait, bodyWait] of [[2000, 1800], [1000, 3000]]) test(`a body naming a ${bodyWait < wait ? 'shorter' : 'longer'} wait 100 ms after the headers leaves the hold counted from the headers`, async t => {
+  const end = Math.max(wait, bodyWait);
+  const { state, gateway, sim, watcher } = setup(t);
+  await watcher.stop();
+  pickedUp(state, CODEX, '2001');
+  pickedUp(state, CODEX, '2002');
+  const bodyRead = Promise.withResolvers();
+  const bodyGate = Promise.withResolvers();
+  sim.plan.push({ wait, bodyWait, global: false, bodyRead, bodyGate });
+  const first = gateway.deliverAcknowledgment('2001');
+  await bodyRead.promise;
+  t.mock.timers.tick(100);
+  bodyGate.resolve();
+  await first;
+  t.mock.timers.tick(end - 150);
+  await gateway.deliverAcknowledgment('2002');
+  assert.deepEqual([latestPickup(state, '2002').held, latestPickup(state, '2002').retryAt], [true, START + end]);
+  t.mock.timers.tick(100);
+  const saved = await gateway.consumer.issueTransportReceipt(accept(state, CODEX, '2003'));
+  assert.deepEqual([saved.outcome.outcome, counts(sim)], ['sent', { requests: 2, limited: 1 }]);
+});
+
+for (const scopeOnly of [false, true]) test(`a text receipt global 429 ${scopeOnly ? 'named by its scope header alone ' : ''}holds other channels before its body arrives`, async t => {
+  const { state, gateway, sim, watcher } = setup(t);
+  await watcher.stop();
+  state.setBindingReadiness(CLAUDE, 'pending');
+  pickedUp(state, CODEX, '2101');
+  const stallBody = Promise.withResolvers();
+  sim.plan.push({ wait: 2000, global: true, scopeOnly, stallBody });
+  const text = gateway.consumer.issueTransportReceipt(accept(state, CLAUDE, '2102'));
+  await stallBody.promise;
+  await gateway.deliverAcknowledgment('2101');
+  const saved = await gateway.consumer.issueTransportReceipt(accept(state, CODEX, '2103'));
+  assert.deepEqual([latestPickup(state, '2101').held, saved.outcome.outcome, saved.outcome.requestSkipped, counts(sim)],
+    [true, 'not_sent', true, { requests: 1, limited: 1 }]);
+  t.mock.timers.tick(gateway.recoveryTimeoutMs);
+  assert.equal((await text).outcome.outcome, 'rate_limited');
+});
+
+test('a 429 with only X-RateLimit-Reset-After holds its channel for that wait', async t => {
+  const { state, gateway, sim, watcher } = setup(t);
+  await watcher.stop();
+  pickedUp(state, CODEX, '2201');
+  pickedUp(state, CODEX, '2202');
+  sim.plan.push({ wait: 4000, global: false, headers: { 'x-ratelimit-reset-after': '4' }, body: { message: 'You are being rate limited.' } });
+  await gateway.deliverAcknowledgment('2201');
+  t.mock.timers.tick(2000);
+  await gateway.deliverAcknowledgment('2202');
+  assert.deepEqual([latestPickup(state, '2202').held, latestPickup(state, '2202').retryAt, counts(sim)],
+    [true, START + 4000, { requests: 1, limited: 1 }]);
+});
+
+test('a text receipt is checked against the global wait again after its thread lookup', async t => {
+  const f = threadFixture(t);
+  f.ready();
+  f.state.markThreadBoundary(f.child.id, 'pending', 'fixture paused delivery', null, null, f.state.getBinding(f.parent.id));
+  f.gateway.discordToken = 'fixture-token';
+  f.client.rest = {};
+  t.mock.timers.enable({ apis: ['Date'], now: START });
+  const sim = simulatedDiscord(t);
+  f.state.acceptDiscordMessage({ id: '2301', channelId: f.child.id, guildId: 'guild', authorId: 'operator', content: 'question' });
+  const message = f.state.getMessage('2301');
+  const fetchChannel = f.client.channels.fetch;
+  const lookup = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  f.client.channels.fetch = async (...args) => {
+    lookup.resolve();
+    await release.promise;
+    return fetchChannel(...args);
+  };
+  const first = f.gateway.consumer.issueTransportReceipt(message);
+  await lookup.promise;
+  extendNoticeWait(f.state, null, START + 2000, START, true);
+  release.resolve();
+  const held = await first;
+  assert.deepEqual([held.outcome.outcome, held.outcome.requestSkipped, held.outcome.retryable, sim.requests.length], ['not_sent', true, true, 0]);
+  t.mock.timers.tick(2000);
+  const sent = await f.gateway.consumer.issueTransportReceipt(message, { retryOnly: true });
+  assert.deepEqual([sent.outcome.outcome, sim.requests.map(request => request.method)], ['sent', ['POST']]);
+});
+
 test('as on main: a channel 429 holds no other channel, and a 503 keeps its own backoff and holds nothing', async t => {
   const { state, sim, watcher } = setup(t);
   pickedUp(state, CODEX, '901');
@@ -375,17 +462,28 @@ test('as on main: a channel 429 holds no other channel, and a 503 keeps its own 
   assert.deepEqual(sim.requests.map(request => request.messageId), ['901', '902', '903']);
 });
 
+const SRC = path.join(__dirname, '..', 'src');
+
+function sourcesMatching(pattern, dir = SRC) {
+  return fs.readdirSync(dir, { withFileTypes: true }).flatMap(entry => {
+    const file = path.join(dir, entry.name);
+    if (entry.isDirectory()) return sourcesMatching(pattern, file);
+    const source = /\.(js|ts)$/.test(entry.name) && !entry.name.endsWith('.d.ts') ? fs.readFileSync(file, 'utf8') : '';
+    return pattern.test(source) ? [path.relative(SRC, file)] : [];
+  });
+}
+
 test('reactions are sent only from the shared request', () => {
-  const root = path.join(__dirname, '..', 'src');
-  const sites = [];
-  const walk = dir => {
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      const file = path.join(dir, entry.name);
-      if (entry.isDirectory()) walk(file);
-      else if (/\.(js|ts)$/.test(entry.name) && !entry.name.endsWith('.d.ts') &&
-        /\.react\s*\(|\/reactions\//.test(fs.readFileSync(file, 'utf8'))) sites.push(path.relative(root, file));
-    }
-  };
-  walk(root);
-  assert.deepEqual(sites, [path.join('discord', 'transport-receipts.js')]);
+  assert.deepEqual(sourcesMatching(/\.react\s*\(|\/reactions\//), [path.join('discord', 'transport-receipts.js')]);
+});
+
+test('each wait for a 429 body stores the hold from the headers before it awaits the body', () => {
+  const sites = sourcesMatching(/await\s+extendRetryAfter\s*\(/).sort();
+  assert.deepEqual(sites, [path.join('discord', 'http-transport.js'), path.join('discord', 'transport-receipts.js')]);
+  const before = { 'http-transport.js': /onRateLimit\?\.\([^;]*\);\s*await\s+extendRetryAfter\s*\(/g,
+    'transport-receipts.js': /holdFromHeaders\([^;]*\);\s*await\s+extendRetryAfter\s*\(/g };
+  for (const site of sites) {
+    const source = fs.readFileSync(path.join(SRC, site), 'utf8');
+    assert.equal(source.match(before[path.basename(site)])?.length, source.match(/await\s+extendRetryAfter\s*\(/g).length, site);
+  }
 });
