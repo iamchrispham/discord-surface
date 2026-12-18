@@ -53,17 +53,26 @@ if (!fs.existsSync(args[args.indexOf('-f') + 1])) process.exit(4);
 process.stdout.write(${JSON.stringify(SPOKEN)});`,
   silent: 'process.stdout.write(\'  \\n\');',
   failed: 'process.stderr.write(\'Error: the model file is unreadable\\n\');\nprocess.exit(3);',
-  hang: `fs.appendFileSync(log, 'start\\n');
-process.on('SIGTERM', () => { fs.appendFileSync(log, 'term\\n'); process.exit(0); });
+  hang: `process.on('SIGTERM', () => { fs.appendFileSync(log, 'term\\n'); process.exit(0); });
+fs.appendFileSync(log, 'start\\n');
 setTimeout(() => process.exit(0), 20000);`,
   slow: `fs.appendFileSync(log, 'start\\n');
 setTimeout(() => { fs.appendFileSync(log, 'end\\n'); process.stdout.write('slow words'); }, 150);`,
   long: `process.stdout.write(${JSON.stringify('word '.repeat(700))});`,
   markers: 'process.stdout.write(\' [BLANK_AUDIO]\\n (silence)\\n [ Silence ]\\n\');',
   mixed: 'process.stdout.write(\' hello [BLANK_AUDIO] there\\n (laughs) friend\\n\');',
+  words: `process.stdout.write(${JSON.stringify(' Call (415) about it (not today), see [1], option (a), (keep this private) and (not b).\n')});`,
+  laughs: 'process.stdout.write(\' (laughs) no, really\\n\');',
+  // Prints its text only once the test has moved the clock where it wants and written the go file.
+  waitGo: `fs.appendFileSync(log, 'start\\n');
+const go = setInterval(() => {
+  if (!fs.existsSync(log + '.go')) return;
+  clearInterval(go);
+  process.stdout.write(${JSON.stringify(SPOKEN)});
+}, 20);
+setTimeout(() => process.exit(9), 20000).unref();`,
   // Ignores the first signal and ends 2 seconds later, reporting whether its folder was still there.
-  stubborn: `fs.appendFileSync(log, 'start\\n');
-const folder = require('node:path').dirname(args[args.indexOf('-f') + 1]);
+  stubborn: `const folder = require('node:path').dirname(args[args.indexOf('-f') + 1]);
 process.on('SIGTERM', () => {
   fs.appendFileSync(log, 'term\\n');
   setTimeout(() => {
@@ -71,6 +80,7 @@ process.on('SIGTERM', () => {
     process.exit(0);
   }, 2000);
 });
+fs.appendFileSync(log, 'start\\n');
 setTimeout(() => process.exit(0), 20000);`
 };
 PROGRAMS.hangOnce = `if (fs.existsSync(log + '.hung')) {\n${PROGRAMS.text}\n} else {\nfs.writeFileSync(log + '.hung', '');\n${PROGRAMS.hang}\n}`;
@@ -171,6 +181,7 @@ async function gatewayFixture(t, { program = 'text', engine = true, missing = fa
   const gate = name => new Promise(resolve => { gates[name] = resolve; });
   let readGate = null;
   let threadGate = null;
+  let heldLookups = 0;
   const rest = {
     async get(route) {
       if (!route.startsWith('/channels/')) throw new Error('this fixture reads only messages');
@@ -186,7 +197,10 @@ async function gatewayFixture(t, { program = 'text', engine = true, missing = fa
     // Only the next lookup of the thread waits, so a later lookup of it is not held.
     channels: { async fetch(id) {
       const held = id === THREAD ? threadGate : null;
-      if (held) threadGate = null;
+      if (held) {
+        threadGate = null;
+        heldLookups += 1;
+      }
       await held;
       return channels.get(id) ?? null;
     } }
@@ -258,6 +272,10 @@ async function gatewayFixture(t, { program = 'text', engine = true, missing = fa
     releaseRead() { gates.read?.(); readGate = null; },
     holdThread() { threadGate = gate('thread'); },
     releaseThread() { gates.thread?.(); },
+    heldLookups: () => heldLookups,
+    go: () => fs.writeFileSync(path.join(dir, 'engine.log.go'), ''),
+    refusedCauses: id => state.db.prepare(`SELECT json_extract(detail, '$.voiceMessage.noTranscript') AS cause FROM receipts
+      WHERE kind='intake-rejected' AND json_extract(detail, '$.discordId')=? ORDER BY id`).all(id).map(row => row.cause),
     reconfigure(changes) {
       state.setConfig({ guildId: '100', operatorId: '900', secretFile, speechEngine: { ...speechEngine, ...changes } });
     },
@@ -441,8 +459,15 @@ test('a voice message read by the startup catch-up is transcribed like a live on
 });
 
 test('a transcript longer than one message is quoted in parts, each a reply posted in order', { timeout: 60000 }, async t => {
-  const f = await gatewayFixture(t, { program: 'long' });
+  let answerSecond;
+  const second = new Promise(resolve => { answerSecond = resolve; });
+  const f = await gatewayFixture(t, { program: 'long',
+    respond: body => body.content.startsWith('> word') ? second.then(() => okResponse('part-2')) : null });
   await f.send(discordMessage(f.library, f.parent, '102'));
+  await until(() => f.posts.length === 2, 'the second part');
+  await f.advance(f.at() + 5);
+  assert.deepEqual(f.offered(), [], 'handed over before the second part was answered');
+  answerSecond();
   await f.finished('102');
   await f.advance(f.at() + 5);
   const parts = f.posts.filter(post => post.body.message_reference?.message_id === '102').map(post => post.body);
@@ -468,7 +493,11 @@ for (const [name, options, change, cause] of [
   ['with no engine, then an engine set up', { missing: true }, f => fs.writeFileSync(path.join(f.dir, 'absent.bin'), 'model'),
     'no speech engine is set up on this machine'],
   ['as too long, then the limit raised', { duration: 301 }, f => f.reconfigure({ maxRecordingSecs: 600 }),
-    'it is longer than the speech engine takes']
+    'it is longer than the speech engine takes'],
+  ['with no engine, then an engine set up with a lower limit', { missing: true }, f => {
+    fs.writeFileSync(path.join(f.dir, 'absent.bin'), 'model');
+    f.reconfigure({ maxRecordingSecs: 1 });
+  }, 'no speech engine is set up on this machine']
 ]) {
   test(`a note refused ${name} stays refused after a restart and catch-up meet it`, { timeout: 60000 }, async t => {
     const f = await gatewayFixture(t, { missing: options.missing });
@@ -483,6 +512,8 @@ for (const [name, options, change, cause] of [
     await f.advance(f.at() + 120);
     assert.equal(f.state.getMessage('102'), null);
     assert.deepEqual([f.offered(), f.audioReads, f.repliesTo('102')], [[], [], [plainReply(cause)]]);
+    const causes = f.refusedCauses('102');
+    assert.ok(causes.length >= 2 && causes.every(recorded => recorded === causes[0]), `the first reason changed: ${causes}`);
   });
 }
 
@@ -491,7 +522,7 @@ test('a quote whose thread lookup is slow is posted before the hand-over', { tim
   await f.send(discordMessage(f.library, f.thread, '102'));
   await until(() => f.engineLog().includes('start'), 'the speech program to start');
   f.holdThread();
-  await until(() => f.engineLog().includes('end'), 'the speech program to end');
+  await until(() => f.heldLookups() === 1, 'the quote to enter its thread lookup');
   await f.advance(f.at() + 5);
   assert.deepEqual([f.offered(), f.result('102')], [[], []], 'handed over while the quote waited for its thread');
   f.releaseThread();
@@ -510,13 +541,24 @@ test('a quote post that never answers holds the hand-over only until that post t
   assert.deepEqual(f.offered(), ['102']);
 });
 
-for (const [program, expected] of [['markers', { result: 'empty' }], ['mixed', { result: 'text', text: 'hello there\nfriend' }]]) {
-  test(`speech program output of ${program} keeps only real words`, { timeout: 60000 }, async t => {
+for (const [program, text] of [
+  ['markers', null],
+  ['mixed', 'hello [BLANK_AUDIO] there\n (laughs) friend'],
+  ['words', 'Call (415) about it (not today), see [1], option (a), (keep this private) and (not b).'],
+  ['laughs', '(laughs) no, really']
+]) {
+  test(`speech program output of ${program}: only markers is silence, a text with words keeps them whole`, { timeout: 60000 }, async t => {
     const f = await gatewayFixture(t, { program });
     await f.send(discordMessage(f.library, f.parent, '102'));
     await f.finished('102');
-    assert.deepEqual(f.result('102').map(({ result, text }) => ({ result, ...(text ? { text } : {}) })), [expected]);
-    assert.deepEqual(f.offered(), program === 'markers' ? [] : ['102']);
+    assert.deepEqual(f.result('102').map(saved => saved.text ?? saved.result), [text ?? 'empty']);
+    assert.deepEqual(f.offered(), text ? ['102'] : []);
+    if (text) assert.ok(f.events[0].content.endsWith(`\n\n${text}`), f.events[0].content);
+    if (program === 'words') {
+      for (const kept of ['415', 'not today', '\\[1\\]', '\\(a\\)', 'keep this private', 'not b']) {
+        assert.ok(f.repliesTo('102')[0].includes(kept), `the quote lost ${kept}`);
+      }
+    }
   });
 }
 
@@ -561,3 +603,65 @@ test('a read by id held by a rate limit after a restart does not carry the note 
   await f.advance(f.at() + 5);
   assert.deepEqual([f.offered(), f.audioReads, f.repliesTo('102')], [[], [AUDIO_URL], [plainReply('the speech engine took too long')]]);
 });
+
+const limited = () => ({ ok: false, status: 429, headers: { get: () => null }, json: async () => ({ retry_after: 1, global: false }) });
+const savedAt = (f, id) => (Date.parse(f.state.db.prepare("SELECT created_at FROM receipts WHERE kind='voice-transcript' AND discord_id=?")
+  .get(id).created_at) - START) / 1000;
+
+test('a text ready inside the limit is saved and handed over at the deadline while its quote post has not answered',
+  { timeout: 60000 }, async t => {
+    const f = await gatewayFixture(t, { program: 'waitGo', respond: body => body.content === QUOTE ? new Promise(() => {}) : null });
+    await f.send(discordMessage(f.library, f.parent, '102'));
+    await until(() => f.engineLog().includes('start'), 'the speech program to start');
+    await f.advance(30);
+    await f.send(discordMessage(f.library, f.parent, '103'));
+    await f.advance(44);
+    f.go();
+    await until(() => f.posts.length === 1, 'the quote post');
+    assert.deepEqual(f.result('102'), []);
+    await f.advance(46);
+    await until(() => (f.engineLog().match(/decode/g) ?? []).length === 2, 'the next recording to start');
+    await f.advance(f.at() + 2);
+    assert.deepEqual([f.result('102').map(saved => saved.result), Math.floor(savedAt(f, '102')), f.offered()], [['text'], 45, ['102']]);
+  });
+
+test('a quote whose first try ends long before the deadline saves the text then, and nothing at the deadline', { timeout: 60000 },
+  async t => {
+    let answer;
+    const held = new Promise(resolve => { answer = resolve; });
+    const f = await gatewayFixture(t, { respond: body => body.content === QUOTE ? held.then(() => okResponse('quote')) : null });
+    await f.send(discordMessage(f.library, f.parent, '102'));
+    await until(() => f.posts.length === 1, 'the quote post');
+    await f.advance(10);
+    assert.deepEqual(f.result('102'), []);
+    answer();
+    await f.finished('102');
+    await f.advance(60);
+    assert.deepEqual([f.result('102').map(saved => saved.result), savedAt(f, '102') < 15, f.offered()], [['text'], true, ['102']]);
+  });
+
+test('a rate-limited first part hands the note over at once and the parts follow in order', { timeout: 60000 }, async t => {
+  let tries = 0;
+  const f = await gatewayFixture(t, { program: 'long',
+    respond: body => body.content.startsWith('Automatic transcript') && tries++ === 0 ? limited() : null });
+  await f.send(discordMessage(f.library, f.parent, '102'));
+  await f.finished('102');
+  assert.deepEqual([f.offered(), f.repliesTo('102').length], [['102'], 1]);
+  await f.advance(f.at() + 65);
+  const parts = f.repliesTo('102').slice(1);
+  assert.deepEqual(parts.map(part => part.startsWith('Automatic transcript') ? 'first' : 'second'), ['first', 'second']);
+});
+
+test('a text ready while Discord cannot be reached is handed over at once and its quote is posted once on resume',
+  { timeout: 60000 }, async t => {
+    const f = await gatewayFixture(t, { program: 'waitGo' });
+    await f.send(discordMessage(f.library, f.parent, '102'));
+    await until(() => f.engineLog().includes('start'), 'the speech program to start');
+    f.gateway.setTransportReady(false);
+    f.go();
+    await f.finished('102');
+    assert.deepEqual(f.repliesTo('102'), []);
+    f.gateway.setTransportReady(true);
+    await f.advance(f.at() + 65);
+    assert.deepEqual([f.offered(), f.repliesTo('102')], [['102'], [QUOTE]]);
+  });
