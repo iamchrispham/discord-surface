@@ -9,7 +9,7 @@ const { scheduleTimeout } = require('../scheduled-callback');
 const { completeCommandCleanup } = require('./command-cleanup');
 const { printedStoreFlags } = require('./printed-command');
 const { archiveAfterDelivery } = require('./ticket-thread-archive');
-const { OPERATOR_MEMBERSHIP, addTicketThreadOperator } = require('./ticket-thread-operator');
+const { OPERATOR_MEMBERSHIP, addTicketThreadOperator, sendWithAuthority } = require('./ticket-thread-operator');
 const {
   assertTicketThreadBindingCurrent: assertStillBound, claimTicketOpen, findTicketThread, findTicketThreadById,
   readTicketThreadDelivery, recordTicketThreadArchived,
@@ -52,7 +52,7 @@ async function callerBinding(state, args, dependencies) {
   return binding;
 }
 
-async function openOnDiscord({ state, client, binding, ticket, recorded, discord, signal, pending }) {
+async function openOnDiscord({ state, client, binding, ticket, recorded, discord, signal, deadline, pending }) {
   if (recorded) {
     try {
       // A thread deleted while the Gateway was stopped still has an active enrollment, so ask Discord.
@@ -86,9 +86,10 @@ async function openOnDiscord({ state, client, binding, ticket, recorded, discord
     if (signal?.aborted) throw new Error('Ticket thread open stopped before creating the thread');
     pending.createUnresolved = true;
     try {
-      thread = await parent.threads.create({
+      thread = await sendWithAuthority(client, { method: 'POST', route: discord.Routes.threads(parent.id), signal, deadline,
+        assertBound: () => assertStillBound(state, binding) }, () => parent.threads.create({
         name: ticket, type: ChannelType.PublicThread, autoArchiveDuration: ThreadAutoArchiveDuration.OneWeek, reason: `Ticket ${ticket}`
-      });
+      }));
     } catch (error) {
       // Only a 4xx answer proves Discord created nothing, and a lost or failed request may still have made the thread.
       if (error?.status >= 400 && error?.status < 500) pending.createUnresolved = false;
@@ -125,7 +126,7 @@ async function threadOpen(args, dependencies = {}) {
     const deadline = Date.now() + RECOVERY_LIMITS.timeoutMs;
     const config = state.requireConfig();
     await waitForRecoveryOperation(() => client.login((dependencies.readSecret || readSecret)(config.secretFile)), controller.signal, deadline, stop);
-    const opened = await waitForRecoveryOperation(() => openOnDiscord({ state, client, binding, ticket, recorded, discord, signal: controller.signal, pending }),
+    const opened = await waitForRecoveryOperation(() => openOnDiscord({ state, client, binding, ticket, recorded, discord, signal: controller.signal, deadline, pending }),
       controller.signal, deadline, stop);
     const reused = wasActive && opened.threadId === recorded.threadId;
     const gatewayWake = reused ? null : (dependencies.requestGatewayRecovery || requestGatewayRecovery)(paths, {
@@ -213,7 +214,8 @@ async function threadArchive(args, dependencies = {}) {
       },
       setArchived: thread => waitForRecoveryOperation(() => {
         assertStillBound(state, binding);
-        return thread.setArchived(true, `Ticket ${opened.ticket} closed`);
+        return sendWithAuthority(client, { method: 'PATCH', route: discord.Routes.channel(threadId), action: 'archive', signal: controller.signal,
+          deadline, assertBound: () => assertStillBound(state, binding) }, () => thread.setArchived(true, `Ticket ${opened.ticket} closed`));
       }, controller.signal, deadline, stop)
     });
     if (outcome.archived) recordTicketThreadArchived(state, binding, opened);

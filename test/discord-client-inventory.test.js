@@ -13,7 +13,8 @@ const OWNER = 'owner';
 const GIVE_UP = 'give-up';
 
 // Every Discord or REST client built under src. A waiting client is built inside withRateLimitWait so a 429 that names
-// no wait is not asked again at once; a give-up client stops on any rate limit and keeps the library's own transport.
+// no wait is not asked again at once. A give-up client has the library reject every rate limit, handles the 429 itself,
+// and keeps the library's own transport.
 const SITES = {
   'src/cli/binding-commands.js': [OWNER, OWNER],
   'src/cli/handoff-fence-command.js': [GIVE_UP], // its own 429 handling in src/cli/handoff-fence-rest.js
