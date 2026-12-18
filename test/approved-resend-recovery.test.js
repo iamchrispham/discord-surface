@@ -33,6 +33,23 @@ test('a separate SQLite writer approves a resend without a wake or a successor',
   assert.deepEqual(ids(f), ['101']);
 });
 
+test('a resend another connection approves is dispatched with no folder event and no wake', options, async t => {
+  const { f, approve } = setup(t);
+  await startGateway(f);
+  obstruct(f, '101');
+  await f.gateway.acknowledgments.drain();
+  // The start-up read and the poll's first look both run before the approval.
+  await tick(t, 100);
+  approve('101');
+  // One poll turn, the watch's settle time, then the first owner check.
+  await tick(t, 100);
+  await tick(t, 50);
+  await tick(t, HANDOFF_INITIAL_DELAY_MS);
+  const soon = ids(f);
+  for (let minute = 0; minute < 60; minute++) await tick(t, 60_000);
+  assert.deepEqual({ soon, afterAnHour: ids(f) }, { soon: ['101'], afterAnHour: ['101'] });
+});
+
 test('the operating system reports a separate writer to the store folder watch', { timeout: 2 * OS_NOTICE_BOUND_MS }, async t => {
   const { f, approve } = setup(t, { realWatch: true });
   const watch = fs.watch;

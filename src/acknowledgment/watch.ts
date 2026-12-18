@@ -254,7 +254,7 @@ export function watchAcknowledgments({ state, send, deliver = createAcknowledgme
   schedule();
   return {
     drain,
-    wakeBy(at: number) {
+    wakeBy(at: number = Date.now() + ACK_WATCH_SETTLE_MS) {
       if (Number.isFinite(at)) schedule(Math.max(0, at - Date.now()));
     },
     async stop() {

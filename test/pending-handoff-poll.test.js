@@ -1,6 +1,10 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { DatabaseSync } = require('node:sqlite');
 const test = require('node:test');
 const ts = require('typescript');
 const { DiscordGateway } = require('../src/discord');
@@ -94,6 +98,82 @@ test('two bindings failing on the same poll each log their wake failure', t => {
     'thread discovery wake 100 callback failed: wake 100',
     'thread discovery wake 200 callback failed: wake 200'
   ]);
+});
+
+// A real store with the poll's own connection and a second one, so data_version moves only for the second.
+function startStorePoll(t) {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 0 });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-845-poll-'));
+  const file = path.join(dir, 'store.sqlite');
+  const own = new DatabaseSync(file);
+  own.exec('CREATE TABLE notes (n INTEGER)');
+  const other = new DatabaseSync(file);
+  t.after(() => {
+    own.close();
+    other.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const wakes = [];
+  const lines = [];
+  let readFails = false;
+  const gateway = Object.assign(Object.create(DiscordGateway.prototype), {
+    started: true,
+    stopping: false,
+    pendingHandoffRecoveryPollTimer: null,
+    logger: line => lines.push(line),
+    refusedThreadRecovery: { discover() {} },
+    townHallHoldRecovery: { discover() {} },
+    state: { get db() {
+      if (readFails) throw new Error('injected version read failure');
+      return own;
+    } },
+    acknowledgments: { wakeBy: () => wakes.push(Date.now()) }
+  });
+  gateway.schedulePendingHandoffRecoveryPoll();
+  return {
+    own, other, wakes, lines,
+    commit: (db, count = 1) => { for (let n = 0; n < count; n++) db.prepare('INSERT INTO notes VALUES (?)').run(n); },
+    failReads: fails => { readFails = fails; },
+    tick: () => t.mock.timers.tick(100)
+  };
+}
+
+test('the poll wakes the pickup watch once a turn for any number of commits from another connection, never on its first look', t => {
+  const poll = startStorePoll(t);
+  poll.commit(poll.other);
+  poll.tick();
+  assert.deepEqual(poll.wakes, []);
+  poll.commit(poll.other, 3);
+  poll.tick();
+  assert.deepEqual(poll.wakes, [200]);
+  poll.tick();
+  assert.deepEqual(poll.wakes, [200]);
+  assert.deepEqual(poll.lines, []);
+});
+
+test('a commit on the poll\'s own connection does not wake the pickup watch', t => {
+  const poll = startStorePoll(t);
+  poll.tick();
+  poll.commit(poll.own, 3);
+  poll.tick();
+  poll.tick();
+  assert.deepEqual(poll.wakes, []);
+  poll.commit(poll.other);
+  poll.tick();
+  assert.deepEqual(poll.wakes, [400]);
+});
+
+test('a failed version read wakes nothing and keeps the version the poll saw before it', t => {
+  const poll = startStorePoll(t);
+  poll.tick();
+  poll.commit(poll.other);
+  poll.failReads(true);
+  poll.tick();
+  assert.deepEqual(poll.wakes, []);
+  assert.deepEqual(poll.lines, ['recovery poll store version callback failed: injected version read failure']);
+  poll.failReads(false);
+  poll.tick();
+  assert.deepEqual(poll.wakes, [300]);
 });
 
 // Walk explicit invocations in the timer and its inline guards. The walk cannot see

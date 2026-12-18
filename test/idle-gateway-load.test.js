@@ -11,12 +11,14 @@ const { REACTION, recordNativeAcknowledgment } = require('../src/acknowledgment'
 const { DiscordGateway } = require('../src/discord');
 const { ClaudeProvider, CodexProvider, observeSubmitted, waitForReply } = require('../src/native');
 const { createRuntimeLifecycle } = require('../src/cli/runtime-lifecycle');
+const { SurfaceState } = require('../src/state');
 const { channelId, createIdleStore, EPOCH, nativeId, seedLiveWaitingShape } = require('./helpers/idle-gateway-store');
 const { idleGatewayOptions } = require('./helpers/idle-gateway-client');
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const POLL = 100;
+const WATCH_SETTLE = 50;
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
 function countSql(t, db) {
@@ -127,7 +129,7 @@ async function start(t, shape, transport = {}) {
   await flush();
   sql.reset();
   timers.fired = 0;
-  return { state, gateway, channel, client, storeChanged, sql, timers, live, observers };
+  return { state, gateway, channel, client, storeChanged, sql, timers, live, observers, secretFile };
 }
 
 const total = counts => [...counts.values()].reduce((sum, n) => sum + n, 0);
@@ -167,6 +169,232 @@ test('poll sees same-store and cross-connection binding changes on the next 100 
   t.mock.timers.tick(1);
   await flush();
   assert.deepEqual(seen, [[2, 200], [3, 300]]);
+});
+
+const PICKUP = '200000';
+const RECEIPTS_AFTER = 'SELECT id, discord_id, kind FROM receipts WHERE id>?';
+const looks = sql => [...sql.executions].filter(([text]) => text.startsWith(RECEIPTS_AFTER)).reduce((sum, [, n]) => sum + n, 0);
+const ownWrites = state => state.db.prepare('SELECT total_changes() AS n').get().n;
+
+function commitElsewhere(state, sql) {
+  const writer = new DatabaseSync(state.dbPath);
+  try {
+    writer.prepare(sql).run();
+  } finally {
+    writer.close();
+  }
+}
+
+// A message the session took, whose pickup is recorded through a second connection, as a listener's process records it.
+async function submitted(t) {
+  const requests = [];
+  const started = await start(t, { scale: 0, history: false }, {
+    dispatch: async () => ({ status: 'submitted' }),
+    async fetch(url, request) {
+      requests.push([Date.now() - EPOCH, request.method, decodeURIComponent(url)]);
+      return { ok: true, status: 200, json: async () => ({ id: '888888' }) };
+    }
+  });
+  const { state, gateway, channel, client } = started;
+  await client.listeners('messageCreate')[0]({
+    id: PICKUP, guildId: 'guild', channelId: channelId(9), channel: channel(channelId(9)),
+    author: { id: 'operator', bot: false }, content: 'Synthetic live input'
+  });
+  await flush();
+  await gateway.consumer.waitForNativeWork();
+  assert.equal(state.getMessage(PICKUP).state, 'submitted');
+  const pickUp = () => {
+    const listener = new SurfaceState(state.dbPath, { machineIdReader: () => 'fake-machine' });
+    try {
+      recordNativeAcknowledgment(listener, { provider: 'codex', messageId: PICKUP, nativeId: nativeId(9), generation: 1 });
+    } finally {
+      listener.close();
+    }
+  };
+  const acks = () => requests.filter(([, method, url]) => method === 'PUT' && url.includes(REACTION.ACKNOWLEDGED))
+    .map(([at]) => at);
+  return { ...started, requests, acks, pickUp };
+}
+
+async function settle() {
+  for (let turn = 0; turn < 6; turn++) await flush();
+}
+
+test('a pickup recorded by another connection is acknowledged one settle time after the next poll with no folder event', async t => {
+  const { acks, pickUp } = await submitted(t);
+  pickUp();
+  t.mock.timers.tick(POLL);
+  await settle();
+  t.mock.timers.tick(WATCH_SETTLE - 1);
+  await settle();
+  const beforeLook = acks();
+  t.mock.timers.tick(1);
+  await settle();
+  const atLook = acks();
+  for (let elapsed = 0; elapsed < HOUR; elapsed += MINUTE) {
+    t.mock.timers.tick(MINUTE);
+    await settle();
+  }
+  assert.deepEqual({ beforeLook, atLook, afterAnHour: acks() }, { beforeLook: [], atLook: [250], afterAnHour: [250] });
+});
+
+test('a pickup and its folder event just before a poll turn get the reaction one settle time after the event, as on main', async t => {
+  const { acks, pickUp, storeChanged } = await submitted(t);
+  t.mock.timers.tick(95);
+  await settle();
+  pickUp();
+  storeChanged();
+  for (let elapsed = 0; elapsed < 100; elapsed += 5) {
+    t.mock.timers.tick(5);
+    await settle();
+  }
+  assert.deepEqual(acks(), [245]);
+});
+
+// Recorded from 9b3cd5f0, where only the folder event wakes the pickup watch.
+const MAIN_PICKUP_WITH_EVENT = { acks: [150], requests: 1, writes: 3 };
+
+test('a pickup recorded by another connection with a folder event as well is acknowledged as on main', async t => {
+  const { acks, requests, state, storeChanged, pickUp } = await submitted(t);
+  pickUp();
+  const before = { requests: requests.length, writes: ownWrites(state) };
+  storeChanged();
+  for (let elapsed = 0; elapsed < 1000; elapsed += 10) {
+    t.mock.timers.tick(10);
+    await settle();
+  }
+  assert.deepEqual({ acks: acks(), requests: requests.length - before.requests, writes: ownWrites(state) - before.writes },
+    MAIN_PICKUP_WITH_EVENT);
+});
+
+test('the poll\'s second look at an unrelated commit with a folder event sends nothing and writes nothing', async t => {
+  let requests = 0;
+  const { state, sql, storeChanged } = await start(t, { scale: 0, history: false }, {
+    fetch: async () => { requests++; return { ok: true, status: 204 }; }
+  });
+  const writes = ownWrites(state);
+  t.mock.timers.tick(20);
+  commitElsewhere(state, "INSERT INTO meta VALUES ('845-note', 'another process')");
+  storeChanged();
+  sql.reset();
+  t.mock.timers.tick(50);
+  await settle();
+  const firstLook = looks(sql);
+  sql.reset();
+  t.mock.timers.tick(30);
+  await settle();
+  t.mock.timers.tick(WATCH_SETTLE);
+  await settle();
+  const secondLook = { looks: looks(sql), executions: total(sql.executions) };
+  t.diagnostic(JSON.stringify({ secondLook: Object.fromEntries(sql.executions) }));
+  for (let elapsed = 0; elapsed < 1000; elapsed += POLL) {
+    t.mock.timers.tick(POLL);
+    await settle();
+  }
+  assert.deepEqual({ firstLook, secondLook: secondLook.looks, requests, writes: ownWrites(state) - writes },
+    { firstLook: 1, secondLook: 1, requests: 0, writes: 0 });
+});
+
+// Recorded from 9b3cd5f0: per 100 ms, [timers scheduled, callbacks fired, statements run, statements prepared],
+// as runs of [count, row].
+const MAIN_IDLE_INTERVALS = [[10, [1, 1, 1, 0]], [1, [1, 1, 4, 3]], [19, [1, 1, 1, 0]], [1, [1, 1, 4, 3]],
+  [19, [1, 1, 1, 0]], [1, [1, 1, 4, 3]], [9, [1, 1, 1, 0]]];
+
+test('with no commit from another connection an idle Gateway schedules, runs and reads the same each 100 ms as on main', async t => {
+  let requests = 0;
+  const { state, sql, timers } = await start(t, { scale: 0, history: false }, {
+    fetch: async () => { requests++; return { ok: true, status: 204 }; }
+  });
+  const scheduled = globalThis.setTimeout.mock;
+  const touch = state.db.prepare('UPDATE bindings SET updated_at=? WHERE channel_id=?');
+  const rows = [];
+  for (let interval = 0; interval < 60; interval++) {
+    // The Gateway's own writes move the poll's change check but not data_version.
+    if (interval % 20 === 10) touch.run(new Date().toISOString(), channelId(0));
+    const before = [scheduled.callCount(), timers.fired, total(sql.executions), total(sql.preparations)];
+    t.mock.timers.tick(POLL);
+    await flush();
+    const after = [scheduled.callCount(), timers.fired, total(sql.executions), total(sql.preparations)];
+    rows.push(after.map((value, index) => value - before[index]));
+  }
+  const runs = [];
+  for (const row of rows) {
+    const last = runs.at(-1);
+    if (last && last[1].join() === row.join()) last[0]++;
+    else runs.push([1, row]);
+  }
+  t.diagnostic(JSON.stringify(runs));
+  assert.deepEqual({ runs, requests }, { runs: MAIN_IDLE_INTERVALS, requests: 0 });
+});
+
+test('stop during a poll turn that woke the pickup watch leaves no timer, read or request behind', async t => {
+  let requests = 0;
+  const { state, gateway, sql, timers } = await start(t, { scale: 0, history: false }, {
+    fetch: async () => { requests++; return { ok: true, status: 204 }; }
+  });
+  const wakeBy = t.mock.method(gateway.acknowledgments, 'wakeBy');
+  const discover = gateway.townHallHoldRecovery.discover;
+  let stopped;
+  t.mock.method(gateway.townHallHoldRecovery, 'discover', (...args) => {
+    stopped ??= gateway.stop();
+    return discover(...args);
+  });
+  commitElsewhere(state, "INSERT INTO meta VALUES ('845-note', 'another process')");
+  t.mock.timers.tick(POLL);
+  await stopped;
+  sql.reset();
+  timers.fired = 0;
+  const scheduled = globalThis.setTimeout.mock.callCount();
+  for (let elapsed = 0; elapsed < MINUTE; elapsed += POLL) t.mock.timers.tick(POLL);
+  await settle();
+  assert.deepEqual({
+    wakes: wakeBy.mock.callCount(), scheduled: globalThis.setTimeout.mock.callCount() - scheduled,
+    fired: timers.fired, executions: total(sql.executions), requests
+  }, { wakes: 1, scheduled: 0, fired: 0, executions: 0, requests: 0 });
+});
+
+test('after a failed receipt read the poll\'s wake waits for the watch\'s backoff to end', async t => {
+  const { state, gateway, storeChanged } = await start(t, { scale: 0, history: false });
+  const wakeBy = gateway.acknowledgments.wakeBy;
+  const wakes = [];
+  t.mock.method(gateway.acknowledgments, 'wakeBy', (...args) => {
+    wakes.push(Date.now() - EPOCH);
+    return wakeBy(...args);
+  });
+  const check = gateway.pickupOverdueReply.check;
+  const drains = [];
+  // Each drain asks for the overdue check first, so its calls mark when the watch looked.
+  t.mock.method(gateway.pickupOverdueReply, 'check', now => {
+    drains.push(now - EPOCH);
+    if (drains.length === 1) throw new Error('fixture store busy');
+    return check(now);
+  });
+  storeChanged();
+  t.mock.timers.tick(50);
+  await settle();
+  commitElsewhere(state, "INSERT INTO meta VALUES ('845-note', 'another process')");
+  t.mock.timers.tick(50);
+  await settle();
+  t.mock.timers.tick(949);
+  await settle();
+  const beforeBackoffEnds = [...drains];
+  t.mock.timers.tick(1);
+  await settle();
+  assert.deepEqual({ wakes, beforeBackoffEnds, drains }, { wakes: [200], beforeBackoffEnds: [150], drains: [150, 1150] });
+});
+
+test('the first poll after a second start records the store version and wakes nothing', async t => {
+  const { state, gateway, secretFile } = await start(t, { scale: 0, history: false });
+  commitElsewhere(state, "INSERT INTO meta VALUES ('845-note', 'another process')");
+  await gateway.start(secretFile);
+  const wakeBy = t.mock.method(gateway.acknowledgments, 'wakeBy');
+  t.mock.timers.tick(POLL);
+  await settle();
+  const firstLook = wakeBy.mock.callCount();
+  commitElsewhere(state, "INSERT INTO meta VALUES ('845-later', 'another process')");
+  t.mock.timers.tick(POLL);
+  await settle();
+  assert.deepEqual({ firstLook, nextLook: wakeBy.mock.callCount() }, { firstLook: 0, nextLook: 1 });
 });
 
 test('a submitted observer reuses custody reads and sees a changed root and a lost generation', async t => {

@@ -18,7 +18,13 @@ that hour executed and prepared 108,060 statements with an empty store and 144,0
 with a pending binding.
 
 The change check detects writes from the Gateway and other store connections. A change
-refreshes discovery reads on the next poll. Binding enumeration grows with the number of
+refreshes discovery reads on the next poll. A write from another connection also wakes the
+acknowledgment watcher to read receipts, so a pickup or an approval written by another
+process is found without the store folder event. That read is the one a folder event starts:
+the pickup overdue check lists listener messages still waiting for pickup and reads the
+offer history of each one, then the watcher reads the newest receipt ID twice and the
+receipts after its cursor. With no listener message waiting and nothing new, that is four
+statements, and it sends and writes nothing. Binding enumeration grows with the number of
 bindings. Ordinary handoff discovery grows with the number of `ordinary-handoff` receipts
 it examines, and refused-thread discovery grows with the number of refusal keys.
 Pending bindings also need an ordinary identity lookup when the store changes. The
@@ -1707,6 +1713,20 @@ with one of these values:
   transport, the first dispatch check is due about 1.05 seconds after the file notice
   (`ACK_WATCH_SETTLE_MS` plus `HANDOFF_INITIAL_DELAY_MS`).
 
+  The watcher learns of a change made by another process in two ways. The operating system
+  reports a change in the store folder, and the Gateway's recovery poll notices, within one
+  poll turn (100 ms), that another store connection has committed (SQLite `data_version`).
+  Either one asks the watcher for a receipt read at its next allowed moment: one settle time
+  later (`ACK_WATCH_SETTLE_MS`, 50 ms) when it is free, one settle time after its current
+  acknowledgment pass ends when it is sending reactions, and when its drain backoff ends after
+  a failed read. With an idle watcher and no folder event, the first dispatch check is due
+  at most 1.15 seconds after the approval (one poll turn, `ACK_WATCH_SETTLE_MS` and
+  `HANDOFF_INITIAL_DELAY_MS`). With the folder event working, a read happens when it does
+  without the poll, and the poll can add one more read for the same change, which sends and
+  writes nothing. The Gateway's own writes do not wake the watcher. A commit in the first
+  100 ms after startup, after the startup receipt read, or one made while the poll's first
+  version read fails, is found only by the folder event or by a later commit.
+
   If the watcher is sending acknowledgments, it finishes that pass before reading again.
   After a successful pass with more work, the next read is due within `ACK_WATCH_SETTLE_MS`
   of completion, sooner if a read was already scheduled. An acknowledgment with a pending
@@ -1722,8 +1742,10 @@ with one of these values:
   60 seconds and resets on a notice from the current watch. Successful attachment schedules
   a receipt read within `ACK_WATCH_SETTLE_MS`, subject to drain backoff. A failed setup also
   schedules a receipt read after the current reattachment delay, subject to drain backoff.
-  A read already due sooner can find the approval first. Startup also schedules a receipt read.
-  These waits can extend past a minute from approval.
+  An approval written by another process while the watch is closed does not wait for
+  reattachment: the recovery poll notices it at its next turn and the watcher reads one settle
+  time later, as described above. Startup also schedules a receipt read. Drain backoff can
+  still hold the read for up to a minute from approval.
 
   If the session or transport is unready, the approval stays queued until a later session check
   or ordinary recovery sees a ready route. The check interval doubles up to 60 seconds

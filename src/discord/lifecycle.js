@@ -168,6 +168,7 @@ function createGatewayLifecycleHandlers({
       if (recovery.error) this.handOffFailedRecovery('startup', epoch);
       this.flushLegacyParentReconciliation();
       this.resolveInteractionRecovery(this.transportReady);
+      this.pickupWatchStoreVersion = undefined;
       this.schedulePendingHandoffRecoveryPoll();
       const replaceAcknowledgments = options => {
         if (!this.acknowledgments) return watchAcknowledgments(options);
