@@ -80,8 +80,9 @@ migration is not authorization to redesign delivery or change persisted formats.
   for the line. Never replace a held full gate with selected-suite proof.
   A run records the `origin/main` commit it starts with and names it on its
   `FULL_GATE_SOURCE` line, so a fetch after admission does not end it. If the
-  run is then admitted, a fetch while it waited ends it with `stale`. A run that
-  is not admitted reports its admission outcome, as it would with no fetch.
+  run is then admitted, a fetch that moved `origin/main` while it waited ends
+  it with `stale`. A run that is not admitted reports its admission outcome,
+  as it would with no fetch.
   Worktrees share one git directory, so do not fetch in any of them while a gate
   runs or waits.
 - Use disposable databases, temporary transcript roots, and simulated transport
