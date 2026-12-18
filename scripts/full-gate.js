@@ -199,7 +199,10 @@ function supervisorSnapshot(root, phase) {
   const slowest = wholeSeconds(process.env, SETTINGS.SLOWEST, 3600);
   const deadline = Date.now() + budget * 1000;
   if (phase !== 'before' && phase !== 'after') throw new Error('unknown supervisor snapshot phase');
-  return JSON.stringify({ snapshot: JSON.parse(revision(root, deadline)), budget, slowest });
+  const snapshot = JSON.parse(revision(root, deadline));
+  // The admitted run records origin/main itself, so a fetch after it starts must not void the run.
+  delete snapshot.target;
+  return JSON.stringify({ snapshot, budget, slowest });
 }
 
 function supervisorReceiptValid() {
