@@ -200,6 +200,7 @@ function fixture(t, { absentSupervisor = false, teardownProbeLimitMs, deadlines 
     "    return 98;",
     "  }",
     "  if (process.env.FIXTURE_MOVE_TARGET_BODY) require('node:child_process').spawnSync('git',['-C',process.env.FIXTURE_ROOT,'update-ref','-d','refs/remotes/origin/main']);",
+    "  if (process.env.FIXTURE_MOVE_REF_BODY) { const [ref, commit] = process.env.FIXTURE_MOVE_REF_BODY.split('='); if (require('node:child_process').spawnSync('git',['-C',process.env.FIXTURE_ROOT,'update-ref',ref,commit]).status !== 0) throw new Error('ref move failed'); }",
     "  if (process.env.FIXTURE_STDERR_FRAGMENT) process.stderr.write('checking');",
     "  if (process.env.FIXTURE_STDOUT_BYTES) process.stdout.write('x'.repeat(Number(process.env.FIXTURE_STDOUT_BYTES)));",
     "  if (process.env.FIXTURE_STDERR_BYTES) {",
@@ -3586,6 +3587,50 @@ test('source movement during execution still invalidates proof', { timeout: 1800
   assert.equal(result.code, 98, result.output);
   assert.match(result.output, /reason=stale/);
 });
+
+function nextCommit(f) {
+  const read = args => {
+    const result = spawnSync('git', ['-C', f.root, ...args], { encoding: 'utf8', env: f.env });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  const started = read(['rev-parse', 'HEAD']);
+  const next = read(['-c', 'user.name=Gate fixture', '-c', 'user.email=fixture@example.invalid', 'commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'next']);
+  return { started, next, read };
+}
+
+test('supervised run keeps its verdict when origin/main moves during the body', { timeout: 180000 }, async t => {
+  const f = fixture(t);
+  const { started, next, read } = nextCommit(f);
+  const result = await f.launchSupervised({ FIXTURE_MOVE_REF_BODY: 'refs/remotes/origin/main=' + next }).done;
+  assert.equal(result.code, 0, result.output);
+  assert.equal(result.output.includes('APERTURE-GATE-INDETERMINATE'), false, result.output);
+  const line = result.output.match(/FULL_GATE_SOURCE=(\{[^\n]*\})/);
+  assert.ok(line, result.output);
+  const recorded = JSON.parse(line[1]);
+  assert.deepEqual([recorded.head, recorded.target], [started, started]);
+  assert.equal(read(['rev-parse', 'refs/remotes/origin/main']), next);
+});
+
+test('supervised run still ends stale when origin/main moves during admission', { timeout: 180000 }, async t => {
+  const f = fixture(t);
+  const result = await f.launchSupervised({ FIXTURE_MOVE_TARGET_WAIT: '1' }).done;
+  assert.equal(result.code, 98, result.output);
+  assert.match(result.output, /APERTURE-GATE-INDETERMINATE reason=stale/);
+  assert.equal(fs.existsSync(f.marker), false);
+});
+
+for (const change of ['head', 'tree']) {
+  test('supervised run still ends stale when its ' + change + ' changes during the body', { timeout: 180000 }, async t => {
+    const f = fixture(t);
+    const { next } = nextCommit(f);
+    const extra = change === 'head' ? { FIXTURE_MOVE_REF_BODY: 'refs/heads/main=' + next } : { FIXTURE_CHANGE_BODY: '1' };
+    const result = await f.launchSupervised(extra).done;
+    assert.equal(result.code, 98, result.output);
+    assert.match(result.output, /APERTURE-GATE-INDETERMINATE reason=stale/);
+    assert.equal(fs.existsSync(f.marker), true);
+  });
+}
 
 
 test('archive tickets use the archive root and its source digest', { timeout: 180000 }, async t => {

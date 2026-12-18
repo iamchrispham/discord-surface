@@ -378,6 +378,11 @@ for the line.
   before retrying.
 - `interrupted`, `stale` or `timeout`: fix the reported cause before rescheduling.
 
+A run records the `origin/main` commit it starts with and names it on its `FULL_GATE_SOURCE`
+line, so a fetch after admission does not end it. A fetch while the run still waits for
+admission ends it with `stale` before any test runs. Worktrees of one repository share one git
+directory, so do not fetch in any of them while a gate runs or waits.
+
 Packaging checks use an isolated installation and do not start the Gateway.
 
 Documentation-only changes need command, path, link, and diff checks. Runtime tests use
