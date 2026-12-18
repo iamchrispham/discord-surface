@@ -184,6 +184,8 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
             const error = discordResponseError(response, 'Discord acknowledgment request rejected');
             if (error.status === 429) {
               rateLimitError = Object.assign(error, { headers: response.headers });
+              // Held from the headers at once, since the body can arrive late or never. The catch extends it from the body.
+              holdAfterRateLimit(gateway.state, reactionChannelId, error);
               await extendRetryAfter(response, error);
             }
             await cancelResponseBody(response);
@@ -243,7 +245,7 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
       gateway.markThreadDeliveryUnavailable(message, error);
     }
     if (writeStarted) {
-      if (receipt.reaction) holdAfterRateLimit(gateway.state, reactionChannelId, rateLimitError ?? error);
+      holdAfterRateLimit(gateway.state, receipt.reaction ? reactionChannelId : null, rateLimitError ?? error);
       throw rateLimitError ?? error;
     }
     if (receipt.canSendNotice && (!receipt.canSendNotice() || connectionEpoch !== gateway.connectionEpoch)) {

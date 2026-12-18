@@ -14,34 +14,35 @@ const { CLAUDE_ID, CODEX_ID, bindBoth, fixture } = require('./surface-fixtures')
 const CODEX = 'channel-codex';
 const CLAUDE = 'channel-claude';
 const START = 1_800_000_000_000;
-const RECEIPT_WAIT = channelId => `transport-receipt-rate-limit:${channelId}`;
+const REACTION_WAIT = channelId => `transport-receipt-rate-limit:reaction:${channelId}`;
 
-// Discord's reaction route: one bucket per channel and one global limit, each answering 429 until it ends.
+// Discord: per channel, one bucket for reactions and one for messages, plus one global limit, each answering 429 until it ends.
 function simulatedDiscord(t) {
-  const sim = { requests: [], limited: [], plan: [], channelUntil: new Map(), globalUntil: 0 };
+  const sim = { requests: [], limited: [], plan: [], until: new Map(), globalUntil: 0 };
   t.mock.method(globalThis, 'fetch', async (url, options) => {
-    assert.equal(options.method, 'PUT');
     const [, , , , channelId, , messageId, , emoji] = new URL(url).pathname.split('/');
+    const bucket = `${channelId}:${options.method === 'PUT' ? 'reactions' : 'messages'}`;
     const now = Date.now();
-    const request = { channelId, messageId, emoji: decodeURIComponent(emoji) };
+    const request = { method: options.method, channelId, messageId, emoji: emoji && decodeURIComponent(emoji) };
     sim.requests.push(request);
-    let wait = Math.max(sim.globalUntil, sim.channelUntil.get(channelId) ?? 0) - now;
+    let wait = Math.max(sim.globalUntil, sim.until.get(bucket) ?? 0) - now;
     let global = sim.globalUntil > now;
+    let planned = {};
     if (wait <= 0) {
-      const planned = sim.plan.shift();
+      planned = sim.plan.shift();
       if (planned?.status === 503) return new Response(null, { status: 503 });
-      if (!planned) return new Response(null, { status: 204 });
+      if (!planned) return options.method === 'PUT' ? new Response(null, { status: 204 }) : Response.json({ id: `text-${sim.requests.length}` });
       ({ wait, global } = planned);
-      sim.scopeOnly = planned.scopeOnly === true;
-      if (global) sim.globalUntil = now + wait;
-      else sim.channelUntil.set(channelId, now + wait);
+      const until = now + Math.max(wait, planned.bodyWait ?? 0);
+      if (global) sim.globalUntil = until;
+      else sim.until.set(bucket, until);
     }
     sim.limited.push(request);
-    const named = global && !sim.scopeOnly;
-    return new Response(JSON.stringify({ message: 'You are being rate limited.', retry_after: wait / 1000, global: named }), {
-      status: 429,
-      headers: { 'retry-after': String(wait / 1000), 'x-ratelimit-scope': global ? 'global' : 'user', ...(named ? { 'x-ratelimit-global': 'true' } : {}) }
-    });
+    const named = global && !planned.scopeOnly;
+    const headers = new Headers({ 'retry-after': String(wait / 1000), 'x-ratelimit-scope': global ? 'global' : 'user', ...(named ? { 'x-ratelimit-global': 'true' } : {}) });
+    const body = { message: 'You are being rate limited.', retry_after: (planned.bodyWait ?? wait) / 1000, global: named };
+    if (!planned.stallBody) return new Response(JSON.stringify(body), { status: 429, headers });
+    return { ok: false, status: 429, headers, body: { cancel: async () => {} }, json: () => { planned.stallBody.resolve(); return new Promise(() => {}); } };
   });
   return sim;
 }
@@ -154,7 +155,7 @@ test('waiting out holds is not an attempt, so a later failure is still the first
   await watcher.stop();
   pickedUp(state, CODEX, '501');
   for (let hold = 0; hold < 8; hold += 1) {
-    state.db.prepare('INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)').run(RECEIPT_WAIT(CODEX), String(Date.now() + 1000));
+    state.db.prepare('INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)').run(REACTION_WAIT(CODEX), String(Date.now() + 1000));
     await gateway.deliverAcknowledgment('501');
     assert.equal(latestPickup(state, '501').held, true);
     t.mock.timers.tick(1000);
@@ -169,7 +170,7 @@ test('waiting out holds is not an attempt, so a later failure is still the first
 test('a hold that ends past the 60 second window gives the reaction up as a rate-limited retry would be', async t => {
   const { state, sim, watcher } = setup(t);
   pickedUp(state, CODEX, '601');
-  state.db.prepare('INSERT INTO meta(key, value) VALUES(?, ?)').run(RECEIPT_WAIT(CODEX), String(START + 61_000));
+  state.db.prepare('INSERT INTO meta(key, value) VALUES(?, ?)').run(REACTION_WAIT(CODEX), String(START + 61_000));
   await passes(watcher);
   const given = latestPickup(state, '601');
   assert.deepEqual([given.outcome, given.terminal, given.reason, 'retryAt' in given],
@@ -222,7 +223,7 @@ test('a saved-receipt retry held after its thread lookup keeps its retry', async
   const first = await f.gateway.consumer.issueTransportReceipt(message);
   assert.deepEqual([first.outcome.outcome, first.outcome.retryable], ['not_sent', true]);
   t.mock.timers.tick(1000);
-  f.state.db.prepare('INSERT INTO meta(key, value) VALUES(?, ?)').run('delivery-notice-rate-limit::global', String(Date.now() + 1000));
+  f.state.db.prepare('INSERT INTO meta(key, value) VALUES(?, ?)').run(REACTION_WAIT(f.child.id), String(Date.now() + 1000));
   const held = await f.gateway.consumer.issueTransportReceipt(message, { retryOnly: true });
   assert.deepEqual([held.outcome.outcome, held.outcome.requestSkipped, held.outcome.retryable, lookups, sim.requests.length],
     ['not_sent', true, true, 2, 0]);
@@ -256,12 +257,107 @@ test('as on main: with no 429 every mark is sent at once, in order, with the sam
   pickedUp(state, CLAUDE, '802');
   await passes(watcher);
   const saved = await gateway.consumer.issueTransportReceipt(accept(state, CODEX, '803'));
-  assert.deepEqual(sim.requests.map(request => [request.channelId, request.messageId, request.emoji]),
-    [[CODEX, '801', '👀'], [CLAUDE, '802', '👀'], [CODEX, '803', '📥']]);
+  state.setBindingReadiness(CLAUDE, 'pending');
+  const text = await gateway.consumer.issueTransportReceipt(accept(state, CLAUDE, '804'));
+  assert.deepEqual(sim.requests.map(request => [request.method, request.channelId, request.messageId, request.emoji]),
+    [['PUT', CODEX, '801', '👀'], ['PUT', CLAUDE, '802', '👀'], ['PUT', CODEX, '803', '📥'], ['POST', CLAUDE, undefined, undefined]]);
   assert.deepEqual(['801', '802'].map(id => pickupOutcomes(state, id)), ['801', '802'].map(id => [
     { outcome: 'sent', reaction: '👀', targetMessageId: id }
   ]));
   assert.deepEqual([saved.outcome.outcome, saved.outcome.reaction, saved.outcome.targetMessageId], ['sent', '📥', '803']);
+  assert.deepEqual([text.outcome.outcome, text.outcome.receiptMessageId], ['sent', 'text-4']);
+});
+
+test('as on main: a saved mark 429 holds receipts to its destination through the receipt wait', async t => {
+  const { state, gateway, sim } = setup(t);
+  sim.plan.push({ wait: 2000, global: false });
+  const first = await gateway.consumer.issueTransportReceipt(accept(state, CODEX, '1301'));
+  state.setBindingReadiness(CODEX, 'pending');
+  const skipped = await gateway.consumer.issueTransportReceipt(accept(state, CODEX, '1302'));
+  assert.equal(first.outcome.outcome, 'rate_limited');
+  assert.deepEqual([skipped.outcome.outcome, skipped.outcome.requestSkipped, skipped.outcome.retryable, counts(sim)],
+    ['not_sent', true, true, { requests: 1, limited: 1 }]);
+  t.mock.timers.tick(2000);
+  const sent = await gateway.consumer.issueTransportReceipt(state.getMessage('1302'), { retryOnly: true });
+  assert.deepEqual([sent.outcome.outcome, sim.requests.at(-1).method], ['sent', 'POST']);
+});
+
+test('as on main: a text receipt after a pickup mark 429 in its channel is sent at once', async t => {
+  const { state, gateway, sim, watcher } = setup(t);
+  pickedUp(state, CODEX, '1401');
+  sim.plan.push({ wait: 2000, global: false });
+  await passes(watcher);
+  state.setBindingReadiness(CODEX, 'pending');
+  const text = await gateway.consumer.issueTransportReceipt(accept(state, CODEX, '1402'));
+  assert.deepEqual([text.outcome.outcome, sim.requests.map(request => request.method)], ['sent', ['PUT', 'POST']]);
+});
+
+test('as on main: a pickup mark after a 61 second text receipt wait in its channel is sent', async t => {
+  const { state, gateway, sim, watcher } = setup(t);
+  state.setBindingReadiness(CODEX, 'pending');
+  sim.plan.push({ wait: 61_000, global: false });
+  const text = await gateway.consumer.issueTransportReceipt(accept(state, CODEX, '1501'));
+  state.setBindingReadiness(CODEX, 'ready');
+  pickedUp(state, CODEX, '1502');
+  await passes(watcher);
+  assert.equal(text.outcome.outcome, 'rate_limited');
+  assert.deepEqual([latestPickup(state, '1502').outcome, sim.requests.map(request => request.method)], ['sent', ['POST', 'PUT']]);
+});
+
+for (const global of [false, true]) test(`a ${global ? 'global' : 'channel'} 429 holds the next reaction from its headers while its body has not arrived`, async t => {
+  const { state, gateway, sim, watcher } = setup(t);
+  await watcher.stop();
+  pickedUp(state, CODEX, '1601');
+  pickedUp(state, global ? CLAUDE : CODEX, '1602');
+  const bodyRead = Promise.withResolvers();
+  sim.plan.push({ wait: 2000, global, stallBody: bodyRead });
+  const first = gateway.deliverAcknowledgment('1601');
+  await bodyRead.promise;
+  await gateway.deliverAcknowledgment('1602');
+  assert.deepEqual([latestPickup(state, '1602').held, latestPickup(state, '1602').retryAt, counts(sim)],
+    [true, START + 2000, { requests: 1, limited: 1 }]);
+  t.mock.timers.tick(gateway.recoveryTimeoutMs);
+  await first;
+  assert.equal(latestPickup(state, '1601').status, 429);
+});
+
+test('the hold keeps the longer of the header and body waits', async t => {
+  const { state, gateway, sim, watcher } = setup(t);
+  await watcher.stop();
+  pickedUp(state, CODEX, '1701');
+  pickedUp(state, CODEX, '1702');
+  sim.plan.push({ wait: 1000, bodyWait: 3000, global: false });
+  await gateway.deliverAcknowledgment('1701');
+  t.mock.timers.tick(1500);
+  await gateway.deliverAcknowledgment('1702');
+  assert.deepEqual([latestPickup(state, '1702').retryAt, counts(sim)], [START + 3000, { requests: 1, limited: 1 }]);
+});
+
+test('a reaction global 429 holds a text receipt, which is sent when its message is replayed', async t => {
+  const { state, gateway, sim, watcher } = setup(t);
+  pickedUp(state, CODEX, '1801');
+  sim.plan.push({ wait: 2000, global: true });
+  await passes(watcher);
+  state.setBindingReadiness(CLAUDE, 'pending');
+  const held = await gateway.consumer.issueTransportReceipt(accept(state, CLAUDE, '1802'));
+  assert.deepEqual([held.outcome.outcome, held.outcome.requestSkipped, held.outcome.retryable, counts(sim)],
+    ['not_sent', true, true, { requests: 1, limited: 1 }]);
+  t.mock.timers.tick(2000);
+  const sent = await gateway.consumer.issueTransportReceipt(state.getMessage('1802'), { retryOnly: true });
+  assert.deepEqual([sent.outcome.outcome, sim.requests.at(-1).method], ['sent', 'POST']);
+});
+
+test('a text receipt global 429 holds the next reaction until the wait ends', async t => {
+  const { state, gateway, sim, watcher } = setup(t);
+  state.setBindingReadiness(CLAUDE, 'pending');
+  sim.plan.push({ wait: 2000, global: true });
+  const text = await gateway.consumer.issueTransportReceipt(accept(state, CLAUDE, '1901'));
+  pickedUp(state, CODEX, '1902');
+  await passes(watcher);
+  assert.deepEqual([text.outcome.outcome, latestPickup(state, '1902').held, counts(sim)], ['rate_limited', true, { requests: 1, limited: 1 }]);
+  t.mock.timers.tick(2000);
+  await passes(watcher);
+  assert.deepEqual([latestPickup(state, '1902').outcome, counts(sim)], ['sent', { requests: 2, limited: 1 }]);
 });
 
 test('as on main: a channel 429 holds no other channel, and a 503 keeps its own backoff and holds nothing', async t => {
@@ -287,7 +383,7 @@ test('reactions are sent only from the shared request', () => {
       const file = path.join(dir, entry.name);
       if (entry.isDirectory()) walk(file);
       else if (/\.(js|ts)$/.test(entry.name) && !entry.name.endsWith('.d.ts') &&
-        /\.react\(|\/reactions\//.test(fs.readFileSync(file, 'utf8'))) sites.push(path.relative(root, file));
+        /\.react\s*\(|\/reactions\//.test(fs.readFileSync(file, 'utf8'))) sites.push(path.relative(root, file));
     }
   };
   walk(root);

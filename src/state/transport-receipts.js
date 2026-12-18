@@ -68,14 +68,22 @@ function extendReceiptWait(state, destination, until, now) {
   return bounded;
 }
 
-// Discord limits reactions per channel and globally. A notice wait with no destination reads the global wait alone.
+// Discord counts a channel's reactions apart from its messages, so they wait under their own key with the receipt waits' cap and sweeps.
+const reactionDestination = channelId => `reaction:${channelId}`;
+
+// A notice wait with no destination reads the global wait alone.
+function activeGlobalWait(state, now = Date.now()) {
+  const until = noticeWait(state, null);
+  return until > now ? until : null;
+}
+
 function reactionHold(state, channelId, now = Date.now()) {
-  return Math.max(activeReceiptWait(state, { channelId }, now) ?? 0, noticeWait(state, null));
+  return Math.max(activeReceiptWait(state, { channelId: reactionDestination(channelId) }, now) ?? 0, activeGlobalWait(state, now) ?? 0);
 }
 
 function holdReactions(state, channelId, until, global, now = Date.now()) {
   if (global) extendNoticeWait(state, null, Math.min(until, now + RECEIPT_WAIT_MAX_MS), now, true);
-  else extendReceiptWait(state, channelId, until, now);
+  else if (channelId) extendReceiptWait(state, reactionDestination(channelId), until, now);
 }
 
 function createTransportReceiptHandlers({
@@ -274,7 +282,7 @@ function createTransportReceiptHandlers({
       const message = this.getMessage(messageId);
       const check = message ? this.currentMessageBinding(message) : null;
       if (!check?.current || !bindingMatchesExpected(check.binding, expectedBinding)) return null;
-      const rateLimitedUntil = record.attempt.transport ? null : activeReceiptWait(this, message);
+      const rateLimitedUntil = record.attempt.transport ? null : activeReceiptWait(this, message) ?? activeGlobalWait(this);
       return { message, binding: check.binding, attempt: record.attempt, nonce: record.attempt.nonce, rateLimitedUntil };
     });
   },

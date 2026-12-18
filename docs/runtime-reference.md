@@ -1484,7 +1484,6 @@ uncertain sends and older records without proof that the write never began stay 
 The Gateway waits on one receipt at a time per destination. An SDK lookup can outlive its
 deadline and overlap a later receipt. After a rate limit, further receipt work for that
 destination waits through the reported delay, up to one hour, including across Gateway restart.
-A 429 on a 👀 reaction in that destination starts the same wait.
 A stored wait uses the host clock so it survives restart. A forward clock adjustment can
 release the wait early, and a backward adjustment can extend it up to the one-hour cap.
 A response with no wait uses one second. A replay during the wait keeps its attempt. A 429
@@ -1510,15 +1509,17 @@ the message changed owner, and `unknown` otherwise. An `unknown` row with `retry
 another attempt. One with `terminal: true` was given up. It carries a `reason` when the 60 second
 window ran out, and that reason names a rate limit when a 429 caused it.
 
-Discord limits reactions per channel, so a 429 on any reaction, a 👀 or a receipt reaction, holds
-every later reaction to that channel until its `retry_after` has passed. A global 429 holds every
-reaction on every channel, and notices wait it out too. The hold is the stored receipt wait of
-that channel or the stored global notice wait, so it survives a restart. A 👀 that comes due
-during a hold is tried when the hold ends, and waiting is not an attempt: its row carries
-`held: true` and a `retryAt` at the end of the hold, or it is given up the same way when the hold
-ends past the 60 second window. A receipt reaction that comes due during a hold records
-`not_sent` with `requestSkipped: true` and keeps its retry for the next time the Gateway handles
-the message.
+Discord counts a channel's reactions apart from its messages, so a 429 on any reaction, a 👀 or a
+receipt reaction, holds every later reaction to that channel, and nothing else, until its
+`retry_after` has passed. The hold is stored when the 429's headers arrive and extended when its
+body names a longer wait. A global 429 on a reaction, a receipt or a notice holds every reaction
+and every receipt on every channel, and notices wait it out too. Both holds are stored, capped at one hour
+like receipt waits, so they survive a restart. A 👀 that comes due during a hold is tried when the
+hold ends, and waiting is not an attempt: its row carries `held: true` and a `retryAt` at the end
+of the hold, or it is given up the same way when the hold ends past the 60 second window. A
+receipt that comes due during a hold records `not_sent` with `requestSkipped: true` and keeps its
+retry. It is sent when its message is next replayed, as a receipt held by its destination's own
+wait is, and not when the hold ends.
 
 A message to a session reached through a listener (a Claude Channels or Monitor session) that has
 no recorded pickup 5 minutes after its latest offer to the listener gets one reply from the
