@@ -660,7 +660,8 @@ test('a text ready while Discord cannot be reached is handed over at once and it
     f.gateway.setTransportReady(false);
     f.go();
     await f.finished('102');
-    assert.deepEqual(f.repliesTo('102'), []);
+    assert.deepEqual([f.result('102').map(saved => saved.result), f.offered(), f.repliesTo('102')], [['text'], ['102'], []],
+      'the note waited for Discord while the text was ready');
     f.gateway.setTransportReady(true);
     await f.advance(f.at() + 65);
     assert.deepEqual([f.offered(), f.repliesTo('102')], [['102'], [QUOTE]]);
