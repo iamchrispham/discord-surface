@@ -22,7 +22,7 @@ if (request.slowCheckMs) {
   const { prototype } = require('node:sqlite').DatabaseSync;
   const { prepare } = prototype;
   prototype.prepare = function (sql, ...rest) {
-    if (/integrity_check/.test(sql)) { const until = Date.now() + request.slowCheckMs; while (Date.now() < until); }
+    if (/^PRAGMA (?:integrity_check|foreign_key_check)$/.test(sql)) { const until = Date.now() + request.slowCheckMs; while (Date.now() < until); }
     return prepare.call(this, sql, ...rest);
   };
 }
@@ -97,6 +97,11 @@ if (request.command === 'peer-result') {
   const command = createPeerResultCommand({ required: (args, key) => args[key], openState: cli.openState, print: done,
     resolveCurrentClaudeCaller: cli.resolveCurrentClaudeCaller });
   command(request.args, { readTimeoutMs: request.readTimeoutMs }).catch(fail);
+} else if (request.command === 'verify-store') {
+  const { createVerifyStoreCommand } = require(request.root + '/src/cli/verify-store');
+  try {
+    createVerifyStoreCommand({ openState: require(request.root + '/src/cli').openState, print: done })(request.args, { readTimeoutMs: request.readTimeoutMs });
+  } catch (error) { fail(error); }
 } else if (request.command === 'compact-store') {
   const { compactStore } = require(request.root + '/src/state/store-compaction');
   compactStore({ dbPath: request.dbPath, swap: request.swap, gatewayStatus: () => ({ state: 'stopped' }),
@@ -325,12 +330,14 @@ test('the store read deadline covers only the open, so a slow check of a healthy
   const { dbPath } = store(t);
   const compaction = await run({ command: 'compact-store', dbPath, swap: false, readTimeoutMs: 300, slowCheckMs: 600 }, process.env);
   assert.equal(compaction.status, 0, `compact-store ended ${compaction.status} (${compaction.signal}): ${compaction.stderr}`);
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('CODEX_')));
-  const peer = await run({ command: 'peer-result', readTimeoutMs: 300, slowCheckMs: 600,
-    args: { provider: 'codex', 'correlation-id': 'slow-check', db: dbPath } }, env);
-  assert.equal(peer.signal, null, peer.stderr);
-  assert.equal(peer.status, 1, 'peer-result reached the caller check after its store open');
-  assert.doesNotMatch(peer.stderr, /timed out/);
+  // verify-store is the read-only command whose open is still followed by both whole-store scans.
+  const verify = await run({ command: 'verify-store', readTimeoutMs: 300, slowCheckMs: 600,
+    args: { 'state-dir': path.dirname(dbPath), db: dbPath } }, process.env);
+  assert.equal(verify.signal, null, verify.stderr);
+  assert.equal(verify.status, 0, 'verify-store reached its result after its store open');
+  assert.doesNotMatch(verify.stderr, /timed out/);
+  assert.equal(JSON.parse(verify.stdout).integrityCheck, 'ok');
+  assert.ok(verify.elapsedMs >= 1200, `the slowed scans took ${verify.elapsedMs} ms`);
 });
 
 test('a store read that returns inside its deadline is not ended after it', async () => {
