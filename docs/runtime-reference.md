@@ -1550,7 +1550,7 @@ that moment: `Retry-After` or the body's `retry_after`, whichever is longer, els
 `X-RateLimit-Reset-After`, else one second. A body read later can only lengthen the hold or mark
 it global, never restart it. The hold is global when `X-RateLimit-Global` is `true`,
 `X-RateLimit-Scope` is `global`, or the body says `global`. Holds are stored, capped at one hour
-like receipt waits, so they survive a restart. A 👀 that comes due during a hold is tried when the
+from the headers, so they survive a restart. A 👀 that comes due during a hold is tried when the
 hold ends, and waiting is not an attempt: its row carries `held: true` and a `retryAt` at the end
 of the hold, or it is given up the same way when the hold ends past the 60 second window. A
 receipt that comes due during a hold, checked again just before its request after any thread
@@ -2150,8 +2150,10 @@ read the deadlines again. A notice written by an older release without a deadlin
 If Discord reports `Unknown Channel` when the Gateway looks up the original parent, the Gateway
 ends that notice and records the reason as a `stale` outcome.
 
-If Discord rate-limits a notice, the Gateway waits at least as long as Discord requested before
-posting to that destination again, or to any destination if Discord reports a global rate limit.
+If Discord rate-limits a notice, that notice waits at least as long as Discord requested before its
+next try. Other notices wait too: those to that destination through its own wait, or, for a global
+rate limit, those to every destination through the global hold that reactions and receipts use,
+counted from the 429's headers and capped at one hour.
 The rate-limited request spends no try, including on the final try.
 A process interruption
 after reserving a try can spend it if the Gateway cannot tell whether it posted. A reply may arrive
