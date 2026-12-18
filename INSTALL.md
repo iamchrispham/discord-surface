@@ -104,26 +104,51 @@ The secret file contains `DISCORD_TOKEN=...`. Provision it securely, never echo 
 
 ### Voice messages (optional speech engine)
 
-Without a speech engine, a voice message the operator sends gets a short reply asking for text, and no session receives it. To have voice messages turned into text on this machine, install two programs and one model file, then name them in the configuration:
+Without a speech engine, a voice message the operator sends gets a short reply asking for text, and no session receives it. To have voice messages turned into text on this machine, install two programs, run the setup command, and name the engine in the configuration. The setup and measurement commands below run from the root of the checkout built above. They are not part of the installed package.
 
-- a decoder: `ffmpeg`, which turns Discord's Ogg Opus recording into 16 kHz mono WAV;
-- a speech program: `whisper-cli` from whisper.cpp (on macOS, `brew install ffmpeg whisper-cpp`);
-- a whisper.cpp model file, for example `ggml-large-v3-turbo.bin` (about 1.6 GB), downloaded from the whisper.cpp model list.
+1. Install the decoder, `ffmpeg`, which turns Discord's Ogg Opus recording into 16 kHz mono WAV, and the speech program, `whisper-cli` from whisper.cpp. On macOS: `brew install ffmpeg whisper.cpp`. Elsewhere, install the system's ffmpeg package and a build of whisper.cpp.
 
-```sh
-node /absolute-prefix/node_modules/discord-surface/src/cli.js configure \
-  --state-dir "$HOME/.config/discord-surface" \
-  --guild-id DISCORD_GUILD_ID --operator-id DISCORD_USER_ID --secret-file /absolute/path/to/discord.env \
-  --speech-decoder /absolute/path/to/ffmpeg --speech-program /absolute/path/to/whisper-cli \
-  --speech-model /absolute/path/to/ggml-large-v3-turbo.bin \
-  --speech-prompt-file /absolute/path/to/names.txt
-```
+2. Run the setup command with the folder that should hold the model:
 
-`--speech-prompt-file` is optional: a short text file of names and terms that are hard to hear, handed to the speech program as its prompt (its first 4096 bytes are read for each recording). `--speech-time-limit SECONDS` (default 45) covers the wait behind another recording, the download, both programs and the wait for the first try of the quote, and a text ready inside the limit stops waiting for the quote when it passes. Saving the result comes after that: a save that fails because the store is busy is tried three times, two seconds apart, so a text can be saved a few seconds past the limit. If every try fails the result is dropped, and past the limit the note is then recorded as out of time. `--speech-max-seconds SECONDS` (default 300) is the longest recording taken, and a recording whose text is too long to hand to the session whole gets the plain reply instead of a quote. `--speech-engine none` removes the section. `status` shows the saved section under `config.speechEngine`.
+   ```sh
+   node scripts/speech-setup.js --folder "$HOME/.local/share/discord-surface/speech"
+   ```
+
+   It looks for `ffmpeg` and `whisper-cli` on the search path (`--decoder FILE` and `--program FILE` name them instead). If either is missing it says which one and how it is usually installed, and downloads nothing. It then downloads the model `ggml-large-v3-turbo.bin` (1,624,555,275 bytes) from the whisper.cpp model list into the folder under a temporary name. It stops reading at that size, and gives the file its real name only when its size and SHA-256 match the values pinned in `scripts/speech-setup.js`. A download that fails, does not match or takes longer than 60 minutes is removed, so nothing is left under the model's name. For a file that does not match, the command prints the size and SHA-256 it expected and the ones it got. A matching model already in the folder is kept and not downloaded again. A different file under that name, or a temporary file left by another run, is refused and left as it is. The command writes a starter names file, `names.txt`, when the folder has none, and never overwrites one. It changes no setting and starts nothing: it ends by printing the `configure` call with the absolute paths it used.
+
+3. Edit `names.txt`: the names and terms the operator says that are hard to hear, separated by commas. The whole file is handed to the speech program as its prompt (its first 4096 bytes are read for each recording), so put no notes in it.
+
+4. Fill in the guild, the operator and the secret file in the printed call and run it. `configure` needs those three on every call. The call has this shape:
+
+   ```sh
+   node /absolute-prefix/node_modules/discord-surface/src/cli.js configure \
+     --state-dir "$HOME/.config/discord-surface" \
+     --guild-id DISCORD_GUILD_ID --operator-id DISCORD_USER_ID --secret-file /absolute/path/to/discord.env \
+     --speech-decoder /absolute/path/to/ffmpeg --speech-program /absolute/path/to/whisper-cli \
+     --speech-model /absolute/path/to/ggml-large-v3-turbo.bin \
+     --speech-prompt-file /absolute/path/to/names.txt
+   ```
+
+5. Restart the Gateway.
+
+6. Measure the engine on this machine before relying on it, with the speech flags of the same call:
+
+   ```sh
+   node scripts/speech-measure.js \
+     --speech-decoder /absolute/path/to/ffmpeg --speech-program /absolute/path/to/whisper-cli \
+     --speech-model /absolute/path/to/ggml-large-v3-turbo.bin \
+     --speech-prompt-file /absolute/path/to/names.txt
+   ```
+
+   It runs both programs with the argument lists the Gateway uses and prints how long each took on a short, a medium and a long clip, the first run apart from the warm ones (the first includes reading the model, which is slow only when the system has not cached it). It also prints a sentence naming the first names from the names file (with `--clip`, each recording) as heard with and without that file, and what 10 seconds of silence gives and whether the Gateway would take it as speech. On macOS it generates the speech with the system voice. On another system it needs recordings: save a few voice notes, one of them saying names from the names file, and pass each with `--clip FILE`. `--clip` works on macOS too, and notes in the operator's own voice, with the names and numbers they use, show more than generated speech. Compare the times with the time limit below.
+
+To turn voice messages off again, run `configure` with the guild, the operator, the secret file and `--speech-engine none`, then restart the Gateway. A later `configure` without any speech flag keeps the section as it is.
+
+`--speech-prompt-file` is optional. `--speech-time-limit SECONDS` (default 45) covers the wait behind another recording, the download, both programs and the wait for the first try of the quote, and a text ready inside the limit stops waiting for the quote when it passes. Saving the result comes after that: a save that fails because the store is busy is tried three times, two seconds apart, so a text can be saved a few seconds past the limit. If every try fails the result is dropped, and past the limit the note is then recorded as out of time. `--speech-max-seconds SECONDS` (default 300) is the longest recording taken, and a recording whose text is too long to hand to the session whole gets the plain reply instead of a quote. `status` shows the saved section under `config.speechEngine`.
 
 The Gateway checks the three paths (and the prompt file, when named) when it starts. If one is missing, it logs `Speech engine is not set up: its <name> file does not exist` and answers every voice message as if no engine were set up. Restart the Gateway after changing the section.
 
-Recordings are read from Discord's own file hosts into a private temporary folder that is removed after each recording. They are never sent anywhere else. The text they become does leave the machine: it is posted in Discord as the quote and handed to the session, and so to the model that answers it. Measure the engine on the host before relying on it: names and numbers in the operator's voice, a silent clip, and how long a typical note takes against the time limit.
+Recordings are read from Discord's own file hosts into a private temporary folder that is removed after each recording. They are never sent anywhere else. The text they become does leave the machine: it is posted in Discord as the quote and handed to the session, and so to the model that answers it.
 
 ## Attach the existing native owner
 
