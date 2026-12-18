@@ -1674,11 +1674,14 @@ a bound channel or thread like an ordinary message, at once, with nothing slow i
 first `accepted` receipt carries `voiceMessage` with the duration, the size and `deadlineAt`, the
 acceptance time plus the time limit in milliseconds. A recording longer than the longest taken is
 refused as above with `too-long` and nothing is downloaded; one with no duration in its metadata is
-taken. A note whose voice refusal is already saved stays refused with its first cause, whatever the
-engine or the limit is now, so a restart or catch-up that reads it again takes nothing in and the
-reply rules above post nothing more. Town Hall still copies a voice message to no session; with an
-engine set up its reason is `town-hall` and the reply says voice messages are not turned into text in
-Town Hall.
+taken. A note in a bound channel or thread whose `intake-rejected` row is already saved stays refused,
+and each later `intake-rejected` row of it keeps its first cause, whatever the engine or the limit is
+now, so a restart or catch-up that reads it again takes nothing in and the reply rules above post
+nothing more. Town Hall still copies a voice message to no session; with an engine set up its reason
+is `town-hall` and the reply says voice messages are not turned into text in Town Hall. A
+`voice-message-town-hall` record saved when Town Hall meets a note again carries the reason of that
+moment, so a note first answered with `no-speech-engine` can get a later record that says `town-hall`.
+Either way it gets no second reply and reaches no session.
 
 The Gateway transcribes one recording at a time, in arrival order, outside every intake queue. The
 acknowledgment watch's check reads the accepted voice messages that have no final result, and the
