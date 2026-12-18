@@ -145,6 +145,8 @@ for (const route of ['delivery 503', 'startup deadline']) {
 
 // Node can run a timer while Date.now() still reads up to a millisecond before its due time.
 const TIMER_FIRES = [['one millisecond before', 1], ['at', 0], ['one millisecond after', -1]];
+// A loaded machine can also run the deadline timer this long after the clock has passed the deadline.
+const LATE_TIMER_MS = 25;
 
 // `lateStart` delays those messages' start as a busy session would; `holdTry` keeps the try open as later messages would.
 async function startTimedTry(t, { lateStart = [], holdTry = false } = {}) {
@@ -279,5 +281,35 @@ test('a first delivery ending well before the deadline leaves the next try at it
     await h.advance(1);
     await Promise.all([...h.f.gateway.inFlight]);
     assert.deepEqual(h.dispatched(), IDS);
+  } finally { h.release(); }
+});
+
+test('work that starts after the deadline, before its late timer runs, leaves the delivery pass at once', { timeout: 8000 }, async t => {
+  const h = await startTimedTry(t, { lateStart: IDS });
+  const deadline = Date.now() + h.f.gateway.recoveryTimeoutMs;
+  try {
+    await h.advance(h.f.gateway.recoveryTimeoutMs - 1);
+    t.mock.timers.setTime(deadline + LATE_TIMER_MS);
+    h.begin.resolve();
+    await h.work.started.promise;
+    assert.equal(h.work.releasedAtStart, true);
+  } finally { h.release(); }
+  await h.advance(0);
+  await Promise.all([...h.f.gateway.inFlight]);
+});
+
+test('a first delivery ending after the deadline, before its late timer runs, wakes the waiting message', { timeout: 8000 }, async t => {
+  const h = await startTimedTry(t);
+  const deadline = Date.now() + h.f.gateway.recoveryTimeoutMs;
+  try {
+    await h.work.started.promise;
+    await h.advance(h.f.gateway.recoveryTimeoutMs - 1);
+    t.mock.timers.setTime(deadline + LATE_TIMER_MS);
+    h.answer.resolve();
+    await h.f.gateway.consumer.waitForNativeWork();
+    await Promise.all([...h.f.gateway.inFlight]);
+    await h.advance(0);
+    await Promise.all([...h.f.gateway.inFlight]);
+    assert.deepEqual(h.dispatched(), IDS, 'waiting dispatch on the next tick');
   } finally { h.release(); }
 });

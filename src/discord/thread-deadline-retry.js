@@ -206,7 +206,7 @@ function createThreadDeadlineRetry(gateway, wait, report) {
         let remaining;
         try {
           const qualifiedThread = { threadId: id, channel: attempt.channel, binding: entry.binding,
-            watchDelivery: () => watchDelivery(id, entry, () => deliveryTimedOut, controller.signal),
+            watchDelivery: deadline => watchDelivery(id, entry, () => deliveryTimedOut || Date.now() >= deadline, controller.signal),
             continueDelivery: deliveryPending, previousDelivery: deliveryPending ? entry.deliveryWork?.finished : undefined,
             retainNativeObservation: true, onDeliveryDeadline: () => { deliveryTimedOut = true; } };
           remaining = await gateway._reconcilePending(new Date().toISOString(), controller.signal, true, [id], null, undefined, qualifiedThread);

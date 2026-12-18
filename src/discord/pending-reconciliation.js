@@ -369,7 +369,7 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
             waitingForRetainedWork = true;
             return waitForRecoveryOperation(() => {
               const work = start();
-              const finished = qualifiedThread.watchDelivery();
+              const finished = qualifiedThread.watchDelivery(deadline);
               work.then(finished, finished);
               return work;
             }, signal, deadline);
@@ -421,9 +421,9 @@ function createPendingReconciliationHandlers({ heldParentRequestIds, MESSAGE_STA
               let deadlineFired = false;
               const onNativeWorkStart = onDeliveryDeadline && (release => {
                 waitingForRetainedWork = Boolean(waitForReply);
-                if (deadlineFired) release();
+                if (deadlineFired || Date.now() >= deadline) release();
                 else releasePassSignal = release;
-                return qualifiedThread.watchDelivery?.();
+                return qualifiedThread.watchDelivery?.(deadline);
               });
               result = await waitForRecoveryOperation(
                 () => startRecoveryOperation(() => this.consumer.handleStoredMessage(storedMessage, signal, {
