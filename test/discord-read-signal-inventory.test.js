@@ -68,7 +68,10 @@ const SITES = {
   'src/ordinary-bind/channel-resolution.ts': [NONE, NONE],
   'src/ordinary-bind/codex.js': [NONE, NONE, NONE],
   'src/ordinary-bind/index.js': [NONE],
-  'src/peer/server.js': [SIGNAL]
+  'src/peer/server.js': [SIGNAL],
+  // The recording's download and its read by id take the signal of their transcription job, aborted at its deadline.
+  'src/voice-transcript/download.js': [SIGNAL],
+  'src/voice-transcript/queue.js': [HANDED]
 };
 
 function sourceFiles(directory) {

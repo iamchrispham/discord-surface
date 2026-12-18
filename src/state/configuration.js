@@ -36,9 +36,17 @@ function createConfigurationHandlers({ assertText, BindingError }) { function se
     if (townHall !== undefined && townHall !== 'none' && (typeof townHall !== 'string' || !/^\d{1,20}$/.test(townHall))) {
       throw new BindingError('town hall channel ID must be a Discord channel ID or none');
     }
+    const speechEngine = values.speechEngine === undefined || values.speechEngine === 'none'
+      ? values.speechEngine
+      : require('../voice-transcript/engine').speechEngineSection(values.speechEngine, BindingError);
     return this.transaction(() => {
       const readCurrentConfig = current.townHallChannelId || townHall !== undefined || initializeDecisionResearchButton;
       const previous = readCurrentConfig ? this.getConfig() : current;
+      if (speechEngine === 'none') this.db.prepare("DELETE FROM config WHERE key='speechEngine'").run();
+      else if (speechEngine !== undefined) {
+        this.db.prepare("INSERT INTO config(key, value) VALUES('speechEngine', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+          .run(speechEngine);
+      }
       if (townHall === 'none') delete merged.townHallChannelId;
       else if (townHall !== undefined) merged.townHallChannelId = townHall;
       else if (previous.townHallChannelId) merged.townHallChannelId = previous.townHallChannelId;
@@ -66,6 +74,8 @@ function createConfigurationHandlers({ assertText, BindingError }) { function se
         deleteTownHallMeta(this, TOWN_HALL_POSITION_KEY);
       }
       this.receipt(null, 'configured', { guildId: merged.guildId, operatorId: merged.operatorId });
+      if (speechEngine === 'none') delete merged.speechEngine;
+      else if (speechEngine !== undefined) merged.speechEngine = speechEngine;
       return merged;
     });
   }
@@ -73,8 +83,7 @@ function getConfig() {
     const rows = this.db.prepare('SELECT key, value FROM config').all();
     return Object.fromEntries(rows.map(row => [row.key, row.value]));
   }
-function requireConfig() {
-    const config = this.getConfig();
+function requireConfig(config = this.getConfig()) {
     for (const key of ['operatorId', 'guildId', 'secretFile']) {
       if (!config[key]) throw new BindingError(`surface is not configured: missing ${key}`);
     }

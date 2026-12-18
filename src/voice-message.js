@@ -4,7 +4,10 @@
 const VOICE_MESSAGE_FLAG = 1 << 13;
 const VOICE_MESSAGE_INTAKE_REASON = 'voice-message';
 // Why a voice message has no transcript.
-const VOICE_NO_TRANSCRIPT = Object.freeze({ NO_SPEECH_ENGINE: 'no-speech-engine' });
+const VOICE_NO_TRANSCRIPT = Object.freeze({
+  NO_SPEECH_ENGINE: 'no-speech-engine', TOO_LONG: 'too-long', TOWN_HALL: 'town-hall',
+  SILENT: 'silent', NOT_TRANSCRIBED: 'not-transcribed', OUT_OF_TIME: 'out-of-time'
+});
 
 function listOf(value) {
   if (Array.isArray(value)) return value;
@@ -40,15 +43,23 @@ function voiceMessageFromRawMessage(data) {
     .map(attachment => ({ contentType: attachment?.content_type, duration: attachment?.duration_secs })));
 }
 
-// What intake keeps for a voice message it does not hand over. An input that breaks the shape is taken in as before.
-function voiceMessageRecord(event, attachments) {
+// What intake keeps for a voice message. An input that breaks the shape is taken in as before. With a speech engine
+// set up, a recording it takes carries no reason; one with no duration is taken, since the download cap still bounds it.
+function voiceMessageRecord(event, attachments, engine = null) {
   const voice = event?.voiceMessage;
   if (!voice || typeof voice !== 'object' || event.content !== '' || attachments?.length !== 1 ||
       !isAudio(attachments[0].contentType)) return null;
-  return { durationSecs: seconds(voice.durationSecs), size: attachments[0].size, noTranscript: VOICE_NO_TRANSCRIPT.NO_SPEECH_ENGINE };
+  const facts = { durationSecs: seconds(voice.durationSecs), size: attachments[0].size };
+  if (!engine) return { ...facts, noTranscript: VOICE_NO_TRANSCRIPT.NO_SPEECH_ENGINE };
+  return facts.durationSecs > engine.maxRecordingSecs ? { ...facts, noTranscript: VOICE_NO_TRANSCRIPT.TOO_LONG } : facts;
+}
+
+// The attachments of a stored message that a session is shown. A voice message's recording never is: its transcript is.
+function sessionAttachments(message) {
+  return message?.voiceMessage ? [] : message?.attachments ?? [];
 }
 
 module.exports = {
   VOICE_MESSAGE_INTAKE_REASON, VOICE_NO_TRANSCRIPT,
-  voiceMessageFromDiscordMessage, voiceMessageFromRawMessage, voiceMessageRecord
+  sessionAttachments, voiceMessageFromDiscordMessage, voiceMessageFromRawMessage, voiceMessageRecord
 };

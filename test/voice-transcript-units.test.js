@@ -1,0 +1,143 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { PassThrough } = require('node:stream');
+const { SurfaceState, READINESS } = require('../src/state');
+const { createMonitorMcp } = require('../src/claude-monitor');
+const prompts = require('../dist/native/prompts.js');
+const { voiceTranscriptQuote } = require('../src/voice-transcript/quote');
+const { recordVoiceTranscript, readVoiceTranscript } = require('../src/voice-transcript/store');
+const { readySpeechEngine } = require('../src/voice-transcript/engine');
+
+const AUDIO = { url: 'https://cdn.discordapp.com/attachments/101/7001/voice-message.ogg', filename: 'voice-message.ogg',
+  contentType: 'audio/ogg', size: 48213 };
+
+function scratchState(t, { engine = true } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-units-849-'));
+  const state = new SurfaceState(path.join(dir, 'surface.sqlite'));
+  t.after(() => {
+    state.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const files = ['decoder', 'program', 'model'].map(name => path.join(dir, name));
+  for (const file of files) fs.writeFileSync(file, '');
+  state.setConfig({ guildId: '100', operatorId: '900', secretFile: path.join(dir, 'secret'),
+    ...(engine ? { speechEngine: { decoder: files[0], program: files[1], model: files[2] } } : {}) });
+  const bound = state.bind({ guildId: '100', channelId: '101', provider: 'claude', nativeId: '22222222-2222-4222-8222-222222222222',
+    workspace: dir, endpoint: path.join(dir, 'listener.sock') }, { intakeCutoff: '100' });
+  state.setIntakeBaseline(bound.channelId, '100', 'fixture');
+  state.markIntakeBoundary(bound.channelId, READINESS.READY);
+  state.setBindingReadiness(bound.channelId, READINESS.READY, 'ready', bound);
+  state.speechEngine = readySpeechEngine(state.getConfig().speechEngine);
+  return { state, dir };
+}
+
+const voiceEvent = id => ({ id, guildId: '100', channelId: '101', authorId: '900', isBot: false, content: '', attachments: [AUDIO],
+  voiceMessage: { durationSecs: 4.5 } });
+
+test('the quote escapes what could ping, render or leave the quote, and quotes every line of every part', () => {
+  const parts = voiceTranscriptQuote(`call @here <#5> *now*\n> not a quote${String.fromCharCode(0x202e)}\n${'x'.repeat(2500)}`);
+  assert.equal(parts[0].split('\n').slice(0, 3).join('\n'), 'Automatic transcript of this voice message:\n' +
+    '> call \\@here \\<\\#5\\> \\*now\\*\n> \\> not a quote');
+  assert.ok(parts.length > 1 && parts.every(part => part.length <= 2000));
+  const lines = parts.join('').split('\n');
+  assert.ok(lines.slice(1).every(line => line.startsWith('> ')), lines.join('\n'));
+});
+
+test('a voice message has exactly one final result, and a late one is discarded', t => {
+  const { state } = scratchState(t);
+  for (const id of ['102', '103']) assert.equal(state.acceptDiscordMessage(voiceEvent(id)).accepted, true);
+  assert.equal(recordVoiceTranscript(state, '102', { result: 'out-of-time' }, 'accepted'), true);
+  assert.equal(recordVoiceTranscript(state, '102', { result: 'text', text: 'late words' }, 'accepted'), false);
+  assert.deepEqual([readVoiceTranscript(state, '102').result, state.getMessage('102').state], ['out-of-time', 'rejected']);
+  assert.equal(state.getMessage('102').voiceTranscript, undefined);
+  assert.equal(recordVoiceTranscript(state, '103', { result: 'text', text: 'first words' }, 'accepted'), true);
+  assert.equal(recordVoiceTranscript(state, '103', { result: 'out-of-time' }, 'accepted'), false);
+  assert.deepEqual([state.getMessage('103').state, state.getMessage('103').voiceTranscript], ['accepted', 'first words']);
+});
+
+test('a waiting voice message is never claimed for a session, and a transcribed one is', t => {
+  const { state } = scratchState(t);
+  state.acceptDiscordMessage(voiceEvent('102'));
+  assert.deepEqual(state.claimDispatch('102'), { claimed: false, message: state.getMessage('102'), reason: 'voice-transcript-pending' });
+  recordVoiceTranscript(state, '102', { result: 'text', text: 'spoken words' }, 'accepted');
+  assert.equal(state.claimDispatch('102').claimed, true);
+});
+
+test('without a speech engine a voice message is refused as in stage one', t => {
+  const { state } = scratchState(t, { engine: false });
+  assert.equal(state.acceptDiscordMessage(voiceEvent('102')).reason, 'voice-message');
+  assert.equal(state.getMessage('102'), null);
+});
+
+test('the session is shown the transcript with its warning and never the audio, in both prompts', () => {
+  const message = { id: '102', channelId: '101', guildId: '100', provider: 'codex', nativeId: '22222222-2222-4222-8222-222222222222',
+    generation: 1, workspace: '/tmp/work', content: '', attachments: [AUDIO], state: 'dispatching',
+    voiceMessage: { durationSecs: 4.5, size: 48213, deadlineAt: 1 }, voiceTranscript: 'spoken words' };
+  const codex = prompts.codexPrompt(message);
+  const claude = prompts.claudeEvent({ ...message, provider: 'claude' });
+  for (const shown of [codex, JSON.stringify(claude)]) {
+    assert.equal(shown.includes('voice-message.ogg'), false, shown);
+    assert.ok(shown.includes('made by a machine and possibly misheard'), shown);
+  }
+  assert.ok(codex.endsWith('confirm with the operator first.\n\nspoken words'), codex);
+  assert.equal(claude.attachments, undefined);
+  const ordinary = { ...message, voiceMessage: undefined, voiceTranscript: undefined, content: 'text' };
+  assert.ok(prompts.codexPrompt(ordinary).includes('voice-message.ogg'), 'an ordinary attachment is still shown');
+});
+
+test('a Monitor payload shows a transcribed voice note with no recording, and an ordinary message its attachments as before',
+  async t => {
+    const { state, dir } = scratchState(t);
+    state.acceptDiscordMessage(voiceEvent('102'));
+    recordVoiceTranscript(state, '102', { result: 'text', text: 'spoken words' }, 'accepted');
+    state.acceptDiscordMessage({ ...voiceEvent('103'), voiceMessage: undefined, content: 'see the file' });
+    const out = new PassThrough();
+    const lines = [];
+    out.on('data', chunk => lines.push(...String(chunk).split('\n').filter(Boolean)));
+    const mcp = createMonitorMcp({ state, stateDir: dir, stdout: out });
+    t.after(() => mcp.close());
+    const payloads = {};
+    for (const id of ['102', '103']) {
+      const { nativeId, generation } = state.getMessage(id);
+      await mcp.notification({ method: 'notifications/claude/channel',
+        params: { content: 'x', meta: { messageId: id, nativeId, generation: String(generation) } } });
+      payloads[id] = fs.readFileSync(JSON.parse(lines.at(-1)).payloadPath, 'utf8');
+    }
+    for (const recording of ['voice-message.ogg', 'cdn.discordapp.com']) assert.equal(payloads['102'].includes(recording), false);
+    assert.equal(JSON.parse(payloads['102']).attachments, undefined);
+    assert.ok(payloads['102'].includes('spoken words'));
+    assert.deepEqual(JSON.parse(payloads['103']).attachments, state.getMessage('103').attachments);
+  });
+
+test('a first configure that names a speech engine leaves the research button off, as any first configure does', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-units-849-'));
+  const state = new SurfaceState(path.join(dir, 'surface.sqlite'));
+  t.after(() => {
+    state.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  state.setConfig({ guildId: '100', operatorId: '900', secretFile: path.join(dir, 'secret'),
+    speechEngine: { decoder: '/d', program: '/p', model: '/m' } }, { initializeDecisionResearchButton: true });
+  assert.deepEqual([state.getConfig().decisionResearchButton, JSON.parse(state.getConfig().speechEngine).decoder], ['off', '/d']);
+});
+
+test('the speech engine section is checked, saved with its defaults, shown by status and removed with none', t => {
+  const { state, dir } = scratchState(t);
+  assert.deepEqual(JSON.parse(state.getConfig().speechEngine), { timeLimitSecs: 45, maxRecordingSecs: 300,
+    decoder: path.join(dir, 'decoder'), program: path.join(dir, 'program'), model: path.join(dir, 'model') });
+  const base = { guildId: '100', operatorId: '900', secretFile: path.join(dir, 'secret') };
+  assert.throws(() => state.setConfig({ ...base, speechEngine: { decoder: 'ffmpeg', program: '/p', model: '/m' } }), /absolute path/);
+  assert.throws(() => state.setConfig({ ...base, speechEngine: { decoder: '/d', program: '/p', model: '/m', timeLimitSecs: 0 } }),
+    /whole number of seconds/);
+  assert.ok(state.statusHistory({}).config.speechEngine);
+  state.setConfig({ ...base, speechEngine: 'none' });
+  assert.equal(state.getConfig().speechEngine, undefined);
+  const lines = [];
+  assert.equal(readySpeechEngine(JSON.stringify({ decoder: '/d', program: '/p', model: '/m' }), line => lines.push(line)), null);
+  assert.deepEqual(lines, ['Speech engine is not set up: its decoder file does not exist']);
+});
