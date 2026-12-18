@@ -3,6 +3,7 @@ const { CODEX_VALIDATION_KINDS } = require('../native');
 const {
   caughtMessage, caughtReader, classifyDiscordRecoveryResponse, isDiscordTransportFailure
 } = require('../discord/recovery-fetch');
+const { withRequestSignal } = require('../discord/rate-limit-wait');
 
 const DISCORD_UNKNOWN_MEMBER = 10007;
 const OPERATOR_MEMBERSHIP = Object.freeze({
@@ -17,9 +18,9 @@ const REQUEST_OUTCOME = Object.freeze({
   [REQUEST.ADD]: 'the operator may or may not be a member'
 });
 
-async function isOperatorMember(thread, operatorId) {
+async function isOperatorMember(thread, operatorId, signal) {
   try {
-    await thread.members.fetch({ member: operatorId, force: true });
+    await withRequestSignal(signal, () => thread.members.fetch({ member: operatorId, force: true }));
     return true;
   } catch (error) {
     const read = caughtReader(error);
@@ -93,10 +94,10 @@ async function addTicketThreadOperator(client, thread, operatorId, { PermissionF
       throw new Error(localDeadline);
     }
   };
-  const checkMembership = async () => {
+  const checkMembership = async waitSignal => {
     request = REQUEST.MEMBER;
     try {
-      return await isOperatorMember(thread, operatorId);
+      return await isOperatorMember(thread, operatorId, waitSignal);
     } catch (error) {
       const read = caughtReader(error);
       if (!isPassingMembershipReadFailure(error, read)) throw error;
@@ -106,12 +107,12 @@ async function addTicketThreadOperator(client, thread, operatorId, { PermissionF
   };
 
   try {
-    return await waitForRecoveryOperation(async () => {
-      if (await checkMembership()) return result(OPERATOR_MEMBERSHIP.ALREADY_MEMBER);
+    return await waitForRecoveryOperation(async waitSignal => {
+      if (await checkMembership(waitSignal)) return result(OPERATOR_MEMBERSHIP.ALREADY_MEMBER);
 
       signal.throwIfAborted();
       request = REQUEST.THREAD;
-      thread = await client.channels.fetch(thread.id, { force: true });
+      thread = await withRequestSignal(waitSignal, () => client.channels.fetch(thread.id, { force: true }));
       if (!thread) return notAdded('Discord did not return the ticket thread. Open the ticket again to check.');
       if (membershipReadFailure && thread.archived !== false) {
         request = REQUEST.MEMBER;
@@ -136,7 +137,7 @@ async function addTicketThreadOperator(client, thread, operatorId, { PermissionF
           return notAdded('Discord did not confirm the thread reopened. The thread may or may not be active. Open the ticket again to check.');
         }
         thread = reopened;
-        if (await checkMembership()) return result(OPERATOR_MEMBERSHIP.ALREADY_MEMBER);
+        if (await checkMembership(waitSignal)) return result(OPERATOR_MEMBERSHIP.ALREADY_MEMBER);
       }
       request = REQUEST.ADD;
       assertCurrent('add');
