@@ -30,4 +30,9 @@ function readStoreVersion(db) {
   return storeVersionToken(db, local, external);
 }
 
-module.exports = { readStoreVersion, storeVersionToken };
+// What the last read saw, without reading again.
+function lastExternalStoreVersion(db) {
+  return versions.get(db)?.external;
+}
+
+module.exports = { lastExternalStoreVersion, readStoreVersion, storeVersionToken };

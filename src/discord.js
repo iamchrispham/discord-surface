@@ -74,7 +74,7 @@ const { createPickupOverdueReply } = require('./discord/pickup-overdue-reply');
 const { readNoticeHistory } = require('./discord/notice-history');
 const { retryPendingThread } = require('./discord/pending-thread-retry');
 const { readPendingHandoffChannels, readBindings, readOrdinaryBinding } = require('./discord/recovery-poll-reads');
-const { readStoreVersion } = require('./state/read-version');
+const { lastExternalStoreVersion, readStoreVersion } = require('./state/read-version');
 
 const requireInstalled = require;
 const DEFERRED_HANDOFF_RECOVERY_INITIAL_DELAY_MS = 100;
@@ -1427,6 +1427,7 @@ class DiscordGateway {
       // Re-arm before the reads so a failed read does not end the poll.
       this.schedulePendingHandoffRecoveryPoll();
       const version = guardListener('recovery poll store version', () => readStoreVersion(this.state.db), this.logger)();
+      if (version !== undefined) guardListener('pickup watch store change wake', () => this.wakePickupWatchOnStoreChange(), this.logger)();
       guardListener('refused thread discovery', () => this.refusedThreadRecovery.discover(version), this.logger)();
       guardListener('town hall hold discovery', () => this.townHallHoldRecovery.discover(), this.logger)();
       const pendingChannels = guardListener('pending handoff channel read',
@@ -1449,6 +1450,15 @@ class DiscordGateway {
     }, PENDING_HANDOFF_RECOVERY_POLL_MS, this.logger);
     timer.unref?.();
     this.pendingHandoffRecoveryPollTimer = timer;
+  }
+
+  // data_version moves only on another connection's commit, which may come with no folder event.
+  wakePickupWatchOnStoreChange() {
+    const external = lastExternalStoreVersion(this.state.db);
+    if (this.pickupWatchStoreVersion !== undefined && external !== this.pickupWatchStoreVersion) {
+      this.acknowledgments?.wakeBy();
+    }
+    this.pickupWatchStoreVersion = external;
   }
 
   beginLiveCheckpoint() {
