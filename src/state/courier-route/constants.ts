@@ -73,6 +73,7 @@ export const COURIER_RECOVERY_REASONS = Object.freeze({
   FORWARD_CLAIMED: 'forward_claimed',
   RETIRED: 'retired',
   RETRY_CONFIRMATION_REQUIRED: 'retry_confirmation_required',
+  RELEASE_REQUIRED: 'release_required',
   NOT_SUBMITTED: 'not_submitted',
   UNKNOWN_MESSAGE: 'unknown_message',
   STALE_ATTEMPT: 'stale_attempt'

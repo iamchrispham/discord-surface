@@ -11,6 +11,8 @@ import {
 } from './constants';
 import { hasCourierForwardClaim, hasRetiredCourierAttempt } from './forward';
 import { isConfirmedCourierGuardRefusal } from './guard-refusal';
+import { courierPredecessorRouteMatches } from './retirement';
+import { getRoute } from './route';
 import type {
   CourierAttemptRecord,
   CourierDeliveryStatus,
@@ -34,6 +36,8 @@ import type {
 export interface RecoveryState extends CourierState {
   getCourierAttempt(messageId: string, id?: string | null): CourierAttemptRecord | null;
   hasNativeAcknowledgment(message: CourierMessage): boolean;
+  recordAcceptedNotExecuted(messageId: string, detail: Record<string, unknown>): void;
+  findAcceptedNotExecutedReceipt(receipts: SqlRow[]): SqlRow | undefined;
 }
 
 function record(value: unknown): value is Record<string, any> {
@@ -81,12 +85,37 @@ function needsRetryConfirmation(state: RecoveryState, message: CourierMessage, a
     !retiredByRecovery(state, message.id, Number(attempt.attempt.receiptId), attempt.attempt.attemptId, COURIER_RECOVERY_TRIGGERS.EXPLICIT));
 }
 
+// A notice's successor must use the route its retired predecessor was signed for, so once that route moves only a release
+// ends the hold.
+function signedRouteGone(deps: CourierDependencies, state: RecoveryState, message: CourierMessage, latest: CourierAttemptRecord): boolean {
+  const route = message.watcherNotice ? getRoute(deps, state, latest.attempt.route.routeId) : null;
+  return Boolean(route && !courierPredecessorRouteMatches(deps, state, message.id, latest.attempt.attemptId, route));
+}
+
 // Takes the stored message: the event a listener receives does not carry the watcher notice.
-export function awaitsExplicitCourierRecovery(state: RecoveryState, message: CourierMessage | null | undefined): boolean {
+export function awaitsExplicitCourierRecovery(deps: CourierDependencies, state: RecoveryState, message: CourierMessage | null | undefined): boolean {
   const latest = message?.watcherNotice ? state.getCourierAttempt(message.id) : null;
   return Boolean(latest && message &&
     retiredByRecovery(state, message.id, Number(latest.attempt.receiptId), latest.attempt.attemptId) &&
-    needsRetryConfirmation(state, message, latest));
+    (needsRetryConfirmation(state, message, latest) || signedRouteGone(deps, state, message, latest)));
+}
+
+const ROUTE_GONE_RELEASE = 'courier recovery released a retired notice whose courier route moved to a new generation';
+
+// The store's not-executed disposition keeps the notice and its receipts and ends it rejected, so nothing sends it again.
+function releaseRouteGoneNotice(deps: CourierDependencies, state: RecoveryState, message: CourierMessage, latest: CourierAttemptRecord): CourierRecoveryResult | null {
+  const attemptId = latest.attempt.attemptId;
+  const released = (duplicate: boolean) => ({ message: state.getMessage(message.id), attemptId, retired: true, duplicate, released: true });
+  const prior = receiptDetail(state.findAcceptedNotExecutedReceipt(
+    state.db.prepare('SELECT kind, detail FROM receipts WHERE discord_id=? ORDER BY id').all(message.id)));
+  if (prior) return prior.source === COURIER_RECOVERY_SOURCES.COURIER_RECOVERY && prior.attemptId === attemptId ? released(true) : null;
+  if (message.state !== deps.MESSAGE_STATES.ACCEPTED || state.hasNativeAcknowledgment(message) || hasCourierForwardClaim(state, message.id)) return null;
+  state.recordAcceptedNotExecuted(message.id, {
+    nativeId: message.nativeId, generation: message.generation, evidenceScope: ROUTE_GONE_RELEASE,
+    source: COURIER_RECOVERY_SOURCES.COURIER_RECOVERY, attemptId,
+    route: { routeId: latest.attempt.route.routeId, routeGeneration: latest.attempt.route.routeGeneration }
+  });
+  return released(false);
 }
 
 const QUEUE_BOUNDARY_REASONS: ReadonlySet<unknown> = new Set([
@@ -215,6 +244,10 @@ export function recoverCourierAttempt(
     // repeat of the same retirement stays retired even after later native
     // acknowledgment. It never retires a newer attempt.
     if (reason === COURIER_RECOVERY_REASONS.RETIRED) {
+      if (trigger === COURIER_RECOVERY_TRIGGERS.EXPLICIT && latest && signedRouteGone(deps, state, message, latest)) {
+        const released = releaseRouteGoneNotice(deps, state, message, latest);
+        if (released) return released;
+      }
       const confirmRetry = trigger === COURIER_RECOVERY_TRIGGERS.EXPLICIT && latest && needsRetryConfirmation(state, message, latest);
       if (confirmRetry) {
         if (state.hasNativeAcknowledgment(message)) throw new deps.BindingError(refusal(COURIER_RECOVERY_REASONS.NATIVE_ACKNOWLEDGED));
@@ -278,14 +311,19 @@ export function getCourierDeliveryStatus(
     const attempt = state.getCourierAttempt(messageId, id);
     if (!attempt || attempt.attempt.attemptId !== id) continue;
     const reason = recoveryReason(deps, state, message, attempt, latest?.attempt.attemptId ?? null);
-    const confirmation = reason === COURIER_RECOVERY_REASONS.RETIRED && needsRetryConfirmation(state, message, attempt) &&
-      message.state === deps.MESSAGE_STATES.ACCEPTED && !state.hasNativeAcknowledgment(message) && !hasCourierForwardClaim(state, messageId);
+    const awaiting = reason === COURIER_RECOVERY_REASONS.RETIRED && message.state === deps.MESSAGE_STATES.ACCEPTED &&
+      !state.hasNativeAcknowledgment(message) && !hasCourierForwardClaim(state, messageId);
+    const confirmation = awaiting && needsRetryConfirmation(state, message, attempt);
+    const release = awaiting && signedRouteGone(deps, state, message, attempt);
+    let projectedReason: CourierRecoveryReason = reason;
+    if (confirmation) projectedReason = COURIER_RECOVERY_REASONS.RETRY_CONFIRMATION_REQUIRED;
+    if (release) projectedReason = COURIER_RECOVERY_REASONS.RELEASE_REQUIRED;
     rows.push({
       messageId,
       attemptId: id,
       status: projectedStatus(deps, state, message, attempt, latest?.attempt.attemptId ?? null),
-      recoveryEligible: reason === COURIER_RECOVERY_REASONS.ELIGIBLE || confirmation,
-      recoveryReason: confirmation ? COURIER_RECOVERY_REASONS.RETRY_CONFIRMATION_REQUIRED : reason
+      recoveryEligible: reason === COURIER_RECOVERY_REASONS.ELIGIBLE || confirmation || release,
+      recoveryReason: projectedReason
     });
   }
   return rows;
