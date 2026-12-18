@@ -153,6 +153,16 @@ On macOS, access to the Documents, Desktop and Downloads folders is granted to e
 
 To go back, stop the Gateway as in step 4, but run that `status` check with the Node 26 path and the new `src/cli.js`, which the job ran until then. Put the backup job file back in place and start it as in step 6, checking `status` with the earlier Node and release. Return the callers from step 7 to the earlier Node and release.
 
+## Check the store
+
+Commands open the store with checks that cost the same on any store. SQLite's full integrity and foreign key checks run only when the Gateway starts, before a migration from an older schema version, in `compact-store`, and in `verify-store`. Damage that appears while the Gateway runs, to an index, a free page or a foreign key, stays unnoticed until one of those runs, and meanwhile a lookup can miss a row. Run `verify-store` after a crash or a power loss, before you trust a backup, and regularly where the Gateway runs for weeks without a restart:
+
+```sh
+node src/cli.js verify-store --state-dir "$HOME/.config/discord-surface"
+```
+
+Pass `--db <path>` instead to check a backup copy. The command opens the store read-only and changes nothing, but the Gateway cannot commit a write while it scans, so a button click that arrives then waits for the scan. That wait grows with the store: about 0.7 seconds on a 620 MB test store. It exits 0 and prints `"integrityCheck": "ok"` and `"foreignKeyCheck": "ok"` for a sound store. For a damaged one it exits 1 with a line that starts `discord-surface: state database is not usable:` and names the failed check, `state integrity check failed` or `state foreign key check failed`, or gives SQLite's own error, such as `database disk image is malformed`, when a damaged page stops the scan itself. The Gateway also refuses to start on such a store, before it writes anything.
+
 ## Gateway log files
 
 The Gateway writes its diagnostics to stdout and stderr and never rotates, truncates or reopens them. A launchd job that sets `StandardOutPath` and `StandardErrorPath` sends them to plain files that grow until the host bounds them. A drain that keeps failing logs at most once a minute once its backoff reaches 60 seconds, but other lines still accumulate.

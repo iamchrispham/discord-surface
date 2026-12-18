@@ -177,7 +177,7 @@ function print(value) {
 const ordinaryHandoffInternal = createOrdinaryHandoff({ required, openState, requestGatewayRecovery, print, gatewayProcessStatus, acquireHeldLockUntilAvailable });
 
 const PUBLIC_COMMANDS = `mcp, peer-result, configure, bind, ordinary-bind, ordinary-claude-bind, rebind, unbind,
-status, compact-store, recover, board-refresh, thread-enroll, thread-open, thread-archive, provision, handoff, start, stop,
+status, compact-store, verify-store, recover, board-refresh, thread-enroll, thread-open, thread-archive, provision, handoff, start, stop,
 claude-channel, claude-monitor, native-ack, native-reply, claude-reply, agent-address,
 agent-send, agent-complete, agent-withdraw, watcher-arm, watcher-send, watcher-consume, post, ordinary-post, ordinary-claude-post, claude-post,
 town-hall-send, town-hall-status, town-hall-withdraw,
@@ -575,6 +575,7 @@ async function main() {
     case 'unbind': return unbind(args);
     case 'status': return status(args);
     case 'compact-store': return compactStoreCommand(args);
+    case 'verify-store': return require('./cli/verify-store').createVerifyStoreCommand({ openState, print })(args);
     case 'recover': return recover(args);
     case 'board-refresh': return boardRefresh(args);
     case 'provision': return provision(args);
@@ -589,7 +590,7 @@ async function main() {
     case 'start': return start(args);
     case 'run':
       if (process.env.DISCORD_SURFACE_LOCK_HELD !== '1') throw new Error(`run is internal; use ${printedCommand('start')} so the singleton lock is held`);
-      return runRuntime(args);
+      return runRuntime(args, { storeChecked: process.env.DISCORD_SURFACE_STORE_CHECKED === '1' });
     case 'stop': return stop(args);
     case 'claude-channel': return claudeChannel(args);
     case 'claude-monitor': return claudeMonitor(args);

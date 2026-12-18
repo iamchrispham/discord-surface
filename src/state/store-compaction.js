@@ -87,6 +87,8 @@ function verifyCompacted({ dbPath, outputPath, removed, before, inputs, readTime
   try {
     const integrity = compacted.prepare('PRAGMA integrity_check').all().map(row => Object.values(row)[0]);
     if (integrity.length !== 1 || integrity[0] !== 'ok') failures.push(`integrity_check: ${integrity.slice(0, 3).join('; ')}`);
+    const orphans = compacted.prepare('PRAGMA foreign_key_check').all().slice(0, 3);
+    if (orphans.length) failures.push(`foreign_key_check: ${orphans.map(row => `${row.table} row ${row.rowid} names a missing ${row.parent} row`).join('; ')}`);
     const after = fenceAnswers(compacted, inputs);
     const changed = after.filter((answer, index) => answer !== before[index]).length;
     if (after.length !== before.length || changed) failures.push(`readiness fence answers changed: ${changed} of ${before.length}`);
