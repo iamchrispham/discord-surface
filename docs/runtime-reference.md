@@ -1585,22 +1585,27 @@ refuses forwards.
 
 A voice message is a message Discord marks with its voice message flag, with exactly one audio
 attachment and no text. The file name never decides it. No session can listen to one, so a voice
-message the operator sends directly is not taken in and is not handed to a session, and it holds
-no later message. Intake refuses it with the reason `voice-message`. Its `intake-rejected` row keeps
-the duration in seconds, the size and why there is no transcript, `no-speech-engine` while no speech
-engine is set up. The refusal is final, so the live checkpoint and the hand-off fence count the
-message as taken in. The Gateway then replies to the message once, in its channel or thread, with
-mentions off: "The Gateway could not turn this voice message into text because no speech engine is
-set up on this machine. Please send it as text." The reply runs on the acknowledgment watch, which
-the refusal's store write wakes, and keeps the pickup overdue reply's rules. The attempt is saved
-before the post, and an unknown outcome is never retried. A post that was not made is tried again
-60 seconds later, five times at most and only within 10 minutes of the refusal, and only while the
-channel is still bound. A catch-up or a restart that reads the message again saves a second refusal
-and posts nothing more. Each attempt and its outcome are `voice-message-reply-attempt` and
-`voice-message-reply-outcome` rows in the `receipts`. An uploaded audio file has no flag and is
-taken in as before, and so is a flagged message with text or a second attachment. A forwarded
-voice message stays forwarded material. A voice message from anyone else or from a bot is refused
-as before, with no reply.
+message the operator sends directly, in a bound channel, one of its threads or Town Hall, is not
+handed to a session and holds no later message. Intake refuses it with the reason `voice-message`.
+One that replies to another message is refused without reading that message from Discord. Town Hall
+copies it to no session and posts no delivery report for it, and records the same refusal, marked
+`townHall`. The `intake-rejected` row keeps the duration in seconds, the size and why there is no
+transcript, `no-speech-engine` while no speech engine is set up. The refusal is final, so the live
+checkpoint and the hand-off fence count the message as taken in. The Gateway then replies to the
+message once, in its channel, thread or Town Hall, with mentions off: "The Gateway could not turn
+this voice message into text because no speech engine is set up on this machine. Please send it as
+text." The reply runs on the acknowledgment watch, which the refusal's store write wakes, and keeps
+the pickup overdue reply's rules. The attempt is saved before the post. An unknown outcome, such as
+a server error, is never retried. A post that was refused (a 400, 401, 403 or 404, saved as
+`not_sent`), rate limited (`rate_limited`) or not started (`not_sent`) is tried again 60 seconds
+later, five tries at most and only within 10 minutes of the latest refusal, while the channel is
+still bound or Town Hall is still set to that channel. A catch-up or a restart that reads the
+message again saves another refusal. Once a post was tried it posts nothing more, but for a message
+no post was tried for, the new refusal starts its 10 minutes again. Each attempt and its outcome
+are `voice-message-reply-attempt` and `voice-message-reply-outcome` rows in the `receipts`. An
+uploaded audio file has no flag and is taken in as before, and so is a flagged message with text or
+a second attachment. A forwarded voice message stays forwarded material. A voice message from
+anyone else or from a bot is refused as before, with no reply.
 
 An operator may request one manual liaison preview from an existing durable receipt. The command
 reads one persisted source message and its transport receipt, keeps that raw evidence beside the

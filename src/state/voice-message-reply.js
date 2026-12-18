@@ -2,6 +2,7 @@
 
 const { discordNonce } = require('../state');
 const { VOICE_MESSAGE_INTAKE_REASON } = require('../voice-message');
+const { INTAKE_REJECTED } = require('./intake-rejection');
 
 // Five tries a minute apart inside ten minutes of the refusal, the pickup overdue reply's bounds.
 const VOICE_REPLY_WINDOW_MS = 10 * 60_000;
@@ -38,11 +39,24 @@ function notPosted(receipt) {
   return receipt.kind === VOICE_REPLY_RECEIPTS.OUTCOME && NOT_POSTED_OUTCOMES.includes(detailOf(receipt)?.outcome);
 }
 
-// The earlier tries are read in the transaction that saves the attempt, and the attempt is saved before any post. The
-// reply is about the note, not a session, so any active binding of its channel may still post it.
+// Town Hall is not a bound channel, so its reading of a voice message is recorded here, in the shape intake records.
+function recordTownHallVoiceMessage(state, { id, channelId, voiceMessage }) {
+  state.receipt(null, INTAKE_REJECTED, {
+    discordId: id, channelId, reason: VOICE_MESSAGE_INTAKE_REASON, ready: true, townHall: true, voiceMessage
+  });
+}
+
+// The reply is about the note, not a session: any active binding of its channel may post it, and Town Hall while it stays
+// the configured Town Hall channel.
+function voiceReplyOwed(state, refusal) {
+  if (refusal.townHall === true) return state.getConfig()?.townHallChannelId === refusal.channelId;
+  return Boolean(state.getBinding(refusal.channelId)?.active);
+}
+
+// The earlier tries are read in the transaction that saves the attempt, and the attempt is saved before any post.
 function beginVoiceMessageReply(state, refusal, { now = Date.now(), retryGapMs }) {
   return state.transaction(() => {
-    if (now - refusal.refusedAt >= VOICE_REPLY_WINDOW_MS || !state.getBinding(refusal.channelId)?.active) return { started: false };
+    if (now - refusal.refusedAt >= VOICE_REPLY_WINDOW_MS || !voiceReplyOwed(state, refusal)) return { started: false };
     const replies = replyReceipts(state, refusal.discordId);
     const previous = replies.at(-1);
     if (previous && !notPosted(previous)) return { started: false };
@@ -68,5 +82,6 @@ function recordVoiceMessageReplyOutcome(state, discordId, attemptId, outcome, de
 }
 
 module.exports = {
-  VOICE_REPLY_RECEIPTS, beginVoiceMessageReply, readVoiceRefusals, recordVoiceMessageReplyOutcome
+  VOICE_REPLY_RECEIPTS, beginVoiceMessageReply, readVoiceRefusals, recordTownHallVoiceMessage, recordVoiceMessageReplyOutcome,
+  voiceReplyOwed
 };

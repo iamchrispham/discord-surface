@@ -4,7 +4,7 @@ const { caughtReader, caughtText } = require('./recovery-fetch');
 const { classifyTransportReceiptError } = require('./transport-receipts');
 const { NOTICE_RETRY_GAP_MS } = require('./notice-retry-schedule');
 const { VOICE_NO_TRANSCRIPT } = require('../voice-message');
-const { beginVoiceMessageReply, readVoiceRefusals, recordVoiceMessageReplyOutcome } = require('../state/voice-message-reply');
+const { beginVoiceMessageReply, readVoiceRefusals, recordVoiceMessageReplyOutcome, voiceReplyOwed } = require('../state/voice-message-reply');
 
 const NO_TRANSCRIPT_CAUSES = Object.freeze({
   [VOICE_NO_TRANSCRIPT.NO_SPEECH_ENGINE]: 'no speech engine is set up on this machine'
@@ -30,7 +30,7 @@ function createVoiceMessageReply({ state, send, canSend, track, logger = () => {
         content: voiceMessageReplyText(refusal.voiceMessage?.noTranscript),
         nonce: started.nonce,
         reaction: null,
-        canSendNotice: () => canSend() && Boolean(state.getBinding(refusal.channelId)?.active),
+        canSendNotice: () => canSend() && voiceReplyOwed(state, refusal),
         allowedMentions: { parse: [], repliedUser: false },
         reply: { messageReference: id, failIfNotExists: false }
       });

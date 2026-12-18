@@ -11,6 +11,8 @@ const { discordIdAt } = require('./thread-enrollment');
 const { caughtField, classifyDiscordRecoveryResponse } = require('./recovery-fetch');
 const { fetchNoticePage } = require('./notice-history');
 const { readMessageForWork } = require('../state/unreadable-message');
+const { voiceMessageRecord } = require('../voice-message');
+const { recordTownHallVoiceMessage } = require('../state/voice-message-reply');
 const { OPERATOR_TOWN_HALL_PREFIX, OPERATOR_TOWN_HALL_ORIGINAL_PREFIX: RECORD_PREFIX, OPERATOR_TOWN_HALL_POST_PREFIX,
   listTownHallMeta, readTownHallMeta, writeTownHallMeta } =
   require('../../dist/state/town-hall-journal/held-children');
@@ -79,9 +81,14 @@ function originalInput(message, active, eventToInput) {
   if (message.editedTimestamp != null) return { ...original, refusal: ORIGINAL_REFUSAL.EDITED };
   const content = message.content;
   if (typeof content === 'string' && content.length > ORIGINAL_LIMIT) return { ...original, refusal: ORIGINAL_REFUSAL.TOO_LONG };
+  let event;
   let attachments;
-  try { attachments = normalizeAttachments(eventToInput(message).attachments); }
-  catch { return { ...original, refusal: ORIGINAL_REFUSAL.ATTACHMENT }; }
+  try {
+    event = eventToInput(message);
+    attachments = normalizeAttachments(event.attachments);
+  } catch { return { ...original, refusal: ORIGINAL_REFUSAL.ATTACHMENT }; }
+  const voiceMessage = voiceMessageRecord(event, attachments);
+  if (voiceMessage) return { ...original, voiceMessage };
   if (typeof content !== 'string' || (!content && !attachments.length)) return { ...original, refusal: ORIGINAL_REFUSAL.EMPTY };
   return { ...original, content, attachments };
 }
@@ -165,6 +172,10 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
   }
 
   function reserveRecord(input, activation) {
+    if (input.voiceMessage) {
+      recordTownHallVoiceMessage(state, input);
+      return null;
+    }
     const key = reserve(state, input, activation, Date.now(), readyBinding, !gateway.canSendDeliveryNotice());
     if (key) trackCopies(key, read(state, key));
     return key;

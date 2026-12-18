@@ -14,11 +14,14 @@ const { DiscordGateway } = require('../src/discord');
 const { ClaudeProvider, waitForReply } = require('../src/native');
 const { ClaudeChannel } = require('../src/claude-channel');
 const { ADVERTISED_LISTENER_CAPABILITIES } = require('../dist/claude/listener-capabilities');
+const { discordIdAt } = require('../src/discord/thread-enrollment');
+const { staticConductorMarker } = require('../src/topic');
 
 const NATIVE_ID = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
 const START = 1_800_000_000_000;
 const PARENT = '101';
 const THREAD = '301';
+const ROOM = '600';
 const AUDIO_URL = 'https://cdn.discordapp.com/attachments/101/7001/voice-message.ogg?ex=849';
 const REPLY_TEXT = 'The Gateway could not turn this voice message into text because no speech engine is set up on this machine. ' +
   'Please send it as text.';
@@ -44,16 +47,21 @@ function textMessage(library, channel, id) {
 }
 
 // A listener that takes every event in memory, a stubbed Discord REST transport and a scratch store.
-async function gatewayFixture(t, { seed, startAt = 0, quiet = false, respond = () => okResponse(`reply-${Date.now()}`), history = [] } = {}) {
+// Town Hall copies need Discord ids for the posts the stubbed transport answers.
+let postId = 0n;
+const snowflakeResponse = () => okResponse(String(BigInt(discordIdAt(START)) + 1000n + (++postId)));
+
+async function gatewayFixture(t, { seed, startAt = 0, quiet = false, town = false, roomHistory = [],
+  respond = town ? snowflakeResponse : () => okResponse(`reply-${Date.now()}`), history = [] } = {}) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: START });
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-message-849-'));
   const state = new SurfaceState(path.join(dir, 'surface.sqlite'));
   const secretFile = path.join(dir, 'discord.secret');
   fs.writeFileSync(secretFile, 'DISCORD_TOKEN=offline-fixture-only\n', { mode: 0o600 });
-  state.setConfig({ guildId: '100', operatorId: '900', secretFile });
+  state.setConfig({ guildId: '100', operatorId: '900', secretFile, ...(town ? { townHallChannelId: ROOM } : {}) });
   const endpoint = path.join(dir, 'listener.sock');
-  const bound = state.bind({ guildId: '100', channelId: PARENT, provider: 'claude', nativeId: NATIVE_ID, workspace: dir, endpoint },
-    { intakeCutoff: '100' });
+  const bound = state.bind({ guildId: '100', channelId: PARENT, provider: 'claude', nativeId: NATIVE_ID, workspace: dir, endpoint,
+    ...(town ? { conductorId: 'conductor-101', repoKey: 'owner/repo' } : {}) }, { intakeCutoff: '100' });
   state.setIntakeBaseline(bound.channelId, '100', 'fixture');
   state.markIntakeBoundary(bound.channelId, READINESS.READY);
   state.setBindingReadiness(bound.channelId, READINESS.READY, 'ready', bound);
@@ -88,12 +96,15 @@ async function gatewayFixture(t, { seed, startAt = 0, quiet = false, respond = (
     permissionsFor: () => ({ has: () => true }), messages: { fetch: async () => null } });
   channels.set(PARENT, channel(PARENT, false));
   channels.set(THREAD, channel(THREAD, true));
+  channels.set(ROOM, channel(ROOM, false));
+  if (town) channels.get(PARENT).topic = staticConductorMarker(state.getBinding(PARENT));
   const client = Object.assign(new EventEmitter(), {
     user: { id: '901' }, rest: {}, channels: { fetch: async id => channels.get(id) ?? null }, async login() {}, async destroy() {}
   });
   const identify = async (_address, expected) => ({ ...expected, channelReady: true, listenerInstanceId: instance,
     capabilities: ADVERTISED_LISTENER_CAPABILITIES });
-  const pages = new Map([[PARENT, history.map(make => make(library, channels.get(PARENT)))]]);
+  const pages = new Map([[PARENT, history.map(make => make(library, channels.get(PARENT)))],
+    [ROOM, roomHistory.map(make => make(library, channels.get(ROOM)))]]);
   let gateway;
   t.after(async () => {
     try { await gateway?.stop(); }
@@ -132,7 +143,7 @@ async function gatewayFixture(t, { seed, startAt = 0, quiet = false, respond = (
   await settle();
   return {
     state, events, posts, logs, at, advance, settle, library, pages, get gateway() { return gateway; },
-    parent: channels.get(PARENT), thread: channels.get(THREAD),
+    parent: channels.get(PARENT), thread: channels.get(THREAD), room: channels.get(ROOM),
     voiceReplies: () => posts.filter(post => post.body.content === REPLY_TEXT),
     offered: () => events.map(event => event.messageId),
     async send(message) {
@@ -351,5 +362,78 @@ test('a forwarded voice message stays quoted material and gets no voice reply', 
   await f.advance(1300);
   assert.deepEqual(f.voiceReplies(), []);
   assert.equal(f.state.getMessage('102').forwarded.attachments[0].url, AUDIO_URL);
+  assert.deepEqual(f.offered(), ['102']);
+});
+
+const roomId = n => String(BigInt(discordIdAt(START)) + BigInt(n));
+const roomPosts = (f, id) => f.posts.filter(post => post.channelId === ROOM && post.body.message_reference?.message_id === id);
+const copies = f => f.posts.filter(post => post.channelId === PARENT);
+
+test('a voice message the operator sends in Town Hall reaches no session and gets the one plain reply there', { timeout: 60000 }, async t => {
+  const f = await gatewayFixture(t, { town: true });
+  const id = roomId(1);
+  await f.send(discordMessage(f.library, f.room, id));
+  await f.advance(5);
+  assert.deepEqual([f.offered(), copies(f).length], [[], 0], 'the voice note was copied to a session');
+  assert.deepEqual(roomPosts(f, id).map(post => post.body.content), [REPLY_TEXT], 'Town Hall reported the voice note as delivered');
+  assertReplyTo(f.voiceReplies()[0], id, ROOM);
+  await f.advance(1300);
+  assert.equal(f.voiceReplies().length, 1);
+});
+
+test('a Town Hall voice message read from history and then seen live and after a restart gets one reply', { timeout: 60000 }, async t => {
+  const id = roomId(1);
+  const f = await gatewayFixture(t, { town: true, roomHistory: [(library, channel) => discordMessage(library, channel, id)] });
+  await f.advance(5);
+  await f.send(discordMessage(f.library, f.room, id));
+  await f.restart();
+  await f.advance(1300);
+  assert.deepEqual([f.offered(), copies(f).length], [[], 0], 'the voice note was copied to a session');
+  assert.deepEqual(roomPosts(f, id).map(post => post.body.content), [REPLY_TEXT]);
+  assert.ok(f.refusals(id).length >= 2, 'history and the live event each recorded the voice note');
+});
+
+test('a text message and an uploaded audio file in Town Hall are copied and reported as on main', { timeout: 60000 }, async t => {
+  const f = await gatewayFixture(t, { town: true });
+  const audio = [{ id: 'a', url: AUDIO_URL, filename: 'voice-message.ogg', content_type: 'audio/ogg', size: 48213, duration_secs: 4.5 }];
+  await f.send(discordMessage(f.library, f.room, roomId(1), { flags: 0, content: 'plan for today', attachments: [] }));
+  await f.send(discordMessage(f.library, f.room, roomId(2), { flags: 0, attachments: audio }));
+  await f.advance(5);
+  assert.deepEqual(f.voiceReplies(), []);
+  for (const id of [roomId(1), roomId(2)]) {
+    assert.match(roomPosts(f, id).map(post => post.body.content).join('\n'), /^Delivered to 1 of 1 conductors' inboxes\./);
+  }
+  assert.equal(copies(f).length, 2);
+  const admitted = f.state.db.prepare('SELECT attachments FROM messages ORDER BY discord_id').all().map(row => JSON.parse(row.attachments));
+  assert.deepEqual(admitted.map(list => list.map(attachment => attachment.url)), [[], [AUDIO_URL]],
+    'the uploaded audio file is handed over with its link');
+});
+
+const replyTo = (message, get) => ({ ...message, type: 19, reference: { channelId: PARENT, guildId: '100', messageId: '101', type: 0 },
+  client: { rest: { get } } });
+
+test('a voice reply to an uncached message is refused at once, with no context read, and the next message does not wait',
+  { timeout: 60000 }, async t => {
+    const f = await gatewayFixture(t);
+    let reads = 0;
+    await f.send(replyTo(discordMessage(f.library, f.parent, '102'), () => {
+      reads += 1;
+      return new Promise(() => {});
+    }));
+    await f.send(textMessage(f.library, f.parent, '103'));
+    assert.deepEqual([reads, f.state.getMessage('103')?.state, f.offered()], [0, 'submitted', ['103']]);
+    await f.advance(5);
+    assert.equal(f.voiceReplies().length, 1);
+  });
+
+test('an ordinary reply to an uncached message gets its context from one read, as on main', { timeout: 60000 }, async t => {
+  const f = await gatewayFixture(t);
+  const routes = [];
+  await f.send(replyTo(textMessage(f.library, f.parent, '102'), async route => {
+    routes.push(route);
+    return { id: '101', channel_id: PARENT, guild_id: '100', content: 'original text', author: { id: '900', bot: false } };
+  }));
+  assert.deepEqual(routes, [`/channels/${PARENT}/messages/101`]);
+  assert.equal(f.state.getMessage('102').replyContext.excerpt, 'original text');
   assert.deepEqual(f.offered(), ['102']);
 });

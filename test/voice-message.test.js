@@ -120,7 +120,7 @@ test('every intake caller is inventoried, so a new one is checked for the voice 
   const callers = {};
   for (const relative of fs.readdirSync(root, { recursive: true })) {
     if (!/\.(?:js|ts)$/.test(relative)) continue;
-    const count = (fs.readFileSync(path.join(root, relative), 'utf8').match(/\bacceptDiscordMessage\(/g) || []).length;
+    const count = (fs.readFileSync(path.join(root, relative), 'utf8').match(/\bacceptDiscordMessage\s*(?:\?\.\s*)?\(/g) || []).length;
     if (count) callers[relative.split(path.sep).join('/')] = count;
   }
   assert.deepEqual(callers, {
