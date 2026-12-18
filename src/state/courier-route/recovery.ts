@@ -103,19 +103,18 @@ export function awaitsExplicitCourierRecovery(deps: CourierDependencies, state: 
 const ROUTE_GONE_RELEASE = 'courier recovery released a retired notice whose courier route moved to a new generation';
 
 // The store's not-executed disposition keeps the notice and its receipts and ends it rejected, so nothing sends it again.
-function releaseRouteGoneNotice(deps: CourierDependencies, state: RecoveryState, message: CourierMessage, latest: CourierAttemptRecord): CourierRecoveryResult | null {
+function releaseRouteGoneNotice(deps: CourierDependencies, state: RecoveryState, message: CourierMessage, latest: CourierAttemptRecord): { duplicate: boolean } | null {
   const attemptId = latest.attempt.attemptId;
-  const released = (duplicate: boolean) => ({ message: state.getMessage(message.id), attemptId, retired: true, duplicate, released: true });
   const prior = receiptDetail(state.findAcceptedNotExecutedReceipt(
     state.db.prepare('SELECT kind, detail FROM receipts WHERE discord_id=? ORDER BY id').all(message.id)));
-  if (prior) return prior.source === COURIER_RECOVERY_SOURCES.COURIER_RECOVERY && prior.attemptId === attemptId ? released(true) : null;
+  if (prior) return prior.source === COURIER_RECOVERY_SOURCES.COURIER_RECOVERY && prior.attemptId === attemptId ? { duplicate: true } : null;
   if (message.state !== deps.MESSAGE_STATES.ACCEPTED || state.hasNativeAcknowledgment(message) || hasCourierForwardClaim(state, message.id)) return null;
   state.recordAcceptedNotExecuted(message.id, {
     nativeId: message.nativeId, generation: message.generation, evidenceScope: ROUTE_GONE_RELEASE,
     source: COURIER_RECOVERY_SOURCES.COURIER_RECOVERY, attemptId,
     route: { routeId: latest.attempt.route.routeId, routeGeneration: latest.attempt.route.routeGeneration }
   });
-  return released(false);
+  return { duplicate: false };
 }
 
 const QUEUE_BOUNDARY_REASONS: ReadonlySet<unknown> = new Set([
@@ -244,11 +243,9 @@ export function recoverCourierAttempt(
     // repeat of the same retirement stays retired even after later native
     // acknowledgment. It never retires a newer attempt.
     if (reason === COURIER_RECOVERY_REASONS.RETIRED) {
-      if (trigger === COURIER_RECOVERY_TRIGGERS.EXPLICIT && latest && signedRouteGone(deps, state, message, latest)) {
-        const released = releaseRouteGoneNotice(deps, state, message, latest);
-        if (released) return released;
-      }
-      const confirmRetry = trigger === COURIER_RECOVERY_TRIGGERS.EXPLICIT && latest && needsRetryConfirmation(state, message, latest);
+      const release = trigger === COURIER_RECOVERY_TRIGGERS.EXPLICIT && latest && signedRouteGone(deps, state, message, latest)
+        ? releaseRouteGoneNotice(deps, state, message, latest) : null;
+      const confirmRetry = !release && trigger === COURIER_RECOVERY_TRIGGERS.EXPLICIT && latest && needsRetryConfirmation(state, message, latest);
       if (confirmRetry) {
         if (state.hasNativeAcknowledgment(message)) throw new deps.BindingError(refusal(COURIER_RECOVERY_REASONS.NATIVE_ACKNOWLEDGED));
         if (hasCourierForwardClaim(state, messageId)) throw new deps.BindingError(refusal(COURIER_RECOVERY_REASONS.FORWARD_CLAIMED));
@@ -259,7 +256,8 @@ export function recoverCourierAttempt(
         });
         return { message: state.getMessage(messageId), attemptId, retired: true, duplicate: false };
       }
-      return { message: state.getMessage(messageId), attemptId, retired: true, duplicate: true };
+      return { message: state.getMessage(messageId), attemptId, retired: true, duplicate: release?.duplicate ?? true,
+        ...(release ? { released: true } : {}) };
     }
     if (reason !== COURIER_RECOVERY_REASONS.ELIGIBLE || !latest) {
       throw new deps.BindingError(refusal(reason));
