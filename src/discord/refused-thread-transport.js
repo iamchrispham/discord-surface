@@ -2,6 +2,7 @@
 
 const { ChannelType, Client, Message, PermissionFlagsBits, PermissionsBitField, RateLimitError, REST, Routes } = require('discord.js');
 const { watchPermissionUpdates, cacheThreadPermissions } = require('./refused-thread-permission-cache');
+const { captureForwarded, forwardedFromRawMessage } = require('../forwarded-message');
 
 function createRefusedThreadRest(gateway) {
   if (!(gateway.client instanceof Client)) return null;
@@ -95,7 +96,11 @@ function createRefusedThreadTransport(gateway, binding, signal, assertCurrent, r
       const { limit, after } = options;
       const query = new URLSearchParams({ limit, ...(after ? { after } : {}) });
       const messages = await get(Routes.channelMessages(channel.id), { query });
-      return messages.map(data => new Message(client, data));
+      return messages.map(data => {
+        const message = new Message(client, data);
+        captureForwarded(message, forwardedFromRawMessage(data));
+        return message;
+      });
     }
   };
 }

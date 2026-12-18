@@ -3,6 +3,7 @@ const { loadRuntimeBuild } = require('../runtime-build');
 const { AGENT_PRESENTATIONS } = loadRuntimeBuild(require, __filename, '../../dist/agent-presentation');
 const { AGENT_ROUTING_VERSION } = require('./agent-routing');
 const { TOWN_HALL_CHILD_CONTRACT } = require('../town-hall-child');
+const { deserializeForwardedMessage } = require('../forwarded-message');
 
 // Every other messages column is TEXT. SQLite still stores a blob in a TEXT column, and text, a real or a blob in an INTEGER one.
 const INTEGER_COLUMNS = ['generation', 'reply_next_part'];
@@ -78,6 +79,8 @@ function hydrateReplyContext(state, message) {
   if (detail.channelId !== message.channelId) return;
   const replyContext = deserializeReplyContext(detail.replyContext);
   if (replyContext) message.replyContext = replyContext;
+  const forwarded = deserializeForwardedMessage(detail.forwarded);
+  if (forwarded) message.forwarded = forwarded;
   const townHall = detail.operatorTownHall;
   if (typeof townHall?.channelId === 'string' && /^\d+$/.test(townHall.channelId) &&
       typeof townHall.messageId === 'string' && /^\d+$/.test(townHall.messageId)) {

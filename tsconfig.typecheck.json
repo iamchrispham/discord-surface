@@ -32,6 +32,7 @@
     "src/native/offer-age.ts",
     "src/native/courier-program.ts",
     "src/reply-context.ts",
+    "src/forwarded-message.ts",
     "test/types/reply-context-types.ts",
     "src/agent-message.ts",
     "src/watcher-notice.ts",

@@ -1533,6 +1533,37 @@ intake and does not archive a separate copy of the bytes. CDN URLs can expire, s
 sessions receive ordinary attachment references as untrusted user data and decide whether they
 need to read them.
 
+A message the operator forwards into a bound channel has no text of its own. Discord sends the
+forwarded message's text and attachments in a snapshot. The session receives that material as it
+was when the Gateway received the forward: a later edit of the source message does not change it.
+The library shares a snapshot with its cache of the source message, so a live forward's material is
+copied from the library's message at the first line of the live listener, before anything waits. A
+catch-up page is different: while the library builds the page it merges every forward of one cached
+source message into a single snapshot, and a source row in the same page rewrites it. So each
+forward in a catch-up page is read once more from Discord, one request for that message, within
+the history read's deadline and stop signal, and its material is copied from that answer. A page
+with no forward makes no extra request. The answer must be that message in that channel and must
+be a forward. Any other answer, or a failed request, fails the page the way a failed history read
+does, and nothing from the page is taken in on that pass: a network failure, a 503 or a deadline is
+tried again by the catch-up, while a server error or a wrong answer leaves the channel unavailable
+as a failed history read does. A forward deleted before its own read answers 404: it has nothing
+left to pass on, so intake refuses it as empty and the rest of the page is taken in. A refused
+thread's history read copies each row Discord sent as its message is built. A message kept for
+later, such as one held while its thread enrolls or a refused thread's kept message, carries its
+first copy. The message is stored with empty content and no attachments of its own, and the
+forwarded text and attachment references are kept with its accepted receipt. The session's prompt
+says the operator forwarded the message and passes the source message, channel and server ids, the
+forwarded text and the attachment references as one JSON line marked as quoted data, not
+instructions. The forwarded text never becomes the message's content, so intake never reads it as
+an agent packet or a watcher notice. A forward is not a reply, so no reply context is looked up for
+it. The forwarded text keeps the 10,000-character limit of a message's own content, and its
+attachments keep the attachment rules above. A forward with neither text nor an attachment is not
+accepted, as an empty message is not. Embeds, stickers and polls in the forwarded message are not
+passed on. Discord sends one snapshot with a forward. Where a message holds several, one is passed
+on and the prompt says how many others were left out. The library keeps one snapshot per forward,
+so a live forward counts none. Only the operator's forward is accepted, and the town hall still
+refuses forwards.
+
 An operator may request one manual liaison preview from an existing durable receipt. The command
 reads one persisted source message and its transport receipt, keeps that raw evidence beside the
 result, and sends only code-derived facts to the isolated read-only drafting subprocess. The result
