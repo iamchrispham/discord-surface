@@ -225,7 +225,7 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
         const targetMessageId = receipt.targetMessageId || message.id;
         readingTarget = true;
         beforeLookup();
-        const source = await message.channel.messages.fetch(targetMessageId);
+        const source = await withRequestSignal(controller.signal, () => message.channel.messages.fetch(targetMessageId));
         readingTarget = false;
         gateway.state.assertMessageCurrent(message.id, 'native-ack-reaction');
         return react(source);
