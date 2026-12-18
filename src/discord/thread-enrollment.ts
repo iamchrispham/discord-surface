@@ -162,7 +162,7 @@ interface ThreadGateway {
   handOffFailedRecovery(reason: string, epoch: number, channelIds: Set<string>, recoveryPolicy?: RecoveryPolicy, ...failure: unknown[]): void;
   fetchHistory(channel: ThreadChannel, options: { limit: number; after?: string; signal: AbortSignal }): Promise<unknown>;
   historyMessages(value: unknown): HistoryMessage[];
-  readForwardedPage(page: unknown, signal: AbortSignal): Promise<unknown>;
+  readForwardedPage(page: unknown, signal: AbortSignal): Promise<unknown> | null;
   normalizeFetchedMessage(message: HistoryMessage, channel: ThreadChannel): unknown;
   consumer: {
     intakeMessage(message: unknown, ready: boolean, coverage: string | null, binding: ThreadBinding,
@@ -352,13 +352,15 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
       fetchingHistory = true;
       const result = await wait(() => {
         if (!current()) throw stale();
-        return recoveryFetch(async () => gateway.readForwardedPage(
-          await (refusalAttempt ? refusalAttempt.fetchHistory(channel, options) : gateway.fetchHistory(channel, options)), options.signal));
+        return recoveryFetch(() => refusalAttempt ? refusalAttempt.fetchHistory(channel, options) : gateway.fetchHistory(channel, options));
       }, signal, deadline);
-      fetchingHistory = false;
       if (!result || (!Array.isArray(result) && typeof (result as { values?: unknown }).values !== 'function')) {
+        fetchingHistory = false;
         throw new Error('Thread history result is unavailable');
       }
+      const forwardReads = gateway.readForwardedPage(result, options.signal);
+      if (forwardReads) await wait(() => recoveryFetch(() => forwardReads), signal, deadline);
+      fetchingHistory = false;
       return gateway.historyMessages(result);
     };
     if (!enrollment.adoptedAt) {

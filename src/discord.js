@@ -1997,8 +1997,9 @@ class DiscordGateway {
           if (signal.aborted || !this.isCurrentLifecycle(lifecycleEpoch)) return { ready: false, state: 'stopped' };
           const options = { limit: this.historyPageLimit, signal };
           if (after) options.after = after;
-          const page = this.historyMessages(await waitForRecoveryOperation(() => recoveryFetch(async () =>
-            this.readForwardedPage(await this.fetchHistory(channel, options), signal)), signal, deadline));
+          const page = this.historyMessages(await waitForRecoveryOperation(() => recoveryFetch(() => this.fetchHistory(channel, options)), signal, deadline));
+          const forwardReads = this.readForwardedPage(page, signal);
+          if (forwardReads) await waitForRecoveryOperation(() => recoveryFetch(() => forwardReads), signal, deadline);
           if (!currentRecovery()) throw recoveryError('stale', 'Discord recovery binding changed during history fetch');
           const fetchedBoundary = this.state.getIntakeWatermark(binding.channelId);
           if (fetchedBoundary?.state === READINESS.GAP || fetchedBoundary?.state === READINESS.UNAVAILABLE) {
