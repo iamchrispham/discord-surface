@@ -111,7 +111,8 @@ function createRuntimeLifecycle({ openState, pathsFor, SurfaceState, resolveCour
   }
 
   async function runRuntime(args) {
-    const { paths, state } = openState(args);
+    // Once per start, before anything is written and before recovery: no ordinary open scans the whole store.
+    const { paths, state } = openState(args, { fullCheck: true });
     const config = state.requireConfig();
     let gateway;
     let gatewayReady = false;

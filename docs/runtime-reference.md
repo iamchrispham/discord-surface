@@ -949,9 +949,9 @@ the file stays wrong until someone removes it. A supervisor set to restart it on
 again at its own interval, and each start adds one refusal line to the log.
 
 The check runs just before the open, so a file swapped for a FIFO between the two, or a link
-changed to lead somewhere else, is not caught. `peer-result`, `courier-input` and `compact-store`
-give their opens, and the first read where SQLite reads `-journal` and `-wal`, a 15 second limit.
-`peer-result` and `compact-store` then print
+changed to lead somewhere else, is not caught. `peer-result`, `courier-input`, `compact-store` and
+`verify-store` give their opens, and the first read where SQLite reads `-journal` and `-wal`, a 15
+second limit. `peer-result`, `compact-store` and `verify-store` then print
 `discord-surface: <command> database read timed out after 15000 ms` and end themselves with
 SIGKILL, so a shell reports exit status 137. `courier-input` prints
 `discord-surface: courier database read timed out after 15000 ms` and exits 1. Every other
@@ -979,6 +979,34 @@ journal stays. Make the store file writable, then run `status` again.
 journal back there first. While `compact-store` runs, `courier-input` reports
 `store maintenance is running` before it reads the store, as it does for any other store, and
 `peer-result`, which reads the store before that check, can still print the journal line.
+
+### What an open checks
+
+Every open checks what costs the same on any store: the tables and columns this release needs,
+the declared foreign keys, the index definitions, the `bindings` table that decides where a
+message goes (`PRAGMA integrity_check(bindings)`), and each page as SQLite reads it
+(`PRAGMA cell_size_check`). SQLite's full integrity check and foreign key check read the whole
+store, and the Gateway cannot commit a write while they run. Only these run them:
+
+- the Gateway, once at each start, before its migration step, before it writes anything and
+  before restart recovery;
+- an open that migrates a store from an older schema version, before the migration changes
+  anything;
+- `compact-store`, on its compacted copy;
+- `verify-store`.
+
+A store that fails either check is refused with
+`state database is not usable: state integrity check failed` or
+`state database is not usable: state foreign key check failed`, and a Gateway refused this way
+exits 1 without writing. Damage that appears between those runs, to an index, a free page or a
+foreign key, is not caught: until the next one a lookup can miss a row, and a command that
+writes is not checked first. Neither is an index rebuild or an added column on a store already
+at this release's schema version. [INSTALL.md](../INSTALL.md#check-the-store) says when to run
+`verify-store`.
+
+`verify-store` opens the store read-only, with the 15 second limit on its open and first read,
+and changes nothing. It prints the store path with `"integrityCheck": "ok"` and
+`"foreignKeyCheck": "ok"` and exits 0, or prints the refusal and exits 1.
 
 ### Claude Channels configuration
 
@@ -3265,5 +3293,4 @@ limit together. When they have not returned by then, as happens when one of thos
 swapped for a FIFO after the command checks it, the command prints
 `discord-surface: peer-result database read timed out after 15000 ms`, prints nothing on stdout
 and ends itself with SIGKILL, so a shell reports exit status 137. The limit covers only the open
-and that first read. The schema check that follows reads the whole store and has no limit, so a
-large store is not cut short.
+and that first read, not the schema check that follows.

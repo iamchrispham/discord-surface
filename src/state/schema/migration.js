@@ -50,7 +50,7 @@ function createSchemaMigration({ SCHEMA_VERSION, StateCorruptError, parseJson, c
   }
 
   return {
-    migrateSchema(schema11Runs = 0) {
+    migrateSchema(schema11Runs = 0, checked = false) {
     underWriteLock(this, rebuilt => {
       const version = this.db.prepare("SELECT value FROM meta WHERE key='schema'").get();
       if (!version) throw new StateCorruptError('state schema metadata is missing');
@@ -61,6 +61,8 @@ function createSchemaMigration({ SCHEMA_VERSION, StateCorruptError, parseJson, c
         ensureCurrentShape(this, rebuilt);
         return;
       }
+      // Checked before a version step only: spotting a change on a current-version store would cost every writable open more reads.
+      if (!checked) this.assertStoreIntegrity();
       const currentShape = () => underWriteLock(this, checked => ensureCurrentShape(this, checked));
       if (version.value === '1.7') {
         this.ensureNativeReplyFileSchema();
@@ -121,7 +123,7 @@ function createSchemaMigration({ SCHEMA_VERSION, StateCorruptError, parseJson, c
           throw new StateCorruptError('state schema is still 1.1 after its migration step: a trigger or view on meta blocks the version update');
         }
         // The committed step left the store at 1.2, so the rest of the open is the 1.2 migration, and this step's lines follow it.
-        return () => this.migrateSchema(schema11Runs + 1);
+        return () => this.migrateSchema(schema11Runs + 1, true);
       }
       const bindings = this.tableColumns('bindings');
       const messages = this.tableColumns('messages');
