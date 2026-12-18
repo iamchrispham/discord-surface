@@ -191,7 +191,10 @@ function createGatewayLifecycleHandlers({
           kind: COURIER_RECEIPT_KINDS.RECONCILED_NOT_SUBMITTED,
           notify: messageIds => this.consumer.observeResendApprovals(messageIds)
         },
-        checkOverdue: now => this.pickupOverdueReply.check(now),
+        checkOverdue: now => {
+          const due = [this.pickupOverdueReply.check(now), this.voiceMessageReply.check(now)].filter(at => at !== null);
+          return due.length ? Math.min(...due) : null;
+        },
         onAcknowledged: messageId => {
           if (this.stopping) return null;
           const message = this.state.getMessage(messageId);
