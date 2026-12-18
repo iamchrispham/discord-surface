@@ -7,6 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { EventEmitter } = require('node:events');
 const { randomUUID } = require('node:crypto');
+const { spawnSync } = require('node:child_process');
 const { ChannelType, Client, Message } = require('discord.js');
 const { SurfaceState, READINESS } = require('../src/state');
 const { THREAD_STATES } = require('../src/state/thread-enrollment');
@@ -317,6 +318,17 @@ test('a speech program that hangs is ended at the deadline and the recording is 
   assert.deepEqual(f.repliesTo('102'), [plainReply('the speech engine took too long')]);
   assert.deepEqual(f.offered(), []);
   assert.deepEqual(voiceTempFolders(), before);
+});
+
+test('a speech prompt file swapped for a FIFO fails the recording without waiting for a writer', { timeout: 60000 }, async t => {
+  const f = await gatewayFixture(t);
+  const names = path.join(f.dir, 'names.txt');
+  fs.rmSync(names);
+  assert.equal(spawnSync('mkfifo', ['-m', '600', names], { timeout: 15000 }).status, 0);
+  await f.send(discordMessage(f.library, f.parent, '102'));
+  await f.finished('102');
+  assert.deepEqual([f.result('102')[0].result, f.result('102')[0].cause], ['failed', 'the speech prompt file must be a regular file']);
+  assert.deepEqual([f.repliesTo('102'), f.offered()], [[plainReply('the speech engine could not read it')], []]);
 });
 
 test('a recording longer than the longest taken is refused before any download', { timeout: 60000 }, async t => {

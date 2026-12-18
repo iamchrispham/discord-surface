@@ -6,6 +6,7 @@ const path = require('node:path');
 const { Routes } = require('discord.js');
 const { MESSAGE_STATES } = require('../state');
 const { scheduleTimeout } = require('../scheduled-callback');
+const { caughtText } = require('../discord/recovery-fetch');
 const { voiceMessageFromRawMessage } = require('../voice-message');
 const { VOICE_RESULTS } = require('./types');
 const { pendingVoiceMessages, recordVoiceTranscript } = require('./store');
@@ -14,7 +15,7 @@ const { transcribeFile } = require('./run');
 
 const CHECK_RETRY_MS = 60_000;
 const OUT_OF_TIME = Symbol('voice transcription deadline');
-const errorText = error => String(error?.message ?? error).slice(0, 200);
+const errorText = error => caughtText(error).slice(0, 200);
 
 // A stored audio link is signed and expires, so a recording taken in before this Gateway started is read again by id.
 async function readAudioAgain(rest, job, signal) {

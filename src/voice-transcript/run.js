@@ -1,8 +1,8 @@
 'use strict';
 
-const fs = require('node:fs');
 const path = require('node:path');
 const { executeFile, processFailureReason } = require('../../dist/decision-canonical/process');
+const { readRegularFile } = require('../direct-post-file');
 const { VOICE_RESULTS } = require('./types');
 
 const OUTPUT_MAX_BYTES = 1024 * 1024;
@@ -10,12 +10,8 @@ const PROMPT_MAX_BYTES = 4096;
 
 function promptArgs(file) {
   if (!file) return [];
-  const buffer = Buffer.alloc(PROMPT_MAX_BYTES);
-  const descriptor = fs.openSync(file, 'r');
-  try {
-    const prompt = buffer.subarray(0, fs.readSync(descriptor, buffer, 0, PROMPT_MAX_BYTES, 0)).toString('utf8').trim();
-    return prompt ? ['--prompt', prompt] : [];
-  } finally { fs.closeSync(descriptor); }
+  const prompt = readRegularFile(file, 'the speech prompt file', PROMPT_MAX_BYTES).subarray(0, PROMPT_MAX_BYTES).toString('utf8').trim();
+  return prompt ? ['--prompt', prompt] : [];
 }
 
 // The job's signal is the only thing that ends a child early. It reaches the child through the handle this code spawned,

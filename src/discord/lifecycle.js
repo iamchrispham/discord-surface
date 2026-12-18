@@ -89,7 +89,9 @@ function createGatewayLifecycleHandlers({
       this.consumer.clearMissingTranscripts();
       this.state.startFailureNoticeRun();
       this.state.pruneExpiredTransportReceiptWaits();
-      this.state.speechEngine = readySpeechEngine(this.state.getConfig().speechEngine, this.logger);
+      // Read before login, so a voice message that arrives while Discord connects meets the engine this start runs with.
+      const savedConfig = this.state.getConfig();
+      this.state.speechEngine = readySpeechEngine(savedConfig.speechEngine, this.logger);
       const token = readSecret(secretFile);
       this.discordToken = token;
       await this.client.login(token);
@@ -102,7 +104,7 @@ function createGatewayLifecycleHandlers({
       }
       let startupConfig;
       try {
-        startupConfig = this.state.requireConfig();
+        startupConfig = this.state.requireConfig(savedConfig);
         await this.registerApplicationCommand(startupConfig.guildId);
       } catch (error) {
         this.logger(`Discord application command registration failed: ${caughtError(error).message}`);

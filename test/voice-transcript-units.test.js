@@ -38,7 +38,7 @@ const voiceEvent = id => ({ id, guildId: '100', channelId: '101', authorId: '900
   voiceMessage: { durationSecs: 4.5 } });
 
 test('the quote escapes what could ping, render or leave the quote, and quotes every line of every part', () => {
-  const parts = voiceTranscriptQuote('call @here <#5> *now*\n> not a quote‮\n' + 'x'.repeat(2500));
+  const parts = voiceTranscriptQuote(`call @here <#5> *now*\n> not a quote${String.fromCharCode(0x202e)}\n${'x'.repeat(2500)}`);
   assert.equal(parts[0].split('\n').slice(0, 3).join('\n'), 'Automatic transcript of this voice message:\n' +
     '> call \\@here \\<\\#5\\> \\*now\\*\n> \\> not a quote');
   assert.ok(parts.length > 1 && parts.every(part => part.length <= 2000));

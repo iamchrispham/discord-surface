@@ -1,7 +1,6 @@
 'use strict';
 
 const { randomUUID } = require('node:crypto');
-const { speechEngineSection } = require('../voice-transcript/engine');
 
 const DECISION_RESEARCH_BUTTON = Object.freeze({ ON: 'on', OFF: 'off' });
 
@@ -39,7 +38,7 @@ function createConfigurationHandlers({ assertText, BindingError }) { function se
     }
     const speechEngine = values.speechEngine === undefined || values.speechEngine === 'none'
       ? values.speechEngine
-      : speechEngineSection(values.speechEngine, BindingError);
+      : require('../voice-transcript/engine').speechEngineSection(values.speechEngine, BindingError);
     return this.transaction(() => {
       if (speechEngine === 'none') this.db.prepare("DELETE FROM config WHERE key='speechEngine'").run();
       else if (speechEngine !== undefined) {
@@ -84,8 +83,7 @@ function getConfig() {
     const rows = this.db.prepare('SELECT key, value FROM config').all();
     return Object.fromEntries(rows.map(row => [row.key, row.value]));
   }
-function requireConfig() {
-    const config = this.getConfig();
+function requireConfig(config = this.getConfig()) {
     for (const key of ['operatorId', 'guildId', 'secretFile']) {
       if (!config[key]) throw new BindingError(`surface is not configured: missing ${key}`);
     }
