@@ -64,6 +64,7 @@ const loaderAdvice = [
   ["src/discord/board-refresh.js", "../../dist/discord/board-refresh.js", "discord-surface board refresh transport build is missing; run npm run build before starting"],
   ["src/discord/decision.js", "../../dist/discord/decision.js", "discord-surface decision Gateway build is missing; run npm run build before starting"],
   ["src/discord/handoff-fence.js", "../../dist/discord/handoff-fence.js", "discord-surface handoff fence build is missing; run npm run build before starting"],
+  ["src/forwarded-message.js", "../dist/forwarded-message.js", "discord-surface forwarded message build is missing; run npm run build before starting"],
   ["src/native-transcript.js", "../dist/native-transcript.js", "discord-surface native transcript build is missing; run npm run build before starting"],
   ["src/native.js", "../dist/native.js", "discord-surface native build is missing; run npm run build before starting"],
   ["src/operator-mention.js", "../dist/operator-mention.js", "discord-surface operator mention build is missing; run npm run build before starting"],

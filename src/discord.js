@@ -21,6 +21,9 @@ const { CODEX_VALIDATION_KINDS, agentCompletionCommand, watcherNoticeCompletionC
 const { BindingError, DISPATCH_OUTCOMES, MESSAGE_STATES, READINESS, RECOVERY_LIMITS, UnresolvedWorkError } = require('./state');
 const { CLAUDE_ENDPOINT_UNAVAILABLE_PREFIX } = require('./ordinary/constants');
 const { conductorMarkerMatches } = require('./topic');
+const { discordAttachmentInputs } = require('./attachments');
+const { captureForwarded } = require('./forwarded-message');
+const { readForwardedPage } = require('./discord/forwarded-history');
 const { openRegularFile, readDirectPostFileSnapshot } = require('./direct-post-file');
 const { assertPublicThread, autoEnrollmentCutoff, discordIdAt, enrollPublicThread, historyPermission, isAfterAutoEnrollmentCutoff, isAutoEnrollableThread, isConfirmedThreadMismatch, recoverThread, ThreadQualificationError, threadRefusalReason } = require('./discord/thread-enrollment');
 const { discardHeldThread, reconcileHeldMessages, saveHeldThread, HELD_MESSAGE_LIMIT } = require('./discord/held-thread-enrollment');
@@ -219,19 +222,7 @@ function readSecret(secretFile) {
 }
 
 function eventToInput(message) {
-  let attachments = message.attachments;
-  if (attachments === undefined || attachments === null) attachments = [];
-  else if (!Array.isArray(attachments) && typeof attachments.values === 'function') {
-    try { attachments = [...attachments.values()]; } catch {}
-  }
-  if (Array.isArray(attachments)) {
-    attachments = attachments.map(attachment => attachment && typeof attachment === 'object' ? {
-      url: attachment.url,
-      filename: attachment.filename ?? attachment.name,
-      contentType: attachment.contentType ?? null,
-      size: attachment.size
-    } : attachment);
-  }
+  const forwarded = captureForwarded(message);
   return {
     id: message.id,
     type: message.type,
@@ -240,8 +231,9 @@ function eventToInput(message) {
     authorId: message.author?.id,
     isBot: Boolean(message.author?.bot),
     content: message.content,
-    attachments,
-    nonce: message.nonce == null ? null : String(message.nonce)
+    attachments: discordAttachmentInputs(message.attachments),
+    nonce: message.nonce == null ? null : String(message.nonce),
+    ...(forwarded ? { forwarded } : {})
   };
 }
 
@@ -607,8 +599,11 @@ class DiscordGateway {
       work.finally(() => this.inFlight.delete(work));
     };
     // A dropped live message is in Discord history, so the hand-off catches the channel up the way startup does.
-    this.boundMessage = guardListener('Discord message', (message, heldBinding) => this.recoveryHandoff.attempt(`live intake ${message?.channelId}`,
-      () => intakeLiveMessage(message, heldBinding), () => this.catchUpLiveIntake(message)), log);
+    this.boundMessage = guardListener('Discord message', (message, heldBinding) => {
+      captureForwarded(message);
+      return this.recoveryHandoff.attempt(`live intake ${message?.channelId}`,
+        () => intakeLiveMessage(message, heldBinding), () => this.catchUpLiveIntake(message));
+    }, log);
     this.boundMessageUpdate = guardListener('Discord Town Hall edit', (_previous, message) => {
       if (this.stopping || message?.editedTimestamp == null) return;
       return this.recoveryHandoff.attempt(`town hall edit ${message.id}`, () => this.operatorTownHall.accept(message));
@@ -1241,6 +1236,10 @@ class DiscordGateway {
       channelId: message.channelId || channel.id,
       channel
     };
+  }
+
+  readForwardedPage(page, signal) {
+    return readForwardedPage(page, signal);
   }
 
   historyMessages(result) {
@@ -2009,6 +2008,8 @@ class DiscordGateway {
           const options = { limit: this.historyPageLimit, signal };
           if (after) options.after = after;
           const page = this.historyMessages(await waitForRecoveryOperation(() => recoveryFetch(() => this.fetchHistory(channel, options)), signal, deadline));
+          const forwardReads = this.readForwardedPage(page, signal);
+          if (forwardReads) await waitForRecoveryOperation(() => forwardReads, signal, deadline);
           if (!currentRecovery()) throw recoveryError('stale', 'Discord recovery binding changed during history fetch');
           const fetchedBoundary = this.state.getIntakeWatermark(binding.channelId);
           if (fetchedBoundary?.state === READINESS.GAP || fetchedBoundary?.state === READINESS.UNAVAILABLE) {
