@@ -988,17 +988,20 @@ message goes (`PRAGMA integrity_check(bindings)`), and each page as SQLite reads
 (`PRAGMA cell_size_check`). SQLite's full integrity check and foreign key check read the whole
 store, and the Gateway cannot commit a write while they run. Only these run them:
 
-- the Gateway, once at each start, before its migration step, before it writes anything and
-  before restart recovery;
-- an open that migrates a store from an older schema version, before the migration changes
-  anything;
+- the Gateway, once per start. `start` runs them in its own open of the store, before that
+  open's migration step, which is the first write of a start, and the runtime it launches does
+  not run them again. A runtime launched any other way runs them in its own open, before its
+  migration step and before restart recovery;
+- an open that migrates a store from an older schema version and has not run them yet, before
+  the migration changes anything;
 - `compact-store`, on its compacted copy;
 - `verify-store`.
 
-A store that fails either check is refused with
+A store that fails either check is refused with a line that names the failed check,
 `state database is not usable: state integrity check failed` or
-`state database is not usable: state foreign key check failed`, and a Gateway refused this way
-exits 1 without writing. Damage that appears between those runs, to an index, a free page or a
+`state database is not usable: state foreign key check failed`, or that gives SQLite's own
+error, such as `state database is not usable: database disk image is malformed`, when a
+damaged page stops the scan itself. A Gateway start refused this way exits 1 without writing. Damage that appears between those runs, to an index, a free page or a
 foreign key, is not caught: until the next one a lookup can miss a row, and a command that
 writes is not checked first. Neither is an index rebuild or an added column on a store already
 at this release's schema version. [INSTALL.md](../INSTALL.md#check-the-store) says when to run
