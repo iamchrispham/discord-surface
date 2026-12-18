@@ -108,13 +108,14 @@ Without a speech engine, a voice message the operator sends gets a short reply a
 
 1. Install the decoder, `ffmpeg`, which turns Discord's Ogg Opus recording into 16 kHz mono WAV, and the speech program, `whisper-cli` from whisper.cpp. On macOS: `brew install ffmpeg whisper.cpp`. Elsewhere, install the system's ffmpeg package and a build of whisper.cpp.
 
-2. Run the setup command with the folder that should hold the model:
+2. Run the setup command with the folder that should hold the model and the installed command line, the same `src/cli.js` used for `configure` above:
 
    ```sh
-   node scripts/speech-setup.js --folder "$HOME/.local/share/discord-surface/speech"
+   node scripts/speech-setup.js --folder "$HOME/.local/share/discord-surface/speech" \
+     --cli /absolute-prefix/node_modules/discord-surface/src/cli.js
    ```
 
-   It looks for `ffmpeg` and `whisper-cli` on the search path (`--decoder FILE` and `--program FILE` name them instead). If either is missing it says which one and how it is usually installed, and downloads nothing. It then downloads the model `ggml-large-v3-turbo.bin` (1,624,555,275 bytes) from the whisper.cpp model list into the folder under a temporary name. It stops reading at that size, and gives the file its real name only when its size and SHA-256 match the values pinned in `scripts/speech-setup.js`. A download that fails, does not match or takes longer than 60 minutes is removed, so nothing is left under the model's name. For a file that does not match, the command prints the size and SHA-256 it expected and the ones it got. A matching model already in the folder is kept and not downloaded again. A different file under that name, or a temporary file left by another run, is refused and left as it is. The command writes a starter names file, `names.txt`, when the folder has none, and never overwrites one. It changes no setting and starts nothing: it ends by printing the `configure` call with the absolute paths it used.
+   It looks for `ffmpeg` and `whisper-cli` on the search path (`--decoder FILE` and `--program FILE` name them instead). If either is missing it says which one and how it is usually installed, and downloads nothing. It then downloads the model `ggml-large-v3-turbo.bin` (1,624,555,275 bytes) from the whisper.cpp model list into the folder under a temporary name. It stops reading at that size, and gives the file its real name only when its size and SHA-256 match the values pinned in `scripts/speech-setup.js`. A download that fails, does not match or takes longer than 60 minutes is removed, so nothing is left under the model's name. For a file that does not match, the command prints the size and SHA-256 it expected and the ones it got. A matching model already in the folder is kept and not downloaded again. Anything else under that name, a different file, a link or a folder, even one that appears during the download, is refused and left as it is, and so is a temporary file left by another run. The command writes a starter names file, `names.txt`, when the folder has none, and never overwrites one. It changes no setting and starts nothing: it ends by printing the `configure` call with the command line and the absolute paths it used.
 
 3. Edit `names.txt`: the names and terms the operator says that are hard to hear, separated by commas. The whole file is handed to the speech program as its prompt (its first 4096 bytes are read for each recording), so put no notes in it.
 

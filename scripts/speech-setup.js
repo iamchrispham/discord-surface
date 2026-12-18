@@ -26,7 +26,7 @@ const STARTER_NAMES = 'Discord\n';
 const DOWNLOAD_TIME_LIMIT_MS = 60 * 60 * 1000;
 const USER_AGENT = 'speech-model-setup';
 const SIGNAL_EXIT_CODES = Object.freeze({ SIGINT: 130, SIGTERM: 143 });
-const USAGE = 'Usage: node scripts/speech-setup.js --folder DIR [--decoder FILE] [--program FILE]\n';
+const USAGE = 'Usage: node scripts/speech-setup.js --folder DIR --cli INSTALLED_CLI_JS [--decoder FILE] [--program FILE]\n';
 
 class Refusal extends Error {}
 
@@ -56,6 +56,18 @@ async function hashFile(file, signal) {
   }
   return { size, sha256: hash.digest('hex') };
 }
+
+// What is under a name, read without following a link, or null when nothing is.
+function entryAt(file) {
+  const entry = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!entry) return null;
+  if (entry.isSymbolicLink()) return { what: `a link to ${fs.readlinkSync(file)}` };
+  if (!entry.isFile()) return { what: entry.isDirectory() ? 'a folder' : 'something other than a file' };
+  return { what: `a file of ${entry.size} bytes`, size: entry.size };
+}
+
+const notPinned = (file, source, what) => new Refusal(`${file} exists but is not the pinned file: expected ` +
+  `${describe(source.size, source.sha256)}, found ${what}. Move it away and run setup again.`);
 
 // Writes to a temporary name, stops at the pinned size, and gives the file its real name only once size and SHA-256 match.
 async function download(source, file, { timeLimitMs = DOWNLOAD_TIME_LIMIT_MS, signal } = {}) {
@@ -94,7 +106,13 @@ async function download(source, file, { timeLimitMs = DOWNLOAD_TIME_LIMIT_MS, si
     if (received !== source.size || sha256 !== source.sha256) {
       throw new Refusal(`the downloaded ${source.file} does not match: expected ${describe(source.size, source.sha256)}, got ${describe(received, sha256)}`);
     }
-    fs.renameSync(temporary, file);
+    // A link fails on any entry under the name, a dangling link included, where a rename would replace it.
+    try {
+      fs.linkSync(temporary, file);
+    } catch (error) {
+      throw error.code === 'EEXIST' ? notPinned(file, source, entryAt(file)?.what ?? 'an entry') : error;
+    }
+    fs.rmSync(temporary);
   } catch (error) {
     output.destroy();
     fs.rmSync(temporary, { force: true });
@@ -108,20 +126,15 @@ async function download(source, file, { timeLimitMs = DOWNLOAD_TIME_LIMIT_MS, si
 // A file already in place is kept when it matches and refused when it does not, never replaced.
 async function ensureModel(folder, source, options, log) {
   const file = path.join(folder, source.file);
-  const existing = fs.statSync(file, { throwIfNoEntry: false });
+  const existing = entryAt(file);
   if (!existing) {
     log(`Downloading ${source.file} (${source.size} bytes) from ${source.url}`);
     await download(source, file, options);
     log(`${source.file}: downloaded and checked, ${describe(source.size, source.sha256)}`);
     return file;
   }
-  if (!existing.isFile()) throw new Refusal(`${file} exists and is not a file`);
-  const found = existing.size === source.size ? await hashFile(file, options.signal) : { size: existing.size };
-  if (found.sha256 !== source.sha256) {
-    const got = found.sha256 ? describe(found.size, found.sha256) : `${found.size} bytes`;
-    throw new Refusal(`${file} exists but is not the pinned file: expected ${describe(source.size, source.sha256)}, found ${got}. ` +
-      'Move it away and run setup again.');
-  }
+  const sha256 = existing.size === source.size ? (await hashFile(file, options.signal)).sha256 : null;
+  if (sha256 !== source.sha256) throw notPinned(file, source, sha256 ? `${existing.what}, SHA-256 ${sha256}` : existing.what);
   log(`${source.file}: already in place and checked, ${describe(source.size, source.sha256)}`);
   return file;
 }
@@ -138,9 +151,9 @@ function writeStarterNames(file) {
 
 const quote = value => (/^[\w@%+=:,./-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`);
 
-function configureCall({ decoder, program, model, names }) {
+function configureCall({ cli, decoder, program, model, names }) {
   return [
-    'node /absolute-prefix/node_modules/discord-surface/src/cli.js configure \\',
+    `node ${quote(cli)} configure \\`,
     '  --state-dir "$HOME/.config/discord-surface" \\',
     '  --guild-id DISCORD_GUILD_ID --operator-id DISCORD_USER_ID --secret-file /absolute/path/to/discord.env \\',
     `  --speech-decoder ${quote(decoder)} --speech-program ${quote(program)} \\`,
@@ -149,7 +162,7 @@ function configureCall({ decoder, program, model, names }) {
   ].join('\n');
 }
 
-async function setup({ folder, decoder, program, sources = MODELS, timeLimitMs, signal, log = console.log }) {
+async function setup({ folder, cli, decoder, program, sources = MODELS, timeLimitMs, signal, log = console.log }) {
   const given = { decoder, program };
   const found = {};
   const missing = [];
@@ -161,6 +174,8 @@ async function setup({ folder, decoder, program, sources = MODELS, timeLimitMs, 
       missing.push(`The ${spec.label} was not found: ${where}. It is usually installed with ${spec.install}.`);
     }
   }
+  const command = path.resolve(cli);
+  if (!fs.statSync(command, { throwIfNoEntry: false })?.isFile()) missing.push(`--cli ${command} is not a file: name the installed src/cli.js.`);
   if (missing.length) throw new Refusal(missing.join('\n'));
   const target = path.resolve(folder);
   fs.mkdirSync(target, { recursive: true });
@@ -172,20 +187,21 @@ async function setup({ folder, decoder, program, sources = MODELS, timeLimitMs, 
       'commas. All of it is handed to the speech program, so add no notes to it.');
   } else log(`names file kept as it is: ${names}`);
   log('\nNothing is configured yet. To name the engine in the configuration, fill in the guild, the operator and the secret file, run:\n');
-  log(configureCall({ ...found, model: models.speech, names }));
+  log(configureCall({ ...found, cli: command, model: models.speech, names }));
   log('\nThen restart the Gateway.');
 }
 
 async function main(argv, { log, warn = line => process.stderr.write(`${line}\n`), ...overrides } = {}) {
   let values;
   try {
-    ({ values } = parseArgs({ args: argv, options: { folder: { type: 'string' }, decoder: { type: 'string' }, program: { type: 'string' } } }));
+    ({ values } = parseArgs({ args: argv, options: { folder: { type: 'string' }, cli: { type: 'string' }, decoder: { type: 'string' },
+      program: { type: 'string' } } }));
   } catch (error) {
     warn(`${error.message}\n${USAGE}`);
     return 2;
   }
-  if (!values.folder) {
-    warn(`--folder is required\n${USAGE}`);
+  if (!values.folder || !values.cli) {
+    warn(`--folder and --cli are required\n${USAGE}`);
     return 2;
   }
   const controller = new AbortController();
