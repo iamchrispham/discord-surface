@@ -119,7 +119,7 @@ node /absolute-prefix/node_modules/discord-surface/src/cli.js configure \
   --speech-prompt-file /absolute/path/to/names.txt
 ```
 
-`--speech-prompt-file` is optional: a short text file of names and terms that are hard to hear, handed to the speech program as its prompt (its first 4096 bytes are read for each recording). `--speech-time-limit SECONDS` (default 45) bounds everything for one recording, including the wait behind another, and `--speech-max-seconds SECONDS` (default 300) is the longest recording taken. `--speech-engine none` removes the section. `status` shows the saved section under `config.speechEngine`.
+`--speech-prompt-file` is optional: a short text file of names and terms that are hard to hear, handed to the speech program as its prompt (its first 4096 bytes are read for each recording). `--speech-time-limit SECONDS` (default 45) bounds everything for one recording: the wait behind another, the download, both programs and the wait for the first try of the quote. A text ready inside the limit is handed to the session when the limit passes, even if the quote has not been posted yet. `--speech-max-seconds SECONDS` (default 300) is the longest recording taken. `--speech-engine none` removes the section. `status` shows the saved section under `config.speechEngine`.
 
 The Gateway checks the three paths (and the prompt file, when named) when it starts. If one is missing, it logs `Speech engine is not set up: its <name> file does not exist` and answers every voice message as if no engine were set up. Restart the Gateway after changing the section.
 
