@@ -1,4 +1,7 @@
 const discord = () => require('discord.js') as typeof import('discord.js');
+const { withRequestSignal } = require('../../src/discord/rate-limit-wait') as {
+  withRequestSignal<T>(signal: AbortSignal | null | undefined, call: () => T): T;
+};
 import { CODEX_VALIDATION_KINDS } from '../native-transcript';
 import {
   classifyRecoveryFailure,
@@ -170,7 +173,7 @@ interface ThreadGateway {
   };
 }
 
-type WaitOperation = <T>(operation: () => Promise<T>, signal: AbortSignal, deadline: number) => Promise<T>;
+type WaitOperation = <T>(operation: (waitSignal?: AbortSignal) => Promise<T>, signal: AbortSignal, deadline: number) => Promise<T>;
 interface ThreadDeadlineAttempt {
   channel: ThreadChannel | null;
   deadlineReached: boolean;
@@ -350,9 +353,10 @@ export async function recoverThread(gateway: ThreadGateway, enrollment: ThreadEn
     if (!gateway.fetchHistoryInjected && typeof channel.messages?.fetch !== 'function') throw new Error('Thread history fetch is unavailable');
     const readHistory = async (options: { limit: number; after?: string; signal: AbortSignal }) => {
       fetchingHistory = true;
-      const result = await wait(() => {
+      const result = await wait(waitSignal => {
         if (!current()) throw stale();
-        return recoveryFetch(() => refusalAttempt ? refusalAttempt.fetchHistory(channel, options) : gateway.fetchHistory(channel, options));
+        return recoveryFetch(() => refusalAttempt ? refusalAttempt.fetchHistory(channel, options)
+          : withRequestSignal(waitSignal, () => gateway.fetchHistory(channel, options)));
       }, signal, deadline);
       if (!result || (!Array.isArray(result) && typeof (result as { values?: unknown }).values !== 'function')) {
         fetchingHistory = false;

@@ -6,6 +6,7 @@ const { WATCHER_NOTICE_PREFIX, decodeWatcherNotice, sameWatcherNotice } = requir
 const { normalizeAttachments } = require('../attachments');
 const { serializeReplyContext } = require('../reply-context');
 const { hasForwardedMaterial, normalizeForwardedMessage, serializeForwardedMessage } = require('../forwarded-message');
+const { voiceMessageRecord } = require('../voice-message');
 const { THREAD_STATES, THREAD_INTAKE_REASONS, THREAD_RECEIPT_KINDS } = require('./thread-enrollment');
 const { intakeCutoffDecision } = require('./intake');
 const { MESSAGE_SET_ASIDE, readMessageForWork } = require('./unreadable-message');
@@ -325,6 +326,15 @@ function createMessageIntakeHandlers({
           reason: cutoffReason, ready
         });
         return this.reject(cutoffReason);
+      }
+      const voiceMessage = voiceMessageRecord(event, attachments);
+      if (voiceMessage) {
+        this.receipt(null, 'intake-rejected', {
+          discordId: event.id, channelId: authorityChannelId,
+          ...(enrollment ? { deliveryChannelId: event.channelId } : {}),
+          reason: 'voice-message', ready, voiceMessage
+        });
+        return this.reject('voice-message');
       }
       if (agent && (townHall ? townHallPacketAccepted : alreadyAcceptedAgentPacket(this, agent))) {
         if (townHallReplay) endTownHallHold(this, townHallReplay, TOWN_HALL_HOLD_END.DELIVERED);

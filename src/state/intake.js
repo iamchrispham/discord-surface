@@ -1,6 +1,7 @@
 const crypto = require('node:crypto');
 const { PERSISTENCE_REFUSAL_DETAILS } = require('../discord/history-access');
 const { TOWN_HALL_CHILD_INTAKE_REASON } = require('../../dist/state/town-hall-journal/types');
+const { VOICE_MESSAGE_INTAKE_REASON } = require('../voice-message');
 
 const FINAL_INTAKE_REFUSAL_REASONS = Object.freeze([
   'bot-source',
@@ -8,7 +9,8 @@ const FINAL_INTAKE_REFUSAL_REASONS = Object.freeze([
   'unauthorized-sender',
   'invalid-event',
   'agent-message-duplicate',
-  TOWN_HALL_CHILD_INTAKE_REASON
+  TOWN_HALL_CHILD_INTAKE_REASON,
+  VOICE_MESSAGE_INTAKE_REASON
 ]);
 
 function persistenceRefusal(BindingError, detail) {

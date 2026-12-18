@@ -9,7 +9,7 @@ const { createTownHallHoldRecovery } = require('./discord/town-hall-hold-recover
 const { createOperatorTownHall } = require('./discord/operator-town-hall');
 const { discoverPendingThreads, needsThreadDiscovery, skipThreadDiscovery } = require('./discord/startup-thread-enrollment');
 const { createReconnectThreadDiscovery } = require('./discord/reconnect-thread-discovery');
-const { withRateLimitWait } = require('./discord/rate-limit-wait');
+const { withRateLimitWait, withRequestSignal } = require('./discord/rate-limit-wait');
 const path = require('node:path');
 const {
   AGENT_ATTACHMENT_RECOVERY_KINDS,
@@ -24,6 +24,7 @@ const { CLAUDE_ENDPOINT_UNAVAILABLE_PREFIX } = require('./ordinary/constants');
 const { conductorMarkerMatches } = require('./topic');
 const { discordAttachmentInputs } = require('./attachments');
 const { captureForwarded } = require('./forwarded-message');
+const { voiceMessageFromDiscordMessage } = require('./voice-message');
 const { readForwardedPage } = require('./discord/forwarded-history');
 const { openRegularFile, readDirectPostFileSnapshot } = require('./direct-post-file');
 const { assertPublicThread, autoEnrollmentCutoff, discordIdAt, enrollPublicThread, historyPermission, isAfterAutoEnrollmentCutoff, isAutoEnrollableThread, isConfirmedThreadMismatch, recoverThread, ThreadQualificationError, threadRefusalReason } = require('./discord/thread-enrollment');
@@ -72,6 +73,7 @@ const { createAnswerNoticeScheduler } = require('./discord/answer-notice-schedul
 const { RECOVERY_POLICIES } = require('./discord/recovery-policy');
 const { createNotSubmittedFollowUp } = require('./discord/not-submitted-follow-up');
 const { createPickupOverdueReply } = require('./discord/pickup-overdue-reply');
+const { createVoiceMessageReply } = require('./discord/voice-message-reply');
 const { readNoticeHistory } = require('./discord/notice-history');
 const { retryPendingThread } = require('./discord/pending-thread-retry');
 const { readPendingHandoffChannels, readBindings, readOrdinaryBinding } = require('./discord/recovery-poll-reads');
@@ -126,6 +128,8 @@ function waitForRecoveryOperation(operation, signal, deadline, onDeadline = null
   return new Promise((resolve, reject) => {
     let settled = false;
     let timer;
+    // Handed to the operation and aborted when this wait gives up, so a read nobody waits for stops asking Discord.
+    const request = new AbortController();
     const cleanup = () => {
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
@@ -136,14 +140,18 @@ function waitForRecoveryOperation(operation, signal, deadline, onDeadline = null
       cleanup();
       callback(value);
     };
-    const onAbort = () => finish(reject, recoveryError(CODEX_VALIDATION_KINDS.STOPPED, 'Discord recovery was stopped'));
+    const onAbort = () => {
+      finish(reject, recoveryError(CODEX_VALIDATION_KINDS.STOPPED, 'Discord recovery was stopped'));
+      request.abort();
+    };
     timer = scheduleTimeout('Discord recovery deadline', () => {
       // Settled first, so an onDeadline that aborts this wait's own signal cannot report a stop.
       finish(reject, expired());
+      request.abort();
       onDeadline?.();
     }, remaining);
     signal?.addEventListener('abort', onAbort, { once: true });
-    Promise.resolve().then(operation).then(
+    Promise.resolve().then(() => operation(request.signal)).then(
       value => finish(resolve, value),
       error => finish(reject, error)
     );
@@ -224,6 +232,7 @@ function readSecret(secretFile) {
 
 function eventToInput(message) {
   const forwarded = captureForwarded(message);
+  const voiceMessage = voiceMessageFromDiscordMessage(message);
   return {
     id: message.id,
     type: message.type,
@@ -234,7 +243,8 @@ function eventToInput(message) {
     content: message.content,
     attachments: discordAttachmentInputs(message.attachments),
     nonce: message.nonce == null ? null : String(message.nonce),
-    ...(forwarded ? { forwarded } : {})
+    ...(forwarded ? { forwarded } : {}),
+    ...(voiceMessage ? { voiceMessage } : {})
   };
 }
 
@@ -503,6 +513,16 @@ class DiscordGateway {
         work.finally(() => this.inFlight.delete(work));
       },
       wakeBy: at => this.acknowledgments?.wakeBy(at),
+      logger: line => this.logger(line)
+    });
+    this.voiceMessageReply = createVoiceMessageReply({
+      state,
+      send: (message, notice) => this.sendTransportReceipt(message, notice),
+      canSend: () => this.canSendDeliveryNotice(),
+      track: work => {
+        this.inFlight.add(work);
+        work.finally(() => this.inFlight.delete(work));
+      },
       logger: line => this.logger(line)
     });
     this.decisionConsumer = createDecisionConsumer({
@@ -1799,7 +1819,7 @@ class DiscordGateway {
       let channel;
       let recoveryAttempted = false;
       try {
-        channel = await waitForRecoveryOperation(() => {
+        channel = await waitForRecoveryOperation(waitSignal => {
           if (retryBoundary) {
             const beforeBindingRetry = isNativeProofBeforeBindingBoundary(retryBoundary.state, retryBoundary.detail);
             const nativeProofRetry = isNativeProofRetryBoundary(retryBoundary.state, retryBoundary.detail);
@@ -1817,7 +1837,7 @@ class DiscordGateway {
             retryBoundary = null;
           }
           recoveryAttempted = true;
-          return recoveryFetch(() => this.client.channels.fetch(binding.channelId));
+          return recoveryFetch(() => withRequestSignal(waitSignal, () => this.client.channels.fetch(binding.channelId)));
         }, signal, deadline);
         if (!channel) throw new Error('Discord channel is unavailable');
       } catch (error) {
@@ -2008,7 +2028,8 @@ class DiscordGateway {
           if (signal.aborted || !this.isCurrentLifecycle(lifecycleEpoch)) return { ready: false, state: 'stopped' };
           const options = { limit: this.historyPageLimit, signal };
           if (after) options.after = after;
-          const page = this.historyMessages(await waitForRecoveryOperation(() => recoveryFetch(() => this.fetchHistory(channel, options)), signal, deadline));
+          const page = this.historyMessages(await waitForRecoveryOperation(
+            waitSignal => recoveryFetch(() => withRequestSignal(waitSignal, () => this.fetchHistory(channel, options))), signal, deadline));
           const forwardReads = this.readForwardedPage(page, signal);
           if (forwardReads) await waitForRecoveryOperation(() => forwardReads, signal, deadline);
           if (!currentRecovery()) throw recoveryError('stale', 'Discord recovery binding changed during history fetch');

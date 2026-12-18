@@ -3,6 +3,7 @@
 const { guardListener, scheduleTimeout } = require('../scheduled-callback');
 const { caughtError } = require('./recovery-fetch');
 const { retryPendingThread } = require('./pending-thread-retry');
+const { withRequestSignal } = require('./rate-limit-wait');
 const { hasRefusedReturnDeadline } = require('../../dist/state/thread-enrollment/refusals');
 
 function createLiveCheckpointHandlers({
@@ -172,7 +173,8 @@ function createLiveCheckpointHandlers({
           if (typeof this.client?.channels?.fetch !== 'function') continue;
           let channel;
           try {
-            channel = await waitForRecoveryOperation(() => this.client.channels.fetch(binding.channelId), signal, deadline);
+            channel = await waitForRecoveryOperation(
+              waitSignal => withRequestSignal(waitSignal, () => this.client.channels.fetch(binding.channelId)), signal, deadline);
             if (!channel || typeof channel.messages?.fetch !== 'function') continue;
             const permission = this.historyPermission(channel, { requireSend: this.state.isOrdinaryBinding?.(binding) });
             if (!permission.known || !permission.allowed) continue;
@@ -183,7 +185,7 @@ function createLiveCheckpointHandlers({
             while (pages < this.historyMaxPages && total < this.historyMaxMessages && Date.now() < deadline) {
               if (signal.aborted || !this.isCurrentLifecycle(lifecycleEpoch)) throw recoveryError(CODEX_VALIDATION_KINDS.STOPPED, 'Discord live intake checkpoint was stopped');
               const page = this.historyMessages(await waitForRecoveryOperation(
-                () => this.fetchHistory(channel, { limit: this.historyPageLimit, after, signal }),
+                waitSignal => withRequestSignal(waitSignal, () => this.fetchHistory(channel, { limit: this.historyPageLimit, after, signal })),
                 signal,
                 deadline
               ));

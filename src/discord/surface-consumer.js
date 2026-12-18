@@ -112,7 +112,9 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
   async function normalizeSurfaceMessage(message, options) {
     const input = eventToInput(message);
     if (input.isBot && typeof input.content === 'string' && input.content.startsWith(WATCHER_NOTICE_PREFIX)) return input;
-    const replyContextEligibleBeforeNormalization = !input.isBot && replyContextIntakeEligible(message, options?.expectedBinding);
+    // Intake refuses a voice message whatever the context says, so it never waits in the queue for that read.
+    const replyContextEligibleBeforeNormalization = !input.isBot && !input.voiceMessage &&
+      replyContextIntakeEligible(message, options?.expectedBinding);
     const normalized = await normalizeAgentMessage(message, input, options);
     if (input.isBot) return normalized;
     const replyContextStillEligible = replyContextEligibleBeforeNormalization &&
