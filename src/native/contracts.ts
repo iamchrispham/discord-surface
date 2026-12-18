@@ -149,6 +149,9 @@ export const CLAUDE_OFFER_TARGET_HEADER = 'x-discord-surface-offer-target';
 export const CLAUDE_OFFER_ADDRESS_REFUSED_HEADER = 'x-discord-surface-offer-address-refused';
 export const CLAUDE_OFFER_ADDRESS_REFUSED_STATUS = 409;
 export const CLAUDE_EVENT_MAX_LENGTH = 20000;
+// The longest serialized transcript handed over: the smallest limit, the listener's, less room for the event's other
+// fields, about 1,650 characters for a voice note.
+export const VOICE_TRANSCRIPT_MAX_SERIALIZED = CLAUDE_EVENT_MAX_LENGTH - 4000;
 
 export interface ClaudeOfferOptions {
   alreadyHandedTo?: string;

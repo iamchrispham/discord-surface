@@ -5,6 +5,7 @@ const { execFile } = require('node:child_process');
 const { processError, processFailureReason } = require('../../dist/decision-canonical/process');
 const { readRegularFile } = require('../direct-post-file');
 const { scheduleTimeout } = require('../scheduled-callback');
+const { VOICE_TRANSCRIPT_MAX_SERIALIZED } = require('../../dist/native/contracts');
 const { VOICE_RESULTS } = require('./types');
 
 const OUTPUT_MAX_BYTES = 1024 * 1024;
@@ -57,7 +58,9 @@ async function transcribeFile(engine, folder, signal) {
     ['-nostdin', '-hide_banner', '-loglevel', 'error', '-i', audio, '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le', wav], signal);
   const args = ['-m', engine.model, '-f', wav, '-nt', '-np', '-sns', ...promptArgs(engine.prompt)];
   const text = (await runChild('the speech program', engine.program, args, signal)).trim();
-  return text.replace(NON_SPEECH, '').trim() ? { result: VOICE_RESULTS.TEXT, text } : { result: VOICE_RESULTS.EMPTY };
+  if (!text.replace(NON_SPEECH, '').trim()) return { result: VOICE_RESULTS.EMPTY };
+  // A request cut short can lose its last condition, so a text the session cannot be handed whole is not handed over.
+  return JSON.stringify(text).length > VOICE_TRANSCRIPT_MAX_SERIALIZED ? { result: VOICE_RESULTS.TOO_LONG } : { result: VOICE_RESULTS.TEXT, text };
 }
 
 module.exports = { transcribeFile };
