@@ -78,11 +78,15 @@ function cli(args, env = {}) {
 function start({ dir }) {
   const scans = path.join(dir, 'scans.log');
   const marker = path.join(dir, 'client-marker');
-  const preloads = [PRELOAD, path.join(__dirname, 'helpers', 'store-scan-log.cjs')].map(file => `--require=${JSON.stringify(file)}`).join(' ');
+  const envRecord = path.join(dir, 'runtime-env.json');
+  const preloads = [PRELOAD, ...['store-scan-log.cjs', 'runtime-env-record.cjs'].map(name => path.join(__dirname, 'helpers', name))]
+    .map(file => `--require=${JSON.stringify(file)}`).join(' ');
   const result = spawnSync(process.execPath, [CLI, 'start', '--state-dir', dir], { cwd: ROOT, encoding: 'utf8', timeout: 30000, killSignal: 'SIGKILL',
-    env: { ...ENV, NODE_OPTIONS: preloads, TMPDIR: dir, DISCORD_SURFACE_TEST_SCAN_LOG: scans, DISCORD_SURFACE_TEST_CLIENT_MARKER: marker } });
+    env: { ...ENV, NODE_OPTIONS: preloads, TMPDIR: dir, DISCORD_SURFACE_TEST_SCAN_LOG: scans, DISCORD_SURFACE_TEST_CLIENT_MARKER: marker,
+      DISCORD_SURFACE_TEST_ENV_RECORD: envRecord } });
   const scanned = fs.existsSync(scans) ? fs.readFileSync(scans, 'utf8').trim().split('\n').map(line => line.replace(/^\d+ /, '')) : [];
-  return { ...result, scanned, reachedDiscord: fs.existsSync(marker) };
+  const runtimeEnv = fs.existsSync(envRecord) ? JSON.parse(fs.readFileSync(envRecord, 'utf8')) : null;
+  return { ...result, scanned, reachedDiscord: fs.existsSync(marker), runtimeEnv };
 }
 
 const receiptCount = db => {
@@ -171,6 +175,12 @@ test('the public start scans a sound store once and starts as before, also when 
       assert.equal(reopened.db.prepare("SELECT value FROM meta WHERE key='schema'").get().value, '1.8', name);
     } finally { reopened.close(); }
   }
+});
+
+test('the runtime that start launches no longer holds the variable that says the store was checked, so nothing it starts inherits it', t => {
+  const result = start(store(t));
+  assert.equal(result.reachedDiscord, true, result.stderr);
+  assert.deepEqual(result.runtimeEnv, { DISCORD_SURFACE_LOCK_HELD: '1', DISCORD_SURFACE_STORE_CHECKED: null });
 });
 
 test('a migration to the current schema version refuses a damaged store before it changes anything, and checks a sound one once', t => {
