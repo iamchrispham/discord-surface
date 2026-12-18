@@ -5,7 +5,9 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { PassThrough } = require('node:stream');
 const { SurfaceState, READINESS } = require('../src/state');
+const { createMonitorMcp } = require('../src/claude-monitor');
 const prompts = require('../dist/native/prompts.js');
 const { voiceTranscriptQuote } = require('../src/voice-transcript/quote');
 const { recordVoiceTranscript, readVoiceTranscript } = require('../src/voice-transcript/store');
@@ -87,6 +89,30 @@ test('the session is shown the transcript with its warning and never the audio, 
   const ordinary = { ...message, voiceMessage: undefined, voiceTranscript: undefined, content: 'text' };
   assert.ok(prompts.codexPrompt(ordinary).includes('voice-message.ogg'), 'an ordinary attachment is still shown');
 });
+
+test('a Monitor payload shows a transcribed voice note with no recording, and an ordinary message its attachments as before',
+  async t => {
+    const { state, dir } = scratchState(t);
+    state.acceptDiscordMessage(voiceEvent('102'));
+    recordVoiceTranscript(state, '102', { result: 'text', text: 'spoken words' }, 'accepted');
+    state.acceptDiscordMessage({ ...voiceEvent('103'), voiceMessage: undefined, content: 'see the file' });
+    const out = new PassThrough();
+    const lines = [];
+    out.on('data', chunk => lines.push(...String(chunk).split('\n').filter(Boolean)));
+    const mcp = createMonitorMcp({ state, stateDir: dir, stdout: out });
+    t.after(() => mcp.close());
+    const payloads = {};
+    for (const id of ['102', '103']) {
+      const { nativeId, generation } = state.getMessage(id);
+      await mcp.notification({ method: 'notifications/claude/channel',
+        params: { content: 'x', meta: { messageId: id, nativeId, generation: String(generation) } } });
+      payloads[id] = fs.readFileSync(JSON.parse(lines.at(-1)).payloadPath, 'utf8');
+    }
+    for (const recording of ['voice-message.ogg', 'cdn.discordapp.com']) assert.equal(payloads['102'].includes(recording), false);
+    assert.equal(JSON.parse(payloads['102']).attachments, undefined);
+    assert.ok(payloads['102'].includes('spoken words'));
+    assert.deepEqual(JSON.parse(payloads['103']).attachments, state.getMessage('103').attachments);
+  });
 
 test('a first configure that names a speech engine leaves the research button off, as any first configure does', t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-units-849-'));

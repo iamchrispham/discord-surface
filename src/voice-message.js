@@ -54,7 +54,12 @@ function voiceMessageRecord(event, attachments, engine = null) {
   return facts.durationSecs > engine.maxRecordingSecs ? { ...facts, noTranscript: VOICE_NO_TRANSCRIPT.TOO_LONG } : facts;
 }
 
+// The attachments of a stored message that a session is shown. A voice message's recording never is: its transcript is.
+function sessionAttachments(message) {
+  return message?.voiceMessage ? [] : message?.attachments ?? [];
+}
+
 module.exports = {
   VOICE_MESSAGE_INTAKE_REASON, VOICE_NO_TRANSCRIPT,
-  voiceMessageFromDiscordMessage, voiceMessageFromRawMessage, voiceMessageRecord
+  sessionAttachments, voiceMessageFromDiscordMessage, voiceMessageFromRawMessage, voiceMessageRecord
 };

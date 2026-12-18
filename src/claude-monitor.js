@@ -6,6 +6,7 @@ const { ClaudeChannel, CLAUDE_PICKUP_ACKNOWLEDGMENT, DISCORD_FORMATTING_NOTE } =
 const { agentCompletionCommand, watcherNoticeCompletionCommand, messageRequest } = require('./native');
 const { MESSAGE_STATES, normalizeAttachments } = require('./state');
 const { scheduleInterval } = require('./scheduled-callback');
+const { sessionAttachments } = require('./voice-message');
 
 // Part of the payload file name: any change to payload text needs a bump, so a payload written earlier keeps its own file.
 const PAYLOAD_SCHEMA_VERSION = 10;
@@ -239,7 +240,7 @@ function createMonitorMcp({ state, stateDir, dbPath = path.join(path.resolve(sta
           legacyParentRequest: message.agentMessage?.kind === 'request' &&
             message.agentMessage.target.channelId === message.channelId && !message.agentRoute,
           agentKind: message.agentMessage?.kind ?? null,
-          attachments: message.attachments,
+          attachments: sessionAttachments(message),
           stateDir: path.resolve(stateDir),
           dbPath: path.resolve(dbPath),
           cliPath: path.resolve(cliPath),
