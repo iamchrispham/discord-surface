@@ -1563,9 +1563,10 @@ forward in a catch-up page is read once more from Discord, one request for that 
 the history read's deadline and stop signal, and its material is copied from that answer. A page
 with no forward makes no extra request. The answer must be that message in that channel and must
 be a forward. Any other answer, or a failed request, fails the page the way a failed history read
-does, and nothing from the page is taken in on that pass: a network failure, a 503 or a deadline is
-tried again by the catch-up, while a server error or a wrong answer leaves the channel unavailable
-as a failed history read does. A forward deleted before its own read answers 404: it has nothing
+does, and nothing from the page is taken in on that pass: a network failure, a server error (HTTP
+500 to 599) or a deadline is tried again by the catch-up, while a wrong answer leaves the channel
+unavailable as a failed history read does. A forward deleted before its own read answers 404: it
+has nothing
 left to pass on, so intake refuses it as empty and the rest of the page is taken in. A refused
 thread's history read copies each row Discord sent as its message is built. A message kept for
 later, such as one held while its thread enrolls or a refused thread's kept message, carries its
@@ -1673,15 +1674,17 @@ If a restart, reconnect, or explicit recovery meets another deadline, the count 
 zero and the first retry is due one minute later. A new deadline during delivery also
 starts a fresh schedule. The timed retry hands retryable network failures and failed delivery
 to the normal recovery follow-up. If that follow-up's own delivery lookup records another
-HTTP 503, queued messages wait for the next reconnect. A later message in the thread leaves
-them queued.
+server error (HTTP 500 to 599), the thread goes back to the timed retry, whose first try one
+minute later reads the thread and delivers the queued messages. A later message in the thread
+does not deliver them sooner.
 See [#800](https://github.com/iamchrispham/discord-surface/issues/800). The deadline schedule
 ends when the thread recovers, is deleted or refused, loses its binding, or the Gateway
 disconnects or stops.
 A genuine coverage gap, including a page or message bound, remains held for explicit
 reconciliation. Deadline exhaustion records retryable unavailability instead of claiming missing
 history. Recovery resumes from confirmed coverage. A later startup, reconnect, attach, or explicit
-recovery also rechecks an unavailable boundary. HTTP 503 remains retryable. HTTP 403,
+recovery also rechecks an unavailable boundary. A read that fails with HTTP 500 to 599 is
+retryable, and the stored failure names its status. HTTP 403,
 unclassified failures, and explicit gaps do not gain automatic retry permission. The native
 output cursor is separate from this inbound Discord watermark.
 
