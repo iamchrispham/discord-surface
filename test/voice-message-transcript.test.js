@@ -213,10 +213,17 @@ async function gatewayFixture(t, { program = 'text', engine = true, missing = fa
     capabilities: ADVERTISED_LISTENER_CAPABILITIES });
   const pages = new Map([[PARENT, history.map(make => make(library, channels.get(PARENT)))]]);
   let gateway;
+  // os.tmpdir() follows TMPDIR, so the queue's recording folders land here, apart from any other run's.
+  const voiceRoot = path.join(dir, 'tmp');
+  fs.mkdirSync(voiceRoot);
+  const sharedTmpdir = process.env.TMPDIR;
+  process.env.TMPDIR = voiceRoot;
   t.after(async () => {
     for (const release of Object.values(gates)) release();
     try { await gateway?.stop(); }
     finally {
+      if (sharedTmpdir === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = sharedTmpdir;
       globalThis.fetch = originalFetch;
       await library.destroy();
       state.close();
@@ -254,7 +261,8 @@ async function gatewayFixture(t, { program = 'text', engine = true, missing = fa
   };
   const engineLog = () => fs.existsSync(path.join(dir, 'engine.log')) ? fs.readFileSync(path.join(dir, 'engine.log'), 'utf8') : '';
   return {
-    state, dir, events, posts, timeline, audioReads, restReads, logs, at, advance, settle, library, pages, result, engineLog,
+    state, dir, events, posts, timeline, audioReads, restReads, logs, at, advance, settle, library, pages, result, engineLog, voiceRoot,
+    voiceFolders: () => fs.readdirSync(voiceRoot).filter(name => name.startsWith('discord-surface-voice-')),
     get gateway() { return gateway; },
     parent: channels.get(PARENT), thread: channels.get(THREAD), room: channels.get(ROOM),
     offered: () => events.map(event => event.messageId),
@@ -292,14 +300,11 @@ async function gatewayFixture(t, { program = 'text', engine = true, missing = fa
   };
 }
 
-const voiceTempFolders = () => fs.readdirSync(os.tmpdir()).filter(name => name.startsWith('discord-surface-voice-'));
-
 test('a voice message is taken in at once, quoted back, then handed to the session as the operator\'s request', { timeout: 60000 },
   async t => {
     process.env.VOICE_849_GATEWAY_ONLY = 'gateway secret';
     t.after(() => { delete process.env.VOICE_849_GATEWAY_ONLY; });
     const f = await gatewayFixture(t);
-    const before = voiceTempFolders();
     await f.send(discordMessage(f.library, f.parent, '102'));
     assert.equal(f.state.getMessage('102').state, 'accepted');
     const accepted = JSON.parse(f.state.db.prepare("SELECT detail FROM receipts WHERE kind='accepted' AND discord_id='102'").get().detail);
@@ -320,7 +325,10 @@ test('a voice message is taken in at once, quoted back, then handed to the sessi
     assert.deepEqual(f.audioReads, [AUDIO_URL]);
     assert.ok(f.engineLog().includes('"-sns","--prompt","Javi, discord-surface"'), f.engineLog());
     assert.ok(f.engineLog().includes('env absent path\n'), 'the program saw the Gateway\'s whole environment');
-    assert.deepEqual(voiceTempFolders(), before, 'the temporary folder was left behind');
+    const heard = JSON.parse(f.engineLog().split('\n').find(line => line.startsWith('[')));
+    const folder = path.dirname(heard[heard.indexOf('-f') + 1]);
+    assert.deepEqual([path.dirname(folder), path.basename(folder).startsWith('discord-surface-voice-')], [f.voiceRoot, true], folder);
+    assert.deepEqual(f.voiceFolders(), [], 'the temporary folder was left behind');
     await f.advance(1300);
     assert.deepEqual([f.offered(), f.repliesTo('102').filter(content => content.startsWith('Automatic transcript')).length],
       [['102'], 1], 'exactly once');
@@ -367,9 +375,9 @@ for (const [program, cause, result] of [
 
 test('a speech program that hangs is ended at the deadline and the recording is out of time', { timeout: 60000 }, async t => {
   const f = await gatewayFixture(t, { program: 'hang' });
-  const before = voiceTempFolders();
   await f.send(discordMessage(f.library, f.parent, '102'));
   await until(() => f.engineLog().includes('start'), 'the speech program to start');
+  assert.equal(f.voiceFolders().length, 1, 'the recording has no folder in the temp root this test gave the queue');
   await f.advance(44);
   assert.deepEqual(f.result('102'), [], 'ended before its deadline');
   await f.advance(46);
@@ -378,7 +386,7 @@ test('a speech program that hangs is ended at the deadline and the recording is 
   assert.equal(f.result('102')[0].result, 'out-of-time');
   assert.deepEqual(f.repliesTo('102'), [plainReply('the speech engine took too long')]);
   assert.deepEqual(f.offered(), []);
-  assert.deepEqual(voiceTempFolders(), before);
+  assert.deepEqual(f.voiceFolders(), []);
 });
 
 test('a speech prompt file swapped for a FIFO fails the recording without waiting for a writer', { timeout: 60000 }, async t => {
@@ -414,13 +422,13 @@ test('with an engine file missing at start every voice message gets the reply of
 test('a Gateway stopped mid-transcription ends the program, keeps no result, and the next start reads the message again',
   { timeout: 60000 }, async t => {
     const f = await gatewayFixture(t, { program: 'hangOnce' });
-    const before = voiceTempFolders();
     const voice = discordMessage(f.library, f.parent, '102');
     await f.send(voice);
     await until(() => f.engineLog().includes('start'), 'the speech program to start');
+    assert.equal(f.voiceFolders().length, 1, 'the recording has no folder in the temp root this test gave the queue');
     await f.stop();
     await until(() => f.engineLog().includes('term'), 'the speech program to be signalled');
-    assert.deepEqual([f.result('102'), f.state.getMessage('102').state, voiceTempFolders()], [[], 'accepted', before]);
+    assert.deepEqual([f.result('102'), f.state.getMessage('102').state, f.voiceFolders()], [[], 'accepted', []]);
     f.pages.set(PARENT, [voice]);
     await f.startAgain();
     await f.finished('102');
