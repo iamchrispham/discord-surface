@@ -1567,7 +1567,7 @@ that moment: `Retry-After` or the body's `retry_after`, whichever is longer, els
 `X-RateLimit-Reset-After`, else one second. A body read later can only lengthen the hold or mark
 it global, never restart it. The hold is global when `X-RateLimit-Global` is `true`,
 `X-RateLimit-Scope` is `global`, or the body says `global`. Holds are stored, capped at one hour
-like receipt waits, so they survive a restart. A 👀 that comes due during a hold is tried when the
+from the headers, so they survive a restart. A 👀 that comes due during a hold is tried when the
 hold ends, and waiting is not an attempt: its row carries `held: true` and a `retryAt` at the end
 of the hold, or it is given up the same way when the hold ends past the 60 second window. A
 receipt that comes due during a hold, checked again just before its request after any thread
@@ -1682,7 +1682,8 @@ anyone else or from a bot is refused as before, with no reply.
 
 The paragraph above is the behaviour while no speech engine is set up. The `speechEngine` key of
 the `config` table, written by `configure --speech-decoder FILE --speech-program FILE --speech-model
-FILE [--speech-prompt-file FILE] [--speech-time-limit SECONDS] [--speech-max-seconds SECONDS]` and
+FILE [--speech-prompt-file FILE] [--speech-vad-model FILE] [--speech-time-limit SECONDS]
+[--speech-max-seconds SECONDS]` and
 removed by `--speech-engine none`, names the engine as JSON. The time limit defaults to 45 seconds
 and the longest recording to 300. The Gateway reads the section when it starts. A section that is
 missing, or that names a file that does not exist then, sets up no engine, and the Gateway logs which
@@ -1708,6 +1709,9 @@ from `cdn.discordapp.com` or `media.discordapp.net` only, with no redirect, the 
 against the bytes read and at most 8 MiB, into a private temporary folder removed on every exit. The
 decoder turns it into 16 kHz mono WAV and the speech program reads that with the model and, when one
 is named, the first 4096 bytes of the prompt file, with `-sns` so it prints no non-speech tokens.
+When the section names `vadModel`, the arguments gain `--vad -vm FILE -vt 0.2 -vp 400` right after
+`-sns`, so the program drops the parts with no speech before it makes the text; without it the
+argument list is unchanged. Like the prompt file, that file is checked when the Gateway starts.
 Each runs as a child process started from its configured path with an argument list, never through a
 shell, with only the search path, home, temporary folder and locale variables of the Gateway's
 environment. Only the job's own signal ends it early: SIGTERM at the deadline or when the Gateway
@@ -2091,6 +2095,14 @@ change. A Claude delivery whose endpoint is not listening marks an ordinary bind
 instead, and the message waits for the listener to attach again, as described under
 [Ordinary Claude session binding](#ordinary-claude-session-binding).
 
+A Gateway stop ends a Claude delivery in flight at once. A delivery that has not yet connected to
+the listener has sent nothing, so its message stays `accepted` with a `dispatch-not-submitted`
+receipt whose reason says the Gateway stopped, and the binding's readiness does not change. After
+the next start, the message is offered again once its listener is attached and the binding is
+ready, as for any message that waits for the listener. Once the connection is open, the listener may have received part or all
+of the request, so the message is `uncertain`, as when the listener does not answer within the
+10 second idle limit, and it is never replayed automatically.
+
 If the Codex app server cannot start and the operating system reports `ENOENT`, `EACCES`, or
 `ENOTDIR`, the Gateway sends no reply and holds the message. A held message, whether a plain
 message or an answer to a decision, is tried again only when one of these events releases it: the
@@ -2167,8 +2179,10 @@ read the deadlines again. A notice written by an older release without a deadlin
 If Discord reports `Unknown Channel` when the Gateway looks up the original parent, the Gateway
 ends that notice and records the reason as a `stale` outcome.
 
-If Discord rate-limits a notice, the Gateway waits at least as long as Discord requested before
-posting to that destination again, or to any destination if Discord reports a global rate limit.
+If Discord rate-limits a notice, that notice waits at least as long as Discord requested before its
+next try. Other notices wait too: those to that destination through its own wait, or, for a global
+rate limit, those to every destination through the global hold that reactions and receipts use,
+counted from the 429's headers and capped at one hour.
 The rate-limited request spends no try, including on the final try.
 A process interruption
 after reserving a try can spend it if the Gateway cannot tell whether it posted. A reply may arrive

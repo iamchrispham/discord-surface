@@ -141,3 +141,101 @@ test('the speech engine section is checked, saved with its defaults, shown by st
   assert.equal(readySpeechEngine(JSON.stringify({ decoder: '/d', program: '/p', model: '/m' }), line => lines.push(line)), null);
   assert.deepEqual(lines, ['Speech engine is not set up: its decoder file does not exist']);
 });
+
+test('the start check treats the voice detection model as it treats the prompt file: optional, and checked when named', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-units-867-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const files = Object.fromEntries(['decoder', 'program', 'model', 'prompt', 'vadModel'].map(name => [name, path.join(dir, name)]));
+  for (const file of Object.values(files)) fs.writeFileSync(file, '');
+  const { prompt, vadModel, ...required } = files;
+  const lines = [];
+  const ready = section => readySpeechEngine(JSON.stringify(section), line => lines.push(line));
+  assert.deepEqual([ready(required), ready(files), ready({ ...required, vadModel })], [required, files, { ...required, vadModel }]);
+  assert.deepEqual([ready({ ...files, prompt: `${prompt}-absent` }), ready({ ...files, vadModel: `${vadModel}-absent` })], [null, null]);
+  assert.deepEqual(lines, ['Speech engine is not set up: its prompt-file file does not exist',
+    'Speech engine is not set up: its vad-model file does not exist']);
+});
+
+test('configure saves the voice detection model in the speech section, a configure without speech flags keeps it, and none removes it',
+  async t => {
+    const { main } = require('../src/cli');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-units-867-'));
+    const argv = process.argv;
+    const write = process.stdout.write;
+    t.after(() => {
+      process.argv = argv;
+      process.stdout.write = write;
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+    let output;
+    const run = async (command, ...flags) => {
+      output = '';
+      process.argv = [...argv.slice(0, 2), command, '--state-dir', dir, ...flags];
+      process.stdout.write = chunk => { output += chunk; return true; };
+      try { await main(); } finally { process.stdout.write = write; }
+      return JSON.parse(output);
+    };
+    const section = config => config.speechEngine === undefined ? undefined : JSON.parse(config.speechEngine);
+    const base = ['--operator-id', '123456789012345678', '--guild-id', '1', '--secret-file', path.join(dir, 'secret')];
+    const engine = ['--speech-decoder', '/d', '--speech-program', '/p', '--speech-model', '/m'];
+    const optional = ['--speech-prompt-file', '/names.txt', '--speech-vad-model', '/vad.bin'];
+    const saved = { timeLimitSecs: 45, maxRecordingSecs: 300, decoder: '/d', program: '/p', model: '/m', prompt: '/names.txt',
+      vadModel: '/vad.bin' };
+    assert.deepEqual(section(await run('configure', ...base, ...engine, ...optional)), saved);
+    assert.deepEqual(section((await run('status')).config), saved);
+    await run('configure', ...base);
+    assert.deepEqual(section((await run('status')).config), saved, 'a configure without speech flags changed the section');
+    const { prompt, vadModel, ...named } = saved;
+    assert.deepEqual(section(await run('configure', ...base, ...engine)), named, 'naming the engine again keeps only what it names');
+    await run('configure', ...base, ...engine, ...optional);
+    assert.equal(section(await run('configure', ...base, '--speech-engine', 'none')), undefined);
+    assert.equal((await run('status')).config.speechEngine, undefined);
+  });
+
+// The configure command run as a separate process on a scratch state folder, and the speech section it leaves saved.
+function configureCli(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-units-874-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const base = ['--operator-id', '123456789012345678', '--guild-id', '1', '--secret-file', path.join(dir, 'secret')];
+  const configure = (...flags) => require('node:child_process').spawnSync(process.execPath,
+    [path.join(__dirname, '..', 'src', 'cli.js'), 'configure', '--state-dir', dir, ...base, ...flags],
+    { cwd: dir, encoding: 'utf8', timeout: 20000 });
+  const saved = () => {
+    const state = new SurfaceState(path.join(dir, 'surface.sqlite'));
+    try { return state.getConfig().speechEngine; } finally { state.close(); }
+  };
+  return { dir, configure, saved };
+}
+
+const SPEECH_FLAGS = { 'speech-decoder': '/d', 'speech-program': '/p', 'speech-model': '/m', 'speech-prompt-file': '/names.txt',
+  'speech-vad-model': '/vad.bin' };
+const speechFlags = (values = SPEECH_FLAGS) => Object.entries(values).flatMap(([flag, value]) => [`--${flag}`, value]);
+
+test('a speech path flag given an empty value or none is refused by its name and the saved section stays as it was',
+  { timeout: 60000 }, t => {
+    const { configure, saved } = configureCli(t);
+    assert.equal(configure(...speechFlags()).status, 0);
+    const before = saved();
+    for (const flag of ['speech-vad-model', 'speech-prompt-file', 'speech-model']) {
+      const { [flag]: _dropped, ...others } = SPEECH_FLAGS;
+      for (const form of [[`--${flag}`, ''], [`--${flag}`], [`--${flag}=`]]) {
+        const result = configure(...speechFlags(others), ...form);
+        assert.notEqual(result.status, 0, `${JSON.stringify(form)} was accepted`);
+        assert.match(result.stderr, new RegExp(`--${flag} must name a file`), `${JSON.stringify(form)}: ${result.stderr}`);
+        assert.equal(saved(), before, `${JSON.stringify(form)} changed the saved section`);
+      }
+    }
+  });
+
+test('a speech path flag given a path saves it, a relative one from the working folder, and one left out is not set',
+  { timeout: 60000 }, t => {
+    const { dir, configure, saved } = configureCli(t);
+    assert.equal(configure(...speechFlags()).status, 0);
+    assert.equal(JSON.parse(saved()).vadModel, '/vad.bin');
+    assert.equal(configure(...speechFlags({ ...SPEECH_FLAGS, 'speech-vad-model': 'vad.bin', 'speech-prompt-file': 'names.txt' })).status, 0);
+    const relative = JSON.parse(saved());
+    assert.deepEqual([relative.vadModel, relative.prompt], ['vad.bin', 'names.txt'].map(name => path.join(fs.realpathSync(dir), name)));
+    const { 'speech-vad-model': _vad, ...withoutVad } = SPEECH_FLAGS;
+    assert.equal(configure(...speechFlags(withoutVad)).status, 0);
+    assert.deepEqual(Object.keys(JSON.parse(saved())), ['timeLimitSecs', 'maxRecordingSecs', 'decoder', 'program', 'model', 'prompt']);
+  });
