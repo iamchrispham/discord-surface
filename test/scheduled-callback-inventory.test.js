@@ -160,6 +160,7 @@ const UNGUARDED_LISTENERS = {
   'src/native/observation.ts': [['abort:onAbort'], 'sleep only resolves'],
   'src/peer/caller.js': [['abort:onAbort'], 'only settles the request'],
   'src/peer/server.js': [['=onclose:inline', 'SIGINT:onSignal', 'SIGTERM:onSignal'], 'peer server process: abort and async close'],
+  'src/voice-transcript/queue.js': [['abort:stop'], 'only ends the read\'s wait'],
   'src/voice-transcript/run.js': [['abort:stop'], 'only signals its own child that has not exited']
 };
 

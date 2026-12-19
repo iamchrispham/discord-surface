@@ -58,7 +58,7 @@ async function extendRetryAfter(response, error) {
   if (wait.global) error.globalRateLimit = true;
 }
 
-async function sendDiscordMessage({ token, channelId, content, nonce, signal, timeoutMs = RECOVERY_LIMITS.timeoutMs,
+async function sendDiscordMessage({ token, channelId, content, nonce, flags = 0, signal, timeoutMs = RECOVERY_LIMITS.timeoutMs,
   fetchImpl = globalThis.fetch, messageReference = null, allowedMentions = { parse: [] }, agentAttachment = null, fileAttachments = null,
   components = null, readErrorCode = false, onRateLimit: rateLimitCallback = null }) {
   if (typeof fetchImpl !== 'function') throw Object.assign(new Error('Discord message fetch is unavailable'), { outcome: 'not_sent' });
@@ -95,7 +95,8 @@ async function sendDiscordMessage({ token, channelId, content, nonce, signal, ti
       const payload = {
         content, nonce, enforce_nonce: true, allowed_mentions: allowedMentions,
         ...(messageReference ? { message_reference: messageReference } : {}),
-        ...(components ? { components } : {})
+        ...(components ? { components } : {}),
+        ...(flags ? { flags } : {})
       };
       const request = {
         method: 'POST',

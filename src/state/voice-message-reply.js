@@ -2,7 +2,7 @@
 
 const { discordNonce } = require('../state');
 const { VOICE_MESSAGE_INTAKE_REASON, VOICE_NO_TRANSCRIPT } = require('../voice-message');
-const { VOICE_TRANSCRIPT_RECEIPT } = require('../voice-transcript/types');
+const { VOICE_RESULTS, VOICE_TRANSCRIPT_RECEIPT } = require('../voice-transcript/types');
 const { INTAKE_REJECTED } = require('./intake-rejection');
 
 // Five tries a minute apart inside ten minutes of the refusal, the pickup overdue reply's bounds.
@@ -44,6 +44,23 @@ function notPosted(receipt) {
 
 const posted = receipt => receipt.kind === VOICE_REPLY_RECEIPTS.OUTCOME && detailOf(receipt)?.outcome === 'sent';
 
+const attempted = receipt => receipt.kind === VOICE_REPLY_RECEIPTS.ATTEMPT;
+
+// A quote's attempts carry its number of parts. Once a quote with a part posted stops short of its last part, because the
+// note ended with no text or a later part ran out of tries, a plain line counts only the receipts after the quote's, with
+// nonces after the quote's. After a whole quote, or one with nothing posted, nothing changes.
+function plainAfterQuote(replies, refusal) {
+  const last = replies.findLastIndex(receipt => attempted(receipt) && Number.isInteger(detailOf(receipt)?.parts));
+  if (last < 0) return null;
+  const end = replies[last + 1]?.kind === VOICE_REPLY_RECEIPTS.OUTCOME ? last + 2 : last + 1;
+  const quote = replies.slice(0, end);
+  const sent = quote.filter(posted).length;
+  const { parts } = detailOf(replies[last]);
+  const rest = refusal.result === VOICE_RESULTS.TEXT;
+  if (sent === 0 || sent >= parts || (rest && quote.filter(attempted).length - sent < VOICE_REPLY_TRIES)) return null;
+  return { own: replies.slice(end), offset: parts, rest };
+}
+
 // Town Hall is not an intake channel, so its voice message gets its own record with the facts intake keeps. Town Hall
 // transcribes nothing, which the reply says when a speech engine is set up.
 function recordTownHallVoiceMessage(state, { id, channelId, voiceMessage }) {
@@ -63,22 +80,23 @@ function voiceReplyOwed(state, refusal) {
 function beginVoiceMessageReply(state, refusal, { now = Date.now(), retryGapMs, parts = 1 }) {
   return state.transaction(() => {
     if (now - refusal.refusedAt >= VOICE_REPLY_WINDOW_MS || !voiceReplyOwed(state, refusal)) return { started: false };
-    const replies = replyReceipts(state, refusal.discordId);
+    const all = replyReceipts(state, refusal.discordId);
+    const plain = plainAfterQuote(all, refusal);
+    const { own: replies, offset, rest } = plain ?? { own: all, offset: 0, rest: false };
     const previous = replies.at(-1);
     const part = replies.filter(posted).length;
-    if (part >= parts || (previous && !notPosted(previous) && !posted(previous))) return { started: false };
-    if (replies.filter(receipt => receipt.kind === VOICE_REPLY_RECEIPTS.ATTEMPT).length - part >= VOICE_REPLY_TRIES) {
-      return { started: false };
-    }
+    if (part >= (plain ? 1 : parts) || (previous && !notPosted(previous) && !posted(previous))) return { started: false };
+    if (replies.filter(attempted).length - part >= VOICE_REPLY_TRIES) return { started: false };
     const retryAt = previous && notPosted(previous) ? Date.parse(previous.created_at) + retryGapMs : now;
     if (now < retryAt) return { started: false, dueAt: retryAt };
-    const nonce = discordNonce(`voice-message:${refusal.discordId}${part ? `:${part}` : ''}`);
+    const nonce = discordNonce(`voice-message:${refusal.discordId}${part + offset ? `:${part + offset}` : ''}`);
     state.receipt(null, VOICE_REPLY_RECEIPTS.ATTEMPT, {
       discordId: refusal.discordId, channelId: refusal.channelId,
-      ...(refusal.deliveryChannelId ? { deliveryChannelId: refusal.deliveryChannelId } : {}), nonce, ...(part ? { part } : {})
+      ...(refusal.deliveryChannelId ? { deliveryChannelId: refusal.deliveryChannelId } : {}), nonce, ...(part ? { part } : {}),
+      ...(refusal.result === VOICE_RESULTS.TEXT && !plain ? { parts } : {})
     });
     const attemptId = Number(state.db.prepare('SELECT last_insert_rowid() AS id').get().id);
-    return { started: true, attemptId, nonce, part };
+    return { started: true, attemptId, nonce, part, ...(rest ? { rest } : {}) };
   });
 }
 

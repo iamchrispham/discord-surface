@@ -207,7 +207,7 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
         beforeRequest();
         return await sendDiscordMessage({
           token: gateway.discordToken, channelId: message.channelId || message.channel.id,
-          content, nonce: receipt.nonce, signal: controller.signal,
+          content, nonce: receipt.nonce, flags: receipt.flags, signal: controller.signal,
           timeoutMs: gateway.recoveryTimeoutMs, allowedMentions: { parse: [], replied_user: receipt.allowedMentions?.repliedUser === true },
           readErrorCode: receipt.decisionFailure && !receipt.decisionParent,
           messageReference: receipt.decisionParent ? null : { message_id: receipt.reply?.messageReference ?? message.id, fail_if_not_exists: false },
@@ -240,6 +240,7 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
           nonce: receipt.nonce,
           enforceNonce: true,
           allowedMentions: receipt.allowedMentions,
+          ...(receipt.flags ? { flags: receipt.flags } : {}),
           ...(receipt.decisionParent ? {} : { reply: receipt.reply })
         });
     }

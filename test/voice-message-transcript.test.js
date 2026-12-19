@@ -1007,3 +1007,134 @@ test('with the voice detection model missing at start every voice message gets t
     assert.ok(f.logs.some(line => line === 'Speech engine is not set up: its vad-model file does not exist'), f.logs.join('\n'));
     assert.deepEqual([f.audioReads, f.offered(), f.state.getMessage('102')], [[], [], null]);
   });
+
+const decodes = f => (f.engineLog().match(/decode/g) ?? []).length;
+
+test('a note whose quote a stop cut after its first part, ended out of time by a restart, gets the plain reply after that part',
+  { timeout: 60000 }, async t => {
+    const f = await gatewayFixture(t, { program: 'long', respond: body => body.content.startsWith('> word') ? new Promise(() => {}) : null });
+    const voice = discordMessage(f.library, f.parent, '102');
+    await f.send(voice);
+    await until(() => f.posts.length === 2, 'the second part');
+    await f.stop();
+    f.pages.set(PARENT, [voice]);
+    t.mock.timers.tick(60_000);
+    await f.startAgain();
+    await f.finished('102');
+    await f.advance(f.at() + 5);
+    const posts = f.posts.filter(post => post.body.message_reference?.message_id === '102').map(post => post.body);
+    assert.deepEqual([f.result('102').map(saved => saved.result), f.offered(), posts.length], [['out-of-time'], [], 3]);
+    assert.deepEqual([posts[0].content.startsWith('Automatic transcript'), posts[2].content],
+      [true, plainReply('the speech engine took too long')]);
+    assert.equal(new Set(posts.map(post => post.nonce)).size, 3, 'the plain reply reused a quote part\'s nonce');
+  });
+
+test('a slow first quote does not hold the second note\'s programs; each note is quoted, then handed over in arrival order',
+  { timeout: 60000 }, async t => {
+    let answerFirst;
+    const firstQuote = new Promise(resolve => { answerFirst = resolve; });
+    const answered = [];
+    const f = await gatewayFixture(t, { respond: body => body.message_reference?.message_id === '102'
+      ? firstQuote.then(() => { answered.push('102'); return okResponse('quote-102'); }) : null });
+    await f.send(discordMessage(f.library, f.parent, '102'));
+    await until(() => f.posts.length === 1, 'the first note\'s quote post');
+    await f.send(discordMessage(f.library, f.thread, '103'));
+    await until(() => decodes(f) === 2 && f.repliesTo('103').length === 1, 'the second note quoted while the first quote waits', 5000);
+    assert.deepEqual(answered, [], 'the first quote was posted before the second note\'s programs');
+    await f.advance(f.at() + 5);
+    assert.deepEqual([f.offered(), f.result('102'), f.result('103').map(saved => saved.result)], [[], [], ['text']],
+      'the second note was handed over before the first, or its text was not saved while the first quote waits');
+    answerFirst();
+    await f.finished('102');
+    await f.finished('103');
+    assert.deepEqual([answered, f.offered()], [['102'], ['102']]);
+    await f.ack('102');
+    assert.deepEqual(f.offered(), ['102', '103']);
+    const at = entry => f.timeline.indexOf(entry);
+    assert.ok(at('post 102') < at('post 103') && at('post 103') < at('offer 102') && at('offer 102') < at('offer 103'),
+      f.timeline.join(', '));
+  });
+
+test('a handed-over note whose second quote part runs out of tries gets one plain line saying the rest was not posted',
+  { timeout: 60000 }, async t => {
+    const f = await gatewayFixture(t, { program: 'long', respond: body => body.content.startsWith('> word') ? { ok: false, status: 403 } : null });
+    await f.send(discordMessage(f.library, f.parent, '102'));
+    await f.finished('102');
+    assert.deepEqual(f.offered(), ['102']);
+    await f.ack('102');
+    await f.advance(f.at() + 420);
+    const posts = f.posts.filter(post => post.body.message_reference?.message_id === '102').map(post => post.body);
+    const kinds = posts.map(post => {
+      if (post.content.startsWith('Automatic transcript')) return 'first';
+      return post.content.startsWith('> word') ? 'second' : post.content;
+    });
+    assert.deepEqual(kinds, ['first', 'second', 'second', 'second', 'second', 'second', 'The rest of this transcript could not be posted.']);
+    assert.deepEqual([posts.at(-1).flags, new Set(posts.map(post => post.nonce)).size, f.offered()], [undefined, 3, ['102']]);
+  });
+
+test('a read by id held by a rate limit past its note\'s deadline does not hold the next note', { timeout: 60000 }, async t => {
+  const f = await gatewayFixture(t, { program: 'hangOnce' });
+  const first = discordMessage(f.library, f.parent, '102');
+  await f.send(first);
+  await until(() => f.engineLog().includes('start'), 'the speech program to start');
+  await f.advance(20);
+  const second = discordMessage(f.library, f.parent, '103');
+  await f.send(second);
+  await f.stop();
+  f.pages.set(PARENT, [first, second]);
+  f.holdRead();
+  await f.startAgain();
+  await until(() => f.restReads.length === 1, 'the first read by id');
+  await f.advance(46);
+  assert.deepEqual([f.result('102').map(saved => saved.result), f.restReads.length], [['out-of-time'], 2]);
+  f.releaseRead();
+  await f.finished('103');
+  assert.deepEqual([f.result('103').map(saved => saved.result), f.offered()], [['text'], ['103']]);
+});
+
+// Each wait a voice job's Discord calls can meet, held the way the REST client's rate-limit wait holds: deaf to any signal.
+for (const [wait, options, enter] of [
+  ['its read by id after a restart', { program: 'hangOnce' }, async f => {
+    const voice = discordMessage(f.library, f.parent, '102');
+    await f.send(voice);
+    await until(() => f.engineLog().includes('start'), 'the speech program to start');
+    await f.stop();
+    f.pages.set(PARENT, [voice]);
+    f.holdRead();
+    await f.startAgain();
+    await until(() => f.restReads.length === 1, 'the read by id');
+  }],
+  ['its quote\'s thread lookup', { program: 'slow' }, async f => {
+    await f.send(discordMessage(f.library, f.thread, '102'));
+    await until(() => f.engineLog().includes('start'), 'the speech program to start');
+    f.holdThread();
+    await until(() => f.heldLookups() === 1, 'the quote to enter its thread lookup');
+  }],
+  ['its quote post', { respond: body => body.content === QUOTE ? new Promise(() => {}) : null }, async f => {
+    await f.send(discordMessage(f.library, f.parent, '102'));
+    await until(() => f.posts.length === 1, 'the quote post');
+  }]
+]) {
+  test(`a Gateway stop during a voice note's wait on ${wait} returns in under 2 seconds and saves nothing`, { timeout: 60000 },
+    async t => {
+      const f = await gatewayFixture(t, options);
+      await enter(f);
+      const began = performance.now();
+      let stopped = false;
+      f.stop().then(() => { stopped = true; });
+      await until(() => stopped, 'the stop', 2000);
+      assert.ok(performance.now() - began < 2000);
+      assert.deepEqual([f.result('102'), f.state.getMessage('102').state, f.offered()], [[], 'accepted', []]);
+    });
+}
+
+for (const [program, flags] of [['long', 4], ['silent', undefined]]) {
+  test(`a ${program === 'long' ? 'quote in two parts is' : 'plain reply is'} posted with link previews ${flags ? 'suppressed' : 'kept, as on main'}`,
+    { timeout: 60000 }, async t => {
+      const f = await gatewayFixture(t, { program });
+      await f.send(discordMessage(f.library, f.parent, '102'));
+      await f.finished('102');
+      const posts = f.posts.filter(post => post.body.message_reference?.message_id === '102').map(post => post.body);
+      assert.deepEqual(posts.map(post => post.flags), program === 'long' ? [flags, flags] : [flags]);
+    });
+}
