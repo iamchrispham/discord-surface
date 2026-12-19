@@ -319,7 +319,7 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
         token: gateway.discordToken, fetchImpl: gateway.interactionFetch, signal,
         timeoutMs: index === null ? gateway.recoveryTimeoutMs : Math.min(gateway.recoveryTimeoutMs, deadline - now),
         channelId: attempt.channelId, nonce: attempt.nonce, ...body,
-        onRateLimit: (error, response) => holdAtHeaders(state, null, error, response?.headers)
+        onRateLimit: (error, response) => holdAtHeaders(state, [{ notice: attempt.channelId }], error, response?.headers)
       });
     } catch (error) {
       const { rateLimit } = classifyDiscordRecoveryResponse(error);

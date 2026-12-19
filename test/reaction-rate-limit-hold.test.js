@@ -582,6 +582,26 @@ for (const late of [false, true]) test(`${late ? '' : 'as on main: '}a notice 42
   assert.deepEqual([noticeWait(state, CODEX), activeGlobalWait(state), counts(sim)], [START + 2000, null, { requests: 1, limited: 1 }]);
 });
 
+for (const readiness of ['pending', 'ready']) test(`a saved ${readiness === 'ready' ? 'mark' : 'text receipt'} 429 that is not global stores its destination wait before its body arrives`, async t => {
+  const { state, gateway, sim, watcher } = setup(t);
+  await watcher.stop();
+  state.setBindingReadiness(CODEX, readiness);
+  let beforeBody;
+  const saved = await withLateBody(t, sim, { wait: 2000, global: false },
+    () => gateway.consumer.issueTransportReceipt(accept(state, CODEX, '2631')), () => { beforeBody = storedWait(state, RECEIPT_WAIT(CODEX)); });
+  assert.deepEqual([beforeBody, saved.outcome.outcome, storedWait(state, RECEIPT_WAIT(CODEX))], [START + 2000, 'rate_limited', START + 2000]);
+});
+
+test('a notice 429 that is not global stores its destination wait before its body arrives', async t => {
+  const { state, gateway, sim, watcher } = setup(t);
+  await watcher.stop();
+  failedDispatch(state, gateway, CODEX, '2641');
+  let beforeBody;
+  await withLateBody(t, sim, { wait: 2000, global: false }, () => settled(gateway, gateway.reconcilePending()),
+    () => { beforeBody = [noticeWait(state, CODEX), activeGlobalWait(state)]; });
+  assert.deepEqual([beforeBody, noticeWait(state, CODEX)], [[START + 2000, null], START + 2000]);
+});
+
 test('as on main: a notice 429 naming less than a second keeps the notice destination floor of one second', async t => {
   const { state, gateway, sim, watcher } = setup(t);
   await watcher.stop();
@@ -678,7 +698,7 @@ test('every wait a 429 leaves is stored by the one shared function', () => {
   const notices = path.join('state', 'notice-retries.js');
   const schedule = path.join('state', 'decision', 'answer-notice-schedule.js');
   assert.deepEqual(Object.keys(require('../src/state/transport-receipts')).sort(), ['FAILED_NOTICE_TRIES', 'RECEIPT_WAIT_MAX_MS',
-    'activeGlobalWait', 'createTransportReceiptHandlers', 'rateLimitWaitEnd', 'reactionHold', 'storeRateLimitWait']);
+    'activeGlobalWait', 'createTransportReceiptHandlers', 'rateLimitWaitEnd', 'reactionHold', 'receiptDestination', 'storeRateLimitWait']);
   assert.deepEqual(Object.keys(require('../src/state/notice-retries')).sort(), ['FAILED_NOTICE_TRIES', 'GLOBAL_WAIT_KEY', 'NOTICE_GAPS_MS',
     'WAIT_PREFIX', 'noticeWait', 'spentNoticeAttemptsSql']);
   const writers = /\b(extendNoticeWait|extendReceiptWait)\b/;
@@ -692,8 +712,8 @@ test('every wait a 429 leaves is stored by the one shared function', () => {
   assert.deepEqual(topLevelOf(schedule, keys), ['function nextAnswerNoticeTry', 'require']);
 });
 
-test('every Gateway sender stores its shared hold as the headers arrive, before the body', () => {
-  const call = /(?<!function )\bsendDiscordMessage\(\{/g;
+test('every Gateway sender stores its own waits as the headers arrive, before the body', () => {
+  const call = /(?<!function )\bsendDiscordMessage\(/g;
   const gatewaySenders = ['operator-town-hall.js', 'transport-receipts.js', 'unrecorded-answer-notice.js'].map(file => path.join('discord', file));
   // The command-line senders run outside the Gateway and keep no shared hold.
   assert.deepEqual(sourcesMatching(new RegExp(call.source)).sort(),
@@ -702,6 +722,10 @@ test('every Gateway sender stores its shared hold as the headers arrive, before 
     const source = fs.readFileSync(path.join(SRC, site), 'utf8');
     const held = source.match(/onRateLimit: \(error, response\) => hold(AtHeaders|FromHeaders)\(/g)?.length ?? 0;
     assert.equal(held, source.match(call).length, site);
+    // A hold given null or no waits would store nothing for a 429 that is not global.
+    const holds = source.match(/(?<!function )\bholdAtHeaders\(/g) ?? [];
+    const named = source.match(/\bholdAtHeaders\([\w.]+, (\[\{ (notice|receipt|reaction): [\w.]+ \}\]|waits\(\)), error/g) ?? [];
+    assert.equal(named.length, holds.length, site);
   }
 });
 

@@ -240,7 +240,7 @@ function createNotSubmittedFollowUp({
         reaction: null,
         ...(failed && decision ? { decisionFailure: true, decisionParent: started.parent === true } : {}),
         ...(uncertain ? { uncertain: true, holdId: started.holdId } : {}),
-        ...(durable ? { canSendNotice: schedule.available } : {}),
+        ...(durable ? { canSendNotice: schedule.available, wait: { notice: started.destination } } : {}),
         allowedMentions: { parse: [], repliedUser: false },
         // An answer's id is the click's, which is no message, so its reply goes under the question.
         reply: { messageReference: decision?.questionMessageId ?? message.id, failIfNotExists: false }

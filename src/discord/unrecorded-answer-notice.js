@@ -126,7 +126,7 @@ async function sendAnswerNotice(gateway, target, signal, waitForRecoveryOperatio
       const sent = direct
         ? await sendDiscordMessage({ token: gateway.discordToken, channelId, content, nonce, signal,
           timeoutMs: recoveryTimeoutMs, allowedMentions: { parse: [], replied_user: false },
-          onRateLimit: (error, response) => holdAtHeaders(state, null, error, response?.headers) })
+          onRateLimit: (error, response) => holdAtHeaders(state, [{ notice: parentChannelId }], error, response?.headers) })
         : await channel.send({ content, nonce, enforceNonce: true, allowedMentions: { parse: [], repliedUser: false } });
       return { kind: sent?.id || sent?.messageId ? OUTCOME.POSTED : OUTCOME.UNKNOWN };
     };

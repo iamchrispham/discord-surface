@@ -1239,7 +1239,7 @@ for (const late of [false, true]) test(`${late ? '' : 'as on main: '}a direct an
   assert.deepEqual([noticeWait(f.state, 'channel'), noticeWait(f.state, 'unrelated-destination')], [START + 2000, 0]);
 });
 
-for (const [name, value] of [['x-ratelimit-global', 'true'], ['x-ratelimit-scope', 'global']]) test(`a direct answer notice 429 with ${name} holds every channel before its body arrives`, { timeout: 30000 }, async t => {
+for (const [name, value] of [['x-ratelimit-global', 'true'], ['x-ratelimit-scope', 'global'], ['x-ratelimit-scope', 'user']]) test(`a direct answer notice 429 with ${name} ${value} stores its waits before its body arrives`, { timeout: 30000 }, async t => {
   const f = setup(t);
   const { start } = simulation(t, f);
   attemptAtMinute(f, admit(f));
@@ -1256,10 +1256,25 @@ for (const [name, value] of [['x-ratelimit-global', 'true'], ['x-ratelimit-scope
     } }));
   const passing = pass(gateway);
   await bodyRead.promise;
-  const heldBeforeBody = activeGlobalWait(f.state);
+  const held = () => [activeGlobalWait(f.state), noticeWait(f.state, 'channel')];
+  const heldBeforeBody = held();
   bodyGate.resolve();
   await passing;
-  assert.deepEqual([heldBeforeBody, activeGlobalWait(f.state)], [START + 2000, START + 2000]);
+  const expected = [value === 'user' ? null : START + 2000, START + 2000];
+  assert.deepEqual([heldBeforeBody, held()], [expected, expected]);
+});
+
+test('a direct answer notice 429 with only X-RateLimit-Reset-After holds its destination for that wait', { timeout: 30000 }, async t => {
+  const f = setup(t);
+  const { start } = simulation(t, f);
+  attemptAtMinute(f, admit(f));
+  const gateway = start();
+  gateway.discordToken = 'fixture-token';
+  gateway.client.rest = {};
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: false, status: 429, headers: new Headers({ 'x-ratelimit-reset-after': '4' }),
+    body: { cancel: async () => {} }, json: async () => ({ message: 'You are being rate limited.' }) }));
+  await pass(gateway);
+  assert.deepEqual([noticeWait(f.state, 'channel'), activeGlobalWait(f.state)], [START + 4000, null]);
 });
 
 test('the sender uses the shared notice outcome vocabulary', { timeout: 30000 }, () => {

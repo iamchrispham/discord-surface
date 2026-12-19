@@ -518,4 +518,4 @@ function createTransportReceiptHandlers({
 }
 
 module.exports = { activeGlobalWait, createTransportReceiptHandlers, FAILED_NOTICE_TRIES, RECEIPT_WAIT_MAX_MS, rateLimitWaitEnd,
-  reactionHold, storeRateLimitWait };
+  reactionHold, receiptDestination, storeRateLimitWait };

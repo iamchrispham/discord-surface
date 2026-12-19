@@ -826,7 +826,7 @@ for (const late of [false, true]) test(`${late ? '' : 'as on main: '}a copy 429 
   await f.gateway.stop();
 });
 
-for (const [name, value] of [['x-ratelimit-global', 'true'], ['x-ratelimit-scope', 'global']]) test(`a copy 429 with ${name} holds every channel before its body arrives`, FIXTURE, async t => {
+for (const [name, value] of [['x-ratelimit-global', 'true'], ['x-ratelimit-scope', 'global'], ['x-ratelimit-scope', 'user']]) test(`a copy 429 with ${name} ${value} stores its waits before its body arrives`, FIXTURE, async t => {
   const f = fixture(t);
   f.binding('201');
   await f.ready();
@@ -847,10 +847,12 @@ for (const [name, value] of [['x-ratelimit-global', 'true'], ['x-ratelimit-scope
   });
   f.client.emit('messageCreate', f.message());
   await bodyRead.promise;
-  const heldBeforeBody = activeGlobalWait(f.state);
+  const held = () => [activeGlobalWait(f.state), noticeWait(f.state, '201')];
+  const heldBeforeBody = held();
   bodyGate.resolve();
   await handled.promise;
-  assert.deepEqual([heldBeforeBody, activeGlobalWait(f.state)], [limitedAt + 2000, limitedAt + 2000]);
+  const expected = [value === 'user' ? null : limitedAt + 2000, limitedAt + 2000];
+  assert.deepEqual([heldBeforeBody, held()], [expected, expected]);
   await f.gateway.stop();
 });
 
