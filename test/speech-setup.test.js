@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const { createHash } = require('node:crypto');
-const { spawnSync } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const { MODELS, main, setup } = require('../scripts/speech-setup');
 const { SurfaceState } = require('../src/state');
 
@@ -21,6 +21,8 @@ const requests = [];
 const endless = { sent: 0, finished: false };
 // Each /gate response holds after its first bytes until the test calls the function it leaves here.
 const gates = [];
+// Each /stall response never ends by itself, so its URL lands here only when the client closes the connection.
+const closedStalls = new Set();
 let base;
 
 // Stands in for the file host on the loopback address; each route is one way a download can go.
@@ -41,10 +43,9 @@ const server = http.createServer((request, response) => {
   } else if (request.url === '/gate') {
     partly();
     gates.push(() => response.end(BODY.subarray(1000)));
-  } else if (request.url === '/stall') {
+  } else if (request.url.startsWith('/stall')) {
     partly();
-    const deadline = setTimeout(() => response.destroy(), 10000);
-    response.on('close', () => clearTimeout(deadline));
+    response.on('close', () => closedStalls.add(request.url));
   } else if (request.url === '/endless') {
     response.writeHead(200);
     const chunk = Buffer.alloc(65536, 1);
@@ -198,10 +199,55 @@ test('a failed download, an error answer, the time limit or a stop leaves no fil
   await assert.rejects(setup(f.options('/reset')), /the download of model\.bin failed/);
   await assert.rejects(setup({ ...f.options('/stall'), timeLimitMs: 300 }), /did not finish within 0\.3 seconds/);
   const controller = new AbortController();
-  const stopping = setup({ ...f.options('/stall'), signal: controller.signal });
-  setTimeout(() => controller.abort(), 200);
-  await assert.rejects(stopping, /setup was stopped while downloading model\.bin/);
+  const start = requests.length;
+  const stopped = assert.rejects(setup({ ...f.options('/stall?stop'), signal: controller.signal }),
+    /setup was stopped while downloading model\.bin/);
+  await until(() => requestsSince(start).includes('/stall?stop'), 'the request');
+  controller.abort();
+  await until(() => closedStalls.has('/stall?stop'), 'the stop to close the connection');
+  await stopped;
   assert.deepEqual(f.listing(), []);
+});
+
+test('SIGINT stops a running setup with exit code 130 and leaves nothing under the model name', async t => {
+  const f = fixture(t);
+  const options = f.options('/stall?signal');
+  const start = requests.length;
+  const child = spawn(process.execPath, [path.join(__dirname, 'fixtures', 'speech-setup-child.cjs'), JSON.stringify(options.sources),
+    '--folder', f.folder, '--cli', CLI, '--decoder', options.decoder, '--program', options.program], { stdio: ['ignore', 'ignore', 'pipe'] });
+  const pid = child.pid;
+  assert.equal(typeof pid, 'number');
+  let stderr = '';
+  let closed = false;
+  child.stderr.on('data', chunk => { stderr += chunk; });
+  child.on('close', () => { closed = true; });
+  await until(() => requestsSince(start).includes('/stall?signal'), 'the child\'s request');
+  process.kill(pid, 'SIGINT');
+  await until(() => closed, 'the child to exit');
+  assert.deepEqual([child.exitCode, child.signalCode], [130, null], stderr);
+  assert.equal(stderr, 'setup was stopped while downloading model.bin\n');
+  assert.deepEqual(f.listing(), []);
+});
+
+test('a --cli that names a missing file or a folder is refused before any download', async t => {
+  const f = fixture(t);
+  const start = requests.length;
+  for (const cli of [path.join(f.dir, 'absent-cli.js'), f.dir]) {
+    await assert.rejects(setup({ ...f.options('/model.bin'), cli }), { message: `--cli ${cli} is not a file: name the installed src/cli.js.` });
+  }
+  assert.deepEqual(requestsSince(start), []);
+  assert.equal(fs.existsSync(f.folder), false);
+});
+
+test('the pinned table names both models with their sizes and checksums, frozen', () => {
+  assert.deepEqual(Object.keys(MODELS), ['speech', 'vad']);
+  assert.ok(Object.isFrozen(MODELS) && Object.values(MODELS).every(Object.isFrozen));
+  assert.deepEqual(MODELS, {
+    speech: { file: 'ggml-large-v3-turbo.bin', url: 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin',
+      size: 1624555275, sha256: '1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69' },
+    vad: { file: 'ggml-silero-v5.1.2.bin', url: 'https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin',
+      size: 885098, sha256: '29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf' }
+  });
 });
 
 test('a download already in progress, or a different file under the model name, is refused and left as it is', async t => {
