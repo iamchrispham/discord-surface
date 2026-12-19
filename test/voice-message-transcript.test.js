@@ -83,6 +83,10 @@ process.on('SIGTERM', () => {
 fs.appendFileSync(log, 'start\\n');
 setTimeout(() => process.exit(0), 20000);`
 };
+// Ignores SIGTERM, so it runs until the kill grace or its own 20 second end.
+PROGRAMS.deaf = `process.on('SIGTERM', () => fs.appendFileSync(log, 'term\\n'));
+fs.appendFileSync(log, 'start\\n');
+setTimeout(() => process.exit(0), 20000);`;
 PROGRAMS.hangOnce = `if (fs.existsSync(log + '.hung')) {\n${PROGRAMS.text}\n} else {\nfs.writeFileSync(log + '.hung', '');\n${PROGRAMS.hang}\n}`;
 PROGRAMS.stubbornOnce = `if (fs.existsSync(log + '.hung')) {\n${PROGRAMS.text}\n} else {\nfs.writeFileSync(log + '.hung', '');\n${PROGRAMS.stubborn}\n}`;
 
@@ -112,8 +116,10 @@ const textMessage = (library, channel, id) => discordMessage(library, channel, i
 let postId = 0n;
 const snowflakeResponse = () => okResponse(String(BigInt(discordIdAt(START)) + 1000n + (++postId)));
 
+// `quiet` gives the store's folder a watch that never reports a change, and no test step drains it.
 async function gatewayFixture(t, { program = 'text', engine = true, missing = false, town = false, startAt = 0, history = [],
-  timeLimitSecs, respond = null, vad = null } = {}) {
+  timeLimitSecs, respond = null, vad = null, quiet = false } = {}) {
+  if (quiet) t.mock.method(fs, 'watch', () => Object.assign(new EventEmitter(), { close() {} }));
   t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: START });
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-transcript-849-'));
   const state = new SurfaceState(path.join(dir, 'surface.sqlite'));
@@ -227,7 +233,7 @@ async function gatewayFixture(t, { program = 'text', engine = true, missing = fa
   const settle = async () => {
     for (let index = 0; index < 4; index++) await flush();
     await gateway.consumer.waitForReceipts();
-    await gateway.acknowledgments?.drain();
+    if (!quiet) await gateway.acknowledgments?.drain();
     for (let index = 0; index < 8; index++) await flush();
   };
   async function advance(seconds) {
@@ -794,6 +800,52 @@ test('a finished transcript whose saves all fail is logged, and the deadline end
   await f.finished('102');
   // As on the head: the note's one reply was its quote, so the end as out of time posts nothing more.
   assert.deepEqual([f.result('102').map(saved => saved.result), f.offered(), f.repliesTo('102')], [['out-of-time'], [], [QUOTE]]);
+});
+
+test('a voice note starts its transcript at intake when the store\'s watch never reports a change', { timeout: 60000 }, async t => {
+  const f = await gatewayFixture(t, { quiet: true });
+  await f.advance(1);
+  await f.send(discordMessage(f.library, f.parent, '102'));
+  assert.deepEqual(f.audioReads, [AUDIO_URL], 'the transcript waited for a file event');
+  await f.finished('102');
+  assert.deepEqual([f.result('102').map(saved => saved.result), f.repliesTo('102'), f.offered()], [['text'], [QUOTE], ['102']]);
+});
+
+test('notes waiting behind a running one end at their own deadlines, the earliest first, with no file event', { timeout: 60000 },
+  async t => {
+    const f = await gatewayFixture(t, { program: 'deaf', quiet: true });
+    await f.advance(1);
+    await f.send(discordMessage(f.library, f.parent, '102'));
+    // Stands in for the file event the first note's write brought.
+    await f.gateway.acknowledgments.drain();
+    await until(() => f.engineLog().includes('start'), 'the first program to start');
+    await f.advance(2);
+    await f.send(discordMessage(f.library, f.parent, '103'));
+    // As after a restart with a lower time limit, a later note is due first.
+    f.state.speechEngine = { ...f.state.speechEngine, timeLimitSecs: 5 };
+    await f.send(discordMessage(f.library, f.parent, '104'));
+    await f.advance(8);
+    assert.deepEqual([f.result('104').map(saved => saved.result), f.result('103')], [['out-of-time'], []]);
+    await f.advance(48);
+    assert.deepEqual(['102', '103', '104'].map(id => [f.result(id).map(saved => saved.result), Math.floor(savedAt(f, id))]),
+      [[['out-of-time'], 46], [['out-of-time'], 47], [['out-of-time'], 7]]);
+    assert.deepEqual([f.repliesTo('103'), f.repliesTo('104')], [[plainReply('the speech engine took too long')],
+      [plainReply('the speech engine took too long')]]);
+    assert.equal(f.engineLog().match(/start/g).length, 1, 'a waiting note was started');
+    await f.advance(52);
+  });
+
+test('a Gateway stopped while a note waits its turn saves nothing for either note after the stop', { timeout: 60000 }, async t => {
+  const f = await gatewayFixture(t, { program: 'hang', quiet: true });
+  await f.advance(1);
+  await f.send(discordMessage(f.library, f.parent, '102'));
+  await f.gateway.acknowledgments.drain();
+  await until(() => f.engineLog().includes('start'), 'the first program to start');
+  await f.send(discordMessage(f.library, f.parent, '103'));
+  await f.advance(5);
+  await f.stop();
+  await f.advance(60);
+  assert.deepEqual([f.result('102'), f.result('103'), f.state.getMessage('103').state], [[], [], 'accepted']);
 });
 
 const { transcribeFile } = require('../src/voice-transcript/run');

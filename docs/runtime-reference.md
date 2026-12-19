@@ -1684,10 +1684,13 @@ is `town-hall` and the reply says voice messages are not turned into text in Tow
 moment, so a note first answered with `no-speech-engine` can get a later record that says `town-hall`.
 Either way it gets no second reply and reaches no session.
 
-The Gateway transcribes one recording at a time, in arrival order, outside every intake queue. The
-acknowledgment watch's check reads the accepted voice messages that have no final result, and the
-recording's deadline covers its wait in that line, the download, both programs and the wait for the
-first try of its quote. The audio is read
+The Gateway transcribes one recording at a time, in arrival order, outside every intake queue. A
+check reads the accepted voice messages that have no final result. Intake runs one as soon as it
+saves a voice message that waits for its result, the acknowledgment watch runs one on each pass, and
+the line keeps one timer of its own for the earliest deadline of a recording still waiting its turn,
+so a recording ends by its deadline even when no change in the store's folder is ever reported. A
+Gateway stop clears that timer. The recording's deadline covers its wait in that line, the download,
+both programs and the wait for the first try of its quote. The audio is read
 from `cdn.discordapp.com` or `media.discordapp.net` only, with no redirect, the declared size checked
 against the bytes read and at most 8 MiB, into a private temporary folder removed on every exit. The
 decoder turns it into 16 kHz mono WAV and the speech program reads that with the model and, when one

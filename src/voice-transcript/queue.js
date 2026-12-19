@@ -36,6 +36,18 @@ function createVoiceTranscriber({ state, rest, controllers, track, stopping, quo
   const saving = new Set();
   let active = null;
   let firstCheck = true;
+  let wake = null;
+  let wakeAt = Infinity;
+  const clearWake = () => { clearTimeout(wake); wake = null; wakeAt = Infinity; };
+
+  // A note waiting its turn ends by its own deadline even when nothing else calls check.
+  function wakeBy(at) {
+    if (at === null || at >= wakeAt || stopping()) return;
+    clearWake();
+    wakeAt = at;
+    wake = scheduleTimeout('voice queue deadline check', () => { clearWake(); check(); }, Math.max(0, at - Date.now()), logger);
+    wake.unref?.();
+  }
 
   // A save that fails, as when another process holds the store past its busy wait, is tried again a few times while
   // the next check leaves the note alone. After the last try the next check finds the note with no result.
@@ -108,6 +120,12 @@ function createVoiceTranscriber({ state, rest, controllers, track, stopping, quo
 
   // Returns when the next check is due: the earliest deadline of a recording still waiting its turn.
   function check(now = Date.now()) {
+    const due = nextDue(now);
+    wakeBy(due);
+    return due;
+  }
+
+  function nextDue(now) {
     let pending;
     try { pending = pendingVoiceMessages(state, MESSAGE_STATES.ACCEPTED); }
     catch (error) {
@@ -132,7 +150,7 @@ function createVoiceTranscriber({ state, rest, controllers, track, stopping, quo
     return Number.isFinite(next) ? next : null;
   }
 
-  return { check };
+  return { check, stop: clearWake };
 }
 
 module.exports = { createVoiceTranscriber };

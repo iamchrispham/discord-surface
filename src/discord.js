@@ -480,6 +480,7 @@ class DiscordGateway {
         this.notSubmittedFollowUp.noteLaunched(messageId);
         this.pickupOverdueReply.noteHandOver(messageId);
       },
+      onVoiceAccepted: () => { if (!this.stopping) this.voiceTranscriber.check(); },
       courierRoute: courierRoute || recoveryOptions.courierRoute || null,
       observeOptions: {
         ...observeOptions,
