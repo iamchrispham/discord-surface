@@ -1769,8 +1769,10 @@ and each attempt records the quote's number of parts. A quote with a part posted
 its last part is followed by one plain line with its own attempts, the plain reply's tries and a nonce
 after the quote's: when the note's final result is not a text, as when a restart comes after its
 deadline, that line is the plain reply for the result, and when a later part of a handed-over note's
-quote runs out of tries it is "The rest of this transcript could not be posted." After a whole quote,
-or one with no part posted, nothing more is posted.
+quote runs out of tries it is "The rest of this transcript could not be posted." Only refusals Discord
+confirmed count toward those tries: a try still pending, or one whose outcome is unknown, may have
+posted, so it ends the quote with no line, as an unknown outcome ends any reply. After a whole quote,
+one with no part posted, or one saved before quotes recorded their parts, nothing more is posted.
 The parts are tried in order, and the `text` result, which lets the hand-over run, is saved once the
 first try of each part has ended or at the first part that is not posted, or when the deadline
 passes, whichever comes first. A later recording's programs do not wait for that quote, and the

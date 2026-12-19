@@ -48,7 +48,8 @@ const attempted = receipt => receipt.kind === VOICE_REPLY_RECEIPTS.ATTEMPT;
 
 // A quote's attempts carry its number of parts. Once a quote with a part posted stops short of its last part, because the
 // note ended with no text or a later part ran out of tries, a plain line counts only the receipts after the quote's, with
-// nonces after the quote's. After a whole quote, or one with nothing posted, nothing changes.
+// nonces after the quote's. After a whole quote, or one with nothing posted, nothing changes. Only confirmed refusals run a
+// later part out of tries: a try still pending or with an unknown outcome may have posted, so it ends the quote with no line.
 function plainAfterQuote(replies, refusal) {
   const last = replies.findLastIndex(receipt => attempted(receipt) && Number.isInteger(detailOf(receipt)?.parts));
   if (last < 0) return null;
@@ -57,7 +58,8 @@ function plainAfterQuote(replies, refusal) {
   const sent = quote.filter(posted).length;
   const { parts } = detailOf(replies[last]);
   const rest = refusal.result === VOICE_RESULTS.TEXT;
-  if (sent === 0 || sent >= parts || (rest && quote.filter(attempted).length - sent < VOICE_REPLY_TRIES)) return null;
+  if (sent === 0 || sent >= parts) return null;
+  if (rest && (!notPosted(quote.at(-1)) || quote.filter(notPosted).length < VOICE_REPLY_TRIES)) return null;
   return { own: replies.slice(end), offset: parts, rest };
 }
 

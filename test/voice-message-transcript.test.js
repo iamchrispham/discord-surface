@@ -1072,6 +1072,66 @@ test('a handed-over note whose second quote part runs out of tries gets one plai
     assert.deepEqual([posts.at(-1).flags, new Set(posts.map(post => post.nonce)).size, f.offered()], [undefined, 3, ['102']]);
   });
 
+const QUOTE_REST = 'The rest of this transcript could not be posted.';
+const laterPart = body => body.content.startsWith('> word');
+const replyOutcomes = state => state.db.prepare("SELECT detail FROM receipts WHERE kind='voice-message-reply-outcome' ORDER BY id")
+  .all().map(row => JSON.parse(row.detail));
+
+async function handedOverLongNote(t, respond) {
+  const f = await gatewayFixture(t, { program: 'long', respond });
+  const voice = discordMessage(f.library, f.parent, '102');
+  await f.send(voice);
+  await f.finished('102');
+  await f.ack('102');
+  f.pages.set(PARENT, [voice]);
+  return f;
+}
+
+test('a second quote part whose fifth try may have posted, its response lost, gets no plain line, as for any unknown outcome',
+  { timeout: 60000 }, async t => {
+    let tries = 0;
+    const f = await handedOverLongNote(t, body => {
+      if (!laterPart(body)) return null;
+      if (++tries < 5) return { ok: false, status: 403 };
+      return { ok: true, status: 200, json: async () => { throw new Error('response lost'); } };
+    });
+    await f.advance(f.at() + 540);
+    assert.deepEqual([tries, f.repliesTo('102').filter(content => content === QUOTE_REST), replyOutcomes(f.state).at(-1).outcome],
+      [5, [], 'unknown']);
+  });
+
+test('a second Gateway on the same store during a pending fifth try posts no plain line, and the fifth try\'s post is recorded',
+  { timeout: 60000 }, async t => {
+    let tries = 0;
+    let answerFifth;
+    const fifth = new Promise(resolve => { answerFifth = resolve; });
+    const f = await handedOverLongNote(t, body => {
+      if (!laterPart(body)) return null;
+      return ++tries === 5 ? fifth : { ok: false, status: 403 };
+    });
+    await f.advance(f.at() + 245);
+    assert.equal(tries, 5);
+    const state = new SurfaceState(path.join(f.dir, 'surface.sqlite'));
+    const client = Object.assign(new EventEmitter(), { user: f.client.user, rest: f.client.rest, channels: f.client.channels,
+      async login() {}, async destroy() {} });
+    const second = new DiscordGateway({ state, stateDir: f.dir, client, providers: f.gateway.providers, fetchHistory: f.gateway.fetchHistory,
+      recoveryOptions: { ordinaryNativePreflight: f.gateway.ordinaryNativePreflight } });
+    try {
+      await second.start(path.join(f.dir, 'discord.secret'));
+      assert.equal(second.canSendDeliveryNotice(), true);
+      await second.acknowledgments.drain();
+      await f.advance(f.at() + 2);
+      answerFifth(okResponse('fifth-part'));
+      await f.advance(f.at() + 7);
+      assert.deepEqual([f.repliesTo('102').filter(content => content === QUOTE_REST),
+        replyOutcomes(state).some(detail => detail.replyMessageId === 'fifth-part')], [[], true]);
+    } finally {
+      answerFifth(okResponse('fifth-part'));
+      await second.stop();
+      state.close();
+    }
+  });
+
 test('a read by id held by a rate limit past its note\'s deadline does not hold the next note', { timeout: 60000 }, async t => {
   const f = await gatewayFixture(t, { program: 'hangOnce' });
   const first = discordMessage(f.library, f.parent, '102');
