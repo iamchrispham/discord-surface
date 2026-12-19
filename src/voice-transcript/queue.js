@@ -18,6 +18,8 @@ const CHECK_RETRY_MS = 60_000;
 const SAVE_TRIES = 3;
 const SAVE_RETRY_MS = 2000;
 const OUT_OF_TIME = Symbol('voice transcription deadline');
+// Node runs a setTimeout longer than this after 1 ms.
+const MAX_TIMER_MS = 2 ** 31 - 1;
 const errorText = error => caughtText(error).slice(0, 200);
 
 // A stored audio link is signed and expires, so a recording taken in before this Gateway started is read again by id.
@@ -31,7 +33,7 @@ async function readAudioAgain(rest, job, signal) {
 // One recording at a time for the whole Gateway, in arrival order. Each message's absolute deadline covers its wait,
 // the read, the download and both programs, and a stop ends the job with no result, so the message stays waiting. A
 // text is saved only once the first try of every part of its quote has ended, so the quote comes before the hand-over.
-function createVoiceTranscriber({ state, rest, controllers, track, stopping, quote, onResult, logger = () => {} }) {
+function createVoiceTranscriber({ state, rest, controllers, track, stopping, watching, quote, onResult, logger = () => {} }) {
   const queued = new Map();
   const saving = new Set();
   let active = null;
@@ -39,13 +41,16 @@ function createVoiceTranscriber({ state, rest, controllers, track, stopping, quo
   let wake = null;
   let wakeAt = Infinity;
   const clearWake = () => { clearTimeout(wake); wake = null; wakeAt = Infinity; };
+  // Intake and the timer below start work only while the acknowledgment watch, whose pass also checks, is running.
+  const nudge = () => { if (watching() && !stopping()) check(); };
 
   // A note waiting its turn ends by its own deadline even when nothing else calls check.
   function wakeBy(at) {
     if (at === null || at >= wakeAt || stopping()) return;
     clearWake();
     wakeAt = at;
-    wake = scheduleTimeout('voice queue deadline check', () => { clearWake(); check(); }, Math.max(0, at - Date.now()), logger);
+    const delay = Math.min(MAX_TIMER_MS, Math.max(0, at - Date.now()));
+    wake = scheduleTimeout('voice queue deadline check', () => { clearWake(); nudge(); }, delay, logger);
     wake.unref?.();
   }
 
@@ -150,7 +155,7 @@ function createVoiceTranscriber({ state, rest, controllers, track, stopping, quo
     return Number.isFinite(next) ? next : null;
   }
 
-  return { check, stop: clearWake };
+  return { check, nudge, stop: clearWake };
 }
 
 module.exports = { createVoiceTranscriber };

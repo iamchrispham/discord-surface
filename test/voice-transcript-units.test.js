@@ -12,6 +12,7 @@ const prompts = require('../dist/native/prompts.js');
 const { voiceTranscriptQuote } = require('../src/voice-transcript/quote');
 const { recordVoiceTranscript, readVoiceTranscript } = require('../src/voice-transcript/store');
 const { readySpeechEngine } = require('../src/voice-transcript/engine');
+const { createVoiceTranscriber } = require('../src/voice-transcript/queue');
 
 const AUDIO = { url: 'https://cdn.discordapp.com/attachments/101/7001/voice-message.ogg', filename: 'voice-message.ogg',
   contentType: 'audio/ogg', size: 48213 };
@@ -239,3 +240,35 @@ test('a speech path flag given a path saves it, a relative one from the working 
     assert.equal(configure(...speechFlags(withoutVad)).status, 0);
     assert.deepEqual(Object.keys(JSON.parse(saved())), ['timeLimitSecs', 'maxRecordingSecs', 'decoder', 'program', 'model', 'prompt']);
   });
+
+test('a waiting note due more than 24.8 days out gets a timer Node can hold, not one that fires at once and repeats', async t => {
+  const overflows = [];
+  const onWarning = warning => { if (warning.name === 'TimeoutOverflowWarning') overflows.push(warning.message); };
+  process.on('warning', onWarning);
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const now = Date.now();
+  const note = (id, dueIn) => ({ id, channelId: '101', attachments: '[]', deadlineAt: now + dueIn });
+  let rows = [note('102', 45_000)];
+  const controllers = new Set();
+  const jobs = [];
+  let stopped = false;
+  // The first note's read by id never answers, so it holds the line while the second waits its turn.
+  const queue = createVoiceTranscriber({ state: { speechEngine: {}, db: { prepare: () => ({ all: () => rows }) } }, controllers,
+    rest: () => ({ get: async () => { await held; throw new Error('offline'); } }), track: work => jobs.push(work),
+    stopping: () => stopped, watching: () => true, quote: () => assert.fail('quoted'), onResult: () => assert.fail('saved') });
+  t.after(async () => {
+    stopped = true;
+    queue.stop();
+    for (const controller of controllers) controller.abort();
+    release();
+    await Promise.all(jobs);
+    process.off('warning', onWarning);
+  });
+  queue.check();
+  queue.stop();
+  rows = [...rows, note('103', 25 * 86_400_000)];
+  assert.equal(queue.check(), now + 25 * 86_400_000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(overflows, []);
+});

@@ -480,7 +480,7 @@ class DiscordGateway {
         this.notSubmittedFollowUp.noteLaunched(messageId);
         this.pickupOverdueReply.noteHandOver(messageId);
       },
-      onVoiceAccepted: () => { if (!this.stopping) this.voiceTranscriber.check(); },
+      onVoiceAccepted: () => this.voiceTranscriber.nudge(),
       courierRoute: courierRoute || recoveryOptions.courierRoute || null,
       observeOptions: {
         ...observeOptions,
@@ -537,6 +537,7 @@ class DiscordGateway {
         work.finally(() => this.inFlight.delete(work));
       },
       stopping: () => this.stopping,
+      watching: () => this.acknowledgments !== null,
       quote: (job, text) => this.voiceMessageReply.postFirst({ discordId: job.id, channelId: job.channelId,
         deliveryChannelId: job.deliveryChannelId, result: VOICE_RESULTS.TEXT, text, refusedAt: Date.now() }),
       // The plain reply is started before the pass that hands the message over or lets later ones go.

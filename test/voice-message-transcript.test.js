@@ -116,9 +116,10 @@ const textMessage = (library, channel, id) => discordMessage(library, channel, i
 let postId = 0n;
 const snowflakeResponse = () => okResponse(String(BigInt(discordIdAt(START)) + 1000n + (++postId)));
 
-// `quiet` gives the store's folder a watch that never reports a change, and no test step drains it.
+// `quiet` gives the store's folder a watch that never reports a change, and settle does not drain it. `slowThread` holds the
+// startup read of the thread's history until note 102 has a result, if its transcript has started by then.
 async function gatewayFixture(t, { program = 'text', engine = true, missing = false, town = false, startAt = 0, history = [],
-  timeLimitSecs, respond = null, vad = null, quiet = false } = {}) {
+  timeLimitSecs, respond = null, vad = null, quiet = false, slowThread = false } = {}) {
   if (quiet) t.mock.method(fs, 'watch', () => Object.assign(new EventEmitter(), { close() {} }));
   t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: START });
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-transcript-849-'));
@@ -248,7 +249,17 @@ async function gatewayFixture(t, { program = 'text', engine = true, missing = fa
   const create = () => new DiscordGateway({ state, stateDir: dir, client, logger: line => logs.push(String(line)), providers: { claude },
     observeOptions: { timeoutMs: 120000 },
     recoveryOptions: { ordinaryNativePreflight: binding => identify(binding.endpoint, binding) },
-    fetchHistory: async (target, { after }) => (pages.get(target.id) ?? []).filter(m => !after || BigInt(m.id) > BigInt(after))
+    fetchHistory: async (target, { after }) => {
+      if (slowThread && target.id === THREAD) {
+        await flush();
+        if (audioReads.length || restReads.length) {
+          await until(() => state.db.prepare("SELECT 1 FROM receipts WHERE kind='voice-transcript' AND discord_id='102'").get(),
+            'the result of 102 during startup');
+        }
+        timeline.push('thread history returned');
+      }
+      return (pages.get(target.id) ?? []).filter(m => !after || BigInt(m.id) > BigInt(after));
+    }
   });
   gateway = create();
   await gateway.start(secretFile);
@@ -833,6 +844,16 @@ test('notes waiting behind a running one end at their own deadlines, the earlies
       [plainReply('the speech engine took too long')]]);
     assert.equal(f.engineLog().match(/start/g).length, 1, 'a waiting note was started');
     await f.advance(52);
+  });
+
+test('a note read by the startup catch-up is quoted before it is handed over while the thread\'s history is still loading',
+  { timeout: 60000 }, async t => {
+    const f = await gatewayFixture(t, { history: [(library, channel) => discordMessage(library, channel, '102')], slowThread: true,
+      quiet: true });
+    await f.advance(1);
+    await f.finished('102');
+    await f.advance(6);
+    assert.deepEqual(f.timeline, ['thread history returned', 'post 102', 'offer 102']);
   });
 
 test('a Gateway stopped while a note waits its turn saves nothing for either note after the stop', { timeout: 60000 }, async t => {
