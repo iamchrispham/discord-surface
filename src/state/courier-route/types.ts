@@ -157,6 +157,7 @@ export interface CourierRecoveryResult {
   attemptId: string;
   retired: boolean;
   duplicate: boolean;
+  released?: boolean;
 }
 
 export interface CourierDeliveryStatusRow {

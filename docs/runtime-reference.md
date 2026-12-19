@@ -666,6 +666,23 @@ with no native acknowledgment, no forwarding claim and no dispatch claimed after
 refuses a guard record without its complete marker. The Gateway then delivers the message through
 the parent session.
 
+A signed watcher notice whose courier attempt was retired, by courier recovery or by
+`recover --message-id <id> --resolution not_submitted`, can only be sent again over the courier
+route it was signed for. When that route is registered again at a new generation, whether
+replaced or reactivated, or is revoked, the notice can never be sent and holds its session, since a
+revoked route only becomes active again at a higher generation. `status` lists it as
+`not_submitted` with the courier recovery command, and `courierDeliveries` gives its latest
+attempt the reason `release_required`. That command then releases the notice: it records the
+not-executed disposition with the notice's native session, its generation, the retired attempt
+and its route, and the notice becomes `rejected`. The notice and every receipt stay, it is never
+sent again, and the session's later messages go ahead. A repeat reports `duplicate` and writes
+nothing. The command releases nothing while the notice is being dispatched or has a native
+acknowledgment or a forwarding claim. Where `courierDeliveries` gives a notice's latest attempt the
+reason `eligible`, the command takes two runs: the first retires the attempt, `status` then names
+the same command, and the second releases the notice. An `uncertain` notice is first resolved with
+the command `status` names: `--resolution not_submitted` retires its attempt, and one run of the
+courier command then releases it.
+
 The courier's forwarding prompt has it run `courier-input`, which prints the exact persisted input
 of its attempt. The command reads the store in a child process. When that read has not finished
 after 15 seconds, the command kills the child, prints
@@ -1684,10 +1701,19 @@ is `town-hall` and the reply says voice messages are not turned into text in Tow
 moment, so a note first answered with `no-speech-engine` can get a later record that says `town-hall`.
 Either way it gets no second reply and reaches no session.
 
-The Gateway transcribes one recording at a time, in arrival order, outside every intake queue. The
-acknowledgment watch's check reads the accepted voice messages that have no final result, and the
-recording's deadline covers its wait in that line, the download, both programs and the wait for the
-first try of its quote. The audio is read
+The Gateway transcribes one recording at a time, in arrival order, outside every intake queue. A
+check reads the accepted voice messages that have no final result. The acknowledgment watch runs one
+on each pass. While that watch runs, which is from the end of startup until a stop, and the Gateway
+can post, intake also runs one as soon as it saves a voice message that waits for its result, and
+the line keeps one timer of its own for the earliest deadline of a recording still waiting its turn,
+so a recording ends by its deadline even when no change in the store's folder is ever reported. A
+voice message taken in while the Gateway cannot post, as by the startup catch-up or during a
+reconnect, waits for the watch's next pass or for the check the Gateway runs once it can post again,
+so its quote can be posted before it is handed over. During a reconnect the timer runs no check, so
+a recording that waits its turn past its deadline then ends out of time, with no download, when the
+recording ahead of it ends or at one of those two checks, whichever comes first.
+A Gateway stop clears that timer. The recording's deadline covers its wait in that line, the download,
+both programs and the wait for the first try of its quote. The audio is read
 from `cdn.discordapp.com` or `media.discordapp.net` only, with no redirect, the declared size checked
 against the bytes read and at most 8 MiB, into a private temporary folder removed on every exit. The
 decoder turns it into 16 kHz mono WAV and the speech program reads that with the model and, when one
