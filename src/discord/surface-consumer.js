@@ -21,6 +21,7 @@ const { createReplyDelivery } = require('./reply-delivery');
 const { caughtError } = require('./recovery-fetch');
 const { notSubmittedRow } = require('./not-submitted-follow-up');
 const { MESSAGE_SET_ASIDE, readMessageForWork, logSetAsideMessage } = require('../state/unreadable-message');
+const { awaitsVoiceTranscript } = require('../voice-transcript/store');
 
 function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDiscordIds, bindingIdentityMatches, eventToInput, classifyReplyError }) {
   const { state, stateDir = path.dirname(state.dbPath), providers, sendReply, sendTransportReceipt, prepareReply, trackReceipt, observeOptions: observerOptions = {},
@@ -29,7 +30,7 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
     observeOperatorTownHallEcho = null, holdsDispatch = null,
     onUnrecordedReply = null, onNotSubmitted = null, onUncertain = null, waitingForRefusalRetry = null,
     onUnsettledHold = null, cancelUnsettledHold = null, onSettledPredecessor = null, canRecoverResends, heldAfterLaunchFailure = null,
-    onLaunched = null } = options;
+    onLaunched = null, onVoiceAccepted = null } = options;
   const transcriptSearch = observerOptions.transcriptSearch || new TranscriptSearch({
     onMissing: (key, fact) => writeMissingTranscript(state, key, fact), logger: observerOptions.logger
   });
@@ -507,6 +508,9 @@ function createSurfaceConsumer(options, { recoveryError, recoveryKind, compareDi
 
   function reportIntake(intake) {
     logSetAsideMessage(intake, observeOptions.logger);
+    if (intake?.accepted && awaitsVoiceTranscript(intake.message)) {
+      try { onVoiceAccepted?.(); } catch {}
+    }
     return intake;
   }
 

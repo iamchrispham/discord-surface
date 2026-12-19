@@ -1701,10 +1701,19 @@ is `town-hall` and the reply says voice messages are not turned into text in Tow
 moment, so a note first answered with `no-speech-engine` can get a later record that says `town-hall`.
 Either way it gets no second reply and reaches no session.
 
-The Gateway transcribes one recording at a time, in arrival order, outside every intake queue. The
-acknowledgment watch's check reads the accepted voice messages that have no final result, and the
-recording's deadline covers its wait in that line, the download, both programs and the wait for the
-first try of its quote. The audio is read
+The Gateway transcribes one recording at a time, in arrival order, outside every intake queue. A
+check reads the accepted voice messages that have no final result. The acknowledgment watch runs one
+on each pass. While that watch runs, which is from the end of startup until a stop, and the Gateway
+can post, intake also runs one as soon as it saves a voice message that waits for its result, and
+the line keeps one timer of its own for the earliest deadline of a recording still waiting its turn,
+so a recording ends by its deadline even when no change in the store's folder is ever reported. A
+voice message taken in while the Gateway cannot post, as by the startup catch-up or during a
+reconnect, waits for the watch's next pass or for the check the Gateway runs once it can post again,
+so its quote can be posted before it is handed over. During a reconnect the timer runs no check, so
+a recording that waits its turn past its deadline then ends out of time, with no download, when the
+recording ahead of it ends or at one of those two checks, whichever comes first.
+A Gateway stop clears that timer. The recording's deadline covers its wait in that line, the download,
+both programs and the wait for the first try of its quote. The audio is read
 from `cdn.discordapp.com` or `media.discordapp.net` only, with no redirect, the declared size checked
 against the bytes read and at most 8 MiB, into a private temporary folder removed on every exit. The
 decoder turns it into 16 kHz mono WAV and the speech program reads that with the model and, when one

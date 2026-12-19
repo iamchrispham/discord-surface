@@ -262,6 +262,7 @@ function createGatewayLifecycleHandlers({
     this.stopping = true;
     this.connectionReport.clear();
     this.consumer.stopTranscriptSearch();
+    this.voiceTranscriber.stop();
     this.started = false;
     this.setTransportReady(false);
     this.resolveInteractionRecovery(false);

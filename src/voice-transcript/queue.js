@@ -18,6 +18,8 @@ const CHECK_RETRY_MS = 60_000;
 const SAVE_TRIES = 3;
 const SAVE_RETRY_MS = 2000;
 const OUT_OF_TIME = Symbol('voice transcription deadline');
+// Node runs a setTimeout longer than this after 1 ms.
+const MAX_TIMER_MS = 2 ** 31 - 1;
 const errorText = error => caughtText(error).slice(0, 200);
 
 // A stored audio link is signed and expires, so a recording taken in before this Gateway started is read again by id.
@@ -31,11 +33,28 @@ async function readAudioAgain(rest, job, signal) {
 // One recording at a time for the whole Gateway, in arrival order. Each message's absolute deadline covers its wait,
 // the read, the download and both programs, and a stop ends the job with no result, so the message stays waiting. A
 // text is saved only once the first try of every part of its quote has ended, so the quote comes before the hand-over.
-function createVoiceTranscriber({ state, rest, controllers, track, stopping, quote, onResult, logger = () => {} }) {
+function createVoiceTranscriber({ state, rest, controllers, track, stopping, watching, canPost, quote, onResult,
+  logger = () => {} }) {
   const queued = new Map();
   const saving = new Set();
   let active = null;
   let firstCheck = true;
+  let wake = null;
+  let wakeAt = Infinity;
+  const clearWake = () => { clearTimeout(wake); wake = null; wakeAt = Infinity; };
+  // Intake and the timer below start work only while the acknowledgment watch, whose pass also checks, is running and
+  // a quote can be posted, so a transcript they start is quoted before its hand-over.
+  const nudge = () => { if (watching() && canPost() && !stopping()) check(); };
+
+  // A note waiting its turn ends by its own deadline even when nothing else calls check.
+  function wakeBy(at) {
+    if (at === null || at >= wakeAt || stopping()) return;
+    clearWake();
+    wakeAt = at;
+    const delay = Math.min(MAX_TIMER_MS, Math.max(0, at - Date.now()));
+    wake = scheduleTimeout('voice queue deadline check', () => { clearWake(); nudge(); }, delay, logger);
+    wake.unref?.();
+  }
 
   // A save that fails, as when another process holds the store past its busy wait, is tried again a few times while
   // the next check leaves the note alone. After the last try the next check finds the note with no result.
@@ -97,6 +116,11 @@ function createVoiceTranscriber({ state, rest, controllers, track, stopping, quo
     const [job] = queued.values();
     if (!job) return;
     queued.delete(job.id);
+    // A note that waited past its deadline ends out of time without a read, as a check would end it.
+    if (Date.now() >= job.deadlineAt) {
+      finish(job, { result: VOICE_RESULTS.OUT_OF_TIME });
+      return pump();
+    }
     active = job;
     const work = run(job).catch(error => logger(`Voice message ${job.id} transcription failed: ${errorText(error)}`))
       .finally(() => {
@@ -108,6 +132,12 @@ function createVoiceTranscriber({ state, rest, controllers, track, stopping, quo
 
   // Returns when the next check is due: the earliest deadline of a recording still waiting its turn.
   function check(now = Date.now()) {
+    const due = nextDue(now);
+    wakeBy(due);
+    return due;
+  }
+
+  function nextDue(now) {
     let pending;
     try { pending = pendingVoiceMessages(state, MESSAGE_STATES.ACCEPTED); }
     catch (error) {
@@ -132,7 +162,7 @@ function createVoiceTranscriber({ state, rest, controllers, track, stopping, quo
     return Number.isFinite(next) ? next : null;
   }
 
-  return { check };
+  return { check, nudge, stop: clearWake };
 }
 
 module.exports = { createVoiceTranscriber };
