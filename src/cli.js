@@ -274,7 +274,7 @@ function printUsage(command) {
   let usage = GENERAL_USAGE;
   if (command === 'mcp') usage = 'Usage: discord-surface mcp --provider codex|claude [--state-dir DIR] [--db FILE]\n\nRuns authenticated peer tools over stdio. Native caller identity must be available.\n';
   if (command === 'peer-result') usage = 'Usage: discord-surface peer-result --provider codex|claude --correlation-id ID [--state-dir DIR] [--db FILE]\n\nInspect the current native caller\'s correlated replies without acknowledging or completing custody.\n';
-  if (command === 'configure') usage = 'Usage: discord-surface configure --operator-id ID --guild-id ID --secret-file FILE [--codex-category-id ID] [--claude-category-id ID] [--town-hall-channel-id ID|none] [--decision-research-button on|off] [--speech-decoder FILE --speech-program FILE --speech-model FILE [--speech-prompt-file FILE] [--speech-time-limit SECONDS] [--speech-max-seconds SECONDS] | --speech-engine none] [--state-dir DIR] [--db FILE]\n';
+  if (command === 'configure') usage = 'Usage: discord-surface configure --operator-id ID --guild-id ID --secret-file FILE [--codex-category-id ID] [--claude-category-id ID] [--town-hall-channel-id ID|none] [--decision-research-button on|off] [--speech-decoder FILE --speech-program FILE --speech-model FILE [--speech-prompt-file FILE] [--speech-vad-model FILE] [--speech-time-limit SECONDS] [--speech-max-seconds SECONDS] | --speech-engine none] [--state-dir DIR] [--db FILE]\n';
   if (command === 'agent-send') usage = AGENT_SEND_USAGE;
   if (['town-hall-send', 'town-hall-status', 'town-hall-withdraw'].includes(command)) {
     const caller = '--provider PROVIDER --channel-id PARENT_ID --agent-thread-id THREAD_ID --native-id UUID --generation NUMBER';

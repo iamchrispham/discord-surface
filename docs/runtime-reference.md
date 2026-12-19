@@ -1665,7 +1665,8 @@ anyone else or from a bot is refused as before, with no reply.
 
 The paragraph above is the behaviour while no speech engine is set up. The `speechEngine` key of
 the `config` table, written by `configure --speech-decoder FILE --speech-program FILE --speech-model
-FILE [--speech-prompt-file FILE] [--speech-time-limit SECONDS] [--speech-max-seconds SECONDS]` and
+FILE [--speech-prompt-file FILE] [--speech-vad-model FILE] [--speech-time-limit SECONDS]
+[--speech-max-seconds SECONDS]` and
 removed by `--speech-engine none`, names the engine as JSON. The time limit defaults to 45 seconds
 and the longest recording to 300. The Gateway reads the section when it starts. A section that is
 missing, or that names a file that does not exist then, sets up no engine, and the Gateway logs which
@@ -1691,6 +1692,9 @@ from `cdn.discordapp.com` or `media.discordapp.net` only, with no redirect, the 
 against the bytes read and at most 8 MiB, into a private temporary folder removed on every exit. The
 decoder turns it into 16 kHz mono WAV and the speech program reads that with the model and, when one
 is named, the first 4096 bytes of the prompt file, with `-sns` so it prints no non-speech tokens.
+When the section names `vadModel`, the arguments gain `--vad -vm FILE -vt 0.2 -vp 400` right after
+`-sns`, so the program drops the parts with no speech before it makes the text; without it the
+argument list is unchanged. Like the prompt file, that file is checked when the Gateway starts.
 Each runs as a child process started from its configured path with an argument list, never through a
 shell, with only the search path, home, temporary folder and locale variables of the Gateway's
 environment. Only the job's own signal ends it early: SIGTERM at the deadline or when the Gateway
