@@ -29,7 +29,7 @@ const VERDICTS = Object.freeze({
 });
 const SIGNAL_EXIT_CODES = Object.freeze({ SIGINT: 130, SIGTERM: 143 });
 const USAGE = 'Usage: node scripts/speech-measure.js --speech-decoder FILE --speech-program FILE --speech-model FILE ' +
-  '[--speech-prompt-file FILE] [--clip FILE]...\n';
+  '[--speech-prompt-file FILE] [--speech-vad-model FILE] [--clip FILE]...\n';
 
 function timed(file, args, signal) {
   const start = process.hrtime.bigint();
@@ -85,6 +85,7 @@ async function measure({ engine, clips = [], say = SAY, tmpdir = os.tmpdir(), si
     // One run gives both the text and the Gateway's reading of it, since the program can answer silence differently each time.
     const { result, text } = await run.transcribeFile(engine, runner, signal);
     return { platform: `${process.platform} ${os.arch()}`, model: path.basename(engine.model),
+      vad: engine.vadModel ? path.basename(engine.vadModel) : 'off',
       audio: generated ? 'generated with the system voice' : 'clips given with --clip', runs, names,
       silence: { audioSecs: SILENCE_SECONDS, text, result } };
   } finally {
@@ -95,7 +96,7 @@ async function measure({ engine, clips = [], say = SAY, tmpdir = os.tmpdir(), si
 const seconds = value => `${value.toFixed(2)} s`;
 
 function formatReport(report) {
-  const lines = [`platform ${report.platform}, model ${report.model}, audio ${report.audio}`];
+  const lines = [`platform ${report.platform}, model ${report.model}, voice detection ${report.vad}, audio ${report.audio}`];
   for (const item of report.runs) {
     lines.push(`${item.run} run, ${item.clip}, ${seconds(item.audioSecs)} of audio: decoder ${seconds(item.decodeSecs)}, ` +
       `speech program ${seconds(item.speechSecs)}`);
@@ -126,13 +127,14 @@ async function main(argv) {
   let values;
   try {
     ({ values } = parseArgs({ args: argv, options: { 'speech-decoder': flag, 'speech-program': flag, 'speech-model': flag,
-      'speech-prompt-file': flag, clip: { type: 'string', multiple: true } } }));
+      'speech-prompt-file': flag, 'speech-vad-model': flag, clip: { type: 'string', multiple: true } } }));
   } catch (error) {
     process.stderr.write(`${error.message}\n${USAGE}`);
     return 2;
   }
-  const given = ['speech-decoder', 'speech-program', 'speech-model', 'speech-prompt-file'].map(name => values[name] && path.resolve(values[name]));
-  const [decoder, program, model, prompt] = given;
+  const given = ['speech-decoder', 'speech-program', 'speech-model', 'speech-prompt-file', 'speech-vad-model']
+    .map(name => values[name] && path.resolve(values[name]));
+  const [decoder, program, model, prompt, vadModel] = given;
   if (!decoder || !program || !model) {
     process.stderr.write(USAGE);
     return 2;
@@ -147,7 +149,7 @@ async function main(argv) {
   const handlers = Object.keys(SIGNAL_EXIT_CODES).map(name => [name, () => controller.abort(name)]);
   for (const [name, handler] of handlers) process.once(name, handler);
   try {
-    process.stdout.write(`${formatReport(await measure({ engine: { decoder, program, model, prompt }, clips, signal: controller.signal }))}\n`);
+    process.stdout.write(`${formatReport(await measure({ engine: { decoder, program, model, prompt, vadModel }, clips, signal: controller.signal }))}\n`);
     return 0;
   } catch (error) {
     process.stderr.write(`${controller.signal.aborted ? 'the measurement was stopped' : error.message}\n`);

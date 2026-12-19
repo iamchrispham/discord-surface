@@ -25,7 +25,7 @@ if (heard === 'SILENCE') {
 } else process.stdout.write(\` \${heard}\${args.includes('--prompt') ? ' (with names)' : ''}\\n\`);`
 };
 
-function fixture(t, { prompt = true, names: listed = 'Ada, Grace\nLinus\n' } = {}) {
+function fixture(t, { prompt = true, names: listed = 'Ada, Grace\nLinus\n', vad = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'speech-measure-872-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const log = path.join(dir, 'calls.log');
@@ -45,7 +45,8 @@ function fixture(t, { prompt = true, names: listed = 'Ada, Grace\nLinus\n' } = {
   fs.mkdirSync(work);
   return {
     dir, work, say: standIn('say'), silenceAnswers: () => fs.readFileSync(`${log}.silence`, 'utf8').length,
-    engine: { decoder: standIn('decoder'), program: standIn('program'), model, ...(prompt ? { prompt: names } : {}) },
+    engine: { decoder: standIn('decoder'), program: standIn('program'), model, ...(prompt ? { prompt: names } : {}),
+      ...(vad ? { vadModel: path.join(dir, 'ggml-silero-v5.1.2.bin') } : {}) },
     calls: name => fs.readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line)).filter(([tool]) => tool === name).map(([, args]) => args)
   };
 }
@@ -60,8 +61,8 @@ function markBuilders(t) {
   });
 }
 
-test('generated speech runs through the runner\'s own argument lists and reports timing, names and silence', async t => {
-  const f = fixture(t);
+for (const vad of [false, true]) test(`generated speech${vad ? ' with voice detection' : ''} runs through the runner's own argument lists`, async t => {
+  const f = fixture(t, { vad });
   markBuilders(t);
   const report = await measure({ engine: f.engine, say: f.say, tmpdir: f.work });
   assert.deepEqual(fs.readdirSync(f.work), []);
@@ -92,6 +93,10 @@ test('generated speech runs through the runner\'s own argument lists and reports
     assert.deepEqual(args.slice(1), realSpeechArgs({ ...f.engine, prompt }, wav));
   }
   assert.equal(spoken.filter(args => !args.includes('--prompt')).length, 1, 'only the comparison runs without the names file');
+  const silent = f.calls('program').filter(args => args[0] !== SENTINEL);
+  assert.equal(silent.length, 1, 'the runner itself reads the silence once');
+  for (const args of [...spoken, ...silent]) assert.equal(args.includes('--vad') && args.includes(f.engine.vadModel), vad, args.join(' '));
+  assert.equal(report.vad, vad ? 'ggml-silero-v5.1.2.bin' : 'off');
 
   const lines = formatReport(report).split('\n');
   assert.equal(lines.length, 1 + 4 + 2 + 1);
