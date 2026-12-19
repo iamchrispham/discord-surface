@@ -15,7 +15,6 @@ const WRITE = 'write';
 const WAITS = new Set(['waitForRecoveryOperation', 'wait']);
 // Wait operations whose reads keep a signal of their own or are left running on purpose, one entry per operation.
 const OWN_SIGNAL_EXCEPTIONS = [
-  'src/cli/ticket-thread-operator.js', // its outcome handling reads state the operation keeps writing
   'src/discord/pending-reconciliation.js', // the reconciliation lookup keeps a late answer
   'src/discord/startup-thread-enrollment.js', // one active-thread listing is shared by waits and aborted at its deadline
   'src/discord/thread-enrollment.ts', // the lookup and the refused-thread reads take their attempt's signal
@@ -37,8 +36,7 @@ const SITES = {
   'src/cli/provision-commands.js': [NONE, NONE, NONE],
   'src/cli/ticket-thread-archive.js': [NONE, NONE, NONE],
   'src/cli/ticket-thread-commands.js': [HANDED, HANDED, HANDED, HANDED],
-  // Its outcome handling reads state the operation keeps writing after the wait gives up.
-  'src/cli/ticket-thread-operator.js': [NONE, NONE],
+  'src/cli/ticket-thread-operator.js': [HANDED, HANDED],
   'src/direct-post/delivery-identity.ts': [SIGNAL],
   'src/discord/board-refresh.ts': [SIGNAL],
   'src/discord/channel-provisioning.js': [WRITE, NONE, NONE],

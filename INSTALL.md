@@ -149,7 +149,9 @@ To turn voice messages off again, run `configure` with the guild, the operator, 
 
 The Gateway checks the three paths (and the prompt file, when named) when it starts. If one is missing, it logs `Speech engine is not set up: its <name> file does not exist` and answers every voice message as if no engine were set up. Restart the Gateway after changing the section.
 
-Recordings are read from Discord's own file hosts into a private temporary folder that is removed after each recording. They are never sent anywhere else. The text they become does leave the machine: it is posted in Discord as the quote and handed to the session, and so to the model that answers it.
+`--speech-vad-model FILE` is optional and turns on the speech program's own voice detection: the parts of a recording with no speech are dropped before the text is made, so a silent or noisy note comes back as silence and a long pause adds no words. The file is one of the whisper.cpp project's voice detection models, `ggml-silero-v5.1.2.bin` (885,098 bytes). It is checked when the Gateway starts, as the prompt file is, and like the prompt file it is kept by a `configure` with no speech flags and dropped by one that names the engine again without it. It has a cost: speech recorded very quietly, more than about 50 dB below full level, can lose its first word or come back as no speech, where the engine alone reads speech down to about 69 dB below full level. Normal speech was unchanged in the measurement.
+
+Recordings are read from Discord's own file hosts into a private temporary folder that is removed after each recording. They are never sent anywhere else. The text they become does leave the machine: it is posted in Discord as the quote and handed to the session, and so to the model that answers it. Measure the engine on the host before relying on it: names and numbers in the operator's voice, a silent clip, and how long a typical note takes against the time limit.
 
 ## Attach the existing native owner
 

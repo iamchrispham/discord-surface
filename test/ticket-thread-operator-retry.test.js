@@ -312,3 +312,130 @@ for (const [write, outcome] of [['PATCH', 'the thread may or may not be active']
     });
   }
 }
+
+const THREAD_ROUTE = discord.Routes.channel(THREAD);
+const THREAD_READ = `GET ${THREAD_ROUTE}`;
+const MEMBER_READ = `GET ${MEMBER_ROUTE}`;
+const REOPEN = `PATCH ${THREAD_ROUTE}`;
+const ADD = `PUT ${MEMBER_ROUTE}`;
+const AFTER_RETURN_MS = 3 * 60_000;
+const limitedFor = seconds => Response.json({ message: 'You are being rate limited.', retry_after: seconds, global: false },
+  { status: 429, headers: { 'Retry-After': String(seconds) } });
+const refusal = (status, code, message) => () => Response.json({ code, message }, { status });
+const unknownMember = refusal(404, 10007, 'Unknown Member');
+
+// thread-open of an archived ticket thread through the real client the command builds, whose transport is stubbed. A request
+// answers by its route and how many times that route was asked, null answering as main does, and is stamped with whether the
+// command had returned.
+async function openThroughRest(t, answers = {}) {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ticket-operator-865-'));
+  const state = new SurfaceState(path.join(dir, 'surface.sqlite'));
+  t.after(() => { state.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  state.setConfig({ operatorId: OPERATOR, guildId: GUILD, secretFile: path.join(dir, 'unused.secret') });
+  state.bind({ channelId: CHANNEL, guildId: GUILD, provider: 'codex', nativeId: NATIVE, workspace: dir,
+    conductorId: 'conductor', repoKey: 'repo' }, { intakeCutoff: '0' });
+  const binding = state.getBinding(CHANNEL);
+  recordTicketThreadOpened(state, binding, { ticket: TICKET, threadId: THREAD, created: true });
+  let archived = true;
+  let returned = null;
+  const requests = [];
+  const threadData = () => ({ id: THREAD, type: discord.ChannelType.PublicThread, guild_id: GUILD, parent_id: CHANNEL, name: TICKET,
+    owner_id: BOT, thread_metadata: { archived, locked: false } });
+  const main = {
+    [THREAD_READ]: () => Response.json(threadData()),
+    [MEMBER_READ]: unknownMember,
+    [REOPEN]: (_count, init) => { archived = JSON.parse(init.body).archived; return Response.json(threadData()); },
+    [ADD]: () => new Response(null, { status: 204 })
+  };
+  class Offline extends discord.Client {
+    constructor(settings) {
+      super({ ...settings, rest: { ...settings.rest, api: 'https://fixture.invalid', hashSweepInterval: 0, handlerSweepInterval: 0 } });
+      this.rest.setToken('fixture');
+      this.user = this.users._add({ id: BOT, bot: true, username: 'fixture' });
+      const guild = this.guilds._add({ id: GUILD, name: 'fixture', owner_id: BOT, roles: [{ id: GUILD, name: 'all', permissions: '0' }] });
+      guild.members._add({ user: this.user, roles: [], joined_at: '2026-01-01T00:00:00.000Z' });
+      this.channels._add({ id: CHANNEL, type: discord.ChannelType.GuildText, name: 'parent', guild_id: GUILD, permission_overwrites: [] }, guild);
+      this.rest.options.makeRequest = async (url, init) => {
+        const request = `${init.method} ${new URL(url).pathname.replace(/^\/v\d+/, '')}`;
+        // undici refuses an already aborted signal before it writes the request.
+        init.signal?.throwIfAborted();
+        const count = requests.filter(item => item.request === request).length;
+        requests.push({ request, ms: Date.now() - 1000, afterReturn: returned !== null });
+        return answers[request]?.(count, init) ?? main[request](count, init);
+      };
+    }
+    async login() {}
+  }
+  threadOpen({ db: state.dbPath, 'state-dir': dir, 'channel-id': CHANNEL, 'native-id': NATIVE, generation: String(binding.generation),
+    ticket: TICKET }, { requireInstalled: () => ({ ...discord, Client: Offline }), readSecret: () => 'fixture', print() {},
+    requestGatewayRecovery: () => null })
+    .then(value => { returned = { membership: value.operatorMembership }; }, cause => { returned = { cause }; })
+    .finally(() => { returned.ms = Date.now() - 1000; });
+  const until = Date.now() + RECOVERY_LIMITS.timeoutMs + AFTER_RETURN_MS;
+  while (Date.now() < until) {
+    for (let i = 0; i < 4; i += 1) await new Promise(resolve => setImmediate(resolve));
+    t.mock.timers.tick(250);
+  }
+  const timeline = requests.map(({ request, ms }) => [ms, request]);
+  return { ...returned, timeline, after: requests.filter(item => item.afterReturn).map(({ request, ms }) => [ms, request]) };
+}
+
+const gaveUp = request => `No answer from Discord (Discord recovery deadline exceeded), so the command could not check ${request}. ` +
+  'Open the ticket again to check.';
+const onTheWire = init => new Promise((_resolve, reject) => {
+  init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true });
+});
+for (const [read, answers, reopen, outcome] of [
+  ['the first membership read rate limited past the deadline', { [MEMBER_READ]: () => limitedFor(60) }, 'not-attempted',
+    gaveUp('operator membership')],
+  ['the thread read rate limited past the deadline', { [THREAD_READ]: n => (n === 0 ? null : limitedFor(60)) }, 'not-attempted',
+    gaveUp('whether the thread was active')],
+  ['the membership read after the reopen rate limited past the deadline', { [MEMBER_READ]: n => (n === 0 ? null : limitedFor(60)) },
+    'confirmed', gaveUp('operator membership')],
+  ['the membership read after the reopen still on the wire at the deadline',
+    { [MEMBER_READ]: (n, init) => (n === 0 ? null : onTheWire(init)) }, 'confirmed', gaveUp('operator membership')]
+]) {
+  test(`#865 ${read} is asked for nothing after thread-open has returned`, { timeout: 60_000 }, async t => {
+    const { membership, cause, ms, after } = await openThroughRest(t, answers);
+    t.diagnostic(`${read}: returned at ${ms} ms, ${after.length} requests after: ${JSON.stringify(after)}`);
+    assert.equal(cause, undefined, cause?.stack);
+    assert.ok(ms >= RECOVERY_LIMITS.timeoutMs && ms < RECOVERY_LIMITS.timeoutMs + 1000, `returned at ${ms} ms`);
+    assert.deepEqual(membership, { status: 'not-added', reopen, reason: outcome });
+    assert.deepEqual(after, []);
+  });
+}
+
+// Every request thread-open made on main 01324e89, as [ms, request], and what it answered.
+const MAIN_OPEN = [[0, THREAD_READ], [0, MEMBER_READ], [0, THREAD_READ], [0, REOPEN], [0, MEMBER_READ], [0, ADD]];
+// Retry-After 1 plus the library's 50 ms offset, seen at the walk's next step.
+const RETRIED = 1250;
+const shortLimit = at => (n => (n === at ? limitedFor(1) : null));
+const refusedAt = (at, status, code, message) => (n => (n === at ? refusal(status, code, message)() : null));
+for (const [name, answers, timeline, membership] of [
+  ['no rate limit', {}, MAIN_OPEN, { status: 'added', reopen: 'confirmed' }],
+  ['a short 429 on the first membership read', { [MEMBER_READ]: shortLimit(0) },
+    [[0, THREAD_READ], [0, MEMBER_READ], [RETRIED, MEMBER_READ], [RETRIED, THREAD_READ], [RETRIED, REOPEN], [RETRIED, MEMBER_READ],
+      [RETRIED, ADD]], { status: 'added', reopen: 'confirmed' }],
+  ['a short 429 on the thread read', { [THREAD_READ]: shortLimit(1) },
+    [[0, THREAD_READ], [0, MEMBER_READ], [0, THREAD_READ], [RETRIED, THREAD_READ], [RETRIED, REOPEN], [RETRIED, MEMBER_READ],
+      [RETRIED, ADD]], { status: 'added', reopen: 'confirmed' }],
+  ['a short 429 on the membership read after the reopen', { [MEMBER_READ]: shortLimit(1) },
+    [[0, THREAD_READ], [0, MEMBER_READ], [0, THREAD_READ], [0, REOPEN], [0, MEMBER_READ], [RETRIED, MEMBER_READ], [RETRIED, ADD]],
+    { status: 'added', reopen: 'confirmed' }],
+  ['a 403 on the first membership read', { [MEMBER_READ]: refusedAt(0, 403, 50001, 'Missing Access') },
+    [[0, THREAD_READ], [0, MEMBER_READ]], { status: 'not-added', reopen: 'not-attempted', reason: 'Missing Access' }],
+  ['a 404 on the thread read', { [THREAD_READ]: refusedAt(1, 404, 10003, 'Unknown Channel') },
+    [[0, THREAD_READ], [0, MEMBER_READ], [0, THREAD_READ]], { status: 'not-added', reopen: 'not-attempted', reason: 'Unknown Channel' }],
+  ['a 403 on the membership read after the reopen', { [MEMBER_READ]: refusedAt(1, 403, 50001, 'Missing Access') },
+    [[0, THREAD_READ], [0, MEMBER_READ], [0, THREAD_READ], [0, REOPEN], [0, MEMBER_READ]],
+    { status: 'not-added', reopen: 'confirmed', reason: 'Missing Access' }]
+]) {
+  test(`#865 with ${name}, thread-open makes the requests and gives the answer of main`, { timeout: 60_000 }, async t => {
+    const result = await openThroughRest(t, answers);
+    t.diagnostic(`${name}: ${JSON.stringify(result.timeline)} ${JSON.stringify(result.membership)} at ${result.ms} ms`);
+    assert.equal(result.cause, undefined, result.cause?.stack);
+    assert.deepEqual(result.timeline, timeline);
+    assert.deepEqual(result.membership, membership);
+  });
+}

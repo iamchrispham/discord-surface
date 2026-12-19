@@ -57,7 +57,7 @@ function classifyTransportReceiptError(error, read = caughtReader(error)) {
   return 'unknown';
 }
 
-// Counted from `at`, when the 429's headers arrived, so a body read later can only lengthen the hold, never restart it.
+// Counted and capped from `at`, when the 429's headers arrived, so a body read later can only lengthen the hold, never restart it.
 function holdAfterRateLimit(state, channelId, error, at = Date.now()) {
   const read = caughtReader(error);
   const limit = classifyDiscordRecoveryResponse(error, read).rateLimit;
@@ -65,7 +65,7 @@ function holdAfterRateLimit(state, channelId, error, at = Date.now()) {
   try {
     const resetAfterMs = Math.ceil(Number(read('headers')?.get?.('x-ratelimit-reset-after') || NaN) * 1000);
     holdReactions(state, channelId, at + (limit.retryAfterMs ?? (resetAfterMs > 0 ? resetAfterMs : BARE_RATE_LIMIT_WAIT_MS)),
-      limit.global || read('globalRateLimit') === true);
+      limit.global || read('globalRateLimit') === true, at);
   } catch {} // A hold the store cannot save leaves each sender its own record of the 429.
 }
 

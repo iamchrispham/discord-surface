@@ -16,6 +16,13 @@ const ENVIRONMENT_KEYS = ['PATH', 'HOME', 'TMPDIR', 'TMP', 'TEMP', 'LANG', 'LC_A
 // silence. A text with words keeps them all.
 const NON_SPEECH = /\[[^\]\n]*\]|\([^)\n]*\)/g;
 const SPEECH = /[\p{L}\p{N}]/u;
+// Chosen by a sweep of 12 settings on 112 clips. The threshold is how sure the detector must be that a part is speech (the
+// program's default is 0.5): 0.2 keeps more quiet speech while silence and noise still give no text. The padding widens each
+// detected part (default 30 ms): 400 ms keeps more quiet first words.
+const VAD_THRESHOLD = '0.2';
+const VAD_PADDING_MS = '400';
+
+const vadArgs = file => file ? ['--vad', '-vm', file, '-vt', VAD_THRESHOLD, '-vp', VAD_PADDING_MS] : [];
 
 function promptArgs(file) {
   if (!file) return [];
@@ -54,7 +61,8 @@ function runChild(name, file, args, signal) {
 
 const decoderArgs = (audio, wav) => ['-nostdin', '-hide_banner', '-loglevel', 'error', '-i', audio, '-ar', '16000', '-ac', '1',
   '-c:a', 'pcm_s16le', wav];
-const speechArgs = (engine, wav) => ['-m', engine.model, '-f', wav, '-nt', '-np', '-sns', ...promptArgs(engine.prompt)];
+const speechArgs = (engine, wav) => ['-m', engine.model, '-f', wav, '-nt', '-np', '-sns', ...vadArgs(engine.vadModel),
+  ...promptArgs(engine.prompt)];
 
 // Decodes the recording to 16 kHz mono WAV, then hands it to the speech program, each started from its configured path.
 async function transcribeFile(engine, folder, signal) {

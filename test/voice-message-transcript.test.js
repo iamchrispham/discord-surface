@@ -113,7 +113,7 @@ let postId = 0n;
 const snowflakeResponse = () => okResponse(String(BigInt(discordIdAt(START)) + 1000n + (++postId)));
 
 async function gatewayFixture(t, { program = 'text', engine = true, missing = false, town = false, startAt = 0, history = [],
-  timeLimitSecs, respond = null } = {}) {
+  timeLimitSecs, respond = null, vad = null } = {}) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: START });
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-transcript-849-'));
   const state = new SurfaceState(path.join(dir, 'surface.sqlite'));
@@ -123,8 +123,12 @@ async function gatewayFixture(t, { program = 'text', engine = true, missing = fa
   fs.writeFileSync(model, 'model');
   const names = path.join(dir, 'names.txt');
   fs.writeFileSync(names, 'Javi, discord-surface\n');
+  // vad: 'present' names a voice detection model that exists, 'missing' one that does not.
+  const vadModel = path.join(dir, 'vad.bin');
+  if (vad === 'present') fs.writeFileSync(vadModel, 'vad');
   const speechEngine = { decoder: standIn(dir, 'decoder', DECODER), program: standIn(dir, 'program', PROGRAMS[program]),
-    model: missing ? path.join(dir, 'absent.bin') : model, prompt: names, ...(timeLimitSecs ? { timeLimitSecs } : {}) };
+    model: missing ? path.join(dir, 'absent.bin') : model, prompt: names, ...(timeLimitSecs ? { timeLimitSecs } : {}),
+    ...(vad ? { vadModel } : {}) };
   state.setConfig({ guildId: '100', operatorId: '900', secretFile, ...(town ? { townHallChannelId: ROOM } : {}),
     ...(engine ? { speechEngine } : {}) });
   const endpoint = path.join(dir, 'listener.sock');
@@ -791,3 +795,58 @@ test('a finished transcript whose saves all fail is logged, and the deadline end
   // As on the head: the note's one reply was its quote, so the end as out of time posts nothing more.
   assert.deepEqual([f.result('102').map(saved => saved.result), f.offered(), f.repliesTo('102')], [['out-of-time'], [], [QUOTE]]);
 });
+
+const { transcribeFile } = require('../src/voice-transcript/run');
+const vadFlags = file => ['--vad', '-vm', file, '-vt', '0.2', '-vp', '400'];
+
+test('the speech program gets voice detection right after -sns only when its model is named, and today\'s arguments otherwise',
+  { timeout: 60000 }, async t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-vad-867-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(dir, 'voice.ogg'), 'audio');
+    const names = path.join(dir, 'names.txt');
+    fs.writeFileSync(names, 'Javi, discord-surface\n');
+    const engine = { decoder: standIn(dir, 'decoder', DECODER), program: standIn(dir, 'program', PROGRAMS.text),
+      model: path.join(dir, 'model.bin'), prompt: names };
+    const vadModel = path.join(dir, 'vad.bin');
+    const today = ['-m', engine.model, '-f', path.join(dir, 'voice.wav'), '-nt', '-np', '-sns', '--prompt', 'Javi, discord-surface'];
+    for (const [section, expected] of [
+      [engine, today],
+      [{ ...engine, vadModel }, [...today.slice(0, 7), ...vadFlags(vadModel), ...today.slice(7)]],
+      [{ ...engine, prompt: undefined, vadModel }, [...today.slice(0, 7), ...vadFlags(vadModel)]]
+    ]) {
+      fs.rmSync(path.join(dir, 'engine.log'), { force: true });
+      assert.deepEqual(await transcribeFile(section, dir, new AbortController().signal), { result: 'text', text: SPOKEN.trim() });
+      assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'engine.log'), 'utf8').split('\n')[1]), expected);
+    }
+  });
+
+for (const [program, result, reply] of [
+  ['text', 'text', QUOTE],
+  ['silent', 'empty', plainReply('no speech was heard in it')],
+  ['overLimit', 'too-long', plainReply('it is longer than the speech engine takes')]
+]) {
+  test(`with a voice detection model named, the ${result} result is saved, answered and handed over as without one`, { timeout: 60000 },
+    async t => {
+      const f = await gatewayFixture(t, { program, vad: 'present' });
+      await f.send(discordMessage(f.library, f.parent, '102'));
+      await f.finished('102');
+      await f.advance(f.at() + 5);
+      assert.deepEqual([f.result('102').map(saved => saved.result), f.offered(), f.repliesTo('102')],
+        [[result], result === 'text' ? ['102'] : [], [reply]]);
+      if (program === 'text') {
+        const flags = JSON.stringify(['-sns', ...vadFlags(path.join(f.dir, 'vad.bin')), '--prompt']).slice(1, -1);
+        assert.ok(f.engineLog().includes(flags), f.engineLog());
+      }
+    });
+}
+
+test('with the voice detection model missing at start every voice message gets the reply of no speech engine', { timeout: 60000 },
+  async t => {
+    const f = await gatewayFixture(t, { vad: 'missing' });
+    await f.send(discordMessage(f.library, f.parent, '102'));
+    await f.advance(5);
+    assert.deepEqual(f.repliesTo('102'), [plainReply('no speech engine is set up on this machine')]);
+    assert.ok(f.logs.some(line => line === 'Speech engine is not set up: its vad-model file does not exist'), f.logs.join('\n'));
+    assert.deepEqual([f.audioReads, f.offered(), f.state.getMessage('102')], [[], [], null]);
+  });
