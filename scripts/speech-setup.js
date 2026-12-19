@@ -14,6 +14,13 @@ const MODELS = Object.freeze({
     url: 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin',
     size: 1624555275,
     sha256: '1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69'
+  }),
+  // Downloaded only with --vad.
+  vad: Object.freeze({
+    file: 'ggml-silero-v5.1.2.bin',
+    url: 'https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin',
+    size: 885098,
+    sha256: '29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf'
   })
 });
 const PROGRAMS = Object.freeze({
@@ -26,7 +33,7 @@ const STARTER_NAMES = 'Discord\n';
 const DOWNLOAD_TIME_LIMIT_MS = 60 * 60 * 1000;
 const USER_AGENT = 'speech-model-setup';
 const SIGNAL_EXIT_CODES = Object.freeze({ SIGINT: 130, SIGTERM: 143 });
-const USAGE = 'Usage: node scripts/speech-setup.js --folder DIR --cli INSTALLED_CLI_JS [--decoder FILE] [--program FILE]\n';
+const USAGE = 'Usage: node scripts/speech-setup.js --folder DIR --cli INSTALLED_CLI_JS [--decoder FILE] [--program FILE] [--vad]\n';
 
 class Refusal extends Error {}
 
@@ -151,18 +158,19 @@ function writeStarterNames(file) {
 
 const quote = value => (/^[\w@%+=:,./-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`);
 
-function configureCall({ cli, decoder, program, model, names }) {
+function configureCall({ cli, decoder, program, model, names, vad }) {
   return [
-    `node ${quote(cli)} configure \\`,
-    '  --state-dir "$HOME/.config/discord-surface" \\',
-    '  --guild-id DISCORD_GUILD_ID --operator-id DISCORD_USER_ID --secret-file /absolute/path/to/discord.env \\',
-    `  --speech-decoder ${quote(decoder)} --speech-program ${quote(program)} \\`,
-    `  --speech-model ${quote(model)} \\`,
-    `  --speech-prompt-file ${quote(names)}`
-  ].join('\n');
+    `node ${quote(cli)} configure`,
+    '  --state-dir "$HOME/.config/discord-surface"',
+    '  --guild-id DISCORD_GUILD_ID --operator-id DISCORD_USER_ID --secret-file /absolute/path/to/discord.env',
+    `  --speech-decoder ${quote(decoder)} --speech-program ${quote(program)}`,
+    `  --speech-model ${quote(model)}`,
+    `  --speech-prompt-file ${quote(names)}`,
+    ...(vad ? [`  --speech-vad-model ${quote(vad)}`] : [])
+  ].join(' \\\n');
 }
 
-async function setup({ folder, cli, decoder, program, sources = MODELS, timeLimitMs, signal, log = console.log }) {
+async function setup({ folder, cli, decoder, program, vad = false, sources = MODELS, timeLimitMs, signal, log = console.log }) {
   const given = { decoder, program };
   const found = {};
   const missing = [];
@@ -180,14 +188,14 @@ async function setup({ folder, cli, decoder, program, sources = MODELS, timeLimi
   const target = path.resolve(folder);
   fs.mkdirSync(target, { recursive: true });
   const models = {};
-  for (const [key, source] of Object.entries(sources)) models[key] = await ensureModel(target, source, { timeLimitMs, signal }, log);
+  for (const key of vad ? ['speech', 'vad'] : ['speech']) models[key] = await ensureModel(target, sources[key], { timeLimitMs, signal }, log);
   const names = path.join(target, NAMES_FILE);
   if (writeStarterNames(names)) {
     log(`names file written: ${names}. Replace its text with the names and terms you say that are hard to hear, separated by ` +
       'commas. All of it is handed to the speech program, so add no notes to it.');
   } else log(`names file kept as it is: ${names}`);
   log('\nNothing is configured yet. To name the engine in the configuration, fill in the guild, the operator and the secret file, run:\n');
-  log(configureCall({ ...found, cli: command, model: models.speech, names }));
+  log(configureCall({ ...found, cli: command, model: models.speech, names, vad: models.vad }));
   log('\nThen restart the Gateway.');
 }
 
@@ -195,7 +203,7 @@ async function main(argv, { log, warn = line => process.stderr.write(`${line}\n`
   let values;
   try {
     ({ values } = parseArgs({ args: argv, options: { folder: { type: 'string' }, cli: { type: 'string' }, decoder: { type: 'string' },
-      program: { type: 'string' } } }));
+      program: { type: 'string' }, vad: { type: 'boolean' } } }));
   } catch (error) {
     warn(`${error.message}\n${USAGE}`);
     return 2;

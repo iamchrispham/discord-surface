@@ -14,6 +14,8 @@ const { SurfaceState } = require('../src/state');
 const CLI = path.join(__dirname, '..', 'src', 'cli.js');
 const BODY = Buffer.alloc(300000, 'speech setup 872 ');
 const SHA256 = createHash('sha256').update(BODY).digest('hex');
+const VAD_BODY = Buffer.alloc(9000, 'voice detection 872 ');
+const VAD_SHA256 = createHash('sha256').update(VAD_BODY).digest('hex');
 const ENDLESS_CAP = 64 * 1024 * 1024;
 const requests = [];
 const endless = { sent: 0, finished: false };
@@ -29,6 +31,7 @@ const server = http.createServer((request, response) => {
     response.write(BODY.subarray(0, 1000));
   };
   if (request.url === '/model.bin') response.end(BODY);
+  else if (request.url === '/vad.bin') response.end(VAD_BODY);
   else if (request.url === '/redirect') response.writeHead(302, { location: '/model.bin' }).end();
   else if (request.url === '/short') response.end(BODY.subarray(0, BODY.length - 1));
   else if (request.url === '/error') response.writeHead(500).end();
@@ -76,9 +79,10 @@ function fixture(t) {
   };
   const folder = path.join(dir, 'speech');
   const lines = [];
-  const options = (route, pinned = {}) => ({ folder, cli: CLI, decoder: program('ffmpeg'), program: program('whisper-cli'),
+  const options = (route, pinned = {}, vadPinned = {}) => ({ folder, cli: CLI, decoder: program('ffmpeg'), program: program('whisper-cli'),
     log: line => lines.push(line),
-    sources: { speech: { file: 'model.bin', url: `${base}${route}`, size: BODY.length, sha256: SHA256, ...pinned } } });
+    sources: { speech: { file: 'model.bin', url: `${base}${route}`, size: BODY.length, sha256: SHA256, ...pinned },
+      vad: { file: 'vad.bin', url: `${base}/vad.bin`, size: VAD_BODY.length, sha256: VAD_SHA256, ...vadPinned } } });
   return { dir, folder, lines, options, listing: () => fs.readdirSync(folder).sort() };
 }
 
@@ -108,9 +112,9 @@ test('a matching file is downloaded to a temporary name, checked and only then n
   }
 });
 
-test('the printed configure call, with the guild, the operator and the secret file filled in, saves the section', async t => {
+for (const vad of [false, true]) test(`the printed configure call${vad ? ' with voice detection' : ''}, filled in, saves the section`, async t => {
   const f = fixture(t);
-  await setup(f.options('/model.bin'));
+  await setup({ ...f.options('/model.bin'), vad });
   const home = path.join(f.dir, 'home');
   fs.mkdirSync(path.join(home, '.config', 'discord-surface'), { recursive: true, mode: 0o700 });
   const secret = path.join(f.dir, 'discord.env');
@@ -123,7 +127,34 @@ test('the printed configure call, with the guild, the operator and the secret fi
   t.after(() => state.close());
   assert.deepEqual(JSON.parse(state.getConfig().speechEngine), { timeLimitSecs: 45, maxRecordingSecs: 300,
     decoder: path.join(f.dir, 'ffmpeg'), program: path.join(f.dir, 'whisper-cli'), model: path.join(f.folder, 'model.bin'),
-    prompt: path.join(f.folder, 'names.txt') });
+    prompt: path.join(f.folder, 'names.txt'), ...(vad ? { vadModel: path.join(f.folder, 'vad.bin') } : {}) });
+});
+
+test('the voice detection model is downloaded and named in the call only with --vad', async t => {
+  const f = fixture(t);
+  const start = requests.length;
+  await setup(f.options('/model.bin'));
+  assert.deepEqual(requestsSince(start), ['/model.bin']);
+  const plain = f.lines.find(line => line.startsWith('node '));
+  assert.ok(!plain.includes('--speech-vad-model'), plain);
+  const options = f.options('/model.bin');
+  assert.equal(await main(['--folder', f.folder, '--cli', CLI, '--decoder', options.decoder, '--program', options.program, '--vad'],
+    { sources: options.sources, log: options.log }), 0);
+  assert.deepEqual(requestsSince(start), ['/model.bin', '/vad.bin']);
+  assert.deepEqual(fs.readFileSync(path.join(f.folder, 'vad.bin')), VAD_BODY);
+  assert.deepEqual(f.listing(), ['model.bin', 'names.txt', 'vad.bin']);
+  assert.equal(f.lines.filter(line => line.startsWith('node ')).at(-1), `${plain} \\\n  --speech-vad-model ${path.join(f.folder, 'vad.bin')}`);
+});
+
+test('a voice detection model with a wrong checksum or size is refused and nothing is left under its name', async t => {
+  const f = fixture(t);
+  const wrong = '0'.repeat(64);
+  await assert.rejects(setup({ ...f.options('/model.bin', {}, { sha256: wrong }), vad: true }),
+    { message: `the downloaded vad.bin does not match: expected ${VAD_BODY.length} bytes, SHA-256 ${wrong}, got ${VAD_BODY.length} bytes, SHA-256 ${VAD_SHA256}` });
+  assert.deepEqual(f.listing(), ['model.bin']);
+  await assert.rejects(setup({ ...f.options('/model.bin', {}, { size: VAD_BODY.length + 1 }), vad: true }),
+    new RegExp(`vad\\.bin does not match: expected ${VAD_BODY.length + 1} bytes, SHA-256 ${VAD_SHA256}, got ${VAD_BODY.length} bytes`));
+  assert.deepEqual(f.listing(), ['model.bin']);
 });
 
 test('a matching file already in place is kept and not downloaded again', async t => {

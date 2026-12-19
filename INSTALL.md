@@ -117,6 +117,8 @@ Without a speech engine, a voice message the operator sends gets a short reply a
 
    It looks for `ffmpeg` and `whisper-cli` on the search path (`--decoder FILE` and `--program FILE` name them instead). If either is missing it says which one and how it is usually installed, and downloads nothing. It then downloads the model `ggml-large-v3-turbo.bin` (1,624,555,275 bytes) from the whisper.cpp model list into the folder under a temporary name. It stops reading at that size, and gives the file its real name only when its size and SHA-256 match the values pinned in `scripts/speech-setup.js`. A download that fails, does not match or takes longer than 60 minutes is removed, so nothing is left under the model's name. For a file that does not match, the command prints the size and SHA-256 it expected and the ones it got. A matching model already in the folder is kept and not downloaded again. Anything else under that name, a different file, a link or a folder, even one that appears during the download, is refused and left as it is, and so is a temporary file left by another run. The command writes a starter names file, `names.txt`, when the folder has none, and never overwrites one. It changes no setting and starts nothing: it ends by printing the `configure` call with the command line and the absolute paths it used.
 
+   Add `--vad` to also download the voice detection model `ggml-silero-v5.1.2.bin` (885,098 bytes), pinned, checked and refused the same way. The printed call then ends with `--speech-vad-model` and that model's absolute path, and the speech program runs with `--vad -vm FILE -vt 0.2 -vp 400`: it drops the parts of a recording with no speech before it makes the text, counting a part as speech from a threshold of 0.2 (the program's default is 0.5) and widening each part by 400 ms, so silence and noise give no text. Very quiet speech pays for it, as described under `--speech-vad-model` below. To turn voice detection off again, run `configure` with the speech flags and without `--speech-vad-model`: naming the engine again without it drops the model. Without `--vad` the command downloads only the speech model and prints the call as before.
+
 3. Edit `names.txt`: the names and terms the operator says that are hard to hear, separated by commas. The whole file is handed to the speech program as its prompt (its first 4096 bytes are read for each recording), so put no notes in it.
 
 4. Fill in the guild, the operator and the secret file in the printed call and run it. `configure` needs those three on every call. The call has this shape:
@@ -132,7 +134,7 @@ Without a speech engine, a voice message the operator sends gets a short reply a
 
 5. Restart the Gateway.
 
-6. Measure the engine on this machine before relying on it, with the speech flags of the same call:
+6. Measure the engine on this machine before relying on it, with the speech flags of the same call, `--speech-vad-model` included when the call has it:
 
    ```sh
    node scripts/speech-measure.js \
