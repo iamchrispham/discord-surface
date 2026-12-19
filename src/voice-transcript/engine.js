@@ -10,8 +10,9 @@ const OPTIONAL = Object.freeze(['prompt', 'vadModel']);
 const SECONDS = Object.freeze({ timeLimitSecs: 'speech-time-limit', maxRecordingSecs: 'speech-max-seconds' });
 
 // The configure flags as a section to save: undefined when none is given, 'none' to remove the section.
-function speechEngineFlags(args) {
+function speechEngineFlags(args, BindingError) {
   if (args['speech-engine'] === 'none') return 'none';
+  if (args['speech-engine'] !== undefined) throw new BindingError('--speech-engine accepts only none, which removes the speech section');
   if (![...Object.values(PATHS), ...Object.values(SECONDS)].some(flag => args[flag] !== undefined)) return undefined;
   const section = {};
   for (const [key, flag] of Object.entries(PATHS)) {

@@ -1692,7 +1692,9 @@ The paragraph above is the behaviour while no speech engine is set up. The `spee
 the `config` table, written by `configure --speech-decoder FILE --speech-program FILE --speech-model
 FILE [--speech-prompt-file FILE] [--speech-vad-model FILE] [--speech-time-limit SECONDS]
 [--speech-max-seconds SECONDS]` and
-removed by `--speech-engine none`, names the engine as JSON. The time limit defaults to 45 seconds
+removed by `--speech-engine none`, names the engine as JSON. `--speech-engine` takes no other value:
+any other, with or without the other speech flags, is refused with a message that names `none`, and the
+saved section stays as it is. The time limit defaults to 45 seconds
 and the longest recording to 300. The Gateway reads the section when it starts. A section that is
 missing, or that names a file that does not exist then, sets up no engine, and the Gateway logs which
 file is missing. With an engine set up, intake takes a voice message the operator sends directly in
@@ -1744,16 +1746,23 @@ One final result is saved per message, in a `voice-transcript` receipt: `text` w
 for output with no letter and no digit in any script once markers in square brackets or parentheses
 such as `[BLANK_AUDIO]` are taken out (silence, whitespace, markers alone or a lone `.`), `failed`
 with a short cause, or `out-of-time`, saved at the deadline itself when no text is in hand then. A
-text with a letter or a digit is kept whole, its markers and punctuation included. A text whose JSON form is
+text with a letter or a digit is kept whole, its markers and punctuation included. Every span in square
+brackets or parentheses counts as a marker, not only known ones: the speech program writes many kinds
+(sounds, music, applause, foreign speech) and writes spoken words, numbers and names without brackets,
+so output made only of such spans, even `(415)`, is `empty`. A text whose JSON form is
 over 16,000 characters is `too-long` instead: the session listener takes at most 20,000 for a whole
 event, the smallest limit of any hand-over, and a text cut short could lose its last condition. It gets
 the plain reply that names length, no quote and no hand-over. A result that comes after one was saved
 is discarded. A save that fails, as when another process holds the store past its five-second busy
 wait, is tried twice more, two seconds apart, while the check leaves the note alone, so a result can be
-saved a few seconds after the deadline. If every try fails the result is dropped: before the deadline
-the next check runs the programs again, and after it the next check records `out-of-time`, so the note
-is rejected though its text was made in time and its quote may already be posted, and a note whose one
-reply was its quote gets no further reply. A stop saves no result, so the message stays waiting.
+saved a few seconds after the deadline. If every try fails, a `text` stays in memory and each later
+check tries to save it once more, so a note whose text was made in time is never recorded as
+`out-of-time` while the Gateway runs. While one is held, the line's timer is due a minute after each
+check. Once the save lands, the hand-over and replies go on as for any saved text. Any other result is
+dropped: before the deadline the next check runs the programs again, and after it the next check records
+`out-of-time`. A stop saves no result and cancels a pending save retry, so the message stays waiting.
+A text held in memory is lost with the stop, and the next start reads the note again by id and
+transcribes it in the time left, or records `out-of-time`.
 
 `claimDispatch` hands a voice message to a session only once its result is `text`; until then the
 message stays `accepted` and holds its owner's later messages as any accepted message does. Any other
@@ -1778,7 +1787,8 @@ first try of each part has ended or at the first part that is not posted, or whe
 passes, whichever comes first. A later recording's programs do not wait for that quote, and the
 session's earlier accepted message holds its later ones, so hand-overs keep arrival order: a text
 ready inside the limit stops waiting for its quote's
-post then and is not recorded as out of time, unless every try to save it fails as described above.
+post then and is not recorded as out of time while the Gateway runs, also when its saves fail as
+described above.
 The hand-over never waits for a retry. A part that was not posted is tried again
 by the plain reply's rules. When no try can be made because Discord cannot be reached, the note is
 handed over at once and the quote follows when the connection returns. A post whose outcome is unknown,
