@@ -9,6 +9,7 @@ const assert = require('node:assert/strict');
 const { fixture } = require('./helpers/intake-recovery-fixture');
 const { CASES, operatorMessage } = require('./helpers/intake-recovery-scenarios');
 const { waitForCondition } = require('./surface-fixtures');
+const { freezeDeadlineClock } = require('./helpers/recovery-test-clock');
 
 // These waits poll in-process state. Two in one test still fail on their own message inside the test's limit.
 const STATE_WAIT_MS = CASES.timeout / 4;
@@ -28,6 +29,7 @@ function identity(binding) {
 }
 
 test('F11 recovered channel must attach to an existing native observation', CASES, async t => {
+  freezeDeadlineClock(t);
   const f = fixture(t); submitted(f, '101'); hold(f); f.enableDelivery();
   let release;
   const answer = new Promise(resolve => { release = resolve; });
@@ -115,6 +117,7 @@ test('P1 held parent reply revalidates reply permission before send', CASES, asy
 });
 
 test('P2 reply-ready custody gets a fresh reconciliation deadline after an earlier timeout', CASES, async t => {
+  freezeDeadlineClock(t);
   const f = fixture(t); submitted(f, '101');
   const first = f.state.getMessage('101');
   f.state.recordNativeReply({ provider: first.provider, messageId: first.id, nativeId: first.nativeId, generation: first.generation, text: 'first reply' });

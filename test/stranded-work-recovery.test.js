@@ -6,6 +6,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
 const { HANDOFF_INITIAL_DELAY_MS, HANDOFF_MAX_DELAY_MS } = require('../src/discord/recovery-handoff');
+const { useTestClock } = require('./helpers/recovery-test-clock');
 
 const helper = path.join(__dirname, 'helpers', 'stranded-work-database-error.cjs');
 
@@ -343,12 +344,15 @@ test('a thread message held behind a custody recovery that rejects is recovered 
     return fetchChannel.call(this, id);
   };
   failOnce(f.gateway, 'recoverTransport', reason => reason === 'accepted custody recovery retry');
+  const usualTimeoutMs = f.gateway.recoveryTimeoutMs;
   f.gateway.recoveryTimeoutMs = 50;
-  t.mock.timers.enable({ apis: ['setTimeout'] });
+  useTestClock(t);
   const pass = f.gateway.reconcilePending();
   await flush();
   t.mock.timers.tick(50);
   await pass;
+  // Only the first pass outlives its deadline. The retries run in real time once the clock is reset.
+  f.gateway.recoveryTimeoutMs = usualTimeoutMs;
   answerLookup();
   const failed = 'Discord accepted custody recovery retry failed: database is locked';
   assert.equal(await flushUntil(() => lines.includes(failed)), true, lines.join('\n'));
@@ -604,6 +608,7 @@ test('a thread message held behind a custody recovery whose read gets a 503 is r
     if (id === '2000' && !answerLookup) return new Promise(resolve => { answerLookup = () => resolve(f.channels.get(id)); });
     return fetchChannel.call(this, id);
   };
+  const usualTimeoutMs = f.gateway.recoveryTimeoutMs;
   f.gateway.recoveryTimeoutMs = 50;
   const handedOff = [];
   const retry = f.gateway.recoveryHandoff.retry;
@@ -611,11 +616,12 @@ test('a thread message held behind a custody recovery whose read gets a 503 is r
     handedOff.push(key);
     return retry(key, ...rest);
   };
-  t.mock.timers.enable({ apis: ['setTimeout'] });
+  useTestClock(t);
   const pass = f.gateway.reconcilePending();
   await flush();
   t.mock.timers.tick(50);
   await pass;
+  f.gateway.recoveryTimeoutMs = usualTimeoutMs;
   f.fail({ ...unavailable, id: '2000' });
   answerLookup();
   assert.equal(await flushUntil(() => heldBy503(f.boundary('2000'))), true, lines.join('\n'));

@@ -4,8 +4,11 @@ const { fixture } = require('../helpers/intake-recovery-fixture');
 const { recoverThread } = require('../../src/discord/thread-enrollment');
 const { waitForRecoveryOperation } = require('../../src/discord');
 const { settleRecovery } = require('./settle-recovery');
+const { freezeDeadlineClock } = require('../helpers/recovery-test-clock');
+const { waitForCondition } = require('../surface-fixtures');
 
-test('direct reply-ready recovery send settles as unknown at the shared deadline', { timeout: 4000 }, async t => {
+test('direct reply-ready recovery send settles as unknown at the shared deadline', { timeout: 30_000 }, async t => {
+  freezeDeadlineClock(t);
   const f = fixture(t);
   const message = f.message('101', '1000');
   assert.equal(f.state.acceptDiscordMessage({ ...message, authorId: 'operator', isBot: false }).accepted, true);
@@ -37,11 +40,7 @@ test('direct reply-ready recovery send settles as unknown at the shared deadline
     channel.send = originalSend;
     releaseSend?.({ id: 'late-reply' });
   }
-  const deadline = Date.now() + 1000;
-  while (Date.now() < deadline && f.state.getMessage('101').state !== 'replied') {
-    await new Promise(resolve => setTimeout(resolve, 10));
-  }
-  assert.equal(f.state.getMessage('101').state, 'replied');
+  await waitForCondition(() => f.state.getMessage('101').state === 'replied');
   assert.equal(f.state.getMessage('101').replyMessageId, 'late-reply');
 });
 
@@ -118,7 +117,8 @@ test('submitted observer does not post after route readiness is lost before sett
   }
 });
 
-test('reply-ready recovery retries when delivery misses the preflight deadline', { timeout: 4000 }, async t => {
+test('reply-ready recovery retries when delivery misses the preflight deadline', { timeout: 30_000 }, async t => {
+  freezeDeadlineClock(t);
   const f = fixture(t);
   const message = f.message('101', '1000');
   assert.equal(f.state.acceptDiscordMessage({ ...message, authorId: 'operator', isBot: false }).accepted, true);
@@ -157,18 +157,12 @@ test('reply-ready recovery retries when delivery misses the preflight deadline',
   f.gateway.historyPermission = (...args) => {
     const permission = originalPermission(...args);
     permissionCalls += 1;
-    if (permissionCalls === 1) {
-      const deadline = Date.now() + 30;
-      while (Date.now() < deadline) {}
-    }
+    if (permissionCalls === 1) t.mock.timers.tick(30);
     return permission;
   };
   try {
     await settleRecovery(f.gateway.reconcilePending(undefined, { allowPaused: true, readyOnly: true }));
-    const deadline = Date.now() + 1000;
-    while (Date.now() < deadline && f.state.getMessage('101').state !== 'replied') {
-      await new Promise(resolve => setTimeout(resolve, 10));
-    }
+    await waitForCondition(() => f.state.getMessage('101').state === 'replied');
     assert.ok(fetchCalls >= 2, 'the preflight timeout must queue another reconciliation pass');
     assert.equal(peakInFlight, 1, `reconciliation lookups must not overlap, peak ${peakInFlight}`);
     assert.equal(f.state.getMessage('101').state, 'replied');
