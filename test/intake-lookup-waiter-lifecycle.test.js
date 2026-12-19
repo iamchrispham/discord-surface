@@ -23,6 +23,7 @@ const {
 
 const { fixture } = require('./helpers/intake-recovery-fixture');
 const { DiscordGateway } = require('../src/discord');
+const { useTestClock } = require('./helpers/recovery-test-clock');
 
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
@@ -148,6 +149,7 @@ test('aborted reconciliation releases its own waiter without replacing the looku
   const f = fixture(t);
   t.after(() => { lookups.attachReconciliationWaiter = realAttach; });
   seedSubmitted(f);
+  useTestClock(t);
   f.gateway.recoveryTimeoutMs = 30;
   f.gateway.sendAcknowledgment = async () => {};
   f.gateway.consumer.resumeSubmitted = () => ({ status: 'observing' });

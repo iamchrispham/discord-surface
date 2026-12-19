@@ -13,7 +13,7 @@ const { recoverThread } = require('../src/discord/thread-enrollment');
 const { waitForRecoveryOperation } = require('../src/discord');
 const { CASES, operatorMessage } = require('./helpers/intake-recovery-scenarios');
 const { waitForCondition } = require('./surface-fixtures');
-const { expireWhenBlocked, useTestClock } = require('./helpers/recovery-test-clock');
+const { expireWhenBlocked, freezeDeadlineClock, useTestClock } = require('./helpers/recovery-test-clock');
 
 const LEGACY_TIMEOUT_DETAIL = 'ordinary-bind recovery exceeded 30000ms';
 const LEGACY_THREAD_TIMEOUT_DETAIL = 'Discord recovery deadline exceeded';
@@ -465,6 +465,7 @@ test('R7h: submitted observation survives a held channel fetch', CASES, async t 
 });
 
 test('R7f: held thread delivery deadline remains retryable', CASES, async t => {
+  freezeDeadlineClock(t);
   const f = fixture(t);
   const owner = f.state.getBinding('1000');
   assert.equal(f.state.acceptDiscordMessage(operatorMessage(f, '101', '2000'), { ready: false }).accepted, true);

@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { fixture } = require('./helpers/intake-recovery-fixture');
 const { HANDOFF_INITIAL_DELAY_MS } = require('../src/discord/recovery-handoff');
+const { useTestClock } = require('./helpers/recovery-test-clock');
 
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
@@ -82,6 +83,7 @@ test('deferred submitted observation waits for a genuine settlement', { timeout:
 });
 
 test('deferred reply-ready observation schedules one continuation', { timeout: 2000 }, async t => {
+  useTestClock(t);
   const f = fixture(t);
   const d = deferredObservation(f);
   await flush();
@@ -104,6 +106,7 @@ test('deferred reply-ready observation schedules one continuation', { timeout: 2
 });
 
 test('a reply-ready continuation whose pass fails is run again by the hand-off and delivers once', { timeout: 5000 }, async t => {
+  useTestClock(t);
   const f = fixture(t);
   const d = deferredObservation(f);
   const lines = [];
@@ -125,7 +128,6 @@ test('a reply-ready continuation whose pass fails is run again by the hand-off a
     }
     return reconcile(before, options);
   };
-  t.mock.timers.enable({ apis: ['setTimeout'] });
   assert.equal(recordSavedReply(f).message.state, 'reply_ready');
   assert.equal(d.captured.deferReply(), true);
   await flush();
@@ -133,13 +135,14 @@ test('a reply-ready continuation whose pass fails is run again by the hand-off a
   assert.equal(f.replies.length, 0);
 
   t.mock.timers.tick(HANDOFF_INITIAL_DELAY_MS);
-  t.mock.timers.reset();
   await f.gateway.recoveryHandoff.idle();
+  t.mock.timers.reset();
   assert.equal(f.state.getMessage('101').state, 'replied', lines.join('\n'));
   assert.deepEqual({ replies: f.replies.length, fetches }, { replies: 1, fetches: 2 });
 });
 
 test('deferred observation cannot schedule after gateway stop', { timeout: 2000 }, async t => {
+  useTestClock(t);
   const f = fixture(t);
   const d = deferredObservation(f);
   await flush();

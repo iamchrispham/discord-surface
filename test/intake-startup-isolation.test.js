@@ -7,6 +7,7 @@ const assert = require('node:assert/strict');
 const { fixture } = require('./helpers/intake-recovery-fixture');
 const { CASES, operatorMessage } = require('./helpers/intake-recovery-scenarios');
 const { THREAD_STATES } = require('../src/state/thread-enrollment');
+const { expireWhenBlocked, useTestClock } = require('./helpers/recovery-test-clock');
 
 function deferred() {
   let resolve;
@@ -115,15 +116,19 @@ test('R3: active history deadline stays retryable and a later pass recovers cust
     const realFetchHistory = f.gateway.fetchHistory;
     const realTimeoutMs = f.gateway.recoveryTimeoutMs;
     f.gateway.recoveryTimeoutMs = 30;
-    f.gateway.fetchHistory = () => new Promise(() => {});
+    const entered = Promise.withResolvers();
+    f.gateway.fetchHistory = () => { entered.resolve(); return new Promise(() => {}); };
+    useTestClock(t);
 
     let held;
     try {
-      const first = await f.gateway.recoverTransport('ordinary-bind', f.gateway.lifecycleEpoch, new Set(['1000']));
+      const recovery = f.gateway.recoverTransport('ordinary-bind', f.gateway.lifecycleEpoch, new Set(['1000']));
+      const first = await expireWhenBlocked(t, entered.promise, recovery, 30);
       assert.equal(first.ready, false);
       assert.equal(f.state.getMessage('101').state, 'accepted');
       held = f.boundary('1000');
     } finally {
+      t.mock.timers.reset();
       f.gateway.fetchHistory = realFetchHistory;
       f.gateway.recoveryTimeoutMs = realTimeoutMs;
     }
