@@ -10,7 +10,10 @@ const test = require('node:test');
 const root = process.cwd();
 const { DiscordGateway, waitForRecoveryOperation } = require(join(root, 'src/discord'));
 const { SurfaceState } = require(join(root, 'src/state'));
-const { extendNoticeWait, noticeWait } = require(join(root, 'src/state/notice-retries'));
+const { noticeWait } = require(join(root, 'src/state/notice-retries'));
+const { storeRateLimitWait } = require(join(root, 'src/state/transport-receipts'));
+const storeNoticeWait = (state, destination, dueAt, at, global) =>
+  storeRateLimitWait(state, global ? { global } : { notice: destination }, { retryAfterMs: dueAt - at, at });
 const { ChannelType } = require(require.resolve('discord.js', { paths: [root] }));
 const { presentation, click, canonicalRoute, NATIVE_ID } = require(join(root, 'test/decision-state-fixture'));
 const { startUnrecordedAnswerNotice, flushEndedAnswerNotices } = require(join(root, 'src/discord/unrecorded-answer-notice'));
@@ -484,7 +487,7 @@ for (const count of [1, 50, 500]) {
         recordEndedAnswerInTransaction(state, { ...TARGET, interactionId: `781-pending-${i}` }, START);
       }
     });
-    extendNoticeWait(state, 'channel', START + HOUR, START, true);
+    storeNoticeWait(state, 'channel', START + HOUR, START, true);
     const meter = sqlMeter(t, state);
     const gateway = await boot(t, createGateway);
     const startCost = meter.take();
@@ -523,12 +526,12 @@ for (const [scenario, expectedWakes] of Object.entries({
       if (click) send('first', gateway, click);
       else await gateway.startDecisionRecovery(undefined, null, true);
     } else if (scenario === 'paused binding at due time') {
-      extendNoticeWait(state, 'channel', START + GAP, START, false);
+      storeNoticeWait(state, 'channel', START + GAP, START, false);
       send('first', gateway, click);
       state.setBindingReadiness('channel', 'recovering');
       await idle(gateway);
     } else if (click) {
-      extendNoticeWait(state, 'channel', START + HOUR, START, true);
+      storeNoticeWait(state, 'channel', START + HOUR, START, true);
       send('first', gateway, click);
     } else {
       await gateway.startDecisionRecovery(undefined, null, true);
@@ -551,7 +554,7 @@ for (const kind of ['first', 'ending']) {
       if (!/\/(notice-retry-schedule|answer-notice-scheduler)\.js:/.test(new Error().stack)) return timer(callback, delay, ...args);
       return timer((...given) => { wakes++; return callback(...given); }, delay, ...args);
     });
-    extendNoticeWait(state, 'channel', START + 1000, START, false);
+    storeNoticeWait(state, 'channel', START + 1000, START, false);
     events.send = async () => {
       if (events.posts.length === 1) throw Object.assign(limit(), { retry_after: 3600 });
       return { id: 'posted' };
@@ -696,7 +699,7 @@ for (const kind of ['first', 'ending']) {
       t.mock.method(state.db, 'exec', sql => {
         if (!wrote && checkedParent && sql === 'BEGIN IMMEDIATE') {
           wrote = true;
-          extendNoticeWait(other, 'channel', START + 1000, START, global);
+          storeNoticeWait(other, 'channel', START + 1000, START, global);
         }
         return exec(sql);
       });
@@ -715,7 +718,7 @@ for (const kind of ['first', 'ending']) {
 test('failed startup clears the armed answer notice wake and the next start finds the debt', async t => {
   const { state, events, createGateway } = setup(t);
   state.transaction(() => recordEndedAnswerInTransaction(state, TARGET, START));
-  extendNoticeWait(state, 'channel', START + 1000, START, false);
+  storeNoticeWait(state, 'channel', START + 1000, START, false);
   const timer = setTimeout;
   let wakes = 0;
   t.mock.method(globalThis, 'setTimeout', (callback, delay, ...args) => {
