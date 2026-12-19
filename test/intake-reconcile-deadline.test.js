@@ -229,6 +229,8 @@ test('T2: a permanently pending destination does not block a healthy destination
   f.gateway.client.channels.fetch = id => {
     if (id === '1000') {
       stuckFetches += 1;
+      // The deadline passes while this lookup is stuck, so the healthy reply depends on the reconciliation retry.
+      t.mock.timers.tick(30);
       return new Promise(() => {});
     }
     return originalFetch(id);

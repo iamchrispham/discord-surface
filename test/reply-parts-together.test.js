@@ -565,9 +565,9 @@ async function stopScenario(t, channelId, { stored, reconnect = false, holdIntak
   let historyRead = false;
   let pass;
   let stop;
-  const aborted = Promise.withResolvers();
+  let aborted = false;
   const abortNativeWork = f.gateway.consumer.abortNativeWork;
-  f.gateway.consumer.abortNativeWork = () => { aborted.resolve(); return abortNativeWork(); };
+  f.gateway.consumer.abortNativeWork = () => { aborted = true; return abortNativeWork(); };
   try {
     f.gateway.boundMessage(f.message('101', channelId));
     await transport.firstSent;
@@ -596,7 +596,7 @@ async function stopScenario(t, channelId, { stored, reconnect = false, holdIntak
     await waitForCondition(() => historyRead);
     stop = f.gateway.stop();
     // Held intake keeps the stop waiting on recovery, so the release must not wait for the abort it holds back.
-    if (!holdIntake) await aborted.promise;
+    if (!holdIntake) await waitForCondition(() => aborted);
     transport.releaseFirst();
     await waitForCondition(() => f.state.getMessage('101')?.state !== 'replying');
     await within(200, () => transport.requests.includes('answer 102'));

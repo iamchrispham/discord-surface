@@ -139,6 +139,8 @@ test('P2 reply-ready custody gets a fresh reconciliation deadline after an earli
   f.gateway.client.channels.fetch = async id => {
     if (id === '1000' && firstFetch) {
       firstFetch = false;
+      // The deadline passes while this lookup is pending, so 102 depends on the reconciliation retry.
+      t.mock.timers.tick(30);
       return pendingFirstFetch;
     }
     return f.channels.get(id);

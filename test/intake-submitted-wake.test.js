@@ -135,8 +135,8 @@ test('a reply-ready continuation whose pass fails is run again by the hand-off a
   assert.equal(f.replies.length, 0);
 
   t.mock.timers.tick(HANDOFF_INITIAL_DELAY_MS);
-  t.mock.timers.reset();
   await f.gateway.recoveryHandoff.idle();
+  t.mock.timers.reset();
   assert.equal(f.state.getMessage('101').state, 'replied', lines.join('\n'));
   assert.deepEqual({ replies: f.replies.length, fetches }, { replies: 1, fetches: 2 });
 });
