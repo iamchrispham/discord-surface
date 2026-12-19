@@ -669,7 +669,8 @@ the parent session.
 A signed watcher notice whose courier attempt was retired, by courier recovery or by
 `recover --message-id <id> --resolution not_submitted`, can only be sent again over the courier
 route it was signed for. When that route is registered again at a new generation, whether
-replaced or reactivated, the notice can never be sent and holds its session. `status` lists it as
+replaced or reactivated, or is revoked, the notice can never be sent and holds its session, since a
+revoked route only becomes active again at a higher generation. `status` lists it as
 `not_submitted` with the courier recovery command, and `courierDeliveries` gives its latest
 attempt the reason `release_required`. That command then releases the notice: it records the
 not-executed disposition with the notice's native session, its generation, the retired attempt

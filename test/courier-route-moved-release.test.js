@@ -24,7 +24,7 @@ function gatewayFor(t, f, calls) {
     send: async () => ({ id: 'post' }) };
   const parent = { ...thread, id: '1000', type: ChannelType.GuildText, isThread: () => false, parentId: null };
   const gateway = new DiscordGateway({
-    state: f.state, stateDir: f.dir, courierRoute: { routeId: f.route.routeId }, fetchHistory: async () => [],
+    state: f.state, stateDir: f.dir, courierRoute: { routeId: f.selectedRouteId || f.route.routeId }, fetchHistory: async () => [],
     client: { user: { id: '1234' }, on() {}, off() {}, async destroy() {},
       channels: { fetch: async key => (key === '2000' ? thread : parent) } },
     providers: { codex: {
@@ -209,6 +209,39 @@ test('released before the later instruction arrives, the instruction is dispatch
   await pass();
   assert.deepEqual(calls, { courier: [LATER], parent: [] });
 });
+
+for (const selected of [null, 'route-2']) {
+  test(`a retired notice whose signed route was revoked, ${selected ? 'with another route selected' : 'with nothing registered after it'}, ` +
+    'is released by the printed courier command and the later instruction is dispatched once', { timeout: 10_000 }, async t => {
+    const { f, attemptId } = retiredNotice(t, COURIER_RECOVERY_TRIGGERS.EXPLICIT);
+    humanMessage(f, LATER, 'later instruction');
+    f.state.revokeCourierRoute(f.route.routeId, 'fixture route revoked');
+    if (selected) {
+      f.state.registerCourierRoute({ ...f.route, routeId: selected });
+      f.selectedRouteId = selected;
+    }
+    const calls = { courier: [], parent: [] };
+    let harness = gatewayFor(t, f, calls);
+    harness.gateway.consumer.processAccepted(f.state.getMessage(LATER)).catch(() => {});
+    await harness.pass();
+    assert.deepEqual({ calls, later: f.state.getMessage(LATER).state, endsWith: heldRow(f)?.endsWith, projection: projected(f) },
+      { calls: { courier: [], parent: [] }, later: MESSAGE_STATES.ACCEPTED, endsWith: courierCommand(attemptId),
+        projection: [[true, 'release_required']] });
+
+    const released = runCommand(f, attemptId);
+    harness = await restart(t, f, calls, harness);
+    await harness.pass();
+    // With no active route at all, the later instruction is then refused for its own missing route, as any message is.
+    const later = selected
+      ? { calls: { courier: [LATER], parent: [] }, state: MESSAGE_STATES.REPLIED, held: [] }
+      : { calls: { courier: [], parent: [] }, state: MESSAGE_STATES.ACCEPTED,
+        held: [[LATER, 'not_submitted', 'discord-surface recover --intake-channel-id 1000']] };
+    assert.deepEqual({ duplicate: released.duplicate, released: released.released, notice: f.state.getMessage(NOTICE).state,
+      dispositions: notExecuted(f).length, later: { calls, state: f.state.getMessage(LATER).state,
+        held: f.state.statusHistory().heldSessions.map(row => [row.messageId, row.reason, row.endsWith]) } },
+    { duplicate: false, released: true, notice: MESSAGE_STATES.REJECTED, dispositions: 1, later });
+  });
+}
 
 test('a notice not yet retired when its route moved takes two runs: the first retires, status names the command, the second releases', t => {
   const { f, message } = createWatcherFixture(t, { messageId: NOTICE });

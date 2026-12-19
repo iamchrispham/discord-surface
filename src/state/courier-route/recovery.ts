@@ -7,6 +7,7 @@ import {
   COURIER_RECOVERY_SOURCES,
   COURIER_RECOVERY_TRIGGERS,
   COURIER_RESULT_STATUSES,
+  COURIER_ROUTE_STATES,
   courierAuthorizationReason
 } from './constants';
 import { hasCourierForwardClaim, hasRetiredCourierAttempt } from './forward';
@@ -85,14 +86,16 @@ function needsRetryConfirmation(state: RecoveryState, message: CourierMessage, a
     !retiredByRecovery(state, message.id, Number(attempt.attempt.receiptId), attempt.attempt.attemptId, COURIER_RECOVERY_TRIGGERS.EXPLICIT));
 }
 
-// A notice's successor must use the route its retired predecessor was signed for, so once that route moves only a release
-// ends the hold. The successor also counts the empty retirement message recovery writes, which retiredByRecovery does not.
+// A notice's successor must use the route its retired predecessor was signed for, so once that route moves or is revoked
+// (registerRoute never reactivates a generation) only a release ends the hold. The successor also counts the empty
+// retirement message recovery writes, which retiredByRecovery does not.
 function signedRouteGone(deps: CourierDependencies, state: RecoveryState, message: CourierMessage, latest: CourierAttemptRecord): boolean {
   const { attemptId, receiptId } = latest.attempt;
   const retired = message.watcherNotice && (retiredByRecovery(state, message.id, Number(receiptId), attemptId) ||
     retiredCourierPredecessor(deps, state, message.id) === attemptId);
   const route = retired ? getRoute(deps, state, latest.attempt.route.routeId) : null;
-  return Boolean(route && !courierPredecessorRouteMatches(deps, state, message.id, attemptId, route));
+  return Boolean(route && (route.status === COURIER_ROUTE_STATES.REVOKED ||
+    !courierPredecessorRouteMatches(deps, state, message.id, attemptId, route)));
 }
 
 // Takes the stored message: the event a listener receives does not carry the watcher notice.
