@@ -803,6 +803,28 @@ test('a first expiry answer waits for a shared limit and gets one attempt', FIXT
     ['sent', 'Discord rate limit exceeded the delivery window']);
 });
 
+for (const late of [false, true]) test(`${late ? '' : 'as on main: '}a copy 429 whose body comes ${late ? '100 ms late' : 'at once'} stores its wait from the headers`, FIXTURE, async t => {
+  const f = fixture(t);
+  f.binding('201');
+  await f.ready();
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const handled = Promise.withResolvers();
+  let limitedAt;
+  f.setPostBehavior(({ channelId, complete }) => {
+    if (channelId !== '201' || limitedAt) return complete();
+    limitedAt = Date.now();
+    return { ok: false, status: 429, headers: new Headers({ 'retry-after': '2' }), json: async () => {
+      if (late) t.mock.timers.tick(100);
+      setImmediate(handled.resolve);
+      return { retry_after: 2 };
+    } };
+  });
+  f.client.emit('messageCreate', f.message());
+  await handled.promise;
+  assert.equal(noticeWait(f.state, '201'), limitedAt + 2000);
+  await f.gateway.stop();
+});
+
 test('a retry beyond the hour is reported as rate limited and never sent early', FIXTURE, async t => {
   const f = fixture(t);
   f.binding('201');

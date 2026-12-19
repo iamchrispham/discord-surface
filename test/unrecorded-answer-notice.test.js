@@ -1220,6 +1220,22 @@ for (const first of [true, false]) {
   });
 }
 
+for (const late of [false, true]) test(`${late ? '' : 'as on main: '}a direct answer notice 429 whose body comes ${late ? '100 ms late' : 'at once'} stores its wait from the headers`, { timeout: 30000 }, async t => {
+  const f = setup(t);
+  const { start } = simulation(t, f);
+  attemptAtMinute(f, admit(f));
+  const gateway = start();
+  gateway.discordToken = 'fixture-token';
+  gateway.client.rest = {};
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: false, status: 429, headers: new Headers({ 'retry-after': '2' }),
+    body: { cancel: async () => {} }, json: async () => {
+      if (late) t.mock.timers.setTime(Date.now() + 100);
+      return { retry_after: 2 };
+    } }));
+  await pass(gateway);
+  assert.deepEqual([noticeWait(f.state, 'channel'), noticeWait(f.state, 'unrelated-destination')], [START + 2000, 0]);
+});
+
 test('the sender uses the shared notice outcome vocabulary', { timeout: 30000 }, () => {
   const { ANSWER_NOTICE_OUTCOMES } = require('../dist/state/decision/answer-notice-outcome');
   const source = fs.readFileSync(require.resolve('../src/discord/unrecorded-answer-notice'), 'utf8');

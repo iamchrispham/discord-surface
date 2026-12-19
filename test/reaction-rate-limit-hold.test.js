@@ -532,6 +532,118 @@ for (const global of [false, true]) test(`a ${global ? 'global' : 'channel'} wai
   assert.deepEqual([reactionHold(state, CODEX), activeGlobalWait(state) ?? 0], [START + 3_600_000, global ? START + 3_600_000 : 0]);
 });
 
+const storedWait = (state, key) => Number(state.db.prepare('SELECT value FROM meta WHERE key=?').get(key)?.value ?? 0);
+const RECEIPT_WAIT = channelId => `transport-receipt-rate-limit:${channelId}`;
+const RESET_ONLY = { headers: { 'x-ratelimit-reset-after': '4' }, body: { message: 'You are being rate limited.' } };
+
+async function drained(gateway) {
+  for (let turn = 0; turn < 5; turn += 1) {
+    await new Promise(resolve => setImmediate(resolve));
+    await Promise.all([...gateway.inFlight]);
+  }
+}
+
+async function withLateBody(t, sim, planned, work, beforeBody = () => {}, lateMs = 100) {
+  const bodyRead = Promise.withResolvers();
+  const bodyGate = Promise.withResolvers();
+  sim.plan.push({ ...planned, bodyRead, bodyGate });
+  const running = work();
+  await bodyRead.promise;
+  t.mock.timers.tick(lateMs);
+  beforeBody();
+  bodyGate.resolve();
+  return running;
+}
+
+for (const late of [false, true]) test(`${late ? '' : 'as on main: '}a text receipt 429 whose body comes ${late ? '100 ms late' : 'at once'} stores its destination wait from the headers`, async t => {
+  const { state, gateway, sim, watcher } = setup(t);
+  await watcher.stop();
+  state.setBindingReadiness(CODEX, 'pending');
+  const text = await withLateBody(t, sim, { wait: 2000, global: false },
+    () => gateway.consumer.issueTransportReceipt(accept(state, CODEX, '2601')), undefined, late ? 100 : 0);
+  assert.deepEqual([text.outcome.outcome, text.outcome.rateLimitedUntil, storedWait(state, RECEIPT_WAIT(CODEX))],
+    ['rate_limited', START + 2000, START + 2000]);
+});
+
+test('a text receipt 429 with only X-RateLimit-Reset-After holds its destination for that wait', async t => {
+  const { state, gateway, sim, watcher } = setup(t);
+  await watcher.stop();
+  state.setBindingReadiness(CODEX, 'pending');
+  sim.plan.push({ wait: 4000, global: false, ...RESET_ONLY });
+  const text = await gateway.consumer.issueTransportReceipt(accept(state, CODEX, '2611'));
+  assert.deepEqual([text.outcome.outcome, storedWait(state, RECEIPT_WAIT(CODEX))], ['rate_limited', START + 4000]);
+});
+
+for (const late of [false, true]) test(`${late ? '' : 'as on main: '}a notice 429 whose body comes ${late ? '100 ms late' : 'at once'} stores its destination wait from the headers`, async t => {
+  const { state, gateway, sim, watcher } = setup(t);
+  await watcher.stop();
+  failedDispatch(state, gateway, CODEX, '2621');
+  await withLateBody(t, sim, { wait: 2000, global: false }, () => settled(gateway, gateway.reconcilePending()), undefined, late ? 100 : 0);
+  assert.deepEqual([noticeWait(state, CODEX), activeGlobalWait(state), counts(sim)], [START + 2000, null, { requests: 1, limited: 1 }]);
+});
+
+test('as on main: a notice 429 naming less than a second keeps the notice destination floor of one second', async t => {
+  const { state, gateway, sim, watcher } = setup(t);
+  await watcher.stop();
+  failedDispatch(state, gateway, CODEX, '2622');
+  sim.plan.push({ wait: 250, global: false });
+  await settled(gateway, gateway.reconcilePending());
+  assert.equal(noticeWait(state, CODEX), START + 1000);
+});
+
+test('a notice 429 with only X-RateLimit-Reset-After is not tried again before that wait', async t => {
+  const { state, gateway, sim, watcher } = setup(t);
+  await watcher.stop();
+  failedDispatch(state, gateway, CODEX, '2631');
+  sim.plan.push({ wait: 4000, global: false, ...RESET_ONLY });
+  await settled(gateway, gateway.reconcilePending());
+  assert.equal(noticeWait(state, CODEX), START + 4000);
+  t.mock.timers.tick(1100);
+  await drained(gateway);
+  assert.deepEqual(counts(sim), { requests: 1, limited: 1 });
+  t.mock.timers.tick(2900);
+  await drained(gateway);
+  assert.deepEqual(counts(sim), { requests: 2, limited: 1 });
+});
+
+for (const lateMs of [0, 100]) test(`${lateMs ? '' : 'as on main: '}an older 429 whose body arrives ${lateMs} ms after a newer one-hour hold leaves that hold whole`, async t => {
+  const { state, gateway, sim, watcher } = setup(t);
+  await watcher.stop();
+  pickedUp(state, CODEX, '2641');
+  const newer = START + lateMs + 3_600_000;
+  // What a newer 429 on the same channel stores at its own headers, after the first one's headers.
+  await withLateBody(t, sim, { wait: 2000, global: false }, () => gateway.deliverAcknowledgment('2641'),
+    () => state.db.prepare('INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)').run(REACTION_WAIT(CODEX), String(newer)), lateMs);
+  assert.equal(reactionHold(state, CODEX), newer);
+});
+
+test('a notice global 429 reported without the shared hold still leaves the global wait', async t => {
+  const { state, gateway, watcher } = setup(t);
+  await watcher.stop();
+  failedDispatch(state, gateway, CODEX, '2651');
+  t.mock.method(gateway, 'sendTransportReceipt', async () => {
+    throw Object.assign(new Error('Discord direct post request rejected'),
+      { status: 429, outcome: 'rate_limited', retryAfterMs: 2000, globalRateLimit: true });
+  });
+  await settled(gateway, gateway.reconcilePending());
+  assert.deepEqual([activeGlobalWait(state), noticeWait(state, CLAUDE)], [START + 2000, START + 2000]);
+});
+
+test('a notice global 429 whose two hold writes failed is held by its outcome, still from the headers', async t => {
+  const { state, gateway, sim, watcher } = setup(t);
+  await watcher.stop();
+  failedDispatch(state, gateway, CODEX, '2661');
+  state.db.exec(`CREATE TEMP TRIGGER refuse_global_wait_871 BEFORE INSERT ON meta WHEN NEW.key = 'delivery-notice-rate-limit::global'
+    BEGIN SELECT RAISE(ABORT, 'fixture refusal'); END`);
+  const record = state.recordNotSubmittedNoticeOutcome.bind(state);
+  t.mock.method(state, 'recordNotSubmittedNoticeOutcome', (...args) => {
+    state.db.exec('DROP TRIGGER IF EXISTS refuse_global_wait_871');
+    return record(...args);
+  });
+  await withLateBody(t, sim, { wait: 2000, global: true }, () => settled(gateway, gateway.reconcilePending()));
+  assert.deepEqual([activeGlobalWait(state), counts(sim)], [START + 2000, { requests: 1, limited: 1 }]);
+});
+
 const SRC = path.join(__dirname, '..', 'src');
 
 function sourcesMatching(pattern, dir = SRC) {
@@ -545,6 +657,25 @@ function sourcesMatching(pattern, dir = SRC) {
 
 test('reactions are sent only from the shared request', () => {
   assert.deepEqual(sourcesMatching(/\.react\s*\(|\/reactions\//), [path.join('discord', 'transport-receipts.js')]);
+});
+
+test('every wait a 429 leaves is stored by the one shared function', () => {
+  const writer = /\b(extendNoticeWait|extendReceiptWait)\s*\(/;
+  const each = new RegExp(writer.source, 'g');
+  assert.deepEqual(sourcesMatching(writer).sort(), [path.join('state', 'notice-retries.js'), path.join('state', 'transport-receipts.js')]);
+  const owner = fs.readFileSync(path.join(SRC, 'state', 'transport-receipts.js'), 'utf8');
+  const start = owner.indexOf('function storeRateLimitWait(');
+  const body = owner.slice(start, owner.indexOf('\n}\n', start));
+  const definitions = /function\s+(extendNoticeWait|extendReceiptWait)\s*\(/g;
+  for (const site of ['notice-retries.js', 'transport-receipts.js']) {
+    const source = fs.readFileSync(path.join(SRC, 'state', site), 'utf8');
+    const callsOutsideOwner = source.match(each).length - (source.match(definitions)?.length ?? 0) - (site === 'transport-receipts.js' ? body.match(each).length : 0);
+    assert.equal(callsOutsideOwner, 0, site);
+  }
+  assert.deepEqual(sourcesMatching(/transport-receipt-rate-limit:|delivery-notice-rate-limit:/).sort(),
+    [path.join('state', 'notice-retries.js'), path.join('state', 'transport-receipts.js')]);
+  assert.deepEqual(sourcesMatching(/\b(GLOBAL_WAIT_KEY|WAIT_PREFIX|RECEIPT_WAIT_PREFIX|rateLimitKey)\b/).sort(),
+    [path.join('state', 'decision', 'answer-notice-schedule.js'), path.join('state', 'notice-retries.js'), path.join('state', 'transport-receipts.js')]);
 });
 
 test('each wait for a 429 body stores the hold from the headers before it awaits the body', () => {

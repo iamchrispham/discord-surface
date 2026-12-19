@@ -6,7 +6,7 @@ const { sendDiscordMessage } = require('./http-transport');
 const { caughtField, classifyDiscordRecoveryResponse } = require('./recovery-fetch');
 const { classifyTransportReceiptError } = require('./transport-receipts');
 const { NOTICE_RETRY_GAP_MS } = require('./notice-retry-schedule');
-const { extendNoticeWait } = require('../state/notice-retries');
+const { rateLimitWaitEnd, storeRateLimitWait } = require('../state/transport-receipts');
 const { ANSWER_NOTICE_KIND } = require('../state/decision/answer-notice-schedule');
 const { ANSWER_NOTICE_OUTCOMES: OUTCOME } = require('../../dist/state/decision/answer-notice-outcome');
 const {
@@ -16,8 +16,6 @@ const {
   DECISION_ANSWER_EXPIRY_REASON, deferUnclaimedEndedAnswerNotice, recordEndedAnswerLookupFailure,
   reserveEndedAnswerNotice, settleEndedAnswerNotice
 } = require('../../dist/state/decision/ended-answer-notice');
-
-const BARE_RATE_LIMIT_WAIT_MS = 1_000;
 
 async function fetchNoticeChannel(client, id, signal) {
   if (!(client instanceof Client)) return client.channels.fetch(id, { force: true, signal });
@@ -136,13 +134,11 @@ async function sendAnswerNotice(gateway, target, signal, waitForRecoveryOperatio
     const classified = classifyTransportReceiptError(error);
     const { accessRefusal, missingChannel, rateLimit: limit } = classifyDiscordRecoveryResponse(error);
     chargeUnclaimedEnding ||= accessRefusal || missingChannel;
-    const now = Date.now();
-    const retryAt = limit
-      ? Math.min(Number.MAX_SAFE_INTEGER, now + (limit.retryAfterMs ?? BARE_RATE_LIMIT_WAIT_MS))
-      : now + NOTICE_RETRY_GAP_MS;
     if (limit) {
-      rateLimit = { retryAt, now, global: limit.global || caughtField(error, 'globalRateLimit') === true };
+      rateLimit = { retryAfterMs: limit.retryAfterMs, at: caughtField(error, 'rateLimitedAt') ?? Date.now(),
+        global: limit.global || caughtField(error, 'globalRateLimit') === true };
     }
+    const retryAt = rateLimit ? rateLimitWaitEnd(rateLimit) : Date.now() + NOTICE_RETRY_GAP_MS;
     if (!requestStarted && !available() && !limit) outcome = { kind: OUTCOME.SKIPPED };
     else if (limit || !requestStarted || [OUTCOME.NOT_SENT, 'rejected', 'rate_limited'].includes(classified)) {
       outcome = { kind: OUTCOME.NOT_SENT, retryAt };
@@ -154,7 +150,7 @@ async function sendAnswerNotice(gateway, target, signal, waitForRecoveryOperatio
     }
     if (attempt != null || outcome.kind === OUTCOME.NOT_SENT || (!first && skippedRetryAt !== undefined)) {
       saveOutcome(() => {
-        if (rateLimit) extendNoticeWait(state, parentChannelId, rateLimit.retryAt, rateLimit.now, rateLimit.global);
+        if (rateLimit) storeRateLimitWait(state, rateLimit.global ? { global: true } : { notice: parentChannelId }, rateLimit);
         let exhausted;
         if (first) exhausted = settleUnrecordedAnswerNotice(state, interactionId, attempt, outcome, skippedRetryAt);
         else if (attempt != null) exhausted = settleEndedAnswerNotice(state, interactionId, attempt, outcome);

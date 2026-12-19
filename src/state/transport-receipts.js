@@ -17,6 +17,7 @@ function receiptRetryRouteIsCurrent(message, attempt, check) {
 }
 
 const RECEIPT_WAIT_MAX_MS = 60 * 60 * 1000;
+const BARE_RATE_LIMIT_WAIT_MS = 1_000;
 const RECEIPT_WAIT_PREFIX = 'transport-receipt-rate-limit:';
 const rateLimitKey = channelId => RECEIPT_WAIT_PREFIX + channelId;
 const receiptDestination = message => message.deliveryChannelId || message.channelId;
@@ -59,13 +60,14 @@ function activeReceiptWait(state, message, now = Date.now()) {
   return null;
 }
 
-function extendReceiptWait(state, destination, until, now) {
+// Read at the real present, so a call naming an earlier moment never cuts a stored wait.
+function extendReceiptWait(state, destination, until) {
+  const now = Date.now();
   pruneExpiredReceiptWaits(state, now);
   const bounded = Math.min(until, now + RECEIPT_WAIT_MAX_MS);
   if (bounded > now && bounded > (activeReceiptWait(state, { channelId: destination }, now) ?? 0)) {
     state.db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run(rateLimitKey(destination), String(bounded));
   }
-  return bounded;
 }
 
 // Discord counts a channel's reactions apart from its messages, so they wait under their own key with the receipt waits' cap and sweeps.
@@ -81,9 +83,19 @@ function reactionHold(state, channelId, now = Date.now()) {
   return Math.max(activeReceiptWait(state, { channelId: reactionDestination(channelId) }, now) ?? 0, activeGlobalWait(state, now) ?? 0);
 }
 
-function holdReactions(state, channelId, until, global, now = Date.now()) {
-  if (global) extendNoticeWait(state, null, Math.min(until, now + RECEIPT_WAIT_MAX_MS), now, true);
-  else if (channelId) extendReceiptWait(state, reactionDestination(channelId), until, now);
+// Counted from `at`, when the 429's headers arrived, with the floor and cap its sender keeps.
+function rateLimitWaitEnd({ retryAfterMs, resetAfterMs, at } = {}, { floorMs = 0, capMs = Infinity } = {}) {
+  const waitMs = Math.max(floorMs, retryAfterMs ?? (resetAfterMs > 0 ? resetAfterMs : BARE_RATE_LIMIT_WAIT_MS));
+  return Math.min(Number.MAX_SAFE_INTEGER, (at ?? Date.now()) + Math.min(waitMs, capMs));
+}
+
+// The one writer of every wait a 429 leaves. Storing the same wait twice changes nothing, and no call shortens a stored wait.
+function storeRateLimitWait(state, { reaction, receipt, notice, global = false }, limit, rules) {
+  const until = rateLimitWaitEnd(limit, rules);
+  if (global) extendNoticeWait(state, null, until, Date.now(), true);
+  else if (notice != null) extendNoticeWait(state, notice, until, Date.now(), false);
+  else if (reaction || receipt) extendReceiptWait(state, reaction ? reactionDestination(reaction) : receipt, until);
+  return until;
 }
 
 function createTransportReceiptHandlers({
@@ -287,7 +299,7 @@ function createTransportReceiptHandlers({
     });
   },
 
-  recordTransportReceiptOutcome(messageId, outcome, detail = {}, transport = null) {
+  recordTransportReceiptOutcome(messageId, outcome, { rateLimit, ...detail } = {}, transport = null) {
     assertText(messageId, 'messageId', 128);
     if (!TRANSPORT_RECEIPT_OUTCOMES.includes(outcome)) throw new BindingError('invalid transport receipt outcome');
     return this.transaction(() => {
@@ -295,10 +307,11 @@ function createTransportReceiptHandlers({
       if (!record?.attempt) throw new BindingError('transport receipt attempt is unknown');
       if (record.outcome) return record;
       const next = { ...detail, nonce: record.attempt.nonce, outcome };
-      if (transport === null && (next.retryable === true || Number.isSafeInteger(next.rateLimitedUntil))) {
+      if (transport === null && (next.retryable === true || rateLimit)) {
         const message = this.getMessage(messageId);
-        if (message && Number.isSafeInteger(next.rateLimitedUntil)) {
-          next.rateLimitedUntil = extendReceiptWait(this, receiptDestination(message), next.rateLimitedUntil, Date.now());
+        if (rateLimit) {
+          next.rateLimitedUntil = storeRateLimitWait(this, { receipt: message && receiptDestination(message) }, rateLimit,
+            { capMs: RECEIPT_WAIT_MAX_MS });
         }
         if (receiptRetrySpent(record.attempt, next) || !message || message.state === MESSAGE_STATES.REJECTED ||
             !receiptRetryRouteIsCurrent(message, record.attempt, this.currentMessageBinding(message))) {
@@ -371,13 +384,13 @@ function createTransportReceiptHandlers({
         const latest = noticeAttempt(this, messageId, receipts, holdId, detail.parent === true);
         if (!latest || latest.id !== detail.attemptId || latest.kind !== receipts.ATTEMPT) return false;
         let dueAt = parseJson(latest.detail, {}).dueAt ?? 0;
-        const { retryAfterMs, globalRateLimit, destination, skipped, deferredUntil, ...record } = detail;
+        const { rateLimit, globalRateLimit, destination, skipped, deferredUntil, ...record } = detail;
         const unspent = outcome === 'rate_limited' || skipped === true;
         if (outcome === 'rate_limited') {
-          const now = Date.now();
-          dueAt = Math.min(Number.MAX_SAFE_INTEGER, now + Math.max(1_000, retryAfterMs ?? 1_000));
-          // The sender already stored a global wait counted from the 429's headers, and this is after its body.
-          if (!globalRateLimit) extendNoticeWait(this, destination, dueAt, now, false);
+          dueAt = Math.min(Number.MAX_SAFE_INTEGER, Date.now() + Math.max(1_000, rateLimit?.retryAfterMs ?? 1_000));
+          // The sender stored this global wait from the headers already, unless its write failed.
+          if (globalRateLimit) storeRateLimitWait(this, { global: true }, rateLimit, { capMs: RECEIPT_WAIT_MAX_MS });
+          else storeRateLimitWait(this, { notice: destination }, rateLimit, { floorMs: 1_000 });
         } else if (skipped) {
           dueAt = deferredUntil ?? 0;
         }
@@ -495,4 +508,5 @@ function createTransportReceiptHandlers({
   };
 }
 
-module.exports = { activeGlobalWait, createTransportReceiptHandlers, FAILED_NOTICE_TRIES, holdReactions, reactionHold };
+module.exports = { activeGlobalWait, createTransportReceiptHandlers, FAILED_NOTICE_TRIES, RECEIPT_WAIT_MAX_MS, rateLimitWaitEnd,
+  reactionHold, storeRateLimitWait };

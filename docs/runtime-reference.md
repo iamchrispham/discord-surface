@@ -1514,10 +1514,12 @@ attempt. The receipt can appear after the session has already answered. Permissi
 uncertain sends and older records without proof that the write never began stay closed.
 The Gateway waits on one receipt at a time per destination. An SDK lookup can outlive its
 deadline and overlap a later receipt. After a rate limit, further receipt work for that
-destination waits through the reported delay, up to one hour, including across Gateway restart.
+destination waits through the reported delay, counted from when the 429's headers arrived, up
+to one hour, including across Gateway restart.
 A stored wait uses the host clock so it survives restart. A forward clock adjustment can
 release the wait early, and a backward adjustment can extend it up to the one-hour cap.
-A response with no wait uses one second. A replay during the wait keeps its attempt. A 429
+A response with no wait in `Retry-After` or its body waits for `X-RateLimit-Reset-After`, else
+one second. A replay during the wait keeps its attempt. A 429
 response closes the attempted receipt write and keeps the header wait even if the body never
 arrives. A rate limit alone leaves delivery availability unchanged and channel recovery coverage
 pending for the next pass. Definite deletion or permission errors keep their usual disposition.
@@ -1548,7 +1550,9 @@ reaction, a receipt or a notice holds every reaction and every receipt on every 
 notices wait it out too. Each hold is stored when the 429's headers arrive and is counted from
 that moment: `Retry-After` or the body's `retry_after`, whichever is longer, else
 `X-RateLimit-Reset-After`, else one second. A body read later can only lengthen the hold or mark
-it global, never restart it. The hold is global when `X-RateLimit-Global` is `true`,
+it global, never restart it, and an older 429 whose body arrives late never shortens a hold a
+newer 429 stored. The waits an answer notice or a Town Hall copy leaves are counted from the
+headers too, from `Retry-After` or the body, else one second. The hold is global when `X-RateLimit-Global` is `true`,
 `X-RateLimit-Scope` is `global`, or the body says `global`. Holds are stored, capped at one hour
 from the headers, so they survive a restart. A 👀 that comes due during a hold is tried when the
 hold ends, and waiting is not an attempt: its row carries `held: true` and a `retryAt` at the end
@@ -2154,10 +2158,13 @@ read the deadlines again. A notice written by an older release without a deadlin
 If Discord reports `Unknown Channel` when the Gateway looks up the original parent, the Gateway
 ends that notice and records the reason as a `stale` outcome.
 
-If Discord rate-limits a notice, that notice waits at least as long as Discord requested before its
-next try. Other notices wait too: those to that destination through its own wait, or, for a global
-rate limit, those to every destination through the global hold that reactions and receipts use,
-counted from the 429's headers and capped at one hour.
+If Discord rate-limits a notice, that notice waits at least as long as Discord requested, and at
+least one second, before its next try. Other notices wait too: those to that destination through
+its own wait, or, for a global rate limit, those to every destination through the global hold that
+reactions and receipts use. Both are counted from the 429's headers, from `Retry-After` or the body,
+else `X-RateLimit-Reset-After`, else one second, and the global hold is capped at one hour. A global
+429 on a notice leaves the global hold even when the sender could not store it as the headers
+arrived.
 The rate-limited request spends no try, including on the final try.
 A process interruption
 after reserving a try can spend it if the Gateway cannot tell whether it posted. A reply may arrive

@@ -6,7 +6,8 @@ const { normalizeAttachments } = require('../attachments');
 const { isForwardedMessage } = require('../forwarded-message');
 const { scheduleTimeout } = require('../scheduled-callback');
 const { TOWN_HALL_POSITION_KEY } = require('../state/configuration');
-const { extendNoticeWait, noticeWait } = require('../state/notice-retries');
+const { noticeWait } = require('../state/notice-retries');
+const { rateLimitWaitEnd, storeRateLimitWait } = require('../state/transport-receipts');
 const { discordIdAt } = require('./thread-enrollment');
 const { caughtField, classifyDiscordRecoveryResponse } = require('./recovery-fetch');
 const { fetchNoticePage } = require('./notice-history');
@@ -19,7 +20,6 @@ const { OPERATOR_TOWN_HALL_PREFIX, OPERATOR_TOWN_HALL_ORIGINAL_PREFIX: RECORD_PR
   require('../../dist/state/town-hall-journal/held-children');
 
 const HOUR_MS = 60 * 60 * 1000;
-const BARE_RATE_LIMIT_WAIT_MS = 1000;
 const NONCE_PREFIX = OPERATOR_TOWN_HALL_PREFIX + 'nonce:';
 const MESSAGE_LIMIT = 2000;
 const ORIGINAL_LIMIT = 10000;
@@ -219,11 +219,11 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
     return true;
   }
 
-  function change(key, index, stage, update, wait = null) {
+  function change(key, index, stage, update, limit = null) {
     const record = state.transaction(() => {
       const record = read(state, key);
       const attempt = index === null ? record.reply : record.recipients[index];
-      if (wait) extendNoticeWait(state, attempt.channelId, wait.dueAt, wait.now, wait.global);
+      if (limit) storeRateLimitWait(state, limit.global ? { global: true } : { notice: attempt.channelId }, limit);
       const receipt = { key, index, guildId: record.guildId, channelId: attempt.channelId, botId: update.botId ?? attempt.botId };
       if (update.messageId) write(state, OPERATOR_TOWN_HALL_POST_PREFIX + update.messageId, receipt);
       if (attempt.stage !== stage) return false;
@@ -322,11 +322,11 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
     } catch (error) {
       const { rateLimit } = classifyDiscordRecoveryResponse(error);
       if (rateLimit) {
-        const now = Date.now();
-        const dueAt = Math.min(Number.MAX_SAFE_INTEGER, now + (rateLimit.retryAfterMs ?? BARE_RATE_LIMIT_WAIT_MS));
-        const global = rateLimit.global || caughtField(error, 'globalRateLimit') === true;
+        const limit = { retryAfterMs: rateLimit.retryAfterMs, at: caughtField(error, 'rateLimitedAt') ?? Date.now(),
+          global: rateLimit.global || caughtField(error, 'globalRateLimit') === true };
+        const dueAt = rateLimitWaitEnd(limit);
         const stage = dueAt >= deadline ? STAGE.RATE_LIMITED : STAGE.PLANNED;
-        const saved = change(key, index, STAGE.SENDING, { stage }, { now, dueAt, global });
+        const saved = change(key, index, STAGE.SENDING, { stage }, limit);
         return saved && stage === STAGE.PLANNED ? dueAt : 0;
       }
       if (caughtField(error, 'outcome') === 'not_sent') {
