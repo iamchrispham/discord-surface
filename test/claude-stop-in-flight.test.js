@@ -16,10 +16,14 @@ const { DiscordGateway } = require('../src/discord');
 const { ClaudeProvider, postUnixJson } = require('../src/native');
 const { MESSAGE_STATES } = require('../src/state');
 const { CLAUDE_ID, fixture } = require('./surface-fixtures');
+const { listenerWakeFixture } = require('./helpers/claude-reoffer-fixture.cjs');
 
 const IDLE_TIMEOUT_MS = 10_000;
 // A stop that waits for the idle timeout takes about 10 s; one that ends the post takes milliseconds.
 const STOP_BOUND_MS = IDLE_TIMEOUT_MS / 2;
+const REOFFER_STOP_BOUND_MS = 2_000;
+const ORIGINAL = '11111111-1111-4111-8111-111111111111';
+const CHECKED = '22222222-2222-4222-8222-222222222222';
 const STOPPED = 'native channel request stopped';
 const STOPPED_BEFORE_WRITE = 'Gateway stopped before the Claude request was written';
 const TRICKLE_MS = 200;
@@ -41,8 +45,8 @@ async function until(predicate, label, limitMs = 30_000) {
 
 // 'answer' replies 202. 'silent' reads the request and never answers. 'trickle' answers with a header that never ends,
 // one byte every 200 ms, and closes after 15 s. 'paused' stops reading after the first bytes arrive.
-async function listen(t, dir, mode) {
-  const socketPath = path.join(dir, 'claude.sock');
+async function listen(t, dir, mode, name = 'claude.sock') {
+  const socketPath = path.join(dir, name);
   const sockets = [];
   const timers = new Set();
   const l = { socketPath, connections: 0, bytes: 0, requests: 0, trickling: false, trickleEnded: false };
@@ -222,6 +226,27 @@ test('a stop once the request has a socket that is still connecting sends nothin
   assert.equal(listener.bytes, 0);
 });
 
+test('a stop inside the handling of a failed connect sends nothing and is not submitted', async t => {
+  const endpoint = path.join(tempDir(t), 'absent.sock');
+  const stop = new AbortController();
+  let connectingAtStop;
+  // The socket's own error listener runs before the request hears of the failed connect.
+  const created = ({ request }) => request.once('socket', socket => socket.prependOnceListener('error', () => {
+    connectingAtStop = socket.connecting;
+    stop.abort();
+  }));
+  const requests = diagnostics.channel('http.client.request.created');
+  requests.subscribe(created);
+  t.after(() => requests.unsubscribe(created));
+
+  const outcome = await new ClaudeProvider().dispatch(message(endpoint), { stopSignal: stop.signal });
+
+  assert.equal(connectingAtStop, false);
+  assert.deepEqual([outcome.status, outcome.stopped, outcome.endpointUnavailable, outcome.error?.message],
+    ['not_submitted', true, undefined, STOPPED_BEFORE_WRITE]);
+  await listenerRemoved(stop.signal);
+});
+
 test('a stop that came before the dispatch opens no connection and is not submitted', async t => {
   const listener = await listen(t, tempDir(t), 'answer');
   const stop = new AbortController();
@@ -286,4 +311,133 @@ test('as on main: a Claude delivery answered in time is submitted, and a stop af
   assert.equal(h.listener.requests, 1);
   assert.deepEqual(h.state.listReceiptsOfKind('dispatch-uncertain'), []);
   assert.deepEqual(h.state.listReceiptsOfKind('dispatch-not-submitted'), []);
+});
+
+// Repeat offers of messages submitted to ORIGINAL, made to the listener its check names CHECKED. Whatever listens on the
+// binding's endpoint is the socket server above, or nothing.
+function reofferFixture(t, post, ids = ['200']) {
+  const f = listenerWakeFixture(t, { post, probe: async () => ({ listenerInstanceId: CHECKED }) });
+  for (const id of ids) {
+    f.enqueue(id);
+    assert.equal(f.state.claimDispatch(id).claimed, true);
+    assert.equal(f.state.markSubmitted(id, null, null, ORIGINAL).state, MESSAGE_STATES.SUBMITTED);
+  }
+  return f;
+}
+
+const offerOutcomes = f => f.reofferOutcomes().map(row => [row.outcome, row.stopped]);
+
+async function nextStart(f) {
+  const restarted = f.createWake();
+  restarted.start();
+  await restarted.wait();
+}
+
+test('a stop during a repeat offer to a listener that never answers ends it at once and records it uncertain', { timeout: 30_000 }, async t => {
+  const f = reofferFixture(t);
+  const listener = await listen(t, f.dir, 'silent', 'listener.sock');
+  f.wake.start();
+  await until(() => listener.requests === 1, 'the repeat offer to reach the listener');
+
+  const started = performance.now();
+  await f.wake.stop();
+  const elapsed = performance.now() - started;
+
+  t.diagnostic(`stop took ${Math.round(elapsed)} ms`);
+  assert.ok(elapsed < REOFFER_STOP_BOUND_MS, `stop took ${Math.round(elapsed)} ms`);
+  assert.deepEqual(offerOutcomes(f), [['uncertain', undefined]]);
+  assert.equal(f.state.getMessage('200').state, MESSAGE_STATES.SUBMITTED);
+});
+
+test('a stop during a repeat offer that wrote nothing is not a failed offer, and the next start offers it at once', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  let posts = 0;
+  let stopped;
+  const f = reofferFixture(t, async (endpoint, event, options) => {
+    if (++posts > 1) return { statusCode: 202, body: '', wrote: true };
+    stopped = f.wake.stop();
+    // Nothing listens on the endpoint, so this post writes nothing whether or not the stop reaches it.
+    return postUnixJson(endpoint, event, options);
+  });
+  f.wake.start();
+  await f.wake.wait();
+  await stopped;
+  const first = offerOutcomes(f);
+
+  await nextStart(f);
+
+  assert.equal(posts, 2, 'the next start offers the message at once');
+  assert.deepEqual(first, [['not_submitted', true]]);
+  assert.deepEqual(f.state.listReceiptsOfKind('claude-reoffer-attempt').map(row => JSON.parse(row.detail).noWrites), [0]);
+  assert.deepEqual(offerOutcomes(f), [['submitted', undefined]]);
+});
+
+test('as on main: a repeat offer to an endpoint that is not there is a failed offer, and the next start waits', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  let posts = 0;
+  const f = reofferFixture(t, async (...args) => {
+    posts += 1;
+    return postUnixJson(...args);
+  });
+  f.wake.start();
+  await f.wake.wait();
+  const first = offerOutcomes(f);
+  await f.wake.stop();
+
+  await nextStart(f);
+
+  assert.equal(posts, 1, 'the next start waits out the retry delay');
+  assert.deepEqual(first, [['not_submitted', undefined]]);
+});
+
+test('as on main: a repeat offer answered in time is submitted, and a stop afterwards changes nothing', async t => {
+  const f = reofferFixture(t);
+  const listener = await listen(t, f.dir, 'answer', 'listener.sock');
+  f.wake.start();
+  await f.wake.wait();
+  const answered = offerOutcomes(f);
+
+  await f.wake.stop();
+
+  assert.equal(listener.requests, 1);
+  assert.deepEqual(answered, [['submitted', undefined]]);
+  assert.deepEqual(offerOutcomes(f), answered);
+  assert.equal(f.state.getMessage('200').state, MESSAGE_STATES.SUBMITTED);
+});
+
+test('as on main: with no stop, a repeat offer to a silent listener ends at the idle timeout as uncertain', { timeout: 30_000 }, async t => {
+  const f = reofferFixture(t);
+  const listener = await listen(t, f.dir, 'silent', 'listener.sock');
+  const started = performance.now();
+
+  f.wake.start();
+  await f.wake.wait();
+
+  const elapsed = performance.now() - started;
+  t.diagnostic(`the repeat offer ended after ${Math.round(elapsed)} ms`);
+  assert.ok(elapsed >= IDLE_TIMEOUT_MS - 100, `the repeat offer ended after ${Math.round(elapsed)} ms`);
+  assert.equal(listener.requests, 1);
+  assert.deepEqual(offerOutcomes(f), [['uncertain', undefined]]);
+});
+
+test('every repeat offer gets the one stop signal, and no abort listener stays on it after the offers end', async t => {
+  const ids = ['200', '201', '202', '203', '204'];
+  const signals = [];
+  const f = reofferFixture(t, async (endpoint, event, options) => {
+    signals.push(options?.signal);
+    return postUnixJson(endpoint, event, options);
+  }, ids);
+  const listener = await listen(t, f.dir, 'answer', 'listener.sock');
+
+  f.wake.start();
+  await f.wake.wait();
+
+  assert.equal(listener.requests, ids.length);
+  assert.equal(new Set(signals).size, 1);
+  assert.ok(signals[0] instanceof AbortSignal);
+  assert.equal(signals[0].aborted, false);
+  // Each post removes its listener when its request closes, which can come after the answer.
+  assert.ok(getEventListeners(signals[0], 'abort').length <= 1);
+  await listenerRemoved(signals[0]);
+  assert.deepEqual(offerOutcomes(f), ids.map(() => ['submitted', undefined]));
 });

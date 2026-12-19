@@ -1531,10 +1531,12 @@ attempt. The receipt can appear after the session has already answered. Permissi
 uncertain sends and older records without proof that the write never began stay closed.
 The Gateway waits on one receipt at a time per destination. An SDK lookup can outlive its
 deadline and overlap a later receipt. After a rate limit, further receipt work for that
-destination waits through the reported delay, up to one hour, including across Gateway restart.
+destination waits through the reported delay, stored as the 429's headers arrive and counted
+from that moment, up to one hour, including across Gateway restart.
 A stored wait uses the host clock so it survives restart. A forward clock adjustment can
 release the wait early, and a backward adjustment can extend it up to the one-hour cap.
-A response with no wait uses one second. A replay during the wait keeps its attempt. A 429
+A response with no wait in `Retry-After` or its body waits for `X-RateLimit-Reset-After`, else
+one second. A replay during the wait keeps its attempt. A 429
 response closes the attempted receipt write and keeps the header wait even if the body never
 arrives. A rate limit alone leaves delivery availability unchanged and channel recovery coverage
 pending for the next pass. Definite deletion or permission errors keep their usual disposition.
@@ -1561,21 +1563,27 @@ Discord counts a channel's reactions apart from its messages, so a 429 on any re
 receipt reaction, holds every later reaction to that channel until its wait has passed. The 👀
 and a text receipt do not hold each other. A receipt reaction is still held by its destination's
 receipt wait, as before, as well as by the reaction wait and the global wait. A global 429 on a
-reaction, a receipt or a notice holds every reaction and every receipt on every channel, and
-notices wait it out too. Each hold is stored when the 429's headers arrive and is counted from
-that moment: `Retry-After` or the body's `retry_after`, whichever is longer, else
-`X-RateLimit-Reset-After`, else one second. A body read later can only lengthen the hold or mark
-it global, never restart it. The hold is global when `X-RateLimit-Global` is `true`,
-`X-RateLimit-Scope` is `global`, or the body says `global`. Holds are stored, capped at one hour
-from the headers, so they survive a restart. A 👀 that comes due during a hold is tried when the
-hold ends, and waiting is not an attempt: its row carries `held: true` and a `retryAt` at the end
+reaction, a receipt, a notice, an answer notice or a Town Hall copy holds every reaction and every
+receipt on every channel, and notices wait it out too. Each hold is stored when the 429's headers
+arrive, before its body is read, and is counted from that moment: `Retry-After` or the body's
+`retry_after`, whichever is longer, else `X-RateLimit-Reset-After`, else one second. A body read
+later can only lengthen the hold or mark it global, never restart it, and an older 429 whose body
+arrives late never shortens a hold a newer 429 stored. A 429 that is not global stores, the same
+way and at the same moment, the wait its sender keeps for its own destination: a receipt's or a
+receipt reaction's destination wait, a notice's, an answer notice's or a Town Hall copy's. Another
+sender to that destination waits while the first body is still being read. The hold is global when
+`X-RateLimit-Global` is `true`, `X-RateLimit-Scope` is `global`, or the body says `global`. Holds
+are stored, capped at one hour from the headers, so they survive a restart. A hold an answer notice
+or a Town Hall copy leaves loses that cap once its body is read. A 👀 that comes due during a hold
+is tried when the hold ends, and waiting is not an attempt: its row carries `held: true` and a `retryAt` at the end
 of the hold, or it is given up the same way when the hold ends past the 60 second window. A
 receipt that comes due during a hold, checked again just before its request after any thread
 lookup, records `not_sent` with `requestSkipped: true` and keeps its retry. It is sent when its
 message is next replayed, as a receipt held by its destination's own wait is, and not when the
 hold ends. Not covered: a not-submitted notice that gets a single try does not wait for the
-global hold, and the channel and thread lookups made before a receipt can still meet a global
-limit.
+global hold, the channel and thread lookups made before a receipt can still meet a global
+limit, and an answer notice sent through the Discord.js client stores its holds only once the
+client reports the 429.
 
 A message to a session reached through a listener (a Claude Channels or Monitor session) that has
 no recorded pickup 5 minutes after its latest offer to the listener gets one reply from the
@@ -2110,7 +2118,23 @@ receipt whose reason says the Gateway stopped, and the binding's readiness does 
 the next start, the message is offered again once its listener is attached and the binding is
 ready, as for any message that waits for the listener. Once the connection is open, the listener may have received part or all
 of the request, so the message is `uncertain`, as when the listener does not answer within the
-10 second idle limit, and it is never replayed automatically.
+10 second idle limit, and it is never replayed automatically. A connection that failed to open
+sent nothing, even when the stop arrives while the Gateway is handling that failure.
+
+A stop also ends a repeat offer of a submitted message in flight at once, judged the same way. A
+repeat offer that had not connected is saved as not written and marked stopped. A stop is not a
+refusal: it does not lengthen the retry delay, and after the next start the message is offered
+again at once to the current listener. A repeat offer stopped after its connection opened is
+uncertain, and that listener is skipped for the message, as for any uncertain offer.
+
+A stop and the idle limit decide whether a request was written in different ways, for a reason.
+A stop can arrive in the moment after the whole request has gone to the listener and before Node
+reports the write as finished, so a stop counts a request as written once its connection is
+open. The idle limit cannot end a request in that moment. While a write is in progress, Node
+checks at each expiry whether more of it was sent since the last check and, if so, waits another
+full period. It reports a finished write on the next turn of its event loop, long before the next
+expiry. A request that the idle limit ends before its write is reported still had part of it
+unsent, so the listener cannot have acted on it.
 
 If the Codex app server cannot start and the operating system reports `ENOENT`, `EACCES`, or
 `ENOTDIR`, the Gateway sends no reply and holds the message. A held message, whether a plain
@@ -2188,10 +2212,14 @@ read the deadlines again. A notice written by an older release without a deadlin
 If Discord reports `Unknown Channel` when the Gateway looks up the original parent, the Gateway
 ends that notice and records the reason as a `stale` outcome.
 
-If Discord rate-limits a notice, that notice waits at least as long as Discord requested before its
-next try. Other notices wait too: those to that destination through its own wait, or, for a global
-rate limit, those to every destination through the global hold that reactions and receipts use,
-counted from the 429's headers and capped at one hour.
+If Discord rate-limits a notice, that notice waits at least as long as Discord requested, and at
+least one second, before its next try. Other notices wait too: those to that destination through
+its own wait, or, for a global rate limit, those to every destination through the global hold that
+reactions and receipts use. Both are stored as the 429's headers arrive and counted from that
+moment, from `Retry-After` or the body,
+else `X-RateLimit-Reset-After`, else one second, and the global hold is capped at one hour. A notice
+429 that `X-RateLimit-Global` marks global leaves the global hold even when the sender could not
+store it as the headers arrived.
 The rate-limited request spends no try, including on the final try.
 A process interruption
 after reserving a try can spend it if the Gateway cannot tell whether it posted. A reply may arrive

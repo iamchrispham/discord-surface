@@ -4,7 +4,7 @@ const { MESSAGE_STATES, PROVIDERS } = require('../state');
 const { printedCommand } = require('../cli/printed-command');
 const { HANDOFF_NOT_RUN } = require('./recovery-handoff');
 const { caughtError, caughtReader, discordRateLimit } = require('./recovery-fetch');
-const { classifyTransportReceiptError } = require('./transport-receipts');
+const { classifyTransportReceiptError, rateLimitFields } = require('./transport-receipts');
 const { guardListener } = require('../scheduled-callback');
 const { createNoticeRetrySchedule } = require('./notice-retry-schedule');
 const { deletedDecisionThread } = require('../state/decision-failure-notice');
@@ -240,7 +240,7 @@ function createNotSubmittedFollowUp({
         reaction: null,
         ...(failed && decision ? { decisionFailure: true, decisionParent: started.parent === true } : {}),
         ...(uncertain ? { uncertain: true, holdId: started.holdId } : {}),
-        ...(durable ? { canSendNotice: schedule.available } : {}),
+        ...(durable ? { canSendNotice: schedule.available, wait: { notice: started.destination } } : {}),
         allowedMentions: { parse: [], repliedUser: false },
         // An answer's id is the click's, which is no message, so its reply goes under the question.
         reply: { messageReference: decision?.questionMessageId ?? message.id, failIfNotExists: false }
@@ -256,7 +256,8 @@ function createNotSubmittedFollowUp({
       const status = rateLimit ? 'rate_limited' : classifyTransportReceiptError(error, read);
       const detail = reasonText(error).slice(0, 200);
       recorded = state.recordNotSubmittedNoticeOutcome(message.id, status, {
-        ...kind, ...(rateLimit ? { retryAfterMs: rateLimit.retryAfterMs, globalRateLimit: read('globalRateLimit') === true } : {}),
+        ...kind, ...(rateLimit ? { rateLimit: { ...rateLimitFields(read), retryAfterMs: rateLimit.retryAfterMs },
+          globalRateLimit: read('globalRateLimit') === true } : {}),
         ...(skipped ? { skipped, deferredUntil: read('noticeDeferredUntil') } : {}),
         ...(status === 'stale' ? { reason: detail } : {}),
         error: detail
