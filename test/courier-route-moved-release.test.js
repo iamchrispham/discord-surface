@@ -135,7 +135,7 @@ for (const trigger of [COURIER_RECOVERY_TRIGGERS.EXPLICIT, COURIER_RECOVERY_TRIG
       const [disposition] = notExecuted(f);
       assert.deepEqual(disposition, {
         nativeId: notice.nativeId, generation: notice.generation,
-        evidenceScope: 'courier recovery released a retired notice whose courier route moved to a new generation',
+        evidenceScope: 'courier recovery released a retired notice whose signed courier route moved to a new generation or was revoked',
         source: 'courier-recovery', attemptId, route: { routeId: f.route.routeId, routeGeneration: f.route.routeGeneration }
       });
 
@@ -185,7 +185,7 @@ for (const change of ['replaced', 'reactivated']) {
       notice: MESSAGE_STATES.REJECTED, later: MESSAGE_STATES.REPLIED });
     assert.deepEqual(notExecuted(f), [{
       nativeId: notice.nativeId, generation: notice.generation,
-      evidenceScope: 'courier recovery released a retired notice whose courier route moved to a new generation',
+      evidenceScope: 'courier recovery released a retired notice whose signed courier route moved to a new generation or was revoked',
       source: 'courier-recovery', attemptId, route: { routeId: f.route.routeId, routeGeneration: f.route.routeGeneration }
     }]);
 

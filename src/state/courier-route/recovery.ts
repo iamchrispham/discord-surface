@@ -106,7 +106,7 @@ export function awaitsExplicitCourierRecovery(deps: CourierDependencies, state: 
       needsRetryConfirmation(state, message, latest))));
 }
 
-const ROUTE_GONE_RELEASE = 'courier recovery released a retired notice whose courier route moved to a new generation';
+const ROUTE_GONE_RELEASE = 'courier recovery released a retired notice whose signed courier route moved to a new generation or was revoked';
 
 // The store's not-executed disposition keeps the notice and its receipts and ends it rejected, so nothing sends it again.
 function releaseRouteGoneNotice(deps: CourierDependencies, state: RecoveryState, message: CourierMessage, latest: CourierAttemptRecord): { duplicate: boolean } | null {
