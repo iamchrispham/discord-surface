@@ -245,7 +245,7 @@ function createClaudeSubmittedReoffer({
       });
       saveOutcome();
       saveOutcome = undefined;
-      if (outcome === OUTCOMES.NO_WRITE && !stoppedBeforeWrite) {
+      if (outcome === OUTCOMES.NO_WRITE) {
         const retryStep = addressRefused ? Math.max(evidence.addressRefusals, evidence.noWrites) : evidence.noWrites;
         defer(finishedAtMs + retryDelay(nextStep(retryStep)));
       }
