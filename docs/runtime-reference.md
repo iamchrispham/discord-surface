@@ -2082,6 +2082,14 @@ change. A Claude delivery whose endpoint is not listening marks an ordinary bind
 instead, and the message waits for the listener to attach again, as described under
 [Ordinary Claude session binding](#ordinary-claude-session-binding).
 
+A Gateway stop ends a Claude delivery in flight at once. A delivery that has not yet connected to
+the listener has sent nothing, so its message stays `accepted` with a `dispatch-not-submitted`
+receipt whose reason says the Gateway stopped, and the binding's readiness does not change. After
+the next start, the message is offered again once its listener is attached and the binding is
+ready, as for any message that waits for the listener. Once the connection is open, the listener may have received part or all
+of the request, so the message is `uncertain`, as when the listener does not answer within the
+10 second idle limit, and it is never replayed automatically.
+
 If the Codex app server cannot start and the operating system reports `ENOENT`, `EACCES`, or
 `ENOTDIR`, the Gateway sends no reply and holds the message. A held message, whether a plain
 message or an answer to a decision, is tried again only when one of these events releases it: the
