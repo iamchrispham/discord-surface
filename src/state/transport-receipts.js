@@ -376,7 +376,8 @@ function createTransportReceiptHandlers({
         if (outcome === 'rate_limited') {
           const now = Date.now();
           dueAt = Math.min(Number.MAX_SAFE_INTEGER, now + Math.max(1_000, retryAfterMs ?? 1_000));
-          extendNoticeWait(this, destination, dueAt, now, globalRateLimit);
+          // The sender already stored a global wait counted from the 429's headers, and this is after its body.
+          if (!globalRateLimit) extendNoticeWait(this, destination, dueAt, now, false);
         } else if (skipped) {
           dueAt = deferredUntil ?? 0;
         }

@@ -145,7 +145,7 @@ test('F3 the POST gets a fresh window to read its own global 429 body', { timeou
   assert.equal(historyBodyRead, false);
   assert.deepEqual(trace.starts.map(entry => entry.at - DUE), [400]);
   assert.deepEqual(h.postTimes, [START, DUE + 800]);
-  assert.deepEqual(waits(h), [DUE + 400 + 8450, DUE + 400 + 8450]);
+  assert.deepEqual(waits(h), [DUE + 800 + 7250, DUE + 800 + 7250]);
   assert.deepEqual(h.outcomes().map(row => [row.try, row.outcome, row.unspent]), [[2, 'rate_limited', true]]);
 });
 
@@ -441,8 +441,9 @@ for (const route of ROUTES) {
       const expected = mainRetry[route];
       assert.deepEqual(h.requests.slice(firstRequest).map(r => [r.method, r.channelId, r.at - at]), expected.requests);
       assert.deepEqual(h.posts, [h.posts[0], h.posts[0]]);
-      const duration = expected.requests.at(-1)[2] + 700;
-      assert.deepEqual(waits(h).map(wait => wait - at), [duration + 7250, duration + 7250]);
+      const posted = expected.requests.at(-1)[2];
+      const duration = posted + 700;
+      assert.deepEqual(waits(h).map(wait => wait - at), [posted + 7250, posted + 7250]);
       const [oldRow, attempt, outcome] = h.savedRows();
       assert.deepEqual(oldRow, initialRows[0]);
       assert.equal(h.savedRows().length, 3);

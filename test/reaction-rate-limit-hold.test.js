@@ -7,7 +7,9 @@ const test = require('node:test');
 const { DiscordGateway } = require('../src/discord');
 const { ACK, recordNativeAcknowledgment, watchAcknowledgments } = require('../src/acknowledgment');
 const { SurfaceState } = require('../src/state');
+const { sendDiscordMessage } = require('../src/discord/http-transport');
 const { extendNoticeWait, noticeWait } = require('../src/state/notice-retries');
+const { activeGlobalWait, reactionHold } = require('../src/state/transport-receipts');
 const { fixture: threadFixture } = require('./issue-thread-fixture');
 const { CLAUDE_ID, CODEX_ID, bindBoth, fixture } = require('./surface-fixtures');
 
@@ -460,6 +462,74 @@ test('as on main: a channel 429 holds no other channel, and a 503 keeps its own 
   assert.deepEqual([limited.attempt, limited.retryAfterMs, limited.retryAt], [1, 2000, START + 2000]);
   assert.equal(latestPickup(state, '903').outcome, 'sent');
   assert.deepEqual(sim.requests.map(request => request.messageId), ['901', '902', '903']);
+});
+
+function failedDispatch(state, gateway, channelId, id) {
+  accept(state, channelId, id);
+  state.claimDispatch(id);
+  state.markDispatchFailed(id, new Error('listener refused'));
+  gateway.started = gateway.transportReady = true;
+}
+
+async function settled(gateway, work) {
+  await work;
+  await Promise.all([...gateway.inFlight]);
+}
+
+test('a notice global 429 whose body comes 100 ms late holds from its headers, so a saved mark at 2,050 ms is sent', async t => {
+  const { state, gateway, sim, watcher } = setup(t);
+  await watcher.stop();
+  failedDispatch(state, gateway, CODEX, '2401');
+  const bodyRead = Promise.withResolvers();
+  const bodyGate = Promise.withResolvers();
+  sim.plan.push({ wait: 2000, global: true, bodyRead, bodyGate });
+  const notice = gateway.reconcilePending();
+  await bodyRead.promise;
+  t.mock.timers.tick(100);
+  bodyGate.resolve();
+  await settled(gateway, notice);
+  assert.deepEqual([activeGlobalWait(state), counts(sim)], [START + 2000, { requests: 1, limited: 1 }]);
+  t.mock.timers.tick(1950);
+  const saved = await gateway.consumer.issueTransportReceipt(accept(state, CLAUDE, '2402'));
+  assert.deepEqual([saved.outcome.outcome, sim.requests.map(request => request.method)], ['sent', ['POST', 'PUT']]);
+});
+
+test('as on main: a notice global 429 body naming a longer wait extends the global wait', async t => {
+  const { state, gateway, sim, watcher } = setup(t);
+  await watcher.stop();
+  failedDispatch(state, gateway, CODEX, '2411');
+  sim.plan.push({ wait: 1000, bodyWait: 3000, global: true });
+  await settled(gateway, gateway.reconcilePending());
+  assert.deepEqual([activeGlobalWait(state), counts(sim)], [START + 3000, { requests: 1, limited: 1 }]);
+});
+
+test('a rate-limit callback that throws leaves the caller the 429 with its wait, and its body is cancelled', async () => {
+  let cancelled = false;
+  await assert.rejects(sendDiscordMessage({
+    token: 'fixture-token', channelId: CODEX, content: 'question', nonce: 'fixture',
+    fetchImpl: async () => ({ ok: false, status: 429, headers: new Headers({ 'retry-after': '2' }),
+      body: { cancel: async () => { cancelled = true; } }, json: async () => ({ retry_after: 3, global: true }) }),
+    onRateLimit: () => { throw new Error('fixture store refused the hold'); }
+  }), error => {
+    assert.deepEqual([error.status, error.outcome, error.retryAfterMs, error.globalRateLimit], [429, 'rate_limited', 3000, true]);
+    return true;
+  });
+  assert.equal(cancelled, true);
+});
+
+for (const global of [false, true]) test(`a ${global ? 'global' : 'channel'} wait over the one hour cap ends an hour after the headers, not after the body`, async t => {
+  const { state, gateway, sim, watcher } = setup(t);
+  await watcher.stop();
+  pickedUp(state, CODEX, '2501');
+  const bodyRead = Promise.withResolvers();
+  const bodyGate = Promise.withResolvers();
+  sim.plan.push({ wait: 2 * 3_600_000, global, bodyRead, bodyGate });
+  const first = gateway.deliverAcknowledgment('2501');
+  await bodyRead.promise;
+  t.mock.timers.tick(100);
+  bodyGate.resolve();
+  await first;
+  assert.deepEqual([reactionHold(state, CODEX), activeGlobalWait(state) ?? 0], [START + 3_600_000, global ? START + 3_600_000 : 0]);
 });
 
 const SRC = path.join(__dirname, '..', 'src');
