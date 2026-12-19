@@ -666,6 +666,23 @@ with no native acknowledgment, no forwarding claim and no dispatch claimed after
 refuses a guard record without its complete marker. The Gateway then delivers the message through
 the parent session.
 
+A signed watcher notice whose courier attempt was retired, by courier recovery or by
+`recover --message-id <id> --resolution not_submitted`, can only be sent again over the courier
+route it was signed for. When that route is registered again at a new generation, whether
+replaced or reactivated, or is revoked, the notice can never be sent and holds its session, since a
+revoked route only becomes active again at a higher generation. `status` lists it as
+`not_submitted` with the courier recovery command, and `courierDeliveries` gives its latest
+attempt the reason `release_required`. That command then releases the notice: it records the
+not-executed disposition with the notice's native session, its generation, the retired attempt
+and its route, and the notice becomes `rejected`. The notice and every receipt stay, it is never
+sent again, and the session's later messages go ahead. A repeat reports `duplicate` and writes
+nothing. The command releases nothing while the notice is being dispatched or has a native
+acknowledgment or a forwarding claim. Where `courierDeliveries` gives a notice's latest attempt the
+reason `eligible`, the command takes two runs: the first retires the attempt, `status` then names
+the same command, and the second releases the notice. An `uncertain` notice is first resolved with
+the command `status` names: `--resolution not_submitted` retires its attempt, and one run of the
+courier command then releases it.
+
 The courier's forwarding prompt has it run `courier-input`, which prints the exact persisted input
 of its attempt. The command reads the store in a child process. When that read has not finished
 after 15 seconds, the command kills the child, prints
