@@ -33,7 +33,8 @@ async function readAudioAgain(rest, job, signal) {
 // One recording at a time for the whole Gateway, in arrival order. Each message's absolute deadline covers its wait,
 // the read, the download and both programs, and a stop ends the job with no result, so the message stays waiting. A
 // text is saved only once the first try of every part of its quote has ended, so the quote comes before the hand-over.
-function createVoiceTranscriber({ state, rest, controllers, track, stopping, watching, quote, onResult, logger = () => {} }) {
+function createVoiceTranscriber({ state, rest, controllers, track, stopping, watching, canPost, quote, onResult,
+  logger = () => {} }) {
   const queued = new Map();
   const saving = new Set();
   let active = null;
@@ -41,8 +42,9 @@ function createVoiceTranscriber({ state, rest, controllers, track, stopping, wat
   let wake = null;
   let wakeAt = Infinity;
   const clearWake = () => { clearTimeout(wake); wake = null; wakeAt = Infinity; };
-  // Intake and the timer below start work only while the acknowledgment watch, whose pass also checks, is running.
-  const nudge = () => { if (watching() && !stopping()) check(); };
+  // Intake and the timer below start work only while the acknowledgment watch, whose pass also checks, is running and
+  // a quote can be posted, so a transcript they start is quoted before its hand-over.
+  const nudge = () => { if (watching() && canPost() && !stopping()) check(); };
 
   // A note waiting its turn ends by its own deadline even when nothing else calls check.
   function wakeBy(at) {

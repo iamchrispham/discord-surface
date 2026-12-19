@@ -271,7 +271,7 @@ async function gatewayFixture(t, { program = 'text', engine = true, missing = fa
   };
   const engineLog = () => fs.existsSync(path.join(dir, 'engine.log')) ? fs.readFileSync(path.join(dir, 'engine.log'), 'utf8') : '';
   return {
-    state, dir, events, posts, timeline, audioReads, restReads, logs, at, advance, settle, library, pages, result, engineLog,
+    state, dir, events, posts, timeline, audioReads, restReads, logs, at, advance, settle, library, pages, result, engineLog, client,
     get gateway() { return gateway; },
     parent: channels.get(PARENT), thread: channels.get(THREAD), room: channels.get(ROOM),
     offered: () => events.map(event => event.messageId),
@@ -856,18 +856,62 @@ test('a note read by the startup catch-up is quoted before it is handed over whi
     assert.deepEqual(f.timeline, ['thread history returned', 'post 102', 'offer 102']);
   });
 
-test('a Gateway stopped while a note waits its turn saves nothing for either note after the stop', { timeout: 60000 }, async t => {
-  const f = await gatewayFixture(t, { program: 'hang', quiet: true });
-  await f.advance(1);
-  await f.send(discordMessage(f.library, f.parent, '102'));
-  await f.gateway.acknowledgments.drain();
-  await until(() => f.engineLog().includes('start'), 'the first program to start');
-  await f.send(discordMessage(f.library, f.parent, '103'));
-  await f.advance(5);
-  await f.stop();
-  await f.advance(60);
-  assert.deepEqual([f.result('102'), f.result('103'), f.state.getMessage('103').state], [[], [], 'accepted']);
-});
+test('a note the reconnect catch-up reads while the Gateway cannot post starts once it can, and is quoted before the hand-over',
+  { timeout: 60000 }, async t => {
+    const f = await gatewayFixture(t, { quiet: true });
+    await f.advance(1);
+    f.pages.set(PARENT, [discordMessage(f.library, f.parent, '102')]);
+    const fetchHistory = f.gateway.fetchHistory;
+    let release;
+    const held = new Promise(resolve => { release = resolve; });
+    let reading = false;
+    // Holds the reconnect at the thread's history, after the parent's catch-up has taken the note in.
+    f.gateway.fetchHistory = async (target, options) => {
+      if (target.id === THREAD) {
+        reading = true;
+        await held;
+      }
+      return fetchHistory(target, options);
+    };
+    f.client.emit('shardReconnecting', 0);
+    const recovery = f.gateway.onTransportReconnect('resume');
+    await until(() => reading, 'the reconnect reading the thread\'s history');
+    assert.deepEqual([f.gateway.canSendDeliveryNotice(), f.state.getMessage('102').state, f.audioReads, f.engineLog()],
+      [false, 'accepted', [], '']);
+    release();
+    await recovery;
+    await f.finished('102');
+    await f.advance(f.at() + 6);
+    assert.deepEqual([f.timeline, f.audioReads.length], [['post 102', 'offer 102'], 1]);
+  });
+
+test('a Gateway stopped while a note waits its turn saves nothing for either note after the stop', { timeout: 60000 },
+  async t => {
+    const f = await gatewayFixture(t, { program: 'hang', quiet: true });
+    // Keeps each timer the line's wakeBy arms until it is cleared, to see the stop clear it.
+    const armed = new Set();
+    const { setTimeout: schedule, clearTimeout: clear } = globalThis;
+    t.mock.method(globalThis, 'setTimeout', (...args) => {
+      const handle = Reflect.apply(schedule, globalThis, args);
+      if (/wakeBy \(.*voice-transcript[/\\]queue\.js/.test(new Error().stack)) armed.add(handle);
+      return handle;
+    });
+    t.mock.method(globalThis, 'clearTimeout', handle => {
+      armed.delete(handle);
+      return Reflect.apply(clear, globalThis, [handle]);
+    });
+    await f.advance(1);
+    await f.send(discordMessage(f.library, f.parent, '102'));
+    await f.gateway.acknowledgments.drain();
+    await until(() => f.engineLog().includes('start'), 'the first program to start');
+    await f.send(discordMessage(f.library, f.parent, '103'));
+    await f.advance(5);
+    assert.equal(armed.size, 1);
+    await f.stop();
+    assert.equal(armed.size, 0, 'the stop left the line\'s timer armed');
+    await f.advance(60);
+    assert.deepEqual([f.result('102'), f.result('103'), f.state.getMessage('103').state], [[], [], 'accepted']);
+  });
 
 const { transcribeFile } = require('../src/voice-transcript/run');
 const vadFlags = file => ['--vad', '-vm', file, '-vt', '0.2', '-vp', '400'];

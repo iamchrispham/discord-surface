@@ -256,7 +256,8 @@ test('a waiting note due more than 24.8 days out gets a timer Node can hold, not
   // The first note's read by id never answers, so it holds the line while the second waits its turn.
   const queue = createVoiceTranscriber({ state: { speechEngine: {}, db: { prepare: () => ({ all: () => rows }) } }, controllers,
     rest: () => ({ get: async () => { await held; throw new Error('offline'); } }), track: work => jobs.push(work),
-    stopping: () => stopped, watching: () => true, quote: () => assert.fail('quoted'), onResult: () => assert.fail('saved') });
+    stopping: () => stopped, watching: () => true, canPost: () => true, quote: () => assert.fail('quoted'),
+    onResult: () => assert.fail('saved') });
   t.after(async () => {
     stopped = true;
     queue.stop();
