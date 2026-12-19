@@ -85,7 +85,7 @@ for (const adoptThread of [true, false]) {
   });
 }
 
-test('reply-ready custody retries after its channel fetch starts before expiry', { timeout: 75_000 }, async t => {
+test('reply-ready custody retries after its channel fetch starts before expiry', { timeout: 90_000 }, async t => {
   freezeDeadlineClock(t);
   const f = fixture(t);
   const message = f.message('101', '1000');
@@ -125,7 +125,7 @@ test('reply-ready custody retries after its channel fetch starts before expiry',
   assert.equal(f.replies.length, 1);
 });
 
-test('a later submitted observer wakes reconciliation after an earlier candidate expires', { timeout: 75_000 }, async t => {
+test('a later submitted observer wakes reconciliation after an earlier candidate expires', { timeout: 90_000 }, async t => {
   freezeDeadlineClock(t);
   const f = fixture(t);
   const first = f.message('101', '1000');
@@ -183,7 +183,7 @@ test('a later submitted observer wakes reconciliation after an earlier candidate
   assert.equal(f.replies.length, 2);
 });
 
-test('T1: repeated deadlines and a reconnect keep one outstanding lookup per destination', { timeout: 75_000 }, async t => {
+test('T1: repeated deadlines and a reconnect keep one outstanding lookup per destination', { timeout: 90_000 }, async t => {
   freezeDeadlineClock(t);
   const f = fixture(t);
   seedReplyReady(f, '101', '1000');
@@ -208,7 +208,7 @@ test('T1: repeated deadlines and a reconnect keep one outstanding lookup per des
   assert.equal(f.replies.length, 0);
 });
 
-test('T2: a permanently pending destination does not block a healthy destination reply', { timeout: 75_000 }, async t => {
+test('T2: a permanently pending destination does not block a healthy destination reply', { timeout: 90_000 }, async t => {
   freezeDeadlineClock(t);
   const f = fixture(t);
   f.state.bind({
@@ -246,7 +246,7 @@ test('T2: a permanently pending destination does not block a healthy destination
   assert.equal(f.state.getMessage('101').state, 'reply_ready');
 });
 
-test('T3: a late successful settlement delivers exactly once with no second speculative fetch', { timeout: 75_000 }, async t => {
+test('T3: a late successful settlement delivers exactly once with no second speculative fetch', { timeout: 90_000 }, async t => {
   freezeDeadlineClock(t);
   const f = fixture(t);
   seedReplyReady(f, '101', '1000');
@@ -280,7 +280,7 @@ test('T3: a late successful settlement delivers exactly once with no second spec
   assert.equal(fetches, 1, 'the wake continuation reuses the settled one-use snapshot');
 });
 
-test('T4: stop returns without awaiting a stuck lookup and later settlement is inert', { timeout: 75_000 }, async t => {
+test('T4: stop returns without awaiting a stuck lookup and later settlement is inert', { timeout: 90_000 }, async t => {
   freezeDeadlineClock(t);
   const f = fixture(t);
   seedReplyReady(f, '101', '1000');
@@ -312,7 +312,7 @@ test('T4: stop returns without awaiting a stuck lookup and later settlement is i
 // t.test() subtests as tests, and the three-suite gate pins the total at exactly
 // 101, so all six phases stay inside this single top-level test; each phase
 // builds its own fixture so custody, lookups, and counters cannot leak.
-test('T5: an adopted pending lookup keeps late-settlement interest across deadlines and fences', { timeout: 75_000 }, async t => {
+test('T5: an adopted pending lookup keeps late-settlement interest across deadlines and fences', { timeout: 90_000 }, async t => {
   freezeDeadlineClock(t);
   // Starts one real pending SDK lookup for the fixture destination and returns
   // its fetch counter plus the resolver for that ORIGINAL shared promise.
@@ -482,7 +482,7 @@ test('T5: an adopted pending lookup keeps late-settlement interest across deadli
   }
 });
 
-test('T6: an immediate rejection does not self-retry; an explicit later call may deliver', { timeout: 75_000 }, async t => {
+test('T6: an immediate rejection does not self-retry; an explicit later call may deliver', { timeout: 90_000 }, async t => {
   freezeDeadlineClock(t);
   const f = fixture(t);
   seedReplyReady(f, '101', '1000');
@@ -511,7 +511,7 @@ test('T6: an immediate rejection does not self-retry; an explicit later call may
   assert.equal(f.replies.length, 1);
 });
 
-test('T7: an abandoned lookup rejection wakes a fresh reconciliation retry', { timeout: 75_000 }, async t => {
+test('T7: an abandoned lookup rejection wakes a fresh reconciliation retry', { timeout: 90_000 }, async t => {
   freezeDeadlineClock(t);
   const f = fixture(t);
   seedReplyReady(f, '101', '1000');

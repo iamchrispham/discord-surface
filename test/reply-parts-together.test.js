@@ -545,8 +545,8 @@ test('a reply recovery started outside the pass that is waiting at gateway stop 
   assert.deepEqual(unhandled, []);
 });
 
-// Over three times the slowest stop scenario seen under load (12.3 s), so starvation is not read as a hang.
-const STOP_SCENARIO_TIMEOUT_MS = 45_000;
+// Over three times the slowest stop scenario seen under load (15.9 s), so starvation is not read as a hang.
+const STOP_SCENARIO_TIMEOUT_MS = 60_000;
 
 // On one route, 101's first part is held and 102 waits behind it. With `holdIntake`, a live quoted message holds channel
 // 1000's intake on its context lookup while catch-up or a reconnect reads it from history, so the stop waits for that
