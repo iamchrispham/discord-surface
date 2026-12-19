@@ -1710,7 +1710,8 @@ moment, so a note first answered with `no-speech-engine` can get a later record 
 Either way it gets no second reply and reaches no session.
 
 The Gateway transcribes one recording at a time, in arrival order, outside every intake queue. A
-check reads the accepted voice messages that have no final result. The acknowledgment watch runs one
+recording's turn ends once its read, download and programs have ended, so the wait for its quote
+never holds the next recording's programs. A check reads the accepted voice messages that have no final result. The acknowledgment watch runs one
 on each pass. While that watch runs, which is from the end of startup until a stop, and the Gateway
 can post, intake also runs one as soon as it saves a voice message that waits for its result, and
 the line keeps one timer of its own for the earliest deadline of a recording still waiting its turn,
@@ -1736,6 +1737,9 @@ stops, and SIGKILL five seconds later if it has not exited. The job ends, its fo
 next recording starts and a Gateway stop returns only once the program has exited. A recording
 accepted before the Gateway started is read again from Discord once by id for a fresh link, since a
 stored link expires, unless its deadline has passed; that read and the download take the job's signal.
+The job stops waiting for the read at its signal even while the REST client waits out a rate limit,
+which takes no signal, so the deadline or a Gateway stop ends the read at once and the transport
+refuses the request that wait would make next.
 One final result is saved per message, in a `voice-transcript` receipt: `text` with the text, `empty`
 for output with no letter and no digit in any script once markers in square brackets or parentheses
 such as `[BLANK_AUDIO]` are taken out (silence, whitespace, markers alone or a lone `.`), `failed`
@@ -1758,12 +1762,24 @@ and the plain reply above names the cause: no speech was heard, the speech engin
 it took too long, or it is longer than the speech engine takes. A `text` result is quoted back first: the Gateway replies to the voice message
 with a line saying it is an automatic transcript, then the text with every line quoted and the
 characters that could ping, render or leave the quote escaped, split into as many messages as it needs.
-The quote keeps the plain reply's attempt and outcome receipts and retry rules, one nonce per part.
+Each part is posted with Discord's suppress-embeds flag, so a link said aloud shows no preview; plain
+replies keep previews.
+The quote keeps the plain reply's attempt and outcome receipts and retry rules, one nonce per part,
+and each attempt records the quote's number of parts. A quote with a part posted that stops before
+its last part is followed by one plain line with its own attempts, the plain reply's tries and a nonce
+after the quote's: when the note's final result is not a text, as when a restart comes after its
+deadline, that line is the plain reply for the result, and when a later part of a handed-over note's
+quote runs out of tries it is "The rest of this transcript could not be posted." Only refusals Discord
+confirmed count toward those tries: a try still pending, or one whose outcome is unknown, may have
+posted, so it ends the quote with no line, as an unknown outcome ends any reply. After a whole quote,
+one with no part posted, or one saved before quotes recorded their parts, nothing more is posted.
 The parts are tried in order, and the `text` result, which lets the hand-over run, is saved once the
 first try of each part has ended or at the first part that is not posted, or when the deadline
-passes, whichever comes first: a text ready inside the limit stops waiting for its quote's post then
-and is not recorded as out of time, unless every try to save it fails as described above. The
-hand-over never waits for a retry. A part that was not posted is tried again
+passes, whichever comes first. A later recording's programs do not wait for that quote, and the
+session's earlier accepted message holds its later ones, so hand-overs keep arrival order: a text
+ready inside the limit stops waiting for its quote's
+post then and is not recorded as out of time, unless every try to save it fails as described above.
+The hand-over never waits for a retry. A part that was not posted is tried again
 by the plain reply's rules. When no try can be made because Discord cannot be reached, the note is
 handed over at once and the quote follows when the connection returns. A post whose outcome is unknown,
 because Discord did not answer, is not sent again, so a quote can stay incomplete. The session is shown the text under "Transcript of the operator's voice message,

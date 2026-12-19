@@ -1,5 +1,6 @@
 'use strict';
 
+const { MessageFlags } = require('discord.js');
 const { caughtReader, caughtText } = require('./recovery-fetch');
 const { classifyTransportReceiptError } = require('./transport-receipts');
 const { NOTICE_RETRY_GAP_MS } = require('./notice-retry-schedule');
@@ -16,6 +17,8 @@ const NO_TRANSCRIPT_CAUSES = Object.freeze({
   [VOICE_NO_TRANSCRIPT.NOT_TRANSCRIBED]: 'the speech engine could not read it',
   [VOICE_NO_TRANSCRIPT.OUT_OF_TIME]: 'the speech engine took too long'
 });
+
+const QUOTE_REST_TEXT = 'The rest of this transcript could not be posted.';
 
 function voiceMessageReplyText(noTranscript) {
   const cause = NO_TRANSCRIPT_CAUSES[noTranscript];
@@ -43,7 +46,9 @@ function createVoiceMessageReply({ state, send, canSend, track, logger = () => {
         reaction: null,
         canSendNotice: () => canSend() && voiceReplyOwed(state, refusal),
         allowedMentions: { parse: [], repliedUser: false },
-        reply: { messageReference: id, failIfNotExists: false }
+        reply: { messageReference: id, failIfNotExists: false },
+        // A quote repeats the operator's own words, so a link in them gets no preview card.
+        ...(refusal.result === VOICE_RESULTS.TEXT && !started.rest ? { flags: MessageFlags.SuppressEmbeds } : {})
       });
       const replyMessageId = sent?.id || sent?.messageId;
       return replyMessageId ? { outcome: 'sent', detail: { replyMessageId } }
@@ -59,7 +64,7 @@ function createVoiceMessageReply({ state, send, canSend, track, logger = () => {
     const id = refusal.discordId;
     try {
       for (let next = started; next.started;) {
-        const { outcome, detail } = await postPart(refusal, parts[next.part ?? 0], next);
+        const { outcome, detail } = await postPart(refusal, next.rest ? QUOTE_REST_TEXT : parts[next.part ?? 0], next);
         if (!recordVoiceMessageReplyOutcome(state, id, next.attemptId, outcome, detail) || outcome !== 'sent') break;
         next = beginVoiceMessageReply(state, refusal, { now: Date.now(), retryGapMs: NOTICE_RETRY_GAP_MS, parts: parts.length });
       }

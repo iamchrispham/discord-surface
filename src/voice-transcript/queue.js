@@ -23,20 +23,31 @@ const MAX_TIMER_MS = 2 ** 31 - 1;
 const errorText = error => caughtText(error).slice(0, 200);
 
 // A stored audio link is signed and expires, so a recording taken in before this Gateway started is read again by id.
+// The REST client's own rate-limit wait takes no signal, so the job stops waiting at its signal and the transport refuses the
+// request that wait would make next.
 async function readAudioAgain(rest, job, signal) {
-  const raw = await withRequestSignal(signal, () => rest.get(Routes.channelMessage(job.deliveryChannelId, job.id)));
+  signal.throwIfAborted();
+  let stop;
+  const stopped = new Promise((_, reject) => { stop = () => reject(signal.reason); });
+  signal.addEventListener('abort', stop, { once: true });
+  let raw;
+  try {
+    raw = await Promise.race([withRequestSignal(signal, () => rest.get(Routes.channelMessage(job.deliveryChannelId, job.id))), stopped]);
+  } finally { signal.removeEventListener('abort', stop); }
   const attachment = raw?.id === job.id && voiceMessageFromRawMessage(raw) ? raw.attachments[0] : null;
   if (!attachment) throw new Error('Discord did not return the voice message again');
   return { url: attachment.url, size: attachment.size };
 }
 
-// One recording at a time for the whole Gateway, in arrival order. Each message's absolute deadline covers its wait,
-// the read, the download and both programs, and a stop ends the job with no result, so the message stays waiting. A
-// text is saved only once the first try of every part of its quote has ended, so the quote comes before the hand-over.
+// One recording at a time for the whole Gateway, in arrival order: a turn ends once its programs have, and the quote waits
+// outside it. Each message's absolute deadline covers its wait, the read, the download and both programs, and a stop ends
+// the job with no result, so the message stays waiting. A text is saved only once the first try of every part of its quote
+// has ended, so the quote comes before the hand-over, and a session's earlier accepted message holds its later ones.
 function createVoiceTranscriber({ state, rest, controllers, track, stopping, watching, canPost, quote, onResult,
   logger = () => {} }) {
   const queued = new Map();
   const saving = new Set();
+  const running = new Set();
   let active = null;
   let firstCheck = true;
   let wake = null;
@@ -73,7 +84,7 @@ function createVoiceTranscriber({ state, rest, controllers, track, stopping, wat
     if (saved) onResult(job);
   }
 
-  async function run(job) {
+  async function run(job, endTurn) {
     const controller = new AbortController();
     controllers.add(controller);
     let folder = null;
@@ -99,6 +110,7 @@ function createVoiceTranscriber({ state, rest, controllers, track, stopping, wat
       result = { result: VOICE_RESULTS.FAILED, cause: errorText(error) };
     } finally {
       if (folder) fs.rmSync(folder, { recursive: true, force: true });
+      endTurn();
     }
     try {
       if (!controller.signal.aborted && result.result === VOICE_RESULTS.TEXT) await Promise.race([quote(job, result.text), deadline]);
@@ -122,10 +134,16 @@ function createVoiceTranscriber({ state, rest, controllers, track, stopping, wat
       return pump();
     }
     active = job;
-    const work = run(job).catch(error => logger(`Voice message ${job.id} transcription failed: ${errorText(error)}`))
+    running.add(job.id);
+    const endTurn = () => {
+      if (active !== job) return;
+      active = null;
+      pump();
+    };
+    const work = run(job, endTurn).catch(error => logger(`Voice message ${job.id} transcription failed: ${errorText(error)}`))
       .finally(() => {
-        active = null;
-        pump();
+        running.delete(job.id);
+        endTurn();
       });
     track(work);
   }
@@ -145,7 +163,7 @@ function createVoiceTranscriber({ state, rest, controllers, track, stopping, wat
       return now + CHECK_RETRY_MS;
     }
     for (const message of pending) {
-      if (!queued.has(message.id) && active?.id !== message.id && !saving.has(message.id)) {
+      if (!queued.has(message.id) && !running.has(message.id) && !saving.has(message.id)) {
         queued.set(message.id, { ...message, taken: firstCheck });
       }
     }
