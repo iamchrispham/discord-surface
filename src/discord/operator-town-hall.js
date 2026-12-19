@@ -8,6 +8,7 @@ const { scheduleTimeout } = require('../scheduled-callback');
 const { TOWN_HALL_POSITION_KEY } = require('../state/configuration');
 const { noticeWait } = require('../state/notice-retries');
 const { rateLimitWaitEnd, storeRateLimitWait } = require('../state/transport-receipts');
+const { holdAtHeaders } = require('./transport-receipts');
 const { discordIdAt } = require('./thread-enrollment');
 const { caughtField, classifyDiscordRecoveryResponse } = require('./recovery-fetch');
 const { fetchNoticePage } = require('./notice-history');
@@ -317,7 +318,8 @@ function createOperatorTownHall(gateway, { eventToInput, sendDiscordMessage, wai
       result = await sendDiscordMessage({
         token: gateway.discordToken, fetchImpl: gateway.interactionFetch, signal,
         timeoutMs: index === null ? gateway.recoveryTimeoutMs : Math.min(gateway.recoveryTimeoutMs, deadline - now),
-        channelId: attempt.channelId, nonce: attempt.nonce, ...body
+        channelId: attempt.channelId, nonce: attempt.nonce, ...body,
+        onRateLimit: (error, response) => holdAtHeaders(state, null, error, response?.headers)
       });
     } catch (error) {
       const { rateLimit } = classifyDiscordRecoveryResponse(error);

@@ -4,7 +4,7 @@ const { createHash } = require('node:crypto');
 const { Client, Routes } = require('discord.js');
 const { sendDiscordMessage } = require('./http-transport');
 const { caughtField, classifyDiscordRecoveryResponse } = require('./recovery-fetch');
-const { classifyTransportReceiptError } = require('./transport-receipts');
+const { classifyTransportReceiptError, holdAtHeaders } = require('./transport-receipts');
 const { NOTICE_RETRY_GAP_MS } = require('./notice-retry-schedule');
 const { rateLimitWaitEnd, storeRateLimitWait } = require('../state/transport-receipts');
 const { ANSWER_NOTICE_KIND } = require('../state/decision/answer-notice-schedule');
@@ -125,7 +125,8 @@ async function sendAnswerNotice(gateway, target, signal, waitForRecoveryOperatio
       requestStarted = true;
       const sent = direct
         ? await sendDiscordMessage({ token: gateway.discordToken, channelId, content, nonce, signal,
-          timeoutMs: recoveryTimeoutMs, allowedMentions: { parse: [], replied_user: false } })
+          timeoutMs: recoveryTimeoutMs, allowedMentions: { parse: [], replied_user: false },
+          onRateLimit: (error, response) => holdAtHeaders(state, null, error, response?.headers) })
         : await channel.send({ content, nonce, enforceNonce: true, allowedMentions: { parse: [], repliedUser: false } });
       return { kind: sent?.id || sent?.messageId ? OUTCOME.POSTED : OUTCOME.UNKNOWN };
     };

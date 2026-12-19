@@ -8,8 +8,8 @@ const { DiscordGateway } = require('../src/discord');
 const { ACK, recordNativeAcknowledgment, watchAcknowledgments } = require('../src/acknowledgment');
 const { SurfaceState } = require('../src/state');
 const { sendDiscordMessage } = require('../src/discord/http-transport');
-const { extendNoticeWait, noticeWait } = require('../src/state/notice-retries');
-const { activeGlobalWait, reactionHold } = require('../src/state/transport-receipts');
+const { noticeWait } = require('../src/state/notice-retries');
+const { activeGlobalWait, reactionHold, storeRateLimitWait } = require('../src/state/transport-receipts');
 const { fixture: threadFixture } = require('./issue-thread-fixture');
 const { CLAUDE_ID, CODEX_ID, bindBoth, fixture } = require('./surface-fixtures');
 
@@ -440,7 +440,7 @@ test('a text receipt is checked against the global wait again after its thread l
   };
   const first = f.gateway.consumer.issueTransportReceipt(message);
   await lookup.promise;
-  extendNoticeWait(f.state, null, START + 2000, START, true);
+  storeRateLimitWait(f.state, { global: true }, { retryAfterMs: 2000, at: START });
   release.resolve();
   const held = await first;
   assert.deepEqual([held.outcome.outcome, held.outcome.requestSkipped, held.outcome.retryable, sim.requests.length], ['not_sent', true, true, 0]);
@@ -659,23 +659,50 @@ test('reactions are sent only from the shared request', () => {
   assert.deepEqual(sourcesMatching(/\.react\s*\(|\/reactions\//), [path.join('discord', 'transport-receipts.js')]);
 });
 
+// The top-level statement holding each line that matches, so a use moved into another function shows.
+function topLevelOf(file, pattern) {
+  const lines = fs.readFileSync(path.join(SRC, file), 'utf8').split('\n');
+  const labels = new Set();
+  lines.forEach((line, index) => {
+    if (!pattern.test(line)) return;
+    let top = index;
+    while (top > 0 && !/^[A-Za-z]/.test(lines[top])) top -= 1;
+    labels.add(/^const \{.*\} = require\(/.test(lines[top]) ? 'require'
+      : lines[top].match(/^(?:async\s+)?function\s+\w+|^(?:const|let)\s+\w+|^[\w.]+/)[0]);
+  });
+  return [...labels].sort();
+}
+
 test('every wait a 429 leaves is stored by the one shared function', () => {
-  const writer = /\b(extendNoticeWait|extendReceiptWait)\s*\(/;
-  const each = new RegExp(writer.source, 'g');
-  assert.deepEqual(sourcesMatching(writer).sort(), [path.join('state', 'notice-retries.js'), path.join('state', 'transport-receipts.js')]);
-  const owner = fs.readFileSync(path.join(SRC, 'state', 'transport-receipts.js'), 'utf8');
-  const start = owner.indexOf('function storeRateLimitWait(');
-  const body = owner.slice(start, owner.indexOf('\n}\n', start));
-  const definitions = /function\s+(extendNoticeWait|extendReceiptWait)\s*\(/g;
-  for (const site of ['notice-retries.js', 'transport-receipts.js']) {
-    const source = fs.readFileSync(path.join(SRC, 'state', site), 'utf8');
-    const callsOutsideOwner = source.match(each).length - (source.match(definitions)?.length ?? 0) - (site === 'transport-receipts.js' ? body.match(each).length : 0);
-    assert.equal(callsOutsideOwner, 0, site);
+  const owner = path.join('state', 'transport-receipts.js');
+  const notices = path.join('state', 'notice-retries.js');
+  const schedule = path.join('state', 'decision', 'answer-notice-schedule.js');
+  assert.deepEqual(Object.keys(require('../src/state/transport-receipts')).sort(), ['FAILED_NOTICE_TRIES', 'RECEIPT_WAIT_MAX_MS',
+    'activeGlobalWait', 'createTransportReceiptHandlers', 'rateLimitWaitEnd', 'reactionHold', 'storeRateLimitWait']);
+  assert.deepEqual(Object.keys(require('../src/state/notice-retries')).sort(), ['FAILED_NOTICE_TRIES', 'GLOBAL_WAIT_KEY', 'NOTICE_GAPS_MS',
+    'WAIT_PREFIX', 'noticeWait', 'spentNoticeAttemptsSql']);
+  const writers = /\b(extendNoticeWait|extendReceiptWait)\b/;
+  assert.deepEqual(sourcesMatching(writers), [owner]);
+  assert.deepEqual(topLevelOf(owner, writers), ['function extendNoticeWait', 'function extendReceiptWait', 'function storeRateLimitWait']);
+  const keys = /\b(rateLimitKey|RECEIPT_WAIT_PREFIX|WAIT_PREFIX|GLOBAL_WAIT_KEY)\b|transport-receipt-rate-limit:|delivery-notice-rate-limit:/;
+  assert.deepEqual(sourcesMatching(keys).sort(), [schedule, notices, owner].sort());
+  assert.deepEqual(topLevelOf(owner, keys), ['const RECEIPT_WAIT_PREFIX', 'const rateLimitKey', 'function activeReceiptWait',
+    'function extendNoticeWait', 'function extendReceiptWait', 'function pruneExpiredReceiptWaits', 'require']);
+  assert.deepEqual(topLevelOf(notices, keys), ['const GLOBAL_WAIT_KEY', 'const WAIT_PREFIX', 'function noticeWait', 'module.exports']);
+  assert.deepEqual(topLevelOf(schedule, keys), ['function nextAnswerNoticeTry', 'require']);
+});
+
+test('every Gateway sender stores its shared hold as the headers arrive, before the body', () => {
+  const call = /(?<!function )\bsendDiscordMessage\(\{/g;
+  const gatewaySenders = ['operator-town-hall.js', 'transport-receipts.js', 'unrecorded-answer-notice.js'].map(file => path.join('discord', file));
+  // The command-line senders run outside the Gateway and keep no shared hold.
+  assert.deepEqual(sourcesMatching(new RegExp(call.source)).sort(),
+    ['decision-present.ts', ...gatewaySenders, 'direct-post.ts', 'town-hall-send.js'].sort());
+  for (const site of gatewaySenders) {
+    const source = fs.readFileSync(path.join(SRC, site), 'utf8');
+    const held = source.match(/onRateLimit: \(error, response\) => hold(AtHeaders|FromHeaders)\(/g)?.length ?? 0;
+    assert.equal(held, source.match(call).length, site);
   }
-  assert.deepEqual(sourcesMatching(/transport-receipt-rate-limit:|delivery-notice-rate-limit:/).sort(),
-    [path.join('state', 'notice-retries.js'), path.join('state', 'transport-receipts.js')]);
-  assert.deepEqual(sourcesMatching(/\b(GLOBAL_WAIT_KEY|WAIT_PREFIX|RECEIPT_WAIT_PREFIX|rateLimitKey)\b/).sort(),
-    [path.join('state', 'decision', 'answer-notice-schedule.js'), path.join('state', 'notice-retries.js'), path.join('state', 'transport-receipts.js')]);
 });
 
 test('each wait for a 429 body stores the hold from the headers before it awaits the body', () => {

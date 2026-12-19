@@ -3,7 +3,8 @@ const { THREAD_STATES, THREAD_RECEIPT_KINDS, THREAD_DEACTIVATION_DETAILS } = req
 const { deletedDecisionThread, parentForDeletedDecision } = require('./decision-failure-notice');
 const { INTERACTION_ORIGIN, INTERACTION_SOURCES } = require('../../dist/state/interaction/constants');
 const { readUncertainNotices, TERMINAL_NOTICE_OUTCOMES, UNCERTAIN_NOTICE_RECEIPTS } = require('./uncertain-notice');
-const { FAILED_NOTICE_TRIES, NOTICE_GAPS_MS, spentNoticeAttemptsSql, noticeWait, extendNoticeWait } = require('./notice-retries');
+const { FAILED_NOTICE_TRIES, NOTICE_GAPS_MS, spentNoticeAttemptsSql, noticeWait, WAIT_PREFIX, GLOBAL_WAIT_KEY } = require('./notice-retries');
+const { answerNoticesChanged } = require('./decision/answer-notice-events');
 
 const NOTICE_ENDED = "json_extract(detail, '$.outcome') IN ('sent', 'stale')";
 const NOTICE_BINDING_CHANGED = 'the binding changed before the notice was posted';
@@ -68,6 +69,14 @@ function extendReceiptWait(state, destination, until) {
   if (bounded > now && bounded > (activeReceiptWait(state, { channelId: destination }, now) ?? 0)) {
     state.db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run(rateLimitKey(destination), String(bounded));
   }
+}
+
+function extendNoticeWait(state, destination, dueAt, now, global) {
+  state.db.prepare('DELETE FROM meta WHERE key GLOB ? AND CAST(value AS INTEGER)<=?').run(WAIT_PREFIX + '*', now);
+  state.db.prepare(`INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE
+    SET value=excluded.value WHERE CAST(meta.value AS INTEGER)<CAST(excluded.value AS INTEGER)`)
+    .run(global ? GLOBAL_WAIT_KEY : WAIT_PREFIX + destination, String(dueAt));
+  answerNoticesChanged(state);
 }
 
 // Discord counts a channel's reactions apart from its messages, so they wait under their own key with the receipt waits' cap and sweeps.

@@ -1546,23 +1546,26 @@ Discord counts a channel's reactions apart from its messages, so a 429 on any re
 receipt reaction, holds every later reaction to that channel until its wait has passed. The 👀
 and a text receipt do not hold each other. A receipt reaction is still held by its destination's
 receipt wait, as before, as well as by the reaction wait and the global wait. A global 429 on a
-reaction, a receipt or a notice holds every reaction and every receipt on every channel, and
-notices wait it out too. Each hold is stored when the 429's headers arrive and is counted from
-that moment: `Retry-After` or the body's `retry_after`, whichever is longer, else
-`X-RateLimit-Reset-After`, else one second. A body read later can only lengthen the hold or mark
-it global, never restart it, and an older 429 whose body arrives late never shortens a hold a
-newer 429 stored. The waits an answer notice or a Town Hall copy leaves are counted from the
-headers too, from `Retry-After` or the body, else one second. The hold is global when `X-RateLimit-Global` is `true`,
-`X-RateLimit-Scope` is `global`, or the body says `global`. Holds are stored, capped at one hour
-from the headers, so they survive a restart. A 👀 that comes due during a hold is tried when the
+reaction, a receipt, a notice, an answer notice or a Town Hall copy holds every reaction and every
+receipt on every channel, and notices wait it out too. Each hold is stored when the 429's headers
+arrive, before its body is read, and is counted from that moment: `Retry-After` or the body's
+`retry_after`, whichever is longer, else `X-RateLimit-Reset-After`, else one second. A body read
+later can only lengthen the hold or mark it global, never restart it, and an older 429 whose body
+arrives late never shortens a hold a newer 429 stored. The wait for an answer notice's or a Town
+Hall copy's own destination is also counted from the headers, from `Retry-After` or the body, else
+one second. The hold is global when `X-RateLimit-Global` is `true`, `X-RateLimit-Scope` is
+`global`, or the body says `global`. Holds are stored, capped at one hour from the headers, so they
+survive a restart. A global hold an answer notice or a Town Hall copy leaves loses that cap once
+its body is read. A 👀 that comes due during a hold is tried when the
 hold ends, and waiting is not an attempt: its row carries `held: true` and a `retryAt` at the end
 of the hold, or it is given up the same way when the hold ends past the 60 second window. A
 receipt that comes due during a hold, checked again just before its request after any thread
 lookup, records `not_sent` with `requestSkipped: true` and keeps its retry. It is sent when its
 message is next replayed, as a receipt held by its destination's own wait is, and not when the
 hold ends. Not covered: a not-submitted notice that gets a single try does not wait for the
-global hold, and the channel and thread lookups made before a receipt can still meet a global
-limit.
+global hold, the channel and thread lookups made before a receipt can still meet a global
+limit, and an answer notice sent through the Discord.js client stores its holds only once the
+client reports the 429.
 
 A message to a session reached through a listener (a Claude Channels or Monitor session) that has
 no recorded pickup 5 minutes after its latest offer to the listener gets one reply from the
@@ -2170,9 +2173,9 @@ If Discord rate-limits a notice, that notice waits at least as long as Discord r
 least one second, before its next try. Other notices wait too: those to that destination through
 its own wait, or, for a global rate limit, those to every destination through the global hold that
 reactions and receipts use. Both are counted from the 429's headers, from `Retry-After` or the body,
-else `X-RateLimit-Reset-After`, else one second, and the global hold is capped at one hour. A global
-429 on a notice leaves the global hold even when the sender could not store it as the headers
-arrived.
+else `X-RateLimit-Reset-After`, else one second, and the global hold is capped at one hour. A notice
+429 that `X-RateLimit-Global` marks global leaves the global hold even when the sender could not
+store it as the headers arrived.
 The rate-limited request spends no try, including on the final try.
 A process interruption
 after reserving a try can spend it if the Gateway cannot tell whether it posted. A reply may arrive

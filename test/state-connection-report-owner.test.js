@@ -17,7 +17,7 @@ const OTHER_META_ACCESSES = {
   'state/decision/ended-answer-notice.ts': 5,
   'state/gateway-bot-user-id.ts': 2,
   'state/missing-transcripts.js': 4,
-  'state/notice-retries.js': 3,
+  'state/notice-retries.js': 1,
   'state/schema/creation.js': 1,
   'state/schema/migration.js': 6,
   'state/schema/validation.js': 1,
@@ -27,7 +27,7 @@ const OTHER_META_ACCESSES = {
   'state/thread-enrollment/refused-messages.js': 5,
   'state/town-hall-journal/held-children.ts': 10,
   'state/town-hall-journal/machine-tag.ts': 3,
-  'state/transport-receipts.js': 5,
+  'state/transport-receipts.js': 7,
   'state/unreadable-message.js': 5
 };
 

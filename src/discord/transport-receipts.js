@@ -68,6 +68,11 @@ function holdAfterRateLimit(state, channelId, error) {
   } catch {} // A hold the store cannot save leaves each sender its own record of the 429.
 }
 
+// Gateway senders call this as a 429's headers arrive, so a shared hold is stored before anything awaits its body.
+function holdAtHeaders(state, channelId, error, headers) {
+  holdAfterRateLimit(state, channelId, Object.assign(error, { headers }));
+}
+
 function rateLimitFields(read) {
   const resetAfterMs = Math.ceil(Number(read('headers')?.get?.('x-ratelimit-reset-after') || NaN) * 1000);
   return { resetAfterMs, at: read('rateLimitedAt') };
@@ -102,9 +107,7 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
   let reactionChannelId;
   let held = false;
   let content = receipt.content;
-  const holdFromHeaders = (error, headers) => {
-    holdAfterRateLimit(gateway.state, receipt.reaction ? reactionChannelId : null, Object.assign(error, { headers }));
-  };
+  const holdFromHeaders = (error, headers) => holdAtHeaders(gateway.state, receipt.reaction ? reactionChannelId : null, error, headers);
   const beforeLookup = () => {
     notStopped();
     requestStarted = true;
@@ -380,6 +383,6 @@ function createTransportReceiptDelivery({ state, sendTransportReceipt, trackRece
 }
 
 module.exports = {
-  assertReceiptThreadOpen, classifyTransportReceiptError, createTransportReceiptDelivery,
+  assertReceiptThreadOpen, classifyTransportReceiptError, createTransportReceiptDelivery, holdAtHeaders,
   rateLimitFields, sendGatewayTransportReceipt, RECEIPT_CLOSED_REASON, RECEIPT_LOOKUP_FAILURE
 };

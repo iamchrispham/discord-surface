@@ -9,7 +9,8 @@ const path = require('node:path');
 const { DiscordGateway } = require('../src/discord');
 const { SurfaceState, READINESS } = require('../src/state');
 const { recordNativeAcknowledgment } = require('../src/acknowledgment');
-const { extendNoticeWait, noticeWait } = require('../src/state/notice-retries');
+const { noticeWait } = require('../src/state/notice-retries');
+const { activeGlobalWait, storeRateLimitWait } = require('../src/state/transport-receipts');
 const { discordIdAt } = require('../src/discord/thread-enrollment');
 const { staticConductorMarker } = require('../src/topic');
 const { codexPrompt, claudeEvent } = require('../dist/native/prompts');
@@ -785,7 +786,7 @@ test('a first expiry answer waits for a shared limit and gets one attempt', FIXT
   f.state.db.prepare("UPDATE meta SET value=? WHERE key='operator-town-hall:position'").run(JSON.stringify(active));
   const originals = [f.history(f.message({ id: f.idAt(now - 70 * 60 * 1000) })),
     f.history(f.message({ id: f.idAt(now - 65 * 60 * 1000) }))];
-  extendNoticeWait(f.state, '201', dueAt, now, true);
+  storeRateLimitWait(f.state, { global: true }, { retryAfterMs: dueAt - now, at: now });
   const calls = [];
   f.setPostBehavior(({ payload, complete }) => {
     calls.push(Date.now());
@@ -822,6 +823,34 @@ for (const late of [false, true]) test(`${late ? '' : 'as on main: '}a copy 429 
   f.client.emit('messageCreate', f.message());
   await handled.promise;
   assert.equal(noticeWait(f.state, '201'), limitedAt + 2000);
+  await f.gateway.stop();
+});
+
+for (const [name, value] of [['x-ratelimit-global', 'true'], ['x-ratelimit-scope', 'global']]) test(`a copy 429 with ${name} holds every channel before its body arrives`, FIXTURE, async t => {
+  const f = fixture(t);
+  f.binding('201');
+  await f.ready();
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const bodyRead = Promise.withResolvers();
+  const bodyGate = Promise.withResolvers();
+  const handled = Promise.withResolvers();
+  let limitedAt;
+  f.setPostBehavior(({ channelId, complete }) => {
+    if (channelId !== '201' || limitedAt) return complete();
+    limitedAt = Date.now();
+    return { ok: false, status: 429, headers: new Headers({ 'retry-after': '2', [name]: value }), json: async () => {
+      bodyRead.resolve();
+      await bodyGate.promise;
+      setImmediate(handled.resolve);
+      return { retry_after: 2 };
+    } };
+  });
+  f.client.emit('messageCreate', f.message());
+  await bodyRead.promise;
+  const heldBeforeBody = activeGlobalWait(f.state);
+  bodyGate.resolve();
+  await handled.promise;
+  assert.deepEqual([heldBeforeBody, activeGlobalWait(f.state)], [limitedAt + 2000, limitedAt + 2000]);
   await f.gateway.stop();
 });
 
