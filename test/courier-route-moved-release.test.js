@@ -259,6 +259,27 @@ test('a notice not yet retired when its route moved takes two runs: the first re
     { released: true, notice: MESSAGE_STATES.REJECTED, dispositions: 1 });
 });
 
+test('an uncertain notice whose route moved is refused by the courier command until message recovery retires it, then released',
+  t => {
+    const { f, message } = createWatcherFixture(t, { messageId: NOTICE });
+    const { claim } = beginPredecessor(f, message);
+    const { attemptId } = claim.attempt;
+    f.state.markUncertain(NOTICE, new Error('fixture uncertain queue outcome'));
+    f.state.recordCourierOutcome(NOTICE, attemptId, COURIER_OUTCOMES.UNCERTAIN);
+    humanMessage(f, LATER, 'later instruction');
+    moveRoute(f);
+    const before = { receipts: receiptCount(f.state), row: f.state.getMessage(NOTICE) };
+    assert.throws(() => runCommand(f, attemptId), /courier recovery refused: not_submitted/);
+    assert.throws(() => runCommand(f, attemptId), /courier recovery refused: not_submitted/);
+    assert.deepEqual({ receipts: receiptCount(f.state), row: f.state.getMessage(NOTICE), reason: heldRow(f)?.reason,
+      endsWith: heldRow(f)?.endsWith }, { ...before, reason: 'uncertain_delivery',
+      endsWith: `discord-surface recover --message-id ${NOTICE} --resolution <submitted|not_submitted|hold_released>` });
+
+    f.state.reconcileUncertain(NOTICE, 'not_submitted');
+    assert.deepEqual({ released: runCommand(f, attemptId).released, notice: f.state.getMessage(NOTICE).state },
+      { released: true, notice: MESSAGE_STATES.REJECTED });
+  });
+
 test('a release for another attempt, or while the notice is being dispatched, writes nothing', t => {
   const { f, attemptId } = retiredNotice(t, COURIER_RECOVERY_TRIGGERS.PICKUP_DEADLINE);
   moveRoute(f);

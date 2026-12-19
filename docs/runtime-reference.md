@@ -677,9 +677,11 @@ not-executed disposition with the notice's native session, its generation, the r
 and its route, and the notice becomes `rejected`. The notice and every receipt stay, it is never
 sent again, and the session's later messages go ahead. A repeat reports `duplicate` and writes
 nothing. The command releases nothing while the notice is being dispatched or has a native
-acknowledgment or a forwarding claim. A notice whose attempt is not yet retired takes two runs of
-the command: the first retires the attempt, `status` then names the same command, and the second
-releases the notice.
+acknowledgment or a forwarding claim. Where `courierDeliveries` gives a notice's latest attempt the
+reason `eligible`, the command takes two runs: the first retires the attempt, `status` then names
+the same command, and the second releases the notice. An `uncertain` notice is first resolved with
+the command `status` names: `--resolution not_submitted` retires its attempt, and one run of the
+courier command then releases it.
 
 The courier's forwarding prompt has it run `courier-input`, which prints the exact persisted input
 of its attempt. The command reads the store in a child process. When that read has not finished
