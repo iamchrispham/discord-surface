@@ -79,8 +79,26 @@ function runCommand(f, attemptId) {
   return printed[0];
 }
 
+// A notice whose uncertain courier delivery was resolved by `recover --message-id N --resolution not_submitted`.
+async function noticeRecoveredAsNotSubmitted(t) {
+  const { f, message } = createWatcherFixture(t, { messageId: NOTICE });
+  const consumer = consumerFor(f, {
+    dispatchCourier: async () => ({ status: COURIER_OUTCOMES.UNCERTAIN, error: new Error('queue response unavailable') })
+  });
+  try {
+    await consumer.processAccepted(message, undefined, { continueUntilFinal: false, awaitDispatchOutcome: true });
+    await consumer.waitForNativeWork();
+  } finally {
+    consumer.abortNativeWork();
+    await consumer.waitForNativeWork();
+  }
+  assert.equal(f.state.reconcileUncertain(NOTICE, 'not_submitted').state, MESSAGE_STATES.ACCEPTED);
+  return { f, notice: f.state.getMessage(NOTICE), attemptId: f.state.getCourierAttempt(NOTICE).attempt.attemptId };
+}
+
 const heldRow = f => f.state.statusHistory().heldSessions.find(row => row.messageId === NOTICE);
 const notExecuted = f => f.state.listReceiptsOfKind('accepted-not-executed', undefined, NOTICE).map(row => JSON.parse(row.detail));
+const projected = f => f.state.getCourierDeliveryStatus(NOTICE).map(row => [row.recoveryEligible, row.recoveryReason]);
 
 for (const trigger of [COURIER_RECOVERY_TRIGGERS.EXPLICIT, COURIER_RECOVERY_TRIGGERS.PICKUP_DEADLINE]) {
   for (const restartAt of ['nowhere', 'before the release', 'after the release']) {
@@ -143,6 +161,43 @@ for (const trigger of [COURIER_RECOVERY_TRIGGERS.EXPLICIT, COURIER_RECOVERY_TRIG
   }
 }
 
+for (const change of ['replaced', 'reactivated']) {
+  test(`a notice retired by message recovery whose route was ${change} is released by the printed courier command ` +
+    'across restarts, and the later instruction is dispatched once', { timeout: 10_000 }, async t => {
+    const { f, notice, attemptId } = await noticeRecoveredAsNotSubmitted(t);
+    humanMessage(f, LATER, 'later instruction');
+    if (change === 'reactivated') f.state.revokeCourierRoute(f.route.routeId);
+    moveRoute(f);
+    reopen(f).recoverAfterRestart();
+    const calls = { courier: [], parent: [] };
+    let harness = gatewayFor(t, f, calls);
+    await harness.pass();
+    assert.deepEqual({ calls, later: f.state.getMessage(LATER).state, endsWith: heldRow(f)?.endsWith, projection: projected(f) },
+      { calls: { courier: [], parent: [] }, later: MESSAGE_STATES.ACCEPTED, endsWith: courierCommand(attemptId),
+        projection: [[true, 'release_required']] });
+
+    const released = runCommand(f, attemptId);
+    harness = await restart(t, f, calls, harness);
+    await harness.pass();
+    assert.deepEqual({ duplicate: released.duplicate, released: released.released, calls, heldRow: heldRow(f),
+      notice: f.state.getMessage(NOTICE).state, later: f.state.getMessage(LATER).state },
+    { duplicate: false, released: true, calls: { courier: [LATER], parent: [] }, heldRow: undefined,
+      notice: MESSAGE_STATES.REJECTED, later: MESSAGE_STATES.REPLIED });
+    assert.deepEqual(notExecuted(f), [{
+      nativeId: notice.nativeId, generation: notice.generation,
+      evidenceScope: 'courier recovery released a retired notice whose courier route moved to a new generation',
+      source: 'courier-recovery', attemptId, route: { routeId: f.route.routeId, routeGeneration: f.route.routeGeneration }
+    }]);
+
+    const receipts = receiptCount(f.state);
+    const repeated = runCommand(f, attemptId);
+    harness = await restart(t, f, calls, harness);
+    await harness.pass();
+    assert.deepEqual({ duplicate: repeated.duplicate, released: repeated.released, receipts: receiptCount(f.state), calls },
+      { duplicate: true, released: true, receipts, calls: { courier: [LATER], parent: [] } });
+  });
+}
+
 test('released before the later instruction arrives, the instruction is dispatched once and the notice never', { timeout: 10_000 }, async t => {
   const { f, attemptId } = retiredNotice(t, COURIER_RECOVERY_TRIGGERS.PICKUP_DEADLINE);
   moveRoute(f);
@@ -153,6 +208,22 @@ test('released before the later instruction arrives, the instruction is dispatch
   gateway.consumer.processAccepted(f.state.getMessage(LATER)).catch(() => {});
   await pass();
   assert.deepEqual(calls, { courier: [LATER], parent: [] });
+});
+
+test('a notice not yet retired when its route moved takes two runs: the first retires, status names the command, the second releases', t => {
+  const { f, message } = createWatcherFixture(t, { messageId: NOTICE });
+  const { claim } = beginPredecessor(f, message);
+  const { attemptId } = claim.attempt;
+  f.state.recordCourierOutcome(NOTICE, attemptId, COURIER_OUTCOMES.SUBMITTED);
+  f.state.markSubmitted(NOTICE);
+  moveRoute(f);
+  const first = runCommand(f, attemptId);
+  assert.deepEqual({ retired: first.retired, duplicate: first.duplicate, released: first.released, endsWith: heldRow(f)?.endsWith,
+    projection: projected(f) }, { retired: true, duplicate: false, released: undefined, endsWith: courierCommand(attemptId),
+    projection: [[true, 'release_required']] });
+  const second = runCommand(f, attemptId);
+  assert.deepEqual({ released: second.released, notice: f.state.getMessage(NOTICE).state, dispositions: notExecuted(f).length },
+    { released: true, notice: MESSAGE_STATES.REJECTED, dispositions: 1 });
 });
 
 test('a release for another attempt, or while the notice is being dispatched, writes nothing', t => {
@@ -195,6 +266,22 @@ for (const trigger of [COURIER_RECOVERY_TRIGGERS.EXPLICIT, COURIER_RECOVERY_TRIG
       { courier: [NOTICE], direct: [], released: [], predecessor: attemptId });
     });
 }
+
+test('as on main, a notice retired by message recovery whose route did not move is resent through the courier and never released',
+  { timeout: 10_000 }, async t => {
+    const { f, attemptId } = await noticeRecoveredAsNotSubmitted(t);
+    humanMessage(f, LATER, 'later instruction');
+    const before = receiptCount(f.state);
+    const projection = projected(f);
+    assert.throws(() => f.state.recoverCourierAttempt(NOTICE, attemptId), /courier recovery refused: not_submitted/);
+    assert.deepEqual({ receipts: receiptCount(f.state), projection, awaits: f.state.awaitsExplicitCourierRecovery(f.state.getMessage(NOTICE)) },
+      { receipts: before, projection: [[false, 'not_submitted']], awaits: false });
+    reopen(f).recoverAfterRestart();
+    const calls = { courier: [], parent: [] };
+    await gatewayFor(t, f, calls).pass();
+    assert.deepEqual({ calls, released: notExecuted(f), predecessor: f.state.getCourierAttempt(NOTICE).attempt.predecessorAttemptId },
+      { calls: { courier: [NOTICE, LATER], parent: [] }, released: [], predecessor: attemptId });
+  });
 
 test('as on main, an uncertain courier outcome is neither retired nor released after its route moved', t => {
   const { f, message } = createWatcherFixture(t, { messageId: NOTICE });

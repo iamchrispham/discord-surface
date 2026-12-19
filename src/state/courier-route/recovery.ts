@@ -11,7 +11,7 @@ import {
 } from './constants';
 import { hasCourierForwardClaim, hasRetiredCourierAttempt } from './forward';
 import { isConfirmedCourierGuardRefusal } from './guard-refusal';
-import { courierPredecessorRouteMatches } from './retirement';
+import { courierPredecessorRouteMatches, retiredCourierPredecessor } from './retirement';
 import { getRoute } from './route';
 import type {
   CourierAttemptRecord,
@@ -86,18 +86,21 @@ function needsRetryConfirmation(state: RecoveryState, message: CourierMessage, a
 }
 
 // A notice's successor must use the route its retired predecessor was signed for, so once that route moves only a release
-// ends the hold.
+// ends the hold. The successor also counts the empty retirement message recovery writes, which retiredByRecovery does not.
 function signedRouteGone(deps: CourierDependencies, state: RecoveryState, message: CourierMessage, latest: CourierAttemptRecord): boolean {
-  const route = message.watcherNotice ? getRoute(deps, state, latest.attempt.route.routeId) : null;
-  return Boolean(route && !courierPredecessorRouteMatches(deps, state, message.id, latest.attempt.attemptId, route));
+  const { attemptId, receiptId } = latest.attempt;
+  const retired = message.watcherNotice && (retiredByRecovery(state, message.id, Number(receiptId), attemptId) ||
+    retiredCourierPredecessor(deps, state, message.id) === attemptId);
+  const route = retired ? getRoute(deps, state, latest.attempt.route.routeId) : null;
+  return Boolean(route && !courierPredecessorRouteMatches(deps, state, message.id, attemptId, route));
 }
 
 // Takes the stored message: the event a listener receives does not carry the watcher notice.
 export function awaitsExplicitCourierRecovery(deps: CourierDependencies, state: RecoveryState, message: CourierMessage | null | undefined): boolean {
   const latest = message?.watcherNotice ? state.getCourierAttempt(message.id) : null;
-  return Boolean(latest && message &&
-    retiredByRecovery(state, message.id, Number(latest.attempt.receiptId), latest.attempt.attemptId) &&
-    (needsRetryConfirmation(state, message, latest) || signedRouteGone(deps, state, message, latest)));
+  return Boolean(latest && message && (signedRouteGone(deps, state, message, latest) ||
+    (retiredByRecovery(state, message.id, Number(latest.attempt.receiptId), latest.attempt.attemptId) &&
+      needsRetryConfirmation(state, message, latest))));
 }
 
 const ROUTE_GONE_RELEASE = 'courier recovery released a retired notice whose courier route moved to a new generation';
@@ -171,7 +174,8 @@ function recoveryReason(
   if (!parentIdentityMatches(message, attempt)) return COURIER_RECOVERY_REASONS.ATTEMPT_IDENTITY_MISMATCH;
   const deliveryChannelId = message.deliveryChannelId || check.deliveryChannelId;
   if (attempt.attempt.deliveryChannelId !== deliveryChannelId) return COURIER_RECOVERY_REASONS.STALE_BINDING;
-  if (retiredByRecovery(state, message.id, Number(attempt.attempt.receiptId), attempt.attempt.attemptId)) {
+  if (retiredByRecovery(state, message.id, Number(attempt.attempt.receiptId), attempt.attempt.attemptId) ||
+      signedRouteGone(deps, state, message, attempt)) {
     return COURIER_RECOVERY_REASONS.RETIRED;
   }
   if (state.hasNativeAcknowledgment(message)) return COURIER_RECOVERY_REASONS.NATIVE_ACKNOWLEDGED;
