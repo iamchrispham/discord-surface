@@ -885,6 +885,38 @@ test('a note the reconnect catch-up reads while the Gateway cannot post starts o
     assert.deepEqual([f.timeline, f.audioReads.length], [['post 102', 'offer 102'], 1]);
   });
 
+test('a note whose deadline passes while it waits behind a running one ends out of time when the line frees, with no read',
+  { timeout: 60000 }, async t => {
+    const f = await gatewayFixture(t, { program: 'deaf', quiet: true });
+    await f.advance(1);
+    await f.send(discordMessage(f.library, f.parent, '102'));
+    await until(() => f.engineLog().includes('start'), 'the first program to start');
+    await f.advance(2);
+    await f.send(discordMessage(f.library, f.parent, '103'));
+    // The Gateway cannot post, so the line's timer runs no check at the second note's deadline.
+    f.client.emit('shardReconnecting', 0);
+    const fetched = globalThis.fetch;
+    let lateReads = 0;
+    globalThis.fetch = async (url, request) => {
+      if (url !== AUDIO_URL) return fetched(url, request);
+      lateReads += 1;
+      throw new Error('network unavailable');
+    };
+    try {
+      await f.advance(52);
+      await until(() => f.result('103').length, 'the result of 103');
+    } finally { globalThis.fetch = fetched; }
+    assert.deepEqual([lateReads, f.result('103').map(saved => saved.result)], [0, ['out-of-time']]);
+  });
+
+test('a note the startup catch-up takes in starts at the watch\'s first pass, not before', { timeout: 60000 }, async t => {
+  const f = await gatewayFixture(t, { history: [(library, channel) => discordMessage(library, channel, '102')], quiet: true });
+  assert.deepEqual([f.restReads, f.audioReads], [[], []]);
+  await f.advance(1);
+  await f.finished('102');
+  assert.deepEqual([f.restReads.length, f.repliesTo('102'), f.offered()], [1, [QUOTE], ['102']]);
+});
+
 test('a Gateway stopped while a note waits its turn saves nothing for either note after the stop', { timeout: 60000 },
   async t => {
     const f = await gatewayFixture(t, { program: 'hang', quiet: true });

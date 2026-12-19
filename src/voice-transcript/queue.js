@@ -116,6 +116,11 @@ function createVoiceTranscriber({ state, rest, controllers, track, stopping, wat
     const [job] = queued.values();
     if (!job) return;
     queued.delete(job.id);
+    // A note that waited past its deadline ends out of time without a read, as a check would end it.
+    if (Date.now() >= job.deadlineAt) {
+      finish(job, { result: VOICE_RESULTS.OUT_OF_TIME });
+      return pump();
+    }
     active = job;
     const work = run(job).catch(error => logger(`Voice message ${job.id} transcription failed: ${errorText(error)}`))
       .finally(() => {

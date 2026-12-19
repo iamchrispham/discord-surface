@@ -1710,7 +1710,8 @@ so a recording ends by its deadline even when no change in the store's folder is
 voice message taken in while the Gateway cannot post, as by the startup catch-up or during a
 reconnect, waits for the watch's next pass or for the check the Gateway runs once it can post again,
 so its quote can be posted before it is handed over. During a reconnect the timer runs no check, so
-a recording that waits its turn past its deadline then ends out of time at one of those two checks.
+a recording that waits its turn past its deadline then ends out of time, with no download, when the
+recording ahead of it ends or at one of those two checks, whichever comes first.
 A Gateway stop clears that timer. The recording's deadline covers its wait in that line, the download,
 both programs and the wait for the first try of its quote. The audio is read
 from `cdn.discordapp.com` or `media.discordapp.net` only, with no redirect, the declared size checked
