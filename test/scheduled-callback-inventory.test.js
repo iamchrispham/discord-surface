@@ -152,14 +152,17 @@ const UNGUARDED_LISTENERS = {
   'src/native-transcript.ts': [['abort:abort', 'abort:onAbort', 'abort:relayAbort'], 'close the file handle and reject, or abort the scan'],
   'src/native/claude-identity.ts': [['abort:onAbort', 'close:onRequestClose', 'connect:onConnect', 'data:inline', 'end:inline', 'error:inline', 'error:inline',
     'error:onError'], 'identity probe only settles'],
-  'src/native/claude-provider.ts': [['abort:onAbort', 'close:inline', 'data:inline', 'end:inline', 'error:onError', 'error:onError', 'timeout:inline'],
-    'HTTP request and response callbacks only settle, a stop only destroys the request and its close only removes that listener'],
+  'src/native/claude-provider.ts': [['abort:onAbort', 'close:inline', 'connect:inline', 'data:inline', 'end:inline', 'error:onError', 'error:onError',
+    'socket:inline', 'timeout:inline'],
+    'HTTP request and response callbacks only settle, a stop only destroys the request and its close only removes that listener, ' +
+    'and the socket\'s connect only marks the connection open'],
   'src/native/codex-queue.ts': [['abort:onAbort', 'close:inline', 'data:inline', 'data:inline', 'end:inline', 'error:inline', 'error:inline',
     'error:launchFailed'],
     'app server pipe plumbing only signals the child and settles'],
   'src/native/observation.ts': [['abort:onAbort'], 'sleep only resolves'],
   'src/peer/caller.js': [['abort:onAbort'], 'only settles the request'],
   'src/peer/server.js': [['=onclose:inline', 'SIGINT:onSignal', 'SIGTERM:onSignal'], 'peer server process: abort and async close'],
+  'src/voice-transcript/queue.js': [['abort:stop'], 'only ends the read\'s wait'],
   'src/voice-transcript/run.js': [['abort:stop'], 'only signals its own child that has not exited']
 };
 
@@ -268,6 +271,7 @@ const GUARDED_SITES = {
   'voice transcription deadline': 'saves out of time and aborts its own job, or ends its wait for a quote; a note left with no result is queued by the next check',
   'voice program kill grace': 'only signals its own child that has not exited',
   'voice result save retry': 'tries one save of a finished result again; after the last try the next check finds the note with no result',
+  'voice queue deadline check': 'runs one check, which catches its own store read and arms the next; a note it misses stays waiting for the next check',
   'Claude startup recheck': 'only resolves the startup wait, and the start that awaits it reports its own errors',
   'Discord Gateway bot user ID save': 'a failed metadata write leaves message custody intact and can retry on the next connection',
   'Discord Gateway disconnected report': 'records observation only and catches its own database write',

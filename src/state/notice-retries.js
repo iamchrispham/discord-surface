@@ -1,7 +1,5 @@
 'use strict';
 
-const { answerNoticesChanged } = require('./decision/answer-notice-events');
-
 const NOTICE_GAPS_MS = Object.freeze([60_000, 600_000, 3_600_000, 86_400_000]);
 const FAILED_NOTICE_TRIES = NOTICE_GAPS_MS.length + 1;
 const WAIT_PREFIX = 'delivery-notice-rate-limit:';
@@ -19,13 +17,4 @@ function noticeWait(state, destination) {
   return Number(row?.value) || 0;
 }
 
-function extendNoticeWait(state, destination, dueAt, now, global) {
-  state.db.prepare('DELETE FROM meta WHERE key GLOB ? AND CAST(value AS INTEGER)<=?').run(WAIT_PREFIX + '*', now);
-  state.db.prepare(`INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE
-    SET value=excluded.value WHERE CAST(meta.value AS INTEGER)<CAST(excluded.value AS INTEGER)`)
-    .run(global ? GLOBAL_WAIT_KEY : WAIT_PREFIX + destination, String(dueAt));
-  answerNoticesChanged(state);
-}
-
-module.exports = { FAILED_NOTICE_TRIES, NOTICE_GAPS_MS, WAIT_PREFIX, GLOBAL_WAIT_KEY,
-  spentNoticeAttemptsSql, noticeWait, extendNoticeWait };
+module.exports = { FAILED_NOTICE_TRIES, NOTICE_GAPS_MS, WAIT_PREFIX, GLOBAL_WAIT_KEY, spentNoticeAttemptsSql, noticeWait };

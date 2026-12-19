@@ -49,7 +49,7 @@ export function createCourierRouteHandlers(deps: CourierDependencies) {
     recoverCourierAttempt: recoverCourierAttempt.bind(null, deps),
     retireStoppedCourierAttempt: retireStoppedCourierAttempt.bind(null, deps),
     awaitsExplicitCourierRecovery: (state: CourierState, message: CourierMessage | null | undefined) =>
-      awaitsExplicitCourierRecovery(state as RecoveryState, message),
+      awaitsExplicitCourierRecovery(deps, state as RecoveryState, message),
     getCourierDeliveryStatus: getCourierDeliveryStatus.bind(null, deps),
     registerCourierRoute: (state: CourierState, input: unknown) => registerRoute(deps, state, input),
     revokeCourierRoute: (state: CourierState, routeId: string, reason: string | null = null) => revokeRoute(deps, state, routeId, reason),

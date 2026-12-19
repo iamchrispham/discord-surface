@@ -18,24 +18,54 @@ const CHECK_RETRY_MS = 60_000;
 const SAVE_TRIES = 3;
 const SAVE_RETRY_MS = 2000;
 const OUT_OF_TIME = Symbol('voice transcription deadline');
+// Node runs a setTimeout longer than this after 1 ms.
+const MAX_TIMER_MS = 2 ** 31 - 1;
 const errorText = error => caughtText(error).slice(0, 200);
 
 // A stored audio link is signed and expires, so a recording taken in before this Gateway started is read again by id.
+// The REST client's own rate-limit wait takes no signal, so the job stops waiting at its signal and the transport refuses the
+// request that wait would make next.
 async function readAudioAgain(rest, job, signal) {
-  const raw = await withRequestSignal(signal, () => rest.get(Routes.channelMessage(job.deliveryChannelId, job.id)));
+  signal.throwIfAborted();
+  let stop;
+  const stopped = new Promise((_, reject) => { stop = () => reject(signal.reason); });
+  signal.addEventListener('abort', stop, { once: true });
+  let raw;
+  try {
+    raw = await Promise.race([withRequestSignal(signal, () => rest.get(Routes.channelMessage(job.deliveryChannelId, job.id))), stopped]);
+  } finally { signal.removeEventListener('abort', stop); }
   const attachment = raw?.id === job.id && voiceMessageFromRawMessage(raw) ? raw.attachments[0] : null;
   if (!attachment) throw new Error('Discord did not return the voice message again');
   return { url: attachment.url, size: attachment.size };
 }
 
-// One recording at a time for the whole Gateway, in arrival order. Each message's absolute deadline covers its wait,
-// the read, the download and both programs, and a stop ends the job with no result, so the message stays waiting. A
-// text is saved only once the first try of every part of its quote has ended, so the quote comes before the hand-over.
-function createVoiceTranscriber({ state, rest, controllers, track, stopping, quote, onResult, logger = () => {} }) {
+// One recording at a time for the whole Gateway, in arrival order: a turn ends once its programs have, and the quote waits
+// outside it. Each message's absolute deadline covers its wait, the read, the download and both programs, and a stop ends
+// the job with no result, so the message stays waiting. A text is saved only once the first try of every part of its quote
+// has ended, so the quote comes before the hand-over, and a session's earlier accepted message holds its later ones.
+function createVoiceTranscriber({ state, rest, controllers, track, stopping, watching, canPost, quote, onResult,
+  logger = () => {} }) {
   const queued = new Map();
   const saving = new Set();
+  const running = new Set();
   let active = null;
   let firstCheck = true;
+  let wake = null;
+  let wakeAt = Infinity;
+  const clearWake = () => { clearTimeout(wake); wake = null; wakeAt = Infinity; };
+  // Intake and the timer below start work only while the acknowledgment watch, whose pass also checks, is running and
+  // a quote can be posted, so a transcript they start is quoted before its hand-over.
+  const nudge = () => { if (watching() && canPost() && !stopping()) check(); };
+
+  // A note waiting its turn ends by its own deadline even when nothing else calls check.
+  function wakeBy(at) {
+    if (at === null || at >= wakeAt || stopping()) return;
+    clearWake();
+    wakeAt = at;
+    const delay = Math.min(MAX_TIMER_MS, Math.max(0, at - Date.now()));
+    wake = scheduleTimeout('voice queue deadline check', () => { clearWake(); nudge(); }, delay, logger);
+    wake.unref?.();
+  }
 
   // A save that fails, as when another process holds the store past its busy wait, is tried again a few times while
   // the next check leaves the note alone. After the last try the next check finds the note with no result.
@@ -54,7 +84,7 @@ function createVoiceTranscriber({ state, rest, controllers, track, stopping, quo
     if (saved) onResult(job);
   }
 
-  async function run(job) {
+  async function run(job, endTurn) {
     const controller = new AbortController();
     controllers.add(controller);
     let folder = null;
@@ -80,6 +110,7 @@ function createVoiceTranscriber({ state, rest, controllers, track, stopping, quo
       result = { result: VOICE_RESULTS.FAILED, cause: errorText(error) };
     } finally {
       if (folder) fs.rmSync(folder, { recursive: true, force: true });
+      endTurn();
     }
     try {
       if (!controller.signal.aborted && result.result === VOICE_RESULTS.TEXT) await Promise.race([quote(job, result.text), deadline]);
@@ -97,17 +128,34 @@ function createVoiceTranscriber({ state, rest, controllers, track, stopping, quo
     const [job] = queued.values();
     if (!job) return;
     queued.delete(job.id);
+    // A note that waited past its deadline ends out of time without a read, as a check would end it.
+    if (Date.now() >= job.deadlineAt) {
+      finish(job, { result: VOICE_RESULTS.OUT_OF_TIME });
+      return pump();
+    }
     active = job;
-    const work = run(job).catch(error => logger(`Voice message ${job.id} transcription failed: ${errorText(error)}`))
+    running.add(job.id);
+    const endTurn = () => {
+      if (active !== job) return;
+      active = null;
+      pump();
+    };
+    const work = run(job, endTurn).catch(error => logger(`Voice message ${job.id} transcription failed: ${errorText(error)}`))
       .finally(() => {
-        active = null;
-        pump();
+        running.delete(job.id);
+        endTurn();
       });
     track(work);
   }
 
   // Returns when the next check is due: the earliest deadline of a recording still waiting its turn.
   function check(now = Date.now()) {
+    const due = nextDue(now);
+    wakeBy(due);
+    return due;
+  }
+
+  function nextDue(now) {
     let pending;
     try { pending = pendingVoiceMessages(state, MESSAGE_STATES.ACCEPTED); }
     catch (error) {
@@ -115,7 +163,7 @@ function createVoiceTranscriber({ state, rest, controllers, track, stopping, quo
       return now + CHECK_RETRY_MS;
     }
     for (const message of pending) {
-      if (!queued.has(message.id) && active?.id !== message.id && !saving.has(message.id)) {
+      if (!queued.has(message.id) && !running.has(message.id) && !saving.has(message.id)) {
         queued.set(message.id, { ...message, taken: firstCheck });
       }
     }
@@ -132,7 +180,7 @@ function createVoiceTranscriber({ state, rest, controllers, track, stopping, quo
     return Number.isFinite(next) ? next : null;
   }
 
-  return { check };
+  return { check, nudge, stop: clearWake };
 }
 
 module.exports = { createVoiceTranscriber };

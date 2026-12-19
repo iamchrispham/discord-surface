@@ -83,6 +83,10 @@ process.on('SIGTERM', () => {
 fs.appendFileSync(log, 'start\\n');
 setTimeout(() => process.exit(0), 20000);`
 };
+// Ignores SIGTERM, so it runs until the kill grace or its own 20 second end.
+PROGRAMS.deaf = `process.on('SIGTERM', () => fs.appendFileSync(log, 'term\\n'));
+fs.appendFileSync(log, 'start\\n');
+setTimeout(() => process.exit(0), 20000);`;
 PROGRAMS.hangOnce = `if (fs.existsSync(log + '.hung')) {\n${PROGRAMS.text}\n} else {\nfs.writeFileSync(log + '.hung', '');\n${PROGRAMS.hang}\n}`;
 PROGRAMS.stubbornOnce = `if (fs.existsSync(log + '.hung')) {\n${PROGRAMS.text}\n} else {\nfs.writeFileSync(log + '.hung', '');\n${PROGRAMS.stubborn}\n}`;
 
@@ -112,8 +116,11 @@ const textMessage = (library, channel, id) => discordMessage(library, channel, i
 let postId = 0n;
 const snowflakeResponse = () => okResponse(String(BigInt(discordIdAt(START)) + 1000n + (++postId)));
 
+// `quiet` gives the store's folder a watch that never reports a change, and settle does not drain it. `slowThread` holds the
+// startup read of the thread's history until note 102 has a result, if its transcript has started by then.
 async function gatewayFixture(t, { program = 'text', engine = true, missing = false, town = false, startAt = 0, history = [],
-  timeLimitSecs, respond = null, vad = null } = {}) {
+  timeLimitSecs, respond = null, vad = null, quiet = false, slowThread = false } = {}) {
+  if (quiet) t.mock.method(fs, 'watch', () => Object.assign(new EventEmitter(), { close() {} }));
   t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: START });
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-transcript-849-'));
   const state = new SurfaceState(path.join(dir, 'surface.sqlite'));
@@ -213,10 +220,17 @@ async function gatewayFixture(t, { program = 'text', engine = true, missing = fa
     capabilities: ADVERTISED_LISTENER_CAPABILITIES });
   const pages = new Map([[PARENT, history.map(make => make(library, channels.get(PARENT)))]]);
   let gateway;
+  // os.tmpdir() follows TMPDIR, so the queue's recording folders land here, apart from any other run's.
+  const voiceRoot = path.join(dir, 'tmp');
+  fs.mkdirSync(voiceRoot);
+  const sharedTmpdir = process.env.TMPDIR;
+  process.env.TMPDIR = voiceRoot;
   t.after(async () => {
     for (const release of Object.values(gates)) release();
     try { await gateway?.stop(); }
     finally {
+      if (sharedTmpdir === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = sharedTmpdir;
       globalThis.fetch = originalFetch;
       await library.destroy();
       state.close();
@@ -227,7 +241,7 @@ async function gatewayFixture(t, { program = 'text', engine = true, missing = fa
   const settle = async () => {
     for (let index = 0; index < 4; index++) await flush();
     await gateway.consumer.waitForReceipts();
-    await gateway.acknowledgments?.drain();
+    if (!quiet) await gateway.acknowledgments?.drain();
     for (let index = 0; index < 8; index++) await flush();
   };
   async function advance(seconds) {
@@ -242,7 +256,17 @@ async function gatewayFixture(t, { program = 'text', engine = true, missing = fa
   const create = () => new DiscordGateway({ state, stateDir: dir, client, logger: line => logs.push(String(line)), providers: { claude },
     observeOptions: { timeoutMs: 120000 },
     recoveryOptions: { ordinaryNativePreflight: binding => identify(binding.endpoint, binding) },
-    fetchHistory: async (target, { after }) => (pages.get(target.id) ?? []).filter(m => !after || BigInt(m.id) > BigInt(after))
+    fetchHistory: async (target, { after }) => {
+      if (slowThread && target.id === THREAD) {
+        await flush();
+        if (audioReads.length || restReads.length) {
+          await until(() => state.db.prepare("SELECT 1 FROM receipts WHERE kind='voice-transcript' AND discord_id='102'").get(),
+            'the result of 102 during startup');
+        }
+        timeline.push('thread history returned');
+      }
+      return (pages.get(target.id) ?? []).filter(m => !after || BigInt(m.id) > BigInt(after));
+    }
   });
   gateway = create();
   await gateway.start(secretFile);
@@ -254,7 +278,8 @@ async function gatewayFixture(t, { program = 'text', engine = true, missing = fa
   };
   const engineLog = () => fs.existsSync(path.join(dir, 'engine.log')) ? fs.readFileSync(path.join(dir, 'engine.log'), 'utf8') : '';
   return {
-    state, dir, events, posts, timeline, audioReads, restReads, logs, at, advance, settle, library, pages, result, engineLog,
+    state, dir, events, posts, timeline, audioReads, restReads, logs, at, advance, settle, library, pages, result, engineLog, client,
+    voiceRoot, voiceFolders: () => fs.readdirSync(voiceRoot).filter(name => name.startsWith('discord-surface-voice-')),
     get gateway() { return gateway; },
     parent: channels.get(PARENT), thread: channels.get(THREAD), room: channels.get(ROOM),
     offered: () => events.map(event => event.messageId),
@@ -292,14 +317,11 @@ async function gatewayFixture(t, { program = 'text', engine = true, missing = fa
   };
 }
 
-const voiceTempFolders = () => fs.readdirSync(os.tmpdir()).filter(name => name.startsWith('discord-surface-voice-'));
-
 test('a voice message is taken in at once, quoted back, then handed to the session as the operator\'s request', { timeout: 60000 },
   async t => {
     process.env.VOICE_849_GATEWAY_ONLY = 'gateway secret';
     t.after(() => { delete process.env.VOICE_849_GATEWAY_ONLY; });
     const f = await gatewayFixture(t);
-    const before = voiceTempFolders();
     await f.send(discordMessage(f.library, f.parent, '102'));
     assert.equal(f.state.getMessage('102').state, 'accepted');
     const accepted = JSON.parse(f.state.db.prepare("SELECT detail FROM receipts WHERE kind='accepted' AND discord_id='102'").get().detail);
@@ -320,7 +342,10 @@ test('a voice message is taken in at once, quoted back, then handed to the sessi
     assert.deepEqual(f.audioReads, [AUDIO_URL]);
     assert.ok(f.engineLog().includes('"-sns","--prompt","Javi, discord-surface"'), f.engineLog());
     assert.ok(f.engineLog().includes('env absent path\n'), 'the program saw the Gateway\'s whole environment');
-    assert.deepEqual(voiceTempFolders(), before, 'the temporary folder was left behind');
+    const heard = JSON.parse(f.engineLog().split('\n').find(line => line.startsWith('[')));
+    const folder = path.dirname(heard[heard.indexOf('-f') + 1]);
+    assert.deepEqual([path.dirname(folder), path.basename(folder).startsWith('discord-surface-voice-')], [f.voiceRoot, true], folder);
+    assert.deepEqual(f.voiceFolders(), [], 'the temporary folder was left behind');
     await f.advance(1300);
     assert.deepEqual([f.offered(), f.repliesTo('102').filter(content => content.startsWith('Automatic transcript')).length],
       [['102'], 1], 'exactly once');
@@ -367,9 +392,9 @@ for (const [program, cause, result] of [
 
 test('a speech program that hangs is ended at the deadline and the recording is out of time', { timeout: 60000 }, async t => {
   const f = await gatewayFixture(t, { program: 'hang' });
-  const before = voiceTempFolders();
   await f.send(discordMessage(f.library, f.parent, '102'));
   await until(() => f.engineLog().includes('start'), 'the speech program to start');
+  assert.equal(f.voiceFolders().length, 1, 'the recording has no folder in the temp root this test gave the queue');
   await f.advance(44);
   assert.deepEqual(f.result('102'), [], 'ended before its deadline');
   await f.advance(46);
@@ -378,7 +403,7 @@ test('a speech program that hangs is ended at the deadline and the recording is 
   assert.equal(f.result('102')[0].result, 'out-of-time');
   assert.deepEqual(f.repliesTo('102'), [plainReply('the speech engine took too long')]);
   assert.deepEqual(f.offered(), []);
-  assert.deepEqual(voiceTempFolders(), before);
+  assert.deepEqual(f.voiceFolders(), []);
 });
 
 test('a speech prompt file swapped for a FIFO fails the recording without waiting for a writer', { timeout: 60000 }, async t => {
@@ -414,13 +439,13 @@ test('with an engine file missing at start every voice message gets the reply of
 test('a Gateway stopped mid-transcription ends the program, keeps no result, and the next start reads the message again',
   { timeout: 60000 }, async t => {
     const f = await gatewayFixture(t, { program: 'hangOnce' });
-    const before = voiceTempFolders();
     const voice = discordMessage(f.library, f.parent, '102');
     await f.send(voice);
     await until(() => f.engineLog().includes('start'), 'the speech program to start');
+    assert.equal(f.voiceFolders().length, 1, 'the recording has no folder in the temp root this test gave the queue');
     await f.stop();
     await until(() => f.engineLog().includes('term'), 'the speech program to be signalled');
-    assert.deepEqual([f.result('102'), f.state.getMessage('102').state, voiceTempFolders()], [[], 'accepted', before]);
+    assert.deepEqual([f.result('102'), f.state.getMessage('102').state, f.voiceFolders()], [[], 'accepted', []]);
     f.pages.set(PARENT, [voice]);
     await f.startAgain();
     await f.finished('102');
@@ -796,6 +821,138 @@ test('a finished transcript whose saves all fail is logged, and the deadline end
   assert.deepEqual([f.result('102').map(saved => saved.result), f.offered(), f.repliesTo('102')], [['out-of-time'], [], [QUOTE]]);
 });
 
+test('a voice note starts its transcript at intake when the store\'s watch never reports a change', { timeout: 60000 }, async t => {
+  const f = await gatewayFixture(t, { quiet: true });
+  await f.advance(1);
+  await f.send(discordMessage(f.library, f.parent, '102'));
+  assert.deepEqual(f.audioReads, [AUDIO_URL], 'the transcript waited for a file event');
+  await f.finished('102');
+  assert.deepEqual([f.result('102').map(saved => saved.result), f.repliesTo('102'), f.offered()], [['text'], [QUOTE], ['102']]);
+});
+
+test('notes waiting behind a running one end at their own deadlines, the earliest first, with no file event', { timeout: 60000 },
+  async t => {
+    const f = await gatewayFixture(t, { program: 'deaf', quiet: true });
+    await f.advance(1);
+    await f.send(discordMessage(f.library, f.parent, '102'));
+    // Stands in for the file event the first note's write brought.
+    await f.gateway.acknowledgments.drain();
+    await until(() => f.engineLog().includes('start'), 'the first program to start');
+    await f.advance(2);
+    await f.send(discordMessage(f.library, f.parent, '103'));
+    // As after a restart with a lower time limit, a later note is due first.
+    f.state.speechEngine = { ...f.state.speechEngine, timeLimitSecs: 5 };
+    await f.send(discordMessage(f.library, f.parent, '104'));
+    await f.advance(8);
+    assert.deepEqual([f.result('104').map(saved => saved.result), f.result('103')], [['out-of-time'], []]);
+    await f.advance(48);
+    assert.deepEqual(['102', '103', '104'].map(id => [f.result(id).map(saved => saved.result), Math.floor(savedAt(f, id))]),
+      [[['out-of-time'], 46], [['out-of-time'], 47], [['out-of-time'], 7]]);
+    assert.deepEqual([f.repliesTo('103'), f.repliesTo('104')], [[plainReply('the speech engine took too long')],
+      [plainReply('the speech engine took too long')]]);
+    assert.equal(f.engineLog().match(/start/g).length, 1, 'a waiting note was started');
+    await f.advance(52);
+  });
+
+test('a note read by the startup catch-up is quoted before it is handed over while the thread\'s history is still loading',
+  { timeout: 60000 }, async t => {
+    const f = await gatewayFixture(t, { history: [(library, channel) => discordMessage(library, channel, '102')], slowThread: true,
+      quiet: true });
+    await f.advance(1);
+    await f.finished('102');
+    await f.advance(6);
+    assert.deepEqual(f.timeline, ['thread history returned', 'post 102', 'offer 102']);
+  });
+
+test('a note the reconnect catch-up reads while the Gateway cannot post starts once it can, and is quoted before the hand-over',
+  { timeout: 60000 }, async t => {
+    const f = await gatewayFixture(t, { quiet: true });
+    await f.advance(1);
+    f.pages.set(PARENT, [discordMessage(f.library, f.parent, '102')]);
+    const fetchHistory = f.gateway.fetchHistory;
+    let release;
+    const held = new Promise(resolve => { release = resolve; });
+    let reading = false;
+    // Holds the reconnect at the thread's history, after the parent's catch-up has taken the note in.
+    f.gateway.fetchHistory = async (target, options) => {
+      if (target.id === THREAD) {
+        reading = true;
+        await held;
+      }
+      return fetchHistory(target, options);
+    };
+    f.client.emit('shardReconnecting', 0);
+    const recovery = f.gateway.onTransportReconnect('resume');
+    await until(() => reading, 'the reconnect reading the thread\'s history');
+    assert.deepEqual([f.gateway.canSendDeliveryNotice(), f.state.getMessage('102').state, f.audioReads, f.engineLog()],
+      [false, 'accepted', [], '']);
+    release();
+    await recovery;
+    await f.finished('102');
+    await f.advance(f.at() + 6);
+    assert.deepEqual([f.timeline, f.audioReads.length], [['post 102', 'offer 102'], 1]);
+  });
+
+test('a note whose deadline passes while it waits behind a running one ends out of time when the line frees, with no read',
+  { timeout: 60000 }, async t => {
+    const f = await gatewayFixture(t, { program: 'deaf', quiet: true });
+    await f.advance(1);
+    await f.send(discordMessage(f.library, f.parent, '102'));
+    await until(() => f.engineLog().includes('start'), 'the first program to start');
+    await f.advance(2);
+    await f.send(discordMessage(f.library, f.parent, '103'));
+    // The Gateway cannot post, so the line's timer runs no check at the second note's deadline.
+    f.client.emit('shardReconnecting', 0);
+    const fetched = globalThis.fetch;
+    let lateReads = 0;
+    globalThis.fetch = async (url, request) => {
+      if (url !== AUDIO_URL) return fetched(url, request);
+      lateReads += 1;
+      throw new Error('network unavailable');
+    };
+    try {
+      await f.advance(52);
+      await until(() => f.result('103').length, 'the result of 103');
+    } finally { globalThis.fetch = fetched; }
+    assert.deepEqual([lateReads, f.result('103').map(saved => saved.result)], [0, ['out-of-time']]);
+  });
+
+test('a note the startup catch-up takes in starts at the watch\'s first pass, not before', { timeout: 60000 }, async t => {
+  const f = await gatewayFixture(t, { history: [(library, channel) => discordMessage(library, channel, '102')], quiet: true });
+  assert.deepEqual([f.restReads, f.audioReads], [[], []]);
+  await f.advance(1);
+  await f.finished('102');
+  assert.deepEqual([f.restReads.length, f.repliesTo('102'), f.offered()], [1, [QUOTE], ['102']]);
+});
+
+test('a Gateway stopped while a note waits its turn saves nothing for either note after the stop', { timeout: 60000 },
+  async t => {
+    const f = await gatewayFixture(t, { program: 'hang', quiet: true });
+    // Keeps each timer the line's wakeBy arms until it is cleared, to see the stop clear it.
+    const armed = new Set();
+    const { setTimeout: schedule, clearTimeout: clear } = globalThis;
+    t.mock.method(globalThis, 'setTimeout', (...args) => {
+      const handle = Reflect.apply(schedule, globalThis, args);
+      if (/wakeBy \(.*voice-transcript[/\\]queue\.js/.test(new Error().stack)) armed.add(handle);
+      return handle;
+    });
+    t.mock.method(globalThis, 'clearTimeout', handle => {
+      armed.delete(handle);
+      return Reflect.apply(clear, globalThis, [handle]);
+    });
+    await f.advance(1);
+    await f.send(discordMessage(f.library, f.parent, '102'));
+    await f.gateway.acknowledgments.drain();
+    await until(() => f.engineLog().includes('start'), 'the first program to start');
+    await f.send(discordMessage(f.library, f.parent, '103'));
+    await f.advance(5);
+    assert.equal(armed.size, 1);
+    await f.stop();
+    assert.equal(armed.size, 0, 'the stop left the line\'s timer armed');
+    await f.advance(60);
+    assert.deepEqual([f.result('102'), f.result('103'), f.state.getMessage('103').state], [[], [], 'accepted']);
+  });
+
 const { transcribeFile } = require('../src/voice-transcript/run');
 const vadFlags = file => ['--vad', '-vm', file, '-vt', '0.2', '-vp', '400'];
 
@@ -850,3 +1007,194 @@ test('with the voice detection model missing at start every voice message gets t
     assert.ok(f.logs.some(line => line === 'Speech engine is not set up: its vad-model file does not exist'), f.logs.join('\n'));
     assert.deepEqual([f.audioReads, f.offered(), f.state.getMessage('102')], [[], [], null]);
   });
+
+const decodes = f => (f.engineLog().match(/decode/g) ?? []).length;
+
+test('a note whose quote a stop cut after its first part, ended out of time by a restart, gets the plain reply after that part',
+  { timeout: 60000 }, async t => {
+    const f = await gatewayFixture(t, { program: 'long', respond: body => body.content.startsWith('> word') ? new Promise(() => {}) : null });
+    const voice = discordMessage(f.library, f.parent, '102');
+    await f.send(voice);
+    await until(() => f.posts.length === 2, 'the second part');
+    await f.stop();
+    f.pages.set(PARENT, [voice]);
+    t.mock.timers.tick(60_000);
+    await f.startAgain();
+    await f.finished('102');
+    await f.advance(f.at() + 5);
+    const posts = f.posts.filter(post => post.body.message_reference?.message_id === '102').map(post => post.body);
+    assert.deepEqual([f.result('102').map(saved => saved.result), f.offered(), posts.length], [['out-of-time'], [], 3]);
+    assert.deepEqual([posts[0].content.startsWith('Automatic transcript'), posts[2].content],
+      [true, plainReply('the speech engine took too long')]);
+    assert.equal(new Set(posts.map(post => post.nonce)).size, 3, 'the plain reply reused a quote part\'s nonce');
+  });
+
+test('a slow first quote does not hold the second note\'s programs; each note is quoted, then handed over in arrival order',
+  { timeout: 60000 }, async t => {
+    let answerFirst;
+    const firstQuote = new Promise(resolve => { answerFirst = resolve; });
+    const answered = [];
+    const f = await gatewayFixture(t, { respond: body => body.message_reference?.message_id === '102'
+      ? firstQuote.then(() => { answered.push('102'); return okResponse('quote-102'); }) : null });
+    await f.send(discordMessage(f.library, f.parent, '102'));
+    await until(() => f.posts.length === 1, 'the first note\'s quote post');
+    await f.send(discordMessage(f.library, f.thread, '103'));
+    await until(() => decodes(f) === 2 && f.repliesTo('103').length === 1, 'the second note quoted while the first quote waits', 5000);
+    assert.deepEqual(answered, [], 'the first quote was posted before the second note\'s programs');
+    await f.advance(f.at() + 5);
+    assert.deepEqual([f.offered(), f.result('102'), f.result('103').map(saved => saved.result)], [[], [], ['text']],
+      'the second note was handed over before the first, or its text was not saved while the first quote waits');
+    answerFirst();
+    await f.finished('102');
+    await f.finished('103');
+    assert.deepEqual([answered, f.offered()], [['102'], ['102']]);
+    await f.ack('102');
+    assert.deepEqual(f.offered(), ['102', '103']);
+    const at = entry => f.timeline.indexOf(entry);
+    assert.ok(at('post 102') < at('post 103') && at('post 103') < at('offer 102') && at('offer 102') < at('offer 103'),
+      f.timeline.join(', '));
+  });
+
+test('a handed-over note whose second quote part runs out of tries gets one plain line saying the rest was not posted',
+  { timeout: 60000 }, async t => {
+    const f = await gatewayFixture(t, { program: 'long', respond: body => body.content.startsWith('> word') ? { ok: false, status: 403 } : null });
+    await f.send(discordMessage(f.library, f.parent, '102'));
+    await f.finished('102');
+    assert.deepEqual(f.offered(), ['102']);
+    await f.ack('102');
+    await f.advance(f.at() + 420);
+    const posts = f.posts.filter(post => post.body.message_reference?.message_id === '102').map(post => post.body);
+    const kinds = posts.map(post => {
+      if (post.content.startsWith('Automatic transcript')) return 'first';
+      return post.content.startsWith('> word') ? 'second' : post.content;
+    });
+    assert.deepEqual(kinds, ['first', 'second', 'second', 'second', 'second', 'second', 'The rest of this transcript could not be posted.']);
+    assert.deepEqual([posts.at(-1).flags, new Set(posts.map(post => post.nonce)).size, f.offered()], [undefined, 3, ['102']]);
+  });
+
+const QUOTE_REST = 'The rest of this transcript could not be posted.';
+const laterPart = body => body.content.startsWith('> word');
+const replyOutcomes = state => state.db.prepare("SELECT detail FROM receipts WHERE kind='voice-message-reply-outcome' ORDER BY id")
+  .all().map(row => JSON.parse(row.detail));
+
+async function handedOverLongNote(t, respond) {
+  const f = await gatewayFixture(t, { program: 'long', respond });
+  const voice = discordMessage(f.library, f.parent, '102');
+  await f.send(voice);
+  await f.finished('102');
+  await f.ack('102');
+  f.pages.set(PARENT, [voice]);
+  return f;
+}
+
+test('a second quote part whose fifth try may have posted, its response lost, gets no plain line, as for any unknown outcome',
+  { timeout: 60000 }, async t => {
+    let tries = 0;
+    const f = await handedOverLongNote(t, body => {
+      if (!laterPart(body)) return null;
+      if (++tries < 5) return { ok: false, status: 403 };
+      return { ok: true, status: 200, json: async () => { throw new Error('response lost'); } };
+    });
+    await f.advance(f.at() + 540);
+    assert.deepEqual([tries, f.repliesTo('102').filter(content => content === QUOTE_REST), replyOutcomes(f.state).at(-1).outcome],
+      [5, [], 'unknown']);
+  });
+
+test('a second Gateway on the same store during a pending fifth try posts no plain line, and the fifth try\'s post is recorded',
+  { timeout: 60000 }, async t => {
+    let tries = 0;
+    let answerFifth;
+    const fifth = new Promise(resolve => { answerFifth = resolve; });
+    const f = await handedOverLongNote(t, body => {
+      if (!laterPart(body)) return null;
+      return ++tries === 5 ? fifth : { ok: false, status: 403 };
+    });
+    await f.advance(f.at() + 245);
+    assert.equal(tries, 5);
+    const state = new SurfaceState(path.join(f.dir, 'surface.sqlite'));
+    const client = Object.assign(new EventEmitter(), { user: f.client.user, rest: f.client.rest, channels: f.client.channels,
+      async login() {}, async destroy() {} });
+    const second = new DiscordGateway({ state, stateDir: f.dir, client, providers: f.gateway.providers, fetchHistory: f.gateway.fetchHistory,
+      recoveryOptions: { ordinaryNativePreflight: f.gateway.ordinaryNativePreflight } });
+    try {
+      await second.start(path.join(f.dir, 'discord.secret'));
+      assert.equal(second.canSendDeliveryNotice(), true);
+      await second.acknowledgments.drain();
+      await f.advance(f.at() + 2);
+      answerFifth(okResponse('fifth-part'));
+      await f.advance(f.at() + 7);
+      assert.deepEqual([f.repliesTo('102').filter(content => content === QUOTE_REST),
+        replyOutcomes(state).some(detail => detail.replyMessageId === 'fifth-part')], [[], true]);
+    } finally {
+      answerFifth(okResponse('fifth-part'));
+      await second.stop();
+      state.close();
+    }
+  });
+
+test('a read by id held by a rate limit past its note\'s deadline does not hold the next note', { timeout: 60000 }, async t => {
+  const f = await gatewayFixture(t, { program: 'hangOnce' });
+  const first = discordMessage(f.library, f.parent, '102');
+  await f.send(first);
+  await until(() => f.engineLog().includes('start'), 'the speech program to start');
+  await f.advance(20);
+  const second = discordMessage(f.library, f.parent, '103');
+  await f.send(second);
+  await f.stop();
+  f.pages.set(PARENT, [first, second]);
+  f.holdRead();
+  await f.startAgain();
+  await until(() => f.restReads.length === 1, 'the first read by id');
+  await f.advance(46);
+  assert.deepEqual([f.result('102').map(saved => saved.result), f.restReads.length], [['out-of-time'], 2]);
+  f.releaseRead();
+  await f.finished('103');
+  assert.deepEqual([f.result('103').map(saved => saved.result), f.offered()], [['text'], ['103']]);
+});
+
+// Each wait a voice job's Discord calls can meet, held the way the REST client's rate-limit wait holds: deaf to any signal.
+for (const [wait, options, enter] of [
+  ['its read by id after a restart', { program: 'hangOnce' }, async f => {
+    const voice = discordMessage(f.library, f.parent, '102');
+    await f.send(voice);
+    await until(() => f.engineLog().includes('start'), 'the speech program to start');
+    await f.stop();
+    f.pages.set(PARENT, [voice]);
+    f.holdRead();
+    await f.startAgain();
+    await until(() => f.restReads.length === 1, 'the read by id');
+  }],
+  ['its quote\'s thread lookup', { program: 'slow' }, async f => {
+    await f.send(discordMessage(f.library, f.thread, '102'));
+    await until(() => f.engineLog().includes('start'), 'the speech program to start');
+    f.holdThread();
+    await until(() => f.heldLookups() === 1, 'the quote to enter its thread lookup');
+  }],
+  ['its quote post', { respond: body => body.content === QUOTE ? new Promise(() => {}) : null }, async f => {
+    await f.send(discordMessage(f.library, f.parent, '102'));
+    await until(() => f.posts.length === 1, 'the quote post');
+  }]
+]) {
+  test(`a Gateway stop during a voice note's wait on ${wait} returns in under 2 seconds and saves nothing`, { timeout: 60000 },
+    async t => {
+      const f = await gatewayFixture(t, options);
+      await enter(f);
+      const began = performance.now();
+      let stopped = false;
+      f.stop().then(() => { stopped = true; });
+      await until(() => stopped, 'the stop', 2000);
+      assert.ok(performance.now() - began < 2000);
+      assert.deepEqual([f.result('102'), f.state.getMessage('102').state, f.offered()], [[], 'accepted', []]);
+    });
+}
+
+for (const [program, flags] of [['long', 4], ['silent', undefined]]) {
+  test(`a ${program === 'long' ? 'quote in two parts is' : 'plain reply is'} posted with link previews ${flags ? 'suppressed' : 'kept, as on main'}`,
+    { timeout: 60000 }, async t => {
+      const f = await gatewayFixture(t, { program });
+      await f.send(discordMessage(f.library, f.parent, '102'));
+      await f.finished('102');
+      const posts = f.posts.filter(post => post.body.message_reference?.message_id === '102').map(post => post.body);
+      assert.deepEqual(posts.map(post => post.flags), program === 'long' ? [flags, flags] : [flags]);
+    });
+}

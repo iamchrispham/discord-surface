@@ -13,7 +13,10 @@ const { flushEndedAnswerNotices, startUnrecordedAnswerNotice } = require('../src
 const canonical = require('../src/decision-canonical');
 const { encodeDecisionCustomId } = require('../src/discord-interaction');
 const { DISPATCH_FAILED_NOTICE_RECEIPTS, RECOVERY_LIMITS, SurfaceState } = require('../src/state');
-const { extendNoticeWait, noticeWait } = require('../src/state/notice-retries');
+const { noticeWait } = require('../src/state/notice-retries');
+const { activeGlobalWait, storeRateLimitWait } = require('../src/state/transport-receipts');
+const storeNoticeWait = (state, destination, dueAt, at, global) =>
+  storeRateLimitWait(state, global ? { global } : { notice: destination }, { retryAfterMs: dueAt - at, at });
 const { fixture, closeFixture, canonicalRoute, presentation, click, materializedWinner } = require('./decision-state-fixture');
 
 const START = Date.now();
@@ -547,7 +550,7 @@ const noticeExitCases = [
   }],
   ...[false, true].flatMap(global => [
     [`existing ${global ? 'global' : 'destination'} wait`, async ({ state, gateway, send, snapshot }) => {
-      extendNoticeWait(state, 'channel', START + 1000, START, global);
+      storeNoticeWait(state, 'channel', START + 1000, START, global);
       send();
       await drainNotice(gateway);
       assert.equal(snapshot()?.tries ?? 0, 0);
@@ -564,7 +567,7 @@ const noticeExitCases = [
   ]),
   ['shared wait appears just before the POST', async ({ state, parent, events, gateway, send }) => {
     events.fetch = async () => {
-      extendNoticeWait(state, 'channel', START + 1000, START, true);
+      storeNoticeWait(state, 'channel', START + 1000, START, true);
       return parent;
     };
     send();
@@ -705,7 +708,7 @@ const noticeExitCases = [
     return { before: [], tries: 1 };
   }],
   ['Gateway cannot send at the due wake', async ({ t, state, gateway, send }) => {
-    extendNoticeWait(state, 'channel', START + 1000, START, false);
+    storeNoticeWait(state, 'channel', START + 1000, START, false);
     send();
     gateway.setTransportReady(false);
     await advance(t, gateway, 1000);
@@ -728,7 +731,7 @@ const noticeExitCases = [
     return { before: [], tries: 1 };
   }],
   ['Gateway stops with a notice owed', async ({ state, gateway, send }) => {
-    extendNoticeWait(state, 'channel', START + 1000, START, false);
+    storeNoticeWait(state, 'channel', START + 1000, START, false);
     send();
     await gateway.stop();
     return { before: [], restart: true, tries: 1 };
@@ -763,7 +766,7 @@ const noticeExitCases = [
   }],
   ['locked store at the due wake', async ({ t, f, state, events, gateway, send }) => {
     state.db.exec('PRAGMA journal_mode=PERSIST; PRAGMA busy_timeout=0');
-    extendNoticeWait(state, 'channel', START + 1000, START, false);
+    storeNoticeWait(state, 'channel', START + 1000, START, false);
     send();
     const locker = new DatabaseSync(f.dbPath);
     try {
@@ -863,7 +866,7 @@ for (const wait of ['none', 'destination', 'global']) {
       return { ok: true, json: async () => ({ id: 'notice' }) };
     });
     const offset = wait === 'none' ? 0 : 1000;
-    if (offset) extendNoticeWait(state, 'channel', START + offset, START, wait === 'global');
+    if (offset) storeNoticeWait(state, 'channel', START + offset, START, wait === 'global');
     gateway.notSubmittedFollowUp.schedule.arm(START);
     startUnrecordedAnswerNotice(gateway, answer.click, START, undefined, waitForRecoveryOperation);
     await advance(t, gateway, 0);
@@ -1150,7 +1153,7 @@ test('the only ending posts when its shared wait expires without another recover
   const { events, start } = simulation(t, f);
   admit(f);
   rebind(f.state);
-  extendNoticeWait(f.state, 'channel', START + 1000, START, false);
+  storeNoticeWait(f.state, 'channel', START + 1000, START, false);
   const gateway = start();
   await pass(gateway);
   assert.deepEqual(f.state.listDecisionRecoveryClicks().retired, []);
@@ -1171,11 +1174,11 @@ test('a first notice waits out an extended shared limit without spending a try',
   const answer = admit(f);
   attemptAtMinute(f, answer);
   const gateway = start();
-  extendNoticeWait(f.state, 'channel', START + 1000, START, false);
+  storeNoticeWait(f.state, 'channel', START + 1000, START, false);
   startUnrecordedAnswerNotice(gateway, answer.click, START, undefined, waitForRecoveryOperation);
   assert.equal(noticeRow(f.state), undefined);
 
-  extendNoticeWait(f.state, 'other-channel', START + 2000, START, true);
+  storeNoticeWait(f.state, 'other-channel', START + 2000, START, true);
   await advance(t, gateway, 1000);
   assert.deepEqual(events.posts, []);
   assert.equal(noticeRow(f.state), undefined);
@@ -1193,7 +1196,7 @@ for (const global of [false, true]) {
     rebind(f.state);
     const nextId = SECOND_ID;
     attemptAtMinute(f, admit(f, nextId, '5552'));
-    extendNoticeWait(f.state, global ? 'other-channel' : 'channel', START + 1000, START, global);
+    storeNoticeWait(f.state, global ? 'other-channel' : 'channel', START + 1000, START, global);
     const gateway = start();
     await pass(gateway);
     assert.deepEqual(events.posts, []);
@@ -1219,6 +1222,60 @@ for (const first of [true, false]) {
     assert.equal(noticeWait(f.state, 'unrelated-destination'), first ? 0 : START + 4000);
   });
 }
+
+for (const late of [false, true]) test(`${late ? '' : 'as on main: '}a direct answer notice 429 whose body comes ${late ? '100 ms late' : 'at once'} stores its wait from the headers`, { timeout: 30000 }, async t => {
+  const f = setup(t);
+  const { start } = simulation(t, f);
+  attemptAtMinute(f, admit(f));
+  const gateway = start();
+  gateway.discordToken = 'fixture-token';
+  gateway.client.rest = {};
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: false, status: 429, headers: new Headers({ 'retry-after': '2' }),
+    body: { cancel: async () => {} }, json: async () => {
+      if (late) t.mock.timers.setTime(Date.now() + 100);
+      return { retry_after: 2 };
+    } }));
+  await pass(gateway);
+  assert.deepEqual([noticeWait(f.state, 'channel'), noticeWait(f.state, 'unrelated-destination')], [START + 2000, 0]);
+});
+
+for (const [name, value] of [['x-ratelimit-global', 'true'], ['x-ratelimit-scope', 'global'], ['x-ratelimit-scope', 'user']]) test(`a direct answer notice 429 with ${name} ${value} stores its waits before its body arrives`, { timeout: 30000 }, async t => {
+  const f = setup(t);
+  const { start } = simulation(t, f);
+  attemptAtMinute(f, admit(f));
+  const gateway = start();
+  gateway.discordToken = 'fixture-token';
+  gateway.client.rest = {};
+  const bodyRead = Promise.withResolvers();
+  const bodyGate = Promise.withResolvers();
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: false, status: 429, headers: new Headers({ 'retry-after': '2', [name]: value }),
+    body: { cancel: async () => {} }, json: async () => {
+      bodyRead.resolve();
+      await bodyGate.promise;
+      return { retry_after: 2 };
+    } }));
+  const passing = pass(gateway);
+  await bodyRead.promise;
+  const held = () => [activeGlobalWait(f.state), noticeWait(f.state, 'channel')];
+  const heldBeforeBody = held();
+  bodyGate.resolve();
+  await passing;
+  const expected = [value === 'user' ? null : START + 2000, START + 2000];
+  assert.deepEqual([heldBeforeBody, held()], [expected, expected]);
+});
+
+test('a direct answer notice 429 with only X-RateLimit-Reset-After holds its destination for that wait', { timeout: 30000 }, async t => {
+  const f = setup(t);
+  const { start } = simulation(t, f);
+  attemptAtMinute(f, admit(f));
+  const gateway = start();
+  gateway.discordToken = 'fixture-token';
+  gateway.client.rest = {};
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: false, status: 429, headers: new Headers({ 'x-ratelimit-reset-after': '4' }),
+    body: { cancel: async () => {} }, json: async () => ({ message: 'You are being rate limited.' }) }));
+  await pass(gateway);
+  assert.deepEqual([noticeWait(f.state, 'channel'), activeGlobalWait(f.state)], [START + 4000, null]);
+});
 
 test('the sender uses the shared notice outcome vocabulary', { timeout: 30000 }, () => {
   const { ANSWER_NOTICE_OUTCOMES } = require('../dist/state/decision/answer-notice-outcome');
