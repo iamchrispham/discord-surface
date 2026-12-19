@@ -2,14 +2,13 @@ const { REACTION } = require('../acknowledgment');
 const { MESSAGE_STATES, READINESS, TRANSPORT_RECEIPT_OUTCOMES } = require('../state');
 const { deletedDecisionStatus, parentForDeletedDecision } = require('../state/decision-failure-notice');
 const { noticeWait } = require('../state/notice-retries');
-const { activeGlobalWait, holdReactions, reactionHold } = require('../state/transport-receipts');
+const { activeGlobalWait, reactionHold, receiptDestination, RECEIPT_WAIT_MAX_MS, storeRateLimitWait } = require('../state/transport-receipts');
 const { cancelResponseBody, discordResponseError, extendRetryAfter, sendDiscordMessage } = require('./http-transport');
 const { caughtError, caughtReader, caughtText, classifyDiscordRecoveryResponse, discordRateLimit,
   isDeletedChannelError } = require('./recovery-fetch');
 const { withRequestSignal } = require('./rate-limit-wait');
 
 const preRequestFailures = new WeakMap();
-const BARE_RATE_LIMIT_WAIT_MS = 1_000;
 const RECEIPT_LOOKUP_FAILURE = Object.freeze({
   NOT_FOUND: 'not_found',
   RATE_LIMITED: 'rate_limited',
@@ -57,16 +56,28 @@ function classifyTransportReceiptError(error, read = caughtReader(error)) {
   return 'unknown';
 }
 
-// Counted and capped from `at`, when the 429's headers arrived, so a body read later can only lengthen the hold, never restart it.
-function holdAfterRateLimit(state, channelId, error, at = Date.now()) {
+// Counted from when the 429's headers arrived, so a body read later can only lengthen the hold, never restart it.
+// `waits` names the waits the sender's own outcome stores for a 429 that is not global.
+function holdAfterRateLimit(state, waits, error) {
   const read = caughtReader(error);
   const limit = classifyDiscordRecoveryResponse(error, read).rateLimit;
   if (!limit) return;
   try {
-    const resetAfterMs = Math.ceil(Number(read('headers')?.get?.('x-ratelimit-reset-after') || NaN) * 1000);
-    holdReactions(state, channelId, at + (limit.retryAfterMs ?? (resetAfterMs > 0 ? resetAfterMs : BARE_RATE_LIMIT_WAIT_MS)),
-      limit.global || read('globalRateLimit') === true, at);
+    const global = limit.global || read('globalRateLimit') === true;
+    for (const wait of global ? [{ global }] : waits) {
+      storeRateLimitWait(state, wait, { ...rateLimitFields(read), retryAfterMs: limit.retryAfterMs }, { capMs: RECEIPT_WAIT_MAX_MS });
+    }
   } catch {} // A hold the store cannot save leaves each sender its own record of the 429.
+}
+
+// Gateway senders call this as a 429's headers arrive, so each wait is stored before anything awaits its body.
+function holdAtHeaders(state, waits, error, headers) {
+  holdAfterRateLimit(state, waits, Object.assign(error, { headers }));
+}
+
+function rateLimitFields(read) {
+  const resetAfterMs = Math.ceil(Number(read('headers')?.get?.('x-ratelimit-reset-after') || NaN) * 1000);
+  return { resetAfterMs, at: read('rateLimitedAt') };
 }
 
 function transportReceiptText(message, attempt) {
@@ -97,12 +108,9 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
   let rateLimitError;
   let reactionChannelId;
   let held = false;
-  let limitedAt;
   let content = receipt.content;
-  const holdFromHeaders = (error, headers) => {
-    limitedAt = Date.now();
-    holdAfterRateLimit(gateway.state, receipt.reaction ? reactionChannelId : null, Object.assign(error, { headers }), limitedAt);
-  };
+  const waits = () => [receipt.reaction && { reaction: reactionChannelId }, receipt.wait].filter(Boolean);
+  const holdFromHeaders = (error, headers) => holdAtHeaders(gateway.state, waits(), error, headers);
   const beforeLookup = () => {
     notStopped();
     requestStarted = true;
@@ -255,7 +263,7 @@ async function sendGatewayTransportReceipt(gateway, message, receipt, waitForRec
       gateway.markThreadDeliveryUnavailable(message, error);
     }
     if (writeStarted) {
-      holdAfterRateLimit(gateway.state, receipt.reaction ? reactionChannelId : null, rateLimitError ?? error, limitedAt);
+      holdAfterRateLimit(gateway.state, waits(), rateLimitError ?? error);
       throw rateLimitError ?? error;
     }
     if (receipt.canSendNotice && (!receipt.canSendNotice() || connectionEpoch !== gateway.connectionEpoch)) {
@@ -302,7 +310,8 @@ function createTransportReceiptDelivery({ state, sendTransportReceipt, trackRece
       enforceNonce: true,
       allowedMentions: { parse: [], repliedUser: false },
       reply: { messageReference: message.id, failIfNotExists: false },
-      savedReceipt: true
+      savedReceipt: true,
+      wait: { receipt: receiptDestination(authorized.message) }
     };
     const sender = sendTransportReceipt || (async (source, receipt) => {
       if (!receipt.reaction) return source.channel?.send(receipt);
@@ -339,8 +348,7 @@ function createTransportReceiptDelivery({ state, sendTransportReceipt, trackRece
         ...(beforeRequest?.lookupFailure ? { lookupFailure: beforeRequest.lookupFailure } : {}),
         ...(beforeRequest?.closedReason ? { reason: beforeRequest.closedReason } : {}),
         ...(beforeRequest?.requestStarted === false ? { requestSkipped: true } : {}),
-        ...(rateLimit ? { rateLimitedUntil: Math.min(Number.MAX_SAFE_INTEGER,
-          Date.now() + (rateLimit.retryAfterMs ?? BARE_RATE_LIMIT_WAIT_MS)) } : {}),
+        ...(rateLimit ? { rateLimit: { ...rateLimitFields(read), retryAfterMs: rateLimit.retryAfterMs } } : {}),
         ...(mayRetry ? { retryable: true } : {})
       });
     }
@@ -379,6 +387,6 @@ function createTransportReceiptDelivery({ state, sendTransportReceipt, trackRece
 }
 
 module.exports = {
-  assertReceiptThreadOpen, classifyTransportReceiptError, createTransportReceiptDelivery,
-  sendGatewayTransportReceipt, RECEIPT_CLOSED_REASON, RECEIPT_LOOKUP_FAILURE
+  assertReceiptThreadOpen, classifyTransportReceiptError, createTransportReceiptDelivery, holdAtHeaders,
+  rateLimitFields, sendGatewayTransportReceipt, RECEIPT_CLOSED_REASON, RECEIPT_LOOKUP_FAILURE
 };

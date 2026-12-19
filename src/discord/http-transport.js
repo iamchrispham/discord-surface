@@ -28,6 +28,8 @@ function discordResponseError(response, message) {
   const status = response?.status;
   const error = Object.assign(new Error(message), { status });
   if (status === 429) {
+    // Every wait stored for this 429 counts from here, when its headers arrived.
+    error.rateLimitedAt = Date.now();
     error.outcome = 'rate_limited';
     const header = retryAfterHeader(response);
     if (header) error.retryAfterMs = header.milliseconds;
