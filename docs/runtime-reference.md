@@ -2084,7 +2084,23 @@ receipt whose reason says the Gateway stopped, and the binding's readiness does 
 the next start, the message is offered again once its listener is attached and the binding is
 ready, as for any message that waits for the listener. Once the connection is open, the listener may have received part or all
 of the request, so the message is `uncertain`, as when the listener does not answer within the
-10 second idle limit, and it is never replayed automatically.
+10 second idle limit, and it is never replayed automatically. A connection that failed to open
+sent nothing, even when the stop arrives while the Gateway is handling that failure.
+
+A stop also ends a repeat offer of a submitted message in flight at once, judged the same way. A
+repeat offer that had not connected is saved as not written and marked stopped. A stop is not a
+refusal: it does not lengthen the retry delay, and after the next start the message is offered
+again at once to the current listener. A repeat offer stopped after its connection opened is
+uncertain, and that listener is skipped for the message, as for any uncertain offer.
+
+A stop and the idle limit decide whether a request was written in different ways, for a reason.
+A stop can arrive in the moment after the whole request has gone to the listener and before Node
+reports the write as finished, so a stop counts a request as written once its connection is
+open. The idle limit cannot end a request in that moment. While a write is in progress, Node
+checks at each expiry whether more of it was sent since the last check and, if so, waits another
+full period. It reports a finished write on the next turn of its event loop, long before the next
+expiry. A request that the idle limit ends before its write is reported still had part of it
+unsent, so the listener cannot have acted on it.
 
 If the Codex app server cannot start and the operating system reports `ENOENT`, `EACCES`, or
 `ENOTDIR`, the Gateway sends no reply and holds the message. A held message, whether a plain

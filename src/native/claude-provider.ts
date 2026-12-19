@@ -63,8 +63,11 @@ export function postUnixJson(socketPath: string, body: unknown, {
     });
     request.on('timeout', () => request.destroy(new Error('native channel request timed out')));
     // Node writes nothing to a socket until it connects, so a stop before then cannot have reached the listener.
+    // A failed connect also ends `connecting`, so only the connect event counts.
+    let connected = false;
+    request.once('socket', socket => socket.once('connect', () => { connected = true; }));
     const onAbort = (): void => {
-      wrote ||= request.socket?.connecting === false;
+      wrote ||= connected;
       request.destroy(new Error('native channel request stopped'));
     };
     signal?.addEventListener('abort', onAbort, { once: true });

@@ -83,9 +83,11 @@ function offerEvidence(state, message, listener, clockId, bootWall) {
     }
     if (!sameListener || !pending) continue;
     if (detail.outcome !== OUTCOMES.NO_WRITE) return null;
-    noWrites = nextStep(noWrites);
     superseded.push(pending, receipt.id);
     pending = undefined;
+    // A stop is not a refusal, so the offer is owed again at once.
+    if (detail.stopped === true) continue;
+    noWrites = nextStep(noWrites);
     due = receiptRetryDue(receipt, detail, noWrites, clockId, bootWall);
   }
   return pending ? null : { noWrites, due: Math.max(due, addressRetryDue), superseded, addressRefusals };
@@ -119,6 +121,7 @@ function createClaudeSubmittedReoffer({
   let pending;
   let running;
   let stopped = false;
+  const stopController = new AbortController();
   let candidateSnapshot;
 
   const stopping = context => stopped || context.isStopping?.();
@@ -213,7 +216,8 @@ function createClaudeSubmittedReoffer({
       let result;
       try {
         result = await gateway.providers.claude.dispatch(message, {
-          alreadyHandedTo: sameWake || listenerInstanceId, offerTarget: listenerInstanceId, repeatOffer: true
+          alreadyHandedTo: sameWake || listenerInstanceId, offerTarget: listenerInstanceId, repeatOffer: true,
+          stopSignal: stopController.signal
         });
       } catch (error) { block(error); }
 
@@ -227,6 +231,7 @@ function createClaudeSubmittedReoffer({
       }
       const finishedAtMs = now();
       const addressRefused = outcome === OUTCOMES.NO_WRITE && result?.offerAddressRefused === true;
+      const stoppedBeforeWrite = outcome === OUTCOMES.NO_WRITE && result?.stopped === true;
       const listenerAfterPost = outcome === OUTCOMES.UNCERTAIN && !honorsOfferAddress && !stopRequested()
         ? await probe(binding)
         : null;
@@ -235,11 +240,12 @@ function createClaudeSubmittedReoffer({
         : undefined;
       saveOutcome = () => state.receipt(messageId, REOFFER_RECEIPT_KINDS.OUTCOME, {
         ...detail, outcome, recipientListenerInstanceId, verifiedAfterPost, finishedAtMs, clockId,
-        ...(addressRefused ? { addressRefused } : {})
+        ...(addressRefused ? { addressRefused } : {}),
+        ...(stoppedBeforeWrite ? { stopped: true } : {})
       });
       saveOutcome();
       saveOutcome = undefined;
-      if (outcome === OUTCOMES.NO_WRITE) {
+      if (outcome === OUTCOMES.NO_WRITE && !stoppedBeforeWrite) {
         const retryStep = addressRefused ? Math.max(evidence.addressRefusals, evidence.noWrites) : evidence.noWrites;
         defer(finishedAtMs + retryDelay(nextStep(retryStep)));
       }
@@ -308,6 +314,7 @@ function createClaudeSubmittedReoffer({
 
   function stop() {
     stopped = true;
+    stopController.abort();
     pending = undefined;
     candidateSnapshot = undefined;
     clearTimer();
