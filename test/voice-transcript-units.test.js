@@ -241,6 +241,23 @@ test('a speech path flag given a path saves it, a relative one from the working 
     assert.deepEqual(Object.keys(JSON.parse(saved())), ['timeLimitSecs', 'maxRecordingSecs', 'decoder', 'program', 'model', 'prompt']);
   });
 
+test('--speech-engine with any value but none is refused by naming none, alone or beside other speech flags, and the section stays',
+  { timeout: 60000 }, t => {
+    const { configure, saved } = configureCli(t);
+    assert.equal(configure(...speechFlags()).status, 0);
+    const before = saved();
+    const other = speechFlags({ ...SPEECH_FLAGS, 'speech-model': '/other.bin' });
+    for (const form of [['--speech-engine', 'whisper'], ['--speech-engine', 'whisper', ...other], ['--speech-engine', 'NONE'],
+      ['--speech-engine', ''], ['--speech-engine']]) {
+      const result = configure(...form);
+      assert.notEqual(result.status, 0, `${JSON.stringify(form)} was accepted`);
+      assert.match(result.stderr, /--speech-engine accepts only none/, `${JSON.stringify(form)}: ${result.stderr}`);
+      assert.equal(saved(), before, `${JSON.stringify(form)} changed the saved section`);
+    }
+    assert.equal(configure('--speech-engine', 'none').status, 0);
+    assert.equal(saved(), undefined);
+  });
+
 test('a waiting note due more than 24.8 days out gets a timer Node can hold, not one that fires at once and repeats', async t => {
   const overflows = [];
   const onWarning = warning => { if (warning.name === 'TimeoutOverflowWarning') overflows.push(warning.message); };

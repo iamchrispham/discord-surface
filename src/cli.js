@@ -306,7 +306,7 @@ function configure(args) {
       claudeCategoryId: args['claude-category-id'],
       townHallChannelId: args['town-hall-channel-id'],
       decisionResearchButton: args['decision-research-button'],
-      speechEngine: require('./voice-transcript/engine').speechEngineFlags(args)
+      speechEngine: require('./voice-transcript/engine').speechEngineFlags(args, BindingError)
     }, { initializeDecisionResearchButton: true }));
   } finally { state.close(); }
 }

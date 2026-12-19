@@ -608,6 +608,18 @@ for (const [output, text] of [
     });
 }
 
+// Every bracketed span is a marker by rule, so output made only of one is silence however spoken it looks.
+for (const output of ['(415)', '[Call Alice]']) {
+  PROGRAMS[`print ${output}`] = `process.stdout.write(${JSON.stringify(` ${output}\n`)});`;
+  test(`speech program output ${output}, a bracketed span alone, is silence`, { timeout: 60000 }, async t => {
+    const f = await gatewayFixture(t, { program: `print ${output}` });
+    await f.send(discordMessage(f.library, f.parent, '102'));
+    await f.finished('102');
+    assert.deepEqual([f.result('102').map(saved => saved.result), f.repliesTo('102'), f.offered()],
+      [['empty'], [plainReply('no speech was heard in it')], []]);
+  });
+}
+
 test('a program that ignores the first signal ends its job only when it exits, while the result is saved at the deadline',
   { timeout: 60000 }, async t => {
     const f = await gatewayFixture(t, { program: 'stubbornOnce' });
@@ -780,7 +792,7 @@ test('a transcript just under the bound, full of quotes and line breaks, is hand
       'the listener check does not bite');
   });
 
-// A store that refuses the save of a finished text: once, or every time.
+// A store that refuses the save of a finished text: once, or every time until the returned function is called.
 function failTextSaves(f, times) {
   const save = f.state.receipt;
   let left = times;
@@ -788,7 +800,9 @@ function failTextSaves(f, times) {
     if (kind === 'voice-transcript' && detail?.result === 'text' && left-- > 0) throw new Error('database is locked');
     return save.call(this, id, kind, detail);
   };
+  return () => { left = 0; };
 }
+const failedSaves = f => f.logs.filter(line => line.includes('result was not saved')).length;
 
 test('a transcript finished at 44 seconds whose first save fails is saved by the next try and handed over once',
   { timeout: 60000 }, async t => {
@@ -808,18 +822,85 @@ test('a transcript finished at 44 seconds whose first save fails is saved by the
       [['text'], ['102'], [QUOTE], 1]);
   });
 
-test('a finished transcript whose saves all fail is logged, and the deadline ends the note as before', { timeout: 60000 }, async t => {
-  const f = await gatewayFixture(t);
-  failTextSaves(f, Infinity);
-  await f.send(discordMessage(f.library, f.parent, '102'));
-  await until(() => f.logs.some(line => line.includes('result was not saved')), 'the failed save');
-  await f.advance(f.at() + 5);
-  assert.ok(f.logs.filter(line => line.includes('result was not saved')).length >= 3);
-  await f.advance(60);
-  await f.finished('102');
-  // As on the head: the note's one reply was its quote, so the end as out of time posts nothing more.
-  assert.deepEqual([f.result('102').map(saved => saved.result), f.offered(), f.repliesTo('102')], [['out-of-time'], [], [QUOTE]]);
-});
+test('a finished transcript whose saves all fail is kept past the deadline, and a later check saves it once the store takes it',
+  { timeout: 60000 }, async t => {
+    const f = await gatewayFixture(t);
+    const storeTakesSaves = failTextSaves(f, Infinity);
+    await f.send(discordMessage(f.library, f.parent, '102'));
+    await until(() => failedSaves(f) > 0, 'the failed save');
+    await f.advance(f.at() + 5);
+    assert.ok(failedSaves(f) >= 3);
+    await f.advance(60);
+    assert.deepEqual([f.result('102').map(saved => saved.result), f.state.getMessage('102').state, f.offered()], [[], 'accepted', []],
+      'the note was ended while its text was held');
+    storeTakesSaves();
+    await f.advance(f.at() + 65);
+    await f.finished('102');
+    assert.deepEqual([f.result('102').map(saved => saved.result), f.offered(), f.repliesTo('102'), f.engineLog().match(/decode/g).length],
+      [['text'], ['102'], [QUOTE], 1]);
+  });
+
+test('a Gateway stopped inside the save retry window tries no save after the stop, and the next start takes the note again',
+  { timeout: 60000 }, async t => {
+    const f = await gatewayFixture(t);
+    failTextSaves(f, 1);
+    const voice = discordMessage(f.library, f.parent, '102');
+    await f.send(voice);
+    await until(() => failedSaves(f) > 0, 'the failed save');
+    await f.stop();
+    const triedBeforeStop = failedSaves(f);
+    while (f.at() < 6) {
+      t.mock.timers.tick(250);
+      await flush();
+    }
+    assert.deepEqual([f.result('102').map(saved => saved.result), failedSaves(f)], [[], triedBeforeStop], 'a save was tried after the stop');
+    f.pages.set(PARENT, [voice]);
+    await f.startAgain();
+    await f.finished('102');
+    assert.deepEqual([f.result('102').map(saved => saved.result), f.offered(), f.repliesTo('102')], [['text'], ['102'], [QUOTE]]);
+  });
+
+// The note's deadline check comes between the first and the last failed try, while a retry is still due, so it finds no
+// held text to try again.
+for (const stops of [false, true]) {
+  test(`a text held after its last failed save, with no file event, ${stops ? 'leaves no timer and no save after a stop'
+    : 'is saved and handed over by a check a minute later'}`, { timeout: 60000 }, async t => {
+    const f = await gatewayFixture(t, { program: 'waitGo', quiet: true });
+    // Keeps each timer the line's wakeBy arms until it is cleared.
+    const armed = new Set();
+    const { setTimeout: schedule, clearTimeout: clear } = globalThis;
+    t.mock.method(globalThis, 'setTimeout', (...args) => {
+      const handle = Reflect.apply(schedule, globalThis, args);
+      if (/wakeBy \(.*voice-transcript[/\\]queue\.js/.test(new Error().stack)) armed.add(handle);
+      return handle;
+    });
+    t.mock.method(globalThis, 'clearTimeout', handle => {
+      armed.delete(handle);
+      return Reflect.apply(clear, globalThis, [handle]);
+    });
+    const storeTakesSaves = failTextSaves(f, Infinity);
+    await f.send(discordMessage(f.library, f.parent, '102'));
+    await until(() => f.engineLog().includes('start'), 'the speech program to start');
+    await f.advance(44);
+    f.go();
+    await until(() => failedSaves(f) > 0, 'the failed save');
+    await f.advance(49);
+    assert.equal(failedSaves(f), 3);
+    storeTakesSaves();
+    if (stops) {
+      assert.equal(armed.size, 1, 'no check was due after the last failed save');
+      await f.stop();
+      assert.equal(armed.size, 0, 'the stop left the line\'s timer armed');
+      await f.advance(f.at() + 65);
+      assert.deepEqual([failedSaves(f), f.result('102'), f.state.getMessage('102').state], [3, [], 'accepted']);
+      return;
+    }
+    await f.advance(f.at() + 65);
+    assert.deepEqual(f.result('102').map(saved => saved.result), ['text'], 'no check came within a minute of the last failed save');
+    await f.finished('102');
+    assert.deepEqual([f.offered(), f.repliesTo('102'), f.engineLog().match(/start/g).length], [['102'], [QUOTE], 1]);
+  });
+}
 
 test('a voice note starts its transcript at intake when the store\'s watch never reports a change', { timeout: 60000 }, async t => {
   const f = await gatewayFixture(t, { quiet: true });

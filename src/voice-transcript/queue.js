@@ -46,8 +46,10 @@ async function readAudioAgain(rest, job, signal) {
 function createVoiceTranscriber({ state, rest, controllers, track, stopping, watching, canPost, quote, onResult,
   logger = () => {} }) {
   const queued = new Map();
-  const saving = new Set();
+  // A result whose save failed, with its retry timer, or with none once the tries are spent and a text waits for a check.
+  const saving = new Map();
   const running = new Set();
+  let stopped = false;
   let active = null;
   let firstCheck = true;
   let wake = null;
@@ -68,15 +70,20 @@ function createVoiceTranscriber({ state, rest, controllers, track, stopping, wat
   }
 
   // A save that fails, as when another process holds the store past its busy wait, is tried again a few times while
-  // the next check leaves the note alone. After the last try the next check finds the note with no result.
+  // the next check leaves the note alone. After the last try a text waits here and each check tries it once more, so a
+  // note whose text was made in time never ends out of time while the Gateway runs. Any other result is dropped, and the
+  // next check finds the note with no result.
   function finish(job, result, tries = 1) {
     let saved = false;
     try { saved = recordVoiceTranscript(state, job.id, result, MESSAGE_STATES.ACCEPTED); }
     catch (error) {
       logger(`Voice message ${job.id} result was not saved: ${errorText(error)}`);
-      if (tries < SAVE_TRIES && !stopping()) {
-        saving.add(job.id);
-        scheduleTimeout('voice result save retry', () => finish(job, result, tries + 1), SAVE_RETRY_MS, logger).unref?.();
+      if (!stopped && !stopping() && (tries < SAVE_TRIES || result.result === VOICE_RESULTS.TEXT)) {
+        const retry = tries < SAVE_TRIES
+          ? scheduleTimeout('voice result save retry', () => finish(job, result, tries + 1), SAVE_RETRY_MS, logger) : null;
+        retry?.unref?.();
+        saving.set(job.id, { job, result, retry });
+        if (!retry) wakeBy(Date.now() + CHECK_RETRY_MS);
         return;
       }
     }
@@ -156,6 +163,7 @@ function createVoiceTranscriber({ state, rest, controllers, track, stopping, wat
   }
 
   function nextDue(now) {
+    if (!stopped) for (const { job, result, retry } of [...saving.values()]) if (!retry) finish(job, result, SAVE_TRIES);
     let pending;
     try { pending = pendingVoiceMessages(state, MESSAGE_STATES.ACCEPTED); }
     catch (error) {
@@ -176,11 +184,19 @@ function createVoiceTranscriber({ state, rest, controllers, track, stopping, wat
         finish(job, { result: VOICE_RESULTS.OUT_OF_TIME });
       }
     }
+    if ([...saving.values()].some(({ retry }) => !retry)) next = Math.min(next, now + CHECK_RETRY_MS);
     pump();
     return Number.isFinite(next) ? next : null;
   }
 
-  return { check, nudge, stop: clearWake };
+  // A retry timer outlives the stop, and once the stop returns this queue reads the Gateway as running again.
+  function stop() {
+    stopped = true;
+    clearWake();
+    for (const { retry } of saving.values()) clearTimeout(retry);
+  }
+
+  return { check, nudge, stop };
 }
 
 module.exports = { createVoiceTranscriber };

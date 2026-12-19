@@ -13,7 +13,9 @@ const PROMPT_MAX_BYTES = 4096;
 const KILL_GRACE_MS = 5000;
 const ENVIRONMENT_KEYS = ['PATH', 'HOME', 'TMPDIR', 'TMP', 'TEMP', 'LANG', 'LC_ALL', 'LC_CTYPE', 'LC_MESSAGES'];
 // Output with no letter or digit in any script, once markers such as [BLANK_AUDIO] or (silence) are taken out, is
-// silence. A text with words keeps them all.
+// silence. A text with words keeps them all. Every bracketed span is a marker, not a fixed list: the program writes many
+// (sounds, music, applause, foreign speech), a missed one would hand a noisy note over as text, and it writes speech
+// without brackets.
 const NON_SPEECH = /\[[^\]\n]*\]|\([^)\n]*\)/g;
 const SPEECH = /[\p{L}\p{N}]/u;
 // Chosen by a sweep of 12 settings on 112 clips. The threshold is how sure the detector must be that a part is speech (the
