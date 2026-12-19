@@ -5,6 +5,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const diagnostics = require('node:diagnostics_channel');
 const fs = require('node:fs');
 const net = require('node:net');
 const os = require('node:os');
@@ -185,7 +186,7 @@ test('a stop before the request is written records the message not submitted and
   assert.equal(h.listener.connections, 0);
 });
 
-test('a stop while the socket is still connecting sends nothing and is not submitted', async t => {
+test('a stop before the request has a socket sends nothing and is not submitted', async t => {
   const listener = await listen(t, tempDir(t), 'answer');
   const stop = new AbortController();
   const pending = new ClaudeProvider().dispatch(message(listener.socketPath), { stopSignal: stop.signal });
@@ -193,6 +194,28 @@ test('a stop while the socket is still connecting sends nothing and is not submi
 
   const outcome = await pending;
 
+  assert.deepEqual([outcome.status, outcome.stopped, outcome.endpointUnavailable, outcome.error?.message],
+    ['not_submitted', true, undefined, STOPPED_BEFORE_WRITE]);
+  await listenerRemoved(stop.signal);
+  assert.equal(listener.bytes, 0);
+});
+
+test('a stop once the request has a socket that is still connecting sends nothing and is not submitted', async t => {
+  const listener = await listen(t, tempDir(t), 'answer');
+  const stop = new AbortController();
+  let connectingAtStop;
+  // The request's own socket event is the first moment it has a socket, and a Unix socket connects later in the loop.
+  const created = ({ request }) => request.once('socket', socket => {
+    connectingAtStop = socket.connecting;
+    stop.abort();
+  });
+  const requests = diagnostics.channel('http.client.request.created');
+  requests.subscribe(created);
+  t.after(() => requests.unsubscribe(created));
+
+  const outcome = await new ClaudeProvider().dispatch(message(listener.socketPath), { stopSignal: stop.signal });
+
+  assert.equal(connectingAtStop, true);
   assert.deepEqual([outcome.status, outcome.stopped, outcome.endpointUnavailable, outcome.error?.message],
     ['not_submitted', true, undefined, STOPPED_BEFORE_WRITE]);
   await listenerRemoved(stop.signal);

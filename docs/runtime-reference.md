@@ -2076,8 +2076,9 @@ instead, and the message waits for the listener to attach again, as described un
 
 A Gateway stop ends a Claude delivery in flight at once. A delivery that has not yet connected to
 the listener has sent nothing, so its message stays `accepted` with a `dispatch-not-submitted`
-receipt whose reason says the Gateway stopped, the binding's readiness does not change, and the
-next start delivers it. Once the connection is open, the listener may have received part or all
+receipt whose reason says the Gateway stopped, and the binding's readiness does not change. After
+the next start, the message is offered again once its listener is attached and the binding is
+ready, as for any message that waits for the listener. Once the connection is open, the listener may have received part or all
 of the request, so the message is `uncertain`, as when the listener does not answer within the
 10 second idle limit, and it is never replayed automatically.
 
