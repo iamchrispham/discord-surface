@@ -860,6 +860,48 @@ test('a Gateway stopped inside the save retry window tries no save after the sto
     assert.deepEqual([f.result('102').map(saved => saved.result), f.offered(), f.repliesTo('102')], [['text'], ['102'], [QUOTE]]);
   });
 
+// The note's deadline check comes between the first and the last failed try, while a retry is still due, so it finds no
+// held text to try again.
+for (const stops of [false, true]) {
+  test(`a text held after its last failed save, with no file event, ${stops ? 'leaves no timer and no save after a stop'
+    : 'is saved and handed over by a check a minute later'}`, { timeout: 60000 }, async t => {
+    const f = await gatewayFixture(t, { program: 'waitGo', quiet: true });
+    // Keeps each timer the line's wakeBy arms until it is cleared.
+    const armed = new Set();
+    const { setTimeout: schedule, clearTimeout: clear } = globalThis;
+    t.mock.method(globalThis, 'setTimeout', (...args) => {
+      const handle = Reflect.apply(schedule, globalThis, args);
+      if (/wakeBy \(.*voice-transcript[/\\]queue\.js/.test(new Error().stack)) armed.add(handle);
+      return handle;
+    });
+    t.mock.method(globalThis, 'clearTimeout', handle => {
+      armed.delete(handle);
+      return Reflect.apply(clear, globalThis, [handle]);
+    });
+    const storeTakesSaves = failTextSaves(f, Infinity);
+    await f.send(discordMessage(f.library, f.parent, '102'));
+    await until(() => f.engineLog().includes('start'), 'the speech program to start');
+    await f.advance(44);
+    f.go();
+    await until(() => failedSaves(f) > 0, 'the failed save');
+    await f.advance(49);
+    assert.equal(failedSaves(f), 3);
+    storeTakesSaves();
+    if (stops) {
+      assert.equal(armed.size, 1, 'no check was due after the last failed save');
+      await f.stop();
+      assert.equal(armed.size, 0, 'the stop left the line\'s timer armed');
+      await f.advance(f.at() + 65);
+      assert.deepEqual([failedSaves(f), f.result('102'), f.state.getMessage('102').state], [3, [], 'accepted']);
+      return;
+    }
+    await f.advance(f.at() + 65);
+    assert.deepEqual(f.result('102').map(saved => saved.result), ['text'], 'no check came within a minute of the last failed save');
+    await f.finished('102');
+    assert.deepEqual([f.offered(), f.repliesTo('102'), f.engineLog().match(/start/g).length], [['102'], [QUOTE], 1]);
+  });
+}
+
 test('a voice note starts its transcript at intake when the store\'s watch never reports a change', { timeout: 60000 }, async t => {
   const f = await gatewayFixture(t, { quiet: true });
   await f.advance(1);

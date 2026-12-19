@@ -1757,8 +1757,8 @@ is discarded. A save that fails, as when another process holds the store past it
 wait, is tried twice more, two seconds apart, while the check leaves the note alone, so a result can be
 saved a few seconds after the deadline. If every try fails, a `text` stays in memory and each later
 check tries to save it once more, so a note whose text was made in time is never recorded as
-`out-of-time` while the Gateway runs. While one is held, the line's timer is due a minute after each
-check. Once the save lands, the hand-over and replies go on as for any saved text. Any other result is
+`out-of-time` while the Gateway runs. While one is held, the line's timer is due a minute after the
+last failed try and after each check. Once the save lands, the hand-over and replies go on as for any saved text. Any other result is
 dropped: before the deadline the next check runs the programs again, and after it the next check records
 `out-of-time`. A stop saves no result and cancels a pending save retry, so the message stays waiting.
 A text held in memory is lost with the stop, and the next start reads the note again by id and

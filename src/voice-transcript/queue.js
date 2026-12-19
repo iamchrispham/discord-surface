@@ -83,6 +83,7 @@ function createVoiceTranscriber({ state, rest, controllers, track, stopping, wat
           ? scheduleTimeout('voice result save retry', () => finish(job, result, tries + 1), SAVE_RETRY_MS, logger) : null;
         retry?.unref?.();
         saving.set(job.id, { job, result, retry });
+        if (!retry) wakeBy(Date.now() + CHECK_RETRY_MS);
         return;
       }
     }
